@@ -249,6 +249,9 @@ private:
 
     QJsonObject handlePlaylistsList();
     QJsonObject handlePlaylistTracks(const QJsonObject &args);
+    void readPlaylistAlbums(const QJsonObject &args, bool create,
+        std::function<void(const QVector<Track> &, std::optional<std::uint64_t>)> apply,
+        IpcServer::Reply reject);
     QJsonObject handlePlaylistCreate(const QJsonObject &args);
     QJsonObject handlePlaylistRename(const QJsonObject &args);
     QJsonObject handlePlaylistDelete(const QJsonObject &args);

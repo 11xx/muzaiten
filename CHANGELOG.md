@@ -54,6 +54,10 @@
 
 ### Reliability
 
+- Umber adds complete album editions to new and existing playlists from
+  the Albums pane and context menu. Marks keep grid order, even when the
+  track table shows only part of an album or a different edition.
+
 - Core playlist creation and append preserve repeated files in the requested
   order. If any file cannot be identified, the whole request fails. Each
   IPC actor has its own undo and redo history for each playlist.

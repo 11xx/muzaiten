@@ -53,6 +53,9 @@ typedef struct mzt_cat_facet {
 } mzt_cat_facet;
 
 typedef struct mzt_cat_album {
+    bool invalid_playlist_key;
+    uint64_t library_revision, connection_generation;
+    bool empty_album_artist;
     char album[128];
     char selection_key[192];
     char artist[128];
@@ -603,6 +606,10 @@ static inline void cat_rebuild_ex(mzt_catalog *cat, const mzt_ipc_state *ipc,
                 const mzt_lib_album *sa = &ipc->lib_albums[i];
                 mzt_cat_album *da = &cat->albums[cat->album_count++];
                 memset(da, 0, sizeof(*da));
+                da->invalid_playlist_key = sa->invalid_playlist_key || strlen(sa->album_artist) >= sizeof(da->artist);
+                da->library_revision = ipc->lib_album_revision;
+                da->connection_generation = ipc->connection_generation;
+                da->empty_album_artist = !sa->album_artist[0];
                 cat_copy(da->album, sizeof(da->album), sa->title[0] ? sa->title : "Unknown Album");
                 cat_copy(da->selection_key, sizeof(da->selection_key),
                          sa->selection_key[0] ? sa->selection_key : da->album);

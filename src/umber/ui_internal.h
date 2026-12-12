@@ -1297,7 +1297,12 @@ struct mzt_ui {
     mzt_popup_rect popup_hist_dest_rect;
 
     /* AlbumGrid multi-select/marking & TrackTable sorting */
-    char (*album_marked_keys)[256];
+    struct mzt_album_mark {
+        char key[256];
+        char artist[128];
+        uint64_t revision, connection;
+        bool identified;
+    } *album_marked_keys;
     int album_marked_count;
     int album_marked_cap;
     int album_cursor_idx;
@@ -1407,6 +1412,14 @@ struct mzt_ui {
     bool menu_adventurous;
     mzt_ctx_menu ctx_menu;
     mzt_modal_kind active_modal;
+    struct {
+        mzt_playlist_album *albums;
+        size_t count;
+        int marks;
+        int cursor;
+        uint64_t connection, revision, push, list_revision;
+        char generation[96];
+    } album_add;
     char modal_add_pl_path[512];
     char modal_add_pl_title[192];
     char (*modal_add_pl_paths)[512];

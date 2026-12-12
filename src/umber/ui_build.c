@@ -2454,7 +2454,11 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
                            mzt_point_in_box(ui->mouse_x, ui->mouse_y, &cbtn), 0U);
     } else if (mk == MZT_MODAL_ADD_TO_PLAYLIST) {
         bool use_ipc_pl = (ipc != NULL && (ipc->playlists_loaded || ipc->playlist_count > 0U));
-        int n = use_ipc_pl ? (int)ipc->playlist_count : 5;
+        if (ui->album_add.count && use_ipc_pl) {
+            use_ipc_pl = ipc->playlists_loaded && ipc->playlist_list_push == ipc->playlists_push_rev;
+            if (use_ipc_pl && !ui->album_add.list_revision) ui->album_add.list_revision = ipc->playlist_list_revision;
+        }
+        int n = use_ipc_pl ? (int)ipc->playlist_count : ui->album_add.count ? 0 : 5;
         float row_pitch = 30.0f;
         int vis_rows = n < 10 ? (n > 0 ? n : 1) : 10;
         float list_h = (float)vis_rows * row_pitch;
@@ -2474,7 +2478,9 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
         mzt_emit_fill(ui, ID_ROOT, &mb, 8.0f, th->popup_bg, 0U);
         mzt_emit_border(ui, ID_ROOT, &mb, 8.0f, 1.0f, th->border_subtle, 0U);
 
-        const char *hdr_txt = (ui->modal_add_pl_path_count > 1)
+        const char *hdr_txt = ui->album_add.count
+            ? mzt_arena_printf(ui, "Add %zu album%s to playlist", ui->album_add.count, ui->album_add.count == 1 ? "" : "s")
+            : (ui->modal_add_pl_path_count > 1)
             ? mzt_arena_printf(ui, "Add %d tracks to playlist", ui->modal_add_pl_path_count)
             : "Add to playlist";
         gishur_box hdr = {mx + 18.0f, my + 14.0f, mw - 36.0f, 22.0f, gishur_attach_idx_invalid(), 0U};

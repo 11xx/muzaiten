@@ -322,6 +322,14 @@ the device and time remaining and lets you accept or decline.
   focused album when no albums are marked. **Import directory into library**
   scans a Files directory once and keeps the configured source directories.
 
+- **Add albums to a playlist** with `a` in the Albums pane or **Add to Playlist...**
+  on an album. Marks take precedence in grid order. With no marks, the key
+  uses the current tile and the menu uses the clicked tile. Choose an existing
+  playlist or **+ New Playlist**. The runtime adds each full edition in disc
+  and track order, including tracks outside the loaded window or track filter.
+  A recording in multiple positions keeps each position. If a selection
+  changes or cannot be resolved, refresh the Library and select again. After
+  a disconnect, check the playlist before retrying.
 - **Uncapped dynamic collections:** artists, albums, tracks, playlists, search results, history pages, extensions catalogues, and add-to-playlist menus grow dynamically with no fixed client-side item caps, matching albums by `selection_key` so same-title editions highlight distinctly and backing visible covers with 384 GPU texture slots.
 - **Two-tier status UI:** transient notices and confirmations appear in a floating bottom-left toast bubble, while a docked status bar appears only while a real runtime job (library scan, scrobble backfill, or audio analysis) is active.
 - **File drops** work in the main Playlists view. Close dialogs, menus
@@ -593,6 +601,14 @@ Clients subscribe to push deltas across 11 domains via `subscribe`:
   ambiguous file rejects the entire edit. Omit `paths` or supply an empty
   array to create an empty playlist. Playlist undo and redo belong to the
   actor that submitted the edit.
+- **Album playlist writes** use the same two commands when `library-albums`
+  advertises `playlist_editions`. Supply `albums` in the intended order using
+  exact `selection_key` values and a parallel `album_artists` array from those
+  rows. Legacy libraries group each title by album artist. Include
+  `store_generation`, the album page's `revision` as `library_revision` and,
+  for append, the selected playlist's IDs and the playlist list's `revision`
+  as `playlists_revision`. Leave out `paths` and `tracks`. The matching reply
+  confirms the playlist and the number of tracks added.
 - **Resident library search:** `search-query` runs against the runtime's resident search index (supporting libraries of 98k+ tracks) and returns paged hits, UTF-8 byte highlight spans (`title`, `artist`, `album`, `path`), narrowing-cache state, and `timing_us` telemetry.
 - **Local and remote-ready artwork resolution:** `artwork-resolve` accepts `delivery` of `path` (default for local clients: atomically materializes content-addressed PNG files in `$XDG_CACHE_HOME/muzaiten/artwork-files/` with `0700` permissions), `base64` (returns `bytes_b64` inline for remote transport without shared storage), or `auto`, reporting `ready`, `definitive_missing`, or `transient_missing` with `force_check` re-probing, size-aware extension thumbnails, `artwork-cache-clear`, and `artwork_updated` push invalidation events.
 

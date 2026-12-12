@@ -4312,9 +4312,130 @@ done:
     return ok;
 }
 
+static bool smoke_playlist_albums(mzt_renderer *rnd) {
+    int sockets[2] = {-1, -1};
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    bool ok = false;
+    const char *step = "setup";
+    char wire[8192];
+    if (!ui || !ipc || socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) ||
+        !mzt_ipc_attach_smoke_socket(ipc, sockets[0])) goto done;
+    sockets[0] = -1;
+    const int peer = sockets[1];
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    (void)smoke_peer_drain(peer, ipc, NULL, 0);
+    if (!smoke_peer_send_and_poll(peer, ipc,
+        "{\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":true,\"generation\":\"fixture\"}")) goto done;
+    (void)smoke_peer_drain_and_ack(peer, ipc, NULL, 0);
+    if (!mzt_ipc_fetch_library_albums(ipc, "album_artist", "", "", "year", "asc", 0, 2) ||
+        !mzt_ipc_fetch_playlists(ipc)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "library-albums"),
+        "\"ok\":true,\"playlist_editions\":true,\"revision\":12,\"total_count\":2,\"albums\":["
+        "{\"title\":\"Same\",\"album_artist\":\"One\",\"selection_key\":\"B\",\"track_count\":2},"
+        "{\"title\":\"Same\",\"album_artist\":\"One\",\"selection_key\":\"A\",\"track_count\":3}]") ||
+        !smoke_reply(peer, ipc, smoke_command_id(wire, "playlists-list"),
+        "\"ok\":true,\"revision\":4,\"playlists\":[{\"id\":17,\"core_id\":\"pl-17\"}]")) goto done;
+    mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+    ui->lib_focus_panel = MZT_LP_ALBUMS;
+    ui->layout.show_album_grid = true;
+    umber_frame frame;
+    gishur_box album;
+    mzt_ui_set_demo_mode(ui, true);
+    if (!mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+        !mzt_find_box(&ui->last_gframe, ID_ALBUM_TILE_BASE, &album)) goto done;
+    ui->album_cursor_idx = 1;
+    ui->popup_modal_rect = (mzt_popup_rect){20, 20, 540, 440, true};
+    ui->popup_add_pl_list_rect = (mzt_popup_rect){45, 100, 480, 300, true};
+    ui->popup_add_pl_new_rect = (mzt_popup_rect){45, 50, 480, 30, true};
+    step = "missing mark";
+    if (!mzt_album_mark_add(ui, "A") || !mzt_album_mark_add(ui, "gone")) goto done;
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_NONE);
+    if (ui->active_modal != MZT_MODAL_NONE) goto done;
+    mzt_album_mark_remove(ui, "gone");
+    if (!mzt_album_mark_add(ui, "B")) goto done;
+    step = "track pane owns its shortcut";
+    ui->lib_focus_panel = MZT_LP_TRACKS;
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_NONE);
+    if (ui->active_modal != MZT_MODAL_NONE) goto done;
+    ui->lib_focus_panel = MZT_LP_ALBUMS;
+    step = "cancel chooser and prompt";
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_NONE);
+    if (ui->active_modal != MZT_MODAL_ADD_TO_PLAYLIST) goto done;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    if (ui->active_modal != MZT_MODAL_NONE) goto done;
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_NONE);
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, 60, 60, 1);
+    if (ui->active_modal != MZT_MODAL_TEXT_PROMPT) goto done;
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_NONE);
+    send_text_ev(ui, ipc, "a");
+    if (ui->active_modal != MZT_MODAL_TEXT_PROMPT || strcmp(p6_text_input_text(&ui->modal_text_input), "a")) goto done;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    step = "selection drift";
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_NONE);
+    mzt_album_mark_remove(ui, "A");
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, 60, 110, 1);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (strstr(wire, "playlist-") || st->album_write_pending || !mzt_album_mark_add(ui, "A")) goto done;
+    step = "marked model order and delayed reply";
+    if (!mzt_ui_open_context_menu_at(ui, album.x + 8.0f, album.y + 8.0f, st) ||
+        !smoke_invoke_context_label(ui, ipc, "Add to Playlist...")) goto done;
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, 60, 110, 1);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t id = smoke_command_id(wire, "playlist-add-items");
+    if (!id || !st->album_write_pending || !strstr(wire, "\"albums\":[\"B\",\"A\"]") ||
+        !strstr(wire, "\"library_revision\":12") || !strstr(wire, "\"playlists_revision\":4") ||
+        !strstr(wire, "\"core_id\":\"pl-17\"") || strstr(wire, "\"paths\"") || strstr(wire, "queue-") ||
+        !smoke_reply(peer, ipc, id + 100, "\"ok\":true,\"added\":5") || !st->album_write_pending ||
+        !smoke_reply(peer, ipc, id, "\"ok\":false,\"error\":\"stale edition\"") ||
+        !st->notice_is_error || st->album_write_pending) goto done;
+    step = "current album and new playlist";
+    mzt_album_mark_clear(ui);
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_NONE);
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, 60, 60, 1);
+    send_text_ev(ui, ipc, "New");
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    id = smoke_command_id(wire, "playlist-create");
+    if (!id || !st->album_write_pending || !strstr(wire, "\"albums\":[\"A\"]") ||
+        !strstr(wire, "\"name\":\"New\"") || strstr(wire, "\"paths\"") ||
+        !smoke_reply(peer, ipc, id, "\"ok\":true,\"core_id\":\"new-id\",\"added\":3") ||
+        st->notice_is_error || !strstr(st->notice_text, "Added 3 tracks") || st->album_write_pending) goto done;
+    step = "stale destination";
+    if (!mzt_ipc_fetch_playlists(ipc)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "playlists-list"),
+        "\"ok\":true,\"revision\":5,\"playlists\":[{\"id\":17,\"core_id\":\"pl-17\"}]")) goto done;
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_NONE);
+    if (!mzt_ipc_fetch_playlists(ipc)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "playlists-list"),
+        "\"ok\":true,\"revision\":6,\"playlists\":[{\"id\":21,\"core_id\":\"other\"}]")) goto done;
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, 60, 110, 1);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (strstr(wire, "playlist-add-items") || st->album_write_pending) goto done;
+    step = "disconnect";
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_NONE);
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, 60, 110, 1);
+    if (!st->album_write_pending) goto done;
+    close(peer);
+    sockets[1] = -1;
+    mzt_ipc_poll(ipc, 0);
+    ok = !st->album_write_pending && st->notice_is_error;
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: album playlist failed at %s\n", step);
+    if (sockets[0] >= 0) close(sockets[0]);
+    if (sockets[1] >= 0) close(sockets[1]);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
 bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                              int width, int height, const char *layout_roundtrip_path) {
     if (ui == NULL || ipc == NULL || rnd == NULL) return false;
+    if (!smoke_playlist_albums(rnd)) return false;
     if (!smoke_wheel_surfaces(rnd, ipc)) return false;
     if (!smoke_ipc_instance_ids()) {
         fprintf(stderr, "smoke-layout: IPC instance identity or command sequence failed\n");

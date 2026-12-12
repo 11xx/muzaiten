@@ -348,7 +348,7 @@ struct RuntimeFixture {
     bool hasPrevRuntimeDir = false;
     QProcess process;
 
-    bool seed()
+    bool seed(bool sameTitle = false)
     {
         if (!tempDir.isValid()) return false;
         const QDir root(tempDir.path());
@@ -432,7 +432,7 @@ struct RuntimeFixture {
                                    QStringLiteral("Artist Alpha"), QStringLiteral("Album One"), QStringLiteral("2021"),
                                    2, 3000, QStringLiteral("Ambient"));
         const Track t3 = makeTrack(track3Path, QStringLiteral("Neon Drift"), QStringLiteral("Artist Beta"),
-                                   QStringLiteral("Artist Beta"), QStringLiteral("Album Two"), QStringLiteral("2023"),
+                                   QStringLiteral("Artist Beta"), sameTitle ? QStringLiteral("Album One") : QStringLiteral("Album Two"), QStringLiteral("2023"),
                                    1, 2500, QStringLiteral("Electronic"));
 
         {
@@ -861,6 +861,8 @@ private slots:
     void pausedExtensionQueueRecovery();
     void playlistActivationSkipsUnplayableRows();
     void completeCorePlaylistInputs();
+    void playlistEditions_data();
+    void playlistEditions();
     void importedPlaylistLifecycle_data();
     void importedPlaylistLifecycle();
     void slice2ParityLegacy();
@@ -2606,6 +2608,133 @@ void RuntimeIpcV2Test::completeCorePlaylistInputs()
     QVERIFY(!ok(client.request(u"playlist-undo"_s, target)));
     QVERIFY(ok(client.request(u"playlist-redo"_s, target)));
     QCOMPARE(rows(), after);
+}
+
+void RuntimeIpcV2Test::playlistEditions_data()
+{
+    QTest::addColumn<bool>("core");
+    QTest::addColumn<bool>("mapped");
+    QTest::newRow("legacy") << false << false;
+    QTest::newRow("heap") << true << false;
+    QTest::newRow("mapped") << true << true;
+}
+
+void RuntimeIpcV2Test::playlistEditions()
+{
+    using namespace Qt::StringLiterals;
+    QFETCH(bool, core);
+    QFETCH(bool, mapped);
+    RuntimeFixture fx;
+    QVERIFY(core ? fx.seedCore() : fx.seed(true));
+    if (core) {
+        QVERIFY(writeTaggedWav(fx.track3Path, "Cobalt", "Artist Alpha", "Artist Alpha", "Album One",
+                               "2022", "1/2", 2000, 0x33));
+        QVERIFY(writeTaggedWav(fx.track4Path, "Dusk", "Artist Alpha", "Artist Alpha", "Album One",
+                               "2022", "2/2", 2200, 0x44));
+    }
+    QVERIFY(fx.start());
+    JsonIpcClient client;
+    QVERIFY(client.connectTo(fx.socketPath));
+    const auto ok = [](const QJsonObject &r) { return r.value(u"ok"_s).toBool(); };
+    const auto hello = client.request(u"hello"_s, {{u"client_id"_s, u"edition-test"_s}, {u"access_tier"_s, u"admin"_s}});
+    QVERIFY(ok(hello));
+    if (core) {
+        QVERIFY(ok(client.request(u"library-scan-start"_s)));
+        QVERIFY(QTest::qWaitFor([&] {
+            const auto status = client.request(u"library-scan-status"_s);
+            return ok(status) && status.value(u"idle"_s).toBool() && !status.value(u"running"_s).toBool() && status.value(u"last_outcome"_s).isObject();
+        }, 15000));
+        if (mapped) {
+            QVERIFY(ok(client.request(u"search-query"_s, {{u"query"_s, u"aurora"_s}}, 15000)));
+            QVERIFY(QFileInfo::exists(fx.stateRoot + u"/cache/projections/catalogue-"_s + fx.coreGeneration + u".idx"_s));
+        }
+    }
+    const auto page = client.request(u"library-albums"_s, {{u"sort"_s, u"year"_s}, {u"limit"_s, 1}});
+    QVERIFY(page.value(u"playlist_editions"_s).toBool());
+    QCOMPARE(page.value(u"total_count"_s).toInt(), 2);
+    const auto second = client.request(u"library-albums"_s, {{u"sort"_s, u"year"_s}, {u"offset"_s, 1}});
+    const auto a = page.value(u"albums"_s).toArray().at(0).toObject();
+    const auto b = second.value(u"albums"_s).toArray().at(0).toObject();
+    QCOMPARE(a.value(u"title"_s), b.value(u"title"_s));
+    const auto key = u"selection_key"_s;
+    const auto artist = u"album_artist"_s;
+    QCOMPARE(a.value(key) != b.value(key), core);
+    const auto filtered = client.request(u"library-tracks"_s, {{u"filter"_s, u"Sunrise"_s}, {u"limit"_s, 1}});
+    QVERIFY(ok(filtered));
+    const auto queue = [&] { return client.request(u"status"_s).value(u"queue"_s).toObject().value(u"revision"_s); };
+    const auto originalQueue = queue();
+    QJsonObject args{{u"albums"_s, QJsonArray{b.value(key)}}, {u"album_artists"_s, QJsonArray{b.value(artist)}},
+                     {u"library_revision"_s, page.value(u"revision"_s)},
+                     {u"store_generation"_s, hello.value(u"generation"_s).toString()}, {u"name"_s, u"Editions"_s}};
+    const auto created = client.request(u"playlist-create"_s, args);
+    QVERIFY2(ok(created), qPrintable(QJsonDocument(created).toJson()));
+    const auto lists = [&] { return client.request(u"playlists-list"_s); };
+    const auto list = lists();
+    QCOMPARE(list.value(u"playlists"_s).toArray().size(), 1);
+    const auto pl = list.value(u"playlists"_s).toArray().first().toObject();
+    QJsonObject target{{u"id"_s, pl.value(u"id"_s)}, {u"core_id"_s, pl.value(u"core_id"_s)}};
+    const auto read = [&] { return client.request(u"playlist-tracks"_s, target).value(u"items"_s).toArray(); };
+    const auto paths = [](const QJsonArray &items) {
+        QStringList out;
+        for (const auto &item : items) out << item.toObject().value(u"track"_s).toObject().value(u"path"_s).toString();
+        return out;
+    };
+    QStringList edition{fx.track3Path};
+    if (core) edition << fx.track4Path;
+    const auto first = read();
+    QCOMPARE(paths(first), edition);
+    args.insert(u"albums"_s, QJsonArray{b.value(key), a.value(key)});
+    args.insert(u"album_artists"_s, QJsonArray{b.value(artist), a.value(artist)});
+    const auto add = [&](QJsonObject request) {
+        request.insert(u"id"_s, target.value(u"id"_s));
+        request.insert(u"core_id"_s, target.value(u"core_id"_s));
+        return client.request(u"playlist-add-items"_s, request);
+    };
+    args.insert(u"playlists_revision"_s, list.value(u"revision"_s));
+    for (const auto &invalid : QList<QPair<QString, QJsonValue>>{
+             {u"albums"_s, QJsonArray{b.value(key), u"missing"_s}},
+             {u"albums"_s, QJsonArray{b.value(key), QString{}}},
+             {u"albums"_s, QJsonArray{b.value(key), false}},
+             {u"albums"_s, QJsonArray{}}, {u"album_artists"_s, QJsonArray{}},
+             {u"library_revision"_s, 0}, {u"store_generation"_s, u"stale"_s},
+             {u"paths"_s, QJsonArray{fx.track1Path}}}) {
+        auto bad = args;
+        bad.insert(invalid.first, invalid.second);
+        QVERIFY(!ok(add(bad)));
+        QVERIFY(!ok(client.request(u"playlist-create"_s, bad)));
+    }
+    auto incomplete = args;
+    incomplete.remove(u"albums"_s);
+    QVERIFY(!ok(client.request(u"playlist-create"_s, incomplete)));
+    auto wrongTarget = args;
+    wrongTarget.insert(u"id"_s, pl.value(u"id"_s).toInteger() + 1);
+    wrongTarget.insert(u"core_id"_s, pl.value(u"core_id"_s));
+    QVERIFY(!ok(client.request(u"playlist-add-items"_s, wrongTarget)));
+    const auto refreshed = lists();
+    QCOMPARE(refreshed.value(u"playlists"_s).toArray(), list.value(u"playlists"_s).toArray());
+    QCOMPARE(read(), first);
+    // Make a fresh selection after the refusal cases, including any completed scan notifications.
+    const auto current = client.request(u"library-albums"_s, {{u"sort"_s, u"year"_s}});
+    const auto currentAlbums = current.value(u"albums"_s).toArray();
+    QCOMPARE(currentAlbums.size(), 2);
+    QCOMPARE(currentAlbums.first().toObject().value(key), a.value(key));
+    QCOMPARE(currentAlbums.last().toObject().value(key), b.value(key));
+    args.insert(u"library_revision"_s, current.value(u"revision"_s));
+    args.insert(u"playlists_revision"_s, refreshed.value(u"revision"_s));
+    const auto appended = add(args);
+    QVERIFY2(ok(appended), qPrintable(QJsonDocument(appended).toJson()));
+    const auto full = read();
+    QCOMPARE(paths(full), (edition + edition + QStringList{fx.track1Path, fx.track2Path}));
+    QSet<QJsonValue> ids;
+    for (const auto &item : full) ids.insert(item.toObject().value(core ? u"occurrence_id"_s : u"item_id"_s));
+    QCOMPARE(ids.size(), full.size());
+    QVERIFY(!ok(add(args)));
+    QCOMPARE(read(), full);
+    QVERIFY(ok(client.request(u"playlist-undo"_s, target)));
+    QCOMPARE(read(), first);
+    QVERIFY(ok(client.request(u"playlist-redo"_s, target)));
+    QCOMPARE(paths(read()), paths(full));
+    QCOMPARE(queue(), originalQueue);
 }
 
 void RuntimeIpcV2Test::importedPlaylistLifecycle_data()

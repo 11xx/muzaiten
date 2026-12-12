@@ -3149,7 +3149,7 @@ QJsonObject RuntimeIpcV2::handleLibraryAlbums(const QJsonObject &args)
     };
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto finish = [this, sharedReply, filter, field, descending, reverseGroups, offset, limit](
+    auto finish = [revision = m_libraryRevision, sharedReply, filter, field, descending, reverseGroups, offset, limit](
                       QVector<AlbumRow> rows) mutable {
         if (!filter.isEmpty()) {
             QVector<AlbumRow> matched;
@@ -3178,11 +3178,12 @@ QJsonObject RuntimeIpcV2::handleLibraryAlbums(const QJsonObject &args)
         }
         if (*sharedReply) {
             (*sharedReply)({
-                {QStringLiteral("revision"), static_cast<qint64>(m_libraryRevision)},
+                {QStringLiteral("revision"), static_cast<qint64>(revision)},
                 {QStringLiteral("total_count"), total},
                 {QStringLiteral("offset"), start},
                 {QStringLiteral("limit"), limit},
                 {QStringLiteral("has_more"), end < total},
+                {QStringLiteral("playlist_editions"), true},
                 {QStringLiteral("albums"), arr},
             });
         }
@@ -3206,7 +3207,7 @@ QJsonObject RuntimeIpcV2::handleLibraryAlbums(const QJsonObject &args)
         query.sortDescending = descending;
         query.reverseGroups = reverseGroups;
         reader->localCatalogue(ctx, 1, std::move(query),
-            [this, ctx, finish = std::move(finish), sharedReply, offset, limit](Async::Result<LibraryReader::CatalogueRows> res) mutable {
+            [revision = m_libraryRevision, ctx, finish = std::move(finish), sharedReply, offset, limit](Async::Result<LibraryReader::CatalogueRows> res) mutable {
                 ctx->deleteLater();
                 if (!res.ok() || !res.value) {
                     if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Library read failed") : res.error.message));
@@ -3225,11 +3226,12 @@ QJsonObject RuntimeIpcV2::handleLibraryAlbums(const QJsonObject &args)
                     }
                     if (*sharedReply) {
                         (*sharedReply)({
-                            {QStringLiteral("revision"), static_cast<qint64>(m_libraryRevision)},
+                            {QStringLiteral("revision"), static_cast<qint64>(revision)},
                             {QStringLiteral("total_count"), total},
                             {QStringLiteral("offset"), start},
                             {QStringLiteral("limit"), limit},
                             {QStringLiteral("has_more"), end < total},
+                            {QStringLiteral("playlist_editions"), true},
                             {QStringLiteral("albums"), arr},
                         });
                     }
@@ -7280,7 +7282,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistsList()
         auto *ctx = new QObject(this);
         ensureLibraryReader()->corePlaylists(
             ctx, 1, std::nullopt, /*includeItems=*/false,
-            [this, ctx, reply = std::move(reply)](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
+            [revision = m_playlistsRevision, ctx, reply = std::move(reply)](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
                 ctx->deleteLater();
                 if (!res.ok() || !res.value) {
                     reply(makeError(res.error.message.isEmpty() ? QStringLiteral("Playlists read failed") : res.error.message));
@@ -7291,7 +7293,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistsList()
                     arr.append(playlistSummaryToJson(pl, 0, /*isCore=*/true));
                 }
                 reply({
-                    {QStringLiteral("revision"), static_cast<qint64>(m_playlistsRevision)},
+                    {QStringLiteral("revision"), static_cast<qint64>(revision)},
                     {QStringLiteral("playlists"), arr},
                 });
             });
@@ -7435,6 +7437,75 @@ QJsonObject RuntimeIpcV2::handlePlaylistTracks(const QJsonObject &args)
     };
 }
 
+void RuntimeIpcV2::readPlaylistAlbums(const QJsonObject &args, bool create,
+    std::function<void(const QVector<Track> &, std::optional<std::uint64_t>)> apply, IpcServer::Reply reject)
+{
+    using namespace Qt::StringLiterals;
+    const auto current = [this, args, create] {
+        return args.value(u"store_generation"_s) == QJsonValue(m_core.ipcStoreGeneration())
+            && args.value(u"library_revision"_s).toInteger(-1) == static_cast<qint64>(m_libraryRevision)
+            && (create || args.value(u"playlists_revision"_s).toInteger(-1) == static_cast<qint64>(m_playlistsRevision));
+    };
+    const auto keys = args.value(u"albums"_s).toArray();
+    const auto artists = args.value(u"album_artists"_s).toArray();
+    if (keys.isEmpty() || keys.size() != artists.size() || args.contains(u"paths"_s) || args.contains(u"tracks"_s)) {
+        reject(makeError(u"Supply complete album selections"_s, u"invalid-request"_s));
+        return;
+    }
+    const bool core = bool(m_core.m_selectedHistory);
+    QStringList albums;
+    QSet<QPair<QString, QString>> seen;
+    for (qsizetype i = 0; i < keys.size(); ++i) {
+        const auto key = keys.at(i).toString();
+        const auto artist = artists.at(i).toString();
+        const auto identity = qMakePair(key, core ? QString{} : artist);
+        if (key.isEmpty() || key.contains(QChar::Null) || !artists.at(i).isString() || artist.contains(QChar::Null)
+            || seen.contains(identity)) {
+            reject(makeError(u"Invalid or duplicate album selection"_s, u"invalid-request"_s));
+            return;
+        }
+        seen.insert(identity);
+        albums.append(key);
+    }
+    if (!current()) {
+        reject(makeError(u"Library or playlist changed. Select again."_s, u"stale-selection"_s));
+        return;
+    }
+    auto *ctx = new QObject(this);
+    auto finish = [ctx, current, apply, reject](Async::Result<LibraryReader::CatalogueRows> result) {
+        ctx->deleteLater();
+        if (!result.ok() || !result.value || result.value->tracks.isEmpty() || !current()) {
+            reject(makeError(u"Album selection is incomplete or changed. Select again."_s, u"stale-selection"_s));
+            return;
+        }
+        apply(result.value->tracks, result.value->frontier);
+    };
+    auto *reader = ensureLibraryReader();
+    if (core) {
+        LibraryReader::CatalogueQuery query;
+        query.page = LibraryReader::CatalogueQuery::Page::PlaylistEditions;
+        query.albums = albums;
+        query.oneFilePerSlot = true;
+        query.showPlaceholders = m_core.m_state->setting(u"scan.guessedPlaceholders"_s, u"0"_s) == u"1"_s;
+        reader->localCatalogue(ctx, 1, std::move(query), std::move(finish));
+        return;
+    }
+    reader->read(ctx, 1, [albums, artists](LibraryReader::Stores &stores) {
+        LibraryReader::CatalogueRows rows;
+        QHash<QPair<QString, QString>, QVector<Track>> groups;
+        for (const auto &track : stores.library.allTracks(albums)) {
+            if (track.path.isEmpty()) return LibraryReader::CatalogueRows{};
+            groups[{track.albumTitle, track.albumArtistName}].append(track);
+        }
+        for (qsizetype i = 0; i < albums.size(); ++i) {
+            const auto group = groups.constFind({albums.at(i), artists.at(i).toString()});
+            if (group == groups.cend()) return LibraryReader::CatalogueRows{};
+            rows.tracks += *group;
+        }
+        return rows;
+    }, std::move(finish));
+}
+
 static bool corePlaylistPaths(const QJsonObject &args, QStringList &paths)
 {
     const auto input = args.value(QStringLiteral("paths"));
@@ -7454,19 +7525,52 @@ QJsonObject RuntimeIpcV2::handlePlaylistCreate(const QJsonObject &args)
         return makeError(QStringLiteral("playlist-create needs a non-empty \"name\""), QStringLiteral("invalid-request"));
     }
     const QString comment = args.value(QStringLiteral("comment")).toString();
+    const bool editions = args.contains(QStringLiteral("albums")) || args.contains(QStringLiteral("album_artists"));
+    if (editions && !m_core.m_selectedHistory) {
+        if (!m_core.m_playlistDb) return makeError(QStringLiteral("Playlist store is unavailable"));
+        auto permit = std::make_shared<bool>(true);
+        auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply([permit] { *permit = false; }) : IpcServer::Reply{};
+        if (!reply) {
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+            return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+        }
+        readPlaylistAlbums(args, true, [this, permit, name, comment, reply](const QVector<Track> &tracks, auto) {
+            if (!*permit) return;
+            auto &db = *m_core.m_playlistDb;
+            QVector<PlaylistItem> items;
+            for (const auto &track : tracks) items.append(playlistItemFromTrack(track));
+            if (!db.beginBatch()) {
+                reply(makeError(db.lastError()));
+                return;
+            }
+            const auto id = db.createPlaylist(name, comment);
+            if (!id || db.appendItems(id, items).size() != items.size() || !db.commitBatch()) {
+                const auto error = db.lastError();
+                db.rollbackBatch();
+                reply(makeError(error));
+                return;
+            }
+            notifyPlaylistsChanged();
+            reply({{QStringLiteral("id"), id}, {QStringLiteral("name"), name}, {QStringLiteral("comment"), comment},
+                   {QStringLiteral("added"), tracks.size()}, {QStringLiteral("is_core"), false}});
+        }, reply);
+        return {};
+    }
     if (m_core.m_selectedHistory) {
         if (!m_core.m_catalogueOwner) return makeError(QStringLiteral("Playlist store is unavailable"));
         QStringList paths;
         if (!corePlaylistPaths(args, paths))
             return makeError(QStringLiteral("Invalid playlist paths"), QStringLiteral("invalid-request"));
-        auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+        auto permit = std::make_shared<bool>(true);
+        auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply([permit] { *permit = false; }) : IpcServer::Reply{};
         if (!reply) {
             if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
         auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-        auto submitCreate = [this, name, comment, sharedReply](const QVector<Track> &tracks, std::optional<std::uint64_t> frontier) mutable {
+        auto submitCreate = [this, name, comment, sharedReply, permit](const QVector<Track> &tracks, std::optional<std::uint64_t> frontier) mutable {
             using namespace muzaiten::domain;
+            if (!*permit) return;
             CreatePlaylist cmd;
             cmd.name = name.toStdString();
             cmd.description = comment.toStdString();
@@ -7493,7 +7597,9 @@ QJsonObject RuntimeIpcV2::handlePlaylistCreate(const QJsonObject &args)
                 });
             if (!sent && *sharedReply) (*sharedReply)(makeError(QString::fromStdString(sent.error().detail)));
         };
-        if (paths.isEmpty()) {
+        if (editions) {
+            readPlaylistAlbums(args, true, std::move(submitCreate), *sharedReply);
+        } else if (paths.isEmpty()) {
             submitCreate({}, std::nullopt);
         } else {
             auto *ctx = new QObject(this);
@@ -7701,13 +7807,22 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
         || (action == Action::Comment && !comment.isString()))
         return makeError(QStringLiteral("Supply an item and a replacement or clear flag, or a comment to edit"), QStringLiteral("invalid-request"));
 
-    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    const bool editions = action == Action::Add
+        && (args.contains(QStringLiteral("albums")) || args.contains(QStringLiteral("album_artists")));
+    if (editions && (id <= 0 || core != !coreId.isEmpty()))
+        return makeError(QStringLiteral("Invalid playlist selection"), QStringLiteral("invalid-request"));
+    auto permit = std::make_shared<bool>(true);
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply([permit] { *permit = false; }) : IpcServer::Reply{};
     if (!reply) {
         if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
         return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
     }
     auto edit = [=, this](PlaylistUndoState before, std::optional<std::uint64_t> frontier) mutable {
         const auto &playlist = before.playlist;
+        if (editions && playlist.id != id) {
+            reply(makeError(QStringLiteral("Playlist changed"), QStringLiteral("stale-playlist")));
+            return;
+        }
         const QString key = core ? playlist.coreId : QString::number(playlist.id);
         if (action == Action::Export) {
             auto format = args.value(QStringLiteral("format")).toString().toLower();
@@ -7746,7 +7861,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
         const auto targetIndex = target - before.items.begin();
         QStringList paths;
         QVector<Track> legacyAdd;
-        if (action == Action::Add) {
+        if (action == Action::Add && !editions) {
             if (core) {
                 if (!corePlaylistPaths(args, paths)) {
                     reply(makeError(QStringLiteral("Invalid playlist paths"), QStringLiteral("invalid-request")));
@@ -8027,7 +8142,16 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
             finish(response);
         };
 
-        if (core && !paths.isEmpty()) {
+        if (editions) {
+            readPlaylistAlbums(args, false, [apply = std::move(apply), finish, permit, frontier]
+                (const QVector<Track> &tracks, auto readFrontier) mutable {
+                if (!*permit || frontier != readFrontier) {
+                    finish(makeError(QStringLiteral("Playlist changed"), QStringLiteral("stale-playlist")));
+                    return;
+                }
+                apply(tracks);
+            }, finish);
+        } else if (core && !paths.isEmpty()) {
             auto *ctx = new QObject(this);
             const auto lookup = action == Action::Add ? LibraryReader::PlaylistLookup::Occurrences
                                                       : LibraryReader::PlaylistLookup::Candidates;

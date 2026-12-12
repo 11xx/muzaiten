@@ -92,7 +92,13 @@ typedef struct mzt_lib_artist {
     int album_count;
 } mzt_lib_artist;
 
+typedef struct mzt_playlist_album {
+    char key[192];
+    char artist[192];
+} mzt_playlist_album;
+
 typedef struct mzt_lib_album {
+    bool invalid_playlist_key;
     int64_t id;
     char selection_key[192];
     char title[192];
@@ -1027,6 +1033,10 @@ typedef struct mzt_ipc_state {
     size_t lib_album_count;
     size_t lib_album_cap;
     int lib_album_total;
+    uint64_t lib_album_revision;
+    bool playlist_editions;
+    uint64_t playlist_list_revision, playlist_list_push;
+    bool album_write_pending;
     bool lib_albums_loaded;
     bool lib_albums_loading;
 
@@ -1477,6 +1487,8 @@ bool mzt_ipc_fetch_playlist_tracks(mzt_ipc *c, int64_t id, const char *core_id, 
 bool mzt_ipc_playlist_play(mzt_ipc *c, int64_t id, const char *core_id, int start_index);
 bool mzt_ipc_playlist_enqueue(mzt_ipc *c, int64_t id, const char *core_id, bool play_next);
 bool mzt_ipc_playlist_create(mzt_ipc *c, const char *name, const char *comment);
+bool mzt_ipc_playlist_albums(mzt_ipc *c, const mzt_playlist_album *albums, size_t count,
+                             const mzt_playlist_info *target, const char *name);
 bool mzt_ipc_playlist_create_with_paths(mzt_ipc *c, const char *name, const char *comment,
                                         const char *const *paths, size_t path_count);
 bool mzt_ipc_playlist_add_item(mzt_ipc *c, int64_t id, const char *core_id, const char *path);

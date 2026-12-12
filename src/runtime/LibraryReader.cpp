@@ -896,7 +896,8 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         }
         return result;
     }
-    DirectoryBudget budget{budgets.directoryMemoryBytes, QStringLiteral("local_catalogue_tracks"),
+    const bool editions = query.page == Page::PlaylistEditions;
+    DirectoryBudget budget{editions ? budgets.playlistMemoryBytes : budgets.directoryMemoryBytes, QStringLiteral("local_catalogue_tracks"),
         QStringLiteral("The selected track list exceeds the memory limit")};
     QSet<QString> acceptedKeys;
     const auto matchesSelectedFile = [&](const LocalDirectoryFile &file, const Track &expected) {
@@ -924,12 +925,12 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                     if (file.pending && query.oneFilePerSlot) return;
                     if (expected && !matchesSelectedFile(file, *expected)) return;
                     auto track = projectBrowseFile(file, source, album);
-                    if (acceptedKeys.contains(track.selectionKey())) return;
+                    if (!editions && acceptedKeys.contains(track.selectionKey())) return;
                     budget.accept(sizeof(Track) + 6 * source.path.size() + std::max<qint64>(file.archiveSize, 0));
-                    acceptedKeys.insert(track.selectionKey());
+                    if (!editions) acceptedKeys.insert(track.selectionKey());
                     if (!source.slot.isEmpty()) acceptedSlots.insert(source.slot);
                     result.tracks.push_back(std::move(track));
-                }, /*allowNewerVersion=*/true));
+                }, /*allowNewerVersion=*/!editions));
         };
         if (matchingIndices && !matchingIndices->isEmpty()) {
             for (const qsizetype idx : *matchingIndices) {
@@ -949,6 +950,36 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             });
         }
     };
+    if (editions) {
+        result.frontier = requireRead(core.installation()).frontier;
+        // One source per slot, in release order. A recording can occupy several slots.
+        const auto include = [&](const BrowseAlbum &album, const QString &key) {
+            if (album.display.selectionKey() != key || album.display.trackCount <= 0)
+                throw AsyncStoreRejection("Album edition is unavailable");
+            const auto start = result.tracks.size();
+            append(album, nullptr);
+            if (result.tracks.size() - start != album.display.trackCount)
+                throw AsyncStoreRejection("Album edition is incomplete");
+        };
+        for (const auto &key : query.albums) {
+            if (cancelled()) return {};
+            if (mappedBrowse) {
+                const auto index = mappedBrowse->findBrowseAlbum(key.toStdString());
+                if (!index) throw AsyncStoreRejection("Album edition is unavailable");
+                include(muzaiten::projections::browseAlbumFromSnapshot(*mappedBrowse, *index), key);
+            } else {
+                const auto it = owned.browse.albums.constFind(key);
+                if (it == owned.browse.albums.cend()) throw AsyncStoreRejection("Album edition is unavailable");
+                include(*it, key);
+            }
+        }
+        for (const auto &track : std::as_const(result.tracks)) {
+            if (track.path.isEmpty() || !track.localFile || track.localFile->id.isEmpty() ||
+                !track.localCatalogue || track.localCatalogue->recording.isEmpty())
+                throw AsyncStoreRejection("Album track has no local recording");
+        }
+        return result;
+    }
     const auto applyPendingRatings = [&](const QVector<std::pair<qsizetype, QString>> &pendingRatings) {
         if (cancelled() || pendingRatings.isEmpty()) return;
         std::vector<std::string> subjects;

@@ -53,6 +53,7 @@ typedef enum req_kind {
     REQ_PLAYLIST_TRACKS,
     REQ_SNAPSHOT_TRACKS,
     REQ_PLAYLIST_MUTATE,
+    REQ_PLAYLIST_ALBUMS,
     REQ_FILES_ROOTS,
     REQ_FILES_LIST,
     REQ_HISTORY_LIST,
@@ -754,8 +755,8 @@ static bool take_pending_by_id(mzt_ipc *c, uint64_t req_id, pending_req *out) {
             }
         }
     }
-    /* A backlog acknowledgement always requires its explicit v2 request ID. */
-    if (!req_id && c->pending[match].backlog_ids) return false;
+    /* Acknowledgements for these edits require their explicit v2 request ID. */
+    if (!req_id && (c->pending[match].backlog_ids || c->pending[match].kind == REQ_PLAYLIST_ALBUMS)) return false;
     *out = c->pending[match];
     if (match + 1U < c->pending_count) {
         memmove(&c->pending[match], &c->pending[match + 1U],
@@ -827,7 +828,12 @@ static void free_backlog_requests(mzt_ipc *c) {
     c->st.backlog_pending = 0;
 }
 
-static void interrupt_scrobbler_actions(mzt_ipc *c) {
+static void interrupt_pending_actions(mzt_ipc *c) {
+    if (c->st.album_write_pending) {
+        c->st.album_write_pending = false;
+        mzt_ipc_push_notice(c, "playlists", "Connection lost. Check the playlist before trying again.",
+                            NULL, true, false, 7000);
+    }
     if (c->st.backlog_pending) {
         free_backlog_requests(c);
         backlog_notice(c, "Connection lost. Check the backlog after reconnecting.", true);
@@ -856,7 +862,7 @@ static bool flush_tx(mzt_ipc *c) {
             snprintf(c->st.last_error, sizeof(c->st.last_error), "IPC write error: %s", strerror(errno));
             c->st.conn = MZT_CONN_ERROR;
             clear_detail_owners(c);
-            interrupt_scrobbler_actions(c);
+            interrupt_pending_actions(c);
             c->queue_slice_inflight = false;
             c->st.lib_artists_loading = false;
             c->st.lib_albums_loading = false;
@@ -2456,6 +2462,9 @@ static void apply_lib_albums_reply(mzt_ipc *c, const pending_req *pr, const mzt_
         s->lib_albums = na;
         s->lib_album_cap = ncap;
     }
+    const uint64_t revision = mzt_json_u64(mzt_json_get(msg, "revision"), 0);
+    s->lib_album_revision = !append || revision == s->lib_album_revision ? revision : 0;
+    s->playlist_editions = mzt_json_bool(mzt_json_get(msg, "playlist_editions"), false);
     s->lib_album_count = need;
     for (size_t i = 0; i < n; ++i) {
         const mzt_json *it = mzt_json_at(arr, i);
@@ -2463,8 +2472,13 @@ static void apply_lib_albums_reply(mzt_ipc *c, const pending_req *pr, const mzt_
         memset(dst, 0, sizeof(*dst));
         dst->id = mzt_json_i64(mzt_json_get(it, "id"), 0);
         copy_str(dst->title, sizeof(dst->title), mzt_json_str(mzt_json_get(it, "title"), ""));
-        copy_str(dst->selection_key, sizeof(dst->selection_key),
-                 mzt_json_str(mzt_json_get(it, "selection_key"), dst->title));
+        const mzt_json *key = mzt_json_get(it, "selection_key");
+        const mzt_json *artist = mzt_json_get(it, "album_artist");
+        const char *value = mzt_json_str(key, "");
+        dst->invalid_playlist_key = !value[0] || strlen(value) != mzt_json_len(key) ||
+            strlen(value) >= sizeof(dst->selection_key) || mzt_json_len(artist) >= sizeof(dst->album_artist) ||
+            strlen(mzt_json_str(artist, "")) != mzt_json_len(artist);
+        copy_str(dst->selection_key, sizeof(dst->selection_key), mzt_json_str(key, dst->title));
         copy_str(dst->album_artist, sizeof(dst->album_artist),
                  mzt_json_str(mzt_json_get(it, "album_artist"), ""));
         copy_str(dst->date, sizeof(dst->date), mzt_json_str(mzt_json_get(it, "date"), ""));
@@ -2909,12 +2923,18 @@ static void apply_playlists_list_reply(mzt_ipc *c, const mzt_json *msg) {
         s->playlists = np;
         s->playlist_cap = ncap;
     }
+    s->playlist_list_push = s->playlists_push_rev;
+    s->playlist_list_revision = mzt_json_u64(mzt_json_get(msg, "revision"), 0);
     s->playlist_count = n;
     for (size_t i = 0; i < n; ++i) {
         const mzt_json *it = mzt_json_at(arr, i);
         mzt_playlist_info *dst = &s->playlists[i];
         memset(dst, 0, sizeof(*dst));
         dst->id = mzt_json_i64(mzt_json_get(it, "id"), 0);
+        const mzt_json *core_id = mzt_json_get(it, "core_id");
+        if (mzt_json_len(core_id) >= sizeof(dst->core_id) ||
+            mzt_json_len(core_id) != strlen(mzt_json_str(core_id, "")))
+            s->playlist_list_revision = 0;
         copy_str(dst->core_id, sizeof(dst->core_id), mzt_json_str(mzt_json_get(it, "core_id"), ""));
         copy_str(dst->name, sizeof(dst->name), mzt_json_str(mzt_json_get(it, "name"), "Untitled"));
         copy_str(dst->comment, sizeof(dst->comment), mzt_json_str(mzt_json_get(it, "comment"), ""));
@@ -5878,6 +5898,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
     if (pr.kind == REQ_QUEUE) {
         c->queue_slice_inflight = false;
     }
+    if (pr.kind == REQ_PLAYLIST_ALBUMS) s->album_write_pending = false;
     if (pr.kind == REQ_SCROBBLER_CLEAR || pr.kind == REQ_SCROBBLER_RETRY || pr.kind == REQ_HISTORY_SCROBBLE) {
         if (!pr.backlog_ids) return true;
         --s->backlog_pending;
@@ -6336,6 +6357,24 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
     case REQ_SNAPSHOT_TRACKS:
         apply_snapshot_tracks_reply(c, &pr, msg);
         break;
+    case REQ_PLAYLIST_ALBUMS: {
+        const int64_t added = mzt_json_i64(mzt_json_get(msg, "added"), 0);
+        const char *core = mzt_json_str(mzt_json_get(msg, "core_id"), "");
+        const int64_t id = mzt_json_i64(mzt_json_get(msg, "id"), 0);
+        const bool target_ok = pr.aux_str[0] ? !strcmp(core, pr.aux_str) :
+            pr.aux_id > 0 ? id == pr.aux_id : id > 0 || core[0];
+        s->playlists_push_rev++;
+        if (!target_ok || added <= 0 || strcmp(pr.aux_key, s->store_generation)) {
+            mzt_ipc_push_notice(c, cmd_label, "Could not confirm the edit. Check the playlist.",
+                                NULL, true, false, 7000);
+        } else {
+            char message[96];
+            snprintf(message, sizeof(message), "Added %lld track%s to the playlist.", (long long)added,
+                     added == 1 ? "" : "s");
+            mzt_ipc_push_notice(c, cmd_label, message, NULL, false, false, 4000);
+        }
+        break;
+    }
     case REQ_PLAYLIST_MUTATE:
         s->playlists_push_rev++;
         break;
@@ -7088,6 +7127,10 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.scan_power[0] = 0;
     c->st.scan_show_placeholders = false;
     c->st.connection_generation++;
+    c->st.lib_album_revision = 0;
+    c->st.playlist_list_revision = 0;
+    c->st.playlists_loaded = false;
+    c->st.playlist_editions = false;
     c->st.store_generation[0] = 0;
     c->st.hello_done = false;
     c->st.protocol_version = 0;
@@ -7099,7 +7142,7 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.history_stats_summary[0] = '\0';
     c->scrobblers_refresh_serial = 0;
     c->scrobblers_refresh_needed = false;
-    interrupt_scrobbler_actions(c);
+    interrupt_pending_actions(c);
     c->st.scrobblers_offline = false;
     c->st.scrobblers_offline_known = false;
     c->st.scrobblers_read = MZT_READ_IDLE;
@@ -7731,7 +7774,7 @@ bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
                     snprintf(c->st.last_error, sizeof(c->st.last_error), "IPC server closed connection");
                     c->st.conn = MZT_CONN_DISCONNECTED;
                     clear_detail_owners(c);
-                    interrupt_scrobbler_actions(c);
+                    interrupt_pending_actions(c);
                     c->queue_slice_inflight = false;
                     c->st.lib_artists_loading = false;
                     c->st.lib_albums_loading = false;
@@ -7748,7 +7791,7 @@ bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
                     snprintf(c->st.last_error, sizeof(c->st.last_error), "IPC read error: %s", strerror(errno));
                     c->st.conn = MZT_CONN_ERROR;
                     clear_detail_owners(c);
-                    interrupt_scrobbler_actions(c);
+                    interrupt_pending_actions(c);
                     c->queue_slice_inflight = false;
                     c->st.lib_artists_loading = false;
                     c->st.lib_albums_loading = false;
@@ -9356,6 +9399,52 @@ bool mzt_ipc_playlist_enqueue(mzt_ipc *c, int64_t id, const char *core_id, bool 
         snprintf(args, sizeof(args), "{\"id\":%lld,\"play_next\":%s}", (long long)id, play_next ? "true" : "false");
     }
     return send_simple_action(c, "playlist-enqueue", args, REQ_ACTION);
+}
+
+bool mzt_ipc_playlist_albums(mzt_ipc *c, const mzt_playlist_album *albums, size_t count,
+                             const mzt_playlist_info *target, const char *name) {
+    if (!c || c->st.conn != MZT_CONN_CONNECTED || c->st.protocol_version < 2 ||
+        c->st.album_write_pending || !albums || !count) return false;
+    if (target) {
+        if (target->id <= 0 || (target->is_core && !target->core_id[0])) return false;
+    } else if (!name || !name[0] || !c->st.playlist_editions) {
+        /* A runtime without edition support could interpret this as an empty create. */
+        return false;
+    }
+    mzt_jbuf args = {0};
+    jbuf_append_raw(&args, "{\"albums\":[");
+    for (size_t i = 0; i < count; ++i) {
+        if (i) jbuf_append_raw(&args, ",");
+        jbuf_append_quoted(&args, albums[i].key);
+    }
+    jbuf_append_raw(&args, "],\"album_artists\":[");
+    for (size_t i = 0; i < count; ++i) {
+        if (i) jbuf_append_raw(&args, ",");
+        jbuf_append_quoted(&args, albums[i].artist);
+    }
+    jbuf_append_raw(&args, "],\"store_generation\":");
+    jbuf_append_quoted(&args, c->st.store_generation);
+    jbuf_append_raw(&args, ",\"library_revision\":");
+    jbuf_append_i64(&args, (int64_t)c->st.lib_album_revision);
+    if (target) {
+        jbuf_append_raw(&args, ",\"playlists_revision\":");
+        jbuf_append_i64(&args, (int64_t)c->st.playlist_list_revision);
+        jbuf_append_raw(&args, ",\"id\":");
+        jbuf_append_i64(&args, target->id);
+        if (target->core_id[0]) {
+            jbuf_append_raw(&args, ",\"core_id\":");
+            jbuf_append_quoted(&args, target->core_id);
+        }
+    } else {
+        jbuf_append_raw(&args, ",\"name\":");
+        jbuf_append_quoted(&args, name);
+    }
+    jbuf_append_raw(&args, "}");
+    const bool sent = !args.failed && send_dynamic_action_full(c, target ? "playlist-add-items" : "playlist-create",
+        args.data, REQ_PLAYLIST_ALBUMS, target ? target->id : 0, c->st.store_generation, target ? target->core_id : NULL);
+    jbuf_free(&args);
+    c->st.album_write_pending = sent;
+    return sent;
 }
 
 bool mzt_ipc_playlist_create_with_paths(mzt_ipc *c, const char *name, const char *comment,

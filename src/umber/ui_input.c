@@ -226,6 +226,98 @@ static void close_text_prompt_modal(mzt_ui *ui, SDL_Window *win) {
     mzt_sync_text_input_mode(ui, win);
 }
 
+/* Capture at menu opening or keypress. Marks follow model order, including offscreen tiles. */
+static void capture_playlist_albums(mzt_ui *ui, const mzt_ipc_state *st, const mzt_cat_album *clicked) {
+    ui->album_add.count = 0;
+    if (!st || st->conn != MZT_CONN_CONNECTED || st->album_write_pending) return;
+    const int cursor = clicked ? -1 : ui->album_cursor_idx;
+    for (int i = 0; i < ui->album_marked_count; ++i) {
+        const struct mzt_album_mark *mark = &ui->album_marked_keys[i];
+        if (!mark->identified || mark->revision != st->lib_album_revision ||
+            (mark->connection && mark->connection != st->connection_generation)) return;
+    }
+    const size_t wanted = ui->album_marked_count ? (size_t)ui->album_marked_count : 1U;
+    mzt_playlist_album *albums = calloc(wanted, sizeof(*albums));
+    if (!albums) return;
+    free(ui->album_add.albums);
+    ui->album_add.albums = albums;
+    size_t count = 0;
+    for (int i = 0; i < ui->catalog.album_count; ++i) {
+        const mzt_cat_album *a = &ui->catalog.albums[i];
+        if (ui->album_marked_count ? !mzt_album_is_marked(ui, a->selection_key) :
+            clicked ? a != clicked : i != cursor) continue;
+        if (count >= wanted || !a->selection_key[0] || a->invalid_playlist_key ||
+            a->library_revision != st->lib_album_revision) return;
+        if (a->connection_generation && a->connection_generation != st->connection_generation) return;
+        const char *artist = a->empty_album_artist ? "" : a->artist;
+        for (int j = 0; j < ui->album_marked_count; ++j) {
+            const struct mzt_album_mark *mark = &ui->album_marked_keys[j];
+            if (!strcmp(mark->key, a->selection_key) && strcmp(mark->artist, artist)) return;
+        }
+        cat_copy(albums[count].key, sizeof(albums[count].key), a->selection_key);
+        cat_copy(albums[count].artist, sizeof(albums[count].artist), artist);
+        ++count;
+    }
+    if (count != wanted) return;
+    ui->album_add.count = count;
+    ui->album_add.marks = ui->album_marked_count;
+    ui->album_add.cursor = cursor;
+    ui->album_add.connection = st->connection_generation;
+    ui->album_add.revision = st->lib_album_revision;
+    ui->album_add.push = st->library_push_rev;
+    cat_copy(ui->album_add.generation, sizeof(ui->album_add.generation), st->store_generation);
+}
+
+static bool playlist_albums_current(const mzt_ui *ui, const mzt_ipc_state *st) {
+    if (!st || st->conn != MZT_CONN_CONNECTED || !ui->album_add.count ||
+        ui->view != MZT_VIEW_LIBRARY || st->connection_generation != ui->album_add.connection ||
+        strcmp(st->store_generation, ui->album_add.generation) || st->library_push_rev != ui->album_add.push ||
+        st->lib_album_revision != ui->album_add.revision || ui->album_add.marks != ui->album_marked_count)
+        return false;
+    size_t n = 0;
+    for (int i = 0; i < ui->catalog.album_count; ++i) {
+        const mzt_cat_album *a = &ui->catalog.albums[i];
+        if (ui->album_add.marks) {
+            if (!mzt_album_is_marked(ui, a->selection_key)) continue;
+        } else if (ui->album_add.cursor >= 0) {
+            if (ui->album_cursor_idx != ui->album_add.cursor) return false;
+            if (i != ui->album_add.cursor) continue;
+        } else if (strcmp(a->selection_key, ui->album_add.albums[0].key) ||
+                   strcmp(a->empty_album_artist ? "" : a->artist, ui->album_add.albums[0].artist)) continue;
+        if (n >= ui->album_add.count || a->invalid_playlist_key ||
+            a->library_revision != ui->album_add.revision ||
+            strcmp(a->selection_key, ui->album_add.albums[n].key) ||
+            strcmp(a->empty_album_artist ? "" : a->artist, ui->album_add.albums[n].artist)) return false;
+        ++n;
+    }
+    return n == ui->album_add.count;
+}
+
+static void open_album_playlist_picker(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st) {
+    if (!playlist_albums_current(ui, st)) {
+        mzt_ui_set_notice(ui, "Select complete, current albums before adding to a playlist.");
+        return;
+    }
+    ui->modal_add_pl_path_count = 0;
+    ui->modal_add_pl_path[0] = 0;
+    const bool current = st->playlists_loaded && st->playlist_list_push == st->playlists_push_rev;
+    ui->album_add.list_revision = current ? st->playlist_list_revision : 0;
+    mzt_smooth_cancel(&ui->add_pl_smooth);
+    ui->add_pl_scroll_y = 0.0;
+    ui->active_modal = MZT_MODAL_ADD_TO_PLAYLIST;
+    if (!current) mzt_ipc_fetch_playlists(ipc);
+}
+
+static void submit_playlist_albums(mzt_ui *ui, mzt_ipc *ipc, const mzt_playlist_info *target, const char *name) {
+    const mzt_ipc_state *st = ipc ? mzt_ipc_get_state(ipc) : NULL;
+    const bool sent = playlist_albums_current(ui, st) &&
+        (!target || (st->playlists_loaded && st->playlist_list_push == st->playlists_push_rev &&
+                     ui->album_add.list_revision == st->playlist_list_revision)) &&
+        mzt_ipc_playlist_albums(ipc, ui->album_add.albums, ui->album_add.count, target, name);
+    ui->album_add.count = 0;
+    mzt_ui_set_notice(ui, sent ? "Adding albums to playlist..." : "Cannot add these albums. Refresh and try again.");
+}
+
 static bool commit_text_prompt_modal(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
     if (ui == NULL || ui->active_modal != MZT_MODAL_TEXT_PROMPT) return false;
     const char *raw = p6_text_input_text(&ui->modal_text_input);
@@ -253,6 +345,10 @@ static bool commit_text_prompt_modal(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) 
         mzt_ui_set_notice(ui, "Playlist created");
         break;
     case MZT_PROMPT_NEW_PLAYLIST_WITH_PATHS: {
+        if (ui->album_add.count) {
+            submit_playlist_albums(ui, ipc, NULL, trimmed);
+            break;
+        }
         size_t pc = (size_t)(ui->modal_add_pl_path_count > 0 ? ui->modal_add_pl_path_count : 0);
         const char **ptrs = pc > 0U ? (const char **)malloc(pc * sizeof(*ptrs)) : NULL;
         if (ptrs != NULL) {
@@ -2971,6 +3067,7 @@ bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_s
         int i = (int)(rhit - ID_ALBUM_TILE_BASE);
         int aidx = ui->vis_album_indices[i];
         const mzt_cat_album *al = (aidx >= 0 && aidx < ui->catalog.album_count) ? &ui->catalog.albums[aidx] : NULL;
+        if (al) capture_playlist_albums(ui, st, al);
         open_album_ctx_menu(ui, mx, my, al);
         return true;
     }
@@ -3285,32 +3382,9 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
         (void)queue_library_selection(ui, ipc, st, action, "", "", &album, 1U);
         return true;
     }
-    case CTX_ALBUM_ADD_PLAYLIST: {
-        const char **paths = NULL;
-        size_t cap = 16U, n = 0U;
-        paths = (const char **)malloc(cap * sizeof(*paths));
-        if (paths != NULL) {
-            for (int i = 0; i < ui->catalog.track_count; ++i) {
-                if (strcmp(ui->catalog.tracks[i].album, t_album) == 0 && ui->catalog.tracks[i].path[0] != '\0') {
-                    if (n >= cap) {
-                        cap *= 2U;
-                        const char **np = (const char **)realloc((void *)paths, cap * sizeof(*np));
-                        if (np == NULL) break;
-                        paths = np;
-                    }
-                    paths[n++] = ui->catalog.tracks[i].path;
-                }
-            }
-            if (n == 0U && t_path[0] != '\0') paths[n++] = t_path;
-            (void)mzt_ui_set_add_pl_paths(ui, paths, (int)n);
-            free((void *)paths);
-        }
-        mzt_smooth_cancel(&ui->add_pl_smooth);
-        ui->add_pl_scroll_y = 0.0;
-        ui->active_modal = MZT_MODAL_ADD_TO_PLAYLIST;
-        if (ipc != NULL && st != NULL && !st->playlists_loaded) mzt_ipc_fetch_playlists(ipc);
+    case CTX_ALBUM_ADD_PLAYLIST:
+        open_album_playlist_picker(ui, ipc, st);
         return true;
-    }
     case CTX_ALBUM_RADIO:
         if (ipc != NULL) mzt_ipc_start_radio(ipc, t_path[0] ? t_path : NULL);
         return true;
@@ -4791,6 +4865,13 @@ static bool handle_modal_click(mzt_ui *ui, float mx, float my, mzt_ipc *ipc, SDL
             double rel_y = (double)(my - ui->popup_add_pl_list_rect.y) + ui->add_pl_scroll_y;
             int idx = (int)floor(rel_y / 30.0);
             if (idx >= 0 && idx < n) {
+                if (ui->album_add.count) {
+                    if (use_ipc_pl) submit_playlist_albums(ui, ipc, &st->playlists[idx], NULL);
+                    else mzt_ui_set_notice(ui, "Playlist unavailable");
+                    ui->active_modal = MZT_MODAL_NONE;
+                    mzt_ui_cancel_modal_sb_drags(ui);
+                    return true;
+                }
                 if (ipc != NULL && use_ipc_pl && (size_t)idx < st->playlist_count) {
                     if (ui->modal_add_pl_path_count > 0 && ui->modal_add_pl_paths != NULL) {
                         size_t pc = (size_t)ui->modal_add_pl_path_count;
@@ -6512,43 +6593,6 @@ static bool lib_panel_is_visible(const mzt_ui *ui, mzt_lib_panel_id p) {
 static size_t library_collect_panel_paths(const mzt_ui *ui, const mzt_ipc_state *st, const char ***out_paths) {
     *out_paths = NULL;
     if (ui == NULL) return 0U;
-    if (ui->lib_focus_panel == MZT_LP_ALBUMS && ui->catalog.album_count > 0) {
-        size_t cap = 32U, n = 0U;
-        const char **arr = (const char **)malloc(cap * sizeof(*arr));
-        if (arr == NULL) return 0U;
-        bool use_marks = (ui->album_marked_count > 0);
-        int cur_idx = clamp_int(ui->album_cursor_idx, 0, ui->catalog.album_count - 1);
-        for (int ai = 0; ai < ui->catalog.album_count; ++ai) {
-            const mzt_cat_album *al = &ui->catalog.albums[ai];
-            const char *akey = al->selection_key[0] ? al->selection_key : al->album;
-            bool inc = use_marks ? mzt_album_is_marked(ui, akey) : (ai == cur_idx);
-            if (!inc) continue;
-            bool added_tr = false;
-            for (int ti = 0; ti < ui->catalog.track_count; ++ti) {
-                if (strcmp(ui->catalog.tracks[ti].album, al->album) == 0 && ui->catalog.tracks[ti].path[0] != '\0') {
-                    if (n >= cap) {
-                        cap *= 2U;
-                        const char **na = (const char **)realloc((void *)arr, cap * sizeof(*na));
-                        if (na == NULL) break;
-                        arr = na;
-                    }
-                    arr[n++] = ui->catalog.tracks[ti].path;
-                    added_tr = true;
-                }
-            }
-            if (!added_tr && al->sample_path[0] != '\0') {
-                if (n >= cap) {
-                    cap *= 2U;
-                    const char **na = (const char **)realloc((void *)arr, cap * sizeof(*na));
-                    if (na != NULL) arr = na;
-                }
-                if (n < cap) arr[n++] = al->sample_path;
-            }
-        }
-        if (n == 0U) { free((void *)arr); return 0U; }
-        *out_paths = arr;
-        return n;
-    }
     if (ui->lib_focus_panel == MZT_LP_ARTISTS && ui->selected_facet[0] != '\0') {
         size_t cap = 32U, n = 0U;
         const char **arr = (const char **)malloc(cap * sizeof(*arr));
@@ -6772,7 +6816,12 @@ static bool dispatch_scope_library(mzt_ui *ui, const char *act, mzt_ipc *ipc,
             }
             return true;
         }
-        if (ui->lib_focus_panel == MZT_LP_ALBUMS && ui->catalog.album_count > 0 && strcmp(act, "add_to_playlist") != 0) {
+        if (ui->lib_focus_panel == MZT_LP_ALBUMS && !strcmp(act, "add_to_playlist")) {
+            capture_playlist_albums(ui, st, NULL);
+            open_album_playlist_picker(ui, ipc, st);
+            return true;
+        }
+        if (ui->lib_focus_panel == MZT_LP_ALBUMS && ui->catalog.album_count > 0) {
             queue_marked_albums(ui, ipc, st, strcmp(act, "play_next") == 0 ? MZT_LIBRARY_QUEUE_NEXT : MZT_LIBRARY_QUEUE_APPEND);
             return true;
         }

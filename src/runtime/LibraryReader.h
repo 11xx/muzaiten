@@ -105,7 +105,7 @@ public:
         std::function<void(Async::Result<std::optional<PlaybackFile>>)> done);
 
     struct CatalogueQuery {
-        enum class Page { Artists, Albums, Tracks };
+        enum class Page { Artists, Albums, Tracks, PlaylistEditions };
         Page page;
         QString artist = {};
         QStringList albums = {};
@@ -130,6 +130,7 @@ public:
         QVector<Track> tracks;
         QVector<QString> albumRepresentativePaths;
         int totalCount = -1;
+        std::optional<std::uint64_t> frontier = {};
     };
 
     void localCatalogue(QObject *context, Async::Revision revision, CatalogueQuery query,

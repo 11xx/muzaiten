@@ -1963,6 +1963,7 @@ bool mzt_ui_ensure_vis_pl_sb(mzt_ui *ui, int need) {
 
 bool mzt_ui_set_add_pl_paths(mzt_ui *ui, const char *const *paths, int count) {
     if (ui == NULL) return false;
+    ui->album_add.count = 0;
     ui->modal_add_pl_path_count = 0;
     if (paths == NULL || count <= 0) return true;
     if (count > ui->modal_add_pl_path_cap) {
@@ -2664,6 +2665,7 @@ void mzt_ui_destroy(mzt_ui *ui) {
     mzt_rs_queue_cancel_action(ui);
     free(ui->pl_sb_entries);
     free(ui->vis_pl_sb_indices);
+    free(ui->album_add.albums);
     free(ui->modal_add_pl_paths);
     free(ui->vis_rows);
     free(ui->vis_facet_indices);
@@ -7389,7 +7391,7 @@ const mzt_hist_hit *mzt_hist_hit_at(const mzt_ui *ui, float mx, float my) {
 bool mzt_album_is_marked(const mzt_ui *ui, const char *key) {
     if (ui == NULL || key == NULL || key[0] == '\0') return false;
     for (int i = 0; i < ui->album_marked_count; ++i) {
-        if (strcmp(ui->album_marked_keys[i], key) == 0) return true;
+        if (strcmp(ui->album_marked_keys[i].key, key) == 0) return true;
     }
     return false;
 }
@@ -7400,22 +7402,37 @@ void mzt_album_mark_clear(mzt_ui *ui) {
 
 bool mzt_album_mark_add(mzt_ui *ui, const char *key) {
     if (ui == NULL || key == NULL || key[0] == '\0') return false;
+    if (strlen(key) >= sizeof(ui->album_marked_keys[0].key)) return false;
     if (mzt_album_is_marked(ui, key)) return true;
     if (ui->album_marked_count >= ui->album_marked_cap) {
         int ncap = ui->album_marked_cap == 0 ? 16 : ui->album_marked_cap * 2;
-        char (*nk)[256] = (char (*)[256])realloc(ui->album_marked_keys, (size_t)ncap * sizeof(*nk));
+        struct mzt_album_mark *nk = realloc(ui->album_marked_keys, (size_t)ncap * sizeof(*nk));
         if (nk == NULL) return false;
         ui->album_marked_keys = nk;
         ui->album_marked_cap = ncap;
     }
-    cat_copy(ui->album_marked_keys[ui->album_marked_count++], 256U, key);
+    struct mzt_album_mark *mark = &ui->album_marked_keys[ui->album_marked_count++];
+    *mark = (struct mzt_album_mark){0};
+    cat_copy(mark->key, sizeof(mark->key), key);
+    for (int i = 0; i < ui->catalog.album_count; ++i) {
+        const mzt_cat_album *album = &ui->catalog.albums[i];
+        if (strcmp(album->selection_key, key)) continue;
+        if (mark->identified || album->invalid_playlist_key) {
+            mark->identified = false;
+            break;
+        }
+        mark->identified = true;
+        mark->revision = album->library_revision;
+        mark->connection = album->connection_generation;
+        cat_copy(mark->artist, sizeof(mark->artist), album->empty_album_artist ? "" : album->artist);
+    }
     return true;
 }
 
 void mzt_album_mark_remove(mzt_ui *ui, const char *key) {
     if (ui == NULL || key == NULL || key[0] == '\0') return;
     for (int i = 0; i < ui->album_marked_count; ++i) {
-        if (strcmp(ui->album_marked_keys[i], key) == 0) {
+        if (strcmp(ui->album_marked_keys[i].key, key) == 0) {
             if (i + 1 < ui->album_marked_count) {
                 memmove(&ui->album_marked_keys[i], &ui->album_marked_keys[i + 1],
                         (size_t)(ui->album_marked_count - i - 1) * sizeof(ui->album_marked_keys[0]));
