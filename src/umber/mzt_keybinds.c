@@ -1668,6 +1668,17 @@ bool mzt_keybinds_migrate_legacy_json(mzt_keybinds *kb, const char *settings_jso
 
     /* Optional Qt view prefs migration */
     if (out_prefs != NULL) {
+        const char *sidebar = mzt_json_str(mzt_json_get(settings, "rightSidebar.view"), "");
+        if (*sidebar) {
+            mzt_json *view = mzt_json_parse(sidebar, strlen(sidebar));
+            const char *mode = mzt_json_str(mzt_json_get(view, "trackInfoOverflowMode"), "");
+            if (strcmp(mode, "scroll") == 0 || strcmp(mode, "truncate") == 0) {
+                out_prefs->has_ti_overflow_scroll = true;
+                out_prefs->ti_overflow_scroll = strcmp(mode, "scroll") == 0;
+                migrated_any = true;
+            }
+            mzt_json_free(view);
+        }
         const char *as_str = mzt_json_str(mzt_json_get(settings, "artistSidebar.view"), "");
         if (as_str[0] != '\0') {
             mzt_json *asj = mzt_json_parse(as_str, strlen(as_str));

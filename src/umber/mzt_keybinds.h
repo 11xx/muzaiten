@@ -85,6 +85,8 @@ typedef struct mzt_kb_match_result {
 
 /* Optional migrated view preferences extracted from Qt state.sqlite settings JSON. */
 typedef struct mzt_legacy_view_prefs {
+    bool has_ti_overflow_scroll;
+    bool ti_overflow_scroll;
     bool has_artists_group_by;
     char artists_group_by[32];
     bool has_artists_show_counts;

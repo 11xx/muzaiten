@@ -1139,6 +1139,7 @@ struct mzt_ui {
     char layout_path[PATH_MAX];
     char base_layout_sha256[65];
     bool layout_path_explicit;
+    bool allow_legacy_overflow;
     bool workspace_dirty_runtime;
 
     /* Declarative keybindings.dsl state & one-time legacy state.sqlite migration */

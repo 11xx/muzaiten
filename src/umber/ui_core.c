@@ -2873,6 +2873,7 @@ void mzt_ui_load_workspace_and_skin(mzt_ui *ui, const char *explicit_layout_path
     /* Declarative layouts own the view modes. A preset-only install can still
      * restore modes recorded by an older client. */
     bool legacy_modes = !has_preset_override && !wres.loaded_base_from_disk && !wres.applied_workspace_state;
+    ui->allow_legacy_overflow = legacy_modes && !ui->layout_path_explicit;
     if (ss != NULL && legacy_modes) {
         if (ss->has_library_explorer) ui->library_music_explorer = ss->library_explorer;
         if (ss->has_files_freeroam) ui->files_freeroam = ss->files_freeroam;
@@ -5716,6 +5717,7 @@ void mzt_refresh_active_theme(mzt_ui *ui) {
 
 void mzt_ui_apply_preset(mzt_ui *ui, mzt_preset preset, bool update_view) {
     if (ui == NULL) return;
+    ui->allow_legacy_overflow = false;
     mzt_theme_id keep_theme = ui->layout.theme;
     mzt_layout_apply_preset(&ui->layout, preset);
     ui->layout.theme = keep_theme;
@@ -5729,6 +5731,7 @@ void mzt_ui_apply_preset(mzt_ui *ui, mzt_preset preset, bool update_view) {
 void mzt_ui_set_layout(mzt_ui *ui, const mzt_layout_config *cfg, bool update_view) {
     if (ui == NULL || cfg == NULL) return;
     ui->layout = *cfg;
+    ui->allow_legacy_overflow = false;
     mzt_refresh_active_theme(ui);
     ui->bottom_bar_toggle.checked = ui->layout.player_bar_bottom;
     if (update_view) {
@@ -7759,6 +7762,10 @@ void mzt_ui_save_keybinds(mzt_ui *ui) {
 
 void mzt_ui_apply_legacy_view_prefs(mzt_ui *ui, const mzt_legacy_view_prefs *prefs) {
     if (ui == NULL || prefs == NULL) return;
+    if (ui->allow_legacy_overflow && prefs->has_ti_overflow_scroll) {
+        ui->layout.ti_overflow_scroll = prefs->ti_overflow_scroll;
+        ui->allow_legacy_overflow = false;
+    }
     if (prefs->has_artists_group_by) {
         cat_copy(ui->layout.artists_group_by, sizeof(ui->layout.artists_group_by), prefs->artists_group_by);
     }

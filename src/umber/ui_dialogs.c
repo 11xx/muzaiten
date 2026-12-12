@@ -6985,7 +6985,7 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         static const int DEF_TI_SZ[6] = {1, 0, 0, 0, 0, -1};
         cat_copy(d->ti_align_draft, sizeof(d->ti_align_draft), "left");
         d->ti_line_spacing_draft = 2;
-        d->ti_overflow_scroll_draft = false;
+        d->ti_overflow_scroll_draft = true;
         d->ti_vert_idx = 0;
         d->ti_line_justify = false;
         (void)p6_text_input_set_text(&d->inputs[0], " · ");
@@ -7014,6 +7014,7 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         cat_copy(ui->layout.ti_vert_align, sizeof(ui->layout.ti_vert_align), TI_VERT_KEYS[d->ti_vert_idx % 3]);
         ui->layout.ti_line_spacing = d->ti_line_spacing_draft;
         ui->layout.ti_overflow_scroll = d->ti_overflow_scroll_draft;
+        ui->allow_legacy_overflow = false;
         cat_copy(ui->layout.ti_separator, sizeof(ui->layout.ti_separator), p6_text_input_text(&d->inputs[0]));
         ui->layout.ti_item_spacing = d->ti_item_spacing;
         for (int i = 0; i < 6; ++i) {

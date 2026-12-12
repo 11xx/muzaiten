@@ -150,7 +150,7 @@ void mzt_layout_apply_preset(mzt_layout_config *cfg, mzt_preset preset) {
     snprintf(cfg->ti_align, sizeof(cfg->ti_align), "left");
     snprintf(cfg->ti_vert_align, sizeof(cfg->ti_vert_align), "top");
     cfg->ti_line_spacing = 2;
-    cfg->ti_overflow_scroll = false;
+    cfg->ti_overflow_scroll = true;
     snprintf(cfg->ti_separator, sizeof(cfg->ti_separator), " · ");
     cfg->ti_item_spacing = 1;
     static const int DEF_TI_OPACITY[6] = {90, 55, 55, 42, 42, 36};
