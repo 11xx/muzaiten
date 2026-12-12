@@ -117,7 +117,10 @@ def timing_stamps(lines):
                 "history_writer_open", "window_constructed", "show_done", "first_frame", "first_input_handled"}
     assert required <= stamps.keys(), required - stamps.keys()
     assert stamps["exec_origin"] == 0 < stamps["main"]
-    assert stamps["history_writer_open"] <= stamps["storage_ready"] <= stamps["recovery_ready"]
+    pair = ("history_writer_open", "pair_start", "pair_receipt_count_start", "pair_receipt_count_done",
+            "pair_event_check_start", "pair_event_count_done", "pair_event_check_done", "pair_baseline_done",
+            "pair_recovered", "storage_ready", "recovery_ready")
+    assert all(stamps[a] <= stamps[b] for a, b in zip(pair, pair[1:])), stamps
     assert stamps["show_done"] < stamps["runtime_start"] and stamps["first_frame"] < stamps["storage_ready"]
     assert stamps["recovery_ready"] <= stamps["queue_restored"] <= stamps["runtime_ready"]
     return stamps
@@ -216,8 +219,8 @@ def main():
             elif args.probe == "queue":
                 assert 0 < warmup["observation_prepares"] < 100, warmup
             elif args.probe == "source":
-                # A clean second process must reuse the index. Changing the main file stamp
-                # must force a validated rebuild from the authoritative groups.
+                # Clean launches skip the scan. A changed file stamp requires
+                # checking all authoritative groups before reusing the index.
                 sample, _, _ = launch(env, state, count_comparisons=True)
                 assert sample["source_scans"] == 0, sample
                 index, = case.root.glob("cache/projections/source-index-*.idx")
@@ -229,9 +232,16 @@ def main():
                 corrupt, _, _ = launch(env, state, count_comparisons=True)
                 assert corrupt["source_scans"] > 0, corrupt
                 core = state.parents[2] / "core.sqlite"
+                rebuilt = index.stat()
                 os.utime(core)
                 stale, _, _ = launch(env, state, count_comparisons=True)
-                assert stale["source_scans"] > 0, stale
+                assert stale["source_scans"] > 0 and os.path.samestat(rebuilt, index.stat()), stale
+                checked, _, _ = launch(env, state, count_comparisons=True)
+                assert checked["source_scans"] == 0, checked
+                receipt = index.with_name(index.name + ".checked")
+                receipt.write_bytes(b"corrupt")
+                rechecked, _, _ = launch(env, state, count_comparisons=True)
+                assert rechecked["source_scans"] > 0, rechecked
                 evidence.update(reopen_scans=sample["source_scans"], corrupt_scans=corrupt["source_scans"],
                                 stale_scans=stale["source_scans"])
             args.result.write_text(json.dumps(evidence, indent=2) + "\n")

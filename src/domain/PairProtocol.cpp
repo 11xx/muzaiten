@@ -1,4 +1,5 @@
 #include "domain/PairProtocol.h"
+#include "core/StartupTiming.h"
 #include "domain/CoreSchema.h"
 #include "domain/PortableReadBarrier.h"
 
@@ -673,6 +674,7 @@ std::optional<WriteWitness> PairProtocol::currentCoreWitness(const CoreStore &co
 
 void PairProtocol::start(CoreStore &core, const HistoryCall &history)
 {
+    StartupTiming::mark("pair_start");
     const auto &db = sql(core);
     const auto own = readWitness(db, readInstallation(db).writerOrigin);
     const bool bound = pragma(db, "SELECT count(*) FROM ops_pair_progress");
@@ -686,13 +688,17 @@ void PairProtocol::start(CoreStore &core, const HistoryCall &history)
         peer = readWitness(other, checkedResult(store.installation()).writerOrigin);
         checkPeer(own, other, peer);
         applied = lastReceipt(other);
+        StartupTiming::mark("pair_receipt_count_start");
         if (applied != pragma(other, "SELECT count(*) FROM ops_pair_receipt"))
             recovery("History receipt sequence has a hole");
+        StartupTiming::mark("pair_receipt_count_done");
     });
     checkPeer(peer, db, own);
     const auto state = bound ? progress(db, peer.own.origin) : Progress{};
+    StartupTiming::mark("pair_event_check_start");
     if (pragma(db, "PRAGMA user_version") >= pairEventIndexSchemaVersion) {
         const auto total = pragma(db, "SELECT count(*) FROM ops_pair_event");
+        StartupTiming::mark("pair_event_count_done");
         if (total != admitted || state.settled > admitted)
             recovery("Core event sequence has a hole or a mismatched settlement");
         if (Query(db, "SELECT 1 FROM ops_pair_event WHERE state=0 AND seq<=?1 LIMIT 1", state.settled).next()
@@ -707,6 +713,7 @@ void PairProtocol::start(CoreStore &core, const HistoryCall &history)
             || ledger.integer(2) != state.settled || ledger.integer(3) != state.quarantined)
             recovery("Core event sequence has a hole or a mismatched settlement");
     }
+    StartupTiming::mark("pair_event_check_done");
     const auto tips = checkedWatermarks(db, state.settled, admitted, applied);
     history([&](HistoryStore &store) {
         const auto &other = sql(store);
@@ -719,6 +726,7 @@ void PairProtocol::start(CoreStore &core, const HistoryCall &history)
         tx.commit();
     }
     baseline(db, own, peer.own);
+    StartupTiming::mark("pair_baseline_done");
     recover(core, history);
 }
 

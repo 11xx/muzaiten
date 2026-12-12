@@ -121,6 +121,16 @@ def middle_wal(app, env, state, root):
         index, = root.glob("cache/projections/source-index-*.idx")
         group, = db.execute("SELECT canonical FROM ops_source_group LIMIT 1").fetchone()
         assert group.encode() in index.read_bytes()
+        # Queue churn leaves the persisted groups identical. Retain the
+        # checksummed mapping even when the catalogue revision also advances.
+        original = index.stat()
+        with db:
+            updated = db.execute("UPDATE ops_queue_doc SET saved_at=saved_at+1 WHERE role='current' AND retired=0")
+            assert updated.rowcount == 1
+            db.execute("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1")
+        code, phases = until_phase(app, env, "source_index_ready", signal.SIGKILL)
+        assert code == -signal.SIGKILL and "source_index_cache_hit" in phases, phases
+        assert os.path.samestat(original, index.stat())
         stat = wal.stat()
         before = wal.read_bytes()
         main = core.stat(), hashlib.sha256(core.read_bytes()).digest()
@@ -142,4 +152,19 @@ def middle_wal(app, env, state, root):
                       removed_group_absent=group.encode() not in index.read_bytes())
         print(result, flush=True)
         assert code == -signal.SIGKILL and not result["cache_hit"] and result["removed_group_absent"], result
+        # A same-length, same-revision edit can hide in the middle of a reused WAL.
+        recording, body = db.execute("""SELECT canonical,body FROM ops_source_group
+            WHERE instr(body,cast('/synthetic-media/' AS BLOB))>0 LIMIT 1""").fetchone()
+        replacement = body.replace(b"/synthetic-media/", b"/alternate-media/")
+        assert len(replacement) == len(body) and body in index.read_bytes()
+        unchanged = db.execute("SELECT * FROM ops_catalogue_revision").fetchone()
+        with db:
+            db.execute("UPDATE ops_source_group SET body=? WHERE canonical=?", (replacement, recording))
+        os.utime(wal, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        edited = wal.read_bytes()
+        assert len(edited) == len(after) and edited[:64] == after[:64] and edited[-64:] == after[-64:]
+        assert db.execute("SELECT * FROM ops_catalogue_revision").fetchone() == unchanged
+        code, phases = until_phase(app, env, "source_index_ready", signal.SIGKILL)
+        assert code == -signal.SIGKILL and "source_index_cache_miss" in phases, phases
+        assert replacement in index.read_bytes()
         return result

@@ -17,6 +17,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <sys/stat.h>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -799,64 +800,135 @@ void SourceIndexWriter::publish(std::shared_ptr<PublishedSources> published, con
     };
 
     Transaction read(db, false);
-    std::string stamp;
+    std::string scope, legacyScope, stamp;
+    bool checkpointed = false;
     if (!cachePath.isEmpty() && !dbPath.isEmpty()) {
-        Query meta(db, R"(SELECT printf('%s|%s|%lld|%lld|%d|%d|%d|%s',
-            local_generation,writer_origin,frontier,revision,application_id,user_version,schema_version,
-            (SELECT token FROM ops_stamp ORDER BY serial DESC LIMIT 1))
+        Query meta(db, R"(SELECT printf('sources2|%s|%s|%d|%d|%d|',
+            hex(local_generation),hex(writer_origin),application_id,user_version,schema_version),
+            printf('%lld|%lld|%s',frontier,revision,(SELECT hex(token) FROM ops_stamp ORDER BY serial DESC LIMIT 1)),
+            printf('|%s|%s|',local_generation,writer_origin)
             FROM core_meta JOIN ops_catalogue_revision USING(singleton)
             CROSS JOIN pragma_application_id CROSS JOIN pragma_user_version CROSS JOIN pragma_schema_version
             WHERE singleton=1 AND typeof(revision)='integer' AND revision>=0)");
         if (meta.next()) {
-            // The SQLite snapshot supplies freshness. The file stamp also rejects
-            // replacement files and invalidates mappings after external maintenance.
-            stamp = projections::sqliteFileStamp(dbPath);
-            if (!stamp.empty()) {
-                stamp.push_back('|');
-                stamp.append(meta.text(0));
+            const auto file = projections::sqliteFileStamp(dbPath);
+            const char *path = sqlite3_db_filename(db.get(), "main");
+            struct stat mainFile{}, wal{};
+            if (!file.empty() && path && ::stat(path, &mainFile) == 0) {
+                scope = meta.text(0);
+                legacyScope = meta.text(2);
+                stamp = scope + file + "|" + std::to_string(mainFile.st_ctim.tv_sec) + "."
+                    + std::to_string(mainFile.st_ctim.tv_nsec) + "|";
+                stamp.append(meta.text(1));
+                // A reused WAL can change in the middle without changing its sampled ends.
+                checkpointed = ::stat((std::string(path) + "-wal").c_str(), &wal) == 0 && wal.st_size == 0;
             }
         }
     }
 
     bool loadedFromMap = false;
     bool mappingEnabled = true;
+    // A successful comparison can certify a new checkpoint without rewriting
+    // the large immutable index. Bind the receipt to both the index and the
+    // checkpoint. Missing, torn or stale receipts only force another scan.
+    constexpr std::array<char, 8> receiptMagic{'M', 'Z', 'T', 'S', 'R', 'O', 'K', 0};
+    const auto receiptPath = cachePath + QStringLiteral(".checked");
+    std::string receipt;
+    std::shared_ptr<Base> candidate;
     if (!stamp.empty()) {
         auto opened = projections::openMappedProjection(cachePath, Base::kMagic, Base::kFormatVersion,
-            {.expectedStamp = stamp, .verifyPayloadChecksum = true});
+            {.expectedStamp = {}, .verifyPayloadChecksum = true});
         mappingEnabled = opened.failure != projections::OpenFailure::DisabledByEnv;
-        if (opened && base->bindMapped(std::move(opened.snapshot))) {
-            loadedFromMap = true;
+        if (opened) {
+            const auto prior = opened.snapshot->stamp();
+            const auto separator = prior.find('|');
+            const bool legacy = prior.starts_with("v1:") && separator != prior.npos
+                && prior.substr(separator).starts_with(legacyScope);
+            if ((legacy || prior.starts_with(scope)) && base->bindMapped(std::move(opened.snapshot))) {
+                loadedFromMap = checkpointed && prior == stamp;
+                if (!loadedFromMap && checkpointed) {
+                    receipt = stamp + "|" + std::to_string(base->mapped->payloadChecksum()) + "|";
+                    receipt.append(prior);
+                    loadedFromMap = bool(projections::openMappedProjection(receiptPath, receiptMagic, 1,
+                        {.expectedStamp = receipt, .verifyPayloadChecksum = true}));
+                }
+                if (!loadedFromMap) candidate = std::exchange(base, std::make_shared<Base>());
+            }
         }
     }
 
-    StartupTiming::mark(loadedFromMap ? "source_index_cache_hit" : "source_index_cache_miss");
-    if (!loadedFromMap) {
-        {
-            Query rows(db, "SELECT canonical,body FROM ops_source_group");
-            while (rows.next()) {
-                checkCancelled(cancelled);
-                const auto canonical = rows.text(0);
-                const auto body = rows.bytes(1);
-                if (body.size() > std::numeric_limits<std::uint32_t>::max()) invalidProjection();
-                if (base->groups.size() >= std::numeric_limits<std::uint32_t>::max()) invalidProjection();
-                const auto groupIndex = static_cast<std::uint32_t>(base->groups.size());
-                const auto [canonOff, canonSize] = appendString(canonical);
-                const std::uint64_t bodyOff = base->blobs.size();
-                base->blobs.insert(base->blobs.end(), body.begin(), body.end());
-                base->groups.push_back({canonOff, bodyOff, canonSize, static_cast<std::uint32_t>(body.size())});
+    if (loadedFromMap) {
+        StartupTiming::mark("source_index_cache_hit");
+    } else {
+        if (!candidate) StartupTiming::mark("source_index_cache_miss");
+        const auto appendGroup = [&](std::string_view canonical, ByteView body) {
+            if (body.size() > std::numeric_limits<std::uint32_t>::max()) invalidProjection();
+            if (base->groups.size() >= std::numeric_limits<std::uint32_t>::max()) invalidProjection();
+            const auto groupIndex = static_cast<std::uint32_t>(base->groups.size());
+            const auto [canonOff, canonSize] = appendString(canonical);
+            const std::uint64_t bodyOff = base->blobs.size();
+            base->blobs.insert(base->blobs.end(), body.begin(), body.end());
+            base->groups.push_back({canonOff, bodyOff, canonSize, static_cast<std::uint32_t>(body.size())});
+            validateSourceGroup(canonical, body, [&](std::string_view member) {
+                if (member == canonical) {
+                    base->members.push_back({fnv1a64(member), canonOff, canonSize, groupIndex});
+                } else {
+                    const auto [mOff, mSize] = appendString(member);
+                    base->members.push_back({fnv1a64(member), mOff, mSize, groupIndex});
+                }
+            });
+        };
 
-                validateSourceGroup(canonical, body, [&](std::string_view member) {
-                    if (member == canonical) {
-                        base->members.push_back({fnv1a64(member), canonOff, canonSize, groupIndex});
-                    } else {
-                        const auto [mOff, mSize] = appendString(member);
-                        base->members.push_back({fnv1a64(member), mOff, mSize, groupIndex});
+        // Queue writes, checkpoints and copies can change the file stamp without
+        // changing any groups. Revision equality alone cannot distinguish forks.
+        // Compare the complete projection input in this read transaction. On
+        // divergence, recover the verified prefix without a second SQLite scan.
+        std::size_t matched = 0;
+        const auto rebuildPrefix = [&] {
+            StartupTiming::mark("source_index_cache_miss");
+            for (std::size_t i = 0; i < matched; ++i) {
+                checkCancelled(cancelled);
+                const auto &slot = candidate->groupsView[i];
+                appendGroup(candidate->stringAt(slot.canonicalOffset, slot.canonicalSize),
+                    candidate->blobAt(slot.bodyOffset, slot.bodySize));
+            }
+            candidate.reset();
+        };
+        Query rows(db, "SELECT canonical,body FROM ops_source_group");
+        while (rows.next()) {
+            checkCancelled(cancelled);
+            if (rows.type(0) != SQLITE_TEXT || rows.type(1) != SQLITE_BLOB) invalidProjection();
+            const auto canonical = rows.text(0);
+            const auto body = rows.bytes(1);
+            if (candidate) {
+                if (matched < candidate->groupsView.size()) {
+                    const auto &slot = candidate->groupsView[matched];
+                    if (canonical == candidate->stringAt(slot.canonicalOffset, slot.canonicalSize)
+                        && std::ranges::equal(body, candidate->blobAt(slot.bodyOffset, slot.bodySize))) {
+                        ++matched;
+                        continue;
                     }
-                });
+                }
+                rebuildPrefix();
+            }
+            appendGroup(canonical, body);
+        }
+        if (candidate) {
+            if (matched == candidate->groupsView.size()) {
+                StartupTiming::mark("source_index_cache_hit");
+                base = std::move(candidate);
+                loadedFromMap = true;
+                checkCancelled(cancelled);
+                if (!receipt.empty() && projections::isPathMmapSafe(receiptPath))
+                    (void)projections::writeMappedProjection(receiptPath, receiptMagic, 1, receipt, {});
+            } else {
+                rebuildPrefix();
             }
         }
         checkCancelled(cancelled);
+    }
 
+    if (!loadedFromMap) {
         base->bindHeap();
         std::sort(base->members.begin(), base->members.end(),
             [&](const Base::MemberEntry &a, const Base::MemberEntry &b) {
