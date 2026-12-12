@@ -189,8 +189,18 @@ PlaylistOccurrenceInput playlistInput(const PlaylistItem &item, bool replaceMatc
 
 QString representablePath(std::string_view native)
 {
-    const QByteArrayView bytes(native.data(), static_cast<qsizetype>(native.size()));
-    const auto path = QFile::decodeName(bytes.toByteArray());
+    if (native.empty()) return {};
+    bool pureAscii = true;
+    for (const char ch : native) {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (byte == 0 || byte >= 0x80) {
+            pureAscii = false;
+            break;
+        }
+    }
+    if (pureAscii) return QString::fromLatin1(native.data(), static_cast<qsizetype>(native.size()));
+    const QByteArray bytes = QByteArray::fromRawData(native.data(), static_cast<qsizetype>(native.size()));
+    const auto path = QFile::decodeName(bytes);
     return QFile::encodeName(path) == bytes ? path : QString{};
 }
 
@@ -478,8 +488,8 @@ struct BrowseBudget {
     }
 };
 
-EditionSummary summarizeLayoutOnly(const Value &layout, CoreStore &core, ArtistAliasLookup &aliases,
-    const std::function<bool()> &cancelled)
+EditionSummary summarizeLayoutSlot(const Value &layout, std::string_view targetSlot, CoreStore &core,
+    ArtistAliasLookup &aliases, EditionSummary::Slot &slotOut, const std::function<bool()> &cancelled)
 {
     const auto field = [&](std::string_view name) -> const Value * {
         const auto *held = member(layout, name);
@@ -491,13 +501,16 @@ EditionSummary summarizeLayoutOnly(const Value &layout, CoreStore &core, ArtistA
     summary.originalReleased = browseText(field("original_released"));
     summary.credits = browseCredits(field("credits"), core, aliases);
     for (const auto &medium : musicdata::items(member(layout, "media"))) {
+        const int medPos = slotPosition(medium);
         for (const auto &track : musicdata::items(member(medium, "tracks"))) {
             if (cancelled()) return {};
-            summary.layout.push_back({displayText(textMember(track, "id")), slotPosition(medium), slotPosition(track),
-                displayText(textMember(track, "title"))});
+            const auto trackId = textMember(track, "id");
+            if (trackId == targetSlot) {
+                slotOut = {displayText(trackId), medPos, slotPosition(track), displayText(textMember(track, "title"))};
+                return summary;
+            }
         }
     }
-    std::ranges::sort(summary.layout, {}, &EditionSummary::Slot::id);
     return summary;
 }
 
@@ -558,7 +571,8 @@ struct SidebarGroup {
     QString detail;
 };
 
-QVector<SidebarGroup> splitCreditGroups(const BrowseCredits &credits, bool foldUnaliased, const QString &dir)
+template<class Fold>
+QVector<SidebarGroup> splitCreditGroups(const BrowseCredits &credits, bool foldUnaliased, const QString &dir, Fold &&fold)
 {
     QVector<SidebarGroup> groups;
     if (credits.entries.isEmpty()) {
@@ -568,12 +582,14 @@ QVector<SidebarGroup> splitCreditGroups(const BrowseCredits &credits, bool foldU
     QSet<QString> seen;
     groups.reserve(credits.entries.size());
     for (const auto &entry : credits.entries) {
-        const QString folded = foldBrowseLabel(entry.name);
-        const QString key = (foldUnaliased && !folded.isEmpty() && entry.id == entry.canonical)
+        const QString folded = foldUnaliased && entry.id == entry.canonical ? fold(entry.name) : QString{};
+        const QString key = !folded.isEmpty()
             ? QStringLiteral("core-obs-artist/") + folded
             : QStringLiteral("core-artist/") + entry.canonical;
-        if (seen.contains(key)) continue;
-        seen.insert(key);
+        if (credits.entries.size() > 1) {
+            if (seen.contains(key)) continue;
+            seen.insert(key);
+        }
         QString detail = dir;
         if (!entry.id.isEmpty()) detail += u'\n' + entry.id;
         groups.push_back({key, entry.name.isEmpty() ? QStringLiteral("Unknown artist") : entry.name, std::move(detail)});
@@ -581,17 +597,55 @@ QVector<SidebarGroup> splitCreditGroups(const BrowseCredits &credits, bool foldU
     return groups;
 }
 
-QVector<SidebarGroup> combinedCreditGroups(const BrowseCredits &credits, bool foldUnaliased, const QString &dir)
+template<class Fold>
+QVector<SidebarGroup> combinedCreditGroups(const BrowseCredits &credits, bool foldUnaliased, const QString &dir, Fold &&fold)
 {
     if (credits.canonical.isEmpty())
         return {{QStringLiteral("core-unknown-artist"), QStringLiteral("Unknown artist"), {}}};
-    const QString folded = foldBrowseLabel(credits.label);
-    const QString key = (foldUnaliased && !folded.isEmpty() && credits.ids == credits.canonical)
+    const QString folded = foldUnaliased && credits.ids == credits.canonical ? fold(credits.label) : QString{};
+    const QString key = !folded.isEmpty()
         ? QStringLiteral("core-obs-artist/") + folded
         : QStringLiteral("core-artist/") + credits.canonical.join(u'/');
     QString detail = dir;
     if (!credits.ids.isEmpty()) detail += u'\n' + credits.ids.join(QStringLiteral(", "));
     return {{key, credits.label.isEmpty() ? QStringLiteral("Unknown artist") : credits.label, std::move(detail)}};
+}
+
+bool sameCborValue(const Value &a, const Value &b)
+{
+    if (a.data.index() != b.data.index()) return false;
+    return std::visit([&](const auto &lhs) -> bool {
+        using T = std::decay_t<decltype(lhs)>;
+        const auto &rhs = std::get<T>(b.data);
+        if constexpr (std::is_same_v<T, std::monostate>) {
+            return true;
+        } else if constexpr (std::is_same_v<T, musicdata::Negative>) {
+            return lhs.argument == rhs.argument;
+        } else if constexpr (std::is_same_v<T, Value::Array>) {
+            if (lhs.size() != rhs.size()) return false;
+            for (std::size_t i = 0; i < lhs.size(); ++i)
+                if (!sameCborValue(lhs[i], rhs[i])) return false;
+            return true;
+        } else if constexpr (std::is_same_v<T, Value::Map>) {
+            if (lhs.size() != rhs.size()) return false;
+            for (std::size_t i = 0; i < lhs.size(); ++i)
+                if (!sameCborValue(lhs[i].first, rhs[i].first) || !sameCborValue(lhs[i].second, rhs[i].second))
+                    return false;
+            return true;
+        } else if constexpr (std::is_same_v<T, musicdata::Tag>) {
+            return lhs.number == rhs.number && static_cast<bool>(lhs.item) == static_cast<bool>(rhs.item)
+                && (!lhs.item || sameCborValue(*lhs.item, *rhs.item));
+        } else {
+            return lhs == rhs;
+        }
+    }, a.data);
+}
+
+bool sameOptionalCborValue(const Value *a, const Value *b)
+{
+    if (a == b) return true;
+    if (!a || !b) return false;
+    return sameCborValue(*a, *b);
 }
 
 // Artist and album coordinates are shared. Reconstruct the UTF-16 identity
@@ -736,6 +790,11 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
         foldedLabelCache.insert(label, folded);
         return folded;
     };
+    QString prevObsDir, prevObsTitle, prevObsArtist, prevObsAlbumKey;
+    Value prevObsReleaseFields;
+    bool hasPrevObs = false;
+    QByteArray obsCoordsBuf;
+    obsCoordsBuf.reserve(512);
     requireRead(core.visitLocalCatalogue(result.roots, [&](LocalCatalogueFile file) {
         if (!showPlaceholders && file.observedRecording.empty()) return;
         const auto path = representablePath(file.path);
@@ -748,6 +807,8 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
             : (lastSlash == 0 ? QStringLiteral("/") : QString{});
         budget.spend(textBytes(path) + textBytes(fileId));
         bool hasEdition = false;
+        QString nextObsTitle, nextObsArtist, nextObsAlbumKey;
+        bool updatePrevObs = false;
         const auto add = [&](const LocalCatalogueFile::Membership *membership) {
             LocalCatalogueIdentity identity;
             identity.observedRecording = observedRecording;
@@ -775,23 +836,29 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
                     if (reusable) edition = editions.object(identity.release);
                     if (!edition) {
                         if (!reusable && !std::holds_alternative<std::monostate>(file.observedReleaseLayout.data)) {
-                            openedEdition.emplace(summarizeLayoutOnly(file.observedReleaseLayout, core, aliases, cancelled));
+                            openedEdition.emplace(summarizeLayoutSlot(file.observedReleaseLayout, source.target,
+                                core, aliases, slot, cancelled));
+                            if (cancelled()) return;
+                            edition = &*openedEdition;
                         } else {
                             openedEdition.emplace(summarizeEdition(core, *source.release, aliases, cancelled));
-                        }
-                        if (cancelled()) return;
-                        edition = &*openedEdition;
-                        if (reusable) {
-                            const auto cost = editionBytes(identity.release, *edition);
-                            if (cost <= editions.maxCost()) {
-                                auto *held = new EditionSummary(std::move(*openedEdition));
-                                editions.insert(identity.release, held, cost);
-                                edition = held;
+                            if (cancelled()) return;
+                            edition = &*openedEdition;
+                            if (reusable) {
+                                const auto cost = editionBytes(identity.release, *edition);
+                                if (cost <= editions.maxCost()) {
+                                    auto *held = new EditionSummary(std::move(*openedEdition));
+                                    editions.insert(identity.release, held, cost);
+                                    edition = held;
+                                }
                             }
+                            const auto heldSlot = std::ranges::lower_bound(edition->layout, identity.slot, {}, &EditionSummary::Slot::id);
+                            if (heldSlot != edition->layout.cend() && heldSlot->id == identity.slot) slot = *heldSlot;
                         }
+                    } else {
+                        const auto heldSlot = std::ranges::lower_bound(edition->layout, identity.slot, {}, &EditionSummary::Slot::id);
+                        if (heldSlot != edition->layout.cend() && heldSlot->id == identity.slot) slot = *heldSlot;
                     }
-                    const auto heldSlot = std::ranges::lower_bound(edition->layout, identity.slot, {}, &EditionSummary::Slot::id);
-                    if (heldSlot != edition->layout.cend() && heldSlot->id == identity.slot) slot = *heldSlot;
                 }
             }
             if (!edition) identity.release = observedRelease;
@@ -806,24 +873,45 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
                 credits = browseCredits(member(file.performerFields, "credits"), core, aliases);
             const auto artistLabel = cachedFold(credits.label);
             const bool scannerObservation = sameObservation && (!edition || file.scannerEdition);
-            const auto albumArtistGroups = splitCreditGroups(credits, scannerObservation, dir);
+            const auto albumArtistGroups = splitCreditGroups(credits, scannerObservation, dir, cachedFold);
             identity.artistKey = albumArtistGroups.first().key;
             identity.albumKey = edition ? identity.release : QStringLiteral("core-file-album/") + QString::fromUtf8(fileId);
             const auto observedTitle = browseText(releaseField("title"));
             if (scannerObservation) {
-                QByteArray coordinates;
-                QDataStream key(&coordinates, QIODevice::WriteOnly);
-                key << dir << observedTitle << artistLabel;
-                for (const auto *field : {"released", "original_released", "identifiers", "catalogue_numbers", "country", "labels"}) {
-                    if (const auto *value = releaseField(field)) {
-                        const auto encoded = musicdata::encodeRecord(*value);
-                        key << QByteArray(reinterpret_cast<const char *>(encoded.data()), encoded.size());
-                    } else {
-                        key << QByteArray();
+                static constexpr std::array<const char *, 6> obsFields{
+                    "released", "original_released", "identifiers", "catalogue_numbers", "country", "labels"};
+                bool sameAsPrev = hasPrevObs && dir == prevObsDir && observedTitle == prevObsTitle
+                    && artistLabel == prevObsArtist;
+                if (sameAsPrev) {
+                    for (const auto *field : obsFields) {
+                        if (!sameOptionalCborValue(releaseField(field), member(prevObsReleaseFields, field))) {
+                            sameAsPrev = false;
+                            break;
+                        }
                     }
                 }
-                identity.albumKey = QStringLiteral("core-obs-album/")
-                    + QString::fromLatin1(QCryptographicHash::hash(coordinates, QCryptographicHash::Sha256).toHex());
+                if (sameAsPrev) {
+                    identity.albumKey = prevObsAlbumKey;
+                } else {
+                    obsCoordsBuf.resize(0);
+                    QDataStream key(&obsCoordsBuf, QIODevice::WriteOnly);
+                    key << dir << observedTitle << artistLabel;
+                    for (const auto *field : obsFields) {
+                        if (const auto *value = releaseField(field)) {
+                            const auto encoded = musicdata::encodeRecord(*value);
+                            key << QByteArray::fromRawData(reinterpret_cast<const char *>(encoded.data()),
+                                static_cast<qsizetype>(encoded.size()));
+                        } else {
+                            key << QByteArray();
+                        }
+                    }
+                    identity.albumKey = QStringLiteral("core-obs-album/")
+                        + QString::fromLatin1(QCryptographicHash::hash(obsCoordsBuf, QCryptographicHash::Sha256).toHex());
+                    nextObsTitle = observedTitle;
+                    nextObsArtist = artistLabel;
+                    nextObsAlbumKey = identity.albumKey;
+                    updatePrevObs = true;
+                }
             }
 
             QVector<SidebarGroup> groups;
@@ -832,12 +920,12 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
                 groups = albumArtistGroups;
                 break;
             case BrowseGroupMode::AlbumArtistCombined:
-                groups = combinedCreditGroups(credits, scannerObservation, dir);
+                groups = combinedCreditGroups(credits, scannerObservation, dir, cachedFold);
                 break;
             case BrowseGroupMode::TrackArtist: {
                 auto performers = browseCredits(member(file.performerFields, "credits"), core, aliases);
                 if (performers.entries.isEmpty()) performers = credits;
-                groups = splitCreditGroups(performers, true, dir);
+                groups = splitCreditGroups(performers, true, dir, cachedFold);
                 break;
             }
             case BrowseGroupMode::Genre: {
@@ -845,7 +933,7 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
                 const auto collectGenres = [&](const Value *list) {
                     for (const auto &item : musicdata::items(list)) {
                         const QString name = displayText(musicdata::asText(item)).trimmed();
-                        const QString folded = foldBrowseLabel(name);
+                        const QString folded = cachedFold(name);
                         if (folded.isEmpty() || seen.contains(folded)) continue;
                         seen.insert(folded);
                         groups.push_back({QStringLiteral("core-genre/") + folded, name, {}});
@@ -884,7 +972,7 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
                             }
                         }
                         if (!isComposer) continue;
-                        const QString folded = foldBrowseLabel(name);
+                        const QString folded = cachedFold(name);
                         if (folded.isEmpty() || seen.contains(folded)) continue;
                         seen.insert(folded);
                         groups.push_back({QStringLiteral("core-composer/") + folded, name, {}});
@@ -894,7 +982,7 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
                 collectComposers(member(file.performerFields, "contributors"));
                 for (const auto &raw : file.tagComposers) {
                     const QString name = displayText(raw).trimmed();
-                    const QString folded = foldBrowseLabel(name);
+                    const QString folded = cachedFold(name);
                     if (folded.isEmpty() || seen.contains(folded)) continue;
                     seen.insert(folded);
                     groups.push_back({QStringLiteral("core-composer/") + folded, name, {}});
@@ -975,6 +1063,14 @@ BrowseIndex makeBrowseIndex(CoreStore &core, LocalCatalogueRevision revision,
             // accepted recordings cannot pick a shared release or recording.
             add(file.memberships.size() == 1 && !file.memberships.front().source.release
                 ? &file.memberships.front() : nullptr);
+        }
+        if (updatePrevObs) {
+            prevObsDir = dir;
+            prevObsTitle = std::move(nextObsTitle);
+            prevObsArtist = std::move(nextObsArtist);
+            prevObsAlbumKey = std::move(nextObsAlbumKey);
+            prevObsReleaseFields = std::move(file.releaseFields);
+            hasPrevObs = true;
         }
     }, cancelled, readOptions));
     if (cancelled()) return {};
