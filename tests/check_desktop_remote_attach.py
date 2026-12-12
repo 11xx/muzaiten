@@ -339,7 +339,9 @@ def main() -> int:
                     #    must raise the first GUI via desktop.sock and exit 0!
                     second = subprocess.run(
                         [str(desktop_bin), "--state-root", str(state_root)],
-                        env=env, capture_output=True, text=True, timeout=15,
+                        # The raise acknowledgement is a Qt info message, which can go to the journal.
+                        env=dict(env, QT_FORCE_STDERR_LOGGING="1"),
+                        capture_output=True, text=True, timeout=15,
                     )
                     assert second.returncode == 0, (second.returncode, second.stdout, second.stderr)
                     assert "raised its window" in second.stderr, (second.stdout, second.stderr)

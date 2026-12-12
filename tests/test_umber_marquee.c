@@ -304,6 +304,74 @@ static void workspaces(void) {
     clipped_label(MZT_VIEW_EXTENSIONS, state->ext_items[0].title, "Shelf item");
 }
 
+/* The sidebar count and subtitle share the name's element. */
+static float playlist_label(uint32_t id, const char *text, bool engaged) {
+    const umber_command *first = NULL;
+    int count = 0;
+    for (uint32_t i = 0; i < frame.count; ++i) {
+        const umber_command *c = &frame.commands[i];
+        if (c->element != id || !c->text || c->text[0] != text[0]) continue;
+        if (!first) first = c;
+        if (engaged) {
+            assert(c->clip && c->clip == first->clip);
+            assert(c->length == strlen(text) && !memcmp(c->text, text, c->length));
+            if (count) assert(c->x > first->x);
+        } else {
+            assert(c->length < strlen(text));
+        }
+        ++count;
+    }
+    assert(first && count == (engaged ? 2 : 1));
+    return first->x;
+}
+
+static void playlist_keyboard(void) {
+    mzt_ui_cancel_interaction(ui, NULL);
+    mzt_ui_set_view(ui, MZT_VIEW_PLAYLISTS);
+    mzt_ui_select_playlist(ui, state, 0, NULL);
+    mzt_playlist_info *pl = &state->playlists[1];
+    mzt_track *track = &state->playlist_tracks[0].track;
+    memset(pl->name, 'W', 100);
+    pl->name[100] = 0;
+    memset(track->title, 'M', 100);
+    track->title[100] = 0;
+    strcpy(state->loaded_playlist_core_id, pl->core_id);
+    state->state_version++;
+    build(210000);
+    assert(!ui->playlist_items_focused && ui->pl_sb_focus_row == 0);
+
+    const SDL_Keycode keys[] = {SDLK_J, SDLK_L, SDLK_H};
+    const uint32_t sidebar = ID_PL_SB_ROW_BASE + 1;
+    float sidebar_x = 0, item_x = 0;
+    for (int step = 0; step < 3; ++step) {
+        SDL_Event key = {.key = {.type = SDL_EVENT_KEY_DOWN, .key = keys[step], .down = true}};
+        assert(mzt_ui_handle_event(ui, &key, ipc, NULL));
+        const bool items = keys[step] == SDLK_L;
+        const uint64_t start = 211000 + 3000 * step;
+        build(start);
+        assert(ui->selected_playlist == 1 && ui->pl_sb_focus_row == 1);
+        assert(ui->playlist_items_focused == items);
+        if (step > 0) assert(ui->focused_row == 0);
+        int col = 0;
+        while (col < ui->active_col_count && ui->active_cols[col].col_kind != COL_KIND_TITLE) ++col;
+        assert(col < ui->active_col_count);
+        const uint32_t item = ID_ROW_BASE + 1 + col;
+        const float name_start = playlist_label(sidebar, pl->name, !items);
+        const float title_start = playlist_label(item, track->title, items);
+        if (step == 0) {
+            sidebar_x = name_start;
+            item_x = title_start;
+        } else {
+            assert(name_start == sidebar_x && title_start == item_x);
+        }
+        build(start + 2000);
+        const float name_x = playlist_label(sidebar, pl->name, !items);
+        const float title_x = playlist_label(item, track->title, items);
+        assert(items ? name_x == sidebar_x : name_x < sidebar_x);
+        assert(items ? title_x < item_x : title_x == item_x);
+    }
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2 && getenv("MUZAITEN_STATE_ROOT"));
     mzt_paths paths;
@@ -327,6 +395,7 @@ int main(int argc, char **argv) {
     engaged();
     boundaries();
     workspaces();
+    playlist_keyboard();
     mzt_ipc_destroy(ipc);
     mzt_ui_destroy(ui);
     mzt_renderer_destroy(renderer);
