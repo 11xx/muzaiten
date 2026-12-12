@@ -1106,7 +1106,8 @@ std::string resolveLocalTrackRecording(CoreStore &core, const Track &track)
     return recording;
 }
 
-std::vector<QueueOccurrenceInput> queueInputs(const QVector<Track> &tracks, const CorePath &path)
+std::vector<QueueOccurrenceInput> queueInputs(const QVector<Track> &tracks, const CorePath &path,
+                                              const QueueSession::PlaylistLinks &links = {})
 {
     std::vector<QueueOccurrenceInput> inputs;
     inputs.reserve(tracks.size());
@@ -1128,6 +1129,8 @@ std::vector<QueueOccurrenceInput> queueInputs(const QVector<Track> &tracks, cons
     for (const auto &track : tracks) {
         if (track.path.isEmpty()) continue;
         auto [body, privateHints] = queueOccurrenceParts(track);
+        if (const auto id = links.value(track.queueOccurrenceId); !id.isEmpty())
+            setMember(privateHints, "playlist_occurrence", stringValue(id.toStdString()));
         if (track.localFile && textMember(body, "recording").empty() && track.queueOccurrenceBody.isEmpty()) {
             if (auto *core = ensureReader()) {
                 if (const auto recording = resolveLocalTrackRecording(*core, track); !recording.empty()) {
@@ -1729,7 +1732,7 @@ void QueueSession::saveCoreQueueState()
         QueueMetadata metadata{m_queueId.toStdString(), {}, index, next,
             m_queueSourceKind.toStdString(), m_queueSourcePlaylistCoreId.toStdString(), m_queueSourceName.toStdString(),
             QDateTime::currentSecsSinceEpoch(), {}};
-        command.body = ReplaceCurrentQueue{std::move(metadata), queueInputs(m_player.queue(), m_core->ratingCorePath())};
+        command.body = ReplaceCurrentQueue{std::move(metadata), queueInputs(m_player.queue(), m_core->ratingCorePath(), m_playlistLinks)};
     }
     if (submitCore({newQueueIdentity().toStdString(), std::move(command), {}}, true)) {
         m_savedStructureFingerprint = fingerprint;
@@ -1842,6 +1845,7 @@ QByteArray QueueSession::currentQueueStructureFingerprint() const
         addInt(track.extensionEntities.has_value());
         if (m_core) {
             addString(track.queueOccurrenceId);
+            addString(m_playlistLinks.value(track.queueOccurrenceId));
             addString(display.title);
             addString(display.artistName);
             addString(display.albumTitle);
@@ -1901,6 +1905,12 @@ bool QueueSession::loadQueueState()
             if (!meta.sourcePlaylist.empty()) {
                 const auto source = core->playlist(meta.sourcePlaylist);
                 if (source && *source) m_queueSourcePlaylistId = (*source)->row;
+                for (const auto &row : (*current)->occurrences) {
+                    const auto playlistId = textMember(row.privateHints, "playlist_occurrence");
+                    if (!playlistId.empty())
+                        m_playlistLinks.insert(QString::fromStdString(std::string(textMember(row.body, "id"))),
+                                               QString::fromStdString(std::string(playlistId)));
+                }
             }
             const auto index = m_core->sourceIndex();
             const auto preferences = sourcePreferences(m_state);
@@ -2430,12 +2440,20 @@ void QueueSession::setQueueIdentity(const QString &id, const QString &kind,
         m_explicitEphemeralIds.clear();
         m_pendingEphemeralPaths.clear();
         m_playlistRevisions.clear();
+        m_playlistLinks.clear();
         m_basePlaylistTracks = m_queueSourceKind == QStringLiteral("playlist")
             ? m_player.queue()
             : QVector<Track>{};
         ++m_playlistRevision;
     }
     emit sourceChanged();
+    scheduleQueueStateSave();
+}
+
+void QueueSession::setPlaylistLinks(PlaylistLinks links)
+{
+    if (links == m_playlistLinks) return;
+    m_playlistLinks = std::move(links);
     scheduleQueueStateSave();
 }
 
@@ -2576,10 +2594,11 @@ bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTrac
         for (int i = 0; i < targetTracks.size(); ++i) {
             const Track &track = targetTracks.at(i);
             std::string matched;
-            if (!track.queueOccurrenceId.isEmpty() && existingByOccId.contains(track.queueOccurrenceId)
-                && !usedIds.contains(track.queueOccurrenceId)) {
-                matched = existingByOccId.value(track.queueOccurrenceId);
-            } else {
+            const auto linkedId = m_playlistLinks.isEmpty() ? track.queueOccurrenceId
+                                                             : m_playlistLinks.value(track.queueOccurrenceId);
+            if (!linkedId.isEmpty() && existingByOccId.contains(linkedId) && !usedIds.contains(linkedId)) {
+                matched = existingByOccId.value(linkedId);
+            } else if (m_playlistLinks.isEmpty()) {
                 const auto display = track.persistedDisplayFields(Track::Destination::Private);
                 const QString key = track.localCatalogue && !track.localCatalogue->recording.isEmpty()
                     ? QStringLiteral("rec:") + track.localCatalogue->recording
@@ -2740,7 +2759,15 @@ bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTrac
 
         pushRevision();
 
-        auto finalizeReorder = [this, playlistCore, targetTracks](std::vector<std::string> finalOrder) {
+        auto finalizeReorder = [this, playlistCore, targetTracks, queue = m_queueId](std::vector<std::string> finalOrder) {
+            if (queue != m_queueId || playlistCore != m_queueSourcePlaylistCoreId.toStdString()) return;
+            if (finalOrder.size() != static_cast<std::size_t>(targetTracks.size())) return;
+            PlaylistLinks links;
+            for (qsizetype i = 0; i < targetTracks.size(); ++i) {
+                const auto &id = targetTracks.at(i).queueOccurrenceId;
+                if (!id.isEmpty()) links.insert(id, QString::fromStdString(finalOrder[i]));
+            }
+            setPlaylistLinks(std::move(links));
             if (!finalOrder.empty()) {
                 submitCore({newQueueIdentity().toStdString(),
                             PlaylistCommand{ReorderPlaylistOccurrences{playlistCore, std::move(finalOrder)}}, {}});
@@ -2813,13 +2840,15 @@ bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTrac
     }
     QHash<QString, int> cursorByPath;
     QSet<qint64> keptIds;
+    PlaylistLinks links;
     QVector<qint64> desiredIds;
     desiredIds.reserve(targetTracks.size());
     for (const Track &track : targetTracks) {
         if (track.path.isEmpty()) continue;
-        qint64 itemId = 0;
+        qint64 itemId = m_playlistLinks.value(track.queueOccurrenceId).toLongLong();
+        if (!allCurrentIds.contains(itemId) || keptIds.contains(itemId)) itemId = 0;
         const auto it = idsByPath.constFind(track.path);
-        if (it != idsByPath.cend()) {
+        if (m_playlistLinks.isEmpty() && it != idsByPath.cend()) {
             int &cursor = cursorByPath[track.path];
             if (cursor < it.value().size()) {
                 itemId = it.value().at(cursor++);
@@ -2893,6 +2922,7 @@ bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTrac
                 }
             }
         }
+        if (!track.queueOccurrenceId.isEmpty()) links.insert(track.queueOccurrenceId, QString::number(itemId));
         keptIds.insert(itemId);
         desiredIds.push_back(itemId);
     }
@@ -2905,6 +2935,7 @@ bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTrac
     if (!desiredIds.isEmpty() && !m_playlists.reorderItems(m_queueSourcePlaylistId, desiredIds)) {
         return false;
     }
+    if (!m_playlistLinks.isEmpty()) setPlaylistLinks(std::move(links));
     m_basePlaylistTracks = targetTracks;
     ++m_playlistRevision;
     emit sourceChanged();
@@ -3054,7 +3085,25 @@ void QueueSession::prepareQueueForTrackAddition(const QVector<Track> &tracks)
             if (!append.occurrences.empty()) {
                 m_playlistRevisions.push_back({QStringLiteral("Live mirror %1").arg(QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"))), m_basePlaylistTracks});
                 if (m_playlistRevisions.size() > 32) m_playlistRevisions.removeFirst();
-                submitCore({newQueueIdentity().toStdString(), PlaylistCommand{std::move(append)}, {}});
+                // The player assigns occurrence IDs between aboutToAddTracks and queueChanged.
+                QSet<QString> before;
+                for (const auto &row : m_player.queue()) before.insert(row.queueOccurrenceId);
+                auto added = std::make_shared<QStringList>();
+                connect(&m_player, &PlayerCore::queueChanged, this, [this, before, added] {
+                    for (const auto &row : m_player.queue())
+                        if (!before.contains(row.queueOccurrenceId)) added->append(row.queueOccurrenceId);
+                }, Qt::SingleShotConnection);
+                const auto admitted = m_core->submit(this,
+                    {newQueueIdentity().toStdString(), PlaylistCommand{std::move(append)}, {}},
+                    [this, added, queue = m_queueId](CoreResult<CoreCommandOutcome> result) {
+                        if (!result) { emit failed(QString::fromStdString(result.error().detail)); return; }
+                        if (queue != m_queueId || result->occurrenceIds.size() != static_cast<std::size_t>(added->size())) return;
+                        for (qsizetype i = 0; i < added->size(); ++i)
+                            m_playlistLinks.insert(added->at(i), QString::fromStdString(result->occurrenceIds[i]));
+                        bumpPlaylistRevision();
+                        scheduleQueueStateSave();
+                    });
+                if (!admitted) emit failed(QString::fromStdString(admitted.error().detail));
                 m_basePlaylistTracks += tracks;
                 emit sourceChanged();
             }

@@ -989,6 +989,10 @@
 
 ### Fixed
 
+- Keep the playing copy of a repeated track and its unchanged successor when
+  resetting a linked queue. Applying a removal preserves the other copies
+  and their playlist notes.
+
 - Refuse stale moves, incomplete Queue and playlist pastes, partial Search
   batches and attempts to replace the Queue with an unavailable playlist.
 - Keep the playing copy of a repeated track when a runtime client edits

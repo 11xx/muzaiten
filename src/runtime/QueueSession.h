@@ -44,6 +44,9 @@ public:
     QString sourceName() const { return m_queueSourceName; }
     void setQueueIdentity(const QString &id, const QString &kind = QStringLiteral("queue"),
                           qint64 playlistId = 0, const QString &name = {}, const QString &coreId = {});
+    using PlaylistLinks = QHash<QString, QString>; // Queue occurrence to backing playlist occurrence.
+    const PlaylistLinks &playlistLinks() const { return m_playlistLinks; }
+    void setPlaylistLinks(PlaylistLinks links);
     void setBasePlaylistTracks(const QVector<Track> &tracks);
     const QVector<Track> &basePlaylistTracks() const { return m_basePlaylistTracks; }
     const QSet<QString> &ephemeralOccurrenceIds() const { return m_ephemeralOccurrenceIds; }
@@ -166,6 +169,7 @@ private:
     bool m_suppressPlaylistMirror = false;
     PlaylistSyncMode m_playlistSyncMode = PlaylistSyncMode::Staged;
     Async::Revision m_playlistRevision = 1;
+    PlaylistLinks m_playlistLinks;
     QVector<Track> m_basePlaylistTracks;
     QSet<QString> m_ephemeralOccurrenceIds;
     QSet<QString> m_explicitEphemeralIds;

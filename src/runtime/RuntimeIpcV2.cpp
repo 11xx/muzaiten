@@ -1510,52 +1510,32 @@ bool legacyLabelsMatchGroup(const QStringList &labels, const QString &target)
     return false;
 }
 
-void matchBaseAndLiveTracks(const QVector<Track> &basePlaylist,
-                            const QVector<Track> &liveQueue,
-                            QVector<int> &baseToLive,
-                            QVector<int> &liveToBase)
+// Core owns distinct occurrences in the queue and playlist. Pair them before
+// player admission so filtering an unavailable row cannot shift later links.
+QueueSession::PlaylistLinks projectPlaylistRows(QVector<Track> &tracks,
+                                                const QueueSession::PlaylistLinks &links = {},
+                                                const QVector<Track> &live = {})
 {
-    const int baseCount = static_cast<int>(basePlaylist.size());
-    const int liveCount = static_cast<int>(liveQueue.size());
-    baseToLive.fill(-1, baseCount);
-    liveToBase.fill(-1, liveCount);
+    QHash<QString, QString> queueByPlaylist;
+    for (auto it = links.cbegin(); it != links.cend(); ++it)
+        queueByPlaylist.insert(it.value(), it.key());
+    QHash<QString, const Track *> byId;
+    for (const auto &row : live) byId.insert(row.queueOccurrenceId, &row);
 
-    QHash<QString, int> baseByOcc;
-    baseByOcc.reserve(baseCount);
-    for (int i = 0; i < baseCount; ++i) {
-        const QString &occ = basePlaylist.at(i).queueOccurrenceId;
-        if (!occ.isEmpty() && !baseByOcc.contains(occ)) {
-            baseByOcc.insert(occ, i);
+    QueueSession::PlaylistLinks projected;
+    for (Track &row : tracks) {
+        const auto playlistId = row.queueOccurrenceId;
+        QString queueId = queueByPlaylist.take(playlistId);
+        const auto *prior = byId.value(queueId);
+        if (queueId.isEmpty() || (prior && (prior->path != row.path
+                || queuePlaylistCanonicalKey(*prior) != queuePlaylistCanonicalKey(row)
+                || prior->localFile != row.localFile || prior->extensionConnectionId != row.extensionConnectionId))) {
+            queueId = QString::fromStdString(muzaiten::musicdata::TypeId::mint("occurrence").format());
         }
+        row.queueOccurrenceId = queueId;
+        if (!playlistId.isEmpty()) projected.insert(queueId, playlistId);
     }
-    for (int j = 0; j < liveCount; ++j) {
-        const QString &occ = liveQueue.at(j).queueOccurrenceId;
-        if (occ.isEmpty()) continue;
-        const auto it = baseByOcc.constFind(occ);
-        if (it != baseByOcc.cend() && baseToLive.at(it.value()) < 0) {
-            baseToLive[it.value()] = j;
-            liveToBase[j] = it.value();
-        }
-    }
-
-    QHash<QString, QVector<int>> unmatchedBaseByKey;
-    for (int i = 0; i < baseCount; ++i) {
-        if (baseToLive.at(i) >= 0) continue;
-        unmatchedBaseByKey[queuePlaylistCanonicalKey(basePlaylist.at(i))].push_back(i);
-    }
-    QHash<QString, int> cursorByKey;
-    for (int j = 0; j < liveCount; ++j) {
-        if (liveToBase.at(j) >= 0) continue;
-        const QString key = queuePlaylistCanonicalKey(liveQueue.at(j));
-        const auto it = unmatchedBaseByKey.constFind(key);
-        if (it == unmatchedBaseByKey.cend()) continue;
-        int &cursor = cursorByKey[key];
-        if (cursor < it.value().size()) {
-            const int baseIdx = it.value().at(cursor++);
-            baseToLive[baseIdx] = j;
-            liveToBase[j] = baseIdx;
-        }
-    }
+    return projected;
 }
 
 QJsonObject diffTrackSummaryJson(const Track &track, const QString &op = {})
@@ -1578,16 +1558,10 @@ QJsonObject diffTrackSummaryJson(const Track &track, const QString &op = {})
 }
 
 QJsonObject buildQueuePlaylistDiffReply(qint64 playlistId, const QString &coreId, const QString &playlistName,
-                                        const QVector<Track> &basePlaylist, const QVector<Track> &liveQueue,
-                                        const QSet<QString> &ephemeralIds, int playNextBegin, int playNextEnd,
-                                        bool includeEphemeral)
+                                        const QVector<Track> &liveQueue,
+                                        const QueuePlaylistDiffResult &diff)
 {
-    const QueuePlaylistDiffResult diff = computeQueuePlaylistDiff(
-        basePlaylist, liveQueue, ephemeralIds, playNextBegin, playNextEnd, includeEphemeral);
-
-    QVector<int> baseToLive;
-    QVector<int> liveToBase;
-    matchBaseAndLiveTracks(basePlaylist, liveQueue, baseToLive, liveToBase);
+    const auto &liveToBase = diff.liveToBase;
 
     QHash<int, const QueuePlaylistDiffHunk *> removedByBase;
     QHash<int, const QueuePlaylistDiffHunk *> movedByLive;
@@ -5653,7 +5627,7 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistDiff(const QJsonObject &args, const
     const bool argsRemote = args.value(QStringLiteral("remote_options")).toBool();
     const auto complete = [this, liveQueue, ephemeralIds, playNextBegin, playNextEnd, includeEphemeral, argsRemote,
                            queueRevision, playlistRevision, isLinkedTarget, edit, action, token, selected, name, actor]
-        (const Playlist &pl, const QVector<Track> &baseTracks) -> QJsonObject {
+        (const Playlist &pl, QVector<Track> baseTracks) -> QJsonObject {
         QJsonArray basis{pl.id, pl.coreId, static_cast<qint64>(queueRevision), static_cast<qint64>(playlistRevision),
                          includeEphemeral, playNextBegin, playNextEnd};
         for (const auto &track : baseTracks) {
@@ -5661,16 +5635,21 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistDiff(const QJsonObject &args, const
         }
         const auto diffToken = QString::fromLatin1(QCryptographicHash::hash(
             QJsonDocument(basis).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex());
+        auto *session = m_core.m_queueSession;
+        const bool linked = isLinkedTarget && session && pl.coreId == session->sourcePlaylistCoreId()
+            && (!pl.coreId.isEmpty() || !session->playlistLinks().isEmpty());
+        QueueSession::PlaylistLinks links;
+        if (linked) links = projectPlaylistRows(baseTracks, session->playlistLinks(), liveQueue);
+        const auto diff = computeQueuePlaylistDiff(baseTracks, liveQueue, ephemeralIds, playNextBegin,
+                                                  playNextEnd, includeEphemeral, linked);
         if (!edit) {
-            auto out = buildQueuePlaylistDiffReply(pl.id, pl.coreId, pl.name, baseTracks, liveQueue,
-                                                   ephemeralIds, playNextBegin, playNextEnd, includeEphemeral);
+            auto out = buildQueuePlaylistDiffReply(pl.id, pl.coreId, pl.name, liveQueue, diff);
             if (isLinkedTarget) {
                 out.insert(QStringLiteral("diff_token"), diffToken);
                 if (argsRemote) out.insert(QStringLiteral("can_push_remote"), !queueRemoteDestinations(liveQueue).isEmpty());
             }
             return out;
         }
-        auto *session = m_core.m_queueSession;
         auto *player = m_core.m_player;
         if (!session || !player || session->sourceKind() != QLatin1String("playlist")
             || (pl.coreId.isEmpty() ? session->sourcePlaylistId() != pl.id : session->sourcePlaylistCoreId() != pl.coreId)
@@ -5685,8 +5664,6 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistDiff(const QJsonObject &args, const
             }
             return {{QStringLiteral("accepted"), true}};
         }
-        const auto diff = computeQueuePlaylistDiff(baseTracks, liveQueue, ephemeralIds, playNextBegin,
-                                                  playNextEnd, includeEphemeral);
         QSet<int> hunks, valid;
         for (const auto &hunk : diff.hunks) {
             if (includeEphemeral || !hunk.ephemeralDetour) valid.insert(hunk.id);
@@ -5698,13 +5675,19 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistDiff(const QJsonObject &args, const
             }
             hunks.insert(id.toInt());
         }
+        if (linked && session->playlistLinks().isEmpty() && !baseTracks.isEmpty() && !liveQueue.isEmpty())
+            return makeError(QStringLiteral("Reopen the playlist to identify its queue rows"), QStringLiteral("stale-precondition"));
         if (action == QLatin1String("apply")) {
+            const auto priorLinks = session->playlistLinks();
+            if (linked) session->setPlaylistLinks(std::move(links));
             const auto target = applySelectedDiffHunks(baseTracks, liveQueue, diff, hunks);
             if (session->applyTracksToBackingPlaylistFenced(target, {queueRevision, playlistRevision})
                 != QueueSession::PreconditionStatus::Ok) {
+                if (linked) session->setPlaylistLinks(priorLinks);
                 return makeError(QStringLiteral("Could not apply the selected queue changes"), QStringLiteral("playlist-error"));
             }
         } else {
+            if (linked) session->setPlaylistLinks(std::move(links));
             auto target = action == QLatin1String("reset") ? baseTracks : revertSelectedDiffHunks(baseTracks, liveQueue, diff, hunks);
             const auto current = player->currentOccurrenceId();
             int index = -1;
@@ -5759,9 +5742,7 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistDiff(const QJsonObject &args, const
                         track.albumTitle = it.albumSnapshot;
                         track.durationMs = it.durationMs;
                     }
-                    if (track.queueOccurrenceId.isEmpty() && !it.occurrenceId.isEmpty()) {
-                        track.queueOccurrenceId = it.occurrenceId;
-                    }
+                    track.queueOccurrenceId = it.occurrenceId;
                     baseTracks.push_back(std::move(track));
                 }
                 reply(complete(*found, baseTracks));
@@ -5795,6 +5776,7 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistDiff(const QJsonObject &args, const
             track.albumTitle = it.albumSnapshot;
             track.durationMs = it.durationMs;
         }
+        track.queueOccurrenceId = QString::number(it.id);
         baseTracks.push_back(std::move(track));
     }
     return complete(pl, baseTracks);
@@ -5988,7 +5970,21 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistSync(const QJsonObject &args, const
         };
     }
 
-    auto applyPlaylistToQueue = [this, effectiveActor](const Playlist &pl, QVector<Track> tracks,
+    const auto queueRevision = m_core.m_player ? m_core.m_player->queueRevision() : 0;
+    const auto playlistRevision = m_core.m_queueSession ? m_core.m_queueSession->playlistRevision() : 0;
+    const auto stale = [this, queueRevision, playlistRevision, revision = m_playlistsRevision] {
+        return !m_core.m_player || !m_core.m_queueSession || revision != m_playlistsRevision
+            || m_core.m_player->queueRevision() != queueRevision
+            || m_core.m_queueSession->playlistRevision() != playlistRevision;
+    };
+    if (args.contains(QStringLiteral("expected_playlist_revision"))
+        && args.value(QStringLiteral("expected_playlist_revision")).toInteger(-1) != static_cast<qint64>(m_playlistsRevision))
+        return makeError(QStringLiteral("The playlist changed"), QStringLiteral("stale-precondition"));
+    if (args.contains(QStringLiteral("expected_queue_revision"))
+        && args.value(QStringLiteral("expected_queue_revision")).toInteger(-1) != static_cast<qint64>(queueRevision))
+        return makeError(QStringLiteral("The queue changed"), QStringLiteral("stale-precondition"));
+
+    auto applyPlaylistToQueue = [this, effectiveActor, stale](const Playlist &pl, QVector<Track> tracks,
                                                        bool deferred) -> QJsonObject {
         if (m_core.m_queueSession == nullptr || m_core.m_player == nullptr) {
             return makeError(QStringLiteral("Queue session is unavailable"));
@@ -5998,24 +5994,20 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistSync(const QJsonObject &args, const
                              QStringLiteral("unplayable-playlist"));
         }
         m_core.hydrateExtensionTracks(tracks);
-        const Track activeTrack = m_core.m_player->currentTrack();
-        if (!activeTrack.queueOccurrenceId.isEmpty() && !activeTrack.path.isEmpty()) {
-            const QString activeKey = queuePlaylistCanonicalKey(activeTrack);
-            for (Track &t : tracks) {
-                if (queuePlaylistCanonicalKey(t) == activeKey) {
-                    t.queueOccurrenceId = activeTrack.queueOccurrenceId;
-                    break;
-                }
-            }
-        }
+        if (stale()) return makeError(QStringLiteral("The queue or playlist changed"), QStringLiteral("stale-precondition"));
         const bool alreadyLinked = m_core.m_queueSession->sourceKind() == QLatin1String("playlist")
-            && ((pl.id > 0 && m_core.m_queueSession->sourcePlaylistId() == pl.id)
-                || (!pl.coreId.isEmpty() && m_core.m_queueSession->sourcePlaylistCoreId() == pl.coreId));
+            && (pl.coreId.isEmpty() ? m_core.m_queueSession->sourcePlaylistId() == pl.id
+                                    : m_core.m_queueSession->sourcePlaylistCoreId() == pl.coreId);
         if (!alreadyLinked) {
             m_core.m_queueSession->setQueueIdentity(
                 QUuid::createUuid().toString(QUuid::WithoutBraces),
                 QStringLiteral("playlist"), pl.id, pl.name, pl.coreId);
         }
+        if (alreadyLinked && !pl.coreId.isEmpty() && m_core.m_queueSession->playlistLinks().isEmpty()
+            && !tracks.isEmpty() && !m_core.m_player->queue().isEmpty())
+            return makeError(QStringLiteral("Reopen the playlist to identify its queue rows"), QStringLiteral("stale-precondition"));
+        m_core.m_queueSession->setPlaylistLinks(projectPlaylistRows(
+            tracks, m_core.m_queueSession->playlistLinks(), m_core.m_player->queue()));
         m_core.m_queueSession->setBasePlaylistTracks(tracks);
         const quint64 revBefore = m_core.m_player->queueRevision();
         m_core.m_queueSession->resetQueueToBasePlaylistFenced({}, effectiveActor);
@@ -6050,7 +6042,7 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistSync(const QJsonObject &args, const
         auto *ctx = new QObject(this);
         ensureLibraryReader()->corePlaylists(
             ctx, 1, targetCore, /*includeItems=*/true,
-            [this, ctx, playlistId, coreId, direction, applyPlaylistToQueue = std::move(applyPlaylistToQueue),
+            [this, ctx, playlistId, coreId, direction, stale, applyPlaylistToQueue = std::move(applyPlaylistToQueue),
              sharedReply](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
                 ctx->deleteLater();
                 if (!*sharedReply) return;
@@ -6085,6 +6077,7 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistSync(const QJsonObject &args, const
                             track.durationMs = it.durationMs;
                         }
                         if (!track.path.isEmpty()) {
+                            track.queueOccurrenceId = it.occurrenceId;
                             tracks.push_back(std::move(track));
                         }
                     }
@@ -6094,8 +6087,17 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistSync(const QJsonObject &args, const
 
                 // queue_to_playlist on Core store.
                 QVector<Track> liveQueue = m_core.m_player != nullptr ? m_core.m_player->queue() : QVector<Track>{};
-                auto runCoreSync = [this, targetPlaylist, existingItems, sharedReply](QVector<Track> tracks) mutable {
+                auto runCoreSync = [this, targetPlaylist, existingItems, sharedReply, stale](QVector<Track> tracks) mutable {
+                    if (stale()) {
+                        (*sharedReply)(makeError(QStringLiteral("The queue or playlist changed"), QStringLiteral("stale-precondition")));
+                        return;
+                    }
                     using namespace muzaiten::domain;
+                    const bool linked = m_core.m_queueSession->sourcePlaylistCoreId() == targetPlaylist.coreId;
+                    if (linked && !existingItems.isEmpty() && m_core.m_queueSession->playlistLinks().isEmpty()) {
+                        (*sharedReply)(makeError(QStringLiteral("Reopen the playlist to identify its queue rows"), QStringLiteral("stale-precondition")));
+                        return;
+                    }
                     const std::string playlistCore = targetPlaylist.coreId.toStdString();
 
                     QHash<QString, std::string> existingByOcc;
@@ -6146,18 +6148,17 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistSync(const QJsonObject &args, const
                     for (int i = 0; i < static_cast<int>(tracks.size()); ++i) {
                         const Track &t = tracks.at(i);
                         std::string matched;
-                        if (!t.queueOccurrenceId.isEmpty() && existingByOcc.contains(t.queueOccurrenceId)
-                            && !usedOccs.contains(t.queueOccurrenceId)) {
-                            matched = existingByOcc.value(t.queueOccurrenceId);
-                        }
-                        if (matched.empty() && t.localCatalogue && !t.localCatalogue->recording.isEmpty()) {
+                        const auto id = linked ? m_core.m_queueSession->playlistLinks().value(t.queueOccurrenceId)
+                                               : t.queueOccurrenceId;
+                        if (existingByOcc.contains(id) && !usedOccs.contains(id)) matched = existingByOcc.value(id);
+                        if (!linked && matched.empty() && t.localCatalogue && !t.localCatalogue->recording.isEmpty()) {
                             matched = takeUnused(existingByRec, t.localCatalogue->recording);
                         }
-                        if (matched.empty()) {
+                        if (!linked && matched.empty()) {
                             const QString boundKey = t.localFile ? t.localFile->id : t.extensionListingId;
                             matched = takeUnused(existingByBound, boundKey);
                         }
-                        if (matched.empty() && !t.path.isEmpty()) {
+                        if (!linked && matched.empty() && !t.path.isEmpty()) {
                             matched = takeUnused(existingByPath, t.path);
                         }
                         if (!matched.empty()) {
@@ -6176,10 +6177,15 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistSync(const QJsonObject &args, const
                         }
                     }
 
-                    auto finish = [this, state]() {
-                        if (m_core.m_queueSession != nullptr
+                    // Committing playlist commands advances the playlist revision.
+                    auto finish = [this, state, queue = m_core.m_queueSession->queueId()]() {
+                        if (m_core.m_queueSession && m_core.m_queueSession->queueId() == queue
                             && m_core.m_queueSession->sourceKind() == QLatin1String("playlist")
                             && m_core.m_queueSession->sourcePlaylistCoreId() == state->targetPlaylist.coreId) {
+                            QueueSession::PlaylistLinks links;
+                            for (qsizetype i = 0; i < state->liveTracks.size(); ++i)
+                                links.insert(state->liveTracks.at(i).queueOccurrenceId, QString::fromStdString(state->resolvedOrder.at(i)));
+                            m_core.m_queueSession->setPlaylistLinks(std::move(links));
                             m_core.m_queueSession->setBasePlaylistTracks(state->liveTracks);
                             m_core.m_queueSession->bumpPlaylistRevision();
                         }
@@ -6338,6 +6344,7 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistSync(const QJsonObject &args, const
                 t.albumTitle = it.albumSnapshot;
                 t.durationMs = it.durationMs;
             }
+            t.queueOccurrenceId = QString::number(it.id);
             if (!t.path.isEmpty()) tracks.push_back(std::move(t));
         }
         return applyPlaylistToQueue(pl, std::move(tracks), /*deferred=*/false);
@@ -8329,12 +8336,14 @@ QJsonObject RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const QJsonObject &args, b
         }
         m_core.hydrateExtensionTracks(tracks);
         if (play) {
+            const auto links = projectPlaylistRows(tracks);
             QJsonObject receipt = m_core.submitQueueTracks(
                 tracks, AppCore::QueuePlacement::Replace, true, activateRow ? startIndex : 0, effectiveActor);
             if (!receipt.contains(QStringLiteral("error")) && m_core.m_queueSession != nullptr) {
                 m_core.m_queueSession->setQueueIdentity(
                     QUuid::createUuid().toString(QUuid::WithoutBraces),
                     QStringLiteral("playlist"), pl.id, pl.name, pl.coreId);
+                m_core.m_queueSession->setPlaylistLinks(links);
                 m_core.m_queueSession->setBasePlaylistTracks(
                     m_core.m_player != nullptr ? m_core.m_player->queue() : tracks);
                 receipt.insert(QStringLiteral("status"), m_core.ipcStatus());
@@ -8346,10 +8355,11 @@ QJsonObject RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const QJsonObject &args, b
             false, 0, effectiveActor);
     };
 
-    auto appendPlayable = [ordinal](const PlaylistItem &item, Track track, QVector<Track> &tracks, int &startIndex) {
+    auto appendPlayable = [ordinal, play](const PlaylistItem &item, Track track, QVector<Track> &tracks, int &startIndex) {
         if (track.path.isEmpty()
             || (item.status != PlaylistItemStatus::Matched && item.status != PlaylistItemStatus::Approximate)) return;
         if (item.ordinal == ordinal) startIndex = static_cast<int>(tracks.size());
+        if (play) track.queueOccurrenceId = item.occurrenceId.isEmpty() ? QString::number(item.id) : item.occurrenceId;
         tracks.push_back(std::move(track));
     };
 

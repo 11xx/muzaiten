@@ -850,6 +850,7 @@ class RuntimeIpcV2Test final : public QObject {
 private slots:
     void secondaryWorkflowsLegacy();
     void secondaryWorkflowsCore();
+    void linkedPlaylistDuplicates();
     void fullV2SurfaceEndToEnd();
     void queueAvailabilityAndPlayNext();
     void occurrenceStallAndSkipNotice();
@@ -6944,6 +6945,76 @@ void RuntimeIpcV2Test::secondaryWorkflowsLegacy()
     QVERIFY(ok(request(u"rating-tags-sync"_s, {{u"scope"_s, u"artist"_s}, {u"artist"_s, u"Artist Alpha"_s}})));
     QVERIFY(ok(request(u"rating-tags-sync"_s, {{u"scope"_s, u"all"_s}})));
     QVERIFY(ok(request(u"library-remove-missing"_s)));
+}
+
+void RuntimeIpcV2Test::linkedPlaylistDuplicates()
+{
+    using namespace Qt::StringLiterals;
+    RuntimeFixture fx;
+    QVERIFY(fx.seedSlice2Core());
+    QVERIFY(fx.start());
+    JsonIpcClient client;
+    QVERIFY(client.connectTo(fx.socketPath));
+    const auto request = [&](const QString &cmd, const QJsonObject &args = {}) { return client.request(cmd, args); };
+    const auto ok = [](const QJsonObject &r) { return r.value(u"ok"_s).toBool(); };
+    QVERIFY(ok(request(u"hello"_s, {{u"client_id"_s, u"duplicates"_s}, {u"access_tier"_s, u"admin"_s}})));
+    QVERIFY(ok(request(u"library-scan-start"_s)));
+    QVERIFY(QTest::qWaitFor([&] {
+        const auto scan = request(u"library-scan-status"_s);
+        return !scan.value(u"running"_s).toBool() && scan.value(u"last_outcome"_s).isObject();
+    }, 15000));
+    const auto playlist = request(u"playlist-create"_s, {{u"name"_s, u"Twins"_s},
+        {u"paths"_s, QJsonArray{fx.track1Path, fx.track2Path, fx.track1Path, fx.track3Path}}}).value(u"core_id"_s);
+    const auto ids = [](const QJsonValue &rows) {
+        QStringList out;
+        for (const auto &row : rows.toArray()) out << row.toObject().value(u"occurrence_id"_s).toString();
+        return out;
+    };
+    const auto members = [&] { return ids(request(u"playlist-tracks"_s, {{u"core_id"_s, playlist}}).value(u"items"_s)); };
+    const auto base = members();
+    QCOMPARE(base.size(), 4);
+    QVERIFY(ok(request(u"playlist-play"_s, {{u"core_id"_s, playlist}, {u"index"_s, 2}})));
+    QVERIFY(ok(request(u"pause"_s)));
+    const auto seed = request(u"sync"_s);
+    const auto queue = ids(seed.value(u"tracks"_s));
+    QCOMPARE(queue.size(), 4);
+    QVERIFY(queue.at(0) != queue.at(2));
+    const auto instance = seed.value(u"status"_s).toObject().value(u"play_instance_id"_s);
+    QVERIFY(!instance.toString().isEmpty());
+    QVERIFY(ok(request(u"queue-append"_s, {{u"paths"_s, QJsonArray{fx.track4Path}}})));
+    const auto before = ids(request(u"sync"_s).value(u"tracks"_s));
+    const auto reset = QJsonObject{{u"action"_s, u"reset"_s},
+        {u"diff_token"_s, request(u"queue-playlist-diff"_s).value(u"diff_token"_s)}};
+    const auto sync = QJsonObject{{u"direction"_s, u"playlist_to_queue"_s}};
+    auto stale = sync;
+    stale.insert(u"expected_queue_revision"_s, seed.value(u"revision"_s));
+    QCOMPARE(request(u"queue-playlist-sync"_s, stale).value(u"code"_s), u"stale-precondition"_s);
+    for (bool useSync : {false, true}) {
+        QVERIFY(ok(useSync ? request(u"queue-playlist-sync"_s, sync) : request(u"queue-playlist-edit-diff"_s, reset)));
+        QCOMPARE(request(u"queue-playlist-edit-diff"_s, reset).value(u"code"_s), u"stale-precondition"_s);
+        const auto after = request(u"sync"_s);
+        QCOMPARE(ids(after.value(u"tracks"_s)), queue);
+        QCOMPARE(after.value(u"index"_s).toInt(-1), 2);
+        QCOMPARE(after.value(u"status"_s).toObject().value(u"play_instance_id"_s), instance);
+        QVERIFY(request(u"queue-undo"_s).value(u"applied"_s).toBool());
+        QCOMPARE(ids(request(u"sync"_s).value(u"tracks"_s)), before);
+    }
+    QVERIFY(ok(request(u"queue-remove"_s, {{u"occurrences"_s, QJsonArray{queue.first(), before.last()}}})));
+    const auto diff = request(u"queue-playlist-diff"_s);
+    const auto entries = diff.value(u"entries"_s).toArray();
+    QCOMPARE(entries.size(), 4);
+    QCOMPARE(entries.first().toObject().value(u"op"_s), u"remove"_s);
+    QVERIFY(ok(request(u"queue-playlist-edit-diff"_s, {{u"action"_s, u"apply"_s},
+        {u"diff_token"_s, diff.value(u"diff_token"_s)},
+        {u"hunk_ids"_s, QJsonArray{entries.first().toObject().value(u"hunk_id"_s)}}})));
+    QTRY_COMPARE(members(), base.mid(1));
+    QVERIFY(ok(request(u"queue-set-live-mirror"_s, {{u"enabled"_s, true}})));
+    QVERIFY(ok(request(u"queue-append"_s, {{u"paths"_s, QJsonArray{fx.track1Path, fx.track1Path}}})));
+    const auto mirrored = ids(request(u"sync"_s).value(u"tracks"_s));
+    QTRY_COMPARE(members().size(), 5);
+    QTRY_COMPARE(request(u"queue-playlist-diff"_s).value(u"has_diff"_s), QJsonValue(false));
+    QVERIFY(ok(request(u"queue-playlist-sync"_s, sync)));
+    QCOMPARE(ids(request(u"sync"_s).value(u"tracks"_s)), mirrored);
 }
 
 void RuntimeIpcV2Test::secondaryWorkflowsCore()

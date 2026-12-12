@@ -34,7 +34,13 @@ disappears, the item retains its title and notes. It becomes playable when
 a scan captures an eligible file for that recording.
 
 Play, Add to queue and Play next use current local file selections.
-Changes to the player queue are independent of the playlist.
+By default, the queue stages edits separately from the playlist. Applying
+a removal deletes the selected occurrence even when another row plays
+the same file.
+Resetting the queue from the playlist keeps playback on the same occurrence
+if the row and its source survive, including when the row changes position.
+If a restored queue lacks the links needed to identify individual copies,
+play the playlist again to establish a fresh linked queue.
 
 Choose **Edit match** or press **e** on a playlist item to choose its file.
 When an item has original candidates, the editor shows them in

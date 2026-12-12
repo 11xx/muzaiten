@@ -55,7 +55,7 @@ QSet<int> longestIncreasingBaseSubsequence(const QVector<MatchedPair> &pairs)
 void matchBaseAndLive(const QVector<Track> &basePlaylist,
                       const QVector<Track> &liveQueue,
                       QVector<int> &baseToLive,
-                      QVector<int> &liveToBase)
+                      QVector<int> &liveToBase, bool exactOccurrences)
 {
     const int baseCount = static_cast<int>(basePlaylist.size());
     const int liveCount = static_cast<int>(liveQueue.size());
@@ -82,6 +82,8 @@ void matchBaseAndLive(const QVector<Track> &basePlaylist,
             liveToBase[j] = it.value();
         }
     }
+
+    if (exactOccurrences) return;
 
     // Pass 2: ordinal-preserving canonical track identity match (supports duplicate tracks).
     QHash<QString, QVector<int>> unmatchedBaseByKey;
@@ -141,12 +143,12 @@ QueuePlaylistDiffResult computeQueuePlaylistDiff(const QVector<Track> &basePlayl
                                                  const QSet<QString> &ephemeralOccurrenceIds,
                                                  int playNextBegin,
                                                  int playNextEnd,
-                                                 bool includeEphemeral)
+                                                 bool includeEphemeral, bool exactOccurrences)
 {
     QueuePlaylistDiffResult result;
-    QVector<int> baseToLive;
-    QVector<int> liveToBase;
-    matchBaseAndLive(basePlaylist, liveQueue, baseToLive, liveToBase);
+    auto &baseToLive = result.baseToLive;
+    auto &liveToBase = result.liveToBase;
+    matchBaseAndLive(basePlaylist, liveQueue, baseToLive, liveToBase, exactOccurrences);
 
     QVector<MatchedPair> matchedInLiveOrder;
     matchedInLiveOrder.reserve(std::min(basePlaylist.size(), liveQueue.size()));
@@ -238,9 +240,7 @@ QVector<Track> applySelectedDiffHunks(const QVector<Track> &basePlaylist,
         return basePlaylist;
     }
 
-    QVector<int> baseToLive;
-    QVector<int> liveToBase;
-    matchBaseAndLive(basePlaylist, liveQueue, baseToLive, liveToBase);
+    const auto &baseToLive = diff.baseToLive;
 
     QSet<int> removedBase;
     QSet<int> movedBase;
@@ -325,9 +325,7 @@ QVector<Track> revertSelectedDiffHunks(const QVector<Track> &basePlaylist,
         return liveQueue;
     }
 
-    QVector<int> baseToLive;
-    QVector<int> liveToBase;
-    matchBaseAndLive(basePlaylist, liveQueue, baseToLive, liveToBase);
+    const auto &liveToBase = diff.liveToBase;
 
     QSet<int> dropLive;
     struct RestoredItem {

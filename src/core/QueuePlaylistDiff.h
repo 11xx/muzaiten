@@ -30,6 +30,8 @@ struct QueuePlaylistDiffHunk {
 
 struct QueuePlaylistDiffResult {
     QVector<QueuePlaylistDiffHunk> hunks;
+    QVector<int> baseToLive;
+    QVector<int> liveToBase;
     int addedCount = 0;
     int removedCount = 0;
     int movedCount = 0;
@@ -55,7 +57,8 @@ QueuePlaylistDiffResult computeQueuePlaylistDiff(const QVector<Track> &basePlayl
                                                  const QSet<QString> &ephemeralOccurrenceIds = {},
                                                  int playNextBegin = -1,
                                                  int playNextEnd = -1,
-                                                 bool includeEphemeral = false);
+                                                 bool includeEphemeral = false,
+                                                 bool exactOccurrences = false);
 
 QVector<Track> applySelectedDiffHunks(const QVector<Track> &basePlaylist,
                                       const QVector<Track> &liveQueue,
