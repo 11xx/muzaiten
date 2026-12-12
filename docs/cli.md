@@ -1,7 +1,7 @@
 # Command-line client (`muzaiten`)
 
 `muzaiten` opens the GUI when run without a command in a graphical session.
-Without a display variable, it prints help. `muzaiten gui [--ui qt|umber]`
+Without a display variable, it prints help. `muzaiten gui [--ui umber]`
 opens the GUI explicitly, while `muzaiten help`, `muzaiten --help`, and
 `muzaiten --version` select the CLI even in a graphical session. `muzaiten gui
 --help` prints launcher help without starting the GUI. Transport and queue
@@ -20,62 +20,39 @@ state; `muzaiten features --version` does the same for the analyzer.
 
 ## Select the desktop frontend
 
-`muzaiten gui` and bare graphical `muzaiten` can launch either the Qt desktop
-(`muzaiten-desktop`) or the Qt-free Umber desktop ([`muzaiten-umber`](umber.md)).
-The launcher resolves the frontend in strict precedence order (highest first):
+`muzaiten gui` and bare graphical `muzaiten` start [Umber](umber.md), the
+only V2 desktop. The launcher looks for `muzaiten-umber` beside `muzaiten`
+and then on `PATH`. If it is missing, the launcher exits with status 1.
 
-1. CLI flag: `--ui qt`, `--ui umber`, `--ui=qt`, or `--ui=umber` (accepted with
-   `muzaiten gui` and in bare graphical mode; stripped before launching the
-   selected executable and rejected with exit code `2` on non-GUI commands).
-2. Environment variable: `MUZAITEN_UI` (`qt` or `umber`, case-insensitive).
-3. Config file: `ui = qt` or `ui = umber` in `<config_dir>/muzaiten.conf`
-   (top-level or under `[general]` / `[ui]`, using the profile's resolved
-   config directory from `--config-dir`, `MUZAITEN_CONFIG_DIR`, `--state-root`,
-   `MUZAITEN_STATE_ROOT`, `--dev-state`, `MUZAITEN_DEV_STATE`, or
-   `XDG_CONFIG_HOME`).
-4. Default: `umber` (`muzaiten-umber`).
+The launcher checks these selectors in order and uses the first one present.
 
-```sh
-# Open the configured desktop
-muzaiten gui
+1. `--ui umber` or `--ui=umber` on a graphical launch
+2. `MUZAITEN_UI=umber`
+3. `ui=umber` in the resolved profile's `muzaiten.conf`, at the top level
+   or under `[general]` or `[ui]`
 
-# Select the Qt desktop for a storage check
-muzaiten gui --ui qt --check-storage
+An explicit `--ui qt`, `--ui=qt` or effective `MUZAITEN_UI=qt` produces a
+diagnostic and exits with status 2. A saved `ui=qt` produces a warning and
+selects Umber in memory. The launcher leaves the file unchanged. Other
+invalid selector values exit with status 2. With no selector, Umber starts
+by default. The launcher consumes `--ui` and forwards profile options.
 
-# Launch Umber via environment variable
-MUZAITEN_UI=umber muzaiten gui
+`muzaiten gui --check-storage` runs [storage inspection](state-and-paths.md#diagnostics)
+in the CLI. Use it with profile options alone. For an offline conversion,
+start with [`legacy-bridge inspect`](#inspect-a-legacy-library). To find
+recovery points in a private directory, use
+[`checkpoint discover`](#private-recovery-checkpoints).
 
-# Make Umber the default for a profile in <config_dir>/muzaiten.conf
-printf '[ui]\nui = umber\n' >> "${XDG_CONFIG_HOME:-$HOME/.config}/muzaiten/muzaiten.conf"
-```
+For interactive launches, `--tray` enables tray integration where available
+and `--no-tray` disables it. See [attachment and activation](umber.md#launching-and-runtime-attachment)
+for runtime options and [startup measurement](#time-a-desktop-launch) for
+probe options.
 
-An invalid value in `--ui`, `MUZAITEN_UI`, or `muzaiten.conf` prints a
-diagnostic naming the source and allowed values (`qt`, `umber`) to `stderr`
-and exits with code `2` without falling back. The launcher locates the chosen
-executable (`muzaiten-desktop` or `muzaiten-umber`) beside `muzaiten` first,
-then on `PATH`, exiting with code `1` if it is missing. Profile flags and
-remaining GUI flags are forwarded unchanged for ordinary launches.
-
-Both desktops accept `--verbose`, `--no-tray`, `--version` and
-`--runtime-socket PATH`. An explicit socket selects an existing runtime.
-Neither desktop starts one at that path.
-
-- **Qt only** accepts `--check-storage` to inspect storage as JSON and exit
-  without starting services. Use `--attach-runtime` to require a standalone
-  runtime for the profile. Add `--start-runtime` to start it if absent.
-  The forced tray option `--tray`, startup probe (`--startup-probe` with
-  `--samples N`, `--input` or `--json`) and recovery options
-  (`--legacy-adoption`, `--checkpoint-restore`, `--recovery-folder PATH`)
-  also require Qt.
-- **Umber only** accepts `--no-start-runtime` to disable automatic startup
-  when the profile runtime is absent. It still checks for an existing
-  desktop. `--socket PATH` is an alias for `--runtime-socket PATH`.
-  Use `--protocol PATH` for a separate [local agent socket](umber.md#accessibility-and-local-automation)
-  on an interactive Umber instance.
+## Playback status
 
 `status` adds an `output:` line when the chosen output is missing (waiting,
 or playing through the system output) or cannot be used by the transport.
-`status --json` always carries an `output` object: `route` (`system`,
+`status --json` always carries an `output` object with `route` (`system`,
 `preferred`, `waiting`, `fallback`, `direct` or `unsupported`), `transport`,
 an optional `transport_note`, the `preferred` output's stable name, label and
 availability when one is chosen, and `current`, where the stream is linked,
@@ -87,160 +64,113 @@ marks the rendition unverified. In that case `status --json` includes
 
 ## Drive a desktop instance
 
-Use the same profile environment for the desktop and every command. The desktop
-owns the profile lock throughout startup, playback and shutdown. This example
-measures a track from an enabled extension with any required account connected.
-Set `extension` to its manifest ID and `item` to its catalogue item ID.
+The runtime owns playback and the profile lock. Use `muzaiten runtime status
+--json` to check the runtime and `muzaiten status --json` for playback.
+`muzaiten play-extension EXTENSION ITEM` requests playback through the
+extension's resolver. `muzaiten extensions-log EXTENSION_ID --json` shows
+recent helper diagnostics.
 
-```sh
-set -eu
-export MUZAITEN_STATE_ROOT=/path/to/profile
-QT_QPA_PLATFORM=offscreen MUZAITEN_AUDIO_SINK=fakesink \
-  MUZAITEN_REFUSE_SECOND_INSTANCE=1 muzaiten gui &
-app=$!
-owner=$(muzaiten instance --wait --timeout 15000 --json) || exit 1
-[ "$(printf '%s' "$owner" | jq -r .pid)" = "$app" ] || exit 1
-trap 'kill -TERM "$app" 2>/dev/null || true; wait "$app" || true' EXIT
-muzaiten startup --wait runtime_ready --timeout 15000 --json
-receipt=$(muzaiten play-extension "$extension" "$item" --json) || exit 1
-attempt=$(printf '%s' "$receipt" | jq -er .correlation) || exit 1
-muzaiten playback-timing --correlation "$attempt" --wait first-audio-rendered \
-  --timeout 30000 --json | jq -e '
-    select(.ok) | .plays[0].rows |
-    map(select(.process == "host")) |
-    (map(select(.stage == "first-audio-rendered" and .ok))[0].ms -
-     map(select(.stage == "play-request"))[0].ms)'
-muzaiten quit --wait --timeout 15000 --json
-wait "$app"
-trap - EXIT
-```
-
-- `instance [--wait]` returns the owning PID, a profile hash, the running
-  version, `startup_complete` (successful `runtime_ready`), `null_sink`,
-  `tray_icon`, and `remote_runtime` (plus `runtime_socket` when attached to a
-  standalone headless `muzaiten-runtime`).
-  Without a running desktop it exits nonzero. `--wait` allows time for a
-  starting process to acquire ownership. Check the returned PID before
-  driving a process launched in the background.
-- `startup [--wait PHASE]` returns `phases` with each name, monotonic
-  milliseconds since exec and success flag. A wait can start before the
-  socket exists. The timeout covers acquiring the owner and waiting for the
-  phase. If a runtime command such as `status` reports that the desktop is
-  starting, wait for `runtime_ready` and retry it. Useful phases include `first_frame`, `storage_ready`,
-  `queue_restored` and `runtime_ready`.
-- `play-extension EXTENSION ITEM` appends the extension's item and requests
-  playback through its normal resolver. The receipt's `correlation` identifies
-  that attempt even if another playback command follows.
-- `playback-timing [--correlation ID | --last] [--wait STAGE]` returns
-  `plays`, each with its attempt ID and stage rows. With no selector it returns
-  the last 16 attempts. A wait defaults to the most recent play and pins its
-  selection. Host milestones such as `first-audio-rendered` require a host row.
-  The rows use the shared monotonic clock and include helper stages
-  matched to the same process run and request or lease. The bounds per play
-  are 256 rows with space reserved for host stages. IPC captures timings on
-  every desktop launch. `MUZAITEN_PLAYBACK_TIMING=1` also writes the trace to
-  the desktop's stderr.
-- `quit [--wait]` requests the same shutdown as SIGTERM. With `--wait`, it
-  waits for the connected process to exit and returns its PID, `exited` and
-  `exit_code`. A disconnect before the shutdown receipt reports failure even
-  if the process subsequently exits. When Linux exposes its wait status the
-  CLI reports it (128 plus the signal for a signal death). An unavailable
-  exit code is null. Timeouts and
-  unsuccessful shutdowns exit nonzero.
-- Desktop control commands take `--json` and, where a wait is available,
-  `--timeout MS` (default 5000, maximum 3600000). A failed stage also produces
-  a nonzero exit. Timing output contains phase names, times, opaque correlations
-  and success flags.
-- `MUZAITEN_AUDIO_SINK=fakesink` selects a clock-synchronized null output for
-  this launch. The saved output configuration applies to subsequent launches.
-  `MUZAITEN_REFUSE_SECOND_INSTANCE=1` makes a second launch fail when the
-  profile has a desktop owner. By default it raises the running window.
-  This applies to ordinary Qt and Umber launches. A headless runtime alone
-  leaves room for a desktop. See [Umber activation and explicit clients](umber.md#desktop-activation)
-  for exceptions and the limits of Umber desktop control.
+An ordinary second launch asks the existing desktop to raise its window.
+`MUZAITEN_REFUSE_SECOND_INSTANCE=1` makes that launch fail instead.
+See [desktop activation](umber.md#desktop-activation) for exceptions.
 
 ### Navigate and inspect the desktop
 
-`muzaiten navigate TARGET --wait --timeout 15000 --json` opens a view through
-the desktop's normal navigation path and waits until that view is ready. Stable
-targets are `queue`, `library`, `playlists`, `search`, `files`, `history`,
-`extensions-dialog`, `extension:EXTENSION_ID`, and
-`extension:EXTENSION_ID/DESTINATION_ID`. Extension and destination IDs come
-from the extension manifest; for an extension with `home`, `library` and
-`playlists` destinations, the three tab targets are
-`extension:EXTENSION_ID/home`, `extension:EXTENSION_ID/library`, and
-`extension:EXTENSION_ID/playlists`. Navigation reopens a window released to the tray. A wait fails on a load error or timeout.
+These commands use the profile's desktop control socket. Use the same
+profile and store generation as the ordinary interactive window. The
+desktop and runtime have separate process IDs. Commands are handled
+after the runtime handshake. A client opened with an explicit socket has
+no separate desktop control endpoint.
 
-`muzaiten ui state --json` returns the current section and tab, loaded and
-ready views, the open dialog, fixed codes for visible notices, playback errors
-and skipped tracks, and window visibility. Active playback failures also appear
-in `status --json` (`playback.error_code` and `playback.error`), `status`
-output, and `playback-timing --json` failed rows (`reason`) using fixed codes
-(`delivery_policy_violation`, `source_open_failed`, `continuation_rejected`,
-`stream_truncated`, `stream_start_timeout`, `stream_stalled`,
-`position_restore_failed`, `decode_error`, `playback_error`). A `needs-update` banner carries the extension ID, a
-compatibility reason and the missing protocol or allowlisted feature names. It excludes paths, URLs, account
-identifiers and credentials. `instance --json` includes `tray_icon`; an
-offscreen Qt desktop or either desktop launched with `--no-tray` has no tray
-icon. `muzaiten gui --ui qt --tray` explicitly creates the tray interface for an
-offscreen run that needs it. Closing a window without a tray quits the desktop
-cleanly. `muzaiten extensions-log EXTENSION_ID --json` returns the helper's
-recent diagnostic events. Each entry contains a fixed event name and may include a recognized refusal reason. `muzaiten extensions status EXTENSION_ID
---json` includes `diagnostic_count`. Diagnostics are bounded in memory and
-are cleared when the desktop exits.
+```sh
+muzaiten instance --wait --timeout 15000 --json
+muzaiten startup --wait first_meaningful_frame --timeout 15000 --json
+muzaiten ui state --json
+```
 
-`muzaiten gui --ui qt --startup-probe --samples 3 --json` launches three Qt
-desktop processes in sequence. Each waits for runtime and frame readiness,
-records the same startup phases as `muzaiten startup`, and exits through normal
-shutdown. The result includes every sample and the median `runtime_ready`
-time in milliseconds. Add `--input` to post a synthetic navigation input and
-wait for `first_input_handled` in each launch. A probe fails if another
-desktop owns the profile. Combining `--startup-probe` with `--ui umber` exits
-with code `2` (use `muzaiten-umber --timing` or `--smoke-ipc` to benchmark or
-probe the Umber frontend). Use an isolated profile for scripted checks.
+- `instance` reports the desktop PID, profile hash, version, startup status,
+  tray presence, runtime socket and ownership. `owns_runtime` identifies an
+  automatic child. An attached desktop reports `remote_runtime` and a null
+  `null_sink` because it cannot infer the daemon's output from its environment.
+- `startup` reports measured phases, including `main`, `sdl_ready` and
+  `renderer_ready`. `--wait runtime_ready` waits for the
+  handshake. `first_frame` and `first_meaningful_frame` distinguish drawing
+  the window from drawing its content.
+- `raise` asks the desktop to show and focus its window.
+- `ui state` reports the active section, visibility, overlay status and
+  current view readiness.
+- `muzaiten navigate library --wait --json` selects Library and waits for a
+  meaningful frame. Supported targets are `queue`, `library`, `playlists`, `search`, `files`,
+  `history` and `extensions`.
+  Navigation requires a visible window and available tab. An overlay, busy
+  input or focused editor can block it.
+- `muzaiten quit --wait --json` waits for the desktop to exit. Like `Ctrl+Q`,
+  it stops an automatically spawned child and leaves a standalone runtime
+  running. See [shutdown behavior](umber.md#system-tray-and-shutdown-lifecycle).
+
+The wait deadline defaults to 5000 ms. Use `--timeout MS` with a positive
+value up to 3600000 ms.
+Check the desktop PID before driving a process you started.
+
+Use `--view` for the initial view on a new window. For individual controls,
+enable the optional [agent protocol](umber.md#accessibility-and-local-automation)
+with `--protocol PATH` on a new interactive instance. Use a private absolute
+socket path, distinct from the runtime and desktop control sockets. Start
+with `hello`, read `inspect.tree`, act on a visible control with `act.activate`
+and wait with `observe.rest`. The linked demo uses an offline fixture.
+
+For playback diagnostics the CLI connects directly to the runtime.
+The desktop window can be closed when using a standalone runtime.
 
 ## Time a desktop launch
 
-Quit the running player, launch the timing-enabled desktop, then click a
-navigation button as soon as the window appears. This command captures the
-monotonic clock immediately before exec and prints only timing records.
+`muzaiten gui --startup-probe [--samples N] [--input] [--json]` measures
+Umber startup and exits. Use an isolated profile with no desktop owner.
+The probe needs an interactive presentation host and a live runtime. It
+refuses demo data and capture modes. It takes the desktop lock even with
+a dummy video driver.
 
 ```sh
-MUZAITEN_STARTUP_TIMING=1 python3 -c '
-import os, time
-os.environ["MUZAITEN_START_NS"] = str(time.monotonic_ns())
-os.execlp("muzaiten", "muzaiten")
-'
+muzaiten --state-root /path/to/isolated-profile gui --startup-probe --samples 3 --input --json
 ```
 
-Timing mode reserves standard error for the trace. Each record gives a phase, elapsed milliseconds, and a success flag (1 for
-success, 0 for failure). Times share one clock across the GUI, storage and
-runtime threads. Look for gaps around storage preflight and writer opening,
-recovery, queue restore, GStreamer initialization, window construction and
-the first event-loop jobs. Worker stages can overlap.
-
-`first_frame` follows the visible main window's first paint and enclosing Qt
-update or expose dispatch. Physical presentation also depends on the
-compositor. `frame_event_loop_ready` observes a queued GUI callback after
-that frame. `first_input_handled` follows dispatch of the first mouse button,
-key press or touch on the window and includes the time taken to interact.
-
-A direct `MUZAITEN_STARTUP_TIMING=1 muzaiten` launch estimates the origin
-from Linux process birth at kernel clock-tick resolution. If that estimate
-is unavailable, `exec_origin` carries a zero success flag and subsequent
-times start at entry to `main`. An existing instance produces
-`existing_instance_raised` and handles the window in its own process.
+The launcher runs 1 to 20 sequential samples, defaulting to one. Each
+records `runtime_ready`, `first_frame`, `frame_event_loop_ready` and
+`first_meaningful_frame`.
+The first frame can appear while the runtime is still loading content.
+`--input` adds a synthetic pointer movement and records `first_input_handled`.
+JSON includes individual `samples`,
+the median `runtime_ready` time in `median_ms` and per-phase medians in
+`median_phases_ms` for phases successful across all samples.
+For detailed rendering timings see [Umber timing](umber.md#interaction-and-desktop-controls).
 
 ## Time playback from request to first sound
 
-Quit Muzaiten so the next process owns playback. Start a capture in Bash,
-activate a service track that has not played in this session, and wait until
-it plays. Activate the **same queue row** again to capture a repeat with
-the helper still running. Quit to finish the capture.
+Use `muzaiten playback-timing --last --json` for the latest playback
+attempt. Omit `--last` to list retained attempts. To follow a particular
+play, use the correlation returned by the playback command.
+
+```sh
+muzaiten playback-timing --correlation attempt-1 --wait first-audio-rendered --timeout 15000 --json
+```
+
+Replace `attempt-1` with the actual identifier. A wait follows one attempt
+even if another track starts. A failed stage, unknown attempt or expired
+deadline returns a nonzero status.
+
+Capture the headless runtime's standard error directly. Use an isolated
+test profile with an enabled service and no running owner. In Bash, start
+the runtime in the foreground.
 
 ```bash
-MUZAITEN_PLAYBACK_TIMING=1 muzaiten 2> >(grep '^playback ' > playback.log)
+MUZAITEN_STATE_ROOT=/path/to/isolated-profile MUZAITEN_PLAYBACK_TIMING=1 \
+  muzaiten-runtime 2> >(grep '^playback ' > playback.log)
 ```
+
+In a second terminal, use the same profile with `muzaiten gui --attach-runtime`.
+Play a service track, then activate the same queue row again for a repeat
+with the helper still running. After detaching, `muzaiten runtime stop`
+with the same isolated profile ends the capture.
 
 Each line contains `playback`, milliseconds on Linux's shared
 `CLOCK_MONOTONIC` clock, the process (`host` or `ext:<extension id>`), a
@@ -313,18 +243,15 @@ request is still open ends at the last observed stage.
 
 ## Inspect a legacy library
 
-The desktop offers **Settings → Legacy library adoption…** for ordinary and
-isolated installations. The
-player closes before the adoption dialog opens. To open the dialog directly
-with your player already closed, use `muzaiten --state-root /path/to/profile
-gui --ui qt --legacy-adoption`. The dialog uses the same offline operations as the CLI.
-
-Close Muzaiten and tools that might access its databases. Run the offline
-inspection against your legacy profile or a verified copy you own. Use
-a writable local filesystem so the inspection can take SQLite file locks.
+**Settings > Legacy library adoption...** shows detection and adoption
+status. **Reconcile** can schedule identity reconciliation on an active
+bridge. Initial adoption is offline. Start with a closed, verified copy and
+keep the original stores and their sidecars intact. The runtime and other
+database users must release the profile before inspection. Closing a window
+can leave the runtime running.
 
 ```sh
-MUZAITEN_STATE_ROOT=/path/to/profile MUZAITEN_STORE_GENERATION=legacy \
+MUZAITEN_STATE_ROOT=/path/to/isolated-copy MUZAITEN_STORE_GENERATION=legacy \
   muzaiten --json legacy-bridge inspect
 ```
 
@@ -357,14 +284,14 @@ A matched or approximate playlist entry keeps its binding when its original
 file is present in the converted catalogue. An unavailable source stays
 unresolved, with the original match status in the private occurrence data.
 
-Inspect the closed profile, then pass the reported `source_digest` to
+Inspect the same closed, isolated copy, then pass its `source_digest` to
 `prepare`. Use an empty or previously used private workspace on a local
 filesystem, separate from the profile and media, and choose an operation ID
 for this cut.
 
 ```sh
 mkdir -m 700 /path/to/workspace
-export MUZAITEN_STATE_ROOT=/path/to/profile MUZAITEN_STORE_GENERATION=legacy
+export MUZAITEN_STATE_ROOT=/path/to/isolated-copy MUZAITEN_STORE_GENERATION=legacy
 muzaiten --json legacy-bridge inspect
 muzaiten --json legacy-bridge prepare /path/to/workspace rehearsal SOURCE_DIGEST
 ```
@@ -400,7 +327,7 @@ requires a preparation with `reviewable: true`, a legacy profile without
 a selected-generation pointer, and a workspace on the same filesystem.
 
 ```sh
-export MUZAITEN_STATE_ROOT=/path/to/profile MUZAITEN_STORE_GENERATION=legacy
+export MUZAITEN_STATE_ROOT=/path/to/isolated-copy MUZAITEN_STORE_GENERATION=legacy
 muzaiten --json legacy-bridge confirm /path/to/workspace rehearsal SOURCE_DIGEST PREPARATION_DIGEST --prior legacy
 MUZAITEN_STORE_GENERATION=selected muzaiten --json legacy-bridge facts
 ```
@@ -436,15 +363,13 @@ Use `resume` with the same arguments to select it again when the reviewed
 legacy cut and media observations still match. When the legacy library has
 changed, inspect it and pass the new digest as `--current-source SHA256`
 alongside the original review arguments. Any changes made in the legacy
-library since rollback stay there. The desktop offers **Open saved review…**
-and **Review resume…** for this journey. A repeated `confirm` after rollback
+library since rollback stay there. A repeated `confirm` after rollback
 reports the rollback. One bridge adoption is supported per installation.
 
-For the normal installation, run the same inspect, prepare and confirm commands
-without a state-root override. The reviewed pair is published under the normal
-data directory. Launch `muzaiten` or `muzaiten` with no selector to use it.
-Rollback returns ordinary startup to legacy. The ordinary installation retains
-its configured scan policy, view settings and extension credential namespace.
+On an ordinary installation, a confirmed pair lives under the normal data
+directory. Startup uses the selected generation automatically. Rollback
+returns ordinary startup to legacy. The installation retains its configured
+scan policy, view settings and extension credential namespace.
 
 The adopted runtime starts with its own library and settings databases.
 Isolated rehearsals keep the visible roots and wait for an explicit scan
@@ -514,7 +439,7 @@ muzaiten runtime status    # inspect the running runtime instance over the runti
 muzaiten runtime stop      # cleanly drain and stop the running runtime instance
 muzaiten enqueue [--play|--next] <path...>
 muzaiten play-file <path>  # append a file and play it
-muzaiten raise             # show and focus the window
+muzaiten gui               # raise the profile window or open it
 ```
 
 `queue --json` returns `total_count`, `offset`, `sliced`, `has_more` (and `limit`
@@ -549,20 +474,15 @@ administrative `runtime-shutdown` (waiting for clean drain and process exit by
 default; pass `--no-wait` to return immediately or `--timeout MS` to adjust the
 wait deadline).
 
-When a standalone headless `muzaiten-runtime` owns a profile, launching
-`muzaiten gui --ui qt` (or `muzaiten-desktop`) automatically attaches a remote desktop
-client over `RuntimeIpcClient` without opening the profile's SQLite stores or
-taking `muzaiten.lock`. The desktop acquires only the separate per-profile
-`desktop.lock` and desktop control socket so a second desktop launch raises the
-existing window instead of stealing it, and closing or quitting the attached
-desktop detaches cleanly while leaving `muzaiten-runtime` running. Pass
-`--attach-runtime` to require remote-attach mode (failing if no runtime is
-listening unless `--start-runtime` is also passed), or `--runtime-socket PATH`
-to connect to an explicit runtime socket path. In remote-attach mode, `muzaiten
-instance --json` reports `remote_runtime: true` and `runtime_socket`, and
-`muzaiten navigate` accepts `queue`, `search`, and `diagnostics`. Sending
-`raise` directly to a headless `muzaiten-runtime` returns the coded error
-`headless-runtime`.
+Umber attaches to an existing profile runtime and starts one if needed.
+`--attach-runtime` requires an existing runtime unless paired with
+`--start-runtime`. `--no-start-runtime` disables automatic startup.
+`--runtime-socket PATH` or `--socket PATH` always selects an existing
+socket. `Ctrl+Q` detaches from an existing runtime and stops one started
+automatically by Umber. A standalone runtime started with
+`--attach-runtime --start-runtime` survives detachment. The tray's **Quit**
+explicitly stops playback and the runtime.
+See [Umber lifecycle](umber.md#system-tray-and-shutdown-lifecycle).
 
 The runtime IPC `repeat` (`{"mode": "off"|"one"|"all"}`) and `shuffle`
 (`{"mode": "off"|"queue"|"library"|"radio"}`) commands are semantic writes that
@@ -1056,9 +976,14 @@ the exact keys, NULL handling, report fields and rejection rules.
 
 ## Private recovery checkpoints
 
+To review an existing archive without starting a player, run
+`muzaiten checkpoint discover /absolute/private-directory`. Use the
+reported identifiers with `checkpoint inspect` before choosing a restore
+target. Keep the original archive and any surviving databases intact.
+
 `muzaiten checkpoint advance /absolute/private-directory` captures the selected
 isolated Core and History generation. Use an existing owner-only folder and the
-same isolated environment used for offline library commands. The desktop owner
+same isolated environment used for offline library commands. The runtime and other profile owners
 must be closed to let the offline command acquire the generation lease.
 The command prints the published frontiers, generation digests and capture metrics
 as JSON. An unchanged cut reuses its existing manifest. Genre alias edits and
@@ -1217,10 +1142,11 @@ process by setting `MUZAITEN_STATE_ROOT` to the profile and
 `MUZAITEN_STORE_GENERATION=selected` (or the returned `installed.installation`).
 An ordinary split-XDG installation opens its selected generation automatically
 on launch without setting `MUZAITEN_STATE_ROOT` or `MUZAITEN_STORE_GENERATION`.
-To preview and activate a closed ordinary or isolated installation from the
-desktop dialog without starting the player, run
-`muzaiten gui --ui qt --checkpoint-restore`
-(optionally with `--recovery-folder /path/to/recovery`).
+For an offline review, pass the recovery directory directly to `checkpoint
+discover`, then use the exact lineage, generation and digest with `checkpoint
+inspect`. `restore` targets a fresh isolated root. `preview` and `activate`
+address an existing closed installation. [Umber's checkpoint dialog](data-safety.md#recovery-points-for-an-isolated-installation)
+supports verification and restoration to a separate destination.
 
 To inspect a single surviving `core.sqlite` or `history.sqlite` file against a
 verified checkpoint cut without activating a profile or modifying the surviving

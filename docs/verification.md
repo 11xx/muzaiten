@@ -1,5 +1,10 @@
 # Verifying a change
 
+Production builds use `BUILD_TESTING=OFF` by default. Tests add the Qt 6
+Gui, Multimedia, Widgets and Test components. The historical Widgets host
+is an isolated fixture excluded from installation. Product desktop checks
+exercise Umber through the launcher.
+
 Run `make test` from the source checkout. It builds the application, both CLIs
 and the native fixtures used by the landing witnesses, then runs the witnesses
 serially. The build embeds its Git version in one compiled object shared by the version-reporting binaries. Compilation is a preparation step. A failed build stops verification.
@@ -11,14 +16,16 @@ and the exact arguments. Each check uses generated media or a fixture. The
 suite runs on a private bus with loopback networking, private home, state,
 cache and runtime directories, and a synthetic device tree. It requires
 Bubblewrap, user namespaces, D-Bus, GStreamer, FFmpeg and a writable build
-directory. A failed or skipped witness fails verification. Per-check wall
+directory. The desktop control and profile selection CTests use
+`xvfb-run` for an isolated X11 window and `readelf` checks the installed
+binaries. A failed or skipped witness fails verification. Per-check wall
 times are recorded in the build directory in `landing-timings.tsv`.
 
 | Boundary | What would fail |
 | --- | --- |
 | Profile selection and compatibility | The app or a CLI opens an escaped store before refusing it, or startup overwrites a future schema. |
 | Scan and library | A returning file restores a manually missing occurrence, a queue loses a repeated entry, or history collapses two plays. |
-| Desktop startup | A 12,000-row queue loses rows, fails to paint or navigate, rescans earlier occurrence IDs, or opens a disabled helper. |
+| Historical Widgets startup | A 12,000-row queue loses rows, fails to paint or navigate, rescans earlier occurrence IDs, or opens a disabled helper. |
 | Playback | GStreamer presents, finishes or orders three tracks differently from the queue, or publishes the outgoing position for the successor. |
 | Extension account | Sign-in accepts a callback for the wrong interaction, or an unsuccessful acknowledgement clears retained reports. |
 | Extension activation | A managed upgrade skips its isolated pre-activation self-check, executes an unapproved fresh install, ignores tampered managed sibling files, or fails to roll back a broken manual upgrade. |
@@ -27,7 +34,7 @@ times are recorded in the build directory in `landing-timings.tsv`.
 | File writes | Restart rewrites a published rating, alters decoded audio, or an export clobbers another writer's file. |
 
 Run the specialist checks for the behavior a change affects. After `make
-build`, `tools/test-session build ctest --test-dir build -N` lists them,
+build BUILD_TESTING=ON`, `tools/test-session build ctest --test-dir build -N` lists them,
 and `tools/test-session build ctest --test-dir build -R '^test_domain_counts$'
 --output-on-failure` exercises a named case. `make test-all` runs the entire
 retained CTest inventory. `make test-release` runs the publication-labelled
@@ -41,8 +48,8 @@ the same reader. It reports cold artist latency and peak process RSS. Its
 SQLite trace checks zero hydrated media rows for summaries and exactly two
 for the warm release read.
 
-The `test_shutdown_races` specialist check launches a selected synthetic
-desktop and quits through the tray action, window close, SIGTERM, and IPC at
+The `test_shutdown_races` specialist check launches the historical Widgets
+fixture and quits through the tray action, window close, SIGTERM, and IPC at
 startup, runtime readiness, scan, and extension playback points, and while
 GStreamer is still building an empty plugin registry. That last case replaces
 the plugin scanner with one that cannot finish before the quit. Each process
@@ -142,6 +149,17 @@ tools/test-session fixture-build python3 -IB tests/check_ytm_release_activation.
 
 ### Desktop startup
 
+Use a test-enabled build for the launcher, storage, desktop control and startup checks.
+
+```sh
+make build BUILD_TESTING=ON
+tools/test-session build ctest --test-dir build -R '^test_(gui_launcher|storage_cli|umber_control|umber_boot)$' --output-on-failure
+```
+
+The [startup probe](cli.md#time-a-desktop-launch) reports runtime readiness
+and frame timings. The [agent protocol](umber.md#accessibility-and-local-automation)
+can check which controls are usable after the first meaningful frame.
+
 The Library restart check scans generated WAV files through the runtime.
 It exercises distinct file evidence, shared albums, separate performer and
 album credits, long titles and MusicBrainz identifiers. Generated comments
@@ -182,7 +200,9 @@ tools/test-session build env MUZAITEN_BROWSE_BENCH_DIR="$PWD/build/browse-scale"
   build/tests/test_local_catalogue_browse_scale fullScaleBenchmarkIfRequested
 ```
 
-Both Qt startup checks launch the desktop against 1,500 synthetic recordings. A
+#### Historical Widgets startup tests
+
+Both startup checks launch the test fixture against 1,500 synthetic recordings. A
 Qt test driver observes the main window paint, clicks the visible Queue button,
 checks the loading page and disabled Clear queue action, then verifies the
 selected page contains the exact restored row count. The timed frame must

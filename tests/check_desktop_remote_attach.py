@@ -1,6 +1,6 @@
 """End-to-end witness for Muzaiten Stage 0B-2:
 - `muzaiten runtime start` (idempotent + wait for readiness)
-- `muzaiten-desktop` remote-attach mode (auto-attach, --attach-runtime, --runtime-socket, --start-runtime)
+- `muzaiten-qt-fixture` remote-attach mode (auto-attach, --attach-runtime, --runtime-socket, --start-runtime)
 - Desktop-vs-profile lock separation (desktop.lock vs muzaiten.lock) and honest raiseRunningInstance
 - Second desktop raising the first remote-attached GUI via desktop.sock
 - Live transport/queue/repeat/shuffle/volume/undo/search/diagnostics through attached runtime
@@ -159,7 +159,7 @@ def run_cli(cli_bin: Path, env: dict[str, str], *args: str, timeout: float = 20.
 
 def main() -> int:
     if len(sys.argv) < 4:
-        sys.exit("Usage: check_desktop_remote_attach.py <muzaiten-runtime-bin> <muzaiten-desktop-bin> <muzaiten-cli-bin>")
+        sys.exit("Usage: check_desktop_remote_attach.py <muzaiten-runtime-bin> <muzaiten-qt-fixture-bin> <muzaiten-cli-bin>")
     runtime_bin = Path(sys.argv[1]).resolve(strict=True)
     desktop_bin = Path(sys.argv[2]).resolve(strict=True)
     cli_bin = Path(sys.argv[3]).resolve(strict=True)
@@ -273,7 +273,7 @@ def main() -> int:
                 deny_s = diag.request({"command": "shuffle", "args": {"mode": "queue"}})
                 assert deny_s.get("ok") is False and deny_s.get("code") == "unauthorized-tier", deny_s
 
-            # 7. Launch muzaiten-desktop --startup-probe in auto-attach, --attach-runtime --input, and --runtime-socket modes.
+            # 7. Launch muzaiten-qt-fixture --startup-probe in auto-attach, --attach-runtime --input, and --runtime-socket modes.
             for label, extra_args in (
                 ("auto-attach", ["--startup-probe"]),
                 ("explicit-attach-input", ["--attach-runtime", "--startup-probe", "--input"]),
@@ -298,7 +298,7 @@ def main() -> int:
             after_probes = json.loads(run_cli(cli_bin, env, "--state-root", str(state_root), "--json", "runtime", "status").stdout)
             assert after_probes.get("ok") is True and int(after_probes["pid"]) == runtime_pid, after_probes
 
-            # 8. Launch persistent remote-attached muzaiten-desktop (auto-attach!) and exercise DesktopControl,
+            # 8. Launch persistent remote-attached muzaiten-qt-fixture (auto-attach!) and exercise DesktopControl,
             #    second-instance raising, live mutations, and detach-without-kill.
             desktop_log = root / "desktop.log"
             with desktop_log.open("wb") as log_f:
@@ -335,7 +335,7 @@ def main() -> int:
                         nav_json = json.loads(nav.stdout)
                         assert nav_json.get("ok") is True and nav_json.get("ready") is True, (target, nav_json)
 
-                    # 9. Launch a SECOND muzaiten-desktop while the first remote-attached desktop is alive:
+                    # 9. Launch a SECOND muzaiten-qt-fixture while the first remote-attached desktop is alive:
                     #    must raise the first GUI via desktop.sock and exit 0!
                     second = subprocess.run(
                         [str(desktop_bin), "--state-root", str(state_root)],
@@ -393,7 +393,7 @@ def main() -> int:
                         diag = ctrl.request({"command": "ipc-diagnostics"})
                         assert diag.get("ok") is True and diag["ipc"]["connected_clients"] >= 2, diag
 
-                    # 11. Quit muzaiten-desktop via DesktopControl and verify muzaiten-runtime stays alive!
+                    # 11. Quit muzaiten-qt-fixture via DesktopControl and verify muzaiten-runtime stays alive!
                     quit_res = run_cli(cli_bin, env, "--state-root", str(state_root), "--json", "quit", "--wait", "--timeout", "15000")
                     assert quit_res.returncode == 0, (quit_res.returncode, quit_res.stdout, quit_res.stderr)
                     quit_json = json.loads(quit_res.stdout)

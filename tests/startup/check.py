@@ -31,7 +31,7 @@ if (os.environ.get("HOME"), os.environ.get("MUZAITEN_STATE_ROOT"), os.environ.ge
 build = args.build.resolve(strict=True)
 source = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(source / "tests/bridge"))
-sys.argv[1:] = [str(build / "muzaiten"), str(build / "muzaiten-desktop"), str(source / "tests/musicdata/contract.tar.gz")]
+sys.argv[1:] = [str(build / "muzaiten"), str(build / "muzaiten-qt-fixture"), str(source / "tests/musicdata/contract.tar.gz")]
 from check_cutover import LegacyCutover
 import legacy_fixture
 
@@ -136,7 +136,7 @@ def launch(env, state, *, count_comparisons=False):
                "origin=time.monotonic_ns(); os.environ['MUZAITEN_START_NS']=str(origin); "
                "print('boot-origin', origin, os.getpid(), flush=True); os.execv(sys.argv[2],sys.argv[2:])")
     counter = str(args.counter.resolve(strict=True)) if count_comparisons else ""
-    command = [sys.executable, "-Ic", wrapper, counter, str(build / "muzaiten-desktop"), "-testability"]
+    command = [sys.executable, "-Ic", wrapper, counter, str(build / "muzaiten-qt-fixture"), "-testability"]
     p = subprocess.run(command, env=env, capture_output=True, text=True, timeout=25)
     if p.returncode or not re.search(r"^boot-witness restored \d+ 1$", p.stdout, re.M):
         raise RuntimeError(f"launch or visible queue failed ({p.returncode})\n{p.stdout[-500:]}\n{p.stderr[-4000:]}")
@@ -196,9 +196,9 @@ def main():
             sys.path.insert(0, str(Path(__file__).resolve().parent))
             import interruption
             if args.probe == "shutdown":
-                evidence = interruption.shutdown(build / "muzaiten-desktop", env, state)
+                evidence = interruption.shutdown(build / "muzaiten-qt-fixture", env, state)
             else:
-                evidence = interruption.middle_wal(build / "muzaiten-desktop", env, state, case.root)
+                evidence = interruption.middle_wal(build / "muzaiten-qt-fixture", env, state, case.root)
             args.result.write_text(json.dumps(evidence, indent=2) + "\n")
             return
         executable = helper(case.root)

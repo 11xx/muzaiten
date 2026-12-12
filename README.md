@@ -5,10 +5,14 @@ about it. Fast script-agnostic search, careful queue-first playback, and a
 **fully offline recommendation engine** that learns your taste without
 sending a byte anywhere.
 
-Built with C++26, Qt 6 Widgets, SQLite, TagLib, and GStreamer. In active
+Umber and SDL3 power the desktop. The C++26 runtime uses Qt 6, SQLite,
+TagLib and GStreamer. In active
 development — see [CHANGELOG.md](CHANGELOG.md) for the detailed record.
 
-## Screenshots
+## Historical screenshots
+
+These images show the Qt Widgets test interface. For the V2 desktop, see the
+[Umber guide](docs/umber.md) or try `muzaiten-umber --demo-fixture`.
 
 <table>
   <tr>
@@ -109,10 +113,9 @@ sudo make install PREFIX=/usr      # system-wide instead
 make uninstall                     # reverse it (mirrors the PREFIX used)
 ```
 
-This installs the `muzaiten` front command, the `muzaiten-desktop` Qt GUI host,
-the standalone headless `muzaiten-runtime` daemon, the Qt-free `muzaiten-umber`
-desktop client (when `MUZAITEN_BUILD_UMBER=ON`, the default), and the
-`muzaiten-import` playlist tool, plus a desktop entry and icon.
+The installation includes the `muzaiten` launcher and CLI, the `muzaiten-umber`
+desktop, the headless `muzaiten-runtime` and the `muzaiten-import` playlist
+tool, plus a desktop entry and icon. Umber is the only desktop in V2.
 Audio analysis is available through `muzaiten features`. Packaging details
 and the Last.fm credential model:
 [docs/distribution.md](docs/distribution.md).
@@ -131,16 +134,16 @@ Setup, model provenance, CPU/CUDA choices, and refresh behavior:
 
 ## Build
 
-Dependencies: CMake 4.x, Ninja, Python 3, a C++26 compiler, Qt 6.11+ (Concurrent,
-Core, DBus, Gui, Multimedia, Network, Widgets, Sql, Test), TagLib 2.x,
+Building requires CMake 4.x, Ninja, Python 3, C11 and C++26 compilers,
+Qt 6.11+ (Concurrent, Core, DBus, Network, Sql), TagLib 2.x,
 Chromaprint, GStreamer 1.x (audio + pbutils), libsecret, libsodium, zstd,
-libpng and libjpeg-turbo.
-Optional native artwork decoders: `libwebp`, `libjxl`, `libtiff-4`, `giflib`.
+libpng, libjpeg-turbo, SQLite, GLib and FFmpeg development libraries.
+Optional native artwork decoders include `libwebp`, `libtiff-4` and `giflib`.
 Optional for DSD: `gst-plugins-bad` + `gst-libav`.
 Optional: `libpipewire-0.3`, so the native PipeWire transport can follow mixer
 moves (without it, Auto uses the PulseAudio transport).
-The default desktop client is `muzaiten-umber`. For a build with
-`-DMUZAITEN_BUILD_UMBER=OFF`, select `muzaiten gui --ui qt` explicitly.
+The CLI and runtime use Qt libraries. Only isolated historical tests use
+Qt Widgets. See [verification](docs/verification.md) for test coverage.
 For the Umber client, `gishur`, `umber`, and `umber-shell`
 are vendored under `third_party/` and require system `vulkan-headers`, `sdl3`,
 `freetype2`, `harfbuzz`, `libjxl`, and `libjxl_threads` (optional `fontconfig`
@@ -149,7 +152,7 @@ and `libsystemd`) — see [docs/umber.md](docs/umber.md).
 ```sh
 make build        # configure + compile (wraps CMake/Ninja)
 make test         # prepare and run the landing witnesses
-make test-all     # full CTest inventory after make build
+make test-all     # build and run the full CTest inventory
 make dev          # build + run against an isolated ./dev-state profile
 ```
 
@@ -164,12 +167,15 @@ ones, and a build tool comparing timestamps sees nothing to redo.
 
 ## Quick orientation
 
-Views on number keys: `1` queue · `2` library · `3` file explorers ·
-`4` search · `5` playlists. Press `2` again for the music explorer. `o` finds
-the playing track; `r`/`s` cycle repeat/shuffle. Right-click anything — tracks,
-albums, artists, and empty space all have menus. `Settings > Keybinds…` shows
-every screen's keys and changes those of the queue, library and file explorer.
-Full tour: [docs/controls.md](docs/controls.md).
+Run `muzaiten gui` or start `muzaiten` in a graphical session. The launcher
+also accepts `muzaiten gui --ui umber`. See the [launcher rules](docs/cli.md#select-the-desktop-frontend)
+for older profiles and explicit Qt requests.
+
+Press `1` for Queue, `2` for Library, `3` for Playlists, `4` for Search,
+`5` for Files, `6` for History or `7` for Extensions. Press `2` again for
+Music Explorer. Use `o` to find the playing track. **Settings > Keybindings...**
+shows your shortcuts and lets you change them. See the
+[shortcut table](docs/umber.md#keyboard-shortcuts).
 
 `muzaiten` drives a running instance (transport, queue, rating) and
 works standalone for search, radio tuning, audio-analysis inspection, and
@@ -192,7 +198,7 @@ scrobble backfill. Full reference: [docs/cli.md](docs/cli.md).
 | [docs/extensions.md](docs/extensions.md) | Optional helper programs, catalogue browsing, media sources and playback reporting |
 | [docs/async-core.md](docs/async-core.md) | Runtime ownership, asynchronous commands and storage workers |
 | [docs/distribution.md](docs/distribution.md) | Packaging, releases, credential model |
-| [docs/demo-screens.md](docs/demo-screens.md) | Reproducible showcase captures and view selections |
+| [docs/demo-screens.md](docs/demo-screens.md) | Umber capture guide and historical screenshots |
 
 ## Notes
 

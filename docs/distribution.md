@@ -35,6 +35,11 @@ sudo make install PREFIX=/usr # system-wide instead
 make uninstall                # reverse the last install
 ```
 
+For a manual upgrade from a Widgets build, use its original install manifest
+to uninstall before replacing it. A fresh V2 install omits the old desktop
+executable. An existing copy left in the prefix is ignored by the launcher.
+Package-managed upgrades follow the package manager's file list.
+
 `make uninstall` deletes exactly the files the last `make install` recorded in
 `<BUILD_DIR>/install_manifest.txt`. Because that manifest stores absolute paths,
 uninstall is **prefix-agnostic** — it cleans whichever prefix you installed into,
@@ -53,7 +58,7 @@ Reserve all three names — `muzaiten`, `muzaiten-bin`, `muzaiten-git` — but
   want to build it themselves; it ships **no** embedded Last.fm key (users add
   their own in-app).
 - **`muzaiten-bin`** — the maintainer-built prebuilt binary, with the embedded
-  Last.fm key. Best for people who do not want to compile a Qt app.
+  Last.fm key.
 - **`muzaiten`** (no suffix) — by AUR convention this is a *versioned source
   release* (a build of a tagged source tarball). muzaiten now has date-tagged
   releases, but no separate source-release AUR package is maintained yet. Adopt
@@ -163,7 +168,7 @@ group-write bits from the build directory.
 This produces, under `dist/`:
 
 - `muzaiten-<version>-<arch>.tar.zst` — a prefixed tree containing `muzaiten`,
-  `muzaiten-desktop`, `muzaiten-runtime`, `muzaiten-umber`, and the lightweight
+  `muzaiten-runtime`, `muzaiten-umber`, and the lightweight
   `muzaiten-import` helper, plus the desktop entry, icon, metainfo, and
   licenses/source notices; and
 - `muzaiten-<version>-<arch>.tar.zst.sha256`.
@@ -509,18 +514,13 @@ prebuilt-dist `package()` produces a correct `/usr` tree before you commit to th
 real release. The dev package mirrors the standard `/usr` tarball, so leave
 `PREFIX` at its default when generating it (the script warns otherwise).
 
-### Why not a single fully-static binary?
+### Runtime dependencies
 
-A fully statically linked Qt GUI binary is impractical: a stock Qt is not built
-for static linking, and GStreamer/GLib/D-Bus load plugins at runtime regardless.
-The realistic options are:
-
-- **Dynamically linked against system libraries** (what the release tarball and
-  `muzaiten-bin` do) — small, and Arch already provides Qt 6, GStreamer, TagLib,
-  and zstd. This is the recommended path for AUR.
-- **AppImage** — bundle Qt + plugins for a cross-distro portable binary. Not
-  needed for AUR; consider it only for non-Arch users. It does not change the
-  credential story above.
+The release tarball and `muzaiten-bin` link dynamically against system
+libraries. The Umber desktop uses SDL3 and the vendored rendering stack.
+The CLI and headless runtime retain Qt 6 dependencies. GStreamer loads
+plugins at runtime. Qt Widgets is confined to isolated historical tests.
+The installed launcher has a single desktop target, `muzaiten-umber`.
 
 ## Publishing to the AUR
 

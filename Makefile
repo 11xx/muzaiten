@@ -26,6 +26,7 @@ CMAKE_GENERATOR            ?= Ninja
 # slower than the shipped Release binary). RelWithDebInfo keeps -O2 with
 # debug info; override with CMAKE_BUILD_TYPE=Debug when chasing a bug.
 CMAKE_BUILD_TYPE           ?= RelWithDebInfo
+BUILD_TESTING              ?= OFF
 # User-space by default: a plain `make install` lands in ~/.local (no sudo).
 # Override for a system install: `make install PREFIX=/usr` (run with sudo).
 PREFIX                     ?= $(HOME)/.local
@@ -82,12 +83,12 @@ help:
 		'  make build      Configure and build the project' \
 		'  make seed-build [FROM=build-path]  Build a reusable seed or start from one' \
 		'  make test       Prepare and verify the landing witnesses' \
-		'  make test-all   Run all retained CTests for a full build' \
+		'  make test-all   Build and run all retained CTests' \
 		'  make test-release  Verify package, compatibility, and file-publication checks' \
 		'  make smoke      Run the existing build offscreen as a startup smoke test' \
 		'  make run        Launch the existing build with --verbose (XDG dirs)' \
 		'  make dev        Build and launch with isolated ./dev-state (MUZAITEN_DEV_STATE)' \
-		'  make demo-screens Capture publishing screenshots/video from a temp XDG data copy' \
+		'  make demo-screens Capture historical Qt screenshots/video from a temp XDG data copy' \
 		'  make install    Install the existing build (user-space ~/.local by default)' \
 		'  make uninstall  Remove a prior install (reads $(BUILD_DIR)/install_manifest.txt)' \
 		'  make clean      Remove build outputs from $(BUILD_DIR)' \
@@ -138,6 +139,7 @@ configure:
 	fi
 	@printf '%s\n' "Configuring $(BUILD_DIR) with $(CMAKE_GENERATOR)"
 	@$(CMAKE) -S . -B $(BUILD_DIR) -G $(CMAKE_GENERATOR) \
+		-DBUILD_TESTING=$(BUILD_TESTING) \
 		$(if $(NINJA),-DCMAKE_MAKE_PROGRAM="$(NINJA)") \
 		$(if $(CMAKE_BUILD_TYPE),-DCMAKE_BUILD_TYPE="$(CMAKE_BUILD_TYPE)") \
 		$(if $(LINKER_TYPE),-DCMAKE_LINKER_TYPE="$(LINKER_TYPE)") \
@@ -147,6 +149,7 @@ configure:
 # Configure leaves a marker behind when the compiler, Qt, or a packaged
 # dependency differs from the recorded fingerprint; the objects may predate
 # the corresponding headers, so only a from-scratch recompile is trustworthy.
+prepare-landing: override BUILD_TESTING := ON
 prepare-landing: BUILD_TARGETS := --target landing-inputs
 prepare-landing: override MUZAITEN_LASTFM_API_KEY :=
 prepare-landing: override MUZAITEN_LASTFM_SHARED_SECRET :=
@@ -164,13 +167,16 @@ build prepare-landing: configure
 seed-build: export MUZAITEN_SEED_COMPILER_CACHE := $(COMPILER_CACHE)
 seed-build:
 	@python3 tools/seed-build prepare "$(BUILD_DIR)" $(if $(FROM),"$(FROM)")
-	@$(MAKE) build
+	@$(MAKE) build BUILD_TESTING=ON
 	@python3 tools/seed-build share "$(BUILD_DIR)" $(if $(FROM),"$(FROM)")
 
 rebuild: clean build
 
 test: prepare-landing
 	tools/test-session "$(BUILD_DIR)" python3 -IB tools/check-landing.py "$(BUILD_DIR)"
+
+test-all test-release: override BUILD_TESTING := ON
+test-all test-release: build
 
 test-release:
 	tools/test-session "$(BUILD_DIR)" $(CTEST) --test-dir "$(BUILD_DIR)" -L '^publication$$' -j1 --no-tests=error --output-on-failure
@@ -196,13 +202,14 @@ dev: build
 # Captures still PNGs plus an animated PNG (02-search.png, an APNG) for the search
 # demo. The runner detects APNG chunks and optimizes only static images, since
 # still-image optimizers can flatten animations to their first frame.
+demo-screens: override BUILD_TESTING := ON
 demo-screens: build
 	@env -u MUZAITEN_LASTFM_API_KEY -u MUZAITEN_LASTFM_SHARED_SECRET \
 		MUZAITEN_DEMO_THEMES="$(DEMO_THEMES)" \
 		DEMO_OPTIMIZE_PNG="$(DEMO_OPTIMIZE_PNG)" DEMO_PNG_LOSSY="$(DEMO_PNG_LOSSY)" \
 		DEMO_PNG_QUANTIZER="$(DEMO_PNG_QUANTIZER)" DEMO_PNG_QUANTIZER_FLAGS="$(DEMO_PNG_QUANTIZER_FLAGS)" \
 		DEMO_PNG_OPTIMIZER="$(DEMO_PNG_OPTIMIZER)" DEMO_PNG_OPTIMIZER_FLAGS="$(DEMO_PNG_OPTIMIZER_FLAGS)" \
-		python3 tools/demo-screens.py --app "$(APP)" --output "$(DEMO_SCREEN_DIR)" \
+		python3 tools/demo-screens.py --app "$(BUILD_DIR)/muzaiten-qt-fixture" --output "$(DEMO_SCREEN_DIR)" \
 		--demo-size "$(DEMO_SIZE)" --demo-search "$(DEMO_SEARCH)" \
 		$(if $(filter-out 0 false no,$(DEMO_SEARCH_VIDEO)),--demo-search-video) \
 		--demo-search-delay-ms "$(DEMO_SEARCH_DELAY_MS)" \

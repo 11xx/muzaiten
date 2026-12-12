@@ -103,7 +103,7 @@ def desktop(build, root, log_path):
         return json.loads(run(codec, "dump", data=header))
 
     with log_path.open("wb") as log, subprocess.Popen(
-            [build / "muzaiten", "gui", "--ui", "qt"], env=env, stdout=log, stderr=log) as app:
+            [build / "muzaiten-qt-fixture"], env=env, stdout=log, stderr=log) as app:
         try:
             for _ in range(100):
                 probe = subprocess.run([ctl, "--json", "status"], capture_output=True, env=env, timeout=3)

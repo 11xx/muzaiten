@@ -2,8 +2,9 @@
 
 The desktop is a client of a headless runtime. The `muzaiten_runtime` target
 uses Qt Core, SQL, Network, DBus and Concurrent, with no Qt Gui, Widgets or
-Multimedia dependency. Artwork decoding and desktop integration belong to
-the front end. The optional Qt playback backend belongs to the test target.
+Multimedia dependency. The runtime decodes artwork with native codecs.
+Umber owns the desktop integration. The optional Qt playback backend belongs
+to the test target.
 
 ## Ownership and commands
 
@@ -12,9 +13,9 @@ their timers on one runtime thread. Their synchronous gapless decisions share
 that thread. MPRIS, IPC, radio and extension orchestration belong to the same
 runtime, independently of the window's lifetime.
 
-`CoreClient` lives with the front end. Its player and backend facades read
-cached snapshots and post commands; they do not expose runtime objects or
-database connections. Commands are queued in both threaded and inline modes.
+Umber exchanges snapshots and commands over [IPC v2](umber.md#muzaiten-runtime-ipc-v2).
+The historical Widgets test fixture uses `CoreClient` facades and queues
+commands in both threaded and inline modes.
 Queue edits check the revision, row, and occurrence ID. Every repeat has a
 distinct occurrence ID, even when two rows use the same media.
 
@@ -55,14 +56,11 @@ writer of its settings; external tools request mutations through its IPC.
 
 ## Lifetime
 
-The desktop shell owns the tray, window and artwork cache. It releases the
-window without waiting for the runtime and asks the runtime to save the session
-state the window owned; a release the runtime originates applies only when no
-newer show has superseded it. Releasing a window does not stop playback,
-analysis, scans, imports or extension reporting. Shutdown is an asynchronous
-request with a deadline. An unclean result is
-reported when a worker cannot finish; the GUI does not join a live worker or
-destroy its thread to conceal the failure.
+Umber owns the tray, window and workspace state. Hiding the window leaves
+the runtime working. On exit, Umber stops an automatically spawned child.
+Attached clients can detach while playback continues. See the
+[tray actions](umber.md#system-tray-and-shutdown-lifecycle) for explicit
+shutdown and detach options.
 
 Moving a blocking playback operation to the runtime thread protects the GUI
 event loop. A GStreamer state transition that deadlocks can still stall the

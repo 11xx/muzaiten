@@ -25,7 +25,7 @@ EXT = "example.service-seek"
 
 sys.path.insert(0, str(TESTS / "bridge"))
 _saved_argv = list(sys.argv)
-sys.argv[1:] = [str(BUILD / "muzaiten"), str(BUILD / "muzaiten-desktop"), str(TESTS / "musicdata/contract.tar.gz")]
+sys.argv[1:] = [str(BUILD / "muzaiten"), str(BUILD / "muzaiten-qt-fixture"), str(TESTS / "musicdata/contract.tar.gz")]
 from check_cutover import LegacyCutover  # noqa: E402
 sys.argv = _saved_argv
 
@@ -365,7 +365,7 @@ def play_rows(env, correlation):
 @contextmanager
 def desktop(env, trace_path):
     with trace_path.open("w", encoding="utf-8") as log, subprocess.Popen(
-        [str(BUILD / "muzaiten"), "gui", "--ui", "qt"],
+        [str(BUILD / "muzaiten-qt-fixture")],
         env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
     ) as proc:
         try:

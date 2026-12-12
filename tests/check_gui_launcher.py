@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify `muzaiten gui --ui qt|umber` frontend selection, precedence, and errors."""
+"""Verify Umber launches, selector compatibility, and offline launcher commands."""
 
 from __future__ import annotations
 
@@ -48,11 +48,16 @@ class GuiLauncherTest(unittest.TestCase):
         self.xdg_config.mkdir()
         self.record = self.root / "launched.json"
 
-        self.install_shim("muzaiten-desktop", "qt")
+        # An upgrade can leave the retired executable next to the launcher.
+        trap = self.bin_dir / "muzaiten-desktop"
+        trap.write_text('#!/bin/sh\necho invoked > "$MUZAITEN_QT_TRAP"\nexit 93\n')
+        trap.chmod(0o755)
+        self.trap_record = self.root / "qt-invoked"
         self.install_shim("muzaiten-umber", "umber")
 
         self.env = {
-            "PATH": "/usr/bin:/bin",
+            "PATH": str(self.bin_dir),
+            "MUZAITEN_QT_TRAP": str(self.trap_record),
             "HOME": str(self.home),
             "XDG_CONFIG_HOME": str(self.xdg_config),
             "MUZAITEN_SHIM_RECORD": str(self.record),
@@ -72,7 +77,14 @@ class GuiLauncherTest(unittest.TestCase):
             f"payload = {{'target': {tag!r}, 'exe': {name!r}, 'pid': os.getpid(), 'args': sys.argv[1:]}}\n"
             "with open(os.environ['MUZAITEN_SHIM_RECORD'], 'w', encoding='utf-8') as f:\n"
             "    json.dump(payload, f)\n"
-            f"print('launched ' + {name!r})\n",
+            "if '--startup-probe' in sys.argv:\n"
+            "    assert os.environ['MUZAITEN_REFUSE_SECOND_INSTANCE'] == '1'\n"
+            "    phases = [{'phase': 'runtime_ready', 'ok': True, 'ms': 8}]\n"
+            "    if '--input' in sys.argv:\n"
+            "        phases.append({'phase': 'first_input_handled', 'ok': True, 'ms': 12})\n"
+            "    print(json.dumps({'ok': True, 'phases': phases}))\n"
+            "else:\n"
+            f"    print('launched ' + {name!r})\n",
             encoding="utf-8",
         )
         shim.chmod(0o755)
@@ -89,7 +101,7 @@ class GuiLauncherTest(unittest.TestCase):
         env = dict(self.env)
         if env_extra:
             env.update(env_extra)
-        return subprocess.run(
+        result = subprocess.run(
             [str(self.front), *args],
             env=env,
             cwd=str(cwd or self.root),
@@ -97,6 +109,8 @@ class GuiLauncherTest(unittest.TestCase):
             capture_output=True,
             timeout=10,
         )
+        self.assertFalse(self.trap_record.exists(), "retired desktop was invoked")
+        return result
 
     def read_launch(self) -> dict:
         self.assertTrue(self.record.exists(), "expected a GUI shim to be executed")
@@ -135,10 +149,10 @@ class GuiLauncherTest(unittest.TestCase):
         self.assertEqual(data["target"], "umber")
         self.assertEqual(data["args"], ["--no-tray"])
 
-        res_override = self.run_cli("gui", "--ui", "qt", "--no-tray", env_extra={"MUZAITEN_UI": "umber"})
+        res_override = self.run_cli("gui", "--ui", "umber", "--no-tray", env_extra={"MUZAITEN_UI": "bogus"})
         self.assertEqual(res_override.returncode, 0, res_override.stderr)
         data_override = self.read_launch()
-        self.assertEqual(data_override["target"], "qt")
+        self.assertEqual(data_override["target"], "umber")
         self.assertEqual(data_override["args"], ["--no-tray"])
 
     def test_config_file_precedence_and_profile_resolution(self) -> None:
@@ -166,8 +180,9 @@ class GuiLauncherTest(unittest.TestCase):
         res_env = self.run_cli(
             "gui", "--state-root", str(profile_root), env_extra={"MUZAITEN_UI": "qt"}
         )
-        self.assertEqual(res_env.returncode, 0, res_env.stderr)
-        self.assertEqual(self.read_launch()["target"], "qt")
+        self.assertEqual(res_env.returncode, 2, res_env.stderr)
+        self.assertIn("MUZAITEN_UI", res_env.stderr)
+        self.assertFalse(self.record.exists())
 
         # 3. --ui umber overrides both MUZAITEN_UI=qt and config.
         res_cli = self.run_cli(
@@ -224,7 +239,6 @@ class GuiLauncherTest(unittest.TestCase):
         res_flag = self.run_cli("gui", "--ui", "bogus")
         self.assertEqual(res_flag.returncode, 2)
         self.assertIn("--ui", res_flag.stderr)
-        self.assertIn("qt", res_flag.stderr)
         self.assertIn("umber", res_flag.stderr)
         self.assertFalse(self.record.exists())
 
@@ -242,7 +256,6 @@ class GuiLauncherTest(unittest.TestCase):
         res_env = self.run_cli("gui", env_extra={"MUZAITEN_UI": "bogus"})
         self.assertEqual(res_env.returncode, 2)
         self.assertIn("MUZAITEN_UI", res_env.stderr)
-        self.assertIn("qt", res_env.stderr)
         self.assertIn("umber", res_env.stderr)
         self.assertFalse(self.record.exists())
 
@@ -253,7 +266,6 @@ class GuiLauncherTest(unittest.TestCase):
         res_conf = self.run_cli("gui", "--config-dir", str(bad_cfg))
         self.assertEqual(res_conf.returncode, 2)
         self.assertIn("muzaiten.conf", res_conf.stderr)
-        self.assertIn("qt", res_conf.stderr)
         self.assertIn("umber", res_conf.stderr)
         self.assertFalse(self.record.exists())
 
@@ -265,45 +277,122 @@ class GuiLauncherTest(unittest.TestCase):
         self.assertIn("muzaiten.conf", res.stdout)
         self.assertFalse(self.record.exists())
 
-    def test_gui_help_scopes_flags_by_frontend(self) -> None:
+    def test_gui_help_lists_umber_options(self) -> None:
         res = self.run_cli("gui", "--ui", "umber", "--help")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertFalse(self.record.exists())
-        sections = {}
-        heading = ""
-        for line in res.stdout.splitlines():
-            if line.endswith(":") and not line.startswith(" "):
-                heading = line[:-1]
-            elif line.startswith("  --"):
-                sections.setdefault(line.split()[0], []).append(heading)
+        options = [line.split()[0] for line in res.stdout.splitlines() if line.startswith("  --")]
+        for flag in ("--verbose", "--no-tray", "--runtime-socket", "--version", "--check-storage",
+                     "--tray", "--attach-runtime", "--start-runtime", "--startup-probe", "--samples",
+                     "--input", "--json", "--no-start-runtime", "--socket", "--protocol"):
+            self.assertEqual(options.count(flag), 1, flag)
+        for obsolete in ("qt", "muzaiten-desktop", "--legacy-adoption", "--checkpoint-restore", "--recovery-folder"):
+            self.assertNotIn(obsolete, res.stdout.lower())
 
-        expected = {
-            "Qt and Umber": ("--verbose", "--no-tray", "--runtime-socket", "--version"),
-            "Qt only": (
-                "--check-storage", "--tray", "--attach-runtime", "--start-runtime",
-                "--startup-probe", "--samples", "--input", "--json",
-                "--legacy-adoption", "--checkpoint-restore", "--recovery-folder",
-            ),
-            "Umber only": ("--no-start-runtime", "--socket"),
-        }
-        for scope, flags in expected.items():
-            for flag in flags:
-                with self.subTest(flag=flag):
-                    self.assertEqual(sections.get(flag), [scope])
+    def test_gui_forwards_runtime_and_profile_options_without_translation(self) -> None:
+        for flags in (
+            ["--tray"], ["--attach-runtime", "--start-runtime"],
+            ["--no-tray", "--runtime-socket", str(self.root / "runtime socket")],
+            ["--no-start-runtime"], ["--socket", str(self.root / "attached")],
+            ["--state-dir", "relative state", "--data-dir=relative-data", "--cache-dir", "~/cache"],
+        ):
+            with self.subTest(flags=flags):
+                res = self.run_cli("gui", "--ui", "umber", *flags)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                data = self.read_launch()
+                self.assertEqual(data["target"], "umber")
+                self.assertEqual(data["args"], flags)
 
-    def test_gui_forwards_frontend_options_without_translation(self) -> None:
-        for target in ("qt", "umber"):
-            for flags in (
-                ["--check-storage"], ["--tray"], ["--attach-runtime", "--start-runtime"],
-                ["--no-tray", "--runtime-socket", str(self.root / "runtime socket")],
-                ["--no-start-runtime"],
-            ):
-                with self.subTest(target=target, flags=flags):
-                    res = self.run_cli("gui", "--ui", target, *flags)
-                    self.assertEqual(res.returncode, 0, res.stderr)
-                    data = self.read_launch()
-                    self.assertEqual(data["target"], target)
-                    self.assertEqual(data["args"], flags)
+    def test_explicit_qt_never_launches(self) -> None:
+        for args, env, source in (
+            (("gui", "--ui", "qt"), {"MUZAITEN_UI": "umber"}, "--ui"),
+            (("gui", "--ui=Qt"), {}, "--ui"),
+            (("--ui=qt",), {"DISPLAY": ":synthetic"}, "--ui"),
+            (("gui",), {"MUZAITEN_UI": " QT "}, "MUZAITEN_UI"),
+            ((), {"DISPLAY": ":synthetic", "MUZAITEN_UI": "qt"}, "MUZAITEN_UI"),
+        ):
+            with self.subTest(args=args, env=env):
+                res = self.run_cli(*args, env_extra=env)
+                self.assertEqual(res.returncode, 2, res.stderr)
+                self.assertIn(source, res.stderr)
+                self.assertIn("qt", res.stderr.lower())
+                self.assertIn("umber", res.stderr)
+                self.assertFalse(self.record.exists())
+
+    def test_configured_qt_warns_once_without_rewriting(self) -> None:
+        profile = self.root / "selected"
+        config = profile / "config" / "muzaiten.conf"
+        config.parent.mkdir(parents=True)
+        original = b'[ui]\nui = "Qt" ; retained\n'
+        config.write_bytes(original)
+        before = config.stat()
+        for args, env in (
+            (("--state-root", str(profile), "gui"), {}),
+            (("gui", "--config-dir=" + str(config.parent)), {}),
+            (("gui",), {"MUZAITEN_CONFIG_DIR": str(config.parent)}),
+            ((), {"DISPLAY": ":synthetic", "MUZAITEN_STATE_ROOT": str(profile)}),
+        ):
+            with self.subTest(args=args, env=env):
+                res = self.run_cli(*args, env_extra=env)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(self.read_launch()["target"], "umber")
+                self.assertEqual(res.stderr.count("ui=qt"), 1, res.stderr)
+                self.assertIn("umber", res.stderr)
+        for args, env in ((("gui", "--ui=umber"), {}), (("gui",), {"MUZAITEN_UI": "umber"})):
+            res = self.run_cli(*args, "--state-root", str(profile), env_extra=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertNotIn("ui=qt", res.stderr)
+        self.assertEqual(config.read_bytes(), original)
+        self.assertEqual(config.stat().st_mtime_ns, before.st_mtime_ns)
+
+    def test_obsolete_recovery_options_offer_offline_inspection(self) -> None:
+        for flags, guidance in (
+            (["--legacy-adoption"], "legacy-bridge inspect"),
+            (["--checkpoint-restore"], "checkpoint discover"),
+            (["--recovery-folder", str(self.root / "private folder")], "checkpoint discover"),
+            (["--recovery-folder=private"], "checkpoint discover"),
+        ):
+            with self.subTest(flags=flags):
+                res = self.run_cli("gui", *flags)
+                self.assertEqual(res.returncode, 2, res.stderr)
+                self.assertIn(flags[0].split("=")[0], res.stderr)
+                self.assertIn(guidance, res.stderr)
+                self.assertFalse(self.record.exists())
+
+    def test_check_storage_uses_selected_profile_without_desktop(self) -> None:
+        (self.bin_dir / "muzaiten-umber").unlink()
+        profile = self.root / "selected"
+        data = self.root / "custom data"
+        data.mkdir()
+        library = data / "library.sqlite"
+        library.write_bytes(b"invalid SQLite database")
+        res = self.run_cli("--state-root", str(profile), "gui", "--ui=umber", "--check-storage",
+                           "--data-dir", str(data))
+        self.assertEqual(res.returncode, 2, res.stderr)
+        self.assertEqual(json.loads(res.stdout)["code"], "storage_unavailable")
+        self.assertEqual(library.read_bytes(), b"invalid SQLite database")
+        for args in (("--state-root", str(profile), "gui"), ("gui", "--state-root=" + str(profile))):
+            res = self.run_cli(*args, "--check-storage", env_extra={"MUZAITEN_STATE_ROOT": str(self.root / "other")})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue(json.loads(res.stdout)["ok"])
+            self.assertTrue((profile / "data").is_dir())
+            self.assertFalse((self.root / "other").exists())
+        self.assertFalse(self.record.exists())
+
+    def test_check_storage_is_exclusive(self) -> None:
+        for flags in (["--startup-probe"], ["--tray"], ["--attach-runtime"], ["--runtime-socket", "socket"],
+                      ["--check-storage"], ["--json"], ["--help"], ["unexpected"]):
+            with self.subTest(flags=flags):
+                res = self.run_cli("gui", "--check-storage", *flags)
+                self.assertEqual(res.returncode, 2, res.stderr)
+                self.assertIn("--check-storage", res.stderr)
+                self.assertFalse(self.record.exists())
+
+    def test_non_gui_command_ignores_desktop_preference(self) -> None:
+        res = self.run_cli("--version", env_extra={"MUZAITEN_UI": "qt"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(res.stdout.startswith("muzaiten "))
+        self.assertFalse(self.record.exists())
 
     def test_non_gui_command_rejects_ui_flag(self) -> None:
         for argv in (("status", "--ui", "umber"), ("--ui=umber", "status"), ("--ui", "umber")):
@@ -323,12 +412,23 @@ class GuiLauncherTest(unittest.TestCase):
         self.assertIn("muzaiten-umber", res.stderr)
         self.assertIn("GUI is not installed", res.stderr)
 
-    def test_startup_probe_rejected_for_umber(self) -> None:
-        res = self.run_cli("gui", "--ui", "umber", "--startup-probe")
-        self.assertEqual(res.returncode, 2)
-        self.assertIn("--startup-probe", res.stderr)
-        self.assertIn("--ui qt", res.stderr)
-        self.assertFalse(self.record.exists())
+    def test_startup_probe_aggregates_umber_samples(self) -> None:
+        profile = str(self.root / "probe")
+        res = self.run_cli("--state-root", profile, "gui", "--ui", "umber", "--startup-probe",
+                           "--input", "--json", "--samples", "2", "--attach-runtime")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        report = json.loads(res.stdout)
+        self.assertTrue(report["ok"])
+        self.assertEqual(len(report["samples"]), 2)
+        self.assertEqual(report["median_ms"], 8)
+        self.assertEqual(report["median_phases_ms"], {"runtime_ready": 8, "first_input_handled": 12})
+        self.assertEqual(self.read_launch()["args"], [
+            "--state-root", profile, "--startup-probe", "--input", "--attach-runtime", "--no-tray",
+        ])
+        for count in ("0", "21", "bad"):
+            res = self.run_cli("gui", "--startup-probe", "--samples", count)
+            self.assertEqual(res.returncode, 2, res.stderr)
+            self.assertFalse(self.record.exists())
 
     def test_umber_verbose_flag_forwarded(self) -> None:
         state_root = str(self.root / "profile-verbose")

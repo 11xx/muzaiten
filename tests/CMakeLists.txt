@@ -159,7 +159,9 @@ set_tests_properties(test_desktop_control PROPERTIES TIMEOUT 75)
 add_test(NAME test_agent_drive_navigation COMMAND "${Python3_EXECUTABLE}" -IB
     ${CMAKE_CURRENT_SOURCE_DIR}/check_agent_drive_probe.py ${CMAKE_BINARY_DIR})
 set_tests_properties(test_agent_drive_navigation PROPERTIES TIMEOUT 45)
-add_test(NAME test_startup_probe COMMAND "${Python3_EXECUTABLE}" -IB
+# Window ownership requires a display driver with a desktop lease.
+set(umber_display xvfb-run -a -s "-screen 0 1440x900x24 -nolisten tcp -extension GLX")
+add_test(NAME test_startup_probe COMMAND ${umber_display} "${Python3_EXECUTABLE}" -IB
     ${CMAKE_CURRENT_SOURCE_DIR}/check_startup_probe.py ${CMAKE_BINARY_DIR})
 set_tests_properties(test_startup_probe PROPERTIES TIMEOUT 120)
 foreach(mode IN ITEMS boot-only boot-mid boot-paused-zero quit-during-retirement exclusive)
@@ -963,30 +965,36 @@ add_test(NAME test_features_status
 add_test(NAME test_features_indexes
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_features_indexes.py $<TARGET_FILE:muzaiten>
 )
-set(_cli_version_extra_args)
-if(MUZAITEN_BUILD_UMBER)
-    list(APPEND _cli_version_extra_args --with-umber)
-    add_test(NAME test_umber_scrobblers COMMAND muzaiten-umber --backend cpu --smoke-scrobblers)
-    set_tests_properties(test_umber_scrobblers PROPERTIES ENVIRONMENT
-        "SDL_VIDEO_DRIVER=offscreen;SDL_AUDIO_DRIVER=dummy;MUZAITEN_DEMO_SILENT_AUDIO=1")
-endif()
+add_test(NAME test_umber_scrobblers COMMAND muzaiten-umber --backend cpu --smoke-scrobblers)
+set_tests_properties(test_umber_scrobblers PROPERTIES ENVIRONMENT
+    "SDL_VIDEO_DRIVER=offscreen;SDL_AUDIO_DRIVER=dummy;MUZAITEN_DEMO_SILENT_AUDIO=1")
+add_test(NAME test_gui_launcher COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_gui_launcher.py" "$<TARGET_FILE:muzaiten>")
+add_test(NAME test_storage_cli COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_storage_cli.py" "$<TARGET_FILE:muzaiten>")
+add_test(NAME test_runtime_timing COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_runtime_timing.py" "$<TARGET_FILE:muzaiten>")
+add_test(NAME test_umber_control COMMAND ${umber_display} "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_control.py" "$<TARGET_FILE:muzaiten>")
+add_test(NAME test_umber_boot COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_umber_boot.py" "$<TARGET_FILE:muzaiten>")
 add_test(NAME test_cli_version
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_version.py
-            ${CMAKE_COMMAND} ${CMAKE_BINARY_DIR} "${MUZAITEN_VERSION}" ${_cli_version_extra_args}
+            ${CMAKE_COMMAND} ${CMAKE_BINARY_DIR} "${MUZAITEN_VERSION}"
 )
 add_test(NAME test_vendored_stack_integrity
     COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_vendored_stack_integrity.py
             "${CMAKE_SOURCE_DIR}"
 )
 add_test(NAME test_front_command
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_front_command.py $<TARGET_FILE:muzaiten>
+    COMMAND ${umber_display} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_front_command.py $<TARGET_FILE:muzaiten>
 )
 add_test(NAME test_startup_storage
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_startup_storage.py $<TARGET_FILE:muzaiten-desktop>
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_startup_storage.py $<TARGET_FILE:muzaiten-qt-fixture>
 )
 add_test(NAME test_store_generation
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_store_generation.py
-            $<TARGET_FILE:muzaiten-desktop> $<TARGET_FILE:muzaiten> $<TARGET_FILE:muzaiten>
+            $<TARGET_FILE:muzaiten-qt-fixture> $<TARGET_FILE:muzaiten> $<TARGET_FILE:muzaiten>
 )
 add_test(NAME test_demo_screens
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_demo_screens.py
@@ -1153,7 +1161,7 @@ set_tests_properties(test_checkpoint_restore_dialog PROPERTIES ENVIRONMENT "QT_Q
 
 add_test(NAME test_ordinary_checkpoint_successor
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/test_ordinary_checkpoint_successor.py"
-        "$<TARGET_FILE:muzaiten>" "$<TARGET_FILE:muzaiten-desktop>" "${MUZAITEN_MUSICDATA_CONTRACT}"
+        "$<TARGET_FILE:muzaiten>" "$<TARGET_FILE:muzaiten-qt-fixture>" "${MUZAITEN_MUSICDATA_CONTRACT}"
         "$<TARGET_FILE:test_domain_checkpoint_caller>")
 set_tests_properties(test_ordinary_checkpoint_successor PROPERTIES TIMEOUT 120 LABELS publication
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORMTHEME=")
@@ -1375,7 +1383,7 @@ add_test(NAME test_desktop_remote_attach
     COMMAND "${Python3_EXECUTABLE}" -IB
         "${CMAKE_CURRENT_SOURCE_DIR}/check_desktop_remote_attach.py"
         "$<TARGET_FILE:muzaiten-runtime>"
-        "$<TARGET_FILE:muzaiten-desktop>"
+        "$<TARGET_FILE:muzaiten-qt-fixture>"
         "$<TARGET_FILE:muzaiten>"
 )
 set_tests_properties(test_desktop_remote_attach PROPERTIES
@@ -1557,5 +1565,6 @@ add_test(NAME test_local_catalogue_browse_scale COMMAND test_local_catalogue_bro
 add_subdirectory(p4)
 
 set_tests_properties(test_version test_cli_version test_fold_han_notice test_arch_provider_gate
+    test_gui_launcher test_storage_cli test_runtime_timing test_umber_boot test_umber_control test_front_command
     test_lastfm_build_credentials test_lastfm_build_inputs
     PROPERTIES LABELS publication)

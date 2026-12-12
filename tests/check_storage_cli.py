@@ -1,0 +1,96 @@
+"""Check the public storage diagnostic without a display or running services."""
+import gzip
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+CLI = Path(sys.argv.pop(1)).resolve()
+FIXTURES = Path(__file__).resolve().parent / "domain/fixtures"
+
+
+class StorageCheck(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="storage-cli-")
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.profile = self.home / "profile"
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("MUZAITEN_", "XDG_", "DISPLAY", "WAYLAND_DISPLAY"))}
+        self.env.update(HOME=str(self.home), MUZAITEN_STATE_ROOT=str(self.profile),
+                        MUZAITEN_DEMO_SILENT_AUDIO="1", QT_QPA_PLATFORM="invalid-for-storage-check")
+
+    def check(self, code, *args, phase="preflight", **env):
+        result = subprocess.run([CLI, "gui", "--check-storage", *args], cwd=self.home,
+                                env=self.env | env, capture_output=True, text=True, timeout=15)
+        ok = code != "storage_unavailable"
+        self.assertEqual(result.returncode, 0 if ok else 2, result)
+        self.assertEqual(len(result.stdout.splitlines()), 1, result)
+        report = json.loads(result.stdout)
+        issues = report["issues"]
+        self.assertEqual(report, {"schema": "muzaiten-storage-health/1", "phase": phase,
+                                  "code": code, "ok": ok, "issues": issues})
+        for issue in issues:
+            self.assertEqual(set(issue), {"store", "path", "error", "required"})
+            self.assertTrue(issue["error"])
+        return issues
+
+    def test_empty_profile_creates_only_directories(self):
+        self.assertEqual(self.check("ready"), [])
+        self.assertTrue((self.profile / "data").is_dir())
+        self.assertFalse([p for p in self.profile.rglob("*") if not p.is_dir()])
+
+    def test_optional_cache_failure(self):
+        artwork = self.profile / "cache/artwork.sqlite"
+        artwork.parent.mkdir(parents=True)
+        artwork.write_bytes(b"invalid artwork cache")
+        issue, = self.check("degraded")
+        self.assertEqual(issue["store"], "artwork")
+        self.assertEqual(issue["path"], str(artwork))
+        self.assertIs(issue["required"], False)
+        self.assertEqual(artwork.read_bytes(), b"invalid artwork cache")
+
+    def test_required_store_uses_command_line_profile(self):
+        root = self.home / "explicit root"
+        library = root / "custom data/library.sqlite"
+        library.parent.mkdir(parents=True)
+        library.write_bytes(b"invalid library")
+        issue, = self.check("storage_unavailable", "--state-root", root, "--data-dir", library.parent)
+        self.assertEqual(issue["store"], "library")
+        self.assertEqual(issue["path"], str(library))
+        self.assertIs(issue["required"], True)
+        self.assertFalse(self.profile.exists())
+        self.assertEqual(list(root.rglob("*.sqlite")), [library])
+        self.assertEqual(library.read_bytes(), b"invalid library")
+
+    def test_missing_selection_refuses_before_preflight(self):
+        issue, = self.check("storage_unavailable", phase="selection", MUZAITEN_STORE_GENERATION="selected")
+        self.assertEqual(issue["store"], "generation")
+        self.assertEqual(issue["path"], str(self.profile))
+        self.assertIn("No selected store generation", issue["error"])
+        self.assertIs(issue["required"], True)
+        self.assertFalse(self.profile.exists())
+
+    def test_explicit_generation_skips_legacy_history_and_playlists(self):
+        generation = json.loads((FIXTURES / "pair-r5-v7.json").read_text())["sources"]["generation"]
+        data = self.profile / "data"
+        pair = data / "generations" / generation
+        for directory in (self.profile, data, pair.parent, pair):
+            directory.mkdir(mode=0o700)
+        for name in ("core.sqlite", "history.sqlite"):
+            (pair / name).write_bytes(gzip.decompress((FIXTURES / f"{name}.r5-v7-sources.gz").read_bytes()))
+            (pair / name).chmod(0o600)
+        for name in ("playlists.sqlite", "history.sqlite"):
+            (data / name).write_bytes(b"invalid legacy store")
+        before = {p: p.read_bytes() for p in data.rglob("*.sqlite")}
+        self.assertEqual(self.check("ready", MUZAITEN_STORE_GENERATION=generation), [])
+        issues = self.check("storage_unavailable", MUZAITEN_STORE_GENERATION="legacy")
+        self.assertEqual({i["store"] for i in issues if i["required"]}, {"playlists", "history"})
+        self.assertEqual({p: p.read_bytes() for p in data.rglob("*.sqlite")}, before)
+
+
+if __name__ == "__main__":
+    unittest.main()

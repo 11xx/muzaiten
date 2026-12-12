@@ -27,7 +27,7 @@ if (os.getenv("HOME"), os.getenv("MUZAITEN_STATE_ROOT"), os.getenv("QT_QPA_PLATF
 build = args.build.resolve(strict=True)
 tests = Path(__file__).resolve().parent
 sys.path.insert(0, str(tests / "bridge"))
-sys.argv[1:] = [str(build / "muzaiten"), str(build / "muzaiten-desktop"), str(tests / "musicdata/contract.tar.gz")]
+sys.argv[1:] = [str(build / "muzaiten"), str(build / "muzaiten-qt-fixture"), str(tests / "musicdata/contract.tar.gz")]
 from check_cutover import LegacyCutover
 
 
@@ -151,7 +151,7 @@ def run_one(env, action, scenario, action_file, state, core, scan_root):
     scan_receipt = Path(str(action_file) + ".triggered")
     scan_receipt.unlink(missing_ok=True)
     mode = "-testability" if action in ("tray", "window") or scenario == "scan" else ""
-    command = [build / "muzaiten-desktop", *([mode] if mode else [])]
+    command = [build / "muzaiten-qt-fixture", *([mode] if mode else [])]
     if action == "tray":
         command.append("--tray")
     run_env = dict(env)

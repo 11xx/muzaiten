@@ -1,33 +1,39 @@
 # Umber desktop client (`muzaiten-umber`)
 
-`muzaiten-umber` is a Qt-free C11 desktop client for Muzaiten built on Umber (direct Vulkan WSI swapchain presentation with 2 frames in flight, tear-free vblank pacing, and graceful offscreen/CPU fallback), Gishur layout, and SDL3. It drives the headless `muzaiten-runtime` daemon strictly over the versioned IPC v2 socket protocol while sharing the same library, playlists, listening history, extensions, and profile resolution as the Qt desktop (`muzaiten-desktop`) and CLI (`muzaiten`).
-
-Both desktop clients coexist in the same installation and operate on the same XDG profile.
+`muzaiten-umber` is the V2 desktop. It uses C11, Umber, Gishur and SDL3,
+with Vulkan presentation and CPU rendering support. It talks to the headless
+`muzaiten-runtime` over IPC v2. The CLI uses the same profile and runtime.
 
 ## Build and installation
 
-`muzaiten-umber` is enabled by default in CMake (`-DMUZAITEN_BUILD_UMBER=ON`) and checked at configure time to link zero Qt libraries. Its rendering and layout stack (`gishur`, `umber`, and `umber-shell`) is vendored unmodified under `third_party/` with pinned `SOURCE` provenance and `SHA256SUMS` manifests, so a clean source checkout builds standalone without external `gishur`, `umber`, or `umber-shell` installations. Building it requires only standard system packages:
+The desktop builds as part of Muzaiten and links no Qt libraries. The source
+tree includes `gishur`, `umber` and `umber-shell` under `third_party/` with
+pinned `SOURCE` provenance and `SHA256SUMS` manifests. In addition to the
+[shared build dependencies](../README.md#build), the desktop uses these
+system packages.
 
 - `sdl3`
 - `freetype2` and `harfbuzz`
 - `libpng`, `libjpeg`, `libjxl`, and `libjxl_threads`
-- Vulkan headers (`vulkan-headers`; `libvulkan.so.1` is loaded dynamically at run time via `dlopen`)
-- Optional: `libsystemd` (`sd-bus` StatusNotifierItem + DBusMenu system tray), `fontconfig` (multi-script fallback discovery covering CJK, Thai, Arabic, Devanagari, Hebrew, Symbols/Symbols2, and Color Emoji alongside standard Noto Sans paths), and `libwebp`
+- Vulkan headers (`vulkan-headers`) for dynamic loading of `libvulkan.so.1`
+- Optional `libsystemd` for the tray, `libsystemd` and `atspi-2` headers for
+  accessibility, `json-c` for local agent controls, `fontconfig` for font
+  fallback discovery and `libwebp` for WebP artwork
 
 To link against externally installed `gishur`, `umber`, and `umber-shell` libraries via `pkg-config` (including `~/.local/lib/pkgconfig`) during local engine development, pass `-DMUZAITEN_USE_SYSTEM_UMBER_STACK=ON`. To update a vendored snapshot from an upstream checkout, run `scripts/refresh-gishur`, `scripts/refresh-umber`, or `scripts/refresh-umber-shell`.
 
-`make install` installs `muzaiten-umber` alongside `muzaiten`, `muzaiten-desktop`, and `muzaiten-runtime`. Configure with `-DMUZAITEN_UMBER_DEV_TOOLS=ON` (default for local development builds) to include Umber Studio, Inspector, Autopsy, and Spatial Pins, `-DMUZAITEN_UMBER_DEV_TOOLS=OFF` for release packaging with zero dev-tools symbols linked, or `-DMUZAITEN_BUILD_UMBER=OFF` to omit `muzaiten-umber` entirely.
+`make install` installs `muzaiten`, `muzaiten-umber`, `muzaiten-runtime` and
+`muzaiten-import`. Local builds enable Umber Studio, Inspector, Autopsy and
+Spatial Pins by default. Release packaging uses
+`-DMUZAITEN_UMBER_DEV_TOOLS=OFF` to omit those development tools.
 
 ## Launching and runtime attachment
 
-You can start `muzaiten-umber` either through the unified `muzaiten` launcher or directly. `muzaiten gui` and bare graphical `muzaiten` resolve the desktop frontend in strict precedence order (highest first):
-
-1. CLI flag: `--ui umber` or `--ui=umber` (`--ui qt` selects `muzaiten-desktop`)
-2. Environment variable: `MUZAITEN_UI=umber` (case-insensitive)
-3. Config file: `ui = umber` in `<config_dir>/muzaiten.conf` (top-level or under `[general]` / `[ui]`)
-4. Default: `umber` (`muzaiten-umber`)
-
-Invalid frontend values exit with code `2` without falling back; `--ui` is stripped before launching `muzaiten-umber` while profile and remaining GUI flags are forwarded unchanged. See [CLI reference](cli.md#select-the-desktop-frontend) for full launcher rules.
+Start Umber with `muzaiten gui`, bare graphical `muzaiten` or
+`muzaiten-umber`. The launcher accepts `--ui umber` and `MUZAITEN_UI=umber`.
+An explicit Qt request exits with status 2. A saved `ui=qt` setting produces
+a warning and selects Umber for this launch, leaving the file intact.
+See the [launcher rules](cli.md#select-the-desktop-frontend).
 
 `muzaiten-umber` resolves profile directories using the exact same six-tier precedence as `muzaiten`:
 
@@ -42,7 +48,10 @@ Umber derives the profile's runtime socket from the resolved state directory
 (`$XDG_RUNTIME_DIR/muzaiten-<sha1[0..8]>.sock`). It attaches to an existing
 runtime when available. Otherwise it starts the sibling `muzaiten-runtime`
 executable, searching `PATH` if needed. An explicit socket or
-`--no-start-runtime` disables automatic startup.
+`--no-start-runtime` disables automatic startup. Use `--attach-runtime` to
+require a running profile runtime. Adding `--start-runtime` allows a standalone
+runtime to start when the profile runtime is missing. It stays running
+after detachment. An explicit socket always requires a listening runtime.
 
 The interactive window opens while the runtime checks the stores. You can
 inspect the window or close it during startup. A connecting notice indicates
@@ -55,7 +64,7 @@ has checked every group against the current store.
 
 An ordinary graphical launch checks for a desktop owner before opening a window
 or starting a runtime. Launching again against the same resolved state directory
-asks the existing Umber or Qt desktop to show, restore and raise its window.
+asks the existing Umber desktop to show, restore and raise its window.
 The second process exits successfully when the owner accepts the request.
 The window manager decides whether to grant focus. Startup options such as
 `--view` are not forwarded. Set `MUZAITEN_REFUSE_SECOND_INSTANCE=1` to exit
@@ -67,12 +76,15 @@ serve the first desktop and additional clients. For another independent Umber
 client, pass `--socket PATH` or `--runtime-socket PATH` explicitly.
 `--no-start-runtime` alone still checks for an existing desktop. Demo fixtures,
 captures, frame dumps, benchmarks, smoke checks and explicit SDL `dummy` or
-`offscreen` drivers bypass desktop ownership.
+`offscreen` drivers bypass desktop ownership during ordinary launches.
+A [startup probe](cli.md#time-a-desktop-launch) requires ownership even
+with a dummy or offscreen video driver.
 
-Umber shares Qt's `desktop.lock` and per-profile control socket. It accepts
-only a single `raise` request per connection. Desktop inspection, navigation,
-timing and quit commands require Qt. A raise must match the owner's runtime
-generation. For [selected stores](state-and-paths.md#store-generation), an
+Umber uses `desktop.lock` and a per-profile control socket for activation
+and [desktop commands](cli.md#navigate-and-inspect-the-desktop) including
+`instance`, `startup`, `ui state`, `navigate` and `quit`. For individual
+controls, enable the separate [agent socket](#accessibility-and-local-automation).
+A raise must match the owner's runtime generation. For [selected stores](state-and-paths.md#store-generation), an
 Umber launcher resolving a selection pointer uses `muzaiten runtime status --json`
 from the sibling CLI or `PATH` to verify the generation. Activation fails if
 the selection cannot be verified.
@@ -85,8 +97,8 @@ sleep by default, including during audio playback. An explicit
 
 With `libsystemd`, Umber registers a StatusNotifierItem on the session bus.
 The tray icon is active while the window is hidden or minimized. When the
-window is visible, Umber requests a passive icon unless **Always show system
-tray icon** was enabled in Qt at startup. The desktop decides how to display
+window is visible, Umber requests a passive icon unless the profile requests an
+always-visible icon. The desktop decides how to display
 passive icons.
 
 - **Close** hides the window and keeps playback running only if a tray host is
@@ -98,7 +110,7 @@ passive icons.
   **Previous**, **Stop** and **Quit**. Middle-click toggles playback.
   Scrolling over the icon adjusts volume in five-point steps.
 - **Quit** from the tray shuts down the runtime. `Ctrl+Q`, `SIGTERM`, `SIGINT`
-  and closing without a tray shut it down only when Umber started it.
+  and closing without a tray stop only an automatically spawned child.
   When attached to an existing runtime, **Detach and Quit** exits just the UI.
 
 ```sh
@@ -137,13 +149,23 @@ dir=$(mktemp -d "$XDG_RUNTIME_DIR/muzaiten.XXXXXXXX")
 muzaiten-umber --demo-fixture --no-start-runtime --no-tray --view queue --protocol "$dir/gui.sock" &
 ```
 
-An installed Mahaf client can use `mahaf-gui-protocol --socket "$dir/gui.sock" hello`,
-then `tree`, `activate 'frame/tab[search]'` and `type search/query 'Miles'`.
-A raw client sends one UTF-8 JSON request per line. Begin with
-`{"id":1,"op":"hello","protocol":"mahaf-protocol/1"}`. The reply lists available
-and unsupported operations. Inspect the latest frame with `inspect.tree`,
-`inspect.node` or `inspect.layout`. Use the returned node ID and revision for
-state-dependent actions. A stale revision requires a fresh inspection.
+Send one UTF-8 JSON request per line to the agent socket. In the demo,
+wait for each reply before sending the next request. The `hello` reply
+lists available and unsupported operations. Inspect the tree before
+activating Search and inspect again before typing into its editor.
+
+```jsonl
+{"id":1,"op":"hello","protocol":"mahaf-protocol/1"}
+{"id":2,"op":"inspect.tree"}
+{"id":3,"op":"act.activate","node":"frame/tab[search]"}
+{"id":4,"op":"observe.rest"}
+{"id":5,"op":"inspect.tree"}
+{"id":6,"op":"act.text","node":"search/query","text":"Miles"}
+```
+
+Inspect the latest frame with `inspect.tree`, `inspect.node` or
+`inspect.layout`. Use the returned node ID and revision for state-dependent
+actions. A stale revision requires a fresh inspection.
 
 The action families are `act.activate`, `act.focus`, `act.text`, `act.key`,
 `act.pointer` and `act.scroll`. Observe focus and navigation with `observe.events`
@@ -154,12 +176,20 @@ advertised capabilities. The socket is removed on clean shutdown.
 
 ### CLI flags
 
+Use the launcher for [storage inspection](state-and-paths.md#diagnostics)
+and [startup probes](cli.md#time-a-desktop-launch). The options below apply
+to `muzaiten-umber`.
+
+
 | Flag | Purpose |
 |------|---------|
 | `--socket`, `--runtime-socket <path>` | Connect to an explicit `AF_UNIX` runtime IPC socket |
 | `--state-root <dir>` | Combined profile root (same as `MUZAITEN_STATE_ROOT`) |
 | `--data-dir`, `--state-dir`, `--cache-dir`, `--config-dir <dir>` | Override an individual profile directory |
 | `--dev-state` | Use `<cwd>/dev-state` as the combined profile root |
+| `--attach-runtime` | Require a running profile runtime |
+| `--start-runtime` | With `--attach-runtime`, allow starting a missing profile runtime |
+| `--tray` | Enable tray integration where available |
 | `--no-start-runtime` | Do not auto-spawn sibling `muzaiten-runtime` when no socket is listening |
 | `--no-tray` | Disable the StatusNotifierItem system tray icon (window close quits directly) |
 | `--protocol <path>` | Serve local agent requests on a private Unix socket during an interactive session |
@@ -449,7 +479,7 @@ and the Up button open the parent directory and record a visit in the history.
 
 ## Extensions, YouTube Music, and Extensions Manager
 
-`muzaiten-umber` provides full parity with the Qt desktop for optional provider extensions (including YouTube Music):
+Umber supports optional provider extensions, including YouTube Music.
 
 - **Lazy activation and uncapped catalogue browsing:** enabled extensions with catalogue capability start on demand when opened, queuing initial browse/search queries until the helper finishes startup. The Extensions workspace renders all advertised destinations, full vertical scrolling, uncapped dynamic sections/cards/rows/actions, cursor pagination, unlimited detail breadcrumb navigation, account switching, and full item context menus.
 - **Browse history:** Back and Forward buttons, mouse Back and Forward, and
@@ -589,10 +619,17 @@ to config...** to write the settings to the layout file.
 - Failed reads in Library, Search, Files, Playlists, and History have a scoped
   **Retry** and dismiss control. Search and Semantic Search show runtime index
   status and explanations when available.
-- **Recovery:** Checkpoint Restore shows the point type, lineage, and whether
-  the recovery folder protects current work. Select a separate destination
-  directory to restore, or choose **Verify only**. Confirm the prefix explicitly
-  when restoring from a verified prefix. Source Directories warns about
+- **Settings > Recovery & checkpoints...** lists points and their lineage.
+  Leave **Destination directory** blank for **Verify selected**. A separate
+  destination enables **Restore selected** and **Verify only**. Use a fresh
+  path under a private parent outside the running profile. **Parent...**
+  suggests a new `muzaiten-restored` folder there. Check the path before restoring. Restoring a
+  prefix requires explicit acceptance of the omitted suffix. For an existing
+  installation, see [offline checkpoint recovery](cli.md#private-recovery-checkpoints).
+- **Settings > Legacy library adoption...** shows status. For an existing
+  bridge, **Reconcile** schedules identity reconciliation. Initial
+  conversion requires the [offline bridge](cli.md#inspect-a-legacy-library).
+- Source Directories warns about
   overlapping roots. **Browse...** opens native pickers for source roots, link
   roots, checkpoint destinations, and playlist imports. In the Extensions
   Manager, choose an archive directly or browse for one inside a selected
@@ -832,10 +869,10 @@ Pass `--dump-umbf <path.umbf>` alongside or instead of an image path to export a
 
 ```sh
 # Capture a lossless JPEG XL frame of the Library view
-muzaiten-umber --view library --capture library.jxl
+muzaiten-umber --demo-fixture --view library --capture library.jxl
 
 # Capture a PNG frame after Vulkan handoff plus a UMBF v4 scene dump
-muzaiten-umber --view queue --wait-vulkan --capture queue.png --dump-umbf queue.umbf
+muzaiten-umber --demo-fixture --view queue --wait-vulkan --capture queue.png --dump-umbf queue.umbf
 ```
 
 ## `muzaiten-runtime` IPC v2

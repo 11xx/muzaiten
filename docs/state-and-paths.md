@@ -276,7 +276,7 @@ queues continue. A pinned read can defer publication. Ordinary imports
 carry foreign assertions with their original trust scope and keep recovery
 configuration inert.
 
-The selected desktop stores its recovery choice in
+The runtime stores the selected installation’s recovery choice in
 `state/recovery-<installation>.json` under the isolated profile. The file
 holds the explicit opt-out or the canonical path of the private
 **Muzaiten Recovery** directory, its marker identity, and the last reported
@@ -323,23 +323,23 @@ precedence over the config file.
 
 ## Diagnostics
 
-`muzaiten gui --ui qt --check-storage` prints a `muzaiten-storage-health/1` JSON
+The CLI handles `muzaiten gui --check-storage` directly. It prints a `muzaiten-storage-health/1` JSON
 report and exits without starting services or creating database files. It honors the same
 path overrides and can create their parent directories. Exit 0 means preflight
-passed (`ready` or `degraded` for optional-store warnings); exit 2 means a
-required store failed. The check verifies access, schema versions and the
+passed (`ready` or `degraded` for optional-store warnings). Exit 2 indicates
+a required failure, including a refused generation selection. The check verifies access, schema versions and the
 required tables and columns. Close other SQLite users before running it. Use
 `muzaiten legacy-bridge inspect` when you need to inspect a closed legacy
 source before upgrading.
 
 Library, playlists, UI/queue state and listening history are required for normal
-startup. Errors identify the store, resolved path and cause. The GUI offers
-Retry against the selected profile and Close before playback, scanning or
-delivery starts. Offscreen, minimal and demo runs print the structured failure
-on stderr and exit 2. The
-report's `phase` distinguishes preflight from initialization failure.
-A store-generation refusal uses the `selection` phase. Quitting while the
-selected stores are opening preserves the saved queue, playback position and
+startup. Errors identify the store, resolved path and cause. For an offline
+report, run the storage check with the same profile options. The `selection`
+phase identifies a store-generation refusal. For a closed profile, see
+[legacy inspection](cli.md#inspect-a-legacy-library) and
+[checkpoint discovery](cli.md#private-recovery-checkpoints).
+Quitting while the selected stores are opening preserves the saved queue,
+playback position and
 pending extension reports for the next launch. Playback saves preserve the
 record and its timestamp when the queue index, track, position and transport
 state match the saved values.

@@ -207,7 +207,7 @@ def wait_for_socket(path: Path, host_proc: subprocess.Popen, timeout: float = 15
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if host_proc.poll() is not None:
-            raise RuntimeError(f"muzaiten-desktop exited prematurely with code {host_proc.returncode}")
+            raise RuntimeError(f"muzaiten-qt-fixture exited prematurely with code {host_proc.returncode}")
         if path.exists():
             try:
                 with UnixJsonClient(str(path), timeout=2.0) as probe:
@@ -257,7 +257,7 @@ def main() -> int:
     if len(sys.argv) < 2:
         sys.exit("Usage: check_ipc_multiclient.py <build-dir>")
     build = Path(sys.argv[1]).resolve()
-    desktop_bin = build / "muzaiten-desktop"
+    desktop_bin = build / "muzaiten-qt-fixture"
     if not desktop_bin.is_file():
         sys.exit(f"Missing binary: {desktop_bin}")
 
@@ -322,7 +322,7 @@ def main() -> int:
             flood_proc: subprocess.Popen | None = None
             try:
                 wait_for_socket(runtime_sock, host, timeout=15.0)
-                # Resolve the actual muzaiten-desktop PID via control socket.
+                # Resolve the actual muzaiten-qt-fixture PID via control socket.
                 with UnixJsonClient(str(control_sock), timeout=5.0) as ctl:
                     inst = ctl.request({"command": "instance"})
                     assert inst.get("ok"), inst

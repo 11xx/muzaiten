@@ -332,9 +332,16 @@ Hangul. The other modes take such a file, or any copy of a library, with
 
 ## Keybindings
 
+See the [Umber shortcut table](umber.md#keyboard-shortcuts). In Search,
+`Ctrl+F` toggles fuzzy matching, `Ctrl+S` toggles semantic search and
+`Tab` or `Ctrl+Space` marks a row.
+
 An explicit rebuild bypasses the saved cache and reads the database, including
 metadata changes that leave the file count and maximum modification time unchanged.
 Rapidly superseded queries are coalesced before scanning the index.
+
+<details>
+<summary>Historical Qt Widgets search shortcuts</summary>
 
 | Key | Action |
 |-----|--------|
@@ -355,7 +362,9 @@ Rapidly superseded queries are coalesced before scanning the index.
 | Double-click | Play now |
 | Right-click | Full track context menu (play/queue/radio/taste/copy path/…) |
 
-Exclusion patterns in `Settings > Search ranking…` apply to GUI results. The
+</details>
+
+Exclusion patterns in `Settings > Search ranking...` apply to GUI results. The
 status line reports matches hidden by those patterns for the current query.
 It clears the pending count without shifting the search field while a query is
 running. Terminal search ignores GUI exclusions.
@@ -447,7 +456,7 @@ matches `Café`, and `*東京*` matches the simplified primary fold of `東京`.
 
 ## Ranking and exclusions
 
-`Settings > Search ranking…` opens a panel that controls how results are
+`Settings > Search ranking...` opens a panel that controls how results are
 ordered and what is filtered out:
 
 - **Ranking criteria** — an ordered list (top = highest priority). Each row

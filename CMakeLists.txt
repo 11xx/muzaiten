@@ -43,7 +43,12 @@ endforeach()
 include(CheckPIESupported)
 check_pie_supported()
 
-find_package(Qt6 6.11 REQUIRED COMPONENTS Concurrent Core DBus Gui Multimedia Network Widgets Sql Test)
+option(BUILD_TESTING "Build the verification suite and historical UI fixtures" OFF)
+include(CTest)
+find_package(Qt6 6.11 REQUIRED COMPONENTS Concurrent Core DBus Network Sql)
+if(BUILD_TESTING)
+    find_package(Qt6 6.11 REQUIRED COMPONENTS Gui Multimedia Widgets Test)
+endif()
 find_package(PNG REQUIRED)
 find_package(JPEG REQUIRED)
 find_package(PkgConfig REQUIRED)
@@ -52,11 +57,11 @@ pkg_check_modules(JXL IMPORTED_TARGET libjxl)
 pkg_check_modules(TIFF IMPORTED_TARGET libtiff-4)
 find_package(GIF)
 
-option(MUZAITEN_BUILD_UMBER "Build the Qt-free Umber desktop client (muzaiten-umber)" ON)
-option(MUZAITEN_UMBER_DEV_TOOLS "Build Umber Studio, Inspector, and Spatial Pins dev tools" ON)
-if(MUZAITEN_BUILD_UMBER)
-    include(cmake/UmberStack.cmake)
+if(DEFINED MUZAITEN_BUILD_UMBER AND NOT MUZAITEN_BUILD_UMBER)
+    message(FATAL_ERROR "The desktop requires Umber. Remove -DMUZAITEN_BUILD_UMBER=OFF.")
 endif()
+option(MUZAITEN_UMBER_DEV_TOOLS "Build Umber Studio, Inspector, and Spatial Pins dev tools" ON)
+include(cmake/UmberStack.cmake)
 
 pkg_check_modules(TAGLIB REQUIRED IMPORTED_TARGET taglib)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
@@ -228,20 +233,18 @@ endif()
 if(GIF_FOUND)
     string(APPEND MUZAITEN_TOOLCHAIN_ID "-GIF${GIF_VERSION}")
 endif()
-if(MUZAITEN_BUILD_UMBER)
-    string(APPEND MUZAITEN_TOOLCHAIN_ID
-        "-C${CMAKE_C_COMPILER_ID}-${CMAKE_C_COMPILER_VERSION}"
-        "-SDL3${SDL3_VERSION}"
-        "-Umber${UMBER_VERSION}"
-        "-UmberShellHost${UMBER_SHELL_HOST_VERSION}"
-        "-Gishur${GISHUR_VERSION}"
-        "-UmberDev${MUZAITEN_UMBER_DEV_TOOLS}")
-    if(SYSTEMD_FOUND)
-        string(APPEND MUZAITEN_TOOLCHAIN_ID "-Systemd${SYSTEMD_VERSION}")
-    endif()
-    if(FONTCONFIG_FOUND)
-        string(APPEND MUZAITEN_TOOLCHAIN_ID "-Fontconfig${FONTCONFIG_VERSION}")
-    endif()
+string(APPEND MUZAITEN_TOOLCHAIN_ID
+    "-C${CMAKE_C_COMPILER_ID}-${CMAKE_C_COMPILER_VERSION}"
+    "-SDL3${SDL3_VERSION}"
+    "-Umber${UMBER_VERSION}"
+    "-UmberShellHost${UMBER_SHELL_HOST_VERSION}"
+    "-Gishur${GISHUR_VERSION}"
+    "-UmberDev${MUZAITEN_UMBER_DEV_TOOLS}")
+if(SYSTEMD_FOUND)
+    string(APPEND MUZAITEN_TOOLCHAIN_ID "-Systemd${SYSTEMD_VERSION}")
+endif()
+if(FONTCONFIG_FOUND)
+    string(APPEND MUZAITEN_TOOLCHAIN_ID "-Fontconfig${FONTCONFIG_VERSION}")
 endif()
 set(MUZAITEN_TOOLCHAIN_MARKER "${CMAKE_BINARY_DIR}/toolchain-changed.stamp")
 if(DEFINED CACHE{MUZAITEN_TOOLCHAIN_CONFIGURED}
@@ -1338,15 +1341,6 @@ target_link_libraries(muzaiten_runtime PUBLIC
             PNG::PNG JPEG::JPEG muzaiten_domain ${MUZAITEN_SQLITE_TARGET}
 )
 
-add_library(muzaiten_ui_support STATIC ${MUZAITEN_UI_SUPPORT_SOURCES})
-muzaiten_configure_library(muzaiten_ui_support)
-target_link_libraries(muzaiten_ui_support PUBLIC
-    muzaiten_core
-    Qt6::Core
-    Qt6::Gui
-    Qt6::Widgets
-)
-
 add_library(muzaiten_ui_data STATIC ${MUZAITEN_UI_DATA_SOURCES})
 muzaiten_configure_library(muzaiten_ui_data)
 target_link_libraries(muzaiten_ui_data PUBLIC
@@ -1359,146 +1353,6 @@ target_link_libraries(muzaiten_ui_data PUBLIC
 )
 target_link_libraries(muzaiten_runtime PRIVATE muzaiten_ui_data)
 muzaiten_require_headless(muzaiten_runtime "")
-
-add_library(muzaiten_ui_search STATIC ${MUZAITEN_UI_SEARCH_SOURCES})
-muzaiten_configure_library(muzaiten_ui_search)
-target_link_libraries(muzaiten_ui_search PUBLIC
-    muzaiten_ui_support
-    Qt6::Core
-    Qt6::Gui
-    Qt6::Widgets
-    PRIVATE muzaiten_db muzaiten_search
-)
-
-add_library(muzaiten_ui_tables STATIC ${MUZAITEN_UI_TABLE_SOURCES})
-muzaiten_configure_library(muzaiten_ui_tables)
-target_link_libraries(muzaiten_ui_tables PUBLIC
-    muzaiten_artwork
-    muzaiten_ui_support
-    muzaiten_ui_search
-    Qt6::Core
-    Qt6::Gui
-    Qt6::Sql
-    Qt6::Widgets
-    PRIVATE muzaiten_db
-)
-
-add_library(muzaiten_ui_library STATIC ${MUZAITEN_UI_LIBRARY_SOURCES})
-muzaiten_configure_library(muzaiten_ui_library)
-target_link_libraries(muzaiten_ui_library PUBLIC
-    muzaiten_ui_support
-    muzaiten_ui_tables
-    Qt6::Core
-    Qt6::Gui
-    Qt6::Widgets
-)
-
-add_library(muzaiten_ui_scrobble STATIC ${MUZAITEN_UI_SCROBBLE_SOURCES})
-muzaiten_configure_library(muzaiten_ui_scrobble)
-target_link_libraries(muzaiten_ui_scrobble PUBLIC
-    muzaiten_ui_support
-    Qt6::Core
-    Qt6::Gui
-    Qt6::Widgets
-    PRIVATE muzaiten_scrobble
-)
-
-add_library(muzaiten_ui_dialogs STATIC ${MUZAITEN_UI_DIALOG_SOURCES})
-muzaiten_configure_library(muzaiten_ui_dialogs)
-target_link_libraries(muzaiten_ui_dialogs PUBLIC
-    muzaiten_ui_support
-    muzaiten_ui_tables
-    muzaiten_ui_search
-    muzaiten_ui_data
-    Qt6::Core
-    Qt6::Gui
-    Qt6::Widgets
-    PRIVATE
-        muzaiten_db
-        muzaiten_features
-        muzaiten_playback
-        muzaiten_playlist
-        muzaiten_reco
-        muzaiten_search
-        Qt6::Concurrent
-)
-
-add_library(muzaiten_ui_app STATIC ${MUZAITEN_UI_APP_SOURCES})
-muzaiten_configure_library(muzaiten_ui_app)
-target_link_libraries(muzaiten_ui_app PUBLIC
-    muzaiten_runtime
-    muzaiten_artwork
-    muzaiten_ui_library
-    muzaiten_ui_tables
-    muzaiten_ui_search
-    muzaiten_ui_scrobble
-    muzaiten_ui_dialogs
-    muzaiten_ui_data
-    Qt6::Core
-    Qt6::DBus
-    Qt6::Gui
-    Qt6::Multimedia
-    Qt6::Network
-    Qt6::Sql
-    Qt6::Widgets
-    PRIVATE
-        muzaiten_core
-        muzaiten_db
-        muzaiten_features
-        muzaiten_ipc
-        muzaiten_mpd
-        muzaiten_mpris
-        muzaiten_player
-        muzaiten_playback
-        muzaiten_playlist
-        muzaiten_reco
-        muzaiten_scanner
-        muzaiten_lastfm_credentials
-        muzaiten_scrobble
-        muzaiten_search
-)
-
-add_library(muzaiten_app STATIC ${MUZAITEN_APPLICATION_SOURCES})
-muzaiten_configure_library(muzaiten_app)
-target_link_libraries(muzaiten_app PUBLIC
-    muzaiten_runtime
-    muzaiten_ui_app
-    muzaiten_core
-    muzaiten_db
-    muzaiten_features
-    muzaiten_ipc
-    muzaiten_mpd
-    muzaiten_mpris
-    muzaiten_player
-    muzaiten_playback
-    muzaiten_playlist
-    muzaiten_reco
-    muzaiten_scanner
-    muzaiten_scrobble
-    muzaiten_search
-    Qt6::Concurrent
-    Qt6::Core
-    Qt6::DBus
-    Qt6::Gui
-    Qt6::Multimedia
-    Qt6::Network
-    Qt6::Sql
-    Qt6::Widgets
-    PkgConfig::GSTREAMER
-    PkgConfig::TAGLIB
-    PkgConfig::ZSTD
-    PRIVATE muzaiten_version
-)
-
-foreach(frontend_target
-    muzaiten_ui_support muzaiten_ui_search muzaiten_ui_tables
-    muzaiten_ui_library muzaiten_ui_scrobble muzaiten_ui_dialogs)
-    target_link_libraries(${frontend_target} PUBLIC muzaiten_runtime Qt6::Concurrent)
-endforeach()
-
-add_executable(muzaiten-desktop src/app/main.cpp resources/resources.qrc)
-muzaiten_configure_executable(muzaiten-desktop)
-target_link_libraries(muzaiten-desktop PRIVATE muzaiten_app muzaiten_ui_app)
 
 add_executable(muzaiten-runtime src/app/RuntimeMain.cpp)
 muzaiten_configure_executable(muzaiten-runtime)
@@ -1518,6 +1372,7 @@ muzaiten_configure_library(muzaiten_cli)
 target_link_libraries(muzaiten_cli PUBLIC muzaiten_catalogue_search Qt6::Core)
 
 add_executable(muzaiten
+    src/cli/StorageCheck.cpp
     src/cli/DesktopControlCli.cpp
     src/cli/MuzaitenCtl.cpp
     src/cli/PortableCli.cpp
@@ -1565,6 +1420,7 @@ target_compile_options(muzaiten_dsp PRIVATE
 )
 
 target_link_libraries(muzaiten PRIVATE muzaiten_dsp)
+muzaiten_require_headless(muzaiten "")
 
 function(muzaiten_require_qt_free target visited)
     if(target IN_LIST visited)
@@ -1588,118 +1444,116 @@ function(muzaiten_require_qt_free target visited)
     endforeach()
 endfunction()
 
-if(MUZAITEN_BUILD_UMBER)
-    add_library(muzaiten_p6 STATIC
-        src/umber/p6/p6_utf8.c
-        src/umber/p6/p6_password.c
-        src/umber/p6/p6_forms.c
-        src/umber/p6/p6_text_input.c
-    )
-    set_target_properties(muzaiten_p6 PROPERTIES
-        AUTOMOC OFF
-        AUTOUIC OFF
-        AUTORCC OFF
-        C_STANDARD 11
-        C_STANDARD_REQUIRED ON
-        C_EXTENSIONS OFF
-    )
-    target_include_directories(muzaiten_p6 PUBLIC src/umber/p6)
-    target_compile_definitions(muzaiten_p6 PRIVATE _XOPEN_SOURCE=700)
-    target_compile_options(muzaiten_p6 PRIVATE
-        $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion>
-    )
-    target_link_libraries(muzaiten_p6 PUBLIC
-        muzaiten::gishur
-        muzaiten::umber
-        muzaiten::umber_shell_host
-        PkgConfig::SDL3
-    )
+add_library(muzaiten_p6 STATIC
+    src/umber/p6/p6_utf8.c
+    src/umber/p6/p6_password.c
+    src/umber/p6/p6_forms.c
+    src/umber/p6/p6_text_input.c
+)
+set_target_properties(muzaiten_p6 PROPERTIES
+    AUTOMOC OFF
+    AUTOUIC OFF
+    AUTORCC OFF
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+)
+target_include_directories(muzaiten_p6 PUBLIC src/umber/p6)
+target_compile_definitions(muzaiten_p6 PRIVATE _XOPEN_SOURCE=700)
+target_compile_options(muzaiten_p6 PRIVATE
+    $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion>
+)
+target_link_libraries(muzaiten_p6 PUBLIC
+    muzaiten::gishur
+    muzaiten::umber
+    muzaiten::umber_shell_host
+    PkgConfig::SDL3
+)
 
-    add_executable(muzaiten-umber
-        src/umber/sha1.c
-        src/umber/sha256.c
-        src/umber/desktop_control.c
-        src/umber/json.c
-        src/umber/mzt_paths.c
-        src/umber/mzt_columns.c
-        src/umber/mzt_scroll.c
-        src/umber/layout_config.c
-        src/umber/mzt_layout_dsl.c
-        src/umber/mzt_keybinds.c
-        src/umber/mzt_skin.c
-        src/umber/mzt_workspace_state.c
-        src/umber/ipc.c
-        src/umber/tray.c
-        src/umber/renderer.c
-        src/umber/ui_theme.c
-        src/umber/ui_icons.c
-        src/umber/ui_core.c
-        src/umber/ui_build.c
-        src/umber/ui_sheets.c
-        src/umber/ui_dialogs.c
-        src/umber/ui_input.c
-        src/umber/ui_access.c
-        src/umber/ui_access_actions.c
-        src/umber/access_host.c
-        src/umber/ui_smoke.c
-        src/umber/main.c
-    )
-    if(MUZAITEN_UMBER_DEV_TOOLS)
-        target_sources(muzaiten-umber PRIVATE src/umber/studio_bridge.c)
-    endif()
-    set_target_properties(muzaiten-umber PROPERTIES
-        AUTOMOC OFF
-        AUTOUIC OFF
-        AUTORCC OFF
-        C_STANDARD 11
-        C_STANDARD_REQUIRED ON
-        C_EXTENSIONS OFF
-    )
-    # Raster of packaging/org.11xx.muzaiten.svg made with rsvg-convert --width 64.
-    set(umber_icon "${CMAKE_CURRENT_SOURCE_DIR}/packaging/org.11xx.muzaiten.png")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${umber_icon}")
-    file(READ "${umber_icon}" icon_hex HEX)
-    string(REGEX REPLACE "(..)" "0x\\1," icon_bytes "${icon_hex}")
-    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/muzaiten_icon.inc" CONTENT "${icon_bytes}")
-    target_include_directories(muzaiten-umber PRIVATE src/umber "${CMAKE_CURRENT_BINARY_DIR}")
-    target_compile_definitions(muzaiten-umber PRIVATE
-        _XOPEN_SOURCE=700
-        MUZAITEN_UMBER_DEV_TOOLS=$<BOOL:${MUZAITEN_UMBER_DEV_TOOLS}>
-        MUZAITEN_VERSION="${MUZAITEN_VERSION}"
-    )
-    target_compile_options(muzaiten-umber PRIVATE
-        $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion>
-    )
-    target_link_libraries(muzaiten-umber PRIVATE
-        muzaiten_p6
-        muzaiten::gishur
-        muzaiten::umber
-        muzaiten::umber_shell_host
-        PkgConfig::FREETYPE2
-        PkgConfig::HARFBUZZ
-        PNG::PNG
-        PkgConfig::SDL3
-        PkgConfig::JXL
-        PkgConfig::JXL_THREADS
-        pthread
-        m
-        dl
-    )
-    if(MUZAITEN_UMBER_DEV_TOOLS)
-        target_link_libraries(muzaiten-umber PRIVATE
-            muzaiten::umber_dev_tools
-        )
-    endif()
-    if(SYSTEMD_FOUND)
-        target_link_libraries(muzaiten-umber PRIVATE PkgConfig::SYSTEMD)
-        target_compile_definitions(muzaiten-umber PRIVATE MUZAITEN_HAVE_SDBUS=1)
-    endif()
-    if(FONTCONFIG_FOUND)
-        target_link_libraries(muzaiten-umber PRIVATE PkgConfig::FONTCONFIG)
-        target_compile_definitions(muzaiten-umber PRIVATE MUZAITEN_HAVE_FONTCONFIG=1)
-    endif()
-    muzaiten_require_qt_free(muzaiten-umber "")
+add_executable(muzaiten-umber
+    src/umber/sha1.c
+    src/umber/sha256.c
+    src/umber/desktop_control.c
+    src/umber/json.c
+    src/umber/mzt_paths.c
+    src/umber/mzt_columns.c
+    src/umber/mzt_scroll.c
+    src/umber/layout_config.c
+    src/umber/mzt_layout_dsl.c
+    src/umber/mzt_keybinds.c
+    src/umber/mzt_skin.c
+    src/umber/mzt_workspace_state.c
+    src/umber/ipc.c
+    src/umber/tray.c
+    src/umber/renderer.c
+    src/umber/ui_theme.c
+    src/umber/ui_icons.c
+    src/umber/ui_core.c
+    src/umber/ui_build.c
+    src/umber/ui_sheets.c
+    src/umber/ui_dialogs.c
+    src/umber/ui_input.c
+    src/umber/ui_access.c
+    src/umber/ui_access_actions.c
+    src/umber/access_host.c
+    src/umber/ui_smoke.c
+    src/umber/main.c
+)
+if(MUZAITEN_UMBER_DEV_TOOLS)
+    target_sources(muzaiten-umber PRIVATE src/umber/studio_bridge.c)
 endif()
+set_target_properties(muzaiten-umber PROPERTIES
+    AUTOMOC OFF
+    AUTOUIC OFF
+    AUTORCC OFF
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+)
+# Raster of packaging/org.11xx.muzaiten.svg made with rsvg-convert --width 64.
+set(umber_icon "${CMAKE_CURRENT_SOURCE_DIR}/packaging/org.11xx.muzaiten.png")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${umber_icon}")
+file(READ "${umber_icon}" icon_hex HEX)
+string(REGEX REPLACE "(..)" "0x\\1," icon_bytes "${icon_hex}")
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/muzaiten_icon.inc" CONTENT "${icon_bytes}")
+target_include_directories(muzaiten-umber PRIVATE src/umber "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_definitions(muzaiten-umber PRIVATE
+    _XOPEN_SOURCE=700
+    MUZAITEN_UMBER_DEV_TOOLS=$<BOOL:${MUZAITEN_UMBER_DEV_TOOLS}>
+    MUZAITEN_VERSION="${MUZAITEN_VERSION}"
+)
+target_compile_options(muzaiten-umber PRIVATE
+    $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion>
+)
+target_link_libraries(muzaiten-umber PRIVATE
+    muzaiten_p6
+    muzaiten::gishur
+    muzaiten::umber
+    muzaiten::umber_shell_host
+    PkgConfig::FREETYPE2
+    PkgConfig::HARFBUZZ
+    PNG::PNG
+    PkgConfig::SDL3
+    PkgConfig::JXL
+    PkgConfig::JXL_THREADS
+    pthread
+    m
+    dl
+)
+if(MUZAITEN_UMBER_DEV_TOOLS)
+    target_link_libraries(muzaiten-umber PRIVATE
+        muzaiten::umber_dev_tools
+    )
+endif()
+if(SYSTEMD_FOUND)
+    target_link_libraries(muzaiten-umber PRIVATE PkgConfig::SYSTEMD)
+    target_compile_definitions(muzaiten-umber PRIVATE MUZAITEN_HAVE_SDBUS=1)
+endif()
+if(FONTCONFIG_FOUND)
+    target_link_libraries(muzaiten-umber PRIVATE PkgConfig::FONTCONFIG)
+    target_compile_definitions(muzaiten-umber PRIVATE MUZAITEN_HAVE_FONTCONFIG=1)
+endif()
+muzaiten_require_qt_free(muzaiten-umber "")
 
 # Installation (freedesktop integration). Lets distro packaging and `make dev`
 # alike drop the binary plus a desktop entry, icon, and AppStream metadata into
@@ -1708,11 +1562,7 @@ include(GNUInstallDirs)
 include(cmake/HanNotices.cmake)
 muzaiten_install_han_notices("${CMAKE_CURRENT_SOURCE_DIR}" "${Python3_EXECUTABLE}")
 
-set(MUZAITEN_INSTALL_TARGETS muzaiten muzaiten-desktop muzaiten-runtime)
-if(MUZAITEN_BUILD_UMBER)
-    list(APPEND MUZAITEN_INSTALL_TARGETS muzaiten-umber)
-endif()
-install(TARGETS ${MUZAITEN_INSTALL_TARGETS}
+install(TARGETS muzaiten muzaiten-runtime muzaiten-umber
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 # The standalone playlist-import helper (convert/youtube subcommands). Deployed
@@ -1748,7 +1598,6 @@ if(NOT TARGET uninstall)
     )
 endif()
 
-include(CTest)
 option(MUZAITEN_RELEASE_FIXTURES "Use isolated test release keys and loopback transport" OFF)
 if(MUZAITEN_RELEASE_FIXTURES)
     if(NOT BUILD_TESTING)
@@ -1760,6 +1609,7 @@ if(MUZAITEN_RELEASE_FIXTURES)
 endif()
 if(BUILD_TESTING)
     set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
+    include(tests/qt-reference.cmake)
     include(cmake/TestLibraries.cmake)
     add_subdirectory(tests)
     add_subdirectory(tests/musicdata)

@@ -1,5 +1,45 @@
 # Controls and keybindings
 
+Press `1` for Queue, `2` for Library, `3` for Playlists, `4` for Search,
+`5` for Files, `6` for History or `7` for Extensions. Press `2` again for
+Music Explorer or `5` again for Free-roam. Use `o` to locate the playing
+track and `Ctrl+O` to locate the selection.
+
+For V2 see [keyboard shortcuts](umber.md#keyboard-shortcuts),
+[menus and playback](umber.md#menus-and-playback-controls),
+[files and scans](umber.md#files-and-library-scans) and
+[tray and shutdown](umber.md#system-tray-and-shutdown-lifecycle).
+
+## Umber client
+
+The Qt-free [`muzaiten-umber`](umber.md) desktop client shares Muzaiten's
+interaction vocabulary (two-column neighbor resizing, responsive column hiding,
+drag-to-reorder columns and tabs, separate or inline album artwork with four fit
+modes, `Ctrl+scroll` density zoom, smooth scrolling, floating overlay
+scrollbars, context menus, and the 10-menu top bar). Library panes use compact
+floating top-right corner icon popovers (grouping, sorting, alignment, and
+columns) paired with an on-demand bottom `/` panel search bar across Library,
+Queue, Playlists, and Files. Per-scope keybindings (`[navigation]`, `[queue]`,
+`[library]`, `[explorer]`), presets (`dired_hjkl`, `vim`, `dired`), and Library
+`focus-order` are stored in declarative `keybindings.dsl` (migrated once
+read-only from `state.sqlite` on first launch) and edited in
+`Settings > Keybindings...`. Development builds with Umber Studio support these shortcuts.
+
+- `F12`: toggle the live Umber Studio panel (`Element`, `Theme`, `Layout`, and
+  `Inspector` tabs)
+- `F9`: toggle node-anchored Spatial Pin mode (click any element to attach a
+  note and capture a lossless `.jxl` + `.umbf` pair)
+- `Ctrl+B`: toggle persistent OKLCH layout bounding boxes while Studio is open
+
+See [Umber desktop client](umber.md) for the complete `muzaiten-umber` shortcut
+table, `.layout`, `.skin`, and `keybindings.dsl` customization, and CLI options.
+
+<details>
+<summary>Historical Qt Widgets controls for isolated regression tests</summary>
+
+The mappings, menus and dialog behavior below describe the historical
+test fixture. Use the [Umber guide](umber.md) for installed builds.
+
 The player bar, menus and navigation appear while the library opens. Choose a
 tab to see its loading state. The selected view fills in when the runtime is
 ready. Playback and storage changes become available after recovery and queue
@@ -434,26 +474,4 @@ the verified publication and retained the prior rating fields. A retained
 original is shown in the file outcome if the worker cannot prove or
 complete retirement.
 
-## Umber client
-
-The Qt-free [`muzaiten-umber`](umber.md) desktop client shares Muzaiten's
-interaction vocabulary (two-column neighbor resizing, responsive column hiding,
-drag-to-reorder columns and tabs, separate or inline album artwork with four fit
-modes, `Ctrl+scroll` density zoom, smooth scrolling, floating overlay
-scrollbars, context menus, and the 10-menu top bar). Library panes use compact
-floating top-right corner icon popovers (grouping, sorting, alignment, and
-columns) paired with an on-demand bottom `/` panel search bar across Library,
-Queue, Playlists, and Files. Per-scope keybindings (`[navigation]`, `[queue]`,
-`[library]`, `[explorer]`), presets (`dired_hjkl`, `vim`, `dired`), and Library
-`focus-order` are stored in declarative `keybindings.dsl` (migrated once
-read-only from `state.sqlite` on first launch) and edited in
-`Settings > Keybindings...`. Integrated Umber Studio inspection shortcuts:
-
-- `F12`: toggle the live Umber Studio panel (`Element`, `Theme`, `Layout`, and
-  `Inspector` tabs)
-- `F9`: toggle node-anchored Spatial Pin mode (click any element to attach a
-  note and capture a lossless `.jxl` + `.umbf` pair)
-- `Ctrl+B`: toggle persistent OKLCH layout bounding boxes while Studio is open
-
-See [Umber desktop client](umber.md) for the complete `muzaiten-umber` shortcut
-table, `.layout`, `.skin`, and `keybindings.dsl` customization, and CLI options.
+</details>

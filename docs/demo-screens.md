@@ -1,8 +1,17 @@
 # Demo screenshots
 
-Run `make demo-screens` from the repository, or use `make -C /path/to/muzaiten
-demo-screens`. The target builds the application and captures each view in a
-disposable profile. Python 3 provides SQLite online backups, including committed
+Use the offline Umber fixture to [capture a V2 view](umber.md#lossless-jxl-and-png-capture).
+
+```sh
+muzaiten-umber --demo-fixture --view library --capture library.png
+```
+
+## Historical Qt Widgets screenshots
+
+`make demo-screens` uses the isolated historical test fixture. The following
+capture settings apply only to that target. It reads the default XDG
+profile, so use a disposable XDG environment with synthetic data.
+Python 3 provides SQLite online backups, including committed
 WAL data, from the default XDG data, state and cache directories on every run.
 An inherited `MUZAITEN_STATE_ROOT` does not select the source profile.
 The snapshot source uses the legacy generation. A request for an experimental

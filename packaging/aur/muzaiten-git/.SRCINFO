@@ -15,7 +15,6 @@ pkgbase = muzaiten-git
 	makedepends = pkgconf
 	makedepends = vulkan-headers
 	depends = qt6-base
-	depends = qt6-multimedia
 	depends = taglib
 	depends = chromaprint
 	depends = gstreamer

@@ -132,7 +132,7 @@ def exercise(build, manifest, directory):
         return None
 
     trace = directory / "capture"
-    with trace.open("w") as stderr, subprocess.Popen([build / "muzaiten", "gui", "--ui", "qt"], env=env,
+    with trace.open("w") as stderr, subprocess.Popen([build / "muzaiten-qt-fixture"], env=env,
             stderr=stderr, stdout=subprocess.DEVNULL) as host:
         try:
             wait_for(lambda: ctl("status", optional=True), "IPC")

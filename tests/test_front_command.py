@@ -94,14 +94,17 @@ class FrontCommandTest(unittest.TestCase):
     def test_profile_flags_bind_to_the_real_desktop_owner(self):
         home = self.root / "home"
         home.mkdir()
-        env = self.env | {"HOME": str(home), "MUZAITEN_REFUSE_SECOND_INSTANCE": "1"}
+        env = self.env | {"HOME": str(home), "MUZAITEN_REFUSE_SECOND_INSTANCE": "1",
+                          "DISPLAY": os.environ["DISPLAY"], "SDL_VIDEO_DRIVER": "x11",
+                          "SDL_RENDER_DRIVER": "software", "SDL_AUDIO_DRIVER": "dummy",
+                          "MUZAITEN_AUDIO_SINK": "fakesink", "MUZAITEN_DEMO_SILENT_AUDIO": "1"}
         for options, absolute in (
             (["--state-root", "~/selected"], ["--state-root", home / "selected"]),
             (["--state-root=relative"], ["--state-root", self.root / "relative"]),
             (["--state-dir", "~/state"], ["--state-dir", home / "state"]),
         ):
             with self.subTest(options=options), subprocess.Popen(
-                    [BINARY, "gui", "--ui", "qt", *options], env=env, cwd=self.root) as host:
+                    [BINARY, "gui", "--backend", "cpu", "--no-tray", *options], env=env, cwd=self.root) as host:
                 try:
                     for spelling in (options, absolute):
                         client = subprocess.run([BINARY, *spelling, "--json", "instance", "--wait",

@@ -392,23 +392,21 @@ files before it is enabled for a real library.
 
 ## Recovery points for an isolated installation
 
-The desktop asks where to keep recovery points when an explicitly selected
-Core and History installation has no saved choice. Pick an existing directory
-and Muzaiten creates a private **Muzaiten Recovery** directory there. If the
-selected path uses a symbolic link, Muzaiten saves the resolved destination.
-The **Muzaiten Recovery** directory itself must have a direct path and be
-private and owned by you. **Use music directory** puts the recovery points on
-the same volume as the music. Losing or disconnecting that volume affects
-both. **No recovery directory** remembers your decision. Closing the chooser
-leaves the decision open.
-**Settings → Recovery directory…** lets you choose another location or stop
-automatic recovery. Points in the previous directory stay available.
+**Settings > Recovery & checkpoints...** shows the recovery directory and
+available points. In a selected Core and History installation, **Save folder**
+takes an existing parent directory and creates a private **Muzaiten Recovery**
+directory inside it. The resolved directory must be owned by you and outside
+the application's data, cache, state and configuration. Losing a shared
+volume affects both the music and the recovery points. For read-only
+discovery of an existing archive, use
+[`checkpoint discover`](cli.md#private-recovery-checkpoints) with the archive
+directory itself.
 
 Muzaiten pins a settled Core and History cut, then writes and verifies the
 archive while the writers continue. Changes are grouped after two seconds
 of quiet. During continuous changes the next attempt becomes due after
 60 seconds, with one operation in progress at a time. The completion time
-belongs to the last verified publication. **Current** means that cut matches
+belongs to the last verified publication. **Current work protected** means that cut matches
 the live Core, History and paired frontiers. An old point can still be current.
 A failed or cancelled operation leaves its previously verified point in
 place. When the selected volume returns, the app checks it before resuming.
@@ -417,34 +415,38 @@ When a checkpoint chain reaches its segment limit, the writer tries a
 standalone root and then a consolidated child with a verified ancestor prefix. A
 candidate must verify against its exact ancestors before it can become
 current. If rollover is refused, the previous chain remains recoverable.
-**Export one file…** verifies a standalone bundle at a new path and refuses
-to replace an existing file. It reports a refusal when the selected content
-requires ancestor material.
 
-Automatic publication uses consent saved for this installation’s state
-directory. Opening a copy at another location prompts for its own recovery
-directory.
+Automatic publication uses consent tied to the installation’s state
+directory. A copy at another location needs its own choice. The runtime
+watches the verified manifest and its segments. If any change, protection
+depends on successful verification of the chain again.
 
-The desktop watches the verified manifest and its segments. If a file is removed,
-replaced or edited, the status leaves **Current** until the chain verifies
-again. The last successful verification time remains visible during a failure.
+In the dialog, leave **Destination directory** empty and choose **Verify
+selected** to check a recovery point. With a destination, **Verify only**
+checks the point and **Restore selected** creates a separate installation.
+Use an absent destination under a private parent outside the active
+profile and source archive. A prefix requires
+explicit acceptance of the later material it omits.
 
-**Restore…** verifies the points in a recovery directory and identifies each by
-installation, generation and SHA-256. Choosing a prefix requires accepting
-the later material it omits. Restoring to a new isolated installation creates
-and reopens a writable pair. Restoring to an existing closed isolated
-installation previews the resulting history, genre curation and any listener
-reconciliation before creating a new generation there. The prior generation
-stays in place. A restore into a legacy adoption also previews the adoption
-that owns the successor. Restored data does not grant delivery authority
-or copy the prior generation's recovery choice.
-**Inspect surviving store…** compares a closed copy of a
-single store with the chosen point and reports the cut relation and
-uncertainties. Keep the original store and its sidecars. A verified archive
-has passed archive checks. A writable pair is verified separately when
-restored, subject to disk, staging and record limits.
+For a closed installation, [offline recovery](cli.md#private-recovery-checkpoints)
+identifies a point by installation, both origins, generation and SHA-256.
+`checkpoint restore` creates a new isolated installation. `checkpoint preview`
+reports the history, genre curation and listener decisions for an existing
+installation. `checkpoint activate` requires the reviewed prior generation
+and preserves it. An adopted generation also requires an explicit bridge
+successor. Restored data grants no delivery authority.
+
+`checkpoint survivor` compares a closed copy of a single store with the
+chosen point and reports the cut relation and uncertainties. Keep the
+original store and its sidecars. Archive verification and reopening a
+writable pair are separate checks subject to disk, staging and record limits.
 
 ## Legacy library preparation
+
+**Settings > Legacy library adoption...** shows status. The
+[offline bridge](cli.md#inspect-a-legacy-library) handles initial adoption
+through `inspect`, `prepare` and a separate `confirm` after review. Its
+`rollback` and `resume` operations use the same workspace and reviewed digests.
 
 The offline preparation command holds the application and SQLite source
 locks across the four-store capture. It writes to a private workspace and

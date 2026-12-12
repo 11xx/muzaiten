@@ -1,13 +1,8 @@
 # Playlists
 
-Press `5` for the playlist management view: a playlist list on the left,
-the selected playlist's items on the right, keyboard-first (`h`/`l` switch
-panes, `j`/`k`/`n`/`p` move, `Enter` plays the focused playlist or item).
-
-Several playlists (and saved queues) can be selected at once —
-`Shift+j`/`Shift+k` or Shift/Ctrl+Click — to play, enqueue, or delete them
-in bulk from the right-click menu; `Ctrl+D`/`Delete` deletes the whole
-selection after one combined confirmation.
+Press `3` for Playlists. Use `h` and `l` to switch between the sidebar and
+tracks, and `j` and `k` to move within a pane. See [importing in Umber](#imported-playlists-in-umber)
+and [playlist order](umber.md#queue-selection-and-playlist-order).
 
 In the default generation, playlists live in a database separate from the
 scanned library. Each item retains a metadata snapshot and the search query
@@ -101,6 +96,12 @@ presents the recordings together.
 
 ## Importing in the legacy generation
 
+For the installed desktop, use [Import playlist...](#imported-playlists-in-umber).
+The installed `muzaiten-import` tool offers `convert` and `youtube` subcommands.
+
+<details>
+<summary>Historical Qt Widgets import and queue controls</summary>
+
 Choose **Import playlist…** in the selector to create a playlist.
 Choose **Import into this playlist…** or press **i** with the playlist
 selected to add to it. The legacy import dialog accepts
@@ -154,9 +155,6 @@ committing. Double-click the **Resolved to** cell, or select it and press **F2**
 to open its candidate picker. The original import text is preserved verbatim, so a row can
 be re-matched later without losing where it came from.
 
-For scripted conversion outside the app, the installed `muzaiten-import`
-tool offers `convert` and `youtube` subcommands.
-
 ## Playing through a playlist
 
 Playing a playlist mirrors it into the queue and keeps them linked: edits
@@ -164,6 +162,8 @@ flow both ways, and the track context menus offer "…(don't save to
 playlist)" variants for queueing something transient without touching the
 playlist. Right-click the queue and choose `Detach queue from playlist` to
 break the link; saved queues are managed from the same view as playlists.
+
+</details>
 
 ## Imported playlists in Umber
 

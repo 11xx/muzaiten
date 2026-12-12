@@ -85,7 +85,7 @@ class LastFmBuildInputsTest(unittest.TestCase):
         args: list[str] | None = None,
         env_extra: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        cmd = [CMAKE, "-S", str(source), "-B", str(build), "-G", "Ninja", *(args or [])]
+        cmd = [CMAKE, "-S", str(source), "-B", str(build), "-G", "Ninja", "-DBUILD_TESTING=ON", *(args or [])]
         return subprocess.run(cmd, env=self.clean_env(env_extra), capture_output=True, text=True, timeout=60)
 
     def run_cmake_build_caller(self, build: pathlib.Path) -> pathlib.Path:

@@ -1,7 +1,7 @@
 # features.sqlite Schema
 
-`features.sqlite` is written by the `muzaiten features` C++ binary built with the
-Qt application. The app and `muzaiten` treat this database as read-only.
+The `muzaiten features` command writes `features.sqlite`. Playback and
+library queries read this database through the runtime.
 
 Schema version: `5`
 

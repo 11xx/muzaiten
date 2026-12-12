@@ -1,6 +1,7 @@
 """Report the local build identity from the installed CLIs without state or IPC."""
 import hashlib
 import os
+import re
 from pathlib import Path
 import socket
 import subprocess
@@ -10,10 +11,6 @@ import unittest
 
 CMAKE, BUILD = sys.argv.pop(1), Path(sys.argv.pop(1)).resolve()
 EXPECTED_VERSION = sys.argv.pop(1)
-WITH_UMBER = False
-if len(sys.argv) > 1 and sys.argv[1] == "--with-umber":
-    sys.argv.pop(1)
-    WITH_UMBER = True
 
 
 class CliVersionTest(unittest.TestCase):
@@ -27,10 +24,7 @@ class CliVersionTest(unittest.TestCase):
                         "-P", str(BUILD / "cmake_install.cmake")], check=True, capture_output=True)
         (BUILD / "install_local_manifest.txt").unlink(missing_ok=True)
         cls.bin = prefix / "bin"
-        expected_bins = [
-            "muzaiten", "muzaiten-desktop", "muzaiten-import", "muzaiten-runtime"]
-        if WITH_UMBER:
-            expected_bins.append("muzaiten-umber")
+        expected_bins = ["muzaiten", "muzaiten-import", "muzaiten-runtime", "muzaiten-umber"]
         assert sorted(path.name for path in cls.bin.iterdir()) == sorted(expected_bins)
 
     @classmethod
@@ -72,6 +66,14 @@ class CliVersionTest(unittest.TestCase):
     def entries(self):
         return sorted(p.relative_to(self.root).as_posix() for p in self.root.rglob("*"))
 
+    def test_installed_binaries_exclude_widget_dependencies(self):
+        for name in ("muzaiten", "muzaiten-runtime", "muzaiten-umber"):
+            info = subprocess.check_output(["readelf", "-d", self.bin / name], text=True, env=self.env)
+            libraries = re.findall(r"\(NEEDED\).*?\[(.*?)\]", info)
+            self.assertTrue(libraries, name)
+            forbidden = r"libQt" if name == "muzaiten-umber" else r"libQt[0-9]+(Gui|Widgets|Multimedia|Test)"
+            self.assertFalse([lib for lib in libraries if re.match(forbidden, lib)], name)
+
     def test_version_is_local_and_matches_application(self):
         before = self.entries()
         app = self.run_binary("muzaiten", "--version")
@@ -91,12 +93,11 @@ class CliVersionTest(unittest.TestCase):
                          (0, f"muzaiten-runtime {version}\n", ""))
         self.assertEqual(self.accepted(), 0)
         self.assertEqual(self.entries(), before)
-        if WITH_UMBER:
-            umber = self.run_binary("muzaiten-umber", "--version")
-            self.assertEqual((umber.returncode, umber.stdout, umber.stderr),
-                             (0, f"muzaiten-umber {version}\n", ""))
-            self.assertEqual(self.accepted(), 0)
-            self.assertEqual(self.entries(), before)
+        umber = self.run_binary("muzaiten-umber", "--version")
+        self.assertEqual((umber.returncode, umber.stdout, umber.stderr),
+                         (0, f"muzaiten-umber {version}\n", ""))
+        self.assertEqual(self.accepted(), 0)
+        self.assertEqual(self.entries(), before)
 
     def test_ordinary_commands_are_unchanged(self):
         result = self.run_binary("muzaiten", "--help")

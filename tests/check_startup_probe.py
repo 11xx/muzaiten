@@ -17,7 +17,8 @@ front = Path(sys.argv[1]).resolve() / "muzaiten"
 # profile would refuse, or answer, another check's launches.
 work = Path(tempfile.mkdtemp(prefix="startup-probe-"))
 atexit.register(shutil.rmtree, work, True)
-env = dict(os.environ, MUZAITEN_STATE_ROOT=str(work / "profile"), MUZAITEN_REFUSE_SECOND_INSTANCE="1")
+env = dict(os.environ, SDL_VIDEO_DRIVER="x11", SDL_RENDER_DRIVER="software", SDL_AUDIO_DRIVER="dummy",
+           MUZAITEN_DEMO_SILENT_AUDIO="1", MUZAITEN_AUDIO_SINK="fakesink", MUZAITEN_STATE_ROOT=str(work / "profile"), MUZAITEN_REFUSE_SECOND_INSTANCE="1")
 
 
 def command(*args, timeout=90):
@@ -26,7 +27,7 @@ def command(*args, timeout=90):
 
 
 for extra in ((), ("--input",)):
-    result = command("gui", "--ui", "qt", "--startup-probe", "--samples", "3", "--json", *extra)
+    result = command("gui", "--ui", "umber", "--startup-probe", "--samples", "3", "--json", *extra)
     assert result.returncode == 0, result
     report = json.loads(result.stdout)
     assert report["ok"] and len(report["samples"]) == 3 and report["median_ms"] >= 0, report
@@ -36,12 +37,12 @@ for extra in ((), ("--input",)):
         if extra:
             assert "first_input_handled" in phases, sample
 
-with subprocess.Popen([front, "gui", "--ui", "qt"], env=env, stdout=subprocess.DEVNULL,
+with subprocess.Popen([front.with_name("muzaiten-qt-fixture")], env=env, stdout=subprocess.DEVNULL,
                       stderr=subprocess.DEVNULL) as desktop:
     try:
         owner = command("--json", "instance", "--wait", "--timeout", "15000")
         assert owner.returncode == 0 and json.loads(owner.stdout)["pid"] == desktop.pid, owner
-        refused = command("gui", "--ui", "qt", "--startup-probe", "--json")
+        refused = command("gui", "--ui", "umber", "--startup-probe", "--json")
         assert refused.returncode != 0, refused
         again = command("--json", "instance")
         assert json.loads(again.stdout)["pid"] == desktop.pid, again
@@ -52,7 +53,7 @@ with subprocess.Popen([front, "gui", "--ui", "qt"], env=env, stdout=subprocess.D
             desktop.terminate()
             desktop.wait(5)
 
-with subprocess.Popen([front, "gui", "--ui", "qt", "--tray"], env=env, stdout=subprocess.DEVNULL,
+with subprocess.Popen([front.with_name("muzaiten-qt-fixture"), "--tray"], env=env, stdout=subprocess.DEVNULL,
                       stderr=subprocess.DEVNULL) as desktop:
     try:
         owner = command("--json", "instance", "--wait", "--timeout", "15000")

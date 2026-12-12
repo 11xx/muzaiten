@@ -75,8 +75,16 @@
   Reuse verified source groups after unrelated writes. Preserve the local
   Library index when playback updates only standalone extension evidence.
 
-- Open Umber by default for desktop launches. Explicit frontend choices in
-  the command line, environment and profile take precedence.
+- Ship Umber as the sole desktop. Use `muzaiten gui` or `muzaiten gui --ui umber`.
+  A saved `ui=qt` preference produces a warning and leaves the file intact.
+  An explicit Qt request on the command line or in the environment exits
+  with a diagnostic.
+- Inspect storage without opening a window. Measure startup through the
+  Umber desktop and playback through the runtime. Use the desktop CLI to
+  identify the window, switch visible tabs, raise it or quit.
+- Choose a parent directory to propose an editable restore destination.
+  Legacy adoption settings distinguish offline conversion from identity
+  reconciliation on an active bridge.
 - Reuse the Library index across launches after browsing a default local
   catalogue. When a saved index is missing or stale, Library checks the
   current files and prepares a replacement in the background.

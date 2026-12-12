@@ -5860,7 +5860,7 @@ void LocalFileExplorerTest::portableControls()
     QVERIFY(QFileInfo(guard).isFile());
     environment.insert(u"LD_PRELOAD"_s, guard);
     const auto build = testDirectory.absoluteFilePath(u".."_s);
-    const auto app = qEnvironmentVariable("MUZAITEN_PORTABLE_APP", QDir(build).filePath(u"muzaiten-desktop"_s));
+    const auto app = qEnvironmentVariable("MUZAITEN_PORTABLE_APP", QDir(build).filePath(u"muzaiten-qt-fixture"_s));
     const auto ctl = qEnvironmentVariable("MUZAITEN_PORTABLE_CTL", QDir(build).filePath(u"muzaiten"_s));
     struct Result { int code; QByteArray output, error; };
     const auto run = [&](QStringList args) {

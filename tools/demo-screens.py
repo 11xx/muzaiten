@@ -104,7 +104,7 @@ def main():
         env.pop("MUZAITEN_DEV_STATE", None)
         for area in ("DATA", "STATE", "CACHE", "CONFIG"):
             env.pop(f"MUZAITEN_{area}_DIR", None)
-        subprocess.run([str(Path(args.app).resolve()), "gui", "--demo-screens", str(images), *capture_args],
+        subprocess.run([str(Path(args.app).resolve()), "--demo-screens", str(images), *capture_args],
                        env=env, check=True)
         paths = sorted(images.rglob("*.png"))
         if not paths:

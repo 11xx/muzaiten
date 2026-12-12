@@ -192,7 +192,7 @@ execute permission.
 
 The first-party public key slot is `FIRST_PARTY_KEY` (base64 binary
 certificate) and `FIRST_PARTY_FINGERPRINT` in
-`src/extensions/release_worker.py`, embedded in the desktop build. Both must
+`src/extensions/release_worker.py`, embedded in the runtime. Both must
 be set for first-party installs. To rotate a publisher key, the current key
 signs the exact binary export of its successor. Pass that detached signature
 to the packager with `--rotation-signature FILE` along with the new certificate
