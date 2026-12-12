@@ -427,8 +427,8 @@ static bool open_popout_window(mzt_studio_bridge *b, mzt_renderer *rnd) {
                 cfg.vk_backend = vkb;
                 cfg.vk_core = vkc;
             }
-            cfg.cpu = mzt_renderer_cpu(rnd);
         }
+        cfg.cpu = mzt_renderer_studio_cpu(rnd);
     }
     ush_status st = ush_studio_window_open(&cfg, &b->popout);
     if (st != USH_OK || b->popout == NULL) {

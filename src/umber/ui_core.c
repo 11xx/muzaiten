@@ -2777,6 +2777,7 @@ void mzt_ui_destroy(mzt_ui *ui) {
 void mzt_ui_attach_renderer(mzt_ui *ui, mzt_renderer *renderer) {
     if (ui == NULL) return;
     ui->renderer_mut = renderer;
+    mzt_renderer_set_text_dark(renderer, mzt_ui_effective_is_dark(ui));
     if (renderer != NULL) {
         mzt_icon_bank_set_sync_decode(&ui->icon_bank, mzt_renderer_is_offscreen(renderer));
         mzt_icon_bank_sync(&ui->icon_bank, renderer, ui->theme);
@@ -6017,7 +6018,9 @@ static void theme_slot_write(mzt_theme *th, mzt_theme_color_slot slot, uint32_t 
 
 void mzt_refresh_active_theme(mzt_ui *ui) {
     if (ui == NULL) return;
-    const mzt_theme *base = mzt_ui_effective_is_dark(ui) ? &ui->skin.dark : &ui->skin.light;
+    bool dark = mzt_ui_effective_is_dark(ui);
+    mzt_renderer_set_text_dark(ui->renderer_mut, dark);
+    const mzt_theme *base = dark ? &ui->skin.dark : &ui->skin.light;
     ui->active_theme = *base;
     if (!ui->theme_compare_base) {
         for (int i = 0; i < (int)MZT_TCOL_COUNT; ++i) {

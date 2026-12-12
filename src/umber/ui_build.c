@@ -4250,14 +4250,14 @@ static const char *compact_path(mzt_ui *ui, const char *path, uint32_t style, fl
 
 bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                         const mzt_ipc_state *ipc,
-                        const mzt_renderer *renderer,
+                        mzt_renderer *renderer,
                         umber_frame *out_frame) {
     return mzt_ui_build_frame_viewport(ui, (float)width, (float)height, ipc, renderer, out_frame);
 }
 
 bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                  const mzt_ipc_state *ipc,
-                                 const mzt_renderer *renderer,
+                                 mzt_renderer *renderer,
                                  umber_frame *out_frame) {
     if (ui == NULL || ipc == NULL || out_frame == NULL) return false;
     mzt_queue_frame_sync(ui, ipc);
@@ -4313,6 +4313,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         }
     }
     mzt_refresh_active_theme(ui);
+    if (renderer != ui->renderer_mut) mzt_renderer_set_text_dark(renderer, mzt_ui_effective_is_dark(ui));
 
     if (ui->renderer_mut != NULL) {
         umber *mc = mzt_renderer_measure_core(ui->renderer_mut);

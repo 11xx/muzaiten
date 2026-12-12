@@ -21,6 +21,7 @@
 #include <umber/gate.h>
 #include <umber_vulkan.h>
 
+#include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
@@ -56,25 +57,37 @@ void mzt_format_wall_ts(char out[24]) {
              tmv.tm_hour, tmv.tm_min, tmv.tm_sec, ts.tv_nsec / 1000000L);
 }
 
-static umber_text_optics resolve_text_optics(void) {
-    umber_text_optics opt = umber_text_optics_default();
-    const char *g_env = getenv("MUZAITEN_TEXT_GAMMA");
-    if (g_env != NULL && g_env[0] != '\0') {
-        char *end = NULL;
-        float v = strtof(g_env, &end);
-        if (end != g_env && isfinite(v)) {
-            opt.gamma = v;
-        }
-    }
-    const char *c_env = getenv("MUZAITEN_TEXT_CONTRAST");
-    if (c_env != NULL && c_env[0] != '\0') {
-        char *end = NULL;
-        float v = strtof(c_env, &end);
-        if (end != c_env && isfinite(v)) {
-            opt.contrast = v;
-        }
-    }
+static float optics_override(const char *name, float lo, float hi, float fallback) {
+    const char *env = getenv(name);
+    if (env == NULL) return fallback;
+    char *end = NULL;
+    errno = 0;
+    float value = strtof(env, &end);
+    if (end == env || errno == ERANGE || !isfinite(value) || value < lo || value > hi) return fallback;
+    while (isspace((unsigned char)*end)) ++end;
+    return *end == '\0' ? value : fallback;
+}
+
+static umber_text_optics resolve_text_optics(bool dark) {
+    umber_text_optics opt = dark ? (umber_text_optics){.gamma = 1.0f, .contrast = 0.0f}
+                                 : umber_text_optics_default();
+    opt.gamma = optics_override("MUZAITEN_TEXT_GAMMA", 1.0f, 3.0f, opt.gamma);
+    opt.contrast = optics_override("MUZAITEN_TEXT_CONTRAST", 0.0f, 1.0f, opt.contrast);
     return opt;
+}
+
+static void init_core_text(umber *core, umber_text_optics optics) {
+    umber_set_text_optics(core, optics);
+#if defined(UMBER_HAS_TEXT_QUARTER) && UMBER_HAS_TEXT_QUARTER
+    umber_set_text_quarter(core, true);
+#endif
+}
+
+static void init_cpu_text(umber_cpu *cpu, umber_text_optics optics) {
+    umber_cpu_set_text_optics(cpu, optics);
+#if defined(UMBER_CPU_HAS_TEXT_QUARTER) && UMBER_CPU_HAS_TEXT_QUARTER
+    umber_cpu_set_text_quarter(cpu, true);
+#endif
 }
 
 static ush_present_mode resolve_present_mode(void) {
@@ -546,6 +559,7 @@ struct mzt_renderer {
     ush_host *host;
     ush_present_mode present_mode;
     umber_text_optics text_optics;
+    bool text_dark;
     bool image_backpressured;
     bool studio_retry;
 
@@ -612,6 +626,7 @@ struct mzt_renderer {
 #if MUZAITEN_UMBER_DEV_TOOLS
     const mzt_ui *hook_ui;
     mzt_studio_bridge *hook_studio;
+    umber_cpu *studio_cpu;
     umber_record last_record;
     mzt_host_studio_overlay *host_overlay;
     bool studio_recording_pending;
@@ -874,7 +889,7 @@ ush_host_config mzt_renderer_default_host_config(int width, int height, mzt_back
         hcfg.enable_governor = true;
     }
     hcfg.frame_budget_ns = UINT64_C(1000000);
-    hcfg.text_optics = resolve_text_optics();
+    hcfg.text_optics = resolve_text_optics(false);
     return hcfg;
 }
 
@@ -903,6 +918,22 @@ double mzt_renderer_refresh_hz(const mzt_renderer *r) {
     }
     if (hz > 360.0) hz = 360.0;
     return hz;
+}
+
+void mzt_renderer_set_text_dark(mzt_renderer *r, bool dark) {
+    if (!r || r->text_dark == dark) return;
+    r->text_dark = dark;
+    r->text_optics = resolve_text_optics(dark);
+    if (r->host) {
+        ush_host_set_text_optics(r->host, r->text_optics);
+    } else {
+        umber_set_text_optics(r->measure_core, r->text_optics);
+        if (r->vk_core) umber_set_text_optics(r->vk_core, r->text_optics);
+        if (r->cpu) umber_cpu_set_text_optics(r->cpu, r->text_optics);
+    }
+#if MUZAITEN_UMBER_DEV_TOOLS
+    if (r->studio_cpu) umber_cpu_set_text_optics(r->studio_cpu, r->text_optics);
+#endif
 }
 
 umber_text_optics mzt_renderer_text_optics(const mzt_renderer *r) {
@@ -948,6 +979,20 @@ struct umber_cpu *mzt_renderer_cpu(mzt_renderer *r) {
     if (r->host != NULL) return ush_host_cpu(r->host);
     return r->cpu;
 }
+
+#if MUZAITEN_UMBER_DEV_TOOLS
+umber_cpu *mzt_renderer_studio_cpu(mzt_renderer *r) {
+    if (!r) return NULL;
+    if (r->host == NULL && r->cpu) return r->cpu;
+    /* A pop-out may fall back to CPU even on Vulkan. Give it an owner-thread
+     * core so theme changes reach it without sharing the host worker's CPU. */
+    if (!r->studio_cpu) {
+        r->studio_cpu = umber_cpu_open(r->faces, r->face_count, NULL, 0);
+        if (r->studio_cpu) init_cpu_text(r->studio_cpu, r->text_optics);
+    }
+    return r->studio_cpu;
+}
+#endif
 
 bool mzt_renderer_captured_rgba(const mzt_renderer *r, const uint8_t **out_rgba, int *out_w, int *out_h) {
     if (r == NULL || r->rgba_buf == NULL || r->captured_width <= 0 || r->captured_height <= 0) {
@@ -1267,7 +1312,7 @@ static bool init_vulkan_sync(mzt_renderer *r, bool try_window_wsi, char *why, si
         }
         return false;
     }
-    umber_set_text_optics(r->vk_core, r->text_optics);
+    init_core_text(r->vk_core, r->text_optics);
 
     if (use_wsi && r->window != NULL) {
         VkSurfaceKHR surf = sdl_make_surface(r->window, umber_vulkan_instance(r->vk_backend));
@@ -1354,7 +1399,7 @@ mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
     r->viewport_h = (float)r->logical_h;
     r->geometry_gen = UINT64_C(1);
     r->present_mode = resolve_present_mode();
-    r->text_optics = resolve_text_optics();
+    r->text_optics = resolve_text_optics(false);
     r->governor_enabled = resolve_governor_enabled();
     r->last_logged_glass_mode = (int)UMBER_GLASS_FULL;
     umber_gate_governor_config gcfg = umber_gate_governor_default_config();
@@ -1390,6 +1435,15 @@ mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
             r->measure_core = ush_host_measure_core(r->host);
             r->vk_core = ush_host_vk_core(r->host);
             r->cpu = ush_host_cpu(r->host);
+            /* Configure borrowed cores once, before submitting any work to the host. */
+            if (ush_host_wait_idle(r->host) != USH_OK) {
+                if (why && why_size) snprintf(why, why_size, "render host unavailable during text setup");
+                mzt_renderer_destroy(r);
+                return NULL;
+            }
+            init_core_text(r->measure_core, r->text_optics);
+            if (r->vk_core) init_core_text(r->vk_core, r->text_optics);
+            if (r->cpu) init_cpu_text(r->cpu, r->text_optics);
             refresh_window_metrics(r);
 
             ush_host_stats st;
@@ -1445,6 +1499,8 @@ mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
         return NULL;
     }
 
+    init_core_text(r->measure_core, r->text_optics);
+
     const char *drv = SDL_GetCurrentVideoDriver();
     bool can_wsi = (!offscreen_only && drv != NULL &&
                     strcmp(drv, "offscreen") != 0 && strcmp(drv, "dummy") != 0);
@@ -1465,7 +1521,7 @@ mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
                 mzt_renderer_destroy(r);
                 return NULL;
             }
-            umber_cpu_set_text_optics(r->cpu, r->text_optics);
+            init_cpu_text(r->cpu, r->text_optics);
             r->window = SDL_CreateWindow("Muzaiten", r->logical_w, r->logical_h,
                                          SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
             if (r->window == NULL) {
@@ -1489,7 +1545,7 @@ mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
             mzt_renderer_destroy(r);
             return NULL;
         }
-        umber_cpu_set_text_optics(r->cpu, r->text_optics);
+        init_cpu_text(r->cpu, r->text_optics);
         if (!offscreen_only) {
             r->window = SDL_CreateWindow("Muzaiten", r->logical_w, r->logical_h,
                                          SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
@@ -1565,7 +1621,7 @@ bool mzt_renderer_poll_handoff(mzt_renderer *r) {
         r->vk_async.target = NULL;
         r->vk_target_is_window = false;
         r->vk_active = true;
-        umber_set_text_optics(r->vk_core, r->text_optics);
+        init_core_text(r->vk_core, r->text_optics);
         r->timings.vk_ready_ms = r->vk_async.ready_ms;
         r->timings.vk_handoff_ms = mzt_now_ms();
         snprintf(r->device_desc, sizeof(r->device_desc), "%s", r->vk_async.desc);
@@ -1657,6 +1713,9 @@ void mzt_renderer_destroy(mzt_renderer *r) {
     if (r->vk_async.core != NULL) umber_close(r->vk_async.core);
     if (r->vk_async.backend != NULL) umber_backend_close(r->vk_async.backend);
     pthread_mutex_destroy(&r->vk_async.mu);
+#if MUZAITEN_UMBER_DEV_TOOLS
+    umber_cpu_close(r->studio_cpu);
+#endif
 
     if (r->host != NULL) {
         ush_host_set_typed_wake_callback(r->host, NULL, NULL);

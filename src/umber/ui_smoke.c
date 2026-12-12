@@ -5360,6 +5360,33 @@ done:
     return ok;
 }
 
+static bool smoke_text_optics(mzt_renderer *rnd, bool dark) {
+    ush_host *host = mzt_renderer_host(rnd);
+    if (host && ush_host_wait_idle(host) != USH_OK) return false;
+    umber *vk = mzt_renderer_vk_core(rnd);
+    umber_text_optics drawn = vk ? umber_text_optics_get(vk) : umber_cpu_text_optics_get(mzt_renderer_cpu(rnd));
+    umber_text_optics measured = umber_text_optics_get(mzt_renderer_measure_core(rnd));
+#if MUZAITEN_UMBER_DEV_TOOLS
+    if (host) {
+        umber_cpu *popout = mzt_renderer_studio_cpu(rnd);
+        umber_text_optics pop = umber_cpu_text_optics_get(popout);
+        if (!popout || popout == mzt_renderer_cpu(rnd) ||
+            pop.gamma != drawn.gamma || pop.contrast != drawn.contrast) {
+            fprintf(stderr, "smoke: Studio CPU fallback did not follow the host palette\n");
+            return false;
+        }
+    }
+#endif
+    if (drawn.gamma != measured.gamma || drawn.contrast != measured.contrast ||
+        (!getenv("MUZAITEN_TEXT_GAMMA") && drawn.gamma != (dark ? 1.0f : 1.6f)) ||
+        (!getenv("MUZAITEN_TEXT_CONTRAST") && drawn.contrast != (dark ? 0.0f : 0.35f))) {
+        fprintf(stderr, "smoke: %s text optics draw=(%.3f,%.3f) measure=(%.3f,%.3f)\n",
+                dark ? "dark" : "light", drawn.gamma, drawn.contrast, measured.gamma, measured.contrast);
+        return false;
+    }
+    return true;
+}
+
 bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                              int width, int height, const char *layout_roundtrip_path) {
     if (ui == NULL || ipc == NULL || rnd == NULL) return false;
@@ -5429,6 +5456,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     mzt_ui_set_theme(ui, MZT_THEME_DARK);
     ui->layout.show_status_bar = true;
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf) ||
+        !smoke_text_optics(rnd, true) ||
         !validate_frame_geometry(ui, &ui->last_gframe, vw, vh, "dark-idle-status")) {
         return false;
     }
@@ -8761,16 +8789,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 break;
             }
         }
-        /* Default calibrated text optics (when not overridden by env) must match Umber's (1.6, 0.35). */
-        umber_text_optics opt = mzt_renderer_text_optics(rnd);
-        if (getenv("MUZAITEN_TEXT_GAMMA") == NULL && fabsf(opt.gamma - 1.6f) > 0.02f) {
-            fprintf(stderr, "smoke-layout: unexpected default text gamma %.3f\n", (double)opt.gamma);
-            sharp_ok = false;
-        }
-        if (getenv("MUZAITEN_TEXT_CONTRAST") == NULL && fabsf(opt.contrast - 0.35f) > 0.02f) {
-            fprintf(stderr, "smoke-layout: unexpected default text contrast %.3f\n", (double)opt.contrast);
-            sharp_ok = false;
-        }
+        if (!smoke_text_optics(rnd, mzt_ui_effective_is_dark(ui))) sharp_ok = false;
         /* Verify ush_snap_font_px produces whole device pixels and HiDPI scaling works cleanly at 1.5x & 2.0x. */
         const float test_scales[3] = {1.0f, 1.5f, 2.0f};
         for (int si = 0; si < 3 && sharp_ok; ++si) {
@@ -10675,7 +10694,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 mzt_ui_set_portal_appearance(ui, &app);
                 bool sys_light_ok = (ui->layout.theme == MZT_THEME_SYSTEM) &&
                                     !mzt_ui_effective_is_dark(ui) &&
-                                    ui->theme != NULL && !ui->theme->is_dark;
+                                    ui->theme != NULL && !ui->theme->is_dark && smoke_text_optics(rnd, false);
                 uint32_t light_bg = ui->theme != NULL ? ui->theme->window_base : 0U;
 
                 app.color_scheme = USH_COLOR_SCHEME_DARK;
@@ -10683,7 +10702,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 bool sys_dark_ok = (ui->layout.theme == MZT_THEME_SYSTEM) &&
                                    mzt_ui_effective_is_dark(ui) &&
                                    ui->theme != NULL && ui->theme->is_dark &&
-                                   ui->theme->window_base != light_bg;
+                                   ui->theme->window_base != light_bg && smoke_text_optics(rnd, true);
 
                 app.color_scheme = USH_COLOR_SCHEME_UNKNOWN;
                 app.has_reduced_motion = app.reduced_motion = true;
@@ -10697,7 +10716,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 bool sys_back_ok = (ui->layout.theme == MZT_THEME_SYSTEM) &&
                                    !mzt_ui_effective_is_dark(ui) &&
                                    ui->theme != NULL && !ui->theme->is_dark &&
-                                   ui->theme->window_base == light_bg &&
+                                   ui->theme->window_base == light_bg && smoke_text_optics(rnd, false) &&
                                    !ui->system_reduced_motion && !ui->system_reduced_transparency;
 
                 char skin_names[8][64];
@@ -11364,7 +11383,10 @@ bool mzt_ui_run_smoke_pins(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
 
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
     mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+    mzt_ui_set_theme(ui, MZT_THEME_DARK);
+    if (!smoke_text_optics(rnd, true)) return false;
     mzt_ui_set_theme(ui, MZT_THEME_LIGHT);
+    if (!smoke_text_optics(rnd, false)) return false;
     mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
     ui->selected_facet[0] = '\0';
     ui->selected_album[0] = '\0';

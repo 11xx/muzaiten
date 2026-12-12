@@ -125,7 +125,7 @@ muzaiten-umber --demo-fixture
 | `--size <WxH>`, `--width <px>`, `--height <px>` | Window or offscreen render dimensions (default: `1280x800`) |
 | `--font <path>` | Override the primary sans TrueType font |
 | `--preset classic\|queue-focus\|compact` | Select a built-in workspace layout preset (default: `classic`) |
-| `--theme light\|dark` | Select a built-in color theme (default: `light`) |
+| `--theme system\|light\|dark` | Follow the system palette or choose a theme (default: `light`) |
 | `--layout <path>` | Load a workspace layout file (`.layout` or `.json`) |
 | `--view <name>` | Initial view: `library`, `queue`, `playlists`, `search`, `files`, `history`, `extensions`, or `diagnostics` |
 | `--submode <name>` | Initial submode: `explorer`, `panels`, `freeroam`, `library`, `scrobblers`, or `history` |
@@ -243,6 +243,13 @@ spaces, punctuation and literal text.
 ## Visual `.skin` themes
 
 Look and feel live in `.skin` files under `$XDG_CONFIG_HOME/muzaiten/skins/`, completely separate from `.layout` workspace structure. Built-in themes provide Adwaita-matched `light` and `dark` palettes, toggleable at any time with `Ctrl+Shift+T` or `Settings > Light / Dark theme`.
+
+Text rendering follows the active palette, including changes while using `--theme system`.
+Light uses gamma 1.6 and contrast 0.35. Dark uses gamma 1 and contrast 0 to preserve
+the original glyph coverage. Set `MUZAITEN_TEXT_GAMMA` (1 to 3) or
+`MUZAITEN_TEXT_CONTRAST` (0 to 1) to override either value across themes.
+Invalid values fall back to the palette default for that setting. Compatible
+Umber builds place glyphs at quarter-pixel intervals horizontally.
 
 `.skin` files use a flat Mahaf-style `[section]` format (`[light]`, `[dark]`, `[geometry]`, `[type]`, `[radius]`, `[border]`, `[shadow]`, `[motion]`) with `#` comments and whitespace-separated `key prop val` entries (no `=` and no scripting):
 

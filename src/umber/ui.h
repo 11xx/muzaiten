@@ -126,13 +126,13 @@ void mzt_ui_set_scale(mzt_ui *ui, float scale_x, float scale_y);
  * Returned pointers inside out_frame remain valid until the next mzt_ui_build_frame or destroy. */
 bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                         const mzt_ipc_state *ipc_state,
-                        const mzt_renderer *renderer,
+                        mzt_renderer *renderer,
                         umber_frame *out_frame);
 
 /* Viewport-precision variant accepting unified isotropic float viewport_w/h (pixel / text_scale). */
 bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                  const mzt_ipc_state *ipc_state,
-                                 const mzt_renderer *renderer,
+                                 mzt_renderer *renderer,
                                  umber_frame *out_frame);
 
 /* Offsets all emitted commands and clips in FRAME by (dx, dy) for framed Studio canvases. */
