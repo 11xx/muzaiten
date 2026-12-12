@@ -1095,11 +1095,12 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
         }
         for (int i = first; i < total_rows && ry < vp.y + vp.height; ++i) {
             gishur_box rb = {vp.x, ry, vp.width, (float)rh, gishur_attach_idx_invalid(), 0U};
-            if (live_history) {
+            {
                 gishur_box hit = rb;
                 hit.y = fmaxf(rb.y, vp.y);
                 hit.height = fminf(rb.y + rb.height, vp.y + vp.height) - hit.y;
-                mzt_hist_hits_push(ui, MZT_HHIT_ROW, &hit, i, 0);
+                if (mzt_hist_hits_push(ui, MZT_HHIT_ROW, &hit, i, 0) && !live_history)
+                    ui->hist_hits[ui->hist_hit_count - 1].kind = MZT_HHIT_NONE;
             }
             bool is_sel = live_history && ush_selection_contains(pane->selection, (size_t)i);
             bool hov = allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &vp) &&
@@ -1207,7 +1208,8 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
             float bw = mzt_measure_text_w(ui, hbtns[i].lbl, STYLE_SMALL) + 20.0f;
             gishur_box bb = {lx, content_bottom + 7.0f, bw, 26.0f, gishur_attach_idx_invalid(), 0U};
             bool enabled = hbtns[i].kind != MZT_HHIT_BTN_SCROBBLE_SEL || can_scrobble;
-            if (enabled) mzt_hist_hits_push(ui, hbtns[i].kind, &bb, i, 0);
+            if (mzt_hist_hits_push(ui, hbtns[i].kind, &bb, i, 0) && !enabled)
+                ui->hist_hits[ui->hist_hit_count - 1].kind = MZT_HHIT_NONE;
             mzt_emit_kv_button_ex(ui, (uint32_t)(ID_HIST_BTN_BASE + i), &bb, hbtns[i].lbl,
                                hbtns[i].primary, false, enabled, allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bb), outer_clip);
             lx += bw + 8.0f;
@@ -1218,7 +1220,8 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
             gishur_box bb = {rx, content_bottom + 7.0f, bw, 26.0f, gishur_attach_idx_invalid(), 0U};
             bool enabled = hbtns[i].kind == MZT_HHIT_BTN_REFRESH ||
                 (scrobblers_ready && ipc->scrobbler_count && !ipc->backlog_pending && !ipc->scrobbler_removal_pending);
-            if (enabled) mzt_hist_hits_push(ui, hbtns[i].kind, &bb, i, 0);
+            if (mzt_hist_hits_push(ui, hbtns[i].kind, &bb, i, 0) && !enabled)
+                ui->hist_hits[ui->hist_hit_count - 1].kind = MZT_HHIT_NONE;
             mzt_emit_kv_button_ex(ui, (uint32_t)(ID_HIST_BTN_BASE + i), &bb, hbtns[i].lbl,
                                   false, false, enabled, allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bb), outer_clip);
             rx -= 8.0f;
@@ -2126,9 +2129,17 @@ static const struct {
     {"2024 Replay",           "Playlist"},
 };
 
+const char *mzt_demo_extension_title(const mzt_ui *ui, int index) {
+    if (index >= 0 && index < 6) return EXT_CAROUSEL_LISTEN[index].title;
+    if (index >= 100 && index < 106 && index - 100 < ui->catalog.track_count)
+        return ui->catalog.tracks[index - 100].title;
+    if (index >= 200 && index < 205) return EXT_CAROUSEL_RECAPS[index - 200].title;
+    return "";
+}
+
 /* ==================== Floating Popovers & Interactive Menus ==================== */
 
-static bool menu_entry_checked(const mzt_ui *ui, mzt_menu_action action_id) {
+bool mzt_menu_entry_checked(const mzt_ui *ui, mzt_menu_action action_id) {
     switch (action_id) {
     case MZT_ACT_LIB_GUESSED_META:
         return ui->menu_show_guessed_meta;
@@ -2254,8 +2265,9 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
         mzt_emit_kv_button(ui, ID_NAV_BAR, &cbtn, "Close", true, false,
                            mzt_point_in_box(ui->mouse_x, ui->mouse_y, &cbtn), 0U);
     } else if (ui->active_modal == MZT_MODAL_SKIN_PICKER) {
-        char skins[32][64];
+        char (*skins)[64] = ui->visible_skins;
         size_t sn = mzt_ui_list_skins(ui, skins, 32U);
+        ui->visible_skin_count = (int)sn;
         int rows_vis = (int)(sn < 10U ? sn : 10U);
         if (rows_vis < 1) rows_vis = 1;
         float mw = 360.0f;
@@ -3126,7 +3138,7 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
                 uint32_t fg_hint = hov ? MZT_RGBA(255, 255, 255, 200) : th->text_muted;
 
                 if (e->is_check) {
-                    bool chk = menu_entry_checked(ui, e->action_id);
+                    bool chk = mzt_menu_entry_checked(ui, e->action_id);
                     float csz = 13.0f;
                     float cx = ib.x + 6.0f;
                     float cby = floorf(ib.y + (ib.height - csz) * 0.5f);
@@ -8084,6 +8096,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 mzt_visible_row_meta *rm = &ui->vis_rows[ui->vis_row_count++];
                 rm->global_index = (ui->view == MZT_VIEW_QUEUE && live_tr != NULL && live_tr->index >= 0)
                     ? live_tr->index : (int)gidx;
+                rm->playlist_item_id = pl_row ? pl_row->item_id : 0;
                 rm->catalog_index = cat_idx;
                 rm->is_dir = (fe != NULL && fe->is_dir);
                 cat_copy(rm->occurrence_id, sizeof(rm->occurrence_id), t_occ);

@@ -1,0 +1,226 @@
+#include "ui_access.h"
+#include "ui_internal.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static mzt_access *access_state;
+static const ush_access_tree *tree;
+static mzt_renderer *renderer;
+static mzt_ui *ui;
+static mzt_ipc_state *state;
+
+static const ush_access_node *find(const char *id) {
+    for (size_t i = 0; i < tree->count; ++i)
+        if (!strcmp(tree->nodes[i].id, id)) return &tree->nodes[i];
+    return NULL;
+}
+
+static const ush_access_node *get(const char *id) {
+    const ush_access_node *n = find(id);
+    if (!n) fprintf(stderr, "Missing %s on %s\n", id, tree->screen);
+    assert(n);
+    return n;
+}
+
+static const ush_access_node *row(int index) {
+    for (size_t i = 0; i < tree->count; ++i)
+        if (mzt_access_table_row(ui, tree->nodes[i].id) == index) return &tree->nodes[i];
+    return NULL;
+}
+
+static void build(int height) {
+    umber_frame frame;
+    assert(mzt_ui_build_frame(ui, 1280, height, state, renderer, &frame));
+    tree = mzt_access_build(access_state, ui, state, 1280, height, true);
+    assert(tree && tree->count && tree->revision && tree->at_rest);
+    assert(!strcmp(tree->nodes[0].role, "window") && !*tree->nodes[0].parent_id);
+    int focus = 0;
+    for (size_t i = 0; i < tree->count; ++i) {
+        const ush_access_node *n = &tree->nodes[i];
+        assert(n->width > 0 && n->height > 0 && n->x >= 0 && n->y >= 0);
+        assert(n->x + n->width <= tree->width && n->y + n->height <= tree->height);
+        assert(find(n->id) == n);
+        if (!*n->name) fprintf(stderr, "Empty label %s\n", n->id);
+        assert(*n->name);
+        if (i) assert(get(n->parent_id) < n);
+        if (n->flags & USH_ACCESS_FOCUSED) ++focus;
+        if (n->flags & USH_ACCESS_PROTECTED) assert(!*n->value && !n->actions);
+        if (!(n->flags & USH_ACCESS_ENABLED)) assert(!n->actions);
+        const char *fields[] = {n->id, n->parent_id, n->name, n->role, n->description, n->value};
+        for (size_t j = 0; j < sizeof(fields) / sizeof(*fields); ++j) {
+            assert(!strstr(fields[j], "demo-service-token-masked"));
+            assert(!strstr(fields[j], "private-canary"));
+        }
+    }
+    assert(focus <= 1);
+    mzt_ui_post_draw_scrub(ui);
+}
+
+static void queue(void) {
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    strcpy(state->queue_items[1].title, state->queue_items[0].title);
+    strcpy(state->queue_items[1].path, state->queue_items[0].path);
+    build(480);
+    assert(get("frame/tab[queue]")->flags & USH_ACCESS_SELECTED);
+    assert(get("queue/list")->actions & USH_ACCESS_SCROLL);
+    assert(get("frame/play-pause")->actions & USH_ACCESS_ACTIVATE);
+    assert(!strcmp(row(0)->name, row(1)->name) && strcmp(row(0)->id, row(1)->id));
+    char first[128], retained[128];
+    strcpy(first, row(0)->id);
+    strcpy(retained, row(7)->id);
+    uint64_t rev = tree->revision;
+    build(480);
+    assert(tree->revision == rev);
+    char old_occurrence[128];
+    strcpy(old_occurrence, state->queue_items[1].occurrence_id);
+    strcpy(state->queue_items[1].occurrence_id, state->queue_items[0].occurrence_id);
+    build(480);
+    assert(row(0) && row(1) && strstr(row(1)->id, "#2"));
+    strcpy(state->queue_items[1].occurrence_id, old_occurrence);
+    mzt_ui_bench_set_scroll(ui, 100, 0, 0, 0, 0, 0);
+    build(480);
+    assert(tree->revision != rev && !find(first) && mzt_access_table_row(ui, retained) == 7);
+    mzt_sel_set_single(ui, 7);
+    build(480);
+    assert(get(retained)->flags & USH_ACCESS_SELECTED);
+    ui->player_focus = ID_BTN_PLAY;
+    build(480);
+    assert(get("frame/play-pause")->flags & USH_ACCESS_FOCUSED);
+    assert(!(get(retained)->flags & USH_ACCESS_FOCUSED));
+    state->duration_sec = 0;
+    build(480);
+    assert(!(get("frame/seek")->flags & USH_ACCESS_ENABLED));
+    state->duration_sec = 337;
+}
+
+static void editors(mzt_ipc *ipc) {
+    mzt_ui_set_view(ui, MZT_VIEW_SEARCH);
+    mzt_ui_set_search_query(ui, "Blue");
+    p6_text_input_set_focused(&ui->search_input, true, 0);
+    build(800);
+    const ush_access_node *query = get("search/query");
+    assert((query->flags & USH_ACCESS_FOCUSED) && (query->actions & USH_ACCESS_TEXT));
+    mzt_ui_set_search_query(ui, "Giant");
+    assert(!strcmp(query->value, "Blue"));
+    build(800);
+    assert(!strcmp(get("search/query")->value, "Giant"));
+    mzt_ui_set_open_menu(ui, 8);
+    build(800);
+    assert(tree->nodes[1].flags & USH_ACCESS_MODAL);
+    assert(!find("search/query") && !find("frame/play-pause"));
+    assert(tree->count > 3 && !strcmp(tree->nodes[2].role, "menuitem"));
+    mzt_ui_set_open_menu(ui, -1);
+    mzt_ui_apply_sheet_demo_state(ui, MZT_SHEET_SETTINGS, ipc);
+    build(800);
+    assert(get("settings/volume")->actions & USH_ACCESS_TEXT);
+    assert(get("settings/follow")->flags & USH_ACCESS_CHECKED);
+    p6_select_set_expanded(&ui->repeat_select, true);
+    build(800);
+    assert(get("settings/options")->flags & USH_ACCESS_MODAL);
+    assert(!find("settings/volume"));
+    mzt_ui_apply_sheet_demo_state(ui, MZT_SHEET_AUTH, ipc);
+    p6_password_set_reveal(&ui->auth_password, true);
+    strcpy(state->ext_signin.message, "private-canary");
+    build(800);
+    assert(get("extensions-manager/password")->flags & USH_ACCESS_PROTECTED);
+    mzt_ui_set_sheet(ui, MZT_SHEET_NONE, NULL);
+    mzt_dialogs_open(ui, MZT_DLG_SCROBBLE_CREDS, ipc, NULL);
+    assert(p6_text_input_set_text(&ui->dlg.inputs[2], "private-canary"));
+    build(800);
+    assert(!find("frame/navigation"));
+    bool protected = false;
+    for (size_t i = 0; i < tree->count; ++i)
+        if (!strcmp(tree->nodes[i].role, "entry") && (tree->nodes[i].flags & USH_ACCESS_PROTECTED)) protected = true;
+    assert(protected);
+    mzt_dialogs_close(ui, NULL);
+}
+
+static void overlays(mzt_ipc *ipc) {
+    mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+    for (int i = 0; i < 10; ++i) {
+        mzt_ui_set_open_menu(ui, i);
+        build(480);
+        assert(tree->count > 2 && (tree->nodes[1].flags & USH_ACCESS_MODAL));
+        assert(!find("frame/player"));
+    }
+    mzt_ctx_menu_begin(ui, 100, 100);
+    mzt_ctx_menu_add_item(ui, "Unavailable", NULL, 1, 0, NULL);
+    ui->ctx_menu.items[0].disabled = true;
+    mzt_ctx_menu_add_check(ui, "Checked", true, 2, 0, NULL);
+    build(800);
+    assert(!(get("menu/context[1,0]")->flags & USH_ACCESS_ENABLED));
+    assert(get("menu/context[2,0]")->flags & USH_ACCESS_CHECKED);
+    mzt_ctx_menu_close(ui);
+    for (int i = MZT_DLG_SOURCE_DIRS; i < MZT_DLG_COUNT; ++i) {
+        mzt_dialogs_open(ui, (mzt_dialog_id)i, ipc, NULL);
+        build(800);
+        assert(tree->count > 2 && (tree->nodes[1].flags & USH_ACCESS_MODAL));
+        assert(!find("frame/player"));
+        if (i == MZT_DLG_PANEL_ORDER) {
+            bool disabled = false;
+            for (size_t j = 0; j < tree->count; ++j) {
+                const ush_access_node *n = &tree->nodes[j];
+                if (!strcmp(n->role, "button") && !(n->flags & USH_ACCESS_ENABLED)) disabled = true;
+            }
+            assert(disabled);
+        }
+        mzt_dialogs_close(ui, NULL);
+    }
+    for (int i = MZT_MODAL_CUSTOMIZE_TABS; i <= MZT_MODAL_SKIN_PICKER; ++i) {
+        ui->active_modal = (mzt_modal_kind)i;
+        strcpy(ui->prompt_label, "Test prompt");
+        strcpy(ui->prompt_title, "Test");
+        build(800);
+        assert(tree->count > 2 && (tree->nodes[1].flags & USH_ACCESS_MODAL));
+        ui->active_modal = MZT_MODAL_NONE;
+    }
+    mzt_ui_set_view(ui, MZT_VIEW_EXTENSIONS);
+    mzt_ext_account account = {.id="private-canary", .handle="private-canary", .label="private-canary"};
+    mzt_ext_account *saved = state->ext_accounts;
+    size_t count = state->ext_account_count;
+    state->ext_accounts = &account;
+    state->ext_account_count = 1;
+    ui->ext_acct_popover_open = true;
+    build(800);
+    assert(tree->nodes[2].flags & USH_ACCESS_PROTECTED);
+    ui->ext_acct_popover_open = false;
+    state->ext_accounts = saved;
+    state->ext_account_count = count;
+}
+
+int main(void) {
+    assert(getenv("MUZAITEN_STATE_ROOT"));
+    mzt_paths paths;
+    assert(mzt_paths_resolve(&(mzt_paths_cli){0}, &paths));
+    char error[512] = "";
+    renderer = mzt_renderer_create(MZT_BACKEND_CPU, 1280, 800, true, false, NULL, &paths, 0, error, sizeof(error));
+    assert(renderer);
+    ui = mzt_ui_create(mzt_renderer_measure_core(renderer));
+    assert(ui);
+    mzt_ui_set_demo_mode(ui, true);
+    mzt_ui_set_paths(ui, &paths);
+    mzt_ui_attach_renderer(ui, renderer);
+    mzt_ipc *ipc = mzt_ipc_create();
+    mzt_ipc_load_demo_fixture(ipc);
+    state = (mzt_ipc_state *)mzt_ipc_get_state(ipc);
+    access_state = mzt_access_create();
+    assert(access_state && !mzt_access_build(access_state, ui, state, 1280, 800, true));
+    mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+    queue();
+    editors(ipc);
+    overlays(ipc);
+    for (int i = MZT_VIEW_QUEUE; i <= MZT_VIEW_DIAGNOSTICS; ++i) {
+        mzt_ui_set_view(ui, (mzt_view)i);
+        build(800);
+        assert(!strcmp(tree->screen, mzt_view_name((mzt_view)i)));
+        assert(find("frame/navigation"));
+    }
+    mzt_access_destroy(access_state);
+    mzt_ipc_destroy(ipc);
+    mzt_ui_destroy(ui);
+    mzt_renderer_destroy(renderer);
+    puts("Desktop semantics checks passed");
+}

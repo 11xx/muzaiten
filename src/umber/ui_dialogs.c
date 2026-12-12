@@ -438,7 +438,8 @@ static void dlg_hits_clear(mzt_dialog_state *d) {
 }
 
 static bool dlg_hits_push(mzt_dialog_state *d, mzt_dlg_hit_kind kind, const gishur_box *rect,
-                          int action_id, int index, int aux) {
+                          int action_id, int index, int aux,
+                          const char *label, bool active, bool enabled) {
     if (d == NULL || rect == NULL) return false;
     if (d->hit_count >= d->hit_cap) {
         int ncap = d->hit_cap == 0 ? 64 : d->hit_cap * 2;
@@ -448,16 +449,33 @@ static bool dlg_hits_push(mzt_dialog_state *d, mzt_dlg_hit_kind kind, const gish
         d->hit_cap = ncap;
     }
     mzt_dlg_hit *h = &d->hits[d->hit_count++];
-    h->kind = kind;
+    h->kind = enabled ? kind : MZT_DHIT_NONE;
+    h->control = kind;
     h->rect = *rect;
     h->action_id = action_id;
     h->index = index;
     h->aux = aux;
+    if (d->active == MZT_DLG_REMOTE_PUSH && action_id == DACT_REMOTE_PUSH && !aux)
+        label = d->remote_stage == 0 ? "Extension account" : "Remote playlist";
+    if (d->active == MZT_DLG_ANNOTATION_CONFLICT && action_id == DACT_ANNOTATION_RESOLVE)
+        label = aux ? "Keep rating" : "Keep preference";
+    if (d->active == MZT_DLG_EXTENSION_WORKFLOW && action_id == DACT_EXTENSION_WORKFLOW)
+        label = d->extension_workflow == 2 ? (aux ? "Copy credentials" : "Account") :
+                d->extension_workflow == 1 ? "Extension action" : "Capability";
+    if (d->active == MZT_DLG_SCROBBLE_CREDS && kind == MZT_DHIT_TEXT_INPUT)
+        label = index == 2 ? "Username" : index == 1 ? "Endpoint or API key" : "Destination name";
+    if (d->active == MZT_DLG_MPD_CONFIG && kind == MZT_DHIT_PW_INPUT) label = "Password";
+    if (d->active == MZT_DLG_CHECKPOINT_RESTORE && kind == MZT_DHIT_TEXT_INPUT && index == 0)
+        label = "Recovery directory";
+    cat_copy(h->label, sizeof(h->label), label);
+    h->active = active;
+    h->multiline = false;
     return true;
 }
 
 static bool dlg_hits_push_clipped(mzt_dialog_state *d, mzt_dlg_hit_kind kind, const gishur_box *rect,
-                                  int action_id, int index, int aux) {
+                                  int action_id, int index, int aux,
+                                  const char *label, bool active, bool enabled) {
     if (d == NULL || rect == NULL) return false;
     float x0 = rect->x > d->body_rect.x ? rect->x : d->body_rect.x;
     float y0 = rect->y > d->body_rect.y ? rect->y : d->body_rect.y;
@@ -467,7 +485,7 @@ static bool dlg_hits_push_clipped(mzt_dialog_state *d, mzt_dlg_hit_kind kind, co
         ? (rect->y + rect->height) : (d->body_rect.y + d->body_rect.height);
     if (x1 <= x0 + 1.0f || y1 <= y0 + 1.0f) return false;
     gishur_box clipped = {x0, y0, x1 - x0, y1 - y0, gishur_attach_idx_invalid(), 0U};
-    return dlg_hits_push(d, kind, &clipped, action_id, index, aux);
+    return dlg_hits_push(d, kind, &clipped, action_id, index, aux, label, active, enabled);
 }
 
 static bool dlg_kb_push(mzt_dialog_state *d, const char *action_id, const char *label,
@@ -1871,9 +1889,10 @@ static void dlg_emit_btn_ex(mzt_ui *ui, uint32_t elem, const gishur_box *b, cons
                             int action_id, int index, int aux, bool in_body) {
     bool hov = enabled && !ui->dlg.combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, b);
     mzt_emit_kv_button_ex(ui, elem, b, label, primary, active, enabled, hov, clip);
-    if (!enabled) return;
-    if (in_body) (void)dlg_hits_push_clipped(&ui->dlg, MZT_DHIT_BTN, b, action_id, index, aux);
-    else (void)dlg_hits_push(&ui->dlg, MZT_DHIT_BTN, b, action_id, index, aux);
+    if (in_body) (void)dlg_hits_push_clipped(&ui->dlg, MZT_DHIT_BTN, b, action_id, index, aux,
+            label, active, enabled);
+    else (void)dlg_hits_push(&ui->dlg, MZT_DHIT_BTN, b, action_id, index, aux,
+            label, active, enabled);
 }
 
 static void dlg_emit_btn(mzt_ui *ui, uint32_t elem, const gishur_box *b, const char *label,
@@ -1885,7 +1904,8 @@ static void dlg_emit_btn(mzt_ui *ui, uint32_t elem, const gishur_box *b, const c
 static void dlg_emit_close_btn(mzt_ui *ui, uint32_t elem, const gishur_box *b, const char *label) {
     bool hov = !ui->dlg.combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, b);
     mzt_emit_kv_button_ex(ui, elem, b, label, false, false, true, hov, 0U);
-    (void)dlg_hits_push(&ui->dlg, MZT_DHIT_CLOSE, b, DACT_NONE, 0, 0);
+    (void)dlg_hits_push(&ui->dlg, MZT_DHIT_CLOSE, b, DACT_NONE, 0, 0,
+            label, false, true);
 }
 
 static void dlg_emit_combo(mzt_ui *ui, uint32_t elem, const gishur_box *b, int combo_id,
@@ -1896,9 +1916,10 @@ static void dlg_emit_combo(mzt_ui *ui, uint32_t elem, const gishur_box *b, int c
     bool hov = enabled && !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, b);
     if (open) d->combo.anchor = *b;
     mzt_emit_combo_box(ui, elem, b, cur_label, open, enabled, hov, clip);
-    if (!enabled) return;
-    if (in_body) (void)dlg_hits_push_clipped(d, MZT_DHIT_COMBO, b, action_id, combo_id, aux);
-    else (void)dlg_hits_push(d, MZT_DHIT_COMBO, b, action_id, combo_id, aux);
+    if (in_body) (void)dlg_hits_push_clipped(d, MZT_DHIT_COMBO, b, action_id, combo_id, aux,
+            cur_label, open, enabled);
+    else (void)dlg_hits_push(d, MZT_DHIT_COMBO, b, action_id, combo_id, aux,
+            cur_label, open, enabled);
 }
 
 static void dlg_emit_compact_stepper(mzt_ui *ui, uint32_t elem, const gishur_box *b,
@@ -1926,7 +1947,8 @@ static void dlg_emit_switch_row(mzt_ui *ui, uint32_t elem, float x, float y, flo
     gishur_box sw = {x + w - 38.0f, y + 2.0f, 36.0f, 20.0f, gishur_attach_idx_invalid(), 0U};
     mzt_emit_text(ui, elem, &lb, label, STYLE_SMALL, th->text_primary, false, false, clip);
     mzt_emit_adwaita_switch(ui, elem, &sw, checked, false, clip);
-    (void)dlg_hits_push_clipped(&ui->dlg, MZT_DHIT_TOGGLE, &row, action_id, index, 0);
+    (void)dlg_hits_push_clipped(&ui->dlg, MZT_DHIT_TOGGLE, &row, action_id, index, 0,
+            label, checked, true);
 }
 
 static void dlg_emit_stepper_row(mzt_ui *ui, uint32_t elem, float x, float y, float w,
@@ -1944,7 +1966,8 @@ static void dlg_emit_input_field(mzt_ui *ui, uint32_t elem, const gishur_box *b,
                                  int slot, const char *placeholder, uint16_t clip) {
     mzt_emit_text_input(ui, elem, b, &ui->dlg.inputs[slot], placeholder,
                         STYLE_SMALL, 8.0f, 8.0f, 4.0f, clip, &ui->dlg.input_boxes[slot]);
-    (void)dlg_hits_push_clipped(&ui->dlg, MZT_DHIT_TEXT_INPUT, b, DACT_NONE, slot, 0);
+    (void)dlg_hits_push_clipped(&ui->dlg, MZT_DHIT_TEXT_INPUT, b, DACT_NONE, slot, 0,
+            placeholder, false, true);
 }
 
 static void dlg_emit_password_field(mzt_ui *ui, uint32_t elem, const gishur_box *b,
@@ -1985,7 +2008,8 @@ static void dlg_emit_password_field(mzt_ui *ui, uint32_t elem, const gishur_box 
         }
         mzt_emit_fill_xywh(ui, elem, cx, b->y + 5.0f, 1.5f, b->height - 10.0f, 0.0f, th->accent, clip);
     }
-    (void)dlg_hits_push_clipped(&ui->dlg, MZT_DHIT_PW_INPUT, b, DACT_NONE, slot, 0);
+    (void)dlg_hits_push_clipped(&ui->dlg, MZT_DHIT_PW_INPUT, b, DACT_NONE, slot, 0,
+            placeholder, foc, true);
 }
 
 static void dlg_emit_wrapped_2lines(mzt_ui *ui, uint32_t elem, float x, float y, float w,
@@ -2281,7 +2305,8 @@ static void dlg_emit_playlist_multiline(mzt_ui *ui, uint32_t elem, gishur_box bo
     mzt_emit_fill(ui, elem, &box, 4.0f, th->input_bg, clip);
     mzt_emit_border(ui, elem, &box, 4.0f, focus ? 1.5f : 1.0f, focus ? th->accent : th->btn_border, clip);
     d->input_boxes[slot] = box;
-    (void)dlg_hits_push_clipped(d, MZT_DHIT_TEXT_INPUT, &box, DACT_NONE, slot, 0);
+    if (dlg_hits_push_clipped(d, MZT_DHIT_TEXT_INPUT, &box, DACT_NONE, slot, 0,
+            placeholder, false, true)) d->hits[d->hit_count - 1].multiline = true;
     const uint16_t area_clip = mzt_push_clip_intersect(ui, &box, clip);
     const char *text = dlg_playlist_text(d);
     size_t caret_line = area->caret;
@@ -2389,7 +2414,8 @@ static uint32_t dlg_emit_playlist_import(mzt_ui *ui, const mzt_ipc_state *ipc, u
     const gishur_box exact = playlist_box(x + width - 110.0f, y + 2.0f, 108.0f, 22.0f);
     mzt_emit_adwaita_checkbox_row(ui, elem++, &exact, "Exact only", d->pl_exact_only,
                                   mzt_point_in_box(ui->mouse_x, ui->mouse_y, &exact), clip);
-    (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &exact, DACT_PL_EXACT_TOGGLE, 0, 0);
+    (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &exact, DACT_PL_EXACT_TOGGLE, 0, 0,
+            "Exact only", d->pl_exact_only, true);
     y += 34.0f;
 
     const char *message = "Match to preview. Import keeps all entries.";
@@ -2480,7 +2506,8 @@ static uint32_t dlg_emit_playlist_add(mzt_ui *ui, const mzt_ipc_state *ipc, uint
         dlg_emit_playlist_line(ui, elem, &marker, pinned ? "Candidate" : added ? "Added" : "",
                                added ? th->ok_text : th->text_secondary, row_clip);
         dlg_emit_playlist_line(ui, elem++, &song, label, added ? th->ok_text : th->text_primary, row_clip);
-        (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &pick, DACT_PL_SELECT_TRACK, row, 0);
+        (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &pick, DACT_PL_SELECT_TRACK, row, 0,
+                label, row == d->pl_selection, true);
     }
     return elem;
 }
@@ -2507,7 +2534,8 @@ static uint32_t dlg_emit_playlist_action(mzt_ui *ui, const mzt_ipc_state *ipc, u
             if (row == d->pl_selection) mzt_emit_fill(ui, elem, &pick, 0.0f, th->row_selected, row_clip);
             const gishur_box text = playlist_box(pick.x + 8.0f, pick.y, pick.width - 16.0f, 26.0f);
             dlg_emit_playlist_line(ui, elem++, &text, line, th->text_primary, row_clip);
-            (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &pick, DACT_PL_PICK_MATCH, row, 0);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &pick, DACT_PL_PICK_MATCH, row, 0,
+                    line, row == d->pl_selection, true);
         }
         return elem;
     }
@@ -2549,7 +2577,8 @@ static uint32_t dlg_emit_playlist_action(mzt_ui *ui, const mzt_ipc_state *ipc, u
         const gishur_box check = playlist_box(x, y, width, 24.0f);
         mzt_emit_adwaita_checkbox_row(ui, elem++, &check, "Sharing copy (omit private data)", d->pl_sharing,
                                       mzt_point_in_box(ui->mouse_x, ui->mouse_y, &check), clip);
-        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &check, DACT_PL_SHARING, 0, 0);
+        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &check, DACT_PL_SHARING, 0, 0,
+                "Sharing copy", d->pl_sharing, true);
     }
     return elem;
 }
@@ -3063,7 +3092,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
                 gishur_box rb = {bx + 1.0f, ry, bw - 2.0f, rh, gishur_attach_idx_invalid(), 0U};
                 mzt_emit_fill(ui, elem, &rb, 0.0f, sel ? th->row_selected : ((i % 2U == 1U) ? th->row_alt : th->surface_content), tclip);
                 mzt_emit_fill_xywh(ui, elem, bx, ry + rh - 1.0f, bw, 1.0f, 0.0f, th->border_subtle, tclip);
-                (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &rb, DACT_SRC_SELECT, (int)i, 0);
+                (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &rb, DACT_SRC_SELECT, (int)i, 0,
+                        r->name, sel, true);
 
                 gishur_box c0 = {col_x[0] + 6.0f, ry, col_w[0] - 10.0f, rh, gishur_attach_idx_invalid(), 0U};
                 gishur_box c1 = {col_x[1] + 6.0f, ry, col_w[1] - 10.0f, rh, gishur_attach_idx_invalid(), 0U};
@@ -3075,11 +3105,13 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
                 /* Scan & Library checkboxes */
                 gishur_box chk_sc = {col_x[2] + floorf((col_w[2] - 20.0f) * 0.5f), ry + 3.0f, 20.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
                 mzt_emit_adwaita_checkbox_row(ui, elem, &chk_sc, "", r->scan_enabled, false, tclip);
-                (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &chk_sc, DACT_SRC_TOGGLE_SCAN, (int)i, 0);
+                (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &chk_sc, DACT_SRC_TOGGLE_SCAN, (int)i, 0,
+                        "Scan", r->scan_enabled, true);
 
                 gishur_box chk_lb = {col_x[3] + floorf((col_w[3] - 20.0f) * 0.5f), ry + 3.0f, 20.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
                 mzt_emit_adwaita_checkbox_row(ui, elem, &chk_lb, "", r->library_enabled, false, tclip);
-                (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &chk_lb, DACT_SRC_TOGGLE_LIB, (int)i, 0);
+                (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &chk_lb, DACT_SRC_TOGGLE_LIB, (int)i, 0,
+                        "Library", r->library_enabled, true);
 
                 gishur_box c4 = {col_x[4] + 6.0f, ry, col_w[4] - 10.0f, rh, gishur_attach_idx_invalid(), 0U};
                 gishur_box c5 = {col_x[5] + 6.0f, ry, col_w[5] - 10.0f, rh, gishur_attach_idx_invalid(), 0U};
@@ -3165,12 +3197,14 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         gishur_box sh_chk = {sx0, hdr_row_y, 120.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
         mzt_emit_adwaita_checkbox_row(ui, elem++, &sh_chk, "Shared", sh_active,
                                       !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &sh_chk), bclip);
-        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &sh_chk, DACT_AUDIO_MODE_SHARED, 0, 0);
+        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &sh_chk, DACT_AUDIO_MODE_SHARED, 0, 0,
+                "Shared", sh_active, true);
 
         gishur_box bp_chk = {px0, hdr_row_y, 132.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
         mzt_emit_adwaita_checkbox_row(ui, elem++, &bp_chk, "Bit-perfect", bp_active,
                                       !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bp_chk), bclip);
-        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &bp_chk, DACT_AUDIO_MODE_BITPERFECT, 0, 0);
+        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &bp_chk, DACT_AUDIO_MODE_BITPERFECT, 0, 0,
+                "Bit-perfect", bp_active, true);
 
         float card_y = hdr_row_y + 26.0f;
         float cards_h = 186.0f;
@@ -3224,9 +3258,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
                 mzt_emit_adwaita_checkbox_row_ex(ui, elem++, &cb, sh_chks[ci].lbl, sh_chks[ci].val, sh_chks[ci].enabled,
                                                  sh_chks[ci].enabled && !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &cb),
                                                  bclip);
-                if (sh_chks[ci].enabled) {
-                    (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &cb, sh_chks[ci].act, 0, 0);
-                }
+                (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &cb, sh_chks[ci].act, 0, 0,
+                        sh_chks[ci].lbl, sh_chks[ci].val, sh_chks[ci].enabled);
                 cy_l += 24.0f;
             }
         }
@@ -3294,9 +3327,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
                                                  d->audio_auto_release, bp_active,
                                                  bp_active && !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &cb),
                                                  bclip);
-                if (bp_active) {
-                    (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &cb, DACT_AUDIO_AUTO_RELEASE, 0, 0);
-                }
+                (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &cb, DACT_AUDIO_AUTO_RELEASE, 0, 0,
+                        "Auto-release the device", d->audio_auto_release, bp_active);
                 gishur_box sb = {ix + iw - step_w, cy_r, step_w, 26.0f, gishur_attach_idx_invalid(), 0U};
                 dlg_emit_compact_stepper(ui, elem++, &sb, mzt_arena_printf(ui, "%d s", d->audio_auto_release_sec),
                                          bp_active && d->audio_auto_release, bclip,
@@ -3329,7 +3361,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             d->pb_info_btn_rect = ibtn;
             mzt_emit_fill(ui, elem, &ibtn, 4.0f, th->accent, bclip);
             mzt_emit_text(ui, elem++, &ibtn, "i", STYLE_SMALL_BOLD, th->text_on_accent, true, false, bclip);
-            (void)dlg_hits_push_clipped(d, MZT_DHIT_BTN, &ibtn, DACT_AUDIO_READAHEAD_INFO, 0, 0);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_BTN, &ibtn, DACT_AUDIO_READAHEAD_INFO, 0, 0,
+                    "Read-ahead information", false, true);
             y += 28.0f;
         }
         break;
@@ -3416,7 +3449,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             mzt_emit_text(ui, elem, &rl, "User rating", STYLE_SMALL, th->text_secondary, false, false, bclip);
             gishur_box sb = {bx + 116.0f, y, 120.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
             mzt_emit_stars_row(ui, elem, sb.x + 4.0f, sb.y + 12.0f, cur_r, 22.0f, 18.0f, false, true, bclip);
-            (void)dlg_hits_push_clipped(d, MZT_DHIT_STARS, &sb, DACT_PROPS_STAR_RATE, 0, 0);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_STARS, &sb, DACT_PROPS_STAR_RATE, 0, 0,
+                    "Rating", false, true);
             gishur_box clb = {bx + 244.0f, y, 88.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
             dlg_emit_btn(ui, elem++, &clb, "Clear rating", false, false, bclip, DACT_PROPS_STAR_CLEAR, 0, 0, true);
             y += 26.0f;
@@ -3674,7 +3708,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         mzt_emit_adwaita_checkbox_row(ui, elem++, &adv_chk, "Adventurous picks (prefer deeper catalog cuts)",
                                       d->radio_adventurous,
                                       !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &adv_chk), bclip);
-        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &adv_chk, DACT_RADIO_ADVENTUROUS, 0, 0);
+        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &adv_chk, DACT_RADIO_ADVENTUROUS, 0, 0,
+                "Adventurous picks", d->radio_adventurous, true);
 
         y += gcard_h + 10.0f;
         dlg_emit_stepper_row(ui, elem++, bx, y, bw, "Library shuffle",
@@ -3810,7 +3845,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             gishur_box row = {bx, y, bw - 178.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
             mzt_emit_adwaita_checkbox_row(ui, elem++, &row, mzt_arena_ellipsize(ui, label, row.width - 34.0f, STYLE_SMALL),
                                           rule->enabled, mzt_point_in_box(ui->mouse_x, ui->mouse_y, &row), bclip);
-            (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &row, DACT_RANK_TOGGLE, (int)i, 0);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &row, DACT_RANK_TOGGLE, (int)i, 0,
+                    label, rule->enabled, true);
             gishur_box edit = {bx + bw - 174.0f, y, 38.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
             gishur_box up = {bx + bw - 132.0f, y, 30.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
             gishur_box down = {bx + bw - 98.0f, y, 48.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
@@ -3868,7 +3904,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             mzt_emit_border(ui, elem, &tb, 4.0f, 1.0f, act ? th->btn_border : th->border_subtle, bclip);
             mzt_emit_text(ui, elem++, &tb, GTABS[ti], act ? STYLE_SMALL_BOLD : STYLE_SMALL,
                           act ? th->text_primary : th->text_secondary, true, false, bclip);
-            (void)dlg_hits_push_clipped(d, MZT_DHIT_TAB, &tb, DACT_GENRE_TAB, ti, 0);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_TAB, &tb, DACT_GENRE_TAB, ti, 0,
+                    GTABS[ti], act, true);
             tx += tw + 3.0f;
         }
         y += 26.0f;
@@ -3903,7 +3940,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
                     gishur_box row = {bx, y, bw, 26.0f, gishur_attach_idx_invalid(), 0U};
                     mzt_emit_fill(ui, elem, &row, 0.0f, selected ? th->row_selected :
                                   ((shown % 2U) ? th->row_alt : th->surface_content), bclip);
-                    (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &row, DACT_GENRE_SELECT, (int)i, 0);
+                    (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &row, DACT_GENRE_SELECT, (int)i, 0,
+                            ge->name, selected, true);
                     const char *values[] = {ge->name, ge->canonical, ge->status,
                         mzt_arena_printf(ui, "%d", ge->track_count),
                         mzt_arena_printf(ui, "%.3f", ge->idf), ge->sample_artists, ge->flags};
@@ -3968,7 +4006,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
                 gishur_box rb = {tbox.x + 1.0f, ry, tbox.width - 2.0f, rh, gishur_attach_idx_invalid(), 0U};
                 mzt_emit_fill(ui, elem, &rb, 0.0f, sel ? th->row_selected : ((shown % 2 == 1) ? th->row_alt : th->surface_content), tclip);
                 mzt_emit_fill_xywh(ui, elem, tbox.x, ry + rh - 1.0f, tbox.width, 1.0f, 0.0f, th->border_subtle, tclip);
-                (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &rb, DACT_GENRE_SELECT, (int)i, 0);
+                (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &rb, DACT_GENRE_SELECT, (int)i, 0,
+                        ge->name, sel, true);
 
                 gishur_box c0 = {tbox.x + 8.0f, ry, half_w - 14.0f, rh, gishur_attach_idx_invalid(), 0U};
                 gishur_box c1 = {tbox.x + half_w + 8.0f, ry, tbox.width - half_w - 14.0f, rh, gishur_attach_idx_invalid(), 0U};
@@ -4052,7 +4091,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         const gishur_box toggle = playlist_box(bx, y, bw, 24.0f);
         mzt_emit_adwaita_checkbox_row(ui, elem++, &toggle, "Generate semantic/audio-similarity features", enabled,
                                       mzt_point_in_box(ui->mouse_x, ui->mouse_y, &toggle), bclip);
-        if (semantic != NULL) (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &toggle, DACT_SEMANTIC_ENABLE, 0, 0);
+        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &toggle, DACT_SEMANTIC_ENABLE, 0, 0,
+                "Generate semantic/audio-similarity features", enabled, semantic != NULL);
         y += 30.0f;
         const gishur_box path = playlist_box(bx, y, bw - 130.0f, 26.0f);
         const gishur_box setup = playlist_box(bx + bw - 124.0f, y, 124.0f, 26.0f);
@@ -4140,7 +4180,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
                 float rh = 24.0f;
                 gishur_box rb = {bx + 1.0f, ry, bw - 2.0f, rh, gishur_attach_idx_invalid(), 0U};
                 mzt_emit_fill(ui, elem, &rb, 0.0f, sel ? th->accent : ((i % 2U == 1U) ? th->row_alt : th->surface_content), tclip);
-                (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &rb, DACT_SEMANTIC_SELECT, (int)i, 0);
+                (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &rb, DACT_SEMANTIC_SELECT, (int)i, 0,
+                        sh->track.title, sel, true);
                 uint32_t fg = sel ? th->text_on_accent : th->text_primary;
                 char dstr[32] = "-";
                 if (sh->track.duration_sec > 0.01) mzt_format_duration(sh->track.duration_sec, dstr);
@@ -4245,7 +4286,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             gishur_box prefix = {bx, y + 3.0f, bw, 24.0f, gishur_attach_idx_invalid(), 0U};
             mzt_emit_adwaita_checkbox_row(ui, elem++, &prefix, "Restore only the verified prefix",
                                           d->ckpt_accept_prefix, mzt_point_in_box(ui->mouse_x, ui->mouse_y, &prefix), bclip);
-            (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &prefix, DACT_CKPT_PREFIX, 0, 0);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &prefix, DACT_CKPT_PREFIX, 0, 0,
+                    "Restore only the verified prefix", d->ckpt_accept_prefix, true);
             y += 30.0f;
         }
         break;
@@ -4280,13 +4322,15 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         gishur_box c1 = {bx + 12.0f, iy, bw - 24.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
         mzt_emit_adwaita_checkbox_row(ui, elem++, &c1, "Adopt track and album ratings", d->legacy_adopt_ratings,
                                       !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &c1), bclip);
-        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &c1, DACT_LEGACY_RATINGS, 0, 0);
+        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &c1, DACT_LEGACY_RATINGS, 0, 0,
+                "Adopt track and album ratings", d->legacy_adopt_ratings, true);
         iy += 28.0f;
 
         gishur_box c2 = {bx + 12.0f, iy, bw - 24.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
         mzt_emit_adwaita_checkbox_row(ui, elem++, &c2, "Adopt legacy playlists", d->legacy_adopt_playlists,
                                       !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &c2), bclip);
-        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &c2, DACT_LEGACY_PLAYLISTS, 0, 0);
+        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &c2, DACT_LEGACY_PLAYLISTS, 0, 0,
+                "Adopt legacy playlists", d->legacy_adopt_playlists, true);
         iy += 32.0f;
 
         if (la != NULL && la->message[0] != '\0') {
@@ -4337,7 +4381,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
                 gishur_box rb = {bx + 1.0f, ry, bw - 2.0f, rh, gishur_attach_idx_invalid(), 0U};
                 mzt_emit_fill(ui, elem, &rb, 0.0f, sel ? th->row_selected : ((i % 2U == 1U) ? th->row_alt : th->surface_content), tclip);
                 mzt_emit_fill_xywh(ui, elem, bx, ry + rh - 1.0f, bw, 1.0f, 0.0f, th->border_subtle, tclip);
-                (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &rb, DACT_LINK_SELECT, (int)i, 0);
+                (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &rb, DACT_LINK_SELECT, (int)i, 0,
+                        lr->old_prefix, sel, true);
                 gishur_box c0 = {bx + 8.0f, ry, w_half - 14.0f, rh, gishur_attach_idx_invalid(), 0U};
                 gishur_box c1 = {bx + w_half + 8.0f, ry, w_half - 14.0f, rh, gishur_attach_idx_invalid(), 0U};
                 gishur_box c2 = {bx + w_half * 2.0f + 6.0f, ry, w_trk - 12.0f, rh, gishur_attach_idx_invalid(), 0U};
@@ -4391,7 +4436,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             gishur_box tb = {rb.x + 8.0f, rb.y, rb.width - 14.0f, rb.height, gishur_attach_idx_invalid(), 0U};
             mzt_emit_text(ui, elem++, &tb, KB_TABS[t], sel ? STYLE_SMALL_BOLD : STYLE_SMALL,
                           sel ? th->text_on_accent : th->text_primary, false, false, rclip);
-            (void)dlg_hits_push_clipped(d, MZT_DHIT_TAB, &rb, DACT_KB_TAB, t, 0);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_TAB, &rb, DACT_KB_TAB, t, 0,
+                    KB_TABS[t], sel, true);
         }
 
         /* Right pane: Scope heading + Filter bar + 2-col table + contextual chip bar */
@@ -4490,7 +4536,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
                                   sel ? th->text_on_accent : (unassigned ? th->text_muted : th->text_primary),
                                   false, false, tbclip);
                     if (rb.y >= tbody.y && rb.y + rh <= tbody.y + tbody.height) {
-                        (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &rb, DACT_KB_SELECT_ACTION, i, 0);
+                        (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &rb, DACT_KB_SELECT_ACTION, i, 0,
+                                defs[i].label, sel, true);
                     }
                 }
                 ty += rh;
@@ -4685,11 +4732,13 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             gishur_box rb = {bx + 1.0f, ry, bw - 2.0f, rh, gishur_attach_idx_invalid(), 0U};
             mzt_emit_fill(ui, elem, &rb, 0.0f, sel ? th->row_selected : ((pos % 2 == 1) ? th->row_alt : th->surface_content), t1c);
             mzt_emit_fill_xywh(ui, elem, bx, ry + rh - 1.0f, bw, 1.0f, 0.0f, th->border_subtle, t1c);
-            (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &rb, DACT_TI_FIELD_SELECT, pos, 0);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &rb, DACT_TI_FIELD_SELECT, pos, 0,
+                    TI_FIELD_LABELS[fid], sel, true);
 
             gishur_box cb = {bx + 14.0f, ry, 20.0f, rh, gishur_attach_idx_invalid(), 0U};
             mzt_emit_adwaita_checkbox_row(ui, elem, &cb, "", vis, false, t1c);
-            (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &cb, DACT_TI_FIELD_TOGGLE, fid, 0);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &cb, DACT_TI_FIELD_TOGGLE, fid, 0,
+                    TI_FIELD_LABELS[fid], vis, true);
 
             gishur_box fl = {bx + w_sh + 6.0f, ry, w_fld - 12.0f, rh, gishur_attach_idx_invalid(), 0U};
             gishur_box ol = {bx + w_sh + w_fld + 6.0f, ry, w_op - 12.0f, rh, gishur_attach_idx_invalid(), 0U};
@@ -4747,11 +4796,13 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             gishur_box rb = {bx + 1.0f, ry, bw - 2.0f, rh, gishur_attach_idx_invalid(), 0U};
             mzt_emit_fill(ui, elem, &rb, 0.0f, sel ? th->row_selected : ((pos % 2 == 1) ? th->row_alt : th->surface_content), t2c);
             mzt_emit_fill_xywh(ui, elem, bx, ry + rh - 1.0f, bw, 1.0f, 0.0f, th->border_subtle, t2c);
-            (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &rb, DACT_TI_META_SELECT, pos, 0);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &rb, DACT_TI_META_SELECT, pos, 0,
+                    TI_META_LABELS[mi], sel, true);
 
             gishur_box cb = {bx + 14.0f, ry + 2.0f, 20.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
             mzt_emit_adwaita_checkbox_row(ui, elem, &cb, "", d->ti_meta_visible[mi], false, t2c);
-            (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &cb, DACT_TI_META_TOGGLE, mi, 0);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &cb, DACT_TI_META_TOGGLE, mi, 0,
+                    TI_META_LABELS[mi], d->ti_meta_visible[mi], true);
 
             gishur_box ml = {bx + w_sh + 6.0f, ry, w_meta - 12.0f, rh, gishur_attach_idx_invalid(), 0U};
             mzt_emit_text(ui, elem, &ml, TI_META_LABELS[mi], STYLE_SMALL, d->ti_meta_visible[mi] ? th->text_primary : th->text_muted, false, false, t2c);
@@ -4831,12 +4882,14 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             }
             gishur_box ckb = {bx + 8.0f, ry + 2.0f, 22.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
             mzt_emit_adwaita_checkbox_row(ui, elem, &ckb, "", vis, false, lclip);
-            (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &ckb, DACT_PANEL_TOGGLE, pid, 0);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &ckb, DACT_PANEL_TOGGLE, pid, 0,
+                    PANEL_NAMES[pid], vis, true);
 
             gishur_box lb = {bx + 32.0f, ry, bw - 42.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
             mzt_emit_text(ui, elem++, &lb, PANEL_NAMES[pid], sel ? STYLE_SMALL_BOLD : STYLE_SMALL,
                           vis ? th->text_primary : th->text_muted, false, false, lclip);
-            (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &lb, DACT_PANEL_SELECT, pos, 0);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &lb, DACT_PANEL_SELECT, pos, 0,
+                    PANEL_NAMES[pid], sel, true);
         }
         y += list_h + 8.0f;
 
@@ -4860,7 +4913,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             bool active = d->col_table_view == column_tabs[tab].view;
             bool hovered = !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &box);
             mzt_emit_kv_button_ex(ui, elem++, &box, column_tabs[tab].label, false, active, true, hovered, bclip);
-            (void)dlg_hits_push_clipped(d, MZT_DHIT_TAB, &box, DACT_COL_TABLE_TAB, tab, 0);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_TAB, &box, DACT_COL_TABLE_TAB, tab, 0,
+                    column_tabs[tab].label, active, true);
         }
         y += 32.0f * (float)((tab_count + tabs_per_row - 1) / tabs_per_row) + 4.0f;
         const float list_y = y;
@@ -4889,16 +4943,16 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
 
             gishur_box ckb = {bx + 6.0f, ry + 2.0f, 20.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
             mzt_emit_adwaita_checkbox_row_ex(ui, elem, &ckb, "", cs->visible, cs->kind != MZT_CK_TITLE, false, lclip);
-            if (cs->kind != MZT_CK_TITLE) {
-                (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &ckb, DACT_COL_TOGGLE, i, 0);
-            }
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &ckb, DACT_COL_TOGGLE, i, 0,
+                    cs->label, cs->visible, cs->kind != MZT_CK_TITLE);
 
             gishur_box lb = {bx + 28.0f, ry, left_w - 34.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
             const char *clbl = cs->label[0] ? cs->label : cs->key;
             mzt_emit_text(ui, elem++, &lb, clbl, sel ? STYLE_SMALL_BOLD : STYLE_SMALL,
                           sel ? th->text_on_accent : (cs->visible ? th->text_primary : th->text_muted),
                           false, false, lclip);
-            (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &lb, DACT_COL_SELECT, i, 0);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &lb, DACT_COL_SELECT, i, 0,
+                    clbl, sel, true);
         }
 
         /* Right controls for selected column */
@@ -4952,14 +5006,16 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         mzt_emit_adwaita_checkbox_row(ui, elem++, &a1, "Separate Art column",
                                       ui->layout.tracks_art_mode == MZT_ART_SEPARATE || ui->layout.tracks_art_mode == MZT_ART_BOTH,
                                       !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &a1), bclip);
-        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &a1, DACT_COL_ART_SEP, 0, 0);
+        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &a1, DACT_COL_ART_SEP, 0, 0,
+                "Separate Art column", ui->layout.tracks_art_mode == MZT_ART_SEPARATE || ui->layout.tracks_art_mode == MZT_ART_BOTH, true);
         ry += 26.0f;
 
         gishur_box a2 = {right_x, ry, right_w, 22.0f, gishur_attach_idx_invalid(), 0U};
         mzt_emit_adwaita_checkbox_row(ui, elem++, &a2, "Inline Art inside Title",
                                       ui->layout.tracks_art_mode == MZT_ART_INLINE || ui->layout.tracks_art_mode == MZT_ART_BOTH,
                                       !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &a2), bclip);
-        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &a2, DACT_COL_ART_INLINE, 0, 0);
+        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &a2, DACT_COL_ART_INLINE, 0, 0,
+                "Inline Art inside Title", ui->layout.tracks_art_mode == MZT_ART_INLINE || ui->layout.tracks_art_mode == MZT_ART_BOTH, true);
         y = fmaxf(y, ry + a2.height);
         break;
     }
@@ -4977,20 +5033,23 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         gishur_box c1 = {bx, y, bw, 24.0f, gishur_attach_idx_invalid(), 0U};
         mzt_emit_adwaita_checkbox_row(ui, elem++, &c1, "Save current track position", d->resume_save_pos,
                                       !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &c1), bclip);
-        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &c1, DACT_RESUME_TOGGLE_SAVE, 0, 0);
+        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &c1, DACT_RESUME_TOGGLE_SAVE, 0, 0,
+                "Save current track position", d->resume_save_pos, true);
         y += 28.0f;
 
         gishur_box c2 = {bx, y, bw, 24.0f, gishur_attach_idx_invalid(), 0U};
         mzt_emit_adwaita_checkbox_row(ui, elem++, &c2, "Restore playback state on startup", d->resume_restore_startup,
                                       !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &c2), bclip);
-        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &c2, DACT_RESUME_TOGGLE_START, 0, 0);
+        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &c2, DACT_RESUME_TOGGLE_START, 0, 0,
+                "Restore playback state on startup", d->resume_restore_startup, true);
         y += 30.0f;
 
         for (int k = 0; k < 2; ++k) {
             const gishur_box limit = playlist_box(bx, y, bw, 24.0f);
             mzt_emit_adwaita_checkbox_row(ui, elem++, &limit, k == 0 ? "Unlimited saved queues" : "Unlimited saved radio queues",
                                           d->resume_unlimited[k], mzt_point_in_box(ui->mouse_x, ui->mouse_y, &limit), bclip);
-            (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &limit, DACT_RESUME_UNLIMITED, k, 0);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &limit, DACT_RESUME_UNLIMITED, k, 0,
+                    k ? "Unlimited saved radio queues" : "Unlimited saved queues", d->resume_unlimited[k], true);
             y += 28.0f;
             if (!d->resume_unlimited[k]) {
                 dlg_emit_stepper_row(ui, elem++, bx, y, bw, k == 0 ? "Saved queue limit" : "Saved radio queue limit",
@@ -5150,7 +5209,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         if (d->confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER) {
             mzt_emit_kv_button(ui, elem++, &cancel, "Cancel", !d->confirm_remove_selected, false,
                                mzt_point_in_box(ui->mouse_x, ui->mouse_y, &cancel), 0U);
-            (void)dlg_hits_push(d, MZT_DHIT_CLOSE, &cancel, DACT_NONE, 0, 0);
+            (void)dlg_hits_push(d, MZT_DHIT_CLOSE, &cancel, DACT_NONE, 0, 0,
+                    "Cancel", false, true);
             dlg_emit_btn(ui, elem++, &yes, "Remove", d->confirm_remove_selected, false, 0U,
                          DACT_CONFIRM_ACTION, 0, 0, false);
         } else {
@@ -7591,7 +7651,7 @@ bool mzt_dialogs_handle_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *ip
     /* Reverse iterate dynamic hit table so top-most controls win */
     for (int i = d->hit_count - 1; i >= 0; --i) {
         const mzt_dlg_hit *h = &d->hits[i];
-        if (!mzt_point_in_box(mx, my, &h->rect)) continue;
+        if (h->kind == MZT_DHIT_NONE || !mzt_point_in_box(mx, my, &h->rect)) continue;
         if (h->kind == MZT_DHIT_CLOSE) {
             mzt_dialogs_close(ui, win);
             return true;

@@ -5804,12 +5804,7 @@ void mzt_overlay_remember_focus(mzt_ui *ui) {
     ui->overlay_opener_filter = ui->lib_active_filter_panel;
 }
 
-uint64_t mzt_sync_overlays(mzt_ui *ui, SDL_Window *win) {
-    size_t count = ush_overlay_stack_count(ui->overlays);
-    if (count == 0U && !mzt_has_any_overlay(ui)) {
-        ui->overlay_opener_input = NULL;
-        return 0U;
-    }
+static size_t overlay_layers(const mzt_ui *ui, ush_overlay_layer layers[24]) {
     /* Project the visible layers in paint order. The controls keep their own
      * interaction state, including the rules for clicks on their backdrops. */
     const mzt_popup_rect empty = {0};
@@ -5824,7 +5819,6 @@ uint64_t mzt_sync_overlays(mzt_ui *ui, SDL_Window *win) {
     const gishur_box *dc = &ui->dlg.combo.rect;
     mzt_popup_rect dialog = {db->x, db->y, db->width, db->height, db->width > 0.0f};
     mzt_popup_rect dialog_combo = {dc->x, dc->y, dc->width, dc->height, dc->width > 0.0f};
-    ush_overlay_layer layers[24];
     size_t n = 0U;
 #define LAYER(when, layer_id, type, rect) \
     if (when) { \
@@ -5864,6 +5858,23 @@ uint64_t mzt_sync_overlays(mzt_ui *ui, SDL_Window *win) {
           MZT_OVERLAY_EXT_MANAGER_MENU, USH_OVERLAY_MENU, empty)
 #undef LAYER
 
+    return n;
+}
+
+uint64_t mzt_visible_overlay(const mzt_ui *ui) {
+    ush_overlay_layer layers[24];
+    size_t n = overlay_layers(ui, layers);
+    return n ? layers[n - 1].id : 0;
+}
+
+uint64_t mzt_sync_overlays(mzt_ui *ui, SDL_Window *win) {
+    size_t count = ush_overlay_stack_count(ui->overlays);
+    if (count == 0U && !mzt_has_any_overlay(ui)) {
+        ui->overlay_opener_input = NULL;
+        return 0U;
+    }
+    ush_overlay_layer layers[24];
+    size_t n = overlay_layers(ui, layers);
     size_t keep = 0U;
     while (keep < count && keep < n) {
         ush_overlay_layer old;
@@ -7615,6 +7626,7 @@ bool mzt_hist_hits_push(mzt_ui *ui, mzt_hist_hit_kind kind, const gishur_box *re
         ui->hist_hit_cap = ncap;
     }
     mzt_hist_hit *h = &ui->hist_hits[ui->hist_hit_count++];
+    h->control = kind;
     h->kind = kind;
     h->rect = *rect;
     h->index = index;
@@ -7625,7 +7637,7 @@ bool mzt_hist_hits_push(mzt_ui *ui, mzt_hist_hit_kind kind, const gishur_box *re
 const mzt_hist_hit *mzt_hist_hit_at(const mzt_ui *ui, float mx, float my) {
     if (ui == NULL) return NULL;
     for (int i = ui->hist_hit_count - 1; i >= 0; --i) {
-        if (mzt_point_in_box(mx, my, &ui->hist_hits[i].rect)) {
+        if (ui->hist_hits[i].kind != MZT_HHIT_NONE && mzt_point_in_box(mx, my, &ui->hist_hits[i].rect)) {
             return &ui->hist_hits[i];
         }
     }

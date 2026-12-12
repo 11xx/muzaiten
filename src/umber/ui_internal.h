@@ -136,7 +136,7 @@ typedef enum mzt_hist_hit_kind {
 } mzt_hist_hit_kind;
 
 typedef struct mzt_hist_hit {
-    mzt_hist_hit_kind kind;
+    mzt_hist_hit_kind kind, control;
     gishur_box rect;
     int index;
     int aux;
@@ -922,6 +922,7 @@ typedef struct mzt_text_style {
 
 typedef struct mzt_visible_row_meta {
     gishur_rect hit_rect;
+    int64_t playlist_item_id;
     int global_index;
     int catalog_index;
     bool is_dir;
@@ -1446,6 +1447,8 @@ struct mzt_ui {
     mzt_smooth_scroller add_pl_smooth;
     mzt_popup_scroll popup_scroll[MZT_POPUP_SCROLL_COUNT];
     mzt_popup_rect popup_modal_scroll_rect;
+    char visible_skins[32][64];
+    int visible_skin_count;
     double add_pl_scroll_y;
     double add_pl_max_scroll;
     mzt_overlay_scrollbar add_pl_sb;
@@ -2038,6 +2041,7 @@ void mzt_files_preserve_selection(mzt_ui *ui);
 void mzt_files_restore_selection(mzt_ui *ui);
 void mzt_refresh_files_entries_live(mzt_ui *ui, const mzt_ipc_state *ipc);
 const char *mzt_demo_playlist_name(int index);
+const char *mzt_demo_extension_title(const mzt_ui *ui, int index);
 
 enum {
     MZT_OVERLAY_COMPACT_MENU = 1001,
@@ -2061,6 +2065,8 @@ enum {
     MZT_OVERLAY_DIALOG_BASE = 1200,
     MZT_OVERLAY_SHEET_BASE = 1400,
 };
+uint64_t mzt_visible_overlay(const mzt_ui *ui);
+bool mzt_menu_entry_checked(const mzt_ui *ui, mzt_menu_action action_id);
 uint64_t mzt_sync_overlays(mzt_ui *ui, SDL_Window *win);
 void mzt_overlay_remember_focus(mzt_ui *ui);
 

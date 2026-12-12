@@ -95,6 +95,10 @@ typedef struct mzt_dlg_hit {
     int action_id;
     int index;
     int aux;
+    char label[192];
+    /* A disabled control retains its semantic role and has no hit kind. */
+    mzt_dlg_hit_kind control;
+    bool active, multiline;
 } mzt_dlg_hit;
 
 typedef struct mzt_keybinding {
