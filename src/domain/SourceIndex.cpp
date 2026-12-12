@@ -1072,7 +1072,21 @@ void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change, b
             if (previous && *previous == fresh) return;
 
             const bool hasSources = !fresh.sources.empty();
-            if (hasSources) catalogueChanged |= persistGroup(db, fresh);
+            if (hasSources && persistGroup(db, fresh) && !catalogueChanged) {
+                // A listing can change the published source index independently
+                // of the local catalogue. Require both sides to exclude files.
+                const auto listingsOnly = [&](const IndexedRecordingSources &entry) {
+                    return entry.canonical == group.canonical && entry.members.size() == 1
+                        && std::ranges::all_of(entry.sources, [](const IndexedSource &source) {
+                            return source.accepted.kind == RecordingSourceKind::Listing;
+                        });
+                };
+                catalogueChanged = !old || !listingsOnly(fresh) || (previous && !listingsOnly(*previous))
+                    || change.invalidation.links.size() != 1
+                    || change.invalidation.links.front().relation != "listing-of"
+                    || !change.invalidation.aliases.empty() || !change.changedLocalFiles.empty()
+                    || !change.changedListingInstances.empty() || change.changedFileRoot.has_value();
+            }
             const Data::Entry entry = old && hasSources
                 ? std::make_shared<const IndexedRecordingSources>(std::move(fresh)) : nullptr;
             for (const auto &member : group.members) {

@@ -734,6 +734,10 @@ void CoreChromaprintEvidenceTest::artworkPdqListingChromaprintAndCatalogueTable(
         QVERIFY2(seeded.has_value(), seeded.has_value() ? "" : seeded.error().detail.c_str());
     }
 
+    const auto revision = [&] { return sqlText(coreDb, "SELECT revision FROM ops_catalogue_revision"); };
+    const auto beforeArtwork = revision();
+    QVERIFY(!beforeArtwork.isEmpty());
+
     // Admit two perceptually identical artworks (different sha256) and confirm similar-cover link.
     domain::AdmitArtworkObservation art1;
     art1.recording = fileRecordingId;
@@ -760,6 +764,8 @@ void CoreChromaprintEvidenceTest::artworkPdqListingChromaprintAndCatalogueTable(
         domain::CoreCommand{md::TypeId::mint("cmd").format(), art2, std::nullopt});
     QVERIFY2(art2Res.has_value(), art2Res.has_value() ? "" : art2Res.error().detail.c_str());
 
+    QCOMPARE(revision(), beforeArtwork);
+
     // Admit live-playback chromaprint on the extension listing (matching local file audio).
     domain::AdmitListingChromaprint listFp;
     listFp.listing = extListingId;
@@ -771,6 +777,8 @@ void CoreChromaprintEvidenceTest::artworkPdqListingChromaprintAndCatalogueTable(
     const auto listFpRes = submitCoreCommand(fixture,
         domain::CoreCommand{md::TypeId::mint("cmd").format(), listFp, std::nullopt});
     QVERIFY2(listFpRes.has_value(), listFpRes.has_value() ? "" : listFpRes.error().detail.c_str());
+
+    QCOMPARE(revision(), beforeArtwork);
 
     // Verify LSH candidate lookup finds the local file from the listing and AdmitAudioMatch links them.
     {
@@ -800,6 +808,8 @@ void CoreChromaprintEvidenceTest::artworkPdqListingChromaprintAndCatalogueTable(
     QVERIFY2(matchRes.has_value(), matchRes.has_value() ? "" : matchRes.error().detail.c_str());
     QVERIFY(matchRes->audioMatch.has_value());
     QCOMPARE(matchRes->audioMatch->disposition, std::string("auto-accepted"));
+
+    QVERIFY(revision().toLongLong() > beforeArtwork.toLongLong());
 
     // Verify similar-cover link exists in SQLite.
     {

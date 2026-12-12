@@ -12,6 +12,7 @@
 #include "domain/FilePlacementsSql.h"
 #include "domain/PairProtocol.h"
 #include "domain/RatingIntentsSql.h"
+#include "domain/SourceIndexWriter.h"
 #include "extensions/CatalogueObservation.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
@@ -517,7 +518,7 @@ std::set<std::string> acceptedListingOfRecordings(const Database &db, std::strin
 }
 
 CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue::PreparedObservation &observation,
-    const std::function<bool()> &cancelled, CatalogueCommit &commit)
+    const std::function<bool()> &cancelled, CatalogueCommit &commit, bool &listingOnly)
 {
     ExtensionCatalogue::ObservationAssignments assignments;
     std::vector<std::pair<ObservationCoordinate, std::string>> fresh;
@@ -743,6 +744,21 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
         localCreditArtists, std::move(listingOfLink), std::move(identifiedByLinks), reuseExistingListing, omitListing};
     const auto batch = observation.materialize(assignments, fact);
     if (!batch) fail(CoreErrorCode::Rejected, "Invalid prepared catalogue observation");
+    // Browse credits can fall back to the held artist name. Reused named
+    // artists must already have the exact body supplied by this observation.
+    listingOnly = subjectKey.recordKind == RecordKind::Recording && !listingId.empty()
+        && observation.emitsListingOf() && !reuseExistingListing
+        && std::ranges::all_of(batch->records, [&](const CatalogueItem &item) {
+            if (item.kind != RecordKind::Artist)
+                return item.kind == RecordKind::Recording || item.kind == RecordKind::Listing
+                    || item.kind == RecordKind::Evidence || item.kind == RecordKind::Link;
+            checkCancelled(cancelled);
+            const auto body = decodeRecord(item.body, CatalogueBatch::maxRecordBytes);
+            const auto id = textMember(body, "id");
+            if (!member(body, "name") || mintedInBatch.contains(std::string(id))) return true;
+            Query held(db, "SELECT r.body FROM identity i JOIN record r USING(rid) WHERE i.public_id=?1", id);
+            return held.next() && std::ranges::equal(held.bytes(0), item.body);
+        });
     commit = acceptBatch(db, *batch, cancelled);
     for (const auto &[key, id] : fresh) key.insert(db, id);
     commit.changed |= !fresh.empty();
@@ -3821,6 +3837,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     CoreCommandOutcome outcome;
     CatalogueCommit commit{};
     bool observationChanged = false;
+    bool listingOnly = false;
     if (radio) {
         commit = writeRadioAnnotations(db, *radio, cancelled);
         outcome = {commit.frontier, commit.changed, false, {}};
@@ -3862,7 +3879,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         outcome = {commit.frontier, commit.changed, false, {}};
     } else if (observation) {
         if (observationEdit) requireReachable(!identityRow(db, command.id));
-        outcome = admitObservation(db, *observation->selection(), cancelled, commit);
+        outcome = admitObservation(db, *observation->selection(), cancelled, commit, listingOnly);
         observationChanged = commit.changed;
         if (observationEdit) {
             const auto installation = readInstallation(db);
@@ -3950,7 +3967,31 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     const bool obligation = recordInvalidation(db, commit);
     recordStamp(db);
     checkCancelled(cancelled);
-    commitSources(tx, commit, outcome.catalogueChanged);
+    // Keep notifications for playlist display, saved queues and routing. The
+    // durable browse stamp covers captured files, editions, aliases and
+    // personal state. Standalone service evidence has none of those inputs.
+    bool advanceBrowse = outcome.catalogueChanged;
+    const auto &scope = commit.invalidation;
+    if (advanceBrowse && !observationEdit && (listingOnly || listingFp || artworkObs)
+        && scope.aliases.empty() && scope.annotations.empty() && !scope.trust
+        && commit.changedListingInstances.empty() && commit.changedLocalFiles.empty() && !commit.changedFileRoot
+        && std::ranges::all_of(scope.links, [&](const LinkKey &link) {
+            return artworkObs ? link.relation == "depicted-by" || link.relation == "similar-cover"
+                              : link.relation == "listing-of";
+        })) {
+        if (artworkObs) {
+            advanceBrowse = false;
+        } else {
+            const auto &recording = listingFp ? listingFp->recording : outcome.observation->subject;
+            const auto indexed = readSourceGroup(db, recording);
+            advanceBrowse = Query(db, R"(SELECT 1 FROM identity i JOIN alias a ON a.member_rid=i.rid
+                WHERE i.public_id=?1 AND a.relation='same-as')", recording).next()
+                || (indexed && std::ranges::any_of(indexed->sources, [](const IndexedSource &source) {
+                    return source.accepted.kind != RecordingSourceKind::Listing;
+                }));
+        }
+    }
+    commitSources(tx, commit, advanceBrowse);
     invalidated = obligation;
     return outcome;
 }

@@ -17562,10 +17562,25 @@ for raw in sys.stdin:
                 .arg(QString::fromStdString(listingId)));
         };
 
+        const auto revision = [&] {
+            return querySqlStr(corePath->filePath(), u"SELECT revision FROM ops_catalogue_revision"_s);
+        };
+        const auto before = revision();
+        QVERIFY(!before.isEmpty());
+
         // 1. Admit checked public subject PrivDeliv01 -> recPub, lst0.
         const auto cat0 = admitCatalogueSync(client, route.select(0));
         QVERIFY2(cat0 && cat0->observation, cat0 ? "" : cat0.error().detail.c_str());
         const std::string recPub = cat0->observation->subject;
+
+        QVERIFY(cat0->catalogueChanged);
+        QCOMPARE(revision(), before);
+        const auto refresh = admitCatalogueSync(client, route.select(0));
+        QVERIFY(refresh && refresh->observation && refresh->changed && refresh->catalogueChanged);
+        QCOMPARE(refresh->observation->subject, recPub);
+        QCOMPARE(refresh->observation->listing, cat0->observation->listing);
+        QVERIFY(refresh->observation->evidence != cat0->observation->evidence);
+        QCOMPARE(revision(), before);
 
         // 2. Admit private delivery PlayFirst01 via playback -> recPriv, lstPriv (recPriv != recPub).
         const auto proj1 = projectTrackFromItem(extId, session.connection.id, routing.get(), pageItems[1], true);
@@ -17580,6 +17595,8 @@ for raw in sys.stdin:
         QVERIFY(!recPriv.empty() && !lstPriv.empty());
         QVERIFY(recPub != recPriv);
         QCOMPARE(acceptedListingOfCount(lstPriv), u"1"_s);
+
+        QCOMPARE(revision(), before);
 
         // 3. Checked row linking established public subject PrivDeliv01 to held delivery PlayFirst01:
         //    (a) admits proved public catalogue metadata onto recPub,
@@ -17641,7 +17658,7 @@ for raw in sys.stdin:
             domain::DomainCoordinator owner(*historyPath, domain::DomainOpen::ExistingPair,
                 [&](auto r) { opened = std::move(r); });
             QVERIFY(QTest::qWaitFor([&] { return opened.has_value(); }));
-            QVERIFY2(*opened, opened->error().detail.c_str());
+            QVERIFY2(*opened, *opened ? "" : opened->error().detail.c_str());
 
             const auto submitSync = [&](domain::CoreCommand cmd) -> domain::CoreResult<domain::CoreCommandOutcome> {
                 std::optional<domain::CoreResult<domain::CoreCommandOutcome>> out;
@@ -17676,6 +17693,14 @@ for raw in sys.stdin:
                 return body;
             };
 
+            const auto initialSources = owner.sourceIndex();
+            QVERIFY(initialSources);
+            const auto held = initialSources->find(recPriv);
+            QVERIFY(held && held->sources.size() == 1);
+            QCOMPARE(held->sources.front().accepted.id, lstPriv);
+            const auto beforeFingerprint = revision();
+            QVERIFY(!beforeFingerprint.isEmpty());
+
             // 4a. Chromaprint writer keeps its pair-bound rejection for (lstPriv, recPub), while accepting (lstPriv, recPriv).
             domain::AdmitListingChromaprint badFp;
             badFp.listing = lstPriv;
@@ -17694,6 +17719,8 @@ for raw in sys.stdin:
             const auto okFpRes = submitSync({md::TypeId::mint("cmd").format(), okFp, {}});
             QVERIFY2(okFpRes.has_value(), okFpRes ? "" : okFpRes.error().detail.c_str());
 
+            QCOMPARE(revision(), beforeFingerprint);
+
             // 4b. Two accepted listing-of edges whose targets are linked by same-as count as ONE canonical target.
             const std::string sameAsRec2 = md::TypeId::mint("recording").format();
             const auto &saFrom = sameAsRec1 < sameAsRec2 ? sameAsRec1 : sameAsRec2;
@@ -17706,11 +17733,16 @@ for raw in sys.stdin:
             const auto batchRes1 = submitSync({md::TypeId::mint("cmd").format(), std::move(sameAsBatch), {}});
             QVERIFY2(batchRes1.has_value(), batchRes1 ? "" : batchRes1.error().detail.c_str());
 
+            QVERIFY(revision().toLongLong() > beforeFingerprint.toLongLong());
+
+            const auto afterAlias = revision();
             domain::AdmitListingChromaprint sameAsFp = okFp;
             sameAsFp.listing = sameAsLst;
             sameAsFp.recording = sameAsRec2;
             const auto sameAsFpRes = submitSync({md::TypeId::mint("cmd").format(), sameAsFp, {}});
             QVERIFY2(sameAsFpRes.has_value(), sameAsFpRes ? "" : sameAsFpRes.error().detail.c_str());
+
+            QVERIFY(revision().toLongLong() > afterAlias.toLongLong());
 
             // 4c. Pre-existing non-equivalent multi-target listing (>1 canonical targets):
             //     admitListingChromaprint keeps rejecting the ambiguous pair.
