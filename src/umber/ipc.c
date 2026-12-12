@@ -85,6 +85,7 @@ typedef enum req_kind {
     REQ_SCROBBLER_MUTATE,
     REQ_SCROBBLER_TOGGLE,
     REQ_SCROBBLER_REMOVE,
+    REQ_SCROBBLER_CLEAR,
     REQ_SCROBBLER_TEST,
     REQ_SCROBBLER_LASTFM_AUTH,
     REQ_SCROBBLER_BACKFILL,
@@ -147,6 +148,8 @@ typedef struct pending_req {
     double sent_ms;
     bool toggle_value;
     bool toggle_superseded;
+    char (*backlog_ids)[96];
+    size_t backlog_count;
 } pending_req;
 
 enum {
@@ -749,6 +752,8 @@ static bool take_pending_by_id(mzt_ipc *c, uint64_t req_id, pending_req *out) {
             }
         }
     }
+    /* A backlog acknowledgement always requires its explicit v2 request ID. */
+    if (!req_id && c->pending[match].backlog_ids) return false;
     *out = c->pending[match];
     if (match + 1U < c->pending_count) {
         memmove(&c->pending[match], &c->pending[match + 1U],
@@ -796,7 +801,35 @@ static void scrobbler_switch_error(mzt_ipc *c, const char *message) {
     mzt_ipc_push_notice(c, "scrobblers", message, NULL, true, false, 7000);
 }
 
+static void backlog_notice(mzt_ipc *c, const char *message, bool error) {
+    mzt_ipc_state *s = &c->st;
+    copy_str(s->backlog_notice, sizeof(s->backlog_notice), message);
+    s->backlog_notice_is_error = error;
+    s->backlog_notice_until_ms = ipc_now_ms() + 7000;
+    copy_str(s->scrobbler_notice, sizeof(s->scrobbler_notice), message);
+    s->scrobbler_notice_is_error = error;
+    mzt_ipc_push_notice(c, "scrobblers", message, NULL, error, false, 7000);
+}
+
+static void backlog_cleared(mzt_ipc *c, int64_t count) {
+    char message[96];
+    snprintf(message, sizeof(message), "Cleared %lld pending scrobble%s.", (long long)count, count == 1 ? "" : "s");
+    backlog_notice(c, message, false);
+}
+
+static void free_backlog_requests(mzt_ipc *c) {
+    for (size_t i = 0; i < c->pending_count; ++i) {
+        free(c->pending[i].backlog_ids);
+        c->pending[i].backlog_ids = NULL;
+    }
+    c->st.backlog_pending = 0;
+}
+
 static void interrupt_scrobbler_actions(mzt_ipc *c) {
+    if (c->st.backlog_pending) {
+        free_backlog_requests(c);
+        backlog_notice(c, "Connection lost. Check the backlog after reconnecting.", true);
+    }
     if (c->st.scrobbler_toggles_pending) {
         c->st.scrobbler_toggles_pending = 0;
         scrobbler_switch_error(c, "Connection lost. Check scrobbler settings after reconnecting.");
@@ -5829,6 +5862,29 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
     if (pr.kind == REQ_QUEUE) {
         c->queue_slice_inflight = false;
     }
+    if (pr.kind == REQ_SCROBBLER_CLEAR) {
+        if (!pr.backlog_ids) return true;
+        --s->backlog_pending;
+        const mzt_json *ids = mzt_json_get(msg, "destinations");
+        bool matches = ids && ids->type == MZT_JSON_ARRAY && mzt_json_len(ids) == pr.backlog_count;
+        for (size_t i = 0; matches && i < pr.backlog_count; ++i) {
+            const mzt_json *id = mzt_json_at(ids, i);
+            matches = mzt_json_len(id) == strlen(pr.backlog_ids[i]) &&
+                      !strcmp(mzt_json_str(id, ""), pr.backlog_ids[i]);
+        }
+        free(pr.backlog_ids);
+        double cleared = mzt_json_num(mzt_json_get(msg, "cleared"), -1);
+        if (!ok) {
+            backlog_notice(c, mzt_json_str(mzt_json_get(msg, "error"), "Backlog request refused."), true);
+        } else if (matches && cleared >= 0 && cleared <= INT_MAX && cleared == floor(cleared)) {
+            backlog_cleared(c, (int)cleared);
+        } else {
+            backlog_notice(c, "Could not confirm the backlog change. Check the refreshed counts.", true);
+        }
+        ++s->scrobble_push_rev;
+        schedule_scrobblers_refresh(c);
+        return true;
+    }
     if (pr.kind == REQ_SCROBBLER_REMOVE) s->scrobbler_removal_pending = false;
     if (pr.kind == REQ_SCROBBLER_TOGGLE) {
         if (pr.toggle_superseded || s->conn != MZT_CONN_CONNECTED) return true;
@@ -6154,6 +6210,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
                  mzt_json_str(mzt_json_get(msg, "undo_status"), "ok"),
                  (unsigned long long)s->queue_revision);
         break;
+    case REQ_SCROBBLER_CLEAR:
     case REQ_WORKFLOW:
         break;
     case REQ_ACTION:
@@ -6859,6 +6916,7 @@ void mzt_ipc_destroy(mzt_ipc *c) {
     portable_transfer_free(c->portable);
     clear_reader_queue(c);
     free(c->reader_q);
+    free_backlog_requests(c);
     free(c->pending);
     if (c->fd >= 0) close(c->fd);
     free(c->rx_buf);
@@ -7267,6 +7325,7 @@ void mzt_ipc_load_demo_fixture(mzt_ipc *c) {
         s->scrobblers[2].authenticated = false;
         s->scrobblers[2].reserved = true;
         s->scrobblers_loaded = true;
+        s->scrobblers_read = MZT_READ_READY;
     }
 
     copy_str(s->stop_after_mode, sizeof(s->stop_after_mode), "off");
@@ -11419,21 +11478,61 @@ bool mzt_ipc_scrobbler_retry_pending(mzt_ipc *c) {
                                REQ_SCROBBLER_MUTATE, 0, 0, 0, NULL, "Retrying pending scrobbles.");
 }
 
-bool mzt_ipc_scrobbler_clear_backlog(mzt_ipc *c) {
-    if (c == NULL) return false;
-    if (c->st.conn == MZT_CONN_DEMO) {
-        for (size_t i = 0U; i < c->st.scrobbler_count; ++i) {
-            c->st.scrobblers[i].pending = 0;
-            c->st.scrobblers[i].queued_count = 0;
+bool mzt_ipc_scrobbler_clear_backlog(mzt_ipc *c, const char *const *ids, size_t count) {
+    if (!c || !ids || !count || c->st.scrobblers_read != MZT_READ_READY) return false;
+    for (size_t i = 0; i < c->pending_count; ++i)
+        if (c->pending[i].kind == REQ_SCROBBLER_CLEAR) return false;
+
+    /* Own the exact submission across status refreshes and changes of filter. */
+    char (*scope)[96] = calloc(count, sizeof(*scope));
+    if (!scope) return false;
+    size_t n = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const mzt_scrobbler_dest *dest = mzt_scrobbler_target(&c->st, ids[i]);
+        if (!dest || isspace((unsigned char)ids[i][0]) || isspace((unsigned char)ids[i][strlen(ids[i]) - 1])) {
+            free(scope);
+            return false;
         }
-        copy_str(c->st.scrobbler_notice, sizeof(c->st.scrobbler_notice), "Cleared pending scrobble backlog.");
-        c->st.scrobbler_notice_is_error = false;
-        c->st.state_version++;
+        size_t j = 0;
+        while (j < n && strcmp(scope[j], ids[i])) ++j;
+        if (j == n) copy_str(scope[n++], sizeof(*scope), ids[i]);
+    }
+    if (c->st.conn == MZT_CONN_DEMO) {
+        int64_t cleared = 0;
+        for (size_t i = 0; i < c->st.scrobbler_count; ++i) {
+            mzt_scrobbler_dest *dest = &c->st.scrobblers[i];
+            for (size_t j = 0; j < n; ++j) {
+                if (strcmp(dest->id, scope[j])) continue;
+                cleared += dest->pending;
+                dest->pending = dest->queued_count = 0;
+                break;
+            }
+        }
+        free(scope);
+        ++c->st.scrobblers_revision;
+        backlog_cleared(c, cleared);
         return true;
     }
-    if (c->st.conn != MZT_CONN_CONNECTED) return false;
-    return send_json_line_full(c, "{\"command\":\"scrobbler-clear-backlog\",\"args\":{}}",
-                               REQ_SCROBBLER_MUTATE, 0, 0, 0, NULL, "Cleared scrobble backlog.");
+    mzt_jbuf jb = {0};
+    jbuf_append_raw(&jb, "{\"command\":\"scrobbler-clear-backlog\",\"args\":{\"require_configured\":true,\"destination_ids\":[");
+    for (size_t i = 0; i < n; ++i) {
+        if (i) jbuf_append_raw(&jb, ",");
+        jbuf_append_quoted(&jb, scope[i]);
+    }
+    jbuf_append_raw(&jb, "]}}");
+    bool ok = !jb.failed && send_json_line_full(c, jb.data, REQ_SCROBBLER_CLEAR, 0, 0, 0, NULL, NULL);
+    jbuf_free(&jb);
+    if (!ok) {
+        free(scope);
+        return false;
+    }
+    pending_req *pr = &c->pending[c->pending_count - 1];
+    pr->backlog_ids = scope;
+    pr->backlog_count = n;
+    ++c->st.backlog_pending;
+    c->st.backlog_notice_until_ms = 0;
+    ++c->st.state_version;
+    return true;
 }
 
 bool mzt_ipc_fetch_ui_legacy_settings(mzt_ipc *c) {

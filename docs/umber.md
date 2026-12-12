@@ -449,6 +449,11 @@ credentials between storage backends.
 
 
 - **Dual History and Scrobblers presentation:** clicking `History` in the NavigationBar opens the tabbed in-window workspace view (`Listening History` and `Scrobblers`), while selecting `History > Listening history...` or `History > Scrobblers > Manage scrobblers...` from the Menu bar opens the same tabbed UI as an in-window Umber modal overlay. Both surfaces share live runtime IPC controls: a sticky multi-select `Destination` filter menu, footer actions (`Scrobble selected`, `Forget track's listening behavior...`, `Retry pending`, `Clear backlog`, `Refresh`), inline-editable Scrobbler Name and URL fields, `Add server...`, `Last.fm API settings...`, offline-mode toggling, credentials and connection testing, pending counts, and listening-history backfill controls.
+- **Clear backlog** discards pending deliveries for the destinations in the
+  current filter, including disabled servers. **Show all destinations** includes
+  every listed server. Local listens and sent records stay intact. Wait for the
+  confirmed count in History. If a destination disappears, check the filter
+  before trying again.
 - Server switches and **Offline mode** show the last confirmed settings.
   Clicking again while a change is pending reverses the request. A refused
   change displays an error. Check the settings after a disconnect before
@@ -594,5 +599,12 @@ for the visible items.
 | Ratings & track flags | `rate-album`, `track-flags-get`, `track-flags-set` (alongside `rate` and track preferences) |
 | Extensions catalogue, sign-in & vault | `extension-catalogue-open`, `extension-catalogue-browse`, `extension-catalogue-search`, `extension-catalogue-detail`, `extension-catalogue-close`, `extension-catalogue-action`, `extension-catalogue-direct-action`, `extension-accounts-list`, `extension-account-switch`, `extension-signin-begin`, `extension-signin-view`, `extension-signin-answer`, `extension-signin-launch`, `extension-signin-cancel`, `extension-vault-status`, `extension-vault-select-backend`, `extension-vault-open`, `extension-vault-lock` |
 | Radio | `extension-radio-start`, `radio-status`, `radio-toggle`, `radio-refresh`, `radio-config-set` |
+
+`scrobbler-clear-backlog` takes a nonempty `destination_ids` array or a
+single `id`. Repeated IDs count once. Umber sets `require_configured` to true
+so a missing or retiring destination invalidates the entire operation. Omitting
+this flag allows maintenance clients to clear orphaned deliveries. Success
+returns the distinct `destinations` in request order and a nonnegative `cleared`
+count. Read `scrobblers-status` for current per-server counts.
 
 See [CLI reference](cli.md) for managing `muzaiten-runtime` from the command line (`muzaiten runtime start|status|stop`) and [Runtime state and paths](state-and-paths.md) for the complete directory layout.

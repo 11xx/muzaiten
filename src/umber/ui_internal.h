@@ -2061,6 +2061,7 @@ mzt_history_pane *mzt_ui_active_history_pane(mzt_ui *ui);
 void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc, double now_ms);
 bool mzt_ui_handle_history_selection_key(mzt_ui *ui, mzt_ipc *ipc, SDL_Keycode key, SDL_Keymod mod);
 void mzt_ui_finish_history_forget(mzt_ui *ui, mzt_ipc *ipc, bool confirm);
+bool mzt_hist_dest_current(mzt_ui *ui, const mzt_ipc_state *st);
 bool mzt_hist_dest_is_selected(const mzt_ui *ui, const char *dest_id);
 void mzt_hist_dest_toggle(mzt_ui *ui, const char *dest_id);
 void mzt_hist_dest_clear(mzt_ui *ui);

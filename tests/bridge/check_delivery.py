@@ -543,6 +543,10 @@ os._exit(0)
             self.assertGreaterEqual(len(listens), 2)
             before = [snapshot(dest) for dest in (a, b, c)]
             self.assertFalse(request(command, destination_ids=[])["ok"])
+            for invalid in ([a, 1], [a, " " + b], [a, None]):
+                self.assertFalse(request(command, destination_ids=invalid)["ok"])
+            self.assertFalse(request(command, destination_ids=[a, "lastfm"], require_configured=True)["ok"])
+            self.assertEqual([snapshot(dest) for dest in (a, b, c)], before)
             failed = request(command, destination_ids=[a, b])
             self.assertFalse(failed["ok"])
             self.assertIn("second destination rejected", failed["error"])

@@ -4915,6 +4915,10 @@ static bool handle_floating_popups_click(mzt_ui *ui, float mx, float my, mzt_ipc
     if (ui->hist_dest_popover_open && ui->popup_hist_dest_rect.visible) {
         if (mzt_point_in_popup(mx, my, &ui->popup_hist_dest_rect)) {
             const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+            if (!mzt_hist_dest_current(ui, st)) {
+                mzt_ui_set_notice_ex(ui, "Check the destinations after status refreshes.", true, false, 5000);
+                return true;
+            }
             float py = ui->popup_hist_dest_rect.y - (float)ui->popup_scroll[MZT_POPUP_SCROLL_HISTORY_DEST].y;
             if (my >= py + 4.0f && my < py + 28.0f) {
                 mzt_hist_dest_clear(ui);
@@ -4923,7 +4927,8 @@ static bool handle_floating_popups_click(mzt_ui *ui, float mx, float my, mzt_ipc
             }
             if (st != NULL && my >= py + 37.0f) {
                 int idx = (int)floorf((my - (py + 37.0f)) / 24.0f);
-                if (idx >= 0 && (size_t)idx < st->scrobbler_count) {
+                if (idx >= 0 && (size_t)idx < st->scrobbler_count &&
+                    mzt_scrobbler_target(st, st->scrobblers[idx].id)) {
                     mzt_hist_dest_toggle(ui, st->scrobblers[idx].id);
                     mzt_ui_sync_history(ui, ipc, mzt_now_ms());
                 }

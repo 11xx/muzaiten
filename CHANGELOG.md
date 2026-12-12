@@ -54,6 +54,9 @@
 
 ### Reliability
 
+- In both Umber History views, **Clear backlog** uses the displayed destination
+  filter and reports the cleared count only after the runtime confirms it.
+
 - Umber waits for confirmation before showing a server as disabled or
   Offline mode as active. Rejected changes leave the confirmed settings
   visible, including after rapid clicks.

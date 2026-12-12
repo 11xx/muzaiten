@@ -1006,7 +1006,11 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
             hsum = mzt_arena_printf(ui, "%d demo plays · %s", total_rows, dest_lbl);
         }
         gishur_box sb = {db.x + db.width + 12.0f, y + 6.0f, pw - db.width - 32.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, ID_TOOLBAR_SUMMARY, &sb, hsum, STYLE_SMALL, th->text_secondary, false, false, outer_clip);
+        bool result = ipc && ipc->backlog_notice_until_ms > mzt_now_ms();
+        if (ipc && ipc->backlog_pending) hsum = "Waiting for backlog confirmation...";
+        else if (result) hsum = ipc->backlog_notice;
+        mzt_emit_text(ui, ID_TOOLBAR_SUMMARY, &sb, hsum, STYLE_SMALL,
+                      result && ipc->backlog_notice_is_error ? th->err_red : th->text_secondary, false, false, outer_clip);
         y += 36.0f;
 
         /* Table Header (22 px, resizable/reorderable via ui->layout.history_cols) */
@@ -1198,9 +1202,11 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
             float bw = mzt_measure_text_w(ui, hbtns[i].lbl, STYLE_SMALL) + 20.0f;
             rx -= bw;
             gishur_box bb = {rx, content_bottom + 7.0f, bw, 26.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_hist_hits_push(ui, hbtns[i].kind, &bb, i, 0);
-            mzt_emit_kv_button(ui, (uint32_t)(ID_HIST_BTN_BASE + i), &bb, hbtns[i].lbl,
-                               false, false, allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bb), outer_clip);
+            bool enabled = hbtns[i].kind != MZT_HHIT_BTN_CLEAR_BACKLOG ||
+                (scrobblers_ready && ipc->scrobbler_count && !ipc->backlog_pending && !ipc->scrobbler_removal_pending);
+            if (enabled) mzt_hist_hits_push(ui, hbtns[i].kind, &bb, i, 0);
+            mzt_emit_kv_button_ex(ui, (uint32_t)(ID_HIST_BTN_BASE + i), &bb, hbtns[i].lbl,
+                                  false, false, enabled, allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bb), outer_clip);
             rx -= 8.0f;
         }
     } else {

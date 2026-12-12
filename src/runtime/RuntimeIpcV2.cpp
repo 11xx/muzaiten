@@ -9292,20 +9292,40 @@ QJsonObject RuntimeIpcV2::handleScrobblerRetryPending(const QJsonObject &args)
     };
 }
 
+static QStringList backlogDestinationIds(const QJsonObject &args)
+{
+    const auto ids = args.value(QStringLiteral("destination_ids"));
+    const auto id = args.value(QStringLiteral("id"));
+    if (ids.isUndefined()) {
+        const QString single = id.toString();
+        if (single.isEmpty() || single != single.trimmed()) return {};
+        return {single};
+    }
+    if (!ids.isArray() || !id.isUndefined()) return {};
+    QStringList result;
+    for (const auto &value : ids.toArray()) {
+        const QString key = value.toString();
+        if (!value.isString() || key != key.trimmed()) return {};
+        if (!key.isEmpty() && !result.contains(key)) result.append(key);
+    }
+    return result;
+}
+
 QJsonObject RuntimeIpcV2::handleScrobblerClearBacklog(const QJsonObject &args)
 {
-    QStringList destIds;
-    if (args.value(QStringLiteral("destination_ids")).isArray()) {
-        for (const QJsonValue &v : args.value(QStringLiteral("destination_ids")).toArray()) {
-            const QString id = v.toString().trimmed();
-            if (!id.isEmpty() && !destIds.contains(id)) destIds.push_back(id);
-        }
-    } else if (!args.value(QStringLiteral("id")).toString().trimmed().isEmpty()) {
-        destIds.push_back(args.value(QStringLiteral("id")).toString().trimmed());
-    }
+    const auto destIds = backlogDestinationIds(args);
     if (destIds.isEmpty()) {
         return makeError(QStringLiteral("scrobbler-clear-backlog requires at least one destination id"),
                          QStringLiteral("invalid-request"));
+    }
+    // History acts on configured rows. Maintenance clients may explicitly clear orphaned obligations.
+    if (args.value(QStringLiteral("require_configured")).toBool()) {
+        const auto destinations = m_core.scrobbleDestinations();
+        for (const auto &id : destIds) {
+            if (!destinations.find(id) || m_core.m_removingScrobblers.contains(id)) {
+                return makeError(QStringLiteral("Scrobbler destination unavailable"), QStringLiteral("not-found"));
+            }
+        }
     }
     int cleared = 0;
     if (m_core.m_delivery != nullptr) {
@@ -9322,6 +9342,8 @@ QJsonObject RuntimeIpcV2::handleScrobblerClearBacklog(const QJsonObject &args)
                 ? QStringLiteral("Failed to clear pending scrobbles")
                 : m_core.m_listenHistory->lastError());
         }
+    } else {
+        return makeError(QStringLiteral("Scrobble backlog unavailable"));
     }
     publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("backlog")}, {
         {QStringLiteral("cleared"), cleared},

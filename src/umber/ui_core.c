@@ -7556,6 +7556,33 @@ void mzt_pl_sb_sel_click(mzt_ui *ui, int row, bool shift, bool ctrl) {
     ui->pl_sb_focus_row = row;
 }
 
+bool mzt_hist_dest_current(mzt_ui *ui, const mzt_ipc_state *st) {
+    const mzt_history_pane *pane = mzt_ui_active_history_pane(ui);
+    return pane && st && mzt_ui_active_history_subtab(ui) == 0 && st->scrobblers_loaded &&
+        st->scrobblers_read == MZT_READ_READY && pane->drawn_scrobblers_revision == st->scrobblers_revision &&
+        (st->conn == MZT_CONN_DEMO || (st->conn == MZT_CONN_CONNECTED && st->protocol_version >= 2 &&
+         ui->live_history_connection == st->connection_generation &&
+         ui->live_seen_scrobble_rev == st->scrobble_push_rev));
+}
+
+static void history_clear_backlog(mzt_ui *ui, const mzt_ipc_state *st, mzt_ipc *ipc) {
+    if (st && st->backlog_pending) return;
+    bool sent = false;
+    if (ipc && st == mzt_ipc_get_state(ipc) && mzt_hist_dest_current(ui, st) && !st->scrobbler_removal_pending) {
+        const mzt_history_pane *pane = mzt_ui_active_history_pane(ui);
+        /* Resolve the entire explicit selection, including IDs missing from the latest rows. */
+        size_t n = pane->destination_count ? (size_t)pane->destination_count : st->scrobbler_count;
+        const char **ids = n ? calloc(n, sizeof(*ids)) : NULL;
+        if (ids) {
+            for (size_t i = 0; i < n; ++i)
+                ids[i] = pane->destination_count ? pane->destinations[i] : st->scrobblers[i].id;
+            sent = mzt_ipc_scrobbler_clear_backlog(ipc, ids, n);
+            free(ids);
+        }
+    }
+    if (!sent) mzt_ui_set_notice_ex(ui, "Could not clear the backlog. Check the destinations and refresh.", true, false, 5000);
+}
+
 bool mzt_hist_dest_is_selected(const mzt_ui *ui, const char *dest_id) {
     if (ui == NULL || dest_id == NULL || dest_id[0] == '\0') return false;
     const mzt_history_pane *pane = history_surface(ui) == 2 ? &ui->history_modal : &ui->history_view;
@@ -8192,8 +8219,7 @@ bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ip
         mzt_ui_set_notice(ui, "Retrying pending scrobbles.");
         return true;
     case MZT_HHIT_BTN_CLEAR_BACKLOG:
-        if (ipc != NULL) (void)mzt_ipc_scrobbler_clear_backlog(ipc);
-        mzt_ui_set_notice(ui, "Cleared pending scrobble backlog.");
+        history_clear_backlog(ui, st, ipc);
         return true;
     case MZT_HHIT_BTN_REFRESH:
         ui->live_history_dirty = true;

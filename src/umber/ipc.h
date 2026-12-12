@@ -1135,6 +1135,10 @@ typedef struct mzt_ipc_state {
     bool scrobblers_loaded;
     uint64_t scrobblers_revision;
     bool scrobbler_removal_pending;
+    size_t backlog_pending;
+    char backlog_notice[256];
+    double backlog_notice_until_ms;
+    bool backlog_notice_is_error;
     mzt_scrobbler_backfill scrobbler_backfill;
     int scrobble_percent;
     int scrobble_min_secs;
@@ -1519,7 +1523,7 @@ bool mzt_ipc_history_scrobble_selected(mzt_ipc *c, const int64_t *ids, size_t co
                                         const char *const *destinations, size_t dest_count);
 bool mzt_ipc_history_forget_behavior(mzt_ipc *c, const mzt_history_row *row, bool include_imported);
 bool mzt_ipc_scrobbler_retry_pending(mzt_ipc *c);
-bool mzt_ipc_scrobbler_clear_backlog(mzt_ipc *c);
+bool mzt_ipc_scrobbler_clear_backlog(mzt_ipc *c, const char *const *ids, size_t count);
 bool mzt_ipc_fetch_ui_legacy_settings(mzt_ipc *c);
 bool mzt_ipc_radio_tuner_toggle_chip(mzt_ipc *c, int chip_idx);
 bool mzt_ipc_radio_tuner_dismiss(mzt_ipc *c);
