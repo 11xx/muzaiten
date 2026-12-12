@@ -16,6 +16,7 @@
 #include <QHash>
 #include <QString>
 #include <QStringList>
+#include <expected>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -64,6 +65,9 @@ public:
         int totalListens() const;
         int deliveryCount(const QString &destination, bool sent) const;
     };
+
+    static std::expected<QList<ScrobbleDeliveryStore::Listen>, QString> selectedListens(
+        const muzaiten::domain::HistoryPath &path, const QStringList &ids);
 
     explicit LibraryReader(Paths paths, QObject *parent = nullptr);
     LibraryReader(Paths paths, std::shared_ptr<const muzaiten::domain::CorePath> catalogue, QObject *parent);

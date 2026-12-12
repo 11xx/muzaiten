@@ -1708,6 +1708,7 @@ QJsonArray RuntimeIpcV2::v2Capabilities()
         QStringLiteral("playlists"),
         QStringLiteral("files"),
         QStringLiteral("history"),
+        QStringLiteral("history-local-scrobbles"),
         QStringLiteral("scrobble"),
         QStringLiteral("ratings"),
         QStringLiteral("extensions-catalogue"),
@@ -9030,6 +9031,10 @@ QJsonObject RuntimeIpcV2::handleHistoryList(const QJsonObject &args)
         QList<ListenHistoryStore::HistoryRow> rows;
     };
 
+    // A destination can scope the displayed delivery state without hiding unowed listens.
+    const bool scopeOnly = args.value(QStringLiteral("delivery_scope_only")).toBool();
+    const QStringList deliveryScope = scopeOnly ? destinationIds : QStringList{};
+    if (scopeOnly) destinationIds.clear();
     const bool hasFilter = !filter.isEmpty() || !destinationIds.isEmpty();
 
     auto *ctx = new QObject(this);
@@ -9069,7 +9074,7 @@ QJsonObject RuntimeIpcV2::handleHistoryList(const QJsonObject &args)
             for (int i = start; i < end; ++i) out.rows.push_back(filtered.at(i));
             return out;
         },
-        [this, ctx, offset, limit, reply = std::move(reply)](Async::Result<HistoryResult> res) mutable {
+        [this, ctx, offset, limit, deliveryScope, reply = std::move(reply)](Async::Result<HistoryResult> res) mutable {
             ctx->deleteLater();
             if (!res.ok() || !res.value) {
                 reply(makeError(res.error.message.isEmpty() ? QStringLiteral("History read failed") : res.error.message));
@@ -9079,6 +9084,7 @@ QJsonObject RuntimeIpcV2::handleHistoryList(const QJsonObject &args)
             for (const auto &r : res.value->rows) {
                 QJsonArray deliveries;
                 for (const auto &d : r.deliveries) {
+                    if (!deliveryScope.isEmpty() && !deliveryScope.contains(d.destinationId)) continue;
                     deliveries.append(QJsonObject{
                         {QStringLiteral("destination_id"), d.destinationId},
                         {QStringLiteral("sent"), d.sent},
@@ -9155,69 +9161,74 @@ QJsonObject RuntimeIpcV2::handleHistoryStats()
 
 QJsonObject RuntimeIpcV2::handleHistoryScrobbleSelected(const QJsonObject &args)
 {
+    const auto invalid = [] {
+        return makeError(QStringLiteral("Select local listens and enabled destinations"), QStringLiteral("invalid-request"));
+    };
+    const auto generation = args.value(QStringLiteral("store_generation"));
+    if (!generation.isUndefined() && (!generation.isString() || generation.toString() != m_core.ipcStoreGeneration()))
+        return makeError(QStringLiteral("History generation changed"), QStringLiteral("wrong-generation"));
+    const auto single = args.value(QStringLiteral("destination_id"));
+    const auto many = args.value(QStringLiteral("destination_ids"));
+    if (!single.isUndefined() && !many.isUndefined()) return invalid();
+    const auto targets = many.isUndefined() ? QJsonArray{single} : many.toArray();
+    const auto configured = m_core.scrobbleDestinations();
     QStringList destIds;
-    if (args.value(QStringLiteral("destination_ids")).isArray()) {
-        for (const QJsonValue &v : args.value(QStringLiteral("destination_ids")).toArray()) {
-            const QString id = v.toString().trimmed();
-            if (!id.isEmpty() && !destIds.contains(id)) destIds.push_back(id);
-        }
-    } else if (!args.value(QStringLiteral("destination_id")).toString().trimmed().isEmpty()) {
-        destIds.push_back(args.value(QStringLiteral("destination_id")).toString().trimmed());
+    for (const auto &value : targets) {
+        const auto id = value.toString();
+        const auto *dest = configured.find(id);
+        if (id.isEmpty() || !dest || !dest->enabled || m_core.m_removingScrobblers.contains(id)) return invalid();
+        if (!destIds.contains(id)) destIds.append(id);
     }
-    if (destIds.isEmpty()) {
-        return makeError(QStringLiteral("Select at least one scrobble destination"), QStringLiteral("invalid-request"));
-    }
+    if (destIds.isEmpty()) return invalid();
 
-    QList<qint64> rowIds;
-    if (args.value(QStringLiteral("ids")).isArray()) {
-        for (const QJsonValue &v : args.value(QStringLiteral("ids")).toArray()) {
-            const qint64 id = v.toInteger(-1);
-            if (id > 0) rowIds.push_back(id);
-        }
-    }
-    QStringList listenIds;
-    if (args.value(QStringLiteral("listen_ids")).isArray()) {
-        for (const QJsonValue &v : args.value(QStringLiteral("listen_ids")).toArray()) {
-            const QString lid = v.toString().trimmed();
-            if (!lid.isEmpty()) listenIds.push_back(lid);
-        }
-    }
-    if (rowIds.isEmpty() && listenIds.isEmpty()) {
-        return makeError(QStringLiteral("No history listens selected"), QStringLiteral("invalid-request"));
-    }
+    const bool selected = bool(m_core.m_selectedHistory);
+    if (args.contains(selected ? QStringLiteral("ids") : QStringLiteral("listen_ids"))) return invalid();
+    const auto ids = args.value(selected ? QStringLiteral("listen_ids") : QStringLiteral("ids")).toArray();
+    if (ids.isEmpty()) return invalid();
+    if (ids.size() > 5000 || destIds.size() > 50000 / ids.size())
+        return makeError(QStringLiteral("Select fewer listens or destinations"), QStringLiteral("invalid-request"));
 
-    int marked = 0;
-    if (m_core.m_delivery != nullptr && !listenIds.isEmpty()) {
-        const QString path = args.value(QStringLiteral("path")).toString();
-        const QString title = args.value(QStringLiteral("title")).toString();
-        const QString artist = args.value(QStringLiteral("artist")).toString();
-        const QString album = args.value(QStringLiteral("album")).toString();
-        const qint64 listenedAt = args.value(QStringLiteral("listened_at_secs")).toInteger(0);
-        Track t;
-        t.path = path;
-        t.title = title;
-        t.artistName = artist;
-        t.albumTitle = album;
-        for (const QString &lid : listenIds) {
-            const int added = m_core.m_delivery->owe({lid, listenedAt, t}, destIds);
-            if (added > 0) marked += added;
+    // Keep the read and write in this command's scope for replay and effect tracking.
+    QHash<QString, int> counts;
+    int marked;
+    if (selected) {
+        if (!m_core.m_delivery || m_core.m_deliveryPath.generation != m_core.ipcStoreGeneration())
+            return makeError(QStringLiteral("Selected delivery store unavailable"));
+        QStringList keys;
+        QSet<QString> seen;
+        for (const auto &value : ids) {
+            const QString id = value.toString();
+            if (id.isEmpty() || id != id.trimmed()) return invalid();
+            if (!seen.contains(id)) {
+                keys.append(id);
+                seen.insert(id);
+            }
         }
-    } else if (m_core.m_listenHistory != nullptr && !rowIds.isEmpty()) {
+        const auto listens = LibraryReader::selectedListens(*m_core.m_selectedHistory, keys);
+        if (!listens) return makeError(listens.error());
+        marked = m_core.m_delivery->oweSelected(*listens, destIds, counts);
+    } else {
+        if (!m_core.m_listenHistory) return makeError(QStringLiteral("Listening history unavailable"));
+        QList<qint64> rowIds;
+        for (const auto &value : ids) {
+            const auto id = value.toInteger(-1);
+            if (id <= 0) return invalid();
+            rowIds.append(id);
+        }
         QHash<QString, QList<qint64>> byDest;
-        for (const QString &d : destIds) byDest.insert(d, rowIds);
-        const int res = m_core.m_listenHistory->markOwed(byDest);
-        if (res < 0) {
-            return makeError(m_core.m_listenHistory->lastError().isEmpty()
-                ? QStringLiteral("Failed to queue selected listens")
-                : m_core.m_listenHistory->lastError());
-        }
-        marked = res;
+        for (const auto &id : destIds) byDest.insert(id, rowIds);
+        marked = m_core.m_listenHistory->markOwed(byDest, &counts, /*requireAll=*/true);
     }
-
-    m_core.reconfigureScrobblers();
-    publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("backlog")}, {
-        {QStringLiteral("marked"), marked},
-    });
+    if (marked < 0) return makeError(QStringLiteral("Failed to queue selected listens"));
+    if (marked > 0) {
+        QStringList changed;
+        for (const auto &id : destIds)
+            if (counts.value(id) > 0) changed.append(id);
+        if (!m_core.scrobbleOffline()) uploadScrobbleBacklog(changed);
+        publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("backlog")}, {
+            {QStringLiteral("marked"), marked},
+        });
+    }
     return {
         {QStringLiteral("marked"), marked},
         {QStringLiteral("destinations"), QJsonArray::fromStringList(destIds)},
@@ -9298,6 +9309,21 @@ static QStringList backlogDestinationIds(const QJsonObject &args)
     return result;
 }
 
+void RuntimeIpcV2::uploadScrobbleBacklog(const QStringList &ids)
+{
+    const auto destinations = m_core.scrobbleDestinations();
+    for (const auto &id : ids) {
+        const auto *dest = destinations.find(id);
+        if (!dest || !dest->enabled) continue;
+        if (dest->type == ScrobbleDestination::Type::LastFm) {
+            if (m_core.m_lastFmScrobbler)
+                QMetaObject::invokeMethod(m_core.m_lastFmScrobbler, &LastFmScrobbler::uploadBacklog, Qt::QueuedConnection);
+        } else if (m_core.m_listenBrainzHub) {
+            m_core.m_listenBrainzHub->uploadBacklog(id);
+        }
+    }
+}
+
 QJsonObject RuntimeIpcV2::handleScrobblerRetryPending(const QJsonObject &args)
 {
     const auto ids = backlogDestinationIds(args);
@@ -9326,13 +9352,7 @@ QJsonObject RuntimeIpcV2::handleScrobblerRetryPending(const QJsonObject &args)
     if (enabled.isEmpty()) {
         return makeError(QStringLiteral("Select an enabled scrobbler to retry"), QStringLiteral("disabled"));
     }
-    for (const auto &id : enabled) {
-        if (destinations.find(id)->type == ScrobbleDestination::Type::LastFm) {
-            QMetaObject::invokeMethod(m_core.m_lastFmScrobbler, &LastFmScrobbler::uploadBacklog, Qt::QueuedConnection);
-        } else {
-            m_core.m_listenBrainzHub->uploadBacklog(id);
-        }
-    }
+    uploadScrobbleBacklog(enabled);
     publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("retry")}, {
         {QStringLiteral("destinations"), QJsonArray::fromStringList(enabled)},
     });

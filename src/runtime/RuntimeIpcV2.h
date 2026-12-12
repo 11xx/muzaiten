@@ -290,6 +290,7 @@ private:
 
     QJsonObject handleHistoryList(const QJsonObject &args);
     QJsonObject handleHistoryStats();
+    void uploadScrobbleBacklog(const QStringList &ids);
     QJsonObject handleHistoryScrobbleSelected(const QJsonObject &args);
     QJsonObject handleHistoryForgetBehavior(const QJsonObject &args);
     QJsonObject handleScrobblersStatus();

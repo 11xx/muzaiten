@@ -44,6 +44,8 @@ public:
     bool commitBatch();
     void rollbackBatch();
 
+    int oweSelected(const QList<Listen> &listens, const QStringList &destinations,
+                    QHash<QString, int> &added);
     int owe(const Listen &listen, const QStringList &destinations, bool ready = true);
     static inline const QString legacyGeneration = QStringLiteral("legacy-installation");
     bool seedLegacy(qint64 id, qint64 listenedAt, const Track &track, const QString &destination, bool sent);

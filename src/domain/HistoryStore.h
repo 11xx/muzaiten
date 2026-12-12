@@ -196,6 +196,8 @@ public:
     CoreResult<ListenPage> listens(std::string_view history, unsigned limit,
         const std::optional<ListenCursor> &after = {}) const;
     CoreResult<std::vector<Holding>> lineages(std::string_view kind, unsigned limit) const;
+    // Resolves every ID in order against the pinned generation, rejecting imported listens.
+    CoreResult<std::vector<NativeHistoryRow>> nativeListens(const std::vector<std::string> &ids) const;
     CoreResult<std::vector<NativeHistoryRow>> recentNativeListens(unsigned limit) const;
     CoreResult<std::vector<HistoryDisplayRow>> recentListens(unsigned limit) const;
     // Streams listens in reverse chronological order starting at `offset`.

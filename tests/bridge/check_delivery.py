@@ -89,10 +89,10 @@ def runtime(case, env, selected=None, crash=False):
             app.communicate(timeout=18)
 
 
-def source_routes(case, port):
+def source_routes(case, port, *, enabled=True):
     document = {"version": 1, "destinations": [
         {"id": target, "name": "Same name" if i < 2 else f"Unavailable {i}",
-         "apiRoot": f"http://127.0.0.1:{port}/service-{i}/1", "enabled": True, "type": "listenbrainz"}
+         "apiRoot": f"http://127.0.0.1:{port}/service-{i}/1", "enabled": enabled, "type": "listenbrainz"}
         for i, target in enumerate(IDS)]}
     with prep.connect(case.library) as db, db:
         db.execute("INSERT INTO app_settings VALUES('scrobble.destinations',?,'2026-01-01')", (json.dumps(document),))
@@ -123,6 +123,23 @@ def states(file, *, legacy=False):
         return {(listen, target): (ready, sent) for listen, target, ready, sent in db.execute(
             "SELECT listen_id,destination_id,ready,sent FROM scrobble_delivery"
             " WHERE generation_id='legacy-installation'")}
+
+
+@contextmanager
+def history_client(case, env):
+    suffix = hashlib.sha1(str(case.state).encode()).hexdigest()[:8]
+    sock = Path(env["XDG_RUNTIME_DIR"]) / f"muzaiten-{suffix}.sock"
+    with ExitStack() as stack:
+        proc = stack.enter_context(subprocess.Popen([prep.CTL.with_name("muzaiten-runtime")], env=env))
+        stack.callback(proc.terminate)
+        wait_for_runtime_ready(sock, proc)
+        client = stack.enter_context(UnixJsonClient(str(sock)))
+
+        def request(command, **args):
+            return client.request({"command": command, "args": args})
+
+        assert request("hello", client_id="history-test", actor_id="history-test", access_tier="admin")["ok"]
+        yield request
 
 
 class LegacyDelivery(unittest.TestCase):
@@ -562,6 +579,140 @@ os._exit(0)
             self.assertEqual(states(case.history, legacy=True), {a: 1, b: 1})
             with prep.connect(case.history) as db:
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM listens WHERE id IN (31,32)").fetchone(), (2,))
+
+    def test_queue_legacy_listens(self):
+        a, b = IDS[:2]
+        with cutover.LegacyCutover().fixture() as case, loopback() as (port, events):
+            source_routes(case, port)
+            add_listen(case, 31, [a, b])
+            with history_client(case, case.env) as request:
+                wait_for(lambda: states(case.history, legacy=True) == {a: 1, b: 1})
+                add_listen(case, 32, [b])
+                add_listen(case, 33, [])
+                command = "history-scrobble-selected"
+                for bad in ({"ids": [32, 0]}, {"ids": [32, 987654321]}, {"ids": [32, 33.5]},
+                            {"ids": [32], "listen_ids": []}, {"ids": [32], "store_generation": None},
+                            {"listen_ids": ["invalid"]}):
+                    self.assertFalse(request(command, destination_id=a, **bad)["ok"], bad)
+                with prep.connect(case.history) as db, db:
+                    db.execute("CREATE TRIGGER reject_second BEFORE INSERT ON listen_deliveries "
+                               "WHEN NEW.listen_id=33 BEGIN SELECT RAISE(ABORT,'second failed'); END")
+                self.assertFalse(request(command, ids=[32, 33], destination_id=a)["ok"])
+                with prep.connect(case.history) as db, db:
+                    self.assertEqual(db.execute("SELECT destination_id,sent FROM listen_deliveries "
+                                                "WHERE listen_id IN (32,33)").fetchall(), [(b, 0)])
+                    db.execute("DROP TRIGGER reject_second")
+                result = request(command, ids=[31, 32, 32, 33], destination_id=a)
+                self.assertEqual(result["marked"], 2)
+                self.assertEqual(request(command, ids=[32, 33], destination_ids=[a])["marked"], 0)
+
+                def sent():
+                    with prep.connect(case.history) as db:
+                        return db.execute("SELECT COUNT(*) FROM listen_deliveries WHERE listen_id IN (32,33) "
+                                          "AND sent=1 AND destination_id=?", (a,)).fetchone() == (2,)
+                wait_for(sent)
+            self.assertCountEqual([(user, at) for _, user, at in events if at in (STAMP + 32, STAMP + 33)],
+                                  [("0", STAMP + 32), ("0", STAMP + 33)])
+            with prep.connect(case.history) as db:
+                self.assertEqual(db.execute("SELECT sent FROM listen_deliveries WHERE listen_id=32 "
+                                            "AND destination_id=?", (b,)).fetchone(), (0,))
+
+    def test_queue_selected_listens(self):
+        a, b, c = IDS[:3]
+        command = "history-scrobble-selected"
+        with cutover.LegacyCutover().fixture() as case, loopback() as (port, events):
+            source_routes(case, port, enabled=False)
+            with prep.connect(case.library) as db, db:
+                db.execute("INSERT INTO app_settings VALUES('scrobble.offline','true','2026-01-01')")
+            gen = case.prepare("selected-listens")["generation"]
+            self.assertEqual(case.cutover("confirm")["selected"], gen)
+            env = dict(case.selected(), MUZAITEN_BRIDGE_DELIVERY_FIXTURE=str(case.root))
+            case.run_cli(AUTHORITY, "recordLocalListens", env=env)
+            ledger = case.data / "generations" / gen / "bridge-runtime/state/scrobble-delivery.sqlite"
+
+            def persisted():
+                with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as db:
+                    return {(key, dest): (at, json.loads(track), ready, sent) for key, dest, at, track, ready, sent
+                            in db.execute("SELECT listen_id,destination_id,listened_at,track,ready,sent "
+                                          "FROM scrobble_delivery WHERE generation_id=?", (gen,))}
+
+            with history_client(case, case.selected()) as request:
+                self.assertTrue(request("scrobblers-set-offline", offline=True)["offline"])
+                for key in (a, b):
+                    self.assertTrue(request("scrobbler-set-enabled", id=key, enabled=True)["enabled"])
+                page = request("history-list", limit=10, delivery_scope_only=True, destination_id=a,
+                               store_generation=gen)
+                local = [row for row in page["rows"] if row["locally_recorded"]]
+                imported = [row["listen_id"] for row in page["rows"] if not row["locally_recorded"]]
+                self.assertTrue(imported)
+                self.assertEqual([row["listened_at_secs"] for row in local], [1710100140, 1710100040])
+                self.assertTrue(all(not row["deliveries"] and row["id"] == 0 for row in local))
+                ids = [row["listen_id"] for row in local]
+                self.assertNotEqual(*ids)
+                valid = {"destination_ids": [a], "listen_ids": ids, "store_generation": gen}
+                for bad in ({"listen_ids": [ids[0], imported[0]]}, {"listen_ids": [ids[0], None]},
+                            {"listen_ids": [ids[0], "listen_0123456789abcdef0123456789"]},
+                            {"listen_ids": []}, {"ids": [31]}, {"store_generation": "stale"},
+                            {"destination_ids": [a, c]}, {"destination_ids": [a, "missing"]},
+                            {"destination_ids": [a, ""]}, {"destination_id": b}):
+                    reply = request(command, **(valid | bad))
+                    self.assertFalse(reply["ok"], bad)
+                    self.assertNotIn("marked", reply)
+                self.assertFalse(request(command, ids=[31], destination_id=a)["ok"])
+                self.assertEqual(persisted(), {})
+                for failure in ("ABORT,'second failed'", "IGNORE"):
+                    with prep.connect(ledger) as db, db:
+                        db.execute("CREATE TRIGGER reject_second BEFORE INSERT ON scrobble_delivery "
+                                   f"WHEN NEW.listen_id='{ids[1]}' BEGIN SELECT RAISE({failure}); END")
+                    reply = request(command, **valid)
+                    self.assertFalse(reply["ok"])
+                    self.assertNotIn("marked", reply)
+                    self.assertEqual(persisted(), {})
+                    with prep.connect(ledger) as db, db:
+                        db.execute("DROP TRIGGER reject_second")
+                reply = request(command, **valid, title="Wrong", artist="Wrong", album="Wrong",
+                                path="/caller", listened_at_secs=1)
+                self.assertEqual((reply["marked"], reply["destinations"]), (2, [a]))
+                first = persisted()
+                self.assertEqual(set(first), {(key, a) for key in ids})
+                self.assertTrue(all(row[2:] == (1, 0) for row in first.values()))
+                with prep.connect(ledger) as db, db:
+                    db.execute("UPDATE scrobble_delivery SET sent=1 WHERE generation_id=? AND listen_id=?",
+                               (gen, ids[0]))
+                self.assertEqual(request(command, **valid)["marked"], 0)
+                reply = request(command, listen_ids=ids + ids, destination_ids=[a, b, b])
+                self.assertEqual((reply["marked"], reply["destinations"]), (2, [a, b]))
+                scoped = request("history-list", limit=2, delivery_scope_only=True, destination_id=b)
+                self.assertEqual([row["deliveries"] for row in scoped["rows"]],
+                                 [[{"destination_id": b, "sent": False}]] * 2)
+            after = persisted()
+            self.assertEqual(set(after), {(key, dest) for key in ids for dest in (a, b)})
+            for (key, dest), (at, track, ready, sent) in after.items():
+                i = int(key == ids[0])
+                self.assertEqual((at, ready, sent), (1710100040 + i * 100, 1, int(i and dest == a)))
+                self.assertEqual(track, {"title": f"Play {i}", "artist": "Fixture", "album": "Local album",
+                                         "trackNumber": i + 1, "durationMs": 120000 + i,
+                                         "mbRecordingId": "00000000-0000-4000-8000-000000000111"})
+
+            self.assertEqual(events, [])
+            with history_client(case, case.selected()) as request:
+                self.assertFalse(request("scrobblers-set-offline", offline=False)["offline"])
+                wait_for(lambda: sum(row[3] for row in persisted().values()) == 4)
+                self.assertCountEqual([(user, at) for _, user, at in events],
+                                      [("0", 1710100040), ("1", 1710100040), ("1", 1710100140)])
+                events.clear()
+                # One new obligation for A and an existing pending pair for B.
+                with prep.connect(ledger) as db, db:
+                    db.execute("DELETE FROM scrobble_delivery WHERE generation_id=? AND listen_id=? AND destination_id=?",
+                               (gen, ids[0], a))
+                    db.execute("UPDATE scrobble_delivery SET sent=0 WHERE generation_id=? AND listen_id=? AND destination_id=?",
+                               (gen, ids[1], b))
+                both = dict(valid, destination_ids=[a, b])
+                self.assertEqual(request(command, **both)["marked"], 1)
+                self.assertEqual(request(command, **both)["marked"], 0)
+                wait_for(lambda: persisted()[ids[0], a][3] == 1)
+            self.assertEqual(events, [("/service-0/1/submit-listens", "0", 1710100140)])
+            self.assertEqual(persisted()[ids[1], b][3], 0)
 
     def test_selected_clear_is_atomic(self):
         with cutover.LegacyCutover().fixture() as case, ExitStack() as stack:

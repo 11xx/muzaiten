@@ -2832,7 +2832,7 @@ int ListenHistoryStore::markOwed(const QString &destinationId, const QList<qint6
 }
 
 int ListenHistoryStore::markOwed(const QHash<QString, QList<qint64>> &idsByDestination,
-                                 QHash<QString, int> *perDestinationCounts)
+                                 QHash<QString, int> *perDestinationCounts, bool requireAll)
 {
     MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::markOwed");
     if (perDestinationCounts) perDestinationCounts->clear();
@@ -2904,20 +2904,20 @@ int ListenHistoryStore::markOwed(const QHash<QString, QList<qint64>> &idsByDesti
                 }
                 SqlUtil::Query verify(m_db);
                 if (!verify.prepare(QStringLiteral(
-                        "SELECT COUNT(*) FROM listens l "
-                        "WHERE l.id = ? AND NOT EXISTS("
-                        "  SELECT 1 FROM listen_deliveries d "
-                        "  WHERE d.listen_id = l.id AND d.destination_id = ? AND d.sent = 0)"))) {
+                        "SELECT EXISTS(SELECT 1 FROM listen_deliveries d "
+                        "WHERE d.listen_id = l.id AND d.destination_id = ? AND d.sent = 0) "
+                        "FROM listens l WHERE l.id = ?"))) {
                     m_lastError = verify.lastError().text();
                     return -1;
                 }
-                verify.addBindValue(id);
                 verify.addBindValue(req.destinationId);
-                if (!verify.exec() || !verify.next()) {
+                verify.addBindValue(id);
+                if (!verify.exec()) {
                     m_lastError = verify.lastError().text();
                     return -1;
                 }
-                if (verify.value(0).toInt() != 0) {
+                const bool found = verify.next();
+                if (verify.lastError().isValid() || (found ? !verify.value(0).toBool() : requireAll)) {
                     m_lastError = QStringLiteral("Could not mark listen owed for delivery");
                     SqlUtil::ErrorCapture::record(m_lastError);
                     return -1;
@@ -2984,6 +2984,10 @@ int ListenHistoryStore::markOwed(const QHash<QString, QList<qint64>> &idsByDesti
                 return -1;
             }
             if (!exists.next()) {
+                if (requireAll || exists.lastError().isValid()) {
+                    m_lastError = QStringLiteral("Selected listen is unavailable");
+                    return -1;
+                }
                 continue;
             }
 

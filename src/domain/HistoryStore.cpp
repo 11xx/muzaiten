@@ -762,6 +762,35 @@ CoreResult<std::vector<Holding>> HistoryStore::lineages(std::string_view kind, u
     });
 }
 
+CoreResult<std::vector<NativeHistoryRow>> HistoryStore::nativeListens(const std::vector<std::string> &ids) const
+{
+    return storeResult([&] {
+        if (ids.empty() || ids.size() > 5000) fail(CoreErrorCode::Rejected, "Invalid History selection size");
+        const auto &sql = connection().sql;
+        if (pragma(sql, "PRAGMA user_version") < timelineHistorySchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Listening history requires a timeline upgrade");
+        Query row(sql, R"(SELECT r.body,s.body FROM history_identity i
+            CROSS JOIN history_timeline l ON l.rid=i.rid AND l.public_id=i.public_id
+            CROSS JOIN history_record r ON r.rid=i.rid
+            CROSS JOIN history_runtime s ON s.event_id=i.public_id AND s.kind='native-snapshot'
+            WHERE i.public_id=?1 AND l.locally_recorded=1)");
+        auto remaining = CatalogueBatch::maxBytes;
+        std::vector<NativeHistoryRow> found;
+        for (const auto &id : ids) {
+            row.bindText(1, id);
+            if (!row.next()) fail(CoreErrorCode::Rejected, "Select only locally recorded listens with a track snapshot");
+            const auto body = row.bytes(0), snapshot = row.bytes(1);
+            if (body.size() + snapshot.size() > remaining)
+                fail(CoreErrorCode::ResourceRefused, "History selection exceeds the byte limit");
+            remaining -= body.size() + snapshot.size();
+            found.push_back({{id, "listen", Bytes(body.begin(), body.end()), {}},
+                QByteArray(reinterpret_cast<const char *>(snapshot.data()), snapshot.size())});
+            row.reset();
+        }
+        return found;
+    });
+}
+
 CoreResult<std::vector<NativeHistoryRow>> HistoryStore::recentNativeListens(unsigned limit) const
 {
     return storeResult([&] {

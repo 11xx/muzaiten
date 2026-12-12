@@ -286,6 +286,42 @@ std::shared_ptr<const ServiceRoutingTable> LibraryReader::serviceRouting() const
     return m_impl->routing->snapshot();
 }
 
+static std::optional<qint64> listenSeconds(const muzaiten::musicdata::Value &body)
+{
+    using namespace muzaiten::musicdata;
+    const auto *utc = member(member(body, "at"), "utc");
+    if (const auto *positive = get<std::uint64_t>(utc))
+        return static_cast<qint64>(*positive / 1000);
+    if (const auto *negative = get<Negative>(utc))
+        return -1 - static_cast<qint64>(negative->argument / 1000);
+    return std::nullopt;
+}
+
+std::expected<QList<ScrobbleDeliveryStore::Listen>, QString> LibraryReader::selectedListens(
+    const muzaiten::domain::HistoryPath &path, const QStringList &ids)
+{
+    const auto history = muzaiten::domain::HistoryStore::open(path);
+    if (!history) return std::unexpected(Async::errorFromCore(history.error()).message);
+    std::vector<std::string> keys;
+    for (const auto &id : ids) keys.push_back(id.toStdString());
+    const auto rows = history->nativeListens(keys);
+    if (!rows) return std::unexpected(Async::errorFromCore(rows.error()).message);
+    QList<ScrobbleDeliveryStore::Listen> result;
+    try {
+        for (const auto &row : *rows) {
+            const auto seconds = listenSeconds(muzaiten::musicdata::decodeRecord(row.listen.body));
+            const auto snapshot = QJsonDocument::fromJson(row.snapshot);
+            if (!seconds || !snapshot.isObject() || snapshot.object().isEmpty())
+                return std::unexpected(QStringLiteral("Selected listen is missing its time or track"));
+            result.append({QString::fromStdString(*row.listen.id), *seconds,
+                           ListenHistoryStore::trackFromSnapshot(snapshot.object())});
+        }
+    } catch (const muzaiten::musicdata::CodecError &) {
+        return std::unexpected(QStringLiteral("Could not decode the selected listen"));
+    }
+    return result;
+}
+
 QList<ListenHistoryStore::HistoryRow> LibraryReader::Stores::historyRows(int limit, int offset) const
 {
     const int safeOffset = std::max(0, offset);
@@ -326,16 +362,12 @@ QList<ListenHistoryStore::HistoryRow> LibraryReader::Stores::historyRows(int lim
         [&](domain::HistoryDisplayRow &&displayed) -> bool {
             const auto &entry = displayed.entry;
             const auto body = musicdata::decodeRecord(entry.listen.body);
-            const auto *at = musicdata::member(body, "at");
-            const auto *utc = musicdata::member(at, "utc");
+            const auto seconds = listenSeconds(body);
             ListenHistoryStore::HistoryRow row;
             row.locallyRecorded = displayed.locallyRecorded;
-            row.timeKnown = utc != nullptr;
+            row.timeKnown = seconds.has_value();
             row.listenId = QString::fromStdString(*entry.listen.id);
-            if (const auto *positive = musicdata::get<std::uint64_t>(utc))
-                row.listenedAtSecs = static_cast<qint64>(*positive / 1000);
-            if (const auto *negative = musicdata::get<musicdata::Negative>(utc))
-                row.listenedAtSecs = -1 - static_cast<qint64>(negative->argument / 1000);
+            row.listenedAtSecs = seconds.value_or(0);
             row.track = ListenHistoryStore::trackFromSnapshot(QJsonDocument::fromJson(entry.snapshot).object());
             if (entry.snapshot.isEmpty()) {
                 const auto *display = musicdata::member(body, "display");

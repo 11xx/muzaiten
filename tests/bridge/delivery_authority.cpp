@@ -10,6 +10,7 @@
 #include "extensions/ExtensionTypes.h"
 #include "scrobble/LastFmScrobbler.h"
 #include "scrobble/ListenHistoryStore.h"
+#include "scrobble/ListenTracker.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 #include "ui/ScrobbleCredentialsDialog.h"
 
@@ -88,6 +89,28 @@ private slots:
         } else {
             QCOMPARE(fixture, qEnvironmentVariable("MUZAITEN_STATE_ROOT"));
         }
+    }
+
+    void recordLocalListens()
+    {
+        QCOMPARE(qEnvironmentVariable("MUZAITEN_STORE_GENERATION"), u"selected"_s);
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        runtime.client().post([](AppCore &core) {
+            for (int i = 0; i < 2; ++i) {
+                Track track;
+                track.path = QDir(qEnvironmentVariable("MUZAITEN_STATE_ROOT")).filePath(u"local.wav"_s);
+                track.artistName = u"Fixture"_s;
+                track.title = u"Play %1"_s.arg(i);
+                track.albumTitle = u"Local album"_s;
+                track.trackNumber = i + 1;
+                track.durationMs = 120000 + i;
+                track.musicBrainz.recordingId = u"00000000-0000-4000-8000-000000000111"_s;
+                core.listenTracker()->listenReached(track, 1710100040 + i * 100);
+            }
+        });
+        QVERIFY(runtime.drain());
+        QVERIFY(runtime.shutdown());
     }
 
     void seed()

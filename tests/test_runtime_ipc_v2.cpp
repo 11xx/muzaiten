@@ -1280,6 +1280,7 @@ void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
     QVERIFY(caps.contains(QStringLiteral("playlists")));
     QVERIFY(caps.contains(QStringLiteral("files")));
     QVERIFY(caps.contains(QStringLiteral("history")));
+    QVERIFY(caps.contains(QStringLiteral("history-local-scrobbles")));
     QVERIFY(caps.contains(QStringLiteral("scrobble")));
     QVERIFY(caps.contains(QStringLiteral("ratings")));
     QVERIFY(caps.contains(QStringLiteral("extensions-catalogue")));

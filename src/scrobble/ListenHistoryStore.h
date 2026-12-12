@@ -275,7 +275,7 @@ public:
     // Enqueues listens for a destination that does not already owe them.
     int markOwed(const QString &destinationId, const QList<qint64> &ids);
     int markOwed(const QHash<QString, QList<qint64>> &idsByDestination,
-                 QHash<QString, int> *perDestinationCounts = nullptr);
+                 QHash<QString, int> *perDestinationCounts = nullptr, bool requireAll = false);
     // Forgets a destination entirely: every delivery row it owns, sent or not.
     int forgetDestination(const QString &destinationId);
 

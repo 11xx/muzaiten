@@ -261,6 +261,42 @@ void ScrobbleDeliveryStore::rollbackBatch()
     QSqlQuery(m_db).exec(QStringLiteral("ROLLBACK"));
 }
 
+int ScrobbleDeliveryStore::oweSelected(const QList<Listen> &listens, const QStringList &destinations,
+                                        QHash<QString, int> &added)
+{
+    added.clear();
+    SqlUtil::Savepoint transaction(m_db, &m_error, SqlUtil::Savepoint::Lock::Immediate);
+    if (!transaction.active()) return -1;
+    QHash<QString, int> counts;
+    int total = 0;
+    for (const auto &listen : listens) {
+        // Include staged rows. Only genuinely absent pairs may contribute to the committed count.
+        QSqlQuery query(m_db);
+        if (!execute(query, QStringLiteral("SELECT destination_id FROM scrobble_delivery "
+                "WHERE generation_id=? AND listen_id=?"), {m_generation, listen.id})) return -1;
+        QSet<QString> existing;
+        while (query.next()) existing.insert(query.value(0).toString());
+        if (query.lastError().isValid()) {
+            m_error = query.lastError().text();
+            return -1;
+        }
+        QStringList missing;
+        for (const auto &destination : destinations)
+            if (!existing.contains(destination)) missing.append(destination);
+        const int inserted = owe(listen, missing);
+        if (inserted < 0) return -1;
+        if (inserted != missing.size()) {
+            m_error = QStringLiteral("Could not queue the selected listen");
+            return -1;
+        }
+        for (const auto &destination : missing) ++counts[destination];
+        total += inserted;
+    }
+    if (!transaction.commit()) return -1;
+    added = std::move(counts);
+    return total;
+}
+
 int ScrobbleDeliveryStore::owe(const Listen &listen, const QStringList &destinations, bool ready)
 {
     if (destinations.isEmpty()) return 0;
