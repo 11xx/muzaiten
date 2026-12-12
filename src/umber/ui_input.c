@@ -4426,6 +4426,7 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
     /* History & Scrobblers (Menu bar opens the same tabbed UI as an in-window modal overlay) */
     case MZT_ACT_HIST_LOG:
     case MZT_ACT_HIST_SCROBBLERS:
+        mzt_ui_commit_scrob_inline(ui, ipc, win);
         mzt_overlay_remember_focus(ui);
         mzt_close_all_popups(ui);
         ui->history_modal_subtab = action_id == MZT_ACT_HIST_LOG ? 0 : 1;
@@ -4434,6 +4435,7 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
         mzt_ui_sync_history(ui, ipc, mzt_now_ms());
         break;
     case MZT_ACT_HIST_ADD_SCROBBLER:
+        mzt_ui_commit_scrob_inline(ui, ipc, win);
         mzt_dialogs_open_scrobble_creds(ui, NULL, ipc, win);
         break;
     case MZT_ACT_HIST_BACKFILL:

@@ -54,6 +54,8 @@
 
 ### Reliability
 
+- Umber keeps inline name and URL edits attached to the chosen scrobbler
+  across refreshes and preserves changes to other fields.
 - Umber asks before removing a custom scrobbler in either History view.
   The prompt shows the server and pending listen count, defaults to Cancel,
   and refuses removal if the destination changes before confirmation.

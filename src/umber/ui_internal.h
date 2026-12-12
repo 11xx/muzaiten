@@ -1090,6 +1090,11 @@ typedef struct mzt_history_pane {
     int destination_cap;
     int inline_row;   /* -1 when the editor is closed */
     int inline_field; /* 0=name, 1=url */
+    uint64_t inline_connection;
+    uint64_t inline_revision;
+    char inline_id[96];
+    char inline_kind[32];
+    char inline_original[256];
     p6_text_input inline_input;
     gishur_box inline_box;
 } mzt_history_pane;
@@ -2071,6 +2076,7 @@ void mzt_ui_apply_legacy_view_prefs(mzt_ui *ui, const mzt_legacy_view_prefs *pre
 bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ipc_state *st,
                                mzt_ipc *ipc, SDL_Window *win);
 void mzt_ui_commit_scrob_inline(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win);
+bool mzt_ui_sync_scrob_inline(mzt_ui *ui, mzt_history_pane *pane, const mzt_ipc_state *st);
 void mzt_ui_cancel_scrob_inline(mzt_ui *ui, SDL_Window *win);
 void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishur_box *panel_box,
                                bool is_modal, uint16_t outer_clip);

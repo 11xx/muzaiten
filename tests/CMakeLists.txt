@@ -966,6 +966,9 @@ add_test(NAME test_features_indexes
 set(_cli_version_extra_args)
 if(MUZAITEN_BUILD_UMBER)
     list(APPEND _cli_version_extra_args --with-umber)
+    add_test(NAME test_umber_scrobblers COMMAND muzaiten-umber --backend cpu --smoke-scrobblers)
+    set_tests_properties(test_umber_scrobblers PROPERTIES ENVIRONMENT
+        "SDL_VIDEO_DRIVER=offscreen;SDL_AUDIO_DRIVER=dummy;MUZAITEN_DEMO_SILENT_AUDIO=1")
 endif()
 add_test(NAME test_cli_version
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_version.py

@@ -1625,6 +1625,8 @@ void mzt_dialogs_open_scrobble_creds(mzt_ui *ui, const mzt_scrobbler_dest *edit_
                                          edit_dest->endpoint[0] ? edit_dest->endpoint : edit_dest->api_root);
         }
         (void)p6_text_input_set_text(&d->inputs[2], edit_dest->username);
+        cat_copy(d->scrob_original_endpoint, sizeof(d->scrob_original_endpoint), p6_text_input_text(&d->inputs[1]));
+        cat_copy(d->scrob_original_user, sizeof(d->scrob_original_user), edit_dest->username);
         dlg_focus_input(ui, dlg_scrobble_is_lastfm(d) ? 1 : SCROB_TOKEN, win);
     }
 }
@@ -5520,7 +5522,10 @@ static void dlg_submit_scrobble_creds(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win)
         ok = mzt_ipc_scrobbler_credentials_set_lastfm(ipc, id, user,
                                                  field[0] ? field : NULL, secret[0] ? secret : NULL);
     } else if (d->scrob_edit_mode) {
-        ok = mzt_ipc_scrobbler_credentials_set(ipc, d->scrob_edit_id, user, field, secret);
+        /* An inline URL edit can still be awaiting its reply when this dialog opens. */
+        ok = mzt_ipc_scrobbler_credentials_set(ipc, d->scrob_edit_id,
+            strcmp(user, d->scrob_original_user) ? user : NULL,
+            strcmp(field, d->scrob_original_endpoint) ? field : NULL, secret);
     } else if (ipc != NULL) {
         int kind = d->scrob_kind_idx;
         ok = mzt_ipc_scrobbler_add(ipc, SCROB_KINDS[kind],

@@ -144,6 +144,7 @@ muzaiten-umber --demo-fixture
 | `--inspector` | Enable integrated Umber Inspector overlay layers via Studio |
 | `--timing` | Print startup and frame timing JSON (`TIMING_JSON`) |
 | `--smoke-ipc`, `--smoke-runtime` | Run live IPC v2 handshake, query, mutation, undo, and capture verification |
+| `--smoke-scrobblers` | Exercise History controls against local socket peers with demo data |
 | `--smoke-sheets`, `--smoke-layout`, `--smoke-pins`, `--smoke-studio` | Run automated self-checks for modal sheets, layout persistence, spatial pins, or Studio |
 | `--version` | Print the build version and exit without touching state or IPC |
 
@@ -448,6 +449,11 @@ credentials between storage backends.
 
 
 - **Dual History and Scrobblers presentation:** clicking `History` in the NavigationBar opens the tabbed in-window workspace view (`Listening History` and `Scrobblers`), while selecting `History > Listening history...` or `History > Scrobblers > Manage scrobblers...` from the Menu bar opens the same tabbed UI as an in-window Umber modal overlay. Both surfaces share live runtime IPC controls: a sticky multi-select `Destination` filter menu, footer actions (`Scrobble selected`, `Forget track's listening behavior...`, `Retry pending`, `Clear backlog`, `Refresh`), inline-editable Scrobbler Name and URL fields, `Add server...`, `Last.fm API settings...`, offline-mode toggling, credentials and connection testing, pending counts, and listening-history backfill controls.
+- Click a custom server name or URL to edit it. Enter or clicking outside
+  the field submits the changed value alone. Escape cancels. The editor
+  follows the server through reordering. If the server disappears, the
+  connection changes or someone edits the same field, check the server
+  again before retrying.
 - In either **Scrobblers** tab, click the trash icon beside a custom server
   to review its name and pending listen count. **Remove** permanently discards
   those pending listens, the server’s delivery records and any saved access

@@ -245,6 +245,7 @@ typedef struct cli_opts {
     bool smoke_ipc;
     bool smoke_sheets;
     bool smoke_layout;
+    bool smoke_scrobblers;
     bool smoke_pins;
     bool smoke_studio;
     bool timing;
@@ -302,6 +303,7 @@ static void print_usage(const char *prog) {
             "  --wait-vulkan                     In auto mode, wait for Vulkan handoff before final capture\n"
             "  --smoke-ipc, --smoke-runtime      Verify live IPC v2 attach, views, actions, undo, and capture\n"
             "  --smoke-sheets                    Verify P6b/P6c Settings & Auth sheets, flip, IPC, and wipe\n"
+            "  --smoke-scrobblers                Verify History controls with local socket peers\n"
             "  --smoke-layout                    Verify .layout DSL, .skin, hash state, columns, zoom, and menus\n"
 #if MUZAITEN_UMBER_DEV_TOOLS
             "  --smoke-pins                      Verify studio_pins UAX #29 wrap, UMBF v4 readback, JSON & resize\n"
@@ -520,6 +522,9 @@ static bool parse_args(int argc, char **argv, cli_opts *o) {
             o->smoke_ipc = true;
         } else if (strcmp(a, "--smoke-sheets") == 0) {
             o->smoke_sheets = true;
+        } else if (strcmp(a, "--smoke-scrobblers") == 0) {
+            o->smoke_scrobblers = true;
+            o->demo_fixture = true;
         } else if (strcmp(a, "--smoke-layout") == 0) {
             o->smoke_layout = true;
         } else if (strcmp(a, "--smoke-pins") == 0) {
@@ -1165,7 +1170,7 @@ int main(int argc, char **argv) {
     memset(&paths, 0, sizeof(paths));
     (void)mzt_paths_resolve(&pcli, &paths);
 
-    bool any_smoke = (opts.smoke_ipc || opts.smoke_sheets || opts.smoke_layout ||
+    bool any_smoke = (opts.smoke_ipc || opts.smoke_sheets || opts.smoke_layout || opts.smoke_scrobblers ||
                       opts.smoke_pins || opts.smoke_studio);
     bool offscreen_only = (opts.offscreen_shot != NULL || opts.dump_umbf != NULL ||
                            opts.bench_frames > 0 || any_smoke);
@@ -1388,6 +1393,7 @@ int main(int argc, char **argv) {
         bool ok = true;
         bool shot_written = false;
 
+        if (ok && opts.smoke_scrobblers) ok = mzt_ui_run_smoke_scrobblers(rnd);
         if (ok && opts.smoke_layout) {
             ok = mzt_ui_run_smoke_layout(ui, ipc, rnd, opts.width, opts.height, opts.layout_path);
         }

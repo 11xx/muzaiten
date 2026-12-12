@@ -1524,6 +1524,7 @@ bool mzt_ipc_start_extension_radio(mzt_ipc *c, const char *occurrence,
 bool mzt_ipc_open_track_entity(mzt_ipc *c, const char *occurrence, bool album,
                                const mzt_entity_link *link);
 bool mzt_ipc_search_rebuild_index(mzt_ipc *c);
+const mzt_scrobbler_dest *mzt_scrobbler_target(const mzt_ipc_state *st, const char *id);
 bool mzt_scrobbler_removable(const mzt_ipc_state *st, const mzt_scrobbler_dest *dest);
 const mzt_scrobbler_dest *mzt_scrobbler_removal_target(const mzt_ipc_state *st, const char *id);
 bool mzt_ipc_scrobbler_remove(mzt_ipc *c, const char *id);

@@ -3224,6 +3224,114 @@ static bool smoke_scrobbler_status(int peer, mzt_ipc *ipc, const char *first, co
     return !strstr(wire, "scrobbler-remove") && smoke_reply(peer, ipc, smoke_command_id(wire, "scrobblers-status"), reply);
 }
 
+static const char scrob_id_a[] = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+static const char scrob_a[] = "{\"id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"name\":\"A\","
+    "\"endpoint\":\"https://a.invalid\",\"username\":\"listener\",\"enabled\":true,\"pending\":3}";
+static const char scrob_b[] = "{\"id\":\"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\",\"name\":\"B\","
+    "\"enabled\":true,\"pending\":7}";
+
+static bool smoke_scrobbler_edits(mzt_renderer *rnd, bool modal) {
+    static const char concurrent[] = "{\"id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"name\":\"A\","
+        "\"endpoint\":\"https://other.invalid\",\"username\":\"other\",\"pending\":3}";
+    static const char builtin[] = "{\"id\":\"lastfm\",\"reserved\":true,\"name\":\"Last.fm\",\"pending\":0}";
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    int peer = -1;
+    bool ok = false;
+    char wire[8192];
+    umber_frame frame;
+    const char *step = "open";
+    if (!ui || !ipc || !smoke_scrobbler_peer(ipc, &peer)) goto done;
+    mzt_ui_set_view(ui, modal ? MZT_VIEW_LIBRARY : MZT_VIEW_HISTORY);
+    if (modal) (void)mzt_ui_execute_menu_action(ui, MZT_ACT_HIST_SCROBBLERS, ipc, NULL);
+    else ui->history_subtab = 1;
+    mzt_ui_sync_history(ui, ipc, mzt_now_ms());
+    mzt_history_pane *pane = mzt_ui_active_history_pane(ui);
+    (void)smoke_peer_drain(peer, ipc, NULL, 0);
+    if (!pane || !smoke_scrobbler_status(peer, ipc, scrob_a, builtin) ||
+        !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+        smoke_click_history(ui, ipc, MZT_HHIT_SCROB_NAME, 1) ||
+        !smoke_scrobbler_status(peer, ipc, scrob_b, scrob_a)) goto done;
+
+    step = "stale hits";
+    for (int kind = MZT_HHIT_SCROB_TOGGLE; kind <= MZT_HHIT_SCROB_CREDS; ++kind) {
+        if (!smoke_click_history(ui, ipc, (mzt_hist_hit_kind)kind, 0) ||
+            pane->inline_row >= 0 || ui->dlg.active || smoke_peer_drain(peer, ipc, wire, sizeof(wire))) goto done;
+    }
+
+    enum { NAME, URL, CANCEL, BLANK, UNCHANGED, CHANGED, MISSING, DUPLICATE, REUSED, RECONNECT, SEND_FAILURE };
+    int scenario = 0;
+    for (; scenario <= SEND_FAILURE; ++scenario) {
+        step = "edit";
+        bool url = scenario == URL || scenario == CHANGED;
+        const char *value = url ? "https://new.invalid" : scenario == BLANK ? " \t" : "Renamed";
+        mzt_ui_set_notice(ui, "");
+        if (!smoke_scrobbler_status(peer, ipc, scrob_a, scrob_b) ||
+            !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+            !smoke_click_history(ui, ipc, url ? MZT_HHIT_SCROB_URL : MZT_HHIT_SCROB_NAME, 0) ||
+            pane->inline_row != 0 || !pane->inline_input.focused) goto done;
+        if (scenario != UNCHANGED) (void)p6_text_input_set_text(&pane->inline_input, value);
+        if (scenario == NAME || scenario == URL) {
+            step = "reorder and commit";
+            if (!smoke_scrobbler_status(peer, ipc, scrob_b, url ? scrob_a : concurrent) ||
+                !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) || pane->inline_row != 1 ||
+                strcmp(p6_text_input_text(&pane->inline_input), value)) goto done;
+            if (url) {
+                if (!smoke_click_history(ui, ipc, MZT_HHIT_SCROB_CREDS, 1) ||
+                    ui->dlg.active != MZT_DLG_SCROBBLE_CREDS || strcmp(ui->dlg.scrob_edit_id, scrob_id_a)) goto done;
+                mzt_dialogs_close(ui, NULL);
+            } else {
+                send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+            }
+            mzt_ui_commit_scrob_inline(ui, ipc, NULL);
+            if (pane->inline_row >= 0 || !smoke_peer_drain(peer, ipc, wire, sizeof(wire)) ||
+                strchr(wire, '\n') != wire + strlen(wire) - 1 || strstr(ui->status_notice, "Updated")) goto done;
+            mzt_json *req = smoke_find_command(wire, "scrobbler-credentials-set");
+            const mzt_json *args = mzt_json_get(req, "args");
+            bool exact = mzt_json_len(args) == 2 && !strcmp(mzt_json_str(mzt_json_get(args, "id"), ""), scrob_id_a) &&
+                         !strcmp(mzt_json_str(mzt_json_get(args, url ? "endpoint" : "name"), ""), value);
+            mzt_json_free(req);
+            if (!exact || !smoke_reply(peer, ipc, smoke_command_id(wire, "scrobbler-credentials-set"),
+                                        "\"ok\":false,\"error\":\"Edit refused\"") || !st->scrobbler_notice_is_error) goto done;
+            continue;
+        }
+        step = "cancel or reject";
+        if (scenario == CHANGED && !smoke_scrobbler_status(peer, ipc, concurrent, scrob_b)) goto done;
+        if ((scenario == MISSING || scenario == REUSED) && !smoke_scrobbler_status(peer, ipc, scrob_b, builtin)) goto done;
+        if (scenario == REUSED && !smoke_scrobbler_status(peer, ipc, scrob_a, scrob_b)) goto done;
+        if (scenario == DUPLICATE && !smoke_scrobbler_status(peer, ipc, scrob_a, scrob_a)) goto done;
+        if (scenario == RECONNECT || scenario == SEND_FAILURE) {
+            close(peer);
+            peer = -1;
+            if (scenario == RECONNECT && (!smoke_scrobbler_peer(ipc, &peer) ||
+                !smoke_scrobbler_status(peer, ipc, scrob_a, scrob_b))) goto done;
+        }
+        send_key_ev(ui, ipc, scenario == CANCEL ? SDLK_ESCAPE : SDLK_KP_ENTER, SDL_KMOD_NONE);
+        mzt_ui_commit_scrob_inline(ui, ipc, NULL);
+        if (pane->inline_row >= 0 || (scenario != CANCEL && scenario != UNCHANGED && !ui->status_notice_is_error) ||
+            (peer >= 0 && smoke_peer_drain(peer, ipc, wire, sizeof(wire)))) goto done;
+    }
+    step = "demo tab switch";
+    mzt_ipc_load_demo_fixture(ipc);
+    if (!mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+        !smoke_click_history(ui, ipc, MZT_HHIT_SCROB_NAME, 1) || pane->inline_row != 1) goto done;
+    (void)p6_text_input_set_text(&pane->inline_input, "Demo name");
+    if (!smoke_click_history(ui, ipc, MZT_HHIT_TAB_LOG, -1) || pane->inline_row >= 0 ||
+        strcmp(st->scrobblers[1].name, "Demo name") || strcmp(st->scrobblers[0].name, "ListenBrainz")) goto done;
+    ok = true;
+done:
+    if (!ok) fprintf(stderr, "scrobbler edits (%s) failed at %s\n", modal ? "modal" : "view", step);
+    if (peer >= 0) close(peer);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
+bool mzt_ui_run_smoke_scrobblers(mzt_renderer *rnd) {
+    return smoke_scrobbler_edits(rnd, false) && smoke_scrobbler_edits(rnd, true);
+}
+
 static bool smoke_scrobbler_removal(mzt_renderer *rnd, bool modal) {
     static const char id[] = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     static const char server[] = "{\"id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"name\":\"Alpha\","

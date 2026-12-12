@@ -162,6 +162,8 @@ typedef struct mzt_dialog_state {
     bool scrob_token_reveal;
     bool scrob_edit_mode;
     char scrob_edit_id[96];
+    char scrob_original_endpoint[256];
+    char scrob_original_user[128];
     int scrob_kind_idx; /* 0=ListenBrainz, 1=Last.fm, 2=Koito */
     uint32_t scrob_clipboard_blocked;
 

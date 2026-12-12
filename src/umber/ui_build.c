@@ -900,6 +900,9 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
     mzt_history_scroll *scroll = &pane->tabs[subtab];
     pane->drawn_query_serial = live_history ? ipc->history_query_serial : 0;
     pane->drawn_scrobblers_revision = scrobblers_ready ? ipc->scrobblers_revision : 0;
+    if (pane->inline_row >= 0 && !(live_v2 && ipc->scrobblers_read == MZT_READ_LOADING)) {
+        (void)mzt_ui_sync_scrob_inline(ui, pane, ipc);
+    }
     const bool allow_hover = is_modal ? (!ui->hist_dest_popover_open && ui->dlg.active == MZT_DLG_NONE)
                                       : !mzt_has_any_overlay(ui);
     mzt_hist_hits_clear(ui);

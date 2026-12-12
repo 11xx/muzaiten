@@ -11419,14 +11419,22 @@ bool mzt_scrobbler_removable(const mzt_ipc_state *st, const mzt_scrobbler_dest *
     return true;
 }
 
-const mzt_scrobbler_dest *mzt_scrobbler_removal_target(const mzt_ipc_state *st, const char *id) {
-    if (st == NULL || id == NULL || !id[0]) return NULL;
+const mzt_scrobbler_dest *mzt_scrobbler_target(const mzt_ipc_state *st, const char *id) {
+    if (st == NULL || id == NULL || !id[0] || !st->scrobblers_loaded) return NULL;
+    if (st->conn != MZT_CONN_DEMO &&
+        (st->conn != MZT_CONN_CONNECTED || st->protocol_version < 2 || st->scrobblers_read != MZT_READ_READY))
+        return NULL;
     const mzt_scrobbler_dest *target = NULL;
     for (size_t i = 0; i < st->scrobbler_count; ++i) {
         if (strcmp(st->scrobblers[i].id, id) != 0) continue;
         if (target != NULL) return NULL;
         target = &st->scrobblers[i];
     }
+    return target;
+}
+
+const mzt_scrobbler_dest *mzt_scrobbler_removal_target(const mzt_ipc_state *st, const char *id) {
+    const mzt_scrobbler_dest *target = mzt_scrobbler_target(st, id);
     return mzt_scrobbler_removable(st, target) ? target : NULL;
 }
 
