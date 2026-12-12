@@ -381,8 +381,8 @@ static void emit_ext_track_table_row(mzt_ui *ui, const mzt_ipc_state *ipc, const
     (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_LIST_ROW, &rb, vp, ridx, sec_idx);
 
     uint32_t col_pri = sel ? th->text_primary : (playing ? th->row_playing_text : th->text_primary);
-    uint32_t col_sec = (sel || playing) ? th->text_on_sel_secondary : th->text_secondary;
-    uint32_t col_mut = (sel || playing) ? th->text_on_sel_secondary : th->text_muted;
+    uint32_t col_sec = mzt_row_detail(th, sel, playing, th->text_secondary);
+    uint32_t col_mut = mzt_row_detail(th, sel, playing, th->text_muted);
 
     for (int c = 0; c < solved->count; ++c) {
         const mzt_col_spec *cs = &tbl->cols[solved->col_indices[c]];
@@ -8185,10 +8185,10 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                        : (is_sel ? th->text_primary : (is_cur ? th->row_playing_text : th->text_primary)));
                 uint32_t fg_sec = full_accent_sel ? th->text_on_accent
                     : (pl_match_kind > 0 ? pl_status_fg
-                       : ((is_sel || is_cur) ? th->text_on_sel_secondary : th->text_secondary));
+                       : mzt_row_detail(th, is_sel, is_cur, th->text_secondary));
                 uint32_t fg_mut = full_accent_sel ? MZT_RGBA(255, 255, 255, 210)
                     : (pl_match_kind > 0 ? pl_status_fg
-                       : ((is_sel || is_cur) ? th->text_on_sel_secondary : th->text_muted));
+                       : mzt_row_detail(th, is_sel, is_cur, th->text_muted));
 
                 if (queue_track != NULL && (queue_track->missing || queue_track->route_issue_kind[0] != '\0')) {
                     fg_pri = queue_track->missing ? th->err_text : th->text_muted;
@@ -8500,7 +8500,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 }
 
                 gishur_box nb = {b.x + 4.0f, b.y, 24.0f, b.height, gishur_attach_idx_invalid(), 0U};
-                uint32_t detail_fg = selected || is_cur ? th->text_on_sel_secondary : th->text_muted;
+                uint32_t detail_fg = mzt_row_detail(th, selected, is_cur, th->text_muted);
                 int priority = queue_priority(ipc, qt, true);
                 bool has_number_badge = emit_queue_number_indicator(ui, (uint32_t)rrid, &nb, qt, priority, rq_clip);
                 if (is_cur && !has_number_badge) {

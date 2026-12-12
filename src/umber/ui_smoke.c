@@ -5361,6 +5361,16 @@ done:
 }
 
 static bool smoke_text_optics(mzt_renderer *rnd, bool dark) {
+    const mzt_theme *th = mzt_theme_get(dark ? MZT_THEME_DARK : MZT_THEME_LIGHT);
+    uint32_t normal = th->text_secondary;
+    uint32_t playing = dark ? MZT_RGBA(227, 227, 227, 255) : MZT_RGBA(38, 56, 78, 255);
+    if (mzt_row_detail(th, false, false, normal) != normal ||
+        mzt_row_detail(th, false, true, normal) != playing ||
+        mzt_row_detail(th, true, false, normal) != th->text_on_sel_secondary ||
+        mzt_row_detail(th, true, true, normal) != th->text_on_sel_secondary) {
+        fprintf(stderr, "smoke: metadata color does not match table row state\n");
+        return false;
+    }
     ush_host *host = mzt_renderer_host(rnd);
     if (host && ush_host_wait_idle(host) != USH_OK) return false;
     umber *vk = mzt_renderer_vk_core(rnd);
@@ -5369,8 +5379,9 @@ static bool smoke_text_optics(mzt_renderer *rnd, bool dark) {
 #if MUZAITEN_UMBER_DEV_TOOLS
     if (host) {
         umber_cpu *popout = mzt_renderer_studio_cpu(rnd);
+        if (!popout) return false;
         umber_text_optics pop = umber_cpu_text_optics_get(popout);
-        if (!popout || popout == mzt_renderer_cpu(rnd) ||
+        if (popout == mzt_renderer_cpu(rnd) ||
             pop.gamma != drawn.gamma || pop.contrast != drawn.contrast) {
             fprintf(stderr, "smoke: Studio CPU fallback did not follow the host palette\n");
             return false;

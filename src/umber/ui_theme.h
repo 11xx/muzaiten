@@ -46,9 +46,10 @@ typedef struct mzt_theme {
     uint32_t accent_pressed;
     uint32_t accent_inactive;
     uint32_t row_hover;
-    uint32_t row_selected;      /* #cee1f8 light / #2a4468 dark */
-    uint32_t row_playing;       /* #d6e3f3 light / #233752 dark */
+    uint32_t row_selected;
+    uint32_t row_playing;
     uint32_t row_playing_text;
+    uint32_t row_playing_secondary;
     uint32_t album_card_selected; /* #e2eefb light / #273e5c dark */
 
     uint32_t text_primary;      /* #242424 / #ebebeb */
@@ -82,6 +83,12 @@ typedef struct mzt_theme {
     uint32_t placeholder_bg;
     uint32_t placeholder_disc;
 } mzt_theme;
+
+/* Match the paint order of the selection and playback backgrounds. */
+static inline uint32_t mzt_row_detail(const mzt_theme *theme, bool selected, bool playing, uint32_t normal) {
+    if (selected) return theme->text_on_sel_secondary;
+    return playing ? theme->row_playing_secondary : normal;
+}
 
 const mzt_theme *mzt_theme_get(mzt_theme_id id);
 

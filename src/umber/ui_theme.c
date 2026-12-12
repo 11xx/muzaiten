@@ -37,6 +37,7 @@ static const mzt_theme THEME_LIGHT = {
     .row_selected        = MZT_RGBA(198, 223, 252, 255), /* #c6dffc crisp blue selection */
     .row_playing         = MZT_RGBA(219, 244, 232, 255), /* #dbf4e8 emerald playing wash */
     .row_playing_text    = MZT_RGBA(20, 92, 58, 255),    /* #145c3a deep emerald */
+    .row_playing_secondary = MZT_RGBA(38, 56, 78, 255),
     .album_card_selected = MZT_RGBA(226, 238, 251, 255), /* #e2eefb album_selected_bg */
 
     .text_primary        = MZT_RGBA(36, 36, 36, 255),    /* #242424 */
@@ -109,6 +110,7 @@ static const mzt_theme THEME_DARK = {
     .row_selected        = MZT_RGBA(44, 78, 122, 255),   /* #2c4e7a crisp slate-blue selection */
     .row_playing         = MZT_RGBA(27, 62, 49, 255),    /* #1b3e31 deep emerald playing wash */
     .row_playing_text    = MZT_RGBA(130, 238, 174, 255), /* #82eeae bright mint-emerald */
+    .row_playing_secondary = MZT_RGBA(227, 227, 227, 255),
     .album_card_selected = MZT_RGBA(39, 62, 92, 255),    /* #273e5c album_selected_bg */
 
     .text_primary        = MZT_RGBA(235, 235, 235, 255), /* #ebebeb */
