@@ -2556,7 +2556,8 @@ static void open_track_ctx_menu(mzt_ui *ui, float mx, float my,
     }
     mzt_ctx_menu_add_sep(ui);
     mzt_ctx_menu_add_item(ui, "Copy path", NULL, CTX_TRACK_COPY_PATH, 0, NULL);
-    mzt_ctx_menu_add_item(ui, "Properties...", "Alt+Enter", CTX_TRACK_PROPERTIES, 0, NULL);
+    mzt_ctx_menu_add_item(ui, "Properties...", ui->view == MZT_VIEW_SEARCH ? NULL : "Alt+Enter",
+                          CTX_TRACK_PROPERTIES, 0, NULL);
 }
 
 static void open_files_ctx_menu(mzt_ui *ui, float mx, float my,
@@ -6240,6 +6241,35 @@ static const char *search_result_path_at(const mzt_ui *ui, const mzt_ipc_state *
     return NULL;
 }
 
+static void queue_search_selection(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, bool play) {
+    if (!st || ui->search_input.preedit_len || ui->live_search_dirty || st->search_pending) return;
+    const char *query = p6_text_input_text(&ui->search_input);
+    if (st->conn != MZT_CONN_DEMO &&
+        (st->conn != MZT_CONN_CONNECTED || !query[0] || strcmp(query, st->search_query) ||
+         st->search_fuzzy != ui->live_search_fuzzy || st->read_failures[MZT_READ_SCOPE_SEARCH].failed_request)) return;
+
+    int total = search_result_count(ui, st);
+    if (total <= 0) return;
+    int focus = ui->focused_row >= 0 ? ui->focused_row : ui->selected_row;
+    if (focus < 0) focus = 0;
+    size_t count = ui->selected_row_count > 0 ? (size_t)ui->selected_row_count : 1U;
+    const char **paths = calloc(count, sizeof(*paths));
+    if (!paths) return;
+    /* Rendered slots can still describe the previous query until the next frame. */
+    for (size_t i = 0; i < count; ++i) {
+        int row = ui->selected_row_count > 0 ? ui->selected_rows[i] : focus;
+        paths[i] = search_result_path_at(ui, st, row);
+        if (!paths[i] || !paths[i][0]) {
+            mzt_ui_set_notice(ui, "Select available search results");
+            free(paths);
+            return;
+        }
+    }
+    if (!mzt_ipc_queue_search_paths(ipc, paths, count, play))
+        mzt_ui_set_notice(ui, "Wait for the queue to update");
+    free(paths);
+}
+
 static void search_ensure_row_visible(mzt_ui *ui, int row) {
     if (ui == NULL || row < 0) return;
     int rh = mzt_ui_current_search_card_height(ui);
@@ -6442,29 +6472,7 @@ static bool handle_search_view_nav_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod m
             }
             return true;
         }
-        if (total > 0 && ipc != NULL) {
-            int cur = ui->focused_row >= 0 ? ui->focused_row : ui->selected_row;
-            int row = (cur >= 0 && cur < total) ? cur : 0;
-            if (!alt && ui->selected_row_count > 1) {
-                const char **paths = NULL;
-                size_t n = collect_selected_paths(ui, st, NULL, &paths);
-                if (n > 0U) {
-                    mzt_ipc_queue_append_paths(ipc, paths, n);
-                    mzt_ui_set_notice(ui, "Added selected tracks to queue");
-                }
-                free((void *)paths);
-                return true;
-            }
-            mzt_sel_set_single(ui, row);
-            const char *path = search_result_path_at(ui, st, row);
-            if (path != NULL && path[0] != '\0') {
-                if (alt) {
-                    mzt_ipc_play_file(ipc, path);
-                } else {
-                    mzt_ipc_queue_append_path(ipc, path);
-                }
-            }
-        }
+        queue_search_selection(ui, ipc, st, alt);
         return true;
     }
     return false;
@@ -9818,6 +9826,8 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             return false;
         }
 
+        if (ui->view == MZT_VIEW_SEARCH && ev->key.repeat &&
+            (key == SDLK_RETURN || key == SDLK_KP_ENTER)) return true;
         if (ui->view == MZT_VIEW_SEARCH && ui->search_input.focused) {
             if (ctrl && (mod & SDL_KMOD_ALT)) return true;
             if (handle_search_view_nav_key(ui, key, mod, ipc, win)) return true;

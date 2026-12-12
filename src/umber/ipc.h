@@ -1386,6 +1386,7 @@ bool mzt_ipc_queue_collapse_play_next(mzt_ipc *c);
 bool mzt_ipc_queue_move(mzt_ipc *c, const char *occurrence_id, int fallback_row, int destination);
 bool mzt_ipc_queue_move_many(mzt_ipc *c, const char *const *occurrences, const int *rows,
                              size_t count, int destination);
+bool mzt_ipc_queue_search_paths(mzt_ipc *c, const char *const *paths, size_t count, bool play);
 bool mzt_ipc_queue_append_path(mzt_ipc *c, const char *path);
 bool mzt_ipc_queue_append_paths(mzt_ipc *c, const char *const *paths, size_t count);
 bool mzt_ipc_queue_insert_paths(mzt_ipc *c, const char *const *paths, size_t count, int destination);

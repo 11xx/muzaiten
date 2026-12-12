@@ -544,6 +544,10 @@ different action runs that action. Queue and Library search fields use the
 configured **Close search**, **Next match** and **Previous match** keys.
 Printable keys enter text. During composition, `Esc` cancels the composition
 first. In Search, `Ctrl+A`, `Home` and `End` target results even while typing.
+With either the query field or the results focused, `Enter` appends the
+selection in order, including repeated tracks. `Alt+Enter` also starts
+playback at the first new queue entry. Wait for the results to load and
+finish composing text before using either command.
 
 In Files, `i` imports the selected directory. Selecting a file or clearing
 the selection leaves the library unchanged. Use the background context menu

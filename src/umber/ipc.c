@@ -30,6 +30,9 @@ typedef enum req_kind {
     REQ_QUEUE,
     REQ_SEARCH,
     REQ_SEARCH_V2,
+    REQ_SEARCH_APPEND,
+    REQ_SEARCH_PLAY,
+    REQ_SEARCH_JUMP,
     REQ_SEARCH_STATUS,
     REQ_DIAG,
     REQ_SYNC,
@@ -755,8 +758,11 @@ static bool take_pending_by_id(mzt_ipc *c, uint64_t req_id, pending_req *out) {
             }
         }
     }
-    /* Acknowledgements for these edits require their explicit v2 request ID. */
-    if (!req_id && (c->pending[match].backlog_ids || c->pending[match].kind == REQ_PLAYLIST_ALBUMS)) return false;
+    /* Selection, playlist and backlog requests require an explicit v2 reply ID. */
+    const req_kind kind = c->pending[match].kind;
+    if (!req_id && (c->pending[match].backlog_ids || kind == REQ_PLAYLIST_ALBUMS ||
+                    kind == REQ_SEARCH_APPEND || kind == REQ_SEARCH_PLAY ||
+                    kind == REQ_SEARCH_JUMP || kind == REQ_SEARCH_V2)) return false;
     *out = c->pending[match];
     if (match + 1U < c->pending_count) {
         memmove(&c->pending[match], &c->pending[match + 1U],
@@ -5640,6 +5646,35 @@ static void apply_diag_reply(mzt_ipc *c, const mzt_json *msg) {
     }
 }
 
+static bool queue_jump(mzt_ipc *c, const char *occurrence_id, int fallback_index, req_kind kind);
+
+static int compare_occurrence_ids(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+/* Preserve the first returned occurrence even when several selected rows share a path. */
+static const char *first_appended_occurrence(const mzt_json *msg, size_t count) {
+    const mzt_json *ids = mzt_json_get(msg, "occurrence_ids");
+    if (!ids || ids->type != MZT_JSON_ARRAY || mzt_json_len(ids) != count ||
+        mzt_json_num(mzt_json_get(msg, "added"), -1) != (double)count) return NULL;
+    const char **sorted = calloc(count, sizeof(*sorted));
+    if (!sorted) return NULL;
+    const char *first = NULL;
+    for (size_t i = 0; i < count; ++i) {
+        const mzt_json *id = mzt_json_at(ids, i);
+        sorted[i] = mzt_json_str(id, NULL);
+        if (!sorted[i] || !sorted[i][0] || strlen(sorted[i]) != mzt_json_len(id)) goto done;
+    }
+    qsort(sorted, count, sizeof(*sorted), compare_occurrence_ids);
+    for (size_t i = 1; i < count; ++i) {
+        if (!strcmp(sorted[i - 1], sorted[i])) goto done;
+    }
+    first = mzt_json_str(mzt_json_at(ids, 0), NULL);
+done:
+    free(sorted);
+    return first;
+}
+
 static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line, size_t raw_len) {
     if (msg == NULL || msg->type != MZT_JSON_OBJECT) return false;
     mzt_ipc_state *s = &c->st;
@@ -6194,7 +6229,8 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
     }
     if (pr.kind != REQ_QUEUE && mzt_json_get(msg, "queue_revision") != NULL) {
         s->queue_revision = mzt_json_u64(mzt_json_get(msg, "queue_revision"), s->queue_revision);
-    } else if (mzt_json_get(msg, "revision") != NULL && pr.kind == REQ_UNDO_REDO) {
+    } else if (mzt_json_get(msg, "revision") != NULL &&
+               (pr.kind == REQ_UNDO_REDO || pr.kind == REQ_SEARCH_APPEND || pr.kind == REQ_SEARCH_PLAY)) {
         s->queue_revision = mzt_json_u64(mzt_json_get(msg, "revision"), s->queue_revision);
     }
     if (mzt_json_get(msg, "undo_depth") != NULL) {
@@ -6259,8 +6295,19 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         apply_dsd_prompt(s, mzt_json_get(msg, "active_prompt"));
         s->acked_watermark = s->effect_watermark;
         break;
+    case REQ_SEARCH_APPEND:
+    case REQ_SEARCH_PLAY:
     case REQ_UNDO_REDO:
         apply_status_obj(c, mzt_json_get(msg, "status"));
+        if (pr.kind == REQ_SEARCH_PLAY || pr.kind == REQ_SEARCH_APPEND) {
+            const char *first = first_appended_occurrence(msg, (size_t)pr.aux_id);
+            if (!first)
+                mzt_ipc_push_notice(c, "queue-append", "Could not confirm the full selection. Check the queue.",
+                                    NULL, true, false, 7000);
+            else if (pr.kind == REQ_SEARCH_PLAY && !queue_jump(c, first, -1, REQ_SEARCH_JUMP))
+                mzt_ipc_push_notice(c, "queue-jump", "Could not start the queued selection.",
+                                    NULL, true, false, 7000);
+        }
         c->queue_refresh_needed = true;
         snprintf(s->last_event, sizeof(s->last_event), "undo/redo:%s qrev=%llu",
                  mzt_json_str(mzt_json_get(msg, "undo_status"), "ok"),
@@ -6271,6 +6318,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
     case REQ_SCROBBLER_RETRY:
     case REQ_WORKFLOW:
         break;
+    case REQ_SEARCH_JUMP:
     case REQ_ACTION:
         if (mzt_json_get(msg, "status") != NULL) {
             apply_status_obj(c, mzt_json_get(msg, "status"));
@@ -8104,6 +8152,7 @@ bool mzt_ipc_search_v2(mzt_ipc *c, const char *query, bool fuzzy, int offset, in
     if (c == NULL || query == NULL) return false;
     copy_str(c->st.search_query, sizeof(c->st.search_query), query);
     c->st.search_fuzzy = fuzzy;
+    if (offset <= 0) c->st.search_has_more = false;
     if (offset < 0) offset = 0;
     if (limit < 0) limit = 0;
     if (c->st.conn == MZT_CONN_DEMO) {
@@ -8115,6 +8164,8 @@ bool mzt_ipc_search_v2(mzt_ipc *c, const char *query, bool fuzzy, int offset, in
     if (*trim == '\0') {
         clear_search_hits(&c->st);
         c->st.search_total_matches = 0;
+        c->read_request_id[MZT_READ_SCOPE_SEARCH] = 0ULL;
+        c->st.read_failures[MZT_READ_SCOPE_SEARCH] = (mzt_read_failure){0};
         c->st.search_pending = false;
         c->st.state_version++;
         return true;
@@ -8409,7 +8460,7 @@ void mzt_ipc_set_queue_slice_prefs(mzt_ipc *c, int limit, bool around_current) {
     c->last_slice_around_current = around_current;
 }
 
-bool mzt_ipc_queue_jump(mzt_ipc *c, const char *occurrence_id, int fallback_index) {
+static bool queue_jump(mzt_ipc *c, const char *occurrence_id, int fallback_index, req_kind kind) {
     if (c == NULL) return false;
     if (c->st.conn == MZT_CONN_DEMO) {
         c->demo_undo_index = c->st.current_index;
@@ -8435,7 +8486,11 @@ bool mzt_ipc_queue_jump(mzt_ipc *c, const char *occurrence_id, int fallback_inde
     } else {
         snprintf(args, sizeof(args), "{\"index\":%d}", fallback_index);
     }
-    return send_simple_action(c, "queue-jump", args, REQ_ACTION);
+    return send_simple_action(c, "queue-jump", args, kind);
+}
+
+bool mzt_ipc_queue_jump(mzt_ipc *c, const char *occurrence_id, int fallback_index) {
+    return queue_jump(c, occurrence_id, fallback_index, REQ_ACTION);
 }
 
 bool mzt_ipc_queue_undo(mzt_ipc *c) {
@@ -8484,7 +8539,7 @@ bool mzt_ipc_queue_clear(mzt_ipc *c) {
     return send_simple_action(c, "queue-clear", "{}", REQ_UNDO_REDO);
 }
 
-bool mzt_ipc_queue_append_paths(mzt_ipc *c, const char *const *paths, size_t count) {
+static bool queue_append_paths(mzt_ipc *c, const char *const *paths, size_t count, req_kind kind) {
     if (c == NULL || paths == NULL || count == 0U) return false;
     if (c->st.conn == MZT_CONN_DEMO) {
         c->st.state_version++;
@@ -8501,9 +8556,23 @@ bool mzt_ipc_queue_append_paths(mzt_ipc *c, const char *const *paths, size_t cou
         added++;
     }
     jbuf_append_raw(&jb, "]}");
-    bool ok = (added > 0U) && !jb.failed && send_dynamic_action(c, "queue-append", jb.data, REQ_UNDO_REDO);
+    bool ok = added > 0U && !jb.failed && (kind == REQ_UNDO_REDO || added == count) &&
+              send_dynamic_action_full(c, "queue-append", jb.data, kind, (int64_t)count, NULL, NULL);
     jbuf_free(&jb);
     return ok;
+}
+
+bool mzt_ipc_queue_append_paths(mzt_ipc *c, const char *const *paths, size_t count) {
+    return queue_append_paths(c, paths, count, REQ_UNDO_REDO);
+}
+
+bool mzt_ipc_queue_search_paths(mzt_ipc *c, const char *const *paths, size_t count, bool play) {
+    if (!c) return false;
+    for (size_t i = 0; i < c->pending_count; ++i) {
+        req_kind kind = c->pending[i].kind;
+        if (kind == REQ_SEARCH_APPEND || kind == REQ_SEARCH_PLAY || kind == REQ_SEARCH_JUMP) return false;
+    }
+    return queue_append_paths(c, paths, count, play ? REQ_SEARCH_PLAY : REQ_SEARCH_APPEND);
 }
 
 bool mzt_ipc_queue_append_path(mzt_ipc *c, const char *path) {

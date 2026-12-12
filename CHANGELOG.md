@@ -64,6 +64,8 @@
 - Umber’s **Details** and **Rating and preference** show the recording and
   personal revisions reported by the runtime, including zero ratings and
   cleared values. **Properties** shows a dash for missing channel counts and disc numbers.
+- In Umber Search, Alt+Enter appends the full selection and plays the first
+  new entry. Enter and Alt+Enter ignore results from a pending query.
 
 - **Scrobble selected** in both Umber History views preserves each local
   play's original time and track details after library adoption. Choosing

@@ -2032,6 +2032,97 @@ done:
     return ok;
 }
 
+static bool smoke_search_selection(void) {
+    int pair[2] = {-1, -1};
+    mzt_ui *ui = mzt_ui_create(NULL);
+    mzt_ipc *ipc = mzt_ipc_create();
+    char wire[8192];
+    bool ok = false;
+    const char *step = "fixture";
+    if (!ui || !ipc || socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) != 0 ||
+        !mzt_ipc_attach_smoke_socket(ipc, pair[0])) goto done;
+    pair[0] = -1;
+    int peer = pair[1];
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "hello"), "\"ok\":true,\"protocol_version\":2")) goto done;
+    mzt_ui_set_view(ui, MZT_VIEW_SEARCH);
+    mzt_ui_set_search_query(ui, "track");
+    if (!mzt_ipc_search_v2(ipc, "track", false, 0, 200)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "search-query"),
+                     "\"ok\":true,\"query_id\":17,\"results\":[{\"path\":\"/b\"},{\"path\":\"/a\"},{\"path\":\"/b\"}]")) goto done;
+    const char *added = "\"ok\":true,\"added\":3,\"occurrence_ids\":[\"new-z\",\"new-a\",\"new-b\"]";
+    for (int focus = 0; focus < 2; ++focus) {
+        step = "ordered selection and delayed reply";
+        p6_text_input_set_focused(&ui->search_input, focus != 0, SDL_GetTicks());
+        send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
+        send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_ALT);
+        (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+        uint64_t append = smoke_command_id(wire, "queue-append");
+        if (!append || !strstr(wire, "\"paths\":[\"/b\",\"/a\",\"/b\"]") || ui->selected_row_count != 3 ||
+            ui->dlg.active || smoke_command_id(wire, "queue-jump") || smoke_command_id(wire, "play-file")) goto done;
+        send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_ALT);
+        if (smoke_peer_drain(peer, ipc, wire, sizeof(wire)) || !smoke_reply(peer, ipc, append, added)) goto done;
+        (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+        uint64_t jump = smoke_command_id(wire, "queue-jump");
+        if (!jump || !strstr(wire, "\"args\":{\"occurrence\":\"new-z\"}")) goto done;
+        send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_ALT);
+        if (!smoke_reply(peer, ipc, append, added) || !smoke_reply(peer, ipc, jump, "\"ok\":true")) goto done;
+        (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+        if (smoke_command_id(wire, "queue-append") || smoke_command_id(wire, "queue-jump")) goto done;
+
+        step = "append only, rejected and incomplete acknowledgements";
+        const char *replies[] = {added, "\"ok\":false,\"error\":\"Rejected selection\"",
+                                 "\"ok\":true,\"added\":2,\"occurrence_ids\":[\"a\",\"b\"]",
+                                 "\"ok\":true,\"added\":3,\"occurrence_ids\":[\"a\",\"a\",\"b\"]"};
+        for (size_t i = 0; i < sizeof(replies) / sizeof(replies[0]); ++i) {
+            send_key_ev(ui, ipc, SDLK_KP_ENTER, i ? SDL_KMOD_ALT : SDL_KMOD_NONE);
+            (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+            if (!strstr(wire, "\"paths\":[\"/b\",\"/a\",\"/b\"]") ||
+                !smoke_reply(peer, ipc, smoke_command_id(wire, "queue-append"), replies[i])) goto done;
+            (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+            if (smoke_command_id(wire, "queue-jump")) goto done;
+        }
+    }
+    step = "stale and rejected replacement queries";
+    if (!mzt_ipc_search_v2(ipc, "older", false, 0, 200)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t older = smoke_command_id(wire, "search-query");
+    if (!mzt_ipc_search_v2(ipc, "track", false, 0, 200)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t current = smoke_command_id(wire, "search-query");
+    if (!smoke_reply(peer, ipc, older, "\"ok\":true,\"results\":[{\"path\":\"/late\"}]") ||
+        !mzt_ipc_get_state(ipc)->search_pending) goto done;
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_ALT);
+    if (!smoke_reply(peer, ipc, current, "\"ok\":false,\"error\":\"Search failed\"")) goto done;
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    if (smoke_peer_drain(peer, ipc, wire, sizeof(wire))) goto done;
+
+    step = "composition, pending query and cancellation";
+    SDL_Event edit = {.edit = {.type = SDL_EVENT_TEXT_EDITING, .text = "x", .length = 1}};
+    (void)mzt_ui_handle_event(ui, &edit, ipc, NULL);
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_ALT);
+    if (!ui->search_input.preedit_len || smoke_peer_drain(peer, ipc, wire, sizeof(wire))) goto done;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    send_text_ev(ui, ipc, "x");
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_ALT);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t query = smoke_command_id(wire, "search-query");
+    if (!query || smoke_command_id(wire, "queue-append")) goto done;
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_ALT);
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    if (!smoke_reply(peer, ipc, query, "\"ok\":true,\"results\":[{\"path\":\"/late\"}]")) goto done;
+    ok = !mzt_ipc_get_state(ipc)->search_hit_count && !smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: Search selection failed (%s)\n", step);
+    if (pair[0] >= 0) close(pair[0]);
+    if (pair[1] >= 0) close(pair[1]);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
 static bool smoke_command_dispatch(mzt_renderer *rnd, int width, int height) {
     mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
     mzt_ipc *ipc = mzt_ipc_create();
@@ -10385,6 +10476,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     if (!smoke_history_hydration(rnd, width, height)) return false;
     if (!smoke_scrobbler_removal(rnd, false) || !smoke_scrobbler_removal(rnd, true)) return false;
     if (!smoke_overlay_containment(rnd, width, height)) return false;
+    if (!smoke_search_selection()) return false;
     if (!smoke_command_dispatch(rnd, width, height)) return false;
     if (!smoke_browse_history(rnd, width, height) || !smoke_live_browse_history(rnd)) return false;
     if (!smoke_drawer_track_identity(rnd, width, height)) return false;
