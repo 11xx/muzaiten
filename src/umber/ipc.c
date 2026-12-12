@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "ipc.h"
 #include "json.h"
 
@@ -9,6 +10,7 @@
 #include <limits.h>
 #include <math.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -16,6 +18,7 @@
 #include <string.h>
 #include <strings.h>
 #include <stdatomic.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -257,6 +260,11 @@ struct mzt_ipc {
     bool last_slice_around_current;
 
     pid_t spawned_runtime_pid;
+    pthread_t starter;
+    bool starting, available, start_failed, interactive_start;
+    atomic_bool cancel_start, start_done;
+    const mzt_paths *paths;
+
     bool shutdown_reply_done;
     bool verbose;
 
@@ -265,8 +273,6 @@ struct mzt_ipc {
     bool demo_has_undo;
     bool demo_has_redo;
 };
-
-static pid_t g_spawned_runtime_pid = 0;
 
 static double ipc_now_ms(void) {
     struct timespec ts;
@@ -450,7 +456,7 @@ static runtime_probe_status probe_runtime_info(const char *sock_path, int timeou
     size_t rlen = sizeof(req) - 1U;
     double deadline = ipc_now_ms() + (double)timeout_ms;
     while (sent < rlen) {
-        ssize_t n = write(fd, req + sent, rlen - sent);
+        ssize_t n = send(fd, req + sent, rlen - sent, MSG_NOSIGNAL);
         if (n > 0) {
             sent += (size_t)n;
         } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -517,9 +523,8 @@ static runtime_probe_status probe_runtime_info(const char *sock_path, int timeou
     }
 }
 
-static bool spawn_runtime_detached(const char *bin_path, const mzt_paths_cli *cli,
-                                   pid_t *out_grand_pid, char *err, size_t err_cap) {
-    if (out_grand_pid != NULL) *out_grand_pid = 0;
+static bool spawn_runtime(const char *bin_path, const mzt_paths_cli *cli,
+                          pid_t *out_pid, char *err, size_t err_cap) {
     char *argv[20];
     int argc = 0;
     argv[argc++] = (char *)bin_path;
@@ -550,43 +555,16 @@ static bool spawn_runtime_detached(const char *bin_path, const mzt_paths_cli *cl
     }
     argv[argc] = NULL;
 
-    int pid_pipe[2] = {-1, -1};
-    bool has_pipe = (pipe(pid_pipe) == 0);
-    if (has_pipe) {
-        (void)fcntl(pid_pipe[0], F_SETFD, FD_CLOEXEC);
-        (void)fcntl(pid_pipe[1], F_SETFD, FD_CLOEXEC);
-    }
-
+    pid_t parent = getpid();
     pid_t pid = fork();
     if (pid < 0) {
-        if (has_pipe) {
-            close(pid_pipe[0]);
-            close(pid_pipe[1]);
-        }
-        if (err != NULL && err_cap > 0U) {
-            snprintf(err, err_cap, "fork() failed while starting muzaiten-runtime: %s", strerror(errno));
-        }
+        snprintf(err, err_cap, "fork() failed while starting muzaiten-runtime: %s", strerror(errno));
         return false;
     }
     if (pid == 0) {
-        /* Double-fork so the runtime daemon is reparented cleanly without leaving zombies. */
-        if (has_pipe) close(pid_pipe[0]);
+        (void)signal(SIGTERM, SIG_DFL);
         (void)setsid();
-        pid_t grand = fork();
-        if (grand < 0) {
-            if (has_pipe) close(pid_pipe[1]);
-            _exit(127);
-        }
-        if (grand > 0) {
-            if (has_pipe) {
-                ssize_t wr = write(pid_pipe[1], &grand, sizeof(grand));
-                (void)wr;
-                close(pid_pipe[1]);
-            }
-            _exit(0);
-        }
-        if (has_pipe) close(pid_pipe[1]);
-
+        if (prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || getppid() != parent) _exit(127);
         int null_fd = open("/dev/null", O_RDWR);
         if (null_fd >= 0) {
             (void)dup2(null_fd, STDIN_FILENO);
@@ -598,66 +576,91 @@ static bool spawn_runtime_detached(const char *bin_path, const mzt_paths_cli *cl
         _exit(127);
     }
 
-    if (has_pipe) close(pid_pipe[1]);
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    if (has_pipe) {
-        pid_t grand = 0;
-        ssize_t rd = read(pid_pipe[0], &grand, sizeof(grand));
-        close(pid_pipe[0]);
-        if (rd == (ssize_t)sizeof(grand) && grand > 0 && out_grand_pid != NULL) {
-            *out_grand_pid = grand;
-        }
-    }
+    *out_pid = pid;
     return true;
 }
 
-bool mzt_ipc_ensure_runtime(const mzt_paths *paths, const mzt_paths_cli *cli,
-                            int timeout_ms, char *err, size_t err_cap) {
-    if (paths == NULL || paths->runtime_socket[0] == '\0') {
-        if (err != NULL && err_cap > 0U) copy_str(err, err_cap, "missing runtime socket path");
+static void reap_runtime(mzt_ipc *c, bool terminate) {
+    pid_t pid = c->spawned_runtime_pid;
+    if (pid <= 0) return;
+    c->spawned_runtime_pid = 0;
+    /* Keep the desktop lease through profile release. Allow the runtime its
+     * eight-second shutdown watchdog even after a failed handshake. */
+    double start = ipc_now_ms();
+    bool signaled = false;
+    for (;;) {
+        pid_t rc = waitpid(pid, NULL, WNOHANG);
+        if (rc == pid || (rc < 0 && errno != EINTR)) return;
+        if (rc < 0) continue;
+        double elapsed = ipc_now_ms() - start;
+        if (!signaled && (terminate || elapsed > 500)) {
+            (void)kill(pid, SIGTERM);
+            signaled = true;
+        }
+        /* The store owner controls its shutdown watchdog. A slow commit
+         * must never be forcibly interrupted by a desktop timeout. */
+        if (elapsed > 9500) return;
+        sleep_ms(8);
+    }
+}
+
+/* Only the UI thread may spawn or reap the child. Linux delivers the parent
+ * death signal when the thread which called fork exits. */
+static void *wait_for_runtime(void *arg) {
+    mzt_ipc *c = arg;
+    double deadline = ipc_now_ms() + 10000;
+    while (!atomic_load(&c->cancel_start)) {
+        runtime_probe_status status = probe_runtime_info(c->paths->runtime_socket, 250);
+        if (status == PROBE_READY) {
+            c->available = true;
+            break;
+        }
+        /* An interactive desktop can still be closed during lengthy store
+         * recovery. Keep waiting while its owner is alive or answering. */
+        siginfo_t info = {0};
+        if (status == PROBE_DOWN && waitid(P_PID, (id_t)c->spawned_runtime_pid, &info,
+                                            WNOHANG | WEXITED | WNOWAIT) == 0 && info.si_pid != 0) {
+            c->start_failed = true;
+            break;
+        }
+        bool slow = ipc_now_ms() >= deadline;
+        if (slow && !c->interactive_start) break;
+        sleep_ms(slow ? 100 : 8);
+    }
+    atomic_store(&c->start_done, true);
+    return NULL;
+}
+
+bool mzt_ipc_start_runtime(mzt_ipc *c, const mzt_paths *paths, const mzt_paths_cli *cli, bool async) {
+    if (!paths->runtime_socket[0]) return false;
+    char bin_path[PATH_MAX], err[256] = "could not locate muzaiten-runtime executable";
+    if (!mzt_paths_find_runtime_binary(bin_path, sizeof(bin_path)) ||
+        !spawn_runtime(bin_path, cli, &c->spawned_runtime_pid, err, sizeof(err))) {
+        fprintf(stderr, "muzaiten-umber: auto-spawn warning: %s\n", err);
         return false;
     }
-    if (timeout_ms <= 0) timeout_ms = 10000;
-
-    runtime_probe_status st = probe_runtime_info(paths->runtime_socket, 250);
-    if (st == PROBE_READY) return true;
-
-    if (st == PROBE_DOWN) {
-        char bin_path[PATH_MAX];
-        if (!mzt_paths_find_runtime_binary(bin_path, sizeof(bin_path))) {
-            if (err != NULL && err_cap > 0U) {
-                snprintf(err, err_cap, "could not locate muzaiten-runtime executable");
-            }
-            return false;
-        }
-        pid_t grand_pid = 0;
-        if (!spawn_runtime_detached(bin_path, cli, &grand_pid, err, err_cap)) {
-            return false;
-        }
-        g_spawned_runtime_pid = grand_pid;
+    c->paths = paths;
+    c->interactive_start = async;
+    atomic_init(&c->cancel_start, false);
+    atomic_init(&c->start_done, false);
+    c->st.conn = MZT_CONN_CONNECTING;
+    c->st.last_error[0] = 0;
+    if (async) {
+        c->starting = pthread_create(&c->starter, NULL, wait_for_runtime, c) == 0;
+        if (!c->starting) c->st.conn = MZT_CONN_ERROR;
+        return c->starting;
     }
-
-    double deadline = ipc_now_ms() + (double)timeout_ms;
-    while (ipc_now_ms() < deadline) {
-        sleep_ms(25);
-        st = probe_runtime_info(paths->runtime_socket, 250);
-        if (st == PROBE_READY) return true;
-    }
-
-    if (err != NULL && err_cap > 0U) {
-        snprintf(err, err_cap, "timed out waiting %d ms for muzaiten-runtime on %s",
-                 timeout_ms, paths->runtime_socket);
-    }
-    return false;
+    wait_for_runtime(c);
+    if (!c->available) fprintf(stderr, "muzaiten-umber: auto-spawn warning: runtime %s\n",
+                               c->start_failed ? "exited before startup" : "timed out");
+    return c->available;
 }
 
 static bool send_json_line(mzt_ipc *c, const char *line, req_kind kind, int req_offset, int req_limit);
 
 bool mzt_ipc_owns_runtime(const mzt_ipc *c) {
     if (c == NULL || c->st.conn == MZT_CONN_DEMO) return false;
-    return (c->spawned_runtime_pid > 0) || (g_spawned_runtime_pid > 0);
+    return !c->starting && c->spawned_runtime_pid > 0;
 }
 
 int mzt_ipc_fd(const mzt_ipc *c) {
@@ -667,7 +670,7 @@ int mzt_ipc_fd(const mzt_ipc *c) {
 bool mzt_ipc_shutdown_runtime(mzt_ipc *c, int timeout_ms) {
     if (c == NULL || c->st.conn == MZT_CONN_DEMO) return false;
     if (timeout_ms <= 0) timeout_ms = 3000;
-    pid_t rpid = c->spawned_runtime_pid > 0 ? c->spawned_runtime_pid : g_spawned_runtime_pid;
+    if (c->starting) return false;
 
     c->shutdown_reply_done = false;
     bool sent = false;
@@ -684,11 +687,7 @@ bool mzt_ipc_shutdown_runtime(mzt_ipc *c, int timeout_ms) {
         mzt_ipc_poll(c, step);
     }
     bool clean_ok = c->shutdown_reply_done || (sent && c->fd < 0);
-    if (!clean_ok && rpid > 0 && kill(rpid, 0) == 0) {
-        (void)kill(rpid, SIGTERM);
-    }
-    c->spawned_runtime_pid = 0;
-    g_spawned_runtime_pid = 0;
+    reap_runtime(c, !clean_ok);
     return clean_ok;
 }
 
@@ -7188,6 +7187,11 @@ mzt_ipc *mzt_ipc_create(void) {
 
 void mzt_ipc_destroy(mzt_ipc *c) {
     if (c == NULL) return;
+    if (c->starting) {
+        atomic_store(&c->cancel_start, true);
+        pthread_join(c->starter, NULL);
+    }
+    reap_runtime(c, true);
     portable_transfer_free(c->portable);
     clear_reader_queue(c);
     free(c->reader_q);
@@ -7267,7 +7271,7 @@ bool mzt_ipc_connect(mzt_ipc *c, const char *socket_path) {
     c->st.current_path[0] = '\0';
     copy_str(c->st.socket_path, sizeof(c->st.socket_path), socket_path);
 
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) {
         snprintf(c->st.last_error, sizeof(c->st.last_error), "socket(): %s", strerror(errno));
         c->st.conn = MZT_CONN_ERROR;
@@ -7364,7 +7368,15 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.scrobbler_backfill = (mzt_scrobbler_backfill){0};
     c->st.conn = MZT_CONN_CONNECTED;
     c->st.last_error[0] = '\0';
-    if (g_spawned_runtime_pid > 0) c->spawned_runtime_pid = g_spawned_runtime_pid;
+    c->st.subscribed = false;
+    c->st.initial_status_done = false;
+    if (c->spawned_runtime_pid > 0) {
+        /* A concurrent profile owner may have won the socket. */
+        struct ucred peer;
+        socklen_t size = sizeof(peer);
+        if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) != 0 ||
+            peer.pid != c->spawned_runtime_pid) reap_runtime(c, true);
+    }
     clear_reader_queue(c);
     c->pending_count = 0U;
     c->st.play_next_boundary_known = false;
@@ -7948,6 +7960,18 @@ void mzt_ipc_load_bench_fixture(mzt_ipc *c) {
 
 bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
     if (c == NULL) return false;
+    if (c->starting) {
+        if (!atomic_load(&c->start_done)) return false;
+        pthread_join(c->starter, NULL);
+        c->starting = false;
+        if (!c->available || !mzt_ipc_connect(c, c->paths->runtime_socket)) {
+            if (!c->available) copy_str(c->st.last_error, sizeof(c->st.last_error),
+                                         c->start_failed ? "runtime exited before startup" : "runtime timed out");
+            fprintf(stderr, "muzaiten-umber: auto-spawn warning: %s\n", c->st.last_error);
+            c->st.conn = MZT_CONN_ERROR;
+        }
+        return true;
+    }
     bool changed = finish_portable_stage(c);
     if (c->fd < 0) return changed;
 

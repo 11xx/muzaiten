@@ -6,6 +6,7 @@ Requires python-xlib, dbus-python, PyGObject and an sd-bus-enabled Umber.
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 import socket
 import subprocess as sp
@@ -250,9 +251,56 @@ def exercise(umber, runtime, qt=None):
             assert control.stat().st_ino == original and not lock.exists()
         print("PASS unrelated file and live socket preserved", flush=True)
 
+        control.unlink()
+        stop(daemon)
+        wait(lambda: not sock.exists(), "headless runtime stopped")
+        # Hold the actual runtime before exec. A visible desktop must answer
+        # inspection while the Library and the tray are still pending.
+        with tempfile.TemporaryDirectory(dir=run) as temp:
+            stage = Path(temp)
+            client = stage / "muzaiten-umber"
+            shutil.copy(umber, client)
+            wrapper = stage / "muzaiten-runtime"
+            wrapper.write_text(
+                "#!/usr/bin/python3\n"
+                "import os, pathlib, sys, time\n"
+                "base = pathlib.Path(__file__).parent\n"
+                "(base / 'child').write_text(str(os.getpid()))\n"
+                "deadline = time.monotonic() + 15\n"
+                "while not (base / 'release').exists():\n"
+                "    if time.monotonic() >= deadline or not base.exists(): sys.exit(2)\n"
+                "    time.sleep(.01)\n"
+                f"os.execv({runtime!r}, [{runtime!r}, *sys.argv[1:]])\n")
+            wrapper.chmod(0o700)
+            agent = run / "inspect.sock"
+            stalled = [str(client), "--backend", "cpu", "--no-tray", "--protocol", str(agent)]
+
+            def inspect():
+                with socket.socket(socket.AF_UNIX) as peer:
+                    peer.settimeout(3)
+                    peer.connect(str(agent))
+                    peer.sendall(b'{"id":1,"op":"inspect.tree"}\n')
+                    return json.loads(peer.makefile("rb").readline())["result"]["nodes"]
+
+            for cancel in (True, False):
+                child = stage / "child"
+                window = launch(stalled)
+                wait(lambda: child.exists() and visible(window) and agent.is_socket(), "desktop before runtime")
+                assert inspect() and not sock.exists()
+                pid = int(child.read_text())
+                if not cancel:
+                    (stage / "release").touch()
+                    wait(sock.is_socket, "owned runtime")
+                    wait(lambda: request(sock, "runtime-info").get("startup_complete"), "owned readiness")
+                    assert request(sock, "runtime-info")["pid"] == pid
+                    assert inspect()
+                stop(window)
+                assert window.returncode == 0 and not Path(f"/proc/{pid}").exists()
+                assert not control.exists() and not lock.exists() and not sock.exists()
+                child.unlink()
+            print("PASS inspection during startup, early close and owned restart", flush=True)
+
         if qt:
-            control.unlink()
-            stop(daemon)
             desktop = launch([qt, "--no-tray"])
             wait(control.is_socket, "in-process Qt desktop")
             second()

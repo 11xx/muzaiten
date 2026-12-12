@@ -633,9 +633,14 @@ static bool parse_args(int argc, char **argv, cli_opts *o) {
     return true;
 }
 
+static bool handshake_ready(const mzt_ipc_state *st) {
+    return st->conn == MZT_CONN_CONNECTED && st->hello_done && st->subscribed &&
+           st->initial_status_done && st->initial_queue_done;
+}
+
 static bool meaningful_frame(const mzt_ui *ui, const mzt_ipc_state *st) {
     if (st->conn == MZT_CONN_DEMO) return true;
-    if (!st->initial_status_done || !st->initial_queue_done) return false;
+    if (!handshake_ready(st)) return false;
     /* Empty pages count. A placeholder or a failed request cannot satisfy Library readiness. */
     return mzt_ui_get_view(ui) != MZT_VIEW_LIBRARY || st->lib_tracks_received;
 }
@@ -1261,6 +1266,11 @@ int main(int argc, char **argv) {
 
     if (!offscreen_only) {
         SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
+        /* The first CPU present must not probe GPU renderers on the UI thread. */
+        if (opts.backend == MZT_BACKEND_CPU) {
+            SDL_SetHintWithPriority(SDL_HINT_RENDER_DRIVER, "software", SDL_HINT_DEFAULT);
+            SDL_SetHintWithPriority(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0", SDL_HINT_DEFAULT);
+        }
     }
 
     const char *video_hint = SDL_GetHint(SDL_HINT_VIDEO_DRIVER);
@@ -1286,11 +1296,33 @@ int main(int argc, char **argv) {
         window_state.h = session.window.h > 0 ? clamp_window_dimension(session.window.h, 480, 4320) : opts.height;
     }
 
+    mzt_ipc *ipc = mzt_ipc_create();
+    if (!ipc) return 1;
+    mzt_ipc_set_verbose(ipc, opts.verbose);
+    bool interactive = !offscreen_only && !opts.demo_fixture && opts.initial_sheet == MZT_SHEET_NONE &&
+                       !opts.open_dialog && !opts.open_popover;
+    char resolved_socket_label[512] = "";
+    if (!offscreen_only) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = handle_term_signal;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;
+        (void)sigaction(SIGINT, &sa, NULL);
+        (void)sigaction(SIGTERM, &sa, NULL);
+    }
+    if (interactive && mzt_ipc_resolve_socket_paths(opts.socket_path, &paths, resolved_socket_label,
+                                                     sizeof(resolved_socket_label)) &&
+        !mzt_ipc_connect(ipc, resolved_socket_label) && !opts.no_start_runtime && !opts.socket_path) {
+        (void)mzt_ipc_start_runtime(ipc, &paths, &pcli, true);
+    }
+
     mzt_renderer *rnd = mzt_renderer_create(opts.backend, window_state.w, window_state.h,
                                             offscreen_only, hosted_pins_smoke, opts.font_path, &paths,
                                             exec_start_ms, why, sizeof(why));
     if (rnd == NULL) {
         fprintf(stderr, "muzaiten-umber: renderer init failed: %s\n", why);
+        mzt_ipc_destroy(ipc);
         return 1;
     }
     persist_session = persist_session && !headless_video_driver(SDL_GetCurrentVideoDriver());
@@ -1306,6 +1338,7 @@ int main(int argc, char **argv) {
     mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
     if (ui == NULL) {
         fprintf(stderr, "muzaiten-umber: gishur UI init failed\n");
+        mzt_ipc_destroy(ipc);
         mzt_renderer_destroy(rnd);
         return 1;
     }
@@ -1319,6 +1352,7 @@ int main(int argc, char **argv) {
                                                          &paths, opts.pins_path, opts.smoke_pins);
     if (studio == NULL) {
         fprintf(stderr, "muzaiten-umber: Umber Studio init failed\n");
+        mzt_ipc_destroy(ipc);
         mzt_ui_destroy(ui);
         mzt_renderer_destroy(rnd);
         return 1;
@@ -1387,17 +1421,6 @@ int main(int argc, char **argv) {
         mzt_ui_set_open_popover(ui, opts.open_popover);
     }
 
-    mzt_ipc *ipc = mzt_ipc_create();
-    if (ipc == NULL) {
-        fprintf(stderr, "muzaiten-umber: IPC client alloc failed\n");
-        if (portal != NULL) ush_portal_close(portal);
-        mzt_studio_bridge_destroy(studio);
-        mzt_ui_destroy(ui);
-        mzt_renderer_destroy(rnd);
-        return 1;
-    }
-    mzt_ipc_set_verbose(ipc, opts.verbose);
-
     bool offline_smoke_only = !opts.smoke_ipc &&
                               (opts.smoke_layout || opts.smoke_pins || opts.smoke_studio);
 
@@ -1412,8 +1435,10 @@ int main(int argc, char **argv) {
         return ok ? 0 : 1;
     }
 
-    char resolved_socket_label[512] = "";
-    if (opts.demo_fixture) {
+    const char *connecting = "Connecting to Muzaiten...";
+    if (interactive) {
+        mzt_ui_set_notice_ex(ui, connecting, false, false, 10000);
+    } else if (opts.demo_fixture) {
         mzt_ipc_load_demo_fixture(ipc);
         mzt_renderer_mark_ipc_ready(rnd);
         snprintf(resolved_socket_label, sizeof(resolved_socket_label), "demo-fixture");
@@ -1424,12 +1449,8 @@ int main(int argc, char **argv) {
             snprintf(resolved_socket_label, sizeof(resolved_socket_label), "%s", sock_path);
             if (!mzt_ipc_connect(ipc, sock_path)) {
                 if (!opts.no_start_runtime && opts.socket_path == NULL && !offline_smoke_only) {
-                    char rerr[256] = "";
-                    if (mzt_ipc_ensure_runtime(&paths, &pcli, 10000, rerr, sizeof(rerr))) {
+                    if (mzt_ipc_start_runtime(ipc, &paths, &pcli, false))
                         (void)mzt_ipc_connect(ipc, sock_path);
-                    } else if (rerr[0] != '\0') {
-                        fprintf(stderr, "muzaiten-umber: auto-spawn warning: %s\n", rerr);
-                    }
                 }
             }
             if (mzt_ipc_get_state(ipc)->conn == MZT_CONN_CONNECTED &&
@@ -1437,13 +1458,7 @@ int main(int argc, char **argv) {
                 mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
                 bool capture_library = (opts.offscreen_shot != NULL || opts.dump_umbf != NULL) &&
                                        mzt_ui_get_view(ui) == MZT_VIEW_LIBRARY;
-                /* Prefer a populated first frame on a cache hit. A rebuild must
-                 * leave the event loop available for navigation and shutdown. */
-                if (offscreen_only || opts.initial_sheet != MZT_SHEET_NONE || opts.open_dialog || opts.open_popover) {
-                    (void)mzt_ipc_drain(ipc, capture_library ? 5000 : 2000);
-                } else if (mzt_ui_get_view(ui) == MZT_VIEW_LIBRARY) {
-                    (void)mzt_ipc_drain(ipc, 96);
-                }
+                (void)mzt_ipc_drain(ipc, capture_library ? 5000 : 2000);
                 mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
                 if (capture_library && mzt_ipc_get_state(ipc)->lib_tracks_loading) {
                     /* Restored selections can resolve to catalogue keys after the first replies. */
@@ -1641,14 +1656,6 @@ int main(int argc, char **argv) {
     }
 
     /* Interactive desktop loop: present Frame 0 immediately, then kick off async Vulkan handoff. */
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = handle_term_signal;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
-    (void)sigaction(SIGINT, &sa, NULL);
-    (void)sigaction(SIGTERM, &sa, NULL);
-
     ush_geometry_snapshot cur_geom = mzt_renderer_geometry(rnd);
     int win_w = cur_geom.logical_w > 0 ? cur_geom.logical_w : opts.width;
     int win_h = cur_geom.logical_h > 0 ? cur_geom.logical_h : opts.height;
@@ -1674,7 +1681,10 @@ int main(int argc, char **argv) {
     if (persist_session && !restore_window) capture_window_state(win, &window_state);
     double refresh_hz = mzt_renderer_refresh_hz(rnd);
     umber_frame last_uf = {0};
-    mzt_tray tray = mzt_tray_create(win, !opts.no_tray, mzt_ipc_owns_runtime(ipc));
+    bool attaching = interactive;
+    double handshake_deadline = 0;
+    mzt_tray tray = {0};
+    if (!attaching) tray = mzt_tray_create(win, !opts.no_tray, mzt_ipc_owns_runtime(ipc));
     ush_event_queue ev_q;
     memset(&ev_q, 0, sizeof(ev_q));
 
@@ -1898,11 +1908,28 @@ int main(int argc, char **argv) {
         mzt_renderer_poll_stats(rnd);
 
         const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
-        if (st->initial_status_done && st->initial_queue_done) {
-            mzt_renderer_mark_ipc_ready(rnd);
+        bool ready = handshake_ready(st);
+        if (ready) mzt_renderer_mark_ipc_ready(rnd);
+        if (attaching && st->conn != MZT_CONN_CONNECTING) {
+            if (!handshake_deadline) handshake_deadline = mzt_now_ms() + 3000;
+            if (ready || st->conn != MZT_CONN_CONNECTED || mzt_now_ms() >= handshake_deadline) {
+                attaching = false;
+                dirty = true;
+                if (!ready) {
+                    mzt_ui_set_notice_ex(ui, "Could not connect to the runtime.", true, false, 7500);
+                    if (mzt_ipc_owns_runtime(ipc)) {
+                        access_ok = false;
+                        break;
+                    }
+                } else if (!strcmp(ui->status_notice, connecting)) {
+                    mzt_ui_set_notice(ui, NULL);
+                }
+                tray = mzt_tray_create(win, !opts.no_tray, mzt_ipc_owns_runtime(ipc));
+            }
         }
 
-        if (mzt_desktop_dispatch(win, st->store_generation)) {
+        /* Keep raises queued until the handshake establishes the generation. */
+        if (ready && mzt_desktop_dispatch(win, st->store_generation)) {
             window_visible = true;
             mzt_renderer_set_hidden(rnd, false);
             dirty = true;
@@ -2037,7 +2064,7 @@ int main(int argc, char **argv) {
             last_stop_seconds = stop_seconds;
             dirty = true;
         }
-        mzt_ui_sync_live_ipc(ui, ipc, now);
+        if (ready || !interactive) mzt_ui_sync_live_ipc(ui, ipc, now);
         if (mzt_ui_tick(ui, now)) {
             dirty = true;
         }
@@ -2128,7 +2155,7 @@ int main(int argc, char **argv) {
                     mzt_access_host_publish(&access_host, st, (int)lroundf(app_w), (int)lroundf(app_h),
                                             slay.is_framed ? (int)lroundf(slay.canvas_rect.x) : 0,
                                             slay.is_framed ? (int)lroundf(slay.canvas_rect.y) : 0,
-                                            !mzt_ui_needs_continuous_frames(ui) && !mzt_ui_has_pending_async_work(ui));
+                                            meaningful && !mzt_ui_needs_continuous_frames(ui) && !mzt_ui_has_pending_async_work(ui));
                 } else {
                     mzt_access_host_withdraw(&access_host);
                 }
@@ -2212,12 +2239,11 @@ int main(int argc, char **argv) {
                 int until_second = (int)fmin(250.0, fmax(1.0, ceil(next_second - now)));
                 if (until_second < idle_wait_ms) idle_wait_ms = until_second;
             }
-            /* SDL does not wake on socket input. Bound polling to the initial page burst. */
-            if ((st->lib_tracks_loading || st->lib_artists_loading || st->lib_albums_loading) &&
+            /* SDL waits do not wake for runtime socket input. */
+            if ((attaching || (now - mzt_renderer_timings(rnd)->ipc_ready_ms < 4000.0 &&
                 mzt_ui_get_view(ui) == MZT_VIEW_LIBRARY &&
-                now - mzt_renderer_timings(rnd)->ipc_ready_ms < 500.0 && idle_wait_ms > 8) {
-                idle_wait_ms = 8;
-            }
+                (st->lib_tracks_loading || st->lib_artists_loading || st->lib_albums_loading))) &&
+                idle_wait_ms > 8) idle_wait_ms = 8;
             idle_wait_ms = mzt_marquee_wait_ms(ui, idle_wait_ms);
             idle_wait_ms = mzt_access_host_wait_ms(&access_host, idle_wait_ms);
             if (idle_wait_ms > 0) have_waited_event = ush_event_wait_coalesced(&waited_event, idle_wait_ms);

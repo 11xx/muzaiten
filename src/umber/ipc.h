@@ -1355,11 +1355,9 @@ bool mzt_ipc_resolve_socket(const char *explicit_socket, const char *explicit_st
 bool mzt_ipc_resolve_socket_paths(const char *explicit_socket, const mzt_paths *paths,
                                   char *out_path, size_t out_cap);
 
-/* Probes paths->runtime_socket via `runtime-info`; if unavailable, spawns sibling
- * `muzaiten-runtime` detached (forwarding explicit CLI path overrides) and waits
- * up to timeout_ms until `ok && startup_complete`. */
-bool mzt_ipc_ensure_runtime(const mzt_paths *paths, const mzt_paths_cli *cli,
-                            int timeout_ms, char *err, size_t err_cap);
+/* Start the default runtime after a failed connection. In async mode poll
+ * completes the attach. Both path arguments must outlive the client. */
+bool mzt_ipc_start_runtime(mzt_ipc *c, const mzt_paths *paths, const mzt_paths_cli *cli, bool async);
 bool mzt_ipc_owns_runtime(const mzt_ipc *c);
 bool mzt_ipc_shutdown_runtime(mzt_ipc *c, int timeout_ms);
 int mzt_ipc_fd(const mzt_ipc *c);

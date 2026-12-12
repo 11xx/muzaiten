@@ -71,6 +71,10 @@
 
 ### Changed
 
+- Open the interactive Umber window while the runtime checks the stores.
+  Reuse verified source groups after unrelated writes. Preserve the local
+  Library index when playback updates only standalone extension evidence.
+
 - Open Umber by default for desktop launches. Explicit frontend choices in
   the command line, environment and profile take precedence.
 - Reuse the Library index across launches after browsing a default local

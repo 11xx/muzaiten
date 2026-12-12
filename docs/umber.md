@@ -38,7 +38,18 @@ Invalid frontend values exit with code `2` without falling back; `--ui` is strip
 5. `[paths]` entries in `<config>/muzaiten.conf`
 6. Standard XDG directories (`$XDG_DATA_HOME/muzaiten`, `$XDG_STATE_HOME/muzaiten`, `$XDG_CACHE_HOME/muzaiten`, `$XDG_CONFIG_HOME/muzaiten`)
 
-From the resolved state directory, `muzaiten-umber` computes the profile's `AF_UNIX` runtime socket (`$XDG_RUNTIME_DIR/muzaiten-<sha1[0..8]>.sock`). When no runtime is listening on that socket (and neither `--no-start-runtime` nor an explicit `--socket` path is set), `muzaiten-umber` automatically spawns a detached sibling `muzaiten-runtime` located next to its own executable (falling back to `PATH`), waits for readiness, and attaches.
+Umber derives the profile's runtime socket from the resolved state directory
+(`$XDG_RUNTIME_DIR/muzaiten-<sha1[0..8]>.sock`). It attaches to an existing
+runtime when available. Otherwise it starts the sibling `muzaiten-runtime`
+executable, searching `PATH` if needed. An explicit socket or
+`--no-start-runtime` disables automatic startup.
+
+The interactive window opens while the runtime checks the stores. You can
+inspect the window or close it during startup. A connecting notice indicates
+that playback controls and saved content are pending. Library readiness
+requires a successful tracks response, including a confirmed empty result.
+A matching source index can be reused after unrelated writes once the runtime
+has checked every group against the current store.
 
 ### Desktop activation
 
