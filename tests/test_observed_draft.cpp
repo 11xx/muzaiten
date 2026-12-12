@@ -36,7 +36,7 @@ Track track(const QString &key)
     Track t;
     t.path = MediaRef{"music", key}.toUri();
     t.title = key;
-    t.extensionConnectionId = "one";
+    t.extensionConnectionId = "c1";
     return t;
 }
 
@@ -88,7 +88,7 @@ int main(int argc, char **argv)
     const auto routing = [](QString connection, QString pin) {
         ExtensionRouteEntry p;
         p.id = "music";
-        p.valid = p.enabled = p.usesConnections = true;
+        p.valid = p.enabled = p.usesConnections = p.grantedMediaResolve = true;
         p.services = {"music"};
         p.activeConnectionId = connection;
         p.activeAccountId = pin;
@@ -156,6 +156,8 @@ int main(int argc, char **argv)
     const Object picks{{"hunk_ids", selected}};
     const auto preview = session.observedDiff(store, request(changes, "preview", picks));
     CHECK(preview["items"].toArray().size() == 5 && store.read(id)["title"] == "Mix");
+    const auto pick = preview["items"].toArray().last().toObject();
+    CHECK(pick["queue_source"].toBool() && pick["source_account"] == "one");
     changes = session.observedDiff(store, request(changes, "apply", picks));
     CHECK(store.read(id)["title"] == "Local" && store.read(id)["count"].toInt() == 5);
     CHECK(hunks(changes, "add", true).size() == 1 && hunks(changes, "remove").size() == 1);
