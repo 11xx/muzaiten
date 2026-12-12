@@ -1,4 +1,5 @@
 #include "ui_internal.h"
+#include "ui_access_actions.h"
 #include "p6/p6_shell.h"
 
 #include <math.h>
@@ -1710,6 +1711,40 @@ static bool play_row_in_active_view(mzt_ui *ui, mzt_ipc *ipc, int row) {
         return mzt_ipc_play_file(ipc, path);
     }
     return false;
+}
+
+void mzt_ui_activate_tab(mzt_ui *ui, const mzt_ipc_state *st, SDL_Window *win, mzt_view target) {
+    if (target == MZT_VIEW_LIBRARY && ui->view == MZT_VIEW_LIBRARY) {
+        ui->library_music_explorer = !ui->library_music_explorer;
+        mzt_ui_persist_workspace_runtime(ui);
+    } else if (target == MZT_VIEW_FILES && ui->view == MZT_VIEW_FILES) {
+        files_switch_mode(ui, st, !ui->files_freeroam);
+    } else {
+        mzt_ui_set_view(ui, target);
+    }
+    mzt_sel_clear(ui);
+    set_lib_filter_focus(ui, -1, win);
+}
+
+bool mzt_ui_target_row(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, int row, bool activate) {
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    if (mzt_has_any_overlay(ui) || row < 0 || row >= ui->last_table_total_rows) return false;
+    if (ui->view == MZT_VIEW_QUEUE && !queue_view_current(ui, st)) return false;
+    if (ui->view == MZT_VIEW_PLAYLISTS) {
+        if (!mzt_playlist_rows_current(ui, st) ||
+            (ui->playlist_frame_serial && ui->playlist_frame_serial != st->playlist_tracks_serial)) return false;
+        ui->playlist_items_focused = true;
+    }
+    if (ui->view == MZT_VIEW_LIBRARY) {
+        ui->lib_focus_panel = MZT_LP_TRACKS;
+        ui->lib_last_panel = 2;
+    }
+    ui->player_focus = 0;
+    set_lib_filter_focus(ui, -1, win);
+    mzt_sel_set_single(ui, row);
+    ush_focus_modality_on_key(&ui->marquees.focus);
+    if (activate) (void)play_row_in_active_view(ui, ipc, row);
+    return true;
 }
 
 static void toggle_tracks_art_separate(mzt_ui *ui) {
@@ -9387,18 +9422,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             if (moved) {
                 mzt_ui_persist_workspace_runtime(ui);
             } else {
-                /* Execute normal tab click when not dragged */
-                mzt_view target = (mzt_view)tv_i;
-                if (target == MZT_VIEW_LIBRARY && ui->view == MZT_VIEW_LIBRARY) {
-                    ui->library_music_explorer = !ui->library_music_explorer;
-                    mzt_ui_persist_workspace_runtime(ui);
-                } else if (target == MZT_VIEW_FILES && ui->view == MZT_VIEW_FILES) {
-                    files_switch_mode(ui, st, !ui->files_freeroam);
-                } else {
-                    mzt_ui_set_view(ui, target);
-                }
-                mzt_sel_clear(ui);
-                set_lib_filter_focus(ui, -1, win);
+                mzt_ui_activate_tab(ui, st, win, (mzt_view)tv_i);
             }
             handled = true;
         }
