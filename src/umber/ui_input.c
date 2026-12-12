@@ -2361,6 +2361,7 @@ static void submit_ext_installer(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *
 
 static void request_extension_toggle(mzt_ui *ui, mzt_ipc *ipc, const mzt_ext_info *ext) {
     if (ipc == NULL || ext == NULL) return;
+    if (mzt_ext_storage_waiting(mzt_ipc_get_state(ipc))) return;
     bool has_pending = ext->outbox_backlog > 0;
     for (int i = 0; i < ext->connection_count && !has_pending; ++i) {
         has_pending = ext->connections[i].work_pending > 0;
@@ -6632,6 +6633,7 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
         if (ui->ext_disable_target[0] != '\0') {
             bool confirm = mzt_point_in_box(mx, my, &ui->ext_disable_confirm_box);
             if (confirm || mzt_point_in_box(mx, my, &ui->ext_disable_cancel_box)) {
+                if (confirm && mzt_ext_storage_waiting(st)) return true;
                 if (confirm) (void)mzt_ipc_ext_set_enabled(ipc, ui->ext_disable_target, false, true);
                 ui->ext_disable_target[0] = '\0';
                 ui->auth_notice[0] = '\0';

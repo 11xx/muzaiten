@@ -4991,8 +4991,10 @@ static void apply_extensions_list_reply(mzt_ipc *c, const mzt_json *msg) {
     if (mzt_json_get(msg, "online_checks") != NULL) {
         s->ext_online_checks = mzt_json_bool(mzt_json_get(msg, "online_checks"), s->ext_online_checks);
     }
-    if (mzt_json_get(msg, "storage_ready") != NULL) {
-        s->ext_storage_ready = mzt_json_bool(mzt_json_get(msg, "storage_ready"), s->ext_storage_ready);
+    const mzt_json *storage = mzt_json_get(msg, "storage_ready");
+    if (storage && storage->type == MZT_JSON_BOOL) {
+        s->ext_storage_reported = true;
+        s->ext_storage_ready = storage->u.b;
     }
     if (mzt_json_get(msg, "storage_error") != NULL) {
         copy_str(s->ext_storage_error, sizeof(s->ext_storage_error),
@@ -7322,6 +7324,9 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.scan_power[0] = 0;
     c->st.scan_show_placeholders = false;
     c->st.connection_generation++;
+    c->st.ext_storage_reported = false;
+    c->st.ext_storage_ready = false;
+    c->st.ext_storage_error[0] = 0;
     c->st.files_read = MZT_READ_IDLE;
     c->st.files_loaded = c->st.files_roots_loaded = false;
     c->st.files_entry_count = c->st.files_root_count = 0U;
@@ -11110,6 +11115,7 @@ bool mzt_ipc_ext_account_switch(mzt_ipc *c, const char *extension_id, const char
 }
 
 bool mzt_ipc_ext_set_enabled(mzt_ipc *c, const char *extension_id, bool enabled, bool ack_backlog) {
+    if (c && mzt_ext_storage_waiting(&c->st)) return false;
     if (c == NULL || extension_id == NULL || extension_id[0] == '\0') return false;
     if (c->st.conn == MZT_CONN_DEMO) {
         for (size_t i = 0U; i < c->st.extension_count; ++i) {

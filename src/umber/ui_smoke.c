@@ -3802,16 +3802,28 @@ static bool smoke_s3d_indicators_pickers_tooltips(mzt_renderer *rnd) {
                      "\"ok\":true,\"started\":false,\"message\":\"Scan unavailable\"") ||
         !st->notice_is_error || strstr(st->notice_text, "Scan unavailable") == NULL) goto done;
 
+    step = "extension storage readiness";
+    if (!mzt_ipc_fetch_extensions_list(ipc)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "extensions-status"),
+        "\"ok\":true,\"storage_ready\":false,\"extensions\":[{\"id\":\"fixture\",\"name\":\"Fixture\",\"enabled\":false}]") ||
+        !mzt_ext_storage_waiting(st) || mzt_ipc_ext_set_enabled(ipc, "fixture", true, false)) goto done;
+    mzt_ui_set_sheet(ui, MZT_SHEET_AUTH, NULL);
+    ui->ext_mgr_manage_open = true;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, ID_SH_EXT_POPUP, "Waiting for storage...")) goto done;
+    ui->ext_mgr_manage_open = false;
+
     step = "extension activity and delivery backlog";
     if (!mzt_ipc_fetch_extensions_list(ipc)) goto done;
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     if (!smoke_reply(peer, ipc, smoke_command_id(wire, "extensions-status"),
-        "\"ok\":true,\"extensions\":[{\"id\":\"fixture\",\"name\":\"Fixture\",\"enabled\":true,\"outbox_backlog\":4,"
+        "\"ok\":true,\"storage_ready\":true,\"extensions\":[{\"id\":\"fixture\",\"name\":\"Fixture\",\"enabled\":true,\"outbox_backlog\":4,"
         "\"connections\":[{\"connection\":\"test\",\"connected\":true,\"account_label\":\"Account\","
         "\"work\":{\"active\":1,\"pending\":2,\"unknown\":3}}],"
         "\"readiness\":[{\"capability\":\"catalogue\",\"state\":\"blocked\",\"reason\":\"Reconnect the account\"}]}]")) goto done;
     mzt_ui_set_sheet(ui, MZT_SHEET_AUTH, NULL);
-    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+    if (mzt_ext_storage_waiting(st) || !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
         !smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, "1 active · 2 pending · 3 unknown") ||
         !smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, "4 undelivered reports") ||
         !smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, "Reconnect the account")) goto done;

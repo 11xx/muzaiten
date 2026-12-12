@@ -1265,6 +1265,7 @@ typedef struct mzt_ipc_state {
     size_t extension_cap;
     bool extensions_loaded;
     bool ext_online_checks;
+    bool ext_storage_reported;
     bool ext_storage_ready;
     char ext_storage_error[192];
     bool ext_release_busy;
@@ -1332,6 +1333,11 @@ typedef struct mzt_ipc_state {
     uint64_t state_version; /* incremented on every UI-visible mutation */
     double stop_after_deadline_ms; /* Local monotonic estimate for display only. */
 } mzt_ipc_state;
+
+/* Runtimes without storage readiness keep their command-time validation. */
+static inline bool mzt_ext_storage_waiting(const mzt_ipc_state *s) {
+    return s && s->ext_storage_reported && !s->ext_storage_ready;
+}
 
 typedef struct mzt_ipc mzt_ipc;
 

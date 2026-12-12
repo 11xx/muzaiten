@@ -650,9 +650,7 @@ static void manager(mzt_access *a, const char *root, bool menu) {
         editor(a, p, box(a, ID_SH_EXT_INSTALL_BOX), "extensions-manager/source", "Installation source", &u->ext_install_input, true);
         node(a, p, box(a, ID_SH_EXT_ONLINE_CHK), "extensions-manager/online", "checkbox", "Check GitHub Releases for extension updates",
              "", ENABLED | CHECKED(s->ext_online_checks), ACT);
-        const char *backend = s->ext_vault.backend;
-        const char *storage_label = !strcasecmp(backend, "passphrase") ? "Passphrase vault" :
-            !strcasecmp(backend, "memory") || !strcasecmp(backend, "session-memory") ? "Memory for this session" : "OS keyring";
+        const char *storage_label = mzt_vault_labels[mzt_vault_choice(s->ext_vault.backend)];
         node(a, p, box(a, ID_SH_VAULT_COMBO), "extensions-manager/storage", "combobox", "Credential storage",
              storage_label, ENABLED, ACT);
         node(a, p, box(a, ID_SH_VAULT_TOGGLE), "extensions-manager/vault-toggle", "button", "Vault", "",
@@ -665,7 +663,8 @@ static void manager(mzt_access *a, const char *root, bool menu) {
              PRIVATE | ENABLED | CHECKED(u->auth_reveal_toggle.checked) | (u->auth_reveal_toggle.focused ? FOCUSED : 0), 0);
         node(a, p, box(a, ID_SH_BTN_SUBMIT), "extensions-manager/submit", "button", "Submit", "", ENABLED | PRIVATE, 0);
         if (*u->ext_disable_target) {
-            button(a, p, u->ext_disable_confirm_box, "extensions-manager/disable", "Disable");
+            node(a, p, u->ext_disable_confirm_box, "extensions-manager/disable", "button", "Disable", "",
+                 mzt_ext_storage_waiting(s) ? 0 : ENABLED, ACT);
             button(a, p, u->ext_disable_cancel_box, "extensions-manager/keep", "Cancel");
         }
         list = node(a, p, box(a, ID_SH_EXT_LIST_VP), "extensions-manager/list", "list", "Installed extensions", "", ENABLED, SCROLL);
@@ -680,7 +679,6 @@ static void manager(mzt_access *a, const char *root, bool menu) {
         "Sign in", "Accounts and retired", "Enable", "Check for updates", "Install from path or URL",
         "Grant capabilities", "Run action", "Copy credentials"
     };
-    static const char *const storage[] = {"OS keyring", "Passphrase vault", "Memory for this session"};
     for (int i = 0; i < u->ext_mgr_hit_count; ++i) {
         const mzt_ext_mgr_hit *h = &u->ext_mgr_hits[i];
         if (menu != (h->kind == MZT_MGR_HIT_MANAGE_ITEM || h->kind == MZT_MGR_HIT_STORAGE_ITEM)) continue;
@@ -705,10 +703,15 @@ static void manager(mzt_access *a, const char *root, bool menu) {
         }
         if (h->kind == MZT_MGR_HIT_MANAGE_ITEM) {
             name = (size_t)k < COUNT(manage) ? manage[k] : "Remove account";
-            if (k == 2 && e && e->enabled) name = "Disable";
+            if (k == 2 && e) name = mzt_ext_toggle_label(s, e->enabled);
             if (k >= 7) flags |= PRIVATE;
         }
-        if (h->kind == MZT_MGR_HIT_STORAGE_ITEM && (size_t)k < COUNT(storage)) name = storage[k];
+        if ((h->kind == MZT_MGR_HIT_EXT_TOGGLE || (h->kind == MZT_MGR_HIT_MANAGE_ITEM && k == 2)) &&
+            mzt_ext_storage_waiting(s)) flags &= ~ENABLED;
+        if (h->kind == MZT_MGR_HIT_STORAGE_ITEM && (size_t)k < COUNT(mzt_vault_labels)) {
+            name = mzt_vault_labels[k];
+            flags |= SELECTED(k == mzt_vault_choice(s->ext_vault.backend));
+        }
         if (h->kind == MZT_MGR_HIT_SIGNIN_COPY || h->kind == MZT_MGR_HIT_SIGNIN_SUBMIT ||
             h->kind == MZT_MGR_HIT_CONN_REMOVE || h->kind == MZT_MGR_HIT_SIGNIN_CHOICE) flags |= PRIVATE;
         const char *parent = h->kind == MZT_MGR_HIT_EXT_ROW ? list :

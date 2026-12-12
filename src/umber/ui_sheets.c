@@ -6,6 +6,19 @@
 #include <string.h>
 #include <strings.h>
 
+const char *const mzt_vault_labels[3] = {"OS keyring", "Memory for this session", "Passphrase vault"};
+
+int mzt_vault_choice(const char *backend) {
+    if (!strcasecmp(backend, "memory") || !strcasecmp(backend, "session-memory")) return 1;
+    return !strcasecmp(backend, "passphrase") ? 2 : 0;
+}
+
+const char *mzt_ext_toggle_label(const mzt_ipc_state *state, bool enabled) {
+    if (mzt_ext_storage_waiting(state))
+        return state->ext_storage_error[0] ? "Storage unavailable" : "Waiting for storage...";
+    return enabled ? "Disable" : "Enable";
+}
+
 static const char *ext_friendly_status_label(const mzt_ext_info *ex) {
     if (ex == NULL) return "Unavailable";
     if (ex->update_available) return "Update ready";
@@ -1540,9 +1553,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
         }
         const char *cur_bk = (ipc != NULL && ipc->ext_vault.backend[0] != '\0')
             ? ipc->ext_vault.backend : "keyring";
-        const char *bk_lbl = (strcasecmp(cur_bk, "session-memory") == 0 || strcasecmp(cur_bk, "memory") == 0)
-            ? "Memory for this session"
-            : (strcasecmp(cur_bk, "passphrase") == 0 ? "Passphrase vault" : "OS keyring");
+        const char *bk_lbl = mzt_vault_labels[mzt_vault_choice(cur_bk)];
         if (mzt_find_box(&sgf, ID_SH_VAULT_COMBO, &b)) {
             ui->ext_mgr_storage_anchor = b;
             mzt_emit_combo_box(ui, ID_SH_VAULT_COMBO, &b, bk_lbl, ui->ext_mgr_storage_open, true,
@@ -1706,7 +1717,8 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                                                            gishur_attach_idx_invalid(), 0U};
                 ui->ext_disable_cancel_box = (gishur_box){b.x + b.width - 64.0f, b.y, 64.0f, b.height,
                                                           gishur_attach_idx_invalid(), 0U};
-                mzt_emit_kv_button(ui, ID_SH_AUTH_NOTICE, &ui->ext_disable_confirm_box, "Disable", true, false,
+                mzt_emit_kv_button_ex(ui, ID_SH_AUTH_NOTICE, &ui->ext_disable_confirm_box, "Disable", true, false,
+                    !mzt_ext_storage_waiting(ipc),
                     mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ui->ext_disable_confirm_box), 0U);
                 mzt_emit_kv_button(ui, ID_SH_AUTH_NOTICE, &ui->ext_disable_cancel_box, "Cancel", false, false,
                     mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ui->ext_disable_cancel_box), 0U);
@@ -1749,7 +1761,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                 : mzt_arena_printf(ui, "Accounts & retired (%d)", sel->connection_count);
             item_codes[n_items] = 1; item_danger[n_items] = false; n_items++;
 
-            items[n_items] = sel->enabled ? "Disable" : "Enable";
+            items[n_items] = mzt_ext_toggle_label(ipc, sel->enabled);
             item_codes[n_items] = 2; item_danger[n_items] = false; n_items++;
 
             items[n_items] = "Check for updates";
@@ -1838,10 +1850,11 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             for (int mi = 0; mi < n_items; ++mi) {
                 gishur_box rb = {px + 5.0f, py + 5.0f + (float)mi * row_h, pw_pop - 10.0f, row_h,
                                  gishur_attach_idx_invalid(), 0U};
-                bool hov = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &rb);
+                bool waiting = item_codes[mi] == 2 && mzt_ext_storage_waiting(ipc);
+                bool hov = !waiting && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &rb);
                 if (hov) mzt_emit_fill(ui, ID_SH_EXT_POPUP, &rb, 4.0f, th->accent, 0U);
                 gishur_box rtb = {rb.x + 8.0f, rb.y, rb.width - 16.0f, rb.height, gishur_attach_idx_invalid(), 0U};
-                uint32_t fg = hov ? th->text_on_accent : (item_danger[mi] ? th->err_text : th->text_primary);
+                uint32_t fg = waiting ? th->text_muted : hov ? th->text_on_accent : (item_danger[mi] ? th->err_text : th->text_primary);
                 mzt_emit_text(ui, ID_SH_EXT_POPUP, &rtb, mzt_arena_ellipsize(ui, items[mi], rtb.width, STYLE_SMALL),
                               STYLE_SMALL, fg, false, false, 0U);
                 (void)mzt_ext_mgr_hits_push(ui, MZT_MGR_HIT_MANAGE_ITEM, &rb, ui->ext_mgr_selected, item_codes[mi]);
@@ -1850,11 +1863,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
 
         /* Top-most floating popover: Credential storage combo menu */
         if (ui->ext_mgr_storage_open) {
-            static const char *const STORAGE_OPTS[3] = {
-                "OS keyring", "Memory for this session", "Passphrase vault"
-            };
-            int cur_idx = (strcasecmp(cur_bk, "session-memory") == 0 || strcasecmp(cur_bk, "memory") == 0) ? 1
-                        : (strcasecmp(cur_bk, "passphrase") == 0 ? 2 : 0);
+            int cur_idx = mzt_vault_choice(cur_bk);
             float pw_pop = ui->ext_mgr_storage_anchor.width > 170.0f ? ui->ext_mgr_storage_anchor.width : 190.0f;
             float row_h = 26.0f;
             float ph_pop = 3.0f * row_h + 10.0f;
@@ -1877,7 +1886,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                 if (hov) mzt_emit_fill(ui, ID_SH_EXT_POPUP, &rb, 4.0f, th->accent, 0U);
                 else if (sel_opt) mzt_emit_fill(ui, ID_SH_EXT_POPUP, &rb, 4.0f, th->row_selected, 0U);
                 gishur_box rtb = {rb.x + 8.0f, rb.y, rb.width - 16.0f, rb.height, gishur_attach_idx_invalid(), 0U};
-                mzt_emit_text(ui, ID_SH_EXT_POPUP, &rtb, STORAGE_OPTS[si],
+                mzt_emit_text(ui, ID_SH_EXT_POPUP, &rtb, mzt_vault_labels[si],
                               sel_opt ? STYLE_SMALL_BOLD : STYLE_SMALL,
                               hov ? th->text_on_accent : th->text_primary, false, false, 0U);
                 (void)mzt_ext_mgr_hits_push(ui, MZT_MGR_HIT_STORAGE_ITEM, &rb, 0, si);

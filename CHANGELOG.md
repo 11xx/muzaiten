@@ -6,7 +6,8 @@
 
 - Expose Umber desktop navigation, focus, selection and actions through Linux
   accessibility services. An optional private socket lets local agents inspect
-  and operate the same visible controls.
+  and operate the same visible controls. Credential storage options expose
+  the selected backend. Extension toggles show when storage is starting.
 
 - Navigate the menu bar with F10 and open the focused item's context menu
   with Shift+F10. Use Tab and Shift+Tab to reach transport and seek controls.
