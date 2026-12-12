@@ -18,6 +18,19 @@ typedef enum mzt_theme_id {
     MZT_THEME_SYSTEM,
 } mzt_theme_id;
 
+typedef enum mzt_playlist_subtitle {
+    MZT_PL_CLASSIC = 0,
+    MZT_PL_MODIFIED,
+    MZT_PL_CREATED,
+    MZT_PL_COMMENT,
+    MZT_PL_NONE,
+    MZT_PL_SUBTITLE_COUNT,
+} mzt_playlist_subtitle;
+
+#define MZT_PL_DATE_DEFAULT "yyyy-MM-dd HH:mm"
+enum { MZT_PL_DATE_CAP = 64, MZT_PL_PATTERN_CAP = 3 * MZT_PL_DATE_CAP };
+bool mzt_playlist_date_pattern(const char *format, char pattern[MZT_PL_PATTERN_CAP]);
+
 typedef enum mzt_view {
     MZT_VIEW_QUEUE = 0,
     MZT_VIEW_LIBRARY,
@@ -123,6 +136,8 @@ typedef struct mzt_layout_config {
     mzt_art_fit tracks_art_fit;     /* fit|fill-cell|fill-width|fill-height */
     int queue_row_height;           /* 18..48, default 20 */
     int rs_queue_row_height;        /* 18..48, default 18 */
+    mzt_playlist_subtitle playlist_subtitle;
+    char playlist_date_format[MZT_PL_DATE_CAP];
     int playlists_list_row_height;  /* 18..48, default 18 */
     int playlists_row_height;       /* 18..48, default 20 */
     int search_row_pad;             /* 6..40, default 16 */

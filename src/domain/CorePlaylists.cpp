@@ -4152,9 +4152,19 @@ CoreCommandOutcome writePlaylist(const Database &db, const PlaylistCommand &comm
             },
             [&](const AppendPlaylistOccurrences &edit) {
                 if (edit.occurrences.empty()) fail(CoreErrorCode::Rejected, "No playlist occurrences supplied");
+                auto insertion = order.end();
+                if (edit.afterOccurrence) {
+                    if (fullHistory)
+                        fail(CoreErrorCode::Rejected, "Cannot insert tracks into a playlist with full imported history");
+                    if (!edit.afterOccurrence->empty() || !order.empty()) {
+                        insertion = std::ranges::find(order, *edit.afterOccurrence);
+                        if (insertion == order.end()) fail(CoreErrorCode::Rejected, "Playlist anchor is unavailable");
+                        ++insertion;
+                    }
+                }
                 append(row, edit.occurrences);
                 all.insert(outcome.occurrenceIds.begin(), outcome.occurrenceIds.end());
-                order.insert(order.end(), outcome.occurrenceIds.begin(), outcome.occurrenceIds.end());
+                order.insert(insertion, outcome.occurrenceIds.begin(), outcome.occurrenceIds.end());
             },
             updateOccurrence,
             [&](const UpdatePlaylistOccurrences &edit) {

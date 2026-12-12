@@ -171,7 +171,7 @@ typedef struct mzt_pl_sb_entry {
     int index;       /* playlist index, snapshot index, or group index (0..2) */
     int count;       /* track count or group member count */
     char label[192];
-    char subtitle[64];
+    char subtitle[256];
     char key[128];
 } mzt_pl_sb_entry;
 
@@ -395,6 +395,7 @@ typedef struct mzt_ctx_menu {
     int target_row;
     int target_playlist_idx;
     int64_t target_playlist_item_id;
+    uint64_t target_playlist_serial;
     mzt_popup_rect rect;
 } mzt_ctx_menu;
 
@@ -779,6 +780,7 @@ typedef enum mzt_menu_action {
     MZT_ACT_VIEW_CUSTOMIZE_TABS,
     MZT_ACT_VIEW_PANEL_ORDER,
     MZT_ACT_VIEW_COLUMN_OPTIONS,
+    MZT_ACT_VIEW_PLAYLIST_METADATA,
     MZT_ACT_VIEW_TRACK_INFO,
     MZT_ACT_VIEW_TRACK_INFO_PANEL,
     MZT_ACT_VIEW_ART_RES,
@@ -1256,6 +1258,14 @@ struct mzt_ui {
     float row_drag_start_x;
     float row_drag_start_y;
     int row_drag_drop_row;
+    uint64_t playlist_drag_serial, playlist_frame_serial;
+    struct playlist_row_key *playlist_keys;
+    size_t playlist_key_count;
+    uint64_t playlist_key_serial;
+    int playlist_key_sort;
+    int64_t playlist_key_id;
+    char playlist_key_core[128];
+    bool playlist_anchor_lost;
 
     /* Library inline panel filter state (driven by bottom PanelSearchBar) */
     p6_text_input filter_artists_input;
@@ -1344,6 +1354,7 @@ struct mzt_ui {
     int pl_sb_sel_anchor;
     int pl_sb_focus_row;
     bool playlist_items_focused;
+    enum { MZT_PL_SAVED, MZT_PL_NEWEST, MZT_PL_OLDEST } playlist_sort;
 
     /* Files per-directory selection memory & hint bar close hit box */
     mzt_dir_mem_entry *files_dir_mem;
@@ -1981,8 +1992,11 @@ void mzt_refresh_active_theme(mzt_ui *ui);
 void mzt_close_all_popups(mzt_ui *ui);
 void mzt_ui_set_notice(mzt_ui *ui, const char *msg);
 void mzt_ui_set_notice_ex(mzt_ui *ui, const char *msg, bool is_error, bool is_warning, int timeout_ms);
-void mzt_ui_persist_workspace_runtime(mzt_ui *ui);
+bool mzt_ui_persist_workspace_runtime(mzt_ui *ui);
+void mzt_playlist_sync_marks(mzt_ui *ui, const mzt_ipc_state *st);
 bool mzt_playlist_rows_current(const mzt_ui *ui, const mzt_ipc_state *st);
+int mzt_playlist_source_row(const mzt_ui *ui, const mzt_ipc_state *st, int row);
+int mzt_playlist_display_row(const mzt_ui *ui, const mzt_ipc_state *st, int source);
 bool mzt_pl_sb_selectable(const mzt_pl_sb_entry *entry);
 void mzt_ui_select_playlist(mzt_ui *ui, const mzt_ipc_state *st, int index,
                             const char *snapshot_key);

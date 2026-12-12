@@ -4,6 +4,11 @@
 
 ### Added
 
+- In Umber, move selected Queue or playlist tracks together with the keyboard
+  or by dragging. Paste after the focused occurrence and undo each edit in one step.
+- Choose a playlist comment, timestamp or hidden second line in the View menu.
+  Saved queues support the same date formats. Classic captions remain the default.
+
 - Umber adds rating-tag review, personal annotation conflict resolution,
   duplicate-copy pinning, and radio profile editing and JSON exchange.
 - Queue owners can choose or merge a saved queue, set backlog limits, enqueue
@@ -956,6 +961,10 @@
   paths, clearing a match and leaving it as-is retain their import semantics.
 
 ### Fixed
+
+- Refuse stale moves, incomplete Queue and playlist pastes, partial Search
+  batches and attempts to replace the Queue with an unavailable playlist.
+- Preserve the selected skin when reopening and saving a workspace.
 
 - Quitting during startup preserves saved playback, queue and pending
   extension reports. Source index reuse checks the committed catalogue

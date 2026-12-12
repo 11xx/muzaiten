@@ -1296,6 +1296,7 @@ QJsonObject playlistTrackJson(const PlaylistItem &item, const QJsonObject &track
         {QStringLiteral("item_id"), item.id},
         {QStringLiteral("occurrence_id"), item.occurrenceId},
         {QStringLiteral("ordinal"), item.ordinal},
+        {QStringLiteral("added_at"), item.addedAt},
         {QStringLiteral("status"), playlistItemStatusName(item.status)},
         {QStringLiteral("source_text"), item.sourceText},
         {QStringLiteral("comment"), item.comment},
@@ -2863,6 +2864,8 @@ std::optional<QJsonObject> RuntimeIpcV2::dispatch(const QString &command, const 
     if (command == QLatin1String("playlist-add-items")
         || command == QLatin1String("playlist-remove-items")
         || command == QLatin1String("playlist-reorder-items")
+        || command == QLatin1String("playlist-move-items")
+        || command == QLatin1String("playlist-insert-items")
         || command == QLatin1String("playlist-edit-match")
         || command == QLatin1String("playlist-edit-comment")
         || command == QLatin1String("playlist-resolve-multi-matches")
@@ -7325,6 +7328,17 @@ QJsonObject RuntimeIpcV2::handlePlaylistsList()
     };
 }
 
+// A collection revision alone cannot distinguish two orders returned across an
+// asynchronous read. Bind the displayed playlist and its complete ordered IDs.
+static QString playlistBasis(const Playlist &playlist, const QVector<PlaylistItem> &items)
+{
+    QJsonArray order{playlist.id, playlist.coreId};
+    for (const auto &item : items)
+        order.append(playlist.coreId.isEmpty() ? QJsonValue(item.id) : QJsonValue(item.occurrenceId));
+    return QString::fromLatin1(QCryptographicHash::hash(
+        QJsonDocument(order).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex());
+}
+
 QJsonObject RuntimeIpcV2::handlePlaylistTracks(const QJsonObject &args)
 {
     const qint64 id = args.value(QStringLiteral("id")).toInteger(0);
@@ -7345,7 +7359,8 @@ QJsonObject RuntimeIpcV2::handlePlaylistTracks(const QJsonObject &args)
         auto *ctx = new QObject(this);
         ensureLibraryReader()->corePlaylists(
             ctx, 1, targetCore, /*includeItems=*/true,
-            [this, ctx, id, coreId, offset, limit, reply = std::move(reply)](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
+            [this, ctx, id, coreId, offset, limit, revision = m_playlistsRevision,
+             reply = std::move(reply)](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
                 ctx->deleteLater();
                 if (!res.ok() || !res.value) {
                     reply(makeError(res.error.message.isEmpty() ? QStringLiteral("Playlist read failed") : res.error.message));
@@ -7383,7 +7398,8 @@ QJsonObject RuntimeIpcV2::handlePlaylistTracks(const QJsonObject &args)
                     arr.append(playlistTrackJson(it, serializeTrack(track)));
                 }
                 reply({
-                    {QStringLiteral("revision"), static_cast<qint64>(m_playlistsRevision)},
+                    {QStringLiteral("revision"), static_cast<qint64>(revision)},
+                    {QStringLiteral("playlist_basis"), playlistBasis(*found, items)},
                     {QStringLiteral("playlist"), playlistSummaryToJson(*found, totalMs, /*isCore=*/true)},
                     {QStringLiteral("total_count"), total},
                     {QStringLiteral("offset"), start},
@@ -7432,6 +7448,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistTracks(const QJsonObject &args)
     summary.itemCount = total;
     return {
         {QStringLiteral("revision"), static_cast<qint64>(m_playlistsRevision)},
+        {QStringLiteral("playlist_basis"), playlistBasis(pl, items)},
         {QStringLiteral("playlist"), playlistSummaryToJson(summary, totalMs, /*isCore=*/false)},
         {QStringLiteral("total_count"), total},
         {QStringLiteral("offset"), start},
@@ -7781,6 +7798,8 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
         {QStringLiteral("playlist-add-items"), Action::Add},
         {QStringLiteral("playlist-remove-items"), Action::Remove},
         {QStringLiteral("playlist-reorder-items"), Action::Reorder},
+        {QStringLiteral("playlist-move-items"), Action::Reorder},
+        {QStringLiteral("playlist-insert-items"), Action::Add},
         {QStringLiteral("playlist-edit-match"), Action::Match},
         {QStringLiteral("playlist-edit-comment"), Action::Comment},
         {QStringLiteral("playlist-resolve-multi-matches"), Action::Resolve},
@@ -7813,6 +7832,23 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
 
     const bool editions = action == Action::Add
         && (args.contains(QStringLiteral("albums")) || args.contains(QStringLiteral("album_artists")));
+    using namespace Qt::StringLiterals;
+    const bool insert = command == u"playlist-insert-items"_s;
+    const bool guarded = insert || command == u"playlist-move-items"_s;
+    const auto anchorKey = core ? u"after_occurrence_id"_s : u"after_item_id"_s;
+    const auto otherAnchor = core ? u"after_item_id"_s : u"after_occurrence_id"_s;
+    if (args.contains(otherAnchor) || args.contains(anchorKey) != insert ||
+        (guarded && (editions || hasItem || core != !coreId.isEmpty() ||
+                     args.contains(core ? u"item_ids"_s : u"occurrence_ids"_s))))
+        return makeError(u"Invalid playlist edit target"_s, u"invalid-request"_s);
+    const auto current = [this, args, guarded] {
+        const auto revision = static_cast<qint64>(m_playlistsRevision);
+        return ((!guarded && !args.contains(u"expected_playlist_revision"_s)) ||
+                args.value(u"expected_playlist_revision"_s).toInteger(-1) == revision)
+            && (!args.contains(u"revision"_s) || args.value(u"revision"_s).toInteger(-1) == revision)
+            && ((!guarded && !args.contains(u"store_generation"_s)) ||
+                args.value(u"store_generation"_s) == QJsonValue(m_core.ipcStoreGeneration()));
+    };
     if (editions && (id <= 0 || core != !coreId.isEmpty()))
         return makeError(QStringLiteral("Invalid playlist selection"), QStringLiteral("invalid-request"));
     auto permit = std::make_shared<bool>(true);
@@ -7823,7 +7859,9 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
     }
     auto edit = [=, this](PlaylistUndoState before, std::optional<std::uint64_t> frontier) mutable {
         const auto &playlist = before.playlist;
-        if (editions && playlist.id != id) {
+        if (!*permit || !current() || ((editions || (guarded && args.contains(u"id"_s))) && playlist.id != id)
+            || ((guarded || args.contains(u"playlist_basis"_s))
+                && args.value(u"playlist_basis"_s).toString() != playlistBasis(playlist, before.items))) {
             reply(makeError(QStringLiteral("Playlist changed"), QStringLiteral("stale-playlist")));
             return;
         }
@@ -7863,6 +7901,30 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
             return;
         }
         const auto targetIndex = target - before.items.begin();
+        qsizetype insertion = before.items.size();
+        if (insert) {
+            const auto anchor = args.value(anchorKey);
+            if (before.items.isEmpty()) {
+                if (!anchor.isNull()) {
+                    reply(makeError(u"Playlist anchor is unavailable"_s, u"stale-playlist"_s));
+                    return;
+                }
+            } else {
+                qsizetype matches = 0;
+                for (qsizetype i = 0; i < before.items.size(); ++i) {
+                    const auto &item = before.items.at(i);
+                    if (core ? (!item.occurrenceId.isEmpty() && anchor == QJsonValue(item.occurrenceId))
+                             : (item.id > 0 && anchor == QJsonValue(item.id))) {
+                        insertion = i + 1;
+                        ++matches;
+                    }
+                }
+                if (matches != 1) {
+                    reply(makeError(u"Playlist anchor is unavailable"_s, u"stale-playlist"_s));
+                    return;
+                }
+            }
+        }
         QStringList paths;
         QVector<Track> legacyAdd;
         if (action == Action::Add && !editions) {
@@ -7873,7 +7935,22 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
                 }
             } else {
                 QString error;
-                if (!parseTracksOrPathsArg(args, legacyAdd, error)) {
+                if (insert) {
+                    QStringList requested;
+                    if (!corePlaylistPaths(args, requested) || requested.isEmpty() ||
+                        !parseTracksOrPathsArg(args, legacyAdd, error) || legacyAdd.size() != requested.size()) {
+                        reply(makeError(u"Playlist tracks are unavailable"_s, u"not-found"_s));
+                        return;
+                    }
+                    for (qsizetype i = 0; i < requested.size(); ++i) {
+                        const QFileInfo file(requested.at(i));
+                        if (!file.isAbsolute() || !file.isFile() || !file.isReadable() ||
+                            legacyAdd.at(i).path != requested.at(i)) {
+                            reply(makeError(u"Playlist track is unavailable"_s, u"not-found"_s));
+                            return;
+                        }
+                    }
+                } else if (!parseTracksOrPathsArg(args, legacyAdd, error)) {
                     reply(makeError(error));
                     return;
                 }
@@ -7896,6 +7973,10 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
             reply(response);
         };
         auto apply = [=, this, before = std::move(before)](const QVector<Track> &tracks) mutable {
+            if (!*permit || !current()) {
+                finish(makeError(u"Playlist changed"_s, u"stale-playlist"_s));
+                return;
+            }
             const auto &pl = before.playlist;
             const auto nativeId = pl.coreId.toStdString();
             const auto legacyId = pl.id;
@@ -7954,11 +8035,15 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
                     finish(makeError(QStringLiteral("No valid library tracks found for supplied paths")));
                     return;
                 }
+                if (core && insert) append.afterOccurrence = args.value(anchorKey).toString().toStdString();
+                after.items.reserve(before.items.size() + added.size());
                 for (const auto &track : added) {
                     auto item = playlistItemFromTrack(track);
                     if (core) append.occurrences.push_back(LocalCatalogue::playlistInput(item));
                     after.items.push_back(std::move(item));
                 }
+                if (insertion < before.items.size())
+                    std::rotate(after.items.begin() + insertion, after.items.begin() + before.items.size(), after.items.end());
                 if (core) operation = PlaylistCommand{std::move(append)};
                 response.insert(QStringLiteral("added"), added.size());
             } else if (action == Action::Match) {
@@ -8083,7 +8168,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
                         }
                         if (action == Action::Add) {
                             QJsonArray ids;
-                            qsizetype row = before.items.size();
+                            qsizetype row = insertion;
                             for (const auto &value : outcome->occurrenceIds) {
                                 if (row < after.items.size()) after.items[row++].occurrenceId = QString::fromStdString(value);
                                 ids.append(QString::fromStdString(value));

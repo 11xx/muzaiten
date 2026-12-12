@@ -221,6 +221,8 @@ struct UpdatePlaylist {
 struct AppendPlaylistOccurrences {
     std::string playlist;
     std::vector<PlaylistOccurrenceInput> occurrences;
+    // Absence appends. An explicit empty anchor requires an empty playlist.
+    std::optional<std::string> afterOccurrence = {};
 };
 struct UpdatePlaylistOccurrence {
     std::string playlist, occurrence;

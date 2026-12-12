@@ -457,7 +457,7 @@ static const char *resolve_row_target(const mzt_ui *ui, const mzt_ipc_state *st,
             if ((size_t)row < st->snapshot_track_count) track = &st->snapshot_tracks[row];
         } else if (live) {
             if ((size_t)row < st->playlist_track_count) {
-                const mzt_playlist_track *item = &st->playlist_tracks[row];
+                const mzt_playlist_track *item = &st->playlist_tracks[mzt_playlist_source_row(ui, st, row)];
                 if (!playlist_item_playable(item)) return NULL;
                 track = &item->track;
             }
@@ -640,7 +640,8 @@ static const mzt_playlist_track *active_playlist_track(const mzt_ui *ui, const m
                                              : playlist->id == st->loaded_playlist_id;
         if (!same) return NULL;
     }
-    return &st->playlist_tracks[row];
+    int source = mzt_playlist_source_row(ui, st, row);
+    return source >= 0 && (size_t)source < st->playlist_track_count ? &st->playlist_tracks[source] : NULL;
 }
 
 static bool remove_selected_playlist_rows(mzt_ui *ui, mzt_ipc *ipc, int fallback_row) {
@@ -664,12 +665,13 @@ static bool remove_selected_playlist_rows(mzt_ui *ui, mzt_ipc *ipc, int fallback
     size_t n = 0U;
     for (int i = 0; i < cnt; ++i) {
         int r = (ui->selected_row_count > 0) ? ui->selected_rows[i] : fallback_row;
-        if (r < 0 || (size_t)r >= st->playlist_track_count) continue;
+        r = mzt_playlist_source_row(ui, st, r);
+        if (r < 0 || (size_t)r >= st->playlist_track_count) break;
         iids[n] = st->playlist_tracks[r].item_id;
         occs[n] = st->playlist_tracks[r].occurrence_id;
         n++;
     }
-    bool ok = (n > 0U) && mzt_ipc_playlist_remove_items(ipc, pl->id, pl->core_id, iids, occs, n);
+    bool ok = (n == (size_t)cnt) && mzt_ipc_playlist_remove_items(ipc, pl->id, pl->core_id, iids, occs, n);
     free(iids);
     free((void *)occs);
     if (ok) {
@@ -679,53 +681,61 @@ static bool remove_selected_playlist_rows(mzt_ui *ui, mzt_ipc *ipc, int fallback
     return ok;
 }
 
+/* A step swaps each selected row with its neighbour, in traversal order.
+ * A drop moves one stable block into a gap in the original order. */
+static bool commit_playlist_move(mzt_ui *ui, mzt_ipc *ipc, int source, int gap, int step) {
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    const mzt_playlist_info *pl = active_playlist(ui, st);
+    if (!pl || !mzt_playlist_rows_current(ui, st) || ui->view != MZT_VIEW_PLAYLISTS ||
+        !ui->playlist_items_focused || !st->playlist_basis[0]) return false;
+    if (ui->playlist_sort != MZT_PL_SAVED) {
+        mzt_ui_set_notice(ui, "Switch to playlist order before moving tracks.");
+        return false;
+    }
+    const int n = (int)st->playlist_track_count;
+    if (n < 2 || source < 0 || source >= n || gap < 0 || gap > n) return false;
+    int *order = calloc((size_t)n, sizeof(*order));
+    bool *moving = calloc((size_t)n, sizeof(*moving));
+    bool sent = false;
+    if (!order || !moving) goto done;
+    const int count = ui->selected_row_count ? ui->selected_row_count : 1;
+    for (int i = 0; i < count; ++i) {
+        const int row = ui->selected_row_count ? ui->selected_rows[i] : source;
+        if (row < 0 || row >= n || moving[row]) goto done;
+        moving[row] = true;
+    }
+    if (step) {
+        if (moving[step < 0 ? 0 : n - 1]) goto done;
+        for (int i = 0; i < n; ++i) order[i] = i;
+        for (int i = step < 0 ? 1 : n - 2; i >= 0 && i < n; i -= step) {
+            if (!moving[i]) continue;
+            order[i] = order[i + step];
+            order[i + step] = i;
+        }
+    } else {
+        int w = 0;
+        for (int i = 0; i < gap; ++i) if (!moving[i]) order[w++] = i;
+        for (int i = 0; i < n; ++i) if (moving[i]) order[w++] = i;
+        for (int i = gap; i < n; ++i) if (!moving[i]) order[w++] = i;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (order[i] == i) continue;
+        sent = mzt_ipc_playlist_reorder_items(ipc, pl, order, (size_t)n);
+        if (!sent) mzt_ui_set_notice(ui, "Cannot move tracks. Refresh the playlist.");
+        break;
+    }
+done:
+    free(order);
+    free(moving);
+    return sent;
+}
+
 static bool commit_playlist_row_reorder(mzt_ui *ui, mzt_ipc *ipc, int src_row, int dst_row) {
     if (ui == NULL || ipc == NULL || ui->selected_is_snapshot) return false;
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
     if (!mzt_playlist_rows_current(ui, st)) return false;
-    if (st == NULL || ui->selected_playlist < 0 || (size_t)ui->selected_playlist >= st->playlist_count) {
-        return false;
-    }
-    size_t total = st->playlist_track_count;
-    if (total < 2U || src_row < 0 || (size_t)src_row >= total) return false;
-    if (dst_row < 0) dst_row = 0;
-    if ((size_t)dst_row > total) dst_row = (int)total;
-    if (dst_row == src_row || dst_row == src_row + 1) return false;
-
-    int64_t *iids = (int64_t *)calloc(total, sizeof(*iids));
-    const char **occs = (const char **)calloc(total, sizeof(*occs));
-    if (iids == NULL || occs == NULL) {
-        free(iids);
-        free((void *)occs);
-        return false;
-    }
-    size_t w = 0U;
-    for (size_t i = 0U; i < total; ++i) {
-        if (i == (size_t)dst_row) {
-            iids[w] = st->playlist_tracks[src_row].item_id;
-            occs[w] = st->playlist_tracks[src_row].occurrence_id;
-            w++;
-        }
-        if (i == (size_t)src_row) continue;
-        iids[w] = st->playlist_tracks[i].item_id;
-        occs[w] = st->playlist_tracks[i].occurrence_id;
-        w++;
-    }
-    if ((size_t)dst_row == total && w < total) {
-        iids[w] = st->playlist_tracks[src_row].item_id;
-        occs[w] = st->playlist_tracks[src_row].occurrence_id;
-        w++;
-    }
-    const mzt_playlist_info *pl = &st->playlists[ui->selected_playlist];
-    bool ok = (w == total) && mzt_ipc_playlist_reorder_items(ipc, pl->id, pl->core_id, iids, occs, w);
-    free(iids);
-    free((void *)occs);
-    if (ok) {
-        int new_pos = (dst_row > src_row) ? (dst_row - 1) : dst_row;
-        mzt_sel_set_single(ui, new_pos);
-        mzt_ui_set_notice(ui, "Reordered playlist track");
-    }
-    return ok;
+    if (ui->playlist_drag_serial != st->playlist_tracks_serial || !mzt_sel_contains(ui, src_row)) return false;
+    return commit_playlist_move(ui, ipc, src_row, dst_row, 0);
 }
 
 static void table_ensure_row_visible(mzt_ui *ui, mzt_ipc *ipc, int row) {
@@ -1504,7 +1514,7 @@ static bool play_row_in_active_view(mzt_ui *ui, mzt_ipc *ipc, int row) {
                 mzt_ui_set_notice(ui, "Playlist item is still loading");
                 return true;
             }
-            const mzt_playlist_track *item = &st->playlist_tracks[row];
+            const mzt_playlist_track *item = &st->playlist_tracks[mzt_playlist_source_row(ui, st, row)];
             if (!playlist_item_playable(item)) {
                 mzt_ui_set_notice(ui, "This playlist item is missing or unresolved");
                 return true;
@@ -2647,6 +2657,7 @@ static void open_track_ctx_menu(mzt_ui *ui, float mx, float my,
         const mzt_playlist_track *item = rm != NULL ? active_playlist_track(ui, st, rm->global_index) : NULL;
         if (item != NULL) {
             ui->ctx_menu.target_playlist_item_id = item->item_id;
+            ui->ctx_menu.target_playlist_serial = st->playlist_tracks_serial;
             cat_copy(ui->ctx_menu.target_occ, sizeof(ui->ctx_menu.target_occ), item->occurrence_id);
             mzt_ctx_menu_add_item(ui, "Edit match...", "e", CTX_PL_EDIT_MATCH, 0, NULL);
             mzt_ctx_menu_add_item(ui, "Edit comment...", "c", CTX_PL_EDIT_COMMENT, 0, NULL);
@@ -3284,7 +3295,8 @@ bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_s
     /* 9. Main rows (Queue vs Files vs Track views; preserve multi-select if right-clicked row is selected) */
     if (ui->vis_row_count > 0 && rhit >= ID_ROW_BASE && rhit < ID_ROW_BASE + (uint64_t)ui->vis_row_count * UINT64_C(16)) {
         if (ui->view == MZT_VIEW_PLAYLISTS) {
-            if (!mzt_playlist_rows_current(ui, st)) return false;
+            if (!mzt_playlist_rows_current(ui, st) ||
+                (ui->playlist_frame_serial && ui->playlist_frame_serial != st->playlist_tracks_serial)) return false;
             ui->playlist_items_focused = true;
         }
         int slot = (int)((rhit - ID_ROW_BASE) / 16ULL);
@@ -3395,6 +3407,7 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
     int t_row = ui->ctx_menu.target_row;
     int t_pl = ui->ctx_menu.target_playlist_idx;
     int64_t t_item = ui->ctx_menu.target_playlist_item_id;
+    const uint64_t playlist_serial = ui->ctx_menu.target_playlist_serial;
 
     mzt_ctx_menu_close(ui);
 
@@ -3739,9 +3752,9 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
         else if (it.action_id == CTX_PL_INSPECT_MATCHES)
             mzt_dialogs_open_playlist_action(ui, MZT_PLAYLIST_DIALOG_MATCHES, playlist, item, NULL, ipc, win);
         else {
-            const int destination = it.arg_int == -2 ? 0 : it.arg_int == 2 ? (int)st->playlist_track_count
-                                  : it.arg_int < 0 ? t_row - 1 : t_row + 2;
-            (void)commit_playlist_row_reorder(ui, ipc, t_row, destination);
+            if (playlist_serial != st->playlist_tracks_serial) return true;
+            const int gap = it.arg_int == 2 ? (int)st->playlist_track_count : 0;
+            (void)commit_playlist_move(ui, ipc, t_row, gap, abs(it.arg_int) == 1 ? it.arg_int : 0);
         }
         return true;
     }
@@ -4360,6 +4373,9 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
         break;
     case MZT_ACT_VIEW_PANEL_ORDER:
         mzt_dialogs_open(ui, MZT_DLG_PANEL_ORDER, ipc, win);
+        break;
+    case MZT_ACT_VIEW_PLAYLIST_METADATA:
+        mzt_dialogs_open(ui, MZT_DLG_PLAYLIST_METADATA, ipc, win);
         break;
     case MZT_ACT_VIEW_COLUMN_OPTIONS:
         mzt_dialogs_open(ui, MZT_DLG_COLUMN_OPTIONS, ipc, win);
@@ -7400,6 +7416,35 @@ static bool dispatch_playlist_sidebar(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mo
            key == SDLK_HOME || key == SDLK_END || key == SDLK_DELETE || key == SDLK_BACKSPACE;
 }
 
+static void cycle_playlist_sort(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st) {
+    if (!mzt_playlist_rows_current(ui, st) || ui->row_drag_armed || ui->row_drag_active) return;
+    int count = ui->selected_row_count;
+    int focus = mzt_playlist_source_row(ui, st, ui->focused_row);
+    int selected = mzt_playlist_source_row(ui, st, ui->selected_row);
+    int anchor = mzt_playlist_source_row(ui, st, ui->selection_anchor_row);
+    for (int i = 0; i < count; ++i)
+        ui->selected_rows[i] = mzt_playlist_source_row(ui, st, ui->selected_rows[i]);
+
+    ui->playlist_sort = ui->playlist_sort == MZT_PL_SAVED ? MZT_PL_NEWEST :
+                        ui->playlist_sort == MZT_PL_NEWEST ? MZT_PL_OLDEST : MZT_PL_SAVED;
+    mzt_sel_clear(ui);
+    for (int i = 0; i < count; ++i) {
+        int row = mzt_playlist_display_row(ui, st, ui->selected_rows[i]);
+        if (!mzt_sel_add(ui, row)) {
+            mzt_sel_clear(ui);
+            mzt_ui_set_notice(ui, "Playlist selection could not be restored");
+            return;
+        }
+    }
+    ui->focused_row = mzt_playlist_display_row(ui, st, focus);
+    ui->selected_row = mzt_playlist_display_row(ui, st, selected);
+    ui->selection_anchor_row = mzt_playlist_display_row(ui, st, anchor);
+    if (ui->focused_row >= 0) table_ensure_row_visible(ui, ipc, ui->focused_row);
+    if (ui->psb_open) mzt_psb_recompute_matches(ui, st);
+    mzt_ui_set_notice(ui, ui->playlist_sort == MZT_PL_NEWEST ? "Newest additions first" :
+                          ui->playlist_sort == MZT_PL_OLDEST ? "Oldest additions first" : "Saved playlist order");
+}
+
 static bool dispatch_playlists_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod,
                                    mzt_ipc *ipc, const mzt_ipc_state *st, SDL_Window *win) {
     mod = mzt_kb_norm_mod(key, mod);
@@ -7454,13 +7499,13 @@ static bool dispatch_playlists_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod,
         int delta = key == SDLK_J || key == SDLK_N ? 1 : -1;
         if (!shift) step_table_selection(ui, ipc, delta, false);
         else if (!ui->selected_is_snapshot && cur >= 0)
-            (void)commit_playlist_row_reorder(ui, ipc, cur, delta > 0 ? cur + 2 : cur - 1);
+            (void)commit_playlist_move(ui, ipc, cur, 0, delta);
         return true;
     }
     if (!ctrl && !alt && (key == SDLK_LESS || key == SDLK_GREATER) && !ui->selected_is_snapshot) {
         if (cur >= 0 && ui->last_table_total_rows > 0) {
             int dst = (key == SDLK_LESS) ? 0 : ui->last_table_total_rows;
-            (void)commit_playlist_row_reorder(ui, ipc, cur, dst);
+            (void)commit_playlist_move(ui, ipc, cur, dst, 0);
         }
         return true;
     }
@@ -7501,28 +7546,34 @@ static bool dispatch_playlists_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod,
         return true;
     }
     if (alt && !ctrl && key == SDLK_W) {
-        const char **paths = NULL;
-        size_t n = collect_selected_paths(ui, st, cur_path, &paths);
-        if (n > 0U) {
-            mzt_clipboard_set_paths(ui, paths, (int)n);
+        const int count = ui->selected_row_count ? ui->selected_row_count : 1;
+        char (*paths)[512] = calloc((size_t)count, sizeof(*paths));
+        if (!paths) return true;
+        int copied = 0;
+        for (int i = 0; i < ui->last_table_total_rows && copied < count; ++i) {
+            if (ui->selected_row_count ? !mzt_sel_contains(ui, i) : i != cur) continue;
+            const char *path = resolve_row_path(ui, st, i);
+            if (!path || strlen(path) >= sizeof(paths[copied])) break;
+            cat_copy(paths[copied++], sizeof(*paths), path);
+        }
+        if (copied != count) {
+            free(paths);
+            mzt_ui_set_notice(ui, "Could not copy the full selection. Clipboard unchanged.");
+        } else {
+            free(ui->track_clipboard);
+            ui->track_clipboard = paths;
+            ui->track_clipboard_count = ui->track_clipboard_cap = count;
             mzt_ui_set_notice(ui, "Copied playlist tracks");
         }
-        free((void *)paths);
         return true;
     }
     if (!ctrl && !alt && !shift && key == SDLK_Y && !ui->selected_is_snapshot &&
-        ui->track_clipboard_count > 0 && ui->track_clipboard != NULL &&
-        ipc != NULL && st != NULL && ui->selected_playlist >= 0 &&
-        (size_t)ui->selected_playlist < st->playlist_count) {
-        size_t n = (size_t)ui->track_clipboard_count;
-        const char **ptrs = (const char **)malloc(n * sizeof(*ptrs));
-        if (ptrs != NULL) {
-            for (size_t i = 0U; i < n; ++i) ptrs[i] = ui->track_clipboard[i];
-            mzt_ipc_playlist_add_items(ipc, st->playlists[ui->selected_playlist].id,
-                                       st->playlists[ui->selected_playlist].core_id, ptrs, n);
-            free((void *)ptrs);
-            mzt_ui_set_notice(ui, "Pasted tracks into playlist");
-        }
+        ui->track_clipboard_count > 0 && ui->track_clipboard) {
+        const int after = cur < 0 ? -1 : mzt_playlist_source_row(ui, st, cur);
+        if ((cur >= 0 && after < 0) || (cur < 0 && ui->playlist_anchor_lost) ||
+            !mzt_ipc_playlist_insert_items(ipc, active_playlist(ui, st), after,
+                                           ui->track_clipboard, (size_t)ui->track_clipboard_count))
+            mzt_ui_set_notice(ui, "Cannot paste here. Refresh the playlist and select a track.");
         return true;
     }
     if (!ctrl && !alt && !shift && key == SDLK_I) {
@@ -9351,6 +9402,9 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 if (ui->view == MZT_VIEW_PLAYLISTS) {
                     if (!mzt_playlist_rows_current(ui, st)) return true;
                     ui->playlist_items_focused = true;
+                    if (ui->playlist_frame_serial && ui->playlist_frame_serial != st->playlist_tracks_serial)
+                        return true;
+                    ui->playlist_drag_serial = st->playlist_tracks_serial;
                 }
                 if (ui->view == MZT_VIEW_FILES) {
                     if (gidx >= 0 && gidx < ui->files_entry_count) {
@@ -10124,7 +10178,14 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             return true;
         }
         if (key == SDLK_R && mzt_kb_norm_mod(key, mod) == SDL_KMOD_NONE) { cycle_repeat(ui, ipc, false); return true; }
-        if (key == SDLK_S && mzt_kb_norm_mod(key, mod) == SDL_KMOD_NONE) { cycle_shuffle(ui, ipc, false); return true; }
+        if (key == SDLK_S && mzt_kb_norm_mod(key, mod) == SDL_KMOD_NONE) {
+            if (ui->view == MZT_VIEW_PLAYLISTS && ui->playlist_items_focused && !ui->selected_is_snapshot) {
+                if (!mzt_has_any_overlay(ui) && !ev->key.repeat) cycle_playlist_sort(ui, ipc, st);
+            } else {
+                cycle_shuffle(ui, ipc, false);
+            }
+            return true;
+        }
         if ((key == SDLK_UP || key == SDLK_DOWN || key == SDLK_PAGEUP ||
              key == SDLK_PAGEDOWN || (!ctrl && key == SDLK_HOME) || (!ctrl && key == SDLK_END)) &&
             ui->view == MZT_VIEW_EXTENSIONS && !mzt_has_any_overlay(ui) &&
@@ -10217,6 +10278,7 @@ static int keyboard_row(const mzt_ui *ui) {
 
 bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Window *win) {
     if (ui == NULL || ev == NULL || ipc == NULL) return false;
+    mzt_playlist_sync_marks(ui, mzt_ipc_get_state(ipc));
     bool hover_redraw = false;
     mzt_marquees *m = &ui->marquees;
     switch (ev->type) {
@@ -10294,6 +10356,7 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
     const mzt_view prior_view = ui->view;
     const mzt_lib_panel_id prior_panel = ui->lib_focus_panel;
     bool handled = handle_event(ui, ev, ipc, win, overlay);
+    mzt_playlist_sync_marks(ui, mzt_ipc_get_state(ipc));
     if (navigation && handled && ui->view == prior_view && !mzt_has_any_overlay(ui)) {
         bool playlist = ui->view == MZT_VIEW_PLAYLISTS &&
             (prior_playlist != ui->pl_sb_focus_row || prior_items != ui->playlist_items_focused);

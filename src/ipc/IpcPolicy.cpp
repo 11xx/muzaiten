@@ -237,6 +237,8 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         QStringLiteral("playlist-add-items"),
         QStringLiteral("playlist-remove-items"),
         QStringLiteral("playlist-reorder-items"),
+        QStringLiteral("playlist-move-items"),
+        QStringLiteral("playlist-insert-items"),
         QStringLiteral("playlist-play"),
         QStringLiteral("playlist-enqueue"),
         QStringLiteral("playlist-import-file"),

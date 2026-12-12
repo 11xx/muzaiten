@@ -234,6 +234,12 @@ percent escapes, for example `files-start-dir /music/Live%20Albums`.
 
 Legacy JSON layout files (`*.json`) remain supported when passed to `--layout` or present in `$XDG_CONFIG_HOME/muzaiten/layouts/`.
 
+On `tab playlists`, `subtitle` accepts `classic` (default), `modified`,
+`created`, `comment` or `none`. A single-token date pattern such as
+`date-format=dd/MM/yyyy` works directly. Saved custom formats use
+`date-format=hex:` followed by the hexadecimal UTF-8 bytes to preserve
+spaces, punctuation and literal text.
+
 ## Visual `.skin` themes
 
 Look and feel live in `.skin` files under `$XDG_CONFIG_HOME/muzaiten/skins/`, completely separate from `.layout` workspace structure. Built-in themes provide Adwaita-matched `light` and `dark` palettes, toggleable at any time with `Ctrl+Shift+T` or `Settings > Light / Dark theme`.
@@ -431,6 +437,61 @@ credentials between storage backends.
 - **Track Info** can show the sample rate, bit depth, channel count, and codec
   as individual metadata items. The metadata list supports reordering, a custom
   separator, and fixed or justified vertical line spacing.
+
+### Queue selection and playlist order
+
+In Queue, Shift-click selects a range and Ctrl-click toggles individual rows.
+Use Shift+N or Shift+P to move the selection down or up as one block in queue
+order. Drag any selected row to move the group. Release at the insertion
+marker to drop it, or press Escape to cancel. The same group moves to the
+top, bottom or after the playing track through the context menu. Repeated
+tracks keep separate places. One Queue undo restores the previous order.
+
+Paste inserts after the focused row, or after the row whose menu you opened.
+A changed queue or an unloaded target can require selecting the rows again.
+If any requested file is unavailable to the runtime, Queue Paste and Search
+leave the queue unchanged.
+
+When syncing a playlist to the Queue, Muzaiten keeps the current Queue,
+playback and playlist link if the playlist contains entries but none can
+be loaded. Syncing a deliberately empty playlist clears the Queue.
+
+In an editable playlist, Shift+N or Shift+J moves all selected tracks down
+one position. Shift+P or Shift+K moves them up. If any selected track is
+already at that edge, the group stays put. Use `<` or `>` to move the
+selection to the top or bottom, or drag a selected track to the insertion
+line. The tracks keep their playlist order. Press Esc to cancel a drag.
+Return to saved playlist order before moving tracks in a sorted view.
+
+Alt+W copies the selected tracks in display order. Press `y` to insert
+them after the focused occurrence in the saved order, even when viewing
+tracks by date. An empty playlist accepts the first paste without a
+selection. Each move or paste takes one Ctrl+Z to undo. A changed playlist
+or an unavailable input can cause the runtime to refuse the edit. Imported
+playlists with full history support reordering and undo. Pasting into
+these playlists is unavailable.
+
+### Playlist captions
+
+**View > Playlist metadata display...** controls the second line in the
+Playlists sidebar. **Classic** shows track counts with the last modification
+time or the saved queue type. **Modified timestamp** and **Created timestamp**
+show the chosen time on playlists and the save time on saved queues.
+**Comment** shows playlist comments only. **None** hides the second line.
+Missing values leave the line blank. Counts beside names remain visible.
+
+Set **Date format** in local time, for example `d MMM yyyy` or
+`dd/MM/yyyy HH:mm:ss`. Use `yy` or `yyyy` for years, `M` through `MMMM`
+for months, `d` or `dd` for days, and `ddd` or `dddd` for weekdays.
+`H`, `m` and `s` give 24-hour time, minutes and seconds. Double them for
+leading zeroes. Put literal words in single quotes and double a quote
+to print it. The limit is 63 UTF-8 bytes. A blank field restores
+`yyyy-MM-dd HH:mm`.
+
+Space opens the list, arrow keys move through choices and Enter selects.
+Tab switches between the list and the date field. **OK** saves the choice
+in the workspace. **Cancel** discards the draft. Use **View > Save layout
+to config...** to write the settings to the layout file.
 
 ## Scrobblers and dialogs
 
@@ -632,6 +693,16 @@ stays visible during background revalidation and while a replacement decodes.
 An explicit cache clear removes the materialized files and requests fresh covers
 for the visible items.
 
+- **Playlist moves and insertions** use a complete `playlist-tracks` reply.
+  Send its `playlist_basis` and its `revision` as `expected_playlist_revision`,
+  with `store_generation` from the connection. `playlist-move-items` accepts
+  the complete new order as `occurrence_ids` for Core or `item_ids` for a
+  legacy library. `playlist-insert-items` takes ordered `paths` and one
+  `after_occurrence_id` or `after_item_id`. An explicit null anchor is valid
+  only for an empty playlist. Repeated files acquire distinct IDs. Older
+  clients can use `playlist-reorder-items` and `playlist-add-items` without
+  these preconditions. The runtime checks any supplied expected revision.
+
 ### IPC v2 command families
 
 | Domain | Commands |
@@ -640,7 +711,7 @@ for the visible items.
 | Search | `search-query`, `search`, `search-status`, `search-rebuild` |
 | Artwork | `artwork-resolve`, `artwork-cache-status`, `artwork-cache-set-budget`, `artwork-cache-clear` |
 | Queue & transport extras | `queue-play-next`, `queue-deduplicate`, `queue-collapse-play-next`, `queue-set-autoplay`, `queue-set-live-mirror`, `queue-load-more`, `queue-playlist-diff`, `queue-playlist-sync`, `stop-after-set`, `shuffle-percent` (alongside v1 transport, `queue`, `queue-slice`, `repeat`, `shuffle`, `undo`/`redo`) |
-| Playlists & queue snapshots | `playlists-list`, `playlist-tracks`, `playlist-create`, `playlist-rename`, `playlist-delete`, `playlist-add-items`, `playlist-remove-items`, `playlist-reorder-items`, `playlist-play`, `playlist-enqueue`, `queue-snapshots-list`, `queue-snapshot-tracks`, `queue-snapshot-restore`, `queue-snapshot-save-as`, `queue-snapshots-remove` |
+| Playlists & queue snapshots | `playlists-list`, `playlist-tracks`, `playlist-create`, `playlist-rename`, `playlist-delete`, `playlist-add-items`, `playlist-remove-items`, `playlist-reorder-items`, `playlist-move-items`, `playlist-insert-items`, `playlist-play`, `playlist-enqueue`, `queue-snapshots-list`, `queue-snapshot-tracks`, `queue-snapshot-restore`, `queue-snapshot-save-as`, `queue-snapshots-remove` |
 | Files | `files-roots`, `files-list`, `files-import-directory` |
 | History & scrobblers | `history-list`, `history-stats`, `history-scrobble-selected`, `history-forget-behavior`, `scrobblers-status`, `scrobblers-set-offline`, `scrobbler-remove`, `scrobbler-retry-pending`, `scrobbler-clear-backlog` |
 | Legacy settings export | `ui-legacy-settings-export` (read-only snapshot of Qt `state.sqlite` keybind and view settings for one-time client migration) |

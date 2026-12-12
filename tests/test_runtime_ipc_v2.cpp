@@ -861,6 +861,8 @@ private slots:
     void pausedExtensionQueueRecovery();
     void playlistActivationSkipsUnplayableRows();
     void completeCorePlaylistInputs();
+    void playlistOrderedEdits_data();
+    void playlistOrderedEdits();
     void playlistEditions_data();
     void playlistEditions();
     void importedPlaylistLifecycle_data();
@@ -2633,6 +2635,87 @@ void RuntimeIpcV2Test::completeCorePlaylistInputs()
     QVERIFY(!ok(client.request(u"playlist-undo"_s, target)));
     QVERIFY(ok(client.request(u"playlist-redo"_s, target)));
     QCOMPARE(rows(), after);
+}
+
+void RuntimeIpcV2Test::playlistOrderedEdits_data()
+{
+    QTest::addColumn<bool>("core");
+    QTest::newRow("legacy") << false;
+    QTest::newRow("core") << true;
+}
+
+void RuntimeIpcV2Test::playlistOrderedEdits()
+{
+    using namespace Qt::StringLiterals;
+    QFETCH(bool, core);
+    RuntimeFixture fx;
+    QVERIFY(core ? fx.seedCore() : fx.seed());
+    QVERIFY(fx.start());
+    JsonIpcClient client;
+    QVERIFY(client.connectTo(fx.socketPath));
+    const auto ok = [](const QJsonObject &r) { return r.value(u"ok"_s).toBool(); };
+    const auto hello = client.request(u"hello"_s, {{u"client_id"_s, u"ordered-test"_s}, {u"access_tier"_s, u"admin"_s}});
+    QVERIFY(ok(hello));
+    if (core) {
+        QVERIFY(ok(client.request(u"library-scan-start"_s)));
+        QVERIFY(QTest::qWaitFor([&] {
+            const auto status = client.request(u"library-scan-status"_s);
+            return ok(status) && !status.value(u"running"_s).toBool() && status.value(u"last_outcome"_s).isObject();
+        }, 15000));
+    }
+    const auto create = client.request(u"playlist-create"_s, {
+        {u"name"_s, u"Twins"_s}, {u"paths"_s, QJsonArray{fx.track1Path, fx.track2Path, fx.track1Path}}});
+    QVERIFY(ok(create));
+    const auto key = core ? u"core_id"_s : u"id"_s;
+    const auto item = core ? u"occurrence_id"_s : u"item_id"_s;
+    const auto order = core ? u"occurrence_ids"_s : u"item_ids"_s;
+    const auto anchor = core ? u"after_occurrence_id"_s : u"after_item_id"_s;
+    const QJsonObject target{{key, create.value(key)}};
+    const auto read = [&] { return client.request(u"playlist-tracks"_s, target); };
+    const auto ids = [&](const QJsonObject &r) {
+        QJsonArray rows;
+        for (const auto &row : r.value(u"items"_s).toArray()) rows.append(row.toObject().value(item));
+        return rows;
+    };
+    const auto edit = [&](const QJsonObject &page, const QString &cmd, QJsonObject args) {
+        args.insert(key, create.value(key));
+        args.insert(u"expected_playlist_revision"_s, page.value(u"revision"_s));
+        args.insert(u"playlist_basis"_s, page.value(u"playlist_basis"_s));
+        args.insert(u"store_generation"_s, hello.value(u"generation"_s).toString());
+        return client.request(cmd, args);
+    };
+    const auto page = read();
+    const auto abc = ids(page);
+    QCOMPARE(abc.size(), 3);
+    QVERIFY(abc.first() != abc.last());
+    const QJsonArray cab{abc.at(2), abc.at(0), abc.at(1)};
+    QVERIFY(ok(edit(page, u"playlist-move-items"_s, {{order, cab}})));
+    QCOMPARE(ids(read()), cab);
+    QVERIFY(!ok(edit(page, u"playlist-reorder-items"_s, {{order, abc}})));
+    const QJsonObject paste{{anchor, abc.at(0)}, {u"paths"_s, QJsonArray{fx.track2Path, fx.track2Path}}};
+    QVERIFY(!ok(edit(page, u"playlist-insert-items"_s, paste)));
+    QCOMPARE(ids(read()), cab);
+    QVERIFY(ok(client.request(u"playlist-undo"_s, target)));
+    QCOMPARE(ids(read()), abc);
+    QVERIFY(!ok(edit(page, u"playlist-insert-items"_s, paste)));
+    auto missing = paste;
+    missing.insert(anchor, QJsonValue::Null);
+    QVERIFY(!ok(edit(read(), u"playlist-insert-items"_s, missing)));
+    missing = paste;
+    missing.insert(u"paths"_s, QJsonArray{fx.track1Path, fx.track2Path + u".missing"_s});
+    QVERIFY(!ok(edit(read(), u"playlist-insert-items"_s, missing)));
+    QCOMPARE(ids(read()), abc);
+    const auto inserted = edit(read(), u"playlist-insert-items"_s, paste);
+    QVERIFY2(ok(inserted), qPrintable(QJsonDocument(inserted).toJson()));
+    const auto fresh = inserted.value(order).toArray();
+    QCOMPARE(fresh.size(), 2);
+    QVERIFY(fresh.first() != fresh.last());
+    const QJsonArray finalOrder{abc.at(0), fresh.first(), fresh.last(), abc.at(1), abc.at(2)};
+    QCOMPARE(ids(read()), finalOrder);
+    QVERIFY(ok(client.request(u"playlist-undo"_s, target)));
+    QCOMPARE(ids(read()), abc);
+    QVERIFY(ok(client.request(u"playlist-redo"_s, target)));
+    QCOMPARE(ids(read()), finalOrder);
 }
 
 void RuntimeIpcV2Test::playlistEditions_data()

@@ -64,6 +64,7 @@ static const mzt_menu_entry MENU_VIEW_ITEMS[] = {
     {"Panel order...", NULL, false, false, false, MZT_ACT_VIEW_PANEL_ORDER},
     {"Reset panel order to default", NULL, false, false, false, MZT_ACT_VIEW_RESET_PANEL_ORDER},
     {"Column options...", NULL, false, false, false, MZT_ACT_VIEW_COLUMN_OPTIONS},
+    {"Playlist metadata display...", NULL, false, false, false, MZT_ACT_VIEW_PLAYLIST_METADATA},
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
     {"Show track information pane", NULL, false, true, false, MZT_ACT_VIEW_TRACK_INFO},
     {"Track information panel...", "Alt+Enter", false, false, false, MZT_ACT_VIEW_TRACK_INFO_PANEL},
@@ -2638,6 +2639,7 @@ void mzt_ui_destroy(mzt_ui *ui) {
     free(ui->psb_matches);
     free(ui->album_marked_keys);
     free(ui->track_clipboard);
+    free(ui->playlist_keys);
     free(ui->tuner_chip_boxes);
     free(ui->pl_sb_sel_rows);
     free(ui->files_dir_mem);
@@ -2791,14 +2793,14 @@ void mzt_ui_set_notice(mzt_ui *ui, const char *msg) {
     mzt_ui_set_notice_ex(ui, msg, false, false, 3500);
 }
 
-void mzt_ui_persist_workspace_runtime(mzt_ui *ui) {
-    if (ui == NULL) return;
+bool mzt_ui_persist_workspace_runtime(mzt_ui *ui) {
+    if (ui == NULL) return false;
     ui->layout.compact_menu = ui->menu_compact_menu;
     ui->layout.library_explorer_mode = ui->library_music_explorer;
     ui->layout.files_system_mode = ui->files_freeroam;
     mzt_layout_sync_cols_from_table(&ui->layout);
-    (void)mzt_workspace_save_runtime(&ui->paths, ui->layout_path, ui->base_layout_sha256,
-                                     &ui->layout, NULL, 0U);
+    return mzt_workspace_save_runtime(&ui->paths, ui->layout_path, ui->base_layout_sha256,
+                                      &ui->layout, NULL, 0U);
 }
 
 void mzt_ui_sync_cursor(mzt_ui *ui, int cursor_kind) {
@@ -2824,7 +2826,8 @@ bool mzt_ui_load_skin_name(mzt_ui *ui, const char *name, char *err, size_t err_c
     mzt_skin_init_defaults(&ui->skin);
     const char *sn = (name != NULL && name[0] != '\0') ? name : "classic";
     snprintf(ui->skin.name, sizeof(ui->skin.name), "%s", sn);
-    snprintf(ui->layout.skin_name, sizeof(ui->layout.skin_name), "%s", sn);
+    /* The workspace loader can pass layout.skin_name as the input. */
+    snprintf(ui->layout.skin_name, sizeof(ui->layout.skin_name), "%s", ui->skin.name);
 
     char spath[PATH_MAX];
     mzt_paths_skin_file(&ui->paths, sn, spath, sizeof(spath));
@@ -3000,6 +3003,106 @@ void mzt_ui_update_session(mzt_ui *ui, const mzt_window_state *window, double no
     }
 }
 
+/* Saved queues keep their own order. Demo rows lack dates and tie by position. */
+static int playlist_rows(const mzt_ui *ui, const mzt_ipc_state *st) {
+    return st->conn == MZT_CONN_DEMO ? ui->last_table_total_rows : (int)st->playlist_track_count;
+}
+
+int mzt_playlist_source_row(const mzt_ui *ui, const mzt_ipc_state *st, int row) {
+    if (ui->selected_is_snapshot || ui->playlist_sort == MZT_PL_SAVED) return row;
+    int count = playlist_rows(ui, st);
+    if (row < 0 || row >= count) return -1;
+    int rank = ui->playlist_sort == MZT_PL_NEWEST ? count - 1 - row : row;
+    return st->conn == MZT_CONN_DEMO ? rank : st->playlist_tracks[rank].added_source;
+}
+
+int mzt_playlist_display_row(const mzt_ui *ui, const mzt_ipc_state *st, int source) {
+    if (ui->selected_is_snapshot || ui->playlist_sort == MZT_PL_SAVED) return source;
+    int count = playlist_rows(ui, st);
+    if (source < 0 || source >= count) return -1;
+    int rank = st->conn == MZT_CONN_DEMO ? source : st->playlist_tracks[source].added_rank;
+    return ui->playlist_sort == MZT_PL_NEWEST ? count - 1 - rank : rank;
+}
+
+struct playlist_row_key {
+    int64_t id;
+    char occurrence[128];
+    int row;
+};
+
+static int playlist_key_cmp(const void *a, const void *b) {
+    const struct playlist_row_key *x = a, *y = b;
+    if (x->id != y->id) return x->id < y->id ? -1 : 1;
+    return strcmp(x->occurrence, y->occurrence);
+}
+
+static int playlist_remap(const mzt_ui *ui, int old, const struct playlist_row_key *index, size_t n) {
+    if (old < 0 || (size_t)old >= ui->playlist_key_count || !n) return -1;
+    const struct playlist_row_key *key = bsearch(&ui->playlist_keys[old], index, n, sizeof(*index), playlist_key_cmp);
+    return key ? key->row : -1;
+}
+
+/* Rows are display positions. Keep their identities across asynchronous
+ * refreshes so a paste, undo or a peer edit cannot retarget existing marks. */
+void mzt_playlist_sync_marks(mzt_ui *ui, const mzt_ipc_state *st) {
+    if (ui->view != MZT_VIEW_PLAYLISTS || ui->selected_is_snapshot ||
+        !mzt_playlist_rows_current(ui, st) || !st->playlist_tracks_serial) return;
+    const bool refreshed = ui->playlist_key_serial != st->playlist_tracks_serial;
+    if (!refreshed && ui->playlist_key_sort == (int)ui->playlist_sort) return;
+    const size_t n = st->playlist_track_count;
+    const bool restore = refreshed && ui->playlist_keys &&
+        ui->playlist_key_id == st->loaded_playlist_id && !strcmp(ui->playlist_key_core, st->loaded_playlist_core_id);
+    struct playlist_row_key *rows = n ? calloc(n, sizeof(*rows)) : NULL;
+    struct playlist_row_key *index = restore && n ? calloc(n, sizeof(*index)) : NULL;
+    if (n && (!rows || (restore && !index))) goto failed;
+    for (size_t i = 0; i < n; ++i) {
+        const int source = mzt_playlist_source_row(ui, st, (int)i);
+        if (source < 0 || (size_t)source >= n) goto failed;
+        const mzt_playlist_track *item = &st->playlist_tracks[source];
+        if (st->loaded_playlist_core_id[0])
+            cat_copy(rows[i].occurrence, sizeof(rows[i].occurrence), item->occurrence_id);
+        else rows[i].id = item->item_id;
+        rows[i].row = (int)i;
+        if (index) index[i] = rows[i];
+    }
+    if (restore) {
+        if (n) qsort(index, n, sizeof(*index), playlist_key_cmp);
+        for (size_t i = 1; i < n; ++i)
+            if (playlist_key_cmp(&index[i - 1], &index[i]) == 0) goto failed;
+        const int count = ui->selected_row_count;
+        const int focus = playlist_remap(ui, ui->focused_row, index, n);
+        const int selected = playlist_remap(ui, ui->selected_row, index, n);
+        const int anchor = playlist_remap(ui, ui->selection_anchor_row, index, n);
+        if ((ui->focused_row >= 0 && focus < 0) || (ui->selected_row >= 0 && selected < 0)) goto failed;
+        mzt_sel_clear(ui);
+        for (int i = 0; i < count; ++i) {
+            const int row = playlist_remap(ui, ui->selected_rows[i], index, n);
+            if (row < 0 || !mzt_sel_add(ui, row)) goto failed;
+        }
+        ui->selected_row = selected;
+        ui->focused_row = focus;
+        ui->selection_anchor_row = anchor;
+    }
+    free(index);
+    free(ui->playlist_keys);
+    ui->playlist_keys = rows;
+    ui->playlist_key_count = n;
+    ui->playlist_key_serial = st->playlist_tracks_serial;
+    ui->playlist_key_sort = (int)ui->playlist_sort;
+    ui->playlist_key_id = st->loaded_playlist_id;
+    cat_copy(ui->playlist_key_core, sizeof(ui->playlist_key_core), st->loaded_playlist_core_id);
+    return;
+failed:
+    free(index);
+    free(rows);
+    free(ui->playlist_keys);
+    ui->playlist_keys = NULL;
+    ui->playlist_key_count = 0;
+    ui->playlist_key_serial = 0;
+    ui->playlist_anchor_lost = true;
+    mzt_sel_clear(ui);
+}
+
 bool mzt_playlist_rows_current(const mzt_ui *ui, const mzt_ipc_state *st) {
     if (!st || ui->selected_playlist < 0) return false;
     if (st->conn == MZT_CONN_DEMO) return true;
@@ -3021,6 +3124,7 @@ bool mzt_playlist_rows_current(const mzt_ui *ui, const mzt_ipc_state *st) {
 
 void mzt_ui_select_playlist(mzt_ui *ui, const mzt_ipc_state *st, int index, const char *snapshot_key) {
     ui->selected_playlist = index;
+    ui->playlist_anchor_lost = false;
     ui->selected_is_snapshot = snapshot_key != NULL;
     cat_copy(ui->selected_snapshot_key, sizeof(ui->selected_snapshot_key), snapshot_key);
     const mzt_playlist_info *pl = snapshot_key == NULL && st != NULL && index >= 0 &&
@@ -7815,7 +7919,8 @@ void mzt_psb_recompute_matches(mzt_ui *ui, const mzt_ipc_state *ipc) {
             } else {
                 ui->psb_total_rows = (int)ipc->playlist_track_count;
                 for (size_t i = 0U; i < ipc->playlist_track_count; ++i) {
-                    const mzt_track *tr = &ipc->playlist_tracks[i].track;
+                    int row = mzt_playlist_source_row(ui, ipc, (int)i);
+                    const mzt_track *tr = &ipc->playlist_tracks[row].track;
                     if (!has_q || psb_text_matches(tr->title, q, fz) ||
                         psb_text_matches(tr->artist, q, fz) || psb_text_matches(tr->album, q, fz)) {
                         (void)psb_push_match(ui, (int)i);

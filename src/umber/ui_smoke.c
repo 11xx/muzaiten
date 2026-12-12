@@ -2505,6 +2505,59 @@ done:
     return ok;
 }
 
+static bool smoke_playlist_metadata(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd, mzt_ipc_state *st) {
+    mzt_ui_set_view(ui, MZT_VIEW_PLAYLISTS);
+    ui->saved_queue_group_open[0] = true;
+    st->playlists[0].created_at = 1018828800;
+    st->playlists[0].updated_at = 1492214400;
+    strcpy(st->playlists[0].comment, "音楽 · Amélie");
+    strcpy(st->snapshots[0].kind, "saved");
+    st->snapshots[0].saved_at = 1649980800;
+    umber_frame frame;
+    if (ui->layout.playlist_subtitle != MZT_PL_CLASSIC ||
+        !mzt_ui_execute_menu_action(ui, MZT_ACT_VIEW_PLAYLIST_METADATA, ipc, NULL) ||
+        !mzt_ui_build_frame(ui, 1024, 720, st, rnd, &frame)) return false;
+    send_key_ev(ui, ipc, SDLK_SPACE, 0);
+    send_key_ev(ui, ipc, SDLK_DOWN, 0);
+    send_key_ev(ui, ipc, SDLK_DOWN, 0);
+    send_key_ev(ui, ipc, SDLK_RETURN, 0);
+    if (ui->dlg.playlist_subtitle_draft != MZT_PL_CREATED) return false;
+    send_key_ev(ui, ipc, SDLK_TAB, 0);
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
+    send_text_ev(ui, ipc, "yyyy '");
+    send_key_ev(ui, ipc, SDLK_RETURN, 0);
+    if (ui->dlg.active != MZT_DLG_PLAYLIST_METADATA || ui->layout.playlist_subtitle != MZT_PL_CLASSIC ||
+        !ui->dlg.notice[0]) return false;
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
+    send_text_ev(ui, ipc, "yyyy '年 #'");
+    send_key_ev(ui, ipc, SDLK_RETURN, 0);
+    if (ui->dlg.active != MZT_DLG_NONE) return false;
+    mzt_ui_load_workspace_and_skin(ui, NULL, false, MZT_PRESET_CLASSIC, false, NULL);
+    if (ui->layout.playlist_subtitle != MZT_PL_CREATED ||
+        strcmp(ui->layout.skin_name, "fixture-skin") ||
+        strcmp(ui->layout.playlist_date_format, "yyyy '年 #'")) return false;
+    static const struct {
+        mzt_playlist_subtitle mode;
+        const char *playlist;
+        const char *snapshot;
+    } cases[] = {
+        {MZT_PL_CREATED, "2002 年 #", "2022 年 #"},
+        {MZT_PL_MODIFIED, "2017 年 #", "2022 年 #"},
+        {MZT_PL_COMMENT, "音楽 · Amélie", ""},
+        {MZT_PL_NONE, "", ""},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        ui->layout.playlist_subtitle = cases[i].mode;
+        if (!mzt_ui_build_frame(ui, 1024, 720, st, rnd, &frame) || ui->pl_sb_count < 4 ||
+            strcmp(ui->pl_sb_entries[0].subtitle, cases[i].playlist) ||
+            ui->pl_sb_entries[1].subtitle[0]) return false;
+        int s = 2;
+        while (s < ui->pl_sb_count && ui->pl_sb_entries[s].kind != MZT_PL_SB_SNAPSHOT) ++s;
+        if (s == ui->pl_sb_count || strcmp(ui->pl_sb_entries[s].subtitle, cases[i].snapshot)) return false;
+    }
+    return true;
+}
+
 static bool smoke_s3a_persistence(const mzt_paths *paths, mzt_ipc *ipc, mzt_renderer *rnd) {
     char scratch[PATH_MAX];
     int n = snprintf(scratch, sizeof(scratch), "%s/umber/s3a-XXXXXX", paths->cache_dir);
@@ -2709,7 +2762,9 @@ static bool smoke_s3a_persistence(const mzt_paths *paths, mzt_ipc *ipc, mzt_rend
         const char *expected = i == 0 ? ss.files_lib_path : ss.files_freeroam_path;
         if (ui->files_freeroam != (i == 1) || strcmp(ui->files_current_path, expected) != 0) goto done;
     }
-    ok = true;
+    step = "Playlist metadata dialog, timestamps and workspace restore";
+    strcpy(ui->layout.skin_name, "fixture-skin");
+    ok = smoke_playlist_metadata(ui, ipc, rnd, test_state);
 
 done:
     if (!ok) fprintf(stderr, "smoke-layout: Series 3A persistence failed (%s)\n", step);
@@ -4543,6 +4598,55 @@ done:
     return ok;
 }
 
+static bool smoke_playlist_order(mzt_renderer *rnd) {
+    int sockets[2] = {-1, -1};
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    bool ok = false;
+    char wire[8192];
+    if (!ui || !ipc || socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) ||
+        !mzt_ipc_attach_smoke_socket(ipc, sockets[0])) goto done;
+    sockets[0] = -1;
+    const int peer = sockets[1];
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    (void)smoke_peer_drain(peer, ipc, NULL, 0);
+    if (!smoke_peer_send_and_poll(peer, ipc,
+        "{\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":true,\"generation\":\"fixture\"}")) goto done;
+    (void)smoke_peer_drain_and_ack(peer, ipc, NULL, 0);
+    if (!mzt_ipc_fetch_playlists(ipc) || !mzt_ipc_fetch_playlist_tracks(ipc, 17, "", 0, 0)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "playlists-list"),
+        "\"ok\":true,\"revision\":7,\"playlists\":[{\"id\":17,\"track_count\":4}]") ||
+        !smoke_reply(peer, ipc, smoke_command_id(wire, "playlist-tracks"),
+        "\"ok\":true,\"revision\":7,\"offset\":0,\"total_count\":4,\"has_more\":false,\"playlist\":{\"id\":17},"
+        "\"playlist_basis\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\","
+        "\"items\":[{\"item_id\":41,\"track\":{\"path\":\"/d.wav\"}},{\"item_id\":42,\"track\":{\"path\":\"/a.wav\"}},"
+        "{\"item_id\":43,\"track\":{\"path\":\"/a.wav\"}},{\"item_id\":44,\"track\":{\"path\":\"/c.wav\"}}]")) goto done;
+    mzt_ui_set_view(ui, MZT_VIEW_PLAYLISTS);
+    mzt_ui_select_playlist(ui, st, 0, NULL);
+    ui->playlist_items_focused = true;
+    ui->last_table_total_rows = 4;
+    mzt_sel_set_range(ui, 1, 2);
+    send_key_ev(ui, ipc, SDLK_N, SDL_KMOD_LSHIFT);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_command_id(wire, "playlist-move-items") || !strstr(wire, "\"item_ids\":[41,44,42,43]") ||
+        !strstr(wire, "\"expected_playlist_revision\":7") || ui->selected_row_count != 2) goto done;
+    mzt_sel_set_single(ui, 0);
+    send_key_ev(ui, ipc, SDLK_W, SDL_KMOD_LALT);
+    mzt_sel_set_single(ui, 1);
+    send_key_ev(ui, ipc, SDLK_Y, SDL_KMOD_NONE);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    ok = smoke_command_id(wire, "playlist-insert-items") && strstr(wire, "\"after_item_id\":42") &&
+         strstr(wire, "\"paths\":[\"/d.wav\"]");
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: playlist move or paste failed\\n");
+    if (sockets[0] >= 0) close(sockets[0]);
+    if (sockets[1] >= 0) close(sockets[1]);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
 static bool smoke_playlist_albums(mzt_renderer *rnd) {
     int sockets[2] = {-1, -1};
     mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
@@ -4666,6 +4770,7 @@ done:
 bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                              int width, int height, const char *layout_roundtrip_path) {
     if (ui == NULL || ipc == NULL || rnd == NULL) return false;
+    if (!smoke_playlist_order(rnd)) return false;
     if (!smoke_playlist_albums(rnd)) return false;
     if (!smoke_wheel_surfaces(rnd, ipc)) return false;
     if (!smoke_ipc_instance_ids()) {

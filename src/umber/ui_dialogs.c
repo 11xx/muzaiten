@@ -270,6 +270,8 @@ enum {
     DACT_TI_ITEM_SP_INC,
     DACT_TI_RESET,
     DACT_TI_OK,
+    DACT_PL_SUBTITLE,
+    DACT_PL_METADATA_OK,
 };
 
 /* Unique combo popup identifiers */
@@ -285,6 +287,7 @@ enum {
     DCOMBO_TI_ALIGN,
     DCOMBO_TI_VERT,
     DCOMBO_TI_OVERFLOW,
+    DCOMBO_PL_SUBTITLE,
     DCOMBO_TI_META_WHEN_BASE = 40,
     DCOMBO_TASTE_SEED = 50,
     DCOMBO_RANK_KIND,
@@ -308,6 +311,9 @@ enum {
     ID_DLG_ITEM_BASE = 90100,
 };
 
+static const char *const PL_SUBTITLE_LABELS[MZT_PL_SUBTITLE_COUNT] = {
+    "Classic", "Modified timestamp", "Created timestamp", "Comment", "None"
+};
 static const char *const SHARED_SINK_KEYS[4] = {"auto", "pipewire", "pulse", "alsa"};
 static const char *const SHARED_SINK_LABELS[4] = {"Auto", "PipeWire", "PulseAudio", "ALSA"};
 static const char *const STOP_COND_LABELS[6] = {
@@ -715,6 +721,7 @@ const char *mzt_dialog_title(mzt_dialog_id id) {
     case MZT_DLG_PLAYLIST_IMPORT:    return "Import Playlist";
     case MZT_DLG_PLAYLIST_ADD:       return "Add Song";
     case MZT_DLG_PLAYLIST_ACTION:    return "Import Portable Data";
+    case MZT_DLG_PLAYLIST_METADATA:  return "Playlist Metadata Display";
     case MZT_DLG_PANEL_ORDER:        return "Panel Order";
     case MZT_DLG_COLUMN_OPTIONS:     return "Responsive Column Options";
     case MZT_DLG_PLAYBACK_RESUME:    return "Playback Resume";
@@ -749,6 +756,7 @@ bool mzt_dialog_from_name(const char *name, mzt_dialog_id *out) {
         {"scrobble-creds",     "scrobble_credentials",      MZT_DLG_SCROBBLE_CREDS},
         {"track-properties",   "track_properties",          MZT_DLG_TRACK_PROPERTIES},
         {"track-info",         "track_info_settings",       MZT_DLG_TRACK_INFO_CFG},
+        {"playlist-metadata",  "playlist_metadata",         MZT_DLG_PLAYLIST_METADATA},
         {"panel-order",        "panel_order",               MZT_DLG_PANEL_ORDER},
         {"column-options",     "responsive_column_options", MZT_DLG_COLUMN_OPTIONS},
         {"playback-resume",    "playback_resume",           MZT_DLG_PLAYBACK_RESUME},
@@ -1098,6 +1106,10 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
         d->kb_capturing = false;
         d->kb_capture_chord_first = false;
         d->rebinding_idx = -1;
+        break;
+    case MZT_DLG_PLAYLIST_METADATA:
+        d->playlist_subtitle_draft = ui->layout.playlist_subtitle;
+        (void)p6_text_input_set_text(&d->inputs[0], ui->layout.playlist_date_format);
         break;
     case MZT_DLG_TRACK_INFO_CFG:
         d->ti_selected_field = 0;
@@ -2155,6 +2167,8 @@ static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *
             w = 440.0f; h = 176.0f;
         }
         break;
+    case MZT_DLG_PLAYLIST_METADATA:
+        w = 480.0f; h = 250.0f; break;
     case MZT_DLG_PANEL_ORDER:
         w = 360.0f; h = 326.0f; break;
     case MZT_DLG_COLUMN_OPTIONS:
@@ -4502,6 +4516,32 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         break;
     }
 
+    case MZT_DLG_PLAYLIST_METADATA: {
+        gishur_box label = playlist_box(bx, y, 102.0f, 28.0f);
+        gishur_box control = playlist_box(bx + 108.0f, y, bw - 108.0f, 28.0f);
+        dlg_emit_playlist_line(ui, elem++, &label, "Metadata line", th->text_primary, bclip);
+        dlg_emit_combo(ui, elem++, &control, DCOMBO_PL_SUBTITLE, PL_SUBTITLE_LABELS[d->playlist_subtitle_draft],
+                       true, bclip, DACT_PL_SUBTITLE, 0, true);
+        if (!d->inputs[0].focused && !d->combo.open)
+            mzt_emit_border(ui, elem++, &control, 4.0f, 1.5f, th->accent, bclip);
+        label.y = control.y = y + 36.0f;
+        dlg_emit_playlist_line(ui, elem++, &label, "Date format", th->text_primary, bclip);
+        dlg_emit_input_field(ui, elem++, &control, 0, MZT_PL_DATE_DEFAULT, bclip);
+        gishur_box hint = playlist_box(bx, y + 72.0f, bw, 20.0f);
+        dlg_emit_playlist_line(ui, elem++, &hint, "Try dd/MM/yyyy or d MMM yyyy HH:mm:ss. Use 'quotes' for text.",
+                               th->text_secondary, bclip);
+        hint.y += 22.0f;
+        const char *explain = d->playlist_subtitle_draft == MZT_PL_CLASSIC
+            ? "Classic shows counts with modification dates or saved queue types."
+            : d->playlist_subtitle_draft == MZT_PL_COMMENT ? "Saved queues have no comments."
+            : d->playlist_subtitle_draft == MZT_PL_NONE ? "Track counts remain beside the names."
+            : "Saved queues use the time they were saved.";
+        dlg_emit_playlist_line(ui, elem++, &hint, explain, th->text_secondary, bclip);
+        hint.y += 22.0f;
+        if (d->notice[0]) dlg_emit_playlist_line(ui, elem++, &hint, d->notice, th->err_text, bclip);
+        y = hint.y + 20.0f;
+        break;
+    }
     case MZT_DLG_TRACK_INFO_CFG: {
         allow_body_scroll = false;
         static const char *const TI_FIELD_LABELS[6] = {"Title", "Artist", "Album", "Year", "Format", "File"};
@@ -5203,6 +5243,13 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         dlg_emit_close_btn(ui, elem++, &bcls, "Close");
         break;
     }
+    case MZT_DLG_PLAYLIST_METADATA: {
+        gishur_box cancel = playlist_box(rx - 76.0f, fy, 76.0f, fh);
+        gishur_box ok = playlist_box(rx - 158.0f, fy, 74.0f, fh);
+        dlg_emit_close_btn(ui, elem++, &cancel, "Cancel");
+        dlg_emit_btn(ui, elem++, &ok, "OK", true, false, 0U, DACT_PL_METADATA_OK, 0, 0, false);
+        break;
+    }
     case MZT_DLG_TRACK_INFO_CFG: {
         gishur_box brst = {lx, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
         dlg_emit_btn(ui, elem++, &brst, "Reset", false, false, 0U, DACT_TI_RESET, 0, 0, false);
@@ -5345,6 +5392,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     /* Transient status notice in footer (centered/left if space permits and no overlap) */
     const char *f_notice = d->notice[0] != '\0' ? d->notice
         : ((ipc != NULL && ipc->dialog_notice[0] != '\0') ? ipc->dialog_notice : "");
+    if (d->active == MZT_DLG_PLAYLIST_METADATA) f_notice = "";
     const bool playlist_dialog = d->active == MZT_DLG_PLAYLIST_ADD || d->active == MZT_DLG_PLAYLIST_ACTION;
     if (playlist_dialog && !d->notice[0] && ipc != NULL) {
         f_notice = ipc->playlist_notice_rev != d->pl_notice_seen ? ipc->playlist_notice
@@ -5501,6 +5549,14 @@ static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state
             d->combo.values[i] = i;
         }
         d->combo.selected_idx = d->scrob_kind_idx % 3;
+        break;
+    case DCOMBO_PL_SUBTITLE:
+        d->combo.count = MZT_PL_SUBTITLE_COUNT;
+        for (int i = 0; i < d->combo.count; ++i) {
+            cat_copy(d->combo.labels[i], sizeof(d->combo.labels[i]), PL_SUBTITLE_LABELS[i]);
+            d->combo.values[i] = i;
+        }
+        d->combo.selected_idx = (int)d->playlist_subtitle_draft;
         break;
     case DCOMBO_TI_ALIGN:
         d->combo.count = 3;
@@ -7085,6 +7141,40 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         dlg_submit_scrobble_creds(ui, ipc, win);
         return true;
 
+    case DACT_PL_SUBTITLE:
+        if (h->index >= 0 && h->index < MZT_PL_SUBTITLE_COUNT)
+            d->playlist_subtitle_draft = (mzt_playlist_subtitle)h->index;
+        return true;
+    case DACT_PL_METADATA_OK: {
+        const char *text = p6_text_input_text(&d->inputs[0]);
+        while (*text == ' ') ++text;
+        size_t n = strlen(text);
+        while (n && text[n - 1] == ' ') --n;
+        char format[MZT_PL_DATE_CAP] = MZT_PL_DATE_DEFAULT, pattern[MZT_PL_PATTERN_CAP];
+        if (n >= sizeof(format)) {
+            cat_copy(d->notice, sizeof(d->notice), "Date format exceeds 63 UTF-8 bytes.");
+            return true;
+        }
+        if (n) {
+            memcpy(format, text, n);
+            format[n] = '\0';
+        }
+        if (!mzt_playlist_date_pattern(format, pattern)) {
+            cat_copy(d->notice, sizeof(d->notice), "Use a date or time field and quote literal words.");
+            return true;
+        }
+        const mzt_layout_config original = ui->layout;
+        ui->layout.playlist_subtitle = d->playlist_subtitle_draft;
+        cat_copy(ui->layout.playlist_date_format, sizeof(ui->layout.playlist_date_format), format);
+        if (!mzt_ui_persist_workspace_runtime(ui)) {
+            ui->layout = original;
+            cat_copy(d->notice, sizeof(d->notice), "Could not save the workspace. Try again.");
+            return true;
+        }
+        mzt_dialogs_close(ui, win);
+        return true;
+    }
+
     /* 21. Track Info Settings (staged in draft; committed & persisted only on OK) */
     case DACT_TI_ALIGN:
         if (h->index >= 0 && h->index < 3) {
@@ -7294,6 +7384,7 @@ bool mzt_dialogs_handle_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *ip
             return true;
         }
         if (h->kind == MZT_DHIT_COMBO) {
+            if (d->active == MZT_DLG_PLAYLIST_METADATA) dlg_focus_input(ui, -1, win);
             dlg_open_combo(ui, h, st);
             return true;
         }
@@ -7552,6 +7643,25 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
         return true;
     }
 
+    if (d->active == MZT_DLG_PLAYLIST_METADATA) {
+        if (key == SDLK_TAB) {
+            dlg_focus_input(ui, d->inputs[0].focused ? -1 : 0, win);
+            return true;
+        }
+        if (!d->inputs[0].focused && (key == SDLK_DOWN || key == SDLK_UP || key == SDLK_SPACE)) {
+            for (int i = 0; i < d->hit_count; ++i) {
+                if (d->hits[i].kind == MZT_DHIT_COMBO) {
+                    dlg_open_combo(ui, &d->hits[i], NULL);
+                    break;
+                }
+            }
+            return true;
+        }
+        if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+            const mzt_dlg_hit hit = {.action_id = DACT_PL_METADATA_OK};
+            return dlg_execute_action(ui, &hit, 0.0f, ipc, win);
+        }
+    }
     if (d->active == MZT_DLG_CONFIRM_ACTION && d->confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER) {
         if (key == SDLK_TAB) {
             d->confirm_remove_selected = !d->confirm_remove_selected;

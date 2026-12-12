@@ -196,6 +196,7 @@ typedef struct mzt_playlist_info {
     char comment[256];
     int track_count;
     int64_t total_duration_ms;
+    int64_t created_at;
     int64_t updated_at;
     bool is_core;
 } mzt_playlist_info;
@@ -220,6 +221,9 @@ typedef struct mzt_playlist_track {
     int64_t item_id;
     char occurrence_id[128];
     int ordinal;
+    /* Inverse permutations between canonical and ascending date-added order. */
+    int added_rank;
+    int added_source;
     char status[24];
     char source_text[512];
     char comment[512];
@@ -1100,6 +1104,8 @@ typedef struct mzt_ipc_state {
     bool track_flags_no_learn;
     int64_t loaded_playlist_id;
     char loaded_playlist_core_id[128];
+    char playlist_basis[65];
+    uint64_t playlist_tracks_revision, playlist_tracks_serial, playlist_tracks_push;
 
     mzt_track *snapshot_tracks;
     size_t snapshot_track_count;
@@ -1498,9 +1504,10 @@ bool mzt_ipc_playlist_add_items(mzt_ipc *c, int64_t id, const char *core_id,
 bool mzt_ipc_playlist_remove_items(mzt_ipc *c, int64_t id, const char *core_id,
                                    const int64_t *item_ids, const char *const *occurrence_ids,
                                    size_t count);
-bool mzt_ipc_playlist_reorder_items(mzt_ipc *c, int64_t id, const char *core_id,
-                                    const int64_t *item_ids, const char *const *occurrence_ids,
-                                    size_t count);
+bool mzt_ipc_playlist_reorder_items(mzt_ipc *c, const mzt_playlist_info *playlist,
+                                    const int *order, size_t count);
+bool mzt_ipc_playlist_insert_items(mzt_ipc *c, const mzt_playlist_info *playlist, int after,
+                                   char (*paths)[512], size_t count);
 bool mzt_ipc_playlist_rename(mzt_ipc *c, int64_t id, const char *core_id, const char *new_name);
 bool mzt_ipc_playlist_delete(mzt_ipc *c, int64_t id, const char *core_id);
 bool mzt_ipc_snapshot_restore(mzt_ipc *c, const char *key, int play_index);

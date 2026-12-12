@@ -1,5 +1,6 @@
 #include "layout_config.h"
 #include "json.h"
+#include "p6/p6_utf8.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -9,6 +10,46 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+
+/* Compile the supported date tokens once per sidebar. Each input byte expands
+ * to at most three bytes. Only defined tokens can produce strftime directives. */
+bool mzt_playlist_date_pattern(const char *format, char pattern[MZT_PL_PATTERN_CAP]) {
+    static const struct { const char *token; const char *code; } fields[] = {
+        {"yyyy", "%Y"}, {"yy", "%y"}, {"MMMM", "%B"}, {"MMM", "%b"}, {"MM", "%m"}, {"M", "%-m"},
+        {"dddd", "%A"}, {"ddd", "%a"}, {"dd", "%d"}, {"d", "%-d"},
+        {"HH", "%H"}, {"H", "%-H"}, {"mm", "%M"}, {"m", "%-M"}, {"ss", "%S"}, {"s", "%-S"},
+    };
+    const size_t len = strlen(format);
+    if (len >= MZT_PL_DATE_CAP || p6_utf8_validate_single_line(format, len) != P6_OK) return false;
+    bool literal = false, has_field = false;
+    char *out = pattern;
+    while (*format) {
+        if (*format == '\'') {
+            if (format[1] == '\'') {
+                *out++ = '\'';
+                ++format;
+            } else {
+                literal = !literal;
+            }
+            ++format;
+        } else if (!literal && ((*format >= 'a' && *format <= 'z') || (*format >= 'A' && *format <= 'Z'))) {
+            size_t i = 0;
+            while (i < sizeof(fields) / sizeof(fields[0]) &&
+                   strncmp(format, fields[i].token, strlen(fields[i].token)) != 0) ++i;
+            if (i == sizeof(fields) / sizeof(fields[0])) return false;
+            format += strlen(fields[i].token);
+            const size_t n = strlen(fields[i].code);
+            memcpy(out, fields[i].code, n);
+            out += n;
+            has_field = true;
+        } else {
+            if (*format == '%') *out++ = '%';
+            *out++ = *format++;
+        }
+    }
+    *out = '\0';
+    return has_field && !literal;
+}
 
 static void set_default_tabs(mzt_layout_config *cfg) {
     cfg->tab_order[0] = MZT_VIEW_QUEUE;
@@ -135,6 +176,8 @@ void mzt_layout_apply_preset(mzt_layout_config *cfg, mzt_preset preset) {
     cfg->rs_queue_row_height = 18;
     cfg->playlists_list_row_height = 18;
     cfg->playlists_row_height = 20;
+    cfg->playlist_subtitle = MZT_PL_CLASSIC;
+    strcpy(cfg->playlist_date_format, MZT_PL_DATE_DEFAULT);
     cfg->search_row_pad = 16;
     cfg->files_system_mode = false;
     cfg->files_row_height = 18;
@@ -323,6 +366,8 @@ bool mzt_layout_equals(const mzt_layout_config *a, const mzt_layout_config *b) {
         a->rs_queue_row_height != b->rs_queue_row_height ||
         a->playlists_list_row_height != b->playlists_list_row_height ||
         a->playlists_row_height != b->playlists_row_height ||
+        a->playlist_subtitle != b->playlist_subtitle ||
+        strcmp(a->playlist_date_format, b->playlist_date_format) != 0 ||
         a->search_row_pad != b->search_row_pad ||
         a->files_system_mode != b->files_system_mode ||
         a->files_row_height != b->files_row_height ||

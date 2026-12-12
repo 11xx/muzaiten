@@ -3842,40 +3842,55 @@ static bool push_pl_sb_entry(mzt_ui *ui, mzt_pl_sb_kind kind, int index, int64_t
     return true;
 }
 
+static void playlist_date(char *out, size_t cap, const char *pattern, int64_t timestamp) {
+    out[0] = '\0';
+    if (timestamp <= 0) return;
+    time_t ts = (time_t)(timestamp > 100000000000LL ? timestamp / 1000LL : timestamp);
+    struct tm calendar;
+    if (localtime_r(&ts, &calendar) && !strftime(out, cap, pattern, &calendar)) out[0] = '\0';
+}
+
 static float build_playlists_sidebar_entries(mzt_ui *ui, const mzt_ipc_state *ipc,
                                              bool use_ipc_lists, float sb_h, float row_pitch) {
     ui->pl_sb_count = 0;
     int user_cnt = 0;
+    const mzt_playlist_subtitle mode = ui->layout.playlist_subtitle;
+    char pattern[MZT_PL_PATTERN_CAP];
+    if (!mzt_playlist_date_pattern(ui->layout.playlist_date_format, pattern))
+        strcpy(pattern, "%Y-%m-%d %H:%M");
+    char sub[sizeof(ui->pl_sb_entries->subtitle)];
 
     if (use_ipc_lists) {
         for (size_t i = 0U; i < ipc->playlist_count; ++i) {
-            char sub[64];
-            if (ipc->playlists[i].updated_at > 0) {
-                time_t ts = (time_t)(ipc->playlists[i].updated_at > 100000000000LL
-                                     ? ipc->playlists[i].updated_at / 1000LL
-                                     : ipc->playlists[i].updated_at);
-                struct tm tmv;
-                char tbuf[32] = "";
-                if (localtime_r(&ts, &tmv) != NULL) {
-                    strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M", &tmv);
-                }
-                snprintf(sub, sizeof(sub), "%d tracks · %s", ipc->playlists[i].track_count, tbuf);
-            } else {
-                snprintf(sub, sizeof(sub), "%d tracks", ipc->playlists[i].track_count);
+            const mzt_playlist_info *pl = &ipc->playlists[i];
+            sub[0] = '\0';
+            if (mode == MZT_PL_CLASSIC) {
+                char date[sizeof(sub) - 32U];
+                playlist_date(date, sizeof(date), pattern, pl->updated_at);
+                snprintf(sub, sizeof(sub), "%d tracks%s%s", pl->track_count, date[0] ? " · " : "", date);
+            } else if (mode == MZT_PL_COMMENT) {
+                cat_copy(sub, sizeof(sub), pl->comment);
+                for (char *p = sub; *p; ++p) if ((unsigned char)*p < ' ') *p = ' ';
+            } else if (mode == MZT_PL_MODIFIED || mode == MZT_PL_CREATED) {
+                playlist_date(sub, sizeof(sub), pattern, mode == MZT_PL_MODIFIED ? pl->updated_at : pl->created_at);
             }
-            if (!push_pl_sb_entry(ui, MZT_PL_SB_PLAYLIST, (int)i, ipc->playlists[i].id, ipc->playlists[i].track_count,
-                                  ipc->playlists[i].name, sub, ipc->playlists[i].core_id)) {
+            if (!push_pl_sb_entry(ui, MZT_PL_SB_PLAYLIST, (int)i, pl->id, pl->track_count,
+                                  pl->name, sub, pl->core_id)) {
                 break;
             }
             user_cnt++;
         }
     } else {
         for (int i = 0; i < 5; ++i) {
-            char sub[64];
-            if (DEMO_PLAYLISTS[i].iso_date != NULL) {
-                snprintf(sub, sizeof(sub), "%d tracks · %.10s", DEMO_PLAYLISTS[i].count, DEMO_PLAYLISTS[i].iso_date);
-            } else {
-                snprintf(sub, sizeof(sub), "%d tracks", DEMO_PLAYLISTS[i].count);
+            const mzt_playlist_def *pl = &DEMO_PLAYLISTS[i];
+            sub[0] = '\0';
+            if (mode == MZT_PL_CLASSIC) {
+                snprintf(sub, sizeof(sub), "%d tracks%s%.10s", pl->count, pl->iso_date ? " · " : "",
+                         pl->iso_date ? pl->iso_date : "");
+            } else if (mode == MZT_PL_MODIFIED && pl->iso_date) {
+                struct tm calendar = {.tm_isdst = -1};
+                if (strptime(pl->iso_date, "%Y-%m-%dT%H:%M:%S", &calendar))
+                    playlist_date(sub, sizeof(sub), pattern, (int64_t)mktime(&calendar));
             }
             if (!push_pl_sb_entry(ui, MZT_PL_SB_PLAYLIST, i, 0, DEMO_PLAYLISTS[i].count,
                                   DEMO_PLAYLISTS[i].name, sub, "")) {
@@ -3923,8 +3938,11 @@ static float build_playlists_sidebar_entries(mzt_ui *ui, const mzt_ipc_state *ip
             if (!ui->saved_queue_group_open[g]) continue;
             for (size_t s = 0U; s < ipc->snapshot_count; ++s) {
                 if (mzt_snapshot_group_index(ipc->snapshots[s].kind) != g) continue;
-                char sub[64];
-                snprintf(sub, sizeof(sub), "%d tracks · %s", ipc->snapshots[s].track_count, ipc->snapshots[s].kind);
+                sub[0] = '\0';
+                if (mode == MZT_PL_CLASSIC)
+                    snprintf(sub, sizeof(sub), "%d tracks · %s", ipc->snapshots[s].track_count, ipc->snapshots[s].kind);
+                else if (mode == MZT_PL_MODIFIED || mode == MZT_PL_CREATED)
+                    playlist_date(sub, sizeof(sub), pattern, ipc->snapshots[s].saved_at);
                 (void)push_pl_sb_entry(ui, MZT_PL_SB_SNAPSHOT, (int)s, 0, ipc->snapshots[s].track_count,
                                        ipc->snapshots[s].name, sub, ipc->snapshots[s].key);
             }
@@ -3949,8 +3967,9 @@ static float build_playlists_sidebar_entries(mzt_ui *ui, const mzt_ipc_state *ip
             if (!ui->saved_queue_group_open[g]) continue;
             for (int s = 0; s < 5; ++s) {
                 if (demo_snaps[s].group != g) continue;
-                char sub[64];
-                snprintf(sub, sizeof(sub), "%d tracks · %s", demo_snaps[s].tracks, demo_snaps[s].kind);
+                sub[0] = '\0';
+                if (mode == MZT_PL_CLASSIC)
+                    snprintf(sub, sizeof(sub), "%d tracks · %s", demo_snaps[s].tracks, demo_snaps[s].kind);
                 (void)push_pl_sb_entry(ui, MZT_PL_SB_SNAPSHOT, s, 0, demo_snaps[s].tracks,
                                        demo_snaps[s].name, sub, demo_snaps[s].key);
             }
@@ -4202,6 +4221,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     float vw = (isfinite(width) && width > 320.0f) ? width : 320.0f;
     float vh = (isfinite(height) && height > 240.0f) ? height : 240.0f;
 
+    mzt_playlist_sync_marks(ui, ipc);
+    ui->playlist_frame_serial = ipc->playlist_tracks_serial;
     ui->last_vw = vw;
     ui->last_vh = vh;
     ui->marquees.now_ns = mzt_visible_ns(ui);
@@ -5994,6 +6015,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                     ? (uint64_t)ipc->playlists[ent->index].id : 0,
                 .focused = !ui->playlist_items_focused && ui->pl_sb_focus_row == eidx
             };
+            if (!ent->subtitle[0]) l1.y = b.y + floorf((b.height - l1.height) * 0.5f);
             emit_label(ui, label, (uint32_t)nid, &l1, ent->label,
                           sel ? STYLE_SMALL_BOLD : STYLE_SMALL_MEDIUM, sel ? th->text_on_accent : th->text_primary,
                           false, false, pl_clip);
@@ -7933,11 +7955,14 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                     if (ui->selected_is_snapshot) {
                         if (gidx < ipc->snapshot_track_count) live_tr = &ipc->snapshot_tracks[gidx];
                     } else if (gidx < ipc->playlist_track_count) {
-                        pl_row = &ipc->playlist_tracks[gidx];
+                        int source = mzt_playlist_source_row(ui, ipc, (int)gidx);
+                        pl_row = &ipc->playlist_tracks[source];
                         live_tr = &pl_row->track;
                     }
                 } else if (gidx < (uint64_t)filtered_count) {
-                    cat_idx = ui->tmp_filtered_indices[gidx];
+                    int source = ipc->conn == MZT_CONN_DEMO && !ui->selected_is_snapshot &&
+                        ui->playlist_sort == MZT_PL_NEWEST ? filtered_count - 1 - (int)gidx : (int)gidx;
+                    cat_idx = ui->tmp_filtered_indices[source];
                     ctr = &ui->catalog.tracks[cat_idx];
                 }
             } else if (ui->view == MZT_VIEW_HISTORY) {

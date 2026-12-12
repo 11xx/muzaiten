@@ -153,7 +153,11 @@ static void ti_read_meta_order(const char *list, int order[MZT_TI_META_COUNT]) {
     memcpy(order, incoming, sizeof(incoming));
 }
 
-static void ti_sep_to_tok(const char *sep, char *encoded) {
+static const char *const playlist_subtitles[MZT_PL_SUBTITLE_COUNT] = {
+    "classic", "modified", "created", "comment", "none"
+};
+
+static void text_to_tok(const char *sep, char *encoded) {
     static const char hex[] = "0123456789abcdef";
     memcpy(encoded, "hex:", 4U);
     size_t out = 4U;
@@ -171,7 +175,7 @@ static int ti_hex_value(char digit) {
     return -1;
 }
 
-static void ti_sep_from_tok(char *separator, size_t cap, const char *tok) {
+static void text_from_tok(char *separator, size_t cap, const char *tok) {
     if (strncmp(tok, "hex:", 4U) == 0) {
         tok += 4;
         const size_t len = strlen(tok);
@@ -717,6 +721,25 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
                         out.playlists_split_sizes[0] = sp[0];
                         out.playlists_split_sizes[1] = sp[1];
                     }
+                } else if (tv == MZT_VIEW_PLAYLISTS && strcmp(k, "subtitle") == 0) {
+                    int mode = 0;
+                    while (mode < MZT_PL_SUBTITLE_COUNT && strcmp(v, playlist_subtitles[mode])) ++mode;
+                    if (mode == MZT_PL_SUBTITLE_COUNT) {
+                        set_err(err, err_cap, source_name, line_no, "invalid playlist subtitle");
+                        return false;
+                    }
+                    out.playlist_subtitle = (mzt_playlist_subtitle)mode;
+                } else if (tv == MZT_VIEW_PLAYLISTS && strcmp(k, "date-format") == 0) {
+                    char pattern[MZT_PL_PATTERN_CAP];
+                    out.playlist_date_format[0] = '\0';
+                    if (strncmp(v, "hex:", 4U) == 0)
+                        text_from_tok(out.playlist_date_format, sizeof(out.playlist_date_format), v);
+                    else if (strlen(v) < sizeof(out.playlist_date_format))
+                        strcpy(out.playlist_date_format, v);
+                    if (!mzt_playlist_date_pattern(out.playlist_date_format, pattern)) {
+                        set_err(err, err_cap, source_name, line_no, "invalid playlist date format");
+                        return false;
+                    }
                 } else if (tv == MZT_VIEW_PLAYLISTS && strcmp(k, "list-row-height") == 0) {
                     int rh = 18;
                     if (parse_int_tok(v, &rh)) out.playlists_list_row_height = clamp_i(rh, 18, 48);
@@ -907,7 +930,7 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
                         } else if (strcmp(toks[t], "ti-overflow") == 0) {
                             out.ti_overflow_scroll = (strcasecmp(eq + 1, "scroll") == 0);
                         } else if (strcmp(toks[t], "ti-sep") == 0) {
-                            ti_sep_from_tok(out.ti_separator, sizeof(out.ti_separator), eq + 1);
+                            text_from_tok(out.ti_separator, sizeof(out.ti_separator), eq + 1);
                         } else if (strcmp(toks[t], "ti-item-spacing") == 0) {
                             int isp = 1;
                             if (parse_int_tok(eq + 1, &isp)) out.ti_item_spacing = clamp_i(isp, 0, 12);
@@ -1218,7 +1241,7 @@ static size_t layout_format(const mzt_layout_config *cfg, char *out, size_t cap,
             format_columns(&b, &cfg->track_cols, "              ", builtin_base,
                            true, cfg->tracks_art_mode);
             char separator_token[sizeof(cfg->ti_separator) * 2U + 5U];
-            ti_sep_to_tok(cfg->ti_separator, separator_token);
+            text_to_tok(cfg->ti_separator, separator_token);
             db_printf(&b, "        panel right-sidebar show-track-info=%s show-queue=%s show-art=%s visible=%s queue-row-height=%d split=%d,%d,%d ti-align=%s ti-vert=%s ti-line-spacing=%d ti-line-mode=%s ti-overflow=%s ti-sep=%s ti-item-spacing=%d ti-order=%d,%d,%d,%d,%d,%d ti-visible=%d,%d,%d,%d,%d,%d ti-opacity=%d,%d,%d,%d,%d,%d ti-size=%d,%d,%d,%d,%d,%d ti-meta-visible=%d,%d,%d,%d,%d,%d,%d,%d ti-meta-when=%d,%d,%d,%d,%d,%d,%d,%d ti-meta-order=",
                       yesno(cfg->show_right_track_info),
                       yesno(cfg->show_right_queue),
@@ -1258,12 +1281,22 @@ static size_t layout_format(const mzt_layout_config *cfg, char *out, size_t cap,
             }
             db_printf(&b, "\n");
         } else if (tv == MZT_VIEW_PLAYLISTS) {
-            db_printf(&b, "    tab playlists icon=%s visible=%s split=%d,%d list-row-height=%d row-height=%d\n",
+            db_printf(&b, "    tab playlists icon=%s visible=%s split=%d,%d list-row-height=%d row-height=%d",
                       icon, vis,
                       (int)lroundf(cfg->playlists_split_sizes[0]),
                       (int)lroundf(cfg->playlists_split_sizes[1]),
                       cfg->playlists_list_row_height,
                       cfg->playlists_row_height);
+            if (!builtin_base && cfg->playlist_subtitle != MZT_PL_CLASSIC) {
+                if ((unsigned)cfg->playlist_subtitle >= MZT_PL_SUBTITLE_COUNT) return 0U;
+                db_printf(&b, " subtitle=%s", playlist_subtitles[cfg->playlist_subtitle]);
+            }
+            if (!builtin_base && strcmp(cfg->playlist_date_format, MZT_PL_DATE_DEFAULT) != 0) {
+                char encoded[sizeof(cfg->playlist_date_format) * 2U + 5U];
+                text_to_tok(cfg->playlist_date_format, encoded);
+                db_printf(&b, " date-format=%s", encoded);
+            }
+            db_printf(&b, "\n");
         } else if (tv == MZT_VIEW_SEARCH) {
             db_printf(&b, "    tab search icon=%s visible=%s row-pad=%d\n",
                       icon, vis, cfg->search_row_pad);
