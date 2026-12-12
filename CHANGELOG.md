@@ -54,6 +54,8 @@
 
 ### Reliability
 
+- Umber keeps scrobbler names and pending counts visible while fetching
+  fresh status after an action. Late replies cannot replace a newer list.
 - Umber keeps inline name and URL edits attached to the chosen scrobbler
   across refreshes and preserves changes to other fields.
 - Umber asks before removing a custom scrobbler in either History view.

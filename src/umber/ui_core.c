@@ -4981,9 +4981,10 @@ void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     mzt_history_pane *pane = mzt_ui_active_history_pane(ui);
     const char (*destinations)[96] = (const char (*)[96])pane->destinations;
     size_t dest_count = (size_t)pane->destination_count;
-    if (ui->live_history_surface != surface || ui->live_history_subtab != mzt_ui_active_history_subtab(ui) ||
-        ui->live_history_connection != st->connection_generation ||
-        ui->live_seen_scrobble_rev != st->scrobble_push_rev || ui->live_history_dirty) {
+    bool reload = ui->live_history_surface != surface || ui->live_history_dirty ||
+        ui->live_history_subtab != mzt_ui_active_history_subtab(ui) ||
+        ui->live_history_connection != st->connection_generation;
+    if (reload || ui->live_seen_scrobble_rev != st->scrobble_push_rev) {
         ui->live_history_surface = surface;
         ui->live_history_subtab = mzt_ui_active_history_subtab(ui);
         ui->live_history_connection = st->connection_generation;
@@ -4996,7 +4997,8 @@ void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         }
         (void)mzt_ipc_fetch_history(ipc, 0, 200, "", destinations, dest_count);
         (void)mzt_ipc_fetch_history_stats(ipc);
-        (void)mzt_ipc_fetch_scrobblers(ipc);
+        if (reload || st->scrobblers_requested_rev != st->scrobble_push_rev)
+            (void)mzt_ipc_fetch_scrobblers(ipc);
         return;
     }
 

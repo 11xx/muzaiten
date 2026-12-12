@@ -894,6 +894,7 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
     const bool history_error = live_v2 && (ipc->history_read == MZT_READ_ERROR ||
         ipc->history_stats_read == MZT_READ_ERROR || ipc->scrobblers_read == MZT_READ_ERROR);
     const bool scrobblers_ready = demo || (live_v2 && ipc->scrobblers_read == MZT_READ_READY);
+    const bool show_scrobblers = demo || (live_v2 && ipc->scrobblers_loaded);
     mzt_history_pane *pane = is_modal ? &ui->history_modal : &ui->history_view;
     int subtab = is_modal ? ui->history_modal_subtab : ui->history_subtab;
     bool obscured = !is_modal && mzt_has_any_overlay(ui);
@@ -955,7 +956,7 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
         mzt_emit_fill_xywh(ui, ID_VIEW_TOOLBAR, px, y + 35.0f, pw, 1.0f, 0.0f, th->hairline_dark, outer_clip);
 
         const char *dest_lbl = "All destinations";
-        int total_dests = scrobblers_ready ? (int)ipc->scrobbler_count : 0;
+        int total_dests = show_scrobblers ? (int)ipc->scrobbler_count : 0;
         if (pane->destination_count > 0) {
             if (pane->destination_count == 1) {
                 const char *sel_id = pane->destinations[0];
@@ -1213,7 +1214,7 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
         mzt_emit_fill(ui, ID_LIST_VIEWPORT, &vp, 0.0f, th->surface_content, outer_clip);
         uint16_t rclip = mzt_push_clip(ui, &vp);
 
-        int scrob_n = scrobblers_ready ? (int)ipc->scrobbler_count : 0;
+        int scrob_n = show_scrobblers ? (int)ipc->scrobbler_count : 0;
         if (scrob_n == 0) {
             bool failed = live_v2 && ipc->scrobblers_read == MZT_READ_ERROR;
             const char *message = scrobblers_ready ? "No scrobblers configured. Click Add server... to add one."
@@ -1231,7 +1232,7 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
         float row_pitch = 42.0f;
         scroll->max = fmax(0.0, (double)scrob_n * (double)row_pitch + 16.0 - (double)vp.height);
         double shown_y = fmin(fmax(scroll->y, 0.0), scroll->max);
-        if (scrobblers_ready) scroll->y = shown_y;
+        if (show_scrobblers) scroll->y = shown_y;
         float ry = vp.y + 8.0f - (float)shown_y;
         for (int r = 0; r < scrob_n; ++r) {
             const mzt_scrobbler_dest *sd = &ipc->scrobblers[r];

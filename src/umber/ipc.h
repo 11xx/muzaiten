@@ -878,6 +878,7 @@ typedef struct mzt_ipc_state {
     bool art_inval_is_global[64];
     uint64_t playlists_push_rev;
     uint64_t scrobble_push_rev;
+    uint64_t scrobblers_requested_rev;
     uint64_t extensions_push_rev;
     uint64_t ext_ready_gen;
     uint64_t radio_push_rev;

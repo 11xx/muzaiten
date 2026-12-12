@@ -3328,8 +3328,72 @@ done:
     return ok;
 }
 
+static bool smoke_scrobbler_replies(mzt_renderer *rnd, bool modal) {
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    int peer = -1;
+    bool ok = false;
+    char wire[8192], snapshot[1024];
+    umber_frame frame;
+    const char *step = "status";
+    if (!ui || !ipc || !smoke_scrobbler_peer(ipc, &peer)) goto done;
+    mzt_ui_set_view(ui, modal ? MZT_VIEW_LIBRARY : MZT_VIEW_HISTORY);
+    if (modal) (void)mzt_ui_execute_menu_action(ui, MZT_ACT_HIST_SCROBBLERS, ipc, NULL);
+    else ui->history_subtab = 1;
+    mzt_ui_sync_history(ui, ipc, mzt_now_ms());
+    (void)smoke_peer_drain(peer, ipc, NULL, 0);
+    if (!smoke_scrobbler_status(peer, ipc, scrob_a, scrob_b)) goto done;
+    uint64_t revision = st->scrobblers_revision;
+    step = "ID array and empty acknowledgement";
+    if (!mzt_ipc_scrobbler_clear_backlog(ipc) || !mzt_ipc_scrobbler_retry_pending(ipc) ||
+        !smoke_peer_drain(peer, ipc, wire, sizeof(wire))) goto done;
+    uint64_t clear = smoke_command_id(wire, "scrobbler-clear-backlog");
+    uint64_t retry = smoke_command_id(wire, "scrobbler-retry-pending");
+    if (!smoke_reply(peer, ipc, clear, "\"ok\":true,\"cleared\":3,\"destinations\":[\"a\"]") ||
+        !smoke_peer_drain(peer, ipc, wire, sizeof(wire))) goto done;
+    uint64_t first = smoke_command_id(wire, "scrobblers-status");
+    if (!first || !smoke_reply(peer, ipc, retry, "\"ok\":true,\"retried\":true,\"destinations\":[]") ||
+        st->scrobbler_count != 2 || strcmp(st->scrobblers[0].id, scrob_id_a) ||
+        st->scrobblers_revision != revision || st->scrobblers_read != MZT_READ_LOADING ||
+        !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, ID_SCROB_ROW_BASE + 2U, "A") ||
+        !smoke_frame_has_text(&frame, ID_SCROB_ROW_BASE + 12U, "B")) goto done;
+    step = "one coalesced follow-up";
+    mzt_ui_sync_history(ui, ipc, mzt_now_ms());
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (smoke_command_id(wire, "scrobblers-status") ||
+        !smoke_reply(peer, ipc, first, "\"ok\":true,\"destinations\":[]") || st->scrobbler_count != 2 ||
+        !smoke_peer_drain(peer, ipc, wire, sizeof(wire)) || strchr(wire, '\n') != wire + strlen(wire) - 1) goto done;
+    uint64_t follow = smoke_command_id(wire, "scrobblers-status");
+    step = "newest full list wins";
+    if (!follow || !mzt_ipc_fetch_scrobblers(ipc) || !smoke_peer_drain(peer, ipc, wire, sizeof(wire))) goto done;
+    snprintf(snapshot, sizeof(snapshot), "\"ok\":true,\"destinations\":[%s,%s]", scrob_b, scrob_a);
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "scrobblers-status"), snapshot) ||
+        !smoke_reply(peer, ipc, follow, "\"ok\":true,\"offline\":true,\"destinations\":[]") ||
+        st->scrobblers_offline || st->scrobbler_count != 2 || strcmp(st->scrobblers[0].name, "B")) goto done;
+    step = "invalid full list and retained refusal";
+    if (!mzt_ipc_scrobbler_retry_pending(ipc) || !smoke_peer_drain(peer, ipc, wire, sizeof(wire)) ||
+        !smoke_reply(peer, ipc, smoke_command_id(wire, "scrobbler-retry-pending"),
+                     "\"ok\":false,\"error\":\"Retry refused\"") ||
+        !smoke_scrobbler_status(peer, ipc, scrob_a, "\"id\"") || st->scrobblers_read != MZT_READ_ERROR ||
+        st->scrobbler_count != 2 || strcmp(st->scrobblers[0].name, "B") ||
+        !mzt_ipc_retry_read(ipc, MZT_READ_SCOPE_SCROBBLERS) || !smoke_peer_drain(peer, ipc, wire, sizeof(wire)) ||
+        !smoke_reply(peer, ipc, smoke_command_id(wire, "scrobblers-status"), "\"ok\":true,\"destinations\":[]") ||
+        st->scrobblers_read != MZT_READ_READY || st->scrobbler_count || !st->scrobbler_notice_is_error ||
+        strcmp(st->scrobbler_notice, "Retry refused")) goto done;
+    ok = true;
+done:
+    if (!ok) fprintf(stderr, "scrobbler replies (%s) failed at %s\n", modal ? "modal" : "view", step);
+    if (peer >= 0) close(peer);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
 bool mzt_ui_run_smoke_scrobblers(mzt_renderer *rnd) {
-    return smoke_scrobbler_edits(rnd, false) && smoke_scrobbler_edits(rnd, true);
+    return smoke_scrobbler_edits(rnd, false) && smoke_scrobbler_edits(rnd, true) &&
+           smoke_scrobbler_replies(rnd, false) && smoke_scrobbler_replies(rnd, true);
 }
 
 static bool smoke_scrobbler_removal(mzt_renderer *rnd, bool modal) {
