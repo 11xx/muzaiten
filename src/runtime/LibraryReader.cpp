@@ -10,6 +10,7 @@
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SqlUtil.h"
+#include "core/MetadataBlob.h"
 #include "domain/CoreStore.h"
 #include "domain/PortableReadBarrier.h"
 #include "domain/FilePlacementsSql.h"
@@ -794,6 +795,7 @@ struct CompactBrowseSourceRef {
     const BrowseAlbum *album = nullptr;
     qsizetype sourceIdx = 0;
     QString filename;
+    QString title;
     std::size_t origOrder = 0;
 };
 
@@ -806,13 +808,13 @@ int compareCompactSourceField(MusicSort::SortField field,
     const auto &sb = b.album->sources[b.sourceIdx];
     const auto &da = a.album->display;
     const auto &db = b.album->display;
-    const auto effectiveTitle = [](const BrowseFile &s, const QString &fn) -> const QString & {
-        return s.title.isEmpty() ? fn : s.title;
+    const auto effectiveTitle = [](const CompactBrowseSourceRef &ref) -> const QString & {
+        return ref.title.isEmpty() ? ref.filename : ref.title;
     };
     switch (field) {
     case S::Year:        return cmpInt64(yearOfQString(da.originalDate, da.date),
                                          yearOfQString(db.originalDate, db.date));
-    case S::Title:       return cmpQStringNatural(effectiveTitle(sa, a.filename), effectiveTitle(sb, b.filename));
+    case S::Title:       return cmpQStringNatural(effectiveTitle(a), effectiveTitle(b));
     case S::AlbumTitle:  return cmpQStringNatural(da.title, db.title);
     case S::AlbumArtist:
     case S::Artist:      return cmpQStringNatural(da.albumArtistName, db.albumArtistName);
@@ -1993,15 +1995,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 }
                 const qsizetype slash = src.path.lastIndexOf(u'/');
                 QString filename = slash >= 0 ? src.path.mid(slash + 1) : src.path;
-                if (!query.filter.isEmpty()) {
-                    if (!src.title.contains(query.filter, Qt::CaseInsensitive)
-                        && !album.display.title.contains(query.filter, Qt::CaseInsensitive)
-                        && !album.display.albumArtistName.contains(query.filter, Qt::CaseInsensitive)
-                        && !filename.contains(query.filter, Qt::CaseInsensitive)) {
-                        return;
-                    }
-                }
-                refs.push_back({&album, idx, std::move(filename), refs.size()});
+                refs.push_back({&album, idx, std::move(filename), src.title, refs.size()});
             };
             if (sel.matching) {
                 for (const qsizetype idx : *sel.matching) considerSource(idx);
@@ -2010,6 +2004,43 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             }
         }
 
+        // Scanner slots may lack a layout title. Use the same captured title
+        // as the displayed track before choosing the page, even on a cache miss.
+        if (query.sortField == MusicSort::SortField::Title || !query.filter.isEmpty()) {
+            std::unordered_multimap<std::string_view, std::size_t> missing;
+            for (std::size_t i = 0; i < refs.size(); ++i) {
+                const auto &ref = refs[i];
+                if (!ref.title.isEmpty()) continue;
+                const auto &id = ref.album->sources[ref.sourceIdx].file;
+                missing.emplace(std::string_view(id.constData(), static_cast<std::size_t>(id.size())), i);
+            }
+            if (!missing.empty()) {
+                requireRead(core.visitLocalFileSummaries(roots, [&](const CoreStore::LocalFileSummaryRow &row) {
+                    const auto [first, last] = missing.equal_range(row.fileId);
+                    for (auto it = first; it != last; ++it) {
+                        auto &ref = refs[it->second];
+                        const auto &src = ref.album->sources[ref.sourceIdx];
+                        if (src.version != row.placementVersion || src.path != representablePath(row.path)) continue;
+                        if (row.hasSummary) {
+                            ref.title = QString::fromUtf8(row.title.data(), static_cast<qsizetype>(row.title.size()));
+                        } else if (!row.archive.empty()) {
+                            const auto bytes = QByteArray::fromRawData(reinterpret_cast<const char *>(row.archive.data()),
+                                static_cast<qsizetype>(row.archive.size()));
+                            const auto decoded = MetadataBlob::decodeChecked(bytes, row.archiveSize, 256 * 1024);
+                            if (decoded) ref.title = MetadataBlob::summarizeCaptured(*decoded, ref.filename).title;
+                        }
+                    }
+                }, cancelled));
+            }
+            if (!query.filter.isEmpty()) {
+                std::erase_if(refs, [&](const CompactBrowseSourceRef &ref) {
+                    return !ref.title.contains(query.filter, Qt::CaseInsensitive)
+                        && !ref.album->display.title.contains(query.filter, Qt::CaseInsensitive)
+                        && !ref.album->display.albumArtistName.contains(query.filter, Qt::CaseInsensitive)
+                        && !ref.filename.contains(query.filter, Qt::CaseInsensitive);
+                });
+            }
+        }
         const int total = static_cast<int>(refs.size());
         result.totalCount = total;
         const auto [start, end] = computeSliceBounds(total, query);
