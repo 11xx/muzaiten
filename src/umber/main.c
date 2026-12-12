@@ -1,3 +1,4 @@
+#include "access_host.h"
 #include "desktop_control.h"
 #include "ipc.h"
 #include "layout_config.h"
@@ -295,6 +296,7 @@ typedef struct cli_opts {
     int height;
     bool has_window_size;
     bool demo_fixture;
+    const char *protocol_path;
     bool sheet_demo_state;
     bool inspector;
     bool studio;
@@ -317,8 +319,8 @@ typedef struct cli_opts {
 } cli_opts;
 
 static void print_usage(const char *prog) {
-    fprintf(stderr,
-            "Usage: %s [options]\n"
+    fprintf(stderr, "Usage: %s [options]\n", prog);
+    fputs(
             "  --socket, --runtime-socket <path> AF_UNIX path to Muzaiten runtime IPC socket\n"
             "  --state-root <dir>                Combined Muzaiten profile root (or MUZAITEN_STATE_ROOT)\n"
             "  --data-dir <dir>                  Override Muzaiten data directory\n"
@@ -328,6 +330,7 @@ static void print_usage(const char *prog) {
             "  --dev-state                       Use <cwd>/dev-state profile root\n"
             "  --no-start-runtime                Do not auto-spawn sibling muzaiten-runtime\n"
             "  --no-tray                         Disable StatusNotifierItem system tray icon\n"
+            "  --protocol <absolute-path>        Serve local agent requests in a private directory\n"
             "  --demo-fixture                    Run with built-in offline Classic fixture\n"
             "  --backend auto|cpu|vulkan         Presentation backend (default: auto)\n"
             "  --adaptive-glass                  Opt in to adaptive frame-budget glass governor (default: off)\n"
@@ -344,7 +347,8 @@ static void print_usage(const char *prog) {
             "  --search-query <text>             Initial search query text\n"
             "  --open-menu <0..9>                Open top menu dropdown by index\n"
             "  --open-popover <name>             Open floating popover (volume|heart|ext|details)\n"
-            "  --open-dialog <name>              Open modal dialog by name (playback-profile|stop-after|...)\n"
+            "  --open-dialog <name>              Open modal dialog by name (playback-profile|stop-after|...)\n", stderr);
+    fputs(
             "  --sheet, --open-sheet none|settings|auth  Initial modal sheet (default: none)\n"
             "  --sheet-demo-state                Populate deterministic sheet state for offscreen renders\n"
             "  --font <path>                     Override primary sans TrueType font\n"
@@ -372,7 +376,7 @@ static void print_usage(const char *prog) {
             "  --verbose                         Emit structured startup, IPC, playback, and WSI diagnostics to stderr\n"
             "  --bench-frames <N>                Run N synthetic sub-pixel scroll frames across views and print BENCH_JSON\n"
             "  --version                         Print build version and exit\n",
-            prog);
+            stderr);
 }
 
 static bool parse_size_arg(const char *s, int *out_w, int *out_h) {
@@ -430,6 +434,12 @@ static bool parse_args(int argc, char **argv, cli_opts *o) {
             o->dev_state = true;
         } else if (strcmp(a, "--no-start-runtime") == 0) {
             o->no_start_runtime = true;
+        } else if (strcmp(a, "--protocol") == 0) {
+            if (o->protocol_path || i + 1 >= argc || argv[i + 1][0] != '/') {
+                fprintf(stderr, "--protocol requires one absolute socket path\n");
+                return false;
+            }
+            o->protocol_path = argv[++i];
         } else if (strcmp(a, "--no-tray") == 0) {
             o->no_tray = true;
         } else if ((strcmp(a, "--capture") == 0 || strcmp(a, "--offscreen-shot") == 0 ||
@@ -1234,6 +1244,10 @@ int main(int argc, char **argv) {
                       opts.smoke_pins || opts.smoke_studio);
     bool offscreen_only = (opts.offscreen_shot != NULL || opts.dump_umbf != NULL ||
                            opts.bench_frames > 0 || any_smoke);
+    if (opts.protocol_path && offscreen_only) {
+        fprintf(stderr, "--protocol requires an interactive session\n");
+        return 2;
+    }
     bool hosted_pins_smoke = opts.smoke_pins && opts.bench_frames == 0 &&
         !opts.smoke_ipc && !opts.smoke_layout && !opts.smoke_sheets && !opts.smoke_studio;
     char why[256] = "";
@@ -1247,7 +1261,13 @@ int main(int argc, char **argv) {
     bool persist_session = !offscreen_only && !opts.demo_fixture && !headless_video_driver(video_hint);
     if (persist_session && (!opts.socket_path || !*opts.socket_path)) {
         mzt_desktop_result result = mzt_desktop_acquire(&paths);
-        if (result != MZT_DESKTOP_OWNER) return result == MZT_DESKTOP_RAISED ? 0 : 1;
+        if (result != MZT_DESKTOP_OWNER) {
+            if (opts.protocol_path && result == MZT_DESKTOP_RAISED) {
+                fprintf(stderr, "The existing desktop owns this profile. No agent socket was opened.\n");
+                return 1;
+            }
+            return result == MZT_DESKTOP_RAISED ? 0 : 1;
+        }
     }
     mzt_session_state session;
     bool has_session = mzt_session_load(&paths, &session);
@@ -1658,6 +1678,12 @@ int main(int argc, char **argv) {
         mzt_renderer_set_wake_callback(rnd, handle_renderer_wake, &wake_ctx);
     }
 
+    mzt_access_host access_host;
+    bool access_ok = mzt_access_host_open(&access_host, ui, ipc, win, opts.protocol_path);
+    if (!access_ok) {
+        running = false;
+        stop_runtime_on_quit = mzt_ipc_owns_runtime(ipc);
+    }
     while (running) {
         if (!mzt_renderer_studio_ready(rnd)) {
             SDL_PumpEvents();
@@ -1675,6 +1701,9 @@ int main(int argc, char **argv) {
             break;
         }
 
+        /* Dispatch only before processing the next batch of input and runtime
+         * updates. Rebuild after an action before either transport may act again. */
+        if (!dirty && !have_waited_event && mzt_access_host_pump(&access_host)) dirty = true;
         while (true) {
             SDL_Event ev;
             if (have_waited_event) {
@@ -1682,6 +1711,10 @@ int main(int argc, char **argv) {
                 have_waited_event = false;
             } else if (!ush_event_poll_coalesced(&ev_q, &ev)) {
                 break;
+            }
+            if (access_host.wake_event && ev.type == access_host.wake_event) {
+                if (!dirty && mzt_access_host_pump(&access_host)) dirty = true;
+                continue;
             }
             if (ev.type == SDL_EVENT_QUIT) {
                 running = false;
@@ -1789,6 +1822,7 @@ int main(int argc, char **argv) {
                 }
             } else if (ev.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED || ev.type == SDL_EVENT_WINDOW_MOVED) {
                 if (win != NULL && ev.window.windowID == main_win_id) {
+                    if (access_host.tree) dirty = true;
                     cur_geom = mzt_renderer_geometry(rnd);
                     if (cur_geom.logical_w > 0 && cur_geom.logical_h > 0) {
                         win_w = cur_geom.logical_w;
@@ -1942,6 +1976,10 @@ int main(int argc, char **argv) {
         }
         if (drawable && !prev_drawable) dirty = true;
         prev_drawable = drawable;
+        if (!drawable || !window_visible) {
+            mzt_access_host_withdraw(&access_host);
+            (void)mzt_access_host_pump(&access_host);
+        }
 
         bool popout_retry = mzt_studio_bridge_retry_popout(studio);
         if (!window_visible && !popout_retry && !mzt_studio_bridge_popout_open(studio)) {
@@ -2071,8 +2109,16 @@ int main(int argc, char **argv) {
                 }
                 (void)mzt_studio_bridge_process_pending_shot(studio, ui, rnd, &uf);
                 (void)mzt_studio_bridge_update_thumb(studio, ui, rnd, &uf, vp_wi, vp_hi);
-                mzt_renderer_draw_for_geometry(rnd, &uf, &snap, false, meaningful);
+                bool submitted = mzt_renderer_draw_for_geometry(rnd, &uf, &snap, false, meaningful);
                 draw_busy = mzt_renderer_last_was_busy(rnd);
+                if (submitted && !draw_busy) {
+                    mzt_access_host_publish(&access_host, st, (int)lroundf(app_w), (int)lroundf(app_h),
+                                            slay.is_framed ? (int)lroundf(slay.canvas_rect.x) : 0,
+                                            slay.is_framed ? (int)lroundf(slay.canvas_rect.y) : 0,
+                                            !mzt_ui_needs_continuous_frames(ui) && !mzt_ui_has_pending_async_work(ui));
+                } else {
+                    mzt_access_host_withdraw(&access_host);
+                }
                 last_uf = uf;
                 if (mzt_renderer_studio_ready(rnd)) {
                     mzt_ui_post_draw_scrub(ui);
@@ -2087,6 +2133,8 @@ int main(int argc, char **argv) {
                         mzt_renderer_start_async_vulkan(rnd);
                     }
                 }
+            } else {
+                mzt_access_host_withdraw(&access_host);
             }
             double frame_end_ms = mzt_now_ms();
             if (st->is_playing) last_play_tick_ms = frame_end_ms;
@@ -2152,10 +2200,12 @@ int main(int argc, char **argv) {
                 if (until_second < idle_wait_ms) idle_wait_ms = until_second;
             }
             idle_wait_ms = mzt_marquee_wait_ms(ui, idle_wait_ms);
+            idle_wait_ms = mzt_access_host_wait_ms(&access_host, idle_wait_ms);
             if (idle_wait_ms > 0) have_waited_event = ush_event_wait_coalesced(&waited_event, idle_wait_ms);
         }
     }
 
+    mzt_access_host_close(&access_host);
     /* Retire wake callback synchronously before leaving wake_ctx scope or destroying host. */
     mzt_renderer_set_wake_callback(rnd, NULL, NULL);
     if (opts.verbose) {
@@ -2201,5 +2251,5 @@ int main(int argc, char **argv) {
     mzt_studio_bridge_destroy(studio);
     mzt_ui_destroy(ui);
     mzt_renderer_destroy(rnd);
-    return 0;
+    return access_ok ? 0 : 1;
 }

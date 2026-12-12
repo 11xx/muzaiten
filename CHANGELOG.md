@@ -4,6 +4,10 @@
 
 ### Added
 
+- Expose Umber desktop navigation, focus, selection and actions through Linux
+  accessibility services. An optional private socket lets local agents inspect
+  and operate the same visible controls.
+
 - Navigate the menu bar with F10 and open the focused item's context menu
   with Shift+F10. Use Tab and Shift+Tab to reach transport and seek controls.
 - Add individual shortcuts or chords and confirm reassignments. Menu hints

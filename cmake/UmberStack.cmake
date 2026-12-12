@@ -47,6 +47,7 @@ function(muzaiten_configure_vendored_c_target target)
     )
 endfunction()
 
+pkg_check_modules(USH_JSON_C QUIET IMPORTED_TARGET json-c)
 if(MUZAITEN_USE_SYSTEM_UMBER_STACK)
     if(DEFINED ENV{HOME} AND EXISTS "$ENV{HOME}/.local/lib/pkgconfig")
         if(DEFINED ENV{PKG_CONFIG_PATH} AND NOT "$ENV{PKG_CONFIG_PATH}" STREQUAL "")
@@ -79,6 +80,9 @@ if(MUZAITEN_USE_SYSTEM_UMBER_STACK)
 
     add_library(muzaiten_umber_shell_host INTERFACE)
     target_link_libraries(muzaiten_umber_shell_host INTERFACE PkgConfig::UMBER_SHELL_HOST)
+    if(USH_JSON_C_FOUND)
+        target_link_libraries(muzaiten_umber_shell_host INTERFACE PkgConfig::USH_JSON_C)
+    endif()
     add_library(muzaiten::umber_shell_host ALIAS muzaiten_umber_shell_host)
 
     if(MUZAITEN_UMBER_DEV_TOOLS)
@@ -302,10 +306,13 @@ else()
         pthread
     )
 
+    pkg_check_modules(USH_ATSPI QUIET atspi-2)
     add_library(muzaiten_vendored_ush_plat STATIC
         "${_ush_dir}/src/plat/ush_sha256.c"
         "${_ush_dir}/src/plat/ush_xdg.c"
         "${_ush_dir}/src/plat/ush_state_file.c"
+        "${_ush_dir}/src/plat/ush_atspi.c"
+        "${_ush_dir}/src/plat/ush_protocol.c"
         "${_ush_dir}/src/plat/ush_portal.c"
         "${_ush_dir}/src/plat/ush_tray.c"
         "${_ush_dir}/src/plat/ush_fonts.c"
@@ -318,6 +325,8 @@ else()
     target_compile_definitions(muzaiten_vendored_ush_plat PRIVATE
         USH_HAVE_FONTCONFIG=$<BOOL:${FONTCONFIG_FOUND}>
         USH_HAVE_SDBUS=$<BOOL:${SYSTEMD_FOUND}>
+        USH_HAVE_ATSPI=$<BOOL:${USH_ATSPI_FOUND}>
+        USH_HAVE_JSON_C=$<BOOL:${USH_JSON_C_FOUND}>
     )
     target_link_libraries(muzaiten_vendored_ush_plat PUBLIC
         muzaiten_vendored_umber
@@ -326,6 +335,12 @@ else()
         pthread
         ${CMAKE_DL_LIBS}
     )
+    if(USH_ATSPI_FOUND)
+        target_include_directories(muzaiten_vendored_ush_plat SYSTEM PRIVATE ${USH_ATSPI_INCLUDE_DIRS})
+    endif()
+    if(USH_JSON_C_FOUND)
+        target_link_libraries(muzaiten_vendored_ush_plat PUBLIC PkgConfig::USH_JSON_C)
+    endif()
     if(FONTCONFIG_FOUND)
         target_link_libraries(muzaiten_vendored_ush_plat PUBLIC PkgConfig::FONTCONFIG)
     endif()

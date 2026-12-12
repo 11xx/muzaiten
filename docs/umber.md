@@ -108,6 +108,39 @@ muzaiten-umber --socket "$XDG_RUNTIME_DIR/muzaiten-12345678.sock" --no-start-run
 muzaiten-umber --demo-fixture
 ```
 
+### Accessibility and local automation
+
+On Linux, the native accessibility bridge uses libsystemd and the atspi-2 headers.
+Visible controls expose names, roles, bounds, selection and keyboard focus. A
+modal surface owns the accessible controls until it closes. An unregistered
+desktop does not build a control tree unless an agent connection was requested.
+
+The optional json-c transport accepts Mahaf desktop protocol requests. Enable
+it explicitly on a new instance with an unused absolute socket path in a private
+directory. The socket has mode 0600 and accepts local peers with the same user
+ID. A connected agent can use the controls of this instance, including actions
+with persistent effects. Use the offline demo for automation experiments.
+
+```sh
+dir=$(mktemp -d "$XDG_RUNTIME_DIR/muzaiten.XXXXXXXX")
+muzaiten-umber --demo-fixture --no-start-runtime --no-tray --view queue --protocol "$dir/gui.sock" &
+```
+
+An installed Mahaf client can use `mahaf-gui-protocol --socket "$dir/gui.sock" hello`,
+then `tree`, `activate 'frame/tab[search]'` and `type search/query 'Miles'`.
+A raw client sends one UTF-8 JSON request per line. Begin with
+`{"id":1,"op":"hello","protocol":"mahaf-protocol/1"}`. The reply lists available
+and unsupported operations. Inspect the latest frame with `inspect.tree`,
+`inspect.node` or `inspect.layout`. Use the returned node ID and revision for
+state-dependent actions. A stale revision requires a fresh inspection.
+
+The action families are `act.activate`, `act.focus`, `act.text`, `act.key`,
+`act.pointer` and `act.scroll`. Observe focus and navigation with `observe.events`
+and wait for settled state with `observe.rest`. Protected editor contents are
+excluded. A hidden window has no interactive targets. Frame capture, command
+inspection, environment overrides and saved scenarios are outside this host's
+advertised capabilities. The socket is removed on clean shutdown.
+
 ### CLI flags
 
 | Flag | Purpose |
@@ -118,6 +151,7 @@ muzaiten-umber --demo-fixture
 | `--dev-state` | Use `<cwd>/dev-state` as the combined profile root |
 | `--no-start-runtime` | Do not auto-spawn sibling `muzaiten-runtime` when no socket is listening |
 | `--no-tray` | Disable the StatusNotifierItem system tray icon (window close quits directly) |
+| `--protocol <path>` | Serve local agent requests on a private Unix socket during an interactive session |
 | `--demo-fixture` | Run offline against the built-in Classic demo dataset |
 | `--backend auto\|cpu\|vulkan` | Presentation backend (default: `auto`, direct Vulkan WSI swapchain on desktop displays with graceful fallback) |
 | `--wait-vulkan` | In `auto` mode, wait for Vulkan handoff before completing an offscreen capture |

@@ -3417,6 +3417,7 @@ void printGuiUsage()
         "\n"
         "Umber only:\n"
         "  --no-start-runtime      disable automatic runtime startup for the profile\n"
+        "  --protocol PATH         serve local agent controls on a private Unix socket\n"
         "  --socket PATH           alias for --runtime-socket PATH\n"
         "\n"
         "The selected desktop executable (muzaiten-desktop or muzaiten-umber) is found beside muzaiten or on PATH.\n",

@@ -67,6 +67,8 @@ Neither desktop starts one at that path.
 - **Umber only** accepts `--no-start-runtime` to disable automatic startup
   when the profile runtime is absent. It still checks for an existing
   desktop. `--socket PATH` is an alias for `--runtime-socket PATH`.
+  Use `--protocol PATH` for a separate [local agent socket](umber.md#accessibility-and-local-automation)
+  on an interactive Umber instance.
 
 `status` adds an `output:` line when the chosen output is missing (waiting,
 or playing through the system output) or cannot be used by the transport.
