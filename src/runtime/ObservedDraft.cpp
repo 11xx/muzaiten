@@ -5,6 +5,7 @@
 #include "musicdata/TypeId.h"
 #include "player/PlayerCore.h"
 #include "runtime/ObservedPlaylists.h"
+#include "runtime/ObservedPlayback.h"
 
 #include <QCryptographicHash>
 #include <QJsonDocument>
@@ -76,11 +77,25 @@ Object fromTrack(const Track &track, const QString &id, const ServiceRoutingTabl
             {"title"_L1, display.title.isEmpty() ? track.filename : display.title},
             {"artist"_L1, display.artistName}, {"album"_L1, display.albumTitle},
             {"duration_ms"_L1, display.durationMs}};
-    if (!track.isPublicExtensionListing() && track.hasServiceSource()) {
-        row.insert("source_account"_L1, track.extensionListing ? track.extensionListing->ownerAccount
-                                                              : track.extensionConnectionId);
-        row.insert("source_extension"_L1, ref ? ref->extensionId
-                   : track.extensionListing ? track.extensionListing->ownerExtension : QString{});
+    if (track.hasServiceSource()) {
+        const auto extension = ref ? ref->extensionId
+            : track.extensionListing ? track.extensionListing->ownerExtension : QString{};
+        row.insert("source_extension"_L1, extension);
+        row.insert("source_account"_L1, QString{});
+        if (routing && !extension.isEmpty()) {
+            const auto owner = ObservedPlayback::activeProvider(*routing, extension);
+            const auto route = routing->routeTrack(track);
+            const auto media = MediaRef::fromUri(route.uri);
+            // Only a proven playback route can turn a live connection into a
+            // durable account pin. Queue entries have no catalogue generation.
+            if (owner && media && route.status == ServiceRouteResult::Status::Routed
+                && route.extensionId == extension && media->extensionId == extension
+                && route.connectionId == owner->activeConnectionId && media->item == trackKey(track)) {
+                row.insert("source_account"_L1, owner->activeAccountId);
+                row.insert("queue_source"_L1, true);
+                row.insert("item"_L1, media->item);
+            }
+        }
     }
     return row;
 }
@@ -163,7 +178,8 @@ bool advancePrefix(Object &draft, const Object &current)
         || base["local"_L1].toBool() || next.size() < previous.size()
         || (!base["ordering"_L1].toString().isEmpty() && current["ordering"_L1] != base["ordering"_L1])
         || current["title"_L1] != base["title"_L1]
-        || current["local"_L1].toBool() || current["generation"_L1] != base["generation"_L1]) return false;
+        || current["local"_L1].toBool() || base["account"_L1].toString().isEmpty()
+        || current["account"_L1] != base["account"_L1] || current["extension"_L1] != base["extension"_L1]) return false;
     Array prefix;
     for (qsizetype i = 0; i < previous.size(); ++i) {
         const auto old = previous[i].toObject(), row = next[i].toObject();
@@ -214,7 +230,11 @@ void QueueSession::linkObserved(const QJsonObject &record, const QStringList &oc
     auto draft = load(m_state, draftKey(id));
     if (draft.isEmpty()) draft = cleanDraft(record);
     else if (!advancePrefix(draft, record)) return;
-    const auto items = draft.value("base"_L1).toObject()["items"_L1].toArray();
+    // Saved playback selects by draft occurrence and position. A catalogue
+    // selection describes the service page and may include deleted rows or
+    // precede a move. Keep that queue independent of a conflicting draft.
+    const auto items = draft.value("items"_L1).toArray();
+    if (!exactOccurrences && items != record["items"_L1].toArray()) return;
     Object links, tracks;
     QHash<QString, int> positions;
     QHash<QString, QList<int>> withoutKey;
@@ -274,11 +294,14 @@ QString QueueSession::appendObservedPage(const ObservedPlaylists &store, const Q
     const auto parent = store.read(id, revision);
     const auto session = page["session"_L1].toObject();
     const auto root = page["item"_L1].toObject()["source"_L1].toObject();
-    if (parent.isEmpty() || parent["latest_observation"_L1] != revision
+    const auto routing = m_serviceRouting ? m_serviceRouting() : nullptr;
+    if (!routing || !ObservedPlayback::bindObservation(page, *routing)
+        || parent.isEmpty() || parent["latest_observation"_L1] != revision
         || parent["local"_L1].toBool() || parent["complete"_L1].toBool() || parent["recovery"_L1].toBool()
         || parent["collection_kind"_L1] == "generated"_L1
         || parent["extension"_L1] != session["extension_id"_L1]
-        || parent["account"_L1] != session["connection_id"_L1]
+        || parent["account"_L1] != page["account_pin"_L1]
+        || parent["connection_id"_L1] != session["connection_id"_L1]
         || parent["generation"_L1] != session["connection_generation"_L1]
         || parent["service"_L1] != root["service"_L1] || parent["key"_L1] != root["key"_L1]
         || parent["item"_L1].toObject()["source"_L1].toObject()["item"_L1] != root["item"_L1]
@@ -420,7 +443,13 @@ void QueueSession::restoreObservedQueue()
 
 void QueueSession::unlinkObservedQueue()
 {
-    if (!hasObservedLink()) return;
+    // A changed queue identity or a torn restore cannot retain the link.
+    if (!detachObservedQueue()) m_observed = m_savedObserved = {};
+}
+
+bool QueueSession::detachObservedQueue()
+{
+    if (!hasObservedLink()) return true;
     syncObservedQueue();
     auto draft = m_observed;
     draft.remove("queue"_L1);
@@ -429,10 +458,13 @@ void QueueSession::unlinkObservedQueue()
     draft.remove("tracks"_L1);
     const auto key = draftKey(observedId());
     if (version(draft) == version(draft.value("base"_L1).toObject()) && !draft.contains("undo"_L1)) draft = {};
-    if (!save(m_state, key, draft) || !m_state.removeSetting(u"queue.observed"_s))
+    if (!save(m_state, key, draft) || !m_state.removeSetting(u"queue.observed"_s)) {
         emit failed(u"Could not save the playlist draft"_s);
+        return false;
+    }
     m_observed = m_savedObserved = {};
     emit sourceChanged();
+    return true;
 }
 
 void QueueSession::projectObservedQueue(const QString &actor)
@@ -513,10 +545,32 @@ QJsonObject QueueSession::observedDiff(const ObservedPlaylists &store, const Obj
     out.insert("title"_L1, title);
     out.insert("hunks"_L1, hunks);
     out.insert("can_undo"_L1, draft.contains("undo"_L1));
-    if (action == "read"_L1) return out;
+    const auto latest = current["latest_observation"_L1].toString();
+    const bool canFollow = !outdated && !linked && hunks.isEmpty() && current["local"_L1].toBool()
+        && !current["independent"_L1].toBool() && !latest.isEmpty();
+    if (action == "read"_L1) {
+        if (canFollow) {
+            const auto source = store.read(target, latest);
+            if (source["complete"_L1].toBool() && !source["recovery"_L1].toBool()
+                && source["collection_kind"_L1] == "finite"_L1) {
+                out.insert("follow_observation"_L1, latest);
+                out.insert("follow_title"_L1, source["title"_L1]);
+                out.insert("follow_count"_L1, source["count"_L1]);
+            }
+        }
+        return out;
+    }
     if (token != args["diff_token"_L1].toString()) return stale();
+    if (action == "follow"_L1) {
+        if (!canFollow || args["observation"_L1] != latest) return stale();
+        const auto saved = store.follow(target, current["revision"_L1].toString(), latest, &reason);
+        if (saved.isEmpty()) return error(reason, u"playlist-error"_s);
+        emit playlistItemsChanged();
+        if (!save(m_state, draftKey(target), {})) return error(u"Playlist updated. Reload the draft."_s);
+        return observedDiff(store, {{"id"_L1, target}}, actor);
+    }
     if (action == "detach"_L1 && linked) {
-        unlinkObservedQueue();
+        if (!detachObservedQueue()) return error(u"Could not save the playlist draft"_s, u"playlist-error"_s);
         return {{"accepted"_L1, true}};
     }
     if (outdated && action != "reset"_L1 && action != "fork"_L1) return stale();

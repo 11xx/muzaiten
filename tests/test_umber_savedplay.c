@@ -55,7 +55,7 @@ static void activate(const char *prefix, int index) {
     assert(0);
 }
 
-#define SOURCE "\"extension\":\"provider\",\"account\":\"one\",\"generation\":2,\"service\":\"svc\",\"key\":\"P\""
+#define SOURCE "\"extension\":\"provider\",\"account\":\"pin-a\",\"live_connection\":\"one\",\"generation\":2,\"service\":\"svc\",\"key\":\"P\""
 #define ROOT "\"item\":{\"kind\":\"playlist\",\"source\":{\"service\":\"svc\",\"item\":\"playlist\",\"key\":\"P\"}}"
 #define RECORD "\"id\":\"saved\",\"title\":\"Songs\",\"revision\":\"r1\",\"collection_kind\":\"finite\",\"complete\":false," SOURCE "," ROOT
 #define ROWS "\"items\":[{\"title\":\"Song\",\"occurrence_id\":\"first\"},{\"title\":\"Missing\",\"playable\":\"unplayable\",\"occurrence_id\":\"gone\"},{\"title\":\"Song\",\"occurrence_id\":\"last\"}]"

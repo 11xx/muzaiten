@@ -54,12 +54,6 @@ int main(int argc, char **argv)
                   {"item", Object{{"kind", "playlist"}, {"title", "Mix"},
                                   {"source", Object{{"service", "music"}, {"item", "playlist"}, {"key", "PL"}}}}},
                   {"items", Array{track, missing, track}}, {"total_count", 3}, {"has_more", false}};
-    const auto saved = store.observe(detail);
-    const auto rows = saved["items"].toArray();
-    CHECK(rows.size() == 3 && !rows[0].toObject().contains("path") && !rows[0].toObject().contains("action"));
-    const auto edited = store.commit(saved["id"].toString(), saved["revision"].toString(), {rows[2], rows[1], rows[0]});
-    const auto copy = store.fork("Restored", edited["items"].toArray());
-    CHECK(copy["independent"].toBool() && copy["account"].toString().isEmpty());
     ExtensionRouteEntry provider;
     provider.id = "provider";
     provider.valid = provider.enabled = provider.usesConnections = provider.grantedMediaResolve = true;
@@ -68,6 +62,16 @@ int main(int argc, char **argv)
     provider.activeAccountId = "account";
     provider.accountPinsByConnection.insert("connection", "account");
     auto routing = ServiceRoutingTable::build({provider});
+    CHECK(store.observe(detail).isEmpty());
+    detail.insert("account_pin", "forged");
+    CHECK(ObservedPlayback::bindObservation(detail, *routing));
+    const auto saved = store.observe(detail);
+    const auto rows = saved["items"].toArray();
+    CHECK(rows.size() == 3 && !rows[0].toObject().contains("path") && !rows[0].toObject().contains("action"));
+    const auto edited = store.commit(saved["id"].toString(), saved["revision"].toString(), {rows[2], rows[1], rows[0]});
+    const auto copy = store.fork("Restored", edited["items"].toArray());
+    CHECK(copy["independent"].toBool() && copy["account"].toString().isEmpty());
+    CHECK(saved["account"] == "account" && rows[0].toObject()["source_account"] == "account");
     std::optional<ExtensionCatalogue::Session> live = ExtensionCatalogue::Session{"provider", "fingerprint", 4, {"connection", 2}};
     auto ready = [&](const Track &) { return live; };
     const auto play = [&](const Object &record, QString occurrence = {}) {
@@ -84,6 +88,8 @@ int main(int argc, char **argv)
     CHECK(selected->tracks[0].path == MediaRef{"provider", "delivery"}.toUri());
     CHECK(selected->tracks[0].extensionConnectionId == "connection");
     live->connection.generation = 3;
+    CHECK(play(copy) && play(edited));
+    live->connection.generation = 0;
     CHECK(!play(copy));
     live->connection = {"other", 2};
     CHECK(!play(edited));
@@ -92,13 +98,55 @@ int main(int argc, char **argv)
     live = ExtensionCatalogue::Session{"provider", "fingerprint", 5, {"connection", 2}};
     provider.accountPinsByConnection.clear();
     routing = ServiceRoutingTable::build({provider});
-    CHECK(!play(copy));
+    CHECK(!play(copy) && !ObservedPlayback::bindObservation(detail, *routing));
     auto detached = items.at(0).toObject();
     detached.remove("source_generation");
     provider.accountPinsByConnection.insert("connection", "account");
     routing = ServiceRoutingTable::build({provider});
     CHECK(!play(store.fork("Detached", {detached})));
+    auto queued = detached;
+    queued.remove("listing");
+    queued.insert("item", "subject");
+    queued.insert("queue_source", true);
+    CHECK(play(store.fork("Queue addition", {queued})));
+    queued.insert("source_account", "other");
+    CHECK(!play(store.fork("Other account", {queued})));
     CHECK(!play(store.fork("File", {Object{{"kind", "track"}, {"path", "/unverified"}, {"title", "File"}}})));
+
+    const auto reconnect = [&](QString connection, QString account) {
+        provider.activeConnectionId = connection;
+        provider.activeAccountId = account;
+        provider.accountPinsByConnection.insert(connection, account);
+        routing = ServiceRoutingTable::build({provider});
+        live->connection = {connection, 1};
+        detail.insert("session", Object{{"extension_id", "provider"}, {"connection_id", connection},
+                                         {"connection_generation", 1}});
+    };
+    auto retired = detail;
+    reconnect("c2", "other");
+    CHECK(!play(edited) && !play(copy) && !ObservedPlayback::bindObservation(retired, *routing));
+    CHECK(ObservedPlayback::bindObservation(detail, *routing));
+    const auto other = store.observe(detail);
+    CHECK(play(other) && other["id"] != saved["id"]);
+    const auto count = store.list().size();
+    reconnect("c3", "account");
+    const auto restored = play(edited);
+    CHECK(!play(other) && play(copy) && restored && restored->tracks[0].extensionConnectionId == "c3");
+    CHECK(ObservedPlayback::bindObservation(detail, *routing));
+    CHECK(store.observe(detail)["id"] == saved["id"] && store.list().size() == count);
+    CHECK(store.lookup("music", "account", "PL")["revision"] == edited["revision"]);
+    CHECK(store.read(saved["id"].toString(), saved["revision"].toString())["items"].toArray() == rows);
+    CHECK(!play(store.fork("Mixed", {rows[0], other["items"].toArray()[0]})));
+    auto mismatched = other;
+    mismatched.insert("items", rows);
+    CHECK(!play(mismatched));
+    provider.grantedMediaResolve = false;
+    routing = ServiceRoutingTable::build({provider});
+    CHECK(!play(copy));
+    provider.grantedMediaResolve = true;
+    provider.accountPinsByConnection.insert("c3", "other");
+    routing = ServiceRoutingTable::build({provider});
+    CHECK(!play(copy) && !ObservedPlayback::bindObservation(detail, *routing));
 
     Database db("savedplay-lib");
     PlaylistDatabase playlists("savedplay-pl");

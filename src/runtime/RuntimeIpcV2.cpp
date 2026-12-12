@@ -5798,11 +5798,9 @@ struct PlaylistAccount {
 
 std::optional<PlaylistAccount> playlistAccount(const ExtensionStatus &status, const ServiceRoutingTable &routing)
 {
-    const auto route = routing.extension(status.id);
-    if (!route || !routing.observationOwnersReady() || !extensionCanInvokeActions(status.state)
-        || !status.granted.contains(u"playlists.write"_s) || !route->usesConnections
-        || route->activeConnectionId.isEmpty() || route->activeAccountId.isEmpty()
-        || route->accountAuthExpired || route->accountPinsByConnection.value(route->activeConnectionId) != route->activeAccountId)
+    const auto route = ObservedPlayback::activeProvider(routing, status.id);
+    if (!route || !extensionCanInvokeActions(status.state) || !status.granted.contains(u"playlists.write"_s)
+        || status.currentFingerprint.isEmpty() || status.currentFingerprint != status.approvedFingerprint)
         return {};
     const auto playlist = status.serviceItemFor(u"playlist");
     for (const auto &readiness : status.readiness) {
@@ -5958,9 +5956,8 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
         for (const auto &status : host->extensions()) {
             if (source.value(u"extension"_s) != status.id) continue;
             const auto account = playlistAccount(status, *routing);
-            if (account && source.value(u"account"_s) == account->connection.id
-                && source.value(u"service"_s) == account->service
-                && source.value(u"generation"_s).toInteger() == account->connection.generation)
+            if (account && source.value(u"account"_s) == account->account
+                && source.value(u"service"_s) == account->service)
                 destinations.append(playlistDestination(*account, status));
         }
     } else if (!commit) {
@@ -6017,8 +6014,7 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
         if (!review->preview.isEmpty()) {
             const auto sameSource = [&](const QJsonObject &source) {
                 return source.value(u"complete"_s).toBool() && source.value(u"id"_s) == review->preview.value(u"id"_s)
-                    && source.value(u"extension"_s) == account.extension && source.value(u"account"_s) == account.connection.id
-                    && source.value(u"generation"_s).toInteger() == account.connection.generation
+                    && source.value(u"extension"_s) == account.extension && source.value(u"account"_s) == account.account
                     && source.value(u"service"_s) == account.service && source.value(u"key"_s) == review->playlist;
             };
             auto projection = self->handleObservedDiff(review->preview);
@@ -6029,16 +6025,12 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
                 const auto basis = store.read(id);
                 if (basis.isEmpty() || projection.value(u"diff_token"_s) != review->preview.value(u"diff_token"_s))
                     return false;
-                // A saved head can outlive a partial or differently bound read.
-                // Only the store has the current history pointer.
+                // A partial refresh cannot revoke an intact saved basis. The
+                // full independent service read must match every occurrence.
                 projection.remove(u"latest_observation"_s);
                 if (capture) {
-                    const auto latest = basis.value(u"latest_observation"_s).toString();
-                    if (latest.isEmpty()) return false;
-                    if (latest != basis.value(u"revision"_s)) {
-                        const auto observed = store.read(id, latest);
-                        if (!sameSource(observed) || observed.value(u"collection_kind"_s) != u"finite"_s) return false;
-                    }
+                    if (!sameSource(basis) || basis.value(u"collection_kind"_s) != u"finite"_s
+                        || basis.value(u"latest_observation"_s).toString().isEmpty()) return false;
                     review->basis = basis;
                     review->projection = projection;
                 }
@@ -6137,7 +6129,7 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
             const auto &target = review->account;
             // Pass only dates supplied by this read. The archive distinguishes
             // new date evidence from dates retained on earlier occurrences.
-            const auto saved = store.preserveRemote(target.extension, target.connection.id, target.connection.generation,
+            const auto saved = store.preserveRemote(target.extension, target.account, target.connection.generation,
                                                     target.service, full);
             const auto recoveryId = saved.value(u"id"_s).toString();
             const auto recoveryRevision = saved.value(u"revision"_s).toString();
@@ -6147,14 +6139,14 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
             if (review->mode == u"selected") review->basis.insert(u"latest_observation"_s, recoveryRevision);
             if (!current(false) || host->activeConnectionId(target.extension) != target.connection.id) return (*send)(stale);
             host->applyExtensionPlaylistDiff(target.extension, review->playlist, full.revision, review->plan.ops,
-                [host, review, bound, send, recoveryId, recoveryRevision](Async::Result<ExtensionPlaylistApplyResult> applied) {
+                [self, host, review, current, store, bound, send, recoveryId, recoveryRevision](Async::Result<ExtensionPlaylistApplyResult> applied) {
                     auto uncertain = makeError(u"Could not verify the remote edit. Check the playlist and local recovery copy before reviewing again."_s,
                                                u"playlist_edit_uncertain"_s);
                     uncertain.insert(u"recovery_id"_s, recoveryId);
                     uncertain.insert(u"recovery_revision"_s, recoveryRevision);
                     if (!bound()) return (*send)(uncertain);
                     readRemotePlaylist(host, review->account, review->playlist,
-                        [review, bound, send, applied = std::move(applied), uncertain, recoveryId, recoveryRevision]
+                        [self, review, current, store, bound, send, applied = std::move(applied), uncertain, recoveryId, recoveryRevision]
                         (ExtensionPlaylistDetail after, Async::Error failure) {
                             if (!bound() || !failure.isEmpty()) return (*send)(uncertain);
                             const auto &plan = review->plan;
@@ -6172,6 +6164,27 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
                                     outcome.insert(u"error"_s, u"The playlist changed, but differs from the plan. Check the service and local recovery copy."_s);
                                 return (*send)(outcome);
                             }
+                            // The service write has succeeded. A subsequent local failure
+                            // must never invite a second submission of the same operations.
+                            const bool selected = plan.mode == u"selected";
+                            bool reconciled = false;
+                            if (selected && current(false)) {
+                                auto local = review->preview;
+                                local.insert(u"action"_s, u"apply"_s);
+                                const auto savedDraft = self->handleObservedDiff(local);
+                                reconciled = !savedDraft.contains(u"error"_s) && savedDraft.contains(u"diff_token"_s);
+                            }
+                            const auto &owner = review->account;
+                            const auto verified = store.preserveRemote(owner.extension, owner.account,
+                                owner.connection.generation, owner.service, after, nullptr, owner.connection.id);
+                            if (!verified.isEmpty()) self->notifyPlaylistsChanged();
+                            const auto summary = verified.isEmpty()
+                                ? u"Verified on the service. Reload to save the service version. Do not resend."_s
+                                : selected && !reconciled
+                                ? u"Verified on the service. The local draft needs review. Do not resend."_s
+                                : plan.switchOnly() ? u"Verified Manual order. Review again to plan moves."_s
+                                : selected ? u"Verified and saved the selected changes locally."_s
+                                : u"Verified the updated playlist on the service."_s;
                             (*send)({{u"verified"_s, true}, {u"revision"_s, after.revision}, {u"ordering"_s, after.ordering},
                                 {u"remote_playlist"_s, review->playlist}, {u"remote_revision"_s, review->before.revision},
                                 {u"queue_revision"_s, static_cast<qint64>(review->revision)}, {u"review_id"_s, review->id},
@@ -6182,8 +6195,8 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
                                 {u"removed"_s, plan.removed}, {u"title"_s, after.title},
                                 {u"recovery_id"_s, recoveryId}, {u"recovery_revision"_s, recoveryRevision},
                                 {u"replan_required"_s, plan.switchOnly()},
-                                {u"summary"_s, plan.switchOnly() ? u"Verified Manual order. Review again to plan moves."_s
-                                    : u"Verified the updated playlist on the service."_s}});
+                                {u"verified_observation"_s, verified.value(u"revision"_s)},
+                                {u"draft_reconciled"_s, reconciled}, {u"summary"_s, summary}});
                         });
                 }, target.connection.id, review->plan.readded > 0);
         });
@@ -7565,7 +7578,12 @@ void RuntimeIpcV2::observeCatalogueResult(const QJsonObject &result)
     auto route = m_catalogueRoutes.find(QUuid::fromString(result.value(QStringLiteral("route_id")).toString()));
     if (route == m_catalogueRoutes.end()) return;
     const auto previous = route->detailQuery.cursor.isNull() ? QString{} : route->observedRevision;
-    const auto record = ObservedPlaylists(m_core.m_stores.profile()).observe(result, &error, previous);
+    auto observation = result;
+    if (!ObservedPlayback::bindObservation(observation, *m_core.serviceRouting())) {
+        route->observedRevision.clear();
+        return;
+    }
+    const auto record = ObservedPlaylists(m_core.m_stores.profile()).observe(observation, &error, previous);
     route->observedRevision = record.value(QStringLiteral("revision")).toString();
     if (record.isEmpty()) {
         qWarning() << "Could not save playlist observation:" << error;
@@ -7578,13 +7596,22 @@ QJsonObject RuntimeIpcV2::handleObservedPlaylists(const QJsonObject &args, const
 {
     using namespace Qt::StringLiterals;
     const ObservedPlaylists store(m_core.m_stores.profile());
+    const auto withConnection = [routing = m_core.serviceRouting()](QJsonObject record) {
+        const auto provider = ObservedPlayback::activeProvider(*routing, record.value("extension"_L1).toString());
+        if (provider && record.value("account"_L1) == provider->activeAccountId
+            && provider->services.contains(record.value("service"_L1).toString()))
+            record.insert("live_connection"_L1, provider->activeConnectionId);
+        return record;
+    };
     const auto action = args.value(QStringLiteral("action")).toString();
     const auto id = args.value(QStringLiteral("id")).toString();
     const auto revision = args.value(QStringLiteral("revision")).toString();
     QString error;
     QJsonObject result;
     if (action == QLatin1String("list")) {
-        result.insert(QStringLiteral("playlists"), store.list(&error));
+        QJsonArray playlists;
+        for (const auto &entry : store.list(&error)) playlists.append(withConnection(entry.toObject()));
+        result.insert(QStringLiteral("playlists"), playlists);
     } else if (action == QLatin1String("history") && !id.isEmpty()) {
         result.insert(QStringLiteral("playlists"), store.history(id, &error));
     } else if (action == QLatin1String("read")) {
@@ -7594,6 +7621,7 @@ QJsonObject RuntimeIpcV2::handleObservedPlaylists(const QJsonObject &args, const
                                   args.value(QStringLiteral("account")).toString(),
                                   args.value(QStringLiteral("key")).toString(), &error);
         }
+        result = withConnection(result);
     } else if (action == QLatin1String("recover") && !id.isEmpty() && !revision.isEmpty()) {
         const auto selected = store.read(id, revision, &error);
         if (!selected.isEmpty()) {
@@ -7623,13 +7651,24 @@ QJsonObject RuntimeIpcV2::handleObservedPlaylists(const QJsonObject &args, const
         const auto draft = handleObservedDiff({{"id"_L1, id}, {"action"_L1, "read"_L1}}, actor);
         if (draft["stale"_L1].toBool(true) || draft["revision"_L1] != revision)
             return makeError(u"Review the existing playlist draft before playing."_s, u"stale-precondition"_s);
-        const auto selection = ObservedPlayback::select(current, revision, occurrence, *m_core.serviceRouting(),
+        const auto selection = ObservedPlayback::select(draft, revision, occurrence, *m_core.serviceRouting(),
             [this](const Track &track) {
                 return m_core.m_extensions->readyTrackSession(track, u"media.resolve"_s);
             });
         if (!selection)
             return makeError(u"Track or account unavailable. Open the matching provider and refresh the playlist."_s,
                              u"unplayable-playlist-item"_s);
+        // Unavailable source rows can stay outside the projection. Never
+        // silently skip a draft addition without an admitted playback route.
+        const QSet<qsizetype> playable(selection->rows.cbegin(), selection->rows.cend());
+        for (const auto &value : draft["hunks"_L1].toArray()) {
+            const auto change = value.toObject();
+            if (change["kind"_L1] == "add"_L1 && !playable.contains(change["to"_L1].toInt(-1)))
+                return makeError(u"Review unavailable additions before playing this draft."_s,
+                                 u"unplayable-playlist-item"_s);
+        }
+        if (!m_core.m_queueSession->detachObservedQueue())
+            return makeError(u"Could not save the playlist draft."_s, u"playlist-error"_s);
         auto receipt = m_core.submitQueueTracks(selection->tracks, AppCore::QueuePlacement::Replace,
                                                 true, selection->start, actor);
         if (!receipt.contains("error"_L1)) {

@@ -22,9 +22,10 @@ public:
     QJsonObject commit(const QString &id, const QString &expectedRevision, const QJsonArray &items,
                        QString *error = nullptr, const QString &title = {}) const;
     QJsonObject fork(const QString &title, const QJsonArray &items, QString *error = nullptr) const;
+    QJsonObject follow(const QString &id, const QString &head, const QString &observation, QString *error) const;
     QJsonObject preserveRemote(const QString &extension, const QString &account, qint64 generation,
                                const QString &service, const ExtensionPlaylistDetail &detail,
-                               QString *error = nullptr) const;
+                               QString *error = nullptr, const QString &verifiedConnection = {}) const;
     QJsonObject exportMzt(const QString &id, const QString &revision = {}, QString *error = nullptr) const;
 
 private:

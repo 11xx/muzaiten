@@ -54,6 +54,8 @@ public:
     const QSet<QString> &generatedOccurrenceIds() const { return m_generatedIds; }
     QString observedId() const;
     bool hasObservedLink() const { return !m_observed.isEmpty(); }
+    // Save the linked draft while the queue still describes the user's edits.
+    bool detachObservedQueue();
     void linkObserved(const QJsonObject &record, const QStringList &occurrenceKeys,
                       const QVector<qsizetype> &sourceRows = {}, bool exactOccurrences = false);
     QString appendObservedPage(const ObservedPlaylists &store, const QString &id, const QString &revision,

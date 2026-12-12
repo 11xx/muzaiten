@@ -75,7 +75,7 @@ const char *mzt_observed_extension_id(const mzt_ipc_state *st) {
         const mzt_json *r = mzt_json_at(rows, i);
         const mzt_json *source = mzt_json_get(mzt_json_get(r, "item"), "source");
         if (!strcmp(mzt_obs_text(r, "extension"), st->ext_active_id) &&
-            !strcmp(mzt_obs_text(r, "account"), st->ext_connection_id) &&
+            !strcmp(mzt_obs_text(r, "live_connection"), st->ext_connection_id) &&
             !strcmp(mzt_obs_text(r, "service"), st->ext_detail_root.service) &&
             !strcmp(mzt_obs_text(r, "key"), st->ext_detail_root.key) &&
             !strcmp(mzt_obs_text(source, "item"), st->ext_detail_root.item_type) &&
@@ -161,10 +161,12 @@ static void observed_sync(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st) {
     const bool new_detail = live && (o->detail_serial != st->ext_detail_serial ||
                                       strcmp(o->route, st->ext_route_id));
     if (o->requested && !new_detail && o->connection == st->connection_generation &&
-        o->push == st->playlists_push_rev && o->seen_refresh == o->refresh) return;
+        o->push == st->playlists_push_rev && o->extensions_push == st->extensions_push_rev &&
+        o->seen_refresh == o->refresh) return;
     o->requested = true;
     o->connection = st->connection_generation;
     o->push = st->playlists_push_rev;
+    o->extensions_push = st->extensions_push_rev;
     o->seen_refresh = o->refresh;
     if (live) {
         o->detail_serial = st->ext_detail_serial;
@@ -180,7 +182,7 @@ static void observed_sync(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st) {
 
 static bool observed_visit(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, const mzt_json *record) {
     const char *ext = mzt_obs_text(record, "extension");
-    const char *account = mzt_obs_text(record, "account");
+    const char *account = mzt_obs_text(record, "live_connection");
     const mzt_json *root = mzt_json_get(record, "item");
     const mzt_json *source = mzt_json_get(root, "source");
     const char *service = mzt_obs_text(source, "service");

@@ -4,6 +4,7 @@
 #include "playback/PlaybackBackend.h"
 #include "player/PlayerCore.h"
 #include "runtime/ObservedPlaylists.h"
+#include "extensions/ServiceRouting.h"
 #include "runtime/QueueSession.h"
 
 #include <QCoreApplication>
@@ -48,7 +49,8 @@ Object row(const QString &key, const QString &occurrence)
 Object detail(const Array &rows, bool more)
 {
     return {{"kind", "item"}, {"collection_kind", "finite"}, {"ordering", "manual"},
-            {"session", Object{{"extension_id", "music"}, {"connection_id", "one"}, {"connection_generation", 1}}},
+            {"account_pin", "one"},
+            {"session", Object{{"extension_id", "music"}, {"connection_id", "c1"}, {"connection_generation", 1}}},
             {"item", Object{{"kind", "playlist"}, {"title", "Mix"},
                              {"source", Object{{"service", "music"}, {"item", "playlist"}, {"key", "PL"}}}}},
             {"items", rows}, {"total_count", 4}, {"has_more", more}};
@@ -83,6 +85,16 @@ int main(int argc, char **argv)
     AppPaths::Profile profile;
     profile.data = dir.filePath("data");
     ObservedPlaylists store(profile);
+    const auto routing = [](QString connection, QString pin) {
+        ExtensionRouteEntry p;
+        p.id = "music";
+        p.valid = p.enabled = p.usesConnections = true;
+        p.services = {"music"};
+        p.activeConnectionId = connection;
+        p.activeAccountId = pin;
+        p.accountPinsByConnection.insert(connection, pin);
+        return ServiceRoutingTable::build({p});
+    };
     Database db("draft-lib");
     PlaylistDatabase playlists("draft-pl");
     auto missing = row("unavailable", "missing");
@@ -109,6 +121,9 @@ int main(int argc, char **argv)
         auto tail = row("tail", "tail");
         tail.insert("added_at_ms", 1700000000123LL);
         tail.insert("release", Object{{"title", "Recorded release"}});
+        session.setServiceRoutingProvider([&] { return routing("c1", "two"); });
+        CHECK(session.appendObservedPage(store, id, source["revision"].toString(), detail({tail}, false), {}, {}).isEmpty());
+        session.setServiceRoutingProvider([&] { return routing("c1", "one"); });
         const auto accepted = session.appendObservedPage(store, id, source["revision"].toString(),
             detail({tail}, false), {player.queue().last().queueOccurrenceId}, {0});
         const auto archive = store.read(id);
@@ -174,7 +189,105 @@ int main(int argc, char **argv)
     CHECK(session.observedDiff(store, request(changes, "reset"))["title"] == "Concurrent");
     CHECK(store.read(id, source["revision"].toString())["count"].toInt() == 3);
 
+    // Distinct occurrences of the same recording must survive replay in
+    // draft order, even when a non-playing row occupies a source position.
+    const auto replay = store.fork("Replay", {original[0], missing, original[2], row("tail", "tail")});
+    const auto replayId = replay["id"].toString();
+    const auto baseRows = replay["items"].toArray();
+    CHECK(!replayId.isEmpty() && baseRows.size() == 4);
+    const auto occurrence = [&](int i) { return baseRows[i].toObject()["occurrence_id"].toString(); };
+    const auto readReplay = [&] { return session.observedDiff(store, {{"id", replayId}}); };
+    const auto startReplay = [&] {
+        session.markQueueAsSpontaneous();
+        player.resetQueue({track("same"), track("same"), track("tail")}, 0);
+        session.linkObserved(replay, {occurrence(0), occurrence(2), occurrence(3)}, {0, 2, 3}, true);
+    };
+    startReplay();
+    CHECK(session.observedId() == replayId);
+    auto edited = session.observedDiff(store, request(readReplay(), "remove", {{"index", 0}}));
+    edited = session.observedDiff(store, request(edited, "move", {{"index", 2}, {"to", 0}}));
+    CHECK(edited["items"].toArray() == Array{baseRows[3], baseRows[1], baseRows[2]});
+    session.markQueueAsSpontaneous();
+    player.resetQueue({track("tail"), track("same")}, 0);
+    session.linkObserved(replay, {occurrence(3), occurrence(2)}, {0, 2}, true);
+    CHECK(session.observedId() == replayId);
+    player.removeRows({1});
+    CHECK(readReplay()["items"].toArray() == Array{baseRows[3], baseRows[1]});
+
+    // A catalogue replay of the original rows cannot adopt conflicting
+    // edits. A subsequent native removal belongs only to the fresh queue.
+    session.markQueueAsSpontaneous();
+    player.resetQueue({track("same"), track("same"), track("tail")}, 0);
+    session.linkObserved(replay, {"first", "second", "tail"}, {0, 2, 3});
+    CHECK(!session.hasObservedLink());
+    player.removeRows({2});
+    CHECK(readReplay()["items"].toArray() == Array{baseRows[3], baseRows[1]});
+    CHECK(readReplay()["can_undo"].toBool());
+
+    // A move alone conflicts too, even though every service key matches.
+    const auto reset = session.observedDiff(store, request(readReplay(), "reset"));
+    const auto moved = session.observedDiff(store, request(reset, "move", {{"index", 3}, {"to", 0}}));
+    CHECK(!hunks(moved, "move").isEmpty());
+    session.markQueueAsSpontaneous();
+    player.resetQueue({track("same"), track("same"), track("tail")}, 0);
+    session.linkObserved(replay, {"first", "second", "tail"}, {0, 2, 3});
+    CHECK(!session.hasObservedLink());
+    player.removeRows({1});
+    CHECK(readReplay()["items"] == moved["items"]);
+
+    // Detach before either form of Clear. Even a pending removal that
+    // hasn't reached the save timer belongs in the retained draft.
+    for (bool keepCurrent : {false, true}) {
+        CHECK(session.observedDiff(store, request(readReplay(), "reset"))["items"].toArray() == baseRows);
+        startReplay();
+        CHECK(session.observedId() == replayId);
+        player.removeRows({1});
+        CHECK(session.detachObservedQueue());
+        if (keepCurrent) player.clearKeepingCurrent();
+        else player.clearAll();
+        CHECK(!session.hasObservedLink() && player.queue().size() == (keepCurrent ? 1 : 0));
+        session.saveQueueState();
+        const auto retained = readReplay();
+        CHECK(!retained["linked"].toBool() && retained["can_undo"].toBool());
+        CHECK(retained["items"].toArray() == Array{baseRows[0], baseRows[1], baseRows[3]});
+        CHECK(hunks(retained, "remove").size() == 1);
+        CHECK(session.observedDiff(store, request(retained, "undo"))["items"].toArray() == baseRows);
+    }
+
+    // Explicit removals can intentionally exhaust the playable projection
+    // and then the draft itself. Both remain editable and undoable.
+    startReplay();
+    player.removeRows({0, 1, 2});
+    CHECK(player.queue().isEmpty() && session.hasObservedLink());
+    CHECK(readReplay()["items"].toArray() == Array{baseRows[1]});
+    const auto empty = session.observedDiff(store, request(readReplay(), "remove", {{"index", 0}}));
+    CHECK(empty["items"].toArray().isEmpty() && hunks(empty, "remove").size() == 4);
+    CHECK(session.observedDiff(store, request(empty, "undo"))["items"].toArray() == Array{baseRows[1]});
+    CHECK(session.detachObservedQueue());
+
+    // A pending edit belongs to the stable account, including when a
+    // replacement connection starts again at generation one.
+    auto visit = [&](QString connection, int generation, bool more) {
+        auto rows = original;
+        if (!more) rows.append(row("tail", "tail"));
+        auto page = detail(rows, more);
+        page.insert("account_pin", "stable");
+        page.insert("session", Object{{"extension_id", "music"}, {"connection_id", connection},
+                                      {"connection_generation", generation}});
+        return store.observe(page);
+    };
+    const auto initial = visit("a", 2, true);
+    const auto readDraft = [&] { return session.observedDiff(store, {{"id", initial["id"]}}); };
+    CHECK(hunks(session.observedDiff(store, request(readDraft(), "remove", {{"index", 0}})), "remove").size() == 1);
+    const auto entire = visit("a", 3, false);
+    CHECK(entire["complete"].toBool() && !readDraft()["stale"].toBool() && readDraft()["items"].toArray().size() == 3);
+    CHECK(visit("a", 4, false)["revision"] == entire["revision"]);
+    CHECK(visit("returned", 1, false)["revision"] == entire["revision"]);
+    CHECK(!readDraft()["stale"].toBool() && hunks(readDraft(), "remove").size() == 1);
+
     auto noKeys = detail({row("same", ""), missing, row("same", "")}, true);
+    noKeys.insert("account_pin", "second");
+    session.setServiceRoutingProvider([&] { return routing("two", "second"); });
     noKeys.insert("session", Object{{"extension_id", "music"}, {"connection_id", "two"}, {"connection_generation", 1}});
     const auto independent = store.observe(noKeys);
     player.resetQueue({track("same"), track("same")}, 0);

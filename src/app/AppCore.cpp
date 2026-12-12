@@ -74,6 +74,7 @@
 #include "scrobble/ScrobbleBackfill.h"
 #include "runtime/QueueSession.h"
 #include "runtime/ObservedPlaylists.h"
+#include "runtime/ObservedPlayback.h"
 #include "runtime/LocalCatalogue.h"
 #include <QScopeGuard>
 #include "runtime/OutputController.h"
@@ -6611,6 +6612,8 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
                                                     const QVector<qsizetype> &sourceRows = {}) {
         if (m_shutdownStarted) return reject(QStringLiteral("Runtime is shutting down."));
         if (tracks.isEmpty()) return reject(QStringLiteral("Selected items have no playable source."));
+        if (placement == QueuePlacement::Replace && !m_queueSession->detachObservedQueue())
+            return reject(QStringLiteral("Could not save the playlist draft."));
         if (placement != QueuePlacement::Replace) {
             if (!m_queueSession->hasObservedLink()) m_queueSession->markQueueAsSpontaneous();
             m_queueSession->setPlaylistMirrorSuppressed(true);
@@ -6683,7 +6686,9 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
         if (placement == QueuePlacement::Replace && selection.detail && !observedRevision.isEmpty() && selection.continuationDetailRef
             && selection.continuationDetailKind == SubjectKind::Playlist) {
             const auto &ref = *selection.continuationDetailRef;
-            observed = ObservedPlaylists(m_stores.profile()).lookup(ref.service, selection.session.connection.id, ref.key);
+            const auto provider = ObservedPlayback::activeProvider(*directRouting, selection.session.extension);
+            if (provider && provider->activeConnectionId == selection.session.connection.id)
+                observed = ObservedPlaylists(m_stores.profile()).lookup(ref.service, provider->activeAccountId, ref.key);
             if (observed.value(QStringLiteral("extension")).toString() != selection.session.extension
                 || observed.value(QStringLiteral("latest_observation")) != observedRevision)
                 observed = {};
@@ -6693,8 +6698,7 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
                 cont->observedSession = selection.session;
             }
             // A row coordinate proves identity only in the selected source revision.
-            if (observed.value(QStringLiteral("generation")).toInteger() != selection.session.connection.generation
-                || (observed.value(QStringLiteral("revision")) != observedRevision && occurrenceKeys.contains(QString{})))
+            if (observed.value(QStringLiteral("revision")) != observedRevision && occurrenceKeys.contains(QString{}))
                 observed = {};
         }
         submitTracks(std::move(tracks), placement, mappedStart, std::move(cont), observed, occurrenceKeys, sourceRows);
@@ -8690,6 +8694,8 @@ QJsonObject AppCore::installServiceRadio(QVector<Track> tracks, QString seedPath
             || m_extensions->readyTrackSession(current, QStringLiteral("catalogue")) == session);
     QJsonObject receipt;
     if (keep) {
+        if (!m_queueSession->detachObservedQueue())
+            return {{QStringLiteral("error"), QStringLiteral("Could not save the playlist draft.")}};
         stopRadio();
         m_queueSession->pushQueueSnapshotToBacklog(
             m_queueSession->captureCurrentQueueSnapshot(QStringLiteral("radio")));
@@ -9624,6 +9630,9 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
         };
     }
     if (command == QLatin1String("queue-clear")) {
+        if (!m_queueSession->detachObservedQueue())
+            return error(QStringLiteral("Could not save the playlist draft."), QStringLiteral("playlist-error"));
+        clearDynamicQueueContinuation();
         if (args.value(QStringLiteral("keep_current")).toBool(false)) {
             m_player->clearKeepingCurrent(effectiveActor);
         } else {
@@ -9674,6 +9683,8 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
         const int boundary = args.value(QStringLiteral("boundary")).toInt(-1);
         const bool recordUndo = args.value(QStringLiteral("record_undo")).toBool(true);
         if (!derived) {
+            if (!m_queueSession->detachObservedQueue())
+                return error(QStringLiteral("Could not save the playlist draft."), QStringLiteral("playlist-error"));
             m_output->invalidatePendingTransport();
             m_playbackStateKeeper->invalidateResume();
         }

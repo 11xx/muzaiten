@@ -82,8 +82,8 @@ static void activate(const char *prefix) {
 }
 
 #define ROOT "\"item\":{\"kind\":\"playlist\",\"source\":{\"service\":\"svc\",\"item\":\"playlist\",\"key\":\"K\"}}"
-#define A "{\"id\":\"A\",\"account\":\"one\",\"service\":\"svc\",\"key\":\"K\",\"extension\":\"provider\",\"title\":\"Same\"," ROOT "}"
-#define B "{\"id\":\"B\",\"account\":\"two\",\"service\":\"svc\",\"key\":\"K\",\"extension\":\"provider\",\"title\":\"Same\"," ROOT "}"
+#define A "{\"id\":\"A\",\"account\":\"pin-a\",\"live_connection\":\"one\",\"service\":\"svc\",\"key\":\"K\",\"extension\":\"provider\",\"title\":\"Same\"," ROOT "}"
+#define B "{\"id\":\"B\",\"account\":\"pin-b\",\"live_connection\":\"two\",\"service\":\"svc\",\"key\":\"K\",\"extension\":\"provider\",\"title\":\"Same\"," ROOT "}"
 #define LIST(x, y) "{\"ok\":true,\"playlists\":[" x "," y ",{\"id\":\"copy\",\"independent\":true,\"title\":\"Local\"}]}"
 
 int main(void) {
@@ -128,7 +128,7 @@ int main(void) {
     draw();
     assert(!ui->vis_row_count && !find("playlists/recover", 0));
     reply(command("observed-playlists", "read", "A", ""), "{\"ok\":true,\"id\":\"A\",\"revision\":\"a2\",\"title\":\"Same\","
-          "\"account\":\"one\",\"service\":\"svc\",\"extension\":\"provider\",\"key\":\"K\"," ROOT ","
+          "\"account\":\"pin-a\",\"live_connection\":\"one\",\"service\":\"svc\",\"extension\":\"provider\",\"key\":\"K\"," ROOT ","
           "\"total_count\":150,\"items\":[{\"title\":\"Song\",\"occurrence_id\":\"x\"},"
           "{\"title\":\"Song\",\"occurrence_id\":\"y\",\"playable\":\"unplayable\"}]}");
     reply(command("observed-playlists", "history", "A", ""), "{\"ok\":true,\"playlists\":[{\"id\":\"A\",\"revision\":\"a2\"},"

@@ -1,12 +1,12 @@
 /* Shared playlist dialog. Only controls from the current reply may issue an edit. */
 typedef enum edit_page {
-    EDIT_CHANGES, EDIT_TRACKS, EDIT_QUEUE, EDIT_RESET, EDIT_DETACH, EDIT_SAVED, EDIT_DETACHED,
+    EDIT_CHANGES, EDIT_TRACKS, EDIT_QUEUE, EDIT_RESET, EDIT_DETACH, EDIT_FOLLOW, EDIT_SAVED, EDIT_DETACHED,
     EDIT_ACCOUNTS, EDIT_TARGETS, EDIT_REVIEW, EDIT_LOSS, EDIT_RESULT
 } edit_page;
 
 enum edit_operation {
     EDIT_CHECK, EDIT_RECOMMEND, EDIT_SHOW, EDIT_READ, EDIT_APPLY, EDIT_REVERT,
-    EDIT_FORK, EDIT_RENAME, EDIT_UNDO, EDIT_DISCARD, EDIT_UNLINK,
+    EDIT_FORK, EDIT_RENAME, EDIT_UNDO, EDIT_RESUME, EDIT_DISCARD, EDIT_UNLINK,
     EDIT_UP, EDIT_DOWN, EDIT_REMOVE, EDIT_ADD, EDIT_REMOTE, EDIT_ACCOUNT, EDIT_TARGET,
     EDIT_NEXT, EDIT_MODE, EDIT_CONFIRM, EDIT_READD, EDIT_BACK, EDIT_GENERATED, EDIT_SELECTED
 };
@@ -320,6 +320,12 @@ static void edit_activate(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state 
         r.action = "rename";
         break;
     case EDIT_UNDO: r.action = "undo"; break;
+    case EDIT_RESUME:
+        if (e->page != EDIT_FOLLOW) return;
+        r.action = "follow";
+        r.target = workflow_text(draft, "follow_observation");
+        if (!*r.target) return;
+        break;
     case EDIT_DISCARD:
         if (e->page != EDIT_RESET) return;
         r.action = "reset";
@@ -470,6 +476,14 @@ static void edit_local_view(edit_layout *l, const mzt_json *data, const mzt_ipc_
     }
     edit_note(l, mzt_arena_printf(ui, "%s   %s", workflow_text(data, "title"),
         edit_flag(data, "linked") ? "Linked to Queue" : "Local draft"), false);
+    if (e->page == EDIT_FOLLOW) {
+        edit_note(l, mzt_arena_printf(ui, "Use %s (%d tracks) and follow future service changes?",
+            workflow_text(data, "follow_title"), (int)mzt_json_i64(mzt_json_get(data, "follow_count"), 0)), true);
+        edit_note(l, "Your saved version stays in History. Nothing is sent to the service.", false);
+        edit_button(l, "Cancel", EDIT_SHOW, EDIT_CHANGES);
+        edit_button(l, "Follow service", EDIT_RESUME, 0);
+        return;
+    }
     if (e->page == EDIT_RESET || e->page == EDIT_DETACH) {
         bool reset = e->page == EDIT_RESET;
         edit_note(l, reset ? "Discard all draft changes and reload the latest saved playlist?"
@@ -526,6 +540,8 @@ static void edit_local_view(edit_layout *l, const mzt_json *data, const mzt_ipc_
     else edit_pair(l, "Save selected as new", EDIT_FORK, 0, "Rename draft", EDIT_RENAME, 0);
     if (!stale && edit_flag(data, "can_undo")) edit_button(l, "Undo last edit", EDIT_UNDO, 0);
     edit_button(l, "Reset draft...", EDIT_SHOW, EDIT_RESET);
+    if (*workflow_text(data, "follow_observation"))
+        edit_button(l, "Follow service again...", EDIT_SHOW, EDIT_FOLLOW);
     if (edit_flag(data, "linked")) edit_button(l, "Detach Queue...", EDIT_SHOW, EDIT_DETACH);
 }
 
@@ -619,6 +635,7 @@ static void edit_remote_view(edit_layout *l, const mzt_json *data, const mzt_jso
             edit_note(l, "Confirm permanent loss of the original dates for these tracks.", true);
             edit_button(l, "Re-add and lose original dates", EDIT_READD, 0);
         } else if (selected) {
+            edit_note(l, "Verified changes also update this local playlist if the draft is unchanged.", false);
             edit_button(l, !mzt_json_len(affected) ? "Confirm service rename"
                 : *workflow_text(data, "new_title") ? "Confirm service removals and rename"
                 : "Confirm service removals", EDIT_CONFIRM, 0);

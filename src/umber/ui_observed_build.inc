@@ -2,14 +2,14 @@ static const char *observed_group_name(mzt_ui *ui, const mzt_ipc_state *ipc,
                                        const mzt_json *r, const char *digest) {
     if (mzt_json_bool(mzt_json_get(r, "independent"), false)) return "Local copies";
     const char *provider = mzt_obs_text(r, "service");
-    const char *account = mzt_obs_text(r, "account");
+    const char *account = mzt_obs_text(r, "live_connection");
     for (size_t i = 0; i < ipc->extension_count; ++i) {
         const mzt_ext_info *ext = &ipc->extensions[i];
         if (strcmp(mzt_obs_text(r, "extension"), ext->id)) continue;
         if (ext->name[0]) provider = ext->name;
         for (int j = 0; j < ext->connection_count; ++j) {
             const mzt_ext_conn *c = &ext->connections[j];
-            if (strcmp(c->connection, account) || !c->account_label[0]) continue;
+            if (!*account || strcmp(c->connection, account) || !c->account_label[0]) continue;
             return mzt_arena_printf(ui, "%s · %s", provider, c->account_label);
         }
     }

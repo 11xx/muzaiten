@@ -175,7 +175,7 @@ typedef struct mzt_observed_group {
 typedef struct mzt_observed_view {
     char id[128], revision[128], frame_revision[128], frame_id[128];
     char edit_id[128];
-    uint64_t refresh, seen_refresh, connection, push, detail_serial;
+    uint64_t refresh, seen_refresh, connection, push, extensions_push, detail_serial;
     char route[128];
     uint64_t recover_serial, page_serial;
     char page_revision[128];

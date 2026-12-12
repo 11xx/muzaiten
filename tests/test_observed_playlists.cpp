@@ -28,7 +28,8 @@ Object track(QString occurrence)
 Object detail(Array items, int total, bool more = false, QString account = u"one"_s, int generation = 3)
 {
     return {{"kind", "item"}, {"collection_kind", "finite"}, {"ordering", "newest-first"},
-            {"session", Object{{"extension_id", "extension"}, {"connection_id", account},
+            {"account_pin", account},
+            {"session", Object{{"extension_id", "extension"}, {"connection_id", "conn-" + account},
                                {"connection_generation", generation}, {"process_generation", 42}}},
             {"item", Object{{"kind", "playlist"}, {"title", "My playlist"},
                              {"source", Object{{"service", "music"}, {"item", "playlist"}, {"key", "P"}}}}},
@@ -119,6 +120,11 @@ int main(int argc, char **argv)
     CHECK(!QJsonDocument(saved).toJson().contains("temporary") && !saved.contains("session"));
     CHECK(store.observe(detail(all, 3))["revision"] == complete);
     CHECK(store.history(id).size() == 2);
+    auto conflict = detail(all, 3);
+    conflict.insert("account_pin", "two");
+    CHECK(store.observe(conflict).isEmpty());
+    conflict.insert("session", Object{{"extension_id", "different"}, {"connection_id", "c"}, {"connection_generation", 1}});
+    CHECK(store.observe(conflict).isEmpty());
     const auto exact = store.exportMzt(id, {}, &error);
     CHECK(!exact.isEmpty() && exact["losses"].toArray().isEmpty());
     CHECK(store.commit(id, complete, rows, &error)["revision"] == complete);
@@ -127,10 +133,11 @@ int main(int argc, char **argv)
     CHECK(store.observe(detail(all, 3, false, "one", 2)).isEmpty());
     CHECK(store.observe(detail(all, 3, false, "", 4)).isEmpty());
     CHECK(store.read(id)["revision"] == complete);
-    auto shortRead = detail({second}, 3, false, "one", 4);
-    CHECK(!store.observe(shortRead)["complete"].toBool());
-    shortRead.remove("total_count");
-    CHECK(!store.observe(shortRead)["complete"].toBool());
+    auto reopenedDetail = detail({second}, 3, false, "one", 4);
+    const auto partialAgain = store.observe(reopenedDetail);
+    CHECK(partialAgain["id"] == id && partialAgain["generation"] == 4 && !partialAgain["complete"].toBool());
+    reopenedDetail.remove("total_count");
+    CHECK(!store.observe(reopenedDetail)["complete"].toBool());
     CHECK(store.read(id)["revision"] == complete);
     CHECK(store.observe(detail({}, 0)).isEmpty());
     const auto cleared = store.observe(detail({}, 0, false, "one", 4), &error);
@@ -166,6 +173,10 @@ int main(int argc, char **argv)
     const auto prefix = store.observe(detail({track(""), track("")}, 3, true, "three"), &error);
     const auto prefixRevision = prefix["revision"].toString();
     const auto page = detail({track(""), track(""), first}, 3, false, "three");
+    auto different = page;
+    different.insert("session", Object{{"extension_id", "extension"}, {"connection_id", "fresh"}, {"connection_generation", 3}});
+    CHECK(store.observe(different, nullptr, prefixRevision).isEmpty());
+    CHECK(store.observe(detail({track(""), track(""), first}, 3, false, "three", 4), nullptr, prefixRevision).isEmpty());
     const auto appended = store.observe(page, &error, prefixRevision);
     CHECK(appended["complete"].toBool());
     const auto pages = appended["items"].toArray();
@@ -255,17 +266,18 @@ int main(int argc, char **argv)
     // Only the new rows can supply fresh evidence at this boundary.
     Array large;
     for (int i = 0; i < 150; ++i) large.append(i == 0 ? first : track(QString::number(i)));
-    const auto start = store.observe(detail(large, 152, true, "paged"), &error);
-    const auto paged = start["id"].toString();
+    const auto pageStart = store.observe(detail(large, 152, true, "paged"), &error);
+    const auto paged = pageStart["id"].toString();
+    CHECK(pageStart["account"] == "paged" && pageStart["connection_id"] == "conn-paged");
     large.append(missing);
     large.append(second);
     const auto tail = detail(large, 152, false, "paged");
-    const auto end = store.observe(tail, &error, start["revision"].toString());
+    const auto end = store.observe(tail, &error, pageStart["revision"].toString());
     const auto pageId = end["revision"].toString();
     CHECK(!pageId.isEmpty() && end["complete"].toBool());
     const auto replay = store.exportMzt(paged, pageId, &error);
     CHECK(!replay.isEmpty() && replay["losses"].toArray().isEmpty());
-    CHECK(store.observe(tail, &error, start["revision"].toString()) == end);
+    CHECK(store.observe(tail, &error, pageStart["revision"].toString()) == end);
     CHECK(store.history(paged).size() == 2 && replay == ObservedPlaylists(profile).exportMzt(paged, pageId));
     const auto pagedDoc = records(replay);
     CHECK(nth(pagedDoc, "occurrence", 151) && !nth(pagedDoc, "occurrence", 152));
@@ -337,5 +349,21 @@ int main(int argc, char **argv)
     CHECK(!legacy.observe(detail(all, 3), &error).isEmpty());
     CHECK(legacy.read(oldId, original["revision"].toString())["items"] == original["items"]);
     CHECK(legacy.exportMzt(oldId)["losses"].toArray().contains("history-omitted"_L1));
+    const auto start = store.observe(detail(all, 3, false, "follow"), &error);
+    const auto followId = start["id"].toString();
+    const auto localHead = store.commit(followId, start["revision"].toString(),
+                                        start["items"].toArray(), &error, "Pinned");
+    const auto pinnedId = localHead["revision"].toString();
+    const auto shortRead = store.observe(detail({first}, 3, true, "follow"), &error);
+    CHECK(store.follow(followId, pinnedId, shortRead["revision"].toString(), &error).isEmpty());
+    const auto observed = store.observe(detail({second}, 1, false, "follow"), &error);
+    const auto fullId = observed["revision"].toString();
+    CHECK(store.follow(followId, pinnedId, start["revision"].toString(), &error).isEmpty());
+    CHECK(store.follow(followId, fullId, fullId, &error).isEmpty());
+    const auto followed = store.follow(followId, pinnedId, fullId, &error);
+    CHECK(followed["items"] == observed["items"] && !followed["local"].toBool());
+    CHECK(store.read(followId, pinnedId)["title"] == "Pinned"_L1);
+    CHECK(!store.observe(detail(all, 3, false, "follow"), &error).isEmpty());
+    CHECK(store.read(followId)["count"].toInt() == 3);
     return 0;
 }

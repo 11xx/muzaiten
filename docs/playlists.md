@@ -26,17 +26,31 @@ playlist. Each appearance of a song has its own place. The first page can
 be a partial observation. Opening a card grid alone saves no playlists.
 Use the service groups in Playlists to revisit a saved list. Cached
 information can be viewed offline. Playing a service track still requires
-an available source.
+an available source. Signing in again with the same provider account keeps
+its history together. Playback checks the current account before using
+the saved entries.
 
 A short refresh can leave part of a list unread. Unseen tracks stay in
 the previous complete revision. Earlier revisions also provide a way to
 recover a playlist after an upstream change. Recovery creates an independent
 local copy. A local edit keeps its own revision when the service changes.
+To resume automatic updates, finish loading the service playlist, save or
+discard pending edits, and detach Queue if it is linked. In the playlist
+editor, choose **Follow service again…** and confirm the title and track
+count. The earlier local version remains in history.
 
 Queue changes stay separate from the saved playlist. Review the additions,
 moves and removals to choose which ones to keep. Temporary detours and
 generated recommendations are excluded by default. Saving locally does
-not write to a service.
+not write to a service. Playing the saved list uses the draft order.
+Clearing Queue preserves pending edits. Playing the service order while
+a conflicting draft exists starts an independent queue.
+
+A verified service removal or rename also saves exactly those selected
+changes locally if the draft is unchanged. Other edits remain available
+for review. If confirmation is uncertain, check the service before
+sending another request. The recovery copy preserves the previous order
+and any membership dates the service supplied.
 
 For a service update, review the destination account and the intended
 effect on its ordering. Newest-first playlists place new additions at the

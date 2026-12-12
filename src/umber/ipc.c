@@ -8677,6 +8677,7 @@ bool mzt_ipc_playlist_edit(mzt_ipc *c, const mzt_playlist_edit_request *r) {
     } else {
         edit_string(&buf, "id", r->id);
         edit_string(&buf, "name", r->name);
+        if (strcmp(r->action, "follow") == 0) edit_string(&buf, "observation", r->target);
         if (strcmp(r->action, "move") == 0 || strcmp(r->action, "remove") == 0) {
             jbuf_append_raw(&buf, ",\"index\":");
             jbuf_append_i64(&buf, r->index);

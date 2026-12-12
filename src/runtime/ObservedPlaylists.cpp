@@ -271,8 +271,8 @@ Array localItems(const Array &items, const Array &base)
     for (const auto &v : items) {
         const auto input = v.toObject();
         auto row = cleanItem(input);
-        // Copies retain the original connection coordinate for fresh admission.
-        for (const auto name : {"source_extension"_L1, "source_account"_L1, "source_generation"_L1})
+        // Independent copies retain each source account for fresh admission.
+        for (const auto name : {"source_extension"_L1, "source_account"_L1, "source_generation"_L1, "queue_source"_L1})
             if (input.contains(name)) row.insert(name, input[name]);
         require(!row.isEmpty(), "Invalid local playlist row");
         auto id = input["occurrence_id"_L1].toString();
@@ -347,6 +347,19 @@ Object archive(const QString &data, Object record, const Array &rows, QString *e
         const auto generation = record["generation"_L1].toInteger();
         require(!service.isEmpty() && !account.isEmpty() && !key.isEmpty() && !extension.isEmpty()
                 && generation > 0, "Missing playlist identity");
+        const auto connection = record.value("connection_id"_L1).toString();
+        if (!record.value("recovery"_L1).toBool()) {
+            // Generations increase within a connection. Returning to an account
+            // can mint a new connection at generation one.
+            require(!connection.isEmpty(), "Missing playlist connection");
+            db.exec("CREATE TABLE IF NOT EXISTS observed_connections("
+                    " extension TEXT,connection TEXT,account TEXT,generation INTEGER,PRIMARY KEY(extension,connection))");
+            sql::write(db, "INSERT INTO observed_connections VALUES(?,?,?,?) ON CONFLICT(extension,connection)"
+                       " DO UPDATE SET generation=excluded.generation WHERE account=excluded.account"
+                       " AND generation<=excluded.generation",
+                       extension.toStdString(), connection.toStdString(), account.toStdString(), generation);
+            require(sqlite3_changes(db.get()) == 1, "Stale playlist connection");
+        }
         auto id = findId(db, service, account, key);
         Object current, last, lastHistory;
         if (id.isEmpty()) {
@@ -355,9 +368,9 @@ Object archive(const QString &data, Object record, const Array &rows, QString *e
                        id.toStdString(), service.toStdString(), account.toStdString(), key.toStdString(),
                        extension.toStdString(), generation);
         } else {
-            sql::write(db, "UPDATE playlists SET generation=? WHERE id=? AND extension=? AND generation<=?",
-                       generation, id.toStdString(), extension.toStdString(), generation);
-            require(sqlite3_changes(db.get()) == 1, "Stale playlist connection");
+            sql::write(db, "UPDATE playlists SET generation=? WHERE id=? AND extension=?",
+                       generation, id.toStdString(), extension.toStdString());
+            require(sqlite3_changes(db.get()) == 1, "Conflicting playlist provider");
             current = fetch(db, id, {}, &lastHistory);
             require(!current.isEmpty(), "Missing saved playlist revision");
             const auto latest = current["latest_observation"_L1].toString();
@@ -368,7 +381,8 @@ Object archive(const QString &data, Object record, const Array &rows, QString *e
             const auto parent = last.value("revision"_L1) == appendTo ? last : fetch(db, id, appendTo);
             prefix = parent["items"_L1].toArray();
             require(!parent.isEmpty() && !parent["local"_L1].toBool() && !parent["recovery"_L1].toBool()
-                    && parent["generation"_L1].toInteger() == generation && prefix.size() <= rows.size(),
+                    && parent["connection_id"_L1] == connection && parent["generation"_L1].toInteger() == generation
+                    && prefix.size() <= rows.size(),
                     "Invalid playlist continuation");
         }
         auto items = observedItems(rows, current, last, prefix, record);
@@ -379,42 +393,50 @@ Object archive(const QString &data, Object record, const Array &rows, QString *e
         if (!record["total_count"_L1].isDouble() && rows.size() < current.value("count"_L1).toInteger())
             record.insert("complete"_L1, false);
         const bool advance = current.isEmpty() || (!current["local"_L1].toBool()
-            && !record.value("recovery"_L1).toBool()
+            && !record.value("recovery"_L1).toBool() && !record.value("verified_readback"_L1).toBool()
             && (record["complete"_L1].toBool() || (!current["complete"_L1].toBool()
                 && rows.size() >= current.value("count"_L1).toInteger())));
         // Retain explicit recovery points even when the upstream revision
         // matches the latest passive observation.
         const auto matches = [&](const Object &saved) {
-            for (auto it = record.constBegin(); it != record.constEnd(); ++it)
+            for (auto it = record.constBegin(); it != record.constEnd(); ++it) {
+                // A partial result still anchors a connection-bound cursor.
+                if (record.value("complete"_L1).toBool() && (it.key() == "connection_id"_L1 || it.key() == "generation"_L1))
+                    continue;
                 if (saved[it.key()] != it.value()) return false;
+            }
             return !saved["recovery"_L1].toBool();
         };
-        const auto prior = last.value("items"_L1).toArray();
-        const bool sameBoundary = current.value("revision"_L1) == last.value("revision"_L1)
-            || current.value("revision"_L1) == lastHistory.value("after"_L1);
-        if (sameBoundary && !record.value("recovery"_L1).toBool() && !last.isEmpty()
-            && prior.size() == items.size() && matches(last)) {
-            bool same = true;
+        const auto sameItems = [&](const Object &saved, bool repeat) {
+            const auto prior = saved.value("items"_L1).toArray();
+            if (prior.size() != items.size()) return false;
             // An exact repeat of an entire result is a no-op. Never transfer
             // unkeyed IDs by rank into a changed result or another cursor chain.
-            for (qsizetype i = 0; same && i < items.size(); ++i) {
+            for (qsizetype i = 0; i < items.size(); ++i) {
                 auto old = prior.at(i).toObject();
                 auto row = items.at(i).toObject();
-                if (row.value("occurrence_key"_L1).toString().isEmpty()
+                if (old == row) continue;
+                old.remove("source_generation"_L1);
+                row.remove("source_generation"_L1);
+                if (repeat && row.value("occurrence_key"_L1).toString().isEmpty()
                     && lastHistory.value("parent"_L1).toString() == appendTo) {
                     old.remove("occurrence_id"_L1);
                     row.remove("occurrence_id"_L1);
                 }
-                same = old == row;
+                if (old != row) return false;
             }
-            if (same) return last;
-        }
+            return true;
+        };
+        const bool sameBoundary = current.value("revision"_L1) == last.value("revision"_L1)
+            || current.value("revision"_L1) == lastHistory.value("after"_L1);
+        if (sameBoundary && !record.value("recovery"_L1).toBool() && !last.isEmpty()
+            && matches(last) && sameItems(last, true)) return last;
         Array dated;
         for (qsizetype i = prefix.size(); i < rows.size(); ++i)
             if (rows.at(i).toObject()["added_at_ms"_L1].toInteger() > 0) dated.append(i);
         // A full confirmation following a short read updates the observation
         // pointer but cannot be an edit of an already identical saved order.
-        const bool confirmed = advance && matches(current) && current.value("items"_L1).toArray() == items;
+        const bool confirmed = advance && matches(current) && sameItems(current, false);
         return save(db, record, items, advance && !confirmed, true, current,
                     {{"parent"_L1, appendTo}, {"dated"_L1, dated}});
     });
@@ -485,9 +507,11 @@ QJsonObject ObservedPlaylists::observe(const Object &result, QString *error, con
     if (kind != "finite"_L1 && kind != "generated"_L1) kind = u"unknown"_s;
     const bool complete = kind == "finite"_L1 && !result["has_more"_L1].toBool()
         && result["next_cursor"_L1].toString().isEmpty() && (total < 0 || total == items.size());
-    return archive(m_data, metadata(session["extension_id"_L1].toString(), session["connection_id"_L1].toString(),
+    auto record = metadata(session["extension_id"_L1].toString(), result["account_pin"_L1].toString(),
                    session["connection_generation"_L1].toInteger(), root, kind, result["ordering"_L1].toString(),
-                   total, complete), items, error, appendTo);
+                   total, complete);
+    record.insert("connection_id"_L1, session["connection_id"_L1]);
+    return archive(m_data, record, items, error, appendTo);
 }
 
 QJsonObject ObservedPlaylists::commit(const QString &id, const QString &expectedRevision, const Array &items,
@@ -533,8 +557,27 @@ QJsonObject ObservedPlaylists::fork(const QString &title, const Array &items, QS
     });
 }
 
+QJsonObject ObservedPlaylists::follow(const QString &id, const QString &head, const QString &observation,
+                                      QString *error) const
+{
+    return accessStore(m_data, true, error, [&](const Db &db) {
+        const auto current = fetch(db, id);
+        require(!head.isEmpty() && !observation.isEmpty() && current["revision"_L1] == head
+                && current["local"_L1].toBool() && !current["independent"_L1].toBool()
+                && current["latest_observation"_L1] == observation, "Playlist changed. Review again.");
+        auto latest = fetch(db, id, observation);
+        require(latest["complete"_L1].toBool() && latest["collection_kind"_L1] == "finite"_L1
+                && !latest["recovery"_L1].toBool() && !latest["local"_L1].toBool(),
+                "Open the service playlist and finish loading it before following");
+        for (auto key : {"account"_L1, "extension"_L1, "service"_L1, "key"_L1})
+            require(latest[key] == current[key], "Playlist identity changed");
+        latest.remove("verified_readback"_L1);
+        return save(db, latest, latest["items"_L1].toArray(), true, true, current);
+    });
+}
+
 QJsonObject ObservedPlaylists::preserveRemote(const QString &extension, const QString &account,
-    qint64 generation, const QString &service, const ExtensionPlaylistDetail &detail, QString *error) const
+    qint64 generation, const QString &service, const ExtensionPlaylistDetail &detail, QString *error, const QString &verifiedConnection) const
 {
     if (!detail.complete || detail.collectionKind != "finite"_L1 || detail.revision.isEmpty()
         || !detail.nextCursor.isEmpty() || (detail.totalCount >= 0 && detail.totalCount != detail.items.size())) {
@@ -549,7 +592,11 @@ QJsonObject ObservedPlaylists::preserveRemote(const QString &extension, const QS
     auto record = metadata(extension, account, generation, root, detail.collectionKind,
                            detail.ordering, detail.items.size(), true);
     record.insert("provider_revision"_L1, detail.revision);
-    record.insert("recovery"_L1, true);
+    if (verifiedConnection.isEmpty()) record.insert("recovery"_L1, true);
+    else {
+        record.insert("verified_readback"_L1, true);
+        record.insert("connection_id"_L1, verifiedConnection);
+    }
     Array items;
     for (const auto &entry : detail.items) {
         const auto &track = entry.track;
