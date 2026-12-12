@@ -73,6 +73,7 @@ public:
     int count(const QString &destination, bool sent) const;
     int countWithLegacy(const QString &destination, bool sent) const;
     int clearPending(const QString &destination);
+    int clearPending(const QStringList &destinations);
     int forgetDestination(const QString &destination);
     QList<ListenHistoryStore::Delivery> deliveries(const QString &id) const;
 

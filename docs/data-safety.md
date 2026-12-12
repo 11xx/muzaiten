@@ -164,8 +164,9 @@ A superseded private slot that could not be removed stays inactive.
 The destructive-looking actions are deliberately narrow:
 
 - **Clear backlog** drops the undelivered records of every destination
-  currently picked. The listens stay, and deliveries already completed stay
-  recorded as completed.
+  currently picked. If the clear fails for any destination, the entire
+  selection keeps its backlog. The listens stay, and deliveries already
+  completed stay recorded as completed.
 - **Removing a destination** deletes that destination's delivery records and its
   active credential and its legacy settings copy. Other destinations' backlogs are untouched,
   and the listening history is kept in full. It takes effect on confirmation

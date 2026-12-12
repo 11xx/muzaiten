@@ -660,6 +660,22 @@ int ScrobbleDeliveryStore::erase(const QString &condition, const QString &id)
     return query.numRowsAffected();
 }
 
+int ScrobbleDeliveryStore::clearPending(const QStringList &destinations)
+{
+    SqlUtil::Savepoint batch(m_db, &m_error, SqlUtil::Savepoint::Lock::Deferred);
+    if (!batch.active()) return -1;
+    QSet<QString> seen;
+    int total = 0;
+    for (const QString &destination : destinations) {
+        if (destination.isEmpty() || seen.contains(destination)) continue;
+        seen.insert(destination);
+        const int cleared = clearPending(destination);
+        if (cleared < 0) return -1;
+        total += cleared;
+    }
+    return batch.commit() ? total : -1;
+}
+
 int ScrobbleDeliveryStore::clearPending(const QString &destination)
 {
     SqlUtil::Savepoint tx(m_db, &m_error, SqlUtil::Savepoint::Lock::Deferred);

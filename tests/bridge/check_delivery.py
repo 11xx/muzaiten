@@ -1,6 +1,6 @@
 """Exercise the ordinary legacy and selected workers against loopback."""
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
 import hashlib
 import http.server
 import json
@@ -16,6 +16,9 @@ from urllib.parse import parse_qs
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_cutover as cutover
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from check_umber_ipc import UnixJsonClient, wait_for_runtime_ready
 
 prep = cutover.prep
 AUTHORITY = Path(sys.argv.pop(1)).resolve()
@@ -490,6 +493,83 @@ os._exit(0)
                                 MUZAITEN_BRIDGE_DELIVERY_FIXTURE=str(case.root))
             case.run_cli(AUTHORITY, "adoptedLastFmCredentialsDialogBeforeAndAfterDisconnect", env=selected_env)
             self.assertEqual(case.originals(), before)
+
+    def test_selected_clear_is_atomic(self):
+        with cutover.LegacyCutover().fixture() as case, ExitStack() as stack:
+            a, b, c = IDS[:3]
+            with prep.connect(case.library) as db, db:
+                db.execute("INSERT INTO app_settings VALUES('scrobble.offline','true','2026-01-01')")
+            add_listen(case, 31, [a, b, c])
+            add_listen(case, 32, [a, b, c])
+            with prep.connect(case.history) as db, db:
+                db.execute("UPDATE listen_deliveries SET sent=1 WHERE listen_id=32")
+            generation = case.prepare("clear-backlog")["generation"]
+            self.assertEqual(case.cutover("confirm")["selected"], generation)
+            ledger = case.data / "generations" / generation / "bridge-runtime/state/scrobble-delivery.sqlite"
+            env = dict(case.selected(), MUZAITEN_DEMO_SILENT_AUDIO="1", MUZAITEN_AUDIO_SINK="fakesink")
+            suffix = hashlib.sha1(str(case.state).encode()).hexdigest()[:8]
+            sock = Path(env["XDG_RUNTIME_DIR"]) / f"muzaiten-{suffix}.sock"
+            proc = stack.enter_context(subprocess.Popen([prep.CTL.with_name("muzaiten-runtime")], env=env))
+            stack.callback(proc.terminate)
+            wait_for_runtime_ready(sock, proc)
+            client = stack.enter_context(UnixJsonClient(str(sock)))
+
+            def request(command, **args):
+                return client.request({"command": command, "args": args})
+
+            self.assertTrue(request("hello", client_id="clear-test", actor_id="clear-test", access_tier="admin")["ok"])
+            self.assertTrue(request("subscribe", domains=["scrobble"])["ok"])
+            with prep.connect(ledger) as db, db:
+                for dest in (a, b, c):
+                    db.execute("INSERT INTO scrobble_delivery VALUES(?,?,?,?,?,1,0)",
+                               (generation, "listen_0123456789abcdef0123456789", dest, STAMP + 50,
+                                b'{"title":"Adopted track","artist":"Fixture"}'))
+                    for gen, epoch in ((generation, "3"), ("legacy-installation", "7")):
+                        db.execute("INSERT INTO scrobble_meta VALUES(?,?,?)", (gen, "pending-ack/" + dest, "marker"))
+                        db.execute("INSERT INTO scrobble_meta VALUES(?,?,?)", (gen, "queue-epoch/" + dest, epoch))
+                db.execute(f"CREATE TRIGGER reject_b BEFORE DELETE ON scrobble_delivery WHEN OLD.destination_id='{b}' "
+                           "BEGIN SELECT RAISE(ABORT,'second destination rejected'); END")
+
+            def snapshot(dest):
+                with prep.connect(ledger) as db:
+                    rows = db.execute("SELECT generation_id,listen_id,ready,sent FROM scrobble_delivery "
+                                      "WHERE destination_id=? ORDER BY 1,2", (dest,)).fetchall()
+                    meta = db.execute("SELECT * FROM scrobble_meta WHERE key IN (?,?) ORDER BY 1,2",
+                                      ("pending-ack/" + dest, "queue-epoch/" + dest)).fetchall()
+                    return rows, meta
+
+            command = "scrobbler-clear-backlog"
+            _, listens = case.pair_ids(case.data)
+            self.assertGreaterEqual(len(listens), 2)
+            before = [snapshot(dest) for dest in (a, b, c)]
+            self.assertFalse(request(command, destination_ids=[])["ok"])
+            failed = request(command, destination_ids=[a, b])
+            self.assertFalse(failed["ok"])
+            self.assertIn("second destination rejected", failed["error"])
+            self.assertNotIn("cleared", failed)
+            self.assertEqual([snapshot(dest) for dest in (a, b, c)], before)
+            self.assertEqual(case.pair_ids(case.data)[1], listens)
+            self.assertTrue(request("runtime-info")["ok"])
+            self.assertFalse(any("backlog" in ev.get("changed_keys", []) for ev in client.events))
+
+            with prep.connect(ledger) as db, db:
+                db.execute("DROP TRIGGER reject_b")
+            reply = request(command, destination_ids=[a, a, b, ""])
+            self.assertTrue(reply["ok"])
+            self.assertEqual(reply["destinations"], [a, b])
+            self.assertEqual(reply["cleared"], 4)
+            event = client.read_event(lambda ev: "backlog" in ev.get("changed_keys", []))
+            self.assertIsNotNone(event)
+            self.assertEqual(event["cleared"], 4)
+            for dest in (a, b):
+                rows, meta = snapshot(dest)
+                self.assertEqual(rows, [("legacy-installation", "legacy:31", 0, 0),
+                                        ("legacy-installation", "legacy:32", 1, 1)])
+                self.assertEqual(meta, [(gen, "queue-epoch/" + dest, "8")
+                                        for gen in ("legacy-installation", generation)])
+            self.assertEqual(snapshot(c), before[2])
+            self.assertEqual(request(command, id=c)["cleared"], 2)
+            self.assertEqual(case.pair_ids(case.data)[1], listens)
 
     def test_rolled_back_remove_destination_purges_bridged_ledger(self):
         with cutover.LegacyCutover().fixture() as case, loopback() as (port, _events):

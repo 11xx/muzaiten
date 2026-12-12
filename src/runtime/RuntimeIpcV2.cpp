@@ -9309,23 +9309,19 @@ QJsonObject RuntimeIpcV2::handleScrobblerClearBacklog(const QJsonObject &args)
     }
     int cleared = 0;
     if (m_core.m_delivery != nullptr) {
-        for (const QString &id : destIds) {
-            const int n = m_core.m_delivery->clearPending(id);
-            if (n < 0) {
-                return makeError(m_core.m_delivery->lastError().isEmpty()
-                    ? QStringLiteral("Failed to clear pending scrobbles")
-                    : m_core.m_delivery->lastError());
-            }
-            cleared += n;
+        cleared = m_core.m_delivery->clearPending(destIds);
+        if (cleared < 0) {
+            return makeError(m_core.m_delivery->lastError().isEmpty()
+                ? QStringLiteral("Failed to clear pending scrobbles")
+                : m_core.m_delivery->lastError());
         }
     } else if (m_core.m_listenHistory != nullptr) {
-        const int n = m_core.m_listenHistory->clearPending(destIds);
-        if (n < 0) {
+        cleared = m_core.m_listenHistory->clearPending(destIds);
+        if (cleared < 0) {
             return makeError(m_core.m_listenHistory->lastError().isEmpty()
                 ? QStringLiteral("Failed to clear pending scrobbles")
                 : m_core.m_listenHistory->lastError());
         }
-        cleared = n;
     }
     publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("backlog")}, {
         {QStringLiteral("cleared"), cleared},
