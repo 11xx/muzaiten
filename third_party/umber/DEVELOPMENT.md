@@ -93,8 +93,21 @@ original clear plus drawing instance 0 if the swapchain grew.
 A shadow is the rounded box blurred analytically: its alpha at a point is the Gaussian's integral
 past the point's distance from the box, the deviation half the blur. Text at whole pixel sizes is
 shaped by HarfBuzz with FreeType's light vertical hinting. The origin and baseline sit on whole
-pixels, and each bitmap's left bearing is added to the floor of its pen position. The pen carries
-its fractional advance from one glyph and run to the next.
+pixels. By default each bitmap's left bearing is added to the floor of its pen position. The
+pen carries its fractional advance from one glyph and run to the next.
+
+With `umber_set_text_quarter(g, true)`, hinted glyph positions include the preceding runs and
+HarfBuzz offsets before rounding. Monochrome outlines round to the nearest horizontal quarter
+pixel. FreeType translates the hinted outline by the fractional part before rasterising it.
+Fixed, colour and reduced strikes and embedded bitmaps round to the nearest whole pixel.
+The baseline, advances and pen-relative editing coordinates stay the same. Measuring, wrapping,
+ellipsis and placement use the resulting bitmap bounds, so a host must remeasure when switching
+modes. Fractional sizes and continuous scaling use their own placement rules.
+
+Each phase has its own ink and atlas entries. A run keeps its bounds at the initial pen and uses
+the actual starting pen to look up any differing phases in a longer line. Up to four bitmaps
+per glyph share the atlas budget. A cold ink lookup rasterises the glyph for measurement and
+an atlas miss rasterises it for storage.
 
 Fractional sizes shape and rasterise scalable outlines without hinting at reference sizes of 8, 32,
 64 or 256 pixels. The size bands are below 8, through 48, through 128, and above 128 pixels.

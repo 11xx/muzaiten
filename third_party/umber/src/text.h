@@ -16,6 +16,7 @@ typedef struct umber_placed {
 umber_text *umber_text_open(const umber_face *faces, int count, char *why, size_t why_size);
 void umber_text_close(umber_text *t);
 void umber_text_set_continuous(umber_text *t, bool continuous);
+void umber_text_set_quarter(umber_text *t, bool enabled);
 bool umber_text_get_continuous(const umber_text *t);
 
 /* Starts tile pinning for an intake attempt. Reset cache counters on the first attempt. */

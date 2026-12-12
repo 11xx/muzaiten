@@ -22,6 +22,7 @@ yet. `src/backend.h` is an internal contract and not yet a promised public exten
 - Mesa lavapipe and the Khronos validation layer for the Vulkan tests
 - A Vulkan CPU driver, such as lavapipe, for the offscreen example
 - Wayland client and server development packages for the private compositor test
+- Bubblewrap (`bwrap`) and Linux user/mount namespaces for the sandboxed Autopsy device-clock test in `make check`
 
 ## Build, test and install
 

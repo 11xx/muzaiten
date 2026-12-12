@@ -6,6 +6,7 @@
 #include <ft2build.h>
 #include FT_ADVANCES_H
 #include FT_FREETYPE_H
+#include FT_OUTLINE_H
 #include FT_TRUETYPE_TABLES_H
 #include <hb-ft.h>
 #include <hb-ot.h>
@@ -88,7 +89,9 @@ typedef struct sized {
     int line_face;
     FT_Int32 flags;
     bool smooth;
-    uint32_t empty[EMPTY_GLYPHS];
+    bool quarter;
+    bool phased; /* outline translation is available for this strike */
+    uint64_t empty[EMPTY_GLYPHS];
 } sized;
 
 typedef struct glyph {
@@ -104,6 +107,7 @@ _Static_assert(sizeof(glyph) == 32, "glyph should stay cache-line aligned (32 by
 typedef struct glyph_cold {
     uint64_t key; /* sized serial in the high bits, glyph index in the low bits */
     int16_t x, y;
+    uint8_t phase;
 } glyph_cold;
 
 typedef struct shaped {
@@ -134,6 +138,9 @@ typedef struct run_glyph {
     float top, height;
     uint32_t glyph_epoch;
     uint16_t glyph_slot;
+    uint8_t ink_phase; /* 26.6 remainder for run-local ink bounds */
+    uint8_t slot_phase; /* 26.6 remainder of the cached atlas slot */
+    bool bitmap_only;
 } run_glyph;
 
 typedef struct run_gen {
@@ -168,6 +175,7 @@ typedef struct measure_key {
     int weight;
     uint32_t length;
     bool smooth;
+    bool quarter;
 } measure_key;
 
 typedef struct measure_entry {
@@ -182,6 +190,7 @@ typedef struct measure_entry {
     uint32_t break_offset;
     uint32_t break_stored;
     bool smooth;
+    bool quarter;
     umber_extent extent;
 } measure_entry;
 
@@ -210,6 +219,8 @@ typedef struct tile {
 typedef struct glyph_ink {
     uint64_t serial;
     uint32_t glyph_id;
+    uint8_t phase;
+    bool bitmap_only;
     float left, width, top, height;
 } glyph_ink;
 
@@ -262,6 +273,7 @@ struct umber_text {
     char error[256];
     bool measuring;
     bool continuous;
+    bool quarter;
     uint32_t hits, misses, evictions, shaped, run_hits, shaped_glyphs;
     uint32_t measured, measure_shaped, measure_hits;
     umber_text_stats stats;
@@ -603,6 +615,12 @@ void umber_text_set_continuous(umber_text *t, bool continuous) {
     }
 }
 
+void umber_text_set_quarter(umber_text *t, bool enabled) {
+    if (t != NULL) {
+        t->quarter = enabled;
+    }
+}
+
 bool umber_text_get_continuous(const umber_text *t) {
     return t != NULL && t->continuous;
 }
@@ -795,12 +813,13 @@ static bool init_sized_harfbuzz(umber_text *t, sized *s, const face *f, int px, 
 static sized *sized_for(umber_text *t, int fi, int px, int weight, bool smooth) {
     face *f = &t->faces[fi];
     bool embolden = weight >= BOLD && f->weight < BOLD;
+    bool quarter = t->quarter && !smooth;
     int main_face = f->family > 0 && !f->scalable ? face_for(t, 0, weight) : -1;
     int at = -1;
     if (t->last_sized >= 0 && t->last_sized < t->sized_count) {
         sized *s = &t->sized[t->last_sized];
         if (s->face == fi && s->px == px && s->embolden == embolden && s->smooth == smooth &&
-            s->line_face == main_face) {
+            s->line_face == main_face && s->quarter == quarter) {
             s->used = ++t->clock;
             if (t->placing_frame && !t->measuring) {
                 s->frame = t->frame;
@@ -811,7 +830,7 @@ static sized *sized_for(umber_text *t, int fi, int px, int weight, bool smooth) 
     for (int i = 0; i < t->sized_count; i++) {
         sized *s = &t->sized[i];
         if (s->face == fi && s->px == px && s->embolden == embolden && s->smooth == smooth &&
-            s->line_face == main_face) {
+            s->line_face == main_face && s->quarter == quarter) {
             s->used = ++t->clock;
             if (t->placing_frame && !t->measuring) {
                 s->frame = t->frame;
@@ -849,6 +868,7 @@ static sized *sized_for(umber_text *t, int fi, int px, int weight, bool smooth) 
         .embolden = embolden,
         .smooth = smooth,
         .line_face = main_face,
+        .quarter = quarter,
     };
     sized *s = &opened;
     char what[160];
@@ -865,6 +885,7 @@ static sized *sized_for(umber_text *t, int fi, int px, int weight, bool smooth) 
     if (line_height > 0 && s->height > 2 * line_height) {
         s->raster_scale = line_height / s->height;
     }
+    s->phased = quarter && f->scalable && !f->colour && s->raster_scale == 1;
     s->serial = ++t->serial;
     s->used = ++t->clock;
     s->frame = t->placing_frame && !t->measuring ? t->frame : 0;
@@ -1025,13 +1046,53 @@ static float layout_scale(const sized *s) {
     return s->smooth ? 1 : s->raster_scale;
 }
 
-static bool ink_of(umber_text *t, sized *s, uint32_t id, run_glyph *g) {
+static inline float fast_floor_f32(float v) {
+    if (v >= -2147483520.0f && v <= 2147483520.0f) {
+        int iv = (int)v;
+        return (float)(iv - (v < (float)iv));
+    }
+    return floorf(v);
+}
+
+typedef struct glyph_position {
+    float x;
+    uint8_t phase;
+} glyph_position;
+
+/* The prefix and HarfBuzz offsets participate before rounding, including for negative bearings. */
+static inline glyph_position position_of(const sized *s, const run_glyph *rg, float x) {
+    if (s->smooth) {
+        return (glyph_position){x, 0};
+    }
+    float base = fast_floor_f32(x);
+    if (!s->quarter || !isfinite(base)) {
+        return (glyph_position){base, 0};
+    }
+    int n = s->phased && !rg->bitmap_only ? 4 : 1;
+    int index = (int)((x - base) * n + 0.5f);
+    if (index == n) {
+        return (glyph_position){base + 1.0f, 0};
+    }
+    return (glyph_position){base, (uint8_t)(index * (64 / n))};
+}
+
+static bool render_slot(umber_text *t, FT_GlyphSlot slot, uint8_t phase) {
+    if (phase && slot->format == FT_GLYPH_FORMAT_OUTLINE) {
+        FT_Outline_Translate(&slot->outline, phase, 0);
+    }
+    return !freetype_failed(t, FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL), "rendering a glyph");
+}
+
+static bool ink_of(umber_text *t, const sized *s, uint32_t id, uint8_t phase, run_glyph *g) {
+    g->ink_phase = phase;
     uint64_t h = (s->serial * GOLDEN_64) ^ ((uint64_t)id * 1099511628211ULL);
+    h ^= (uint64_t)phase * GOLDEN_64;
     h ^= h >> 33;
     uint32_t set = (uint32_t)h & (INK_CACHE_SETS - 1u);
     glyph_ink *ways = t->ink_cache[set];
     for (int w = 0; w < INK_CACHE_WAYS; w++) {
-        if (ways[w].serial == s->serial && ways[w].glyph_id == id) {
+        if (ways[w].serial == s->serial && ways[w].glyph_id == id && ways[w].phase == phase) {
+            g->bitmap_only = ways[w].bitmap_only;
             g->left = ways[w].left;
             g->width = ways[w].width;
             g->top = ways[w].top;
@@ -1059,11 +1120,17 @@ static bool ink_of(umber_text *t, sized *s, uint32_t id, run_glyph *g) {
             return false;
         }
         FT_GlyphSlot slot = s->ft->glyph;
+        if (s->quarter) {
+            g->bitmap_only = s->phased && slot->format != FT_GLYPH_FORMAT_OUTLINE;
+            if (!render_slot(t, slot, phase)) {
+                return false;
+            }
+        }
         FT_Pos l = slot->bitmap_left;
         FT_Pos w = slot->bitmap.width;
         FT_Pos top = slot->bitmap_top;
         FT_Pos h_px = slot->bitmap.rows;
-        if (l == 0 && w == 0 && top == 0 && h_px == 0) {
+        if (!s->quarter && l == 0 && w == 0 && top == 0 && h_px == 0) {
             l = (FT_Pos)floor((double)slot->metrics.horiBearingX / 64.0);
             FT_Pos right = (FT_Pos)ceil((double)(slot->metrics.horiBearingX + slot->metrics.width) / 64.0);
             w = right > l ? right - l : 0;
@@ -1072,7 +1139,8 @@ static bool ink_of(umber_text *t, sized *s, uint32_t id, run_glyph *g) {
         }
         float ratio = layout_scale(s);
         left = roundf((float)l * ratio);
-        width = roundf((float)w * ratio) + (float)s->bold;
+        bool smear = !s->quarter || (w > 0 && slot->bitmap.pixel_mode != FT_PIXEL_MODE_BGRA);
+        width = roundf((float)w * ratio) + (smear ? (float)s->bold : 0.0f);
         top_s = roundf((float)top * ratio);
         height_s = roundf((float)h_px * ratio);
     }
@@ -1099,6 +1167,8 @@ static bool ink_of(umber_text *t, sized *s, uint32_t id, run_glyph *g) {
     ways[slot_way] = (glyph_ink){
         .serial = s->serial,
         .glyph_id = id,
+        .phase = phase,
+        .bitmap_only = g->bitmap_only,
         .left = g->left,
         .width = g->width,
         .top = g->top,
@@ -1372,11 +1442,15 @@ static shaped_ref shape(umber_text *t, sized *s, const run *r) {
             .x = (pen + (float)pos[g].x_offset * s->hb_to_px) * ratio,
             .y = -((float)pos[g].y_offset * s->hb_to_px) * ratio,
         };
-        if (!ink_of(t, s, rg->id, rg)) {
+        glyph_position pos_x = position_of(s, rg, rg->x);
+        if (!ink_of(t, s, rg->id, pos_x.phase, rg)) {
             return (shaped_ref){NULL, NULL};
         }
         update_run_bounds(rg, g, &min_x, &max_x, &min_y, &max_y, &xb_ok);
-        if (re_ok && !reach_values(&re, floorf(rg->x), rg->left, rg->width)) {
+        if (rg->bitmap_only) {
+            pos_x = position_of(s, rg, rg->x);
+        }
+        if (re_ok && !reach_values(&re, pos_x.x, rg->left, rg->width)) {
             re_ok = false;
         }
         pen += glyph_x_advance(s, pos[g].x_advance);
@@ -1516,13 +1590,18 @@ static void mark(umber_text *t, int x, int y, int w, int h) {
     dirty_evict_merge(t, r);
 }
 
-static uint32_t glyph_slot(uint64_t key) {
+static uint32_t glyph_slot(uint64_t key, uint8_t phase) {
+    key ^= (uint64_t)phase * GOLDEN_64;
     return (uint32_t)((key * GOLDEN_64) >> (64 - GLYPH_SLOT_BITS));
 }
 
-static uint32_t find_glyph(const umber_text *t, uint64_t key) {
-    uint32_t i = glyph_slot(key);
-    while (t->glyph_index[i] != GLYPH_SLOT_EMPTY && t->glyph_cold[t->glyph_index[i]].key != key) {
+static uint32_t find_glyph(const umber_text *t, uint64_t key, uint8_t phase) {
+    uint32_t i = glyph_slot(key, phase);
+    while (t->glyph_index[i] != GLYPH_SLOT_EMPTY) {
+        const glyph_cold *entry = &t->glyph_cold[t->glyph_index[i]];
+        if (entry->key == key && entry->phase == phase) {
+            break;
+        }
         i = (i + 1u) & (GLYPH_SLOTS - 1u);
     }
     return i;
@@ -1577,7 +1656,7 @@ static void evict_tile(umber_text *t, int index) {
     memset(t->glyph_index, 0xFF, GLYPH_SLOTS * sizeof *t->glyph_index);
     const uint32_t mask = GLYPH_SLOTS - 1u;
     for (uint32_t i = 0; i < keep; i++) {
-        uint32_t slot = glyph_slot(t->glyph_cold[i].key);
+        uint32_t slot = glyph_slot(t->glyph_cold[i].key, t->glyph_cold[i].phase);
         while (t->glyph_index[slot] != GLYPH_SLOT_EMPTY) {
             slot = (slot + 1u) & mask;
         }
@@ -1741,15 +1820,16 @@ static void copy_glyph_bitmap(umber_text *t, const FT_Bitmap *b, const sized *s,
     }
 }
 
-static const glyph *glyph_of_slot(umber_text *t, sized *s, uint32_t id, uint16_t *slot_out) {
-    uint32_t *empty = &s->empty[id % EMPTY_GLYPHS];
-    if (*empty == id + 1) {
+static const glyph *glyph_of_slot(umber_text *t, sized *s, uint32_t id, uint8_t phase, uint16_t *slot_out) {
+    uint64_t variant = ((uint64_t)id << 8) | phase;
+    uint64_t *empty = &s->empty[id % EMPTY_GLYPHS];
+    if (*empty == variant + 1) {
         t->hits++;
         *slot_out = GLYPH_SLOT_EMPTY;
         return NULL;
     }
     uint64_t key = s->serial << 32 | id;
-    uint32_t i = find_glyph(t, key);
+    uint32_t i = find_glyph(t, key, phase);
     if (t->glyph_index[i] != GLYPH_SLOT_EMPTY) {
         uint16_t pi = t->glyph_index[i];
         glyph *g = &t->glyphs[pi];
@@ -1761,7 +1841,7 @@ static const glyph *glyph_of_slot(umber_text *t, sized *s, uint32_t id, uint16_t
     }
     t->misses++;
     if (freetype_failed(t, FT_Load_Glyph(s->ft, id, s->flags), "loading a glyph") ||
-        freetype_failed(t, FT_Render_Glyph(s->ft->glyph, FT_RENDER_MODE_NORMAL), "rendering a glyph")) {
+        !render_slot(t, s->ft->glyph, phase)) {
         return NULL;
     }
     FT_GlyphSlot slot = s->ft->glyph;
@@ -1777,7 +1857,7 @@ static const glyph *glyph_of_slot(umber_text *t, sized *s, uint32_t id, uint16_t
     }
     w += atlas_smear;
     if (w <= 0 || h <= 0) {
-        *empty = id + 1;
+        *empty = variant + 1;
         *slot_out = GLYPH_SLOT_EMPTY;
         return NULL;
     }
@@ -1789,7 +1869,7 @@ static const glyph *glyph_of_slot(umber_text *t, sized *s, uint32_t id, uint16_t
     if (!ensure_glyph_pool(t, t->glyph_count + 1u)) {
         return NULL;
     }
-    i = find_glyph(t, key);
+    i = find_glyph(t, key, phase);
     uint16_t pi = (uint16_t)t->glyph_count++;
     t->glyph_index[i] = pi;
     float ratio = layout_scale(s);
@@ -1806,7 +1886,7 @@ static const glyph *glyph_of_slot(umber_text *t, sized *s, uint32_t id, uint16_t
         .ink_h = (int16_t)(ink_h > INT16_MAX ? INT16_MAX : ink_h),
         .tile = (uint8_t)index,
     };
-    t->glyph_cold[pi] = (glyph_cold){.key = key, .x = (int16_t)x, .y = (int16_t)y};
+    t->glyph_cold[pi] = (glyph_cold){.key = key, .phase = phase, .x = (int16_t)x, .y = (int16_t)y};
     copy_glyph_bitmap(t, b, s, x, y, w, h, atlas_smear, colour);
     t->tiles[index].used = ++t->clock;
     t->tiles[index].frame = t->frame;
@@ -1829,8 +1909,15 @@ static bool extent_of_run(umber_text *t, const sized *s, shaped_ref ref, text_sc
     }
     for (uint32_t gi = 0; gi < k->count; gi++) {
         const run_glyph *rg = &ref.gen->pool[k->first + gi];
-        float at = *pen + rg->x * ratio;
-        if (!reach(t, e, scale.smooth ? at : floorf(at), rg->left * (double)ratio, rg->width * (double)ratio)) {
+        glyph_position pos = position_of(s, rg, *pen + rg->x * ratio);
+        run_glyph alternate = {0};
+        if (pos.phase != rg->ink_phase && !rg->bitmap_only) {
+            if (!ink_of(t, s, rg->id, pos.phase, &alternate)) {
+                return false;
+            }
+            rg = &alternate;
+        }
+        if (!reach(t, e, pos.x, rg->left * (double)ratio, rg->width * (double)ratio)) {
             return false;
         }
     }
@@ -1960,6 +2047,7 @@ static measure_key measure_make_key(const umber_text *t, text_scale scale, int w
         .weight = weight,
         .length = length,
         .smooth = scale.smooth,
+        .quarter = t->quarter && !scale.smooth,
     };
     memcpy(&key.size_bits, &norm_size, sizeof key.size_bits);
     memcpy(&key.wrap_bits, &norm_wrap, sizeof key.wrap_bits);
@@ -1973,7 +2061,7 @@ static uint64_t hash_measure(const char *text, const measure_key *key) {
     h = (h ^ key->family) * 1099511628211ULL;
     h = (h ^ (uint32_t)key->weight) * 1099511628211ULL;
     h = (h ^ key->length) * 1099511628211ULL;
-    h = (h ^ (key->smooth ? 1u : 0u)) * 1099511628211ULL;
+    h = (h ^ (key->smooth ? 1u : key->quarter ? 2u : 0u)) * 1099511628211ULL;
     for (uint32_t i = 0; i < key->length; i++) {
         h = (h ^ (uint8_t)text[i]) * 1099511628211ULL;
     }
@@ -1994,7 +2082,7 @@ static measure_entry *find_measure_in_gen(measure_gen *g, uint64_t h, const meas
         measure_entry *e = &g->entries[i];
         if (e->hash == h && e->generation == key->generation && e->size_bits == key->size_bits &&
             e->wrap_bits == key->wrap_bits && e->family == key->family && e->weight == key->weight &&
-            e->key_length == key->length && e->smooth == key->smooth &&
+            e->key_length == key->length && e->smooth == key->smooth && e->quarter == key->quarter &&
             (key->length == 0 || memcmp(g->keys + e->key_offset, text, key->length) == 0)) {
             return e;
         }
@@ -2143,6 +2231,7 @@ static void measure_store(umber_text *t, const measure_key *key, const char *tex
         .break_offset = gen->break_used,
         .break_stored = stored_breaks,
         .smooth = key->smooth,
+        .quarter = key->quarter,
         .extent = ext,
     };
     gen->key_used += key->length;
@@ -2744,14 +2833,6 @@ done:
     return copied;
 }
 
-static inline float fast_floor_f32(float v) {
-    if (v >= -2147483520.0f && v <= 2147483520.0f) {
-        int iv = (int)v;
-        return (float)(iv - (v < (float)iv));
-    }
-    return floorf(v);
-}
-
 static inline umber_placed place_glyph(const glyph *g, const glyph_cold *gc, float gx, float gy, float ratio,
                                        bool smooth) {
     if (!smooth) {
@@ -2780,7 +2861,8 @@ static inline umber_placed place_glyph(const glyph *g, const glyph_cold *gc, flo
 static float glyph_margin(text_scale scale, const sized *s, float ratio) {
     float rs = s->raster_scale > 1e-4f ? s->raster_scale : 1e-4f;
     float pad_bound = scale.smooth ? (2.0f / rs + 2.0f) * ratio : 0.0f;
-    return 4.0f * ratio + pad_bound + 2.0f;
+    /* A prefix can change the cached run-local phase and carry into the next column. */
+    return 4.0f * ratio + pad_bound + 2.0f + (s->phased ? 2.0f : 0.0f);
 }
 
 static bool run_clipped_out(const shaped *k, float ratio, float x, float baseline, double shift, float pen,
@@ -2827,8 +2909,10 @@ static bool place_run_fast(umber_text *t, sized *s, run_glyph *pool, uint32_t co
     bool unit = ratio == 1.0f;
     for (uint32_t gi = 0; gi < count; gi++) {
         run_glyph *rg = &pool[gi];
+        glyph_position pos = position_of(s, rg, base_pen + rg->x * ratio);
+        float at = pos.x;
         const glyph *g;
-        if (rg->glyph_epoch == epoch) {
+        if (rg->glyph_epoch == epoch && rg->slot_phase == pos.phase) {
             t->hits++;
             if (rg->glyph_slot == GLYPH_SLOT_EMPTY) {
                 continue;
@@ -2841,21 +2925,20 @@ static bool place_run_fast(umber_text *t, sized *s, run_glyph *pool, uint32_t co
             }
         } else {
             uint16_t slot = GLYPH_SLOT_EMPTY;
-            g = glyph_of_slot(t, s, rg->id, &slot);
+            g = glyph_of_slot(t, s, rg->id, pos.phase, &slot);
             if (g == NULL && (t->error[0] != '\0' || t->retry_tile != 0)) {
                 *placed = dst_n;
                 return false;
             }
             epoch = t->glyph_epoch;
             rg->glyph_epoch = epoch;
+            rg->slot_phase = pos.phase;
             rg->glyph_slot = slot;
             last_tile = 0xFFu;
             if (g == NULL) {
                 continue;
             }
         }
-        float pen_x = unit ? (base_pen + rg->x) : (base_pen + rg->x * ratio);
-        float at = fast_floor_f32(pen_x);
         float ry = rg->y == 0.0f ? 0.0f : roundf(rg->y);
         float gx = x + (at + (unit ? (float)g->left : (float)g->left * ratio));
         float gy = baseline + (unit ? (ry - (float)g->top) : (ry - (float)g->top) * ratio);
@@ -2921,8 +3004,8 @@ static bool place_run(umber_text *t, sized *s, shaped_ref ref, text_scale scale,
     int dst_n = *placed;
     for (uint32_t gi = 0; gi < k->count; gi++) {
         run_glyph *rg = &pool[gi];
-        float pen_x = base_pen + rg->x * ratio;
-        float at = smooth ? pen_x : fast_floor_f32(pen_x);
+        glyph_position pos = position_of(s, rg, base_pen + rg->x * ratio);
+        float at = pos.x;
         float ry = smooth ? rg->y : (rg->y == 0.0f ? 0.0f : roundf(rg->y));
         if (check_clip) {
             float gx_est = x + (at + (float)rg->left * ratio) + fshift;
@@ -2933,7 +3016,7 @@ static bool place_run(umber_text *t, sized *s, shaped_ref ref, text_scale scale,
             }
         }
         const glyph *g;
-        if (rg->glyph_epoch == epoch) {
+        if (rg->glyph_epoch == epoch && rg->slot_phase == pos.phase) {
             t->hits++;
             if (rg->glyph_slot == GLYPH_SLOT_EMPTY) {
                 continue;
@@ -2946,13 +3029,14 @@ static bool place_run(umber_text *t, sized *s, shaped_ref ref, text_scale scale,
             }
         } else {
             uint16_t slot = GLYPH_SLOT_EMPTY;
-            g = glyph_of_slot(t, s, rg->id, &slot);
+            g = glyph_of_slot(t, s, rg->id, pos.phase, &slot);
             if (g == NULL && (t->error[0] != '\0' || t->retry_tile != 0)) {
                 *placed = dst_n;
                 return false;
             }
             epoch = t->glyph_epoch;
             rg->glyph_epoch = epoch;
+            rg->slot_phase = pos.phase;
             rg->glyph_slot = slot;
             last_tile = 0xFFu;
             if (g == NULL) {

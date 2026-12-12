@@ -184,6 +184,7 @@ typedef struct plan_cache {
     umber_glass glass;
     umber_text_optics text_optics;
     bool text_continuous;
+    bool text_quarter;
     uint32_t faults;
     uint32_t opt_disable;
     uint32_t max_w;
@@ -262,6 +263,7 @@ struct umber {
     umber_glass glass;
     umber_text_optics text_optics;
     bool text_continuous;
+    bool text_quarter;
     uint32_t recording;
     uint32_t faults;
     uint32_t opt_disable;
@@ -332,6 +334,7 @@ int umber_faces(umber *g, const umber_face *faces, int face_count) {
     umber_text_close(g->text);
     g->text = t;
     umber_text_set_continuous(g->text, g->text_continuous);
+    umber_text_set_quarter(g->text, g->text_quarter);
     g->plan_cache.valid = false;
     g->atlas_generation = umber_text_atlas_generation(t);
     if (g->backend != NULL) {
@@ -596,6 +599,13 @@ void umber_set_text_continuous(umber *g, bool continuous) {
     }
 }
 
+void umber_set_text_quarter(umber *g, bool enabled) {
+    if (g != NULL) {
+        g->text_quarter = enabled;
+        umber_text_set_quarter(g->text, enabled);
+    }
+}
+
 bool umber_text_continuous(const umber *g) {
     return g != NULL && g->text_continuous;
 }
@@ -756,6 +766,20 @@ int umber_query_backend_info(const umber *g, umber_backend_info *out) {
         return 0;
     }
     return umber_backend_query_info(g->backend, out);
+}
+int umber_device_info(const umber *g, umber_device_identity *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof *out);
+    }
+    if (g == NULL || out == NULL || g->backend == NULL || g->backend->ops == NULL ||
+        g->backend->ops->device_identity == NULL) {
+        return 0;
+    }
+    if (!g->backend->ops->device_identity(g->backend, out) || out->generation == 0) {
+        memset(out, 0, sizeof *out);
+        return 0;
+    }
+    return 1;
 }
 
 void umber_target_close(umber_target *t) {
@@ -5182,10 +5206,10 @@ static bool plan_cache_matches(const plan_cache *pc, const umber *g, const umber
            pc->clear_rgba == frame->clear && pc->has_studio == (frame->studio != NULL) && pc->atlas_gen == atlas_gen &&
            pc->run_epoch == run_epoch && pc->images_gen == g->images_generation && pc->glass == g->glass &&
            pc->text_optics.gamma == g->text_optics.gamma && pc->text_optics.contrast == g->text_optics.contrast &&
-           pc->text_continuous == g->text_continuous && pc->faults == g->faults && pc->opt_disable == g->opt_disable &&
-           pc->max_w == max_w && pc->max_h == max_h && pc->tw == tw && pc->th == th && pc->split == split &&
-           pc->no_lenses == no_lenses && pc->no_blur == no_blur && pc->compact_batch == compact_batch &&
-           pc->dynamic_extent == dynamic_extent && pc->background == background;
+           pc->text_continuous == g->text_continuous && pc->text_quarter == g->text_quarter &&
+           pc->faults == g->faults && pc->opt_disable == g->opt_disable && pc->max_w == max_w && pc->max_h == max_h &&
+           pc->tw == tw && pc->th == th && pc->split == split && pc->no_lenses == no_lenses && pc->no_blur == no_blur &&
+           pc->compact_batch == compact_batch && pc->dynamic_extent == dynamic_extent && pc->background == background;
 }
 
 static void apply_plan_cache_hit(live_plan_state *st, bool no_lenses, bool no_blur, bool split, uint32_t max_w,
@@ -5239,6 +5263,7 @@ static void capture_plan_cache_candidate(live_plan_state *st, uint64_t h0, uint6
         .glass = g->glass,
         .text_optics = g->text_optics,
         .text_continuous = g->text_continuous,
+        .text_quarter = g->text_quarter,
         .faults = g->faults,
         .opt_disable = g->opt_disable,
         .max_w = max_w,

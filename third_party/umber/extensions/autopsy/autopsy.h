@@ -102,7 +102,7 @@ typedef struct umber_autopsy_options {
     umber_autopsy_filter filter;
     const char *profile_name; /* optional profile label recorded in report */
     const char *backend_desc; /* optional backend description recorded in report */
-    const char *gpu_clock_path; /* optional GPU clock sysfs file override; NULL auto-detects */
+    const char *gpu_clock_path; /* optional operator clock path override; NULL or "" uses env then bound auto */
 } umber_autopsy_options;
 
 typedef struct umber_autopsy_baseline {
@@ -309,7 +309,8 @@ typedef struct umber_autopsy_slot {
     umber_autopsy_options options;
 } umber_autopsy_slot;
 
-/* Samples current GPU frequency in MHz from CLOCK_PATH (or env/sysfs when NULL); 0.0 if unreadable. */
+/* Standalone device-less GPU frequency read in MHz from CLOCK_PATH, env, or legacy unscoped sysfs;
+ * 0.0 if unreadable. Does not verify renderer ownership; profiled runs use verified device binding. */
 double umber_autopsy_sample_gpu_mhz(const char *clock_path);
 
 /* Runs shuffled multi-round baseline, floor and leave-one-out ablation on CAPTURE via G and TARGET.

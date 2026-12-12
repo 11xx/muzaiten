@@ -21,6 +21,12 @@ umber_cpu *umber_cpu_open(const umber_face *faces, int face_count, char *why, si
 /* Releases all resources owned by C. Safe on NULL. */
 void umber_cpu_close(umber_cpu *c);
 
+#define UMBER_CPU_HAS_TEXT_QUARTER 1
+
+/* Enables quarter-pixel outline placement and native metrics for drawing and queries (default off).
+ * With it enabled, only explicit clips trim text and p[2] selects pen alignment over ink alignment. */
+void umber_cpu_set_text_quarter(umber_cpu *c, bool enabled);
+
 /* Sets C's monochrome glyph gamma/contrast curve, clamping finite out-of-range values. */
 void umber_cpu_set_text_optics(umber_cpu *c, umber_text_optics optics);
 

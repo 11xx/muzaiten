@@ -31,6 +31,7 @@ typedef struct cpu_face_entry {
     int family;
     int weight;
     uint16_t group;
+    int default_load_flags;
     int current_px;
     float strike_scale;
 } cpu_face_entry;
@@ -39,6 +40,7 @@ typedef struct cpu_glyph_entry {
     uint64_t key;
     bool used;
     bool is_color;
+    bool embedded_bitmap;
     int width;
     int height;
     int left;
@@ -55,6 +57,7 @@ struct umber_cpu {
     cpu_image_entry *images;
     uint32_t image_cap;
     umber_text_optics text_optics;
+    bool text_quarter;
 };
 
 static inline float cpu_clampf(float v, float lo, float hi) {

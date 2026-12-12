@@ -207,6 +207,71 @@ if (umber_capture_read("frame.umbf", &loaded, why, sizeof why)) {
    element ablations (GPU and CPU), the median relative MAD and IQR across variants, and a `noisy`
    flag when relative MAD exceeds 15% (using CPU MAD when `gpu_available` is `false`).
 
+### GPU clock acquisition and cycle attribution
+
+During `umber_autopsy_run` and `umber_autopsy_run_interleaved`, clock acquisition is slot-local and
+resolves after warmup and element probing, immediately before measured rounds begin:
+
+- **Operator override precedence:** A non-empty `umber_autopsy_options.gpu_clock_path` (or
+  `--gpu-clock-path`) takes precedence over a non-empty `UMBER_AUTOPSY_GPU_CLOCK_PATH` environment
+  variable, which in turn takes precedence over automatic discovery. An empty path string falls
+  through to the next source. An explicit source is treated as operator-provided and tracked
+  independently of backend device identity; if it is absent, unreadable, empty, oversized, or
+  malformed, automatic discovery is skipped and clock fields stay unavailable. When GPU timestamps
+  are unavailable, a valid explicit source still populates clock MHz while cycle fields remain null.
+- **Profiled clock record format:** Both automatic and explicit profiled reads require complete,
+  bounded, NUL-free clock records with no trailing invalid content. Supported scalar records are a
+  positive decimal value with optional case-insensitive `Hz`, `kHz`, or `MHz` unit (unitless DRM
+  `gt_act_freq_mhz` values are read in MHz, unitless `devfreq`/`gpuclk` values are read in Hz of at
+  least 1 MHz, and unitless explicit scalars scale values `>= 10,000,000` as Hz, `>= 20,000` as
+  kHz, and otherwise as MHz) yielding `0 < MHz <= 20,000`. Supported active DPM records (`pp_dpm_sclk`
+  and explicit DPM files) consist exclusively of `<index>: <value> <unit> [*]` rows (using `Hz`,
+  `kHz`, or `MHz` units) with valid finite rows and exactly one active `*` entry in `(0, 20,000]`
+  MHz.
+- **Verified automatic discovery (Linux Sysfs):** When no explicit override is active, automatic
+  clock lookup requires a live non-CPU backend identity from `umber_device_info` carrying verified
+  kernel identifiers (`UMBER_DEVICE_ID_DRM_PRIMARY`, `UMBER_DEVICE_ID_DRM_RENDER`, or
+  `UMBER_DEVICE_ID_PCI_BDF`, populated from optional `VK_EXT_physical_device_drm` and
+  `VK_EXT_pci_bus_info` properties when advertised by the selected Vulkan physical device). Every
+  advertised identifier must resolve under `/sys` to the exact same canonical device endpoint
+  (`/sys/dev/char/<major>:<minor>` verified against DRM subsystem, node class, owner-confined `dev`
+  attribute, and `device` link; `/sys/bus/pci/devices/<domain>:<bus>:<device>.<function>`). Every
+  opened clock file must resolve on exact path-component boundaries to a regular file inside its
+  verified canonical owner without traversing intermediate symlinks outside that owner (preserving
+  legitimate sysfs class aliases that resolve to the same proven source). Supported automatic
+  interfaces on that matched canonical endpoint are:
+  - DRM primary card `gt_act_freq_mhz` (owned by the unique DRM primary card linked to the
+    endpoint),
+  - GPU device `pp_dpm_sclk` (owned by the canonical GPU endpoint),
+  - `devfreq` (`/sys/class/devfreq/<entry>/cur_freq`) owned by the unique `devfreq` entry whose
+    `device` symlink resolves to the exact same canonical GPU endpoint,
+  - KGSL (`/sys/class/kgsl/<entry>/devfreq/cur_freq`, or `gpuclk` only when `devfreq` or
+    `devfreq/cur_freq` is absent) where the KGSL entry's `device` symlink resolves to the exact same
+    canonical GPU endpoint and any `devfreq` symlink leaving the KGSL entry carries its own `device`
+    link to that same endpoint. An existing malformed, redirected, or inaccessible preferred
+    `devfreq/cur_freq` leaves automatic clock fields unavailable without falling back to `gpuclk`.
+  Unqualified global clock files, CPU renderers, backends without a verified device identity,
+  conflicting identifiers, ambiguous topology (multiple distinct endpoints or distinct clock files
+  for one device), common bus parents, and non-Linux hosts leave automatic clock and derived
+  cycle/drift fields unavailable.
+- **Per-sample identity and ownership validation:** For automatic sources, Autopsy captures the
+  canonical Sysfs file, owner directory, endpoint, renderer identity, and backend device generation
+  at selection, and verifies before and after each measured full and floor observation that
+  `umber_device_info` still reports the exact same identity and generation and that re-opening the
+  bound Sysfs attribute still resolves to the exact same regular file owned by the matched endpoint.
+  A renderer identity or generation change (including recovery), mid-run source replacement or
+  disappearance, or invalid reading invalidates automatic clock-derived output for that slot for the
+  rest of the run without affecting its CPU/GPU timing or other slots.
+- **Standalone sampler:** `umber_autopsy_sample_gpu_mhz` is a device-less standalone read that
+  honors explicit path and `UMBER_AUTOPSY_GPU_CLOCK_PATH` ahead of legacy unscoped Sysfs paths with
+  legacy permissive parsing and makes no claim of association with any rendering device.
+- **Native test environment:** The Autopsy native test suite (`tests/test_autopsy.c`, run by
+  `make check`) uses Bubblewrap (`bwrap`) with Linux user and mount namespaces to mount a private
+  synthetic `/sys` tree for the device-clock proof without reading host Sysfs. Its Vulkan property
+  interposer guards `VK_EXT_physical_device_drm` and `VK_EXT_pci_bus_info` with the same optional
+  header checks as the library so older Vulkan headers lacking either or both declarations remain
+  buildable.
+
 `umber_autopsy_json` serializes a report as locale-independent RFC 8259 JSON (`"umber-autopsy/2"`),
 including per-baseline `material_bytes` upload accounting under `"counts"` alongside
 `bytes_uploaded`, `instance_bytes`, `glyph_bytes`, and `image_bytes`. `umber_autopsy_parse_json`

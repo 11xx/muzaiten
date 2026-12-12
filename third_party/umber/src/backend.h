@@ -205,6 +205,7 @@ typedef struct umber_backend_ops {
     void (*info)(const umber_backend *b, umber_backend_info *out);
     int (*prepare)(umber_backend *b, const umber_plan *plan);
     uint64_t (*memory)(umber_backend *b);
+    int (*device_identity)(umber_backend *b, umber_device_identity *out);
     const char *(*error)(umber_backend *b);
     void (*destroy)(umber_backend *b);
 } umber_backend_ops;
