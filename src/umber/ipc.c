@@ -2492,6 +2492,8 @@ static void apply_track_details_reply(mzt_ipc *c, const pending_req *pr, const m
     copy_str(d->origin, sizeof(d->origin), mzt_json_str(mzt_json_get(msg, "origin"), "library"));
     const mzt_json *ext_info = mzt_json_get(msg, "extension");
     if (ext_info != NULL && ext_info->type == MZT_JSON_OBJECT) {
+        copy_str(d->source_attribution, sizeof(d->source_attribution),
+                 mzt_json_str(mzt_json_get(ext_info, "source_attribution"), ""));
         copy_str(d->provider, sizeof(d->provider), mzt_json_str(mzt_json_get(ext_info, "provider"), ""));
         copy_str(d->service, sizeof(d->service), mzt_json_str(mzt_json_get(ext_info, "service"), ""));
     }

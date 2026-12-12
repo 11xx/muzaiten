@@ -43,6 +43,11 @@
 
 ### Changed
 
+- Umber Track Info automatically scrolls long fields and file paths after
+  a three-second rest, including while paused. Hover reveals the full value.
+  Saved overflow choices and system reduced motion are respected. Other
+  clipped labels scroll on hover, keyboard focus or a tap.
+
 - Umber uses a smooth 144 px wheel step across scrollable views, dialogs,
   pickers, menus, and horizontal Extensions shelves. Precision trackpad
   scrolling and system reduced-motion behavior apply across these surfaces.

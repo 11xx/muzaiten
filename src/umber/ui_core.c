@@ -3184,9 +3184,119 @@ const mzt_popup_rect *mzt_popup_scroll_viewport(const mzt_ui *ui, mzt_popup_scro
     return NULL;
 }
 
+static uint64_t marquee_key(const mzt_ui *ui, mzt_label label, const char *text, uint32_t style) {
+    const mzt_text_style font = mzt_style_info_for(ui, style);
+    const char *id = label.occurrence ? label.occurrence : "";
+    const uint64_t parts[] = {
+        label.surface, label.field, label.serial, ui_fnv1a64_bytes(id, strlen(id)),
+        ui_fnv1a64_bytes(text, strlen(text)), style, float_to_u32_bits(font.size),
+        float_to_u32_bits(ui_sx(ui)), float_to_u32_bits(ui_sy(ui))
+    };
+    return ui_fnv1a64_bytes((const char *)parts, sizeof(parts));
+}
+
+/* Keep this frame's runs at the front. Unclaimed runs expire at frame end,
+ * including removed rows, collapsed fields and labels that fit after resize. */
+static ush_marquee_run *claim_marquee(mzt_marquees *m, uint64_t key) {
+    if (m->seen >= sizeof(m->runs) / sizeof(m->runs[0])) return NULL;
+    size_t i = m->seen;
+    while (i < m->count && m->runs[i].content_id != key) ++i;
+    ush_marquee_run run = i < m->count ? m->runs[i] : (ush_marquee_run){0};
+    if (m->seen < m->count && i < sizeof(m->runs) / sizeof(m->runs[0])) {
+        m->runs[i] = m->runs[m->seen];
+        if (i == m->count) ++m->count;
+    }
+    m->runs[m->seen] = run;
+    return &m->runs[m->seen++];
+}
+
+bool mzt_marquee_layout(mzt_ui *ui, mzt_label label, const gishur_box *box, const char *text,
+                         uint32_t style, uint16_t *clip, gishur_box copies[2]) {
+    mzt_marquees *m = &ui->marquees;
+    if (ui->system_reduced_motion || !text || !*text || box->width <= 1 || box->height <= 1 ||
+        ui->clip_count >= MAX_CLIPS || ui->cmd_count + 2 > MAX_COMMANDS) return false;
+
+    bool hovered = false, focused = false, tapped = false;
+    if (!label.automatic) {
+        if ((!m->pointer && !m->focus.keyboard && !m->tapped && !m->tap_id) || mzt_has_any_overlay(ui)) return false;
+        const gishur_box *target = label.target ? label.target : box;
+        const float x = m->tapped ? m->touch_x : ui->mouse_x;
+        const float y = m->tapped ? m->touch_y : ui->mouse_y;
+        bool hit = mzt_point_in_box(x, y, target);
+        if (hit && *clip) {
+            const int32_t *p = &ui->clips[(*clip - 1U) * 4U];
+            const float px = x * ui_sx(ui), py = y * ui_sy(ui);
+            hit = px >= p[0] && px < p[0] + p[2] && py >= p[1] && py < p[1] + p[3];
+        }
+        hovered = hit && m->pointer;
+        tapped = hit && m->tapped && mzt_point_in_box(x, y, box);
+        focused = label.focused && m->focus.keyboard && !mzt_ui_has_focused_text_input(ui);
+        if (!hovered && !focused && !tapped && !m->tap_id) return false;
+    }
+
+    const uint64_t key = marquee_key(ui, label, text, style);
+    if (!label.automatic && !hovered && !focused && !tapped && key != m->tap_id) return false;
+    const float width = mzt_measure_text_w(ui, text, style);
+    if (width <= box->width) return false;
+    const uint16_t viewport = mzt_push_clip_intersect(ui, box, *clip);
+    const int32_t *rect = &ui->clips[(viewport - 1U) * 4U];
+    if (rect[2] <= 0 || rect[3] <= 0) return false;
+    ush_marquee_run *run = claim_marquee(m, key);
+    if (run == NULL) return false;
+    ush_marquee_config cfg = ush_marquee_config_default();
+    cfg.gap_px = fmaxf(24, mzt_measure_text_w(ui, "   ", style));
+    if (label.automatic) {
+        cfg.start_dwell_sec = 3;
+        cfg.end_dwell_sec = 0;
+        cfg.velocity_px_per_sec = 100.0f / 3.0f;
+        cfg.max_laps = 0;
+    } else {
+        cfg.start_dwell_sec = 0.6;
+        const float chars = fmaxf(1, (float)SDL_utf8strlen(text));
+        cfg.velocity_px_per_sec = fmaxf(5.5f * width / chars, (width + cfg.gap_px) / 8);
+        cfg.max_laps = 2;
+    }
+    ush_marquee_sample sample = ush_marquee_update(run, &(ush_marquee_input){
+        .config = cfg, .automatic = label.automatic, .content_id = key, .visible_ns = m->now_ns,
+        .content_w = width, .viewport_w = box->width, .hovered = hovered, .focused = focused, .tapped = tapped
+    });
+    if (!sample.active) {
+        --m->seen;
+        return false;
+    }
+    if (tapped) m->tap_id = key;
+    if (sample.wake == USH_MARQUEE_FRAME) m->frame = true;
+    if (sample.wake == USH_MARQUEE_REST) {
+        const uint64_t deadline = m->now_ns + sample.wait_ns;
+        if (!m->deadline_ns || deadline < m->deadline_ns) m->deadline_ns = deadline;
+    }
+
+    *clip = viewport;
+    copies[0] = *box;
+    copies[0].width = width + 2;
+    copies[1] = copies[0];
+    copies[0].x += sample.offset_x;
+    copies[1].x += sample.wrap_x;
+    return true;
+}
+
+uint64_t mzt_visible_ns(const mzt_ui *ui) {
+    const ush_host *host = mzt_renderer_host(ui->renderer_mut);
+    return host != NULL ? ush_host_visible_clock_ns(host) : SDL_GetTicksNS();
+}
+
+int mzt_marquee_wait_ms(const mzt_ui *ui, int limit_ms) {
+    const uint64_t deadline = ui->marquees.deadline_ns;
+    if (!deadline) return limit_ms;
+    const uint64_t now = mzt_visible_ns(ui);
+    if (now >= deadline) return 0;
+    const uint64_t remaining = (deadline - now + 999999U) / 1000000U;
+    return remaining < (uint64_t)limit_ms ? (int)remaining : limit_ms;
+}
+
 bool mzt_ui_tick(mzt_ui *ui, double now_ms) {
     if (ui == NULL) return false;
-    bool dirty = false;
+    bool dirty = ui->marquees.deadline_ns && mzt_visible_ns(ui) >= ui->marquees.deadline_ns;
     double *list_ref = mzt_table_scroll_ref(ui);
     mzt_history_pane *history = mzt_ui_active_history_pane(ui);
     if (history != NULL &&
@@ -3259,6 +3369,10 @@ bool mzt_ui_tick(mzt_ui *ui, double now_ms) {
 }
 
 bool mzt_ui_is_animating(const mzt_ui *ui) {
+    return ui && (ui->marquees.frame || mzt_ui_needs_continuous_frames(ui));
+}
+
+bool mzt_ui_needs_continuous_frames(const mzt_ui *ui) {
     if (ui == NULL) return false;
     int surface = history_surface(ui);
     if (surface != 0) {
@@ -5794,6 +5908,10 @@ void mzt_ui_set_portal_appearance(mzt_ui *ui, const ush_portal_appearance *appea
     if (ui == NULL || appearance == NULL || !appearance->initial_read_done) return;
     bool reduced_motion = appearance->has_reduced_motion && appearance->reduced_motion;
     if (reduced_motion && !ui->system_reduced_motion) {
+        ui->marquees.frame = false;
+        ui->marquees.deadline_ns = 0;
+        ui->marquees.count = 0;
+        ui->marquees.tap_id = 0;
         mzt_smooth_scroller *scrollers[] = {
             &ui->list_smooth, &ui->facet_smooth, &ui->album_smooth, &ui->rs_queue_smooth,
             &ui->pl_sb_smooth, &ui->ext_smooth, &ui->ext_mgr_list_smooth, &ui->ext_mgr_detail_smooth,
@@ -5904,6 +6022,9 @@ void mzt_ui_offset_frame(mzt_ui *ui, umber_frame *frame, float dx, float dy) {
 void mzt_ui_set_view(mzt_ui *ui, mzt_view view) {
     if (ui == NULL || ui->view == view) return;
     ush_drop_batch_cancel(&ui->drop);
+    ui->marquees.focus = (ush_focus_modality){0};
+    ui->marquees.tapped = ui->marquees.touch_down = false;
+    ui->marquees.tap_id = 0;
     mzt_smooth_cancel(&ui->list_smooth);
     mzt_smooth_cancel(&ui->facet_smooth);
     mzt_smooth_cancel(&ui->album_smooth);

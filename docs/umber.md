@@ -275,6 +275,21 @@ current playback track, remains visible while paused, and clears when playback
 stops or the runtime disconnects. Open Properties to inspect a selected track.
 Rating and flag controls become available once that track's details load.
 
+Track Info scrolls each line that is too wide, including the file path. After
+a three-second rest the full value moves left and repeats, even while playback
+is paused. Hover over a field to see its full value. Extension tracks show
+their source attribution or “Extension stream”. Empty fields take no space.
+
+To keep the panel still, right-click Track Info, choose **Configure track
+information...**, and set **Overflow** to **Truncate**. New layouts and the
+settings reset use **Scroll**. Saved choices take precedence, including
+**Truncate** stored by an earlier version.
+
+Other clipped labels scroll on hover, including the Player Bar, table cells,
+album captions, playlists and extension cards. Keyboard navigation also
+reveals clipped text in focused rows and cards. Tapping a clipped label can
+replay it twice. System reduced motion keeps all these labels still.
+
 Click a row in the Library sidebar queue to focus that queue. Its selection
 is independent of the Library track table. Use Shift-click for ranges,
 Ctrl-click or Cmd-click to toggle rows, and Ctrl+A or Cmd+A to select the

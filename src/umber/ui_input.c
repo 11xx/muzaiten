@@ -7430,6 +7430,10 @@ void mzt_ui_cancel_interaction(mzt_ui *ui, SDL_Window *win) {
     if (ui == NULL) return;
     ush_drop_batch_cancel(&ui->drop);
     (void)mzt_hover_clear(ui);
+    ui->marquees.focus = (ush_focus_modality){0};
+    ui->marquees.pointer = false;
+    ui->marquees.touch_down = ui->marquees.tapped = false;
+    ui->marquees.tap_id = 0;
     (void)release_text_drags(ui);
     (void)release_scrollbar_drags(ui);
     mzt_ui_cancel_modal_sb_drags(ui);
@@ -10035,24 +10039,68 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
     }
 }
 
+/* Follow the focus changed by dispatch, including remapped navigation. A
+ * playback shortcut or a selection restored from disk cannot start a run. */
+static int keyboard_row(const mzt_ui *ui) {
+    if (ui->view == MZT_VIEW_EXTENSIONS) return mzt_ext_sel_focus(ui);
+    if (ui->view == MZT_VIEW_HISTORY) {
+        size_t row;
+        return ush_selection_focus(ui->history_view.selection, &row) ? (int)row : -1;
+    }
+    if (ui->view == MZT_VIEW_LIBRARY) {
+        if (ui->lib_focus_panel == MZT_LP_QUEUE) return rs_queue_focus_row(ui);
+        if (ui->lib_focus_panel == MZT_LP_ALBUMS) return ui->album_cursor_idx;
+    }
+    return ui->focused_row;
+}
+
 bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Window *win) {
     if (ui == NULL || ev == NULL || ipc == NULL) return false;
     bool hover_redraw = false;
+    mzt_marquees *m = &ui->marquees;
     switch (ev->type) {
     case SDL_EVENT_MOUSE_MOTION:
+        m->pointer = ev->motion.which != SDL_TOUCH_MOUSEID && ev->motion.state == 0;
+        if (m->touch_down && (fabsf(ev->motion.x - m->touch_x) > 6 || fabsf(ev->motion.y - m->touch_y) > 6))
+            m->touch_down = false;
         if (ev->motion.x != ui->mouse_x || ev->motion.y != ui->mouse_y) {
             hover_redraw = mzt_hover_clear(ui);
-            if (ev->motion.state == 0U) {
+            if (m->pointer) {
                 ui->hover_deadline_ms = mzt_now_ms() + 450.0;
                 hover_redraw = true;
             }
         }
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        ush_focus_modality_on_pointer(&m->focus);
+        m->pointer = m->tapped = false;
+        m->tap_id = 0;
+        m->touch_down = ev->button.which == SDL_TOUCH_MOUSEID && ev->button.button == SDL_BUTTON_LEFT &&
+                        !mzt_has_any_overlay(ui);
+        m->touch_x = ev->button.x;
+        m->touch_y = ev->button.y;
+        hover_redraw = mzt_hover_clear(ui) || m->count != 0;
+        break;
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+        m->tapped = m->touch_down && ev->button.which == SDL_TOUCH_MOUSEID &&
+                    fabsf(ev->button.x - m->touch_x) <= 6 && fabsf(ev->button.y - m->touch_y) <= 6 &&
+                    !mzt_has_any_overlay(ui);
+        m->touch_down = false;
+        hover_redraw = m->tapped;
+        break;
+    case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+        hover_redraw = mzt_hover_clear(ui) || m->pointer;
+        m->pointer = false;
+        break;
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+        m->focus = (ush_focus_modality){0};
+        m->pointer = m->touch_down = m->tapped = false;
+        m->tap_id = 0;
+        hover_redraw = mzt_hover_clear(ui) || m->count != 0;
+        break;
     case SDL_EVENT_MOUSE_WHEEL:
     case SDL_EVENT_KEY_DOWN:
-    case SDL_EVENT_WINDOW_MOUSE_LEAVE:
-    case SDL_EVENT_WINDOW_FOCUS_LOST:
+        m->touch_down = false;
         hover_redraw = mzt_hover_clear(ui);
         break;
     default: break;
@@ -10076,7 +10124,23 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         }
     }
     mzt_overlay_remember_focus(ui);
+    const bool navigation = ev->type == SDL_EVENT_KEY_DOWN && !overlay && !mzt_ui_has_focused_text_input(ui);
+    const int prior_row = navigation ? keyboard_row(ui) : -1;
+    char prior_facet[sizeof(ui->selected_facet)];
+    if (navigation) memcpy(prior_facet, ui->selected_facet, sizeof(prior_facet));
+    const int prior_playlist = ui->pl_sb_focus_row;
+    const bool prior_items = ui->playlist_items_focused;
+    const mzt_view prior_view = ui->view;
+    const mzt_lib_panel_id prior_panel = ui->lib_focus_panel;
     bool handled = handle_event(ui, ev, ipc, win, overlay);
+    if (navigation && handled && ui->view == prior_view && !mzt_has_any_overlay(ui)) {
+        bool playlist = ui->view == MZT_VIEW_PLAYLISTS &&
+            (prior_playlist != ui->pl_sb_focus_row || prior_items != ui->playlist_items_focused);
+        if (playlist || prior_row != keyboard_row(ui) || prior_panel != ui->lib_focus_panel ||
+            strcmp(prior_facet, ui->selected_facet) != 0) {
+            ush_focus_modality_on_key(&m->focus);
+        }
+    }
     uint64_t after = mzt_sync_overlays(ui, win);
     return handled || hover_redraw || overlay != after;
 }

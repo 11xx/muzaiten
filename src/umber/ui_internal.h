@@ -1026,6 +1026,7 @@ typedef struct mzt_gishur_scroll_cache {
     float pb_h;
     mzt_view view;
     uint32_t flags;
+    unsigned info_mask;
     int psb_target;
     int active_col_count;
     float col_w[MAX_ACTIVE_COLS];
@@ -1092,7 +1093,35 @@ typedef struct mzt_history_pane {
     gishur_box inline_box;
 } mzt_history_pane;
 
+/* Only visibly overflowing, engaged labels retain a run. The bound covers all
+ * Track Info fields plus a focused row, pointer row and a touch replay. */
+typedef struct mzt_label {
+    uint32_t surface;
+    uint32_t field;
+    const char *occurrence;
+    uint64_t serial;
+    bool focused;
+    bool automatic;
+    const gishur_box *target;
+} mzt_label;
+
+typedef struct mzt_marquees {
+    ush_marquee_run runs[3 * MZT_MAX_TABLE_COLS + 6];
+    size_t count;
+    size_t seen;
+    uint64_t now_ns;
+    uint64_t deadline_ns;
+    uint64_t tap_id;
+    bool frame;
+    bool pointer;
+    ush_focus_modality focus;
+    bool touch_down;
+    bool tapped;
+    float touch_x, touch_y;
+} mzt_marquees;
+
 struct mzt_ui {
+    mzt_marquees marquees;
     umber *measure_core;
     ush_overlay_stack *overlays;
     p6_text_input *overlay_opener_input;
@@ -1893,6 +1922,11 @@ void mzt_emit_stars_row(mzt_ui *ui, uint32_t elem, float x, float cy,
                         int rating0to100, float star_step, float star_draw_sz,
                         bool on_accent_sel, bool show_when_unrated, uint16_t clip);
 float mzt_measure_text_w(mzt_ui *ui, const char *str, uint32_t style_id);
+uint64_t mzt_visible_ns(const mzt_ui *ui);
+bool mzt_ui_needs_continuous_frames(const mzt_ui *ui);
+int mzt_marquee_wait_ms(const mzt_ui *ui, int limit_ms);
+bool mzt_marquee_layout(mzt_ui *ui, mzt_label label, const gishur_box *box, const char *text,
+                         uint32_t style, uint16_t *clip, gishur_box copies[2]);
 bool mzt_wrap_two_lines(mzt_ui *ui, const char *src, size_t slen, float max_w,
                         uint32_t style_id, size_t *out_l1_len, size_t *out_l2_off);
 p6_rect mzt_box_to_p6_rect(const gishur_box *b);

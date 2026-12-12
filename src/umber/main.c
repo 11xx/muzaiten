@@ -1766,8 +1766,9 @@ int main(int argc, char **argv) {
             ush_portal_appearance app;
             if (ush_portal_poll_appearance(portal, &app)) {
                 bool prev_eff = mzt_ui_effective_is_dark(ui);
+                bool prev_motion = ui->system_reduced_motion;
                 mzt_ui_set_portal_appearance(ui, &app);
-                if (mzt_ui_effective_is_dark(ui) != prev_eff) {
+                if (mzt_ui_effective_is_dark(ui) != prev_eff || prev_motion != ui->system_reduced_motion) {
                     dirty = true;
                 }
             }
@@ -1932,7 +1933,7 @@ int main(int argc, char **argv) {
         /* Dual-mode pacing:
          * - Active mode (smooth scroll, drag, flash, or dirty input): run at full display refresh_hz.
          * - Idle mode: advance seek bar at ~100 ms when playing and sleep cleanly for near-0% idle CPU. */
-        bool animating = mzt_ui_is_animating(ui) ||
+        bool animating = mzt_ui_needs_continuous_frames(ui) ||
                          mzt_studio_bridge_is_animating(studio, (uint64_t)now);
         if (animating) {
             dirty = true;
@@ -1980,6 +1981,12 @@ int main(int argc, char **argv) {
                 : vp_h;
             bool draw_busy = false;
             if (mzt_ui_build_frame_viewport(ui, app_w, app_h, st, rnd, &uf)) {
+                /* Renderer retirement can wake the loop well before the next display frame. */
+                if (ui->marquees.frame) {
+                    uint64_t next = ui->marquees.now_ns + (uint64_t)(1e9 / refresh_hz);
+                    if (!ui->marquees.deadline_ns || next < ui->marquees.deadline_ns)
+                        ui->marquees.deadline_ns = next;
+                }
                 if (slay.is_framed) {
                     mzt_ui_offset_frame(ui, &uf, slay.canvas_rect.x, slay.canvas_rect.y);
                 }
@@ -2022,7 +2029,7 @@ int main(int argc, char **argv) {
 
             /* Active animation pacing when submission does not block on synchronous vblank
              * (CPU, mailbox, or non-blocking render-thread FIFO submission). */
-            bool still_anim = mzt_ui_is_animating(ui) ||
+            bool still_anim = mzt_ui_needs_continuous_frames(ui) ||
                               mzt_studio_bridge_is_animating(studio, (uint64_t)frame_end_ms);
             if (!dirty && still_anim &&
                 (!mzt_renderer_is_wsi_vsync(rnd) || mzt_renderer_uses_render_thread(rnd))) {
@@ -2068,7 +2075,8 @@ int main(int argc, char **argv) {
                 int until_second = (int)fmin(250.0, fmax(1.0, ceil(next_second - now)));
                 if (until_second < idle_wait_ms) idle_wait_ms = until_second;
             }
-            have_waited_event = ush_event_wait_coalesced(&waited_event, idle_wait_ms);
+            idle_wait_ms = mzt_marquee_wait_ms(ui, idle_wait_ms);
+            if (idle_wait_ms > 0) have_waited_event = ush_event_wait_coalesced(&waited_event, idle_wait_ms);
         }
     }
 

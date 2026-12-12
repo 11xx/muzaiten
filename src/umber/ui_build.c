@@ -283,6 +283,76 @@ static void emit_ext_track_table_header(mzt_ui *ui, const gishur_box *vp, float 
     }
 }
 
+static bool emit_moving_label(mzt_ui *ui, mzt_label label, uint32_t elem, const gishur_box *box,
+                              const char *text, uint32_t style, uint32_t color, uint16_t clip) {
+    gishur_box copies[2];
+    if (!mzt_marquee_layout(ui, label, box, text, style, &clip, copies)) return false;
+    const char *copy = mzt_arena_printf(ui, "%s", text);
+    for (int i = 0; i < 2; ++i)
+        mzt_emit_text_raw(ui, elem, &copies[i], copy, (uint32_t)strlen(copy), style, color, clip);
+    return true;
+}
+
+static void emit_label(mzt_ui *ui, mzt_label label, uint32_t elem, const gishur_box *box,
+                       const char *text, uint32_t style, uint32_t color, bool center, bool right, uint16_t clip) {
+    if (!emit_moving_label(ui, label, elem, box, text, style, color, clip))
+        mzt_emit_text(ui, elem, box, text, style, color, center, right, clip);
+}
+
+static void emit_search_line(mzt_ui *ui, mzt_label label, uint32_t elem, const gishur_box *box,
+                             const char *text, const char *query, const mzt_span *spans, int count,
+                             uint32_t style, uint32_t color, uint16_t clip) {
+    gishur_box copies[2] = {*box};
+    int lines = mzt_marquee_layout(ui, label, box, text, style, &clip, copies) ? 2 : 1;
+    for (int i = 0; i < lines; ++i) {
+        if (count > 0)
+            mzt_emit_span_highlighted_text(ui, elem, &copies[i], text, spans, count, style, STYLE_SMALL_BOLD,
+                                           color, ui->theme->accent, clip);
+        else
+            mzt_emit_highlighted_text(ui, elem, &copies[i], text, query, style, STYLE_SMALL_BOLD,
+                                      color, ui->theme->accent, clip);
+    }
+}
+
+static mzt_label playback_label(const mzt_ipc_state *ipc, uint32_t field, bool automatic) {
+    return (mzt_label){automatic ? ID_RS_INFO_PANE : ID_PB_TITLE_GRP, field,
+        ipc->current_occurrence_id[0] ? ipc->current_occurrence_id : ipc->current_path,
+        ipc->current_track_gen, .automatic = automatic};
+}
+
+static void emit_ext_card_caption(mzt_ui *ui, const gishur_box *card, const gishur_box *cover,
+                                  int row, uint16_t clip, const mzt_ext_item *item,
+                                  const char *title, const char *subtitle) {
+    mzt_label label = {ID_EXT_CARD_0_BASE, 0, item ? item->key : title, item ? item->item_serial : 0,
+                       .focused = mzt_ext_sel_focus(ui) == row, .target = card};
+    gishur_box line = {card->x + 6, cover->y + cover->height + 5, card->width - 12, 16,
+                       gishur_attach_idx_invalid(), 0U};
+    emit_label(ui, label, ID_LIST_VIEWPORT, &line, title, STYLE_SMALL_BOLD, ui->theme->text_primary,
+               false, false, clip);
+    label.field = 1;
+    line.y += 17;
+    line.height = 14;
+    emit_label(ui, label, ID_LIST_VIEWPORT, &line, subtitle, STYLE_CAPTION, ui->theme->text_muted,
+               false, false, clip);
+}
+
+static void emit_ext_detail_labels(mzt_ui *ui, const mzt_ipc_state *ipc, float x, float y, float w,
+                                   const char *meta, uint16_t clip) {
+    mzt_label label = {ID_EXT_TITLE, 0, ipc->ext_detail_root.key, .serial = ipc->ext_detail_serial};
+    gishur_box line = {x, y + 8, w, 16, gishur_attach_idx_invalid(), 0U};
+    emit_label(ui, label, ID_LIST_VIEWPORT, &line, meta, STYLE_CAPTION, ui->theme->text_muted, false, false, clip);
+    label.field = 1;
+    line.y = y + 25;
+    line.height = 24;
+    emit_label(ui, label, ID_LIST_VIEWPORT, &line, ipc->ext_detail_title[0] ? ipc->ext_detail_title : "Details",
+               STYLE_HEADING, ui->theme->text_primary, false, false, clip);
+    label.field = 2;
+    line.y = y + 51;
+    line.height = 18;
+    emit_label(ui, label, ID_LIST_VIEWPORT, &line, ipc->ext_detail_subtitle, STYLE_SMALL,
+               ui->theme->text_secondary, false, false, clip);
+}
+
 static void emit_ext_track_table_row(mzt_ui *ui, const mzt_ipc_state *ipc, const gishur_box *vp,
                                      float content_x, float ry, float content_w, float row_h,
                                      int sec_idx, int ridx, int display_pos, int visual_idx,
@@ -318,6 +388,7 @@ static void emit_ext_track_table_row(mzt_ui *ui, const mzt_ipc_state *ipc, const
         const mzt_col_spec *cs = &tbl->cols[solved->col_indices[c]];
         gishur_box cb = {content_x + rel_xs[c], rb.y, solved->widths[c], rb.height,
                          gishur_attach_idx_invalid(), 0U};
+        mzt_label label = {ID_EXT_MIX_ROW_BASE, (uint32_t)cs->kind, it->key, it->item_serial, .focused = focused};
         switch (cs->kind) {
         case MZT_CK_TRACK:
             if (playing) {
@@ -345,20 +416,20 @@ static void emit_ext_track_table_row(mzt_ui *ui, const mzt_ipc_state *ipc, const
             break;
         }
         case MZT_CK_TITLE:
-            mzt_emit_text(ui, ID_LIST_VIEWPORT, &cb, it->title,
+            emit_label(ui, label, ID_LIST_VIEWPORT, &cb, it->title,
                           playing ? STYLE_SMALL_BOLD : STYLE_SMALL_MEDIUM,
                           col_pri, false, false, clip);
             break;
         case MZT_CK_ARTIST:
-            mzt_emit_text(ui, ID_LIST_VIEWPORT, &cb, it->artist, STYLE_SMALL,
+            emit_label(ui, label, ID_LIST_VIEWPORT, &cb, it->artist, STYLE_SMALL,
                           col_sec, false, false, clip);
             break;
         case MZT_CK_ALBUM:
-            mzt_emit_text(ui, ID_LIST_VIEWPORT, &cb, it->album, STYLE_SMALL,
+            emit_label(ui, label, ID_LIST_VIEWPORT, &cb, it->album, STYLE_SMALL,
                           col_sec, false, false, clip);
             break;
         case MZT_CK_DATE:
-            mzt_emit_text(ui, ID_LIST_VIEWPORT, &cb, it->released, STYLE_CAPTION,
+            emit_label(ui, label, ID_LIST_VIEWPORT, &cb, it->released, STYLE_CAPTION,
                           col_mut, false, false, clip);
             break;
         case MZT_CK_RATING: {
@@ -379,7 +450,7 @@ static void emit_ext_track_table_row(mzt_ui *ui, const mzt_ipc_state *ipc, const
         case MZT_CK_DURATION: {
             char ds[32] = "";
             if (it->duration_sec > 0.01) mzt_format_duration(it->duration_sec, ds);
-            mzt_emit_text(ui, ID_LIST_VIEWPORT, &cb, ds, STYLE_MONO, col_sec, false, true, clip);
+            emit_label(ui, label, ID_LIST_VIEWPORT, &cb, ds, STYLE_MONO, col_sec, false, true, clip);
             break;
         }
         default:
@@ -389,7 +460,7 @@ static void emit_ext_track_table_row(mzt_ui *ui, const mzt_ipc_state *ipc, const
 }
 
 /* Helper: two-line centered text wrapping for AlbumGrid cards. */
-static void emit_aligned_two_line(mzt_ui *ui, uint32_t elem, float x, float y, float w,
+static void emit_aligned_two_line(mzt_ui *ui, const mzt_label *label, uint32_t elem, float x, float y, float w,
                                   const char *text, uint32_t style_id, uint32_t col,
                                   bool center_x, bool right_x, uint16_t clip) {
     if (text == NULL || text[0] == '\0' || w <= 8.0f) return;
@@ -397,7 +468,10 @@ static void emit_aligned_two_line(mzt_ui *ui, uint32_t elem, float x, float y, f
     size_t l1_len = len;
     size_t l2_off = len;
     gishur_box l1 = {x, y, w, 14.0f, gishur_attach_idx_invalid(), 0U};
-    if (!mzt_wrap_two_lines(ui, text, len, w, style_id, &l1_len, &l2_off)) {
+    bool wrapped = mzt_wrap_two_lines(ui, text, len, w, style_id, &l1_len, &l2_off);
+    if (label && (!wrapped || mzt_measure_text_w(ui, text + l2_off, style_id) > w) &&
+        emit_moving_label(ui, *label, elem, &l1, text, style_id, col, clip)) return;
+    if (!wrapped) {
         mzt_emit_text(ui, elem, &l1, text, style_id, col, center_x, right_x, clip);
         return;
     }
@@ -427,7 +501,7 @@ static void emit_hover_tooltip(mzt_ui *ui, float vw, float vh) {
         return;
     }
 
-    enum { MAX_TOOLTIP_LINES = 12 };
+    enum { MAX_TOOLTIP_LINES = 32 };
     const char *lines[MAX_TOOLTIP_LINES];
     size_t count = 0U;
     float w = 0.0f;
@@ -544,7 +618,7 @@ static bool emit_queue_number_indicator(mzt_ui *ui, uint32_t id, const gishur_bo
     return true;
 }
 
-static void emit_queue_title(mzt_ui *ui, uint32_t id, gishur_box box, const mzt_track *track,
+static void emit_queue_title(mzt_ui *ui, mzt_label label, uint32_t id, gishur_box box, const mzt_track *track,
                              int priority, const char *title, uint32_t style, uint32_t fg, uint16_t clip) {
     const mzt_theme *th = ui->theme;
     if (track != NULL) {
@@ -563,7 +637,7 @@ static void emit_queue_title(mzt_ui *ui, uint32_t id, gishur_box box, const mzt_
             box.width -= 28.0f;
         }
     }
-    mzt_emit_text(ui, id, &box, title, style, fg, false, false, clip);
+    emit_label(ui, label, id, &box, title, style, fg, false, false, clip);
 }
 
 static const char *queue_indicator_title(mzt_ui *ui, const mzt_ipc_state *ipc, const mzt_track *track,
@@ -1062,8 +1136,17 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
             if (t_dur > 0.01) mzt_format_duration(t_dur, ds);
             uint32_t fg_p = th->text_primary;
             uint32_t fg_s = is_sel ? th->text_on_sel_secondary : th->text_secondary;
+            size_t focus;
+            const mzt_history_row *listen = live_history && (size_t)i < ipc->history_count ? &ipc->history_rows[i] : NULL;
+            mzt_label label = {
+                .surface = ID_HIST_DEST_BTN,
+                .occurrence = listen ? listen->track.path : t_time,
+                .serial = listen ? (uint64_t)listen->id : 0,
+                .focused = listen && ush_selection_focus(pane->selection, &focus) && focus == (size_t)i
+            };
             for (int c = 0; c < hsolved.count; ++c) {
                 const mzt_col_spec *cs = &htbl->cols[hsolved.col_indices[c]];
+                label.field = (uint32_t)cs->kind;
                 gishur_box cell = {cx[c], ry, cw[c], (float)rh, gishur_attach_idx_invalid(), 0U};
                 const char *txt = "";
                 uint32_t st_id = STYLE_SMALL;
@@ -1077,7 +1160,7 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
                 case MZT_CK_SCROBBLED: txt = t_stat;   st_id = STYLE_CAPTION; col = stat_col; break;
                 default: break;
                 }
-                mzt_emit_text(ui, ID_LIST_VIEWPORT, &cell, txt, st_id, col, false, cs->right_align, rclip);
+                emit_label(ui, label, ID_LIST_VIEWPORT, &cell, txt, st_id, col, false, cs->right_align, rclip);
             }
             ry += (float)rh;
         }
@@ -1761,13 +1844,17 @@ static void emit_player_bar_commands(mzt_ui *ui, const gishur_frame *gf,
         uint16_t tclip = mzt_push_clip(ui, &b);
         gishur_box l1 = {b.x, b.y, b.width, 16.0f, gishur_attach_idx_invalid(), 0U};
         gishur_box l2 = {b.x, b.y + 15.0f, b.width, 15.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, ID_PB_TITLE, &l1, np_title, STYLE_BODY_BOLD, th->text_primary, false, false, tclip);
+        if (mzt_hover_hit(ui, &l1, allow_hover)) ui->hover_text = np_title;
+        emit_label(ui, playback_label(ipc, ID_PB_TITLE, false), ID_PB_TITLE, &l1, np_title,
+                   STYLE_BODY_BOLD, th->text_primary, false, false, tclip);
         if (np_artist[0] != '\0' || np_album[0] != '\0') {
             const char *sub = np_date[0] != '\0'
                 ? mzt_arena_printf(ui, "%s - %s (%s)", np_artist, np_album, np_date)
                 : mzt_arena_printf(ui, "%s%s%s", np_artist,
                                    (np_artist[0] != '\0' && np_album[0] != '\0') ? " - " : "", np_album);
-            mzt_emit_text(ui, ID_PB_SUBTITLE, &l2, sub, STYLE_SMALL, th->text_secondary, false, false, tclip);
+            if (mzt_hover_hit(ui, &l2, allow_hover)) ui->hover_text = sub;
+            emit_label(ui, playback_label(ipc, ID_PB_SUBTITLE, false), ID_PB_SUBTITLE, &l2, sub,
+                       STYLE_SMALL, th->text_secondary, false, false, tclip);
         }
     }
 
@@ -2650,7 +2737,7 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
         const char *msg = mzt_arena_printf(ui, "Forget play/skip behavior for \"%s\" by %s? History logs remain intact.",
                                            ui->forget_target_title[0] ? ui->forget_target_title : "selected track",
                                            ui->forget_target_artist[0] ? ui->forget_target_artist : "unknown artist");
-        emit_aligned_two_line(ui, ID_ROOT, body.x, body.y, body.width, msg, STYLE_SMALL, th->text_secondary, false, false, 0U);
+        emit_aligned_two_line(ui, NULL, ID_ROOT, body.x, body.y, body.width, msg, STYLE_SMALL, th->text_secondary, false, false, 0U);
 
         gishur_box imported = {mx + 18.0f, my + 103.0f, mw - 36.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
         ui->forget_imported_rect = (mzt_popup_rect){imported.x, imported.y, imported.width, imported.height, true};
@@ -3986,6 +4073,131 @@ void mzt_ui_set_scale(mzt_ui *ui, float scale_x, float scale_y) {
     ui->scale_y = (isfinite(scale_y) && scale_y > 0.0f) ? scale_y : 1.0f;
 }
 
+static bool service_track(const mzt_ipc_state *ipc) {
+    return ipc->current_ext_id[0] || strncmp(ipc->current_path, "muzaiten-ext:", 13) == 0;
+}
+
+static void track_info_lines(mzt_ui *ui, const mzt_ipc_state *ipc, const char *info_lines[6]) {
+    const mzt_layout_config *cfg = &ui->layout;
+    /* Format configured metadata separator with item spacing */
+    char sep_str[160];
+    const int spacing = cfg->ti_item_spacing < 0 ? 0 : cfg->ti_item_spacing > 12 ? 12 : cfg->ti_item_spacing;
+    const char *separator = cfg->ti_separator;
+    if (strcmp(separator, " · ") == 0) separator = "·";
+    else if (strcmp(separator, " | ") == 0) separator = "|";
+    else if (strcmp(separator, " - ") == 0) separator = "-";
+    snprintf(sep_str, sizeof(sep_str), "%*s%s%*s", spacing, "", separator, separator[0] ? spacing : 0, "");
+
+    char meta_fmt_tok[96] = "";
+    char meta_dur_tok[32] = "";
+    char meta_sz_tok[32] = "";
+    char meta_br_tok[32] = "";
+    char meta_sr_tok[32] = "", meta_bd_tok[32] = "", meta_ch_tok[32] = "", meta_codec_tok[32] = "";
+
+    if (!mzt_ipc_has_active_track(ipc)) {
+        info_lines[0] = "No track playing";
+        return;
+    }
+    const mzt_track_details *td = ipc->active_details.loaded ? &ipc->active_details : NULL;
+    {
+        const mzt_track *track = td != NULL ? &td->track : NULL;
+        mzt_active_track_labels labels = mzt_get_active_track_labels(ipc);
+        const char *filename = service_track(ipc) ? NULL : strrchr(ipc->current_path, '/');
+        info_lines[0] = labels.title[0] ? labels.title : filename ? filename + 1 : "";
+        info_lines[1] = labels.artist;
+        info_lines[2] = labels.album;
+        info_lines[3] = ipc->current_date[0] ? ipc->current_date : (track != NULL ? track->date : "");
+        if (service_track(ipc)) {
+            const char *source = td ? td->source_attribution : "";
+            while (isspace((unsigned char)*source)) ++source;
+            size_t n = strlen(source);
+            while (n && isspace((unsigned char)source[n - 1])) --n;
+            info_lines[5] = n ? mzt_arena_printf(ui, "%.*s", (int)n, source) : "Extension stream";
+        } else {
+            info_lines[5] = ipc->current_path;
+        }
+        double li_dur = ipc->duration_sec > 0.01 ? ipc->duration_sec
+            : (track != NULL ? track->duration_sec : 0.0);
+        const char *li_codec = ipc->current_codec[0] ? ipc->current_codec
+            : (track != NULL ? track->codec : "");
+        int li_sr = ipc->current_sample_rate_hz > 0 ? ipc->current_sample_rate_hz
+            : (track != NULL ? track->sample_rate_hz : 0);
+        int li_bd = ipc->current_bit_depth > 0 ? ipc->current_bit_depth
+            : (track != NULL ? track->bit_depth : 0);
+        int li_br = ipc->current_bitrate_kbps > 0 ? ipc->current_bitrate_kbps
+            : (track != NULL ? track->bitrate_kbps : 0);
+        const int li_ch = ipc->current_channels > 0 ? ipc->current_channels : td != NULL ? td->channels : 0;
+        if (li_sr > 0) {
+            if (li_sr % 1000 == 0) snprintf(meta_sr_tok, sizeof(meta_sr_tok), "%d kHz", li_sr / 1000);
+            else snprintf(meta_sr_tok, sizeof(meta_sr_tok), "%.1f kHz", (double)li_sr / 1000.0);
+        }
+        if (li_bd > 0) snprintf(meta_bd_tok, sizeof(meta_bd_tok), "%d-bit", li_bd);
+        if (li_ch > 0) snprintf(meta_ch_tok, sizeof(meta_ch_tok), "%d ch", li_ch);
+        for (size_t i = 0; i < sizeof(meta_codec_tok) - 1U && li_codec[i]; ++i) {
+            const unsigned char ch = (unsigned char)li_codec[i];
+            meta_codec_tok[i] = (char)(ch >= 'a' && ch <= 'z' ? ch - 'a' + 'A' : ch);
+        }
+        int64_t li_sz = td != NULL ? td->file_size : 0;
+
+        if (li_dur > 0.01) mzt_format_duration(li_dur, meta_dur_tok);
+        if (li_sz > 0) mzt_format_bytes((uint64_t)li_sz, meta_sz_tok);
+        if (li_br > 0) snprintf(meta_br_tok, sizeof(meta_br_tok), "%d kbps", li_br);
+        size_t fpos = 0U;
+        if (li_codec[0] != '\0') {
+            int w = snprintf(meta_fmt_tok + fpos, sizeof(meta_fmt_tok) - fpos, "%s", li_codec);
+            if (w > 0) fpos += (size_t)w;
+        }
+        if (li_sr > 0 && fpos + 16U < sizeof(meta_fmt_tok)) {
+            int w = snprintf(meta_fmt_tok + fpos, sizeof(meta_fmt_tok) - fpos, "%s%.1f kHz",
+                             fpos > 0U ? " " : "", (double)li_sr / 1000.0);
+            if (w > 0) fpos += (size_t)w;
+        }
+        if (li_bd > 0 && fpos + 12U < sizeof(meta_fmt_tok)) {
+            int w = snprintf(meta_fmt_tok + fpos, sizeof(meta_fmt_tok) - fpos, "%s%d-bit",
+                             fpos > 0U ? " " : "", li_bd);
+            if (w > 0) fpos += (size_t)w;
+        }
+    }
+
+    {
+        const char *toks[MZT_TI_META_COUNT] = {meta_fmt_tok, meta_dur_tok, meta_sz_tok, meta_br_tok,
+            meta_sr_tok, meta_bd_tok, meta_ch_tok, meta_codec_tok};
+        char tech_buf[1536] = "";
+        size_t tpos = 0U;
+        for (int pos = 0; pos < MZT_TI_META_COUNT; ++pos) {
+            const int mi = cfg->ti_meta_order[pos];
+            if (mi < 0 || mi >= MZT_TI_META_COUNT) continue;
+            if (!cfg->ti_meta_visible[mi]) continue;
+            if (cfg->ti_meta_when[mi] == 2) continue;
+            const char *val = toks[mi];
+            if (!val[0]) continue;
+            int w = snprintf(tech_buf + tpos, sizeof(tech_buf) - tpos, "%s%s",
+                             tpos > 0U ? sep_str : "", val);
+            if (w > 0 && tpos + (size_t)w < sizeof(tech_buf)) tpos += (size_t)w;
+        }
+        info_lines[4] = tech_buf[0] ? mzt_arena_printf(ui, "%s", tech_buf) : "";
+    }
+    for (int i = 0; i < 6; ++i) {
+        if (!info_lines[i][strspn(info_lines[i], " \t\r\n")]) info_lines[i] = "";
+    }
+}
+
+static const char *compact_path(mzt_ui *ui, const char *path, uint32_t style, float width) {
+    const char *file = strrchr(path, '/');
+    if (!file || !file[1] || !ui->measure_core) return path;
+    const char *first = strchr(path + 1, '/');
+    if (first && first < file) {
+        const char *shorter = mzt_arena_printf(ui, "%.*s/…%s", (int)(first - path), path, file);
+        if (mzt_measure_text_w(ui, shorter, style) <= width) return shorter;
+    }
+    const mzt_text_style font = mzt_style_info_for(ui, style);
+    char tail[sizeof(((mzt_ipc_state *)0)->current_path) + 4];
+    if (umber_ellipsize(ui->measure_core, path, (uint32_t)strlen(path), ush_snap_font_px(font.size, ui->scale_y),
+                        font.weight, font.family, width * ui->scale_x, UMBER_ELLIPSIZE_START,
+                        tail, sizeof(tail), NULL)) return mzt_arena_printf(ui, "%s", tail);
+    return file + 1;
+}
+
 bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                         const mzt_ipc_state *ipc,
                         const mzt_renderer *renderer,
@@ -4009,6 +4221,10 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
 
     ui->last_vw = vw;
     ui->last_vh = vh;
+    ui->marquees.now_ns = mzt_visible_ns(ui);
+    ui->marquees.seen = 0;
+    ui->marquees.deadline_ns = 0;
+    ui->marquees.frame = false;
     ui->cmd_count = 0U;
     ui->clip_count = 0U;
     ui->text_used = 0U;
@@ -4054,6 +4270,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     const mzt_theme *th = ui->theme;
     const mzt_layout_config *cfg = &ui->layout;
 
+    const char *info_lines[6] = {"", "", "", "", "", ""};
     mzt_sync_ipc_to_settings(ui, ipc);
     const bool live_v2_pre = (ipc->conn == MZT_CONN_CONNECTED && ipc->protocol_version >= 2);
     const char *cur_gmode = build_effective_group_mode(ui);
@@ -4507,6 +4724,13 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     float cur_small_px = mzt_style_info_for(ui, STYLE_SMALL).size;
     float cur_small_bold_px = mzt_style_info_for(ui, STYLE_SMALL_BOLD).size;
 
+    unsigned info_mask = 0;
+    if (mzt_right_sidebar_active(cfg, ui->view) && cfg->show_right_track_info) {
+        track_info_lines(ui, ipc, info_lines);
+        for (int i = 0; i < 6; ++i)
+            if (cfg->ti_field_visible[i] && info_lines[i][0]) info_mask |= 1U << i;
+    }
+
     const mzt_gishur_scroll_cache *gsc = &ui->gishur_scroll_cache;
     bool gishur_scroll_hit = can_scroll_reposition &&
                              ui->has_gframe &&
@@ -4523,6 +4747,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                              gsc->pb_h == cur_pb_h &&
                              gsc->view == ui->view &&
                              gsc->flags == gsc_flags &&
+                             gsc->info_mask == info_mask &&
                              gsc->psb_target == (int)ui->psb_target &&
                              gsc->active_col_count == ui->active_col_count &&
                              memcmp(gsc->col_w, col_w, (size_t)ui->active_col_count * sizeof(float)) == 0 &&
@@ -5415,7 +5640,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 float rows_height = 0.0f;
                 int visible = 0;
                 for (int i = 0; i < 6; ++i) {
-                    if (!cfg->ti_field_visible[i]) continue;
+                    if (!(info_mask & (1U << i))) continue;
                     const float nominal = (i == 0 ? 17.0f : 14.0f) + (float)cfg->ti_field_size[i] * 1.5f;
                     rows_height += fmaxf(12.0f, fminf(nominal, 28.0f));
                     ++visible;
@@ -5426,20 +5651,18 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             ri.flags |= GISHUR_DECL_CLIP | GISHUR_DECL_MIN_ZERO_Y;
             gishur_node_idx n_ri = mzt_push_node(ui->gctx, &ri);
 
-            int vis_slot = 0;
             for (int pos = 0; pos < 6; ++pos) {
                 int fid = cfg->ti_field_order[pos];
                 if (fid < 0 || fid > 5) fid = pos;
-                if (!cfg->ti_field_visible[fid]) continue;
+                if (!(info_mask & (1U << fid))) continue;
                 int fsz = cfg->ti_field_size[fid];
                 float ti_row_h = (fid == 0 ? 17.0f : 14.0f) + (float)fsz * 1.5f;
                 if (ti_row_h < 12.0f) ti_row_h = 12.0f;
                 if (ti_row_h > 28.0f) ti_row_h = 28.0f;
-                gishur_decl ir = gishur_decl_default(gishur_id_make((uint64_t)(ID_RS_INFO_ROW_BASE + vis_slot)), n_ri);
+                gishur_decl ir = gishur_decl_default(gishur_id_make((uint64_t)(ID_RS_INFO_ROW_BASE + fid)), n_ri);
                 ir.width = gishur_size_grow(0.0f, 0.0f);
                 ir.height = gishur_size_fixed(ti_row_h);
                 mzt_push_node(ui->gctx, &ir);
-                vis_slot++;
             }
         }
 
@@ -5506,6 +5729,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         sc->pb_h = cur_pb_h;
         sc->view = ui->view;
         sc->flags = gsc_flags;
+        sc->info_mask = info_mask;
         sc->psb_target = (int)ui->psb_target;
         sc->active_col_count = ui->active_col_count;
         memcpy(sc->col_w, col_w, (size_t)ui->active_col_count * sizeof(float));
@@ -5658,6 +5882,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     ui->tuner_chip_box_count = 0;
     ui->last_rs_load_more_box = (gishur_box){0};
     ui->last_files_hint_close_box = (gishur_box){0};
+    ui->rs_info_hover_field = -1;
     memset(ui->rs_info_link_valid, 0, sizeof(ui->rs_info_link_valid));
     memset(ui->rs_info_link_boxes, 0, sizeof(ui->rs_info_link_boxes));
     ui->rs_info_track_gen = ipc->current_track_gen;
@@ -5698,7 +5923,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             }
 
             gishur_box nb = {b.x + 6.0f, b.y, b.width - right_res, b.height, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, (uint32_t)fid, &nb, fc->label, is_sel ? STYLE_SMALL_BOLD : STYLE_SMALL_MEDIUM,
+            mzt_label label = {ID_AS_LIST_AREA, 0, fc->selection_key,
+                               .focused = is_sel && ui->lib_focus_panel == MZT_LP_ARTISTS};
+            emit_label(ui, label, (uint32_t)fid, &nb, fc->label, is_sel ? STYLE_SMALL_BOLD : STYLE_SMALL_MEDIUM,
                           is_sel ? th->text_on_accent : th->text_primary, false, false, as_clip);
         }
         mzt_sort_list_cmds_by_layer(ui, as_cmd_start);
@@ -5778,11 +6005,18 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
 
             gishur_box l1 = {b.x + indent, b.y + 2.0f, b.width - indent - 48.0f, 15.0f, gishur_attach_idx_invalid(), 0U};
             gishur_box l2 = {b.x + indent, b.y + 17.0f, b.width - indent - 48.0f, 13.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, (uint32_t)nid, &l1, ent->label,
+            mzt_label label = {
+                .surface = ID_PL_SB_VIEWPORT, .occurrence = ent->key[0] ? ent->key : ent->label,
+                .serial = !is_snap && ent->index >= 0 && (size_t)ent->index < ipc->playlist_count
+                    ? (uint64_t)ipc->playlists[ent->index].id : 0,
+                .focused = !ui->playlist_items_focused && ui->pl_sb_focus_row == eidx
+            };
+            emit_label(ui, label, (uint32_t)nid, &l1, ent->label,
                           sel ? STYLE_SMALL_BOLD : STYLE_SMALL_MEDIUM, sel ? th->text_on_accent : th->text_primary,
                           false, false, pl_clip);
             if (ent->subtitle[0] != '\0') {
-                mzt_emit_text(ui, (uint32_t)nid, &l2, ent->subtitle, STYLE_CAPTION,
+                label.field = 1;
+                emit_label(ui, label, (uint32_t)nid, &l2, ent->subtitle, STYLE_CAPTION,
                               sel ? MZT_RGBA(255, 255, 255, 210) : th->text_muted, false, false, pl_clip);
             }
         }
@@ -5873,13 +6107,16 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                               MZT_RGBA(255, 255, 255, 240), true, false, aclip);
             }
 
-            emit_aligned_two_line(ui, (uint32_t)tid, b.x + 6.0f, cov.y + cov.height + 4.0f,
+            mzt_label caption = {ID_ALBUM_GRID, 0, al_key,
+                .focused = alb_match && ui->lib_focus_panel == MZT_LP_ALBUMS, .target = &b};
+            emit_aligned_two_line(ui, &caption, (uint32_t)tid, b.x + 6.0f, cov.y + cov.height + 4.0f,
                                   b.width - 12.0f, al->album, STYLE_SMALL, th->text_primary,
                                   alb_align_center, alb_align_right, aclip);
 
             gishur_box dtb = {b.x + 6.0f, cov.y + cov.height + 36.0f, b.width - 12.0f, 12.0f,
                               gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, (uint32_t)tid, &dtb, al->release_date[0] ? al->release_date : al->year,
+            caption.field = 1;
+            emit_label(ui, caption, (uint32_t)tid, &dtb, al->release_date[0] ? al->release_date : al->year,
                           STYLE_CAPTION, th->text_muted, alb_align_center, alb_align_right, aclip);
 
             float star_y = cov.y + cov.height + 55.0f;
@@ -6016,7 +6253,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                             else if (ck == COL_KIND_DURATION) { txt = ds; st_id = STYLE_MONO; }
                             else if (ck == COL_KIND_YEAR) { txt = tr->year; st_id = STYLE_MONO; col = th->text_muted; }
                             else if (ck == COL_KIND_DATE) { txt = tr->release_date; st_id = STYLE_MONO; col = th->text_muted; }
-                            mzt_emit_text(ui, drid, &cb, txt, st_id, col, false, ui->active_cols[c].right_align, aclip);
+                            mzt_label label = {ID_EXPLORER_HDR, (uint32_t)ck, tr->path, .focused = false};
+                            emit_label(ui, label, drid, &cb, txt, st_id, col, false, ui->active_cols[c].right_align, aclip);
                         }
                         cx += dcw[c] + 6.0f;
                     }
@@ -6183,48 +6421,33 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             mzt_format_duration(t_dur, dur_s);
             const char *tech = mzt_arena_printf(ui, "%s   %s", t_codec, dur_s);
             gishur_box tech_b = {b.x + b.width - 210.0f, y0, 200.0f, line_h, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, (uint32_t)rid, &tech_b, tech, STYLE_CAPTION, c_mut, false, true, list_clip);
+            mzt_label label = {ID_SEARCH_BOX, 4, t_occ[0] ? t_occ : t_path, .focused = ui->focused_row == (int)gidx};
+            emit_label(ui, label, (uint32_t)rid, &tech_b, tech, STYLE_CAPTION, c_mut, false, true, list_clip);
 
             gishur_box l0 = {b.x + 30.0f, y0, b.width - 246.0f, line_h, gishur_attach_idx_invalid(), 0U};
-            if (live_hit != NULL && live_hit->title_span_count > 0) {
-                mzt_emit_span_highlighted_text(ui, (uint32_t)rid, &l0, t_title,
-                                               live_hit->title_spans, live_hit->title_span_count,
-                                               STYLE_SMALL, STYLE_SMALL_BOLD, c_pri, th->accent, list_clip);
-            } else {
-                mzt_emit_highlighted_text(ui, (uint32_t)rid, &l0, t_title, search_q,
-                                          STYLE_SMALL, STYLE_SMALL_BOLD, c_pri, th->accent, list_clip);
-            }
+            label.field = 0;
+            emit_search_line(ui, label, (uint32_t)rid, &l0, t_title, search_q,
+                             live_hit ? live_hit->title_spans : NULL, live_hit ? live_hit->title_span_count : 0,
+                             STYLE_SMALL, c_pri, list_clip);
 
             gishur_box l1 = {b.x + 30.0f, y0 + line_h, b.width - 44.0f, line_h, gishur_attach_idx_invalid(), 0U};
-            if (live_hit != NULL && live_hit->artist_span_count > 0) {
-                mzt_emit_span_highlighted_text(ui, (uint32_t)rid, &l1, t_artist,
-                                               live_hit->artist_spans, live_hit->artist_span_count,
-                                               STYLE_SMALL, STYLE_SMALL_BOLD, c_sec, th->accent, list_clip);
-            } else {
-                mzt_emit_highlighted_text(ui, (uint32_t)rid, &l1, t_artist, search_q,
-                                          STYLE_SMALL, STYLE_SMALL_BOLD, c_sec, th->accent, list_clip);
-            }
+            label.field = 1;
+            emit_search_line(ui, label, (uint32_t)rid, &l1, t_artist, search_q,
+                             live_hit ? live_hit->artist_spans : NULL, live_hit ? live_hit->artist_span_count : 0,
+                             STYLE_SMALL, c_sec, list_clip);
 
             const char *alb_line = t_date[0] != '\0' ? mzt_arena_printf(ui, "%s  (%s)", t_album, t_date) : t_album;
             gishur_box l2 = {b.x + 30.0f, y0 + line_h * 2.0f, b.width - 44.0f, line_h, gishur_attach_idx_invalid(), 0U};
-            if (live_hit != NULL && live_hit->album_span_count > 0) {
-                mzt_emit_span_highlighted_text(ui, (uint32_t)rid, &l2, alb_line,
-                                               live_hit->album_spans, live_hit->album_span_count,
-                                               STYLE_SMALL, STYLE_SMALL_BOLD, c_sec, th->accent, list_clip);
-            } else {
-                mzt_emit_highlighted_text(ui, (uint32_t)rid, &l2, alb_line, search_q,
-                                          STYLE_SMALL, STYLE_SMALL_BOLD, c_sec, th->accent, list_clip);
-            }
+            label.field = 2;
+            emit_search_line(ui, label, (uint32_t)rid, &l2, alb_line, search_q,
+                             live_hit ? live_hit->album_spans : NULL, live_hit ? live_hit->album_span_count : 0,
+                             STYLE_SMALL, c_sec, list_clip);
 
             gishur_box l3 = {b.x + 30.0f, y0 + line_h * 3.0f, b.width - 44.0f, line_h, gishur_attach_idx_invalid(), 0U};
-            if (live_hit != NULL && live_hit->path_span_count > 0) {
-                mzt_emit_span_highlighted_text(ui, (uint32_t)rid, &l3, t_path,
-                                               live_hit->path_spans, live_hit->path_span_count,
-                                               STYLE_CAPTION, STYLE_SMALL_BOLD, c_mut, th->accent, list_clip);
-            } else {
-                mzt_emit_highlighted_text(ui, (uint32_t)rid, &l3, t_path, search_q,
-                                          STYLE_CAPTION, STYLE_SMALL_BOLD, c_mut, th->accent, list_clip);
-            }
+            label.field = 3;
+            emit_search_line(ui, label, (uint32_t)rid, &l3, t_path, search_q,
+                             live_hit ? live_hit->path_spans : NULL, live_hit ? live_hit->path_span_count : 0,
+                             STYLE_CAPTION, c_mut, list_clip);
         }
         if (has_search_vp) {
             emit_overlay_scrollbar(ui, &ui->list_sb, &search_vp, *scroll_ref,
@@ -6602,18 +6825,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                         const char *meta_line = ipc->ext_detail_header_sub[0] != '\0'
                             ? mzt_arena_printf(ui, "%s · %s · %s", kind_s, ipc->ext_detail_header_sub, cnt_s)
                             : mzt_arena_printf(ui, "%s · %s", kind_s, cnt_s);
-                        gishur_box mline = {tx, hb.y + 8.0f, tw, 16.0f, gishur_attach_idx_invalid(), 0U};
-                        mzt_emit_text(ui, ID_LIST_VIEWPORT, &mline, meta_line, STYLE_CAPTION, th->text_muted, false, false, hclip);
-
-                        gishur_box tb1 = {tx, hb.y + 25.0f, tw, 24.0f, gishur_attach_idx_invalid(), 0U};
-                        mzt_emit_text(ui, ID_LIST_VIEWPORT, &tb1,
-                                      ipc->ext_detail_title[0] ? ipc->ext_detail_title : "Details",
-                                      STYLE_HEADING, th->text_primary, false, false, hclip);
-                        if (ipc->ext_detail_subtitle[0] != '\0') {
-                            gishur_box tb2 = {tx, hb.y + 51.0f, tw, 18.0f, gishur_attach_idx_invalid(), 0U};
-                            mzt_emit_text(ui, ID_LIST_VIEWPORT, &tb2, ipc->ext_detail_subtitle,
-                                          STYLE_SMALL, th->text_secondary, false, false, hclip);
-                        }
+                        emit_ext_detail_labels(ui, ipc, tx, hb.y, tw, meta_line, hclip);
                         if (has_bio) {
                             char short_bio[248];
                             cat_copy(short_bio, sizeof(short_bio), ipc->ext_detail_bio);
@@ -6833,18 +7045,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                             const char *meta_line = ipc->ext_detail_header_sub[0] != '\0'
                                 ? mzt_arena_printf(ui, "%s · %s", kind_s, ipc->ext_detail_header_sub)
                                 : kind_s;
-                            gishur_box mline = {tx, hb.y + 8.0f, tw, 16.0f, gishur_attach_idx_invalid(), 0U};
-                            mzt_emit_text(ui, ID_LIST_VIEWPORT, &mline, meta_line, STYLE_CAPTION, th->text_muted, false, false, eclip);
-
-                            gishur_box tb1 = {tx, hb.y + 25.0f, tw, 24.0f, gishur_attach_idx_invalid(), 0U};
-                            mzt_emit_text(ui, ID_LIST_VIEWPORT, &tb1,
-                                          ipc->ext_detail_title[0] ? ipc->ext_detail_title : "Details",
-                                          STYLE_HEADING, th->text_primary, false, false, eclip);
-                            if (ipc->ext_detail_subtitle[0] != '\0') {
-                                gishur_box tb2 = {tx, hb.y + 51.0f, tw, 18.0f, gishur_attach_idx_invalid(), 0U};
-                                mzt_emit_text(ui, ID_LIST_VIEWPORT, &tb2, ipc->ext_detail_subtitle,
-                                              STYLE_SMALL, th->text_secondary, false, false, eclip);
-                            }
+                            emit_ext_detail_labels(ui, ipc, tx, hb.y, tw, meta_line, eclip);
                             if (has_bio) {
                                 char short_bio[248];
                                 cat_copy(short_bio, sizeof(short_bio), ipc->ext_detail_bio);
@@ -7067,14 +7268,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                                 (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_CARD_PLAY, &pbtn, &cclip_rect, ridx, (int)si);
                                             }
 
-                                            gishur_box t1 = {cb.x + 6.0f, cov.y + cov.height + 5.0f, cb.width - 12.0f, 16.0f,
-                                                             gishur_attach_idx_invalid(), 0U};
-                                            gishur_box t2 = {cb.x + 6.0f, cov.y + cov.height + 22.0f, cb.width - 12.0f, 14.0f,
-                                                             gishur_attach_idx_invalid(), 0U};
-                                            mzt_emit_text(ui, ID_LIST_VIEWPORT, &t1, it->title, STYLE_SMALL_BOLD,
-                                                          th->text_primary, false, false, car_clip);
-                                            mzt_emit_text(ui, ID_LIST_VIEWPORT, &t2, it->artist[0] ? it->artist : ext_kind_label_str(it->kind),
-                                                          STYLE_CAPTION, th->text_muted, false, false, car_clip);
+                                            emit_ext_card_caption(ui, &cb, &cov, ridx, car_clip,
+                                                                  it, it->title, it->artist[0] ? it->artist : ext_kind_label_str(it->kind));
                                         }
 
                                         /* Unified hover-expanding horizontal overlay scrollbar & hover < > buttons */
@@ -7169,14 +7364,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                             (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_CARD_PLAY, &pbtn, &vp, ridx, (int)si);
                                         }
 
-                                        gishur_box t1 = {cb.x + 6.0f, cov.y + cov.height + 5.0f, cb.width - 12.0f, 16.0f,
-                                                         gishur_attach_idx_invalid(), 0U};
-                                        gishur_box t2 = {cb.x + 6.0f, cov.y + cov.height + 22.0f, cb.width - 12.0f, 14.0f,
-                                                         gishur_attach_idx_invalid(), 0U};
-                                        mzt_emit_text(ui, ID_LIST_VIEWPORT, &t1, it->title, STYLE_SMALL_BOLD,
-                                                      th->text_primary, false, false, eclip);
-                                        mzt_emit_text(ui, ID_LIST_VIEWPORT, &t2, it->artist[0] ? it->artist : ext_kind_label_str(it->kind),
-                                                      STYLE_CAPTION, th->text_muted, false, false, eclip);
+                                        emit_ext_card_caption(ui, &cb, &cov, ridx, eclip,
+                                                              it, it->title, it->artist[0] ? it->artist : ext_kind_label_str(it->kind));
                                     }
                                 }
                                 cy += (float)nrows * row_pitch + 6.0f;
@@ -7365,10 +7554,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                                                 0.0f, MZT_RGBA(255, 255, 255, 255), car_clip);
                                         }
                                         (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_CARD_PLAY, &pbtn, &car_box, ridx, s);
-                                        gishur_box t1 = {cb.x + 6.0f, cov.y + cov.height + 5.0f, cb.width - 12.0f, 16.0f, gishur_attach_idx_invalid(), 0U};
-                                        gishur_box t2 = {cb.x + 6.0f, cov.y + cov.height + 22.0f, cb.width - 12.0f, 14.0f, gishur_attach_idx_invalid(), 0U};
-                                        mzt_emit_text(ui, ID_LIST_VIEWPORT, &t1, ctitle, STYLE_SMALL_BOLD, th->text_primary, false, false, car_clip);
-                                        mzt_emit_text(ui, ID_LIST_VIEWPORT, &t2, csub, STYLE_CAPTION, th->text_muted, false, false, car_clip);
+                                        emit_ext_card_caption(ui, &cb, &cov, ridx, car_clip,
+                                                              NULL, ctitle, csub);
                                     }
                                     if (max_sx > 1.0) {
                                         mzt_overlay_scrollbar *csb = mzt_ext_sec_get_sb(ui, s);
@@ -7426,10 +7613,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                         gishur_box cov = {cb.x + 6.0f, cb.y + 6.0f, cs, cs, gishur_attach_idx_invalid(), 0U};
                                         emit_cover_art(ui, ID_LIST_VIEWPORT, &cov, "", ctitle, 4.0f, false, eclip, NULL, NULL, NULL);
                                         (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_CARD, &cb, &vp, ridx, s);
-                                        gishur_box t1 = {cb.x + 6.0f, cov.y + cov.height + 5.0f, cb.width - 12.0f, 16.0f, gishur_attach_idx_invalid(), 0U};
-                                        gishur_box t2 = {cb.x + 6.0f, cov.y + cov.height + 22.0f, cb.width - 12.0f, 14.0f, gishur_attach_idx_invalid(), 0U};
-                                        mzt_emit_text(ui, ID_LIST_VIEWPORT, &t1, ctitle, STYLE_SMALL_BOLD, th->text_primary, false, false, eclip);
-                                        mzt_emit_text(ui, ID_LIST_VIEWPORT, &t2, csub, STYLE_CAPTION, th->text_muted, false, false, eclip);
+                                        emit_ext_card_caption(ui, &cb, &cov, ridx, eclip,
+                                                              NULL, ctitle, csub);
                                     }
                                 }
                                 cy += (float)nrows * row_pitch + 6.0f;
@@ -7913,10 +8098,19 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             if (pl_route_blocked) disp_title = mzt_arena_printf(ui, "⊘ %s", disp_title);
             disp_title = queue_indicator_title(ui, ipc, queue_track, disp_title);
             int priority = queue_priority(ipc, queue_track, ui->view == MZT_VIEW_QUEUE);
+            mzt_label cell = {
+                .surface = ID_TABLE_HEADER + (uint32_t)ui->view,
+                .occurrence = pl_row && pl_row->occurrence_id[0] ? pl_row->occurrence_id : t_occ[0] ? t_occ : t_path,
+                .serial = pl_row ? (uint64_t)pl_row->item_id : hrow ? (uint64_t)hrow->id : 0,
+                .focused = ui->focused_row == (int)gidx &&
+                    (ui->view != MZT_VIEW_LIBRARY || ui->lib_focus_panel == MZT_LP_TRACKS) &&
+                    (ui->view != MZT_VIEW_PLAYLISTS || ui->playlist_items_focused)
+            };
 
             for (int c = 0; c < ui->active_col_count; ++c) {
                 if (!mzt_find_box_ui(ui, &gf, rid + UINT64_C(1) + (uint64_t)c, &b)) continue;
                 int ck = ui->active_cols[c].col_kind;
+                cell.field = (uint32_t)ck;
                 uint32_t fg_pri = full_accent_sel ? th->text_on_accent
                     : (pl_match_kind > 0 ? pl_status_fg
                        : (is_sel ? th->text_primary : (is_cur ? th->row_playing_text : th->text_primary)));
@@ -7955,7 +8149,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                         b.x + 2.0f, floorf(b.y + (b.height - 15.0f) * 0.5f),
                                         15.0f, 15.0f, 0.0f, ic, list_clip);
                     gishur_box tb = {b.x + 22.0f, b.y, b.width - 22.0f, b.height, gishur_attach_idx_invalid(), 0U};
-                    mzt_emit_text(ui, (uint32_t)(rid + UINT64_C(1) + (uint64_t)c), &tb, t_title, STYLE_SMALL, fg_pri, false, false, list_clip);
+                    emit_label(ui, cell, (uint32_t)(rid + UINT64_C(1) + (uint64_t)c), &tb, t_title, STYLE_SMALL, fg_pri, false, false, list_clip);
                 } else if (ck == COL_KIND_TITLE &&
                            (ui->view == MZT_VIEW_LIBRARY || ui->view == MZT_VIEW_QUEUE || ui->view == MZT_VIEW_PLAYLISTS) &&
                            (cfg->tracks_art_mode == MZT_ART_INLINE || cfg->tracks_art_mode == MZT_ART_BOTH)) {
@@ -7969,7 +8163,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                     float pad = thumb_sz + 6.0f;
                     gishur_box tb = {b.x + pad, b.y, b.width > pad ? b.width - pad : 0.0f, b.height,
                                      gishur_attach_idx_invalid(), 0U};
-                    emit_queue_title(ui, (uint32_t)(rid + UINT64_C(1) + (uint64_t)c), tb, queue_track,
+                    emit_queue_title(ui, cell, (uint32_t)(rid + UINT64_C(1) + (uint64_t)c), tb, queue_track,
                                      priority, disp_title, is_cur ? STYLE_SMALL_BOLD : STYLE_SMALL_MEDIUM, fg_pri, list_clip);
                 } else {
                     const char *txt = "";
@@ -7998,7 +8192,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                         st_id = STYLE_MONO;
                         col = fg_mut;
                     } else if (ck == COL_KIND_TITLE) {
-                        emit_queue_title(ui, (uint32_t)(rid + UINT64_C(1) + (uint64_t)c), b, queue_track,
+                        emit_queue_title(ui, cell, (uint32_t)(rid + UINT64_C(1) + (uint64_t)c), b, queue_track,
                                          priority, disp_title, is_cur ? STYLE_SMALL_BOLD : STYLE_SMALL_MEDIUM, fg_pri, list_clip);
                         continue;
                     } else if (ck == COL_KIND_ARTIST) {
@@ -8051,7 +8245,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                             col = sent ? th->ok_green : th->text_muted;
                         }
                     }
-                    mzt_emit_text(ui, (uint32_t)(rid + UINT64_C(1) + (uint64_t)c), &b, txt,
+                    emit_label(ui, cell, (uint32_t)(rid + UINT64_C(1) + (uint64_t)c), &b, txt,
                                   st_id, col, false, ui->active_cols[c].right_align, list_clip);
                 }
             }
@@ -8273,7 +8467,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 uint32_t title_fg = qt != NULL && qt->missing ? th->err_text
                     : qt != NULL && qt->route_issue_kind[0] != '\0' ? th->text_muted
                     : (is_cur && !selected) ? th->row_playing_text : th->text_primary;
-                emit_queue_title(ui, (uint32_t)rrid, tb, qt, priority, queue_indicator_title(ui, ipc, qt, title),
+                mzt_label label = {ID_RS_QUEUE_LIST, COL_KIND_TITLE, occ[0] ? occ : path,
+                                   .focused = queue_focused && focus_row == (size_t)qi};
+                emit_queue_title(ui, label, (uint32_t)rrid, tb, qt, priority, queue_indicator_title(ui, ipc, qt, title),
                                  is_cur ? STYLE_SMALL_BOLD : STYLE_SMALL_MEDIUM, title_fg, rq_clip);
             }
             mzt_sort_list_cmds_by_layer(ui, rq_cmd_start);
@@ -8307,7 +8503,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         if (cfg->show_right_track_info && mzt_find_box_ui(ui, &gf, ID_RS_INFO_PANE, &b)) {
             mzt_emit_fill_xywh(ui, ID_RS_INFO_PANE, b.x + 1.0f, b.y, b.width - 1.0f, b.height, 0.0f, th->window_base, 0U);
             mzt_emit_fill_xywh(ui, ID_RS_INFO_PANE, b.x + 1.0f, b.y, b.width - 1.0f, 1.0f, 0.0f, th->hairline_dark, 0U);
-            uint16_t ri_clip = mzt_push_clip(ui, &b);
+            const gishur_box pane = b;
+            uint16_t ri_clip = mzt_push_clip(ui, &pane);
+            const mzt_track_details *td = ipc->active_details.loaded ? &ipc->active_details : NULL;
 
             /* Build per-field RGBA from configured opacity (10..100%) */
             uint8_t br = th->is_dark ? 235U : 36U;
@@ -8322,98 +8520,6 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 ramp[fi] = MZT_RGBA(br, br, br, (uint8_t)a);
             }
 
-            /* Format configured metadata separator with item spacing */
-            char sep_str[160];
-            const int spacing = cfg->ti_item_spacing < 0 ? 0 : cfg->ti_item_spacing > 12 ? 12 : cfg->ti_item_spacing;
-            const char *separator = cfg->ti_separator;
-            if (strcmp(separator, " · ") == 0) separator = "·";
-            else if (strcmp(separator, " | ") == 0) separator = "|";
-            else if (strcmp(separator, " - ") == 0) separator = "-";
-            snprintf(sep_str, sizeof(sep_str), "%*s%s%*s", spacing, "", separator, separator[0] ? spacing : 0, "");
-
-            const char *info_lines[6] = {"", "", "", "", "", ""};
-            char meta_fmt_tok[96] = "";
-            char meta_dur_tok[32] = "";
-            char meta_sz_tok[32] = "";
-            char meta_br_tok[32] = "";
-            char meta_sr_tok[32] = "", meta_bd_tok[32] = "", meta_ch_tok[32] = "", meta_codec_tok[32] = "";
-
-            info_lines[0] = "No track playing";
-            const mzt_track_details *td = ipc->active_details.loaded ? &ipc->active_details : NULL;
-            if (mzt_ipc_has_active_track(ipc)) {
-                const mzt_track *track = td != NULL ? &td->track : NULL;
-                mzt_active_track_labels labels = mzt_get_active_track_labels(ipc);
-                info_lines[0] = labels.title[0] ? labels.title : "Untitled Track";
-                info_lines[1] = labels.artist;
-                info_lines[2] = labels.album;
-                info_lines[3] = ipc->current_date[0] ? ipc->current_date : (track != NULL ? track->date : "");
-                info_lines[5] = ipc->current_path;
-                double li_dur = ipc->duration_sec > 0.01 ? ipc->duration_sec
-                    : (track != NULL ? track->duration_sec : 0.0);
-                const char *li_codec = ipc->current_codec[0] ? ipc->current_codec
-                    : (track != NULL ? track->codec : "");
-                int li_sr = ipc->current_sample_rate_hz > 0 ? ipc->current_sample_rate_hz
-                    : (track != NULL ? track->sample_rate_hz : 0);
-                int li_bd = ipc->current_bit_depth > 0 ? ipc->current_bit_depth
-                    : (track != NULL ? track->bit_depth : 0);
-                int li_br = ipc->current_bitrate_kbps > 0 ? ipc->current_bitrate_kbps
-                    : (track != NULL ? track->bitrate_kbps : 0);
-                const int li_ch = ipc->current_channels > 0 ? ipc->current_channels : td != NULL ? td->channels : 0;
-                if (li_sr > 0) {
-                    if (li_sr % 1000 == 0) snprintf(meta_sr_tok, sizeof(meta_sr_tok), "%d kHz", li_sr / 1000);
-                    else snprintf(meta_sr_tok, sizeof(meta_sr_tok), "%.1f kHz", (double)li_sr / 1000.0);
-                }
-                if (li_bd > 0) snprintf(meta_bd_tok, sizeof(meta_bd_tok), "%d-bit", li_bd);
-                if (li_ch > 0) snprintf(meta_ch_tok, sizeof(meta_ch_tok), "%d ch", li_ch);
-                for (size_t i = 0; i < sizeof(meta_codec_tok) - 1U && li_codec[i]; ++i) {
-                    const unsigned char ch = (unsigned char)li_codec[i];
-                    meta_codec_tok[i] = (char)(ch >= 'a' && ch <= 'z' ? ch - 'a' + 'A' : ch);
-                }
-                int64_t li_sz = td != NULL ? td->file_size : 0;
-
-                if (li_dur > 0.01) mzt_format_duration(li_dur, meta_dur_tok);
-                if (li_sz > 0) mzt_format_bytes((uint64_t)li_sz, meta_sz_tok);
-                if (li_br > 0) snprintf(meta_br_tok, sizeof(meta_br_tok), "%d kbps", li_br);
-                size_t fpos = 0U;
-                if (li_codec[0] != '\0') {
-                    int w = snprintf(meta_fmt_tok + fpos, sizeof(meta_fmt_tok) - fpos, "%s", li_codec);
-                    if (w > 0) fpos += (size_t)w;
-                }
-                if (li_sr > 0 && fpos + 16U < sizeof(meta_fmt_tok)) {
-                    int w = snprintf(meta_fmt_tok + fpos, sizeof(meta_fmt_tok) - fpos, "%s%.1f kHz",
-                                     fpos > 0U ? " " : "", (double)li_sr / 1000.0);
-                    if (w > 0) fpos += (size_t)w;
-                }
-                if (li_bd > 0 && fpos + 12U < sizeof(meta_fmt_tok)) {
-                    int w = snprintf(meta_fmt_tok + fpos, sizeof(meta_fmt_tok) - fpos, "%s%d-bit",
-                                     fpos > 0U ? " " : "", li_bd);
-                    if (w > 0) fpos += (size_t)w;
-                }
-            }
-
-            {
-                const char *toks[MZT_TI_META_COUNT] = {meta_fmt_tok, meta_dur_tok, meta_sz_tok, meta_br_tok,
-                    meta_sr_tok, meta_bd_tok, meta_ch_tok, meta_codec_tok};
-                char tech_buf[1536] = "";
-                size_t tpos = 0U;
-                for (int pos = 0; pos < MZT_TI_META_COUNT; ++pos) {
-                    const int mi = cfg->ti_meta_order[pos];
-                    if (mi < 0 || mi >= MZT_TI_META_COUNT) continue;
-                    if (!cfg->ti_meta_visible[mi]) continue;
-                    int when = cfg->ti_meta_when[mi]; /* 0=Always, 1=If available, 2=Never */
-                    if (when == 2) continue;
-                    const char *val = toks[mi];
-                    if (val[0] == '\0') {
-                        if (when == 1) continue;
-                        val = "-";
-                    }
-                    int w = snprintf(tech_buf + tpos, sizeof(tech_buf) - tpos, "%s%s",
-                                     tpos > 0U ? sep_str : "", val);
-                    if (w > 0 && tpos + (size_t)w < sizeof(tech_buf)) tpos += (size_t)w;
-                }
-                info_lines[4] = tech_buf[0] ? mzt_arena_printf(ui, "%s", tech_buf) : "";
-            }
-
             if (mzt_ipc_has_active_track(ipc)) {
                 ui->rs_info_navigation = ipc->current_navigation;
                 if (ipc->current_path[0] == '/' && td != NULL && td->track.navigation.local_library)
@@ -8423,18 +8529,15 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             const bool field_link[6] = {
                 false, nav->local_library || (nav->artist.key[0] != '\0' && ipc->current_occurrence_id[0] != '\0'),
                 nav->local_library || (nav->album.key[0] != '\0' && ipc->current_occurrence_id[0] != '\0'),
-                false, false, mzt_ipc_has_active_track(ipc) && ipc->current_path[0] == '/'
+                false, false, !service_track(ipc) && ipc->current_path[0] == '/'
             };
             bool ti_center = (strcasecmp(cfg->ti_align, "center") == 0);
             bool ti_right = (strcasecmp(cfg->ti_align, "right") == 0);
-            ui->rs_info_hover_field = -1;
-            int vis_slot = 0;
             for (int pos = 0; pos < 6; ++pos) {
                 int fid = cfg->ti_field_order[pos];
                 if (fid < 0 || fid > 5) fid = pos;
-                if (!cfg->ti_field_visible[fid]) continue;
-                if (!mzt_find_box_ui(ui, &gf, (uint64_t)(ID_RS_INFO_ROW_BASE + vis_slot), &b)) break;
-                vis_slot++;
+                if (!(info_mask & (1U << fid))) continue;
+                if (!mzt_find_box_ui(ui, &gf, (uint64_t)(ID_RS_INFO_ROW_BASE + fid), &b)) break;
                 int fsz = cfg->ti_field_size[fid];
                 uint32_t st_id;
                 if (fid == 0) {
@@ -8448,39 +8551,30 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 }
                 const char *raw_line = info_lines[fid];
                 bool is_link = field_link[fid] && raw_line[0] != '\0' && strcmp(raw_line, "-") != 0;
-                bool hov = is_link && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
+                gishur_box hit = b;
+                hit.y = fmaxf(b.y, pane.y);
+                hit.height = fminf(b.y + b.height, pane.y + pane.height) - hit.y;
+                if (hit.height <= 0) continue;
+                if (mzt_hover_hit(ui, &hit, allow_hover)) ui->hover_text = raw_line;
+                bool hov = is_link && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &hit);
                 if (is_link) {
-                    ui->rs_info_link_boxes[fid] = b;
+                    ui->rs_info_link_boxes[fid] = hit;
                     ui->rs_info_link_valid[fid] = true;
                     if (hov) ui->rs_info_hover_field = fid;
                 }
-                uint32_t col = hov ? th->accent : ramp[fid];
-                size_t raw_len = strlen(raw_line);
-                bool may_overflow = (raw_len > 0U && ((float)raw_len * 8.5f > b.width));
-                float full_w = 0.0f;
-                const char *draw_txt = raw_line;
-                gishur_box draw_b = b;
-                bool draw_center = ti_center;
-                bool draw_right = ti_right;
-                uint16_t row_clip = ri_clip;
-                if (may_overflow || hov) {
-                    full_w = mzt_measure_text_w(ui, raw_line, st_id);
+                const uint32_t col = hov ? th->accent : ramp[fid];
+                const uint32_t elem = ID_RS_INFO_ROW_BASE + (uint32_t)fid;
+                const mzt_label label = playback_label(ipc, (uint32_t)fid, true);
+                const char *draw = raw_line;
+                if (cfg->ti_overflow_scroll && !ui->system_reduced_motion) {
+                    emit_label(ui, label, elem, &b, draw, st_id, col, ti_center, ti_right, ri_clip);
+                } else {
+                    if (fid == 5 && is_link && mzt_measure_text_w(ui, raw_line, st_id) > b.width)
+                        draw = compact_path(ui, raw_line, st_id, b.width);
+                    mzt_emit_text(ui, elem, &b, draw, st_id, col, ti_center, ti_right, ri_clip);
                 }
-                if (may_overflow && full_w > b.width + 1.0f && cfg->ti_overflow_scroll) {
-                    row_clip = mzt_push_clip_intersect(ui, &b, ri_clip);
-                    float excess = full_w - b.width + 8.0f;
-                    double period_ms = 4000.0 + (double)excess * 35.0;
-                    double phase = fmod((double)SDL_GetTicks(), period_ms) / period_ms;
-                    double u = phase < 0.5 ? (phase * 2.0) : ((1.0 - phase) * 2.0);
-                    draw_b.x = b.x - floorf((float)(u * (double)excess));
-                    draw_b.width = full_w + 16.0f;
-                    draw_center = false;
-                    draw_right = false;
-                }
-                mzt_emit_text(ui, (uint32_t)(ID_RS_INFO_ROW_BASE + fid), &draw_b, draw_txt,
-                              st_id, col, draw_center, draw_right, row_clip);
                 if (hov) {
-                    float tw = full_w > b.width ? b.width : full_w;
+                    float tw = fminf(b.width, mzt_measure_text_w(ui, draw, st_id));
                     float ux = ti_center ? (b.x + (b.width - tw) * 0.5f) : (ti_right ? (b.x + b.width - tw) : b.x);
                     mzt_emit_fill_xywh(ui, (uint32_t)(ID_RS_INFO_ROW_BASE + fid), ux, b.y + b.height - 1.0f,
                                        tw, 1.0f, 0.0f, th->accent, ri_clip);
@@ -8616,6 +8710,13 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     out_frame->clips = ui->clips;
     out_frame->clip_count = ui->clip_count;
     out_frame->clear = th->window_base;
+    ui->marquees.count = ui->marquees.seen;
+    ui->marquees.tapped = false;
+    if (ui->marquees.tap_id) {
+        size_t i = 0;
+        while (i < ui->marquees.count && ui->marquees.runs[i].content_id != ui->marquees.tap_id) ++i;
+        if (i == ui->marquees.count) ui->marquees.tap_id = 0;
+    }
 
     if (ui->active_sheet == MZT_SHEET_NONE) {
         ui->has_sheet_gframe = false;
