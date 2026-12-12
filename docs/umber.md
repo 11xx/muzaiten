@@ -449,6 +449,10 @@ credentials between storage backends.
 
 
 - **Dual History and Scrobblers presentation:** clicking `History` in the NavigationBar opens the tabbed in-window workspace view (`Listening History` and `Scrobblers`), while selecting `History > Listening history...` or `History > Scrobblers > Manage scrobblers...` from the Menu bar opens the same tabbed UI as an in-window Umber modal overlay. Both surfaces share live runtime IPC controls: a sticky multi-select `Destination` filter menu, footer actions (`Scrobble selected`, `Forget track's listening behavior...`, `Retry pending`, `Clear backlog`, `Refresh`), inline-editable Scrobbler Name and URL fields, `Add server...`, `Last.fm API settings...`, offline-mode toggling, credentials and connection testing, pending counts, and listening-history backfill controls.
+- **Retry pending** asks enabled servers in the current filter to retry.
+  Disabled servers keep their queues. Turn off Offline mode before retrying.
+  A request can be accepted while an upload is already in progress. Check
+  pending counts in **Scrobblers** to track delivery.
 - **Clear backlog** discards pending deliveries for the destinations in the
   current filter, including disabled servers. **Show all destinations** includes
   every listed server. Local listens and sent records stay intact. Wait for the
@@ -606,5 +610,13 @@ so a missing or retiring destination invalidates the entire operation. Omitting
 this flag allows maintenance clients to clear orphaned deliveries. Success
 returns the distinct `destinations` in request order and a nonnegative `cleared`
 count. Read `scrobblers-status` for current per-server counts.
+
+`scrobbler-retry-pending` accepts the same explicit array or singleton. An
+empty scope, an unknown or retiring destination, Offline mode, or a selection
+with no enabled server fails before dispatch. The response echoes the distinct
+`destinations` and lists `enabled_destinations` separately. `retried: true`
+acknowledges a retry request. Each worker checks its credentials and any
+upload in progress. A `scrobble` event with the `backlog` key signals a change
+in delivery state. Read `scrobblers-status` for updated counts.
 
 See [CLI reference](cli.md) for managing `muzaiten-runtime` from the command line (`muzaiten runtime start|status|stop`) and [Runtime state and paths](state-and-paths.md) for the complete directory layout.

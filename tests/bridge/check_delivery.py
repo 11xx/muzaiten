@@ -38,7 +38,7 @@ def wait_for(predicate):
 
 
 @contextmanager
-def loopback(first_reply=None):
+def loopback(first_reply=None, *, hold=None):
     events = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -51,6 +51,8 @@ def loopback(first_reply=None):
             token = self.headers.get("Authorization", "").removeprefix("Token ")
             account = ACCOUNTS.get(token, "unrecognized")
             events.extend((self.path, account, row["listened_at"]) for row in body["payload"])
+            if hold is not None and any(row["listened_at"] == hold[0] for row in body["payload"]):
+                hold[1].wait(timeout=15)
             if first_reply is not None and len(events) == 1:
                 first_reply.wait(timeout=15)
                 return
@@ -493,6 +495,73 @@ os._exit(0)
                                 MUZAITEN_BRIDGE_DELIVERY_FIXTURE=str(case.root))
             case.run_cli(AUTHORITY, "adoptedLastFmCredentialsDialogBeforeAndAfterDisconnect", env=selected_env)
             self.assertEqual(case.originals(), before)
+
+    def test_retry_dispatches_only_requested_workers(self):
+        release = threading.Event()
+        with cutover.LegacyCutover().fixture() as case, loopback(hold=(STAMP + 32, release)) as (port, events), ExitStack() as stack:
+            a, b = IDS[:2]
+            source_routes(case, port)
+            add_listen(case, 31, [a, b])
+            suffix = hashlib.sha1(str(case.state).encode()).hexdigest()[:8]
+            sock = Path(case.env["XDG_RUNTIME_DIR"]) / f"muzaiten-{suffix}.sock"
+            proc = stack.enter_context(subprocess.Popen([prep.CTL.with_name("muzaiten-runtime")], env=case.env))
+            stack.callback(proc.terminate)
+            stack.callback(release.set)
+            wait_for_runtime_ready(sock, proc)
+            wait_for(lambda: states(case.history, legacy=True) == {a: 1, b: 1})
+            client = stack.enter_context(UnixJsonClient(str(sock)))
+
+            def request(command, **args):
+                return client.request({"command": command, "args": args})
+
+            def flags():
+                with prep.connect(case.history) as db:
+                    return dict(db.execute("SELECT destination_id,sent FROM listen_deliveries WHERE listen_id=32"))
+
+            def uploads():
+                return [account for _, account, stamp in events if stamp == STAMP + 32]
+
+            self.assertTrue(request("hello", client_id="retry-test", actor_id="retry-test", access_tier="admin")["ok"])
+            self.assertTrue(request("subscribe", domains=["scrobble"])["ok"])
+            add_listen(case, 32, [a, b])
+            command = "scrobbler-retry-pending"
+            with UnixJsonClient(str(sock)) as reader:
+                self.assertTrue(reader.request({"command": "hello", "args": {
+                    "client_id": "reader", "actor_id": "reader", "access_tier": "diagnostic"}})["ok"])
+                for verb in (command, "scrobbler-clear-backlog"):
+                    denied = reader.request({"command": verb, "args": {"destination_ids": [b]}})
+                    self.assertEqual(denied["code"], "unauthorized-tier")
+            for invalid in ({}, {"id": ""}, {"destination_ids": []}, {"destination_ids": [a, "gone"]},
+                            {"destination_ids": [b, None]}, {"id": a, "destination_ids": [b]}, {"id": "lastfm"}):
+                self.assertFalse(request(command, **invalid)["ok"], invalid)
+            self.assertEqual(uploads(), [])
+            self.assertEqual(flags(), {a: 0, b: 0})
+            reply = request(command, destination_ids=[a, a, "lastfm"])
+            self.assertTrue(reply["ok"] and reply["retried"])
+            self.assertEqual(reply["destinations"], [a, "lastfm"])
+            self.assertEqual(reply["enabled_destinations"], [a])
+            wait_for(uploads)
+            self.assertEqual(uploads(), ["0"])
+            self.assertTrue(request(command, id=a)["ok"])
+            self.assertEqual(flags(), {a: 0, b: 0})
+            release.set()
+            wait_for(lambda: flags() == {a: 1, b: 0})
+            event = client.read_event(lambda ev: "backlog" in ev.get("changed_keys", []) and ev.get("destination_id") == a)
+            self.assertIsNotNone(event)
+            counts = {d["id"]: d["pending"] for d in request("scrobblers-status")["destinations"]}
+            self.assertEqual((counts[a], counts[b]), (0, 1))
+            self.assertEqual(uploads(), ["0"])
+            self.assertTrue(request("scrobblers-set-offline", offline=True)["ok"])
+            self.assertFalse(request(command, id=b)["ok"])
+            self.assertEqual(flags(), {a: 1, b: 0})
+            self.assertEqual(uploads(), ["0"])
+            self.assertTrue(request("scrobbler-set-enabled", id=b, enabled=False)["ok"])
+            clear = request("scrobbler-clear-backlog", destination_ids=[b], require_configured=True)
+            self.assertEqual(clear["cleared"], 1)
+            self.assertEqual(flags(), {a: 1})
+            self.assertEqual(states(case.history, legacy=True), {a: 1, b: 1})
+            with prep.connect(case.history) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM listens WHERE id IN (31,32)").fetchone(), (2,))
 
     def test_selected_clear_is_atomic(self):
         with cutover.LegacyCutover().fixture() as case, ExitStack() as stack:

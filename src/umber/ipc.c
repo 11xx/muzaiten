@@ -86,6 +86,7 @@ typedef enum req_kind {
     REQ_SCROBBLER_TOGGLE,
     REQ_SCROBBLER_REMOVE,
     REQ_SCROBBLER_CLEAR,
+    REQ_SCROBBLER_RETRY,
     REQ_SCROBBLER_TEST,
     REQ_SCROBBLER_LASTFM_AUTH,
     REQ_SCROBBLER_BACKFILL,
@@ -5862,7 +5863,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
     if (pr.kind == REQ_QUEUE) {
         c->queue_slice_inflight = false;
     }
-    if (pr.kind == REQ_SCROBBLER_CLEAR) {
+    if (pr.kind == REQ_SCROBBLER_CLEAR || pr.kind == REQ_SCROBBLER_RETRY) {
         if (!pr.backlog_ids) return true;
         --s->backlog_pending;
         const mzt_json *ids = mzt_json_get(msg, "destinations");
@@ -5876,6 +5877,11 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         double cleared = mzt_json_num(mzt_json_get(msg, "cleared"), -1);
         if (!ok) {
             backlog_notice(c, mzt_json_str(mzt_json_get(msg, "error"), "Backlog request refused."), true);
+        } else if (pr.kind == REQ_SCROBBLER_RETRY) {
+            if (matches && mzt_json_bool(mzt_json_get(msg, "retried"), false))
+                backlog_notice(c, "Retry requested for enabled destinations.", false);
+            else
+                backlog_notice(c, "Could not confirm the retry request. Check the refreshed counts.", true);
         } else if (matches && cleared >= 0 && cleared <= INT_MAX && cleared == floor(cleared)) {
             backlog_cleared(c, (int)cleared);
         } else {
@@ -6211,6 +6217,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
                  (unsigned long long)s->queue_revision);
         break;
     case REQ_SCROBBLER_CLEAR:
+    case REQ_SCROBBLER_RETRY:
     case REQ_WORKFLOW:
         break;
     case REQ_ACTION:
@@ -7306,7 +7313,7 @@ void mzt_ipc_load_demo_fixture(mzt_ipc *c) {
         copy_str(s->scrobblers[1].endpoint, sizeof(s->scrobblers[1].endpoint), "https://koito.local/apis/listenbrainz/1");
         copy_str(s->scrobblers[1].api_root, sizeof(s->scrobblers[1].api_root), "https://koito.local/apis/listenbrainz/1");
         copy_str(s->scrobblers[1].username, sizeof(s->scrobblers[1].username), "studio");
-        copy_str(s->scrobblers[1].status_text, sizeof(s->scrobblers[1].status_text), "Ready (2 queued)");
+        copy_str(s->scrobblers[1].status_text, sizeof(s->scrobblers[1].status_text), "Ready");
         s->scrobblers[1].enabled = true;
         s->scrobblers[1].authenticated = true;
         s->scrobblers[1].token_set = true;
@@ -11460,28 +11467,11 @@ bool mzt_ipc_history_forget_behavior(mzt_ipc *c, const mzt_history_row *row, boo
     return ok;
 }
 
-bool mzt_ipc_scrobbler_retry_pending(mzt_ipc *c) {
-    if (c == NULL) return false;
-    if (c->st.conn == MZT_CONN_DEMO) {
-        for (size_t i = 0U; i < c->st.scrobbler_count; ++i) {
-            c->st.scrobblers[i].sent += c->st.scrobblers[i].pending;
-            c->st.scrobblers[i].pending = 0;
-            c->st.scrobblers[i].queued_count = 0;
-        }
-        copy_str(c->st.scrobbler_notice, sizeof(c->st.scrobbler_notice), "Retried pending scrobbles.");
-        c->st.scrobbler_notice_is_error = false;
-        c->st.state_version++;
-        return true;
-    }
-    if (c->st.conn != MZT_CONN_CONNECTED) return false;
-    return send_json_line_full(c, "{\"command\":\"scrobbler-retry-pending\",\"args\":{}}",
-                               REQ_SCROBBLER_MUTATE, 0, 0, 0, NULL, "Retrying pending scrobbles.");
-}
-
-bool mzt_ipc_scrobbler_clear_backlog(mzt_ipc *c, const char *const *ids, size_t count) {
+static bool request_backlog(mzt_ipc *c, const char *const *ids, size_t count, req_kind kind) {
     if (!c || !ids || !count || c->st.scrobblers_read != MZT_READ_READY) return false;
     for (size_t i = 0; i < c->pending_count; ++i)
-        if (c->pending[i].kind == REQ_SCROBBLER_CLEAR) return false;
+        if (c->pending[i].kind == kind && c->pending[i].backlog_ids) return false;
+    bool retry = kind == REQ_SCROBBLER_RETRY;
 
     /* Own the exact submission across status refreshes and changes of filter. */
     char (*scope)[96] = calloc(count, sizeof(*scope));
@@ -11498,29 +11488,40 @@ bool mzt_ipc_scrobbler_clear_backlog(mzt_ipc *c, const char *const *ids, size_t 
         if (j == n) copy_str(scope[n++], sizeof(*scope), ids[i]);
     }
     if (c->st.conn == MZT_CONN_DEMO) {
-        int64_t cleared = 0;
+        int64_t changed = 0;
+        bool eligible = false;
         for (size_t i = 0; i < c->st.scrobbler_count; ++i) {
             mzt_scrobbler_dest *dest = &c->st.scrobblers[i];
             for (size_t j = 0; j < n; ++j) {
                 if (strcmp(dest->id, scope[j])) continue;
-                cleared += dest->pending;
+                if (retry && (c->st.scrobblers_offline || !dest->enabled)) break;
+                eligible = true;
+                changed += dest->pending;
+                if (retry) dest->sent += dest->pending;
                 dest->pending = dest->queued_count = 0;
                 break;
             }
         }
         free(scope);
+        if (!eligible) {
+            backlog_notice(c, "Retry requires an enabled destination and Offline mode turned off.", true);
+            return true;
+        }
         ++c->st.scrobblers_revision;
-        backlog_cleared(c, cleared);
+        if (retry) backlog_notice(c, "Demo retry processed for enabled destinations.", false);
+        else backlog_cleared(c, changed);
         return true;
     }
     mzt_jbuf jb = {0};
-    jbuf_append_raw(&jb, "{\"command\":\"scrobbler-clear-backlog\",\"args\":{\"require_configured\":true,\"destination_ids\":[");
+    jbuf_append_raw(&jb, retry
+        ? "{\"command\":\"scrobbler-retry-pending\",\"args\":{\"destination_ids\":["
+        : "{\"command\":\"scrobbler-clear-backlog\",\"args\":{\"require_configured\":true,\"destination_ids\":[");
     for (size_t i = 0; i < n; ++i) {
         if (i) jbuf_append_raw(&jb, ",");
         jbuf_append_quoted(&jb, scope[i]);
     }
     jbuf_append_raw(&jb, "]}}");
-    bool ok = !jb.failed && send_json_line_full(c, jb.data, REQ_SCROBBLER_CLEAR, 0, 0, 0, NULL, NULL);
+    bool ok = !jb.failed && send_json_line_full(c, jb.data, kind, 0, 0, 0, NULL, NULL);
     jbuf_free(&jb);
     if (!ok) {
         free(scope);
@@ -11533,6 +11534,14 @@ bool mzt_ipc_scrobbler_clear_backlog(mzt_ipc *c, const char *const *ids, size_t 
     c->st.backlog_notice_until_ms = 0;
     ++c->st.state_version;
     return true;
+}
+
+bool mzt_ipc_scrobbler_retry_pending(mzt_ipc *c, const char *const *ids, size_t count) {
+    return request_backlog(c, ids, count, REQ_SCROBBLER_RETRY);
+}
+
+bool mzt_ipc_scrobbler_clear_backlog(mzt_ipc *c, const char *const *ids, size_t count) {
+    return request_backlog(c, ids, count, REQ_SCROBBLER_CLEAR);
 }
 
 bool mzt_ipc_fetch_ui_legacy_settings(mzt_ipc *c) {

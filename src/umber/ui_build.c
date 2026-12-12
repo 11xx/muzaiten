@@ -1202,7 +1202,7 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
             float bw = mzt_measure_text_w(ui, hbtns[i].lbl, STYLE_SMALL) + 20.0f;
             rx -= bw;
             gishur_box bb = {rx, content_bottom + 7.0f, bw, 26.0f, gishur_attach_idx_invalid(), 0U};
-            bool enabled = hbtns[i].kind != MZT_HHIT_BTN_CLEAR_BACKLOG ||
+            bool enabled = hbtns[i].kind == MZT_HHIT_BTN_REFRESH ||
                 (scrobblers_ready && ipc->scrobbler_count && !ipc->backlog_pending && !ipc->scrobbler_removal_pending);
             if (enabled) mzt_hist_hits_push(ui, hbtns[i].kind, &bb, i, 0);
             mzt_emit_kv_button_ex(ui, (uint32_t)(ID_HIST_BTN_BASE + i), &bb, hbtns[i].lbl,

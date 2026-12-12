@@ -54,6 +54,10 @@
 
 ### Reliability
 
+- **Retry pending** in Umber History asks only the selected, enabled servers
+  to retry. Offline mode keeps deliveries queued. History shows when the
+  runtime accepts the request and refreshes counts as uploads finish.
+
 - In both Umber History views, **Clear backlog** uses the displayed destination
   filter and reports the cleared count only after the runtime confirms it.
 

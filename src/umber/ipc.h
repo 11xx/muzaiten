@@ -1522,7 +1522,7 @@ bool mzt_ipc_scrobbler_credentials_set_lastfm(mzt_ipc *c, const char *id, const 
 bool mzt_ipc_history_scrobble_selected(mzt_ipc *c, const int64_t *ids, size_t count,
                                         const char *const *destinations, size_t dest_count);
 bool mzt_ipc_history_forget_behavior(mzt_ipc *c, const mzt_history_row *row, bool include_imported);
-bool mzt_ipc_scrobbler_retry_pending(mzt_ipc *c);
+bool mzt_ipc_scrobbler_retry_pending(mzt_ipc *c, const char *const *ids, size_t count);
 bool mzt_ipc_scrobbler_clear_backlog(mzt_ipc *c, const char *const *ids, size_t count);
 bool mzt_ipc_fetch_ui_legacy_settings(mzt_ipc *c);
 bool mzt_ipc_radio_tuner_toggle_chip(mzt_ipc *c, int chip_idx);

@@ -3410,6 +3410,44 @@ static bool smoke_history_backlog(mzt_renderer *rnd, bool modal) {
         !mzt_ipc_scrobbler_clear_backlog(ipc, duplicates, 1) || !smoke_peer_drain(peer, ipc, wire, sizeof(wire)) ||
         !smoke_reply(peer, ipc, smoke_command_id(wire, command), "\"ok\":true,\"cleared\":3,\"destinations\":[\"b\"]") ||
         !st->backlog_notice_is_error || st->scrobblers[0].pending != 3) goto done;
+
+    step = "retry the displayed destination";
+    mzt_ui_sync_history(ui, ipc, mzt_now_ms());
+    if (!smoke_peer_drain(peer, ipc, wire, sizeof(wire)) ||
+        !smoke_reply(peer, ipc, smoke_command_id(wire, "scrobblers-status"), status) ||
+        !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+        !smoke_click_history(ui, ipc, MZT_HHIT_BTN_RETRY, -1) || !smoke_click_history(ui, ipc, action, -1) ||
+        !smoke_peer_drain(peer, ipc, wire, sizeof(wire)) || strchr(wire, '\n') != wire + strlen(wire) - 1 ||
+        !strstr(wire, "\"destination_ids\":[\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"]") ||
+        !smoke_reply(peer, ipc, smoke_command_id(wire, "scrobbler-retry-pending"),
+                     "\"ok\":true,\"retried\":true,\"destinations\":[\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"]") ||
+        st->backlog_notice_is_error || st->scrobblers[0].pending != 3 || st->scrobblers[1].pending != 7 ||
+        !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, ID_TOOLBAR_SUMMARY, "Retry requested")) goto done;
+
+    step = "disconnected request";
+    if (!smoke_peer_drain(peer, ipc, wire, sizeof(wire)) ||
+        !smoke_reply(peer, ipc, smoke_command_id(wire, "scrobblers-status"), status) ||
+        !mzt_ipc_scrobbler_retry_pending(ipc, duplicates, 1)) goto done;
+    close(peer);
+    peer = -1;
+    (void)mzt_ipc_poll(ipc, 1);
+    if (st->backlog_pending || !st->backlog_notice_is_error || !strstr(st->backlog_notice, "Connection lost")) goto done;
+
+    step = "demo clear preserves unselected queues and sent counts";
+    mzt_ipc_load_demo_fixture(ipc);
+    const char *demo[] = {st->scrobblers[1].id, st->scrobblers[2].id};
+    if (!mzt_ipc_scrobbler_clear_backlog(ipc, demo + 1, 1) || st->scrobblers[1].pending != 2 ||
+        !mzt_ipc_scrobbler_clear_backlog(ipc, demo, 1) || st->scrobblers[1].pending ||
+        st->scrobblers[1].queued_count || st->scrobblers[1].sent != 88) goto done;
+    step = "offline and disabled demo";
+    mzt_ipc_load_demo_fixture(ipc);
+    if (!mzt_ipc_scrobblers_set_offline(ipc, true) || !mzt_ipc_scrobbler_retry_pending(ipc, demo, 2) ||
+        !st->backlog_notice_is_error || st->scrobblers[1].pending != 2 ||
+        !mzt_ipc_scrobblers_set_offline(ipc, false) || !mzt_ipc_scrobbler_retry_pending(ipc, demo + 1, 1) ||
+        !st->backlog_notice_is_error || !mzt_ipc_scrobbler_retry_pending(ipc, demo, 2) ||
+        st->backlog_notice_is_error || st->scrobblers[1].pending || st->scrobblers[1].queued_count ||
+        st->scrobblers[1].sent != 90) goto done;
     ok = true;
 done:
     if (!ok) fprintf(stderr, "History backlog (%s) failed at %s\n", modal ? "modal" : "view", step);
@@ -3438,7 +3476,7 @@ static bool smoke_scrobbler_replies(mzt_renderer *rnd, bool modal) {
     uint64_t revision = st->scrobblers_revision;
     step = "ID array and empty acknowledgement";
     const char *ids[] = {scrob_id_a};
-    if (!mzt_ipc_scrobbler_clear_backlog(ipc, ids, 1) || !mzt_ipc_scrobbler_retry_pending(ipc) ||
+    if (!mzt_ipc_scrobbler_clear_backlog(ipc, ids, 1) || !mzt_ipc_scrobbler_retry_pending(ipc, ids, 1) ||
         !smoke_peer_drain(peer, ipc, wire, sizeof(wire))) goto done;
     uint64_t clear = smoke_command_id(wire, "scrobbler-clear-backlog");
     uint64_t retry = smoke_command_id(wire, "scrobbler-retry-pending");
@@ -3446,7 +3484,7 @@ static bool smoke_scrobbler_replies(mzt_renderer *rnd, bool modal) {
         !smoke_peer_drain(peer, ipc, wire, sizeof(wire))) goto done;
     uint64_t first = smoke_command_id(wire, "scrobblers-status");
     if (!first || !smoke_reply(peer, ipc, retry, "\"ok\":true,\"retried\":true,\"destinations\":[]") ||
-        st->scrobbler_count != 2 || strcmp(st->scrobblers[0].id, scrob_id_a) ||
+        !st->backlog_notice_is_error || st->scrobbler_count != 2 || strcmp(st->scrobblers[0].id, scrob_id_a) ||
         st->scrobblers_revision != revision || st->scrobblers_read != MZT_READ_LOADING ||
         !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
         !smoke_frame_has_text(&frame, ID_SCROB_ROW_BASE + 2U, "A") ||
@@ -3465,9 +3503,11 @@ static bool smoke_scrobbler_replies(mzt_renderer *rnd, bool modal) {
         !smoke_reply(peer, ipc, follow, "\"ok\":true,\"offline\":true,\"destinations\":[]") ||
         st->scrobblers_offline || st->scrobbler_count != 2 || strcmp(st->scrobblers[0].name, "B")) goto done;
     step = "invalid full list and retained refusal";
-    if (!mzt_ipc_scrobbler_retry_pending(ipc) || !smoke_peer_drain(peer, ipc, wire, sizeof(wire)) ||
+    if (!mzt_ipc_scrobbler_retry_pending(ipc, ids, 1) || !smoke_peer_drain(peer, ipc, wire, sizeof(wire)) ||
         !smoke_reply(peer, ipc, smoke_command_id(wire, "scrobbler-retry-pending"),
                      "\"ok\":false,\"error\":\"Retry refused\"") ||
+        !smoke_peer_drain(peer, ipc, wire, sizeof(wire)) ||
+        !smoke_command_id(wire, "scrobblers-status") ||
         !smoke_scrobbler_status(peer, ipc, scrob_a, "\"id\"") || st->scrobblers_read != MZT_READ_ERROR ||
         st->scrobbler_count != 2 || strcmp(st->scrobblers[0].name, "B") ||
         !mzt_ipc_retry_read(ipc, MZT_READ_SCOPE_SCROBBLERS) || !smoke_peer_drain(peer, ipc, wire, sizeof(wire)) ||

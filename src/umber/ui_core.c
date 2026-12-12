@@ -7565,7 +7565,7 @@ bool mzt_hist_dest_current(mzt_ui *ui, const mzt_ipc_state *st) {
          ui->live_seen_scrobble_rev == st->scrobble_push_rev));
 }
 
-static void history_clear_backlog(mzt_ui *ui, const mzt_ipc_state *st, mzt_ipc *ipc) {
+static void history_backlog(mzt_ui *ui, const mzt_ipc_state *st, mzt_ipc *ipc, bool retry) {
     if (st && st->backlog_pending) return;
     bool sent = false;
     if (ipc && st == mzt_ipc_get_state(ipc) && mzt_hist_dest_current(ui, st) && !st->scrobbler_removal_pending) {
@@ -7576,11 +7576,12 @@ static void history_clear_backlog(mzt_ui *ui, const mzt_ipc_state *st, mzt_ipc *
         if (ids) {
             for (size_t i = 0; i < n; ++i)
                 ids[i] = pane->destination_count ? pane->destinations[i] : st->scrobblers[i].id;
-            sent = mzt_ipc_scrobbler_clear_backlog(ipc, ids, n);
+            sent = retry ? mzt_ipc_scrobbler_retry_pending(ipc, ids, n)
+                         : mzt_ipc_scrobbler_clear_backlog(ipc, ids, n);
             free(ids);
         }
     }
-    if (!sent) mzt_ui_set_notice_ex(ui, "Could not clear the backlog. Check the destinations and refresh.", true, false, 5000);
+    if (!sent) mzt_ui_set_notice_ex(ui, "Could not send the backlog request. Check the destinations and refresh.", true, false, 5000);
 }
 
 bool mzt_hist_dest_is_selected(const mzt_ui *ui, const char *dest_id) {
@@ -8215,11 +8216,8 @@ bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ip
         return true;
     }
     case MZT_HHIT_BTN_RETRY:
-        if (ipc != NULL) (void)mzt_ipc_scrobbler_retry_pending(ipc);
-        mzt_ui_set_notice(ui, "Retrying pending scrobbles.");
-        return true;
     case MZT_HHIT_BTN_CLEAR_BACKLOG:
-        history_clear_backlog(ui, st, ipc);
+        history_backlog(ui, st, ipc, hit->kind == MZT_HHIT_BTN_RETRY);
         return true;
     case MZT_HHIT_BTN_REFRESH:
         ui->live_history_dirty = true;

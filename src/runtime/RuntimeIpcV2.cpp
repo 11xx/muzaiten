@@ -2287,6 +2287,10 @@ void RuntimeIpcV2::wireSignals()
                            {{QStringLiteral("destination_id"), id}});
     });
     if (m_core.m_listenBrainzHub != nullptr) {
+        connect(m_core.m_listenBrainzHub, &ListenBrainzHub::backlogProcessed, this, [this](const QString &id) {
+            publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("backlog")},
+                               {{QStringLiteral("destination_id"), id}});
+        });
         connect(m_core.m_listenBrainzHub, &ListenBrainzHub::submissionFailed, this,
                 [this](const QString &id, const QString &message) {
                     if (!id.isEmpty()) m_scrobbleLastErrors.insert(id, message);
@@ -2297,6 +2301,10 @@ void RuntimeIpcV2::wireSignals()
                 });
     }
     if (m_core.m_lastFmScrobbler != nullptr) {
+        connect(m_core.m_lastFmScrobbler, &LastFmScrobbler::backlogProcessed, this, [this] {
+            publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("backlog")},
+                               {{QStringLiteral("destination_id"), ScrobbleDestinationConfig::lastFmId()}});
+        });
         connect(m_core.m_lastFmScrobbler, &LastFmScrobbler::submissionFailed, this,
                 [this](const QString &message) {
                     m_scrobbleLastErrors.insert(ScrobbleDestinationConfig::lastFmId(), message);
@@ -9271,27 +9279,6 @@ QJsonObject RuntimeIpcV2::handleScrobblerCredentialAction(const QJsonObject &arg
     return {};
 }
 
-QJsonObject RuntimeIpcV2::handleScrobblerRetryPending(const QJsonObject &args)
-{
-    QStringList destIds;
-    if (args.value(QStringLiteral("destination_ids")).isArray()) {
-        for (const QJsonValue &v : args.value(QStringLiteral("destination_ids")).toArray()) {
-            const QString id = v.toString().trimmed();
-            if (!id.isEmpty() && !destIds.contains(id)) destIds.push_back(id);
-        }
-    } else if (!args.value(QStringLiteral("id")).toString().trimmed().isEmpty()) {
-        destIds.push_back(args.value(QStringLiteral("id")).toString().trimmed());
-    }
-    m_core.reconfigureScrobblers();
-    publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("retry")}, {
-        {QStringLiteral("destinations"), QJsonArray::fromStringList(destIds)},
-    });
-    return {
-        {QStringLiteral("retried"), true},
-        {QStringLiteral("destinations"), QJsonArray::fromStringList(destIds)},
-    };
-}
-
 static QStringList backlogDestinationIds(const QJsonObject &args)
 {
     const auto ids = args.value(QStringLiteral("destination_ids"));
@@ -9309,6 +9296,51 @@ static QStringList backlogDestinationIds(const QJsonObject &args)
         if (!key.isEmpty() && !result.contains(key)) result.append(key);
     }
     return result;
+}
+
+QJsonObject RuntimeIpcV2::handleScrobblerRetryPending(const QJsonObject &args)
+{
+    const auto ids = backlogDestinationIds(args);
+    if (ids.isEmpty()) {
+        return makeError(QStringLiteral("Select a scrobbler destination"), QStringLiteral("invalid-request"));
+    }
+    if (m_core.scrobbleOffline()) {
+        return makeError(QStringLiteral("Turn off Offline mode to retry pending scrobbles"), QStringLiteral("offline"));
+    }
+
+    // Validate the complete scope before waking any worker. A disabled server keeps its queue.
+    const auto destinations = m_core.scrobbleDestinations();
+    QStringList enabled;
+    for (const auto &id : ids) {
+        const auto *dest = destinations.find(id);
+        if (!dest || m_core.m_removingScrobblers.contains(id)) {
+            return makeError(QStringLiteral("Scrobbler destination unavailable"), QStringLiteral("not-found"));
+        }
+        if (!dest->enabled) continue;
+        const bool lastFm = dest->type == ScrobbleDestination::Type::LastFm;
+        if (m_core.m_shutdownStarted || (lastFm ? !m_core.m_lastFmScrobbler : !m_core.m_listenBrainzHub)) {
+            return makeError(QStringLiteral("Scrobbler unavailable"), QStringLiteral("busy"));
+        }
+        enabled.append(id);
+    }
+    if (enabled.isEmpty()) {
+        return makeError(QStringLiteral("Select an enabled scrobbler to retry"), QStringLiteral("disabled"));
+    }
+    for (const auto &id : enabled) {
+        if (destinations.find(id)->type == ScrobbleDestination::Type::LastFm) {
+            QMetaObject::invokeMethod(m_core.m_lastFmScrobbler, &LastFmScrobbler::uploadBacklog, Qt::QueuedConnection);
+        } else {
+            m_core.m_listenBrainzHub->uploadBacklog(id);
+        }
+    }
+    publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("retry")}, {
+        {QStringLiteral("destinations"), QJsonArray::fromStringList(enabled)},
+    });
+    return {
+        {QStringLiteral("retried"), true},
+        {QStringLiteral("destinations"), QJsonArray::fromStringList(ids)},
+        {QStringLiteral("enabled_destinations"), QJsonArray::fromStringList(enabled)},
+    };
 }
 
 QJsonObject RuntimeIpcV2::handleScrobblerClearBacklog(const QJsonObject &args)
