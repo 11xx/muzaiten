@@ -164,8 +164,6 @@ enum {
     DACT_CKPT_PREFIX,
 
     /* 13. Legacy Adoption */
-    DACT_LEGACY_RATINGS,
-    DACT_LEGACY_PLAYLISTS,
     DACT_LEGACY_RUN,
 
     /* 14. Link Roots */
@@ -618,8 +616,6 @@ void mzt_dialogs_init(mzt_ui *ui) {
     d->audio_buffer_ms = 200;
     d->audio_auto_release_sec = 15;
     d->audio_read_ahead_mb = 64;
-    d->legacy_adopt_ratings = true;
-    d->legacy_adopt_playlists = true;
     d->resume_save_pos = true;
     d->resume_restore_startup = true;
     d->ti_item_spacing = 1;
@@ -4242,7 +4238,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         gishur_box dest = {bx + 132.0f, y, bw - 226.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
         dlg_emit_input_field(ui, elem++, &dest, 1, "Leave blank to verify only", bclip);
         gishur_box browse = {bx + bw - 88.0f, y, 88.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &browse, "Browse...", false, false, bclip,
+        dlg_emit_btn(ui, elem++, &browse, "Parent...", false, false, bclip,
                      DACT_PICK_PATH, 1, MZT_PICKER_FOLDER, true);
         y += 32.0f;
 
@@ -4308,7 +4304,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         mzt_emit_text(ui, elem++, &stbox,
                       (la != NULL && la->detected)
                           ? mzt_arena_printf(ui, "Detected: %d tracks, %d ratings, %d playlists.", la->track_count, la->rating_count, la->playlist_count)
-                          : "Choose a legacy library or review existing receipts before adopting.",
+                          : "Adoption requires a closed legacy profile.",
                       STYLE_SMALL, th->text_secondary, false, false, bclip);
         y += 26.0f;
 
@@ -4319,19 +4315,15 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         mzt_emit_border(ui, elem++, &rbox, 4.0f, 1.0f, th->btn_border, bclip);
 
         float iy = y + 12.0f;
-        gishur_box c1 = {bx + 12.0f, iy, bw - 24.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_adwaita_checkbox_row(ui, elem++, &c1, "Adopt track and album ratings", d->legacy_adopt_ratings,
-                                      !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &c1), bclip);
-        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &c1, DACT_LEGACY_RATINGS, 0, 0,
-                "Adopt track and album ratings", d->legacy_adopt_ratings, true);
-        iy += 28.0f;
-
-        gishur_box c2 = {bx + 12.0f, iy, bw - 24.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_adwaita_checkbox_row(ui, elem++, &c2, "Adopt legacy playlists", d->legacy_adopt_playlists,
-                                      !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &c2), bclip);
-        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &c2, DACT_LEGACY_PLAYLISTS, 0, 0,
-                "Adopt legacy playlists", d->legacy_adopt_playlists, true);
-        iy += 32.0f;
+        if (la && la->loaded) {
+            const char *guide = la->adopted && la->legacy_bridge
+                ? "Reconcile recording identities for the adopted library."
+                : la->adopted ? "This profile already uses Core."
+                : "Close the player and runtime. Inspect the same profile offline with muzaiten legacy-bridge inspect.";
+            dlg_emit_wrapped_2lines(ui, elem++, bx + 12.0f, iy, bw - 24.0f, guide,
+                                   STYLE_SMALL, th->text_primary, 18.0f, bclip, NULL);
+        }
+        iy += 48.0f;
 
         if (la != NULL && la->message[0] != '\0') {
             gishur_box mb = {bx + 12.0f, iy, bw - 24.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
@@ -5469,9 +5461,10 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     }
     case MZT_DLG_LEGACY_ADOPTION: {
         gishur_box br = {lx, fy, 118.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn_ex(ui, elem++, &br, "Run Adoption", true, false,
-                        ipc != NULL && ipc->legacy_adoption.loaded && !ipc->legacy_adoption.interrupted,
-                        0U, DACT_LEGACY_RUN, 0, 0, false);
+        if (ipc && ipc->legacy_adoption.loaded && ipc->legacy_adoption.adopted && ipc->legacy_adoption.legacy_bridge)
+            dlg_emit_btn_ex(ui, elem++, &br, "Reconcile", true, false,
+                            !ipc->legacy_adoption.interrupted && ipc->legacy_adoption.reconciliation_idle,
+                            0U, DACT_LEGACY_RUN, 0, 0, false);
         gishur_box bcls = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
         dlg_emit_close_btn(ui, elem++, &bcls, "Close");
         break;
@@ -7051,14 +7044,10 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
 
     /* 13. Legacy Adoption */
-    case DACT_LEGACY_RATINGS:
-        d->legacy_adopt_ratings = !d->legacy_adopt_ratings;
-        return true;
-    case DACT_LEGACY_PLAYLISTS:
-        d->legacy_adopt_playlists = !d->legacy_adopt_playlists;
-        return true;
     case DACT_LEGACY_RUN:
-        if (ipc != NULL && st != NULL && st->legacy_adoption.loaded && !st->legacy_adoption.interrupted) (void)mzt_ipc_legacy_adoption_run(ipc, d->legacy_adopt_ratings, d->legacy_adopt_playlists);
+        if (ipc && st && st->legacy_adoption.loaded && st->legacy_adoption.adopted &&
+            st->legacy_adoption.legacy_bridge && st->legacy_adoption.reconciliation_idle && !st->legacy_adoption.interrupted)
+            (void)mzt_ipc_legacy_adoption_run(ipc, true, true);
         return true;
 
     /* 14. Link Roots */

@@ -14514,7 +14514,7 @@ QJsonObject RuntimeIpcV2::handleLegacyAdoptionRun(const QJsonObject &args)
         {QStringLiteral("adopt_ratings"), adoptRatings},
         {QStringLiteral("adopt_playlists"), adoptPlaylists},
         {QStringLiteral("message"),
-         QStringLiteral("Legacy adoption must run before opening the legacy stores. Restart with Core store adoption enabled.")},
+         QStringLiteral("Close the player and runtime. Inspect the same profile offline with muzaiten legacy-bridge inspect.")},
     };
 }
 

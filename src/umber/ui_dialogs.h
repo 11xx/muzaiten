@@ -263,8 +263,6 @@ typedef struct mzt_dialog_state {
     bool shuffle_draft_dirty;
 
     int selected_genre_idx;
-    bool legacy_adopt_ratings;
-    bool legacy_adopt_playlists;
 
     int col_table_idx; /* 0=Tracks, 1=Queue, 2=Playlists, 3=Search */
     mzt_view col_table_view;

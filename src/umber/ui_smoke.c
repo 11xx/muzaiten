@@ -3755,6 +3755,22 @@ static bool smoke_s3d_indicators_pickers_tooltips(mzt_renderer *rnd) {
         !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
         !smoke_frame_has_text(&frame, 0, "Embedding model is missing")) goto done;
 
+    step = "offline adoption and active bridge reconciliation";
+    mzt_dialogs_open(ui, MZT_DLG_LEGACY_ADOPTION, ipc, NULL);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "legacy-adoption-status"),
+                     "\"ok\":true,\"legacy_detected\":true,\"adopted\":false,\"legacy_bridge\":false") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        smoke_frame_has_text(&frame, 0, "Reconcile") || smoke_frame_has_text(&frame, 0, "Run Adoption")) goto done;
+    mzt_dialogs_open(ui, MZT_DLG_LEGACY_ADOPTION, ipc, NULL);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "legacy-adoption-status"),
+                     "\"ok\":true,\"adopted\":true,\"legacy_bridge\":true,\"reconciliation_idle\":true") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_label(ui, ipc, &frame, "Reconcile")) goto done;
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    if (!smoke_command_id(wire, "legacy-adoption-run")) goto done;
+
     step = "checkpoint status and callback to destination input";
     mzt_dialogs_open(ui, MZT_DLG_CHECKPOINT_RESTORE, ipc, NULL);
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
@@ -3769,7 +3785,7 @@ static bool smoke_s3d_indicators_pickers_tooltips(mzt_renderer *rnd) {
         !smoke_frame_has_text(&frame, 0, "Destination directory") ||
         !smoke_click_label(ui, ipc, &frame, "Restore selected")) goto done;
     (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
-    if (smoke_command_id(wire, "checkpoint-restore") == 0 || strstr(wire, "\"destination\":\"/tests/restored\"") == NULL) goto done;
+    if (smoke_command_id(wire, "checkpoint-restore") == 0 || strstr(wire, "\"destination\":\"/tests/restored/muzaiten-restored\"") == NULL) goto done;
 
     step = "source overlap and stale picker target";
     if (!mzt_native_picker_inject(ui, 1, "/tests/wrong")) goto done;
