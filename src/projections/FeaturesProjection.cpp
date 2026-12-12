@@ -147,9 +147,12 @@ bool decodeNormalizedFloat16(const QByteArray &blob, int dim, std::vector<std::u
     }
     if (!(normSq > 0.0) || !std::isfinite(normSq)) return false;
     const float invNorm = static_cast<float>(1.0 / std::sqrt(normSq));
-    out.reserve(out.size() + static_cast<std::size_t>(dim));
-    for (float v : tmp) {
-        out.push_back(floatToHalf(v * invNorm));
+    // Grow the packed matrix geometrically. Reserving exactly one more row
+    // copies the entire prefix for every accepted embedding.
+    const auto base = out.size();
+    out.resize(base + tmp.size());
+    for (std::size_t i = 0; i < tmp.size(); ++i) {
+        out[base + i] = floatToHalf(tmp[i] * invNorm);
     }
     return true;
 }
