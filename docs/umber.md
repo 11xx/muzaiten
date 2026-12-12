@@ -25,7 +25,7 @@ You can start `muzaiten-umber` either through the unified `muzaiten` launcher or
 1. CLI flag: `--ui umber` or `--ui=umber` (`--ui qt` selects `muzaiten-desktop`)
 2. Environment variable: `MUZAITEN_UI=umber` (case-insensitive)
 3. Config file: `ui = umber` in `<config_dir>/muzaiten.conf` (top-level or under `[general]` / `[ui]`)
-4. Default: `qt` (`muzaiten-desktop`)
+4. Default: `umber` (`muzaiten-umber`)
 
 Invalid frontend values exit with code `2` without falling back; `--ui` is stripped before launching `muzaiten-umber` while profile and remaining GUI flags are forwarded unchanged. See [CLI reference](cli.md#select-the-desktop-frontend) for full launcher rules.
 
@@ -318,7 +318,17 @@ scroll stop 0.30
 ## Interaction and desktop controls
 
 The Library track table starts with the first page from the runtime and applies
-any restored artist or album selection. Right Sidebar Track Info follows the
+any restored artist or album selection. With album artist grouping and hidden
+placeholders, browsing can reuse a local index. A missing or stale index
+requires a fresh read of the catalogue. The runtime saves a replacement in
+the background on supported local filesystems. Quitting can interrupt that
+work, so the next launch may need to read the catalogue again.
+
+With `--timing`, the first meaningful Library frame requires an initial status,
+a queue and a successful first track page. An empty page qualifies. A loading
+message or failed track request does not.
+
+Right Sidebar Track Info follows the
 current playback track, remains visible while paused, and clears when playback
 stops or the runtime disconnects. Open Properties to inspect a selected track.
 Rating and flag controls become available once that track's details load.

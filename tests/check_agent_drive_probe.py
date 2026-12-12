@@ -32,7 +32,7 @@ def command(*args):
                           capture_output=True, timeout=20)
 
 
-with subprocess.Popen([front, "gui", "--tray", "-testability"], env=env, stdout=subprocess.DEVNULL,
+with subprocess.Popen([front, "gui", "--ui", "qt", "--tray", "-testability"], env=env, stdout=subprocess.DEVNULL,
                       stderr=subprocess.DEVNULL) as desktop:
     try:
         owner = command("instance", "--wait", "--timeout", "15000")

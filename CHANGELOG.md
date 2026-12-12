@@ -71,6 +71,14 @@
 
 ### Changed
 
+- Open Umber by default for desktop launches. Explicit frontend choices in
+  the command line, environment and profile take precedence.
+- Reuse the Library index across launches after browsing a default local
+  catalogue. When a saved index is missing or stale, Library checks the
+  current files and prepares a replacement in the background.
+- Build the audio feature index without copying the entire matrix for each
+  track. Preserve Library album grouping when jumping from playback.
+
 - Umber uses quarter-pixel text placement on CPU and Vulkan with consistent
   edge contrast across light and dark themes. In dark mode, album and artist
   text on the playing row stays neutral until selected.

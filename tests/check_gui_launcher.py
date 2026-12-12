@@ -102,13 +102,13 @@ class GuiLauncherTest(unittest.TestCase):
         self.assertTrue(self.record.exists(), "expected a GUI shim to be executed")
         return json.loads(self.record.read_text(encoding="utf-8"))
 
-    def test_default_gui_launches_qt_with_forwarded_flags(self) -> None:
+    def test_default_gui_launches_umber_with_forwarded_flags(self) -> None:
         state_root = str(self.root / "profile-default")
         res = self.run_cli("gui", "--state-root", state_root, "--no-tray")
         self.assertEqual(res.returncode, 0, res.stderr)
         data = self.read_launch()
-        self.assertEqual(data["target"], "qt")
-        self.assertEqual(data["exe"], "muzaiten-desktop")
+        self.assertEqual(data["target"], "umber")
+        self.assertEqual(data["exe"], "muzaiten-umber")
         self.assertEqual(data["args"], ["--state-root", state_root, "--no-tray"])
 
     def test_cli_flag_umber_space_separated(self) -> None:
@@ -205,7 +205,7 @@ class GuiLauncherTest(unittest.TestCase):
         state_root = str(self.root / "bare-profile")
         res_default = self.run_cli(env_extra={"DISPLAY": ":synthetic"})
         self.assertEqual(res_default.returncode, 0, res_default.stderr)
-        self.assertEqual(self.read_launch()["target"], "qt")
+        self.assertEqual(self.read_launch()["target"], "umber")
 
         res_space = self.run_cli("--ui", "umber", "--state-root", state_root, env_extra={"DISPLAY": ":synthetic"})
         self.assertEqual(res_space.returncode, 0, res_space.stderr)
@@ -314,6 +314,10 @@ class GuiLauncherTest(unittest.TestCase):
 
     def test_missing_executable_reports_target_and_exits_one(self) -> None:
         (self.bin_dir / "muzaiten-umber").unlink()
+        default = self.run_cli("gui")
+        self.assertEqual(default.returncode, 1)
+        self.assertIn("muzaiten-umber", default.stderr)
+        self.assertFalse(self.record.exists())
         res = self.run_cli("gui", "--ui", "umber")
         self.assertEqual(res.returncode, 1)
         self.assertIn("muzaiten-umber", res.stderr)

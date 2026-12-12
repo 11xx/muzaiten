@@ -33,11 +33,14 @@ The launcher resolves the frontend in strict precedence order (highest first):
    config directory from `--config-dir`, `MUZAITEN_CONFIG_DIR`, `--state-root`,
    `MUZAITEN_STATE_ROOT`, `--dev-state`, `MUZAITEN_DEV_STATE`, or
    `XDG_CONFIG_HOME`).
-4. Default: `qt` (`muzaiten-desktop`).
+4. Default: `umber` (`muzaiten-umber`).
 
 ```sh
-# Launch the Umber frontend for this invocation
-muzaiten gui --ui umber
+# Open the configured desktop
+muzaiten gui
+
+# Select the Qt desktop for a storage check
+muzaiten gui --ui qt --check-storage
 
 # Launch Umber via environment variable
 MUZAITEN_UI=umber muzaiten gui

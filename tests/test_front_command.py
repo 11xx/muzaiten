@@ -26,7 +26,7 @@ class FrontCommandTest(unittest.TestCase):
                         DISPLAY="", WAYLAND_DISPLAY="")
 
     def stub(self, directory=None):
-        host = (directory or self.root) / "muzaiten-desktop"
+        host = (directory or self.root) / "muzaiten-umber"
         host.write_text(
             "#!/usr/bin/python3\n"
             "import json, os, sys\n"
@@ -101,7 +101,7 @@ class FrontCommandTest(unittest.TestCase):
             (["--state-dir", "~/state"], ["--state-dir", home / "state"]),
         ):
             with self.subTest(options=options), subprocess.Popen(
-                    [BINARY, "gui", *options], env=env, cwd=self.root) as host:
+                    [BINARY, "gui", "--ui", "qt", *options], env=env, cwd=self.root) as host:
                 try:
                     for spelling in (options, absolute):
                         client = subprocess.run([BINARY, *spelling, "--json", "instance", "--wait",

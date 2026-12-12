@@ -32,7 +32,7 @@ def ctl(env, *args, success=True):
 
 @contextmanager
 def desktop(env, trace):
-    with trace.open("w") as stream, subprocess.Popen([build / "muzaiten", "gui"], env=env, stderr=stream) as host:
+    with trace.open("w") as stream, subprocess.Popen([build / "muzaiten", "gui", "--ui", "qt"], env=env, stderr=stream) as host:
         try:
             yield host
         finally:
@@ -115,9 +115,9 @@ def main(case):
         elapsed = [row["ms"] for row in timeline["phases"]]
         assert elapsed == sorted(elapsed) and elapsed[0] >= 0
         assert ctl(env, "instance")["startup_complete"]
-        refused = subprocess.run([build / "muzaiten", "gui"], env=env, capture_output=True, timeout=5)
+        refused = subprocess.run([build / "muzaiten", "gui", "--ui", "qt"], env=env, capture_output=True, timeout=5)
         assert refused.returncode and b"own" in refused.stderr.lower(), refused
-        activate = subprocess.run([build / "muzaiten", "gui"], env=dict(env, MUZAITEN_REFUSE_SECOND_INSTANCE="0"),
+        activate = subprocess.run([build / "muzaiten", "gui", "--ui", "qt"], env=dict(env, MUZAITEN_REFUSE_SECOND_INSTANCE="0"),
                                   capture_output=True, timeout=5)
         assert activate.returncode == 0 and ctl(env, "instance")["pid"] == host.pid, activate
         for options, duration in (([], 5), (["--timeout", "1250"], 1.25)):

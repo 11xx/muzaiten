@@ -104,7 +104,7 @@ void printUsage()
         "       muzaiten features <command> [args]\n"
         "\n"
         "Commands:\n"
-        "  gui [--ui qt|umber]     open the desktop interface (default: qt; MUZAITEN_UI or muzaiten.conf)\n"
+        "  gui [--ui qt|umber]     open the desktop interface (default: umber; MUZAITEN_UI or muzaiten.conf)\n"
         "  features                maintain and inspect audio features\n"
         "  status                  show the current track and player state\n"
         "  play | pause | stop     transport control\n"
@@ -3290,7 +3290,7 @@ std::optional<GuiFrontend> resolveGuiFrontend(int argc, char **argv, int guiComm
         return *parsed;
     }
 
-    return GuiFrontend::Qt;
+    return GuiFrontend::Umber;
 }
 
 bool guiOnlyOption(std::string_view word)
@@ -3392,7 +3392,7 @@ void printGuiUsage()
         "Frontend selection (highest precedence first):\n"
         "  --ui qt|umber           select the desktop frontend (qt: muzaiten-desktop, umber: muzaiten-umber)\n"
         "  MUZAITEN_UI             environment variable override (qt or umber)\n"
-        "  muzaiten.conf           ui = qt|umber in <config_dir>/muzaiten.conf (default: qt)\n"
+        "  muzaiten.conf           ui = qt|umber in <config_dir>/muzaiten.conf (default: umber)\n"
         "\n"
         "  --help                  show this help without starting the desktop\n"
         "\n"

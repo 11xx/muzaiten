@@ -175,7 +175,7 @@ def latest_render(env, previous):
 
 @contextmanager
 def desktop(env, trace):
-    with trace.open("w") as output, subprocess.Popen([BUILD / "muzaiten", "gui"], env=env,
+    with trace.open("w") as output, subprocess.Popen([BUILD / "muzaiten", "gui", "--ui", "qt"], env=env,
                                                        stderr=output, stdout=subprocess.DEVNULL) as host:
         try:
             yield host

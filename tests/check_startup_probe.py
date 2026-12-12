@@ -26,7 +26,7 @@ def command(*args, timeout=90):
 
 
 for extra in ((), ("--input",)):
-    result = command("gui", "--startup-probe", "--samples", "3", "--json", *extra)
+    result = command("gui", "--ui", "qt", "--startup-probe", "--samples", "3", "--json", *extra)
     assert result.returncode == 0, result
     report = json.loads(result.stdout)
     assert report["ok"] and len(report["samples"]) == 3 and report["median_ms"] >= 0, report
@@ -36,12 +36,12 @@ for extra in ((), ("--input",)):
         if extra:
             assert "first_input_handled" in phases, sample
 
-with subprocess.Popen([front, "gui"], env=env, stdout=subprocess.DEVNULL,
+with subprocess.Popen([front, "gui", "--ui", "qt"], env=env, stdout=subprocess.DEVNULL,
                       stderr=subprocess.DEVNULL) as desktop:
     try:
         owner = command("--json", "instance", "--wait", "--timeout", "15000")
         assert owner.returncode == 0 and json.loads(owner.stdout)["pid"] == desktop.pid, owner
-        refused = command("gui", "--startup-probe", "--json")
+        refused = command("gui", "--ui", "qt", "--startup-probe", "--json")
         assert refused.returncode != 0, refused
         again = command("--json", "instance")
         assert json.loads(again.stdout)["pid"] == desktop.pid, again
@@ -52,7 +52,7 @@ with subprocess.Popen([front, "gui"], env=env, stdout=subprocess.DEVNULL,
             desktop.terminate()
             desktop.wait(5)
 
-with subprocess.Popen([front, "gui", "--tray"], env=env, stdout=subprocess.DEVNULL,
+with subprocess.Popen([front, "gui", "--ui", "qt", "--tray"], env=env, stdout=subprocess.DEVNULL,
                       stderr=subprocess.DEVNULL) as desktop:
     try:
         owner = command("--json", "instance", "--wait", "--timeout", "15000")

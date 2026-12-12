@@ -365,7 +365,7 @@ def play_rows(env, correlation):
 @contextmanager
 def desktop(env, trace_path):
     with trace_path.open("w", encoding="utf-8") as log, subprocess.Popen(
-        [str(BUILD / "muzaiten"), "gui"],
+        [str(BUILD / "muzaiten"), "gui", "--ui", "qt"],
         env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
     ) as proc:
         try:
