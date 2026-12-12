@@ -201,6 +201,9 @@ struct mzt_ipc {
     portable_transfer *portable;
     int64_t history_list_serial;
     int64_t files_list_serial;
+    char files_listing_key[65];
+    bool files_restart;
+    bool files_system;
     int64_t history_stats_serial;
     int64_t scrobblers_serial;
     int64_t scrobblers_authority;
@@ -1133,6 +1136,12 @@ bool mzt_ipc_retry_read(mzt_ipc *c, mzt_read_scope scope) {
     queued_reader_req retry = c->read_retry[scope];
     if (retry.line == NULL) return false;
     if (scope == MZT_READ_SCOPE_SCROBBLERS) return mzt_ipc_fetch_scrobblers(c);
+    if (scope == MZT_READ_SCOPE_FILES) {
+        if (c->st.files_read != MZT_READ_ERROR || retry.aux_id != c->files_list_serial) return false;
+        return mzt_ipc_fetch_files_page(c, c->files_system ? "system" : "library", c->st.files_directory,
+                                        c->files_restart ? 0 : retry.req_offset, retry.req_limit,
+                                        c->st.files_show_unsupported);
+    }
     return send_json_line_full(c, retry.line, retry.kind, retry.req_offset, retry.req_limit,
                                retry.aux_id, retry.aux_key, retry.aux_str);
 }
@@ -1327,10 +1336,11 @@ static void apply_track_rating_everywhere(mzt_ipc_state *s, const char *path,
             s->search_hits[i].track.has_user_rating = has_user;
         }
     }
-    for (size_t i = 0U; i < s->files_track_count; ++i) {
-        if (track_matches_rating_target(&s->files_tracks[i], match_path, ext_id, item_id, conn_id)) {
-            s->files_tracks[i].effective_rating = eff;
-            s->files_tracks[i].has_user_rating = has_user;
+    for (size_t i = 0U; i < s->files_entry_count; ++i) {
+        mzt_file_entry *entry = &s->files_entries[i];
+        if (entry->is_audio && conn_id_matches("", conn_id) && !strcmp(entry->full_path, match_path)) {
+            entry->rating = eff;
+            ++s->files_revision;
         }
     }
     for (size_t i = 0U; i < s->history_count; ++i) {
@@ -3175,62 +3185,96 @@ static void apply_files_roots_reply(mzt_ipc *c, const mzt_json *msg) {
     s->files_roots_loaded = true;
 }
 
-static void apply_files_list_reply(mzt_ipc *c, const mzt_json *msg) {
+static bool append_files_rows(mzt_ipc_state *s, const mzt_json *rows, bool dir, bool audio) {
+    size_t count = mzt_json_len(rows);
+    if (count > 10000000U - s->files_entry_count) return false;
+    size_t need = s->files_entry_count + count;
+    if (need > s->files_entry_cap) {
+        size_t cap = s->files_entry_cap ? s->files_entry_cap : 64U;
+        while (cap < need) cap *= 2U;
+        if (cap > SIZE_MAX / sizeof(*s->files_entries)) return false;
+        mzt_file_entry *grown = realloc(s->files_entries, cap * sizeof(*grown));
+        if (!grown) return false;
+        s->files_entries = grown;
+        s->files_entry_cap = cap;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const mzt_json *row = mzt_json_at(rows, i);
+        const mzt_json *value = mzt_json_get(row, "path");
+        const char *path = mzt_json_str(value, "");
+        if (!path[0] || strlen(path) != mzt_json_len(value) || strlen(path) >= PATH_MAX) return false;
+        mzt_file_entry *e = &s->files_entries[s->files_entry_count++];
+        *e = (mzt_file_entry){.is_dir = dir, .is_audio = audio};
+        copy_str(e->full_path, sizeof(e->full_path), path);
+        const char *base = strrchr(path, '/');
+        const char *name = base && base[1] ? base + 1 : path;
+        copy_str(e->name, sizeof(e->name), audio ? name : mzt_json_str(mzt_json_get(row, "name"), name));
+        if (audio) {
+            mzt_track track;
+            parse_track_obj(row, 0, &track);
+            copy_str(e->artist, sizeof(e->artist), track.artist);
+            copy_str(e->album, sizeof(e->album), track.album);
+            e->duration_sec = track.duration_sec;
+            e->rating = track.effective_rating;
+            e->size_bytes = track.file_size > 0 ? (uint64_t)track.file_size : 0U;
+            e->unavailable = track.missing || track.ext_id[0] || track.ext_connection_id[0];
+        } else if (!dir) {
+            e->size_bytes = mzt_json_u64(mzt_json_get(row, "size"), 0U);
+        }
+    }
+    return true;
+}
+
+static bool apply_files_list_reply(mzt_ipc *c, const pending_req *pr, const mzt_json *msg) {
     mzt_ipc_state *s = &c->st;
-    copy_str(s->files_mode, sizeof(s->files_mode), mzt_json_str(mzt_json_get(msg, "mode"), "library"));
-    copy_str(s->files_directory, sizeof(s->files_directory),
-             mzt_json_str(mzt_json_get(msg, "directory"), ""));
-    copy_str(s->files_parent_directory, sizeof(s->files_parent_directory),
-             mzt_json_str(mzt_json_get(msg, "parent_directory"), ""));
-
+    const char *mode = mzt_json_str(mzt_json_get(msg, "mode"), "");
+    const char *dir = mzt_json_str(mzt_json_get(msg, "directory"), NULL);
+    const char *parent = mzt_json_str(mzt_json_get(msg, "parent_directory"), "");
     const mzt_json *dirs = mzt_json_get(msg, "directories");
-    if (dirs != NULL && dirs->type == MZT_JSON_ARRAY) {
-        size_t nd = mzt_json_len(dirs);
-        if (nd > s->files_dir_cap) {
-            size_t ncap = nd < 32U ? 32U : nd;
-            mzt_ipc_file_dir *arr = (mzt_ipc_file_dir *)realloc(s->files_dirs, ncap * sizeof(*arr));
-            if (arr != NULL) {
-                s->files_dirs = arr;
-                s->files_dir_cap = ncap;
-            }
-        }
-        if (s->files_dirs != NULL) {
-            size_t lim = nd < s->files_dir_cap ? nd : s->files_dir_cap;
-            s->files_dir_count = lim;
-            for (size_t i = 0; i < lim; ++i) {
-                const mzt_json *d = mzt_json_at(dirs, i);
-                copy_str(s->files_dirs[i].name, sizeof(s->files_dirs[i].name),
-                         mzt_json_str(mzt_json_get(d, "name"), ""));
-                copy_str(s->files_dirs[i].path, sizeof(s->files_dirs[i].path),
-                         mzt_json_str(mzt_json_get(d, "path"), ""));
-            }
-        }
-    } else {
-        s->files_dir_count = 0U;
-    }
-
     const mzt_json *tracks = mzt_json_get(msg, "tracks");
-    if (tracks != NULL && tracks->type == MZT_JSON_ARRAY) {
-        size_t nt = mzt_json_len(tracks);
-        if (nt > s->files_track_cap) {
-            size_t ncap = nt < 64U ? 64U : nt;
-            mzt_track *arr = (mzt_track *)realloc(s->files_tracks, ncap * sizeof(*arr));
-            if (arr != NULL) {
-                s->files_tracks = arr;
-                s->files_track_cap = ncap;
-            }
-        }
-        if (s->files_tracks != NULL) {
-            size_t lim = nt < s->files_track_cap ? nt : s->files_track_cap;
-            s->files_track_count = lim;
-            for (size_t i = 0; i < lim; ++i) {
-                parse_track_obj(mzt_json_at(tracks, i), (int)i, &s->files_tracks[i]);
-            }
-        }
-    } else {
-        s->files_track_count = 0U;
+    const mzt_json *other = mzt_json_get(msg, "unsupported_files");
+    const bool combined = mzt_json_bool(mzt_json_get(msg, "page_entries"), false);
+    const char *key = mzt_json_str(mzt_json_get(msg, "listing_key"), "");
+    if (!dirs || dirs->type != MZT_JSON_ARRAY || !tracks || tracks->type != MZT_JSON_ARRAY ||
+        (other && other->type != MZT_JSON_ARRAY) || (!s->files_show_unsupported && mzt_json_len(other)) ||
+        (combined && (!*key || strlen(key) >= sizeof(c->files_listing_key) ||
+                      strlen(key) != mzt_json_len(mzt_json_get(msg, "listing_key")))) ||
+        !dir || strlen(dir) >= PATH_MAX || strlen(parent) >= PATH_MAX ||
+        mzt_json_len(mzt_json_get(msg, "directory")) != strlen(dir) ||
+        strcmp(mode, c->files_system ? "system" : "library") ||
+        ((!c->files_system || s->files_directory[0]) && strcmp(dir, s->files_directory))) return false;
+
+    const double total = mzt_json_num(mzt_json_get(msg, "total_count"), -1);
+    size_t count = mzt_json_len(tracks);
+    if (combined) count += mzt_json_len(dirs) + mzt_json_len(other);
+    const int off = pr->req_offset;
+    const mzt_json *more = mzt_json_get(msg, "has_more");
+    if (mzt_json_num(mzt_json_get(msg, "offset"), -1) != off || off != s->files_offset ||
+        count > (size_t)pr->req_limit || total < off + (double)count || total > 10000000 || floor(total) != total ||
+        !more || more->type != MZT_JSON_BOOL || more->u.b != (off + (double)count < total) ||
+        (more->u.b && !count)) return false;
+    if (off && (total != s->files_total || combined != s->files_page_entries ||
+                strcmp(key, c->files_listing_key))) return false;
+
+    // A legacy peer repeats every directory and sidecar with each track page.
+    size_t before = s->files_entry_count;
+    if (((!off || combined) && (!append_files_rows(s, dirs, true, false) ||
+            (s->files_show_unsupported && !append_files_rows(s, other, false, false)))) ||
+        !append_files_rows(s, tracks, false, true)) {
+        s->files_entry_count = before;
+        return false;
     }
-    s->files_loaded = true;
+    copy_str(s->files_mode, sizeof(s->files_mode), mode);
+    copy_str(s->files_directory, sizeof(s->files_directory), dir);
+    copy_str(s->files_parent_directory, sizeof(s->files_parent_directory), parent);
+    copy_str(c->files_listing_key, sizeof(c->files_listing_key), key);
+    s->files_page_entries = combined;
+    s->files_total = (int)total;
+    s->files_offset = off + (int)count;
+    s->files_loaded = !more->u.b;
+    s->files_read = MZT_READ_READY;
+    if (s->files_loaded) ++s->files_revision;
+    return true;
 }
 
 static void apply_history_list_reply(mzt_ipc *c, const pending_req *pr, const mzt_json *msg) {
@@ -5965,6 +6009,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
     mzt_read_scope scope = read_scope(pr.kind);
     if (scope != MZT_READ_SCOPE_NONE && req_id != 0ULL && req_id != c->read_request_id[scope]) return true;
     bool ok = mzt_json_bool(j_ok, false);
+    if (pr.kind == REQ_FILES_LIST && !ok) s->files_read = MZT_READ_ERROR;
     if (scope != MZT_READ_SCOPE_NONE) {
         mzt_read_failure *failure = &s->read_failures[scope];
         failure->failed_request = ok ? 0ULL : pr.req_id;
@@ -6475,7 +6520,14 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         apply_files_roots_reply(c, msg);
         break;
     case REQ_FILES_LIST:
-        apply_files_list_reply(c, msg);
+        if (raw_len > 1024U * 1024U || !apply_files_list_reply(c, &pr, msg)) {
+            c->files_restart = true;
+            s->files_read = MZT_READ_ERROR;
+            mzt_read_failure *failed = &s->read_failures[MZT_READ_SCOPE_FILES];
+            failed->failed_request = pr.req_id;
+            copy_str(failed->message, sizeof(failed->message), "Directory changed or page incomplete. Retry to reload.");
+        }
+        s->read_failures[MZT_READ_SCOPE_FILES].has_data = s->files_loaded;
         break;
     case REQ_HISTORY_LIST:
         apply_history_list_reply(c, &pr, msg);
@@ -6781,6 +6833,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
                                   : "No scan-enabled source directories."));
         s->dialog_notice_is_error = !started;
         s->dialog_notice_rev++;
+        if (!started) mzt_ipc_push_notice(c, cmd_label, s->dialog_notice, "", true, false, 6000);
         break;
     }
     case REQ_AUDIO_PROFILE_STATUS:
@@ -7114,8 +7167,7 @@ void mzt_ipc_destroy(mzt_ipc *c) {
     free(c->st.playlist_search_items);
     free(c->st.snapshot_tracks);
     free(c->st.files_roots);
-    free(c->st.files_dirs);
-    free(c->st.files_tracks);
+    free(c->st.files_entries);
     free(c->st.history_rows);
     free(c->st.scrobblers);
     free(c->st.lib_roots);
@@ -7220,6 +7272,9 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.scan_power[0] = 0;
     c->st.scan_show_placeholders = false;
     c->st.connection_generation++;
+    c->st.files_read = MZT_READ_IDLE;
+    c->st.files_loaded = c->st.files_roots_loaded = false;
+    c->st.files_entry_count = c->st.files_root_count = 0U;
     c->st.lib_album_revision = 0;
     c->st.playlist_list_revision = 0;
     c->st.playlist_basis[0] = 0;
@@ -9755,22 +9810,42 @@ bool mzt_ipc_fetch_files_roots(mzt_ipc *c) {
 
 bool mzt_ipc_fetch_files_list(mzt_ipc *c, const char *mode, const char *directory,
                               int offset, int limit) {
-    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED) return false;
-    char qm[32], qd[1024];
-    if (mzt_json_quote(mode != NULL && mode[0] != '\0' ? mode : "library", qm, sizeof(qm)) == 0U) return false;
-    if (mzt_json_quote(directory != NULL ? directory : "", qd, sizeof(qd)) == 0U) return false;
-    if (offset < 0) offset = 0;
-    if (limit <= 0) limit = 500;
-    char buf[1400];
+    return mzt_ipc_fetch_files_page(c, mode, directory, offset, limit, false);
+}
+
+bool mzt_ipc_fetch_files_page(mzt_ipc *c, const char *mode, const char *directory,
+                              int offset, int limit, bool show_unsupported) {
+    if (!c || c->st.conn != MZT_CONN_CONNECTED) return false;
+    mzt_ipc_state *s = &c->st;
+    const bool system = mode && !strcmp(mode, "system");
+    if (!directory) directory = "";
+    if (strlen(directory) >= PATH_MAX || offset < 0 || offset > 10000000) return false;
+    if (!system) show_unsupported = false;
+    if (offset && (offset != s->files_offset || s->files_loaded || system != c->files_system ||
+                   strcmp(directory, s->files_directory) || s->files_show_unsupported != show_unsupported)) return false;
+    if (limit <= 0 || limit > 500) limit = 500;
+    char qd[PATH_MAX * 6 + 4], buf[sizeof(qd) + 256];
+    if (!mzt_json_quote(directory, qd, sizeof(qd))) return false;
     snprintf(buf, sizeof(buf),
-             "{\"command\":\"files-list\",\"args\":{\"mode\":%s,\"directory\":%s,"
-             "\"offset\":%d,\"limit\":%d}}",
-             qm, qd, offset, limit);
+             "{\"command\":\"files-list\",\"args\":{\"mode\":\"%s\",\"directory\":%s,"
+             "\"offset\":%d,\"limit\":%d,\"page_entries\":true,\"show_unsupported\":%s}}",
+             system ? "system" : "library", qd, offset, limit, show_unsupported ? "true" : "false");
     int64_t serial = c->files_list_serial + 1;
-    bool same_read = offset > 0 || is_same_base_read(c, MZT_READ_SCOPE_FILES, buf);
     if (!send_json_line_full(c, buf, REQ_FILES_LIST, offset, limit, serial, NULL, NULL)) return false;
     c->files_list_serial = serial;
-    if (!same_read) c->st.files_loaded = false;
+    c->files_system = system;
+    c->files_restart = false;
+    s->files_read = MZT_READ_LOADING;
+    s->files_loaded = false;
+    s->read_failures[MZT_READ_SCOPE_FILES] = (mzt_read_failure){0};
+    if (!offset) {
+        if (directory != s->files_directory) copy_str(s->files_directory, sizeof(s->files_directory), directory);
+        s->files_offset = 0;
+        s->files_total = 0;
+        s->files_entry_count = 0U;
+        s->files_show_unsupported = show_unsupported;
+        s->files_request_generation = s->connection_generation;
+    }
     return true;
 }
 

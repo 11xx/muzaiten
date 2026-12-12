@@ -290,6 +290,7 @@ bool mzt_workspace_reset_to_base(const mzt_paths *paths, const char *base_layout
     F(BOOL, selected_is_snapshot, selected_is_snapshot) \
     F(TEXT, selected_snapshot_key, selected_snapshot_key) \
     F(FLAG, files_freeroam, files_freeroam) \
+    F(BOOL, files_show_unsupported, files_show_unsupported) \
     F(TEXT, files_current_path, files_current_path) \
     F(PATH, files_lib_path, files_lib_path) \
     F(PATH, files_freeroam_path, files_freeroam_path) \

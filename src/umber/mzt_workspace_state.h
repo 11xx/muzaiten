@@ -48,6 +48,7 @@ typedef struct mzt_session_state {
     char search_query[256];
     int track_sort_col;
     bool track_sort_desc;
+    bool files_show_unsupported;
     int lib_focus_panel;
     bool saved_queue_group_open[3];
     char ext_sec_collapsed[4096]; /* One '0' or '1' per shelf, omitting trailing unfolded shelves. */

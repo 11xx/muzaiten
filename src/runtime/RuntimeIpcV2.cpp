@@ -9064,6 +9064,63 @@ QJsonObject RuntimeIpcV2::handleFilesList(const QJsonObject &args)
         return QDir::cleanPath(QFileInfo(dir).absolutePath());
     };
 
+    // An entry page counts directories, sidecars and tracks against one cursor.
+    // The track-only contract returns complete auxiliary arrays on every call.
+    const bool pageEntries = args.value(QStringLiteral("page_entries")).toBool();
+    auto entryPage = [this, mode, computeParent, offset, limit](const QString &path, const QJsonArray &dirs,
+                                                                const QJsonArray &other, const QVector<Track> &tracks) {
+        const qsizetype total = dirs.size() + other.size() + tracks.size();
+        if (total > kMaxCollectionLimit || offset > total || limit <= 0 || limit > 500)
+            return makeError(QStringLiteral("Invalid Files page range"), QStringLiteral("invalid-request"));
+
+        // Bind all pages to the same ordered membership even when the count is unchanged.
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        auto include = [&hash](char kind, const QString &name) {
+            hash.addData(QByteArray(1, kind) + name.toUtf8() + '\0');
+        };
+        for (const auto &dir : dirs) include('d', dir.toObject().value(QStringLiteral("path")).toString());
+        for (const auto &file : other) include('f', file.toObject().value(QStringLiteral("path")).toString());
+        for (const auto &track : tracks) include('t', track.path);
+
+        QJsonArray directories, unsupported, audio;
+        qsizetype bytes = 0;
+        int cursor = offset;
+        for (; cursor < total && cursor - offset < limit; ++cursor) {
+            QJsonArray *dest;
+            QJsonObject row;
+            if (cursor < dirs.size()) {
+                dest = &directories;
+                row = dirs.at(cursor).toObject();
+            } else if (cursor < dirs.size() + other.size()) {
+                dest = &unsupported;
+                row = other.at(cursor - dirs.size()).toObject();
+            } else {
+                dest = &audio;
+                row = serializeTrack(tracks.at(cursor - dirs.size() - other.size()));
+            }
+            bytes += QJsonDocument(row).toJson(QJsonDocument::Compact).size() + 1;
+            if (bytes > 512 * 1024) {
+                if (cursor == offset) return makeError(QStringLiteral("File metadata exceeds the page budget"));
+                break;
+            }
+            dest->append(row);
+        }
+        return QJsonObject{
+            {QStringLiteral("mode"), mode},
+            {QStringLiteral("directory"), path},
+            {QStringLiteral("parent_directory"), computeParent(path)},
+            {QStringLiteral("page_entries"), true},
+            {QStringLiteral("listing_key"), QString::fromLatin1(hash.result().toHex())},
+            {QStringLiteral("directories"), directories},
+            {QStringLiteral("unsupported_files"), unsupported},
+            {QStringLiteral("tracks"), audio},
+            {QStringLiteral("total_count"), static_cast<int>(total)},
+            {QStringLiteral("offset"), offset},
+            {QStringLiteral("limit"), limit},
+            {QStringLiteral("has_more"), cursor < total},
+        };
+    };
+
     if (mode == QLatin1String("system")) {
         if (directory.isEmpty()) directory = QDir::homePath();
         const QFileInfo dirInfo(directory);
@@ -9116,6 +9173,7 @@ QJsonObject RuntimeIpcV2::handleFilesList(const QJsonObject &args)
             tracks.push_back(std::move(t));
         }
         sortTracks(tracks);
+        if (pageEntries) return entryPage(directory, dirsArr, unsupportedArr, tracks);
         const int total = static_cast<int>(tracks.size());
         const auto [start, end] = computeCollectionSlice(total, offset, limit);
         QJsonArray tracksArr;
@@ -9142,7 +9200,7 @@ QJsonObject RuntimeIpcV2::handleFilesList(const QJsonObject &args)
     }
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto finishLibrary = [this, directory, computeParent, sortTracks, offset, limit, sharedReply](
+    auto finishLibrary = [this, directory, computeParent, sortTracks, offset, limit, sharedReply, pageEntries, entryPage](
                              LibraryReader::DirectoryRows rows) mutable {
         sortTracks(rows.tracks);
         QJsonArray dirsArr;
@@ -9151,6 +9209,10 @@ QJsonObject RuntimeIpcV2::handleFilesList(const QJsonObject &args)
                 {QStringLiteral("name"), QFileInfo(d).fileName().isEmpty() ? d : QFileInfo(d).fileName()},
                 {QStringLiteral("path"), d},
             });
+        }
+        if (pageEntries) {
+            if (*sharedReply) (*sharedReply)(entryPage(directory, dirsArr, {}, rows.tracks));
+            return;
         }
         const int total = static_cast<int>(rows.tracks.size());
         const auto [start, end] = computeCollectionSlice(total, offset, limit);

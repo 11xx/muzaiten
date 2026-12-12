@@ -2133,6 +2133,8 @@ static bool menu_entry_checked(const mzt_ui *ui, mzt_menu_action action_id) {
         return ui->layout.show_right_track_info;
     case MZT_ACT_VIEW_ART_SEPARATE:
         return ui->layout.tracks_art_mode == MZT_ART_SEPARATE || ui->layout.tracks_art_mode == MZT_ART_BOTH;
+    case MZT_ACT_VIEW_UNSUPPORTED_FILES:
+        return ui->files_show_unsupported;
     case MZT_ACT_VIEW_ART_INLINE:
         return ui->layout.tracks_art_mode == MZT_ART_INLINE || ui->layout.tracks_art_mode == MZT_ART_BOTH;
     case MZT_ACT_PB_AUTOPLAY:
@@ -7757,7 +7759,10 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                         b.x + 8.0f, b.y + 6.0f, 12.0f, 12.0f, 0.0f, th->text_primary, 0U);
                 }
                 if (mzt_find_box_ui(ui, &gf, ID_BTN_ACTION_AUX, &b)) {
-                    mzt_emit_text(ui, ID_BTN_ACTION_AUX, &b, ui->files_current_path,
+                    const char *path = ui->files_current_path;
+                    if (live_v2 && ipc->files_read == MZT_READ_LOADING)
+                        path = mzt_arena_printf(ui, "Loading files (%d)  %s", ipc->files_offset, path);
+                    mzt_emit_text(ui, ID_BTN_ACTION_AUX, &b, path,
                                   STYLE_SMALL, th->text_secondary, false, false, 0U);
                 }
             } else if (ui->view == MZT_VIEW_QUEUE) {
@@ -8141,7 +8146,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                     emit_cover_art_fit(ui, ipc, (uint32_t)(rid + UINT64_C(1) + (uint64_t)c), &b,
                                        cfg->tracks_art_fit, t_path, t_artk, 2.0f, list_clip);
                 } else if (ck == COL_KIND_RATING) {
-                    bool show_unrated = !(fe != NULL && fe->is_dir);
+                    bool show_unrated = !fe || fe->is_audio;
                     if (mzt_hover_hit(ui, &b, row_hov && show_unrated)) {
                         int exact = live_tr != NULL ? live_tr->effective_rating : t_rating;
                         ui->hover_text = hover_rating(ui, exact);

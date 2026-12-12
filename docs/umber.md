@@ -360,7 +360,7 @@ the device and time remaining and lets you accept or decline.
   Missing or unresolved rows show a notice. Ctrl+Z and Ctrl+Shift+Z operate
   on the main Queue or a focused sidebar Queue. Playlist undo is unavailable.
 - **Desktop text input (`p6_text_input`) and multi-script typography:** single-line text editing uses Umber shaped-run geometry and UAX #29 grapheme/word boundaries with click/drag/double/triple-click selection, horizontal scrolling, coalescing undo/redo, SDL clipboard, IME preedit/input-area positioning, blinking caret, and I-beam cursor across Search (`Ctrl+F` fuzzy toggle with compact status indicator and hidden-match count, `Ctrl+S` semantic toggle, `Tab`/`Ctrl+Space` mark toggle, UTF-8 highlight spans, and scroll pagination), Extensions Search, on-demand bottom `/` `PanelSearchBar` instances, inline Scrobbler Name/URL fields, and text-prompt modals (`New Playlist`, `Rename Playlist`, `Save Queue As`). Both Vulkan and CPU backends discover deduplicated Fontconfig fallbacks for Latin, CJK, Thai, Arabic, Devanagari, Hebrew, Symbols/Symbols2, and Color Emoji, filtering UMBF capture faces per Unicode script block so captures stay compact.
-- **Selection, scrubbing, and overlay hygiene:** the seek bar supports drag scrubbing and floating hover timestamp previews; the PlayerBar shows Heart, Dislike, and Details controls only when a personal extension provider is active, displays a clickable `Stop after` indicator when armed, offers a Radio button right-click menu, and provides `Go to album`, `Go to artist`, and `Open containing directory` in its context menu; the NavigationBar surfaces an extension attention badge whenever an extension requires sign-in or user action; tables support dynamic multi-select (`Ctrl`-click, `Shift`-click, `Ctrl+A`) and keyboard row navigation with auto-scroll; base-layer hover highlights are suppressed whenever any menu, popover, or modal overlay is open.
+- **Selection, scrubbing, and overlay hygiene:** the seek bar supports drag scrubbing and floating hover timestamp previews; the PlayerBar shows Heart, Dislike, and Details controls only when a personal extension provider is active, displays a clickable `Stop after` indicator when armed, offers a Radio button right-click menu, and provides `Go to album`, `Go to artist`, and `Browse in Muzaiten Files` in its context menu; the NavigationBar surfaces an extension attention badge whenever an extension requires sign-in or user action; tables support dynamic multi-select (`Ctrl`-click, `Shift`-click, `Ctrl+A`) and keyboard row navigation with auto-scroll; base-layer hover highlights are suppressed whenever any menu, popover, or modal overlay is open.
 - **Library, Queue, RightSidebar, Files, and History controls:** Library panes start cleanly at content with compact floating top-right icon buttons opening collision-aware popovers: Artists offers 8 grouping modes (`Album Artist`, `Artist`, `Genre`, `Label`, `Year`, `Directory`, `Rating`, `Unrated`) and `/` filtering; Albums offers 6 sort keys (`Artist`, `Year`, `Title`, `Added`, `Rating`, `Plays`), Ascending/Descending, `Reverse groups too`, `Left`/`Center` caption alignment, album multi-select/marking (`m`/`M`/`u`/`U`, `Shift`/`Ctrl`), and inline star ratings; Tracks offers clickable column-header sorting and a floating Columns/responsive-priority popover; Music Explorer renders the full viewport drawer grid with culling; pressing `/` or `Ctrl+S` opens a compact bottom `PanelSearchBar` with live filtering, match counts, and `Alt+N`/`Alt+P` (`Enter`/`Shift+Enter`) navigation across Library panes, Queue, Playlists, and Files. Full-screen Queue provides an Extension Radio Tuner bar, `"Get more tracks"` dynamic-feed controls, a bottom `Autoplay` toggle bar, and a track clipboard (`Cut`, `Copy`, `Paste`) alongside full context-menu actions (`Go to album`, `Go to artist`, `Start Extension Radio`, `Move to top`/`bottom`/`after playing`, `Remove duplicates`, `Clear play next priority`). Both Queue context menus offer artist and album navigation for local library tracks or authorized extension targets, and Extension Radio for tracks with an authorized radio session. Track Info in the Right Sidebar links local library artists and albums, local files, and extension artists or albums with an authorized catalogue detail target. Other values are plain text. Track Info also provides right-click `Copy` and `Configure track information...` plus a sidebar Queue `Load more` / `Get more` footer. Files uses a compact `[Mode title] [Up] [Path]` toolbar, a bottom keybind hint bar (`?` toggles), per-directory selection memory when stepping in and out of folders, and context-menu actions (`Sort by`, `Set as start directory`, `Import directory into library`). History supports unbounded pagination and live action controls.
 - **Two-column neighbor resizing:** dragging a table column divider (6 px grip; the rightmost visible edge stays locked) trades width strictly between the two adjacent columns (`NeighborColumnResizer` behavior) so resizing one column never squishes unrelated columns across the table.
 - **Responsive column hiding:** columns carry priority tiers (`Keep`, `Normal`, `HideEarly`) and drop gracefully in drop order when a viewport narrows, allocating surplus to the absorber column and restoring hidden columns automatically as space returns.
@@ -437,6 +437,35 @@ credentials between storage backends.
 - **Track Info** can show the sample rate, bit depth, channel count, and codec
   as individual metadata items. The metadata list supports reordering, a custom
   separator, and fixed or justified vertical line spacing.
+
+### Files and library scans
+
+Files loads a directory one page at a time. Sorting, panel search and selection
+use the complete listing, including entries after the first 500. If a page
+fails, choose **Retry**. If the directory contents changed during loading,
+Retry starts the listing again.
+
+In **View > List unsupported files in explorer**, choose whether File System
+Explorer includes non-audio files such as cover images. The setting starts off
+and is saved with the session. These files have document icons. You can search
+for them and show them in your file manager. Playback and queue or playlist
+actions use only audio files.
+
+To locate a local track, right-click it in a track list, either Queue, or the
+player bar and choose **Browse in Muzaiten Files**. To select a local file on
+the desktop, right-click it in Files and choose **Show in File Manager**. This
+requires D-Bus support and a running file manager that accepts FileManager1
+requests. If the service is unavailable, the selection stays in Files.
+
+In **Settings > Keybindings...**, assign Browse under Queue or Library and
+Show under File explorer. Both actions start unbound. Plain `F` is free by
+default. Existing custom bindings keep their meaning, including Files search.
+The default panel search keys are `/`, `Ctrl+F` and `Ctrl+S`.
+
+**Library > Open library directory...** opens the system folder picker.
+Choose a folder to request a scan of that folder and stay in the current
+view. Cancel to leave the library untouched. In Files, **Import directory
+into library** uses the selected directory.
 
 ### Queue selection and playlist order
 

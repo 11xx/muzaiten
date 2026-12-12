@@ -2,6 +2,7 @@
 #include "ipc.h"
 #include "layout_config.h"
 #include "mzt_paths.h"
+#include "p6/p6_utf8.h"
 #include "renderer.h"
 #include "studio_bridge.h"
 #include "tray.h"
@@ -62,6 +63,8 @@ typedef struct mzt_picker_target {
     uint64_t epoch;
     mzt_dialog_id dialog;
     int field;
+    SDL_WindowID scan_window;
+    uint64_t connection_generation;
 } mzt_picker_target;
 
 static struct {
@@ -79,10 +82,14 @@ static void SDLCALL native_picker_callback(void *data, const char *const *files,
     (void)data;
     (void)filter;
     pthread_mutex_lock(&picker.lock);
+    if (!picker.in_flight) {
+        pthread_mutex_unlock(&picker.lock);
+        return;
+    }
     picker.in_flight = false;
     if (picker.event != 0U && picker.event != (Uint32)-1 &&
         (files == NULL || files[0] != NULL)) {
-        picker.failed = files == NULL || strlen(files[0]) >= sizeof(picker.path);
+        picker.failed = files == NULL || files[1] != NULL || strlen(files[0]) >= sizeof(picker.path);
         snprintf(picker.path, sizeof(picker.path), "%s", picker.failed ? "" : files[0]);
         atomic_store_explicit(&picker.ready, true, memory_order_release);
         SDL_Event wake = {.type = picker.event};
@@ -103,12 +110,7 @@ static p6_text_input *picker_input(mzt_ui *ui, const mzt_picker_target *target) 
     return &ui->dlg.inputs[target->field];
 }
 
-bool mzt_native_picker_open(mzt_ui *ui, SDL_Window *win, int field, mzt_picker_kind kind) {
-    if (ui == NULL || win == NULL) return false;
-    mzt_picker_target target = {.epoch = ui->picker_epoch, .dialog = ui->dlg.active, .field = field};
-    p6_text_input *input = picker_input(ui, &target);
-    if (input == NULL) return false;
-
+static bool picker_open(mzt_picker_target target, SDL_Window *win, mzt_picker_kind kind, const char *current) {
     pthread_mutex_lock(&picker.lock);
     if (picker.event == 0U || picker.event == (Uint32)-1 || picker.in_flight ||
         atomic_load_explicit(&picker.ready, memory_order_relaxed)) {
@@ -116,7 +118,6 @@ bool mzt_native_picker_open(mzt_ui *ui, SDL_Window *win, int field, mzt_picker_k
         return false;
     }
     picker.target = target;
-    const char *current = p6_text_input_text(input);
     snprintf(picker.initial, sizeof(picker.initial), "%s", current[0] == '/' ? current : "");
     const char *initial = picker.initial[0] != '\0' ? picker.initial : NULL;
     picker.in_flight = true;
@@ -138,9 +139,57 @@ bool mzt_native_picker_open(mzt_ui *ui, SDL_Window *win, int field, mzt_picker_k
     return true;
 }
 
-bool mzt_native_picker_apply(mzt_ui *ui) {
+bool mzt_native_picker_open(mzt_ui *ui, SDL_Window *win, int field, mzt_picker_kind kind) {
+    if (ui == NULL || win == NULL) return false;
+    mzt_picker_target target = {.epoch = ui->picker_epoch, .dialog = ui->dlg.active, .field = field};
+    p6_text_input *input = picker_input(ui, &target);
+    return input != NULL && picker_open(target, win, kind, p6_text_input_text(input));
+}
+
+static mzt_picker_target scan_target(mzt_ui *ui, SDL_Window *win, const mzt_ipc_state *st) {
+    return (mzt_picker_target){.epoch = ui->picker_epoch, .scan_window = SDL_GetWindowID(win),
+                              .connection_generation = st->connection_generation};
+}
+
+bool mzt_native_scan_picker_open(mzt_ui *ui, SDL_Window *win, const mzt_ipc_state *st) {
+    if (ui == NULL || win == NULL || st == NULL || st->conn != MZT_CONN_CONNECTED) return false;
+    mzt_picker_target target = scan_target(ui, win, st);
+    return target.scan_window != 0 && picker_open(target, win, MZT_PICKER_FOLDER, "");
+}
+
+static bool scan_root_valid(const char *path) {
+    const size_t len = strlen(path);
+    if (path[0] != '/' || p6_utf8_validate_single_line(path, len) != P6_OK) return false;
+    /* The runtime trims Unicode whitespace from scan roots. Never scan a different path. */
+    const char *end = path + len;
+    const Uint32 last = SDL_StepBackUTF8(path, &end);
+    return last != ' ' && last != 0x85 && last != 0xA0 && last != 0x1680 &&
+           !(last >= 0x2000 && last <= 0x200A) && last != 0x2028 && last != 0x2029 &&
+           last != 0x202F && last != 0x205F && last != 0x3000;
+}
+
+bool mzt_native_picker_apply(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
     if (!atomic_load_explicit(&picker.ready, memory_order_acquire)) return false;
     pthread_mutex_lock(&picker.lock);
+    if (picker.target.scan_window != 0) {
+        const mzt_picker_target target = picker.target;
+        char path[PATH_MAX];
+        snprintf(path, sizeof(path), "%s", picker.path);
+        const bool failed = picker.failed;
+        atomic_store_explicit(&picker.ready, false, memory_order_release);
+        pthread_mutex_unlock(&picker.lock);
+
+        const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+        if (win == NULL || SDL_GetWindowID(win) != target.scan_window || ui->picker_epoch != target.epoch)
+            return false;
+        if (st == NULL || st->conn != MZT_CONN_CONNECTED || st->connection_generation != target.connection_generation)
+            mzt_ui_set_notice(ui, "Runtime connection changed. Choose a directory again.");
+        else if (failed || !scan_root_valid(path))
+            mzt_ui_set_notice(ui, "Could not select a library directory.");
+        else if (!mzt_ipc_library_scan_start_root(ipc, path, 0, false))
+            mzt_ui_set_notice(ui, "Could not request the library scan.");
+        return true;
+    }
     p6_text_input *input = picker_input(ui, &picker.target);
     bool handled = input != NULL;
     if (handled && (picker.failed || !p6_text_input_set_text(input, picker.path))) {
@@ -156,15 +205,15 @@ bool mzt_native_picker_apply(mzt_ui *ui) {
     return handled;
 }
 
-bool mzt_native_picker_inject(mzt_ui *ui, int field, const char *path) {
+static bool picker_inject(mzt_picker_target target, const char *path) {
     /* Exercise the callback and main-thread handoff without opening a portal. */
-    if (ui == NULL || path == NULL) return false;
     pthread_mutex_lock(&picker.lock);
     if (picker.event != 0U || picker.in_flight) {
         pthread_mutex_unlock(&picker.lock);
         return false;
     }
-    picker.target = (mzt_picker_target){.epoch = ui->picker_epoch, .dialog = ui->dlg.active, .field = field};
+    picker.target = target;
+    picker.in_flight = true;
     picker.event = SDL_EVENT_USER;
     pthread_mutex_unlock(&picker.lock);
 
@@ -174,6 +223,15 @@ bool mzt_native_picker_inject(mzt_ui *ui, int field, const char *path) {
     picker.event = 0U;
     pthread_mutex_unlock(&picker.lock);
     return true;
+}
+
+bool mzt_native_picker_inject(mzt_ui *ui, int field, const char *path) {
+    if (ui == NULL || path == NULL) return false;
+    return picker_inject((mzt_picker_target){.epoch = ui->picker_epoch, .dialog = ui->dlg.active, .field = field}, path);
+}
+
+bool mzt_native_scan_picker_inject(mzt_ui *ui, SDL_Window *win, const mzt_ipc_state *st, const char *path) {
+    return picker_inject(scan_target(ui, win, st), path);
 }
 
 static void map_main_window_pointer_event(SDL_Event *ev, SDL_WindowID main_win_id,
@@ -1140,6 +1198,7 @@ static bool hide_to_tray(mzt_renderer *rnd, SDL_Window *win, mzt_ui *ui,
         mzt_ui_update_session(ui, state, mzt_now_ms(), true);
     }
     if (!SDL_HideWindow(win)) return false;
+    ui->picker_epoch++;
     ush_drop_batch_cancel(&ui->drop);
     mzt_renderer_set_hidden(rnd, true);
     return true;
@@ -1869,7 +1928,7 @@ int main(int argc, char **argv) {
         }
         if (!running) break;
 
-        if (mzt_native_picker_apply(ui)) dirty = true;
+        if (mzt_native_picker_apply(ui, ipc, win)) dirty = true;
         if (persist_session) mzt_ui_update_session(ui, &window_state, mzt_now_ms(), false);
 
         ush_geometry_snapshot snap;

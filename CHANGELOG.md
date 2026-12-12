@@ -4,6 +4,12 @@
 
 ### Added
 
+- Browse a track in Muzaiten Files and select it in the system file manager
+  from its context menu. Both shortcuts are optional. Plain F starts unassigned.
+- Files pages through directories beyond 500 entries. Retry interrupted reads
+  and choose whether to list non-audio files in File System Explorer.
+- Open library directory opens a folder picker and requests a scan of the
+  chosen folder. Cancel leaves the library unchanged.
 - In Umber, move selected Queue or playlist tracks together with the keyboard
   or by dragging. Paste after the focused occurrence and undo each edit in one step.
 - Choose a playlist comment, timestamp or hidden second line in the View menu.

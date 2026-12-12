@@ -116,7 +116,7 @@ static const mzt_kb_action_def QUEUE_ACTIONS[] = {
     {"search_previous",  "Previous match", "Search"},
     {"escape",           "Close search", "Search"},
     {"find_library",     "Find in library", "Find elsewhere"},
-    {"find_file",        "Show in file explorer", "Find elsewhere"},
+    {"find_file",        "Browse in Muzaiten Files", "Find elsewhere"},
 };
 
 static const mzt_kb_action_def LIBRARY_ACTIONS[] = {
@@ -143,6 +143,7 @@ static const mzt_kb_action_def LIBRARY_ACTIONS[] = {
     {"search_next",     "Next match", "Search"},
     {"search_previous", "Previous match", "Search"},
     {"escape",          "Close search or clear narrowing", "Search"},
+    {"find_file",       "Browse in Muzaiten Files", "Find elsewhere"},
 };
 
 static const mzt_kb_action_def EXPLORER_ACTIONS[] = {
@@ -162,7 +163,8 @@ static const mzt_kb_action_def EXPLORER_ACTIONS[] = {
     {"play_next",        "Play next", "Playback and queue"},
     {"add_to_playlist",  "Add to playlist", "Playback and queue"},
     {"import_directory", "Import directory", "Library"},
-    {"find_file",        "Find the file", "Library"},
+    {"find_file",        "Search this panel", "Search"},
+    {"show_in_file_manager", "Show in File Manager", "Files"},
 };
 
 static const mzt_kb_ref_row SEARCH_REF_ROWS[] = {
@@ -475,8 +477,6 @@ static int preset_keys_for_action(mzt_kb_scope scope, const char *profile,
             n = add_key(out, n, max_out, make_seq1(SDLK_C, SDL_KMOD_NONE));
         } else if (strcmp(action_id, "clear_play_next") == 0) {
             n = add_key(out, n, max_out, make_seq1(SDLK_X, SDL_KMOD_NONE));
-        } else if (strcmp(action_id, "find_file") == 0) {
-            n = add_key(out, n, max_out, make_seq1(SDLK_F, SDL_KMOD_NONE));
         } else if (strcmp(action_id, "find_library") == 0) {
             n = add_key(out, n, max_out, make_seq1(SDLK_L, SDL_KMOD_NONE));
         } else if (strcmp(action_id, "add_to_playlist") == 0) {
@@ -576,7 +576,6 @@ static int preset_keys_for_action(mzt_kb_scope scope, const char *profile,
             else if (strcmp(action_id, "add_to_queue") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_Q, SDL_KMOD_NONE));
             else if (strcmp(action_id, "play_next") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_P, SDL_KMOD_NONE));
             else if (strcmp(action_id, "import_directory") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_I, SDL_KMOD_NONE));
-            else if (strcmp(action_id, "find_file") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_F, SDL_KMOD_NONE));
             else if (strcmp(action_id, "go_to_start") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_B, SDL_KMOD_NONE));
             else if (strcmp(action_id, "go_home") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_TILDE, SDL_KMOD_NONE));
             else if (strcmp(action_id, "escape") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_ESCAPE, SDL_KMOD_NONE));
@@ -597,8 +596,6 @@ static int preset_keys_for_action(mzt_kb_scope scope, const char *profile,
                 n = add_key(out, n, max_out, make_seq1(SDLK_EXCLAIM, SDL_KMOD_NONE));
             } else if (strcmp(action_id, "import_directory") == 0) {
                 n = add_key(out, n, max_out, make_seq1(SDLK_I, SDL_KMOD_NONE));
-            } else if (strcmp(action_id, "find_file") == 0) {
-                n = add_key(out, n, max_out, make_seq1(SDLK_F, SDL_KMOD_NONE));
             } else if (strcmp(action_id, "go_to_start") == 0) {
                 n = add_key(out, n, max_out, make_seq1(SDLK_B, SDL_KMOD_NONE));
             } else if (strcmp(action_id, "go_home") == 0) {
@@ -637,8 +634,6 @@ static int preset_keys_for_action(mzt_kb_scope scope, const char *profile,
                 n = add_key(out, n, max_out, make_seq1(SDLK_EXCLAIM, SDL_KMOD_NONE));
             } else if (strcmp(action_id, "import_directory") == 0) {
                 n = add_key(out, n, max_out, make_seq1(SDLK_I, SDL_KMOD_NONE));
-            } else if (strcmp(action_id, "find_file") == 0) {
-                n = add_key(out, n, max_out, make_seq1(SDLK_F, SDL_KMOD_NONE));
             } else if (strcmp(action_id, "go_to_start") == 0) {
                 n = add_key(out, n, max_out, make_seq1(SDLK_B, SDL_KMOD_NONE));
             } else if (strcmp(action_id, "go_home") == 0) {
@@ -1264,11 +1259,11 @@ void mzt_kb_explorer_hint_text(const mzt_keybinds *kb, char *out, size_t cap) {
     }
     if (!has_custom) {
         if (strcmp(sc->profile, "dired") == 0) {
-            kb_copy(out, cap, "n/p move  Spc play  s queue  a playlist  ! next  i import  f find  b start  ~ home  q back");
+            kb_copy(out, cap, "n/p move  Spc play  s queue  a playlist  ! next  i import  / find  b start  ~ home  q back");
         } else if (strcmp(sc->profile, "dired_hjkl") == 0) {
-            kb_copy(out, cap, "j/k/h/l  n/p move  Spc play  s queue  a playlist  ! next  i import  f find  b start  ~ home  q back");
+            kb_copy(out, cap, "j/k/h/l  n/p move  Spc play  s queue  a playlist  ! next  i import  / find  b start  ~ home  q back");
         } else {
-            kb_copy(out, cap, "j/k/h/l  gg/G top/bottom  Spc play  a playlist  q queue  p next  i import  f find  b start  ~ home  Esc back");
+            kb_copy(out, cap, "j/k/h/l  gg/G top/bottom  Spc play  a playlist  q queue  p next  i import  / find  b start  ~ home  Esc back");
         }
         return;
     }
@@ -1284,6 +1279,7 @@ void mzt_kb_explorer_hint_text(const mzt_keybinds *kb, char *out, size_t cap) {
         {"play_next", " next"},
         {"import_directory", " import"},
         {"find_file", " find"},
+        {"show_in_file_manager", " show in file manager"},
         {"go_to_start", " start"},
         {"go_home", " home"},
         {"escape", " back"},

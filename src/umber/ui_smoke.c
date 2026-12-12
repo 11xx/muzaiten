@@ -2261,6 +2261,142 @@ done:
     return ok;
 }
 
+static bool smoke_files_pages(void) {
+    int pair[2] = {-1, -1};
+    mzt_ui *ui = mzt_ui_create(NULL);
+    mzt_ipc *ipc = mzt_ipc_create();
+    bool ok = false;
+    char wire[8192];
+    const char *step = "connection";
+    if (!ui || !ipc || socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) != 0 ||
+        !mzt_ipc_attach_smoke_socket(ipc, pair[0])) goto done;
+    pair[0] = -1;
+    int peer = pair[1];
+    (void)smoke_peer_drain(peer, ipc, NULL, 0);
+    if (!smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":true}")) goto done;
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    mzt_ui_set_view(ui, MZT_VIEW_FILES);
+    mzt_keybinds_init_defaults(&ui->kb);
+    mzt_kb_set_profile(&ui->kb, MZT_KB_SCOPE_EXPLORER, "vim");
+    ui->files_freeroam = true;
+    cat_copy(ui->files_current_path, sizeof(ui->files_current_path), "/test");
+    if (!mzt_ui_execute_menu_action(ui, MZT_ACT_VIEW_UNSUPPORTED_FILES, ipc, NULL)) goto done;
+    step = "short first page";
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"show_unsupported\":true") ||
+        !smoke_reply(peer, ipc, smoke_command_id(wire, "files-list"),
+            "\"ok\":true,\"mode\":\"system\",\"directory\":\"/test\",\"page_entries\":true,\"listing_key\":\"a\","
+            "\"offset\":0,\"total_count\":3,\"has_more\":true,\"directories\":[{\"path\":\"/test/folder\"}],"
+            "\"tracks\":[],\"unsupported_files\":[{\"path\":\"/test/b.txt\",\"size\":8}]") || st->files_loaded) goto done;
+    step = "failure and retry";
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"offset\":2") ||
+        !smoke_reply(peer, ipc, smoke_command_id(wire, "files-list"), "\"ok\":false,\"error\":\"try again\"") ||
+        !mzt_ipc_retry_read(ipc, MZT_READ_SCOPE_FILES) || mzt_ipc_retry_read(ipc, MZT_READ_SCOPE_FILES)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"offset\":2") ||
+        !smoke_reply(peer, ipc, smoke_command_id(wire, "files-list"),
+            "\"ok\":true,\"mode\":\"system\",\"directory\":\"/test\",\"page_entries\":true,\"listing_key\":\"a\","
+            "\"offset\":2,\"total_count\":3,\"has_more\":false,\"directories\":[],\"unsupported_files\":[],"
+            "\"tracks\":[{\"path\":\"/test/a.flac\"}]")) goto done;
+    step = "global sort and audio-only selection";
+    mzt_refresh_files_entries_live(ui, st);
+    if (!st->files_loaded || ui->files_entry_count != 3 || !ui->files_entries[0].is_dir ||
+        !ui->files_entries[1].is_audio || strcmp(ui->files_entries[2].name, "b.txt") ||
+        ui->files_entries[2].is_audio || ui->files_entries[2].size_bytes != 8) goto done;
+    mzt_sel_set_single(ui, 2);
+    send_key_ev(ui, ipc, SDLK_L, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_Q, SDL_KMOD_NONE);
+    if (smoke_peer_drain(peer, ipc, wire, sizeof(wire))) goto done;
+    mzt_sel_set_range(ui, 0, 2);
+    send_key_ev(ui, ipc, SDLK_Q, SDL_KMOD_NONE);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    ok = strstr(wire, "\"paths\":[\"/test/a.flac\"]") && !strstr(wire, "b.txt");
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: Files paging failed (%s)\n", step);
+    if (pair[0] >= 0) close(pair[0]);
+    if (pair[1] >= 0) close(pair[1]);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
+static bool smoke_file_commands(const mzt_paths *paths) {
+    char dir[384], file[512];
+    int n = snprintf(dir, sizeof(dir), "%s/umber/locate-XXXXXX", paths->cache_dir);
+    if (n < 0 || (size_t)n >= sizeof(dir) || !mkdtemp(dir)) return false;
+    snprintf(file, sizeof(file), "%s/local #1.flac", dir);
+    int fd = open(file, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    mzt_ui *ui = mzt_ui_create(NULL);
+    mzt_ipc *ipc = mzt_ipc_create();
+    bool ok = false;
+    const char *step = "fixture";
+    if (fd < 0 || !ui || !ipc) goto done;
+    mzt_ui_set_demo_mode(ui, true);
+    mzt_ipc_load_demo_fixture(ipc);
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    if (!st->queue_count) goto done;
+    mzt_track *tr = &st->queue_items[0];
+    *tr = (mzt_track){.index = 0, .occurrence_id = "local-test"};
+    cat_copy(tr->path, sizeof(tr->path), file);
+
+    step = "unbound file commands and panel search";
+    mzt_keybinds_init_defaults(&ui->kb);
+    mzt_ui_set_view(ui, MZT_VIEW_FILES);
+    const char *profiles[] = {"vim", "dired", "dired_hjkl"};
+    for (size_t i = 0; i < sizeof(profiles) / sizeof(profiles[0]); ++i) {
+        mzt_kb_set_profile(&ui->kb, MZT_KB_SCOPE_EXPLORER, profiles[i]);
+        send_key_ev(ui, ipc, SDLK_F, SDL_KMOD_NONE);
+        if (ui->psb_open) goto done;
+        const SDL_Keycode search[] = {SDLK_SLASH, SDLK_F, SDLK_S};
+        for (size_t k = 0; k < sizeof(search) / sizeof(search[0]); ++k) {
+            send_key_ev(ui, ipc, search[k], k ? SDL_KMOD_CTRL : SDL_KMOD_NONE);
+            if (!ui->psb_open || ui->psb_target != MZT_PSB_FILES) goto done;
+            mzt_psb_close(ui, NULL);
+        }
+    }
+    mzt_key_seq seq;
+    if (!mzt_kb_parse_seq("F", &seq)) goto done;
+    mzt_kb_set_action_override(&ui->kb, MZT_KB_SCOPE_EXPLORER, "find_file", &seq, 1);
+    send_key_ev(ui, ipc, SDLK_F, SDL_KMOD_NONE);
+    if (!ui->psb_open) goto done;
+    mzt_psb_close(ui, NULL);
+    mzt_kb_set_action_override(&ui->kb, MZT_KB_SCOPE_EXPLORER, "show_in_file_manager", &seq, 1);
+    mzt_kb_unbind_action(&ui->kb, MZT_KB_SCOPE_EXPLORER, "find_file");
+    mzt_kb_match_result match = mzt_kb_match(&ui->kb, MZT_KB_SCOPE_EXPLORER, SDLK_F, SDL_KMOD_NONE, 1.0);
+    if (!match.action_id || strcmp(match.action_id, "show_in_file_manager")) goto done;
+
+    step = "explicit Queue binding selects only an available local file";
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    mzt_sel_set_single(ui, 0);
+    if (mzt_kb_match(&ui->kb, MZT_KB_SCOPE_QUEUE, SDLK_F, SDL_KMOD_NONE, 1.0).consumed) goto done;
+    mzt_kb_set_action_override(&ui->kb, MZT_KB_SCOPE_QUEUE, "find_file", &seq, 1);
+    cat_copy(tr->ext_id, sizeof(tr->ext_id), "service");
+    send_key_ev(ui, ipc, SDLK_F, SDL_KMOD_NONE);
+    if (ui->view != MZT_VIEW_QUEUE) goto done;
+    tr->ext_id[0] = '\0';
+    send_key_ev(ui, ipc, SDLK_F, SDL_KMOD_NONE);
+    if (ui->view != MZT_VIEW_FILES || ui->selected_row != 0 || ui->files_entry_count != 1 ||
+        strcmp(ui->files_entries[0].full_path, file)) goto done;
+    if (unlink(file) != 0) goto done;
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    mzt_sel_set_single(ui, 0);
+    send_key_ev(ui, ipc, SDLK_F, SDL_KMOD_NONE);
+    ok = ui->view == MZT_VIEW_QUEUE;
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: file commands failed (%s)\n", step);
+    if (fd >= 0) {
+        close(fd);
+        (void)unlink(file);
+    }
+    (void)rmdir(dir);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
 static bool smoke_browse_history(mzt_renderer *rnd, int width, int height) {
     mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
     mzt_ipc *ipc = mzt_ipc_create();
@@ -2423,8 +2559,8 @@ static bool smoke_live_browse_history(mzt_renderer *rnd) {
     if (!mzt_ipc_fetch_files_list(ipc, "library", "/current", 0, 500)) goto done;
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     uint64_t current = smoke_command_id(wire, "files-list");
-    ok = smoke_reply(peer, ipc, current, "\"ok\":true,\"directory\":\"/current\",\"directories\":[],\"tracks\":[]") &&
-         smoke_reply(peer, ipc, older, "\"ok\":true,\"directory\":\"/older\",\"directories\":[],\"tracks\":[]") &&
+    ok = smoke_reply(peer, ipc, current, "\"ok\":true,\"directory\":\"/current\",\"mode\":\"library\",\"offset\":0,\"total_count\":0,\"has_more\":false,\"directories\":[],\"tracks\":[]") &&
+         smoke_reply(peer, ipc, older, "\"ok\":true,\"directory\":\"/older\",\"mode\":\"library\",\"offset\":0,\"total_count\":0,\"has_more\":false,\"directories\":[],\"tracks\":[]") &&
          st->files_loaded && strcmp(st->files_directory, "/current") == 0;
 done:
     if (!ok) fprintf(stderr, "smoke-layout: live browse replay failed (%s)\n", step);
@@ -2667,6 +2803,8 @@ static bool smoke_s3a_persistence(const mzt_paths *paths, mzt_ipc *ipc, mzt_rend
     if (!ui->library_music_explorer || !ui->files_freeroam ||
         strcmp(ui->files_current_path, "/music/legacy") != 0 || ss.window.w != 810 || ss.window.h != 610) goto done;
 
+    if (ui->files_show_unsupported ||
+        !mzt_ui_execute_menu_action(ui, MZT_ACT_VIEW_UNSUPPORTED_FILES, ipc, NULL)) goto done;
     step = "debounced session writes the latest changes";
     const mzt_window_state window = {.w = 1137, .h = 827, .has_pos = true, .x = -340, .y = 70,
                                      .maximized = true, .fullscreen = true};
@@ -2713,7 +2851,7 @@ static bool smoke_s3a_persistence(const mzt_paths *paths, mzt_ipc *ipc, mzt_rend
     mzt_ui_set_demo_mode(ui, true);
     mzt_ui_set_paths(ui, &private_paths);
     mzt_ui_load_workspace_and_skin(ui, layout_path, false, MZT_PRESET_CLASSIC, true, &ss);
-    if (!ui->library_music_explorer || !ui->files_freeroam || ui->view != MZT_VIEW_PLAYLISTS ||
+    if (!ui->library_music_explorer || !ui->files_freeroam || !ui->files_show_unsupported || ui->view != MZT_VIEW_PLAYLISTS ||
         strcmp(ui->layout.files_start_dir, "/music/Jazz #1 (Live) 50%") != 0 ||
         strcmp(ui->files_lib_path, "Library/Été") != 0 ||
         strcmp(ui->files_freeroam_path, "/music/R&B\nLive\\Recorded") != 0 ||
@@ -3144,7 +3282,7 @@ static bool smoke_s3b_fixes_dialogs_ipc(mzt_renderer *rnd, int width, int height
     if (!mzt_ipc_fetch_files_list(ipc, "system", "/music/import", 0, 500)) goto done;
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     if (!smoke_reply(peer, ipc, smoke_command_id(wire, "files-list"),
-        "\"ok\":true,\"mode\":\"system\",\"directory\":\"/music/import\","
+        "\"ok\":true,\"mode\":\"system\",\"directory\":\"/music/import\",\"offset\":0,\"total_count\":1,\"has_more\":false,"
         "\"directories\":[{\"name\":\"child\",\"path\":\"/music/import/child\"}],"
         "\"tracks\":[{\"path\":\"/music/import/track.wav\"}]")) goto done;
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) || ui->files_entry_count != 2) goto done;
@@ -3311,7 +3449,7 @@ static bool smoke_s3d_indicators_pickers_tooltips(mzt_renderer *rnd) {
         "\"ok\":true,\"recovery_folder\":\"/tests/recovery\",\"recovery_status\":{\"newer\":true,\"cancelled\":true},"
         "\"checkpoints\":[{\"id\":\"test-checkpoint\",\"label\":\"Retained point\",\"path\":\"/tests/recovery\","
                             "\"kind\":\"retained\",\"lineage\":{\"installation\":\"fixture-lineage\"}}]") ||
-        !mzt_native_picker_inject(ui, 1, "/tests/restored") || !mzt_native_picker_apply(ui) ||
+        !mzt_native_picker_inject(ui, 1, "/tests/restored") || !mzt_native_picker_apply(ui, ipc, NULL) ||
         !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
         !smoke_frame_has_text(&frame, 0, "Newer work is unprotected") ||
         !smoke_frame_has_text(&frame, 0, "fixture-lineage") ||
@@ -3324,12 +3462,32 @@ static bool smoke_s3d_indicators_pickers_tooltips(mzt_renderer *rnd) {
     if (!mzt_native_picker_inject(ui, 1, "/tests/wrong")) goto done;
     mzt_dialogs_open(ui, MZT_DLG_SOURCE_DIRS, ipc, NULL);
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
-    if (mzt_native_picker_apply(ui) || !smoke_reply(peer, ipc, smoke_command_id(wire, "library-roots-list"),
+    if (mzt_native_picker_apply(ui, ipc, NULL) || !smoke_reply(peer, ipc, smoke_command_id(wire, "library-roots-list"),
         "\"ok\":true,\"roots\":[{\"id\":1,\"path\":\"/music\",\"scan_enabled\":true},"
         "{\"id\":2,\"path\":\"/music/live\",\"scan_enabled\":true}]") ||
         !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
         !smoke_frame_has_text(&frame, 0, "Covered on rescan")) goto done;
     mzt_dialogs_close(ui, NULL);
+
+    step = "scan folder callback, refusal and stale selection";
+    SDL_Window *scan_win = SDL_CreateWindow("Library scan", 16, 16, SDL_WINDOW_HIDDEN);
+    if (scan_win == NULL) goto done;
+    const mzt_view before = ui->view;
+    bool scan_ok = mzt_ui_execute_menu_action(ui, MZT_ACT_LIB_OPEN_DIR, ipc, NULL) && before == ui->view &&
+        mzt_native_scan_picker_inject(ui, scan_win, st, NULL) && !mzt_native_picker_apply(ui, ipc, scan_win) &&
+        mzt_native_scan_picker_inject(ui, scan_win, st, "/stale");
+    ui->picker_epoch++;
+    scan_ok = scan_ok && !mzt_native_picker_apply(ui, ipc, scan_win) &&
+        mzt_native_scan_picker_inject(ui, scan_win, st, "") && mzt_native_picker_apply(ui, ipc, scan_win) &&
+        smoke_peer_drain(peer, ipc, wire, sizeof(wire)) == 0U &&
+        mzt_native_scan_picker_inject(ui, scan_win, st, "/tests/music") &&
+        mzt_native_picker_apply(ui, ipc, scan_win) && !mzt_native_picker_apply(ui, ipc, scan_win);
+    SDL_DestroyWindow(scan_win);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!scan_ok || strstr(wire, "\"root\":\"/tests/music\"") == NULL ||
+        !smoke_reply(peer, ipc, smoke_command_id(wire, "library-scan-start"),
+                     "\"ok\":true,\"started\":false,\"message\":\"Scan unavailable\"") ||
+        !st->notice_is_error || strstr(st->notice_text, "Scan unavailable") == NULL) goto done;
 
     step = "extension activity and delivery backlog";
     if (!mzt_ipc_fetch_extensions_list(ipc)) goto done;
@@ -10600,6 +10758,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     if (!smoke_overlay_containment(rnd, width, height)) return false;
     if (!smoke_search_selection()) return false;
     if (!smoke_command_dispatch(rnd, width, height)) return false;
+    if (!smoke_file_commands(&ui->paths) || !smoke_files_pages()) return false;
     if (!smoke_browse_history(rnd, width, height) || !smoke_live_browse_history(rnd)) return false;
     if (!smoke_drawer_track_identity(rnd, width, height)) return false;
     if (!smoke_s3b_fixes_dialogs_ipc(rnd, width, height)) return false;

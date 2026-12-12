@@ -788,6 +788,7 @@ typedef enum mzt_menu_action {
     MZT_ACT_VIEW_RESET_PANEL_ORDER,
     MZT_ACT_VIEW_ART_SEPARATE,
     MZT_ACT_VIEW_ART_INLINE,
+    MZT_ACT_VIEW_UNSUPPORTED_FILES,
     MZT_ACT_VIEW_SAVE_LAYOUT,
     MZT_ACT_VIEW_SAVE_SKIN,
     MZT_ACT_VIEW_RESET_LAYOUT,
@@ -943,18 +944,6 @@ typedef struct mzt_shell_metrics {
     float table_h;
     float rs_queue_h;
 } mzt_shell_metrics;
-
-typedef struct mzt_file_entry {
-    char name[192];
-    char full_path[PATH_MAX];
-    char artist[96];
-    char album[96];
-    double duration_sec;
-    int rating;
-    uint64_t size_bytes;
-    bool is_dir;
-    bool is_audio;
-} mzt_file_entry;
 
 enum {
     MZT_TEXT_CACHE_WAYS = 4,
@@ -1367,6 +1356,8 @@ struct mzt_ui {
     bool files_restore_pending;
     bool files_restore_from_history;
     char files_restore_selection[PATH_MAX];
+    bool files_browse_pending;
+    bool files_show_unsupported;
     double files_scroll_y;
     gishur_box last_files_hint_close_box;
 
@@ -1898,6 +1889,12 @@ struct mzt_ui {
     bool queue_frame_valid, queue_focus_lost;
     uint64_t queue_frame_revision, queue_frame_connection, queue_frame_incarnation;
     struct mzt_queue_move *queue_drag, *queue_moved;
+
+    uint64_t files_rendered_revision;
+    bool files_sort_desc;
+    bool files_reverse_groups;
+    char files_sort_field[24];
+    mzt_files_visit files_refresh;
 };
 
 /* Core helpers (ui_core.c) */
@@ -2003,6 +2000,7 @@ void mzt_ui_select_playlist(mzt_ui *ui, const mzt_ipc_state *st, int index,
 void mzt_ui_resolve_playlist_selection(mzt_ui *ui, const mzt_ipc_state *st);
 void mzt_ui_sync_cursor(mzt_ui *ui, int cursor_kind);
 void mzt_refresh_files_entries(mzt_ui *ui);
+void mzt_files_preserve_selection(mzt_ui *ui);
 void mzt_files_restore_selection(mzt_ui *ui);
 void mzt_refresh_files_entries_live(mzt_ui *ui, const mzt_ipc_state *ipc);
 const char *mzt_demo_playlist_name(int index);
@@ -2297,7 +2295,9 @@ typedef enum mzt_picker_kind {
 } mzt_picker_kind;
 
 bool mzt_native_picker_open(mzt_ui *ui, SDL_Window *win, int field, mzt_picker_kind kind);
-bool mzt_native_picker_apply(mzt_ui *ui);
+bool mzt_native_scan_picker_open(mzt_ui *ui, SDL_Window *win, const mzt_ipc_state *st);
+bool mzt_native_picker_apply(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win);
+bool mzt_native_scan_picker_inject(mzt_ui *ui, SDL_Window *win, const mzt_ipc_state *st, const char *path);
 bool mzt_native_picker_inject(mzt_ui *ui, int field, const char *path);
 
 bool mzt_hover_hit(mzt_ui *ui, const gishur_box *box, bool enabled);

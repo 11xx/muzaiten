@@ -1700,6 +1700,39 @@ void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
     QCOMPARE(filesSys.value(QStringLiteral("tracks")).toArray().size(), 2);
     QVERIFY(filesSys.value(QStringLiteral("unsupported_files")).toArray().size() >= 1);
 
+    for (const auto &listing : {filesLib, filesSys}) {
+        const auto directories = listing.value(QStringLiteral("directories")).toArray();
+        const auto sidecars = listing.value(QStringLiteral("unsupported_files")).toArray();
+        const auto total = directories.size() + sidecars.size() + 2;
+        QString key;
+        QJsonArray receivedDirs, receivedOther, receivedTracks;
+        for (int offset = 0; offset < total; ++offset) {
+            const auto page = client.request(QStringLiteral("files-list"), {
+                {QStringLiteral("mode"), listing.value(QStringLiteral("mode"))},
+                {QStringLiteral("directory"), fx.album1Dir},
+                {QStringLiteral("show_unsupported"), true},
+                {QStringLiteral("page_entries"), true},
+                {QStringLiteral("offset"), offset},
+                {QStringLiteral("limit"), 1},
+            });
+            QVERIFY(page.value(QStringLiteral("ok")).toBool());
+            QVERIFY(page.value(QStringLiteral("page_entries")).toBool());
+            QCOMPARE(page.value(QStringLiteral("offset")).toInt(), offset);
+            QCOMPARE(page.value(QStringLiteral("total_count")).toInt(), total);
+            QCOMPARE(page.value(QStringLiteral("has_more")).toBool(), offset + 1 < total);
+            if (!offset) key = page.value(QStringLiteral("listing_key")).toString();
+            QVERIFY(!key.isEmpty());
+            QCOMPARE(page.value(QStringLiteral("listing_key")).toString(), key);
+            for (auto row : page.value(QStringLiteral("directories")).toArray()) receivedDirs.append(row);
+            for (auto row : page.value(QStringLiteral("unsupported_files")).toArray()) receivedOther.append(row);
+            for (auto row : page.value(QStringLiteral("tracks")).toArray()) receivedTracks.append(row);
+            QCOMPARE(receivedDirs.size() + receivedOther.size() + receivedTracks.size(), offset + 1);
+        }
+        QCOMPARE(receivedDirs, directories);
+        QCOMPARE(receivedOther, sidecars);
+        QCOMPARE(receivedTracks, listing.value(QStringLiteral("tracks")).toArray());
+    }
+
     // 9. History & Scrobblers
     const QJsonObject histList = client.request(QStringLiteral("history-list"), {
         {QStringLiteral("offset"), 0},

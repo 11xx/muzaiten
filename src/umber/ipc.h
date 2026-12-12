@@ -235,10 +235,18 @@ typedef struct mzt_playlist_track {
     mzt_track track;
 } mzt_playlist_track;
 
-typedef struct mzt_ipc_file_dir {
-    char name[192];
-    char path[PATH_MAX];
-} mzt_ipc_file_dir;
+typedef struct mzt_file_entry {
+    char name[256];
+    char full_path[PATH_MAX];
+    char artist[96];
+    char album[96];
+    double duration_sec;
+    int rating;
+    uint64_t size_bytes;
+    bool is_dir;
+    bool is_audio;
+    bool unavailable;
+} mzt_file_entry;
 
 typedef struct mzt_history_row {
     int64_t id;
@@ -1122,13 +1130,17 @@ typedef struct mzt_ipc_state {
     char files_mode[16];
     char files_directory[PATH_MAX];
     char files_parent_directory[PATH_MAX];
-    mzt_ipc_file_dir *files_dirs;
-    size_t files_dir_count;
-    size_t files_dir_cap;
-    mzt_track *files_tracks;
-    size_t files_track_count;
-    size_t files_track_cap;
+    mzt_file_entry *files_entries;
+    size_t files_entry_count;
+    size_t files_entry_cap;
+    uint64_t files_revision;
+    int files_offset;
+    int files_total;
+    mzt_read_state files_read;
     bool files_loaded;
+    bool files_show_unsupported;
+    bool files_page_entries;
+    uint64_t files_request_generation;
 
     /* Live History & Scrobblers */
     mzt_history_row *history_rows;
@@ -1521,6 +1533,8 @@ bool mzt_ipc_snapshot_remove(mzt_ipc *c, const char *key);
 
 /* Files v2 */
 bool mzt_ipc_fetch_files_roots(mzt_ipc *c);
+bool mzt_ipc_fetch_files_page(mzt_ipc *c, const char *mode, const char *directory,
+                              int offset, int limit, bool show_unsupported);
 bool mzt_ipc_fetch_files_list(mzt_ipc *c, const char *mode, const char *directory,
                               int offset, int limit);
 
