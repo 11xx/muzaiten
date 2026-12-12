@@ -203,7 +203,6 @@ static const mzt_kb_ref_row PLAYLISTS_REF_ROWS[] = {
     {"Ctrl+D / Delete", "Delete selection (playlists / saved queues)"},
     {"Ctrl+Z",        "Undo last item change"},
     {"Ctrl+Shift+Z",  "Redo last item change"},
-    {"T",             "Toggle created-date display"},
     {NULL,            "Items pane"},
     {"j / n",         "Move down"},
     {"k / p",         "Move up"},
@@ -220,21 +219,18 @@ static const mzt_kb_ref_row PLAYLISTS_REF_ROWS[] = {
     {"Ctrl+D / Delete", "Remove selected items"},
     {"Ctrl+Z",        "Undo last edit"},
     {"Ctrl+Shift+Z",  "Redo last edit"},
-    {"s",             "Cycle sort (display-only)"},
+    {"s",             "Playlist items: newest, oldest, saved order"},
     {"i",             "Track properties"},
     {"/",             "Search panel"},
     {"Ctrl+Wheel",    "Adjust row height"},
 };
 
 static const mzt_kb_ref_row GLOBAL_REF_ROWS[] = {
-    {"1", "Queue; again reveals the playing track"},
-    {"2", "Library panels; again switches to the music explorer"},
-    {"3", "Playlists"},
-    {"4", "Search; again refreshes the index"},
-    {"5", "Library or free-roam file explorer"},
+    {NULL, "Current view outside text editors"},
     {"R", "Cycle repeat"},
     {"S", "Cycle shuffle"},
-    {"[ / ]", "Previous / next track"},
+    {"[", "Previous track"},
+    {"]", "Next track"},
     {"F5", "Scan library sources"},
     {"Ctrl+,", "Open preferences"},
     {"Ctrl+Shift+A", "Manage extensions"},
@@ -1122,7 +1118,7 @@ void mzt_kb_format_action_keys(const mzt_keybinds *kb, mzt_kb_scope scope,
     }
     size_t pos = 0U;
     for (int i = 0; i < n && pos + 2U < cap; ++i) {
-        char ks[64];
+        char ks[128];
         mzt_kb_format_seq(&keys[i], ks, sizeof(ks));
         int w = snprintf(out + pos, cap - pos, "%s%s", i > 0 ? ", " : "", ks);
         if (w > 0) pos += (size_t)w;
@@ -1147,17 +1143,8 @@ static bool is_modifier_only_key(SDL_Keycode key) {
            key == SDLK_CAPSLOCK || key == SDLK_MODE;
 }
 
-static mzt_kb_match_result match_actions(mzt_keybinds *kb, mzt_kb_scope scope,
-                                        SDL_Keycode key, SDL_Keymod mod, double now_ms,
-                                        const mzt_kb_action_def *defs, int an) {
-    mzt_kb_match_result res = {NULL, false, false};
-    if (kb == NULL || (int)scope < 0 || scope >= MZT_KB_SCOPE_COUNT ||
-        key == SDLK_UNKNOWN || is_modifier_only_key(key)) {
-        return res;
-    }
-
-    SDL_Keymod nm = mzt_kb_norm_mod(key, mod);
-
+static const char *finish_chord(mzt_keybinds *kb, mzt_kb_scope scope, SDL_Keycode key,
+                                SDL_Keymod nm, double now_ms, const mzt_kb_action_def *defs, int an) {
     /* Expire stale chord after 1200 ms or scope switch. */
     if (kb->chord_pending &&
         (kb->chord_scope != scope || (now_ms > 0.0 && kb->chord_started_ms > 0.0 &&
@@ -1174,13 +1161,38 @@ static mzt_kb_match_result match_actions(mzt_keybinds *kb, mzt_kb_scope scope,
             int kn = mzt_kb_effective_keys(kb, scope, defs[i].id, keys, MZT_KB_MAX_KEYS_PER_ACTION);
             for (int k = 0; k < kn; ++k) {
                 if (keys[k].count == 2U && mzt_kb_seq_equals(&keys[k], &want2)) {
-                    res.action_id = defs[i].id;
-                    res.consumed = true;
-                    return res;
+                    return defs[i].id;
                 }
             }
         }
-        /* Chord did not complete; fall through to test current key as fresh single stroke. */
+    }
+
+    return NULL;
+}
+
+const char *mzt_kb_finish_navigation_chord(mzt_keybinds *kb, SDL_Keycode key, SDL_Keymod mod, double now_ms) {
+    if (!kb || !kb->chord_pending || kb->chord_scope != MZT_KB_SCOPE_NAVIGATION ||
+        key == SDLK_UNKNOWN || is_modifier_only_key(key)) return NULL;
+    int n = 0;
+    const mzt_kb_action_def *defs = mzt_kb_scope_actions(MZT_KB_SCOPE_NAVIGATION, &n);
+    return finish_chord(kb, MZT_KB_SCOPE_NAVIGATION, key, mzt_kb_norm_mod(key, mod), now_ms, defs, n);
+}
+
+static mzt_kb_match_result match_actions(mzt_keybinds *kb, mzt_kb_scope scope,
+                                        SDL_Keycode key, SDL_Keymod mod, double now_ms,
+                                        const mzt_kb_action_def *defs, int an) {
+    mzt_kb_match_result res = {NULL, false, false};
+    if (kb == NULL || (int)scope < 0 || scope >= MZT_KB_SCOPE_COUNT ||
+        key == SDLK_UNKNOWN || is_modifier_only_key(key)) {
+        return res;
+    }
+
+    SDL_Keymod nm = mzt_kb_norm_mod(key, mod);
+
+    res.action_id = finish_chord(kb, scope, key, nm, now_ms, defs, an);
+    if (res.action_id != NULL) {
+        res.consumed = true;
+        return res;
     }
 
     /* 2. Check if key is the prefix of any 2-stroke chord in this scope. */
@@ -1389,7 +1401,7 @@ bool mzt_keybinds_format_dsl(const mzt_keybinds *kb, char **out_utf8, size_t *ou
             } else {
                 sb_printf(&raw, "bind %s", ov->action_id);
                 for (int ki = 0; ki < ov->key_count; ++ki) {
-                    char kbuf[64];
+                    char kbuf[128];
                     mzt_kb_format_seq(&ov->keys[ki], kbuf, sizeof(kbuf));
                     sb_append(&raw, " ", 1U);
                     sb_append_dsl_quoted(&raw, kbuf);

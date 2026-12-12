@@ -609,7 +609,88 @@ to config...** to write the settings to the layout file.
 Open sheets, dialogs, and popovers capture pointer and keyboard input. Escape
 closes the frontmost overlay and returns focus to the control that opened it.
 
+### Menus and playback controls
+
+Press **F10** to open the menu bar. **Left** and **Right** switch menus. With a
+compact or hidden menu bar, F10 opens the menu list instead. Select a menu and
+press **Right** or **Enter** to open it. The saved layout stays unchanged.
+
+Press **Shift+F10** or the **Menu** key for the focused item’s context menu.
+**Alt+Down** opens the root selector in Files or the destinations menu on the
+Extensions tab. You can also click the path in the Files toolbar. With the heart
+button focused, Shift+F10 opens its preference menu.
+
+Use **Up** and **Down** to move between enabled items, **Home** and **End** to
+jump to the first and last items, and **Enter** or **Space** to select.
+**Right** opens a submenu. **Left** returns to its parent. **Escape** closes one
+level at a time and returns focus to the originating control. Workspace
+shortcuts stay inactive while a menu is open. Outside menus, explicit workspace
+bindings take precedence and active text composition keeps its keys.
+
+From a list, press `Tab` or `Shift+Tab` to move through the visible player
+controls in either direction. An accent outline shows which control has
+focus. Press `Enter` or `Space` to activate a button. On the seek bar, use
+`Left` or `Down` to go back five seconds and `Right` or `Up` to go forward
+five seconds. `Home` and `End` seek to the start and end. Seeking requires a
+playing or paused track with a known duration.
+
+Press `Escape` or continue past the last control in either direction to
+return to the same pane and selection. Editors, open menus and dialogs
+keep their own keys. Search keeps `Tab` for marking results, and assigned
+shortcuts take precedence when entering the player.
+
+**Stop After** is available from Playback and by right-clicking the player timeline.
+Both offer 15 or 30 minutes, 1 or 2 hours, the current song, or 3, 5, or 10 songs.
+Choose `Custom…` to type a whole number from 1 to 1440 minutes or 1 to 999 songs.
+The arrow keys and stepper change the value by one. Press `Tab` to choose a
+condition, including `Current album` and `End of queue`. Press `Enter` or
+click `OK` to apply it. An armed timer shows the remaining time or songs in
+the player bar. Click the indicator or choose `Cancel Stop after` to clear it.
+Song counts advance on natural finishes.
+
 ### Keyboard shortcuts
+
+In **Settings > Keybindings...**, select an action and choose **Add key** for
+one keystroke or **Add chord** for two. To use a chord, press its second key
+within 1.2 seconds of the first. Press Escape to stop recording. Click a
+shortcut’s **x** to remove just that shortcut. Each action accepts up to six
+shortcuts.
+
+If another action in the same scope owns a shortcut, **Keep** leaves it there.
+**Reassign** transfers only that shortcut. A single key cannot also start a
+chord in the same scope. A local shortcut cannot take a key used by Navigation.
+**Reset to preset** restores the selected action. **Restore Queue defaults**,
+for example, restores the whole Queue scope. **Save** applies the draft and
+writes `keybindings.dsl`. If saving fails, the dialog keeps the draft for retry.
+**Cancel** discards it. In the demo, Save applies changes in memory only.
+
+The regular and compact menus and row context menus show shortcuts for the
+focused pane. A hint describes the command after you dismiss the menu. For
+example, in Queue, `Ctrl+N` moves down and `Alt+Enter` opens Properties. In
+Search, `Alt+Enter` plays the selected results. Use the Navigation tab in
+**Settings > Keybindings...** to check your view shortcuts. The Global tab
+lists commands available outside text editors in the current view.
+
+With focus on playlist items, `S` cycles through newest additions first,
+oldest additions first, and saved playlist order. Equal dates use the saved
+position as the tie-breaker. The order affects the display only. Focus and
+marks stay with the same items, including repeated tracks. Return to saved
+order before moving items. In the playlist sidebar and saved queue previews,
+`S` keeps its shuffle fallback. An explicit Navigation binding for `S` takes
+priority over both fallback actions.
+
+Page Up and Page Down use the size of the focused pane and the current zoom.
+In Queue, the Library sidebar queue, Library tracks, Playlists and Files,
+a page keeps one row in common when possible. With 25 full rows visible,
+Page Down advances 24 rows. Hold Shift to extend a selection from its anchor.
+In the Library, paging the artist list or album grid leaves the track cursor
+alone. Search pages by whole result cards. Extension catalogues follow the
+displayed rows and account for cards, headings and the visible detail header.
+
+Escape goes back one visit in the catalogue. An open popup, active text
+composition or focused search field takes Escape first. Press Escape again
+after leaving the field to go back. At the start of the history, Escape
+keeps the catalogue open. Alt+Right still goes forward.
 
 Per-scope keybindings are stored in `keybindings.dsl` (`[navigation]`, `[queue]`, `[library]`, `[explorer]`) and dispatched according to the active view and focused pane so scope bindings (such as `Space`, `n`, `s`, `/`, `a`, `q`) never collide with global shortcuts. `Settings > Keybindings...` edits all four scopes, per-scope presets (`dired_hjkl`, `vim`, `dired`), and Library `focus-order`.
 

@@ -837,6 +837,10 @@ typedef enum mzt_menu_action {
     MZT_ACT_PB_STOP_AFTER_15M,
     MZT_ACT_PB_STOP_AFTER_30M,
     MZT_ACT_PB_STOP_AFTER_60M,
+    MZT_ACT_PB_STOP_AFTER_120M,
+    MZT_ACT_PB_STOP_AFTER_3,
+    MZT_ACT_PB_STOP_AFTER_5,
+    MZT_ACT_PB_STOP_AFTER_10,
     MZT_ACT_PB_STOP_AFTER_CANCEL,
     MZT_ACT_PB_AUTOPLAY,
 
@@ -907,6 +911,8 @@ typedef struct mzt_menu_def {
 void mzt_build_top_extension_items(mzt_ui *ui, const mzt_ipc_state *st);
 void mzt_ctx_sync_track_flags(mzt_ui *ui, const mzt_ipc_state *st);
 const mzt_menu_def *mzt_get_menu_def(int menu_idx);
+const mzt_menu_def *mzt_visible_menu_def(int menu_idx, const mzt_ipc_state *ipc);
+const mzt_menu_def *mzt_stop_after_menu(const mzt_ipc_state *ipc);
 
 typedef struct mzt_text_style {
     float size;
@@ -1236,6 +1242,10 @@ struct mzt_ui {
     int selection_anchor_row;
     int focused_row;
     int last_table_total_rows;
+
+    /* The workspace retains its pane and row while a player control owns the keyboard. */
+    uint64_t player_focus;
+    SDL_Keycode player_activation;
 
     /* Seek scrubbing & hover timestamp preview */
     bool seek_dragging;
@@ -1902,6 +1912,20 @@ struct mzt_ui {
     bool files_reverse_groups;
     char files_sort_field[24];
     mzt_files_visit files_refresh;
+
+    /* A submenu retains the parent cursor. Context rows own their own hover. */
+    struct {
+        uint64_t owner;
+        int row;
+        double top;
+        char source[128];
+        char target[PATH_MAX];
+        bool invoke;
+        bool needs_input;
+    } menu_cursor;
+    SDL_Keycode menu_release;
+    bool context_keyboard;
+    bool menu_opener_keyboard;
 };
 
 /* Core helpers (ui_core.c) */
@@ -1909,6 +1933,7 @@ mzt_text_style mzt_style_info(uint32_t style_id);
 mzt_text_style mzt_style_info_for(const mzt_ui *ui, uint32_t style_id);
 float mzt_ui_menu_height(const mzt_ui *ui);
 float mzt_ui_nav_height(const mzt_ui *ui);
+bool mzt_player_control_box(const mzt_ui *ui, const mzt_ipc_state *st, uint64_t id, gishur_box *box);
 float mzt_ui_player_height(const mzt_ui *ui);
 float mzt_ui_control_radius(const mzt_ui *ui);
 float mzt_ui_card_radius(const mzt_ui *ui);
@@ -2158,6 +2183,7 @@ static inline void mzt_format_track_art_key(const char *artwork_key, const char 
 
 /* Context menu helpers (ui_core.c / ui_input.c) */
 void mzt_ctx_menu_close(mzt_ui *ui);
+void mzt_ctx_submenu_begin(mzt_ui *ui);
 void mzt_ctx_menu_begin(mzt_ui *ui, float ax, float ay);
 void mzt_ctx_menu_add_item(mzt_ui *ui, const char *label, const char *shortcut,
                            int action_id, int arg_int, const char *arg_str);
@@ -2166,6 +2192,9 @@ void mzt_ctx_menu_add_check(mzt_ui *ui, const char *label, bool checked,
 void mzt_ctx_menu_add_header(mzt_ui *ui, const char *label);
 void mzt_ctx_menu_add_sep(mzt_ui *ui);
 void mzt_ctx_menu_update_hover(mzt_ui *ui, float mx, float my);
+const char *mzt_menu_key_hint(mzt_ui *ui, const mzt_ipc_state *st, const mzt_menu_entry *e);
+const char *mzt_context_key_hint(mzt_ui *ui, const mzt_ipc_state *st, const mzt_ctx_item *it);
+bool mzt_reference_key_visible(const mzt_ui *ui, int tab, const char *key);
 bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window *win);
 bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st);
 bool mzt_rs_queue_focused(const mzt_ui *ui);
@@ -2250,6 +2279,7 @@ void mzt_emit_overlay_scrollbar_h_ex(mzt_ui *ui, mzt_overlay_scrollbar *sb,
                                      const gishur_box *vp, double scroll_x,
                                      double max_scroll, double page_w,
                                      uint32_t elem_id, uint16_t clip_idx, bool allow_hover);
+double mzt_menu_reveal(double y, double top, double height, double viewport);
 void mzt_popup_scroll_reset(mzt_ui *ui, mzt_popup_scroll_id id);
 const mzt_popup_rect *mzt_popup_scroll_viewport(const mzt_ui *ui, mzt_popup_scroll_id id);
 void mzt_ext_carousel_scroll_by(mzt_ui *ui, int sec_idx, double delta_px, bool immediate, double now_ms);
@@ -2311,6 +2341,7 @@ bool mzt_native_picker_inject(mzt_ui *ui, int field, const char *path);
 
 bool mzt_hover_hit(mzt_ui *ui, const gishur_box *box, bool enabled);
 bool mzt_hover_clear(mzt_ui *ui);
+int mzt_stop_after_seconds(const mzt_ipc_state *ipc, double now_ms);
 int mzt_dsd_seconds(const mzt_ipc_state *ipc, double now_ms);
 
 void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh, umber_frame *out_frame);

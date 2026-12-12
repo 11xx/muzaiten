@@ -2123,6 +2123,39 @@ static bool smoke_wheel_surfaces(mzt_renderer *rnd, mzt_ipc *ipc) {
     return ok;
 }
 
+static bool smoke_player_keyboard(mzt_renderer *rnd) {
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    bool ok = false;
+    umber_frame frame;
+    if (!ui || !ipc) goto done;
+    mzt_ipc_load_demo_fixture(ipc);
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    mzt_ui_set_demo_mode(ui, true);
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    if (!mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame)) goto done;
+    mzt_sel_set_range(ui, 3, 5);
+    int row = ui->focused_row;
+    int current = st->current_index;
+    bool playing = st->is_playing;
+    double elapsed = st->elapsed_sec;
+    if (!smoke_rs_key(ui, ipc, SDLK_TAB, 0) || ui->player_focus != ID_BTN_PREV ||
+        !smoke_rs_key(ui, ipc, SDLK_TAB, 0) || ui->player_focus != ID_BTN_PLAY ||
+        !smoke_rs_key(ui, ipc, SDLK_SPACE, 0) || st->is_playing == playing ||
+        !smoke_rs_key(ui, ipc, SDLK_TAB, 0) || ui->player_focus != ID_BTN_NEXT ||
+        !smoke_rs_key(ui, ipc, SDLK_TAB, 0) || ui->player_focus != ID_SEEK_TRACK ||
+        !smoke_rs_key(ui, ipc, SDLK_RIGHT, 0) || fabs(st->elapsed_sec - elapsed - 5.0) > 0.001 ||
+        !smoke_rs_key(ui, ipc, SDLK_TAB, SDL_KMOD_SHIFT) || ui->player_focus != ID_BTN_NEXT ||
+        !smoke_rs_key(ui, ipc, SDLK_ESCAPE, 0) || ui->player_focus ||
+        st->current_index != current || ui->focused_row != row || ui->selected_row_count != 3) goto done;
+    ok = true;
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: player keyboard traversal failed\n");
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
 static bool smoke_overlay_containment(mzt_renderer *rnd, int width, int height) {
     mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
     mzt_ipc *ipc = mzt_ipc_create();
@@ -2308,6 +2341,90 @@ done:
     if (!ok) fprintf(stderr, "smoke-layout: Search selection failed (%s)\n", step);
     if (pair[0] >= 0) close(pair[0]);
     if (pair[1] >= 0) close(pair[1]);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
+static bool smoke_menu_bindings_and_playlist_sort(mzt_renderer *rnd) {
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    umber_frame frame;
+    bool ok = false;
+    if (!ui || !ipc) goto done;
+    mzt_ui_set_demo_mode(ui, true);
+    mzt_keybinds_init_defaults(&ui->kb);
+    mzt_ipc_load_demo_fixture(ipc);
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    mzt_key_seq key;
+    if (!mzt_kb_parse_seq("Ctrl+9", &key)) goto done;
+    mzt_kb_set_action_override(&ui->kb, MZT_KB_SCOPE_NAVIGATION, "open_playlists", &key, 1);
+    for (int compact = 0; compact < 2; ++compact) {
+        ui->menu_compact_menu = ui->compact_menu_open = compact != 0;
+        ui->open_menu_idx = 3;
+        if (!mzt_ui_build_frame(ui, 1440, 960, st, rnd, &frame) ||
+            !smoke_frame_has_text(&frame, ID_MENU_STRIP, "Ctrl+9") ||
+            smoke_frame_has_text(&frame, ID_MENU_STRIP, "Ctrl+N")) goto done;
+        mzt_close_all_popups(ui);
+    }
+    send_key_ev(ui, ipc, SDLK_9, SDL_KMOD_CTRL);
+    if (ui->view != MZT_VIEW_PLAYLISTS) goto done;
+    mzt_ui_select_playlist(ui, st, 0, NULL);
+    ui->playlist_items_focused = true;
+    if (!mzt_ui_build_frame(ui, 1440, 960, st, rnd, &frame) || ui->last_table_total_rows < 3) goto done;
+    mzt_sel_set_range(ui, 0, 1);
+    const uint32_t shuffle = ui->shuffle_select.selected_index;
+    send_key_ev(ui, ipc, SDLK_S, SDL_KMOD_NONE);
+    if (ui->playlist_sort != MZT_PL_NEWEST || ui->focused_row != ui->last_table_total_rows - 2 ||
+        !mzt_sel_contains(ui, ui->last_table_total_rows - 1) || ui->selected_row_count != 2) goto done;
+    send_key_ev(ui, ipc, SDLK_S, SDL_KMOD_NONE);
+    if (ui->playlist_sort != MZT_PL_OLDEST || ui->focused_row != 1) goto done;
+    send_key_ev(ui, ipc, SDLK_S, SDL_KMOD_NONE);
+    if (ui->playlist_sort != MZT_PL_SAVED || ui->shuffle_select.selected_index != shuffle) goto done;
+    send_key_ev(ui, ipc, SDLK_H, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_S, SDL_KMOD_NONE);
+    ok = ui->shuffle_select.selected_index != shuffle;
+
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: menu bindings or playlist sort ownership failed\n");
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
+static bool smoke_page_navigation(mzt_renderer *rnd) {
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    bool ok = false;
+    if (!ui || !ipc) goto done;
+    mzt_ui_set_demo_mode(ui, true);
+    mzt_keybinds_init_defaults(&ui->kb);
+    mzt_ipc_load_demo_fixture(ipc);
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    for (int pitch = 32; pitch <= 44; pitch += 12) {
+        ui->layout.queue_row_height = pitch;
+        umber_frame frame;
+        gishur_box vp;
+        if (!mzt_ui_build_frame(ui, 1280, 480, st, rnd, &frame) ||
+            !mzt_ui_find_node_box(ui, ID_LIST_VIEWPORT, &vp)) goto done;
+        int step = (int)vp.height / pitch - 1;
+        if (step < 1 || step >= ui->last_table_total_rows) goto done;
+        mzt_sel_set_single(ui, 0);
+        send_key_ev(ui, ipc, SDLK_PAGEDOWN, SDL_KMOD_NONE);
+        if (ui->focused_row != step || ui->selected_row_count != 1) goto done;
+        send_key_ev(ui, ipc, SDLK_PAGEUP, SDL_KMOD_LSHIFT);
+        if (ui->focused_row != 0 || ui->selection_anchor_row != step ||
+            ui->selected_row_count != step + 1) goto done;
+        send_key_ev(ui, ipc, SDLK_END, SDL_KMOD_NONE);
+        send_key_ev(ui, ipc, SDLK_PAGEDOWN, SDL_KMOD_NONE);
+        if (ui->focused_row != ui->last_table_total_rows - 1 ||
+            fabs(ui->queue_scroll_y - (ui->last_table_total_rows * pitch - (double)vp.height)) > 0.01) goto done;
+    }
+    ok = true;
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: measured queue paging failed\n");
     mzt_ui_destroy(ui);
     mzt_ipc_destroy(ipc);
     return ok;
@@ -2587,6 +2704,29 @@ static bool smoke_browse_history(mzt_renderer *rnd, int width, int height) {
     mzt_ext_item detail = {.key = "album-a", .service = "fixture", .item_type = "album", .kind = "release"};
     mzt_ext_visit_detail(ui, ipc, st, &detail);
     ui->ext_scroll_y = 123.0;
+
+    step = "Escape consumes one catalogue layer and preserves Forward";
+    ui->ext_acct_popover_open = true;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    if (ui->ext_acct_popover_open || ui->ext_nav_count != 1) goto done;
+    p6_text_input_set_focused(&ui->ext_search_input, true, 1U);
+    const SDL_Event edit = {.edit = {.type = SDL_EVENT_TEXT_EDITING, .text = "字", .length = 1}};
+    (void)mzt_ui_handle_event(ui, &edit, ipc, NULL);
+    if (!ui->ext_search_input.preedit_len) goto done;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    if (!ui->ext_search_input.focused || ui->ext_search_input.preedit_len || ui->ext_nav_count != 1) goto done;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    if (ui->ext_search_input.focused || ui->ext_nav_count != 1) goto done;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    const SDL_Event repeat = {.key = {.type = SDL_EVENT_KEY_DOWN, .key = SDLK_ESCAPE, .repeat = true}};
+    (void)mzt_ui_handle_event(ui, &repeat, ipc, NULL);
+    if (ui->ext_scroll_y != 95.0 || ui->ext_nav_count != 0) goto done;
+    send_key_ev(ui, ipc, SDLK_LEFT, SDL_KMOD_LALT);
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    if (ui->view != MZT_VIEW_EXTENSIONS || ui->ext_scroll_y != 48.0) goto done;
+    send_key_ev(ui, ipc, SDLK_RIGHT, SDL_KMOD_RALT);
+    send_key_ev(ui, ipc, SDLK_RIGHT, SDL_KMOD_LALT);
+    if (ui->ext_scroll_y != 123.0 || ui->ext_nav_count != 1) goto done;
 
     step = "return to each extension and navigate a single visit";
     mzt_ui_set_view(ui, MZT_VIEW_PLAYLISTS);
@@ -3701,6 +3841,45 @@ static bool smoke_click_dialog_text(mzt_ui *ui, mzt_ipc *ipc, const umber_frame 
         }
     }
     return false;
+}
+
+static bool smoke_kb_click(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd, const char *label) {
+    umber_frame frame;
+    return mzt_ui_build_frame(ui, 1080, 780, mzt_ipc_get_state(ipc), rnd, &frame) &&
+           smoke_click_dialog_text(ui, ipc, &frame, label);
+}
+
+static bool smoke_kb_edits(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd) {
+    mzt_keybinds before = ui->kb;
+    bool demo = ui->demo_mode;
+    mzt_ui_set_demo_mode(ui, true);
+    bool ok = false;
+    char text[128];
+    if (!smoke_kb_click(ui, ipc, rnd, "Queue") ||
+        !smoke_kb_click(ui, ipc, rnd, "J  x") ||
+        !smoke_kb_click(ui, ipc, rnd, "Add chord")) goto done;
+    send_key_ev(ui, ipc, SDLK_G, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_H, SDL_KMOD_LCTRL);
+    if (!smoke_kb_click(ui, ipc, rnd, "Add key")) goto done;
+    send_key_ev(ui, ipc, SDLK_K, SDL_KMOD_NONE);
+    if (!smoke_kb_click(ui, ipc, rnd, "Keep") ||
+        !smoke_kb_click(ui, ipc, rnd, "Add key")) goto done;
+    send_key_ev(ui, ipc, SDLK_K, SDL_KMOD_NONE);
+    if (!smoke_kb_click(ui, ipc, rnd, "Reassign") ||
+        mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_QUEUE, "move_up") ||
+        !smoke_kb_click(ui, ipc, rnd, "Save") || ui->dlg.active != MZT_DLG_NONE ||
+        !mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_NAVIGATION, "open_queue")) goto done;
+    mzt_kb_format_action_keys(&ui->kb, MZT_KB_SCOPE_NAVIGATION, "open_queue", text, sizeof(text));
+    if (strcmp(text, "1, Ctrl+P") != 0) goto done;
+    mzt_kb_format_action_keys(&ui->kb, MZT_KB_SCOPE_QUEUE, "move_down", text, sizeof(text));
+    if (strcmp(text, "N, Down, Ctrl+N, G, Ctrl+H, K") != 0) goto done;
+    mzt_kb_format_action_keys(&ui->kb, MZT_KB_SCOPE_QUEUE, "move_up", text, sizeof(text));
+    ok = strcmp(text, "P, Up, Ctrl+P") == 0;
+done:
+    ui->kb = before;
+    mzt_ui_set_demo_mode(ui, demo);
+    mzt_dialogs_open(ui, MZT_DLG_KEYBINDINGS, ipc, NULL);
+    return ok;
 }
 
 static bool smoke_scrobbler_peer(mzt_ipc *ipc, int *peer) {
@@ -5098,11 +5277,95 @@ done:
     return ok;
 }
 
+static bool smoke_stop_after(mzt_ui *ui, mzt_ipc *ipc) {
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    const mzt_menu_def *timeline = mzt_stop_after_menu(st);
+    const mzt_menu_def *playback = mzt_visible_menu_def(4, st);
+    if (!st->stop_after_active || timeline->entries[timeline->count - 1].action_id != MZT_ACT_PB_STOP_AFTER_CANCEL ||
+        playback->entries[playback->count - 1].action_id != MZT_ACT_PB_STOP_AFTER_CANCEL) return false;
+    if (!mzt_ui_execute_menu_action(ui, MZT_ACT_PB_STOP_AFTER_CANCEL, ipc, NULL) || st->stop_after_active ||
+        mzt_stop_after_menu(st)->count != timeline->count - 1 ||
+        mzt_visible_menu_def(4, st)->count != playback->count - 1) return false;
+    if (!mzt_ui_execute_menu_action(ui, MZT_ACT_PB_STOP_AFTER_10, ipc, NULL) ||
+        st->stop_after_remaining_tracks != 10 || st->stop_after_remaining_ms) return false;
+    if (!mzt_ui_execute_menu_action(ui, MZT_ACT_PB_STOP_AFTER_120M, ipc, NULL) ||
+        st->stop_after_remaining_ms != 7200000 || st->stop_after_remaining_tracks ||
+        mzt_stop_after_seconds(st, st->stop_after_deadline_ms - 61000.0) != 61) return false;
+
+    mzt_dialogs_open(ui, MZT_DLG_STOP_AFTER, ipc, NULL);
+    static const char *const invalid[] = {"", "0", "1441", "7x", "-3"};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
+        send_key_ev(ui, ipc, SDLK_BACKSPACE, SDL_KMOD_NONE);
+        if (*invalid[i]) send_text_ev(ui, ipc, invalid[i]);
+        send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+        if (ui->dlg.active != MZT_DLG_STOP_AFTER || st->stop_after_remaining_ms != 7200000) return false;
+    }
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
+    send_text_ev(ui, ipc, "1439");
+    send_key_ev(ui, ipc, SDLK_UP, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_UP, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    return ui->dlg.active == MZT_DLG_NONE && st->stop_after_remaining_ms == 86400000;
+}
+
+static bool smoke_keyboard_menus(mzt_renderer *rnd) {
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    bool ok = false;
+    if (!ui || !ipc) goto done;
+    mzt_ipc_load_demo_fixture(ipc);
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    umber_frame frame;
+    if (!mzt_ui_build_frame(ui, 960, 640, st, rnd, &frame)) goto done;
+    send_key_ev(ui, ipc, SDLK_HOME, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_F10, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_END, SDL_KMOD_NONE);
+    if (!mzt_ui_build_frame(ui, 960, 256, st, rnd, &frame) || ui->open_menu_idx != 0 ||
+        !ui->popup_menu_rect.visible || ui->popup_scroll[MZT_POPUP_SCROLL_MENU].y <= 0.0) goto done;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    ui->menu_compact_menu = true;
+    send_key_ev(ui, ipc, SDLK_F10, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_RIGHT, SDL_KMOD_NONE);
+    const mzt_menu_def *library = mzt_get_menu_def(0);
+    int i = 0;
+    for (; i < library->count && !library->entries[i].has_submenu; ++i)
+        if (!library->entries[i].is_sep) send_key_ev(ui, ipc, SDLK_DOWN, SDL_KMOD_NONE);
+    if (i >= library->count || ui->menu_cursor.row != i) goto done;
+    send_key_ev(ui, ipc, SDLK_RIGHT, SDL_KMOD_NONE);
+    if (!ui->ctx_menu.open || ui->ctx_menu.hover_idx != 0 || ush_overlay_stack_count(ui->overlays) != 3U) goto done;
+    send_key_ev(ui, ipc, SDLK_TAB, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_3, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    if (ui->ctx_menu.open || ui->open_menu_idx != 0 || ui->menu_cursor.row != i) goto done;
+    send_key_ev(ui, ipc, SDLK_LEFT, SDL_KMOD_NONE);
+    if (!ui->compact_menu_open || ui->open_menu_idx != -1) goto done;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    if (mzt_has_any_overlay(ui) || ui->view != MZT_VIEW_QUEUE || ui->focused_row != 0) goto done;
+    if (!mzt_ui_build_frame(ui, 960, 640, st, rnd, &frame)) goto done;
+    send_key_ev(ui, ipc, SDLK_F10, SDL_KMOD_SHIFT);
+    if (!ui->ctx_menu.open || ui->ctx_menu.target_row != 0 || ui->ctx_menu.hover_idx != 0) goto done;
+    ui->ctx_menu.items[0].disabled = true;
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    if (!ui->ctx_menu.open) goto done;
+    ui->ctx_menu.items[0].disabled = false;
+    send_key_ev(ui, ipc, SDLK_HOME, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    ok = !mzt_has_any_overlay(ui) && st->current_index == 0;
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: keyboard menu focus or action failed\n");
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
 bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                              int width, int height, const char *layout_roundtrip_path) {
     if (ui == NULL || ipc == NULL || rnd == NULL) return false;
     if (!smoke_playlist_order(rnd)) return false;
     if (!smoke_playlist_albums(rnd)) return false;
+    if (!smoke_keyboard_menus(rnd)) return false;
     if (!smoke_wheel_surfaces(rnd, ipc)) return false;
     if (!smoke_ipc_instance_ids()) {
         fprintf(stderr, "smoke-layout: IPC instance identity or command sequence failed\n");
@@ -7673,8 +7936,8 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     }
                     if (ui->dlg.combo.open && mzt_ui_build_frame(ui, width, height, dst, rnd, &uf)) {
                         gishur_box pr = ui->dlg.combo.rect;
-                        /* Option 3 = Minutes */
-                        send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, pr.x + 12.0f, pr.y + 4.0f + 3.0f * 26.0f + 12.0f, 1);
+                        /* Off is absent while disarmed. */
+                        send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, pr.x + 12.0f, pr.y + 4.0f + 2.0f * 26.0f + 12.0f, 1);
                         mzt_ui_post_draw_scrub(ui);
                     }
                     if (dst->stop_after_active || ui->dlg.stop_after_mode_idx != 3) {
@@ -7700,9 +7963,11 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     }
                     if (ui->dlg.combo.open && mzt_ui_build_frame(ui, width, height, dst, rnd, &uf)) {
                         gishur_box pr = ui->dlg.combo.rect;
-                        send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, pr.x + 12.0f, pr.y + 4.0f + 3.0f * 26.0f + 12.0f, 1);
+                        send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, pr.x + 12.0f, pr.y + 4.0f + 2.0f * 26.0f + 12.0f, 1);
                         mzt_ui_post_draw_scrub(ui);
                     }
+                    send_key_ev(ui, dlg_ipc, SDLK_A, SDL_KMOD_CTRL);
+                    send_text_ev(ui, dlg_ipc, "7");
                     (void)mzt_ui_build_frame(ui, width, height, dst, rnd, &uf);
                     for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
                         if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN && ui->dlg.hits[hi].rect.y >= br.y + br.height) {
@@ -7712,9 +7977,13 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                         }
                     }
                     if (!dst->stop_after_active || strcasecmp(dst->stop_after_mode, "minutes") != 0 ||
-                        dst->stop_after_remaining_ms <= 0) {
+                        dst->stop_after_remaining_ms != 420000) {
                         fprintf(stderr, "smoke-layout: Stop After Minutes OK failed (active=%d mode=%s ms=%lld)\n",
                                 dst->stop_after_active ? 1 : 0, dst->stop_after_mode, (long long)dst->stop_after_remaining_ms);
+                        dialogs_ok = false; break;
+                    }
+                    if (!smoke_stop_after(ui, dlg_ipc)) {
+                        fprintf(stderr, "smoke-layout: Stop After presets, cancellation or numeric editing failed\n");
                         dialogs_ok = false; break;
                     }
                     /* Reopen for generic Esc close check at loop tail */
@@ -7831,8 +8100,9 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     bool cap_ok = (ui->dlg.kb_capturing && ui->dlg.rebinding_idx == 0);
                     send_key_ev(ui, dlg_ipc, SDLK_P, SDL_KMOD_CTRL);
                     bool bound_ok = (!ui->dlg.kb_capturing && ui->dlg.rebinding_idx == -1) &&
-                                    mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_NAVIGATION, "open_queue");
-                    mzt_dialogs_reset_keybindings(ui);
+                                    mzt_kb_action_is_customized(&ui->dlg.kb_draft, MZT_KB_SCOPE_NAVIGATION, "open_queue") &&
+                                    !mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_NAVIGATION, "open_queue") &&
+                                    smoke_kb_edits(ui, dlg_ipc, rnd);
                     if (!cap_ok || !bound_ok) {
                         fprintf(stderr, "smoke-layout: Keybindings rebind failed (cap=%d bound=%d)\n", cap_ok, bound_ok);
                         dialogs_ok = false; break;
@@ -10930,10 +11200,13 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     if (!smoke_track_entity_links(ui, rnd, width, height)) return false;
     if (!smoke_history_hydration(rnd, width, height)) return false;
     if (!smoke_scrobbler_removal(rnd, false) || !smoke_scrobbler_removal(rnd, true)) return false;
+    if (!smoke_player_keyboard(rnd)) return false;
     if (!smoke_overlay_containment(rnd, width, height)) return false;
     if (!smoke_search_selection()) return false;
+    if (!smoke_page_navigation(rnd)) return false;
     if (!smoke_command_dispatch(rnd, width, height)) return false;
     if (!smoke_file_commands(&ui->paths) || !smoke_files_pages()) return false;
+    if (!smoke_menu_bindings_and_playlist_sort(rnd)) return false;
     if (!smoke_browse_history(rnd, width, height) || !smoke_live_browse_history(rnd)) return false;
     if (!smoke_drawer_track_identity(rnd, width, height)) return false;
     if (!smoke_s3b_fixes_dialogs_ipc(rnd, width, height)) return false;

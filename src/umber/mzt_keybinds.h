@@ -171,6 +171,7 @@ mzt_lib_panel_id mzt_kb_focus_order_step(const mzt_keybinds *kb, mzt_lib_panel_i
 
 /* Runtime key matching with 2-stroke chord support (e.g. 'g, g' in explorer vim profile) */
 void mzt_kb_cancel_chord(mzt_keybinds *kb);
+const char *mzt_kb_finish_navigation_chord(mzt_keybinds *kb, SDL_Keycode key, SDL_Keymod mod, double now_ms);
 mzt_kb_match_result mzt_kb_match(mzt_keybinds *kb, mzt_kb_scope scope,
                                  SDL_Keycode key, SDL_Keymod mod, double now_ms);
 

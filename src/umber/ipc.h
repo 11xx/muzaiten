@@ -1330,6 +1330,7 @@ typedef struct mzt_ipc_state {
     uint64_t events_received;
     uint64_t replies_received;
     uint64_t state_version; /* incremented on every UI-visible mutation */
+    double stop_after_deadline_ms; /* Local monotonic estimate for display only. */
 } mzt_ipc_state;
 
 typedef struct mzt_ipc mzt_ipc;
@@ -1428,7 +1429,6 @@ bool mzt_ipc_queue_diff_toggle(mzt_ipc *c, size_t row);
 bool mzt_ipc_queue_diff_edit(mzt_ipc *c, const char *action, const char *token, const char *name);
 bool mzt_ipc_queue_playlist_sync(mzt_ipc *c, const char *direction);
 bool mzt_ipc_play_file(mzt_ipc *c, const char *path);
-bool mzt_ipc_stop_after_set(mzt_ipc *c, const char *kind, int value);
 bool mzt_ipc_set_autoplay(mzt_ipc *c, bool enabled);
 static inline bool mzt_ipc_queue_set_autoplay(mzt_ipc *c, bool enabled) {
     return mzt_ipc_set_autoplay(c, enabled);
@@ -1619,6 +1619,7 @@ bool mzt_ipc_audio_device_takeover(mzt_ipc *c, const char *device_id);
 bool mzt_ipc_audio_device_release(mzt_ipc *c, const char *device_id);
 void mzt_ipc_clear_ext_manager_notice(mzt_ipc *c);
 bool mzt_ipc_stop_after_status(mzt_ipc *c);
+enum { MZT_STOP_MAX_MINUTES = 1440, MZT_STOP_MAX_SONGS = 999 };
 bool mzt_ipc_stop_after_set_mode(mzt_ipc *c, const char *mode, int count);
 bool mzt_ipc_artwork_cache_status(mzt_ipc *c);
 bool mzt_ipc_artwork_cache_set_budget(mzt_ipc *c, int64_t budget_bytes);

@@ -3,6 +3,7 @@
 
 #include "ipc.h"
 #include "mzt_scroll.h"
+#include "mzt_keybinds.h"
 #include "p6/p6_controls.h"
 #include "p6/p6_text_input.h"
 
@@ -275,10 +276,10 @@ typedef struct mzt_dialog_state {
     int kb_tab; /* 0=Navigation, 1=Queue, 2=Library, 3=Explorer, 4=Search, 5=Playlists, 6=Global */
     int kb_selected_action;
     bool kb_capturing;
-    bool kb_capture_add;
-    bool kb_capture_chord_first;
-    SDL_Keycode kb_capture_k0;
-    SDL_Keymod kb_capture_m0;
+    mzt_keybinds kb_draft;
+    mzt_key_seq kb_capture;
+    bool kb_chord;
+    bool kb_reset_pending;
     int kb_conflict_idx;
     bool kb_find_key_mode;
 

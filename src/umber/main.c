@@ -1634,6 +1634,7 @@ int main(int argc, char **argv) {
     double last_status_poll_ms = mzt_now_ms();
     double last_play_tick_ms = last_status_poll_ms;
     double last_caret_tick_ms = last_status_poll_ms;
+    int last_stop_seconds = 0;
     SDL_Window *win = mzt_renderer_window(rnd);
     SDL_WindowID main_win_id = win != NULL ? SDL_GetWindowID(win) : 0U;
     ui->drop.window_id = main_win_id;
@@ -1980,6 +1981,11 @@ int main(int argc, char **argv) {
         if (hover_waiting && now >= ui->hover_deadline_ms) dirty = true;
         int dsd_seconds = mzt_dsd_seconds(st, now);
         if (dsd_seconds != ui->dsd_seconds_drawn) dirty = true;
+        const int stop_seconds = mzt_stop_after_seconds(st, now);
+        if (stop_seconds != last_stop_seconds) {
+            last_stop_seconds = stop_seconds;
+            dirty = true;
+        }
         mzt_ui_sync_live_ipc(ui, ipc, now);
         if (mzt_ui_tick(ui, now)) {
             dirty = true;

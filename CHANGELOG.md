@@ -4,6 +4,14 @@
 
 ### Added
 
+- Navigate the menu bar with F10 and open the focused item's context menu
+  with Shift+F10. Use Tab and Shift+Tab to reach transport and seek controls.
+- Add individual shortcuts or chords and confirm reassignments. Menu hints
+  follow the focused pane. S sorts playlist items by date without changing playback.
+- Page by the visible rows at the current zoom. Escape steps back in the
+  extension catalogue after closing the focused editor or popup.
+- Choose Stop After from Playback or the timeline. Enter 1 to 1440 minutes
+  or 1 to 999 songs and follow the countdown in the player bar.
 - Browse a track in Muzaiten Files and select it in the system file manager
   from its context menu. Both shortcuts are optional. Plain F starts unassigned.
 - Files pages through directories beyond 500 entries. Retry interrupted reads

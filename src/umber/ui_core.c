@@ -67,7 +67,7 @@ static const mzt_menu_entry MENU_VIEW_ITEMS[] = {
     {"Playlist metadata display...", NULL, false, false, false, MZT_ACT_VIEW_PLAYLIST_METADATA},
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
     {"Show track information pane", NULL, false, true, false, MZT_ACT_VIEW_TRACK_INFO},
-    {"Track information panel...", "Alt+Enter", false, false, false, MZT_ACT_VIEW_TRACK_INFO_PANEL},
+    {"Track information panel...", NULL, false, false, false, MZT_ACT_VIEW_TRACK_INFO_PANEL},
     {"Album art resolution...", NULL, false, false, false, MZT_ACT_VIEW_ART_RES},
     {"Artwork cache...", NULL, false, false, false, MZT_ACT_VIEW_ARTWORK_CACHE},
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
@@ -82,20 +82,20 @@ static const mzt_menu_entry MENU_VIEW_ITEMS[] = {
 };
 
 static const mzt_menu_entry MENU_QUEUE_ITEMS[] = {
-    {"Show queue", "1", false, false, false, MZT_ACT_QUEUE_SHOW},
+    {"Show queue", NULL, false, false, false, MZT_ACT_QUEUE_SHOW},
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
     {"Clear play-next priority", NULL, false, false, false, MZT_ACT_QUEUE_CLEAR_PLAY_NEXT},
     {"Remove duplicates", NULL, false, false, false, MZT_ACT_QUEUE_DEDUPE},
     {"Clear queue", NULL, false, false, false, MZT_ACT_QUEUE_CLEAR},
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
-    {"Save current queue as...", "Ctrl+S", false, false, false, MZT_ACT_QUEUE_SAVE_AS},
+    {"Save current queue as...", NULL, false, false, false, MZT_ACT_QUEUE_SAVE_AS},
     {"Restore saved queue...", NULL, false, false, false, MZT_ACT_QUEUE_RESTORE},
 };
 
 static const mzt_menu_entry MENU_PLAYLISTS_ITEMS[] = {
-    {"Show playlists", "3", false, false, false, MZT_ACT_PL_SHOW},
+    {"Show playlists", NULL, false, false, false, MZT_ACT_PL_SHOW},
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
-    {"New playlist...", "Ctrl+N", false, false, false, MZT_ACT_PL_NEW},
+    {"New playlist...", NULL, false, false, false, MZT_ACT_PL_NEW},
     {"Add song...", NULL, false, false, false, MZT_ACT_PL_ADD_SONG},
     {"Import playlist...", NULL, false, false, false, MZT_ACT_PL_IMPORT},
     {"Import portable data...", NULL, false, false, false, MZT_ACT_PL_IMPORT_PORTABLE},
@@ -106,17 +106,34 @@ static const mzt_menu_entry MENU_PLAYLISTS_ITEMS[] = {
     {"Edit playlist comment...", NULL, false, false, false, MZT_ACT_PL_COMMENT},
     {"Resolve multi-matches (best guess)", NULL, false, false, false, MZT_ACT_PL_RESOLVE_MULTI},
     {"Remove missing tracks", NULL, false, false, false, MZT_ACT_PL_REMOVE_MISSING},
-    {"Remove duplicates", "Ctrl+U", false, false, false, MZT_ACT_PL_DEDUPE},
-    {"Undo", "Ctrl+Z", false, false, false, MZT_ACT_PL_UNDO},
-    {"Redo", "Ctrl+Shift+Z", false, false, false, MZT_ACT_PL_REDO},
+    {"Remove duplicates", NULL, false, false, false, MZT_ACT_PL_DEDUPE},
+    {"Undo", NULL, false, false, false, MZT_ACT_PL_UNDO},
+    {"Redo", NULL, false, false, false, MZT_ACT_PL_REDO},
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
     {"Play playlist", NULL, false, false, false, MZT_ACT_PL_PLAY},
     {"Play playlist next", NULL, false, false, false, MZT_ACT_PL_PLAY_NEXT},
     {"Add playlist to queue", NULL, false, false, false, MZT_ACT_PL_ENQUEUE},
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
-    {"Rename playlist", "F2", false, false, false, MZT_ACT_PL_RENAME},
-    {"Delete playlist", "Del", false, false, false, MZT_ACT_PL_DELETE},
+    {"Rename playlist", NULL, false, false, false, MZT_ACT_PL_RENAME},
+    {"Delete playlist", NULL, false, false, false, MZT_ACT_PL_DELETE},
 };
+
+/* Both menus expose the same commands. Only the flat Playback menu needs a prefix. */
+#define STOP_AFTER_ITEMS(prefix) \
+    {prefix "15 minutes", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_15M}, \
+    {prefix "30 minutes", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_30M}, \
+    {prefix "1 hour", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_60M}, \
+    {prefix "2 hours", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_120M}, \
+    {NULL, NULL, true, false, false, MZT_ACT_NONE}, \
+    {prefix "Current song", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_1}, \
+    {prefix "3 songs", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_3}, \
+    {prefix "5 songs", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_5}, \
+    {prefix "10 songs", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_10}, \
+    {NULL, NULL, true, false, false, MZT_ACT_NONE}, \
+    {prefix "Custom…", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_DLG}, \
+    {"Cancel Stop after", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_CANCEL}
+
+static const mzt_menu_entry MENU_STOP_AFTER_ITEMS[] = {STOP_AFTER_ITEMS("")};
 
 static const mzt_menu_entry MENU_PLAYBACK_ITEMS[] = {
     {"Find playing track at source", "", false, false, false, MZT_ACT_PB_FIND_LIBRARY},
@@ -128,17 +145,34 @@ static const mzt_menu_entry MENU_PLAYBACK_ITEMS[] = {
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
     {"Output & playback profile...", NULL, false, false, false, MZT_ACT_PB_PROFILE},
     {"Release device", NULL, false, false, false, MZT_ACT_PB_RELEASE_DEVICE},
-    {"Stop after...", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_DLG},
     {"Playback resume...", NULL, false, false, false, MZT_ACT_PB_RESUME},
-    {NULL, NULL, true, false, false, MZT_ACT_NONE},
-    {"Stop after: Current song", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_1},
-    {"Stop after: 15 minutes", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_15M},
-    {"Stop after: 30 minutes", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_30M},
-    {"Stop after: 1 hour", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_60M},
-    {"Cancel Stop after", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_CANCEL},
-    {NULL, NULL, true, false, false, MZT_ACT_NONE},
     {"Autoplay", NULL, false, true, false, MZT_ACT_PB_AUTOPLAY},
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
+    STOP_AFTER_ITEMS("Stop after: "),
 };
+#undef STOP_AFTER_ITEMS
+
+static const mzt_menu_def *stop_after_entries(bool playback, const mzt_ipc_state *ipc) {
+    /* Cancellation is the final row so a status change cannot retarget any earlier row. */
+    enum {
+        playback_count = sizeof(MENU_PLAYBACK_ITEMS) / sizeof(MENU_PLAYBACK_ITEMS[0]),
+        timeline_count = sizeof(MENU_STOP_AFTER_ITEMS) / sizeof(MENU_STOP_AFTER_ITEMS[0])
+    };
+    static const mzt_menu_def menus[2][2] = {
+        {{MENU_STOP_AFTER_ITEMS, timeline_count - 1}, {MENU_STOP_AFTER_ITEMS, timeline_count}},
+        {{MENU_PLAYBACK_ITEMS, playback_count - 1}, {MENU_PLAYBACK_ITEMS, playback_count}}
+    };
+    return &menus[playback][ipc != NULL && ipc->stop_after_active];
+}
+
+const mzt_menu_def *mzt_stop_after_menu(const mzt_ipc_state *ipc) {
+    return stop_after_entries(false, ipc);
+}
+
+const mzt_menu_def *mzt_visible_menu_def(int menu_idx, const mzt_ipc_state *ipc) {
+    const mzt_menu_def *menu = mzt_get_menu_def(menu_idx);
+    return menu && menu->entries == MENU_PLAYBACK_ITEMS ? stop_after_entries(true, ipc) : menu;
+}
 
 static const mzt_menu_entry MENU_RADIO_ITEMS[] = {
     {"Start radio from current track", NULL, false, false, false, MZT_ACT_RADIO_FROM_TRACK},
@@ -157,7 +191,7 @@ static const mzt_menu_entry MENU_RADIO_ITEMS[] = {
 };
 
 static const mzt_menu_entry MENU_HISTORY_ITEMS[] = {
-    {"Listening history", "6", false, false, false, MZT_ACT_HIST_LOG},
+    {"Listening history", NULL, false, false, false, MZT_ACT_HIST_LOG},
     {"Manage scrobblers", NULL, false, false, false, MZT_ACT_HIST_SCROBBLERS},
     {"Add scrobbler destination...", NULL, false, false, false, MZT_ACT_HIST_ADD_SCROBBLER},
     {"Backfill listening history", NULL, false, false, false, MZT_ACT_HIST_BACKFILL},
@@ -166,7 +200,7 @@ static const mzt_menu_entry MENU_HISTORY_ITEMS[] = {
 };
 
 static const mzt_menu_entry MENU_EXTENSIONS_ITEMS[] = {
-    {"Extensions catalogue", "7", false, false, false, MZT_ACT_EXT_CATALOGUE},
+    {"Extensions catalogue", NULL, false, false, false, MZT_ACT_EXT_CATALOGUE},
     {"Manage extensions", "Ctrl+Shift+A", false, false, false, MZT_ACT_EXT_MANAGE},
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
 };
@@ -187,8 +221,8 @@ static const mzt_menu_entry MENU_SETTINGS_ITEMS[] = {
     {"Use compact menu", NULL, false, true, false, MZT_ACT_SET_COMPACT_MENU},
 #if MUZAITEN_UMBER_DEV_TOOLS
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
-    {"Toggle Studio (F12)", "F12", false, false, false, MZT_ACT_SET_STUDIO},
-    {"Drop Annotation Pin (F9)", "F9", false, false, false, MZT_ACT_SET_PIN},
+    {"Toggle Studio", "F12", false, false, false, MZT_ACT_SET_STUDIO},
+    {"Drop Annotation Pin", NULL, false, false, false, MZT_ACT_SET_PIN},
 #endif
 };
 
@@ -3278,6 +3312,10 @@ mzt_history_pane *mzt_ui_active_history_pane(mzt_ui *ui) {
     return surface == 2 ? &ui->history_modal : (surface == 1 ? &ui->history_view : NULL);
 }
 
+double mzt_menu_reveal(double y, double top, double height, double viewport) {
+    return fmax(0.0, fmin(top, fmax(y, top + height - (viewport - 8.0))));
+}
+
 void mzt_popup_scroll_reset(mzt_ui *ui, mzt_popup_scroll_id id) {
     mzt_popup_scroll *scroll = &ui->popup_scroll[id];
     mzt_smooth_cancel(&scroll->smooth);
@@ -3362,7 +3400,7 @@ bool mzt_marquee_layout(mzt_ui *ui, mzt_label label, const gishur_box *box, cons
         }
         hovered = hit && m->pointer;
         tapped = hit && m->tapped && mzt_point_in_box(x, y, box);
-        focused = label.focused && m->focus.keyboard && !mzt_ui_has_focused_text_input(ui);
+        focused = label.focused && !ui->player_focus && m->focus.keyboard && !mzt_ui_has_focused_text_input(ui);
         if (!hovered && !focused && !tapped && !m->tap_id) return false;
     }
 
@@ -3590,15 +3628,14 @@ bool mzt_ui_take_pin_arm_request(mzt_ui *ui) {
 void mzt_ctx_menu_close(mzt_ui *ui) {
     if (ui == NULL) return;
     mzt_popup_scroll_reset(ui, MZT_POPUP_SCROLL_CONTEXT);
+    ui->context_keyboard = false;
     ui->ctx_menu.open = false;
     ui->ctx_menu.count = 0;
     ui->ctx_menu.hover_idx = -1;
     ui->ctx_menu.rect.visible = false;
 }
 
-void mzt_ctx_menu_begin(mzt_ui *ui, float ax, float ay) {
-    if (ui == NULL) return;
-    mzt_close_all_popups(ui);
+static void init_context_menu(mzt_ui *ui, float ax, float ay) {
     memset(&ui->ctx_menu, 0, sizeof(ui->ctx_menu));
     ui->ctx_menu.open = true;
     ui->ctx_menu.anchor_x = ax;
@@ -3606,6 +3643,21 @@ void mzt_ctx_menu_begin(mzt_ui *ui, float ax, float ay) {
     ui->ctx_menu.hover_idx = -1;
     ui->ctx_menu.target_row = -1;
     ui->ctx_menu.target_playlist_idx = -1;
+}
+
+void mzt_ctx_menu_begin(mzt_ui *ui, float ax, float ay) {
+    if (ui == NULL) return;
+    mzt_close_all_popups(ui);
+    init_context_menu(ui, ax, ay);
+}
+
+void mzt_ctx_submenu_begin(mzt_ui *ui) {
+    if (ui->open_menu_idx < 0) {
+        mzt_ctx_menu_begin(ui, ui->mouse_x, ui->mouse_y);
+        return;
+    }
+    mzt_ctx_menu_close(ui);
+    init_context_menu(ui, ui->popup_menu_rect.x, ui->popup_menu_rect.y);
 }
 
 void mzt_ctx_menu_add_item(mzt_ui *ui, const char *label, const char *shortcut,
@@ -5821,7 +5873,12 @@ uint64_t mzt_sync_overlays(mzt_ui *ui, SDL_Window *win) {
     ush_overlay_dismissal dismissed = {0};
     for (size_t i = count; i > keep; --i) (void)ush_overlay_stack_pop(ui->overlays, &dismissed);
     if (n != 0U && count == 0U) {
+        ui->menu_opener_keyboard = layers[0].kind == USH_OVERLAY_MENU && ui->marquees.focus.keyboard;
+        /* Suspend the player while the overlay owns input. Host cancellation
+         * outside this transition also clears the suspended focus. */
+        uint64_t player = ui->player_focus;
         mzt_ui_cancel_interaction(ui, win);
+        ui->player_focus = player;
         ui->list_sb.hovered = false;
         ui->facet_sb.hovered = false;
         ui->album_sb.hovered = false;
@@ -5838,6 +5895,10 @@ uint64_t mzt_sync_overlays(mzt_ui *ui, SDL_Window *win) {
         mzt_smooth_cancel(&ui->ext_smooth);
     }
     if (n == 0U) {
+        if (ui->menu_opener_keyboard && ui->view == ui->overlay_opener_view)
+            ush_focus_modality_on_key(&ui->marquees.focus);
+        ui->menu_opener_keyboard = false;
+        ui->menu_cursor.owner = 0;
         p6_text_input *opener = ui->overlay_opener_input;
         if (dismissed.opener_id != 0U && opener != NULL && ui->view == ui->overlay_opener_view &&
             (opener != &ui->psb_input || ui->psb_open) && mzt_active_text_input(ui, NULL, NULL) == NULL) {
@@ -5857,6 +5918,7 @@ void mzt_close_all_popups(mzt_ui *ui) {
     if (ui == NULL) return;
     for (int i = 0; i < MZT_POPUP_SCROLL_COUNT; ++i) mzt_popup_scroll_reset(ui, (mzt_popup_scroll_id)i);
     ui->open_menu_idx = -1;
+    ui->menu_cursor.owner = 0;
     ui->compact_menu_open = false;
     ui->compact_picker_hover = -1;
     ui->popup_compact_picker_rect.visible = false;
@@ -6170,6 +6232,7 @@ void mzt_ui_set_view(mzt_ui *ui, mzt_view view) {
     ui->locate_serial = 0;
     ui->locate_loading = false;
     ush_drop_batch_cancel(&ui->drop);
+    ui->player_focus = 0;
     ui->marquees.focus = (ush_focus_modality){0};
     ui->marquees.tapped = ui->marquees.touch_down = false;
     ui->marquees.tap_id = 0;
@@ -7079,7 +7142,7 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             mzt_push_node(ui->gctx, &fh);
         }
 
-        if (ui->view == MZT_VIEW_QUEUE) {
+        if (ui->view == MZT_VIEW_QUEUE && dyn_q_more) {
             gishur_decl qf = gishur_decl_default(gishur_id_make(ID_QUEUE_FOOTER), n_cp);
             qf.width = gishur_size_grow(0.0f, 0.0f);
             qf.height = gishur_size_fixed(28.0f);
@@ -7156,12 +7219,12 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
         }
         if (mzt_find_box(&tmp, ID_LIST_VIEWPORT, &b)) {
             if (b.width > 120.0f) m->table_w = b.width;
-            if (b.height > 40.0f) m->table_h = b.height;
+            m->table_h = fmaxf(0.0f, b.height);
         }
         if (mzt_find_box(&tmp, ID_RS_QUEUE_LIST, &b) && b.height > 20.0f) {
             m->rs_queue_h = b.height;
         }
-        ui->presolve_cache.valid = true;
+        ui->presolve_cache.valid = !ui->psb_open && !tuner_visible && !files_hints;
         ui->presolve_cache.skin_rev = ui->skin_rev;
         ui->presolve_cache.menu_h = cur_menu_h;
         ui->presolve_cache.nav_h = cur_nav_h;
@@ -7310,6 +7373,37 @@ bool mzt_ui_hit_test_node(const mzt_ui *ui, float px, float py,
         return true;
     }
     return false;
+}
+
+bool mzt_player_control_box(const mzt_ui *ui, const mzt_ipc_state *st, uint64_t id, gishur_box *box) {
+    if (!ui->has_gframe || !st || (st->conn != MZT_CONN_CONNECTED && st->conn != MZT_CONN_DEMO)) return false;
+    bool active = mzt_ipc_has_active_track(st);
+    switch (id) {
+    case ID_BTN_PREV: case ID_BTN_PLAY: case ID_BTN_NEXT:
+        if (!active && st->queue_total <= 0 && !st->queue_count) return false;
+        break;
+    case ID_SEEK_TRACK:
+        if (!active || !isfinite(st->duration_sec) || st->duration_sec <= 0 ||
+            st->duration_sec >= (double)INT64_MAX / 1000.0) return false;
+        break;
+    case ID_PB_FAV_BTN: case ID_PB_DISLIKE_BTN: case ID_PB_DETAILS_BTN:
+        if (!active || !mzt_ui_is_personal_provider_active(st)) return false;
+        if (id == ID_PB_DISLIKE_BTN && ui->track_preference >= 0) return false;
+        break;
+    case ID_PB_STOP_AFTER:
+        if (!st->stop_after_active) return false;
+        break;
+    case ID_BTN_RADIO_IND:
+        if (!st->radio_active && ui->shuffle_select.selected_index != 3U) return false;
+        break;
+    case ID_BTN_AUTOPLAY:
+        if (!ui->autoplay_enabled) return false;
+        break;
+    default: break;
+    }
+    return mzt_find_box_ui(ui, &ui->last_gframe, id, box) &&
+           box->width > 1 && box->height > 1 && box->x >= 0 && box->y >= 0 &&
+           box->x + box->width <= ui->last_vw && box->y + box->height <= ui->last_vh;
 }
 
 bool mzt_ui_find_node_box(const mzt_ui *ui, uint64_t id, gishur_box *out_box) {

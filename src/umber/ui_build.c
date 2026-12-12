@@ -648,6 +648,11 @@ static const char *queue_indicator_title(mzt_ui *ui, const mzt_ipc_state *ipc, c
     return stall[0] ? mzt_arena_printf(ui, "%s (%s)", title, stall) : title;
 }
 
+int mzt_stop_after_seconds(const mzt_ipc_state *ipc, double now_ms) {
+    if (!ipc->stop_after_active || ipc->stop_after_deadline_ms <= 0.0) return 0;
+    return (int)fmin(86400.0, fmax(0.0, ceil((ipc->stop_after_deadline_ms - now_ms) / 1000.0)));
+}
+
 int mzt_dsd_seconds(const mzt_ipc_state *ipc, double now_ms) {
     if (ipc->conn != MZT_CONN_CONNECTED || ipc->dsd_prompt_id == 0ULL) return 0;
     return (int)fmin(3600.0, fmax(0.0, ceil(((double)ipc->dsd_deadline_ms - now_ms) / 1000.0)));
@@ -2007,14 +2012,14 @@ static void emit_player_bar_commands(mzt_ui *ui, const gishur_frame *gf,
         mzt_emit_fill(ui, ID_PB_STOP_AFTER, &b, 12.0f,
                       hov ? th->accent : th->tab_active_bg, 0U);
         mzt_emit_border(ui, ID_PB_STOP_AFTER, &b, 12.0f, 1.0f, th->accent, 0U);
-        const char *sa_lbl = "Stop after";
-        if (ipc->stop_after_remaining_tracks > 1) {
-            sa_lbl = mzt_arena_printf(ui, "Stop in %d trk", ipc->stop_after_remaining_tracks);
-        } else if (ipc->stop_after_remaining_ms > 0) {
-            int mins = (int)((ipc->stop_after_remaining_ms + 59999LL) / 60000LL);
-            sa_lbl = mzt_arena_printf(ui, "Stop in %dm", mins);
-        } else {
-            sa_lbl = "Stop after trk";
+        const char *sa_lbl = "Stop after song";
+        if (ipc->stop_after_deadline_ms > 0.0 || strcmp(ipc->stop_after_kind, "minutes") == 0) {
+            const int seconds = mzt_stop_after_seconds(ipc, mzt_now_ms());
+            sa_lbl = seconds >= 3600
+                ? mzt_arena_printf(ui, "Stop in %d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+                : mzt_arena_printf(ui, "Stop in %d:%02d", seconds / 60, seconds % 60);
+        } else if (ipc->stop_after_remaining_tracks > 1) {
+            sa_lbl = mzt_arena_printf(ui, "Stop in %d songs", ipc->stop_after_remaining_tracks);
         }
         if (mzt_hover_hit(ui, &b, allow_hover)) {
             ui->hover_text = mzt_arena_printf(ui, "%s\nClick to cancel.", sa_lbl);
@@ -2163,6 +2168,14 @@ static float popup_scroll_offset(mzt_ui *ui, mzt_popup_scroll_id id, float conte
     double max = fmax(0.0, (double)content_h - (double)viewport_h);
     if (max != scroll->max) mzt_smooth_cancel(&scroll->smooth);
     scroll->max = max;
+    if (id == MZT_POPUP_SCROLL_COMPACT_MENU && ui->compact_picker_hover >= 0 && ui->menu_cursor.owner) {
+        scroll->y = mzt_menu_reveal(scroll->y, 24.0 * ui->compact_picker_hover, 24.0, viewport_h);
+    } else if ((id == MZT_POPUP_SCROLL_MENU && ui->menu_cursor.owner == MZT_OVERLAY_MENU) ||
+               (id == MZT_POPUP_SCROLL_EXTENSIONS && ui->menu_cursor.owner == MZT_OVERLAY_EXTENSIONS) ||
+               (id == MZT_POPUP_SCROLL_EXT_DEST && ui->menu_cursor.owner == MZT_OVERLAY_EXT_DEST)) {
+        scroll->y = mzt_menu_reveal(scroll->y, ui->menu_cursor.top, id == MZT_POPUP_SCROLL_MENU ? 24.0 : 26.0,
+                                    viewport_h);
+    }
     scroll->y = fmin(scroll->y, max);
     return (float)scroll->y;
 }
@@ -2442,7 +2455,7 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
             "Pure C11 Umber + Gishur desktop client for muzaiten-runtime IPC v2.",
             "Layouts: 2-space declarative .layout DSL   |   Skins: Mahaf-style .skin",
             "Config files stay clean on disk; live drags persist under XDG_STATE_HOME.",
-            "Shortcuts: Space Play/Pause, Ctrl+Scroll zoom density, F12 Studio, F9 Pins.",
+            "See Settings > Keybindings... for shortcuts in each view.",
         };
         for (int i = 0; i < 4; ++i) {
             gishur_box lb = {mx + 18.0f, my + 50.0f + (float)i * 26.0f, mw - 36.0f, 20.0f,
@@ -2790,14 +2803,17 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
     }
 }
 
-static void emit_context_menu(mzt_ui *ui, float vw, float vh) {
+static void emit_context_menu(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) {
+    const char *hints[MZT_CTX_MAX_ITEMS] = {0};
     ui->ctx_menu.rect.visible = false;
     if (!ui->ctx_menu.open || ui->ctx_menu.count <= 0) return;
 
     const mzt_theme *th = ui->theme;
     float max_w = 210.0f;
     float total_h = 8.0f;
+    float selected_y = 0.0f;
     for (int i = 0; i < ui->ctx_menu.count; ++i) {
+        if (ui->ctx_menu.hover_idx == i) selected_y = total_h - 8.0f;
         const mzt_ctx_item *it = &ui->ctx_menu.items[i];
         if (it->is_sep) {
             total_h += 9.0f;
@@ -2807,7 +2823,8 @@ static void emit_context_menu(mzt_ui *ui, float vw, float vh) {
             total_h += 20.0f;
         } else {
             float lw = mzt_measure_text_w(ui, it->label, STYLE_SMALL_MEDIUM);
-            float sw = it->shortcut[0] ? (mzt_measure_text_w(ui, it->shortcut, STYLE_CAPTION) + 22.0f) : 14.0f;
+            hints[i] = mzt_context_key_hint(ui, ipc, it);
+            float sw = hints[i] ? (mzt_measure_text_w(ui, hints[i], STYLE_CAPTION) + 22.0f) : 14.0f;
             float need = 32.0f + lw + sw + 14.0f;
             if (need > max_w) max_w = need;
             total_h += 24.0f;
@@ -2826,6 +2843,18 @@ static void emit_context_menu(mzt_ui *ui, float vw, float vh) {
 
     total_h = fminf(total_h, fmaxf(1.0f, vh - 8.0f));
     py = fmaxf(4.0f, fminf(py, vh - 4.0f - total_h));
+    if (ui->open_menu_idx >= 0 && ui->popup_menu_rect.visible) {
+        const mzt_popup_rect *parent = &ui->popup_menu_rect;
+        float y = parent->y + (float)(ui->menu_cursor.top - ui->popup_scroll[MZT_POPUP_SCROLL_MENU].y);
+        ush_rect anchor = {parent->x, y, parent->w, 24.0f}, placed;
+        ush_rect viewport = {4.0f, 4.0f, vw - 8.0f, vh - 8.0f};
+        if (ush_overlay_place(anchor, (ush_overlay_size){max_w, total_h}, viewport,
+                              USH_OVERLAY_RIGHT, true, &placed, NULL, NULL) == USH_OK) {
+            /* Keep a legible popup even when the child must overlap the parent. */
+            px = fmaxf(4.0f, fminf(placed.x, vw - max_w - 4.0f));
+            py = placed.y;
+        }
+    }
     gishur_box pb = {px, py, max_w, total_h, gishur_attach_idx_invalid(), 0U};
     ui->ctx_menu.rect = (mzt_popup_rect){px, py, max_w, total_h, true};
 
@@ -2833,6 +2862,10 @@ static void emit_context_menu(mzt_ui *ui, float vw, float vh) {
     mzt_emit_fill(ui, ID_ROOT, &pb, 6.0f, th->popup_bg, 0U);
     mzt_emit_border(ui, ID_ROOT, &pb, 6.0f, 1.0f, th->border_subtle, 0U);
     uint16_t pclip = mzt_push_clip(ui, &pb);
+    if (ui->context_keyboard && ui->ctx_menu.hover_idx >= 0) {
+        mzt_popup_scroll *scroll = &ui->popup_scroll[MZT_POPUP_SCROLL_CONTEXT];
+        scroll->y = mzt_menu_reveal(scroll->y, selected_y, 24.0, total_h);
+    }
     float content_y = py - popup_scroll_offset(ui, MZT_POPUP_SCROLL_CONTEXT, content_h, total_h);
 
     float cy = content_y + 4.0f;
@@ -2871,14 +2904,14 @@ static void emit_context_menu(mzt_ui *ui, float vw, float vh) {
             }
         }
 
-        float right_reserve = it->shortcut[0] ? 74.0f : 8.0f;
+        float right_reserve = hints[i] ? mzt_measure_text_w(ui, hints[i], STYLE_CAPTION) + 16.0f : 8.0f;
         gishur_box lb = {ib.x + 26.0f, ib.y, ib.width - 26.0f - right_reserve, ib.height,
                          gishur_attach_idx_invalid(), 0U};
         mzt_emit_text(ui, ID_ROOT, &lb, it->label, STYLE_SMALL_MEDIUM, fg, false, false, pclip);
-        if (it->shortcut[0] != '\0') {
-            gishur_box sb = {ib.x + ib.width - 74.0f, ib.y, 68.0f, ib.height,
+        if (hints[i]) {
+            gishur_box sb = {ib.x + ib.width - right_reserve, ib.y, right_reserve - 6.0f, ib.height,
                              gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, ID_ROOT, &sb, it->shortcut, STYLE_CAPTION, fg_hint, false, true, pclip);
+            mzt_emit_text(ui, ID_ROOT, &sb, hints[i], STYLE_CAPTION, fg_hint, false, true, pclip);
         }
         cy += 24.0f;
     }
@@ -2977,7 +3010,8 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
     /* 0. Compact Top Menu Picker (lists all 10 top-level menus cleanly) */
     bool compact_picker_drawn = false;
     float cpx = 0.0f, cpy = 0.0f, cpw = 156.0f;
-    if (ui->menu_compact_menu && ui->compact_menu_open && mzt_find_box_ui(ui, gf, ID_MENU_ITEM_BASE, &anchor)) {
+    if (ui->compact_menu_open) {
+        if (!mzt_find_box_ui(ui, gf, ID_MENU_ITEM_BASE, &anchor)) anchor = (gishur_box){0};
         float cph = 8.0f + 10.0f * 24.0f;
         float content_h = cph;
         cph = fminf(cph, fmaxf(1.0f, vh - 12.0f));
@@ -3000,7 +3034,8 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
         for (int i = 0; i < 10; ++i) {
             gishur_box ib = {cpx + 4.0f, cpy + 4.0f + (float)i * 24.0f - offset, cpw - 8.0f, 24.0f,
                              gishur_attach_idx_invalid(), 0U};
-            bool hov = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ib) || (ui->open_menu_idx == i);
+            bool hov = ui->open_menu_idx == i || (ui->menu_cursor.owner
+                ? ui->compact_picker_hover == i : mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ib));
             if (hov) {
                 mzt_emit_fill(ui, ID_MENU_STRIP, &ib, 4.0f, th->accent, pclip);
             }
@@ -3020,7 +3055,7 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
         (compact_picker_drawn ||
          mzt_find_box_ui(ui, gf, (uint64_t)(ID_MENU_ITEM_BASE + ui->open_menu_idx), &anchor) ||
          (ui->menu_compact_menu && mzt_find_box_ui(ui, gf, ID_MENU_ITEM_BASE, &anchor)))) {
-        const mzt_menu_def *md = mzt_get_menu_def(ui->open_menu_idx);
+        const mzt_menu_def *md = mzt_visible_menu_def(ui->open_menu_idx, ipc);
         if (ui->open_menu_idx == 7) mzt_build_top_extension_items(ui, ipc);
         size_t dynamic_count = ui->open_menu_idx == 7 ? ui->top_extension_count : 0U;
         if (md != NULL && md->count > 0) {
@@ -3031,8 +3066,9 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
                     total_h += 9.0f;
                 } else {
                     float lw = mzt_measure_text_w(ui, md->entries[i].label, STYLE_SMALL_MEDIUM);
-                    float sw = md->entries[i].shortcut != NULL
-                        ? fmaxf(78.0f, mzt_measure_text_w(ui, md->entries[i].shortcut, STYLE_CAPTION) + 20.0f)
+                    const char *hint = mzt_menu_key_hint(ui, ipc, &md->entries[i]);
+                    float sw = hint != NULL
+                        ? fmaxf(78.0f, mzt_measure_text_w(ui, hint, STYLE_CAPTION) + 20.0f)
                         : (md->entries[i].has_submenu ? 24.0f : 12.0f);
                     float need = 34.0f + lw + sw + 14.0f;
                     if (need > max_w) max_w = need;
@@ -3081,7 +3117,8 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
                     continue;
                 }
                 gishur_box ib = {px + 4.0f, cy, max_w - 8.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-                bool hov = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ib);
+                bool hov = ui->menu_cursor.owner == MZT_OVERLAY_MENU
+                    ? ui->menu_cursor.row == (int)i : mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ib);
                 if (hov) {
                     mzt_emit_fill(ui, ID_MENU_STRIP, &ib, 4.0f, th->accent, pclip);
                 }
@@ -3103,16 +3140,18 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
                     }
                 }
 
-                float right_reserve = e->shortcut != NULL ? 76.0f : (e->has_submenu ? 22.0f : 8.0f);
+                const char *hint = mzt_menu_key_hint(ui, ipc, e);
+                float right_reserve = hint ? mzt_measure_text_w(ui, hint, STYLE_CAPTION) + 16.0f :
+                                      (e->has_submenu ? 22.0f : 8.0f);
                 gishur_box lb = {ib.x + 26.0f, ib.y, ib.width - 26.0f - right_reserve, ib.height,
                                  gishur_attach_idx_invalid(), 0U};
                 mzt_emit_text(ui, ID_MENU_STRIP, &lb,
                               mzt_arena_ellipsize(ui, e->label, lb.width, STYLE_SMALL_MEDIUM), STYLE_SMALL_MEDIUM, fg, false, false, pclip);
 
-                if (e->shortcut != NULL) {
-                    gishur_box sb = {ib.x + ib.width - 80.0f, ib.y, 74.0f, ib.height,
+                if (hint != NULL) {
+                    gishur_box sb = {ib.x + ib.width - right_reserve, ib.y, right_reserve - 6.0f, ib.height,
                                      gishur_attach_idx_invalid(), 0U};
-                    mzt_emit_text(ui, ID_MENU_STRIP, &sb, e->shortcut, STYLE_CAPTION, fg_hint, false, true, pclip);
+                    mzt_emit_text(ui, ID_MENU_STRIP, &sb, hint, STYLE_CAPTION, fg_hint, false, true, pclip);
                 } else if (e->has_submenu) {
                     mzt_emit_image_xywh(ui, ID_MENU_STRIP, MZT_IMG_CHEVRON_RIGHT,
                                         ib.x + ib.width - 16.0f, ib.y + 6.0f, 12.0f, 12.0f,
@@ -3250,7 +3289,8 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
                 continue;
             }
             gishur_box ib = {px + 4.0f, cy, pw - 8.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-            bool hov = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ib);
+            bool hov = ui->menu_cursor.owner == MZT_OVERLAY_EXTENSIONS
+                ? ui->menu_cursor.row == i : mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ib);
             if (hov) mzt_emit_fill(ui, ID_NAV_BAR, &ib, 4.0f, th->accent, dclip);
             gishur_box lb = {ib.x + 12.0f, ib.y, ib.width - 20.0f, ib.height, gishur_attach_idx_invalid(), 0U};
             mzt_emit_text(ui, ID_NAV_BAR, &lb, di->label, STYLE_SMALL,
@@ -3366,7 +3406,8 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
                 bool act = (ui->ext_active_dest[0] != '\0')
                     ? (strcasecmp(ui->ext_active_dest, did) == 0)
                     : (ui->ext_subtab == di);
-                bool hov = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ib);
+                bool hov = ui->menu_cursor.owner == MZT_OVERLAY_EXT_DEST
+                    ? ui->menu_cursor.row == oi : mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ib);
                 if (hov) mzt_emit_fill(ui, ID_EXT_DEST_BAR, &ib, 4.0f, th->accent, oclip);
                 else if (act) mzt_emit_fill(ui, ID_EXT_DEST_BAR, &ib, 4.0f, th->tab_active_bg, oclip);
                 gishur_box lb = {ib.x + 12.0f, ib.y, ib.width - 20.0f, ib.height, gishur_attach_idx_invalid(), 0U};
@@ -3422,6 +3463,7 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
         float px = anchor.x;
         float py = anchor.y + anchor.height + 2.0f;
         if (px + pw > vw - 6.0f) px = vw - pw - 6.0f;
+        if (py + ph > vh - 6.0f) py = fmaxf(4.0f, anchor.y - ph - 2.0f);
         gishur_box pb = {px, py, pw, ph, gishur_attach_idx_invalid(), 0U};
         ui->popup_heart_rect = (mzt_popup_rect){px, py, pw, ph, true};
 
@@ -3432,7 +3474,8 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
         for (int i = 0; i < 3; ++i) {
             gishur_box ib = {px + 4.0f, py + 4.0f + (float)i * 26.0f, pw - 8.0f, 26.0f,
                              gishur_attach_idx_invalid(), 0U};
-            bool hov = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ib);
+            bool hov = ui->menu_cursor.owner == MZT_OVERLAY_HEART
+                ? ui->menu_cursor.row == i : mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ib);
             if (hov) mzt_emit_fill(ui, ID_PB_FAV_BTN, &ib, 4.0f, th->accent, 0U);
             gishur_box lb = {ib.x + 12.0f, ib.y, ib.width - 20.0f, ib.height, gishur_attach_idx_invalid(), 0U};
             mzt_emit_text(ui, ID_PB_FAV_BTN, &lb, pref_items[i], STYLE_SMALL,
@@ -3693,11 +3736,12 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
     }
 
     /* 5d. Files Root Selector uncapped dropdown */
-    if (ui->files_root_dropdown_open && mzt_find_box_ui(ui, gf, ID_FILES_ROOT_BTN, &anchor)) {
+    if (ui->files_root_dropdown_open && ui->view == MZT_VIEW_FILES &&
+        mzt_find_box_ui(ui, gf, ID_BTN_ACTION_AUX, &anchor)) {
         size_t rc = (ipc != NULL) ? ipc->files_root_count : 0U;
         bool has_home = (ipc != NULL && ipc->files_home_dir[0] != '\0');
         int total_r = (int)rc + (has_home ? 1 : 0);
-        if (total_r == 0) total_r = 2; /* offline demo roots */
+        if (total_r == 0 && ipc && ipc->conn == MZT_CONN_DEMO) total_r = 2;
         int vis_r = total_r < 10 ? total_r : 10;
         float row_h_r = 24.0f;
         float pw = 290.0f, ph = 8.0f + (float)vis_r * row_h_r;
@@ -3716,6 +3760,8 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
         double max_sc = (double)total_r * (double)row_h_r - (double)(ph - 8.0f);
         if (max_sc < 0.0) max_sc = 0.0;
         ui->files_root_max_scroll = max_sc;
+        if (ui->menu_cursor.owner == MZT_OVERLAY_FILES_ROOT)
+            ui->files_root_scroll_y = mzt_menu_reveal(ui->files_root_scroll_y, ui->menu_cursor.top, row_h_r, ph);
         if (ui->files_root_scroll_y < 0.0) ui->files_root_scroll_y = 0.0;
         if (ui->files_root_scroll_y > max_sc) ui->files_root_scroll_y = max_sc;
 
@@ -3732,8 +3778,9 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
                 rpath = (i == 0) ? "Library/music" : "/music";
             }
             gishur_box ib = {rvp.x, ry, rvp.width, row_h_r, gishur_attach_idx_invalid(), 0U};
-            bool hov = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &rvp) &&
-                       mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ib);
+            bool hov = ui->menu_cursor.owner == MZT_OVERLAY_FILES_ROOT
+                ? ui->menu_cursor.row == i
+                : mzt_point_in_box(ui->mouse_x, ui->mouse_y, &rvp) && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ib);
             bool act = (rpath != NULL && strcmp(ui->files_current_path, rpath) == 0);
             if (hov) mzt_emit_fill(ui, ID_FILES_ROOT_BTN, &ib, 4.0f, th->accent, rclip);
             gishur_box lb = {ib.x + 8.0f, ib.y, ib.width - 16.0f, ib.height, gishur_attach_idx_invalid(), 0U};
@@ -3809,7 +3856,7 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
 
     /* 7. Anchored Right-Click Context Menu */
     mzt_ctx_sync_track_flags(ui, ipc);
-    emit_context_menu(ui, vw, vh);
+    emit_context_menu(ui, ipc, vw, vh);
     if (!ui->drop.collecting && !ui->drop_notice) emit_status_notice_toast(ui, ipc, vw, vh);
 }
 
@@ -5776,7 +5823,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         mzt_emit_fill(ui, ID_MENU_STRIP, &b, 0.0f, th->chrome_elev, 0U);
         if (ui->menu_compact_menu) {
             if (mzt_find_box_ui(ui, &gf, ID_MENU_ITEM_BASE, &b)) {
-                bool is_open = (ui->open_menu_idx >= 0);
+                bool is_open = ui->compact_menu_open || ui->open_menu_idx >= 0;
                 bool hov = allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
                 if (is_open) mzt_emit_fill(ui, ID_MENU_ITEM_BASE, &b, 3.0f, th->accent, 0U);
                 else if (hov) mzt_emit_fill(ui, ID_MENU_ITEM_BASE, &b, 3.0f, th->btn_hover, 0U);
@@ -5802,6 +5849,13 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
 
     /* 2. PlayerBar */
     emit_player_bar_commands(ui, &gf, ipc, active_tr);
+    if (ui->player_focus && !mzt_has_any_overlay(ui)) {
+        gishur_box control;
+        if (mzt_ui_has_focused_text_input(ui) || !mzt_player_control_box(ui, ipc, ui->player_focus, &control))
+            ui->player_focus = 0;
+        else
+            mzt_emit_border(ui, (uint32_t)ui->player_focus, &control, 4.0f, 2.0f, ui->theme->accent, 0U);
+    }
 
     /* 3. NavigationBar */
     if (cfg->show_nav_bar && mzt_find_box_ui(ui, &gf, ID_NAV_BAR, &b)) {
@@ -6896,6 +6950,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                     /* Scrollable Track Rows Viewport */
                     float rows_top = hdr_y + table_hdr_h;
                     float rows_h = (vp.y + vp.height - footer_h) - rows_top;
+                    ui->ext_last_vp_h = vp.height - footer_h - (top_y - vp.y);
                     if (rows_h > 4.0f) {
                         gishur_box rvp = {content_x, rows_top, content_w, rows_h, gishur_attach_idx_invalid(), 0U};
                         uint16_t rclip = mzt_push_clip(ui, &rvp);
@@ -8436,7 +8491,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 if (is_cur) {
                     mzt_emit_fill_xywh(ui, (uint32_t)rrid, b.x + 1.0f, b.y, 3.5f, b.height, 0.0f, th->ok_green, rq_clip);
                 }
-                if (queue_focused && focus_row == (size_t)qi) {
+                if (!ui->player_focus && queue_focused && focus_row == (size_t)qi) {
                     gishur_box focus_box = b;
                     focus_box.x += 5.0f;
                     focus_box.width -= 6.0f;

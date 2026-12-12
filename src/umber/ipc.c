@@ -1739,6 +1739,8 @@ static void apply_scan_config(mzt_ipc_state *s, const mzt_json *config) {
     copy_str(s->scan_power, sizeof(s->scan_power), mzt_json_str(mzt_json_get(config, "power"), "balanced"));
 }
 
+static void apply_stop_after_reply(mzt_ipc *c, const mzt_json *msg);
+
 static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mzt_json *envelope_msg) {
     if ((status_obj == NULL || status_obj->type != MZT_JSON_OBJECT) &&
         (envelope_msg == NULL || envelope_msg->type != MZT_JSON_OBJECT)) {
@@ -1925,13 +1927,7 @@ static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mz
     }
 
     const mzt_json *sa = mzt_json_get(status_obj, "stop_after");
-    if (sa != NULL && sa->type == MZT_JSON_OBJECT) {
-        s->stop_after_active = mzt_json_bool(mzt_json_get(sa, "active"), false);
-        copy_str(s->stop_after_kind, sizeof(s->stop_after_kind),
-                 mzt_json_str(mzt_json_get(sa, "kind"), "none"));
-        s->stop_after_remaining_ms = mzt_json_i64(mzt_json_get(sa, "remaining_ms"), 0);
-        s->stop_after_remaining_tracks = (int)mzt_json_i64(mzt_json_get(sa, "remaining_tracks"), 0);
-    }
+    if (sa != NULL && sa->type == MZT_JSON_OBJECT) apply_stop_after_reply(c, sa);
 
     const int64_t old_playlist_id = s->queue_source_playlist_id;
     char old_source_core[sizeof(s->queue_source_core_id)];
@@ -3959,35 +3955,30 @@ static void apply_stop_after_reply(mzt_ipc *c, const mzt_json *msg) {
     int count = (int)mzt_json_i64(mzt_json_get(msg, "count"),
                                   mzt_json_i64(mzt_json_get(msg, "tracks"),
                                                mzt_json_i64(mzt_json_get(msg, "remaining_tracks"), 0)));
-    if (mode != NULL && mode[0] != '\0') {
+    /* Playback deltas carry the broad kind. A command reply also identifies
+     * the specific completion rule selected by the listener. */
+    if (mode && *mode) {
         copy_str(s->stop_after_mode, sizeof(s->stop_after_mode), mode);
-        s->stop_after_active = (strcasecmp(mode, "off") != 0 && strcasecmp(mode, "none") != 0);
-    } else if (kind != NULL && kind[0] != '\0') {
-        if (strcasecmp(kind, "none") == 0) copy_str(s->stop_after_mode, sizeof(s->stop_after_mode), "off");
-        else if (strcasecmp(kind, "completions") == 0) {
-            copy_str(s->stop_after_mode, sizeof(s->stop_after_mode), count <= 1 ? "current_track" : "after_n");
-        } else {
-            copy_str(s->stop_after_mode, sizeof(s->stop_after_mode), kind);
-        }
-        s->stop_after_active = (strcasecmp(kind, "none") != 0);
-    } else {
-        s->stop_after_active = mzt_json_bool(mzt_json_get(msg, "active"), false);
-        if (!s->stop_after_active) copy_str(s->stop_after_mode, sizeof(s->stop_after_mode), "off");
+    } else if (kind && strcasecmp(kind, "completions") == 0) {
+        if (strcmp(s->stop_after_mode, "album") && strcmp(s->stop_after_mode, "end"))
+            copy_str(s->stop_after_mode, sizeof(s->stop_after_mode), count <= 1 ? "current" : "count");
+    } else if (kind && *kind) {
+        copy_str(s->stop_after_mode, sizeof(s->stop_after_mode), kind);
     }
-    if (count > 0) s->stop_after_tracks = count;
-    if (mzt_json_get(msg, "remaining_tracks") != NULL) {
-        s->stop_after_remaining_tracks = (int)mzt_json_i64(mzt_json_get(msg, "remaining_tracks"), 0);
-    }
-    if (mzt_json_get(msg, "remaining_ms") != NULL) {
-        s->stop_after_remaining_ms = mzt_json_i64(mzt_json_get(msg, "remaining_ms"), 0);
-    }
-    if (strcasecmp(s->stop_after_mode, "minutes") == 0) {
-        int rem_m = (int)mzt_json_i64(mzt_json_get(msg, "remaining"), 0);
-        if (rem_m <= 0 && s->stop_after_remaining_ms > 0) {
-            rem_m = (int)((s->stop_after_remaining_ms + 59999LL) / 60000LL);
-        }
-        if (rem_m > 0) s->stop_after_minutes = rem_m;
-    }
+    s->stop_after_active = mzt_json_bool(mzt_json_get(msg, "active"),
+        s->stop_after_mode[0] && strcasecmp(s->stop_after_mode, "off") && strcasecmp(s->stop_after_mode, "none"));
+    if (!s->stop_after_active) copy_str(s->stop_after_mode, sizeof(s->stop_after_mode), "off");
+    const bool minutes = strcasecmp(s->stop_after_mode, "minutes") == 0;
+    copy_str(s->stop_after_kind, sizeof(s->stop_after_kind),
+             !s->stop_after_active ? "none" : minutes ? "minutes" : "completions");
+    s->stop_after_remaining_tracks = s->stop_after_active && !minutes ? count : 0;
+    s->stop_after_tracks = s->stop_after_remaining_tracks;
+    s->stop_after_remaining_ms = minutes ? mzt_json_i64(mzt_json_get(msg, "remaining_ms"), 0) : 0;
+    s->stop_after_deadline_ms = s->stop_after_remaining_ms > 0
+        ? ipc_now_ms() + (double)s->stop_after_remaining_ms : 0.0;
+    s->stop_after_minutes = minutes ? (int)mzt_json_i64(mzt_json_get(msg, "remaining"), 0) : 0;
+    if (s->stop_after_minutes <= 0 && s->stop_after_remaining_ms > 0)
+        s->stop_after_minutes = (int)fmin(MZT_STOP_MAX_MINUTES, ceil((double)s->stop_after_remaining_ms / 60000.0));
 }
 
 static void apply_artwork_cache_reply(mzt_ipc *c, const mzt_json *msg) {
@@ -7372,6 +7363,9 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.play_next_boundary_known = false;
     c->st.dsd_prompt_id = 0ULL;
     c->st.dsd_deadline_ms = 0;
+    c->st.stop_after_active = false;
+    c->st.stop_after_loaded = false;
+    c->st.stop_after_deadline_ms = 0.0;
     c->st.output_warning[0] = '\0';
     c->st.stalled_occurrence_id[0] = '\0';
     c->st.stall_message[0] = '\0';
@@ -9089,21 +9083,6 @@ bool mzt_ipc_play_file(mzt_ipc *c, const char *path) {
     char args[1200];
     snprintf(args, sizeof(args), "{\"path\":%s}", qpath);
     return send_simple_action(c, "play-file", args, REQ_ACTION);
-}
-
-bool mzt_ipc_stop_after_set(mzt_ipc *c, const char *kind, int value) {
-    if (c == NULL || kind == NULL || kind[0] == '\0') return false;
-    if (c->st.conn == MZT_CONN_DEMO) {
-        c->st.stop_after_active = (strcmp(kind, "none") != 0);
-        copy_str(c->st.stop_after_kind, sizeof(c->st.stop_after_kind), kind);
-        c->st.state_version++;
-        return true;
-    }
-    char qk[64];
-    if (mzt_json_quote(kind, qk, sizeof(qk)) == 0U) return false;
-    char args[160];
-    snprintf(args, sizeof(args), "{\"kind\":%s,\"value\":%d}", qk, value);
-    return send_simple_action(c, "stop-after-set", args, REQ_ACTION);
 }
 
 bool mzt_ipc_set_autoplay(mzt_ipc *c, bool enabled) {
@@ -12570,21 +12549,31 @@ bool mzt_ipc_stop_after_status(mzt_ipc *c) {
 
 bool mzt_ipc_stop_after_set_mode(mzt_ipc *c, const char *mode, int count) {
     if (c == NULL || mode == NULL || mode[0] == '\0') return false;
-    if (count < 1) count = 1;
     const char *wire_mode = mode;
     if (strcasecmp(mode, "current_track") == 0) wire_mode = "current";
     else if (strcasecmp(mode, "after_n") == 0) wire_mode = "count";
     else if (strcasecmp(mode, "current_album") == 0) wire_mode = "album";
     else if (strcasecmp(mode, "end_of_queue") == 0) wire_mode = "end";
-    if (c->st.conn != MZT_CONN_CONNECTED) {
+    const bool minutes = strcasecmp(wire_mode, "minutes") == 0;
+    const bool songs = strcasecmp(wire_mode, "count") == 0;
+    const bool off = strcasecmp(wire_mode, "off") == 0 || strcasecmp(wire_mode, "none") == 0;
+    if ((minutes && (count < 1 || count > MZT_STOP_MAX_MINUTES)) ||
+        (songs && (count < 1 || count > MZT_STOP_MAX_SONGS)) ||
+        (off && !c->st.stop_after_active)) return false;
+    if (c->st.conn == MZT_CONN_DEMO) {
+        copy_str(c->st.stop_after_kind, sizeof(c->st.stop_after_kind),
+                 off ? "none" : minutes ? "minutes" : "completions");
         copy_str(c->st.stop_after_mode, sizeof(c->st.stop_after_mode), wire_mode);
-        c->st.stop_after_active = (strcasecmp(wire_mode, "off") != 0 && strcasecmp(wire_mode, "none") != 0);
-        if (strcasecmp(wire_mode, "minutes") == 0) {
+        c->st.stop_after_active = !off;
+        if (minutes) {
             c->st.stop_after_minutes = count;
             c->st.stop_after_remaining_ms = (int64_t)count * 60000LL;
             c->st.stop_after_tracks = 0;
             c->st.stop_after_remaining_tracks = 0;
+            c->st.stop_after_deadline_ms = ipc_now_ms() + (double)c->st.stop_after_remaining_ms;
         } else {
+            c->st.stop_after_deadline_ms = 0.0;
+            c->st.stop_after_minutes = 0;
             c->st.stop_after_tracks = (strcasecmp(wire_mode, "count") == 0) ? count
                                     : (strcasecmp(wire_mode, "current") == 0 ? 1 : 0);
             c->st.stop_after_remaining_tracks = c->st.stop_after_tracks;
@@ -12593,6 +12582,7 @@ bool mzt_ipc_stop_after_set_mode(mzt_ipc *c, const char *mode, int count) {
         c->st.state_version++;
         return true;
     }
+    if (c->st.conn != MZT_CONN_CONNECTED) return false;
     mzt_jbuf jb;
     memset(&jb, 0, sizeof(jb));
     jbuf_append_raw(&jb, "{\"command\":\"stop-after-set\",\"args\":{\"mode\":");
