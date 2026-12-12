@@ -2263,15 +2263,13 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
         if (!capture && drawable && r->studio_recording_pending) {
             mzt_renderer_sync_studio_recording(r);
         }
-#else
-        bool has_studio_ov = false;
 #endif
         if (!drawable && !capture) {
             r->suppress_overlay = prev_sup;
             return true;
+#if MUZAITEN_UMBER_DEV_TOOLS
         } else if (has_studio_ov &&
                    (!r->vk_active || !mzt_studio_bridge_needs_recording(r->hook_studio))) {
-#if MUZAITEN_UMBER_DEV_TOOLS
             /* Pin-only overlays need no Vulkan record. Queue them with the frame so
              * a late or retried present draws the same card after a clean capture. */
             uint32_t cap_cmds = frame->count + 1024U;
