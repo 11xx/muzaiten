@@ -8,6 +8,7 @@
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 #include "app/StartupStorage.h"
+#include "app/TimingControl.h"
 #include "app/LegacyConversion.h"
 #include "app/LegacySource.h"
 #include <QCryptographicHash>
@@ -9091,6 +9092,12 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
             {QStringLiteral("requested"), true},
             {QStringLiteral("pid"), QCoreApplication::applicationPid()},
         };
+    }
+    if (command == QLatin1String("playback-timing")) {
+        if (args.contains(QStringLiteral("profile"))
+            && args.value(QStringLiteral("profile")).toString() != IpcSocket::profileId(m_ipcStateDir))
+            return error(QStringLiteral("The runtime owns a different profile"), QStringLiteral("wrong-profile"));
+        return TimingControl::handle(*m_ipc, command, args);
     }
     if (command == QLatin1String("diagnostic-status") || command == QLatin1String("ipc-diagnostics")) {
         return ipcDiagnosticStatus();

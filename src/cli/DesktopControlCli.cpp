@@ -1,5 +1,6 @@
 #include "cli/DesktopControlCli.h"
 #include "app/StoreGeneration.h"
+#include "app/TimingControl.h"
 #include "domain/CoreStore.h"
 #include "ipc/IpcSocket.h"
 
@@ -54,6 +55,27 @@ int printResult(const QJsonObject &result, bool json)
         std::puts(QJsonDocument(result).toJson(QJsonDocument::Indented).trimmed().constData());
     }
     return ok ? 0 : 1;
+}
+
+bool validPlaybackReply(const QJsonObject &result, const QJsonObject &args)
+{
+    if (!result.value(u"plays"_s).isArray() || result.contains(u"error"_s)) return false;
+    const auto plays = result.value(u"plays"_s).toArray();
+    const auto id = args.value(u"correlation"_s).toString();
+    const auto stage = args.value(u"wait"_s).toString();
+    if ((!id.isEmpty() || !stage.isEmpty()) && plays.size() != 1) return false;
+    if (args.value(u"last"_s).toBool() && plays.size() > 1) return false;
+    for (const auto &item : plays) {
+        const auto play = item.toObject();
+        const auto correlation = play.value(u"correlation"_s).toString();
+        if (correlation.isEmpty() || (!id.isEmpty() && correlation != id)) return false;
+        const auto rows = play.value(u"rows"_s).toArray();
+        if (rows.isEmpty()) return false;
+        if (!stage.isEmpty() && !TimingControl::reached(rows, u"stage"_s, stage,
+                                                       TimingControl::hostStage(stage)).value_or(false))
+            return false;
+    }
+    return true;
 }
 
 int peerProcess(int socket, pid_t &pid)
@@ -173,8 +195,14 @@ int runDesktopControlCli(const QString &command, QStringList arguments, bool jso
     const auto stateDir = AppPaths::stateDir(generation.profile(), false);
     QLocalSocket socket;
     const bool awaitOwner = wait && (command == u"instance" || command == u"startup");
-    if (const auto error = connectToDesktopOwner(socket, stateDir, deadline, awaitOwner); !error.isEmpty())
+    if (playback) {
+        args.insert(u"profile"_s, IpcSocket::profileId(stateDir));
+        socket.connectToServer(IpcSocket::serverPath(stateDir));
+        if (!socket.waitForConnected(static_cast<int>(deadline.remainingTime())))
+            return fail(u"No running runtime owns this profile"_s);
+    } else if (const auto error = connectToDesktopOwner(socket, stateDir, deadline, awaitOwner); !error.isEmpty()) {
         return fail(error);
+    }
     QFile stat;
     pid_t pid = 0;
     int process = -1;
@@ -193,17 +221,19 @@ int runDesktopControlCli(const QString &command, QStringList arguments, bool jso
     socket.write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
     socket.flush();
     while (!socket.canReadLine()) {
-        if (socket.waitForReadyRead(static_cast<int>(deadline.remainingTime()))) continue;
-        if (deadline.hasExpired()) return fail(u"Timed out waiting for the desktop"_s);
+        if (!deadline.hasExpired() && socket.waitForReadyRead(static_cast<int>(deadline.remainingTime()))) continue;
+        if (deadline.hasExpired())
+            return fail(playback ? u"Timed out waiting for playback timing"_s : u"Timed out waiting for the desktop"_s);
         break;
     }
     QJsonObject result;
     if (socket.canReadLine()) {
         result = QJsonDocument::fromJson(socket.readLine()).object();
-        if (!result.contains(u"ok"_s)) return fail(u"Invalid desktop reply"_s);
+        if (!result.value(u"ok"_s).isBool()) return fail(playback ? u"Invalid runtime reply"_s : u"Invalid desktop reply"_s);
         if (!result.value(u"ok"_s).toBool()) return printResult(result, json);
+        if (playback && !validPlaybackReply(result, args)) return fail(u"Invalid playback timing reply"_s);
     } else if (process < 0) {
-        return fail(u"Desktop disconnected before replying"_s);
+        return fail(playback ? u"Runtime disconnected before replying"_s : u"Desktop disconnected before replying"_s);
     }
     if (process >= 0) {
         pollfd event{process, POLLIN, 0};

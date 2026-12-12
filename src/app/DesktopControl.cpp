@@ -1,4 +1,5 @@
 #include "app/DesktopControl.h"
+#include "app/TimingControl.h"
 #include "core/RuntimeIdentity.h"
 #include "core/TimingHistory.h"
 #include "ipc/IpcPolicy.h"
@@ -6,7 +7,6 @@
 #include "playback/SilentOutput.h"
 #include <QCoreApplication>
 #include <QJsonArray>
-#include <QSet>
 #include <QTimer>
 #include <memory>
 #include <optional>
@@ -15,27 +15,6 @@ using namespace Qt::StringLiterals;
 
 namespace {
 QJsonObject error(const QString &message) { return {{u"error"_s, message}}; }
-
-bool hostStage(const QString &name)
-{
-    static const QSet<QString> names{u"play-request"_s, u"resolve-link"_s, u"resolve-dispatch"_s, u"resolve-reply"_s,
-        u"lease-link"_s, u"handle-accepted"_s, u"durable-start-submitted"_s, u"durable-start-committed"_s,
-        u"store-observation-done"_s, u"track-presented"_s, u"pipeline-ready"_s,
-        u"backend-open"_s, u"source-headers"_s, u"source-first-buffer"_s,
-        u"resume-request"_s, u"preroll"_s, u"first-audio-rendered"_s,
-        u"previous-source-retired"_s};
-    return names.contains(name);
-}
-
-std::optional<bool> reached(const QJsonArray &rows, const QString &field, const QString &name, bool hostOnly = false)
-{
-    for (auto it = rows.end(); it != rows.begin();) {
-        const auto row = (*--it).toObject();
-        if (hostOnly && row.value(u"process"_s) != u"host"_s) continue;
-        if (row.value(field).toString() == name) return row.value(u"ok"_s).toBool();
-    }
-    return {};
-}
 }
 
 DesktopControl::DesktopControl(QString stateDir, QString generation)
@@ -112,7 +91,7 @@ QJsonObject DesktopControl::handle(const QString &command, const QJsonObject &ar
     if (command == u"instance") {
         QJsonObject out{{u"pid"_s, QCoreApplication::applicationPid()}, {u"profile"_s, IpcSocket::profileId(m_stateDir)},
             {u"version"_s, QCoreApplication::applicationVersion()},
-            {u"startup_complete"_s, reached(history.timeline(), u"phase"_s, u"runtime_ready"_s).value_or(false)},
+            {u"startup_complete"_s, TimingControl::reached(history.timeline(), u"phase"_s, u"runtime_ready"_s).value_or(false)},
             {u"null_sink"_s, clockedNullOutput()},
             {u"tray_icon"_s, QCoreApplication::instance()->property("muzaiten.trayEnabled").toBool()},
             {u"remote_runtime"_s, m_remoteRuntime}};
@@ -201,60 +180,5 @@ QJsonObject DesktopControl::handle(const QString &command, const QJsonObject &ar
     }
     if (command != u"startup" && command != u"playback-timing") return error(u"Unknown desktop control command"_s);
 
-    const auto stage = args.value(u"wait"_s).toString();
-    const auto timeout = args.value(u"timeout_ms"_s).toInt(5000);
-    if (timeout < 0 || timeout > 3600000) return error(u"Invalid timeout"_s);
-    auto snapshot = [&history, command, stage, args, id = args.value(u"correlation"_s).toString()]() mutable
-        -> std::optional<QJsonObject> {
-        QJsonObject result;
-        QJsonArray rows;
-        const bool startup = command == u"startup";
-        if (startup) {
-            rows = history.timeline();
-            result.insert(u"phases"_s, rows);
-        } else {
-            result = history.playback(id, args.value(u"last"_s).toBool() || !stage.isEmpty());
-            const auto plays = result.value(u"plays"_s).toArray();
-            if (!plays.isEmpty()) {
-                const auto play = plays.last().toObject();
-                id = play.value(u"correlation"_s).toString();
-                rows = play.value(u"rows"_s).toArray();
-            } else if (!id.isEmpty()) {
-                return error(u"Playback correlation is unavailable"_s);
-            }
-        }
-        if (!stage.isEmpty()) {
-            const auto ok = reached(rows, startup ? u"phase"_s : u"stage"_s, stage, !startup && hostStage(stage));
-            if (!ok) return {};
-            if (!*ok) result.insert(u"error"_s, u"Timing stage failed"_s);
-        }
-        return result;
-    };
-    if (auto value = snapshot()) return *value;
-
-    auto *timer = new QTimer(m_server.requester());
-    timer->setTimerType(Qt::PreciseTimer);
-    timer->setSingleShot(true);
-    const auto reply = m_server.deferReply([timer] { timer->deleteLater(); });
-    if (!reply) {
-        timer->deleteLater();
-        return error(u"Deferred IPC reply is unavailable"_s);
-    }
-    const auto finish = [timer, reply](QJsonObject result) {
-        if (!timer->isActive()) return;
-        timer->stop();
-        timer->deleteLater();
-        reply(result);
-    };
-    connect(&history, &TimingHistory::changed, timer, [snapshot, finish]() mutable {
-        if (auto value = snapshot()) finish(*value);
-    }, Qt::QueuedConnection);
-    connect(timer, &QTimer::timeout, timer, [timer, reply] {
-        timer->deleteLater();
-        reply(error(u"Timed out waiting for timing stage"_s));
-    });
-    timer->start(timeout);
-    // Cover a worker recording a stage between the first lookup and subscribing.
-    if (auto value = snapshot()) finish(*value);
-    return {};
+    return TimingControl::handle(m_server, command, args);
 }

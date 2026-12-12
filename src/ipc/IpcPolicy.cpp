@@ -120,6 +120,7 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
     }
 
     if (command == QLatin1String("diagnostic-status")
+        || command == QLatin1String("playback-timing")
         || command == QLatin1String("ipc-diagnostics")
         || command == QLatin1String("extensions-log")
         || command == QLatin1String("extensions-status")
