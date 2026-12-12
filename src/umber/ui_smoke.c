@@ -5383,14 +5383,14 @@ static bool smoke_text_optics(mzt_renderer *rnd, bool dark) {
         umber_text_optics pop = umber_cpu_text_optics_get(popout);
         if (popout == mzt_renderer_cpu(rnd) ||
             pop.gamma != drawn.gamma || pop.contrast != drawn.contrast) {
-            fprintf(stderr, "smoke: Studio CPU fallback did not follow the host palette\n");
+            fprintf(stderr, "smoke: Studio CPU fallback differs from the host text settings\n");
             return false;
         }
     }
 #endif
     if (drawn.gamma != measured.gamma || drawn.contrast != measured.contrast ||
-        (!getenv("MUZAITEN_TEXT_GAMMA") && drawn.gamma != (dark ? 1.0f : 1.6f)) ||
-        (!getenv("MUZAITEN_TEXT_CONTRAST") && drawn.contrast != (dark ? 0.0f : 0.35f))) {
+        (!getenv("MUZAITEN_TEXT_GAMMA") && drawn.gamma != 1.6f) ||
+        (!getenv("MUZAITEN_TEXT_CONTRAST") && drawn.contrast != 0.35f)) {
         fprintf(stderr, "smoke: %s text optics draw=(%.3f,%.3f) measure=(%.3f,%.3f)\n",
                 dark ? "dark" : "light", drawn.gamma, drawn.contrast, measured.gamma, measured.contrast);
         return false;

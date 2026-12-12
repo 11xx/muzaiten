@@ -70,9 +70,9 @@
 
 ### Changed
 
-- Umber uses neutral text contrast and gamma in dark mode, follows system
-  theme changes, and supports quarter-pixel glyph placement on CPU and Vulkan.
-  Dark playing rows use neutral album and artist text until selected.
+- Umber uses quarter-pixel text placement on CPU and Vulkan with consistent
+  edge contrast across light and dark themes. In dark mode, album and artist
+  text on the playing row stays neutral until selected.
 
 - Umber Track Info automatically scrolls long fields and file paths after
   a three-second rest, including while paused. Hover reveals the full value.

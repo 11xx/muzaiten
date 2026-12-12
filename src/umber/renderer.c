@@ -68,12 +68,11 @@ static float optics_override(const char *name, float lo, float hi, float fallbac
     return *end == '\0' ? value : fallback;
 }
 
-static umber_text_optics resolve_text_optics(bool dark) {
-    umber_text_optics opt = dark ? (umber_text_optics){.gamma = 1.0f, .contrast = 0.0f}
-                                 : umber_text_optics_default();
-    opt.gamma = optics_override("MUZAITEN_TEXT_GAMMA", 1.0f, 3.0f, opt.gamma);
-    opt.contrast = optics_override("MUZAITEN_TEXT_CONTRAST", 0.0f, 1.0f, opt.contrast);
-    return opt;
+static umber_text_optics resolve_text_optics(void) {
+    return (umber_text_optics){
+        .gamma = optics_override("MUZAITEN_TEXT_GAMMA", 1.0f, 3.0f, 1.6f),
+        .contrast = optics_override("MUZAITEN_TEXT_CONTRAST", 0.0f, 1.0f, 0.35f),
+    };
 }
 
 static void init_core_text(umber *core, umber_text_optics optics) {
@@ -559,7 +558,6 @@ struct mzt_renderer {
     ush_host *host;
     ush_present_mode present_mode;
     umber_text_optics text_optics;
-    bool text_dark;
     bool image_backpressured;
     bool studio_retry;
 
@@ -889,7 +887,7 @@ ush_host_config mzt_renderer_default_host_config(int width, int height, mzt_back
         hcfg.enable_governor = true;
     }
     hcfg.frame_budget_ns = UINT64_C(1000000);
-    hcfg.text_optics = resolve_text_optics(false);
+    hcfg.text_optics = resolve_text_optics();
     return hcfg;
 }
 
@@ -918,22 +916,6 @@ double mzt_renderer_refresh_hz(const mzt_renderer *r) {
     }
     if (hz > 360.0) hz = 360.0;
     return hz;
-}
-
-void mzt_renderer_set_text_dark(mzt_renderer *r, bool dark) {
-    if (!r || r->text_dark == dark) return;
-    r->text_dark = dark;
-    r->text_optics = resolve_text_optics(dark);
-    if (r->host) {
-        ush_host_set_text_optics(r->host, r->text_optics);
-    } else {
-        umber_set_text_optics(r->measure_core, r->text_optics);
-        if (r->vk_core) umber_set_text_optics(r->vk_core, r->text_optics);
-        if (r->cpu) umber_cpu_set_text_optics(r->cpu, r->text_optics);
-    }
-#if MUZAITEN_UMBER_DEV_TOOLS
-    if (r->studio_cpu) umber_cpu_set_text_optics(r->studio_cpu, r->text_optics);
-#endif
 }
 
 umber_text_optics mzt_renderer_text_optics(const mzt_renderer *r) {
@@ -1399,7 +1381,7 @@ mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
     r->viewport_h = (float)r->logical_h;
     r->geometry_gen = UINT64_C(1);
     r->present_mode = resolve_present_mode();
-    r->text_optics = resolve_text_optics(false);
+    r->text_optics = resolve_text_optics();
     r->governor_enabled = resolve_governor_enabled();
     r->last_logged_glass_mode = (int)UMBER_GLASS_FULL;
     umber_gate_governor_config gcfg = umber_gate_governor_default_config();

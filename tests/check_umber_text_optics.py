@@ -1,4 +1,4 @@
-"""Compare offscreen CPU text rendering with explicit per-palette references.
+"""Compare offscreen CPU text rendering with explicit references across palettes.
 
 Run with python3 tests/check_umber_text_optics.py build/muzaiten-umber.
 """
@@ -29,11 +29,11 @@ def check(binary, base):
         assert f"optics=(gamma={expected[0]:.2f},contrast={expected[1]:.2f})" in run.stderr, run.stderr
         return image.read_bytes()
 
-    light, dark = (1.6, 0.35), (1.0, 0.0)
-    for theme, defaults, opposite in (("light", light, dark), ("dark", dark, light)):
+    defaults, neutral = (1.6, 0.35), (1.0, 0.0)
+    for theme in ("light", "dark"):
         reference = capture(theme, defaults, *map(str, defaults))
         assert capture(theme, defaults) == reference
-        assert capture(theme, opposite, *map(str, opposite)) != reference
+        assert capture(theme, neutral, *map(str, neutral)) != reference
         assert capture(theme, defaults, "nan", "1.1") == reference
         assert capture(theme, defaults, "3.1", "-0.1") == reference
         assert capture(theme, defaults, "2.2junk", "0.8px") == reference

@@ -114,7 +114,6 @@ ush_host_config mzt_renderer_default_host_config(int width, int height, mzt_back
 struct ush_host;
 struct umber_cpu;
 
-void mzt_renderer_set_text_dark(mzt_renderer *r, bool dark);
 umber_text_optics mzt_renderer_text_optics(const mzt_renderer *r);
 int mzt_renderer_face_count(const mzt_renderer *r);
 const umber_face *mzt_renderer_faces(const mzt_renderer *r, size_t *out_count);

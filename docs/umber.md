@@ -278,12 +278,12 @@ spaces, punctuation and literal text.
 
 Look and feel live in `.skin` files under `$XDG_CONFIG_HOME/muzaiten/skins/`, completely separate from `.layout` workspace structure. Built-in themes provide Adwaita-matched `light` and `dark` palettes, toggleable at any time with `Ctrl+Shift+T` or `Settings > Light / Dark theme`.
 
-Text rendering follows the active palette, including changes while using `--theme system`.
-Light uses gamma 1.6 and contrast 0.35. Dark uses gamma 1 and contrast 0 to preserve
-the original glyph coverage. Set `MUZAITEN_TEXT_GAMMA` (1 to 3) or
-`MUZAITEN_TEXT_CONTRAST` (0 to 1) to override either value across themes.
-Invalid values fall back to the palette default for that setting. Compatible
-Umber builds place glyphs at quarter-pixel intervals horizontally.
+The light and dark palettes use the same text settings on CPU and Vulkan.
+Native outline glyphs use quarter-pixel horizontal placement on compatible
+Umber builds. Gamma defaults to 1.6 and contrast to 0.35. Set
+`MUZAITEN_TEXT_GAMMA` (1 to 3) or `MUZAITEN_TEXT_CONTRAST` (0 to 1) to override
+either setting. An invalid override falls back to that setting's default.
+In dark mode, the playing row uses neutral metadata text until selected.
 
 `.skin` files use a flat Mahaf-style `[section]` format (`[light]`, `[dark]`, `[geometry]`, `[type]`, `[radius]`, `[border]`, `[shadow]`, `[motion]`) with `#` comments and whitespace-separated `key prop val` entries (no `=` and no scripting):
 
