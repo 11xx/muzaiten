@@ -51,7 +51,22 @@ diagnostic naming the source and allowed values (`qt`, `umber`) to `stderr`
 and exits with code `2` without falling back. The launcher locates the chosen
 executable (`muzaiten-desktop` or `muzaiten-umber`) beside `muzaiten` first,
 then on `PATH`, exiting with code `1` if it is missing. Profile flags and
-remaining GUI flags are forwarded unchanged.
+remaining GUI flags are forwarded unchanged for ordinary launches.
+
+Both desktops accept `--verbose`, `--no-tray`, `--version` and
+`--runtime-socket PATH`. An explicit socket selects an existing runtime.
+Neither desktop starts one at that path.
+
+- **Qt only** accepts `--check-storage` to inspect storage as JSON and exit
+  without starting services. Use `--attach-runtime` to require a standalone
+  runtime for the profile. Add `--start-runtime` to start it if absent.
+  The forced tray option `--tray`, startup probe (`--startup-probe` with
+  `--samples N`, `--input` or `--json`) and recovery options
+  (`--legacy-adoption`, `--checkpoint-restore`, `--recovery-folder PATH`)
+  also require Qt.
+- **Umber only** accepts `--no-start-runtime` to disable automatic startup
+  when the profile runtime is absent. It still checks for an existing
+  desktop. `--socket PATH` is an alias for `--runtime-socket PATH`.
 
 `status` adds an `output:` line when the chosen output is missing (waiting,
 or playing through the system output) or cannot be used by the transport.
@@ -161,16 +176,16 @@ output, and `playback-timing --json` failed rows (`reason`) using fixed codes
 `position_restore_failed`, `decode_error`, `playback_error`). A `needs-update` banner carries the extension ID, a
 compatibility reason and the missing protocol or allowlisted feature names. It excludes paths, URLs, account
 identifiers and credentials. `instance --json` includes `tray_icon`; an
-offscreen desktop or one launched with `muzaiten gui --no-tray` has no tray
-icon. `muzaiten gui --tray` explicitly creates the tray interface for an
+offscreen Qt desktop or either desktop launched with `--no-tray` has no tray
+icon. `muzaiten gui --ui qt --tray` explicitly creates the tray interface for an
 offscreen run that needs it. Closing a window without a tray quits the desktop
 cleanly. `muzaiten extensions-log EXTENSION_ID --json` returns the helper's
 recent diagnostic events. Each entry contains a fixed event name and may include a recognized refusal reason. `muzaiten extensions status EXTENSION_ID
 --json` includes `diagnostic_count`. Diagnostics are bounded in memory and
 are cleared when the desktop exits.
 
-`muzaiten gui --startup-probe --samples 3 --json` launches three Qt desktop
-(`--ui qt`) processes in sequence. Each waits for runtime and frame readiness,
+`muzaiten gui --ui qt --startup-probe --samples 3 --json` launches three Qt
+desktop processes in sequence. Each waits for runtime and frame readiness,
 records the same startup phases as `muzaiten startup`, and exits through normal
 shutdown. The result includes every sample and the median `runtime_ready`
 time in milliseconds. Add `--input` to post a synthetic navigation input and
@@ -297,7 +312,7 @@ The desktop offers **Settings → Legacy library adoption…** for ordinary and
 isolated installations. The
 player closes before the adoption dialog opens. To open the dialog directly
 with your player already closed, use `muzaiten --state-root /path/to/profile
---legacy-adoption`. The dialog uses the same offline operations as the CLI.
+gui --ui qt --legacy-adoption`. The dialog uses the same offline operations as the CLI.
 
 Close Muzaiten and tools that might access its databases. Run the offline
 inspection against your legacy profile or a verified copy you own. Use
@@ -522,7 +537,7 @@ default; pass `--no-wait` to return immediately or `--timeout MS` to adjust the
 wait deadline).
 
 When a standalone headless `muzaiten-runtime` owns a profile, launching
-`muzaiten gui` (or `muzaiten-desktop`) automatically attaches a remote desktop
+`muzaiten gui --ui qt` (or `muzaiten-desktop`) automatically attaches a remote desktop
 client over `RuntimeIpcClient` without opening the profile's SQLite stores or
 taking `muzaiten.lock`. The desktop acquires only the separate per-profile
 `desktop.lock` and desktop control socket so a second desktop launch raises the
@@ -1190,7 +1205,8 @@ process by setting `MUZAITEN_STATE_ROOT` to the profile and
 An ordinary split-XDG installation opens its selected generation automatically
 on launch without setting `MUZAITEN_STATE_ROOT` or `MUZAITEN_STORE_GENERATION`.
 To preview and activate a closed ordinary or isolated installation from the
-desktop dialog without starting the player, run `muzaiten gui --checkpoint-restore`
+desktop dialog without starting the player, run
+`muzaiten gui --ui qt --checkpoint-restore`
 (optionally with `--recovery-folder /path/to/recovery`).
 
 To inspect a single surviving `core.sqlite` or `history.sqlite` file against a

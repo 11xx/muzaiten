@@ -983,6 +983,8 @@
 - Refuse stale moves, incomplete Queue and playlist pastes, partial Search
   batches and attempts to replace the Queue with an unavailable playlist.
 - Preserve the selected skin when reopening and saving a workspace.
+- `muzaiten gui --help` distinguishes shared options from Qt-only and
+  Umber-only options and explains when each desktop starts a runtime.
 
 - Quitting during startup preserves saved playback, queue and pending
   extension reports. Source index reuse checks the committed catalogue

@@ -265,6 +265,46 @@ class GuiLauncherTest(unittest.TestCase):
         self.assertIn("muzaiten.conf", res.stdout)
         self.assertFalse(self.record.exists())
 
+    def test_gui_help_scopes_flags_by_frontend(self) -> None:
+        res = self.run_cli("gui", "--ui", "umber", "--help")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(self.record.exists())
+        sections = {}
+        heading = ""
+        for line in res.stdout.splitlines():
+            if line.endswith(":") and not line.startswith(" "):
+                heading = line[:-1]
+            elif line.startswith("  --"):
+                sections.setdefault(line.split()[0], []).append(heading)
+
+        expected = {
+            "Qt and Umber": ("--verbose", "--no-tray", "--runtime-socket", "--version"),
+            "Qt only": (
+                "--check-storage", "--tray", "--attach-runtime", "--start-runtime",
+                "--startup-probe", "--samples", "--input", "--json",
+                "--legacy-adoption", "--checkpoint-restore", "--recovery-folder",
+            ),
+            "Umber only": ("--no-start-runtime", "--socket"),
+        }
+        for scope, flags in expected.items():
+            for flag in flags:
+                with self.subTest(flag=flag):
+                    self.assertEqual(sections.get(flag), [scope])
+
+    def test_gui_forwards_frontend_options_without_translation(self) -> None:
+        for target in ("qt", "umber"):
+            for flags in (
+                ["--check-storage"], ["--tray"], ["--attach-runtime", "--start-runtime"],
+                ["--no-tray", "--runtime-socket", str(self.root / "runtime socket")],
+                ["--no-start-runtime"],
+            ):
+                with self.subTest(target=target, flags=flags):
+                    res = self.run_cli("gui", "--ui", target, *flags)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    data = self.read_launch()
+                    self.assertEqual(data["target"], target)
+                    self.assertEqual(data["args"], flags)
+
     def test_non_gui_command_rejects_ui_flag(self) -> None:
         for argv in (("status", "--ui", "umber"), ("--ui=umber", "status"), ("--ui", "umber")):
             res = self.run_cli(*argv)

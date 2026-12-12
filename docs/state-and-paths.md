@@ -323,8 +323,8 @@ precedence over the config file.
 
 ## Diagnostics
 
-`muzaiten gui --check-storage` prints a `muzaiten-storage-health/1` JSON report and
-exits without starting services or creating database files. It honors the same
+`muzaiten gui --ui qt --check-storage` prints a `muzaiten-storage-health/1` JSON
+report and exits without starting services or creating database files. It honors the same
 path overrides and can create their parent directories. Exit 0 means preflight
 passed (`ready` or `degraded` for optional-store warnings); exit 2 means a
 required store failed. The check verifies access, schema versions and the
