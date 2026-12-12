@@ -1084,6 +1084,7 @@ typedef struct mzt_history_pane {
     mzt_history_scroll tabs[2];
     ush_selection *selection;
     int64_t drawn_query_serial;
+    uint64_t drawn_scrobblers_revision;
     char (*destinations)[96];
     int destination_count;
     int destination_cap;

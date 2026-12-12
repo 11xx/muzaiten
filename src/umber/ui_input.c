@@ -8142,6 +8142,8 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             return true;
         }
         if (ui->dlg.active != MZT_DLG_NONE) {
+            if (ui->dlg.active == MZT_DLG_CONFIRM_ACTION &&
+                ui->dlg.confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER && ev->button.clicks > 1) return true;
             (void)mzt_dialogs_handle_pointer_down(ui, mx, my, ipc, win);
             return true;
         }

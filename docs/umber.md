@@ -448,6 +448,16 @@ credentials between storage backends.
 
 
 - **Dual History and Scrobblers presentation:** clicking `History` in the NavigationBar opens the tabbed in-window workspace view (`Listening History` and `Scrobblers`), while selecting `History > Listening history...` or `History > Scrobblers > Manage scrobblers...` from the Menu bar opens the same tabbed UI as an in-window Umber modal overlay. Both surfaces share live runtime IPC controls: a sticky multi-select `Destination` filter menu, footer actions (`Scrobble selected`, `Forget track's listening behavior...`, `Retry pending`, `Clear backlog`, `Refresh`), inline-editable Scrobbler Name and URL fields, `Add server...`, `Last.fm API settings...`, offline-mode toggling, credentials and connection testing, pending counts, and listening-history backfill controls.
+- In either **Scrobblers** tab, click the trash icon beside a custom server
+  to review its name and pending listen count. **Remove** permanently discards
+  those pending listens, the server’s delivery records and any saved access
+  token. Your local listening history stays intact. To pause delivery and
+  keep the server, turn off its switch instead. Built-in destinations cannot
+  be removed.
+- **Cancel** is selected when the prompt opens. Press Enter or Escape to
+  cancel, or use Tab to select **Remove** and Enter to confirm. If the server
+  changes or the runtime reconnects, check the destination again before
+  retrying. Wait for the runtime to confirm removal.
 - History loads when either surface opens or the active tab changes. The
   destination filter matches listens associated with any checked destination
   before paging through the results. Use `Refresh` to retry a failed history
@@ -566,7 +576,7 @@ for the visible items.
 | Queue & transport extras | `queue-play-next`, `queue-deduplicate`, `queue-collapse-play-next`, `queue-set-autoplay`, `queue-set-live-mirror`, `queue-load-more`, `queue-playlist-diff`, `queue-playlist-sync`, `stop-after-set`, `shuffle-percent` (alongside v1 transport, `queue`, `queue-slice`, `repeat`, `shuffle`, `undo`/`redo`) |
 | Playlists & queue snapshots | `playlists-list`, `playlist-tracks`, `playlist-create`, `playlist-rename`, `playlist-delete`, `playlist-add-items`, `playlist-remove-items`, `playlist-reorder-items`, `playlist-play`, `playlist-enqueue`, `queue-snapshots-list`, `queue-snapshot-tracks`, `queue-snapshot-restore`, `queue-snapshot-save-as`, `queue-snapshots-remove` |
 | Files | `files-roots`, `files-list`, `files-import-directory` |
-| History & scrobblers | `history-list`, `history-stats`, `history-scrobble-selected`, `history-forget-behavior`, `scrobblers-status`, `scrobblers-set-offline`, `scrobbler-retry-pending`, `scrobbler-clear-backlog` |
+| History & scrobblers | `history-list`, `history-stats`, `history-scrobble-selected`, `history-forget-behavior`, `scrobblers-status`, `scrobblers-set-offline`, `scrobbler-remove`, `scrobbler-retry-pending`, `scrobbler-clear-backlog` |
 | Legacy settings export | `ui-legacy-settings-export` (read-only snapshot of Qt `state.sqlite` keybind and view settings for one-time client migration) |
 | Ratings & track flags | `rate-album`, `track-flags-get`, `track-flags-set` (alongside `rate` and track preferences) |
 | Extensions catalogue, sign-in & vault | `extension-catalogue-open`, `extension-catalogue-browse`, `extension-catalogue-search`, `extension-catalogue-detail`, `extension-catalogue-close`, `extension-catalogue-action`, `extension-catalogue-direct-action`, `extension-accounts-list`, `extension-account-switch`, `extension-signin-begin`, `extension-signin-view`, `extension-signin-answer`, `extension-signin-launch`, `extension-signin-cancel`, `extension-vault-status`, `extension-vault-select-backend`, `extension-vault-open`, `extension-vault-lock` |

@@ -258,6 +258,7 @@ typedef struct mzt_scrobbler_dest {
     bool authenticated;
     bool reserved;
     bool token_set;
+    bool removal_incomplete;
     int queued_count;
     int pending;
     int sent;
@@ -1129,6 +1130,8 @@ typedef struct mzt_ipc_state {
     size_t scrobbler_cap;
     bool scrobblers_offline;
     bool scrobblers_loaded;
+    uint64_t scrobblers_revision;
+    bool scrobbler_removal_pending;
     mzt_scrobbler_backfill scrobbler_backfill;
     int scrobble_percent;
     int scrobble_min_secs;
@@ -1521,6 +1524,8 @@ bool mzt_ipc_start_extension_radio(mzt_ipc *c, const char *occurrence,
 bool mzt_ipc_open_track_entity(mzt_ipc *c, const char *occurrence, bool album,
                                const mzt_entity_link *link);
 bool mzt_ipc_search_rebuild_index(mzt_ipc *c);
+bool mzt_scrobbler_removable(const mzt_ipc_state *st, const mzt_scrobbler_dest *dest);
+const mzt_scrobbler_dest *mzt_scrobbler_removal_target(const mzt_ipc_state *st, const char *id);
 bool mzt_ipc_scrobbler_remove(mzt_ipc *c, const char *id);
 bool mzt_ipc_scrobbler_test(mzt_ipc *c, const char *id);
 bool mzt_ipc_scrobbler_lastfm_auth_begin(mzt_ipc *c);

@@ -899,6 +899,7 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
     bool obscured = !is_modal && mzt_has_any_overlay(ui);
     mzt_history_scroll *scroll = &pane->tabs[subtab];
     pane->drawn_query_serial = live_history ? ipc->history_query_serial : 0;
+    pane->drawn_scrobblers_revision = scrobblers_ready ? ipc->scrobblers_revision : 0;
     const bool allow_hover = is_modal ? (!ui->hist_dest_popover_open && ui->dlg.active == MZT_DLG_NONE)
                                       : !mzt_has_any_overlay(ui);
     mzt_hist_hits_clear(ui);
@@ -1332,11 +1333,12 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
                 x += tst_w + 6.0f;
 
                 gishur_box db_btn = {x, rb.y + 4.0f, del_w, 26.0f, gishur_attach_idx_invalid(), 0U};
-                if (!sd->reserved) mzt_hist_hits_push(ui, MZT_HHIT_SCROB_REMOVE, &db_btn, r, 0);
-                bool dhov = !sd->reserved && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &db_btn);
+                bool removable = mzt_scrobbler_removable(ipc, sd);
+                if (removable) mzt_hist_hits_push(ui, MZT_HHIT_SCROB_REMOVE, &db_btn, r, 0);
+                bool dhov = removable && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &db_btn);
                 if (dhov) mzt_emit_fill(ui, elem + 8U, &db_btn, 4.0f, th->btn_hover, rclip);
                 mzt_emit_image_xywh(ui, elem + 8U, MZT_IMG_TRASH, db_btn.x + 5.0f, db_btn.y + 5.0f,
-                                    16.0f, 16.0f, 0.0f, sd->reserved ? th->hairline_dark : th->text_secondary, rclip);
+                                    16.0f, 16.0f, 0.0f, removable ? th->text_secondary : th->hairline_dark, rclip);
             }
             ry += row_pitch;
         }
@@ -1375,7 +1377,9 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
         bx += 68.0f;
         const char *msg_txt = "";
         bool is_err = false;
-        if (bf_run && ipc != NULL) {
+        if (ipc != NULL && ipc->scrobbler_removal_pending) {
+            msg_txt = "Removing scrobbler...";
+        } else if (bf_run && ipc != NULL) {
             msg_txt = ipc->scrobbler_backfill.message[0]
                 ? ipc->scrobbler_backfill.message
                 : mzt_arena_printf(ui, "Backfilling %s (%d / %d)",

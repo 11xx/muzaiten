@@ -8190,10 +8190,17 @@ bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ip
         }
         return true;
     case MZT_HHIT_SCROB_REMOVE:
-        if (ipc != NULL && st != NULL && hit->index >= 0 && (size_t)hit->index < st->scrobbler_count &&
-            !st->scrobblers[hit->index].reserved) {
+        if (ipc == NULL || st == NULL || pane == NULL || mzt_ui_active_history_subtab(ui) != 1 ||
+            hit->index < 0 || (size_t)hit->index >= st->scrobbler_count) return true;
+        if (pane->drawn_scrobblers_revision != st->scrobblers_revision ||
+            ui->live_seen_scrobble_rev != st->scrobble_push_rev) {
+            mzt_ui_set_notice(ui, "Scrobblers changed. Check the destination and try again.");
+            return true;
+        }
+        if (mzt_scrobbler_removal_target(st, st->scrobblers[hit->index].id) != NULL) {
             mzt_ui_cancel_scrob_inline(ui, win);
-            (void)mzt_ipc_scrobbler_remove(ipc, st->scrobblers[hit->index].id);
+            mzt_dialogs_confirm(ui, MZT_CONFIRM_REMOVE_SCROBBLER, NULL, ipc, win);
+            ui->dlg.confirm_scrobbler = st->scrobblers[hit->index];
         }
         return true;
     case MZT_HHIT_SCROB_ADD:

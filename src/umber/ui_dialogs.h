@@ -125,6 +125,7 @@ typedef enum mzt_confirm_action {
     MZT_CONFIRM_DELETE_PLAYLIST,
     MZT_CONFIRM_REMOVE_MISSING,
     MZT_CONFIRM_DELETE_SELECTION,
+    MZT_CONFIRM_REMOVE_SCROBBLER,
 } mzt_confirm_action;
 
 typedef struct mzt_confirm_playlist {
@@ -233,6 +234,9 @@ typedef struct mzt_dialog_state {
     bool remote_include_ephemeral;
     int64_t confirm_id;
     uint64_t confirm_connection;
+    mzt_scrobbler_dest confirm_scrobbler;
+    uint64_t confirm_scrobble_rev;
+    bool confirm_remove_selected;
     char confirm_text[256];
     mzt_confirm_playlist *confirm_items;
     size_t confirm_count;

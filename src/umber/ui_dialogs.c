@@ -900,7 +900,8 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
                          mzt_ipc *ipc, SDL_Window *win) {
     if (ui == NULL || id <= MZT_DLG_NONE || id >= MZT_DLG_COUNT) return;
     mzt_overlay_remember_focus(ui);
-    bool from_history_modal = id == MZT_DLG_SCROBBLE_CREDS && ui->active_modal == MZT_MODAL_SCROBBLING;
+    bool from_history_modal = (id == MZT_DLG_SCROBBLE_CREDS || id == MZT_DLG_CONFIRM_ACTION) &&
+                              ui->active_modal == MZT_MODAL_SCROBBLING;
     if (from_history_modal) {
         ui->hist_dest_popover_open = false;
     } else {
@@ -1583,6 +1584,12 @@ void mzt_dialogs_confirm(mzt_ui *ui, mzt_confirm_action action, const mzt_playli
     d->confirm_connection = st != NULL ? st->connection_generation : 0U;
     d->confirm_id = playlist != NULL ? playlist->id : 0;
     cat_copy(d->workflow_key, sizeof(d->workflow_key), playlist != NULL ? playlist->core_id : "");
+    if (action == MZT_CONFIRM_REMOVE_SCROBBLER) {
+        d->confirm_scrobbler = (mzt_scrobbler_dest){0};
+        d->confirm_scrobble_rev = st != NULL ? st->scrobble_push_rev : 0U;
+        d->confirm_remove_selected = false;
+        return;
+    }
     if (action == MZT_CONFIRM_DELETE_PLAYLIST) {
         snprintf(d->confirm_text, sizeof(d->confirm_text), "Delete playlist \"%s\"?", playlist != NULL ? playlist->name : "");
     } else {
@@ -2063,7 +2070,12 @@ static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *
     case MZT_DLG_PLAYBACK_RESUME:
         w = 490.0f; h = (ipc != NULL && ipc->playback_resume.available) ? 410.0f : 380.0f; break;
     case MZT_DLG_CONFIRM_ACTION:
-        w = 440.0f; h = 176.0f; break;
+        if (d->confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER) {
+            w = 480.0f; h = 268.0f;
+        } else {
+            w = 440.0f; h = 176.0f;
+        }
+        break;
     case MZT_DLG_PANEL_ORDER:
         w = 360.0f; h = 326.0f; break;
     case MZT_DLG_COLUMN_OPTIONS:
@@ -2455,6 +2467,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         : d->active == MZT_DLG_PLAYLIST_ACTION
             ? dlg_playlist_action_title(d->pl_action, d->pl_item_id > 0 || d->pl_occurrence[0])
             : mzt_dialog_title(d->active);
+    if (d->active == MZT_DLG_CONFIRM_ACTION && d->confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER)
+        dialog_title = "Remove scrobbler";
     mzt_emit_text(ui, ID_DLG_HDR, &title_box, dialog_title,
                   STYLE_HEADING, th->text_primary, false, false, 0U);
 
@@ -2599,6 +2613,22 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     }
     case MZT_DLG_CONFIRM_ACTION: {
         float height = 0.0f;
+        if (d->confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER) {
+            const mzt_scrobbler_dest *target = &d->confirm_scrobbler;
+            const char *lines[] = {
+                mzt_arena_printf(ui, "Remove %s?", target->name[0] ? target->name : target->id),
+                mzt_arena_printf(ui, "%d pending %s will be discarded.", target->pending,
+                                 target->pending == 1 ? "listen" : "listens"),
+                "This deletes the destination's delivery records and any saved access token.",
+                "Your local listening history is kept. Removal cannot be undone."
+            };
+            for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+                dlg_emit_wrapped_2lines(ui, elem++, bx, y, bw, lines[i], i == 0 ? STYLE_HEADING : STYLE_SMALL,
+                                        th->text_primary, 20.0f, bclip, &height);
+                y += height + 6.0f;
+            }
+            break;
+        }
         dlg_emit_wrapped_2lines(ui, elem++, bx, y + 6.0f, bw, d->confirm_text,
                                 STYLE_SMALL, th->text_primary, 22.0f, bclip, &height);
         y += height + 12.0f;
@@ -4871,8 +4901,16 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     case MZT_DLG_CONFIRM_ACTION: {
         gishur_box cancel = playlist_box(rx - 178.0f, fy, 82.0f, fh);
         gishur_box yes = playlist_box(rx - 90.0f, fy, 90.0f, fh);
-        dlg_emit_close_btn(ui, elem++, &cancel, "Cancel");
-        dlg_emit_btn(ui, elem++, &yes, "Confirm", true, false, 0U, DACT_CONFIRM_ACTION, 0, 0, false);
+        if (d->confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER) {
+            mzt_emit_kv_button(ui, elem++, &cancel, "Cancel", !d->confirm_remove_selected, false,
+                               mzt_point_in_box(ui->mouse_x, ui->mouse_y, &cancel), 0U);
+            (void)dlg_hits_push(d, MZT_DHIT_CLOSE, &cancel, DACT_NONE, 0, 0);
+            dlg_emit_btn(ui, elem++, &yes, "Remove", d->confirm_remove_selected, false, 0U,
+                         DACT_CONFIRM_ACTION, 0, 0, false);
+        } else {
+            dlg_emit_close_btn(ui, elem++, &cancel, "Cancel");
+            dlg_emit_btn(ui, elem++, &yes, "Confirm", true, false, 0U, DACT_CONFIRM_ACTION, 0, 0, false);
+        }
         break;
     }
     case MZT_DLG_SAVED_QUEUE_CHOOSER: {
@@ -5593,6 +5631,18 @@ static bool dlg_edit_search_ranking(mzt_ui *ui, const mzt_dlg_hit *h, mzt_ipc *i
     return true;
 }
 
+static bool scrobbler_target_current(const mzt_dialog_state *d, const mzt_ipc_state *st) {
+    if (st == NULL || st->connection_generation != d->confirm_connection ||
+        st->scrobble_push_rev != d->confirm_scrobble_rev) return false;
+    const mzt_scrobbler_dest *saved = &d->confirm_scrobbler;
+    const mzt_scrobbler_dest *current = mzt_scrobbler_removal_target(st, saved->id);
+    return current != NULL &&
+           strcmp(current->name, saved->name) == 0 && strcmp(current->kind, saved->kind) == 0 &&
+           strcmp(current->endpoint, saved->endpoint) == 0 && strcmp(current->username, saved->username) == 0 &&
+           current->enabled == saved->enabled && current->token_set == saved->token_set &&
+           current->pending == saved->pending && current->sent == saved->sent;
+}
+
 static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_ipc *ipc, SDL_Window *win) {
     mzt_dialog_state *d = &ui->dlg;
     const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
@@ -5720,7 +5770,13 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
     }
     case DACT_CONFIRM_ACTION:
-        if (ipc != NULL && st != NULL && st->connection_generation == d->confirm_connection) {
+        if (d->confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER) {
+            if (!scrobbler_target_current(d, st)) {
+                mzt_ui_set_notice_ex(ui, "Scrobbler changed or unavailable. Check it and try again.", true, false, 5000);
+            } else if (!mzt_ipc_scrobbler_remove(ipc, d->confirm_scrobbler.id)) {
+                mzt_ui_set_notice_ex(ui, "Could not send the scrobbler removal request.", true, false, 5000);
+            }
+        } else if (ipc != NULL && st != NULL && st->connection_generation == d->confirm_connection) {
             if (d->confirm_action == MZT_CONFIRM_CLEAR_QUEUE) {
                 (void)mzt_ipc_queue_clear(ipc);
             } else if (d->confirm_action == MZT_CONFIRM_DELETE_PLAYLIST) {
@@ -7352,6 +7408,17 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
     if (key == SDLK_ESCAPE) {
         mzt_dialogs_close(ui, win);
         return true;
+    }
+
+    if (d->active == MZT_DLG_CONFIRM_ACTION && d->confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER) {
+        if (key == SDLK_TAB) {
+            d->confirm_remove_selected = !d->confirm_remove_selected;
+            return true;
+        }
+        if ((key == SDLK_RETURN || key == SDLK_KP_ENTER) && !d->confirm_remove_selected) {
+            mzt_dialogs_close(ui, win);
+            return true;
+        }
     }
 
     /* Protected password field keyboard handling */

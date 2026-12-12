@@ -3203,6 +3203,166 @@ static bool smoke_click_dialog_text(mzt_ui *ui, mzt_ipc *ipc, const umber_frame 
     return false;
 }
 
+static bool smoke_scrobbler_peer(mzt_ipc *ipc, int *peer) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) != 0) return false;
+    *peer = pair[1];
+    if (!mzt_ipc_attach_socket(ipc, pair[0])) return false;
+    (void)smoke_peer_drain(*peer, ipc, NULL, 0);
+    return smoke_peer_send_and_poll(*peer, ipc, "{\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":true}") &&
+           smoke_peer_send_and_poll(*peer, ipc, "{\"ok\":true,\"subscribed\":true}") &&
+           smoke_peer_send_and_poll(*peer, ipc, "{\"ok\":true}") &&
+           smoke_peer_send_and_poll(*peer, ipc, "{\"ok\":true,\"tracks\":[]}") &&
+           smoke_peer_send_and_poll(*peer, ipc, "{\"ok\":true}");
+}
+
+static bool smoke_scrobbler_status(int peer, mzt_ipc *ipc, const char *first, const char *second) {
+    char wire[4096], reply[1024];
+    if (!mzt_ipc_fetch_scrobblers(ipc)) return false;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    snprintf(reply, sizeof(reply), "\"ok\":true,\"destinations\":[%s,%s]", first, second);
+    return !strstr(wire, "scrobbler-remove") && smoke_reply(peer, ipc, smoke_command_id(wire, "scrobblers-status"), reply);
+}
+
+static bool smoke_scrobbler_removal(mzt_renderer *rnd, bool modal) {
+    static const char id[] = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    static const char server[] = "{\"id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"name\":\"Alpha\","
+                                 "\"endpoint\":\"https://alpha.invalid\",\"pending\":3}";
+    static const char changed[] = "{\"id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"name\":\"Alpha\","
+                                  "\"endpoint\":\"https://alpha.invalid\",\"pending\":4}";
+    static const char other[] = "{\"id\":\"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\",\"name\":\"Beta\",\"pending\":7}";
+    static const char builtin[] = "{\"id\":\"lastfm\",\"reserved\":true,\"name\":\"Last.fm\",\"pending\":0}";
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    int peer = -1;
+    bool ok = false;
+    char wire[8192];
+    umber_frame frame;
+    const char *step = "initial status";
+    if (!ui || !ipc || !smoke_scrobbler_peer(ipc, &peer)) goto done;
+    mzt_ui_set_view(ui, modal ? MZT_VIEW_LIBRARY : MZT_VIEW_HISTORY);
+    if (modal) (void)mzt_ui_execute_menu_action(ui, MZT_ACT_HIST_SCROBBLERS, ipc, NULL);
+    else {
+        ui->history_subtab = 1;
+        mzt_ui_sync_history(ui, ipc, mzt_now_ms());
+    }
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_scrobbler_status(peer, ipc, server, builtin) ||
+        !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+        smoke_click_history(ui, ipc, MZT_HHIT_SCROB_REMOVE, 1)) goto done;
+
+    step = "stale trash hit before repaint";
+    if (!smoke_scrobbler_status(peer, ipc, other, server) ||
+        !smoke_click_history(ui, ipc, MZT_HHIT_SCROB_REMOVE, 0) || ui->dlg.active != MZT_DLG_NONE ||
+        smoke_peer_drain(peer, ipc, wire, sizeof(wire))) goto done;
+
+    enum { ESCAPE, ENTER, KEYPAD, CANCEL, CHANGED, MISSING, AMBIGUOUS, RECONNECT,
+           REFUSED, MISMATCH, ACCEPT, DISCONNECT, SEND_FAILURE };
+    for (int scenario = ESCAPE; scenario <= SEND_FAILURE; ++scenario) {
+        step = "open without sending";
+        if (!smoke_scrobbler_status(peer, ipc, server, other) ||
+            !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+            !smoke_click_history(ui, ipc, MZT_HHIT_SCROB_REMOVE, 0) ||
+            ui->dlg.active != MZT_DLG_CONFIRM_ACTION ||
+            !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+            !smoke_frame_has_text(&frame, 0, "Remove scrobbler") ||
+            !smoke_frame_has_text(&frame, 0, "Remove Alpha?") ||
+            !smoke_frame_has_text(&frame, 0, "3 pending listens") ||
+            !smoke_frame_has_text(&frame, 0, "local listening history") ||
+            smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0) goto done;
+
+        mzt_ui_set_notice(ui, "");
+        if (scenario == CANCEL) {
+            step = "cancel";
+            if (!smoke_click_dialog_text(ui, ipc, &frame, "Cancel")) goto done;
+        } else if (scenario == ESCAPE || scenario == ENTER || scenario == KEYPAD) {
+            step = "default keys";
+            send_key_ev(ui, ipc, scenario == ESCAPE ? SDLK_ESCAPE :
+                        scenario == ENTER ? SDLK_RETURN : SDLK_KP_ENTER, SDL_KMOD_NONE);
+        } else if (scenario == CHANGED || scenario == MISSING || scenario == AMBIGUOUS) {
+            step = "changed, missing or ambiguous ID";
+            const char *first = scenario == CHANGED ? changed : scenario == MISSING ? other : server;
+            if (!smoke_scrobbler_status(peer, ipc, first, scenario == AMBIGUOUS ? server : builtin) ||
+                !smoke_click_dialog_text(ui, ipc, &frame, "Remove") || !ui->status_notice_is_error) goto done;
+        } else if (scenario == RECONNECT) {
+            step = "same ID after reconnect";
+            close(peer);
+            peer = -1;
+            if (!smoke_scrobbler_peer(ipc, &peer) || !smoke_scrobbler_status(peer, ipc, server, other) ||
+                !smoke_click_dialog_text(ui, ipc, &frame, "Remove") || !ui->status_notice_is_error) goto done;
+        } else if (scenario == DISCONNECT) {
+            step = "disconnected before confirmation";
+            close(peer);
+            peer = -1;
+            (void)mzt_ipc_poll(ipc, 0);
+            if (st->conn != MZT_CONN_DISCONNECTED || !smoke_click_dialog_text(ui, ipc, &frame, "Remove") ||
+                !ui->status_notice_is_error || !smoke_scrobbler_peer(ipc, &peer)) goto done;
+        } else if (scenario == SEND_FAILURE) {
+            step = "peer closed before send";
+            close(peer);
+            peer = -1;
+            if (!smoke_click_dialog_text(ui, ipc, &frame, "Remove") ||
+                !strstr(ui->status_notice, "Could not send") || st->scrobbler_removal_pending) goto done;
+        } else {
+            step = "one removal after reorder";
+            if (!smoke_scrobbler_status(peer, ipc, other, server)) goto done;
+            if (scenario == MISMATCH) {
+                send_key_ev(ui, ipc, SDLK_TAB, SDL_KMOD_NONE);
+                send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+            } else {
+                if (ui->dlg.hit_count < 2) goto done;
+                const gishur_box yes = ui->dlg.hits[ui->dlg.hit_count - 1].rect;
+                float x = yes.x + yes.width / 2, y = yes.y + yes.height / 2;
+                send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, x, y, 2);
+                if (ui->dlg.active == MZT_DLG_NONE || smoke_peer_drain(peer, ipc, wire, sizeof(wire))) goto done;
+                send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, x, y, 1);
+                send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, x, y, 1);
+            }
+            if (!st->scrobbler_removal_pending || st->scrobbler_count != 2 ||
+                mzt_ipc_scrobbler_remove(ipc, id) ||
+                !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+                smoke_click_history(ui, ipc, MZT_HHIT_SCROB_REMOVE, 1)) goto done;
+            (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+            mzt_json *req = smoke_find_command(wire, "scrobbler-remove");
+            const mzt_json *args = mzt_json_get(req, "args");
+            bool correct = strcmp(mzt_json_str(mzt_json_get(args, "id"), ""), id) == 0;
+            uint64_t rid = mzt_json_u64(mzt_json_get(req, "request_id"), 0);
+            mzt_json_free(req);
+            if (!correct || strchr(wire, '\n') != wire + strlen(wire) - 1) goto done;
+            if (scenario != ACCEPT) {
+                step = "runtime refusal or mismatched acknowledgement";
+                const char *reply = scenario == REFUSED ? "\"ok\":false,\"error\":\"Removal refused\""
+                    : "\"ok\":true,\"removed\":true,\"id\":\"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\"";
+                if (!smoke_reply(peer, ipc, rid, reply) || !st->scrobbler_notice_is_error ||
+                    !st->notice_is_error || st->scrobbler_count != 2) goto done;
+                (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+                if (!smoke_command_id(wire, "scrobblers-status") || strstr(wire, "scrobbler-remove")) goto done;
+            } else {
+                step = "acknowledgement and delayed refresh";
+                if (!smoke_reply(peer, ipc, rid, "\"ok\":true,\"removed\":true,\"id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"") ||
+                    st->scrobbler_notice_is_error || st->scrobblers_read != MZT_READ_LOADING) goto done;
+                (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+                char remaining[512];
+                snprintf(remaining, sizeof(remaining), "\"ok\":true,\"destinations\":[%s]", other);
+                if (!smoke_reply(peer, ipc, smoke_command_id(wire, "scrobblers-status"), remaining) ||
+                    st->scrobbler_count != 1 || strcmp(st->scrobblers[0].name, "Beta") ||
+                    st->scrobblers[0].pending != 7) goto done;
+            }
+        }
+        if (ui->dlg.active != MZT_DLG_NONE || st->scrobbler_removal_pending ||
+            mzt_ui_active_history_pane(ui) != (modal ? &ui->history_modal : &ui->history_view) ||
+            mzt_ui_active_history_subtab(ui) != 1 || (peer >= 0 && smoke_peer_drain(peer, ipc, wire, sizeof(wire)))) goto done;
+    }
+    ok = true;
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: scrobbler removal (%s) failed at %s\n", modal ? "modal" : "view", step);
+    if (peer >= 0) close(peer);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
 static bool smoke_s3e_secondary_workflows(mzt_renderer *rnd) {
     const int width = 1280, height = 800;
     int pair[2] = {-1, -1};
@@ -9456,6 +9616,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     if (!smoke_sidebar_queue(rnd, width, height)) return false;
     if (!smoke_track_entity_links(ui, rnd, width, height)) return false;
     if (!smoke_history_hydration(rnd, width, height)) return false;
+    if (!smoke_scrobbler_removal(rnd, false) || !smoke_scrobbler_removal(rnd, true)) return false;
     if (!smoke_overlay_containment(rnd, width, height)) return false;
     if (!smoke_command_dispatch(rnd, width, height)) return false;
     if (!smoke_browse_history(rnd, width, height) || !smoke_live_browse_history(rnd)) return false;

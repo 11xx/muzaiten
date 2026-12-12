@@ -83,6 +83,7 @@ typedef enum req_kind {
     REQ_QUEUE_SYNC,
     REQ_RUNTIME_SHUTDOWN,
     REQ_SCROBBLER_MUTATE,
+    REQ_SCROBBLER_REMOVE,
     REQ_SCROBBLER_TEST,
     REQ_SCROBBLER_LASTFM_AUTH,
     REQ_SCROBBLER_BACKFILL,
@@ -783,10 +784,17 @@ static void clear_detail_owners(mzt_ipc *c) {
     mzt_ipc_clear_properties_details(c);
 }
 
+static void interrupt_scrobbler_removal(mzt_ipc *c) {
+    if (!c->st.scrobbler_removal_pending) return;
+    c->st.scrobbler_removal_pending = false;
+    mzt_ipc_push_notice(c, "scrobbler-remove", "Connection lost. Check whether the scrobbler was removed.",
+                        NULL, true, false, 7000);
+}
+
 static bool flush_tx(mzt_ipc *c) {
     if (c->fd < 0) return false;
     while (c->tx_off < c->tx_len) {
-        ssize_t n = write(c->fd, c->tx_buf + c->tx_off, c->tx_len - c->tx_off);
+        ssize_t n = send(c->fd, c->tx_buf + c->tx_off, c->tx_len - c->tx_off, MSG_NOSIGNAL);
         if (n > 0) {
             c->tx_off += (size_t)n;
         } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -797,6 +805,7 @@ static bool flush_tx(mzt_ipc *c) {
             snprintf(c->st.last_error, sizeof(c->st.last_error), "IPC write error: %s", strerror(errno));
             c->st.conn = MZT_CONN_ERROR;
             clear_detail_owners(c);
+            interrupt_scrobbler_removal(c);
             c->queue_slice_inflight = false;
             c->st.lib_artists_loading = false;
             c->st.lib_albums_loading = false;
@@ -3438,6 +3447,7 @@ static void apply_scrobblers_status_reply(mzt_ipc *c, const mzt_json *msg) {
     const mzt_json *dests = mzt_json_get(msg, "destinations");
     if (dests != NULL && dests->type == MZT_JSON_ARRAY) {
         s->scrobbler_count = 0U;
+        ++s->scrobblers_revision;
         size_t n = mzt_json_len(dests);
         if (n > s->scrobbler_cap) {
             size_t ncap = n < 16U ? 16U : n;
@@ -3475,6 +3485,12 @@ static void apply_scrobblers_status_reply(mzt_ipc *c, const mzt_json *msg) {
             if (qc < 0) qc = (int)mzt_json_i64(mzt_json_get(d, "pending"), 0);
             dst->queued_count = qc;
             dst->pending = qc;
+            const mzt_json *pending = mzt_json_get(d, "pending");
+            const mzt_json *queued = mzt_json_get(d, "queued_count");
+            dst->removal_incomplete = (!pending && !queued) ||
+                (pending && mzt_json_num(pending, -1) != qc) || (queued && mzt_json_num(queued, -1) != qc) ||
+                mzt_json_len(mzt_json_get(d, "name")) >= sizeof(dst->name) ||
+                strlen(ep) >= sizeof(dst->endpoint) || mzt_json_len(mzt_json_get(d, "username")) >= sizeof(dst->username);
             dst->sent = (int)mzt_json_i64(mzt_json_get(d, "sent"), 0);
         }
         s->scrobblers_loaded = true;
@@ -5750,6 +5766,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
     if (pr.kind == REQ_QUEUE) {
         c->queue_slice_inflight = false;
     }
+    if (pr.kind == REQ_SCROBBLER_REMOVE) s->scrobbler_removal_pending = false;
     if (pr.kind == REQ_EXT_TRACK_LINK) s->ext_track_link_pending = false;
     if (pr.kind == REQ_ANALYSIS_STATUS) s->analysis_status_pending = false;
     if (pr.kind == REQ_RUNTIME_SHUTDOWN) {
@@ -5914,11 +5931,13 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         if (pr.kind == REQ_SEARCH || pr.kind == REQ_SEARCH_V2) {
             s->search_pending = false;
         }
-        if (pr.kind == REQ_SCROBBLER_MUTATE || pr.kind == REQ_SCROBBLER_TEST ||
+        if (pr.kind == REQ_SCROBBLER_REMOVE || pr.kind == REQ_SCROBBLER_MUTATE ||
+            pr.kind == REQ_SCROBBLER_TEST ||
             pr.kind == REQ_SCROBBLER_LASTFM_AUTH || pr.kind == REQ_SCROBBLER_BACKFILL ||
             pr.kind == REQ_HISTORY_MUTATE) {
             copy_str(s->scrobbler_notice, sizeof(s->scrobbler_notice), err);
             s->scrobbler_notice_is_error = true;
+            if (pr.kind == REQ_SCROBBLER_REMOVE) (void)mzt_ipc_fetch_scrobblers(c);
             if (pr.kind == REQ_SCROBBLER_TEST && pr.aux_key[0] != '\0') {
                 for (size_t si = 0U; si < s->scrobbler_count; ++si) {
                     if (strcmp(s->scrobblers[si].id, pr.aux_key) == 0) {
@@ -6356,6 +6375,14 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         break;
     case REQ_RUNTIME_SHUTDOWN:
     case REQ_ACK:
+        break;
+    case REQ_SCROBBLER_REMOVE:
+        s->scrobbler_notice_is_error = !mzt_json_bool(mzt_json_get(msg, "removed"), false) ||
+            strcmp(mzt_json_str(mzt_json_get(msg, "id"), ""), pr.aux_key) != 0;
+        copy_str(s->scrobbler_notice, sizeof(s->scrobbler_notice), s->scrobbler_notice_is_error
+                 ? "Could not confirm scrobbler removal." : "Scrobbler destination removed.");
+        mzt_ipc_push_notice(c, cmd_label, s->scrobbler_notice, NULL, s->scrobbler_notice_is_error, false, 5000);
+        (void)mzt_ipc_fetch_scrobblers(c);
         break;
     case REQ_SCROBBLER_MUTATE:
         if (mzt_json_get(msg, "destinations") != NULL || mzt_json_get(msg, "offline") != NULL) {
@@ -6892,6 +6919,7 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.history_stats_summary[0] = '\0';
     c->st.scrobblers_read = MZT_READ_IDLE;
     c->st.scrobblers_loaded = false;
+    c->st.scrobbler_removal_pending = false;
     c->st.ranking_saving = false;
     c->st.analysis_status_pending = false;
     c->st.search_status_requested = false;
@@ -7514,6 +7542,7 @@ bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
                     snprintf(c->st.last_error, sizeof(c->st.last_error), "IPC server closed connection");
                     c->st.conn = MZT_CONN_DISCONNECTED;
                     clear_detail_owners(c);
+                    interrupt_scrobbler_removal(c);
                     c->queue_slice_inflight = false;
                     c->st.lib_artists_loading = false;
                     c->st.lib_albums_loading = false;
@@ -7530,6 +7559,7 @@ bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
                     snprintf(c->st.last_error, sizeof(c->st.last_error), "IPC read error: %s", strerror(errno));
                     c->st.conn = MZT_CONN_ERROR;
                     clear_detail_owners(c);
+                    interrupt_scrobbler_removal(c);
                     c->queue_slice_inflight = false;
                     c->st.lib_artists_loading = false;
                     c->st.lib_albums_loading = false;
@@ -11371,19 +11401,46 @@ bool mzt_ipc_search_rebuild_index(mzt_ipc *c) {
     return mzt_ipc_library_scan_start(c, false);
 }
 
+bool mzt_scrobbler_removable(const mzt_ipc_state *st, const mzt_scrobbler_dest *dest) {
+    if (st == NULL || dest == NULL || st->scrobbler_removal_pending || !st->scrobblers_loaded ||
+        dest->reserved || dest->removal_incomplete || dest->pending < 0 || !dest->id[0] ||
+        strcmp(dest->health, "busy") == 0 ||
+        strcmp(dest->id, "lastfm") == 0 || strcmp(dest->id, "listenbrainz") == 0) return false;
+    if (st->conn == MZT_CONN_DEMO) return true;
+    if (st->conn != MZT_CONN_CONNECTED || st->protocol_version < 2 || st->scrobblers_read != MZT_READ_READY)
+        return false;
+    /* Runtime custom IDs are canonical non-null UUIDs. Demo servers have local labels. */
+    const char *id = dest->id;
+    if (strlen(id) != 36U || strcmp(id, "00000000-0000-0000-0000-000000000000") == 0) return false;
+    for (int i = 0; i < 36; ++i) {
+        bool dash = i == 8 || i == 13 || i == 18 || i == 23;
+        if (dash ? id[i] != '-' : strchr("0123456789abcdef", id[i]) == NULL) return false;
+    }
+    return true;
+}
+
+const mzt_scrobbler_dest *mzt_scrobbler_removal_target(const mzt_ipc_state *st, const char *id) {
+    if (st == NULL || id == NULL || !id[0]) return NULL;
+    const mzt_scrobbler_dest *target = NULL;
+    for (size_t i = 0; i < st->scrobbler_count; ++i) {
+        if (strcmp(st->scrobblers[i].id, id) != 0) continue;
+        if (target != NULL) return NULL;
+        target = &st->scrobblers[i];
+    }
+    return mzt_scrobbler_removable(st, target) ? target : NULL;
+}
+
 bool mzt_ipc_scrobbler_remove(mzt_ipc *c, const char *id) {
-    if (c == NULL || id == NULL || id[0] == '\0') return false;
+    const mzt_scrobbler_dest *target = mzt_scrobbler_removal_target(mzt_ipc_get_state(c), id);
+    if (target == NULL) return false;
     if (c->st.conn == MZT_CONN_DEMO) {
-        for (size_t i = 0U; i < c->st.scrobbler_count; ++i) {
-            if (strcmp(c->st.scrobblers[i].id, id) == 0) {
-                if (i + 1U < c->st.scrobbler_count) {
-                    memmove(&c->st.scrobblers[i], &c->st.scrobblers[i + 1U],
-                            (c->st.scrobbler_count - i - 1U) * sizeof(c->st.scrobblers[0]));
-                }
-                c->st.scrobbler_count--;
-                break;
-            }
+        size_t i = (size_t)(target - c->st.scrobblers);
+        if (i + 1U < c->st.scrobbler_count) {
+            memmove(&c->st.scrobblers[i], &c->st.scrobblers[i + 1U],
+                    (c->st.scrobbler_count - i - 1U) * sizeof(c->st.scrobblers[0]));
         }
+        c->st.scrobbler_count--;
+        ++c->st.scrobblers_revision;
         copy_str(c->st.scrobbler_notice, sizeof(c->st.scrobbler_notice), "Scrobbler destination removed.");
         c->st.scrobbler_notice_is_error = false;
         c->st.state_version++;
@@ -11395,8 +11452,11 @@ bool mzt_ipc_scrobbler_remove(mzt_ipc *c, const char *id) {
     jbuf_append_raw(&jb, "{\"command\":\"scrobbler-remove\",\"args\":{\"id\":");
     jbuf_append_quoted(&jb, id);
     jbuf_append_raw(&jb, "}}");
-    bool ok = !jb.failed && send_json_line_full(c, jb.data, REQ_SCROBBLER_MUTATE, 0, 0, 0, id,
-                                                "Scrobbler destination removed.");
+    bool ok = !jb.failed && send_json_line_full(c, jb.data, REQ_SCROBBLER_REMOVE, 0, 0, 0, id, NULL);
+    if (ok) {
+        c->st.scrobbler_removal_pending = true;
+        c->st.state_version++;
+    }
     jbuf_free(&jb);
     return ok;
 }

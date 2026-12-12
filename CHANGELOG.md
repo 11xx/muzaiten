@@ -54,6 +54,10 @@
 
 ### Reliability
 
+- Umber asks before removing a custom scrobbler in either History view.
+  The prompt shows the server and pending listen count, defaults to Cancel,
+  and refuses removal if the destination changes before confirmation.
+
 - Umber uses the packaged desktop identity and allows display sleep during
   playback. Closing hides the window only after successful tray registration.
   Clicking the tray icon restores the window, and losing the tray brings a
