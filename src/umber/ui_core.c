@@ -8086,35 +8086,37 @@ static void history_scrobble_selected(mzt_ui *ui, mzt_history_pane *pane, const 
         return;
     }
 
-    if (st->scrobblers_read != MZT_READ_READY) {
-        mzt_ui_set_notice(ui, "Load scrobblers before queuing listens.");
+    if (st->backlog_pending) return;
+    if (!mzt_hist_dest_current(ui, st) || st->scrobbler_removal_pending || st->scrobbler_toggles_pending ||
+        st->history_read != MZT_READ_READY || strcmp(st->history_generation, st->store_generation)) {
+        mzt_ui_set_notice_ex(ui, "Refresh History before queuing listens.", true, false, 5000);
         return;
     }
 
-    int64_t *ids = malloc(n * sizeof(*ids));
-    const char **destinations = calloc(st->scrobbler_count, sizeof(*destinations));
-    size_t valid = 0U, dest_count = 0U;
-    if (ids != NULL && destinations != NULL) {
-        for (size_t i = 0; i < n; ++i) {
-            if (rows[i] < st->history_count && st->history_rows[rows[i]].id > 0) {
-                ids[valid++] = st->history_rows[rows[i]].id;
-            }
-        }
-        for (size_t i = 0; i < st->scrobbler_count; ++i) {
-            const mzt_scrobbler_dest *dest = &st->scrobblers[i];
-            if (dest->enabled && mzt_hist_dest_is_selected(ui, dest->id)) destinations[dest_count++] = dest->id;
-        }
+    if (st->history_requires_upgrade && st->history_generation[0]) {
+        mzt_ui_set_notice_ex(ui, "Update the runtime before queuing local listens.", true, false, 5000);
+        return;
     }
-    if (ids == NULL || (destinations == NULL && st->scrobbler_count != 0U)) {
+    size_t count = pane->destination_count ? (size_t)pane->destination_count : st->scrobbler_count;
+    const char **destinations = count ? calloc(count, sizeof(*destinations)) : NULL;
+    size_t enabled = 0;
+    for (size_t i = 0; destinations && i < count; ++i) {
+        const char *id = pane->destination_count ? pane->destinations[i] : st->scrobblers[i].id;
+        const mzt_scrobbler_dest *dest = mzt_scrobbler_target(st, id);
+        if (!dest) {
+            free(destinations);
+            mzt_ui_set_notice_ex(ui, "Check the selected destinations and refresh.", true, false, 5000);
+            return;
+        }
+        if (dest->enabled) destinations[enabled++] = id;
+    }
+    if (count && !destinations) {
         mzt_ui_set_notice_ex(ui, "Could not prepare selected listens.", true, false, 5000);
-    } else if (dest_count == 0U) {
+    } else if (!enabled) {
         mzt_ui_set_notice(ui, "Choose an enabled scrobble destination.");
-    } else if (valid == 0U) {
-        mzt_ui_set_notice(ui, "Select one or more loaded listens to scrobble.");
-    } else if (!mzt_ipc_history_scrobble_selected(ipc, ids, valid, destinations, dest_count)) {
-        mzt_ui_set_notice_ex(ui, "Could not send selected listens.", true, false, 5000);
+    } else if (!mzt_ipc_history_scrobble_selected(ipc, rows, n, destinations, enabled)) {
+        mzt_ui_set_notice_ex(ui, "Could not queue the selection. Choose only local listens and refresh.", true, false, 5000);
     }
-    free(ids);
     free(destinations);
 }
 

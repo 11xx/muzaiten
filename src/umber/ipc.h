@@ -232,6 +232,8 @@ typedef struct mzt_ipc_file_dir {
 
 typedef struct mzt_history_row {
     int64_t id;
+    char listen_id[34];
+    bool placeholder;
     int64_t listened_at_secs;
     bool time_known;
     bool locally_recorded;
@@ -1123,6 +1125,8 @@ typedef struct mzt_ipc_state {
     mzt_read_state history_stats_read;
     mzt_read_state scrobblers_read;
     int64_t history_query_serial;
+    char history_generation[96];
+    bool history_requires_upgrade;
     bool history_loaded;
     char history_stats_summary[256];
 
@@ -1519,7 +1523,7 @@ bool mzt_ipc_scrobbler_credentials_set_ex(mzt_ipc *c, const char *id, const char
                                           const char *username, const char *endpoint, const char *token);
 bool mzt_ipc_scrobbler_credentials_set_lastfm(mzt_ipc *c, const char *id, const char *username,
                                               const char *api_key, const char *api_secret);
-bool mzt_ipc_history_scrobble_selected(mzt_ipc *c, const int64_t *ids, size_t count,
+bool mzt_ipc_history_scrobble_selected(mzt_ipc *c, const size_t *rows, size_t count,
                                         const char *const *destinations, size_t dest_count);
 bool mzt_ipc_history_forget_behavior(mzt_ipc *c, const mzt_history_row *row, bool include_imported);
 bool mzt_ipc_scrobbler_retry_pending(mzt_ipc *c, const char *const *ids, size_t count);

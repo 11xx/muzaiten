@@ -54,6 +54,12 @@
 
 ### Reliability
 
+- **Scrobble selected** in both Umber History views preserves each local
+  play's original time and track details after library adoption. Choosing
+  a destination keeps unsubmitted plays visible. The runtime skips pending
+  and sent deliveries, excludes imports and confirms the new count only
+  after the whole selection succeeds.
+
 - **Retry pending** in Umber History asks only the selected, enabled servers
   to retry. Offline mode keeps deliveries queued. History shows when the
   runtime accepts the request and refreshes counts as uploads finish.

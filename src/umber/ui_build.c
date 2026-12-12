@@ -899,7 +899,8 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
     int subtab = is_modal ? ui->history_modal_subtab : ui->history_subtab;
     bool obscured = !is_modal && mzt_has_any_overlay(ui);
     mzt_history_scroll *scroll = &pane->tabs[subtab];
-    pane->drawn_query_serial = live_history ? ipc->history_query_serial : 0;
+    // A retained page can stay visible during refresh, but its row positions cannot target the replacement.
+    pane->drawn_query_serial = live_history && ipc->history_read == MZT_READ_READY ? ipc->history_query_serial : 0;
     pane->drawn_scrobblers_revision = scrobblers_ready ? ipc->scrobblers_revision : 0;
     if (pane->inline_row >= 0 && !(live_v2 && ipc->scrobblers_read == MZT_READ_LOADING)) {
         (void)mzt_ui_sync_scrob_inline(ui, pane, ipc);
@@ -993,12 +994,7 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
         if (history_error) {
             hsum = "Could not load listening history or scrobbler status. Use Refresh to retry.";
         } else if (live_history) {
-            hsum = mzt_arena_printf(ui, "%d %s listens · %d shown", ipc->history_total_listens,
-                                    (pane->destination_count > 0) ? "matching" : "total", total_rows);
-            if ((pane->destination_count > 0) && ipc->history_stats_read == MZT_READ_READY) {
-                hsum = mzt_arena_printf(ui, "%d total listens · %d matching · %d shown",
-                                         ipc->history_stats_total, ipc->history_total_listens, total_rows);
-            }
+            hsum = mzt_arena_printf(ui, "%d total listens · %d shown", ipc->history_total_listens, total_rows);
             if (ipc->history_read == MZT_READ_LOADING) hsum = "Loading more listens...";
         } else if (live_v2) {
             hsum = "Loading listening history...";
@@ -1006,7 +1002,8 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
             hsum = mzt_arena_printf(ui, "%d demo plays · %s", total_rows, dest_lbl);
         }
         gishur_box sb = {db.x + db.width + 12.0f, y + 6.0f, pw - db.width - 32.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-        bool result = ipc && ipc->backlog_notice_until_ms > mzt_now_ms();
+        bool result = ipc && ipc->backlog_notice_until_ms > mzt_now_ms() &&
+                      (!history_error || ipc->backlog_notice_is_error);
         if (ipc && ipc->backlog_pending) hsum = "Waiting for backlog confirmation...";
         else if (result) hsum = ipc->backlog_notice;
         mzt_emit_text(ui, ID_TOOLBAR_SUMMARY, &sb, hsum, STYLE_SMALL,
@@ -1128,7 +1125,7 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
                 t_artist = hr->track.artist;
                 t_album = hr->track.album;
                 t_dur = hr->track.duration_sec;
-                t_stat = hr->dest_summary[0] ? hr->dest_summary : (hr->any_sent ? "Scrobbled" : "Pending");
+                t_stat = hr->locally_recorded ? hr->dest_summary : "Imported";
                 stat_col = hr->any_sent ? th->ok_green : th->text_muted;
             } else if (i < ui->catalog.track_count) {
                 const mzt_cat_track *ct = &ui->catalog.tracks[i];
@@ -1149,7 +1146,7 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
             const mzt_history_row *listen = live_history && (size_t)i < ipc->history_count ? &ipc->history_rows[i] : NULL;
             mzt_label label = {
                 .surface = ID_HIST_DEST_BTN,
-                .occurrence = listen ? listen->track.path : t_time,
+                .occurrence = listen ? (listen->listen_id[0] ? listen->listen_id : listen->track.path) : t_time,
                 .serial = listen ? (uint64_t)listen->id : 0,
                 .focused = listen && ush_selection_focus(pane->selection, &focus) && focus == (size_t)i
             };
@@ -1188,14 +1185,26 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
             {"Clear backlog",                       MZT_HHIT_BTN_CLEAR_BACKLOG, false, true},
             {"Refresh",                             MZT_HHIT_BTN_REFRESH,       false, true},
         };
+        bool can_scrobble = !ipc || !ipc->backlog_pending;
+        if (live_history && can_scrobble) {
+            size_t n = 0;
+            const size_t *indices = ush_selection_indices(pane->selection, &n);
+            for (size_t i = 0; i < n; ++i) {
+                if (indices[i] >= ipc->history_count || !ipc->history_rows[indices[i]].locally_recorded) {
+                    can_scrobble = false;
+                    break;
+                }
+            }
+        }
         float lx = px + 10.0f;
         float rx = px + pw - 10.0f;
         for (int i = 0; i < 2; ++i) {
             float bw = mzt_measure_text_w(ui, hbtns[i].lbl, STYLE_SMALL) + 20.0f;
             gishur_box bb = {lx, content_bottom + 7.0f, bw, 26.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_hist_hits_push(ui, hbtns[i].kind, &bb, i, 0);
-            mzt_emit_kv_button(ui, (uint32_t)(ID_HIST_BTN_BASE + i), &bb, hbtns[i].lbl,
-                               hbtns[i].primary, false, allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bb), outer_clip);
+            bool enabled = hbtns[i].kind != MZT_HHIT_BTN_SCROBBLE_SEL || can_scrobble;
+            if (enabled) mzt_hist_hits_push(ui, hbtns[i].kind, &bb, i, 0);
+            mzt_emit_kv_button_ex(ui, (uint32_t)(ID_HIST_BTN_BASE + i), &bb, hbtns[i].lbl,
+                               hbtns[i].primary, false, enabled, allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bb), outer_clip);
             lx += bw + 8.0f;
         }
         for (int i = 4; i >= 2; --i) {

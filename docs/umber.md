@@ -481,13 +481,21 @@ credentials between storage backends.
   changes or the runtime reconnects, check the destination again before
   retrying. Wait for the runtime to confirm removal.
 - History loads when either surface opens or the active tab changes. The
-  destination filter matches listens associated with any checked destination
-  before paging through the results. Use `Refresh` to retry a failed history
-  load. Use Shift to select a range or Ctrl to toggle individual listens.
-  `Scrobble selected` queues the selection for enabled destinations in the
-  current filter. The workspace and modal keep their own tabs, filters, and
-  selections. `Forget track's listening behavior...` requires a single
-  loaded listen with a track path and opens a confirmation.
+  workspace and modal keep their own tabs, filters and selections. The
+  **Destination** filter scopes the delivery status shown on each row.
+  Plays you have never sent to those destinations remain visible. Use
+  **Refresh** to retry a failed load.
+- Use Shift to select a range or Ctrl to toggle individual listens. Choose
+  only locally recorded plays for **Scrobble selected**. Imported listens
+  are ineligible. Each play keeps its original time and track details,
+  including repeat plays of the same recording. Only enabled destinations
+  in the filter receive new deliveries. **All destinations** includes all
+  enabled servers. Pending and sent pairs are skipped. The confirmation
+  counts newly queued deliveries, so one play queued to two servers counts
+  as two. Offline mode keeps them pending. If a play or destination is
+  unavailable, refresh and check the selection before retrying.
+- **Forget track's listening behavior...** requires a single loaded listen
+  with a track path and opens a confirmation.
 - **Desktop dialog suite:** modal sheets and dialogs cover Preferences and Settings (workspace layout, visual theme, audio output and playback options, library roots and scanning, artwork resolution and cache budget, radio tuning), Keybindings (`Settings > Keybindings...`, editing `[navigation]`, `[queue]`, `[library]` including `focus-order`, and `[explorer]` presets and overrides saved to `keybindings.dsl`, plus read-only reference tabs for Search and Playlists), Extensions Manager (sign-in and credential vault), Track Details/Properties, Track Information Panel configuration, Listening History Statistics, Review Queue/Playlist Diff, Customize Tabs, Add to Playlist, real text-input prompts (`New Playlist`, `Rename Playlist`, `Save Queue As`), and About.
 
 Open sheets, dialogs, and popovers capture pointer and keyboard input. Escape
@@ -567,7 +575,7 @@ muzaiten-umber --view queue --wait-vulkan --capture queue.png --dump-umbf queue.
 
 On handshake, `hello` and `runtime-info` advertise `protocol_version: 2` and `v2_capabilities`:
 
-`library`, `search`, `artwork`, `playlists`, `files`, `history`, `scrobble`, `ratings`, `extensions-catalogue`, `radio`, `timebase`.
+`library`, `search`, `artwork`, `playlists`, `files`, `history`, `history-local-scrobbles`, `scrobble`, `ratings`, `extensions-catalogue`, `radio`, `timebase`.
 
 Clients subscribe to push deltas across 11 domains via `subscribe`:
 
@@ -603,6 +611,25 @@ for the visible items.
 | Ratings & track flags | `rate-album`, `track-flags-get`, `track-flags-set` (alongside `rate` and track preferences) |
 | Extensions catalogue, sign-in & vault | `extension-catalogue-open`, `extension-catalogue-browse`, `extension-catalogue-search`, `extension-catalogue-detail`, `extension-catalogue-close`, `extension-catalogue-action`, `extension-catalogue-direct-action`, `extension-accounts-list`, `extension-account-switch`, `extension-signin-begin`, `extension-signin-view`, `extension-signin-answer`, `extension-signin-launch`, `extension-signin-cancel`, `extension-vault-status`, `extension-vault-select-backend`, `extension-vault-open`, `extension-vault-lock` |
 | Radio | `extension-radio-start`, `radio-status`, `radio-toggle`, `radio-refresh`, `radio-config-set` |
+
+`history-list` returns each play's `locally_recorded` flag, time, track
+and deliveries. With `delivery_scope_only: true`, destination IDs limit the
+delivery details on each row. The page includes unowed listens. By default,
+destination IDs filter the listens themselves to those owed to any named
+destination.
+
+Use the `history-local-scrobbles` capability for **Scrobble selected**.
+Send `history-scrobble-selected` with the current `store_generation`,
+`destination_ids` or one `destination_id`, and exactly one list of listens.
+Use positive numeric `ids` for legacy History and public `listen_ids` for a
+selected generation. Keep the generation from the read. A stale generation,
+unknown or imported listen, disabled or missing destination, or storage
+failure rejects the whole request. The runtime resolves original times and
+track snapshots from History. Caller-supplied metadata is ignored. A request
+can contain up to 5,000 listens and 50,000 listen-destination pairs. Split
+larger selections into separate requests. The reply echoes the distinct
+`destinations` and reports newly queued pairs in `marked`. A zero count
+means no new deliveries. Upload completion is separate.
 
 `scrobbler-clear-backlog` takes a nonempty `destination_ids` array or a
 single `id`. Repeated IDs count once. Umber sets `require_configured` to true

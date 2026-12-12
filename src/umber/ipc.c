@@ -126,6 +126,7 @@ typedef enum req_kind {
     REQ_PLAYBACK_RESUME_APPLY,
     REQ_UI_LEGACY_SETTINGS_EXPORT,
     REQ_HISTORY_MUTATE,
+    REQ_HISTORY_SCROBBLE,
     REQ_PLAYLIST_EDIT,
     REQ_PLAYLIST_EXPORT,
     REQ_PLAYLIST_SEARCH,
@@ -3165,6 +3166,7 @@ static void apply_files_list_reply(mzt_ipc *c, const mzt_json *msg) {
 static void apply_history_list_reply(mzt_ipc *c, const pending_req *pr, const mzt_json *msg) {
     mzt_ipc_state *s = &c->st;
     s->history_read = MZT_READ_ERROR;
+    if (strcmp(s->history_generation, s->store_generation)) return;
     s->history_total_listens = (int)mzt_json_i64(mzt_json_get(msg, "total_listens"),
                                                  s->history_total_listens);
     int req_off = (pr != NULL && pr->req_offset > 0) ? pr->req_offset : 0;
@@ -3190,10 +3192,23 @@ static void apply_history_list_reply(mzt_ipc *c, const pending_req *pr, const mz
         const mzt_json *it = mzt_json_at(rows, i);
         mzt_history_row *dst = &s->history_rows[base + i];
         memset(dst, 0, sizeof(*dst));
-        dst->id = mzt_json_i64(mzt_json_get(it, "id"), 0);
+        double id = mzt_json_num(mzt_json_get(it, "id"), -1);
+        dst->id = id >= 0 && id <= 9007199254740991.0 && id == floor(id) ? (int64_t)id : -1;
+        const mzt_json *key = mzt_json_get(it, "listen_id");
+        const char *listen = mzt_json_str(key, "");
+        if (key) {
+            if (mzt_json_len(key) == 33 && strlen(listen) == 33 && !strncmp(listen, "listen_", 7) &&
+                listen[7] >= '0' && listen[7] <= '7' && strspn(listen + 7, "0123456789abcdefghjkmnpqrstvwxyz") == 26)
+                copy_str(dst->listen_id, sizeof(dst->listen_id), listen);
+            else
+                dst->id = -1;
+        }
+        dst->placeholder = !dst->id && !key && !mzt_json_get(it, "locally_recorded") &&
+                           !mzt_json_get(it, "listened_at_secs") && !s->history_generation[0];
         dst->listened_at_secs = mzt_json_i64(mzt_json_get(it, "listened_at_secs"), 0);
-        dst->time_known = mzt_json_bool(mzt_json_get(it, "time_known"), true);
-        dst->locally_recorded = mzt_json_bool(mzt_json_get(it, "locally_recorded"), true);
+        dst->time_known = mzt_json_bool(mzt_json_get(it, "time_known"), !key);
+        dst->locally_recorded = mzt_json_bool(mzt_json_get(it, "locally_recorded"),
+                                               !key && !mzt_json_get(it, "locally_recorded"));
         parse_track_obj(mzt_json_get(it, "track"), (int)(base + i), &dst->track);
 
         const mzt_json *dels = mzt_json_get(it, "deliveries");
@@ -5863,7 +5878,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
     if (pr.kind == REQ_QUEUE) {
         c->queue_slice_inflight = false;
     }
-    if (pr.kind == REQ_SCROBBLER_CLEAR || pr.kind == REQ_SCROBBLER_RETRY) {
+    if (pr.kind == REQ_SCROBBLER_CLEAR || pr.kind == REQ_SCROBBLER_RETRY || pr.kind == REQ_HISTORY_SCROBBLE) {
         if (!pr.backlog_ids) return true;
         --s->backlog_pending;
         const mzt_json *ids = mzt_json_get(msg, "destinations");
@@ -5877,6 +5892,18 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         double cleared = mzt_json_num(mzt_json_get(msg, "cleared"), -1);
         if (!ok) {
             backlog_notice(c, mzt_json_str(mzt_json_get(msg, "error"), "Backlog request refused."), true);
+        } else if (pr.kind == REQ_HISTORY_SCROBBLE) {
+            double marked = mzt_json_num(mzt_json_get(msg, "marked"), -1);
+            if (!matches || marked < 0 || marked > pr.aux_id || marked != floor(marked) ||
+                strcmp(pr.aux_key, s->store_generation)) {
+                backlog_notice(c, "Could not confirm selected scrobbles. Check the refreshed counts.", true);
+            } else if (marked == 0) {
+                backlog_notice(c, "No new scrobbles queued.", false);
+            } else {
+                char message[96];
+                snprintf(message, sizeof(message), "Queued %d new scrobble%s.", (int)marked, marked == 1 ? "" : "s");
+                backlog_notice(c, message, false);
+            }
         } else if (pr.kind == REQ_SCROBBLER_RETRY) {
             if (matches && mzt_json_bool(mzt_json_get(msg, "retried"), false))
                 backlog_notice(c, "Retry requested for enabled destinations.", false);
@@ -6160,6 +6187,8 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
     case REQ_HELLO: {
         apply_scan_config(s, mzt_json_get(msg, "scan_config"));
         s->hello_done = true;
+        const mzt_json *capabilities = mzt_json_get(msg, "v2_capabilities");
+        s->history_requires_upgrade = capabilities && !json_array_has_str(capabilities, "history-local-scrobbles");
         s->protocol_version = (int)mzt_json_i64(mzt_json_get(msg, "protocol_version"), 1);
         s->multiplexed_requests = mzt_json_bool(mzt_json_get(msg, "multiplexed_requests"), false);
         copy_str(s->access_tier, sizeof(s->access_tier), mzt_json_str(mzt_json_get(msg, "tier"), "admin"));
@@ -6216,6 +6245,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
                  mzt_json_str(mzt_json_get(msg, "undo_status"), "ok"),
                  (unsigned long long)s->queue_revision);
         break;
+    case REQ_HISTORY_SCROBBLE:
     case REQ_SCROBBLER_CLEAR:
     case REQ_SCROBBLER_RETRY:
     case REQ_WORKFLOW:
@@ -7058,6 +7088,7 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.scan_power[0] = 0;
     c->st.scan_show_placeholders = false;
     c->st.connection_generation++;
+    c->st.store_generation[0] = 0;
     c->st.hello_done = false;
     c->st.protocol_version = 0;
     c->st.history_loaded = false;
@@ -9537,6 +9568,10 @@ bool mzt_ipc_fetch_history(mzt_ipc *c, int offset, int limit, const char *filter
     jbuf_append_i64(&jb, limit);
     jbuf_append_raw(&jb, ",\"filter\":");
     jbuf_append_quoted(&jb, filter != NULL ? filter : "");
+    if (offset == 0)
+        copy_str(c->st.history_generation, sizeof(c->st.history_generation), c->st.store_generation);
+    jbuf_append_raw(&jb, ",\"delivery_scope_only\":true,\"store_generation\":");
+    jbuf_append_quoted(&jb, c->st.history_generation);
     if (count == 1U) {
         jbuf_append_raw(&jb, ",\"destination_id\":");
         jbuf_append_quoted(&jb, destinations[0]);
@@ -11422,36 +11457,6 @@ bool mzt_ipc_scrobbler_credentials_set(mzt_ipc *c, const char *id, const char *u
     return mzt_ipc_scrobbler_credentials_set_ex(c, id, NULL, username, endpoint, token);
 }
 
-bool mzt_ipc_history_scrobble_selected(mzt_ipc *c, const int64_t *ids, size_t count,
-                                        const char *const *destinations, size_t dest_count) {
-    if (c == NULL || ids == NULL || count == 0U || destinations == NULL || dest_count == 0U) return false;
-    if (c->st.conn == MZT_CONN_DEMO) {
-        snprintf(c->st.scrobbler_notice, sizeof(c->st.scrobbler_notice),
-                 "Queued %zu selected %s for scrobbling.", count, count == 1U ? "listen" : "listens");
-        c->st.scrobbler_notice_is_error = false;
-        c->st.state_version++;
-        return true;
-    }
-    if (c->st.conn != MZT_CONN_CONNECTED) return false;
-    mzt_jbuf jb;
-    memset(&jb, 0, sizeof(jb));
-    jbuf_append_raw(&jb, "{\"command\":\"history-scrobble-selected\",\"args\":{\"ids\":[");
-    for (size_t i = 0U; i < count; ++i) {
-        if (i > 0U) jbuf_append_raw(&jb, ",");
-        jbuf_append_i64(&jb, ids[i]);
-    }
-    jbuf_append_raw(&jb, "],\"destination_ids\":[");
-    for (size_t i = 0U; i < dest_count; ++i) {
-        if (i > 0U) jbuf_append_raw(&jb, ",");
-        jbuf_append_quoted(&jb, destinations[i]);
-    }
-    jbuf_append_raw(&jb, "]}}");
-    bool ok = !jb.failed && send_json_line_full(c, jb.data, REQ_HISTORY_MUTATE, 0, 0, 0, NULL,
-                                                "Queued selected listens for scrobbling.");
-    jbuf_free(&jb);
-    return ok;
-}
-
 bool mzt_ipc_history_forget_behavior(mzt_ipc *c, const mzt_history_row *row, bool include_imported) {
     if (c == NULL || c->st.conn != MZT_CONN_CONNECTED || row == NULL ||
         row->id <= 0 || row->track.path[0] == '\0') return false;
@@ -11465,6 +11470,79 @@ bool mzt_ipc_history_forget_behavior(mzt_ipc *c, const mzt_history_row *row, boo
                                                 "Forgot listening behavior for track.");
     jbuf_free(&jb);
     return ok;
+}
+
+static bool send_backlog(mzt_ipc *c, req_kind kind, mzt_jbuf *jb, char (*scope)[96], size_t n, size_t listens) {
+    for (size_t i = 0; i < n; ++i) {
+        if (i) jbuf_append_raw(jb, ",");
+        jbuf_append_quoted(jb, scope[i]);
+    }
+    jbuf_append_raw(jb, "]}}");
+    bool ok = !jb->failed && send_json_line_full(c, jb->data, kind, 0, 0, (int64_t)(listens * n),
+                                               c->st.history_generation, NULL);
+    jbuf_free(jb);
+    if (!ok) {
+        free(scope);
+        return false;
+    }
+    pending_req *pr = &c->pending[c->pending_count - 1];
+    pr->backlog_ids = scope;
+    pr->backlog_count = n;
+    ++c->st.backlog_pending;
+    c->st.backlog_notice_until_ms = 0;
+    ++c->st.state_version;
+    return true;
+}
+
+bool mzt_ipc_history_scrobble_selected(mzt_ipc *c, const size_t *rows, size_t count,
+                                        const char *const *destinations, size_t dest_count) {
+    if (!c || !rows || !count || count > 5000 || !destinations || !dest_count || dest_count > 50000 / count ||
+        c->st.conn != MZT_CONN_CONNECTED || c->st.backlog_pending || c->st.history_read != MZT_READ_READY ||
+        strcmp(c->st.history_generation, c->st.store_generation)) return false;
+    char (*scope)[96] = calloc(dest_count, sizeof(*scope));
+    if (!scope) return false;
+    for (size_t i = 0; i < dest_count; ++i) {
+        const mzt_scrobbler_dest *dest = mzt_scrobbler_target(&c->st, destinations[i]);
+        if (!dest || !dest->enabled) {
+            free(scope);
+            return false;
+        }
+        copy_str(scope[i], sizeof(*scope), dest->id);
+    }
+
+    mzt_jbuf jb = {0};
+    size_t n = 0;
+    bool selected = false;
+    for (size_t i = 0; i < count; ++i) {
+        if (rows[i] >= c->st.history_count) goto invalid;
+        const mzt_history_row *row = &c->st.history_rows[rows[i]];
+        if (row->placeholder) continue;
+        bool native = row->listen_id[0] != 0;
+        if (!row->locally_recorded || !row->time_known || (n && native != selected)) goto invalid;
+        if (native) {
+            if (row->id != 0 || !c->st.history_generation[0] || c->st.history_requires_upgrade) goto invalid;
+        } else if (row->id <= 0 || !strncmp(c->st.history_generation, "localgen_", 9)) {
+            goto invalid;
+        }
+        if (!n) {
+            selected = native;
+            jbuf_append_raw(&jb, "{\"command\":\"history-scrobble-selected\",\"args\":{\"store_generation\":");
+            jbuf_append_quoted(&jb, c->st.history_generation);
+            jbuf_append_raw(&jb, native ? ",\"listen_ids\":[" : ",\"ids\":[");
+        } else {
+            jbuf_append_raw(&jb, ",");
+        }
+        if (native) jbuf_append_quoted(&jb, row->listen_id);
+        else jbuf_append_i64(&jb, row->id);
+        ++n;
+    }
+    if (!n) goto invalid;
+    jbuf_append_raw(&jb, "],\"destination_ids\":[");
+    return send_backlog(c, REQ_HISTORY_SCROBBLE, &jb, scope, dest_count, n);
+invalid:
+    free(scope);
+    jbuf_free(&jb);
+    return false;
 }
 
 static bool request_backlog(mzt_ipc *c, const char *const *ids, size_t count, req_kind kind) {
@@ -11516,24 +11594,7 @@ static bool request_backlog(mzt_ipc *c, const char *const *ids, size_t count, re
     jbuf_append_raw(&jb, retry
         ? "{\"command\":\"scrobbler-retry-pending\",\"args\":{\"destination_ids\":["
         : "{\"command\":\"scrobbler-clear-backlog\",\"args\":{\"require_configured\":true,\"destination_ids\":[");
-    for (size_t i = 0; i < n; ++i) {
-        if (i) jbuf_append_raw(&jb, ",");
-        jbuf_append_quoted(&jb, scope[i]);
-    }
-    jbuf_append_raw(&jb, "]}}");
-    bool ok = !jb.failed && send_json_line_full(c, jb.data, kind, 0, 0, 0, NULL, NULL);
-    jbuf_free(&jb);
-    if (!ok) {
-        free(scope);
-        return false;
-    }
-    pending_req *pr = &c->pending[c->pending_count - 1];
-    pr->backlog_ids = scope;
-    pr->backlog_count = n;
-    ++c->st.backlog_pending;
-    c->st.backlog_notice_until_ms = 0;
-    ++c->st.state_version;
-    return true;
+    return send_backlog(c, kind, &jb, scope, n, 0);
 }
 
 bool mzt_ipc_scrobbler_retry_pending(mzt_ipc *c, const char *const *ids, size_t count) {
