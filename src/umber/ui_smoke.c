@@ -3886,6 +3886,129 @@ done:
     return ok;
 }
 
+static bool smoke_annotation_field(const umber_frame *frame, const char *key, const char *value) {
+    for (uint32_t i = 1; i < frame->count; ++i) {
+        const umber_command *k = &frame->commands[i - 1], *v = &frame->commands[i];
+        if (k->kind == UMBER_TEXT && v->kind == UMBER_TEXT && k->element == v->element &&
+            k->length == strlen(key) && memcmp(k->text, key, k->length) == 0 &&
+            v->length == strlen(value) && memcmp(v->text, value, v->length) == 0) return true;
+    }
+    return false;
+}
+
+static bool smoke_player_menu(mzt_ui *ui, mzt_ipc *ipc, const char *label) {
+    gishur_box box;
+    if (!mzt_ui_find_node_box(ui, ID_PB_TITLE_GRP, &box)) return false;
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_RIGHT, box.x + box.width * 0.5f,
+                      box.y + box.height * 0.5f, 1U);
+    return ui->ctx_menu.open && smoke_invoke_context_label(ui, ipc, label);
+}
+
+static bool smoke_player_annotations(mzt_renderer *rnd) {
+    const char *inspect = "personal-annotation-inspect";
+    const char *facts = "\"ok\":true,\"recording\":\"recording_fixture\","
+        "\"rating\":{\"heads\":[\"one\",\"two\"],\"conflict\":true,\"values\":["
+        "{\"id\":\"one\",\"origin\":\"first source\",\"value\":0},"
+        "{\"id\":\"two\",\"origin\":\"second source\",\"state\":\"cleared\",\"value\":null}]},"
+        "\"preference\":{\"heads\":[],\"values\":[],\"conflict\":false}";
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    int peer = -1;
+    bool ok = false;
+    char wire[16384];
+    umber_frame frame;
+    const char *step = "handshake";
+    if (!ui || !ipc || !smoke_scrobbler_peer(ipc, &peer)) goto done;
+    for (int i = 0; i < 2; ++i) {
+        step = i ? "title menu" : "Details button";
+        char playback[512];
+        snprintf(playback, sizeof(playback), "{\"type\":\"delta\",\"domain\":\"playback\","
+            "\"status\":{\"playback\":{\"state\":\"Playing\"},\"track\":{\"path\":\"muzaiten-ext:fixture/song\","
+            "\"title\":\"Fixture song\",\"occurrence_id\":\"queue-%d\",\"extension_connection_id\":\"account-a\","
+            "\"personal\":true,\"preference\":\"neutral\",\"effective_rating\":80}}}", i);
+        if (!smoke_peer_send_and_poll(peer, ipc, playback) ||
+            !mzt_ui_build_frame(ui, 1440, 960, st, rnd, &frame) ||
+            !(i ? smoke_player_menu(ui, ipc, "Rating and preference") : smoke_click_label(ui, ipc, &frame, "Details")) ||
+            ui->dlg.active != MZT_DLG_ANNOTATION_DETAILS) goto done;
+        (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+        mzt_json *msg = smoke_find_command(wire, inspect);
+        const mzt_json *args = mzt_json_get(msg, "args");
+        bool exact = strcmp(mzt_json_str(mzt_json_get(args, "path"), ""), "muzaiten-ext:fixture/song") == 0 &&
+            strcmp(mzt_json_str(mzt_json_get(args, "extension_connection_id"), ""), "account-a") == 0 &&
+            !mzt_json_get(args, "recording") && !mzt_json_get(args, "occurrence_id");
+        mzt_json_free(msg);
+        step = "pending and exact account";
+        if (!exact || !mzt_ui_build_frame(ui, 1440, 960, st, rnd, &frame) ||
+            !smoke_frame_has_text(&frame, 0, "Inspecting personal") ||
+            smoke_frame_has_text(&frame, 0, "recording_")) goto done;
+        step = "recording, revisions and explicit zero";
+        if (!smoke_reply(peer, ipc, smoke_command_id(wire, inspect), facts) ||
+            !mzt_ui_build_frame(ui, 1440, 960, st, rnd, &frame) ||
+            !smoke_frame_has_text(&frame, 0, "recording_fixture") ||
+            !smoke_frame_has_text(&frame, 0, "Rating · Conflict") ||
+            !smoke_frame_has_text(&frame, 0, "first source") ||
+            !smoke_frame_has_text(&frame, 0, "second source") ||
+            !smoke_frame_has_text(&frame, 0, "Neutral") ||
+            !smoke_frame_has_text(&frame, 0, "Cleared") ||
+            !smoke_frame_has_text(&frame, 0, "Preference · Never set") ||
+            !smoke_annotation_field(&frame, "0 / 100", "first source") ||
+            smoke_frame_has_text(&frame, 0, "Keep ")) goto done;
+        send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+        if (ui->dlg.active != MZT_DLG_NONE) goto done;
+    }
+    step = "late reply after account change";
+    mzt_dialogs_open(ui, MZT_DLG_ANNOTATION_DETAILS, ipc, NULL);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_peer_send_and_poll(peer, ipc, "{\"type\":\"delta\",\"domain\":\"playback\","
+        "\"status\":{\"track\":{\"path\":\"muzaiten-ext:fixture/song\",\"extension_connection_id\":\"account-b\"}}}") ||
+        !smoke_reply(peer, ipc, smoke_command_id(wire, inspect), facts) ||
+        !mzt_ui_build_frame(ui, 1440, 960, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0, "Playback changed") || smoke_frame_has_text(&frame, 0, "recording_fixture")) goto done;
+    step = "rejected lookup";
+    mzt_dialogs_open(ui, MZT_DLG_ANNOTATION_DETAILS, ipc, NULL);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, inspect), "\"ok\":false,\"error\":\"Rejected\"") ||
+        !mzt_ui_build_frame(ui, 1440, 960, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0, "Personal annotations unavailable") ||
+        smoke_frame_has_text(&frame, 0, "Never set")) goto done;
+    step = "incomplete revision list";
+    mzt_dialogs_open(ui, MZT_DLG_ANNOTATION_DETAILS, ipc, NULL);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, inspect),
+            "\"ok\":true,\"recording\":\"recording_other\",\"rating\":{\"heads\":[\"missing\"]}") ||
+        !mzt_ui_build_frame(ui, 1440, 960, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0, "Rating · Unknown") ||
+        smoke_frame_has_text(&frame, 0, "Never set")) goto done;
+    step = "conflict editor";
+    mzt_dialogs_open_annotation(ui, st->current_path, st->current_ext_connection_id, ipc, NULL);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, inspect), facts) ||
+        !mzt_ui_build_frame(ui, 1440, 960, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0, "Keep 0")) goto done;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    step = "separate Properties";
+    for (int i = 0; i < 3; ++i) {
+        if (!mzt_ui_build_frame(ui, 1440, 960, st, rnd, &frame) ||
+            !smoke_player_menu(ui, ipc, "Properties") || ui->dlg.active != MZT_DLG_TRACK_PROPERTIES) goto done;
+        uint64_t id = smoke_detail_request(peer, ipc, "muzaiten-ext:fixture/song", "account-b");
+        char detail[512];
+        snprintf(detail, sizeof(detail), "\"ok\":true,\"track\":{\"path\":\"muzaiten-ext:fixture/song\","
+            "\"extension_connection_id\":\"account-b\",\"disc_number\":%d},\"audio\":{\"channels\":%d}", i == 1 ? 3 : i, i);
+        if (!smoke_reply(peer, ipc, id, detail) || !mzt_ui_build_frame(ui, 1440, 960, st, rnd, &frame) ||
+            !smoke_annotation_field(&frame, "Channels", i == 1 ? "1" : i == 2 ? "2" : "-") ||
+            !smoke_annotation_field(&frame, "Disc", i == 1 ? "3" : i == 2 ? "2" : "-")) goto done;
+        send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    }
+    ok = true;
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: player annotations failed at %s\n", step);
+    if (peer >= 0) close(peer);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
 static bool smoke_s3e_secondary_workflows(mzt_renderer *rnd) {
     const int width = 1280, height = 800;
     int pair[2] = {-1, -1};
@@ -10267,6 +10390,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     if (!smoke_drawer_track_identity(rnd, width, height)) return false;
     if (!smoke_s3b_fixes_dialogs_ipc(rnd, width, height)) return false;
     if (!smoke_s3d_indicators_pickers_tooltips(rnd)) return false;
+    if (!smoke_player_annotations(rnd)) return false;
     if (!smoke_s3e_secondary_workflows(rnd)) return false;
     if (!smoke_s3c_playlist_resolution_portable(rnd, width, height)) return false;
 

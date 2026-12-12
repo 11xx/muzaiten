@@ -3861,7 +3861,7 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
         return true;
     }
     case CTX_PB_RATING_PREF:
-        ui->details_dialog_open = true;
+        mzt_dialogs_open(ui, MZT_DLG_ANNOTATION_DETAILS, ipc, win);
         return true;
     case CTX_PB_PROPERTIES:
         mzt_dialogs_open(ui, MZT_DLG_TRACK_PROPERTIES, ipc, win);
@@ -5168,15 +5168,6 @@ static bool handle_floating_popups_click(mzt_ui *ui, float mx, float my, mzt_ipc
         }
         mzt_smooth_cancel(&ui->files_root_smooth);
         ui->files_root_dropdown_open = false;
-        return true;
-    }
-
-    /* 1. Details dialog */
-    if (ui->details_dialog_open) {
-        if (mzt_point_in_popup(mx, my, &ui->popup_details_close_rect) ||
-            !mzt_point_in_popup(mx, my, &ui->popup_details_rect)) {
-            ui->details_dialog_open = false;
-        }
         return true;
     }
 
@@ -8709,7 +8700,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
 
         /* PlayerBar controls */
         if (hit_id == ID_PB_DETAILS_BTN) {
-            mzt_dialogs_open(ui, MZT_DLG_TRACK_PROPERTIES, ipc, win);
+            mzt_dialogs_open(ui, MZT_DLG_ANNOTATION_DETAILS, ipc, win);
             return true;
         }
         if (hit_id == ID_STATUS_LAYOUT) {

@@ -1931,9 +1931,10 @@ static void emit_player_bar_commands(mzt_ui *ui, const gishur_frame *gf,
 
     if (mzt_find_box_ui(ui, gf, ID_PB_DETAILS_BTN, &b)) {
         bool hov = allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
-        if (ui->details_dialog_open || hov) {
+        bool inspecting = ui->dlg.active == MZT_DLG_ANNOTATION_DETAILS;
+        if (inspecting || hov) {
             mzt_emit_fill(ui, ID_PB_DETAILS_BTN, &b, 4.0f,
-                          ui->details_dialog_open ? th->tab_active_bg : th->btn_hover, 0U);
+                          inspecting ? th->tab_active_bg : th->btn_hover, 0U);
         }
         mzt_emit_text(ui, ID_PB_DETAILS_BTN, &b, "Details", STYLE_SMALL, th->text_primary, true, false, 0U);
     }
@@ -2964,8 +2965,6 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
     ui->popup_vol_rect.visible = false;
     ui->popup_vol_slider_rect.visible = false;
     ui->popup_heart_rect.visible = false;
-    ui->popup_details_rect.visible = false;
-    ui->popup_details_close_rect.visible = false;
     ui->popup_group_by_rect.visible = false;
     ui->popup_album_sort_rect.visible = false;
     ui->popup_files_root_rect.visible = false;
@@ -3437,54 +3436,6 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
             mzt_emit_text(ui, ID_PB_FAV_BTN, &lb, pref_items[i], STYLE_SMALL,
                           hov ? th->text_on_accent : th->text_primary, false, false, 0U);
         }
-    }
-
-    /* 5. PlayerBar 'Rating and preference' Floating Dialog */
-    if (ui->details_dialog_open) {
-        bool has_track = mzt_ipc_has_active_track(ipc);
-        float dw = 480.0f, dh = 186.0f;
-        float dx = floorf((vw - dw) * 0.5f);
-        float dy = floorf((vh - dh) * 0.5f);
-        gishur_box db = {dx, dy, dw, dh, gishur_attach_idx_invalid(), 0U};
-        ui->popup_details_rect = (mzt_popup_rect){dx, dy, dw, dh, true};
-
-        gishur_box scrim = {0.0f, 0.0f, vw, vh, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_fill(ui, ID_PB_DETAILS_BTN, &scrim, 0.0f, MZT_RGBA(0, 0, 0, 48), 0U);
-        mzt_emit_shadow(ui, ID_PB_DETAILS_BTN, &db, 8.0f, 20.0f, 6.0f, th->shadow_soft, 0U);
-        mzt_emit_fill(ui, ID_PB_DETAILS_BTN, &db, 8.0f, th->popup_bg, 0U);
-        mzt_emit_border(ui, ID_PB_DETAILS_BTN, &db, 8.0f, 1.0f, th->border_subtle, 0U);
-
-        const char *title = has_track ? ipc->current_title : "No track";
-        const char *artist = has_track ? ipc->current_artist : "";
-        const char *occ = has_track ? ipc->current_occurrence_id : "";
-        int rat = has_track ? ipc->current_rating : -1;
-
-        gishur_box r0 = {dx + 18.0f, dy + 16.0f, dw - 36.0f, 20.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, ID_PB_DETAILS_BTN, &r0,
-                      mzt_arena_printf(ui, "%s - %s", artist[0] ? artist : "Unknown", title),
-                      STYLE_BODY_BOLD, th->text_primary, false, false, 0U);
-
-        gishur_box r1 = {dx + 18.0f, dy + 44.0f, dw - 36.0f, 18.0f, gishur_attach_idx_invalid(), 0U};
-        if (occ[0] != '\0') {
-            mzt_emit_text(ui, ID_PB_DETAILS_BTN, &r1, mzt_arena_printf(ui, "recording_%s", occ),
-                          STYLE_MONO, th->text_secondary, false, false, 0U);
-        }
-
-        gishur_box r2 = {dx + 18.0f, dy + 76.0f, dw - 36.0f, 18.0f, gishur_attach_idx_invalid(), 0U};
-        const char *rat_str = rat > 0
-            ? mzt_arena_printf(ui, "Rating · %.1f / 5.0 (%d/100)", (double)rat / 20.0, rat)
-            : "Rating · Never set";
-        mzt_emit_text(ui, ID_PB_DETAILS_BTN, &r2, rat_str, STYLE_BODY, th->text_primary, false, false, 0U);
-
-        gishur_box r3 = {dx + 18.0f, dy + 106.0f, dw - 36.0f, 18.0f, gishur_attach_idx_invalid(), 0U};
-        const char *pref_str = (ui->track_preference > 0) ? "Preference · Liked"
-                             : (ui->track_preference < 0 ? "Preference · Disliked" : "Preference · Never set");
-        mzt_emit_text(ui, ID_PB_DETAILS_BTN, &r3, pref_str, STYLE_BODY, th->text_primary, false, false, 0U);
-
-        gishur_box cbtn = {dx + dw - 86.0f, dy + dh - 40.0f, 68.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        ui->popup_details_close_rect = (mzt_popup_rect){cbtn.x, cbtn.y, cbtn.width, cbtn.height, true};
-        bool chov = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &cbtn);
-        mzt_emit_kv_button(ui, ID_PB_DETAILS_BTN, &cbtn, "Close", false, false, chov, 0U);
     }
 
     /* 5b. Library Artists Floating Corner Popover (8 grouping modes + counts + Filter shortcut) */

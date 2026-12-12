@@ -47,6 +47,7 @@ typedef enum mzt_dialog_id {
     MZT_DLG_MPD_CONFIG,
     MZT_DLG_EXTENSION_WORKFLOW,
     MZT_DLG_REMOTE_PUSH,
+    MZT_DLG_ANNOTATION_DETAILS,
     MZT_DLG_COUNT
 } mzt_dialog_id;
 
@@ -222,6 +223,7 @@ typedef struct mzt_dialog_state {
     bool rank_exclude_any;
     mzt_ipc *workflow_ipc;
     uint64_t workflow_serial;
+    uint64_t annotation_serial, annotation_generation;
     int workflow_row;
     int workflow_subrow;
     int64_t review_before;

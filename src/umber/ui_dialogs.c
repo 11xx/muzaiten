@@ -724,6 +724,7 @@ const char *mzt_dialog_title(mzt_dialog_id id) {
     case MZT_DLG_DUPLICATE_COPIES:   return "Duplicate Copies";
     case MZT_DLG_SAVED_QUEUE_CHOOSER:return "Saved Queues";
     case MZT_DLG_CONFIRM_ACTION:    return "Confirm Action";
+    case MZT_DLG_ANNOTATION_DETAILS: return "Rating and preference";
     case MZT_DLG_ANNOTATION_CONFLICT:return "Personal Annotation Conflict";
     case MZT_DLG_MPD_CONFIG:        return "MPD Source";
     case MZT_DLG_EXTENSION_WORKFLOW:return "Extension Management";
@@ -896,6 +897,19 @@ static void dlg_sync_drafts_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *s
     }
 }
 
+static uint64_t request_annotation(mzt_ipc *ipc, const char *path, const char *connection) {
+    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    if (st == NULL || st->conn != MZT_CONN_CONNECTED || path == NULL || !path[0]) return 0U;
+    if (connection == NULL) connection = "";
+    if (strncmp(path, "muzaiten-ext:", 13U) == 0 && !connection[0]) return 0U;
+    char quoted_path[3076], quoted_conn[772], args[3920];
+    if (!mzt_json_quote(path, quoted_path, sizeof(quoted_path)) ||
+        !mzt_json_quote(connection, quoted_conn, sizeof(quoted_conn))) return 0U;
+    snprintf(args, sizeof(args), "{\"path\":%s,\"extension_connection_id\":%s}", quoted_path, quoted_conn);
+    return mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ANNOTATION, "personal-annotation-inspect", args)
+        ? st->workflows[MZT_WORKFLOW_ANNOTATION].serial : 0U;
+}
+
 static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const char *conn_id,
                          mzt_ipc *ipc, SDL_Window *win) {
     if (ui == NULL || id <= MZT_DLG_NONE || id >= MZT_DLG_COUNT) return;
@@ -952,6 +966,7 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     d->audio_draft_dirty = false;
     d->workflow_ipc = ipc;
     d->workflow_serial = 0U;
+    d->annotation_serial = 0U;
     d->workflow_row = -1;
     d->workflow_subrow = -1;
     d->review_before = 0;
@@ -997,6 +1012,16 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
         break;
     case MZT_DLG_PLAYBACK_PROFILE:
         if (ipc != NULL) (void)mzt_ipc_audio_profile_status(ipc);
+        break;
+    case MZT_DLG_ANNOTATION_DETAILS:
+        if (mzt_ipc_has_active_track(st)) {
+            d->annotation_generation = st->current_track_gen;
+            cat_copy(d->workflow_path, sizeof(d->workflow_path), st->current_path);
+            cat_copy(d->workflow_key, sizeof(d->workflow_key), st->current_ext_connection_id);
+            if (strlen(d->workflow_path) < sizeof(st->current_path) - 1U &&
+                strlen(d->workflow_key) < sizeof(st->current_ext_connection_id) - 1U)
+                d->annotation_serial = request_annotation(ipc, d->workflow_path, d->workflow_key);
+        }
         break;
     case MZT_DLG_TRACK_PROPERTIES:
         d->props_ipc = ipc;
@@ -1500,6 +1525,62 @@ static const char *workflow_text(const mzt_json *obj, const char *key) {
     return mzt_json_str(mzt_json_get(obj, key), "");
 }
 
+static bool annotation_pending(const mzt_dialog_state *d, const mzt_ipc_state *st) {
+    return st != NULL && d->annotation_serial != 0U &&
+        st->workflows[MZT_WORKFLOW_ANNOTATION].serial == d->annotation_serial &&
+        st->workflows[MZT_WORKFLOW_ANNOTATION].pending;
+}
+
+static const mzt_json *annotation_reply(const mzt_dialog_state *d, const mzt_ipc_state *st) {
+    if (st == NULL || st->conn != MZT_CONN_CONNECTED || !d->annotation_serial ||
+        st->workflows[MZT_WORKFLOW_ANNOTATION].serial != d->annotation_serial) return NULL;
+    const mzt_json *reply = workflow_data(st, MZT_WORKFLOW_ANNOTATION);
+    const char *subject = workflow_text(reply, "recording");
+    return mzt_json_bool(mzt_json_get(reply, "ok"), false) &&
+        strncmp(subject, "recording_", 10U) == 0 && subject[10] ? reply : NULL;
+}
+
+static const char *annotation_value(mzt_ui *ui, const mzt_json *entry, bool rating) {
+    const mzt_json *value = mzt_json_get(entry, "value");
+    if (value == NULL) return NULL;
+    const char *state = workflow_text(entry, "state");
+    if (strcmp(state, "erased") == 0) return "Erased";
+    if (strcmp(state, "withheld") == 0) return "Withheld";
+    if (value->type == MZT_JSON_NULL) return strcmp(state, "cleared") == 0 ? "Cleared" : NULL;
+    if (state[0] && strcmp(state, "set") != 0) return NULL;
+    if (rating) {
+        double score = mzt_json_num(value, -1.0);
+        if (score >= 0.0 && score <= 100.0 && score == (int)score)
+            return mzt_arena_printf(ui, "%d / 100", (int)score);
+    } else {
+        const char *pref = mzt_json_str(value, "");
+        if (strcmp(pref, "like") == 0) return "Liked";
+        if (strcmp(pref, "dislike") == 0) return "Disliked";
+        if (strcmp(pref, "neutral") == 0) return "Neutral";
+    }
+    return NULL;
+}
+
+static bool annotation_resolvable(const mzt_json *entry, const char *label) {
+    const char *state = workflow_text(entry, "state");
+    return label != NULL && (!state[0] || strcmp(state, "set") == 0 || strcmp(state, "cleared") == 0)
+        && strcmp(workflow_text(entry, "value"), "neutral") != 0;
+}
+
+static bool annotation_complete(const mzt_json *section) {
+    const mzt_json *heads = mzt_json_get(section, "heads");
+    const mzt_json *values = mzt_json_get(section, "values");
+    const mzt_json *conflict = mzt_json_get(section, "conflict");
+    if (!heads || heads->type != MZT_JSON_ARRAY || !values || values->type != MZT_JSON_ARRAY ||
+        !conflict || conflict->type != MZT_JSON_BOOL || mzt_json_len(heads) != mzt_json_len(values) ||
+        (conflict->u.b && mzt_json_len(heads) < 2U)) return false;
+    for (size_t i = 0; i < mzt_json_len(heads); ++i) {
+        const char *id = mzt_json_str(mzt_json_at(heads, i), "");
+        if (!id[0] || strcmp(id, workflow_text(mzt_json_at(values, i), "id")) != 0) return false;
+    }
+    return true;
+}
+
 static const mzt_json *current_radio_workflow_profile(const mzt_json *reply) {
     const mzt_json *profiles = mzt_json_get(reply, "profiles");
     for (size_t i = 0U; i < mzt_json_len(profiles); ++i) {
@@ -1555,11 +1636,7 @@ void mzt_dialogs_open_extension_workflow(mzt_ui *ui, const char *id, int workflo
 void mzt_dialogs_open_annotation(mzt_ui *ui, const char *path, const char *connection,
                                  mzt_ipc *ipc, SDL_Window *win) {
     mzt_dialogs_open(ui, MZT_DLG_ANNOTATION_CONFLICT, ipc, win);
-    char quoted_path[3076], quoted_conn[772], args[3920];
-    if (!mzt_json_quote(path, quoted_path, sizeof(quoted_path)) ||
-        !mzt_json_quote(connection, quoted_conn, sizeof(quoted_conn))) return;
-    snprintf(args, sizeof(args), "{\"path\":%s,\"extension_connection_id\":%s}", quoted_path, quoted_conn);
-    (void)mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ANNOTATION, "personal-annotation-inspect", args);
+    ui->dlg.annotation_serial = request_annotation(ipc, path, connection);
 }
 
 void mzt_dialogs_confirm_playlist_selection(mzt_ui *ui, mzt_confirm_playlist *items, size_t count,
@@ -1682,8 +1759,8 @@ bool mzt_dialogs_tick(mzt_ui *ui, double now_ms) {
                     char recording[772], args[800];
                     if (mzt_json_quote(workflow_text(reply->data, "recording"), recording, sizeof(recording))) {
                         snprintf(args, sizeof(args), "{\"recording\":%s}", recording);
-                        (void)mzt_ipc_workflow_request(d->workflow_ipc, MZT_WORKFLOW_ANNOTATION,
-                                                        "personal-annotation-inspect", args);
+                        d->annotation_serial = mzt_ipc_workflow_request(d->workflow_ipc, MZT_WORKFLOW_ANNOTATION,
+                            "personal-annotation-inspect", args) ? st->workflows[MZT_WORKFLOW_ANNOTATION].serial : 0U;
                     }
                 }
                 return true;
@@ -2092,6 +2169,8 @@ static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *
         w = 940.0f; h = 452.0f; break;
     case MZT_DLG_SCROBBLE_CREDS:
         w = 500.0f; h = 460.0f; break;
+    case MZT_DLG_ANNOTATION_DETAILS:
+        w = 680.0f; h = 438.0f; break;
     case MZT_DLG_TRACK_PROPERTIES:
         w = 540.0f; h = 620.0f; break;
     case MZT_DLG_TRACK_INFO_CFG:
@@ -2779,8 +2858,65 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         }
         break;
     }
+    case MZT_DLG_ANNOTATION_DETAILS: {
+        if (!mzt_ipc_has_active_track(ipc) || !d->workflow_path[0] ||
+            d->annotation_generation != ipc->current_track_gen ||
+            strcmp(d->workflow_path, ipc->current_path) != 0 ||
+            strcmp(d->workflow_key, ipc->current_ext_connection_id) != 0) {
+            dlg_emit_section_hdr(ui, elem++, bx, y, bw, d->workflow_path[0]
+                ? "Playback changed. Reopen details." : "No track playing", bclip);
+            y += 26.0f;
+            break;
+        }
+        gishur_box line = playlist_box(bx, y, bw, 22.0f);
+        dlg_emit_playlist_line(ui, elem++, &line, ipc->current_title[0] ? ipc->current_title : d->workflow_path,
+                               th->text_primary, bclip);
+        y += 26.0f;
+        const char *pref = ipc->current_preference;
+        const char *score = ipc->current_rating >= 0 && ipc->current_rating <= 100
+            ? mzt_arena_printf(ui, "%d / 100", ipc->current_rating) : "Unknown";
+        const char *preference = strcmp(pref, "neutral") == 0 ? "Neutral" : strcmp(pref, "like") == 0
+            ? "Liked" : strcmp(pref, "dislike") == 0 ? "Disliked" : "Unknown";
+        dlg_emit_kv_row(ui, elem++, bx, y, bw, 96.0f, "Playback",
+            mzt_arena_printf(ui, "%s  ·  %s", score, preference), bclip);
+        y += 26.0f;
+        const mzt_json *reply = annotation_reply(d, ipc);
+        if (reply == NULL) {
+            dlg_emit_section_hdr(ui, elem++, bx, y, bw, annotation_pending(d, ipc)
+                ? "Inspecting personal annotations..." : "Personal annotations unavailable", bclip);
+            y += 26.0f;
+            break;
+        }
+        dlg_emit_kv_row(ui, elem++, bx, y, bw, 96.0f, "Recording", workflow_text(reply, "recording"), bclip);
+        y += 30.0f;
+        for (int kind = 0; kind < 2; ++kind) {
+            const mzt_json *section = mzt_json_get(reply, kind ? "preference" : "rating");
+            const mzt_json *values = mzt_json_get(section, "values");
+            const bool complete = annotation_complete(section);
+            const char *status = !complete ? " · Unknown" : !mzt_json_len(values) ? " · Never set" :
+                mzt_json_bool(mzt_json_get(section, "conflict"), false) ? " · Conflict" : "";
+            dlg_emit_section_hdr(ui, elem++, bx, y, bw,
+                mzt_arena_printf(ui, "%s%s", kind ? "Preference" : "Rating", status), bclip);
+            y += 24.0f;
+            if (!complete) continue;
+            for (size_t i = 0; i < mzt_json_len(values); ++i) {
+                if (y + 44.0f >= d->body_rect.y && y < d->body_rect.y + d->body_rect.height) {
+                    const mzt_json *entry = mzt_json_at(values, i);
+                    const char *value = annotation_value(ui, entry, kind == 0);
+                    dlg_emit_kv_row(ui, elem++, bx, y, bw, 96.0f, value ? value : "Unknown",
+                        workflow_text(entry, "origin"), bclip);
+                    dlg_emit_kv_row(ui, elem++, bx, y + 20.0f, bw, 96.0f, "Revision",
+                        workflow_text(entry, "id"), bclip);
+                }
+                y += 46.0f;
+            }
+        }
+        break;
+    }
     case MZT_DLG_ANNOTATION_CONFLICT: {
-        const mzt_json *reply = workflow_data(ipc, MZT_WORKFLOW_ANNOTATION);
+        const mzt_json *reply = annotation_reply(d, ipc);
+        if (!annotation_complete(mzt_json_get(reply, "rating")) ||
+            !annotation_complete(mzt_json_get(reply, "preference"))) reply = NULL;
         bool conflict = false;
         for (int kind = 0; kind < 2; ++kind) {
             const mzt_json *section = mzt_json_get(reply, kind == 0 ? "preference" : "rating");
@@ -2791,22 +2927,21 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             y += 24.0f;
             for (size_t i = 0; i < mzt_json_len(values); ++i) {
                 const mzt_json *entry = mzt_json_at(values, i);
-                const mzt_json *value = mzt_json_get(entry, "value");
-                const int64_t rating = mzt_json_i64(value, -1);
-                const char *label = kind == 0 ? mzt_json_str(value, "Clear preference")
-                    : rating >= 0 ? mzt_arena_printf(ui, "%" PRId64, rating) : "Clear rating override";
+                const char *label = annotation_value(ui, entry, kind != 0);
+                const bool enabled = annotation_resolvable(entry, label);
                 gishur_box row = playlist_box(bx, y, bw, 28.0f);
-                dlg_emit_btn_ex(ui, elem++, &row, mzt_arena_printf(ui, "Keep %s  ·  %s",
-                    label, workflow_text(entry, "origin")), false, false, workflow_button_ready(ipc),
+                dlg_emit_btn_ex(ui, elem++, &row, mzt_arena_printf(ui, "%s%s  ·  %s",
+                    enabled ? "Keep " : "", label ? label : "Unknown", workflow_text(entry, "origin")),
+                    false, false, enabled && workflow_button_ready(ipc),
                     bclip, DACT_ANNOTATION_RESOLVE, (int)i, kind, true);
                 y += 32.0f;
             }
         }
         if (!conflict) {
-            const char *error = workflow_text(reply, "error");
             gishur_box line = playlist_box(bx, y, bw, 28.0f);
-            dlg_emit_playlist_line(ui, elem++, &line, error[0] ? error : reply == NULL && ipc != NULL &&
-                ipc->conn == MZT_CONN_CONNECTED ? "Inspecting personal annotations..." : "No conflicting personal annotations.",
+            dlg_emit_playlist_line(ui, elem++, &line, annotation_pending(d, ipc)
+                ? "Inspecting personal annotations..." : reply == NULL
+                ? "Personal annotations unavailable" : "No conflicting personal annotations.",
                 th->text_secondary, bclip);
             y += 32.0f;
         }
@@ -3196,7 +3331,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Bitrate",
                         (tr->bitrate_kbps > 0) ? mzt_arena_printf(ui, "%d kbps", tr->bitrate_kbps) : "-", bclip); y += 18.0f;
         dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Channels",
-                        mzt_arena_printf(ui, "%d", (td->channels > 0) ? td->channels : 2), bclip); y += 22.0f;
+                        td->channels > 0 ? mzt_arena_printf(ui, "%d", td->channels) : "-", bclip); y += 22.0f;
 
         /* Library Section */
         dlg_emit_section_hdr(ui, elem++, bx, y, bw, "Library", bclip);
@@ -3205,7 +3340,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Track",
                         (tr->track_number > 0) ? mzt_arena_printf(ui, "%d", tr->track_number) : "-", bclip); y += 18.0f;
         dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Disc",
-                        (tr->disc_number > 0) ? mzt_arena_printf(ui, "%d", tr->disc_number) : "1", bclip); y += 18.0f;
+                        (tr->disc_number > 0) ? mzt_arena_printf(ui, "%d", tr->disc_number) : "-", bclip); y += 18.0f;
         dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Date", (tr->date[0]) ? tr->date : "-", bclip); y += 18.0f;
         int cur_r = td->effective_rating;
         dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Rating",
@@ -5896,12 +6031,14 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
     }
     case DACT_ANNOTATION_RESOLVE: {
-        const mzt_json *review = workflow_data(st, MZT_WORKFLOW_ANNOTATION);
+        const mzt_json *review = annotation_reply(d, st);
         const char *kind = h->aux ? "rating" : "preference";
         const mzt_json *view = mzt_json_get(review, kind);
         const mzt_json *values = mzt_json_get(view, "values");
         const mzt_json *entry = h->index >= 0 ? mzt_json_at(values, (size_t)h->index) : NULL;
-        if (entry != NULL && mzt_ipc_resolve_personal(ipc, workflow_text(review, "recording"), kind,
+        if (entry && annotation_complete(view) && mzt_json_bool(mzt_json_get(view, "conflict"), false) &&
+            annotation_resolvable(entry, annotation_value(ui, entry, h->aux != 0)) &&
+            mzt_ipc_resolve_personal(ipc, workflow_text(review, "recording"), kind,
             mzt_json_get(view, "heads"), mzt_json_get(entry, "value")))
             d->workflow_serial = st->workflows[MZT_WORKFLOW_ACTION].serial;
         return true;

@@ -12257,8 +12257,14 @@ QJsonObject RuntimeIpcV2::handlePersonalAnnotation(const QJsonObject &args, bool
                         if (const auto *number = std::get_if<std::uint64_t>(&head.value->data)) annotationValue = static_cast<qint64>(*number);
                         else if (const auto *text = std::get_if<std::string>(&head.value->data)) annotationValue = QString::fromStdString(*text);
                     }
+                    const auto state = head.state == PersonalState::Set ? QStringLiteral("set")
+                        : head.state == PersonalState::Cleared ? QStringLiteral("cleared")
+                        : head.state == PersonalState::Erased ? QStringLiteral("erased")
+                        : head.state == PersonalState::Withheld ? QStringLiteral("withheld")
+                        : QStringLiteral("unknown");
                     values.append(QJsonObject{{QStringLiteral("id"), QString::fromStdString(head.id)},
-                        {QStringLiteral("origin"), QString::fromStdString(head.origin)}, {QStringLiteral("value"), annotationValue}});
+                        {QStringLiteral("state"), state}, {QStringLiteral("origin"), QString::fromStdString(head.origin)},
+                        {QStringLiteral("value"), annotationValue}});
                 }
                 return QJsonObject{{QStringLiteral("heads"), revisionHeads}, {QStringLiteral("values"), values},
                                    {QStringLiteral("conflict"), view.conflict()}};

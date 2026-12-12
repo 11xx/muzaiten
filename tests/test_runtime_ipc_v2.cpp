@@ -6761,6 +6761,14 @@ void RuntimeIpcV2Test::secondaryWorkflowsCore()
     QVERIFY2(ok(inspect), qPrintable(QJsonDocument(inspect).toJson(QJsonDocument::Compact)));
     QVERIFY(inspect.value(u"recording"_s).toString().startsWith(u"recording_"_s));
     QVERIFY(ok(request(u"personal-annotation-clear-rating"_s, path)));
+    const auto cleared = request(u"personal-annotation-inspect"_s, path);
+    QVERIFY(ok(cleared));
+    QCOMPARE(cleared.value(u"recording"_s), inspect.value(u"recording"_s));
+    const auto ratings = cleared.value(u"rating"_s).toObject().value(u"values"_s).toArray();
+    QVERIFY(!ratings.isEmpty());
+    const auto revision = ratings.first().toObject();
+    QCOMPARE(revision.value(u"state"_s).toString(), u"cleared"_s);
+    QVERIFY(revision.value(u"value"_s).isNull());
     QVERIFY(!ok(request(u"personal-annotation-resolve"_s, {
         {u"recording"_s, inspect.value(u"recording"_s)}, {u"kind"_s, u"preference"_s},
         {u"value"_s, u"like"_s}, {u"expected_heads"_s, QJsonArray{u"stale-head"_s}},

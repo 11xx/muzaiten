@@ -5651,7 +5651,6 @@ uint64_t mzt_sync_overlays(mzt_ui *ui, SDL_Window *win) {
     LAYER(ui->ext_dest_overflow_open, MZT_OVERLAY_EXT_DEST, USH_OVERLAY_MENU, ui->popup_ext_dest_overflow_rect)
     LAYER(ui->volume_popover_open, MZT_OVERLAY_VOLUME, USH_OVERLAY_POPOVER, ui->popup_vol_rect)
     LAYER(ui->heart_menu_open, MZT_OVERLAY_HEART, USH_OVERLAY_MENU, ui->popup_heart_rect)
-    LAYER(ui->details_dialog_open, MZT_OVERLAY_DETAILS, USH_OVERLAY_MODAL, ui->popup_details_rect)
     LAYER(ui->group_by_dropdown_open, MZT_OVERLAY_GROUP_BY, USH_OVERLAY_POPOVER, ui->popup_group_by_rect)
     LAYER(ui->album_sort_dropdown_open, MZT_OVERLAY_ALBUM_SORT, USH_OVERLAY_POPOVER, ui->popup_album_sort_rect)
     LAYER(ui->track_cols_popover_open, MZT_OVERLAY_TRACK_COLUMNS, USH_OVERLAY_POPOVER, ui->popup_track_cols_rect)
@@ -5726,7 +5725,6 @@ void mzt_close_all_popups(mzt_ui *ui) {
     ui->ext_dest_overflow_open = false;
     ui->volume_popover_open = false;
     ui->heart_menu_open = false;
-    ui->details_dialog_open = false;
     ui->group_by_dropdown_open = false;
     ui->album_sort_dropdown_open = false;
     ui->track_cols_popover_open = false;
@@ -6093,7 +6091,6 @@ void mzt_ui_set_open_popover(mzt_ui *ui, const char *popover_name) {
     if (strcasecmp(popover_name, "volume") == 0) ui->volume_popover_open = true;
     else if (strcasecmp(popover_name, "heart") == 0) ui->heart_menu_open = true;
     else if (strcasecmp(popover_name, "ext") == 0) ui->ext_dropdown_open = true;
-    else if (strcasecmp(popover_name, "details") == 0) ui->details_dialog_open = true;
 }
 
 void mzt_ui_post_draw_scrub(mzt_ui *ui) {

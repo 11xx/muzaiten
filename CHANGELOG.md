@@ -61,6 +61,9 @@
 - Core playlist creation and append preserve repeated files in the requested
   order. If any file cannot be identified, the whole request fails. Each
   IPC actor has its own undo and redo history for each playlist.
+- Umber’s **Details** and **Rating and preference** show the recording and
+  personal revisions reported by the runtime, including zero ratings and
+  cleared values. **Properties** shows a dash for missing channel counts and disc numbers.
 
 - **Scrobble selected** in both Umber History views preserves each local
   play's original time and track details after library adoption. Choosing

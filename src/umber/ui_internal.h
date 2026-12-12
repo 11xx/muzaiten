@@ -1400,7 +1400,6 @@ struct mzt_ui {
     bool ext_dest_overflow_open;
     bool volume_popover_open;
     bool heart_menu_open;
-    bool details_dialog_open;
     bool group_by_dropdown_open;
     bool album_sort_dropdown_open;
     bool files_root_dropdown_open;
@@ -1454,8 +1453,6 @@ struct mzt_ui {
     mzt_popup_rect popup_vol_rect;
     mzt_popup_rect popup_vol_slider_rect;
     mzt_popup_rect popup_heart_rect;
-    mzt_popup_rect popup_details_rect;
-    mzt_popup_rect popup_details_close_rect;
     mzt_popup_rect popup_modal_rect;
     mzt_popup_rect popup_modal_close_rect;
     mzt_popup_rect popup_toast_rect;
@@ -2004,7 +2001,6 @@ enum {
     MZT_OVERLAY_VOLUME,
     MZT_OVERLAY_HEART,
     MZT_OVERLAY_FILES_ROOT,
-    MZT_OVERLAY_DETAILS,
     MZT_OVERLAY_QUEUE_DIFF,
     MZT_OVERLAY_HISTORY_DEST,
     MZT_OVERLAY_CONTEXT,
@@ -2042,7 +2038,6 @@ static inline bool mzt_has_any_overlay(const mzt_ui *ui) {
            ui->ext_dest_overflow_open ||
            ui->volume_popover_open ||
            ui->heart_menu_open ||
-           ui->details_dialog_open ||
            ui->group_by_dropdown_open ||
            ui->album_sort_dropdown_open ||
            ui->track_cols_popover_open ||

@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #ifndef MUZAITEN_VERSION
 #define MUZAITEN_VERSION "0.0.0+unknown"
@@ -1296,7 +1297,7 @@ int main(int argc, char **argv) {
     if (opts.open_menu >= 0) {
         mzt_ui_set_open_menu(ui, opts.open_menu);
     }
-    if (opts.open_popover != NULL) {
+    if (opts.open_popover != NULL && strcasecmp(opts.open_popover, "details") != 0) {
         mzt_ui_set_open_popover(ui, opts.open_popover);
     }
 
@@ -1379,6 +1380,10 @@ int main(int argc, char **argv) {
             }
             mzt_ui_set_sheet(ui, opts.initial_sheet, mzt_renderer_window(rnd));
         }
+    }
+    if (opts.open_popover != NULL && strcasecmp(opts.open_popover, "details") == 0) {
+        mzt_dialogs_open(ui, MZT_DLG_ANNOTATION_DETAILS, ipc, mzt_renderer_window(rnd));
+        if (!opts.demo_fixture) (void)mzt_ipc_drain(ipc, 1500);
     }
     if (opts.open_dialog != NULL && opts.open_dialog[0] != '\0') {
         (void)mzt_ui_open_dialog_by_name(ui, opts.open_dialog, ipc, mzt_renderer_window(rnd));

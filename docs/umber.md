@@ -275,6 +275,16 @@ any restored artist or album selection. Right Sidebar Track Info follows the
 current playback track, remains visible while paused, and clears when playback
 stops or the runtime disconnects. Open Properties to inspect a selected track.
 Rating and flag controls become available once that track's details load.
+Unknown channel counts and disc numbers appear as a dash.
+
+Click **Details** or right-click the playing title and choose **Rating and
+preference** to inspect the recording. Each revision shows its value and
+origin. **Never set** means the runtime returned an empty revision list.
+**Cleared** is a recorded decision, and a zero score is a rating. Playback
+values are separate from personal revisions. If playback changes during
+inspection, reopen the dialog for the new track. Use **Inspect conflict...**
+from the track menu to resolve competing revisions. **Properties** remains
+available from the playing title's menu.
 
 Track Info scrolls each line that is too wide, including the file path. After
 a three-second rest the full value moves left and repeats, even while playback
