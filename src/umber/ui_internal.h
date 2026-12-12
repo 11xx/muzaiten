@@ -1883,6 +1883,10 @@ struct mzt_ui {
     uint32_t clip_count;
     char text_arena[TEXT_ARENA_CAP];
     size_t text_used;
+
+    bool queue_frame_valid, queue_focus_lost;
+    uint64_t queue_frame_revision, queue_frame_connection, queue_frame_incarnation;
+    struct mzt_queue_move *queue_drag, *queue_moved;
 };
 
 /* Core helpers (ui_core.c) */
@@ -2145,6 +2149,7 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
 bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st);
 bool mzt_rs_queue_focused(const mzt_ui *ui);
 int mzt_rs_queue_row_height(const mzt_ui *ui);
+void mzt_queue_frame_sync(mzt_ui *ui, const mzt_ipc_state *st);
 void mzt_rs_queue_sync(mzt_ui *ui, const mzt_ipc_state *st);
 void mzt_rs_queue_step_action(mzt_ui *ui, mzt_ipc *ipc, double now_ms);
 void mzt_rs_queue_cancel_action(mzt_ui *ui);

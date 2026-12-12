@@ -2660,6 +2660,8 @@ void mzt_ui_destroy(mzt_ui *ui) {
     mzt_catalog_free(&ui->catalog);
     free(ui->files_entries);
     free(ui->selected_rows);
+    free(ui->queue_drag);
+    free(ui->queue_moved);
     ush_selection_close(ui->row_selection);
     ush_selection_close(ui->rs_queue_sel);
     mzt_rs_queue_cancel_action(ui);
@@ -6039,6 +6041,14 @@ void mzt_ui_set_view(mzt_ui *ui, mzt_view view) {
     mzt_ext_cancel_carousel_scrolls(ui);
     for (int i = 0; i < 2; ++i) mzt_smooth_cancel(&ui->history_view.tabs[i].smooth);
     mzt_kb_cancel_chord(&ui->kb);
+    ui->row_drag_armed = ui->row_drag_active = false;
+    if (ui->view == MZT_VIEW_QUEUE || view == MZT_VIEW_QUEUE) {
+        ui->queue_frame_valid = ui->queue_focus_lost = false;
+        free(ui->queue_drag);
+        free(ui->queue_moved);
+        ui->queue_drag = ui->queue_moved = NULL;
+        mzt_sel_clear(ui);
+    }
     if (view == MZT_VIEW_PLAYLISTS) {
         ui->playlist_items_focused = false;
         mzt_sel_clear(ui);

@@ -8550,7 +8550,10 @@ static bool queue_append_paths(mzt_ipc *c, const char *const *paths, size_t coun
     jbuf_append_raw(&jb, "{\"paths\":[");
     size_t added = 0U;
     for (size_t i = 0U; i < count; ++i) {
-        if (paths[i] == NULL || paths[i][0] == '\0') continue;
+        if (!paths[i] || !paths[i][0]) {
+            jbuf_free(&jb);
+            return false;
+        }
         if (added > 0U) jbuf_append_raw(&jb, ",");
         jbuf_append_quoted(&jb, paths[i]);
         added++;
@@ -8581,8 +8584,28 @@ bool mzt_ipc_queue_append_path(mzt_ipc *c, const char *path) {
     return mzt_ipc_queue_append_paths(c, one, 1U);
 }
 
+static bool queue_edit_destination(mzt_jbuf *jb, const mzt_ipc_state *st, int destination) {
+    if (!st->initial_queue_done || st->queue_revision != st->queue_slice_revision ||
+        destination < 0 || destination > st->queue_total) return false;
+    jbuf_append_raw(jb, "],\"destination\":");
+    jbuf_append_i64(jb, destination);
+    jbuf_append_raw(jb, ",\"expected_queue_revision\":");
+    jbuf_append_i64(jb, (int64_t)st->queue_revision);
+    if (destination == 0) {
+        jbuf_append_raw(jb, ",\"before_start\":true");
+    } else {
+        const mzt_track *anchor = mzt_ipc_queue_item_at(st, destination - 1);
+        if (!anchor || anchor->index != destination - 1 || !anchor->occurrence_id[0]) return false;
+        jbuf_append_raw(jb, ",\"after_occurrence\":");
+        jbuf_append_quoted(jb, anchor->occurrence_id);
+    }
+    jbuf_append_raw(jb, "}");
+    return !jb->failed;
+}
+
 bool mzt_ipc_queue_insert_paths(mzt_ipc *c, const char *const *paths, size_t count, int destination) {
     if (c == NULL || paths == NULL || count == 0U) return false;
+    for (size_t i = 0; i < count; ++i) if (!paths[i] || !paths[i][0]) return false;
     if (destination < 0) destination = (int)c->st.queue_total;
     if (c->st.conn == MZT_CONN_DEMO) {
         mzt_ipc_state *s = &c->st;
@@ -8619,6 +8642,7 @@ bool mzt_ipc_queue_insert_paths(mzt_ipc *c, const char *const *paths, size_t cou
         for (size_t i = 0U; i < s->queue_count; ++i) s->queue_items[i].index = (int)i;
         s->queue_total = (int)s->queue_count;
         if (s->current_index >= (int)pos) s->current_index += (int)count;
+        s->queue_revision++;
         s->state_version++;
         return true;
     }
@@ -8628,15 +8652,12 @@ bool mzt_ipc_queue_insert_paths(mzt_ipc *c, const char *const *paths, size_t cou
     jbuf_append_raw(&jb, "{\"paths\":[");
     size_t added = 0U;
     for (size_t i = 0U; i < count; ++i) {
-        if (paths[i] == NULL || paths[i][0] == '\0') continue;
         if (added > 0U) jbuf_append_raw(&jb, ",");
         jbuf_append_quoted(&jb, paths[i]);
         added++;
     }
-    jbuf_append_raw(&jb, "],\"destination\":");
-    jbuf_append_i64(&jb, (int64_t)destination);
-    jbuf_append_raw(&jb, "}");
-    bool ok = (added > 0U) && !jb.failed && send_dynamic_action(c, "queue-insert", jb.data, REQ_UNDO_REDO);
+    bool ok = queue_edit_destination(&jb, &c->st, destination) &&
+              send_dynamic_action(c, "queue-insert", jb.data, REQ_UNDO_REDO);
     jbuf_free(&jb);
     return ok;
 }
@@ -10205,42 +10226,19 @@ bool mzt_ipc_queue_move_many(mzt_ipc *c, const char *const *occurrences, const i
         return true;
     }
 
-    bool use_occ = false;
-    if (occurrences != NULL) {
-        for (size_t i = 0U; i < count; ++i) {
-            if (occurrences[i] != NULL && occurrences[i][0] != '\0') {
-                use_occ = true;
-                break;
-            }
+    if (c->st.conn != MZT_CONN_CONNECTED || occurrences == NULL) return false;
+    mzt_jbuf jb = {0};
+    jbuf_append_raw(&jb, "{\"occurrences\":[");
+    for (size_t i = 0U; i < count; ++i) {
+        if (!occurrences[i] || !occurrences[i][0]) {
+            jbuf_free(&jb);
+            return false;
         }
+        if (i) jbuf_append_raw(&jb, ",");
+        jbuf_append_quoted(&jb, occurrences[i]);
     }
-    mzt_jbuf jb;
-    memset(&jb, 0, sizeof(jb));
-    size_t added = 0U;
-    if (use_occ) {
-        jbuf_append_raw(&jb, "{\"occurrences\":[");
-        for (size_t i = 0U; i < count; ++i) {
-            if (occurrences[i] == NULL || occurrences[i][0] == '\0') continue;
-            if (added > 0U) jbuf_append_raw(&jb, ",");
-            jbuf_append_quoted(&jb, occurrences[i]);
-            added++;
-        }
-        jbuf_append_raw(&jb, "],\"destination\":");
-        jbuf_append_i64(&jb, (int64_t)destination);
-        jbuf_append_raw(&jb, "}");
-    } else if (rows != NULL) {
-        jbuf_append_raw(&jb, "{\"rows\":[");
-        for (size_t i = 0U; i < count; ++i) {
-            if (rows[i] < 0) continue;
-            if (added > 0U) jbuf_append_raw(&jb, ",");
-            jbuf_append_i64(&jb, (int64_t)rows[i]);
-            added++;
-        }
-        jbuf_append_raw(&jb, "],\"destination\":");
-        jbuf_append_i64(&jb, (int64_t)destination);
-        jbuf_append_raw(&jb, "}");
-    }
-    bool ok = (added > 0U) && !jb.failed && send_dynamic_action(c, "queue-move", jb.data, REQ_UNDO_REDO);
+    bool ok = queue_edit_destination(&jb, &c->st, destination) &&
+              send_dynamic_action(c, "queue-move", jb.data, REQ_UNDO_REDO);
     jbuf_free(&jb);
     return ok;
 }

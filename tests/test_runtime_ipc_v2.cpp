@@ -1178,6 +1178,31 @@ void RuntimeIpcV2Test::queueAvailabilityAndPlayNext()
     auto snapshotArgs = slice;
     snapshotArgs.insert(u"key"_s, key);
     checkSlice(client.request(u"queue-snapshot-tracks"_s, snapshotArgs));
+
+    const auto basis = static_cast<qint64>(player->queueRevision());
+    const auto anchor = player->queue().at(0).queueOccurrenceId;
+    const auto last = player->queue().at(3).queueOccurrenceId;
+    for (const auto &command : {u"queue-append"_s, u"queue-insert"_s}) {
+        const auto reply = client.request(command, {{u"paths"_s, QJsonArray{fx.track1Path, missing.path}},
+                                                   {u"destination"_s, 1}, {u"after_occurrence"_s, anchor},
+                                                   {u"expected_queue_revision"_s, basis}});
+        QVERIFY(!reply.value(u"ok"_s).toBool());
+        QCOMPARE(static_cast<qint64>(player->queueRevision()), basis);
+    }
+    const QJsonObject paste{{u"paths"_s, QJsonArray{fx.track1Path, fx.track1Path}},
+                            {u"destination"_s, 1}, {u"after_occurrence"_s, anchor},
+                            {u"expected_queue_revision"_s, basis}};
+    const auto inserted = client.request(u"queue-insert"_s, paste);
+    QCOMPARE(inserted.value(u"added"_s).toInt(), 2);
+    QVERIFY(player->queue().at(1).queueOccurrenceId != player->queue().at(2).queueOccurrenceId);
+    const auto revision = player->queueRevision();
+    QCOMPARE(client.request(u"queue-insert"_s, paste).value(u"code"_s).toString(), u"stale-precondition"_s);
+    QCOMPARE(client.request(u"queue-move"_s, {{u"occurrences"_s, QJsonArray{last}},
+                                              {u"after_occurrence"_s, anchor}, {u"expected_queue_revision"_s, basis}})
+                 .value(u"code"_s).toString(), u"stale-precondition"_s);
+    QCOMPARE(player->queueRevision(), revision);
+    QVERIFY(client.request(u"queue-undo"_s).value(u"applied"_s).toBool());
+    checkSlice(client.request(u"queue-slice"_s, slice));
 }
 
 void RuntimeIpcV2Test::occurrenceStallAndSkipNotice()
@@ -2870,6 +2895,34 @@ void RuntimeIpcV2Test::importedPlaylistLifecycle()
         QVERIFY(ok(removed));
         QCOMPARE(removed.value(u"removed"_s).toInt(), 1);
         QVERIFY(ok(client.request(u"playlist-undo"_s, {{u"core_id"_s, blockedPlaylist}})));
+    }
+
+    // A nonempty playlist without playable rows cannot replace the queue or its source.
+    {
+        const auto create = [&](const QString &name, QJsonArray paths) {
+            return client.request(u"playlist-create"_s, {{u"name"_s, name}, {u"paths"_s, paths}});
+        };
+        const auto sync = [&](const QJsonObject &target) {
+            const auto key = core ? u"core_id"_s : u"playlist_id"_s;
+            return client.request(u"queue-playlist-sync"_s,
+                                  {{u"direction"_s, u"playlist_to_queue"_s}, {key, target.value(core ? u"core_id"_s : u"id"_s)}});
+        };
+        const auto source = create(u"Playable"_s, {fx.track1Path, fx.track1Path});
+        const auto empty = create(u"Empty"_s, {});
+        QVERIFY(ok(source) && ok(empty));
+        QCOMPARE(sync(source).value(u"track_count"_s).toInt(-1), 2);
+        const auto before = client.request(u"sync"_s);
+        const auto link = client.request(u"queue-playlist-diff"_s);
+        QVERIFY(ok(before) && ok(link));
+        const auto refused = sync({{u"core_id"_s, blockedPlaylist}, {u"id"_s, missingId}});
+        QVERIFY(!ok(refused));
+        QCOMPARE(refused.value(u"code"_s).toString(), u"unplayable-playlist"_s);
+        const auto after = client.request(u"sync"_s);
+        for (const auto &key : {u"tracks"_s, u"index"_s, u"revision"_s})
+            QCOMPARE(after.value(key), before.value(key));
+        QCOMPARE(client.request(u"queue-playlist-diff"_s).value(u"diff_token"_s), link.value(u"diff_token"_s));
+        QCOMPARE(sync(empty).value(u"track_count"_s).toInt(-1), 0);
+        QVERIFY(client.request(u"queue"_s).value(u"tracks"_s).toArray().isEmpty());
     }
 
     const QJsonObject viaUrl = client.request(u"playlist-import-file"_s, {

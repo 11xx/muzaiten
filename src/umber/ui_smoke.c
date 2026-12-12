@@ -1554,6 +1554,23 @@ static bool smoke_sidebar_queue(mzt_renderer *rnd, int width, int height) {
         if (!strstr(wire, "queue-move") || !strstr(wire, "\"occurrences\":[\"rs-occ-002\"]") ||
             !strstr(wire, i ? "\"destination\":1" : "\"destination\":4")) goto done;
     }
+    stage = "full Queue group move and anchored paste";
+    mzt_sel_set_single(ui, 2);
+    mzt_sel_toggle(ui, 0);
+    send_key_ev(ui, ipc, SDLK_N, SDL_KMOD_SHIFT);
+    (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"occurrences\":[\"rs-occ-000\",\"rs-occ-002\"]") ||
+        !strstr(wire, "\"after_occurrence\":\"rs-occ-003\"") ||
+        !strstr(wire, "\"expected_queue_revision\":5")) goto done;
+    send_key_ev(ui, ipc, SDLK_Y, SDL_KMOD_NONE);
+    (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "queue-insert") || !strstr(wire, "\"after_occurrence\":\"rs-occ-000\"") ||
+        !strstr(wire, "\"expected_queue_revision\":5")) goto done;
+    mzt_sel_set_range(ui, 511, 512);
+    send_key_ev(ui, ipc, SDLK_P, SDL_KMOD_SHIFT);
+    send_key_ev(ui, ipc, SDLK_Y, SDL_KMOD_NONE);
+    (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+    if (strstr(wire, "queue-move") || strstr(wire, "queue-insert")) goto done;
     ok = true;
 
 done:

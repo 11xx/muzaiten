@@ -9095,7 +9095,9 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
         };
     }
 
-    const auto parseTracksArg = [this](const QJsonObject &obj, QVector<Track> &out) -> QString {
+    const auto parseTracksArg = [this](const QJsonObject &obj, QVector<Track> &out, bool completePaths = false) -> QString {
+        if (completePaths && obj.contains(QStringLiteral("tracks")) && obj.contains(QStringLiteral("paths")))
+            return QStringLiteral("Supply either tracks or paths");
         if (obj.contains(QStringLiteral("tracks")) && obj.value(QStringLiteral("tracks")).isArray()) {
             for (const auto &item : obj.value(QStringLiteral("tracks")).toArray()) {
                 if (!item.isObject()) return QStringLiteral("Each track entry must be an object");
@@ -9118,8 +9120,11 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
             const auto sources = radioSources();
             for (const auto &item : obj.value(QStringLiteral("paths")).toArray()) {
                 const QString p = item.toString();
-                if (p.isEmpty()) continue;
+                if (!completePaths && p.isEmpty()) continue;
+                if (completePaths && (p.contains(QChar::Null) || !QFileInfo(p).isReadable()))
+                    return QStringLiteral("A requested queue file is unavailable");
                 Track t = ipcPathTrack(sources, p);
+                if (completePaths && t.path.isEmpty()) return QStringLiteral("A requested queue file is unavailable");
                 if (t.path.isEmpty() && QFileInfo::exists(p)) {
                     t.path = QFileInfo(p).absoluteFilePath();
                     t.title = QFileInfo(t.path).completeBaseName();
@@ -9131,6 +9136,35 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
         return QStringLiteral("Expected \"tracks\" or \"paths\" array");
     };
 
+    // A numeric position and an occurrence anchor must describe the same gap.
+    const auto queueDestination = [&](int &dest, const QVector<int> &moving) -> QJsonObject {
+        const auto revision = args.value(QStringLiteral("expected_queue_revision"));
+        if (!queuePrecondition(args).isEmpty() || (!revision.isUndefined()
+            && revision.toInteger(-1) != static_cast<qint64>(m_player->queueRevision()))) {
+            return error(QStringLiteral("The queue changed before the edit"), QStringLiteral("stale-precondition"));
+        }
+        const auto position = args.value(QStringLiteral("destination"));
+        const auto start = args.value(QStringLiteral("before_start"));
+        const auto after = args.value(QStringLiteral("after_occurrence"));
+        if ((!start.isUndefined() && !start.isBool()) || (start.toBool() && !after.isUndefined()))
+            return error(QStringLiteral("Invalid queue anchor"), QStringLiteral("invalid-request"));
+        if (start.toBool()) {
+            dest = 0;
+        } else if (!after.isUndefined()) {
+            const int index = m_player->indexOfOccurrence(after.toString());
+            if (index < 0)
+                return error(QStringLiteral("Queue anchor occurrence was not found"), QStringLiteral("anchor-missing"));
+            if (moving.contains(index))
+                return error(QStringLiteral("Move anchor occurrence cannot be part of the moved set"), QStringLiteral("anchor-in-moved-set"));
+            dest = index + 1;
+        } else {
+            dest = position.toInt(position.isUndefined() ? dest : -1);
+        }
+        if (dest < 0 || dest > m_player->queue().size() || (!position.isUndefined() && position.toInt(-1) != dest))
+            return error(QStringLiteral("Queue destination is invalid or changed"), QStringLiteral("invalid_destination"));
+        return {};
+    };
+
     if (command == QLatin1String("queue-append") || command == QLatin1String("queue-insert")) {
         const auto ephemeralArg = args.value(QStringLiteral("ephemeral"));
         if (!ephemeralArg.isUndefined() && !ephemeralArg.isBool()) {
@@ -9138,7 +9172,7 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
         }
         const bool ephemeral = command == QLatin1String("queue-append") && ephemeralArg.toBool();
         QVector<Track> tracks;
-        if (const QString err = parseTracksArg(args, tracks); !err.isEmpty()) return error(err);
+        if (const QString err = parseTracksArg(args, tracks, true); !err.isEmpty()) return error(err);
         if (tracks.isEmpty()) return error(QStringLiteral("No tracks supplied"));
         hydrateExtensionTracks(tracks);
         const int beforeSize = static_cast<int>(m_player->queue().size());
@@ -9147,7 +9181,7 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
         if (ephemeral && m_queueSession) {
             ephemeralIds = m_queueSession->enqueueEphemeral(tracks, false, effectiveActor);
         } else if (command == QLatin1String("queue-insert")) {
-            dest = std::clamp(args.value(QStringLiteral("destination")).toInt(beforeSize), 0, beforeSize);
+            if (const auto refusal = queueDestination(dest, {}); !refusal.isEmpty()) return refusal;
             m_player->insertTracksAt(dest, tracks, effectiveActor);
         } else {
             m_player->appendTracks(tracks, effectiveActor);
@@ -9192,22 +9226,11 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
             recordUserQueueRemovals(rows);
             m_player->removeRows(rows, effectiveActor);
         } else {
-            int dest = args.value(QStringLiteral("destination")).toInt(-1);
-            if (args.value(QStringLiteral("before_start")).toBool(false)) {
-                dest = 0;
-            } else if (args.contains(QStringLiteral("after_occurrence"))) {
-                const int anchorIdx = m_player->indexOfOccurrence(args.value(QStringLiteral("after_occurrence")).toString());
-                if (anchorIdx < 0) {
-                    return error(QStringLiteral("Move anchor occurrence was not found in the queue"), QStringLiteral("anchor-missing"));
-                }
-                if (rows.contains(anchorIdx)) {
-                    return error(QStringLiteral("Move anchor occurrence cannot be part of the moved set"), QStringLiteral("anchor-in-moved-set"));
-                }
-                dest = anchorIdx + 1;
-            }
-            if (dest < 0 || dest > m_player->queue().size()) {
-                return error(QStringLiteral("Queue destination is outside the queue"), QStringLiteral("invalid_destination"));
-            }
+            if ((args.contains(QStringLiteral("occurrences")) && args.contains(QStringLiteral("rows")))
+                || QSet<int>(rows.cbegin(), rows.cend()).size() != rows.size())
+                return error(QStringLiteral("Queue move requires unique source occurrences"), QStringLiteral("invalid-request"));
+            int dest = -1;
+            if (const auto refusal = queueDestination(dest, rows); !refusal.isEmpty()) return refusal;
             m_player->moveRows(rows, dest, effectiveActor);
         }
         return {

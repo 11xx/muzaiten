@@ -5969,6 +5969,10 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistSync(const QJsonObject &args, const
         if (m_core.m_queueSession == nullptr || m_core.m_player == nullptr) {
             return makeError(QStringLiteral("Queue session is unavailable"));
         }
+        if (pl.itemCount > 0 && tracks.isEmpty()) {
+            return makeError(QStringLiteral("No playlist tracks are available. Queue unchanged."),
+                             QStringLiteral("unplayable-playlist"));
+        }
         m_core.hydrateExtensionTracks(tracks);
         const Track activeTrack = m_core.m_player->currentTrack();
         if (!activeTrack.queueOccurrenceId.isEmpty() && !activeTrack.path.isEmpty()) {

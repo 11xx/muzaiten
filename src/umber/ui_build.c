@@ -4192,6 +4192,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                  const mzt_renderer *renderer,
                                  umber_frame *out_frame) {
     if (ui == NULL || ipc == NULL || out_frame == NULL) return false;
+    mzt_queue_frame_sync(ui, ipc);
     if (!mzt_has_any_overlay(ui)) mzt_rs_queue_sync(ui, ipc);
     if (renderer != NULL) {
         ush_geometry_snapshot snap = mzt_renderer_geometry(renderer);

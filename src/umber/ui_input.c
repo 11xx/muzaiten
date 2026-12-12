@@ -985,8 +985,15 @@ static bool queue_copy_selected(mzt_ui *ui, const mzt_ipc_state *st, const char 
     return true;
 }
 
+static bool queue_view_current(const mzt_ui *ui, const mzt_ipc_state *st);
+
 static bool queue_paste_clipboard_at(mzt_ui *ui, mzt_ipc *ipc, int cur) {
     if (ui == NULL || ipc == NULL || ui->track_clipboard_count <= 0 || ui->track_clipboard == NULL) {
+        return false;
+    }
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    if (ui->view == MZT_VIEW_QUEUE && !queue_view_current(ui, st)) {
+        mzt_ui_set_notice(ui, "Queue changed. Select the insertion point again.");
         return false;
     }
     size_t n = (size_t)ui->track_clipboard_count;
@@ -996,14 +1003,18 @@ static bool queue_paste_clipboard_at(mzt_ui *ui, mzt_ipc *ipc, int cur) {
     int insert_at = (cur >= 0) ? (cur + 1) : -1;
     bool ok = mzt_ipc_queue_insert_paths(ipc, ptrs, n, insert_at);
     free((void *)ptrs);
-    if (ok) {
-        mzt_ui_set_notice(ui, n > 1U ? "Pasted tracks into queue" : "Pasted track into queue");
-    }
+    if (!ok) mzt_ui_set_notice(ui, "Queue insertion point or track unavailable");
     return ok;
 }
 
 static bool queue_paste_clipboard(mzt_ui *ui, mzt_ipc *ipc) {
-    return queue_paste_clipboard_at(ui, ipc, ui->focused_row >= 0 ? ui->focused_row : ui->selected_row);
+    if (!ui || !ipc) return false;
+    int row = ui->focused_row >= 0 ? ui->focused_row : ui->selected_row;
+    if (row < 0 && ui->queue_focus_lost && mzt_ipc_get_state(ipc)->queue_total > 0) {
+        mzt_ui_set_notice(ui, "Queue changed. Select the insertion point again.");
+        return false;
+    }
+    return queue_paste_clipboard_at(ui, ipc, row);
 }
 
 typedef struct mzt_rs_queue_action {
@@ -1032,6 +1043,123 @@ static const mzt_track *rs_queue_track_at(const mzt_ipc_state *st, int row) {
                                      st->queue_slice_revision != st->queue_revision))) return NULL;
     const mzt_track *track = mzt_ipc_queue_item_at(st, row);
     return track != NULL && track->index == row ? track : NULL;
+}
+
+typedef struct mzt_queue_move {
+    size_t count;
+    int first, cursor;
+    struct {
+        int row;
+        char id[sizeof(((mzt_track *)0)->occurrence_id)];
+    } items[];
+} mzt_queue_move;
+
+static bool queue_view_current(const mzt_ui *ui, const mzt_ipc_state *st) {
+    return ui->view == MZT_VIEW_QUEUE && ui->queue_frame_valid &&
+           ui->queue_frame_connection == st->connection_generation &&
+           ui->queue_frame_incarnation == st->incarnation && ui->queue_frame_revision == st->queue_revision &&
+           (st->conn == MZT_CONN_DEMO || (st->conn == MZT_CONN_CONNECTED && st->initial_queue_done &&
+                                         st->queue_revision == st->queue_slice_revision));
+}
+
+/* A new ordering retires row numbers. Only reselect a moved block after
+ * every occurrence is present in order at the intended destination. */
+void mzt_queue_frame_sync(mzt_ui *ui, const mzt_ipc_state *st) {
+    if (ui->view != MZT_VIEW_QUEUE || queue_view_current(ui, st)) return;
+    if (st->conn == MZT_CONN_CONNECTED && (!st->initial_queue_done ||
+        st->queue_revision != st->queue_slice_revision)) return;
+    if (ui->queue_frame_valid) {
+        mzt_queue_move *op = ui->queue_moved;
+        bool restore = op && ui->queue_frame_connection == st->connection_generation &&
+                       ui->queue_frame_incarnation == st->incarnation &&
+                       op->count == (size_t)ui->selected_row_count;
+        for (size_t i = 0; restore && i < op->count; ++i) {
+            const mzt_track *track = rs_queue_track_at(st, op->first + (int)i);
+            restore = mzt_sel_contains(ui, op->items[i].row) && track &&
+                      !strcmp(track->occurrence_id, op->items[i].id);
+        }
+        if (ui->focused_row >= 0 || ui->selected_row >= 0) ui->queue_focus_lost = !restore;
+        mzt_sel_clear(ui);
+        if (restore) {
+            mzt_sel_set_range(ui, op->first, op->first + (int)op->count - 1);
+            ui->selected_row = ui->focused_row = op->first + op->cursor;
+            table_ensure_row_visible(ui, NULL, ui->focused_row);
+        }
+        free(op);
+        ui->queue_moved = NULL;
+        free(ui->queue_drag);
+        ui->queue_drag = NULL;
+        ui->row_drag_active = ui->row_drag_armed = false;
+        if (ui->ctx_menu.open && !ui->ctx_menu.rs_queue) mzt_ctx_menu_close(ui);
+    }
+    ui->queue_frame_valid = st->conn == MZT_CONN_DEMO || st->conn == MZT_CONN_CONNECTED;
+    ui->queue_frame_revision = st->queue_revision;
+    ui->queue_frame_connection = st->connection_generation;
+    ui->queue_frame_incarnation = st->incarnation;
+}
+
+static mzt_queue_move *queue_capture_move(mzt_ui *ui, const mzt_ipc_state *st) {
+    size_t count;
+    const size_t *rows = ush_selection_indices(ui->row_selection, &count);
+    if (!queue_view_current(ui, st) || !count || count != (size_t)ui->selected_row_count ||
+        count > st->queue_count) return NULL;
+    mzt_queue_move *op = calloc(1, sizeof(*op) + count * sizeof(*op->items));
+    if (!op) return NULL;
+    op->count = count;
+    for (size_t i = 0; i < count; ++i) {
+        int row = (int)rows[i];
+        const mzt_track *track = rs_queue_track_at(st, row);
+        if (!track || !track->occurrence_id[0]) {
+            free(op);
+            return NULL;
+        }
+        if (row == ui->focused_row) op->cursor = (int)i;
+        op->items[i].row = row;
+        cat_copy(op->items[i].id, sizeof(op->items[i].id), track->occurrence_id);
+    }
+    return op;
+}
+
+static void queue_move_selection(mzt_ui *ui, mzt_ipc *ipc, mzt_ctx_action action, int drop) {
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    mzt_queue_move *op = action == CTX_NONE ? ui->queue_drag : queue_capture_move(ui, st);
+    if (action == CTX_NONE) ui->queue_drag = NULL;
+    if (!op || !queue_view_current(ui, st) || op->count != (size_t)ui->selected_row_count) goto refuse;
+    int first = op->items[0].row;
+    int last = op->items[op->count - 1].row;
+    if (action == CTX_Q_MOVE_TOP) drop = 0;
+    if (action == CTX_Q_MOVE_BOTTOM) drop = st->queue_total;
+    if (action == CTX_Q_MOVE_AFTER_PLAYING) drop = st->current_index + 1;
+    if (action == CTX_Q_MOVE_UP) drop = first > 0 ? first - 1 : 0;
+    if (action == CTX_Q_MOVE_DOWN) drop = last < st->queue_total - 1 ? last + 2 : st->queue_total;
+    if (drop < 0 || drop > st->queue_total) goto refuse;
+
+    /* A gap adjoining a selected row has the same position after lifting
+     * the group as the gap following the preceding unselected occurrence. */
+    while (drop > 0 && mzt_sel_contains(ui, drop - 1)) --drop;
+    op->first = drop;
+    for (size_t i = 0; i < op->count; ++i) {
+        int row = op->items[i].row;
+        const mzt_track *track = rs_queue_track_at(st, row);
+        if (!mzt_sel_contains(ui, row) || !track || strcmp(track->occurrence_id, op->items[i].id)) goto refuse;
+        if (row < drop) --op->first;
+    }
+    if (op->first == first && last - first == (int)op->count - 1) {
+        free(op);
+        return;
+    }
+    const char **ids = calloc(op->count, sizeof(*ids));
+    if (!ids) goto refuse;
+    for (size_t i = 0; i < op->count; ++i) ids[i] = op->items[i].id;
+    bool sent = mzt_ipc_queue_move_many(ipc, ids, NULL, op->count, drop);
+    free(ids);
+    if (!sent) goto refuse;
+    free(ui->queue_moved);
+    ui->queue_moved = op;
+    return;
+refuse:
+    free(op);
+    mzt_ui_set_notice(ui, "Queue changed or rows unavailable. Select the tracks again.");
 }
 
 static int rs_queue_focus_row(const mzt_ui *ui) {
@@ -1196,6 +1324,10 @@ void mzt_rs_queue_step_action(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     }
 
     if (op->destination >= 0) {
+        if (op->destination > 0 && !rs_queue_track_at(st, op->destination - 1)) {
+            (void)mzt_ipc_queue_window(ipc, op->destination - 1, 1);
+            return;
+        }
         if (mzt_ipc_queue_move_many(ipc, op->ids, NULL, op->count, op->destination)) {
             ush_selection_clear(ui->rs_queue_sel);
         }
@@ -1232,6 +1364,7 @@ static void rs_queue_start_action(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win,
             return;
         }
     }
+    while (destination > 0 && ush_selection_contains(ui->rs_queue_sel, (size_t)(destination - 1))) --destination;
     if (destination >= 0 && rows[count - 1U] - rows[0] == count - 1U &&
         (size_t)destination >= rows[0] && (size_t)destination <= rows[count - 1U] + 1U) return;
     mzt_rs_queue_action *op = calloc(1U, sizeof(*op));
@@ -3549,20 +3682,9 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
             mzt_ui_set_notice_ex(ui, "Could not request Extension Radio", true, false, 3500);
         return true;
     case CTX_Q_MOVE_TOP:
-        if (ipc != NULL) mzt_ipc_queue_move(ipc, t_occ, t_row, 0);
-        return true;
     case CTX_Q_MOVE_BOTTOM:
-        if (ipc != NULL) {
-            int dst = (st != NULL && st->queue_total > 0) ? st->queue_total : ui->catalog.track_count;
-            mzt_ipc_queue_move(ipc, t_occ, t_row, dst);
-        }
-        return true;
     case CTX_Q_MOVE_AFTER_PLAYING:
-        if (ipc != NULL) {
-            int cur_idx = (st != NULL && st->current_index >= 0) ? st->current_index : 0;
-            mzt_ipc_queue_move(ipc, t_occ, t_row, cur_idx + 1);
-            mzt_ui_set_notice(ui, "Moved after playing track");
-        }
+        if (ipc != NULL) queue_move_selection(ui, ipc, (mzt_ctx_action)it.action_id, -1);
         return true;
     case CTX_Q_CUT:
         (void)cut_selected_tracks(ui, ipc, st, t_row);
@@ -3571,7 +3693,7 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
         (void)queue_copy_selected(ui, st, t_path);
         return true;
     case CTX_Q_PASTE:
-        (void)queue_paste_clipboard(ui, ipc);
+        (void)queue_paste_clipboard_at(ui, ipc, t_row);
         return true;
     case CTX_Q_REMOVE:
         (void)remove_selected_queue_rows(ui, ipc, t_occ, t_row);
@@ -6918,34 +7040,14 @@ static bool dispatch_scope_queue(mzt_ui *ui, const char *act, mzt_ipc *ipc,
         if (total > 0) (void)play_row_in_active_view(ui, ipc, row);
         return true;
     }
-    if (strcmp(act, "move_item_down") == 0 && cur >= 0 && cur + 1 < total) {
-        if (ipc != NULL) mzt_ipc_queue_move(ipc, cur_occ, cur, cur + 2);
-        mzt_sel_set_single(ui, cur + 1);
-        table_ensure_row_visible(ui, ipc, cur + 1);
-        return true;
-    }
-    if (strcmp(act, "move_item_up") == 0 && cur > 0) {
-        if (ipc != NULL) mzt_ipc_queue_move(ipc, cur_occ, cur, cur - 1);
-        mzt_sel_set_single(ui, cur - 1);
-        table_ensure_row_visible(ui, ipc, cur - 1);
-        return true;
-    }
-    if (strcmp(act, "move_item_top") == 0 && cur > 0) {
-        if (ipc != NULL) mzt_ipc_queue_move(ipc, cur_occ, cur, 0);
-        mzt_sel_set_single(ui, 0);
-        table_ensure_row_visible(ui, ipc, 0);
-        return true;
-    }
-    if (strcmp(act, "move_item_bottom") == 0 && cur >= 0 && total > 0) {
-        if (ipc != NULL) mzt_ipc_queue_move(ipc, cur_occ, cur, total);
-        mzt_sel_set_single(ui, total - 1);
-        table_ensure_row_visible(ui, ipc, total - 1);
-        return true;
-    }
-    if (strcmp(act, "promote_play_next") == 0 && cur >= 0) {
-        int dst = (st != NULL && st->current_index >= 0) ? (st->current_index + 1) : 0;
-        if (ipc != NULL) mzt_ipc_queue_move(ipc, cur_occ, cur, dst);
-        mzt_ui_set_notice(ui, "Moved after playing track");
+    mzt_ctx_action move = CTX_NONE;
+    if (strcmp(act, "move_item_down") == 0) move = CTX_Q_MOVE_DOWN;
+    if (strcmp(act, "move_item_up") == 0) move = CTX_Q_MOVE_UP;
+    if (strcmp(act, "move_item_top") == 0) move = CTX_Q_MOVE_TOP;
+    if (strcmp(act, "move_item_bottom") == 0) move = CTX_Q_MOVE_BOTTOM;
+    if (strcmp(act, "promote_play_next") == 0) move = CTX_Q_MOVE_AFTER_PLAYING;
+    if (move != CTX_NONE) {
+        if (ipc != NULL) queue_move_selection(ui, ipc, move, -1);
         return true;
     }
     if (strcmp(act, "cut_selected") == 0) {
@@ -7493,6 +7595,8 @@ void mzt_ui_cancel_interaction(mzt_ui *ui, SDL_Window *win) {
     mzt_ui_cancel_modal_sb_drags(ui);
     rs_queue_end_drag(ui);
     ui->seek_dragging = false;
+    free(ui->queue_drag);
+    ui->queue_drag = NULL;
     ui->row_drag_armed = false;
     ui->row_drag_active = false;
     ui->row_drag_src_row = -1;
@@ -7511,10 +7615,28 @@ void mzt_ui_cancel_interaction(mzt_ui *ui, SDL_Window *win) {
     mzt_ui_sync_cursor(ui, 0);
 }
 
+static int table_drop_row(mzt_ui *ui, float x, float y) {
+    gishur_box viewport = {0};
+    if (!ui->has_gframe || !mzt_find_box(&ui->last_gframe, ID_LIST_VIEWPORT, &viewport) ||
+        !mzt_point_in_box(x, y, &viewport)) return -1;
+    double scroll = ui->view == MZT_VIEW_QUEUE ? ui->queue_scroll_y : ui->library_scroll_y;
+    int height = mzt_ui_current_row_height(ui);
+    if (height <= 0) return -1;
+    int row = (int)llround(((double)(y - viewport.y) + scroll) / (double)height);
+    return clamp_int(row, 0, ui->last_table_total_rows);
+}
+
 static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Window *win,
                          uint64_t overlay) {
     bool contained = overlay != 0U || mzt_has_any_overlay(ui);
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    if (ui->row_drag_armed && (contained || ev->type == SDL_EVENT_WINDOW_FOCUS_LOST ||
+        ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN || ev->type == SDL_EVENT_KEY_DOWN)) {
+        ui->row_drag_armed = ui->row_drag_active = false;
+        free(ui->queue_drag);
+        ui->queue_drag = NULL;
+        if (ev->type == SDL_EVENT_KEY_DOWN && ev->key.key == SDLK_ESCAPE) return true;
+    }
     if (!contained) mzt_rs_queue_sync(ui, st);
 
     switch (ev->type) {
@@ -7586,19 +7708,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             if (!ui->row_drag_active && fabsf(my - ui->row_drag_start_y) > 5.0f) {
                 ui->row_drag_active = true;
             }
-            if (ui->row_drag_active && ui->has_gframe) {
-                gishur_box lvb = {0};
-                if (mzt_find_box(&ui->last_gframe, ID_LIST_VIEWPORT, &lvb)) {
-                    double sy = (ui->view == MZT_VIEW_QUEUE) ? ui->queue_scroll_y : ui->library_scroll_y;
-                    int rh = mzt_ui_current_row_height(ui);
-                    if (rh < 1) rh = 28;
-                    double rel_y = (double)(my - lvb.y) + sy;
-                    int drop = (int)llround(rel_y / (double)rh);
-                    if (drop < 0) drop = 0;
-                    if (drop > ui->last_table_total_rows) drop = ui->last_table_total_rows;
-                    ui->row_drag_drop_row = drop;
-                }
-            }
+            if (ui->row_drag_active) ui->row_drag_drop_row = table_drop_row(ui, mx, my);
             return true;
         }
 
@@ -8024,28 +8134,19 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             ui->row_drag_active = false;
             ui->row_drag_src_row = -1;
             ui->row_drag_drop_row = -1;
-            if (active && src >= 0 && drop >= 0 && drop != src && drop != src + 1) {
-                if (dv == MZT_VIEW_QUEUE) {
-                    const char *occ = "";
-                    for (int s = 0; s < ui->vis_row_count; ++s) {
-                        if (ui->vis_rows[s].global_index == src) {
-                            occ = ui->vis_rows[s].occurrence_id;
-                            break;
-                        }
-                    }
-                    if (occ[0] == '\0' && st != NULL) {
-                        const mzt_track *qt = mzt_ipc_queue_item_at(st, src);
-                        if (qt != NULL) occ = qt->occurrence_id;
-                    }
-                    mzt_ipc_queue_move(ipc, occ, src, drop);
-                    int new_pos = (drop > src) ? (drop - 1) : drop;
-                    mzt_sel_set_single(ui, new_pos);
-                    mzt_ui_set_notice(ui, "Reordered queue track");
+            int released = table_drop_row(ui, ev->button.x, ev->button.y);
+            if (ui->view == dv && src >= 0 && released >= 0 && (!active || released == drop)) {
+                if (!active) {
+                    mzt_sel_set_single(ui, src);
+                } else if (dv == MZT_VIEW_QUEUE) {
+                    queue_move_selection(ui, ipc, CTX_NONE, drop);
                 } else if (dv == MZT_VIEW_PLAYLISTS && !ui->selected_is_snapshot) {
                     (void)commit_playlist_row_reorder(ui, ipc, src, drop);
                 }
-                handled = true;
             }
+            free(ui->queue_drag);
+            ui->queue_drag = NULL;
+            handled = true;
         }
 
         if (release_scrollbar_drags(ui)) handled = true;
@@ -9305,9 +9406,11 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                     } else if (row_ctrl) {
                         mzt_sel_toggle(ui, gidx);
                     } else {
-                        mzt_sel_set_single(ui, gidx);
-                        if (ui->view == MZT_VIEW_QUEUE ||
-                            (ui->view == MZT_VIEW_PLAYLISTS && !ui->selected_is_snapshot)) {
+                        bool movable = ui->view == MZT_VIEW_QUEUE ||
+                                       (ui->view == MZT_VIEW_PLAYLISTS && !ui->selected_is_snapshot);
+                        if (!movable || !mzt_sel_contains(ui, gidx)) mzt_sel_set_single(ui, gidx);
+                        if (movable) {
+                            if (ui->view == MZT_VIEW_QUEUE) ui->queue_drag = queue_capture_move(ui, st);
                             ui->row_drag_armed = true;
                             ui->row_drag_active = false;
                             ui->row_drag_view = ui->view;
