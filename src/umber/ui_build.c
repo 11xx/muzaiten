@@ -3753,11 +3753,17 @@ static const char *build_effective_group_mode(const mzt_ui *ui) {
     }
 }
 
-static bool push_pl_sb_entry(mzt_ui *ui, mzt_pl_sb_kind kind, int index, int count,
+static bool push_pl_sb_entry(mzt_ui *ui, mzt_pl_sb_kind kind, int index, int64_t id, int count,
                              const char *label, const char *subtitle, const char *key) {
     if (!mzt_ui_ensure_pl_sb_entries(ui, ui->pl_sb_count + 1)) return false;
     mzt_pl_sb_entry *e = &ui->pl_sb_entries[ui->pl_sb_count++];
-    memset(e, 0, sizeof(*e));
+    /* A list refresh or fold must never transfer a selection to a different identity. */
+    if (e->selected &&
+        (e->kind != kind || e->playlist_id != id || strcmp(e->key, key) != 0)) {
+        mzt_pl_sb_sel_clear(ui);
+        ui->pl_sb_sel_anchor = -1;
+    }
+    e->playlist_id = id;
     e->kind = kind;
     e->index = index;
     e->count = count;
@@ -3788,7 +3794,7 @@ static float build_playlists_sidebar_entries(mzt_ui *ui, const mzt_ipc_state *ip
             } else {
                 snprintf(sub, sizeof(sub), "%d tracks", ipc->playlists[i].track_count);
             }
-            if (!push_pl_sb_entry(ui, MZT_PL_SB_PLAYLIST, (int)i, ipc->playlists[i].track_count,
+            if (!push_pl_sb_entry(ui, MZT_PL_SB_PLAYLIST, (int)i, ipc->playlists[i].id, ipc->playlists[i].track_count,
                                   ipc->playlists[i].name, sub, ipc->playlists[i].core_id)) {
                 break;
             }
@@ -3802,7 +3808,7 @@ static float build_playlists_sidebar_entries(mzt_ui *ui, const mzt_ipc_state *ip
             } else {
                 snprintf(sub, sizeof(sub), "%d tracks", DEMO_PLAYLISTS[i].count);
             }
-            if (!push_pl_sb_entry(ui, MZT_PL_SB_PLAYLIST, i, DEMO_PLAYLISTS[i].count,
+            if (!push_pl_sb_entry(ui, MZT_PL_SB_PLAYLIST, i, 0, DEMO_PLAYLISTS[i].count,
                                   DEMO_PLAYLISTS[i].name, sub, "")) {
                 break;
             }
@@ -3837,20 +3843,20 @@ static float build_playlists_sidebar_entries(mzt_ui *ui, const mzt_ipc_state *ip
         float natural_h = (float)(user_cnt + drawer_rows) * row_pitch;
         if (natural_h < sb_h - 4.0f) {
             spacer_h = sb_h - natural_h;
-            (void)push_pl_sb_entry(ui, MZT_PL_SB_SPACER, 0, (int)spacer_h, "", "", "");
+            (void)push_pl_sb_entry(ui, MZT_PL_SB_SPACER, 0, 0, (int)spacer_h, "", "", "");
         }
     }
 
     if (use_ipc_lists) {
         for (int g = 0; g < 3; ++g) {
             if (group_cnt[g] <= 0) continue;
-            (void)push_pl_sb_entry(ui, MZT_PL_SB_GROUP_HDR, g, group_cnt[g], group_titles[g], "", "");
+            (void)push_pl_sb_entry(ui, MZT_PL_SB_GROUP_HDR, g, 0, group_cnt[g], group_titles[g], "", "");
             if (!ui->saved_queue_group_open[g]) continue;
             for (size_t s = 0U; s < ipc->snapshot_count; ++s) {
                 if (mzt_snapshot_group_index(ipc->snapshots[s].kind) != g) continue;
                 char sub[64];
                 snprintf(sub, sizeof(sub), "%d tracks · %s", ipc->snapshots[s].track_count, ipc->snapshots[s].kind);
-                (void)push_pl_sb_entry(ui, MZT_PL_SB_SNAPSHOT, (int)s, ipc->snapshots[s].track_count,
+                (void)push_pl_sb_entry(ui, MZT_PL_SB_SNAPSHOT, (int)s, 0, ipc->snapshots[s].track_count,
                                        ipc->snapshots[s].name, sub, ipc->snapshots[s].key);
             }
         }
@@ -3870,18 +3876,48 @@ static float build_playlists_sidebar_entries(mzt_ui *ui, const mzt_ipc_state *ip
         };
         for (int g = 0; g < 3; ++g) {
             if (group_cnt[g] <= 0) continue;
-            (void)push_pl_sb_entry(ui, MZT_PL_SB_GROUP_HDR, g, group_cnt[g], group_titles[g], "", "");
+            (void)push_pl_sb_entry(ui, MZT_PL_SB_GROUP_HDR, g, 0, group_cnt[g], group_titles[g], "", "");
             if (!ui->saved_queue_group_open[g]) continue;
             for (int s = 0; s < 5; ++s) {
                 if (demo_snaps[s].group != g) continue;
                 char sub[64];
                 snprintf(sub, sizeof(sub), "%d tracks · %s", demo_snaps[s].tracks, demo_snaps[s].kind);
-                (void)push_pl_sb_entry(ui, MZT_PL_SB_SNAPSHOT, s, demo_snaps[s].tracks,
+                (void)push_pl_sb_entry(ui, MZT_PL_SB_SNAPSHOT, s, 0, demo_snaps[s].tracks,
                                        demo_snaps[s].name, sub, demo_snaps[s].key);
             }
         }
     }
 
+    for (int i = 0; i < ui->pl_sb_sel_count; ++i) {
+        if (ui->pl_sb_sel_rows[i] >= ui->pl_sb_count) {
+            mzt_pl_sb_sel_clear(ui);
+            ui->pl_sb_sel_anchor = -1;
+            break;
+        }
+    }
+    int focus = -1;
+    for (int i = 0; i < ui->pl_sb_count; ++i) {
+        const mzt_pl_sb_entry *entry = &ui->pl_sb_entries[i];
+        if (!mzt_pl_sb_selectable(entry) || (entry->kind == MZT_PL_SB_SNAPSHOT) != ui->selected_is_snapshot)
+            continue;
+        const char *key = ui->selected_is_snapshot ? ui->selected_snapshot_key : ui->selected_playlist_core_id;
+        if (key[0] ? strcmp(key, entry->key) == 0 :
+            ui->selected_playlist_id ? ui->selected_playlist_id == entry->playlist_id :
+            ui->selected_playlist == entry->index) {
+            focus = i;
+            break;
+        }
+    }
+    if (ui->pl_sb_focus_row != focus) {
+        ui->pl_sb_focus_row = ui->pl_sb_sel_anchor = focus;
+        if (focus >= 0 && ui->pl_sb_sel_count == 0) mzt_pl_sb_sel_click(ui, focus, false, false);
+    }
+    if (focus >= 0 && use_ipc_lists && !ui->playlist_restore_pending) {
+        const mzt_pl_sb_entry *entry = &ui->pl_sb_entries[focus];
+        if (ui->selected_playlist != entry->index ||
+            (!ui->selected_is_snapshot && !ui->selected_playlist_core_id[0] && !ui->selected_playlist_id))
+            mzt_ui_select_playlist(ui, ipc, entry->index, ui->selected_is_snapshot ? entry->key : NULL);
+    }
     return spacer_h;
 }
 
@@ -4178,7 +4214,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         scroll_ref = &ui->search_scroll_y;
     } else if (ui->view == MZT_VIEW_PLAYLISTS) {
         if (live_playlists) {
-            if (ui->selected_is_snapshot) {
+            if (!mzt_playlist_rows_current(ui, ipc)) {
+                total_items = 0;
+            } else if (ui->selected_is_snapshot) {
                 total_items = (uint64_t)ipc->snapshot_track_count;
             } else if (ui->selected_playlist >= 0 && (size_t)ui->selected_playlist < ipc->playlist_count) {
                 total_items = (uint64_t)ipc->playlist_track_count;
@@ -5721,12 +5759,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             }
 
             bool is_snap = (ent->kind == MZT_PL_SB_SNAPSHOT);
-            bool sel = is_snap
-                ? (ui->selected_is_snapshot &&
-                   ((ent->key[0] != '\0' && strcmp(ui->selected_snapshot_key, ent->key) == 0) ||
-                    (ent->key[0] == '\0' && ui->selected_playlist == ent->index)))
-                : ((!ui->selected_is_snapshot && ui->selected_playlist == ent->index) ||
-                   mzt_pl_sb_sel_contains(ui, eidx));
+            bool sel = mzt_pl_sb_sel_contains(ui, eidx);
             bool hov = mouse_in_pl && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
             uint32_t rbg = sel ? th->accent
                          : (hov ? th->row_hover : ((eidx % 2 == 1) ? th->row_alt : th->surface_content));
@@ -5734,6 +5767,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 mzt_emit_fill_xywh(ui, (uint32_t)nid, b.x, b.y, b.width - 1.0f, b.height, 0.0f, rbg, pl_clip);
             }
 
+            if (!ui->playlist_items_focused && ui->pl_sb_focus_row == eidx)
+                mzt_emit_fill_xywh(ui, (uint32_t)nid, b.x, b.y, 3.0f, b.height, 0.0f,
+                                   sel ? th->text_on_accent : th->accent, pl_clip);
             float indent = is_snap ? 16.0f : 8.0f;
             const char *cstr = mzt_arena_printf(ui, "%d", ent->count);
             gishur_box cb = {b.x + b.width - 42.0f, b.y, 34.0f, b.height, gishur_attach_idx_invalid(), 0U};

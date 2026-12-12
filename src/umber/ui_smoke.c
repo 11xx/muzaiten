@@ -1486,6 +1486,68 @@ static bool smoke_sidebar_queue(mzt_renderer *rnd, int width, int height) {
         strstr(wire, "\"rs-occ-618\",\"rs-occ-619\"]") == NULL ||
         ui->selected_row_count != 3 || ui->focused_row != 6 || !mzt_sel_contains(ui, 4) ||
         !mzt_sel_contains(ui, 5) || !mzt_sel_contains(ui, 6)) goto done;
+    stage = "refill the first Queue window";
+    if (!smoke_peer_send_and_poll(fd, ipc, "{\"ok\":true}")) goto done;
+    (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+    if (!smoke_rs_window(fd, ipc, 0, 512, 5)) goto done;
+    ui->rs_queue_scroll_y = 0;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
+    stage = "Queue edits belong to the focused pane";
+    const mzt_lib_panel_id panels[] = {MZT_LP_TRACKS, MZT_LP_ARTISTS, MZT_LP_ALBUMS};
+    mzt_key_seq custom;
+    if (!mzt_kb_parse_seq("Ctrl+J", &custom)) goto done;
+    for (int remap = 0; remap < 2; ++remap) {
+        if (remap) mzt_kb_set_action_override(&ui->kb, MZT_KB_SCOPE_LIBRARY, "move_item_down", &custom, 1);
+        for (int i = 0; i < 3; ++i) {
+            ui->lib_focus_panel = panels[i];
+            send_key_ev(ui, ipc, remap ? SDLK_J : SDLK_N, remap ? SDL_KMOD_CTRL : SDL_KMOD_SHIFT);
+            if (ui->focused_row != 6) goto done;
+            send_key_ev(ui, ipc, SDLK_P, SDL_KMOD_SHIFT);
+            if (ui->selected_row_count != 3 || ui->focused_row != 6) goto done;
+        }
+    }
+    (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+    if (strstr(wire, "queue-move")) goto done;
+    stage = "retired sidebar delete";
+    ui->lib_focus_panel = MZT_LP_QUEUE;
+    mzt_kb_unbind_action(&ui->kb, MZT_KB_SCOPE_QUEUE, "remove_selected");
+    if (!smoke_rs_click(ui, ipc, 2, SDL_KMOD_NONE, SDL_BUTTON_LEFT, true)) goto done;
+    send_key_ev(ui, ipc, SDLK_DELETE, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_BACKSPACE, SDL_KMOD_NONE);
+    (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+    if (strstr(wire, "queue-remove") || !ush_selection_contains(ui->rs_queue_sel, 2U)) goto done;
+    stage = "sidebar moves";
+    for (int i = 0; i < 2; ++i) {
+        if (!smoke_rs_click(ui, ipc, 2, SDL_KMOD_NONE, SDL_BUTTON_LEFT, true)) goto done;
+        send_key_ev(ui, ipc, i ? SDLK_P : SDLK_J, i ? SDL_KMOD_SHIFT : SDL_KMOD_CTRL);
+        (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+        if (!strstr(wire, "queue-move") || !strstr(wire, "\"occurrences\":[\"rs-occ-002\"]") ||
+            !strstr(wire, i ? "\"destination\":1" : "\"destination\":4")) goto done;
+    }
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
+    stage = "retired Queue undo, redo and slash aliases";
+    mzt_kb_unbind_action(&ui->kb, MZT_KB_SCOPE_QUEUE, "undo_edit");
+    mzt_kb_unbind_action(&ui->kb, MZT_KB_SCOPE_QUEUE, "redo_edit");
+    send_key_ev(ui, ipc, SDLK_Z, SDL_KMOD_CTRL);
+    send_key_ev(ui, ipc, SDLK_Z, SDL_KMOD_CTRL | SDL_KMOD_SHIFT);
+    send_key_ev(ui, ipc, SDLK_SLASH, SDL_KMOD_CTRL);
+    (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+    if (strstr(wire, "queue-undo") || strstr(wire, "queue-redo") || ui->psb_open) goto done;
+    stage = "full Queue edits and incomplete Cut";
+    mzt_sel_set_range(ui, 511, 512);
+    const char *seed[] = {"/keep.wav"};
+    mzt_clipboard_set_paths(ui, seed, 1);
+    send_key_ev(ui, ipc, SDLK_W, SDL_KMOD_CTRL);
+    (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+    if (strstr(wire, "queue-remove") || ui->track_clipboard_count != 1 || strcmp(ui->track_clipboard[0], seed[0])) goto done;
+    for (int i = 0; i < 2; ++i) {
+        mzt_sel_set_single(ui, 2);
+        send_key_ev(ui, ipc, i ? SDLK_P : SDLK_N, SDL_KMOD_SHIFT);
+        (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+        if (!strstr(wire, "queue-move") || !strstr(wire, "\"occurrences\":[\"rs-occ-002\"]") ||
+            !strstr(wire, i ? "\"destination\":1" : "\"destination\":4")) goto done;
+    }
     ok = true;
 
 done:
@@ -1959,6 +2021,127 @@ static bool smoke_overlay_containment(mzt_renderer *rnd, int width, int height) 
     ok = true;
 done:
     if (!ok) fprintf(stderr, "smoke-layout: overlay containment failed (%s)\n", step);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
+static bool smoke_command_dispatch(mzt_renderer *rnd, int width, int height) {
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    umber_frame frame;
+    bool ok = false;
+    const char *step = "demo fixture";
+    if (!ui || !ipc) goto done;
+    mzt_ui_set_demo_mode(ui, true);
+    mzt_keybinds_init_defaults(&ui->kb);
+    mzt_ipc_load_demo_fixture(ipc);
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) || st->queue_count < 5) goto done;
+    size_t initial = st->queue_count;
+    bool playing = st->is_playing;
+    int current = st->current_index;
+    mzt_sel_set_single(ui, 4);
+    step = "retired queue presets and aliases";
+    mzt_kb_unbind_action(&ui->kb, MZT_KB_SCOPE_QUEUE, "remove_selected");
+    mzt_kb_unbind_action(&ui->kb, MZT_KB_SCOPE_QUEUE, "play_selected");
+    mzt_kb_unbind_action(&ui->kb, MZT_KB_SCOPE_QUEUE, "move_down");
+    mzt_kb_unbind_action(&ui->kb, MZT_KB_SCOPE_QUEUE, "page_down");
+    const SDL_Keycode retired[] = {SDLK_D, SDLK_DELETE, SDLK_BACKSPACE, SDLK_RETURN, SDLK_KP_ENTER,
+                                   SDLK_SPACE, SDLK_DOWN, SDLK_PAGEDOWN, SDLK_J};
+    for (size_t i = 0; i < sizeof(retired) / sizeof(retired[0]); ++i)
+        send_key_ev(ui, ipc, retired[i], SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_DELETE, SDL_KMOD_SHIFT);
+    if (st->queue_count != initial || st->current_index != current || st->is_playing != playing ||
+        ui->focused_row != 4) goto done;
+    step = "reassigned Delete, custom removal";
+    mzt_key_seq seq;
+    if (!mzt_kb_parse_seq("Del", &seq)) goto done;
+    mzt_kb_set_action_override(&ui->kb, MZT_KB_SCOPE_QUEUE, "move_down", &seq, 1);
+    send_key_ev(ui, ipc, SDLK_DELETE, SDL_KMOD_NONE);
+    if (st->queue_count != initial || ui->focused_row != 5) goto done;
+    if (!mzt_kb_parse_seq("Ctrl+X", &seq)) goto done;
+    mzt_kb_set_action_override(&ui->kb, MZT_KB_SCOPE_QUEUE, "remove_selected", &seq, 1);
+    send_key_ev(ui, ipc, SDLK_X, SDL_KMOD_LCTRL);
+    if (st->queue_count != initial - 1) goto done;
+
+    step = "panel command priority, text and composition";
+    mzt_kb_set_action_override(&ui->kb, MZT_KB_SCOPE_QUEUE, "escape", &seq, 1);
+    if (!mzt_kb_parse_seq("Ctrl+J", &seq)) goto done;
+    mzt_kb_set_action_override(&ui->kb, MZT_KB_SCOPE_QUEUE, "search_next", &seq, 1);
+    if (!mzt_kb_parse_seq("Return", &seq)) goto done;
+    mzt_kb_set_action_override(&ui->kb, MZT_KB_SCOPE_QUEUE, "search_previous", &seq, 1);
+    send_key_ev(ui, ipc, SDLK_SLASH, SDL_KMOD_NONE);
+    send_text_ev(ui, ipc, "a");
+    int before = ui->psb_match_cursor;
+    if (!ui->psb_input.focused || ui->psb_match_count < 3) goto done;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_G, SDL_KMOD_CTRL);
+    send_key_ev(ui, ipc, SDLK_N, SDL_KMOD_ALT);
+    if (!ui->psb_open || ui->psb_match_cursor != before) goto done;
+    send_key_ev(ui, ipc, SDLK_J, SDL_KMOD_CTRL);
+    if (ui->psb_match_cursor == before) goto done;
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    if (ui->psb_match_cursor != before) goto done;
+    if (!mzt_kb_parse_seq("X", &seq)) goto done;
+    mzt_kb_set_action_override(&ui->kb, MZT_KB_SCOPE_QUEUE, "search_next", &seq, 1);
+    send_key_ev(ui, ipc, SDLK_X, SDL_KMOD_NONE);
+    if (ui->psb_match_cursor != before) goto done;
+    send_text_ev(ui, ipc, "x");
+    if (strcmp(p6_text_input_text(&ui->psb_input), "ax")) goto done;
+    const SDL_Event edit = {.edit = {.type = SDL_EVENT_TEXT_EDITING, .text = "字", .length = 1}};
+    (void)mzt_ui_handle_event(ui, &edit, ipc, NULL);
+    send_key_ev(ui, ipc, SDLK_X, SDL_KMOD_CTRL);
+    if (!ui->psb_open || !ui->psb_input.preedit_len) goto done;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_X, SDL_KMOD_CTRL);
+    if (ui->psb_open || st->queue_count != initial - 1) goto done;
+
+    step = "sibling scope fallback";
+    mzt_kb_unbind_action(&ui->kb, MZT_KB_SCOPE_NAVIGATION, "open_history");
+    mzt_kb_unbind_action(&ui->kb, MZT_KB_SCOPE_QUEUE, "search");
+    send_key_ev(ui, ipc, SDLK_6, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_SLASH, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_F, SDL_KMOD_CTRL);
+    if (ui->psb_open || ui->view != MZT_VIEW_QUEUE) goto done;
+    mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+    mzt_kb_unbind_action(&ui->kb, MZT_KB_SCOPE_LIBRARY, "add_to_queue");
+    playing = st->is_playing;
+    send_key_ev(ui, ipc, SDLK_SPACE, SDL_KMOD_NONE);
+    if (playing != st->is_playing) goto done;
+    mzt_ui_set_view(ui, MZT_VIEW_FILES);
+    mzt_kb_set_profile(&ui->kb, MZT_KB_SCOPE_EXPLORER, "dired");
+    mzt_kb_unbind_action(&ui->kb, MZT_KB_SCOPE_EXPLORER, "add_to_queue");
+    uint32_t shuffle = ui->shuffle_select.selected_index;
+    send_key_ev(ui, ipc, SDLK_S, SDL_KMOD_NONE);
+    if (ui->shuffle_select.selected_index != shuffle) goto done;
+
+    step = "focused Search commands and editor";
+    mzt_ui_set_view(ui, MZT_VIEW_SEARCH);
+    mzt_ui_set_search_query(ui, "a");
+    p6_text_input_set_focused(&ui->search_input, true, SDL_GetTicks());
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) || ui->last_table_total_rows < 2) goto done;
+    size_t caret = ui->search_input.caret;
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
+    if (ui->selected_row_count != ui->last_table_total_rows || p6_text_input_has_selection(&ui->search_input)) goto done;
+    send_key_ev(ui, ipc, SDLK_HOME, SDL_KMOD_NONE);
+    if (ui->focused_row != 0 || ui->search_input.caret != caret) goto done;
+    send_key_ev(ui, ipc, SDLK_END, SDL_KMOD_NONE);
+    if (ui->focused_row != ui->last_table_total_rows - 1 || ui->search_input.caret != caret) goto done;
+    (void)mzt_ui_handle_event(ui, &edit, ipc, NULL);
+    send_key_ev(ui, ipc, SDLK_HOME, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
+    if (ui->focused_row != ui->last_table_total_rows - 1 || ui->selected_row_count != 1 ||
+        !ui->search_input.preedit_len) goto done;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_LEFT, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_NONE);
+    send_text_ev(ui, ipc, "a");
+    send_key_ev(ui, ipc, SDLK_BACKSPACE, SDL_KMOD_NONE);
+    ok = !strcmp(p6_text_input_text(&ui->search_input), "a") && ui->search_input.focused;
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: keyboard dispatch failed (%s)\n", step);
     mzt_ui_destroy(ui);
     mzt_ipc_destroy(ipc);
     return ok;
@@ -2620,22 +2803,27 @@ static bool smoke_s3b_fixes_dialogs_ipc(mzt_renderer *rnd, int width, int height
     if (!mzt_ipc_fetch_playlists(ipc)) goto done;
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     if (!smoke_reply(peer, ipc, smoke_command_id(wire, "playlists-list"),
-        "\"ok\":true,\"playlists\":[{\"id\":79,\"name\":\"Activation fixture\",\"item_count\":3}]")) goto done;
+        "\"ok\":true,\"playlists\":[{\"id\":79,\"name\":\"Activation fixture\",\"item_count\":3},"
+        "{\"id\":80,\"core_id\":\"other\",\"name\":\"Other\"}]") ||
+        !smoke_reply(peer, ipc, smoke_command_id(wire, "queue-snapshots-list"),
+        "\"ok\":true,\"snapshots\":[{\"key\":\"snap\",\"kind\":\"saved\",\"name\":\"Snapshot\",\"track_count\":2}]")) goto done;
+    ui->saved_queue_group_open[0] = true;
     step = "Playlist activation fixture loads";
     ui->selected_playlist = 0;
     ui->selected_is_snapshot = false;
     if (!mzt_ipc_fetch_playlist_tracks(ipc, 79, NULL, 0, 0)) goto done;
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     if (!smoke_reply(peer, ipc, smoke_command_id(wire, "playlist-tracks"),
-        "\"ok\":true,\"items\":[{\"ordinal\":0,\"status\":\"pending\",\"track\":{\"title\":\"Pending\"}},"
-        "{\"ordinal\":1,\"status\":\"matched\",\"track\":{\"path\":\"/one.wav\",\"title\":\"One\"}},"
-        "{\"ordinal\":2,\"status\":\"matched\",\"track\":{\"path\":\"/two.wav\",\"title\":\"Two\"}}]")) goto done;
+        "\"ok\":true,\"items\":[{\"item_id\":81,\"ordinal\":0,\"status\":\"pending\",\"track\":{\"title\":\"Pending\"}},"
+        "{\"item_id\":82,\"ordinal\":1,\"status\":\"matched\",\"track\":{\"path\":\"/one.wav\",\"title\":\"One\"}},"
+        "{\"item_id\":83,\"ordinal\":2,\"status\":\"matched\",\"track\":{\"path\":\"/two.wav\",\"title\":\"Two\"}}]")) goto done;
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) || ui->vis_row_count < 3) {
         fprintf(stderr, "Playlist fixture count=%zu, loaded id=%lld, track count=%zu, visible=%d\n",
                 st->playlist_count, (long long)st->loaded_playlist_id, st->playlist_track_count, ui->vis_row_count);
         goto done;
     }
     step = "Playlist Enter refuses a pending row";
+    send_key_ev(ui, ipc, SDLK_RIGHT, SDL_KMOD_NONE);
     mzt_sel_set_single(ui, 0);
     send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
     (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
@@ -2651,6 +2839,102 @@ static bool smoke_s3b_fixes_dialogs_ipc(mzt_renderer *rnd, int width, int height
     send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, row.x + 20.0f, row.y + row.height * 0.5f, 2U);
     (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
     if (!strstr(wire, "\"command\":\"playlist-play\"") || !strstr(wire, "\"index\":2")) goto done;
+
+    step = "item Delete removes only the selected item";
+    send_key_ev(ui, ipc, SDLK_DELETE, SDL_KMOD_NONE);
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "playlist-remove-items") || !strstr(wire, "\"item_ids\":[83]") ||
+        strstr(wire, "playlist-delete") || ui->dlg.active != MZT_DLG_NONE) goto done;
+    step = "playlist Cut is all or nothing";
+    const char *seed[] = {"/keep.wav"};
+    mzt_clipboard_set_paths(ui, seed, 1);
+    for (int end = 0; end <= 1; ++end) {
+        mzt_sel_set_range(ui, 0, end);
+        send_key_ev(ui, ipc, SDLK_W, SDL_KMOD_CTRL);
+        (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+        if (strstr(wire, "playlist-remove-items") || ui->selected_row_count != end + 1 ||
+            ui->track_clipboard_count != 1 || strcmp(ui->track_clipboard[0], seed[0])) goto done;
+    }
+    step = "playlist item navigation, enqueue and exact cut identities";
+    send_key_ev(ui, ipc, SDLK_J, SDL_KMOD_NONE);
+    if (ui->focused_row != 2 || ui->selected_playlist != 0) goto done;
+    send_key_ev(ui, ipc, SDLK_K, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_DOWN, SDL_KMOD_SHIFT);
+    send_key_ev(ui, ipc, SDLK_SPACE, SDL_KMOD_NONE);
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"command\":\"queue-append\"") || !strstr(wire, "\"paths\":[\"/one.wav\",\"/two.wav\"]") ||
+        strstr(wire, "playlist-enqueue")) goto done;
+    send_key_ev(ui, ipc, SDLK_W, SDL_KMOD_CTRL);
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"command\":\"playlist-remove-items\"") || !strstr(wire, "\"item_ids\":[82,83]") ||
+        ui->track_clipboard_count != 2 || strcmp(ui->track_clipboard[0], "/one.wav") ||
+        strcmp(ui->track_clipboard[1], "/two.wav")) goto done;
+
+    step = "sidebar uses playlist identity, never the old item selection";
+    send_key_ev(ui, ipc, SDLK_H, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_J, SDL_KMOD_NONE);
+    if (ui->playlist_items_focused || ui->selected_playlist != 1 || ui->selected_row_count) goto done;
+    send_key_ev(ui, ipc, SDLK_SPACE, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_KP_ENTER, SDL_KMOD_NONE);
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"command\":\"playlist-enqueue\"") || !strstr(wire, "\"command\":\"playlist-play\"") ||
+        !strstr(wire, "\"core_id\":\"other\"") || strstr(wire, "\"index\":") || strstr(wire, "queue-append")) goto done;
+    step = "stale playlist tracks cannot be edited, played or queued";
+    send_key_ev(ui, ipc, SDLK_L, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
+    send_key_ev(ui, ipc, SDLK_DELETE, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_SPACE, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    if (!ui->playlist_items_focused || smoke_peer_drain(peer, ipc, wire, sizeof(wire))) goto done;
+    send_key_ev(ui, ipc, SDLK_LEFT, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_K, SDL_KMOD_NONE);
+    if (ui->selected_playlist != 0) goto done;
+    send_key_ev(ui, ipc, SDLK_N, SDL_KMOD_SHIFT);
+    send_key_ev(ui, ipc, SDLK_J, SDL_KMOD_SHIFT);
+    step = "sidebar extends across the spacer and group header";
+    if (ui->pl_sb_sel_count != 3 || !ui->selected_is_snapshot || strcmp(ui->selected_snapshot_key, "snap")) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "queue-snapshot-tracks"),
+        "\"ok\":true,\"tracks\":[{\"path\":\"/snap1.wav\"},{\"path\":\"/snap2.wav\"}]")) goto done;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
+    send_key_ev(ui, ipc, SDLK_D, SDL_KMOD_CTRL);
+    if (ui->dlg.active != MZT_DLG_CONFIRM_ACTION || ui->dlg.confirm_count != 3 ||
+        ui->dlg.confirm_items[0].id != 79 || strcmp(ui->dlg.confirm_items[1].key, "other") ||
+        !ui->dlg.confirm_items[2].snapshot || strcmp(ui->dlg.confirm_items[2].key, "snap")) goto done;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    if (ui->dlg.active != MZT_DLG_NONE || smoke_peer_drain(peer, ipc, wire, sizeof(wire))) goto done;
+    step = "snapshot merge and restore";
+    send_key_ev(ui, ipc, SDLK_SPACE, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "queue-snapshot-merge") || !strstr(wire, "queue-snapshot-restore") ||
+        !strstr(wire, "\"key\":\"snap\"") || !strstr(wire, "\"play_index\":0") || strstr(wire, "playlist-play")) goto done;
+    step = "snapshot item targets and read-only edit protection";
+    send_key_ev(ui, ipc, SDLK_RIGHT, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_N, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_SPACE, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_DELETE, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_W, SDL_KMOD_CTRL);
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"paths\":[\"/snap2.wav\"]") || !strstr(wire, "\"play_index\":1") ||
+        strstr(wire, "remove") || ui->dlg.active != MZT_DLG_NONE || ui->track_clipboard_count != 2) goto done;
+    step = "clicking the sidebar transfers keyboard focus";
+    gishur_box first;
+    if (!mzt_ui_find_node_box(ui, ID_PL_SB_ROW_BASE, &first)) goto done;
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, first.x + 8, first.y + 8, 1);
+    send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, first.x + 8, first.y + 8, 1);
+    if (ui->playlist_items_focused || ui->selected_is_snapshot || ui->pl_sb_sel_count != 1) goto done;
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
+    if (ui->pl_sb_sel_count != 3 || ui->selected_row_count) goto done;
+    send_key_ev(ui, ipc, SDLK_DELETE, SDL_KMOD_NONE);
+    if (ui->dlg.active != MZT_DLG_CONFIRM_ACTION || ui->dlg.confirm_count != 3 ||
+        smoke_peer_drain(peer, ipc, wire, sizeof(wire))) goto done;
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "playlist-delete") || !strstr(wire, "\"id\":79") ||
+        !strstr(wire, "\"core_id\":\"other\"") || !strstr(wire, "queue-snapshots-remove") ||
+        !strstr(wire, "\"keys\":[\"snap\"]") || strstr(wire, "playlist-remove-items")) goto done;
 
     step = "Album Play requests the whole album";
     mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
@@ -2684,6 +2968,28 @@ static bool smoke_s3b_fixes_dialogs_ipc(mzt_renderer *rnd, int width, int height
     ok = strstr(wire, "\"command\":\"files-import-directory\"") != NULL &&
          strstr(wire, "\"directory\":\"/music/import\"") != NULL &&
          strstr(wire, "library-roots-add") == NULL && strstr(wire, "library-scan-start") == NULL;
+    if (!ok) goto done;
+    ok = false;
+    step = "Files I imports only a selected child directory";
+    ui->files_freeroam = true;
+    if (!mzt_ipc_fetch_files_list(ipc, "system", "/music/import", 0, 500)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "files-list"),
+        "\"ok\":true,\"mode\":\"system\",\"directory\":\"/music/import\","
+        "\"directories\":[{\"name\":\"child\",\"path\":\"/music/import/child\"}],"
+        "\"tracks\":[{\"path\":\"/music/import/track.wav\"}]")) goto done;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) || ui->files_entry_count != 2) goto done;
+    int child = ui->files_entries[0].is_dir ? 0 : 1;
+    mzt_sel_clear(ui);
+    send_key_ev(ui, ipc, SDLK_I, SDL_KMOD_NONE);
+    mzt_sel_set_single(ui, 1 - child);
+    send_key_ev(ui, ipc, SDLK_I, SDL_KMOD_NONE);
+    if (smoke_peer_drain(peer, ipc, wire, sizeof(wire))) goto done;
+    mzt_sel_set_single(ui, child);
+    send_key_ev(ui, ipc, SDLK_I, SDL_KMOD_NONE);
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    ok = strstr(wire, "\"command\":\"files-import-directory\"") &&
+         strstr(wire, "\"directory\":\"/music/import/child\"") && !strstr(wire, "\"directory\":\"/music/import\"");
 done:
     if (!ok) fprintf(stderr, "smoke-layout: s3b_fixes_dialogs_ipc_ok failed (%s)\n", step);
     if (pair[0] >= 0) close(pair[0]);
@@ -3210,6 +3516,7 @@ static bool smoke_s3c_playlist_resolution_portable(mzt_renderer *rnd, int width,
         !smoke_frame_has_text(&frame, 0U, "[multi]")) goto done;
 
     step = "Edit Match, Edit Comment, and playlist shortcuts";
+    send_key_ev(ui, ipc, SDLK_L, SDL_KMOD_NONE);
     mzt_sel_set_single(ui, 0);
     send_key_ev(ui, ipc, SDLK_E, SDL_KMOD_NONE);
     if (ui->dlg.active != MZT_DLG_PLAYLIST_ADD || !ui->dlg.pl_edit_match ||
@@ -9150,6 +9457,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     if (!smoke_track_entity_links(ui, rnd, width, height)) return false;
     if (!smoke_history_hydration(rnd, width, height)) return false;
     if (!smoke_overlay_containment(rnd, width, height)) return false;
+    if (!smoke_command_dispatch(rnd, width, height)) return false;
     if (!smoke_browse_history(rnd, width, height) || !smoke_live_browse_history(rnd)) return false;
     if (!smoke_drawer_track_identity(rnd, width, height)) return false;
     if (!smoke_s3b_fixes_dialogs_ipc(rnd, width, height)) return false;
@@ -9165,7 +9473,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"json_roundtrip_ok\":true,\"dsl_roundtrip_ok\":true,\"dsl_invalid_refused_ok\":true,"
            "\"skin_parse_ok\":true,\"hash_state_ok\":true,\"column_trade_ok\":true,"
            "\"ctrl_scroll_ok\":true,\"calm_scroll_ok\":true,\"context_menu_ok\":true,\"zero_emdash_ok\":true,\"right_sidebar_queue_ok\":true,"
-           "\"menu_actions_ok\":true,\"splitter_drag_ok\":true,\"col_resize_1to1_ok\":true,"
+           "\"keyboard_dispatch_ok\":true,\"menu_actions_ok\":true,\"splitter_drag_ok\":true,\"col_resize_1to1_ok\":true,"
            "\"ghost_sb_cleared_ok\":true,\"tall_viewport_ok\":true,\"search_queue_isolated_ok\":true,"
            "\"unrated_stars_ok\":true,\"dynamic_catalog_ok\":true,\"dup_album_selection_key_ok\":true,"
            "\"art_damage_state_machine_ok\":true,\"queue_footer_bounds_ok\":true,"

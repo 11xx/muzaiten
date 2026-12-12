@@ -80,7 +80,7 @@ typedef struct mzt_kb_ref_row {
 typedef struct mzt_kb_match_result {
     const char *action_id; /* NULL if no match or waiting on chord prefix */
     bool chord_started;    /* true when key matched prefix of a 2-stroke chord */
-    bool consumed;         /* true when key was matched or consumed as chord prefix */
+    bool consumed;         /* includes retired preset keys and chord prefixes */
 } mzt_kb_match_result;
 
 /* Optional migrated view preferences extracted from Qt state.sqlite settings JSON. */
@@ -171,6 +171,9 @@ mzt_lib_panel_id mzt_kb_focus_order_step(const mzt_keybinds *kb, mzt_lib_panel_i
 void mzt_kb_cancel_chord(mzt_keybinds *kb);
 mzt_kb_match_result mzt_kb_match(mzt_keybinds *kb, mzt_kb_scope scope,
                                  SDL_Keycode key, SDL_Keymod mod, double now_ms);
+
+mzt_kb_match_result mzt_kb_match_search(mzt_keybinds *kb, mzt_kb_scope scope,
+                                        SDL_Keycode key, SDL_Keymod mod, double now_ms);
 
 /* File explorer key hint bar text matching Qt FileExplorerKeybindings / FileExplorerView */
 void mzt_kb_explorer_hint_text(const mzt_keybinds *kb, char *out, size_t cap);

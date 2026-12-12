@@ -1944,6 +1944,7 @@ bool mzt_ui_ensure_pl_sb_entries(mzt_ui *ui, int need) {
     while (ncap < need) ncap *= 2;
     mzt_pl_sb_entry *ne = (mzt_pl_sb_entry *)realloc(ui->pl_sb_entries, (size_t)ncap * sizeof(*ne));
     if (ne == NULL) return false;
+    memset(ne + ui->pl_sb_cap, 0, (size_t)(ncap - ui->pl_sb_cap) * sizeof(*ne));
     ui->pl_sb_entries = ne;
     ui->pl_sb_cap = ncap;
     return true;
@@ -2992,6 +2993,25 @@ void mzt_ui_update_session(mzt_ui *ui, const mzt_window_state *window, double no
         ui->session_dirty = !mzt_session_save(&ui->paths, &ss);
         ui->session_flush_ms = now_ms + debounce_ms;
     }
+}
+
+bool mzt_playlist_rows_current(const mzt_ui *ui, const mzt_ipc_state *st) {
+    if (!st || ui->selected_playlist < 0) return false;
+    if (st->conn == MZT_CONN_DEMO) return true;
+    if (st->conn != MZT_CONN_CONNECTED) return false;
+    if (ui->selected_is_snapshot) {
+        return st->snapshot_tracks_loaded && ui->selected_snapshot_key[0] &&
+               strcmp(st->loaded_snapshot_key, ui->selected_snapshot_key) == 0 &&
+               (size_t)ui->selected_playlist < st->snapshot_count &&
+               strcmp(st->snapshots[ui->selected_playlist].key, ui->selected_snapshot_key) == 0;
+    }
+    if ((size_t)ui->selected_playlist >= st->playlist_count) return false;
+    const mzt_playlist_info *pl = &st->playlists[ui->selected_playlist];
+    if (ui->selected_playlist_core_id[0] && strcmp(ui->selected_playlist_core_id, pl->core_id)) return false;
+    if (!ui->selected_playlist_core_id[0] && ui->selected_playlist_id && ui->selected_playlist_id != pl->id)
+        return false;
+    return pl->core_id[0] ? strcmp(pl->core_id, st->loaded_playlist_core_id) == 0
+                          : pl->id > 0 && pl->id == st->loaded_playlist_id;
 }
 
 void mzt_ui_select_playlist(mzt_ui *ui, const mzt_ipc_state *st, int index, const char *snapshot_key) {
@@ -5888,6 +5908,11 @@ void mzt_ui_set_view(mzt_ui *ui, mzt_view view) {
     mzt_smooth_cancel(&ui->ext_smooth);
     mzt_ext_cancel_carousel_scrolls(ui);
     for (int i = 0; i < 2; ++i) mzt_smooth_cancel(&ui->history_view.tabs[i].smooth);
+    mzt_kb_cancel_chord(&ui->kb);
+    if (view == MZT_VIEW_PLAYLISTS) {
+        ui->playlist_items_focused = false;
+        mzt_sel_clear(ui);
+    }
     ui->view = view;
 }
 
@@ -7338,15 +7363,14 @@ const char *mzt_files_dir_mem_lookup(const mzt_ui *ui, const char *dir) {
 }
 
 void mzt_pl_sb_sel_clear(mzt_ui *ui) {
-    if (ui != NULL) ui->pl_sb_sel_count = 0;
+    if (!ui) return;
+    for (int i = 0; i < ui->pl_sb_sel_count; ++i)
+        ui->pl_sb_entries[ui->pl_sb_sel_rows[i]].selected = false;
+    ui->pl_sb_sel_count = 0;
 }
 
 bool mzt_pl_sb_sel_contains(const mzt_ui *ui, int row) {
-    if (ui == NULL || row < 0) return false;
-    for (int i = 0; i < ui->pl_sb_sel_count; ++i) {
-        if (ui->pl_sb_sel_rows[i] == row) return true;
-    }
-    return false;
+    return ui && row >= 0 && row < ui->pl_sb_count && ui->pl_sb_entries[row].selected;
 }
 
 static void pl_sb_sel_add_one(mzt_ui *ui, int row) {
@@ -7359,16 +7383,21 @@ static void pl_sb_sel_add_one(mzt_ui *ui, int row) {
         ui->pl_sb_sel_cap = ncap;
     }
     ui->pl_sb_sel_rows[ui->pl_sb_sel_count++] = row;
+    ui->pl_sb_entries[row].selected = true;
+}
+
+bool mzt_pl_sb_selectable(const mzt_pl_sb_entry *entry) {
+    return entry->kind == MZT_PL_SB_PLAYLIST || entry->kind == MZT_PL_SB_SNAPSHOT;
 }
 
 void mzt_pl_sb_sel_click(mzt_ui *ui, int row, bool shift, bool ctrl) {
-    if (ui == NULL || row < 0 || row >= ui->pl_sb_count) return;
+    if (ui == NULL || row < 0 || row >= ui->pl_sb_count || !mzt_pl_sb_selectable(&ui->pl_sb_entries[row])) return;
     if (shift && ui->pl_sb_sel_anchor >= 0) {
-        if (!ctrl) ui->pl_sb_sel_count = 0;
+        if (!ctrl) mzt_pl_sb_sel_clear(ui);
         int lo = ui->pl_sb_sel_anchor < row ? ui->pl_sb_sel_anchor : row;
         int hi = ui->pl_sb_sel_anchor > row ? ui->pl_sb_sel_anchor : row;
         for (int r = lo; r <= hi; ++r) {
-            if (r < ui->pl_sb_count && ui->pl_sb_entries[r].kind == MZT_PL_SB_PLAYLIST) {
+            if (r < ui->pl_sb_count && mzt_pl_sb_selectable(&ui->pl_sb_entries[r])) {
                 pl_sb_sel_add_one(ui, r);
             }
         }
@@ -7381,6 +7410,7 @@ void mzt_pl_sb_sel_click(mzt_ui *ui, int row, bool shift, bool ctrl) {
                                 (size_t)(ui->pl_sb_sel_count - i - 1) * sizeof(int));
                     }
                     ui->pl_sb_sel_count--;
+                    ui->pl_sb_entries[row].selected = false;
                     break;
                 }
             }
@@ -7389,7 +7419,7 @@ void mzt_pl_sb_sel_click(mzt_ui *ui, int row, bool shift, bool ctrl) {
         }
         ui->pl_sb_sel_anchor = row;
     } else {
-        ui->pl_sb_sel_count = 0;
+        mzt_pl_sb_sel_clear(ui);
         pl_sb_sel_add_one(ui, row);
         ui->pl_sb_sel_anchor = row;
     }
@@ -7471,6 +7501,8 @@ void mzt_psb_open(mzt_ui *ui, mzt_psb_target target, SDL_Window *win) {
     if (ui == NULL || target == MZT_PSB_NONE) return;
     mzt_close_all_popups(ui);
     mzt_blur_all_text_inputs(ui);
+    mzt_kb_cancel_chord(&ui->kb);
+    if (target == MZT_PSB_PLAYLISTS) ui->playlist_items_focused = true;
     bool switching = (ui->psb_target != target);
     ui->psb_open = true;
     ui->psb_target = target;
@@ -7488,6 +7520,7 @@ void mzt_psb_open(mzt_ui *ui, mzt_psb_target target, SDL_Window *win) {
 
 void mzt_psb_close(mzt_ui *ui, SDL_Window *win) {
     if (ui == NULL || !ui->psb_open) return;
+    mzt_kb_cancel_chord(&ui->kb);
     if (ui->psb_target == MZT_PSB_LIB_ARTISTS) {
         p6_text_input_clear(&ui->filter_artists_input);
         ui->lib_filter_dirty = true;
@@ -7587,6 +7620,7 @@ void mzt_psb_recompute_matches(mzt_ui *ui, const mzt_ipc_state *ipc) {
         break;
     case MZT_PSB_PLAYLISTS:
         if (ipc != NULL && ipc->conn == MZT_CONN_CONNECTED && ipc->protocol_version >= 2) {
+            if (!mzt_playlist_rows_current(ui, ipc)) break;
             if (ui->selected_is_snapshot) {
                 ui->psb_total_rows = (int)ipc->snapshot_track_count;
                 for (size_t i = 0U; i < ipc->snapshot_track_count; ++i) {

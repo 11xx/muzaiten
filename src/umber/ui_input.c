@@ -320,11 +320,19 @@ static void apply_library_album_sort(mzt_ui *ui, const char *sort_key) {
     mzt_ui_persist_workspace_runtime(ui);
 }
 
+static bool playlist_item_playable(const mzt_playlist_track *item) {
+    return item->track.path[0] && strcmp(item->status, "pending") && strcmp(item->status, "missing") &&
+           strcmp(item->status, "multi_match");
+}
+
 static const char *resolve_row_target(const mzt_ui *ui, const mzt_ipc_state *st, int row,
                                       const char **conn_id) {
     if (conn_id != NULL) *conn_id = NULL;
     if (ui == NULL || row < 0) return NULL;
-    for (int slot = 0; slot < ui->vis_row_count; ++slot) {
+    /* A rendered slot can belong to the previous playlist until the next frame. */
+    bool live_playlist = ui->view == MZT_VIEW_PLAYLISTS && st && st->conn == MZT_CONN_CONNECTED;
+    if (live_playlist && !mzt_playlist_rows_current(ui, st)) return NULL;
+    for (int slot = 0; !live_playlist && slot < ui->vis_row_count; ++slot) {
         const mzt_visible_row_meta *visible = &ui->vis_rows[slot];
         if (visible->global_index == row && visible->path[0] != '\0') {
             if (conn_id != NULL) *conn_id = visible->ext_connection_id;
@@ -352,7 +360,11 @@ static const char *resolve_row_target(const mzt_ui *ui, const mzt_ipc_state *st,
         if (live && ui->selected_is_snapshot) {
             if ((size_t)row < st->snapshot_track_count) track = &st->snapshot_tracks[row];
         } else if (live) {
-            if ((size_t)row < st->playlist_track_count) track = &st->playlist_tracks[row].track;
+            if ((size_t)row < st->playlist_track_count) {
+                const mzt_playlist_track *item = &st->playlist_tracks[row];
+                if (!playlist_item_playable(item)) return NULL;
+                track = &item->track;
+            }
         } else if (row < ui->catalog.track_count) return ui->catalog.tracks[row].path;
         break;
     case MZT_VIEW_SEARCH:
@@ -482,10 +494,46 @@ static bool remove_selected_queue_rows(mzt_ui *ui, mzt_ipc *ipc,
     return ok;
 }
 
+static bool sidebar_entry_current(const mzt_pl_sb_entry *entry, const mzt_ipc_state *st) {
+    if (!st || entry->index < 0 || !mzt_pl_sb_selectable(entry)) return false;
+    if (st->conn == MZT_CONN_DEMO && !st->playlist_count && !st->snapshot_count) return true;
+    if (entry->kind == MZT_PL_SB_SNAPSHOT)
+        return (size_t)entry->index < st->snapshot_count && entry->key[0] &&
+               strcmp(entry->key, st->snapshots[entry->index].key) == 0;
+    if ((size_t)entry->index >= st->playlist_count) return false;
+    const mzt_playlist_info *pl = &st->playlists[entry->index];
+    return (pl->id > 0 || pl->core_id[0]) && pl->id == entry->playlist_id &&
+           strcmp(pl->core_id, entry->key) == 0;
+}
+
+static void confirm_sidebar_delete(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, SDL_Window *win) {
+    if (!ipc || !st || ui->pl_sb_sel_count <= 0) return;
+    size_t count = (size_t)ui->pl_sb_sel_count;
+    mzt_confirm_playlist *items = calloc(count, sizeof(*items));
+    if (!items) return;
+    for (size_t i = 0; i < count; ++i) {
+        int row = ui->pl_sb_sel_rows[i];
+        if (row < 0 || row >= ui->pl_sb_count || !sidebar_entry_current(&ui->pl_sb_entries[row], st)) {
+            free(items);
+            mzt_ui_set_notice(ui, "Playlist selection changed. Select the entries again.");
+            return;
+        }
+        const mzt_pl_sb_entry *entry = &ui->pl_sb_entries[row];
+        items[i].snapshot = entry->kind == MZT_PL_SB_SNAPSHOT;
+        items[i].id = entry->playlist_id;
+        cat_copy(items[i].key, sizeof(items[i].key), entry->key);
+    }
+    mzt_dialogs_confirm_playlist_selection(ui, items, count, ipc, win);
+}
+
 static const mzt_playlist_info *active_playlist(const mzt_ui *ui, const mzt_ipc_state *st) {
     if (st == NULL || ui->selected_is_snapshot || ui->selected_playlist < 0 ||
         (size_t)ui->selected_playlist >= st->playlist_count) return NULL;
-    return &st->playlists[ui->selected_playlist];
+    const mzt_playlist_info *pl = &st->playlists[ui->selected_playlist];
+    if (ui->selected_playlist_core_id[0] && strcmp(ui->selected_playlist_core_id, pl->core_id)) return NULL;
+    if (!ui->selected_playlist_core_id[0] && ui->selected_playlist_id && ui->selected_playlist_id != pl->id)
+        return NULL;
+    return pl;
 }
 
 static const mzt_playlist_track *active_playlist_track(const mzt_ui *ui, const mzt_ipc_state *st, int row) {
@@ -502,6 +550,7 @@ static const mzt_playlist_track *active_playlist_track(const mzt_ui *ui, const m
 static bool remove_selected_playlist_rows(mzt_ui *ui, mzt_ipc *ipc, int fallback_row) {
     if (ui == NULL || ipc == NULL || ui->selected_is_snapshot) return false;
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    if (!mzt_playlist_rows_current(ui, st)) return false;
     if (st == NULL || ui->selected_playlist < 0 || (size_t)ui->selected_playlist >= st->playlist_count) {
         return false;
     }
@@ -537,6 +586,7 @@ static bool remove_selected_playlist_rows(mzt_ui *ui, mzt_ipc *ipc, int fallback
 static bool commit_playlist_row_reorder(mzt_ui *ui, mzt_ipc *ipc, int src_row, int dst_row) {
     if (ui == NULL || ipc == NULL || ui->selected_is_snapshot) return false;
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    if (!mzt_playlist_rows_current(ui, st)) return false;
     if (st == NULL || ui->selected_playlist < 0 || (size_t)ui->selected_playlist >= st->playlist_count) {
         return false;
     }
@@ -780,23 +830,62 @@ static void open_add_to_playlist_for_paths(mzt_ui *ui, mzt_ipc *ipc, const mzt_i
     if (ipc != NULL && st != NULL && !st->playlists_loaded) mzt_ipc_fetch_playlists(ipc);
 }
 
-static bool queue_copy_selected(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st,
-                                bool cut, const char *fallback_path, const char *fallback_occ, int fallback_row) {
-    if (ui == NULL) return false;
-    const char **paths = NULL;
-    size_t n = collect_selected_paths(ui, st, fallback_path, &paths);
-    if (n == 0U) {
-        free((void *)paths);
+/* Stage paths and removal identities together. Never publish a partial clipboard. */
+static bool cut_selected_tracks(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, int fallback_row) {
+    bool queue = ui->view == MZT_VIEW_QUEUE;
+    const mzt_playlist_info *pl = queue ? NULL : active_playlist(ui, st);
+    if (!st || (!queue && (!pl || !mzt_playlist_rows_current(ui, st)))) return false;
+    int count = ui->selected_row_count > 0 ? ui->selected_row_count : 1;
+    char (*paths)[512] = calloc((size_t)count, sizeof(*paths));
+    const char **occ = calloc((size_t)count, sizeof(*occ));
+    int64_t *ids = queue ? NULL : calloc((size_t)count, sizeof(*ids));
+    bool sent = false;
+    if (!paths || !occ || (!queue && !ids)) goto done;
+    for (int i = 0; i < count; ++i) {
+        int row = ui->selected_row_count > 0 ? ui->selected_rows[i] : fallback_row;
+        const char *path;
+        if (queue) {
+            const mzt_track *track = mzt_ipc_queue_item_at(st, row);
+            if (!track || track->index != row || !track->occurrence_id[0] ||
+                (st->conn == MZT_CONN_CONNECTED && st->queue_slice_revision != st->queue_revision)) goto done;
+            path = track->path;
+            occ[i] = track->occurrence_id;
+        } else {
+            const mzt_playlist_track *item = active_playlist_track(ui, st, row);
+            if (!item || !playlist_item_playable(item) ||
+                (pl->core_id[0] ? !item->occurrence_id[0] : item->item_id <= 0)) goto done;
+            path = item->track.path;
+            ids[i] = item->item_id;
+            occ[i] = item->occurrence_id;
+        }
+        if (!path || !path[0] || strlen(path) >= sizeof(paths[i])) goto done;
+        cat_copy(paths[i], sizeof(paths[i]), path);
+    }
+    sent = queue ? mzt_ipc_queue_remove_many(ipc, occ, NULL, (size_t)count)
+                 : mzt_ipc_playlist_remove_items(ipc, pl->id, pl->core_id, ids, occ, (size_t)count);
+done:
+    free(occ);
+    free(ids);
+    if (!sent) {
+        free(paths);
+        mzt_ui_set_notice(ui, "Could not cut the full selection. Clipboard unchanged.");
         return false;
     }
+    free(ui->track_clipboard);
+    ui->track_clipboard = paths;
+    ui->track_clipboard_count = ui->track_clipboard_cap = count;
+    mzt_sel_clear(ui);
+    mzt_ui_set_notice(ui, "Copied tracks and requested removal");
+    return true;
+}
+
+static bool queue_copy_selected(mzt_ui *ui, const mzt_ipc_state *st, const char *fallback_path) {
+    const char **paths = NULL;
+    size_t n = collect_selected_paths(ui, st, fallback_path, &paths);
+    if (n == 0U) return false;
     mzt_clipboard_set_paths(ui, paths, (int)n);
     free((void *)paths);
-    if (cut && ipc != NULL) {
-        (void)remove_selected_queue_rows(ui, ipc, fallback_occ, fallback_row);
-        mzt_ui_set_notice(ui, n > 1U ? "Cut selected tracks" : "Cut track");
-    } else {
-        mzt_ui_set_notice(ui, n > 1U ? "Copied selected tracks" : "Copied track");
-    }
+    mzt_ui_set_notice(ui, n > 1U ? "Copied selected tracks" : "Copied track");
     return true;
 }
 
@@ -1126,11 +1215,6 @@ static bool rs_queue_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod,
         rs_queue_start_action(ui, ipc, win, (mod & SDL_KMOD_ALT) ? CTX_TRACK_PROPERTIES : CTX_Q_PLAY, row, -1);
         return true;
     }
-    case SDLK_DELETE:
-    case SDLK_BACKSPACE:
-        rs_queue_end_drag(ui);
-        rs_queue_start_action(ui, ipc, win, CTX_Q_REMOVE, -1, -1);
-        return true;
     default:
         return false;
     }
@@ -1192,8 +1276,7 @@ static bool play_row_in_active_view(mzt_ui *ui, mzt_ipc *ipc, int row) {
                 return true;
             }
             const mzt_playlist_track *item = &st->playlist_tracks[row];
-            if (item->track.path[0] == '\0' || strcmp(item->status, "pending") == 0 ||
-                strcmp(item->status, "missing") == 0 || strcmp(item->status, "multi_match") == 0) {
+            if (!playlist_item_playable(item)) {
                 mzt_ui_set_notice(ui, "This playlist item is missing or unresolved");
                 return true;
             }
@@ -2903,6 +2986,11 @@ bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_s
         int eidx = ui->vis_pl_sb_indices[slot];
         if (eidx >= 0 && eidx < ui->pl_sb_count) {
             const mzt_pl_sb_entry *ent = &ui->pl_sb_entries[eidx];
+            if (!sidebar_entry_current(ent, st)) return false;
+            ui->playlist_items_focused = false;
+            if (!mzt_pl_sb_sel_contains(ui, eidx)) mzt_pl_sb_sel_click(ui, eidx, false, false);
+            ui->pl_sb_focus_row = eidx;
+            mzt_sel_clear(ui);
             if (ent->kind == MZT_PL_SB_PLAYLIST) {
                 mzt_ui_select_playlist(ui, st, ent->index, NULL);
                 open_playlist_ctx_menu(ui, mx, my, false, ent->index, NULL);
@@ -2964,6 +3052,10 @@ bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_s
 
     /* 9. Main rows (Queue vs Files vs Track views; preserve multi-select if right-clicked row is selected) */
     if (ui->vis_row_count > 0 && rhit >= ID_ROW_BASE && rhit < ID_ROW_BASE + (uint64_t)ui->vis_row_count * UINT64_C(16)) {
+        if (ui->view == MZT_VIEW_PLAYLISTS) {
+            if (!mzt_playlist_rows_current(ui, st)) return false;
+            ui->playlist_items_focused = true;
+        }
         int slot = (int)((rhit - ID_ROW_BASE) / 16ULL);
         const mzt_visible_row_meta *rm = (slot >= 0 && slot < ui->vis_row_count) ? &ui->vis_rows[slot] : NULL;
         if (rm != NULL && rm->global_index >= 0 && !mzt_sel_contains(ui, rm->global_index)) {
@@ -3398,10 +3490,10 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
         }
         return true;
     case CTX_Q_CUT:
-        (void)queue_copy_selected(ui, ipc, st, true, t_path, t_occ, t_row);
+        (void)cut_selected_tracks(ui, ipc, st, t_row);
         return true;
     case CTX_Q_COPY:
-        (void)queue_copy_selected(ui, ipc, st, false, t_path, t_occ, t_row);
+        (void)queue_copy_selected(ui, st, t_path);
         return true;
     case CTX_Q_PASTE:
         (void)queue_paste_clipboard(ui, ipc);
@@ -3516,28 +3608,9 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
         }
         return true;
     }
-    case CTX_PL_MULTI_DELETE: {
-        if (ipc == NULL || st == NULL || ui->pl_sb_sel_count <= 0) return true;
-        mzt_confirm_playlist *items = calloc((size_t)ui->pl_sb_sel_count, sizeof(*items));
-        if (items == NULL) return true;
-        size_t count = 0U;
-        for (int k = 0; k < ui->pl_sb_sel_count; ++k) {
-            const int selected = ui->pl_sb_sel_rows[k];
-            if (selected < 0 || selected >= ui->pl_sb_count) continue;
-            const mzt_pl_sb_entry *entry = &ui->pl_sb_entries[selected];
-            if (entry->kind == MZT_PL_SB_SNAPSHOT && entry->key[0]) {
-                items[count].snapshot = true;
-                cat_copy(items[count++].key, sizeof(items[0].key), entry->key);
-            } else if (entry->kind == MZT_PL_SB_PLAYLIST && entry->index >= 0
-                       && (size_t)entry->index < st->playlist_count) {
-                const mzt_playlist_info *playlist = &st->playlists[entry->index];
-                items[count].id = playlist->id;
-                cat_copy(items[count++].key, sizeof(items[0].key), playlist->core_id);
-            }
-        }
-        mzt_dialogs_confirm_playlist_selection(ui, items, count, ipc, win);
+    case CTX_PL_MULTI_DELETE:
+        confirm_sidebar_delete(ui, ipc, st, win);
         return true;
-    }
     case CTX_PL_MULTI_PLAY:
     case CTX_PL_MULTI_PLAY_NEXT:
     case CTX_PL_MULTI_ADD_QUEUE: {
@@ -6118,6 +6191,10 @@ static bool handle_search_view_nav_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod m
     if (page < 1) page = 1;
 
     const char *sq = p6_text_input_text(&ui->search_input);
+    if (ctrl && !alt && key == SDLK_A) {
+        if (total > 0) mzt_sel_select_all(ui, total);
+        return true;
+    }
     if (ctrl && key == SDLK_F) {
         ui->live_search_fuzzy = !ui->live_search_fuzzy;
         ui->live_search_dirty = false;
@@ -6354,24 +6431,46 @@ static bool handle_psb_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod,
     bool alt = (mod & SDL_KMOD_ALT) != 0;
     bool shift = (mod & SDL_KMOD_SHIFT) != 0;
 
-    if (key == SDLK_ESCAPE || (ctrl && key == SDLK_G)) {
-        if (ui->psb_input.preedit_len > 0U) {
-            p6_text_input_clear_preedit(&ui->psb_input);
-        } else {
-            mzt_psb_close(ui, win);
-        }
+    if (ui->psb_input.preedit_len > 0U) {
+        if (key == SDLK_ESCAPE) p6_text_input_clear_preedit(&ui->psb_input);
+        mzt_kb_cancel_chord(&ui->kb);
         return true;
+    }
+
+    bool queue = ui->psb_target == MZT_PSB_QUEUE;
+    bool library = ui->psb_target == MZT_PSB_LIB_ARTISTS || ui->psb_target == MZT_PSB_LIB_ALBUMS ||
+                   ui->psb_target == MZT_PSB_LIB_TRACKS || ui->psb_target == MZT_PSB_LIB_QUEUE;
+    if (queue || library) {
+        /* SDL delivers the actual text separately, including AltGr input. */
+        bool typing = (key >= SDLK_SPACE && key != SDLK_DELETE && key <= 0x10ffffU) &&
+                      ((!ctrl && !alt) || (ctrl && alt) || (mod & SDL_KMOD_MODE));
+        if (typing) {
+            mzt_kb_cancel_chord(&ui->kb);
+            return true;
+        }
+        mzt_kb_scope scope = queue ? MZT_KB_SCOPE_QUEUE : MZT_KB_SCOPE_LIBRARY;
+        mzt_kb_match_result match = mzt_kb_match_search(&ui->kb, scope, key, mod, mzt_now_ms());
+        if (match.consumed) {
+            if (match.action_id == NULL) return true;
+            if (strcmp(match.action_id, "escape") == 0) mzt_psb_close(ui, win);
+            else mzt_psb_step_match(ui, st, strcmp(match.action_id, "search_next") == 0 ? 1 : -1);
+            return true;
+        }
+        if ((key == SDLK_RETURN || key == SDLK_KP_ENTER) &&
+            mzt_kb_action_is_customized(&ui->kb, scope, shift ? "search_previous" : "search_next"))
+            return true;
+    } else {
+        if (key == SDLK_ESCAPE || (ctrl && key == SDLK_G)) {
+            mzt_psb_close(ui, win);
+            return true;
+        }
+        if (alt && (key == SDLK_N || key == SDLK_P)) {
+            mzt_psb_step_match(ui, st, key == SDLK_N ? 1 : -1);
+            return true;
+        }
     }
     if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
         mzt_psb_step_match(ui, st, shift ? -1 : +1);
-        return true;
-    }
-    if (alt && key == SDLK_N) {
-        mzt_psb_step_match(ui, st, +1);
-        return true;
-    }
-    if (alt && key == SDLK_P) {
-        mzt_psb_step_match(ui, st, -1);
         return true;
     }
     if (ctrl && key == SDLK_F) {
@@ -6585,19 +6684,6 @@ static bool dispatch_scope_library(mzt_ui *ui, const char *act, mzt_ipc *ipc,
             if (st != NULL) rs_queue_move_action(ui, ipc, st, dir > 0 ? CTX_Q_MOVE_DOWN : CTX_Q_MOVE_UP);
             return true;
         }
-        int cur = (ui->focused_row >= 0) ? ui->focused_row : ui->selected_row;
-        int qtot = (st != NULL && st->queue_total > 0) ? st->queue_total : ui->catalog.track_count;
-        if (cur >= 0 && cur < qtot) {
-            int dst = clamp_int(cur + (dir > 0 ? 2 : -1), 0, qtot);
-            const char *occ = "";
-            if (st != NULL) {
-                const mzt_track *qt = mzt_ipc_queue_item_at(st, cur);
-                if (qt != NULL) occ = qt->occurrence_id;
-            }
-            if (ipc != NULL) mzt_ipc_queue_move(ipc, occ, cur, dst);
-            int new_pos = clamp_int(cur + dir, 0, qtot - 1);
-            mzt_sel_set_single(ui, new_pos);
-        }
         return true;
     }
     if (strcmp(act, "mark") == 0) {
@@ -6809,11 +6895,11 @@ static bool dispatch_scope_queue(mzt_ui *ui, const char *act, mzt_ipc *ipc,
         return true;
     }
     if (strcmp(act, "cut_selected") == 0) {
-        (void)queue_copy_selected(ui, ipc, st, true, cur_path, cur_occ, cur);
+        (void)cut_selected_tracks(ui, ipc, st, cur);
         return true;
     }
     if (strcmp(act, "copy_selected") == 0) {
-        (void)queue_copy_selected(ui, ipc, st, false, cur_path, cur_occ, cur);
+        (void)queue_copy_selected(ui, st, cur_path);
         return true;
     }
     if (strcmp(act, "paste_tracks") == 0) {
@@ -6969,7 +7055,10 @@ static bool dispatch_scope_explorer(mzt_ui *ui, const char *act, mzt_ipc *ipc,
         return true;
     }
     if (strcmp(act, "import_directory") == 0) {
-        import_files_directory(ui, ipc, ui->files_current_path);
+        if (cur >= 0 && cur < total && mzt_sel_contains(ui, cur) &&
+            ui->files_entries[cur].is_dir && ui->files_entries[cur].full_path[0])
+            import_files_directory(ui, ipc, ui->files_entries[cur].full_path);
+        else mzt_ui_set_notice(ui, "Select a directory to import");
         return true;
     }
     if (strcmp(act, "find_file") == 0) {
@@ -7043,18 +7132,156 @@ static bool dispatch_scope_navigation(mzt_ui *ui, const char *act, mzt_ipc *ipc,
     return false;
 }
 
+static void select_sidebar_entry(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st,
+                                 int row, bool shift, bool ctrl) {
+    const mzt_pl_sb_entry *entry = &ui->pl_sb_entries[row];
+    if (!sidebar_entry_current(entry, st)) return;
+    ui->playlist_items_focused = false;
+    mzt_pl_sb_sel_click(ui, row, shift, ctrl);
+    const char *snapshot = entry->kind == MZT_PL_SB_SNAPSHOT ? entry->key : NULL;
+    mzt_ui_select_playlist(ui, st, entry->index, snapshot);
+    mzt_sel_clear(ui);
+    ui->library_scroll_y = 0.0;
+    mzt_smooth_cancel(&ui->list_smooth);
+    if (snapshot && strcmp(snapshot, ui->live_snapshot_key_sent) != 0 &&
+        mzt_ipc_fetch_queue_snapshot_tracks(ipc, snapshot, 0, 0))
+        cat_copy(ui->live_snapshot_key_sent, sizeof(ui->live_snapshot_key_sent), snapshot);
+}
+
+static void move_sidebar(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st,
+                         int direction, int steps, bool extend) {
+    int row = ui->pl_sb_focus_row;
+    if (row < 0 && direction < 0) row = ui->pl_sb_count;
+    int target = -1;
+    for (row += direction; row >= 0 && row < ui->pl_sb_count; row += direction) {
+        if (!mzt_pl_sb_selectable(&ui->pl_sb_entries[row])) continue;
+        target = row;
+        if (--steps == 0) break;
+    }
+    if (target < 0) return;
+    select_sidebar_entry(ui, ipc, st, target, extend, false);
+    gishur_box vp;
+    if (!mzt_ui_find_node_box(ui, ID_PL_SB_VIEWPORT, &vp)) return;
+    int pitch = ui->layout.playlists_list_row_height >= 24 ? ui->layout.playlists_list_row_height : 32;
+    double top = (double)target * pitch; /* A spacer exists only when the entire list fits. */
+    mzt_smooth_cancel(&ui->pl_sb_smooth);
+    if (top < ui->playlist_sidebar_scroll_y) ui->playlist_sidebar_scroll_y = top;
+    if (top + pitch > ui->playlist_sidebar_scroll_y + vp.height)
+        ui->playlist_sidebar_scroll_y = top + pitch - vp.height;
+}
+
+static bool dispatch_playlist_sidebar(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod,
+                                       mzt_ipc *ipc, const mzt_ipc_state *st, SDL_Window *win) {
+    bool shift = mod == SDL_KMOD_SHIFT;
+    if (mod == SDL_KMOD_CTRL && key == SDLK_A) {
+        int first = 0, last = ui->pl_sb_count - 1;
+        while (first <= last && !mzt_pl_sb_selectable(&ui->pl_sb_entries[first])) ++first;
+        while (last >= first && !mzt_pl_sb_selectable(&ui->pl_sb_entries[last])) --last;
+        if (first <= last) {
+            ui->pl_sb_sel_anchor = first;
+            select_sidebar_entry(ui, ipc, st, last, true, false);
+        }
+        return true;
+    }
+    if ((mod == SDL_KMOD_CTRL && key == SDLK_D) || (!mod && key == SDLK_DELETE)) {
+        confirm_sidebar_delete(ui, ipc, st, win);
+        return true;
+    }
+    if (!mod || shift) {
+        bool down = key == SDLK_J || key == SDLK_N || key == SDLK_DOWN || key == SDLK_PAGEDOWN || key == SDLK_END;
+        bool up = key == SDLK_K || key == SDLK_P || key == SDLK_UP || key == SDLK_PAGEUP || key == SDLK_HOME;
+        if (down || up) {
+            int steps = 1;
+            if (key == SDLK_HOME || key == SDLK_END) steps = ui->pl_sb_count;
+            if (key == SDLK_PAGEUP || key == SDLK_PAGEDOWN) {
+                gishur_box vp;
+                int pitch = ui->layout.playlists_list_row_height >= 24 ? ui->layout.playlists_list_row_height : 32;
+                if (mzt_ui_find_node_box(ui, ID_PL_SB_VIEWPORT, &vp)) steps = 1 + (int)vp.height / pitch;
+            }
+            move_sidebar(ui, ipc, st, down ? 1 : -1, steps, shift);
+            return true;
+        }
+    }
+    if (!mod && (key == SDLK_A || key == SDLK_INSERT))
+        return mzt_ui_execute_menu_action(ui, MZT_ACT_PL_NEW, ipc, win);
+    if (!mod && key == SDLK_I)
+        return mzt_ui_execute_menu_action(ui, MZT_ACT_PL_IMPORT, ipc, win);
+    if (!mod && key == SDLK_Z) {
+        int group = 0;
+        if (ui->selected_is_snapshot && st && ui->selected_playlist >= 0 &&
+            (size_t)ui->selected_playlist < st->snapshot_count)
+            group = mzt_snapshot_group_index(st->snapshots[ui->selected_playlist].kind);
+        if (group >= 0 && group < 3) ui->saved_queue_group_open[group] = !ui->saved_queue_group_open[group];
+        return true;
+    }
+    int row = ui->pl_sb_focus_row;
+    bool current = row >= 0 && row < ui->pl_sb_count && sidebar_entry_current(&ui->pl_sb_entries[row], st);
+    if (!mod && (key == SDLK_L || key == SDLK_RIGHT)) {
+        if (current) {
+            ui->playlist_items_focused = true;
+            if (ui->focused_row < 0 && mzt_playlist_rows_current(ui, st) && ui->last_table_total_rows > 0)
+                mzt_sel_set_single(ui, 0);
+        }
+        return true;
+    }
+    if (key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_SPACE) {
+        if (!current || (mod && !(mod == SDL_KMOD_ALT && key == SDLK_SPACE))) return true;
+        const mzt_pl_sb_entry *entry = &ui->pl_sb_entries[row];
+        if (entry->kind == MZT_PL_SB_SNAPSHOT) {
+            if (key != SDLK_SPACE) mzt_ipc_snapshot_restore(ipc, entry->key, 0);
+            else if (!mod) mzt_ipc_snapshot_merge(ipc, entry->key);
+        } else if (key == SDLK_SPACE) {
+            mzt_ipc_playlist_enqueue(ipc, entry->playlist_id, entry->key, mod == SDL_KMOD_ALT);
+        } else {
+            mzt_ipc_playlist_play(ipc, entry->playlist_id, entry->key, -1);
+        }
+        return true;
+    }
+    if (!mod && current && (key == SDLK_R || key == SDLK_F2 || key == SDLK_C || key == SDLK_X))
+        return mzt_ui_execute_menu_action(ui, key == SDLK_C ? MZT_ACT_PL_COMMENT :
+            key == SDLK_X ? MZT_ACT_PL_EXPORT : MZT_ACT_PL_RENAME, ipc, win);
+    return key == SDLK_UP || key == SDLK_DOWN || key == SDLK_PAGEUP || key == SDLK_PAGEDOWN ||
+           key == SDLK_HOME || key == SDLK_END || key == SDLK_DELETE || key == SDLK_BACKSPACE;
+}
+
 static bool dispatch_playlists_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod,
                                    mzt_ipc *ipc, const mzt_ipc_state *st, SDL_Window *win) {
-    if (ui == NULL || ui->view != MZT_VIEW_PLAYLISTS) return false;
+    mod = mzt_kb_norm_mod(key, mod);
     bool ctrl = (mod & SDL_KMOD_CTRL) != 0;
     bool alt = (mod & SDL_KMOD_ALT) != 0;
     bool shift = (mod & SDL_KMOD_SHIFT) != 0;
-    int cur = (ui->focused_row >= 0) ? ui->focused_row : ui->selected_row;
-    const char *cur_path = (cur >= 0) ? resolve_row_path(ui, st, cur) : NULL;
-
+    if (key == SDLK_ESCAPE || (mod == SDL_KMOD_CTRL && key == SDLK_G)) {
+        if (ui->psb_open) mzt_psb_close(ui, win);
+        else if (ui->playlist_items_focused) mzt_sel_clear(ui);
+        else mzt_pl_sb_sel_clear(ui);
+        return true;
+    }
+    if ((!mod && key == SDLK_SLASH) || (mod == SDL_KMOD_CTRL && (key == SDLK_S || key == SDLK_F))) {
+        mzt_psb_open(ui, MZT_PSB_PLAYLISTS, win);
+        return true;
+    }
     if (!alt && ctrl && key == SDLK_Z)
         return mzt_ui_execute_menu_action(ui, shift ? MZT_ACT_PL_REDO : MZT_ACT_PL_UNDO, ipc, win);
-    if (!alt && ctrl && !shift && key == SDLK_U)
+    if (!ui->playlist_items_focused) return dispatch_playlist_sidebar(ui, key, mod, ipc, st, win);
+    if (!mod && (key == SDLK_H || key == SDLK_LEFT)) {
+        ui->playlist_items_focused = false;
+        return true;
+    }
+    if (!mzt_playlist_rows_current(ui, st)) {
+        if (key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_SPACE || key == SDLK_DELETE ||
+            key == SDLK_BACKSPACE || (ctrl && (key == SDLK_D || key == SDLK_W || key == SDLK_A))) {
+            mzt_ui_set_notice(ui, "Playlist items are still loading");
+            return true;
+        }
+        return false;
+    }
+    int cur = ui->focused_row >= 0 ? ui->focused_row : ui->selected_row;
+    if (!mod && (key == SDLK_RETURN || key == SDLK_KP_ENTER)) {
+        if (cur >= 0 && cur < ui->last_table_total_rows) (void)play_row_in_active_view(ui, ipc, cur);
+        return true;
+    }
+    const char *cur_path = cur >= 0 ? resolve_row_path(ui, st, cur) : NULL;
+    if (mod == SDL_KMOD_CTRL && key == SDLK_U)
         return mzt_ui_execute_menu_action(ui, MZT_ACT_PL_DEDUPE, ipc, win);
     if (!alt && !ctrl && !shift && (key == SDLK_E || key == SDLK_C)) {
         const mzt_playlist_track *item = active_playlist_track(ui, st, cur);
@@ -7065,37 +7292,13 @@ static bool dispatch_playlists_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod,
         return true;
     }
 
-    if ((!ctrl && !alt && key == SDLK_SLASH) || (ctrl && !shift && key == SDLK_S)) {
-        mzt_psb_open(ui, MZT_PSB_PLAYLISTS, win);
-        return true;
-    }
     if (alt && key == SDLK_N) { if (ui->psb_open) mzt_psb_step_match(ui, st, +1); return true; }
     if (alt && key == SDLK_P) { if (ui->psb_open) mzt_psb_step_match(ui, st, -1); return true; }
-    if (key == SDLK_ESCAPE || (ctrl && key == SDLK_G)) {
-        if (ui->psb_open) mzt_psb_close(ui, win);
-        else { mzt_sel_clear(ui); mzt_pl_sb_sel_clear(ui); }
-        return true;
-    }
-    if (!ctrl && !alt && !shift && (key == SDLK_J || key == SDLK_N)) {
-        step_table_selection(ui, ipc, +1, false);
-        return true;
-    }
-    if (!ctrl && !alt && !shift && (key == SDLK_K || key == SDLK_P)) {
-        step_table_selection(ui, ipc, -1, false);
-        return true;
-    }
-    if (!ctrl && !alt && shift && (key == SDLK_J || key == SDLK_K)) {
-        if (ui->pl_sb_count > 0) {
-            int next = clamp_int(ui->pl_sb_focus_row + (key == SDLK_J ? +1 : -1), 0, ui->pl_sb_count - 1);
-            mzt_pl_sb_sel_click(ui, next, true, false);
-        }
-        return true;
-    }
-    if (!ctrl && !alt && shift && (key == SDLK_N || key == SDLK_P) && !ui->selected_is_snapshot) {
-        if (cur >= 0) {
-            int dst = (key == SDLK_N) ? (cur + 2) : (cur - 1);
-            (void)commit_playlist_row_reorder(ui, ipc, cur, dst);
-        }
+    if ((!mod || mod == SDL_KMOD_SHIFT) && (key == SDLK_J || key == SDLK_N || key == SDLK_K || key == SDLK_P)) {
+        int delta = key == SDLK_J || key == SDLK_N ? 1 : -1;
+        if (!shift) step_table_selection(ui, ipc, delta, false);
+        else if (!ui->selected_is_snapshot && cur >= 0)
+            (void)commit_playlist_row_reorder(ui, ipc, cur, delta > 0 ? cur + 2 : cur - 1);
         return true;
     }
     if (!ctrl && !alt && (key == SDLK_LESS || key == SDLK_GREATER) && !ui->selected_is_snapshot) {
@@ -7103,10 +7306,6 @@ static bool dispatch_playlists_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod,
             int dst = (key == SDLK_LESS) ? 0 : ui->last_table_total_rows;
             (void)commit_playlist_row_reorder(ui, ipc, cur, dst);
         }
-        return true;
-    }
-    if (!ctrl && !alt && !shift && key == SDLK_Z) {
-        ui->saved_queue_group_open[0] = !ui->saved_queue_group_open[0];
         return true;
     }
     if (!ctrl && !alt && !shift && key == SDLK_SPACE) {
@@ -7129,43 +7328,20 @@ static bool dispatch_playlists_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod,
         free((void *)paths);
         return true;
     }
-    if (!ctrl && !alt && !shift && key == SDLK_INSERT) {
-        open_text_prompt_modal(ui, MZT_PROMPT_NEW_PLAYLIST, "New Playlist",
-                               "Enter a name for the new playlist:", "Playlist name",
-                               "Create", "", false, 0, NULL, win);
-        return true;
-    }
-    if (!ctrl && !alt && !shift && key == SDLK_A) {
+    if (!mod && key == SDLK_A) {
         const char **paths = NULL;
         size_t n = collect_selected_paths(ui, st, cur_path, &paths);
-        if (n > 0U) {
-            open_add_to_playlist_for_paths(ui, ipc, st, paths, n);
-        } else {
-            open_text_prompt_modal(ui, MZT_PROMPT_NEW_PLAYLIST, "New Playlist",
-                                   "Enter a name for the new playlist:", "Playlist name",
-                                   "Create", "", false, 0, NULL, win);
-        }
+        if (n > 0U) open_add_to_playlist_for_paths(ui, ipc, st, paths, n);
         free((void *)paths);
         return true;
     }
-    if ((!ctrl && !alt && !shift && key == SDLK_R) || key == SDLK_F2) {
-        return mzt_ui_execute_menu_action(ui, MZT_ACT_PL_RENAME, ipc, win);
-    }
-    if ((ctrl && !shift && key == SDLK_D) || key == SDLK_DELETE) {
-        if (!ui->selected_is_snapshot && cur >= 0) {
+    if ((mod == SDL_KMOD_CTRL && key == SDLK_D) || (!mod && (key == SDLK_DELETE || key == SDLK_BACKSPACE))) {
+        if (!ui->selected_is_snapshot && ui->selected_row_count > 0)
             (void)remove_selected_playlist_rows(ui, ipc, cur);
-        }
         return true;
     }
-    if (ctrl && !shift && key == SDLK_W) {
-        const char **paths = NULL;
-        size_t n = collect_selected_paths(ui, st, cur_path, &paths);
-        if (n > 0U) {
-            mzt_clipboard_set_paths(ui, paths, (int)n);
-            if (!ui->selected_is_snapshot) (void)remove_selected_playlist_rows(ui, ipc, cur);
-            mzt_ui_set_notice(ui, "Cut playlist tracks");
-        }
-        free((void *)paths);
+    if (mod == SDL_KMOD_CTRL && key == SDLK_W) {
+        if (!ui->selected_is_snapshot && ui->selected_row_count > 0) (void)cut_selected_tracks(ui, ipc, st, cur);
         return true;
     }
     if (alt && !ctrl && key == SDLK_W) {
@@ -8844,25 +9020,13 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             int eidx = ui->vis_pl_sb_indices[slot];
             if (eidx >= 0 && eidx < ui->pl_sb_count) {
                 const mzt_pl_sb_entry *ent = &ui->pl_sb_entries[eidx];
+                ui->playlist_items_focused = false;
                 if (ent->kind == MZT_PL_SB_GROUP_HDR) {
                     if (ent->index >= 0 && ent->index < 3) {
                         ui->saved_queue_group_open[ent->index] = !ui->saved_queue_group_open[ent->index];
                     }
                 } else {
-                    mzt_pl_sb_sel_click(ui, eidx, pl_shift, pl_ctrl);
-                    if (ent->kind == MZT_PL_SB_PLAYLIST) {
-                        mzt_ui_select_playlist(ui, st, ent->index, NULL);
-                        mzt_sel_clear(ui);
-                        ui->library_scroll_y = 0.0;
-                    } else if (ent->kind == MZT_PL_SB_SNAPSHOT) {
-                        mzt_ui_select_playlist(ui, st, ent->index, ent->key);
-                        mzt_sel_clear(ui);
-                        ui->library_scroll_y = 0.0;
-                        if (ent->key[0] != '\0') {
-                            cat_copy(ui->live_snapshot_key_sent, sizeof(ui->live_snapshot_key_sent), ent->key);
-                            mzt_ipc_fetch_queue_snapshot_tracks(ipc, ent->key, 0, 0);
-                        }
-                    }
+                    select_sidebar_entry(ui, ipc, st, eidx, pl_shift, pl_ctrl);
                 }
             }
             return true;
@@ -9023,6 +9187,10 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             bool row_shift = (row_mods & SDL_KMOD_SHIFT) != 0;
             if (slot >= 0 && slot < ui->vis_row_count) {
                 int gidx = ui->vis_rows[slot].global_index;
+                if (ui->view == MZT_VIEW_PLAYLISTS) {
+                    if (!mzt_playlist_rows_current(ui, st)) return true;
+                    ui->playlist_items_focused = true;
+                }
                 if (ui->view == MZT_VIEW_FILES) {
                     if (gidx >= 0 && gidx < ui->files_entry_count) {
                         if (ui->files_entries[gidx].is_dir) {
@@ -9213,6 +9381,14 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         SDL_Keymod mod = ev->key.mod;
         bool ctrl = (mod & SDL_KMOD_CTRL) != 0;
         bool shift = (mod & SDL_KMOD_SHIFT) != 0;
+
+        if (!contained && ui->psb_open && ui->psb_input.focused)
+            return handle_psb_key(ui, key, mod, st, win);
+        if (!contained && ui->view == MZT_VIEW_SEARCH && ui->search_input.focused &&
+            ui->search_input.preedit_len > 0U) {
+            if (key == SDLK_ESCAPE) p6_text_input_clear_preedit(&ui->search_input);
+            return true;
+        }
 
         if (!contained && ctrl && !shift && key == SDLK_COMMA) {
             mzt_ui_set_sheet(ui, ui->active_sheet == MZT_SHEET_SETTINGS ? MZT_SHEET_NONE : MZT_SHEET_SETTINGS, win);
@@ -9515,11 +9691,6 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             }
         }
 
-        /* On-demand bottom PanelSearchBar owns keyboard when focused */
-        if (ui->psb_open && ui->psb_input.focused) {
-            if (handle_psb_key(ui, key, mod, st, win)) return true;
-        }
-
         if (ui->lib_active_filter_panel >= 0 && ui->lib_active_filter_panel <= 2) {
             int fp = ui->lib_active_filter_panel;
             p6_text_input *ti = lib_filter_input_at(ui, fp);
@@ -9595,11 +9766,9 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             return false;
         }
 
-        if (ui->search_input.focused) {
-            if (key == SDLK_ESCAPE && ui->search_input.preedit_len > 0U) {
-                p6_text_input_clear_preedit(&ui->search_input);
-                return true;
-            }
+        if (ui->view == MZT_VIEW_SEARCH && ui->search_input.focused) {
+            if (ctrl && (mod & SDL_KMOD_ALT)) return true;
+            if (handle_search_view_nav_key(ui, key, mod, ipc, win)) return true;
             mzt_text_geom_ctx gctx;
             p6_text_geom geom = mzt_make_text_geom(&gctx, ui, STYLE_SMALL);
             float vw_in = ui->last_search_text_box.width > 1.0f ? ui->last_search_text_box.width : 360.0f;
@@ -9615,11 +9784,79 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 mzt_sync_text_input_mode(ui, win);
                 return true;
             }
-            if (handle_search_view_nav_key(ui, key, mod, ipc, win)) {
-                return true;
-            }
-            if (key == SDLK_ESCAPE) { set_search_focus(ui, false, win); return true; }
             return false;
+        }
+
+        if (ui->view == MZT_VIEW_SEARCH && handle_search_view_nav_key(ui, key, mod, ipc, win)) {
+            return true;
+        }
+
+        /* Resolve effective bindings and retired preset keys before workspace defaults. */
+        if (!mzt_has_any_overlay(ui)) {
+            double now_kb = mzt_now_ms();
+            if (ui->view == MZT_VIEW_LIBRARY) {
+                mzt_kb_match_result mr = mzt_kb_match(&ui->kb, MZT_KB_SCOPE_LIBRARY, key, mod, now_kb);
+                if (mr.consumed) {
+                    if (mr.action_id && mzt_rs_queue_focused(ui) && (mod & SDL_KMOD_ALT) &&
+                        (key == SDLK_RETURN || key == SDLK_KP_ENTER) && strcmp(mr.action_id, "play_now") == 0 &&
+                        !mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_LIBRARY, "play_now"))
+                        return rs_queue_handle_key(ui, key, mod, ipc, win);
+                    if (mr.action_id != NULL) (void)dispatch_scope_library(ui, mr.action_id, ipc, st, win);
+                    return true;
+                }
+                if (mzt_rs_queue_focused(ui)) {
+                    mzt_kb_match_result edit = mzt_kb_match(&ui->kb, MZT_KB_SCOPE_QUEUE, key, mod, now_kb);
+                    if (edit.action_id && strcmp(edit.action_id, "remove_selected") == 0 &&
+                        (key == SDLK_DELETE || key == SDLK_BACKSPACE ||
+                         mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_QUEUE, edit.action_id))) {
+                        rs_queue_end_drag(ui);
+                        rs_queue_start_action(ui, ipc, win, CTX_Q_REMOVE, -1, -1);
+                        return true;
+                    }
+                    if (edit.action_id && (strcmp(edit.action_id, "undo_edit") == 0 ||
+                                           strcmp(edit.action_id, "redo_edit") == 0) &&
+                        (key == SDLK_Z || mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_QUEUE, edit.action_id)))
+                        return dispatch_scope_queue(ui, edit.action_id, ipc, st, win);
+                }
+            } else if (ui->view == MZT_VIEW_QUEUE) {
+                mzt_kb_match_result mr = mzt_kb_match(&ui->kb, MZT_KB_SCOPE_QUEUE, key, mod, now_kb);
+                if (mr.consumed) {
+                    if (mr.action_id != NULL) (void)dispatch_scope_queue(ui, mr.action_id, ipc, st, win);
+                    return true;
+                }
+            } else if (ui->view == MZT_VIEW_FILES) {
+                mzt_kb_match_result mr = mzt_kb_match(&ui->kb, MZT_KB_SCOPE_EXPLORER, key, mod, now_kb);
+                if (mr.consumed) {
+                    if (mr.action_id != NULL) (void)dispatch_scope_explorer(ui, mr.action_id, ipc, st, win);
+                    return true;
+                }
+                if ((mod & SDL_KMOD_ALT) != 0 && key == SDLK_N) {
+                    if (ui->psb_open) mzt_psb_step_match(ui, st, +1);
+                    return true;
+                }
+                if ((mod & SDL_KMOD_ALT) != 0 && key == SDLK_P) {
+                    if (ui->psb_open) mzt_psb_step_match(ui, st, -1);
+                    return true;
+                }
+                if (key == SDLK_QUESTION || (shift && key == SDLK_SLASH)) {
+                    ui->kb.explorer_show_hints = !ui->kb.explorer_show_hints;
+                    mzt_ui_save_keybinds(ui);
+                    return true;
+                }
+            } else if (ui->view == MZT_VIEW_PLAYLISTS) {
+                if (dispatch_playlists_key(ui, key, mod, ipc, st, win)) {
+                    return true;
+                }
+            }
+
+            /* Navigation scope (1..5 + History/Extensions overrides from keybindings.dsl) */
+            {
+                mzt_kb_match_result nmr = mzt_kb_match(&ui->kb, MZT_KB_SCOPE_NAVIGATION, key, mod, now_kb);
+                if (nmr.consumed) {
+                    if (nmr.action_id != NULL) (void)dispatch_scope_navigation(ui, nmr.action_id, ipc, st, win);
+                    return true;
+                }
+            }
         }
 
         if (rs_queue_handle_key(ui, key, mod, ipc, win)) return true;
@@ -9676,85 +9913,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             }
         }
 
-        if (ui->view == MZT_VIEW_SEARCH && handle_search_view_nav_key(ui, key, mod, ipc, win)) {
-            return true;
-        }
-
-        /* Pin #5: Per-scope keybinding dispatch BEFORE global shortcuts (eliminating collisions) */
-        if (!mzt_has_any_overlay(ui)) {
-            double now_kb = mzt_now_ms();
-            if (ui->view == MZT_VIEW_LIBRARY) {
-                mzt_kb_match_result mr = mzt_kb_match(&ui->kb, MZT_KB_SCOPE_LIBRARY, key, mod, now_kb);
-                if (mr.consumed) {
-                    if (mr.action_id != NULL) (void)dispatch_scope_library(ui, mr.action_id, ipc, st, win);
-                    return true;
-                }
-            } else if (ui->view == MZT_VIEW_QUEUE) {
-                mzt_kb_match_result mr = mzt_kb_match(&ui->kb, MZT_KB_SCOPE_QUEUE, key, mod, now_kb);
-                if (mr.consumed) {
-                    if (mr.action_id != NULL) (void)dispatch_scope_queue(ui, mr.action_id, ipc, st, win);
-                    return true;
-                }
-            } else if (ui->view == MZT_VIEW_FILES) {
-                mzt_kb_match_result mr = mzt_kb_match(&ui->kb, MZT_KB_SCOPE_EXPLORER, key, mod, now_kb);
-                if (mr.consumed) {
-                    if (mr.action_id != NULL) (void)dispatch_scope_explorer(ui, mr.action_id, ipc, st, win);
-                    return true;
-                }
-                if ((!ctrl && (mod & SDL_KMOD_ALT) == 0 && key == SDLK_SLASH) || (ctrl && !shift && key == SDLK_S)) {
-                    mzt_psb_open(ui, MZT_PSB_FILES, win);
-                    return true;
-                }
-                if ((mod & SDL_KMOD_ALT) != 0 && key == SDLK_N) {
-                    if (ui->psb_open) mzt_psb_step_match(ui, st, +1);
-                    return true;
-                }
-                if ((mod & SDL_KMOD_ALT) != 0 && key == SDLK_P) {
-                    if (ui->psb_open) mzt_psb_step_match(ui, st, -1);
-                    return true;
-                }
-                if (key == SDLK_QUESTION || (shift && key == SDLK_SLASH)) {
-                    ui->kb.explorer_show_hints = !ui->kb.explorer_show_hints;
-                    mzt_ui_save_keybinds(ui);
-                    return true;
-                }
-                if (key == SDLK_BACKSPACE || key == SDLK_LEFT) {
-                    files_navigate_up(ui, st);
-                    return true;
-                }
-                if (key == SDLK_RIGHT) {
-                    int row = (ui->focused_row >= 0) ? ui->focused_row : ui->selected_row;
-                    if (row >= 0 && row < ui->files_entry_count) {
-                        if (ui->files_entries[row].is_dir) files_navigate_to(ui, st, ui->files_entries[row].full_path);
-                        else mzt_ipc_play_file(ipc, ui->files_entries[row].full_path);
-                    }
-                    return true;
-                }
-            } else if (ui->view == MZT_VIEW_PLAYLISTS) {
-                if (dispatch_playlists_key(ui, key, mod, ipc, st, win)) {
-                    return true;
-                }
-            }
-
-            /* Navigation scope (1..5 + History/Extensions overrides from keybindings.dsl) */
-            {
-                mzt_kb_match_result nmr = mzt_kb_match(&ui->kb, MZT_KB_SCOPE_NAVIGATION, key, mod, now_kb);
-                if (nmr.consumed) {
-                    if (nmr.action_id != NULL) (void)dispatch_scope_navigation(ui, nmr.action_id, ipc, st, win);
-                    return true;
-                }
-            }
-        }
-
-        if (key == SDLK_DELETE || key == SDLK_BACKSPACE) {
-            int fb = (ui->focused_row >= 0) ? ui->focused_row : ui->selected_row;
-            if (ui->view == MZT_VIEW_QUEUE) {
-                if (remove_selected_queue_rows(ui, ipc, NULL, fb)) return true;
-            } else if (ui->view == MZT_VIEW_PLAYLISTS && !ui->selected_is_snapshot) {
-                if (remove_selected_playlist_rows(ui, ipc, fb)) return true;
-            }
-        }
-        if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+        if ((key == SDLK_RETURN || key == SDLK_KP_ENTER) && mzt_kb_norm_mod(key, mod) == SDL_KMOD_NONE) {
             if (ui->view == MZT_VIEW_EXTENSIONS && !mzt_has_any_overlay(ui)) {
                 int frow = mzt_ext_sel_focus(ui);
                 if (frow < 0 && ui->ext_vis_order_count > 0) frow = ui->ext_vis_order[0];
@@ -9768,16 +9927,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             if (row >= 0 && play_row_in_active_view(ui, ipc, row)) return true;
         }
 
-        if (ctrl && key == SDLK_Z) {
-            if (ui->view == MZT_VIEW_QUEUE || mzt_rs_queue_focused(ui)) {
-                if (shift) mzt_ipc_queue_redo(ipc);
-                else mzt_ipc_queue_undo(ipc);
-                return true;
-            }
-            if (ui->view == MZT_VIEW_PLAYLISTS)
-                return mzt_ui_execute_menu_action(ui, shift ? MZT_ACT_PL_REDO : MZT_ACT_PL_UNDO, ipc, win);
-        }
-        if (ctrl && key == SDLK_F) {
+        if (key == SDLK_F && mzt_kb_norm_mod(key, mod) == SDL_KMOD_CTRL) {
             mzt_psb_target pt = panel_search_target_for_view(ui);
             if (pt != MZT_PSB_NONE) {
                 mzt_psb_open(ui, pt, win);
@@ -9788,7 +9938,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             p6_text_input_select_all(&ui->search_input);
             return true;
         }
-        if (key == SDLK_SLASH) {
+        if (key == SDLK_SLASH && !ctrl && !shift && !(mod & (SDL_KMOD_ALT | SDL_KMOD_GUI))) {
             mzt_psb_target pt = panel_search_target_for_view(ui);
             if (pt != MZT_PSB_NONE) {
                 mzt_psb_open(ui, pt, win);
@@ -9801,17 +9951,15 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         if (key == SDLK_F5) {
             return mzt_ui_execute_menu_action(ui, MZT_ACT_LIB_SCAN, ipc, win);
         }
-        if (key == SDLK_SPACE) { mzt_ipc_play_pause(ipc); return true; }
+        if (key == SDLK_SPACE && mzt_kb_norm_mod(key, mod) == SDL_KMOD_NONE) { mzt_ipc_play_pause(ipc); return true; }
         if (key == SDLK_LEFTBRACKET) { mzt_ipc_prev(ipc); return true; }
         if (key == SDLK_RIGHTBRACKET) { mzt_ipc_next(ipc); return true; }
-        if (key == SDLK_6) { mzt_ui_set_view(ui, MZT_VIEW_HISTORY); mzt_sel_clear(ui); return true; }
-        if (key == SDLK_7) { mzt_ui_set_view(ui, MZT_VIEW_EXTENSIONS); mzt_sel_clear(ui); return true; }
-        if (!ctrl && key == SDLK_O) {
+        if (key == SDLK_O && mzt_kb_norm_mod(key, mod) == SDL_KMOD_NONE) {
             find_current_track_in_library(ui, st);
             return true;
         }
-        if (!ctrl && key == SDLK_R) { cycle_repeat(ui, ipc, false); return true; }
-        if (!ctrl && key == SDLK_S) { cycle_shuffle(ui, ipc, false); return true; }
+        if (key == SDLK_R && mzt_kb_norm_mod(key, mod) == SDL_KMOD_NONE) { cycle_repeat(ui, ipc, false); return true; }
+        if (key == SDLK_S && mzt_kb_norm_mod(key, mod) == SDL_KMOD_NONE) { cycle_shuffle(ui, ipc, false); return true; }
         if ((key == SDLK_UP || key == SDLK_DOWN || key == SDLK_PAGEUP ||
              key == SDLK_PAGEDOWN || (!ctrl && key == SDLK_HOME) || (!ctrl && key == SDLK_END)) &&
             ui->view == MZT_VIEW_EXTENSIONS && !mzt_has_any_overlay(ui) &&

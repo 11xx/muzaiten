@@ -166,6 +166,8 @@ typedef enum mzt_pl_sb_kind {
 
 typedef struct mzt_pl_sb_entry {
     mzt_pl_sb_kind kind;
+    bool selected;
+    int64_t playlist_id;
     int index;       /* playlist index, snapshot index, or group index (0..2) */
     int count;       /* track count or group member count */
     char label[192];
@@ -1300,6 +1302,7 @@ struct mzt_ui {
     int pl_sb_sel_cap;
     int pl_sb_sel_anchor;
     int pl_sb_focus_row;
+    bool playlist_items_focused;
 
     /* Files per-directory selection memory & hint bar close hit box */
     mzt_dir_mem_entry *files_dir_mem;
@@ -1924,6 +1927,8 @@ void mzt_close_all_popups(mzt_ui *ui);
 void mzt_ui_set_notice(mzt_ui *ui, const char *msg);
 void mzt_ui_set_notice_ex(mzt_ui *ui, const char *msg, bool is_error, bool is_warning, int timeout_ms);
 void mzt_ui_persist_workspace_runtime(mzt_ui *ui);
+bool mzt_playlist_rows_current(const mzt_ui *ui, const mzt_ipc_state *st);
+bool mzt_pl_sb_selectable(const mzt_pl_sb_entry *entry);
 void mzt_ui_select_playlist(mzt_ui *ui, const mzt_ipc_state *st, int index,
                             const char *snapshot_key);
 void mzt_ui_resolve_playlist_selection(mzt_ui *ui, const mzt_ipc_state *st);

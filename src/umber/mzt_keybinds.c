@@ -188,7 +188,8 @@ static const mzt_kb_ref_row PLAYLISTS_REF_ROWS[] = {
     {NULL,            "Playlists pane"},
     {"j / n",         "Move down"},
     {"k / p",         "Move up"},
-    {"Shift+J / Shift+K", "Extend selection down / up"},
+    {"Shift+J / Shift+K / Shift+N / Shift+P", "Extend selection down / up"},
+    {"Ctrl+A",        "Select all visible playlists and saved queues"},
     {"l / Right",     "Focus items pane"},
     {"z",             "Fold/unfold saved-queue group"},
     {"Return",        "Play playlist (replace queue)"},
@@ -203,7 +204,7 @@ static const mzt_kb_ref_row PLAYLISTS_REF_ROWS[] = {
     {"j / n",         "Move down"},
     {"k / p",         "Move up"},
     {"h / Left",      "Back to playlists pane"},
-    {"Shift+N / Shift+P", "Move item down / up (reorder)"},
+    {"Shift+N / Shift+P / Shift+J / Shift+K", "Move item down / up (reorder)"},
     {"< / >",         "Move selected items to top / bottom"},
     {"Ctrl+W / Alt+W / y", "Cut / copy / paste tracks"},
     {"Ctrl+U",        "Remove duplicate tracks"},
@@ -414,6 +415,8 @@ static int preset_keys_for_action(mzt_kb_scope scope, const char *profile,
         else if (strcmp(action_id, "open_playlists") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_3, SDL_KMOD_NONE));
         else if (strcmp(action_id, "open_search") == 0)    n = add_key(out, n, max_out, make_seq1(SDLK_4, SDL_KMOD_NONE));
         else if (strcmp(action_id, "open_files") == 0)     n = add_key(out, n, max_out, make_seq1(SDLK_5, SDL_KMOD_NONE));
+        else if (strcmp(action_id, "open_history") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_6, SDL_KMOD_NONE));
+        else if (strcmp(action_id, "open_extensions") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_7, SDL_KMOD_NONE));
         return n;
     }
 
@@ -467,6 +470,7 @@ static int preset_keys_for_action(mzt_kb_scope scope, const char *profile,
         } else if (strcmp(action_id, "remove_selected") == 0) {
             n = add_key(out, n, max_out, make_seq1(SDLK_D, SDL_KMOD_NONE));
             n = add_key(out, n, max_out, make_seq1(SDLK_DELETE, SDL_KMOD_NONE));
+            n = add_key(out, n, max_out, make_seq1(SDLK_BACKSPACE, SDL_KMOD_NONE));
         } else if (strcmp(action_id, "clear_queue") == 0) {
             n = add_key(out, n, max_out, make_seq1(SDLK_C, SDL_KMOD_NONE));
         } else if (strcmp(action_id, "clear_play_next") == 0) {
@@ -482,6 +486,7 @@ static int preset_keys_for_action(mzt_kb_scope scope, const char *profile,
         } else if (strcmp(action_id, "search") == 0) {
             n = add_key(out, n, max_out, make_seq1(SDLK_SLASH, SDL_KMOD_NONE));
             n = add_key(out, n, max_out, make_seq1(SDLK_S, SDL_KMOD_CTRL));
+            n = add_key(out, n, max_out, make_seq1(SDLK_F, SDL_KMOD_CTRL));
         } else if (strcmp(action_id, "search_next") == 0) {
             n = add_key(out, n, max_out, make_seq1(SDLK_N, SDL_KMOD_ALT));
         } else if (strcmp(action_id, "search_previous") == 0) {
@@ -523,6 +528,7 @@ static int preset_keys_for_action(mzt_kb_scope scope, const char *profile,
         } else if (strcmp(action_id, "search") == 0) {
             n = add_key(out, n, max_out, make_seq1(SDLK_SLASH, SDL_KMOD_NONE));
             n = add_key(out, n, max_out, make_seq1(SDLK_S, SDL_KMOD_CTRL));
+            n = add_key(out, n, max_out, make_seq1(SDLK_F, SDL_KMOD_CTRL));
         } else if (strcmp(action_id, "search_next") == 0) {
             n = add_key(out, n, max_out, make_seq1(SDLK_N, SDL_KMOD_ALT));
         } else if (strcmp(action_id, "search_previous") == 0) {
@@ -641,6 +647,20 @@ static int preset_keys_for_action(mzt_kb_scope scope, const char *profile,
                 n = add_key(out, n, max_out, make_seq1(SDLK_Q, SDL_KMOD_NONE));
                 n = add_key(out, n, max_out, make_seq1(SDLK_ESCAPE, SDL_KMOD_NONE));
             }
+        }
+        /* Explorer aliases participate in conflict resolution and removal. */
+        if (strcmp(action_id, "navigate_up") == 0) {
+            n = add_key(out, n, max_out, make_seq1(SDLK_LEFT, SDL_KMOD_NONE));
+            n = add_key(out, n, max_out, make_seq1(SDLK_BACKSPACE, SDL_KMOD_NONE));
+        } else if (strcmp(action_id, "navigate_in") == 0) {
+            n = add_key(out, n, max_out, make_seq1(SDLK_RIGHT, SDL_KMOD_NONE));
+        } else if (strcmp(action_id, "play_selected") == 0) {
+            n = add_key(out, n, max_out, make_seq1(SDLK_RETURN, SDL_KMOD_NONE));
+            n = add_key(out, n, max_out, make_seq1(SDLK_KP_ENTER, SDL_KMOD_NONE));
+        } else if (strcmp(action_id, "find_file") == 0) {
+            n = add_key(out, n, max_out, make_seq1(SDLK_SLASH, SDL_KMOD_NONE));
+            n = add_key(out, n, max_out, make_seq1(SDLK_S, SDL_KMOD_CTRL));
+            n = add_key(out, n, max_out, make_seq1(SDLK_F, SDL_KMOD_CTRL));
         }
         return n;
     }
@@ -1131,8 +1151,9 @@ static bool is_modifier_only_key(SDL_Keycode key) {
            key == SDLK_CAPSLOCK || key == SDLK_MODE;
 }
 
-mzt_kb_match_result mzt_kb_match(mzt_keybinds *kb, mzt_kb_scope scope,
-                                 SDL_Keycode key, SDL_Keymod mod, double now_ms) {
+static mzt_kb_match_result match_actions(mzt_keybinds *kb, mzt_kb_scope scope,
+                                        SDL_Keycode key, SDL_Keymod mod, double now_ms,
+                                        const mzt_kb_action_def *defs, int an) {
     mzt_kb_match_result res = {NULL, false, false};
     if (kb == NULL || (int)scope < 0 || scope >= MZT_KB_SCOPE_COUNT ||
         key == SDLK_UNKNOWN || is_modifier_only_key(key)) {
@@ -1140,8 +1161,6 @@ mzt_kb_match_result mzt_kb_match(mzt_keybinds *kb, mzt_kb_scope scope,
     }
 
     SDL_Keymod nm = mzt_kb_norm_mod(key, mod);
-    int an = 0;
-    const mzt_kb_action_def *defs = mzt_kb_scope_actions(scope, &an);
 
     /* Expire stale chord after 1200 ms or scope switch. */
     if (kb->chord_pending &&
@@ -1200,7 +1219,35 @@ mzt_kb_match_result mzt_kb_match(mzt_keybinds *kb, mzt_kb_scope scope,
         }
     }
 
+    /* Only an effective binding may reuse a retired preset key. */
+    for (int i = 0; i < an; ++i) {
+        if (!mzt_kb_action_is_customized(kb, scope, defs[i].id)) continue;
+        mzt_key_seq keys[MZT_KB_MAX_KEYS_PER_ACTION];
+        int kn = preset_keys_for_action(scope, kb->scopes[scope].profile, defs[i].id,
+                                        keys, MZT_KB_MAX_KEYS_PER_ACTION);
+        for (int k = 0; k < kn; ++k) {
+            if (mzt_kb_seq_equals(&keys[k], &want1)) {
+                res.consumed = true;
+                return res;
+            }
+        }
+    }
     return res;
+}
+
+mzt_kb_match_result mzt_kb_match(mzt_keybinds *kb, mzt_kb_scope scope,
+                                 SDL_Keycode key, SDL_Keymod mod, double now_ms) {
+    int count = 0;
+    const mzt_kb_action_def *defs = mzt_kb_scope_actions(scope, &count);
+    return match_actions(kb, scope, key, mod, now_ms, defs, count);
+}
+
+mzt_kb_match_result mzt_kb_match_search(mzt_keybinds *kb, mzt_kb_scope scope,
+                                        SDL_Keycode key, SDL_Keymod mod, double now_ms) {
+    static const mzt_kb_action_def actions[] = {
+        {.id = "escape"}, {.id = "search_next"}, {.id = "search_previous"}
+    };
+    return match_actions(kb, scope, key, mod, now_ms, actions, sizeof(actions) / sizeof(actions[0]));
 }
 
 /* ==================== File Explorer Hint Bar Text ==================== */

@@ -59,6 +59,11 @@
 - Launching Umber again shows the existing desktop for the same profile,
   including a minimized or tray-hidden window. Set
   `MUZAITEN_REFUSE_SECOND_INSTANCE=1` to fail the second launch instead.
+- Umber honors removed and reassigned shortcuts, including Queue search
+  controls. Search gives result commands priority while editing a query.
+  Playlist actions follow the focused pane, and Library queue moves require
+  queue focus. Files imports only the selected directory with `i`. Cut
+  refuses incomplete track selections and preserves the track clipboard.
 - Umber restores window geometry, table columns, selections, scroll positions,
   folded sections, and separate Library and System folders in Files. Session
   changes are saved after a short idle period. Responsive Column Options now
