@@ -7252,6 +7252,7 @@ bool mzt_hover_clear(mzt_ui *ui) {
 
 void mzt_ui_cancel_interaction(mzt_ui *ui, SDL_Window *win) {
     if (ui == NULL) return;
+    ush_drop_batch_cancel(&ui->drop);
     (void)mzt_hover_clear(ui);
     (void)release_text_drags(ui);
     (void)release_scrollbar_drags(ui);

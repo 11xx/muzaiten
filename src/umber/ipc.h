@@ -970,6 +970,7 @@ typedef struct mzt_ipc_state {
 
     /* One-time read-only Qt state.sqlite settings snapshot */
     char *legacy_settings_json;
+    bool tray_always_visible;
     bool legacy_settings_loaded;
     bool legacy_settings_requested;
 

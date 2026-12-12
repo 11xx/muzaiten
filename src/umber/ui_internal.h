@@ -1147,6 +1147,10 @@ struct mzt_ui {
     bool kb_legacy_export_checked;
     mzt_lib_panel_id lib_focus_panel;
 
+    ush_drop_batch drop;
+    const char *drop_refusal;
+    bool drop_notice;
+
     /* Non-intrusive transient status / error notice */
     char status_notice[256];
     double status_notice_until_ms;

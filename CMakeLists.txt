@@ -1651,7 +1651,13 @@ if(MUZAITEN_BUILD_UMBER)
         C_STANDARD_REQUIRED ON
         C_EXTENSIONS OFF
     )
-    target_include_directories(muzaiten-umber PRIVATE src/umber)
+    # Raster of packaging/org.11xx.muzaiten.svg made with rsvg-convert --width 64.
+    set(umber_icon "${CMAKE_CURRENT_SOURCE_DIR}/packaging/org.11xx.muzaiten.png")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${umber_icon}")
+    file(READ "${umber_icon}" icon_hex HEX)
+    string(REGEX REPLACE "(..)" "0x\\1," icon_bytes "${icon_hex}")
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/muzaiten_icon.inc" CONTENT "${icon_bytes}")
+    target_include_directories(muzaiten-umber PRIVATE src/umber "${CMAKE_CURRENT_BINARY_DIR}")
     target_compile_definitions(muzaiten-umber PRIVATE
         _XOPEN_SOURCE=700
         MUZAITEN_UMBER_DEV_TOOLS=$<BOOL:${MUZAITEN_UMBER_DEV_TOOLS}>

@@ -2596,6 +2596,7 @@ fail:
 
 void mzt_ui_destroy(mzt_ui *ui) {
     if (ui == NULL) return;
+    ush_drop_batch_cancel(&ui->drop);
     ush_overlay_stack_close(ui->overlays);
     ush_selection_close(ui->history_view.selection);
     ush_selection_close(ui->history_modal.selection);
@@ -2756,6 +2757,7 @@ const char *mzt_effective_group_mode(const mzt_ui *ui) {
 
 void mzt_ui_set_notice_ex(mzt_ui *ui, const char *msg, bool is_error, bool is_warning, int timeout_ms) {
     if (ui == NULL) return;
+    ui->drop_notice = false;
     if (msg == NULL || msg[0] == '\0') {
         ui->status_notice[0] = '\0';
         ui->status_notice_until_ms = 0.0;
@@ -5878,6 +5880,7 @@ void mzt_ui_offset_frame(mzt_ui *ui, umber_frame *frame, float dx, float dy) {
 
 void mzt_ui_set_view(mzt_ui *ui, mzt_view view) {
     if (ui == NULL || ui->view == view) return;
+    ush_drop_batch_cancel(&ui->drop);
     mzt_smooth_cancel(&ui->list_smooth);
     mzt_smooth_cancel(&ui->facet_smooth);
     mzt_smooth_cancel(&ui->album_smooth);

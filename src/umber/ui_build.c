@@ -2766,13 +2766,16 @@ static void emit_context_menu(mzt_ui *ui, float vw, float vh) {
 static void emit_status_notice_toast(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) {
     if (ui == NULL) return;
     ui->popup_toast_rect.visible = false;
-    if (ui->status_notice[0] == '\0') return;
+    const char *message = ui->drop.collecting
+        ? (ui->drop_refusal ? ui->drop_refusal : "Drop one playlist or portable file here.")
+        : ui->status_notice;
+    if (!message[0]) return;
     const mzt_theme *th = ui->theme;
-    bool is_err = ui->status_notice_is_error;
-    bool is_warn = !is_err && ui->status_notice_is_warning;
+    bool is_err = !ui->drop.collecting && ui->status_notice_is_error;
+    bool is_warn = ui->drop.collecting ? ui->drop_refusal != NULL : !is_err && ui->status_notice_is_warning;
     uint32_t text_style = is_err ? STYLE_SMALL_BOLD : STYLE_SMALL;
     float dot_pad = (is_err || is_warn) ? 18.0f : 0.0f;
-    float tw = mzt_measure_text_w(ui, ui->status_notice, text_style) + 28.0f + dot_pad;
+    float tw = mzt_measure_text_w(ui, message, text_style) + 28.0f + dot_pad;
     if (tw < 140.0f) tw = 140.0f;
     if (tw > vw - 28.0f) tw = vw - 28.0f;
     float th_h = 30.0f;
@@ -2799,9 +2802,9 @@ static void emit_status_notice_toast(mzt_ui *ui, const mzt_ipc_state *ipc, float
         float dot_y = by + floorf((th_h - dot_sz) * 0.5f);
         mzt_emit_fill_xywh(ui, ID_TOAST_BUBBLE, bx + 11.0f, dot_y, dot_sz, dot_sz, 4.0f, border_col, 0U);
         gishur_box tb = {bx + 26.0f, by, tw - 36.0f, th_h, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, ID_TOAST_BUBBLE, &tb, ui->status_notice, text_style, fg_col, false, false, 0U);
+        mzt_emit_text(ui, ID_TOAST_BUBBLE, &tb, message, text_style, fg_col, false, false, 0U);
     } else {
-        mzt_emit_text(ui, ID_TOAST_BUBBLE, &nb, ui->status_notice, text_style, fg_col, true, false, 0U);
+        mzt_emit_text(ui, ID_TOAST_BUBBLE, &nb, message, text_style, fg_col, true, false, 0U);
     }
 }
 
@@ -3736,9 +3739,7 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
     /* 7. Anchored Right-Click Context Menu */
     mzt_ctx_sync_track_flags(ui, ipc);
     emit_context_menu(ui, vw, vh);
-
-    /* 8. Bottom-left Floating Toast Bubble (never takes layout space) */
-    emit_status_notice_toast(ui, ipc, vw, vh);
+    if (!ui->drop.collecting && !ui->drop_notice) emit_status_notice_toast(ui, ipc, vw, vh);
 }
 
 static const char *build_effective_group_mode(const mzt_ui *ui) {
@@ -8571,6 +8572,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
 
     if (no_sheet) {
         emit_hover_tooltip(ui, vw, vh);
+        if (ui->drop.collecting || ui->drop_notice) emit_status_notice_toast(ui, ipc, vw, vh);
     }
     memset(out_frame, 0, sizeof(*out_frame));
     out_frame->commands = ui->cmds;
@@ -8586,6 +8588,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
 
     mzt_ui_build_sheet_overlay(ui, ipc, vw, vh, out_frame);
     emit_hover_tooltip(ui, vw, vh);
+    if (ui->drop.collecting || ui->drop_notice) emit_status_notice_toast(ui, ipc, vw, vh);
     out_frame->count = ui->cmd_count;
     return true;
 }

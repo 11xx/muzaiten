@@ -42,10 +42,27 @@ From the resolved state directory, `muzaiten-umber` computes the profile's `AF_U
 
 ### System tray and shutdown lifecycle
 
-When built with `libsystemd` and a StatusNotifierHost is active on the session D-Bus (and `--no-tray` is not passed), `muzaiten-umber` registers an `org.kde.StatusNotifierItem` icon with a `com.canonical.dbusmenu` context menu (Show/Hide, Play/Pause, Next, Previous, Stop, Quit, and Detach UI when attached to a pre-existing runtime; wheel scroll over the icon adjusts volume):
+Umber uses the packaged Muzaiten desktop identity and icon. It allows display
+sleep by default, including during audio playback. An explicit
+`SDL_VIDEO_ALLOW_SCREENSAVER` setting takes precedence.
 
-- **Closing the window** hides `muzaiten-umber` to the system tray while playback continues and the hidden client sleeps without redrawing; if no tray host is active or `--no-tray` is set, closing the window performs a clean quit instead.
-- **Quitting (`Ctrl+Q`, tray `Quit`, `SIGTERM`/`SIGINT`, or closing without a tray)** saves session state and cleanly shuts down `muzaiten-runtime` (`runtime-shutdown`) if `muzaiten-umber` auto-spawned it (or when explicitly choosing tray `Quit`). Choosing tray `Detach UI` when attached to an externally started runtime exits the UI while leaving that runtime running.
+With `libsystemd`, Umber registers a StatusNotifierItem on the session bus.
+The tray icon is active while the window is hidden or minimized. When the
+window is visible, Umber requests a passive icon unless **Always show system
+tray icon** was enabled in Qt at startup. The desktop decides how to display
+passive icons.
+
+- **Close** hides the window and keeps playback running only if a tray host is
+  available and registration succeeded. If the tray disappears while the
+  window is hidden, Umber shows the window again. With `--no-tray`, failed
+  registration or no host, closing quits.
+- **Click the icon** to restore and raise the window. The menu offers
+  **Show muzaiten** or **Hide muzaiten**, **Play / pause**, **Next**,
+  **Previous**, **Stop** and **Quit**. Middle-click toggles playback.
+  Scrolling over the icon adjusts volume in five-point steps.
+- **Quit** from the tray shuts down the runtime. `Ctrl+Q`, `SIGTERM`, `SIGINT`
+  and closing without a tray shut it down only when Umber started it.
+  When attached to an existing runtime, **Detach and Quit** exits just the UI.
 
 ```sh
 # Launch via the unified muzaiten launcher
@@ -265,6 +282,13 @@ the device and time remaining and lets you accept or decline.
 
 - **Uncapped dynamic collections:** artists, albums, tracks, playlists, search results, history pages, extensions catalogues, and add-to-playlist menus grow dynamically with no fixed client-side item caps, matching albums by `selection_key` so same-title editions highlight distinctly and backing visible covers with 384 GPU texture slots.
 - **Two-tier status UI:** transient notices and confirmations appear in a floating bottom-left toast bubble, while a docked status bar appears only while a real runtime job (library scan, scrobble backfill, or audio analysis) is active.
+- **File drops** work in the main Playlists view. Close dialogs, menus
+  and Studio before dragging a file in. A hint marks the drop target. Drop
+  one local MZT, MHM or MLB file to open **Import Portable Data** for review.
+  A single M3U, M3U8, CSV, TXT, JSONL, NDJSON, JSON, PLS or XSPF file opens
+  **Import Playlist** with a match preview. Check the preview before importing.
+  Umber rejects mixed, unsupported or multiple files together and leaves any
+  open dialog intact. Press `Esc` to cancel a drag.
 - **Playlists and 3-group saved queues drawer:** the scrollable Playlists sidebar pairs user playlists (with sidebar multi-select and keyboard editing shortcuts matching `PlaylistView`) with a bottom-pinned, foldable 3-group drawer (`Saved queues`, `Auto-saved`, `Radio sessions`) and an on-demand bottom `/` `PanelSearchBar`. Both Queue rows and Playlist tracks support drag-to-reorder, `Add to Playlist` opens an uncapped scrollable picker, and playlist-linked queues provide a `Review Diff` modal to inspect and sync edits back to the source playlist. Use **Include temporary detours** to show those tracks
   in the diff. Enter or double-click plays the chosen playlist track.
   Missing or unresolved rows show a notice. Ctrl+Z and Ctrl+Shift+Z operate

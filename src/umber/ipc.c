@@ -6677,6 +6677,8 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         break;
     }
     case REQ_UI_LEGACY_SETTINGS_EXPORT:
+        s->tray_always_visible =
+            strcmp(mzt_json_str(mzt_json_get(mzt_json_get(msg, "settings"), "tray.alwaysVisible"), ""), "true") == 0;
         free(s->legacy_settings_json);
         s->legacy_settings_json = NULL;
         if (raw_line != NULL && raw_len > 0U) {

@@ -1,4 +1,5 @@
 #include "ui_internal.h"
+#include "p6/p6_utf8.h"
 
 #include <ctype.h>
 #include <inttypes.h>
@@ -8,6 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 /* Dialog action IDs stored in dynamic hit entries (mzt_dlg_hit.action_id). */
 enum {
@@ -1234,23 +1237,84 @@ static bool dlg_playlist_import(mzt_ui *ui, mzt_ipc *ipc, bool preview) {
     return true;
 }
 
-bool mzt_dialogs_handle_drop(mzt_ui *ui, const SDL_Event *event, mzt_ipc *ipc, SDL_Window *win) {
-    if (ui == NULL || event == NULL || event->type != SDL_EVENT_DROP_FILE || event->drop.data == NULL) return false;
-    const char *path = event->drop.data;
-    const char *ext = strrchr(path, '.');
-    if (ext == NULL) return false;
-    if (strcasecmp(ext, ".mzt") == 0 || strcasecmp(ext, ".mhm") == 0 || strcasecmp(ext, ".mlb") == 0) {
-        mzt_dialogs_open_playlist_action(ui, MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE, NULL, NULL, path, ipc, win);
+static const char *playlist_drop_error(const ush_drop_batch *batch, bool *portable) {
+    static const char *const formats[] = {
+        ".m3u", ".m3u8", ".pls", ".xspf", ".csv", ".txt", ".jsonl", ".ndjson", ".json"
+    };
+    for (size_t i = 0; i < batch->count; ++i) {
+        const char *path = batch->paths[i];
+        if (path[0] != '/' || p6_utf8_validate_single_line(path, strlen(path)) != P6_OK)
+            return "Drop a local file with a valid path.";
+        const char *ext = strrchr(path, '.');
+        if (ext && (!strcasecmp(ext, ".mzt") || !strcasecmp(ext, ".mhm") || !strcasecmp(ext, ".mlb"))) {
+            *portable = true;
+            continue;
+        }
+        bool supported = false;
+        for (size_t j = 0; ext && j < SDL_arraysize(formats); ++j)
+            if (!strcasecmp(ext, formats[j])) supported = true;
+        if (!supported) return "Unsupported file. Drop a playlist or an MZT, MHM or MLB file.";
+    }
+    if (batch->count != 1U)
+        return *portable ? "Drop one portable file at a time (MZT, MHM or MLB)."
+                         : "Drop one playlist at a time to preview its tracks.";
+    struct stat info;
+    if (stat(batch->paths[0], &info) != 0 || !S_ISREG(info.st_mode) || access(batch->paths[0], R_OK) != 0)
+        return "Drop a readable local file.";
+    return NULL;
+}
+
+bool mzt_dialogs_handle_drop(mzt_ui *ui, const SDL_Event *event, mzt_ipc *ipc, SDL_Window *win, bool workspace) {
+    if (!ui || !event || !ipc || !ui->drop.window_id || event->drop.windowID != ui->drop.window_id) return false;
+    ush_drop_batch *batch = &ui->drop;
+    if (event->type == SDL_EVENT_DROP_BEGIN) {
+        ui->drop_refusal = NULL;
+        if (ui->drop_notice) mzt_ui_set_notice(ui, NULL);
+    } else if (!batch->collecting) {
+        return false;
+    }
+
+    if (event->type == SDL_EVENT_DROP_TEXT) {
+        ush_drop_batch_cancel(batch);
+        mzt_ui_set_notice_ex(ui, "Drop a local file. Use Import Playlist for text or URLs.", false, true, 5500);
+        ui->drop_notice = true;
         return true;
     }
-    static const char *const formats[] = {".m3u", ".m3u8", ".pls", ".xspf", ".csv", ".txt", ".jsonl"};
-    for (size_t i = 0U; i < SDL_arraysize(formats); ++i) {
-        if (strcasecmp(ext, formats[i]) != 0) continue;
-        mzt_dialogs_open(ui, MZT_DLG_PLAYLIST_IMPORT, ipc, win);
-        (void)p6_text_input_set_text(&ui->dlg.inputs[0], path);
-        return dlg_playlist_import(ui, ipc, true);
+    const char *previous = ui->drop_refusal;
+    if (!workspace || mzt_ui_overlay_active(ui) || ui->view != MZT_VIEW_PLAYLISTS)
+        ui->drop_refusal = "Open Playlists and close any dialogs before dropping files.";
+    if (event->type == SDL_EVENT_DROP_POSITION) return previous != ui->drop_refusal;
+
+    ush_drop_result result = ush_drop_batch_event(batch, event);
+    if (result == USH_DROP_PENDING || result == USH_DROP_CANCELLED) return true;
+    if (result == USH_DROP_IGNORED) return false;
+    bool portable = false;
+    const char *error = ui->drop_refusal;
+    if (result == USH_DROP_REJECTED) error = "The file list is invalid or too large.";
+    if (result == USH_DROP_COMPLETE && !error) error = playlist_drop_error(batch, &portable);
+    if (error) {
+        ush_drop_batch_cancel(batch);
+        mzt_ui_set_notice_ex(ui, error, false, true, 5500);
+        ui->drop_notice = true;
+    } else if (result == USH_DROP_COMPLETE) {
+        /* Opening an overlay can cancel interaction and release the batch. */
+        char path[USH_DROP_MAX_PATH_BYTES];
+        memcpy(path, batch->paths[0], strlen(batch->paths[0]) + 1U);
+        ush_drop_batch_cancel(batch);
+        if (portable) {
+            mzt_dialogs_open_playlist_action(ui, MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE, NULL, NULL, path, ipc, win);
+        } else {
+            mzt_dialogs_open(ui, MZT_DLG_PLAYLIST_IMPORT, ipc, win);
+            (void)p6_text_input_set_text(&ui->dlg.inputs[0], path);
+        }
+        if (strcmp(p6_text_input_text(&ui->dlg.inputs[0]), path) != 0) {
+            mzt_dialogs_close(ui, win);
+            mzt_ui_set_notice_ex(ui, "Could not load the dropped path.", true, false, 7500);
+        } else if (!portable) {
+            (void)dlg_playlist_import(ui, ipc, true);
+        }
     }
-    return false;
+    return true;
 }
 
 void mzt_dialogs_playlist_query_changed(mzt_ui *ui, mzt_ipc *ipc) {

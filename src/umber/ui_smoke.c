@@ -3048,6 +3048,11 @@ done:
     return ok;
 }
 
+static bool smoke_drop(mzt_ui *ui, mzt_ipc *ipc, SDL_EventType type, const char *path) {
+    SDL_Event ev = {.drop = {.type = type, .windowID = 7U, .data = path}};
+    return mzt_dialogs_handle_drop(ui, &ev, ipc, NULL, true);
+}
+
 static bool smoke_s3c_playlist_resolution_portable(mzt_renderer *rnd, int width, int height) {
     int sockets[2] = {-1, -1};
     mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
@@ -3057,6 +3062,7 @@ static bool smoke_s3c_playlist_resolution_portable(mzt_renderer *rnd, int width,
     char mock_preview[8192];
     char stage_root[] = "/tmp/umber-transfer.XXXXXX";
     char source_path[PATH_MAX] = "";
+    char playlist_path[PATH_MAX] = "";
     char stage_path[PATH_MAX] = "";
     char staged_file[PATH_MAX] = "";
     const char *step = "handshake";
@@ -3072,12 +3078,74 @@ static bool smoke_s3c_playlist_resolution_portable(mzt_renderer *rnd, int width,
         "{\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":true,\"generation\":\"fixture-gen\"}")) goto done;
     (void)smoke_peer_drain_and_ack(peer, ipc, NULL, 0);
 
-    step = "file drop and scrollable import preview";
-    const SDL_Event playlist_drop = {.drop = {.type = SDL_EVENT_DROP_FILE, .data = "/fixtures/import.m3u8"}};
-    if (!mzt_dialogs_handle_drop(ui, &playlist_drop, ipc, NULL) || ui->dlg.active != MZT_DLG_PLAYLIST_IMPORT ||
-        strcmp(p6_text_input_text(&ui->dlg.inputs[0]), playlist_drop.drop.data) != 0) goto done;
+    step = "tray visibility preference";
+    if (!mzt_ipc_fetch_ui_legacy_settings(ipc)) goto done;
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
-    if (!strstr(wire, "\"path\":\"/fixtures/import.m3u8\"") || !strstr(wire, "\"dry_run\":true")) goto done;
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "ui-legacy-settings-export"),
+                     "\"ok\":true,\"settings\":{\"tray.alwaysVisible\":\"true\"}") || !st->tray_always_visible) goto done;
+
+    step = "drop hover, cancellation and window isolation";
+    if (mkdtemp(stage_root) == NULL) goto done;
+    snprintf(playlist_path, sizeof(playlist_path), "%s/import.m3u8", stage_root);
+    FILE *playlist = fopen(playlist_path, "w");
+    if (!playlist || fclose(playlist)) goto done;
+    ui->drop.window_id = 7U;
+    mzt_ui_set_view(ui, MZT_VIEW_PLAYLISTS);
+    const SDL_Event other = {.drop = {.type = SDL_EVENT_DROP_COMPLETE, .windowID = 8U}};
+    if (!smoke_drop(ui, ipc, SDL_EVENT_DROP_BEGIN, NULL) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, ID_TOAST_BUBBLE, "Drop one playlist or portable file here.") ||
+        !smoke_drop(ui, ipc, SDL_EVENT_DROP_FILE, playlist_path) ||
+        mzt_dialogs_handle_drop(ui, &other, ipc, NULL, true) || !ui->drop.collecting ||
+        ui->dlg.active != MZT_DLG_NONE) goto done;
+    mzt_ui_cancel_interaction(ui, NULL);
+    if (ui->drop.count || ui->drop.collecting || smoke_drop(ui, ipc, SDL_EVENT_DROP_COMPLETE, NULL) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        smoke_frame_has_text(&frame, ID_TOAST_BUBBLE, "Drop one playlist or portable file here.")) goto done;
+
+    step = "empty completion, invalid target and mixed text";
+    const SDL_Event blocked = {.drop = {.type = SDL_EVENT_DROP_POSITION, .windowID = 7U}};
+    if (!smoke_drop(ui, ipc, SDL_EVENT_DROP_BEGIN, NULL) ||
+        !smoke_drop(ui, ipc, SDL_EVENT_DROP_COMPLETE, NULL) || ui->drop.collecting || ui->drop_notice ||
+        !smoke_drop(ui, ipc, SDL_EVENT_DROP_BEGIN, NULL) ||
+        !mzt_dialogs_handle_drop(ui, &blocked, ipc, NULL, false) ||
+        !smoke_drop(ui, ipc, SDL_EVENT_DROP_FILE, playlist_path) ||
+        !smoke_drop(ui, ipc, SDL_EVENT_DROP_COMPLETE, NULL) || !ui->drop_notice ||
+        !smoke_drop(ui, ipc, SDL_EVENT_DROP_BEGIN, NULL) || ui->drop_notice ||
+        !smoke_drop(ui, ipc, SDL_EVENT_DROP_FILE, playlist_path) ||
+        !smoke_drop(ui, ipc, SDL_EVENT_DROP_TEXT, "text") ||
+        smoke_drop(ui, ipc, SDL_EVENT_DROP_COMPLETE, NULL) || !ui->drop_notice ||
+        ui->dlg.active != MZT_DLG_NONE || ui->drop.count) goto done;
+
+    step = "whole-batch refusal without preview or partial import";
+    const char *const pairs[][2] = {
+        {"/one.mzt", "/two.MLB"}, {playlist_path, "/two.mhm"}, {playlist_path, "/bad.bin"},
+        {playlist_path, playlist_path}, {playlist_path, NULL}, {playlist_path, "https://example.invalid/x.mzt"},
+    };
+    for (size_t i = 0; i < SDL_arraysize(pairs); ++i) {
+        mzt_ui_set_notice(ui, NULL);
+        if (!smoke_drop(ui, ipc, SDL_EVENT_DROP_BEGIN, NULL) ||
+            !smoke_drop(ui, ipc, SDL_EVENT_DROP_FILE, pairs[i][0]) ||
+            !smoke_drop(ui, ipc, SDL_EVENT_DROP_FILE, pairs[i][1]) ||
+            !smoke_drop(ui, ipc, SDL_EVENT_DROP_COMPLETE, NULL) ||
+            ui->dlg.active != MZT_DLG_NONE || !ui->status_notice[0] || ui->drop.count ||
+            (i == 0U && !strstr(ui->status_notice, "one portable file"))) goto done;
+    }
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    if (!smoke_drop(ui, ipc, SDL_EVENT_DROP_BEGIN, NULL) ||
+        !smoke_drop(ui, ipc, SDL_EVENT_DROP_FILE, playlist_path) ||
+        !smoke_drop(ui, ipc, SDL_EVENT_DROP_COMPLETE, NULL) || ui->dlg.active != MZT_DLG_NONE ||
+        !strstr(ui->status_notice, "Playlists") || smoke_peer_drain(peer, ipc, wire, sizeof(wire))) goto done;
+
+    step = "file drop and scrollable import preview";
+    mzt_ui_set_view(ui, MZT_VIEW_PLAYLISTS);
+    if (!smoke_drop(ui, ipc, SDL_EVENT_DROP_BEGIN, NULL) ||
+        !smoke_drop(ui, ipc, SDL_EVENT_DROP_FILE, playlist_path) ||
+        ui->dlg.active != MZT_DLG_NONE || smoke_peer_drain(peer, ipc, wire, sizeof(wire)) ||
+        !smoke_drop(ui, ipc, SDL_EVENT_DROP_COMPLETE, NULL) || ui->dlg.active != MZT_DLG_PLAYLIST_IMPORT ||
+        strcmp(p6_text_input_text(&ui->dlg.inputs[0]), playlist_path) != 0) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, playlist_path) || !strstr(wire, "\"dry_run\":true")) goto done;
     int length = snprintf(mock_preview, sizeof(mock_preview),
         "\"ok\":true,\"dry_run\":true,\"preview_token\":\"fixture-preview\",\"entries\":["
         "{\"status\":\"approximate\",\"score\":72,\"title\":\"Original track\",\"artist\":\"Source Artist\","
@@ -3178,7 +3246,6 @@ static bool smoke_s3c_playlist_resolution_portable(mzt_renderer *rnd, int width,
     mzt_dialogs_close(ui, NULL);
 
     step = "portable drop and staged import";
-    if (mkdtemp(stage_root) == NULL) goto done;
     snprintf(source_path, sizeof(source_path), "%s/source.mzt", stage_root);
     snprintf(stage_path, sizeof(stage_path), "%s/stage", stage_root);
     snprintf(staged_file, sizeof(staged_file), "%s/stage/0", stage_root);
@@ -3187,10 +3254,16 @@ static bool smoke_s3c_playlist_resolution_portable(mzt_renderer *rnd, int width,
     if (source == NULL) goto done;
     (void)fputs("portable fixture\n", source);
     if (fclose(source) != 0) goto done;
-    const SDL_Event data_drop = {.drop = {.type = SDL_EVENT_DROP_FILE, .data = source_path}};
-    if (!mzt_dialogs_handle_drop(ui, &data_drop, ipc, NULL) || ui->dlg.active != MZT_DLG_PLAYLIST_ACTION ||
+    if (!smoke_drop(ui, ipc, SDL_EVENT_DROP_BEGIN, NULL) ||
+        !smoke_drop(ui, ipc, SDL_EVENT_DROP_FILE, source_path) ||
+        !smoke_drop(ui, ipc, SDL_EVENT_DROP_COMPLETE, NULL) || ui->dlg.active != MZT_DLG_PLAYLIST_ACTION ||
         ui->dlg.pl_action != MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE ||
-        strcmp(p6_text_input_text(&ui->dlg.inputs[0]), source_path) != 0) goto done;
+        !smoke_drop(ui, ipc, SDL_EVENT_DROP_BEGIN, NULL) ||
+        !smoke_drop(ui, ipc, SDL_EVENT_DROP_FILE, playlist_path) ||
+        !smoke_drop(ui, ipc, SDL_EVENT_DROP_COMPLETE, NULL) ||
+        ui->dlg.active != MZT_DLG_PLAYLIST_ACTION ||
+        strcmp(p6_text_input_text(&ui->dlg.inputs[0]), source_path) != 0 ||
+        smoke_peer_drain(peer, ipc, wire, sizeof(wire))) goto done;
     send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     if (!strstr(wire, "\"ancestors\":0") || !strstr(wire, "\"store_generation\":\"fixture-gen\"")) goto done;
@@ -3243,6 +3316,7 @@ done:
     mzt_ui_destroy(ui);
     if (staged_file[0]) (void)unlink(staged_file);
     if (stage_path[0]) (void)rmdir(stage_path);
+    if (playlist_path[0]) (void)unlink(playlist_path);
     if (source_path[0]) (void)unlink(source_path);
     (void)rmdir(stage_root);
     return ok;

@@ -357,7 +357,7 @@ void mzt_dialogs_open_playlist_add(mzt_ui *ui, const mzt_playlist_info *playlist
 void mzt_dialogs_open_playlist_action(mzt_ui *ui, mzt_playlist_dialog_action action, const mzt_playlist_info *playlist,
                                       const mzt_playlist_track *track, const char *path, mzt_ipc *ipc, SDL_Window *win);
 void mzt_dialogs_playlist_query_changed(mzt_ui *ui, mzt_ipc *ipc);
-bool mzt_dialogs_handle_drop(mzt_ui *ui, const SDL_Event *event, mzt_ipc *ipc, SDL_Window *win);
+bool mzt_dialogs_handle_drop(mzt_ui *ui, const SDL_Event *event, mzt_ipc *ipc, SDL_Window *win, bool workspace);
 
 const char *mzt_dialog_title(mzt_dialog_id id);
 bool mzt_dialog_from_name(const char *name, mzt_dialog_id *out);

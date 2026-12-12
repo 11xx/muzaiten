@@ -121,7 +121,7 @@ bool mzt_native_picker_open(mzt_ui *ui, SDL_Window *win, int field, mzt_picker_k
     pthread_mutex_unlock(&picker.lock);
 
     static const SDL_DialogFileFilter playlists[] = {
-        {"Playlist files", "m3u;m3u8;pls;csv;txt;jsonl;xspf"},
+        {"Playlist files", "m3u;m3u8;pls;csv;txt;jsonl;ndjson;json;xspf"},
     };
     static const SDL_DialogFileFilter radio_profile[] = {{"Radio profiles", "json"}};
     if (kind == MZT_PICKER_RADIO_EXPORT) {
@@ -1115,10 +1115,42 @@ static bool window_state_event(const SDL_Event *ev, SDL_WindowID window_id) {
     }
 }
 
+static bool show_main_window(mzt_renderer *rnd, SDL_Window *win) {
+    /* Focus can be denied even when the compositor maps the window. */
+    if (!ush_desktop_show_raise(win) && (SDL_GetWindowFlags(win) & SDL_WINDOW_HIDDEN)) {
+        fprintf(stderr, "muzaiten-umber: could not show window: %s\n", SDL_GetError());
+        return false;
+    }
+    mzt_renderer_set_hidden(rnd, false);
+    return true;
+}
+
+static bool hide_to_tray(mzt_renderer *rnd, SDL_Window *win, mzt_ui *ui,
+                         mzt_window_state *state, bool persist_session, const mzt_tray *tray) {
+    if (!ush_tray_is_available(tray->item)) return false;
+    if (persist_session) {
+        capture_window_state(win, state);
+        mzt_ui_update_session(ui, state, mzt_now_ms(), true);
+    }
+    if (!SDL_HideWindow(win)) return false;
+    ush_drop_batch_cancel(&ui->drop);
+    mzt_renderer_set_hidden(rnd, true);
+    return true;
+}
+
 int main(int argc, char **argv) {
     double exec_start_ms = mzt_now_ms();
     cli_opts opts;
     if (!parse_args(argc, argv, &opts)) return 2;
+
+    const ush_desktop_app desktop = {
+        .name = MZT_DESKTOP_NAME, .id = MZT_DESKTOP_ID, .version = MUZAITEN_VERSION, .type = "mediaplayer",
+    };
+    ush_status prepared = ush_desktop_prepare(&desktop);
+    if (prepared != USH_OK) {
+        fprintf(stderr, "muzaiten-umber: desktop preparation failed (%d): %s\n", (int)prepared, SDL_GetError());
+        return 1;
+    }
 
     mzt_paths_cli pcli = {
         .data_dir = opts.data_dir,
@@ -1529,10 +1561,11 @@ int main(int argc, char **argv) {
     double last_caret_tick_ms = last_status_poll_ms;
     SDL_Window *win = mzt_renderer_window(rnd);
     SDL_WindowID main_win_id = win != NULL ? SDL_GetWindowID(win) : 0U;
+    ui->drop.window_id = main_win_id;
     if (persist_session && !restore_window) capture_window_state(win, &window_state);
     double refresh_hz = mzt_renderer_refresh_hz(rnd);
     umber_frame last_uf = {0};
-    mzt_tray *tray = mzt_tray_create(!opts.no_tray, true, mzt_ipc_owns_runtime(ipc));
+    mzt_tray tray = mzt_tray_create(win, !opts.no_tray, mzt_ipc_owns_runtime(ipc));
     ush_event_queue ev_q;
     memset(&ev_q, 0, sizeof(ev_q));
 
@@ -1618,8 +1651,17 @@ int main(int argc, char **argv) {
             }
 #endif
 
-            if (ev.type == SDL_EVENT_DROP_FILE && (ev.drop.windowID == main_win_id || ev.drop.windowID == 0U)) {
-                if (mzt_dialogs_handle_drop(ui, &ev, ipc, win)) dirty = true;
+            if (ev.type == SDL_EVENT_KEY_DOWN && ev.key.windowID == main_win_id &&
+                ev.key.key == SDLK_ESCAPE && ui->drop.collecting) {
+                ush_drop_batch_cancel(&ui->drop);
+                dirty = true;
+                continue;
+            }
+            if (ev.type == SDL_EVENT_DROP_BEGIN || ev.type == SDL_EVENT_DROP_POSITION ||
+                ev.type == SDL_EVENT_DROP_FILE || ev.type == SDL_EVENT_DROP_TEXT || ev.type == SDL_EVENT_DROP_COMPLETE) {
+                bool workspace = window_visible && mzt_renderer_is_drawable(rnd) &&
+                    !mzt_studio_bridge_active(studio) && !mzt_studio_bridge_pins_visible(studio);
+                if (mzt_dialogs_handle_drop(ui, &ev, ipc, win, workspace)) dirty = true;
                 continue;
             }
 
@@ -1637,17 +1679,8 @@ int main(int argc, char **argv) {
 
             if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
                 win != NULL && ev.window.windowID == main_win_id) {
-                if (mzt_tray_is_available(tray)) {
-                    if (persist_session) {
-                        capture_window_state(win, &window_state);
-                        mzt_ui_update_session(ui, &window_state, mzt_now_ms(), true);
-                    }
-                    SDL_HideWindow(win);
+                if (hide_to_tray(rnd, win, ui, &window_state, persist_session, &tray)) {
                     window_visible = false;
-                    mzt_renderer_set_hidden(rnd, true);
-                    const mzt_ipc_state *cst = mzt_ipc_get_state(ipc);
-                    mzt_tray_update(tray, false, cst->is_playing,
-                                    cst->current_artist, cst->current_title);
                     continue;
                 }
                 running = false;
@@ -1745,12 +1778,12 @@ int main(int argc, char **argv) {
             mzt_renderer_mark_ipc_ready(rnd);
         }
 
-        if (tray != NULL) {
-            mzt_tray_update(tray, window_visible, st->is_playing,
-                            st->current_artist, st->current_title);
+        if (tray.item != NULL) {
+            if (!opts.demo_fixture && st->hello_done && st->protocol_version >= 2 && !st->legacy_settings_requested)
+                (void)mzt_ipc_fetch_ui_legacy_settings(ipc);
             for (int iter = 0; iter < 32 && running; ++iter) {
                 int vol_delta = 0;
-                mzt_tray_action tact = mzt_tray_poll(tray, &vol_delta);
+                mzt_tray_action tact = mzt_tray_poll(&tray, &vol_delta);
                 if (vol_delta != 0) {
                     double nv = st->volume_percent + (double)vol_delta;
                     if (nv < 0.0) nv = 0.0;
@@ -1761,46 +1794,15 @@ int main(int argc, char **argv) {
                     break;
                 }
                 switch (tact) {
-                case MZT_TRAY_ACT_SHOW_TOGGLE:
-                    if (win != NULL) {
-                        if (window_visible) {
-                            if (persist_session) {
-                                capture_window_state(win, &window_state);
-                                mzt_ui_update_session(ui, &window_state, mzt_now_ms(), true);
-                            }
-                            SDL_HideWindow(win);
-                            window_visible = false;
-                            mzt_renderer_set_hidden(rnd, true);
-                        } else {
-                            SDL_ShowWindow(win);
-                            SDL_RaiseWindow(win);
-                            window_visible = true;
-                            mzt_renderer_set_hidden(rnd, false);
-                            dirty = true;
-                        }
-                    }
-                    break;
                 case MZT_TRAY_ACT_SHOW:
-                    if (win != NULL) {
-                        if (!window_visible) {
-                            SDL_ShowWindow(win);
-                            window_visible = true;
-                            mzt_renderer_set_hidden(rnd, false);
-                        }
-                        SDL_RaiseWindow(win);
+                    if (win && show_main_window(rnd, win)) {
+                        window_visible = true;
                         dirty = true;
                     }
                     break;
                 case MZT_TRAY_ACT_HIDE:
-                    if (win != NULL && window_visible) {
-                        if (persist_session) {
-                            capture_window_state(win, &window_state);
-                            mzt_ui_update_session(ui, &window_state, mzt_now_ms(), true);
-                        }
-                        SDL_HideWindow(win);
+                    if (win && window_visible && hide_to_tray(rnd, win, ui, &window_state, persist_session, &tray))
                         window_visible = false;
-                        mzt_renderer_set_hidden(rnd, true);
-                    }
                     break;
                 case MZT_TRAY_ACT_PLAY_PAUSE:
                     (void)mzt_ipc_play_pause(ipc);
@@ -1827,8 +1829,18 @@ int main(int argc, char **argv) {
                     break;
                 }
             }
+            /* Registration loss may arrive without a user action. */
+            if (running && !window_visible && !ush_tray_is_available(tray.item)) {
+                window_visible = show_main_window(rnd, win);
+                dirty = true;
+                if (!window_visible) {
+                    running = false;
+                    stop_runtime_on_quit = mzt_ipc_owns_runtime(ipc);
+                }
+            }
             if (running) {
-                mzt_tray_update(tray, window_visible, st->is_playing,
+                bool showing = window_visible && !(SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED);
+                mzt_tray_update(&tray, showing, st->tray_always_visible, st->is_playing,
                                 st->current_artist, st->current_title);
             }
         }
@@ -1853,7 +1865,7 @@ int main(int argc, char **argv) {
             struct pollfd pfds[2];
             nfds_t nfds = 0U;
             int ifd = mzt_ipc_fd(ipc);
-            int tfd = mzt_tray_fd(tray);
+            int tfd = ush_tray_fd(tray.item);
             if (ifd >= 0) {
                 pfds[nfds].fd = ifd;
                 pfds[nfds].events = POLLIN;
@@ -2089,7 +2101,7 @@ int main(int argc, char **argv) {
         (void)mzt_ipc_shutdown_runtime(ipc, 4500);
     }
     if (portal != NULL) ush_portal_close(portal);
-    mzt_tray_destroy(tray);
+    ush_tray_close(tray.item);
     mzt_ipc_destroy(ipc);
     mzt_studio_bridge_destroy(studio);
     mzt_ui_destroy(ui);

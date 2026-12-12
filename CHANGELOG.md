@@ -49,6 +49,13 @@
 
 ### Reliability
 
+- Umber uses the packaged desktop identity and allows display sleep during
+  playback. Closing hides the window only after successful tray registration.
+  Clicking the tray icon restores the window, and losing the tray brings a
+  hidden window back.
+- Umber checks the entire drop in Playlists before opening an import dialog.
+  Dropping multiple files gives a warning and leaves open dialogs intact.
+
 - Umber restores window geometry, table columns, selections, scroll positions,
   folded sections, and separate Library and System folders in Files. Session
   changes are saved after a short idle period. Responsive Column Options now
