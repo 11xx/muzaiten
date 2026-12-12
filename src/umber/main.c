@@ -1,3 +1,4 @@
+#include "desktop_control.h"
 #include "ipc.h"
 #include "layout_config.h"
 #include "mzt_paths.h"
@@ -1176,11 +1177,15 @@ int main(int argc, char **argv) {
         SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
     }
 
-    mzt_session_state session;
-    bool has_session = mzt_session_load(&paths, &session);
     const char *video_hint = SDL_GetHint(SDL_HINT_VIDEO_DRIVER);
     if (video_hint == NULL) video_hint = getenv("SDL_VIDEODRIVER");
     bool persist_session = !offscreen_only && !opts.demo_fixture && !headless_video_driver(video_hint);
+    if (persist_session && (!opts.socket_path || !*opts.socket_path)) {
+        mzt_desktop_result result = mzt_desktop_acquire(&paths);
+        if (result != MZT_DESKTOP_OWNER) return result == MZT_DESKTOP_RAISED ? 0 : 1;
+    }
+    mzt_session_state session;
+    bool has_session = mzt_session_load(&paths, &session);
     bool restore_window = persist_session && has_session && !opts.has_window_size;
     mzt_window_state window_state = {.w = opts.width, .h = opts.height};
     if (restore_window) {
@@ -1776,6 +1781,12 @@ int main(int argc, char **argv) {
         const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
         if (st->initial_status_done && st->initial_queue_done) {
             mzt_renderer_mark_ipc_ready(rnd);
+        }
+
+        if (mzt_desktop_dispatch(win, st->store_generation)) {
+            window_visible = true;
+            mzt_renderer_set_hidden(rnd, false);
+            dirty = true;
         }
 
         if (tray.item != NULL) {

@@ -56,6 +56,9 @@
 - Umber checks the entire drop in Playlists before opening an import dialog.
   Dropping multiple files gives a warning and leaves open dialogs intact.
 
+- Launching Umber again shows the existing desktop for the same profile,
+  including a minimized or tray-hidden window. Set
+  `MUZAITEN_REFUSE_SECOND_INSTANCE=1` to fail the second launch instead.
 - Umber restores window geometry, table columns, selections, scroll positions,
   folded sections, and separate Library and System folders in Files. Session
   changes are saved after a short idle period. Responsive Column Options now

@@ -1618,6 +1618,7 @@ if(MUZAITEN_BUILD_UMBER)
     add_executable(muzaiten-umber
         src/umber/sha1.c
         src/umber/sha256.c
+        src/umber/desktop_control.c
         src/umber/json.c
         src/umber/mzt_paths.c
         src/umber/mzt_columns.c

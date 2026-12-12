@@ -134,7 +134,10 @@ trap - EXIT
 - `MUZAITEN_AUDIO_SINK=fakesink` selects a clock-synchronized null output for
   this launch. The saved output configuration applies to subsequent launches.
   `MUZAITEN_REFUSE_SECOND_INSTANCE=1` makes a second launch fail when the
-  profile is owned. By default it raises the running window.
+  profile has a desktop owner. By default it raises the running window.
+  This applies to ordinary Qt and Umber launches. A headless runtime alone
+  leaves room for a desktop. See [Umber activation and explicit clients](umber.md#desktop-activation)
+  for exceptions and the limits of Umber desktop control.
 
 ### Navigate and inspect the desktop
 

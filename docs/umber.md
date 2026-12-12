@@ -40,6 +40,32 @@ Invalid frontend values exit with code `2` without falling back; `--ui` is strip
 
 From the resolved state directory, `muzaiten-umber` computes the profile's `AF_UNIX` runtime socket (`$XDG_RUNTIME_DIR/muzaiten-<sha1[0..8]>.sock`). When no runtime is listening on that socket (and neither `--no-start-runtime` nor an explicit `--socket` path is set), `muzaiten-umber` automatically spawns a detached sibling `muzaiten-runtime` located next to its own executable (falling back to `PATH`), waits for readiness, and attaches.
 
+### Desktop activation
+
+An ordinary graphical launch checks for a desktop owner before opening a window
+or starting a runtime. Launching again against the same resolved state directory
+asks the existing Umber or Qt desktop to show, restore and raise its window.
+The second process exits successfully when the owner accepts the request.
+The window manager decides whether to grant focus. Startup options such as
+`--view` are not forwarded. Set `MUZAITEN_REFUSE_SECOND_INSTANCE=1` to exit
+with code 1 without disturbing the owner. An unreachable owner or a rejected
+request also causes a nonzero exit.
+
+Different state directories have independent owners. A headless runtime can
+serve the first desktop and additional clients. For another independent Umber
+client, pass `--socket PATH` or `--runtime-socket PATH` explicitly.
+`--no-start-runtime` alone still checks for an existing desktop. Demo fixtures,
+captures, frame dumps, benchmarks, smoke checks and explicit SDL `dummy` or
+`offscreen` drivers bypass desktop ownership.
+
+Umber shares Qt's `desktop.lock` and per-profile control socket. It accepts
+only a single `raise` request per connection. Desktop inspection, navigation,
+timing and quit commands require Qt. A raise must match the owner's runtime
+generation. For [selected stores](state-and-paths.md#store-generation), an
+Umber launcher resolving a selection pointer uses `muzaiten runtime status --json`
+from the sibling CLI or `PATH` to verify the generation. Activation fails if
+the selection cannot be verified.
+
 ### System tray and shutdown lifecycle
 
 Umber uses the packaged Muzaiten desktop identity and icon. It allows display
