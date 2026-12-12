@@ -1409,6 +1409,12 @@ set_tests_properties(test_runtime_ipc_v2 PROPERTIES
     ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=$<TARGET_FILE:muzaiten-runtime>;MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
+# Cross the compact-page threshold so that the first scan cannot rely on
+# materializing every track to obtain its title and sort key.
+add_test(NAME test_library_compact_restart COMMAND test_runtime_ipc_v2 libraryProjectionAcrossRestarts)
+set_tests_properties(test_library_compact_restart PROPERTIES TIMEOUT 120
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=$<TARGET_FILE:muzaiten-runtime>;MUZAITEN_DEMO_SILENT_AUDIO=1;MUZAITEN_LIBRARY_SCALE=2100")
+
 add_executable(test_startup_stall_regression test_startup_stall_regression.cpp)
 add_dependencies(test_startup_stall_regression muzaiten-runtime)
 target_include_directories(test_startup_stall_regression PRIVATE ../src)
@@ -1540,6 +1546,13 @@ target_include_directories(test_history_affinity_projection PRIVATE ../src)
 target_link_libraries(test_history_affinity_projection PRIVATE testlib::reco testlib::search testlib::domain testlib::musicdata Qt6::Core Qt6::Test)
 target_compile_features(test_history_affinity_projection PRIVATE cxx_std_26)
 add_test(NAME test_history_affinity_projection COMMAND test_history_affinity_projection)
+
+add_executable(test_local_catalogue_browse_scale test_local_catalogue_browse_scale.cpp)
+target_include_directories(test_local_catalogue_browse_scale PRIVATE ../src)
+target_link_libraries(test_local_catalogue_browse_scale PRIVATE testlib::runtime testlib::domain testlib::musicdata testlib::core Qt6::Core Qt6::Test ${MUZAITEN_SQLITE_TARGET})
+target_compile_features(test_local_catalogue_browse_scale PRIVATE cxx_std_26)
+add_test(NAME test_local_catalogue_browse_scale COMMAND test_local_catalogue_browse_scale
+    highMetadataBrowseInvariants rejectTrailingEvidence)
 
 add_subdirectory(p4)
 

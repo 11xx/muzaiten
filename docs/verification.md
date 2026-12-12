@@ -149,6 +149,8 @@ mix unique and repeated data to produce roughly 3 KiB of raw metadata per
 track with realistic compression. The check reads the index after browsing, adds one
 track, then compares the changed page with a fresh process. No search request
 is needed. The default sample adds 56 files to the four reference tracks.
+The separate `test_library_compact_restart` case adds 2,100 files to exercise
+title sorting and pagination before and after index publication.
 Set `MUZAITEN_LIBRARY_SCALE` to an integer from 1 through 100000 for a larger
 sample. A larger disk-backed fixture can use a writable directory in the
 build tree as `TMPDIR` inside the test session. Storage latency affects scanner
@@ -166,6 +168,19 @@ startup. Neither measures desktop input latency. To measure that separately,
 start the clock at launcher invocation, wait for visible Library rows through
 the [agent protocol](umber.md#accessibility-and-local-automation) and confirm
 that a row accepts focus. Record new and attached runtimes separately.
+
+For a large catalogue without audio-file scan setup, the optional Core
+benchmark seeds 98,831 captures plus additional placements, scanner slots,
+edition metadata and recording evidence. Choose an empty working directory
+inside the writable build tree. Repeat with the same directory to reuse the
+generated database. Compare digests only for identical inputs and grouping.
+This test measures browse construction, excluding runtime and desktop startup.
+
+```sh
+cmake --build build --target test_local_catalogue_browse_scale
+tools/test-session build env MUZAITEN_BROWSE_BENCH_DIR="$PWD/build/browse-scale" \
+  build/tests/test_local_catalogue_browse_scale fullScaleBenchmarkIfRequested
+```
 
 Both Qt startup checks launch the desktop against 1,500 synthetic recordings. A
 Qt test driver observes the main window paint, clicks the visible Queue button,
