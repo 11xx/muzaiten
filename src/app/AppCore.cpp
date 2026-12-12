@@ -433,6 +433,40 @@ QJsonObject trackJson(const Track &track, int index = -1, const RuntimeIpcV2::Tr
     return RuntimeIpcV2::trackToJson(track, index, ctx);
 }
 
+bool admittedCoreTrack(const Track &track)
+{
+    return track.hasServiceSource() || track.localFile.has_value()
+        || track.localCatalogue.has_value() || track.mpdCatalogue
+        || !track.queueOccurrenceBody.isEmpty();
+}
+
+// A sync row identifies a live occurrence. Its display fields cannot reconstruct
+// the private catalogue, service routing or queue data needed for playback.
+bool resolveQueueOccurrences(const QJsonArray &rows, const QVector<Track> &queue, QVector<Track> &out)
+{
+    QHash<QString, const Track *> remaining;
+    remaining.reserve(queue.size());
+    for (const Track &track : queue) {
+        if (!track.queueOccurrenceId.isEmpty()) remaining.insert(track.queueOccurrenceId, &track);
+    }
+    out.reserve(rows.size());
+    for (const auto &row : rows) {
+        const auto requested = row.toObject();
+        const auto *track = remaining.take(requested.value(QStringLiteral("occurrence_id")).toString());
+        if (!track || track->path.isEmpty() || requested.value(QStringLiteral("path")) != track->path)
+            return false;
+        const auto live = trackJson(*track);
+        for (const auto &key : {QStringLiteral("portable"), QStringLiteral("source_file"),
+                                QStringLiteral("source_version"), QStringLiteral("source_album"),
+                                QStringLiteral("source_track"), QStringLiteral("extension_connection_id"),
+                                QStringLiteral("extension_id")}) {
+            if (requested.contains(key) && requested.value(key) != live.value(key)) return false;
+        }
+        out.append(*track);
+    }
+    return true;
+}
+
 QJsonArray reasonComponentsJson(const QList<TrackScorer::Component> &components)
 {
     QJsonArray array;
@@ -597,11 +631,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         return resolution.preferredPath;
     });
     if (scanner) {
-        m_player->setTrackGuard([](const Track &track) {
-            return track.hasServiceSource() || track.localFile.has_value()
-                || track.localCatalogue.has_value() || track.mpdCatalogue
-                || !track.queueOccurrenceBody.isEmpty();
-        });
+        m_player->setTrackGuard(admittedCoreTrack);
     }
     m_player->setRandomTrackProvider([this](int count, const QSet<QString> &excludePaths) {
         return radioSources().randomTracks(count, excludePaths);
@@ -9255,22 +9285,37 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
     }
     if (command == QLatin1String("queue-replace")) {
         const bool derived = args.value(QStringLiteral("derived")).toBool(false);
+        QVector<Track> tracks;
         if (derived) {
-            if (!args.contains(QStringLiteral("expected_queue_revision"))) {
+            const auto expected = args.value(QStringLiteral("expected_queue_revision"));
+            if (expected.isUndefined()) {
                 return error(QStringLiteral("Derived queue replacement requires a queue revision precondition"),
                              QStringLiteral("missing-precondition"));
             }
-            const quint64 expectedRev = static_cast<quint64>(std::max<qint64>(0, args.value(QStringLiteral("expected_queue_revision")).toInteger(-1)));
-            if (expectedRev != m_player->queueRevision()) {
+            if (!queuePrecondition(args).isEmpty()
+                || expected.toInteger(-1) != static_cast<qint64>(m_player->queueRevision())) {
                 return error(QStringLiteral("The queue changed before the derived replacement was applied"),
                              QStringLiteral("stale-precondition"));
             }
+            if (args.contains(QStringLiteral("tracks"))) {
+                const auto rows = args.value(QStringLiteral("tracks"));
+                if (!rows.isArray() || args.contains(QStringLiteral("paths"))
+                    || !resolveQueueOccurrences(rows.toArray(), m_player->queue(), tracks)) {
+                    return error(QStringLiteral("Expected unique current queue occurrences with matching sources"),
+                                 QStringLiteral("invalid-request"));
+                }
+            } else if (const QString err = parseTracksArg(args, tracks, true); !err.isEmpty()) {
+                return error(err, QStringLiteral("invalid-request"));
+            }
+            if (m_coreScanStore && !std::ranges::all_of(tracks, admittedCoreTrack)) {
+                return error(QStringLiteral("A requested track cannot be queued"), QStringLiteral("invalid-request"));
+            }
+        } else {
+            if (args.contains(QStringLiteral("tracks")) || args.contains(QStringLiteral("paths"))) {
+                if (const QString err = parseTracksArg(args, tracks); !err.isEmpty()) return error(err);
+            }
+            hydrateExtensionTracks(tracks);
         }
-        QVector<Track> tracks;
-        if (args.contains(QStringLiteral("tracks")) || args.contains(QStringLiteral("paths"))) {
-            if (const QString err = parseTracksArg(args, tracks); !err.isEmpty()) return error(err);
-        }
-        hydrateExtensionTracks(tracks);
         const int idx = args.value(QStringLiteral("index")).toInt(-1);
         const int boundary = args.value(QStringLiteral("boundary")).toInt(-1);
         const bool recordUndo = args.value(QStringLiteral("record_undo")).toBool(true);

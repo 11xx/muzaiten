@@ -990,6 +990,9 @@
 
 - Refuse stale moves, incomplete Queue and playlist pastes, partial Search
   batches and attempts to replace the Queue with an unavailable playlist.
+- Keep the playing copy of a repeated track when a runtime client edits
+  the queue using its occurrence IDs. Reject incomplete derived replacements
+  before changing the queue.
 - Preserve the selected skin when reopening and saving a workspace.
 - `muzaiten gui --help` distinguishes shared options from Qt-only and
   Umber-only options and explains when each desktop starts a runtime.

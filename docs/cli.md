@@ -524,6 +524,14 @@ The same track keys appear in `status --json` for the current track and in
 occurrence ID. Pass the revision from the queue reply to refuse a jump if the queue
 changed.
 
+Runtime IPC clients can use `queue-replace` with `derived: true` and the
+current `expected_queue_revision`. Supply one array. Use `tracks` from
+`sync` to retain or reorder occurrences. Each occurrence must still be
+present, appear once and match its source. A retained playing occurrence
+takes precedence over the index hint. Use `paths` for fresh local rows.
+An explicit empty array clears the queue. If any row fails validation,
+the queue and its undo history stay intact.
+
 The standalone headless runtime executable `muzaiten-runtime` serves the same
 profile runtime IPC socket without linking `Qt6Widgets` or `Qt6Gui`, honors the
 shared profile flags (`--state-root`, `--data-dir`, `--state-dir`, `--cache-dir`,

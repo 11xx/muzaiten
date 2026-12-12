@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import unittest
+import wave
 from urllib.parse import parse_qs
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -616,6 +617,93 @@ os._exit(0)
             with prep.connect(case.history) as db:
                 self.assertEqual(db.execute("SELECT sent FROM listen_deliveries WHERE listen_id=32 "
                                             "AND destination_id=?", (b,)).fetchone(), (0,))
+
+    def test_derived_queue_replacement(self):
+        with cutover.LegacyCutover().fixture() as case:
+            with prep.connect(case.library) as db, db:
+                db.execute("INSERT INTO app_settings VALUES('scrobble.offline','true','2026-01-01')")
+            gen = case.prepare("derived-queue")["generation"]
+            self.assertEqual(case.cutover("confirm")["selected"], gen)
+            media = case.root / "audio"
+            media.mkdir()
+            a, b, p, x = paths = [str(media / f"{name}.wav") for name in "ABPX"]
+            for path in paths:
+                with wave.open(path, "wb") as audio:
+                    audio.setparams((1, 2, 44100, 0, "NONE", ""))
+                    audio.writeframes(b"\x11\x00" * 44100 * 30)
+
+            with history_client(case, dict(case.selected(), MUZAITEN_DEMO_SILENT_AUDIO="1")) as request:
+                def ok(command, **args):
+                    reply = request(command, **args)
+                    self.assertTrue(reply["ok"], reply)
+                    return reply
+
+                def ids(state):
+                    return [row["occurrence_id"] for row in state["tracks"]]
+
+                ok("library-roots-add", path=str(media), scan_enabled=True, library_enabled=True)
+                ok("library-scan-start")
+                wait_for(lambda: not (s := ok("library-scan-status"))["running"]
+                         and isinstance(s.get("last_outcome"), dict))
+                playlist = ok("playlist-create", name="twins", paths=[a, b, a, p])["core_id"]
+                ok("playlist-play", core_id=playlist, index=2)
+                wait_for(lambda: ok("sync")["status"]["timebase"]["state"] == "playing")
+                seed = ok("sync")
+                rows = seed["tracks"]
+                self.assertEqual([row["path"] for row in rows], [a, b, a, p])
+                self.assertEqual(len(set(ids(seed))), 4)
+                instance = seed["status"]["play_instance_id"]
+                self.assertTrue(instance)
+                ok("queue-append", paths=[x])
+                before = ok("sync")
+                self.assertEqual(ids(before)[:4], ids(seed))
+                self.assertEqual(len(ids(before)), 5)
+                history = ok("queue-history")["entries"]
+                basis = dict(derived=True, expected_queue_revision=before["revision"])
+
+                def assert_playing(state, expected):
+                    self.assertEqual(ids(state), ids(expected))
+                    self.assertEqual(state["index"], 2)
+                    self.assertEqual(state["status"]["portable"]["occurrence_id"], ids(seed)[2])
+                    self.assertEqual(state["status"]["play_instance_id"], instance)
+                    self.assertEqual(state["status"]["timebase"]["state"], "playing")
+
+                missing = request("queue-replace", derived=True, tracks=rows)
+                self.assertEqual(missing["code"], "missing-precondition")
+                stale = request("queue-replace", derived=True, tracks=rows, expected_queue_revision=seed["revision"])
+                self.assertEqual(stale["code"], "stale-precondition")
+                for bad in (dict(tracks=rows, expected_queue_revision=None),
+                            dict(tracks=rows, revision=seed["revision"]),
+                            dict(paths=[a, str(media / "absent.wav")]), dict(paths=[a, ""]),
+                            dict(tracks=[rows[0], {"path": "/absent"}]),
+                            dict(tracks=[rows[0], rows[0]]), dict(tracks=[rows[0] | {"path": b}]),
+                            dict(tracks=[rows[0] | {"source_file": "other"}]),
+                            dict(tracks=[rows[0] | {"portable": rows[2]["portable"]}]),
+                            dict(tracks=[rows[0] | {"occurrence_id": "unknown"}]),
+                            dict(tracks=[], paths=[a]), dict(tracks=None), {}):
+                    with self.subTest(bad=bad):
+                        self.assertFalse(request("queue-replace", **(basis | bad))["ok"])
+                        unchanged = ok("sync")
+                        self.assertEqual(unchanged["revision"], before["revision"])
+                        assert_playing(unchanged, before)
+                        self.assertEqual(ok("queue-history")["entries"], history)
+
+                ok("queue-replace", tracks=rows, index=0, **basis)
+                after = ok("sync")
+                assert_playing(after, seed)
+                self.assertEqual([row["portable"] for row in after["tracks"]], [row["portable"] for row in rows])
+                self.assertTrue(ok("queue-undo")["applied"])
+                assert_playing(ok("sync"), before)
+                ok("stop")
+
+                for edit, expected in ((dict(paths=[b, a]), [b, a]), (dict(tracks=[]), []),
+                                       (dict(paths=[a]), [a]), (dict(paths=[]), [])):
+                    ok("queue-replace", derived=True, expected_queue_revision=ok("sync")["revision"], **edit)
+                    self.assertEqual([row["path"] for row in ok("sync")["tracks"]], expected)
+                ok("queue-replace", paths=[a, b])
+                self.assertEqual([row["path"] for row in ok("sync")["tracks"]], [a, b])
+                ok("queue-replace")
+                self.assertEqual(ok("sync")["tracks"], [])
 
     def test_queue_selected_listens(self):
         a, b, c = IDS[:3]
