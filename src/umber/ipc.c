@@ -266,6 +266,7 @@ struct mzt_ipc {
     const mzt_paths *paths;
 
     bool shutdown_reply_done;
+    bool shutdown_reply_clean;
     bool verbose;
 
     /* Demo mode local undo stack snapshot (single-level toggle for offline smoke). */
@@ -580,17 +581,19 @@ static bool spawn_runtime(const char *bin_path, const mzt_paths_cli *cli,
     return true;
 }
 
-static void reap_runtime(mzt_ipc *c, bool terminate) {
+static bool reap_runtime(mzt_ipc *c, bool terminate) {
     pid_t pid = c->spawned_runtime_pid;
-    if (pid <= 0) return;
+    if (pid <= 0) return true;
     c->spawned_runtime_pid = 0;
     /* Keep the desktop lease through profile release. Allow the runtime its
      * eight-second shutdown watchdog even after a failed handshake. */
     double start = ipc_now_ms();
     bool signaled = false;
     for (;;) {
-        pid_t rc = waitpid(pid, NULL, WNOHANG);
-        if (rc == pid || (rc < 0 && errno != EINTR)) return;
+        int status;
+        pid_t rc = waitpid(pid, &status, WNOHANG);
+        if (rc == pid) return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        if (rc < 0 && errno != EINTR) return false;
         if (rc < 0) continue;
         double elapsed = ipc_now_ms() - start;
         if (!signaled && (terminate || elapsed > 500)) {
@@ -599,7 +602,7 @@ static void reap_runtime(mzt_ipc *c, bool terminate) {
         }
         /* The store owner controls its shutdown watchdog. A slow commit
          * must never be forcibly interrupted by a desktop timeout. */
-        if (elapsed > 9500) return;
+        if (elapsed > 9500) return false;
         sleep_ms(8);
     }
 }
@@ -673,6 +676,7 @@ bool mzt_ipc_shutdown_runtime(mzt_ipc *c, int timeout_ms) {
     if (c->starting) return false;
 
     c->shutdown_reply_done = false;
+    c->shutdown_reply_clean = false;
     bool sent = false;
     if (c->fd >= 0) {
         sent = send_json_line(c, "{\"command\":\"runtime-shutdown\",\"args\":{\"wait\":true}}",
@@ -686,9 +690,9 @@ bool mzt_ipc_shutdown_runtime(mzt_ipc *c, int timeout_ms) {
         if (step < 1) step = 1;
         mzt_ipc_poll(c, step);
     }
-    bool clean_ok = c->shutdown_reply_done || (sent && c->fd < 0);
-    reap_runtime(c, !clean_ok);
-    return clean_ok;
+    bool finished = c->shutdown_reply_done || (sent && c->fd < 0);
+    bool exited = reap_runtime(c, !finished);
+    return exited && c->shutdown_reply_clean;
 }
 
 static bool push_pending_full(mzt_ipc *c, uint64_t req_id, req_kind kind, int offset, int limit,
@@ -2543,6 +2547,10 @@ static void apply_lib_tracks_reply(mzt_ipc *c, const pending_req *pr, const mzt_
         return;
     }
     size_t n = mzt_json_len(arr);
+    if (!append && (mzt_json_num(mzt_json_get(msg, "offset"), -1) != 0 ||
+                    mzt_json_num(mzt_json_get(msg, "total_count"), -1) < (double)n ||
+                    (!n && s->lib_track_total != 0)))
+        s->startup_reply_invalid = true;
     size_t base = 0U;
     if (append) {
         if ((size_t)pr->req_offset != s->lib_track_count) {
@@ -2561,7 +2569,9 @@ static void apply_lib_tracks_reply(mzt_ipc *c, const pending_req *pr, const mzt_
     }
     s->lib_track_count = need;
     for (size_t i = 0; i < n; ++i) {
-        parse_track_obj(mzt_json_at(arr, i), (int)(base + i), &s->lib_tracks[base + i]);
+        const mzt_json *track = mzt_json_at(arr, i);
+        if (!track || track->type != MZT_JSON_OBJECT || !mzt_json_len(track)) s->startup_reply_invalid = true;
+        parse_track_obj(track, (int)(base + i), &s->lib_tracks[base + i]);
     }
     s->lib_tracks_loaded = true;
     if (!append) s->lib_tracks_received = true;
@@ -6032,6 +6042,20 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
     mzt_read_scope scope = read_scope(pr.kind);
     if (scope != MZT_READ_SCOPE_NONE && req_id != 0ULL && req_id != c->read_request_id[scope]) return true;
     bool ok = mzt_json_bool(j_ok, false);
+    /* A startup measurement needs explicit v2 acknowledgements even when
+     * the interactive client can tolerate missing fields from older peers. */
+    if (pr.kind == REQ_HELLO || pr.kind == REQ_SUBSCRIBE ||
+        (pr.kind == REQ_STATUS && !s->initial_status_done) ||
+        (pr.kind == REQ_QUEUE && !s->initial_queue_done) ||
+        (pr.kind == REQ_LIB_TRACKS && !pr.req_offset)) {
+        const mzt_json *tracks = mzt_json_get(msg, "tracks");
+        if (!ok || !req_id ||
+            (pr.kind == REQ_HELLO && mzt_json_num(mzt_json_get(msg, "protocol_version"), 0) != 2) ||
+            (pr.kind == REQ_SUBSCRIBE && !mzt_json_bool(mzt_json_get(msg, "subscribed"), false)) ||
+            (pr.kind == REQ_STATUS && !*mzt_json_str(mzt_json_get(mzt_json_get(msg, "playback"), "state"), "")) ||
+            ((pr.kind == REQ_QUEUE || pr.kind == REQ_LIB_TRACKS) && (!tracks || tracks->type != MZT_JSON_ARRAY)))
+            s->startup_reply_invalid = true;
+    }
     if (pr.kind == REQ_FILES_LIST && !ok) s->files_read = MZT_READ_ERROR;
     if (scope != MZT_READ_SCOPE_NONE) {
         mzt_read_failure *failure = &s->read_failures[scope];
@@ -6102,6 +6126,8 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
     if (pr.kind == REQ_ANALYSIS_STATUS) s->analysis_status_pending = false;
     if (pr.kind == REQ_RUNTIME_SHUTDOWN) {
         c->shutdown_reply_done = true;
+        c->shutdown_reply_clean = ok && mzt_json_bool(mzt_json_get(msg, "drained"), false) &&
+                                  mzt_json_bool(mzt_json_get(msg, "clean"), false);
     }
     if (pr.kind == REQ_WORKFLOW) {
         if (pr.req_offset >= 0 && pr.req_offset < MZT_WORKFLOW_COUNT) {
@@ -7369,6 +7395,7 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.conn = MZT_CONN_CONNECTED;
     c->st.last_error[0] = '\0';
     c->st.subscribed = false;
+    c->st.startup_reply_invalid = false;
     c->st.initial_status_done = false;
     if (c->spawned_runtime_pid > 0) {
         /* A concurrent profile owner may have won the socket. */

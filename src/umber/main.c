@@ -193,6 +193,14 @@ bool mzt_native_picker_apply(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
     }
     p6_text_input *input = picker_input(ui, &picker.target);
     bool handled = input != NULL;
+    /* A folder chooser returns an existing parent. Restore needs a new
+     * child path, which stays editable until the explicit restore action. */
+    if (handled && !picker.failed && picker.target.field == 1 && ui->dlg.active == MZT_DLG_CHECKPOINT_RESTORE) {
+        size_t n = strlen(picker.path);
+        const char *suffix = n && picker.path[n - 1] == '/' ? "muzaiten-restored" : "/muzaiten-restored";
+        if (!n || strlen(suffix) >= sizeof(picker.path) - n) picker.failed = true;
+        else memcpy(picker.path + n, suffix, strlen(suffix) + 1);
+    }
     if (handled && (picker.failed || !p6_text_input_set_text(input, picker.path))) {
         if (picker.target.field < 0) {
             snprintf(ui->auth_notice, sizeof(ui->auth_notice), "Could not select a path. Enter it here.");
@@ -272,7 +280,12 @@ typedef struct cli_opts {
     const char *cache_dir;
     const char *config_dir;
     bool dev_state;
+    bool attach_runtime;
+    bool start_runtime;
     bool no_start_runtime;
+    bool startup_probe;
+    bool probe_input;
+    bool tray;
     bool no_tray;
     const char *offscreen_shot;
     const char *dump_umbf;
@@ -328,6 +341,11 @@ static void print_usage(const char *prog) {
             "  --cache-dir <dir>                 Override Muzaiten cache directory\n"
             "  --config-dir <dir>                Override Muzaiten config directory\n"
             "  --dev-state                       Use <cwd>/dev-state profile root\n"
+            "  --attach-runtime                  Require a running profile runtime\n"
+            "  --start-runtime                   With --attach-runtime start a missing profile runtime\n"
+            "  --startup-probe                   Measure interactive startup and exit as JSON\n"
+            "  --input                           Exercise pointer input during a startup probe\n"
+            "  --tray                            Request a StatusNotifierItem system tray icon\n"
             "  --no-start-runtime                Do not auto-spawn sibling muzaiten-runtime\n"
             "  --no-tray                         Disable StatusNotifierItem system tray icon\n"
             "  --protocol <absolute-path>        Serve local agent requests in a private directory\n"
@@ -410,28 +428,48 @@ static bool parse_args(int argc, char **argv, cli_opts *o) {
         o->verbose = true;
     }
 
+    const struct {
+        const char *name;
+        const char **value;
+    } paths[] = {
+        {"--socket", &o->socket_path}, {"--runtime-socket", &o->socket_path},
+        {"--state-root", &o->state_root}, {"--data-dir", &o->data_dir},
+        {"--state-dir", &o->state_dir}, {"--cache-dir", &o->cache_dir}, {"--config-dir", &o->config_dir},
+    };
     for (int i = 1; i < argc; ++i) {
         const char *a = argv[i];
+        bool path = false;
+        for (size_t j = 0; j < SDL_arraysize(paths); ++j) {
+            size_t len = strlen(paths[j].name);
+            if (strncmp(a, paths[j].name, len) || (a[len] && a[len] != '=')) continue;
+            const char *value = a[len] ? a + len + 1 : (++i < argc ? argv[i] : NULL);
+            if (!value || !*value) {
+                fprintf(stderr, "%s requires a path\n", paths[j].name);
+                return false;
+            }
+            *paths[j].value = value;
+            path = true;
+            break;
+        }
+        if (path) continue;
         if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
             print_usage(argv[0]);
             exit(0);
         } else if (strcmp(a, "--version") == 0) {
             printf("muzaiten-umber %s\n", MUZAITEN_VERSION);
             exit(0);
-        } else if ((strcmp(a, "--socket") == 0 || strcmp(a, "--runtime-socket") == 0) && i + 1 < argc) {
-            o->socket_path = argv[++i];
-        } else if (strcmp(a, "--state-root") == 0 && i + 1 < argc) {
-            o->state_root = argv[++i];
-        } else if (strcmp(a, "--data-dir") == 0 && i + 1 < argc) {
-            o->data_dir = argv[++i];
-        } else if (strcmp(a, "--state-dir") == 0 && i + 1 < argc) {
-            o->state_dir = argv[++i];
-        } else if (strcmp(a, "--cache-dir") == 0 && i + 1 < argc) {
-            o->cache_dir = argv[++i];
-        } else if (strcmp(a, "--config-dir") == 0 && i + 1 < argc) {
-            o->config_dir = argv[++i];
         } else if (strcmp(a, "--dev-state") == 0) {
             o->dev_state = true;
+        } else if (strcmp(a, "--attach-runtime") == 0) {
+            o->attach_runtime = true;
+        } else if (strcmp(a, "--start-runtime") == 0) {
+            o->start_runtime = true;
+        } else if (strcmp(a, "--startup-probe") == 0) {
+            o->startup_probe = true;
+        } else if (strcmp(a, "--input") == 0) {
+            o->probe_input = true;
+        } else if (strcmp(a, "--tray") == 0) {
+            o->tray = true;
         } else if (strcmp(a, "--no-start-runtime") == 0) {
             o->no_start_runtime = true;
         } else if (strcmp(a, "--protocol") == 0) {
@@ -628,6 +666,15 @@ static bool parse_args(int argc, char **argv, cli_opts *o) {
             return false;
         }
     }
+    if (o->start_runtime && (!o->attach_runtime || o->no_start_runtime)) {
+        fprintf(stderr, "--start-runtime requires --attach-runtime and conflicts with --no-start-runtime\n");
+        return false;
+    }
+    if (o->probe_input && !o->startup_probe) {
+        fprintf(stderr, "--input requires --startup-probe\n");
+        return false;
+    }
+    if (o->startup_probe) o->timing = false;
     if (o->width < 320) o->width = 320;
     if (o->height < 240) o->height = 240;
     return true;
@@ -1226,11 +1273,78 @@ static bool hide_to_tray(mzt_renderer *rnd, SDL_Window *win, mzt_ui *ui,
     return true;
 }
 
-int main(int argc, char **argv) {
-    double exec_start_ms = mzt_now_ms();
-    cli_opts opts;
-    if (!parse_args(argc, argv, &opts)) return 2;
+/* The CLI owns detached startup and profile selection. An explicitly started
+ * service survives desktop exit, unlike a child owned by the desktop. */
+static bool start_standalone_runtime(const mzt_paths_cli *profile) {
+    char cli[PATH_MAX];
+    const char *base = SDL_GetBasePath();
+    if (!base || snprintf(cli, sizeof(cli), "%smuzaiten", base) >= (int)sizeof(cli)) return false;
+    const char *args[18] = {cli, "runtime", "start", "--wait", "--json"};
+    size_t n = 5;
+    const char *names[] = {"--state-root", "--data-dir", "--state-dir", "--cache-dir", "--config-dir"};
+    const char *values[] = {profile->state_root, profile->data_dir, profile->state_dir,
+                            profile->cache_dir, profile->config_dir};
+    for (size_t i = 0; i < SDL_arraysize(names); ++i) {
+        if (!values[i]) continue;
+        args[n++] = names[i];
+        args[n++] = values[i];
+    }
+    if (profile->dev_state) args[n++] = "--dev-state";
+    args[n] = NULL;
+    SDL_Process *process = SDL_CreateProcess(args, true);
+    if (!process) return false;
+    int code = -1;
+    size_t size = 0;
+    char *reply = SDL_ReadProcess(process, &size, &code);
+    SDL_DestroyProcess(process);
+    SDL_free(reply);
+    return code == 0;
+}
 
+/* Distinguish synthetic motion from real, pen and touch pointer traffic. */
+static const SDL_MouseID probe_mouse = UINT32_MAX - 2U;
+
+typedef struct startup_probe {
+    double first_frame, event_loop, runtime_ready, meaningful, input_handled;
+    bool complete;
+} startup_probe;
+
+static bool runtime_confirmed(const mzt_ipc_state *st) {
+    const mzt_json *info = st->workflows[MZT_WORKFLOW_RUNTIME_INFO].data;
+    return mzt_json_u64(mzt_json_get(info, "request_id"), 0) > 0 &&
+           mzt_json_bool(mzt_json_get(info, "ok"), false) &&
+           mzt_json_bool(mzt_json_get(info, "headless"), false) &&
+           mzt_json_bool(mzt_json_get(info, "startup_complete"), false) &&
+           mzt_json_num(mzt_json_get(info, "protocol_version"), 0) == 2 &&
+           mzt_json_u64(mzt_json_get(info, "pid"), 0) > 0 && st->incarnation &&
+           mzt_json_u64(mzt_json_get(info, "incarnation"), 0) == st->incarnation &&
+           !strcmp(mzt_json_str(mzt_json_get(info, "generation"), ""), st->store_generation);
+}
+
+/* The host can accept a submission and later drop it. Drain each probe
+ * submission separately so an earlier placeholder cannot satisfy readiness. */
+static bool probe_presented(ush_host *host, uint64_t before) {
+    if (ush_host_wait_idle_timeout(host, UINT64_C(2000000000)) != USH_OK) return false;
+    (void)ush_host_present_pending(host);
+    ush_host_stats stats;
+    ush_host_stats_get(host, &stats);
+    return !stats.worker_failed && stats.last_presented && stats.presented_frames > before;
+}
+
+static void print_probe(const startup_probe *probe, double start, bool remote) {
+    printf("{\"ok\":true,\"remote_runtime\":%s,\"phases\":["
+           "{\"phase\":\"first_frame\",\"ms\":%.3f,\"ok\":true},"
+           "{\"phase\":\"frame_event_loop_ready\",\"ms\":%.3f,\"ok\":true},"
+           "{\"phase\":\"runtime_ready\",\"ms\":%.3f,\"ok\":true},"
+           "{\"phase\":\"first_meaningful_frame\",\"ms\":%.3f,\"ok\":true}",
+           remote ? "true" : "false", probe->first_frame - start, probe->event_loop - start,
+           probe->runtime_ready - start, probe->meaningful - start);
+    if (probe->input_handled)
+        printf(",{\"phase\":\"first_input_handled\",\"ms\":%.3f,\"ok\":true}", probe->input_handled - start);
+    puts("]}");
+}
+
+static int run_desktop(cli_opts opts, double exec_start_ms) {
     const ush_desktop_app desktop = {
         .name = MZT_DESKTOP_NAME, .id = MZT_DESKTOP_ID, .version = MUZAITEN_VERSION, .type = "mediaplayer",
     };
@@ -1256,6 +1370,12 @@ int main(int argc, char **argv) {
                       opts.smoke_pins || opts.smoke_studio);
     bool offscreen_only = (opts.offscreen_shot != NULL || opts.dump_umbf != NULL ||
                            opts.bench_frames > 0 || any_smoke);
+    bool interactive = !offscreen_only && !opts.demo_fixture && opts.initial_sheet == MZT_SHEET_NONE &&
+                       !opts.open_dialog && !opts.open_popover;
+    if ((opts.startup_probe || opts.attach_runtime) && (!interactive || opts.sheet_demo_state)) {
+        fprintf(stderr, "Startup probes and runtime attachment require a live interactive desktop\n");
+        return 2;
+    }
     if (opts.protocol_path && offscreen_only) {
         fprintf(stderr, "--protocol requires an interactive session\n");
         return 2;
@@ -1276,9 +1396,11 @@ int main(int argc, char **argv) {
     const char *video_hint = SDL_GetHint(SDL_HINT_VIDEO_DRIVER);
     if (video_hint == NULL) video_hint = getenv("SDL_VIDEODRIVER");
     bool persist_session = !offscreen_only && !opts.demo_fixture && !headless_video_driver(video_hint);
-    if (persist_session && (!opts.socket_path || !*opts.socket_path)) {
+    if (opts.startup_probe && setenv("MUZAITEN_REFUSE_SECOND_INSTANCE", "1", 1) != 0) return 1;
+    if (opts.startup_probe || (persist_session && !opts.socket_path)) {
         mzt_desktop_result result = mzt_desktop_acquire(&paths);
         if (result != MZT_DESKTOP_OWNER) {
+            if (opts.startup_probe) return 1;
             if (opts.protocol_path && result == MZT_DESKTOP_RAISED) {
                 fprintf(stderr, "The existing desktop owns this profile. No agent socket was opened.\n");
                 return 1;
@@ -1299,8 +1421,6 @@ int main(int argc, char **argv) {
     mzt_ipc *ipc = mzt_ipc_create();
     if (!ipc) return 1;
     mzt_ipc_set_verbose(ipc, opts.verbose);
-    bool interactive = !offscreen_only && !opts.demo_fixture && opts.initial_sheet == MZT_SHEET_NONE &&
-                       !opts.open_dialog && !opts.open_popover;
     char resolved_socket_label[512] = "";
     if (!offscreen_only) {
         struct sigaction sa;
@@ -1314,7 +1434,18 @@ int main(int argc, char **argv) {
     if (interactive && mzt_ipc_resolve_socket_paths(opts.socket_path, &paths, resolved_socket_label,
                                                      sizeof(resolved_socket_label)) &&
         !mzt_ipc_connect(ipc, resolved_socket_label) && !opts.no_start_runtime && !opts.socket_path) {
-        (void)mzt_ipc_start_runtime(ipc, &paths, &pcli, true);
+        if (opts.start_runtime) {
+            if (start_standalone_runtime(&pcli)) (void)mzt_ipc_connect(ipc, resolved_socket_label);
+        } else if (!opts.attach_runtime) {
+            (void)mzt_ipc_start_runtime(ipc, &paths, &pcli, true);
+        }
+    }
+    bool require_runtime = opts.startup_probe || opts.attach_runtime || (interactive && opts.socket_path);
+    if (require_runtime && mzt_ipc_get_state(ipc)->conn != MZT_CONN_CONNECTED &&
+        mzt_ipc_get_state(ipc)->conn != MZT_CONN_CONNECTING) {
+        fprintf(stderr, "No muzaiten-runtime is listening at %s\n", resolved_socket_label);
+        mzt_ipc_destroy(ipc);
+        return 1;
     }
 
     mzt_renderer *rnd = mzt_renderer_create(opts.backend, window_state.w, window_state.h,
@@ -1327,6 +1458,7 @@ int main(int argc, char **argv) {
     }
     persist_session = persist_session && !headless_video_driver(SDL_GetCurrentVideoDriver());
     if (persist_session && restore_window) apply_window_mode(mzt_renderer_window(rnd), &window_state);
+    if (opts.startup_probe) persist_session = false;
     mzt_renderer_set_verbose(rnd, opts.verbose);
     if (opts.adaptive_glass) {
         mzt_renderer_set_governor_enabled(rnd, true);
@@ -1681,10 +1813,13 @@ int main(int argc, char **argv) {
     if (persist_session && !restore_window) capture_window_state(win, &window_state);
     double refresh_hz = mzt_renderer_refresh_hz(rnd);
     umber_frame last_uf = {0};
+    startup_probe probe = {0};
+    const double probe_deadline = exec_start_ms + 25000;
     bool attaching = interactive;
     double handshake_deadline = 0;
+    double next_runtime_poll = 0;
     mzt_tray tray = {0};
-    if (!attaching) tray = mzt_tray_create(win, !opts.no_tray, mzt_ipc_owns_runtime(ipc));
+    if (!attaching) tray = mzt_tray_create(win, opts.tray || !opts.no_tray, mzt_ipc_owns_runtime(ipc));
     ush_event_queue ev_q;
     memset(&ev_q, 0, sizeof(ev_q));
 
@@ -1708,6 +1843,10 @@ int main(int argc, char **argv) {
         stop_runtime_on_quit = mzt_ipc_owns_runtime(ipc);
     }
     while (running) {
+        if (opts.startup_probe && mzt_now_ms() >= probe_deadline) {
+            fprintf(stderr, "Startup readiness timed out\n");
+            break;
+        }
         if (!mzt_renderer_studio_ready(rnd)) {
             SDL_PumpEvents();
             SDL_Delay(1);
@@ -1881,6 +2020,11 @@ int main(int argc, char **argv) {
                     }
                 }
                 if (mzt_ui_handle_event(ui, &app_ev, ipc, win)) {
+                    if (opts.probe_input && probe.meaningful && app_ev.type == SDL_EVENT_MOUSE_MOTION &&
+                        app_ev.motion.windowID == main_win_id && app_ev.motion.which == probe_mouse &&
+                        ui->mouse_x == app_ev.motion.x && ui->mouse_y == app_ev.motion.y &&
+                        ui->hover_deadline_ms > 0.0)
+                        probe.input_handled = mzt_now_ms();
                     dirty = true;
                 }
             }
@@ -1909,30 +2053,83 @@ int main(int argc, char **argv) {
 
         const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
         bool ready = handshake_ready(st);
+        if (require_runtime && (attaching || opts.startup_probe)) {
+            if (st->startup_reply_invalid || (probe.runtime_ready && !ready)) {
+                fprintf(stderr, "Invalid or incomplete runtime startup reply\n");
+                access_ok = false;
+                break;
+            }
+            if (ready && !probe.runtime_ready) {
+                const mzt_workflow_reply *info = &st->workflows[MZT_WORKFLOW_RUNTIME_INFO];
+                double now = mzt_now_ms();
+                ready = !info->pending && runtime_confirmed(st);
+                if (ready) {
+                    probe.runtime_ready = now;
+                } else if (!info->pending && now >= next_runtime_poll) {
+                    bool starting = info->data && mzt_json_bool(mzt_json_get(info->data, "ok"), false) &&
+                                    !mzt_json_bool(mzt_json_get(info->data, "startup_complete"), true);
+                    if ((info->data && !starting) ||
+                        !mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_RUNTIME_INFO, "runtime-info", "{}")) {
+                        fprintf(stderr, "Runtime did not confirm startup\n");
+                        access_ok = false;
+                        break;
+                    }
+                    next_runtime_poll = now + 100;
+                }
+            }
+        }
         if (ready) mzt_renderer_mark_ipc_ready(rnd);
         if (attaching && st->conn != MZT_CONN_CONNECTING) {
             if (!handshake_deadline) handshake_deadline = mzt_now_ms() + 3000;
-            if (ready || st->conn != MZT_CONN_CONNECTED || mzt_now_ms() >= handshake_deadline) {
+            bool expired = mzt_now_ms() >= handshake_deadline;
+            if (require_runtime && expired) ready = false;
+            if (ready || st->conn != MZT_CONN_CONNECTED || expired) {
                 attaching = false;
                 dirty = true;
                 if (!ready) {
                     mzt_ui_set_notice_ex(ui, "Could not connect to the runtime.", true, false, 7500);
-                    if (mzt_ipc_owns_runtime(ipc)) {
+                    if (require_runtime || mzt_ipc_owns_runtime(ipc)) {
+                        fprintf(stderr, "Could not connect to the runtime.\n");
                         access_ok = false;
                         break;
                     }
                 } else if (!strcmp(ui->status_notice, connecting)) {
                     mzt_ui_set_notice(ui, NULL);
                 }
-                tray = mzt_tray_create(win, !opts.no_tray, mzt_ipc_owns_runtime(ipc));
+                tray = mzt_tray_create(win, opts.tray || !opts.no_tray, mzt_ipc_owns_runtime(ipc));
             }
         }
 
-        /* Keep raises queued until the handshake establishes the generation. */
-        if (ready && mzt_desktop_dispatch(win, st->store_generation)) {
-            window_visible = true;
-            mzt_renderer_set_hidden(rnd, false);
-            dirty = true;
+        if (opts.startup_probe && probe.first_frame) {
+            if (!probe.event_loop) probe.event_loop = mzt_now_ms();
+            if (probe.meaningful && ready && (!opts.probe_input || probe.input_handled)) {
+                probe.complete = mzt_now_ms() < probe_deadline && !g_sig_quit;
+                break;
+            }
+        }
+
+        /* Dispatch only once the handshake establishes the store generation. */
+        if (ready) {
+            bool picker_busy = true;
+            if (pthread_mutex_trylock(&picker.lock) == 0) {
+                picker_busy = picker.in_flight || atomic_load_explicit(&picker.ready, memory_order_acquire);
+                pthread_mutex_unlock(&picker.lock);
+            }
+            mzt_desktop_action action = mzt_desktop_dispatch(&(mzt_desktop_state){
+                .window = win, .ui = ui, .ipc = ipc, .timings = mzt_renderer_timings(rnd),
+                .tray_icon = tray.item != NULL, .studio_overlay = mzt_studio_bridge_has_overlay(studio),
+                .input_busy = picker_busy || access_host.accepted,
+            });
+            if (action == MZT_DESKTOP_QUIT) {
+                stop_runtime_on_quit = mzt_ipc_owns_runtime(ipc);
+                break;
+            }
+            if (action == MZT_DESKTOP_SHOW) {
+                window_visible = true;
+                mzt_renderer_set_hidden(rnd, false);
+            }
+            if (action == MZT_DESKTOP_REDRAW) mzt_access_host_withdraw(&access_host);
+            if (action != MZT_DESKTOP_IDLE) dirty = true;
         }
 
         if (tray.item != NULL) {
@@ -2113,6 +2310,9 @@ int main(int argc, char **argv) {
             double frame_start_ms = mzt_now_ms();
             umber_frame uf = {0};
             bool meaningful = meaningful_frame(ui, st);
+            if (opts.startup_probe)
+                meaningful = ready && st->lib_tracks_received && !st->lib_tracks_loading &&
+                             !st->read_failures[MZT_READ_SCOPE_TRACKS].failed_request;
             cur_geom = snap;
             if (snap.logical_w > 0 && snap.logical_h > 0) {
                 win_w = snap.logical_w;
@@ -2149,8 +2349,32 @@ int main(int argc, char **argv) {
                 }
                 (void)mzt_studio_bridge_process_pending_shot(studio, ui, rnd, &uf);
                 (void)mzt_studio_bridge_update_thumb(studio, ui, rnd, &uf, vp_wi, vp_hi);
+                ush_host_stats before;
+                if (opts.startup_probe && (!win || !mzt_renderer_host_stats(rnd, &before))) {
+                    fprintf(stderr, "Startup probe requires an interactive presentation host\n");
+                    break;
+                }
                 bool submitted = mzt_renderer_draw_for_geometry(rnd, &uf, &snap, false, meaningful);
+                if (opts.startup_probe) {
+                    if (!submitted || !probe_presented(host, before.presented_frames)) {
+                        fprintf(stderr, "Startup frame was not presented\n");
+                        break;
+                    }
+                    double presented = mzt_now_ms();
+                    if (!probe.first_frame) probe.first_frame = presented;
+                    if (meaningful && !probe.meaningful) {
+                        probe.meaningful = presented;
+                        if (opts.probe_input) {
+                            SDL_Event motion = {.motion = {.type = SDL_EVENT_MOUSE_MOTION,
+                                .windowID = main_win_id, .which = probe_mouse,
+                                .x = ui->mouse_x < app_w / 2 ? (float)win_w * 0.75f : (float)win_w * 0.25f,
+                                .y = (float)win_h * 0.5f}};
+                            if (!SDL_PushEvent(&motion)) break;
+                        }
+                    }
+                }
                 draw_busy = mzt_renderer_last_was_busy(rnd);
+                mzt_desktop_frame(mzt_ui_get_view(ui), submitted && !draw_busy && meaningful);
                 if (submitted && !draw_busy) {
                     mzt_access_host_publish(&access_host, st, (int)lroundf(app_w), (int)lroundf(app_h),
                                             slay.is_framed ? (int)lroundf(slay.canvas_rect.x) : 0,
@@ -2287,14 +2511,28 @@ int main(int argc, char **argv) {
         mzt_ui_update_session(ui, &window_state, mzt_now_ms(), true);
     }
     if (opts.timing) print_timings(rnd, opts.backend);
-    if (stop_runtime_on_quit) {
-        (void)mzt_ipc_shutdown_runtime(ipc, 4500);
-    }
+    bool owned = mzt_ipc_owns_runtime(ipc);
+    if (opts.startup_probe) stop_runtime_on_quit = owned;
+    if (stop_runtime_on_quit && !mzt_ipc_shutdown_runtime(ipc, 4500)) access_ok = false;
     if (portal != NULL) ush_portal_close(portal);
     ush_tray_close(tray.item);
     mzt_ipc_destroy(ipc);
     mzt_studio_bridge_destroy(studio);
     mzt_ui_destroy(ui);
     mzt_renderer_destroy(rnd);
+    mzt_desktop_finish(access_ok && (!opts.startup_probe || probe.complete) ? 0 : 1);
+    if (opts.startup_probe) {
+        if (!access_ok || !probe.complete) return 1;
+        print_probe(&probe, exec_start_ms, !owned);
+    }
     return access_ok ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+    double start = mzt_now_ms();
+    cli_opts opts;
+    int result = parse_args(argc, argv, &opts) ? run_desktop(opts, start) : 2;
+    if (opts.startup_probe && result != 0)
+        puts("{\"ok\":false,\"error\":\"Startup probe failed\",\"phases\":[]}");
+    return result;
 }

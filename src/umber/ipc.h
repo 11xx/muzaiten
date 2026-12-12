@@ -853,6 +853,7 @@ typedef enum mzt_workflow {
     MZT_WORKFLOW_REMOTE,
     MZT_WORKFLOW_ACTION,
     MZT_WORKFLOW_TRACK_SOURCE,
+    MZT_WORKFLOW_RUNTIME_INFO,
     MZT_WORKFLOW_COUNT,
 } mzt_workflow;
 
@@ -884,6 +885,7 @@ typedef struct mzt_ipc_state {
     bool hello_done;
     bool subscribed;
     bool multiplexed_requests;
+    bool startup_reply_invalid;
     bool initial_status_done;
     bool initial_queue_done;
     bool server_sliced_queue;
