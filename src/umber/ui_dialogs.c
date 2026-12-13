@@ -50,6 +50,8 @@ enum {
     DACT_SRC_SCAN,
     DACT_SRC_FORCE_RESCAN,
     DACT_SRC_CANCEL_SCAN,
+    DACT_SRC_RESUME_FILL,
+    DACT_SRC_DISCARD_FILL,
 
     /* 2. Playback Profile */
     DACT_AUDIO_MODE_SHARED,
@@ -3020,9 +3022,13 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             : ((ipc != NULL && ipc->dialog_notice[0] != '\0') ? ipc->dialog_notice : "");
         bool src_err = d->notice[0] != '\0' ? d->notice_is_error
             : (ipc != NULL && ipc->dialog_notice_is_error);
+        bool scan_paused = (ipc != NULL && !ipc->scan_running &&
+                            ipc->scan_fill_paused && ipc->scan_pending_fill_count > 0);
         float add_h = d->src_add_open ? 36.0f : 0.0f;
-        float stat_h = (ipc != NULL && ipc->scan_running) ? 22.0f : (src_notice[0] != '\0' ? 22.0f : 0.0f);
-        float tbl_h = (by + bh) - y - add_h - stat_h;
+        float stat_h = (ipc != NULL && ipc->scan_running) ? 26.0f
+            : (scan_paused ? 26.0f : (src_notice[0] != '\0' ? 26.0f : 0.0f));
+        float below_gap = (add_h > 0.0f || stat_h > 0.0f) ? 6.0f : 0.0f;
+        float tbl_h = (by + bh) - y - below_gap - add_h - stat_h;
         if (tbl_h < 120.0f) tbl_h = 120.0f;
         gishur_box tbox = {bx, y, bw, tbl_h, gishur_attach_idx_invalid(), 0U};
         mzt_emit_fill(ui, elem, &tbox, 4.0f, th->surface_content, bclip);
@@ -3103,7 +3109,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
                 ry += rh;
             }
         }
-        y += tbl_h + 6.0f;
+        y += tbl_h + below_gap;
 
         if (d->src_add_open) {
             gishur_box inb = {bx, y, bw - 232.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
@@ -3118,15 +3124,21 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             y += 32.0f;
         }
         if (ipc != NULL && ipc->scan_running) {
-            gishur_box sb = {bx, y, bw, 20.0f, gishur_attach_idx_invalid(), 0U};
+            gishur_box sb = {bx, y, bw, 24.0f, gishur_attach_idx_invalid(), 0U};
             mzt_emit_text(ui, elem++, &sb, ipc->scan_text[0] ? ipc->scan_text : "Scanning library...",
                           STYLE_SMALL_BOLD, th->accent, false, false, bclip);
-            y += 22.0f;
+            y += 26.0f;
+        } else if (scan_paused) {
+            gishur_box sb = {bx, y, bw, 24.0f, gishur_attach_idx_invalid(), 0U};
+            const char *pmsg = mzt_arena_printf(ui, "Metadata fill paused (%d tracks remaining)",
+                                                ipc->scan_pending_fill_count);
+            mzt_emit_text(ui, elem++, &sb, pmsg, STYLE_SMALL_BOLD, th->accent, false, false, bclip);
+            y += 26.0f;
         } else if (src_notice[0] != '\0') {
-            gishur_box sb = {bx, y, bw, 20.0f, gishur_attach_idx_invalid(), 0U};
+            gishur_box sb = {bx, y, bw, 24.0f, gishur_attach_idx_invalid(), 0U};
             mzt_emit_text(ui, elem++, &sb, mzt_arena_ellipsize(ui, src_notice, bw, STYLE_CAPTION),
                           STYLE_CAPTION, src_err ? th->err_text : th->text_secondary, false, false, bclip);
-            y += 22.0f;
+            y += 26.0f;
         }
         break;
     }
@@ -5321,9 +5333,17 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         dlg_emit_btn_ex(ui, elem++, &bsc1, "Scan Selected", false, false,
                         ipc != NULL && ipc->lib_root_count > 0U, 0U, DACT_SRC_SCAN, 0, 0, false);
         lx += 114.0f;
+        bool scan_paused = (ipc != NULL && !ipc->scan_running &&
+                            ipc->scan_fill_paused && ipc->scan_pending_fill_count > 0);
         if (ipc != NULL && ipc->scan_running) {
             gishur_box bsc2 = {lx, fy, 104.0f, fh, gishur_attach_idx_invalid(), 0U};
             dlg_emit_btn(ui, elem++, &bsc2, "Cancel Scan", false, false, 0U, DACT_SRC_CANCEL_SCAN, 0, 0, false);
+        } else if (scan_paused) {
+            gishur_box bres = {lx, fy, 100.0f, fh, gishur_attach_idx_invalid(), 0U};
+            dlg_emit_btn(ui, elem++, &bres, "Resume Fill", true, false, 0U, DACT_SRC_RESUME_FILL, 0, 0, false);
+            lx += 106.0f;
+            gishur_box bdis = {lx, fy, 124.0f, fh, gishur_attach_idx_invalid(), 0U};
+            dlg_emit_btn(ui, elem++, &bdis, "Discard Pending", false, false, 0U, DACT_SRC_DISCARD_FILL, 0, 0, false);
         } else {
             gishur_box bsc2 = {lx, fy, 108.0f, fh, gishur_attach_idx_invalid(), 0U};
             dlg_emit_btn(ui, elem++, &bsc2, "Scan Enabled", false, false, 0U, DACT_SRC_FORCE_RESCAN, 0, 0, false);
@@ -6420,6 +6440,30 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         if (ipc != NULL) (void)mzt_ipc_library_scan_cancel(ipc);
         cat_copy(d->notice, sizeof(d->notice), "Library scan cancellation requested.");
         d->notice_is_error = false;
+        return true;
+    case DACT_SRC_RESUME_FILL:
+        if (ipc != NULL) {
+            if (st != NULL) d->notice_seen_rev = st->dialog_notice_rev;
+            if (mzt_ipc_library_scan_resume(ipc)) {
+                cat_copy(d->notice, sizeof(d->notice), "Resuming pending metadata fill...");
+                d->notice_is_error = false;
+            } else {
+                cat_copy(d->notice, sizeof(d->notice), "Could not resume metadata fill.");
+                d->notice_is_error = true;
+            }
+        }
+        return true;
+    case DACT_SRC_DISCARD_FILL:
+        if (ipc != NULL) {
+            if (st != NULL) d->notice_seen_rev = st->dialog_notice_rev;
+            if (mzt_ipc_library_scan_discard(ipc)) {
+                cat_copy(d->notice, sizeof(d->notice), "Discarding pending metadata fill...");
+                d->notice_is_error = false;
+            } else {
+                cat_copy(d->notice, sizeof(d->notice), "Could not discard pending metadata fill.");
+                d->notice_is_error = true;
+            }
+        }
         return true;
 
     /* 2. Playback Profile */

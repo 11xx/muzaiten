@@ -74,6 +74,37 @@ static const ush_access_node *draw(bool sidebar) {
     return NULL;
 }
 
+static uint64_t drain_cmd_id(const char *want_cmd) {
+    char wire[16384];
+    (void)mzt_ipc_poll(ipc, 0);
+    ssize_t n = recv(peer, wire, sizeof(wire) - 1, MSG_DONTWAIT);
+    if (n < 0) n = 0;
+    wire[n] = '\0';
+    uint64_t id = 0;
+    for (char *line = strtok(wire, "\n"); line; line = strtok(NULL, "\n")) {
+        mzt_json *doc = mzt_json_parse(line, strlen(line));
+        CHECK(doc);
+        if (want_cmd != NULL && !strcmp(mzt_json_str(mzt_json_get(doc, "command"), ""), want_cmd)) {
+            id = mzt_json_u64(mzt_json_get(doc, "request_id"), 0);
+        }
+        mzt_json_free(doc);
+    }
+    return id;
+}
+
+static bool frame_has_text(const umber_frame *f, const char *needle) {
+    if (!f || !needle) return false;
+    size_t nlen = strlen(needle);
+    for (uint32_t k = 0U; k < f->count; ++k) {
+        const umber_command *cmd = &f->commands[k];
+        if (cmd->kind != UMBER_TEXT || !cmd->text || cmd->length < nlen) continue;
+        for (size_t i = 0U; i + nlen <= cmd->length; ++i) {
+            if (memcmp(cmd->text + i, needle, nlen) == 0) return true;
+        }
+    }
+    return false;
+}
+
 static void wheel(gishur_box vp, float y) {
     CHECK(mzt_ui_handle_wheel(ui, vp.x + 15, vp.y + 15, y, false, true, ipc));
 }
@@ -277,6 +308,167 @@ int main(void) {
                                       .clicks = 2, .x = sep_box.x + 12.0f, .y = sep_box.y + sep_box.height * 0.5f}};
     (void)mzt_ui_handle_event(ui, &click_sep, ipc, NULL);
     CHECK(ui->focused_row == 3);
+
+    /* Workstream 3a: >512-row queue exact separator via queue_generated_start_index outside loaded slice. */
+    push("{\"type\":\"delta\",\"domain\":\"queue\",\"queue_size\":800,\"queue_revision\":10,"
+         "\"status\":{\"queue\":{\"queue_generated_start_index\":600,\"queue_autoplay_source\":\"Radio\"}}}");
+    push("{\"ok\":true,\"revision\":10,\"offset\":0,\"total\":800,\"sliced\":true,\"queue_generated_start_index\":600,"
+         "\"tracks\":["
+         "{\"index\":0,\"occurrence_id\":\"s0\",\"title\":\"M0\",\"is_generated\":false},"
+         "{\"index\":1,\"occurrence_id\":\"s1\",\"title\":\"M1\",\"is_generated\":false}]}");
+    CHECK(mzt_ui_build_frame(ui, 1280, 640, st, renderer, &sep_frame));
+    CHECK(st->queue_generated_start_index == 600);
+    CHECK(mzt_queue_sep_row(ui, st) == 600);
+    CHECK(mzt_queue_visual_total(ui, st) == 801);
+    /* Slice strictly above the boundary still keeps exact separator at 600. */
+    push("{\"ok\":true,\"revision\":10,\"offset\":700,\"total\":800,\"sliced\":true,\"queue_generated_start_index\":600,"
+         "\"tracks\":["
+         "{\"index\":700,\"occurrence_id\":\"g700\",\"title\":\"G700\",\"is_generated\":true},"
+         "{\"index\":701,\"occurrence_id\":\"g701\",\"title\":\"G701\",\"is_generated\":true}]}");
+    CHECK(mzt_ui_build_frame(ui, 1280, 640, st, renderer, &sep_frame));
+    CHECK(mzt_queue_sep_row(ui, st) == 600);
+    /* Server clearing boundary (-1) clears separator even when slice doesn't cover full queue. */
+    push("{\"type\":\"delta\",\"domain\":\"queue\",\"queue_size\":800,\"queue_revision\":11,"
+         "\"status\":{\"queue\":{\"queue_generated_start_index\":-1}}}");
+    CHECK(mzt_ui_build_frame(ui, 1280, 640, st, renderer, &sep_frame));
+    CHECK(st->queue_generated_start_index == -1);
+    CHECK(mzt_queue_sep_row(ui, st) == -1);
+
+    /* Workstream 3b (1b): Right-click "Hide separator" in Main Queue and Right Sidebar Queue. */
+    push("{\"type\":\"delta\",\"domain\":\"queue\",\"queue_size\":4,\"queue_revision\":12,"
+         "\"status\":{\"queue_source\":{\"id\":\"sess-sep\"},\"queue\":{\"queue_generated_start_index\":2}}}");
+    push("{\"ok\":true,\"revision\":12,\"offset\":0,\"total\":4,\"queue_generated_start_index\":2,\"tracks\":["
+         "{\"index\":0,\"occurrence_id\":\"m0\",\"title\":\"Manual 1\",\"is_generated\":false},"
+         "{\"index\":1,\"occurrence_id\":\"m1\",\"title\":\"Manual 2\",\"is_generated\":false},"
+         "{\"index\":2,\"occurrence_id\":\"g0\",\"title\":\"Rec 1\",\"is_generated\":true},"
+         "{\"index\":3,\"occurrence_id\":\"g1\",\"title\":\"Rec 2\",\"is_generated\":true}]}");
+    ui->queue_scroll_y = 0.0;
+    CHECK(mzt_ui_build_frame(ui, 1280, 640, st, renderer, &sep_frame));
+    CHECK(mzt_queue_sep_row(ui, st) == 2 && ui->vis_row_count == 5 && ui->vis_rows[2].is_separator);
+    CHECK(mzt_ui_find_node_box(ui, ID_ROW_BASE + 2ULL * 16ULL, &sep_box));
+    CHECK(mzt_ui_open_context_menu_at(ui, sep_box.x + 12.0f, sep_box.y + sep_box.height * 0.5f, st));
+    CHECK(ui->ctx_menu.open && ui->ctx_menu.count == 1 && !strcmp(ui->ctx_menu.items[0].label, "Hide separator"));
+    CHECK(mzt_ui_invoke_ctx_action(ui, 0, ipc, NULL));
+    CHECK(mzt_queue_sep_row(ui, st) == -1);
+    CHECK(mzt_ui_build_frame(ui, 1280, 640, st, renderer, &sep_frame));
+    CHECK(ui->vis_row_count == 4 && !ui->vis_rows[2].is_separator && ui->vis_rows[2].global_index == 2);
+    /* Detour provenance (is_generated) remains intact behind the scenes. */
+    CHECK(st->queue_items[2].is_generated && st->queue_items[3].is_generated);
+    /* Play Next insertion above boundary keeps generated_count (5 - 3 == 2) unchanged -> stays hidden. */
+    push("{\"type\":\"delta\",\"domain\":\"queue\",\"queue_size\":5,\"queue_revision\":13,"
+         "\"status\":{\"queue_source\":{\"id\":\"sess-sep\"},\"queue\":{\"queue_generated_start_index\":3}}}");
+    CHECK(mzt_ui_build_frame(ui, 1280, 640, st, renderer, &sep_frame));
+    CHECK(mzt_queue_sep_row(ui, st) == -1);
+    /* New Autoplay batch increases generated_count (7 - 3 == 4 > 2) -> separator re-appears. */
+    push("{\"type\":\"delta\",\"domain\":\"queue\",\"queue_size\":7,\"queue_revision\":14,"
+         "\"status\":{\"queue_source\":{\"id\":\"sess-sep\"},\"queue\":{\"queue_generated_start_index\":3}}}");
+    push("{\"ok\":true,\"revision\":14,\"offset\":0,\"total\":7,\"queue_generated_start_index\":3,\"tracks\":["
+         "{\"index\":0,\"occurrence_id\":\"m0\",\"title\":\"M0\",\"is_generated\":false},"
+         "{\"index\":1,\"occurrence_id\":\"m1\",\"title\":\"M1\",\"is_generated\":false},"
+         "{\"index\":2,\"occurrence_id\":\"m2\",\"title\":\"M2\",\"is_generated\":false},"
+         "{\"index\":3,\"occurrence_id\":\"g0\",\"title\":\"G0\",\"is_generated\":true},"
+         "{\"index\":4,\"occurrence_id\":\"g1\",\"title\":\"G1\",\"is_generated\":true},"
+         "{\"index\":5,\"occurrence_id\":\"g2\",\"title\":\"G2\",\"is_generated\":true},"
+         "{\"index\":6,\"occurrence_id\":\"g3\",\"title\":\"G3\",\"is_generated\":true}]}");
+    CHECK(mzt_ui_build_frame(ui, 1280, 640, st, renderer, &sep_frame));
+    CHECK(mzt_queue_sep_row(ui, st) == 3);
+    /* Right Sidebar Queue separator right-click opens "Hide separator" and does not trigger rs_queue_start_action. */
+    ui->layout.show_right_sidebar = ui->layout.show_right_queue = true;
+    mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+    ui->rs_queue_scroll_y = 0.0;
+    CHECK(mzt_ui_build_frame(ui, 1280, 640, st, renderer, &sep_frame));
+    CHECK(ui->vis_rs_row_count > 3 && ui->vis_rs_rows[3].is_separator);
+    gishur_box rs_sep_box;
+    CHECK(mzt_ui_find_node_box(ui, ID_RS_QUEUE_ROW_BASE + 3ULL, &rs_sep_box));
+    CHECK(mzt_ui_open_context_menu_at(ui, rs_sep_box.x + 12.0f, rs_sep_box.y + rs_sep_box.height * 0.5f, st));
+    CHECK(ui->ctx_menu.open && ui->ctx_menu.rs_queue && ui->ctx_menu.count == 1 &&
+          !strcmp(ui->ctx_menu.items[0].label, "Hide separator"));
+    CHECK(mzt_ui_invoke_ctx_action(ui, 0, ipc, NULL));
+    CHECK(ui->rs_queue_action == NULL && mzt_queue_sep_row(ui, st) == -1);
+    CHECK(mzt_ui_build_frame(ui, 1280, 640, st, renderer, &sep_frame));
+    CHECK(ui->vis_rs_row_count == 7 && !ui->vis_rs_rows[3].is_separator);
+    /* Queue session change un-hides the separator automatically. */
+    push("{\"type\":\"delta\",\"domain\":\"queue\",\"queue_size\":7,\"queue_revision\":15,"
+         "\"status\":{\"queue_source\":{\"id\":\"sess-sep-2\"},\"queue\":{\"queue_generated_start_index\":3}}}");
+    CHECK(mzt_ui_build_frame(ui, 1280, 640, st, renderer, &sep_frame));
+    CHECK(mzt_queue_sep_row(ui, st) == 3);
+
+    /* Workstream 1: scan_progress does NOT bump library_push_rev; artwork backpressure clears needs_recheck & no red toast. */
+    uint64_t rev0 = st->library_push_rev;
+    push("{\"type\":\"delta\",\"domain\":\"library\",\"changed_keys\":[\"scan_progress\"],"
+         "\"active_jobs\":{\"scan_running\":true,\"scan_text\":\"Scanning 10/100\",\"scan_progress\":0.1}}");
+    CHECK(st->library_push_rev == rev0 && st->scan_running);
+    push("{\"type\":\"delta\",\"domain\":\"library\",\"changed_keys\":[\"scan_busy\"]}");
+    push("{\"type\":\"delta\",\"domain\":\"library\",\"changed_keys\":[\"active_jobs\"]}");
+    push("{\"type\":\"delta\",\"domain\":\"library\",\"changed_keys\":[\"analysis\"]}");
+    CHECK(st->library_push_rev == rev0);
+    /* Seed a ready local artwork entry and a missing local entry; during active scan, ready stays clean. */
+    CHECK(mzt_ipc_artwork_apply_result(ipc, "art-ready", "art-ready", "ready", true, "/tmp/art.png", 64, 64, 1000.0));
+    CHECK(mzt_ipc_artwork_apply_result(ipc, "art-miss", "art-miss", "definitive_missing", false, "", 0, 0, 1000.0));
+    ((mzt_art_entry *)mzt_ipc_artwork_entry(st, "art-ready"))->local_source = true;
+    ((mzt_art_entry *)mzt_ipc_artwork_entry(st, "art-miss"))->local_source = true;
+    push("{\"type\":\"delta\",\"domain\":\"library\",\"changed_keys\":[\"library\"]}");
+    CHECK(st->library_push_rev == rev0 + 1ULL);
+    CHECK(!mzt_ipc_artwork_entry(st, "art-ready")->needs_recheck);
+    CHECK(mzt_ipc_artwork_entry(st, "art-miss")->needs_recheck);
+    /* Coalescing in mzt_ui_sync_live_ipc: while a library refresh is in flight, rev bump does not fire overlapping reads. */
+    (void)drain_cmd_id(NULL);
+    mzt_ui_sync_live_ipc(ui, ipc, 1000.0);
+    CHECK(st->lib_tracks_loading || st->lib_artists_loading || st->lib_albums_loading);
+    (void)drain_cmd_id(NULL);
+    push("{\"type\":\"delta\",\"domain\":\"library\",\"changed_keys\":[\"library\"]}");
+    uint64_t rev_during = st->library_push_rev;
+    CHECK(rev_during == rev0 + 2ULL);
+    mzt_ui_sync_live_ipc(ui, ipc, 1100.0);
+    CHECK(ui->live_seen_lib_rev != rev_during);
+    CHECK(drain_cmd_id("library-tracks") == 0ULL);
+    /* Artwork backpressure reply: clears needs_recheck (no 0 ms retry loop) and never pops red toast. */
+    uint64_t notice_seq_before = st->notice_seq;
+    CHECK(mzt_ipc_artwork_resolve_local_ex(ipc, "art-bp", "/music", "/music/a.flac", 256, true));
+    uint64_t art_req = drain_cmd_id("artwork-resolve");
+    CHECK(art_req != 0ULL);
+    CHECK(mzt_ipc_artwork_handle_update(ipc, "art-bp", "", true));
+    CHECK(mzt_ipc_artwork_entry(st, "art-bp")->needs_recheck);
+    reply(art_req, "\"ok\":false,\"code\":\"client-backpressure\",\"error\":\"client queue full\"");
+    const mzt_art_entry *e_bp = mzt_ipc_artwork_entry(st, "art-bp");
+    CHECK(e_bp != NULL && !e_bp->needs_recheck && e_bp->status == MZT_ART_TRANSIENT_MISS);
+    CHECK(!mzt_ipc_artwork_needs_recheck(e_bp, e_bp->last_check_ms + 100.0, false));
+    CHECK(mzt_ipc_artwork_needs_recheck(e_bp, e_bp->last_check_ms + 5500.0, false));
+    CHECK(st->notice_seq == notice_seq_before);
+    /* Scan completion transitions scan_running true -> false, triggers full local recheck, and parses paused fill state. */
+    push("{\"type\":\"delta\",\"domain\":\"library\",\"changed_keys\":[\"scan_progress\"],"
+         "\"active_jobs\":{\"scan_running\":false,\"scan_fill_paused\":true,"
+         "\"scan_pending_fill_count\":42,\"scan_settling\":false}}");
+    CHECK(!st->scan_running && st->scan_fill_paused && st->scan_pending_fill_count == 42 && !st->scan_settling);
+    CHECK(mzt_ipc_artwork_entry(st, "art-ready")->needs_recheck);
+
+    /* Workstream 2 (3a): Source Directories dialog paused fill state, buttons, IPC commands, and zero em-dashes. */
+    mzt_dialogs_open(ui, MZT_DLG_SOURCE_DIRS, ipc, NULL);
+    (void)drain_cmd_id(NULL);
+    umber_frame dlg_frame;
+    CHECK(mzt_ui_build_frame(ui, 1280, 640, st, renderer, &dlg_frame));
+    CHECK(frame_has_text(&dlg_frame, "Metadata fill paused (42 tracks remaining)"));
+    CHECK(frame_has_text(&dlg_frame, "Resume Fill"));
+    CHECK(frame_has_text(&dlg_frame, "Discard Pending"));
+    CHECK(!frame_has_text(&dlg_frame, "\xE2\x80\x94"));
+    gishur_box res_box = {0}, dis_box = {0};
+    bool found_res = false, found_dis = false;
+    for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+        if (ui->dlg.hits[hi].kind != MZT_DHIT_BTN) continue;
+        if (!strcmp(ui->dlg.hits[hi].label, "Resume Fill")) { res_box = ui->dlg.hits[hi].rect; found_res = true; }
+        if (!strcmp(ui->dlg.hits[hi].label, "Discard Pending")) { dis_box = ui->dlg.hits[hi].rect; found_dis = true; }
+    }
+    CHECK(found_res && found_dis);
+    SDL_Event click_res = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_DOWN, .button = SDL_BUTTON_LEFT,
+                                      .clicks = 1, .x = res_box.x + 12.0f, .y = res_box.y + 12.0f}};
+    (void)mzt_ui_handle_event(ui, &click_res, ipc, NULL);
+    CHECK(drain_cmd_id("library-scan-resume") != 0ULL);
+    SDL_Event click_dis = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_DOWN, .button = SDL_BUTTON_LEFT,
+                                      .clicks = 1, .x = dis_box.x + 12.0f, .y = dis_box.y + 12.0f}};
+    (void)mzt_ui_handle_event(ui, &click_dis, ipc, NULL);
+    CHECK(drain_cmd_id("library-scan-discard") != 0ULL);
+    mzt_dialogs_close(ui, NULL);
+
     mzt_access_destroy(accessibility);
     mzt_ui_destroy(ui);
     mzt_ipc_destroy(ipc);

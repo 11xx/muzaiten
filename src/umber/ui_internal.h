@@ -1407,6 +1407,10 @@ struct mzt_ui {
     int queue_sep_index;
     uint64_t queue_sep_revision, queue_sep_connection, queue_sep_incarnation;
     int queue_sep_total;
+    bool queue_sep_hidden;
+    uint64_t queue_sep_hidden_connection, queue_sep_hidden_incarnation;
+    char queue_sep_hidden_session[sizeof(((mzt_ipc_state *)0)->queue_session_id)];
+    int queue_sep_hidden_gen_count;
 
     /* PlayerBar StopAfter indicator & NavigationBar extension attention badge */
     gishur_box last_pb_stop_after_box;
@@ -1796,6 +1800,7 @@ struct mzt_ui {
     /* Live IPC v2 view synchronization state */
     bool live_lib_init_requested;
     uint64_t live_seen_lib_rev;
+    double live_lib_last_refresh_ms;
     mzt_sidebar_tab live_lib_tab_sent;
     char live_lib_group_mode_sent[32];
     char live_lib_album_sort_sent[24];
@@ -2335,6 +2340,7 @@ static inline bool mzt_ext_is_finite_detail(const mzt_ipc_state *st) {
 static inline int mzt_queue_sep_row(const mzt_ui *ui, const mzt_ipc_state *st) {
     if (ui == NULL || st == NULL) return -1;
     if (st->conn != MZT_CONN_CONNECTED && st->conn != MZT_CONN_DEMO) return -1;
+    if (ui->queue_sep_hidden) return -1;
     return (ui->queue_sep_index > 0 && ui->queue_sep_index < st->queue_total) ? ui->queue_sep_index : -1;
 }
 static inline int mzt_queue_visual_total(const mzt_ui *ui, const mzt_ipc_state *st) {

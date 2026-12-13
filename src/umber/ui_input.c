@@ -90,6 +90,7 @@ typedef enum mzt_ctx_action {
     CTX_Q_CLEAR_PN,
     CTX_Q_CLEAR,
     CTX_Q_SAVE_AS,
+    MZT_CTX_QUEUE_HIDE_SEPARATOR,
     /* Playlists sidebar */
     CTX_PL_PLAY,
     CTX_PL_PLAY_NEXT,
@@ -764,7 +765,8 @@ static void table_ensure_row_visible(mzt_ui *ui, mzt_ipc *ipc, int row) {
     double vp_h = fmax(1.0, ui->last_list_viewport_h);
     int vis_row = row;
     if (ui->view == MZT_VIEW_QUEUE) {
-        int sep = (ui->queue_sep_index > 0 && ui->queue_sep_index < ui->last_table_total_rows) ? ui->queue_sep_index : -1;
+        int sep = (!ui->queue_sep_hidden && ui->queue_sep_index > 0 && ui->queue_sep_index < ui->last_table_total_rows)
+            ? ui->queue_sep_index : -1;
         vis_row = mzt_queue_track_to_visual(sep, row);
     }
     double top = (double)vis_row * (double)rh;
@@ -1500,7 +1502,8 @@ static void queue_motion(mzt_ui *ui, mzt_ipc *ipc, bool sidebar, double delta, d
 
 static void rs_queue_keep_visible(mzt_ui *ui, mzt_ipc *ipc, int row) {
     double rh = (double)mzt_rs_queue_row_height(ui);
-    int sep = (ui->queue_sep_index > 0 && ui->queue_sep_index < ui->rs_queue_total) ? ui->queue_sep_index : -1;
+    int sep = (!ui->queue_sep_hidden && ui->queue_sep_index > 0 && ui->queue_sep_index < ui->rs_queue_total)
+        ? ui->queue_sep_index : -1;
     double top = (double)mzt_queue_track_to_visual(sep, row) * rh;
     double height = (double)ui->rs_queue_vp.height;
     if (top < ui->rs_queue_scroll_y) ui->rs_queue_scroll_y = top;
@@ -1547,7 +1550,8 @@ bool mzt_rs_queue_drag_tick(mzt_ui *ui, double now_ms) {
     else if (y > vp->height - edge) speed = fmin(1.0, (y - (vp->height - edge)) / edge);
     ui->rs_queue_scroll_y = fmax(0.0, fmin(old_scroll + speed * 640.0 * dt, ui->last_rs_queue_max_scroll));
     double pos = ui->rs_queue_scroll_y + fmax(0.0, fmin(vp->height, y));
-    int sep = (ui->queue_sep_index > 0 && ui->queue_sep_index < ui->rs_queue_total) ? ui->queue_sep_index : -1;
+    int sep = (!ui->queue_sep_hidden && ui->queue_sep_index > 0 && ui->queue_sep_index < ui->rs_queue_total)
+        ? ui->queue_sep_index : -1;
     int vis_total = ui->rs_queue_total + (sep > 0 ? 1 : 0);
     int vrow = clamp_int((int)llround(pos / mzt_rs_queue_row_height(ui)), 0, vis_total);
     int trow = (sep > 0 && vrow > sep) ? (vrow - 1) : vrow;
@@ -3336,6 +3340,12 @@ static void open_files_ctx_menu(mzt_ui *ui, float mx, float my,
     mzt_ctx_menu_add_item(ui, "Import directory into library", "i", CTX_FILES_SCAN_DIR, rm != NULL && rm->is_dir ? 1 : 0, NULL);
 }
 
+static void open_queue_separator_ctx_menu(mzt_ui *ui, float mx, float my, bool sidebar) {
+    mzt_ctx_menu_begin(ui, mx, my);
+    ui->ctx_menu.rs_queue = sidebar;
+    mzt_ctx_menu_add_item(ui, "Hide separator", NULL, MZT_CTX_QUEUE_HIDE_SEPARATOR, 0, NULL);
+}
+
 static void open_queue_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_visible_row_meta *rm,
                                 const mzt_ipc_state *st, bool sidebar) {
     mzt_ctx_menu_begin(ui, mx, my);
@@ -3870,7 +3880,11 @@ bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_s
             mzt_blur_all_text_inputs(ui);
             rs_queue_end_drag(ui);
             mzt_rs_queue_cancel_action(ui);
-            open_queue_ctx_menu(ui, mx, my, NULL, st, true);
+            if (rm->is_separator) {
+                open_queue_separator_ctx_menu(ui, mx, my, true);
+            } else {
+                open_queue_ctx_menu(ui, mx, my, NULL, st, true);
+            }
             return true;
         }
         mzt_rs_queue_sync(ui, st);
@@ -3914,7 +3928,13 @@ bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_s
         int slot = (int)((rhit - ID_ROW_BASE) / 16ULL);
         const mzt_visible_row_meta *rm = (slot >= 0 && slot < ui->vis_row_count) ? &ui->vis_rows[slot] : NULL;
         if (rm != NULL && (rm->is_separator || rm->global_index < 0)) {
-            if (ui->view == MZT_VIEW_QUEUE) open_queue_ctx_menu(ui, mx, my, NULL, st, false);
+            if (ui->view == MZT_VIEW_QUEUE) {
+                if (rm->is_separator) {
+                    open_queue_separator_ctx_menu(ui, mx, my, false);
+                } else {
+                    open_queue_ctx_menu(ui, mx, my, NULL, st, false);
+                }
+            }
             return true;
         }
         if (rm != NULL && rm->global_index >= 0 && !mzt_sel_contains(ui, rm->global_index)) {
@@ -4028,7 +4048,7 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
     mzt_ctx_menu_close(ui);
     if (ui->open_menu_idx >= 0) mzt_close_all_popups(ui);
 
-    if (ui->ctx_menu.rs_queue) {
+    if (ui->ctx_menu.rs_queue && (mzt_ctx_action)it.action_id != MZT_CTX_QUEUE_HIDE_SEPARATOR) {
         if (st != NULL && (ui->rs_queue_conn != st->conn ||
             ui->rs_queue_incarnation != st->incarnation || ui->rs_queue_revision != st->queue_revision)) {
             mzt_rs_queue_sync(ui, st);
@@ -4368,6 +4388,15 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
         open_text_prompt_modal(ui, MZT_PROMPT_SAVE_QUEUE_AS, "Save Queue As",
                                "Enter a name for the saved queue:", "Saved queue name",
                                "Save", "", false, 0, NULL, win);
+        return true;
+    case MZT_CTX_QUEUE_HIDE_SEPARATOR:
+        if (st != NULL && ui->queue_sep_index > 0 && ui->queue_sep_index < st->queue_total) {
+            ui->queue_sep_hidden = true;
+            ui->queue_sep_hidden_connection = st->connection_generation;
+            ui->queue_sep_hidden_incarnation = st->incarnation;
+            cat_copy(ui->queue_sep_hidden_session, sizeof(ui->queue_sep_hidden_session), st->queue_session_id);
+            ui->queue_sep_hidden_gen_count = st->queue_total - ui->queue_sep_index;
+        }
         return true;
 
     case CTX_PL_WORKFLOW:
@@ -9042,7 +9071,8 @@ static int table_drop_row(mzt_ui *ui, float x, float y) {
     int height = mzt_ui_current_row_height(ui);
     if (height <= 0) return -1;
     if (ui->view == MZT_VIEW_QUEUE) {
-        int sep = (ui->queue_sep_index > 0 && ui->queue_sep_index < ui->last_table_total_rows) ? ui->queue_sep_index : -1;
+        int sep = (!ui->queue_sep_hidden && ui->queue_sep_index > 0 && ui->queue_sep_index < ui->last_table_total_rows)
+            ? ui->queue_sep_index : -1;
         int vis_total = ui->last_table_total_rows + (sep > 0 ? 1 : 0);
         int vrow = clamp_int((int)llround(((double)(y - viewport.y) + scroll) / (double)height), 0, vis_total);
         int trow = (sep > 0 && vrow > sep) ? (vrow - 1) : vrow;

@@ -3841,43 +3841,84 @@ void mzt_queue_detect_separator(mzt_ui *ui, const mzt_ipc_state *st) {
     if (ui == NULL || st == NULL ||
         (st->conn != MZT_CONN_CONNECTED && st->conn != MZT_CONN_DEMO) ||
         st->queue_total <= 1) {
-        if (ui != NULL) ui->queue_sep_index = -1;
+        if (ui != NULL) {
+            ui->queue_sep_index = -1;
+            ui->queue_sep_hidden = false;
+        }
         return;
     }
     if (st->connection_generation != ui->queue_sep_connection ||
         st->incarnation != ui->queue_sep_incarnation) {
         ui->queue_sep_index = -1;
+        ui->queue_sep_hidden = false;
         ui->queue_sep_connection = st->connection_generation;
         ui->queue_sep_incarnation = st->incarnation;
         ui->queue_sep_revision = st->queue_revision;
         ui->queue_sep_total = st->queue_total;
     }
-    bool slice_current = (st->conn == MZT_CONN_DEMO) || (st->queue_slice_revision == st->queue_revision);
-    if (slice_current) {
-        if (st->queue_revision != ui->queue_sep_revision || st->queue_total != ui->queue_sep_total) {
-            ui->queue_sep_index = -1;
+    if (st->queue_generated_start_index > 0 && st->queue_generated_start_index < st->queue_total) {
+        ui->queue_sep_index = st->queue_generated_start_index;
+        ui->queue_sep_revision = st->queue_revision;
+        ui->queue_sep_total = st->queue_total;
+    } else if (st->queue_generated_start_known) {
+        ui->queue_sep_index = -1;
+        ui->queue_sep_revision = st->queue_revision;
+        ui->queue_sep_total = st->queue_total;
+    } else {
+        bool slice_current = (st->conn == MZT_CONN_DEMO) || (st->queue_slice_revision == st->queue_revision);
+        if (slice_current) {
+            int slice_lo = st->queue_slice_offset;
+            int slice_hi = st->queue_slice_offset + (int)st->queue_count;
+            int found = -1;
+            if (st->queue_items != NULL && st->queue_count > 1U) {
+                for (size_t k = 1U; k < st->queue_count; ++k) {
+                    bool prev_gen = st->queue_items[k - 1U].is_generated || st->queue_items[k - 1U].is_radio_pick;
+                    bool cur_gen = st->queue_items[k].is_generated || st->queue_items[k].is_radio_pick;
+                    if (!prev_gen && cur_gen) {
+                        int boundary = slice_lo + (int)k;
+                        if (boundary > 0 && boundary < st->queue_total) found = boundary;
+                        break;
+                    }
+                }
+            }
+            if (found < 0 && slice_lo > 0 && st->queue_items != NULL && st->queue_count > 0U &&
+                ui->queue_sep_index == slice_lo &&
+                (st->queue_items[0].is_generated || st->queue_items[0].is_radio_pick)) {
+                found = slice_lo;
+            }
+            if (found > 0) {
+                ui->queue_sep_index = found;
+            } else if (slice_lo == 0 && slice_hi >= st->queue_total) {
+                ui->queue_sep_index = -1;
+            } else if (ui->queue_sep_index > 0) {
+                bool covers_boundary = (slice_lo <= ui->queue_sep_index - 1 && slice_hi > ui->queue_sep_index);
+                bool all_gen_from_zero = (slice_lo == 0 && st->queue_items != NULL && st->queue_count > 0U &&
+                                          (st->queue_items[0].is_generated || st->queue_items[0].is_radio_pick));
+                if (covers_boundary || all_gen_from_zero) {
+                    ui->queue_sep_index = -1;
+                }
+            }
             ui->queue_sep_revision = st->queue_revision;
             ui->queue_sep_total = st->queue_total;
         }
-        int found = -1;
-        if (st->queue_items != NULL && st->queue_count > 1U) {
-            for (size_t k = 1U; k < st->queue_count; ++k) {
-                bool prev_gen = st->queue_items[k - 1U].is_generated || st->queue_items[k - 1U].is_radio_pick;
-                bool cur_gen = st->queue_items[k].is_generated || st->queue_items[k].is_radio_pick;
-                if (!prev_gen && cur_gen) {
-                    int boundary = st->queue_slice_offset + (int)k;
-                    if (boundary > 0 && boundary < st->queue_total) found = boundary;
-                    break;
-                }
-            }
-        }
-        if (found > 0) {
-            ui->queue_sep_index = found;
-        } else if (st->queue_slice_offset == 0 && (int)st->queue_count >= st->queue_total) {
-            ui->queue_sep_index = -1;
-        }
     }
     if (ui->queue_sep_index >= st->queue_total) ui->queue_sep_index = -1;
+
+    if (ui->queue_sep_hidden) {
+        if (ui->queue_sep_index <= 0 ||
+            st->connection_generation != ui->queue_sep_hidden_connection ||
+            st->incarnation != ui->queue_sep_hidden_incarnation ||
+            strcmp(st->queue_session_id, ui->queue_sep_hidden_session) != 0) {
+            ui->queue_sep_hidden = false;
+        } else {
+            int cur_gen_count = st->queue_total - ui->queue_sep_index;
+            if (cur_gen_count > ui->queue_sep_hidden_gen_count) {
+                ui->queue_sep_hidden = false;
+            } else if (cur_gen_count < ui->queue_sep_hidden_gen_count) {
+                ui->queue_sep_hidden_gen_count = cur_gen_count;
+            }
+        }
+    }
 }
 
 void mzt_ensure_queue_slice_coverage(mzt_ui *ui, mzt_ipc *ipc) {
@@ -5666,10 +5707,17 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     bool alb_flt_changed = lib_filter_ready && strcmp(mzt_str_or_empty(ui->live_lib_album_filter_sent), alb_flt) != 0;
     bool trk_flt_changed = lib_filter_ready && strcmp(mzt_str_or_empty(ui->live_lib_track_filter_sent), trk_flt) != 0;
 
-    bool need_lib_full = !ui->live_lib_init_requested ||
-                         ui->live_seen_lib_rev != st->library_push_rev ||
-                         ui->live_lib_tab_sent != ui->sidebar_tab ||
-                         group_changed;
+    bool lib_user_nav_changed = !ui->live_lib_init_requested ||
+                                ui->live_lib_tab_sent != ui->sidebar_tab ||
+                                group_changed;
+    bool lib_rev_changed = ui->live_seen_lib_rev != st->library_push_rev;
+    bool lib_inflight = st->lib_tracks_loading || st->lib_artists_loading || st->lib_albums_loading;
+    bool lib_scan_debounced = st->scan_running &&
+                              ui->live_lib_last_refresh_ms > 0.0 &&
+                              now_ms >= ui->live_lib_last_refresh_ms &&
+                              (now_ms - ui->live_lib_last_refresh_ms) < 500.0;
+    bool need_lib_full = lib_user_nav_changed ||
+                         (lib_rev_changed && !lib_inflight && !lib_scan_debounced);
     bool facet_changed = strcmp(ui->live_lib_facet_sent, facet_key) != 0;
     bool album_changed = strcmp(ui->live_lib_album_sent, album_key) != 0;
     int album_init_limit = (facet_key[0] != '\0') ? 0 : 512;
@@ -5678,6 +5726,7 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     if (need_lib_full) {
         ui->live_lib_init_requested = true;
         ui->live_seen_lib_rev = st->library_push_rev;
+        ui->live_lib_last_refresh_ms = now_ms;
         ui->live_lib_tab_sent = ui->sidebar_tab;
         cat_copy(ui->live_lib_group_mode_sent, sizeof(ui->live_lib_group_mode_sent), gmode);
         cat_copy(ui->live_lib_album_sort_sent, sizeof(ui->live_lib_album_sort_sent), asort);

@@ -6757,6 +6757,28 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
             }
             if (lbl_a == 0U || dot_a >= lbl_a) q_ok = false;
         }
+        /* Right-click on the Queue Autoplay separator exposes "Hide separator" and hides only the divider. */
+        if (q_ok) {
+            gishur_box sep_b = {0};
+            if (!mzt_ui_find_node_box(ui, ID_ROW_BASE + 5ULL * 16ULL, &sep_b) ||
+                !mzt_ui_open_context_menu_at(ui, sep_b.x + 12.0f, sep_b.y + sep_b.height * 0.5f, syn_q2) ||
+                !ui->ctx_menu.open || ui->ctx_menu.count != 1 ||
+                strcmp(ui->ctx_menu.items[0].label, "Hide separator") != 0) {
+                q_ok = false;
+            } else {
+                ui->queue_sep_hidden = true;
+                ui->queue_sep_hidden_connection = syn_q2->connection_generation;
+                ui->queue_sep_hidden_incarnation = syn_q2->incarnation;
+                cat_copy(ui->queue_sep_hidden_session, sizeof(ui->queue_sep_hidden_session), syn_q2->queue_session_id);
+                ui->queue_sep_hidden_gen_count = syn_q2->queue_total - ui->queue_sep_index;
+                mzt_ctx_menu_close(ui);
+                q_ok = mzt_queue_sep_row(ui, syn_q2) == -1 &&
+                       mzt_ui_build_frame(ui, width, height, syn_q2, rnd, &uf) &&
+                       ui->vis_row_count > 5 && !ui->vis_rows[5].is_separator &&
+                       ui->vis_rows[5].global_index == 5 && q2_items[5].is_generated;
+                ui->queue_sep_hidden = false;
+            }
+        }
         ui->queue_scroll_y = 0.0;
 
         free(q2_items);
@@ -8602,6 +8624,25 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                         fprintf(stderr, "smoke-layout: r5(10) Source Dirs failed (flags=%d scoped=%d txt='%s')\n",
                                 flags_ok ? 1 : 0, scan_scoped ? 1 : 0, rst->scan_text);
                         r5_ok = false;
+                    }
+                    /* Verify paused fill state shows Resume Fill + Discard Pending with zero em-dashes. */
+                    if (r5_ok) {
+                        mzt_ipc_state paused_st = *rst;
+                        paused_st.scan_running = false;
+                        paused_st.scan_fill_paused = true;
+                        paused_st.scan_pending_fill_count = 42;
+                        (void)mzt_ui_build_frame(ui, width, height, &paused_st, rnd, &uf);
+                        bool has_paused_txt = smoke_frame_has_text(&uf, 0U, "Metadata fill paused (42 tracks remaining)");
+                        bool has_resume_btn = smoke_frame_has_text(&uf, 0U, "Resume Fill");
+                        bool has_discard_btn = smoke_frame_has_text(&uf, 0U, "Discard Pending");
+                        bool no_emdash = !smoke_frame_has_text(&uf, 0U, "\xE2\x80\x94");
+                        if (!has_paused_txt || !has_resume_btn || !has_discard_btn || !no_emdash) {
+                            fprintf(stderr,
+                                    "smoke-layout: r5(10) paused Source Dirs failed (txt=%d res=%d dis=%d em=%d)\n",
+                                    has_paused_txt ? 1 : 0, has_resume_btn ? 1 : 0,
+                                    has_discard_btn ? 1 : 0, no_emdash ? 1 : 0);
+                            r5_ok = false;
+                        }
                     }
                 }
                 mzt_dialogs_close(ui, NULL);

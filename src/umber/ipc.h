@@ -1040,6 +1040,9 @@ typedef struct mzt_ipc_state {
     bool scan_running;
     char scan_text[192];
     double scan_progress;
+    int scan_pending_fill_count;
+    bool scan_fill_paused;
+    bool scan_settling;
     bool backfill_running;
     char backfill_text[192];
     double backfill_progress;
@@ -1071,6 +1074,8 @@ typedef struct mzt_ipc_state {
     int queue_slice_offset;
     uint64_t queue_slice_revision; /* Ordering represented by queue_items. */
     int queue_total;
+    int queue_generated_start_index;
+    bool queue_generated_start_known;
 
     /* Live Library (v2) */
     mzt_lib_artist *lib_artists;
@@ -1507,6 +1512,8 @@ bool mzt_ipc_files_import_directory(mzt_ipc *c, const char *directory);
 bool mzt_ipc_library_scan_start(mzt_ipc *c, bool force);
 bool mzt_ipc_library_scan_start_root(mzt_ipc *c, const char *root_path, int64_t root_id, bool force);
 bool mzt_ipc_library_scan_cancel(mzt_ipc *c);
+bool mzt_ipc_library_scan_resume(mzt_ipc *c);
+bool mzt_ipc_library_scan_discard(mzt_ipc *c);
 bool mzt_ipc_fetch_library_artists(mzt_ipc *c, const char *group_mode, const char *filter,
                                    const char *sort, const char *dir, int offset, int limit);
 bool mzt_ipc_fetch_library_albums(mzt_ipc *c, const char *group_mode, const char *artist,
