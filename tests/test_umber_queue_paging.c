@@ -646,7 +646,7 @@ int main(void) {
                                          &st->playlist_tracks[0], NULL, ipc, NULL);
         CHECK(ui->dlg.active == MZT_DLG_PLAYLIST_ACTION && ui->dlg.comment_truncated);
         CHECK(mzt_ui_build_frame(ui, 1280, 640, st, renderer, &cframe));
-        CHECK(frame_has_text(&cframe, "Comment is too long to edit here without truncating."));
+        CHECK(frame_has_text(&cframe, "Comment cannot be edited here without altering its text."));
         CHECK(!frame_has_text(&cframe, "\xE2\x80\x94"));
         gishur_box save_box = {0}, clear_box = {0};
         bool save_disabled = false, found_clear = false;
@@ -685,6 +685,78 @@ int main(void) {
         CHECK(!strcmp(mzt_json_str(mzt_json_get(clr_args, "comment"), "nonempty"), ""));
         mzt_json_free(cmd_clear);
         free(w_clear);
+
+        /* 4) Multi-line and tab comments fail single-line exact round-trip check (WRITER-NO-TRUNCATED-SUPERSEDE). */
+        const char *const uneditable_comments[2] = { "line 1\nline 2", "a\tb" };
+        const char *const uneditable_occs[2] = { "occ_multiline", "occ_tab" };
+        for (int ui_case = 0; ui_case < 2; ++ui_case) {
+            char q_unedit[128];
+            size_t q_unedit_len = mzt_json_quote(uneditable_comments[ui_case], q_unedit, sizeof(q_unedit));
+            CHECK(q_unedit_len > 0U && q_unedit_len < sizeof(q_unedit));
+            CHECK(mzt_ipc_fetch_playlist_tracks(ipc, 701, "pl_64k", 0, 0));
+            char *w_un = drain_wire_alloc();
+            mzt_json *req_un = find_wire_command(w_un, "playlist-tracks");
+            CHECK(req_un != NULL);
+            uint64_t un_rid = mzt_json_u64(mzt_json_get(req_un, "request_id"), 0U);
+            CHECK(un_rid != 0ULL);
+            mzt_json_free(req_un);
+            free(w_un);
+
+            char un_resp[512];
+            int un_rn = snprintf(un_resp, sizeof(un_resp),
+                                 "{\"request_id\":%llu,\"ok\":true,\"items\":[{\"item_id\":%d,\"ordinal\":0,"
+                                 "\"occurrence_id\":\"%s\",\"status\":\"matched\",\"comment\":%s,"
+                                 "\"track\":{\"path\":\"/music/unedit.flac\",\"title\":\"Uneditable Comment\"}}]}",
+                                 (unsigned long long)un_rid, 93 + ui_case, uneditable_occs[ui_case], q_unedit);
+            CHECK(un_rn > 0 && (size_t)un_rn < sizeof(un_resp));
+            push_large(un_resp, (size_t)un_rn);
+            CHECK(st->playlist_track_count == 1U);
+            CHECK(!st->playlist_tracks[0].comment_truncated);
+            CHECK(st->playlist_tracks[0].comment != NULL &&
+                  strcmp(st->playlist_tracks[0].comment, uneditable_comments[ui_case]) == 0);
+
+            mzt_dialogs_open_playlist_action(ui, MZT_PLAYLIST_DIALOG_EDIT_COMMENT, &st->playlists[0],
+                                             &st->playlist_tracks[0], NULL, ipc, NULL);
+            CHECK(ui->dlg.active == MZT_DLG_PLAYLIST_ACTION && ui->dlg.comment_truncated);
+            CHECK(mzt_ui_build_frame(ui, 1280, 640, st, renderer, &cframe));
+            CHECK(frame_has_text(&cframe, "Comment cannot be edited here without altering its text."));
+            CHECK(!frame_has_text(&cframe, "\xE2\x80\x94"));
+            gishur_box un_save_box = {0}, un_clear_box = {0};
+            bool un_save_disabled = false, un_found_clear = false;
+            for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                const mzt_dlg_hit *h = &ui->dlg.hits[hi];
+                if (h->control == MZT_DHIT_BTN && !strcmp(h->label, "Save")) {
+                    un_save_box = h->rect;
+                    un_save_disabled = (h->kind == MZT_DHIT_NONE);
+                }
+                if (h->kind == MZT_DHIT_BTN && !strcmp(h->label, "Clear comment")) {
+                    un_clear_box = h->rect;
+                    un_found_clear = true;
+                }
+            }
+            CHECK(un_save_disabled && un_found_clear);
+            free(drain_wire_alloc());
+            SDL_Event click_un_save = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_DOWN, .button = SDL_BUTTON_LEFT,
+                                                  .clicks = 1, .x = un_save_box.x + 12.0f, .y = un_save_box.y + 12.0f}};
+            (void)mzt_ui_handle_event(ui, &click_un_save, ipc, NULL);
+            key(SDLK_RETURN, SDL_KMOD_NONE);
+            CHECK(ui->dlg.active == MZT_DLG_PLAYLIST_ACTION && ui->dlg.comment_truncated);
+            char *w_un_refused = drain_wire_alloc();
+            CHECK(find_wire_command(w_un_refused, "playlist-edit-comment") == NULL);
+            free(w_un_refused);
+            SDL_Event click_un_clear = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_DOWN, .button = SDL_BUTTON_LEFT,
+                                                   .clicks = 1, .x = un_clear_box.x + 12.0f, .y = un_clear_box.y + 12.0f}};
+            (void)mzt_ui_handle_event(ui, &click_un_clear, ipc, NULL);
+            CHECK(ui->dlg.active == MZT_DLG_NONE);
+            char *w_un_clear = drain_wire_alloc();
+            mzt_json *cmd_un_clear = find_wire_command(w_un_clear, "playlist-edit-comment");
+            CHECK(cmd_un_clear != NULL);
+            const mzt_json *un_clr_args = mzt_json_get(cmd_un_clear, "args");
+            CHECK(!strcmp(mzt_json_str(mzt_json_get(un_clr_args, "occurrence_id"), ""), uneditable_occs[ui_case]));
+            CHECK(!strcmp(mzt_json_str(mzt_json_get(un_clr_args, "comment"), "nonempty"), ""));
+            mzt_json_free(cmd_un_clear);
+            free(w_un_clear);
+        }
 
         free(ov_resp);
         free(quoted_over);

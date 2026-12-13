@@ -7,6 +7,7 @@
 namespace muzaiten::domain::detail {
 class Database;
 musicdata::Value portableBundleSection(musicdata::Value header, bool retired);
+bool normalizeStoredHeaderDraft(musicdata::Value &header);
 struct PortableOrderOutcome {
     bool current = false;
     bool proposal = false;

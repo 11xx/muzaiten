@@ -36,7 +36,8 @@ inline constexpr int fileSummarySchemaVersion = 28;
 inline constexpr int fileSummaryRadioSchemaVersion = 29;
 inline constexpr int observationCoordinateSchemaVersion = 30;
 inline constexpr int fileSummaryPendingSchemaVersion = 31;
-inline constexpr int schemaVersion = fileSummaryPendingSchemaVersion;
+inline constexpr int draft5HeaderSchemaVersion = 32;
+inline constexpr int schemaVersion = draft5HeaderSchemaVersion;
 
 inline constexpr const char *fileSummaryPendingSchema[] = {
     R"(CREATE TABLE ops_file_summary_pending(

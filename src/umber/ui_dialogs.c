@@ -1289,7 +1289,13 @@ static bool dlg_comment_load_truncated(mzt_dialog_state *d, const char *src_comm
     } else {
         loaded_ok = p6_text_input_set_text(&d->inputs[0], src_comment);
     }
-    if (!loaded_ok) truncated = true;
+    if (!loaded_ok) {
+        truncated = true;
+    } else if (!truncated) {
+        const char *loaded = p6_text_input_text(&d->inputs[0]);
+        if (loaded == NULL || strlen(loaded) != src_len || strcmp(loaded, src_comment) != 0)
+            truncated = true;
+    }
     return truncated;
 }
 
@@ -1498,7 +1504,7 @@ static bool dlg_playlist_operation(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
         break;
     case MZT_PLAYLIST_DIALOG_EDIT_COMMENT:
         if (d->comment_truncated) {
-            dlg_playlist_error(d, "Comment is too long to edit here without truncating.");
+            dlg_playlist_error(d, "Comment cannot be edited here without altering its text.");
             return true;
         }
         ok = mzt_ipc_playlist_edit_comment(ipc, target->id, target->core_id, d->pl_item_id, d->pl_occurrence, text);
@@ -2608,7 +2614,7 @@ static uint32_t dlg_emit_playlist_action(mzt_ui *ui, const mzt_ipc_state *ipc, u
     if (d->pl_action == MZT_PLAYLIST_DIALOG_EDIT_COMMENT && d->comment_truncated) {
         const gishur_box warn = playlist_box(x, y, width, 24.0f);
         dlg_emit_playlist_line(ui, elem++, &warn,
-                               "Comment is too long to edit here without truncating.",
+                               "Comment cannot be edited here without altering its text.",
                                th->err_text, clip);
         y += 28.0f;
     }

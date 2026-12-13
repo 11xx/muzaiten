@@ -1496,6 +1496,7 @@ void installRetiredSectionArchive(const Database &db, const Database &stage, Row
         }
     }
 
+    normalizeStoredHeaderDraft(header);
     if (!mergedSources.empty()) {
         setMember(header, "sources", Value{std::move(mergedSources)});
         checkRecordShape(Header, header, Carrier::Mzt, ValueProfile::Muzaiten);
@@ -2316,6 +2317,15 @@ try {
 } catch (const Failure &failure) {
     if (failure.error.code == CoreErrorCode::Cancelled || failure.error.code == errorCode) throw;
     fail(errorCode, failure.error.detail);
+}
+
+bool normalizeStoredHeaderDraft(Value &header)
+{
+    if (const auto *draft = get<std::uint64_t>(member(header, "draft")); draft && *draft == 4) {
+        setMember(header, "draft", number(5));
+        return true;
+    }
+    return false;
 }
 
 Value portableBundleSection(Value header, bool retired)

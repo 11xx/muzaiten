@@ -9632,6 +9632,176 @@ def publication_segment_mutation_refused(root):
             assert found["current"] == "damaged" and recovered["kind"] == "retained", (phase_name, found)
 
 
+def draft4_stored_headers_migration_and_checkpoint_advance(root):
+    # v31 stores holding Draft 4 playlist.header and ops_portable_proposal.header
+    # must succeed on read-only checkpoint advance, migrate both to Draft 5 on writable open
+    # (schema 32), and keep external Draft 4 .mzt imports strictly refused with DRAFT-MISMATCH.
+    folder = root / "draft4-headers-ckpt"
+    folder.mkdir(mode=0o700)
+    app = Installation(root / "draft4-headers-prof", folder)
+
+    rec_id = RECORDING
+    pl_id = "playlist_00000000000000000000000042"
+    occ_a = "occurrence_00000000000000000000000042"
+    occ_b = "occurrence_00000000000000000000000043"
+    rev_a = "revision_00000000000000000000000042"
+    rev_b = "revision_00000000000000000000000043"
+    base_rev = "revision_00000000000000000000000099"
+    origin_a = "origin_00000000000000000000000042"
+    origin_b = "origin_00000000000000000000000043"
+
+    def encode_doc(path, verb, rows):
+        payload = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode()
+        run(caller, path, "unused", verb, input_bytes=payload)
+        return path
+
+    mzt_a = encode_doc(root / "draft4-mig-a.mzt", "encode-mzt", [
+        {"header": {
+            "format": "mzt", "version": 1, "draft": 5, "profile": "private",
+            "playlist": pl_id, "kind": "playlist", "revision": rev_a,
+            "name": "Draft 4 migration playlist", "origin": origin_a,
+        }},
+        {"recording": {"id": rec_id, "title": "Seed"}},
+        {"occurrence": {"id": occ_a, "recording": rec_id, "status": "resolved", "display": {"title": "Seed"}}},
+    ])
+    mzt_b = encode_doc(root / "draft4-mig-b.mzt", "encode-mzt", [
+        {"header": {
+            "format": "mzt", "version": 1, "draft": 5, "profile": "private",
+            "playlist": pl_id, "kind": "playlist", "revision": rev_b, "base_revision": base_rev,
+            "name": "Competing proposal", "origin": origin_b,
+        }},
+        {"recording": {"id": rec_id, "title": "Seed"}},
+        {"occurrence": {"id": occ_b, "recording": rec_id, "status": "resolved", "display": {"title": "Seed"}}},
+    ])
+    run(codec, mzt_a, "--profile", "muzaiten")
+    run(codec, mzt_b, "--profile", "muzaiten")
+    assert json.loads(run(ctl, "--json", "import", mzt_a, env=app.env))["playlists"] == 1
+    assert json.loads(run(ctl, "--json", "import", mzt_b, env=app.env))["proposals"] == 1
+
+    core_db = app.profile / "data" / "generations" / app.generation / "core.sqlite"
+    with closing(sqlite3.connect(core_db)) as db:
+        with db:
+            pl_rows = db.execute("SELECT playlist_rid, header FROM playlist").fetchall()
+            assert pl_rows
+            for rid, raw in pl_rows:
+                hdr = decode_cbor(raw)
+                hdr["draft"] = 4
+                db.execute("UPDATE playlist SET header=? WHERE playlist_rid=?", (encode_cbor_value(hdr), rid))
+            prop_rows = db.execute("SELECT playlist_rid, digest, header FROM ops_portable_proposal").fetchall()
+            assert prop_rows
+            for rid, dig, raw in prop_rows:
+                hdr = decode_cbor(raw)
+                hdr["draft"] = 4
+                db.execute(
+                    "UPDATE ops_portable_proposal SET header=? WHERE playlist_rid=? AND digest=?",
+                    (encode_cbor_value(hdr), rid, dig),
+                )
+            db.execute("PRAGMA user_version=31")
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    # Read-only checkpoint advance on the un-upgraded v31 store succeeds and writes Draft 5 headers.
+    first = app.write()
+    assert first["published"] and len(first["segments"]) == 1
+    assert app.verify(first)["segments"] == first["segments"]
+    dumped = app.dump(first)
+    prop_headers = [
+        r["ext"]["value"]["body"] for r in dumped
+        if "ext" in r and r["ext"]["kind"] == "org.muzaiten.recovery-portable-order-proposal/1"
+        and r["ext"]["value"].get("record") == "header"
+    ]
+    assert prop_headers and all(h["draft"] == 5 for h in prop_headers), prop_headers
+
+    # Writable open upgrades schema 31 -> 32 and rewrites stored Draft 4 headers to Draft 5.
+    app.call("append")
+    with closing(sqlite3.connect(f"{core_db.as_uri()}?mode=ro", uri=True)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (32,)
+        for (raw,) in db.execute("SELECT header FROM playlist").fetchall():
+            assert decode_cbor(raw)["draft"] == 5
+        for (raw,) in db.execute("SELECT header FROM ops_portable_proposal").fetchall():
+            assert decode_cbor(raw)["draft"] == 5
+
+    second = app.write()
+    assert second["published"] and len(second["segments"]) == 2
+    assert app.verify(second)["segments"] == second["segments"]
+
+    # External incoming Draft 4 .mzt files remain strictly refused with DRAFT-MISMATCH.
+    ext_draft4 = encode_doc(root / "external-draft4.mzt", "encode-mzt", [
+        {"header": {
+            "format": "mzt", "version": 1, "draft": 4, "profile": "private",
+            "playlist": "playlist_00000000000000000000000044", "kind": "playlist",
+            "revision": "revision_00000000000000000000000044",
+            "name": "External Draft 4", "origin": origin_a,
+        }},
+        {"recording": {"id": rec_id, "title": "Seed"}},
+        {"occurrence": {"id": "occurrence_00000000000000000000000044", "recording": rec_id,
+                        "status": "resolved", "display": {"title": "Seed"}}},
+    ])
+    refused = run(ctl, "--json", "import", ext_draft4, env=app.env, status=1)
+    assert "DRAFT-MISMATCH" in refused or "DRAFT-MISMATCH" in str(refused), refused
+
+
+def prior_draft_recovery_checkpoint_rollover(root):
+    # When a recovery namespace's current.cbor points to a Draft 4 segment,
+    # compact refuses cleanly, discovery/restore keep refusing DRAFT-MISMATCH, and
+    # advance/rollover retain the prior Draft 4 manifest+segment untouched on disk
+    # while publishing a fresh standalone Draft 5 root.
+    for verb in ("advance", "rollover"):
+        folder = root / f"draft4-ckpt-{verb}"
+        folder.mkdir(mode=0o700)
+        app = Installation(root / f"draft4-ckpt-prof-{verb}", folder)
+        first = app.write()
+        assert first["published"] and len(first["segments"]) == 1
+
+        ns = app.directory(first)
+        old_seg = point(first)
+        old_seg_path = app.files(first)[0]
+        rows = [r for r in app.dump(first) if "trailer" not in r]
+        assert rows[0]["header"]["draft"] == 5
+        rows[0]["header"]["draft"] = 4
+        payload = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode()
+        draft4_sha = run(caller, old_seg_path, "unused", "encode-mlb", input_bytes=payload).strip()
+        manifest_path = ns / "current.cbor"
+        manifest_bytes = manifest_path.read_bytes().replace(
+            bytes.fromhex(old_seg["sha256"]), bytes.fromhex(draft4_sha)
+        )
+        manifest_path.write_bytes(manifest_bytes)
+        draft4_seg_bytes = old_seg_path.read_bytes()
+
+        # Compact refuses prior-draft recovery checkpoints with a clear message.
+        app.write("compact", status=1, contains="older draft format")
+
+        # Discovery and restore strictly refuse Draft 4 recovery backups.
+        absent = root / f"draft4-ckpt-absent-{verb}"
+        no_prof = dict(os.environ, MUZAITEN_STATE_ROOT=str(absent), MUZAITEN_STORE_GENERATION="unavailable")
+        disc = json.loads(run(ctl, "checkpoint", "discover", folder, env=no_prof))
+        found, = disc["lineages"]
+        assert found["current"] == "damaged" and "DRAFT-MISMATCH" in found["issue"], found
+        assert found["points"] == [], found
+        restore_dest = root / f"draft4-ckpt-restore-{verb}"
+        run(
+            ctl, "checkpoint", "restore", folder, *lineage(first),
+            old_seg["generation"], draft4_sha, restore_dest, f"op-draft4-{verb}", "--own-library",
+            env=no_prof, status=1, contains="did not verify",
+        )
+
+        # Advance / rollover cleanly rolls over to a fresh standalone Draft 5 root
+        # while retaining the old Draft 4 manifest and segment intact on disk.
+        if verb == "advance":
+            fresh = app.write("advance")
+            assert fresh["published"] and len(fresh["segments"]) == 1, fresh
+        else:
+            assert app.call("rollover", folder).strip() == "published 1"
+            fresh = app.verify(first)
+            assert len(fresh["segments"]) == 1, fresh
+        assert point(fresh)["generation"] != old_seg["generation"]
+        assert app.verify(fresh)["segments"] == fresh["segments"]
+        fresh_rows = app.dump(fresh)
+        assert records(fresh_rows, "header")[0]["draft"] == 5
+        assert old_seg_path.read_bytes() == draft4_seg_bytes
+        retained_manifest = ns / (old_seg["generation"] + ".cbor")
+        assert retained_manifest.exists() and retained_manifest.read_bytes() == manifest_bytes
+
+
 with TemporaryDirectory(prefix="checkpoint-") as temporary:
     root = Path(temporary)
     fixture(root)
@@ -9647,3 +9817,5 @@ with TemporaryDirectory(prefix="checkpoint-") as temporary:
         non_legacy_selection_and_portable_listener(root)
         bounded_memory_used_preview_and_activation(root)
         publication_segment_mutation_refused(root)
+        draft4_stored_headers_migration_and_checkpoint_advance(root)
+        prior_draft_recovery_checkpoint_rollover(root)

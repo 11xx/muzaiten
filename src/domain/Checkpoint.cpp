@@ -1171,22 +1171,37 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
     // uncertain. Establish directory durability before reusing that point.
     if (!syncDirectory(directory)) ioFailure("Cannot sync checkpoint namespace");
     auto prior = readManifest(directory / manifestName, next.lineage);
+    std::optional<CheckpointManifest> priorDraftManifest;
     const auto settings = readerSettings(work.limits, stop);
     auto &inventory = *work.inventory;
     const auto verifyStart = Clock::now();
     if (prior) {
-        work.outcome.verifiedFiles = checkpointFileVersions(directory, *prior);
-        TransformContext previous(settings);
-        inventory.replay([&](auto &observer) {
-            prior->localListener = verifyChain(directory, *prior, previous, nullptr, &observer);
-        });
-        if (checkpointFileVersions(directory, *prior) != work.outcome.verifiedFiles)
-            fail(CoreErrorCode::RecoveryRequired, "Checkpoint files changed during verification");
-        if (!prior->localListener.empty() && prior->localListener != next.localListener)
-            fail(CoreErrorCode::RecoveryRequired, "The published checkpoint belongs to a different listener");
+        try {
+            work.outcome.verifiedFiles = checkpointFileVersions(directory, *prior);
+            TransformContext previous(settings);
+            inventory.replay([&](auto &observer) {
+                prior->localListener = verifyChain(directory, *prior, previous, nullptr, &observer);
+            });
+            if (checkpointFileVersions(directory, *prior) != work.outcome.verifiedFiles)
+                fail(CoreErrorCode::RecoveryRequired, "Checkpoint files changed during verification");
+            if (!prior->localListener.empty() && prior->localListener != next.localListener)
+                fail(CoreErrorCode::RecoveryRequired, "The published checkpoint belongs to a different listener");
+        } catch (const Failure &failure) {
+            if (failure.error.code != CoreErrorCode::RecoveryRequired
+                || failure.error.detail.find("DRAFT-MISMATCH") == std::string::npos)
+                throw;
+            if (work.mode == CheckpointMode::Compact)
+                fail(CoreErrorCode::RecoveryRequired,
+                    "Published recovery checkpoint uses an older draft format and cannot be compacted; advance to start a fresh checkpoint.");
+            priorDraftManifest = std::move(prior);
+            prior.reset();
+            inventory.resetPrevious();
+            work.outcome.verifiedFiles.clear();
+        }
     }
     PendingPublication pending(directory);
-    const auto reclaimedInodes = pending.reclaim(prior);
+    const auto &manifestOnDisk = prior ? prior : priorDraftManifest;
+    const auto reclaimedInodes = pending.reclaim(manifestOnDisk);
     if (prior && !reclaimedInodes.empty()) {
         // Reclaiming leftover staging hard links after an interrupted publish
         // updates st_ctime on the already-verified segment inode without altering its content.
@@ -1298,7 +1313,7 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
     const ino_t verifiedIno = static_cast<ino_t>(verifiedStage.inode);
     metrics.scratchBytes = std::max(metrics.scratchBytes, inventory.bytes());
     requireDirectory(work.root, work.rootIdentity);
-    if (prior) retainManifest(directory, pending.folder(), *prior, stop);
+    if (manifestOnDisk) retainManifest(directory, pending.folder(), *manifestOnDisk, stop);
     if (work.progress) work.progress(CheckpointPhase::BeforeSegment);
     cancel(stop);
     requireDirectory(work.root, work.rootIdentity);
@@ -1317,7 +1332,7 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
         if (currentCandidate.st_dev != verifiedDev || currentCandidate.st_ino != verifiedIno)
             fail(CoreErrorCode::RecoveryRequired, "Staged checkpoint segment was replaced before publication");
     }
-    pending.linkSegment(tip, prior);
+    pending.linkSegment(tip, manifestOnDisk);
     if (work.progress) work.progress(CheckpointPhase::SegmentDurable);
     next.completedAtMs = now();
     const auto verifyRetainedSegments = [&](std::map<fs::path, ScanReadWitness> *out) {

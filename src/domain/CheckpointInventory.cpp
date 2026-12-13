@@ -1219,7 +1219,8 @@ void CheckpointInventory::collectPortable(const Database &core, std::string_view
             && (proposals.type(9) != SQLITE_BLOB || proposals.bytes(9).size() != 32
                 || !validLowerHexDigest(proposals.text(7))))
             fail(CoreErrorCode::RecoveryRequired, "Invalid portable order proposal segment digest");
-        const auto headerBody = decodeRecord(proposals.bytes(2));
+        auto headerBody = decodeRecord(proposals.bytes(2));
+        normalizeStoredHeaderDraft(headerBody);
         const auto plKind = std::string(proposals.text(8));
 
         std::vector<HistoricalSectionRow> orderedRows;
@@ -1239,7 +1240,7 @@ void CheckpointInventory::collectPortable(const Database &core, std::string_view
         setMember(header, "digest", stringValue(digestHex));
         setMember(header, "record", stringValue("header"));
         setMember(header, "sequence", signedNumber(-1));
-        setMember(header, "body", decodeRecord(proposals.bytes(2)));
+        setMember(header, "body", std::move(headerBody));
         setMember(header, "retired", Value{retired});
         setMember(header, "carrier", stringValue(strictCarrierName(carrier, false)));
         if (!proposals.null(7))

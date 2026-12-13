@@ -1717,12 +1717,24 @@ void QueueSession::restoreEphemeralIds(const QJsonArray &ids, const QJsonArray &
         const auto occurrence = id.toString();
         if (m_explicitEphemeralIds.contains(occurrence)) m_generatedIds.insert(occurrence);
     }
-    if (!m_generatedIds.isEmpty() && !autoplayRun.isEmpty()) {
-        m_autoplayRun = autoplayRun;
+    QString validatedRun;
+    if (!autoplayRun.isEmpty()) {
+        try {
+            const auto raw = autoplayRun.toStdString();
+            const auto parsed = TypeId::parse(raw);
+            if (parsed.prefix == "run" && parsed.format() == raw) validatedRun = autoplayRun;
+        } catch (const CodecError &) {
+        }
+    }
+    if (!m_generatedIds.isEmpty() && !validatedRun.isEmpty()) {
+        m_autoplayRun = validatedRun;
         m_autoplayVia = autoplayVia;
         const QString via = !autoplayVia.isEmpty() ? autoplayVia : QStringLiteral("autoplay");
         for (const auto &occurrence : std::as_const(m_generatedIds))
-            m_generatedProvenance.insert(occurrence, {via, autoplayRun});
+            m_generatedProvenance.insert(occurrence, {via, validatedRun});
+    } else {
+        m_autoplayRun.clear();
+        m_autoplayVia.clear();
     }
 }
 

@@ -52,7 +52,7 @@ def state(directory, versions):
         with closing(sqlite3.connect(f"{(directory / store).as_uri()}?mode=ro", uri=True)) as db:
             assert db.execute("PRAGMA user_version").fetchone() == (version,)
             assert db.execute("PRAGMA foreign_key_check").fetchall() == []
-            if version == 31:
+            if version == 32:
                 for table in ("ops_rating_act", "ops_rating_intent", "ops_rating_publication",
                               "ops_genre_settings", "ops_queue_occurrence_hint", "ops_adhoc_file",
                               "ops_adhoc_content", "ops_chromaprint_index", "ops_chromaprint_band", "ops_file_summary",
@@ -63,8 +63,8 @@ def state(directory, versions):
                                 "AND name NOT GLOB 'ops_rating_*' AND name NOT GLOB 'ops_portable_*' AND name NOT GLOB 'mpd_*' AND name NOT IN ('ops_catalogue_revision','ops_genre_settings','playlist','occurrence','playlist_history','ops_queue_doc','ops_queue_occurrence_hint','ops_adhoc_file','ops_adhoc_content','ops_chromaprint_index','ops_chromaprint_band','ops_local_credit_artist','ops_observation_identity_v29')")
             result[store] = {name: sorted(db.execute(f'SELECT * FROM "{name}"').fetchall(), key=repr)
                              for (name,) in tables
-                             if not (store == "core.sqlite" and version == 31 and name == "ops_observation_identity")}
-            if store == "core.sqlite" and version == 31:
+                             if not (store == "core.sqlite" and version == 32 and name == "ops_observation_identity")}
+            if store == "core.sqlite" and version == 32:
                 v29_rows = sorted(db.execute('SELECT * FROM "ops_observation_identity_v29"').fetchall(), key=repr)
                 result[store]["ops_observation_identity"] = v29_rows
                 active_rows = sorted(db.execute('SELECT scope,extension,account,service,item,opaque_key,record_kind,public_id FROM "ops_observation_identity"').fetchall(), key=repr)
@@ -92,9 +92,9 @@ def migrate(root, label):
         with closing(sqlite3.connect(core)) as db:
             assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='ops_source_group'").fetchone()
     inspect(root, info, "--migrate")
-    assert state(directory, (31, 9)) == before
+    assert state(directory, (32, 9)) == before
     inspect(root, info, "--reopen")
-    assert state(directory, (31, 9)) == before
+    assert state(directory, (32, 9)) == before
     with closing(sqlite3.connect(core)) as db:
         assert db.execute("SELECT canonical FROM ops_source_group").fetchall() == (
             [(paired.R,)] if label == "sources" else [])

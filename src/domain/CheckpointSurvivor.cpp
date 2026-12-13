@@ -2204,7 +2204,8 @@ void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store, std::s
                 const auto *retFlag = get<bool>(member(hdrPayload, "retired"));
                 if (!retFlag)
                     fail(CoreErrorCode::RecoveryRequired, "Invalid recovery proposal retired state");
-                const auto &hdrBody = recoveryMap(hdrPayload, "body");
+                auto hdrBody = decodeRecord(encodeRecord(recoveryMap(hdrPayload, "body")));
+                normalizeStoredHeaderDraft(hdrBody);
 
                 std::vector<HistoricalSectionRow> orderedProposal;
                 std::set<std::string> proposalIds;
@@ -3046,7 +3047,13 @@ void collectCoreSurvivor(const Database &core, int version, ScratchCompare &scra
                 setMember(value, "body", decodeRecord(body));
                 return value;
             };
-            auto header = makePayload("header", -1, proposals.bytes(2));
+            auto headerBody = decodeRecord(proposals.bytes(2));
+            normalizeStoredHeaderDraft(headerBody);
+            auto header = object();
+            setMember(header, "digest", stringValue(dig));
+            setMember(header, "record", stringValue("header"));
+            setMember(header, "sequence", signedValue(-1));
+            setMember(header, "body", std::move(headerBody));
             setMember(header, "retired", Value{proposals.integer(3) != 0});
             if (!proposals.null(4)) {
                 if (proposals.type(4) != SQLITE_INTEGER)

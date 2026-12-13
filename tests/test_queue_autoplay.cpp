@@ -1,6 +1,7 @@
 #include <sstream>
 #define private public
 #include "app/AppCore.h"
+#include "runtime/QueueSession.h"
 #undef private
 #include "RuntimeFixture.h"
 #include "core/MediaRef.h"
@@ -8,7 +9,6 @@
 #include "extensions/ExtensionHost.h"
 #include "musicdata/TypeId.h"
 #include "player/PlayerCore.h"
-#include "runtime/QueueSession.h"
 #include "runtime/RuntimeIpcV2.h"
 
 #include <QTemporaryDir>
@@ -447,6 +447,40 @@ for line in sys.stdin:
         QCOMPARE(core.queueAutoplayRun(), QString{});
         QCOMPARE(core.ipcStatus()[u"queue"_s].toObject()[u"queue_generated_start_index"_s].toInt(), -1);
         QCOMPARE(core.ipcStatus()[u"queue"_s].toObject()[u"queue_autoplay_run"_s].toString(), QString{});
+    }
+
+    void corruptPersistedAutoplayRunIsIgnored()
+    {
+        start();
+        auto &core = runtime->core();
+        auto *player = core.player();
+        auto *session = core.m_queueSession;
+        QVERIFY(session != nullptr);
+
+        player->appendAndPlay(library[0]);
+        const auto loadStart = load();
+        QVERIFY(loadStart[u"loading"_s].toBool());
+        QTRY_VERIFY(!core.dynamicQueueLoading());
+        QVERIFY(player->queue().size() >= 2);
+        const QString liveOcc = player->queue().back().queueOccurrenceId;
+        QVERIFY(!liveOcc.isEmpty());
+
+        const QJsonArray ids{liveOcc};
+        // Non-TypeID string is discarded.
+        session->restoreEphemeralIds(ids, ids, u"not-a-typeid"_s, u"autoplay"_s);
+        QCOMPARE(session->autoplayRun(), QString{});
+        QCOMPARE(core.queueAutoplayRun(), QString{});
+
+        // Valid TypeID with wrong prefix (not "run") is discarded.
+        session->restoreEphemeralIds(ids, ids, u"playlist_00000000000000000000000001"_s, u"autoplay"_s);
+        QCOMPARE(session->autoplayRun(), QString{});
+        QCOMPARE(core.queueAutoplayRun(), QString{});
+
+        // Valid canonical run_... TypeID is accepted.
+        const QString validRun = QString::fromStdString(muzaiten::musicdata::TypeId::mint("run").format());
+        session->restoreEphemeralIds(ids, ids, validRun, u"autoplay"_s);
+        QCOMPARE(session->autoplayRun(), validRun);
+        QCOMPARE(core.queueAutoplayRun(), validRun);
     }
 };
 

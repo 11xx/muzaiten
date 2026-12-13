@@ -475,7 +475,8 @@ enum class FileState {
     FileSummary = fileSummarySchemaVersion,
     FileSummaryRadio = fileSummaryRadioSchemaVersion,
     ObservationCoordinate = observationCoordinateSchemaVersion,
-    FileSummaryPending = fileSummaryPendingSchemaVersion
+    FileSummaryPending = fileSummaryPendingSchemaVersion,
+    Draft5Header = draft5HeaderSchemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -518,6 +519,7 @@ FileState diskFile(const fs::path &file)
     case fileSummaryRadioSchemaVersion: return FileState::FileSummaryRadio;
     case observationCoordinateSchemaVersion: return FileState::ObservationCoordinate;
     case fileSummaryPendingSchemaVersion: return FileState::FileSummaryPending;
+    case draft5HeaderSchemaVersion: return FileState::Draft5Header;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -749,6 +751,48 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
             FROM ops_file_capture c
             LEFT JOIN ops_file_summary s ON s.file_rid=c.file_rid AND s.version=c.version
             WHERE s.file_rid IS NULL)");
+    }
+    if (version < draft5HeaderSchemaVersion) {
+        std::vector<std::pair<RowId, musicdata::Bytes>> updatedPlaylists;
+        {
+            Query rows(db, "SELECT playlist_rid,header FROM playlist");
+            while (rows.next()) {
+                if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
+                auto header = musicdata::decodeRecord(rows.bytes(1));
+                if (normalizeStoredHeaderDraft(header))
+                    updatedPlaylists.emplace_back(rows.integer(0), musicdata::encodeRecord(header));
+            }
+        }
+        for (const auto &[rid, encoded] : updatedPlaylists) {
+            if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
+            write(db, "UPDATE playlist SET header=?2 WHERE playlist_rid=?1", rid, musicdata::ByteView(encoded));
+        }
+        struct ProposalHeaderUpdate {
+            RowId playlistRid;
+            musicdata::Bytes digest;
+            musicdata::Bytes header;
+        };
+        std::vector<ProposalHeaderUpdate> updatedProposals;
+        {
+            Query rows(db, "SELECT playlist_rid,digest,header FROM ops_portable_proposal");
+            while (rows.next()) {
+                if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
+                auto header = musicdata::decodeRecord(rows.bytes(2));
+                if (normalizeStoredHeaderDraft(header)) {
+                    const auto dig = rows.bytes(1);
+                    updatedProposals.push_back({
+                        rows.integer(0),
+                        {dig.begin(), dig.end()},
+                        musicdata::encodeRecord(header),
+                    });
+                }
+            }
+        }
+        for (const auto &entry : updatedProposals) {
+            if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
+            write(db, "UPDATE ops_portable_proposal SET header=?3 WHERE playlist_rid=?1 AND digest=?2",
+                entry.playlistRid, musicdata::ByteView(entry.digest), musicdata::ByteView(entry.header));
+        }
     }
     if (sourceInputsMigrated) db.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
