@@ -1823,8 +1823,15 @@ QJsonObject RuntimeIpcV2::trackToJson(const Track &track, int index, const Track
     if (userRating >= 0) json.insert(QStringLiteral("user_rating"), userRating);
     if (track.effectiveRating0To100 >= 0) json.insert(QStringLiteral("effective_rating"), track.effectiveRating0To100);
     if (!preference.isNull()) json.insert(QStringLiteral("preference"), preference);
-    if (ctx && ctx->radioPickPaths && ctx->radioPickPaths->contains(track.path)) {
+    const bool isRadioPick = ctx && ctx->radioPickPaths && ctx->radioPickPaths->contains(track.path);
+    if (isRadioPick) {
         json.insert(QStringLiteral("is_radio_pick"), true);
+    }
+    const bool isGenerated = isRadioPick
+        || (ctx && ctx->generatedOccurrenceIds && !track.queueOccurrenceId.isEmpty()
+            && ctx->generatedOccurrenceIds->contains(track.queueOccurrenceId));
+    if (isGenerated) {
+        json.insert(QStringLiteral("is_generated"), true);
     }
     if (ctx && ctx->neverRadioPaths && ctx->neverRadioPaths->contains(track.path)) {
         json.insert(QStringLiteral("never_radio"), true);
@@ -1922,6 +1929,7 @@ QJsonObject RuntimeIpcV2::serializeTrack(const Track &track, int index) const
 {
     TrackJsonContext ctx;
     ctx.radioPickPaths = &m_core.m_radioPickPaths;
+    ctx.generatedOccurrenceIds = m_core.m_queueSession ? &m_core.m_queueSession->generatedOccurrenceIds() : nullptr;
     return trackToJson(track, index, &ctx);
 }
 
@@ -2256,6 +2264,7 @@ void RuntimeIpcV2::wireSignals()
             {QStringLiteral("dynamic_queue_generated"), m_core.dynamicQueueIsGenerated()},
             {QStringLiteral("queue_continuation_kind"), m_core.queueContinuationKind()},
             {QStringLiteral("queue_can_generate"), m_core.queueCanGenerate()},
+            {QStringLiteral("queue_autoplay_source"), m_core.queueAutoplaySource()},
             {QStringLiteral("status"), m_core.ipcStatus()},
         });
     });
@@ -5567,6 +5576,7 @@ QJsonObject RuntimeIpcV2::handleQueueLoadMore(const QJsonObject &args)
     return {
         {QStringLiteral("queue_continuation_kind"), m_core.queueContinuationKind()},
         {QStringLiteral("queue_can_generate"), m_core.queueCanGenerate()},
+        {QStringLiteral("queue_autoplay_source"), m_core.queueAutoplaySource()},
         {QStringLiteral("has_more"), m_core.dynamicQueueHasMore()},
         {QStringLiteral("loading"), m_core.dynamicQueueLoading()},
         {QStringLiteral("generated"), m_core.dynamicQueueIsGenerated()},

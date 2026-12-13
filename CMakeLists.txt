@@ -1019,6 +1019,7 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/runtime/ImportService.cpp
     src/runtime/LibraryReader.cpp
     src/runtime/LibraryWriter.cpp
+    src/runtime/LocalFileError.cpp
     src/runtime/OutputController.cpp
     src/runtime/ObservedPlaylists.cpp
     src/runtime/ObservedDraft.cpp
@@ -1653,6 +1654,14 @@ if(BUILD_TESTING)
     set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
     include(tests/qt-reference.cmake)
     include(cmake/TestLibraries.cmake)
+    add_executable(test_local_file_errors tests/test_local_file_errors.cpp)
+    target_include_directories(test_local_file_errors PRIVATE src)
+    target_link_libraries(test_local_file_errors PRIVATE testlib::runtime Qt6::Core Qt6::Test)
+    target_compile_features(test_local_file_errors PRIVATE cxx_std_26)
+    target_compile_options(test_local_file_errors PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    )
+    add_test(NAME test_local_file_errors COMMAND test_local_file_errors)
     add_subdirectory(tests)
     add_subdirectory(tests/musicdata)
     add_subdirectory(tests/domain)

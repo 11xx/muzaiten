@@ -973,13 +973,29 @@ void TestCoreAdHocFiles::ipcPlayFileAndEnqueueUnmanagedAndMixed()
     QVERIFY(queue[2].localFile && queue[2].localFile->adHoc);
     QVERIFY(queue[2].localCatalogue && queue[2].localCatalogue->recording.startsWith(u"recording_"_s));
 
-    // 4. IPC play-file fails cleanly on non-audio, symlink, and missing files.
-    for (const QString &badPath : {nonAudio, symlinkFlac, unmanagedDir + u"/does-not-exist.flac"_s}) {
-        const QJsonObject badResp = sendIpc(sock, {
+    // 4. IPC play-file fails cleanly with plain-language errors on non-audio, symlink, and missing files.
+    {
+        const QJsonObject badNonAudio = sendIpc(sock, {
             {u"command"_s, u"play-file"_s},
-            {u"args"_s, QJsonObject{{u"path"_s, badPath}}}
+            {u"args"_s, QJsonObject{{u"path"_s, nonAudio}}}
         });
-        QVERIFY2(badResp.contains(u"error"_s), qPrintable(QJsonDocument(badResp).toJson(QJsonDocument::Compact)));
+        QVERIFY2(badNonAudio.contains(u"error"_s), qPrintable(QJsonDocument(badNonAudio).toJson(QJsonDocument::Compact)));
+        QVERIFY2(badNonAudio.value(u"error"_s).toString().startsWith(u"Can't play track: "_s),
+                 qPrintable(badNonAudio.value(u"error"_s).toString()));
+
+        const QJsonObject badSymlink = sendIpc(sock, {
+            {u"command"_s, u"play-file"_s},
+            {u"args"_s, QJsonObject{{u"path"_s, symlinkFlac}}}
+        });
+        QCOMPARE(badSymlink.value(u"error"_s).toString(),
+                 u"Can't play track: symbolic links aren't supported."_s);
+
+        const QJsonObject badMissing = sendIpc(sock, {
+            {u"command"_s, u"play-file"_s},
+            {u"args"_s, QJsonObject{{u"path"_s, unmanagedDir + u"/does-not-exist.flac"_s}}}
+        });
+        QCOMPARE(badMissing.value(u"error"_s).toString(),
+                 u"Can't play track: file not found on disk (moved or deleted)."_s);
     }
     QCOMPARE(fixture.core().player()->queue().size(), 3);
 

@@ -68,15 +68,21 @@ private slots:
         start();
         auto &core = runtime->core();
         auto *player = core.player();
+        QCOMPARE(core.queueAutoplaySource(), QString{});
         player->appendAndPlay(library[0]);
         player->backend()->seek(24000);
         const auto id = player->currentTrack().queueOccurrenceId;
         const auto playback = player->currentPlaybackSessionId();
         QVERIFY(!core.queueAutoplay());
-        QVERIFY(core.ipcStatus()[u"queue_can_generate"_s].toBool());
+        QCOMPARE(core.queueAutoplaySource(), u"Local Radio"_s);
+        const auto stBefore = core.ipcStatus();
+        QVERIFY(stBefore[u"queue_can_generate"_s].toBool());
+        QCOMPARE(stBefore[u"queue"_s].toObject()[u"queue_autoplay_source"_s].toString(), u"Local Radio"_s);
         QVERIFY(!load({{u"paging"_s, true}})[u"loading"_s].toBool());
         QCOMPARE(player->queue().size(), 1);
-        QVERIFY(load()[u"loading"_s].toBool());
+        const auto loadStart = load();
+        QVERIFY(loadStart[u"loading"_s].toBool());
+        QCOMPARE(loadStart[u"queue_autoplay_source"_s].toString(), u"Local Radio"_s);
         load();
         QTRY_VERIFY(!core.dynamicQueueLoading());
         QCOMPARE(player->queue().size(), 5);
@@ -91,11 +97,24 @@ private slots:
             QVERIFY(generated.contains(row.queueOccurrenceId));
             QVERIFY(row.path != library[0].path);
         }
-        const auto firstPick = player->queue()[1].queueOccurrenceId;
-        core.submitQueueTracks({library[1]}, AppCore::QueuePlacement::Append);
-        QCOMPARE(player->queue()[1].path, library[1].path);
+        const Track firstPickTrack = player->queue()[1];
+        const auto firstPick = firstPickTrack.queueOccurrenceId;
+        // User-queueing a track with the same path as an existing generated pick
+        // must keep is_generated scoped strictly per occurrence_id.
+        core.submitQueueTracks({firstPickTrack}, AppCore::QueuePlacement::Append);
+        QCOMPARE(player->queue()[1].path, firstPickTrack.path);
         QVERIFY(!generated.contains(player->queue()[1].queueOccurrenceId));
         QCOMPARE(player->queue()[2].queueOccurrenceId, firstPick);
+
+        const auto queueResp = core.dispatchIpcCommand(u"queue"_s, {}, u"test"_s, 1);
+        QCOMPARE(queueResp[u"queue_autoplay_source"_s].toString(), u"Local Radio"_s);
+        const auto tracksJson = queueResp[u"tracks"_s].toArray();
+        QCOMPARE(tracksJson.size(), player->queue().size());
+        QVERIFY(!tracksJson[0].toObject().value(u"is_generated"_s).toBool());
+        QVERIFY(!tracksJson[1].toObject().value(u"is_generated"_s).toBool());
+        QCOMPARE(tracksJson[1].toObject().value(u"path"_s).toString(), firstPickTrack.path);
+        QCOMPARE(tracksJson[2].toObject().value(u"path"_s).toString(), firstPickTrack.path);
+        QVERIFY(tracksJson[2].toObject().value(u"is_generated"_s).toBool());
     }
 
     void staleTailAndPlayNextCancelPreparedBatch()
@@ -270,12 +289,16 @@ for line in sys.stdin:
         QTRY_VERIFY(host->readyTrackSession(remote, u"catalogue"_s));
         QTRY_VERIFY(host->readyTrackSession(remote, u"radio"_s));
         player->resetQueue({remote, library[1]}, 0);
+        QCOMPARE(core.queueAutoplaySource(), u"Local Radio"_s);
         load();
         QTRY_COMPARE(player->queue().size(), 6);
         QVERIFY(!log.exists());
         player->resetQueue({library[1], remote}, 0);
+        QCOMPARE(core.queueAutoplaySource(), u"Radio fixture"_s);
         const auto seed = player->queue().last().queueOccurrenceId;
-        QVERIFY(load()[u"loading"_s].toBool());
+        const auto extLoad = load();
+        QVERIFY(extLoad[u"loading"_s].toBool());
+        QCOMPARE(extLoad[u"queue_autoplay_source"_s].toString(), u"Radio fixture"_s);
         QTRY_VERIFY(!core.dynamicQueueLoading());
         QCOMPARE(player->queue().size(), 2);
         QVERIFY(core.queueCanGenerate());
@@ -285,12 +308,18 @@ for line in sys.stdin:
         QCOMPARE(player->queue()[1].queueOccurrenceId, seed);
         QCOMPARE(player->queue().last().title, u"One"_s);
         QCOMPARE(core.queueContinuationKind(), u"generated"_s);
+        QCOMPARE(core.queueAutoplaySource(), u"Radio fixture"_s);
+        const auto extQueue = core.dispatchIpcCommand(u"queue"_s, {}, u"test"_s, 1);
+        QCOMPARE(extQueue[u"queue_autoplay_source"_s].toString(), u"Radio fixture"_s);
+        QVERIFY(!extQueue[u"tracks"_s].toArray()[1].toObject().value(u"is_generated"_s).toBool());
+        QVERIFY(extQueue[u"tracks"_s].toArray()[2].toObject().value(u"is_generated"_s).toBool());
         QVERIFY(!load({{u"paging"_s, true}})[u"loading"_s].toBool());
         load();
         QTRY_COMPARE(player->queue().size(), 4);
         QCOMPARE(player->queue().last().title, u"Two"_s);
         QVERIFY(!core.queueCanGenerate());
         QVERIFY(!core.dynamicQueueHasMore());
+        QCOMPARE(core.queueAutoplaySource(), u"Radio fixture"_s);
         QVERIFY(log.open(QIODevice::ReadOnly));
         QCOMPARE(log.readAll(), QByteArray("radio.start\nradio.start\nradio.next\n"));
 
@@ -307,6 +336,7 @@ for line in sys.stdin:
         QVERIFY(!cont.nextCursor.isNull());
         core.m_dynamicQueueContinuation = cont;
         QVERIFY(!core.queueAutoplay());
+        QCOMPARE(core.queueAutoplaySource(), QString{});
         QVERIFY(load({{u"paging"_s, true}})[u"loading"_s].toBool());
         QTRY_COMPARE(player->queue().size(), 3);
         QCOMPARE(player->queue()[1].path, player->queue()[2].path);

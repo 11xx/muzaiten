@@ -3389,6 +3389,7 @@ void RuntimeIpcV2Test::slice2ParityLegacy()
         QCOMPARE(st.value(QStringLiteral("dynamic_queue_has_more")).toBool(true), false);
         QCOMPARE(st.value(QStringLiteral("dynamic_queue_loading")).toBool(true), false);
         QCOMPARE(st.value(QStringLiteral("dynamic_queue_generated")).toBool(true), false);
+        QCOMPARE(st.value(QStringLiteral("queue_autoplay_source")).toString(QStringLiteral("x")), QString{});
         QCOMPARE(st.value(QStringLiteral("autoplay")).toBool(true), false);
 
         const QJsonObject qObj = st.value(QStringLiteral("queue")).toObject();
@@ -3396,6 +3397,7 @@ void RuntimeIpcV2Test::slice2ParityLegacy()
         QCOMPARE(qObj.value(QStringLiteral("dynamic_queue_has_more")).toBool(true), false);
         QCOMPARE(qObj.value(QStringLiteral("dynamic_queue_loading")).toBool(true), false);
         QCOMPARE(qObj.value(QStringLiteral("dynamic_queue_generated")).toBool(true), false);
+        QCOMPARE(qObj.value(QStringLiteral("queue_autoplay_source")).toString(QStringLiteral("x")), QString{});
         QCOMPARE(qObj.value(QStringLiteral("autoplay")).toBool(true), false);
 
         const QJsonObject jobs = st.value(QStringLiteral("active_jobs")).toObject();
@@ -3424,6 +3426,7 @@ void RuntimeIpcV2Test::slice2ParityLegacy()
         QCOMPARE(loadMore.value(QStringLiteral("has_more")).toBool(true), false);
         QCOMPARE(loadMore.value(QStringLiteral("loading")).toBool(true), false);
         QCOMPARE(loadMore.value(QStringLiteral("generated")).toBool(true), false);
+        QCOMPARE(loadMore.value(QStringLiteral("queue_autoplay_source")).toString(QStringLiteral("x")), QString{});
 
         // Policy check: diagnostic tier cannot call mutating queue-load-more or queue-playlist-sync.
         QCOMPARE(diagClient.request(QStringLiteral("queue-load-more")).value(QStringLiteral("ok")).toBool(), false);

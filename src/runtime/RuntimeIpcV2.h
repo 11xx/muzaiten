@@ -43,6 +43,7 @@ public:
         const QSet<QString> *neverRadioPaths = nullptr;
         const QSet<QString> *noLearnPaths = nullptr;
         const QHash<QString, QString> *preferences = nullptr;
+        const QSet<QString> *generatedOccurrenceIds = nullptr;
     };
 
     explicit RuntimeIpcV2(AppCore &core, QObject *parent = nullptr);

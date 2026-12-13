@@ -45,6 +45,7 @@
 #include "ipc/IpcPolicy.h"
 #include "ipc/IpcServer.h"
 #include "ipc/IpcSocket.h"
+#include "runtime/LocalFileError.h"
 #include "runtime/RuntimeIpcV2.h"
 #include "core/PlaybackTiming.h"
 #include "mpris/MprisService.h"
@@ -1807,7 +1808,9 @@ QJsonArray AppCore::ipcQueueArray() const
 {
     QJsonArray tracks;
     if (!m_player) return tracks;
-    const RuntimeIpcV2::TrackJsonContext ctx{&m_radioPickPaths};
+    RuntimeIpcV2::TrackJsonContext ctx;
+    ctx.radioPickPaths = &m_radioPickPaths;
+    ctx.generatedOccurrenceIds = m_queueSession ? &m_queueSession->generatedOccurrenceIds() : nullptr;
     for (int i = 0; i < m_player->queue().size(); ++i) {
         const auto &track = m_player->queue().at(i);
         auto json = trackJson(track, i, &ctx);
@@ -1868,7 +1871,9 @@ QJsonArray AppCore::ipcQueueSlice(const QJsonObject &args, bool defaultSliced, Q
         return tracks;
     }
     const auto &queue = m_player->queue();
-    const RuntimeIpcV2::TrackJsonContext ctx{&m_radioPickPaths};
+    RuntimeIpcV2::TrackJsonContext ctx;
+    ctx.radioPickPaths = &m_radioPickPaths;
+    ctx.generatedOccurrenceIds = m_queueSession ? &m_queueSession->generatedOccurrenceIds() : nullptr;
     for (int i = offset; i < end; ++i) {
         const auto &track = queue.at(i);
         auto json = trackJson(track, i, &ctx);
@@ -3991,6 +3996,7 @@ QJsonObject AppCore::ipcStatus() const
     const bool dynGenerated = dynamicQueueIsGenerated();
     const bool canGenerate = queueCanGenerate();
     const QString continuationKind = queueContinuationKind();
+    const QString autoplaySource = queueAutoplaySource();
     const QString observedId = m_queueSession ? m_queueSession->observedId() : QString{};
     QJsonObject queueObj{
         {QStringLiteral("revision"), static_cast<qint64>(m_player != nullptr ? m_player->queueRevision() : 0)},
@@ -4003,6 +4009,7 @@ QJsonObject AppCore::ipcStatus() const
         {QStringLiteral("queue_observed_id"), observedId},
         {QStringLiteral("queue_can_generate"), canGenerate},
         {QStringLiteral("queue_continuation_kind"), continuationKind},
+        {QStringLiteral("queue_autoplay_source"), autoplaySource},
         {QStringLiteral("dynamic_queue_has_more"), dynHasMore},
         {QStringLiteral("dynamic_queue_loading"), dynLoading},
         {QStringLiteral("dynamic_queue_generated"), dynGenerated},
@@ -4032,6 +4039,7 @@ QJsonObject AppCore::ipcStatus() const
     status.insert(QStringLiteral("queue_observed_id"), observedId);
     status.insert(QStringLiteral("queue_can_generate"), canGenerate);
     status.insert(QStringLiteral("queue_continuation_kind"), continuationKind);
+    status.insert(QStringLiteral("queue_autoplay_source"), autoplaySource);
     status.insert(QStringLiteral("dynamic_queue_has_more"), dynHasMore);
     status.insert(QStringLiteral("dynamic_queue_loading"), dynLoading);
     status.insert(QStringLiteral("dynamic_queue_generated"), dynGenerated);
@@ -7087,20 +7095,21 @@ void AppCore::admitLocalFiles(QObject *requester, QStringList paths, LocalFileAd
         prepared->push_back(std::move(item));
     }
 
-    auto readWitness = [](const std::string &native, QString &error) -> std::optional<ScanReadWitness> {
+    auto readWitness = [](const std::string &native,
+                          const std::optional<std::vector<std::string>> &roots,
+                          QString &error) -> std::optional<ScanReadWitness> {
         const open_how how{O_PATH | O_CLOEXEC, 0, RESOLVE_NO_SYMLINKS};
         const int fd = static_cast<int>(syscall(SYS_openat2, AT_FDCWD, native.c_str(), &how, sizeof how));
         if (fd < 0) {
-            error = errno == ELOOP
-                ? QStringLiteral("Symbolic link paths are not supported")
-                : QStringLiteral("File is unavailable");
+            const int err = errno;
+            error = LocalFileError::classifyOpenError(err, native, roots);
             return std::nullopt;
         }
         struct stat info{};
         const auto witness = ::fstat(fd, &info) == 0 ? scanReadWitness(info) : std::nullopt;
         ::close(fd);
         if (!witness || witness->signature.size <= 0) {
-            error = QStringLiteral("Path is not a readable regular file");
+            error = LocalFileError::unreadableRegularFileReason();
             return std::nullopt;
         }
         return witness;
@@ -7137,22 +7146,22 @@ void AppCore::admitLocalFiles(QObject *requester, QStringList paths, LocalFileAd
             if (isCancelled()) break;
             if (item.requestedPath.isEmpty() || TrackJson::publicPath(item.requestedPath) != item.requestedPath
                 || isExtensionMedia(item.requestedPath)) {
-                item.error = QStringLiteral("Invalid local file path");
+                item.error = QStringLiteral("invalid local file path.");
                 continue;
             }
             const QString cleaned = QDir::cleanPath(QFileInfo(item.requestedPath).absoluteFilePath());
             if (cleaned.isEmpty() || !cleaned.startsWith(u'/') || cleaned.startsWith(QLatin1String("//"))
                 || cleaned.contains(QChar::Null)) {
-                item.error = QStringLiteral("Invalid local file path");
+                item.error = QStringLiteral("invalid local file path.");
                 continue;
             }
             const std::string native = QFile::encodeName(cleaned).toStdString();
             if (native.empty() || native.size() > 4096 || LocalCatalogue::representablePath(native) != cleaned) {
-                item.error = QStringLiteral("File path cannot be represented in Core");
+                item.error = QStringLiteral("file path isn't supported.");
                 continue;
             }
             item.cleanedPath = cleaned;
-            const auto witness = readWitness(native, item.error);
+            const auto witness = readWitness(native, enabledRoots, item.error);
             if (!witness) continue;
 
             if (core && install) {
@@ -7196,13 +7205,13 @@ void AppCore::admitLocalFiles(QObject *requester, QStringList paths, LocalFileAd
             if (!observed || !readTrack.scanError.isEmpty()
                 || (readTrack.sampleRateHz <= 0 && readTrack.channels <= 0)) {
                 item.error = !readTrack.scanError.isEmpty()
-                    ? readTrack.scanError : QStringLiteral("File is not playable audio");
+                    ? readTrack.scanError : QStringLiteral("file isn't playable audio.");
                 continue;
             }
             const auto encoded = MetadataBlob::encode(fullMetadata);
             constexpr qsizetype maxArchiveBytes = 256 * 1024;
             if (encoded.data.isEmpty() || encoded.data.size() > maxArchiveBytes || encoded.rawSize > maxArchiveBytes) {
-                item.error = QStringLiteral("File metadata exceeds the admission limit");
+                item.error = QStringLiteral("file metadata is too large.");
                 continue;
             }
             readTrack.path = cleaned;
@@ -7485,6 +7494,93 @@ bool AppCore::queueCanGenerate() const
     if (m_selectedHistory) return track.localFile && !track.localFile->adHoc && track.localCatalogue;
     const auto local = radioSources().trackForPath(track.path);
     return !local.path.isEmpty() && !local.missing && !local.hasServiceSource();
+}
+
+QString AppCore::queueAutoplaySource() const
+{
+    const auto extensionDisplayName = [this](const QString &extensionId) -> QString {
+        if (extensionId.isEmpty()) return {};
+        if (m_extensions) {
+            for (const auto &st : m_extensions->extensions()) {
+                if (st.id == extensionId) {
+                    const QString display = st.name.trimmed();
+                    return display.isEmpty() ? extensionId : display;
+                }
+            }
+        }
+        return extensionId;
+    };
+    const auto trackExtensionId = [this](const Track &track) -> QString {
+        if (const auto media = MediaRef::fromUri(track.path)) {
+            if (!media->extensionId.isEmpty()) return media->extensionId;
+        }
+        if (track.extensionListing && !track.extensionListing->ownerExtension.isEmpty()) {
+            return track.extensionListing->ownerExtension;
+        }
+        if (track.hasServiceSource() && m_extensions) {
+            if (const auto session = m_extensions->readyTrackSession(track, QStringLiteral("radio"))) {
+                return session->extension;
+            }
+            const auto route = serviceRouting()->routeTrack(track);
+            if (!route.extensionId.isEmpty()) return route.extensionId;
+            if (const auto routed = MediaRef::fromUri(route.uri)) return routed->extensionId;
+        }
+        return {};
+    };
+
+    if (m_serviceRadio) {
+        return extensionDisplayName(m_serviceRadio->session.extension);
+    }
+    if (m_dynamicQueueContinuation
+        && m_dynamicQueueContinuation->kind == QLatin1String("generated")
+        && !m_dynamicQueueContinuation->extensionId.isEmpty()) {
+        return extensionDisplayName(m_dynamicQueueContinuation->extensionId);
+    }
+    if (m_player && m_player->radioActive()) {
+        return QStringLiteral("Local Radio");
+    }
+    if (m_player && m_queueSession) {
+        const auto &generated = m_queueSession->generatedOccurrenceIds();
+        if (!generated.isEmpty()) {
+            const auto &queue = m_player->queue();
+            bool hasLocalGenerated = false;
+            for (qsizetype i = queue.size(); i-- > 0;) {
+                const auto &track = queue.at(i);
+                if (track.queueOccurrenceId.isEmpty() || !generated.contains(track.queueOccurrenceId)) {
+                    continue;
+                }
+                const QString extId = trackExtensionId(track);
+                if (!extId.isEmpty()) {
+                    return extensionDisplayName(extId);
+                }
+                hasLocalGenerated = true;
+            }
+            if (hasLocalGenerated) {
+                return QStringLiteral("Local Radio");
+            }
+        }
+    }
+    if (queueCanGenerate()) {
+        const int index = m_player ? m_player->continuationSeedIndex() : -1;
+        if (index >= 0 && index < m_player->queue().size()) {
+            const auto &seed = m_player->queue().at(index);
+            if (seed.hasServiceSource()) {
+                const QString extId = trackExtensionId(seed);
+                if (!extId.isEmpty()) {
+                    return extensionDisplayName(extId);
+                }
+            }
+        }
+        return QStringLiteral("Local Radio");
+    }
+    if (m_player && !m_radioPickPaths.isEmpty()) {
+        for (const auto &track : m_player->queue()) {
+            if (m_radioPickPaths.contains(track.path)) {
+                return QStringLiteral("Local Radio");
+            }
+        }
+    }
+    return {};
 }
 
 void AppCore::startRadioAutoplay()
@@ -9950,6 +10046,7 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
         QJsonObject out{
             {QStringLiteral("queue_can_generate"), queueCanGenerate()},
             {QStringLiteral("queue_continuation_kind"), queueContinuationKind()},
+            {QStringLiteral("queue_autoplay_source"), queueAutoplaySource()},
             {QStringLiteral("dynamic_queue_has_more"), dynamicQueueHasMore()},
             {QStringLiteral("dynamic_queue_loading"), dynamicQueueLoading()},
             {QStringLiteral("dynamic_queue_generated"), dynamicQueueIsGenerated()},
@@ -10093,9 +10190,11 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
                     const bool play = args.value(QStringLiteral("play")).toBool() && enqueue;
                     const bool hasExpectedRevision = args.contains(QStringLiteral("revision"));
                     const qint64 expectedRevision = args.value(QStringLiteral("revision")).toInteger(-1);
+                    const qsizetype requestedCount = requestedPaths.size();
                     admitLocalFiles(this, std::move(unmanagedPaths),
                         [this, ipcCancel, deferred = std::move(deferred), error, enqueue, placement, play,
-                         effectiveActor, hasExpectedRevision, expectedRevision, resolved = std::move(resolved),
+                         effectiveActor, hasExpectedRevision, expectedRevision, requestedCount,
+                         resolved = std::move(resolved),
                          unmanagedIndices = std::move(unmanagedIndices)](LocalFileAdmissionResult admitted) mutable {
                             if (ipcCancel->load(std::memory_order_acquire)) return;
                             if (m_shutdownStarted) {
@@ -10121,9 +10220,7 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
                                 if (slot && !slot->path.isEmpty()) merged.push_back(std::move(*slot));
                             }
                             if (merged.isEmpty()) {
-                                deferred(error(firstError.isEmpty()
-                                    ? QStringLiteral("No playable Core file at the supplied paths")
-                                    : QStringLiteral("No playable Core file at the supplied paths: %1").arg(firstError)));
+                                deferred(error(LocalFileError::formatPlaybackError(requestedCount, firstError)));
                                 return;
                             }
                             auto reply = submitQueueTracks(merged, placement, play, 0, effectiveActor);
@@ -10141,11 +10238,22 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
                     if (!track.path.isEmpty()) tracks.push_back(std::move(track));
                 }
             }
+            if (tracks.isEmpty()) {
+                QString reason;
+                if (!m_selectedHistory) {
+                    const auto enabledRoots = m_database
+                        ? LocalCatalogue::configuredLocalRoots(*m_database, {})
+                        : std::optional<std::vector<std::string>>{};
+                    for (const QString &input : requestedPaths) {
+                        reason = LocalFileError::probePathReason(input, enabledRoots);
+                        if (!reason.isEmpty()) break;
+                    }
+                }
+                return error(LocalFileError::formatPlaybackError(requestedPaths.size(), reason));
+            }
         }
         if (tracks.isEmpty()) {
-            if (m_selectedHistory) return error(QStringLiteral("No playable Core file at the supplied paths"));
-            return error(enqueue ? QStringLiteral("enqueue: none of the given paths exist")
-                                 : QStringLiteral("play-file needs an existing path"));
+            return error(LocalFileError::formatPlaybackError(1, {}));
         }
         const auto placement = !enqueue ? QueuePlacement::Play
             : args.value(QStringLiteral("next")).toBool() ? QueuePlacement::Next : QueuePlacement::Append;

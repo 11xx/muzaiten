@@ -365,6 +365,7 @@ public:
     bool queueAutoplay() const { return m_radioAutoplay.value_or(m_queueAutoplay); }
     bool queueCanGenerate() const;
     QString queueContinuationKind() const;
+    QString queueAutoplaySource() const;
     void setQueueAutoplay(bool enabled);
     void hydrateExtensionTracks(QVector<Track> &tracks);
     void rememberExtensionTrackMetadata(const Track &track);
