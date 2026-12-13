@@ -245,6 +245,10 @@ struct mzt_ipc {
     int64_t ext_request_seq;
     int64_t ext_accounts_seq;
     mzt_catalogue_cache catalogue;
+    bool ext_reopen_replay;
+    bool ext_reopen_preserve_view;
+    mzt_entity_link ext_reopen_detail;
+    char ext_reopen_query[256];
     int64_t active_detail_serial;
     int64_t properties_detail_serial;
 
@@ -5954,6 +5958,70 @@ static void parse_catalogue_page(mzt_ipc_state *s, const pending_req *pr, const 
             }
         }
     }
+    ++s->ext_items_rev;
+}
+
+static bool ext_catalogue_open_internal(mzt_ipc *c, const char *extension_id,
+                                        const char *destination, bool auto_reopen);
+
+static bool is_catalogue_route_fatal_code(const char *code) {
+    return strcmp(code, "capability_denied") == 0 ||
+           strcmp(code, "capability-denied") == 0 ||
+           strcmp(code, "extension_unavailable") == 0 ||
+           strcmp(code, "extension-unavailable") == 0 ||
+           strcmp(code, "route_invalidated") == 0 ||
+           strcmp(code, "route-invalidated") == 0 ||
+           strcmp(code, "stale_connection") == 0 ||
+           strcmp(code, "stale-connection") == 0 ||
+           strcmp(code, "not_found") == 0 ||
+           strcmp(code, "not-found") == 0;
+}
+
+static bool is_catalogue_route_recoverable(const char *code, bool route_closed) {
+    if (strcmp(code, "capability_denied") == 0 ||
+        strcmp(code, "capability-denied") == 0 ||
+        strcmp(code, "auth_expired") == 0 ||
+        strcmp(code, "needs_sign_in") == 0) {
+        return false;
+    }
+    return route_closed ||
+           strcmp(code, "route_invalidated") == 0 ||
+           strcmp(code, "route-invalidated") == 0 ||
+           strcmp(code, "stale_connection") == 0 ||
+           strcmp(code, "stale-connection") == 0 ||
+           strcmp(code, "not_found") == 0 ||
+           strcmp(code, "not-found") == 0;
+}
+
+static bool ext_catalogue_try_reopen(mzt_ipc *c) {
+    mzt_ipc_state *s = &c->st;
+    if (s->conn != MZT_CONN_CONNECTED || s->ext_active_id[0] == '\0' || s->ext_route_reopen_attempts >= 1) {
+        return false;
+    }
+    char ext_id[sizeof(s->ext_active_id)];
+    char dest[sizeof(s->ext_destination)];
+    char query[sizeof(s->ext_search_active_query)];
+    mzt_entity_link detail = c->catalogue.detail;
+    copy_str(ext_id, sizeof(ext_id), s->ext_active_id);
+    copy_str(dest, sizeof(dest), s->ext_destination[0] != '\0' ? s->ext_destination : "home");
+    copy_str(query, sizeof(query), s->ext_search_active_query);
+
+    bool preserve_view = !s->ext_cached && (s->ext_item_count > 0U || s->ext_has_detail_root);
+    s->ext_route_open = false;
+    s->ext_route_id[0] = '\0';
+    s->ext_route_closed_err = false;
+    s->ext_route_reopen_attempts++;
+    c->ext_reopen_replay = true;
+    c->ext_reopen_preserve_view = preserve_view;
+    c->ext_reopen_detail = detail;
+    copy_str(c->ext_reopen_query, sizeof(c->ext_reopen_query), query);
+    if (!ext_catalogue_open_internal(c, ext_id, dest, true)) {
+        c->ext_reopen_replay = false;
+        c->ext_reopen_preserve_view = false;
+        return false;
+    }
+    (void)mzt_ipc_ext_accounts_list(c, ext_id);
+    return true;
 }
 
 static void apply_ext_catalogue_page(mzt_ipc *c, const pending_req *pr, const mzt_json *msg, bool is_detail) {
@@ -5961,6 +6029,9 @@ static void apply_ext_catalogue_page(mzt_ipc *c, const pending_req *pr, const mz
     if (!mzt_catalogue_accept(cache, &c->st, msg, pr && pr->req_offset == 1)) return;
     parse_catalogue_page(cache->staged ? cache->staged : &c->st, pr, msg, is_detail);
     mzt_catalogue_publish(cache, &c->st);
+    if (!c->st.ext_error[0] && !c->st.ext_detail_load_failed) {
+        c->st.ext_route_reopen_attempts = 0;
+    }
 }
 
 static void apply_ext_accounts_reply(mzt_ipc *c, const mzt_json *msg) {
@@ -6234,21 +6305,60 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
             } else if (strcmp(domain, "extensions") == 0) {
                 const char *extension = mzt_json_str(mzt_json_get(msg, "extension_id"), "");
                 const char *account = mzt_json_str(mzt_json_get(msg, "connection_id"), "");
-                if ((!extension[0] || !strcmp(extension, s->ext_active_id)) &&
-                    (!account[0] || !strcmp(account, s->ext_connection_id))) c->catalogue.dirty = true;
-                s->extensions_push_rev++;
-                s->ext_ready_gen++;
-                if (s->current_ext_id[0] != '\0' || s->current_navigation.artist.key[0] != '\0' ||
-                    s->current_navigation.album.key[0] != '\0') {
-                    s->current_navigation = (mzt_track_navigation){0};
-                    (void)mzt_ipc_fetch_status(c);
+                const char *route_id = mzt_json_str(mzt_json_get(msg, "route_id"), "");
+                const mzt_json *fields = mzt_json_get(msg, "fields");
+                bool has_fields = (fields != NULL && fields->type == MZT_JSON_ARRAY);
+                bool f_extensions = false, f_signin = false, f_vault = false;
+                bool f_service_routing = false, f_catalogue = false, f_route_closed = false;
+                if (has_fields) {
+                    size_t nf = mzt_json_len(fields);
+                    for (size_t fi = 0U; fi < nf; ++fi) {
+                        const char *f = mzt_json_str(mzt_json_at(fields, fi), "");
+                        if (strcmp(f, "extensions") == 0) f_extensions = true;
+                        else if (strcmp(f, "signin") == 0) f_signin = true;
+                        else if (strcmp(f, "vault") == 0) f_vault = true;
+                        else if (strcmp(f, "service_routing") == 0) f_service_routing = true;
+                        else if (strcmp(f, "catalogue") == 0) f_catalogue = true;
+                        else if (strcmp(f, "catalogue_route_closed") == 0) f_route_closed = true;
+                    }
                 }
-                for (size_t i = 0; i < s->queue_count; ++i) {
-                    mzt_track_navigation *nav = &s->queue_items[i].navigation;
-                    if (!nav->local_library && !nav->source.file[0]) *nav = (mzt_track_navigation){0};
+                if (f_route_closed) {
+                    bool route_match = s->ext_route_open &&
+                        ((route_id[0] != '\0' && strcmp(route_id, s->ext_route_id) == 0) ||
+                         (route_id[0] == '\0' && (!extension[0] || strcmp(extension, s->ext_active_id) == 0)));
+                    if (route_match) {
+                        s->ext_route_open = false;
+                        s->ext_route_id[0] = '\0';
+                        mzt_catalogue_discard(&c->catalogue);
+                        s->ext_quiet_refresh = false;
+                        c->catalogue.dirty = true;
+                    }
                 }
-                c->queue_refresh_needed = true;
-                if (s->ext_signin.active && s->ext_signin.extension_id[0] != '\0') {
+                bool ext_acc_match = (!extension[0] || !strcmp(extension, s->ext_active_id)) &&
+                                     (!account[0] || !strcmp(account, s->ext_connection_id));
+                if ((!has_fields || f_signin || f_catalogue) && ext_acc_match) {
+                    c->catalogue.dirty = true;
+                }
+                bool only_route_closed = has_fields && f_route_closed &&
+                    !f_extensions && !f_signin && !f_vault && !f_service_routing && !f_catalogue;
+                if (!only_route_closed) {
+                    s->extensions_push_rev++;
+                }
+                if (!has_fields || f_extensions || f_signin || f_service_routing) {
+                    s->ext_ready_gen++;
+                    if (s->current_ext_id[0] != '\0' || s->current_navigation.artist.key[0] != '\0' ||
+                        s->current_navigation.album.key[0] != '\0') {
+                        s->current_navigation = (mzt_track_navigation){0};
+                        (void)mzt_ipc_fetch_status(c);
+                    }
+                    for (size_t i = 0; i < s->queue_count; ++i) {
+                        mzt_track_navigation *nav = &s->queue_items[i].navigation;
+                        if (!nav->local_library && !nav->source.file[0]) *nav = (mzt_track_navigation){0};
+                    }
+                    c->queue_refresh_needed = true;
+                }
+                if ((!has_fields || f_signin || f_extensions) &&
+                    s->ext_signin.active && s->ext_signin.extension_id[0] != '\0') {
                     (void)mzt_ipc_ext_signin_view(c, s->ext_signin.extension_id, s->ext_signin.owner);
                 }
             } else if (strcmp(domain, "radio") == 0) {
@@ -6544,8 +6654,29 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         bool is_artwork_req = (pr.kind == REQ_ARTWORK_LOCAL ||
                                pr.kind == REQ_ARTWORK_CURRENT ||
                                pr.kind == REQ_ARTWORK_EXT);
-        if (scope == MZT_READ_SCOPE_NONE && !is_artwork_req) {
-            mzt_ipc_push_notice(c, cmd_label, notice, code, true, false, 7000);
+        bool is_ext_cat_req = (pr.kind == REQ_EXT_CAT_OPEN ||
+                               pr.kind == REQ_EXT_CAT_BROWSE ||
+                               pr.kind == REQ_EXT_CAT_DETAIL);
+        bool is_ext_action_req = (pr.kind == REQ_EXT_CAT_ACTION ||
+                                  pr.kind == REQ_EXT_CAT_PLAY);
+        bool ext_route_closed = (is_ext_cat_req || is_ext_action_req) &&
+                                mzt_json_bool(mzt_json_get(msg, "route_closed"), false);
+        bool ext_fatal_code = (is_ext_cat_req || is_ext_action_req) && is_catalogue_route_fatal_code(code);
+        bool ext_auth_err = (is_ext_cat_req || is_ext_action_req) &&
+                            (!strcmp(code, "auth_expired") || !strcmp(code, "needs_sign_in"));
+        bool ext_can_reopen = !ext_auth_err &&
+                              is_catalogue_route_recoverable(code, ext_route_closed) &&
+                              s->ext_route_reopen_attempts < 1 &&
+                              s->ext_active_id[0] != '\0';
+        bool suppress_error_toast =
+            (is_ext_cat_req && pr.kind != REQ_EXT_CAT_OPEN && ext_can_reopen) ||
+            (is_ext_cat_req && s->ext_quiet_refresh && !ext_route_closed && !ext_fatal_code &&
+             !ext_auth_err && pr.kind != REQ_EXT_CAT_OPEN);
+        if (scope == MZT_READ_SCOPE_NONE && !is_artwork_req && !suppress_error_toast) {
+            const char *toast_msg = (is_ext_action_req && ext_can_reopen)
+                ? "Catalogue session expired. Reconnecting, try the action again."
+                : notice;
+            mzt_ipc_push_notice(c, cmd_label, toast_msg, code, true, false, 7000);
         }
         if (pr.kind == REQ_SEARCH || pr.kind == REQ_SEARCH_V2) s->search_pending = false;
         if (pr.kind == REQ_SEARCH_STATUS) {
@@ -6604,34 +6735,40 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
             s->state_version++;
             return true;
         }
-        if (pr.kind == REQ_EXT_CAT_OPEN || pr.kind == REQ_EXT_CAT_BROWSE || pr.kind == REQ_EXT_CAT_DETAIL) {
+        if (is_ext_cat_req) {
+            bool was_quiet = s->ext_quiet_refresh;
             s->ext_loading = false;
+            s->ext_quiet_refresh = false;
+            if (pr.kind == REQ_EXT_CAT_OPEN) {
+                c->ext_reopen_replay = false;
+                c->ext_reopen_preserve_view = false;
+            }
+            if (pr.kind != REQ_EXT_CAT_OPEN && ext_can_reopen && ext_catalogue_try_reopen(c)) {
+                s->state_version++;
+                return true;
+            }
+            if (was_quiet && !ext_route_closed && !ext_fatal_code && !ext_auth_err &&
+                pr.kind != REQ_EXT_CAT_OPEN && !c->catalogue.saved) {
+                mzt_catalogue_discard(&c->catalogue);
+                c->catalogue.dirty = true;
+                s->state_version++;
+                return true;
+            }
             if (s->ext_cached) {
                 s->ext_detail_load_failed = true;
                 c->catalogue.dirty = true;
             }
             copy_str(s->ext_error, sizeof(s->ext_error), err);
-            bool route_closed = mzt_json_bool(mzt_json_get(msg, "route_closed"), false);
-            bool fatal_code = (strcmp(code, "capability_denied") == 0 ||
-                               strcmp(code, "capability-denied") == 0 ||
-                               strcmp(code, "extension_unavailable") == 0 ||
-                               strcmp(code, "extension-unavailable") == 0 ||
-                               strcmp(code, "route_invalidated") == 0 ||
-                               strcmp(code, "route-invalidated") == 0 ||
-                               strcmp(code, "stale_connection") == 0 ||
-                               strcmp(code, "stale-connection") == 0 ||
-                               strcmp(code, "not_found") == 0 ||
-                               strcmp(code, "not-found") == 0);
             if (pr.req_offset == 1 && pr.req_limit > 0 && (size_t)pr.req_limit <= s->ext_section_count)
                 s->ext_sections[pr.req_limit - 1].load_failed = true;
             else if (pr.req_offset == 1) {
                 s->ext_detail_load_failed = true;
                 s->ext_cursor_expired = !strcmp(code, "stale_cursor") || !strcmp(code, "stale-cursor");
             }
-            if (route_closed || fatal_code || pr.kind == REQ_EXT_CAT_OPEN ||
-                !strcmp(code, "auth_expired") || !strcmp(code, "needs_sign_in")) {
+            if (ext_route_closed || ext_fatal_code || pr.kind == REQ_EXT_CAT_OPEN || ext_auth_err) {
                 mzt_catalogue_freeze(s);
                 mzt_catalogue_discard(&c->catalogue);
+                s->ext_detail_load_failed = true;
                 s->ext_route_open = false;
                 s->ext_route_id[0] = '\0';
                 s->ext_route_closed_err = true;
@@ -6639,9 +6776,20 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
             s->state_version++;
             return true;
         }
-        if (pr.kind == REQ_EXT_CAT_ACTION || pr.kind == REQ_EXT_CAT_PLAY) {
+        if (is_ext_action_req) {
             copy_str(s->ext_error, sizeof(s->ext_error), err);
-            mzt_ipc_push_notice(c, "extensions", err, code, true, false, 0);
+            if (ext_can_reopen && ext_catalogue_try_reopen(c)) {
+                s->state_version++;
+                return true;
+            }
+            if (ext_route_closed || ext_fatal_code || ext_auth_err) {
+                mzt_catalogue_freeze(s);
+                mzt_catalogue_discard(&c->catalogue);
+                s->ext_detail_load_failed = true;
+                s->ext_route_open = false;
+                s->ext_route_id[0] = '\0';
+                s->ext_route_closed_err = true;
+            }
             s->state_version++;
             return true;
         }
@@ -7044,7 +7192,10 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
              strlen(cid) >= sizeof(s->ext_connection_id) ||
              strlen(cid) != mzt_json_len(mzt_json_get(msg, "connection_id")))) {
             close_unused_track_route(c, rid);
+            c->ext_reopen_replay = false;
+            c->ext_reopen_preserve_view = false;
             s->ext_loading = s->ext_route_open = false;
+            s->ext_quiet_refresh = false;
             s->ext_route_closed_err = true;
             copy_str(s->ext_error, sizeof(s->ext_error), "Catalogue route changed. Reopen this view.");
             break;
@@ -7107,10 +7258,40 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
             } else {
                 c->catalogue.generation = mzt_json_u64(mzt_json_get(msg, "connection_generation"), 0);
                 if (!cid[0] || strlen(cid) >= sizeof(s->ext_connection_id)) c->catalogue.generation = 0;
-                mzt_ipc_ext_catalogue_browse(c, dst, NULL);
+                if (c->ext_reopen_replay) {
+                    bool preserve = c->ext_reopen_preserve_view && !s->ext_cached &&
+                                    (s->ext_item_count > 0U || s->ext_has_detail_root);
+                    mzt_entity_link d = c->ext_reopen_detail;
+                    char q[sizeof(c->ext_reopen_query)];
+                    copy_str(q, sizeof(q), c->ext_reopen_query);
+                    c->ext_reopen_replay = false;
+                    c->ext_reopen_preserve_view = false;
+                    c->ext_reopen_detail = (mzt_entity_link){0};
+                    c->ext_reopen_query[0] = '\0';
+                    if (preserve) c->catalogue.refreshing = true;
+                    bool replayed = false;
+                    if (d.key[0] != '\0') {
+                        replayed = mzt_ipc_ext_catalogue_detail_ex(c, d.service, d.item, d.key, d.kind, NULL);
+                    } else if (q[0] != '\0') {
+                        replayed = mzt_ipc_ext_catalogue_search(c, q, NULL);
+                    } else {
+                        replayed = mzt_ipc_ext_catalogue_browse(c, dst, NULL);
+                    }
+                    c->catalogue.refreshing = false;
+                    if (!replayed) {
+                        s->ext_loading = false;
+                        s->ext_quiet_refresh = false;
+                    }
+                } else {
+                    if (!mzt_ipc_ext_catalogue_browse(c, dst, NULL)) {
+                        s->ext_loading = false;
+                        s->ext_quiet_refresh = false;
+                    }
+                }
             }
         } else {
             s->ext_loading = false;
+            s->ext_quiet_refresh = false;
         }
         break;
     }
@@ -7769,7 +7950,13 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     mzt_catalogue_reset(&c->catalogue, &c->st);
     c->st.ext_route_closed_err = false;
     c->st.ext_route_open = false;
+    c->st.ext_route_reopen_attempts = 0;
     c->st.ext_loading = false;
+    c->st.ext_quiet_refresh = false;
+    c->ext_reopen_replay = false;
+    c->ext_reopen_preserve_view = false;
+    c->ext_reopen_detail = (mzt_entity_link){0};
+    c->ext_reopen_query[0] = '\0';
     ++c->st.ext_content_id;
     c->st.ext_in_detail = false;
     c->st.ext_route_id[0] = '\0';
@@ -11446,18 +11633,30 @@ static bool send_catalogue_request(mzt_ipc *c, const char *line, req_kind kind, 
         return false;
     }
     ++c->ext_request_seq;
+    bool preserve_reopen = (kind == REQ_EXT_CAT_OPEN && c->ext_reopen_preserve_view &&
+                            !s->ext_cached && (s->ext_item_count > 0U || s->ext_has_detail_root));
     if (kind == REQ_EXT_CAT_OPEN || kind == REQ_EXT_CAT_CLOSE) {
         ++c->ext_accounts_seq;
-        mzt_catalogue_reset(&c->catalogue, s);
+        if (preserve_reopen) mzt_catalogue_reset_route_meta(&c->catalogue, s);
+        else mzt_catalogue_reset(&c->catalogue, s);
     }
+    bool live_refresh = (!append && c->catalogue.refreshing && !s->ext_cached && !c->catalogue.saved &&
+                         (s->ext_item_count > 0U || s->ext_has_detail_root)) || preserve_reopen;
     if (!append) {
-        ++s->ext_content_id;
-        s->ext_cursor_expired = false;
-        if (!c->catalogue.refreshing) {
+        if (!live_refresh) {
+            ++s->ext_content_id;
+            s->ext_cursor_expired = false;
+        }
+        if (!c->catalogue.refreshing && !preserve_reopen) {
             s->ext_next_cursor[0] = '\0';
             s->ext_has_more = false;
             s->ext_detail_load_failed = false;
         }
+        s->ext_quiet_refresh = live_refresh;
+    } else if (c->catalogue.live_refresh && c->catalogue.staged) {
+        s->ext_quiet_refresh = true;
+    } else {
+        s->ext_quiet_refresh = false;
     }
     s->ext_loading = kind != REQ_EXT_CAT_CLOSE;
     s->ext_error[0] = '\0';
@@ -11465,7 +11664,8 @@ static bool send_catalogue_request(mzt_ipc *c, const char *line, req_kind kind, 
     return true;
 }
 
-bool mzt_ipc_ext_catalogue_open(mzt_ipc *c, const char *extension_id, const char *destination) {
+static bool ext_catalogue_open_internal(mzt_ipc *c, const char *extension_id,
+                                        const char *destination, bool auto_reopen) {
     if (c == NULL || c->st.conn != MZT_CONN_CONNECTED || extension_id == NULL || extension_id[0] == '\0') {
         return false;
     }
@@ -11475,14 +11675,31 @@ bool mzt_ipc_ext_catalogue_open(mzt_ipc *c, const char *extension_id, const char
         return false;
     if (mzt_json_quote(extension_id, qe, sizeof(qe)) == 0U) return false;
     if (mzt_json_quote(dst, qd, sizeof(qd)) == 0U) return false;
+    if (!auto_reopen) {
+        c->st.ext_route_reopen_attempts = 0;
+        c->ext_reopen_replay = false;
+        c->ext_reopen_preserve_view = false;
+        c->ext_reopen_detail = (mzt_entity_link){0};
+        c->ext_reopen_query[0] = '\0';
+    }
     copy_str(c->st.ext_active_id, sizeof(c->st.ext_active_id), extension_id);
     copy_str(c->st.ext_destination, sizeof(c->st.ext_destination), dst);
-    c->st.ext_search_active_query[0] = '\0';
+    if (!auto_reopen || !c->ext_reopen_preserve_view) {
+        c->st.ext_search_active_query[0] = '\0';
+    }
     char buf[512];
     snprintf(buf, sizeof(buf),
              "{\"command\":\"extension-catalogue-open\",\"args\":{\"extension_id\":%s,\"destination\":%s}}",
              qe, qd);
     return send_catalogue_request(c, buf, REQ_EXT_CAT_OPEN, NULL, extension_id);
+}
+
+bool mzt_ipc_ext_catalogue_open(mzt_ipc *c, const char *extension_id, const char *destination) {
+    return ext_catalogue_open_internal(c, extension_id, destination, false);
+}
+
+bool mzt_ipc_ext_catalogue_reopen(mzt_ipc *c) {
+    return c != NULL && ext_catalogue_try_reopen(c);
 }
 
 bool mzt_ipc_ext_catalogue_browse(mzt_ipc *c, const char *destination, const char *cursor) {

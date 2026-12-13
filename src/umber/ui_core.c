@@ -2708,6 +2708,8 @@ void mzt_ui_destroy(mzt_ui *ui) {
     free(ui->files_history);
     free(ui->history_view.destinations);
     free(ui->history_modal.destinations);
+    free(ui->history_view.pending_sel);
+    free(ui->history_modal.pending_sel);
     free(ui->hist_hits);
     free(ui->vis_drawer_rows);
     free(ui->tmp_drawer_indices);
@@ -2725,6 +2727,9 @@ void mzt_ui_destroy(mzt_ui *ui) {
     free(ui->selected_rows);
     free(ui->queue_drag);
     free(ui->queue_moved);
+    free(ui->queue_frame_keys);
+    free(ui->rs_queue_keys);
+    free(ui->rs_queue_pending_sel);
     ush_selection_close(ui->row_selection);
     ush_selection_close(ui->rs_queue_sel);
     mzt_rs_queue_cancel_action(ui);
@@ -2745,6 +2750,7 @@ void mzt_ui_destroy(mzt_ui *ui) {
     free(ui->ext_carousels);
     free(ui->ext_hdr_zones);
     ush_selection_close(ui->ext_sel);
+    free(ui->ext_item_keys);
     free(ui->ext_vis_order);
     free(ui->ext_vis_order_y);
     free(ui->ext_vis_order_h);
@@ -4145,10 +4151,17 @@ static void ext_sync_visit(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st) {
     const mzt_ext_nav_entry *entry = &visit->entry;
     if (!st->ext_route_open || strcmp(st->ext_active_id, h->extension_id) != 0) {
         if (h->extension_id[0] == '\0') return;
-        ui->ext_visit_pending = true;
-        ui->ext_visit_restoring = true;
         cat_copy(ui->live_ext_opened_id, sizeof(ui->live_ext_opened_id), h->extension_id);
         ui->live_ext_retry_rev = st->extensions_push_rev;
+        bool quiet_reopen = !st->ext_route_open && !st->ext_route_closed_err &&
+                            strcmp(st->ext_active_id, h->extension_id) == 0 &&
+                            !st->ext_cached && (st->ext_item_count > 0U || st->ext_has_detail_root) &&
+                            st->ext_route_reopen_attempts < 1;
+        if (quiet_reopen && mzt_ipc_ext_catalogue_reopen(ipc)) {
+            return;
+        }
+        ui->ext_visit_pending = true;
+        ui->ext_visit_restoring = true;
         (void)mzt_ipc_ext_catalogue_open(ipc, h->extension_id, entry->destination);
         (void)mzt_ipc_ext_accounts_list(ipc, h->extension_id);
         return;
@@ -4384,10 +4397,228 @@ void mzt_ext_carousel_scroll_by(mzt_ui *ui, int sec_idx, double delta_px, bool i
                                  immediate || ui->system_reduced_motion, scroll->max, now_ms);
 }
 
+static int size_t_cmp(const void *a, const void *b) {
+    size_t x = *(const size_t *)a;
+    size_t y = *(const size_t *)b;
+    return (x > y) - (x < y);
+}
+
+void mzt_ush_selection_restore(ush_selection *sel, const size_t *rows, size_t count,
+                               size_t total, int anchor, int focus) {
+    if (sel == NULL) return;
+    ush_selection_clear(sel);
+    if (rows == NULL || count == 0U || total == 0U) return;
+    size_t *sorted = (size_t *)malloc(count * sizeof(*sorted));
+    if (sorted == NULL) return;
+    size_t n = 0U;
+    for (size_t i = 0U; i < count; ++i) {
+        if (rows[i] < total) sorted[n++] = rows[i];
+    }
+    if (n == 0U) {
+        free(sorted);
+        return;
+    }
+    qsort(sorted, n, sizeof(*sorted), size_t_cmp);
+    size_t uniq = 0U;
+    for (size_t i = 0U; i < n; ++i) {
+        if (uniq == 0U || sorted[i] != sorted[uniq - 1U]) sorted[uniq++] = sorted[i];
+    }
+    bool contiguous = (sorted[uniq - 1U] - sorted[0] + 1U == uniq);
+    if (contiguous && anchor >= 0 && focus >= 0 &&
+        (((size_t)anchor == sorted[0] && (size_t)focus == sorted[uniq - 1U]) ||
+         ((size_t)anchor == sorted[uniq - 1U] && (size_t)focus == sorted[0]))) {
+        (void)ush_selection_click(sel, (size_t)anchor, total, USH_MOD_NONE);
+        if (focus != anchor) {
+            (void)ush_selection_click(sel, (size_t)focus, total, USH_MOD_SHIFT);
+        }
+        free(sorted);
+        return;
+    }
+    bool focus_in_set = false;
+    for (size_t i = 0U; i < uniq; ++i) {
+        if (focus >= 0 && sorted[i] == (size_t)focus) {
+            focus_in_set = true;
+            continue;
+        }
+        (void)ush_selection_click(sel, sorted[i], total, USH_MOD_CTRL);
+    }
+    if (focus_in_set) {
+        (void)ush_selection_click(sel, (size_t)focus, total, USH_MOD_CTRL);
+    }
+    free(sorted);
+}
+
+struct mzt_ext_sel_key {
+    char identity[65];
+    char occurrence[513];
+    char key[513];
+    char title[192];
+    char artist[192];
+    int identity_ordinal;
+    int key_ordinal;
+};
+
+static int ext_match_sel_key(const struct mzt_ext_sel_key *old_k,
+                             const struct mzt_ext_sel_key *new_keys, size_t new_n,
+                             bool *claimed, bool consume) {
+    if (old_k == NULL || new_keys == NULL || new_n == 0U) return -1;
+    /* 1. Exact occurrence_key match (preferred for playlists with duplicates). */
+    if (old_k->occurrence[0] != '\0') {
+        int fallback = -1;
+        for (size_t i = 0U; i < new_n; ++i) {
+            if (claimed != NULL && claimed[i]) continue;
+            if (strcmp(new_keys[i].occurrence, old_k->occurrence) != 0) continue;
+            if (new_keys[i].identity_ordinal == old_k->identity_ordinal) {
+                if (consume && claimed != NULL) claimed[i] = true;
+                return (int)i;
+            }
+            if (fallback < 0) fallback = (int)i;
+        }
+        if (fallback >= 0) {
+            if (consume && claimed != NULL) claimed[fallback] = true;
+            return fallback;
+        }
+    }
+    /* 2. Stable catalogue identity (matches across disk-cached -> live and live -> live). */
+    if (old_k->identity[0] != '\0') {
+        int fallback = -1;
+        for (size_t i = 0U; i < new_n; ++i) {
+            if (claimed != NULL && claimed[i]) continue;
+            if (strcmp(new_keys[i].identity, old_k->identity) != 0) continue;
+            if (new_keys[i].identity_ordinal == old_k->identity_ordinal) {
+                if (consume && claimed != NULL) claimed[i] = true;
+                return (int)i;
+            }
+            if (fallback < 0) fallback = (int)i;
+        }
+        if (fallback >= 0) {
+            if (consume && claimed != NULL) claimed[fallback] = true;
+            return fallback;
+        }
+    }
+    /* 3. Item key fallback when occurrence_key changed across a live refresh. */
+    if (old_k->key[0] != '\0') {
+        int fallback = -1;
+        for (size_t i = 0U; i < new_n; ++i) {
+            if (claimed != NULL && claimed[i]) continue;
+            if (strcmp(new_keys[i].key, old_k->key) != 0) continue;
+            if (new_keys[i].key_ordinal == old_k->key_ordinal) {
+                if (consume && claimed != NULL) claimed[i] = true;
+                return (int)i;
+            }
+            if (fallback < 0) fallback = (int)i;
+        }
+        if (fallback >= 0) {
+            if (consume && claimed != NULL) claimed[fallback] = true;
+            return fallback;
+        }
+    }
+    /* 4. Title + artist fallback for keyless rows. */
+    if (old_k->title[0] != '\0') {
+        for (size_t i = 0U; i < new_n; ++i) {
+            if (claimed != NULL && claimed[i]) continue;
+            if (strcmp(new_keys[i].title, old_k->title) == 0 &&
+                strcmp(new_keys[i].artist, old_k->artist) == 0) {
+                if (consume && claimed != NULL) claimed[i] = true;
+                return (int)i;
+            }
+        }
+    }
+    return -1;
+}
+
+void mzt_ext_sync_selection(mzt_ui *ui, const mzt_ipc_state *st) {
+    if (ui == NULL || st == NULL || ui->ext_sel == NULL) return;
+    if (ui->ext_item_keys_rev == st->ext_items_rev &&
+        ui->ext_item_keys_content == st->ext_content_id) {
+        return;
+    }
+    const size_t new_n = st->ext_item_count;
+    struct mzt_ext_sel_key *new_keys = new_n > 0U
+        ? (struct mzt_ext_sel_key *)calloc(new_n, sizeof(*new_keys))
+        : NULL;
+    if (new_n > 0U && new_keys == NULL) return;
+
+    for (size_t i = 0U; i < new_n; ++i) {
+        const mzt_ext_item *it = &st->ext_items[i];
+        mzt_catalogue_identity(it, new_keys[i].identity);
+        cat_copy(new_keys[i].occurrence, sizeof(new_keys[i].occurrence), it->occurrence_key);
+        cat_copy(new_keys[i].key, sizeof(new_keys[i].key), it->key);
+        cat_copy(new_keys[i].title, sizeof(new_keys[i].title), it->title);
+        cat_copy(new_keys[i].artist, sizeof(new_keys[i].artist), it->artist);
+        int id_ord = 0, key_ord = 0;
+        for (size_t j = 0U; j < i; ++j) {
+            if (new_keys[i].identity[0] != '\0' &&
+                strcmp(new_keys[j].identity, new_keys[i].identity) == 0) {
+                ++id_ord;
+            }
+            if (new_keys[i].key[0] != '\0' &&
+                strcmp(new_keys[j].key, new_keys[i].key) == 0) {
+                ++key_ord;
+            }
+        }
+        new_keys[i].identity_ordinal = id_ord;
+        new_keys[i].key_ordinal = key_ord;
+    }
+
+    bool same_view = (ui->ext_item_keys != NULL &&
+                      ui->ext_item_keys_content == st->ext_content_id &&
+                      st->ext_content_id != 0ULL);
+    if (same_view) {
+        size_t old_sel_n = 0U;
+        const size_t *old_sel_ptr = ush_selection_indices(ui->ext_sel, &old_sel_n);
+        int old_focus = mzt_ext_sel_focus(ui);
+        int old_anchor = mzt_ext_sel_anchor(ui);
+        if (old_sel_n > 0U || old_focus >= 0 || old_anchor >= 0) {
+            size_t *old_rows = old_sel_n > 0U ? (size_t *)malloc(old_sel_n * sizeof(*old_rows)) : NULL;
+            size_t *new_rows = old_sel_n > 0U ? (size_t *)malloc(old_sel_n * sizeof(*new_rows)) : NULL;
+            bool *claimed = new_n > 0U ? (bool *)calloc(new_n, sizeof(*claimed)) : NULL;
+            if ((old_sel_n == 0U || (old_rows != NULL && new_rows != NULL)) &&
+                (new_n == 0U || claimed != NULL)) {
+                if (old_sel_n > 0U) memcpy(old_rows, old_sel_ptr, old_sel_n * sizeof(*old_rows));
+                size_t kept = 0U;
+                int new_focus = -1;
+                int new_anchor = -1;
+                for (size_t i = 0U; i < old_sel_n; ++i) {
+                    size_t orow = old_rows[i];
+                    if (orow >= ui->ext_item_keys_count) continue;
+                    int nrow = ext_match_sel_key(&ui->ext_item_keys[orow], new_keys, new_n, claimed, true);
+                    if (nrow >= 0) {
+                        new_rows[kept++] = (size_t)nrow;
+                        if ((int)orow == old_focus) new_focus = nrow;
+                        if ((int)orow == old_anchor) new_anchor = nrow;
+                    }
+                }
+                if (new_focus < 0 && old_focus >= 0 && (size_t)old_focus < ui->ext_item_keys_count) {
+                    new_focus = ext_match_sel_key(&ui->ext_item_keys[old_focus], new_keys, new_n, NULL, false);
+                }
+                if (new_anchor < 0 && old_anchor >= 0 && (size_t)old_anchor < ui->ext_item_keys_count) {
+                    new_anchor = ext_match_sel_key(&ui->ext_item_keys[old_anchor], new_keys, new_n, NULL, false);
+                }
+                if (new_focus < 0 && kept > 0U) new_focus = (int)new_rows[0];
+                if (new_anchor < 0) new_anchor = new_focus;
+                mzt_ush_selection_restore(ui->ext_sel, new_rows, kept, new_n, new_anchor, new_focus);
+                ui->ext_sel_anchor = kept > 0U ? new_anchor : -1;
+                ui->ext_sel_focus = kept > 0U ? new_focus : -1;
+            }
+            free(old_rows);
+            free(new_rows);
+            free(claimed);
+        }
+    }
+
+    free(ui->ext_item_keys);
+    ui->ext_item_keys = new_keys;
+    ui->ext_item_keys_count = new_n;
+    ui->ext_item_keys_rev = st->ext_items_rev;
+    ui->ext_item_keys_content = st->ext_content_id;
+}
+
 /* Measure actual layout on both sides of the refresh, including sort, folds
  * and grid wrapping. Repeated identities use their visual occurrence. */
 void mzt_ext_cache_layout(mzt_ui *ui, const mzt_ipc_state *st) {
     ui->ext_cache_repaint = false;
+    mzt_ext_sync_selection(ui, st);
     if (st->ext_cached) {
         ui->ext_cache_content = st->ext_content_id;
         ui->ext_cache_anchor[0] = 0;
@@ -4408,7 +4639,6 @@ void mzt_ext_cache_layout(mzt_ui *ui, const mzt_ipc_state *st) {
     }
     if (!ui->ext_cache_content || ui->ext_cache_content != st->ext_content_id) return;
     ui->ext_cache_content = 0;
-    mzt_ext_sel_clear(ui);
     if (!ui->ext_cache_anchor[0]) return;
     for (int i = 0; i < ui->ext_vis_order_count; ++i) {
         size_t row = (size_t)ui->ext_vis_order[i];
@@ -4430,12 +4660,13 @@ static bool ext_is_tier_a_browse(const mzt_ipc_state *st) {
 }
 
 const char *mzt_ext_page_label(const mzt_ipc_state *st, const mzt_ext_section *shelf) {
+    bool loading = st->ext_loading && !st->ext_quiet_refresh;
     if (shelf != NULL) {
-        if (st->ext_loading) return "Loading more...";
+        if (loading) return "Loading more...";
         if (shelf->load_failed) return "Retry";
         return "Load more...";
     }
-    if (st->ext_loading) {
+    if (loading) {
         if (st->ext_in_detail && st->ext_detail_dynamic) return "Adding recommended tracks...";
         if (!st->ext_in_detail) return "Loading next page...";
         return "Loading more tracks...";
@@ -4512,9 +4743,14 @@ static void ext_page_pause(mzt_ui *ui) {
 void mzt_ext_page_input(mzt_ui *ui, mzt_ipc *ipc, int section, double delta, bool manual) {
     const mzt_ipc_state *st = ipc ? mzt_ipc_get_state(ipc) : NULL;
     if (st && st->ext_cached) {
-        if (manual && section < 0 && st->ext_route_open && st->ext_detail_load_failed && !st->ext_loading
-            && ui->view == MZT_VIEW_EXTENSIONS && !ui->ext_visit_pending && !mzt_has_any_overlay(ui))
-            (void)mzt_ipc_ext_catalogue_more(ipc, -1);
+        if (manual && section < 0 && st->ext_detail_load_failed && !st->ext_loading
+            && ui->view == MZT_VIEW_EXTENSIONS && !ui->ext_visit_pending && !mzt_has_any_overlay(ui)) {
+            if (st->ext_route_open) {
+                (void)mzt_ipc_ext_catalogue_more(ipc, -1);
+            } else if (st->ext_active_id[0] != '\0') {
+                (void)mzt_ipc_ext_catalogue_open(ipc, st->ext_active_id, st->ext_destination);
+            }
+        }
         return;
     }
     if (!st || !st->ext_route_open || ui->view != MZT_VIEW_EXTENSIONS ||
@@ -5473,7 +5709,126 @@ static void sync_art_visible_row(mzt_ipc *ipc, const mzt_ipc_state *st, const mz
     }
 }
 
+static void clear_history_pending_sel(mzt_history_pane *pane) {
+    if (pane == NULL) return;
+    free(pane->pending_sel);
+    pane->pending_sel = NULL;
+    pane->pending_sel_count = 0U;
+    pane->has_pending_anchor = false;
+    pane->has_pending_focus = false;
+    pane->pending_sel_serial = 0;
+    pane->pending_sel_active = false;
+}
+
+static bool history_row_key_valid(const mzt_history_row *row) {
+    return row != NULL && (row->listen_id[0] != '\0' || row->id > 0);
+}
+
+static mzt_history_sel_key history_row_make_key(const mzt_history_row *row) {
+    mzt_history_sel_key k = {0};
+    k.id = row->id;
+    cat_copy(k.listen_id, sizeof(k.listen_id), row->listen_id);
+    return k;
+}
+
+static bool history_row_matches_key(const mzt_history_row *row, const mzt_history_sel_key *key) {
+    if (row == NULL || key == NULL) return false;
+    if (key->listen_id[0] != '\0') return strcmp(row->listen_id, key->listen_id) == 0;
+    if (key->id > 0) return row->id == key->id;
+    return false;
+}
+
+static void capture_history_pending_sel(mzt_history_pane *pane, const mzt_ipc_state *st) {
+    clear_history_pending_sel(pane);
+    if (pane == NULL || pane->selection == NULL || st == NULL ||
+        !st->history_loaded || st->history_count == 0U) {
+        return;
+    }
+    size_t sel_n = 0U;
+    const size_t *sel = ush_selection_indices(pane->selection, &sel_n);
+    if (sel != NULL && sel_n > 0U) {
+        pane->pending_sel = (mzt_history_sel_key *)calloc(sel_n, sizeof(*pane->pending_sel));
+        if (pane->pending_sel != NULL) {
+            for (size_t i = 0U; i < sel_n; ++i) {
+                if (sel[i] < st->history_count && history_row_key_valid(&st->history_rows[sel[i]])) {
+                    pane->pending_sel[pane->pending_sel_count++] =
+                        history_row_make_key(&st->history_rows[sel[i]]);
+                }
+            }
+        }
+    }
+    size_t idx = 0U;
+    if (ush_selection_anchor(pane->selection, &idx) && idx < st->history_count &&
+        history_row_key_valid(&st->history_rows[idx])) {
+        pane->pending_anchor = history_row_make_key(&st->history_rows[idx]);
+        pane->has_pending_anchor = true;
+    }
+    if (ush_selection_focus(pane->selection, &idx) && idx < st->history_count &&
+        history_row_key_valid(&st->history_rows[idx])) {
+        pane->pending_focus = history_row_make_key(&st->history_rows[idx]);
+        pane->has_pending_focus = true;
+    }
+    pane->pending_sel_active = (pane->pending_sel_count > 0U);
+}
+
+void mzt_history_apply_pending_selection(mzt_history_pane *pane, const mzt_ipc_state *st) {
+    if (pane == NULL || !pane->pending_sel_active || st == NULL) return;
+    if (st->history_read == MZT_READ_ERROR) {
+        clear_history_pending_sel(pane);
+        return;
+    }
+    if (st->history_read != MZT_READ_READY || !st->history_loaded) return;
+    if (st->history_query_serial != pane->pending_sel_serial) {
+        clear_history_pending_sel(pane);
+        return;
+    }
+    if (ush_selection_count(pane->selection) > 0U) {
+        clear_history_pending_sel(pane);
+        return;
+    }
+    size_t *matched = pane->pending_sel_count > 0U
+        ? (size_t *)malloc(pane->pending_sel_count * sizeof(*matched))
+        : NULL;
+    size_t kept = 0U;
+    int new_anchor = -1;
+    int new_focus = -1;
+    if (matched != NULL) {
+        for (size_t i = 0U; i < pane->pending_sel_count; ++i) {
+            for (size_t r = 0U; r < st->history_count; ++r) {
+                if (history_row_matches_key(&st->history_rows[r], &pane->pending_sel[i])) {
+                    matched[kept++] = r;
+                    break;
+                }
+            }
+        }
+    }
+    if (pane->has_pending_anchor) {
+        for (size_t r = 0U; r < st->history_count; ++r) {
+            if (history_row_matches_key(&st->history_rows[r], &pane->pending_anchor)) {
+                new_anchor = (int)r;
+                break;
+            }
+        }
+    }
+    if (pane->has_pending_focus) {
+        for (size_t r = 0U; r < st->history_count; ++r) {
+            if (history_row_matches_key(&st->history_rows[r], &pane->pending_focus)) {
+                new_focus = (int)r;
+                break;
+            }
+        }
+    }
+    if (kept > 0U) {
+        if (new_focus < 0) new_focus = (int)matched[0];
+        if (new_anchor < 0) new_anchor = new_focus;
+        mzt_ush_selection_restore(pane->selection, matched, kept, st->history_count, new_anchor, new_focus);
+    }
+    free(matched);
+    clear_history_pending_sel(pane);
+}
+
 static void reset_history_pane(mzt_history_pane *pane) {
+    clear_history_pending_sel(pane);
     ush_selection_clear(pane->selection);
     pane->tabs[0].y = 0.0;
     mzt_smooth_cancel(&pane->tabs[0].smooth);
@@ -5503,17 +5858,30 @@ void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         ui->live_history_connection = st->connection_generation;
         ui->live_seen_scrobble_rev = st->scrobble_push_rev;
         ui->live_history_dirty = false;
-        if (pane == &ui->history_view && ui->history_scroll_restore) {
-            ush_selection_clear(pane->selection);
+        if (reload) {
+            if (pane == &ui->history_view && ui->history_scroll_restore) {
+                clear_history_pending_sel(pane);
+                ush_selection_clear(pane->selection);
+            } else {
+                reset_history_pane(pane);
+            }
         } else {
-            reset_history_pane(pane);
+            /* In-place refresh on live scrobble updates: keep scroll position
+             * and remap selection by listen ID once the refreshed rows arrive. */
+            capture_history_pending_sel(pane, st);
+            ush_selection_clear(pane->selection);
         }
         (void)mzt_ipc_fetch_history(ipc, 0, 200, "", destinations, dest_count);
+        if (!reload && pane->pending_sel_active) {
+            pane->pending_sel_serial = st->history_query_serial;
+        }
         (void)mzt_ipc_fetch_history_stats(ipc);
         if (reload || st->scrobblers_requested_rev != st->scrobble_push_rev)
             (void)mzt_ipc_fetch_scrobblers(ipc);
         return;
     }
+
+    mzt_history_apply_pending_selection(pane, st);
 
     if (mzt_ui_active_history_subtab(ui) == 1 && st->scrobbler_backfill.running &&
         now_ms - ui->live_ext_signin_poll_ms >= 1200.0) {
@@ -6056,9 +6424,9 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         }
     }
     if (ui->view == MZT_VIEW_EXTENSIONS) {
-        if (st->ext_route_closed_err && ui->live_ext_opened_id[0] != '\0') {
+        if (!st->ext_route_open && !st->ext_loading && ui->live_ext_opened_id[0] != '\0') {
             ui->live_ext_opened_id[0] = '\0';
-            ui->live_ext_retry_rev = st->extensions_push_rev;
+            if (st->ext_route_closed_err) ui->live_ext_retry_rev = st->extensions_push_rev;
         }
 
         const mzt_ext_info *pick = mzt_pick_browsable_ext(st);

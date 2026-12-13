@@ -11513,12 +11513,37 @@ void RuntimeIpcV2::closeAllCatalogueRoutes()
     }
 }
 
+namespace {
+constexpr qint64 kClosedCatalogueErrorTtlMs = 5LL * 60 * 1000;
+constexpr qsizetype kMaxClosedCatalogueErrors = 64;
+
+qint64 closedCatalogueNowMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+} // namespace
+
+void RuntimeIpcV2::pruneClosedCatalogueErrors(qint64 nowMs)
+{
+    for (auto it = m_closedCatalogueErrors.begin(); it != m_closedCatalogueErrors.end();) {
+        if (nowMs - it.value().closedAtMs >= kClosedCatalogueErrorTtlMs) {
+            it = m_closedCatalogueErrors.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 QJsonObject RuntimeIpcV2::closedCatalogueRouteError(const QUuid &routeId)
 {
+    const qint64 nowMs = closedCatalogueNowMs();
+    pruneClosedCatalogueErrors(nowMs);
     if (!routeId.isNull()) {
-        if (const auto errIt = m_closedCatalogueErrors.find(routeId); errIt != m_closedCatalogueErrors.end()) {
-            const Async::Error err = errIt.value();
-            m_closedCatalogueErrors.erase(errIt);
+        if (const auto errIt = m_closedCatalogueErrors.constFind(routeId);
+            errIt != m_closedCatalogueErrors.cend()) {
+            const Async::Error &err = errIt.value().error;
             QJsonObject out = makeError(
                 err.message.isEmpty() ? QStringLiteral("Catalogue route closed") : err.message,
                 err.code.isEmpty() ? QStringLiteral("route_invalidated") : err.code);
@@ -11553,6 +11578,7 @@ void RuntimeIpcV2::onCatalogueUpdated(const ExtensionCatalogue::Update &update)
     if (it == m_catalogueRoutes.end()) return;
 
     const auto evictRoute = [&](const QString &message, const QString &code) {
+        const QString routeExtensionId = it.value().extensionId;
         if (update.route == m_openingCatalogueRoute) {
             Async::Error err;
             err.message = message;
@@ -11569,12 +11595,26 @@ void RuntimeIpcV2::onCatalogueUpdated(const ExtensionCatalogue::Update &update)
         errObj.insert(QStringLiteral("route_closed"), true);
         if (std::ranges::any_of(pending, [](const auto &p) { return !p.replies.isEmpty(); })) {
             for (auto &p : pending) p.finish(errObj);
-        } else if (update.route != m_openingCatalogueRoute) {
-            if (m_closedCatalogueErrors.size() >= 32) m_closedCatalogueErrors.clear();
+        }
+        if (update.route != m_openingCatalogueRoute) {
+            const qint64 nowMs = closedCatalogueNowMs();
+            pruneClosedCatalogueErrors(nowMs);
+            while (m_closedCatalogueErrors.size() >= kMaxClosedCatalogueErrors) {
+                auto oldest = m_closedCatalogueErrors.begin();
+                for (auto cand = std::next(oldest); cand != m_closedCatalogueErrors.end(); ++cand) {
+                    if (cand.value().closedAtMs < oldest.value().closedAtMs) oldest = cand;
+                }
+                m_closedCatalogueErrors.erase(oldest);
+            }
             Async::Error remembered;
             remembered.message = message;
             remembered.code = code;
-            m_closedCatalogueErrors.insert(update.route, std::move(remembered));
+            m_closedCatalogueErrors.insert(update.route, {std::move(remembered), nowMs});
+            publishDomainEvent(QStringLiteral("extensions"), {QStringLiteral("catalogue_route_closed")},
+                               {{QStringLiteral("route_id"), update.route.toString(QUuid::WithoutBraces)},
+                                {QStringLiteral("extension_id"), routeExtensionId},
+                                {QStringLiteral("code"), code},
+                                {QStringLiteral("message"), message}});
         }
     };
 

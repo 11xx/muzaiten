@@ -937,6 +937,7 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
     // A retained page can stay visible during refresh, but its row positions cannot target the replacement.
     pane->drawn_query_serial = live_history && ipc->history_read == MZT_READ_READY ? ipc->history_query_serial : 0;
     pane->drawn_scrobblers_revision = scrobblers_ready ? ipc->scrobblers_revision : 0;
+    if (live_history) mzt_history_apply_pending_selection(pane, ipc);
     if (pane->inline_row >= 0 && !(live_v2 && ipc->scrobblers_read == MZT_READ_LOADING)) {
         (void)mzt_ui_sync_scrob_inline(ui, pane, ipc);
     }
@@ -4592,7 +4593,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                    ipc->snapshots_loaded || ipc->snapshot_count > 0U;
     const bool live_history = live_v2 && (ipc->history_loaded || ipc->scrobblers_loaded);
     const bool live_ext = (live_v2 && ipc->extensions_loaded) ||
-                          ipc->extensions_loaded || ipc->extension_count > 0U || ipc->ext_route_open;
+                          ipc->extensions_loaded || ipc->extension_count > 0U ||
+                          ipc->ext_route_open || ipc->ext_cached || ipc->ext_active_id[0] != '\0';
 
     mzt_build_active_columns(ui);
     const mzt_cat_track *active_tr = mzt_resolve_active_track_cached(ui, ipc);
@@ -6756,7 +6758,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 const char *label = ipc->ext_loading ? "Refreshing saved view..." :
                     ipc->ext_cached_complete ? "Saved view" : "Partial saved view";
                 gishur_box note = b;
-                if (ipc->ext_route_open && ipc->ext_detail_load_failed && !ipc->ext_loading && b.width >= 48.0f) {
+                if ((ipc->ext_route_open || ipc->ext_error[0] != '\0') &&
+                    ipc->ext_detail_load_failed && !ipc->ext_loading && b.width >= 48.0f) {
                     gishur_box retry = b;
                     retry.width = fminf(b.width, 76.0f);
                     retry.x += b.width - retry.width;
@@ -6956,15 +6959,20 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             if (grid_cols < 1) grid_cols = 1;
             bool can_play_coll = live_ext ? mzt_ext_has_catalogue_action(active_ext, "play-collection") : true;
 
+            if (live_ext) mzt_ext_sync_selection(ui, ipc);
+            bool ext_ui_loading = live_ext && ipc->ext_loading && !ipc->ext_quiet_refresh;
             if (ui->ext_scroll_restore && (!waiting_live || ipc->ext_cached ||
-                (ipc->ext_route_open && !ipc->ext_loading && (ipc->ext_item_count > 0U || ipc->ext_in_detail || ipc->ext_has_more)))) {
+                (ipc->ext_route_open && !ext_ui_loading && (ipc->ext_item_count > 0U || ipc->ext_in_detail || ipc->ext_has_more)))) {
                 ui->ext_scroll_restore = false;
             }
-            bool loading_visit = (live_ext && ui->ext_visit_restoring && ipc->ext_loading &&
+            bool loading_visit = (live_ext && ui->ext_visit_restoring && ext_ui_loading &&
                                   (!ipc->ext_cached || ui->ext_visit_pending)) || ui->ext_scroll_restore;
+            bool has_ext_content = live_ext && (ipc->ext_item_count > 0U || ipc->ext_in_detail ||
+                                                ipc->ext_has_detail_root || ipc->ext_has_more);
             if (loading_visit ||
-                (live_ext && ((!ipc->ext_route_open && !ipc->ext_cached) ||
-                              (ipc->ext_item_count == 0U && !ipc->ext_in_detail && !ipc->ext_has_more)))) {
+                (live_ext && ((!ipc->ext_route_open && !ipc->ext_cached &&
+                               (ipc->ext_error[0] != '\0' || !has_ext_content)) ||
+                              !has_ext_content))) {
                 ui->last_ext_max_scroll = 0.0;
                 if (!loading_visit && !mzt_has_any_overlay(ui)) ui->ext_scroll_y = 0.0;
                 ui->ext_last_hero_full_h = 0.0f;
@@ -7052,8 +7060,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                     bool finite_detail = mzt_ext_is_finite_detail(ipc);
                     bool finite_recovery = ipc->ext_detail_load_failed || ipc->ext_cursor_expired;
                     bool show_footer = !ipc->ext_cached && (finite_detail
-                        ? (ipc->ext_loading || finite_recovery)
-                        : (ipc->ext_has_more || ipc->ext_loading || ipc->ext_detail_load_failed || ipc->ext_cursor_expired));
+                        ? (ext_ui_loading || finite_recovery)
+                        : (ipc->ext_has_more || ext_ui_loading || ipc->ext_detail_load_failed || ipc->ext_cursor_expired));
                     float footer_h = show_footer ? 36.0f : 0.0f;
                     float table_hdr_h = 24.0f;
                     int hdr_sep_count = ext_section_header_count(ipc, sec, ui->ext_sort_col);
@@ -7222,7 +7230,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                             const char *flbl = !ipc->ext_detail_dynamic && ipc->ext_total_count > (int)ipc->ext_item_count
                                 ? mzt_arena_printf(ui, "Showing %zu of %d tracks", ipc->ext_item_count, ipc->ext_total_count)
                                 : mzt_arena_printf(ui, "Showing %zu+ tracks", ipc->ext_item_count);
-                            if (ipc->ext_detail_load_failed && !ipc->ext_loading)
+                            if (ipc->ext_detail_load_failed && !ext_ui_loading)
                                 flbl = ipc->ext_detail_dynamic ? "Could not generate more tracks." : "Could not load more tracks.";
                             if (ipc->ext_cursor_expired) flbl = "This list expired. Refresh to start from the first page.";
                             const char *blbl = mzt_ext_page_label(ipc, NULL);
@@ -7240,7 +7248,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                             if (show_btn) {
                                 gishur_box lmb = {fbox.x + fbox.width - bw - 4.0f, fbox.y + 4.0f, bw, 28.0f,
                                                   gishur_attach_idx_invalid(), 0U};
-                                bool bhov = mouse_in_ext_vp && !ipc->ext_loading &&
+                                bool bhov = mouse_in_ext_vp && !ext_ui_loading &&
                                             mzt_point_in_box(ui->mouse_x, ui->mouse_y, &lmb);
                                 mzt_emit_kv_button(ui, ID_LIST_VIEWPORT, &lmb, blbl, false, false, bhov, eclip);
                                 if (!ipc->ext_loading) {
@@ -7289,7 +7297,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                     bool finite_detail = mzt_ext_is_finite_detail(ipc);
                     bool finite_recovery = ipc->ext_detail_load_failed || ipc->ext_cursor_expired;
                     bool show_page_footer = finite_detail
-                        ? (ipc->ext_loading || finite_recovery)
+                        ? (ext_ui_loading || finite_recovery)
                         : ipc->ext_has_more;
                     if (show_page_footer) total_h += 44.0f;
                     total_h += 12.0f;
@@ -7699,7 +7707,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                 float bw = ceilf(mzt_measure_text_w(ui, plbl, STYLE_SMALL_BOLD)) + 24.0f;
                                 if (bw < 132.0f) bw = 132.0f;
                                 gishur_box lmb = {content_x, cy + 4.0f, bw, 30.0f, gishur_attach_idx_invalid(), 0U};
-                                bool hov = mouse_in_ext_vp && !ipc->ext_loading &&
+                                bool hov = mouse_in_ext_vp && !ext_ui_loading &&
                                            mzt_point_in_box(ui->mouse_x, ui->mouse_y, &lmb);
                                 mzt_emit_kv_button(ui, ID_LIST_VIEWPORT, &lmb, plbl, false, false, hov, eclip);
                                 if (!ipc->ext_loading)

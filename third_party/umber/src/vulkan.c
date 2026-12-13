@@ -3482,7 +3482,7 @@ static bool create_lens_layout(vk *v) {
     return true;
 }
 
-static bool create_paged_layouts(vk *v, const VkPushConstantRange *shapes_push) {
+static bool create_paged_layouts(vk *v) {
     VkDescriptorSetLayoutBinding images[TEXTURE_PAGE];
     for (uint32_t i = 0; i < TEXTURE_PAGE; i++) {
         images[i] =
@@ -3492,22 +3492,14 @@ static bool create_paged_layouts(vk *v, const VkPushConstantRange *shapes_push) 
                                                  .bindingCount = TEXTURE_PAGE, .pBindings = images};
     VkDescriptorSetLayoutCreateInfo lens_im_info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                                     .bindingCount = 2, .pBindings = images};
-    if (!check(v, vkCreateDescriptorSetLayout(v->device, &page_info, NULL, &v->page_layout), "texture page layout") ||
-        !check(v, vkCreateDescriptorSetLayout(v->device, &lens_im_info, NULL, &v->lens_image_layout),
-               "lens image layout")) {
-        return false;
-    }
-    VkDescriptorSetLayout lens_sets[2] = {v->set_layout, v->lens_image_layout};
-    VkPipelineLayoutCreateInfo lsi = {
-        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = 2,
-        .pSetLayouts = lens_sets,
-        .pushConstantRangeCount = 1,
-        .pPushConstantRanges = shapes_push,
-    };
-    return check(v, vkCreatePipelineLayout(v->device, &lsi, NULL, &v->lens_shape_layout), "lens shape layout");
+    return check(v, vkCreateDescriptorSetLayout(v->device, &page_info, NULL, &v->page_layout), "texture page layout") &&
+           check(v, vkCreateDescriptorSetLayout(v->device, &lens_im_info, NULL, &v->lens_image_layout),
+                 "lens image layout");
 }
 
+/* driver: Mali-G76 validates module-global DescriptorSet declarations against VkPipelineLayout at
+ * pipeline creation, so every layout paired with a shared shape SPIR-V module declares the
+ * material set too (sets 0..1 bindless, 0..2 paged) even when an entry point does not bind it. */
 static bool create_material_layouts(vk *v, const VkPushConstantRange *shapes_push) {
     VkDescriptorSetLayoutBinding bindings[2] = {
         {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
@@ -3558,7 +3550,8 @@ static bool create_material_layouts(vk *v, const VkPushConstantRange *shapes_pus
     };
     if (!check(v, vkCreatePipelineLayout(v->device, &opli, NULL, &v->material_opaque_layout),
                "material opaque layout") ||
-        !check(v, vkCreatePipelineLayout(v->device, &gpli, NULL, &v->material_glass_layout), "material glass layout")) {
+        !check(v, vkCreatePipelineLayout(v->device, &gpli, NULL, &v->material_glass_layout), "material glass layout") ||
+        !check(v, vkCreatePipelineLayout(v->device, &gpli, NULL, &v->lens_shape_layout), "lens shape layout")) {
         return fail_error(v, "material layout");
     }
     return true;
@@ -3627,16 +3620,17 @@ static bool create_device_layouts(vk *v) {
     }
     VkPushConstantRange shapes_push = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                        v->bindless ? SHAPE_PUSH_BASE : SHAPE_PUSH_PAGED};
-    if (!v->bindless && !create_paged_layouts(v, &shapes_push)) {
+    if (!v->bindless && !create_paged_layouts(v)) {
         return false;
     }
     if (!create_material_layouts(v, &shapes_push)) {
         return false;
     }
-    VkDescriptorSetLayout layouts[] = {v->set_layout, v->page_layout};
+    VkDescriptorSetLayout layouts[] = {v->set_layout, v->bindless ? v->material_layout : v->page_layout,
+                                       v->material_layout};
     VkPipelineLayoutCreateInfo pli = {
         VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = v->bindless ? 1 : 2,
+        .setLayoutCount = v->bindless ? 2 : 3,
         .pSetLayouts = layouts,
         .pushConstantRangeCount = 1,
         .pPushConstantRanges = &shapes_push,

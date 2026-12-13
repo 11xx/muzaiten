@@ -1192,7 +1192,7 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
                 throw;
             if (work.mode == CheckpointMode::Compact)
                 fail(CoreErrorCode::RecoveryRequired,
-                    "Published recovery checkpoint uses an older draft format and cannot be compacted; advance to start a fresh checkpoint.");
+                    "Published recovery checkpoint uses an incompatible draft format and cannot be compacted; advance to start a fresh checkpoint.");
             priorDraftManifest = std::move(prior);
             prior.reset();
             inventory.resetPrevious();

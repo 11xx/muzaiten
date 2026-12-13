@@ -234,6 +234,7 @@ private slots:
     void reportActionsPinBindingAndLetHeldHelpersSleep();
     void durableWakeRespectsDisableAndCurrentBinding();
     void activeWorkHasABoundedIdleHold();
+    void catalogueRoutePreventsIdleStop();
 };
 
 void ExtensionHostTest::initTestCase()
@@ -976,6 +977,105 @@ void ExtensionHostTest::activeWorkHasABoundedIdleHold()
     QCOMPARE(after->work.pending, 2);
     QCOMPARE(after->work.unknown, 1);
     QCOMPARE(fixture.launches(id), 1);
+}
+
+void ExtensionHostTest::catalogueRoutePreventsIdleStop()
+{
+    using namespace Qt::StringLiterals;
+    Fixture fixture;
+    fixture.timing.maintenanceMs = 10;
+    fixture.timing.idleMs = 250;
+    const QString id = u"example.catalogue.idle"_s;
+    const QString exePath = fixture.executable(id);
+    {
+        QFile py(exePath);
+        QVERIFY(py.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray script = R"PY(#!/usr/bin/python3
+import json, sys
+
+owner = sys.argv[1]
+context = {}
+def send(kind, **body):
+    print(json.dumps(dict(v=1, type=kind, **body)), flush=True)
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    kind = msg["type"]
+    if kind == "hello":
+        send("hello", protocol_version=1, extension={"id": owner, "version": "1.0.0"},
+             capabilities=msg["granted"])
+        send("request", id=1, method="connections.open", deadline_ms=4000,
+             params={"account": "cat-account", "name": "Cat Account"})
+    elif kind == "reply" and msg["id"] == 1:
+        data = msg.get("result", {})
+        context = {"connection": data["connection"], "generation": data["generation"]}
+        send("notify", name="status", data=dict(context, capability="catalogue", state="ready"))
+    elif kind == "request":
+        rid = msg["id"]
+        method = msg["method"]
+        if method == "catalogue.page":
+            send("reply", id=rid, result=dict(context, items=[], next=None))
+        elif method == "shutdown":
+            send("reply", id=rid, result={})
+            break
+        else:
+            send("reply", id=rid, error=dict(context, code="unsupported"))
+)PY";
+        QCOMPARE(py.write(script), script.size());
+        py.close();
+        QVERIFY(QFile::setPermissions(exePath, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+    }
+    {
+        const QJsonObject manifest{
+            {u"manifest_version"_s, 1}, {u"id"_s, id}, {u"name"_s, u"Catalogue Idle Fixture"_s},
+            {u"version"_s, u"1.0.0"_s}, {u"executable"_s, exePath}, {u"args"_s, QJsonArray{id}},
+            {u"protocol_versions"_s, QJsonArray{1}},
+            {u"capabilities"_s, QJsonArray{u"connections"_s, u"catalogue"_s}},
+            {u"destinations"_s, QJsonArray{QJsonObject{{u"id"_s, u"home"_s}, {u"label"_s, u"Home"_s}}}},
+        };
+        QFile mf(fixture.manifestPath(id));
+        QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray bytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
+        QCOMPARE(mf.write(bytes), bytes.size());
+        mf.close();
+    }
+
+    QVERIFY(fixture.start());
+    QVERIFY(fixture.accepted(u"enable"_s, id));
+    QVERIFY(fixture.accepted(u"connect"_s, id));
+    QVERIFY(QTest::qWaitFor([&] {
+        const auto st = fixture.status(id);
+        return st && st->state == ExtensionStatus::State::Ready
+            && std::ranges::any_of(st->readiness, [](const auto &r) {
+                   return r.capability == ExtensionCatalogue::capability
+                       && r.state == ExtensionReadiness::State::Ready;
+               });
+    }, 5000));
+
+    const QUuid routeId = QUuid::createUuid();
+    bool openedOk = false;
+    bool invalidated = false;
+    QObject::connect(fixture.host.get(), &ExtensionHost::catalogueUpdated, this,
+                     [&](const ExtensionCatalogue::Update &update) {
+                         if (update.route != routeId) return;
+                         if (update.serial == 1 && update.reply.ok()) openedOk = true;
+                         if (update.serial == 0) invalidated = true;
+                     });
+    fixture.host->openCatalogueRoute(routeId, 1, id, u"home"_s);
+    QVERIFY(QTest::qWaitFor([&] { return openedOk; }, 5000));
+    QVERIFY(fixture.host->hasCatalogueRoute(routeId));
+
+    // Wait well past idleMs: active catalogue route must keep the worker alive.
+    const auto acrossIdle = QDeadlineTimer(450);
+    QVERIFY(QTest::qWaitFor([&] { return acrossIdle.hasExpired(); }, 1500));
+    QCOMPARE(fixture.status(id)->state, ExtensionStatus::State::Ready);
+    QVERIFY(fixture.host->hasCatalogueRoute(routeId));
+    QVERIFY(!invalidated);
+
+    // Closing the route allows normal idle expiry to stop the worker.
+    fixture.host->closeCatalogueRoute(routeId);
+    QVERIFY(!fixture.host->hasCatalogueRoute(routeId));
+    QVERIFY(QTest::qWaitFor([&] { return fixture.status(id)->state == ExtensionStatus::State::Stopped; }, 5000));
 }
 
 void ExtensionHostTest::manifestServicesAndServiceItemsValidation()

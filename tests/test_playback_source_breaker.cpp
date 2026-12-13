@@ -449,7 +449,7 @@ void PlaybackSourceBreakerTest::breakerPolicyClassificationAndBackoffMath()
     QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"extension_disabled"_s, {}), ImmediateTerminal);
     QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"storage_unavailable"_s, {}), ImmediateTerminal);
 
-    for (const QString &code : {u"po_token_unavailable"_s, u"extension_unavailable"_s,
+    for (const QString &code : {u"extension_unavailable"_s,
                                 u"extension_exited"_s, u"extension_failed_to_start"_s}) {
         QCOMPARE(PlaybackSourceBreaker::classifyFailure(code, {}), Systemic);
     }
@@ -461,6 +461,8 @@ void PlaybackSourceBreakerTest::breakerPolicyClassificationAndBackoffMath()
 
     QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"sabr_protection_blocked"_s, {}), ProtectionOrRetryHint);
     QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"upstream_unavailable"_s, {}, 20000), ProtectionOrRetryHint);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"po_token_unavailable"_s, {}), Transient);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"unavailable"_s, u"po_token_unavailable"_s), Transient);
     QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"upstream_unavailable"_s, {}), Transient);
     QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"unavailable"_s, u"upstream_request_failed"_s), Transient);
     QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"timeout"_s, {}), Transient);
@@ -507,6 +509,21 @@ void PlaybackSourceBreakerTest::breakerPolicyClassificationAndBackoffMath()
     QVERIFY(outHint.trippedNow);
     QCOMPARE(outHint.cooldownMs, PlaybackBreakerPolicy::kRetryAfterMaxMs);
 
+    // po_token_unavailable is Transient: requires 2 strikes, opens with cooldown (!latched),
+    // and auto-recovers once cooldown expires.
+    breaker.recordSuccess(key);
+    QVERIFY(!breaker.isOpen(key, now));
+    auto po1 = breaker.recordFailure(key, u"po_token_unavailable"_s, {}, {}, std::nullopt, now);
+    QCOMPARE(po1.failureClass, Transient);
+    QVERIFY(!po1.trippedNow && !po1.open && !po1.latched);
+    QVERIFY(!breaker.isOpen(key, now));
+    auto po2 = breaker.recordFailure(key, u"po_token_unavailable"_s, {}, {}, std::nullopt, now);
+    QCOMPARE(po2.failureClass, Transient);
+    QVERIFY(po2.trippedNow && po2.open && !po2.latched);
+    QCOMPARE(po2.cooldownMs, PlaybackBreakerPolicy::kBackoffTier1Ms);
+    QVERIFY(breaker.isOpen(key, now + PlaybackBreakerPolicy::kBackoffTier1Ms - 1));
+    QVERIFY(!breaker.isOpen(key, now + PlaybackBreakerPolicy::kBackoffTier1Ms));
+
     // Formatted block messages contain no em-dashes.
     const QString msg = PlaybackSourceBreaker::formatBlockMessage(
         u"YouTube Music"_s, u"unavailable"_s, u"upstream_request_failed"_s);
@@ -514,6 +531,13 @@ void PlaybackSourceBreakerTest::breakerPolicyClassificationAndBackoffMath()
     QVERIFY(!containsEmDash(msg));
     QVERIFY(msg.contains(u"YouTube Music"_s));
     QVERIFY(msg.contains(u"upstream request failed"_s));
+
+    const QString poMsg = PlaybackSourceBreaker::formatBlockMessage(
+        u"YouTube Music"_s, u"po_token_unavailable"_s, {});
+    QVERIFY(!poMsg.isEmpty());
+    QVERIFY(!containsEmDash(poMsg));
+    QVERIFY(poMsg.contains(u"YouTube Music"_s));
+    QVERIFY(poMsg.contains(u"PO token unavailable"_s));
 }
 
 void PlaybackSourceBreakerTest::pureExtensionQueueThresholdsAndCursorPreservation()
@@ -645,8 +669,8 @@ void PlaybackSourceBreakerTest::mixedSourceQueueBypassesTrippedSourceWithZeroRes
         const auto ref = MediaRef::fromUri(track.path);
         if (ref && ref->extensionId == u"ext.ytm"_s && track.extensionConnectionId == u"conn-bad"_s
             && track.title != u"ytm-seed"_s) {
-            return makeFailedResult(u"po_token_unavailable"_s, {},
-                                    u"Extension playback is unavailable (po_token_unavailable)"_s);
+            return makeFailedResult(u"unavailable"_s, u"challenge_solver_unavailable"_s,
+                                    u"Extension playback is unavailable (challenge_solver_unavailable)"_s);
         }
         return makeOkSource(track, clockMs);
     };
@@ -707,8 +731,8 @@ void PlaybackSourceBreakerTest::speculativePrefetchPrepareNextAndRadioRespectOpe
     resolver.handler = [&](const Track &track, ResolvePurpose, int) {
         const auto ref = MediaRef::fromUri(track.path);
         if (ref && ref->extensionId == u"ext.ytm"_s) {
-            return makeFailedResult(u"po_token_unavailable"_s, {},
-                                    u"Extension playback is unavailable (po_token_unavailable)"_s);
+            return makeFailedResult(u"unavailable"_s, u"challenge_solver_unavailable"_s,
+                                    u"Extension playback is unavailable (challenge_solver_unavailable)"_s);
         }
         return makeOkSource(track, clockMs);
     };
@@ -752,7 +776,7 @@ void PlaybackSourceBreakerTest::speculativePrefetchPrepareNextAndRadioRespectOpe
     resolver.calls.clear();
 
     backend->finishCurrent();
-    // Systemic po_token_unavailable trips on strike 1 (NOT 64!) and stops with 0 further resolves.
+    // Systemic challenge_solver_unavailable trips on strike 1 (NOT 64!) and stops with 0 further resolves.
     QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s), 1);
     QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
     QCOMPARE(blocked.count(), 1);

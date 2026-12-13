@@ -1240,6 +1240,112 @@ typedef struct mzt_queue_move {
     } items[];
 } mzt_queue_move;
 
+struct mzt_queue_row_key {
+    int row;
+    char id[sizeof(((mzt_track *)0)->occurrence_id)];
+};
+
+static int queue_key_cmp_id(const void *a, const void *b) {
+    const struct mzt_queue_row_key *ka = (const struct mzt_queue_row_key *)a;
+    const struct mzt_queue_row_key *kb = (const struct mzt_queue_row_key *)b;
+    return strcmp(ka->id, kb->id);
+}
+
+static int queue_key_cmp_row(const void *a, const void *b) {
+    const struct mzt_queue_row_key *ka = (const struct mzt_queue_row_key *)a;
+    const struct mzt_queue_row_key *kb = (const struct mzt_queue_row_key *)b;
+    return (ka->row > kb->row) - (ka->row < kb->row);
+}
+
+static struct mzt_queue_row_key *queue_snapshot_slice_keys(const mzt_ipc_state *st, size_t *out_count, bool by_id) {
+    *out_count = 0U;
+    if (st == NULL || st->queue_count == 0U || st->queue_items == NULL) return NULL;
+    struct mzt_queue_row_key *keys =
+        (struct mzt_queue_row_key *)calloc(st->queue_count, sizeof(*keys));
+    if (keys == NULL) return NULL;
+    size_t n = 0U;
+    for (size_t i = 0U; i < st->queue_count; ++i) {
+        const mzt_track *tr = &st->queue_items[i];
+        if (tr->index < 0 || tr->occurrence_id[0] == '\0') continue;
+        keys[n].row = tr->index;
+        cat_copy(keys[n].id, sizeof(keys[n].id), tr->occurrence_id);
+        ++n;
+    }
+    if (n == 0U) {
+        free(keys);
+        return NULL;
+    }
+    qsort(keys, n, sizeof(*keys), by_id ? queue_key_cmp_id : queue_key_cmp_row);
+    *out_count = n;
+    return keys;
+}
+
+static const char *queue_find_id_for_row(const struct mzt_queue_row_key *keys, size_t count, int row) {
+    if (keys == NULL || count == 0U || row < 0) return NULL;
+    struct mzt_queue_row_key target = {.row = row};
+    const struct mzt_queue_row_key *hit =
+        (const struct mzt_queue_row_key *)bsearch(&target, keys, count, sizeof(*keys), queue_key_cmp_row);
+    return hit != NULL ? hit->id : NULL;
+}
+
+static int queue_find_row_for_id(const struct mzt_queue_row_key *sorted_by_id, size_t count, const char *id) {
+    if (sorted_by_id == NULL || count == 0U || id == NULL || id[0] == '\0') return -1;
+    struct mzt_queue_row_key target = {0};
+    cat_copy(target.id, sizeof(target.id), id);
+    const struct mzt_queue_row_key *hit =
+        (const struct mzt_queue_row_key *)bsearch(&target, sorted_by_id, count, sizeof(*sorted_by_id), queue_key_cmp_id);
+    return hit != NULL ? hit->row : -1;
+}
+
+static void rs_queue_clear_pending_sel(mzt_ui *ui) {
+    if (ui == NULL) return;
+    free(ui->rs_queue_pending_sel);
+    ui->rs_queue_pending_sel = NULL;
+    ui->rs_queue_pending_sel_count = 0U;
+    ui->rs_queue_pending_anchor[0] = '\0';
+    ui->rs_queue_pending_focus[0] = '\0';
+    ui->rs_queue_has_pending_anchor = false;
+    ui->rs_queue_has_pending_focus = false;
+    ui->rs_queue_pending_sel_active = false;
+}
+
+static void rs_queue_capture_pending_sel(mzt_ui *ui) {
+    rs_queue_clear_pending_sel(ui);
+    if (ui == NULL || ui->rs_queue_sel == NULL || ui->rs_queue_keys == NULL || ui->rs_queue_keys_count == 0U) {
+        return;
+    }
+    size_t sel_n = 0U;
+    const size_t *sel = ush_selection_indices(ui->rs_queue_sel, &sel_n);
+    if (sel != NULL && sel_n > 0U) {
+        ui->rs_queue_pending_sel = calloc(sel_n, sizeof(*ui->rs_queue_pending_sel));
+        if (ui->rs_queue_pending_sel != NULL) {
+            for (size_t i = 0U; i < sel_n; ++i) {
+                const char *id = queue_find_id_for_row(ui->rs_queue_keys, ui->rs_queue_keys_count, (int)sel[i]);
+                if (id != NULL && id[0] != '\0') {
+                    cat_copy(ui->rs_queue_pending_sel[ui->rs_queue_pending_sel_count++],
+                             sizeof(*ui->rs_queue_pending_sel), id);
+                }
+            }
+        }
+    }
+    size_t idx = 0U;
+    if (ush_selection_anchor(ui->rs_queue_sel, &idx)) {
+        const char *id = queue_find_id_for_row(ui->rs_queue_keys, ui->rs_queue_keys_count, (int)idx);
+        if (id != NULL && id[0] != '\0') {
+            cat_copy(ui->rs_queue_pending_anchor, sizeof(ui->rs_queue_pending_anchor), id);
+            ui->rs_queue_has_pending_anchor = true;
+        }
+    }
+    if (ush_selection_focus(ui->rs_queue_sel, &idx)) {
+        const char *id = queue_find_id_for_row(ui->rs_queue_keys, ui->rs_queue_keys_count, (int)idx);
+        if (id != NULL && id[0] != '\0') {
+            cat_copy(ui->rs_queue_pending_focus, sizeof(ui->rs_queue_pending_focus), id);
+            ui->rs_queue_has_pending_focus = true;
+        }
+    }
+    ui->rs_queue_pending_sel_active = (ui->rs_queue_pending_sel_count > 0U);
+}
+
 static bool queue_view_current(const mzt_ui *ui, const mzt_ipc_state *st) {
     return ui->view == MZT_VIEW_QUEUE && ui->queue_frame_valid &&
            ui->queue_frame_connection == st->connection_generation &&
@@ -1248,28 +1354,76 @@ static bool queue_view_current(const mzt_ui *ui, const mzt_ipc_state *st) {
                                          st->queue_revision == st->queue_slice_revision));
 }
 
-/* A new ordering retires row numbers. Only reselect a moved block after
- * every occurrence is present in order at the intended destination. */
+/* Preserve selection across queue revisions by occurrence_id: use the fast path
+ * for local reorders and remap surviving occurrences on appends/external edits. */
 void mzt_queue_frame_sync(mzt_ui *ui, const mzt_ipc_state *st) {
-    if (ui->view != MZT_VIEW_QUEUE || queue_view_current(ui, st)) return;
+    if (ui->view != MZT_VIEW_QUEUE) return;
     if (st->conn == MZT_CONN_CONNECTED && (!st->initial_queue_done ||
         st->queue_revision != st->queue_slice_revision)) return;
+    if (queue_view_current(ui, st)) {
+        if (ui->queue_frame_offset != st->queue_slice_offset || ui->queue_frame_count != st->queue_count ||
+            (st->queue_count > 0U && ui->queue_frame_keys == NULL)) {
+            free(ui->queue_frame_keys);
+            ui->queue_frame_keys = queue_snapshot_slice_keys(st, &ui->queue_frame_keys_count, false);
+            ui->queue_frame_offset = st->queue_slice_offset;
+            ui->queue_frame_count = st->queue_count;
+        }
+        return;
+    }
     if (ui->queue_frame_valid) {
         mzt_queue_move *op = ui->queue_moved;
-        bool restore = op && ui->queue_frame_connection == st->connection_generation &&
-                       ui->queue_frame_incarnation == st->incarnation &&
-                       op->count == (size_t)ui->selected_row_count;
+        bool same_session = ui->queue_frame_connection == st->connection_generation &&
+                            ui->queue_frame_incarnation == st->incarnation;
+        bool restore = op && same_session && op->count == (size_t)ui->selected_row_count;
         for (size_t i = 0; restore && i < op->count; ++i) {
             const mzt_track *track = rs_queue_track_at(st, op->first + (int)i);
             restore = mzt_sel_contains(ui, op->items[i].row) && track &&
                       !strcmp(track->occurrence_id, op->items[i].id);
         }
-        if (ui->focused_row >= 0 || ui->selected_row >= 0) ui->queue_focus_lost = !restore;
-        mzt_sel_clear(ui);
         if (restore) {
+            ui->queue_focus_lost = false;
+            mzt_sel_clear(ui);
             mzt_sel_set_range(ui, op->first, op->first + (int)op->count - 1);
             ui->selected_row = ui->focused_row = op->first + op->cursor;
             table_ensure_row_visible(ui, NULL, ui->focused_row);
+        } else if (same_session && ui->queue_frame_keys != NULL && ui->queue_frame_keys_count > 0U &&
+                   (ui->selected_row_count > 0 || ui->focused_row >= 0 || ui->selected_row >= 0)) {
+            size_t new_n = 0U;
+            struct mzt_queue_row_key *new_by_id = queue_snapshot_slice_keys(st, &new_n, true);
+            int old_count = ui->selected_row_count;
+            int old_focus = ui->focused_row;
+            int old_selected = ui->selected_row;
+            int old_anchor = ui->selection_anchor_row;
+            int *old_rows = old_count > 0 ? (int *)malloc((size_t)old_count * sizeof(*old_rows)) : NULL;
+            if (old_rows != NULL) memcpy(old_rows, ui->selected_rows, (size_t)old_count * sizeof(*old_rows));
+
+            const char *focus_id = queue_find_id_for_row(ui->queue_frame_keys, ui->queue_frame_keys_count, old_focus);
+            const char *sel_id = queue_find_id_for_row(ui->queue_frame_keys, ui->queue_frame_keys_count, old_selected);
+            const char *anchor_id = queue_find_id_for_row(ui->queue_frame_keys, ui->queue_frame_keys_count, old_anchor);
+            int new_focus = queue_find_row_for_id(new_by_id, new_n, focus_id);
+            int new_selected = queue_find_row_for_id(new_by_id, new_n, sel_id);
+            int new_anchor = queue_find_row_for_id(new_by_id, new_n, anchor_id);
+
+            mzt_sel_clear(ui);
+            if (old_rows != NULL && new_by_id != NULL) {
+                for (int i = 0; i < old_count; ++i) {
+                    const char *id = queue_find_id_for_row(ui->queue_frame_keys, ui->queue_frame_keys_count, old_rows[i]);
+                    int nrow = queue_find_row_for_id(new_by_id, new_n, id);
+                    if (nrow >= 0) (void)mzt_sel_add(ui, nrow);
+                }
+            }
+            if (new_selected < 0 && ui->selected_row_count > 0) new_selected = ui->selected_rows[0];
+            if (new_anchor < 0) new_anchor = new_selected;
+            ui->selected_row = new_selected;
+            ui->focused_row = new_focus;
+            ui->selection_anchor_row = new_anchor;
+            ui->queue_focus_lost = (old_focus >= 0 && ui->focused_row < 0) ||
+                                   (old_selected >= 0 && ui->selected_row < 0);
+            free(old_rows);
+            free(new_by_id);
+        } else {
+            if (ui->focused_row >= 0 || ui->selected_row >= 0) ui->queue_focus_lost = true;
+            mzt_sel_clear(ui);
         }
         free(op);
         ui->queue_moved = NULL;
@@ -1282,6 +1436,10 @@ void mzt_queue_frame_sync(mzt_ui *ui, const mzt_ipc_state *st) {
     ui->queue_frame_revision = st->queue_revision;
     ui->queue_frame_connection = st->connection_generation;
     ui->queue_frame_incarnation = st->incarnation;
+    free(ui->queue_frame_keys);
+    ui->queue_frame_keys = queue_snapshot_slice_keys(st, &ui->queue_frame_keys_count, false);
+    ui->queue_frame_offset = st->queue_slice_offset;
+    ui->queue_frame_count = st->queue_count;
 }
 
 static mzt_queue_move *queue_capture_move(mzt_ui *ui, const mzt_ipc_state *st) {
@@ -1377,22 +1535,73 @@ void mzt_rs_queue_cancel_action(mzt_ui *ui) {
 void mzt_rs_queue_sync(mzt_ui *ui, const mzt_ipc_state *st) {
     int total = (st->conn == MZT_CONN_DEMO || (st->conn == MZT_CONN_CONNECTED && st->initial_queue_done))
         && st->queue_total > 0 ? st->queue_total : 0;
-    if (ui->rs_queue_conn == st->conn && ui->rs_queue_incarnation == st->incarnation &&
-        ui->rs_queue_revision == st->queue_revision && ui->rs_queue_total == total) return;
+    bool slice_ready = (st->conn == MZT_CONN_DEMO) ||
+        (st->conn == MZT_CONN_CONNECTED && st->initial_queue_done && st->queue_slice_revision == st->queue_revision);
+    bool changed = (ui->rs_queue_conn != st->conn || ui->rs_queue_incarnation != st->incarnation ||
+                    ui->rs_queue_revision != st->queue_revision || ui->rs_queue_total != total);
 
-    /* Selection indices and drag destinations belong to one queue ordering. */
-    ush_selection_clear(ui->rs_queue_sel);
-    rs_queue_end_drag(ui);
-    mzt_rs_queue_cancel_action(ui);
-    if (ui->ctx_menu.rs_queue && ui->ctx_menu.target_row >= 0) mzt_ctx_menu_close(ui);
-    if (ui->rs_queue_conn != st->conn || ui->rs_queue_incarnation != st->incarnation || total == 0) {
-        ui->rs_queue_scroll_y = 0.0;
-        mzt_smooth_cancel(&ui->rs_queue_smooth);
+    if (changed) {
+        bool same_session = (ui->rs_queue_conn == st->conn && ui->rs_queue_incarnation == st->incarnation && total > 0);
+        if (same_session && ush_selection_count(ui->rs_queue_sel) > 0U && ui->rs_queue_keys != NULL) {
+            rs_queue_capture_pending_sel(ui);
+        } else if (!same_session) {
+            rs_queue_clear_pending_sel(ui);
+        }
+        /* Clear active row indices while the new slice is in flight so stale
+         * positions cannot target mutations or drags against the new revision. */
+        ush_selection_clear(ui->rs_queue_sel);
+        rs_queue_end_drag(ui);
+        mzt_rs_queue_cancel_action(ui);
+        if (ui->ctx_menu.rs_queue && ui->ctx_menu.target_row >= 0) mzt_ctx_menu_close(ui);
+        if (ui->rs_queue_conn != st->conn || ui->rs_queue_incarnation != st->incarnation || total == 0) {
+            ui->rs_queue_scroll_y = 0.0;
+            mzt_smooth_cancel(&ui->rs_queue_smooth);
+        }
+        ui->rs_queue_conn = st->conn;
+        ui->rs_queue_incarnation = st->incarnation;
+        ui->rs_queue_revision = st->queue_revision;
+        ui->rs_queue_total = total;
     }
-    ui->rs_queue_conn = st->conn;
-    ui->rs_queue_incarnation = st->incarnation;
-    ui->rs_queue_revision = st->queue_revision;
-    ui->rs_queue_total = total;
+
+    if (slice_ready) {
+        if (ui->rs_queue_pending_sel_active) {
+            if (ush_selection_count(ui->rs_queue_sel) == 0U && total > 0 && st->queue_count > 0U) {
+                size_t new_n = 0U;
+                struct mzt_queue_row_key *new_by_id = queue_snapshot_slice_keys(st, &new_n, true);
+                size_t *matched = (size_t *)malloc(ui->rs_queue_pending_sel_count * sizeof(*matched));
+                size_t kept = 0U;
+                if (new_by_id != NULL && matched != NULL) {
+                    for (size_t i = 0U; i < ui->rs_queue_pending_sel_count; ++i) {
+                        int nrow = queue_find_row_for_id(new_by_id, new_n, ui->rs_queue_pending_sel[i]);
+                        if (nrow >= 0 && nrow < total) matched[kept++] = (size_t)nrow;
+                    }
+                    int new_anchor = ui->rs_queue_has_pending_anchor
+                        ? queue_find_row_for_id(new_by_id, new_n, ui->rs_queue_pending_anchor)
+                        : -1;
+                    int new_focus = ui->rs_queue_has_pending_focus
+                        ? queue_find_row_for_id(new_by_id, new_n, ui->rs_queue_pending_focus)
+                        : -1;
+                    if (kept > 0U) {
+                        if (new_focus < 0) new_focus = (int)matched[0];
+                        if (new_anchor < 0) new_anchor = new_focus;
+                        mzt_ush_selection_restore(ui->rs_queue_sel, matched, kept, (size_t)total,
+                                                  new_anchor, new_focus);
+                    }
+                }
+                free(matched);
+                free(new_by_id);
+            }
+            rs_queue_clear_pending_sel(ui);
+        }
+        if (ui->rs_queue_slice_rev != st->queue_slice_revision || ui->rs_queue_slice_offset != st->queue_slice_offset ||
+            ui->rs_queue_slice_count != st->queue_count || (st->queue_count > 0U && ui->rs_queue_keys == NULL)) {
+            free(ui->rs_queue_keys);
+            ui->rs_queue_keys = queue_snapshot_slice_keys(st, &ui->rs_queue_keys_count, false);
+            ui->rs_queue_slice_rev = st->queue_slice_revision;
+            ui->rs_queue_slice_offset = st->queue_slice_offset;
+            ui->rs_queue_slice_count = st->queue_count;
+        }
+    }
 }
 
 /* Acknowledging queue-load-more can precede the append. Keep the ticket

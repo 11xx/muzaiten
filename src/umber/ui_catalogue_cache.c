@@ -241,6 +241,7 @@ void mzt_catalogue_discard(mzt_catalogue_cache *cache) {
         free(cache->staged);
         cache->staged = NULL;
     }
+    cache->live_refresh = false;
 }
 
 /* Only the catalogue result is transferred. Route, pending request, history
@@ -270,6 +271,8 @@ static void replace(mzt_ipc_state *s, mzt_ipc_state *view) {
     s->ext_page_session = view->ext_page_session;
     s->ext_cached = view->ext_cached;
     s->ext_cached_complete = view->ext_cached_complete;
+    s->ext_quiet_refresh = false;
+    ++s->ext_items_rev;
 #define COPY_TEXT(field) memcpy(s->field, view->field, sizeof(s->field))
     COPY_TEXT(ext_session_route);
     COPY_TEXT(ext_observed_revision);
@@ -288,10 +291,12 @@ static void clear_view(mzt_ipc_state *s) {
     s->ext_item_count = s->ext_section_count = s->ext_action_count = 0;
     s->ext_in_detail = s->ext_has_detail_root = s->ext_has_more = false;
     s->ext_cached = s->ext_cached_complete = false;
+    s->ext_quiet_refresh = false;
     s->ext_detail_root = (mzt_ext_item){0};
     s->ext_page_serial = s->ext_detail_serial = 0;
     s->ext_session_route[0] = s->ext_detail_title[0] = s->ext_next_cursor[0] = 0;
     s->ext_page_session = (mzt_extension_session){0};
+    ++s->ext_items_rev;
 }
 
 /* Quiet checks keep the exact visible rows, even if another page has evicted
@@ -318,7 +323,7 @@ void mzt_catalogue_freeze(mzt_ipc_state *s) {
     s->ext_cached = true;
 }
 
-void mzt_catalogue_reset(mzt_catalogue_cache *cache, mzt_ipc_state *s) {
+void mzt_catalogue_reset_route_meta(mzt_catalogue_cache *cache, mzt_ipc_state *s) {
     mzt_catalogue_discard(cache);
     cache->key[0] = cache->account[0] = 0;
     cache->account_ambiguous = cache->accounts_pending = cache->dirty = cache->paged = false;
@@ -326,6 +331,10 @@ void mzt_catalogue_reset(mzt_catalogue_cache *cache, mzt_ipc_state *s) {
     cache->detail = (mzt_entity_link){0};
     s->ext_connection_id[0] = 0;
     s->ext_account_count = 0;
+}
+
+void mzt_catalogue_reset(mzt_catalogue_cache *cache, mzt_ipc_state *s) {
+    mzt_catalogue_reset_route_meta(cache, s);
     clear_view(s);
 }
 
@@ -349,11 +358,17 @@ static void restore_display(mzt_catalogue_cache *cache, mzt_ipc_state *s) {
 }
 
 void mzt_catalogue_begin(mzt_catalogue_cache *cache, mzt_ipc_state *s, const mzt_entity_link *detail) {
-    if (cache->refreshing) restore_display(cache, s);
+    /* Keep an already-live view intact while a background refresh is in flight
+     * so covers, actions, header chrome, and selection never flash or strip. */
+    bool keep_live = cache->refreshing && !s->ext_cached && !cache->saved &&
+                     (s->ext_item_count > 0U || s->ext_has_detail_root);
+    if (cache->refreshing && !keep_live) restore_display(cache, s);
     mzt_catalogue_discard(cache);
     cache->detail = detail ? *detail : (mzt_entity_link){0};
     cache->checked = cache->now;
     cache->dirty = cache->paged = false;
+    cache->live_refresh = keep_live;
+    s->ext_quiet_refresh = keep_live;
     s->ext_detail_load_failed = false;
     if (cache->refreshing) return;
     clear_view(s);
@@ -394,8 +409,10 @@ bool mzt_catalogue_accounts(mzt_catalogue_cache *cache, mzt_ipc_state *s, const 
         return true;
     }
     if (identify(cache, s) && pending && !cache->staged) {
-        if (s->ext_loading) load(cache, s);
-        else if (s->ext_session_route[0] && !strcmp(s->ext_session_route, s->ext_route_id)) save(cache, s);
+        if (s->ext_loading && !cache->live_refresh && !s->ext_item_count && !s->ext_has_detail_root)
+            load(cache, s);
+        else if (!s->ext_loading && s->ext_session_route[0] && !strcmp(s->ext_session_route, s->ext_route_id))
+            save(cache, s);
     }
     return false;
 }
@@ -443,8 +460,15 @@ bool mzt_catalogue_accept(mzt_catalogue_cache *cache, mzt_ipc_state *s, const mz
                    (strcmp(mzt_json_str(mzt_json_get(root, "key"), ""), d->key) ||
                     strcmp(mzt_json_str(mzt_json_get(root, "service"), ""), d->service) ||
                     strcmp(mzt_json_str(mzt_json_get(root, "item"), ""), d->item))))) {
-        restart_required(cache, s);
-        snprintf(s->ext_error, sizeof(s->ext_error), "Catalogue result does not match this view.");
+        if (cache->live_refresh && !cache->saved) {
+            mzt_catalogue_discard(cache);
+            s->ext_quiet_refresh = false;
+            s->ext_loading = false;
+            cache->dirty = true;
+        } else {
+            restart_required(cache, s);
+            snprintf(s->ext_error, sizeof(s->ext_error), "Catalogue result does not match this view.");
+        }
         return false;
     }
     if (bound) {
@@ -453,9 +477,16 @@ bool mzt_catalogue_accept(mzt_catalogue_cache *cache, mzt_ipc_state *s, const mz
         identify(cache, s);
     } else cache->key[0] = 0;
     if (append) cache->paged = true;
-    if (!s->ext_cached) return true;
+    if (!s->ext_cached && !cache->live_refresh && !cache->staged) return true;
     if (!append && !cache->staged) cache->staged = calloc(1, sizeof(*cache->staged));
     if (cache->staged) return true;
+    if (cache->live_refresh && !cache->saved) {
+        mzt_catalogue_discard(cache);
+        s->ext_quiet_refresh = false;
+        s->ext_loading = false;
+        cache->dirty = true;
+        return false;
+    }
     restart_required(cache, s);
     return false;
 }
@@ -466,6 +497,7 @@ bool mzt_catalogue_accept(mzt_catalogue_cache *cache, mzt_ipc_state *s, const mz
 static void show_prefix(mzt_catalogue_cache *cache, mzt_ipc_state *s) {
     const mzt_ipc_state *fresh = cache->staged;
     if (!cache->saved) {
+        if (cache->live_refresh) s->ext_cached_complete = complete(s);
         cache->saved = calloc(s->ext_item_count + 1, sizeof(*cache->saved));
         if (!cache->saved) {
             restart_required(cache, s);
@@ -476,6 +508,13 @@ static void show_prefix(mzt_catalogue_cache *cache, mzt_ipc_state *s) {
     }
     size_t count = fresh->ext_item_count;
     if (count) memcpy(s->ext_items, fresh->ext_items, count * sizeof(*s->ext_items));
+    if (cache->live_refresh) {
+        /* Keep remaining live display metadata and artwork intact while
+         * preventing stale-serial actions on tail rows until their pages land. */
+        for (size_t k = count; k < s->ext_item_count; ++k) {
+            s->ext_items[k].item_serial = 0;
+        }
+    }
     if (fresh->ext_action_count > s->ext_action_cap) {
         mzt_ext_comp_action *actions = realloc(s->ext_actions, fresh->ext_action_count * sizeof(*actions));
         if (actions) {
@@ -496,6 +535,7 @@ static void show_prefix(mzt_catalogue_cache *cache, mzt_ipc_state *s) {
     s->ext_has_more = true;
     s->ext_detail_load_failed = false;
     s->ext_cached = false;
+    ++s->ext_items_rev;
 }
 
 void mzt_catalogue_publish(mzt_catalogue_cache *cache, mzt_ipc_state *s) {
@@ -504,6 +544,12 @@ void mzt_catalogue_publish(mzt_catalogue_cache *cache, mzt_ipc_state *s) {
         mzt_ipc_state *fresh = cache->staged;
         s->ext_loading = false;
         if (fresh->ext_error[0] || fresh->ext_detail_load_failed) {
+            if (cache->live_refresh && !cache->saved) {
+                mzt_catalogue_discard(cache);
+                s->ext_quiet_refresh = false;
+                cache->dirty = true;
+                return;
+            }
             restart_required(cache, s);
             return;
         }
@@ -515,12 +561,21 @@ void mzt_catalogue_publish(mzt_catalogue_cache *cache, mzt_ipc_state *s) {
             return;
         }
         if (partial && !fresh->ext_has_more && (s->ext_cached_complete || shorter)) {
+            if (cache->live_refresh && !cache->saved) {
+                mzt_catalogue_discard(cache);
+                s->ext_quiet_refresh = false;
+                cache->dirty = true;
+                return;
+            }
             restart_required(cache, s);
             return;
         }
         replace(s, fresh);
         cache->staged = NULL;
         mzt_catalogue_discard(cache);
+    } else {
+        s->ext_quiet_refresh = false;
+        cache->live_refresh = false;
     }
     save(cache, s);
 }

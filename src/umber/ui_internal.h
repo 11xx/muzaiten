@@ -1124,11 +1124,24 @@ typedef struct mzt_history_scroll {
     mzt_overlay_scrollbar sb;
 } mzt_history_scroll;
 
+typedef struct mzt_history_sel_key {
+    int64_t id;
+    char listen_id[34];
+} mzt_history_sel_key;
+
 typedef struct mzt_history_pane {
     mzt_history_scroll tabs[2];
     ush_selection *selection;
     int64_t drawn_query_serial;
     uint64_t drawn_scrobblers_revision;
+    mzt_history_sel_key *pending_sel;
+    size_t pending_sel_count;
+    mzt_history_sel_key pending_anchor;
+    mzt_history_sel_key pending_focus;
+    bool has_pending_anchor;
+    bool has_pending_focus;
+    int64_t pending_sel_serial;
+    bool pending_sel_active;
     char (*destinations)[96];
     int destination_count;
     int destination_cap;
@@ -1627,6 +1640,18 @@ struct mzt_ui {
     uint64_t rs_queue_revision;
     uint64_t rs_queue_incarnation;
     int rs_queue_total;
+    struct mzt_queue_row_key *rs_queue_keys;
+    size_t rs_queue_keys_count;
+    uint64_t rs_queue_slice_rev;
+    int rs_queue_slice_offset;
+    size_t rs_queue_slice_count;
+    char (*rs_queue_pending_sel)[128];
+    size_t rs_queue_pending_sel_count;
+    char rs_queue_pending_anchor[128];
+    char rs_queue_pending_focus[128];
+    bool rs_queue_has_pending_anchor;
+    bool rs_queue_has_pending_focus;
+    bool rs_queue_pending_sel_active;
     int rs_queue_drag_row;
     int rs_queue_drop_row;
     float rs_queue_drag_start_y;
@@ -1699,6 +1724,10 @@ struct mzt_ui {
     int ext_sel_anchor;
     int ext_sel_focus;
     int ext_sel_section;
+    struct mzt_ext_sel_key *ext_item_keys;
+    size_t ext_item_keys_count;
+    uint64_t ext_item_keys_rev;
+    uint64_t ext_item_keys_content;
     int *ext_vis_order;
     float *ext_vis_order_y;
     float *ext_vis_order_h;
@@ -1991,6 +2020,10 @@ struct mzt_ui {
 
     bool queue_frame_valid, queue_focus_lost;
     uint64_t queue_frame_revision, queue_frame_connection, queue_frame_incarnation;
+    struct mzt_queue_row_key *queue_frame_keys;
+    size_t queue_frame_keys_count;
+    int queue_frame_offset;
+    size_t queue_frame_count;
     struct mzt_queue_move *queue_drag, *queue_moved;
 
     uint64_t files_rendered_revision;
@@ -2447,6 +2480,10 @@ void mzt_ext_page_input(mzt_ui *ui, mzt_ipc *ipc, int section, double delta, boo
 void mzt_ext_page_layout(mzt_ui *ui, const mzt_ipc_state *st, const gishur_box *viewport);
 void mzt_ext_page_sync(mzt_ui *ui, mzt_ipc *ipc);
 void mzt_ext_cache_layout(mzt_ui *ui, const mzt_ipc_state *st);
+void mzt_ext_sync_selection(mzt_ui *ui, const mzt_ipc_state *st);
+void mzt_history_apply_pending_selection(mzt_history_pane *pane, const mzt_ipc_state *st);
+void mzt_ush_selection_restore(ush_selection *sel, const size_t *rows, size_t count,
+                               size_t total, int anchor, int focus);
 const char *mzt_ext_page_label(const mzt_ipc_state *st, const mzt_ext_section *shelf);
 void mzt_ext_cancel_carousel_scrolls(mzt_ui *ui);
 void mzt_ext_carousels_clear(mzt_ui *ui);

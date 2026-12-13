@@ -17,8 +17,7 @@ bool isImmediateTerminalCode(const QString &code)
 bool isSystemicToken(const QString &token)
 {
     using namespace Qt::StringLiterals;
-    return token == "po_token_unavailable"_L1
-        || token == "challenge_solver_unavailable"_L1
+    return token == "challenge_solver_unavailable"_L1
         || token == "player_js_missing"_L1
         || token == "player_js_unsupported"_L1
         || token == "sig_solve_failed"_L1
@@ -32,7 +31,8 @@ bool isSystemicToken(const QString &token)
 bool isTransientToken(const QString &token)
 {
     using namespace Qt::StringLiterals;
-    return token == "upstream_unavailable"_L1
+    return token == "po_token_unavailable"_L1
+        || token == "upstream_unavailable"_L1
         || token == "upstream_request_failed"_L1
         || token == "timeout"_L1
         || token == "sabr_error"_L1

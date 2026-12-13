@@ -11,10 +11,11 @@ typedef struct mzt_catalogue_cache {
     mzt_ipc_state *staged;
     struct display_item *saved;
     double now, checked, next_page;
-    bool visible, dirty, paged, accounts_pending, account_ambiguous, refreshing;
+    bool visible, dirty, paged, accounts_pending, account_ambiguous, refreshing, live_refresh;
 } mzt_catalogue_cache;
 
 void mzt_catalogue_reset(mzt_catalogue_cache *cache, mzt_ipc_state *s);
+void mzt_catalogue_reset_route_meta(mzt_catalogue_cache *cache, mzt_ipc_state *s);
 void mzt_catalogue_freeze(mzt_ipc_state *s);
 void mzt_catalogue_discard(mzt_catalogue_cache *cache);
 void mzt_catalogue_begin(mzt_catalogue_cache *cache, mzt_ipc_state *s, const mzt_entity_link *detail);

@@ -3264,6 +3264,10 @@ public:
         if (!route) return;
         abandonCatalogue(&route->pageOwner, u"canceled"_s);
         abandonCatalogue(&route->detailOwner, u"canceled"_s);
+        if (auto *entry = find(route->extension)) {
+            entry->idleSince = now();
+            syncMaintenanceTimer();
+        }
     }
     void failCatalogueRoute(const QUuid &key, quint64 serial, const QString &code)
     {
@@ -4424,6 +4428,9 @@ public:
                 && entry.pendingWrites == 0 && entry.delivered.isEmpty() && entry.leases.isEmpty()
                 && entry.pendingScoped.isEmpty() && !entry.libraryRead
                 && (!entry.signIn || !entry.signIn->active())
+                && std::ranges::none_of(catalogueRoutes, [&](const auto &route) {
+                    return route && route->extension == id;
+                })
                 && std::ranges::none_of(artwork, [&](const auto &job) { return job.done && job.session.extension == id; })
                 && std::ranges::none_of(pendingTrackThumbs, [&](const auto &job) { return job.extensionId == id; })
                 && (entry.activeWork == 0 || entry.activeUntil.hasExpired()) && nowMs - entry.idleSince >= timing.idleMs) {

@@ -772,6 +772,12 @@ std::vector<ProtectedHistoricalSection> collectProtectedHistoricalSections(const
         if (!coversNeeded) continue;
         if (!cand.coordError.empty())
             fail(CoreErrorCode::RecoveryRequired, cand.coordError);
+        if (cand.section.carrier == Carrier::Mzt && !cand.section.rows.empty()
+            && cand.section.rows.front().kind == Header) {
+            auto hdr = decodeRecord(cand.section.rows.front().body);
+            if (normalizeStoredHeaderDraft(hdr))
+                cand.section.rows.front().body = encodeRecord(hdr);
+        }
         validateHistoricalSection(cand.section.carrier, cand.section.playlistId, cand.section.rows, check,
             CoreErrorCode::RecoveryRequired, isHeld);
         for (const auto &id : cand.section.definedIds) uncovered.erase(id);

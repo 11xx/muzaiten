@@ -9767,8 +9767,8 @@ def prior_draft_recovery_checkpoint_rollover(root):
         manifest_path.write_bytes(manifest_bytes)
         draft4_seg_bytes = old_seg_path.read_bytes()
 
-        # Compact refuses prior-draft recovery checkpoints with a clear message.
-        app.write("compact", status=1, contains="older draft format")
+        # Compact refuses incompatible-draft recovery checkpoints with a clear message.
+        app.write("compact", status=1, contains="incompatible draft format")
 
         # Discovery and restore strictly refuse Draft 4 recovery backups.
         absent = root / f"draft4-ckpt-absent-{verb}"
@@ -9800,6 +9800,13 @@ def prior_draft_recovery_checkpoint_rollover(root):
         assert old_seg_path.read_bytes() == draft4_seg_bytes
         retained_manifest = ns / (old_seg["generation"] + ".cbor")
         assert retained_manifest.exists() and retained_manifest.read_bytes() == manifest_bytes
+
+        # Post-rollover discovery sees only the fresh Draft 5 lineage as verified.
+        disc_after = json.loads(run(ctl, "checkpoint", "discover", folder, env=no_prof))
+        found_after, = disc_after["lineages"]
+        assert found_after["current"] == "verified", found_after
+        recovered_after, = found_after["points"]
+        assert recovered_after["tip"] == point(fresh) and recovered_after["kind"] == "current", found_after
 
 
 with TemporaryDirectory(prefix="checkpoint-") as temporary:

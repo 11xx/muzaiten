@@ -859,6 +859,11 @@ for direct parity checks and profiling; `0` selects the automatic best path. Vul
   its image through resize, retirement and device recovery.
 * Legacy synchronization uses pipeline barriers, timestamps and queue submissions with timeline
   values for the same frame dependencies.
+* Every `VkPipelineLayout` paired with an entry point in a shared multi-entrypoint shape SPIR-V
+  module (`umber_shapes_spv`, `umber_shapes_bindless11_spv`, `umber_shapes_paged_spv`) declares all
+  descriptor sets present in that module's global declarations (sets 0..1 on bindless, sets 0..2 on
+  paged, staying within Vulkan 1.1's guaranteed 4-set minimum), including the material set on
+  non-material shape and lens layouts without extra descriptor binds on non-material draws.
 * Without bindless indexing, untextured draws (`flat`, `solid`, `punch`) statically reference no
   texture bindings; `lens` draws bind their single backdrop texture in set 1 with no page switch;
   and `textured` draws bind a shared 16-image set 1 page (placing the glyph atlas in slot 0 whenever

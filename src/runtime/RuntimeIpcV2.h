@@ -205,6 +205,7 @@ private:
     void closeAllCatalogueRoutes();
     void cancelClientSignIns(quint64 clientId);
     void cancelAllSignIns();
+    void pruneClosedCatalogueErrors(qint64 nowMs);
     QJsonObject closedCatalogueRouteError(const QUuid &routeId);
     QJsonObject extensionVaultStatusJson() const;
 
@@ -471,10 +472,14 @@ private:
     qint64 m_lastPublishedDurationMs = -1;
 
     // Per-client open extension catalogue routes.
+    struct ClosedCatalogueRouteError {
+        Async::Error error;
+        qint64 closedAtMs = 0;
+    };
     QHash<QUuid, CatalogueRouteState> m_catalogueRoutes;
     QUuid m_openingCatalogueRoute;
     std::optional<Async::Error> m_openingCatalogueError;
-    QHash<QUuid, Async::Error> m_closedCatalogueErrors;
+    QHash<QUuid, ClosedCatalogueRouteError> m_closedCatalogueErrors;
 
     // Per-client extension sign-in owners keyed by (clientId, extensionId).
     QHash<QPair<quint64, QString>, QString> m_clientSignInOwners;

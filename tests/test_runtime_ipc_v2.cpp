@@ -917,6 +917,7 @@ private slots:
     void scanCancelPersistsPauseResumeDiscardAndCorePendingCount();
     void libraryReadSupersessionArtworkReservationAndMpdCancel();
     void draft5EntryProvenanceMarksAnd64KiBComment();
+    void catalogueSilentEvictionEmitsEventAndRetainsTombstone();
 };
 
 void RuntimeIpcV2Test::umberActorsAcrossDedupExpiry()
@@ -7896,6 +7897,139 @@ void RuntimeIpcV2Test::draft5EntryProvenanceMarksAnd64KiBComment()
     QCOMPARE(readCommentRes.carrier, md::Carrier::Mzt);
 
     fx.stop();
+}
+
+void RuntimeIpcV2Test::catalogueSilentEvictionEmitsEventAndRetainsTombstone()
+{
+    using namespace Qt::StringLiterals;
+    RuntimeFixture fx;
+    QVERIFY(fx.seed());
+    const QString id = u"fixture.ipc.catalogue-evict"_s;
+    const QDir extensionDir(QDir(fx.stateRoot).filePath(u"data/extensions"_s));
+    QVERIFY(QDir().mkpath(extensionDir.path()));
+    const QString helper = QDir(fx.tempDir.path()).filePath(u"evict-helper.py"_s);
+    {
+        QFile py(helper);
+        QVERIFY(py.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray script = R"PY(#!/usr/bin/python3
+import json, sys
+
+owner = sys.argv[1]
+context = {}
+def send(kind, **body):
+    print(json.dumps(dict(v=1, type=kind, **body)), flush=True)
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    kind = msg["type"]
+    if kind == "hello":
+        send("hello", protocol_version=1, extension={"id": owner, "version": "1.0.0"},
+             capabilities=msg["granted"])
+        send("request", id=1, method="connections.open", deadline_ms=4000,
+             params={"account": "evict-account", "name": "Evict Account"})
+    elif kind == "reply" and msg["id"] == 1:
+        data = msg.get("result", {})
+        context = {"connection": data["connection"], "generation": data["generation"]}
+        send("notify", name="status", data=dict(context, capability="catalogue", state="ready"))
+    elif kind == "request":
+        rid = msg["id"]
+        method = msg["method"]
+        if method == "catalogue.page":
+            send("reply", id=rid, result=dict(context, items=[], next=None))
+        elif method == "shutdown":
+            send("reply", id=rid, result={})
+            break
+        else:
+            send("reply", id=rid, error=dict(context, code="unsupported"))
+)PY";
+        QCOMPARE(py.write(script), script.size());
+        py.close();
+        QVERIFY(QFile::setPermissions(helper, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+    }
+    {
+        const QJsonObject manifest{
+            {u"manifest_version"_s, 1}, {u"id"_s, id}, {u"name"_s, u"Evict Fixture"_s},
+            {u"version"_s, u"1.0.0"_s}, {u"executable"_s, helper}, {u"args"_s, QJsonArray{id}},
+            {u"protocol_versions"_s, QJsonArray{1}},
+            {u"capabilities"_s, QJsonArray{u"connections"_s, u"catalogue"_s}},
+            {u"destinations"_s, QJsonArray{QJsonObject{{u"id"_s, u"home"_s}, {u"label"_s, u"Home"_s}}}},
+        };
+        QFile mf(extensionDir.filePath(id + u".extension.json"_s));
+        QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray bytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
+        QCOMPARE(mf.write(bytes), bytes.size());
+        mf.close();
+    }
+
+    QVERIFY(fx.start());
+    JsonIpcClient admin;
+    JsonIpcClient subscriber;
+    QVERIFY(admin.connectTo(fx.socketPath));
+    QVERIFY(subscriber.connectTo(fx.socketPath));
+    const auto ok = [](const QJsonObject &reply) { return reply.value(u"ok"_s).toBool(); };
+    QVERIFY(ok(admin.request(u"hello"_s, {{u"client_id"_s, u"evict-admin"_s}, {u"access_tier"_s, u"admin"_s}})));
+    QVERIFY(ok(subscriber.request(u"hello"_s, {{u"client_id"_s, u"evict-sub"_s}})));
+    QVERIFY(subscriber.request(u"subscribe"_s, {
+        {u"domains"_s, QJsonArray{u"extensions"_s}},
+    }).value(u"subscribed"_s).toBool());
+
+    QVERIFY(QTest::qWaitFor([&] {
+        return admin.request(u"extensions-status"_s).value(u"storage_ready"_s).toBool();
+    }, 10000));
+    QVERIFY(ok(admin.request(u"extensions-enable"_s, {{u"id"_s, id}})));
+    QVERIFY(ok(admin.request(u"extensions-connect"_s, {{u"id"_s, id}})));
+    QVERIFY(waitForExtensionCatalogueReady(admin, id));
+
+    const QJsonObject opened = admin.request(u"extension-catalogue-open"_s, {
+        {u"extension_id"_s, id}, {u"destination"_s, u"home"_s},
+    });
+    QVERIFY2(ok(opened), qPrintable(QJsonDocument(opened).toJson(QJsonDocument::Compact)));
+    const QString routeId = opened.value(u"route_id"_s).toString();
+    QVERIFY(!routeId.isEmpty());
+    const QJsonObject initialPage = admin.request(u"extension-catalogue-browse"_s, {
+        {u"route_id"_s, routeId},
+    });
+    QVERIFY2(ok(initialPage), qPrintable(QJsonDocument(initialPage).toJson(QJsonDocument::Compact)));
+
+    subscriber.clearEvents();
+
+    // Disabling the extension silently evicts the open idle catalogue route.
+    const QJsonObject disableRep = admin.request(u"extensions-disable"_s, {{u"id"_s, id}});
+    QVERIFY2(ok(disableRep), qPrintable(QJsonDocument(disableRep).toJson(QJsonDocument::Compact)));
+
+    QJsonObject closedEvent;
+    const bool gotClosedEvent = subscriber.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(u"domain"_s).toString() != u"extensions"_s) return false;
+        const QJsonArray keys = ev.value(u"changed_keys"_s).toArray();
+        for (const QJsonValue &k : keys) {
+            if (k.toString() == u"catalogue_route_closed"_s) {
+                closedEvent = ev;
+                return true;
+            }
+        }
+        return false;
+    }, 5000);
+    QVERIFY2(gotClosedEvent, "Expected extensions/catalogue_route_closed domain event on silent eviction");
+    QCOMPARE(closedEvent.value(u"route_id"_s).toString(), routeId);
+    QCOMPARE(closedEvent.value(u"extension_id"_s).toString(), id);
+    QCOMPARE(closedEvent.value(u"code"_s).toString(), u"route_invalidated"_s);
+    QVERIFY(!closedEvent.value(u"message"_s).toString().isEmpty());
+
+    // Two consecutive requests against the evicted route must BOTH return route_invalidated
+    // with route_closed=true (non-destructive tombstone).
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const QJsonObject reply = admin.request(u"extension-catalogue-browse"_s, {
+            {u"route_id"_s, routeId},
+        });
+        QVERIFY2(!ok(reply), qPrintable(QJsonDocument(reply).toJson(QJsonDocument::Compact)));
+        QCOMPARE(reply.value(u"code"_s).toString(), u"route_invalidated"_s);
+        QCOMPARE(reply.value(u"route_closed"_s).toBool(), true);
+        QCOMPARE(reply.value(u"error"_s).toString(), u"Catalogue route invalidated"_s);
+    }
+
+    const QJsonObject shutdownRep = admin.request(u"runtime-shutdown"_s, {{u"wait"_s, true}});
+    QVERIFY(ok(shutdownRep));
+    QVERIFY(shutdownRep.value(u"clean"_s).toBool());
 }
 
 QTEST_GUILESS_MAIN(RuntimeIpcV2Test)
