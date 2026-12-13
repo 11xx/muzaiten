@@ -344,6 +344,7 @@ typedef struct mzt_dialog_state {
     int pl_selection, pl_first, pl_last_first, pl_visible, pl_rows, pl_format;
     gishur_box pl_list;
     bool pl_edit_match, pl_sharing;
+    bool comment_truncated;
     uint64_t pl_notice_seen;
     int rank_selected_idx;
     int sem_selected_idx;

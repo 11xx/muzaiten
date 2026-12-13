@@ -1,3 +1,4 @@
+#include "p6/p6_utf8.h"
 #include "ui_access.h"
 #include "ui_access_actions.h"
 #include "ui_internal.h"
@@ -25,6 +26,73 @@ static void push(const char *json) {
     CHECK(write(peer, "\n", 1) == 1);
     (void)mzt_ipc_poll(ipc, 0);
     mzt_queue_page_sync(ui, ipc);
+}
+
+static void push_large(const char *json, size_t len) {
+    size_t off = 0U;
+    while (off < len) {
+        size_t chunk = len - off;
+        if (chunk > 8192U) chunk = 8192U;
+        ssize_t w = send(peer, json + off, chunk, MSG_DONTWAIT);
+        if (w > 0) {
+            off += (size_t)w;
+        }
+        (void)mzt_ipc_poll(ipc, 0);
+    }
+    while (send(peer, "\n", 1U, MSG_DONTWAIT) != 1) {
+        (void)mzt_ipc_poll(ipc, 0);
+    }
+    for (int i = 0; i < 64; ++i) {
+        if (!mzt_ipc_poll(ipc, 0)) break;
+    }
+    mzt_queue_page_sync(ui, ipc);
+}
+
+static char *drain_wire_alloc(void) {
+    size_t cap = 4096U;
+    size_t len = 0U;
+    char *buf = (char *)malloc(cap);
+    CHECK(buf != NULL);
+    buf[0] = '\0';
+    for (int idle = 0; idle < 8; ) {
+        (void)mzt_ipc_poll(ipc, 0);
+        if (len + 4096U + 1U > cap) {
+            cap *= 2U;
+            char *nb = (char *)realloc(buf, cap);
+            CHECK(nb != NULL);
+            buf = nb;
+        }
+        ssize_t n = recv(peer, buf + len, cap - len - 1U, MSG_DONTWAIT);
+        if (n > 0) {
+            len += (size_t)n;
+            buf[len] = '\0';
+            idle = 0;
+        } else {
+            ++idle;
+        }
+    }
+    return buf;
+}
+
+static mzt_json *find_wire_command(const char *wire, const char *want_cmd) {
+    mzt_json *found = NULL;
+    const char *p = wire;
+    while (p != NULL && *p != '\0') {
+        const char *nl = strchr(p, '\n');
+        size_t line_len = nl != NULL ? (size_t)(nl - p) : strlen(p);
+        if (line_len > 0U) {
+            mzt_json *doc = mzt_json_parse(p, line_len);
+            CHECK(doc != NULL);
+            if (!strcmp(mzt_json_str(mzt_json_get(doc, "command"), ""), want_cmd)) {
+                mzt_json_free(found);
+                found = doc;
+            } else {
+                mzt_json_free(doc);
+            }
+        }
+        p = nl != NULL ? (nl + 1) : NULL;
+    }
+    return found;
 }
 
 /* Separate viewport reads and acknowledgements from continuation commands. */
@@ -392,6 +460,239 @@ int main(void) {
          "\"status\":{\"queue_source\":{\"id\":\"sess-sep-2\"},\"queue\":{\"queue_generated_start_index\":3}}}");
     CHECK(mzt_ui_build_frame(ui, 1280, 640, st, renderer, &sep_frame));
     CHECK(mzt_queue_sep_row(ui, st) == 3);
+
+    /* Run-keyed 1b separator dismissal: stays hidden across edits on same queue_autoplay_run,
+     * and automatically re-appears when queue_autoplay_run changes to a new run ID. */
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    push("{\"type\":\"delta\",\"domain\":\"queue\",\"queue_size\":4,\"queue_revision\":16,"
+         "\"queue_autoplay_run\":\"run_alpha\","
+         "\"status\":{\"queue_source\":{\"id\":\"sess-run\"},\"queue\":{\"queue_generated_start_index\":2,\"queue_autoplay_run\":\"run_alpha\"}}}");
+    push("{\"ok\":true,\"revision\":16,\"offset\":0,\"total\":4,\"queue_generated_start_index\":2,\"queue_autoplay_run\":\"run_alpha\",\"tracks\":["
+         "{\"index\":0,\"occurrence_id\":\"rm0\",\"title\":\"M0\",\"is_generated\":false},"
+         "{\"index\":1,\"occurrence_id\":\"rm1\",\"title\":\"M1\",\"is_generated\":false},"
+         "{\"index\":2,\"occurrence_id\":\"rg0\",\"title\":\"G0\",\"is_generated\":true},"
+         "{\"index\":3,\"occurrence_id\":\"rg1\",\"title\":\"G1\",\"is_generated\":true}]}");
+    ui->queue_scroll_y = 0.0;
+    CHECK(mzt_ui_build_frame(ui, 1280, 640, st, renderer, &sep_frame));
+    CHECK(!strcmp(st->queue_autoplay_run, "run_alpha") && mzt_queue_sep_row(ui, st) == 2);
+    CHECK(mzt_ui_find_node_box(ui, ID_ROW_BASE + 2ULL * 16ULL, &sep_box));
+    CHECK(mzt_ui_open_context_menu_at(ui, sep_box.x + 12.0f, sep_box.y + sep_box.height * 0.5f, st));
+    CHECK(mzt_ui_invoke_ctx_action(ui, 0, ipc, NULL));
+    CHECK(ui->queue_sep_hidden && !strcmp(ui->queue_sep_hidden_run, "run_alpha") && mzt_queue_sep_row(ui, st) == -1);
+    /* Reorders/additions within the same run ID stay hidden even if generated tail count grows. */
+    push("{\"type\":\"delta\",\"domain\":\"queue\",\"queue_size\":8,\"queue_revision\":17,"
+         "\"queue_autoplay_run\":\"run_alpha\","
+         "\"status\":{\"queue_source\":{\"id\":\"sess-run\"},\"queue\":{\"queue_generated_start_index\":3,\"queue_autoplay_run\":\"run_alpha\"}}}");
+    CHECK(mzt_ui_build_frame(ui, 1280, 640, st, renderer, &sep_frame));
+    CHECK(ui->queue_sep_hidden && mzt_queue_sep_row(ui, st) == -1);
+    /* New Autoplay run ID re-shows the separator even when boundary and tail count are unchanged. */
+    push("{\"type\":\"delta\",\"domain\":\"queue\",\"queue_size\":8,\"queue_revision\":18,"
+         "\"queue_autoplay_run\":\"run_beta\","
+         "\"status\":{\"queue_source\":{\"id\":\"sess-run\"},\"queue\":{\"queue_generated_start_index\":3,\"queue_autoplay_run\":\"run_beta\"}}}");
+    CHECK(mzt_ui_build_frame(ui, 1280, 640, st, renderer, &sep_frame));
+    CHECK(!strcmp(st->queue_autoplay_run, "run_beta") && !ui->queue_sep_hidden && mzt_queue_sep_row(ui, st) == 3);
+
+    /* Draft 5 comment/1 buffer safety (2a): exact 65,536-byte UTF-8 round-trip + WRITER-NO-TRUNCATED-SUPERSEDE. */
+    {
+        static const char utf8_unit[] = "Am\xC3\xA9lie \xE9\x9F\xB3 "; /* 12 bytes valid UTF-8 */
+        const size_t unit_len = sizeof(utf8_unit) - 1U;
+        char *comment_64k = (char *)malloc(MZT_COMMENT_MAX_BYTES + 1U);
+        CHECK(comment_64k != NULL);
+        size_t pos = 0U;
+        while (pos + unit_len <= MZT_COMMENT_MAX_BYTES) {
+            memcpy(comment_64k + pos, utf8_unit, unit_len);
+            pos += unit_len;
+        }
+        while (pos < MZT_COMMENT_MAX_BYTES) comment_64k[pos++] = '!';
+        comment_64k[MZT_COMMENT_MAX_BYTES] = '\0';
+        CHECK(strlen(comment_64k) == MZT_COMMENT_MAX_BYTES);
+
+        /* 1) Playlist summary 65,536-byte UTF-8 comment round-trip. */
+        free(drain_wire_alloc());
+        CHECK(mzt_ipc_fetch_playlists(ipc));
+        char *w_pl = drain_wire_alloc();
+        mzt_json *req_pl = find_wire_command(w_pl, "playlists-list");
+        CHECK(req_pl != NULL);
+        uint64_t pl_rid = mzt_json_u64(mzt_json_get(req_pl, "request_id"), 0U);
+        CHECK(pl_rid != 0ULL);
+        mzt_json_free(req_pl);
+        free(w_pl);
+
+        size_t qcap = MZT_COMMENT_MAX_BYTES * 2U + 16U;
+        char *quoted_64k = (char *)malloc(qcap);
+        CHECK(quoted_64k != NULL);
+        size_t qlen = mzt_json_quote(comment_64k, quoted_64k, qcap);
+        CHECK(qlen > MZT_COMMENT_MAX_BYTES);
+
+        size_t resp_cap = qlen + 512U;
+        char *resp_buf = (char *)malloc(resp_cap);
+        CHECK(resp_buf != NULL);
+        int rn = snprintf(resp_buf, resp_cap,
+                          "{\"request_id\":%llu,\"ok\":true,\"playlists\":[{\"id\":701,\"core_id\":\"pl_64k\","
+                          "\"is_core\":true,\"name\":\"Draft5 64K\",\"comment\":%s,\"track_count\":1}]}",
+                          (unsigned long long)pl_rid, quoted_64k);
+        CHECK(rn > 0 && (size_t)rn < resp_cap);
+        push_large(resp_buf, (size_t)rn);
+        CHECK(st->playlist_count == 1U);
+        CHECK(!st->playlists[0].comment_truncated);
+        CHECK(st->playlists[0].comment != NULL && strlen(st->playlists[0].comment) == MZT_COMMENT_MAX_BYTES);
+        CHECK(memcmp(st->playlists[0].comment, comment_64k, MZT_COMMENT_MAX_BYTES) == 0);
+
+        mzt_dialogs_open_playlist_action(ui, MZT_PLAYLIST_DIALOG_EDIT_COMMENT, &st->playlists[0], NULL, NULL, ipc, NULL);
+        CHECK(ui->dlg.active == MZT_DLG_PLAYLIST_ACTION && !ui->dlg.comment_truncated);
+        CHECK(ui->dlg.inputs[0].len == MZT_COMMENT_MAX_BYTES);
+        CHECK(memcmp(p6_text_input_text(&ui->dlg.inputs[0]), comment_64k, MZT_COMMENT_MAX_BYTES) == 0);
+        umber_frame cframe;
+        CHECK(mzt_ui_build_frame(ui, 1280, 640, st, renderer, &cframe));
+        free(drain_wire_alloc());
+        key(SDLK_RETURN, SDL_KMOD_NONE);
+        CHECK(ui->dlg.active == MZT_DLG_NONE);
+        char *w_edit_pl = drain_wire_alloc();
+        mzt_json *cmd_edit_pl = find_wire_command(w_edit_pl, "playlist-edit-comment");
+        CHECK(cmd_edit_pl != NULL);
+        const mzt_json *pl_args = mzt_json_get(cmd_edit_pl, "args");
+        const mzt_json *pl_cnode = mzt_json_get(pl_args, "comment");
+        CHECK(mzt_json_len(pl_cnode) == MZT_COMMENT_MAX_BYTES);
+        CHECK(memcmp(mzt_json_str(pl_cnode, ""), comment_64k, MZT_COMMENT_MAX_BYTES) == 0);
+        mzt_json_free(cmd_edit_pl);
+        free(w_edit_pl);
+
+        /* 2) Playlist item 65,536-byte UTF-8 comment round-trip. */
+        CHECK(mzt_ipc_fetch_playlist_tracks(ipc, 701, "pl_64k", 0, 0));
+        char *w_pt = drain_wire_alloc();
+        mzt_json *req_pt = find_wire_command(w_pt, "playlist-tracks");
+        CHECK(req_pt != NULL);
+        uint64_t pt_rid = mzt_json_u64(mzt_json_get(req_pt, "request_id"), 0U);
+        CHECK(pt_rid != 0ULL);
+        mzt_json_free(req_pt);
+        free(w_pt);
+
+        rn = snprintf(resp_buf, resp_cap,
+                      "{\"request_id\":%llu,\"ok\":true,\"items\":[{\"item_id\":91,\"ordinal\":0,"
+                      "\"occurrence_id\":\"occ_64k\",\"status\":\"matched\",\"comment\":%s,"
+                      "\"track\":{\"path\":\"/music/64k.flac\",\"title\":\"Big Comment\"}}]}",
+                      (unsigned long long)pt_rid, quoted_64k);
+        CHECK(rn > 0 && (size_t)rn < resp_cap);
+        push_large(resp_buf, (size_t)rn);
+        CHECK(st->playlist_track_count == 1U);
+        CHECK(!st->playlist_tracks[0].comment_truncated);
+        CHECK(st->playlist_tracks[0].comment != NULL && strlen(st->playlist_tracks[0].comment) == MZT_COMMENT_MAX_BYTES);
+        CHECK(memcmp(st->playlist_tracks[0].comment, comment_64k, MZT_COMMENT_MAX_BYTES) == 0);
+
+        mzt_dialogs_open_playlist_action(ui, MZT_PLAYLIST_DIALOG_EDIT_COMMENT, &st->playlists[0],
+                                         &st->playlist_tracks[0], NULL, ipc, NULL);
+        CHECK(ui->dlg.active == MZT_DLG_PLAYLIST_ACTION && !ui->dlg.comment_truncated);
+        CHECK(ui->dlg.inputs[0].len == MZT_COMMENT_MAX_BYTES);
+        CHECK(memcmp(p6_text_input_text(&ui->dlg.inputs[0]), comment_64k, MZT_COMMENT_MAX_BYTES) == 0);
+        free(drain_wire_alloc());
+        key(SDLK_RETURN, SDL_KMOD_NONE);
+        CHECK(ui->dlg.active == MZT_DLG_NONE);
+        char *w_edit_it = drain_wire_alloc();
+        mzt_json *cmd_edit_it = find_wire_command(w_edit_it, "playlist-edit-comment");
+        CHECK(cmd_edit_it != NULL);
+        const mzt_json *it_args = mzt_json_get(cmd_edit_it, "args");
+        CHECK(!strcmp(mzt_json_str(mzt_json_get(it_args, "occurrence_id"), ""), "occ_64k"));
+        const mzt_json *it_cnode = mzt_json_get(it_args, "comment");
+        CHECK(mzt_json_len(it_cnode) == MZT_COMMENT_MAX_BYTES);
+        CHECK(memcmp(mzt_json_str(it_cnode, ""), comment_64k, MZT_COMMENT_MAX_BYTES) == 0);
+        mzt_json_free(cmd_edit_it);
+        free(w_edit_it);
+
+        /* 3) Oversized (100,000-byte) comment sets comment_truncated and refuses save-back (WRITER-NO-TRUNCATED-SUPERSEDE). */
+        const size_t over_len = 100000U;
+        char *comment_over = (char *)malloc(over_len + 1U);
+        CHECK(comment_over != NULL);
+        pos = 0U;
+        while (pos + unit_len <= over_len) {
+            memcpy(comment_over + pos, utf8_unit, unit_len);
+            pos += unit_len;
+        }
+        while (pos < over_len) comment_over[pos++] = 'Z';
+        comment_over[over_len] = '\0';
+
+        size_t oqcap = over_len * 2U + 16U;
+        char *quoted_over = (char *)malloc(oqcap);
+        CHECK(quoted_over != NULL);
+        size_t oqlen = mzt_json_quote(comment_over, quoted_over, oqcap);
+        CHECK(oqlen > over_len);
+
+        CHECK(mzt_ipc_fetch_playlist_tracks(ipc, 701, "pl_64k", 0, 0));
+        char *w_ov = drain_wire_alloc();
+        mzt_json *req_ov = find_wire_command(w_ov, "playlist-tracks");
+        CHECK(req_ov != NULL);
+        uint64_t ov_rid = mzt_json_u64(mzt_json_get(req_ov, "request_id"), 0U);
+        CHECK(ov_rid != 0ULL);
+        mzt_json_free(req_ov);
+        free(w_ov);
+
+        size_t ov_resp_cap = oqlen + 512U;
+        char *ov_resp = (char *)malloc(ov_resp_cap);
+        CHECK(ov_resp != NULL);
+        rn = snprintf(ov_resp, ov_resp_cap,
+                      "{\"request_id\":%llu,\"ok\":true,\"items\":[{\"item_id\":92,\"ordinal\":0,"
+                      "\"occurrence_id\":\"occ_over\",\"status\":\"matched\",\"comment\":%s,"
+                      "\"track\":{\"path\":\"/music/over.flac\",\"title\":\"Oversized Comment\"}}]}",
+                      (unsigned long long)ov_rid, quoted_over);
+        CHECK(rn > 0 && (size_t)rn < ov_resp_cap);
+        push_large(ov_resp, (size_t)rn);
+        CHECK(st->playlist_track_count == 1U);
+        CHECK(st->playlist_tracks[0].comment_truncated);
+        CHECK(st->playlist_tracks[0].comment != NULL);
+        size_t trunc_len = strlen(st->playlist_tracks[0].comment);
+        CHECK(trunc_len > 0U && trunc_len <= MZT_COMMENT_MAX_BYTES);
+        CHECK(p6_utf8_validate_single_line(st->playlist_tracks[0].comment, trunc_len) == P6_OK);
+
+        mzt_dialogs_open_playlist_action(ui, MZT_PLAYLIST_DIALOG_EDIT_COMMENT, &st->playlists[0],
+                                         &st->playlist_tracks[0], NULL, ipc, NULL);
+        CHECK(ui->dlg.active == MZT_DLG_PLAYLIST_ACTION && ui->dlg.comment_truncated);
+        CHECK(mzt_ui_build_frame(ui, 1280, 640, st, renderer, &cframe));
+        CHECK(frame_has_text(&cframe, "Comment is too long to edit here without truncating."));
+        CHECK(!frame_has_text(&cframe, "\xE2\x80\x94"));
+        gishur_box save_box = {0}, clear_box = {0};
+        bool save_disabled = false, found_clear = false;
+        for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+            const mzt_dlg_hit *h = &ui->dlg.hits[hi];
+            if (h->control == MZT_DHIT_BTN && !strcmp(h->label, "Save")) {
+                save_box = h->rect;
+                save_disabled = (h->kind == MZT_DHIT_NONE);
+            }
+            if (h->kind == MZT_DHIT_BTN && !strcmp(h->label, "Clear comment")) {
+                clear_box = h->rect;
+                found_clear = true;
+            }
+        }
+        CHECK(save_disabled && found_clear);
+        free(drain_wire_alloc());
+        /* Clicking disabled Save or pressing Return sends ZERO playlist-edit-comment mutations. */
+        SDL_Event click_save = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_DOWN, .button = SDL_BUTTON_LEFT,
+                                           .clicks = 1, .x = save_box.x + 12.0f, .y = save_box.y + 12.0f}};
+        (void)mzt_ui_handle_event(ui, &click_save, ipc, NULL);
+        key(SDLK_RETURN, SDL_KMOD_NONE);
+        CHECK(ui->dlg.active == MZT_DLG_PLAYLIST_ACTION && ui->dlg.comment_truncated);
+        char *w_refused = drain_wire_alloc();
+        CHECK(find_wire_command(w_refused, "playlist-edit-comment") == NULL);
+        free(w_refused);
+        /* Explicit Clear comment is allowed and sends an empty string, never truncated text. */
+        SDL_Event click_clear = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_DOWN, .button = SDL_BUTTON_LEFT,
+                                            .clicks = 1, .x = clear_box.x + 12.0f, .y = clear_box.y + 12.0f}};
+        (void)mzt_ui_handle_event(ui, &click_clear, ipc, NULL);
+        CHECK(ui->dlg.active == MZT_DLG_NONE);
+        char *w_clear = drain_wire_alloc();
+        mzt_json *cmd_clear = find_wire_command(w_clear, "playlist-edit-comment");
+        CHECK(cmd_clear != NULL);
+        const mzt_json *clr_args = mzt_json_get(cmd_clear, "args");
+        CHECK(!strcmp(mzt_json_str(mzt_json_get(clr_args, "occurrence_id"), ""), "occ_over"));
+        CHECK(!strcmp(mzt_json_str(mzt_json_get(clr_args, "comment"), "nonempty"), ""));
+        mzt_json_free(cmd_clear);
+        free(w_clear);
+
+        free(ov_resp);
+        free(quoted_over);
+        free(comment_over);
+        free(resp_buf);
+        free(quoted_64k);
+        free(comment_64k);
+    }
 
     /* Workstream 1: scan_progress does NOT bump library_push_rev; artwork backpressure clears needs_recheck & no red toast. */
     uint64_t rev0 = st->library_push_rev;

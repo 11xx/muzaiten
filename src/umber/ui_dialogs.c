@@ -203,6 +203,7 @@ enum {
     DACT_PL_FORMAT,
     DACT_PL_SHARING,
     DACT_PL_OPERATION,
+    DACT_PL_CLEAR_COMMENT,
     DACT_PL_PICK_MATCH,
 
     /* 17. Panel Order */
@@ -823,6 +824,7 @@ void mzt_dialogs_close(mzt_ui *ui, SDL_Window *win) {
     ui->dlg.max_scroll = 0.0;
     ui->dlg.notice[0] = '\0';
     ui->dlg.notice_is_error = false;
+    ui->dlg.comment_truncated = false;
     dlg_hits_clear(&ui->dlg);
     mzt_smooth_cancel(&ui->dlg.smooth);
     mzt_ui_cancel_modal_sb_drags(ui);
@@ -1008,6 +1010,7 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     d->pl_action = MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE;
     d->pl_format = 0;
     d->pl_sharing = true;
+    d->comment_truncated = false;
     d->pl_first = 0;
     d->pl_last_first = 0;
     d->pl_selection = 0;
@@ -1257,12 +1260,37 @@ static void dlg_playlist_error(mzt_dialog_state *d, const char *message) {
 
 static void dlg_playlist_target(mzt_dialog_state *d, const mzt_playlist_info *playlist,
                                const mzt_playlist_track *item) {
-    if (playlist != NULL) d->pl_target = *playlist;
+    if (playlist != NULL) {
+        d->pl_target = *playlist;
+        d->pl_target.comment = NULL;
+    }
     if (item != NULL) {
         d->pl_item_id = item->item_id;
         cat_copy(d->pl_occurrence, sizeof(d->pl_occurrence), item->occurrence_id);
         cat_copy(d->pl_recording, sizeof(d->pl_recording), item->recording_id);
     }
+}
+
+static bool dlg_comment_load_truncated(mzt_dialog_state *d, const char *src_comment, bool src_truncated) {
+    const size_t src_len = strlen(src_comment);
+    bool truncated = src_truncated;
+    bool loaded_ok = false;
+    if (src_len > MZT_COMMENT_MAX_BYTES) {
+        truncated = true;
+        size_t cut = MZT_COMMENT_MAX_BYTES;
+        while (cut > 0U && (((unsigned char)src_comment[cut] & 0xC0U) == 0x80U)) --cut;
+        char *preview = (char *)malloc(cut + 1U);
+        if (preview != NULL) {
+            memcpy(preview, src_comment, cut);
+            preview[cut] = '\0';
+            loaded_ok = p6_text_input_set_text(&d->inputs[0], preview);
+            free(preview);
+        }
+    } else {
+        loaded_ok = p6_text_input_set_text(&d->inputs[0], src_comment);
+    }
+    if (!loaded_ok) truncated = true;
+    return truncated;
 }
 
 void mzt_dialogs_open_playlist_add(mzt_ui *ui, const mzt_playlist_info *playlist, const mzt_playlist_track *track,
@@ -1299,7 +1327,13 @@ void mzt_dialogs_open_playlist_action(mzt_ui *ui, mzt_playlist_dialog_action act
     dlg_playlist_target(d, playlist, track);
     d->pl_notice_seen = mzt_ipc_get_state(ipc)->playlist_notice_rev;
     if (action == MZT_PLAYLIST_DIALOG_EDIT_COMMENT) {
-        (void)p6_text_input_set_text(&d->inputs[0], track == NULL ? playlist->comment : track->comment);
+        const char *src_comment = track == NULL ? mzt_comment_str(playlist->comment) : mzt_comment_str(track->comment);
+        const bool src_truncated = track == NULL ? playlist->comment_truncated : track->comment_truncated;
+        d->comment_truncated = dlg_comment_load_truncated(d, src_comment, src_truncated);
+        if (d->comment_truncated) {
+            mzt_dialogs_blur_inputs(ui);
+            mzt_sync_text_input_mode(ui, win);
+        }
     } else if (action == MZT_PLAYLIST_DIALOG_MATCHES) {
         mzt_dialogs_blur_inputs(ui);
         mzt_sync_text_input_mode(ui, win);
@@ -1463,6 +1497,10 @@ static bool dlg_playlist_operation(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
         ok = mzt_ipc_portable_export(ipc, text, "mlb", "", d->pl_sharing);
         break;
     case MZT_PLAYLIST_DIALOG_EDIT_COMMENT:
+        if (d->comment_truncated) {
+            dlg_playlist_error(d, "Comment is too long to edit here without truncating.");
+            return true;
+        }
         ok = mzt_ipc_playlist_edit_comment(ipc, target->id, target->core_id, d->pl_item_id, d->pl_occurrence, text);
         if (ok) mzt_dialogs_close(ui, win);
         break;
@@ -2567,6 +2605,13 @@ static uint32_t dlg_emit_playlist_action(mzt_ui *ui, const mzt_ipc_state *ipc, u
     const gishur_box path = playlist_box(x, y, width, 28.0f);
     dlg_emit_input_field(ui, elem++, &path, 0, placeholder, clip);
     y += 36.0f;
+    if (d->pl_action == MZT_PLAYLIST_DIALOG_EDIT_COMMENT && d->comment_truncated) {
+        const gishur_box warn = playlist_box(x, y, width, 24.0f);
+        dlg_emit_playlist_line(ui, elem++, &warn,
+                               "Comment is too long to edit here without truncating.",
+                               th->err_text, clip);
+        y += 28.0f;
+    }
     if (d->pl_action == MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE) {
         const char *input_path = p6_text_input_text(&d->inputs[0]);
         const char *ext = strrchr(input_path, '.');
@@ -5494,17 +5539,24 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         rx -= 82.0f;
         const bool picker = d->active == MZT_DLG_PLAYLIST_ADD;
         const bool matches = !picker && d->pl_action == MZT_PLAYLIST_DIALOG_MATCHES;
+        const bool comment_edit = !picker && d->pl_action == MZT_PLAYLIST_DIALOG_EDIT_COMMENT;
+        const bool truncated_comment = comment_edit && d->comment_truncated;
         const gishur_box apply = playlist_box(rx - 106.0f, fy, 106.0f, fh);
         const char *verb = picker ? (d->pl_edit_match ? "Replace" : "Add")
             : matches ? (ipc != NULL && d->pl_rows > 0 && ipc->portable_matches[d->pl_selection].withdraw
                 ? "Withdraw" : "Accept")
-            : d->pl_action == MZT_PLAYLIST_DIALOG_EDIT_COMMENT ? "Save"
+            : comment_edit ? "Save"
             : d->pl_action == MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE ? "Import" : "Export";
         const bool busy = ipc != NULL && !picker && ipc->portable_pending;
         if (!(matches && d->pl_rows == 0) && !busy) {
-            dlg_emit_btn(ui, elem++, &apply, verb, true, false, 0U,
-                         picker ? DACT_PL_CHOOSE_TRACK : DACT_PL_OPERATION, 0, 0, false);
+            dlg_emit_btn_ex(ui, elem++, &apply, verb, true, false, !truncated_comment, 0U,
+                            picker ? DACT_PL_CHOOSE_TRACK : DACT_PL_OPERATION, 0, 0, false);
             rx -= 114.0f;
+        }
+        if (truncated_comment) {
+            const gishur_box clear = playlist_box(lx, fy, 118.0f, fh);
+            dlg_emit_btn(ui, elem++, &clear, "Clear comment", false, false, 0U,
+                         DACT_PL_CLEAR_COMMENT, 0, 0, false);
         }
         if (picker && d->pl_edit_match) {
             const gishur_box clear = playlist_box(lx, fy, 190.0f, fh);
@@ -7174,6 +7226,15 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
     case DACT_PL_OPERATION:
         return dlg_playlist_operation(ui, ipc, win);
+    case DACT_PL_CLEAR_COMMENT: {
+        const mzt_playlist_info *target = &d->pl_target;
+        if (mzt_ipc_playlist_edit_comment(ipc, target->id, target->core_id, d->pl_item_id, d->pl_occurrence, "")) {
+            mzt_dialogs_close(ui, win);
+        } else {
+            dlg_playlist_error(d, "Could not clear this comment.");
+        }
+        return true;
+    }
 
     /* 17. Panel Order (staged in draft; persisted only on OK) */
     case DACT_PANEL_SELECT:
@@ -7784,6 +7845,10 @@ bool mzt_dialogs_handle_text_input(mzt_ui *ui, const char *utf8, size_t len) {
         }
         return true;
     }
+    if (d->active == MZT_DLG_PLAYLIST_ACTION && d->pl_action == MZT_PLAYLIST_DIALOG_EDIT_COMMENT &&
+        d->comment_truncated) {
+        return true;
+    }
     for (int i = 0; i < 3; ++i) {
         if (d->inputs[i].focused) {
             mzt_text_geom_ctx gctx;
@@ -8064,6 +8129,13 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
                 dlg_focus_input(ui, (i + 1) % 2, win);
             }
             return true;
+        }
+        if (d->active == MZT_DLG_PLAYLIST_ACTION && d->pl_action == MZT_PLAYLIST_DIALOG_EDIT_COMMENT &&
+            d->comment_truncated) {
+            bool ctrl = (mod & SDL_KMOD_CTRL) != 0;
+            bool allow_ro = key == SDLK_LEFT || key == SDLK_RIGHT || key == SDLK_HOME || key == SDLK_END ||
+                            (ctrl && (key == SDLK_A || key == SDLK_C));
+            if (!allow_ro) return true;
         }
         mzt_text_geom_ctx gctx;
         p6_text_geom geom = mzt_make_text_geom(&gctx, ui, STYLE_SMALL);

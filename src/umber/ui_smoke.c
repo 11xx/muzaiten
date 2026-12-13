@@ -2955,36 +2955,38 @@ done:
 }
 
 static bool smoke_playlist_metadata(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd, mzt_ipc_state *st) {
+    bool ok = false;
     mzt_ui_set_view(ui, MZT_VIEW_PLAYLISTS);
     ui->saved_queue_group_open[0] = true;
     st->playlists[0].created_at = 1018828800;
     st->playlists[0].updated_at = 1492214400;
-    strcpy(st->playlists[0].comment, "音楽 · Amélie");
+    if (!mzt_comment_assign(&st->playlists[0].comment, &st->playlists[0].comment_truncated,
+                            "音楽 · Amélie", strlen("音楽 · Amélie"))) goto cleanup;
     strcpy(st->snapshots[0].kind, "saved");
     st->snapshots[0].saved_at = 1649980800;
     umber_frame frame;
     if (ui->layout.playlist_subtitle != MZT_PL_CLASSIC ||
         !mzt_ui_execute_menu_action(ui, MZT_ACT_VIEW_PLAYLIST_METADATA, ipc, NULL) ||
-        !mzt_ui_build_frame(ui, 1024, 720, st, rnd, &frame)) return false;
+        !mzt_ui_build_frame(ui, 1024, 720, st, rnd, &frame)) goto cleanup;
     send_key_ev(ui, ipc, SDLK_SPACE, 0);
     send_key_ev(ui, ipc, SDLK_DOWN, 0);
     send_key_ev(ui, ipc, SDLK_DOWN, 0);
     send_key_ev(ui, ipc, SDLK_RETURN, 0);
-    if (ui->dlg.playlist_subtitle_draft != MZT_PL_CREATED) return false;
+    if (ui->dlg.playlist_subtitle_draft != MZT_PL_CREATED) goto cleanup;
     send_key_ev(ui, ipc, SDLK_TAB, 0);
     send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
     send_text_ev(ui, ipc, "yyyy '");
     send_key_ev(ui, ipc, SDLK_RETURN, 0);
     if (ui->dlg.active != MZT_DLG_PLAYLIST_METADATA || ui->layout.playlist_subtitle != MZT_PL_CLASSIC ||
-        !ui->dlg.notice[0]) return false;
+        !ui->dlg.notice[0]) goto cleanup;
     send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
     send_text_ev(ui, ipc, "yyyy '年 #'");
     send_key_ev(ui, ipc, SDLK_RETURN, 0);
-    if (ui->dlg.active != MZT_DLG_NONE) return false;
+    if (ui->dlg.active != MZT_DLG_NONE) goto cleanup;
     mzt_ui_load_workspace_and_skin(ui, NULL, false, MZT_PRESET_CLASSIC, false, NULL);
     if (ui->layout.playlist_subtitle != MZT_PL_CREATED ||
         strcmp(ui->layout.skin_name, "fixture-skin") ||
-        strcmp(ui->layout.playlist_date_format, "yyyy '年 #'")) return false;
+        strcmp(ui->layout.playlist_date_format, "yyyy '年 #'")) goto cleanup;
     static const struct {
         mzt_playlist_subtitle mode;
         const char *playlist;
@@ -2999,12 +3001,17 @@ static bool smoke_playlist_metadata(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         ui->layout.playlist_subtitle = cases[i].mode;
         if (!mzt_ui_build_frame(ui, 1024, 720, st, rnd, &frame) || ui->pl_sb_count < 4 ||
             strcmp(ui->pl_sb_entries[0].subtitle, cases[i].playlist) ||
-            ui->pl_sb_entries[1].subtitle[0]) return false;
+            ui->pl_sb_entries[1].subtitle[0]) goto cleanup;
         int s = 2;
         while (s < ui->pl_sb_count && ui->pl_sb_entries[s].kind != MZT_PL_SB_SNAPSHOT) ++s;
-        if (s == ui->pl_sb_count || strcmp(ui->pl_sb_entries[s].subtitle, cases[i].snapshot)) return false;
+        if (s == ui->pl_sb_count || strcmp(ui->pl_sb_entries[s].subtitle, cases[i].snapshot)) goto cleanup;
     }
-    return true;
+    ok = true;
+cleanup:
+    free(st->playlists[0].comment);
+    st->playlists[0].comment = NULL;
+    st->playlists[0].comment_truncated = false;
+    return ok;
 }
 
 static bool smoke_s3a_persistence(const mzt_paths *paths, mzt_ipc *ipc, mzt_renderer *rnd) {
@@ -6770,6 +6777,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 ui->queue_sep_hidden_connection = syn_q2->connection_generation;
                 ui->queue_sep_hidden_incarnation = syn_q2->incarnation;
                 cat_copy(ui->queue_sep_hidden_session, sizeof(ui->queue_sep_hidden_session), syn_q2->queue_session_id);
+                cat_copy(ui->queue_sep_hidden_run, sizeof(ui->queue_sep_hidden_run), syn_q2->queue_autoplay_run);
                 ui->queue_sep_hidden_gen_count = syn_q2->queue_total - ui->queue_sep_index;
                 mzt_ctx_menu_close(ui);
                 q_ok = mzt_queue_sep_row(ui, syn_q2) == -1 &&
@@ -6777,6 +6785,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                        ui->vis_row_count > 5 && !ui->vis_rows[5].is_separator &&
                        ui->vis_rows[5].global_index == 5 && q2_items[5].is_generated;
                 ui->queue_sep_hidden = false;
+                ui->queue_sep_hidden_run[0] = '\0';
             }
         }
         ui->queue_scroll_y = 0.0;

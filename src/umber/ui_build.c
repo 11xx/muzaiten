@@ -3962,7 +3962,7 @@ static float build_playlists_sidebar_entries(mzt_ui *ui, const mzt_ipc_state *ip
                 playlist_date(date, sizeof(date), pattern, pl->updated_at);
                 snprintf(sub, sizeof(sub), "%d tracks%s%s", pl->track_count, date[0] ? " · " : "", date);
             } else if (mode == MZT_PL_COMMENT) {
-                cat_copy(sub, sizeof(sub), pl->comment);
+                SDL_utf8strlcpy(sub, mzt_comment_str(pl->comment), sizeof(sub));
                 for (char *p = sub; *p; ++p) if ((unsigned char)*p < ' ') *p = ' ';
             } else if (mode == MZT_PL_MODIFIED || mode == MZT_PL_CREATED) {
                 playlist_date(sub, sizeof(sub), pattern, mode == MZT_PL_MODIFIED ? pl->updated_at : pl->created_at);

@@ -1410,6 +1410,7 @@ struct mzt_ui {
     bool queue_sep_hidden;
     uint64_t queue_sep_hidden_connection, queue_sep_hidden_incarnation;
     char queue_sep_hidden_session[sizeof(((mzt_ipc_state *)0)->queue_session_id)];
+    char queue_sep_hidden_run[sizeof(((mzt_ipc_state *)0)->queue_autoplay_run)];
     int queue_sep_hidden_gen_count;
 
     /* PlayerBar StopAfter indicator & NavigationBar extension attention badge */

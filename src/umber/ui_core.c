@@ -3844,6 +3844,7 @@ void mzt_queue_detect_separator(mzt_ui *ui, const mzt_ipc_state *st) {
         if (ui != NULL) {
             ui->queue_sep_index = -1;
             ui->queue_sep_hidden = false;
+            ui->queue_sep_hidden_run[0] = '\0';
         }
         return;
     }
@@ -3851,6 +3852,7 @@ void mzt_queue_detect_separator(mzt_ui *ui, const mzt_ipc_state *st) {
         st->incarnation != ui->queue_sep_incarnation) {
         ui->queue_sep_index = -1;
         ui->queue_sep_hidden = false;
+        ui->queue_sep_hidden_run[0] = '\0';
         ui->queue_sep_connection = st->connection_generation;
         ui->queue_sep_incarnation = st->incarnation;
         ui->queue_sep_revision = st->queue_revision;
@@ -3910,10 +3912,20 @@ void mzt_queue_detect_separator(mzt_ui *ui, const mzt_ipc_state *st) {
             st->incarnation != ui->queue_sep_hidden_incarnation ||
             strcmp(st->queue_session_id, ui->queue_sep_hidden_session) != 0) {
             ui->queue_sep_hidden = false;
+            ui->queue_sep_hidden_run[0] = '\0';
+        } else if (st->queue_autoplay_run[0] != '\0' && ui->queue_sep_hidden_run[0] != '\0') {
+            if (strcmp(st->queue_autoplay_run, ui->queue_sep_hidden_run) != 0) {
+                ui->queue_sep_hidden = false;
+                ui->queue_sep_hidden_run[0] = '\0';
+            }
+        } else if (st->queue_autoplay_run[0] != '\0' && ui->queue_sep_hidden_run[0] == '\0') {
+            ui->queue_sep_hidden = false;
+            ui->queue_sep_hidden_run[0] = '\0';
         } else {
             int cur_gen_count = st->queue_total - ui->queue_sep_index;
             if (cur_gen_count > ui->queue_sep_hidden_gen_count) {
                 ui->queue_sep_hidden = false;
+                ui->queue_sep_hidden_run[0] = '\0';
             } else if (cur_gen_count < ui->queue_sep_hidden_gen_count) {
                 ui->queue_sep_hidden_gen_count = cur_gen_count;
             }

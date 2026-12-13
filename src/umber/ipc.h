@@ -128,6 +128,14 @@ typedef struct mzt_tag_kv {
     char value[256];
 } mzt_tag_kv;
 
+enum { MZT_COMMENT_MAX_BYTES = 65536U };
+
+static inline const char *mzt_comment_str(const char *comment) {
+    return comment != NULL ? comment : "";
+}
+
+bool mzt_comment_assign(char **dst, bool *out_truncated, const char *src, size_t src_len);
+
 typedef struct mzt_track_details {
     bool loaded;
     char origin[32];
@@ -139,7 +147,8 @@ typedef struct mzt_track_details {
     char path[512];
     mzt_track track;
     char composer[192];
-    char comment[512];
+    char *comment;
+    bool comment_truncated;
     char genres[192];
     int channels;
     int play_count;
@@ -202,7 +211,8 @@ typedef struct mzt_playlist_info {
     int64_t id;
     char core_id[128];
     char name[192];
-    char comment[256];
+    char *comment;
+    bool comment_truncated;
     int track_count;
     int64_t total_duration_ms;
     int64_t created_at;
@@ -235,7 +245,8 @@ typedef struct mzt_playlist_track {
     int added_source;
     char status[24];
     char source_text[512];
-    char comment[512];
+    char *comment;
+    bool comment_truncated;
     char recording_id[128];
     char route_kind[32];
     char route_message[256];
@@ -1020,6 +1031,7 @@ typedef struct mzt_ipc_state {
     bool queue_more_pending;
     char queue_continuation_kind[16];
     char queue_autoplay_source[96];
+    char queue_autoplay_run[96];
     char queue_session_id[128];
 
     /* Extension Radio Tuner bar state (QueueScreen) */

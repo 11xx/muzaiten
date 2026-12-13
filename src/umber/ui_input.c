@@ -4395,6 +4395,7 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
             ui->queue_sep_hidden_connection = st->connection_generation;
             ui->queue_sep_hidden_incarnation = st->incarnation;
             cat_copy(ui->queue_sep_hidden_session, sizeof(ui->queue_sep_hidden_session), st->queue_session_id);
+            cat_copy(ui->queue_sep_hidden_run, sizeof(ui->queue_sep_hidden_run), st->queue_autoplay_run);
             ui->queue_sep_hidden_gen_count = st->queue_total - ui->queue_sep_index;
         }
         return true;

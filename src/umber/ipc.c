@@ -365,6 +365,127 @@ static void copy_str(char *dst, size_t cap, const char *src) {
     dst[n] = '\0';
 }
 
+/* Walk back from limit so a multi-byte UTF-8 sequence is never split. */
+static size_t utf8_safe_prefix_len(const char *s, size_t limit) {
+    if (s == NULL || limit == 0U) return 0U;
+    size_t n = limit;
+    while (n > 0U && (((unsigned char)s[n] & 0xC0U) == 0x80U)) {
+        --n;
+    }
+    return n;
+}
+
+bool mzt_comment_assign(char **dst, bool *out_truncated, const char *src, size_t src_len) {
+    if (dst == NULL) return false;
+    free(*dst);
+    *dst = NULL;
+    if (out_truncated != NULL) *out_truncated = false;
+    if (src == NULL || src_len == 0U) return true;
+
+    bool truncated = false;
+    size_t effective_len = src_len;
+    const char *nul = (const char *)memchr(src, '\0', src_len);
+    if (nul != NULL) {
+        effective_len = (size_t)(nul - src);
+        truncated = true;
+    }
+    size_t copy_len = effective_len;
+    if (copy_len > MZT_COMMENT_MAX_BYTES) {
+        copy_len = utf8_safe_prefix_len(src, MZT_COMMENT_MAX_BYTES);
+        truncated = true;
+    }
+    if (copy_len == 0U) {
+        if (out_truncated != NULL) *out_truncated = truncated;
+        return true;
+    }
+    char *buf = (char *)malloc(copy_len + 1U);
+    if (buf == NULL) {
+        if (out_truncated != NULL) *out_truncated = true;
+        return false;
+    }
+    memcpy(buf, src, copy_len);
+    buf[copy_len] = '\0';
+    *dst = buf;
+    if (out_truncated != NULL) *out_truncated = truncated;
+    return true;
+}
+
+static void mzt_comment_assign_json(char **dst, bool *out_truncated, const mzt_json *node) {
+    if (node == NULL || node->type != MZT_JSON_STRING) {
+        (void)mzt_comment_assign(dst, out_truncated, NULL, 0U);
+        return;
+    }
+    (void)mzt_comment_assign(dst, out_truncated, mzt_json_str(node, ""), mzt_json_len(node));
+}
+
+static void mzt_comment_assign_tag_array(char **dst, bool *out_truncated, const mzt_json *arr) {
+    if (arr == NULL || arr->type != MZT_JSON_ARRAY) {
+        (void)mzt_comment_assign(dst, out_truncated, NULL, 0U);
+        return;
+    }
+    size_t alen = mzt_json_len(arr);
+    if (alen == 1U) {
+        mzt_comment_assign_json(dst, out_truncated, mzt_json_at(arr, 0U));
+        return;
+    }
+    size_t total = 0U;
+    size_t non_empty = 0U;
+    bool overflow = false;
+    for (size_t j = 0U; j < alen; ++j) {
+        const mzt_json *el = mzt_json_at(arr, j);
+        size_t elen = mzt_json_len(el);
+        if (el == NULL || el->type != MZT_JSON_STRING || elen == 0U) continue;
+        size_t sep = non_empty > 0U ? 2U : 0U;
+        if (total > MZT_COMMENT_MAX_BYTES || elen > MZT_COMMENT_MAX_BYTES - total ||
+            sep > MZT_COMMENT_MAX_BYTES - total - elen) {
+            overflow = true;
+        }
+        if (elen <= SIZE_MAX - total - sep) total += sep + elen;
+        non_empty++;
+    }
+    if (non_empty == 0U) {
+        (void)mzt_comment_assign(dst, out_truncated, NULL, 0U);
+        return;
+    }
+    size_t alloc_cap = overflow ? (MZT_COMMENT_MAX_BYTES + 1U) : (total + 1U);
+    char *joined = (char *)malloc(alloc_cap);
+    if (joined == NULL) {
+        (void)mzt_comment_assign(dst, out_truncated, NULL, 0U);
+        if (out_truncated != NULL) *out_truncated = true;
+        return;
+    }
+    size_t pos = 0U;
+    size_t wrote = 0U;
+    bool trunc = overflow;
+    for (size_t j = 0U; j < alen && pos < alloc_cap - 1U; ++j) {
+        const mzt_json *el = mzt_json_at(arr, j);
+        if (el == NULL || el->type != MZT_JSON_STRING) continue;
+        const char *vs = mzt_json_str(el, "");
+        size_t elen = mzt_json_len(el);
+        if (elen == 0U) continue;
+        if (wrote > 0U) {
+            if (pos + 2U > alloc_cap - 1U) { trunc = true; break; }
+            joined[pos++] = ',';
+            joined[pos++] = ' ';
+        }
+        size_t avail = (alloc_cap - 1U) - pos;
+        if (elen > avail) {
+            size_t safe = utf8_safe_prefix_len(vs, avail);
+            if (safe > 0U) memcpy(joined + pos, vs, safe);
+            pos += safe;
+            trunc = true;
+            break;
+        }
+        memcpy(joined + pos, vs, elen);
+        pos += elen;
+        wrote++;
+    }
+    joined[pos] = '\0';
+    (void)mzt_comment_assign(dst, out_truncated, joined, pos);
+    if (trunc && out_truncated != NULL) *out_truncated = true;
+    free(joined);
+}
+
 static void ipc_secure_zero(void *ptr, size_t len) {
     if (ptr == NULL || len == 0U) return;
     volatile unsigned char *p = (volatile unsigned char *)ptr;
@@ -796,6 +917,7 @@ bool mzt_ipc_has_active_track(const mzt_ipc_state *s) {
 static void reset_track_details(mzt_track_details *d) {
     mzt_tag_kv *tags = d->tags;
     size_t cap = d->tag_cap;
+    free(d->comment);
     memset(d, 0, sizeof(*d));
     d->tags = tags;
     d->tag_cap = cap;
@@ -1634,6 +1756,9 @@ static void parse_queue_continuation(mzt_ipc_state *s, const mzt_json *obj) {
     const mzt_json *autoplay_src = mzt_json_get(obj, "queue_autoplay_source");
     if (autoplay_src != NULL)
         copy_str(s->queue_autoplay_source, sizeof(s->queue_autoplay_source), mzt_json_str(autoplay_src, ""));
+    const mzt_json *autoplay_run = mzt_json_get(obj, "queue_autoplay_run");
+    if (autoplay_run != NULL)
+        copy_str(s->queue_autoplay_run, sizeof(s->queue_autoplay_run), mzt_json_str(autoplay_run, ""));
     const mzt_json *gen_start = mzt_json_get(obj, "queue_generated_start_index");
     if (gen_start != NULL && gen_start->type == MZT_JSON_NUMBER) {
         int gsi = (int)mzt_json_i64(gen_start, -1);
@@ -2671,7 +2796,7 @@ static void apply_track_details_reply(mzt_ipc *c, const pending_req *pr, const m
     }
     parse_track_obj(tr, 0, &d->track);
     copy_str(d->composer, sizeof(d->composer), mzt_json_str(mzt_json_get(tr, "composer"), ""));
-    copy_str(d->comment, sizeof(d->comment), mzt_json_str(mzt_json_get(tr, "comment"), ""));
+    mzt_comment_assign_json(&d->comment, &d->comment_truncated, mzt_json_get(tr, "comment"));
     d->play_count = (int)mzt_json_i64(mzt_json_get(tr, "play_count"), 0);
     copy_str(d->path, sizeof(d->path), path);
 
@@ -2727,8 +2852,12 @@ static void apply_track_details_reply(mzt_ipc *c, const pending_req *pr, const m
             if (vbuf[0] == '\0') continue;
             if (strcasecmp(tk, "COMPOSER") == 0 && d->composer[0] == '\0') {
                 copy_str(d->composer, sizeof(d->composer), vbuf);
-            } else if (strcasecmp(tk, "COMMENT") == 0 && d->comment[0] == '\0') {
-                copy_str(d->comment, sizeof(d->comment), vbuf);
+            } else if (strcasecmp(tk, "COMMENT") == 0 && mzt_comment_str(d->comment)[0] == '\0' && !d->comment_truncated) {
+                if (tv->type == MZT_JSON_STRING) {
+                    mzt_comment_assign_json(&d->comment, &d->comment_truncated, tv);
+                } else if (tv->type == MZT_JSON_ARRAY) {
+                    mzt_comment_assign_tag_array(&d->comment, &d->comment_truncated, tv);
+                }
             } else if (strcasecmp(tk, "GENRE") == 0 && d->genres[0] == '\0') {
                 copy_str(d->genres, sizeof(d->genres), vbuf);
             }
@@ -3019,10 +3148,19 @@ static void apply_artwork_reply(mzt_ipc *c, const pending_req *pr, const mzt_jso
     }
 }
 
+static void free_playlists_fields(mzt_ipc_state *s) {
+    for (size_t i = 0U; i < s->playlist_count; ++i) {
+        free(s->playlists[i].comment);
+        s->playlists[i].comment = NULL;
+        s->playlists[i].comment_truncated = false;
+    }
+}
+
 static void apply_playlists_list_reply(mzt_ipc *c, const mzt_json *msg) {
     mzt_ipc_state *s = &c->st;
     const mzt_json *arr = mzt_json_get(msg, "playlists");
     if (arr == NULL || arr->type != MZT_JSON_ARRAY) {
+        free_playlists_fields(s);
         s->playlist_count = 0U;
         s->playlists_loaded = true;
         return;
@@ -3035,6 +3173,7 @@ static void apply_playlists_list_reply(mzt_ipc *c, const mzt_json *msg) {
         s->playlists = np;
         s->playlist_cap = ncap;
     }
+    free_playlists_fields(s);
     s->playlist_list_push = s->playlists_push_rev;
     s->playlist_list_revision = mzt_json_u64(mzt_json_get(msg, "revision"), 0);
     s->playlist_count = n;
@@ -3049,7 +3188,7 @@ static void apply_playlists_list_reply(mzt_ipc *c, const mzt_json *msg) {
             s->playlist_list_revision = 0;
         copy_str(dst->core_id, sizeof(dst->core_id), mzt_json_str(mzt_json_get(it, "core_id"), ""));
         copy_str(dst->name, sizeof(dst->name), mzt_json_str(mzt_json_get(it, "name"), "Untitled"));
-        SDL_utf8strlcpy(dst->comment, mzt_json_str(mzt_json_get(it, "comment"), ""), sizeof(dst->comment));
+        mzt_comment_assign_json(&dst->comment, &dst->comment_truncated, mzt_json_get(it, "comment"));
         dst->track_count = (int)mzt_json_i64(mzt_json_get(it, "track_count"), 0);
         dst->total_duration_ms = mzt_json_i64(mzt_json_get(it, "total_duration_ms"), 0);
         dst->created_at = mzt_json_i64(mzt_json_get(it, "created_at"), 0);
@@ -3165,6 +3304,9 @@ static void free_playlist_track_candidates(mzt_ipc_state *s) {
         free(s->playlist_tracks[i].candidates);
         s->playlist_tracks[i].candidates = NULL;
         s->playlist_tracks[i].candidate_count = 0U;
+        free(s->playlist_tracks[i].comment);
+        s->playlist_tracks[i].comment = NULL;
+        s->playlist_tracks[i].comment_truncated = false;
     }
 }
 
@@ -3230,7 +3372,7 @@ static void apply_playlist_tracks_reply(mzt_ipc *c, const pending_req *pr, const
         dst->added_source = dst->added_rank = (int)i;
         copy_str(dst->status, sizeof(dst->status), mzt_json_str(mzt_json_get(it, "status"), "ok"));
         copy_str(dst->source_text, sizeof(dst->source_text), mzt_json_str(mzt_json_get(it, "source_text"), ""));
-        copy_str(dst->comment, sizeof(dst->comment), mzt_json_str(mzt_json_get(it, "comment"), ""));
+        mzt_comment_assign_json(&dst->comment, &dst->comment_truncated, mzt_json_get(it, "comment"));
         copy_str(dst->recording_id, sizeof(dst->recording_id), mzt_json_str(mzt_json_get(it, "recording_id"), ""));
         const mzt_json *path = mzt_json_get(mzt_json_get(it, "track"), "path");
         const bool path_ok = mzt_json_len(path) < sizeof(dst->track.path) &&
@@ -7474,6 +7616,7 @@ mzt_ipc *mzt_ipc_create(void) {
     c->st.current_index = -1;
     c->st.queue_generated_start_index = -1;
     c->st.queue_generated_start_known = false;
+    c->st.queue_autoplay_run[0] = '\0';
     c->st.current_rating = -1;
     c->st.volume_percent = 80.0;
     c->st.library_shuffle_percent = 20;
@@ -7519,11 +7662,14 @@ void mzt_ipc_destroy(mzt_ipc *c) {
     free(c->st.lib_albums);
     free(c->st.lib_tracks);
     free(c->st.active_details.tags);
+    free(c->st.active_details.comment);
     free(c->st.properties_details.tags);
+    free(c->st.properties_details.comment);
     clear_search_hits(&c->st);
     free(c->st.search_items);
     free(c->st.search_hits);
     free(c->st.art_cache);
+    free_playlists_fields(&c->st);
     free(c->st.playlists);
     free(c->st.snapshots);
     free_playlist_track_candidates(&c->st);
@@ -7647,6 +7793,7 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.scan_settling = false;
     c->st.queue_generated_start_index = -1;
     c->st.queue_generated_start_known = false;
+    c->st.queue_autoplay_run[0] = '\0';
     c->st.connection_generation++;
     c->st.ext_storage_reported = false;
     c->st.ext_storage_ready = false;
@@ -7726,6 +7873,7 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.dynamic_queue_has_more = c->st.queue_can_generate = false;
     c->st.queue_continuation_kind[0] = c->st.queue_session_id[0] = '\0';
     c->st.queue_autoplay_source[0] = '\0';
+    c->st.queue_autoplay_run[0] = '\0';
     c->art_inflight = 0;
     for (size_t i = 0U; i < c->st.art_cache_cap; ++i) {
         mzt_art_entry *e = &c->st.art_cache[i];
@@ -7844,6 +7992,7 @@ void mzt_ipc_load_demo_fixture(mzt_ipc *c) {
     s->queue_total = (int)n;
     s->queue_generated_start_index = -1;
     s->queue_generated_start_known = false;
+    s->queue_autoplay_run[0] = '\0';
     for (size_t i = 0; i < n; ++i) {
         s->queue_items[i].index = (int)i;
         s->queue_items[i].navigation.local_library = true;
@@ -8153,6 +8302,7 @@ void mzt_ipc_load_bench_fixture(mzt_ipc *c) {
     s->queue_total = (int)s->queue_count;
     s->queue_generated_start_index = -1;
     s->queue_generated_start_known = false;
+    s->queue_autoplay_run[0] = '\0';
     for (size_t i = 0U; i < s->queue_count && i < s->lib_track_count; ++i) {
         s->queue_items[i] = s->lib_tracks[i];
         s->queue_items[i].navigation.local_library = true;
@@ -8170,6 +8320,7 @@ void mzt_ipc_load_bench_fixture(mzt_ipc *c) {
 
     /* 40 playlists + 120 playlist tracks */
     const size_t n_playlists = 40U;
+    free_playlists_fields(s);
     free(s->playlists);
     s->playlists = (mzt_playlist_info *)calloc(n_playlists, sizeof(*s->playlists));
     s->playlist_cap = s->playlists != NULL ? n_playlists : 0U;
@@ -8337,6 +8488,7 @@ bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
                     c->st.conn = MZT_CONN_DISCONNECTED;
                     c->st.queue_generated_start_index = -1;
                     c->st.queue_generated_start_known = false;
+                    c->st.queue_autoplay_run[0] = '\0';
                     c->st.scan_pending_fill_count = 0;
                     c->st.scan_fill_paused = false;
                     c->st.scan_settling = false;
@@ -8359,6 +8511,7 @@ bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
                     c->st.conn = MZT_CONN_ERROR;
                     c->st.queue_generated_start_index = -1;
                     c->st.queue_generated_start_known = false;
+                    c->st.queue_autoplay_run[0] = '\0';
                     c->st.scan_pending_fill_count = 0;
                     c->st.scan_fill_paused = false;
                     c->st.scan_settling = false;
@@ -8601,6 +8754,10 @@ static bool jbuf_append_i64(mzt_jbuf *jb, int64_t v) {
 static bool jbuf_append_quoted(mzt_jbuf *jb, const char *s) {
     const char *src = s != NULL ? s : "";
     size_t slen = strlen(src);
+    if (slen > (SIZE_MAX - 4U) / 6U) {
+        jb->failed = true;
+        return false;
+    }
     size_t qcap = slen * 6U + 4U;
     char *q = (char *)malloc(qcap);
     if (q == NULL) {
@@ -9124,6 +9281,7 @@ bool mzt_ipc_queue_clear(mzt_ipc *c) {
         c->st.queue_total = 0;
         c->st.queue_generated_start_index = -1;
         c->st.queue_generated_start_known = false;
+        c->st.queue_autoplay_run[0] = '\0';
         c->st.current_index = -1;
         c->st.is_playing = false;
         clear_active_details(c);
@@ -10144,7 +10302,7 @@ bool mzt_ipc_playlist_create_with_paths(mzt_ipc *c, const char *name, const char
         memset(p, 0, sizeof(*p));
         p->id = (int64_t)s->playlist_count;
         copy_str(p->name, sizeof(p->name), name);
-        copy_str(p->comment, sizeof(p->comment), comment != NULL ? comment : "");
+        if (comment != NULL) (void)mzt_comment_assign(&p->comment, &p->comment_truncated, comment, strlen(comment));
         p->track_count = (int)path_count;
         s->playlists_loaded = true;
         s->playlists_push_rev++;
@@ -11050,6 +11208,7 @@ bool mzt_ipc_playlist_remove_items(mzt_ipc *c, int64_t id, const char *core_id,
                     w++;
                 } else {
                     free(s->playlist_tracks[i].candidates);
+                    free(s->playlist_tracks[i].comment);
                 }
             }
             s->playlist_track_count = w;
