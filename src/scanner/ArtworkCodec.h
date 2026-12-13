@@ -8,9 +8,14 @@
 #include <QSize>
 #include <QString>
 
+#include <functional>
 #include <optional>
 
 namespace ArtworkCodec {
+
+// Optional one-shot callback invoked when an on-demand runtime codec (such as
+// libjxl loaded via dlopen) is unavailable for a real decode attempt.
+void setRuntimeWarningHandler(std::function<void(const QString &)> handler);
 
 // Header-first safety bounds rejecting decompression bombs before allocating
 // full-resolution pixel buffers.

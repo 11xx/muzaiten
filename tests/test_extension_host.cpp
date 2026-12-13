@@ -220,6 +220,7 @@ private slots:
     void compatibilityChangePreventsLaunch();
     void changedExecutableRequiresApprovalBeforeAction();
     void restartVerifiesBeforePublishingGrants();
+    void disabledChangedExecutableWithSavedConnectionApprovesCleanly();
     void restartWaitsForAccountIdentity_data();
     void restartWaitsForAccountIdentity();
     void disableRequiresAcknowledgementAndRestartRetainsReports();
@@ -477,6 +478,38 @@ void ExtensionHostTest::restartVerifiesBeforePublishingGrants()
     QTRY_COMPARE(refused->values.size(), 1);
     QVERIFY(!refused->values.first().ok());
     QCOMPARE(fixture.launches(id), 0);
+}
+
+void ExtensionHostTest::disabledChangedExecutableWithSavedConnectionApprovesCleanly()
+{
+    Fixture fixture;
+    const QString id = QStringLiteral("example.connected");
+    QVERIFY(fixture.add(id, {}, {}, true, {QStringLiteral("connections")}));
+    QVERIFY(fixture.start());
+    QVERIFY(fixture.host->setEnabled(id, true));
+    QVERIFY(fixture.accepted(QStringLiteral("connect"), id));
+    QTRY_VERIFY(!fixture.host->activeConnectionId(id).isEmpty());
+    QVERIFY(fixture.close());
+
+    // Simulate a profile whose state.sqlite lacks the prior approval record while
+    // extensions.sqlite retains the saved account connection from the older binary.
+    QVERIFY(fixture.settings->setSetting(QStringLiteral("extensions/approval/") + id, QString()));
+    QFile executable(fixture.executable(id));
+    QVERIFY(executable.open(QIODevice::Append));
+    QVERIFY(executable.write("\n# local rebuild\n") > 0);
+    executable.close();
+
+    QVERIFY(fixture.start());
+    QTRY_COMPARE(fixture.host->serviceRouting()->connectionStorage(), ServiceRoutingTable::ConnectionStorage::Loaded);
+    QTRY_VERIFY(fixture.status(id).has_value() && fixture.status(id)->state == ExtensionStatus::State::NeedsApproval);
+    const auto status = fixture.status(id);
+    QVERIFY(status->updateAvailable);
+    QVERIFY(status->hasMigratableSession);
+    QVERIFY(!fixture.host->setEnabled(id, true));
+    QVERIFY(fixture.host->lastError().contains(QStringLiteral("Local extension files changed since approval")));
+    QVERIFY(fixture.update(id));
+    QTRY_VERIFY(!fixture.host->activeConnectionId(id).isEmpty());
+    QVERIFY(fixture.close());
 }
 
 void ExtensionHostTest::restartWaitsForAccountIdentity_data()

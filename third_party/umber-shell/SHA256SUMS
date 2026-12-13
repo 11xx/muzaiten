@@ -1,5 +1,5 @@
-6564209db1fd83cf919985dd0cd876d58c88d25798518f439ae22a6cb53e9124  ./Makefile
-e2ee93e92cb81c1ce2fc96949922db15c0324b0157d7f447d4a8e880ca837d14  ./SOURCE
+8719947d0983dd588d86508cee5add90d0ffeb5ae168d89504037f7d949e8a34  ./Makefile
+7de3d251193a2f954cc82d0dade2c017be7c3bc5921d1a77e58f6d137b35bbb1  ./SOURCE
 e9dd8507f4bf0c6f42458e41aea833ad0bd3f6127272335eee9bf4d58541ed67  ./VERSION
 9f81f6521cb063052b25170eb212ffde3894b75d9d32638c9f7a9df59dda2c10  ./include/umber-shell/access.h
 bb5f19ad2d278470938b5e126bee4c03f54f951b13966b15617f45b871d153f3  ./include/umber-shell/atspi.h
@@ -36,7 +36,7 @@ fa73fc1f526c0d4b514c5c271d0a2ad09dffb57607a7ec67ff875c707a961b94  ./src/host/ush
 92f185071baf95f5c3bbdedad2a44377f73dc6d49fbbf41d770ef97968c788f2  ./src/host/ush_studio_window.c
 fd69695d843276b805c149122b069508ecb8e62785131a3859747601002404ee  ./src/media/ush_cover_cache.c
 413841daff86cd6e3146b80e951b1823014d628a24e9e1b5523d874e5e507f90  ./src/media/ush_image_bmp_gif.c
-e1b21eccccc4127acd05aadb4e5b9df3cf0f4afbd6ce14f00278a1e4cfc4d041  ./src/media/ush_image_decode.c
+4c5e7bd4bd84f275c53153207ed485cde74cf58f9fcc8a2550c8447e1b59b9ae  ./src/media/ush_image_decode.c
 d630d8c07350191545a4d56f7c951b679a58021ea6e277b2d9afcfdf74dbfa83  ./src/media/ush_image_resample.c
 234b253354232b91d5d60bc1914a851931eb8850385c6c94d7861b8cb1af458b  ./src/media/ush_media_internal.h
 afa6180ae75d923929beed6098124aaa9c0e68bdfe3c8703c8961f2f98078973  ./src/plat/ush_atspi.c

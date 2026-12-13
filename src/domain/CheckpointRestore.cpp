@@ -32,6 +32,8 @@
 #include <span>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 namespace muzaiten::domain {
@@ -104,9 +106,33 @@ struct stat ownedDirectory(int fd)
     return info;
 }
 
-QString directoryIdentity(const struct stat &info)
+QString directoryIdentity(int fd, const struct stat &info)
 {
+    struct statfs sfs{};
+    if (fd >= 0 && ::fstatfs(fd, &sfs) == 0) {
+        const auto hi = static_cast<std::uint64_t>(static_cast<std::uint32_t>(sfs.f_fsid.__val[0]));
+        const auto lo = static_cast<std::uint64_t>(static_cast<std::uint32_t>(sfs.f_fsid.__val[1]));
+        if (const auto fsid = (hi << 32) | lo; fsid != 0) {
+            return QStringLiteral("fsid:%1:%2")
+                .arg(qulonglong(fsid), 16, 16, QLatin1Char('0'))
+                .arg(qulonglong(info.st_ino));
+        }
+    }
     return QStringLiteral("%1:%2").arg(qulonglong(info.st_dev)).arg(qulonglong(info.st_ino));
+}
+
+bool directoryIdentityMatches(int fd, const struct stat &info, const QString &expected)
+{
+    if (expected == directoryIdentity(fd, info)) return true;
+    const auto sep = expected.indexOf(QLatin1Char(':'));
+    if (sep <= 0 || sep + 1 >= expected.size() || expected.indexOf(QLatin1Char(':'), sep + 1) >= 0) return false;
+    bool devOk = false;
+    bool inoOk = false;
+    const auto dev = expected.left(sep).toULongLong(&devOk, 10);
+    const auto ino = expected.mid(sep + 1).toULongLong(&inoOk, 10);
+    if (!devOk || !inoOk || ino != qulonglong(info.st_ino)) return false;
+    return dev == qulonglong(info.st_dev)
+        || (major(static_cast<dev_t>(dev)) == 0 && major(info.st_dev) == 0);
 }
 
 std::string legacyAnchor(const AppPaths::Profile &profile, std::string_view generation)
@@ -2923,7 +2949,7 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
         const QJsonObject successor{{"schema", QStringLiteral("muzaiten-legacy-successor/1")},
             {"anchor", QString::fromStdString(command.legacyAdoption)}, {"home", profile.installationPath()},
             {"generation", QString::fromStdString(newGen.text())},
-            {"generation_identity", directoryIdentity(privateDirectory(directory.fd))}};
+            {"generation_identity", directoryIdentity(directory.fd, privateDirectory(directory.fd))}};
         const auto raw = QJsonDocument(successor).toJson(QJsonDocument::Compact);
         writePrivateFileAt(directory.fd, legacySuccessorName,
             {reinterpret_cast<const std::uint8_t *>(raw.constData()), static_cast<std::size_t>(raw.size())},
@@ -2945,13 +2971,13 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
     return outcome;
 }
 
-QJsonObject legacyInput(const LegacyPreparation &command, const struct stat &workspace)
+QJsonObject legacyInput(const LegacyPreparation &command, int workspaceFd, const struct stat &workspace)
 {
     return {{"operation", QString::fromStdString(command.operation)},
         {"source_identity", QString::fromStdString(command.sourceIdentity)},
         {"source_digest", QString::fromStdString(command.sourceDigest)},
         {"media_root", QString::fromStdString(command.mediaRoot)},
-        {"home", command.home.installationPath()}, {"workspace_identity", directoryIdentity(workspace)}};
+        {"home", command.home.installationPath()}, {"workspace_identity", directoryIdentity(workspaceFd, workspace)}};
 }
 
 QByteArray legacyJson(const QJsonObject &body)
@@ -3931,7 +3957,7 @@ CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
         if (::flock(parent.fd, LOCK_EX | LOCK_NB) != 0)
             fail(CoreErrorCode::Busy, "Legacy preparation workspace is busy");
         const auto leaf = destination.filename().string();
-        const auto input = legacyInput(command, workspaceOwner);
+        const auto input = legacyInput(command, parent.fd, workspaceOwner);
         const auto seal = [&](const HistoryPath &path) {
             const auto lease = GenerationLease::acquire(path.corePath(), false);
             QString digest;
@@ -4046,7 +4072,7 @@ CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
         const auto selected = readOptionalSelected(command.home);
         const auto generationDir = root / "data" / "generations" / generation.text();
         const Descriptor preparedDir(::open(generationDir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-        receipt.insert("generation_identity", directoryIdentity(privateDirectory(preparedDir.fd)));
+        receipt.insert("generation_identity", directoryIdentity(preparedDir.fd, privateDirectory(preparedDir.fd)));
         receipt.insert("prior_selector", selected ? QString::fromStdString(selected->generation.text()) : QStringLiteral("legacy"));
         receipt.insert("pair_seal", seal(path));
         {
@@ -4087,7 +4113,7 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
     return storeResult([&] {
         checkOperationId(command.operation);
         const Descriptor workspace(::open(command.workspace.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-        const auto input = legacyInput(command, privateDirectory(workspace.fd));
+        const auto input = legacyInput(command, workspace.fd, privateDirectory(workspace.fd));
         if (::flock(workspace.fd, LOCK_EX | LOCK_NB) != 0)
             fail(CoreErrorCode::Busy, "Legacy preparation workspace is busy");
         const auto output = command.workspace / ("prepared-" + command.operation);
@@ -4145,7 +4171,7 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
         const Descriptor held(::open((moved ? generationDir : original / generation.text()).c_str(),
             O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
         const auto heldStat = privateDirectory(held.fd);
-        if (directoryIdentity(heldStat) != receipt["generation_identity"].toString() ||
+        if (!directoryIdentityMatches(held.fd, heldStat, receipt["generation_identity"].toString()) ||
             homeStat.st_dev != heldStat.st_dev)
             fail(CoreErrorCode::WrongOwner, "Prepared generation changed or uses a different filesystem");
         const auto owner = GenerationLease::acquire(currentPath.corePath(), false);

@@ -1,3 +1,3 @@
-umber-shell 0.1.0, ref 0815ad0412df72b42c9672db62b452a7f3cb14b8, commit 0815ad0412df72b42c9672db62b452a7f3cb14b8, unmodified.
+umber-shell 0.1.0, ref 0a74378c7ae21a8bf488534ff5b054429ce29847, commit 0a74378c7ae21a8bf488534ff5b054429ce29847, unmodified.
 SHA256SUMS covers every vendored file in third_party/umber-shell/.
 To take another revision, run scripts/refresh-umber-shell UMBER_SHELL_CHECKOUT REF.

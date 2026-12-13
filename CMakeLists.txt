@@ -54,6 +54,34 @@ find_package(JPEG REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WEBP IMPORTED_TARGET libwebp)
 pkg_check_modules(JXL IMPORTED_TARGET libjxl)
+pkg_check_modules(JXL_THREADS IMPORTED_TARGET libjxl_threads)
+function(muzaiten_detect_soname out_var libdir stem fallback_version)
+    set(_soname "")
+    if(libdir AND EXISTS "${libdir}/${stem}.so")
+        execute_process(
+            COMMAND readelf -d "${libdir}/${stem}.so"
+            OUTPUT_VARIABLE _readelf_out
+            ERROR_QUIET
+            RESULT_VARIABLE _readelf_rc
+        )
+        if(_readelf_rc EQUAL 0 AND _readelf_out MATCHES "SONAME[^\\[]*\\[([^]]+)\\]")
+            set(_soname "${CMAKE_MATCH_1}")
+        endif()
+    endif()
+    if(NOT _soname AND fallback_version MATCHES "^([0-9]+\\.[0-9]+)")
+        set(_soname "${stem}.so.${CMAKE_MATCH_1}")
+    endif()
+    if(NOT _soname)
+        set(_soname "${stem}.so")
+    endif()
+    set(${out_var} "${_soname}" PARENT_SCOPE)
+endfunction()
+if(JXL_FOUND)
+    muzaiten_detect_soname(MUZAITEN_JXL_SONAME "${JXL_LIBDIR}" "libjxl" "${JXL_VERSION}")
+endif()
+if(JXL_THREADS_FOUND)
+    muzaiten_detect_soname(MUZAITEN_JXL_THREADS_SONAME "${JXL_THREADS_LIBDIR}" "libjxl_threads" "${JXL_THREADS_VERSION}")
+endif()
 pkg_check_modules(TIFF IMPORTED_TARGET libtiff-4)
 find_package(GIF)
 
@@ -1316,8 +1344,12 @@ if(WEBP_FOUND)
     target_compile_definitions(muzaiten_artwork PRIVATE MUZAITEN_HAVE_WEBP=1)
 endif()
 if(JXL_FOUND)
-    target_link_libraries(muzaiten_artwork PRIVATE PkgConfig::JXL)
-    target_compile_definitions(muzaiten_artwork PRIVATE MUZAITEN_HAVE_JXL=1)
+    target_include_directories(muzaiten_artwork PRIVATE ${JXL_INCLUDE_DIRS})
+    target_compile_definitions(muzaiten_artwork PRIVATE
+        MUZAITEN_HAVE_JXL=1
+        MUZAITEN_JXL_SONAME="${MUZAITEN_JXL_SONAME}"
+    )
+    target_link_libraries(muzaiten_artwork PRIVATE ${CMAKE_DL_LIBS})
 endif()
 if(TIFF_FOUND)
     target_link_libraries(muzaiten_artwork PRIVATE PkgConfig::TIFF)
@@ -1538,12 +1570,18 @@ target_link_libraries(muzaiten-umber PRIVATE
     PkgConfig::HARFBUZZ
     PNG::PNG
     PkgConfig::SDL3
-    PkgConfig::JXL
-    PkgConfig::JXL_THREADS
     pthread
     m
     dl
 )
+if(JXL_FOUND AND JXL_THREADS_FOUND)
+    target_include_directories(muzaiten-umber PRIVATE ${JXL_INCLUDE_DIRS} ${JXL_THREADS_INCLUDE_DIRS})
+    target_compile_definitions(muzaiten-umber PRIVATE
+        MUZAITEN_HAVE_JXL=1
+        MUZAITEN_JXL_SONAME="${MUZAITEN_JXL_SONAME}"
+        MUZAITEN_JXL_THREADS_SONAME="${MUZAITEN_JXL_THREADS_SONAME}"
+    )
+endif()
 if(MUZAITEN_UMBER_DEV_TOOLS)
     target_link_libraries(muzaiten-umber PRIVATE
         muzaiten::umber_dev_tools

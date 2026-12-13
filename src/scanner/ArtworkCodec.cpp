@@ -2,6 +2,7 @@
 
 #include <QFile>
 #include <QFileInfo>
+#include <QLoggingCategory>
 #include <QScopeGuard>
 #include <QtEndian>
 
@@ -12,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <vector>
 
 #include <jpeglib.h>
@@ -22,6 +24,7 @@
 #endif
 
 #ifdef MUZAITEN_HAVE_JXL
+#include <dlfcn.h>
 #include <jxl/decode.h>
 #endif
 
@@ -394,31 +397,137 @@ ArtworkImage decodeWebp(QByteArrayView data, int maxDim)
 // ---------------------------------------------------------------------------
 
 #ifdef MUZAITEN_HAVE_JXL
+#ifndef MUZAITEN_JXL_SONAME
+#define MUZAITEN_JXL_SONAME "libjxl.so"
+#endif
+
+std::mutex &warningHandlerMutex()
+{
+    static std::mutex m;
+    return m;
+}
+
+std::function<void(const QString &)> &warningHandlerSlot()
+{
+    static std::function<void(const QString &)> fn;
+    return fn;
+}
+
+bool hasJxlSignature(QByteArrayView data)
+{
+    const auto *b = reinterpret_cast<const uint8_t *>(data.data());
+    const auto n = static_cast<size_t>(data.size());
+    if (n >= 2 && b[0] == 0xFF && b[1] == 0x0A) return true;
+    static constexpr uint8_t kContainer[12] = {
+        0x00, 0x00, 0x00, 0x0C, 'J', 'X', 'L', ' ', 0x0D, 0x0A, 0x87, 0x0A
+    };
+    return n >= sizeof(kContainer) && std::memcmp(b, kContainer, sizeof(kContainer)) == 0;
+}
+
+struct JxlRuntimeApi {
+    void *handle = nullptr;
+    bool ready = false;
+    JxlSignature (*signatureCheck)(const uint8_t *, size_t) = nullptr;
+    JxlDecoder *(*decoderCreate)(const JxlMemoryManager *) = nullptr;
+    void (*decoderDestroy)(JxlDecoder *) = nullptr;
+    JxlDecoderStatus (*setUnpremultiplyAlpha)(JxlDecoder *, JXL_BOOL) = nullptr;
+    JxlDecoderStatus (*subscribeEvents)(JxlDecoder *, int) = nullptr;
+    JxlDecoderStatus (*setInput)(JxlDecoder *, const uint8_t *, size_t) = nullptr;
+    void (*closeInput)(JxlDecoder *) = nullptr;
+    JxlDecoderStatus (*processInput)(JxlDecoder *) = nullptr;
+    JxlDecoderStatus (*getBasicInfo)(const JxlDecoder *, JxlBasicInfo *) = nullptr;
+    JxlDecoderStatus (*imageOutBufferSize)(const JxlDecoder *, const JxlPixelFormat *, size_t *) = nullptr;
+    JxlDecoderStatus (*setImageOutBuffer)(JxlDecoder *, const JxlPixelFormat *, void *, size_t) = nullptr;
+};
+
+template <typename Fn>
+bool bindJxlSym(void *handle, const char *name, Fn &slot)
+{
+    void *sym = ::dlsym(handle, name);
+    if (!sym) return false;
+    std::memcpy(&slot, &sym, sizeof(slot));
+    return true;
+}
+
+const JxlRuntimeApi *loadJxlRuntimeApi()
+{
+    static JxlRuntimeApi api;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        void *h = ::dlopen(MUZAITEN_JXL_SONAME, RTLD_LAZY | RTLD_LOCAL);
+        if (!h) return;
+        JxlRuntimeApi loaded;
+        loaded.handle = h;
+        const bool ok =
+            bindJxlSym(h, "JxlSignatureCheck", loaded.signatureCheck) &&
+            bindJxlSym(h, "JxlDecoderCreate", loaded.decoderCreate) &&
+            bindJxlSym(h, "JxlDecoderDestroy", loaded.decoderDestroy) &&
+            bindJxlSym(h, "JxlDecoderSetUnpremultiplyAlpha", loaded.setUnpremultiplyAlpha) &&
+            bindJxlSym(h, "JxlDecoderSubscribeEvents", loaded.subscribeEvents) &&
+            bindJxlSym(h, "JxlDecoderSetInput", loaded.setInput) &&
+            bindJxlSym(h, "JxlDecoderCloseInput", loaded.closeInput) &&
+            bindJxlSym(h, "JxlDecoderProcessInput", loaded.processInput) &&
+            bindJxlSym(h, "JxlDecoderGetBasicInfo", loaded.getBasicInfo) &&
+            bindJxlSym(h, "JxlDecoderImageOutBufferSize", loaded.imageOutBufferSize) &&
+            bindJxlSym(h, "JxlDecoderSetImageOutBuffer", loaded.setImageOutBuffer);
+        if (!ok) {
+            ::dlclose(h);
+            return;
+        }
+        loaded.ready = true;
+        api = loaded;
+    });
+    return api.ready ? &api : nullptr;
+}
+
+void warnJxlUnavailableOnce()
+{
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const QString msg = QStringLiteral(
+            "JPEG XL artwork could not be decoded because %1 is unavailable on this system. "
+            "Rebuild Muzaiten against the installed libjxl to restore JPEG XL support.")
+            .arg(QStringLiteral(MUZAITEN_JXL_SONAME));
+        qWarning().noquote() << msg;
+        std::function<void(const QString &)> handler;
+        {
+            std::lock_guard<std::mutex> lock(warningHandlerMutex());
+            handler = warningHandlerSlot();
+        }
+        if (handler) handler(msg);
+    });
+}
+
 ArtworkImage decodeJxl(QByteArrayView data)
 {
+    const auto *jxl = loadJxlRuntimeApi();
+    if (!jxl) {
+        warnJxlUnavailableOnce();
+        return {};
+    }
     const auto *bytes = reinterpret_cast<const uint8_t *>(data.data());
     const auto size = static_cast<size_t>(data.size());
-    const JxlSignature sig = JxlSignatureCheck(bytes, size);
+    const JxlSignature sig = jxl->signatureCheck(bytes, size);
     if (sig != JXL_SIG_CODESTREAM && sig != JXL_SIG_CONTAINER) {
         return {};
     }
 
-    JxlDecoder *dec = JxlDecoderCreate(nullptr);
+    JxlDecoder *dec = jxl->decoderCreate(nullptr);
     if (!dec) {
         return {};
     }
-    const auto cleanup = qScopeGuard([&] { JxlDecoderDestroy(dec); });
+    const auto cleanup = qScopeGuard([&] { jxl->decoderDestroy(dec); });
 
-    if (JxlDecoderSetUnpremultiplyAlpha(dec, JXL_TRUE) != JXL_DEC_SUCCESS) {
+    if (jxl->setUnpremultiplyAlpha(dec, JXL_TRUE) != JXL_DEC_SUCCESS) {
         return {};
     }
-    if (JxlDecoderSubscribeEvents(dec, JXL_DEC_BASIC_INFO | JXL_DEC_FULL_IMAGE) != JXL_DEC_SUCCESS) {
+    if (jxl->subscribeEvents(dec, JXL_DEC_BASIC_INFO | JXL_DEC_FULL_IMAGE) != JXL_DEC_SUCCESS) {
         return {};
     }
-    if (JxlDecoderSetInput(dec, bytes, size) != JXL_DEC_SUCCESS) {
+    if (jxl->setInput(dec, bytes, size) != JXL_DEC_SUCCESS) {
         return {};
     }
-    JxlDecoderCloseInput(dec);
+    jxl->closeInput(dec);
 
     ArtworkImage out;
     JxlPixelFormat format{4, JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0};
@@ -426,10 +535,10 @@ ArtworkImage decodeJxl(QByteArrayView data)
     bool decodedFrame = false;
 
     for (;;) {
-        const JxlDecoderStatus status = JxlDecoderProcessInput(dec);
+        const JxlDecoderStatus status = jxl->processInput(dec);
         if (status == JXL_DEC_BASIC_INFO) {
             JxlBasicInfo info{};
-            if (JxlDecoderGetBasicInfo(dec, &info) != JXL_DEC_SUCCESS) {
+            if (jxl->getBasicInfo(dec, &info) != JXL_DEC_SUCCESS) {
                 return {};
             }
             const bool hasAlpha = info.alpha_bits > 0;
@@ -448,11 +557,11 @@ ArtworkImage decodeJxl(QByteArrayView data)
                 return {};
             }
             size_t bufferSize = 0;
-            if (JxlDecoderImageOutBufferSize(dec, &format, &bufferSize) != JXL_DEC_SUCCESS
+            if (jxl->imageOutBufferSize(dec, &format, &bufferSize) != JXL_DEC_SUCCESS
                 || bufferSize != static_cast<size_t>(out.pixels.size())) {
                 return {};
             }
-            if (JxlDecoderSetImageOutBuffer(dec, &format, out.pixels.data(), bufferSize) != JXL_DEC_SUCCESS) {
+            if (jxl->setImageOutBuffer(dec, &format, out.pixels.data(), bufferSize) != JXL_DEC_SUCCESS) {
                 return {};
             }
         } else if (status == JXL_DEC_FULL_IMAGE) {
@@ -1160,6 +1269,16 @@ bool bilinearUpscaleRgba(const ArtworkImage &src, ArtworkImage &dst, int scaledW
 
 } // namespace
 
+void setRuntimeWarningHandler(std::function<void(const QString &)> handler)
+{
+#ifdef MUZAITEN_HAVE_JXL
+    std::lock_guard<std::mutex> lock(warningHandlerMutex());
+    warningHandlerSlot() = std::move(handler);
+#else
+    Q_UNUSED(handler);
+#endif
+}
+
 const QSet<QString> &supportedImageExtensions()
 {
     static const QSet<QString> extensions = {
@@ -1292,13 +1411,9 @@ ArtworkImage decodeBytes(QByteArrayView data, int maxDim)
 #endif
 
 #ifdef MUZAITEN_HAVE_JXL
-    // JPEG XL codestream or ISOBMFF container
-    {
-        const JxlSignature sig = JxlSignatureCheck(
-            reinterpret_cast<const uint8_t *>(data.data()), static_cast<size_t>(data.size()));
-        if (sig == JXL_SIG_CODESTREAM || sig == JXL_SIG_CONTAINER) {
-            return decodeJxl(data);
-        }
+    // JPEG XL codestream or ISOBMFF container (magic-byte sniff avoids dlopen unless JXL is seen)
+    if (hasJxlSignature(data)) {
+        return decodeJxl(data);
     }
 #endif
 

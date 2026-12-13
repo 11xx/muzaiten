@@ -8,8 +8,11 @@
 #if defined(MUZAITEN_HAVE_FONTCONFIG) && MUZAITEN_HAVE_FONTCONFIG
 #include <fontconfig/fontconfig.h>
 #endif
+#include <dlfcn.h>
+#if defined(MUZAITEN_HAVE_JXL) && MUZAITEN_HAVE_JXL
 #include <jxl/encode.h>
 #include <jxl/resizable_parallel_runner.h>
+#endif
 #include <png.h>
 #include <pthread.h>
 #include <umber-shell/host.h>
@@ -2792,6 +2795,104 @@ bool mzt_renderer_save_png(const mzt_renderer *r, const char *path, char *why, s
     return true;
 }
 
+#if defined(MUZAITEN_HAVE_JXL) && MUZAITEN_HAVE_JXL
+#ifndef MUZAITEN_JXL_SONAME
+#define MUZAITEN_JXL_SONAME "libjxl.so"
+#endif
+#ifndef MUZAITEN_JXL_THREADS_SONAME
+#define MUZAITEN_JXL_THREADS_SONAME "libjxl_threads.so"
+#endif
+
+typedef struct mzt_jxl_enc_api {
+    void *jxl_h;
+    void *threads_h;
+    JxlEncoder *(*encoder_create)(const JxlMemoryManager *);
+    void (*encoder_destroy)(JxlEncoder *);
+    JxlEncoderStatus (*set_parallel_runner)(JxlEncoder *, JxlParallelRunner, void *);
+    void (*init_basic_info)(JxlBasicInfo *);
+    JxlEncoderStatus (*set_basic_info)(JxlEncoder *, const JxlBasicInfo *);
+    void (*set_srgb)(JxlColorEncoding *, JXL_BOOL);
+    JxlEncoderStatus (*set_color_encoding)(JxlEncoder *, const JxlColorEncoding *);
+    JxlEncoderFrameSettings *(*frame_settings_create)(JxlEncoder *, const JxlEncoderFrameSettings *);
+    JxlEncoderStatus (*set_frame_lossless)(JxlEncoderFrameSettings *, JXL_BOOL);
+    JxlEncoderStatus (*set_frame_distance)(JxlEncoderFrameSettings *, float);
+    JxlEncoderStatus (*frame_settings_set_option)(JxlEncoderFrameSettings *, JxlEncoderFrameSettingId, int64_t);
+    JxlEncoderStatus (*add_image_frame)(const JxlEncoderFrameSettings *, const JxlPixelFormat *, const void *, size_t);
+    void (*close_input)(JxlEncoder *);
+    JxlEncoderStatus (*process_output)(JxlEncoder *, uint8_t **, size_t *);
+    void *(*runner_create)(const JxlMemoryManager *);
+    void (*runner_destroy)(void *);
+    uint32_t (*runner_suggest_threads)(uint64_t, uint64_t);
+    void (*runner_set_threads)(void *, size_t);
+    JxlParallelRunner runner_fn;
+} mzt_jxl_enc_api;
+
+static bool mzt_dl_bind(void *h, const char *name, void *slot, size_t sz) {
+    void *sym = dlsym(h, name);
+    if (sym == NULL) return false;
+    memcpy(slot, &sym, sz);
+    return true;
+}
+
+static bool mzt_jxl_enc_open(mzt_jxl_enc_api *api, char *why, size_t why_size) {
+    memset(api, 0, sizeof(*api));
+    api->jxl_h = dlopen(MUZAITEN_JXL_SONAME, RTLD_LAZY | RTLD_LOCAL);
+    if (api->jxl_h == NULL) {
+        if (why != NULL && why_size > 0U) {
+            snprintf(why, why_size, "JPEG XL capture unavailable: failed to load %s (rebuild Muzaiten against installed libjxl)",
+                     MUZAITEN_JXL_SONAME);
+        }
+        return false;
+    }
+    api->threads_h = dlopen(MUZAITEN_JXL_THREADS_SONAME, RTLD_LAZY | RTLD_LOCAL);
+    if (api->threads_h == NULL) {
+        dlclose(api->jxl_h);
+        api->jxl_h = NULL;
+        if (why != NULL && why_size > 0U) {
+            snprintf(why, why_size, "JPEG XL capture unavailable: failed to load %s (rebuild Muzaiten against installed libjxl)",
+                     MUZAITEN_JXL_THREADS_SONAME);
+        }
+        return false;
+    }
+    bool ok =
+        mzt_dl_bind(api->jxl_h, "JxlEncoderCreate", &api->encoder_create, sizeof(api->encoder_create)) &&
+        mzt_dl_bind(api->jxl_h, "JxlEncoderDestroy", &api->encoder_destroy, sizeof(api->encoder_destroy)) &&
+        mzt_dl_bind(api->jxl_h, "JxlEncoderSetParallelRunner", &api->set_parallel_runner, sizeof(api->set_parallel_runner)) &&
+        mzt_dl_bind(api->jxl_h, "JxlEncoderInitBasicInfo", &api->init_basic_info, sizeof(api->init_basic_info)) &&
+        mzt_dl_bind(api->jxl_h, "JxlEncoderSetBasicInfo", &api->set_basic_info, sizeof(api->set_basic_info)) &&
+        mzt_dl_bind(api->jxl_h, "JxlColorEncodingSetToSRGB", &api->set_srgb, sizeof(api->set_srgb)) &&
+        mzt_dl_bind(api->jxl_h, "JxlEncoderSetColorEncoding", &api->set_color_encoding, sizeof(api->set_color_encoding)) &&
+        mzt_dl_bind(api->jxl_h, "JxlEncoderFrameSettingsCreate", &api->frame_settings_create, sizeof(api->frame_settings_create)) &&
+        mzt_dl_bind(api->jxl_h, "JxlEncoderSetFrameLossless", &api->set_frame_lossless, sizeof(api->set_frame_lossless)) &&
+        mzt_dl_bind(api->jxl_h, "JxlEncoderSetFrameDistance", &api->set_frame_distance, sizeof(api->set_frame_distance)) &&
+        mzt_dl_bind(api->jxl_h, "JxlEncoderFrameSettingsSetOption", &api->frame_settings_set_option, sizeof(api->frame_settings_set_option)) &&
+        mzt_dl_bind(api->jxl_h, "JxlEncoderAddImageFrame", &api->add_image_frame, sizeof(api->add_image_frame)) &&
+        mzt_dl_bind(api->jxl_h, "JxlEncoderCloseInput", &api->close_input, sizeof(api->close_input)) &&
+        mzt_dl_bind(api->jxl_h, "JxlEncoderProcessOutput", &api->process_output, sizeof(api->process_output)) &&
+        mzt_dl_bind(api->threads_h, "JxlResizableParallelRunnerCreate", &api->runner_create, sizeof(api->runner_create)) &&
+        mzt_dl_bind(api->threads_h, "JxlResizableParallelRunnerDestroy", &api->runner_destroy, sizeof(api->runner_destroy)) &&
+        mzt_dl_bind(api->threads_h, "JxlResizableParallelRunnerSuggestThreads", &api->runner_suggest_threads, sizeof(api->runner_suggest_threads)) &&
+        mzt_dl_bind(api->threads_h, "JxlResizableParallelRunnerSetThreads", &api->runner_set_threads, sizeof(api->runner_set_threads)) &&
+        mzt_dl_bind(api->threads_h, "JxlResizableParallelRunner", &api->runner_fn, sizeof(api->runner_fn));
+    if (!ok) {
+        dlclose(api->threads_h);
+        dlclose(api->jxl_h);
+        memset(api, 0, sizeof(*api));
+        if (why != NULL && why_size > 0U) {
+            snprintf(why, why_size, "JPEG XL capture unavailable: missing libjxl symbols in %s", MUZAITEN_JXL_SONAME);
+        }
+        return false;
+    }
+    return true;
+}
+
+static void mzt_jxl_enc_close(mzt_jxl_enc_api *api) {
+    if (api->threads_h != NULL) dlclose(api->threads_h);
+    if (api->jxl_h != NULL) dlclose(api->jxl_h);
+    memset(api, 0, sizeof(*api));
+}
+#endif
+
 bool mzt_renderer_save_jxl(const mzt_renderer *r, const char *path, char *why, size_t why_size) {
     if (r == NULL || path == NULL || path[0] == '\0' || r->rgba_buf == NULL ||
         r->pixel_w <= 0 || r->pixel_h <= 0) {
@@ -2799,6 +2900,10 @@ bool mzt_renderer_save_jxl(const mzt_renderer *r, const char *path, char *why, s
         return false;
     }
 
+#if !defined(MUZAITEN_HAVE_JXL) || !MUZAITEN_HAVE_JXL
+    if (why != NULL && why_size > 0U) snprintf(why, why_size, "built without JPEG XL support");
+    return false;
+#else
     const char *slash = strrchr(path, '/');
     if (slash != NULL && slash > path) {
         char dir[PATH_MAX];
@@ -2810,14 +2915,21 @@ bool mzt_renderer_save_jxl(const mzt_renderer *r, const char *path, char *why, s
         }
     }
 
-    JxlEncoder *enc = JxlEncoderCreate(NULL);
+    mzt_jxl_enc_api jxl;
+    if (!mzt_jxl_enc_open(&jxl, why, why_size)) {
+        return false;
+    }
+
+    JxlEncoder *enc = jxl.encoder_create(NULL);
     if (enc == NULL) {
+        mzt_jxl_enc_close(&jxl);
         if (why != NULL && why_size > 0U) snprintf(why, why_size, "JxlEncoderCreate failed");
         return false;
     }
-    void *runner = JxlResizableParallelRunnerCreate(NULL);
+    void *runner = jxl.runner_create(NULL);
     if (runner == NULL) {
-        JxlEncoderDestroy(enc);
+        jxl.encoder_destroy(enc);
+        mzt_jxl_enc_close(&jxl);
         if (why != NULL && why_size > 0U) snprintf(why, why_size, "JxlResizableParallelRunnerCreate failed");
         return false;
     }
@@ -2826,17 +2938,17 @@ bool mzt_renderer_save_jxl(const mzt_renderer *r, const char *path, char *why, s
     int save_h = r->captured_height > 0 ? r->captured_height : r->pixel_h;
     bool ok = false;
     FILE *fp = NULL;
-    uint32_t threads = JxlResizableParallelRunnerSuggestThreads((uint64_t)save_w, (uint64_t)save_h);
+    uint32_t threads = jxl.runner_suggest_threads((uint64_t)save_w, (uint64_t)save_h);
     if (threads < 1U) threads = 1U;
-    JxlResizableParallelRunnerSetThreads(runner, (size_t)threads);
+    jxl.runner_set_threads(runner, (size_t)threads);
 
-    if (JxlEncoderSetParallelRunner(enc, JxlResizableParallelRunner, runner) != JXL_ENC_SUCCESS) {
+    if (jxl.set_parallel_runner(enc, jxl.runner_fn, runner) != JXL_ENC_SUCCESS) {
         if (why != NULL && why_size > 0U) snprintf(why, why_size, "JxlEncoderSetParallelRunner failed");
         goto cleanup;
     }
 
     JxlBasicInfo basic;
-    JxlEncoderInitBasicInfo(&basic);
+    jxl.init_basic_info(&basic);
     basic.xsize = (uint32_t)save_w;
     basic.ysize = (uint32_t)save_h;
     basic.bits_per_sample = 8U;
@@ -2845,26 +2957,26 @@ bool mzt_renderer_save_jxl(const mzt_renderer *r, const char *path, char *why, s
     basic.alpha_bits = 8U;
     basic.alpha_premultiplied = JXL_FALSE;
     basic.uses_original_profile = JXL_TRUE;
-    if (JxlEncoderSetBasicInfo(enc, &basic) != JXL_ENC_SUCCESS) {
+    if (jxl.set_basic_info(enc, &basic) != JXL_ENC_SUCCESS) {
         if (why != NULL && why_size > 0U) snprintf(why, why_size, "JxlEncoderSetBasicInfo failed");
         goto cleanup;
     }
 
     JxlColorEncoding color;
-    JxlColorEncodingSetToSRGB(&color, JXL_FALSE);
-    if (JxlEncoderSetColorEncoding(enc, &color) != JXL_ENC_SUCCESS) {
+    jxl.set_srgb(&color, JXL_FALSE);
+    if (jxl.set_color_encoding(enc, &color) != JXL_ENC_SUCCESS) {
         if (why != NULL && why_size > 0U) snprintf(why, why_size, "JxlEncoderSetColorEncoding failed");
         goto cleanup;
     }
 
-    JxlEncoderFrameSettings *fs = JxlEncoderFrameSettingsCreate(enc, NULL);
+    JxlEncoderFrameSettings *fs = jxl.frame_settings_create(enc, NULL);
     if (fs == NULL) {
         if (why != NULL && why_size > 0U) snprintf(why, why_size, "JxlEncoderFrameSettingsCreate failed");
         goto cleanup;
     }
-    if (JxlEncoderSetFrameLossless(fs, JXL_TRUE) != JXL_ENC_SUCCESS ||
-        JxlEncoderSetFrameDistance(fs, 0.0f) != JXL_ENC_SUCCESS ||
-        JxlEncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_EFFORT, 5) != JXL_ENC_SUCCESS) {
+    if (jxl.set_frame_lossless(fs, JXL_TRUE) != JXL_ENC_SUCCESS ||
+        jxl.set_frame_distance(fs, 0.0f) != JXL_ENC_SUCCESS ||
+        jxl.frame_settings_set_option(fs, JXL_ENC_FRAME_SETTING_EFFORT, 5) != JXL_ENC_SUCCESS) {
         if (why != NULL && why_size > 0U) snprintf(why, why_size, "JxlEncoder lossless frame settings failed");
         goto cleanup;
     }
@@ -2877,11 +2989,11 @@ bool mzt_renderer_save_jxl(const mzt_renderer *r, const char *path, char *why, s
     fmt.align = 0U;
 
     size_t rgba_bytes = (size_t)save_w * (size_t)save_h * 4U;
-    if (JxlEncoderAddImageFrame(fs, &fmt, r->rgba_buf, rgba_bytes) != JXL_ENC_SUCCESS) {
+    if (jxl.add_image_frame(fs, &fmt, r->rgba_buf, rgba_bytes) != JXL_ENC_SUCCESS) {
         if (why != NULL && why_size > 0U) snprintf(why, why_size, "JxlEncoderAddImageFrame failed");
         goto cleanup;
     }
-    JxlEncoderCloseInput(enc);
+    jxl.close_input(enc);
 
     fp = fopen(path, "wb");
     if (fp == NULL) {
@@ -2894,7 +3006,7 @@ bool mzt_renderer_save_jxl(const mzt_renderer *r, const char *path, char *why, s
     while (st == JXL_ENC_NEED_MORE_OUTPUT) {
         uint8_t *next_out = chunk;
         size_t avail_out = sizeof(chunk);
-        st = JxlEncoderProcessOutput(enc, &next_out, &avail_out);
+        st = jxl.process_output(enc, &next_out, &avail_out);
         size_t produced = (size_t)(next_out - chunk);
         if (produced > 0U) {
             if (fwrite(chunk, 1U, produced, fp) != produced) {
@@ -2917,9 +3029,11 @@ bool mzt_renderer_save_jxl(const mzt_renderer *r, const char *path, char *why, s
 
 cleanup:
     if (fp != NULL) fclose(fp);
-    JxlResizableParallelRunnerDestroy(runner);
-    JxlEncoderDestroy(enc);
+    jxl.runner_destroy(runner);
+    jxl.encoder_destroy(enc);
+    mzt_jxl_enc_close(&jxl);
     return ok;
+#endif
 }
 
 bool mzt_renderer_save_image(const mzt_renderer *r, const char *path, char *why, size_t why_size) {

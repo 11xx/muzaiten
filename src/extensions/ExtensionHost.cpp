@@ -969,6 +969,52 @@ public:
             }
             storageHealthy = true;
             for (auto &row : rows) getOrRecordMissing(row.extension).connections.append(std::move(row));
+            QMap<QString, QString> connectedPaths;
+            for (const auto &[id, entry] : entries) {
+                const auto *conn = currentConnection(entry);
+                if (entry.manifest.valid && entry.manifest.fingerprint.isEmpty()
+                    && conn && !conn->fingerprint.isEmpty() && !entry.manifest.path.isEmpty()) {
+                    connectedPaths.insert(id, entry.manifest.path);
+                }
+            }
+            if (!connectedPaths.isEmpty()) {
+                ++approvalRunning;
+                using Results = QMap<QString, ExtensionManifest>;
+                auto *watch = new QFutureWatcher<Results>(q);
+                QObject::connect(watch, &QFutureWatcher<Results>::finished, q, [this, watch] {
+                    watch->deleteLater();
+                    --approvalRunning;
+                    if (shuttingDown) {
+                        checkShutdown();
+                        return;
+                    }
+                    auto results = watch->result();
+                    for (auto [id, manifest] : results.asKeyValueRange()) {
+                        auto *entry = find(id);
+                        if (!entry || manifest.status.id != id) continue;
+                        const auto backlog = entry->manifest.status.outboxBacklog;
+                        const auto oldest = entry->manifest.status.oldestUnackedMs;
+                        entry->manifest = std::move(manifest);
+                        entry->manifest.status.outboxBacklog = backlog;
+                        entry->manifest.status.oldestUnackedMs = oldest;
+                        entry->manifest.status.granted = grantFor(entry->manifest, entry->approval);
+                        const auto *conn = currentConnection(*entry);
+                        if (entry->manifest.valid && !entry->manifest.fingerprint.isEmpty()
+                            && conn && !conn->fingerprint.isEmpty() && conn->fingerprint != entry->manifest.fingerprint) {
+                            entry->manifest.status.state = ExtensionStatus::State::NeedsApproval;
+                            entry->manifest.status.message =
+                                u"Local extension files changed since approval. Approve changes to keep your saved account."_s;
+                        }
+                    }
+                    emit q->extensionsChanged();
+                });
+                watch->setFuture(QtConcurrent::run([pathsById = std::move(connectedPaths)] {
+                    Results results;
+                    for (const auto &[id, path] : pathsById.asKeyValueRange())
+                        results.insert(id, ExtensionManifestReader::read(path));
+                    return results;
+                }));
+            }
             refresh();
             scheduleCredentialCleanup();
         });
@@ -4548,7 +4594,10 @@ QVector<ExtensionStatus> ExtensionHost::extensionStatuses(const QString &filter,
         status.approvedVersion = entry.approval.version;
         status.accountLabel = entry.accountLabel;
         status.accountHandle = entry.accountHandle;
-        const auto disk = inspectFiles && !entry.approval.fingerprint.isEmpty()
+        const auto *connRow = Impl::currentConnection(entry);
+        const bool hasStoredFingerprint = !entry.approval.fingerprint.isEmpty()
+            || (connRow && !connRow->fingerprint.isEmpty());
+        const auto disk = inspectFiles && hasStoredFingerprint
             && (entry.manifest.valid || status.state == ExtensionStatus::State::NeedsUpdate)
             ? ExtensionManifestReader::read(entry.manifest.path) : entry.manifest;
         if (disk.status.id == id && disk.status.state == ExtensionStatus::State::NeedsUpdate) {
@@ -4564,13 +4613,21 @@ QVector<ExtensionStatus> ExtensionHost::extensionStatuses(const QString &filter,
             status.granted.clear();
             status.message = u"Managed files changed. Install a verified release again."_s;
         }
+        const bool approvalDiffers = !entry.approval.fingerprint.isEmpty()
+            && entry.approval.fingerprint != disk.fingerprint;
+        const bool connectionDiffers = connRow && !connRow->fingerprint.isEmpty()
+            && connRow->fingerprint != disk.fingerprint;
         status.updateAvailable = disk.valid && disk.status.id == id && !disk.fingerprint.isEmpty()
-            && !entry.approval.fingerprint.isEmpty() && entry.approval.fingerprint != disk.fingerprint;
+            && (approvalDiffers || connectionDiffers);
         if (status.updateAvailable) {
-            if (status.state == ExtensionStatus::State::NeedsUpdate) {
+            if (status.state == ExtensionStatus::State::NeedsUpdate
+                || status.state == ExtensionStatus::State::Disabled) {
                 status.state = ExtensionStatus::State::NeedsApproval;
                 status.lastError.clear();
                 status.missingRequirements.clear();
+            }
+            if (status.message.isEmpty()) {
+                status.message = u"Local extension files changed since approval. Approve changes to keep your saved account."_s;
             }
             status.version = disk.status.version;
             status.currentFingerprint = disk.fingerprint;
@@ -4592,9 +4649,9 @@ QVector<ExtensionStatus> ExtensionHost::extensionStatuses(const QString &filter,
                 if (!previous.contains(cap) && !status.addedCapabilities.contains(cap))
                     status.addedCapabilities.append(cap);
             }
-            const auto *row = Impl::currentConnection(entry);
-            status.hasMigratableSession = row != nullptr && row->fingerprint == entry.approval.fingerprint
-                && !row->status.retired && !row->removed;
+            status.hasMigratableSession = connRow != nullptr
+                && (entry.approval.fingerprint.isEmpty() || connRow->fingerprint == entry.approval.fingerprint)
+                && !connRow->status.retired && !connRow->removed;
         }
         if (extensionCanInvokeActions(status.state) && !status.granted.contains(QStringLiteral("actions"))) status.actions.clear();
         for (const auto &row : entry.connections) {
@@ -4734,7 +4791,7 @@ bool ExtensionHost::setEnabledForFingerprint(const QString &id, bool enabled, bo
         const auto *row = Impl::currentConnection(*entry);
         if ((!entry->approval.fingerprint.isEmpty() && entry->approval.fingerprint != current.fingerprint
              && updateFingerprint != current.fingerprint) || (row && row->fingerprint != current.fingerprint)) {
-            d->error = QStringLiteral("A saved approval or account needs migration. Run muzaiten extensions update %1").arg(id);
+            d->error = QStringLiteral("Local extension files changed since approval. Use Approve changes in Manage extensions (or run muzaiten extensions update %1) to keep your saved account.").arg(id);
             return false;
         }
         Approval approval{current.fingerprint, current.status.capabilities, true, false, current.status.version, requestedCapabilities(current.status)};
@@ -5363,8 +5420,11 @@ void ExtensionHost::approveUpdateInternal(const QString &id, const QStringList &
     }
     current.status.granted = grantFor(current, approval);
 
-    const QByteArray oldFingerprint = entry->approval.fingerprint;
     const auto *row = Impl::currentConnection(*entry);
+    QByteArray oldFingerprint = entry->approval.fingerprint;
+    if (oldFingerprint.isEmpty() && row && !row->fingerprint.isEmpty() && row->fingerprint != current.fingerprint) {
+        oldFingerprint = row->fingerprint;
+    }
     if (oldFingerprint.isEmpty() || oldFingerprint == current.fingerprint) {
         finish(false, QStringLiteral("No pending extension update"));
         return;

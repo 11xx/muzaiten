@@ -369,12 +369,16 @@ else()
         JPEG::JPEG
         m
         pthread
+        ${CMAKE_DL_LIBS}
     )
     if(WEBP_FOUND)
         target_link_libraries(muzaiten_vendored_ush_media PUBLIC PkgConfig::WEBP)
     endif()
     if(JXL_FOUND)
-        target_link_libraries(muzaiten_vendored_ush_media PUBLIC PkgConfig::JXL)
+        target_include_directories(muzaiten_vendored_ush_media PRIVATE ${JXL_INCLUDE_DIRS})
+        target_compile_definitions(muzaiten_vendored_ush_media PRIVATE
+            USH_JXL_SONAME="${MUZAITEN_JXL_SONAME}"
+        )
     endif()
 
     add_library(muzaiten_vendored_ush_dsl STATIC

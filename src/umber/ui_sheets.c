@@ -1520,10 +1520,13 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                 ext_mgr_push_clipped(ui, MZT_MGR_HIT_MANAGE_BTN, &bmgr, &b, ui->ext_mgr_selected, 0);
                 ax += 100.0f;
 
-                if (sel->update_available || strcasecmp(sel->state, "needs-approval") == 0 ||
-                    strcasecmp(sel->state, "needs_approval") == 0) {
-                    gishur_box bupd = {ax, ay, 72.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-                    mzt_emit_kv_button(ui, ID_SH_EXT_DETAIL_VP, &bupd, "Update", true, false,
+                bool needs_approval = strcasecmp(sel->state, "needs-approval") == 0 ||
+                    strcasecmp(sel->state, "needs_approval") == 0;
+                if (sel->update_available || needs_approval) {
+                    const char *ulbl = needs_approval ? "Approve changes" : "Update";
+                    float uw = needs_approval ? 120.0f : 72.0f;
+                    gishur_box bupd = {ax, ay, uw, 26.0f, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_kv_button(ui, ID_SH_EXT_DETAIL_VP, &bupd, ulbl, true, false,
                                        !popup_blocks_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bupd), dclip);
                     ext_mgr_push_clipped(ui, MZT_MGR_HIT_EXT_UPDATE, &bupd, &b, ui->ext_mgr_selected, 0);
                 }
@@ -1835,7 +1838,9 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                 : mzt_arena_printf(ui, "Accounts & retired (%d)", sel->connection_count);
             item_codes[n_items] = 1; item_danger[n_items] = false; n_items++;
 
-            items[n_items] = mzt_ext_toggle_label(ipc, sel->enabled);
+            bool sel_needs_approval = strcasecmp(sel->state, "needs-approval") == 0 ||
+                strcasecmp(sel->state, "needs_approval") == 0;
+            items[n_items] = sel_needs_approval ? "Approve local changes" : mzt_ext_toggle_label(ipc, sel->enabled);
             item_codes[n_items] = 2; item_danger[n_items] = false; n_items++;
 
             items[n_items] = "Check for updates";

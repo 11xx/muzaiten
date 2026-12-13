@@ -6730,8 +6730,17 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
                         ui->ext_mgr_detail_scroll_y = 0.0;
                         mzt_smooth_cancel(&ui->ext_mgr_detail_smooth);
                         break;
-                    case 2: /* Enable / Disable */
-                        request_extension_toggle(ui, ipc, ext);
+                    case 2: /* Approve local changes / Enable / Disable */
+                        if (strcasecmp(ext->state, "needs-approval") == 0 ||
+                            strcasecmp(ext->state, "needs_approval") == 0) {
+                            if (ipc != NULL) (void)mzt_ipc_ext_approve_update(ipc, ext->id);
+                            snprintf(ui->auth_notice, sizeof(ui->auth_notice),
+                                     "Approving updated binary for %s...",
+                                     ext->name[0] ? ext->name : ext->id);
+                            ui->auth_notice_is_error = false;
+                        } else {
+                            request_extension_toggle(ui, ipc, ext);
+                        }
                         break;
                     case 3: /* Check for updates */
                         if (ipc != NULL) (void)mzt_ipc_ext_check_updates(ipc, ext->id);

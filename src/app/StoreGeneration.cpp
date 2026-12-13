@@ -11,11 +11,14 @@
 #include <QJsonObject>
 
 #include <cerrno>
+#include <cstdint>
 #include <expected>
 #include <fcntl.h>
 #include <set>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 namespace {
@@ -93,13 +96,65 @@ bool entryPresent(const QString &path)
     throw StoreGeneration::Refusal(path, QStringLiteral("Cannot inspect the installation's library selection"));
 }
 
-QString ownedDirectoryIdentity(const QString &path)
+std::uint64_t filesystemIdForPath(const QByteArray &native)
 {
+    struct statfs sfs{};
+    if (::statfs(native.constData(), &sfs) != 0) return 0;
+    const auto hi = static_cast<std::uint64_t>(static_cast<std::uint32_t>(sfs.f_fsid.__val[0]));
+    const auto lo = static_cast<std::uint64_t>(static_cast<std::uint32_t>(sfs.f_fsid.__val[1]));
+    return (hi << 32) | lo;
+}
+
+QByteArray stableVolumePrefix(const QByteArray &native, const struct stat &info)
+{
+    if (const auto fsid = filesystemIdForPath(native); fsid != 0) {
+        return QByteArrayLiteral("fsid:") + QByteArray::number(qulonglong(fsid), 16).rightJustified(16, '0');
+    }
+    return QByteArray::number(qulonglong(info.st_dev));
+}
+
+bool parseLegacyDevIno(const QString &value, qulonglong &devOut, qulonglong &inoOut)
+{
+    const auto sep = value.indexOf(QLatin1Char(':'));
+    if (sep <= 0 || sep + 1 >= value.size() || value.indexOf(QLatin1Char(':'), sep + 1) >= 0) return false;
+    bool devOk = false;
+    bool inoOk = false;
+    const auto dev = value.left(sep).toULongLong(&devOk, 10);
+    const auto ino = value.mid(sep + 1).toULongLong(&inoOk, 10);
+    if (!devOk || !inoOk) return false;
+    devOut = dev;
+    inoOut = ino;
+    return true;
+}
+
+struct MatchedDirectoryIdentity {
+    bool matched = false;
+    std::optional<qulonglong> legacyAnonymousDev;
+    std::uint64_t fsid = 0;
+};
+
+MatchedDirectoryIdentity matchOwnedDirectoryIdentity(const QString &path, const QString &expected)
+{
+    const auto native = QFile::encodeName(path);
     struct stat info{};
-    if (::lstat(QFile::encodeName(path).constData(), &info) != 0 || !S_ISDIR(info.st_mode) ||
+    if (::lstat(native.constData(), &info) != 0 || !S_ISDIR(info.st_mode) ||
         info.st_uid != ::geteuid() || (info.st_mode & 077))
         throw StoreGeneration::Refusal(path, QStringLiteral("The legacy generation directory is unavailable"));
-    return QStringLiteral("%1:%2").arg(qulonglong(info.st_dev)).arg(qulonglong(info.st_ino));
+    const auto fsid = filesystemIdForPath(native);
+    const auto stable = QString::fromLatin1(stableVolumePrefix(native, info))
+        + QLatin1Char(':') + QString::number(qulonglong(info.st_ino));
+    if (expected == stable) return {true, std::nullopt, fsid};
+    qulonglong expectedDev = 0;
+    qulonglong expectedIno = 0;
+    if (!parseLegacyDevIno(expected, expectedDev, expectedIno)) return {false, std::nullopt, fsid};
+    if (expectedIno != qulonglong(info.st_ino)) return {false, std::nullopt, fsid};
+    if (expectedDev == qulonglong(info.st_dev)) return {true, std::nullopt, fsid};
+    // Anonymous filesystems (such as Btrfs subvolumes) allocate dynamic st_dev values
+    // with major == 0 on each mount/reboot while keeping st_ino and f_fsid stable.
+    if (major(static_cast<dev_t>(expectedDev)) == 0 && major(info.st_dev) == 0) {
+        return {true, expectedDev, fsid};
+    }
+    return {false, std::nullopt, fsid};
 }
 
 std::optional<QJsonObject> readBridgeReceipt(const QString &path)
@@ -147,7 +202,34 @@ QString computeLegacySourceIdentity(const AppPaths::Profile &profile)
             throw StoreGeneration::Refusal(path, QStringLiteral("The original legacy store cannot be verified"));
         identity.addData(native);
         identity.addData(QByteArrayView("\0", 1));
-        identity.addData(QByteArray::number(qulonglong(info.st_dev)) + ':' + QByteArray::number(qulonglong(info.st_ino)));
+        identity.addData(stableVolumePrefix(native, info) + ':' + QByteArray::number(qulonglong(info.st_ino)));
+        identity.addData(QByteArrayView("\0", 1));
+    }
+    return QString::fromLatin1(identity.result().toHex());
+}
+
+std::optional<QString> computeLegacySourceIdentityLegacy(const AppPaths::Profile &profile,
+    std::optional<qulonglong> anonymousDevOverride, std::uint64_t requiredFsid)
+{
+    QCryptographicHash identity(QCryptographicHash::Sha256);
+    const auto data = AppPaths::dataDir(profile, false);
+    const auto state = AppPaths::stateDir(profile, false);
+    for (const auto &path : {child(data, libraryName), child(data, playlistsName), child(data, historyName),
+                            child(state, settingsName)}) {
+        struct stat info{};
+        const auto native = QFile::encodeName(path);
+        if (::lstat(native.constData(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_uid != ::geteuid() ||
+            info.st_nlink != 1)
+            throw StoreGeneration::Refusal(path, QStringLiteral("The original legacy store cannot be verified"));
+        qulonglong dev = qulonglong(info.st_dev);
+        if (anonymousDevOverride.has_value()) {
+            if (major(info.st_dev) != 0) return std::nullopt;
+            if (requiredFsid != 0 && filesystemIdForPath(native) != requiredFsid) return std::nullopt;
+            dev = *anonymousDevOverride;
+        }
+        identity.addData(native);
+        identity.addData(QByteArrayView("\0", 1));
+        identity.addData(QByteArray::number(dev) + ':' + QByteArray::number(qulonglong(info.st_ino)));
         identity.addData(QByteArrayView("\0", 1));
     }
     return QString::fromLatin1(identity.result().toHex());
@@ -172,9 +254,21 @@ ValidatedAdoption validateAdoptionReceipt(const AppPaths::Profile &profile, cons
         !GenerationId::parse(anchor.toStdString()) || !validOperationId(operation.toStdString()))
         throw StoreGeneration::Refusal(adoptionPath, QStringLiteral("The legacy adoption receipt does not belong to this installation"));
     if (requireInstalled) {
-        if (receipt.value(QStringLiteral("generation_identity")) != ownedDirectoryIdentity(QDir(parent).filePath(anchor)))
+        const auto dirMatch = matchOwnedDirectoryIdentity(QDir(parent).filePath(anchor),
+            receipt.value(QStringLiteral("generation_identity")).toString());
+        if (!dirMatch.matched)
             throw StoreGeneration::Refusal(adoptionPath, QStringLiteral("The legacy adoption receipt does not belong to this installation"));
-        if (input.value(QStringLiteral("source_identity")).toString() != computeLegacySourceIdentity(profile))
+        const auto expectedSource = input.value(QStringLiteral("source_identity")).toString();
+        bool sourceMatched = expectedSource == computeLegacySourceIdentity(profile);
+        if (!sourceMatched) {
+            const auto legacyCurrent = computeLegacySourceIdentityLegacy(profile, std::nullopt, 0);
+            sourceMatched = legacyCurrent.has_value() && expectedSource == *legacyCurrent;
+        }
+        if (!sourceMatched && dirMatch.legacyAnonymousDev.has_value()) {
+            const auto legacyReboot = computeLegacySourceIdentityLegacy(profile, dirMatch.legacyAnonymousDev, dirMatch.fsid);
+            sourceMatched = legacyReboot.has_value() && expectedSource == *legacyReboot;
+        }
+        if (!sourceMatched)
             throw StoreGeneration::Refusal(adoptionPath, QStringLiteral("The selected library belongs to another legacy installation"));
     }
     return {anchor, operation, receipt.value(QStringLiteral("delivery_continuity")).toBool()};
@@ -188,7 +282,7 @@ muzaiten::domain::ActivationSelectionReceipt validateSuccessorReceipt(const AppP
     const auto successor = readBridgeReceipt(successorFile);
     if (!successor || successor->value(QStringLiteral("schema")) != QStringLiteral("muzaiten-legacy-successor/1") ||
         successor->value(QStringLiteral("anchor")) != anchor || successor->value(QStringLiteral("generation")) != generation ||
-        successor->value(QStringLiteral("generation_identity")) != ownedDirectoryIdentity(directory) ||
+        !matchOwnedDirectoryIdentity(directory, successor->value(QStringLiteral("generation_identity")).toString()).matched ||
         successor->value(QStringLiteral("home")) != profile.installationPath())
         throw StoreGeneration::Refusal(successorFile, QStringLiteral("This generation does not descend from the local legacy adoption"));
     const auto parsedGeneration = muzaiten::domain::GenerationId::parse(generation.toStdString());

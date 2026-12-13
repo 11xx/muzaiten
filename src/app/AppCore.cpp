@@ -30,6 +30,7 @@
 #include "db/SettingsStore.h"
 #include "db/WalCheckpointer.h"
 #include "features/ArtworkPdq.h"
+#include "scanner/ArtworkCodec.h"
 #include "features/AudioFingerprint.h"
 #include "features/FeatureStore.h"
 #include "features/FeatureStoreProvenance.h"
@@ -700,6 +701,13 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     connect(m_importService, &ImportService::notice, this, &AppCore::notice);
     connect(m_ratingSyncService, &RatingSyncService::notice, this, &AppCore::notice);
     connect(m_analysisService, &AnalysisService::notice, this, &AppCore::notice);
+    QPointer<AppCore> guard(this);
+    ArtworkCodec::setRuntimeWarningHandler([guard](const QString &message) {
+        if (!guard) return;
+        QMetaObject::invokeMethod(guard, [guard, message]() {
+            if (guard) emit guard->notice(message, 12000);
+        }, Qt::QueuedConnection);
+    });
     connect(m_scanService, &ScanService::tracksCommitted, m_player, &PlayerCore::patchTracksFromMetadata);
     connect(m_scanService, &ScanService::tracksMarkedMissing, m_player, &PlayerCore::markTracksMissing);
     connect(m_scanService, &ScanService::tracksMarkedPresent, m_player, &PlayerCore::markTracksPresent);
@@ -1132,6 +1140,7 @@ void AppCore::restoreQueueSession()
 
 AppCore::~AppCore()
 {
+    ArtworkCodec::setRuntimeWarningHandler({});
     completeShutdownReplies(false);
     invalidateAllScrobbleUploadPermits();
     // Normal destruction follows beginShutdown. A caller that releases a core
