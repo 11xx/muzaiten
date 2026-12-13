@@ -239,6 +239,8 @@ struct ValidatedAdoption {
     QString anchor;
     QString operation;
     bool deliveryContinuity = false;
+    std::optional<qulonglong> legacyAnonymousDev;
+    std::uint64_t fsid = 0;
 };
 
 ValidatedAdoption validateAdoptionReceipt(const AppPaths::Profile &profile, const QString &parent,
@@ -253,25 +255,29 @@ ValidatedAdoption validateAdoptionReceipt(const AppPaths::Profile &profile, cons
         input.value(QStringLiteral("home")) != profile.installationPath() ||
         !GenerationId::parse(anchor.toStdString()) || !validOperationId(operation.toStdString()))
         throw StoreGeneration::Refusal(adoptionPath, QStringLiteral("The legacy adoption receipt does not belong to this installation"));
+    std::optional<qulonglong> legacyAnonymousDev;
+    std::uint64_t fsid = 0;
     if (requireInstalled) {
         const auto dirMatch = matchOwnedDirectoryIdentity(QDir(parent).filePath(anchor),
             receipt.value(QStringLiteral("generation_identity")).toString());
         if (!dirMatch.matched)
             throw StoreGeneration::Refusal(adoptionPath, QStringLiteral("The legacy adoption receipt does not belong to this installation"));
+        legacyAnonymousDev = dirMatch.legacyAnonymousDev;
+        fsid = dirMatch.fsid;
         const auto expectedSource = input.value(QStringLiteral("source_identity")).toString();
         bool sourceMatched = expectedSource == computeLegacySourceIdentity(profile);
         if (!sourceMatched) {
             const auto legacyCurrent = computeLegacySourceIdentityLegacy(profile, std::nullopt, 0);
             sourceMatched = legacyCurrent.has_value() && expectedSource == *legacyCurrent;
         }
-        if (!sourceMatched && dirMatch.legacyAnonymousDev.has_value()) {
-            const auto legacyReboot = computeLegacySourceIdentityLegacy(profile, dirMatch.legacyAnonymousDev, dirMatch.fsid);
+        if (!sourceMatched && legacyAnonymousDev.has_value()) {
+            const auto legacyReboot = computeLegacySourceIdentityLegacy(profile, legacyAnonymousDev, fsid);
             sourceMatched = legacyReboot.has_value() && expectedSource == *legacyReboot;
         }
         if (!sourceMatched)
             throw StoreGeneration::Refusal(adoptionPath, QStringLiteral("The selected library belongs to another legacy installation"));
     }
-    return {anchor, operation, receipt.value(QStringLiteral("delivery_continuity")).toBool()};
+    return {anchor, operation, receipt.value(QStringLiteral("delivery_continuity")).toBool(), legacyAnonymousDev, fsid};
 }
 
 muzaiten::domain::ActivationSelectionReceipt validateSuccessorReceipt(const AppPaths::Profile &profile,
@@ -522,6 +528,21 @@ std::optional<AppPaths::Profile> StoreGeneration::legacyContinuityProfile() cons
 QString StoreGeneration::legacySourceIdentity() const
 {
     return computeLegacySourceIdentity(m_profile);
+}
+
+bool StoreGeneration::matchesLegacySourceIdentity(const QString &expected) const
+{
+    if (expected.isEmpty()) return false;
+    if (expected == computeLegacySourceIdentity(m_profile)) return true;
+    const auto legacyCurrent = computeLegacySourceIdentityLegacy(m_profile, std::nullopt, 0);
+    if (legacyCurrent.has_value() && expected == *legacyCurrent) return true;
+    const auto inspected = inspectLegacyAdoption(m_profile);
+    if (inspected.adoption.legacyAnonymousDev.has_value()) {
+        const auto legacyReboot = computeLegacySourceIdentityLegacy(
+            m_profile, inspected.adoption.legacyAnonymousDev, inspected.adoption.fsid);
+        if (legacyReboot.has_value() && expected == *legacyReboot) return true;
+    }
+    return false;
 }
 
 StoreGeneration StoreGeneration::select()

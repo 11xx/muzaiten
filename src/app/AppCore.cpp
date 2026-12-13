@@ -1993,7 +1993,7 @@ void AppCore::initializeScrobbleDelivery()
             if (original.isEmpty())
                 StartupStorage::fail(QStringLiteral("scrobble delivery"), file.path(),
                     QStringLiteral("The delivery ledger has no verified legacy source"));
-            if (original != m_stores.legacySourceIdentity())
+            if (!m_stores.matchesLegacySourceIdentity(original))
                 StartupStorage::fail(QStringLiteral("scrobble delivery"), file.path(),
                     QStringLiteral("The legacy installation does not own this delivery ledger"));
             m_deliveryPath = {file, generation, true};

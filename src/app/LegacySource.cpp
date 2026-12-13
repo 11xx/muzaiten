@@ -29,6 +29,7 @@
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -173,6 +174,16 @@ public:
     const struct stat &statInfo() const { return m_original; }
     QByteArray identity() const
     {
+        struct statfs sfs{};
+        if (m_fd.get() >= 0 && ::fstatfs(m_fd.get(), &sfs) == 0) {
+            const auto hi = static_cast<std::uint64_t>(static_cast<std::uint32_t>(sfs.f_fsid.__val[0]));
+            const auto lo = static_cast<std::uint64_t>(static_cast<std::uint32_t>(sfs.f_fsid.__val[1]));
+            if (const auto fsid = (hi << 32) | lo; fsid != 0) {
+                return QByteArrayLiteral("fsid:")
+                    + QByteArray::number(qulonglong(fsid), 16).rightJustified(16, '0')
+                    + ':' + QByteArray::number(qulonglong(m_original.st_ino));
+            }
+        }
         return QByteArray::number(qulonglong(m_original.st_dev)) + ':' +
                QByteArray::number(qulonglong(m_original.st_ino));
     }

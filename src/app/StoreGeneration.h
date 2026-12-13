@@ -33,6 +33,7 @@ public:
     static AppPaths::Profile bridgeRuntimeProfile(const AppPaths::Profile &profile, const QString &anchor);
     std::optional<AppPaths::Profile> legacyContinuityProfile() const;
     QString legacySourceIdentity() const;
+    bool matchesLegacySourceIdentity(const QString &expected) const;
 
     std::shared_ptr<const muzaiten::domain::CorePath> selectedCore() const;
     std::shared_ptr<const muzaiten::domain::HistoryPath> selectedHistory() const { return m_selected; }
