@@ -34,6 +34,7 @@ public:
     virtual QVector<ScanRoot> enabledRoots() const = 0;
     virtual QStringList pendingPaths(const QString &directory, int limit) const = 0;
     virtual int pendingCount() const = 0;
+    virtual void clearPendingFill(std::function<void(bool ok, QString error)> done) { if (done) done(true, {}); }
     // Called on the producer thread. Open any thread-local reader there.
     virtual std::expected<QHash<QString, TrackFingerprint>, QString> fingerprints(const QString &root) const = 0;
 

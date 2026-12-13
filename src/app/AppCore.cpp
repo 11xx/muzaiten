@@ -689,14 +689,26 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     }
     m_analysisService = new AnalysisService(m_stores.library(false), m_stores.settings(false), featuresPath(), this);
     connect(m_scanService, &ScanService::busyChanged, this, [this](bool busy) {
-        if (!busy) m_activeScanState = {};
+        if (!busy) {
+            m_activeScanState = {};
+            m_fillSessionInitialPending = 0;
+        }
         updateRecoveryBulkActivity();
     });
     connect(m_scanService, &ScanService::progress, this, [this](const ScanProgress &value) {
         m_activeScanState = {true, value.enumerated, value.total, value.processed, value.remaining, value.phase, value.background};
+        if (!value.background) {
+            m_fillSessionInitialPending = 0;
+        } else if (value.phase == QLatin1String("filling")) {
+            const qint64 liveRemaining = m_scanService != nullptr
+                ? std::max<qint64>(value.remaining, m_scanService->pendingFillCount())
+                : value.remaining;
+            m_fillSessionInitialPending = std::max(m_fillSessionInitialPending, liveRemaining);
+        }
     });
-    connect(m_scanService, &ScanService::finished, this, [this](const ScanOutcome &) {
+    connect(m_scanService, &ScanService::finished, this, [this](const ScanOutcome &outcome) {
         m_activeScanState = {};
+        if (!outcome.background) m_fillSessionInitialPending = 0;
     });
     connect(m_scanService, &ScanService::notice, this, &AppCore::notice);
     connect(m_importService, &ImportService::notice, this, &AppCore::notice);
@@ -799,7 +811,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
             m_playbackStateKeeper->invalidateResume();
             m_queueSession->snapshotCurrentQueueAsPrevious();
             stopRadio();
-            m_queueSession->markQueueAsSpontaneous();
+            m_queueSession->markQueueAsSpontaneous({}, /*preserveGenerated=*/false);
             m_player->resetQueue(result.tracks);
             if (!result.tracks.isEmpty()) m_player->playAt(0);
         } else if (result.kind == QStringLiteral("play-next") || result.kind == QStringLiteral("enqueue")) {
@@ -2567,6 +2579,7 @@ void AppCore::maintainFeatureIndexes()
     });
     m_analysisService->setIndexMaintenanceRunning(true);
     process->start();
+    emit featureIndexMaintenanceStarted();
 }
 
 void AppCore::finishFeatureIndexMaintenance(const QString &failure)
@@ -4010,6 +4023,7 @@ QJsonObject AppCore::ipcStatus() const
         {QStringLiteral("queue_can_generate"), canGenerate},
         {QStringLiteral("queue_continuation_kind"), continuationKind},
         {QStringLiteral("queue_autoplay_source"), autoplaySource},
+        {QStringLiteral("queue_generated_start_index"), queueGeneratedStartIndex()},
         {QStringLiteral("dynamic_queue_has_more"), dynHasMore},
         {QStringLiteral("dynamic_queue_loading"), dynLoading},
         {QStringLiteral("dynamic_queue_generated"), dynGenerated},
@@ -4068,18 +4082,33 @@ QJsonObject AppCore::ipcActiveJobsJson() const
 {
     // 1. Library scan / background metadata fill
     const bool scanRunning = m_scanService != nullptr && m_scanService->running();
+    const int scanPendingFillCount = m_scanService != nullptr ? std::max(0, m_scanService->pendingFillCount()) : 0;
+    const bool scanFillPaused = m_scanService != nullptr && m_scanService->fillPaused() && scanPendingFillCount > 0;
+    const bool scanSettling = m_scanService != nullptr && m_scanService->settling();
     QString scanText;
     double scanProgress = -1.0;
     if (scanRunning) {
-        if (m_activeScanState.hasProgress) {
+        if (scanSettling) {
+            scanText = QStringLiteral("Finishing scan...");
+            scanProgress = -1.0;
+        } else if (m_activeScanState.hasProgress) {
             if (m_activeScanState.background) {
-                if (m_activeScanState.phase == QLatin1String("filling") && m_activeScanState.total > 0) {
-                    scanText = QStringLiteral("Filling metadata: %1 tracks remaining").arg(m_activeScanState.remaining);
-                    if (m_activeScanState.remaining <= 0) {
+                const qint64 liveRemaining = scanPendingFillCount > 0
+                    ? static_cast<qint64>(scanPendingFillCount)
+                    : m_activeScanState.remaining;
+                if (m_activeScanState.phase == QLatin1String("filling")
+                    && (m_activeScanState.total > 0 || liveRemaining > 0)) {
+                    scanText = QStringLiteral("Filling metadata: %1 tracks remaining").arg(liveRemaining);
+                    if (liveRemaining <= 0) {
                         scanProgress = 1.0;
-                    } else if (m_activeScanState.processed > 0) {
-                        const double denom = static_cast<double>(m_activeScanState.processed + m_activeScanState.remaining);
-                        scanProgress = std::clamp(static_cast<double>(m_activeScanState.processed) / denom, 0.0, 1.0);
+                    } else {
+                        const qint64 initial = std::max<qint64>(
+                            m_fillSessionInitialPending, liveRemaining + m_activeScanState.processed);
+                        if (initial > 0) {
+                            const qint64 done = std::max<qint64>(0, initial - liveRemaining);
+                            scanProgress = std::clamp(
+                                static_cast<double>(done) / static_cast<double>(initial), 0.0, 0.99);
+                        }
                     }
                 } else {
                     scanText = QStringLiteral("Filling metadata...");
@@ -4103,10 +4132,10 @@ QJsonObject AppCore::ipcActiveJobsJson() const
     }
 
     // 2. Scrobble backfill
-    const bool backfillRunning = m_backfillStatus.running;
+    const bool backfillRunning = m_backfillStatus.running || m_backfillCredentialPending;
     QString backfillText;
     double backfillProgress = -1.0;
-    if (backfillRunning) {
+    if (m_backfillStatus.running) {
         const bool isListenBrainz = m_backfillStatus.service == ListenHistoryStore::ListenBrainz;
         const QString label = isListenBrainz ? QStringLiteral("ListenBrainz import") : QStringLiteral("Last.fm sync");
         const int storedCount = m_backfillStatus.storedTotal > 0 ? m_backfillStatus.storedTotal : m_backfillStatus.inserted;
@@ -4120,6 +4149,8 @@ QJsonObject AppCore::ipcActiveJobsJson() const
             .arg(label)
             .arg(m_backfillStatus.processed)
             .arg(storedStr);
+    } else if (m_backfillCredentialPending) {
+        backfillText = QStringLiteral("Loading scrobble credentials...");
     }
 
     // 3. Audio / feature analysis and feature index maintenance
@@ -4131,37 +4162,41 @@ QJsonObject AppCore::ipcActiveJobsJson() const
     if (analysisRunning) {
         if (serviceRunning) {
             const AnalysisStatus st = m_analysisService->status();
-            const double completed = st.progress.value(QStringLiteral("completed")).toDouble(-1.0);
-            const double total = st.progress.value(QStringLiteral("total")).toDouble(-1.0);
-            if (total > 0.0 && completed >= 0.0) {
-                analysisProgress = std::clamp(completed / total, 0.0, 1.0);
-            }
-            const QString phase = st.phase.trimmed().toLower();
-            QString phaseText = QStringLiteral("Analyzing audio");
-            if (phase == QLatin1String("grouping")) {
-                phaseText = QStringLiteral("Grouping tracks");
-            } else if (phase == QLatin1String("scalar-features") || phase == QLatin1String("features")) {
-                phaseText = QStringLiteral("Writing audio features");
-            } else if (phase == QLatin1String("semantic-embeddings")) {
-                phaseText = QStringLiteral("Generating semantic embeddings");
-            } else if (phase == QLatin1String("semantic-neighbors")) {
-                phaseText = QStringLiteral("Building similarity neighbors");
-            } else if (phase == QLatin1String("model-download")) {
-                phaseText = QStringLiteral("Downloading semantic model");
-            } else if (phase == QLatin1String("model-convert")) {
-                phaseText = QStringLiteral("Preparing semantic model");
-            }
-            if (total > 0.0 && completed >= 0.0) {
-                if (phase == QLatin1String("model-download")) {
-                    analysisText = QStringLiteral("%1: %2%").arg(phaseText).arg(analysisProgress * 100.0, 0, 'f', 1);
-                } else {
-                    analysisText = QStringLiteral("%1: %2/%3")
-                        .arg(phaseText)
-                        .arg(static_cast<qint64>(std::llround(completed)))
-                        .arg(static_cast<qint64>(std::llround(total)));
-                }
+            if (st.cancelRequested) {
+                analysisText = QStringLiteral("Canceling analysis...");
             } else {
-                analysisText = phaseText + QStringLiteral("...");
+                const double completed = st.progress.value(QStringLiteral("completed")).toDouble(-1.0);
+                const double total = st.progress.value(QStringLiteral("total")).toDouble(-1.0);
+                if (total > 0.0 && completed >= 0.0) {
+                    analysisProgress = std::clamp(completed / total, 0.0, 1.0);
+                }
+                const QString phase = st.phase.trimmed().toLower();
+                QString phaseText = QStringLiteral("Analyzing audio");
+                if (phase == QLatin1String("grouping")) {
+                    phaseText = QStringLiteral("Grouping tracks");
+                } else if (phase == QLatin1String("scalar-features") || phase == QLatin1String("features")) {
+                    phaseText = QStringLiteral("Writing audio features");
+                } else if (phase == QLatin1String("semantic-embeddings")) {
+                    phaseText = QStringLiteral("Generating semantic embeddings");
+                } else if (phase == QLatin1String("semantic-neighbors")) {
+                    phaseText = QStringLiteral("Building similarity neighbors");
+                } else if (phase == QLatin1String("model-download")) {
+                    phaseText = QStringLiteral("Downloading semantic model");
+                } else if (phase == QLatin1String("model-convert")) {
+                    phaseText = QStringLiteral("Preparing semantic model");
+                }
+                if (total > 0.0 && completed >= 0.0) {
+                    if (phase == QLatin1String("model-download")) {
+                        analysisText = QStringLiteral("%1: %2%").arg(phaseText).arg(analysisProgress * 100.0, 0, 'f', 1);
+                    } else {
+                        analysisText = QStringLiteral("%1: %2/%3")
+                            .arg(phaseText)
+                            .arg(static_cast<qint64>(std::llround(completed)))
+                            .arg(static_cast<qint64>(std::llround(total)));
+                    }
+                } else {
+                    analysisText = phaseText + QStringLiteral("...");
+                }
             }
         } else if (indexMaint) {
             analysisText = QStringLiteral("Updating feature store indexes...");
@@ -4174,6 +4209,9 @@ QJsonObject AppCore::ipcActiveJobsJson() const
         {QStringLiteral("scan_running"), scanRunning},
         {QStringLiteral("scan_text"), scanText},
         {QStringLiteral("scan_progress"), scanProgress},
+        {QStringLiteral("scan_pending_fill_count"), scanPendingFillCount},
+        {QStringLiteral("scan_fill_paused"), scanFillPaused},
+        {QStringLiteral("scan_settling"), scanSettling},
         {QStringLiteral("backfill_running"), backfillRunning},
         {QStringLiteral("backfill_text"), backfillText},
         {QStringLiteral("backfill_progress"), backfillProgress},
@@ -6364,10 +6402,12 @@ QString AppCore::startListenBrainzBackfill(bool manual)
     const auto request = ++m_backfillRequest;
     const auto answer = std::make_shared<QString>(QStringLiteral("checking-credentials"));
     m_backfillCredentialPending = true;
+    emit backfillStatusChanged();
     m_scrobbleSessions->read(id, [this, id, answer, manual, request, permit](Result result, QByteArrayView token) {
         if (request != m_backfillRequest || m_shutdownStarted) return;
         m_backfillCredentialPending = false;
         if (!scrobbleCurrent(permit)) {
+            emit backfillStatusChanged();
             if (std::exchange(m_backfillResumePending, false)
                 && !m_scrobbleSessions->busy(id) && !m_removingScrobblers.contains(id)) {
                 maybeAutoResumeListenBrainzBackfill();
@@ -6383,8 +6423,8 @@ QString AppCore::startListenBrainzBackfill(bool manual)
                 m_backfillStatus.lastMessage = result == Result::Missing
                     ? QStringLiteral("Set a ListenBrainz token first")
                     : QStringLiteral("ListenBrainz credential storage is unavailable. Check the Scrobblers panel.");
-                emit backfillStatusChanged();
             }
+            emit backfillStatusChanged();
             return;
         }
         if (manual) setBackfillMeta(ScrobbleBackfill::CanceledMetaKey, {});
@@ -6406,13 +6446,21 @@ QString AppCore::startListenBrainzBackfill(bool manual)
 void AppCore::cancelBackfill()
 {
     ++m_backfillRequest;
-    m_backfillCredentialPending = false;
+    const bool wasCredentialPending = std::exchange(m_backfillCredentialPending, false);
     m_backfillResumePending = false;
-    // Write the flag first (and from the main thread's own store instance) so
-    // it survives even if the app quits before the worker thread acknowledges
-    // the abort. Harmless when nothing is running or the job is Last.fm — the
-    // flag only gates ListenBrainz auto-resume.
-    setBackfillMeta(ScrobbleBackfill::CanceledMetaKey, QStringLiteral("1"));
+    const bool cancelingLastFm = !wasCredentialPending
+        && m_backfillRunning
+        && m_backfillStatus.service == ListenHistoryStore::LastFm;
+    // Write the ListenBrainz canceled marker from the main thread's own store
+    // instance so it survives even if the app quits before the worker
+    // acknowledges the abort, without poisoning ListenBrainz when canceling
+    // a Last.fm sync.
+    if (!cancelingLastFm) {
+        setBackfillMeta(ScrobbleBackfill::CanceledMetaKey, QStringLiteral("1"));
+    }
+    if (wasCredentialPending) {
+        emit backfillStatusChanged();
+    }
     QMetaObject::invokeMethod(m_scrobbleBackfill, "abort", Qt::QueuedConnection);
 }
 
@@ -6422,15 +6470,19 @@ QString AppCore::resetBackfill(const QString &service)
     if (normalized != QLatin1String("listenbrainz") && normalized != QLatin1String("lastfm")) {
         return QStringLiteral("unknown-service");
     }
-    // Refuse mid-run: the worker owns the live cursor/marker, so clearing it now
-    // would race the import. Only one backfill runs at a time (m_backfillRunning
-    // is engine-wide), so this covers "a backfill for that service is running".
-    if (m_backfillRunning) {
+    // Refuse mid-run or while loading credentials: the worker owns the live
+    // cursor/marker, so clearing it now would race the import.
+    if (m_backfillRunning || m_backfillCredentialPending) {
         return QStringLiteral("already-running");
     }
     if (!m_listenHistory && !m_delivery) return QStringLiteral("history-unavailable");
-    setBackfillMeta(normalized == QLatin1String("listenbrainz") ? ScrobbleBackfill::CompletedMetaKey
-        : ScrobbleBackfill::LastFmSyncedMetaKey, {});
+    if (normalized == QLatin1String("listenbrainz")) {
+        setBackfillMeta(ScrobbleBackfill::CompletedMetaKey, {});
+        setBackfillMeta(ScrobbleBackfill::CanceledMetaKey, {});
+        setBackfillMeta(ScrobbleBackfill::OldestTsMetaKey, {});
+    } else {
+        setBackfillMeta(ScrobbleBackfill::LastFmSyncedMetaKey, {});
+    }
     return QStringLiteral("reset");
 }
 
@@ -7435,7 +7487,7 @@ QJsonObject AppCore::submitQueueTracks(const QVector<Track> &tracks, QueuePlacem
     if (replace) {
         m_queueSession->snapshotCurrentQueueAsPrevious();
         stopRadio();
-        m_queueSession->markQueueAsSpontaneous();
+        m_queueSession->markQueueAsSpontaneous({}, /*preserveGenerated=*/false);
         m_player->resetQueue(hydrated, startIndex, -1, PlayerCore::QueueResetIntent::IntentionalReplace, actorId, false);
     } else if (placement == QueuePlacement::Play && hydrated.size() == 1) {
         m_player->appendAndPlay(hydrated.front(), actorId);
@@ -7476,6 +7528,34 @@ QString AppCore::queueContinuationKind() const
 {
     if (m_serviceRadio || (m_player && m_player->radioActive())) return QStringLiteral("generated");
     return m_dynamicQueueContinuation ? m_dynamicQueueContinuation->kind : QStringLiteral("none");
+}
+
+int AppCore::queueGeneratedStartIndex() const
+{
+    if (m_player == nullptr) {
+        return -1;
+    }
+    const auto &queue = m_player->queue();
+    if (queue.size() < 2) {
+        return -1;
+    }
+    const auto *generated = m_queueSession != nullptr ? &m_queueSession->generatedOccurrenceIds() : nullptr;
+    const auto isGenerated = [this, generated](const Track &track) {
+        if (generated != nullptr && !track.queueOccurrenceId.isEmpty()
+            && generated->contains(track.queueOccurrenceId)) {
+            return true;
+        }
+        return !track.path.isEmpty() && m_radioPickPaths.contains(track.path);
+    };
+    bool prevGenerated = isGenerated(queue.at(0));
+    for (int i = 1; i < queue.size(); ++i) {
+        const bool curGenerated = isGenerated(queue.at(i));
+        if (!prevGenerated && curGenerated) {
+            return i;
+        }
+        prevGenerated = curGenerated;
+    }
+    return -1;
 }
 
 bool AppCore::queueCanGenerate() const
@@ -10047,6 +10127,7 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
             {QStringLiteral("queue_can_generate"), queueCanGenerate()},
             {QStringLiteral("queue_continuation_kind"), queueContinuationKind()},
             {QStringLiteral("queue_autoplay_source"), queueAutoplaySource()},
+            {QStringLiteral("queue_generated_start_index"), queueGeneratedStartIndex()},
             {QStringLiteral("dynamic_queue_has_more"), dynamicQueueHasMore()},
             {QStringLiteral("dynamic_queue_loading"), dynamicQueueLoading()},
             {QStringLiteral("dynamic_queue_generated"), dynamicQueueIsGenerated()},

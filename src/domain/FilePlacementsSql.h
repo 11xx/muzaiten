@@ -16,6 +16,8 @@ std::optional<FilePlacement> readFilePlacement(const Database &db, RowId root, s
     bool captureSchema = true, bool withWitness = false);
 std::vector<PendingFileRead> pendingFileReads(const Database &db, std::string_view directory, unsigned limit);
 std::optional<PendingFileRead> pendingFileRead(const Database &db, std::string_view absolutePath);
+int pendingFileCount(const Database &db);
+bool clearPendingFileCaptures(const Database &db, const std::function<bool()> &cancelled);
 struct PlacementUpdate {
     bool changed = false;
     std::vector<FilePlacementHandle> handles;

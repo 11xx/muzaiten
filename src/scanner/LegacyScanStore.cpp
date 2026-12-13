@@ -4,6 +4,9 @@
 #include "scanner/ScanDelivery.h"
 #include "scanner/ScanIngestService.h"
 
+#include <QSqlDatabase>
+#include <QSqlError>
+#include <QSqlQuery>
 #include <QUuid>
 
 LegacyScanStore::LegacyScanStore(StoreFile library, Database &database, StoreFile playlists)
@@ -19,6 +22,39 @@ QStringList LegacyScanStore::pendingPaths(const QString &directory, int limit) c
     return m_database.enumeratedOnlyPaths(directory, limit);
 }
 int LegacyScanStore::pendingCount() const { return m_database.enumeratedOnlyCount(); }
+
+void LegacyScanStore::clearPendingFill(std::function<void(bool ok, QString error)> done)
+{
+    auto runClear = [path = m_library.path(), done = std::move(done)]() mutable {
+        bool ok = false;
+        QString error;
+        const QString connection = QStringLiteral("legacy-clear-pending-%1")
+            .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
+            db.setDatabaseName(path);
+            db.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=5000"));
+            if (!db.open()) {
+                error = db.lastError().text();
+            } else {
+                QSqlQuery query(db);
+                if (!query.exec(QStringLiteral("UPDATE tracks SET metadata_scanned = 1 WHERE metadata_scanned = 0 AND missing = 0"))) {
+                    error = query.lastError().text();
+                } else {
+                    ok = true;
+                }
+                db.close();
+            }
+        }
+        QSqlDatabase::removeDatabase(connection);
+        if (done) done(ok, error);
+    };
+    if (m_ingest) {
+        m_ingest->whenCommitted(std::move(runClear));
+    } else {
+        runClear();
+    }
+}
 
 std::expected<QHash<QString, TrackFingerprint>, QString> LegacyScanStore::fingerprints(const QString &root) const
 {

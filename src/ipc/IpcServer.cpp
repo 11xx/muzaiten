@@ -152,6 +152,12 @@ void IpcServer::setLimits(ClientLimits limits)
     limits.maxOutboundBytes = std::max<qsizetype>(1024, limits.maxOutboundBytes);
     limits.maxReadyReplyBytes = std::max<qsizetype>(1024, limits.maxReadyReplyBytes);
     limits.maxPendingDeferredReplies = std::max(1, limits.maxPendingDeferredReplies);
+    if (limits.maxPendingArtworkDeferredReplies > 0) {
+        limits.maxPendingArtworkDeferredReplies = std::min(limits.maxPendingArtworkDeferredReplies,
+                                                           limits.maxPendingDeferredReplies);
+    } else {
+        limits.maxPendingArtworkDeferredReplies = 0;
+    }
     limits.maxDeltaBacklog = std::max(1, limits.maxDeltaBacklog);
     m_limits = limits;
     for (auto it = m_clients.begin(); it != m_clients.end(); ++it) {
@@ -273,7 +279,20 @@ QByteArray IpcServer::encodeEvent(QJsonObject payload) const
     return QJsonDocument(payload).toJson(QJsonDocument::Compact) + '\n';
 }
 
+int IpcServer::effectiveArtworkDeferredLimit() const
+{
+    if (m_limits.maxPendingArtworkDeferredReplies > 0) {
+        return std::min(m_limits.maxPendingArtworkDeferredReplies, m_limits.maxPendingDeferredReplies);
+    }
+    return std::min(48, std::max(1, (m_limits.maxPendingDeferredReplies * 3) / 8));
+}
+
 IpcServer::Reply IpcServer::deferReply(DisconnectHandler onDisconnect)
+{
+    return deferReply(DeferCategory::Interactive, std::move(onDisconnect));
+}
+
+IpcServer::Reply IpcServer::deferReply(DeferCategory category, DisconnectHandler onDisconnect)
 {
     if (m_handlerCall == nullptr) {
         return {};
@@ -282,7 +301,9 @@ IpcServer::Reply IpcServer::deferReply(DisconnectHandler onDisconnect)
     if (order == m_replyOrder.end()) {
         return {};
     }
-    if (order->pendingDeferred >= m_limits.maxPendingDeferredReplies) {
+    if (order->pendingDeferred >= m_limits.maxPendingDeferredReplies
+        || (category == DeferCategory::BulkArtwork
+            && order->pendingArtworkDeferred >= effectiveArtworkDeferredLimit())) {
         m_handlerCall->deferralRefused = true;
         ++m_stats.refusedDeferredReplies;
         return {};
@@ -290,6 +311,10 @@ IpcServer::Reply IpcServer::deferReply(DisconnectHandler onDisconnect)
     m_handlerCall->deferred = true;
     ++order->pendingDeferred;
     order->deferredRequests.insert(m_handlerCall->request);
+    if (category == DeferCategory::BulkArtwork) {
+        ++order->pendingArtworkDeferred;
+        order->artworkDeferredRequests.insert(m_handlerCall->request);
+    }
     if (onDisconnect) {
         order->disconnectHandlers.insert(m_handlerCall->request, std::move(onDisconnect));
     }
@@ -689,6 +714,7 @@ QJsonObject IpcServer::diagnosticsJson(quint64 currentRuntimeRevision) const
             {QStringLiteral("max_outbound_bytes"), static_cast<qint64>(m_limits.maxOutboundBytes)},
             {QStringLiteral("max_ready_reply_bytes"), static_cast<qint64>(m_limits.maxReadyReplyBytes)},
             {QStringLiteral("max_pending_deferred_replies"), m_limits.maxPendingDeferredReplies},
+            {QStringLiteral("max_pending_artwork_deferred_replies"), effectiveArtworkDeferredLimit()},
             {QStringLiteral("max_delta_backlog"), m_limits.maxDeltaBacklog},
         }},
         {QStringLiteral("connected_clients"), static_cast<int>(m_clients.size())},
@@ -767,6 +793,9 @@ void IpcServer::answerMultiplexed(QLocalSocket *socket, quint64 request, const Q
     if (order->deferredRequests.remove(request)) {
         order->pendingDeferred = std::max(0, order->pendingDeferred - 1);
     }
+    if (order->artworkDeferredRequests.remove(request)) {
+        order->pendingArtworkDeferred = std::max(0, order->pendingArtworkDeferred - 1);
+    }
     order->disconnectHandlers.remove(request);
 
     if (!writeOutboundChunk(socket, reply)) {
@@ -790,6 +819,9 @@ void IpcServer::answer(QLocalSocket *socket, quint64 request, quint64 fifoSeq, c
     }
     if (order->deferredRequests.remove(request)) {
         order->pendingDeferred = std::max(0, order->pendingDeferred - 1);
+    }
+    if (order->artworkDeferredRequests.remove(request)) {
+        order->pendingArtworkDeferred = std::max(0, order->pendingArtworkDeferred - 1);
     }
     order->disconnectHandlers.remove(request);
 

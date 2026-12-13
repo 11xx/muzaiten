@@ -366,6 +366,7 @@ public:
     bool queueCanGenerate() const;
     QString queueContinuationKind() const;
     QString queueAutoplaySource() const;
+    int queueGeneratedStartIndex() const;
     void setQueueAutoplay(bool enabled);
     void hydrateExtensionTracks(QVector<Track> &tracks);
     void rememberExtensionTrackMetadata(const Track &track);
@@ -440,6 +441,7 @@ signals:
     void radioLoadingChanged(bool loading);
     void dynamicQueueStateChanged();
     void queueAutoplayChanged(bool enabled);
+    void featureIndexMaintenanceStarted();
     void featureIndexMaintenanceFinished();
 
 public slots:
@@ -879,6 +881,7 @@ private:
         bool background = false;
     };
     ActiveScanSnapshot m_activeScanState;
+    qint64 m_fillSessionInitialPending = 0;
     bool m_analysisRunning = false;
     bool m_shutdownStarted = false;
     PlaybackProfile m_activePlaybackProfile;

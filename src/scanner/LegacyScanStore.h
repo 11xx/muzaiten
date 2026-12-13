@@ -14,6 +14,7 @@ public:
     QVector<ScanRoot> enabledRoots() const override;
     QStringList pendingPaths(const QString &directory, int limit) const override;
     int pendingCount() const override;
+    void clearPendingFill(std::function<void(bool ok, QString error)> done) override;
     std::expected<QHash<QString, TrackFingerprint>, QString> fingerprints(const QString &root) const override;
 
     void cancelRun(quint64 run) override;

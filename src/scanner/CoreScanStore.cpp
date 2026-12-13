@@ -7,6 +7,7 @@
 #include "domain/binding/FileContentProof.h"
 
 #include <QDir>
+#include <QTimer>
 #include <QUuid>
 
 #include <algorithm>
@@ -158,10 +159,93 @@ void CoreScanStore::bind(DomainCoordinator &owner)
 qint64 CoreScanStore::committedCaptures(quint64 run) const { return m_counts.value(run).committed; }
 qint64 CoreScanStore::deferredCaptures(quint64 run) const { return m_counts.value(run).deferred; }
 
+void CoreScanStore::refreshPendingCount() const
+{
+    if (m_owner && !m_owner->identity().has_value()) {
+        return;
+    }
+    if (const auto reader = CoreStore::open(m_path)) {
+        if (const auto count = reader->pendingFileCount()) {
+            m_pendingCount = std::max(0, *count);
+            m_pendingCountKnown = true;
+        }
+    }
+}
+
+int CoreScanStore::pendingCount() const
+{
+    if (!m_pendingCountKnown) {
+        refreshPendingCount();
+    }
+    return m_pendingCount;
+}
+
+void CoreScanStore::clearPendingFill(std::function<void(bool ok, QString error)> done)
+{
+    if (!m_owner || m_stopped) {
+        if (done) done(false, QStringLiteral("Selected scanner owner is unavailable"));
+        return;
+    }
+    auto submitted = m_owner->submit(this, {commandId(), ClearPendingFileCaptures{}, {}},
+        [this, done = std::move(done)](CoreResult<CoreCommandOutcome> outcome) mutable {
+            if (!outcome) {
+                if (done) done(false, errorText(outcome.error()));
+                return;
+            }
+            m_pendingCount = 0;
+            m_pendingCountKnown = true;
+            if (done) done(true, {});
+        });
+    if (!submitted && done) {
+        done(false, errorText(submitted.error()));
+    }
+}
+
+void CoreScanStore::scheduleTracksFlush()
+{
+    if (m_stopped) return;
+    if (!m_tracksFlushTimer) {
+        m_tracksFlushTimer = new QTimer(this);
+        m_tracksFlushTimer->setSingleShot(true);
+        m_tracksFlushTimer->setInterval(100);
+        connect(m_tracksFlushTimer, &QTimer::timeout, this, [this] { flushCommittedTracks(); });
+    }
+    if (!m_tracksFlushTimer->isActive()) {
+        m_tracksFlushTimer->start();
+    }
+}
+
+void CoreScanStore::flushCommittedTracks(std::optional<quint64> onlyRun)
+{
+    if (onlyRun) {
+        auto it = m_bufferedTracks.find(*onlyRun);
+        if (it != m_bufferedTracks.end()) {
+            auto batch = std::move(it.value());
+            m_bufferedTracks.erase(it);
+            if (!batch.isEmpty()) emit tracksCommitted(*onlyRun, std::move(batch));
+        }
+        if (m_bufferedTracks.isEmpty() && m_tracksFlushTimer) m_tracksFlushTimer->stop();
+        return;
+    }
+    if (m_tracksFlushTimer) m_tracksFlushTimer->stop();
+    if (m_bufferedTracks.isEmpty()) return;
+    auto pending = std::exchange(m_bufferedTracks, {});
+    for (auto it = pending.begin(); it != pending.end(); ++it) {
+        if (!it.value().isEmpty()) {
+            emit tracksCommitted(it.key(), std::move(it.value()));
+        }
+    }
+}
+
 void CoreScanStore::cancelRun(quint64 run)
 {
-    const auto request = m_inFlight.constFind(run);
-    if (request != m_inFlight.cend()) request->cancel();
+    if (const auto it = m_inFlight.constFind(run); it != m_inFlight.cend()) {
+        const auto requests = it->values();
+        for (const auto &request : requests) {
+            request.cancel();
+        }
+    }
+    flushCommittedTracks(run);
 }
 
 QVector<ScanRoot> CoreScanStore::enabledRoots() const { return m_configuration.enabledScanRoots(); }
@@ -287,8 +371,12 @@ void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
 
 void CoreScanStore::send(quint64 run, CoreCommand command, Reply reply)
 {
-    auto delivered = [this, run, reply = std::move(reply)](CoreResult<CoreCommandOutcome> outcome) mutable {
-        m_inFlight.remove(run);
+    const quint64 token = ++m_nextRequestToken;
+    auto delivered = [this, run, token, reply = std::move(reply)](CoreResult<CoreCommandOutcome> outcome) mutable {
+        if (auto it = m_inFlight.find(run); it != m_inFlight.end()) {
+            it->remove(token);
+            if (it->isEmpty()) m_inFlight.erase(it);
+        }
         reply(std::move(outcome));
     };
     if (!m_owner) {
@@ -296,7 +384,7 @@ void CoreScanStore::send(quint64 run, CoreCommand command, Reply reply)
         return;
     }
     auto submitted = m_owner->submit(this, std::move(command), delivered);
-    if (submitted) m_inFlight.insert(run, *submitted);
+    if (submitted) m_inFlight[run].insert(token, *submitted);
     else delivered(std::unexpected(submitted.error()));
 }
 
@@ -339,6 +427,7 @@ void CoreScanStore::commitPlacements(quint64 run, const std::shared_ptr<std::opt
          missing = std::move(missing), present = std::move(present),
          sentChanges = std::move(sentChanges), remainingRetries](auto outcome) mutable {
             if (outcome) {
+                refreshPendingCount();
                 if (seen) emit placeholdersCommitted(run, seen);
                 if (!missing.isEmpty()) emit missingCommitted(missing);
                 if (!present.isEmpty()) emit presentCommitted(present);
@@ -453,7 +542,14 @@ void CoreScanStore::admit(quint64 run, const std::shared_ptr<ScanDelivery> &deli
         [this, run, delivery, file = std::move(file), track = std::move(track)](auto outcome) {
             if (outcome) {
                 ++m_counts[run].committed;
-                emit tracksCommitted(run, {*track});
+                if (m_pendingCountKnown && m_pendingCount > 0) --m_pendingCount;
+                auto &batch = m_bufferedTracks[run];
+                batch.push_back(*track);
+                if (batch.size() >= 32) {
+                    flushCommittedTracks(run);
+                } else {
+                    scheduleTracksFlush();
+                }
                 delivery->release();
                 return;
             }
@@ -475,7 +571,10 @@ void CoreScanStore::defer(quint64 run, const std::shared_ptr<ScanDelivery> &deli
             refuse(run, delivery, errorText(outcome.error()));
             return;
         }
-        if (outcome) ++m_counts[run].deferred;
+        if (outcome) {
+            ++m_counts[run].deferred;
+            if (m_pendingCountKnown && m_pendingCount > 0) --m_pendingCount;
+        }
         delivery->release();
     });
 }
@@ -491,6 +590,7 @@ void CoreScanStore::refuse(quint64 run, const std::shared_ptr<ScanDelivery> &del
 
 void CoreScanStore::stampRoot(const Run &run, QString error, ScanRootAvailability availability)
 {
+    flushCommittedTracks(run.id);
     if (!m_activeRoot || !*m_activeRoot) return;
     if (m_rootChanged) {
         if (error.isEmpty())
@@ -549,10 +649,11 @@ bool CoreScanStore::enabled(const QString &rule) const
 
 void CoreScanStore::reconcileEvidence()
 {
-    if (m_reconcileQueued || m_inFlight.contains(0) || !m_evidenceChanged || m_stopped) return;
+    if (m_reconcileQueued || m_bindingInFlight || m_inFlight.contains(0) || !m_evidenceChanged || m_stopped) return;
     m_reconcileQueued = true;
     QMetaObject::invokeMethod(this, [this] {
         m_reconcileQueued = false;
+        if (m_stopped || !m_evidenceChanged) return;
         m_evidenceChanged = false;
         settleBindings(0, true, [this] { reconcileEvidence(); });
     }, Qt::QueuedConnection);
@@ -560,18 +661,63 @@ void CoreScanStore::reconcileEvidence()
 
 void CoreScanStore::settleBindings(quint64 run, bool completed, std::function<void()> done)
 {
-    if (!completed) { done(); return; }
-    settleBindingsAtCut(run, true, std::move(done));
+    if (!completed || !m_owner || m_stopped) {
+        if (done) done();
+        return;
+    }
+    if (m_bindingInFlight) {
+        m_bindingPending = true;
+        if (run != 0) m_pendingBindingRun = run;
+        if (done) m_bindingWaiters.push_back(std::move(done));
+        return;
+    }
+    m_bindingInFlight = true;
+    settleBindingsAtCut(run, /*remainingRetries=*/8, std::move(done));
 }
 
-void CoreScanStore::settleBindingsAtCut(quint64 run, bool retry, std::function<void()> done)
+void CoreScanStore::finishBindingPass(bool emitNotices, bool hadError, QString errorMsg,
+                                      bool changeLimited, bool pending, std::function<void()> done)
 {
-    if (!m_owner || m_stopped) { done(); return; }
+    if (m_bindingPending && !m_stopped && m_owner) {
+        const quint64 nextRun = std::exchange(m_pendingBindingRun, 0);
+        m_bindingPending = false;
+        if (done) m_bindingWaiters.push_back(std::move(done));
+        settleBindingsAtCut(nextRun, /*remainingRetries=*/8, {});
+        return;
+    }
+    m_bindingInFlight = false;
+    auto waiters = std::exchange(m_bindingWaiters, {});
+    const auto life = QPointer(this);
+    if (done) done();
+    for (auto &waiter : waiters) {
+        if (waiter) waiter();
+    }
+    if (!life) return;
+    if (emitNotices) {
+        if (hadError) emit bindingNotice(QStringLiteral("File binding decisions pending: %1").arg(errorMsg));
+        else if (changeLimited) emit bindingNotice(QStringLiteral("File binding change limit exceeded"));
+        else if (pending) emit bindingNotice(QStringLiteral("Some file binding decisions are pending"));
+    }
+    if (m_evidenceChanged && !m_stopped) reconcileEvidence();
+}
+
+void CoreScanStore::settleBindingsAtCut(quint64 run, int remainingRetries, std::function<void()> done)
+{
+    if (!m_owner || m_stopped) {
+        finishBindingPass(false, false, {}, false, false, std::move(done));
+        return;
+    }
     const auto reader = CoreStore::open(m_path);
-    if (!reader) { done(); return; }
+    if (!reader) {
+        finishBindingPass(false, false, {}, false, false, std::move(done));
+        return;
+    }
     const auto installation = reader->installation();
     const auto stamp = reader->committedWriteStamp();
-    if (!installation || !stamp) { done(); return; }
+    if (!installation || !stamp) {
+        finishBindingPass(false, false, {}, false, false, std::move(done));
+        return;
+    }
     std::vector<std::string> roots;
     for (const auto &root : enabledRoots())
         roots.push_back(root.path.toUtf8().toStdString());
@@ -588,36 +734,56 @@ void CoreScanStore::settleBindingsAtCut(quint64 run, bool retry, std::function<v
         std::min<std::size_t>(limit, maxBindingRunChanges), std::nullopt,
         enabled(QStringLiteral("local-content-match/1"))};
     const auto needed = reader->fileBindingWorkReady(requested);
-    if (!needed || !*needed) { done(); return; }
-    send(run, {commandId(), std::move(requested), installation->frontier}, [this, run, retry, done = std::move(done)](auto outcome) mutable {
-        if (!outcome && retry && outcome.error().code == CoreErrorCode::StaleRevision) {
-            settleBindingsAtCut(run, false, std::move(done));
-            return;
-        }
-        if (outcome && outcome->bindings && outcome->bindings->moreWork) {
-            settleBindingsAtCut(run, true, std::move(done));
-            return;
-        }
-        const auto life = QPointer(this);
-        done();
-        if (!life) return;
-        if (!outcome) emit bindingNotice(QStringLiteral("File binding decisions pending: %1").arg(errorText(outcome.error())));
-        else if (outcome->bindings && outcome->bindings->changeLimited)
-            emit bindingNotice(QStringLiteral("File binding change limit exceeded"));
-        else if (outcome->bindings && outcome->bindings->pending)
-            emit bindingNotice(QStringLiteral("Some file binding decisions are pending"));
-    });
+    if (!needed || !*needed) {
+        finishBindingPass(false, false, {}, false, false, std::move(done));
+        return;
+    }
+    send(run, {commandId(), std::move(requested), installation->frontier},
+        [this, run, remainingRetries, done = std::move(done)](auto outcome) mutable {
+            if (!outcome && !m_stopped && remainingRetries > 0
+                && (outcome.error().code == CoreErrorCode::StaleRevision
+                    || outcome.error().code == CoreErrorCode::Busy)) {
+                const int attempt = std::max(0, 8 - remainingRetries);
+                const int delayMs = std::min(400, 150 + attempt * 50);
+                QTimer::singleShot(delayMs, this, [this, run, nextRetries = remainingRetries - 1,
+                                                   done = std::move(done)]() mutable {
+                    settleBindingsAtCut(run, nextRetries, std::move(done));
+                });
+                return;
+            }
+            if (outcome && outcome->bindings && outcome->bindings->moreWork && !m_stopped) {
+                settleBindingsAtCut(run, /*remainingRetries=*/8, std::move(done));
+                return;
+            }
+            const bool hadError = !outcome;
+            const QString errMsg = hadError ? errorText(outcome.error()) : QString{};
+            const bool changeLimited = outcome && outcome->bindings && outcome->bindings->changeLimited;
+            const bool pending = outcome && outcome->bindings && outcome->bindings->pending;
+            finishBindingPass(true, hadError, errMsg, changeLimited, pending, std::move(done));
+        });
 }
 
 void CoreScanStore::whenCommitted(std::function<void()> done)
 {
-    if (m_owner) m_owner->flush(this, [done = std::move(done)](bool) { done(); });
-    else done();
+    if (m_owner) {
+        m_owner->flush(this, [this, done = std::move(done)](bool) mutable {
+            flushCommittedTracks();
+            refreshPendingCount();
+            if (done) done();
+        });
+    } else {
+        flushCommittedTracks();
+        refreshPendingCount();
+        if (done) done();
+    }
 }
 
 void CoreScanStore::shutdown()
 {
     m_stopped = true;
+    m_bindingPending = false;
+    if (m_tracksFlushTimer) m_tracksFlushTimer->stop();
+    m_bufferedTracks.clear();
     emit stopped();
 }
 

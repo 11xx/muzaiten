@@ -1318,6 +1318,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                     state->waitingForCatalogue = false;
                     if (!state->stopping && state->core && state->core->m_coreScanStore) {
                         auto &runtime = *state->core;
+                        runtime.m_coreScanStore->refreshPendingCount();
                         runtime.m_recoveryFolder = new RecoveryFolder(*runtime.m_catalogueOwner, runtime.stores().profile(), &runtime);
                         runtime.updateRecoveryBulkActivity();
                         if (receiver)
@@ -1356,13 +1357,29 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                                 });
                         };
                         scheduleStartupJob(250, [](AppCore &c) { c.ratingSyncService()->startCoreRatingWorker(); });
-                        scheduleStartupJob(750, [](AppCore &c) {
-                            if (c.m_coreScanStore) c.m_coreScanStore->settleBindings(0, true, [] {});
+                        scheduleStartupJob(750, [state, coreGuard](AppCore &c) {
+                            auto afterBindings = [state, coreGuard] {
+                                if (!state || state->stopping || !coreGuard) return;
+                                QTimer::singleShot(500, coreGuard.data(), [state, coreGuard] {
+                                    if (!state || state->stopping || !coreGuard) return;
+                                    coreGuard->scanService()->pumpMetadataFill();
+                                });
+                                QTimer::singleShot(1500, coreGuard.data(), [state, coreGuard] {
+                                    if (!state || state->stopping || !coreGuard) return;
+                                    coreGuard->scheduleLegacyIdentityReconciliation();
+                                });
+                                QTimer::singleShot(2500, coreGuard.data(), [state, coreGuard] {
+                                    if (!state || state->stopping || !coreGuard) return;
+                                    coreGuard->scheduleFeaturesProjectionMaintenance();
+                                });
+                                coreGuard->scheduleFileSummaryBackfill();
+                            };
+                            if (c.m_coreScanStore) {
+                                c.m_coreScanStore->settleBindings(0, true, std::move(afterBindings));
+                            } else {
+                                afterBindings();
+                            }
                         });
-                        scheduleStartupJob(1500, [](AppCore &c) { c.scanService()->pumpMetadataFill(); });
-                        scheduleStartupJob(2500, [](AppCore &c) { c.scheduleLegacyIdentityReconciliation(); });
-                        scheduleStartupJob(3500, [](AppCore &c) { c.scheduleFeaturesProjectionMaintenance(); });
-                        state->core->scheduleFileSummaryBackfill();
                     }
                     if (!state->stopping && state->core) {
                         state->core->markStartupComplete();

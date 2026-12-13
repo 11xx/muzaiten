@@ -33,6 +33,8 @@ struct UpdateFilePlacements {
     std::optional<binding::RootIdentity> enumeratedRoot = {};
 };
 
+struct ClearPendingFileCaptures {};
+
 struct FilePlacementHandle {
     std::string file;
     std::int64_t version;

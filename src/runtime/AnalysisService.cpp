@@ -53,14 +53,28 @@ void checkpointFeaturesWalIfPresent(const QString &featuresPath)
 AnalysisService::AnalysisService(StoreFile database, StoreFile settings, QString featuresPath, QObject *parent)
     : QObject(parent), m_database(std::move(database)), m_settings(std::move(settings)), m_featuresPath(std::move(featuresPath)) {}
 AnalysisService::~AnalysisService() { Q_ASSERT(idle()); }
-bool AnalysisService::running() const { return m_process != nullptr || m_waiting; }
+bool AnalysisService::running() const { return m_process != nullptr || m_model != nullptr || m_waiting; }
 bool AnalysisService::modelRunning() const { return m_model != nullptr; }
 bool AnalysisService::idle() const { return m_processes.isEmpty() && !m_waiting; }
 AnalysisStatus AnalysisService::status() const
 {
-    auto value = m_status;
-    if (value.running && m_clock.isValid()) value.elapsedSecs = static_cast<double>(m_clock.elapsed()) / 1000.0;
-    return value;
+    if (m_process != nullptr) {
+        auto value = m_status;
+        if (value.running && m_clock.isValid()) value.elapsedSecs = static_cast<double>(m_clock.elapsed()) / 1000.0;
+        return value;
+    }
+    if (m_model != nullptr) {
+        auto value = m_modelStatus;
+        if (value.running && m_modelClock.isValid()) value.elapsedSecs = static_cast<double>(m_modelClock.elapsed()) / 1000.0;
+        return value;
+    }
+    if (m_waiting) {
+        AnalysisStatus waiting;
+        waiting.running = true;
+        waiting.phase = QStringLiteral("waiting");
+        return waiting;
+    }
+    return {};
 }
 void AnalysisService::trackProcess(QProcess *process)
 {
@@ -81,7 +95,12 @@ void AnalysisService::start(const QString &binary, int power)
     if (running()) { emit notice(QStringLiteral("Audio analysis is already running"),5000); return; }
     m_binary = binary; m_power = std::clamp(power,0,2);
     if (binary.isEmpty()) { emit notice(QStringLiteral("muzaiten was not found next to the app or on PATH"),8000); return; }
-    if (m_indexes) { m_waiting = true; emit notice(QStringLiteral("Starting audio analysis..."),0); return; }
+    if (m_indexes) {
+        m_waiting = true;
+        emit statusChanged(status());
+        emit notice(QStringLiteral("Starting audio analysis..."), 0);
+        return;
+    }
     m_stdout.clear(); m_stderr.clear(); m_diagnostics.clear(); m_result = {}; m_status = {};
     static const char *const powers[] = {"background","balanced","turbo"};
     m_status.running = true; m_status.phase = QStringLiteral("files"); m_status.power = QString::fromLatin1(powers[m_power]);
@@ -112,15 +131,29 @@ void AnalysisService::start(const QString &binary, int power)
 }
 void AnalysisService::cancel()
 {
-    m_waiting = false;
-    if (!m_process) return;
-    m_status.cancelRequested = true;
-    emit statusChanged(status());
-    auto process = QPointer<QProcess>(m_process);
-    process->terminate();
-    const bool featurePhase = m_status.phase == QStringLiteral("scalar-features") || m_status.phase == QStringLiteral("features");
-    const int grace = featurePhase ? 120000 : 3000;
-    QTimer::singleShot(grace,this,[process] { if (process && process->state() != QProcess::NotRunning) process->kill(); });
+    const bool wasWaiting = std::exchange(m_waiting, false);
+    bool canceledProcess = false;
+    if (m_process) {
+        m_status.cancelRequested = true;
+        auto process = QPointer<QProcess>(m_process);
+        process->terminate();
+        const bool featurePhase = m_status.phase == QStringLiteral("scalar-features") || m_status.phase == QStringLiteral("features");
+        const int grace = featurePhase ? 120000 : 3000;
+        QTimer::singleShot(grace, this, [process] { if (process && process->state() != QProcess::NotRunning) process->kill(); });
+        canceledProcess = true;
+    }
+    if (m_model) {
+        m_modelStatus.cancelRequested = true;
+        auto process = QPointer<QProcess>(m_model);
+        process->terminate();
+        QTimer::singleShot(3000, this, [process] { if (process && process->state() != QProcess::NotRunning) process->kill(); });
+        canceledProcess = true;
+    }
+    if (wasWaiting || canceledProcess) {
+        emit statusChanged(status());
+        emit notice(canceledProcess ? QStringLiteral("Canceling analysis...")
+                                    : QStringLiteral("Audio analysis canceled"), 4000);
+    }
 }
 void AnalysisService::restartWithPower(int power)
 {
@@ -147,7 +180,22 @@ void AnalysisService::handleLine(const QByteArray &line, bool analysis)
     const auto doc = QJsonDocument::fromJson(line,&error);
     if (error.error == QJsonParseError::NoError && doc.isObject()) {
         const auto event = doc.object();
-        if (!analysis) { emit semanticModelProgress(event); return; }
+        if (!analysis) {
+            if (m_model != nullptr) {
+                const QString phase = event.value(QStringLiteral("phase")).toString().trimmed().toLower();
+                if (phase == QLatin1String("model-convert") || phase == QLatin1String("convert")) {
+                    m_modelStatus.phase = QStringLiteral("model-convert");
+                } else if (phase == QLatin1String("model-download") || phase == QLatin1String("download")) {
+                    m_modelStatus.phase = QStringLiteral("model-download");
+                } else if (!phase.isEmpty()) {
+                    m_modelStatus.phase = phase;
+                }
+                m_modelStatus.progress = event;
+                emit statusChanged(status());
+            }
+            emit semanticModelProgress(event);
+            return;
+        }
         const auto kind = event.value(QStringLiteral("event")).toString();
         if (kind == QStringLiteral("result")) { m_result = event.value(QStringLiteral("result")).toObject(); return; }
         if (kind == QStringLiteral("progress") || kind == QStringLiteral("phase")) {
@@ -283,6 +331,10 @@ void AnalysisService::downloadSemanticModel(const QString &binary, const QString
     if (binary.isEmpty()) { emit semanticModelFinished(QStringLiteral("muzaiten was not found")); return; }
     auto *process = new QProcess(this); m_model = process; trackProcess(process);
     m_modelOutput.clear(); m_modelError.clear();
+    m_modelStatus = {};
+    m_modelStatus.running = true;
+    m_modelStatus.phase = QStringLiteral("model-download");
+    m_modelClock.start();
     connect(process,&QProcess::readyReadStandardOutput,this,[this,process] { if (m_model == process) readOutput(process,m_modelOutput,false); });
     connect(process,&QProcess::readyReadStandardError,this,[this,process] { m_modelError += process->readAllStandardError(); if (m_modelError.size() > maximumDiagnosticBytes) m_modelError = m_modelError.right(maximumDiagnosticBytes); });
     connect(process,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),this,[this,process](int code,QProcess::ExitStatus state) {
@@ -290,21 +342,32 @@ void AnalysisService::downloadSemanticModel(const QString &binary, const QString
         readOutput(process,m_modelOutput,false);
         if (!m_modelOutput.isEmpty()) handleLine(m_modelOutput,false);
         m_modelError += process->readAllStandardError();
+        const bool canceled = m_modelStatus.cancelRequested;
         m_model = nullptr;
+        m_modelStatus = {};
         QString failure;
-        if (state != QProcess::NormalExit || code != 0) {
+        if (canceled) {
+            failure = QStringLiteral("Semantic model download canceled");
+        } else if (state != QProcess::NormalExit || code != 0) {
             failure = QString::fromUtf8(m_modelError).trimmed().left(240);
             if (failure.isEmpty()) failure = QStringLiteral("exit code %1").arg(code);
         }
+        emit statusChanged(status());
         emit semanticModelFinished(failure);
     });
     connect(process,&QProcess::errorOccurred,this,[this,process](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart && m_model == process) { m_model = nullptr; emit semanticModelFinished(process->errorString()); }
+        if (error == QProcess::FailedToStart && m_model == process) {
+            m_model = nullptr;
+            m_modelStatus = {};
+            emit statusChanged(status());
+            emit semanticModelFinished(process->errorString());
+        }
     });
     process->setProgram(binary);
     process->setArguments({QStringLiteral("features"),QStringLiteral("model"),QStringLiteral("download"),QStringLiteral("--state"),m_settings.path(),
                            QStringLiteral("--features"),m_featuresPath,QStringLiteral("--components"),components,QStringLiteral("--progress=jsonl")});
-    emit notice(QStringLiteral("Starting semantic model download…"), 0);
+    emit statusChanged(status());
+    emit notice(QStringLiteral("Starting semantic model download..."), 0);
     emit semanticModelProgress({});
     process->start();
 }

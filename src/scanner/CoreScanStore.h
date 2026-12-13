@@ -4,11 +4,14 @@
 #include "scanner/ScanStore.h"
 
 #include <QPointer>
+#include <QVector>
 
 #include <atomic>
+#include <optional>
 #include <unordered_map>
 
 class Database;
+class QTimer;
 
 // ScanService owns this adapter on the runtime thread. Each producer gates its
 // next delivery on a receipt from the selected generation's Core writer.
@@ -17,6 +20,7 @@ public:
     CoreScanStore(muzaiten::domain::CorePath path, Database &configuration);
 
     void bind(muzaiten::domain::DomainCoordinator &owner);
+    void refreshPendingCount() const;
     void setRootAvailableCallback(std::function<void()> callback) { m_onRootAvailable = std::move(callback); }
     bool ownsFilePlacements() const override { return true; }
     qint64 committedCaptures(quint64 run) const override;
@@ -24,7 +28,8 @@ public:
     void cancelRun(quint64 run) override;
     QVector<ScanRoot> enabledRoots() const override;
     QStringList pendingPaths(const QString &, int) const override { return {}; }
-    int pendingCount() const override { return 0; }
+    int pendingCount() const override;
+    void clearPendingFill(std::function<void(bool ok, QString error)> done) override;
     std::expected<QHash<QString, TrackFingerprint>, QString> fingerprints(const QString &) const override;
     void beginSession() override { m_contentBudget = std::make_shared<std::atomic_uint64_t>(0); }
     void endSession() override { m_contentBudget.reset(); }
@@ -59,7 +64,11 @@ private:
     void defer(quint64 run, const std::shared_ptr<ScanDelivery> &delivery,
         muzaiten::domain::FileCaptureTarget target);
     void reconcileEvidence();
-    void settleBindingsAtCut(quint64 run, bool retry, std::function<void()> done);
+    void settleBindingsAtCut(quint64 run, int remainingRetries, std::function<void()> done);
+    void finishBindingPass(bool emitNotices, bool hadError, QString errorMsg, bool changeLimited, bool pending,
+                           std::function<void()> done);
+    void scheduleTracksFlush();
+    void flushCommittedTracks(std::optional<quint64> onlyRun = std::nullopt);
     bool enabled(const QString &rule) const;
     void refuse(quint64 run, const std::shared_ptr<ScanDelivery> &delivery, QString error);
 
@@ -72,7 +81,16 @@ private:
     std::unordered_map<std::string, std::optional<ScanFileChange>> m_revalidatedChanges;
     bool m_rootChanged = false;
     bool m_rootChangeUnavailable = false;
-    QHash<quint64, Request> m_inFlight;
+    quint64 m_nextRequestToken = 0;
+    QHash<quint64, QHash<quint64, Request>> m_inFlight;
+    QHash<quint64, QVector<Track>> m_bufferedTracks;
+    QTimer *m_tracksFlushTimer = nullptr;
+    mutable int m_pendingCount = 0;
+    mutable bool m_pendingCountKnown = false;
+    bool m_bindingInFlight = false;
+    bool m_bindingPending = false;
+    quint64 m_pendingBindingRun = 0;
+    QVector<std::function<void()>> m_bindingWaiters;
     struct CaptureCounts { qint64 committed = 0, deferred = 0; };
     QHash<quint64, CaptureCounts> m_counts;
     quint64 m_previousScan = 0, m_previousFill = 0;

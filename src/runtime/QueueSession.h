@@ -44,7 +44,8 @@ public:
     QString sourcePlaylistCoreId() const { return m_queueSourcePlaylistCoreId; }
     QString sourceName() const { return m_queueSourceName; }
     void setQueueIdentity(const QString &id, const QString &kind = QStringLiteral("queue"),
-                          qint64 playlistId = 0, const QString &name = {}, const QString &coreId = {});
+                          qint64 playlistId = 0, const QString &name = {}, const QString &coreId = {},
+                          bool preserveGenerated = false);
     using PlaylistLinks = QHash<QString, QString>; // Queue occurrence to backing playlist occurrence.
     const PlaylistLinks &playlistLinks() const { return m_playlistLinks; }
     void setPlaylistLinks(PlaylistLinks links);
@@ -116,7 +117,7 @@ public:
     void pushQueueSnapshotToBacklog(const QJsonObject &snapshot);
     void pushCurrentQueueToBacklog(const QString &, const QString & = {});
     void snapshotCurrentQueueAsPrevious(const QString & = {});
-    void markQueueAsSpontaneous(const QString & = {});
+    void markQueueAsSpontaneous(const QString &id = {}, bool preserveGenerated = true);
     void setServiceRoutingProvider(std::function<std::shared_ptr<const ServiceRoutingTable>()> routing)
     { m_serviceRouting = std::move(routing); }
     void serviceRoutingChanged();

@@ -44,6 +44,9 @@ public:
     bool running() const;
     bool scanning() const;
     bool idle() const;
+    int pendingFillCount() const;
+    bool fillPaused() const;
+    bool settling() const;
     void startScan(const QString &root, int rootId = 0);
     void scanEnabledSourceDirectories(bool force = false);
     void scanSourceRoots(QVector<ScanRoot> roots, bool force = false);
@@ -52,6 +55,8 @@ public:
     void ensureDirectoryScanned(const QString &directory);
     void setLocalSource(bool local);
     void pumpMetadataFill();
+    void resumeFill();
+    void discardPendingFill(std::function<void(bool ok, QString error)> done = {});
     void cancel();
     void shutdown();
 signals:
@@ -63,9 +68,13 @@ signals:
     void libraryChanged();
     void playlistsChanged();
     void busyChanged(bool busy);
+    void fillStateChanged();
     void stopped();
     void notice(QString message, int timeoutMs);
 private:
+    void cancelInternal(bool userInitiated);
+    void setFillPausedPersisted(bool paused);
+    void setSettling(bool settling);
     void beginSession();
     void endSessionIfIdle();
     void startNext();
@@ -98,6 +107,8 @@ private:
     bool m_session = false;
     // A scan with unobserved paths cannot hand them to an automatic fill.
     bool m_pauseFill = false;
+    bool m_persistedFillPaused = false;
+    bool m_settling = false;
     bool m_continueFill = false;
     qint64 m_deferredInSession = 0;
     bool m_stopping = false;

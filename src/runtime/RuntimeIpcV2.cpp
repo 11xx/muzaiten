@@ -1664,6 +1664,8 @@ RuntimeIpcV2::RuntimeIpcV2(AppCore &core, QObject *parent)
 RuntimeIpcV2::~RuntimeIpcV2()
 {
     m_shuttingDown = true;
+    if (m_libraryChangedTimer != nullptr) m_libraryChangedTimer->stop();
+    m_libraryChangedPending = false;
     cancelAllSignIns();
     closeAllCatalogueRoutes();
     if (m_searchWorker != nullptr) {
@@ -1978,15 +1980,34 @@ void RuntimeIpcV2::wireSignals()
     }
     if (m_core.m_scanService != nullptr) {
         connect(m_core.m_scanService, &ScanService::busyChanged, this, [this](bool busy) {
-            if (!busy) m_lastScanProgress.reset();
+            if (!busy) {
+                m_lastScanProgress.reset();
+                if (m_libraryChangedPending) flushLibraryChanged();
+            }
+            const QJsonObject jobs = m_core.ipcActiveJobsJson();
             publishDomainEvent(QStringLiteral("library"),
                                {QStringLiteral("scan_busy"), QStringLiteral("active_jobs")}, {
                 {QStringLiteral("running"), busy},
-                {QStringLiteral("active_jobs"), m_core.ipcActiveJobsJson()},
+                {QStringLiteral("scan_pending_fill_count"), jobs.value(QStringLiteral("scan_pending_fill_count"))},
+                {QStringLiteral("scan_fill_paused"), jobs.value(QStringLiteral("scan_fill_paused"))},
+                {QStringLiteral("scan_settling"), jobs.value(QStringLiteral("scan_settling"))},
+                {QStringLiteral("active_jobs"), jobs},
+            });
+        });
+        connect(m_core.m_scanService, &ScanService::fillStateChanged, this, [this] {
+            const QJsonObject jobs = m_core.ipcActiveJobsJson();
+            publishDomainEvent(QStringLiteral("library"),
+                               {QStringLiteral("scan_busy"), QStringLiteral("active_jobs")}, {
+                {QStringLiteral("running"), m_core.m_scanService->running()},
+                {QStringLiteral("scan_pending_fill_count"), jobs.value(QStringLiteral("scan_pending_fill_count"))},
+                {QStringLiteral("scan_fill_paused"), jobs.value(QStringLiteral("scan_fill_paused"))},
+                {QStringLiteral("scan_settling"), jobs.value(QStringLiteral("scan_settling"))},
+                {QStringLiteral("active_jobs"), jobs},
             });
         });
         connect(m_core.m_scanService, &ScanService::progress, this, [this](ScanProgress value) {
             m_lastScanProgress = value;
+            const QJsonObject jobs = m_core.ipcActiveJobsJson();
             publishDomainEvent(QStringLiteral("library"),
                                {QStringLiteral("scan_progress"), QStringLiteral("active_jobs")}, {
                 {QStringLiteral("scan_progress"), QJsonObject{
@@ -1997,12 +2018,17 @@ void RuntimeIpcV2::wireSignals()
                     {QStringLiteral("phase"), value.phase},
                     {QStringLiteral("background"), value.background},
                 }},
-                {QStringLiteral("active_jobs"), m_core.ipcActiveJobsJson()},
+                {QStringLiteral("scan_pending_fill_count"), jobs.value(QStringLiteral("scan_pending_fill_count"))},
+                {QStringLiteral("scan_fill_paused"), jobs.value(QStringLiteral("scan_fill_paused"))},
+                {QStringLiteral("scan_settling"), jobs.value(QStringLiteral("scan_settling"))},
+                {QStringLiteral("active_jobs"), jobs},
             });
         });
         connect(m_core.m_scanService, &ScanService::finished, this, [this](ScanOutcome value) {
             m_lastScanOutcome = value;
             m_lastScanProgress.reset();
+            if (m_libraryChangedPending) flushLibraryChanged();
+            const QJsonObject jobs = m_core.ipcActiveJobsJson();
             publishDomainEvent(QStringLiteral("library"),
                                {QStringLiteral("scan_finished"), QStringLiteral("active_jobs")}, {
                 {QStringLiteral("scan_outcome"), QJsonObject{
@@ -2013,7 +2039,10 @@ void RuntimeIpcV2::wireSignals()
                     {QStringLiteral("background"), value.background},
                     {QStringLiteral("error"), value.error},
                 }},
-                {QStringLiteral("active_jobs"), m_core.ipcActiveJobsJson()},
+                {QStringLiteral("scan_pending_fill_count"), jobs.value(QStringLiteral("scan_pending_fill_count"))},
+                {QStringLiteral("scan_fill_paused"), jobs.value(QStringLiteral("scan_fill_paused"))},
+                {QStringLiteral("scan_settling"), jobs.value(QStringLiteral("scan_settling"))},
+                {QStringLiteral("active_jobs"), jobs},
             });
         });
         connect(m_core.m_scanService, &ScanService::libraryChanged, this, &RuntimeIpcV2::notifyLibraryChanged);
@@ -2265,7 +2294,14 @@ void RuntimeIpcV2::wireSignals()
             {QStringLiteral("queue_continuation_kind"), m_core.queueContinuationKind()},
             {QStringLiteral("queue_can_generate"), m_core.queueCanGenerate()},
             {QStringLiteral("queue_autoplay_source"), m_core.queueAutoplaySource()},
+            {QStringLiteral("queue_generated_start_index"), m_core.queueGeneratedStartIndex()},
             {QStringLiteral("status"), m_core.ipcStatus()},
+        });
+    });
+    connect(&m_core, &AppCore::featureIndexMaintenanceStarted, this, [this] {
+        publishDomainEvent(QStringLiteral("library"),
+                           {QStringLiteral("analysis"), QStringLiteral("active_jobs")}, {
+            {QStringLiteral("active_jobs"), m_core.ipcActiveJobsJson()},
         });
     });
     connect(&m_core, &AppCore::featureIndexMaintenanceFinished, this, [this] {
@@ -2363,6 +2399,8 @@ void RuntimeIpcV2::beginShutdown(std::function<void()> done)
         return;
     }
     m_shuttingDown = true;
+    if (m_libraryChangedTimer != nullptr) m_libraryChangedTimer->stop();
+    m_libraryChangedPending = false;
     cancelAllSignIns();
     closeAllCatalogueRoutes();
     m_pendingSearchQueries.clear();
@@ -2535,8 +2573,11 @@ QString RuntimeIpcV2::searchIndexStateName() const
     return QStringLiteral("cold");
 }
 
-void RuntimeIpcV2::notifyLibraryChanged()
+void RuntimeIpcV2::flushLibraryChanged()
 {
+    if (m_libraryChangedTimer != nullptr) m_libraryChangedTimer->stop();
+    m_libraryChangedPending = false;
+    if (m_shuttingDown) return;
     ++m_libraryRevision;
     m_localArtworkMisses.clear();
     m_extensionArtworkMisses.clear();
@@ -2547,6 +2588,37 @@ void RuntimeIpcV2::notifyLibraryChanged()
     publishDomainEvent(QStringLiteral("library"), {QStringLiteral("library")}, {
         {QStringLiteral("library_revision"), static_cast<qint64>(m_libraryRevision)},
     });
+}
+
+void RuntimeIpcV2::notifyLibraryChanged()
+{
+    if (m_shuttingDown) return;
+    if (m_core.m_scanService != nullptr && m_core.m_scanService->running()) {
+        m_libraryChangedPending = true;
+        if (m_libraryChangedTimer == nullptr) {
+            m_libraryChangedTimer = new QTimer(this);
+            m_libraryChangedTimer->setSingleShot(true);
+            m_libraryChangedTimer->setInterval(500);
+            connect(m_libraryChangedTimer, &QTimer::timeout, this, &RuntimeIpcV2::flushLibraryChanged);
+        }
+        if (!m_libraryChangedTimer->isActive()) {
+            m_libraryChangedTimer->start();
+        }
+        return;
+    }
+    flushLibraryChanged();
+}
+
+std::pair<QObject *, Async::Revision> RuntimeIpcV2::acquireLibraryReadSlot(LibraryReadKind kind)
+{
+    const quint64 clientId = m_core.m_ipc != nullptr ? m_core.m_ipc->currentIpcClientId() : 0;
+    const auto key = qMakePair(clientId, static_cast<int>(kind));
+    auto &slot = m_libraryReadSlots[key];
+    if (!slot.context) {
+        slot.context = new QObject(this);
+    }
+    const Async::Revision rev = ++slot.revision;
+    return {slot.context.data(), rev};
 }
 
 void RuntimeIpcV2::notifyCurrentTrackChanged(const Track &track)
@@ -2838,6 +2910,8 @@ std::optional<QJsonObject> RuntimeIpcV2::dispatch(const QString &command, const 
     if (command == QLatin1String("library-scan-start")) return handleLibraryScanStart(args);
     if (command == QLatin1String("library-scan-status")) return handleLibraryScanStatus();
     if (command == QLatin1String("library-scan-cancel")) return handleLibraryScanCancel();
+    if (command == QLatin1String("library-scan-resume")) return handleLibraryScanResume();
+    if (command == QLatin1String("library-scan-discard")) return handleLibraryScanDiscard();
 
     // Search
     if (command == QLatin1String("search-query")) return handleSearchQuery(args, /*legacyShape=*/false);
@@ -3090,16 +3164,19 @@ QJsonObject RuntimeIpcV2::handleLibraryArtists(const QJsonObject &args)
     };
 
     auto *reader = ensureLibraryReader();
-    auto *ctx = new QObject(this);
+    auto [ctx, readRevision] = acquireLibraryReadSlot(LibraryReadKind::Artists);
     if (reader->readsLocalCatalogue()) {
         LibraryReader::CatalogueQuery query;
         query.page = LibraryReader::CatalogueQuery::Page::Artists;
         query.groupMode = mode;
         query.showPlaceholders = args.value(QStringLiteral("show_placeholders")).toBool(
             m_core.m_state->setting(QStringLiteral("scan.guessedPlaceholders"), QStringLiteral("0")) == QLatin1String("1"));
-        reader->localCatalogue(ctx, 1, std::move(query),
-            [ctx, finish = std::move(finish), sharedReply](Async::Result<LibraryReader::CatalogueRows> res) mutable {
-                ctx->deleteLater();
+        reader->localCatalogue(ctx, readRevision, std::move(query),
+            [finish = std::move(finish), sharedReply](Async::Result<LibraryReader::CatalogueRows> res) mutable {
+                if (res.status == Async::Status::Superseded) {
+                    if (*sharedReply) (*sharedReply)(makeError(QStringLiteral("Request superseded by a newer library query"), QStringLiteral("superseded")));
+                    return;
+                }
                 if (!res.ok() || !res.value) {
                     if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Library read failed") : res.error.message));
                     return;
@@ -3109,7 +3186,7 @@ QJsonObject RuntimeIpcV2::handleLibraryArtists(const QJsonObject &args)
         return {};
     }
 
-    reader->read(ctx, 1,
+    reader->read(ctx, readRevision,
         [mode](LibraryReader::Stores &stores) -> QVector<Artist> {
             if (mode == BrowseGroupMode::AlbumArtist || mode == BrowseGroupMode::AlbumArtistCombined) {
                 return stores.library.albumArtists();
@@ -3137,8 +3214,11 @@ QJsonObject RuntimeIpcV2::handleLibraryArtists(const QJsonObject &args)
             }
             return out;
         },
-        [ctx, finish = std::move(finish), sharedReply](Async::Result<QVector<Artist>> res) mutable {
-            ctx->deleteLater();
+        [finish = std::move(finish), sharedReply](Async::Result<QVector<Artist>> res) mutable {
+            if (res.status == Async::Status::Superseded) {
+                if (*sharedReply) (*sharedReply)(makeError(QStringLiteral("Request superseded by a newer library query"), QStringLiteral("superseded")));
+                return;
+            }
             if (!res.ok() || !res.value) {
                 if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Library read failed") : res.error.message));
                 return;
@@ -3214,7 +3294,7 @@ QJsonObject RuntimeIpcV2::handleLibraryAlbums(const QJsonObject &args)
     };
 
     auto *reader = ensureLibraryReader();
-    auto *ctx = new QObject(this);
+    auto [ctx, readRevision] = acquireLibraryReadSlot(LibraryReadKind::Albums);
     if (reader->readsLocalCatalogue()) {
         LibraryReader::CatalogueQuery query;
         query.page = LibraryReader::CatalogueQuery::Page::Albums;
@@ -3230,9 +3310,12 @@ QJsonObject RuntimeIpcV2::handleLibraryAlbums(const QJsonObject &args)
         query.sortField = field;
         query.sortDescending = descending;
         query.reverseGroups = reverseGroups;
-        reader->localCatalogue(ctx, 1, std::move(query),
-            [revision = m_libraryRevision, ctx, finish = std::move(finish), sharedReply, offset, limit](Async::Result<LibraryReader::CatalogueRows> res) mutable {
-                ctx->deleteLater();
+        reader->localCatalogue(ctx, readRevision, std::move(query),
+            [revision = m_libraryRevision, finish = std::move(finish), sharedReply, offset, limit](Async::Result<LibraryReader::CatalogueRows> res) mutable {
+                if (res.status == Async::Status::Superseded) {
+                    if (*sharedReply) (*sharedReply)(makeError(QStringLiteral("Request superseded by a newer library query"), QStringLiteral("superseded")));
+                    return;
+                }
                 if (!res.ok() || !res.value) {
                     if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Library read failed") : res.error.message));
                     return;
@@ -3274,7 +3357,7 @@ QJsonObject RuntimeIpcV2::handleLibraryAlbums(const QJsonObject &args)
         return {};
     }
 
-    reader->read(ctx, 1,
+    reader->read(ctx, readRevision,
         [artist, mode](LibraryReader::Stores &stores) -> QVector<AlbumRow> {
             QVector<AlbumRow> rows;
             if (artist.isEmpty()) {
@@ -3337,8 +3420,11 @@ QJsonObject RuntimeIpcV2::handleLibraryAlbums(const QJsonObject &args)
             }
             return rows;
         },
-        [ctx, finish = std::move(finish), sharedReply](Async::Result<QVector<AlbumRow>> res) mutable {
-            ctx->deleteLater();
+        [finish = std::move(finish), sharedReply](Async::Result<QVector<AlbumRow>> res) mutable {
+            if (res.status == Async::Status::Superseded) {
+                if (*sharedReply) (*sharedReply)(makeError(QStringLiteral("Request superseded by a newer library query"), QStringLiteral("superseded")));
+                return;
+            }
             if (!res.ok() || !res.value) {
                 if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Library read failed") : res.error.message));
                 return;
@@ -3431,11 +3517,13 @@ QJsonObject RuntimeIpcV2::handleLibraryTracks(const QJsonObject &args)
     };
 
     auto *reader = ensureLibraryReader();
-    auto *reqCtx = new QObject(this);
+    const QByteArray sourceFile = args.value(QStringLiteral("source_file")).toString().toUtf8();
+    auto [reqCtx, readRevision] = acquireLibraryReadSlot(
+        sourceFile.isEmpty() ? LibraryReadKind::Tracks : LibraryReadKind::TrackSource);
     if (reader->readsLocalCatalogue()) {
         LibraryReader::CatalogueQuery query;
         query.page = LibraryReader::CatalogueQuery::Page::Tracks;
-        query.sourceFile = args.value(QStringLiteral("source_file")).toString().toUtf8();
+        query.sourceFile = sourceFile;
         query.artist = artist;
         query.albums = albums;
         query.groupMode = mode;
@@ -3448,9 +3536,12 @@ QJsonObject RuntimeIpcV2::handleLibraryTracks(const QJsonObject &args)
         query.filter = filter;
         query.sortField = field;
         query.sortDescending = descending;
-        reader->localCatalogue(reqCtx, 1, std::move(query),
-            [this, reqCtx, finish = std::move(finish), sharedReply, offset, limit](Async::Result<LibraryReader::CatalogueRows> res) mutable {
-                reqCtx->deleteLater();
+        reader->localCatalogue(reqCtx, readRevision, std::move(query),
+            [this, finish = std::move(finish), sharedReply, offset, limit](Async::Result<LibraryReader::CatalogueRows> res) mutable {
+                if (res.status == Async::Status::Superseded) {
+                    if (*sharedReply) (*sharedReply)(makeError(QStringLiteral("Request superseded by a newer library query"), QStringLiteral("superseded")));
+                    return;
+                }
                 if (!res.ok() || !res.value) {
                     if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Library read failed") : res.error.message));
                     return;
@@ -3484,7 +3575,7 @@ QJsonObject RuntimeIpcV2::handleLibraryTracks(const QJsonObject &args)
         return {};
     }
 
-    reader->read(reqCtx, 1,
+    reader->read(reqCtx, readRevision,
         [artist, albums, mode](LibraryReader::Stores &stores) -> TrackPage {
             TrackPage page;
             if (artist.isEmpty()) {
@@ -3504,8 +3595,11 @@ QJsonObject RuntimeIpcV2::handleLibraryTracks(const QJsonObject &args)
             page.noLearn = stores.library.flaggedPaths(Database::TrackFlag::NoLearn);
             return page;
         },
-        [reqCtx, finish = std::move(finish), sharedReply](Async::Result<TrackPage> res) mutable {
-            reqCtx->deleteLater();
+        [finish = std::move(finish), sharedReply](Async::Result<TrackPage> res) mutable {
+            if (res.status == Async::Status::Superseded) {
+                if (*sharedReply) (*sharedReply)(makeError(QStringLiteral("Request superseded by a newer library query"), QStringLiteral("superseded")));
+                return;
+            }
             if (!res.ok() || !res.value) {
                 if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Library read failed") : res.error.message));
                 return;
@@ -4438,8 +4532,10 @@ QJsonObject RuntimeIpcV2::handleMpdSource(const QJsonObject &args)
         if (!directory.isUndefined()) settings.setSetting(QStringLiteral("mpd.musicDirectory"), request.musicDirectory);
         if (!password.isUndefined()) settings.setSetting(QStringLiteral("mpd.password"), request.password);
         if (action == QLatin1String("import")) service.importMpd(request);
+    } else if (action == QLatin1String("cancel")) {
+        service.cancelMpd();
     } else if (action != QLatin1String("status")) {
-        return makeError(QStringLiteral("Choose status, settings, or import"), QStringLiteral("invalid-request"));
+        return makeError(QStringLiteral("Choose status, settings, import, or cancel"), QStringLiteral("invalid-request"));
     }
     return {
         {QStringLiteral("host"), request.host}, {QStringLiteral("port"), request.port},
@@ -4510,7 +4606,7 @@ QJsonObject RuntimeIpcV2::handleLibraryScanStart(const QJsonObject &args)
     const QString root = args.value(QStringLiteral("root")).toString().trimmed();
     const int rootId = args.value(QStringLiteral("root_id")).toInt(0);
     const bool force = args.value(QStringLiteral("force")).toBool(false);
-    if (m_core.m_scanService->running() || m_core.m_scanService->scanning()) {
+    if (m_core.m_scanService->scanning()) {
         return {
             {QStringLiteral("started"), false},
             {QStringLiteral("running"), m_core.m_scanService->running()},
@@ -4572,10 +4668,15 @@ QJsonObject RuntimeIpcV2::handleLibraryScanStatus()
     const bool running = m_core.m_scanService != nullptr && m_core.m_scanService->running();
     const bool scanning = m_core.m_scanService != nullptr && m_core.m_scanService->scanning();
     const bool idle = m_core.m_scanService == nullptr || m_core.m_scanService->idle();
+    const QJsonObject jobs = m_core.ipcActiveJobsJson();
     QJsonObject out{
         {QStringLiteral("running"), running},
         {QStringLiteral("scanning"), scanning},
         {QStringLiteral("idle"), idle},
+        {QStringLiteral("scan_pending_fill_count"), jobs.value(QStringLiteral("scan_pending_fill_count"))},
+        {QStringLiteral("scan_fill_paused"), jobs.value(QStringLiteral("scan_fill_paused"))},
+        {QStringLiteral("scan_settling"), jobs.value(QStringLiteral("scan_settling"))},
+        {QStringLiteral("active_jobs"), jobs},
         {QStringLiteral("revision"), static_cast<qint64>(m_libraryRevision)},
     };
     if (m_lastScanProgress) {
@@ -4614,7 +4715,51 @@ QJsonObject RuntimeIpcV2::handleLibraryScanCancel()
     return {
         {QStringLiteral("canceled"), true},
         {QStringLiteral("running"), m_core.m_scanService->running()},
+        {QStringLiteral("active_jobs"), m_core.ipcActiveJobsJson()},
     };
+}
+
+QJsonObject RuntimeIpcV2::handleLibraryScanResume()
+{
+    if (m_core.m_scanService == nullptr) {
+        return makeError(QStringLiteral("Scan service is unavailable"));
+    }
+    m_core.m_scanService->resumeFill();
+    return {
+        {QStringLiteral("running"), m_core.m_scanService->running()},
+        {QStringLiteral("active_jobs"), m_core.ipcActiveJobsJson()},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handleLibraryScanDiscard()
+{
+    if (m_core.m_scanService == nullptr) {
+        return makeError(QStringLiteral("Scan service is unavailable"));
+    }
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        // Direct non-IPC call fallback (e.g. unit test calling dispatch directly).
+        std::optional<QJsonObject> syncResult;
+        m_core.m_scanService->discardPendingFill([this, &syncResult](bool ok, const QString &error) {
+            syncResult = ok
+                ? QJsonObject{{QStringLiteral("active_jobs"), m_core.ipcActiveJobsJson()}}
+                : makeError(error.isEmpty() ? QStringLiteral("Could not discard pending metadata fill") : error);
+        });
+        return syncResult.value_or(QJsonObject{{QStringLiteral("active_jobs"), m_core.ipcActiveJobsJson()}});
+    }
+    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+    m_core.m_scanService->discardPendingFill([this, sharedReply](bool ok, const QString &error) {
+        if (!*sharedReply) return;
+        if (!ok) {
+            (*sharedReply)(makeError(error.isEmpty() ? QStringLiteral("Could not discard pending metadata fill") : error));
+            return;
+        }
+        (*sharedReply)({
+            {QStringLiteral("active_jobs"), m_core.ipcActiveJobsJson()},
+        });
+    });
+    return {};
 }
 
 // ============================================================================
@@ -4955,7 +5100,10 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
             return buildArtworkReply(false, {}, 0, 0, {}, delivery, isCurrentTrack, currentIdentity,
                                      QStringLiteral("definitive_missing"));
         }
-        auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+        const auto deferCat = isCurrentTrack
+            ? IpcServer::DeferCategory::Interactive
+            : IpcServer::DeferCategory::BulkArtwork;
+        auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply(deferCat) : IpcServer::Reply{};
         if (!reply) {
             if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
@@ -5018,7 +5166,10 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
             return buildArtworkReply(false, {}, 0, 0, {}, delivery, isCurrentTrack, currentIdentity,
                                      QStringLiteral("definitive_missing"));
         }
-        auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+        const auto deferCat = isCurrentTrack
+            ? IpcServer::DeferCategory::Interactive
+            : IpcServer::DeferCategory::BulkArtwork;
+        auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply(deferCat) : IpcServer::Reply{};
         if (!reply) {
             if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
@@ -5577,6 +5728,7 @@ QJsonObject RuntimeIpcV2::handleQueueLoadMore(const QJsonObject &args)
         {QStringLiteral("queue_continuation_kind"), m_core.queueContinuationKind()},
         {QStringLiteral("queue_can_generate"), m_core.queueCanGenerate()},
         {QStringLiteral("queue_autoplay_source"), m_core.queueAutoplaySource()},
+        {QStringLiteral("queue_generated_start_index"), m_core.queueGeneratedStartIndex()},
         {QStringLiteral("has_more"), m_core.dynamicQueueHasMore()},
         {QStringLiteral("loading"), m_core.dynamicQueueLoading()},
         {QStringLiteral("generated"), m_core.dynamicQueueIsGenerated()},
@@ -10128,7 +10280,7 @@ QJsonObject RuntimeIpcV2::backfillStatusJson() const
         progress = std::clamp(num / static_cast<double>(bf.totalListens), 0.0, 1.0);
     }
     return {
-        {QStringLiteral("running"), bf.running},
+        {QStringLiteral("running"), bf.running || m_core.m_backfillCredentialPending},
         {QStringLiteral("service"), bf.service},
         {QStringLiteral("progress"), progress},
         {QStringLiteral("imported"), imported},
@@ -11315,6 +11467,13 @@ QJsonObject RuntimeIpcV2::handleTrackFlagsSet(const QJsonObject &args)
 void RuntimeIpcV2::onClientDisconnected(quint64 clientId)
 {
     if (clientId == 0) return;
+    for (int kind = 0; kind <= static_cast<int>(LibraryReadKind::TrackSource); ++kind) {
+        auto it = m_libraryReadSlots.find(qMakePair(clientId, kind));
+        if (it != m_libraryReadSlots.end()) {
+            if (it->context) delete it->context;
+            m_libraryReadSlots.erase(it);
+        }
+    }
     cancelClientSignIns(clientId);
     QVector<QUuid> toClose;
     for (auto it = m_catalogueRoutes.cbegin(); it != m_catalogueRoutes.cend(); ++it) {

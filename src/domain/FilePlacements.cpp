@@ -257,6 +257,20 @@ std::optional<PendingFileRead> pendingFileRead(const Database &db, std::string_v
     return {};
 }
 
+int pendingFileCount(const Database &db)
+{
+    Query row(db, "SELECT COUNT(*) FROM ops_file_placement WHERE present=1 AND pending=1");
+    if (!row.next()) return 0;
+    return static_cast<int>(std::clamp<RowId>(row.integer(0), 0, std::numeric_limits<int>::max()));
+}
+
+bool clearPendingFileCaptures(const Database &db, const std::function<bool()> &cancelled)
+{
+    if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Clear pending file captures cancelled");
+    write(db, "UPDATE ops_file_placement SET pending=0 WHERE present=1 AND pending=1");
+    return sqlite3_changes(db.get()) > 0;
+}
+
 void verifyPlacementRoot(const Database &db, const UpdateFilePlacements &command)
 {
     if (!command.enumeratedRoot) return;

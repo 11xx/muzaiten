@@ -397,6 +397,7 @@ public:
 
     CoreResult<std::vector<PendingFileRead>> pendingFileReads(std::string_view directory, unsigned limit) const;
     CoreResult<std::optional<PendingFileRead>> pendingFileRead(std::string_view absolutePath) const;
+    CoreResult<int> pendingFileCount() const;
 
     // Views passed to the visitor are valid only for the duration of the callback.
     // A missing scope means no source directories are configured.

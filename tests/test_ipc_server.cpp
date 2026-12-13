@@ -71,6 +71,7 @@ private slots:
     void multiplexedRequestsBypassHeadOfLineBlockingAndPreserveFifo();
     void headOfLineLargeReplySucceedsWhileOutOfOrderAndBackloggedEvict();
     void refusedDeferReplyReturnsEmptyCallable();
+    void bulkArtworkDeferCapReservesInteractiveSlots();
     void profileLockCoordinatesWithRuntimeListener();
     void desktopRemoteLockCoexistsWithProfileLockAndBlocksSecondDesktop();
 
@@ -595,6 +596,84 @@ void IpcServerTest::refusedDeferReplyReturnsEmptyCallable()
     QCOMPARE(QJsonDocument::fromJson(lines[2]).object().value(QStringLiteral("code")).toString(),
              QStringLiteral("client-backpressure"));
     QCOMPARE(sideEffects, 2);
+}
+
+void IpcServerTest::bulkArtworkDeferCapReservesInteractiveSlots()
+{
+    IpcServer::ClientLimits limits = m_server->limits();
+    limits.maxPendingDeferredReplies = 8;
+    limits.maxPendingArtworkDeferredReplies = 3;
+    m_server->setLimits(limits);
+
+    QVector<IpcServer::Reply> artReplies;
+    QVector<IpcServer::Reply> interactiveReplies;
+    m_server->setHandler([this, &artReplies, &interactiveReplies](const QString &command, const QJsonObject &) -> QJsonObject {
+        if (command == QLatin1String("art")) {
+            auto reply = m_server->deferReply(IpcServer::DeferCategory::BulkArtwork);
+            if (!reply) return {};
+            artReplies.push_back(std::move(reply));
+            return {};
+        }
+        if (command == QLatin1String("interactive")) {
+            auto reply = m_server->deferReply(IpcServer::DeferCategory::Interactive);
+            if (!reply) return {};
+            interactiveReplies.push_back(std::move(reply));
+            return {};
+        }
+        return {};
+    });
+
+    QLocalSocket socket;
+    socket.connectToServer(m_path);
+    QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+
+    // Saturate the bulk artwork cap (3) and trigger 1 backpressured artwork refusal,
+    // then immediately send 5 interactive deferred requests (fills remaining 5 of 8 slots).
+    QByteArray batch;
+    for (int i = 1; i <= 4; ++i) {
+        batch += QStringLiteral(R"({"command":"art","request_id":%1})" "\n").arg(i).toUtf8();
+    }
+    for (int i = 10; i < 15; ++i) {
+        batch += QStringLiteral(R"({"command":"interactive","request_id":%1})" "\n").arg(i).toUtf8();
+    }
+    socket.write(batch);
+
+    QVERIFY(QTest::qWaitFor([&] {
+        return artReplies.size() == 3 && interactiveReplies.size() == 5
+            && m_server->stats().refusedDeferredReplies == 1;
+    }, 2000));
+
+    // The 4th artwork request already replied immediately with client-backpressure.
+    QByteArray data;
+    QVERIFY(QTest::qWaitFor([&] {
+        data += socket.readAll();
+        return data.count('\n') >= 1;
+    }, 2000));
+    const QJsonObject refused = QJsonDocument::fromJson(data.split('\n').first()).object();
+    QCOMPARE(refused.value(QStringLiteral("ok")).toBool(), false);
+    QCOMPARE(refused.value(QStringLiteral("code")).toString(), QStringLiteral("client-backpressure"));
+    QCOMPARE(refused.value(QStringLiteral("request_id")).toInt(), 4);
+
+    // Answer all interactive & artwork replies; verify slots drain cleanly and bulk artwork works again.
+    for (int i = 0; i < interactiveReplies.size(); ++i) {
+        interactiveReplies[i]({{QStringLiteral("kind"), QStringLiteral("interactive")}, {QStringLiteral("idx"), i}});
+    }
+    for (int i = 0; i < artReplies.size(); ++i) {
+        artReplies[i]({{QStringLiteral("kind"), QStringLiteral("art")}, {QStringLiteral("idx"), i}});
+    }
+    QVERIFY(QTest::qWaitFor([&] {
+        data += socket.readAll();
+        return data.count('\n') >= 9;
+    }, 2000));
+    artReplies.clear();
+
+    socket.write(R"({"command":"art","request_id":99})" "\n");
+    QVERIFY(QTest::qWaitFor([&] { return artReplies.size() == 1; }, 2000));
+    artReplies[0]({{QStringLiteral("kind"), QStringLiteral("art-after-drain")}});
+    QVERIFY(QTest::qWaitFor([&] {
+        data += socket.readAll();
+        return data.count('\n') >= 10;
+    }, 2000));
 }
 
 void IpcServerTest::profileLockCoordinatesWithRuntimeListener()

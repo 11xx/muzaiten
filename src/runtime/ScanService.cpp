@@ -13,6 +13,8 @@
 ScanService::ScanService(std::unique_ptr<ScanStore> store, SettingsStore &settings, QObject *parent)
     : QObject(parent), m_store(std::move(store)), m_settings(settings)
 {
+    m_persistedFillPaused = m_settings.setting(QStringLiteral("scan.fillPaused"), QStringLiteral("0")) == QLatin1String("1");
+    m_pauseFill = m_persistedFillPaused;
     connect(m_store.get(), &ScanStore::bindingNotice, this, [this](const QString &message) { emit notice(message, 5000); });
     connect(m_store.get(), &ScanStore::stopped, this, &ScanService::stopped);
     connect(m_store.get(), &ScanStore::placeholdersCommitted, this, &ScanService::libraryChanged);
@@ -44,6 +46,24 @@ ScanService::~ScanService() { Q_ASSERT(idle()); }
 bool ScanService::running() const { return m_scanThread || m_fillThread; }
 bool ScanService::scanning() const { return m_scanThread != nullptr; }
 bool ScanService::idle() const { return !running() && (!m_stopping || m_store->isStopped()); }
+int ScanService::pendingFillCount() const { return m_store ? std::max(0, m_store->pendingCount()) : 0; }
+bool ScanService::fillPaused() const { return m_persistedFillPaused; }
+bool ScanService::settling() const { return m_settling; }
+
+void ScanService::setFillPausedPersisted(bool paused)
+{
+    const bool changed = m_persistedFillPaused != paused;
+    m_persistedFillPaused = paused;
+    m_settings.setSetting(QStringLiteral("scan.fillPaused"), paused ? QStringLiteral("1") : QStringLiteral("0"));
+    if (changed) emit fillStateChanged();
+}
+
+void ScanService::setSettling(bool settling)
+{
+    if (m_settling == settling) return;
+    m_settling = settling;
+    emit fillStateChanged();
+}
 
 int ScanService::profile() const
 {
@@ -61,7 +81,12 @@ void ScanService::beginSession()
 void ScanService::endSessionIfIdle()
 {
     if (running()) return;
+    setSettling(false);
     if (m_session) { m_store->endSession(); m_session = false; }
+    if (m_persistedFillPaused && pendingFillCount() == 0) {
+        m_pauseFill = false;
+        setFillPausedPersisted(false);
+    }
     emit busyChanged(false);
     if (m_stopping) m_store->shutdown();
 }
@@ -85,6 +110,7 @@ void ScanService::scanSourceRoots(QVector<ScanRoot> roots, bool force)
     m_force = force;
     if (m_pendingRoots.isEmpty()) { emit notice(QStringLiteral("No scan-enabled source directories"), 5000); return; }
     m_pauseFill = false;
+    setFillPausedPersisted(false);
     startNext();
 }
 void ScanService::startNext()
@@ -95,7 +121,10 @@ void ScanService::startNext()
 }
 void ScanService::startScan(const QString &root, int rootId)
 {
-    if (!m_stopping && !m_scanThread) m_pauseFill = false;
+    if (!m_stopping && !m_scanThread) {
+        m_pauseFill = false;
+        setFillPausedPersisted(false);
+    }
     scanDirectory(root, rootId);
 }
 
@@ -144,6 +173,7 @@ void ScanService::scanDirectory(const QString &root, int rootId)
     connect(pipeline, &ScanPipeline::finished, this,
             [this, run, delivery = options.delivery, thread = QPointer<QThread>(thread)](qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled) {
         if (!canceled && m_incomplete.isEmpty()) m_store->reconcileAvailability(run, delivery);
+        setSettling(true);
         // A canceled producer can finish before its last submitted batch has
         // settled. Read its receipts before stamping the run and publishing it.
         m_store->whenCommitted([this, run, delivery, thread, enumerated, indexed, skipped, canceled] {
@@ -160,7 +190,7 @@ void ScanService::scanDirectory(const QString &root, int rootId)
                     availability);
             }
             m_store->whenCommitted([this, run, thread, enumerated, indexed, skipped, stopped] {
-                if (stopped && m_store->ownsFilePlacements()) m_pauseFill = true;
+                if (stopped) m_pauseFill = true;
                 m_store->settleBindings(run.id, !stopped && scanError().isEmpty() && m_incomplete.isEmpty(),
                     [this, run, thread, enumerated, indexed, skipped, stopped] {
                         const auto committed = m_store->ownsFilePlacements() ? m_store->committedCaptures(run.id) : indexed;
@@ -194,6 +224,7 @@ QString ScanService::scanError() const
 
 void ScanService::finishScan(const ScanStore::Run &run, qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled)
 {
+    setSettling(false);
     const QString error = scanError();
     const auto deferred = m_store->deferredCaptures(run.id);
     m_deferredInSession += deferred;
@@ -281,11 +312,48 @@ void ScanService::pumpMetadataFill()
 void ScanService::startMetadataFill(const QStringList &paths)
 {
     if (m_stopping || running() || paths.isEmpty()) return;
-    if (m_store->ownsFilePlacements()) {
-        m_fillError.clear();
-        m_pauseFill = false;
-    }
+    m_fillError.clear();
+    m_pauseFill = false;
+    setFillPausedPersisted(false);
     startFill(paths, {});
+}
+
+void ScanService::resumeFill()
+{
+    if (m_stopping) return;
+    m_fillError.clear();
+    m_pauseFill = false;
+    setFillPausedPersisted(false);
+    pumpMetadataFill();
+}
+
+void ScanService::discardPendingFill(std::function<void(bool ok, QString error)> done)
+{
+    if (m_stopping) {
+        if (done) done(false, QStringLiteral("Scan service is shutting down"));
+        return;
+    }
+    if (m_scanThread) {
+        if (done) done(false, QStringLiteral("Cannot discard pending fill while a scan is running"));
+        return;
+    }
+    if (m_fillThread) {
+        cancelInternal(/*userInitiated=*/false);
+    }
+    m_pauseFill = false;
+    setFillPausedPersisted(false);
+    auto complete = [this, done = std::move(done)](bool ok, QString error) mutable {
+        if (ok) {
+            emit fillStateChanged();
+            emit libraryChanged();
+        }
+        if (done) done(ok, std::move(error));
+    };
+    if (m_store) {
+        m_store->clearPendingFill(std::move(complete));
+    } else {
+        complete(true, {});
+    }
 }
 
 void ScanService::startFill(const QStringList &paths, const QString &priorityDirectory, const QUuid &request)
@@ -318,11 +386,12 @@ void ScanService::startFill(const QStringList &paths, const QString &priorityDir
     });
     connect(pipeline, &ScanPipeline::finished, this, [this, priorityDirectory, request, thread = QPointer<QThread>(thread)](qint64 a, qint64 b, qint64 c, bool canceled) {
         m_fill = nullptr;
+        setSettling(true);
         m_store->whenCommitted([this, priorityDirectory, request, thread, a, b, c, canceled] {
             const bool isolated = m_store->ownsFilePlacements();
             const bool priorityChanged = m_priorityDirectory != priorityDirectory;
-            m_continueFill = !isolated || (m_fillError.isEmpty() && !m_pauseFill
-                && (!request.isNull() || a > 0 || priorityChanged || canceled));
+            m_continueFill = m_fillError.isEmpty() && !m_pauseFill && !m_stopping
+                && (!isolated ? !canceled : (!request.isNull() || a > 0 || priorityChanged || canceled));
             if (isolated && !m_continueFill && !priorityChanged) m_priorityDirectory.clear();
             m_store->settleBindings(m_fillRun, !m_scanThread && a > 0 && !canceled && m_fillError.isEmpty() && !m_pauseFill,
                 [this, thread, a, b, c, canceled, isolated, request] {
@@ -344,6 +413,7 @@ void ScanService::startFill(const QStringList &paths, const QString &priorityDir
 }
 void ScanService::finishFill(qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled, const QUuid &request)
 {
+    setSettling(false);
     const QString error = m_fillError.isEmpty() ? QString() : QStringLiteral("Metadata fill stopped: %1").arg(m_fillError);
     const bool drained = request.isNull() && error.isEmpty() && (m_store->ownsFilePlacements()
         ? !canceled && enumerated == 0 : m_store->pendingPaths({}, 1).isEmpty());
@@ -356,23 +426,33 @@ void ScanService::finishFill(qint64 enumerated, qint64 indexed, qint64 skipped, 
         emit notice(QStringLiteral("%1 files await a metadata retry on the next scan").arg(m_deferredInSession), 10000);
     else if (drained) emit notice(QStringLiteral("Library metadata complete"), 4000);
 }
-void ScanService::cancel()
+void ScanService::cancelInternal(bool userInitiated)
 {
     cancelQueuedPriority();
-    m_pendingRoots.clear(); m_force = false;
+    m_pendingRoots.clear();
+    m_force = false;
+    const bool hadWork = running() || pendingFillCount() > 0;
     if (m_scan) m_scan->cancel();
     if (m_scanThread) m_store->cancelRun(m_scanRun);
-    if (m_store->ownsFilePlacements() && m_fillThread) {
+    if (m_fillThread) {
         m_pauseFill = true;
         if (m_fill) m_fill->cancel();
         m_store->cancelRun(m_fillRun);
     }
+    if (userInitiated && hadWork) {
+        m_pauseFill = true;
+        setFillPausedPersisted(true);
+    }
+}
+void ScanService::cancel()
+{
+    cancelInternal(/*userInitiated=*/true);
 }
 void ScanService::shutdown()
 {
     if (m_stopping) return;
     m_stopping = true;
-    cancel();
+    cancelInternal(/*userInitiated=*/false);
     if (m_fill) m_fill->cancel();
     endSessionIfIdle();
 }

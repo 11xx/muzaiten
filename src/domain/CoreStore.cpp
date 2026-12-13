@@ -3190,6 +3190,15 @@ CoreResult<std::optional<PendingFileRead>> CoreStore::pendingFileRead(std::strin
     });
 }
 
+CoreResult<int> CoreStore::pendingFileCount() const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < captureSchemaVersion) return 0;
+        return detail::pendingFileCount(db->sql);
+    });
+}
+
 CoreResult<std::shared_ptr<const binding::LocalBindingRestore>> CoreStore::prepareLocalBindingRestore(
     const CorePath &destination, const GenerationId &former, std::string_view bundleDigest, const CatalogueBatch &bundle)
 {

@@ -372,6 +372,65 @@ for line in sys.stdin:
         player->resetQueue({library[3]}, 0);
         QVERIFY(!core.dynamicQueueHasMore());
     }
+
+    void additiveActionsPreserveGeneratedSeparatorAndExactBoundary()
+    {
+        start();
+        auto &core = runtime->core();
+        auto *player = core.player();
+        auto *session = core.m_queueSession;
+        QVERIFY(session != nullptr);
+
+        // Single user track -> no generated boundary yet.
+        player->appendAndPlay(library[0]);
+        QCOMPARE(core.queueGeneratedStartIndex(), -1);
+        QCOMPARE(core.ipcStatus()[u"queue"_s].toObject()[u"queue_generated_start_index"_s].toInt(), -1);
+        QCOMPARE(core.dispatchIpcCommand(u"queue"_s, {}, u"test"_s, 1)[u"queue_generated_start_index"_s].toInt(), -1);
+
+        // Load generated autoplay picks -> boundary at index 1.
+        const auto loadStart = load();
+        QVERIFY(loadStart[u"loading"_s].toBool());
+        QTRY_VERIFY(!core.dynamicQueueLoading());
+        QCOMPARE(player->queue().size(), 5);
+        QCOMPARE(session->generatedOccurrenceIds().size(), 4);
+        QCOMPARE(core.queueGeneratedStartIndex(), 1);
+        QCOMPARE(core.ipcStatus()[u"queue"_s].toObject()[u"queue_generated_start_index"_s].toInt(), 1);
+        QCOMPARE(core.dispatchIpcCommand(u"queue"_s, {}, u"test"_s, 1)[u"queue_generated_start_index"_s].toInt(), 1);
+        QCOMPARE(core.dispatchIpcCommand(u"queue-slice"_s, {{u"offset"_s, 0}, {u"limit"_s, 2}}, u"test"_s, 1)
+                     [u"queue_generated_start_index"_s].toInt(), 1);
+
+        // markQueueAsSpontaneous() on an existing spontaneous queue must NOT mint a new UUID or wipe generated IDs.
+        const QString originalQueueId = session->queueId();
+        QVERIFY(!originalQueueId.isEmpty());
+        session->markQueueAsSpontaneous();
+        QCOMPARE(session->queueId(), originalQueueId);
+        QCOMPARE(session->generatedOccurrenceIds().size(), 4);
+        QCOMPARE(core.queueGeneratedStartIndex(), 1);
+
+        // Transitioning from "album" to "queue" via Play Next preserves generated IDs and shifts boundary to 2.
+        session->setQueueIdentity(u"album:test"_s, u"album"_s, 0, u"Album 0"_s, {}, /*preserveGenerated=*/true);
+        QCOMPARE(session->sourceKind(), u"album"_s);
+        QCOMPARE(session->generatedOccurrenceIds().size(), 4);
+        player->playTracksNext({library[10]});
+        QCOMPARE(session->sourceKind(), u"queue"_s);
+        QCOMPARE(session->generatedOccurrenceIds().size(), 4);
+        QCOMPARE(player->queue().size(), 6);
+        QCOMPARE(core.queueGeneratedStartIndex(), 2);
+
+        // Enqueuing another intended track inserts before the generated tail and shifts boundary to 3.
+        core.submitQueueTracks({library[11]}, AppCore::QueuePlacement::Append);
+        QCOMPARE(player->queue().size(), 7);
+        QCOMPARE(session->generatedOccurrenceIds().size(), 4);
+        QCOMPARE(core.queueGeneratedStartIndex(), 3);
+        QCOMPARE(core.ipcStatus()[u"queue"_s].toObject()[u"queue_generated_start_index"_s].toInt(), 3);
+
+        // Replacing the queue DOES clear generated IDs and resets boundary to -1.
+        core.submitQueueTracks({library[12]}, AppCore::QueuePlacement::Replace);
+        QCOMPARE(player->queue().size(), 1);
+        QVERIFY(session->generatedOccurrenceIds().isEmpty());
+        QCOMPARE(core.queueGeneratedStartIndex(), -1);
+        QCOMPARE(core.ipcStatus()[u"queue"_s].toObject()[u"queue_generated_start_index"_s].toInt(), -1);
+    }
 };
 
 QTEST_MAIN(QueueAutoplayTest)

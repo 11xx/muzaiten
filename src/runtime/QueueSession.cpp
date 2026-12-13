@@ -2246,9 +2246,17 @@ void QueueSession::snapshotCurrentQueueAsPrevious(const QString &source)
     pushCurrentQueueToBacklog(QString(), source);
 }
 
-void QueueSession::markQueueAsSpontaneous(const QString &id)
+void QueueSession::markQueueAsSpontaneous(const QString &id, bool preserveGenerated)
 {
-    setQueueIdentity(id.isEmpty() ? newQueueIdentity() : id);
+    QString nextId = id;
+    if (nextId.isEmpty()) {
+        if (preserveGenerated && m_queueSourceKind == QStringLiteral("queue") && !m_queueId.isEmpty()) {
+            nextId = m_queueId;
+        } else {
+            nextId = newQueueIdentity();
+        }
+    }
+    setQueueIdentity(nextId, QStringLiteral("queue"), 0, {}, {}, preserveGenerated);
 }
 
 int QueueSession::mergeSnapshot(const QJsonObject &snapshot, const QString &actorId)
@@ -2442,12 +2450,21 @@ void QueueSession::saveCurrentQueueAs(const QString &name)
 }
 
 void QueueSession::setQueueIdentity(const QString &id, const QString &kind,
-                                          qint64 playlistId, const QString &name, const QString &coreId)
+                                          qint64 playlistId, const QString &name, const QString &coreId,
+                                          bool preserveGenerated)
 {
     const QString normalizedKind = normalizedQueueSourceKind(kind);
     if (id != m_queueId || normalizedKind != m_queueSourceKind) {
         if (hasObservedLink()) unlinkObservedQueue();
-        m_generatedIds.clear();
+        if (preserveGenerated) {
+            QSet<QString> liveIds;
+            for (const Track &t : m_player.queue()) {
+                if (!t.queueOccurrenceId.isEmpty()) liveIds.insert(t.queueOccurrenceId);
+            }
+            m_generatedIds.intersect(liveIds);
+        } else {
+            m_generatedIds.clear();
+        }
     }
     const qint64 nextPlaylistId = normalizedKind == QStringLiteral("playlist") ? playlistId : 0;
     const QString nextCoreId = normalizedKind == QStringLiteral("playlist") ? coreId : QString{};
@@ -2462,6 +2479,12 @@ void QueueSession::setQueueIdentity(const QString &id, const QString &kind,
     if (playlistTargetChanged) {
         m_ephemeralOccurrenceIds.clear();
         m_explicitEphemeralIds.clear();
+        if (preserveGenerated) {
+            for (const QString &genId : std::as_const(m_generatedIds)) {
+                m_explicitEphemeralIds.insert(genId);
+                m_ephemeralOccurrenceIds.insert(genId);
+            }
+        }
         m_pendingEphemeralPaths.clear();
         m_playlistRevisions.clear();
         m_playlistLinks.clear();

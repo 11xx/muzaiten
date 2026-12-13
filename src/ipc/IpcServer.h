@@ -47,7 +47,13 @@ public:
         qsizetype maxOutboundBytes = 2 * 1024 * 1024;
         qsizetype maxReadyReplyBytes = 2 * 1024 * 1024;
         int maxPendingDeferredReplies = 32;
+        int maxPendingArtworkDeferredReplies = 0; // 0 = auto cap reserving interactive slots
         int maxDeltaBacklog = 64;
+    };
+
+    enum class DeferCategory {
+        Interactive = 0,
+        BulkArtwork = 1,
     };
 
     struct ExternalPin {
@@ -126,6 +132,7 @@ public:
     // request is marked backpressured so onReadyRead emits client-backpressure
     // and callers abort without executing side effects.
     Reply deferReply(DisconnectHandler onDisconnect = {});
+    Reply deferReply(DeferCategory category, DisconnectHandler onDisconnect = {});
     // Deferred reply for interactive browser authorization URLs (Last.fm auth).
     // Applies full SecretRedactor scrubbing to all fields while preserving a
     // verified https://www.last.fm/api/auth/ launch URL in top-level "url".
@@ -185,7 +192,9 @@ private:
         quint64 nextReply = 0;
         qsizetype readyBytes = 0;
         int pendingDeferred = 0;
+        int pendingArtworkDeferred = 0;
         QSet<quint64> deferredRequests;
+        QSet<quint64> artworkDeferredRequests;
         QSet<quint64> inFlightMultiplexed;
         QHash<quint64, QByteArray> ready;
         QHash<quint64, DisconnectHandler> disconnectHandlers;
@@ -234,6 +243,7 @@ private:
     void answerMultiplexed(QLocalSocket *socket, quint64 request, const QByteArray &reply);
     void evictSlowClient(QLocalSocket *socket, const QString &reason);
     void tryFlushRebaseNotice(QLocalSocket *socket);
+    int effectiveArtworkDeferredLimit() const;
 
     QLocalServer *m_server = nullptr;
     Handler m_handler;

@@ -264,6 +264,7 @@ std::size_t boundedBytes(const CoreCommand &command)
         return bytes;
     }
     if (const auto *defer = std::get_if<DeferFileCapture>(&command.body)) return captureBytes(defer->target);
+    if (std::holds_alternative<ClearPendingFileCaptures>(command.body)) return 0;
     if (const auto *finish = std::get_if<FinishFileScan>(&command.body)) {
         boundedCoordinate(finish->scan.generation);
         return 1 + finish->scan.generation.size();

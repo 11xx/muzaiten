@@ -365,7 +365,7 @@ enum class HashedAct : std::uint8_t { Observation = 1, FileScan = 2, FilePlaceme
     LocalRating = 12, RatingIntent = 13, RatingDifference = 14, RatingSplit = 15, Playlist = 16, Queue = 17, RadioAnnotation = 18, ProposeListingLink = 19,
     FileRootCapture = 20, RootFilePlacements = 21, RootRereadPlacements = 22, ReconcileLegacyIdentities = 23, AdHocFile = 24,
     FileChromaprint = 25, AudioMatch = 26, ResolveAudioMatch = 27, AuthorityResolution = 28, AcoustIdCandidates = 29,
-    ArtworkObservation = 30, ListingChromaprint = 31, ObservationAnnotation = 32 };
+    ArtworkObservation = 30, ListingChromaprint = 31, ObservationAnnotation = 32, ClearPendingCaptures = 33 };
 
 class CommandFingerprint {
 public:
@@ -3529,6 +3529,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     const auto *placements = std::get_if<UpdateFilePlacements>(&command.body);
     const auto *capture = std::get_if<CompleteFileCapture>(&command.body);
     const auto *defer = std::get_if<DeferFileCapture>(&command.body);
+    const auto *clearPending = std::get_if<ClearPendingFileCaptures>(&command.body);
     const auto *finish = std::get_if<FinishFileScan>(&command.body);
     const auto *bindings = std::get_if<ApplyFileBindings>(&command.body);
     const auto *restore = std::get_if<StageFileBindingRestore>(&command.body);
@@ -3670,6 +3671,10 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         CommandFingerprint hash;
         addTarget(hash, defer->target);
         body = hash.result(HashedAct::DeferCapture);
+    } else if (clearPending) {
+        CommandFingerprint hash;
+        hash.add(std::uint64_t{1});
+        body = hash.result(HashedAct::ClearPendingCaptures);
     } else if (finish) {
         CommandFingerprint hash;
         addScan(hash, finish->scan);
@@ -3913,6 +3918,9 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         deferFileCapture(db, *defer);
         commit.changedLocalFiles.push_back(defer->target.handle.file);
         outcome = {readInstallation(db).frontier, true, false, {}};
+    } else if (clearPending) {
+        const bool changed = clearPendingFileCaptures(db, cancelled);
+        outcome = {readInstallation(db).frontier, changed, false, {}};
     } else if (finish) {
         commit.changedFileRoot = finishFileScan(db, *finish);
         outcome = {readInstallation(db).frontier, true, false, {}};
@@ -3958,7 +3966,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             for (const auto &file : commit.changedLocalFiles) queueBindingFile(db, file);
     }
     outcome.catalogueChanged = observationChanged || capture || defer || commit.changedFileRoot
-        || ((placements || bindings) && outcome.changed)
+        || ((placements || bindings || clearPending) && outcome.changed)
         || ((radio || split || (batch && !ratingContextOnly) || trust || proposeLink || reconcile
             || audioMatch || resolveMatch || authorityRes || acoustIdCand || artworkObs || listingFp) && commit.changed);
     const auto result = encodeOutcome(outcome);

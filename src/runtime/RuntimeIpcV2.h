@@ -17,6 +17,7 @@
 #include <QJsonObject>
 #include <QObject>
 #include <QPair>
+#include <QPointer>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -30,6 +31,7 @@
 class AppCore;
 class LibraryReader;
 class QThread;
+class QTimer;
 
 // Hosts the runtime IPC v2 command surface, resident headless subsystems
 // (LibraryReader, SearchWorker, ArtworkCache), and per-client extension
@@ -225,6 +227,8 @@ private:
     QJsonObject handleLibraryScanStart(const QJsonObject &args);
     QJsonObject handleLibraryScanStatus();
     QJsonObject handleLibraryScanCancel();
+    QJsonObject handleLibraryScanResume();
+    QJsonObject handleLibraryScanDiscard();
 
     QJsonObject handleSearchQuery(const QJsonObject &args, bool legacyShape);
     QJsonObject handleSearchStatus();
@@ -416,10 +420,21 @@ private:
     bool m_signalsWired = false;
     bool m_shuttingDown = false;
 
+    enum class LibraryReadKind : int { Artists = 0, Albums = 1, Tracks = 2, TrackSource = 3 };
+    struct LibraryReadSlot {
+        QPointer<QObject> context;
+        Async::Revision revision = 0;
+    };
+    std::pair<QObject *, Async::Revision> acquireLibraryReadSlot(LibraryReadKind kind);
+    void flushLibraryChanged();
+
     // Headless LibraryReader (lazy).
     LibraryReader *m_libraryReader = nullptr;
     quint64 m_libraryRevision = 1;
     quint64 m_playlistsRevision = 1;
+    QTimer *m_libraryChangedTimer = nullptr;
+    bool m_libraryChangedPending = false;
+    QHash<QPair<quint64, int>, LibraryReadSlot> m_libraryReadSlots;
 
     // Resident SearchWorker (lazy).
     QThread *m_searchThread = nullptr;

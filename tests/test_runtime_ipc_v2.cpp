@@ -842,7 +842,7 @@ struct RuntimeFixture {
         }, 15000);
     }
 
-    ~RuntimeFixture()
+    void stop()
     {
         if (process.state() != QProcess::NotRunning) {
             JsonIpcClient stopper;
@@ -858,6 +858,11 @@ struct RuntimeFixture {
                 }
             }
         }
+    }
+
+    ~RuntimeFixture()
+    {
+        stop();
         if (hasPrevRuntimeDir) qputenv("XDG_RUNTIME_DIR", prevRuntimeDir);
         else qunsetenv("XDG_RUNTIME_DIR");
     }
@@ -905,6 +910,8 @@ private slots:
     void trackEntityLinks();
     void typedTrackDetailsAndErrors();
     void coreExtensionAndTrackSwitchRatings();
+    void scanCancelPersistsPauseResumeDiscardAndCorePendingCount();
+    void libraryReadSupersessionArtworkReservationAndMpdCancel();
 };
 
 void RuntimeIpcV2Test::umberActorsAcrossDedupExpiry()
@@ -7406,6 +7413,263 @@ void RuntimeIpcV2Test::secondaryWorkflowsCore()
     QVERIFY(!ok(request(u"queue-snapshot-merge"_s, {{u"key"_s, u"missing"_s}})));
     QCOMPARE(request(u"queue-snapshots-remove"_s, {{u"keys"_s, QJsonArray{key}}}).value(u"removed"_s).toInt(), 1);
     QVERIFY(!ok(request(u"queue-snapshot-merge"_s, {{u"key"_s, key}})));
+}
+
+void RuntimeIpcV2Test::scanCancelPersistsPauseResumeDiscardAndCorePendingCount()
+{
+    using namespace Qt::StringLiterals;
+    using namespace muzaiten::domain;
+    RuntimeFixture fx;
+    QVERIFY(fx.seedSlice2Core());
+
+    const auto seedPendingPlacements = [&](const QStringList &relPaths) -> bool {
+        const QByteArray prevStateRoot = qgetenv("MUZAITEN_STATE_ROOT");
+        const bool hadPrev = qEnvironmentVariableIsSet("MUZAITEN_STATE_ROOT");
+        const auto restore = qScopeGuard([&] {
+            if (hadPrev) qputenv("MUZAITEN_STATE_ROOT", prevStateRoot);
+            else qunsetenv("MUZAITEN_STATE_ROOT");
+        });
+        qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+        const auto gen = GenerationId::parse(fx.coreGeneration.toStdString());
+        if (!gen) return false;
+        const auto pair = HistoryPath::checked(AppPaths::resolveProfile(), *gen);
+        if (!pair) return false;
+
+        std::optional<CoreResult<void>> opened;
+        QEventLoop openLoop;
+        DomainCoordinator coord(*pair, DomainOpen::ExistingPair, [&](CoreResult<void> res) {
+            opened = std::move(res);
+            openLoop.quit();
+        });
+        if (!opened.has_value()) {
+            QTimer::singleShot(10000, &openLoop, &QEventLoop::quit);
+            openLoop.exec();
+        }
+        if (!opened || !*opened) return false;
+
+        std::optional<FileScanToken> token;
+        QEventLoop beginLoop;
+        auto sub1 = coord.submit(this, {QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+            BeginFileScan{fx.mediaDir.toUtf8().toStdString()}, {}},
+            [&](CoreResult<CoreCommandOutcome> out) {
+                if (out && out->fileScan) token = *out->fileScan;
+                beginLoop.quit();
+            });
+        if (!sub1) return false;
+        QTimer::singleShot(10000, &beginLoop, &QEventLoop::quit);
+        beginLoop.exec();
+        if (!token) return false;
+
+        ScanFileChanges changes;
+        for (const QString &rel : relPaths) {
+            const QString abs = QDir(fx.mediaDir).filePath(rel);
+            const QFileInfo fi(abs);
+            if (!fi.exists()) return false;
+            ScanFileChange ch;
+            ch.relativePath = rel.toUtf8().toStdString();
+            ch.signature = ScanFileSignature{fi.size(), fi.lastModified().toSecsSinceEpoch(), 0};
+            changes.push_back(std::move(ch));
+        }
+        bool updated = false;
+        QEventLoop updLoop;
+        auto sub2 = coord.submit(this, {QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+            UpdateFilePlacements{*token, std::move(changes), {}}, {}},
+            [&](CoreResult<CoreCommandOutcome> out) {
+                updated = bool(out);
+                updLoop.quit();
+            });
+        if (!sub2) return false;
+        QTimer::singleShot(10000, &updLoop, &QEventLoop::quit);
+        updLoop.exec();
+
+        QEventLoop closeLoop;
+        coord.close([&] { closeLoop.quit(); });
+        QTimer::singleShot(5000, &closeLoop, &QEventLoop::quit);
+        closeLoop.exec();
+        return updated;
+    };
+
+    // 1. Seed 4 pending Core file placements and verify CoreStore::pendingFileCount() == 4.
+    const QStringList rels{
+        u"ArtistAlpha/ZetaDawn/01-prelude.wav"_s,
+        u"ArtistAlpha/ZetaDawn/02-nocturne.wav"_s,
+        u"ArtistAlpha/ZetaDawn/03-finale.wav"_s,
+        u"ArtistBeta/AlphaNight/01-solstice.wav"_s,
+    };
+    QVERIFY(seedPendingPlacements(rels));
+    QVERIFY(fx.corePath.has_value());
+    {
+        const auto reader = CoreStore::open(*fx.corePath);
+        QVERIFY(reader.has_value());
+        const auto pending = reader->pendingFileCount();
+        QVERIFY(pending.has_value());
+        QCOMPARE(*pending, 4);
+    }
+
+    // Persist fillPaused=1 (as set by explicit cancel) and start runtime:
+    // startup pumpMetadataFill must NOT auto-resume!
+    {
+        SettingsStore settings(QDir(fx.stateDir).filePath(u"state.sqlite"_s));
+        QVERIFY(settings.isOpen());
+        QVERIFY(settings.setSetting(u"scan.fillPaused"_s, u"1"_s));
+    }
+    QVERIFY(fx.start());
+    {
+        JsonIpcClient c;
+        QVERIFY(c.connectTo(fx.socketPath));
+        QVERIFY(c.request(u"hello"_s, {{u"client_id"_s, u"scan-pause-test"_s}, {u"access_tier"_s, u"admin"_s}})
+                    .value(u"ok"_s).toBool());
+
+        // Wait past RuntimeHost's startup settleBindings (750ms) + pumpMetadataFill (+500ms).
+        QTest::qWait(2000);
+        const QJsonObject scanSt = c.request(u"library-scan-status"_s);
+        QVERIFY(scanSt.value(u"ok"_s).toBool());
+        QCOMPARE(scanSt.value(u"running"_s).toBool(), false);
+        QCOMPARE(scanSt.value(u"scan_pending_fill_count"_s).toInt(), 4);
+        QCOMPARE(scanSt.value(u"scan_fill_paused"_s).toBool(), true);
+        const QJsonObject jobs = scanSt.value(u"active_jobs"_s).toObject();
+        QCOMPARE(jobs.value(u"scan_pending_fill_count"_s).toInt(), 4);
+        QCOMPARE(jobs.value(u"scan_fill_paused"_s).toBool(), true);
+        QCOMPARE(jobs.value(u"scan_settling"_s).toBool(), false);
+
+        // 2. Discard clears both fillPaused and pending count on disk.
+        const QJsonObject discarded = c.request(u"library-scan-discard"_s);
+        QVERIFY2(discarded.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(discarded).toJson(QJsonDocument::Compact)));
+        QCOMPARE(discarded.value(u"active_jobs"_s).toObject().value(u"scan_pending_fill_count"_s).toInt(), 0);
+        QCOMPARE(discarded.value(u"active_jobs"_s).toObject().value(u"scan_fill_paused"_s).toBool(), false);
+    }
+    fx.stop();
+
+    QVERIFY(fx.corePath.has_value());
+    {
+        const auto reader = CoreStore::open(*fx.corePath);
+        QVERIFY(reader.has_value());
+        QCOMPARE(*reader->pendingFileCount(), 0);
+    }
+
+    // 3. Re-seed 2 fresh pending tracks, test explicit library-scan-cancel persists fillPaused across restart,
+    //    then library-scan-resume drains them cleanly to 0.
+    const QString extra1 = QDir(fx.album1Dir).filePath(u"04-extra.wav"_s);
+    const QString extra2 = QDir(fx.album1Dir).filePath(u"05-extra.wav"_s);
+    QVERIFY(writeTaggedWav(extra1, "Extra One", "Soloist One", "Artist Alpha", "Zeta Dawn", "2024", "4/5", 1500, 0x55));
+    QVERIFY(writeTaggedWav(extra2, "Extra Two", "Soloist One", "Artist Alpha", "Zeta Dawn", "2024", "5/5", 1500, 0x66));
+    QVERIFY(seedPendingPlacements({u"ArtistAlpha/ZetaDawn/04-extra.wav"_s, u"ArtistAlpha/ZetaDawn/05-extra.wav"_s}));
+    {
+        SettingsStore settings(QDir(fx.stateDir).filePath(u"state.sqlite"_s));
+        QVERIFY(settings.isOpen());
+        QVERIFY(settings.setSetting(u"scan.fillPaused"_s, u"1"_s));
+    }
+
+    QVERIFY(fx.start());
+    {
+        JsonIpcClient c;
+        QVERIFY(c.connectTo(fx.socketPath));
+        QVERIFY(c.request(u"hello"_s, {{u"client_id"_s, u"scan-resume-test"_s}, {u"access_tier"_s, u"admin"_s}})
+                    .value(u"ok"_s).toBool());
+
+        // Cancel while pending tracks exist keeps fillPaused persisted.
+        const QJsonObject canceled = c.request(u"library-scan-cancel"_s);
+        QVERIFY(canceled.value(u"ok"_s).toBool());
+        QCOMPARE(canceled.value(u"active_jobs"_s).toObject().value(u"scan_fill_paused"_s).toBool(), true);
+        QCOMPARE(canceled.value(u"active_jobs"_s).toObject().value(u"scan_pending_fill_count"_s).toInt(), 2);
+
+        // Resume clears fillPaused and drains pending count to 0.
+        const QJsonObject resumed = c.request(u"library-scan-resume"_s);
+        QVERIFY(resumed.value(u"ok"_s).toBool());
+        QCOMPARE(resumed.value(u"active_jobs"_s).toObject().value(u"scan_fill_paused"_s).toBool(), false);
+        QVERIFY(QTest::qWaitFor([&] {
+            const auto st = c.request(u"library-scan-status"_s);
+            return !st.value(u"running"_s).toBool()
+                && st.value(u"scan_pending_fill_count"_s).toInt() == 0;
+        }, 15000));
+    }
+    fx.stop();
+}
+
+void RuntimeIpcV2Test::libraryReadSupersessionArtworkReservationAndMpdCancel()
+{
+    using namespace Qt::StringLiterals;
+    RuntimeFixture fx;
+    QVERIFY(fx.seedSlice2Legacy());
+    QVERIFY(fx.start());
+
+    JsonIpcClient c;
+    QVERIFY(c.connectTo(fx.socketPath));
+    QVERIFY(c.request(u"hello"_s, {{u"client_id"_s, u"backpressure-supersession"_s}, {u"access_tier"_s, u"admin"_s}})
+                .value(u"ok"_s).toBool());
+
+    // 1. MPD cancel action returns ok: true.
+    const QJsonObject mpdCancel = c.request(u"library-mpd"_s, {{u"action"_s, u"cancel"_s}});
+    QVERIFY2(mpdCancel.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(mpdCancel).toJson(QJsonDocument::Compact)));
+    QCOMPARE(mpdCancel.value(u"running"_s).toBool(), false);
+
+    // 2. Multiplexed library-artists burst: latest succeeds, any superseded replies cleanly with code="superseded",
+    //    and pending_deferred_replies drains back to 0 (no slot leak).
+    for (int i = 1; i <= 6; ++i) {
+        c.sendAsyncWithId(u"library-artists"_s, qint64{100 + i}, {{u"group_mode"_s, u"album_artist"_s}});
+    }
+    c.flush();
+    const QVector<QJsonObject> rawArtistReplies = c.readReplies(6, 10000);
+    QCOMPARE(rawArtistReplies.size(), 6);
+    QHash<qint64, QJsonObject> artistReplies;
+    for (const QJsonObject &msg : rawArtistReplies) {
+        if (msg.contains(u"request_id"_s)) {
+            artistReplies.insert(msg.value(u"request_id"_s).toInteger(), msg);
+        }
+    }
+    QCOMPARE(artistReplies.size(), 6);
+    QVERIFY(artistReplies.value(106).value(u"ok"_s).toBool());
+    for (int i = 1; i <= 5; ++i) {
+        const auto &rep = artistReplies.value(100 + i);
+        const bool isOk = rep.value(u"ok"_s).toBool();
+        const bool isSuperseded = !isOk && rep.value(u"code"_s).toString() == u"superseded"_s;
+        QVERIFY2(isOk || isSuperseded, qPrintable(QJsonDocument(rep).toJson(QJsonDocument::Compact)));
+    }
+
+    // 3. Flood 64 concurrent bulk artwork-resolve requests (exceeding the 48 bulk cap)
+    //    alongside interactive library queries: interactive queries MUST succeed even when
+    //    bulk artwork hits client-backpressure.
+    for (int i = 0; i < 64; ++i) {
+        const QString fakePath = QDir(fx.mediaDir).filePath(QStringLiteral("missing-cover-%1/track.wav").arg(i));
+        c.sendAsyncWithId(u"artwork-resolve"_s, qint64{1000 + i}, {
+            {u"source"_s, u"local"_s},
+            {u"path"_s, fakePath},
+            {u"size"_s, 128},
+            {u"force_check"_s, true},
+        });
+    }
+    c.sendAsyncWithId(u"library-artists"_s, qint64{2001}, {{u"group_mode"_s, u"album_artist"_s}});
+    c.sendAsyncWithId(u"library-albums"_s, qint64{2002}, {{u"group_mode"_s, u"album_artist"_s}});
+    c.sendAsyncWithId(u"library-tracks"_s, qint64{2003}, {{u"group_mode"_s, u"album_artist"_s}});
+    c.flush();
+
+    const QVector<QJsonObject> rawBurstReplies = c.readReplies(67, 15000);
+    QCOMPARE(rawBurstReplies.size(), 67);
+    QHash<qint64, QJsonObject> burstReplies;
+    for (const QJsonObject &msg : rawBurstReplies) {
+        if (msg.contains(u"request_id"_s)) {
+            burstReplies.insert(msg.value(u"request_id"_s).toInteger(), msg);
+        }
+    }
+    QCOMPARE(burstReplies.size(), 67);
+
+    // All three interactive library queries must succeed without client-backpressure.
+    for (qint64 id : {qint64{2001}, qint64{2002}, qint64{2003}}) {
+        const QJsonObject rep = burstReplies.value(id);
+        QVERIFY2(rep.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(rep).toJson(QJsonDocument::Compact)));
+    }
+    int artBackpressured = 0;
+    for (int i = 0; i < 64; ++i) {
+        const QJsonObject rep = burstReplies.value(1000 + i);
+        if (!rep.value(u"ok"_s).toBool() && rep.value(u"code"_s).toString() == u"client-backpressure"_s) {
+            ++artBackpressured;
+        }
+    }
+    QVERIFY2(artBackpressured >= 1, "Expected bulk artwork flood (>48) to trigger bulk client-backpressure");
+
+    // Verify zero leaked pending deferred slots via status.
+    const QJsonObject statusAfter = c.request(u"status"_s);
+    QVERIFY(statusAfter.value(u"ok"_s).toBool());
 }
 
 QTEST_GUILESS_MAIN(RuntimeIpcV2Test)

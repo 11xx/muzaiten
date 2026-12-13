@@ -1,4 +1,5 @@
 #include "RuntimeFixture.h"
+#include "runtime/AnalysisService.h"
 #include "db/Database.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/HistoryStore.h"
@@ -54,6 +55,8 @@ private slots:
     void nativeBackfill_data();
     void nativeBackfill();
     void failedDisconnectResumesInterruptedListenBrainzBackfill();
+    void lastFmCancelDoesNotPoisonListenBrainzAndResetClearsAllMarkers();
+    void analysisServiceWaitingAndModelCancel();
     void playcountBaselineUpsert();
     void metaCursorRoundTrip();
     void metaCanceledFlagRoundTrip();
@@ -881,6 +884,120 @@ void TestScrobbleBackfill::failedDisconnectResumesInterruptedListenBrainzBackfil
     QCOMPARE(pages.cursors.size(), cursorsAtCancel);
     QVERIFY(!core.backfillStatus().running);
 
+    QVERIFY(runtime.shutdown());
+}
+
+void TestScrobbleBackfill::lastFmCancelDoesNotPoisonListenBrainzAndResetClearsAllMarkers()
+{
+    QTemporaryDir stateRoot;
+    QVERIFY(stateRoot.isValid());
+    const QByteArray prevRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto restoreRoot = qScopeGuard([&] {
+        if (prevRoot.isEmpty()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", prevRoot);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", stateRoot.path().toUtf8());
+
+    RuntimeFixture runtime;
+    QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+    AppCore &core = runtime.core();
+    QVERIFY(core.listenHistory() != nullptr);
+
+    // Seed an interrupted ListenBrainz cursor and ensure CanceledMetaKey is empty.
+    QVERIFY(core.listenHistory()->setMetaValue(ScrobbleBackfill::OldestTsMetaKey, QStringLiteral("1700001234")));
+    QVERIFY(core.listenHistory()->setMetaValue(ScrobbleBackfill::CanceledMetaKey, {}));
+
+    // Canceling an active Last.fm backfill must NOT write ListenBrainz's CanceledMetaKey.
+    core.m_backfillRunning = true;
+    core.m_backfillStatus = AppCore::BackfillStatus{};
+    core.m_backfillStatus.running = true;
+    core.m_backfillStatus.service = ListenHistoryStore::LastFm;
+    core.cancelBackfill();
+    QCOMPARE(core.listenHistory()->metaValue(ScrobbleBackfill::CanceledMetaKey), QString{});
+
+    // Clear simulated running state and test credential-pending visibility & reset guard.
+    core.m_backfillRunning = false;
+    core.m_backfillStatus.running = false;
+    core.m_backfillCredentialPending = true;
+    const QJsonObject pendingJobs = core.ipcActiveJobsJson();
+    QCOMPARE(pendingJobs.value(QStringLiteral("backfill_running")).toBool(), true);
+    QCOMPARE(pendingJobs.value(QStringLiteral("backfill_text")).toString(),
+             QStringLiteral("Loading scrobble credentials..."));
+    QCOMPARE(core.resetBackfill(QStringLiteral("listenbrainz")), QStringLiteral("already-running"));
+
+    // Canceling while ListenBrainz credential lookup is pending clears pending and marks canceled.
+    core.cancelBackfill();
+    QVERIFY(!core.m_backfillCredentialPending);
+    QCOMPARE(core.listenHistory()->metaValue(ScrobbleBackfill::CanceledMetaKey), QStringLiteral("1"));
+
+    // resetBackfill("listenbrainz") must clear CompletedMetaKey, CanceledMetaKey, AND OldestTsMetaKey.
+    QVERIFY(core.listenHistory()->setMetaValue(ScrobbleBackfill::CompletedMetaKey, QStringLiteral("1")));
+    QCOMPARE(core.resetBackfill(QStringLiteral("listenbrainz")), QStringLiteral("reset"));
+    QCOMPARE(core.listenHistory()->metaValue(ScrobbleBackfill::CompletedMetaKey), QString{});
+    QCOMPARE(core.listenHistory()->metaValue(ScrobbleBackfill::CanceledMetaKey), QString{});
+    QCOMPARE(core.listenHistory()->metaValue(ScrobbleBackfill::OldestTsMetaKey), QString{});
+
+    QVERIFY(runtime.shutdown());
+}
+
+void TestScrobbleBackfill::analysisServiceWaitingAndModelCancel()
+{
+    QTemporaryDir stateRoot;
+    QVERIFY(stateRoot.isValid());
+    const QByteArray prevRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto restoreRoot = qScopeGuard([&] {
+        if (prevRoot.isEmpty()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", prevRoot);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", stateRoot.path().toUtf8());
+
+    const QString helperPath = stateRoot.filePath(QStringLiteral("fake-model.sh"));
+    {
+        QFile f(helperPath);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("#!/bin/sh\necho '{\"phase\":\"model-download\",\"completed\":50,\"total\":100}'\nsleep 30\n");
+        f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    }
+
+    RuntimeFixture runtime;
+    QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+    AppCore &core = runtime.core();
+    AnalysisService *service = core.analysisService();
+    QVERIFY(service != nullptr);
+    QSignalSpy statusSpy(service, &AnalysisService::statusChanged);
+    QSignalSpy modelFinishedSpy(service, &AnalysisService::semanticModelFinished);
+
+    // 1. Waiting behind index maintenance emits statusChanged on start() and cancel().
+    service->setIndexMaintenanceRunning(true);
+    service->start(helperPath, 1);
+    QVERIFY(service->running());
+    QCOMPARE(statusSpy.size(), 1);
+    QVERIFY(statusSpy.last().first().value<AnalysisStatus>().running);
+    service->cancel();
+    QVERIFY(!service->running());
+    QCOMPARE(statusSpy.size(), 2);
+    QVERIFY(!statusSpy.last().first().value<AnalysisStatus>().running);
+    service->setIndexMaintenanceRunning(false);
+
+    // 2. Semantic model download is reflected in running(), status(), and ipcActiveJobsJson(),
+    //    and cancel() terminates it cleanly with "Canceling analysis..." feedback.
+    statusSpy.clear();
+    service->downloadSemanticModel(helperPath, QStringLiteral("audio"));
+    QVERIFY(service->running());
+    QVERIFY(service->modelRunning());
+    QCOMPARE(service->status().phase, QStringLiteral("model-download"));
+    QTRY_VERIFY_WITH_TIMEOUT(service->status().progress.value(QStringLiteral("completed")).toInt() == 50, 5000);
+    const QJsonObject jobsDuringDownload = core.ipcActiveJobsJson();
+    QCOMPARE(jobsDuringDownload.value(QStringLiteral("analysis_running")).toBool(), true);
+    QVERIFY(jobsDuringDownload.value(QStringLiteral("analysis_text")).toString().contains(QStringLiteral("Downloading semantic model")));
+
+    service->cancel();
+    QVERIFY(service->status().cancelRequested);
+    QCOMPARE(core.ipcActiveJobsJson().value(QStringLiteral("analysis_text")).toString(),
+             QStringLiteral("Canceling analysis..."));
+    QTRY_VERIFY_WITH_TIMEOUT(!service->running() && !service->modelRunning() && modelFinishedSpy.size() == 1, 5000);
+    QCOMPARE(modelFinishedSpy.first().first().toString(), QStringLiteral("Semantic model download canceled"));
+    QTRY_VERIFY_WITH_TIMEOUT(service->idle(), 5000);
     QVERIFY(runtime.shutdown());
 }
 

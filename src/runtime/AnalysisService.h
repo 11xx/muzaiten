@@ -71,7 +71,9 @@ private:
     QByteArray m_modelError;
     QJsonObject m_result;
     AnalysisStatus m_status;
+    AnalysisStatus m_modelStatus;
     QElapsedTimer m_clock;
+    QElapsedTimer m_modelClock;
     bool m_indexes = false;
     bool m_waiting = false;
     bool m_restart = false;

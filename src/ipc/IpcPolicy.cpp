@@ -231,6 +231,8 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         QStringLiteral("queue-redo"),
         QStringLiteral("library-scan-start"),
         QStringLiteral("library-scan-cancel"),
+        QStringLiteral("library-scan-resume"),
+        QStringLiteral("library-scan-discard"),
         QStringLiteral("search-rebuild"),
         QStringLiteral("playlist-create"),
         QStringLiteral("playlist-rename"),
