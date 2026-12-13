@@ -53,6 +53,10 @@ public:
     const QVector<Track> &basePlaylistTracks() const { return m_basePlaylistTracks; }
     const QSet<QString> &ephemeralOccurrenceIds() const { return m_ephemeralOccurrenceIds; }
     const QSet<QString> &generatedOccurrenceIds() const { return m_generatedIds; }
+    QString autoplayRun() const { return m_autoplayRun; }
+    void beginGeneratedBatch(const QString &via, bool newRun = false);
+    void resetAutoplayRun();
+    std::optional<muzaiten::domain::EntryProvenanceInput> entryProvenanceForTrack(const Track &track) const;
     QString observedId() const;
     bool hasObservedLink() const { return !m_observed.isEmpty(); }
     // Save the linked draft while the queue still describes the user's edits.
@@ -131,6 +135,7 @@ public:
 signals:
     void failed(const QString &error);
     void sourceChanged();
+    void autoplayRunChanged();
     void snapshotsChanged();
     void playlistItemsChanged();
 private:
@@ -140,7 +145,8 @@ private:
     void refreshCoreSnapshots();
     bool submitCore(muzaiten::domain::CoreCommand command, bool current = false);
     void saveCoreQueueState();
-    void restoreEphemeralIds(const QJsonArray &ids, const QJsonArray &generated);
+    void restoreEphemeralIds(const QJsonArray &ids, const QJsonArray &generated,
+                             const QString &autoplayRun = {}, const QString &autoplayVia = {});
     void saveCoreEphemeralIds();
     void syncObservedQueue(qsizetype appended = 0);
     void restoreObservedQueue();
@@ -193,6 +199,9 @@ private:
     QSet<QString> m_ephemeralOccurrenceIds;
     QSet<QString> m_explicitEphemeralIds;
     QSet<QString> m_generatedIds;
+    QString m_autoplayRun;
+    QString m_autoplayVia;
+    QHash<QString, QPair<QString, QString>> m_generatedProvenance;
     QJsonObject m_observed;
     QJsonObject m_savedObserved;
     QString m_savedEphemeralJson;

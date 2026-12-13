@@ -120,6 +120,7 @@ Value encodeOrder(const Order &order, const Order &previous, const std::map<std:
 void publishRevision(const Database &db, RowId row, Value &header, std::string_view revision,
     std::string_view history, std::uint64_t now, bool retire)
 {
+    setMember(header, "draft", number(5));
     setMember(header, "history", stringValue(history));
     setMember(header, "profile", stringValue("private"));
     eraseMember(header, "projection");
@@ -291,7 +292,7 @@ Value newPlaylistHeader(std::string_view id, std::string_view kind, const Create
     auto header = object();
     setMember(header, "format", stringValue("mzt"));
     setMember(header, "version", number(1));
-    setMember(header, "draft", number(4));
+    setMember(header, "draft", number(5));
     setMember(header, "profile", stringValue("private"));
     setMember(header, "playlist", stringValue(id));
     setMember(header, "kind", stringValue(kind));
@@ -316,10 +317,19 @@ Bytes playlistFingerprint(const PlaylistCommand &command, std::optional<std::uin
 {
     auto value = object();
     const auto encodeInput = [](const PlaylistOccurrenceInput &input) -> Value {
-        if (!input.comment && !input.privateMetadata) return Value{input.body};
+        if (!input.comment && !input.privateMetadata && !input.entryProvenance && !input.commentTruncated)
+            return Value{input.body};
         auto entry = object();
         setMember(entry, "body", Value{input.body});
         if (input.comment) setMember(entry, "comment", stringValue(*input.comment));
+        if (input.commentTruncated) setMember(entry, "comment_truncated", Value{true});
+        if (input.entryProvenance) {
+            auto prov = object();
+            setMember(prov, "act", stringValue(input.entryProvenance->act));
+            if (input.entryProvenance->via) setMember(prov, "via", stringValue(*input.entryProvenance->via));
+            if (input.entryProvenance->run) setMember(prov, "run", stringValue(*input.entryProvenance->run));
+            setMember(entry, "entry_provenance", std::move(prov));
+        }
         if (input.privateMetadata) {
             auto meta = object();
             if (input.privateMetadata->query) setMember(meta, "query", stringValue(*input.privateMetadata->query));
@@ -637,6 +647,7 @@ bool refinePortableOrder(const Database &db, const Database &stage, RowId playli
         changed = true;
     }
     if (!changed) return false;
+    setMember(held, "draft", number(5));
     setMember(held, "profile", stringValue("private"));
     eraseMember(held, "projection");
     checkRecordShape(Header, held, Carrier::Mzt, ValueProfile::Muzaiten);
@@ -2967,6 +2978,7 @@ void mergeRetiredHistoricalContext(const Database &db, std::int64_t playlistRow,
     }
 
     if (!mergedSources.empty() && mergedSources.size() != initialSourceCount) {
+        setMember(heldHeader, "draft", number(5));
         setMember(heldHeader, "sources", Value{std::move(mergedSources)});
         checkRecordShape(Header, heldHeader, Carrier::Mzt, ValueProfile::Muzaiten);
         write(db, "UPDATE playlist SET header=?2 WHERE playlist_rid=?1", row, encodeRecord(heldHeader));
@@ -3929,7 +3941,9 @@ void preserveRetiredInertContext(const Database &db, RowId row, std::string_view
 void savePlaylistOccurrenceSidecars(const Database &db, std::string_view occurrenceId, RowId occurrenceRid,
     const PlaylistOccurrenceInput &input, const std::function<bool()> &cancelled)
 {
-    if (!input.comment && !input.privateMetadata) return;
+    if (!input.comment && !input.privateMetadata && !input.entryProvenance) return;
+    if (input.comment && input.commentTruncated)
+        fail(CoreErrorCode::Rejected, "Refusing to supersede a comment from a truncated copy");
     const auto installation = readInstallation(db);
     const auto nowMs = static_cast<std::uint64_t>(std::max<qint64>(1, QDateTime::currentMSecsSinceEpoch()));
     std::vector<std::pair<RecordKind, Bytes>> ownedRecords;
@@ -4062,6 +4076,25 @@ void savePlaylistOccurrenceSidecars(const Database &db, std::string_view occurre
                 ownedRecords.emplace_back(RecordKind::Evidence, encodeRecord(ev));
             }
         }
+    }
+
+    if (input.entryProvenance && !input.entryProvenance->act.empty()) {
+        auto payload = object();
+        setMember(payload, "act", stringValue(input.entryProvenance->act));
+        if (input.entryProvenance->via && !input.entryProvenance->via->empty())
+            setMember(payload, "via", stringValue(*input.entryProvenance->via));
+        if (input.entryProvenance->run && !input.entryProvenance->run->empty())
+            setMember(payload, "run", stringValue(*input.entryProvenance->run));
+        auto ev = object();
+        setMember(ev, "id", stringValue(TypeId::mint("evidence").format()));
+        setMember(ev, "subject", stringValue(occurrenceId));
+        setMember(ev, "kind", stringValue("entry/1"));
+        setMember(ev, "origin", stringValue(installation.writerOrigin));
+        setMember(ev, "at", Value{nowMs});
+        setMember(ev, "method", stringValue("observed"));
+        setMember(ev, "attribution", object());
+        setMember(ev, "value", std::move(payload));
+        ownedRecords.emplace_back(RecordKind::Evidence, encodeRecord(ev));
     }
 
     if (!ownedRecords.empty()) {

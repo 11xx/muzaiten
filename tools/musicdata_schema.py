@@ -18,7 +18,7 @@ CDDL = ("schema/mzt.cddl", "schema/mhm.cddl", "schema/mlb.cddl",
         "schema/mdm-records.cddl", "profiles/org.muzaiten/shapes.cddl")
 ROOTS = (
     "header mhm-header mlb-header trailer section occurrence former artist work "
-    "release_group release recording listing connection file artwork collection member "
+    "release_group release recording listing connection file artwork mark collection member "
     "history listen evidence link annotation ext version revision trace baseline proposal binding "
     "withheld id owned-token reorder-sort"
 ).split()
@@ -187,6 +187,7 @@ def refine_carriers(defs):
                        "edit": "edit", "cites": "link|annotation|evidence"},
         "collection": {"connection": "connection"},
         "member": {"collection": "collection", "subject": "artist|recording|release"},
+        "span": {"source": "file|listing"},
         "history": {"listener": "listener", "connection": "connection"},
         "listen": {"history": "history", "recording": "recording", "occurrence": "occurrence",
                    "origin": "origin"},
@@ -196,7 +197,7 @@ def refine_carriers(defs):
         "ev-audio-match": {"other": "file|listing"},
         "membership-value": {"reading": "evidence"},
     }
-    for rule in ("artist work release_group release recording listing connection file artwork "
+    for rule in ("artist work release_group release recording listing connection file artwork mark "
                  "evidence link annotation occurrence version revision proposal history listen "
                  "collection member track episode").split():
         identities.setdefault(rule, {})["id"] = rule
@@ -363,7 +364,7 @@ def generate(archive, output, semantics):
         core = json.load(source.extractfile("schema/registry.json"))
         profile = json.load(source.extractfile("profiles/org.muzaiten/profile.json"))
         services = json.load(source.extractfile("registry/services.json"))
-    if (core["wire"], core["mdm"], core["draft"]) != (1, 1, 4):
+    if (core["wire"], core["mdm"], core["draft"]) != (1, 1, 5):
         raise ValueError("unsupported carrier registry")
     if (profile["name"], profile["version"]) != ("org.muzaiten", 1):
         raise ValueError("unsupported application profile")

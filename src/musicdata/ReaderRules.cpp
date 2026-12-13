@@ -295,7 +295,7 @@ void evidence(const Value &body)
 {
     const auto name = textMember(body, "kind");
     const auto &value = *member(body, "value");
-    if (oneOf(name, "qualified/1|audio-match/1|authority-resolution/1"))
+    if (oneOf(name, "qualified/1|audio-match/1|authority-resolution/1|entry/1"))
         requireRule(member(body, "origin"), "EVIDENCE-ORIGIN");
     for (const auto &entry : vocabulary) {
         if (entry.name != name)
@@ -313,6 +313,10 @@ void evidence(const Value &body)
         requireRule(!items(member(value, "differs")).empty(), "EVIDENCE-SHAPE");
     if (name == "audio-match/1")
         requireRule(isKindName(textMember(value, "method")), "EVIDENCE-SHAPE");
+    if (name == "entry/1") {
+        if (const auto *run = get<std::string>(member(value, "run")))
+            requireRule(prefix(*run) == "run", "EVIDENCE-SHAPE");
+    }
     if (name == "collection-reading/1")
         requireRule(distinct(items(member(value, "members"))), "EVIDENCE-SHAPE");
     if (oneOf(name, "catalogue-metadata/1|private-metadata/1"))
@@ -714,6 +718,18 @@ void checkSemanticRecord(RecordKind kind, const Value &body)
     case Listing:
         requireRule(oneOf(textMember(body, "scope"), "public|account"), "REC-SCHEMA");
         break;
+    case Mark:
+        if (const auto *span = member(body, "span")) {
+            if (get<Value::Map>(span) || marked(span))
+                requireRule(oneOf(prefix(textMember(body, "subject")), "recording|occurrence"), "MARK-SPAN");
+            if (get<Value::Map>(span)) {
+                const auto *at = get<std::uint64_t>(member(span, "at_ms"));
+                const auto *end = get<std::uint64_t>(member(span, "end_ms"));
+                if (end)
+                    requireRule(at && *end > *at, "MARK-SPAN");
+            }
+        }
+        break;
     case Evidence:
         evidence(body);
         break;
@@ -879,7 +895,7 @@ bool redactSharing(RecordKind kind, Value &body, Carrier carrier, ValueProfile p
                 continue;
             case MemberDisposition::Optional:
                 // Assertion provenance and immutable fields cannot be erased to admit the record.
-                if (kind == Evidence || kind == Annotation || kind == Link || kind == Ext)
+                if (kind == Mark || kind == Evidence || kind == Annotation || kind == Link || kind == Ext)
                     return false;
                 it = map.erase(it);
                 continue;
@@ -902,7 +918,7 @@ bool redactSharing(RecordKind kind, Value &body, Carrier carrier, ValueProfile p
         if (!admitted) {
             // Optional non-assertion containers without opt<T> (such as trace.added_at)
             // may be omitted when a required nested member is not admitted.
-            if (kind != Evidence && kind != Annotation && kind != Link && kind != Ext
+            if (kind != Mark && kind != Evidence && kind != Annotation && kind != Link && kind != Ext
                 && memberDisposition(kind, carrier, field) == MemberDisposition::Optional) {
                 it = map.erase(it);
                 continue;

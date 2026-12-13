@@ -101,7 +101,7 @@ bool PlaylistExport::dependency(std::string_view id)
     if (candidate.next()) {
         const auto raw = candidate.bytes(0);
         const auto [kind, body] = decodeNamed(raw, context);
-        if (kind >= Artist && kind <= Artwork) {
+        if (kind >= Artist && kind <= Mark) {
             // The owning release may already be present with a different
             // carried track list. One export can carry only one release body.
             if (!identities.contains(textMember(body, "id"))) {

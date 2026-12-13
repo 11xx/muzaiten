@@ -16,16 +16,16 @@ using enum RecordKind;
 
 constexpr RecordKind mztOrder[]{
     Header, Artist, Work, ReleaseGroup, Release, Recording, Listing, Connection, File,
-    Artwork, Evidence, Link, Annotation, Occurrence, Former, Version, Revision, Trace,
+    Artwork, Mark, Evidence, Link, Annotation, Occurrence, Former, Version, Revision, Trace,
     Baseline, Proposal, Binding, Ext, Trailer
 };
 constexpr RecordKind mhmOrder[]{
     Header, Artist, Work, ReleaseGroup, Release, Recording, Listing, Connection, File,
-    Artwork, History, Listen, Evidence, Link, Annotation, Ext, Trailer
+    Artwork, Mark, History, Listen, Evidence, Link, Annotation, Ext, Trailer
 };
 constexpr RecordKind mlbOrder[]{
     Header, Artist, Work, ReleaseGroup, Release, Recording, Listing, Connection, File,
-    Artwork, Collection, Member, History, Listen, Evidence, Link, Annotation, Ext, Section, Trailer
+    Artwork, Mark, Collection, Member, History, Listen, Evidence, Link, Annotation, Ext, Section, Trailer
 };
 constexpr RecordKind sectionOrder[]{
     Occurrence, Former, Version, Revision, Trace, Baseline, Proposal, Binding
@@ -75,7 +75,7 @@ private:
     void bundle(RecordKind kind, const Value &body)
     {
         if (std::ranges::find(sectionOrder, kind) != std::end(sectionOrder)) {
-            require(!playlist.empty() && !retired, "MLB-SECTION");
+            require(!playlist.empty() && (!retired || kind == Former), "MLB-SECTION");
             advanceRank(local, rank(sectionOrder, kind));
             return;
         }
@@ -86,6 +86,11 @@ private:
             playlist = next;
             const auto *flag = member(body, "retired");
             retired = flag && std::get<bool>(flag->data);
+            if (retired) {
+                const auto *history = member(body, "history");
+                require(!history || std::holds_alternative<std::monostate>(history->data)
+                    || isWithheld(*history), "MLB-SECTION");
+            }
             local = 0;
         }
     }

@@ -124,7 +124,7 @@ try {
             std::ofstream raw(multiMzt, std::ios::binary);
             DocumentWriter writer(raw, Carrier::Mzt);
             writer.add(RecordKind::Header, buildTwinRecord(
-                "{\"header\":{\"format\":\"mzt\",\"version\":1,\"draft\":4,\"profile\":\"private\","
+                "{\"header\":{\"format\":\"mzt\",\"version\":1,\"draft\":5,\"profile\":\"private\","
                 "\"playlist\":\"playlist_00000000000000000000000001\","
                 "\"revision\":\"revision_00000000000000000000000001\",\"kind\":\"playlist\"}}\n"));
             writer.add(RecordKind::Recording, buildTwinRecord(
@@ -275,7 +275,7 @@ try {
             TransformOptions opts;
             TransformContext ctx(opts);
             auto header = decodeNamed(buildTwinRecord(
-                "{\"header\":{\"format\":\"mlb\",\"version\":1,\"draft\":4,\"profile\":\"private\","
+                "{\"header\":{\"format\":\"mlb\",\"version\":1,\"draft\":5,\"profile\":\"private\","
                 "\"generation\":\"generation_00000000000000000000000001\","
                 "\"inventory\":{\"listeners\":[],\"histories\":[],\"playlists\":["
                 "\"playlist_00000000000000000000000001\",\"playlist_00000000000000000000000002\"],"

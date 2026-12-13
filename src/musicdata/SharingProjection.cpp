@@ -109,6 +109,8 @@ public:
             context.checkpoint();
             const auto [kind, body] = decodeNamed(records[i].bytes, context);
             identify(textMember(body, kind == Section ? "playlist" : "id"), i);
+            if (kind == Mark)
+                entries[i].isMark = true;
             if (kind == Release)
                 releaseTracks(body, [&](const Value &track) { identify(textMember(track, "id"), i); });
             if (kind == Trace)
@@ -123,7 +125,7 @@ public:
                 if (target == missing)
                     discard(i);
                 else
-                    addDependency(target, i, false);
+                    addDependency(target, i, EdgeKind::Required);
             };
             recordReferences(carrier, kind, body, [&](std::string_view id, ReferenceSlot slot) {
                 if (slot != ReferenceSlot::Alias && (strict || slot == ReferenceSlot::Required) && mustCarry(id)) {
@@ -134,10 +136,16 @@ public:
                         ++entries[i].endpoints;
                     } else if (const auto target = index(id); target != missing) {
                         ++entries[i].endpoints;
-                        addDependency(target, i, true);
+                        addDependency(target, i, EdgeKind::Alias);
                     }
                 }
             });
+            if (!strict && kind == Annotation) {
+                if (const auto target = index(textMember(body, "subject")); target != missing && entries[target].isMark) {
+                    ++entries[target].annotators;
+                    addDependency(i, target, EdgeKind::Annotator);
+                }
+            }
             if (kind == Link && textMember(body, "relation") == "similar-cover")
                 for (const auto &cite : items(member(body, "cites")))
                     required(asText(cite));
@@ -146,13 +154,20 @@ public:
             if (entries[i].alias && entries[i].endpoints == 0)
                 discard(i);
         }
+        if (!strict) {
+            for (std::size_t i = 0; i < records.size(); ++i)
+                if (entries[i].isMark && entries[i].annotators == 0)
+                    discard(i);
+        }
         while (!queue.empty()) {
             context.checkpoint();
             auto removed = queue.back();
             queue.pop_back();
             for (auto edge = entries[removed].first; edge != missing; edge = edges[edge].next) {
                 const auto &entry = edges[edge];
-                if (!entry.alias || --entries[entry.dependent].endpoints == 0)
+                if (entry.kind == EdgeKind::Required
+                    || (entry.kind == EdgeKind::Alias && --entries[entry.dependent].endpoints == 0)
+                    || (entry.kind == EdgeKind::Annotator && --entries[entry.dependent].annotators == 0))
                     discard(entry.dependent);
             }
         }
@@ -162,7 +177,7 @@ public:
 
     void redactMissing(RecordKind kind, Value &body) const
     {
-        std::array<bool, static_cast<std::size_t>(ReferenceSlot::Attribution) + 1> gone{};
+        std::array<bool, static_cast<std::size_t>(ReferenceSlot::MarkSource) + 1> gone{};
         recordReferences(carrier, kind, body, [&](std::string_view id, ReferenceSlot slot) {
             if (slot != ReferenceSlot::Required && slot != ReferenceSlot::Alias && mustCarry(id)) {
                 const auto target = index(id);
@@ -180,16 +195,22 @@ public:
         redact(ReferenceSlot::Source, "source", "private");
         if (gone[static_cast<unsigned>(ReferenceSlot::Attribution)])
             setMember(*editMember(body, "attribution"), "ref", withholding("private"));
+        if (gone[static_cast<unsigned>(ReferenceSlot::MarkSource)])
+            if (auto *span = editMember(body, "span"); get<Value::Map>(span))
+                setMember(*span, "source", withholding("private"));
     }
 
 private:
+    enum class EdgeKind : std::uint8_t { Required, Alias, Annotator };
     struct Entry {
         std::size_t first = missing;
         unsigned endpoints = 0;
+        unsigned annotators = 0;
         bool alias = false;
+        bool isMark = false;
         bool discarded = false;
     };
-    struct Edge { std::size_t next, dependent; bool alias; };
+    struct Edge { std::size_t next, dependent; EdgeKind kind; };
 
     void identify(std::string_view id, std::size_t record)
     {
@@ -220,9 +241,9 @@ private:
             queue.push_back(i);
     }
 
-    void addDependency(std::size_t target, std::size_t dependent, bool alias)
+    void addDependency(std::size_t target, std::size_t dependent, EdgeKind kind)
     {
-        edges.push_back({std::exchange(entries[target].first, edges.size()), dependent, alias});
+        edges.push_back({std::exchange(entries[target].first, edges.size()), dependent, kind});
     }
 
     TransformContext &context;

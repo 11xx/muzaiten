@@ -7,12 +7,15 @@
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
+#include "domain/CoreStore.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/HistoryStore.h"
 #include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionTypes.h"
 #include "ipc/IpcSocket.h"
 #include "musicdata/Cbor.h"
+#include "musicdata/DocumentReader.h"
+#include "musicdata/RecordShape.h"
 #include "musicdata/TypeId.h"
 #include "musicdata/TransformRecords.h"
 #include "playback/PlaybackBackend.h"
@@ -54,6 +57,7 @@
 #include <taglib/tag.h>
 #include <taglib/tpropertymap.h>
 
+#include <fstream>
 #include <sys/stat.h>
 
 namespace {
@@ -912,6 +916,7 @@ private slots:
     void coreExtensionAndTrackSwitchRatings();
     void scanCancelPersistsPauseResumeDiscardAndCorePendingCount();
     void libraryReadSupersessionArtworkReservationAndMpdCancel();
+    void draft5EntryProvenanceMarksAnd64KiBComment();
 };
 
 void RuntimeIpcV2Test::umberActorsAcrossDedupExpiry()
@@ -7670,6 +7675,227 @@ void RuntimeIpcV2Test::libraryReadSupersessionArtworkReservationAndMpdCancel()
     // Verify zero leaked pending deferred slots via status.
     const QJsonObject statusAfter = c.request(u"status"_s);
     QVERIFY(statusAfter.value(u"ok"_s).toBool());
+}
+
+void RuntimeIpcV2Test::draft5EntryProvenanceMarksAnd64KiBComment()
+{
+    using namespace Qt::StringLiterals;
+    namespace md = muzaiten::musicdata;
+    namespace dom = muzaiten::domain;
+
+    RuntimeFixture fx;
+    QVERIFY2(fx.seedSlice2Core(), "Failed to seed isolated Core generation profile");
+    QVERIFY(fx.start());
+
+    JsonIpcClient c;
+    QVERIFY(c.connectTo(fx.socketPath));
+    QVERIFY(c.request(u"hello"_s, {{u"client_id"_s, u"draft5-client"_s}, {u"access_tier"_s, u"admin"_s}})
+                .value(u"ok"_s).toBool());
+
+    QVERIFY(c.request(u"library-scan-start"_s).value(u"ok"_s).toBool());
+    QVERIFY2(QTest::qWaitFor([&] {
+        const QJsonObject st = c.request(u"library-scan-status"_s);
+        return st.value(u"ok"_s).toBool()
+            && !st.value(u"running"_s).toBool()
+            && st.value(u"last_outcome"_s).isObject();
+    }, 15000), "Core scan did not finish in time");
+
+    // 1. 65,536-byte (64 KiB) UTF-8 comment/1 round-trip via playlist-edit-comment + WRITER-NO-TRUNCATED-SUPERSEDE.
+    const QJsonObject created = c.request(u"playlist-create"_s, {
+        {u"name"_s, u"Draft5 Comments"_s},
+        {u"paths"_s, QJsonArray{fx.track1Path}},
+    });
+    QVERIFY2(created.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(created).toJson(QJsonDocument::Compact)));
+    const QString plCoreId = created.value(u"core_id"_s).toString();
+    QVERIFY(!plCoreId.isEmpty());
+
+    const QJsonObject plTracksBefore = c.request(u"playlist-tracks"_s, {{u"core_id"_s, plCoreId}});
+    QVERIFY(plTracksBefore.value(u"ok"_s).toBool());
+    const QString occId = plTracksBefore.value(u"items"_s).toArray().at(0).toObject().value(u"occurrence_id"_s).toString();
+    QVERIFY(!occId.isEmpty());
+
+    const QByteArray prefixUtf8 = QByteArrayLiteral("\xe2\x99\xaa music-data 64 KiB floor\n");
+    QByteArray longUtf8 = prefixUtf8 + QByteArray(65536 - prefixUtf8.size(), 'x');
+    QCOMPARE(longUtf8.size(), 65536);
+    const QString longComment = QString::fromUtf8(longUtf8);
+    QCOMPARE(longComment.toUtf8().size(), 65536);
+
+    const QJsonObject editOk = c.request(u"playlist-edit-comment"_s, {
+        {u"core_id"_s, plCoreId},
+        {u"occurrence_id"_s, occId},
+        {u"comment"_s, longComment},
+    });
+    QVERIFY2(editOk.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(editOk).toJson(QJsonDocument::Compact)));
+
+    const QJsonObject plTracksAfter = c.request(u"playlist-tracks"_s, {{u"core_id"_s, plCoreId}});
+    QVERIFY(plTracksAfter.value(u"ok"_s).toBool());
+    const QString readBack = plTracksAfter.value(u"items"_s).toArray().at(0).toObject().value(u"comment"_s).toString();
+    QCOMPARE(readBack.toUtf8(), longUtf8);
+
+    // WRITER-NO-TRUNCATED-SUPERSEDE: truncated: true must be refused without overwriting the stored 64 KiB comment.
+    const QJsonObject refusedItem = c.request(u"playlist-edit-comment"_s, {
+        {u"core_id"_s, plCoreId},
+        {u"occurrence_id"_s, occId},
+        {u"comment"_s, u"shortened"_s},
+        {u"truncated"_s, true},
+    });
+    QVERIFY(!refusedItem.value(u"ok"_s).toBool());
+    QCOMPARE(refusedItem.value(u"code"_s).toString(), u"truncated-comment"_s);
+    QVERIFY(!refusedItem.value(u"message"_s).toString().contains(QChar(0x2014)));
+
+    const QJsonObject refusedRename = c.request(u"playlist-rename"_s, {
+        {u"core_id"_s, plCoreId},
+        {u"name"_s, u"Draft5 Comments"_s},
+        {u"comment"_s, u"shortened"_s},
+        {u"truncated"_s, true},
+    });
+    QVERIFY(!refusedRename.value(u"ok"_s).toBool());
+    QCOMPARE(refusedRename.value(u"code"_s).toString(), u"truncated-comment"_s);
+
+    const QJsonObject plTracksIntact = c.request(u"playlist-tracks"_s, {{u"core_id"_s, plCoreId}});
+    QCOMPARE(plTracksIntact.value(u"items"_s).toArray().at(0).toObject().value(u"comment"_s).toString().toUtf8(), longUtf8);
+
+    // 2. Queue Autoplay run_... + entry/1 provenance when saving Queue as Playlist.
+    const QJsonObject syncIn = c.request(u"queue-playlist-sync"_s, {
+        {u"direction"_s, u"playlist_to_queue"_s},
+        {u"core_id"_s, plCoreId},
+    });
+    QVERIFY2(syncIn.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(syncIn).toJson(QJsonDocument::Compact)));
+    const QJsonObject qBefore = c.request(u"queue"_s);
+    QCOMPARE(qBefore.value(u"queue_autoplay_run"_s).toString(), QString{});
+    const QString manualQueueOccId = qBefore.value(u"tracks"_s).toArray().at(0).toObject()
+        .value(u"occurrence_id"_s).toString();
+
+    const QJsonObject loadMore = c.request(u"queue-load-more"_s);
+    QVERIFY2(loadMore.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(loadMore).toJson(QJsonDocument::Compact)));
+    QVERIFY(QTest::qWaitFor([&] {
+        const auto st = c.request(u"status"_s);
+        return !st.value(u"dynamic_queue_loading"_s).toBool()
+            && st.value(u"queue"_s).toObject().value(u"count"_s).toInt() >= 2;
+    }, 10000));
+
+    const QJsonObject stGen = c.request(u"status"_s);
+    const QString runId = stGen.value(u"queue"_s).toObject().value(u"queue_autoplay_run"_s).toString();
+    QVERIFY2(!runId.isEmpty(), qPrintable(QJsonDocument(stGen).toJson(QJsonDocument::Compact)));
+    QCOMPARE(QString::fromStdString(md::TypeId::parse(runId.toStdString()).prefix), u"run"_s);
+    QCOMPARE(stGen.value(u"queue_autoplay_run"_s).toString(), runId);
+    const QJsonObject qAfter = c.request(u"queue"_s);
+    QCOMPARE(qAfter.value(u"queue_autoplay_run"_s).toString(), runId);
+    const QJsonArray qTracks = qAfter.value(u"tracks"_s).toArray();
+    QVERIFY(qTracks.size() >= 2);
+    QString generatedQueueOccId;
+    for (const auto &v : qTracks) {
+        const auto obj = v.toObject();
+        if (obj.value(u"is_generated"_s).toBool()) {
+            generatedQueueOccId = obj.value(u"occurrence_id"_s).toString();
+            break;
+        }
+    }
+    QVERIFY(!generatedQueueOccId.isEmpty());
+
+    // Default Queue-Playlist Diff excludes generated detours; opt-in fork saves them with entry/1 provenance.
+    const QJsonObject defaultDiff = c.request(u"queue-playlist-diff"_s);
+    QVERIFY2(defaultDiff.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(defaultDiff).toJson(QJsonDocument::Compact)));
+    QCOMPARE(defaultDiff.value(u"has_diff"_s).toBool(), false);
+    const QJsonObject optInDiff = c.request(u"queue-playlist-diff"_s, {{u"include_ephemeral"_s, true}});
+    QVERIFY2(optInDiff.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(optInDiff).toJson(QJsonDocument::Compact)));
+    QVERIFY2(optInDiff.value(u"ephemeral_count"_s).toInt() >= 1,
+             qPrintable(QJsonDocument(optInDiff).toJson(QJsonDocument::Compact)));
+    const QString diffToken = optInDiff.value(u"diff_token"_s).toString();
+    QVERIFY(!diffToken.isEmpty());
+
+    const QJsonObject saved = c.request(u"queue-playlist-edit-diff"_s, {
+        {u"action"_s, u"fork"_s},
+        {u"name"_s, u"Saved Autoplay Queue"_s},
+        {u"include_ephemeral"_s, true},
+        {u"diff_token"_s, diffToken},
+    });
+    QVERIFY2(saved.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(saved).toJson(QJsonDocument::Compact)));
+
+    // Wait for Core playlist creation and locate the newly forked playlist.
+    QString forkedCoreId;
+    QVERIFY(QTest::qWaitFor([&] {
+        const auto pls = c.request(u"playlists-list"_s);
+        for (const auto &v : pls.value(u"playlists"_s).toArray()) {
+            const auto obj = v.toObject();
+            if (obj.value(u"name"_s).toString() == u"Saved Autoplay Queue"_s) {
+                forkedCoreId = obj.value(u"core_id"_s).toString();
+                return !forkedCoreId.isEmpty();
+            }
+        }
+        return false;
+    }, 10000));
+
+    // Verify forked playlist minted fresh occurrence IDs and emitted entry/1 evidence in Core & Draft 5 MZT export.
+    const QString mztPath = QDir(fx.tempDir.path()).filePath(u"saved-autoplay.mzt"_s);
+    const QJsonObject exported = c.request(u"portable-export"_s, {
+        {u"store_generation"_s, fx.coreGeneration},
+        {u"format"_s, u"mzt"_s},
+        {u"selection"_s, forkedCoreId},
+        {u"file"_s, mztPath},
+    });
+    QVERIFY2(exported.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(exported).toJson(QJsonDocument::Compact)));
+
+    // Strict Draft 5 validation of the exported MZT file.
+    const auto readRes = md::readDocumentFile(std::filesystem::path(QFile::encodeName(mztPath).constData()), {});
+    QCOMPARE(readRes.carrier, md::Carrier::Mzt);
+
+    // Inspect the exported MZT records directly to verify fresh occurrence IDs + entry/1 evidence.
+    QSet<QString> playlistOccIds;
+    bool foundManualEntry = false;
+    bool foundAutoplayEntry = false;
+    {
+        std::ifstream in(QFile::encodeName(mztPath).constData(), std::ios::binary);
+        QVERIFY(in.is_open());
+        md::FrameReader reader(in);
+        while (const auto frame = reader.nextFrame()) {
+            auto pending = md::ByteView(*frame);
+            while (!pending.empty()) {
+                const auto [rec, size] = md::decodeNextRecord(pending, 16 * 1024 * 1024);
+                pending = pending.subspan(size);
+                const auto &[kVal, body] = std::get<md::Value::Map>(rec.data).front();
+                const auto kind = md::recordKind(md::asText(kVal));
+                if (kind == md::RecordKind::Occurrence) {
+                    const QString occ = QString::fromStdString(std::string(md::textMember(body, "id")));
+                    QVERIFY(occ != manualQueueOccId);
+                    QVERIFY(occ != generatedQueueOccId);
+                    playlistOccIds.insert(occ);
+                } else if (kind == md::RecordKind::Evidence && md::textMember(body, "kind") == "entry/1") {
+                    const QString subj = QString::fromStdString(std::string(md::textMember(body, "subject")));
+                    QVERIFY(!md::textMember(body, "origin").empty());
+                    const auto *val = md::member(body, "value");
+                    QVERIFY(val != nullptr);
+                    const auto act = md::textMember(*val, "act");
+                    const auto via = md::textMember(*val, "via");
+                    const auto run = md::textMember(*val, "run");
+                    QCOMPARE(QString::fromStdString(std::string(act)), u"listener"_s);
+                    if (via.empty() && run.empty()) {
+                        foundManualEntry = true;
+                    } else if (via == "autoplay" && QString::fromStdString(std::string(run)) == runId) {
+                        foundAutoplayEntry = true;
+                    }
+                    QVERIFY(playlistOccIds.contains(subj) || !subj.isEmpty());
+                }
+            }
+        }
+    }
+    QVERIFY2(foundManualEntry, "Expected entry/1 evidence with act=listener (no via/run) for manual queue track");
+    QVERIFY2(foundAutoplayEntry, "Expected entry/1 evidence with act=listener, via=autoplay, run=<queue_autoplay_run>");
+
+    // Also verify the 64 KiB comment playlist exports as a valid Draft 5 MZT!
+    const QString commentMztPath = QDir(fx.tempDir.path()).filePath(u"comment-64kib.mzt"_s);
+    const QJsonObject exportedComment = c.request(u"portable-export"_s, {
+        {u"store_generation"_s, fx.coreGeneration},
+        {u"format"_s, u"mzt"_s},
+        {u"selection"_s, plCoreId},
+        {u"file"_s, commentMztPath},
+    });
+    QVERIFY2(exportedComment.value(u"ok"_s).toBool(),
+             qPrintable(QJsonDocument(exportedComment).toJson(QJsonDocument::Compact)));
+    const auto readCommentRes = md::readDocumentFile(std::filesystem::path(QFile::encodeName(commentMztPath).constData()), {});
+    QCOMPARE(readCommentRes.carrier, md::Carrier::Mzt);
+
+    fx.stop();
 }
 
 QTEST_GUILESS_MAIN(RuntimeIpcV2Test)

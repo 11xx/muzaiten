@@ -156,7 +156,7 @@ void admitRows(const Database &db, const PortableStage &stage, const PortableSto
 {
     GraphBudget graph(stop, 4'000'000);
     std::set<std::string> listenIds;
-    for (const auto kind : {Artist, Work, ReleaseGroup, Release, Recording, Listing, Connection, File, Artwork,
+    for (const auto kind : {Artist, Work, ReleaseGroup, Release, Recording, Listing, Connection, File, Artwork, Mark,
             Collection, Member, History, Listen, Link, Annotation, Evidence, Ext}) {
         Query rows(stage.rows(), R"(SELECT s.segment,s.owner,s.body,h.body,s.position,d.digest FROM incoming s
             JOIN incoming h ON h.segment=s.segment AND h.kind=?1 JOIN segments d ON d.segment=s.segment

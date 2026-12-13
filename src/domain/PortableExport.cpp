@@ -30,7 +30,7 @@ Value privateHeader(Carrier carrier, std::string_view origin)
     auto header = object();
     setMember(header, "format", stringValue(carrier == Carrier::Mhm ? "mhm" : "mlb"));
     setMember(header, "version", number(1));
-    setMember(header, "draft", number(4));
+    setMember(header, "draft", number(5));
     setMember(header, "profile", stringValue("private"));
     setMember(header, "generation", stringValue(TypeId::mint("generation").format()));
     setMember(header, "origin", stringValue(origin));
@@ -47,7 +47,7 @@ void addPassage(const Database &core, const Database &history, Carrier carrier,
     TransformRecords &records, TransformContext &context)
 {
     for (const auto kind : {Artist, Work, ReleaseGroup, Release, Recording, Listing, Connection, File,
-            Artwork, Collection, Member, History, Listen, Evidence, Link, Annotation, Ext}) {
+            Artwork, Mark, Collection, Member, History, Listen, Evidence, Link, Annotation, Ext}) {
         const bool playlist = carrier == Carrier::Mzt, bundle = carrier == Carrier::Mlb;
         if ((!bundle && (kind == Collection || kind == Member)) || (playlist && (kind == History || kind == Listen)))
             continue;
@@ -85,7 +85,7 @@ public:
           records(&transform.memory), nodes(&transform.memory), pending(&transform.memory),
           seen(&transform.memory), order(&transform.memory), knownDerived(&transform.memory),
           checkedOrigins(&transform.memory), historyOnlyOrigins(&transform.memory),
-          playlistParts(&transform.memory) {}
+          playlistParts(&transform.memory), annotatedMarks(&transform.memory) {}
 
     void playlist(const Value &header, TransformRecords &places, TransformRecords &out, bool sharing);
     void histories(const ExportNames &listeners, const ExportNames &lineages, TransformRecords &out);
@@ -118,6 +118,8 @@ private:
     ExportNames checkedOrigins;
     ExportNames historyOnlyOrigins;
     ExportNames playlistParts;
+    struct AnnotatedMark { RowId rid; std::pmr::string id; Bytes body; };
+    std::pmr::multimap<std::pmr::string, AnnotatedMark, std::less<>> annotatedMarks;
 };
 
 void SelectedPassage::reach(std::string_view id, Tier tier, std::optional<std::size_t> record)
@@ -251,6 +253,19 @@ void SelectedPassage::dependents(std::string_view id, Tier tier)
         collect(Query(core, R"(SELECT r.rid,j.public_id,r.kind,r.body FROM identity i
             CROSS JOIN annotation_key k ON k.subject_rid=i.rid CROSS JOIN annotation a USING(k)
             CROSS JOIN record r ON r.rid=a.rid CROSS JOIN identity j ON j.rid=r.rid WHERE i.public_id=?1)", id), false, tier);
+        const auto [firstMark, lastMark] = annotatedMarks.equal_range(id);
+        for (auto it = firstMark; it != lastMark; ++it) {
+            context.checkpoint();
+            const auto &m = it->second;
+            if (!seen.emplace(false, m.rid).second) {
+                reach(m.id, tier);
+                continue;
+            }
+            const auto index = records.size();
+            add(records, Mark, decodeRecord(m.body), context);
+            order.emplace_back(m.id, index);
+            reach(m.id, tier, index);
+        }
     } else if (tier == Tier::Selected) {
         collect(Query(history, R"(SELECT r.rid,j.public_id,r.kind,r.body FROM history_identity i
             CROSS JOIN history_evidence e ON e.subject_rid=i.rid CROSS JOIN history_record r ON r.rid=e.rid
@@ -303,8 +318,16 @@ void SelectedPassage::expandRecord(std::string_view id, const TransformRecord &r
         reach(textMember(body, "recording"), Tier::Context);
         const auto *source = member(body, "source");
         for (const auto field : {"file", "listing"}) audio(text(member(source, field)));
-    } else if (kind == Annotation && catalogueEntity(prefix(textMember(body, "subject")))) {
-        reach(textMember(body, "subject"), Tier::Context);
+    } else if (kind == Annotation) {
+        const auto subject = textMember(body, "subject");
+        if (prefix(subject) == "mark")
+            reach(subject, Tier::Selected);
+        else if (catalogueEntity(prefix(subject)))
+            reach(subject, Tier::Context);
+    } else if (kind == Mark) {
+        const auto subject = textMember(body, "subject");
+        if (catalogueEntity(prefix(subject)))
+            reach(subject, Tier::Context);
     } else if (kind == Link && textMember(body, "relation") == "listen-of") {
         reach(textMember(body, "to"), Tier::Context);
     }
@@ -360,6 +383,20 @@ void SelectedPassage::playlist(const Value &header, TransformRecords &places, Tr
         }
     };
     own(textMember(header, "playlist"));
+    {
+        Query marks(core, R"(SELECT r.rid,i.public_id,r.body FROM record r JOIN identity i USING(rid)
+            WHERE r.kind='mark' AND EXISTS(SELECT 1 FROM annotation_key k WHERE k.subject_rid=r.rid))");
+        while (marks.next()) {
+            context.checkpoint();
+            const auto raw = marks.bytes(2);
+            const auto body = decodeRecord(raw);
+            const auto subject = textMember(body, "subject");
+            if (subject.empty()) continue;
+            annotatedMarks.emplace(std::pmr::string(subject, &context.memory),
+                AnnotatedMark{marks.integer(0), std::pmr::string(marks.text(1), &context.memory),
+                    Bytes(raw.begin(), raw.end())});
+        }
+    }
     ExportNames placeRecordings(&context.memory);
     for (const auto &row : places) {
         const auto [kind, body] = decodeNamed(row.bytes, context);
@@ -431,6 +468,7 @@ Value playlistHeader(const Database &core, std::string_view id, RowId &row)
     if (!current.next()) fail(CoreErrorCode::Unheld, "Portable playlist is unavailable");
     row = current.integer(0);
     auto header = decodeRecord(current.bytes(1));
+    setMember(header, "draft", number(5));
     setMember(header, "profile", stringValue("private"));
     eraseMember(header, "projection");
     return header;

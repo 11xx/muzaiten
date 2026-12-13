@@ -1184,7 +1184,8 @@ std::optional<PlaylistOccurrencePrivateMetadata> extensionOriginMetadata(const T
 }
 
 std::vector<PlaylistOccurrenceInput> playlistMirrorInputs(const QVector<Track> &tracks, const CorePath &path,
-                                                          const ServiceRoutingTable *routing = nullptr)
+                                                          const ServiceRoutingTable *routing = nullptr,
+                                                          const std::function<std::optional<EntryProvenanceInput>(const Track &)> &provenanceFor = {})
 {
     std::vector<PlaylistOccurrenceInput> inputs;
     inputs.reserve(tracks.size());
@@ -1260,7 +1261,9 @@ std::vector<PlaylistOccurrenceInput> playlistMirrorInputs(const QVector<Track> &
             const auto id = track.extensionConnectionId.toStdString();
             if (isHeld(id, "connection")) setMember(body, "connection", stringValue(id));
         }
-        inputs.push_back({encodeRecord(body), std::nullopt, extensionOriginMetadata(track, /*includeMaskedSupplied=*/true)});
+        inputs.push_back({encodeRecord(body), std::nullopt,
+                          extensionOriginMetadata(track, /*includeMaskedSupplied=*/true),
+                          provenanceFor ? provenanceFor(track) : std::nullopt});
     }
     return inputs;
 }
@@ -1698,7 +1701,8 @@ void QueueSession::finishExtensionEnqueue(const CoreCommandOutcome *outcome, boo
         scheduleQueueStateSave();
 }
 
-void QueueSession::restoreEphemeralIds(const QJsonArray &ids, const QJsonArray &generated)
+void QueueSession::restoreEphemeralIds(const QJsonArray &ids, const QJsonArray &generated,
+                                       const QString &autoplayRun, const QString &autoplayVia)
 {
     QSet<QString> live;
     for (const auto &track : m_player.queue()) live.insert(track.queueOccurrenceId);
@@ -1709,8 +1713,17 @@ void QueueSession::restoreEphemeralIds(const QJsonArray &ids, const QJsonArray &
             m_ephemeralOccurrenceIds.insert(occurrence);
         }
     }
-    for (const auto &id : generated)
-        if (m_explicitEphemeralIds.contains(id.toString())) m_generatedIds.insert(id.toString());
+    for (const auto &id : generated) {
+        const auto occurrence = id.toString();
+        if (m_explicitEphemeralIds.contains(occurrence)) m_generatedIds.insert(occurrence);
+    }
+    if (!m_generatedIds.isEmpty() && !autoplayRun.isEmpty()) {
+        m_autoplayRun = autoplayRun;
+        m_autoplayVia = autoplayVia;
+        const QString via = !autoplayVia.isEmpty() ? autoplayVia : QStringLiteral("autoplay");
+        for (const auto &occurrence : std::as_const(m_generatedIds))
+            m_generatedProvenance.insert(occurrence, {via, autoplayRun});
+    }
 }
 
 void QueueSession::saveCoreEphemeralIds()
@@ -1722,9 +1735,13 @@ void QueueSession::saveCoreEphemeralIds()
         if (m_generatedIds.contains(track.queueOccurrenceId)) generated.append(track.queueOccurrenceId);
     }
     const auto key = QStringLiteral("queue.ephemeral");
-    const auto encoded = ids.isEmpty() ? QString{} : QString::fromUtf8(QJsonDocument(
-        QJsonObject{{QStringLiteral("key"), m_queueId}, {QStringLiteral("ids"), ids},
-                    {QStringLiteral("generated"), generated}}).toJson(QJsonDocument::Compact));
+    QJsonObject payload{{QStringLiteral("key"), m_queueId}, {QStringLiteral("ids"), ids},
+                        {QStringLiteral("generated"), generated}};
+    if (!generated.isEmpty() && !m_autoplayRun.isEmpty()) {
+        payload.insert(QStringLiteral("autoplay_run"), m_autoplayRun);
+        if (!m_autoplayVia.isEmpty()) payload.insert(QStringLiteral("autoplay_via"), m_autoplayVia);
+    }
+    const auto encoded = ids.isEmpty() ? QString{} : QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Compact));
     if (encoded == m_savedEphemeralJson) return;
     if (encoded.isEmpty() ? m_state.removeSetting(key) : m_state.setSetting(key, encoded)) {
         m_savedEphemeralJson = encoded;
@@ -1939,7 +1956,9 @@ bool QueueSession::loadQueueState()
             const auto detours = QJsonDocument::fromJson(m_savedEphemeralJson.toUtf8()).object();
             if (detours.value(QStringLiteral("key")).toString() == m_queueId) {
                 restoreEphemeralIds(detours.value(QStringLiteral("ids")).toArray(),
-                                    detours.value(QStringLiteral("generated")).toArray());
+                                    detours.value(QStringLiteral("generated")).toArray(),
+                                    detours.value(QStringLiteral("autoplay_run")).toString(),
+                                    detours.value(QStringLiteral("autoplay_via")).toString());
             }
             StartupTiming::mark("queue_model_inserted");
             if (m_extensionQueueRestored) m_extensionQueueRestored();
@@ -2462,8 +2481,15 @@ void QueueSession::setQueueIdentity(const QString &id, const QString &kind,
                 if (!t.queueOccurrenceId.isEmpty()) liveIds.insert(t.queueOccurrenceId);
             }
             m_generatedIds.intersect(liveIds);
+            for (auto it = m_generatedProvenance.begin(); it != m_generatedProvenance.end();) {
+                if (!m_generatedIds.contains(it.key())) it = m_generatedProvenance.erase(it);
+                else ++it;
+            }
+            if (m_generatedIds.isEmpty()) resetAutoplayRun();
         } else {
             m_generatedIds.clear();
+            m_generatedProvenance.clear();
+            resetAutoplayRun();
         }
     }
     const qint64 nextPlaylistId = normalizedKind == QStringLiteral("playlist") ? playlistId : 0;
@@ -2838,7 +2864,8 @@ bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTrac
 
         if (!newTracks.isEmpty()) {
             const auto routing = m_serviceRouting ? m_serviceRouting() : nullptr;
-            auto inputs = playlistMirrorInputs(newTracks, m_core->ratingCorePath(), routing.get());
+            auto inputs = playlistMirrorInputs(newTracks, m_core->ratingCorePath(), routing.get(),
+                [this](const Track &track) { return entryProvenanceForTrack(track); });
             if (!inputs.empty()) {
                 const auto admitted = m_core->submit(this,
                     {newQueueIdentity().toStdString(),
@@ -3019,7 +3046,8 @@ bool QueueSession::forkQueueAsNewPlaylist(const QString &name, const QVector<Tra
     }
     if (m_core) {
         const auto routing = m_serviceRouting ? m_serviceRouting() : nullptr;
-        auto inputs = playlistMirrorInputs(tracks, m_core->ratingCorePath(), routing.get());
+        auto inputs = playlistMirrorInputs(tracks, m_core->ratingCorePath(), routing.get(),
+            [this](const Track &track) { return entryProvenanceForTrack(track); });
         if (inputs.empty()) return false;
         return submitCore({newQueueIdentity().toStdString(),
                            PlaylistCommand{CreatePlaylist{trimmed.toStdString(), {}, "manual", "private",
@@ -3065,6 +3093,9 @@ void QueueSession::resetQueueToBasePlaylist()
         }
     }
     m_ephemeralOccurrenceIds.clear();
+    m_generatedIds.clear();
+    m_generatedProvenance.clear();
+    resetAutoplayRun();
     m_pendingEphemeralPaths.clear();
     m_player.resetQueue(m_basePlaylistTracks, restoredIndex, -1,
                         PlayerCore::QueueResetIntent::DerivedEdit, {}, /*recordUndo=*/true);
@@ -3098,6 +3129,9 @@ QueueSession::PreconditionStatus QueueSession::resetQueueToBasePlaylistFenced(
         }
     }
     m_ephemeralOccurrenceIds.clear();
+    m_generatedIds.clear();
+    m_generatedProvenance.clear();
+    resetAutoplayRun();
     m_pendingEphemeralPaths.clear();
     m_player.resetQueue(m_basePlaylistTracks, restoredIndex, -1,
                         PlayerCore::QueueResetIntent::DerivedEdit, actorId, /*recordUndo=*/true);

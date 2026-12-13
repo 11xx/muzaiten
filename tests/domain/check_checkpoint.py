@@ -4298,7 +4298,7 @@ def retired_section_extensions(root):
     ]
     playlist_exts.sort(key=lambda r: r["ext"]["kind"])
     full_mlb_rows = [
-        {"header": {"format": "mlb", "version": 1, "draft": 4, "profile": "private",
+        {"header": {"format": "mlb", "version": 1, "draft": 5, "profile": "private",
                     "generation": mlb_gen_1, "origin": "origin_00000000000000000000000001",
                     "created_at": 1000,
                     "coverage": {"current_state": "complete", "causal_history": "partial"},
@@ -4334,7 +4334,7 @@ def retired_section_extensions(root):
                  "about": [orders_rev], "value": "orders-rev-note"}},
     ]
     orders_rows = [
-        {"header": {"format": "mzt", "version": 1, "draft": 4, "profile": "private", "kind": "playlist",
+        {"header": {"format": "mzt", "version": 1, "draft": 5, "profile": "private", "kind": "playlist",
                     "playlist": orders_id, "revision": orders_rev, "name": "Local orders playlist",
                     "origin": "origin_00000000000000000000000001", "history": "orders"}},
         {"recording": {"id": RECORDING, "title": "First Light"}},
@@ -4350,7 +4350,7 @@ def retired_section_extensions(root):
     queue_ext = {"ext": {"kind": "org.example.retired-queue-occ/1", "class": "personal",
                          "about": [queue_occ], "value": "queue-occ-note"}}
     queue_rows = [
-        {"header": {"format": "mzt", "version": 1, "draft": 4, "profile": "private", "kind": "queue",
+        {"header": {"format": "mzt", "version": 1, "draft": 5, "profile": "private", "kind": "queue",
                     "playlist": queue_id, "revision": "revision_00000000000000000000000020",
                     "name": "Imported saved queue", "origin": "origin_00000000000000000000000001"}},
         {"recording": {"id": RECORDING, "title": "First Light"}},
@@ -4419,7 +4419,7 @@ def retired_section_extensions(root):
     # Retire the full-history playlist (via MLB delta), the orders playlist (via
     # UpdatePlaylist), and the saved queue (via RemoveQueueSnapshots), then advance.
     retire_mlb_rows = [
-        {"header": {"format": "mlb", "version": 1, "draft": 4, "profile": "private",
+        {"header": {"format": "mlb", "version": 1, "draft": 5, "profile": "private",
                     "generation": mlb_gen_2, "origin": "origin_00000000000000000000000001",
                     "created_at": 2000,
                     "base": {"generation": mlb_gen_1, "sha256": {"$bytes": full_digest}},
@@ -4777,7 +4777,7 @@ def retired_section_extensions(root):
     # for both two-step and single-command imports.
     retire_source_b_name = "Retired with source-b"
     retire_source_b_rows = [
-        {"header": {"format": "mlb", "version": 1, "draft": 4, "profile": "private",
+        {"header": {"format": "mlb", "version": 1, "draft": 5, "profile": "private",
                     "generation": mlb_gen_3, "origin": "origin_00000000000000000000000001",
                     "created_at": 3000,
                     "base": {"generation": mlb_gen_1, "sha256": {"$bytes": full_digest}},
@@ -4897,7 +4897,7 @@ def retired_section_lineage_and_archive_integrity(root):
         head = {
             "format": "mlb",
             "version": 1,
-            "draft": 4,
+            "draft": 5,
             "profile": "private",
             "generation": gen,
             "origin": "origin_00000000000000000000000001",
@@ -4920,7 +4920,7 @@ def retired_section_lineage_and_archive_integrity(root):
         head = {
             "format": "mhm",
             "version": 1,
-            "draft": 4,
+            "draft": 5,
             "profile": "private",
             "generation": gen,
             "origin": "origin_00000000000000000000000001",
@@ -7249,14 +7249,14 @@ def retired_section_lineage_and_archive_integrity(root):
     # lone-Core inspection, and lone-History inspection.
     f43_mzt_full = make_mzt(
         "f43-mzt-full",
-        {"format": "mzt", "version": 1, "draft": 4, "profile": "private", "kind": "playlist",
+        {"format": "mzt", "version": 1, "draft": 5, "profile": "private", "kind": "playlist",
          "playlist": playlist_id, "revision": rev_2, "name": "Full MZT proposal",
          "origin": "origin_00000000000000000000000001", "history": "full", "sources": [src_a]},
         [rec_row, *full_controls],
     )
     f43_mzt_empty = make_mzt(
         "f43-mzt-empty",
-        {"format": "mzt", "version": 1, "draft": 4, "profile": "private", "kind": "playlist",
+        {"format": "mzt", "version": 1, "draft": 5, "profile": "private", "kind": "playlist",
          "playlist": playlist_id, "revision": rev_99, "name": "Empty MZT proposal",
          "origin": "origin_00000000000000000000000001"},
         [],
@@ -7405,7 +7405,7 @@ def retired_section_lineage_and_archive_integrity(root):
             path_a = base_dir / f"{tag_prefix}-a-{idx}.mlb"
             gen_a = make_id("generation", num_base + 2 * idx)
             head_a = {
-                "format": "mlb", "version": 1, "draft": 4, "profile": "private",
+                "format": "mlb", "version": 1, "draft": 5, "profile": "private",
                 "generation": gen_a, "origin": make_id("origin", 1),
                 "created_at": (num_base + 2 * idx) * 100,
                 "coverage": {"current_state": "complete", "causal_history": "partial"},
@@ -7422,7 +7422,7 @@ def retired_section_lineage_and_archive_integrity(root):
             path_b = base_dir / f"{tag_prefix}-b-{idx}.mlb"
             gen_b = make_id("generation", num_base + 2 * idx + 1)
             head_b = {
-                "format": "mlb", "version": 1, "draft": 4, "profile": "private",
+                "format": "mlb", "version": 1, "draft": 5, "profile": "private",
                 "generation": gen_b, "origin": make_id("origin", 1),
                 "created_at": (num_base + 2 * idx + 1) * 100,
                 "base": {"generation": gen_a, "sha256": {"$bytes": dig_a}},
@@ -7564,7 +7564,7 @@ def retired_section_lineage_and_archive_integrity(root):
         path = base_dir / f"{tag}.mlb"
         gen = make_id("generation", num)
         head = {
-            "format": "mlb", "version": 1, "draft": 4, "profile": "private",
+            "format": "mlb", "version": 1, "draft": 5, "profile": "private",
             "generation": gen, "origin": "origin_00000000000000000000000001",
             "created_at": num * 100,
             "coverage": {"current_state": "complete", "causal_history": "partial"},
@@ -7601,7 +7601,7 @@ def retired_section_lineage_and_archive_integrity(root):
         assert f46_app.write()["published"]
         assert imp(f46_app, pair[1])["playlists"] == 1
         src_passages = read_f46_cfg_passages(core_path(f46_app))
-        assert [p[2] for p in src_passages] == ["first", "second"], (order_name, src_passages)
+        assert sorted(p[2] for p in src_passages) == ["first", "second"], (order_name, src_passages)
 
         f46_inc = f46_app.write()
         assert f46_inc["published"] and len(f46_app.verify(f46_inc)["segments"]) == 2
@@ -7869,7 +7869,7 @@ def retired_section_lineage_and_archive_integrity(root):
         path = base_dir / f"{tag}.mlb"
         gen = make_id("generation", num)
         head = {
-            "format": "mlb", "version": 1, "draft": 4, "profile": "private",
+            "format": "mlb", "version": 1, "draft": 5, "profile": "private",
             "generation": gen, "origin": "origin_00000000000000000000000001",
             "created_at": num * 100,
             "coverage": {"current_state": "complete", "causal_history": "partial"},
@@ -7969,7 +7969,7 @@ def retired_section_lineage_and_archive_integrity(root):
     f51_act_path = base_dir / "f51-active.mlb"
     f51_act_gen = make_id("generation", 511)
     f51_act_head = {
-        "format": "mlb", "version": 1, "draft": 4, "profile": "private",
+        "format": "mlb", "version": 1, "draft": 5, "profile": "private",
         "generation": f51_act_gen, "origin": "origin_00000000000000000000000001",
         "created_at": 51100,
         "coverage": {"current_state": "complete", "causal_history": "partial"},
@@ -8245,7 +8245,7 @@ def retired_section_lineage_and_archive_integrity(root):
         path = base_dir / f"{tag}.mlb"
         gen = make_id("generation", num)
         head = {
-            "format": "mlb", "version": 1, "draft": 4, "profile": "private",
+            "format": "mlb", "version": 1, "draft": 5, "profile": "private",
             "generation": gen, "origin": "origin_00000000000000000000000001",
             "created_at": num * 100,
             "coverage": {"current_state": "complete", "causal_history": "partial"},

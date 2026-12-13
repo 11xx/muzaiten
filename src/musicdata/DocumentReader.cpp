@@ -76,7 +76,30 @@ struct Similar {
 struct ImmutableField {
     Digest path;
     std::optional<Digest> value;
+    std::optional<std::pmr::vector<ImmutableField>> nested;
 };
+
+void joinImmutableFields(std::pmr::vector<ImmutableField> &heldFields, std::pmr::vector<ImmutableField> &incomingFields)
+{
+    requireRule(heldFields.size() == incomingFields.size(), "ID-DUP");
+    for (std::size_t i = 0; i < incomingFields.size(); ++i) {
+        auto &held = heldFields[i];
+        auto &incoming = incomingFields[i];
+        requireRule(held.path == incoming.path, "ID-DUP");
+        const bool heldWithheld = !held.value && !held.nested;
+        const bool incomingWithheld = !incoming.value && !incoming.nested;
+        if (heldWithheld) {
+            held.value = incoming.value;
+            held.nested = std::move(incoming.nested);
+        } else if (incomingWithheld) {
+            continue;
+        } else if (held.nested && incoming.nested) {
+            joinImmutableFields(*held.nested, *incoming.nested);
+        } else {
+            requireRule(held.value && incoming.value && held.value == incoming.value, "ID-DUP");
+        }
+    }
+}
 
 struct ListenWitness {
     NodeId history;
@@ -197,7 +220,9 @@ private:
     std::optional<SharingRules> sharing;
     std::optional<PlaylistHistory> playlist;
     NodeId playlistNode = noNode;
+    NodeId currentOwner = noNode;
     NodeId generation = noNode;
+    bool sectionRetired = false;
     bool causalComplete = false;
     bool subjectlessExtension = false;
     Inventory expected, observed, selection;
@@ -205,6 +230,8 @@ private:
     std::pmr::string lastExtKind;
     std::pmr::vector<std::uint8_t> lastExt;
     std::pmr::vector<Reference> refs;
+    std::pmr::vector<std::pair<NodeId, NodeId>> retiredFormers;
+    std::pmr::vector<std::pair<NodeId, NodeId>> segmentRefs;
     std::pmr::vector<std::pair<NodeId, NodeId>> aliases;
     std::pmr::vector<Edge> edges;
     std::pmr::vector<CausalConstraint> causal;
@@ -328,47 +355,41 @@ public:
 
 void StrictRead::remember(RecordKind kind, const Value &body, NodeId node)
 {
-    if (node == noNode || (kind != History && kind != Listen && kind != Annotation
+    if (node == noNode || (kind != Mark && kind != History && kind != Listen && kind != Annotation
         && kind != Link && kind != Evidence && kind != Ext))
         return;
     const auto record = recordName(kind);
     auto fields = std::pmr::vector<ImmutableField>(&memory);
-    const auto add = [&](std::string_view name, std::string_view nested, const Value &value) {
+    const auto makeField = [&](std::string_view name, std::string_view nestedName, const Value &value) {
         Sha256 key;
         key.addText(name);
-        key.addText(nested);
+        key.addText(nestedName);
         std::string path(name);
-        if (!nested.empty()) {
+        if (!nestedName.empty()) {
             path += '.';
-            path += nested;
+            path += nestedName;
         }
         const auto digest = markableMember(record, path) && isWithheld(value)
             ? std::nullopt : std::optional(valueDigest(value));
-        fields.push_back({key.finish(), digest});
+        return ImmutableField{key.finish(), digest, std::nullopt};
     };
     for (const auto &[key, value] : std::get<Value::Map>(body.data)) {
         const auto field = asText(key);
-        if (field == "attribution") {
-            // Required closed map; its member set is immutable, including an empty map.
+        if ((field == "attribution" || (kind == Mark && field == "span")) && get<Value::Map>(&value)) {
+            Sha256 keyHash;
+            keyHash.addText(field);
+            keyHash.addText({});
+            auto children = std::pmr::vector<ImmutableField>(&memory);
             for (const auto &[name, child] : std::get<Value::Map>(value.data))
-                add(field, asText(name), child);
+                children.push_back(makeField(field, asText(name), child));
+            fields.push_back({keyHash.finish(), std::nullopt, std::move(children)});
         } else {
-            add(field, {}, value);
+            fields.push_back(makeField(field, {}, value));
         }
     }
     const auto [it, inserted] = immutable.try_emplace(node, std::move(fields));
-    if (!inserted) {
-        auto &heldFields = it->second;
-        requireRule(heldFields.size() == fields.size(), "ID-DUP");
-        for (std::size_t i = 0; i < fields.size(); ++i) {
-            auto &held = heldFields[i];
-            const auto &incoming = fields[i];
-            requireRule(held.path == incoming.path && (!held.value || !incoming.value
-                || held.value == incoming.value), "ID-DUP");
-            if (!held.value)
-                held.value = incoming.value;
-        }
-    }
+    if (!inserted)
+        joinImmutableFields(it->second, fields);
 }
 
 void StrictRead::expectCausal(const CausalConstraint &constraint)
@@ -389,7 +410,7 @@ void StrictRead::expectCausal(const CausalConstraint &constraint)
 Segment::Segment(StrictRead &store, const ReaderOptions &settings, bool requireBundle)
     : chain(store), options(settings), bundled(requireBundle), memory(&store.memory),
       expected(memory), observed(memory), selection(memory), lastExtKind(memory), lastExt(memory),
-      refs(memory), aliases(memory), edges(memory), causal(memory),
+      refs(memory), retiredFormers(memory), segmentRefs(memory), aliases(memory), edges(memory), causal(memory),
       linkKeys(memory), seeds(memory), contextSeeds(memory), carried(memory),
       selectedSources(memory), similar(memory), witnesses(memory),
       subjects(memory), readings(memory), configs(memory) {}
@@ -434,6 +455,8 @@ void Segment::startSection(const Value &header)
         playlist.reset();
     }
     playlistNode = chain.identify(textMember(header, "playlist"), "playlist");
+    const auto *flag = get<bool>(member(header, "retired"));
+    sectionRetired = carrier == Carrier::Mlb && flag && *flag;
     if (carrier == Carrier::Mlb)
         observed.playlists.insert(playlistNode);
     playlist.emplace(header, playlistNode, chain, memory,
@@ -508,8 +531,12 @@ void Segment::add(RecordKind kind, const Value &body, ByteView raw)
     sort(kind, body, node, raw);
     if (carrier != Carrier::Mlb && node != noNode)
         carried.push_back(node);
-    if (carrier == Carrier::Mlb)
+    if (carrier == Carrier::Mlb) {
+        currentOwner = (kind >= Occurrence && kind <= Binding) ? playlistNode : noNode;
         chain.remember(kind, body, node);
+        if (sectionRetired && kind == Former && node != noNode)
+            retiredFormers.emplace_back(playlistNode, node);
+    }
     if (kind == Occurrence || kind == Former)
         playlist->addPlace(kind, body, node);
     if (historyControl(kind))
@@ -526,6 +553,8 @@ void Segment::edge(NodeId from, NodeId to, Tier threshold, Tier tier)
 void Segment::ref(NodeId from, NodeId to, bool alias)
 {
     refs.push_back({to, alias});
+    if (carrier == Carrier::Mlb)
+        segmentRefs.emplace_back(to, currentOwner);
     if (carrier == Carrier::Mzt)
         chain.connect(from, to);
     if (!alias)
@@ -605,6 +634,8 @@ void Segment::assertion(RecordKind kind, const Value &body, NodeId node)
         if (fresh)
             chain.assertionParents.push_back(target);
         causal.push_back({target, recordName(kind)});
+        if (carrier == Carrier::Mlb)
+            segmentRefs.emplace_back(target, currentOwner);
     }
     if (fresh)
         chain.assertions.push_back({node, key, start, chain.assertionParents.size()});
@@ -612,6 +643,8 @@ void Segment::assertion(RecordKind kind, const Value &body, NodeId node)
         const auto spelling = asText(cite);
         const auto target = chain.intern(spelling);
         causal.push_back({target, "link|evidence|annotation"});
+        if (carrier == Carrier::Mlb)
+            segmentRefs.emplace_back(target, currentOwner);
         if (oneOf(prefix(spelling), "link|evidence"))
             edge(node, target, Tier::Support, Tier::Support);
     }
@@ -680,7 +713,10 @@ void Segment::addAnnotation(const Value &body, NodeId node)
     observed.listeners.insert(listener);
     if (carrier == Carrier::Mhm && selection.listeners.contains(listener))
         seeds.push_back(node);
-    if (catalogueEntity(prefix(chain.identity(subject))))
+    const auto subjectKind = prefix(chain.identity(subject));
+    if (subjectKind == "mark")
+        edge(node, subject, Tier::Selected, Tier::Selected);
+    else if (catalogueEntity(subjectKind))
         edge(node, subject, Tier::Selected, Tier::Context);
 }
 
@@ -706,6 +742,12 @@ void Segment::addReferences(RecordKind kind, const Value &body, NodeId node)
     });
     switch (kind) {
     case Release: addRelease(body, node); break;
+    case Mark: {
+        const auto subject = chain.intern(textMember(body, "subject"));
+        if (catalogueEntity(prefix(chain.identity(subject))))
+            edge(node, subject, Tier::Selected, Tier::Context);
+        break;
+    }
     case Listen: addListen(body, node); break;
     case Evidence: addEvidence(body, node); break;
     case Link: addLink(body, node); break;
@@ -864,6 +906,15 @@ void Segment::finish(const Digest &digest)
     checkCausal();
     checkSimilar();
     if (carrier == Carrier::Mlb) {
+        if (!retiredFormers.empty()) {
+            std::ranges::sort(segmentRefs);
+            for (const auto &[sectionPlaylist, formerNode] : retiredFormers) {
+                const auto [begin, end] = std::ranges::equal_range(segmentRefs, formerNode, {},
+                    &std::pair<NodeId, NodeId>::first);
+                requireRule(std::ranges::any_of(std::ranges::subrange(begin, end),
+                    [&](const auto &entry) { return entry.second != sectionPlaylist; }), "MLB-RETIRED-FORMER");
+            }
+        }
         checkCollections();
         chain.last = BundleRecoveryPoint{std::string(chain.identity(generation)), digest};
         chain.profileSharing = sharing->enabled();

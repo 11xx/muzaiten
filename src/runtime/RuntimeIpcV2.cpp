@@ -2294,6 +2294,7 @@ void RuntimeIpcV2::wireSignals()
             {QStringLiteral("queue_continuation_kind"), m_core.queueContinuationKind()},
             {QStringLiteral("queue_can_generate"), m_core.queueCanGenerate()},
             {QStringLiteral("queue_autoplay_source"), m_core.queueAutoplaySource()},
+            {QStringLiteral("queue_autoplay_run"), m_core.queueAutoplayRun()},
             {QStringLiteral("queue_generated_start_index"), m_core.queueGeneratedStartIndex()},
             {QStringLiteral("status"), m_core.ipcStatus()},
         });
@@ -5728,6 +5729,7 @@ QJsonObject RuntimeIpcV2::handleQueueLoadMore(const QJsonObject &args)
         {QStringLiteral("queue_continuation_kind"), m_core.queueContinuationKind()},
         {QStringLiteral("queue_can_generate"), m_core.queueCanGenerate()},
         {QStringLiteral("queue_autoplay_source"), m_core.queueAutoplaySource()},
+        {QStringLiteral("queue_autoplay_run"), m_core.queueAutoplayRun()},
         {QStringLiteral("queue_generated_start_index"), m_core.queueGeneratedStartIndex()},
         {QStringLiteral("has_more"), m_core.dynamicQueueHasMore()},
         {QStringLiteral("loading"), m_core.dynamicQueueLoading()},
@@ -8250,6 +8252,10 @@ QJsonObject RuntimeIpcV2::handlePlaylistRename(const QJsonObject &args)
     if (name.isEmpty()) {
         return makeError(QStringLiteral("playlist-rename needs a non-empty \"name\""), QStringLiteral("invalid-request"));
     }
+    if (args.contains(QStringLiteral("comment")) && args.value(QStringLiteral("truncated")).toBool(false)) {
+        return makeError(QStringLiteral("Refusing to overwrite a comment from a truncated copy"),
+                         QStringLiteral("truncated-comment"));
+    }
 
     if (m_core.m_selectedHistory && m_core.m_catalogueOwner) {
         if (coreId.isEmpty()) {
@@ -8397,6 +8403,9 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
     if ((action == Action::Match && (!hasItem || clear == !path.isEmpty()))
         || (action == Action::Comment && !comment.isString()))
         return makeError(QStringLiteral("Supply an item and a replacement or clear flag, or a comment to edit"), QStringLiteral("invalid-request"));
+    if (action == Action::Comment && args.value(QStringLiteral("truncated")).toBool(false))
+        return makeError(QStringLiteral("Refusing to overwrite a comment from a truncated copy"),
+                         QStringLiteral("truncated-comment"));
 
     const bool editions = action == Action::Add
         && (args.contains(QStringLiteral("albums")) || args.contains(QStringLiteral("album_artists")));

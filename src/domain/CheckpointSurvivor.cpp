@@ -2869,11 +2869,11 @@ void collectCoreSurvivor(const Database &core, int version, ScratchCompare &scra
                 AND NOT EXISTS(SELECT 1 FROM surv_wire_target w WHERE w.id=e.target)
                 AND NOT EXISTS(SELECT 1 FROM cut_target c WHERE c.id=e.target)
             UNION SELECT e.key FROM surv_ext_target e JOIN missing m ON e.target=m.key
-        ) DELETE FROM fact WHERE side=1 AND kind=17 AND key IN (SELECT key FROM missing)
-            AND NOT EXISTS(SELECT 1 FROM fact c WHERE c.side=0 AND c.kind=17 AND c.key=fact.key))");
+        ) DELETE FROM fact WHERE side=1 AND kind=18 AND key IN (SELECT key FROM missing)
+            AND NOT EXISTS(SELECT 1 FROM fact c WHERE c.side=0 AND c.kind=18 AND c.key=fact.key))");
     }
-    scratch.db.exec(R"(DELETE FROM fact WHERE side=1 AND kind=17
-        AND NOT EXISTS(SELECT 1 FROM fact c WHERE c.side=0 AND c.kind=17 AND c.key=fact.key)
+    scratch.db.exec(R"(DELETE FROM fact WHERE side=1 AND kind=18
+        AND NOT EXISTS(SELECT 1 FROM fact c WHERE c.side=0 AND c.kind=18 AND c.key=fact.key)
         AND EXISTS(SELECT 1 FROM cut_passage_ext p WHERE p.key=fact.key AND p.body=fact.body))");
 
     Query trust(core, R"(SELECT i.public_id,t.basis FROM principal_trust t

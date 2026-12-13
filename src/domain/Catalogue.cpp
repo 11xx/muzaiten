@@ -16,7 +16,7 @@ namespace muzaiten::domain::detail {
 
 bool coreCatalogueOwnerKind(std::string_view kind)
 {
-    return musicdata::oneOf(kind, "artist|work|release_group|release|recording|listing|connection|file|artwork|collection|member|track");
+    return musicdata::oneOf(kind, "artist|work|release_group|release|recording|listing|connection|file|artwork|mark|collection|member|track");
 }
 
 void indexPortableListingKey(const Database &db, RowId listing, const musicdata::Value &body)
@@ -72,7 +72,7 @@ constexpr std::size_t valueBudget = 16 * 1024 * 1024;
 
 bool entityKind(RecordKind kind)
 {
-    return kind >= Artist && kind <= Member;
+    return kind >= Artist && kind <= Member && kind != Mark;
 }
 
 void requireCatalogue(bool condition, const char *detail)
@@ -179,8 +179,8 @@ RowId Admission::anchor(std::string_view id) const
 {
     const auto kind = prefix(id);
     requireCatalogue(coreCatalogueOwnerKind(kind), "Unsupported Core owner kind");
-    Query row(db, R"(SELECT i.rid,e.kind,t.track_rid
-        FROM identity i LEFT JOIN entity e USING(rid) LEFT JOIN track t ON t.track_rid=i.rid
+    Query row(db, R"(SELECT i.rid,COALESCE(e.kind, CASE WHEN r.kind='mark' THEN 'mark' END),t.track_rid
+        FROM identity i LEFT JOIN entity e USING(rid) LEFT JOIN record r USING(rid) LEFT JOIN track t ON t.track_rid=i.rid
         WHERE i.public_id=?1)", id);
     requireCatalogue(row.next() && heldKind(row) == kind, "Core owner is unheld");
     return row.integer(0);
@@ -189,7 +189,8 @@ RowId Admission::anchor(std::string_view id) const
 bool Admission::heldOwner(RowId rid) const
 {
     return Query(db, R"(SELECT 1 FROM entity WHERE rid=?1 UNION ALL
-        SELECT 1 FROM track WHERE track_rid=?1 LIMIT 1)", rid).next();
+        SELECT 1 FROM track WHERE track_rid=?1 UNION ALL
+        SELECT 1 FROM record WHERE rid=?1 AND kind='mark' LIMIT 1)", rid).next();
 }
 
 void Admission::references(RecordKind kind, const Value &body)
@@ -363,6 +364,7 @@ void Admission::assertion(RecordKind kind, Value &body, std::string_view id, Byt
     Query previous(db, "SELECT body FROM record WHERE rid=?1", rid);
     if (!previous.next()) {
         save(rid, name, raw);
+        if (kind == Mark) return;
         if (kind == Evidence) indexEvidence(rid, body);
         else if (kind == Ext) indexExtension(rid, body, std::nullopt);
         else indexRevision(kind, rid, body, true);
@@ -544,8 +546,8 @@ CatalogueCommit acceptCatalogue(const Database &db, const CatalogueBatch &batch,
     requireCatalogue(batch.records.size() <= CatalogueBatch::maxRecords, "Core batch exceeds the record count limit");
     std::size_t bytes = 0;
     for (const auto &record : batch.records) {
-        requireCatalogue((entityKind(record.kind) || record.kind == Evidence || record.kind == Ext
-            || record.kind == Link || record.kind == Annotation),
+        requireCatalogue((entityKind(record.kind) || record.kind == Mark || record.kind == Evidence
+            || record.kind == Ext || record.kind == Link || record.kind == Annotation),
             "Record is outside catalogue admission");
         requireCatalogue((record.kind != Collection && record.kind != Member) || batch.source.carrier == Carrier::Mlb,
             "Collection records require bundle provenance");
@@ -560,6 +562,8 @@ CatalogueCommit acceptCatalogue(const Database &db, const CatalogueBatch &batch,
         if (entityKind(record.kind) && record.kind != Member) admission.add(record);
     for (const auto &record : batch.records)
         if (record.kind == Member) admission.add(record);
+    for (const auto &record : batch.records)
+        if (record.kind == Mark) admission.add(record);
     for (const auto &record : batch.records)
         if (record.kind == Evidence || record.kind == Ext) admission.add(record);
     for (const auto &record : batch.records)

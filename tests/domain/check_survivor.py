@@ -1368,7 +1368,7 @@ def test_survivor_suite(root: Path):
             head = {
                 "format": "mlb",
                 "version": 1,
-                "draft": 4,
+                "draft": 5,
                 "profile": "private",
                 "generation": gen_id,
                 "origin": ACTOR_ORIGIN,
@@ -1737,7 +1737,7 @@ def test_survivor_suite(root: Path):
             head = {
                 "format": "mlb",
                 "version": 1,
-                "draft": 4,
+                "draft": 5,
                 "profile": "private",
                 "generation": gen_id,
                 "origin": ACTOR_ORIGIN,

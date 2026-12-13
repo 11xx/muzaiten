@@ -5406,7 +5406,7 @@ void LocalFileExplorerTest::portableImportDesktop()
     auto header = object();
     setMember(header, "format", stringValue("mzt"));
     setMember(header, "version", Value{std::uint64_t{1}});
-    setMember(header, "draft", Value{std::uint64_t{4}});
+    setMember(header, "draft", Value{std::uint64_t{5}});
     setMember(header, "profile", stringValue("private"));
     setMember(header, "kind", stringValue("playlist"));
     setMember(header, "playlist", stringValue(playlist));
@@ -5446,7 +5446,7 @@ void LocalFileExplorerTest::portableImportDesktop()
     setMember(coverage, "current_state", stringValue("complete"));
     setMember(historyHeader, "format", stringValue("mhm"));
     setMember(historyHeader, "version", Value{std::uint64_t{1}});
-    setMember(historyHeader, "draft", Value{std::uint64_t{4}});
+    setMember(historyHeader, "draft", Value{std::uint64_t{5}});
     setMember(historyHeader, "profile", stringValue("private"));
     setMember(historyHeader, "generation", stringValue(TypeId::mint("generation").format()));
     setMember(historyHeader, "inventory", decodeRecord(encodeRecord(scope)));

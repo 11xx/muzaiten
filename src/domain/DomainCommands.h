@@ -198,11 +198,19 @@ struct PlaylistOccurrencePrivateMetadata {
     std::optional<std::int64_t> suppliedDurationMs = {};
 };
 
-// Draft-4 occurrence members. Core supplies and owns the id.
+struct EntryProvenanceInput {
+    std::string act;
+    std::optional<std::string> via = {};
+    std::optional<std::string> run = {};
+};
+
+// Draft-5 occurrence members. Core supplies and owns the id.
 struct PlaylistOccurrenceInput {
     musicdata::Bytes body;
     std::optional<std::string> comment = {};
     std::optional<PlaylistOccurrencePrivateMetadata> privateMetadata = {};
+    std::optional<EntryProvenanceInput> entryProvenance = {};
+    bool commentTruncated = false;
 };
 
 struct CreatePlaylist {

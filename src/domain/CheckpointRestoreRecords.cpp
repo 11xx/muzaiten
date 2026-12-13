@@ -3210,7 +3210,7 @@ bool isStageHistoryOwner(const PortableStage &stage, std::string owner, GraphBud
 void populatePreviewCoreFromStage(const Database &target, const PortableStage &stage, const PortableStop &stop)
 {
     GraphBudget graph(stop, 4'000'000);
-    for (const auto kind : {Artist, Work, ReleaseGroup, Release, Recording, Listing, Connection, File, Artwork,
+    for (const auto kind : {Artist, Work, ReleaseGroup, Release, Recording, Listing, Connection, File, Artwork, Mark,
             Collection, Member, Link, Annotation, Evidence, Ext}) {
         Query rows(stage.rows(), R"(SELECT s.segment,s.owner,s.body,h.body FROM incoming s
             JOIN incoming h ON h.segment=s.segment AND h.kind=?1

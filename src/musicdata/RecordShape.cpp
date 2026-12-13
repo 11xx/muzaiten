@@ -53,7 +53,7 @@ constexpr RecordRule records[]{
     {"header", rule_header}, {"artist", rule_artist}, {"work", rule_work},
     {"release_group", rule_release_group}, {"release", rule_release}, {"recording", rule_recording},
     {"listing", rule_listing}, {"connection", rule_connection}, {"file", rule_file},
-    {"artwork", rule_artwork}, {"collection", rule_collection}, {"member", rule_member},
+    {"artwork", rule_artwork}, {"mark", rule_mark}, {"collection", rule_collection}, {"member", rule_member},
     {"history", rule_history}, {"listen", rule_listen}, {"evidence", rule_evidence}, {"link", rule_link},
     {"annotation", rule_annotation}, {"ext", rule_ext}, {"section", rule_section},
     {"occurrence", rule_occurrence}, {"former", rule_former}, {"version", rule_version},
@@ -294,10 +294,19 @@ void checkRegisteredValue(std::string_view record, const Value &body, ValueProfi
         const auto subjectError = name == "rating/1" ? "RATING-SUBJECT" : shape.diagnostic.data();
         require(!identity(subject, shape.subject), subjectError);
         if (const auto *value = member(body, "value")) {
-            if (record == "annotation" && withheld(*value))
-                check(rule_withheld, *value);
-            else
+            if (record == "annotation") {
+                if (textMember(body, "state") == "set") {
+                    if (withheld(*value))
+                        check(rule_withheld, *value);
+                    else {
+                        check(shape.value, *value, shape.diagnostic.data());
+                        if (name == "comment/1")
+                            require(!asText(*value).empty(), "COMMENT-SHAPE");
+                    }
+                }
+            } else {
                 check(shape.value, *value, shape.diagnostic.data());
+            }
         }
         return;
     }
@@ -334,7 +343,7 @@ void checkHeader(const Value &body, Carrier carrier)
 {
     require(member(body, "draft"), "DRAFT-ABSENT");
     const auto *draft = std::get_if<std::uint64_t>(&member(body, "draft")->data);
-    require(draft && *draft == 4, "DRAFT-MISMATCH");
+    require(draft && *draft == 5, "DRAFT-MISMATCH");
     const auto profile = textMember(body, "profile");
     require(profile == "private" || profile == "sharing", "HEADER-PROFILE");
     if (const auto *origin = member(body, "origin"); origin && !asText(*origin).empty())

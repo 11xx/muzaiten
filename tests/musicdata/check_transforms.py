@@ -74,7 +74,7 @@ def twins(files):
         twin.unlink()
         rebuilt.unlink()
         count += 1
-    assert count == 125, count
+    assert count == 142, count
     print(f"Canonical round trips with pinned SHA-256: {count}")
 
     # Values that a floating point JSON parser or an opaque-tag normalizer would change.
@@ -151,7 +151,26 @@ def check_extract(files):
     retired = files.input("conformance/bundles/bundle-retired-section/input-0.mlb")
     files.run("extract", retired, playlist, out, code=1, rule="MLB-EXTRACT")
     assert not out.exists()
-    print(f"Pinned bundle extraction and chain scenarios: {expected_count + 1}")
+
+    marks_prefix = "conformance/bundles/bundle-extract-marks"
+    marks_expected = json.load(files.contract.extractfile(f"{marks_prefix}/scenario.json"))["expected"]
+    marks_source = files.input(f"{marks_prefix}/input-0.mlb")
+    files.run("extract", marks_source, playlist, out)
+    marks_records = files.inspect(out)
+    assert sorted(b["id"] for b in files.bodies(marks_records, "mark")) == marks_expected["marks"]
+    assert sorted(b["id"] for b in files.bodies(marks_records, "annotation")) == marks_expected["annotations"]
+    assert sorted(b["id"] for b in files.bodies(marks_records, "file")) == marks_expected["files"]
+    out.unlink()
+
+    compact_prefix = "conformance/bundles/bundle-retired-compaction"
+    compact_root = files.input(f"{compact_prefix}/input-0.mlb")
+    compact_tip = files.input(f"{compact_prefix}/input-1.mlb")
+    compact_single = files.input(f"{compact_prefix}/input-2.mlb")
+    files.run("extract", compact_tip, playlist, out, "--base", compact_root, code=1, rule="MLB-EXTRACT")
+    assert not out.exists()
+    files.run("extract", compact_single, playlist, out, code=1, rule="MLB-EXTRACT")
+    assert not out.exists()
+    print(f"Pinned bundle extraction and chain scenarios: {expected_count + 3}")
 
 
 def bundle_dependencies(files):

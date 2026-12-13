@@ -57,6 +57,7 @@ private:
     std::size_t sourceCount;
     enum class Mode { None, Orders, Full };
     Mode mode;
+    bool retired = false;
     Sha256 content;
     std::pmr::vector<NodeId> places;
     std::size_t currentCount = 0;

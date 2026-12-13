@@ -27,7 +27,7 @@ while read -r digest path; do
 done < tests/musicdata/fixtures/SHA256SUMS
 ~~~
 
-## Draft 4 contract inputs
+## Draft 5 contract inputs
 
 `contract.tar.gz` is a Git archive of the music-data revision in
 [`music-data.pin`](../../cmake/music-data.pin). It holds the schema, registry,
@@ -50,6 +50,6 @@ reproduce the archive using:
 ```sh
 revision=$(sed -n '1s/^music-data //p' cmake/music-data.pin)
 git -C "$upstream" archive --format=tar.gz "$revision" UNLICENSE conformance \
-    migration/draft3 profiles/org.muzaiten registry schema third_party/typeid vectors \
+    migration/draft3 migration/draft4 profiles/org.muzaiten registry schema third_party/typeid vectors \
     > tests/musicdata/contract.tar.gz
 ```

@@ -31,8 +31,9 @@ void joinMembers(RecordKind kind, std::string_view id, Value &held, Value &incom
         auto *old = editMember(held, name);
         if (!old)
             conflict(path);
-        if (name == "attribution" && container.empty()) {
-            joinMembers(kind, id, *old, value, "attribution.");
+        if ((name == "attribution" || (kind == RecordKind::Mark && name == "span"))
+            && container.empty() && get<Value::Map>(old) && get<Value::Map>(&value)) {
+            joinMembers(kind, id, *old, value, name == "attribution" ? "attribution." : "span.");
         } else if (encodeRecord(*old) != encodeRecord(value)) {
             const bool left = marked(old), right = marked(&value);
             if (!markableMember(recordName(kind), path) || (!left && !right))
@@ -48,7 +49,8 @@ void joinMembers(RecordKind kind, std::string_view id, Value &held, Value &incom
 bool immutableRecord(RecordKind kind)
 {
     using enum RecordKind;
-    return kind == History || kind == Listen || kind == Annotation || kind == Link || kind == Evidence || kind == Ext;
+    return kind == Mark || kind == History || kind == Listen || kind == Annotation
+        || kind == Link || kind == Evidence || kind == Ext;
 }
 
 void joinImmutableRecord(RecordKind kind, Value &held, Value &incoming)

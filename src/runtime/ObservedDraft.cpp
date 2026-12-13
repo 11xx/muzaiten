@@ -212,12 +212,70 @@ void QueueSession::markDetours(const QStringList &ids)
     scheduleQueueStateSave();
 }
 
+void QueueSession::beginGeneratedBatch(const QString &via, bool newRun)
+{
+    if (!via.isEmpty()) m_autoplayVia = via;
+    if (newRun && !m_autoplayRun.isEmpty()) {
+        m_autoplayRun.clear();
+        emit autoplayRunChanged();
+    }
+}
+
+void QueueSession::resetAutoplayRun()
+{
+    m_autoplayVia.clear();
+    if (!m_autoplayRun.isEmpty()) {
+        m_autoplayRun.clear();
+        emit autoplayRunChanged();
+    }
+}
+
+std::optional<muzaiten::domain::EntryProvenanceInput> QueueSession::entryProvenanceForTrack(const Track &track) const
+{
+    using muzaiten::domain::EntryProvenanceInput;
+    if (!track.queueOccurrenceId.isEmpty() && m_generatedIds.contains(track.queueOccurrenceId)) {
+        const auto it = m_generatedProvenance.constFind(track.queueOccurrenceId);
+        const QString via = (it != m_generatedProvenance.cend() && !it->first.isEmpty())
+            ? it->first
+            : (!m_autoplayVia.isEmpty() ? m_autoplayVia : QStringLiteral("autoplay"));
+        const QString run = (it != m_generatedProvenance.cend() && !it->second.isEmpty())
+            ? it->second
+            : m_autoplayRun;
+        EntryProvenanceInput prov;
+        prov.act = "listener";
+        prov.via = via.toStdString();
+        if (!run.isEmpty()) prov.run = run.toStdString();
+        return prov;
+    }
+    return EntryProvenanceInput{"listener", std::nullopt, std::nullopt};
+}
+
 void QueueSession::markGenerated(const QStringList &ids)
 {
     // Exact IDs supersede the path fallback for the same injection batch.
     m_pendingEphemeralPaths.clear();
     markDetours(ids);
-    for (const auto &id : ids) if (!id.isEmpty()) m_generatedIds.insert(id);
+    bool anyAdded = false;
+    for (const auto &id : ids) {
+        if (!id.isEmpty()) {
+            m_generatedIds.insert(id);
+            anyAdded = true;
+        }
+    }
+    if (anyAdded) {
+        bool runChanged = false;
+        if (m_autoplayRun.isEmpty()) {
+            m_autoplayRun = QString::fromStdString(muzaiten::musicdata::TypeId::mint("run").format());
+            runChanged = true;
+        }
+        const QString via = !m_autoplayVia.isEmpty()
+            ? m_autoplayVia
+            : (m_queueSourceKind == QStringLiteral("radio") ? QStringLiteral("radio") : QStringLiteral("autoplay"));
+        for (const auto &id : ids) {
+            if (!id.isEmpty()) m_generatedProvenance.insert(id, {via, m_autoplayRun});
+        }
+        if (runChanged) emit autoplayRunChanged();
+    }
 }
 
 void QueueSession::linkObserved(const QJsonObject &record, const QStringList &occurrenceKeys,

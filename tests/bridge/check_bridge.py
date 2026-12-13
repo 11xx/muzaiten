@@ -419,7 +419,7 @@ def authority(bridge, caller, records, ids):
                             "method": "observed", "attribution": {}}}
     claim["link"]["cites"] = [witness["evidence"]["id"]]
     authority_file = bridge.root / "authority-response.mlb"
-    header = {"format": "mlb", "draft": 4, "version": 1, "profile": "private",
+    header = {"format": "mlb", "draft": 5, "version": 1, "profile": "private",
               "generation": "generation_00000000000000000000000042",
               "inventory": {"listeners": [], "histories": [], "playlists": [], "collections": []},
               "coverage": {"current_state": "complete", "causal_history": "complete"}}

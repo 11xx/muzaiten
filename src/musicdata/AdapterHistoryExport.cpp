@@ -255,6 +255,12 @@ void HistoryExport::expand(std::string_view id, Node &node)
             audio(text(member(source, slot)));
     } else if (kind == Annotation) {
         const auto subject = textMember(body, "subject");
+        if (prefix(subject) == "mark")
+            promote(subject, Tier::Selected);
+        else if (catalogueEntity(prefix(subject)))
+            promote(subject, Tier::Context);
+    } else if (kind == Mark) {
+        const auto subject = textMember(body, "subject");
         if (catalogueEntity(prefix(subject)))
             promote(subject, Tier::Context);
     } else if (kind == Link && textMember(body, "relation") == "listen-of") {
@@ -343,7 +349,7 @@ TransformReport exportAdapterHistory(const std::filesystem::path &state, const H
     auto header = object();
     setMember(header, "format", stringValue("mhm"));
     setMember(header, "version", Value{std::uint64_t{1}});
-    setMember(header, "draft", Value{std::uint64_t{4}});
+    setMember(header, "draft", Value{std::uint64_t{5}});
     setMember(header, "profile", stringValue("private"));
     setMember(header, "generation", stringValue(TypeId::mint("generation").format()));
     setMember(header, "selection", historyScope(listeners, histories));

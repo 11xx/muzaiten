@@ -151,6 +151,8 @@ PlaylistHistory::PlaylistHistory(const Value &header, NodeId owner, HistoryLinks
         requireRule(hash->size() == Digest{}.size(), "PRIV-CONTENT-HASH");
         std::ranges::copy(*hash, declaredContent.emplace().begin());
     }
+    if (const auto *flag = get<bool>(member(header, "retired")))
+        retired = *flag;
     if (const auto *selection = get<std::string>(member(header, "history"))) {
         requireRule(oneOf(*selection, "orders|full"), "HIST-UNDECLARED");
         mode = *selection == "orders" ? Mode::Orders : Mode::Full;
@@ -166,14 +168,14 @@ void PlaylistHistory::addPlace(RecordKind kind, const Value &body, NodeId node)
     if (const auto *source = member(member(body, "source"), "source"))
         requireRule(uintValue(*source) < sourceCount, "OCC-SOURCE-INDEX");
     if (kind == Former) {
-        requireRule(mode != Mode::None, "HIST-UNDECLARED");
+        requireRule(retired || mode != Mode::None, "HIST-UNDECLARED");
         if (places.size() > currentCount)
             requireRule(links.identity(places.back()) < links.identity(node), "HIST-FORMER-ORDER");
     } else {
         ++currentCount;
     }
     // Current places need no history index in a historyless document.
-    if (mode != Mode::None)
+    if (retired || mode != Mode::None)
         places.push_back(node);
     links.connect(playlist, node);
 }

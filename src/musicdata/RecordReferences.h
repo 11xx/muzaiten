@@ -4,7 +4,7 @@
 
 namespace muzaiten::musicdata {
 
-enum class ReferenceSlot { Required, Alias, Connection, Binding, Recording, Source, Attribution };
+enum class ReferenceSlot { Required, Alias, Connection, Binding, Recording, Source, Attribution, MarkSource };
 
 inline bool catalogueEntity(std::string_view kind)
 {
@@ -13,7 +13,7 @@ inline bool catalogueEntity(std::string_view kind)
 
 inline bool historyRecordKind(std::string_view kind)
 {
-    return catalogueEntity(kind) || oneOf(kind, "connection|file|artwork|history|listen|evidence|link|annotation|ext");
+    return catalogueEntity(kind) || oneOf(kind, "connection|file|artwork|mark|history|listen|evidence|link|annotation|ext");
 }
 
 template<class Visit>
@@ -56,6 +56,10 @@ void recordReferences(Carrier carrier, RecordKind kind, const Value &body, const
             field(member(body, "source"), name, ReferenceSlot::Source);
         if (carrier == Carrier::Mlb)
             field(&body, "occurrence");
+        break;
+    case Mark:
+        field(&body, "subject");
+        field(member(body, "span"), "source", ReferenceSlot::MarkSource);
         break;
     case Evidence: {
         field(&body, "subject");

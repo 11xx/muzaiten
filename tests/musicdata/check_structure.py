@@ -11,22 +11,23 @@ import tarfile
 
 
 STRUCTURAL_PREFIXES = (
-    "CBOR-", "DRAFT-", "EXT-NAME", "FRAME-", "HEADER-", "KIND-NAME", "PREFERENCE-SHAPE",
+    "CBOR-", "COMMENT-SHAPE", "DRAFT-", "EXT-NAME", "FRAME-", "HEADER-", "KIND-NAME", "PREFERENCE-SHAPE",
     "REC-AFTER-TRAILER", "REC-KIND", "REC-NO-TRAILER", "REC-ORDER", "REC-SCHEMA",
     "TRAILER-",
 )
 STRUCTURAL = set("""
 EVIDENCE-SHAPE EVIDENCE-SHAPE--audio-missing-other EVIDENCE-SHAPE--audio-other
 EVIDENCE-SHAPE--audio-overlap_ms EVIDENCE-SHAPE--audio-score EVIDENCE-SHAPE--chromaprint-bytes
-EVIDENCE-SHAPE--contributor-role EVIDENCE-SHAPE--image-digest EVIDENCE-SHAPE--partial-date
+EVIDENCE-SHAPE--contributor-role EVIDENCE-SHAPE--entry-act EVIDENCE-SHAPE--entry-subject
+EVIDENCE-SHAPE--entry-via EVIDENCE-SHAPE--image-digest EVIDENCE-SHAPE--partial-date
 EVIDENCE-SHAPE--provider-row-annotation EVIDENCE-SHAPE--replaygain-number EVIDENCE-SHAPE--subject
 EXT-RECORD ID-KIND ID-KIND--base-revision ID-KIND--binding-baseline ID-KIND--bundle-cites
 ID-KIND--bundle-section-base-revision ID-KIND--bundle-section-revision ID-KIND--cites
 ID-KIND--contributor-artist ID-KIND--credit-artist ID-KIND--header-revision ID-KIND--history-cites
-ID-KIND--history-credit-artist ID-KIND--revision-record ID-TYPEID ID-TYPEID--alias-endpoint
-MHM-HEADER MHM-HEADER--missing MHM-HEADER--unsorted MLB-HEADER
-MLB-SECTION MLB-SECTION--order PRIV-WITHHELD-PAYLOAD PRIV-WITHHELD-REQUIRED RATING-RANGE
-RATING-SUBJECT
+ID-KIND--history-credit-artist ID-KIND--mark-span-source ID-KIND--revision-record ID-TYPEID
+ID-TYPEID--alias-endpoint MHM-HEADER MHM-HEADER--missing MHM-HEADER--unsorted MLB-HEADER
+MLB-SECTION MLB-SECTION--order MLB-SECTION--retired-history PRIV-WITHHELD-PAYLOAD
+PRIV-WITHHELD-REQUIRED RATING-RANGE RATING-SUBJECT
 """.split())
 # The field has the CDDL's id spelling but an ineligible recording prefix.
 OTHER_RULE = {"EVIDENCE-SHAPE--audio-other": "ID-KIND"}
@@ -40,7 +41,7 @@ def identity(prefix, index=1):
 
 
 def header(carrier):
-    body = dict(format=carrier, version=1, draft=4, profile="private")
+    body = dict(format=carrier, version=1, draft=5, profile="private")
     if carrier == "mzt":
         body.update(kind="playlist", playlist=identity("playlist"), revision=identity("revision"))
     else:
@@ -137,6 +138,9 @@ def corpus(fixture, archive, legacy):
         if name.startswith("migration/draft3/") and ext == "mzt":
             fixture.structure(name, data, "DRAFT-MISMATCH")
             rejected["archived draft 3 MZT"] += 1
+        if name.startswith("migration/draft4/") and ext in {"mzt", "mhm", "mlb"}:
+            fixture.structure(name, data, "DRAFT-MISMATCH")
+            rejected[f"archived draft 4 {ext.upper()}"] += 1
     for path in sorted(legacy.glob("valid/*/doc.*")):
         if path.suffix in {".mzt", ".mhm", ".mlb"}:
             fixture.structure(path.name, path.read_bytes(), "DRAFT-MISMATCH")

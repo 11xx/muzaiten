@@ -6,7 +6,7 @@ namespace muzaiten::musicdata {
 
 enum class RecordKind {
     Header, Artist, Work, ReleaseGroup, Release, Recording, Listing, Connection, File,
-    Artwork, Collection, Member, History, Listen, Evidence, Link, Annotation, Ext,
+    Artwork, Mark, Collection, Member, History, Listen, Evidence, Link, Annotation, Ext,
     Section, Occurrence, Former, Version, Revision, Trace, Baseline, Proposal, Binding,
     Trailer, Count
 };

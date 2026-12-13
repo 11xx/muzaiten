@@ -794,7 +794,7 @@ CheckpointInventory::CheckpointInventory(std::uint64_t budget)
         CREATE INDEX fact_blob_hash ON fact_blob(hash);
         CREATE TABLE fact(side INTEGER NOT NULL, kind INTEGER NOT NULL, key TEXT NOT NULL,
             ext TEXT NOT NULL, blob_id INTEGER NOT NULL, PRIMARY KEY(side,kind,key)) WITHOUT ROWID;
-        CREATE INDEX extension_order ON fact(side,ext,blob_id) WHERE kind=17;
+        CREATE INDEX extension_order ON fact(side,ext,blob_id) WHERE kind=18;
         CREATE TABLE section(side INTEGER, id TEXT, kind INTEGER, seq INTEGER, pos TEXT, raw BLOB NOT NULL,
             UNIQUE(side,id,kind,seq,pos));
         CREATE TABLE archive_state(side INTEGER NOT NULL, playlist TEXT NOT NULL, retired INTEGER NOT NULL,
@@ -878,7 +878,7 @@ CheckpointInventory::CheckpointInventory(std::uint64_t budget)
         "INSERT OR IGNORE INTO prev_track VALUES(?1)");
     stmtInsertInventory = std::make_unique<Query>(db,
         "INSERT OR IGNORE INTO inventory VALUES(?1,?2)");
-    static_assert(rank(Ext) == 17 && rank(Section) == 18);
+    static_assert(rank(Ext) == 18 && rank(Section) == 19);
 }
 
 CheckpointInventory::~CheckpointInventory()
@@ -1021,7 +1021,7 @@ void CheckpointInventory::collectPortable(const Database &core, std::string_view
                 WHERE i.public_id=?1 LIMIT 1)", target).next();
         }
         if (kind == "playlist") {
-            return Query(db, "SELECT 1 FROM section WHERE side=0 AND id=?1 AND kind=18 LIMIT 1", target).next();
+            return Query(db, "SELECT 1 FROM section WHERE side=0 AND id=?1 AND kind=19 LIMIT 1", target).next();
         }
         if (kind == "ext") {
             return Query(core, R"(SELECT 1 FROM identity i JOIN record r USING(rid)
@@ -1077,7 +1077,7 @@ void CheckpointInventory::collectPortable(const Database &core, std::string_view
                 continue;
             }
             if (kind == "playlist") {
-                if (!Query(db, "SELECT 1 FROM section WHERE side=0 AND id=?1 AND kind=18 LIMIT 1", target).next())
+                if (!Query(db, "SELECT 1 FROM section WHERE side=0 AND id=?1 AND kind=19 LIMIT 1", target).next())
                     write(db, "INSERT OR IGNORE INTO passage_missing_target VALUES(?1)",
                         "Cannot publish checkpoint losslessly. An extension targets a playlist absent from the checkpoint");
                 continue;
@@ -1981,13 +1981,13 @@ void CheckpointInventory::pruneExtensions(const std::function<bool()> &cancelled
                 e.target NOT GLOB 'listener_*' AND e.target NOT GLOB 'origin_*'
                 AND e.target NOT GLOB 'edit_*' AND e.target NOT GLOB 'run_*'
                 AND NOT EXISTS(SELECT 1 FROM fact f WHERE f.side=0 AND f.kind=e.kind AND f.key=e.target)
-                AND NOT EXISTS(SELECT 1 FROM section s WHERE s.side=0 AND s.id=e.target AND s.kind=18)
+                AND NOT EXISTS(SELECT 1 FROM section s WHERE s.side=0 AND s.id=e.target AND s.kind=19)
                 AND NOT EXISTS(SELECT 1 FROM held_place p WHERE p.id=e.target)
                 AND NOT EXISTS(SELECT 1 FROM prev_place p WHERE p.id=e.target)
                 AND NOT EXISTS(SELECT 1 FROM held_section_target t WHERE t.id=e.target)
                 AND NOT EXISTS(SELECT 1 FROM prev_section_target t WHERE t.id=e.target)
             UNION SELECT e.key FROM extension_target e JOIN missing m ON e.target=m.key
-        ) DELETE FROM fact WHERE side=0 AND kind=17 AND key IN (SELECT key FROM missing))");
+        ) DELETE FROM fact WHERE side=0 AND kind=18 AND key IN (SELECT key FROM missing))");
         tx.commit();
         check();
     } catch (...) {
@@ -2069,7 +2069,7 @@ std::map<std::pair<std::string, std::string>, StoredHistoricalUnit> loadStoredHi
 std::map<std::string, Value> loadHeldSectionHeaders(const Database &db, const Check &check)
 {
     std::map<std::string, Value> headers;
-    Query secs(db, "SELECT id,raw FROM section WHERE side=0 AND kind=18 ORDER BY id");
+    Query secs(db, "SELECT id,raw FROM section WHERE side=0 AND kind=19 ORDER BY id");
     while (secs.next()) {
         check();
         const auto wrapped = decodeRecord(secs.bytes(1));
@@ -2089,7 +2089,7 @@ std::function<bool(std::string_view)> makeHeldTargetChecker(const Database &db,
         if (kind == "playlist")
             return heldHeaders.contains(std::string(target));
         if (kind == "ext") {
-            return Query(db, "SELECT 1 FROM fact WHERE side=0 AND kind=17 AND key=?1 LIMIT 1", target).next();
+            return Query(db, "SELECT 1 FROM fact WHERE side=0 AND kind=18 AND key=?1 LIMIT 1", target).next();
         }
         std::optional<RecordKind> recKind;
         try {
@@ -2390,7 +2390,7 @@ void CheckpointInventory::placeListenWitnesses(const std::function<bool()> &canc
     // retires. An immutable listen published with just its legacy fallback
     // keeps that encoding when its lineage advances.
     Transaction tx(db);
-    const bool hasPriorFallbacks = Query(db, R"(SELECT 1 FROM fact WHERE side=1 AND kind=17
+    const bool hasPriorFallbacks = Query(db, R"(SELECT 1 FROM fact WHERE side=1 AND kind=18
         AND ext='org.muzaiten.recovery-listen-occurrence/1' LIMIT 1)").next();
     Query rows(db, R"(SELECT link.id,link.place,curb.raw,oldb.raw,p.id
         FROM listen_place link
@@ -2444,7 +2444,7 @@ void CheckpointInventory::placeListenWitnesses(const std::function<bool()> &canc
     {
         std::map<std::string, std::string> emittedWitnesses;
         Query emitted(db, R"(SELECT b.raw FROM fact f JOIN fact_blob b ON b.blob_id=f.blob_id
-            WHERE f.side=0 AND f.kind=17
+            WHERE f.side=0 AND f.kind=18
             AND f.ext='org.muzaiten.recovery-listen-occurrence/1')");
         while (emitted.next()) {
             cancel(cancelled);
@@ -2487,13 +2487,13 @@ bool CheckpointInventory::compareAdvance(const std::function<bool()> &cancelled)
         AND old.ext<>'org.muzaiten.recovery-historical-section/1'
         AND old.ext<>'org.muzaiten.recovery-queue-hints/1' AND NOT EXISTS
         (SELECT 1 FROM fact cur WHERE cur.side=0 AND cur.kind=old.kind AND cur.key=old.key) LIMIT 1)").next() ||
-        Query(db, R"(SELECT 1 FROM section old WHERE old.side=1 AND old.kind=18 AND NOT EXISTS
-        (SELECT 1 FROM section cur WHERE cur.side=0 AND cur.id=old.id AND cur.kind=18) LIMIT 1)").next())
+        Query(db, R"(SELECT 1 FROM section old WHERE old.side=1 AND old.kind=19 AND NOT EXISTS
+        (SELECT 1 FROM section cur WHERE cur.side=0 AND cur.id=old.id AND cur.kind=19) LIMIT 1)").next())
         fail(CoreErrorCode::RecoveryRequired, "The store has lost previously protected holdings");
 
     // Section coordinates differ between the snapshot and the wire observer.
     // Compare each stream in its original order, using the canonical records.
-    Query sections(db, "SELECT id,raw FROM section WHERE side=0 AND kind=18 ORDER BY id");
+    Query sections(db, "SELECT id,raw FROM section WHERE side=0 AND kind=19 ORDER BY id");
     while (sections.next()) {
         cancel(cancelled);
         const auto id = std::string(sections.text(0));
@@ -2580,16 +2580,16 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
     // Section rows use their own current/former and revision coordinates.
     constexpr auto sharedRows = R"(SELECT cur.kind,b.raw FROM fact cur
         JOIN fact_blob b ON b.blob_id=cur.blob_id
-        WHERE cur.side=?1 AND cur.kind<17 AND (NOT ?2 OR NOT EXISTS
+        WHERE cur.side=?1 AND cur.kind<18 AND (NOT ?2 OR NOT EXISTS
             (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.blob_id=cur.blob_id))
         ORDER BY cur.kind,cur.key)";
     constexpr auto extensions = R"(SELECT kind,raw FROM (
         SELECT cur.kind AS kind,cur.ext AS ext,b.raw AS raw FROM fact cur
             JOIN fact_blob b ON b.blob_id=cur.blob_id
-            WHERE cur.side=?1 AND cur.kind=17 AND (NOT ?2 OR NOT EXISTS
+            WHERE cur.side=?1 AND cur.kind=18 AND (NOT ?2 OR NOT EXISTS
                 (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.blob_id=cur.blob_id))
         UNION ALL
-        SELECT 17 AS kind,ext,raw FROM emit_archive_ext
+        SELECT 18 AS kind,ext,raw FROM emit_archive_ext
     ) ORDER BY ext,raw)";
     constexpr auto sectionRows = R"(SELECT kind,raw FROM section cur WHERE side=?1
         AND (NOT ?2 OR EXISTS (SELECT 1 FROM changed WHERE id=cur.id)) ORDER BY id,kind,seq,pos)";
@@ -2623,7 +2623,7 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
             db.exec(R"(INSERT OR IGNORE INTO emit_archive_ext
                 SELECT r.ext,r.raw FROM rollover_historical_ext r
                 WHERE NOT EXISTS(SELECT 1 FROM fact cur JOIN fact_blob b ON b.blob_id=cur.blob_id
-                    WHERE cur.side=0 AND cur.kind=17 AND b.raw=r.raw))");
+                    WHERE cur.side=0 AND cur.kind=18 AND b.raw=r.raw))");
             Query states(db, "SELECT playlist,retired,count,snapshot FROM archive_state WHERE side=0 ORDER BY playlist");
             while (states.next()) {
                 cancel(cancelled);
@@ -2685,7 +2685,7 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
             std::map<std::string, Value> prevSectionHeaders;
             std::set<std::string> prevManifestPlaylists;
             {
-                Query secs(db, "SELECT id,raw FROM section WHERE side=1 AND kind=18 ORDER BY id");
+                Query secs(db, "SELECT id,raw FROM section WHERE side=1 AND kind=19 ORDER BY id");
                 while (secs.next()) {
                     checkCancel();
                     const auto playlist = std::string(secs.text(0));
@@ -2755,7 +2755,7 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                             prevReferencedTargets.emplace(occ);
                     }
                 }
-                Query exts(db, "SELECT f.ext,b.raw FROM fact f JOIN fact_blob b ON b.blob_id=f.blob_id WHERE f.side=1 AND f.kind=17");
+                Query exts(db, "SELECT f.ext,b.raw FROM fact f JOIN fact_blob b ON b.blob_id=f.blob_id WHERE f.side=1 AND f.kind=18");
                 while (exts.next()) {
                     checkCancel();
                     const auto extKind = std::string(exts.text(0));
@@ -3023,7 +3023,7 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
             std::set<std::string> prevWireSectionIds;
             std::set<std::string> prevCoveredTargets = prevProposalCoveredTargets;
             {
-                Query secRows(db, "SELECT id,kind,raw FROM section WHERE side=1 AND kind<>18");
+                Query secRows(db, "SELECT id,kind,raw FROM section WHERE side=1 AND kind<>19");
                 while (secRows.next()) {
                     checkCancel();
                     const auto playlist = std::string(secRows.text(0));
@@ -3239,7 +3239,7 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                         CoreErrorCode::RecoveryRequired, prevHoldsTarget);
                     if (headerChanged) {
                         const auto updatedSecRaw = encodeNamed(Section, headerBody);
-                        write(db, "UPDATE section SET raw=?1 WHERE side=1 AND id=?2 AND kind=18",
+                        write(db, "UPDATE section SET raw=?1 WHERE side=1 AND id=?2 AND kind=19",
                             ByteView(updatedSecRaw), playlist);
                     }
                     std::vector<ArchiveSnapshotRow> archiveRows;
@@ -3490,7 +3490,7 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
                 inventory("listeners", textMember(body, "to"));
             }
         }
-        Query sections(db, R"(SELECT id FROM section cur WHERE side=?1 AND kind=18
+        Query sections(db, R"(SELECT id FROM section cur WHERE side=?1 AND kind=19
             AND (NOT ?2 OR EXISTS (SELECT 1 FROM changed WHERE id=cur.id)))", side, delta);
         while (sections.next()) inventory("playlists", sections.text(0));
         tx.commit();
@@ -3498,7 +3498,7 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
     auto header = object();
     setMember(header, "format", stringValue("mlb"));
     setMember(header, "version", number(1));
-    setMember(header, "draft", number(4));
+    setMember(header, "draft", number(5));
     setMember(header, "profile", stringValue("private"));
     setMember(header, "generation", stringValue(manifest.segments.back().generation));
     setMember(header, "frontier", checkpointFrontier(manifest));

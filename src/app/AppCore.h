@@ -366,6 +366,7 @@ public:
     bool queueCanGenerate() const;
     QString queueContinuationKind() const;
     QString queueAutoplaySource() const;
+    QString queueAutoplayRun() const;
     int queueGeneratedStartIndex() const;
     void setQueueAutoplay(bool enabled);
     void hydrateExtensionTracks(QVector<Track> &tracks);

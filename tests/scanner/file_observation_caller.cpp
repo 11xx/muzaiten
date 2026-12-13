@@ -176,7 +176,7 @@ void document(const AdmitCatalogue &batch, const FileObservationIds &ids, const 
     setMember(header, "kind", stringValue("playlist"));
     setMember(header, "profile", stringValue("private"));
     setMember(header, "version", Value{std::uint64_t{1}});
-    setMember(header, "draft", Value{std::uint64_t{4}});
+    setMember(header, "draft", Value{std::uint64_t{5}});
     setMember(header, "playlist", stringValue(mint("playlist", ordinal)));
     setMember(header, "revision", stringValue(mint("revision", ordinal)));
     const TransformOptions options;

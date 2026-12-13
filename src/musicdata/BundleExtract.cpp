@@ -30,7 +30,8 @@ void joinImmutable(RecordKind kind, Value &held, Value &incoming, std::string_vi
         const auto name = asText(key);
         auto *previous = editMember(held, name);
         requireRule(previous != nullptr, "ID-DUP"); // The strict chain checked the member set.
-        if (name == "attribution" && container.empty()) {
+        if ((name == "attribution" || (kind == Mark && name == "span"))
+            && container.empty() && get<Value::Map>(previous) && get<Value::Map>(&value)) {
             joinImmutable(kind, *previous, value, name);
         } else {
             const auto path = container.empty() ? std::string(name) : std::string(container) + "." + std::string(name);
@@ -107,7 +108,8 @@ void joinHoldings(TransformRecords &records, TransformContext &context)
         if (previous.bytes == record.bytes)
             continue;
         auto [oldKind, old] = decodeNamed(previous.bytes, context);
-        if (kind == History || kind == Listen || kind == Annotation || kind == Link || kind == Evidence || kind == Ext) {
+        if (kind == Mark || kind == History || kind == Listen || kind == Annotation
+            || kind == Link || kind == Evidence || kind == Ext) {
             joinImmutable(kind, old, body);
         } else {
             for (auto &[key, value] : std::get<Value::Map>(body.data)) {
@@ -204,6 +206,16 @@ void walkSection(CapturedDocument &document, const Value &section, TransformCont
                 reach(asText(cite));
     };
 
+    std::pmr::set<Name, std::less<>> annotated(&context.memory);
+    for (const auto &record : records) {
+        context.checkpoint();
+        if (record.kind == Annotation) {
+            const auto [kind, body] = decodeNamed(record.bytes, context);
+            const auto subject = textMember(body, "subject");
+            if (!subject.empty())
+                annotated.emplace(Name(subject, &context.memory));
+        }
+    }
     for (std::size_t i = 0; i < records.size(); ++i) {
         context.checkpoint();
         const auto [kind, body] = decodeNamed(records[i].bytes, context);
@@ -211,6 +223,8 @@ void walkSection(CapturedDocument &document, const Value &section, TransformCont
         identify(id);
         addEdge(id, i);
         if (kind == Evidence || kind == Annotation)
+            addEdge(textMember(body, "subject"), i);
+        if (kind == Mark && annotated.contains(id))
             addEdge(textMember(body, "subject"), i);
         if (kind == Link) {
             addEdge(textMember(body, "from"), i);

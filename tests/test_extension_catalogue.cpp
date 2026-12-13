@@ -623,7 +623,7 @@ void writeObservationDocuments(const std::vector<domain::CatalogueItem> &batch, 
     std::ranges::sort(ordered, {}, [](const auto &record) { return record.first; });
     md::TransformRecords records(&context.memory);
     for (const auto &[key, body] : ordered) records.emplace_back(key.first, body, &context.memory);
-    auto mlb = md::parseRequestJson(R"({"format":"mlb","version":1,"draft":4,"profile":"private",)"
+    auto mlb = md::parseRequestJson(R"({"format":"mlb","version":1,"draft":5,"profile":"private",)"
                                    R"("generation":"generation_00000000000000000000000001",)"
                                    R"("inventory":{"listeners":[],"histories":[],"playlists":[],"collections":[]},)"
                                    R"("coverage":{"current_state":"complete","causal_history":"complete"}})", &context.memory);
@@ -631,7 +631,7 @@ void writeObservationDocuments(const std::vector<domain::CatalogueItem> &batch, 
     md::writeCheckedDocument(md::Carrier::Mlb, mlb, records, bundle, context, true);
     md::dumpDocumentTwin(bundle, output.filePath(u"observation.jsonl"_s).toStdString(), std::cerr);
 
-    auto mzt = md::parseRequestJson(R"({"format":"mzt","version":1,"draft":4,"profile":"private","kind":"playlist",)"
+    auto mzt = md::parseRequestJson(R"({"format":"mzt","version":1,"draft":5,"profile":"private","kind":"playlist",)"
                                    R"("playlist":"playlist_00000000000000000000000001",)"
                                    R"("revision":"revision_00000000000000000000000001"})", &context.memory);
     md::setMember(occurrence, "id", md::stringValue(fixtureId("occurrence", 1)));
@@ -709,7 +709,7 @@ bool exportCoreRecordsAndVerifyMdcheck(const QString &coreDbPath, const QString 
         auto header = md::object();
         md::setMember(header, "format", md::stringValue("mlb"));
         md::setMember(header, "version", md::Value{std::uint64_t{1}});
-        md::setMember(header, "draft", md::Value{std::uint64_t{4}});
+        md::setMember(header, "draft", md::Value{std::uint64_t{5}});
         md::setMember(header, "profile", md::stringValue("private"));
         md::setMember(header, "generation", md::stringValue(md::TypeId::mint("generation").format()));
         if (!originId.empty()) md::setMember(header, "origin", md::stringValue(originId));
@@ -1795,7 +1795,7 @@ private slots:
         auto header = md::object();
         md::setMember(header, "format", md::stringValue("mzt"));
         md::setMember(header, "version", md::Value{std::uint64_t{1}});
-        md::setMember(header, "draft", md::Value{std::uint64_t{4}});
+        md::setMember(header, "draft", md::Value{std::uint64_t{5}});
         md::setMember(header, "profile", md::stringValue("private"));
         md::setMember(header, "kind", md::stringValue("playlist"));
         md::setMember(header, "name", md::stringValue("Imported match"));
