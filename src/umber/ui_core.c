@@ -2492,6 +2492,7 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
     ui->row_drag_drop_row = -1;
     ui->rs_queue_drag_row = -1;
     ui->rs_queue_drop_row = -1;
+    ui->queue_sep_index = -1;
     ui->saved_queue_group_open[0] = false;
     ui->saved_queue_group_open[1] = false;
     ui->saved_queue_group_open[2] = false;
@@ -3836,6 +3837,49 @@ int mzt_ui_current_search_card_height(const mzt_ui *ui) {
     return 58 + pad;
 }
 
+void mzt_queue_detect_separator(mzt_ui *ui, const mzt_ipc_state *st) {
+    if (ui == NULL || st == NULL ||
+        (st->conn != MZT_CONN_CONNECTED && st->conn != MZT_CONN_DEMO) ||
+        st->queue_total <= 1) {
+        if (ui != NULL) ui->queue_sep_index = -1;
+        return;
+    }
+    if (st->connection_generation != ui->queue_sep_connection ||
+        st->incarnation != ui->queue_sep_incarnation) {
+        ui->queue_sep_index = -1;
+        ui->queue_sep_connection = st->connection_generation;
+        ui->queue_sep_incarnation = st->incarnation;
+        ui->queue_sep_revision = st->queue_revision;
+        ui->queue_sep_total = st->queue_total;
+    }
+    bool slice_current = (st->conn == MZT_CONN_DEMO) || (st->queue_slice_revision == st->queue_revision);
+    if (slice_current) {
+        if (st->queue_revision != ui->queue_sep_revision || st->queue_total != ui->queue_sep_total) {
+            ui->queue_sep_index = -1;
+            ui->queue_sep_revision = st->queue_revision;
+            ui->queue_sep_total = st->queue_total;
+        }
+        int found = -1;
+        if (st->queue_items != NULL && st->queue_count > 1U) {
+            for (size_t k = 1U; k < st->queue_count; ++k) {
+                bool prev_gen = st->queue_items[k - 1U].is_generated || st->queue_items[k - 1U].is_radio_pick;
+                bool cur_gen = st->queue_items[k].is_generated || st->queue_items[k].is_radio_pick;
+                if (!prev_gen && cur_gen) {
+                    int boundary = st->queue_slice_offset + (int)k;
+                    if (boundary > 0 && boundary < st->queue_total) found = boundary;
+                    break;
+                }
+            }
+        }
+        if (found > 0) {
+            ui->queue_sep_index = found;
+        } else if (st->queue_slice_offset == 0 && (int)st->queue_count >= st->queue_total) {
+            ui->queue_sep_index = -1;
+        }
+    }
+    if (ui->queue_sep_index >= st->queue_total) ui->queue_sep_index = -1;
+}
+
 void mzt_ensure_queue_slice_coverage(mzt_ui *ui, mzt_ipc *ipc) {
     if (ui == NULL || ipc == NULL || ui->rs_queue_action != NULL) return;
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
@@ -3846,17 +3890,20 @@ void mzt_ensure_queue_slice_coverage(mzt_ui *ui, mzt_ipc *ipc) {
         (void)mzt_ipc_queue_window(ipc, 0, st->queue_total);
         return;
     }
+    int sep = mzt_queue_sep_row(ui, st);
     if (ui->view == MZT_VIEW_QUEUE) {
         int row_h = mzt_ui_current_row_height(ui);
         float vp_h = ui->last_list_viewport_h > 40.0f ? ui->last_list_viewport_h : 600.0f;
         int vis = (int)ceilf(vp_h / (float)row_h) + 2;
-        int first = (int)floor(ui->queue_scroll_y / (double)row_h);
+        int first_vis = (int)floor(ui->queue_scroll_y / (double)row_h);
+        int first = (sep > 0 && first_vis > sep) ? (first_vis - 1) : first_vis;
         (void)mzt_ipc_queue_window(ipc, first, vis);
     } else if (mzt_right_sidebar_active(&ui->layout, ui->view) && ui->layout.show_right_queue) {
         int rs_row_h = mzt_rs_queue_row_height(ui);
         int vis = ui->rs_queue_vp.height > 0.0f
             ? (int)ceilf(ui->rs_queue_vp.height / (float)rs_row_h) + 2 : 32;
-        int first = (int)floor(ui->rs_queue_scroll_y / (double)rs_row_h);
+        int first_vis = (int)floor(ui->rs_queue_scroll_y / (double)rs_row_h);
+        int first = (sep > 0 && first_vis > sep) ? (first_vis - 1) : first_vis;
         (void)mzt_ipc_queue_window(ipc, first, vis);
     }
 }
@@ -4323,12 +4370,28 @@ void mzt_ext_cache_layout(mzt_ui *ui, const mzt_ipc_state *st) {
     }
 }
 
+static bool ext_is_tier_a_browse(const mzt_ipc_state *st) {
+    if (st == NULL || st->ext_in_detail || st->ext_search_active_query[0] != '\0') return false;
+    return strcasecmp(st->ext_destination, "home") == 0 ||
+           strcasecmp(st->ext_destination, "explore") == 0;
+}
+
 const char *mzt_ext_page_label(const mzt_ipc_state *st, const mzt_ext_section *shelf) {
-    if (st->ext_loading) return st->ext_detail_dynamic ? "Getting more..." : "Loading more...";
-    if (!shelf && st->ext_cursor_expired) return "Refresh";
-    if (shelf ? shelf->load_failed : st->ext_detail_load_failed) return "Retry";
-    if (shelf) return "Load more...";
-    return st->ext_detail_dynamic ? "Get more tracks" : "Load more tracks";
+    if (shelf != NULL) {
+        if (st->ext_loading) return "Loading more...";
+        if (shelf->load_failed) return "Retry";
+        return "Load more...";
+    }
+    if (st->ext_loading) {
+        if (st->ext_in_detail && st->ext_detail_dynamic) return "Adding recommended tracks...";
+        if (!st->ext_in_detail) return "Loading next page...";
+        return "Loading more tracks...";
+    }
+    if (st->ext_cursor_expired) return "Refresh";
+    if (st->ext_detail_load_failed) return "Retry";
+    if (st->ext_in_detail && st->ext_detail_dynamic) return "Add recommended tracks";
+    if (!st->ext_in_detail) return "Load next page";
+    return "Load more tracks";
 }
 
 static ush_paging *ext_page_control(mzt_ui *ui, int section) {
@@ -4351,12 +4414,15 @@ static ush_paging_input ext_page_geometry(mzt_ui *ui, const mzt_ipc_state *st, i
                         : st->ext_detail_load_failed;
     bool automatic = !st->ext_detail_dynamic && !failed &&
         (!st->ext_in_detail || !strcmp(st->ext_collection_kind, "finite"));
+    bool finite_detail = section < 0 && mzt_ext_is_finite_detail(st);
     return (ush_paging_input){
         .content_id = st->ext_content_id,
         .remaining_px = fmax(0.0, remaining - fmax(0.0, pending)),
         .viewport_px = shelf ? shelf->viewport : ui->ext_last_vp_h,
         .velocity_px_per_sec = velocity,
-        .has_more = (manual || automatic) && ext_cursor(st, section)[0] != '\0'
+        .has_more = (manual || automatic) && ext_cursor(st, section)[0] != '\0',
+        .lead_viewports = finite_detail ? 1.75 : 0.0,
+        .max_lead_viewports = finite_detail ? 3.75 : 0.0,
     };
 }
 
@@ -4428,6 +4494,7 @@ void mzt_ext_page_layout(mzt_ui *ui, const mzt_ipc_state *st, const gishur_box *
     if (ui->ext_paging.content_id != st->ext_content_id || !st->ext_route_open) {
         ui->ext_page_ticket = 0;
         ui->ext_input_ms = 0;
+        if (!st->ext_route_open) ui->ext_eager_content_id = 0;
         ush_paging_reset(&ui->ext_paging, st->ext_content_id);
         for (int i = 0; i < ui->ext_sec_scroll_cap; ++i)
             ush_paging_reset(&ui->ext_sec_scroll[i].paging, st->ext_content_id);
@@ -4440,18 +4507,36 @@ void mzt_ext_page_layout(mzt_ui *ui, const mzt_ipc_state *st, const gishur_box *
 }
 
 void mzt_ext_page_sync(mzt_ui *ui, mzt_ipc *ipc) {
-    if (!ui->ext_page_ticket || !ui->ext_page_measured) return;
-    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
-    if (ui->ext_paging.content_id != st->ext_content_id || st->ext_loading) return;
-    int section = ui->ext_page_section;
-    if (ui->view != MZT_VIEW_EXTENSIONS || ui->ext_visit_pending || ui->ext_visit_restoring ||
-        mzt_has_any_overlay(ui) || !st->ext_route_open || st->ext_cached ||
-        (section >= 0 && mzt_ext_sec_is_collapsed(ui, section))) ext_page_pause(ui);
-    ush_paging_input input = ext_page_geometry(ui, st, section, 0.0, false);
-    bool progress = st->ext_item_count > ui->ext_page_start_count;
-    uint64_t next = ush_paging_settle(ext_page_control(ui, section), &input, ui->ext_page_ticket, progress);
-    ui->ext_page_ticket = 0;
-    ext_page_dispatch(ui, ipc, section, next, &input);
+    const mzt_ipc_state *st = ipc ? mzt_ipc_get_state(ipc) : NULL;
+    if (!st) return;
+    if (ui->ext_page_ticket && ui->ext_page_measured) {
+        if (ui->ext_paging.content_id != st->ext_content_id || st->ext_loading) return;
+        int section = ui->ext_page_section;
+        if (ui->view != MZT_VIEW_EXTENSIONS || ui->ext_visit_pending || ui->ext_visit_restoring ||
+            mzt_has_any_overlay(ui) || !st->ext_route_open || st->ext_cached ||
+            (section >= 0 && mzt_ext_sec_is_collapsed(ui, section))) ext_page_pause(ui);
+        ush_paging_input input = ext_page_geometry(ui, st, section, 0.0, false);
+        bool progress = st->ext_item_count > ui->ext_page_start_count;
+        uint64_t next = ush_paging_settle(ext_page_control(ui, section), &input, ui->ext_page_ticket, progress);
+        ui->ext_page_ticket = 0;
+        ext_page_dispatch(ui, ipc, section, next, &input);
+        return;
+    }
+    if (ui->ext_page_ticket) return;
+    /* Tier A: bounded short browse feeds (Home, Explore) eagerly fetch at most one follow-up page. */
+    if (ext_is_tier_a_browse(st) &&
+        st->ext_content_id != 0ULL &&
+        ui->ext_eager_content_id != st->ext_content_id &&
+        ui->ext_paging.content_id == st->ext_content_id &&
+        ui->view == MZT_VIEW_EXTENSIONS &&
+        !ui->ext_visit_pending && !ui->ext_visit_restoring && !ui->ext_scroll_restore &&
+        !mzt_has_any_overlay(ui) &&
+        st->ext_route_open && !st->ext_cached &&
+        st->ext_has_more && st->ext_next_cursor[0] != '\0' &&
+        !st->ext_loading && !st->ext_detail_load_failed && !st->ext_cursor_expired) {
+        ui->ext_eager_content_id = st->ext_content_id;
+        (void)mzt_ipc_ext_catalogue_more(ipc, -1);
+    }
 }
 
 void mzt_ext_cancel_carousel_scrolls(mzt_ui *ui) {

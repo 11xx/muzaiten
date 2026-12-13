@@ -762,7 +762,12 @@ static void table_ensure_row_visible(mzt_ui *ui, mzt_ipc *ipc, int row) {
     if (rh < 16) rh = 16;
     double *scroll_ref = mzt_table_scroll_ref(ui);
     double vp_h = fmax(1.0, ui->last_list_viewport_h);
-    double top = (double)row * (double)rh;
+    int vis_row = row;
+    if (ui->view == MZT_VIEW_QUEUE) {
+        int sep = (ui->queue_sep_index > 0 && ui->queue_sep_index < ui->last_table_total_rows) ? ui->queue_sep_index : -1;
+        vis_row = mzt_queue_track_to_visual(sep, row);
+    }
+    double top = (double)vis_row * (double)rh;
     double bot = top + (double)rh;
     if (top < *scroll_ref) {
         *scroll_ref = top;
@@ -1394,11 +1399,16 @@ static ush_paging_input queue_page_input(const mzt_ui *ui, const mzt_ipc_state *
     double viewport = sidebar ? ui->rs_queue_vp.height : ui->last_list_viewport_h;
     double position = sidebar ? ui->rs_queue_scroll_y : ui->queue_scroll_y;
     int pitch = sidebar ? mzt_rs_queue_row_height(ui) : mzt_ui_current_row_height(ui);
+    int vis_total = mzt_queue_visual_total(ui, st);
+    double footer_h = mzt_queue_footer_visible(ui, st) ? (double)QUEUE_FOOTER_H : 0.0;
+    bool finite = mzt_queue_can_page(st);
     return (ush_paging_input){
         .content_id = st->connection_generation,
         .viewport_px = viewport,
-        .remaining_px = fmax(0.0, (double)st->queue_total * pitch + QUEUE_FOOTER_H - viewport - position),
-        .has_more = mzt_queue_can_page(st),
+        .remaining_px = fmax(0.0, (double)vis_total * pitch + footer_h - viewport - position),
+        .has_more = finite,
+        .lead_viewports = finite ? 1.75 : 0.0,
+        .max_lead_viewports = finite ? 3.75 : 0.0,
     };
 }
 
@@ -1490,7 +1500,8 @@ static void queue_motion(mzt_ui *ui, mzt_ipc *ipc, bool sidebar, double delta, d
 
 static void rs_queue_keep_visible(mzt_ui *ui, mzt_ipc *ipc, int row) {
     double rh = (double)mzt_rs_queue_row_height(ui);
-    double top = (double)row * rh;
+    int sep = (ui->queue_sep_index > 0 && ui->queue_sep_index < ui->rs_queue_total) ? ui->queue_sep_index : -1;
+    double top = (double)mzt_queue_track_to_visual(sep, row) * rh;
     double height = (double)ui->rs_queue_vp.height;
     if (top < ui->rs_queue_scroll_y) ui->rs_queue_scroll_y = top;
     else if (top + rh > ui->rs_queue_scroll_y + height) ui->rs_queue_scroll_y = top + rh - height;
@@ -1536,7 +1547,11 @@ bool mzt_rs_queue_drag_tick(mzt_ui *ui, double now_ms) {
     else if (y > vp->height - edge) speed = fmin(1.0, (y - (vp->height - edge)) / edge);
     ui->rs_queue_scroll_y = fmax(0.0, fmin(old_scroll + speed * 640.0 * dt, ui->last_rs_queue_max_scroll));
     double pos = ui->rs_queue_scroll_y + fmax(0.0, fmin(vp->height, y));
-    ui->rs_queue_drop_row = clamp_int((int)llround(pos / mzt_rs_queue_row_height(ui)), 0, ui->rs_queue_total);
+    int sep = (ui->queue_sep_index > 0 && ui->queue_sep_index < ui->rs_queue_total) ? ui->queue_sep_index : -1;
+    int vis_total = ui->rs_queue_total + (sep > 0 ? 1 : 0);
+    int vrow = clamp_int((int)llround(pos / mzt_rs_queue_row_height(ui)), 0, vis_total);
+    int trow = (sep > 0 && vrow > sep) ? (vrow - 1) : vrow;
+    ui->rs_queue_drop_row = clamp_int(trow, 0, ui->rs_queue_total);
     return ui->rs_queue_drop_row != old_drop || ui->rs_queue_scroll_y != old_scroll;
 }
 
@@ -3850,6 +3865,14 @@ bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_s
         int i = (int)(rhit - ID_RS_QUEUE_ROW_BASE);
         const mzt_visible_row_meta *rm = &ui->vis_rs_rows[i];
         if (st == NULL) return false;
+        if (rm->is_separator || rm->global_index < 0) {
+            ui->lib_focus_panel = MZT_LP_QUEUE;
+            mzt_blur_all_text_inputs(ui);
+            rs_queue_end_drag(ui);
+            mzt_rs_queue_cancel_action(ui);
+            open_queue_ctx_menu(ui, mx, my, NULL, st, true);
+            return true;
+        }
         mzt_rs_queue_sync(ui, st);
         const mzt_track *track = rs_queue_track_at(st, rm->global_index);
         if (track == NULL || rm->occurrence_id[0] == '\0' ||
@@ -3890,6 +3913,10 @@ bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_s
         }
         int slot = (int)((rhit - ID_ROW_BASE) / 16ULL);
         const mzt_visible_row_meta *rm = (slot >= 0 && slot < ui->vis_row_count) ? &ui->vis_rows[slot] : NULL;
+        if (rm != NULL && (rm->is_separator || rm->global_index < 0)) {
+            if (ui->view == MZT_VIEW_QUEUE) open_queue_ctx_menu(ui, mx, my, NULL, st, false);
+            return true;
+        }
         if (rm != NULL && rm->global_index >= 0 && !mzt_sel_contains(ui, rm->global_index)) {
             mzt_sel_set_single(ui, rm->global_index);
         }
@@ -9014,6 +9041,13 @@ static int table_drop_row(mzt_ui *ui, float x, float y) {
     double scroll = ui->view == MZT_VIEW_QUEUE ? ui->queue_scroll_y : ui->library_scroll_y;
     int height = mzt_ui_current_row_height(ui);
     if (height <= 0) return -1;
+    if (ui->view == MZT_VIEW_QUEUE) {
+        int sep = (ui->queue_sep_index > 0 && ui->queue_sep_index < ui->last_table_total_rows) ? ui->queue_sep_index : -1;
+        int vis_total = ui->last_table_total_rows + (sep > 0 ? 1 : 0);
+        int vrow = clamp_int((int)llround(((double)(y - viewport.y) + scroll) / (double)height), 0, vis_total);
+        int trow = (sep > 0 && vrow > sep) ? (vrow - 1) : vrow;
+        return clamp_int(trow, 0, ui->last_table_total_rows);
+    }
     int row = (int)llround(((double)(y - viewport.y) + scroll) / (double)height);
     return clamp_int(row, 0, ui->last_table_total_rows);
 }
@@ -10751,6 +10785,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             rs_queue_end_drag(ui);
             mzt_rs_queue_cancel_action(ui);
             const mzt_visible_row_meta *rm = &ui->vis_rs_rows[hit_id - ID_RS_QUEUE_ROW_BASE];
+            if (rm->is_separator || rm->global_index < 0) return true;
             int row = rm->global_index;
             const mzt_track *track = rs_queue_track_at(st, row);
             if (track == NULL || rm->occurrence_id[0] == '\0' ||
@@ -10791,6 +10826,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             bool row_ctrl = (row_mods & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0;
             bool row_shift = (row_mods & SDL_KMOD_SHIFT) != 0;
             if (slot >= 0 && slot < ui->vis_row_count) {
+                if (ui->vis_rows[slot].is_separator || ui->vis_rows[slot].global_index < 0) return true;
                 int gidx = ui->vis_rows[slot].global_index;
                 if (ui->view == MZT_VIEW_PLAYLISTS && ui->observed.id[0]) {
                     (void)mzt_ui_target_row(ui, ipc, win, gidx, is_dbl);

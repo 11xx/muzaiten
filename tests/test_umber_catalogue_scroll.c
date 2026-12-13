@@ -62,6 +62,12 @@ static void wheel(float x, float y, float dx, float dy) {
     (void)mzt_ui_handle_event(ui, &event, client, NULL);
 }
 
+static bool has_page_more_hit(void) {
+    for (int i = 0; i < ui->ext_hit_count; ++i)
+        if (ui->ext_hits[i].kind == MZT_EXT_HIT_PAGE_LOAD_MORE) return true;
+    return false;
+}
+
 static void home(void) {
     CHECK(mzt_ipc_ext_catalogue_open(client, "example", "home"));
     sent("extension-catalogue-open");
@@ -70,33 +76,50 @@ static void home(void) {
     reply("{\"ok\":true,\"serial\":1,\"next_cursor\":\"home-2\",\"items\":[{\"title\":\"First\"}],"
           "\"presentation\":{\"components\":[{\"kind\":\"list\",\"rows\":[0]},"
           "{\"kind\":\"action\",\"text\":\"First action\",\"action_index\":3,\"action_row\":0,\"action\":\"invoke\"}]}}");
+    /* Tier A: Home eagerly fetches strictly 1 automatic follow-up page once page 1 lands cleanly. */
     draw(640);
+    sent("\"cursor\":\"home-2\"");
+    CHECK(strstr(wire, "\"destination\":\"home\""));
+    CHECK(!strcmp(mzt_ext_page_label(state, NULL), "Loading next page..."));
+    reply("{\"ok\":true,\"serial\":2,\"next_cursor\":\"home-3\",\"items\":[{\"title\":\"Second\"}],"
+          "\"presentation\":{\"components\":[{\"kind\":\"list\",\"rows\":[0]},"
+          "{\"kind\":\"action\",\"text\":\"Second action\",\"action_index\":7,\"action_row\":0,\"action\":\"invoke\"}]}}");
+    /* After the 1 eager fetch, Tier B scroll/button rules apply (no second automatic fetch). */
     draw(600);
     CHECK(!drain()[0] && ui->last_ext_max_scroll == 0);
+    CHECK(!strcmp(mzt_ext_page_label(state, NULL), "Load next page"));
+    CHECK(state->ext_item_count == 2 && state->ext_section_count == 1 && state->ext_sections[0].row_indices[1] == 1);
+    CHECK(state->ext_action_count == 2 && state->ext_actions[0].serial == 2 && state->ext_actions[0].action_index == 3);
+    CHECK(state->ext_actions[1].action_index == 7 && state->ext_actions[1].action_row == 1);
     wheel(2, 2, 0, -1);
     CHECK(!drain()[0]);
     gishur_box vp;
     CHECK(mzt_ui_find_node_box(ui, ID_LIST_VIEWPORT, &vp));
     wheel(vp.x + 100, vp.y + 20, 0, -1);
     wheel(vp.x + 100, vp.y + 20, 0, -1);
-    sent("\"cursor\":\"home-2\"");
-    CHECK(strstr(wire, "\"destination\":\"home\""));
-    reply("{\"ok\":true,\"serial\":2,\"next_cursor\":\"home-3\",\"items\":[{\"title\":\"Second\"}],"
-          "\"presentation\":{\"components\":[{\"kind\":\"list\",\"rows\":[0]},"
-          "{\"kind\":\"action\",\"text\":\"Second action\",\"action_index\":7,\"action_row\":0,\"action\":\"invoke\"}]}}");
-    draw(600);
     sent("\"cursor\":\"home-3\"");
-    CHECK(state->ext_item_count == 2 && state->ext_section_count == 1 && state->ext_sections[0].row_indices[1] == 1);
-    CHECK(state->ext_action_count == 2 && state->ext_actions[0].serial == 2 && state->ext_actions[0].action_index == 3);
-    CHECK(state->ext_actions[1].action_index == 7 && state->ext_actions[1].action_row == 1);
+    CHECK(strstr(wire, "\"destination\":\"home\""));
     reply("{\"ok\":true,\"serial\":3,\"next_cursor\":\"home-4\",\"items\":[{\"title\":\"Third\"}]}");
     draw(600);
-    CHECK(!drain()[0] && state->ext_item_count == 3);
+    sent("\"cursor\":\"home-4\"");
+    reply("{\"ok\":true,\"serial\":4,\"next_cursor\":\"home-5\",\"items\":[{\"title\":\"Fourth\"}]}");
+    draw(600);
+    CHECK(!drain()[0] && state->ext_item_count == 4);
     CHECK(mzt_ipc_ext_catalogue_direct_action_item(client, "play_now", &state->ext_items[0], false));
     sent("\"rows\":[0]");
-    CHECK(strstr(wire, "\"serial\":3"));
+    CHECK(strstr(wire, "\"serial\":4"));
     reply("{\"ok\":true}");
     if (strstr(drain(), "\"command\":\"queue\"")) reply("{\"ok\":true,\"tracks\":[]}");
+
+    /* Tier A also applies to Explore (strictly 1 eager follow-up per content_id). */
+    CHECK(mzt_ipc_ext_catalogue_browse(client, "explore", NULL));
+    sent("\"destination\":\"explore\"");
+    reply("{\"ok\":true,\"serial\":5,\"next_cursor\":\"exp-2\",\"items\":[{\"title\":\"E1\"}]}");
+    draw(640);
+    sent("\"cursor\":\"exp-2\"");
+    reply("{\"ok\":true,\"serial\":6,\"next_cursor\":\"exp-3\",\"items\":[{\"title\":\"E2\"}]}");
+    draw(640);
+    CHECK(!drain()[0] && state->ext_item_count == 2);
 }
 
 static void search(void) {
@@ -112,8 +135,10 @@ static void search(void) {
     reply(msg);
     draw(640);
     CHECK(state->ext_item_count == 1 && state->ext_page_serial == 5);
+    CHECK(!strcmp(mzt_ext_page_label(state, NULL), "Load next page"));
     key(SDLK_END, SDL_KMOD_NONE);
     sent("\"cursor\":\"p2\"");
+    CHECK(!strcmp(mzt_ext_page_label(state, NULL), "Loading next page..."));
     CHECK(strstr(wire, "extension-catalogue-search") && strstr(wire, "\"query\":\"needle\""));
     reply("{\"ok\":false,\"error\":\"Try again\",\"code\":\"timeout\"}");
     draw(640);
@@ -180,14 +205,40 @@ static void detail(const char *kind) {
     CHECK(state->ext_item_count == 150 && ui->last_ext_max_scroll > 0 && !drain()[0]);
     CHECK(!strcmp(state->ext_items[149].occurrence_key, "row-149") && state->ext_items[0].added_at_ms == 1234);
     CHECK(!strcmp(state->ext_ordering, "manual"));
-    key(SDLK_END, SDL_KMOD_NONE);
-    if (strcmp(kind, "finite")) {
+    if (!strcmp(kind, "finite")) {
+        /* Tier C healthy finite detail hides clickable Load more button and uses wider 1.75-viewport lead. */
+        CHECK(!has_page_more_hit());
+        ui->ext_scroll_y = ui->last_ext_max_scroll - ui->ext_last_vp_h * 1.4;
+        draw(640);
         CHECK(!drain()[0]);
-        CHECK(!strcmp(mzt_ext_page_label(state, NULL), !strcmp(kind, "generated") ? "Get more tracks" : "Load more tracks"));
-        key(SDLK_RETURN, SDL_KMOD_CTRL);
+        gishur_box vp;
+        CHECK(mzt_ui_find_node_box(ui, ID_LIST_VIEWPORT, &vp));
+        wheel(vp.x + 100, vp.y + 40, 0, -1);
+        sent("\"cursor\":\"more\"");
+        CHECK(!strstr(wire, "refresh") && strstr(wire, "\"key\":\"P\""));
+        /* While loading finite detail, passive text renders with zero clickable page-more hit. */
+        draw(640);
+        CHECK(!has_page_more_hit());
+        double y = ui->ext_scroll_y;
+        reply("{\"ok\":true,\"serial\":11,\"collection_kind\":\"finite\",\"total_count\":null,"
+              "\"items\":[{\"title\":\"AAA\",\"occurrence_key\":\"row-150\",\"kind\":\"track\","
+              "\"section_header\":\"Recommended \\u00b7 YouTube Music\"}]}");
+        draw(640);
+        CHECK(!drain()[0] && !state->ext_has_more && state->ext_item_count == 151);
+        CHECK(state->ext_items[150].row_index == 150 && state->ext_items[0].item_serial == 11);
+        CHECK(!strcmp(state->ext_items[150].section_header, "Recommended \xC2\xB7 YouTube Music"));
+        CHECK(ui->ext_scroll_y >= y);
+        return;
     }
+    key(SDLK_END, SDL_KMOD_NONE);
+    CHECK(!drain()[0]);
+    CHECK(!strcmp(mzt_ext_page_label(state, NULL),
+                  !strcmp(kind, "generated") ? "Add recommended tracks" : "Load more tracks"));
+    CHECK(has_page_more_hit());
+    key(SDLK_RETURN, SDL_KMOD_CTRL);
     sent("\"cursor\":\"more\"");
     CHECK(!strstr(wire, "refresh") && strstr(wire, "\"key\":\"P\""));
+    if (!strcmp(kind, "generated")) CHECK(!strcmp(mzt_ext_page_label(state, NULL), "Adding recommended tracks..."));
     double y = ui->ext_scroll_y;
     CHECK(mzt_ext_sel_focus(ui) == 149);
     reply("{\"ok\":true,\"serial\":11,\"collection_kind\":\"finite\",\"total_count\":null,"
@@ -203,6 +254,8 @@ static void liked(void) {
     sent("\"destination\":\"liked\"");
     reply("{\"ok\":true,\"serial\":12,\"items\":[{}],\"next_cursor\":\"liked-2\"}");
     draw(640);
+    /* Tier B (Liked Songs): no eager auto-fetch on page 1; label is "Load next page". */
+    CHECK(!drain()[0] && !strcmp(mzt_ext_page_label(state, NULL), "Load next page"));
     key(SDLK_PAGEDOWN, SDL_KMOD_NONE);
     sent("\"cursor\":\"liked-2\"");
     key(SDLK_UP, SDL_KMOD_NONE);
@@ -224,7 +277,11 @@ static void shelves(void) {
           "{\"kind\":\"grid\",\"title\":\"Albums\",\"rows\":[0],\"next_cursor\":\"shelf\"},"
           "{\"kind\":\"grid\",\"title\":\"Artists\",\"rows\":[1]}]}}");
     draw(640);
-    CHECK(ui->ext_carousel_count >= 1);
+    /* Tier A eager follow-up for Home page 1. */
+    sent("\"cursor\":\"page\"");
+    reply("{\"ok\":true,\"serial\":15,\"items\":[],\"next_cursor\":\"page-2\"}");
+    draw(640);
+    CHECK(!drain()[0] && ui->ext_carousel_count >= 1);
     const gishur_box box = ui->ext_carousels[0].rect;
     wheel(box.x + 8, box.y + 10, -1, 0);
     CHECK(!drain()[0]);
@@ -237,7 +294,7 @@ static void shelves(void) {
     reply("{\"ok\":true,\"serial\":17,\"items\":[{\"title\":\"D\"}]}");
     draw(640);
     CHECK(state->ext_sections[0].row_count == 3 && state->ext_sections[0].row_indices[2] == 3);
-    CHECK(state->ext_sections[1].row_count == 1 && !strcmp(state->ext_next_cursor, "page"));
+    CHECK(state->ext_sections[1].row_count == 1 && !strcmp(state->ext_next_cursor, "page-2"));
     wheel(box.x + 8, box.y + 10, 1, 0);
     CHECK(!drain()[0]);
 }
@@ -274,6 +331,8 @@ static void album_scrollbar(void) {
     reply("{\"ok\":false,\"error\":\"Expired\",\"code\":\"stale_cursor\"}");
     draw(640);
     CHECK(state->ext_cursor_expired && state->ext_item_count == 25);
+    /* Expired cursor on finite detail exposes clickable Refresh recovery button. */
+    CHECK(has_page_more_hit() && !strcmp(mzt_ext_page_label(state, NULL), "Refresh"));
     key(SDLK_RETURN, SDL_KMOD_CTRL);
     sent("\"refresh\":true");
     CHECK(!strstr(wire, "cursor") && strstr(wire, "\"key\":\"A\""));

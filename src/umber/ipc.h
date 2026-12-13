@@ -76,6 +76,7 @@ typedef struct mzt_track {
     int effective_rating; /* -1 = unset, 0..100 */
     bool has_user_rating;
     bool is_radio_pick;
+    bool is_generated;
     bool missing;
     int play_next_ordinal;
     char route_issue_kind[32];
@@ -721,6 +722,7 @@ typedef struct mzt_ext_item {
     char artist_item[48];
     char artist_key[128];
     char artist_name[128];
+    char section_header[96];
     double duration_sec;
     int track_number;
     int rating;
@@ -1017,6 +1019,7 @@ typedef struct mzt_ipc_state {
     bool queue_can_generate;
     bool queue_more_pending;
     char queue_continuation_kind[16];
+    char queue_autoplay_source[96];
     char queue_session_id[128];
 
     /* Extension Radio Tuner bar state (QueueScreen) */

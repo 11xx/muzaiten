@@ -104,7 +104,7 @@ int main(void) {
          "{\"index\":1,\"occurrence_id\":\"second\"}]}");
     push("{\"ok\":true}");
     const ush_access_node *button = draw(false);
-    CHECK(button && !strcmp(button->name, "Load more tracks") && button->actions);
+    CHECK(button && !strcmp(button->name, "Add recommended tracks") && button->actions);
     gishur_box vp, row;
     CHECK(mzt_ui_find_node_box(ui, ID_LIST_VIEWPORT, &vp));
     CHECK(mzt_ui_find_node_box(ui, ID_ROW_BASE + 16, &row));
@@ -120,7 +120,7 @@ int main(void) {
     key(SDLK_RETURN, SDL_KMOD_CTRL);
     uint64_t id = expect_more(1, false);
     button = draw(false);
-    CHECK(button && !button->actions && !strcmp(button->name, "Loading more tracks..."));
+    CHECK(button && !button->actions && !strcmp(button->name, "Adding recommended tracks..."));
     reply(id, "\"ok\":false,\"error\":\"fixture error\"");
     button = draw(false);
     CHECK(button && button->actions && !strcmp(button->name, "Retry loading tracks"));
@@ -128,13 +128,16 @@ int main(void) {
     reply(expect_more(1, false), "\"ok\":true,\"loading\":true");
     push("{\"type\":\"delta\",\"domain\":\"queue\",\"queue_size\":3,\"queue_revision\":2,"
          "\"dynamic_queue_loading\":false,\"dynamic_queue_has_more\":true,\"queue_continuation_kind\":\"finite\"}");
-    CHECK(draw(false));
+    /* Healthy idle finite Queue hides the clickable footer button. */
+    CHECK(!draw(false));
     expect_more(0, false);
     wheel(vp, 1);
     expect_more(0, false);
     wheel(vp, -1);
     wheel(vp, -1);
     reply(expect_more(1, true), "\"ok\":true,\"loading\":true");
+    /* Healthy loading finite Queue renders passive text without a clickable button. */
+    CHECK(!draw(false));
     push("{\"type\":\"delta\",\"domain\":\"queue\",\"queue_size\":4,\"queue_revision\":3,\"dynamic_queue_loading\":false}");
     reply(expect_more(1, true), "\"ok\":true,\"loading\":true");
     push("{\"type\":\"delta\",\"domain\":\"queue\",\"queue_size\":5,\"queue_revision\":4,\"dynamic_queue_loading\":false}");
@@ -142,24 +145,26 @@ int main(void) {
     ui->layout.show_right_sidebar = ui->layout.show_right_queue = true;
     mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
     ui->lib_focus_panel = MZT_LP_QUEUE;
-    button = draw(true);
-    CHECK(button && !strcmp(button->name, "Load more tracks"));
+    CHECK(!draw(true));
     vp = ui->rs_queue_vp;
-    CHECK(fabs(button->x + button->width * 0.5 - vp.x - vp.width * 0.5) < 1);
-    CHECK(button->y >= vp.y + 5.0f * (float)mzt_rs_queue_row_height(ui));
     expect_more(0, false);
     wheel(vp, -1);
     reply(expect_more(1, true), "\"ok\":false,\"error\":\"fixture error\"");
     wheel(vp, -1);
     expect_more(0, false);
-    CHECK(draw(true));
+    /* Blocked finite Queue exposes a clickable Retry recovery button. */
+    button = draw(true);
+    CHECK(button && button->actions && !strcmp(button->name, "Retry loading tracks"));
+    CHECK(fabs(button->x + button->width * 0.5 - vp.x - vp.width * 0.5) < 1);
+    CHECK(button->y >= vp.y + 5.0f * (float)mzt_rs_queue_row_height(ui));
     key(SDLK_RETURN, SDL_KMOD_CTRL);
     reply(expect_more(1, false), "\"ok\":true,\"loading\":true");
     push("{\"type\":\"delta\",\"domain\":\"queue\",\"queue_size\":100,\"queue_revision\":5,"
          "\"dynamic_queue_loading\":false,\"queue_continuation_kind\":\"generated\",\"status\":{\"autoplay\":true}}");
     CHECK(!draw(true));
     key(SDLK_END, SDL_KMOD_NONE);
-    CHECK(draw(true));
+    button = draw(true);
+    CHECK(button && !strcmp(button->name, "Add recommended tracks"));
     wheel(vp, -1);
     push("{\"type\":\"delta\",\"domain\":\"queue\",\"queue_continuation_kind\":\"unknown\"}");
     wheel(vp, -1);
@@ -168,7 +173,9 @@ int main(void) {
     mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
     CHECK(!draw(false));
     key(SDLK_END, SDL_KMOD_NONE);
-    CHECK(draw(false) && ui->focused_row == 99 && ui->last_table_total_rows == 100);
+    button = draw(false);
+    CHECK(button && !strcmp(button->name, "Add recommended tracks") &&
+          ui->focused_row == 99 && ui->last_table_total_rows == 100);
     expect_more(0, false);
     ui->queue_scroll_y -= QUEUE_FOOTER_H * 0.5;
     button = draw(false);
@@ -184,8 +191,12 @@ int main(void) {
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
     CHECK(!mzt_queue_busy(st) && st->queue_revision == 6 && !strcmp(st->queue_session_id, "b"));
     expect_more(0, false);
+    /* Tier C finite Queue wider lookahead (1.75 viewports): scrolling to ~1.4 viewports remaining triggers paging. */
+    CHECK(!draw(false));
+    ui->queue_scroll_y = fmax(0.0, ui->last_list_max_scroll - ui->last_list_viewport_h * 1.4);
     (void)draw(false);
-    key(SDLK_END, SDL_KMOD_NONE);
+    CHECK(mzt_ui_find_node_box(ui, ID_LIST_VIEWPORT, &vp));
+    wheel(vp, -1);
     id = expect_more(1, true);
     wheel(vp, 1);
     reply(id, "\"ok\":true,\"loading\":true");
@@ -204,11 +215,68 @@ int main(void) {
     reply(expect_more(1, true), "\"ok\":true,\"has_more\":false,\"queue_can_generate\":true,"
           "\"queue_continuation_kind\":\"none\",\"loading\":false");
     button = draw(false);
-    CHECK(button && !strcmp(button->name, "Load more tracks"));
+    CHECK(button && !strcmp(button->name, "Add recommended tracks"));
     key(SDLK_END, SDL_KMOD_NONE);
     expect_more(0, false);
     push("{\"type\":\"delta\",\"domain\":\"queue\",\"queue_can_generate\":false}");
     CHECK(!draw(false));
+
+    /* Generic Queue Autoplay separator: O(1) mapping, non-playable, keyboard skip, muted middle dot. */
+    push("{\"type\":\"delta\",\"domain\":\"queue\",\"queue_size\":4,\"queue_revision\":9,"
+         "\"queue_autoplay_source\":\"YouTube Music\",\"queue_can_generate\":true,"
+         "\"status\":{\"queue\":{\"queue_autoplay_source\":\"YouTube Music\"}}}");
+    push("{\"ok\":true,\"revision\":9,\"offset\":0,\"total\":4,\"tracks\":["
+         "{\"index\":0,\"occurrence_id\":\"m0\",\"title\":\"Manual 1\",\"is_generated\":false},"
+         "{\"index\":1,\"occurrence_id\":\"m1\",\"title\":\"Manual 2\",\"is_generated\":false},"
+         "{\"index\":2,\"occurrence_id\":\"g0\",\"title\":\"Rec 1\",\"is_generated\":true},"
+         "{\"index\":3,\"occurrence_id\":\"g1\",\"title\":\"Rec 2\",\"is_generated\":true}]}");
+    ui->queue_scroll_y = 0.0;
+    umber_frame sep_frame;
+    CHECK(mzt_ui_build_frame(ui, 1280, 640, st, renderer, &sep_frame));
+    CHECK(ui->last_table_total_rows == 4 && ui->vis_row_count == 5);
+    CHECK(!ui->vis_rows[0].is_separator && ui->vis_rows[0].global_index == 0);
+    CHECK(!ui->vis_rows[1].is_separator && ui->vis_rows[1].global_index == 1);
+    CHECK(ui->vis_rows[2].is_separator && ui->vis_rows[2].global_index == -1);
+    CHECK(!ui->vis_rows[3].is_separator && ui->vis_rows[3].global_index == 2);
+    CHECK(!ui->vis_rows[4].is_separator && ui->vis_rows[4].global_index == 3);
+    /* Verify middle dot is emitted in a separate draw call with lower alpha than "Autoplay". */
+    uint32_t ap_alpha = 0U, dot_alpha = 255U, src_alpha = 0U;
+    for (uint32_t k = 0U; k < sep_frame.count; ++k) {
+        const umber_command *cmd = &sep_frame.commands[k];
+        if (cmd->kind != UMBER_TEXT || !cmd->text) continue;
+        if (cmd->length == 8U && memcmp(cmd->text, "Autoplay", 8U) == 0) ap_alpha = (cmd->colour >> 24) & 0xFFU;
+        if (cmd->length == 4U && memcmp(cmd->text, " \xC2\xB7 ", 4U) == 0) dot_alpha = (cmd->colour >> 24) & 0xFFU;
+        if (cmd->length == 13U && memcmp(cmd->text, "YouTube Music", 13U) == 0) src_alpha = (cmd->colour >> 24) & 0xFFU;
+    }
+    CHECK(ap_alpha > 0U && src_alpha == ap_alpha && dot_alpha > 0U && dot_alpha < ap_alpha);
+    /* Accessibility exposes non-interactive separator node. */
+    tree = mzt_access_build(accessibility, ui, st, 1280, 640, true);
+    CHECK(tree);
+    bool found_sep = false;
+    for (size_t i = 0; i < tree->count; ++i) {
+        if (!strcmp(tree->nodes[i].role, "separator") &&
+            !strcmp(tree->nodes[i].name, "Autoplay \xC2\xB7 YouTube Music")) {
+            CHECK(tree->nodes[i].actions == 0U);
+            found_sep = true;
+        }
+    }
+    CHECK(found_sep);
+    /* Keyboard navigation skips separator seamlessly in both directions. */
+    mzt_sel_set_single(ui, 1);
+    CHECK(ui->focused_row == 1);
+    key(SDLK_DOWN, SDL_KMOD_NONE);
+    CHECK(ui->focused_row == 2);
+    key(SDLK_UP, SDL_KMOD_NONE);
+    CHECK(ui->focused_row == 1);
+    key(SDLK_END, SDL_KMOD_NONE);
+    CHECK(ui->focused_row == 3);
+    /* Clicking the separator row does not select or change focus. */
+    gishur_box sep_box;
+    CHECK(mzt_ui_find_node_box(ui, ID_ROW_BASE + 2ULL * 16ULL, &sep_box));
+    SDL_Event click_sep = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_DOWN, .button = SDL_BUTTON_LEFT,
+                                      .clicks = 2, .x = sep_box.x + 12.0f, .y = sep_box.y + sep_box.height * 0.5f}};
+    (void)mzt_ui_handle_event(ui, &click_sep, ipc, NULL);
+    CHECK(ui->focused_row == 3);
     mzt_access_destroy(accessibility);
     mzt_ui_destroy(ui);
     mzt_ipc_destroy(ipc);

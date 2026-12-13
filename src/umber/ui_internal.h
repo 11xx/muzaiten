@@ -969,6 +969,7 @@ typedef struct mzt_visible_row_meta {
     int global_index;
     int catalog_index;
     bool is_dir;
+    bool is_separator;
     char occurrence_id[128];
     char title[192];
     char path[512];
@@ -1087,6 +1088,7 @@ typedef struct mzt_gishur_scroll_cache {
     int rs_q_vis;
     int rs_q_row_h;
     bool rs_footer;
+    uint8_t queue_footer_state;
     uint32_t node_count;
     char active_ext_name[128];
     char attn_lbl[160];
@@ -1402,6 +1404,9 @@ struct mzt_ui {
         bool sidebar, had_cursor;
         char session[sizeof(((mzt_ipc_state *)0)->queue_session_id)];
     } queue_request;
+    int queue_sep_index;
+    uint64_t queue_sep_revision, queue_sep_connection, queue_sep_incarnation;
+    int queue_sep_total;
 
     /* PlayerBar StopAfter indicator & NavigationBar extension attention badge */
     gishur_box last_pb_stop_after_box;
@@ -1714,6 +1719,7 @@ struct mzt_ui {
     int ext_dest_overflow_count;
     ush_paging ext_paging;
     uint64_t ext_page_ticket;
+    uint64_t ext_eager_content_id;
     size_t ext_page_start_count;
     int ext_page_section;
     bool ext_page_measured;
@@ -2288,9 +2294,62 @@ bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_s
 bool mzt_rs_queue_focused(const mzt_ui *ui);
 void mzt_queue_page_sync(mzt_ui *ui, mzt_ipc *ipc);
 void mzt_queue_page_passive(mzt_ui *ui);
+void mzt_queue_detect_separator(mzt_ui *ui, const mzt_ipc_state *st);
+typedef enum mzt_queue_footer_mode {
+    MZT_QUEUE_FOOTER_NONE = 0,
+    MZT_QUEUE_FOOTER_FINITE_LOADING,
+    MZT_QUEUE_FOOTER_FINITE_RETRY,
+    MZT_QUEUE_FOOTER_RECOMMEND,
+    MZT_QUEUE_FOOTER_MANUAL_MORE,
+} mzt_queue_footer_mode;
+static inline mzt_queue_footer_mode mzt_queue_footer_mode_for(const mzt_ui *ui, const mzt_ipc_state *st) {
+    if (!ui || !st || !mzt_queue_has_action(st)) return MZT_QUEUE_FOOTER_NONE;
+    bool blocked = ui->queue_pages.blocked || ui->rs_queue_pages.blocked;
+    bool busy = mzt_queue_busy(st);
+    if (mzt_queue_can_page(st)) {
+        if (busy) return MZT_QUEUE_FOOTER_FINITE_LOADING;
+        return blocked ? MZT_QUEUE_FOOTER_FINITE_RETRY : MZT_QUEUE_FOOTER_NONE;
+    }
+    if (blocked && !busy) return MZT_QUEUE_FOOTER_FINITE_RETRY;
+    if (st->queue_can_generate || st->dynamic_queue_generated ||
+        strcmp(st->queue_continuation_kind, "generated") == 0) {
+        return MZT_QUEUE_FOOTER_RECOMMEND;
+    }
+    return MZT_QUEUE_FOOTER_MANUAL_MORE;
+}
+static inline bool mzt_queue_footer_visible(const mzt_ui *ui, const mzt_ipc_state *st) {
+    return mzt_queue_footer_mode_for(ui, st) != MZT_QUEUE_FOOTER_NONE;
+}
 static inline const char *mzt_queue_more_label(const mzt_ui *ui, const mzt_ipc_state *st) {
-    if (mzt_queue_busy(st)) return "Loading more tracks...";
-    return ui->queue_pages.blocked || ui->rs_queue_pages.blocked ? "Retry loading tracks" : "Load more tracks";
+    mzt_queue_footer_mode mode = mzt_queue_footer_mode_for(ui, st);
+    if (mode == MZT_QUEUE_FOOTER_FINITE_RETRY) return "Retry loading tracks";
+    if (mode == MZT_QUEUE_FOOTER_RECOMMEND)
+        return mzt_queue_busy(st) ? "Adding recommended tracks..." : "Add recommended tracks";
+    if (mode == MZT_QUEUE_FOOTER_FINITE_LOADING || mzt_queue_busy(st)) return "Loading more tracks...";
+    return "Load more tracks";
+}
+static inline bool mzt_ext_is_finite_detail(const mzt_ipc_state *st) {
+    return st != NULL && st->ext_in_detail && !st->ext_detail_dynamic &&
+           strcmp(st->ext_collection_kind, "finite") == 0;
+}
+static inline int mzt_queue_sep_row(const mzt_ui *ui, const mzt_ipc_state *st) {
+    if (ui == NULL || st == NULL) return -1;
+    if (st->conn != MZT_CONN_CONNECTED && st->conn != MZT_CONN_DEMO) return -1;
+    return (ui->queue_sep_index > 0 && ui->queue_sep_index < st->queue_total) ? ui->queue_sep_index : -1;
+}
+static inline int mzt_queue_visual_total(const mzt_ui *ui, const mzt_ipc_state *st) {
+    int total = (st != NULL && st->queue_total > 0) ? st->queue_total : 0;
+    return total + (mzt_queue_sep_row(ui, st) > 0 ? 1 : 0);
+}
+static inline int mzt_queue_visual_to_track(int sep_idx, int vis_row) {
+    if (sep_idx > 0) {
+        if (vis_row == sep_idx) return -1;
+        if (vis_row > sep_idx) return vis_row - 1;
+    }
+    return vis_row;
+}
+static inline int mzt_queue_track_to_visual(int sep_idx, int track_row) {
+    return (sep_idx > 0 && track_row >= sep_idx) ? (track_row + 1) : track_row;
 }
 int mzt_rs_queue_row_height(const mzt_ui *ui);
 void mzt_queue_frame_sync(mzt_ui *ui, const mzt_ipc_state *st);

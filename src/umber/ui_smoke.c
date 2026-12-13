@@ -3675,20 +3675,21 @@ static bool smoke_s3d_indicators_pickers_tooltips(mzt_renderer *rnd) {
         !smoke_frame_has_text(&frame, ID_S3D_OUTPUT, "Waiting for USB DAC") ||
         !smoke_frame_has_text(&frame, 0, "Current (Buffer starved)") ||
         !smoke_frame_has_text(&frame, 0, "⊘ Blocked") ||
-        !smoke_track_indicator(&frame, ID_ROW_BASE, ID_ROW_BASE + 63U, MZT_IMG_TRI_RIGHT) ||
-        !smoke_track_indicator(&frame, ID_ROW_BASE, ID_ROW_BASE + 63U, MZT_IMG_CLOSE_X) ||
-        !smoke_track_indicator(&frame, ID_ROW_BASE, ID_ROW_BASE + 63U, MZT_IMG_RADIO)) goto done;
+        !smoke_track_indicator(&frame, ID_ROW_BASE, ID_ROW_BASE + 79U, MZT_IMG_TRI_RIGHT) ||
+        !smoke_track_indicator(&frame, ID_ROW_BASE, ID_ROW_BASE + 79U, MZT_IMG_CLOSE_X) ||
+        !smoke_track_indicator(&frame, ID_ROW_BASE, ID_ROW_BASE + 79U, MZT_IMG_RADIO) ||
+        !smoke_frame_has_text(&frame, ID_ROW_BASE + 48U, "Autoplay")) goto done;
     mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
-        !smoke_track_indicator(&frame, ID_RS_QUEUE_ROW_BASE, ID_RS_QUEUE_ROW_BASE + 3U, MZT_IMG_TRI_RIGHT) ||
-        !smoke_track_indicator(&frame, ID_RS_QUEUE_ROW_BASE, ID_RS_QUEUE_ROW_BASE + 3U, MZT_IMG_CLOSE_X) ||
-        !smoke_track_indicator(&frame, ID_RS_QUEUE_ROW_BASE, ID_RS_QUEUE_ROW_BASE + 3U, MZT_IMG_RADIO)) goto done;
+        !smoke_track_indicator(&frame, ID_RS_QUEUE_ROW_BASE, ID_RS_QUEUE_ROW_BASE + 4U, MZT_IMG_TRI_RIGHT) ||
+        !smoke_track_indicator(&frame, ID_RS_QUEUE_ROW_BASE, ID_RS_QUEUE_ROW_BASE + 4U, MZT_IMG_CLOSE_X) ||
+        !smoke_track_indicator(&frame, ID_RS_QUEUE_ROW_BASE, ID_RS_QUEUE_ROW_BASE + 4U, MZT_IMG_RADIO)) goto done;
     mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
 
     step = "radio tooltip and dwell";
     gishur_box row;
-    if (!mzt_find_box_ui(ui, &ui->last_gframe, ID_ROW_BASE + 48U, &row)) goto done;
+    if (!mzt_find_box_ui(ui, &ui->last_gframe, ID_ROW_BASE + 64U, &row)) goto done;
     send_mouse_move_ev(ui, ipc, row.x + 100.0f, row.y + row.height * 0.5f, 0U);
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) || ui->hover_visible ||
         ui->hover_deadline_ms <= mzt_now_ms()) goto done;
@@ -6693,7 +6694,8 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
 
         /* The continuation extends the content without reducing viewport height or adding a row. */
         float old_height = qvp.height;
-        syn_q2->dynamic_queue_has_more = true;
+        syn_q2->dynamic_queue_has_more = false;
+        syn_q2->queue_can_generate = true;
         q_ok = q_ok && mzt_ui_build_frame(ui, width, height, syn_q2, rnd, &uf) &&
                ui->last_table_total_rows == 60 &&
                (ui->last_list_max_scroll < QUEUE_FOOTER_H || ui->last_queue_load_more_box.width == 0.0f);
@@ -6710,7 +6712,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                ui->vis_row_count > 0 && ui->vis_rows[ui->vis_row_count - 1].global_index == 59 &&
                mzt_find_box(&ui->last_gframe, ID_ROW_BASE + (uint64_t)(ui->vis_row_count - 1) * 16U, &qrow) &&
                fabsf(qrow.y + qrow.height - qf.y) < 0.5f &&
-               smoke_frame_has_text(&uf, ID_BTN_LOAD_MORE, "Load more tracks");
+               smoke_frame_has_text(&uf, ID_BTN_LOAD_MORE, "Add recommended tracks");
         for (int s = 0; q_ok && s < ui->vis_row_count; ++s) {
             gishur_rect vr = {0};
             if (find_visible_rect(ui, &ui->last_gframe, ID_ROW_BASE + (uint64_t)s * UINT64_C(16), &vr)) {
@@ -6720,6 +6722,40 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         for (uint32_t k = 0U; q_ok && k < uf.count; ++k) {
             const umber_command *cmd = &uf.commands[k];
             if (cmd->element == ID_BTN_LOAD_MORE && (!cmd->clip || cmd->clip > uf.clip_count)) q_ok = false;
+        }
+        /* Healthy finite Queue hides the clickable footer button; loading shows passive muted text. */
+        syn_q2->dynamic_queue_has_more = true;
+        syn_q2->queue_can_generate = false;
+        cat_copy(syn_q2->queue_continuation_kind, sizeof(syn_q2->queue_continuation_kind), "finite");
+        q_ok = q_ok && mzt_ui_build_frame(ui, width, height, syn_q2, rnd, &uf) &&
+               !mzt_find_box(&ui->last_gframe, ID_BTN_LOAD_MORE, &qbtn) &&
+               ui->last_queue_load_more_box.width == 0.0f;
+        syn_q2->dynamic_queue_loading = true;
+        q_ok = q_ok && mzt_ui_build_frame(ui, width, height, syn_q2, rnd, &uf);
+        ui->queue_scroll_y = ui->last_list_max_scroll;
+        q_ok = q_ok && mzt_ui_build_frame(ui, width, height, syn_q2, rnd, &uf) &&
+               ui->last_queue_load_more_box.width == 0.0f &&
+               smoke_frame_has_text(&uf, ID_BTN_LOAD_MORE, "Loading more tracks...");
+        syn_q2->dynamic_queue_loading = false;
+        syn_q2->dynamic_queue_has_more = false;
+        /* Queue inline Autoplay separator with softer middle dot opacity */
+        for (int qi = 5; qi < 60; ++qi) q2_items[qi].is_generated = true;
+        cat_copy(syn_q2->queue_autoplay_source, sizeof(syn_q2->queue_autoplay_source), "YouTube Music");
+        ui->queue_scroll_y = 0.0;
+        q_ok = q_ok && mzt_ui_build_frame(ui, width, height, syn_q2, rnd, &uf) &&
+               ui->last_table_total_rows == 60 &&
+               ui->vis_row_count > 6 && ui->vis_rows[5].is_separator && ui->vis_rows[6].global_index == 5 &&
+               smoke_frame_has_text(&uf, 0U, "Autoplay") &&
+               smoke_frame_has_text(&uf, 0U, "YouTube Music");
+        if (q_ok) {
+            uint32_t lbl_a = 0U, dot_a = 255U;
+            for (uint32_t k = 0U; k < uf.count; ++k) {
+                const umber_command *cmd = &uf.commands[k];
+                if (cmd->kind != UMBER_TEXT || !cmd->text) continue;
+                if (cmd->length == 8U && memcmp(cmd->text, "Autoplay", 8U) == 0) lbl_a = (cmd->colour >> 24) & 0xFFU;
+                if (cmd->length == 4U && memcmp(cmd->text, " \xC2\xB7 ", 4U) == 0) dot_a = (cmd->colour >> 24) & 0xFFU;
+            }
+            if (lbl_a == 0U || dot_a >= lbl_a) q_ok = false;
         }
         ui->queue_scroll_y = 0.0;
 
@@ -9859,37 +9895,43 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     bool rate_ok = (sbst->ext_items[0].rating == 100) &&
                                    (strstr(wire_buf, "\"command\":\"rate\"") != NULL) &&
                                    (strstr(wire_buf, "muzaiten-ext:mock-ext/trk-0") != NULL);
-                    /* Scroll detail down so collapsible hero collapses & footer "Get more tracks" becomes visible */
+                    /* Scroll detail down so collapsible hero collapses & footer "Add recommended tracks" becomes visible */
                     ui->ext_scroll_y = ui->last_ext_max_scroll;
                     (void)mzt_ui_build_frame(ui, width, height, sbst, rnd, &uf);
-                    bool dyn_word_ok = smoke_frame_has_text(&uf, 0U, "Get more tracks");
+                    bool dyn_word_ok = smoke_frame_has_text(&uf, 0U, "Add recommended tracks");
                     /* Sticky table header must still have col hdr hits after hero collapses */
                     int sticky_cols = 0;
                     for (int hi = 0; hi < ui->ext_hit_count; ++hi) {
                         if (ui->ext_hits[hi].kind == MZT_EXT_HIT_LIST_COL_HDR) sticky_cols++;
                     }
                     bool sticky_ok = (sticky_cols >= 7);
-                    /* Finite list (detail_dynamic == false) emits "Load more tracks" instead of "Get more tracks" */
+                    /* Healthy finite detail hides the clickable Load more button and registers no page-more hit */
                     (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
                     (void)mzt_ipc_ext_catalogue_detail(sb_ipc, "mock", "playlist", "root-mus7", "playlist");
                     (void)smoke_peer_drain(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
                     (void)smoke_peer_send_and_poll(pfd, sb_ipc,
                         "{\"ok\":true,\"route_id\":\"route-sliceb-1\",\"serial\":21,\"detail_dynamic\":false,"
-                        "\"has_more\":true,\"next_cursor\":\"cur-3\",\"total_count\":12,"
+                        "\"collection_kind\":\"finite\",\"has_more\":true,\"next_cursor\":\"cur-3\",\"total_count\":12,"
                         "\"item\":{\"kind\":\"album\",\"title\":\"Finite LP\",\"playable\":\"unknown\",\"deliverable\":false,"
                         "\"source\":{\"service\":\"mock\",\"item\":\"album\",\"key\":\"alb-fin\"}},"
                         "\"items\":[{\"kind\":\"track\",\"title\":\"T1\",\"playable\":\"playable\",\"deliverable\":true,"
                         "\"source\":{\"service\":\"mock\",\"item\":\"track\",\"key\":\"t1\"}}]}");
                     ui->ext_scroll_y = 0.0;
                     (void)mzt_ui_build_frame(ui, width, height, sbst, rnd, &uf);
-                    bool fin_word_ok = smoke_frame_has_text(&uf, 0U, "Load more tracks") &&
-                                       !smoke_frame_has_text(&uf, 0U, "Get more tracks");
+                    bool fin_has_btn_hit = false;
+                    for (int hi = 0; hi < ui->ext_hit_count; ++hi) {
+                        if (ui->ext_hits[hi].kind == MZT_EXT_HIT_PAGE_LOAD_MORE) fin_has_btn_hit = true;
+                    }
+                    bool fin_word_ok = !fin_has_btn_hit &&
+                                       !smoke_frame_has_text(&uf, 0U, "Load more tracks") &&
+                                       !smoke_frame_has_text(&uf, 0U, "Add recommended tracks");
                     /* Single-section grid page renders as wrapped vertical grid (ext_carousel_count == 0) */
                     (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
                     (void)mzt_ipc_ext_catalogue_browse(sb_ipc, "playlists", NULL);
                     (void)smoke_peer_drain(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
                     (void)smoke_peer_send_and_poll(pfd, sb_ipc,
                         "{\"ok\":true,\"route_id\":\"route-sliceb-1\",\"serial\":22,\"destination\":\"playlists\","
+                        "\"has_more\":true,\"next_cursor\":\"pl-2\","
                         "\"items\":[{\"kind\":\"playlist\",\"title\":\"P1\",\"playable\":\"unknown\",\"deliverable\":false,"
                         "\"source\":{\"service\":\"mock\",\"item\":\"playlist\",\"key\":\"p1\"}},"
                         "{\"kind\":\"playlist\",\"title\":\"P2\",\"playable\":\"unknown\",\"deliverable\":false,"
@@ -9897,7 +9939,8 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                         "\"presentation\":{\"components\":[{\"kind\":\"grid\",\"title\":\"Your playlists\",\"rows\":[0,1]}]}}");
                     ui->ext_scroll_y = 0.0;
                     (void)mzt_ui_build_frame(ui, width, height, sbst, rnd, &uf);
-                    bool single_grid_ok = (ui->ext_carousel_count == 0);
+                    bool single_grid_ok = (ui->ext_carousel_count == 0) &&
+                                          smoke_frame_has_text(&uf, 0U, "Load next page");
                     if (!sort1_ok || !sort2_ok || !rate_ok || !dyn_word_ok || !sticky_ok || !fin_word_ok || !single_grid_ok) {
                         fprintf(stderr, "smoke-layout: slice-b table sort/rating/dynamic failed (s1=%d s2=%d r=%d dyn=%d st=%d fin=%d sg=%d)\n",
                                 sort1_ok, sort2_ok, rate_ok, dyn_word_ok, sticky_ok, fin_word_ok, single_grid_ok);
@@ -10351,7 +10394,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     (void)mzt_ui_build_frame(ui, width, height, syn_p, rnd, &uf);
                     bool tuner_ok = mzt_find_box(&ui->last_gframe, ID_QUEUE_RADIO_TUNER, &tmp_b) &&
                                     ui->tuner_chip_box_count == 2 &&
-                                    smoke_frame_has_text(&uf, ID_BTN_LOAD_MORE, "Load more tracks");
+                                    smoke_frame_has_text(&uf, ID_BTN_LOAD_MORE, "Add recommended tracks");
 
                     /* Playlists view: zero extra 4-button toolbar (ID_PL_BTN_BASE absent) */
                     mzt_ui_set_view(ui, MZT_VIEW_PLAYLISTS);

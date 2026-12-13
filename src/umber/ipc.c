@@ -1587,6 +1587,7 @@ static void parse_track_obj(const mzt_json *obj, int fallback_idx, mzt_track *ou
     copy_str(out->route_issue_message, sizeof(out->route_issue_message),
              mzt_json_str(mzt_json_get(issue, "message"), ""));
     out->is_radio_pick = mzt_json_bool(mzt_json_get(obj, "is_radio_pick"), false);
+    out->is_generated = mzt_json_bool(mzt_json_get(obj, "is_generated"), false) || out->is_radio_pick;
     out->never_radio = mzt_json_bool(mzt_json_get(obj, "never_radio"), false);
     out->no_learn = mzt_json_bool(mzt_json_get(obj, "no_learn"), false);
 
@@ -1630,6 +1631,9 @@ static void parse_queue_continuation(mzt_ipc_state *s, const mzt_json *obj) {
     if (kind != NULL)
         copy_str(s->queue_continuation_kind, sizeof(s->queue_continuation_kind), mzt_json_str(kind, "unknown"));
     s->queue_can_generate = mzt_json_bool(mzt_json_get(obj, "queue_can_generate"), s->queue_can_generate);
+    const mzt_json *autoplay_src = mzt_json_get(obj, "queue_autoplay_source");
+    if (autoplay_src != NULL)
+        copy_str(s->queue_autoplay_source, sizeof(s->queue_autoplay_source), mzt_json_str(autoplay_src, ""));
 }
 
 static void parse_dynamic_queue_fields(mzt_ipc_state *s, const mzt_json *obj) {
@@ -5388,6 +5392,7 @@ static void parse_ext_item(const mzt_json *it, int row_index, uint64_t serial, m
         }
     }
     copy_str(dst->released, sizeof(dst->released), mzt_json_str(mzt_json_get(it, "released"), ""));
+    copy_str(dst->section_header, sizeof(dst->section_header), mzt_json_str(mzt_json_get(it, "section_header"), ""));
     const char *occurrence = mzt_json_str(mzt_json_get(it, "occurrence_key"), "");
     if (strlen(occurrence) < sizeof(dst->occurrence_key))
         copy_str(dst->occurrence_key, sizeof(dst->occurrence_key), occurrence);
@@ -7617,6 +7622,7 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.queue_more_pending = c->st.dynamic_queue_loading = false;
     c->st.dynamic_queue_has_more = c->st.queue_can_generate = false;
     c->st.queue_continuation_kind[0] = c->st.queue_session_id[0] = '\0';
+    c->st.queue_autoplay_source[0] = '\0';
     c->art_inflight = 0;
     for (size_t i = 0U; i < c->st.art_cache_cap; ++i) {
         mzt_art_entry *e = &c->st.art_cache[i];

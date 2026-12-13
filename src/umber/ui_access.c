@@ -252,6 +252,7 @@ int mzt_access_table_row(const mzt_ui *u, const char *id) {
     gishur_box vp;
     if (!mzt_ui_find_node_box(u, ID_LIST_VIEWPORT, &vp)) return -1;
     for (int i = 0; i < u->vis_row_count; ++i) {
+        if (u->vis_rows[i].is_separator || u->vis_rows[i].global_index < 0) continue;
         char key[128];
         row_id(u, &u->vis_rows[i], "row", key);
         if (strlen(key) != len || strncmp(id, key, len)) continue;
@@ -296,6 +297,14 @@ static void rows(mzt_access *a, const char *parent, bool sidebar) {
         uint64_t tag = sidebar ? ID_RS_QUEUE_ROW_BASE + (uint64_t)i : ID_ROW_BASE + (uint64_t)i * 16U;
         gishur_box b = intersect(box(a, tag), vp);
         if (b.height < 1 || b.width < 1) continue;
+        if (r->is_separator || r->global_index < 0) {
+            const char *sep_lbl = (a->st && a->st->queue_autoplay_source[0] != '\0')
+                ? format(a, "Autoplay \xC2\xB7 %s", a->st->queue_autoplay_source)
+                : "Autoplay";
+            node(a, p, b, format(a, "%s/%s-separator", view, sidebar ? "queue" : "list"),
+                 "separator", sep_lbl, "", ENABLED, 0);
+            continue;
+        }
         int j = r->global_index;
         bool selected = sidebar ? ush_selection_contains(u->rs_queue_sel, (size_t)j) :
             mzt_sel_contains(u, j) || (u->view == MZT_VIEW_FILES && !i && u->selected_row < 0 && !u->selected_row_count);
