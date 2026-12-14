@@ -987,6 +987,18 @@ typedef struct mzt_text_style {
     uint32_t family;
 } mzt_text_style;
 
+typedef enum mzt_art_fallback_kind {
+    MZT_FALLBACK_NONE = 0,
+    MZT_FALLBACK_REAL = 1,
+    MZT_FALLBACK_THUMBHASH = 2,
+    MZT_FALLBACK_VINYL = 3,
+} mzt_art_fallback_kind;
+
+typedef struct mzt_art_telemetry_slot {
+    uint64_t key_hash;
+    uint8_t state;
+} mzt_art_telemetry_slot;
+
 typedef struct mzt_visible_row_meta {
     gishur_rect hit_rect;
     int64_t playlist_item_id;
@@ -995,6 +1007,7 @@ typedef struct mzt_visible_row_meta {
     bool is_dir;
     bool is_separator;
     bool renders_artwork;
+    uint8_t fallback_kind; /* mzt_art_fallback_kind rendered in this frame */
     char occurrence_id[128];
     char title[192];
     char path[512];
@@ -1006,6 +1019,7 @@ typedef struct mzt_visible_row_meta {
     char ext_artwork_sha256[96];
     char recording_id[128];
     char release_id[128];
+    char listing_id[128];
 } mzt_visible_row_meta;
 
 typedef struct mzt_active_col_spec {
@@ -1936,6 +1950,8 @@ struct mzt_ui {
     double frame_now_ms;
     bool art_fade_active;
     mzt_art_arrival_entry art_arrivals[MZT_ART_ARRIVAL_CAP];
+    mzt_art_telemetry_slot art_fallback_seen[256];
+    mzt_art_telemetry_slot art_skip_seen[128];
 
     /* Scroll & pointer state */
     double queue_scroll_y;
@@ -2545,10 +2561,14 @@ bool mzt_ext_vis_art_push(mzt_ui *ui, int item_index, int size_px, bool is_detai
 typedef struct mzt_art_sync_set {
     mzt_art_sync_item items[MZT_ART_SYNC_MAX_ITEMS];
     size_t count;
+    char ext_id_pool[MZT_ART_SYNC_MAX_ITEMS][96];
+    size_t ext_id_pool_count;
 } mzt_art_sync_set;
 
 void mzt_art_sync_add(mzt_art_sync_set *set, const mzt_ipc_state *st, const mzt_art_sync_item *cand,
                       double now_ms, bool ext_ready_changed);
+void mzt_art_sync_add_row(mzt_art_sync_set *set, const mzt_ipc_state *st, const mzt_visible_row_meta *rm,
+                          int tier, mzt_art_sync_priority prio, double now_ms, bool ext_ready_changed);
 uint64_t mzt_art_sync_hash(const mzt_art_sync_set *set, int idle_ms);
 
 void mzt_ui_note_scroll_input(mzt_ui *ui, double dir, double now_ms);

@@ -159,6 +159,9 @@ int main(int argc, char *argv[])
     parser.addHelpOption();
     parser.addVersionOption();
     const QCommandLineOption verboseOption(QStringLiteral("verbose"), QStringLiteral("Enable verbose debug logging."));
+    const QCommandLineOption debugTelemetryOption(
+        QStringLiteral("debug-telemetry"),
+        QStringLiteral("Enable opt-in Tier A artwork provenance JSONL telemetry."));
     const QCommandLineOption checkStorageOption(
         QStringLiteral("check-storage"),
         QStringLiteral("Inspect storage paths and formats as JSON, without starting services."));
@@ -167,6 +170,7 @@ int main(int argc, char *argv[])
         QStringLiteral("Measure runtime startup, print JSON phases, and exit after readiness."));
     const QCommandLineOption jsonOption(QStringLiteral("json"), QStringLiteral("Print probe output as JSON."));
     parser.addOption(verboseOption);
+    parser.addOption(debugTelemetryOption);
     parser.addOption(checkStorageOption);
     parser.addOption(startupProbeOption);
     parser.addOption(jsonOption);

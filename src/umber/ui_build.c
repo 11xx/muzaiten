@@ -111,14 +111,32 @@ static void emit_cover_placeholder(mzt_ui *ui, uint32_t elem, const gishur_box *
     }
 }
 
+static bool build_extract_ext_id_from_uri(const char *uri, char *out, size_t out_cap) {
+    if (out == NULL || out_cap == 0U) return false;
+    out[0] = '\0';
+    if (uri == NULL || strncmp(uri, "muzaiten-ext:", 13U) != 0) return false;
+    const char *p = uri + 13U;
+    while (*p == '/') p++;
+    const char *end = p;
+    while (*end != '\0' && *end != '/' && *end != '?' && *end != '#') end++;
+    size_t len = (size_t)(end - p);
+    if (len == 0U) return false;
+    if (len >= out_cap) len = out_cap - 1U;
+    memcpy(out, p, len);
+    out[len] = '\0';
+    return true;
+}
+
 /* Helper: resolves album cover UMBER_IMAGE slot (runtime-resolved image, frame-0 cross-tier fallback,
  * content-addressed placeholder/1 ThumbHash preview, palette/1 tinted cold sleeve, or vinyl fallback)
- * and draws it with calm arrival transitions. */
-static void emit_cover_art_live_ex(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t elem, const gishur_box *b,
-                                   const char *audio_path, const char *art_key, const char *explicit_png,
-                                   const char *display_key, bool is_critical,
-                                   float radius, bool selected_ring, uint16_t clip,
-                                   uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
+ * and draws it with calm arrival transitions. Returns the rendered fallback kind. */
+static mzt_art_fallback_kind emit_cover_art_live_ex(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t elem,
+                                                    const gishur_box *b,
+                                                    const char *audio_path, const char *art_key,
+                                                    const char *explicit_png, const char *display_key,
+                                                    bool is_critical,
+                                                    float radius, bool selected_ring, uint16_t clip,
+                                                    uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
     const mzt_theme *th = ui->theme;
     const char *png = explicit_png;
     const bool live = ipc != NULL && ipc->conn == MZT_CONN_CONNECTED;
@@ -179,14 +197,18 @@ static void emit_cover_art_live_ex(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_
                                                     ph_entry->placeholder_bytes,
                                                     (size_t)ph_entry->placeholder_len);
     }
+    mzt_art_fallback_kind rendered_kind = MZT_FALLBACK_VINYL;
     if (!is_real) {
         if (ph_slot != 0U) {
+            rendered_kind = MZT_FALLBACK_THUMBHASH;
             mzt_emit_image_xywh(ui, elem, ph_slot, b->x, b->y, b->width, b->height,
                                 radius, MZT_RGBA(255, 255, 255, 255), clip);
         } else {
+            rendered_kind = MZT_FALLBACK_VINYL;
             emit_cover_placeholder(ui, elem, b, fallback, tint_rgb, radius, clip);
         }
     } else if (alpha < 255U) {
+        rendered_kind = MZT_FALLBACK_REAL;
         if (ph_slot != 0U) {
             mzt_emit_image_xywh(ui, elem, ph_slot, b->x, b->y, b->width, b->height,
                                 radius, MZT_RGBA(255, 255, 255, 255), clip);
@@ -196,21 +218,24 @@ static void emit_cover_art_live_ex(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_
         mzt_emit_image_xywh(ui, elem, slot, b->x, b->y, b->width, b->height,
                             radius, MZT_RGBA(255, 255, 255, alpha), clip);
     } else {
+        rendered_kind = MZT_FALLBACK_REAL;
         mzt_emit_image_xywh(ui, elem, slot, b->x, b->y, b->width, b->height,
                             radius, MZT_RGBA(255, 255, 255, 255), clip);
     }
     uint32_t bd = selected_ring ? th->accent
                 : (th->is_dark ? MZT_RGBA(255, 255, 255, 24) : MZT_RGBA(0, 0, 0, 26));
     mzt_emit_border(ui, elem, b, radius, selected_ring ? 1.5f : 1.0f, bd, clip);
+    return rendered_kind;
 }
 
-static void emit_cover_art_live(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t elem, const gishur_box *b,
-                                const char *audio_path, const char *art_key, const char *explicit_png,
-                                const char *display_key,
-                                float radius, bool selected_ring, uint16_t clip,
-                                uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
-    emit_cover_art_live_ex(ui, ipc, elem, b, audio_path, art_key, explicit_png, display_key, false,
-                           radius, selected_ring, clip, out_r, out_g, out_b);
+static mzt_art_fallback_kind emit_cover_art_live(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t elem,
+                                                 const gishur_box *b,
+                                                 const char *audio_path, const char *art_key,
+                                                 const char *explicit_png, const char *display_key,
+                                                 float radius, bool selected_ring, uint16_t clip,
+                                                 uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
+    return emit_cover_art_live_ex(ui, ipc, elem, b, audio_path, art_key, explicit_png, display_key, false,
+                                  radius, selected_ring, clip, out_r, out_g, out_b);
 }
 
 static void emit_cover_art(mzt_ui *ui, uint32_t elem, const gishur_box *b,
@@ -1726,11 +1751,11 @@ static bool player_bar_shows_mini_art(const mzt_ui *ui) {
     return true;
 }
 
-static void emit_cover_art_fit(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t elem,
-                               const gishur_box *cell, mzt_art_fit fit,
-                               const char *audio_path, const char *art_key,
-                               float radius, uint16_t parent_clip) {
-    if (cell == NULL || cell->width < 4.0f || cell->height < 4.0f) return;
+static mzt_art_fallback_kind emit_cover_art_fit(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t elem,
+                                                const gishur_box *cell, mzt_art_fit fit,
+                                                const char *audio_path, const char *art_key,
+                                                float radius, uint16_t parent_clip) {
+    if (cell == NULL || cell->width < 4.0f || cell->height < 4.0f) return MZT_FALLBACK_NONE;
     float cw = cell->width;
     float ch = cell->height;
     float side = cw < ch ? cw : ch;
@@ -1777,8 +1802,8 @@ static void emit_cover_art_fit(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t el
     default:
         break;
     }
-    emit_cover_art_live(ui, ipc, elem, &dst, audio_path, art_key, NULL, NULL,
-                        radius, false, use_clip, NULL, NULL, NULL);
+    return emit_cover_art_live(ui, ipc, elem, &dst, audio_path, art_key, NULL, NULL,
+                               radius, false, use_clip, NULL, NULL, NULL);
 }
 
 void mzt_emit_overlay_scrollbar_ex(mzt_ui *ui, mzt_overlay_scrollbar *sb,
@@ -6715,6 +6740,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                         cat_copy(drawer_rm->path, sizeof(drawer_rm->path), tr->path);
                         cat_copy(drawer_rm->parent_dir, sizeof(drawer_rm->parent_dir), tr->parent_dir);
                         cat_copy(drawer_rm->ext_id, sizeof(drawer_rm->ext_id), tr->ext_id);
+                        if (drawer_rm->ext_id[0] == '\0' && strncmp(tr->path, "muzaiten-ext:", 13U) == 0) {
+                            (void)build_extract_ext_id_from_uri(tr->path, drawer_rm->ext_id, sizeof(drawer_rm->ext_id));
+                        }
                         cat_copy(drawer_rm->ext_connection_id, sizeof(drawer_rm->ext_connection_id), tr->ext_connection_id);
                         cat_copy(drawer_rm->ext_artwork_ref, sizeof(drawer_rm->ext_artwork_ref), tr->ext_artwork_ref);
                         cat_copy(drawer_rm->ext_artwork_sha256, sizeof(drawer_rm->ext_artwork_sha256), tr->ext_artwork_sha256);
@@ -6750,9 +6778,10 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                             if (drawer_rm != NULL) drawer_rm->renders_artwork = true;
                             gishur_box thb = {cx + 4.0f, floorf(rb.y + (rb.height - 16.0f) * 0.5f),
                                               16.0f, 16.0f, gishur_attach_idx_invalid(), 0U};
-                            emit_cover_art_live(ui, ipc, drid, &thb, tr->path,
+                            mzt_art_fallback_kind fk = emit_cover_art_live(ui, ipc, drid, &thb, tr->path,
                                                 dr_artk[0] ? dr_artk : tr->album, NULL, NULL,
                                                 2.0f, false, aclip, NULL, NULL, NULL);
+                            if (drawer_rm != NULL) drawer_rm->fallback_kind = (uint8_t)fk;
                         } else if (ck == COL_KIND_RATING) {
                             if (mzt_hover_hit(ui, &cb, hov)) ui->hover_text = hover_rating(ui, tr->rating);
                             mzt_emit_stars_row(ui, drid, cx + 4.0f, rb.y + rb.height * 0.5f,
@@ -6891,6 +6920,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             const char *t_esha = live_tr != NULL ? live_tr->ext_artwork_sha256 : (ctr != NULL ? ctr->ext_artwork_sha256 : "");
             const char *t_rec = live_tr != NULL ? live_tr->recording_id : (ctr != NULL ? ctr->recording_id : "");
             const char *t_rel = live_tr != NULL ? live_tr->release_id : (ctr != NULL ? ctr->release_id : "");
+            const char *t_lid = live_tr != NULL ? live_tr->listing_id : "";
             const char *t_raw_ak = live_tr != NULL ? live_tr->artwork_key : (ctr != NULL ? ctr->artwork_key : "");
             char live_fmt[64] = "", live_codec[64] = "";
             if (live_tr != NULL) cat_format_live_audio(live_tr, live_fmt, live_codec);
@@ -6904,25 +6934,31 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             if (artk[0] == '\0') {
                 if (t_rec[0] != '\0') snprintf(artk, sizeof(artk), "core:%s", t_rec);
                 else if (t_rel[0] != '\0') snprintf(artk, sizeof(artk), "core:%s", t_rel);
+                else if (t_lid[0] != '\0') snprintf(artk, sizeof(artk), "listing:%s", t_lid);
             }
 
+            mzt_visible_row_meta *search_rm = NULL;
             if (mzt_ui_ensure_vis_rows(ui, ui->vis_row_count + 1)) {
-                mzt_visible_row_meta *rm = &ui->vis_rows[ui->vis_row_count++];
-                memset(rm, 0, sizeof(*rm));
-                rm->global_index = (int)gidx;
-                rm->catalog_index = ctr != NULL ? ui->tmp_filtered_indices[gidx] : -1;
-                rm->renders_artwork = true;
-                cat_copy(rm->occurrence_id, sizeof(rm->occurrence_id), t_occ);
-                cat_copy(rm->title, sizeof(rm->title), t_title);
-                cat_copy(rm->path, sizeof(rm->path), t_path);
-                cat_copy(rm->parent_dir, sizeof(rm->parent_dir), t_pdir);
-                cat_copy(rm->ext_id, sizeof(rm->ext_id), t_eid);
-                cat_copy(rm->ext_connection_id, sizeof(rm->ext_connection_id), t_ecid);
-                cat_copy(rm->ext_artwork_ref, sizeof(rm->ext_artwork_ref), t_eref);
-                cat_copy(rm->ext_artwork_sha256, sizeof(rm->ext_artwork_sha256), t_esha);
-                cat_copy(rm->recording_id, sizeof(rm->recording_id), t_rec);
-                cat_copy(rm->release_id, sizeof(rm->release_id), t_rel);
-                cat_copy(rm->artwork_key, sizeof(rm->artwork_key), artk);
+                search_rm = &ui->vis_rows[ui->vis_row_count++];
+                memset(search_rm, 0, sizeof(*search_rm));
+                search_rm->global_index = (int)gidx;
+                search_rm->catalog_index = ctr != NULL ? ui->tmp_filtered_indices[gidx] : -1;
+                search_rm->renders_artwork = true;
+                cat_copy(search_rm->occurrence_id, sizeof(search_rm->occurrence_id), t_occ);
+                cat_copy(search_rm->title, sizeof(search_rm->title), t_title);
+                cat_copy(search_rm->path, sizeof(search_rm->path), t_path);
+                cat_copy(search_rm->parent_dir, sizeof(search_rm->parent_dir), t_pdir);
+                cat_copy(search_rm->ext_id, sizeof(search_rm->ext_id), t_eid);
+                if (search_rm->ext_id[0] == '\0' && strncmp(t_path, "muzaiten-ext:", 13U) == 0) {
+                    (void)build_extract_ext_id_from_uri(t_path, search_rm->ext_id, sizeof(search_rm->ext_id));
+                }
+                cat_copy(search_rm->ext_connection_id, sizeof(search_rm->ext_connection_id), t_ecid);
+                cat_copy(search_rm->ext_artwork_ref, sizeof(search_rm->ext_artwork_ref), t_eref);
+                cat_copy(search_rm->ext_artwork_sha256, sizeof(search_rm->ext_artwork_sha256), t_esha);
+                cat_copy(search_rm->recording_id, sizeof(search_rm->recording_id), t_rec);
+                cat_copy(search_rm->release_id, sizeof(search_rm->release_id), t_rel);
+                cat_copy(search_rm->listing_id, sizeof(search_rm->listing_id), t_lid);
+                cat_copy(search_rm->artwork_key, sizeof(search_rm->artwork_key), artk);
             }
 
             if (has_search_vp && (b.y >= search_vp.y + search_vp.height - 0.5f || b.y + b.height <= search_vp.y + 0.5f)) {
@@ -6947,8 +6983,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 gishur_attach_idx_invalid(),
                 0U
             };
-            emit_cover_art_live(ui, ipc, (uint32_t)rid + 1U, &art_b, t_path, artk,
+            mzt_art_fallback_kind sfk = emit_cover_art_live(ui, ipc, (uint32_t)rid + 1U, &art_b, t_path, artk,
                                 NULL, NULL, 3.0f, false, list_clip, NULL, NULL, NULL);
+            if (search_rm != NULL) search_rm->fallback_kind = (uint8_t)sfk;
 
             uint32_t c_pri = th->text_primary;
             uint32_t c_sec = is_sel ? th->text_on_sel_secondary : th->text_secondary;
@@ -8658,12 +8695,14 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             const char *t_rec = (pl_row != NULL && pl_row->recording_id[0] != '\0') ? pl_row->recording_id
                               : (live_tr != NULL ? live_tr->recording_id : (ctr != NULL ? ctr->recording_id : ""));
             const char *t_rel = live_tr != NULL ? live_tr->release_id : (ctr != NULL ? ctr->release_id : "");
+            const char *t_lid = live_tr != NULL ? live_tr->listing_id : "";
             const char *t_raw_ak = live_tr != NULL ? live_tr->artwork_key : (ctr != NULL ? ctr->artwork_key : "");
             char t_artk[384];
             mzt_format_track_art_key(t_raw_ak, t_eid, t_eref, t_path, t_artk);
             if (t_artk[0] == '\0') {
                 if (t_rec[0] != '\0') snprintf(t_artk, sizeof(t_artk), "core:%s", t_rec);
                 else if (t_rel[0] != '\0') snprintf(t_artk, sizeof(t_artk), "core:%s", t_rel);
+                else if (t_lid[0] != '\0') snprintf(t_artk, sizeof(t_artk), "listing:%s", t_lid);
             }
             const char *t_occ = live_tr != NULL ? live_tr->occurrence_id : (ctr != NULL ? ctr->occurrence_id : "");
             double t_dur = fe != NULL ? fe->duration_sec : (live_tr != NULL ? live_tr->duration_sec : (ctr != NULL ? ctr->duration_sec : 0.0));
@@ -8705,11 +8744,15 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 cat_copy(row_rm->parent_dir, sizeof(row_rm->parent_dir), t_pdir);
                 cat_copy(row_rm->artwork_key, sizeof(row_rm->artwork_key), t_artk);
                 cat_copy(row_rm->ext_id, sizeof(row_rm->ext_id), t_eid);
+                if (row_rm->ext_id[0] == '\0' && strncmp(t_path, "muzaiten-ext:", 13U) == 0) {
+                    (void)build_extract_ext_id_from_uri(t_path, row_rm->ext_id, sizeof(row_rm->ext_id));
+                }
                 cat_copy(row_rm->ext_connection_id, sizeof(row_rm->ext_connection_id), t_ecid);
                 cat_copy(row_rm->ext_artwork_ref, sizeof(row_rm->ext_artwork_ref), t_eref);
                 cat_copy(row_rm->ext_artwork_sha256, sizeof(row_rm->ext_artwork_sha256), t_esha);
                 cat_copy(row_rm->recording_id, sizeof(row_rm->recording_id), t_rec);
                 cat_copy(row_rm->release_id, sizeof(row_rm->release_id), t_rel);
+                cat_copy(row_rm->listing_id, sizeof(row_rm->listing_id), t_lid);
             }
 
             /* Saved / imported playlist match-state styling (matches Qt PlaylistView roles). */
@@ -8815,8 +8858,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
 
                 if (ck == COL_KIND_ART) {
                     if (row_rm != NULL && ui->view != MZT_VIEW_FILES) row_rm->renders_artwork = true;
-                    emit_cover_art_fit(ui, ipc, (uint32_t)(rid + UINT64_C(1) + (uint64_t)c), &b,
+                    mzt_art_fallback_kind fk = emit_cover_art_fit(ui, ipc, (uint32_t)(rid + UINT64_C(1) + (uint64_t)c), &b,
                                        cfg->tracks_art_fit, t_path, t_artk, 2.0f, list_clip);
+                    if (row_rm != NULL && ui->view != MZT_VIEW_FILES) row_rm->fallback_kind = (uint8_t)fk;
                 } else if (ck == COL_KIND_RATING) {
                     bool show_unrated = !fe || fe->is_audio;
                     if (mzt_hover_hit(ui, &b, row_hov && show_unrated)) {
@@ -8844,8 +8888,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                     if (thumb_sz > 42.0f) thumb_sz = 42.0f;
                     gishur_box art_cell = {b.x, floorf(b.y + (b.height - thumb_sz) * 0.5f),
                                            thumb_sz, thumb_sz, gishur_attach_idx_invalid(), 0U};
-                    emit_cover_art_fit(ui, ipc, (uint32_t)(rid + UINT64_C(1) + (uint64_t)c), &art_cell,
+                    mzt_art_fallback_kind fk = emit_cover_art_fit(ui, ipc, (uint32_t)(rid + UINT64_C(1) + (uint64_t)c), &art_cell,
                                        cfg->tracks_art_fit, t_path, t_artk, 2.0f, list_clip);
+                    if (row_rm != NULL) row_rm->fallback_kind = (uint8_t)fk;
                     float pad = thumb_sz + 6.0f;
                     gishur_box tb = {b.x + pad, b.y, b.width > pad ? b.width - pad : 0.0f, b.height,
                                      gishur_attach_idx_invalid(), 0U};
@@ -9061,6 +9106,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 const char *esha = "";
                 const char *rec_id = "";
                 const char *rel_id = "";
+                const char *lid = "";
                 int rat = 0;
                 const mzt_track *qt = NULL;
                 if (ipc->conn == MZT_CONN_DEMO || ipc->queue_slice_revision == ipc->queue_revision) {
@@ -9078,6 +9124,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                         esha = qt->ext_artwork_sha256;
                         rec_id = qt->recording_id;
                         rel_id = qt->release_id;
+                        lid = qt->listing_id;
                         rat = qt->effective_rating > 0 ? qt->effective_rating : 0;
                     }
                 }
@@ -9086,6 +9133,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 if (artk[0] == '\0') {
                     if (rec_id[0] != '\0') snprintf(artk, sizeof(artk), "core:%s", rec_id);
                     else if (rel_id[0] != '\0') snprintf(artk, sizeof(artk), "core:%s", rel_id);
+                    else if (lid[0] != '\0') snprintf(artk, sizeof(artk), "listing:%s", lid);
                 }
                 mzt_visible_row_meta *rs_rm = NULL;
                 if (mzt_ui_ensure_vis_rs_rows(ui, ui->vis_rs_row_count + 1)) {
@@ -9101,11 +9149,15 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                     cat_copy(rs_rm->parent_dir, sizeof(rs_rm->parent_dir), pdir);
                     cat_copy(rs_rm->artwork_key, sizeof(rs_rm->artwork_key), artk);
                     cat_copy(rs_rm->ext_id, sizeof(rs_rm->ext_id), eid);
+                    if (rs_rm->ext_id[0] == '\0' && strncmp(path, "muzaiten-ext:", 13U) == 0) {
+                        (void)build_extract_ext_id_from_uri(path, rs_rm->ext_id, sizeof(rs_rm->ext_id));
+                    }
                     cat_copy(rs_rm->ext_connection_id, sizeof(rs_rm->ext_connection_id), ecid);
                     cat_copy(rs_rm->ext_artwork_ref, sizeof(rs_rm->ext_artwork_ref), eref);
                     cat_copy(rs_rm->ext_artwork_sha256, sizeof(rs_rm->ext_artwork_sha256), esha);
                     cat_copy(rs_rm->recording_id, sizeof(rs_rm->recording_id), rec_id);
                     cat_copy(rs_rm->release_id, sizeof(rs_rm->release_id), rel_id);
+                    cat_copy(rs_rm->listing_id, sizeof(rs_rm->listing_id), lid);
                 }
                 if (has_rq_vp && (b.y >= rq_vp.y + rq_vp.height - 0.5f || b.y + b.height <= rq_vp.y + 0.5f)) {
                     continue;
@@ -9154,9 +9206,10 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 gishur_box thb = {b.x + 34.0f, floorf(b.y + (b.height - rs_th) * 0.5f), rs_th, rs_th,
                                   gishur_attach_idx_invalid(), 0U};
                 if (rs_rm != NULL) rs_rm->renders_artwork = true;
-                emit_cover_art_live(ui, ipc, (uint32_t)rrid, &thb, path,
+                mzt_art_fallback_kind rsfk = emit_cover_art_live(ui, ipc, (uint32_t)rrid, &thb, path,
                                     artk[0] ? artk : (alb[0] ? alb : title), NULL, NULL, 2.0f, false, rq_clip,
                                     NULL, NULL, NULL);
+                if (rs_rm != NULL) rs_rm->fallback_kind = (uint8_t)rsfk;
 
                 if (rat > 0) {
                     const char *rstr = mzt_arena_printf(ui, "%.1f", (double)rat / 20.0);

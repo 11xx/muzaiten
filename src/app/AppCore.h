@@ -382,8 +382,25 @@ public:
     QString queueAutoplayRun() const;
     int queueGeneratedStartIndex() const;
     void setQueueAutoplay(bool enabled);
+    struct CachedArtworkHint {
+        QString artworkRef;
+        QString artworkSha256;
+        QString extensionId;
+        QString connectionId;
+        QString listingId;
+        QString recordingId;
+        QString releaseId;
+        bool isPublic = false;
+    };
+
     void hydrateExtensionTracks(QVector<Track> &tracks);
     void rememberExtensionTrackMetadata(const Track &track);
+    void rememberExtensionTrackMetadata(const QVector<Track> &tracks,
+                                        muzaiten::domain::CoreStore *openedCore = nullptr,
+                                        bool patchLiveQueue = true);
+    std::optional<CachedArtworkHint> lookupCachedExtensionArtwork(
+        const QString &mediaUri, const QString &connectionId,
+        bool *blockedByPinOut = nullptr) const;
     void rememberExtensionArtworkSha256(const QString &extensionId, const QString &artworkRef,
                                         const QString &sha256Hex);
     void scheduleExtensionQueueBackfill(int delayMs = 250);
@@ -758,6 +775,9 @@ private:
         QString artworkSha256;
         int artworkWidth = 0;
         int artworkHeight = 0;
+        QString listingId;
+        QString recordingId;
+        QString releaseId;
         qint64 updatedMs = 0;
     };
     struct CachedExtensionAlbumMeta {
@@ -767,6 +787,9 @@ private:
         QString artworkSha256;
         int artworkWidth = 0;
         int artworkHeight = 0;
+        QString listingId;
+        QString recordingId;
+        QString releaseId;
         qint64 updatedMs = 0;
     };
     struct PendingBackfillJob {

@@ -4538,13 +4538,22 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates)
 
     QHash<ExtensionTrackOwnerKey, const Track *> byOwner;
     byOwner.reserve(updates.size());
+    QHash<QPair<QString, QString>, const Track *> publicByExtUri;
     for (const Track &update : updates) {
         if (!update.hasServiceSource()) continue;
         if (const auto key = playerTrackOwnerKey(update, m_mediaResolver); key && key->valid()) {
             byOwner.insert(*key, &update);
+            if (key->isPublic()) {
+                publicByExtUri.insert({key->extension, key->uri}, &update);
+            }
+        } else if (update.extensionListing && !update.extensionListing->accountScoped
+                   && update.extensionConnectionId.isEmpty() && !update.extensionArtworkRef.isEmpty()) {
+            if (const auto ref = MediaRef::fromUri(update.path); ref && !ref->extensionId.isEmpty() && !ref->item.isEmpty()) {
+                publicByExtUri.insert({ref->extensionId, ref->toUri()}, &update);
+            }
         }
     }
-    if (byOwner.isEmpty()) {
+    if (byOwner.isEmpty() && publicByExtUri.isEmpty()) {
         return false;
     }
 
@@ -4553,6 +4562,30 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates)
         const auto key = playerTrackOwnerKey(track, m_mediaResolver);
         if (!key || !key->valid()) return nullptr;
         return byOwner.value(*key, nullptr);
+    };
+    const auto publicUpdateFor = [&](const Track &track) -> const Track * {
+        if (!track.hasServiceSource() || publicByExtUri.isEmpty()) return nullptr;
+        if (const auto key = playerTrackOwnerKey(track, m_mediaResolver); key && key->valid()) {
+            return publicByExtUri.value({key->extension, key->uri}, nullptr);
+        }
+        if (const auto ref = MediaRef::fromUri(track.path); ref && !ref->extensionId.isEmpty() && !ref->item.isEmpty()) {
+            return publicByExtUri.value({ref->extensionId, ref->toUri()}, nullptr);
+        }
+        return nullptr;
+    };
+    const auto mergePublicArtworkOnly = [](Track &dst, const Track &pubSrc) -> bool {
+        if (pubSrc.extensionArtworkRef.isEmpty()) return false;
+        if (!dst.extensionArtworkRef.isEmpty()
+            && (!dst.extensionArtworkSha256.isEmpty() || pubSrc.extensionArtworkSha256.isEmpty())) {
+            return false;
+        }
+        dst.extensionArtworkRef = pubSrc.extensionArtworkRef;
+        if (!pubSrc.extensionArtworkSha256.isEmpty()) {
+            dst.extensionArtworkSha256 = pubSrc.extensionArtworkSha256;
+        }
+        if (pubSrc.extensionArtworkWidth > 0) dst.extensionArtworkWidth = pubSrc.extensionArtworkWidth;
+        if (pubSrc.extensionArtworkHeight > 0) dst.extensionArtworkHeight = pubSrc.extensionArtworkHeight;
+        return true;
     };
     const auto mergeOne = [this](Track &dst, const Track &rawSrc) -> bool {
         const auto dstOwner = playerTrackOwnerKey(dst, m_mediaResolver);
@@ -4646,15 +4679,25 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates)
         return changed;
     };
 
+    const auto mergeRow = [&](Track &dst) -> bool {
+        bool changed = false;
+        if (const auto *update = updateFor(dst)) {
+            changed = mergeOne(dst, *update) || changed;
+        }
+        if (const auto *pubUpdate = publicUpdateFor(dst)) {
+            changed = mergePublicArtworkOnly(dst, *pubUpdate) || changed;
+        }
+        return changed;
+    };
+
     QVector<int> changedRows;
     for (int row = 0; row < m_queue.size(); ++row) {
-        Track &track = m_queue[row];
-        if (const auto *update = updateFor(track); update && mergeOne(track, *update))
+        if (mergeRow(m_queue[row])) {
             changedRows.append(row);
+        }
     }
 
-    const auto *currentUpdate = updateFor(m_currentTrack);
-    const bool currentChanged = currentUpdate && mergeOne(m_currentTrack, *currentUpdate);
+    const bool currentChanged = mergeRow(m_currentTrack);
 
     if (changedRows.isEmpty() && !currentChanged) {
         return false;

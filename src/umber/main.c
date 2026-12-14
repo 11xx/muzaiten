@@ -324,6 +324,7 @@ typedef struct cli_opts {
     bool smoke_studio;
     bool timing;
     bool verbose;
+    bool debug_telemetry;
     bool wait_vulkan;
     bool adaptive_glass;
     bool has_glass_mode;
@@ -392,6 +393,7 @@ static void print_usage(const char *prog) {
 #endif
             "  --timing                          Emit detailed startup and frame timing metrics\n"
             "  --verbose                         Emit structured startup, IPC, playback, and WSI diagnostics to stderr\n"
+            "  --debug-telemetry                 Write opt-in JSONL telemetry events under state/telemetry (or MUZAITEN_DEBUG_TELEMETRY=1)\n"
             "  --bench-frames <N>                Run N synthetic sub-pixel scroll frames across views and print BENCH_JSON\n"
             "  --version                         Print build version and exit\n",
             stderr);
@@ -426,6 +428,12 @@ static bool parse_args(int argc, char **argv, cli_opts *o) {
         (strcmp(env_verbose, "1") == 0 || strcmp(env_verbose, "true") == 0 ||
          strcmp(env_verbose, "TRUE") == 0 || strcmp(env_verbose, "yes") == 0)) {
         o->verbose = true;
+    }
+    const char *env_telem = getenv("MUZAITEN_DEBUG_TELEMETRY");
+    if (env_telem != NULL &&
+        (strcmp(env_telem, "1") == 0 || strcmp(env_telem, "true") == 0 ||
+         strcmp(env_telem, "TRUE") == 0 || strcmp(env_telem, "yes") == 0)) {
+        o->debug_telemetry = true;
     }
 
     const struct {
@@ -652,6 +660,8 @@ static bool parse_args(int argc, char **argv, cli_opts *o) {
             o->timing = true;
         } else if (strcmp(a, "--verbose") == 0) {
             o->verbose = true;
+        } else if (strcmp(a, "--debug-telemetry") == 0) {
+            o->debug_telemetry = true;
         } else if (strcmp(a, "--wait-vulkan") == 0) {
             o->wait_vulkan = true;
         } else if (strcmp(a, "--bench-frames") == 0 && i + 1 < argc) {
@@ -1421,6 +1431,10 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
     mzt_ipc *ipc = mzt_ipc_create();
     if (!ipc) return 1;
     mzt_ipc_set_verbose(ipc, opts.verbose);
+    mzt_ipc_set_telemetry_state_dir(ipc, paths.state_dir);
+    if (opts.debug_telemetry) {
+        mzt_ipc_set_debug_telemetry(ipc, true, paths.state_dir);
+    }
     char resolved_socket_label[512] = "";
     if (!offscreen_only) {
         struct sigaction sa;

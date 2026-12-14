@@ -6025,8 +6025,110 @@ static void art_sync_fill_str(const char **dst, const char *cand) {
     }
 }
 
-void mzt_art_sync_add(mzt_art_sync_set *set, const mzt_ipc_state *st, const mzt_art_sync_item *cand,
-                      double now_ms, bool ext_ready_changed) {
+static const char *art_fallback_kind_name(uint8_t kind) {
+    switch ((mzt_art_fallback_kind)kind) {
+    case MZT_FALLBACK_REAL: return "real";
+    case MZT_FALLBACK_THUMBHASH: return "thumbhash";
+    case MZT_FALLBACK_VINYL: return "vinyl";
+    case MZT_FALLBACK_NONE:
+    default: return "none";
+    }
+}
+
+static bool art_extract_ext_id_from_uri(const char *uri, char *out, size_t out_cap) {
+    if (out == NULL || out_cap == 0U) return false;
+    out[0] = '\0';
+    if (uri == NULL || strncmp(uri, "muzaiten-ext:", 13U) != 0) return false;
+    const char *p = uri + 13U;
+    while (*p == '/') p++;
+    const char *end = p;
+    while (*end != '\0' && *end != '/' && *end != '?' && *end != '#') end++;
+    size_t len = (size_t)(end - p);
+    if (len == 0U) return false;
+    if (len >= out_cap) len = out_cap - 1U;
+    memcpy(out, p, len);
+    out[len] = '\0';
+    return true;
+}
+
+static const char *art_sync_intern_ext_id(art_sync_set *set, const char *ext_id, const char *media_uri) {
+    if (ext_id != NULL && ext_id[0] != '\0') return ext_id;
+    if (set == NULL || media_uri == NULL || strncmp(media_uri, "muzaiten-ext:", 13U) != 0) return NULL;
+    char parsed[96];
+    if (!art_extract_ext_id_from_uri(media_uri, parsed, sizeof(parsed))) return NULL;
+    for (size_t i = 0U; i < set->ext_id_pool_count; ++i) {
+        if (strcmp(set->ext_id_pool[i], parsed) == 0) return set->ext_id_pool[i];
+    }
+    if (set->ext_id_pool_count < (size_t)MZT_ART_SYNC_MAX_ITEMS) {
+        char *slot = set->ext_id_pool[set->ext_id_pool_count++];
+        cat_copy(slot, sizeof(set->ext_id_pool[0]), parsed);
+        return slot;
+    }
+    return NULL;
+}
+
+static void art_telemetry_note_skip(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st,
+                                    const char *key, uint8_t reason_code, const char *reason_str) {
+    if (ui == NULL || ipc == NULL || !mzt_ipc_telemetry_active(st)) return;
+    const char *k = (key != NULL) ? key : "";
+    uint64_t h = art_sync_fnv1a64_str(UINT64_C(14695981039346656037), k);
+    if (h == 0ULL) h = 1ULL;
+    size_t idx = (size_t)(h & 127U);
+    mzt_art_telemetry_slot *slot = &ui->art_skip_seen[idx];
+    if (slot->key_hash == h && slot->state == reason_code) return;
+    slot->key_hash = h;
+    slot->state = reason_code;
+    mzt_ipc_telemetry_sync_skip(ipc, k, reason_str);
+}
+
+static void art_telemetry_clear_skip(mzt_ui *ui, const char *key) {
+    if (ui == NULL || key == NULL || key[0] == '\0') return;
+    uint64_t h = art_sync_fnv1a64_str(UINT64_C(14695981039346656037), key);
+    if (h == 0ULL) h = 1ULL;
+    size_t idx = (size_t)(h & 127U);
+    if (ui->art_skip_seen[idx].key_hash == h) {
+        ui->art_skip_seen[idx].key_hash = 0ULL;
+        ui->art_skip_seen[idx].state = 0U;
+    }
+}
+
+static void art_telemetry_check_fallback_rows(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st,
+                                              const mzt_visible_row_meta *rows, int count,
+                                              const char *surface) {
+    if (ui == NULL || ipc == NULL || !mzt_ipc_telemetry_active(st) || rows == NULL || count <= 0) return;
+    for (int i = 0; i < count; ++i) {
+        const mzt_visible_row_meta *rm = &rows[i];
+        if (rm->is_dir || rm->is_separator || !rm->renders_artwork || rm->fallback_kind == MZT_FALLBACK_NONE) {
+            continue;
+        }
+        const char *k = rm->artwork_key[0] != '\0' ? rm->artwork_key
+                      : (rm->path[0] != '\0' ? rm->path : rm->title);
+        if (k == NULL || k[0] == '\0') continue;
+        uint64_t h = art_sync_fnv1a64_str(UINT64_C(14695981039346656037), surface);
+        h = art_sync_fnv1a64_str(h, k);
+        if (h == 0ULL) h = 1ULL;
+        size_t base = (size_t)(h & 255U);
+        mzt_art_telemetry_slot *slot = &ui->art_fallback_seen[base];
+        for (size_t probe = 0U; probe < 4U; ++probe) {
+            mzt_art_telemetry_slot *cand = &ui->art_fallback_seen[(base + probe) & 255U];
+            if (cand->key_hash == h || cand->key_hash == 0ULL) {
+                slot = cand;
+                break;
+            }
+        }
+        uint8_t prev = (slot->key_hash == h) ? slot->state : (uint8_t)MZT_FALLBACK_NONE;
+        if (prev != rm->fallback_kind) {
+            slot->key_hash = h;
+            slot->state = rm->fallback_kind;
+            mzt_ipc_telemetry_fallback_change(ipc, k, art_fallback_kind_name(prev),
+                                              art_fallback_kind_name(rm->fallback_kind),
+                                              rm->global_index, surface);
+        }
+    }
+}
+
+static void art_sync_add_internal(mzt_art_sync_set *set, const mzt_ipc_state *st, const mzt_art_sync_item *cand,
+                                  double now_ms, bool ext_ready_changed, mzt_ui *tel_ui, mzt_ipc *tel_ipc) {
     if (set == NULL || st == NULL || cand == NULL || cand->key[0] == '\0') return;
     int tier = mzt_artwork_canonical_tier(cand->tier > 0 ? cand->tier : 256,
                                           cand->source == MZT_ART_SRC_CURRENT);
@@ -6038,8 +6140,8 @@ void mzt_art_sync_add(mzt_art_sync_set *set, const mzt_ipc_state *st, const mzt_
             if (cand->source == MZT_ART_SRC_CURRENT) {
                 dst->source = MZT_ART_SRC_CURRENT;
             } else if (dst->source != MZT_ART_SRC_CURRENT && cand->source == MZT_ART_SRC_EXTENSION &&
-                       cand->extension_id != NULL && cand->extension_id[0] != '\0' &&
-                       cand->artwork_ref != NULL && cand->artwork_ref[0] != '\0') {
+                       ((cand->extension_id != NULL && cand->extension_id[0] != '\0') ||
+                        (cand->media_uri != NULL && strncmp(cand->media_uri, "muzaiten-ext:", 13U) == 0))) {
                 dst->source = MZT_ART_SRC_EXTENSION;
             }
             if (cand->force_check) dst->force_check = true;
@@ -6047,6 +6149,8 @@ void mzt_art_sync_add(mzt_art_sync_set *set, const mzt_ipc_state *st, const mzt_
             art_sync_fill_str(&dst->directory, cand->directory);
             art_sync_fill_str(&dst->recording_id, cand->recording_id);
             art_sync_fill_str(&dst->release_id, cand->release_id);
+            art_sync_fill_str(&dst->listing_id, cand->listing_id);
+            art_sync_fill_str(&dst->media_uri, cand->media_uri);
             art_sync_fill_str(&dst->extension_id, cand->extension_id);
             art_sync_fill_str(&dst->connection_id, cand->connection_id);
             art_sync_fill_str(&dst->artwork_ref, cand->artwork_ref);
@@ -6066,16 +6170,21 @@ void mzt_art_sync_add(mzt_art_sync_set *set, const mzt_ipc_state *st, const mzt_
             return;
         }
     }
-    if (set->count >= (size_t)MZT_ART_SYNC_MAX_ITEMS) return;
+    if (set->count >= (size_t)MZT_ART_SYNC_MAX_ITEMS) {
+        art_telemetry_note_skip(tel_ui, tel_ipc, st, cand->key, 5U, "cap_reached");
+        return;
+    }
 
     const mzt_art_entry *e = mzt_ipc_artwork_entry(st, cand->key);
     bool force = cand->force_check;
     if (e != NULL && !force) {
         if (e->status == MZT_ART_DEFINITIVE_MISS && !e->needs_recheck) {
+            art_telemetry_note_skip(tel_ui, tel_ipc, st, cand->key, 3U, "definitive_miss");
             return;
         }
         if (e->status == MZT_ART_TRANSIENT_MISS &&
             !mzt_ipc_artwork_needs_recheck(e, now_ms, ext_ready_changed)) {
+            art_telemetry_note_skip(tel_ui, tel_ipc, st, cand->key, 4U, "transient_backoff");
             return;
         }
     }
@@ -6088,6 +6197,14 @@ void mzt_art_sync_add(mzt_art_sync_set *set, const mzt_ipc_state *st, const mzt_
     out.resident = resident;
     out.force_check = force;
     set->items[set->count++] = out;
+    if (tel_ui != NULL && mzt_ipc_telemetry_active(st)) {
+        art_telemetry_clear_skip(tel_ui, out.key);
+    }
+}
+
+void mzt_art_sync_add(mzt_art_sync_set *set, const mzt_ipc_state *st, const mzt_art_sync_item *cand,
+                      double now_ms, bool ext_ready_changed) {
+    art_sync_add_internal(set, st, cand, now_ms, ext_ready_changed, NULL, NULL);
 }
 
 uint64_t mzt_art_sync_hash(const mzt_art_sync_set *set, int idle_ms) {
@@ -6101,6 +6218,9 @@ uint64_t mzt_art_sync_hash(const mzt_art_sync_set *set, int idle_ms) {
         h = art_sync_fnv1a64_str(h, it->key);
         h = art_sync_fnv1a64_str(h, it->recording_id);
         h = art_sync_fnv1a64_str(h, it->release_id);
+        h = art_sync_fnv1a64_str(h, it->listing_id);
+        h = art_sync_fnv1a64_str(h, it->media_uri);
+        h = art_sync_fnv1a64_str(h, it->artwork_ref);
         uint32_t meta = ((uint32_t)it->tier & 0xFFFFU) |
                         (((uint32_t)it->priority & 0xFU) << 16) |
                         (it->prefer_release ? (1U << 22) : 0U);
@@ -6110,19 +6230,23 @@ uint64_t mzt_art_sync_hash(const mzt_art_sync_set *set, int idle_ms) {
 }
 
 static void art_sync_add(art_sync_set *set, const mzt_ipc_state *st, const mzt_art_sync_item *cand,
-                         double now_ms, bool ext_ready_changed) {
-    mzt_art_sync_add(set, st, cand, now_ms, ext_ready_changed);
+                         double now_ms, bool ext_ready_changed, mzt_ui *tel_ui, mzt_ipc *tel_ipc) {
+    art_sync_add_internal(set, st, cand, now_ms, ext_ready_changed, tel_ui, tel_ipc);
 }
 
 static void art_sync_add_local(art_sync_set *set, const mzt_ipc_state *st, const char *rk,
                                const char *dir, const char *file_path,
                                const char *recording_id, const char *release_id, bool prefer_release,
-                               int tier, mzt_art_sync_priority prio, double now_ms, bool ext_ready_changed) {
+                               int tier, mzt_art_sync_priority prio, double now_ms, bool ext_ready_changed,
+                               mzt_ui *tel_ui, mzt_ipc *tel_ipc) {
     if (rk == NULL || rk[0] == '\0') return;
     bool has_fs = (dir != NULL && dir[0] != '\0') || (file_path != NULL && file_path[0] != '\0');
     bool has_core = (recording_id != NULL && recording_id[0] != '\0') ||
                     (release_id != NULL && release_id[0] != '\0');
-    if (!has_fs && !has_core) return;
+    if (!has_fs && !has_core) {
+        art_telemetry_note_skip(tel_ui, tel_ipc, st, rk, 2U, "no_source");
+        return;
+    }
     mzt_art_sync_item it;
     memset(&it, 0, sizeof(it));
     cat_copy(it.key, sizeof(it.key), rk);
@@ -6134,18 +6258,28 @@ static void art_sync_add_local(art_sync_set *set, const mzt_ipc_state *st, const
     it.recording_id = (recording_id != NULL && recording_id[0] != '\0') ? recording_id : NULL;
     it.release_id = (release_id != NULL && release_id[0] != '\0') ? release_id : NULL;
     it.prefer_release = prefer_release;
-    art_sync_add(set, st, &it, now_ms, ext_ready_changed);
+    art_sync_add(set, st, &it, now_ms, ext_ready_changed, tel_ui, tel_ipc);
 }
 
 static void art_sync_add_ext(art_sync_set *set, const mzt_ipc_state *st, const char *rk,
                              const char *ext_id, const char *conn_id,
                              const char *art_ref, const char *sha256,
                              const char *route_id, const char *art_handle,
+                             const char *media_uri, const char *listing_id,
                              const char *recording_id, const char *release_id, bool prefer_release,
                              bool is_detail, uint64_t serial, int tier,
-                             mzt_art_sync_priority prio, double now_ms, bool ext_ready_changed) {
-    if (rk == NULL || rk[0] == '\0' || ext_id == NULL || ext_id[0] == '\0' ||
-        art_ref == NULL || art_ref[0] == '\0') {
+                             mzt_art_sync_priority prio, double now_ms, bool ext_ready_changed,
+                             mzt_ui *tel_ui, mzt_ipc *tel_ipc) {
+    if (rk == NULL || rk[0] == '\0') return;
+    const char *eff_ext = art_sync_intern_ext_id(set, ext_id, media_uri);
+    bool has_ext = (eff_ext != NULL && eff_ext[0] != '\0');
+    bool has_ref = (art_ref != NULL && art_ref[0] != '\0');
+    bool has_uri = (media_uri != NULL && media_uri[0] != '\0');
+    bool has_listing = (listing_id != NULL && listing_id[0] != '\0');
+    bool has_core = (recording_id != NULL && recording_id[0] != '\0') ||
+                    (release_id != NULL && release_id[0] != '\0');
+    if ((!has_ext && !has_uri) || (!has_ref && !has_uri && !has_listing && !has_core)) {
+        art_telemetry_note_skip(tel_ui, tel_ipc, st, rk, 2U, "no_source");
         return;
     }
     mzt_art_sync_item it;
@@ -6154,22 +6288,25 @@ static void art_sync_add_ext(art_sync_set *set, const mzt_ipc_state *st, const c
     it.source = MZT_ART_SRC_EXTENSION;
     it.priority = prio;
     it.tier = tier;
-    it.extension_id = ext_id;
-    it.connection_id = conn_id;
-    it.artwork_ref = art_ref;
-    it.artwork_sha256 = sha256;
-    it.route_id = route_id;
-    it.artwork_handle = art_handle;
+    it.extension_id = has_ext ? eff_ext : NULL;
+    it.connection_id = (conn_id != NULL && conn_id[0] != '\0') ? conn_id : NULL;
+    it.artwork_ref = has_ref ? art_ref : "";
+    it.artwork_sha256 = (sha256 != NULL && sha256[0] != '\0') ? sha256 : NULL;
+    it.route_id = (route_id != NULL && route_id[0] != '\0') ? route_id : NULL;
+    it.artwork_handle = (art_handle != NULL && art_handle[0] != '\0') ? art_handle : NULL;
+    it.media_uri = has_uri ? media_uri : NULL;
+    it.listing_id = has_listing ? listing_id : NULL;
     it.recording_id = (recording_id != NULL && recording_id[0] != '\0') ? recording_id : NULL;
     it.release_id = (release_id != NULL && release_id[0] != '\0') ? release_id : NULL;
     it.prefer_release = prefer_release;
     it.detail = is_detail;
     it.serial = serial;
-    art_sync_add(set, st, &it, now_ms, ext_ready_changed);
+    art_sync_add(set, st, &it, now_ms, ext_ready_changed, tel_ui, tel_ipc);
 }
 
-static void art_sync_add_row(art_sync_set *set, const mzt_ipc_state *st, const mzt_visible_row_meta *rm,
-                             int tier, mzt_art_sync_priority prio, double now_ms, bool ext_ready_changed) {
+static void art_sync_add_row_internal(art_sync_set *set, const mzt_ipc_state *st, const mzt_visible_row_meta *rm,
+                                      int tier, mzt_art_sync_priority prio, double now_ms, bool ext_ready_changed,
+                                      mzt_ui *tel_ui, mzt_ipc *tel_ipc) {
     if (rm == NULL || rm->is_dir || rm->is_separator || !rm->renders_artwork) return;
     char rk[384];
     mzt_format_track_art_key(rm->artwork_key, rm->ext_id, rm->ext_artwork_ref, rm->path, rk);
@@ -6178,27 +6315,42 @@ static void art_sync_add_row(art_sync_set *set, const mzt_ipc_state *st, const m
             snprintf(rk, sizeof(rk), "core:%s", rm->recording_id);
         } else if (rm->release_id[0] != '\0') {
             snprintf(rk, sizeof(rk), "core:%s", rm->release_id);
+        } else if (rm->listing_id[0] != '\0') {
+            snprintf(rk, sizeof(rk), "listing:%s", rm->listing_id);
         }
     }
-    if (rk[0] == '\0') return;
-    if (rm->ext_id[0] != '\0' && rm->ext_artwork_ref[0] != '\0') {
+    if (rk[0] == '\0') {
+        art_telemetry_note_skip(tel_ui, tel_ipc, st, rm->title[0] != '\0' ? rm->title : "", 1U, "empty_key");
+        return;
+    }
+    bool is_ext_uri = (strncmp(rm->path, "muzaiten-ext:", 13U) == 0);
+    if (is_ext_uri || rm->ext_id[0] != '\0') {
         art_sync_add_ext(set, st, rk, rm->ext_id, rm->ext_connection_id,
                          rm->ext_artwork_ref, rm->ext_artwork_sha256,
-                         NULL, NULL, rm->recording_id, rm->release_id, false,
-                         false, 0ULL, tier, prio, now_ms, ext_ready_changed);
+                         NULL, NULL, rm->path, rm->listing_id,
+                         rm->recording_id, rm->release_id, false,
+                         false, 0ULL, tier, prio, now_ms, ext_ready_changed, tel_ui, tel_ipc);
     } else if (rm->path[0] == '/') {
         art_sync_add_local(set, st, rk, rm->parent_dir[0] != '\0' ? rm->parent_dir : NULL,
                            rm->path, rm->recording_id, rm->release_id, false,
-                           tier, prio, now_ms, ext_ready_changed);
+                           tier, prio, now_ms, ext_ready_changed, tel_ui, tel_ipc);
     } else if (rm->recording_id[0] != '\0' || rm->release_id[0] != '\0') {
         art_sync_add_local(set, st, rk, NULL, NULL, rm->recording_id, rm->release_id, false,
-                           tier, prio, now_ms, ext_ready_changed);
+                           tier, prio, now_ms, ext_ready_changed, tel_ui, tel_ipc);
+    } else {
+        art_telemetry_note_skip(tel_ui, tel_ipc, st, rk, 2U, "no_source");
     }
+}
+
+void mzt_art_sync_add_row(mzt_art_sync_set *set, const mzt_ipc_state *st, const mzt_visible_row_meta *rm,
+                          int tier, mzt_art_sync_priority prio, double now_ms, bool ext_ready_changed) {
+    art_sync_add_row_internal(set, st, rm, tier, prio, now_ms, ext_ready_changed, NULL, NULL);
 }
 
 static void art_sync_add_mzt_track(art_sync_set *set, const mzt_ipc_state *st, const mzt_track *tr,
                                    const char *override_recording_id,
-                                   int tier, mzt_art_sync_priority prio, double now_ms, bool ext_ready_changed) {
+                                   int tier, mzt_art_sync_priority prio, double now_ms, bool ext_ready_changed,
+                                   mzt_ui *tel_ui, mzt_ipc *tel_ipc) {
     if (tr == NULL) return;
     const char *rec_id = (override_recording_id != NULL && override_recording_id[0] != '\0')
         ? override_recording_id : tr->recording_id;
@@ -6209,26 +6361,31 @@ static void art_sync_add_mzt_track(art_sync_set *set, const mzt_ipc_state *st, c
             snprintf(rk, sizeof(rk), "core:%s", rec_id);
         } else if (tr->release_id[0] != '\0') {
             snprintf(rk, sizeof(rk), "core:%s", tr->release_id);
+        } else if (tr->listing_id[0] != '\0') {
+            snprintf(rk, sizeof(rk), "listing:%s", tr->listing_id);
         }
     }
     if (rk[0] == '\0') return;
-    if (tr->ext_id[0] != '\0' && tr->ext_artwork_ref[0] != '\0') {
+    bool is_ext_uri = (strncmp(tr->path, "muzaiten-ext:", 13U) == 0);
+    if (is_ext_uri || tr->ext_id[0] != '\0') {
         art_sync_add_ext(set, st, rk, tr->ext_id, tr->ext_connection_id,
                          tr->ext_artwork_ref, tr->ext_artwork_sha256,
-                         NULL, NULL, rec_id, tr->release_id, false,
-                         false, 0ULL, tier, prio, now_ms, ext_ready_changed);
+                         NULL, NULL, tr->path, tr->listing_id,
+                         rec_id, tr->release_id, false,
+                         false, 0ULL, tier, prio, now_ms, ext_ready_changed, tel_ui, tel_ipc);
     } else if (tr->path[0] == '/') {
         art_sync_add_local(set, st, rk, tr->parent_dir[0] != '\0' ? tr->parent_dir : NULL,
                            tr->path, rec_id, tr->release_id, false,
-                           tier, prio, now_ms, ext_ready_changed);
+                           tier, prio, now_ms, ext_ready_changed, tel_ui, tel_ipc);
     } else if (rec_id[0] != '\0' || tr->release_id[0] != '\0') {
         art_sync_add_local(set, st, rk, NULL, NULL, rec_id, tr->release_id, false,
-                           tier, prio, now_ms, ext_ready_changed);
+                           tier, prio, now_ms, ext_ready_changed, tel_ui, tel_ipc);
     }
 }
 
 static void art_sync_add_cat_track(art_sync_set *set, const mzt_ipc_state *st, const mzt_cat_track *tr,
-                                   int tier, mzt_art_sync_priority prio, double now_ms, bool ext_ready_changed) {
+                                   int tier, mzt_art_sync_priority prio, double now_ms, bool ext_ready_changed,
+                                   mzt_ui *tel_ui, mzt_ipc *tel_ipc) {
     if (tr == NULL) return;
     char rk[384];
     mzt_format_track_art_key(tr->artwork_key, tr->ext_id, tr->ext_artwork_ref, tr->path, rk);
@@ -6240,29 +6397,32 @@ static void art_sync_add_cat_track(art_sync_set *set, const mzt_ipc_state *st, c
         }
     }
     if (rk[0] == '\0') return;
-    if (tr->ext_id[0] != '\0' && tr->ext_artwork_ref[0] != '\0') {
+    bool is_ext_uri = (strncmp(tr->path, "muzaiten-ext:", 13U) == 0);
+    if (is_ext_uri || tr->ext_id[0] != '\0') {
         art_sync_add_ext(set, st, rk, tr->ext_id, tr->ext_connection_id,
                          tr->ext_artwork_ref, tr->ext_artwork_sha256,
-                         NULL, NULL, tr->recording_id, tr->release_id, false,
-                         false, 0ULL, tier, prio, now_ms, ext_ready_changed);
+                         NULL, NULL, tr->path, NULL,
+                         tr->recording_id, tr->release_id, false,
+                         false, 0ULL, tier, prio, now_ms, ext_ready_changed, tel_ui, tel_ipc);
     } else if (tr->path[0] == '/') {
         art_sync_add_local(set, st, rk, tr->parent_dir[0] != '\0' ? tr->parent_dir : NULL,
                            tr->path, tr->recording_id, tr->release_id, false,
-                           tier, prio, now_ms, ext_ready_changed);
+                           tier, prio, now_ms, ext_ready_changed, tel_ui, tel_ipc);
     } else if (tr->recording_id[0] != '\0' || tr->release_id[0] != '\0') {
         art_sync_add_local(set, st, rk, NULL, NULL, tr->recording_id, tr->release_id, false,
-                           tier, prio, now_ms, ext_ready_changed);
+                           tier, prio, now_ms, ext_ready_changed, tel_ui, tel_ipc);
     }
 }
 
 static void art_sync_add_album(art_sync_set *set, const mzt_ipc_state *st, const mzt_cat_album *al,
-                               int tier, mzt_art_sync_priority prio, double now_ms, bool ext_ready_changed) {
+                               int tier, mzt_art_sync_priority prio, double now_ms, bool ext_ready_changed,
+                               mzt_ui *tel_ui, mzt_ipc *tel_ipc) {
     if (al == NULL) return;
     const char *rk = al->artwork_token[0] != '\0' ? al->artwork_token
                    : (al->representative_dir[0] != '\0' ? al->representative_dir : al->sample_path);
     art_sync_add_local(set, st, rk, al->representative_dir, al->sample_path,
                        NULL, al->release_id, true,
-                       tier, prio, now_ms, ext_ready_changed);
+                       tier, prio, now_ms, ext_ready_changed, tel_ui, tel_ipc);
 }
 
 static int center_out_idx(int step, int count) {
@@ -6271,35 +6431,35 @@ static int center_out_idx(int step, int count) {
     return (step & 1) ? (mid - (step + 1) / 2) : (mid + step / 2);
 }
 
-static void art_sync_prefetch_table_index(art_sync_set *set, const mzt_ui *ui, const mzt_ipc_state *st,
+static void art_sync_prefetch_table_index(art_sync_set *set, mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st,
                                           int gidx, int row_art_tier, double now_ms, bool ext_ready_changed) {
     if (gidx < 0) return;
     if (ui->view == MZT_VIEW_QUEUE) {
         int local = gidx - st->queue_slice_offset;
         if (local >= 0 && (size_t)local < st->queue_count) {
             art_sync_add_mzt_track(set, st, &st->queue_items[local], NULL, row_art_tier,
-                                   MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed);
+                                   MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed, ui, ipc);
         }
     } else if (ui->view == MZT_VIEW_PLAYLISTS) {
         if (ui->selected_is_snapshot) {
             if ((size_t)gidx < st->snapshot_track_count) {
                 art_sync_add_mzt_track(set, st, &st->snapshot_tracks[gidx], NULL, row_art_tier,
-                                       MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed);
+                                       MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed, ui, ipc);
             }
         } else if ((size_t)gidx < st->playlist_track_count) {
             art_sync_add_mzt_track(set, st, &st->playlist_tracks[gidx].track,
                                    st->playlist_tracks[gidx].recording_id, row_art_tier,
-                                   MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed);
+                                   MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed, ui, ipc);
         }
     } else if (ui->view == MZT_VIEW_SEARCH) {
         if ((size_t)gidx < st->search_hit_count) {
             art_sync_add_mzt_track(set, st, &st->search_hits[gidx].track, NULL, row_art_tier,
-                                   MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed);
+                                   MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed, ui, ipc);
         }
     } else if (ui->view == MZT_VIEW_LIBRARY) {
         if (gidx < ui->catalog.track_count) {
             art_sync_add_cat_track(set, st, &ui->catalog.tracks[gidx], row_art_tier,
-                                   MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed);
+                                   MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed, ui, ipc);
         }
     }
 }
@@ -6312,6 +6472,13 @@ static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
 
     art_sync_set set;
     memset(&set, 0, sizeof(set));
+
+    /* Emit opt-in Tier A fallback transitions (zero cost when telemetry disabled). */
+    if (mzt_ipc_telemetry_active(st)) {
+        art_telemetry_check_fallback_rows(ui, ipc, st, ui->vis_rows, ui->vis_row_count, "main");
+        art_telemetry_check_fallback_rows(ui, ipc, st, ui->vis_rs_rows, ui->vis_rs_row_count, "rs_queue");
+        art_telemetry_check_fallback_rows(ui, ipc, st, ui->vis_drawer_rows, ui->vis_drawer_row_count, "drawer");
+    }
 
     bool cur_changed = false;
     /* P0 (critical): Active playing track artwork */
@@ -6343,8 +6510,10 @@ static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
         cur_it.force_check = force;
         cur_it.recording_id = st->current_recording_id[0] != '\0' ? st->current_recording_id : NULL;
         cur_it.release_id = st->current_release_id[0] != '\0' ? st->current_release_id : NULL;
+        cur_it.listing_id = st->current_listing_id[0] != '\0' ? st->current_listing_id : NULL;
+        cur_it.media_uri = st->current_path[0] != '\0' ? st->current_path : NULL;
         cur_it.prefer_release = false;
-        art_sync_add(&set, st, &cur_it, now_ms, ext_ready_changed);
+        art_sync_add(&set, st, &cur_it, now_ms, ext_ready_changed, ui, ipc);
         if (damaged) ui->live_art_current_damage_checked = true;
     }
 
@@ -6358,13 +6527,13 @@ static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
             int aidx = ui->vis_album_count > 0 ? ui->vis_album_indices[pos] : pos;
             if (aidx < 0 || aidx >= ui->catalog.album_count) continue;
             art_sync_add_album(&set, st, &ui->catalog.albums[aidx], album_art_tier,
-                               MZT_ART_PRIO_VIEWPORT, now_ms, ext_ready_changed);
+                               MZT_ART_PRIO_VIEWPORT, now_ms, ext_ready_changed, ui, ipc);
         }
         for (int step = 0; step < ui->vis_drawer_row_count && set.count < (size_t)MZT_ART_SYNC_MAX_ITEMS; ++step) {
             int pos = center_out_idx(step, ui->vis_drawer_row_count);
             if (pos < 0 || pos >= ui->vis_drawer_row_count) continue;
-            art_sync_add_row(&set, st, &ui->vis_drawer_rows[pos], row_art_tier,
-                             MZT_ART_PRIO_VIEWPORT, now_ms, ext_ready_changed);
+            art_sync_add_row_internal(&set, st, &ui->vis_drawer_rows[pos], row_art_tier,
+                                      MZT_ART_PRIO_VIEWPORT, now_ms, ext_ready_changed, ui, ipc);
         }
     }
 
@@ -6374,8 +6543,8 @@ static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
         int pos = center_out_idx(step, ui->vis_row_count);
         if (pos < 0 || pos >= ui->vis_row_count) continue;
         if (ui->vis_rows[pos].renders_artwork) main_renders_art = true;
-        art_sync_add_row(&set, st, &ui->vis_rows[pos], row_art_tier,
-                         MZT_ART_PRIO_VIEWPORT, now_ms, ext_ready_changed);
+        art_sync_add_row_internal(&set, st, &ui->vis_rows[pos], row_art_tier,
+                                  MZT_ART_PRIO_VIEWPORT, now_ms, ext_ready_changed, ui, ipc);
     }
 
     /* P1 (viewport, center-out): Visible Right-Sidebar queue rows */
@@ -6385,8 +6554,8 @@ static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
         int pos = center_out_idx(step, ui->vis_rs_row_count);
         if (pos < 0 || pos >= ui->vis_rs_row_count) continue;
         if (ui->vis_rs_rows[pos].renders_artwork) rs_renders_art = true;
-        art_sync_add_row(&set, st, &ui->vis_rs_rows[pos], rs_row_art_tier,
-                         MZT_ART_PRIO_VIEWPORT, now_ms, ext_ready_changed);
+        art_sync_add_row_internal(&set, st, &ui->vis_rs_rows[pos], rs_row_art_tier,
+                                  MZT_ART_PRIO_VIEWPORT, now_ms, ext_ready_changed, ui, ipc);
     }
 
     /* P1 (viewport, center-out): Visible Extension catalogue hero & cards/rows */
@@ -6398,10 +6567,11 @@ static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
             art_sync_add_ext(&set, st, rk, st->ext_active_id, st->ext_connection_id,
                              st->ext_detail_root.artwork_ref, st->ext_detail_root.artwork_sha256,
                              st->ext_route_id, st->ext_detail_root.artwork_handle,
+                             NULL, NULL,
                              st->ext_detail_root.recording_id, st->ext_detail_root.release_id,
                              ext_item_prefers_release(&st->ext_detail_root),
                              true, st->ext_detail_serial, 512,
-                             MZT_ART_PRIO_VIEWPORT, now_ms, ext_ready_changed);
+                             MZT_ART_PRIO_VIEWPORT, now_ms, ext_ready_changed, ui, ipc);
         }
         for (int step = 0; step < ui->ext_vis_art_count && set.count < (size_t)MZT_ART_SYNC_MAX_ITEMS; ++step) {
             int pos = center_out_idx(step, ui->ext_vis_art_count);
@@ -6417,9 +6587,10 @@ static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
             art_sync_add_ext(&set, st, rk, st->ext_active_id, st->ext_connection_id,
                              it->artwork_ref, it->artwork_sha256,
                              st->ext_route_id, it->artwork_handle,
+                             NULL, NULL,
                              it->recording_id, it->release_id, ext_item_prefers_release(it),
                              va->is_detail, ser, sz,
-                             MZT_ART_PRIO_VIEWPORT, now_ms, ext_ready_changed);
+                             MZT_ART_PRIO_VIEWPORT, now_ms, ext_ready_changed, ui, ipc);
         }
     }
 
@@ -6445,7 +6616,7 @@ static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
                     int idx = start + dir * k;
                     if (idx < 0 || idx >= ui->catalog.album_count) break;
                     art_sync_add_album(&set, st, &ui->catalog.albums[idx], album_art_tier,
-                                       MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed);
+                                       MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed, ui, ipc);
                 }
             }
         }
@@ -6467,7 +6638,7 @@ static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
                 for (int k = 0; k < span && set.count < (size_t)MZT_ART_SYNC_MAX_ITEMS; ++k) {
                     int gidx = start + dir * k;
                     if (gidx < 0) break;
-                    art_sync_prefetch_table_index(&set, ui, st, gidx, row_art_tier, now_ms, ext_ready_changed);
+                    art_sync_prefetch_table_index(&set, ui, ipc, st, gidx, row_art_tier, now_ms, ext_ready_changed);
                 }
             }
         }
@@ -6486,13 +6657,13 @@ static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
                 int local = (max_g + 1 + k) - st->queue_slice_offset;
                 if (local < 0 || (size_t)local >= st->queue_count) break;
                 art_sync_add_mzt_track(&set, st, &st->queue_items[local], NULL, rs_row_art_tier,
-                                       MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed);
+                                       MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed, ui, ipc);
             }
             for (int k = 0; k < behind && set.count < (size_t)MZT_ART_SYNC_MAX_ITEMS; ++k) {
                 int local = (min_g - 1 - k) - st->queue_slice_offset;
                 if (local < 0 || (size_t)local >= st->queue_count) break;
                 art_sync_add_mzt_track(&set, st, &st->queue_items[local], NULL, rs_row_art_tier,
-                                       MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed);
+                                       MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed, ui, ipc);
             }
         }
 
@@ -6526,9 +6697,10 @@ static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
                     art_sync_add_ext(&set, st, rk, st->ext_active_id, st->ext_connection_id,
                                      it->artwork_ref, it->artwork_sha256,
                                      st->ext_route_id, it->artwork_handle,
+                                     NULL, NULL,
                                      it->recording_id, it->release_id, ext_item_prefers_release(it),
                                      is_det, ser, sz,
-                                     MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed);
+                                     MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed, ui, ipc);
                 }
             }
         }
@@ -6574,6 +6746,15 @@ static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
             const mzt_art_sync_item *it = &set.items[i];
             if (it->priority == MZT_ART_PRIO_PREFETCH && it->resident && !it->force_check) {
                 continue;
+            }
+            if (mzt_ipc_telemetry_active(st) && it->force_check) {
+                const mzt_art_entry *pe = mzt_ipc_artwork_entry(st, it->key);
+                if (pe != NULL && pe->status == MZT_ART_PENDING && pe->pending_since_ms > 0.0 &&
+                    (now_ms - pe->pending_since_ms) >= MZT_ART_PENDING_DEADLINE_MS) {
+                    mzt_ipc_telemetry_pending_timeout(ipc, it->key,
+                                                      (int64_t)(now_ms - pe->pending_since_ms),
+                                                      it->tier);
+                }
             }
             send_items[send_count++] = *it;
         }

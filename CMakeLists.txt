@@ -1018,6 +1018,7 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/app/LegacySource.cpp
     src/app/LegacyConversion.cpp
     src/runtime/AnalysisService.cpp
+    src/runtime/ArtworkTelemetry.cpp
     src/runtime/CoreClient.cpp
     src/runtime/ImportService.cpp
     src/runtime/LibraryReader.cpp

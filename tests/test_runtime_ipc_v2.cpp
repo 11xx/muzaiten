@@ -932,6 +932,10 @@ private slots:
     void queuePlayConfigAndExtensionQueueSemantics();
     void artworkCoreLowerTierFallbackAndTransientExtensionMiss();
     void recommendedTracksSurvivesTailMoveAfterExhaustion();
+    void artworkForceCheckStillUsesCoreFallback();
+    void artworkMetaCacheProjectionAndPinIsolation();
+    void batchedDetailHydrationPatchesLiveQueueAndEmitsListingId();
+    void debugTelemetryExplainAndJsonlPrivacy();
 };
 
 void RuntimeIpcV2Test::umberActorsAcrossDedupExpiry()
@@ -10545,6 +10549,731 @@ void RuntimeIpcV2Test::recommendedTracksSurvivesTailMoveAfterExhaustion()
     coreApp->m_player->resetQueue({coreApp->m_player->queue().at(1)}, 0);
     QVERIFY(!coreApp->m_player->shuffleHasPendingRows());
     QCOMPARE(coreApp->m_player->continuationSeedIndex(), -1);
+
+    client.close();
+    runtime.shutdown();
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+}
+
+void RuntimeIpcV2Test::artworkForceCheckStillUsesCoreFallback()
+{
+    using namespace Qt::StringLiterals;
+    using namespace muzaiten::domain;
+
+    RuntimeFixture fx;
+    QVERIFY(fx.seedCore(/*publishSelection=*/true));
+    QVERIFY(fx.corePath.has_value());
+
+    fx.selectEndpoint();
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto priorGen = qgetenv("MUZAITEN_STORE_GENERATION");
+    const auto restoreRoot = qScopeGuard([&] {
+        if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+        if (priorGen.isNull()) qunsetenv("MUZAITEN_STORE_GENERATION");
+        else qputenv("MUZAITEN_STORE_GENERATION", priorGen);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+    qputenv("MUZAITEN_STORE_GENERATION", "selected");
+
+    const auto parsedGen = GenerationId::parse(fx.coreGeneration.toStdString());
+    QVERIFY(parsedGen.has_value());
+    RuntimeHost runtime(RuntimeHost::Mode::Inline);
+    runtime.start(StoreGeneration::select(), *parsedGen);
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isReady(), 10000);
+
+    AppCore *coreApp = runtime.inlineRuntime();
+    QVERIFY(coreApp != nullptr);
+    RuntimeIpcV2 *ipc = coreApp->m_runtimeIpcV2;
+    QVERIFY(ipc != nullptr);
+
+    JsonIpcClient client;
+    QVERIFY(client.connectTo(fx.socketPath));
+    QVERIFY(client.request(u"hello"_s, {
+        {u"client_id"_s, u"force-check-core"_s},
+        {u"access_tier"_s, u"admin"_s},
+    }).value(u"ok"_s).toBool());
+
+    QVERIFY(client.request(u"library-scan-start"_s).value(u"ok"_s).toBool());
+    QVERIFY(QTest::qWaitFor([&] {
+        const QJsonObject st = client.request(u"library-scan-status"_s);
+        return st.value(u"ok"_s).toBool() && !st.value(u"running"_s).toBool()
+            && st.value(u"last_outcome"_s).isObject()
+            && st.value(u"pending_fill_count"_s).toInt() == 0;
+    }, 15000));
+
+    const QJsonObject libTracks = client.request(u"library-tracks"_s, {{u"limit"_s, 20}});
+    QVERIFY(libTracks.value(u"ok"_s).toBool());
+    QString rec1;
+    QString rel1;
+    for (const auto &v : libTracks.value(u"tracks"_s).toArray()) {
+        const QJsonObject t = v.toObject();
+        if (t.value(u"path"_s).toString() == fx.track1Path) {
+            rec1 = t.value(u"recording_id"_s).toString();
+            rel1 = t.value(u"release_id"_s).toString();
+            break;
+        }
+    }
+    QVERIFY(!rec1.isEmpty());
+
+    // Sign and ingest Core-depicted artwork at tier 256.
+    const auto rawBytes = makeGradientCoverJpegBytes(256, 256, 37);
+    QVERIFY(!rawBytes.empty());
+    muzaiten::artwork::ArtworkSignerClient signer;
+    const auto signedArt = signer.sign(rawBytes);
+    QVERIFY2(signedArt.ok, signedArt.error.c_str());
+    signer.shutdown();
+    const QString artSha = QString::fromStdString(signedArt.sha256Hex);
+
+    std::atomic_bool ingestDone{false};
+    ipc->ensureArtworkStore()->ingestExtensionBytesAsync(
+        "org.muzaiten.ytm", "conn-fc", "fc-ref",
+        rawBytes, signedArt.sha256Hex, 256, false,
+        muzaiten::artwork::Priority::Critical, false,
+        [&](muzaiten::artwork::ResolveResult) { ingestDone.store(true); });
+    QVERIFY(QTest::qWaitFor([&] { return ingestDone.load(); }, 5000));
+
+    AdmitArtworkObservation obs;
+    obs.recording = rec1.toStdString();
+    if (rel1.startsWith(u"release_"_s)) obs.release = rel1.toStdString();
+    obs.sourceKind = AdmitArtworkObservation::SourceKind::Account;
+    obs.service = "ytm";
+    obs.artworkKey = "fc-ref";
+    obs.sha256 = signedArt.sha256;
+    obs.width = signedArt.width;
+    obs.height = signedArt.height;
+    obs.format = signedArt.format;
+    obs.pdq = signedArt.pdq2;
+    obs.hasPdq = signedArt.hasPdq && signedArt.pdqBalanced;
+    obs.placeholder = signedArt.placeholder;
+    obs.palette = signedArt.palette;
+    obs.at = QDateTime::currentMSecsSinceEpoch();
+    ipc->onSignedArtworkObservationReady(std::move(obs));
+    ipc->flushSignedArtworkObservationsNow();
+    QVERIFY(QTest::qWaitFor([&] {
+        const auto core = CoreStore::openReusableReader(*fx.corePath);
+        if (!core) return false;
+        const auto res = core->resolveArtworkForSubject(rec1.toStdString(), rel1.toStdString(), true);
+        return res && !res->direct.empty() && res->direct.front().sha256Hex == signedArt.sha256Hex;
+    }, 8000));
+
+    // Poison local negative cache for track1 (no local cover exists), and test force_check=true on:
+    // 1) core:<rec1> key
+    // 2) ref-less muzaiten-ext: key
+    // 3) local track without local art (must clear negative cache, attempt decode, then fall back to Core!)
+    const QString coreKey = u"core:"_s + rec1;
+    const QString extKey = u"muzaiten-ext:org.muzaiten.ytm/refless-fc"_s;
+    const QString localKey = u"local-fc-key"_s;
+    const QString localDir = QFileInfo(fx.track1Path).absolutePath();
+    ipc->rememberLocalArtworkMiss(localDir + QLatin1Char('|') + fx.track1Path + QLatin1Char('|') + u"256"_s);
+
+    const QJsonObject rep = client.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 200},
+        {u"items"_s, QJsonArray{
+            QJsonObject{
+                {u"key"_s, coreKey},
+                {u"source"_s, u"core"_s},
+                {u"priority"_s, u"critical"_s},
+                {u"tier"_s, 256},
+                {u"force_check"_s, true},
+                {u"recording_id"_s, rec1},
+                {u"release_id"_s, rel1},
+            },
+            QJsonObject{
+                {u"key"_s, extKey},
+                {u"source"_s, u"extension"_s},
+                {u"extension_id"_s, u"org.muzaiten.ytm"_s},
+                {u"artwork_ref"_s, QString{}},
+                {u"priority"_s, u"critical"_s},
+                {u"tier"_s, 256},
+                {u"force_check"_s, true},
+                {u"recording_id"_s, rec1},
+                {u"release_id"_s, rel1},
+            },
+            QJsonObject{
+                {u"key"_s, localKey},
+                {u"source"_s, u"local"_s},
+                {u"file_path"_s, fx.track1Path},
+                {u"directory"_s, localDir},
+                {u"priority"_s, u"critical"_s},
+                {u"tier"_s, 256},
+                {u"force_check"_s, true},
+                {u"recording_id"_s, rec1},
+                {u"release_id"_s, rel1},
+            },
+        }},
+    });
+    QVERIFY(rep.value(u"ok"_s).toBool());
+
+    const QJsonObject coreRes = findSyncResultByKey(rep, coreKey);
+    QCOMPARE(coreRes.value(u"status"_s).toString(), u"ready"_s);
+    QCOMPARE(coreRes.value(u"content_id"_s).toString(), artSha);
+
+    const QJsonObject extRes = findSyncResultByKey(rep, extKey);
+    QCOMPARE(extRes.value(u"status"_s).toString(), u"ready"_s);
+    QCOMPARE(extRes.value(u"content_id"_s).toString(), artSha);
+
+    // Local track with force_check=true decodes async, misses local art, and falls back to Core -> artwork-ready push!
+    QJsonObject localReady;
+    QVERIFY(client.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(u"type"_s).toString() != u"artwork-ready"_s) return false;
+        for (const auto &v : ev.value(u"items"_s).toArray()) {
+            const QJsonObject it = v.toObject();
+            if (it.value(u"key"_s).toString() == localKey) {
+                localReady = it;
+                return true;
+            }
+        }
+        return false;
+    }, 5000));
+    QCOMPARE(localReady.value(u"status"_s).toString(), u"ready"_s);
+    QCOMPARE(localReady.value(u"content_id"_s).toString(), artSha);
+
+    client.close();
+    runtime.shutdown();
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+}
+
+void RuntimeIpcV2Test::artworkMetaCacheProjectionAndPinIsolation()
+{
+    using namespace Qt::StringLiterals;
+    using namespace muzaiten::domain;
+
+    RuntimeFixture fx;
+    QVERIFY(fx.seedCore(/*publishSelection=*/true));
+    QVERIFY(fx.corePath.has_value());
+
+    fx.selectEndpoint();
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto priorGen = qgetenv("MUZAITEN_STORE_GENERATION");
+    const auto restoreRoot = qScopeGuard([&] {
+        if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+        if (priorGen.isNull()) qunsetenv("MUZAITEN_STORE_GENERATION");
+        else qputenv("MUZAITEN_STORE_GENERATION", priorGen);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+    qputenv("MUZAITEN_STORE_GENERATION", "selected");
+
+    const auto parsedGen = GenerationId::parse(fx.coreGeneration.toStdString());
+    QVERIFY(parsedGen.has_value());
+    RuntimeHost runtime(RuntimeHost::Mode::Inline);
+    runtime.start(StoreGeneration::select(), *parsedGen);
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isReady(), 10000);
+
+    AppCore *coreApp = runtime.inlineRuntime();
+    QVERIFY(coreApp != nullptr);
+    RuntimeIpcV2 *ipc = coreApp->m_runtimeIpcV2;
+    QVERIFY(ipc != nullptr);
+
+    JsonIpcClient client;
+    QVERIFY(client.connectTo(fx.socketPath));
+    QVERIFY(client.request(u"hello"_s, {
+        {u"client_id"_s, u"meta-cache-pin"_s},
+        {u"access_tier"_s, u"admin"_s},
+    }).value(u"ok"_s).toBool());
+
+    const QString pubUri = u"muzaiten-ext:org.muzaiten.ytm/pub-song-1"_s;
+    const QString privUri = u"muzaiten-ext:org.muzaiten.ytm/priv-song-1"_s;
+
+    // Seed two distinct JPEGs into ArtworkStore: one for pub-ref (empty connectionId), one for priv-a-ref (acct-A).
+    const auto pubBytes = makeGradientCoverJpegBytes(128, 128, 11);
+    const auto privBytes = makeGradientCoverJpegBytes(128, 128, 77);
+    QVERIFY(!pubBytes.empty());
+    QVERIFY(!privBytes.empty());
+    const QString pubSha = QString::fromLatin1(
+        QCryptographicHash::hash(QByteArrayView(reinterpret_cast<const char *>(pubBytes.data()), pubBytes.size()),
+                                 QCryptographicHash::Sha256).toHex());
+    const QString privSha = QString::fromLatin1(
+        QCryptographicHash::hash(QByteArrayView(reinterpret_cast<const char *>(privBytes.data()), privBytes.size()),
+                                 QCryptographicHash::Sha256).toHex());
+
+    std::atomic_int ingestsDone{0};
+    ipc->ensureArtworkStore()->ingestExtensionBytesAsync(
+        "org.muzaiten.ytm", "", "pub-ref", pubBytes, pubSha.toStdString(), 256, false,
+        muzaiten::artwork::Priority::Critical, false,
+        [&](muzaiten::artwork::ResolveResult) { ingestsDone.fetch_add(1); });
+    ipc->ensureArtworkStore()->ingestExtensionBytesAsync(
+        "org.muzaiten.ytm", "acct-A", "priv-a-ref", privBytes, privSha.toStdString(), 256, false,
+        muzaiten::artwork::Priority::Critical, false,
+        [&](muzaiten::artwork::ResolveResult) { ingestsDone.fetch_add(1); });
+    QVERIFY(QTest::qWaitFor([&] { return ingestsDone.load() == 2; }, 5000));
+
+    // Seed m_extensionTrackMetaCache directly:
+    // - public entry for pubUri -> pub-ref
+    // - account-A pinned entry for privUri -> priv-a-ref
+    AppCore::CachedExtensionTrackMeta pubMeta;
+    pubMeta.artworkRef = u"pub-ref"_s;
+    pubMeta.artworkSha256 = pubSha;
+    pubMeta.listingId = u"listing_pub_01"_s;
+    coreApp->m_extensionTrackMetaCache.insert(
+        u"ext-owner|0|org.muzaiten.ytm||"_s + pubUri, pubMeta);
+
+    AppCore::CachedExtensionTrackMeta privMeta;
+    privMeta.artworkRef = u"priv-a-ref"_s;
+    privMeta.artworkSha256 = privSha;
+    privMeta.listingId = u"listing_priv_a_01"_s;
+    coreApp->m_extensionTrackMetaCache.insert(
+        u"ext-owner|1|org.muzaiten.ytm|acct-A|"_s + privUri, privMeta);
+
+    // 1. Verify strict public->any pin isolation in lookupCachedExtensionArtwork.
+    bool blocked = false;
+    const auto hPubToPub = coreApp->lookupCachedExtensionArtwork(pubUri, {}, &blocked);
+    QVERIFY(hPubToPub.has_value());
+    QCOMPARE(hPubToPub->artworkRef, u"pub-ref"_s);
+    QVERIFY(hPubToPub->isPublic);
+    QVERIFY(!blocked);
+
+    const auto hPubToAcctB = coreApp->lookupCachedExtensionArtwork(pubUri, u"acct-B"_s, &blocked);
+    QVERIFY(hPubToAcctB.has_value());
+    QCOMPARE(hPubToAcctB->artworkRef, u"pub-ref"_s);
+    QVERIFY(hPubToAcctB->isPublic);
+
+    const auto hPrivToAcctA = coreApp->lookupCachedExtensionArtwork(privUri, u"acct-A"_s, &blocked);
+    QVERIFY(hPrivToAcctA.has_value());
+    QCOMPARE(hPrivToAcctA->artworkRef, u"priv-a-ref"_s);
+    QVERIFY(!hPrivToAcctA->isPublic);
+
+    const auto hPrivToPub = coreApp->lookupCachedExtensionArtwork(privUri, {}, &blocked);
+    QVERIFY(!hPrivToPub.has_value());
+    QVERIFY(blocked);
+
+    blocked = false;
+    const auto hPrivToAcctB = coreApp->lookupCachedExtensionArtwork(privUri, u"acct-B"_s, &blocked);
+    QVERIFY(!hPrivToAcctB.has_value());
+    QVERIFY(blocked);
+
+    // 2. Verify projection-time extension_artwork_ref & listing_id fill on `queue` IPC JSON.
+    Track t0; t0.path = pubUri; t0.title = u"Pub Row"_s;
+    Track t1; t1.path = pubUri; t1.title = u"AcctB Sees Pub"_s; t1.extensionConnectionId = u"acct-B"_s;
+    Track t2; t2.path = privUri; t2.title = u"AcctA Sees PrivA"_s; t2.extensionConnectionId = u"acct-A"_s;
+    Track t3; t3.path = privUri; t3.title = u"Pub Must Not See PrivA"_s;
+    Track t4; t4.path = privUri; t4.title = u"AcctB Must Not See PrivA"_s; t4.extensionConnectionId = u"acct-B"_s;
+    coreApp->m_player->resetQueue({t0, t1, t2, t3, t4}, 0);
+
+    const QJsonObject qRep = client.request(u"queue"_s);
+    QVERIFY(qRep.value(u"ok"_s).toBool());
+    const QJsonArray qTracks = qRep.value(u"tracks"_s).toArray();
+    QCOMPARE(qTracks.size(), 5);
+
+    QCOMPARE(qTracks.at(0).toObject().value(u"extension_artwork_ref"_s).toString(), u"pub-ref"_s);
+    QCOMPARE(qTracks.at(0).toObject().value(u"listing_id"_s).toString(), u"listing_pub_01"_s);
+    QVERIFY(!qTracks.at(0).toObject().value(u"artwork_key"_s).toString().isEmpty());
+
+    QCOMPARE(qTracks.at(1).toObject().value(u"extension_artwork_ref"_s).toString(), u"pub-ref"_s);
+    QCOMPARE(qTracks.at(2).toObject().value(u"extension_artwork_ref"_s).toString(), u"priv-a-ref"_s);
+    QVERIFY(qTracks.at(3).toObject().value(u"extension_artwork_ref"_s).toString().isEmpty());
+    QVERIFY(qTracks.at(4).toObject().value(u"extension_artwork_ref"_s).toString().isEmpty());
+
+    // 3. Verify handleArtworkSync resolves ref-less muzaiten-ext: rows via m_extensionTrackMetaCache -> ArtworkStore
+    //    AND refuses to leak acct-A's private art to public or acct-B!
+    const QJsonObject syncRep = client.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{
+            QJsonObject{
+                {u"key"_s, pubUri},
+                {u"source"_s, u"local"_s},
+                {u"priority"_s, u"viewport"_s},
+                {u"tier"_s, 256},
+            },
+            QJsonObject{
+                {u"key"_s, u"key-pub-acctB"_s},
+                {u"media_uri"_s, pubUri},
+                {u"source"_s, u"extension"_s},
+                {u"extension_id"_s, u"org.muzaiten.ytm"_s},
+                {u"connection_id"_s, u"acct-B"_s},
+                {u"artwork_ref"_s, QString{}},
+                {u"priority"_s, u"viewport"_s},
+                {u"tier"_s, 256},
+            },
+            QJsonObject{
+                {u"key"_s, u"key-priv-acctA"_s},
+                {u"media_uri"_s, privUri},
+                {u"source"_s, u"extension"_s},
+                {u"extension_id"_s, u"org.muzaiten.ytm"_s},
+                {u"connection_id"_s, u"acct-A"_s},
+                {u"artwork_ref"_s, QString{}},
+                {u"priority"_s, u"viewport"_s},
+                {u"tier"_s, 256},
+            },
+            QJsonObject{
+                {u"key"_s, u"key-priv-acctB"_s},
+                {u"media_uri"_s, privUri},
+                {u"source"_s, u"extension"_s},
+                {u"extension_id"_s, u"org.muzaiten.ytm"_s},
+                {u"connection_id"_s, u"acct-B"_s},
+                {u"artwork_ref"_s, QString{}},
+                {u"priority"_s, u"viewport"_s},
+                {u"tier"_s, 256},
+            },
+            QJsonObject{
+                {u"key"_s, privUri},
+                {u"source"_s, u"local"_s},
+                {u"priority"_s, u"viewport"_s},
+                {u"tier"_s, 256},
+            },
+        }},
+    });
+    QVERIFY(syncRep.value(u"ok"_s).toBool());
+
+    QCOMPARE(findSyncResultByKey(syncRep, pubUri).value(u"status"_s).toString(), u"ready"_s);
+    QCOMPARE(findSyncResultByKey(syncRep, pubUri).value(u"content_id"_s).toString(), pubSha);
+    QCOMPARE(findSyncResultByKey(syncRep, u"key-pub-acctB"_s).value(u"status"_s).toString(), u"ready"_s);
+    QCOMPARE(findSyncResultByKey(syncRep, u"key-pub-acctB"_s).value(u"content_id"_s).toString(), pubSha);
+    QCOMPARE(findSyncResultByKey(syncRep, u"key-priv-acctA"_s).value(u"status"_s).toString(), u"ready"_s);
+    QCOMPARE(findSyncResultByKey(syncRep, u"key-priv-acctA"_s).value(u"content_id"_s).toString(), privSha);
+    QCOMPARE(findSyncResultByKey(syncRep, u"key-priv-acctB"_s).value(u"status"_s).toString(), u"transient_missing"_s);
+    QCOMPARE(findSyncResultByKey(syncRep, privUri).value(u"status"_s).toString(), u"transient_missing"_s);
+
+    client.close();
+    runtime.shutdown();
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+}
+
+void RuntimeIpcV2Test::batchedDetailHydrationPatchesLiveQueueAndEmitsListingId()
+{
+    using namespace Qt::StringLiterals;
+    using namespace muzaiten::domain;
+
+    RuntimeFixture fx;
+    QVERIFY(fx.seedCore(/*publishSelection=*/true));
+    QVERIFY(fx.corePath.has_value());
+
+    fx.selectEndpoint();
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto priorGen = qgetenv("MUZAITEN_STORE_GENERATION");
+    const auto restoreRoot = qScopeGuard([&] {
+        if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+        if (priorGen.isNull()) qunsetenv("MUZAITEN_STORE_GENERATION");
+        else qputenv("MUZAITEN_STORE_GENERATION", priorGen);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+    qputenv("MUZAITEN_STORE_GENERATION", "selected");
+
+    const auto parsedGen = GenerationId::parse(fx.coreGeneration.toStdString());
+    QVERIFY(parsedGen.has_value());
+    RuntimeHost runtime(RuntimeHost::Mode::Inline);
+    runtime.start(StoreGeneration::select(), *parsedGen);
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isReady(), 10000);
+
+    AppCore *coreApp = runtime.inlineRuntime();
+    QVERIFY(coreApp != nullptr);
+
+    JsonIpcClient client;
+    QVERIFY(client.connectTo(fx.socketPath));
+    QVERIFY(client.request(u"hello"_s, {
+        {u"client_id"_s, u"batch-detail-patch"_s},
+        {u"access_tier"_s, u"admin"_s},
+    }).value(u"ok"_s).toBool());
+
+    const QString uri1 = u"muzaiten-ext:org.muzaiten.ytm/detail-track-1"_s;
+    const QString uri2 = u"muzaiten-ext:org.muzaiten.ytm/detail-track-2"_s;
+    const QString uriPriv = u"muzaiten-ext:org.muzaiten.ytm/detail-priv-3"_s;
+
+    // Seed live queue with ref-less tracks:
+    // row 0: public uri1
+    // row 1: account-pinned (acct-A) uri2
+    // row 2: account-pinned (acct-B) uriPriv (must NOT be patched by acct-A update!)
+    Track q0;
+    q0.path = uri1;
+    q0.title = u"Track One"_s;
+    q0.extensionListing = TrackListingIdentity{u"ytm"_s, u"detail-track-1"_s, {}, {}, {}, false};
+    Track q1;
+    q1.path = uri2;
+    q1.title = u"Track Two"_s;
+    q1.extensionConnectionId = u"acct-A"_s;
+    Track q2;
+    q2.path = uriPriv;
+    q2.title = u"Track Three"_s;
+    q2.extensionConnectionId = u"acct-B"_s;
+    coreApp->m_player->resetQueue({q0, q1, q2}, 0);
+
+    int queueChangedEmissions = 0;
+    QVector<int> lastChangedRows;
+    QObject::connect(coreApp->m_player, &PlayerCore::queueTracksChanged, coreApp,
+                     [&](const QVector<int> &rows) {
+                         ++queueChangedEmissions;
+                         lastChangedRows = rows;
+                     });
+
+    // Build a batched Detail page with artworkRef + listingId for all three.
+    Track d0 = q0;
+    d0.extensionArtworkRef = u"detail-art-1"_s;
+    d0.extensionListingId = u"listing_detail_01"_s;
+
+    Track d1;
+    d1.path = uri2;
+    d1.title = u"Track Two"_s;
+    d1.extensionListing = TrackListingIdentity{u"ytm"_s, u"detail-track-2"_s, {}, {}, {}, false};
+    d1.extensionArtworkRef = u"detail-pub-art-2"_s;
+    d1.extensionListingId = u"listing_detail_02"_s;
+
+    Track dPriv;
+    dPriv.path = uriPriv;
+    dPriv.title = u"Track Three"_s;
+    dPriv.extensionConnectionId = u"acct-A"_s;
+    dPriv.extensionArtworkRef = u"detail-priv-a-art-3"_s;
+    dPriv.extensionListingId = u"listing_priv_a_03"_s;
+
+    coreApp->rememberExtensionTrackMetadata(QVector<Track>{d0, d1, dPriv}, nullptr, /*patchLiveQueue=*/true);
+
+    // Must emit at most ONE queueTracksChanged delta for the entire batch!
+    QCOMPARE(queueChangedEmissions, 1);
+    QCOMPARE(lastChangedRows, (QVector<int>{0, 1}));
+
+    // Verify live queue tracks were patched in memory respecting public->any pin isolation!
+    QCOMPARE(coreApp->m_player->queue().at(0).extensionArtworkRef, u"detail-art-1"_s);
+    QCOMPARE(coreApp->m_player->queue().at(0).extensionListingId, u"listing_detail_01"_s);
+    QCOMPARE(coreApp->m_player->queue().at(1).extensionArtworkRef, u"detail-pub-art-2"_s);
+    QVERIFY(coreApp->m_player->queue().at(2).extensionArtworkRef.isEmpty());
+
+    // Verify `queue` IPC reply emits `listing_id` and `extension_artwork_ref`.
+    const QJsonObject qRep = client.request(u"queue"_s);
+    QVERIFY(qRep.value(u"ok"_s).toBool());
+    const QJsonArray qTracks = qRep.value(u"tracks"_s).toArray();
+    QCOMPARE(qTracks.size(), 3);
+    QCOMPARE(qTracks.at(0).toObject().value(u"listing_id"_s).toString(), u"listing_detail_01"_s);
+    QCOMPARE(qTracks.at(0).toObject().value(u"extension_artwork_ref"_s).toString(), u"detail-art-1"_s);
+    QCOMPARE(qTracks.at(1).toObject().value(u"extension_artwork_ref"_s).toString(), u"detail-pub-art-2"_s);
+    QVERIFY(qTracks.at(2).toObject().value(u"extension_artwork_ref"_s).toString().isEmpty());
+
+    client.close();
+    runtime.shutdown();
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+}
+
+void RuntimeIpcV2Test::debugTelemetryExplainAndJsonlPrivacy()
+{
+    using namespace Qt::StringLiterals;
+    using namespace muzaiten::domain;
+
+    RuntimeFixture fx;
+    QVERIFY(fx.seedCore(/*publishSelection=*/true));
+    QVERIFY(fx.corePath.has_value());
+
+    fx.selectEndpoint();
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto priorGen = qgetenv("MUZAITEN_STORE_GENERATION");
+    const auto priorTel = qgetenv("MUZAITEN_DEBUG_TELEMETRY");
+    const auto restoreEnv = qScopeGuard([&] {
+        if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+        if (priorGen.isNull()) qunsetenv("MUZAITEN_STORE_GENERATION");
+        else qputenv("MUZAITEN_STORE_GENERATION", priorGen);
+        if (priorTel.isNull()) qunsetenv("MUZAITEN_DEBUG_TELEMETRY");
+        else qputenv("MUZAITEN_DEBUG_TELEMETRY", priorTel);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+    qputenv("MUZAITEN_STORE_GENERATION", "selected");
+    qunsetenv("MUZAITEN_DEBUG_TELEMETRY");
+
+    const auto parsedGen = GenerationId::parse(fx.coreGeneration.toStdString());
+    QVERIFY(parsedGen.has_value());
+    RuntimeHost runtime(RuntimeHost::Mode::Inline);
+    runtime.start(StoreGeneration::select(), *parsedGen);
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isReady(), 10000);
+
+    AppCore *coreApp = runtime.inlineRuntime();
+    QVERIFY(coreApp != nullptr);
+    RuntimeIpcV2 *ipc = coreApp->m_runtimeIpcV2;
+    QVERIFY(ipc != nullptr);
+
+    JsonIpcClient client;
+    QVERIFY(client.connectTo(fx.socketPath));
+    const QJsonObject helloRep = client.request(u"hello"_s, {
+        {u"client_id"_s, u"telemetry-test"_s},
+        {u"access_tier"_s, u"admin"_s},
+    });
+    QVERIFY(helloRep.value(u"ok"_s).toBool());
+    const QString sessionId = helloRep.value(u"telemetry_session_id"_s).toString();
+    QVERIFY(sessionId.size() >= 16);
+    QCOMPARE(helloRep.value(u"debug_telemetry"_s).toBool(true), false);
+
+    QVERIFY(client.request(u"subscribe"_s).value(u"ok"_s).toBool());
+
+    // 1. Disabled by default: zero writes, trace file does not exist.
+    const QJsonObject stOff = client.request(u"debug-telemetry-status"_s);
+    QVERIFY(stOff.value(u"ok"_s).toBool());
+    QCOMPARE(stOff.value(u"enabled"_s).toBool(true), false);
+    QCOMPARE(stOff.value(u"session_id"_s).toString(), sessionId);
+    QCOMPARE(stOff.value(u"events_written"_s).toInteger(-1), 0);
+    const QString defaultTracePath = stOff.value(u"trace_path"_s).toString();
+    QVERIFY(!defaultTracePath.isEmpty());
+    QVERIFY(!QFileInfo::exists(defaultTracePath));
+
+    // Seed ArtworkStore with one direct ext alias and one meta-cache ext alias.
+    const auto raw = makeGradientCoverJpegBytes(128, 128, 53);
+    QVERIFY(!raw.empty());
+    const QString sha = QString::fromLatin1(
+        QCryptographicHash::hash(QByteArrayView(reinterpret_cast<const char *>(raw.data()), raw.size()),
+                                 QCryptographicHash::Sha256).toHex());
+
+    std::atomic_int ingests{0};
+    ipc->ensureArtworkStore()->ingestExtensionBytesAsync(
+        "org.muzaiten.ytm", "", "direct-ref", raw, sha.toStdString(), 256, false,
+        muzaiten::artwork::Priority::Critical, false,
+        [&](muzaiten::artwork::ResolveResult) { ingests.fetch_add(1); });
+    ipc->ensureArtworkStore()->ingestExtensionBytesAsync(
+        "org.muzaiten.ytm", "", "cached-ref", raw, sha.toStdString(), 256, false,
+        muzaiten::artwork::Priority::Critical, false,
+        [&](muzaiten::artwork::ResolveResult) { ingests.fetch_add(1); });
+    QVERIFY(QTest::qWaitFor([&] { return ingests.load() == 2; }, 5000));
+
+    const QString cachedUri = u"muzaiten-ext:org.muzaiten.ytm/cached-row"_s;
+    const QString pinBlockedUri = u"muzaiten-ext:org.muzaiten.ytm/pin-blocked-row"_s;
+    AppCore::CachedExtensionTrackMeta mCached;
+    mCached.artworkRef = u"cached-ref"_s;
+    mCached.artworkSha256 = sha;
+    coreApp->m_extensionTrackMetaCache.insert(u"ext-owner|0|org.muzaiten.ytm||"_s + cachedUri, mCached);
+    AppCore::CachedExtensionTrackMeta mPriv;
+    mPriv.artworkRef = u"secret-ref"_s;
+    coreApp->m_extensionTrackMetaCache.insert(u"ext-owner|1|org.muzaiten.ytm|acct-secret|"_s + pinBlockedUri, mPriv);
+
+    // Populate queue with 6 distinct diagnostic scenarios.
+    Track r0; r0.path = u"muzaiten-ext:org.muzaiten.ytm/direct-row"_s; r0.title = u"Direct Ready"_s;
+    r0.extensionArtworkRef = u"direct-ref"_s; r0.extensionArtworkSha256 = sha;
+    Track r1; r1.path = cachedUri; r1.title = u"Meta Cache Ready"_s;
+    Track r2; r2.path = pinBlockedUri; r2.title = u"Pin Blocked"_s;
+    Track r3; r3.path = u"muzaiten-ext:org.muzaiten.ytm/no-ref-row"_s; r3.title = u"No Ref No Cache"_s;
+    Track r4; r4.path = u"/nonexistent/path/missing-file.flac"_s; r4.title = u"Missing Local"_s;
+    {
+        LocalFileIdentity lf;
+        lf.id = u"file_missing_01"_s;
+        lf.placementVersion = 1;
+        lf.adHoc = false;
+        r4.localFile = lf;
+    }
+    Track r5; r5.path = u"muzaiten-ext:org.muzaiten.ytm/frozen-row"_s; r5.title = u"Client Frozen"_s;
+    coreApp->m_player->resetQueue({r0, r1, r2, r3, r4, r5}, 0);
+
+    // Push client-reported state marking row 5 as retry_frozen.
+    const QJsonObject cStateRep = client.request(u"debug-telemetry-client-state"_s, {
+        {u"view"_s, u"queue"_s},
+        {u"reporting"_s, true},
+        {u"rows"_s, QJsonArray{QJsonObject{
+            {u"index"_s, 5},
+            {u"media_uri"_s, r5.path},
+            {u"client_status"_s, u"missing"_s},
+            {u"client_fallback_kind"_s, u"retry_frozen"_s},
+            {u"retry_frozen"_s, true},
+        }}},
+    });
+    QVERIFY(cStateRep.value(u"ok"_s).toBool());
+    QCOMPARE(cStateRep.value(u"umber_clients_reporting"_s).toInt(), 1);
+
+    // Snapshot mutable caches before explain to prove strict side-effect-freedom.
+    const auto syncClientsBefore = ipc->m_artworkSyncClients.size();
+    const auto localMissBefore = ipc->m_localArtworkMisses.size();
+    const auto extMissBefore = ipc->m_extensionArtworkMisses.size();
+
+    const QJsonObject explainRep = client.request(u"debug-telemetry-explain-artwork"_s, {
+        {u"view"_s, u"queue"_s},
+    });
+    QVERIFY(explainRep.value(u"ok"_s).toBool());
+    QCOMPARE(ipc->m_artworkSyncClients.size(), syncClientsBefore);
+    QCOMPARE(ipc->m_localArtworkMisses.size(), localMissBefore);
+    QCOMPARE(ipc->m_extensionArtworkMisses.size(), extMissBefore);
+    QCOMPARE(explainRep.value(u"total_inspected"_s).toInt(), 6);
+    QCOMPARE(explainRep.value(u"ready_count"_s).toInt(), 2);
+    QCOMPARE(explainRep.value(u"fallback_count"_s).toInt(), 4);
+
+    const QJsonArray rows = explainRep.value(u"rows"_s).toArray();
+    QCOMPARE(rows.size(), 6);
+    for (const auto &v : rows) {
+        const QString rc = v.toObject().value(u"reason_code"_s).toString();
+        QVERIFY(!rc.isEmpty());
+        QVERIFY(rc != u"unexplained"_s);
+    }
+    QCOMPARE(rows.at(0).toObject().value(u"verdict"_s).toString(), u"ready"_s);
+    QCOMPARE(rows.at(0).toObject().value(u"reason_code"_s).toString(), u"ready_direct_ext_alias"_s);
+    QCOMPARE(rows.at(1).toObject().value(u"verdict"_s).toString(), u"ready"_s);
+    QCOMPARE(rows.at(1).toObject().value(u"reason_code"_s).toString(), u"ready_via_meta_cache_alias"_s);
+    QCOMPARE(rows.at(1).toObject().value(u"meta_cache_hit"_s).toBool(), true);
+    QCOMPARE(rows.at(2).toObject().value(u"verdict"_s).toString(), u"fallback"_s);
+    QCOMPARE(rows.at(2).toObject().value(u"reason_code"_s).toString(), u"miss_meta_cache_pin_mismatch"_s);
+    QCOMPARE(rows.at(2).toObject().value(u"meta_cache_blocked_by_pin"_s).toBool(), true);
+    QCOMPARE(rows.at(3).toObject().value(u"reason_code"_s).toString(), u"miss_empty_ext_ref_and_no_cache"_s);
+    QCOMPARE(rows.at(4).toObject().value(u"reason_code"_s).toString(), u"miss_local_file_missing"_s);
+    QCOMPARE(rows.at(5).toObject().value(u"reason_code"_s).toString(), u"miss_client_retry_frozen"_s);
+
+    // only_missing filter returns only the 4 non-ready rows.
+    const QJsonObject onlyMissRep = client.request(u"debug-telemetry-explain-artwork"_s, {
+        {u"view"_s, u"queue"_s},
+        {u"only_missing"_s, true},
+    });
+    QVERIFY(onlyMissRep.value(u"ok"_s).toBool());
+    QCOMPARE(onlyMissRep.value(u"rows"_s).toArray().size(), 4);
+
+    // 2. Toggle Tier A telemetry ON live -> verify broadcast delta -> emit events -> toggle OFF -> verify JSONL privacy.
+    const QJsonObject setOn = client.request(u"debug-telemetry-set"_s, {
+        {u"enabled"_s, true},
+    });
+    QVERIFY(setOn.value(u"ok"_s).toBool());
+    QCOMPARE(setOn.value(u"enabled"_s).toBool(), true);
+
+    bool sawTelemetryDelta = false;
+    QVERIFY(client.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(u"domain"_s).toString() == u"telemetry"_s && ev.value(u"enabled"_s).toBool()) {
+            sawTelemetryDelta = true;
+            return true;
+        }
+        return false;
+    }, 3000));
+    QVERIFY(sawTelemetryDelta);
+
+    const QString secretConn = u"secret-account-token-xyz"_s;
+    QVERIFY(client.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{
+            QJsonObject{
+                {u"key"_s, u"key-direct-telemetry"_s},
+                {u"source"_s, u"extension"_s},
+                {u"extension_id"_s, u"org.muzaiten.ytm"_s},
+                {u"connection_id"_s, secretConn},
+                {u"artwork_ref"_s, u"direct-ref"_s},
+                {u"artwork_sha256"_s, sha},
+                {u"priority"_s, u"viewport"_s},
+                {u"tier"_s, 256},
+            },
+        }},
+    }).value(u"ok"_s).toBool());
+
+    const QJsonObject setOff = client.request(u"debug-telemetry-set"_s, {
+        {u"enabled"_s, false},
+    });
+    QVERIFY(setOff.value(u"ok"_s).toBool());
+    QCOMPARE(setOff.value(u"enabled"_s).toBool(true), false);
+    QVERIFY(setOff.value(u"events_written"_s).toInteger() >= 1);
+
+    QFile traceFile(defaultTracePath);
+    QVERIFY2(traceFile.open(QIODevice::ReadOnly | QIODevice::Text), qPrintable(defaultTracePath));
+    const QByteArray contents = traceFile.readAll();
+    QVERIFY(!contents.isEmpty());
+    QVERIFY2(!contents.contains(secretConn.toUtf8()), "Raw connection_id leaked into telemetry JSONL!");
+
+    const QList<QByteArray> lines = contents.split('\n');
+    int parsedCount = 0;
+    bool sawHashedConn = false;
+    for (const QByteArray &line : lines) {
+        if (line.trimmed().isEmpty()) continue;
+        QJsonParseError err{};
+        const QJsonDocument doc = QJsonDocument::fromJson(line, &err);
+        QCOMPARE(err.error, QJsonParseError::NoError);
+        QVERIFY(doc.isObject());
+        const QJsonObject obj = doc.object();
+        QCOMPARE(obj.value(u"proc"_s).toString(), u"runtime"_s);
+        QCOMPARE(obj.value(u"session_id"_s).toString(), sessionId);
+        QVERIFY(obj.value(u"ts_mono_us"_s).toInteger() > 0);
+        QVERIFY(obj.value(u"ts_wall_ms"_s).toInteger() > 0);
+        const QString acctHash = obj.value(u"fields"_s).toObject().value(u"account_hash"_s).toString();
+        if (acctHash.startsWith(u"conn_"_s) && acctHash.size() == 17) {
+            sawHashedConn = true;
+        }
+        ++parsedCount;
+    }
+    QVERIFY(parsedCount >= 1);
+    QVERIFY(sawHashedConn);
 
     client.close();
     runtime.shutdown();

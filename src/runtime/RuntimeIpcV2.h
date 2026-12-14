@@ -10,6 +10,7 @@
 #include "extensions/ExtensionCatalogue.h"
 #include "ipc/IpcServer.h"
 #include "playback/AudioDeviceControl.h"
+#include "runtime/ArtworkTelemetry.h"
 #include "runtime/ScanService.h"
 #include "scrobble/ScrobbleDestination.h"
 #include "search/SearchWorker.h"
@@ -56,6 +57,7 @@ public:
         const QSet<QString> *noLearnPaths = nullptr;
         const QHash<QString, QString> *preferences = nullptr;
         const QSet<QString> *generatedOccurrenceIds = nullptr;
+        const AppCore *core = nullptr;
     };
 
     explicit RuntimeIpcV2(AppCore &core, QObject *parent = nullptr);
@@ -91,6 +93,8 @@ public:
 
     QString currentArtworkKey() const;
     QString currentArtworkPath() const;
+    QString telemetrySessionId() const { return m_telemetry.sessionId(); }
+    bool debugTelemetryEnabled() const { return m_telemetry.enabled(); }
     std::optional<Track> findCachedExtensionTrack(const QString &uri, const QString &connectionId = {}) const;
     QVector<Track> findCachedExtensionTracks(const QString &uri, const QString &connectionId = {}) const;
 
@@ -148,10 +152,13 @@ private:
         QString contentId;
         QString directory;
         QString filePath;
+        QString mediaUri;
         QString extensionId;
         QString connectionId;
         QString artworkRef;
         QString sha256;
+        bool metaCacheFilled = false;
+        bool metaCacheBlockedByPin = false;
         QUuid routeId;
         QUuid artworkHandle;
         quint64 catalogueSerial = 0;
@@ -228,6 +235,24 @@ private:
         qint64 reportedIdleMs = 0;
         QHash<QString, DesiredArtworkEntry> desired;
         QVector<QJsonObject> readyQueue;
+    };
+
+    struct ClientTelemetryRowState {
+        int index = -1;
+        QString artKey;
+        QString mediaUri;
+        QString clientStatus;
+        QString clientFallbackKind;
+        bool retryFrozen = false;
+        bool skippedEmptyRef = false;
+    };
+
+    struct ClientTelemetryState {
+        quint64 clientId = 0;
+        bool reporting = false;
+        QString view;
+        qint64 updatedMs = 0;
+        QVector<ClientTelemetryRowState> rows;
     };
 
     struct CatalogueRouteState {
@@ -320,6 +345,14 @@ private:
                                             bool allowNowPlaying1024,
                                             bool hintsOnly = false,
                                             bool allowLowerTierFallback = false);
+    CoreArtworkLookup resolveArtworkViaCoreReadOnly(muzaiten::domain::CoreStore *coreReader,
+                                                    const muzaiten::artwork::ArtworkStore *store,
+                                                    const QString &recordingId,
+                                                    const QString &releaseId,
+                                                    bool preferRelease,
+                                                    int tier,
+                                                    bool allowNowPlaying1024,
+                                                    bool allowLowerTierFallback = true) const;
     bool isLibraryScanActive() const;
     void enqueuePostDeliveryArtworkSigning(ArtworkSignJob job);
     void artworkSignWorkerLoop(QPointer<RuntimeIpcV2> guard);
@@ -373,6 +406,11 @@ private:
     QJsonObject handleArtworkCacheStatus();
     QJsonObject handleArtworkCacheSetBudget(const QJsonObject &args);
     QJsonObject handleArtworkCacheClear();
+
+    QJsonObject handleDebugTelemetryStatus();
+    QJsonObject handleDebugTelemetrySet(const QJsonObject &args);
+    QJsonObject handleDebugTelemetryClientState(const QJsonObject &args);
+    QJsonObject handleDebugTelemetryExplainArtwork(const QJsonObject &args);
 
     QJsonObject handleQueuePlayNext(const QJsonObject &args, const QString &effectiveActor);
     QJsonObject handleQueueDeduplicate(const QString &effectiveActor);
@@ -595,6 +633,8 @@ private:
     QSet<QString> m_extensionArtworkMisses;
     QHash<QString, int> m_legacyArtworkDedupCounts;
     QHash<quint64, ClientArtworkSyncState> m_artworkSyncClients;
+    muzaiten::runtime::ArtworkTelemetry m_telemetry;
+    QHash<quint64, ClientTelemetryState> m_clientTelemetryStates;
     QTimer *m_artworkSyncDwellTimer = nullptr;
     QTimer *m_artworkReadyCoalesceTimer = nullptr;
     std::optional<muzaiten::domain::CoreStore> m_artworkSyncCoreReader;

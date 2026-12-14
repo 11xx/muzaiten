@@ -69,6 +69,7 @@ typedef struct mzt_track {
     char ext_artwork_sha256[96];
     char recording_id[128];
     char release_id[128];
+    char listing_id[128];
     char preference[16];
     double duration_sec;
     int sample_rate_hz;
@@ -229,10 +230,14 @@ typedef struct mzt_art_sync_item {
     const char *artwork_handle;
     const char *recording_id;
     const char *release_id;
+    const char *listing_id;
+    const char *media_uri;
     bool prefer_release;
     bool detail;
     uint64_t serial;
 } mzt_art_sync_item;
+
+#define MZT_ART_PENDING_DEADLINE_MS 15000.0
 
 typedef struct mzt_art_entry {
     char key[256];
@@ -253,7 +258,10 @@ typedef struct mzt_art_entry {
     bool damage_checked;
     bool needs_recheck;
     bool local_source;
+    uint8_t transient_retries;
     double last_check_ms;
+    double next_retry_ms;
+    double pending_since_ms;
     uint64_t stamp;
 } mzt_art_entry;
 
@@ -1056,6 +1064,7 @@ typedef struct mzt_ipc_state {
     char current_occurrence_id[128];
     char current_recording_id[128];
     char current_release_id[128];
+    char current_listing_id[128];
     char current_artwork_key[96];
     char current_artwork_path[PATH_MAX];
     bool current_artwork_needs_recheck;
@@ -1456,6 +1465,10 @@ typedef struct mzt_ipc_state {
     size_t diag_client_count;
     size_t diag_client_cap;
 
+    /* Opt-in Tier A debug telemetry state */
+    bool debug_telemetry_enabled;
+    char telemetry_session_id[96];
+
     /* Counters */
     uint64_t events_received;
     uint64_t replies_received;
@@ -1468,12 +1481,25 @@ static inline bool mzt_ext_storage_waiting(const mzt_ipc_state *s) {
     return s && s->ext_storage_reported && !s->ext_storage_ready;
 }
 
+static inline bool mzt_ipc_telemetry_active(const mzt_ipc_state *s) {
+    return s != NULL && s->debug_telemetry_enabled;
+}
+
 typedef struct mzt_ipc mzt_ipc;
 
 mzt_ipc *mzt_ipc_create(void);
 void mzt_ipc_destroy(mzt_ipc *c);
 void mzt_ipc_set_verbose(mzt_ipc *c, bool verbose);
 bool mzt_ipc_is_verbose(const mzt_ipc *c);
+void mzt_ipc_set_telemetry_state_dir(mzt_ipc *c, const char *state_dir);
+void mzt_ipc_set_debug_telemetry(mzt_ipc *c, bool enabled, const char *state_dir);
+const char *mzt_ipc_telemetry_path(const mzt_ipc *c);
+uint64_t mzt_ipc_telemetry_dropped(const mzt_ipc *c);
+void mzt_ipc_telemetry_flush(mzt_ipc *c);
+void mzt_ipc_telemetry_sync_skip(mzt_ipc *c, const char *key, const char *reason);
+void mzt_ipc_telemetry_pending_timeout(mzt_ipc *c, const char *key, int64_t pending_ms, int tier);
+void mzt_ipc_telemetry_fallback_change(mzt_ipc *c, const char *key, const char *from_kind,
+                                       const char *to_kind, int row, const char *surface);
 void mzt_ipc_push_notice(mzt_ipc *c, const char *source, const char *message,
                          const char *code, bool is_error, bool is_warning, int timeout_ms);
 

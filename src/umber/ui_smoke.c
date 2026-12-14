@@ -2183,7 +2183,285 @@ done:
     return ok;
 }
 
-static bool smoke_artwork_core_evidence(mzt_renderer *rnd) {
+static bool smoke_artwork_retry_pending_refless_fallback(mzt_renderer *rnd, const char *save_path) {
+    int pair[2] = {-1, -1};
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    bool ok = false;
+    char wire[16384];
+    char png_tmp[PATH_MAX + 32] = "";
+    char tel_root[PATH_MAX + 32] = "";
+    char tel_dir[PATH_MAX + 48] = "";
+    char tel_file[PATH_MAX] = "";
+    if (ui == NULL || ipc == NULL ||
+        socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) != 0 ||
+        !mzt_ipc_attach_smoke_socket(ipc, pair[0])) {
+        goto done;
+    }
+    pair[0] = -1;
+    int peer = pair[1];
+    (void)smoke_peer_drain(peer, ipc, NULL, 0);
+
+    if (save_path != NULL && save_path[0] != '\0') {
+        snprintf(tel_root, sizeof(tel_root), "%s.tel_state", save_path);
+        snprintf(tel_dir, sizeof(tel_dir), "%s/telemetry", tel_root);
+        mzt_ipc_set_telemetry_state_dir(ipc, tel_root);
+    }
+
+    if (!smoke_peer_send_and_poll(peer, ipc,
+            "{\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":true,"
+            "\"telemetry_session_id\":\"smoke_art_1\",\"debug_telemetry\":true}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"subscribed\":true}")) {
+        goto done;
+    }
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    if (!st->debug_telemetry_enabled || strcmp(st->telemetry_session_id, "smoke_art_1") != 0) {
+        fprintf(stderr, "smoke-art-v2: telemetry hello parse failed\n");
+        goto done;
+    }
+
+    /* 1. Cause 1: TRANSIENT_MISS exponential backoff (5s -> 15s -> 30s), never freezes, resets on ext_ready_gen */
+    if (!mzt_ipc_artwork_apply_result_ex(ipc, "ext:tmiss_chain", "ext:tmiss_chain", "transient_missing",
+                                         false, "", 0, 0, "", 0, false, -1, 1000.0)) {
+        goto done;
+    }
+    const mzt_art_entry *tm = mzt_ipc_artwork_entry(st, "ext:tmiss_chain");
+    if (tm == NULL || tm->status != MZT_ART_TRANSIENT_MISS || tm->transient_retries != 1U ||
+        tm->damage_checked ||
+        mzt_ipc_artwork_needs_recheck(tm, 5999.0, false) ||
+        !mzt_ipc_artwork_needs_recheck(tm, 6000.0, false) ||
+        !mzt_ipc_artwork_needs_recheck(tm, 1500.0, true)) {
+        fprintf(stderr, "smoke-art-v2: transient backoff #1 failed\n");
+        goto done;
+    }
+    mzt_ipc_artwork_mark_damage_checked(ipc, "ext:tmiss_chain", 6000.0);
+    tm = mzt_ipc_artwork_entry(st, "ext:tmiss_chain");
+    if (tm == NULL || tm->damage_checked) {
+        fprintf(stderr, "smoke-art-v2: damage_checked leaked onto TRANSIENT_MISS\n");
+        goto done;
+    }
+    if (!mzt_ipc_artwork_apply_result_ex(ipc, "ext:tmiss_chain", "ext:tmiss_chain", "transient_missing",
+                                         false, "", 0, 0, "", 0, false, -1, 6100.0)) {
+        goto done;
+    }
+    tm = mzt_ipc_artwork_entry(st, "ext:tmiss_chain");
+    if (tm == NULL || tm->transient_retries != 2U || tm->damage_checked ||
+        mzt_ipc_artwork_needs_recheck(tm, 21099.0, false) ||
+        !mzt_ipc_artwork_needs_recheck(tm, 21100.0, false)) {
+        fprintf(stderr, "smoke-art-v2: transient backoff #2 (15s) failed\n");
+        goto done;
+    }
+    if (!mzt_ipc_artwork_apply_result_ex(ipc, "ext:tmiss_chain", "ext:tmiss_chain", "transient_missing",
+                                         false, "", 0, 0, "", 0, false, -1, 21200.0)) {
+        goto done;
+    }
+    tm = mzt_ipc_artwork_entry(st, "ext:tmiss_chain");
+    if (tm == NULL || tm->transient_retries != 3U || tm->damage_checked ||
+        mzt_ipc_artwork_needs_recheck(tm, 51199.0, false) ||
+        !mzt_ipc_artwork_needs_recheck(tm, 51200.0, false) ||
+        !mzt_ipc_artwork_needs_recheck(tm, 22000.0, true)) {
+        fprintf(stderr, "smoke-art-v2: transient backoff #3 (30s) failed\n");
+        goto done;
+    }
+    if (!smoke_peer_send_and_poll(peer, ipc,
+            "{\"type\":\"delta\",\"domain\":\"extensions\",\"fields\":[\"extensions\"]}")) {
+        goto done;
+    }
+    tm = mzt_ipc_artwork_entry(st, "ext:tmiss_chain");
+    if (tm == NULL || tm->transient_retries != 0U || tm->next_retry_ms != 0.0) {
+        fprintf(stderr, "smoke-art-v2: extensions delta did not reset transient backoff\n");
+        goto done;
+    }
+
+    /* 2. Gap 5: PENDING deadline recovery after 15s */
+    if (!mzt_ipc_artwork_apply_result_ex(ipc, "ext:pend_stuck", "ext:pend_stuck", "pending",
+                                         false, "", 0, 0, "", 0, false, -1, 1000.0)) {
+        goto done;
+    }
+    const mzt_art_entry *pe = mzt_ipc_artwork_entry(st, "ext:pend_stuck");
+    if (pe == NULL || pe->status != MZT_ART_PENDING || pe->pending_since_ms != 1000.0 ||
+        mzt_ipc_artwork_needs_recheck(pe, 15999.0, false) ||
+        !mzt_ipc_artwork_needs_recheck(pe, 16000.0, false)) {
+        fprintf(stderr, "smoke-art-v2: PENDING 15s deadline check failed\n");
+        goto done;
+    }
+    {
+        mzt_art_sync_set pset;
+        memset(&pset, 0, sizeof(pset));
+        mzt_art_sync_item pit;
+        memset(&pit, 0, sizeof(pit));
+        snprintf(pit.key, sizeof(pit.key), "ext:pend_stuck");
+        pit.source = MZT_ART_SRC_LOCAL;
+        pit.priority = MZT_ART_PRIO_VIEWPORT;
+        pit.tier = 256;
+        pit.directory = "/music/pend";
+        mzt_art_sync_add(&pset, st, &pit, 16500.0, false);
+        if (pset.count != 1U || !pset.items[0].force_check) {
+            fprintf(stderr, "smoke-art-v2: timed-out PENDING did not promote to force_check\n");
+            goto done;
+        }
+        if (!mzt_ipc_artwork_sync(ipc, 120, pset.items, pset.count)) goto done;
+        (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+        pe = mzt_ipc_artwork_entry(st, "ext:pend_stuck");
+        if (pe == NULL || pe->pending_since_ms == 1000.0 || pe->damage_checked) {
+            fprintf(stderr, "smoke-art-v2: PENDING re-send did not reset pending_since_ms\n");
+            goto done;
+        }
+    }
+
+    /* 3. Ref-less muzaiten-ext: queue row with listing_id is NOT skipped and serializes extension/media_uri/listing_id */
+    {
+        mzt_visible_row_meta rm;
+        memset(&rm, 0, sizeof(rm));
+        rm.renders_artwork = true;
+        snprintf(rm.path, sizeof(rm.path), "muzaiten-ext:org.muzaiten.ytm/vid123");
+        snprintf(rm.listing_id, sizeof(rm.listing_id), "list_ytm_123");
+
+        mzt_art_sync_set rset;
+        memset(&rset, 0, sizeof(rset));
+        mzt_art_sync_add_row(&rset, st, &rm, 64, MZT_ART_PRIO_VIEWPORT, 1000.0, false);
+        if (rset.count != 1U || rset.items[0].source != MZT_ART_SRC_EXTENSION ||
+            strcmp(rset.items[0].key, "muzaiten-ext:org.muzaiten.ytm/vid123") != 0 ||
+            rset.items[0].extension_id == NULL ||
+            strcmp(rset.items[0].extension_id, "org.muzaiten.ytm") != 0 ||
+            rset.items[0].media_uri == NULL ||
+            strcmp(rset.items[0].media_uri, "muzaiten-ext:org.muzaiten.ytm/vid123") != 0 ||
+            rset.items[0].listing_id == NULL ||
+            strcmp(rset.items[0].listing_id, "list_ytm_123") != 0) {
+            fprintf(stderr, "smoke-art-v2: ref-less ext row skipped or malformed count=%zu\n", rset.count);
+            goto done;
+        }
+        if (!mzt_ipc_artwork_sync(ipc, 120, rset.items, rset.count)) goto done;
+        (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+        if (strstr(wire, "\"source\":\"extension\"") == NULL ||
+            strstr(wire, "\"extension_id\":\"org.muzaiten.ytm\"") == NULL ||
+            strstr(wire, "\"media_uri\":\"muzaiten-ext:org.muzaiten.ytm/vid123\"") == NULL ||
+            strstr(wire, "\"listing_id\":\"list_ytm_123\"") == NULL) {
+            fprintf(stderr, "smoke-art-v2: ref-less ext wire serialization failed: %.300s\n", wire);
+            goto done;
+        }
+    }
+
+    /* 4. Live Queue frame build: fallback_kind (REAL / THUMBHASH / VINYL) + Tier A JSONL telemetry */
+    mzt_ui_attach_renderer(ui, rnd);
+    mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    ui->layout.tracks_art_mode = MZT_ART_INLINE;
+    mzt_icon_bank_set_sync_decode(&ui->icon_bank, true);
+
+    umber_frame uf;
+    memset(&uf, 0, sizeof(uf));
+    if (!mzt_ui_build_frame(ui, 1280, 800, st, rnd, &uf)) goto done;
+    if (save_path != NULL && save_path[0] != '\0') {
+        char serr[128] = "";
+        snprintf(png_tmp, sizeof(png_tmp), "%s.fb_real.png", save_path);
+        if (!mzt_renderer_draw(rnd, &uf, true, false) ||
+            !mzt_renderer_save_png(rnd, png_tmp, serr, sizeof(serr))) {
+            fprintf(stderr, "smoke-art-v2: failed to save temp PNG: %s\n", serr);
+            goto done;
+        }
+        mzt_ui_post_draw_scrub(ui);
+    }
+
+    /* Inject 3 queue tracks: row 0 = ready real PNG, row 1 = ThumbHash placeholder, row 2 = ref-less ext vinyl */
+    if (!smoke_peer_send_and_poll(peer, ipc,
+            "{\"ok\":true,\"playback\":{\"state\":\"Stopped\"},\"track\":{}}") ||
+        !smoke_peer_send_and_poll(peer, ipc,
+            "{\"ok\":true,\"revision\":1,\"index\":0,\"total\":3,\"offset\":0,\"sliced\":false,\"tracks\":["
+            "{\"index\":0,\"title\":\"Real Cover\",\"artist\":\"A\",\"album\":\"Alb1\","
+            "\"path\":\"/music/fb_real.flac\",\"duration_sec\":180.0},"
+            "{\"index\":1,\"title\":\"Thumb Cover\",\"artist\":\"B\",\"album\":\"Alb2\","
+            "\"path\":\"/music/fb_thumb.flac\",\"duration_sec\":190.0},"
+            "{\"index\":2,\"title\":\"Refless Ext\",\"artist\":\"C\",\"album\":\"Alb3\","
+            "\"path\":\"muzaiten-ext:org.muzaiten.ytm/vid999\",\"listing_id\":\"list_999\",\"duration_sec\":200.0}"
+            "]}")) {
+        goto done;
+    }
+    if (png_tmp[0] != '\0') {
+        char ready_msg[PATH_MAX + 512];
+        snprintf(ready_msg, sizeof(ready_msg),
+                 "{\"type\":\"artwork-ready\",\"domain\":\"artwork\",\"items\":["
+                 "{\"key\":\"/music/fb_real.flac\",\"status\":\"ready\",\"path\":\"%s\",\"width\":64,\"height\":64,\"tier\":64},"
+                 "{\"key\":\"/music/fb_thumb.flac\",\"status\":\"pending\","
+                 "\"placeholder\":\"29f801070049645643603677054825473965852af30c9604ff\"}"
+                 "]}",
+                 png_tmp);
+        if (!smoke_peer_send_and_poll(peer, ipc, ready_msg)) goto done;
+    }
+
+    memset(&uf, 0, sizeof(uf));
+    if (!mzt_ui_build_frame(ui, 1280, 800, st, rnd, &uf)) goto done;
+    if (ui->vis_row_count < 3 ||
+        ui->vis_rows[0].fallback_kind != (uint8_t)MZT_FALLBACK_REAL ||
+        ui->vis_rows[1].fallback_kind != (uint8_t)MZT_FALLBACK_THUMBHASH ||
+        ui->vis_rows[2].fallback_kind != (uint8_t)MZT_FALLBACK_VINYL ||
+        strcmp(ui->vis_rows[2].listing_id, "list_999") != 0 ||
+        strcmp(ui->vis_rows[2].ext_id, "org.muzaiten.ytm") != 0) {
+        fprintf(stderr, "smoke-art-v2: fallback_kind mismatch count=%d fk=(%u,%u,%u) lid=%s eid=%s\n",
+                ui->vis_row_count,
+                ui->vis_row_count > 0 ? (unsigned)ui->vis_rows[0].fallback_kind : 0U,
+                ui->vis_row_count > 1 ? (unsigned)ui->vis_rows[1].fallback_kind : 0U,
+                ui->vis_row_count > 2 ? (unsigned)ui->vis_rows[2].fallback_kind : 0U,
+                ui->vis_row_count > 2 ? ui->vis_rows[2].listing_id : "",
+                ui->vis_row_count > 2 ? ui->vis_rows[2].ext_id : "");
+        goto done;
+    }
+
+    /* Verify live sync dispatches row 2 with extension/media_uri/listing_id and emits Tier A JSONL events */
+    (void)smoke_peer_drain(peer, ipc, NULL, 0);
+    mzt_ui_sync_live_ipc(ui, ipc, 3000.0);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (strstr(wire, "\"listing_id\":\"list_999\"") == NULL ||
+        strstr(wire, "\"media_uri\":\"muzaiten-ext:org.muzaiten.ytm/vid999\"") == NULL) {
+        fprintf(stderr, "smoke-art-v2: live queue sync missing refless ext fields wire=%.300s\n", wire);
+        goto done;
+    }
+    mzt_ipc_telemetry_flush(ipc);
+    if (tel_root[0] != '\0') {
+        snprintf(tel_file, sizeof(tel_file), "%s", mzt_ipc_telemetry_path(ipc));
+        FILE *tf = tel_file[0] != '\0' ? fopen(tel_file, "rb") : NULL;
+        if (tf == NULL) {
+            fprintf(stderr, "smoke-art-v2: telemetry file missing (%s)\n", tel_file);
+            goto done;
+        }
+        char tbuf[16384];
+        size_t tn = fread(tbuf, 1U, sizeof(tbuf) - 1U, tf);
+        fclose(tf);
+        tbuf[tn] = '\0';
+        if (strstr(tbuf, "\"proc\":\"muzaiten-umber\"") == NULL ||
+            strstr(tbuf, "\"umber.ipc.sync_emit\"") == NULL ||
+            strstr(tbuf, "\"umber.ipc.artwork_ready\"") == NULL ||
+            strstr(tbuf, "\"umber.ui.fallback_change\"") == NULL) {
+            fprintf(stderr, "smoke-art-v2: telemetry JSONL missing expected events: %.320s\n", tbuf);
+            goto done;
+        }
+    }
+
+    /* Verify live telemetry delta toggle OFF */
+    if (!smoke_peer_send_and_poll(peer, ipc,
+            "{\"type\":\"delta\",\"domain\":\"telemetry\",\"debug_telemetry\":false}")) {
+        goto done;
+    }
+    if (st->debug_telemetry_enabled) {
+        fprintf(stderr, "smoke-art-v2: telemetry delta toggle off failed\n");
+        goto done;
+    }
+
+    ok = true;
+done:
+    if (pair[0] >= 0) close(pair[0]);
+    if (pair[1] >= 0) close(pair[1]);
+    mzt_ui_attach_renderer(ui, NULL);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    if (png_tmp[0] != '\0') (void)remove(png_tmp);
+    if (tel_file[0] != '\0') (void)remove(tel_file);
+    if (tel_dir[0] != '\0') (void)rmdir(tel_dir);
+    if (tel_root[0] != '\0') (void)rmdir(tel_root);
+    return ok;
+}
+
+static bool smoke_artwork_core_evidence(mzt_renderer *rnd, const char *save_path) {
     /* 1. palette/1 dominant OKLab -> sRGB decoding & validation */
     static const uint8_t pal_white[9] = {0x01, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00};
     static const uint8_t pal_black[9] = {0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00};
@@ -2406,6 +2684,9 @@ static bool smoke_artwork_core_evidence(mzt_renderer *rnd) {
 
     /* 6. Universal placeholder/1 PlayerBar rendering & Search results leading artwork */
     if (!smoke_artwork_placeholder_and_search(rnd)) goto done;
+
+    /* 7. Cause 1 retry split, Gap 5 PENDING 15s recovery, ref-less extension listing_id, fallback_kind & Tier A telemetry */
+    if (!smoke_artwork_retry_pending_refless_fallback(rnd, save_path)) goto done;
 
     ok = true;
 done:
@@ -6995,11 +7276,12 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         ok_def = ok_def && e_def != NULL && e_def->status == MZT_ART_DEFINITIVE_MISS &&
                  !mzt_ipc_artwork_needs_recheck(e_def, 60000.0, true);
 
-        /* TRANSIENT_MISS -> waits 5s (or ext_ready_changed), then allows exactly ONE damage recheck */
+        /* TRANSIENT_MISS -> exponential backoff (5s -> 15s -> 30s), never frozen by damage_checked, resets on ext_ready */
         bool ok_tr = mzt_ipc_artwork_apply_result(art_ipc, "k_trans", "ck_trans",
                                                   "transient_missing", false, "", 0, 0, 1000.0);
         const mzt_art_entry *e_tr = mzt_ipc_artwork_entry(ast, "k_trans");
         ok_tr = ok_tr && e_tr != NULL && e_tr->status == MZT_ART_TRANSIENT_MISS &&
+                e_tr->transient_retries == 1U && !e_tr->damage_checked &&
                 !mzt_ipc_artwork_needs_recheck(e_tr, 2500.0, false) &&
                 mzt_ipc_artwork_needs_recheck(e_tr, 2500.0, true) &&
                 mzt_ipc_artwork_needs_recheck(e_tr, 6100.0, false);
@@ -7007,8 +7289,10 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         ok_tr = ok_tr && mzt_ipc_artwork_apply_result(art_ipc, "k_trans", "ck_trans",
                                                       "transient_missing", false, "", 0, 0, 6200.0);
         e_tr = mzt_ipc_artwork_entry(ast, "k_trans");
-        ok_tr = ok_tr && e_tr != NULL && e_tr->damage_checked &&
-                !mzt_ipc_artwork_needs_recheck(e_tr, 60000.0, true);
+        ok_tr = ok_tr && e_tr != NULL && !e_tr->damage_checked && e_tr->transient_retries == 2U &&
+                !mzt_ipc_artwork_needs_recheck(e_tr, 16000.0, false) &&
+                mzt_ipc_artwork_needs_recheck(e_tr, 21200.0, false) &&
+                mzt_ipc_artwork_needs_recheck(e_tr, 7000.0, true);
 
         /* Revalidation keeps a resolved path through both invalidations and transient failures. */
         uint64_t rev0 = ast->artwork_invalidation_rev;
@@ -7051,7 +7335,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
 
         mzt_ipc_destroy(art_ipc);
         bool ok_current = smoke_ipc_current_artwork(save_path);
-        bool ok_core_ev = smoke_artwork_core_evidence(rnd);
+        bool ok_core_ev = smoke_artwork_core_evidence(rnd, save_path);
         if (!ok_r || !ok_rb || !ok_def || !ok_tr || !ok_inv || !ok_upd || !ok_grow || !ok_current || !ok_core_ev) {
             fprintf(stderr,
                     "smoke-layout: art_cache state machine check failed (r=%d rb=%d def=%d tr=%d inv=%d upd=%d grow=%d current=%d core_ev=%d)\n",

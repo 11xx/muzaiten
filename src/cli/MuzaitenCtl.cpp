@@ -121,6 +121,8 @@ void printUsage()
         "  queue [--offset N] [--limit N] [--around-current]\n"
         "                          list the queue or a viewport slice (current row marked with >)\n"
         "  runtime start|status|stop  start, inspect, or cleanly stop the standalone runtime\n"
+        "  telemetry-query status|enable|disable|artwork [--missing] [--limit N] [--view queue|current] [--json]\n"
+        "                          inspect or toggle debug telemetry and explain artwork resolution\n"
         "  import FILE [--base FILE ...]  import portable data into the selected library\n"
         "  export playlist ID FILE | history LISTENER FILE | library FILE\n"
         "  proposals PLAYLIST [DIGEST [FIRST]]  inspect imported order proposals\n"
@@ -4144,6 +4146,96 @@ int main(int argc, char **argv) try
             }
         }
         if (!arguments.isEmpty()) return fail(QStringLiteral("Unexpected annotation argument"));
+    } else if (command == QLatin1String("telemetry-query")) {
+        if (arguments.isEmpty()) {
+            return fail(QStringLiteral("telemetry-query needs a subcommand: status, enable, disable, or artwork"));
+        }
+        const QString sub = arguments.takeFirst().trimmed().toLower();
+        if (sub == QLatin1String("status")) {
+            if (!arguments.isEmpty()) {
+                return fail(QStringLiteral("telemetry-query status accepts only --json"));
+            }
+            command = QStringLiteral("debug-telemetry-status");
+        } else if (sub == QLatin1String("enable") || sub == QLatin1String("disable")) {
+            const bool enable = (sub == QLatin1String("enable"));
+            args.insert(QStringLiteral("enabled"), enable);
+            while (!arguments.isEmpty()) {
+                const QString opt = arguments.takeFirst();
+                if (enable && (opt == QLatin1String("--path") || opt.startsWith(QLatin1String("--path=")))) {
+                    QString value;
+                    if (opt.startsWith(QLatin1String("--path="))) {
+                        value = opt.mid(7);
+                    } else {
+                        if (arguments.isEmpty()) {
+                            return fail(QStringLiteral("telemetry-query enable --path needs a file path"));
+                        }
+                        value = arguments.takeFirst();
+                    }
+                    if (value.trimmed().isEmpty()) {
+                        return fail(QStringLiteral("telemetry-query enable --path needs a non-empty file path"));
+                    }
+                    args.insert(QStringLiteral("path"), QFileInfo(value).absoluteFilePath());
+                } else {
+                    return fail(QStringLiteral("unknown telemetry-query option \"%1\"").arg(opt));
+                }
+            }
+            command = QStringLiteral("debug-telemetry-set");
+        } else if (sub == QLatin1String("artwork")) {
+            while (!arguments.isEmpty()) {
+                const QString opt = arguments.takeFirst();
+                if (opt == QLatin1String("--missing")) {
+                    args.insert(QStringLiteral("only_missing"), true);
+                } else if (opt == QLatin1String("--limit") || opt.startsWith(QLatin1String("--limit="))) {
+                    QString value;
+                    if (opt.startsWith(QLatin1String("--limit="))) {
+                        value = opt.mid(8);
+                    } else {
+                        if (arguments.isEmpty()) {
+                            return fail(QStringLiteral("telemetry-query artwork --limit needs a positive integer"));
+                        }
+                        value = arguments.takeFirst();
+                    }
+                    bool ok = false;
+                    const qint64 limitVal = value.toLongLong(&ok);
+                    if (!ok || limitVal < 1 || limitVal > 500) {
+                        return fail(QStringLiteral("telemetry-query artwork --limit must be 1 to 500"));
+                    }
+                    args.insert(QStringLiteral("limit"), limitVal);
+                } else if (opt == QLatin1String("--offset") || opt.startsWith(QLatin1String("--offset="))) {
+                    QString value;
+                    if (opt.startsWith(QLatin1String("--offset="))) {
+                        value = opt.mid(9);
+                    } else {
+                        if (arguments.isEmpty()) {
+                            return fail(QStringLiteral("telemetry-query artwork --offset needs a non-negative integer"));
+                        }
+                        value = arguments.takeFirst();
+                    }
+                    bool ok = false;
+                    const qint64 offsetVal = value.toLongLong(&ok);
+                    if (!ok || offsetVal < 0 || offsetVal > std::numeric_limits<int>::max()) {
+                        return fail(QStringLiteral("telemetry-query artwork --offset needs a non-negative integer"));
+                    }
+                    args.insert(QStringLiteral("offset"), offsetVal);
+                } else if (opt == QLatin1String("--view") || opt.startsWith(QLatin1String("--view="))) {
+                    QString value;
+                    if (opt.startsWith(QLatin1String("--view="))) {
+                        value = opt.mid(7);
+                    } else {
+                        if (arguments.isEmpty()) {
+                            return fail(QStringLiteral("telemetry-query artwork --view needs a view name"));
+                        }
+                        value = arguments.takeFirst();
+                    }
+                    args.insert(QStringLiteral("view"), value.trimmed().toLower());
+                } else {
+                    return fail(QStringLiteral("unknown telemetry-query artwork option \"%1\"").arg(opt));
+                }
+            }
+            command = QStringLiteral("debug-telemetry-explain-artwork");
+        } else {
+            return fail(QStringLiteral("telemetry-query subcommand must be status, enable, disable, or artwork"));
+        }
     }
 
     const auto generation = StoreGeneration::process();
@@ -4316,6 +4408,39 @@ int main(int argc, char **argv) try
         } else if (command == QLatin1String("extensions-invoke")) {
             std::printf("Action accepted: request %lld\n", static_cast<long long>(response.value(QStringLiteral("request")).toInteger()));
         } else std::printf("Extension change accepted\n");
+        return 0;
+    }
+    if (command == QLatin1String("debug-telemetry-status") || command == QLatin1String("debug-telemetry-set")) {
+        std::printf("enabled: %s\n", response.value(QStringLiteral("enabled")).toBool() ? "yes" : "no");
+        std::printf("session_id: %s\n", qPrintable(response.value(QStringLiteral("session_id")).toString()));
+        std::printf("trace_path: %s\n", qPrintable(response.value(QStringLiteral("trace_path")).toString()));
+        std::printf("events_written: %lld\n",
+                    static_cast<long long>(response.value(QStringLiteral("events_written")).toInteger()));
+        std::printf("events_dropped: %lld\n",
+                    static_cast<long long>(response.value(QStringLiteral("events_dropped")).toInteger()));
+        std::printf("umber_clients_reporting: %d\n",
+                    response.value(QStringLiteral("umber_clients_reporting")).toInt());
+        return 0;
+    }
+    if (command == QLatin1String("debug-telemetry-explain-artwork")) {
+        std::printf("session_id: %s  view: %s  inspected: %d  ready: %d  pending: %d  thumbhash_only: %d  fallback: %d\n",
+                    qPrintable(response.value(QStringLiteral("session_id")).toString()),
+                    qPrintable(response.value(QStringLiteral("view")).toString()),
+                    response.value(QStringLiteral("total_inspected")).toInt(),
+                    response.value(QStringLiteral("ready_count")).toInt(),
+                    response.value(QStringLiteral("pending_count")).toInt(),
+                    response.value(QStringLiteral("thumbhash_only_count")).toInt(),
+                    response.value(QStringLiteral("fallback_count")).toInt());
+        const QJsonArray rows = response.value(QStringLiteral("rows")).toArray();
+        for (const auto &v : rows) {
+            const QJsonObject row = v.toObject();
+            std::printf("%4d\t%s\t%s\t%s\t%s\n",
+                        row.value(QStringLiteral("index")).toInt(-1),
+                        qPrintable(row.value(QStringLiteral("verdict")).toString()),
+                        qPrintable(row.value(QStringLiteral("reason_code")).toString()),
+                        qPrintable(row.value(QStringLiteral("title")).toString()),
+                        qPrintable(row.value(QStringLiteral("art_key")).toString()));
+        }
         return 0;
     }
     if (command == QLatin1String("runtime-info")) {

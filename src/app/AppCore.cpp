@@ -1837,6 +1837,7 @@ QJsonArray AppCore::ipcQueueArray() const
     RuntimeIpcV2::TrackJsonContext ctx;
     ctx.radioPickPaths = &m_radioPickPaths;
     ctx.generatedOccurrenceIds = m_queueSession ? &m_queueSession->generatedOccurrenceIds() : nullptr;
+    ctx.core = this;
     for (int i = 0; i < m_player->queue().size(); ++i) {
         const auto &track = m_player->queue().at(i);
         auto json = trackJson(track, i, &ctx);
@@ -1900,6 +1901,7 @@ QJsonArray AppCore::ipcQueueSlice(const QJsonObject &args, bool defaultSliced, Q
     RuntimeIpcV2::TrackJsonContext ctx;
     ctx.radioPickPaths = &m_radioPickPaths;
     ctx.generatedOccurrenceIds = m_queueSession ? &m_queueSession->generatedOccurrenceIds() : nullptr;
+    ctx.core = this;
     for (int i = offset; i < end; ++i) {
         const auto &track = queue.at(i);
         auto json = trackJson(track, i, &ctx);
@@ -3703,7 +3705,19 @@ QJsonObject AppCore::ipcStatus() const
             }
             const double curDurationSec =
                 std::round(static_cast<double>(std::max<qint64>(0, authoritativeDurationMs)) / 10.0) / 100.0;
-            const QString curArtworkKey = RuntimeIpcV2::artworkKeyForTrack(cur);
+            Track effectiveCur = cur;
+            if (isService && effectiveCur.extensionArtworkRef.isEmpty()) {
+                if (const auto hint = lookupCachedExtensionArtwork(cur.path, cur.extensionConnectionId)) {
+                    effectiveCur.extensionArtworkRef = hint->artworkRef;
+                    if (effectiveCur.extensionArtworkSha256.isEmpty() && !hint->artworkSha256.isEmpty()) {
+                        effectiveCur.extensionArtworkSha256 = hint->artworkSha256;
+                    }
+                    if (effectiveCur.extensionListingId.isEmpty() && !hint->listingId.isEmpty()) {
+                        effectiveCur.extensionListingId = hint->listingId;
+                    }
+                }
+            }
+            const QString curArtworkKey = RuntimeIpcV2::artworkKeyForTrack(effectiveCur);
             const QString dateSource = !cur.date.trimmed().isEmpty() ? cur.date.trimmed() : cur.originalDate.trimmed();
             const QString curYear = dateSource.size() >= 4 ? dateSource.left(4) : QString{};
 
@@ -3743,10 +3757,11 @@ QJsonObject AppCore::ipcStatus() const
                 extId = cur.extensionListing->ownerExtension;
             }
             setNonEmpty(trackObj, QStringLiteral("extension_id"), extId);
-            setNonEmpty(trackObj, QStringLiteral("extension_connection_id"), cur.extensionConnectionId);
-            setNonEmpty(trackObj, QStringLiteral("extension_artwork_ref"), cur.extensionArtworkRef);
-            setNonEmpty(trackObj, QStringLiteral("extension_artwork_sha256"), cur.extensionArtworkSha256);
-            setNonEmpty(trackObj, QStringLiteral("extension_album_key"), cur.extensionAlbumKey);
+            setNonEmpty(trackObj, QStringLiteral("extension_connection_id"), effectiveCur.extensionConnectionId);
+            setNonEmpty(trackObj, QStringLiteral("extension_artwork_ref"), effectiveCur.extensionArtworkRef);
+            setNonEmpty(trackObj, QStringLiteral("extension_artwork_sha256"), effectiveCur.extensionArtworkSha256);
+            setNonEmpty(trackObj, QStringLiteral("extension_album_key"), effectiveCur.extensionAlbumKey);
+            setNonEmpty(trackObj, QStringLiteral("listing_id"), effectiveCur.extensionListingId);
             if (cur.localCatalogue) {
                 const QString recId = !cur.localCatalogue->canonicalRecording.isEmpty()
                     ? cur.localCatalogue->canonicalRecording
@@ -8052,6 +8067,9 @@ void AppCore::loadExtensionMetadataCache()
         m.artworkSha256 = o.value(QStringLiteral("artworkSha256")).toString();
         m.artworkWidth = o.value(QStringLiteral("artworkWidth")).toInt();
         m.artworkHeight = o.value(QStringLiteral("artworkHeight")).toInt();
+        m.listingId = o.value(QStringLiteral("listingId")).toString();
+        m.recordingId = o.value(QStringLiteral("recordingId")).toString();
+        m.releaseId = o.value(QStringLiteral("releaseId")).toString();
         m.updatedMs = o.value(QStringLiteral("updatedMs")).toInteger();
         m_extensionTrackMetaCache.insert(it.key(), std::move(m));
     }
@@ -8065,6 +8083,9 @@ void AppCore::loadExtensionMetadataCache()
         m.artworkSha256 = o.value(QStringLiteral("artworkSha256")).toString();
         m.artworkWidth = o.value(QStringLiteral("artworkWidth")).toInt();
         m.artworkHeight = o.value(QStringLiteral("artworkHeight")).toInt();
+        m.listingId = o.value(QStringLiteral("listingId")).toString();
+        m.recordingId = o.value(QStringLiteral("recordingId")).toString();
+        m.releaseId = o.value(QStringLiteral("releaseId")).toString();
         m.updatedMs = o.value(QStringLiteral("updatedMs")).toInteger();
         m_extensionAlbumMetaCache.insert(it.key(), std::move(m));
     }
@@ -8101,6 +8122,9 @@ void AppCore::saveExtensionMetadataCache(bool force)
         if (!m.artworkSha256.isEmpty()) o.insert(QStringLiteral("artworkSha256"), m.artworkSha256);
         if (m.artworkWidth > 0) o.insert(QStringLiteral("artworkWidth"), m.artworkWidth);
         if (m.artworkHeight > 0) o.insert(QStringLiteral("artworkHeight"), m.artworkHeight);
+        if (!m.listingId.isEmpty()) o.insert(QStringLiteral("listingId"), m.listingId);
+        if (!m.recordingId.isEmpty()) o.insert(QStringLiteral("recordingId"), m.recordingId);
+        if (!m.releaseId.isEmpty()) o.insert(QStringLiteral("releaseId"), m.releaseId);
         if (m.updatedMs > 0) o.insert(QStringLiteral("updatedMs"), m.updatedMs);
         tracksObj.insert(it.key(), o);
     }
@@ -8114,6 +8138,9 @@ void AppCore::saveExtensionMetadataCache(bool force)
         if (!m.artworkSha256.isEmpty()) o.insert(QStringLiteral("artworkSha256"), m.artworkSha256);
         if (m.artworkWidth > 0) o.insert(QStringLiteral("artworkWidth"), m.artworkWidth);
         if (m.artworkHeight > 0) o.insert(QStringLiteral("artworkHeight"), m.artworkHeight);
+        if (!m.listingId.isEmpty()) o.insert(QStringLiteral("listingId"), m.listingId);
+        if (!m.recordingId.isEmpty()) o.insert(QStringLiteral("recordingId"), m.recordingId);
+        if (!m.releaseId.isEmpty()) o.insert(QStringLiteral("releaseId"), m.releaseId);
         if (m.updatedMs > 0) o.insert(QStringLiteral("updatedMs"), m.updatedMs);
         albumsObj.insert(it.key(), o);
     }
@@ -8133,60 +8160,223 @@ void AppCore::saveExtensionMetadataCache(bool force)
     }
 }
 
+std::optional<AppCore::CachedArtworkHint> AppCore::lookupCachedExtensionArtwork(
+    const QString &mediaUri, const QString &connectionId, bool *blockedByPinOut) const
+{
+    if (blockedByPinOut != nullptr) {
+        *blockedByPinOut = false;
+    }
+    if (mediaUri.isEmpty()) {
+        return std::nullopt;
+    }
+    const auto ref = MediaRef::fromUri(mediaUri);
+    if (!ref || ref->extensionId.isEmpty() || ref->item.isEmpty()) {
+        return std::nullopt;
+    }
+    const QString extId = ref->extensionId;
+    const QString uri = ref->toUri();
+    const QString trimmedConn = connectionId.trimmed();
+    QString normalizedConn = trimmedConn;
+    if (!trimmedConn.isEmpty()) {
+        const auto routing = serviceRouting();
+        if (routing) {
+            if (const auto active = routing->connectionForAccountPin(extId, trimmedConn);
+                active && !active->isEmpty()) {
+                normalizedConn = *active;
+            }
+        }
+    }
+
+    const auto buildHint = [&](const CachedExtensionTrackMeta &m, bool isPub,
+                               const QString &matchedConn, const QString &albKeyPrefix) -> std::optional<CachedArtworkHint> {
+        QString artRef = m.artworkRef;
+        QString artSha = m.artworkSha256;
+        if (artRef.isEmpty() && !m.albumKey.isEmpty()) {
+            const auto ait = m_extensionAlbumMetaCache.constFind(albKeyPrefix + m.albumKey);
+            if (ait != m_extensionAlbumMetaCache.cend() && !ait->artworkRef.isEmpty()) {
+                artRef = ait->artworkRef;
+                if (artSha.isEmpty()) artSha = ait->artworkSha256;
+            }
+        }
+        if (artRef.isEmpty()) {
+            return std::nullopt;
+        }
+        CachedArtworkHint hint;
+        hint.artworkRef = artRef;
+        hint.artworkSha256 = artSha;
+        hint.extensionId = extId;
+        hint.connectionId = isPub ? QString{} : matchedConn;
+        hint.listingId = m.listingId;
+        hint.recordingId = m.recordingId;
+        hint.releaseId = m.releaseId;
+        hint.isPublic = isPub;
+        return hint;
+    };
+
+    // Account-pin privacy invariant:
+    // - Account-pinned entry (scope=1) may supply artwork ONLY to a row with the same connectionId.
+    // - Public entry (scope=0) may supply artwork to ANY row (public or account-pinned).
+    if (!trimmedConn.isEmpty()) {
+        const QStringList candidates = (normalizedConn != trimmedConn)
+            ? QStringList{normalizedConn, trimmedConn}
+            : QStringList{normalizedConn};
+        for (const QString &acct : candidates) {
+            const QString acctKey = QStringLiteral("ext-owner|1|") + extId + QLatin1Char('|')
+                + acct + QLatin1Char('|') + uri;
+            if (const auto it = m_extensionTrackMetaCache.constFind(acctKey);
+                it != m_extensionTrackMetaCache.cend()) {
+                const QString albPrefix = QStringLiteral("ext-alb|1|") + extId + QLatin1Char('|')
+                    + acct + QLatin1Char('|');
+                if (auto hint = buildHint(it.value(), /*isPub=*/false, acct, albPrefix)) {
+                    return hint;
+                }
+            }
+        }
+    }
+
+    const QString pubKey = QStringLiteral("ext-owner|0|") + extId + QStringLiteral("||") + uri;
+    if (const auto it = m_extensionTrackMetaCache.constFind(pubKey);
+        it != m_extensionTrackMetaCache.cend()) {
+        const QString albPrefix = QStringLiteral("ext-alb|0|") + extId + QStringLiteral("||");
+        if (auto hint = buildHint(it.value(), /*isPub=*/true, {}, albPrefix)) {
+            return hint;
+        }
+    }
+
+    if (blockedByPinOut != nullptr) {
+        const QString acctPrefix = QStringLiteral("ext-owner|1|") + extId + QLatin1Char('|');
+        const QString uriSuffix = QLatin1Char('|') + uri;
+        for (auto it = m_extensionTrackMetaCache.cbegin(); it != m_extensionTrackMetaCache.cend(); ++it) {
+            if (!it.key().startsWith(acctPrefix) || !it.key().endsWith(uriSuffix)) continue;
+            if (!it.value().artworkRef.isEmpty()) {
+                *blockedByPinOut = true;
+                break;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 void AppCore::rememberExtensionTrackMetadata(const Track &rawTrack)
 {
     if (!rawTrack.hasServiceSource()) return;
+    QVector<Track> batch;
+    batch.push_back(rawTrack);
+    rememberExtensionTrackMetadata(batch, nullptr, /*patchLiveQueue=*/false);
+}
+
+void AppCore::rememberExtensionTrackMetadata(const QVector<Track> &tracks,
+                                             muzaiten::domain::CoreStore *openedCore,
+                                             bool patchLiveQueue)
+{
+    if (tracks.isEmpty()) return;
     const auto routing = serviceRouting();
-    const auto ownerKey = extensionTrackOwnerKey(rawTrack, routing.get());
-    if (!ownerKey || !ownerKey->valid()) return;
-    // The public metadata cache is a Shared destination: title and duration come only
-    // from held public catalogue metadata via the Shared helper, never from row fields.
-    Track::PersistedDisplayFields display;
-    if (ownerKey->isPublic()) {
-        std::optional<muzaiten::domain::CoreStore> core;
-        if (m_selectedHistory) {
-            if (auto opened = muzaiten::domain::CoreStore::open(m_selectedHistory->corePath()))
-                core.emplace(std::move(*opened));
-        }
-        const auto publicLookup = m_extensions ? m_extensions->publicMetadataCacheLookup() : PublicMetadataCacheLookup{};
-        display = sharedExtensionDisplayFields(rawTrack, core ? &*core : nullptr, routing.get(), publicLookup);
-    } else {
-        display = rawTrack.persistedDisplayFields(Track::Destination::Private);
-    }
-    const Track &track = rawTrack;
-    const QString cacheKey = ownerKey->cacheKey();
+    const auto publicLookup = m_extensions ? m_extensions->publicMetadataCacheLookup() : PublicMetadataCacheLookup{};
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    auto &entry = m_extensionTrackMetaCache[cacheKey];
-    bool changed = false;
-    const auto takeStr = [&](QString &dst, const QString &src) {
-        if (!src.isEmpty() && dst != src && (dst.isEmpty() || src.size() > dst.size())) {
-            dst = src;
+
+    std::optional<muzaiten::domain::CoreStore> localCore;
+    muzaiten::domain::CoreStore *corePtr = openedCore;
+    bool coreOpenAttempted = (corePtr != nullptr);
+    const auto ensureCore = [&]() -> muzaiten::domain::CoreStore * {
+        if (!coreOpenAttempted) {
+            coreOpenAttempted = true;
+            if (m_selectedHistory) {
+                if (auto opened = muzaiten::domain::CoreStore::open(m_selectedHistory->corePath())) {
+                    localCore.emplace(std::move(*opened));
+                    corePtr = &*localCore;
+                }
+            }
+        }
+        return corePtr;
+    };
+
+    bool anyTrackChanged = false;
+    bool anyAlbumChanged = false;
+    for (const Track &rawTrack : tracks) {
+        if (!rawTrack.hasServiceSource()) continue;
+        const auto ownerKey = extensionTrackOwnerKey(rawTrack, routing.get());
+        if (!ownerKey || !ownerKey->valid()) continue;
+        // The public metadata cache is a Shared destination: title and duration come only
+        // from held public catalogue metadata via the Shared helper, never from row fields.
+        Track::PersistedDisplayFields display;
+        if (ownerKey->isPublic()) {
+            display = sharedExtensionDisplayFields(rawTrack, ensureCore(), routing.get(), publicLookup);
+        } else {
+            display = rawTrack.persistedDisplayFields(Track::Destination::Private);
+        }
+        const Track &track = rawTrack;
+        const QString cacheKey = ownerKey->cacheKey();
+        auto &entry = m_extensionTrackMetaCache[cacheKey];
+        bool changed = false;
+        const auto takeStr = [&](QString &dst, const QString &src) {
+            if (!src.isEmpty() && dst != src && (dst.isEmpty() || src.size() > dst.size())) {
+                dst = src;
+                changed = true;
+            }
+        };
+        if (entry.title.isEmpty() && !display.title.isEmpty()) { entry.title = display.title; changed = true; }
+        if (entry.artist.isEmpty() && !display.artistName.isEmpty()) { entry.artist = display.artistName; changed = true; }
+        if (entry.album.isEmpty() && !display.albumTitle.isEmpty()) { entry.album = display.albumTitle; changed = true; }
+        takeStr(entry.date, track.date.trimmed());
+        if (entry.durationMs <= 0 && display.durationMs > 0) { entry.durationMs = display.durationMs; changed = true; }
+        if (entry.trackNumber <= 0 && track.trackNumber > 0) { entry.trackNumber = track.trackNumber; changed = true; }
+        if (entry.discNumber <= 0 && track.discNumber > 0) { entry.discNumber = track.discNumber; changed = true; }
+        if (entry.albumKey.isEmpty() && !track.extensionAlbumKey.isEmpty()) { entry.albumKey = track.extensionAlbumKey; changed = true; }
+        if (entry.artistKey.isEmpty() && !track.extensionArtistKey.isEmpty()) { entry.artistKey = track.extensionArtistKey; changed = true; }
+        if (entry.listingId.isEmpty() && !track.extensionListingId.isEmpty()) { entry.listingId = track.extensionListingId; changed = true; }
+        if (track.localCatalogue) {
+            const QString recId = !track.localCatalogue->canonicalRecording.isEmpty()
+                ? track.localCatalogue->canonicalRecording
+                : track.localCatalogue->recording;
+            if (entry.recordingId.isEmpty() && !recId.isEmpty()) { entry.recordingId = recId; changed = true; }
+            if (entry.releaseId.isEmpty() && !track.localCatalogue->release.isEmpty()) {
+                entry.releaseId = track.localCatalogue->release;
+                changed = true;
+            }
+        }
+        if (!track.extensionArtworkRef.isEmpty()
+            && (entry.artworkRef.isEmpty()
+                || (entry.artworkSha256.isEmpty() && !track.extensionArtworkSha256.isEmpty()))) {
+            entry.artworkRef = track.extensionArtworkRef;
+            if (!track.extensionArtworkSha256.isEmpty()) entry.artworkSha256 = track.extensionArtworkSha256;
+            if (track.extensionArtworkWidth > 0) entry.artworkWidth = track.extensionArtworkWidth;
+            if (track.extensionArtworkHeight > 0) entry.artworkHeight = track.extensionArtworkHeight;
             changed = true;
         }
-    };
-    if (entry.title.isEmpty() && !display.title.isEmpty()) { entry.title = display.title; changed = true; }
-    if (entry.artist.isEmpty() && !display.artistName.isEmpty()) { entry.artist = display.artistName; changed = true; }
-    if (entry.album.isEmpty() && !display.albumTitle.isEmpty()) { entry.album = display.albumTitle; changed = true; }
-    takeStr(entry.date, track.date.trimmed());
-    if (entry.durationMs <= 0 && display.durationMs > 0) { entry.durationMs = display.durationMs; changed = true; }
-    if (entry.trackNumber <= 0 && track.trackNumber > 0) { entry.trackNumber = track.trackNumber; changed = true; }
-    if (entry.discNumber <= 0 && track.discNumber > 0) { entry.discNumber = track.discNumber; changed = true; }
-    if (entry.albumKey.isEmpty() && !track.extensionAlbumKey.isEmpty()) { entry.albumKey = track.extensionAlbumKey; changed = true; }
-    if (entry.artistKey.isEmpty() && !track.extensionArtistKey.isEmpty()) { entry.artistKey = track.extensionArtistKey; changed = true; }
-    if (!track.extensionArtworkRef.isEmpty()
-        && (entry.artworkRef.isEmpty()
-            || (entry.artworkSha256.isEmpty() && !track.extensionArtworkSha256.isEmpty()))) {
-        entry.artworkRef = track.extensionArtworkRef;
-        if (!track.extensionArtworkSha256.isEmpty()) entry.artworkSha256 = track.extensionArtworkSha256;
-        if (track.extensionArtworkWidth > 0) entry.artworkWidth = track.extensionArtworkWidth;
-        if (track.extensionArtworkHeight > 0) entry.artworkHeight = track.extensionArtworkHeight;
-        changed = true;
+        if (ownerKey->isPublic() && m_extensions && (!entry.title.isEmpty() || entry.durationMs > 0)) {
+            m_extensions->notePublicTrackMetadata(cacheKey, entry.title, entry.durationMs);
+        }
+        if (changed) {
+            entry.updatedMs = now;
+            anyTrackChanged = true;
+        }
+        if (!track.extensionAlbumKey.isEmpty()) {
+            const QString albCacheKey = extensionAlbumCacheKey(*ownerKey, track.extensionAlbumKey);
+            auto &alb = m_extensionAlbumMetaCache[albCacheKey];
+            bool albChanged = false;
+            if (alb.title.isEmpty() && !display.albumTitle.isEmpty()) { alb.title = display.albumTitle; albChanged = true; }
+            if (!track.date.trimmed().isEmpty()
+                && (alb.date.isEmpty() || track.date.trimmed().size() > alb.date.size())) {
+                alb.date = track.date.trimmed();
+                albChanged = true;
+            }
+            if (!track.extensionArtworkRef.isEmpty()
+                && (alb.artworkRef.isEmpty()
+                    || (alb.artworkSha256.isEmpty() && !track.extensionArtworkSha256.isEmpty()))) {
+                alb.artworkRef = track.extensionArtworkRef;
+                if (!track.extensionArtworkSha256.isEmpty()) alb.artworkSha256 = track.extensionArtworkSha256;
+                if (track.extensionArtworkWidth > 0) alb.artworkWidth = track.extensionArtworkWidth;
+                if (track.extensionArtworkHeight > 0) alb.artworkHeight = track.extensionArtworkHeight;
+                albChanged = true;
+            }
+            if (albChanged) {
+                alb.updatedMs = now;
+                anyAlbumChanged = true;
+            }
+        }
     }
-    if (ownerKey->isPublic() && m_extensions && (!entry.title.isEmpty() || entry.durationMs > 0)) {
-        m_extensions->notePublicTrackMetadata(cacheKey, entry.title, entry.durationMs);
-    }
-    if (changed) {
-        entry.updatedMs = now;
+
+    if (anyTrackChanged) {
         m_extensionMetaCacheDirty = true;
         if (m_extensionTrackMetaCache.size() > 12000) {
             QVector<QPair<qint64, QString>> ages;
@@ -8201,43 +8391,29 @@ void AppCore::rememberExtensionTrackMetadata(const Track &rawTrack)
             }
         }
     }
-    if (!track.extensionAlbumKey.isEmpty()) {
-        const QString albCacheKey = extensionAlbumCacheKey(*ownerKey, track.extensionAlbumKey);
-        auto &alb = m_extensionAlbumMetaCache[albCacheKey];
-        bool albChanged = false;
-        if (alb.title.isEmpty() && !display.albumTitle.isEmpty()) { alb.title = display.albumTitle; albChanged = true; }
-        if (!track.date.trimmed().isEmpty()
-            && (alb.date.isEmpty() || track.date.trimmed().size() > alb.date.size())) {
-            alb.date = track.date.trimmed();
-            albChanged = true;
-        }
-        if (!track.extensionArtworkRef.isEmpty()
-            && (alb.artworkRef.isEmpty()
-                || (alb.artworkSha256.isEmpty() && !track.extensionArtworkSha256.isEmpty()))) {
-            alb.artworkRef = track.extensionArtworkRef;
-            if (!track.extensionArtworkSha256.isEmpty()) alb.artworkSha256 = track.extensionArtworkSha256;
-            if (track.extensionArtworkWidth > 0) alb.artworkWidth = track.extensionArtworkWidth;
-            if (track.extensionArtworkHeight > 0) alb.artworkHeight = track.extensionArtworkHeight;
-            albChanged = true;
-        }
-        if (albChanged) {
-            alb.updatedMs = now;
-            m_extensionMetaCacheDirty = true;
-            if (m_extensionAlbumMetaCache.size() > 4000) {
-                QVector<QPair<qint64, QString>> ages;
-                ages.reserve(m_extensionAlbumMetaCache.size());
-                for (auto it = m_extensionAlbumMetaCache.cbegin(); it != m_extensionAlbumMetaCache.cend(); ++it) {
-                    ages.append({it.value().updatedMs, it.key()});
-                }
-                std::sort(ages.begin(), ages.end());
-                const int drop = static_cast<int>(m_extensionAlbumMetaCache.size()) - 3000;
-                for (int i = 0; i < drop && i < ages.size(); ++i) {
-                    m_extensionAlbumMetaCache.remove(ages.at(i).second);
-                }
+    if (anyAlbumChanged) {
+        m_extensionMetaCacheDirty = true;
+        if (m_extensionAlbumMetaCache.size() > 4000) {
+            QVector<QPair<qint64, QString>> ages;
+            ages.reserve(m_extensionAlbumMetaCache.size());
+            for (auto it = m_extensionAlbumMetaCache.cbegin(); it != m_extensionAlbumMetaCache.cend(); ++it) {
+                ages.append({it.value().updatedMs, it.key()});
+            }
+            std::sort(ages.begin(), ages.end());
+            const int drop = static_cast<int>(m_extensionAlbumMetaCache.size()) - 3000;
+            for (int i = 0; i < drop && i < ages.size(); ++i) {
+                m_extensionAlbumMetaCache.remove(ages.at(i).second);
             }
         }
     }
-    saveExtensionMetadataCache(false);
+    if (anyTrackChanged || anyAlbumChanged) {
+        saveExtensionMetadataCache(false);
+    }
+    if (patchLiveQueue && m_player) {
+        if (m_player->mergeExtensionTrackMetadata(tracks) && m_queueSession) {
+            m_queueSession->scheduleQueueStateSave();
+        }
+    }
 }
 
 void AppCore::rememberExtensionArtworkSha256(const QString &extensionId, const QString &artworkRef,
@@ -8252,12 +8428,27 @@ void AppCore::rememberExtensionArtworkSha256(const QString &extensionId, const Q
     const QString pubAlbPrefix = QStringLiteral("ext-alb|0|") + extensionId + QLatin1Char('|');
     const QString acctAlbPrefix = QStringLiteral("ext-alb|1|") + extensionId + QLatin1Char('|');
     bool cacheChanged = false;
+    QSet<QString> matchedPublicListings;
+    QHash<QString, QSet<QString>> matchedAcctListings;
     for (auto it = m_extensionTrackMetaCache.begin(); it != m_extensionTrackMetaCache.end(); ++it) {
         if (!it.key().startsWith(pubTrackPrefix) && !it.key().startsWith(acctTrackPrefix)) continue;
-        if (it.value().artworkRef == artworkRef && it.value().artworkSha256 != sha256Hex) {
-            it.value().artworkSha256 = sha256Hex;
-            it.value().updatedMs = now;
-            cacheChanged = true;
+        if (it.value().artworkRef == artworkRef) {
+            if (it.value().artworkSha256 != sha256Hex) {
+                it.value().artworkSha256 = sha256Hex;
+                it.value().updatedMs = now;
+                cacheChanged = true;
+            }
+            if (!it.value().listingId.isEmpty()) {
+                if (it.key().startsWith(pubTrackPrefix)) {
+                    matchedPublicListings.insert(it.value().listingId);
+                } else {
+                    const QString rest = it.key().mid(acctTrackPrefix.size());
+                    const qsizetype sep = rest.indexOf(QLatin1Char('|'));
+                    if (sep > 0) {
+                        matchedAcctListings[rest.left(sep)].insert(it.value().listingId);
+                    }
+                }
+            }
         }
     }
     for (auto it = m_extensionAlbumMetaCache.begin(); it != m_extensionAlbumMetaCache.end(); ++it) {
@@ -8274,7 +8465,22 @@ void AppCore::rememberExtensionArtworkSha256(const QString &extensionId, const Q
         const auto &queue = m_player->queue();
         for (const Track &t : queue) {
             if (!t.hasServiceSource()) continue;
-            if (t.extensionArtworkRef != artworkRef || t.extensionArtworkSha256 == sha256Hex) continue;
+            if (t.extensionArtworkSha256 == sha256Hex && !t.extensionArtworkRef.isEmpty()) continue;
+            bool matched = (t.extensionArtworkRef == artworkRef);
+            if (!matched && t.extensionArtworkRef.isEmpty()) {
+                if (const auto hint = lookupCachedExtensionArtwork(t.path, t.extensionConnectionId);
+                    hint && hint->extensionId == extensionId && hint->artworkRef == artworkRef) {
+                    matched = true;
+                } else if (!t.extensionListingId.isEmpty()) {
+                    if (matchedPublicListings.contains(t.extensionListingId)) {
+                        matched = true;
+                    } else if (!t.extensionConnectionId.isEmpty()
+                               && matchedAcctListings.value(t.extensionConnectionId).contains(t.extensionListingId)) {
+                        matched = true;
+                    }
+                }
+            }
+            if (!matched) continue;
             const auto route = routing->routeTrack(t, ServiceRoutingTable::TrackUse::ExtensionAction);
             if (route.status != ServiceRouteResult::Status::Routed || route.extensionId != extensionId) continue;
             const auto ownerKey = extensionTrackOwnerKey(t, routing.get(), &route);
@@ -8282,10 +8488,7 @@ void AppCore::rememberExtensionArtworkSha256(const QString &extensionId, const Q
             Track patch;
             patch.path = ownerKey->uri;
             patch.extensionListing = t.extensionListing;
-            if (!ownerKey->isPublic() && ownerKey->account != ExtensionCatalogue::extensionOwnerAccountToken
-                && ownerKey->account != QLatin1String("media")) {
-                patch.extensionConnectionId = ownerKey->account;
-            }
+            patch.extensionConnectionId = t.extensionConnectionId;
             patch.extensionArtworkRef = artworkRef;
             patch.extensionArtworkSha256 = sha256Hex;
             updatesByKey.insert(*ownerKey, std::move(patch));
@@ -8342,10 +8545,14 @@ void AppCore::hydrateExtensionTracks(QVector<Track> &tracks)
     for (Track &track : tracks) {
         if (!track.hasServiceSource() && track.extensionListingId.isEmpty()) continue;
         if (core) QueueSession::hydrateListingIdentity(*core, *routing, track);
+    }
+    rememberExtensionTrackMetadata(tracks, core ? &*core : nullptr, /*patchLiveQueue=*/false);
+
+    for (Track &track : tracks) {
+        if (!track.hasServiceSource() && track.extensionListingId.isEmpty()) continue;
         const auto route = routing->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
         const auto ownerKey = extensionTrackOwnerKey(track, routing.get(), &route);
         if (!ownerKey || !ownerKey->valid()) continue;
-        rememberExtensionTrackMetadata(track);
         if (const auto it = m_extensionTrackMetaCache.constFind(ownerKey->cacheKey()); it != m_extensionTrackMetaCache.cend()) {
             const auto &m = it.value();
             if ((track.title.isEmpty() || (track.extensionAccountDisplayMask & Track::AccountDisplayTitle))
@@ -8365,6 +8572,7 @@ void AppCore::hydrateExtensionTracks(QVector<Track> &tracks)
             if (track.discNumber <= 0 && m.discNumber > 0) track.discNumber = m.discNumber;
             if (track.extensionAlbumKey.isEmpty() && !m.albumKey.isEmpty()) track.extensionAlbumKey = m.albumKey;
             if (track.extensionArtistKey.isEmpty() && !m.artistKey.isEmpty()) track.extensionArtistKey = m.artistKey;
+            if (track.extensionListingId.isEmpty() && !m.listingId.isEmpty()) track.extensionListingId = m.listingId;
             if (!m.artworkRef.isEmpty()
                 && (track.extensionArtworkRef.isEmpty()
                     || (track.extensionArtworkSha256.isEmpty() && !m.artworkSha256.isEmpty()))) {
@@ -8372,6 +8580,14 @@ void AppCore::hydrateExtensionTracks(QVector<Track> &tracks)
                 if (!m.artworkSha256.isEmpty()) track.extensionArtworkSha256 = m.artworkSha256;
                 if (m.artworkWidth > 0) track.extensionArtworkWidth = m.artworkWidth;
                 if (m.artworkHeight > 0) track.extensionArtworkHeight = m.artworkHeight;
+            }
+        }
+        if (track.extensionArtworkRef.isEmpty()) {
+            if (const auto hint = lookupCachedExtensionArtwork(track.path, track.extensionConnectionId)) {
+                track.extensionArtworkRef = hint->artworkRef;
+                if (track.extensionArtworkSha256.isEmpty() && !hint->artworkSha256.isEmpty()) {
+                    track.extensionArtworkSha256 = hint->artworkSha256;
+                }
             }
         }
         if (!track.extensionAlbumKey.isEmpty()) {
@@ -8390,6 +8606,13 @@ void AppCore::hydrateExtensionTracks(QVector<Track> &tracks)
             }
         }
     }
+    const auto patchLiveQueueOnce = qScopeGuard([this, &tracks]() {
+        if (m_player && !tracks.isEmpty()) {
+            if (m_player->mergeExtensionTrackMetadata(tracks) && m_queueSession) {
+                m_queueSession->scheduleQueueStateSave();
+            }
+        }
+    });
     if (!core) return;
     const auto install = core->installation();
     if (!install || install->listener.empty()) return;
@@ -9455,6 +9678,8 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
             {QStringLiteral("incarnation"), static_cast<qint64>(m_ipcIncarnation)},
             {QStringLiteral("queue_revision"), static_cast<qint64>(m_player ? m_player->queueRevision() : 0)},
             {QStringLiteral("effect_watermark"), static_cast<qint64>(m_ipcEffectWatermark)},
+            {QStringLiteral("telemetry_session_id"), m_runtimeIpcV2 ? m_runtimeIpcV2->telemetrySessionId() : QString{}},
+            {QStringLiteral("debug_telemetry"), m_runtimeIpcV2 ? m_runtimeIpcV2->debugTelemetryEnabled() : false},
         };
         if (const QString gen = ipcStoreGeneration(); !gen.isEmpty()) {
             out.insert(QStringLiteral("generation"), gen);
@@ -9735,7 +9960,8 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
         }
         if (domains.isEmpty()) {
             domains = {QStringLiteral("queue"), QStringLiteral("playback"),
-                       QStringLiteral("milestones"), QStringLiteral("prompts")};
+                       QStringLiteral("milestones"), QStringLiteral("prompts"),
+                       QStringLiteral("telemetry")};
         }
         const quint64 sinceRev = args.contains(QStringLiteral("since_revision"))
             ? static_cast<quint64>(std::max<qint64>(0, args.value(QStringLiteral("since_revision")).toInteger(0)))
