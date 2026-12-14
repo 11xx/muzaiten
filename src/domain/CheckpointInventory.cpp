@@ -3505,7 +3505,7 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
     auto header = object();
     setMember(header, "format", stringValue("mlb"));
     setMember(header, "version", number(1));
-    setMember(header, "draft", number(5));
+    setMember(header, "draft", number(6));
     setMember(header, "profile", stringValue("private"));
     setMember(header, "generation", stringValue(manifest.segments.back().generation));
     setMember(header, "frontier", checkpointFrontier(manifest));

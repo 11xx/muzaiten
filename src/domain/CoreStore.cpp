@@ -294,6 +294,7 @@ const std::vector<std::string_view> &expectedCoreSchemaDefinitions(RowId version
     if (version == fileSummarySchemaVersion) definitions.push_back(fileSummarySchema);
     else if (version >= fileSummaryRadioSchemaVersion) definitions.push_back(fileSummaryRadioSchema);
     if (version >= fileSummaryPendingSchemaVersion) appendRange(fileSummaryPendingSchema);
+    if (version >= artworkIndexSchemaVersion) appendRange(artworkIndexSchema);
     std::sort(definitions.begin(), definitions.end());
     definitions.erase(std::unique(definitions.begin(), definitions.end()), definitions.end());
     return cache.emplace(version, std::move(definitions)).first->second;
@@ -476,7 +477,8 @@ enum class FileState {
     FileSummaryRadio = fileSummaryRadioSchemaVersion,
     ObservationCoordinate = observationCoordinateSchemaVersion,
     FileSummaryPending = fileSummaryPendingSchemaVersion,
-    Draft5Header = draft5HeaderSchemaVersion
+    Draft5Header = draft5HeaderSchemaVersion,
+    ArtworkIndex = artworkIndexSchemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -520,6 +522,7 @@ FileState diskFile(const fs::path &file)
     case observationCoordinateSchemaVersion: return FileState::ObservationCoordinate;
     case fileSummaryPendingSchemaVersion: return FileState::FileSummaryPending;
     case draft5HeaderSchemaVersion: return FileState::Draft5Header;
+    case artworkIndexSchemaVersion: return FileState::ArtworkIndex;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -752,7 +755,7 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
             LEFT JOIN ops_file_summary s ON s.file_rid=c.file_rid AND s.version=c.version
             WHERE s.file_rid IS NULL)");
     }
-    if (version < draft5HeaderSchemaVersion) {
+    if (version < artworkIndexSchemaVersion) {
         std::vector<std::pair<RowId, musicdata::Bytes>> updatedPlaylists;
         {
             Query rows(db, "SELECT playlist_rid,header FROM playlist");
@@ -792,6 +795,51 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
             if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
             write(db, "UPDATE ops_portable_proposal SET header=?3 WHERE playlist_rid=?1 AND digest=?2",
                 entry.playlistRid, musicdata::ByteView(entry.digest), musicdata::ByteView(entry.header));
+        }
+        struct InertHeaderUpdate {
+            musicdata::Bytes digest;
+            RowId seq;
+            musicdata::Bytes header;
+        };
+        std::vector<InertHeaderUpdate> updatedInert;
+        {
+            Query rows(db, "SELECT digest,seq,body FROM ops_portable_inert WHERE kind='header'");
+            while (rows.next()) {
+                if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
+                try {
+                    auto header = musicdata::decodeRecord(rows.bytes(2));
+                    if (normalizeStoredHeaderDraft(header)) {
+                        const auto dig = rows.bytes(0);
+                        updatedInert.push_back({
+                            {dig.begin(), dig.end()},
+                            rows.integer(1),
+                            musicdata::encodeRecord(header),
+                        });
+                    }
+                } catch (const musicdata::CodecError &) {
+                    continue;
+                }
+            }
+        }
+        for (const auto &entry : updatedInert) {
+            if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
+            write(db, "UPDATE ops_portable_inert SET body=?3 WHERE digest=?1 AND seq=?2",
+                musicdata::ByteView(entry.digest), entry.seq, musicdata::ByteView(entry.header));
+        }
+
+        for (const auto *definition : artworkIndexSchema) db.exec(definition);
+        Query artworks(db, R"(SELECT e.rid,e.subject_rid,r.body
+            FROM evidence e
+            JOIN record r ON r.rid=e.rid
+            WHERE e.kind IN ('catalogue-image/1','private-image/1'))");
+        while (artworks.next()) {
+            if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
+            try {
+                const auto body = musicdata::decodeRecord(artworks.bytes(2), CatalogueBatch::maxRecordBytes);
+                indexArtworkEvidence(db, artworks.integer(0), artworks.integer(1), body);
+            } catch (const musicdata::CodecError &) {
+                continue;
+            }
         }
     }
     if (sourceInputsMigrated) db.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
@@ -876,6 +924,7 @@ void initializeCoreSchema(const Database &db, std::string_view generation, std::
     for (const auto *definition : chromaprintMatchSchema) db.exec(definition);
     db.exec(fileSummaryRadioSchema);
     for (const auto *definition : fileSummaryPendingSchema) db.exec(definition);
+    for (const auto *definition : artworkIndexSchema) db.exec(definition);
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     write(db, "INSERT INTO core_meta VALUES(1,?1,?2,?3,0)", generation, listener, origin);
     write(db, "INSERT INTO identity(public_id,required_kind) VALUES(?1,'listener'),(?2,'origin')", listener, origin);
@@ -6404,6 +6453,48 @@ CoreResult<std::vector<std::string>> CoreStore::listingResolvedSubjects(std::str
     });
 }
 
+namespace {
+
+std::optional<std::string> readFileLocatorUnlocked(const Database &sql, int version, std::string_view fileId)
+{
+    if (version >= placementSchemaVersion) {
+        Query placed(sql, R"(SELECT r.absolute_path,p.relative_path FROM identity i
+            JOIN ops_file_placement p ON p.file_rid=i.rid
+            JOIN ops_file_root r ON r.root=p.root
+            WHERE i.public_id=?1 AND p.present=1 LIMIT 1)", fileId);
+        if (placed.next()) {
+            std::string full(placed.text(0));
+            const auto rel = placed.text(1);
+            if (!rel.empty()) {
+                if (!full.empty() && full.back() != '/') full.push_back('/');
+                full.append(rel);
+            }
+            return full;
+        }
+    }
+    Query rec(sql, R"(SELECT r.body FROM identity i JOIN entity e USING(rid) JOIN record r USING(rid)
+        WHERE i.public_id=?1 AND e.kind='file')", fileId);
+    if (!rec.next()) return std::nullopt;
+    const auto body = musicdata::decodeRecord(rec.bytes(0));
+    const auto locator = musicdata::textMember(body, "locator");
+    if (locator.empty()) return std::nullopt;
+    return std::string(locator);
+}
+
+std::string sha256BlobToHex(musicdata::ByteView blob)
+{
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(blob.size() * 2);
+    for (const std::uint8_t b : blob) {
+        hex.push_back(kHex[b >> 4]);
+        hex.push_back(kHex[b & 0x0FU]);
+    }
+    return hex;
+}
+
+} // namespace
+
 CoreResult<std::optional<std::string>> CoreStore::fileLocator(std::string_view fileId) const
 {
     return storeResult([&] {
@@ -6411,28 +6502,7 @@ CoreResult<std::optional<std::string>> CoreStore::fileLocator(std::string_view f
         checkIdentity(fileId, "file");
         std::optional<Transaction> snapshot;
         if (db->writable) snapshot.emplace(db->sql, false);
-        if (db->version >= placementSchemaVersion) {
-            Query placed(db->sql, R"(SELECT r.absolute_path,p.relative_path FROM identity i
-                JOIN ops_file_placement p ON p.file_rid=i.rid
-                JOIN ops_file_root r ON r.root=p.root
-                WHERE i.public_id=?1 AND p.present=1 LIMIT 1)", fileId);
-            if (placed.next()) {
-                std::string full(placed.text(0));
-                const auto rel = placed.text(1);
-                if (!rel.empty()) {
-                    if (!full.empty() && full.back() != '/') full.push_back('/');
-                    full.append(rel);
-                }
-                return std::optional<std::string>(std::move(full));
-            }
-        }
-        Query rec(db->sql, R"(SELECT r.body FROM identity i JOIN entity e USING(rid) JOIN record r USING(rid)
-            WHERE i.public_id=?1 AND e.kind='file')", fileId);
-        if (!rec.next()) return std::optional<std::string>{};
-        const auto body = musicdata::decodeRecord(rec.bytes(0));
-        const auto locator = musicdata::textMember(body, "locator");
-        if (locator.empty()) return std::optional<std::string>{};
-        return std::optional<std::string>(std::string(locator));
+        return readFileLocatorUnlocked(db->sql, db->version, fileId);
     });
 }
 
@@ -6923,6 +6993,125 @@ CoreResult<std::vector<std::string>> CoreStore::localPathsForContentProof(
 CoreResult<std::vector<std::string>> CoreStore::similarCovers(std::string_view artwork, const CoreViewOptions &options) const
 {
     return queryView(options, [&](CoreView &view) { return view.covers(artwork); });
+}
+
+CoreResult<CoreStore::SubjectArtworkResolution> CoreStore::resolveArtworkForSubject(
+    std::string_view recordingId,
+    std::string_view releaseId,
+    bool preferRelease,
+    const CoreViewOptions &options) const
+{
+    return queryView(options, [&](CoreView &view) {
+        if (!recordingId.empty()) checkIdentity(recordingId, "recording");
+        if (!releaseId.empty()) checkIdentity(releaseId, "release");
+
+        SubjectArtworkResolution out;
+
+        const auto appendArtworkRows = [&](RowId artworkRid, const std::string &artworkId,
+                                           std::vector<ResolvedCoreArtwork> &dest,
+                                           std::set<std::pair<std::string, std::string>> &seenPairs) {
+            if (db->version >= artworkIndexSchemaVersion) {
+                Query rows(db->sql, R"(SELECT sha256,width,height,placeholder,palette
+                    FROM ops_artwork_index
+                    WHERE artwork_rid=?1
+                    ORDER BY (placeholder IS NOT NULL) DESC, (palette IS NOT NULL) DESC, evidence_rid DESC)",
+                    artworkRid);
+                while (rows.next()) {
+                    const auto shaView = rows.bytes(0);
+                    if (shaView.size() != 32) continue;
+                    std::string shaHex = sha256BlobToHex(shaView);
+                    if (!seenPairs.emplace(artworkId, shaHex).second) continue;
+                    ResolvedCoreArtwork item;
+                    item.sha256Hex = std::move(shaHex);
+                    if (!rows.null(3)) {
+                        const auto ph = rows.bytes(3);
+                        item.placeholderBytes.assign(ph.begin(), ph.end());
+                    }
+                    if (!rows.null(4)) {
+                        const auto pal = rows.bytes(4);
+                        item.paletteBytes.assign(pal.begin(), pal.end());
+                    }
+                    item.artworkId = artworkId;
+                    item.width = static_cast<int>(rows.integer(1));
+                    item.height = static_cast<int>(rows.integer(2));
+                    dest.push_back(std::move(item));
+                }
+                return;
+            }
+            // Read-only fallback on un-upgraded (< v33) stores.
+            Query rows(db->sql, R"(SELECT r.body FROM evidence e JOIN record r ON r.rid=e.rid
+                WHERE e.subject_rid=?1 AND e.kind IN ('catalogue-image/1','private-image/1')
+                ORDER BY e.rid DESC)", artworkRid);
+            while (rows.next()) {
+                const auto body = musicdata::decodeRecord(rows.bytes(0), CatalogueBatch::maxRecordBytes);
+                const auto *val = musicdata::member(body, "value");
+                const auto *sha = musicdata::get<musicdata::Bytes>(musicdata::member(val, "sha256"));
+                if (!sha || sha->size() != 32) continue;
+                std::string shaHex = sha256BlobToHex(*sha);
+                if (!seenPairs.emplace(artworkId, shaHex).second) continue;
+                ResolvedCoreArtwork item;
+                item.sha256Hex = std::move(shaHex);
+                const auto *sigs = musicdata::member(val, "signatures");
+                if (const auto *ph = musicdata::get<musicdata::Bytes>(musicdata::member(sigs, "placeholder/1")))
+                    item.placeholderBytes = *ph;
+                if (const auto *pal = musicdata::get<musicdata::Bytes>(musicdata::member(sigs, "palette/1")))
+                    item.paletteBytes = *pal;
+                item.artworkId = artworkId;
+                if (const auto *w = musicdata::get<std::uint64_t>(musicdata::member(val, "width")))
+                    item.width = static_cast<int>(*w);
+                if (const auto *h = musicdata::get<std::uint64_t>(musicdata::member(val, "height")))
+                    item.height = static_cast<int>(*h);
+                dest.push_back(std::move(item));
+            }
+        };
+
+        std::set<std::pair<std::string, std::string>> seenDirectPairs;
+        std::vector<std::string> directArtworkOrder;
+        std::set<std::string> seenDirectArtworks;
+
+        const auto collectForSubject = [&](std::string_view subjectId) {
+            if (subjectId.empty()) return;
+            for (const auto &artId : view.depictedArtworks(subjectId)) {
+                const auto artRid = identityRow(db->sql, artId);
+                if (!artRid) continue;
+                if (seenDirectArtworks.insert(artId).second)
+                    directArtworkOrder.push_back(artId);
+                appendArtworkRows(*artRid, artId, out.direct, seenDirectPairs);
+            }
+        };
+
+        if (preferRelease) {
+            collectForSubject(releaseId);
+            collectForSubject(recordingId);
+        } else {
+            collectForSubject(recordingId);
+            collectForSubject(releaseId);
+        }
+
+        if (!recordingId.empty()) {
+            std::set<std::string> seenPaths;
+            for (const auto &src : view.recordingSources(recordingId)) {
+                if (src.kind != RecordingSourceKind::File) continue;
+                if (const auto locator = readFileLocatorUnlocked(db->sql, db->version, src.id);
+                    locator && !locator->empty() && seenPaths.insert(*locator).second) {
+                    out.localFilePaths.push_back(*locator);
+                }
+            }
+        }
+
+        std::set<std::string> seenNeighborArtworks = seenDirectArtworks;
+        std::set<std::pair<std::string, std::string>> seenNeighborPairs = seenDirectPairs;
+        for (const auto &artId : directArtworkOrder) {
+            for (const auto &neighborId : view.covers(artId)) {
+                if (!seenNeighborArtworks.insert(neighborId).second) continue;
+                const auto neighborRid = identityRow(db->sql, neighborId);
+                if (!neighborRid) continue;
+                appendArtworkRows(*neighborRid, neighborId, out.similarNeighbors, seenNeighborPairs);
+            }
+        }
+
+        return out;
+    });
 }
 
 CoreResult<std::vector<CatalogueView>> CoreStore::catalogueViews(std::span<const std::string> subjects,

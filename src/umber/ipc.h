@@ -67,6 +67,8 @@ typedef struct mzt_track {
     char ext_connection_id[128];
     char ext_artwork_ref[256];
     char ext_artwork_sha256[96];
+    char recording_id[128];
+    char release_id[128];
     char preference[16];
     double duration_sec;
     int sample_rate_hz;
@@ -117,6 +119,7 @@ typedef struct mzt_lib_album {
     char representative_dir[512];
     char representative_path[512];
     char artwork_token[96];
+    char release_id[128];
     int track_count;
     int effective_rating; /* -1 = unset, 0..100 */
     int average_rating;   /* -1 = unset, 0..100 */
@@ -224,6 +227,9 @@ typedef struct mzt_art_sync_item {
     const char *artwork_sha256;
     const char *route_id;
     const char *artwork_handle;
+    const char *recording_id;
+    const char *release_id;
+    bool prefer_release;
     bool detail;
     uint64_t serial;
 } mzt_art_sync_item;
@@ -238,7 +244,9 @@ typedef struct mzt_art_entry {
     int16_t delivered_tier;
     int16_t requested_tier;
     int32_t avg_rgb;     /* 24-bit (r << 16) | (g << 8) | b, or -1 if absent */
-    int32_t palette_rgb; /* optional dominant/palette RGB tint, or -1 if absent */
+    int32_t palette_rgb; /* optional dominant/palette RGB tint (from palette/1), or -1 if absent */
+    uint8_t placeholder_bytes[48];
+    uint8_t placeholder_len;
     mzt_art_status status;
     bool opaque;
     bool occupied;
@@ -767,6 +775,8 @@ typedef struct mzt_ext_item {
     char artwork_ref[256];
     char artwork_sha256[96];
     char artwork_handle[64];
+    char recording_id[128];
+    char release_id[128];
     char release_service[48];
     char release_item[48];
     char release_key[128];
@@ -1038,6 +1048,8 @@ typedef struct mzt_ipc_state {
     char current_ext_connection_id[128];
     bool current_is_personal;
     char current_occurrence_id[128];
+    char current_recording_id[128];
+    char current_release_id[128];
     char current_artwork_key[96];
     char current_artwork_path[PATH_MAX];
     bool current_artwork_needs_recheck;

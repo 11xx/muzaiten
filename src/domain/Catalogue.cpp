@@ -321,6 +321,7 @@ void Admission::indexEvidence(RowId rid, const Value &body)
     const auto originRid = origin.empty() ? std::optional<RowId>{} : intern(origin, "origin");
     write(db, "INSERT INTO evidence VALUES(?1,?2,?3,?4)", rid, subject, kind, originRid);
     indexIdentifierEvidence(db, rid, body);
+    indexArtworkEvidence(db, rid, subject, body);
 }
 
 void Admission::indexExtension(RowId rid, const Value &body, std::optional<Digest> anonymous)

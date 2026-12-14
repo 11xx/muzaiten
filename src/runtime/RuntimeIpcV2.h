@@ -4,6 +4,7 @@
 #include "core/Playlist.h"
 #include "core/RuntimeIdentity.h"
 #include "core/Track.h"
+#include "domain/DomainCommands.h"
 #include "extensions/ExtensionArtwork.h"
 #include "extensions/ExtensionCatalogue.h"
 #include "ipc/IpcServer.h"
@@ -24,9 +25,16 @@
 #include <QUuid>
 #include <QVector>
 
+#include <condition_variable>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <thread>
+
+namespace muzaiten::artwork { class ArtworkSignerClient; }
+namespace muzaiten::domain { class CorePath; class CoreStore; }
 
 class AppCore;
 class LibraryReader;
@@ -38,6 +46,7 @@ class QTimer;
 // catalogue routes on the AppCore runtime thread.
 class RuntimeIpcV2 final : public QObject {
     Q_OBJECT
+    friend class RuntimeIpcV2Test;
 
 public:
     struct TrackJsonContext {
@@ -118,6 +127,11 @@ private:
         IpcServer::Reply reply;
         quint64 syncClientId = 0;
         QString syncKey;
+        QString recordingId;
+        QString releaseId;
+        QString listingId;
+        QString corePaletteHex;
+        QString corePlaceholderHex;
     };
 
     struct ArtworkSyncItem {
@@ -141,9 +155,44 @@ private:
         QUuid artworkHandle;
         quint64 catalogueSerial = 0;
         bool catalogueDetail = false;
+        QString recordingId;
+        QString releaseId;
+        QString listingId;
+        bool preferRelease = true;
+        QString corePaletteHex;
+        QString corePlaceholderHex;
         QString negativeCacheKey;
         std::string storeDedupKey;
         std::string ingestDedupKey;
+    };
+
+    struct ArtworkSignJob {
+        enum class Origin : std::uint8_t {
+            LocalSidecar = 0,
+            LocalEmbedded = 1,
+            Extension = 2,
+        };
+        Origin origin = Origin::LocalSidecar;
+        std::string expectedSha256Hex;
+        std::string dedupKey;
+        std::string localSourcePath;
+        std::string audioFilePath;
+        std::vector<std::uint8_t> rawBytes;
+        std::string extensionId;
+        std::string connectionId;
+        std::string artworkRef;
+        std::string listingId;
+        std::string recordingId;
+        std::string releaseId;
+    };
+
+    struct CoreArtworkLookup {
+        bool resolved = false;
+        muzaiten::artwork::ProbeResult warmHit;
+        bool warmHitIsExtension = false;
+        QString fallbackLocalPath;
+        QString paletteHex;
+        QString placeholderHex;
     };
 
     struct DesiredArtworkEntry {
@@ -249,6 +298,21 @@ private:
     bool hasPendingOrActiveHighPriorityArtworkSync() const;
     void syncArtworkSyncDwellTimer();
     void cleanupClientArtworkSync(quint64 clientId);
+
+    CoreArtworkLookup resolveArtworkViaCore(muzaiten::domain::CoreStore *coreReader,
+                                            const QString &recordingId,
+                                            const QString &releaseId,
+                                            bool preferRelease,
+                                            int tier,
+                                            bool allowNowPlaying1024);
+    bool isLibraryScanActive() const;
+    void enqueuePostDeliveryArtworkSigning(ArtworkSignJob job);
+    void artworkSignWorkerLoop(std::shared_ptr<const muzaiten::domain::CorePath> corePath,
+                               QPointer<RuntimeIpcV2> guard);
+    void onSignedArtworkObservationReady(muzaiten::domain::AdmitArtworkObservation obs);
+    void maybeFlushSignedArtworkObservations();
+    void flushSignedArtworkObservationsNow();
+    void shutdownArtworkSigning();
 
     void onCatalogueUpdated(const ExtensionCatalogue::Update &update);
     QJsonObject requestCataloguePage(const QJsonObject &args, ExtensionCatalogue::Query query);
@@ -515,6 +579,22 @@ private:
     QHash<quint64, ClientArtworkSyncState> m_artworkSyncClients;
     QTimer *m_artworkSyncDwellTimer = nullptr;
     QTimer *m_artworkReadyCoalesceTimer = nullptr;
+
+    // Bounded low-priority post-delivery artwork signing & batched Core crystallization.
+    static constexpr std::size_t kMaxArtworkSignQueue = 256;
+    static constexpr int kArtworkObservationFlushDelayMs = 250;
+    static constexpr std::size_t kArtworkObservationImmediateThreshold = 32;
+    mutable std::mutex m_artworkSignMutex;
+    std::condition_variable m_artworkSignCv;
+    std::deque<ArtworkSignJob> m_artworkSignQueue;
+    bool m_artworkSignStopping = false;
+    std::thread m_artworkSignWorker;
+    QSet<QString> m_submittedArtworkSignKeys;
+    std::deque<muzaiten::domain::AdmitArtworkObservation> m_pendingArtworkObservations;
+    QTimer *m_artworkObservationFlushTimer = nullptr;
+    bool m_artworkObservationSubmitInFlight = false;
+    bool m_artworkScanHoldbackOverride = false;
+    std::string m_artworkSignerBinOverride;
 
     // Last observed scan state for library-scan-status.
     std::optional<ScanProgress> m_lastScanProgress;

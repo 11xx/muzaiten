@@ -1212,6 +1212,8 @@ void ArtworkStore::executeLocalResolve(const Job &job, ResolveResult &out)
                 if (rend && fileExistsNonEmpty(joinPath(storeDir_, rend->relPath))) {
                     touchRenditionLocked(alias->contentId, tier, false, nowEpochSeconds());
                     out = makeReadyResult(*rend, false, job.readBytes);
+                    out.localSourceKind = isEmbedded ? LocalArtSourceKind::Embedded : LocalArtSourceKind::Sidecar;
+                    out.localSourcePath = fsPath;
                     return true;
                 }
             }
@@ -1238,6 +1240,10 @@ void ArtworkStore::executeLocalResolve(const Job &job, ResolveResult &out)
         ResolveResult res = materializeOrHitContent(
             contentId, raw, tier, /*isExtensionDelivery=*/false, job.clearEpoch, job.readBytes);
         if (res.status == ResolveStatus::Ready || res.status == ResolveStatus::Superseded) {
+            if (res.status == ResolveStatus::Ready) {
+                res.localSourceKind = isEmbedded ? LocalArtSourceKind::Embedded : LocalArtSourceKind::Sidecar;
+                res.localSourcePath = fsPath;
+            }
             out = std::move(res);
             return true;
         }
@@ -1717,6 +1723,48 @@ ProbeResult ArtworkStore::probeExtension(std::string_view extensionId,
     out.opaque = rend->opaque;
     out.avgRgb = rend->avgRgb;
     return out;
+}
+
+ProbeResult ArtworkStore::probeByContentId(std::string_view sha256Hex,
+                                           int requestedPx,
+                                           bool allowNowPlaying1024) const
+{
+    const std::string lowerSha = toLowerAscii(sha256Hex);
+    if (!isValidSha256Hex(lowerSha)) return {};
+    const int tier = ArtworkSizing::canonicalTier(requestedPx, allowNowPlaying1024);
+
+    std::scoped_lock lock(dbMutex_);
+    if (!persistent_ || db_ == nullptr) return {};
+
+    const auto rend = findRenditionLocked(lowerSha, tier);
+    if (!rend || rend->relPath.empty()) return {};
+    const std::string absPath = joinPath(storeDir_, rend->relPath);
+    if (!fileExistsNonEmpty(absPath)) return {};
+
+    ProbeResult out;
+    out.hit = true;
+    out.path = absPath;
+    out.contentId = rend->contentId;
+    out.tier = rend->tier;
+    out.format = rend->format;
+    out.opaque = rend->opaque;
+    out.avgRgb = rend->avgRgb;
+    return out;
+}
+
+std::vector<std::uint8_t> ArtworkStore::readLocalArtworkSourceBytes(
+    LocalArtSourceKind kind, const std::string &sourcePath)
+{
+    if (sourcePath.empty()) return {};
+    switch (kind) {
+    case LocalArtSourceKind::Sidecar:
+        return readRegularFileBytes(sourcePath, kMaxEncodedFileBytes);
+    case LocalArtSourceKind::Embedded:
+        return extractEmbeddedPictureBytes(sourcePath);
+    case LocalArtSourceKind::None:
+        return {};
+    }
+    return {};
 }
 
 std::size_t ArtworkStore::touchRenditions(std::span<const std::pair<std::string, int>> contentAndTier,

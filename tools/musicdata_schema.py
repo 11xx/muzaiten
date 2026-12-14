@@ -92,7 +92,7 @@ class Cddl:
             self.need("=>")
             return ("", False, self.expression())
         required = not self.eat("?")
-        key = self.take(NAME)
+        key = self.string() if (self.peek() or "").startswith('"') else self.take(NAME)
         self.need(":")
         return (key, required, self.expression())
 
@@ -364,7 +364,7 @@ def generate(archive, output, semantics):
         core = json.load(source.extractfile("schema/registry.json"))
         profile = json.load(source.extractfile("profiles/org.muzaiten/profile.json"))
         services = json.load(source.extractfile("registry/services.json"))
-    if (core["wire"], core["mdm"], core["draft"]) != (1, 1, 5):
+    if (core["wire"], core["mdm"], core["draft"]) != (1, 1, 6):
         raise ValueError("unsupported carrier registry")
     if (profile["name"], profile["version"]) != ("org.muzaiten", 1):
         raise ValueError("unsupported application profile")

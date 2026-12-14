@@ -164,6 +164,7 @@ public:
     void importPortable(QObject *requester, muzaiten::domain::ImportPortable command,
         std::function<void(muzaiten::domain::CoreResult<muzaiten::domain::PortableImportOutcome>)> reply);
     IpcServer           *ipc() const;
+    RuntimeIpcV2        *runtimeIpcV2() const { return m_runtimeIpcV2; }
     void onCoreCatalogueBound();
     void notifyCoreCatalogueChanged();
     void notifyCoreRatingsChanged();

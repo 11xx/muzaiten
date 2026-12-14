@@ -19,7 +19,7 @@ def check(archive, pin, profile_pin, schema_script=None, shapes_inc=None, semant
         raise ValueError("contract pin must declare revision, generation, draft, corpus, and archive digest")
     revision, generation, draft, corpus, archive_pin = lines
     profile = json.loads(profile_pin.read_bytes())
-    if generation != "MDM 1" or draft != "MZT 1 draft 5":
+    if generation != "MDM 1" or draft != "MZT 1 draft 6":
         raise ValueError("unsupported contract pin")
     actual_archive_digest = sha256(archive.read_bytes()).hexdigest()
     if archive_pin != f"archive {actual_archive_digest}":

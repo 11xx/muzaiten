@@ -683,6 +683,31 @@ public:
         std::string_view wholeSha256,
         std::optional<std::tuple<std::string_view, std::int64_t, std::int64_t>> pcmKey = std::nullopt) const;
     CoreResult<std::vector<std::string>> similarCovers(std::string_view artwork, const CoreViewOptions &options = {}) const;
+
+    struct ResolvedCoreArtwork {
+        std::string sha256Hex;
+        musicdata::Bytes placeholderBytes;
+        musicdata::Bytes paletteBytes;
+        std::string artworkId;
+        int width = 0;
+        int height = 0;
+
+        bool operator==(const ResolvedCoreArtwork &) const = default;
+    };
+
+    struct SubjectArtworkResolution {
+        std::vector<ResolvedCoreArtwork> direct;
+        std::vector<std::string> localFilePaths;
+        std::vector<ResolvedCoreArtwork> similarNeighbors;
+
+        bool operator==(const SubjectArtworkResolution &) const = default;
+    };
+
+    CoreResult<SubjectArtworkResolution> resolveArtworkForSubject(
+        std::string_view recordingId,
+        std::string_view releaseId = {},
+        bool preferRelease = true,
+        const CoreViewOptions &options = {}) const;
     CoreResult<std::vector<CatalogueView>> catalogueViews(std::span<const std::string> subjects,
         std::span<const MetadataSource> priorities = {}, const CoreViewOptions &options = {}) const;
 

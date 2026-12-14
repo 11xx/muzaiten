@@ -19,7 +19,7 @@ STRUCTURAL = set("""
 EVIDENCE-SHAPE EVIDENCE-SHAPE--audio-missing-other EVIDENCE-SHAPE--audio-other
 EVIDENCE-SHAPE--audio-overlap_ms EVIDENCE-SHAPE--audio-score EVIDENCE-SHAPE--chromaprint-bytes
 EVIDENCE-SHAPE--contributor-role EVIDENCE-SHAPE--entry-act EVIDENCE-SHAPE--entry-subject
-EVIDENCE-SHAPE--entry-via EVIDENCE-SHAPE--image-digest EVIDENCE-SHAPE--partial-date
+EVIDENCE-SHAPE--entry-via EVIDENCE-SHAPE--image-digest EVIDENCE-SHAPE--legacy-pdq-key EVIDENCE-SHAPE--partial-date
 EVIDENCE-SHAPE--provider-row-annotation EVIDENCE-SHAPE--replaygain-number EVIDENCE-SHAPE--subject
 EXT-RECORD ID-KIND ID-KIND--base-revision ID-KIND--binding-baseline ID-KIND--bundle-cites
 ID-KIND--bundle-section-base-revision ID-KIND--bundle-section-revision ID-KIND--cites
@@ -41,7 +41,7 @@ def identity(prefix, index=1):
 
 
 def header(carrier):
-    body = dict(format=carrier, version=1, draft=5, profile="private")
+    body = dict(format=carrier, version=1, draft=6, profile="private")
     if carrier == "mzt":
         body.update(kind="playlist", playlist=identity("playlist"), revision=identity("revision"))
     else:
@@ -141,6 +141,9 @@ def corpus(fixture, archive, legacy):
         if name.startswith("migration/draft4/") and ext in {"mzt", "mhm", "mlb"}:
             fixture.structure(name, data, "DRAFT-MISMATCH")
             rejected[f"archived draft 4 {ext.upper()}"] += 1
+        if name.startswith("migration/draft5/") and ext in {"mzt", "mhm", "mlb"}:
+            fixture.structure(name, data, "DRAFT-MISMATCH")
+            rejected[f"archived draft 5 {ext.upper()}"] += 1
     for path in sorted(legacy.glob("valid/*/doc.*")):
         if path.suffix in {".mzt", ".mhm", ".mlb"}:
             fixture.structure(path.name, path.read_bytes(), "DRAFT-MISMATCH")

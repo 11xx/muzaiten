@@ -38,6 +38,12 @@ enum class ResolveStatus : std::uint8_t {
     Superseded = 3,
 };
 
+enum class LocalArtSourceKind : std::uint8_t {
+    None = 0,
+    Sidecar = 1,
+    Embedded = 2,
+};
+
 struct ResolveResult {
     ResolveStatus status = ResolveStatus::DefinitiveMissing;
     std::string contentId;
@@ -49,6 +55,8 @@ struct ResolveResult {
     std::uint32_t avgRgb = 0; // 0x00RRGGBB
     std::string path;         // absolute path to rendition file on disk
     bool newlyMaterialized = false;
+    LocalArtSourceKind localSourceKind = LocalArtSourceKind::None;
+    std::string localSourcePath;     // sidecar image path or audio file path (for Embedded)
     std::vector<std::uint8_t> bytes; // populated only when readBytes == true
 };
 
@@ -172,6 +180,14 @@ public:
                                              std::string_view sha256Hex,
                                              int requestedPx,
                                              bool allowNowPlaying1024 = false) const;
+    [[nodiscard]] ProbeResult probeByContentId(std::string_view sha256Hex,
+                                               int requestedPx,
+                                               bool allowNowPlaying1024 = false) const;
+
+    // Reads untouched original local artwork bytes (sidecar image or TagLib
+    // embedded PICTURE) off the display path for post-delivery Core signing.
+    [[nodiscard]] static std::vector<std::uint8_t> readLocalArtworkSourceBytes(
+        LocalArtSourceKind kind, const std::string &sourcePath);
 
     // Batched LRU touch for resident/warm renditions in one SQLite transaction.
     // Returns the number of rendition rows updated.

@@ -150,4 +150,43 @@ std::vector<std::string> CoreView::covers(std::string_view subject)
     return {result.begin(), result.end()};
 }
 
+std::vector<std::string> CoreView::depictedArtworks(std::string_view subject)
+{
+    const auto &group = aliases(AliasRelation::SameAs, subject);
+    std::vector<std::string> members;
+    members.reserve(group.members.size() + 1);
+    members.emplace_back(subject);
+    if (!group.canonical.empty() && group.canonical != subject)
+        members.push_back(group.canonical);
+    for (const auto &m : group.members) {
+        if (m != subject && m != group.canonical)
+            members.push_back(m);
+    }
+
+    std::vector<std::string> ordered;
+    std::set<std::string> seen;
+    for (const auto &memberId : members) {
+        const auto memberRid = identityRow(db, memberId);
+        if (!memberRid) continue;
+        for (const auto &link : links(*memberRid, "depicted-by", LinkDirection::From)) {
+            if (link.state != LinkState::Accepted || !link.to) continue;
+            Query artRow(db, "SELECT i.public_id FROM entity e JOIN identity i ON i.rid=e.rid WHERE e.rid=?1 AND e.kind='artwork'", *link.to);
+            if (!artRow.next()) continue;
+            const std::string primaryArtId(artRow.text(0));
+            const auto &artGroup = aliases(AliasRelation::SameAs, primaryArtId);
+            if (seen.insert(primaryArtId).second) {
+                budget.bytes(primaryArtId.size());
+                ordered.push_back(primaryArtId);
+            }
+            for (const auto &am : artGroup.members) {
+                if (seen.insert(am).second) {
+                    budget.bytes(am.size());
+                    ordered.push_back(am);
+                }
+            }
+        }
+    }
+    return ordered;
+}
+
 }

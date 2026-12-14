@@ -343,7 +343,7 @@ void checkHeader(const Value &body, Carrier carrier)
 {
     require(member(body, "draft"), "DRAFT-ABSENT");
     const auto *draft = std::get_if<std::uint64_t>(&member(body, "draft")->data);
-    require(draft && *draft == 5, "DRAFT-MISMATCH");
+    require(draft && *draft == 6, "DRAFT-MISMATCH");
     const auto profile = textMember(body, "profile");
     require(profile == "private" || profile == "sharing", "HEADER-PROFILE");
     if (const auto *origin = member(body, "origin"); origin && !asText(*origin).empty())

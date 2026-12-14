@@ -349,7 +349,7 @@ TransformReport exportAdapterHistory(const std::filesystem::path &state, const H
     auto header = object();
     setMember(header, "format", stringValue("mhm"));
     setMember(header, "version", Value{std::uint64_t{1}});
-    setMember(header, "draft", Value{std::uint64_t{5}});
+    setMember(header, "draft", Value{std::uint64_t{6}});
     setMember(header, "profile", stringValue("private"));
     setMember(header, "generation", stringValue(TypeId::mint("generation").format()));
     setMember(header, "selection", historyScope(listeners, histories));

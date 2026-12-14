@@ -3729,6 +3729,13 @@ QJsonObject AppCore::ipcStatus() const
             setNonEmpty(trackObj, QStringLiteral("extension_artwork_ref"), cur.extensionArtworkRef);
             setNonEmpty(trackObj, QStringLiteral("extension_artwork_sha256"), cur.extensionArtworkSha256);
             setNonEmpty(trackObj, QStringLiteral("extension_album_key"), cur.extensionAlbumKey);
+            if (cur.localCatalogue) {
+                const QString recId = !cur.localCatalogue->canonicalRecording.isEmpty()
+                    ? cur.localCatalogue->canonicalRecording
+                    : cur.localCatalogue->recording;
+                setNonEmpty(trackObj, QStringLiteral("recording_id"), recId);
+                setNonEmpty(trackObj, QStringLiteral("release_id"), cur.localCatalogue->release);
+            }
             if (cur.extensionLikeStatus == QLatin1String("like")
                 || cur.extensionLikeStatus == QLatin1String("dislike")) {
                 trackObj.insert(QStringLiteral("preference"), cur.extensionLikeStatus);

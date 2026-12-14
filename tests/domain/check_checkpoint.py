@@ -4298,7 +4298,7 @@ def retired_section_extensions(root):
     ]
     playlist_exts.sort(key=lambda r: r["ext"]["kind"])
     full_mlb_rows = [
-        {"header": {"format": "mlb", "version": 1, "draft": 5, "profile": "private",
+        {"header": {"format": "mlb", "version": 1, "draft": 6, "profile": "private",
                     "generation": mlb_gen_1, "origin": "origin_00000000000000000000000001",
                     "created_at": 1000,
                     "coverage": {"current_state": "complete", "causal_history": "partial"},
@@ -4334,7 +4334,7 @@ def retired_section_extensions(root):
                  "about": [orders_rev], "value": "orders-rev-note"}},
     ]
     orders_rows = [
-        {"header": {"format": "mzt", "version": 1, "draft": 5, "profile": "private", "kind": "playlist",
+        {"header": {"format": "mzt", "version": 1, "draft": 6, "profile": "private", "kind": "playlist",
                     "playlist": orders_id, "revision": orders_rev, "name": "Local orders playlist",
                     "origin": "origin_00000000000000000000000001", "history": "orders"}},
         {"recording": {"id": RECORDING, "title": "First Light"}},
@@ -4350,7 +4350,7 @@ def retired_section_extensions(root):
     queue_ext = {"ext": {"kind": "org.example.retired-queue-occ/1", "class": "personal",
                          "about": [queue_occ], "value": "queue-occ-note"}}
     queue_rows = [
-        {"header": {"format": "mzt", "version": 1, "draft": 5, "profile": "private", "kind": "queue",
+        {"header": {"format": "mzt", "version": 1, "draft": 6, "profile": "private", "kind": "queue",
                     "playlist": queue_id, "revision": "revision_00000000000000000000000020",
                     "name": "Imported saved queue", "origin": "origin_00000000000000000000000001"}},
         {"recording": {"id": RECORDING, "title": "First Light"}},
@@ -4419,7 +4419,7 @@ def retired_section_extensions(root):
     # Retire the full-history playlist (via MLB delta), the orders playlist (via
     # UpdatePlaylist), and the saved queue (via RemoveQueueSnapshots), then advance.
     retire_mlb_rows = [
-        {"header": {"format": "mlb", "version": 1, "draft": 5, "profile": "private",
+        {"header": {"format": "mlb", "version": 1, "draft": 6, "profile": "private",
                     "generation": mlb_gen_2, "origin": "origin_00000000000000000000000001",
                     "created_at": 2000,
                     "base": {"generation": mlb_gen_1, "sha256": {"$bytes": full_digest}},
@@ -4777,7 +4777,7 @@ def retired_section_extensions(root):
     # for both two-step and single-command imports.
     retire_source_b_name = "Retired with source-b"
     retire_source_b_rows = [
-        {"header": {"format": "mlb", "version": 1, "draft": 5, "profile": "private",
+        {"header": {"format": "mlb", "version": 1, "draft": 6, "profile": "private",
                     "generation": mlb_gen_3, "origin": "origin_00000000000000000000000001",
                     "created_at": 3000,
                     "base": {"generation": mlb_gen_1, "sha256": {"$bytes": full_digest}},
@@ -4897,7 +4897,7 @@ def retired_section_lineage_and_archive_integrity(root):
         head = {
             "format": "mlb",
             "version": 1,
-            "draft": 5,
+            "draft": 6,
             "profile": "private",
             "generation": gen,
             "origin": "origin_00000000000000000000000001",
@@ -4920,7 +4920,7 @@ def retired_section_lineage_and_archive_integrity(root):
         head = {
             "format": "mhm",
             "version": 1,
-            "draft": 5,
+            "draft": 6,
             "profile": "private",
             "generation": gen,
             "origin": "origin_00000000000000000000000001",
@@ -7249,14 +7249,14 @@ def retired_section_lineage_and_archive_integrity(root):
     # lone-Core inspection, and lone-History inspection.
     f43_mzt_full = make_mzt(
         "f43-mzt-full",
-        {"format": "mzt", "version": 1, "draft": 5, "profile": "private", "kind": "playlist",
+        {"format": "mzt", "version": 1, "draft": 6, "profile": "private", "kind": "playlist",
          "playlist": playlist_id, "revision": rev_2, "name": "Full MZT proposal",
          "origin": "origin_00000000000000000000000001", "history": "full", "sources": [src_a]},
         [rec_row, *full_controls],
     )
     f43_mzt_empty = make_mzt(
         "f43-mzt-empty",
-        {"format": "mzt", "version": 1, "draft": 5, "profile": "private", "kind": "playlist",
+        {"format": "mzt", "version": 1, "draft": 6, "profile": "private", "kind": "playlist",
          "playlist": playlist_id, "revision": rev_99, "name": "Empty MZT proposal",
          "origin": "origin_00000000000000000000000001"},
         [],
@@ -7405,7 +7405,7 @@ def retired_section_lineage_and_archive_integrity(root):
             path_a = base_dir / f"{tag_prefix}-a-{idx}.mlb"
             gen_a = make_id("generation", num_base + 2 * idx)
             head_a = {
-                "format": "mlb", "version": 1, "draft": 5, "profile": "private",
+                "format": "mlb", "version": 1, "draft": 6, "profile": "private",
                 "generation": gen_a, "origin": make_id("origin", 1),
                 "created_at": (num_base + 2 * idx) * 100,
                 "coverage": {"current_state": "complete", "causal_history": "partial"},
@@ -7422,7 +7422,7 @@ def retired_section_lineage_and_archive_integrity(root):
             path_b = base_dir / f"{tag_prefix}-b-{idx}.mlb"
             gen_b = make_id("generation", num_base + 2 * idx + 1)
             head_b = {
-                "format": "mlb", "version": 1, "draft": 5, "profile": "private",
+                "format": "mlb", "version": 1, "draft": 6, "profile": "private",
                 "generation": gen_b, "origin": make_id("origin", 1),
                 "created_at": (num_base + 2 * idx + 1) * 100,
                 "base": {"generation": gen_a, "sha256": {"$bytes": dig_a}},
@@ -7564,7 +7564,7 @@ def retired_section_lineage_and_archive_integrity(root):
         path = base_dir / f"{tag}.mlb"
         gen = make_id("generation", num)
         head = {
-            "format": "mlb", "version": 1, "draft": 5, "profile": "private",
+            "format": "mlb", "version": 1, "draft": 6, "profile": "private",
             "generation": gen, "origin": "origin_00000000000000000000000001",
             "created_at": num * 100,
             "coverage": {"current_state": "complete", "causal_history": "partial"},
@@ -7869,7 +7869,7 @@ def retired_section_lineage_and_archive_integrity(root):
         path = base_dir / f"{tag}.mlb"
         gen = make_id("generation", num)
         head = {
-            "format": "mlb", "version": 1, "draft": 5, "profile": "private",
+            "format": "mlb", "version": 1, "draft": 6, "profile": "private",
             "generation": gen, "origin": "origin_00000000000000000000000001",
             "created_at": num * 100,
             "coverage": {"current_state": "complete", "causal_history": "partial"},
@@ -7969,7 +7969,7 @@ def retired_section_lineage_and_archive_integrity(root):
     f51_act_path = base_dir / "f51-active.mlb"
     f51_act_gen = make_id("generation", 511)
     f51_act_head = {
-        "format": "mlb", "version": 1, "draft": 5, "profile": "private",
+        "format": "mlb", "version": 1, "draft": 6, "profile": "private",
         "generation": f51_act_gen, "origin": "origin_00000000000000000000000001",
         "created_at": 51100,
         "coverage": {"current_state": "complete", "causal_history": "partial"},
@@ -8245,7 +8245,7 @@ def retired_section_lineage_and_archive_integrity(root):
         path = base_dir / f"{tag}.mlb"
         gen = make_id("generation", num)
         head = {
-            "format": "mlb", "version": 1, "draft": 5, "profile": "private",
+            "format": "mlb", "version": 1, "draft": 6, "profile": "private",
             "generation": gen, "origin": "origin_00000000000000000000000001",
             "created_at": num * 100,
             "coverage": {"current_state": "complete", "causal_history": "partial"},
@@ -9657,7 +9657,7 @@ def draft4_stored_headers_migration_and_checkpoint_advance(root):
 
     mzt_a = encode_doc(root / "draft4-mig-a.mzt", "encode-mzt", [
         {"header": {
-            "format": "mzt", "version": 1, "draft": 5, "profile": "private",
+            "format": "mzt", "version": 1, "draft": 6, "profile": "private",
             "playlist": pl_id, "kind": "playlist", "revision": rev_a,
             "name": "Draft 4 migration playlist", "origin": origin_a,
         }},
@@ -9666,7 +9666,7 @@ def draft4_stored_headers_migration_and_checkpoint_advance(root):
     ])
     mzt_b = encode_doc(root / "draft4-mig-b.mzt", "encode-mzt", [
         {"header": {
-            "format": "mzt", "version": 1, "draft": 5, "profile": "private",
+            "format": "mzt", "version": 1, "draft": 6, "profile": "private",
             "playlist": pl_id, "kind": "playlist", "revision": rev_b, "base_revision": base_rev,
             "name": "Competing proposal", "origin": origin_b,
         }},
@@ -9691,15 +9691,16 @@ def draft4_stored_headers_migration_and_checkpoint_advance(root):
             assert prop_rows
             for rid, dig, raw in prop_rows:
                 hdr = decode_cbor(raw)
-                hdr["draft"] = 4
+                hdr["draft"] = 5
                 db.execute(
                     "UPDATE ops_portable_proposal SET header=? WHERE playlist_rid=? AND digest=?",
                     (encode_cbor_value(hdr), rid, dig),
                 )
+            db.execute("DROP TABLE IF EXISTS ops_artwork_index")
             db.execute("PRAGMA user_version=31")
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
-    # Read-only checkpoint advance on the un-upgraded v31 store succeeds and writes Draft 5 headers.
+    # Read-only checkpoint advance on the un-upgraded v31 store succeeds and writes Draft 6 headers.
     first = app.write()
     assert first["published"] and len(first["segments"]) == 1
     assert app.verify(first)["segments"] == first["segments"]
@@ -9709,16 +9710,16 @@ def draft4_stored_headers_migration_and_checkpoint_advance(root):
         if "ext" in r and r["ext"]["kind"] == "org.muzaiten.recovery-portable-order-proposal/1"
         and r["ext"]["value"].get("record") == "header"
     ]
-    assert prop_headers and all(h["draft"] == 5 for h in prop_headers), prop_headers
+    assert prop_headers and all(h["draft"] == 6 for h in prop_headers), prop_headers
 
-    # Writable open upgrades schema 31 -> 32 and rewrites stored Draft 4 headers to Draft 5.
+    # Writable open upgrades schema 31 -> 33 and rewrites stored Draft 4 & Draft 5 headers to Draft 6.
     app.call("append")
     with closing(sqlite3.connect(f"{core_db.as_uri()}?mode=ro", uri=True)) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (32,)
+        assert db.execute("PRAGMA user_version").fetchone() == (33,)
         for (raw,) in db.execute("SELECT header FROM playlist").fetchall():
-            assert decode_cbor(raw)["draft"] == 5
+            assert decode_cbor(raw)["draft"] == 6
         for (raw,) in db.execute("SELECT header FROM ops_portable_proposal").fetchall():
-            assert decode_cbor(raw)["draft"] == 5
+            assert decode_cbor(raw)["draft"] == 6
 
     second = app.write()
     assert second["published"] and len(second["segments"]) == 2
@@ -9756,8 +9757,8 @@ def prior_draft_recovery_checkpoint_rollover(root):
         old_seg = point(first)
         old_seg_path = app.files(first)[0]
         rows = [r for r in app.dump(first) if "trailer" not in r]
-        assert rows[0]["header"]["draft"] == 5
-        rows[0]["header"]["draft"] = 4
+        assert rows[0]["header"]["draft"] == 6
+        rows[0]["header"]["draft"] = 5
         payload = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode()
         draft4_sha = run(caller, old_seg_path, "unused", "encode-mlb", input_bytes=payload).strip()
         manifest_path = ns / "current.cbor"
@@ -9796,7 +9797,7 @@ def prior_draft_recovery_checkpoint_rollover(root):
         assert point(fresh)["generation"] != old_seg["generation"]
         assert app.verify(fresh)["segments"] == fresh["segments"]
         fresh_rows = app.dump(fresh)
-        assert records(fresh_rows, "header")[0]["draft"] == 5
+        assert records(fresh_rows, "header")[0]["draft"] == 6
         assert old_seg_path.read_bytes() == draft4_seg_bytes
         retained_manifest = ns / (old_seg["generation"] + ".cbor")
         assert retained_manifest.exists() and retained_manifest.read_bytes() == manifest_bytes

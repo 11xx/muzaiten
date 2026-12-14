@@ -561,7 +561,7 @@ LegacyPreparedRecords Converter::run()
     auto stage = std::make_unique<PortableStage>([&](RecordVisitor &sink) {
         visitor = &sink;
         sink.begin(Carrier::Mlb);
-        emitRecord(Header, fields({{"format", text("mlb")}, {"draft", number(5)}, {"version", number(1)},
+        emitRecord(Header, fields({{"format", text("mlb")}, {"draft", number(6)}, {"version", number(1)},
             {"origin", text(origin)}, {"generation", text(generation)}, {"profile", text("private")},
             {"inventory", fields({{"listeners", array({text(listener)})}, {"collections", array({})},
                 {"histories", array({})}, {"playlists", array({})}})},

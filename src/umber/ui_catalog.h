@@ -41,6 +41,8 @@ typedef struct mzt_cat_track {
     char ext_connection_id[128];
     char ext_artwork_ref[256];
     char ext_artwork_sha256[96];
+    char recording_id[128];
+    char release_id[128];
     char preference[16];
     double duration_sec;
     int rating; /* -1 = unrated in runtime data, otherwise 0..100 */
@@ -64,6 +66,7 @@ typedef struct mzt_cat_album {
     char sample_path[512];
     char representative_dir[512];
     char artwork_token[96];
+    char release_id[128];
     char edition_badge[32];
     int track_count;
     int avg_rating; /* -1 = unrated in runtime data, otherwise 0..100 */
@@ -621,6 +624,7 @@ static inline void cat_rebuild_ex(mzt_catalog *cat, const mzt_ipc_state *ipc,
                 cat_copy(da->sample_path, sizeof(da->sample_path), sa->representative_path);
                 cat_copy(da->representative_dir, sizeof(da->representative_dir), sa->representative_dir);
                 cat_copy(da->artwork_token, sizeof(da->artwork_token), sa->artwork_token);
+                cat_copy(da->release_id, sizeof(da->release_id), sa->release_id);
                 da->track_count = sa->track_count;
                 if (sa->effective_rating >= 0) {
                     da->avg_rating = sa->effective_rating;
@@ -705,6 +709,8 @@ static inline void cat_rebuild_ex(mzt_catalog *cat, const mzt_ipc_state *ipc,
                 cat_copy(dt->ext_connection_id, sizeof(dt->ext_connection_id), st->ext_connection_id);
                 cat_copy(dt->ext_artwork_ref, sizeof(dt->ext_artwork_ref), st->ext_artwork_ref);
                 cat_copy(dt->ext_artwork_sha256, sizeof(dt->ext_artwork_sha256), st->ext_artwork_sha256);
+                cat_copy(dt->recording_id, sizeof(dt->recording_id), st->recording_id);
+                cat_copy(dt->release_id, sizeof(dt->release_id), st->release_id);
                 cat_copy(dt->preference, sizeof(dt->preference), st->preference);
                 dt->duration_sec = st->duration_sec;
                 int base_r = st->effective_rating >= 0 ? st->effective_rating : 0;
@@ -738,6 +744,8 @@ static inline void cat_rebuild_ex(mzt_catalog *cat, const mzt_ipc_state *ipc,
                 cat_copy(dst->ext_connection_id, sizeof(dst->ext_connection_id), src->ext_connection_id);
                 cat_copy(dst->ext_artwork_ref, sizeof(dst->ext_artwork_ref), src->ext_artwork_ref);
                 cat_copy(dst->ext_artwork_sha256, sizeof(dst->ext_artwork_sha256), src->ext_artwork_sha256);
+                cat_copy(dst->recording_id, sizeof(dst->recording_id), src->recording_id);
+                cat_copy(dst->release_id, sizeof(dst->release_id), src->release_id);
                 dst->duration_sec = src->duration_sec;
                 int def_r = 80;
                 int def_tn = (int)i + 1;

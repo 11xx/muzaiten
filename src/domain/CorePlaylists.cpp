@@ -120,7 +120,7 @@ Value encodeOrder(const Order &order, const Order &previous, const std::map<std:
 void publishRevision(const Database &db, RowId row, Value &header, std::string_view revision,
     std::string_view history, std::uint64_t now, bool retire)
 {
-    setMember(header, "draft", number(5));
+    setMember(header, "draft", number(6));
     setMember(header, "history", stringValue(history));
     setMember(header, "profile", stringValue("private"));
     eraseMember(header, "projection");
@@ -292,7 +292,7 @@ Value newPlaylistHeader(std::string_view id, std::string_view kind, const Create
     auto header = object();
     setMember(header, "format", stringValue("mzt"));
     setMember(header, "version", number(1));
-    setMember(header, "draft", number(5));
+    setMember(header, "draft", number(6));
     setMember(header, "profile", stringValue("private"));
     setMember(header, "playlist", stringValue(id));
     setMember(header, "kind", stringValue(kind));
@@ -647,7 +647,7 @@ bool refinePortableOrder(const Database &db, const Database &stage, RowId playli
         changed = true;
     }
     if (!changed) return false;
-    setMember(held, "draft", number(5));
+    setMember(held, "draft", number(6));
     setMember(held, "profile", stringValue("private"));
     eraseMember(held, "projection");
     checkRecordShape(Header, held, Carrier::Mzt, ValueProfile::Muzaiten);
@@ -2321,8 +2321,8 @@ try {
 
 bool normalizeStoredHeaderDraft(Value &header)
 {
-    if (const auto *draft = get<std::uint64_t>(member(header, "draft")); draft && *draft == 4) {
-        setMember(header, "draft", number(5));
+    if (const auto *draft = get<std::uint64_t>(member(header, "draft")); draft && (*draft == 4 || *draft == 5)) {
+        setMember(header, "draft", number(6));
         return true;
     }
     return false;
@@ -2988,7 +2988,7 @@ void mergeRetiredHistoricalContext(const Database &db, std::int64_t playlistRow,
     }
 
     if (!mergedSources.empty() && mergedSources.size() != initialSourceCount) {
-        setMember(heldHeader, "draft", number(5));
+        setMember(heldHeader, "draft", number(6));
         setMember(heldHeader, "sources", Value{std::move(mergedSources)});
         checkRecordShape(Header, heldHeader, Carrier::Mzt, ValueProfile::Muzaiten);
         write(db, "UPDATE playlist SET header=?2 WHERE playlist_rid=?1", row, encodeRecord(heldHeader));
@@ -3888,6 +3888,7 @@ void preserveRetiredInertContext(const Database &db, RowId row, std::string_view
             if (kind == Header || kind == Section) {
                 activeCapture = false;
                 auto hdr = decodeRecord(raw);
+                if (kind == Header) normalizeStoredHeaderDraft(hdr);
                 const auto *retFlag = get<bool>(member(hdr, "retired"));
                 if (textMember(hdr, "playlist") != playlistId || (retFlag && *retFlag)) continue;
                 if (hasProposalSegment && Query(db, R"(SELECT 1 FROM ops_portable_proposal_segment

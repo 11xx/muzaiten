@@ -1431,7 +1431,7 @@ set_tests_properties(test_runtime_ipc_client PROPERTIES
 )
 
 add_executable(test_runtime_ipc_v2 test_runtime_ipc_v2.cpp)
-add_dependencies(test_runtime_ipc_v2 muzaiten-runtime)
+add_dependencies(test_runtime_ipc_v2 muzaiten-runtime muzaiten-artwork-signer)
 target_include_directories(test_runtime_ipc_v2 PRIVATE ../src)
 target_link_libraries(test_runtime_ipc_v2 PRIVATE testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core Qt6::Core Qt6::Network Qt6::Sql Qt6::Test PkgConfig::TAGLIB)
 target_compile_features(test_runtime_ipc_v2 PRIVATE cxx_std_26)
@@ -1442,7 +1442,7 @@ add_test(NAME test_runtime_ipc_v2 COMMAND test_runtime_ipc_v2)
 # The end-to-end cases start separate legacy and Core runtimes and wait for clean shutdown.
 set_tests_properties(test_runtime_ipc_v2 PROPERTIES
     TIMEOUT 150
-    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=$<TARGET_FILE:muzaiten-runtime>;MUZAITEN_DEMO_SILENT_AUDIO=1"
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=$<TARGET_FILE:muzaiten-runtime>;MUZAITEN_ARTWORK_SIGNER_BIN=$<TARGET_FILE:muzaiten-artwork-signer>;MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
 # Cross the compact-page threshold so that the first scan cannot rely on
@@ -1597,6 +1597,43 @@ target_link_libraries(test_local_catalogue_browse_scale PRIVATE testlib::runtime
 target_compile_features(test_local_catalogue_browse_scale PRIVATE cxx_std_26)
 add_test(NAME test_local_catalogue_browse_scale COMMAND test_local_catalogue_browse_scale
     highMetadataBrowseInvariants rejectTrailingEvidence)
+
+add_executable(test_artwork_signatures
+    test_artwork_signatures.cpp
+    ../src/features/ArtworkPdq.cpp
+    ../src/features/ArtworkSignatures.cpp
+)
+set_target_properties(test_artwork_signatures PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+target_include_directories(test_artwork_signatures PRIVATE ../src)
+if(PNG_FOUND)
+    target_link_libraries(test_artwork_signatures PRIVATE PNG::PNG)
+    target_compile_definitions(test_artwork_signatures PRIVATE MUZAITEN_HAS_LIBPNG=1)
+endif()
+target_compile_features(test_artwork_signatures PRIVATE cxx_std_26)
+target_compile_options(test_artwork_signatures PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+)
+add_test(NAME test_artwork_signatures COMMAND test_artwork_signatures)
+
+add_executable(test_artwork_signer
+    test_artwork_signer.cpp
+    ../src/features/ArtworkPdq.cpp
+    ../src/features/ArtworkSignatures.cpp
+)
+add_dependencies(test_artwork_signer muzaiten-artwork-signer)
+set_target_properties(test_artwork_signer PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+target_include_directories(test_artwork_signer PRIVATE ../src)
+target_link_libraries(test_artwork_signer PRIVATE muzaiten_artwork_engine PkgConfig::SODIUM pthread)
+target_compile_features(test_artwork_signer PRIVATE cxx_std_26)
+target_compile_options(test_artwork_signer PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+)
+muzaiten_require_qt_free(test_artwork_signer "")
+add_test(NAME test_artwork_signer COMMAND test_artwork_signer)
+set_tests_properties(test_artwork_signer PROPERTIES
+    TIMEOUT 30
+    ENVIRONMENT "MUZAITEN_ARTWORK_SIGNER_BIN=$<TARGET_FILE:muzaiten-artwork-signer>"
+)
 
 add_subdirectory(p4)
 

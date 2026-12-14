@@ -749,6 +749,7 @@ set(MUZAITEN_SQL_SOURCES src/db/SqlUtil.cpp src/db/WalCheckpointer.cpp)
 set(MUZAITEN_FEATURES_SOURCES
     src/features/AnalysisSource.cpp
     src/features/ArtworkPdq.cpp
+    src/features/ArtworkSignatures.cpp
     src/features/FeatureStore.cpp
     src/features/FeatureStoreLock.cpp
     src/features/FeatureStoreProvenance.cpp
@@ -1357,9 +1358,10 @@ function(muzaiten_require_qt_free target visited)
 endfunction()
 
 # Pure Qt-free C++20 artwork engine (content-addressed file store + SQLite WAL
-# index + explicit mutex-guarded priority worker pool).
+# index + explicit mutex-guarded priority worker pool + sandboxed signer client).
 add_library(muzaiten_artwork_engine STATIC
     src/artwork/ArtworkEncoder.cpp
+    src/artwork/ArtworkSignerClient.cpp
     src/artwork/ArtworkStore.cpp
 )
 set_target_properties(muzaiten_artwork_engine PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
@@ -1394,6 +1396,23 @@ if(GIF_FOUND)
     target_compile_definitions(muzaiten_artwork_engine PRIVATE MUZAITEN_HAVE_GIF=1)
 endif()
 muzaiten_require_qt_free(muzaiten_artwork_engine "")
+
+# Sandboxed Qt-free artwork signature subprocess (scalar stb_image 2.30 + Draft 6
+# pdq/2, placeholder/1, palette/1). Compiles sources directly without creating a
+# new STATIC_LIBRARY target.
+add_executable(muzaiten-artwork-signer
+    src/artwork/SignerMain.cpp
+    src/features/ArtworkPdq.cpp
+    src/features/ArtworkSignatures.cpp
+)
+set_target_properties(muzaiten-artwork-signer PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+target_include_directories(muzaiten-artwork-signer PRIVATE src third_party/stb)
+target_compile_features(muzaiten-artwork-signer PRIVATE cxx_std_26)
+target_compile_options(muzaiten-artwork-signer PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+)
+target_link_libraries(muzaiten-artwork-signer PRIVATE PkgConfig::SODIUM)
+muzaiten_require_qt_free(muzaiten-artwork-signer "")
 
 add_library(muzaiten_artwork STATIC ${MUZAITEN_ARTWORK_SOURCES})
 muzaiten_configure_library(muzaiten_artwork)
@@ -1645,7 +1664,7 @@ include(GNUInstallDirs)
 include(cmake/HanNotices.cmake)
 muzaiten_install_han_notices("${CMAKE_CURRENT_SOURCE_DIR}" "${Python3_EXECUTABLE}")
 
-install(TARGETS muzaiten muzaiten-runtime muzaiten-umber
+install(TARGETS muzaiten muzaiten-runtime muzaiten-artwork-signer muzaiten-umber
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 # The standalone playlist-import helper (convert/youtube subcommands). Deployed

@@ -39,6 +39,7 @@ public:
     PreferredIdentifier preferred(std::string_view subject, std::span<const std::string> namespaces,
         std::span<const std::string> keys);
     std::vector<std::string> covers(std::string_view subject);
+    std::vector<std::string> depictedArtworks(std::string_view subject);
     binding::RecordingPreview recordingBinding(const binding::RecordingBucket &bucket, std::uint64_t frontier);
 
 
@@ -80,5 +81,6 @@ void checkRatingPolicy(const ActiveRatingPolicy &policy);
 void installViewIndexes(const Database &db);
 void indexIdentifierLink(const Database &db, RowId key, std::string_view literal);
 void indexIdentifierEvidence(const Database &db, RowId evidence, const musicdata::Value &body);
+void indexArtworkEvidence(const Database &db, RowId evidence, RowId artworkRid, const musicdata::Value &body);
 
 }

@@ -403,15 +403,41 @@ struct AdmitAcoustIdCandidates {
 };
 
 struct AdmitArtworkObservation {
+    enum class SourceKind {
+        Account,    // private-image/1: source = { account: { service, key } }
+        Catalogue,  // catalogue-image/1: { service, key } with listing attribution.ref (falls back to Account if listing is empty)
+        Embedded,   // private-image/1: source = { embedded: { file, picture? } }
+        Sidecar,    // private-image/1: source = { sidecar: { locator } }
+        Url,        // private-image/1: source = { url }
+    };
+
+    // Subject linkage: links depicted-by to `release` when non-empty, falling back to `recording`.
     std::string recording;
+    std::string release = {};
+
+    SourceKind sourceKind = SourceKind::Account;
     std::string service;
     std::string artworkKey;
+    std::string listing = {};
+    std::string embeddedFile = {};
+    std::optional<std::uint32_t> embeddedPicture = {};
+    std::string sidecarLocator = {};
+    std::string url = {};
+
     std::array<std::uint8_t, 32> sha256{};
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     std::string format;
     std::array<std::uint8_t, 33> pdq{};
+    bool hasPdq = true;
+    musicdata::Bytes placeholder = {};
+    musicdata::Bytes palette = {};
     std::int64_t at = 0;
+};
+
+struct AdmitArtworkObservations {
+    static constexpr std::size_t maxBatchSize = 64;
+    std::vector<AdmitArtworkObservation> observations;
 };
 
 struct AdmitListingChromaprint {
@@ -431,7 +457,7 @@ struct CoreCommand {
         BeginFileScan, UpdateFilePlacements, CompleteFileCapture, DeferFileCapture, ClearPendingFileCaptures, FinishFileScan, ApplyFileBindings, StageFileBindingRestore,
         EditLocalRating, ChangeRatingIntent, ResolveRatingDifference, SplitRatingBinding, PlaylistCommand, QueueCommand, EditRadioAnnotations,
         ProposeListingLink, ReconcileLegacyIdentities, AdmitAdHocLocalFile, AdmitFileChromaprint, AdmitAudioMatch, ResolveAudioMatch,
-        AdmitAuthorityResolution, AdmitAcoustIdCandidates, AdmitArtworkObservation, AdmitListingChromaprint> body;
+        AdmitAuthorityResolution, AdmitAcoustIdCandidates, AdmitArtworkObservation, AdmitArtworkObservations, AdmitListingChromaprint> body;
     std::optional<std::uint64_t> expectedFrontier;
     std::optional<QueueRevision::Fence> queueRevision = {};
 };
@@ -475,6 +501,7 @@ struct CoreCommandOutcome {
     std::vector<std::string> occurrenceIds = {};
     std::optional<LinkProposalOutcome> linkProposal = {};
     std::optional<std::string> evidenceId = {};
+    std::vector<std::string> evidenceIds = {};
     std::optional<AudioMatchOutcome> audioMatch = {};
     std::optional<AuthorityResolutionOutcome> authorityResolution = {};
     bool playlistChanged = false; // live notification, excluded from receipts

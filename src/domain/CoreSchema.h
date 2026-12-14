@@ -37,7 +37,25 @@ inline constexpr int fileSummaryRadioSchemaVersion = 29;
 inline constexpr int observationCoordinateSchemaVersion = 30;
 inline constexpr int fileSummaryPendingSchemaVersion = 31;
 inline constexpr int draft5HeaderSchemaVersion = 32;
-inline constexpr int schemaVersion = draft5HeaderSchemaVersion;
+inline constexpr int artworkIndexSchemaVersion = 33;
+inline constexpr int schemaVersion = artworkIndexSchemaVersion;
+
+inline constexpr const char *artworkIndexSchema[] = {
+    R"(CREATE TABLE ops_artwork_index(
+        evidence_rid INTEGER PRIMARY KEY,
+        artwork_rid INTEGER NOT NULL,
+        sha256 BLOB NOT NULL,
+        width INTEGER NOT NULL DEFAULT 0,
+        height INTEGER NOT NULL DEFAULT 0,
+        pdq2 BLOB,
+        placeholder BLOB,
+        palette BLOB,
+        source_kind TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+    ))",
+    "CREATE INDEX idx_ops_artwork_sha256 ON ops_artwork_index(sha256)",
+    "CREATE INDEX idx_ops_artwork_artwork ON ops_artwork_index(artwork_rid)",
+};
 
 inline constexpr const char *fileSummaryPendingSchema[] = {
     R"(CREATE TABLE ops_file_summary_pending(

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "ipc.h"
 #include "ui_catalogue_cache.h"
+#include "ui_icons.h"
 #include "json.h"
 
 #include <SDL3/SDL.h>
@@ -1657,6 +1658,8 @@ static void parse_track_navigation(const mzt_json *obj, mzt_track_navigation *ou
         out->radio = (mzt_extension_session){0};
 }
 
+static mzt_art_entry *art_cache_find_mut(mzt_ipc_state *s, const char *req_key);
+
 static void parse_track_obj(const mzt_json *obj, int fallback_idx, mzt_track *out) {
     memset(out, 0, sizeof(*out));
     out->effective_rating = -1;
@@ -1692,6 +1695,10 @@ static void parse_track_obj(const mzt_json *obj, int fallback_idx, mzt_track *ou
     copy_str(out->ext_artwork_ref, sizeof(out->ext_artwork_ref), ear);
     copy_str(out->ext_artwork_sha256, sizeof(out->ext_artwork_sha256),
              mzt_json_str(mzt_json_get(obj, "extension_artwork_sha256"), ""));
+    copy_str(out->recording_id, sizeof(out->recording_id),
+             mzt_json_str(mzt_json_get(obj, "recording_id"), ""));
+    copy_str(out->release_id, sizeof(out->release_id),
+             mzt_json_str(mzt_json_get(obj, "release_id"), ""));
     copy_str(out->preference, sizeof(out->preference), mzt_json_str(mzt_json_get(obj, "preference"), ""));
 
     out->duration_sec = mzt_json_num(mzt_json_get(obj, "duration"), 0.0);
@@ -2036,6 +2043,8 @@ static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mz
         s->current_rating = -1;
         s->current_preference[0] = '\0';
         s->current_occurrence_id[0] = '\0';
+        s->current_recording_id[0] = '\0';
+        s->current_release_id[0] = '\0';
         s->duration_sec = 0.0;
         s->elapsed_sec = 0.0;
         s->has_timebase = false;
@@ -2047,6 +2056,21 @@ static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mz
         s->current_artwork_path[0] = '\0';
         s->current_artwork_needs_recheck = false;
         s->current_track_gen++;
+        mzt_art_entry *cur_e = art_cache_find_mut(s, "__current__");
+        if (cur_e != NULL) {
+            cur_e->status = MZT_ART_NONE;
+            cur_e->path[0] = '\0';
+            cur_e->content_id[0] = '\0';
+            cur_e->delivered_tier = 0;
+            cur_e->requested_tier = 0;
+            cur_e->avg_rgb = -1;
+            cur_e->palette_rgb = -1;
+            cur_e->placeholder_len = 0U;
+            cur_e->opaque = false;
+            cur_e->damage_checked = false;
+            cur_e->needs_recheck = false;
+            cur_e->last_check_ms = 0.0;
+        }
     } else if (cf_artwork) {
         s->current_artwork_needs_recheck = true;
     }
@@ -2275,6 +2299,16 @@ static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mz
         const char *ecid = mzt_json_str(mzt_json_get(tr, "extension_connection_id"), NULL);
         if (ecid != NULL) copy_str(s->current_ext_connection_id, sizeof(s->current_ext_connection_id), ecid);
         else if (track_changed) s->current_ext_connection_id[0] = '\0';
+
+        const char *rec_id = mzt_json_str(mzt_json_get(tr, "recording_id"), NULL);
+        if (rec_id == NULL) rec_id = mzt_json_str(mzt_json_get(status_obj, "recording_id"), NULL);
+        if (rec_id != NULL) copy_str(s->current_recording_id, sizeof(s->current_recording_id), rec_id);
+        else if (track_changed) s->current_recording_id[0] = '\0';
+
+        const char *rel_id = mzt_json_str(mzt_json_get(tr, "release_id"), NULL);
+        if (rel_id == NULL) rel_id = mzt_json_str(mzt_json_get(status_obj, "release_id"), NULL);
+        if (rel_id != NULL) copy_str(s->current_release_id, sizeof(s->current_release_id), rel_id);
+        else if (track_changed) s->current_release_id[0] = '\0';
 
         const mzt_json *j_pers = mzt_json_get(tr, "personal");
         if (j_pers == NULL) j_pers = mzt_json_get(tr, "is_personal");
@@ -2712,6 +2746,8 @@ static void apply_lib_albums_reply(mzt_ipc *c, const pending_req *pr, const mzt_
                  mzt_json_str(mzt_json_get(it, "representative_path"), ""));
         copy_str(dst->artwork_token, sizeof(dst->artwork_token),
                  mzt_json_str(mzt_json_get(it, "artwork_token"), ""));
+        copy_str(dst->release_id, sizeof(dst->release_id),
+                 mzt_json_str(mzt_json_get(it, "release_id"), ""));
         dst->track_count = (int)mzt_json_i64(mzt_json_get(it, "track_count"), 0);
         dst->effective_rating = parse_optional_rating(it, "effective_rating");
         dst->average_rating = parse_optional_rating(it, "average_rating");
@@ -3134,6 +3170,66 @@ static int32_t parse_rgb_json(const mzt_json *v) {
     return -1;
 }
 
+static int hex_nibble_val(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+    if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+    return -1;
+}
+
+static bool parse_hex_bytes(const char *s, uint8_t *out, size_t max_bytes, size_t *out_len) {
+    if (out_len != NULL) *out_len = 0U;
+    if (s == NULL || out == NULL || max_bytes == 0U) return false;
+    size_t slen = strlen(s);
+    if (slen == 0U || (slen & 1U) != 0U) return false;
+    size_t n = slen / 2U;
+    if (n > max_bytes) return false;
+    for (size_t i = 0U; i < n; ++i) {
+        int hi = hex_nibble_val(s[i * 2U]);
+        int lo = hex_nibble_val(s[i * 2U + 1U]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = (uint8_t)(((unsigned int)hi << 4) | (unsigned int)lo);
+    }
+    if (out_len != NULL) *out_len = n;
+    return true;
+}
+
+static int32_t parse_palette_json(const mzt_json *v) {
+    if (v == NULL) return -1;
+    if (v->type == MZT_JSON_STRING) {
+        const char *s = mzt_json_str(v, "");
+        uint8_t raw[48];
+        size_t raw_len = 0U;
+        if (parse_hex_bytes(s, raw, sizeof(raw), &raw_len)) {
+            uint8_t r = 0U, g = 0U, b = 0U;
+            if (mzt_palette1_dominant_rgb(raw, raw_len, &r, &g, &b)) {
+                return ((int32_t)r << 16) | ((int32_t)g << 8) | (int32_t)b;
+            }
+        }
+    }
+    return parse_rgb_json(v);
+}
+
+static void parse_placeholder_json(const mzt_json *v, uint8_t out_bytes[48],
+                                   uint8_t *out_len, int32_t *out_legacy_rgb) {
+    if (out_len != NULL) *out_len = 0U;
+    if (out_legacy_rgb != NULL) *out_legacy_rgb = -1;
+    if (v == NULL) return;
+    if (v->type == MZT_JSON_STRING) {
+        const char *s = mzt_json_str(v, "");
+        uint8_t raw[64];
+        size_t raw_len = 0U;
+        if (parse_hex_bytes(s, raw, sizeof(raw), &raw_len) &&
+            raw_len >= 6U && raw_len <= 48U &&
+            mzt_placeholder1_validate(raw, raw_len)) {
+            if (out_bytes != NULL) memcpy(out_bytes, raw, raw_len);
+            if (out_len != NULL) *out_len = (uint8_t)raw_len;
+            return;
+        }
+    }
+    if (out_legacy_rgb != NULL) *out_legacy_rgb = parse_rgb_json(v);
+}
+
 int mzt_artwork_canonical_tier(int phys_px, bool allow_1024) {
     if (phys_px <= 64) return 64;
     if (phys_px <= 128) return 128;
@@ -3224,6 +3320,7 @@ bool mzt_ipc_artwork_apply_result_ex(mzt_ipc *c, const char *req_key, const char
         e->opaque = false;
         e->avg_rgb = -1;
         e->palette_rgb = -1;
+        e->placeholder_len = 0U;
     }
     return true;
 }
@@ -3377,12 +3474,20 @@ static void apply_artwork_reply(mzt_ipc *c, const pending_req *pr, const mzt_jso
     int rtier = ok ? (int)mzt_json_i64(mzt_json_get(msg, "tier"), 0) : 0;
     bool ropaque = ok && mzt_json_bool(mzt_json_get(msg, "opaque"), false);
     int32_t ravg_rgb = -1;
+    int32_t rpal_rgb = -1;
+    uint8_t rph_bytes[48];
+    uint8_t rph_len = 0U;
+    int32_t rph_rgb = -1;
     if (ok) {
         const mzt_json *jrgb = mzt_json_get(msg, "avg_rgb");
         if (jrgb != NULL) {
             int64_t v = mzt_json_i64(jrgb, -1);
             if (v >= 0 && v <= 0xFFFFFFLL) ravg_rgb = (int32_t)v;
         }
+        rpal_rgb = parse_palette_json(mzt_json_get(msg, "palette"));
+        parse_placeholder_json(mzt_json_get(msg, "placeholder"), rph_bytes, &rph_len, &rph_rgb);
+        if (ravg_rgb < 0 && rph_rgb >= 0) ravg_rgb = rph_rgb;
+        if (rpal_rgb < 0 && rph_rgb >= 0) rpal_rgb = rph_rgb;
     }
     double now = ipc_now_ms();
 
@@ -3406,6 +3511,16 @@ static void apply_artwork_reply(mzt_ipc *c, const pending_req *pr, const mzt_jso
     bool known_path = e != NULL && strcmp(e->path, rpath) == 0;
     bool applied = mzt_ipc_artwork_apply_result_ex(c, pr->aux_key, rkey, st_str, hit, rpath, rw, rh,
                                                    cid, rtier, ropaque, ravg_rgb, now);
+    if (applied) {
+        e = art_cache_find_mut(s, pr->aux_key);
+        if (e != NULL) {
+            if (rpal_rgb >= 0) e->palette_rgb = rpal_rgb;
+            if (rph_len > 0U) {
+                memcpy(e->placeholder_bytes, rph_bytes, rph_len);
+                e->placeholder_len = rph_len;
+            }
+        }
+    }
     if (!ok && applied) {
         e = art_cache_find_mut(s, pr->aux_key);
         if (e != NULL) {
@@ -3457,8 +3572,11 @@ static bool apply_artwork_sync_items(mzt_ipc *c, const mzt_json *arr, uint64_t r
         int rh = (int)mzt_json_i64(mzt_json_get(it, "height"), 0);
         bool ropaque = mzt_json_bool(mzt_json_get(it, "opaque"), false);
         int32_t ravg_rgb = parse_rgb_json(mzt_json_get(it, "avg_rgb"));
-        int32_t rpal_rgb = parse_rgb_json(mzt_json_get(it, "palette"));
-        int32_t rph_rgb = parse_rgb_json(mzt_json_get(it, "placeholder"));
+        int32_t rpal_rgb = parse_palette_json(mzt_json_get(it, "palette"));
+        uint8_t rph_bytes[48];
+        uint8_t rph_len = 0U;
+        int32_t rph_rgb = -1;
+        parse_placeholder_json(mzt_json_get(it, "placeholder"), rph_bytes, &rph_len, &rph_rgb);
         if (ravg_rgb < 0 && rph_rgb >= 0) ravg_rgb = rph_rgb;
         if (rpal_rgb < 0 && rph_rgb >= 0) rpal_rgb = rph_rgb;
 
@@ -3471,6 +3589,11 @@ static bool apply_artwork_sync_items(mzt_ipc *c, const mzt_json *arr, uint64_t r
         int prev_tier = before != NULL ? (int)before->delivered_tier : 0;
         int32_t prev_rgb = before != NULL ? before->avg_rgb : -1;
         int32_t prev_pal = before != NULL ? before->palette_rgb : -1;
+        uint8_t prev_ph_len = before != NULL ? before->placeholder_len : 0U;
+        uint8_t prev_ph_bytes[48];
+        if (prev_ph_len > 0U && before != NULL) {
+            memcpy(prev_ph_bytes, before->placeholder_bytes, prev_ph_len);
+        }
         char prev_path[384];
         char prev_cid[65];
         if (before != NULL) {
@@ -3513,6 +3636,13 @@ static bool apply_artwork_sync_items(mzt_ipc *c, const mzt_json *arr, uint64_t r
                     e->palette_rgb = rpal_rgb;
                     any_changed = true;
                 }
+                if (rph_len > 0U &&
+                    (e->placeholder_len != rph_len ||
+                     memcmp(e->placeholder_bytes, rph_bytes, rph_len) != 0)) {
+                    memcpy(e->placeholder_bytes, rph_bytes, rph_len);
+                    e->placeholder_len = rph_len;
+                    any_changed = true;
+                }
                 if (cid[0] != '\0' && strcmp(e->content_id, cid) != 0) {
                     copy_str(e->content_id, sizeof(e->content_id), cid);
                 }
@@ -3528,10 +3658,18 @@ static bool apply_artwork_sync_items(mzt_ipc *c, const mzt_json *arr, uint64_t r
         mzt_art_entry *after = art_cache_find_mut(s, key);
         if (after != NULL) {
             if (rpal_rgb >= 0) after->palette_rgb = rpal_rgb;
+            if (rph_len > 0U) {
+                memcpy(after->placeholder_bytes, rph_bytes, rph_len);
+                after->placeholder_len = rph_len;
+            }
+            bool ph_changed = (after->placeholder_len != prev_ph_len) ||
+                              (after->placeholder_len > 0U &&
+                               memcmp(after->placeholder_bytes, prev_ph_bytes, after->placeholder_len) != 0);
             if (after->status != prev_status ||
                 (int)after->delivered_tier != prev_tier ||
                 after->avg_rgb != prev_rgb ||
                 after->palette_rgb != prev_pal ||
+                ph_changed ||
                 strcmp(after->path, prev_path) != 0 ||
                 strcmp(after->content_id, prev_cid) != 0) {
                 any_changed = true;
@@ -6042,6 +6180,10 @@ static void parse_ext_item(const mzt_json *it, int row_index, uint64_t serial, m
         copy_str(dst->artwork_handle, sizeof(dst->artwork_handle),
                  mzt_json_str(mzt_json_get(art, "handle"), ""));
     }
+    copy_str(dst->recording_id, sizeof(dst->recording_id),
+             mzt_json_str(mzt_json_get(it, "recording_id"), ""));
+    copy_str(dst->release_id, sizeof(dst->release_id),
+             mzt_json_str(mzt_json_get(it, "release_id"), ""));
 }
 
 static void collect_ext_components(mzt_ipc_state *s, const mzt_json *comps,
@@ -10711,6 +10853,17 @@ bool mzt_ipc_artwork_sync(mzt_ipc *c, int idle_ms,
         }
         if (it->force_check) {
             jbuf_append_raw(&jb, ",\"force_check\":true");
+        }
+        if (it->recording_id != NULL && it->recording_id[0] != '\0') {
+            jbuf_append_raw(&jb, ",\"recording_id\":");
+            jbuf_append_quoted(&jb, it->recording_id);
+        }
+        if (it->release_id != NULL && it->release_id[0] != '\0') {
+            jbuf_append_raw(&jb, ",\"release_id\":");
+            jbuf_append_quoted(&jb, it->release_id);
+        }
+        if (it->prefer_release) {
+            jbuf_append_raw(&jb, ",\"prefer_release\":true");
         }
         if (it->source == MZT_ART_SRC_LOCAL) {
             const char *fp = (it->file_path != NULL && it->file_path[0] != '\0')

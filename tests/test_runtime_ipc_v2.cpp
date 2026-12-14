@@ -1,6 +1,9 @@
 #include "app/AppCore.h"
 #include "app/AppPaths.h"
 #include "app/StoreGeneration.h"
+#include "artwork/ArtworkEncoder.h"
+#include "artwork/ArtworkSignerClient.h"
+#include "artwork/ArtworkStore.h"
 #include "core/MediaRef.h"
 #include "core/MetadataBlob.h"
 #include "core/Track.h"
@@ -22,6 +25,7 @@
 #include "player/PlayerCore.h"
 #include "projections/CatalogueCompiler.h"
 #include "runtime/RuntimeHost.h"
+#include "runtime/RuntimeIpcV2.h"
 #include "scanner/ArtworkCodec.h"
 #include "scanner/ArtworkImage.h"
 #include "scrobble/ListenHistoryStore.h"
@@ -919,6 +923,8 @@ private slots:
     void draft5EntryProvenanceMarksAnd64KiBComment();
     void catalogueSilentEvictionEmitsEventAndRetainsTombstone();
     void artworkSyncDwellAdmissionAndCoalescedReadyPush();
+    void artworkCoreCrossServiceResolutionPrecedence();
+    void artworkPostDeliverySigningAndScanHoldback();
 };
 
 void RuntimeIpcV2Test::umberActorsAcrossDedupExpiry()
@@ -8469,6 +8475,559 @@ void RuntimeIpcV2Test::artworkSyncDwellAdmissionAndCoalescedReadyPush()
     const QJsonObject shutdownRep = admin.request(u"runtime-shutdown"_s, {{u"wait"_s, true}});
     QVERIFY(shutdownRep.value(u"ok"_s).toBool());
     QVERIFY(shutdownRep.value(u"clean"_s).toBool());
+}
+
+namespace {
+
+bool writeGradientCoverPng(const QString &path, int w, int h, int seed, QByteArray *bytesOut = nullptr)
+{
+    muzaiten::artwork::RawImage img;
+    img.width = w;
+    img.height = h;
+    img.format = muzaiten::artwork::PixelFormat::Rgb888;
+    img.pixels.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 3);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const std::size_t i = (static_cast<std::size_t>(y) * static_cast<std::size_t>(w)
+                                   + static_cast<std::size_t>(x)) * 3;
+            img.pixels[i] = static_cast<std::uint8_t>(((x * 255) / std::max(1, w - 1) + seed * 31) & 255);
+            img.pixels[i + 1] = static_cast<std::uint8_t>(((y * 255) / std::max(1, h - 1) + seed * 53) & 255);
+            img.pixels[i + 2] = static_cast<std::uint8_t>((((x ^ y) * 7) + seed * 97) & 255);
+        }
+    }
+    const auto png = muzaiten::artwork::encodePng(img, 3);
+    if (png.empty()) return false;
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+    const QByteArray raw(reinterpret_cast<const char *>(png.data()), static_cast<qsizetype>(png.size()));
+    if (bytesOut != nullptr) *bytesOut = raw;
+    return file.write(raw) == raw.size();
+}
+
+std::vector<std::uint8_t> makeGradientCoverJpegBytes(int w, int h, int seed)
+{
+    muzaiten::artwork::RawImage img;
+    img.width = w;
+    img.height = h;
+    img.format = muzaiten::artwork::PixelFormat::Rgb888;
+    img.pixels.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 3);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const std::size_t i = (static_cast<std::size_t>(y) * static_cast<std::size_t>(w)
+                                   + static_cast<std::size_t>(x)) * 3;
+            img.pixels[i] = static_cast<std::uint8_t>(((x * 255) / std::max(1, w - 1) + seed * 31) & 255);
+            img.pixels[i + 1] = static_cast<std::uint8_t>(((y * 255) / std::max(1, h - 1) + seed * 53) & 255);
+            img.pixels[i + 2] = static_cast<std::uint8_t>((((x ^ y) * 7) + seed * 97) & 255);
+        }
+    }
+    return muzaiten::artwork::encodeJpeg(img, 256, 88);
+}
+
+QJsonObject findSyncResultByKey(const QJsonObject &reply, const QString &key)
+{
+    for (const QJsonValue &v : reply.value(QStringLiteral("results")).toArray()) {
+        const QJsonObject obj = v.toObject();
+        if (obj.value(QStringLiteral("key")).toString() == key) return obj;
+    }
+    return {};
+}
+
+} // namespace
+
+void RuntimeIpcV2Test::artworkCoreCrossServiceResolutionPrecedence()
+{
+    using namespace Qt::StringLiterals;
+    using namespace muzaiten::domain;
+    using namespace muzaiten::musicdata;
+
+    RuntimeFixture fx;
+    QVERIFY(fx.seedCore(/*publishSelection=*/true));
+    QVERIFY(fx.corePath.has_value());
+
+    // Album One has cover1 (gradient seed 1); Album Two starts with NO cover.
+    QByteArray cover1Bytes;
+    const QString cover1Path = QDir(fx.album1Dir).filePath(u"cover.png"_s);
+    QVERIFY(writeGradientCoverPng(cover1Path, 160, 160, 1, &cover1Bytes));
+    const QString cover1Sha = QString::fromLatin1(
+        QCryptographicHash::hash(cover1Bytes, QCryptographicHash::Sha256).toHex());
+
+    // Add two extra albums (Album Three & Album Four) that will be scanned into Core
+    // and then removed from disk to simulate retired/unmatched Core-only releases!
+    const QString album3Dir = QDir(fx.mediaDir).filePath(u"ArtistGamma/AlbumThree"_s);
+    const QString album4Dir = QDir(fx.mediaDir).filePath(u"ArtistDelta/AlbumFour"_s);
+    QVERIFY(QDir().mkpath(album3Dir));
+    QVERIFY(QDir().mkpath(album4Dir));
+    const QString track5Path = QDir(album3Dir).filePath(u"01-sim.wav"_s);
+    const QString track6Path = QDir(album4Dir).filePath(u"01-miss.wav"_s);
+    QVERIFY(writeTaggedWav(track5Path, "SimTrack", "Artist Gamma", "Artist Gamma", "Album Three", "2023", "1/1", 1500, 0x55));
+    QVERIFY(writeTaggedWav(track6Path, "MissTrack", "Artist Delta", "Artist Delta", "Album Four", "2024", "1/1", 1500, 0x66));
+
+    // Start Inline Core runtime so we share the exact Core owner cleanly.
+    fx.selectEndpoint();
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto priorGen = qgetenv("MUZAITEN_STORE_GENERATION");
+    const auto restoreRoot = qScopeGuard([&] {
+        if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+        if (priorGen.isNull()) qunsetenv("MUZAITEN_STORE_GENERATION");
+        else qputenv("MUZAITEN_STORE_GENERATION", priorGen);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+    qputenv("MUZAITEN_STORE_GENERATION", "selected");
+
+    const auto parsedGen = GenerationId::parse(fx.coreGeneration.toStdString());
+    QVERIFY(parsedGen.has_value());
+    RuntimeHost runtime(RuntimeHost::Mode::Inline);
+    runtime.start(StoreGeneration::select(), *parsedGen);
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isReady(), 10000);
+    AppCore *coreApp = runtime.inlineRuntime();
+    QVERIFY(coreApp != nullptr);
+    RuntimeIpcV2 *ipc = coreApp->runtimeIpcV2();
+    QVERIFY(ipc != nullptr);
+
+    JsonIpcClient client;
+    QVERIFY(client.connectTo(fx.socketPath));
+    QVERIFY(client.request(u"hello"_s, {{u"client_id"_s, u"core-art-prec"_s}}).value(u"ok"_s).toBool());
+
+    // Scan local library into Core so all four albums have real recording_*/file_* entities.
+    QVERIFY(client.request(u"library-scan-start"_s).value(u"ok"_s).toBool());
+    QVERIFY(QTest::qWaitFor([&] {
+        const QJsonObject st = client.request(u"library-scan-status"_s);
+        return st.value(u"ok"_s).toBool() && !st.value(u"running"_s).toBool()
+            && st.value(u"last_outcome"_s).isObject()
+            && st.value(u"pending_fill_count"_s).toInt() == 0;
+    }, 15000));
+
+    // Verify Runtime JSON payloads emit recording_id (and release_id when held) for Core-backed tracks.
+    QString rec1, rel1, rec3, rec5, rec6;
+    QVERIFY(QTest::qWaitFor([&] {
+        const QJsonObject tracksRep = client.request(u"library-tracks"_s);
+        for (const QJsonValue &v : tracksRep.value(u"tracks"_s).toArray()) {
+            const QJsonObject t = v.toObject();
+            const QString title = t.value(u"title"_s).toString();
+            if (title == u"Aurora"_s) {
+                rec1 = t.value(u"recording_id"_s).toString();
+                rel1 = t.value(u"release_id"_s).toString();
+            }
+            if (title == u"Cobalt"_s) rec3 = t.value(u"recording_id"_s).toString();
+            if (title == u"SimTrack"_s) rec5 = t.value(u"recording_id"_s).toString();
+            if (title == u"MissTrack"_s) rec6 = t.value(u"recording_id"_s).toString();
+        }
+        return rec1.startsWith(u"recording_"_s) && rec3.startsWith(u"recording_"_s)
+            && rec5.startsWith(u"recording_"_s) && rec6.startsWith(u"recording_"_s);
+    }, 10000));
+
+    // Remove Album Three & Album Four files from disk so they act as retired Core-only tracks.
+    QVERIFY(QFile::remove(track5Path));
+    QVERIFY(QFile::remove(track6Path));
+
+    // 1. Trigger cold display of Album One via artwork-sync (critical -> immediate admission).
+    client.clearEvents();
+    const QJsonObject coldSync = client.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{QJsonObject{
+            {u"key"_s, u"alb1"_s},
+            {u"source"_s, u"local"_s},
+            {u"priority"_s, u"critical"_s},
+            {u"tier"_s, 256},
+            {u"file_path"_s, fx.track1Path},
+            {u"directory"_s, fx.album1Dir},
+            {u"recording_id"_s, rec1},
+            {u"release_id"_s, rel1},
+        }}},
+    });
+    QVERIFY(coldSync.value(u"ok"_s).toBool());
+    QJsonObject alb1Ready;
+    QVERIFY(client.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(u"type"_s).toString() != u"artwork-ready"_s) return false;
+        for (const QJsonValue &v : ev.value(u"items"_s).toArray()) {
+            const QJsonObject it = v.toObject();
+            if (it.value(u"key"_s).toString() == u"alb1"_s && it.value(u"status"_s).toString() == u"ready"_s) {
+                alb1Ready = it;
+                return true;
+            }
+        }
+        return false;
+    }, 5000));
+    QCOMPARE(alb1Ready.value(u"content_id"_s).toString(), cover1Sha);
+
+    // Wait for async post-delivery signing -> batched AdmitArtworkObservations to crystallize into Core!
+    CoreStore::SubjectArtworkResolution crystallized;
+    QVERIFY(QTest::qWaitFor([&] {
+        const auto core = CoreStore::openReusableReader(*fx.corePath);
+        if (!core) return false;
+        const auto res = core->resolveArtworkForSubject(rec1.toStdString(), rel1.toStdString(), true);
+        if (!res || res->direct.empty()) return false;
+        crystallized = *res;
+        return res->direct.front().sha256Hex == cover1Sha.toStdString()
+            && !res->direct.front().paletteBytes.empty()
+            && !res->direct.front().placeholderBytes.empty();
+    }, 8000));
+
+    // 2. Retired/unmatched "core:<rec1>" row hits Core depicted-by sha256 in ArtworkStore synchronously
+    //    AND returns palette + placeholder hex!
+    const QJsonObject coreDirectRep = client.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{QJsonObject{
+            {u"key"_s, u"core:"_s + rec1},
+            {u"source"_s, u"local"_s},
+            {u"priority"_s, u"viewport"_s},
+            {u"tier"_s, 256},
+            {u"recording_id"_s, rec1},
+        }}},
+    });
+    QVERIFY(coreDirectRep.value(u"ok"_s).toBool());
+    const QJsonObject coreDirectItem = findSyncResultByKey(coreDirectRep, u"core:"_s + rec1);
+    QCOMPARE(coreDirectItem.value(u"status"_s).toString(), u"ready"_s);
+    QCOMPARE(coreDirectItem.value(u"content_id"_s).toString(), cover1Sha);
+    QVERIFY(!coreDirectItem.value(u"palette"_s).toString().isEmpty());
+    QVERIFY(!coreDirectItem.value(u"placeholder"_s).toString().isEmpty());
+
+    // 3. Local file's own art ALWAYS beats Core!
+    //    Put a distinct cover2 in Album Two, warm it, then ask artwork-sync for Album Two
+    //    while passing recording_id = rec1 (whose Core art is cover1).
+    QByteArray cover2Bytes;
+    const QString cover2Path = QDir(fx.album2Dir).filePath(u"cover.png"_s);
+    QVERIFY(writeGradientCoverPng(cover2Path, 160, 160, 7, &cover2Bytes));
+    const QString cover2Sha = QString::fromLatin1(
+        QCryptographicHash::hash(cover2Bytes, QCryptographicHash::Sha256).toHex());
+    QVERIFY(cover2Sha != cover1Sha);
+
+    client.clearEvents();
+    QVERIFY(client.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{QJsonObject{
+            {u"key"_s, u"alb2-warm"_s},
+            {u"source"_s, u"local"_s},
+            {u"priority"_s, u"critical"_s},
+            {u"tier"_s, 256},
+            {u"file_path"_s, fx.track3Path},
+            {u"directory"_s, fx.album2Dir},
+        }}},
+    }).value(u"ok"_s).toBool());
+    QVERIFY(client.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(u"type"_s).toString() != u"artwork-ready"_s) return false;
+        for (const QJsonValue &v : ev.value(u"items"_s).toArray()) {
+            const QJsonObject it = v.toObject();
+            if (it.value(u"key"_s).toString() == u"alb2-warm"_s && it.value(u"status"_s).toString() == u"ready"_s) {
+                return true;
+            }
+        }
+        return false;
+    }, 5000));
+
+    const QJsonObject localWinsRep = client.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{QJsonObject{
+            {u"key"_s, u"alb2-vs-core"_s},
+            {u"source"_s, u"local"_s},
+            {u"priority"_s, u"viewport"_s},
+            {u"tier"_s, 256},
+            {u"file_path"_s, fx.track3Path},
+            {u"directory"_s, fx.album2Dir},
+            {u"recording_id"_s, rec1},
+        }}},
+    });
+    QVERIFY(localWinsRep.value(u"ok"_s).toBool());
+    const QJsonObject localWinsItem = findSyncResultByKey(localWinsRep, u"alb2-vs-core"_s);
+    QCOMPARE(localWinsItem.value(u"status"_s).toString(), u"ready"_s);
+    QCOMPARE(localWinsItem.value(u"content_id"_s).toString(), cover2Sha);
+
+    // 4. Core 1-hop similar-cover fallback:
+    //    Sign a JPEG-reencoded copy of cover1 (different sha256, PDQ-close!) and admit it
+    //    for retired Core recording rec5 (not in ArtworkStore). Requesting "core:<rec5>" must
+    //    traverse similar-cover -> cover1 in ArtworkStore and return "ready" with cover1Sha!
+    const auto simJpegBytes = makeGradientCoverJpegBytes(160, 160, 1);
+    QVERIFY(!simJpegBytes.empty());
+    muzaiten::artwork::ArtworkSignerClient signer;
+    const auto simSigned = signer.sign(simJpegBytes);
+    QVERIFY2(simSigned.ok, simSigned.error.c_str());
+    QVERIFY(simSigned.sha256Hex != cover1Sha.toStdString());
+
+    const auto missJpegBytes = makeGradientCoverJpegBytes(160, 160, 42);
+    const auto missSigned = signer.sign(missJpegBytes);
+    QVERIFY2(missSigned.ok, missSigned.error.c_str());
+    signer.shutdown();
+
+    const std::string simRecId = rec5.toStdString();
+    const std::string missRecId = rec6.toStdString();
+    {
+        AdmitArtworkObservation simObs;
+        simObs.recording = simRecId;
+        simObs.sourceKind = AdmitArtworkObservation::SourceKind::Account;
+        simObs.service = "test-ext";
+        simObs.artworkKey = "sim-cover-key";
+        simObs.sha256 = simSigned.sha256;
+        simObs.width = simSigned.width;
+        simObs.height = simSigned.height;
+        simObs.format = simSigned.format;
+        simObs.pdq = simSigned.pdq2;
+        simObs.hasPdq = simSigned.hasPdq && simSigned.pdqBalanced;
+        simObs.placeholder = simSigned.placeholder;
+        simObs.palette = simSigned.palette;
+        simObs.at = QDateTime::currentMSecsSinceEpoch();
+
+        AdmitArtworkObservation missObs;
+        missObs.recording = missRecId;
+        missObs.sourceKind = AdmitArtworkObservation::SourceKind::Account;
+        missObs.service = "test-ext";
+        missObs.artworkKey = "miss-cover-key";
+        missObs.sha256 = missSigned.sha256;
+        missObs.width = missSigned.width;
+        missObs.height = missSigned.height;
+        missObs.format = missSigned.format;
+        missObs.pdq = missSigned.pdq2;
+        missObs.hasPdq = missSigned.hasPdq && missSigned.pdqBalanced;
+        missObs.placeholder = missSigned.placeholder;
+        missObs.palette = missSigned.palette;
+        missObs.at = QDateTime::currentMSecsSinceEpoch();
+
+        ipc->onSignedArtworkObservationReady(std::move(simObs));
+        ipc->onSignedArtworkObservationReady(std::move(missObs));
+        ipc->flushSignedArtworkObservationsNow();
+        QVERIFY(QTest::qWaitFor([&] {
+            const auto core = CoreStore::openReusableReader(*fx.corePath);
+            if (!core) return false;
+            const auto simRes = core->resolveArtworkForSubject(simRecId, {}, true);
+            const auto missRes = core->resolveArtworkForSubject(missRecId, {}, true);
+            return simRes && !simRes->direct.empty() && !simRes->similarNeighbors.empty()
+                && missRes && !missRes->direct.empty();
+        }, 8000));
+    }
+
+    const QString simKey = u"core:"_s + rec5;
+    const QString missKey = u"core:"_s + rec6;
+    const QJsonObject simAndMissRep = client.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{
+            QJsonObject{
+                {u"key"_s, simKey},
+                {u"source"_s, u"local"_s},
+                {u"priority"_s, u"viewport"_s},
+                {u"tier"_s, 256},
+                {u"recording_id"_s, rec5},
+            },
+            QJsonObject{
+                {u"key"_s, missKey},
+                {u"source"_s, u"local"_s},
+                {u"priority"_s, u"viewport"_s},
+                {u"tier"_s, 256},
+                {u"recording_id"_s, rec6},
+            },
+        }},
+    });
+    QVERIFY(simAndMissRep.value(u"ok"_s).toBool());
+    const QJsonObject simItem = findSyncResultByKey(simAndMissRep, simKey);
+    QCOMPARE(simItem.value(u"status"_s).toString(), u"ready"_s);
+    QCOMPARE(simItem.value(u"content_id"_s).toString(), cover1Sha);
+    QVERIFY(!simItem.value(u"palette"_s).toString().isEmpty());
+    QVERIFY(!simItem.value(u"placeholder"_s).toString().isEmpty());
+
+    const QJsonObject missItem = findSyncResultByKey(simAndMissRep, missKey);
+    QCOMPARE(missItem.value(u"status"_s).toString(), u"missing"_s);
+    QVERIFY(!missItem.value(u"palette"_s).toString().isEmpty());
+    QVERIFY(!missItem.value(u"placeholder"_s).toString().isEmpty());
+
+    // 5. Core localFilePaths fallback + immediate "pending" with palette/placeholder!
+    //    Clear ArtworkStore so cover1 is no longer cached. Request "core:<rec1>":
+    //    - Must immediately return status "pending" WITH palette + placeholder hex in artwork-sync reply!
+    //    - Must then recover cover1 from rec1's localFilePaths (track1Path) and push "ready"!
+    QVERIFY(client.request(u"artwork-cache-clear"_s).value(u"ok"_s).toBool());
+    client.clearEvents();
+    const QString coreRecKey = u"core:"_s + rec1;
+    const QJsonObject coreRecoverRep = client.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 100},
+        {u"items"_s, QJsonArray{QJsonObject{
+            {u"key"_s, coreRecKey},
+            {u"source"_s, u"local"_s},
+            {u"priority"_s, u"critical"_s},
+            {u"tier"_s, 256},
+            {u"recording_id"_s, rec1},
+        }}},
+    });
+    QVERIFY(coreRecoverRep.value(u"ok"_s).toBool());
+    const QJsonObject pendingItem = findSyncResultByKey(coreRecoverRep, coreRecKey);
+    QCOMPARE(pendingItem.value(u"status"_s).toString(), u"pending"_s);
+    QVERIFY(!pendingItem.value(u"palette"_s).toString().isEmpty());
+    QVERIFY(!pendingItem.value(u"placeholder"_s).toString().isEmpty());
+
+    QJsonObject recoveredItem;
+    QVERIFY(client.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(u"type"_s).toString() != u"artwork-ready"_s) return false;
+        for (const QJsonValue &v : ev.value(u"items"_s).toArray()) {
+            const QJsonObject it = v.toObject();
+            if (it.value(u"key"_s).toString() == coreRecKey && it.value(u"status"_s).toString() == u"ready"_s) {
+                recoveredItem = it;
+                return true;
+            }
+        }
+        return false;
+    }, 5000));
+    QCOMPARE(recoveredItem.value(u"content_id"_s).toString(), cover1Sha);
+    QVERIFY(!recoveredItem.value(u"palette"_s).toString().isEmpty());
+    QVERIFY(!recoveredItem.value(u"placeholder"_s).toString().isEmpty());
+
+    // 6. Core localFilePaths warm hit (even for a recording without depicted-by in Core):
+    //    Re-warm Album Two locally without waiting for Core, then request "core:<rec3>" -> hits localFilePaths warm!
+    //    (Note: rec3 has local file track3Path whose cover2 is now warmed.)
+    client.clearEvents();
+    QVERIFY(client.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{QJsonObject{
+            {u"key"_s, u"alb2-rewarm"_s},
+            {u"source"_s, u"local"_s},
+            {u"priority"_s, u"critical"_s},
+            {u"tier"_s, 256},
+            {u"file_path"_s, fx.track3Path},
+            {u"directory"_s, fx.album2Dir},
+        }}},
+    }).value(u"ok"_s).toBool());
+    QVERIFY(client.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(u"type"_s).toString() != u"artwork-ready"_s) return false;
+        for (const QJsonValue &v : ev.value(u"items"_s).toArray()) {
+            const QJsonObject it = v.toObject();
+            if (it.value(u"key"_s).toString() == u"alb2-rewarm"_s && it.value(u"status"_s).toString() == u"ready"_s) {
+                return true;
+            }
+        }
+        return false;
+    }, 5000));
+    const QJsonObject localFallbackRep = client.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{QJsonObject{
+            {u"key"_s, u"core:"_s + rec3},
+            {u"source"_s, u"local"_s},
+            {u"priority"_s, u"viewport"_s},
+            {u"tier"_s, 256},
+            {u"recording_id"_s, rec3},
+        }}},
+    });
+    QVERIFY(localFallbackRep.value(u"ok"_s).toBool());
+    const QJsonObject localFallbackItem = findSyncResultByKey(localFallbackRep, u"core:"_s + rec3);
+    QCOMPARE(localFallbackItem.value(u"status"_s).toString(), u"ready"_s);
+    QCOMPARE(localFallbackItem.value(u"content_id"_s).toString(), cover2Sha);
+
+    client.close();
+    runtime.shutdown();
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+}
+
+void RuntimeIpcV2Test::artworkPostDeliverySigningAndScanHoldback()
+{
+    using namespace Qt::StringLiterals;
+    using namespace muzaiten::domain;
+    using namespace muzaiten::musicdata;
+
+    RuntimeFixture fx;
+    QVERIFY(fx.seedCore(/*publishSelection=*/true));
+    QVERIFY(fx.corePath.has_value());
+
+    QByteArray coverBytes;
+    const QString coverPath = QDir(fx.album1Dir).filePath(u"cover.png"_s);
+    QVERIFY(writeGradientCoverPng(coverPath, 160, 160, 19, &coverBytes));
+    const QString coverSha = QString::fromLatin1(
+        QCryptographicHash::hash(coverBytes, QCryptographicHash::Sha256).toHex());
+
+    fx.selectEndpoint();
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto priorGen = qgetenv("MUZAITEN_STORE_GENERATION");
+    const auto restoreRoot = qScopeGuard([&] {
+        if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+        if (priorGen.isNull()) qunsetenv("MUZAITEN_STORE_GENERATION");
+        else qputenv("MUZAITEN_STORE_GENERATION", priorGen);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+    qputenv("MUZAITEN_STORE_GENERATION", "selected");
+
+    const auto parsedGen = GenerationId::parse(fx.coreGeneration.toStdString());
+    QVERIFY(parsedGen.has_value());
+    RuntimeHost runtime(RuntimeHost::Mode::Inline);
+    runtime.start(StoreGeneration::select(), *parsedGen);
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isReady(), 10000);
+
+    AppCore *coreApp = runtime.inlineRuntime();
+    QVERIFY(coreApp != nullptr);
+    RuntimeIpcV2 *ipc = coreApp->runtimeIpcV2();
+    QVERIFY(ipc != nullptr);
+
+    // Scan local library into Core to obtain a real held recording_id.
+    JsonIpcClient client;
+    QVERIFY(client.connectTo(fx.socketPath));
+    QVERIFY(client.request(u"hello"_s, {{u"client_id"_s, u"core-art-holdback"_s}}).value(u"ok"_s).toBool());
+    QVERIFY(client.request(u"library-scan-start"_s).value(u"ok"_s).toBool());
+    QVERIFY(QTest::qWaitFor([&] {
+        const QJsonObject st = client.request(u"library-scan-status"_s);
+        return st.value(u"ok"_s).toBool() && !st.value(u"running"_s).toBool()
+            && st.value(u"last_outcome"_s).isObject()
+            && st.value(u"pending_fill_count"_s).toInt() == 0;
+    }, 15000));
+
+    QString heldRecQ;
+    QVERIFY(QTest::qWaitFor([&] {
+        const QJsonObject tracksRep = client.request(u"library-tracks"_s);
+        for (const QJsonValue &v : tracksRep.value(u"tracks"_s).toArray()) {
+            const QJsonObject t = v.toObject();
+            if (t.value(u"title"_s).toString() == u"Aurora"_s) {
+                heldRecQ = t.value(u"recording_id"_s).toString();
+            }
+        }
+        return heldRecQ.startsWith(u"recording_"_s);
+    }, 10000));
+    const std::string heldRec = heldRecQ.toStdString();
+    client.close();
+
+    // 1. Simulate active library scan: hold back Core crystallization while signing completes.
+    ipc->m_artworkScanHoldbackOverride = true;
+
+    RuntimeIpcV2::ArtworkSignJob job;
+    job.origin = RuntimeIpcV2::ArtworkSignJob::Origin::LocalSidecar;
+    job.expectedSha256Hex = coverSha.toStdString();
+    job.localSourcePath = QFile::encodeName(coverPath).toStdString();
+    job.recordingId = heldRec;
+    ipc->enqueuePostDeliveryArtworkSigning(std::move(job));
+
+    // Also enqueue an unheld orphan recording: must be skipped cleanly without aborting the batch!
+    RuntimeIpcV2::ArtworkSignJob orphanJob;
+    orphanJob.origin = RuntimeIpcV2::ArtworkSignJob::Origin::LocalSidecar;
+    orphanJob.expectedSha256Hex = coverSha.toStdString();
+    orphanJob.localSourcePath = QFile::encodeName(coverPath).toStdString();
+    orphanJob.recordingId = TypeId::mint("recording").format();
+    ipc->enqueuePostDeliveryArtworkSigning(std::move(orphanJob));
+
+    // Wait for background signer thread to deliver the signed observation for heldRec.
+    QVERIFY(QTest::qWaitFor([&] {
+        return !ipc->m_pendingArtworkObservations.empty();
+    }, 5000));
+
+    // Wait past the 250 ms coalesce window: Core MUST still NOT hold any artwork while scan is active!
+    QTest::qWait(400);
+    {
+        const auto core = CoreStore::openReusableReader(*fx.corePath);
+        QVERIFY(core.has_value());
+        const auto res = core->resolveArtworkForSubject(heldRec, {}, true);
+        QVERIFY(res.has_value());
+        QVERIFY(res->direct.empty());
+    }
+    QCOMPARE(ipc->m_pendingArtworkObservations.size(), std::size_t{1});
+
+    // 2. End active library scan -> flush must automatically crystallize into Core!
+    ipc->m_artworkScanHoldbackOverride = false;
+    ipc->maybeFlushSignedArtworkObservations();
+
+    QVERIFY(QTest::qWaitFor([&] {
+        const auto core = CoreStore::openReusableReader(*fx.corePath);
+        if (!core) return false;
+        const auto res = core->resolveArtworkForSubject(heldRec, {}, true);
+        return res && !res->direct.empty()
+            && res->direct.front().sha256Hex == coverSha.toStdString()
+            && !res->direct.front().placeholderBytes.empty()
+            && !res->direct.front().paletteBytes.empty();
+    }, 5000));
+    QVERIFY(ipc->m_pendingArtworkObservations.empty());
+
+    runtime.shutdown();
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
 }
 
 QTEST_GUILESS_MAIN(RuntimeIpcV2Test)

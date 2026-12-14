@@ -90,7 +90,7 @@ def corpus(native, archive):
             except AssertionError as error:
                 mismatches.append(error.args)
             counts[group] += 1
-    assert counts == dict(valid=136, invalid=286, diagnostic=4, profile=2), counts
+    assert counts == dict(valid=136, invalid=294, diagnostic=4, profile=2), counts
     for mismatch in mismatches:
         print(mismatch, file=sys.stderr)
     assert not mismatches, f"{len(mismatches)} mismatches"

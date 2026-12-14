@@ -65,6 +65,8 @@ struct Edit {
 struct Image {
     NodeId subject;
     std::optional<std::array<std::uint8_t, 33>> pdq;
+    std::optional<std::uint64_t> width;
+    std::optional<std::uint64_t> height;
 };
 
 struct Similar {
@@ -611,10 +613,13 @@ void Segment::addEvidence(const Value &body, NodeId node)
     if (audioKind(kind) && selectedSources.contains(subject))
         contextSeeds.push_back(node);
     if (imageKind(kind)) {
-        Image image{subject, std::nullopt};
-        if (const auto *pdq = get<Bytes>(member(member(value, "signatures"), "pdq")))
+        auto &image = chain.images.try_emplace(node, Image{subject, std::nullopt, std::nullopt, std::nullopt}).first->second;
+        if (const auto *pdq = get<Bytes>(member(member(value, "signatures"), "pdq/2")); pdq && pdq->size() == 33)
             std::ranges::copy(*pdq, image.pdq.emplace().begin());
-        chain.images.insert_or_assign(node, image);
+        if (const auto *w = get<std::uint64_t>(member(value, "width")))
+            image.width = *w;
+        if (const auto *h = get<std::uint64_t>(member(value, "height")))
+            image.height = *h;
     }
     if (carrier == Carrier::Mlb && kind == "collection-reading/1") {
         for (const auto &item : items(member(value, "members"))) {
@@ -845,11 +850,25 @@ void Segment::checkSimilar() const
             || (left.subject == link.to && right.subject == link.from), rule);
         if (!link.accepted)
             continue;
-        requireRule(left.pdq && right.pdq && left.pdq->back() >= 50 && right.pdq->back() >= 50, rule);
+        const auto coverShaped = [](const Image &image) {
+            if (!image.width || !image.height || *image.width == 0 || *image.height == 0)
+                return false;
+            const auto [shorter, longer] = std::minmax(*image.width, *image.height);
+            return shorter >= 100 && longer <= shorter + shorter / 4;
+        };
+        const auto balanced = [](const std::array<std::uint8_t, 33> &pdq) {
+            int ones = 0;
+            for (std::size_t i = 0; i < 32; ++i)
+                ones += std::popcount(static_cast<unsigned>(pdq[i]));
+            return ones >= 16 && ones <= 240;
+        };
+        requireRule(left.pdq && right.pdq && left.pdq->back() >= 50 && right.pdq->back() >= 50
+            && balanced(*left.pdq) && balanced(*right.pdq)
+            && coverShaped(left) && coverShaped(right), rule);
         int distance = 0;
         for (std::size_t i = 0; i < 32; ++i)
             distance += std::popcount(static_cast<unsigned>((*left.pdq)[i] ^ (*right.pdq)[i]));
-        requireRule(distance <= 31, rule);
+        requireRule(distance <= 29, rule);
     }
 }
 

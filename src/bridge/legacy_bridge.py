@@ -174,7 +174,7 @@ class Bundle:
         return body
 
     def document(self):
-        header = {"format": "mlb", "draft": 5, "version": 1, "profile": "private", "origin": self.origin,
+        header = {"format": "mlb", "draft": 6, "version": 1, "profile": "private", "origin": self.origin,
                   "inventory": {"listeners": [self.listener], "collections": [],
                                 "histories": sorted(row["id"] for row in self.records["history"]),
                                 "playlists": sorted(self.sections)},

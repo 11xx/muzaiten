@@ -3275,3 +3275,324 @@ uint32_t mzt_icon_slot_for_nav(mzt_view view) {
     default:                  return MZT_IMG_NAV_LIBRARY;
     }
 }
+
+/* ==================== Music Data palette/1 & placeholder/1 Decoders ==================== */
+
+/* sRGB transfer table T[v] = round(65535 * linear(v / 255)) per music-data/spec/artwork.md. */
+static const uint16_t k_srgb_linear_u16[256] = {
+    0U, 20U, 40U, 60U, 80U, 99U, 119U, 139U, 159U, 179U, 199U, 219U,
+    241U, 264U, 288U, 313U, 340U, 367U, 396U, 427U, 458U, 491U, 526U, 562U,
+    599U, 637U, 677U, 718U, 761U, 805U, 851U, 898U, 947U, 997U, 1048U, 1101U,
+    1156U, 1212U, 1270U, 1330U, 1391U, 1453U, 1517U, 1583U, 1651U, 1720U, 1790U, 1863U,
+    1937U, 2013U, 2090U, 2170U, 2250U, 2333U, 2418U, 2504U, 2592U, 2681U, 2773U, 2866U,
+    2961U, 3058U, 3157U, 3258U, 3360U, 3464U, 3570U, 3678U, 3788U, 3900U, 4014U, 4129U,
+    4247U, 4366U, 4488U, 4611U, 4736U, 4864U, 4993U, 5124U, 5257U, 5392U, 5530U, 5669U,
+    5810U, 5953U, 6099U, 6246U, 6395U, 6547U, 6700U, 6856U, 7014U, 7174U, 7335U, 7500U,
+    7666U, 7834U, 8004U, 8177U, 8352U, 8528U, 8708U, 8889U, 9072U, 9258U, 9445U, 9635U,
+    9828U, 10022U, 10219U, 10417U, 10619U, 10822U, 11028U, 11235U, 11446U, 11658U, 11873U, 12090U,
+    12309U, 12530U, 12754U, 12980U, 13209U, 13440U, 13673U, 13909U, 14146U, 14387U, 14629U, 14874U,
+    15122U, 15371U, 15623U, 15878U, 16135U, 16394U, 16656U, 16920U, 17187U, 17456U, 17727U, 18001U,
+    18277U, 18556U, 18837U, 19121U, 19407U, 19696U, 19987U, 20281U, 20577U, 20876U, 21177U, 21481U,
+    21787U, 22096U, 22407U, 22721U, 23038U, 23357U, 23678U, 24002U, 24329U, 24658U, 24990U, 25325U,
+    25662U, 26001U, 26344U, 26688U, 27036U, 27386U, 27739U, 28094U, 28452U, 28813U, 29176U, 29542U,
+    29911U, 30282U, 30656U, 31033U, 31412U, 31794U, 32179U, 32567U, 32957U, 33350U, 33745U, 34143U,
+    34544U, 34948U, 35355U, 35764U, 36176U, 36591U, 37008U, 37429U, 37852U, 38278U, 38706U, 39138U,
+    39572U, 40009U, 40449U, 40891U, 41337U, 41785U, 42236U, 42690U, 43147U, 43606U, 44069U, 44534U,
+    45002U, 45473U, 45947U, 46423U, 46903U, 47385U, 47871U, 48359U, 48850U, 49344U, 49841U, 50341U,
+    50844U, 51349U, 51858U, 52369U, 52884U, 53401U, 53921U, 54445U, 54971U, 55500U, 56032U, 56567U,
+    57105U, 57646U, 58190U, 58737U, 59287U, 59840U, 60396U, 60955U, 61517U, 62082U, 62650U, 63221U,
+    63795U, 64372U, 64952U, 65535U,
+};
+
+/* Cosine table C(k) = round(16384 * cos(pi * k / 128)) for k = 0..64. */
+static const int16_t k_cos_q14[65] = {
+    16384, 16379, 16364, 16340, 16305, 16261, 16207, 16143,
+    16069, 15986, 15893, 15791, 15679, 15557, 15426, 15286,
+    15137, 14978, 14811, 14635, 14449, 14256, 14053, 13842,
+    13623, 13395, 13160, 12916, 12665, 12406, 12140, 11866,
+    11585, 11297, 11003, 10702, 10394, 10080,  9760,  9434,
+     9102,  8765,  8423,  8076,  7723,  7366,  7005,  6639,
+     6270,  5897,  5520,  5139,  4756,  4370,  3981,  3590,
+     3196,  2801,  2404,  2006,  1606,  1205,   804,   402,
+        0,
+};
+
+static int64_t oklab_floor_div64(int64_t n, int64_t d) {
+    int64_t q = n / d;
+    int64_t r = n % d;
+    if (r != 0 && ((r < 0) != (d < 0))) q--;
+    return q;
+}
+
+static int64_t oklab_round_div64(int64_t n, int64_t d) {
+    /* round(n / d) = floor((2*n + d) / (2*d)) for positive d, rounding halves up. */
+    return oklab_floor_div64(2 * n + d, 2 * d);
+}
+
+static int32_t oklab_wave(int64_t k) {
+    int64_t m = k % 256;
+    if (m < 0) m += 256;
+    if (m > 128) m = 256 - m;
+    if (m <= 64) return (int32_t)k_cos_q14[m];
+    return -(int32_t)k_cos_q14[128 - m];
+}
+
+static uint8_t linear_u16_to_srgb_u8(int64_t x) {
+    if (x <= 0) return 0U;
+    if (x >= 65535) return 255U;
+    int64_t two_x = 2 * x;
+    int lo = 0;
+    int hi = 255;
+    while (lo < hi) {
+        int mid = (lo + hi + 1) / 2;
+        if ((int64_t)k_srgb_linear_u16[mid - 1] + (int64_t)k_srgb_linear_u16[mid] < two_x) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return (uint8_t)lo;
+}
+
+static void oklab_u16_to_srgb(int64_t L, int64_t a, int64_t b,
+                              uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
+    int64_t lp = oklab_floor_div64(65536 * L + 25974 * a + 14143 * b + 32768, 65536);
+    int64_t mp = oklab_floor_div64(65536 * L -  6918 * a -  4185 * b + 32768, 65536);
+    int64_t sp = oklab_floor_div64(65536 * L -  5864 * a - 84639 * b + 32768, 65536);
+    if (lp < -262144) lp = -262144;
+    else if (lp > 262144) lp = 262144;
+    if (mp < -262144) mp = -262144;
+    else if (mp > 262144) mp = 262144;
+    if (sp < -262144) sp = -262144;
+    else if (sp > 262144) sp = 262144;
+
+    const int64_t d2 = INT64_C(65535) * INT64_C(65535);
+    int64_t l = oklab_round_div64(lp * lp * lp, d2);
+    int64_t m = oklab_round_div64(mp * mp * mp, d2);
+    int64_t s = oklab_round_div64(sp * sp * sp, d2);
+
+    int64_t r_lin = oklab_floor_div64( 267173 * l - 216774 * m +  15137 * s + 32768, 65536);
+    int64_t g_lin = oklab_floor_div64( -83128 * l + 171033 * m -  22369 * s + 32768, 65536);
+    int64_t b_lin = oklab_floor_div64(   -275 * l -  46099 * m + 111910 * s + 32768, 65536);
+
+    if (out_r != NULL) *out_r = linear_u16_to_srgb_u8(r_lin);
+    if (out_g != NULL) *out_g = linear_u16_to_srgb_u8(g_lin);
+    if (out_b != NULL) *out_b = linear_u16_to_srgb_u8(b_lin);
+}
+
+bool mzt_palette1_dominant_rgb(const uint8_t *bytes, size_t len, uint8_t *r, uint8_t *g, uint8_t *b) {
+    if (bytes == NULL || len < 9U) return false;
+    uint8_t n = bytes[0];
+    if (n < 1U || n > 5U || len != 1U + 8U * (size_t)n) return false;
+    uint32_t cells_sum = 0U;
+    for (uint8_t i = 0U; i < n; ++i) {
+        size_t off = 1U + 8U * (size_t)i;
+        uint32_t c = ((uint32_t)bytes[off + 6U] << 8) | (uint32_t)bytes[off + 7U];
+        cells_sum += c;
+    }
+    if (cells_sum != 1024U) return false;
+
+    uint32_t uL = ((uint32_t)bytes[1] << 8) | (uint32_t)bytes[2];
+    uint32_t ua = ((uint32_t)bytes[3] << 8) | (uint32_t)bytes[4];
+    uint32_t ub = ((uint32_t)bytes[5] << 8) | (uint32_t)bytes[6];
+    int64_t sa = (ua >= 0x8000U) ? ((int64_t)ua - 65536) : (int64_t)ua;
+    int64_t sb = (ub >= 0x8000U) ? ((int64_t)ub - 65536) : (int64_t)ub;
+    oklab_u16_to_srgb((int64_t)uL, sa, sb, r, g, b);
+    return true;
+}
+
+static bool placeholder1_parse_header(const uint8_t *bytes, size_t len,
+                                      uint32_t *out_hdr24, uint16_t *out_hdr16,
+                                      bool *out_landscape, int *out_nx, int *out_ny,
+                                      int *out_l_ac_count) {
+    if (bytes == NULL || len < 6U || len > 48U) return false;
+    uint32_t hdr24 = (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) | ((uint32_t)bytes[2] << 16);
+    if ((hdr24 & (1U << 23)) != 0U) return false;
+    uint16_t hdr16 = (uint16_t)((uint32_t)bytes[3] | ((uint32_t)bytes[4] << 8));
+    bool landscape = (hdr16 & 0x8000U) != 0U;
+    int stored_l = (int)(hdr16 & 7U);
+    int minor_l = stored_l < 3 ? 3 : stored_l;
+    int nx = landscape ? 7 : minor_l;
+    int ny = landscape ? minor_l : 7;
+
+    int l_terms = 0;
+    for (int cy = 0; cy < ny; ++cy) {
+        for (int cx = 0; cx < nx; ++cx) {
+            if (cx * ny < nx * (ny - cy)) l_terms++;
+        }
+    }
+    int l_ac = l_terms - 1;
+    if (l_ac < 0 || l_ac > 32) return false;
+    int total_ac = l_ac + 10;
+    size_t expected_len = 6U + (size_t)((total_ac + 1) / 2);
+    if (len != expected_len) return false;
+
+    if (out_hdr24 != NULL) *out_hdr24 = hdr24;
+    if (out_hdr16 != NULL) *out_hdr16 = hdr16;
+    if (out_landscape != NULL) *out_landscape = landscape;
+    if (out_nx != NULL) *out_nx = nx;
+    if (out_ny != NULL) *out_ny = ny;
+    if (out_l_ac_count != NULL) *out_l_ac_count = l_ac;
+    return true;
+}
+
+bool mzt_placeholder1_validate(const uint8_t *bytes, size_t len) {
+    return placeholder1_parse_header(bytes, len, NULL, NULL, NULL, NULL, NULL, NULL);
+}
+
+bool mzt_placeholder1_decode_rgba(const uint8_t *bytes, size_t len,
+                                  uint8_t **out_rgba, int *out_w, int *out_h) {
+    if (out_rgba != NULL) *out_rgba = NULL;
+    if (out_w != NULL) *out_w = 0;
+    if (out_h != NULL) *out_h = 0;
+    if (bytes == NULL || out_rgba == NULL || out_w == NULL || out_h == NULL) return false;
+
+    uint32_t hdr24 = 0U;
+    uint16_t hdr16 = 0U;
+    bool landscape = false;
+    int nx = 0, ny = 0, l_ac_count = 0;
+    if (!placeholder1_parse_header(bytes, len, &hdr24, &hdr16, &landscape, &nx, &ny, &l_ac_count)) {
+        return false;
+    }
+
+    const int64_t R = 26214; /* 0.4 in OKLab units of 1/65535 */
+    int64_t q_ldc = (int64_t)(hdr24 & 63U);
+    int64_t q_adc = (int64_t)((hdr24 >> 6) & 63U);
+    int64_t q_bdc = (int64_t)((hdr24 >> 12) & 63U);
+    int64_t q_ls  = (int64_t)((hdr24 >> 18) & 31U);
+    int64_t q_as  = (int64_t)((hdr16 >> 3) & 63U);
+    int64_t q_bs  = (int64_t)((hdr16 >> 9) & 63U);
+
+    int64_t L_dc = oklab_round_div64(q_ldc * 65535, 63);
+    int64_t L_scale = oklab_round_div64(q_ls * 65535, 31);
+    int64_t a_dc = oklab_round_div64((2 * q_adc - 63) * R, 63);
+    int64_t b_dc = oklab_round_div64((2 * q_bdc - 63) * R, 63);
+    int64_t a_scale = oklab_round_div64(5 * q_as * R, 252);
+    int64_t b_scale = oklab_round_div64(5 * q_bs * R, 252);
+
+    int l_cx[32];
+    int l_cy[32];
+    int64_t l_ac[32];
+    int li = 0;
+    int nib = 0;
+    for (int cy = 0; cy < ny; ++cy) {
+        for (int cx = 0; cx < nx; ++cx) {
+            if (cx * ny >= nx * (ny - cy)) continue;
+            if (cx == 0 && cy == 0) continue;
+            int64_t q = (int64_t)((bytes[5 + nib / 2] >> ((nib & 1) ? 4 : 0)) & 0xFU);
+            l_cx[li] = cx;
+            l_cy[li] = cy;
+            l_ac[li] = oklab_round_div64((2 * q - 15) * L_scale, 15);
+            li++;
+            nib++;
+        }
+    }
+    static const int k_ab_cx[5] = {1, 2, 0, 1, 0};
+    static const int k_ab_cy[5] = {0, 0, 1, 1, 2};
+    int64_t a_ac[5];
+    int64_t b_ac[5];
+    for (int i = 0; i < 5; ++i) {
+        int64_t q = (int64_t)((bytes[5 + nib / 2] >> ((nib & 1) ? 4 : 0)) & 0xFU);
+        a_ac[i] = oklab_round_div64((2 * q - 15) * a_scale, 15);
+        nib++;
+    }
+    for (int i = 0; i < 5; ++i) {
+        int64_t q = (int64_t)((bytes[5 + nib / 2] >> ((nib & 1) ? 4 : 0)) & 0xFU);
+        b_ac[i] = oklab_round_div64((2 * q - 15) * b_scale, 15);
+        nib++;
+    }
+
+    int short_side = (int)oklab_round_div64(32 * (int64_t)bytes[len - 1U], 255);
+    if (short_side < 1) short_side = 1;
+    if (short_side > 32) short_side = 32;
+    int w = landscape ? 32 : short_side;
+    int h = landscape ? short_side : 32;
+
+    uint8_t *rgba = (uint8_t *)malloc((size_t)w * (size_t)h * 4U);
+    if (rgba == NULL) return false;
+
+    int max_cx = nx > 3 ? nx : 3;
+    int max_cy = ny > 3 ? ny : 3;
+    int32_t fx[32][7];
+    int32_t fy[32][7];
+    for (int x = 0; x < w; ++x) {
+        for (int cx = 0; cx < max_cx; ++cx) {
+            int64_t arg = oklab_round_div64(64 * (int64_t)cx * (int64_t)(2 * x + 1), (int64_t)w);
+            fx[x][cx] = oklab_wave(arg);
+        }
+    }
+    for (int y = 0; y < h; ++y) {
+        for (int cy = 0; cy < max_cy; ++cy) {
+            int64_t arg = oklab_round_div64(64 * (int64_t)cy * (int64_t)(2 * y + 1), (int64_t)h);
+            fy[y][cy] = oklab_wave(arg);
+        }
+    }
+
+    const int64_t denom = INT64_C(1) << 28;
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            int64_t sum_L = 0;
+            for (int i = 0; i < l_ac_count; ++i) {
+                sum_L += 2 * l_ac[i] * (int64_t)fx[x][l_cx[i]] * (int64_t)fy[y][l_cy[i]];
+            }
+            int64_t sum_a = 0;
+            int64_t sum_b = 0;
+            for (int i = 0; i < 5; ++i) {
+                int64_t wxy = (int64_t)fx[x][k_ab_cx[i]] * (int64_t)fy[y][k_ab_cy[i]];
+                sum_a += 2 * a_ac[i] * wxy;
+                sum_b += 2 * b_ac[i] * wxy;
+            }
+            int64_t L = L_dc + oklab_round_div64(sum_L, denom);
+            int64_t a = a_dc + oklab_round_div64(sum_a, denom);
+            int64_t b = b_dc + oklab_round_div64(sum_b, denom);
+
+            size_t px = ((size_t)y * (size_t)w + (size_t)x) * 4U;
+            oklab_u16_to_srgb(L, a, b, &rgba[px], &rgba[px + 1U], &rgba[px + 2U]);
+            rgba[px + 3U] = 255U;
+        }
+    }
+
+    *out_rgba = rgba;
+    *out_w = w;
+    *out_h = h;
+    return true;
+}
+
+uint32_t mzt_icon_bank_resolve_hero_placeholder(mzt_icon_bank *bank, mzt_renderer *r,
+                                                uint32_t hero_slot,
+                                                const uint8_t *placeholder_bytes,
+                                                size_t placeholder_len) {
+    if (bank == NULL || r == NULL || placeholder_bytes == NULL ||
+        placeholder_len < 6U || placeholder_len > sizeof(bank->hero_placeholders[0].bytes)) {
+        return 0U;
+    }
+    int idx = -1;
+    if (hero_slot == (uint32_t)MZT_IMG_HERO_PLACEHOLDER_DETAIL) {
+        idx = 0;
+    } else if (hero_slot == (uint32_t)MZT_IMG_HERO_PLACEHOLDER_NOW_PLAYING) {
+        idx = 1;
+    } else {
+        return 0U;
+    }
+
+    mzt_hero_placeholder_slot *hp = &bank->hero_placeholders[idx];
+    if (hp->uploaded && (size_t)hp->len == placeholder_len &&
+        memcmp(hp->bytes, placeholder_bytes, placeholder_len) == 0 &&
+        mzt_renderer_get_image(r, hero_slot, NULL, NULL, NULL)) {
+        return hero_slot;
+    }
+
+    uint8_t *rgba = NULL;
+    int w = 0, h = 0;
+    if (!mzt_placeholder1_decode_rgba(placeholder_bytes, placeholder_len, &rgba, &w, &h)) {
+        return 0U;
+    }
+    bool ok = mzt_renderer_set_image(r, hero_slot, w, h, rgba);
+    free(rgba);
+    if (!ok) return 0U;
+
+    memcpy(hp->bytes, placeholder_bytes, placeholder_len);
+    hp->len = (uint8_t)placeholder_len;
+    hp->uploaded = true;
+    return hero_slot;
+}

@@ -11,7 +11,8 @@
 #include <stdint.h>
 
 /* Reserved UMBER_IMAGE slot indices (1..63 icons & fallbacks, 64..1463 cover art LRU pool,
- * 1464 Studio thumb, 1465..1475 pre-composited 5-star rating strips). */
+ * 1464 Studio thumb, 1465..1475 pre-composited 5-star rating strips,
+ * 1476..1477 dedicated non-evicting hero placeholder/1 ThumbHash slots). */
 typedef enum mzt_icon_slot {
     MZT_IMG_STAR_FULL = 1,
     MZT_IMG_STAR_HALF = 2,
@@ -83,6 +84,10 @@ typedef enum mzt_icon_slot {
     /* Pre-composited 5-star rating strips (11 half-star states 0..10, theme-synced) */
     MZT_IMG_STAR_STRIP_TABLE_BASE = 1465, /* 1465..1475: step=18, sz=16 */
     MZT_IMG_STAR_STRIP_MAX = 1475,
+
+    /* Dedicated non-evicting hero placeholder/1 ThumbHash slots (never consume cover LRU slots) */
+    MZT_IMG_HERO_PLACEHOLDER_DETAIL = 1476,
+    MZT_IMG_HERO_PLACEHOLDER_NOW_PLAYING = 1477,
 } mzt_icon_slot;
 
 enum {
@@ -179,6 +184,12 @@ typedef struct mzt_icon_worker_arg {
     int worker_idx;
 } mzt_icon_worker_arg;
 
+typedef struct mzt_hero_placeholder_slot {
+    uint8_t bytes[48];
+    uint8_t len;
+    bool uploaded;
+} mzt_hero_placeholder_slot;
+
 struct mzt_icon_bank {
     bool static_uploaded;
     bool theme_uploaded;
@@ -199,6 +210,7 @@ struct mzt_icon_bank {
     int16_t cover_id_next[MZT_COVER_CACHE_SLOTS];
     mzt_png_presentation png_presentations[MZT_PNG_PRESENTATION_BUCKETS][MZT_PNG_PRESENTATION_WAYS];
     mzt_sidecar_miss_entry sidecar_misses[MZT_SIDECAR_MISS_CAP];
+    mzt_hero_placeholder_slot hero_placeholders[2];
     char **enoent_paths;
     size_t enoent_count;
     size_t enoent_cap;
@@ -307,5 +319,26 @@ void mzt_icon_bank_invalidate_png(mzt_icon_bank *bank, const char *png_path);
 
 /* Maps a mzt_view to its NavigationBar UMBER_IMAGE icon slot. */
 uint32_t mzt_icon_slot_for_nav(mzt_view view);
+
+/* Decodes Swatch 0 (dominant OKLab color) of a music-data palette/1 blob to sRGB [0..255].
+ * Validates length, swatch count [1..5], and 1024-cell sum; returns false on malformed input. */
+bool mzt_palette1_dominant_rgb(const uint8_t *bytes, size_t len, uint8_t *r, uint8_t *g, uint8_t *b);
+
+/* Validates a music-data placeholder/1 ThumbHash header and exact byte length without decoding pixels. */
+bool mzt_placeholder1_validate(const uint8_t *bytes, size_t len);
+
+/* Decodes a music-data placeholder/1 ThumbHash blob to an opaque <= 32px long-side RGBA8888 image.
+ * Caller owns *out_rgba and frees it with free(). Returns false on malformed input. */
+bool mzt_placeholder1_decode_rgba(const uint8_t *bytes, size_t len,
+                                  uint8_t **out_rgba, int *out_w, int *out_h);
+
+/* Decodes and uploads a placeholder/1 ThumbHash into a dedicated non-evicting hero slot
+ * (MZT_IMG_HERO_PLACEHOLDER_DETAIL or MZT_IMG_HERO_PLACEHOLDER_NOW_PLAYING).
+ * Caches the last uploaded bytes per slot so unchanged previews do zero decode/upload work.
+ * Returns hero_slot on success, or 0 on invalid slot/bytes. */
+uint32_t mzt_icon_bank_resolve_hero_placeholder(mzt_icon_bank *bank, mzt_renderer *r,
+                                                uint32_t hero_slot,
+                                                const uint8_t *placeholder_bytes,
+                                                size_t placeholder_len);
 
 #endif

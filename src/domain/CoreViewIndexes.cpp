@@ -35,6 +35,54 @@ void indexIdentifierEvidence(const Database &db, RowId evidence, const Value &bo
     }
 }
 
+void indexArtworkEvidence(const Database &db, RowId evidence, RowId artworkRid, const Value &body)
+{
+    const auto kind = textMember(body, "kind");
+    if (kind != "catalogue-image/1" && kind != "private-image/1") return;
+    const auto *value = member(body, "value");
+    if (!value) return;
+    const auto *sha256 = get<Bytes>(member(value, "sha256"));
+    if (!sha256 || sha256->size() != 32) return;
+
+    const auto *widthVal = get<std::uint64_t>(member(value, "width"));
+    const auto *heightVal = get<std::uint64_t>(member(value, "height"));
+    const RowId width = widthVal ? static_cast<RowId>(*widthVal) : 0;
+    const RowId height = heightVal ? static_cast<RowId>(*heightVal) : 0;
+
+    const auto *sigs = member(value, "signatures");
+    const auto *pdq2 = get<Bytes>(member(sigs, "pdq/2"));
+    const auto *placeholder = get<Bytes>(member(sigs, "placeholder/1"));
+    const auto *palette = get<Bytes>(member(sigs, "palette/1"));
+
+    std::string_view sourceKind = "private";
+    if (kind == "catalogue-image/1") {
+        sourceKind = "catalogue";
+    } else if (const auto *src = member(value, "source")) {
+        if (member(src, "embedded")) sourceKind = "embedded";
+        else if (member(src, "sidecar")) sourceKind = "sidecar";
+        else if (member(src, "account")) sourceKind = "account";
+        else if (member(src, "url")) sourceKind = "url";
+    }
+
+    RowId updatedAt = 0;
+    if (const auto *at = member(body, "at")) {
+        if (const auto *u = get<std::uint64_t>(at)) updatedAt = static_cast<RowId>(*u);
+        else if (const auto *neg = get<Negative>(at)) updatedAt = -1 - static_cast<RowId>(neg->argument);
+    }
+
+    const std::optional<ByteView> pdqView = (pdq2 && pdq2->size() == 33) ? std::optional<ByteView>(*pdq2) : std::nullopt;
+    const std::optional<ByteView> placeholderView =
+        (placeholder && !placeholder->empty()) ? std::optional<ByteView>(*placeholder) : std::nullopt;
+    const std::optional<ByteView> paletteView =
+        (palette && !palette->empty()) ? std::optional<ByteView>(*palette) : std::nullopt;
+
+    write(db, R"(INSERT OR REPLACE INTO ops_artwork_index(
+        evidence_rid,artwork_rid,sha256,width,height,pdq2,placeholder,palette,source_kind,updated_at)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10))",
+        evidence, artworkRid, ByteView(*sha256), width, height,
+        pdqView, placeholderView, paletteView, sourceKind, updatedAt);
+}
+
 void installViewIndexes(const Database &db)
 {
     for (const auto *definition : viewSchema) db.exec(definition);

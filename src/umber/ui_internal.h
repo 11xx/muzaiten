@@ -992,6 +992,8 @@ typedef struct mzt_visible_row_meta {
     char ext_connection_id[128];
     char ext_artwork_ref[256];
     char ext_artwork_sha256[96];
+    char recording_id[128];
+    char release_id[128];
 } mzt_visible_row_meta;
 
 typedef struct mzt_active_col_spec {

@@ -9,6 +9,7 @@
 #include "domain/DomainCoordinator.h"
 #include "domain/HistoryStore.h"
 #include "features/ArtworkPdq.h"
+#include "features/ArtworkSignatures.h"
 #include "features/AudioFingerprint.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
@@ -242,6 +243,7 @@ private slots:
     void admitChromaprintIdempotentStaleAndFeaturesImport();
     void cliIdentityFingerprintAndMdmConformExport();
     void artworkPdqListingChromaprintAndCatalogueTable();
+    void draft6ArtworkIndexBatchAndResolution();
 };
 
 void CoreChromaprintEvidenceTest::acoustIdTagExtractionAndLink()
@@ -1190,6 +1192,338 @@ void CoreChromaprintEvidenceTest::artworkPdqListingChromaprintAndCatalogueTable(
     }
 
     QVERIFY(fixture.shutdown());
+}
+
+void CoreChromaprintEvidenceTest::draft6ArtworkIndexBatchAndResolution()
+{
+    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto previousGen = qgetenv("MUZAITEN_STORE_GENERATION");
+    const QScopeGuard restore([previous, previousGen] {
+        qputenv("MUZAITEN_STATE_ROOT", previous);
+        if (previousGen.isEmpty()) qunsetenv("MUZAITEN_STORE_GENERATION");
+        else qputenv("MUZAITEN_STORE_GENERATION", previousGen);
+    });
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    qunsetenv("MUZAITEN_STORE_GENERATION");
+
+    const auto generation = domain::GenerationId::mint();
+    const auto stores = StoreGeneration::select();
+    QVERIFY(initializePair(stores.profile(), generation));
+    qputenv("MUZAITEN_STORE_GENERATION", QByteArray::fromStdString(generation.text()));
+    const auto pair = domain::HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(pair);
+    const QString coreDb = coreDbFile(stores.profile(), generation);
+
+    const QString rootPath = media.filePath(u"music"_s);
+    const QString flacPath = rootPath + u"/Artist/Album/01-art-res.flac"_s;
+    QVERIFY(writeChordFlac(flacPath, u"Art Res"_s, u"Artist"_s, u"Album"_s));
+
+    RuntimeFixture fixture;
+    QVERIFY2(fixture.start({}, 10000, &generation), qPrintable(fixture.startupError()));
+    QVERIFY(fixture.core().database()->saveScanRoot(makeScanRoot(rootPath)));
+    QVERIFY(awaitScan(fixture, rootPath));
+
+    const std::string fileId = sqlText(coreDb,
+        "SELECT i.public_id FROM ops_file_placement p JOIN identity i ON i.rid=p.file_rid WHERE p.present=1").toStdString();
+    const std::string fileRecId = sqlText(coreDb,
+        "SELECT ri.public_id FROM ops_file_placement p "
+        "JOIN link_key k ON k.from_rid=p.file_rid AND k.relation='file-of' AND k.state=3 "
+        "JOIN identity ri ON ri.rid=k.to_rid WHERE p.present=1").toStdString();
+    QVERIFY(!fileId.empty() && !fileRecId.empty());
+
+    // Seed release A, release B (same-as alias of release A), recording B, public listing, and a multi-observation artwork
+    // to test the mark-after-distance fix.
+    const std::string relA = md::TypeId::mint("release").format();
+    const std::string relAlias = md::TypeId::mint("release").format();
+    const std::string recB = md::TypeId::mint("recording").format();
+    const std::string listingId = md::TypeId::mint("listing").format();
+    const std::string multiArtId = md::TypeId::mint("artwork").format();
+    const std::string multiEvFar = md::TypeId::mint("evidence").format();
+    const std::string multiEvClose = md::TypeId::mint("evidence").format();
+
+    // Generate three structurally distinct covers with balanced pdq/2, placeholder/1, and palette/1.
+    const auto makeCover = [](int w, int h, int kind) {
+        std::vector<std::uint8_t> rgb(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 3U);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const std::size_t idx = (static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)) * 3U;
+                const double fx = static_cast<double>(x) / static_cast<double>(w);
+                const double fy = static_cast<double>(y) / static_cast<double>(h);
+                if (kind == 0) {
+                    // Radial rings + diagonal wave
+                    const double r = std::hypot(fx - 0.35, fy - 0.45);
+                    rgb[idx] = static_cast<std::uint8_t>(std::clamp(128.0 + 120.0 * std::sin(r * 22.0), 0.0, 255.0));
+                    rgb[idx + 1] = static_cast<std::uint8_t>(std::clamp(128.0 + 115.0 * std::cos((fx * 3.0 - fy * 5.0) * M_PI), 0.0, 255.0));
+                    rgb[idx + 2] = static_cast<std::uint8_t>(std::clamp(40.0 + 200.0 * fx * (1.0 - fy), 0.0, 255.0));
+                } else if (kind == 1) {
+                    // Asymmetric blocks + vertical chirp
+                    const bool block = ((x / 20) + (y / 32) * 3) % 3 == 0;
+                    rgb[idx] = block ? 230 : static_cast<std::uint8_t>(30 + ((x * 7 + y) % 160));
+                    rgb[idx + 1] = static_cast<std::uint8_t>(std::clamp(128.0 + 115.0 * std::sin(fx * fx * 18.0 + fy * 7.0), 0.0, 255.0));
+                    rgb[idx + 2] = block ? 40 : 210;
+                } else {
+                    // Quadrant gradient + hyperbolic stripes
+                    const double v = std::sin((fx - 0.5) * (fy - 0.5) * 40.0);
+                    rgb[idx] = static_cast<std::uint8_t>(std::clamp(128.0 + 120.0 * v, 0.0, 255.0));
+                    rgb[idx + 1] = static_cast<std::uint8_t>(std::clamp(220.0 * fy, 0.0, 255.0));
+                    rgb[idx + 2] = static_cast<std::uint8_t>(std::clamp(128.0 - 120.0 * std::cos(fx * 9.0 + fy * 2.0), 0.0, 255.0));
+                }
+            }
+        }
+        return rgb;
+    };
+    const auto sigA = features::computeArtworkSignaturesRgb888(160, 160, makeCover(160, 160, 0));
+    const auto sigB = features::computeArtworkSignaturesRgb888(160, 160, makeCover(160, 160, 1));
+    const auto sigC = features::computeArtworkSignaturesRgb888(160, 160, makeCover(160, 160, 2));
+    QVERIFY(sigA.valid() && sigB.valid() && sigC.valid());
+    QVERIFY(features::pdq2AreClose(sigA.pdq2, 160, 160, sigA.pdq2, 160, 160));
+    QVERIFY(!features::pdq2AreClose(sigA.pdq2, 160, 160, sigB.pdq2, 160, 160));
+    QVERIFY(!features::pdq2AreClose(sigA.pdq2, 160, 160, sigC.pdq2, 160, 160));
+
+    // Close variant of sigA (10 flipped bits <= 29) and distant variant (30 disjoint flipped bits > 29 from both sigA and sigAClose).
+    auto sigAClose = sigA.pdq2;
+    for (int i = 0; i < 10; ++i) sigAClose[static_cast<std::size_t>(i / 8)] ^= static_cast<std::uint8_t>(1U << (i % 8));
+    auto sigADistant = sigA.pdq2;
+    for (int i = 10; i < 40; ++i) sigADistant[static_cast<std::size_t>(i / 8)] ^= static_cast<std::uint8_t>(1U << (i % 8));
+    QVERIFY(features::pdq2AreClose(sigA.pdq2, 160, 160, sigAClose, 160, 160));
+    QVERIFY(!features::pdq2AreClose(sigA.pdq2, 160, 160, sigADistant, 160, 160));
+
+    {
+        auto core = domain::CoreStore::open(pair->corePath());
+        QVERIFY(core.has_value());
+        const auto inst = core->installation();
+        QVERIFY(inst.has_value());
+        domain::AdmitCatalogue seed;
+        seed.origin = inst->writerOrigin;
+
+        for (const auto &relId : {relA, relAlias}) {
+            auto r = md::object();
+            md::setMember(r, "id", md::stringValue(relId));
+            md::setMember(r, "title", md::stringValue("Album Seed"));
+            seed.records.push_back({md::RecordKind::Release, md::encodeRecord(r)});
+        }
+        auto rec = md::object();
+        md::setMember(rec, "id", md::stringValue(recB));
+        seed.records.push_back({md::RecordKind::Recording, md::encodeRecord(rec)});
+
+        auto lst = md::object();
+        md::setMember(lst, "id", md::stringValue(listingId));
+        md::setMember(lst, "scope", md::stringValue("public"));
+        md::setMember(lst, "service", md::stringValue("musicbrainz"));
+        md::setMember(lst, "key", md::stringValue("mb-rel-1"));
+        seed.records.push_back({md::RecordKind::Listing, md::encodeRecord(lst)});
+
+        // same-as link between relA and relAlias (ordered).
+        const auto [fromRel, toRel] = std::minmax(relA, relAlias);
+        auto sameLink = md::object();
+        md::setMember(sameLink, "id", md::stringValue(md::TypeId::mint("link").format()));
+        md::setMember(sameLink, "origin", md::stringValue(inst->writerOrigin));
+        md::setMember(sameLink, "from", md::stringValue(fromRel));
+        md::setMember(sameLink, "relation", md::stringValue("same-as"));
+        md::setMember(sameLink, "to", md::stringValue(toRel));
+        md::setMember(sameLink, "state", md::stringValue("accepted"));
+        md::setMember(sameLink, "at", md::Value{std::uint64_t{1700000200000ULL}});
+        md::setMember(sameLink, "supersedes", md::Value{md::Value::Array{}});
+        seed.records.push_back({md::RecordKind::Link, md::encodeRecord(sameLink)});
+
+        // Seed multiArtId with TWO observations: first distant (sigC), second close to sigA (sigAClose).
+        // Under the old mark-before-distance bug, scanning multiEvFar first would mark multiArtId visited
+        // and skip multiEvClose!
+        auto art = md::object();
+        md::setMember(art, "id", md::stringValue(multiArtId));
+        seed.records.push_back({md::RecordKind::Artwork, md::encodeRecord(art)});
+
+        const auto makeSeedArtEv = [&](const std::string &evId, const std::array<std::uint8_t, 33> &pdq2,
+                                       const md::Bytes &ph, const md::Bytes &pal, std::uint8_t shaFill) {
+            auto src = md::object();
+            md::setMember(src, "url", md::stringValue("https://example.invalid/" + evId));
+            auto sigs = md::object();
+            md::setMember(sigs, "pdq/2", md::Value{md::Bytes(pdq2.begin(), pdq2.end())});
+            md::setMember(sigs, "placeholder/1", md::Value{ph});
+            md::setMember(sigs, "palette/1", md::Value{pal});
+            auto val = md::object();
+            md::setMember(val, "source", std::move(src));
+            md::setMember(val, "sha256", md::Value{md::Bytes(32, shaFill)});
+            md::setMember(val, "format", md::stringValue("png"));
+            md::setMember(val, "width", md::Value{std::uint64_t{160}});
+            md::setMember(val, "height", md::Value{std::uint64_t{160}});
+            md::setMember(val, "signatures", std::move(sigs));
+            auto attr = md::object();
+            md::setMember(attr, "scope", md::stringValue("private"));
+            auto ev = md::object();
+            md::setMember(ev, "id", md::stringValue(evId));
+            md::setMember(ev, "class", md::stringValue("private"));
+            md::setMember(ev, "subject", md::stringValue(multiArtId));
+            md::setMember(ev, "kind", md::stringValue("private-image/1"));
+            md::setMember(ev, "method", md::stringValue("derived"));
+            md::setMember(ev, "at", md::Value{std::uint64_t{1700000200000ULL}});
+            md::setMember(ev, "origin", md::stringValue(inst->writerOrigin));
+            md::setMember(ev, "attribution", std::move(attr));
+            md::setMember(ev, "value", std::move(val));
+            return md::encodeRecord(ev);
+        };
+        seed.records.push_back({md::RecordKind::Evidence, makeSeedArtEv(multiEvFar, sigC.pdq2, sigC.placeholder, sigC.palette, 0x91)});
+        seed.records.push_back({md::RecordKind::Evidence, makeSeedArtEv(multiEvClose, sigAClose, sigA.placeholder, sigA.palette, 0x92)});
+
+        const auto seeded = submitCoreCommand(fixture,
+            domain::CoreCommand{md::TypeId::mint("cmd").format(), std::move(seed), std::nullopt});
+        QVERIFY2(seeded.has_value(), seeded.has_value() ? "" : seeded.error().detail.c_str());
+    }
+
+    // Confirm ops_artwork_index automatically indexed the 2 seeded observations!
+    QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index"), u"2"_s);
+
+    // Batched AdmitArtworkObservations:
+    //  [0] catalogue-image/1 on relAlias (should link depicted-by to relAlias, emit similar-cover to multiArtId via multiEvClose!)
+    //  [1] private-image/1 (Embedded) on fileRecId with sigB
+    //  [2] duplicate sha256 of [0] on recB (must reuse [0]'s artwork entity via ops_artwork_index sha256 dedup!)
+    //  [3] private-image/1 (Sidecar) on recB with 1600x900 (non-cover-shaped) & sigA.pdq2 -> MUST NOT emit similar-cover!
+    //  [4] private-image/1 (Url) on recB with sigADistant (Hamming 30 > 29) -> MUST NOT emit similar-cover!
+    domain::AdmitArtworkObservations batch;
+    {
+        domain::AdmitArtworkObservation obs0;
+        obs0.release = relAlias;
+        obs0.recording = fileRecId;
+        obs0.sourceKind = domain::AdmitArtworkObservation::SourceKind::Catalogue;
+        obs0.service = "musicbrainz";
+        obs0.artworkKey = "caa-front-1";
+        obs0.listing = listingId;
+        obs0.sha256.fill(0xA1);
+        obs0.width = 160;
+        obs0.height = 160;
+        obs0.format = "jpeg";
+        obs0.pdq = sigA.pdq2;
+        obs0.placeholder = sigA.placeholder;
+        obs0.palette = sigA.palette;
+        obs0.at = 1700000201000LL;
+        batch.observations.push_back(obs0);
+
+        domain::AdmitArtworkObservation obs1;
+        obs1.recording = fileRecId;
+        obs1.sourceKind = domain::AdmitArtworkObservation::SourceKind::Embedded;
+        obs1.embeddedFile = fileId;
+        obs1.embeddedPicture = 0;
+        obs1.sha256.fill(0xB2);
+        obs1.width = 160;
+        obs1.height = 160;
+        obs1.format = "png";
+        obs1.pdq = sigB.pdq2;
+        obs1.placeholder = sigB.placeholder;
+        obs1.palette = sigB.palette;
+        obs1.at = 1700000202000LL;
+        batch.observations.push_back(obs1);
+
+        domain::AdmitArtworkObservation obs2 = obs0;
+        obs2.release.clear();
+        obs2.recording = recB;
+        obs2.at = 1700000203000LL;
+        batch.observations.push_back(obs2);
+
+        domain::AdmitArtworkObservation obs3;
+        obs3.recording = recB;
+        obs3.sourceKind = domain::AdmitArtworkObservation::SourceKind::Sidecar;
+        obs3.sidecarLocator = "/music/Artist/Album/folder.jpg";
+        obs3.sha256.fill(0xC3);
+        obs3.width = 1600;
+        obs3.height = 900;
+        obs3.format = "jpeg";
+        obs3.pdq = sigA.pdq2;
+        obs3.placeholder = sigA.placeholder;
+        obs3.palette = sigA.palette;
+        obs3.at = 1700000204000LL;
+        batch.observations.push_back(obs3);
+
+        domain::AdmitArtworkObservation obs4;
+        obs4.recording = recB;
+        obs4.sourceKind = domain::AdmitArtworkObservation::SourceKind::Url;
+        obs4.url = "https://example.invalid/distant.png";
+        obs4.sha256.fill(0xD4);
+        obs4.width = 160;
+        obs4.height = 160;
+        obs4.format = "png";
+        obs4.pdq = sigADistant;
+        obs4.placeholder = sigA.placeholder;
+        obs4.palette = sigA.palette;
+        obs4.at = 1700000205000LL;
+        batch.observations.push_back(obs4);
+    }
+
+    const std::string batchCmdId = md::TypeId::mint("cmd").format();
+    const auto batchRes = submitCoreCommand(fixture, domain::CoreCommand{batchCmdId, batch, std::nullopt});
+    QVERIFY2(batchRes.has_value(), batchRes.has_value() ? "" : batchRes.error().detail.c_str());
+    QCOMPARE(batchRes->evidenceIds.size(), std::size_t{5});
+    // obs2 reused obs0's exact sha256 evidenceId (zero duplicate artwork!).
+    QCOMPARE(batchRes->evidenceIds[2], batchRes->evidenceIds[0]);
+
+    // Receipt replay of batched AdmitArtworkObservations returns identical evidenceIds!
+    const auto batchReplay = submitCoreCommand(fixture, domain::CoreCommand{batchCmdId, batch, std::nullopt});
+    QVERIFY2(batchReplay.has_value(), batchReplay.has_value() ? "" : batchReplay.error().detail.c_str());
+    QVERIFY(batchReplay->replayed);
+    QCOMPARE(batchReplay->evidenceIds, batchRes->evidenceIds);
+
+    // Confirm ops_artwork_index now has 2 seeded + 4 unique batch rows = 6 rows (NOT 7!), and 5 distinct artworks.
+    QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index"), u"6"_s);
+    QCOMPARE(sqlText(coreDb, "SELECT count(DISTINCT artwork_rid) FROM ops_artwork_index"), u"5"_s);
+    QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE source_kind='catalogue'"), u"1"_s);
+    QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE source_kind='embedded'"), u"1"_s);
+    QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE source_kind='sidecar'"), u"1"_s);
+    QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE source_kind='url'"), u"3"_s);
+
+    // Confirm mark-after-distance fix: obs0's artwork MUST have an accepted pdq-close/2 similar-cover link to multiArtId,
+    // and neither obs3 (1600x900) nor obs4 (distance 30) may have any similar-cover links!
+    QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM link_key WHERE relation='similar-cover' AND state=3"), u"1"_s);
+
+    // Test CoreStore::resolveArtworkForSubject (preferRelease true & false, SameAs walking, localFilePaths, similarNeighbors)!
+    {
+        auto core = domain::CoreStore::open(pair->corePath());
+        QVERIFY(core.has_value());
+
+        // Resolve (fileRecId, relA, preferRelease=true):
+        // relA is same-as relAlias -> finds obs0 (sha256 0xa1...) FIRST, then fileRecId's obs1 (0xb2...) SECOND!
+        const auto resRelFirst = core->resolveArtworkForSubject(fileRecId, relA, true);
+        QVERIFY2(resRelFirst.has_value(), resRelFirst.has_value() ? "" : resRelFirst.error().detail.c_str());
+        QCOMPARE(resRelFirst->direct.size(), std::size_t{2});
+        QCOMPARE(resRelFirst->direct[0].sha256Hex, std::string(64, 'a').replace(0, 64, std::string("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1")));
+        QCOMPARE(resRelFirst->direct[0].placeholderBytes, sigA.placeholder);
+        QCOMPARE(resRelFirst->direct[0].paletteBytes, sigA.palette);
+        QCOMPARE(resRelFirst->direct[1].sha256Hex, std::string("b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"));
+        QCOMPARE(resRelFirst->direct[1].placeholderBytes, sigB.placeholder);
+        QCOMPARE(resRelFirst->direct[1].paletteBytes, sigB.palette);
+        // Active local file path collected from recordingSources(fileRecId)!
+        QCOMPARE(resRelFirst->localFilePaths.size(), std::size_t{1});
+        QCOMPARE(QString::fromStdString(resRelFirst->localFilePaths[0]), flacPath);
+        // One-hop accepted similar-cover neighbor multiArtId collected with its sha256/placeholder/palette!
+        QVERIFY(!resRelFirst->similarNeighbors.empty());
+        QCOMPARE(resRelFirst->similarNeighbors[0].artworkId, multiArtId);
+        QVERIFY(!resRelFirst->similarNeighbors[0].placeholderBytes.empty());
+        QVERIFY(!resRelFirst->similarNeighbors[0].paletteBytes.empty());
+
+        // Resolve with preferRelease=false: fileRecId's obs1 (0xb2...) comes BEFORE relA's obs0 (0xa1...)!
+        const auto resRecFirst = core->resolveArtworkForSubject(fileRecId, relA, false);
+        QVERIFY(resRecFirst.has_value());
+        QCOMPARE(resRecFirst->direct.size(), std::size_t{2});
+        QCOMPARE(resRecFirst->direct[0].sha256Hex, std::string("b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"));
+        QCOMPARE(resRecFirst->direct[1].sha256Hex, std::string("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"));
+    }
+
+    QVERIFY(fixture.shutdown());
+
+    // Schema v32 -> v33 migration backfill check: drop ops_artwork_index, set user_version=32, reopen writable -> repopulated!
+    {
+        sqlite3 *raw = nullptr;
+        QCOMPARE(sqlite3_open(coreDb.toUtf8().constData(), &raw), SQLITE_OK);
+        QVERIFY(sqlite3_exec(raw, "DROP TABLE ops_artwork_index; PRAGMA user_version=32;", nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(raw);
+    }
+    {
+        RuntimeFixture upgraded;
+        QVERIFY2(upgraded.start({}, 10000, &generation), qPrintable(upgraded.startupError()));
+        QVERIFY(upgraded.shutdown());
+    }
+    QCOMPARE(sqlText(coreDb, "PRAGMA user_version"), u"33"_s);
+    QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index"), u"6"_s);
 }
 
 QTEST_MAIN(CoreChromaprintEvidenceTest)

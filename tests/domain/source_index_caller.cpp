@@ -1401,7 +1401,7 @@ void qualifiesSharing(const d::CorePath &path, const Captured &captured, const Q
         named.emplace(std::pair(kind, id), m::encodeNamed(kind, body));
     }
     auto header = object({{"format", text("mzt")}, {"kind", text("playlist")}, {"profile", text("private")},
-        {"version", number(1)}, {"draft", number(5)}, {"playlist", text(id("playlist"))},
+        {"version", number(1)}, {"draft", number(6)}, {"playlist", text(id("playlist"))},
         {"revision", text(id("revision"))}});
     const m::TransformOptions options;
     m::TransformContext context(options);
@@ -4151,7 +4151,7 @@ std::filesystem::path localBindingBundle(const d::HistoryPath &source, const QDi
     const auto playlist = id("playlist");
     const auto revision = id("revision");
     auto header = object({{"format", text("mlb")}, {"profile", text("private")},
-        {"version", number(1)}, {"draft", number(5)}, {"generation", text(id("generation"))},
+        {"version", number(1)}, {"draft", number(6)}, {"generation", text(id("generation"))},
         {"origin", text(installation.writerOrigin)},
         {"inventory", object({{"listeners", arrayOf(text(installation.listener))},
             {"histories", arrayOf(text(listen.history))}, {"playlists", arrayOf(text(playlist))},

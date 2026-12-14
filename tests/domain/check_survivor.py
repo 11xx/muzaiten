@@ -606,6 +606,7 @@ def test_survivor_suite(root: Path):
                          "ops_file_summary_pending_capture_del", "ops_file_summary_pending_summary_ins",
                          "ops_file_summary_pending_summary_upd", "ops_file_summary_pending_summary_del"):
                 con.execute(f"DROP TRIGGER IF EXISTS {trig}")
+            con.execute("DROP TABLE IF EXISTS ops_artwork_index")
             con.execute("DROP TABLE IF EXISTS ops_file_summary_pending")
             con.execute("DROP TABLE IF EXISTS ops_file_summary")
             con.execute("DROP TABLE IF EXISTS ops_chromaprint_band")
@@ -1368,7 +1369,7 @@ def test_survivor_suite(root: Path):
             head = {
                 "format": "mlb",
                 "version": 1,
-                "draft": 5,
+                "draft": 6,
                 "profile": "private",
                 "generation": gen_id,
                 "origin": ACTOR_ORIGIN,
@@ -1737,7 +1738,7 @@ def test_survivor_suite(root: Path):
             head = {
                 "format": "mlb",
                 "version": 1,
-                "draft": 5,
+                "draft": 6,
                 "profile": "private",
                 "generation": gen_id,
                 "origin": ACTOR_ORIGIN,

@@ -384,22 +384,4 @@ ArtworkPdqResult computeArtworkPdq2Rgba8888(int width, int height, std::span<con
     return computeArtworkPdq2Rgb888(width, height, rgb);
 }
 
-int pdqHammingDistance(const std::array<std::uint8_t, 33> &left,
-                       const std::array<std::uint8_t, 33> &right) noexcept
-{
-    int distance = 0;
-    for (std::size_t i = 0; i < 32; ++i) {
-        distance += std::popcount(static_cast<unsigned>(left[i] ^ right[i]));
-    }
-    return distance;
-}
-
-bool pdqAreClose(const std::array<std::uint8_t, 33> &left,
-                 const std::array<std::uint8_t, 33> &right) noexcept
-{
-    return left[32] >= kPdqMinimumQuality
-        && right[32] >= kPdqMinimumQuality
-        && pdqHammingDistance(left, right) <= kPdqCloseTolerance;
-}
-
 } // namespace muzaiten::features

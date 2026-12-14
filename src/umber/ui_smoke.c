@@ -1980,6 +1980,135 @@ done:
     return ok;
 }
 
+static bool smoke_artwork_core_evidence(mzt_renderer *rnd) {
+    /* 1. palette/1 dominant OKLab -> sRGB decoding & validation */
+    static const uint8_t pal_white[9] = {0x01, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00};
+    static const uint8_t pal_black[9] = {0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00};
+    static const uint8_t pal_bad_sum[9] = {0x01, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x03, 0xFF};
+    uint8_t r = 0U, g = 0U, b = 0U;
+    if (!mzt_palette1_dominant_rgb(pal_white, sizeof(pal_white), &r, &g, &b) ||
+        r != 255U || g != 255U || b != 255U) return false;
+    if (!mzt_palette1_dominant_rgb(pal_black, sizeof(pal_black), &r, &g, &b) ||
+        r != 0U || g != 0U || b != 0U) return false;
+    if (mzt_palette1_dominant_rgb(pal_bad_sum, sizeof(pal_bad_sum), &r, &g, &b)) return false;
+
+    /* 2. placeholder/1 ThumbHash RGBA8888 decoding & malformed rejection */
+    static const uint8_t ph_sq[25] = {
+        0x29, 0xf8, 0x01, 0x07, 0x00, 0x49, 0x64, 0x56, 0x43, 0x60, 0x36, 0x77, 0x05,
+        0x48, 0x25, 0x47, 0x39, 0x65, 0x85, 0x2a, 0xf3, 0x0c, 0x96, 0x04, 0xff
+    };
+    static const uint8_t ph_land[18] = {
+        0x20, 0x08, 0x12, 0x02, 0x80, 0x88, 0x88, 0x88, 0x80,
+        0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x55
+    };
+    uint8_t ph_bad_bit23[25];
+    memcpy(ph_bad_bit23, ph_sq, sizeof(ph_sq));
+    ph_bad_bit23[2] |= 0x80U;
+
+    uint8_t *rgba = NULL;
+    int w = 0, h = 0;
+    if (!mzt_placeholder1_decode_rgba(ph_sq, sizeof(ph_sq), &rgba, &w, &h) ||
+        rgba == NULL || w != 32 || h != 32 || rgba[3] != 255U) {
+        free(rgba);
+        return false;
+    }
+    free(rgba);
+    rgba = NULL;
+    if (!mzt_placeholder1_decode_rgba(ph_land, sizeof(ph_land), &rgba, &w, &h) ||
+        rgba == NULL || w != 32 || h != 11 || rgba[3] != 255U) {
+        free(rgba);
+        return false;
+    }
+    free(rgba);
+    rgba = NULL;
+    if (mzt_placeholder1_decode_rgba(ph_bad_bit23, sizeof(ph_bad_bit23), &rgba, &w, &h) ||
+        mzt_placeholder1_decode_rgba(ph_sq, sizeof(ph_sq) - 1U, &rgba, &w, &h)) {
+        free(rgba);
+        return false;
+    }
+
+    /* 3. Dedicated hero placeholder slots (1476 & 1477), never cover LRU slots */
+    mzt_icon_bank bank;
+    mzt_icon_bank_init(&bank);
+    bool slots_ok =
+        mzt_icon_bank_resolve_hero_placeholder(&bank, rnd, MZT_IMG_COVER_BASE, ph_sq, sizeof(ph_sq)) == 0U &&
+        mzt_icon_bank_resolve_hero_placeholder(&bank, rnd, MZT_IMG_HERO_PLACEHOLDER_DETAIL, ph_sq, sizeof(ph_sq)) ==
+            (uint32_t)MZT_IMG_HERO_PLACEHOLDER_DETAIL &&
+        mzt_icon_bank_resolve_hero_placeholder(&bank, rnd, MZT_IMG_HERO_PLACEHOLDER_DETAIL, ph_sq, sizeof(ph_sq)) ==
+            (uint32_t)MZT_IMG_HERO_PLACEHOLDER_DETAIL &&
+        mzt_icon_bank_resolve_hero_placeholder(&bank, rnd, MZT_IMG_HERO_PLACEHOLDER_NOW_PLAYING, ph_land, sizeof(ph_land)) ==
+            (uint32_t)MZT_IMG_HERO_PLACEHOLDER_NOW_PLAYING;
+    int img_w = 0, img_h = 0;
+    slots_ok = slots_ok &&
+        mzt_renderer_get_image(rnd, MZT_IMG_HERO_PLACEHOLDER_DETAIL, &img_w, &img_h, NULL) &&
+        img_w == 32 && img_h == 32 &&
+        mzt_renderer_get_image(rnd, MZT_IMG_HERO_PLACEHOLDER_NOW_PLAYING, &img_w, &img_h, NULL) &&
+        img_w == 32 && img_h == 11;
+    mzt_icon_bank_destroy(&bank);
+    if (!slots_ok) return false;
+
+    /* 4. Wire contract: artwork-sync hints + palette/1 & placeholder/1 on pending & missing replies/pushes */
+    mzt_ipc *ipc = mzt_ipc_create();
+    int peer = -1;
+    char client[64], actor[64], wire[4096];
+    bool ok = false;
+    if (!smoke_ipc_identity_attach(ipc, &peer, client, actor)) goto done;
+
+    mzt_art_sync_item items[2];
+    memset(items, 0, sizeof(items));
+    snprintf(items[0].key, sizeof(items[0].key), "alb_core_1");
+    items[0].source = MZT_ART_SRC_LOCAL;
+    items[0].priority = MZT_ART_PRIO_VIEWPORT;
+    items[0].tier = 256;
+    items[0].release_id = "rel_01TEST";
+    items[0].prefer_release = true;
+
+    snprintf(items[1].key, sizeof(items[1].key), "trk_core_1");
+    items[1].source = MZT_ART_SRC_LOCAL;
+    items[1].priority = MZT_ART_PRIO_VIEWPORT;
+    items[1].tier = 64;
+    items[1].recording_id = "rec_01TEST";
+    items[1].prefer_release = false;
+
+    if (!mzt_ipc_artwork_sync(ipc, 120, items, 2U)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (strstr(wire, "\"release_id\":\"rel_01TEST\"") == NULL ||
+        strstr(wire, "\"prefer_release\":true") == NULL ||
+        strstr(wire, "\"recording_id\":\"rec_01TEST\"") == NULL ||
+        strstr(wire, "\"prefer_release\":false") != NULL) {
+        goto done;
+    }
+
+    const char *sync_reply =
+        "{\"ok\":true,\"results\":["
+        "{\"key\":\"alb_core_1\",\"status\":\"pending\","
+        "\"palette\":\"01ffff000000000400\","
+        "\"placeholder\":\"29f801070049645643603677054825473965852af30c9604ff\"}"
+        "]}";
+    if (!smoke_peer_send_and_poll(peer, ipc, sync_reply)) goto done;
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    const mzt_art_entry *e0 = mzt_ipc_artwork_entry(st, "alb_core_1");
+    if (e0 == NULL || e0->status != MZT_ART_PENDING ||
+        e0->palette_rgb != 0xFFFFFF || e0->placeholder_len != 25U) {
+        goto done;
+    }
+
+    const char *ready_push =
+        "{\"type\":\"artwork-ready\",\"domain\":\"artwork\",\"items\":["
+        "{\"key\":\"trk_core_1\",\"status\":\"missing\","
+        "\"palette\":\"0587bd2f4017c7034df25a01c001fd005d6dd225c0127c002f2a4704620157001dbb3f1478081f000a\","
+        "\"placeholder\":\"200812028088888880888888888888888855\"}"
+        "]}";
+    if (!smoke_peer_send_and_poll(peer, ipc, ready_push)) goto done;
+    const mzt_art_entry *e1 = mzt_ipc_artwork_entry(st, "trk_core_1");
+    ok = (e1 != NULL && e1->status == MZT_ART_DEFINITIVE_MISS &&
+          e1->palette_rgb >= 0 && e1->placeholder_len == 18U);
+done:
+    if (peer >= 0) close(peer);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
 static void smoke_drain_scroll(mzt_ui *ui, double now_ms) {
     for (int i = 1; i <= 30; ++i) (void)mzt_ui_tick(ui, now_ms + (double)i * 16.0);
 }
@@ -6600,11 +6729,12 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
 
         mzt_ipc_destroy(art_ipc);
         bool ok_current = smoke_ipc_current_artwork(save_path);
-        if (!ok_r || !ok_rb || !ok_def || !ok_tr || !ok_inv || !ok_upd || !ok_grow || !ok_current) {
+        bool ok_core_ev = smoke_artwork_core_evidence(rnd);
+        if (!ok_r || !ok_rb || !ok_def || !ok_tr || !ok_inv || !ok_upd || !ok_grow || !ok_current || !ok_core_ev) {
             fprintf(stderr,
-                    "smoke-layout: art_cache state machine check failed (r=%d rb=%d def=%d tr=%d inv=%d upd=%d grow=%d current=%d)\n",
+                    "smoke-layout: art_cache state machine check failed (r=%d rb=%d def=%d tr=%d inv=%d upd=%d grow=%d current=%d core_ev=%d)\n",
                     ok_r ? 1 : 0, ok_rb ? 1 : 0, ok_def ? 1 : 0, ok_tr ? 1 : 0,
-                    ok_inv ? 1 : 0, ok_upd ? 1 : 0, ok_grow ? 1 : 0, ok_current ? 1 : 0);
+                    ok_inv ? 1 : 0, ok_upd ? 1 : 0, ok_grow ? 1 : 0, ok_current ? 1 : 0, ok_core_ev ? 1 : 0);
             return false;
         }
     }

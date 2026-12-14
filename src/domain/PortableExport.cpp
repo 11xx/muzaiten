@@ -30,7 +30,7 @@ Value privateHeader(Carrier carrier, std::string_view origin)
     auto header = object();
     setMember(header, "format", stringValue(carrier == Carrier::Mhm ? "mhm" : "mlb"));
     setMember(header, "version", number(1));
-    setMember(header, "draft", number(5));
+    setMember(header, "draft", number(6));
     setMember(header, "profile", stringValue("private"));
     setMember(header, "generation", stringValue(TypeId::mint("generation").format()));
     setMember(header, "origin", stringValue(origin));
@@ -468,7 +468,7 @@ Value playlistHeader(const Database &core, std::string_view id, RowId &row)
     if (!current.next()) fail(CoreErrorCode::Unheld, "Portable playlist is unavailable");
     row = current.integer(0);
     auto header = decodeRecord(current.bytes(1));
-    setMember(header, "draft", number(5));
+    setMember(header, "draft", number(6));
     setMember(header, "profile", stringValue("private"));
     eraseMember(header, "projection");
     return header;

@@ -928,7 +928,7 @@ QJsonObject ObservedPlaylists::exportMzt(const QString &id, const QString &revis
         auto header = md::object();
         md::setMember(header, "format", md::stringValue("mzt"));
         md::setMember(header, "version", number(1));
-        md::setMember(header, "draft", number(5));
+        md::setMember(header, "draft", number(6));
         md::setMember(header, "profile", md::stringValue("private"));
         md::setMember(header, "kind", md::stringValue("playlist"));
         md::setMember(header, "playlist", textValue(record["id"_L1]));

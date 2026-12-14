@@ -437,13 +437,54 @@ std::size_t boundedBytes(const CoreCommand &command)
         }
         return bytes;
     } else if (const auto *art = std::get_if<AdmitArtworkObservation>(&command.body)) {
-        boundedCoordinate(art->recording);
-        boundedCoordinate(art->service);
-        boundedCoordinate(art->artworkKey);
-        boundedCoordinate(art->format);
-        if (art->width == 0 || art->height == 0 || art->pdq[32] > 100 || art->at < 0)
-            detail::fail(CoreErrorCode::Rejected, "Invalid artwork observation command");
-        return 1 + art->recording.size() + art->service.size() + art->artworkKey.size() + 65;
+        const auto validateArtwork = [&](const AdmitArtworkObservation &item) -> std::size_t {
+            boundedCoordinate(item.recording);
+            boundedCoordinate(item.release);
+            boundedCoordinate(item.service);
+            boundedCoordinate(item.artworkKey);
+            boundedCoordinate(item.listing);
+            boundedCoordinate(item.embeddedFile);
+            boundedCoordinate(item.sidecarLocator);
+            boundedCoordinate(item.url);
+            boundedCoordinate(item.format);
+            if ((item.recording.empty() && item.release.empty())
+                || ((item.width == 0) != (item.height == 0))
+                || (item.hasPdq && item.pdq[32] > 100)
+                || item.placeholder.size() > 128
+                || item.palette.size() > 64
+                || item.at < 0)
+                detail::fail(CoreErrorCode::Rejected, "Invalid artwork observation command");
+            return 1 + item.recording.size() + item.release.size() + item.service.size() + item.artworkKey.size()
+                + item.listing.size() + item.embeddedFile.size() + item.sidecarLocator.size() + item.url.size()
+                + item.placeholder.size() + item.palette.size() + 65;
+        };
+        return validateArtwork(*art);
+    } else if (const auto *artBatch = std::get_if<AdmitArtworkObservations>(&command.body)) {
+        if (artBatch->observations.empty() || artBatch->observations.size() > AdmitArtworkObservations::maxBatchSize)
+            detail::fail(CoreErrorCode::Rejected, "Invalid artwork observation batch command");
+        std::size_t total = 1;
+        for (const auto &item : artBatch->observations) {
+            boundedCoordinate(item.recording);
+            boundedCoordinate(item.release);
+            boundedCoordinate(item.service);
+            boundedCoordinate(item.artworkKey);
+            boundedCoordinate(item.listing);
+            boundedCoordinate(item.embeddedFile);
+            boundedCoordinate(item.sidecarLocator);
+            boundedCoordinate(item.url);
+            boundedCoordinate(item.format);
+            if ((item.recording.empty() && item.release.empty())
+                || ((item.width == 0) != (item.height == 0))
+                || (item.hasPdq && item.pdq[32] > 100)
+                || item.placeholder.size() > 128
+                || item.palette.size() > 64
+                || item.at < 0)
+                detail::fail(CoreErrorCode::Rejected, "Invalid artwork observation command");
+            total += item.recording.size() + item.release.size() + item.service.size() + item.artworkKey.size()
+                + item.listing.size() + item.embeddedFile.size() + item.sidecarLocator.size() + item.url.size()
+                + item.placeholder.size() + item.palette.size() + 65;
+        }
+        return total;
     } else if (const auto *lfp = std::get_if<AdmitListingChromaprint>(&command.body)) {
         boundedCoordinate(lfp->listing);
         boundedCoordinate(lfp->recording);
@@ -906,6 +947,7 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
         || std::holds_alternative<AdmitAuthorityResolution>(command.body)
         || std::holds_alternative<AdmitAcoustIdCandidates>(command.body)
         || std::holds_alternative<AdmitArtworkObservation>(command.body)
+        || std::holds_alternative<AdmitArtworkObservations>(command.body)
         || std::holds_alternative<AdmitListingChromaprint>(command.body);
     const bool affectsRatings = std::holds_alternative<EditLocalRating>(command.body)
         || (observationEdit && std::holds_alternative<RatingEdit>(observationEdit->value))

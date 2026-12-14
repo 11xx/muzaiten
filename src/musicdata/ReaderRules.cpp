@@ -267,9 +267,9 @@ void artwork(const Value &body, const Value &value, bool catalogue)
         requireRule((hasText(ref) || marked(ref)) && !key.empty() && !key.contains("://"), rule);
     }
     const auto *signatures = member(value, "signatures");
-    if (const auto *data = get<Bytes>(member(signatures, "pdq")))
-        requireRule(data->back() <= 100, rule);
-    if (const auto *data = get<Bytes>(member(signatures, "placeholder"))) {
+    if (const auto *data = get<Bytes>(member(signatures, "pdq/2")))
+        requireRule(data->size() == 33 && data->back() <= 100, rule);
+    if (const auto *data = get<Bytes>(member(signatures, "placeholder/1"))) {
         requireRule(data->size() >= 6 && !((*data)[2] & 128), rule);
         const int side = std::max(3, (*data)[3] & 7);
         const bool landscape = ((*data)[4] & 128) != 0;
@@ -281,7 +281,7 @@ void artwork(const Value &body, const Value &value, bool catalogue)
                 coefficients += x * height < width * (height - y);
         requireRule(data->size() == static_cast<std::size_t>(6 + (coefficients + 1) / 2), rule);
     }
-    if (const auto *data = get<Bytes>(member(signatures, "palette"))) {
+    if (const auto *data = get<Bytes>(member(signatures, "palette/1"))) {
         requireRule(!data->empty() && data->front() >= 1 && data->front() <= 5
             && data->size() == 1U + 8U * data->front(), rule);
         unsigned sum = 0;
@@ -387,7 +387,7 @@ void link(const Value &body)
     }
     if (relation == "similar-cover") {
         const auto &cites = items(member(body, "cites"));
-        requireRule(from < to && textMember(body, "rule") == "pdq-close/1" && cites.size() == 2
+        requireRule(from < to && textMember(body, "rule") == "pdq-close/2" && cites.size() == 2
             && asText(cites[0]) != asText(cites[1]), "ARTWORK-SIMILAR");
         for (const auto &cite : cites)
             requireRule(prefix(asText(cite)) == "evidence", "ID-KIND");
