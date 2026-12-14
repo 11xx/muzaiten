@@ -2226,19 +2226,13 @@ PlayerCore::ResolvedMetadataUpdate PlayerCore::applySourceMetadata(Track &track,
     }
     if (!source.sourceAttribution.isEmpty()) track.sourceAttribution = source.sourceAttribution;
     if (!source.artwork.ref.isEmpty()) {
-        if (track.extensionArtworkRef.isEmpty()) {
-            track.extensionArtworkRef = source.artwork.ref;
-            track.extensionArtworkSha256 = source.artwork.sha256;
-            track.extensionArtworkWidth = source.artwork.width;
-            track.extensionArtworkHeight = source.artwork.height;
-        } else if (track.extensionArtworkRef == source.artwork.ref) {
-            if (track.extensionArtworkSha256.isEmpty() && !source.artwork.sha256.isEmpty())
-                track.extensionArtworkSha256 = source.artwork.sha256;
-            if (track.extensionArtworkWidth <= 0 && source.artwork.width > 0)
-                track.extensionArtworkWidth = source.artwork.width;
-            if (track.extensionArtworkHeight <= 0 && source.artwork.height > 0)
-                track.extensionArtworkHeight = source.artwork.height;
-        }
+        applyExtensionArtworkReplacement(
+            track.extensionArtworkRef, track.extensionArtworkSha256,
+            track.extensionArtworkWidth, track.extensionArtworkHeight,
+            track.extensionArtworkProvisional, track.extensionArtworkRefDead,
+            source.artwork.ref, source.artwork.sha256,
+            source.artwork.width, source.artwork.height,
+            /*incomingProvisional=*/false, /*incomingDead=*/false, /*incomingIsFresherLive=*/true);
     }
     const auto &meta = source.metadata;
     if (!meta.isEmpty()) {
@@ -4574,18 +4568,14 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates)
         return nullptr;
     };
     const auto mergePublicArtworkOnly = [](Track &dst, const Track &pubSrc) -> bool {
-        if (pubSrc.extensionArtworkRef.isEmpty()) return false;
-        if (!dst.extensionArtworkRef.isEmpty()
-            && (!dst.extensionArtworkSha256.isEmpty() || pubSrc.extensionArtworkSha256.isEmpty())) {
-            return false;
-        }
-        dst.extensionArtworkRef = pubSrc.extensionArtworkRef;
-        if (!pubSrc.extensionArtworkSha256.isEmpty()) {
-            dst.extensionArtworkSha256 = pubSrc.extensionArtworkSha256;
-        }
-        if (pubSrc.extensionArtworkWidth > 0) dst.extensionArtworkWidth = pubSrc.extensionArtworkWidth;
-        if (pubSrc.extensionArtworkHeight > 0) dst.extensionArtworkHeight = pubSrc.extensionArtworkHeight;
-        return true;
+        return applyExtensionArtworkReplacement(
+            dst.extensionArtworkRef, dst.extensionArtworkSha256,
+            dst.extensionArtworkWidth, dst.extensionArtworkHeight,
+            dst.extensionArtworkProvisional, dst.extensionArtworkRefDead,
+            pubSrc.extensionArtworkRef, pubSrc.extensionArtworkSha256,
+            pubSrc.extensionArtworkWidth, pubSrc.extensionArtworkHeight,
+            pubSrc.extensionArtworkProvisional, pubSrc.extensionArtworkRefDead,
+            /*incomingIsFresherLive=*/true);
     };
     const auto mergeOne = [this](Track &dst, const Track &rawSrc) -> bool {
         const auto dstOwner = playerTrackOwnerKey(dst, m_mediaResolver);
@@ -4656,15 +4646,14 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates)
             dst.extensionListingId = src.extensionListingId;
             changed = true;
         }
-        if (!src.extensionArtworkRef.isEmpty()
-            && (dst.extensionArtworkRef.isEmpty()
-                || (dst.extensionArtworkSha256.isEmpty() && !src.extensionArtworkSha256.isEmpty()))) {
-            dst.extensionArtworkRef = src.extensionArtworkRef;
-            if (!src.extensionArtworkSha256.isEmpty()) {
-                dst.extensionArtworkSha256 = src.extensionArtworkSha256;
-            }
-            if (src.extensionArtworkWidth > 0) dst.extensionArtworkWidth = src.extensionArtworkWidth;
-            if (src.extensionArtworkHeight > 0) dst.extensionArtworkHeight = src.extensionArtworkHeight;
+        if (applyExtensionArtworkReplacement(
+                dst.extensionArtworkRef, dst.extensionArtworkSha256,
+                dst.extensionArtworkWidth, dst.extensionArtworkHeight,
+                dst.extensionArtworkProvisional, dst.extensionArtworkRefDead,
+                src.extensionArtworkRef, src.extensionArtworkSha256,
+                src.extensionArtworkWidth, src.extensionArtworkHeight,
+                src.extensionArtworkProvisional, src.extensionArtworkRefDead,
+                /*incomingIsFresherLive=*/true)) {
             changed = true;
         }
         if (!dst.localCatalogue && src.localCatalogue) {

@@ -128,6 +128,8 @@ struct Track {
     QString extensionArtworkSha256;
     int extensionArtworkWidth = 0;
     int extensionArtworkHeight = 0;
+    bool extensionArtworkProvisional = false;
+    bool extensionArtworkRefDead = false;
     QString sourceAttribution;
     // In-memory hint of the service's reported like state ("like", "dislike",
     // "indifferent"), used for zero-cost preference sync at playback time.
@@ -271,6 +273,81 @@ inline bool isDsdTrack(const Track &track)
         }
     }
     return false;
+}
+
+inline bool shouldReplaceExtensionArtworkRef(const QString &storedRef,
+                                             const QString &storedSha256,
+                                             bool storedProvisional,
+                                             bool storedDead,
+                                             const QString &incomingRef,
+                                             const QString &incomingSha256,
+                                             bool incomingProvisional,
+                                             bool incomingIsFresherLive = false)
+{
+    if (incomingRef.isEmpty()) return false;
+    if (storedRef.isEmpty() || storedDead) return true;
+    // A provisional incoming ref never overwrites an existing non-provisional ref unless dead.
+    if (incomingProvisional && !storedProvisional) return false;
+    if (storedProvisional && !incomingProvisional) return true;
+    if (storedRef == incomingRef) {
+        return storedSha256.isEmpty() && !incomingSha256.isEmpty();
+    }
+    if (storedProvisional && incomingProvisional) {
+        return storedSha256.isEmpty() && !incomingSha256.isEmpty();
+    }
+    if (!incomingSha256.isEmpty() && storedSha256 != incomingSha256) return true;
+    if (incomingIsFresherLive) return true;
+    return false;
+}
+
+inline bool applyExtensionArtworkReplacement(QString &dstRef,
+                                             QString &dstSha256,
+                                             int &dstWidth,
+                                             int &dstHeight,
+                                             bool &dstProvisional,
+                                             bool &dstDead,
+                                             const QString &incomingRef,
+                                             const QString &incomingSha256,
+                                             int incomingWidth,
+                                             int incomingHeight,
+                                             bool incomingProvisional,
+                                             bool incomingDead = false,
+                                             bool incomingIsFresherLive = false)
+{
+    if (incomingDead) {
+        if (!incomingRef.isEmpty() && dstRef == incomingRef && !dstDead) {
+            dstDead = true;
+            return true;
+        }
+        return false;
+    }
+    if (!shouldReplaceExtensionArtworkRef(dstRef, dstSha256, dstProvisional, dstDead,
+                                          incomingRef, incomingSha256, incomingProvisional,
+                                          incomingIsFresherLive)) {
+        return false;
+    }
+    const bool refChanged = (dstRef != incomingRef);
+    const QString prevRef = dstRef;
+    const QString prevSha = dstSha256;
+    const int prevW = dstWidth;
+    const int prevH = dstHeight;
+    const bool prevProv = dstProvisional;
+    const bool prevDead = dstDead;
+
+    dstRef = incomingRef;
+    if (refChanged) {
+        dstSha256 = incomingSha256;
+        dstWidth = incomingWidth > 0 ? incomingWidth : 0;
+        dstHeight = incomingHeight > 0 ? incomingHeight : 0;
+    } else {
+        if (!incomingSha256.isEmpty()) dstSha256 = incomingSha256;
+        if (incomingWidth > 0) dstWidth = incomingWidth;
+        if (incomingHeight > 0) dstHeight = incomingHeight;
+    }
+    dstProvisional = refChanged ? incomingProvisional : (dstProvisional && incomingProvisional);
+    dstDead = false;
+    return dstRef != prevRef || dstSha256 != prevSha || dstWidth != prevW
+        || dstHeight != prevH || dstProvisional != prevProv || dstDead != prevDead;
 }
 
 Q_DECLARE_METATYPE(Track)

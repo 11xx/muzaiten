@@ -440,6 +440,8 @@ private:
             pixels = static_cast<int>(size);
             return true;
         };
+        const auto provisionalVal = obj.value("provisional"_L1);
+        out.provisional = provisionalVal.isBool() && provisionalVal.toBool();
         return text(obj.value("ref"_L1), out.ref, keyBytes) && !out.ref.isEmpty()
             && optional(obj, "sha256"_L1, out.sha256, [this](auto v, auto &bytes) {
                 const auto hash = v.toString();
@@ -948,6 +950,7 @@ std::optional<Track> projectTrackFromItem(
             track.extensionArtworkSha256 = QString::fromLatin1(item.artwork->sha256->toHex());
         track.extensionArtworkWidth = item.artwork->width.value_or(0);
         track.extensionArtworkHeight = item.artwork->height.value_or(0);
+        track.extensionArtworkProvisional = item.artwork->provisional;
     }
     return track;
 }

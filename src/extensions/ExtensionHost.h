@@ -148,7 +148,12 @@ public:
         std::function<void(ExtensionArtwork::VerifiedBytes, QString)> done,
         const QString &sha256Hex = {},
         int targetTier = 256,
-        bool highPriority = false);
+        bool highPriority = false,
+        const QString &mediaItem = {});
+    // Read-only check of whether extension artwork fetching can be dispatched for (extensionId, connectionId).
+    bool canFetchTrackArtwork(const QString &extensionId, const QString &connectionId) const;
+    // Asks running extensions that grant resource.fetch to clear their on-disk image blob caches.
+    void clearArtworkBlobCaches();
     // Cancels a queued not-yet-started raw track artwork request by RequestId,
     // invoking its callback with errorCode = "superseded". Never interrupts an
     // already-started fetch. Returns true if found and canceled before starting.

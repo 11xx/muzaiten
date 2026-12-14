@@ -487,6 +487,15 @@ bool ArtworkStore::openDbLocked()
         return r == SQLITE_OK;
     };
 
+    int currentVersion = 0;
+    {
+        StmtGuard st;
+        if (sqlite3_prepare_v2(db_, "PRAGMA user_version;", -1, &st.stmt, nullptr) == SQLITE_OK
+            && sqlite3_step(st.stmt) == SQLITE_ROW) {
+            currentVersion = sqlite3_column_int(st.stmt, 0);
+        }
+    }
+
     const bool ok =
         execSql("PRAGMA busy_timeout=50;")
         && execSql("PRAGMA journal_mode=WAL;")
@@ -518,6 +527,17 @@ bool ArtworkStore::openDbLocked()
             "  PRIMARY KEY (extension_id, connection_id, artwork_ref)"
             ");")
         && execSql(
+            "CREATE TABLE IF NOT EXISTS ext_subject_alias ("
+            "  extension_id TEXT NOT NULL,"
+            "  connection_id TEXT NOT NULL,"
+            "  subject_uri TEXT NOT NULL,"
+            "  content_id TEXT NOT NULL,"
+            "  source_ref TEXT NOT NULL DEFAULT '',"
+            "  provisional INTEGER NOT NULL DEFAULT 0,"
+            "  updated_at INTEGER NOT NULL,"
+            "  PRIMARY KEY (extension_id, connection_id, subject_uri)"
+            ");")
+        && execSql(
             "CREATE TABLE IF NOT EXISTS renditions ("
             "  content_id TEXT NOT NULL,"
             "  tier INTEGER NOT NULL,"
@@ -532,7 +552,7 @@ bool ArtworkStore::openDbLocked()
             ");")
         && execSql("CREATE INDEX IF NOT EXISTS idx_renditions_last_access "
                    "ON renditions(last_access, content_id, tier);")
-        && execSql("PRAGMA user_version=1;");
+        && (currentVersion >= 2 || execSql("PRAGMA user_version=2;"));
 
     if (!ok) {
         sqlite3_close(db_);
@@ -1043,6 +1063,113 @@ void ArtworkStore::upsertExtRefAliasLocked(const std::string &extensionId,
     }
 }
 
+std::optional<ArtworkStore::ExtSubjectAliasRow> ArtworkStore::lookupExtSubjectAliasExactLocked(
+    const std::string &extensionId, const std::string &connectionId, const std::string &subjectUri) const
+{
+    if (!persistent_ || db_ == nullptr || extensionId.empty() || subjectUri.empty()) return std::nullopt;
+    StmtGuard st;
+    if (sqlite3_prepare_v2(
+            db_,
+            "SELECT content_id, source_ref, provisional FROM ext_subject_alias "
+            "WHERE extension_id = ?1 AND connection_id = ?2 AND subject_uri = ?3",
+            -1, &st.stmt, nullptr) != SQLITE_OK) {
+        return std::nullopt;
+    }
+    sqlite3_bind_text(st.stmt, 1, extensionId.c_str(), static_cast<int>(extensionId.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(st.stmt, 2, connectionId.c_str(), static_cast<int>(connectionId.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(st.stmt, 3, subjectUri.c_str(), static_cast<int>(subjectUri.size()), SQLITE_TRANSIENT);
+    if (sqlite3_step(st.stmt) != SQLITE_ROW) return std::nullopt;
+
+    const char *cid = reinterpret_cast<const char *>(sqlite3_column_text(st.stmt, 0));
+    if (!cid || !isValidSha256Hex(cid)) return std::nullopt;
+    const char *srcRef = reinterpret_cast<const char *>(sqlite3_column_text(st.stmt, 1));
+    ExtSubjectAliasRow row;
+    row.contentId = cid;
+    row.sourceRef = srcRef ? srcRef : "";
+    row.provisional = sqlite3_column_int(st.stmt, 2) != 0;
+    return row;
+}
+
+void ArtworkStore::upsertExtSubjectAliasLocked(const std::string &extensionId,
+                                               const std::string &connectionId,
+                                               const std::string &subjectUri,
+                                               const std::string &contentId,
+                                               const std::string &sourceRef,
+                                               bool provisional,
+                                               std::int64_t nowSec)
+{
+    const std::string lowerContentId = toLowerAscii(contentId);
+    if (!persistent_ || db_ == nullptr || extensionId.empty() || subjectUri.empty()
+        || !isValidSha256Hex(lowerContentId)) {
+        return;
+    }
+
+    std::string finalContentId = lowerContentId;
+    std::string finalSourceRef = sourceRef;
+    bool finalProvisional = provisional;
+
+    if (const auto existing = lookupExtSubjectAliasExactLocked(extensionId, connectionId, subjectUri)) {
+        if (provisional && !existing->provisional) {
+            // Never overwrite a non-provisional subject alias with a provisional one.
+            return;
+        }
+        if (!provisional && existing->provisional) {
+            // Always upgrade a provisional row to the non-provisional binding.
+            finalContentId = lowerContentId;
+            finalSourceRef = sourceRef;
+            finalProvisional = false;
+        } else {
+            const bool distinctNonEmptyRefs = !sourceRef.empty()
+                && !existing->sourceRef.empty()
+                && sourceRef != existing->sourceRef;
+            if (distinctNonEmptyRefs) {
+                // A distinct source ref of equal provisional class replaces the earlier binding.
+                finalContentId = lowerContentId;
+                finalSourceRef = sourceRef;
+            } else if (existing->contentId == lowerContentId) {
+                finalContentId = existing->contentId;
+                finalSourceRef = !sourceRef.empty() ? sourceRef : existing->sourceRef;
+            } else {
+                const int existingMaxTier = maxAvailableTierLocked(existing->contentId);
+                const int newMaxTier = maxAvailableTierLocked(lowerContentId);
+                if (existingMaxTier > 0 && newMaxTier < existingMaxTier) {
+                    finalContentId = existing->contentId;
+                    if (existing->sourceRef.empty() && !sourceRef.empty()) {
+                        finalSourceRef = sourceRef;
+                    } else {
+                        return;
+                    }
+                } else {
+                    finalContentId = lowerContentId;
+                    finalSourceRef = sourceRef;
+                }
+            }
+        }
+    }
+
+    StmtGuard st;
+    if (sqlite3_prepare_v2(
+            db_,
+            "INSERT INTO ext_subject_alias "
+            "(extension_id, connection_id, subject_uri, content_id, source_ref, provisional, updated_at) "
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) "
+            "ON CONFLICT(extension_id, connection_id, subject_uri) DO UPDATE SET "
+            "  content_id = excluded.content_id,"
+            "  source_ref = excluded.source_ref,"
+            "  provisional = excluded.provisional,"
+            "  updated_at = excluded.updated_at",
+            -1, &st.stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(st.stmt, 1, extensionId.c_str(), static_cast<int>(extensionId.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(st.stmt, 2, connectionId.c_str(), static_cast<int>(connectionId.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(st.stmt, 3, subjectUri.c_str(), static_cast<int>(subjectUri.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(st.stmt, 4, finalContentId.c_str(), static_cast<int>(finalContentId.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(st.stmt, 5, finalSourceRef.c_str(), static_cast<int>(finalSourceRef.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int(st.stmt, 6, finalProvisional ? 1 : 0);
+        sqlite3_bind_int64(st.stmt, 7, nowSec);
+        sqlite3_step(st.stmt);
+    }
+}
+
 std::string ArtworkStore::resolveFolderArtPath(const std::string &dirPath, bool forceCheck)
 {
     if (dirPath.empty()) return {};
@@ -1392,9 +1519,34 @@ void ArtworkStore::executeExtensionIngest(const Job &job, ResolveResult &out)
     ResolveResult res = materializeOrHitContent(
         contentId, job.rawBytes, job.tier, /*isExtensionDelivery=*/true, job.clearEpoch, job.readBytes);
     if (res.status == ResolveStatus::Ready) {
-        if (!job.extensionId.empty() && !job.artworkRef.empty()) {
+        if (!job.extAliases.empty() && !res.contentId.empty()) {
             std::scoped_lock lock(dbMutex_);
-            upsertExtRefAliasLocked(job.extensionId, job.connectionId, job.artworkRef, contentId, nowEpochSeconds());
+            if (persistent_ && db_ != nullptr
+                && clearEpoch_.load(std::memory_order_acquire) == job.clearEpoch) {
+                const std::int64_t nowSec = nowEpochSeconds();
+                char *err = nullptr;
+                const bool inTx = (sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, &err) == SQLITE_OK);
+                if (err) {
+                    sqlite3_free(err);
+                    err = nullptr;
+                }
+                for (const Job::ExtAliasRequest &req : job.extAliases) {
+                    if (req.extensionId.empty()) continue;
+                    if (!req.artworkRef.empty()) {
+                        upsertExtRefAliasLocked(req.extensionId, req.connectionId, req.artworkRef,
+                                                res.contentId, nowSec);
+                    }
+                    if (!req.subjectUri.empty()) {
+                        upsertExtSubjectAliasLocked(req.extensionId, req.subjectConnectionId,
+                                                    req.subjectUri, res.contentId, req.artworkRef,
+                                                    req.subjectProvisional, nowSec);
+                    }
+                }
+                if (inTx) {
+                    sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, &err);
+                    if (err) sqlite3_free(err);
+                }
+            }
         }
         out = std::move(res);
     } else if (res.status == ResolveStatus::Superseded) {
@@ -1625,7 +1777,11 @@ JobId ArtworkStore::enqueueJob(Job job)
                         }
                         if (job.forceCheck) existing.forceCheck = true;
                         if (job.readBytes) existing.readBytes = true;
+                        if (existing.rawBytes.empty() && !job.rawBytes.empty()) {
+                            existing.rawBytes = std::move(job.rawBytes);
+                        }
                         for (auto &w : job.waiters) existing.waiters.push_back(std::move(w));
+                        for (auto &a : job.extAliases) existing.extAliases.push_back(std::move(a));
                         coalesced = true;
                         break;
                     }
@@ -1748,68 +1904,11 @@ ProbeResult ArtworkStore::probeLocal(std::string_view directory,
     return {};
 }
 
-ProbeResult ArtworkStore::probeExtension(std::string_view extensionId,
-                                         std::string_view connectionId,
-                                         std::string_view artworkRef,
-                                         std::string_view sha256Hex,
-                                         int requestedPx,
-                                         bool allowNowPlaying1024) const
+ProbeResult ArtworkStore::probeContentIdLocked(const std::string &lowerSha,
+                                               int tier,
+                                               bool allowLowerTierFallback) const
 {
-    const int tier = ArtworkSizing::canonicalTier(requestedPx, allowNowPlaying1024);
-    const std::string lowerSha = toLowerAscii(sha256Hex);
-    const bool hasValidSha = isValidSha256Hex(lowerSha);
-
-    std::scoped_lock lock(dbMutex_);
-    if (!persistent_ || db_ == nullptr) return {};
-
-    std::optional<RenditionRow> rend;
-    std::string absPath;
-    if (hasValidSha) {
-        if (auto direct = findRenditionLocked(lowerSha, tier); direct && !direct->relPath.empty()) {
-            std::string candidate = joinPath(storeDir_, direct->relPath);
-            if (fileExistsNonEmpty(candidate)) {
-                rend = std::move(direct);
-                absPath = std::move(candidate);
-            }
-        }
-    }
-    if (!rend && !extensionId.empty() && !artworkRef.empty()) {
-        if (auto alias = lookupExtRefAliasLocked(std::string(extensionId),
-                                                 std::string(connectionId),
-                                                 std::string(artworkRef))) {
-            if (auto aliased = findRenditionLocked(*alias, tier); aliased && !aliased->relPath.empty()) {
-                std::string candidate = joinPath(storeDir_, aliased->relPath);
-                if (fileExistsNonEmpty(candidate)) {
-                    rend = std::move(aliased);
-                    absPath = std::move(candidate);
-                }
-            }
-        }
-    }
-    if (!rend) return {};
-
-    ProbeResult out;
-    out.hit = true;
-    out.path = absPath;
-    out.contentId = rend->contentId;
-    out.tier = rend->tier;
-    out.format = rend->format;
-    out.opaque = rend->opaque;
-    out.avgRgb = rend->avgRgb;
-    return out;
-}
-
-ProbeResult ArtworkStore::probeByContentId(std::string_view sha256Hex,
-                                           int requestedPx,
-                                           bool allowNowPlaying1024,
-                                           bool allowLowerTierFallback) const
-{
-    const std::string lowerSha = toLowerAscii(sha256Hex);
-    if (!isValidSha256Hex(lowerSha)) return {};
-    const int tier = ArtworkSizing::canonicalTier(requestedPx, allowNowPlaying1024);
-
-    std::scoped_lock lock(dbMutex_);
-    if (!persistent_ || db_ == nullptr) return {};
+    if (!persistent_ || db_ == nullptr || !isValidSha256Hex(lowerSha)) return {};
 
     auto rend = findRenditionLocked(lowerSha, tier);
     std::string absPath;
@@ -1874,13 +1973,104 @@ ProbeResult ArtworkStore::probeByContentId(std::string_view sha256Hex,
 
     ProbeResult out;
     out.hit = true;
-    out.path = absPath;
+    out.path = std::move(absPath);
     out.contentId = rend->contentId;
     out.tier = rend->tier;
     out.format = rend->format;
     out.opaque = rend->opaque;
     out.avgRgb = rend->avgRgb;
     return out;
+}
+
+ProbeResult ArtworkStore::probeExtension(std::string_view extensionId,
+                                         std::string_view connectionId,
+                                         std::string_view artworkRef,
+                                         std::string_view sha256Hex,
+                                         int requestedPx,
+                                         bool allowNowPlaying1024,
+                                         bool allowLowerTierFallback) const
+{
+    const int tier = ArtworkSizing::canonicalTier(requestedPx, allowNowPlaying1024);
+    const std::string lowerSha = toLowerAscii(sha256Hex);
+    const bool hasValidSha = isValidSha256Hex(lowerSha);
+
+    std::scoped_lock lock(dbMutex_);
+    if (!persistent_ || db_ == nullptr) return {};
+
+    if (hasValidSha) {
+        if (ProbeResult hit = probeContentIdLocked(lowerSha, tier, allowLowerTierFallback); hit.hit) {
+            return hit;
+        }
+    }
+    if (!extensionId.empty() && !artworkRef.empty()) {
+        if (auto alias = lookupExtRefAliasLocked(std::string(extensionId),
+                                                 std::string(connectionId),
+                                                 std::string(artworkRef))) {
+            if (ProbeResult hit = probeContentIdLocked(*alias, tier, allowLowerTierFallback); hit.hit) {
+                return hit;
+            }
+        }
+    }
+    return {};
+}
+
+ProbeResult ArtworkStore::probeExtensionSubject(std::string_view extensionId,
+                                                std::string_view connectionId,
+                                                std::string_view subjectUri,
+                                                int requestedPx,
+                                                bool allowNowPlaying1024,
+                                                bool allowLowerTierFallback) const
+{
+    if (extensionId.empty() || subjectUri.empty()) return {};
+    const int tier = ArtworkSizing::canonicalTier(requestedPx, allowNowPlaying1024);
+
+    std::scoped_lock lock(dbMutex_);
+    if (!persistent_ || db_ == nullptr) return {};
+
+    const std::string extId(extensionId);
+    const std::string subj(subjectUri);
+
+    if (!connectionId.empty()) {
+        if (const auto exact = lookupExtSubjectAliasExactLocked(extId, std::string(connectionId), subj)) {
+            if (ProbeResult hit = probeContentIdLocked(exact->contentId, tier, allowLowerTierFallback); hit.hit) {
+                return hit;
+            }
+        }
+    }
+
+    if (const auto pub = lookupExtSubjectAliasExactLocked(extId, std::string{}, subj)) {
+        if (ProbeResult hit = probeContentIdLocked(pub->contentId, tier, allowLowerTierFallback); hit.hit) {
+            return hit;
+        }
+    }
+
+    return {};
+}
+
+void ArtworkStore::recordExtensionSubjectAlias(const std::string &extensionId,
+                                               const std::string &connectionId,
+                                               const std::string &subjectUri,
+                                               const std::string &contentId,
+                                               const std::string &sourceRef,
+                                               bool provisional)
+{
+    if (extensionId.empty() || subjectUri.empty() || contentId.empty()) return;
+    std::scoped_lock lock(dbMutex_);
+    upsertExtSubjectAliasLocked(extensionId, connectionId, subjectUri, contentId, sourceRef,
+                                provisional, nowEpochSeconds());
+}
+
+ProbeResult ArtworkStore::probeByContentId(std::string_view sha256Hex,
+                                           int requestedPx,
+                                           bool allowNowPlaying1024,
+                                           bool allowLowerTierFallback) const
+{
+    const std::string lowerSha = toLowerAscii(sha256Hex);
+    if (!isValidSha256Hex(lowerSha)) return {};
+    const int tier = ArtworkSizing::canonicalTier(requestedPx, allowNowPlaying1024);
+
+    std::scoped_lock lock(dbMutex_);
+    return probeContentIdLocked(lowerSha, tier, allowLowerTierFallback);
 }
 
 std::vector<std::uint8_t> ArtworkStore::readLocalArtworkSourceBytes(
@@ -2053,19 +2243,29 @@ JobId ArtworkStore::ingestExtensionBytesAsync(std::string extensionId,
                                               bool allowNowPlaying1024,
                                               Priority priority,
                                               bool readBytes,
-                                              ResolveCallback callback)
+                                              ResolveCallback callback,
+                                              std::string subjectUri,
+                                              bool subjectProvisional,
+                                              std::string subjectConnectionId)
 {
     const int tier = ArtworkSizing::canonicalTier(requestedPx, allowNowPlaying1024);
     Job job;
     job.kind = JobKind::ExtensionIngest;
     job.priority = priority;
-    job.extensionId = std::move(extensionId);
-    job.connectionId = std::move(connectionId);
-    job.artworkRef = std::move(artworkRef);
     job.rawBytes = std::move(rawBytes);
     job.sha256Hex = std::move(expectedSha256Hex);
     job.tier = tier;
     job.readBytes = readBytes;
+    if (!extensionId.empty() && (!artworkRef.empty() || !subjectUri.empty())) {
+        Job::ExtAliasRequest req;
+        req.extensionId = std::move(extensionId);
+        req.connectionId = std::move(connectionId);
+        req.artworkRef = std::move(artworkRef);
+        req.subjectConnectionId = std::move(subjectConnectionId);
+        req.subjectUri = std::move(subjectUri);
+        req.subjectProvisional = subjectProvisional;
+        job.extAliases.push_back(std::move(req));
+    }
     // Dedup only if expectedSha256Hex is known (avoid conflating different payloads for the same ref).
     if (!job.sha256Hex.empty()) {
         job.dedupKey = extensionIngestJobKey(job.sha256Hex, tier);
@@ -2225,6 +2425,7 @@ int ArtworkStore::clear()
                          "DELETE FROM source_alias;"
                          "DELETE FROM folder_probe;"
                          "DELETE FROM ext_ref_alias;"
+                         "DELETE FROM ext_subject_alias;"
                          "COMMIT;",
                          nullptr, nullptr, &err);
             if (err) sqlite3_free(err);

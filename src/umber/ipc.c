@@ -3936,6 +3936,11 @@ bool mzt_ipc_artwork_handle_update(mzt_ipc *c, const char *cache_key, const char
             e->damage_checked = false;
             e->transient_retries = 0U;
             e->next_retry_ms = 0.0;
+            if (e->status == MZT_ART_PENDING) {
+                e->status = MZT_ART_NONE;
+                e->pending_since_ms = 0.0;
+                e->requested_tier = 0;
+            }
         } else if (ap[0] != '\0') {
             copy_str(e->path, sizeof(e->path), ap);
             if (e->status != MZT_ART_PENDING) {
@@ -4016,11 +4021,7 @@ static void apply_artwork_reply(mzt_ipc *c, const pending_req *pr, const mzt_jso
     uint8_t rph_len = 0U;
     int32_t rph_rgb = -1;
     if (ok) {
-        const mzt_json *jrgb = mzt_json_get(msg, "avg_rgb");
-        if (jrgb != NULL) {
-            int64_t v = mzt_json_i64(jrgb, -1);
-            if (v >= 0 && v <= 0xFFFFFFLL) ravg_rgb = (int32_t)v;
-        }
+        ravg_rgb = parse_rgb_json(mzt_json_get(msg, "avg_rgb"));
         rpal_rgb = parse_palette_json(mzt_json_get(msg, "palette"));
         parse_placeholder_json(mzt_json_get(msg, "placeholder"), rph_bytes, &rph_len, &rph_rgb);
         if (ravg_rgb < 0 && rph_rgb >= 0) ravg_rgb = rph_rgb;

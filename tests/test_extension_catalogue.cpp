@@ -17960,6 +17960,105 @@ for raw in sys.stdin:
         QVERIFY2(exportCoreRecordsAndVerifyMdcheck(corePath->filePath(), stateRoot.filePath(u"held-conflict.mlb"_s), &mdErr),
                  qPrintable(mdErr));
     }
+
+    void provisionalArtworkWireAndSafeRefReplacement()
+    {
+        using namespace ExtensionCatalogue;
+        const QJsonObject pageResp{
+            {u"items"_s, QJsonArray{
+                QJsonObject{
+                    {u"subject_kind"_s, u"recording"_s},
+                    {u"ref"_s, QJsonObject{{u"service"_s, u"ytm"_s}, {u"item"_s, u"recording"_s}, {u"key"_s, u"vid-prov"_s}}},
+                    {u"scope"_s, u"public"_s},
+                    {u"fields"_s, QJsonObject{{u"title"_s, u"Provisional Cover Track"_s}}},
+                    {u"listing"_s, QJsonObject{{u"service"_s, u"ytm"_s}, {u"item"_s, u"recording"_s}, {u"key"_s, u"vid-prov"_s}, {u"playable"_s, true}}},
+                    {u"artwork"_s, QJsonObject{{u"ref"_s, u"ytimg-hq-1"_s}, {u"provisional"_s, true}}},
+                },
+                QJsonObject{
+                    {u"subject_kind"_s, u"recording"_s},
+                    {u"ref"_s, QJsonObject{{u"service"_s, u"ytm"_s}, {u"item"_s, u"recording"_s}, {u"key"_s, u"vid-real"_s}}},
+                    {u"scope"_s, u"public"_s},
+                    {u"fields"_s, QJsonObject{{u"title"_s, u"Real Cover Track"_s}}},
+                    {u"listing"_s, QJsonObject{{u"service"_s, u"ytm"_s}, {u"item"_s, u"recording"_s}, {u"key"_s, u"vid-real"_s}, {u"playable"_s, true}}},
+                    {u"artwork"_s, QJsonObject{{u"ref"_s, u"lh3-real-1"_s}}},
+                },
+                QJsonObject{
+                    {u"subject_kind"_s, u"recording"_s},
+                    {u"ref"_s, QJsonObject{{u"service"_s, u"ytm"_s}, {u"item"_s, u"recording"_s}, {u"key"_s, u"vid-nonbool"_s}}},
+                    {u"scope"_s, u"public"_s},
+                    {u"fields"_s, QJsonObject{{u"title"_s, u"NonBool Provisional Track"_s}}},
+                    {u"listing"_s, QJsonObject{{u"service"_s, u"ytm"_s}, {u"item"_s, u"recording"_s}, {u"key"_s, u"vid-nonbool"_s}, {u"playable"_s, true}}},
+                    {u"artwork"_s, QJsonObject{{u"ref"_s, u"lh3-real-2"_s}, {u"provisional"_s, u"yes"_s}}},
+                },
+            }},
+            {u"next"_s, QJsonValue::Null},
+        };
+        const auto decoded = Wire::decode(pageResp, Browse{u"home"_s, {}});
+        QVERIFY(decoded.has_value());
+        const auto *page = std::get_if<Page>(&decoded->content);
+        QVERIFY(page != nullptr);
+        QCOMPARE(page->items.size(), 3);
+
+        QVERIFY(page->items.at(0).artwork.has_value());
+        QCOMPARE(page->items.at(0).artwork->ref, u"ytimg-hq-1"_s);
+        QCOMPARE(page->items.at(0).artwork->provisional, true);
+
+        QVERIFY(page->items.at(1).artwork.has_value());
+        QCOMPARE(page->items.at(1).artwork->ref, u"lh3-real-1"_s);
+        QCOMPARE(page->items.at(1).artwork->provisional, false);
+
+        QVERIFY(page->items.at(2).artwork.has_value());
+        QCOMPARE(page->items.at(2).artwork->ref, u"lh3-real-2"_s);
+        QCOMPARE(page->items.at(2).artwork->provisional, false);
+
+        const auto projProv = projectTrackFromItem(u"org.muzaiten.ytm"_s, {}, nullptr, page->items.at(0), false);
+        QVERIFY(projProv.has_value());
+        QCOMPARE(projProv->extensionArtworkRef, u"ytimg-hq-1"_s);
+        QCOMPARE(projProv->extensionArtworkProvisional, true);
+
+        const auto projReal = projectTrackFromItem(u"org.muzaiten.ytm"_s, {}, nullptr, page->items.at(1), false);
+        QVERIFY(projReal.has_value());
+        QCOMPARE(projReal->extensionArtworkRef, u"lh3-real-1"_s);
+        QCOMPARE(projReal->extensionArtworkProvisional, false);
+
+        // Safe ref replacement invariants:
+        QString ref = u"ytimg-hq-1"_s;
+        QString sha = QString(64, QLatin1Char('a'));
+        int w = 480, h = 360;
+        bool provisional = true;
+        bool dead = false;
+
+        // 1. Non-provisional upgrades provisional and resets mismatched sha256 when ref changes.
+        QVERIFY(applyExtensionArtworkReplacement(
+            ref, sha, w, h, provisional, dead,
+            u"lh3-real-1"_s, QString{}, 544, 544, /*incomingProvisional=*/false, false, false));
+        QCOMPARE(ref, u"lh3-real-1"_s);
+        QVERIFY(sha.isEmpty());
+        QCOMPARE(w, 544);
+        QCOMPARE(h, 544);
+        QCOMPARE(provisional, false);
+        QCOMPARE(dead, false);
+
+        // 2. Provisional incoming NEVER overwrites an existing live non-provisional ref.
+        QVERIFY(!applyExtensionArtworkReplacement(
+            ref, sha, w, h, provisional, dead,
+            u"ytimg-hq-2"_s, QString(64, QLatin1Char('b')), 480, 360,
+            /*incomingProvisional=*/true, false, /*incomingIsFresherLive=*/true));
+        QCOMPARE(ref, u"lh3-real-1"_s);
+        QCOMPARE(provisional, false);
+
+        // 3. Marking stored ref dead allows replacement even by a provisional fallback.
+        QVERIFY(applyExtensionArtworkReplacement(
+            ref, sha, w, h, provisional, dead,
+            u"lh3-real-1"_s, QString{}, 0, 0, false, /*incomingDead=*/true, false));
+        QCOMPARE(dead, true);
+        QVERIFY(applyExtensionArtworkReplacement(
+            ref, sha, w, h, provisional, dead,
+            u"ytimg-hq-2"_s, QString{}, 480, 360, /*incomingProvisional=*/true, false, true));
+        QCOMPARE(ref, u"ytimg-hq-2"_s);
+        QCOMPARE(provisional, true);
+        QCOMPARE(dead, false);
+    }
 };
 
 int main(int argc, char **argv)

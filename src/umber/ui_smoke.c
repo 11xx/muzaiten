@@ -2588,8 +2588,100 @@ static bool smoke_artwork_core_evidence(mzt_renderer *rnd, const char *save_path
     if (!smoke_peer_send_and_poll(peer, ipc, ready_push)) goto done;
     const mzt_art_entry *e1 = mzt_ipc_artwork_entry(st, "trk_core_1");
     if (e1 == NULL || e1->status != MZT_ART_DEFINITIVE_MISS ||
-        e1->palette_rgb < 0 || e1->placeholder_len != 18U) {
+        e1->avg_rgb != -1 || e1->palette_rgb < 0 || e1->placeholder_len != 18U) {
         goto done;
+    }
+
+    /* 4b. avg_rgb sentinel (-1 vs pure black 0), palette/placeholder preservation, and PENDING global invalidation */
+    {
+        mzt_art_sync_item chk_items[4];
+        memset(chk_items, 0, sizeof(chk_items));
+        snprintf(chk_items[0].key, sizeof(chk_items[0].key), "art_tmiss_no_rgb");
+        chk_items[0].source = MZT_ART_SRC_LOCAL;
+        chk_items[0].priority = MZT_ART_PRIO_VIEWPORT;
+        chk_items[0].tier = 256;
+        chk_items[0].directory = "/music/tm";
+
+        snprintf(chk_items[1].key, sizeof(chk_items[1].key), "art_ready_black");
+        chk_items[1].source = MZT_ART_SRC_LOCAL;
+        chk_items[1].priority = MZT_ART_PRIO_VIEWPORT;
+        chk_items[1].tier = 256;
+        chk_items[1].directory = "/music/blk";
+
+        snprintf(chk_items[2].key, sizeof(chk_items[2].key), "art_ready_no_rgb");
+        chk_items[2].source = MZT_ART_SRC_LOCAL;
+        chk_items[2].priority = MZT_ART_PRIO_VIEWPORT;
+        chk_items[2].tier = 256;
+        chk_items[2].directory = "/music/nrgb";
+
+        snprintf(chk_items[3].key, sizeof(chk_items[3].key), "art_pend_inv");
+        chk_items[3].source = MZT_ART_SRC_LOCAL;
+        chk_items[3].priority = MZT_ART_PRIO_VIEWPORT;
+        chk_items[3].tier = 256;
+        chk_items[3].directory = "/music/pinv";
+
+        if (!mzt_ipc_artwork_sync(ipc, 120, chk_items, 4U)) goto done;
+        (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+        const char *chk_reply =
+            "{\"ok\":true,\"results\":["
+            "{\"key\":\"art_tmiss_no_rgb\",\"status\":\"transient_missing\","
+            "\"palette\":\"01ffff000000000400\"},"
+            "{\"key\":\"art_ready_black\",\"status\":\"ready\","
+            "\"path\":\"/cache/black.jpg\",\"width\":256,\"height\":256,\"tier\":256,"
+            "\"opaque\":true,\"avg_rgb\":0},"
+            "{\"key\":\"art_ready_no_rgb\",\"status\":\"pending\","
+            "\"palette\":\"01ffff000000000400\","
+            "\"placeholder\":\"29f801070049645643603677054825473965852af30c9604ff\"},"
+            "{\"key\":\"art_pend_inv\",\"status\":\"pending\",\"tier\":256}"
+            "]}";
+        if (!smoke_peer_send_and_poll(peer, ipc, chk_reply)) goto done;
+
+        const mzt_art_entry *e_tm = mzt_ipc_artwork_entry(st, "art_tmiss_no_rgb");
+        const mzt_art_entry *e_blk = mzt_ipc_artwork_entry(st, "art_ready_black");
+        const mzt_art_entry *e_nrgb = mzt_ipc_artwork_entry(st, "art_ready_no_rgb");
+        const mzt_art_entry *e_pi = mzt_ipc_artwork_entry(st, "art_pend_inv");
+        if (e_tm == NULL || e_tm->status != MZT_ART_TRANSIENT_MISS ||
+            e_tm->avg_rgb != -1 || e_tm->palette_rgb != 0xFFFFFF ||
+            e_blk == NULL || e_blk->status != MZT_ART_READY || e_blk->avg_rgb != 0 ||
+            e_nrgb == NULL || e_nrgb->status != MZT_ART_PENDING ||
+            e_nrgb->avg_rgb != -1 || e_nrgb->palette_rgb != 0xFFFFFF ||
+            e_nrgb->placeholder_len != 25U ||
+            e_pi == NULL || e_pi->status != MZT_ART_PENDING || e_pi->avg_rgb != -1 ||
+            e_pi->requested_tier != 256 || e_pi->pending_since_ms <= 0.0) {
+            goto done;
+        }
+
+        /* Ready reply with omitted avg_rgb sets avg_rgb=-1 and preserves palette/placeholder. */
+        chk_items[2].force_check = true;
+        if (!mzt_ipc_artwork_sync(ipc, 120, &chk_items[2], 1U)) goto done;
+        (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+        const char *ready_nrgb_reply =
+            "{\"ok\":true,\"results\":["
+            "{\"key\":\"art_ready_no_rgb\",\"status\":\"ready\","
+            "\"path\":\"/cache/norgb.jpg\",\"width\":256,\"height\":256,\"tier\":256,"
+            "\"opaque\":true}"
+            "]}";
+        if (!smoke_peer_send_and_poll(peer, ipc, ready_nrgb_reply)) goto done;
+        e_nrgb = mzt_ipc_artwork_entry(st, "art_ready_no_rgb");
+        if (e_nrgb == NULL || e_nrgb->status != MZT_ART_READY ||
+            e_nrgb->avg_rgb != -1 || e_nrgb->palette_rgb != 0xFFFFFF ||
+            e_nrgb->placeholder_len != 25U) {
+            goto done;
+        }
+
+        /* Global cache invalidation resets PENDING entries immediately instead of waiting 15s. */
+        e_pi = mzt_ipc_artwork_entry(st, "art_pend_inv");
+        if (e_pi == NULL || e_pi->status != MZT_ART_PENDING) goto done;
+        double pi_ts = e_pi->pending_since_ms;
+        if (mzt_ipc_artwork_needs_recheck(e_pi, pi_ts + 100.0, false)) goto done;
+        if (!mzt_ipc_artwork_handle_update(ipc, "", "", true)) goto done;
+        e_pi = mzt_ipc_artwork_entry(st, "art_pend_inv");
+        if (e_pi == NULL || e_pi->status != MZT_ART_NONE ||
+            e_pi->pending_since_ms != 0.0 || e_pi->requested_tier != 0 ||
+            !e_pi->needs_recheck ||
+            !mzt_ipc_artwork_needs_recheck(e_pi, pi_ts + 100.0, false)) {
+            goto done;
+        }
     }
 
     /* 5. artwork-sync dedupe by key, hash stability across PENDING->READY, resident content_id, transient-miss backoff */

@@ -137,6 +137,10 @@ private:
         QString listingId;
         QString corePaletteHex;
         QString corePlaceholderHex;
+        QString subjectUri;
+        QString mediaItem;
+        QString subjectConnectionId;
+        bool subjectProvisional = false;
     };
 
     struct ArtworkSyncItem {
@@ -157,6 +161,10 @@ private:
         QString connectionId;
         QString artworkRef;
         QString sha256;
+        QString subjectUri;
+        QString mediaItem;
+        QString subjectConnectionId;
+        bool subjectProvisional = false;
         bool metaCacheFilled = false;
         bool metaCacheBlockedByPin = false;
         QUuid routeId;
@@ -286,8 +294,19 @@ private:
         ExtensionCatalogue::Detail detailQuery{};
         QString observedRevision;
         QVector<PendingQuery> pending;
+        struct CatalogueArtworkMeta {
+            QString subjectUri;
+            QString mediaItem;
+            QString subjectConnectionId;
+            bool subjectProvisional = false;
+        };
+        QHash<QUuid, CatalogueArtworkMeta> pageArtworkMeta;
+        QHash<QUuid, CatalogueArtworkMeta> detailArtworkMeta;
+        void rebuildArtworkMeta(bool detail);
         void supersede(bool detailOnly);
         const ExtensionCatalogue::Artwork *artwork(const QUuid &handle, bool detail) const;
+        const ExtensionCatalogue::Item *artworkItem(const QUuid &handle, bool detail) const;
+        CatalogueArtworkMeta artworkMeta(const QUuid &handle, bool detail) const;
     };
 
     LibraryReader *ensureLibraryReader();

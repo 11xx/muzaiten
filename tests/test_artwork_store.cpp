@@ -212,12 +212,15 @@ ResolveResult lookupExtSync(ArtworkStore &store, const std::string &ext, const s
 
 ResolveResult ingestExtSync(ArtworkStore &store, const std::string &ext, const std::string &conn,
                             const std::string &ref, std::vector<std::uint8_t> raw,
-                            const std::string &sha, int px, bool allow1024 = false)
+                            const std::string &sha, int px, bool allow1024 = false,
+                            const std::string &subjectUri = {}, bool subjectProvisional = false,
+                            const std::string &subjectConnectionId = {})
 {
     std::promise<ResolveResult> prom;
     auto fut = prom.get_future();
     store.ingestExtensionBytesAsync(ext, conn, ref, std::move(raw), sha, px, allow1024, Priority::Viewport, false,
-                                    [&prom](ResolveResult r) { prom.set_value(std::move(r)); });
+                                    [&prom](ResolveResult r) { prom.set_value(std::move(r)); },
+                                    subjectUri, subjectProvisional, subjectConnectionId);
     return fut.get();
 }
 
@@ -985,7 +988,288 @@ void testProbeByContentIdLowerTierFallback()
     const auto otherConnProbe = store.probeExtension("org.test.ext", "conn-other", "cover-256", "", 64);
     CHECK(!otherConnProbe.hit);
 
+    // probeExtension with allowLowerTierFallback returns highest available disk tier (by sha and by alias).
+    CHECK(!store.probeExtension("org.test.ext", "conn-fb", "cover-256", "", 512, true, false).hit);
+    const auto extAliasFallback = store.probeExtension("org.test.ext", "conn-fb", "cover-256", "", 1024, true, true);
+    CHECK(extAliasFallback.hit);
+    CHECK(extAliasFallback.contentId == sha);
+    CHECK(extAliasFallback.tier == 256);
+    CHECK(extAliasFallback.path == ing.path);
+
+    CHECK(!store.probeExtension("org.test.ext", "conn-other", "other-ref", sha, 512, true, false).hit);
+    const auto extShaFallback = store.probeExtension("org.test.ext", "conn-other", "other-ref", sha, 1024, true, true);
+    CHECK(extShaFallback.hit);
+    CHECK(extShaFallback.contentId == sha);
+    CHECK(extShaFallback.tier == 256);
+    CHECK(extShaFallback.path == ing.path);
+
     std::cout << "PASS testProbeByContentIdLowerTierFallback\n";
+}
+
+// 12. ext_subject_alias write/probe, strict privacy isolation, provisional & replacement rules,
+//     coalesced shared-cover ingest, and clear().
+void testExtensionSubjectAliasPrivacyAndReplacement()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1; // deterministic coalescing test
+    cfg.runLegacyCleanup = false;
+    cfg.runStartupSweep = false;
+    ArtworkStore store(cfg);
+    store.waitForIdle();
+
+    const auto imgA = makeNoisyJpegBytes(512, 512, 1111);
+    const auto imgB = makeNoisyJpegBytes(256, 256, 2222);
+    const auto imgC = makeNoisyJpegBytes(128, 128, 3333);
+    const auto imgD = makeNoisyJpegBytes(64, 64, 4444);
+    const std::string shaA = sha256Hex(imgA);
+    const std::string shaB = sha256Hex(imgB);
+    const std::string shaC = sha256Hex(imgC);
+    const std::string shaD = sha256Hex(imgD);
+
+    // 1. Account-scoped subject alias: strict privacy isolation.
+    const std::string privSubj = "muzaiten-ext:org.test.ytm/private-playlist-1";
+    const auto rPriv = ingestExtSync(store, "org.test.ytm", "acct-1", "ref-priv-1",
+                                     imgA, shaA, 256, false, privSubj, false, "acct-1");
+    CHECK(rPriv.status == ResolveStatus::Ready);
+
+    const auto hitAcct1 = store.probeExtensionSubject("org.test.ytm", "acct-1", privSubj, 256);
+    CHECK(hitAcct1.hit && hitAcct1.contentId == shaA && hitAcct1.tier == 256);
+    // Lower-tier fallback works via probeExtensionSubject too.
+    CHECK(!store.probeExtensionSubject("org.test.ytm", "acct-1", privSubj, 512, true, false).hit);
+    const auto hitAcct1Fb = store.probeExtensionSubject("org.test.ytm", "acct-1", privSubj, 1024, true, true);
+    CHECK(hitAcct1Fb.hit && hitAcct1Fb.contentId == shaA && hitAcct1Fb.tier == 256);
+
+    // Empty connectionId (public) and distinct account MUST NOT see acct-1's private row!
+    CHECK(!store.probeExtensionSubject("org.test.ytm", "", privSubj, 256).hit);
+    CHECK(!store.probeExtensionSubject("org.test.ytm", "", privSubj, 64, false, true).hit);
+    CHECK(!store.probeExtensionSubject("org.test.ytm", "acct-2", privSubj, 256).hit);
+    CHECK(!store.probeExtensionSubject("org.test.ytm", "acct-2", privSubj, 64, false, true).hit);
+
+    // 2. Public subject alias is visible to public ("") and as fallback to accounts,
+    //    while an exact account-scoped row overrides the public row.
+    const std::string pubSubj = "muzaiten-ext:org.test.ytm/album-public-1";
+    const auto rPub = ingestExtSync(store, "org.test.ytm", "acct-1", "ref-pub-1",
+                                    imgB, shaB, 256, false, pubSubj, false, "");
+    CHECK(rPub.status == ResolveStatus::Ready);
+
+    CHECK(store.probeExtensionSubject("org.test.ytm", "", pubSubj, 256).contentId == shaB);
+    CHECK(store.probeExtensionSubject("org.test.ytm", "acct-1", pubSubj, 256).contentId == shaB);
+    CHECK(store.probeExtensionSubject("org.test.ytm", "acct-2", pubSubj, 256).contentId == shaB);
+
+    // Add an account-scoped override for acct-1 on the same subjectUri.
+    store.recordExtensionSubjectAlias("org.test.ytm", "acct-1", pubSubj, shaA, "ref-override-1", false);
+    CHECK(store.probeExtensionSubject("org.test.ytm", "acct-1", pubSubj, 256).contentId == shaA);
+    CHECK(store.probeExtensionSubject("org.test.ytm", "", pubSubj, 256).contentId == shaB);
+    CHECK(store.probeExtensionSubject("org.test.ytm", "acct-2", pubSubj, 256).contentId == shaB);
+
+    // 3. Provisional vs non-provisional & replacement rules.
+    const auto r512A = ingestExtSync(store, "org.test.ytm", "acct-1", "ref-512a", imgA, shaA, 512);
+    const auto r64D = ingestExtSync(store, "org.test.ytm", "acct-1", "ref-64d", imgD, shaD, 64);
+    const auto r128C = ingestExtSync(store, "org.test.ytm", "acct-1", "ref-128c", imgC, shaC, 128);
+    CHECK(r512A.status == ResolveStatus::Ready && r64D.status == ResolveStatus::Ready
+          && r128C.status == ResolveStatus::Ready);
+
+    // 3a. Provisional row (512px) is upgraded by a non-provisional row (even at lower tier 64px).
+    const std::string provSubj = "muzaiten-ext:org.test.ytm/track-prov";
+    store.recordExtensionSubjectAlias("org.test.ytm", "", provSubj, shaA, "ref-prov", /*provisional=*/true);
+    CHECK(store.probeExtensionSubject("org.test.ytm", "", provSubj, 512).contentId == shaA);
+
+    store.recordExtensionSubjectAlias("org.test.ytm", "", provSubj, shaD, "ref-canon", /*provisional=*/false);
+    CHECK(store.probeExtensionSubject("org.test.ytm", "", provSubj, 64).contentId == shaD);
+    CHECK(!store.probeExtensionSubject("org.test.ytm", "", provSubj, 512).hit);
+
+    // 3b. Non-provisional row is NEVER overwritten by a provisional row (even with higher tier & new ref).
+    store.recordExtensionSubjectAlias("org.test.ytm", "", provSubj, shaA, "ref-prov-new", /*provisional=*/true);
+    CHECK(store.probeExtensionSubject("org.test.ytm", "", provSubj, 64).contentId == shaD);
+    CHECK(!store.probeExtensionSubject("org.test.ytm", "", provSubj, 512).hit);
+
+    // 3c. Different non-provisional sourceRef replaces an earlier non-provisional row (even lower tier 64 vs 512).
+    const std::string repSubj = "muzaiten-ext:org.test.ytm/track-replace";
+    store.recordExtensionSubjectAlias("org.test.ytm", "", repSubj, shaA, "ref-v1", /*provisional=*/false);
+    CHECK(store.probeExtensionSubject("org.test.ytm", "", repSubj, 512).contentId == shaA);
+    store.recordExtensionSubjectAlias("org.test.ytm", "", repSubj, shaD, "ref-v2", /*provisional=*/false);
+    CHECK(store.probeExtensionSubject("org.test.ytm", "", repSubj, 64).contentId == shaD);
+    CHECK(!store.probeExtensionSubject("org.test.ytm", "", repSubj, 512).hit);
+
+    // 3d. Same sourceRef lower tier does NOT downgrade a higher-tier contentId,
+    //     while a higher tier upgrades cleanly.
+    const std::string noDownSubj = "muzaiten-ext:org.test.ytm/track-nodown";
+    store.recordExtensionSubjectAlias("org.test.ytm", "", noDownSubj, shaA, "ref-same", /*provisional=*/false);
+    CHECK(store.probeExtensionSubject("org.test.ytm", "", noDownSubj, 512).contentId == shaA);
+    store.recordExtensionSubjectAlias("org.test.ytm", "", noDownSubj, shaC, "ref-same", /*provisional=*/false);
+    CHECK(store.probeExtensionSubject("org.test.ytm", "", noDownSubj, 512).contentId == shaA);
+    CHECK(store.probeExtensionSubject("org.test.ytm", "", noDownSubj, 128).contentId == shaA);
+
+    // Same sourceRef higher tier upgrades 64 -> 512.
+    const std::string upSubj = "muzaiten-ext:org.test.ytm/track-upgrade";
+    store.recordExtensionSubjectAlias("org.test.ytm", "", upSubj, shaD, "ref-up", /*provisional=*/false);
+    CHECK(store.probeExtensionSubject("org.test.ytm", "", upSubj, 64).contentId == shaD);
+    store.recordExtensionSubjectAlias("org.test.ytm", "", upSubj, shaA, "ref-up", /*provisional=*/false);
+    CHECK(store.probeExtensionSubject("org.test.ytm", "", upSubj, 512).contentId == shaA);
+
+    // Empty sourceRef does not downgrade existing higher-tier contentId,
+    // and populating an empty existing source_ref enables subsequent distinct-ref replacement.
+    const std::string emptyRefSubj = "muzaiten-ext:org.test.ytm/track-emptyref";
+    store.recordExtensionSubjectAlias("org.test.ytm", "", emptyRefSubj, shaA, "", /*provisional=*/false);
+    store.recordExtensionSubjectAlias("org.test.ytm", "", emptyRefSubj, shaC, "ref-known", /*provisional=*/false);
+    CHECK(store.probeExtensionSubject("org.test.ytm", "", emptyRefSubj, 512).contentId == shaA);
+    store.recordExtensionSubjectAlias("org.test.ytm", "", emptyRefSubj, shaD, "ref-different", /*provisional=*/false);
+    CHECK(store.probeExtensionSubject("org.test.ytm", "", emptyRefSubj, 64).contentId == shaD);
+
+    // 4. Coalesced ingest with shared cover bytes records aliases for EVERY coalesced caller.
+    const auto sharedBytes = makeNoisyJpegBytes(300, 300, 5555);
+    const std::string sharedSha = sha256Hex(sharedBytes);
+    const fs::path blockerDir = tmp.path / "coalesce_blocker";
+    writeFileBytes(blockerDir / "cover.png", makeSolidPngBytes(128, 128, 10, 20, 30));
+
+    std::promise<void> workerBusy;
+    std::promise<void> releaseWorker;
+    auto releaseFut = releaseWorker.get_future().share();
+    store.resolveLocalAsync(blockerDir.string(), "", 128, false, Priority::Critical, false, false,
+                            [&](ResolveResult) {
+                                workerBusy.set_value();
+                                releaseFut.wait();
+                            });
+    workerBusy.get_future().wait();
+
+    const auto decodeBeforeCoalesce = store.stats().decodeCount;
+    std::promise<ResolveResult> p1, p2;
+    auto f1 = p1.get_future();
+    auto f2 = p2.get_future();
+
+    const std::string subj1 = "muzaiten-ext:org.test.ytm/album-track-1";
+    const std::string subj2 = "muzaiten-ext:org.test.ytm/album-track-2";
+    store.ingestExtensionBytesAsync("org.test.ytm", "acct-1", "ref-shared-1", sharedBytes, sharedSha,
+                                    256, false, Priority::Viewport, false,
+                                    [&p1](ResolveResult r) { p1.set_value(std::move(r)); },
+                                    subj1, /*subjectProvisional=*/false, /*subjectConnectionId=*/"");
+    store.ingestExtensionBytesAsync("org.test.ytm", "acct-2", "ref-shared-2", sharedBytes, sharedSha,
+                                    256, false, Priority::Viewport, false,
+                                    [&p2](ResolveResult r) { p2.set_value(std::move(r)); },
+                                    subj2, /*subjectProvisional=*/false, /*subjectConnectionId=*/"acct-2");
+
+    releaseWorker.set_value();
+    const auto res1 = f1.get();
+    const auto res2 = f2.get();
+    store.waitForIdle();
+
+    CHECK(res1.status == ResolveStatus::Ready && res1.contentId == sharedSha);
+    CHECK(res2.status == ResolveStatus::Ready && res2.contentId == sharedSha);
+    CHECK(store.stats().decodeCount == decodeBeforeCoalesce + 1); // Coalesced into ONE decode!
+
+    // Both subject aliases and both ref aliases were persisted with their exact privacy scopes.
+    CHECK(store.probeExtensionSubject("org.test.ytm", "", subj1, 256).contentId == sharedSha);
+    CHECK(store.probeExtensionSubject("org.test.ytm", "acct-2", subj2, 256).contentId == sharedSha);
+    CHECK(!store.probeExtensionSubject("org.test.ytm", "", subj2, 256).hit);
+    CHECK(!store.probeExtensionSubject("org.test.ytm", "acct-1", subj2, 256).hit);
+    CHECK(store.probeExtension("org.test.ytm", "acct-1", "ref-shared-1", "", 256).contentId == sharedSha);
+    CHECK(store.probeExtension("org.test.ytm", "acct-2", "ref-shared-2", "", 256).contentId == sharedSha);
+
+    // 5. clear() wipes ext_subject_alias cleanly.
+    store.clear();
+    CHECK(!store.probeExtensionSubject("org.test.ytm", "", subj1, 256).hit);
+    CHECK(!store.probeExtensionSubject("org.test.ytm", "acct-2", subj2, 256).hit);
+    CHECK(!store.probeExtensionSubject("org.test.ytm", "acct-1", privSubj, 256).hit);
+    {
+        sqlite3 *db = nullptr;
+        CHECK(sqlite3_open_v2(store.dbPath().c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
+        sqlite3_stmt *st = nullptr;
+        CHECK(sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM ext_subject_alias", -1, &st, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_step(st) == SQLITE_ROW);
+        CHECK(sqlite3_column_int64(st, 0) == 0);
+        sqlite3_finalize(st);
+        sqlite3_close(db);
+    }
+
+    std::cout << "PASS testExtensionSubjectAliasPrivacyAndReplacement\n";
+}
+
+// 13. Additive schema migration: opening an existing v1 artwork-v2.sqlite creates ext_subject_alias
+//     and bumps user_version without dropping existing renditions or alias rows.
+void testAdditiveSubjectAliasMigration()
+{
+    TempDir tmp;
+    const fs::path cacheDir = tmp.path / "cache";
+    const fs::path storeDir = cacheDir / "artwork-v2";
+    const fs::path dbPath = cacheDir / "artwork-v2.sqlite";
+    fs::create_directories(storeDir);
+
+    const auto coverBytes = makeSolidPngBytes(256, 256, 80, 160, 240);
+    const std::string cid = sha256Hex(coverBytes);
+    const std::string relPath = cid.substr(0, 2) + "/" + cid + "-256.jpg";
+    writeFileBytes(storeDir / relPath, coverBytes);
+
+    // Construct a schema v1 database without ext_subject_alias.
+    {
+        sqlite3 *db = nullptr;
+        CHECK(sqlite3_open_v2(dbPath.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK);
+        const char *v1Sql =
+            "CREATE TABLE source_alias ("
+            "  source_key TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, file_size INTEGER NOT NULL,"
+            "  content_id TEXT NOT NULL, updated_at INTEGER NOT NULL);"
+            "CREATE TABLE folder_probe ("
+            "  dir_path TEXT PRIMARY KEY, dir_mtime_ns INTEGER NOT NULL, subdirs_digest TEXT NOT NULL,"
+            "  resolved_path TEXT NOT NULL, updated_at INTEGER NOT NULL);"
+            "CREATE TABLE ext_ref_alias ("
+            "  extension_id TEXT NOT NULL, connection_id TEXT NOT NULL, artwork_ref TEXT NOT NULL,"
+            "  content_id TEXT NOT NULL, updated_at INTEGER NOT NULL,"
+            "  PRIMARY KEY (extension_id, connection_id, artwork_ref));"
+            "CREATE TABLE renditions ("
+            "  content_id TEXT NOT NULL, tier INTEGER NOT NULL, format INTEGER NOT NULL,"
+            "  rel_path TEXT NOT NULL, bytes INTEGER NOT NULL, opaque INTEGER NOT NULL,"
+            "  avg_rgb INTEGER NOT NULL, last_access INTEGER NOT NULL,"
+            "  last_delivered_ext INTEGER NOT NULL DEFAULT 0,"
+            "  PRIMARY KEY (content_id, tier));"
+            "CREATE INDEX idx_renditions_last_access ON renditions(last_access, content_id, tier);"
+            "PRAGMA user_version=1;";
+        CHECK(sqlite3_exec(db, v1Sql, nullptr, nullptr, nullptr) == SQLITE_OK);
+
+        const std::string insertSql =
+            "INSERT INTO renditions VALUES ('" + cid + "', 256, 0, '" + relPath + "', "
+            + std::to_string(coverBytes.size()) + ", 1, 5284080, 1000, 1000);"
+            "INSERT INTO ext_ref_alias VALUES ('org.test.mig', 'conn-mig', 'ref-mig', '" + cid + "', 1000);"
+            "INSERT INTO source_alias VALUES ('file:/mig/cover.jpg', 1234, 5678, '" + cid + "', 1000);"
+            "INSERT INTO folder_probe VALUES ('/mig', 1234, '', '/mig/cover.jpg', 1000);";
+        CHECK(sqlite3_exec(db, insertSql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(db);
+    }
+
+    StoreConfig cfg;
+    cfg.cacheDir = cacheDir.string();
+    cfg.workerThreads = 1;
+    cfg.runLegacyCleanup = false;
+    cfg.runStartupSweep = false;
+    ArtworkStore store(cfg);
+    store.waitForIdle();
+
+    // Existing rows survive intact!
+    const auto byCid = store.probeByContentId(cid, 256);
+    CHECK(byCid.hit && byCid.contentId == cid && byCid.tier == 256);
+    const auto byExt = store.probeExtension("org.test.mig", "conn-mig", "ref-mig", "", 256);
+    CHECK(byExt.hit && byExt.contentId == cid && byExt.tier == 256);
+    const auto byLocal = store.probeLocal("/mig", "", 256);
+    CHECK(byLocal.hit && byLocal.contentId == cid && byLocal.tier == 256);
+
+    // Newly added ext_subject_alias works immediately and user_version bumped to 2.
+    store.recordExtensionSubjectAlias("org.test.mig", "", "muzaiten-ext:org.test.mig/migrated",
+                                      cid, "ref-mig", false);
+    const auto bySubj = store.probeExtensionSubject("org.test.mig", "", "muzaiten-ext:org.test.mig/migrated", 256);
+    CHECK(bySubj.hit && bySubj.contentId == cid && bySubj.tier == 256);
+
+    {
+        sqlite3 *db = nullptr;
+        CHECK(sqlite3_open_v2(dbPath.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
+        sqlite3_stmt *st = nullptr;
+        CHECK(sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &st, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_step(st) == SQLITE_ROW);
+        CHECK(sqlite3_column_int(st, 0) == 2);
+        sqlite3_finalize(st);
+        sqlite3_close(db);
+    }
+
+    std::cout << "PASS testAdditiveSubjectAliasMigration\n";
 }
 
 } // namespace
@@ -1003,6 +1287,8 @@ int main()
     testWarmProbesBatchedTouchAndReconcile();
     testExtensionMultiSizeAliasNoDowngrade();
     testProbeByContentIdLowerTierFallback();
+    testExtensionSubjectAliasPrivacyAndReplacement();
+    testAdditiveSubjectAliasMigration();
 
     if (gFailures > 0) {
         std::cerr << gFailures << " check(s) failed\n";

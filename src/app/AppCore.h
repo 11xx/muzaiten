@@ -391,18 +391,42 @@ public:
         QString recordingId;
         QString releaseId;
         bool isPublic = false;
+        bool provisional = false;
     };
 
-    void hydrateExtensionTracks(QVector<Track> &tracks);
-    void rememberExtensionTrackMetadata(const Track &track);
+    struct CachedCoreIds {
+        QString listingId;
+        QString recordingId;
+        QString releaseId;
+        bool empty() const { return listingId.isEmpty() && recordingId.isEmpty() && releaseId.isEmpty(); }
+    };
+
+    void hydrateExtensionTracks(QVector<Track> &tracks, bool fresherLive = false);
+    void rememberExtensionTrackMetadata(const Track &track, bool fresherLive = true);
     void rememberExtensionTrackMetadata(const QVector<Track> &tracks,
                                         muzaiten::domain::CoreStore *openedCore = nullptr,
-                                        bool patchLiveQueue = true);
+                                        bool patchLiveQueue = true,
+                                        bool fresherLive = true);
     std::optional<CachedArtworkHint> lookupCachedExtensionArtwork(
         const QString &mediaUri, const QString &connectionId,
         bool *blockedByPinOut = nullptr) const;
+    std::optional<CachedCoreIds> lookupCachedExtensionCoreIds(
+        const QString &mediaUri, const QString &connectionId) const;
     void rememberExtensionArtworkSha256(const QString &extensionId, const QString &artworkRef,
                                         const QString &sha256Hex);
+    void markExtensionTrackArtworkRefDead(const QString &subjectUri,
+                                          const QString &extensionId,
+                                          const QString &connectionId,
+                                          const QString &deadRef);
+    void healExtensionTrackArtworkRef(const QString &subjectUri,
+                                      const QString &extensionId,
+                                      const QString &connectionId,
+                                      const QString &newRef,
+                                      const QString &newSha256Hex,
+                                      bool newProvisional,
+                                      const QString &replacedDeadRef = {},
+                                      bool publicScope = false);
+    void clearExtensionArtworkCacheHints();
     void scheduleExtensionQueueBackfill(int delayMs = 250);
     void propagatePreferenceToExtension(const Track &track, const QString &recordingSubject,
                                         const QString &preference, bool playbackCheckOnly = false);
@@ -775,6 +799,8 @@ private:
         QString artworkSha256;
         int artworkWidth = 0;
         int artworkHeight = 0;
+        bool artworkProvisional = false;
+        bool artworkRefDead = false;
         QString listingId;
         QString recordingId;
         QString releaseId;
@@ -787,6 +813,8 @@ private:
         QString artworkSha256;
         int artworkWidth = 0;
         int artworkHeight = 0;
+        bool artworkProvisional = false;
+        bool artworkRefDead = false;
         QString listingId;
         QString recordingId;
         QString releaseId;

@@ -4473,9 +4473,10 @@ int main(int argc, char **argv) try
         return 0;
     }
     if (command == QLatin1String("debug-telemetry-explain-artwork")) {
-        std::printf("session_id: %s  view: %s  inspected: %d  ready: %d  pending: %d  thumbhash_only: %d  fallback: %d\n",
+        std::printf("session_id: %s  view: %s  tier: %d  inspected: %d  ready: %d  pending: %d  thumbhash_only: %d  fallback: %d\n",
                     qPrintable(response.value(QStringLiteral("session_id")).toString()),
                     qPrintable(response.value(QStringLiteral("view")).toString()),
+                    response.value(QStringLiteral("requested_tier")).toInt(),
                     response.value(QStringLiteral("total_inspected")).toInt(),
                     response.value(QStringLiteral("ready_count")).toInt(),
                     response.value(QStringLiteral("pending_count")).toInt(),
@@ -4484,12 +4485,24 @@ int main(int argc, char **argv) try
         const QJsonArray rows = response.value(QStringLiteral("rows")).toArray();
         for (const auto &v : rows) {
             const QJsonObject row = v.toObject();
-            std::printf("%4d\t%s\t%s\t%s\t%s\n",
+            const int highestDiskTier = row.value(QStringLiteral("highest_disk_tier")).toInt();
+            const bool extSubjHit = row.value(QStringLiteral("ext_subject_hit")).toBool();
+            const int extSubjTier = row.value(QStringLiteral("ext_subject_tier")).toInt();
+            const bool provisional = row.value(QStringLiteral("ext_artwork_provisional")).toBool();
+            const QString subjUri = row.value(QStringLiteral("ext_subject_uri")).toString();
+            QStringList extras;
+            if (highestDiskTier > 0) extras.append(QStringLiteral("disk=%1").arg(highestDiskTier));
+            if (extSubjHit) extras.append(QStringLiteral("subj=%1").arg(extSubjTier));
+            if (provisional) extras.append(QStringLiteral("provisional"));
+            if (!subjUri.isEmpty()) extras.append(subjUri);
+            std::printf("%4d\t%s\t%s\t%s\t%s%s%s\n",
                         row.value(QStringLiteral("index")).toInt(-1),
                         qPrintable(row.value(QStringLiteral("verdict")).toString()),
                         qPrintable(row.value(QStringLiteral("reason_code")).toString()),
                         qPrintable(row.value(QStringLiteral("title")).toString()),
-                        qPrintable(row.value(QStringLiteral("art_key")).toString()));
+                        qPrintable(row.value(QStringLiteral("art_key")).toString()),
+                        extras.isEmpty() ? "" : "\t",
+                        qPrintable(extras.join(QLatin1Char(' '))));
         }
         return 0;
     }

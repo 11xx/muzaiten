@@ -936,6 +936,9 @@ private slots:
     void artworkMetaCacheProjectionAndPinIsolation();
     void batchedDetailHydrationPatchesLiveQueueAndEmitsListingId();
     void debugTelemetryExplainAndJsonlPrivacy();
+    void artworkAvgRgbOmitWhenUnknownAndTelemetryExplainDefaults();
+    void extensionArtworkItemFetchSelfHealCatalogueSubjectAndCacheClear();
+    void artworkCacheClearToleratesUnknownMethod();
 };
 
 void RuntimeIpcV2Test::umberActorsAcrossDedupExpiry()
@@ -11276,6 +11279,778 @@ void RuntimeIpcV2Test::debugTelemetryExplainAndJsonlPrivacy()
     QVERIFY(sawHashedConn);
 
     client.close();
+    runtime.shutdown();
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+}
+
+void RuntimeIpcV2Test::artworkAvgRgbOmitWhenUnknownAndTelemetryExplainDefaults()
+{
+    using namespace Qt::StringLiterals;
+    RuntimeFixture fx;
+    QVERIFY2(fx.seed(), "Failed to seed isolated synthetic profile");
+    fx.selectEndpoint();
+
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto restoreEnv = qScopeGuard([&] {
+        if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+
+    // Create a genuine pure-black (0x000000) cover image in a dedicated folder.
+    const QString blackDir = QDir(fx.tempDir.path()).filePath(u"black-cover-album"_s);
+    QVERIFY(QDir().mkpath(blackDir));
+    const QString blackCoverPath = QDir(blackDir).filePath(u"cover.png"_s);
+    QVERIFY(writeSolidPng(blackCoverPath, 160, 160, 0, 0, 0));
+
+    RuntimeHost runtime(RuntimeHost::Mode::Inline);
+    runtime.start(StoreGeneration::select());
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isReady(), 10000);
+
+    AppCore *coreApp = runtime.inlineRuntime();
+    QVERIFY(coreApp != nullptr && coreApp->m_runtimeIpcV2 != nullptr);
+    RuntimeIpcV2 *ipc = coreApp->m_runtimeIpcV2;
+
+    JsonIpcClient client;
+    QVERIFY(client.connectTo(fx.socketPath));
+    QVERIFY(client.request(u"hello"_s, {
+        {u"client_id"_s, u"avg-rgb-test"_s},
+        {u"access_tier"_s, u"admin"_s},
+    }).value(u"ok"_s).toBool());
+
+    // 1. artwork-resolve misses must OMIT "avg_rgb" (never emit 0).
+    const QJsonObject defMiss = client.request(u"artwork-resolve"_s, {
+        {u"source"_s, u"local"_s},
+        {u"directory"_s, fx.album2Dir},
+        {u"size"_s, 256},
+    });
+    QVERIFY(defMiss.value(u"ok"_s).toBool());
+    QCOMPARE(defMiss.value(u"status"_s).toString(), u"definitive_missing"_s);
+    QVERIFY2(!defMiss.contains(u"avg_rgb"_s), "definitive_missing reply must omit avg_rgb");
+
+    const QJsonObject transMiss = client.request(u"artwork-resolve"_s, {
+        {u"source"_s, u"extension"_s},
+        {u"extension_id"_s, u"org.example.unavailable"_s},
+        {u"artwork_ref"_s, u"ref-unavail"_s},
+        {u"size"_s, 256},
+    });
+    QVERIFY(transMiss.value(u"ok"_s).toBool());
+    QCOMPARE(transMiss.value(u"status"_s).toString(), u"transient_missing"_s);
+    QVERIFY2(!transMiss.contains(u"avg_rgb"_s), "transient_missing reply must omit avg_rgb");
+
+    // 2. artwork-sync misses must OMIT "avg_rgb".
+    const QJsonObject syncMissRep = client.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{
+            QJsonObject{
+                {u"key"_s, u"missing-local-key"_s},
+                {u"source"_s, u"local"_s},
+                {u"directory"_s, fx.album2Dir},
+                {u"priority"_s, u"viewport"_s},
+                {u"tier"_s, 256},
+            },
+            QJsonObject{
+                {u"key"_s, u"muzaiten-ext:org.muzaiten.ytm/missing-ext-row"_s},
+                {u"source"_s, u"extension"_s},
+                {u"extension_id"_s, u"org.muzaiten.ytm"_s},
+                {u"artwork_ref"_s, QString{}},
+                {u"priority"_s, u"viewport"_s},
+                {u"tier"_s, 256},
+            },
+        }},
+    });
+    QVERIFY(syncMissRep.value(u"ok"_s).toBool());
+    const QJsonObject syncLocalDef = findSyncResultByKey(syncMissRep, u"missing-local-key"_s);
+    QCOMPARE(syncLocalDef.value(u"status"_s).toString(), u"definitive_missing"_s);
+    QVERIFY(!syncLocalDef.contains(u"avg_rgb"_s));
+    const QJsonObject syncExtTrans = findSyncResultByKey(syncMissRep, u"muzaiten-ext:org.muzaiten.ytm/missing-ext-row"_s);
+    QCOMPARE(syncExtTrans.value(u"status"_s).toString(), u"transient_missing"_s);
+    QVERIFY(!syncExtTrans.contains(u"avg_rgb"_s));
+
+    // 3. Genuine pure-black (0x000000) cover MUST still emit "avg_rgb": 0 on both resolve and warm sync!
+    const QJsonObject blackRep = client.request(u"artwork-resolve"_s, {
+        {u"source"_s, u"local"_s},
+        {u"directory"_s, blackDir},
+        {u"size"_s, 128},
+    });
+    QVERIFY(blackRep.value(u"ok"_s).toBool());
+    QCOMPARE(blackRep.value(u"status"_s).toString(), u"ready"_s);
+    QVERIFY(blackRep.contains(u"avg_rgb"_s));
+    QCOMPARE(blackRep.value(u"avg_rgb"_s).toInteger(-1), 0);
+
+    const QJsonObject blackSync = client.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{QJsonObject{
+            {u"key"_s, u"black-cover-key"_s},
+            {u"source"_s, u"local"_s},
+            {u"directory"_s, blackDir},
+            {u"priority"_s, u"viewport"_s},
+            {u"tier"_s, 128},
+        }}},
+    });
+    QVERIFY(blackSync.value(u"ok"_s).toBool());
+    const QJsonObject blackSyncItem = findSyncResultByKey(blackSync, u"black-cover-key"_s);
+    QCOMPARE(blackSyncItem.value(u"status"_s).toString(), u"ready"_s);
+    QVERIFY(blackSyncItem.contains(u"avg_rgb"_s));
+    QCOMPARE(blackSyncItem.value(u"avg_rgb"_s).toInteger(-1), 0);
+
+    // 4. debug-telemetry-explain-artwork defaults: queue -> 64, current -> 512, library -> 256;
+    //    reports highest_disk_tier, ext_subject_hit, ext_subject_tier, ext_subject_uri, ext_artwork_provisional.
+    const auto raw = makeGradientCoverJpegBytes(256, 256, 77);
+    const QString rawSha = QString::fromLatin1(
+        QCryptographicHash::hash(QByteArrayView(reinterpret_cast<const char *>(raw.data()), raw.size()),
+                                 QCryptographicHash::Sha256).toHex());
+    const QString subjUri = u"muzaiten-ext:org.muzaiten.ytm/vid-explain-1"_s;
+    std::atomic_bool ingested{false};
+    ipc->ensureArtworkStore()->ingestExtensionBytesAsync(
+        "org.muzaiten.ytm", "", "prov-ref-explain", raw, rawSha.toStdString(), 256, false,
+        muzaiten::artwork::Priority::Critical, false,
+        [&](muzaiten::artwork::ResolveResult) { ingested.store(true); },
+        subjUri.toStdString(), /*subjectProvisional=*/true, /*subjectConnectionId=*/"");
+    QVERIFY(QTest::qWaitFor([&] { return ingested.load(); }, 5000));
+
+    Track curTrack;
+    curTrack.path = subjUri;
+    curTrack.title = u"Explain Subject Track"_s;
+    curTrack.extensionArtworkRef = u"rotated-unseen-ref"_s;
+    curTrack.extensionArtworkProvisional = true;
+    coreApp->m_player->resetQueue({curTrack}, 0);
+    coreApp->m_player->presentTrack(curTrack);
+
+    const QJsonObject explainQueue = client.request(u"debug-telemetry-explain-artwork"_s, {
+        {u"view"_s, u"queue"_s},
+    });
+    QVERIFY(explainQueue.value(u"ok"_s).toBool());
+    QCOMPARE(explainQueue.value(u"requested_tier"_s).toInt(), 64);
+    const QJsonObject qRow = explainQueue.value(u"rows"_s).toArray().at(0).toObject();
+    QCOMPARE(qRow.value(u"requested_tier"_s).toInt(), 64);
+    QCOMPARE(qRow.value(u"verdict"_s).toString(), u"ready"_s);
+    QCOMPARE(qRow.value(u"reason_code"_s).toString(), u"ready_ext_subject_alias"_s);
+    QCOMPARE(qRow.value(u"ext_subject_hit"_s).toBool(), true);
+    QCOMPARE(qRow.value(u"ext_subject_tier"_s).toInt(), 64);
+    QCOMPARE(qRow.value(u"highest_disk_tier"_s).toInt(), 256);
+    QCOMPARE(qRow.value(u"ext_subject_uri"_s).toString(), subjUri);
+    QCOMPARE(qRow.value(u"ext_artwork_provisional"_s).toBool(), true);
+
+    const QJsonObject explainCurrent = client.request(u"debug-telemetry-explain-artwork"_s, {
+        {u"view"_s, u"current"_s},
+    });
+    QVERIFY(explainCurrent.value(u"ok"_s).toBool());
+    QCOMPARE(explainCurrent.value(u"requested_tier"_s).toInt(), 512);
+    const QJsonObject cRow = explainCurrent.value(u"rows"_s).toArray().at(0).toObject();
+    QCOMPARE(cRow.value(u"requested_tier"_s).toInt(), 512);
+    QCOMPARE(cRow.value(u"ext_subject_hit"_s).toBool(), true);
+    QCOMPARE(cRow.value(u"ext_subject_tier"_s).toInt(), 256);
+    QCOMPARE(cRow.value(u"highest_disk_tier"_s).toInt(), 256);
+    QCOMPARE(cRow.value(u"ext_subject_uri"_s).toString(), subjUri);
+    QCOMPARE(cRow.value(u"ext_artwork_provisional"_s).toBool(), true);
+
+    const QJsonObject explainLib = client.request(u"debug-telemetry-explain-artwork"_s, {
+        {u"view"_s, u"library"_s},
+        {u"rows"_s, QJsonArray{QJsonObject{
+            {u"media_uri"_s, subjUri},
+            {u"source"_s, u"extension"_s},
+        }}},
+    });
+    QVERIFY(explainLib.value(u"ok"_s).toBool());
+    QCOMPARE(explainLib.value(u"requested_tier"_s).toInt(), 256);
+
+    client.close();
+    runtime.shutdown();
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+}
+
+void RuntimeIpcV2Test::extensionArtworkItemFetchSelfHealCatalogueSubjectAndCacheClear()
+{
+    using namespace Qt::StringLiterals;
+    using namespace muzaiten::domain;
+    using namespace muzaiten::musicdata;
+
+    const QString python = QStandardPaths::findExecutable(u"python3"_s);
+    if (python.isEmpty()) QSKIP("python3 is not available");
+
+    RuntimeFixture fx;
+    QVERIFY2(fx.seedCore(/*publishSelection=*/true), "Failed to seed Core profile");
+    QVERIFY(fx.corePath.has_value());
+    fx.selectEndpoint();
+
+    const QString extId = u"org.example.selfhealart"_s;
+    const QString extDir = QDir(fx.stateRoot).filePath(u"data/extensions"_s);
+    const QString manifestDir = extDir;
+    QVERIFY(QDir().mkpath(extDir));
+
+    const auto jpg256Vec = makeGradientCoverJpegBytes(256, 256, 88);
+    QVERIFY(!jpg256Vec.empty());
+    const QByteArray jpg256Bytes(reinterpret_cast<const char *>(jpg256Vec.data()),
+                                 static_cast<qsizetype>(jpg256Vec.size()));
+    const QString jpg256Sha = QString::fromLatin1(
+        QCryptographicHash::hash(jpg256Bytes, QCryptographicHash::Sha256).toHex());
+    const QString jpg256Path = QDir(fx.tempDir.path()).filePath(u"fixture-selfheal-256.jpg"_s);
+    {
+        QFile f(jpg256Path);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QCOMPARE(f.write(jpg256Bytes), jpg256Bytes.size());
+    }
+
+    const QString descriptor1200Sha = QString(64, QLatin1Char('d'));
+    const QString fetchLogPath = QDir(fx.tempDir.path()).filePath(u"selfheal-fetch.log"_s);
+    const QString helperPath = QDir(extDir).filePath(u"selfheal-helper.py"_s);
+    const auto pyLit = [](const QString &s) {
+        return QString::fromUtf8(QJsonDocument(QJsonArray{s}).toJson(QJsonDocument::Compact)).mid(1).chopped(1);
+    };
+    {
+        QFile py(helperPath);
+        QVERIFY(py.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QString script = QString::fromUtf8(R"PY(#!/usr/bin/env python3
+import hashlib, json, os, pathlib, sys
+
+LOG_PATH = pathlib.Path(%1)
+JPG_256_PATH = pathlib.Path(%2)
+DESC_1200_SHA = %3
+seq = 0
+pending = {}
+context = {}
+staged = {}
+
+def send(kind, **fields):
+    print(json.dumps(dict(v=1, type=kind, **fields)), flush=True)
+
+def reply(rid, **result):
+    send("reply", id=rid, result=result)
+
+def req(tag, method, params):
+    global seq
+    seq += 1
+    pending[seq] = tag
+    send("request", id=seq, method=method, params=params, deadline_ms=4000)
+
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    msg = json.loads(raw)
+    kind = msg["type"]
+    method = msg.get("method")
+    if kind == "hello":
+        send("hello", protocol_version=1,
+             extension={"id": "org.example.selfhealart", "version": "1.0.0"},
+             capabilities=msg["granted"])
+        req("connect", "connections.open", {"account": "acct-sh", "name": "SelfHeal Fixture"})
+    elif kind == "reply":
+        tag = pending.pop(msg["id"], None)
+        data = msg.get("result", {})
+        if tag == "connect" and "connection" in data:
+            context = {"connection": data["connection"], "generation": data["generation"]}
+            for cap in ("catalogue", "resource.fetch"):
+                send("notify", name="status", data=dict(context, capability=cap, state="ready"))
+    elif kind == "request":
+        params = msg.get("params") or {}
+        if method == "catalogue.page":
+            items = [
+                {
+                    "ref": {"service": "shsvc", "item": "recording", "key": "vid-pub-1"},
+                    "subject_kind": "recording",
+                    "scope": "public",
+                    "artwork": {"ref": "art-pub-v1", "w": 1200, "h": 1200, "sha256": DESC_1200_SHA},
+                    "fields": {"title": "Public Catalogue Track", "duration_ms": 180000},
+                    "listing": {"service": "shsvc", "item": "recording", "key": "vid-pub-1",
+                                "scope": "public", "playable": True},
+                },
+                {
+                    "ref": {"service": "shsvc", "item": "recording", "key": "vid-priv-1"},
+                    "subject_kind": "recording",
+                    "scope": "account",
+                    "artwork": {"ref": "art-priv-v1"},
+                    "fields": {"title": "Private Catalogue Track", "duration_ms": 185000},
+                    "listing": {"service": "shsvc", "item": "recording", "key": "vid-priv-1",
+                                "scope": "account", "playable": True},
+                },
+            ]
+            reply(msg["id"], **context, items=items, next=None, total_count=2)
+        elif method == "resource.fetch":
+            ticket = params.get("ticket", "")
+            ref = params.get("ref", "")
+            item = params.get("item", "")
+            with LOG_PATH.open("a", encoding="utf-8") as fh:
+                fh.write(f"fetch:has_ref={'ref' in params}:ref={ref}:item={item}:target_side={params.get('target_side')}\n")
+            if ref == "art-dead-only":
+                send("reply", id=msg["id"], error=dict(context, code="unknown_item", message="Unknown artwork ref"))
+                continue
+            cache_dir = pathlib.Path(os.environ["MUZAITEN_EXTENSION_CACHE_DIR"])
+            rel = f"staged/{ticket}.jpg"
+            full = cache_dir / rel
+            full.parent.mkdir(parents=True, exist_ok=True)
+            data = JPG_256_PATH.read_bytes()
+            full.write_bytes(data)
+            staged[ticket] = full
+            actual_sha = hashlib.sha256(data).hexdigest()
+            extra = {}
+            if ref == "" and item == "vid-heal-1":
+                extra["ref"] = "art-healed-1"
+                extra["provisional"] = False
+            elif ref == "art-stale-1200" and item == "vid-heal-digest":
+                extra["ref"] = "art-healed-digest"
+                extra["provisional"] = True
+            reply(msg["id"], **context, ticket=ticket, path=rel, mime="image/jpeg",
+                  size=len(data), sha256=actual_sha, **extra)
+        elif method == "resource.consumed":
+            ticket = params.get("ticket", "")
+            p = staged.pop(ticket, None)
+            if p is not None:
+                p.unlink(missing_ok=True)
+            reply(msg["id"], **context, ticket=ticket, released=True)
+        elif method == "resource.clear_cache":
+            with LOG_PATH.open("a", encoding="utf-8") as fh:
+                fh.write("clear_cache\n")
+            reply(msg["id"], cleared=True, removed_files=2)
+        elif method == "shutdown":
+            reply(msg["id"])
+            break
+        else:
+            send("reply", id=msg["id"], error=dict(context, code="unknown_method"))
+)PY").arg(pyLit(fetchLogPath), pyLit(jpg256Path), pyLit(descriptor1200Sha));
+        const QByteArray bytes = script.toUtf8();
+        QCOMPARE(py.write(bytes), bytes.size());
+        py.close();
+        QVERIFY(QFile::setPermissions(helperPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+    }
+    {
+        const QJsonObject manifest{
+            {u"manifest_version"_s, 1},
+            {u"id"_s, extId},
+            {u"name"_s, u"Fixture SelfHeal Artwork"_s},
+            {u"version"_s, u"1.0.0"_s},
+            {u"executable"_s, helperPath},
+            {u"protocol_versions"_s, QJsonArray{1}},
+            {u"capabilities"_s, QJsonArray{u"connections"_s, u"catalogue"_s, u"resource.fetch"_s}},
+            {u"services"_s, QJsonArray{u"shsvc"_s}},
+            {u"service_items"_s, QJsonObject{
+                {u"recording"_s, QJsonObject{
+                    {u"service"_s, u"shsvc"_s},
+                    {u"item"_s, u"recording"_s},
+                    {u"playable"_s, true},
+                }},
+            }},
+            {u"destinations"_s, QJsonArray{QJsonObject{
+                {u"id"_s, u"home"_s},
+                {u"label"_s, u"Home"_s},
+            }}},
+        };
+        QFile mf(QDir(manifestDir).filePath(extId + u".extension.json"_s));
+        QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray bytes = QJsonDocument(manifest).toJson();
+        QCOMPARE(mf.write(bytes), bytes.size());
+    }
+
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto priorGen = qgetenv("MUZAITEN_STORE_GENERATION");
+    const auto restoreEnv = qScopeGuard([&] {
+        if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+        if (priorGen.isNull()) qunsetenv("MUZAITEN_STORE_GENERATION");
+        else qputenv("MUZAITEN_STORE_GENERATION", priorGen);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+    qputenv("MUZAITEN_STORE_GENERATION", "selected");
+
+    const auto parsedGen = GenerationId::parse(fx.coreGeneration.toStdString());
+    QVERIFY(parsedGen.has_value());
+    RuntimeHost runtime(RuntimeHost::Mode::Inline);
+    runtime.start(StoreGeneration::select(), *parsedGen);
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isReady(), 10000);
+    auto *app = runtime.inlineRuntime();
+    QVERIFY(app != nullptr && app->extensionHost() != nullptr && app->m_runtimeIpcV2 != nullptr);
+
+    JsonIpcClient admin;
+    QVERIFY(admin.connectTo(fx.socketPath));
+    QVERIFY(admin.request(u"hello"_s, {
+        {u"client_id"_s, u"selfheal-admin"_s},
+        {u"access_tier"_s, u"admin"_s},
+    }).value(u"ok"_s).toBool());
+    QVERIFY(admin.request(u"subscribe"_s, {
+        {u"domains"_s, QJsonArray{u"artwork"_s}},
+    }).value(u"ok"_s).toBool());
+
+    QVERIFY(QTest::qWaitFor([&] {
+        return admin.request(u"extensions-status"_s).value(u"storage_ready"_s).toBool();
+    }, 10000));
+    QVERIFY(admin.request(u"extensions-enable"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+    QVERIFY(admin.request(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+    QVERIFY(waitForExtensionCatalogueReady(admin, extId));
+
+    const QJsonObject openRep = admin.request(u"extension-catalogue-open"_s, {
+        {u"extension_id"_s, extId},
+        {u"destination"_s, u"home"_s},
+    });
+    QVERIFY(openRep.value(u"ok"_s).toBool());
+    const QString routeId = openRep.value(u"route_id"_s).toString();
+    const QJsonObject browseRep = admin.request(u"extension-catalogue-browse"_s, {
+        {u"route_id"_s, routeId},
+        {u"destination"_s, u"home"_s},
+    });
+    QVERIFY(browseRep.value(u"ok"_s).toBool());
+    const QString connId = browseRep.value(u"session"_s).toObject().value(u"connection_id"_s).toString();
+    const QJsonArray items = browseRep.value(u"items"_s).toArray();
+    QCOMPARE(items.size(), 2);
+    const QString pubHandle = items.at(0).toObject().value(u"artwork"_s).toObject().value(u"handle"_s).toString();
+    const QString privHandle = items.at(1).toObject().value(u"artwork"_s).toObject().value(u"handle"_s).toString();
+
+    const auto readLog = [&fetchLogPath]() {
+        QFile f(fetchLogPath);
+        return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString{};
+    };
+
+    // Seed a held Core recording so we also verify held-Core signing linkage when browsing a
+    // catalogue track card whose subject_uri matches a held Core track (without passing recording_id).
+    QVERIFY(admin.request(u"library-scan-start"_s).value(u"ok"_s).toBool());
+    QVERIFY(QTest::qWaitFor([&] {
+        const QJsonObject st = admin.request(u"library-scan-status"_s);
+        return st.value(u"ok"_s).toBool() && !st.value(u"running"_s).toBool()
+            && st.value(u"last_outcome"_s).isObject()
+            && st.value(u"pending_fill_count"_s).toInt() == 0;
+    }, 15000));
+    QString heldRecId;
+    QVERIFY(QTest::qWaitFor([&] {
+        const QJsonObject tracksRep = admin.request(u"library-tracks"_s);
+        for (const QJsonValue &v : tracksRep.value(u"tracks"_s).toArray()) {
+            const QJsonObject t = v.toObject();
+            if (t.value(u"title"_s).toString() == u"Aurora"_s) {
+                heldRecId = t.value(u"recording_id"_s).toString();
+            }
+        }
+        return heldRecId.startsWith(u"recording_"_s);
+    }, 10000));
+
+    const QString pubUri = u"muzaiten-ext:"_s + extId + u"/vid-pub-1"_s;
+    {
+        Track heldLink;
+        heldLink.path = pubUri;
+        heldLink.title = u"Public Catalogue Track"_s;
+        heldLink.extensionListing = TrackListingIdentity{u"shsvc"_s, u"vid-pub-1"_s, {}, {}, {}, false};
+        LocalCatalogueIdentity cat;
+        cat.recording = heldRecId;
+        cat.canonicalRecording = heldRecId;
+        cat.observedRecording = heldRecId;
+        heldLink.localCatalogue = cat;
+        app->rememberExtensionTrackMetadata(heldLink);
+    }
+
+    // 1. Catalogue handle fetch for public track populates ext_subject_alias under public scope ""
+    //    AND links held Core recording for automatic post-delivery signing (pdq/2 + placeholder + palette).
+    //    Subsequent artwork-sync with rotated/different ref and empty connection_id hits immediately!
+    const QJsonObject pubCatRep = admin.request(u"artwork-resolve"_s, {
+        {u"source"_s, u"extension"_s},
+        {u"route_id"_s, routeId},
+        {u"artwork_handle"_s, pubHandle},
+        {u"size"_s, 256},
+        {u"delivery"_s, u"path"_s},
+    }, 10000);
+    QVERIFY(pubCatRep.value(u"ok"_s).toBool());
+    QCOMPARE(pubCatRep.value(u"status"_s).toString(), u"ready"_s);
+    QCOMPARE(pubCatRep.value(u"content_id"_s).toString(), jpg256Sha);
+    QVERIFY(readLog().contains(u"fetch:has_ref=True:ref=art-pub-v1:item=vid-pub-1:target_side=256"_s));
+    QVERIFY(QTest::qWaitFor([&] {
+        app->m_runtimeIpcV2->flushSignedArtworkObservationsNow();
+        const auto core = CoreStore::openReusableReader(*fx.corePath);
+        if (!core) return false;
+        const auto res = core->resolveArtworkForSubject(heldRecId.toStdString(), "", true);
+        return res && !res->direct.empty()
+            && res->direct.front().sha256Hex == jpg256Sha.toStdString()
+            && !res->direct.front().placeholderBytes.empty()
+            && !res->direct.front().paletteBytes.empty();
+    }, 8000));
+
+    const QJsonObject pubSyncRotated = admin.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{QJsonObject{
+            {u"key"_s, u"pub-rotated-key"_s},
+            {u"source"_s, u"extension"_s},
+            {u"media_uri"_s, pubUri},
+            {u"extension_id"_s, extId},
+            {u"artwork_ref"_s, u"art-rotated-v99"_s},
+            {u"priority"_s, u"viewport"_s},
+            {u"tier"_s, 256},
+        }}},
+    });
+    QVERIFY(pubSyncRotated.value(u"ok"_s).toBool());
+    const QJsonObject pubRotatedRes = findSyncResultByKey(pubSyncRotated, u"pub-rotated-key"_s);
+    QCOMPARE(pubRotatedRes.value(u"status"_s).toString(), u"ready"_s);
+    QCOMPARE(pubRotatedRes.value(u"content_id"_s).toString(), jpg256Sha);
+    QCOMPARE(readLog().count(u"vid-pub-1"_s), 1);
+
+    // 2. Catalogue handle fetch for account-scoped track populates ext_subject_alias ONLY under connId:
+    //    public lookup (empty connection_id) MUST NOT read it; own-account lookup hits immediately!
+    const QJsonObject privCatRep = admin.request(u"artwork-resolve"_s, {
+        {u"source"_s, u"extension"_s},
+        {u"route_id"_s, routeId},
+        {u"artwork_handle"_s, privHandle},
+        {u"size"_s, 256},
+        {u"delivery"_s, u"path"_s},
+    }, 10000);
+    QVERIFY(privCatRep.value(u"ok"_s).toBool());
+    QCOMPARE(privCatRep.value(u"status"_s).toString(), u"ready"_s);
+
+    const QString privUri = u"muzaiten-ext:"_s + extId + u"/vid-priv-1"_s;
+    const auto pubProbePriv = app->m_runtimeIpcV2->ensureArtworkStore()->probeExtensionSubject(
+        extId.toStdString(), "", privUri.toStdString(), 256, false, false);
+    QVERIFY2(!pubProbePriv.hit, "Public probeExtensionSubject must never leak account-scoped artwork");
+    const auto acctProbePriv = app->m_runtimeIpcV2->ensureArtworkStore()->probeExtensionSubject(
+        extId.toStdString(), connId.toStdString(), privUri.toStdString(), 256, false, false);
+    QVERIFY(acctProbePriv.hit);
+
+    // 3. Empty ref + non-empty item on artwork-resolve / resource.fetch does NOT fail with invalid_ref,
+    //    omits "ref", sends "item", and heals track's extensionArtworkRef in metadata cache & live Queue!
+    const QString healUri = u"muzaiten-ext:"_s + extId + u"/vid-heal-1"_s;
+    Track healTrack;
+    healTrack.path = healUri;
+    healTrack.title = u"Refless Heal Track"_s;
+    healTrack.extensionConnectionId = connId;
+    app->m_player->resetQueue({healTrack}, 0);
+    app->m_player->presentTrack(healTrack);
+
+    const QJsonObject healRep = admin.request(u"artwork-resolve"_s, {
+        {u"source"_s, u"extension"_s},
+        {u"media_uri"_s, healUri},
+        {u"extension_id"_s, extId},
+        {u"connection_id"_s, connId},
+        {u"artwork_ref"_s, QString{}},
+        {u"size"_s, 256},
+        {u"delivery"_s, u"path"_s},
+    }, 10000);
+    QVERIFY2(healRep.value(u"ok"_s).toBool(),
+             qPrintable(QJsonDocument(healRep).toJson(QJsonDocument::Compact)));
+    QCOMPARE(healRep.value(u"status"_s).toString(), u"ready"_s);
+    QCOMPARE(healRep.value(u"content_id"_s).toString(), jpg256Sha);
+    QVERIFY(readLog().contains(u"fetch:has_ref=False:ref=:item=vid-heal-1:target_side=256"_s));
+    QCOMPARE(app->m_player->queue().at(0).extensionArtworkRef, u"art-healed-1"_s);
+    QCOMPARE(app->m_player->queue().at(0).extensionArtworkProvisional, false);
+    const auto healedHint = app->lookupCachedExtensionArtwork(healUri, connId);
+    QVERIFY(healedHint.has_value());
+    QCOMPARE(healedHint->artworkRef, u"art-healed-1"_s);
+
+    // Provisional incoming ref must NEVER overwrite a live non-provisional ref on metadata cache or Queue.
+    {
+        Track provAttempt = healTrack;
+        provAttempt.extensionArtworkRef = u"art-provisional-fallback"_s;
+        provAttempt.extensionArtworkProvisional = true;
+        app->rememberExtensionTrackMetadata(QVector<Track>{provAttempt}, nullptr, /*patchLiveQueue=*/true);
+        QCOMPARE(app->m_player->queue().at(0).extensionArtworkRef, u"art-healed-1"_s);
+        QCOMPARE(app->m_player->queue().at(0).extensionArtworkProvisional, false);
+        const auto afterProvHint = app->lookupCachedExtensionArtwork(healUri, connId);
+        QVERIFY(afterProvHint.has_value());
+        QCOMPARE(afterProvHint->artworkRef, u"art-healed-1"_s);
+    }
+
+    // 4. Digest reset bug fix: targetTier=1200 with stale 1200px sha256 + different reply "ref" must SUCCEED!
+    ExtensionArtwork::VerifiedBytes digestVerified;
+    QString digestErr;
+    bool digestDone = false;
+    const auto reqId = app->extensionHost()->requestTrackArtworkBytes(
+        extId, connId, u"art-stale-1200"_s,
+        [&](ExtensionArtwork::VerifiedBytes verified, QString err) {
+            digestVerified = std::move(verified);
+            digestErr = std::move(err);
+            digestDone = true;
+        },
+        descriptor1200Sha, /*targetTier=*/1200, /*highPriority=*/true, u"vid-heal-digest"_s);
+    QVERIFY(reqId != 0);
+    QTRY_VERIFY_WITH_TIMEOUT(digestDone, 10000);
+    QVERIFY2(digestErr.isEmpty(), qPrintable(digestErr));
+    QVERIFY(!digestVerified.encoded.isEmpty());
+    QCOMPARE(digestVerified.resolvedRef, u"art-healed-digest"_s);
+    QCOMPARE(digestVerified.provisional, true);
+
+    // 5. Dead ref error (unknown_item) marks ref dead and allows replacement.
+    const QString deadUri = u"muzaiten-ext:"_s + extId + u"/vid-dead-1"_s;
+    Track deadTrack;
+    deadTrack.path = deadUri;
+    deadTrack.title = u"Dead Ref Track"_s;
+    deadTrack.extensionConnectionId = connId;
+    deadTrack.extensionArtworkRef = u"art-dead-only"_s;
+    app->rememberExtensionTrackMetadata(deadTrack);
+    app->m_player->resetQueue({healTrack, deadTrack}, 0);
+    // Keep healTrack's healed ref in queue row 0.
+    app->healExtensionTrackArtworkRef(healUri, extId, connId, u"art-healed-1"_s, jpg256Sha, false, {}, false);
+
+    const QJsonObject deadRep = admin.request(u"artwork-resolve"_s, {
+        {u"source"_s, u"extension"_s},
+        {u"media_uri"_s, deadUri},
+        {u"extension_id"_s, extId},
+        {u"connection_id"_s, connId},
+        {u"artwork_ref"_s, u"art-dead-only"_s},
+        {u"size"_s, 256},
+    }, 10000);
+    QVERIFY(deadRep.value(u"ok"_s).toBool());
+    QCOMPARE(deadRep.value(u"status"_s).toString(), u"transient_missing"_s);
+    QVERIFY(!deadRep.contains(u"avg_rgb"_s));
+    QCOMPARE(app->m_player->queue().at(1).extensionArtworkRefDead, true);
+    QVERIFY(!app->lookupCachedExtensionArtwork(deadUri, connId).has_value());
+
+    // 6. artwork-cache-clear clears ArtworkStore (including ext_subject_alias), preserves valid refs on
+    //    metadata cache & live Queue, sends resource.clear_cache to extension, and emits invalidated: true!
+    admin.clearEvents();
+    const QJsonObject clearRep = admin.request(u"artwork-cache-clear"_s);
+    QVERIFY(clearRep.value(u"ok"_s).toBool());
+    QCOMPARE(clearRep.value(u"cleared"_s).toBool(), true);
+    QVERIFY(admin.waitForEvent([](const QJsonObject &ev) {
+        return ev.value(u"domain"_s).toString() == u"artwork"_s
+            && ev.value(u"invalidated"_s).toBool();
+    }, 5000));
+    QTRY_VERIFY_WITH_TIMEOUT(readLog().contains(u"clear_cache"_s), 5000);
+
+    // ext_subject_alias was wiped.
+    const auto afterClearPub = app->m_runtimeIpcV2->ensureArtworkStore()->probeExtensionSubject(
+        extId.toStdString(), "", pubUri.toStdString(), 256, false, true);
+    QVERIFY(!afterClearPub.hit);
+
+    // Valid ref on live Queue & metadata cache is PRESERVED (while sha256 hint cleared for fresh re-fetch).
+    QCOMPARE(app->m_player->queue().at(0).extensionArtworkRef, u"art-healed-1"_s);
+    const auto postClearHint = app->lookupCachedExtensionArtwork(healUri, connId);
+    QVERIFY(postClearHint.has_value());
+    QCOMPARE(postClearHint->artworkRef, u"art-healed-1"_s);
+    QVERIFY(postClearHint->artworkSha256.isEmpty());
+
+    admin.close();
+    runtime.shutdown();
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+}
+
+void RuntimeIpcV2Test::artworkCacheClearToleratesUnknownMethod()
+{
+    using namespace Qt::StringLiterals;
+    const QString python = QStandardPaths::findExecutable(u"python3"_s);
+    if (python.isEmpty()) QSKIP("python3 is not available");
+
+    RuntimeFixture fx;
+    QVERIFY(fx.seed());
+    fx.selectEndpoint();
+
+    const QString extId = u"org.example.noclearcache"_s;
+    const QString extDir = QDir(fx.stateRoot).filePath(u"data/extensions"_s);
+    const QString manifestDir = extDir;
+    QVERIFY(QDir().mkpath(extDir));
+
+    const QString logPath = QDir(fx.tempDir.path()).filePath(u"noclear-log.txt"_s);
+    const QString helperPath = QDir(extDir).filePath(u"noclear-helper.py"_s);
+    const auto pyLit = [](const QString &s) {
+        return QString::fromUtf8(QJsonDocument(QJsonArray{s}).toJson(QJsonDocument::Compact)).mid(1).chopped(1);
+    };
+    {
+        QFile py(helperPath);
+        QVERIFY(py.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QString script = QString::fromUtf8(R"PY(#!/usr/bin/env python3
+import json, pathlib, sys
+LOG_PATH = pathlib.Path(%1)
+seq = 0
+pending = {}
+context = {}
+def send(kind, **fields):
+    print(json.dumps(dict(v=1, type=kind, **fields)), flush=True)
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    msg = json.loads(raw)
+    kind = msg["type"]
+    method = msg.get("method")
+    if kind == "hello":
+        send("hello", protocol_version=1,
+             extension={"id": "org.example.noclearcache", "version": "1.0.0"},
+             capabilities=msg["granted"])
+        seq += 1
+        pending[seq] = "connect"
+        send("request", id=seq, method="connections.open", params={"account": "acct-nc", "name": "NoClear"}, deadline_ms=4000)
+    elif kind == "reply":
+        if pending.pop(msg["id"], None) == "connect":
+            data = msg.get("result", {})
+            context = {"connection": data["connection"], "generation": data["generation"]}
+            send("notify", name="status", data=dict(context, capability="resource.fetch", state="ready"))
+    elif kind == "request":
+        if method == "resource.clear_cache":
+            with LOG_PATH.open("a", encoding="utf-8") as fh:
+                fh.write("saw_clear_cache_unknown\n")
+            send("reply", id=msg["id"], error={"code": "unknown_method", "message": "not implemented"})
+        elif method == "shutdown":
+            send("reply", id=msg["id"], result={})
+            break
+        else:
+            send("reply", id=msg["id"], error={"code": "unknown_method"})
+)PY").arg(pyLit(logPath));
+        const QByteArray bytes = script.toUtf8();
+        QCOMPARE(py.write(bytes), bytes.size());
+        py.close();
+        QVERIFY(QFile::setPermissions(helperPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+    }
+    {
+        const QJsonObject manifest{
+            {u"manifest_version"_s, 1},
+            {u"id"_s, extId},
+            {u"name"_s, u"Fixture No Clear Cache"_s},
+            {u"version"_s, u"1.0.0"_s},
+            {u"executable"_s, helperPath},
+            {u"protocol_versions"_s, QJsonArray{1}},
+            {u"capabilities"_s, QJsonArray{u"connections"_s, u"resource.fetch"_s}},
+        };
+        QFile mf(QDir(manifestDir).filePath(extId + u".extension.json"_s));
+        QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray bytes = QJsonDocument(manifest).toJson();
+        QCOMPARE(mf.write(bytes), bytes.size());
+    }
+
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto restoreRoot = qScopeGuard([&] {
+        if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+
+    RuntimeHost runtime(RuntimeHost::Mode::Inline);
+    runtime.start(StoreGeneration::select());
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isReady(), 10000);
+    auto *app = runtime.inlineRuntime();
+    QVERIFY(app != nullptr && app->extensionHost() != nullptr);
+
+    QStringList notices;
+    QObject::connect(app->extensionHost(), &ExtensionHost::notice, app,
+                     [&](const QString &msg, int) { notices.append(msg); });
+
+    JsonIpcClient admin;
+    QVERIFY(admin.connectTo(fx.socketPath));
+    QVERIFY(admin.request(u"hello"_s, {
+        {u"client_id"_s, u"noclear-admin"_s},
+        {u"access_tier"_s, u"admin"_s},
+    }).value(u"ok"_s).toBool());
+    QVERIFY(QTest::qWaitFor([&] {
+        return admin.request(u"extensions-status"_s).value(u"storage_ready"_s).toBool();
+    }, 10000));
+    QVERIFY(admin.request(u"extensions-enable"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+    QVERIFY(admin.request(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+    QVERIFY(QTest::qWaitFor([&] {
+        const auto exts = admin.request(u"extensions-status"_s).value(u"extensions"_s).toArray();
+        for (const auto &v : exts) {
+            const auto o = v.toObject();
+            if (o.value(u"id"_s).toString() != extId) continue;
+            for (const auto &rv : o.value(u"readiness"_s).toArray()) {
+                const auto ro = rv.toObject();
+                if (ro.value(u"capability"_s).toString() == u"resource.fetch"_s
+                    && ro.value(u"state"_s).toString() == u"ready"_s) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }, 10000));
+
+    const QJsonObject clearRep = admin.request(u"artwork-cache-clear"_s);
+    QVERIFY(clearRep.value(u"ok"_s).toBool());
+    QCOMPARE(clearRep.value(u"cleared"_s).toBool(), true);
+    QTRY_VERIFY_WITH_TIMEOUT([&] {
+        QFile f(logPath);
+        return f.open(QIODevice::ReadOnly) && QString::fromUtf8(f.readAll()).contains(u"saw_clear_cache_unknown"_s);
+    }(), 5000);
+    // Give event loop a tick to confirm unknown_method does not emit any error notice.
+    QTest::qWait(150);
+    QVERIFY2(notices.isEmpty(), qPrintable(notices.join(u"; "_s)));
+
+    admin.close();
     runtime.shutdown();
     QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
 }

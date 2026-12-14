@@ -372,6 +372,7 @@ public:
         QVector<ExtensionCatalogue::Artwork> artwork;
         ExtensionCatalogue::Wire::Pagination pagination;
         std::optional<ExtensionCatalogue::SubjectKind> detailKind;
+        QHash<QUuid, QString> artworkMediaItems;
     };
     struct CatalogueRoute {
         std::optional<ExtensionCatalogue::Detail> initialDetail;
@@ -425,6 +426,7 @@ public:
         QString extensionId;
         QString connectionId;
         QString artworkRef;
+        QString mediaItem;
         QString sha256Hex;
         ExtensionArtwork::Size size = ExtensionArtwork::Size::Header;
         qint64 deadlineMs = 0;
@@ -457,6 +459,9 @@ public:
         QString cancellation;
         int targetSide = 0;
         int requestedTargetSide = 0;
+        QString mediaItem;
+        QString replyResolvedRef;
+        bool replyProvisional = false;
     };
     ExtensionHost *q;
     Paths paths;
@@ -3032,7 +3037,10 @@ public:
                 if (route.extension != entry.manifest.status.id || !route.session) continue;
                 for (auto *owner : {&route.pageOwner, &route.detailOwner}) {
                     const auto nav = catalogue.find(owner);
-                    if (nav != catalogue.end()) nav->artwork.clear();
+                    if (nav != catalogue.end()) {
+                        nav->artwork.clear();
+                        nav->artworkMediaItems.clear();
+                    }
                 }
                 emit q->catalogueArtworkUpdated({it.key(), 0, {}, {}});
             }
@@ -3200,6 +3208,14 @@ public:
                 if (!item.artwork) return;
                 item.artwork->handle = QUuid::createUuid();
                 it->artwork.append(*item.artwork);
+                if (item.isTrackLike() && !item.isBatchWrapper()) {
+                    const QString bareItem = (item.listing && !item.listing->source.ref.key.isEmpty())
+                        ? item.listing->source.ref.key
+                        : item.source.ref.key;
+                    if (!bareItem.isEmpty()) {
+                        it->artworkMediaItems.insert(item.artwork->handle, bareItem);
+                    }
+                }
             };
             if (auto *page = std::get_if<Page>(&decoded->content)) {
                 for (auto &item : page->items) issue(item);
@@ -3593,7 +3609,8 @@ public:
                         return;
                     }
                     emit q->catalogueArtworkUpdated({request.route, request.token, {}, {},
-                        std::move(reply.value->image.encoded), std::move(reply.value->image.sha256)});
+                        std::move(reply.value->image.encoded), std::move(reply.value->image.sha256),
+                        std::move(reply.value->image.resolvedRef), reply.value->image.provisional});
                 },
                 std::nullopt, targetSide);
             return;
@@ -4010,8 +4027,11 @@ public:
                             out.mime = std::move(reply.value->image.mime);
                             out.width = reply.value->image.width;
                             out.height = reply.value->image.height;
-                            if (out.sha256.size() == 32) {
-                                emit q->trackThumbnailVerified(session.extension, descriptor.ref,
+                            out.resolvedRef = std::move(reply.value->image.resolvedRef);
+                            out.provisional = reply.value->image.provisional;
+                            const QString verifiedRef = !out.resolvedRef.isEmpty() ? out.resolvedRef : descriptor.ref;
+                            if (out.sha256.size() == 32 && !verifiedRef.isEmpty()) {
+                                emit q->trackThumbnailVerified(session.extension, verifiedRef,
                                                                QString::fromLatin1(out.sha256.toHex()));
                             }
                         } else if (!reply.ok()) {
@@ -4023,7 +4043,7 @@ public:
                             if (w.callback) w.callback(out, errCode);
                         }
                     },
-                    std::nullopt, targetSide);
+                    std::nullopt, targetSide, job.mediaItem);
                 continue;
             }
             if (static_cast<int>(job.size) <= static_cast<int>(ExtensionArtwork::playbackSize)
@@ -4184,7 +4204,12 @@ public:
         job.root = std::move(root);
         auto params = job.session.connection.toJson();
         params.insert(u"ticket"_s, job.ticket);
-        params.insert(u"ref"_s, job.descriptor.ref);
+        if (!job.descriptor.ref.isEmpty()) {
+            params.insert(u"ref"_s, job.descriptor.ref);
+        }
+        if (!job.mediaItem.isEmpty()) {
+            params.insert(u"item"_s, job.mediaItem);
+        }
         int requestedTargetSide = 0;
         if (job.targetSide > 0) {
             requestedTargetSide = std::clamp(job.targetSide, 256, 1200);
@@ -4213,11 +4238,31 @@ public:
             abandonArtwork(request, code);
             return;
         }
+        QString replyRef;
+        if (const auto refVal = reply.value->value(u"ref"_s); !refVal.isUndefined() && !refVal.isNull()) {
+            if (!refVal.isString()) {
+                abandonArtwork(request, u"invalid_resource_reply"_s);
+                return;
+            }
+            replyRef = refVal.toString().trimmed();
+            if (replyRef.size() > 512 || replyRef.toUtf8().size() > 512
+                || replyRef.contains(QChar::Null) || replyRef.contains(u"://"_s)) {
+                abandonArtwork(request, u"invalid_resource_reply"_s);
+                return;
+            }
+        }
+        const auto provVal = reply.value->value(u"provisional"_s);
+        const bool replyProvisional = provVal.isBool() && provVal.toBool();
+        const bool refChangedByExtension = !replyRef.isEmpty() && replyRef != pending.descriptor.ref;
+        pending.replyResolvedRef = replyRef.isEmpty() ? pending.descriptor.ref : replyRef;
+        pending.replyProvisional = replyProvisional;
+
         auto verifyDescriptor = pending.descriptor;
-        if (pending.requestedTargetSide > 0 && pending.requestedTargetSide < 1200) {
-            // Downsized variants legitimately differ in digest and pixel dimensions
-            // from the 1200 px catalogue descriptor; file.sha256 from resource.fetch
-            // still enforces staged-file integrity.
+        if ((pending.requestedTargetSide > 0 && pending.requestedTargetSide < 1200)
+            || refChangedByExtension) {
+            // Downsized variants or healed refs legitimately differ in digest and pixel
+            // dimensions from the original catalogue descriptor; file.sha256 from
+            // resource.fetch still enforces staged-file integrity.
             verifyDescriptor.sha256.reset();
             verifyDescriptor.width.reset();
             verifyDescriptor.height.reset();
@@ -4242,6 +4287,8 @@ public:
                     entry->process->request(++nextRequest, u"resource.consumed"_s, std::move(params),
                                             ExtensionArtwork::deadlineMs, [](auto) {});
                 }
+                checked.image.resolvedRef = std::move(job.replyResolvedRef);
+                checked.image.provisional = job.replyProvisional;
                 job.timer->stop();
                 job.timer->deleteLater();
                 auto delivered = std::move(job);
@@ -4269,13 +4316,14 @@ public:
         if (current == catalogue.cend() || current->session != session || descriptor.handle.isNull()
             || !current->artwork.contains(descriptor))
             return reject(u"stale_navigation"_s);
-        fetchArtwork(request, owner, ArtworkKind::Catalogue, current->generation, session, descriptor, std::move(done), rendition, targetSide);
+        const QString mediaItem = current->artworkMediaItems.value(descriptor.handle);
+        fetchArtwork(request, owner, ArtworkKind::Catalogue, current->generation, session, descriptor, std::move(done), rendition, targetSide, mediaItem);
         return request;
     }
     void fetchArtwork(Async::RequestId request, QObject &owner, ArtworkKind kind, std::optional<quint64> navigation,
                       const ExtensionCatalogue::Session &session, const ExtensionCatalogue::Artwork &descriptor,
                       ExtensionArtwork::Reply done, std::optional<ExtensionArtwork::Size> rendition,
-                      int targetSide = 0)
+                      int targetSide = 0, QString mediaItem = {})
     {
         if (artwork.size() >= ExtensionArtwork::maxPending) {
             postArtworkFailure(q, (rendition || targetSide > 0) ? q : &owner, request, u"resource_busy"_s, std::move(done));
@@ -4287,7 +4335,8 @@ public:
         QObject::connect(timer, &QTimer::timeout, q, [this, request] { abandonArtwork(request, u"timeout"_s); });
         auto pending = artwork.insert(request, {&owner, &owner, kind, navigation, session, descriptor,
             QUuid::createUuid().toString(QUuid::WithoutBraces), std::move(done),
-            std::make_shared<ExtensionArtwork::Permit>(), {}, timer, false, rendition, {}, targetSide});
+            std::make_shared<ExtensionArtwork::Permit>(), {}, timer, false, rendition, {}, targetSide, 0,
+            std::move(mediaItem), {}, false});
         timer->start(ExtensionArtwork::deadlineMs);
         auto *entry = find(session.extension);
         entry->idleSince = now();
@@ -5831,6 +5880,8 @@ Async::RequestId ExtensionHost::invokeAction(const QString &id, const QString &a
                             track.extensionArtworkSha256 = art.value(QStringLiteral("sha256")).toString();
                             track.extensionArtworkWidth = std::max(0, art.value(QStringLiteral("w")).toInt());
                             track.extensionArtworkHeight = std::max(0, art.value(QStringLiteral("h")).toInt());
+                            track.extensionArtworkProvisional = art.value(QStringLiteral("provisional")).isBool()
+                                && art.value(QStringLiteral("provisional")).toBool();
                         }
                         actionResult.tracks.append(std::move(track));
                     }
@@ -5871,6 +5922,8 @@ bool parseExtensionTrackObject(const QString &extensionId, const QJsonObject &ob
         out.extensionArtworkSha256 = art.value(QStringLiteral("sha256")).toString();
         out.extensionArtworkWidth = std::max(0, art.value(QStringLiteral("w")).toInt());
         out.extensionArtworkHeight = std::max(0, art.value(QStringLiteral("h")).toInt());
+        out.extensionArtworkProvisional = art.value(QStringLiteral("provisional")).isBool()
+            && art.value(QStringLiteral("provisional")).toBool();
     }
     const QString likeStatus = plainText(object.value(QStringLiteral("like_status")).toString()).toLower();
     if (likeStatus == QLatin1String("like") || likeStatus == QLatin1String("dislike")
@@ -6446,7 +6499,8 @@ Async::RequestId ExtensionHost::requestTrackArtworkBytes(
     std::function<void(ExtensionArtwork::VerifiedBytes, QString)> done,
     const QString &sha256Hex,
     int targetTier,
-    bool highPriority)
+    bool highPriority,
+    const QString &mediaItem)
 {
     using namespace ExtensionArtwork;
     const auto fail = [this, &done](QString code) -> Async::RequestId {
@@ -6458,7 +6512,8 @@ Async::RequestId ExtensionHost::requestTrackArtworkBytes(
         return 0;
     };
     if (!done) return 0;
-    if (extensionId.isEmpty() || artworkRef.isEmpty()) {
+    const QString trimmedItem = mediaItem.trimmed();
+    if (extensionId.isEmpty() || (artworkRef.isEmpty() && trimmedItem.isEmpty())) {
         return fail(QStringLiteral("invalid_ref"));
     }
     if (d->shuttingDown) {
@@ -6502,8 +6557,11 @@ Async::RequestId ExtensionHost::requestTrackArtworkBytes(
         return fail(QStringLiteral("stale_connection"));
     }
     const int clampedSide = std::clamp(targetTier > 0 ? targetTier : 256, 256, 1200);
+    const QString dedupTarget = !trimmedItem.isEmpty()
+        ? (QStringLiteral("item:") + trimmedItem)
+        : (QStringLiteral("ref:") + artworkRef);
     const QString key = QStringLiteral("raw|") + extensionId + QLatin1Char('|') + conn.id + QLatin1Char('|')
-        + artworkRef + QLatin1Char('|') + QString::number(clampedSide);
+        + dedupTarget + QLatin1Char('|') + QString::number(clampedSide);
     if (const auto activeIt = d->activeRawArtworkCallbacks.find(key); activeIt != d->activeRawArtworkCallbacks.end()) {
         const auto id = ++d->nextRequest;
         activeIt.value().append({id, std::move(done)});
@@ -6511,7 +6569,15 @@ Async::RequestId ExtensionHost::requestTrackArtworkBytes(
     }
     for (auto &queued : d->pendingTrackThumbs) {
         if (queued.rawBytesMode && queued.key == key) {
-            if (queued.sha256Hex.isEmpty() && sha256Hex.size() == 64) queued.sha256Hex = sha256Hex;
+            if (queued.artworkRef.isEmpty() && !artworkRef.isEmpty()) {
+                queued.artworkRef = artworkRef;
+            }
+            if (queued.mediaItem.isEmpty() && !trimmedItem.isEmpty()) {
+                queued.mediaItem = trimmedItem;
+            }
+            if (queued.sha256Hex.isEmpty() && sha256Hex.size() == 64 && queued.artworkRef == artworkRef) {
+                queued.sha256Hex = sha256Hex;
+            }
             if (highPriority) queued.highPriority = true;
             const auto id = ++d->nextRequest;
             queued.rawCallbacks.append({id, std::move(done)});
@@ -6527,6 +6593,7 @@ Async::RequestId ExtensionHost::requestTrackArtworkBytes(
     job.extensionId = extensionId;
     job.connectionId = conn.id;
     job.artworkRef = artworkRef;
+    job.mediaItem = trimmedItem;
     job.sha256Hex = sha256Hex;
     job.deadlineMs = now() + 20000;
     job.rawBytesMode = true;
@@ -6541,6 +6608,58 @@ Async::RequestId ExtensionHost::requestTrackArtworkBytes(
     d->syncMaintenanceTimer();
     d->pumpPendingTrackThumbnails();
     return id;
+}
+
+bool ExtensionHost::canFetchTrackArtwork(const QString &extensionId, const QString &connectionId) const
+{
+    if (d->shuttingDown || extensionId.isEmpty()) return false;
+    const auto it = d->entries.find(extensionId);
+    if (it == d->entries.end()) return false;
+    const auto &entry = it->second;
+    if (!entry.enabled || entry.blocked || entry.removing
+        || !entry.manifest.status.granted.contains(ExtensionArtwork::capability)) {
+        return false;
+    }
+    const auto current = serviceRouting()->connectionForAccountPin(extensionId, connectionId);
+    if (!current) return false;
+    if (entry.binding && entry.process && entry.process->running()) {
+        if (!current->isEmpty() && entry.binding->id != *current) return false;
+        ExtensionCatalogue::Session session{extensionId, entry.approval.fingerprint, entry.generation, *entry.binding};
+        const QString admissionErr = d->artworkSessionAdmission(session);
+        const bool hasArtworkReadiness = std::ranges::any_of(entry.manifest.status.readiness,
+            [&](const ExtensionReadiness &r) {
+                return r.capability == ExtensionArtwork::capability
+                    && (!r.connection || *r.connection == *entry.binding);
+            });
+        return admissionErr.isEmpty()
+            || admissionErr == u"extension_unavailable"_s
+            || (admissionErr == u"unavailable"_s && !hasArtworkReadiness);
+    }
+    const auto *storedConn = Impl::currentConnection(entry);
+    const bool hasStoredConn = storedConn && storedConn->fingerprint == entry.manifest.fingerprint;
+    if (!hasStoredConn || (!current->isEmpty() && storedConn->status.ref.id != *current)) {
+        return false;
+    }
+    return true;
+}
+
+void ExtensionHost::clearArtworkBlobCaches()
+{
+    if (d->shuttingDown) return;
+    for (auto &[extId, entry] : d->entries) {
+        Q_UNUSED(extId);
+        if (!entry.enabled || entry.blocked || entry.removing) continue;
+        if (!entry.manifest.status.granted.contains(ExtensionArtwork::capability)) continue;
+        if (!entry.process || !entry.process->running()) continue;
+        entry.process->request(
+            ++d->nextRequest,
+            QStringLiteral("resource.clear_cache"),
+            QJsonObject{},
+            ExtensionArtwork::deadlineMs,
+            [](Async::Result<QJsonObject> /*reply*/) {
+                // Extensions without resource.clear_cache reply with unknown_method or error; ignore gracefully.
+            });
+    }
 }
 
 bool ExtensionHost::cancelQueuedTrackArtworkBytes(Async::RequestId requestId)

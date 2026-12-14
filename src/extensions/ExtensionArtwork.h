@@ -17,6 +17,8 @@ struct VerifiedBytes {
     QString mime;
     int width = 0;
     int height = 0;
+    QString resolvedRef;
+    bool provisional = false;
 };
 
 struct Image {
@@ -24,6 +26,8 @@ struct Image {
     QString mime;
     int width = 0, height = 0;
     QByteArray rendition;
+    QString resolvedRef;
+    bool provisional = false;
 };
 
 struct Result {
@@ -62,6 +66,8 @@ struct RouteImage {
     std::optional<CacheKey> admission;
     QByteArray encoded = {};
     QByteArray sha256 = {};
+    QString resolvedRef = {};
+    bool provisional = false;
 };
 inline constexpr Size playbackSize = Size::Detail;
 

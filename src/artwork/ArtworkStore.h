@@ -156,7 +156,8 @@ public:
 
     // Async ingestion of raw verified original extension image bytes (JPEG/PNG).
     // Decodes once on a worker thread, emits requested tier + all smaller missing
-    // canonical tiers, records ext_ref_alias + renditions, and replies with Ready.
+    // canonical tiers, records ext_ref_alias, optional ext_subject_alias, and
+    // renditions, and replies with Ready.
     JobId ingestExtensionBytesAsync(std::string extensionId,
                                     std::string connectionId,
                                     std::string artworkRef,
@@ -166,7 +167,10 @@ public:
                                     bool allowNowPlaying1024,
                                     Priority priority,
                                     bool readBytes,
-                                    ResolveCallback callback);
+                                    ResolveCallback callback,
+                                    std::string subjectUri = {},
+                                    bool subjectProvisional = false,
+                                    std::string subjectConnectionId = {});
 
     // Fast warm-only index probes (SQLite index + local cache file check).
     // Never performs decode, encode, directory scanning, TagLib I/O, or network work.
@@ -179,7 +183,20 @@ public:
                                              std::string_view artworkRef,
                                              std::string_view sha256Hex,
                                              int requestedPx,
-                                             bool allowNowPlaying1024 = false) const;
+                                             bool allowNowPlaying1024 = false,
+                                             bool allowLowerTierFallback = false) const;
+    [[nodiscard]] ProbeResult probeExtensionSubject(std::string_view extensionId,
+                                                    std::string_view connectionId,
+                                                    std::string_view subjectUri,
+                                                    int requestedPx,
+                                                    bool allowNowPlaying1024 = false,
+                                                    bool allowLowerTierFallback = false) const;
+    void recordExtensionSubjectAlias(const std::string &extensionId,
+                                     const std::string &connectionId,
+                                     const std::string &subjectUri,
+                                     const std::string &contentId,
+                                     const std::string &sourceRef,
+                                     bool provisional = false);
     [[nodiscard]] ProbeResult probeByContentId(std::string_view sha256Hex,
                                                int requestedPx,
                                                bool allowNowPlaying1024 = false,
@@ -277,6 +294,16 @@ private:
             ResolveCallback callback;
         };
         std::vector<Waiter> waiters;
+
+        struct ExtAliasRequest {
+            std::string extensionId;
+            std::string connectionId;
+            std::string artworkRef;
+            std::string subjectConnectionId;
+            std::string subjectUri;
+            bool subjectProvisional = false;
+        };
+        std::vector<ExtAliasRequest> extAliases;
     };
 
     void initializeDb();
@@ -348,6 +375,26 @@ private:
                                  const std::string &artworkRef,
                                  const std::string &contentId,
                                  std::int64_t nowSec);
+
+    struct ExtSubjectAliasRow {
+        std::string contentId;
+        std::string sourceRef;
+        bool provisional = false;
+    };
+    std::optional<ExtSubjectAliasRow> lookupExtSubjectAliasExactLocked(
+        const std::string &extensionId,
+        const std::string &connectionId,
+        const std::string &subjectUri) const;
+    void upsertExtSubjectAliasLocked(const std::string &extensionId,
+                                     const std::string &connectionId,
+                                     const std::string &subjectUri,
+                                     const std::string &contentId,
+                                     const std::string &sourceRef,
+                                     bool provisional,
+                                     std::int64_t nowSec);
+    [[nodiscard]] ProbeResult probeContentIdLocked(const std::string &lowerSha,
+                                                   int tier,
+                                                   bool allowLowerTierFallback) const;
 
     // Pure filesystem / decode helpers (run WITHOUT dbMutex_!)
     std::string resolveFolderArtPath(const std::string &dirPath, bool forceCheck);

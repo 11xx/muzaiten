@@ -66,6 +66,7 @@ struct Artwork {
     std::optional<QByteArray> sha256;
     std::optional<int> width, height;
     QUuid handle;
+    bool provisional = false;
     bool operator==(const Artwork &) const = default;
 };
 struct ReleaseSummary {
