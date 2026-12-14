@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <filesystem>
@@ -14,7 +15,10 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -306,6 +310,49 @@ void testOptionalMusicDataVectorParity(ArtworkSignerClient &client)
     check(checkedVectors >= 10, "verified at least 10 music-data Draft 6 artwork vectors");
 }
 
+void testCancelActiveFastShutdown()
+{
+    const auto dir = std::filesystem::temp_directory_path() / ("muzaiten-signer-cancel-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    const auto slowScript = dir / "slow-signer.sh";
+    {
+        std::ofstream out(slowScript);
+        out << "#!/bin/sh\nsleep 30\n";
+    }
+    ::chmod(slowScript.c_str(), 0700);
+
+    ArtworkSignerClient::Options opts;
+    opts.binaryOverride = slowScript.string();
+    opts.timeoutMs = 10000;
+    ArtworkSignerClient client(std::move(opts));
+
+    const auto png = encodePng(makeSyntheticCover(64, 64), 3);
+    ArtworkSignResult signRes;
+    std::thread worker([&] {
+        signRes = client.sign(png);
+    });
+
+    const auto spawnDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (client.childPid() <= 0 && std::chrono::steady_clock::now() < spawnDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    check(client.childPid() > 0, "slow helper spawned before cancelActive");
+
+    const auto cancelStart = std::chrono::steady_clock::now();
+    client.cancelActive();
+    worker.join();
+    client.shutdown();
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - cancelStart).count();
+
+    check(!signRes.ok, "cancelled sign returns failure");
+    check(client.childPid() == -1, "active childPid cleared after cancelActive + shutdown");
+    check(elapsedMs < 1500, "cancelActive + shutdown completed in < 1500 ms (actual=" + std::to_string(elapsedMs) + "ms)");
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main()
@@ -316,6 +363,7 @@ int main()
     testCrashRecovery(client);
     testOptionalMusicDataVectorParity(client);
     client.shutdown();
+    testCancelActiveFastShutdown();
 
     if (gFailures > 0) {
         std::cerr << gFailures << " failure(s) in test_artwork_signer\n";

@@ -925,6 +925,7 @@ private slots:
     void artworkSyncDwellAdmissionAndCoalescedReadyPush();
     void artworkCoreCrossServiceResolutionPrecedence();
     void artworkPostDeliverySigningAndScanHoldback();
+    void artworkColdLocalBeatsWarmCoreAndBatchHardening();
 };
 
 void RuntimeIpcV2Test::umberActorsAcrossDedupExpiry()
@@ -9026,6 +9027,315 @@ void RuntimeIpcV2Test::artworkPostDeliverySigningAndScanHoldback()
     }, 5000));
     QVERIFY(ipc->m_pendingArtworkObservations.empty());
 
+    runtime.shutdown();
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+}
+
+void RuntimeIpcV2Test::artworkColdLocalBeatsWarmCoreAndBatchHardening()
+{
+    using namespace Qt::StringLiterals;
+    using namespace muzaiten::domain;
+    using namespace muzaiten::musicdata;
+
+    RuntimeFixture fx;
+    QVERIFY(fx.seedCore(/*publishSelection=*/true));
+    QVERIFY(fx.corePath.has_value());
+
+    // Album One: cover1 (will be warmed & crystallized into Core on rec1/rel1).
+    QByteArray cover1Bytes;
+    const QString cover1Path = QDir(fx.album1Dir).filePath(u"cover.png"_s);
+    QVERIFY(writeGradientCoverPng(cover1Path, 160, 160, 11, &cover1Bytes));
+    const QString cover1Sha = QString::fromLatin1(
+        QCryptographicHash::hash(cover1Bytes, QCryptographicHash::Sha256).toHex());
+
+    // Album Two: distinct cover2 (will remain COLD in ArtworkStore for Case A!).
+    QByteArray cover2Bytes;
+    const QString cover2Path = QDir(fx.album2Dir).filePath(u"cover.png"_s);
+    QVERIFY(writeGradientCoverPng(cover2Path, 160, 160, 29, &cover2Bytes));
+    const QString cover2Sha = QString::fromLatin1(
+        QCryptographicHash::hash(cover2Bytes, QCryptographicHash::Sha256).toHex());
+    QVERIFY(cover2Sha != cover1Sha);
+
+    // Album Three: NO local artwork at all (will remain COLD in ArtworkStore for Case B!).
+    const QString album3Dir = QDir(fx.mediaDir).filePath(u"ArtistGamma/AlbumThreeNoArt"_s);
+    QVERIFY(QDir().mkpath(album3Dir));
+    const QString track5Path = QDir(album3Dir).filePath(u"01-bare.wav"_s);
+    QVERIFY(writeTaggedWav(track5Path, "BareTrack", "Artist Gamma", "Artist Gamma", "Album Three", "2024", "1/1", 1500, 0x77));
+
+    // Album Four: distinct cover4 (will remain COLD for artwork-resolve check!).
+    const QString album4Dir = QDir(fx.mediaDir).filePath(u"ArtistDelta/AlbumFourColdResolve"_s);
+    QVERIFY(QDir().mkpath(album4Dir));
+    const QString track6Path = QDir(album4Dir).filePath(u"01-cold-resolve.wav"_s);
+    QVERIFY(writeTaggedWav(track6Path, "ColdResolveTrack", "Artist Delta", "Artist Delta", "Album Four", "2024", "1/1", 1500, 0x88));
+    QByteArray cover4Bytes;
+    QVERIFY(writeGradientCoverPng(QDir(album4Dir).filePath(u"cover.png"_s), 160, 160, 47, &cover4Bytes));
+    const QString cover4Sha = QString::fromLatin1(
+        QCryptographicHash::hash(cover4Bytes, QCryptographicHash::Sha256).toHex());
+    QVERIFY(cover4Sha != cover1Sha && cover4Sha != cover2Sha);
+
+    fx.selectEndpoint();
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto priorGen = qgetenv("MUZAITEN_STORE_GENERATION");
+    const auto restoreRoot = qScopeGuard([&] {
+        if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+        if (priorGen.isNull()) qunsetenv("MUZAITEN_STORE_GENERATION");
+        else qputenv("MUZAITEN_STORE_GENERATION", priorGen);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+    qputenv("MUZAITEN_STORE_GENERATION", "selected");
+
+    const auto parsedGen = GenerationId::parse(fx.coreGeneration.toStdString());
+    QVERIFY(parsedGen.has_value());
+    RuntimeHost runtime(RuntimeHost::Mode::Inline);
+    runtime.start(StoreGeneration::select(), *parsedGen);
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isReady(), 10000);
+
+    AppCore *coreApp = runtime.inlineRuntime();
+    QVERIFY(coreApp != nullptr);
+    RuntimeIpcV2 *ipc = coreApp->runtimeIpcV2();
+    QVERIFY(ipc != nullptr);
+
+    JsonIpcClient client;
+    QVERIFY(client.connectTo(fx.socketPath));
+    QVERIFY(client.request(u"hello"_s, {{u"client_id"_s, u"cold-local-test"_s}}).value(u"ok"_s).toBool());
+
+    QVERIFY(client.request(u"library-scan-start"_s).value(u"ok"_s).toBool());
+    QVERIFY(QTest::qWaitFor([&] {
+        const QJsonObject st = client.request(u"library-scan-status"_s);
+        return st.value(u"ok"_s).toBool() && !st.value(u"running"_s).toBool()
+            && st.value(u"last_outcome"_s).isObject()
+            && st.value(u"pending_fill_count"_s).toInt() == 0;
+    }, 15000));
+
+    QString rec1, rel1, rec3, rec5;
+    QVERIFY(QTest::qWaitFor([&] {
+        const QJsonObject tracksRep = client.request(u"library-tracks"_s);
+        for (const QJsonValue &v : tracksRep.value(u"tracks"_s).toArray()) {
+            const QJsonObject t = v.toObject();
+            const QString title = t.value(u"title"_s).toString();
+            if (title == u"Aurora"_s) {
+                rec1 = t.value(u"recording_id"_s).toString();
+                rel1 = t.value(u"release_id"_s).toString();
+            }
+            if (title == u"Cobalt"_s) rec3 = t.value(u"recording_id"_s).toString();
+            if (title == u"BareTrack"_s) rec5 = t.value(u"recording_id"_s).toString();
+        }
+        return rec1.startsWith(u"recording_"_s) && rec3.startsWith(u"recording_"_s) && rec5.startsWith(u"recording_"_s);
+    }, 10000));
+
+    // Warm Album One and wait until cover1 is crystallized in Core (so Core has warm art + palette + placeholder for rec1).
+    client.clearEvents();
+    QVERIFY(client.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{QJsonObject{
+            {u"key"_s, u"warm-core-seed"_s},
+            {u"source"_s, u"local"_s},
+            {u"priority"_s, u"critical"_s},
+            {u"tier"_s, 256},
+            {u"file_path"_s, fx.track1Path},
+            {u"directory"_s, fx.album1Dir},
+            {u"recording_id"_s, rec1},
+            {u"release_id"_s, rel1},
+        }}},
+    }).value(u"ok"_s).toBool());
+    QVERIFY(client.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(u"type"_s).toString() != u"artwork-ready"_s) return false;
+        for (const QJsonValue &v : ev.value(u"items"_s).toArray()) {
+            if (v.toObject().value(u"key"_s).toString() == u"warm-core-seed"_s) return true;
+        }
+        return false;
+    }, 5000));
+    QVERIFY(QTest::qWaitFor([&] {
+        const auto core = CoreStore::openReusableReader(*fx.corePath);
+        if (!core) return false;
+        const auto res = core->resolveArtworkForSubject(rec1.toStdString(), rel1.toStdString(), true);
+        return res && !res->direct.empty() && res->direct.front().sha256Hex == cover1Sha.toStdString()
+            && !res->direct.front().paletteBytes.empty() && !res->direct.front().placeholderBytes.empty();
+    }, 8000));
+
+    // B2 Case A: COLD local file (Album Two, NOT warmed in ArtworkStore!) with its OWN cover2,
+    // queried with recording_id=rec1 (whose cover1 IS warm in ArtworkStore & Core).
+    // Must return "pending" with Core palette/placeholder hints and then decode & deliver cover2Sha!
+    client.clearEvents();
+    const QJsonObject coldLocalWithArtSync = client.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{QJsonObject{
+            {u"key"_s, u"cold-local-has-own-art"_s},
+            {u"source"_s, u"local"_s},
+            {u"priority"_s, u"critical"_s},
+            {u"tier"_s, 256},
+            {u"file_path"_s, fx.track3Path},
+            {u"directory"_s, fx.album2Dir},
+            {u"recording_id"_s, rec1},
+        }}},
+    });
+    QVERIFY(coldLocalWithArtSync.value(u"ok"_s).toBool());
+    const QJsonObject caseASyncItem = findSyncResultByKey(coldLocalWithArtSync, u"cold-local-has-own-art"_s);
+    QCOMPARE(caseASyncItem.value(u"status"_s).toString(), u"pending"_s);
+    QVERIFY(!caseASyncItem.value(u"palette"_s).toString().isEmpty());
+    QVERIFY(!caseASyncItem.value(u"placeholder"_s).toString().isEmpty());
+
+    QJsonObject caseAReady;
+    QVERIFY(client.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(u"type"_s).toString() != u"artwork-ready"_s) return false;
+        for (const QJsonValue &v : ev.value(u"items"_s).toArray()) {
+            const QJsonObject it = v.toObject();
+            if (it.value(u"key"_s).toString() == u"cold-local-has-own-art"_s) {
+                caseAReady = it;
+                return true;
+            }
+        }
+        return false;
+    }, 5000));
+    QCOMPARE(caseAReady.value(u"status"_s).toString(), u"ready"_s);
+    QCOMPARE(caseAReady.value(u"content_id"_s).toString(), cover2Sha);
+
+    // Also verify artwork-resolve on a COLD local file with its own cover4 beats warm Core cover1!
+    const QJsonObject coldResolveRep = client.request(u"artwork-resolve"_s, {
+        {u"source"_s, u"local"_s},
+        {u"priority"_s, u"critical"_s},
+        {u"size"_s, 256},
+        {u"path"_s, track6Path},
+        {u"directory"_s, album4Dir},
+        {u"recording_id"_s, rec1},
+    });
+    QVERIFY(coldResolveRep.value(u"ok"_s).toBool());
+    QCOMPARE(coldResolveRep.value(u"status"_s).toString(), u"ready"_s);
+    QCOMPARE(coldResolveRep.value(u"content_id"_s).toString(), cover4Sha);
+
+    // B2 Case B: COLD local file (Album Three, NO embedded/sidecar cover!) queried with recording_id=rec1.
+    // Must return "pending" (with hints), finish local resolve definitive-missing, and fall back to Core cover1Sha!
+    client.clearEvents();
+    const QJsonObject coldLocalNoArtSync = client.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{QJsonObject{
+            {u"key"_s, u"cold-local-no-own-art"_s},
+            {u"source"_s, u"local"_s},
+            {u"priority"_s, u"critical"_s},
+            {u"tier"_s, 256},
+            {u"file_path"_s, track5Path},
+            {u"directory"_s, album3Dir},
+            {u"recording_id"_s, rec1},
+        }}},
+    });
+    QVERIFY(coldLocalNoArtSync.value(u"ok"_s).toBool());
+    const QJsonObject caseBSyncItem = findSyncResultByKey(coldLocalNoArtSync, u"cold-local-no-own-art"_s);
+    QCOMPARE(caseBSyncItem.value(u"status"_s).toString(), u"pending"_s);
+    QVERIFY(!caseBSyncItem.value(u"palette"_s).toString().isEmpty());
+    QVERIFY(!caseBSyncItem.value(u"placeholder"_s).toString().isEmpty());
+
+    QJsonObject caseBReady;
+    QVERIFY(client.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(u"type"_s).toString() != u"artwork-ready"_s) return false;
+        for (const QJsonValue &v : ev.value(u"items"_s).toArray()) {
+            const QJsonObject it = v.toObject();
+            if (it.value(u"key"_s).toString() == u"cold-local-no-own-art"_s) {
+                caseBReady = it;
+                return true;
+            }
+        }
+        return false;
+    }, 5000));
+    QCOMPARE(caseBReady.value(u"status"_s).toString(), u"ready"_s);
+    QCOMPARE(caseBReady.value(u"content_id"_s).toString(), cover1Sha);
+
+    // NB3: One bad observation (unheld recording) in a multi-item batch must NOT drop valid sibling observations!
+    const auto nb3Jpeg1 = makeGradientCoverJpegBytes(160, 160, 61);
+    const auto nb3Jpeg2 = makeGradientCoverJpegBytes(160, 160, 73);
+    muzaiten::artwork::ArtworkSignerClient signer;
+    const auto nb3Sig1 = signer.sign(nb3Jpeg1);
+    const auto nb3Sig2 = signer.sign(nb3Jpeg2);
+    QVERIFY(nb3Sig1.ok && nb3Sig2.ok);
+    signer.shutdown();
+
+    const auto makeObs = [](const std::string &recId, const muzaiten::artwork::ArtworkSignResult &s,
+                            const std::string &key) {
+        AdmitArtworkObservation obs;
+        obs.recording = recId;
+        obs.sourceKind = AdmitArtworkObservation::SourceKind::Account;
+        obs.service = "test-ext";
+        obs.artworkKey = key;
+        obs.sha256 = s.sha256;
+        obs.width = s.width;
+        obs.height = s.height;
+        obs.format = s.format;
+        obs.pdq = s.pdq2;
+        obs.hasPdq = s.hasPdq && s.pdqBalanced;
+        obs.placeholder = s.placeholder;
+        obs.palette = s.palette;
+        obs.at = QDateTime::currentMSecsSinceEpoch();
+        return obs;
+    };
+
+    ipc->m_artworkScanHoldbackOverride = true;
+    const QString kGood1 = u"nb3-good-1"_s;
+    const QString kBad = u"nb3-bad-unheld"_s;
+    const QString kGood2 = u"nb3-good-2"_s;
+    ipc->m_inFlightArtworkSignKeys.insert(kGood1);
+    ipc->m_inFlightArtworkSignKeys.insert(kBad);
+    ipc->m_inFlightArtworkSignKeys.insert(kGood2);
+    ipc->onSignedArtworkObservationReady(makeObs(rec3.toStdString(), nb3Sig1, "nb3-k1"), kGood1);
+    ipc->onSignedArtworkObservationReady(makeObs(TypeId::mint("recording").format(), nb3Sig1, "nb3-bad"), kBad);
+    ipc->onSignedArtworkObservationReady(makeObs(rec5.toStdString(), nb3Sig2, "nb3-k2"), kGood2);
+    ipc->m_artworkScanHoldbackOverride = false;
+    ipc->flushSignedArtworkObservationsNow();
+
+    QVERIFY(QTest::qWaitFor([&] {
+        if (!ipc->m_pendingArtworkObservations.empty() || ipc->m_artworkObservationSubmitInFlight) return false;
+        const auto core = CoreStore::openReusableReader(*fx.corePath);
+        if (!core) return false;
+        const auto r3 = core->resolveArtworkForSubject(rec3.toStdString(), {}, true);
+        const auto r5 = core->resolveArtworkForSubject(rec5.toStdString(), {}, true);
+        return r3 && !r3->direct.empty() && r5 && !r5->direct.empty();
+    }, 8000));
+    QVERIFY(ipc->m_submittedArtworkSignKeys.contains(kGood1));
+    QVERIFY(ipc->m_submittedArtworkSignKeys.contains(kGood2));
+    QVERIFY(!ipc->m_submittedArtworkSignKeys.contains(kBad));
+    QVERIFY(!ipc->m_inFlightArtworkSignKeys.contains(kBad));
+
+    // NB5: Extension artwork with a signed CDN URL artworkRef must NEVER persist the raw URL into Core!
+    const auto nb5Jpeg = makeGradientCoverJpegBytes(160, 160, 91);
+    const QByteArray nb5Qa(reinterpret_cast<const char *>(nb5Jpeg.data()), static_cast<qsizetype>(nb5Jpeg.size()));
+    const QString nb5Sha = QString::fromLatin1(
+        QCryptographicHash::hash(nb5Qa, QCryptographicHash::Sha256).toHex());
+    RuntimeIpcV2::ArtworkSignJob urlJob;
+    urlJob.origin = RuntimeIpcV2::ArtworkSignJob::Origin::Extension;
+    urlJob.expectedSha256Hex = nb5Sha.toStdString();
+    urlJob.extensionId = "cdn-ext";
+    urlJob.artworkRef = "https://cdn.example.invalid/art/cover.jpg?token=TOPSECRET_SIG&expires=9999999";
+    urlJob.recordingId = rec5.toStdString();
+    urlJob.rawBytes = nb5Jpeg;
+    ipc->enqueuePostDeliveryArtworkSigning(std::move(urlJob));
+
+    QVERIFY(QTest::qWaitFor([&] {
+        const auto core = CoreStore::openReusableReader(*fx.corePath);
+        if (!core) return false;
+        const auto r5 = core->resolveArtworkForSubject(rec5.toStdString(), {}, true);
+        if (!r5) return false;
+        for (const auto &a : r5->direct) {
+            if (a.sha256Hex == nb5Sha.toStdString()) return true;
+        }
+        return false;
+    }, 8000));
+
+    // Verify no record body anywhere in Core contains the signed CDN URL or token!
+    {
+        QSqlDatabase qdb = QSqlDatabase::addDatabase(u"QSQLITE"_s, u"nb5-url-check"_s);
+        qdb.setDatabaseName(fx.corePath->filePath());
+        QVERIFY(qdb.open());
+        QSqlQuery q(qdb);
+        QVERIFY(q.exec(u"SELECT body FROM record WHERE kind='evidence'"_s));
+        while (q.next()) {
+            const QByteArray body = q.value(0).toByteArray();
+            QVERIFY(!body.contains("TOPSECRET_SIG"));
+            QVERIFY(!body.contains("cdn.example.invalid"));
+        }
+        qdb.close();
+    }
+    QSqlDatabase::removeDatabase(u"nb5-url-check"_s);
+
+    client.close();
     runtime.shutdown();
     QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
 }

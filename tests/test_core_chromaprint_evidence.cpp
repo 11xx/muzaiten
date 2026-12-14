@@ -4,6 +4,8 @@
 #include "core/ScanRoot.h"
 #include "core/Track.h"
 #include "db/Database.h"
+#include "domain/Checkpoint.h"
+#include "domain/CheckpointRestore.h"
 #include "domain/CoreStore.h"
 #include "domain/DomainCommands.h"
 #include "domain/DomainCoordinator.h"
@@ -244,6 +246,7 @@ private slots:
     void cliIdentityFingerprintAndMdmConformExport();
     void artworkPdqListingChromaprintAndCatalogueTable();
     void draft6ArtworkIndexBatchAndResolution();
+    void artworkDraft5LegacyMigrationAndCheckpointRoundTrip();
 };
 
 void CoreChromaprintEvidenceTest::acoustIdTagExtractionAndLink()
@@ -1524,6 +1527,463 @@ void CoreChromaprintEvidenceTest::draft6ArtworkIndexBatchAndResolution()
     }
     QCOMPARE(sqlText(coreDb, "PRAGMA user_version"), u"33"_s);
     QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index"), u"6"_s);
+}
+
+void CoreChromaprintEvidenceTest::artworkDraft5LegacyMigrationAndCheckpointRoundTrip()
+{
+    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto restore = qScopeGuard([&] {
+        if (previous.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", previous);
+    });
+
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString root = temp.filePath(u"profile"_s);
+    QVERIFY(QDir().mkpath(root));
+    ::chmod(QFile::encodeName(root).constData(), 0700);
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(root));
+
+    const auto profile = AppPaths::resolveProfile();
+    const auto generation = domain::GenerationId::mint();
+    const auto pair = domain::HistoryPath::checked(profile, generation);
+    QVERIFY(pair.has_value());
+
+    // 1. Initialize a real paired Core+History store, capture its installation identity, and close it.
+    std::string writerOrigin;
+    std::string localListener;
+    {
+        std::optional<domain::CoreResult<void>> opened;
+        QEventLoop loop;
+        domain::DomainCoordinator coord(*pair, domain::DomainOpen::InitializePair, [&](domain::CoreResult<void> res) {
+            opened = std::move(res);
+            loop.quit();
+        });
+        if (!opened.has_value()) {
+            QTimer::singleShot(10000, &loop, &QEventLoop::quit);
+            loop.exec();
+        }
+        QVERIFY(opened.has_value() && opened->has_value());
+        const auto id = coord.identity();
+        QVERIFY(id.has_value());
+        writerOrigin = id->coreOrigin;
+        localListener = id->localListener;
+
+        bool closed = false;
+        coord.close([&] {
+            closed = true;
+            loop.quit();
+        });
+        if (!closed) {
+            QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+            loop.exec();
+        }
+        QVERIFY(closed);
+    }
+
+    // 2. Downgrade Core to schema v32 and seed Draft 5 legacy artwork records exactly as v32 wrote them:
+    //    - private-image/1 ev1 with signatures: {"pdq": <33 bytes>} (only legacy key)
+    //    - private-image/1 ev2 with signatures: {"pdq": <33 bytes>, "placeholder/1": <valid bytes>}
+    //    - catalogue-image/1 ev3 with signatures: {"pdq": <33 bytes>}
+    //    - depicted-by link relId -> art1
+    //    - similar-cover link art1 -> art2 with rule: "pdq-close/1"
+    const QString coreDb = pair->corePath().filePath();
+    const std::string relId = md::TypeId::mint("release").format();
+    const std::string listingId = md::TypeId::mint("listing").format();
+    std::string artA = md::TypeId::mint("artwork").format();
+    std::string artB = md::TypeId::mint("artwork").format();
+    if (artA > artB) std::swap(artA, artB);
+    const std::string artC = md::TypeId::mint("artwork").format();
+    const std::string ev1Id = md::TypeId::mint("evidence").format();
+    const std::string ev2Id = md::TypeId::mint("evidence").format();
+    const std::string ev3Id = md::TypeId::mint("evidence").format();
+    const std::string depLinkId = md::TypeId::mint("link").format();
+    const std::string simLinkId = md::TypeId::mint("link").format();
+
+    // Generate a valid Draft 6 placeholder/1 for ev2 so we verify valid keys survive migration.
+    std::vector<std::uint8_t> sampleRgb(64U * 64U * 3U, 0U);
+    for (std::size_t y = 0; y < 64; ++y) {
+        for (std::size_t x = 0; x < 64; ++x) {
+            const std::size_t i = (y * 64 + x) * 3;
+            sampleRgb[i] = static_cast<std::uint8_t>(x * 4);
+            sampleRgb[i + 1] = static_cast<std::uint8_t>(y * 4);
+            sampleRgb[i + 2] = 140;
+        }
+    }
+    const auto validSig = features::computeArtworkSignaturesRgb888(64, 64, sampleRgb);
+    QVERIFY(validSig.valid() && !validSig.placeholder.empty());
+
+    const md::Bytes legacyPdq(33, std::uint8_t{0x5A});
+    {
+        sqlite3 *sql = nullptr;
+        QCOMPARE(sqlite3_open(QFile::encodeName(coreDb).constData(), &sql), SQLITE_OK);
+        const QScopeGuard closeSql([&] { sqlite3_close(sql); });
+        QCOMPARE(sqlite3_exec(sql, "PRAGMA foreign_keys=ON; DROP TABLE ops_artwork_index; PRAGMA user_version=32;",
+                              nullptr, nullptr, nullptr), SQLITE_OK);
+
+        const auto execBind = [&](const char *query, const std::function<void(sqlite3_stmt *)> &bind) -> sqlite3_int64 {
+            sqlite3_stmt *st = nullptr;
+            if (sqlite3_prepare_v2(sql, query, -1, &st, nullptr) != SQLITE_OK) {
+                qFatal("sqlite3_prepare_v2 failed: %s (%s)", sqlite3_errmsg(sql), query);
+            }
+            const QScopeGuard fin([&] { sqlite3_finalize(st); });
+            bind(st);
+            if (sqlite3_step(st) != SQLITE_DONE) {
+                qFatal("sqlite3_step failed: %s (%s)", sqlite3_errmsg(sql), query);
+            }
+            return sqlite3_last_insert_rowid(sql);
+        };
+        const auto getOrInsertIdentity = [&](const std::string &pubId, const char *reqKind) -> sqlite3_int64 {
+            sqlite3_stmt *st = nullptr;
+            if (sqlite3_prepare_v2(sql, "SELECT rid FROM identity WHERE public_id=?1", -1, &st, nullptr) != SQLITE_OK) {
+                qFatal("prepare identity failed: %s", sqlite3_errmsg(sql));
+            }
+            sqlite3_bind_text(st, 1, pubId.c_str(), static_cast<int>(pubId.size()), SQLITE_TRANSIENT);
+            sqlite3_int64 rid = 0;
+            if (sqlite3_step(st) == SQLITE_ROW) rid = sqlite3_column_int64(st, 0);
+            sqlite3_finalize(st);
+            if (rid > 0) return rid;
+            return execBind("INSERT INTO identity(public_id,required_kind) VALUES(?1,?2)", [&](sqlite3_stmt *s) {
+                sqlite3_bind_text(s, 1, pubId.c_str(), static_cast<int>(pubId.size()), SQLITE_TRANSIENT);
+                sqlite3_bind_text(s, 2, reqKind, -1, SQLITE_STATIC);
+            });
+        };
+        const auto insertEntity = [&](const std::string &pubId, const char *kind, const md::Bytes &body) -> sqlite3_int64 {
+            const sqlite3_int64 rid = getOrInsertIdentity(pubId, kind);
+            execBind("INSERT INTO record(rid,kind,body) VALUES(?1,?2,?3)", [&](sqlite3_stmt *s) {
+                sqlite3_bind_int64(s, 1, rid);
+                sqlite3_bind_text(s, 2, kind, -1, SQLITE_STATIC);
+                sqlite3_bind_blob(s, 3, body.data(), static_cast<int>(body.size()), SQLITE_TRANSIENT);
+            });
+            execBind("INSERT INTO entity(rid,kind) VALUES(?1,?2)", [&](sqlite3_stmt *s) {
+                sqlite3_bind_int64(s, 1, rid);
+                sqlite3_bind_text(s, 2, kind, -1, SQLITE_STATIC);
+            });
+            return rid;
+        };
+
+        const sqlite3_int64 originRid = getOrInsertIdentity(writerOrigin, "origin");
+
+        auto relBody = md::object();
+        md::setMember(relBody, "id", md::stringValue(relId));
+        md::setMember(relBody, "title", md::stringValue("Draft 5 Legacy Album"));
+        const sqlite3_int64 relRid = insertEntity(relId, "release", md::encodeRecord(relBody));
+
+        auto listBody = md::object();
+        md::setMember(listBody, "id", md::stringValue(listingId));
+        md::setMember(listBody, "scope", md::stringValue("public"));
+        md::setMember(listBody, "service", md::stringValue("musicbrainz"));
+        md::setMember(listBody, "key", md::stringValue("legacy-mb-rel"));
+        insertEntity(listingId, "listing", md::encodeRecord(listBody));
+
+        auto artBodyA = md::object();
+        md::setMember(artBodyA, "id", md::stringValue(artA));
+        const sqlite3_int64 artARid = insertEntity(artA, "artwork", md::encodeRecord(artBodyA));
+
+        auto artBodyB = md::object();
+        md::setMember(artBodyB, "id", md::stringValue(artB));
+        const sqlite3_int64 artBRid = insertEntity(artB, "artwork", md::encodeRecord(artBodyB));
+
+        auto artBodyC = md::object();
+        md::setMember(artBodyC, "id", md::stringValue(artC));
+        const sqlite3_int64 artCRid = insertEntity(artC, "artwork", md::encodeRecord(artBodyC));
+
+        const auto insertArtworkEv = [&](const std::string &evId, sqlite3_int64 artRid, const std::string &artId,
+                                         const char *evKind, std::uint8_t shaFill, bool withPlaceholder,
+                                         bool catalogue) -> sqlite3_int64 {
+            auto sigs = md::object();
+            md::setMember(sigs, "pdq", md::Value{legacyPdq});
+            if (withPlaceholder) md::setMember(sigs, "placeholder/1", md::Value{validSig.placeholder});
+
+            auto val = md::object();
+            if (catalogue) {
+                md::setMember(val, "service", md::stringValue("musicbrainz"));
+                md::setMember(val, "key", md::stringValue("legacy-caa-front"));
+            } else {
+                auto acc = md::object();
+                md::setMember(acc, "service", md::stringValue("legacy-ext"));
+                md::setMember(acc, "key", md::stringValue("legacy-key-" + std::to_string(shaFill)));
+                auto src = md::object();
+                md::setMember(src, "account", std::move(acc));
+                md::setMember(val, "source", std::move(src));
+            }
+            md::setMember(val, "sha256", md::Value{md::Bytes(32, shaFill)});
+            md::setMember(val, "format", md::stringValue("image/png"));
+            md::setMember(val, "width", md::Value{std::uint64_t{160}});
+            md::setMember(val, "height", md::Value{std::uint64_t{160}});
+            md::setMember(val, "signatures", std::move(sigs));
+
+            auto attr = md::object();
+            if (catalogue) {
+                md::setMember(attr, "scope", md::stringValue("public"));
+                md::setMember(attr, "ref", md::stringValue(listingId));
+            } else {
+                md::setMember(attr, "scope", md::stringValue("private"));
+            }
+
+            auto ev = md::object();
+            md::setMember(ev, "id", md::stringValue(evId));
+            if (!catalogue) md::setMember(ev, "class", md::stringValue("private"));
+            md::setMember(ev, "subject", md::stringValue(artId));
+            md::setMember(ev, "kind", md::stringValue(evKind));
+            md::setMember(ev, "method", md::stringValue("derived"));
+            md::setMember(ev, "at", md::Value{std::uint64_t{1700000100000ULL}});
+            md::setMember(ev, "origin", md::stringValue(writerOrigin));
+            md::setMember(ev, "attribution", std::move(attr));
+            md::setMember(ev, "value", std::move(val));
+
+            const md::Bytes encoded = md::encodeRecord(ev);
+            const sqlite3_int64 rid = getOrInsertIdentity(evId, "evidence");
+            execBind("INSERT INTO record(rid,kind,body) VALUES(?1,'evidence',?2)", [&](sqlite3_stmt *s) {
+                sqlite3_bind_int64(s, 1, rid);
+                sqlite3_bind_blob(s, 2, encoded.data(), static_cast<int>(encoded.size()), SQLITE_TRANSIENT);
+            });
+            execBind("INSERT INTO evidence(rid,subject_rid,kind,origin_rid) VALUES(?1,?2,?3,?4)", [&](sqlite3_stmt *s) {
+                sqlite3_bind_int64(s, 1, rid);
+                sqlite3_bind_int64(s, 2, artRid);
+                sqlite3_bind_text(s, 3, evKind, -1, SQLITE_STATIC);
+                sqlite3_bind_int64(s, 4, originRid);
+            });
+            return rid;
+        };
+
+        const sqlite3_int64 ev1Rid = insertArtworkEv(ev1Id, artARid, artA, "private-image/1", 0x11, false, false);
+        const sqlite3_int64 ev2Rid = insertArtworkEv(ev2Id, artBRid, artB, "private-image/1", 0x22, true, false);
+        (void)insertArtworkEv(ev3Id, artCRid, artC, "catalogue-image/1", 0x33, false, true);
+
+        const auto insertAcceptedLink = [&](const std::string &linkId, sqlite3_int64 fromRid, const std::string &fromId,
+                                            const char *relation, sqlite3_int64 toRid, const std::string &toId,
+                                            const char *rule, const std::vector<std::pair<sqlite3_int64, std::string>> &citesList) {
+            auto linkObj = md::object();
+            md::setMember(linkObj, "id", md::stringValue(linkId));
+            md::setMember(linkObj, "origin", md::stringValue(writerOrigin));
+            md::setMember(linkObj, "from", md::stringValue(fromId));
+            md::setMember(linkObj, "relation", md::stringValue(relation));
+            md::setMember(linkObj, "to", md::stringValue(toId));
+            md::setMember(linkObj, "rule", md::stringValue(rule));
+            md::setMember(linkObj, "state", md::stringValue("accepted"));
+            md::setMember(linkObj, "at", md::Value{std::uint64_t{1700000101000ULL}});
+            md::setMember(linkObj, "supersedes", md::Value{md::Value::Array{}});
+            md::Value::Array citesArr;
+            for (const auto &[cid, cstr] : citesList) citesArr.push_back(md::stringValue(cstr));
+            md::setMember(linkObj, "cites", md::Value{std::move(citesArr)});
+            const md::Bytes encoded = md::encodeRecord(linkObj);
+
+            const sqlite3_int64 lRid = getOrInsertIdentity(linkId, "link");
+            execBind("INSERT INTO record(rid,kind,body) VALUES(?1,'link',?2)", [&](sqlite3_stmt *s) {
+                sqlite3_bind_int64(s, 1, lRid);
+                sqlite3_bind_blob(s, 2, encoded.data(), static_cast<int>(encoded.size()), SQLITE_TRANSIENT);
+            });
+            const sqlite3_int64 kRow = execBind(
+                "INSERT INTO link_key(from_rid,relation,to_term,to_rid,state,negative,verifies) VALUES(?1,?2,?3,?4,3,0,0)",
+                [&](sqlite3_stmt *s) {
+                    sqlite3_bind_int64(s, 1, fromRid);
+                    sqlite3_bind_text(s, 2, relation, -1, SQLITE_STATIC);
+                    sqlite3_bind_text(s, 3, toId.c_str(), static_cast<int>(toId.size()), SQLITE_TRANSIENT);
+                    sqlite3_bind_int64(s, 4, toRid);
+                });
+            execBind("INSERT INTO link(rid,k,origin_rid,state,private_rid,private_derived) VALUES(?1,?2,?3,'accepted',NULL,0)",
+                [&](sqlite3_stmt *s) {
+                    sqlite3_bind_int64(s, 1, lRid);
+                    sqlite3_bind_int64(s, 2, kRow);
+                    sqlite3_bind_int64(s, 3, originRid);
+                });
+            execBind("INSERT INTO link_head(k,rid) VALUES(?1,?2)", [&](sqlite3_stmt *s) {
+                sqlite3_bind_int64(s, 1, kRow);
+                sqlite3_bind_int64(s, 2, lRid);
+            });
+            for (const auto &[cid, cstr] : citesList) {
+                execBind("INSERT INTO cites(revision_rid,cited_rid) VALUES(?1,?2)", [&](sqlite3_stmt *s) {
+                    sqlite3_bind_int64(s, 1, lRid);
+                    sqlite3_bind_int64(s, 2, cid);
+                });
+            }
+        };
+
+        insertAcceptedLink(depLinkId, relRid, relId, "depicted-by", artARid, artA,
+                           "org.muzaiten.artwork-observation/1", {{ev1Rid, ev1Id}});
+        std::vector<std::pair<sqlite3_int64, std::string>> simCites{{ev1Rid, ev1Id}, {ev2Rid, ev2Id}};
+        if (simCites[0].second > simCites[1].second) std::swap(simCites[0], simCites[1]);
+        insertAcceptedLink(simLinkId, artARid, artA, "similar-cover", artBRid, artB,
+                           "pdq-close/1", simCites);
+        QCOMPARE(sqlite3_exec(sql, "PRAGMA wal_checkpoint(TRUNCATE);", nullptr, nullptr, nullptr), SQLITE_OK);
+
+        // 3. NB6 guard check on the un-upgraded read-only v32 store (while WAL shm is active):
+        //    legacy pdq-close/1 similar-cover links must NEVER leak through similarCovers or resolveArtworkForSubject.
+        {
+            const auto ro = domain::CoreStore::open(pair->corePath());
+            QVERIFY2(ro.has_value(), ro.has_value() ? "" : ro.error().detail.c_str());
+            const auto covers = ro->similarCovers(artA);
+            QVERIFY(covers.has_value());
+            QVERIFY(covers->empty());
+            const auto resolved = ro->resolveArtworkForSubject({}, relId, true);
+            QVERIFY(resolved.has_value());
+            QCOMPARE(resolved->direct.size(), std::size_t{1});
+            QVERIFY(resolved->similarNeighbors.empty());
+        }
+    }
+
+    // 4. Open paired store writable as v33 -> triggers v32->v33 migration, then publish & verify a real Draft 6 checkpoint!
+    const std::filesystem::path recoveryDir = std::filesystem::path(QFile::encodeName(temp.filePath(u"recovery"_s)).constData());
+    QVERIFY(QDir().mkpath(QString::fromStdString(recoveryDir.string())));
+    ::chmod(recoveryDir.c_str(), 0700);
+
+    domain::CheckpointManifest publishedManifest;
+    {
+        std::optional<domain::CoreResult<void>> opened;
+        QEventLoop loop;
+        domain::DomainCoordinator coord(*pair, domain::DomainOpen::ExistingPair, [&](domain::CoreResult<void> res) {
+            opened = std::move(res);
+            loop.quit();
+        });
+        if (!opened.has_value()) {
+            QTimer::singleShot(10000, &loop, &QEventLoop::quit);
+            loop.exec();
+        }
+        QVERIFY2(opened.has_value() && opened->has_value(),
+                 opened.has_value() && !opened->has_value() ? opened->error().detail.c_str() : "open timed out");
+
+        // Verify v33 schema & migrated records.
+        QCOMPARE(sqlText(coreDb, "PRAGMA user_version"), u"33"_s);
+        QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index"), u"3"_s);
+        QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE pdq2 IS NOT NULL"), u"0"_s);
+        QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE placeholder IS NOT NULL"), u"1"_s);
+        QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM link_key WHERE relation='similar-cover'"), u"0"_s);
+        QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM record r JOIN identity i ON i.rid=r.rid WHERE i.public_id='"
+                                 + QByteArray::fromStdString(simLinkId) + "'"), u"0"_s);
+
+        // Inspect decoded CBOR bodies of ev1, ev2, ev3: "pdq" must be gone and NEVER relabeled to "pdq/2".
+        const auto readEvidenceBody = [&](const std::string &evId) -> md::Value {
+            sqlite3 *sql = nullptr;
+            if (sqlite3_open_v2(QFile::encodeName(coreDb).constData(), &sql, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+                qFatal("sqlite3_open_v2 failed");
+            }
+            const QScopeGuard closeSql([&] { sqlite3_close(sql); });
+            sqlite3_stmt *st = nullptr;
+            if (sqlite3_prepare_v2(sql, "SELECT r.body FROM record r JOIN identity i ON i.rid=r.rid WHERE i.public_id=?1",
+                                   -1, &st, nullptr) != SQLITE_OK) {
+                qFatal("prepare readEvidenceBody failed: %s", sqlite3_errmsg(sql));
+            }
+            const QScopeGuard fin([&] { sqlite3_finalize(st); });
+            sqlite3_bind_text(st, 1, evId.c_str(), static_cast<int>(evId.size()), SQLITE_TRANSIENT);
+            if (sqlite3_step(st) != SQLITE_ROW) {
+                qFatal("evidence row not found: %s", evId.c_str());
+            }
+            const auto *ptr = static_cast<const std::uint8_t *>(sqlite3_column_blob(st, 0));
+            const int len = sqlite3_column_bytes(st, 0);
+            return md::decodeRecord(md::ByteView(ptr, static_cast<std::size_t>(len)));
+        };
+
+        const auto body1 = readEvidenceBody(ev1Id);
+        QVERIFY(md::member(md::member(body1, "value"), "signatures") == nullptr);
+
+        const auto body2 = readEvidenceBody(ev2Id);
+        const auto *sigs2 = md::member(md::member(body2, "value"), "signatures");
+        QVERIFY(sigs2 != nullptr);
+        QVERIFY(md::member(*sigs2, "pdq") == nullptr);
+        QVERIFY(md::member(*sigs2, "pdq/2") == nullptr);
+        QVERIFY(md::member(*sigs2, "placeholder/1") != nullptr);
+
+        const auto body3 = readEvidenceBody(ev3Id);
+        QVERIFY(md::member(md::member(body3, "value"), "signatures") == nullptr);
+
+        // Publish a real Draft 6 checkpoint (runs full DocumentReader + Draft 6 verification!).
+        std::optional<domain::CoreResult<domain::CheckpointOutcome>> ckptRes;
+        QObject reqScope;
+        const auto req = domain::checkpoint(
+            coord, &reqScope, recoveryDir, domain::CheckpointMode::Advance,
+            [&](domain::CoreResult<domain::CheckpointOutcome> res) {
+                ckptRes = std::move(res);
+                loop.quit();
+            });
+        QVERIFY2(req.has_value(), req.has_value() ? "" : req.error().detail.c_str());
+        if (!ckptRes.has_value()) {
+            QTimer::singleShot(15000, &loop, &QEventLoop::quit);
+            loop.exec();
+        }
+        QVERIFY2(ckptRes.has_value() && ckptRes->has_value(),
+                 ckptRes.has_value() && !ckptRes->has_value() ? ckptRes->error().detail.c_str() : "checkpoint timed out");
+        QVERIFY(ckptRes.value()->published);
+        publishedManifest = ckptRes.value()->manifest;
+        QVERIFY(!publishedManifest.segments.empty());
+
+        bool closed = false;
+        coord.close([&] {
+            closed = true;
+            loop.quit();
+        });
+        if (!closed) {
+            QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+            loop.exec();
+        }
+        QVERIFY(closed);
+    }
+
+    // 5. Verify checkpoint chain standalone and restore into a brand-new fresh store!
+    const auto verified = domain::verifyCheckpoint(recoveryDir, publishedManifest.lineage);
+    QVERIFY2(verified.has_value(), verified.has_value() ? "" : verified.error().detail.c_str());
+
+    const std::filesystem::path restoreDest = std::filesystem::path(QFile::encodeName(temp.filePath(u"restored"_s)).constData());
+
+    domain::RestoreCheckpoint restoreCmd;
+    restoreCmd.source = recoveryDir;
+    restoreCmd.destination = restoreDest;
+    restoreCmd.lineage = publishedManifest.lineage;
+    restoreCmd.point = publishedManifest.segments.back();
+    restoreCmd.operation = "draft5-migration-restore-test";
+    restoreCmd.listener = localListener;
+
+    const auto restored = domain::restoreCheckpoint(restoreCmd);
+    QVERIFY2(restored.has_value(), restored.has_value() ? "" : restored.error().detail.c_str());
+
+    // Open the restored Core store and confirm migrated artworks survived intact without legacy links.
+    const auto restoredGen = domain::GenerationId::parse(restored->installed.installation);
+    QVERIFY(restoredGen.has_value());
+    AppPaths::Profile restoredProfile;
+    restoredProfile.root = QString::fromStdString(restoreDest.string());
+    restoredProfile.data = QDir(restoredProfile.root).filePath(u"data"_s);
+    restoredProfile.state = QDir(restoredProfile.root).filePath(u"state"_s);
+    restoredProfile.cache = QDir(restoredProfile.root).filePath(u"cache"_s);
+    restoredProfile.config = QDir(restoredProfile.root).filePath(u"config"_s);
+    const auto restoredPair = domain::HistoryPath::checked(restoredProfile, *restoredGen);
+    QVERIFY(restoredPair.has_value());
+
+    {
+        std::optional<domain::CoreResult<void>> openedRestored;
+        QEventLoop loop;
+        domain::DomainCoordinator restoredCoord(*restoredPair, domain::DomainOpen::ExistingPair,
+                                                [&](domain::CoreResult<void> res) {
+                                                    openedRestored = std::move(res);
+                                                    loop.quit();
+                                                });
+        if (!openedRestored.has_value()) {
+            QTimer::singleShot(10000, &loop, &QEventLoop::quit);
+            loop.exec();
+        }
+        QVERIFY2(openedRestored.has_value() && openedRestored->has_value(),
+                 openedRestored.has_value() && !openedRestored->has_value()
+                     ? openedRestored->error().detail.c_str()
+                     : "restored open timed out");
+
+        const auto restoredCore = domain::CoreStore::open(restoredPair->corePath());
+        QVERIFY2(restoredCore.has_value(), restoredCore.has_value() ? "" : restoredCore.error().detail.c_str());
+        const auto restoredArt = restoredCore->resolveArtworkForSubject({}, relId, true);
+        QVERIFY(restoredArt.has_value());
+        QCOMPARE(restoredArt->direct.size(), std::size_t{1});
+        QCOMPARE(restoredArt->direct[0].artworkId, artA);
+        QVERIFY(restoredArt->similarNeighbors.empty());
+
+        bool closed = false;
+        restoredCoord.close([&] {
+            closed = true;
+            loop.quit();
+        });
+        if (!closed) {
+            QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+            loop.exec();
+        }
+        QVERIFY(closed);
+    }
 }
 
 QTEST_MAIN(CoreChromaprintEvidenceTest)

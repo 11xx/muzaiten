@@ -110,15 +110,25 @@ ArtworkSignerClient::~ArtworkSignerClient()
 
 pid_t ArtworkSignerClient::childPid() const noexcept
 {
-    std::scoped_lock lock(mutex_);
-    return pid_;
+    return activePid_.load(std::memory_order_acquire);
+}
+
+void ArtworkSignerClient::cancelActive() noexcept
+{
+    cancelled_.store(true, std::memory_order_release);
+    const pid_t pid = activePid_.load(std::memory_order_acquire);
+    if (pid > 0) {
+        if (::kill(-pid, SIGKILL) != 0) {
+            (void)::kill(pid, SIGKILL);
+        }
+    }
 }
 
 void ArtworkSignerClient::shutdown()
 {
     std::scoped_lock lock(mutex_);
     shutDown_ = true;
-    stopLocked(/*killImmediately=*/false);
+    stopLocked(/*killImmediately=*/cancelled_.load(std::memory_order_acquire));
 }
 
 std::string ArtworkSignerClient::resolveBinaryPath() const
@@ -160,6 +170,7 @@ bool ArtworkSignerClient::ensureStartedLocked(std::string &errOut)
         if (stdinFd_ >= 0) { ::close(stdinFd_); stdinFd_ = -1; }
         if (stdoutFd_ >= 0) { ::close(stdoutFd_); stdoutFd_ = -1; }
         pid_ = -1;
+        activePid_.store(-1, std::memory_order_release);
     }
 
     ensureSigpipeIgnored();
@@ -193,6 +204,7 @@ bool ArtworkSignerClient::ensureStartedLocked(std::string &errOut)
     }
 
     if (child == 0) {
+        (void)::setpgid(0, 0);
         (void)::dup2(inPipe[0], STDIN_FILENO);
         (void)::dup2(outPipe[1], STDOUT_FILENO);
         const int devNull = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
@@ -220,8 +232,14 @@ bool ArtworkSignerClient::ensureStartedLocked(std::string &errOut)
     (void)setNonBlocking(outPipe[0]);
 
     pid_ = child;
+    activePid_.store(child, std::memory_order_release);
     stdinFd_ = inPipe[1];
     stdoutFd_ = outPipe[0];
+    if (cancelled_.load(std::memory_order_acquire)) {
+        stopLocked(/*killImmediately=*/true);
+        errOut = "cancelled";
+        return false;
+    }
     return true;
 }
 
@@ -235,15 +253,21 @@ void ArtworkSignerClient::stopLocked(bool killImmediately)
         ::close(stdoutFd_);
         stdoutFd_ = -1;
     }
-    if (pid_ <= 0) return;
+    if (pid_ <= 0) {
+        activePid_.store(-1, std::memory_order_release);
+        return;
+    }
 
     const pid_t child = pid_;
     pid_ = -1;
 
-    if (killImmediately) {
-        (void)::kill(child, SIGKILL);
+    if (killImmediately || cancelled_.load(std::memory_order_acquire)) {
+        if (::kill(-child, SIGKILL) != 0) {
+            (void)::kill(child, SIGKILL);
+        }
         int status = 0;
         while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+        activePid_.store(-1, std::memory_order_release);
         return;
     }
 
@@ -253,17 +277,21 @@ void ArtworkSignerClient::stopLocked(bool killImmediately)
         int status = 0;
         const pid_t w = ::waitpid(child, &status, WNOHANG);
         if (w == child || (w < 0 && errno != EINTR)) {
+            activePid_.store(-1, std::memory_order_release);
             return;
         }
-        if (std::chrono::steady_clock::now() >= deadline) {
+        if (cancelled_.load(std::memory_order_acquire) || std::chrono::steady_clock::now() >= deadline) {
             break;
         }
         ::usleep(5000);
     }
 
-    (void)::kill(child, SIGKILL);
+    if (::kill(-child, SIGKILL) != 0) {
+        (void)::kill(child, SIGKILL);
+    }
     int status = 0;
     while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    activePid_.store(-1, std::memory_order_release);
 }
 
 bool ArtworkSignerClient::writeAllWithDeadlineLocked(int fd, std::span<const std::uint8_t> data,
@@ -271,6 +299,7 @@ bool ArtworkSignerClient::writeAllWithDeadlineLocked(int fd, std::span<const std
 {
     std::size_t offset = 0;
     while (offset < data.size()) {
+        if (cancelled_.load(std::memory_order_acquire)) return false;
         const ssize_t n = ::write(fd, data.data() + offset, data.size() - offset);
         if (n > 0) {
             offset += static_cast<std::size_t>(n);
@@ -283,9 +312,10 @@ bool ArtworkSignerClient::writeAllWithDeadlineLocked(int fd, std::span<const std
             struct pollfd pfd{};
             pfd.fd = fd;
             pfd.events = POLLOUT;
-            const int pr = ::poll(&pfd, 1, waitMs);
-            if (pr <= 0) {
-                if (pr < 0 && errno == EINTR) continue;
+            const int pr = ::poll(&pfd, 1, std::min(waitMs, 50));
+            if (pr == 0) continue;
+            if (pr < 0) {
+                if (errno == EINTR) continue;
                 return false;
             }
             if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
@@ -303,6 +333,7 @@ bool ArtworkSignerClient::readExactWithDeadlineLocked(int fd, std::span<std::uin
 {
     std::size_t offset = 0;
     while (offset < out.size()) {
+        if (cancelled_.load(std::memory_order_acquire)) return false;
         const ssize_t n = ::read(fd, out.data() + offset, out.size() - offset);
         if (n > 0) {
             offset += static_cast<std::size_t>(n);
@@ -316,9 +347,10 @@ bool ArtworkSignerClient::readExactWithDeadlineLocked(int fd, std::span<std::uin
             struct pollfd pfd{};
             pfd.fd = fd;
             pfd.events = POLLIN;
-            const int pr = ::poll(&pfd, 1, waitMs);
-            if (pr <= 0) {
-                if (pr < 0 && errno == EINTR) continue;
+            const int pr = ::poll(&pfd, 1, std::min(waitMs, 50));
+            if (pr == 0) continue;
+            if (pr < 0) {
+                if (errno == EINTR) continue;
                 return false;
             }
             continue;
@@ -450,7 +482,7 @@ ArtworkSignResult ArtworkSignerClient::sign(std::span<const std::uint8_t> rawByt
     }
 
     std::scoped_lock lock(mutex_);
-    if (shutDown_) {
+    if (shutDown_ || cancelled_.load(std::memory_order_acquire)) {
         out.error = "client-shutdown";
         return out;
     }
@@ -471,8 +503,8 @@ ArtworkSignResult ArtworkSignerClient::sign(std::span<const std::uint8_t> rawByt
     stopLocked(/*killImmediately=*/true);
 
     // If the helper was already running before this call (e.g. killed mid-session),
-    // transparently respawn once and retry the request.
-    if (wasAlreadyRunning && out.error != "timeout") {
+    // transparently respawn once and retry the request unless cancelled.
+    if (wasAlreadyRunning && out.error != "timeout" && !cancelled_.load(std::memory_order_acquire)) {
         startErr.clear();
         if (!ensureStartedLocked(startErr)) {
             out.error = std::move(startErr);

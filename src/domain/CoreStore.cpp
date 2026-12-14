@@ -827,6 +827,90 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
                 musicdata::ByteView(entry.digest), entry.seq, musicdata::ByteView(entry.header));
         }
 
+        // Migrate legacy Draft 5 artwork evidence records: drop legacy signatures.pdq
+        // (never relabel it to pdq/2) and omit empty signatures maps before indexing.
+        std::vector<std::pair<RowId, musicdata::Bytes>> updatedArtworks;
+        {
+            Query rows(db, R"(SELECT e.rid,r.body
+                FROM evidence e
+                JOIN record r ON r.rid=e.rid
+                WHERE e.kind IN ('catalogue-image/1','private-image/1'))");
+            while (rows.next()) {
+                if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
+                try {
+                    auto body = musicdata::decodeRecord(rows.bytes(1), CatalogueBatch::maxRecordBytes);
+                    if (auto *val = musicdata::editMember(body, "value")) {
+                        if (auto *sigs = musicdata::editMember(*val, "signatures")) {
+                            if (musicdata::member(*sigs, "pdq") != nullptr) {
+                                musicdata::eraseMember(*sigs, "pdq");
+                                if (const auto *sigMap = musicdata::get<musicdata::Value::Map>(sigs);
+                                    sigMap && sigMap->empty()) {
+                                    musicdata::eraseMember(*val, "signatures");
+                                }
+                                updatedArtworks.emplace_back(rows.integer(0), musicdata::encodeRecord(body));
+                            }
+                        }
+                    }
+                } catch (const musicdata::CodecError &) {
+                    continue;
+                }
+            }
+        }
+        for (const auto &[rid, encoded] : updatedArtworks) {
+            if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
+            write(db, "UPDATE record SET body=?2 WHERE rid=?1", rid, musicdata::ByteView(encoded));
+        }
+
+        // Retire legacy Draft 5 similar-cover links whose rule is not pdq-close/2
+        // so Draft 6 checkpoints verify and restore cleanly and stale rules cannot resolve.
+        std::vector<std::pair<RowId, RowId>> retiredSimilarLinks;
+        {
+            Query rows(db, R"(SELECT l.rid,l.k,r.body
+                FROM link l
+                JOIN link_key lk ON lk.k=l.k
+                JOIN record r ON r.rid=l.rid
+                WHERE lk.relation='similar-cover')");
+            while (rows.next()) {
+                if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
+                try {
+                    const auto body = musicdata::decodeRecord(rows.bytes(2), CatalogueBatch::maxRecordBytes);
+                    if (musicdata::textMember(body, "rule") != "pdq-close/2") {
+                        retiredSimilarLinks.emplace_back(rows.integer(0), rows.integer(1));
+                    }
+                } catch (const musicdata::CodecError &) {
+                    retiredSimilarLinks.emplace_back(rows.integer(0), rows.integer(1));
+                }
+            }
+        }
+        if (!retiredSimilarLinks.empty()) {
+            std::set<RowId> affectedKeys;
+            for (const auto &[rid, keyRow] : retiredSimilarLinks) {
+                if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
+                affectedKeys.insert(keyRow);
+                write(db, "DELETE FROM link_head WHERE rid=?1", rid);
+                write(db, "DELETE FROM link_parent WHERE child=?1 OR parent=?1", rid);
+                write(db, "DELETE FROM cites WHERE revision_rid=?1", rid);
+                write(db, "DELETE FROM link WHERE rid=?1", rid);
+                write(db, "DELETE FROM record WHERE rid=?1", rid);
+            }
+            GraphChanges remainingChanges;
+            for (const auto keyRow : affectedKeys) {
+                if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
+                if (!Query(db, "SELECT 1 FROM link WHERE k=?1 LIMIT 1", keyRow).next()) {
+                    write(db, "DELETE FROM link_head WHERE k=?1", keyRow);
+                    write(db, "DELETE FROM link_parent WHERE k=?1", keyRow);
+                    write(db, "DELETE FROM link_key WHERE k=?1", keyRow);
+                } else {
+                    remainingChanges.keys.insert({musicdata::RecordKind::Link, keyRow});
+                    remainingChanges.causal.insert({musicdata::RecordKind::Link, keyRow});
+                }
+            }
+            if (!remainingChanges.keys.empty()) {
+                GraphBudget budget(cancelled);
+                (void)reprojectGraph(db, remainingChanges, budget);
+            }
+        }
+
         for (const auto *definition : artworkIndexSchema) db.exec(definition);
         Query artworks(db, R"(SELECT e.rid,e.subject_rid,r.body
             FROM evidence e

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
@@ -56,6 +57,9 @@ public:
     // Current helper process ID, or -1 if not currently running.
     [[nodiscard]] pid_t childPid() const noexcept;
 
+    // Lock-free immediate cancellation of any active helper subprocess during shutdown.
+    void cancelActive() noexcept;
+
     // Cleanly stops and reaps the helper process.
     void shutdown();
 
@@ -72,6 +76,8 @@ private:
     Options options_;
     mutable std::mutex mutex_;
     pid_t pid_ = -1;
+    std::atomic<pid_t> activePid_{-1};
+    std::atomic<bool> cancelled_{false};
     int stdinFd_ = -1;
     int stdoutFd_ = -1;
     bool shutDown_ = false;

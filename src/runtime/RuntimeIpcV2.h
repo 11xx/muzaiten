@@ -159,6 +159,7 @@ private:
         QString releaseId;
         QString listingId;
         bool preferRelease = true;
+        bool isCoreFallbackLocal = false;
         QString corePaletteHex;
         QString corePlaceholderHex;
         QString negativeCacheKey;
@@ -173,6 +174,7 @@ private:
             Extension = 2,
         };
         Origin origin = Origin::LocalSidecar;
+        std::shared_ptr<const muzaiten::domain::CorePath> corePath;
         std::string expectedSha256Hex;
         std::string dedupKey;
         std::string localSourcePath;
@@ -184,6 +186,12 @@ private:
         std::string listingId;
         std::string recordingId;
         std::string releaseId;
+    };
+
+    struct PendingArtworkObservation {
+        muzaiten::domain::AdmitArtworkObservation observation;
+        QString dedupKey;
+        bool singleRetry = false;
     };
 
     struct CoreArtworkLookup {
@@ -304,12 +312,14 @@ private:
                                             const QString &releaseId,
                                             bool preferRelease,
                                             int tier,
-                                            bool allowNowPlaying1024);
+                                            bool allowNowPlaying1024,
+                                            bool hintsOnly = false);
     bool isLibraryScanActive() const;
     void enqueuePostDeliveryArtworkSigning(ArtworkSignJob job);
-    void artworkSignWorkerLoop(std::shared_ptr<const muzaiten::domain::CorePath> corePath,
-                               QPointer<RuntimeIpcV2> guard);
-    void onSignedArtworkObservationReady(muzaiten::domain::AdmitArtworkObservation obs);
+    void artworkSignWorkerLoop(QPointer<RuntimeIpcV2> guard);
+    void releaseArtworkSignKey(const QString &dedupKey, bool markAccepted = false);
+    void onSignedArtworkObservationReady(muzaiten::domain::AdmitArtworkObservation obs,
+                                         QString dedupKey = {});
     void maybeFlushSignedArtworkObservations();
     void flushSignedArtworkObservationsNow();
     void shutdownArtworkSigning();
@@ -589,8 +599,10 @@ private:
     std::deque<ArtworkSignJob> m_artworkSignQueue;
     bool m_artworkSignStopping = false;
     std::thread m_artworkSignWorker;
+    std::shared_ptr<muzaiten::artwork::ArtworkSignerClient> m_artworkSigner;
+    QSet<QString> m_inFlightArtworkSignKeys;
     QSet<QString> m_submittedArtworkSignKeys;
-    std::deque<muzaiten::domain::AdmitArtworkObservation> m_pendingArtworkObservations;
+    std::deque<PendingArtworkObservation> m_pendingArtworkObservations;
     QTimer *m_artworkObservationFlushTimer = nullptr;
     bool m_artworkObservationSubmitInFlight = false;
     bool m_artworkScanHoldbackOverride = false;

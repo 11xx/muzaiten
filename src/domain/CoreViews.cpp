@@ -138,6 +138,18 @@ std::vector<std::string> CoreView::covers(std::string_view subject)
         for (const auto direction : {LinkDirection::From, LinkDirection::To}) {
             for (const auto &key : links(*member, "similar-cover", direction)) {
                 if (key.state != LinkState::Accepted || !key.to) continue;
+                bool hasPdq2Rule = false;
+                for (const auto &head : heads(RecordKind::Link, key.key)) {
+                    if (head.state != "accepted") continue;
+                    Query bodyRow(db, "SELECT body FROM record WHERE rid=?1", head.row);
+                    if (!bodyRow.next()) continue;
+                    const auto linkBody = decode(bodyRow.bytes(0));
+                    if (textMember(linkBody, "rule") == "pdq-close/2") {
+                        hasPdq2Rule = true;
+                        break;
+                    }
+                }
+                if (!hasPdq2Rule) continue;
                 const auto other = direction == LinkDirection::From ? *key.to : key.from;
                 Query row(db, "SELECT i.public_id FROM entity e JOIN identity i ON i.rid=e.rid WHERE e.rid=?1 AND e.kind='artwork'", other);
                 if (row.next()) {
