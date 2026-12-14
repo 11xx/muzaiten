@@ -13,7 +13,7 @@ endforeach()
 # Short-lived codec and storage callers only load their own dependencies.
 # The build-input test also rebuilds its credential caller in isolation.
 set(muzaiten_test_musicdata_members muzaiten_musicdata muzaiten_musicdata_adapter)
-set(muzaiten_test_domain_members muzaiten_core muzaiten_store_paths muzaiten_domain)
+set(muzaiten_test_domain_members muzaiten_helper_paths muzaiten_core muzaiten_store_paths muzaiten_domain)
 set(muzaiten_test_credentials_members muzaiten_lastfm_credentials)
 set(muzaiten_test_core_members ${test_archives})
 list(REMOVE_ITEM muzaiten_test_core_members ${muzaiten_test_musicdata_members}

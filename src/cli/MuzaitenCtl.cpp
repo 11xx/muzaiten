@@ -14,8 +14,10 @@
 #include "cli/AuthorityCli.h"
 #include "cli/LegacyBridgeCli.h"
 #include "app/LegacySource.h"
+#include "app/RuntimeMain.h"
 #include "app/StoreGeneration.h"
 #include "core/AllocatorTuning.h"
+#include "core/HelperPaths.h"
 #include "core/TrackJson.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/CheckpointRestore.h"
@@ -82,6 +84,9 @@
 #include <vector>
 
 #include <poll.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -3377,6 +3382,23 @@ int runStartupProbe(const QString &desktop, int argc, char **argv, int guiComman
     return 0;
 }
 
+void setProcessName(const char *name) noexcept
+{
+#ifdef __linux__
+    (void)::prctl(PR_SET_NAME, name, 0, 0, 0);
+#else
+    (void)name;
+#endif
+}
+
+std::string_view executableBasename(const char *argv0) noexcept
+{
+    if (!argv0) return {};
+    const std::string_view path(argv0);
+    const std::size_t slash = path.find_last_of('/');
+    return slash == std::string_view::npos ? path : path.substr(slash + 1);
+}
+
 void printGuiUsage()
 {
     std::fputs(
@@ -3385,7 +3407,7 @@ void printGuiUsage()
         " [--state-dir PATH] [--cache-dir PATH] [--config-dir PATH] gui [--ui umber] [GUI flags]\n"
         "\n"
         "The launcher checks --ui umber first, then MUZAITEN_UI, then ui in muzaiten.conf.\n"
-        "The launcher looks for muzaiten-umber beside muzaiten or on PATH.\n"
+        "The launcher looks for muzaiten-umber beside muzaiten or in libexec/muzaiten.\n"
         "\n"
         "  --help                  show this help without starting the desktop\n"
         "  --check-storage         inspect storage as JSON without starting services (use alone)\n"
@@ -3475,11 +3497,10 @@ std::optional<int> dispatchFront(int argc, char **argv, std::vector<char *> &cli
         if (!validateGuiSelectors(argc, argv, command, skipArgs)) return 2;
         if (storage >= 0) return checkGuiStorage(argc, argv, command, storage, skipArgs);
         constexpr auto exeName = "muzaiten-umber";
-        const QString exeNameQ = QString::fromLatin1(exeName);
-        const auto resolved = QFileInfo(QString::fromLocal8Bit("/proc/self/exe")).canonicalFilePath();
-        const auto sibling = QDir(QFileInfo(resolved).absolutePath()).filePath(exeNameQ);
-        const auto desktop = QFileInfo(sibling).isExecutable()
-            ? sibling : QStandardPaths::findExecutable(exeNameQ);
+        muzaiten::helper_paths::ResolveOptions umberOpts;
+        umberOpts.allowPathFallback = true;
+        const std::string resolvedUmber = muzaiten::helper_paths::resolveHelperExecutable(exeName, umberOpts);
+        const QString desktop = QString::fromLocal8Bit(resolvedUmber.c_str(), static_cast<qsizetype>(resolvedUmber.size()));
         if (desktop.isEmpty()) {
             std::fprintf(stderr, "muzaiten: GUI is not installed (%s)\n", exeName);
             return 1;
@@ -3500,8 +3521,31 @@ std::optional<int> dispatchFront(int argc, char **argv, std::vector<char *> &cli
         printUsage();
         return selected.empty() && clientArguments.size() > 1 ? 1 : 0;
     }
+    if (selected == "runtime") {
+        bool hasPositionalVerb = false;
+        for (int i = command + 1; i < argc; ++i) {
+            if (shared[static_cast<size_t>(i)]) continue;
+            const std::string_view word(argv[i]);
+            if (!word.empty() && word.front() != '-') {
+                hasPositionalVerb = true;
+                break;
+            }
+        }
+        if (!hasPositionalVerb) {
+            setProcessName("muzaiten-runtime");
+            static char runtimeArgv0[] = "muzaiten-runtime";
+            std::vector<char *> runtimeArguments{runtimeArgv0};
+            for (int i = 1; i < argc; ++i) {
+                if (i != command) runtimeArguments.push_back(argv[i]);
+            }
+            runtimeArguments.push_back(nullptr);
+            int runtimeArgc = static_cast<int>(runtimeArguments.size() - 1);
+            return runMuzaitenRuntime(runtimeArgc, runtimeArguments.data());
+        }
+    }
     if (!profile.apply()) return 1;
     if (selected == "features") {
+        setProcessName("muzaiten-features");
         std::vector<char *> featureArguments{argv[0]};
         for (size_t i = 1; i < clientArguments.size(); ++i)
             if (clientArguments[i] != argv[command]
@@ -3526,6 +3570,10 @@ std::optional<int> dispatchFront(int argc, char **argv, std::vector<char *> &cli
 
 int main(int argc, char **argv) try
 {
+    if (argc > 0 && executableBasename(argv[0]) == "muzaiten-runtime") {
+        setProcessName("muzaiten-runtime");
+        return runMuzaitenRuntime(argc, argv);
+    }
     std::vector<char *> clientArguments;
     if (const auto front = dispatchFront(argc, argv, clientArguments)) return *front;
     muzaiten::AllocatorTuning::configureProcess();
@@ -3803,11 +3851,13 @@ int main(int argc, char **argv) try
                 return 0;
             }
 
-            const QString resolvedSelf = QFileInfo(QString::fromLocal8Bit("/proc/self/exe")).canonicalFilePath();
-            const QString siblingRuntime = QDir(QFileInfo(resolvedSelf).absolutePath()).filePath(QStringLiteral("muzaiten-runtime"));
-            const QString runtimeBin = QFileInfo(siblingRuntime).isExecutable()
-                ? siblingRuntime
-                : QStandardPaths::findExecutable(QStringLiteral("muzaiten-runtime"));
+            muzaiten::helper_paths::ResolveOptions runtimeOpts;
+            runtimeOpts.envVar = "MUZAITEN_RUNTIME_BINARY";
+            runtimeOpts.allowPathFallback = true;
+            const std::string resolvedRuntime = muzaiten::helper_paths::resolveHelperExecutable(
+                "muzaiten-runtime", runtimeOpts);
+            const QString runtimeBin = QString::fromLocal8Bit(
+                resolvedRuntime.c_str(), static_cast<qsizetype>(resolvedRuntime.size()));
             if (runtimeBin.isEmpty()) {
                 return reportStartError(QStringLiteral("Runtime executable is not installed (muzaiten-runtime)"));
             }

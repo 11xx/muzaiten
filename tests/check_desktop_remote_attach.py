@@ -160,7 +160,8 @@ def run_cli(cli_bin: Path, env: dict[str, str], *args: str, timeout: float = 20.
 def main() -> int:
     if len(sys.argv) < 4:
         sys.exit("Usage: check_desktop_remote_attach.py <muzaiten-runtime-bin> <muzaiten-qt-fixture-bin> <muzaiten-cli-bin>")
-    runtime_bin = Path(sys.argv[1]).resolve(strict=True)
+    runtime_bin = Path(os.path.abspath(sys.argv[1]))
+    assert runtime_bin.exists(), f"Missing muzaiten-runtime executable: {runtime_bin}"
     desktop_bin = Path(sys.argv[2]).resolve(strict=True)
     cli_bin = Path(sys.argv[3]).resolve(strict=True)
 

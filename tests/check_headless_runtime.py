@@ -175,7 +175,8 @@ def wait_for_runtime_ready(sock_path: Path, proc: subprocess.Popen, timeout: flo
 def main() -> int:
     if len(sys.argv) < 3:
         sys.exit("Usage: check_headless_runtime.py <muzaiten-runtime-bin> <muzaiten-cli-bin>")
-    runtime_bin = Path(sys.argv[1]).resolve(strict=True)
+    runtime_bin = Path(os.path.abspath(sys.argv[1]))
+    assert runtime_bin.exists(), f"Missing muzaiten-runtime executable: {runtime_bin}"
     cli_bin = Path(sys.argv[2]).resolve(strict=True)
 
     # 1. Verify zero Qt6Widgets / Qt6Gui DT_NEEDED linkage.

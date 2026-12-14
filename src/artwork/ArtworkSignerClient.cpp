@@ -1,4 +1,5 @@
 #include "artwork/ArtworkSignerClient.h"
+#include "core/HelperPaths.h"
 
 #include <algorithm>
 #include <array>
@@ -74,12 +75,6 @@ bool setNonBlocking(int fd) noexcept
     return ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
-bool isExecutableFile(const std::filesystem::path &path) noexcept
-{
-    if (path.empty()) return false;
-    return ::access(path.c_str(), X_OK) == 0;
-}
-
 int remainingTimeoutMs(std::chrono::steady_clock::time_point deadline) noexcept
 {
     const auto now = std::chrono::steady_clock::now();
@@ -133,29 +128,11 @@ void ArtworkSignerClient::shutdown()
 
 std::string ArtworkSignerClient::resolveBinaryPath() const
 {
-    if (!options_.binaryOverride.empty()) {
-        return options_.binaryOverride;
-    }
-    if (const char *envBin = std::getenv("MUZAITEN_ARTWORK_SIGNER_BIN"); envBin != nullptr && envBin[0] != '\0') {
-        return std::string(envBin);
-    }
-
-    std::array<char, 4096> exeBuf{};
-    const ssize_t exeLen = ::readlink("/proc/self/exe", exeBuf.data(), exeBuf.size() - 1);
-    if (exeLen > 0) {
-        exeBuf[static_cast<std::size_t>(exeLen)] = '\0';
-        const std::filesystem::path exeDir = std::filesystem::path(exeBuf.data()).parent_path();
-        const std::filesystem::path sibling = exeDir / "muzaiten-artwork-signer";
-        if (isExecutableFile(sibling)) {
-            return sibling.string();
-        }
-        const std::filesystem::path parentSibling = exeDir.parent_path() / "muzaiten-artwork-signer";
-        if (isExecutableFile(parentSibling)) {
-            return parentSibling.string();
-        }
-    }
-
-    return "muzaiten-artwork-signer";
+    muzaiten::helper_paths::ResolveOptions opts;
+    opts.explicitOverride = options_.binaryOverride;
+    opts.envVar = "MUZAITEN_ARTWORK_SIGNER_BIN";
+    opts.allowPathFallback = false;
+    return muzaiten::helper_paths::resolveHelperExecutable("muzaiten-artwork-signer", opts);
 }
 
 bool ArtworkSignerClient::ensureStartedLocked(std::string &errOut)
@@ -175,7 +152,7 @@ bool ArtworkSignerClient::ensureStartedLocked(std::string &errOut)
 
     ensureSigpipeIgnored();
     const std::string bin = resolveBinaryPath();
-    if (bin.empty()) {
+    if (bin.empty() || bin.front() != '/' || !muzaiten::helper_paths::isExecutableRegularFile(bin)) {
         errOut = "signer-binary-missing";
         return false;
     }
@@ -218,11 +195,7 @@ bool ArtworkSignerClient::ensureStartedLocked(std::string &errOut)
         ::close(outPipe[1]);
 
         char *const argv[] = {const_cast<char *>(bin.c_str()), nullptr};
-        if (bin.find('/') != std::string::npos) {
-            ::execv(bin.c_str(), argv);
-        } else {
-            ::execvp(bin.c_str(), argv);
-        }
+        ::execv(bin.c_str(), argv);
         ::_exit(127);
     }
 

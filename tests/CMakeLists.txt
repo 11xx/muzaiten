@@ -1399,7 +1399,7 @@ endif()
 add_test(NAME test_headless_runtime_sliced_ipc
     COMMAND "${Python3_EXECUTABLE}" -IB
         "${CMAKE_CURRENT_SOURCE_DIR}/check_headless_runtime.py"
-        "$<TARGET_FILE:muzaiten-runtime>"
+        "${MUZAITEN_RUNTIME_SYMLINK}"
         "$<TARGET_FILE:muzaiten>"
 )
 set_tests_properties(test_headless_runtime_sliced_ipc PROPERTIES
@@ -1410,7 +1410,7 @@ set_tests_properties(test_headless_runtime_sliced_ipc PROPERTIES
 add_test(NAME test_desktop_remote_attach
     COMMAND "${Python3_EXECUTABLE}" -IB
         "${CMAKE_CURRENT_SOURCE_DIR}/check_desktop_remote_attach.py"
-        "$<TARGET_FILE:muzaiten-runtime>"
+        "${MUZAITEN_RUNTIME_SYMLINK}"
         "$<TARGET_FILE:muzaiten-qt-fixture>"
         "$<TARGET_FILE:muzaiten>"
 )
@@ -1427,7 +1427,7 @@ target_compile_features(test_runtime_ipc_client PRIVATE cxx_std_26)
 add_test(NAME test_runtime_ipc_client COMMAND test_runtime_ipc_client)
 set_tests_properties(test_runtime_ipc_client PROPERTIES
     TIMEOUT 120
-    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=$<TARGET_FILE:muzaiten-runtime>;MUZAITEN_DEMO_SILENT_AUDIO=1"
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
 add_executable(test_runtime_ipc_v2 test_runtime_ipc_v2.cpp)
@@ -1442,14 +1442,14 @@ add_test(NAME test_runtime_ipc_v2 COMMAND test_runtime_ipc_v2)
 # The end-to-end cases start separate legacy and Core runtimes and wait for clean shutdown.
 set_tests_properties(test_runtime_ipc_v2 PROPERTIES
     TIMEOUT 150
-    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=$<TARGET_FILE:muzaiten-runtime>;MUZAITEN_ARTWORK_SIGNER_BIN=$<TARGET_FILE:muzaiten-artwork-signer>;MUZAITEN_DEMO_SILENT_AUDIO=1"
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_ARTWORK_SIGNER_BIN=$<TARGET_FILE:muzaiten-artwork-signer>;MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
 # Cross the compact-page threshold so that the first scan cannot rely on
 # materializing every track to obtain its title and sort key.
 add_test(NAME test_library_compact_restart COMMAND test_runtime_ipc_v2 libraryProjectionAcrossRestarts)
 set_tests_properties(test_library_compact_restart PROPERTIES TIMEOUT 120
-    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=$<TARGET_FILE:muzaiten-runtime>;MUZAITEN_DEMO_SILENT_AUDIO=1;MUZAITEN_LIBRARY_SCALE=2100")
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1;MUZAITEN_LIBRARY_SCALE=2100")
 
 add_executable(test_startup_stall_regression test_startup_stall_regression.cpp)
 add_dependencies(test_startup_stall_regression muzaiten-runtime)
@@ -1459,7 +1459,7 @@ target_compile_features(test_startup_stall_regression PRIVATE cxx_std_26)
 add_test(NAME test_startup_stall_regression COMMAND test_startup_stall_regression)
 set_tests_properties(test_startup_stall_regression PROPERTIES
     TIMEOUT 120
-    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=$<TARGET_FILE:muzaiten-runtime>;MUZAITEN_DEMO_SILENT_AUDIO=1"
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
 get_property(MUZAITEN_REGISTERED_TESTS DIRECTORY PROPERTY TESTS)
@@ -1634,6 +1634,18 @@ set_tests_properties(test_artwork_signer PROPERTIES
     TIMEOUT 30
     ENVIRONMENT "MUZAITEN_ARTWORK_SIGNER_BIN=$<TARGET_FILE:muzaiten-artwork-signer>"
 )
+
+add_executable(test_helper_paths test_helper_paths.cpp)
+set_target_properties(test_helper_paths PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+target_include_directories(test_helper_paths PRIVATE ../src)
+target_link_libraries(test_helper_paths PRIVATE muzaiten_helper_paths muzaiten_artwork_engine pthread)
+target_compile_features(test_helper_paths PRIVATE cxx_std_26)
+target_compile_options(test_helper_paths PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+)
+muzaiten_require_qt_free(test_helper_paths "")
+add_test(NAME test_helper_paths COMMAND test_helper_paths)
+set_tests_properties(test_helper_paths PROPERTIES TIMEOUT 30)
 
 add_subdirectory(p4)
 

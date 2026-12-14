@@ -1,5 +1,6 @@
 #include "app/AppPaths.h"
 #include "app/ProfileArguments.h"
+#include "app/RuntimeMain.h"
 #include "app/ShutdownSignalGuard.h"
 #include "app/StartupStorage.h"
 #include "app/StoreGeneration.h"
@@ -128,7 +129,7 @@ void startTiming(StartupTiming::Clock::time_point mainEntry)
 
 } // namespace
 
-int main(int argc, char *argv[])
+int runMuzaitenRuntime(int argc, char *argv[])
 {
     const auto mainEntry = StartupTiming::Clock::now();
     if (qgetenv("MUZAITEN_STARTUP_TIMING") == "1" && !enableTrace()) return 1;

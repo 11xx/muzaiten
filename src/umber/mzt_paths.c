@@ -9,6 +9,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifndef MUZAITEN_INSTALL_LIBEXECDIR
+#define MUZAITEN_INSTALL_LIBEXECDIR "/usr/local/libexec/muzaiten"
+#endif
+
+#ifndef MUZAITEN_INSTALL_LIBEXEC_REL
+#define MUZAITEN_INSTALL_LIBEXEC_REL "libexec/muzaiten"
+#endif
+
 static void copy_str(char *dst, size_t cap, const char *src) {
     if (dst == NULL || cap == 0U) return;
     if (src == NULL) {
@@ -444,28 +452,95 @@ void mzt_paths_smoke_layout_file(const mzt_paths *p, char *out, size_t cap) {
     }
 }
 
-bool mzt_paths_find_runtime_binary(char *out, size_t cap) {
+static bool is_exec_regular_file(const char *path) {
+    if (path == NULL || path[0] == '\0') return false;
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode) && access(path, X_OK) == 0;
+}
+
+static bool try_helper_candidate(const char *base_dir, const char *rel_sub,
+                                 const char *helper_name, char *out, size_t cap) {
+    if (base_dir == NULL || base_dir[0] == '\0' || helper_name == NULL || helper_name[0] == '\0') {
+        return false;
+    }
+    char joined[PATH_MAX];
+    if (rel_sub != NULL && rel_sub[0] != '\0') {
+        char dir[PATH_MAX];
+        if (!join_path(base_dir, rel_sub, dir, sizeof(dir))) return false;
+        if (!join_path(dir, helper_name, joined, sizeof(joined))) return false;
+    } else {
+        if (!join_path(base_dir, helper_name, joined, sizeof(joined))) return false;
+    }
+    char cleaned[PATH_MAX];
+    if (!normalize_abs_path(joined, cleaned, sizeof(cleaned))) return false;
+    if (!is_exec_regular_file(cleaned)) return false;
+    copy_str(out, cap, cleaned);
+    return true;
+}
+
+bool mzt_paths_find_helper_binary(const char *helper_name, const char *env_var,
+                                  bool allow_path_fallback, char *out, size_t cap) {
     if (out == NULL || cap == 0U) return false;
     out[0] = '\0';
+    if (helper_name == NULL || helper_name[0] == '\0' || strchr(helper_name, '/') != NULL) {
+        return false;
+    }
 
-    /* 1. Sibling binary next to /proc/self/exe. */
-    char exe[PATH_MAX];
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1U);
-    if (n > 0) {
-        exe[n] = '\0';
-        char *slash = strrchr(exe, '/');
-        if (slash != NULL) {
-            *slash = '\0';
-            char cand[PATH_MAX];
-            if (join_path(exe, "muzaiten-runtime", cand, sizeof(cand)) &&
-                access(cand, X_OK) == 0) {
-                copy_str(out, cap, cand);
+    /* 1. Explicit environment override (must contain a path separator). */
+    if (env_var != NULL && env_var[0] != '\0') {
+        const char *env_val = getenv(env_var);
+        if (env_val != NULL && env_val[0] != '\0' && strchr(env_val, '/') != NULL) {
+            char cleaned[PATH_MAX];
+            if (normalize_abs_path(env_val, cleaned, sizeof(cleaned)) &&
+                is_exec_regular_file(cleaned)) {
+                copy_str(out, cap, cleaned);
                 return true;
             }
         }
     }
 
-    /* 2. Search PATH entries. */
+    /* 2-4. Relative locations anchored at realpath(/proc/self/exe). */
+    char raw_exe[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", raw_exe, sizeof(raw_exe) - 1U);
+    if (n > 0) {
+        raw_exe[n] = '\0';
+        char real_exe[PATH_MAX];
+        const char *self_path = realpath(raw_exe, real_exe) != NULL ? real_exe : raw_exe;
+        char exe_dir[PATH_MAX];
+        copy_str(exe_dir, sizeof(exe_dir), self_path);
+        char *slash = strrchr(exe_dir, '/');
+        if (slash != NULL) {
+            if (slash == exe_dir) {
+                exe_dir[1] = '\0';
+            } else {
+                *slash = '\0';
+            }
+            /* 2. Same directory (build/ tree or libexec/muzaiten/ sibling). */
+            if (try_helper_candidate(exe_dir, NULL, helper_name, out, cap)) return true;
+            /* 3. Sibling libexec/muzaiten relative to bin/. */
+            char rel_sub[PATH_MAX];
+            int rn = snprintf(rel_sub, sizeof(rel_sub), "../%s", MUZAITEN_INSTALL_LIBEXEC_REL);
+            if (rn > 0 && (size_t)rn < sizeof(rel_sub) &&
+                try_helper_candidate(exe_dir, rel_sub, helper_name, out, cap)) {
+                return true;
+            }
+            if (strcmp(MUZAITEN_INSTALL_LIBEXEC_REL, "libexec/muzaiten") != 0 &&
+                try_helper_candidate(exe_dir, "../libexec/muzaiten", helper_name, out, cap)) {
+                return true;
+            }
+            /* 4. Sibling bin relative to libexec/muzaiten/. */
+            if (try_helper_candidate(exe_dir, "../../bin", helper_name, out, cap)) return true;
+        }
+    }
+
+    /* 5. Configured install libexec directory fallback. */
+    if (MUZAITEN_INSTALL_LIBEXECDIR[0] != '\0' &&
+        try_helper_candidate(MUZAITEN_INSTALL_LIBEXECDIR, NULL, helper_name, out, cap)) {
+        return true;
+    }
+
+    /* 6. Optional PATH fallback. */
+    if (!allow_path_fallback) return false;
     const char *path_env = getenv("PATH");
     if (path_env == NULL || path_env[0] == '\0') return false;
     const char *p = path_env;
@@ -476,10 +551,7 @@ bool mzt_paths_find_runtime_binary(char *out, size_t cap) {
             char dir[PATH_MAX];
             memcpy(dir, p, len);
             dir[len] = '\0';
-            char cand[PATH_MAX];
-            if (join_path(dir, "muzaiten-runtime", cand, sizeof(cand)) &&
-                access(cand, X_OK) == 0) {
-                copy_str(out, cap, cand);
+            if (try_helper_candidate(dir, NULL, helper_name, out, cap)) {
                 return true;
             }
         }
@@ -487,4 +559,8 @@ bool mzt_paths_find_runtime_binary(char *out, size_t cap) {
         p = colon + 1;
     }
     return false;
+}
+
+bool mzt_paths_find_runtime_binary(char *out, size_t cap) {
+    return mzt_paths_find_helper_binary("muzaiten-runtime", "MUZAITEN_RUNTIME_BINARY", true, out, cap);
 }

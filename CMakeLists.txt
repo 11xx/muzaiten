@@ -9,6 +9,8 @@ project(muzaiten
     LANGUAGES C CXX
 )
 
+include(GNUInstallDirs)
+
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -1197,9 +1199,62 @@ muzaiten_configure_library(muzaiten_domain)
 target_link_libraries(muzaiten_domain PUBLIC muzaiten_musicdata muzaiten_store_paths
     PRIVATE muzaiten_core Qt6::Sql ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB PkgConfig::TAGLIB PkgConfig::FFMPEG)
 
+function(muzaiten_require_headless target visited)
+    if(target IN_LIST visited)
+        return()
+    endif()
+    list(APPEND visited "${target}")
+    foreach(property LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
+        get_target_property(dependencies "${target}" "${property}")
+        if(NOT dependencies)
+            continue()
+        endif()
+        foreach(dependency IN LISTS dependencies)
+            if(dependency MATCHES "Qt6?::(Gui|Widgets|Multimedia)([^A-Za-z]|$)")
+                message(FATAL_ERROR "Headless runtime dependency ${target} links ${dependency}")
+            endif()
+            string(REGEX REPLACE "^\\$<LINK_ONLY:([^>]+)>$" "\\1" dependency "${dependency}")
+            if(TARGET "${dependency}")
+                muzaiten_require_headless("${dependency}" "${visited}")
+            endif()
+        endforeach()
+    endforeach()
+endfunction()
+
+function(muzaiten_require_qt_free target visited)
+    if(target IN_LIST visited)
+        return()
+    endif()
+    list(APPEND visited "${target}")
+    foreach(property LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
+        get_target_property(dependencies "${target}" "${property}")
+        if(NOT dependencies)
+            continue()
+        endif()
+        foreach(dependency IN LISTS dependencies)
+            if(dependency MATCHES "Qt6?::" OR dependency MATCHES "(^|[/\\\\])libQt6?")
+                message(FATAL_ERROR "Qt-free target ${target} links ${dependency}")
+            endif()
+            string(REGEX REPLACE "^\\$<LINK_ONLY:([^>]+)>$" "\\1" dependency "${dependency}")
+            if(TARGET "${dependency}")
+                muzaiten_require_qt_free("${dependency}" "${visited}")
+            endif()
+        endforeach()
+    endforeach()
+endfunction()
+
+add_library(muzaiten_helper_paths STATIC src/core/HelperPaths.cpp)
+set_target_properties(muzaiten_helper_paths PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+muzaiten_configure_library(muzaiten_helper_paths)
+target_compile_definitions(muzaiten_helper_paths PRIVATE
+    MUZAITEN_INSTALL_LIBEXECDIR="${CMAKE_INSTALL_FULL_LIBEXECDIR}/muzaiten"
+    MUZAITEN_INSTALL_LIBEXEC_REL="${CMAKE_INSTALL_LIBEXECDIR}/muzaiten"
+)
+muzaiten_require_qt_free(muzaiten_helper_paths "")
+
 add_library(muzaiten_core STATIC ${MUZAITEN_CORE_SOURCES})
 muzaiten_configure_library(muzaiten_core)
-target_link_libraries(muzaiten_core PUBLIC muzaiten_store_paths Qt6::Core ${MUZAITEN_ALLOCATOR_TARGET} PRIVATE PkgConfig::ZSTD)
+target_link_libraries(muzaiten_core PUBLIC muzaiten_helper_paths muzaiten_store_paths Qt6::Core ${MUZAITEN_ALLOCATOR_TARGET} PRIVATE PkgConfig::ZSTD)
 if(MUZAITEN_ACTIVE_ALLOCATOR STREQUAL "mimalloc")
     target_compile_definitions(muzaiten_core PUBLIC MUZAITEN_HAVE_MIMALLOC=1)
 elseif(MUZAITEN_ACTIVE_ALLOCATOR STREQUAL "jemalloc")
@@ -1316,50 +1371,6 @@ target_link_libraries(muzaiten_catalogue_search
     PRIVATE PkgConfig::GLIB
 )
 
-function(muzaiten_require_headless target visited)
-    if(target IN_LIST visited)
-        return()
-    endif()
-    list(APPEND visited "${target}")
-    foreach(property LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
-        get_target_property(dependencies "${target}" "${property}")
-        if(NOT dependencies)
-            continue()
-        endif()
-        foreach(dependency IN LISTS dependencies)
-            if(dependency MATCHES "Qt6?::(Gui|Widgets|Multimedia)([^A-Za-z]|$)")
-                message(FATAL_ERROR "Headless runtime dependency ${target} links ${dependency}")
-            endif()
-            string(REGEX REPLACE "^\\$<LINK_ONLY:([^>]+)>$" "\\1" dependency "${dependency}")
-            if(TARGET "${dependency}")
-                muzaiten_require_headless("${dependency}" "${visited}")
-            endif()
-        endforeach()
-    endforeach()
-endfunction()
-
-function(muzaiten_require_qt_free target visited)
-    if(target IN_LIST visited)
-        return()
-    endif()
-    list(APPEND visited "${target}")
-    foreach(property LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
-        get_target_property(dependencies "${target}" "${property}")
-        if(NOT dependencies)
-            continue()
-        endif()
-        foreach(dependency IN LISTS dependencies)
-            if(dependency MATCHES "Qt6?::" OR dependency MATCHES "(^|[/\\\\])libQt6?")
-                message(FATAL_ERROR "Qt-free target ${target} links ${dependency}")
-            endif()
-            string(REGEX REPLACE "^\\$<LINK_ONLY:([^>]+)>$" "\\1" dependency "${dependency}")
-            if(TARGET "${dependency}")
-                muzaiten_require_qt_free("${dependency}" "${visited}")
-            endif()
-        endforeach()
-    endforeach()
-endfunction()
-
 # Pure Qt-free C++20 artwork engine (content-addressed file store + SQLite WAL
 # index + explicit mutex-guarded priority worker pool + sandboxed signer client).
 add_library(muzaiten_artwork_engine STATIC
@@ -1371,6 +1382,7 @@ set_target_properties(muzaiten_artwork_engine PROPERTIES AUTOMOC OFF AUTOUIC OFF
 muzaiten_configure_library(muzaiten_artwork_engine)
 target_link_libraries(muzaiten_artwork_engine
     PRIVATE
+        muzaiten_helper_paths
         ${MUZAITEN_SQLITE_TARGET}
         PkgConfig::TAGLIB
         PkgConfig::SODIUM
@@ -1474,16 +1486,8 @@ target_link_libraries(muzaiten_ui_data PUBLIC
 target_link_libraries(muzaiten_runtime PRIVATE muzaiten_ui_data)
 muzaiten_require_headless(muzaiten_runtime "")
 
-add_executable(muzaiten-runtime src/app/RuntimeMain.cpp)
-muzaiten_configure_executable(muzaiten-runtime)
-target_link_libraries(muzaiten-runtime PRIVATE
-    muzaiten_runtime
-    muzaiten_version
-    Qt6::Core
-)
-muzaiten_require_headless(muzaiten-runtime "")
-
-# Command-line client. Shares the state-path resolution (AppPaths) so it always
+# Command-line client and multicall headless runtime (`muzaiten` / `muzaiten-runtime` /
+# `muzaiten features`). Shares the state-path resolution (AppPaths) so it always
 # finds the instance matching its environment. `search` runs standalone: it
 # opens the library DB and the folded-index cache directly (no running instance
 # needed), so the binary links the DB and search engine alongside the IPC socket.
@@ -1492,6 +1496,7 @@ muzaiten_configure_library(muzaiten_cli)
 target_link_libraries(muzaiten_cli PUBLIC muzaiten_catalogue_search Qt6::Core)
 
 add_executable(muzaiten
+    src/app/RuntimeMain.cpp
     src/cli/StorageCheck.cpp
     src/cli/DesktopControlCli.cpp
     src/cli/MuzaitenCtl.cpp
@@ -1520,6 +1525,22 @@ target_link_libraries(muzaiten PRIVATE
     Qt6::Sql
     PkgConfig::Chromaprint
 )
+
+# Build-tree multicall symlink so build/muzaiten-runtime invokes muzaiten as
+# muzaiten-runtime without duplicating a second linked binary.
+set(MUZAITEN_RUNTIME_SYMLINK "${CMAKE_CURRENT_BINARY_DIR}/muzaiten-runtime")
+add_custom_command(TARGET muzaiten POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E rm -f "${MUZAITEN_RUNTIME_SYMLINK}"
+    COMMAND ${CMAKE_COMMAND} -E create_symlink muzaiten "${MUZAITEN_RUNTIME_SYMLINK}"
+    COMMENT "Creating muzaiten-runtime multicall symlink"
+    VERBATIM
+)
+add_custom_target(muzaiten-runtime ALL
+    COMMAND ${CMAKE_COMMAND} -E create_symlink muzaiten "${MUZAITEN_RUNTIME_SYMLINK}"
+    DEPENDS muzaiten
+    VERBATIM
+)
+set_target_properties(muzaiten-runtime PROPERTIES MUZAITEN_OUTPUT_PATH "${MUZAITEN_RUNTIME_SYMLINK}")
 
 # The scalar analyzer is its own target so every consumer (indexer, tests,
 # bench) compiles ONE translation unit with pinned floating-point behavior:
@@ -1620,6 +1641,8 @@ target_compile_definitions(muzaiten-umber PRIVATE
     _XOPEN_SOURCE=700
     MUZAITEN_UMBER_DEV_TOOLS=$<BOOL:${MUZAITEN_UMBER_DEV_TOOLS}>
     MUZAITEN_VERSION="${MUZAITEN_VERSION}"
+    MUZAITEN_INSTALL_LIBEXECDIR="${CMAKE_INSTALL_FULL_LIBEXECDIR}/muzaiten"
+    MUZAITEN_INSTALL_LIBEXEC_REL="${CMAKE_INSTALL_LIBEXECDIR}/muzaiten"
 )
 target_compile_options(muzaiten-umber PRIVATE
     $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion>
@@ -1663,13 +1686,33 @@ muzaiten_require_qt_free(muzaiten-umber "")
 # Installation (freedesktop integration). Lets distro packaging and `make dev`
 # alike drop the binary plus a desktop entry, icon, and AppStream metadata into
 # the standard prefix.
-include(GNUInstallDirs)
 include(cmake/HanNotices.cmake)
 muzaiten_install_han_notices("${CMAKE_CURRENT_SOURCE_DIR}" "${Python3_EXECUTABLE}")
 
-install(TARGETS muzaiten muzaiten-runtime muzaiten-artwork-signer muzaiten-umber
-    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+install(TARGETS muzaiten
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
 )
+install(TARGETS muzaiten-artwork-signer muzaiten-umber
+    RUNTIME DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/muzaiten"
+)
+file(RELATIVE_PATH MUZAITEN_RUNTIME_INSTALL_REL
+    "/${CMAKE_INSTALL_LIBEXECDIR}/muzaiten"
+    "/${CMAKE_INSTALL_BINDIR}/muzaiten"
+)
+install(CODE "
+    set(_mzt_libexec_dir \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBEXECDIR}/muzaiten\")
+    set(_mzt_link \"\${_mzt_libexec_dir}/muzaiten-runtime\")
+    file(MAKE_DIRECTORY \"\${_mzt_libexec_dir}\")
+    file(REMOVE \"\${_mzt_link}\")
+    execute_process(
+        COMMAND \"${CMAKE_COMMAND}\" -E create_symlink \"${MUZAITEN_RUNTIME_INSTALL_REL}\" \"\${_mzt_link}\"
+        RESULT_VARIABLE _mzt_rc
+    )
+    if(NOT _mzt_rc EQUAL 0)
+        message(FATAL_ERROR \"Failed to create muzaiten-runtime symlink at \${_mzt_link}\")
+    endif()
+    list(APPEND CMAKE_INSTALL_MANIFEST_FILES \"\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBEXECDIR}/muzaiten/muzaiten-runtime\")
+")
 # The standalone playlist-import helper (convert/youtube subcommands). Deployed
 # to bin/ alongside the binaries so it shares the muzaiten* namespace and turns
 # up under `muzaiten<Tab>`. PROGRAMS (not FILES) preserves its executable bit; a

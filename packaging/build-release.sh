@@ -182,9 +182,11 @@ trap 'rm -rf "$stage"' EXIT
 
 DESTDIR="$stage" cmake --install "$BUILD_DIR" --prefix "$PREFIX" >/dev/null
 # Strip every native executable. Besides reducing the archive, this avoids
-# publishing build-only symbol names; muzaiten-import is a Python script.
-for executable in muzaiten muzaiten-runtime muzaiten-umber; do
-    strip --strip-unneeded "$stage/$PREFIX/bin/$executable"
+# publishing build-only symbol names; muzaiten-import is a Python script and
+# libexec/muzaiten/muzaiten-runtime is a symlink to bin/muzaiten.
+strip --strip-unneeded "$stage/$PREFIX/bin/muzaiten"
+for helper in muzaiten-umber muzaiten-artwork-signer; do
+    strip --strip-unneeded "$stage/$PREFIX/libexec/muzaiten/$helper"
 done
 
 mkdir -p dist

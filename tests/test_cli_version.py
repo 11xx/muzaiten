@@ -24,8 +24,15 @@ class CliVersionTest(unittest.TestCase):
                         "-P", str(BUILD / "cmake_install.cmake")], check=True, capture_output=True)
         (BUILD / "install_local_manifest.txt").unlink(missing_ok=True)
         cls.bin = prefix / "bin"
-        expected_bins = ["muzaiten", "muzaiten-import", "muzaiten-runtime", "muzaiten-umber"]
+        cls.libexec = prefix / "libexec" / "muzaiten"
+        expected_bins = ["muzaiten", "muzaiten-import"]
         assert sorted(path.name for path in cls.bin.iterdir()) == sorted(expected_bins)
+        expected_helpers = ["muzaiten-artwork-signer", "muzaiten-runtime", "muzaiten-umber"]
+        assert sorted(path.name for path in cls.libexec.iterdir()) == sorted(expected_helpers)
+        runtime_link = cls.libexec / "muzaiten-runtime"
+        assert runtime_link.is_symlink(), f"Expected symlink: {runtime_link}"
+        assert os.readlink(runtime_link) == "../../bin/muzaiten", os.readlink(runtime_link)
+        assert runtime_link.resolve() == (cls.bin / "muzaiten").resolve()
 
     @classmethod
     def tearDownClass(cls):
@@ -50,7 +57,8 @@ class CliVersionTest(unittest.TestCase):
         self.server.setblocking(False)
 
     def run_binary(self, name, *args):
-        return subprocess.run([str(self.bin / name), *args], env=self.env, capture_output=True,
+        path = self.bin / name if (self.bin / name).exists() else self.libexec / name
+        return subprocess.run([str(path), *args], env=self.env, capture_output=True,
                               text=True, timeout=30)
 
     def accepted(self):
@@ -67,12 +75,16 @@ class CliVersionTest(unittest.TestCase):
         return sorted(p.relative_to(self.root).as_posix() for p in self.root.rglob("*"))
 
     def test_installed_binaries_exclude_widget_dependencies(self):
-        for name in ("muzaiten", "muzaiten-runtime", "muzaiten-umber"):
-            info = subprocess.check_output(["readelf", "-d", self.bin / name], text=True, env=self.env)
+        checks = (
+            (self.bin / "muzaiten", r"libQt[0-9]+(Gui|Widgets|Multimedia|Test)"),
+            (self.libexec / "muzaiten-umber", r"(libQt|libvulkan)"),
+            (self.libexec / "muzaiten-artwork-signer", r"libQt"),
+        )
+        for path, forbidden in checks:
+            info = subprocess.check_output(["readelf", "-d", path], text=True, env=self.env)
             libraries = re.findall(r"\(NEEDED\).*?\[(.*?)\]", info)
-            self.assertTrue(libraries, name)
-            forbidden = r"libQt" if name == "muzaiten-umber" else r"libQt[0-9]+(Gui|Widgets|Multimedia|Test)"
-            self.assertFalse([lib for lib in libraries if re.match(forbidden, lib)], name)
+            self.assertTrue(libraries, path.name)
+            self.assertFalse([lib for lib in libraries if re.match(forbidden, lib)], path.name)
 
     def test_version_is_local_and_matches_application(self):
         before = self.entries()
@@ -81,7 +93,8 @@ class CliVersionTest(unittest.TestCase):
         name, version = app.stdout.split()
         self.assertEqual((name, version), ("muzaiten", EXPECTED_VERSION))
         for arguments, label in ((("--version",), "muzaiten"),
-                                 (("features", "--version"), "muzaiten features")):
+                                 (("features", "--version"), "muzaiten features"),
+                                 (("runtime", "--version"), "muzaiten-runtime")):
             with self.subTest(arguments=arguments):
                 result = self.run_binary("muzaiten", *arguments)
                 self.assertEqual((result.returncode, result.stdout, result.stderr),

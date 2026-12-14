@@ -51,7 +51,13 @@ void mzt_paths_pins_file(const mzt_paths *p, char *out, size_t cap);
 void mzt_paths_studio_capture_file(const mzt_paths *p, unsigned seq, char *out, size_t cap);
 void mzt_paths_smoke_layout_file(const mzt_paths *p, char *out, size_t cap);
 
-/* Locates sibling `muzaiten-runtime` next to /proc/self/exe (fallback: PATH). */
+/* Locates an internal helper executable (env override, sibling dir, ../libexec/muzaiten,
+ * ../../bin, configured install libexec dir, optional PATH fallback) without dereferencing
+ * a final helper symlink. */
+bool mzt_paths_find_helper_binary(const char *helper_name, const char *env_var,
+                                  bool allow_path_fallback, char *out, size_t cap);
+
+/* Locates `muzaiten-runtime` using mzt_paths_find_helper_binary. */
 bool mzt_paths_find_runtime_binary(char *out, size_t cap);
 
 #endif

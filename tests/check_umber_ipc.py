@@ -421,7 +421,7 @@ def main() -> int:
         return 2
 
     umber_bin = Path(sys.argv[1]).resolve()
-    runtime_bin = Path(sys.argv[2]).resolve()
+    runtime_bin = Path(os.path.abspath(sys.argv[2]))
     assert umber_bin.is_file(), f"Missing muzaiten-umber executable: {umber_bin}"
     assert runtime_bin.is_file(), f"Missing muzaiten-runtime executable: {runtime_bin}"
 

@@ -180,7 +180,7 @@ QString runtimeBinaryPath()
     if (!fromEnv.isEmpty() && QFileInfo::exists(fromEnv)) return fromEnv;
     const QString adjacent = QDir(QCoreApplication::applicationDirPath())
         .filePath(QStringLiteral("../muzaiten-runtime"));
-    if (QFileInfo::exists(adjacent)) return QFileInfo(adjacent).canonicalFilePath();
+    if (QFileInfo::exists(adjacent)) return QDir::cleanPath(QFileInfo(adjacent).absoluteFilePath());
     return {};
 }
 

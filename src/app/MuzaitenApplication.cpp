@@ -1,4 +1,5 @@
 #include "app/MuzaitenApplication.h"
+#include "core/HelperPaths.h"
 #include "app/ProfileArguments.h"
 #include "core/StartupTiming.h"
 #include "core/TimingHistory.h"
@@ -112,14 +113,11 @@ QStringList parseDemoThemes(const QStringList &values)
 
 QString findSiblingRuntimeExecutable()
 {
-    const QString resolved = QFileInfo(QString::fromLocal8Bit("/proc/self/exe")).canonicalFilePath();
-    if (!resolved.isEmpty()) {
-        const QString sibling = QDir(QFileInfo(resolved).absolutePath()).filePath(QStringLiteral("muzaiten-runtime"));
-        if (QFileInfo(sibling).isExecutable()) {
-            return sibling;
-        }
-    }
-    return QStandardPaths::findExecutable(QStringLiteral("muzaiten-runtime"));
+    muzaiten::helper_paths::ResolveOptions opts;
+    opts.envVar = "MUZAITEN_RUNTIME_BINARY";
+    opts.allowPathFallback = true;
+    const std::string resolved = muzaiten::helper_paths::resolveHelperExecutable("muzaiten-runtime", opts);
+    return QString::fromLocal8Bit(resolved.c_str(), static_cast<qsizetype>(resolved.size()));
 }
 
 } // namespace
