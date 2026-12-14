@@ -456,6 +456,7 @@ public:
         std::optional<ExtensionArtwork::Size> rendition;
         QString cancellation;
         int targetSide = 0;
+        int requestedTargetSide = 0;
     };
     ExtensionHost *q;
     Paths paths;
@@ -4184,10 +4185,15 @@ public:
         auto params = job.session.connection.toJson();
         params.insert(u"ticket"_s, job.ticket);
         params.insert(u"ref"_s, job.descriptor.ref);
+        int requestedTargetSide = 0;
         if (job.targetSide > 0) {
-            params.insert(u"target_side"_s, std::clamp(job.targetSide, 256, 1200));
+            requestedTargetSide = std::clamp(job.targetSide, 256, 1200);
         } else if (job.rendition) {
-            params.insert(u"target_side"_s, std::clamp(static_cast<int>(*job.rendition), 256, 1200));
+            requestedTargetSide = std::clamp(static_cast<int>(*job.rendition), 256, 1200);
+        }
+        job.requestedTargetSide = requestedTargetSide;
+        if (requestedTargetSide > 0) {
+            params.insert(u"target_side"_s, requestedTargetSide);
         }
         artworkWireRequest(id, job, ExtensionArtwork::capability, std::move(params));
     }
@@ -4207,8 +4213,17 @@ public:
             abandonArtwork(request, code);
             return;
         }
+        auto verifyDescriptor = pending.descriptor;
+        if (pending.requestedTargetSide > 0 && pending.requestedTargetSide < 1200) {
+            // Downsized variants legitimately differ in digest and pixel dimensions
+            // from the 1200 px catalogue descriptor; file.sha256 from resource.fetch
+            // still enforces staged-file integrity.
+            verifyDescriptor.sha256.reset();
+            verifyDescriptor.width.reset();
+            verifyDescriptor.height.reset();
+        }
         runArtworkWorker(request, pending,
-            [root = std::move(pending.root), file = std::move(*file), descriptor = pending.descriptor,
+            [root = std::move(pending.root), file = std::move(*file), descriptor = std::move(verifyDescriptor),
              permit = pending.permit, rendition = pending.rendition] {
                 return ExtensionArtwork::verify(*root, file, descriptor, *permit, rendition);
             }, [this](auto id, auto &job, ExtensionArtwork::CheckedImage checked) {

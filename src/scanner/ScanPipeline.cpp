@@ -204,7 +204,8 @@ void ScanPipeline::runScan()
     qint64 skipped = 0;
     {
         DirectoryWalker::ReadIssue issue;
-        DirectoryWalker walker({threads.walkers, m_options.lowPriority, &m_cancel, &issue});
+        DirectoryWalker walker({threads.walkers, m_options.lowPriority, &m_cancel, &issue,
+                                m_options.excludedDirectories});
         const auto walkRoot = rootPath.toStdString();
         std::vector<DirectoryWalker::Found> found = walker.enumerate(walkRoot);
         enumerated = static_cast<qint64>(found.size());

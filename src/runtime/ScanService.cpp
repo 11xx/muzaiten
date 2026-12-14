@@ -1,11 +1,13 @@
 #include "runtime/ScanService.h"
 #include "core/MediaRef.h"
 #include "db/SettingsStore.h"
+#include "scanner/DirectoryExclusion.h"
 #include "scanner/ScanDelivery.h"
 #include "scanner/ScanPipeline.h"
 #include <algorithm>
 #include <QDir>
 #include <QFileInfo>
+#include <QJsonDocument>
 #include <QPointer>
 #include <QThread>
 #include <utility>
@@ -147,6 +149,7 @@ void ScanService::scanDirectory(const QString &root, int rootId)
     options.forceFullRescan = m_force;
     options.profile = static_cast<ScanPipeline::Profile>(profile());
     options.guessPlaceholders = m_settings.setting(QStringLiteral("scan.guessedPlaceholders"), QStringLiteral("1")) != QStringLiteral("0");
+    options.excludedDirectories = excludedDirectories(m_settings);
     options.delivery = std::make_shared<ScanDelivery>();
     if (!m_store->ownsFilePlacements())
         options.loadFingerprints = [store = m_store.get(), rootPath] { return store->fingerprints(rootPath); };
@@ -447,6 +450,54 @@ void ScanService::cancelInternal(bool userInitiated)
 void ScanService::cancel()
 {
     cancelInternal(/*userInitiated=*/true);
+}
+
+std::vector<std::string> ScanService::excludedDirectories(const SettingsStore &settings)
+{
+    const QString raw = settings.setting(QStringLiteral("scan.excludedDirectories"));
+    if (raw.isEmpty()) {
+        return muzaiten::scanner::defaultExcludedDirectories();
+    }
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(raw.toUtf8(), &err);
+    if (err.error != QJsonParseError::NoError || !doc.isArray()) {
+        return muzaiten::scanner::defaultExcludedDirectories();
+    }
+    std::vector<std::string> parsed;
+    const QJsonArray arr = doc.array();
+    parsed.reserve(static_cast<std::size_t>(arr.size()));
+    for (const QJsonValue &val : arr) {
+        if (val.isString()) {
+            parsed.push_back(val.toString().toUtf8().toStdString());
+        }
+    }
+    return muzaiten::scanner::normalizeExcludedDirectories(parsed);
+}
+
+QJsonArray ScanService::excludedDirectoriesJson(const SettingsStore &settings)
+{
+    QJsonArray out;
+    for (const std::string &pattern : excludedDirectories(settings)) {
+        out.append(QString::fromUtf8(pattern.data(), static_cast<qsizetype>(pattern.size())));
+    }
+    return out;
+}
+
+void ScanService::saveExcludedDirectories(SettingsStore &settings, const std::vector<std::string> &patterns)
+{
+    const auto normalized = muzaiten::scanner::normalizeExcludedDirectories(patterns);
+    QJsonArray arr;
+    for (const std::string &pattern : normalized) {
+        arr.append(QString::fromUtf8(pattern.data(), static_cast<qsizetype>(pattern.size())));
+    }
+    settings.setSetting(
+        QStringLiteral("scan.excludedDirectories"),
+        QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact)));
+}
+
+void ScanService::resetExcludedDirectories(SettingsStore &settings)
+{
+    settings.removeSetting(QStringLiteral("scan.excludedDirectories"));
 }
 void ScanService::shutdown()
 {

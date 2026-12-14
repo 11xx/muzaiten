@@ -1923,10 +1923,106 @@ static void apply_dsd_prompt(mzt_ipc_state *s, const mzt_json *prompt) {
              dsd ? mzt_json_str(mzt_json_get(prompt, "device_label"), "audio device") : "");
 }
 
+static const char *const DEFAULT_SCAN_EXCLUDED_DIRS[] = {
+    ".Trash",
+    ".Trash-*",
+    ".trash",
+    ".Trashes",
+    "$RECYCLE.BIN",
+    "System Volume Information",
+    "@eaDir",
+    "#recycle",
+    ".Spotlight-V100",
+    ".fseventsd",
+    "lost+found",
+};
+
+static bool set_scan_excluded_dirs_ptrs(mzt_ipc_state *s, const char *const *dirs, size_t count, bool mark_loaded) {
+    if (s == NULL) return false;
+    if (count > 256U) count = 256U;
+    if (count > s->scan_excluded_dir_cap) {
+        char (*buf)[256] = (char (*)[256])realloc(s->scan_excluded_dirs, count * sizeof(*buf));
+        if (buf == NULL) return false;
+        s->scan_excluded_dirs = buf;
+        s->scan_excluded_dir_cap = count;
+    }
+    size_t out_n = 0U;
+    for (size_t i = 0U; i < count; ++i) {
+        if (dirs != NULL && dirs[i] != NULL && dirs[i][0] != '\0') {
+            copy_str(s->scan_excluded_dirs[out_n++], 256U, dirs[i]);
+        }
+    }
+    s->scan_excluded_dir_count = out_n;
+    if (mark_loaded) s->scan_excluded_dirs_loaded = true;
+    s->scan_config_rev++;
+    return true;
+}
+
+static bool set_scan_excluded_dirs_fixed(mzt_ipc_state *s, const char (*dirs)[256], size_t count, bool mark_loaded) {
+    if (s == NULL) return false;
+    if (count > 256U) count = 256U;
+    if (count > s->scan_excluded_dir_cap) {
+        char (*buf)[256] = (char (*)[256])realloc(s->scan_excluded_dirs, count * sizeof(*buf));
+        if (buf == NULL) return false;
+        s->scan_excluded_dirs = buf;
+        s->scan_excluded_dir_cap = count;
+    }
+    size_t out_n = 0U;
+    for (size_t i = 0U; i < count; ++i) {
+        if (dirs != NULL && dirs[i][0] != '\0') {
+            copy_str(s->scan_excluded_dirs[out_n++], 256U, dirs[i]);
+        }
+    }
+    s->scan_excluded_dir_count = out_n;
+    if (mark_loaded) s->scan_excluded_dirs_loaded = true;
+    s->scan_config_rev++;
+    return true;
+}
+
+static void set_default_scan_excluded_dirs(mzt_ipc_state *s, bool mark_loaded) {
+    (void)set_scan_excluded_dirs_ptrs(
+        s, DEFAULT_SCAN_EXCLUDED_DIRS,
+        sizeof(DEFAULT_SCAN_EXCLUDED_DIRS) / sizeof(DEFAULT_SCAN_EXCLUDED_DIRS[0]),
+        mark_loaded);
+}
+
 static void apply_scan_config(mzt_ipc_state *s, const mzt_json *config) {
-    if (config == NULL) return;
-    s->scan_show_placeholders = mzt_json_bool(mzt_json_get(config, "show_placeholders"), false);
-    copy_str(s->scan_power, sizeof(s->scan_power), mzt_json_str(mzt_json_get(config, "power"), "balanced"));
+    if (s == NULL || config == NULL || config->type != MZT_JSON_OBJECT) return;
+    const mzt_json *nested = mzt_json_get(config, "scan_config");
+    if (nested != NULL && nested->type == MZT_JSON_OBJECT) config = nested;
+    const mzt_json *jph = mzt_json_get(config, "show_placeholders");
+    if (jph != NULL) {
+        s->scan_show_placeholders = mzt_json_bool(jph, false);
+    }
+    const char *pwr = mzt_json_str(mzt_json_get(config, "power"), NULL);
+    if (pwr != NULL && pwr[0] != '\0') {
+        copy_str(s->scan_power, sizeof(s->scan_power), pwr);
+    } else if (s->scan_power[0] == '\0') {
+        copy_str(s->scan_power, sizeof(s->scan_power), "balanced");
+    }
+    const mzt_json *jexcl = mzt_json_get(config, "excluded_directories");
+    if (jexcl != NULL && jexcl->type == MZT_JSON_ARRAY) {
+        size_t n = mzt_json_len(jexcl);
+        if (n > 256U) n = 256U;
+        if (n > s->scan_excluded_dir_cap) {
+            char (*buf)[256] = (char (*)[256])realloc(s->scan_excluded_dirs, n * sizeof(*buf));
+            if (buf != NULL) {
+                s->scan_excluded_dirs = buf;
+                s->scan_excluded_dir_cap = n;
+            }
+        }
+        size_t out_n = 0U;
+        for (size_t i = 0U; i < n && out_n < s->scan_excluded_dir_cap; ++i) {
+            const char *val = mzt_json_str(mzt_json_at(jexcl, i), NULL);
+            if (val != NULL && val[0] != '\0') {
+                copy_str(s->scan_excluded_dirs[out_n++], 256U, val);
+            }
+        }
+        s->scan_excluded_dir_count = out_n;
+        s->scan_excluded_dirs_loaded = true;
+        s->scan_config_rev++;
+        s->state_version++;
+    }
 }
 
 static void apply_stop_after_reply(mzt_ipc *c, const mzt_json *msg);
@@ -8396,6 +8492,7 @@ mzt_ipc *mzt_ipc_create(void) {
     copy_str(c->st.ext_destination, sizeof(c->st.ext_destination), "home");
     c->st.playback_resume.save_position = true;
     c->st.playback_resume.restore_state = true;
+    set_default_scan_excluded_dirs(&c->st, false);
     return c;
 }
 
@@ -8447,6 +8544,7 @@ void mzt_ipc_destroy(mzt_ipc *c) {
     free(c->st.history_rows);
     free(c->st.scrobblers);
     free(c->st.lib_roots);
+    free(c->st.scan_excluded_dirs);
     free(c->st.audio_profile.devices);
     free(c->st.radio_cfg.profiles);
     free(c->st.taste_profile.top_artists);
@@ -8560,6 +8658,8 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.portable_annotations = false;
     c->st.scan_power[0] = 0;
     c->st.scan_show_placeholders = false;
+    c->st.scan_excluded_dirs_loaded = false;
+    set_default_scan_excluded_dirs(&c->st, false);
     c->st.scan_pending_fill_count = 0;
     c->st.scan_fill_paused = false;
     c->st.scan_settling = false;
@@ -8983,6 +9083,7 @@ void mzt_ipc_load_demo_fixture(mzt_ipc *c) {
         s->radio_cfg.profiles[1].adventurous = true;
     }
 
+    set_default_scan_excluded_dirs(s, true);
     mzt_ipc_ensure_active_details(c);
     s->state_version++;
 }
@@ -9207,6 +9308,7 @@ void mzt_ipc_load_bench_fixture(mzt_ipc *c) {
     clear_active_details(c);
     s->ext_route_open = true;
 
+    set_default_scan_excluded_dirs(s, true);
     mzt_ipc_ensure_active_details(c);
     s->state_version++;
 }
@@ -10850,6 +10952,13 @@ bool mzt_ipc_artwork_sync(mzt_ipc *c, int idle_ms,
             snprintf(tbuf, sizeof(tbuf), ",\"tier\":%d,\"resident\":%s",
                      tier, it->resident ? "true" : "false");
             jbuf_append_raw(&jb, tbuf);
+        }
+        if (!it->force_check) {
+            const mzt_art_entry *cur_e = mzt_ipc_artwork_entry(&c->st, it->key);
+            if (cur_e != NULL && cur_e->content_id[0] != '\0') {
+                jbuf_append_raw(&jb, ",\"content_id\":");
+                jbuf_append_quoted(&jb, cur_e->content_id);
+            }
         }
         if (it->force_check) {
             jbuf_append_raw(&jb, ",\"force_check\":true");
@@ -14079,6 +14188,47 @@ bool mzt_ipc_library_roots_remove(mzt_ipc *c, int64_t id, const char *path) {
                                                 "Removed source directory.");
     jbuf_free(&jb);
     return ok;
+}
+
+bool mzt_ipc_library_scan_set_excluded_dirs(mzt_ipc *c, const char (*dirs)[256], size_t count) {
+    if (c == NULL) return false;
+    if (count > 256U) count = 256U;
+    if (c->st.conn == MZT_CONN_DEMO) {
+        if (!set_scan_excluded_dirs_fixed(&c->st, dirs, count, true)) return false;
+        copy_str(c->st.dialog_notice, sizeof(c->st.dialog_notice), "Updated excluded directories.");
+        c->st.dialog_notice_is_error = false;
+        c->st.dialog_notice_rev++;
+        c->st.state_version++;
+        return true;
+    }
+    if (c->st.conn != MZT_CONN_CONNECTED) return false;
+    mzt_jbuf jb = {0};
+    jbuf_append_raw(&jb, "{\"excluded_directories\":[");
+    size_t emitted = 0U;
+    for (size_t i = 0U; i < count; ++i) {
+        if (dirs == NULL || dirs[i][0] == '\0') continue;
+        if (emitted++ > 0U) jbuf_append_raw(&jb, ",");
+        jbuf_append_quoted(&jb, dirs[i]);
+    }
+    jbuf_append_raw(&jb, "]}");
+    bool ok = !jb.failed && mzt_ipc_workflow_request(c, MZT_WORKFLOW_SCAN_CONFIG, "library-scan-config", jb.data);
+    jbuf_free(&jb);
+    return ok;
+}
+
+bool mzt_ipc_library_scan_reset_excluded_dirs(mzt_ipc *c) {
+    if (c == NULL) return false;
+    if (c->st.conn == MZT_CONN_DEMO) {
+        set_default_scan_excluded_dirs(&c->st, true);
+        copy_str(c->st.dialog_notice, sizeof(c->st.dialog_notice), "Restored default excluded directories.");
+        c->st.dialog_notice_is_error = false;
+        c->st.dialog_notice_rev++;
+        c->st.state_version++;
+        return true;
+    }
+    if (c->st.conn != MZT_CONN_CONNECTED) return false;
+    return mzt_ipc_workflow_request(c, MZT_WORKFLOW_SCAN_CONFIG, "library-scan-config",
+                                    "{\"reset_excluded_directories\":true}");
 }
 
 bool mzt_ipc_audio_profile_status(mzt_ipc *c) {

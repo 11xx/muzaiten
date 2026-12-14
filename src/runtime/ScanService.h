@@ -4,10 +4,13 @@
 
 #include "core/ScanRoot.h"
 #include "core/Track.h"
+#include <QJsonArray>
 #include <QObject>
 #include <QStringList>
 #include <QUuid>
 #include <memory>
+#include <string>
+#include <vector>
 
 class SettingsStore;
 class QThread;
@@ -59,6 +62,11 @@ public:
     void discardPendingFill(std::function<void(bool ok, QString error)> done = {});
     void cancel();
     void shutdown();
+
+    static std::vector<std::string> excludedDirectories(const SettingsStore &settings);
+    static QJsonArray excludedDirectoriesJson(const SettingsStore &settings);
+    static void saveExcludedDirectories(SettingsStore &settings, const std::vector<std::string> &patterns);
+    static void resetExcludedDirectories(SettingsStore &settings);
 signals:
     void progress(ScanProgress value);
     void finished(ScanOutcome value);

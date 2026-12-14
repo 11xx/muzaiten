@@ -9213,6 +9213,7 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
                 {QStringLiteral("power"), m_state->setting(QStringLiteral("scan.profile"), QStringLiteral("balanced"))},
                 {QStringLiteral("show_placeholders"),
                  m_state->setting(QStringLiteral("scan.guessedPlaceholders"), QStringLiteral("0")) == QLatin1String("1")},
+                {QStringLiteral("excluded_directories"), ScanService::excludedDirectoriesJson(*m_state)},
             });
         }
         return out;

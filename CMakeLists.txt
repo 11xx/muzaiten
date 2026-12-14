@@ -372,6 +372,7 @@ set(MUZAITEN_SOURCES
     src/playback/QtPlaybackBackend.cpp
     src/playback/StreamByteBuffer.cpp
     src/playback/StreamWatermarks.cpp
+    src/scanner/DirectoryExclusion.cpp
     src/scanner/DirectoryWalker.cpp
     src/scanner/PathMetadataGuesser.cpp
     src/scanner/ScanPipeline.cpp
@@ -836,6 +837,7 @@ set(MUZAITEN_PLAYBACK_SOURCES
 )
 
 set(MUZAITEN_SCANNER_SOURCES
+    src/scanner/DirectoryExclusion.cpp
     src/scanner/DirectoryWalker.cpp
     src/scanner/LibraryScanner.cpp
     src/scanner/PathMetadataGuesser.cpp

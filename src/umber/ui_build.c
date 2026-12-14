@@ -5145,7 +5145,32 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 break;
             }
         }
-        catalogue_notice = catalogue_state_label(ui, ipc, catalogue_ext);
+        const char *raw_notice = catalogue_state_label(ui, ipc, catalogue_ext);
+        if (raw_notice == NULL) {
+            ui->catalogue_notice_since_ms = 0.0;
+            ui->catalogue_notice_pending = false;
+            ui->catalogue_notice_ext_id[0] = '\0';
+        } else if (ipc->ext_presentation_fallback) {
+            ui->catalogue_notice_since_ms = 0.0;
+            ui->catalogue_notice_pending = false;
+            catalogue_notice = raw_notice;
+        } else {
+            if (ui->catalogue_notice_since_ms <= 0.0 ||
+                strcmp(ui->catalogue_notice_ext_id, ipc->ext_active_id) != 0) {
+                ui->catalogue_notice_since_ms = ui->frame_now_ms;
+                cat_copy(ui->catalogue_notice_ext_id, sizeof(ui->catalogue_notice_ext_id), ipc->ext_active_id);
+            }
+            if ((ui->frame_now_ms - ui->catalogue_notice_since_ms) >= 2000.0) {
+                ui->catalogue_notice_pending = false;
+                catalogue_notice = raw_notice;
+            } else {
+                ui->catalogue_notice_pending = true;
+            }
+        }
+    } else {
+        ui->catalogue_notice_since_ms = 0.0;
+        ui->catalogue_notice_pending = false;
+        ui->catalogue_notice_ext_id[0] = '\0';
     }
     float strips_h = (output_warning ? 30.0f : 0.0f) + (stalled ? 30.0f : 0.0f) +
                      (dsd_seconds > 0 ? 30.0f : 0.0f) + (catalogue_notice ? 30.0f : 0.0f);

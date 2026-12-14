@@ -978,6 +978,11 @@ typedef struct mzt_ipc_state {
     bool portable_annotations;
     bool scan_show_placeholders;
     char scan_power[16];
+    char (*scan_excluded_dirs)[256];
+    size_t scan_excluded_dir_count;
+    size_t scan_excluded_dir_cap;
+    bool scan_excluded_dirs_loaded;
+    uint64_t scan_config_rev;
     uint64_t semantic_model_rev;
     uint64_t mpd_import_rev;
     char access_tier[32];
@@ -1761,6 +1766,8 @@ bool mzt_ipc_library_roots_add(mzt_ipc *c, const char *path);
 bool mzt_ipc_library_roots_update(mzt_ipc *c, int64_t id, const char *path,
                                   int scan_enabled, int library_enabled);
 bool mzt_ipc_library_roots_remove(mzt_ipc *c, int64_t id, const char *path);
+bool mzt_ipc_library_scan_set_excluded_dirs(mzt_ipc *c, const char (*dirs)[256], size_t count);
+bool mzt_ipc_library_scan_reset_excluded_dirs(mzt_ipc *c);
 bool mzt_ipc_audio_profile_status(mzt_ipc *c);
 bool mzt_ipc_audio_profile_set(mzt_ipc *c, const char *device_id, bool exclusive_mode,
                                bool gapless, const char *replaygain_mode, double preamp_db,

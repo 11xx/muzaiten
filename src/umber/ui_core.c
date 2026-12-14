@@ -3641,6 +3641,11 @@ bool mzt_ui_tick(mzt_ui *ui, double now_ms) {
         dirty = true;
     }
 
+    if (ui->catalogue_notice_pending && ui->catalogue_notice_since_ms > 0.0 &&
+        (now_ms - ui->catalogue_notice_since_ms) >= 2000.0) {
+        dirty = true;
+    }
+
     p6_text_input *active_ti = mzt_active_text_input(ui, NULL, NULL);
     if (active_ti != NULL && active_ti->caret_reset_ms > 0ULL) {
         uint64_t now_u = (uint64_t)now_ms;
@@ -5872,10 +5877,7 @@ static void sync_art_visible_row(mzt_ipc *ipc, const mzt_ipc_state *st, const mz
     }
 }
 
-typedef struct art_sync_set {
-    mzt_art_sync_item items[MZT_ART_SYNC_MAX_ITEMS];
-    size_t count;
-} art_sync_set;
+typedef mzt_art_sync_set art_sync_set;
 
 static uint64_t art_sync_fnv1a64_bytes(uint64_t h, const void *data, size_t len) {
     const unsigned char *p = (const unsigned char *)data;
@@ -5898,22 +5900,61 @@ static bool ext_item_prefers_release(const mzt_ext_item *it) {
            strcasecmp(it->kind, "album") == 0;
 }
 
-static void art_sync_add(art_sync_set *set, const mzt_ipc_state *st, const mzt_art_sync_item *cand,
-                         double now_ms, bool ext_ready_changed) {
+static bool art_sync_entry_is_resident(const mzt_ipc_state *st, const mzt_art_entry *e,
+                                       mzt_art_sync_source source, int tier, bool force_check) {
+    bool resident = (e != NULL && e->status == MZT_ART_READY && !e->needs_recheck &&
+                     e->path[0] != '\0' && (e->delivered_tier >= tier || e->delivered_tier <= 0) &&
+                     !force_check);
+    if (source == MZT_ART_SRC_CURRENT && st->current_artwork_path[0] == '\0') {
+        resident = false;
+    }
+    return resident;
+}
+
+static void art_sync_fill_str(const char **dst, const char *cand) {
+    if ((*dst == NULL || (*dst)[0] == '\0') && cand != NULL && cand[0] != '\0') {
+        *dst = cand;
+    }
+}
+
+void mzt_art_sync_add(mzt_art_sync_set *set, const mzt_ipc_state *st, const mzt_art_sync_item *cand,
+                      double now_ms, bool ext_ready_changed) {
     if (set == NULL || st == NULL || cand == NULL || cand->key[0] == '\0') return;
     int tier = mzt_artwork_canonical_tier(cand->tier > 0 ? cand->tier : 256,
                                           cand->source == MZT_ART_SRC_CURRENT);
     for (size_t i = 0U; i < set->count; ++i) {
-        if (strcmp(set->items[i].key, cand->key) == 0 && set->items[i].tier == tier) {
-            if (cand->priority < set->items[i].priority) set->items[i].priority = cand->priority;
-            if (cand->force_check) set->items[i].force_check = true;
-            if (set->items[i].recording_id == NULL && cand->recording_id != NULL && cand->recording_id[0] != '\0') {
-                set->items[i].recording_id = cand->recording_id;
+        if (strcmp(set->items[i].key, cand->key) == 0) {
+            mzt_art_sync_item *dst = &set->items[i];
+            if (tier > dst->tier) dst->tier = tier;
+            if (cand->priority < dst->priority) dst->priority = cand->priority;
+            if (cand->source == MZT_ART_SRC_CURRENT) {
+                dst->source = MZT_ART_SRC_CURRENT;
+            } else if (dst->source != MZT_ART_SRC_CURRENT && cand->source == MZT_ART_SRC_EXTENSION &&
+                       cand->extension_id != NULL && cand->extension_id[0] != '\0' &&
+                       cand->artwork_ref != NULL && cand->artwork_ref[0] != '\0') {
+                dst->source = MZT_ART_SRC_EXTENSION;
             }
-            if (set->items[i].release_id == NULL && cand->release_id != NULL && cand->release_id[0] != '\0') {
-                set->items[i].release_id = cand->release_id;
+            if (cand->force_check) dst->force_check = true;
+            art_sync_fill_str(&dst->file_path, cand->file_path);
+            art_sync_fill_str(&dst->directory, cand->directory);
+            art_sync_fill_str(&dst->recording_id, cand->recording_id);
+            art_sync_fill_str(&dst->release_id, cand->release_id);
+            art_sync_fill_str(&dst->extension_id, cand->extension_id);
+            art_sync_fill_str(&dst->connection_id, cand->connection_id);
+            art_sync_fill_str(&dst->artwork_ref, cand->artwork_ref);
+            art_sync_fill_str(&dst->artwork_sha256, cand->artwork_sha256);
+            art_sync_fill_str(&dst->route_id, cand->route_id);
+            art_sync_fill_str(&dst->artwork_handle, cand->artwork_handle);
+            if (cand->prefer_release) dst->prefer_release = true;
+            if (cand->detail) dst->detail = true;
+            if (dst->serial == 0ULL && cand->serial > 0ULL) dst->serial = cand->serial;
+
+            const mzt_art_entry *e = mzt_ipc_artwork_entry(st, dst->key);
+            bool resident = art_sync_entry_is_resident(st, e, dst->source, dst->tier, dst->force_check);
+            if (!resident && e != NULL && mzt_ipc_artwork_needs_recheck(e, now_ms, ext_ready_changed)) {
+                dst->force_check = true;
             }
-            if (cand->prefer_release) set->items[i].prefer_release = true;
+            dst->resident = resident;
             return;
         }
     }
@@ -5921,18 +5962,16 @@ static void art_sync_add(art_sync_set *set, const mzt_ipc_state *st, const mzt_a
 
     const mzt_art_entry *e = mzt_ipc_artwork_entry(st, cand->key);
     bool force = cand->force_check;
-    if (e != NULL && e->status == MZT_ART_DEFINITIVE_MISS && !e->needs_recheck && !force) {
-        return;
+    if (e != NULL && !force) {
+        if (e->status == MZT_ART_DEFINITIVE_MISS && !e->needs_recheck) {
+            return;
+        }
+        if (e->status == MZT_ART_TRANSIENT_MISS &&
+            !mzt_ipc_artwork_needs_recheck(e, now_ms, ext_ready_changed)) {
+            return;
+        }
     }
-    bool resident = (e != NULL && e->status == MZT_ART_READY && !e->needs_recheck &&
-                     e->path[0] != '\0' && (e->delivered_tier >= tier || e->delivered_tier <= 0) &&
-                     !force);
-    if (cand->source == MZT_ART_SRC_CURRENT && st->current_artwork_path[0] == '\0') {
-        resident = false;
-    }
-    if (cand->priority == MZT_ART_PRIO_PREFETCH && resident) {
-        return;
-    }
+    bool resident = art_sync_entry_is_resident(st, e, cand->source, tier, force);
     if (!resident && e != NULL && mzt_ipc_artwork_needs_recheck(e, now_ms, ext_ready_changed)) {
         force = true;
     }
@@ -5941,6 +5980,30 @@ static void art_sync_add(art_sync_set *set, const mzt_ipc_state *st, const mzt_a
     out.resident = resident;
     out.force_check = force;
     set->items[set->count++] = out;
+}
+
+uint64_t mzt_art_sync_hash(const mzt_art_sync_set *set, int idle_ms) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    uint8_t moving_bit = (idle_ms == 0) ? 1U : 0U;
+    h = art_sync_fnv1a64_bytes(h, &moving_bit, sizeof(moving_bit));
+    size_t count = set != NULL ? set->count : 0U;
+    h = art_sync_fnv1a64_bytes(h, &count, sizeof(count));
+    for (size_t i = 0U; i < count; ++i) {
+        const mzt_art_sync_item *it = &set->items[i];
+        h = art_sync_fnv1a64_str(h, it->key);
+        h = art_sync_fnv1a64_str(h, it->recording_id);
+        h = art_sync_fnv1a64_str(h, it->release_id);
+        uint32_t meta = ((uint32_t)it->tier & 0xFFFFU) |
+                        (((uint32_t)it->priority & 0xFU) << 16) |
+                        (it->prefer_release ? (1U << 22) : 0U);
+        h = art_sync_fnv1a64_bytes(h, &meta, sizeof(meta));
+    }
+    return h;
+}
+
+static void art_sync_add(art_sync_set *set, const mzt_ipc_state *st, const mzt_art_sync_item *cand,
+                         double now_ms, bool ext_ready_changed) {
+    mzt_art_sync_add(set, st, cand, now_ms, ext_ready_changed);
 }
 
 static void art_sync_add_local(art_sync_set *set, const mzt_ipc_state *st, const char *rk,
@@ -6367,25 +6430,28 @@ static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
     }
 
     /* Hash desired set + settled state to throttle artwork-sync at 50 ms with trailing edge. */
-    uint64_t h = UINT64_C(14695981039346656037);
-    uint8_t moving_bit = (idle_ms == 0) ? 1U : 0U;
-    h = art_sync_fnv1a64_bytes(h, &moving_bit, sizeof(moving_bit));
-    h = art_sync_fnv1a64_bytes(h, &set.count, sizeof(set.count));
+    uint64_t h = mzt_art_sync_hash(&set, idle_ms);
+
+    bool has_unrequested = false;
+    bool has_force_check = false;
     for (size_t i = 0U; i < set.count; ++i) {
         const mzt_art_sync_item *it = &set.items[i];
-        h = art_sync_fnv1a64_str(h, it->key);
-        h = art_sync_fnv1a64_str(h, it->recording_id);
-        h = art_sync_fnv1a64_str(h, it->release_id);
-        uint32_t meta = ((uint32_t)it->tier & 0xFFFFU) |
-                        (((uint32_t)it->priority & 0xFU) << 16) |
-                        (it->resident ? (1U << 20) : 0U) |
-                        (it->force_check ? (1U << 21) : 0U) |
-                        (it->prefer_release ? (1U << 22) : 0U);
-        h = art_sync_fnv1a64_bytes(h, &meta, sizeof(meta));
+        if (it->force_check) {
+            has_force_check = true;
+            break;
+        }
+        if (it->resident) continue;
+        const mzt_art_entry *e = mzt_ipc_artwork_entry(st, it->key);
+        if (e == NULL || e->status == MZT_ART_NONE ||
+            (e->status == MZT_ART_READY && e->delivered_tier < it->tier && e->requested_tier < it->tier) ||
+            (e->status == MZT_ART_PENDING && e->requested_tier < it->tier)) {
+            has_unrequested = true;
+            break;
+        }
     }
 
     if (h != ui->art_sync_last_hash || (ui->art_sync_last_was_moving && idle_ms > 0) ||
-        ext_ready_changed || enoent_popped || cur_changed) {
+        ext_ready_changed || enoent_popped || cur_changed || has_unrequested || has_force_check) {
         ui->art_sync_dirty = true;
     }
 
@@ -6393,7 +6459,16 @@ static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
                        ((now_ms - ui->art_sync_last_sent_ms) >= 50.0) ||
                        ui->art_scroll_force_idle || cur_changed;
     if (ui->art_sync_dirty && throttle_ok) {
-        if (mzt_ipc_artwork_sync(ipc, idle_ms, set.items, set.count)) {
+        mzt_art_sync_item send_items[MZT_ART_SYNC_MAX_ITEMS];
+        size_t send_count = 0U;
+        for (size_t i = 0U; i < set.count; ++i) {
+            const mzt_art_sync_item *it = &set.items[i];
+            if (it->priority == MZT_ART_PRIO_PREFETCH && it->resident && !it->force_check) {
+                continue;
+            }
+            send_items[send_count++] = *it;
+        }
+        if (mzt_ipc_artwork_sync(ipc, idle_ms, send_items, send_count)) {
             ui->art_sync_last_hash = h;
             ui->art_sync_last_sent_ms = now_ms;
             ui->art_sync_dirty = false;
@@ -7179,18 +7254,25 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
             ui->live_ext_opened_id[0] == '\0' && pick != NULL && can_open) {
             cat_copy(ui->live_ext_opened_id, sizeof(ui->live_ext_opened_id), pick->id);
             ui->live_ext_retry_rev = st->extensions_push_rev;
-            const char *dst = (ui->ext_active_dest[0] != '\0')
-                ? ui->ext_active_dest
-                : resolve_ext_dest_id(pick, ui->ext_subtab);
-            int didx = mzt_ext_find_dest_index(pick, dst);
-            if (didx >= 0) ui->ext_subtab = didx;
-            cat_copy(ui->ext_active_dest, sizeof(ui->ext_active_dest), dst);
-            cat_copy(ui->live_ext_dest_sent, sizeof(ui->live_ext_dest_sent), dst);
-            ui->live_ext_subtab_sent = ui->ext_subtab;
-            if (!ui->ext_scroll_restore) ui->ext_scroll_y = 0.0;
-            mzt_ext_nav_clear(ui);
-            (void)mzt_ipc_ext_catalogue_open(ipc, pick->id, dst);
-            (void)mzt_ipc_ext_accounts_list(ipc, pick->id);
+            bool quiet_reopen = !st->ext_route_closed_err &&
+                                strcmp(st->ext_active_id, pick->id) == 0 &&
+                                !st->ext_cached &&
+                                (st->ext_item_count > 0U || st->ext_has_detail_root) &&
+                                st->ext_route_reopen_attempts < 1;
+            if (!quiet_reopen || !mzt_ipc_ext_catalogue_reopen(ipc)) {
+                const char *dst = (ui->ext_active_dest[0] != '\0')
+                    ? ui->ext_active_dest
+                    : resolve_ext_dest_id(pick, ui->ext_subtab);
+                int didx = mzt_ext_find_dest_index(pick, dst);
+                if (didx >= 0) ui->ext_subtab = didx;
+                cat_copy(ui->ext_active_dest, sizeof(ui->ext_active_dest), dst);
+                cat_copy(ui->live_ext_dest_sent, sizeof(ui->live_ext_dest_sent), dst);
+                ui->live_ext_subtab_sent = ui->ext_subtab;
+                if (!ui->ext_scroll_restore) ui->ext_scroll_y = 0.0;
+                mzt_ext_nav_clear(ui);
+                (void)mzt_ipc_ext_catalogue_open(ipc, pick->id, dst);
+                (void)mzt_ipc_ext_accounts_list(ipc, pick->id);
+            }
         } else if (st->ext_route_open && !st->ext_loading && pick != NULL) {
             bool dest_changed = (ui->ext_active_dest[0] != '\0' &&
                                  strcmp(ui->live_ext_dest_sent, ui->ext_active_dest) != 0);

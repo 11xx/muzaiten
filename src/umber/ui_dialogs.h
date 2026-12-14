@@ -294,6 +294,7 @@ typedef struct mzt_dialog_state {
     /* Modal parity interactive states */
     bool pb_info_tooltip_open;
     gishur_box pb_info_btn_rect;
+    int src_tab; /* 0=Source directories, 1=Excluded directories */
     bool src_add_open;
     int src_selected_idx;
     int stop_after_mode_idx; /* 0=Off, 1=Current track, 2=N tracks, 3=Minutes, 4=Current album, 5=End of queue */

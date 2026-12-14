@@ -42,11 +42,15 @@ enum {
     /* 1. Source Directories */
     DACT_PICK_PATH,
     DACT_SRC_SELECT,
+    DACT_SRC_TAB,
     DACT_SRC_TOGGLE_SCAN,
     DACT_SRC_TOGGLE_LIB,
     DACT_SRC_TOGGLE_ADD,
     DACT_SRC_ADD,
     DACT_SRC_REMOVE,
+    DACT_SRC_EXCL_ADD,
+    DACT_SRC_EXCL_REMOVE,
+    DACT_SRC_EXCL_RESET,
     DACT_SRC_SCAN,
     DACT_SRC_FORCE_RESCAN,
     DACT_SRC_CANCEL_SCAN,
@@ -1054,6 +1058,7 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     d->rank_exclude_any = false;
     d->analysis_power = 0;
     d->shuffle_draft_dirty = false;
+    d->src_tab = 0;
     d->src_add_open = false;
     d->src_selected_idx = 0;
     d->genre_add_open = false;
@@ -2290,7 +2295,7 @@ static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *
     case MZT_DLG_KEYBINDINGS:
         w = 780.0f; h = 556.0f; break;
     case MZT_DLG_SOURCE_DIRS:
-        w = 780.0f; h = d->src_add_open ? 452.0f : 416.0f; break;
+        w = 780.0f; h = (d->src_tab == 0 && d->src_add_open) ? 486.0f : 450.0f; break;
     case MZT_DLG_GENRE_CURATION:
         w = 940.0f; h = 452.0f; break;
     case MZT_DLG_SCROBBLE_CREDS:
@@ -3067,7 +3072,81 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         break;
     }
     case MZT_DLG_SOURCE_DIRS: {
-        allow_body_scroll = false;
+        allow_body_scroll = (d->src_tab == 1);
+
+        size_t excl_count = (ipc != NULL) ? ipc->scan_excluded_dir_count : 0U;
+        const char *stabs[2] = {
+            "Source directories",
+            mzt_arena_printf(ui, "Excluded directories (%zu)", excl_count),
+        };
+        float tx = bx;
+        for (int ti = 0; ti < 2; ++ti) {
+            float tw = mzt_measure_text_w(ui, stabs[ti], STYLE_SMALL) + 24.0f;
+            bool act = (d->src_tab == ti);
+            gishur_box tb = {tx, y, tw, 26.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_fill(ui, elem, &tb, 4.0f, act ? th->surface_content : th->btn_normal, bclip);
+            mzt_emit_border(ui, elem, &tb, 4.0f, 1.0f, act ? th->btn_border : th->border_subtle, bclip);
+            mzt_emit_text(ui, elem++, &tb, stabs[ti], act ? STYLE_SMALL_BOLD : STYLE_SMALL,
+                          act ? th->text_primary : th->text_secondary, true, false, bclip);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_TAB, &tb, DACT_SRC_TAB, ti, 0,
+                    stabs[ti], act, true);
+            tx += tw + 4.0f;
+        }
+        y += 34.0f;
+
+        const char *src_notice = d->notice[0] != '\0' ? d->notice
+            : ((ipc != NULL && ipc->dialog_notice[0] != '\0') ? ipc->dialog_notice : "");
+        bool src_err = d->notice[0] != '\0' ? d->notice_is_error
+            : (ipc != NULL && ipc->dialog_notice_is_error);
+
+        if (d->src_tab == 1) {
+            float used_h = 0.0f;
+            dlg_emit_wrapped_2lines(
+                ui, elem++, bx, y, bw,
+                "Directory names, globs (for example .Trash-*), or relative paths skipped during scans.",
+                STYLE_SMALL, th->text_secondary, 17.0f, bclip, &used_h);
+            y += used_h + 8.0f;
+
+            gishur_box inb = {bx, y, bw - 84.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
+            dlg_emit_input_field(ui, elem++, &inb, 1,
+                                 "Pattern or path, e.g. .Trash-* or backups/old", bclip);
+            gishur_box addb = {bx + bw - 78.0f, y, 74.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
+            dlg_emit_btn(ui, elem++, &addb, "Add", true, false, bclip, DACT_SRC_EXCL_ADD, 0, 0, true);
+            y += 36.0f;
+
+            if (ipc == NULL || ipc->scan_excluded_dir_count == 0U) {
+                gishur_box emp = {bx, y + 4.0f, bw, 22.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_text(ui, elem++, &emp,
+                              "No excluded directories. All subdirectories will be scanned.",
+                              STYLE_SMALL, th->text_muted, false, false, bclip);
+                y += 30.0f;
+            } else {
+                for (size_t i = 0U; i < ipc->scan_excluded_dir_count; ++i) {
+                    const char *pat = ipc->scan_excluded_dirs[i];
+                    float rh = 28.0f;
+                    gishur_box rb = {bx, y, bw - 10.0f, rh, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_fill(ui, elem, &rb, 3.0f,
+                                  (i % 2U == 1U) ? th->row_alt : th->surface_content, bclip);
+                    mzt_emit_border(ui, elem, &rb, 3.0f, 1.0f, th->border_subtle, bclip);
+                    gishur_box tb = {bx + 8.0f, y, rb.width - 84.0f, rh, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_text(ui, elem, &tb, mzt_arena_ellipsize(ui, pat, tb.width, STYLE_SMALL),
+                                  STYLE_SMALL, th->text_primary, false, false, bclip);
+                    gishur_box rmb = {rb.x + rb.width - 70.0f, y + 3.0f, 64.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
+                    dlg_emit_btn(ui, elem++, &rmb, "Remove", false, false, bclip,
+                                 DACT_SRC_EXCL_REMOVE, (int)i, 0, true);
+                    y += rh + 3.0f;
+                }
+            }
+            if (src_notice[0] != '\0') {
+                y += 4.0f;
+                gishur_box sb = {bx, y, bw, 22.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_text(ui, elem++, &sb, mzt_arena_ellipsize(ui, src_notice, bw, STYLE_CAPTION),
+                              STYLE_CAPTION, src_err ? th->err_text : th->text_secondary, false, false, bclip);
+                y += 24.0f;
+            }
+            break;
+        }
+
         float used_h = 0.0f;
         dlg_emit_wrapped_2lines(
             ui, elem++, bx, y, bw,
@@ -3075,10 +3154,6 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             STYLE_SMALL, th->text_secondary, 17.0f, bclip, &used_h);
         y += used_h + 8.0f;
 
-        const char *src_notice = d->notice[0] != '\0' ? d->notice
-            : ((ipc != NULL && ipc->dialog_notice[0] != '\0') ? ipc->dialog_notice : "");
-        bool src_err = d->notice[0] != '\0' ? d->notice_is_error
-            : (ipc != NULL && ipc->dialog_notice_is_error);
         bool scan_paused = (ipc != NULL && !ipc->scan_running &&
                             ipc->scan_fill_paused && ipc->scan_pending_fill_count > 0);
         float add_h = d->src_add_open ? 36.0f : 0.0f;
@@ -5380,6 +5455,14 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         break;
     }
     case MZT_DLG_SOURCE_DIRS: {
+        if (d->src_tab == 1) {
+            gishur_box brst = {lx, fy, 116.0f, fh, gishur_attach_idx_invalid(), 0U};
+            dlg_emit_btn(ui, elem++, &brst, "Reset defaults", false, false, 0U,
+                         DACT_SRC_EXCL_RESET, 0, 0, false);
+            gishur_box bcls = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
+            dlg_emit_close_btn(ui, elem++, &bcls, "Close");
+            break;
+        }
         gishur_box badd = {lx, fy, 68.0f, fh, gishur_attach_idx_invalid(), 0U};
         dlg_emit_btn(ui, elem++, &badd, "Add...", false, d->src_add_open, 0U, DACT_SRC_TOGGLE_ADD, 0, 0, false);
         lx += 74.0f;
@@ -6172,6 +6255,56 @@ static void dlg_kb_assign(mzt_dialog_state *d, bool confirmed) {
     dlg_kb_cancel_capture(d);
 }
 
+static void dlg_src_excl_submit_add(mzt_ui *ui, mzt_ipc *ipc) {
+    mzt_dialog_state *d = &ui->dlg;
+    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    const char *raw = p6_text_input_text(&d->inputs[1]);
+    while (*raw == ' ' || *raw == '\t') ++raw;
+    size_t len = strlen(raw);
+    while (len > 0U && (raw[len - 1U] == ' ' || raw[len - 1U] == '\t')) --len;
+    if (len == 0U) {
+        cat_copy(d->notice, sizeof(d->notice), "Enter a directory name, glob, or relative path.");
+        d->notice_is_error = true;
+        return;
+    }
+    if (len >= 256U) len = 255U;
+    char trimmed[256];
+    memcpy(trimmed, raw, len);
+    trimmed[len] = '\0';
+
+    if (ipc == NULL || st == NULL) return;
+    for (size_t i = 0U; i < st->scan_excluded_dir_count; ++i) {
+        if (strcmp(st->scan_excluded_dirs[i], trimmed) == 0) {
+            p6_text_input_reset(&d->inputs[1]);
+            cat_copy(d->notice, sizeof(d->notice), "That exclusion pattern is already listed.");
+            d->notice_is_error = false;
+            return;
+        }
+    }
+    if (st->scan_excluded_dir_count >= 256U) {
+        cat_copy(d->notice, sizeof(d->notice), "Maximum of 256 excluded directories reached.");
+        d->notice_is_error = true;
+        return;
+    }
+    size_t next_count = st->scan_excluded_dir_count + 1U;
+    char (*next_dirs)[256] = (char (*)[256])calloc(next_count, sizeof(*next_dirs));
+    if (next_dirs == NULL) return;
+    for (size_t i = 0U; i < st->scan_excluded_dir_count; ++i) {
+        cat_copy(next_dirs[i], 256U, st->scan_excluded_dirs[i]);
+    }
+    cat_copy(next_dirs[st->scan_excluded_dir_count], 256U, trimmed);
+    d->notice_seen_rev = st->dialog_notice_rev;
+    if (mzt_ipc_library_scan_set_excluded_dirs(ipc, (const char (*)[256])next_dirs, next_count)) {
+        p6_text_input_reset(&d->inputs[1]);
+        cat_copy(d->notice, sizeof(d->notice), "Updating excluded directories...");
+        d->notice_is_error = false;
+    } else {
+        cat_copy(d->notice, sizeof(d->notice), "Could not update excluded directories.");
+        d->notice_is_error = true;
+    }
+    free(next_dirs);
+}
+
 static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_ipc *ipc, SDL_Window *win) {
     mzt_dialog_state *d = &ui->dlg;
     const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
@@ -6418,6 +6551,58 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
     case DACT_SRC_SELECT:
         d->src_selected_idx = h->index;
+        return true;
+    case DACT_SRC_TAB:
+        d->src_tab = h->index ? 1 : 0;
+        d->src_add_open = false;
+        d->scroll_y = 0.0;
+        d->max_scroll = 0.0;
+        mzt_smooth_cancel(&d->smooth);
+        mzt_dialogs_blur_inputs(ui);
+        mzt_sync_text_input_mode(ui, win);
+        if (d->src_tab == 1 && ipc != NULL && st != NULL &&
+            st->conn == MZT_CONN_CONNECTED && !st->scan_excluded_dirs_loaded) {
+            (void)mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_SCAN_CONFIG, "library-scan-config", "{}");
+        }
+        return true;
+    case DACT_SRC_EXCL_ADD:
+        dlg_src_excl_submit_add(ui, ipc);
+        return true;
+    case DACT_SRC_EXCL_REMOVE:
+        if (ipc != NULL && st != NULL && h->index >= 0 && (size_t)h->index < st->scan_excluded_dir_count) {
+            size_t next_count = st->scan_excluded_dir_count - 1U;
+            char (*next_dirs)[256] = next_count > 0U
+                ? (char (*)[256])calloc(next_count, sizeof(*next_dirs))
+                : NULL;
+            if (next_count == 0U || next_dirs != NULL) {
+                size_t out_i = 0U;
+                for (size_t i = 0U; i < st->scan_excluded_dir_count; ++i) {
+                    if ((int)i == h->index) continue;
+                    cat_copy(next_dirs[out_i++], 256U, st->scan_excluded_dirs[i]);
+                }
+                d->notice_seen_rev = st->dialog_notice_rev;
+                if (mzt_ipc_library_scan_set_excluded_dirs(ipc, (const char (*)[256])next_dirs, out_i)) {
+                    cat_copy(d->notice, sizeof(d->notice), "Updating excluded directories...");
+                    d->notice_is_error = false;
+                } else {
+                    cat_copy(d->notice, sizeof(d->notice), "Could not update excluded directories.");
+                    d->notice_is_error = true;
+                }
+                free(next_dirs);
+            }
+        }
+        return true;
+    case DACT_SRC_EXCL_RESET:
+        if (ipc != NULL) {
+            if (st != NULL) d->notice_seen_rev = st->dialog_notice_rev;
+            if (mzt_ipc_library_scan_reset_excluded_dirs(ipc)) {
+                cat_copy(d->notice, sizeof(d->notice), "Restoring default excluded directories...");
+                d->notice_is_error = false;
+            } else {
+                cat_copy(d->notice, sizeof(d->notice), "Could not restore default excluded directories.");
+                d->notice_is_error = true;
+            }
+        }
         return true;
     case DACT_SRC_TOGGLE_SCAN:
     case DACT_SRC_TOGGLE_LIB:
@@ -8108,18 +8293,22 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
                 const char *q = p6_text_input_text(&d->inputs[0]);
                 if (q[0] != '\0' && ipc != NULL) (void)mzt_ipc_semantic_search_query(ipc, q, 0);
             } else if (d->active == MZT_DLG_SOURCE_DIRS) {
-                const char *p = p6_text_input_text(&d->inputs[0]);
-                if (p[0] != '\0' && ipc != NULL) {
-                    const mzt_ipc_state *st_cur = mzt_ipc_get_state(ipc);
-                    if (st_cur != NULL) d->notice_seen_rev = st_cur->dialog_notice_rev;
-                    if (mzt_ipc_library_roots_add(ipc, p)) {
-                        p6_text_input_reset(&d->inputs[0]);
-                        d->src_add_open = false;
-                        cat_copy(d->notice, sizeof(d->notice), "Adding source directory...");
-                        d->notice_is_error = false;
-                    } else {
-                        cat_copy(d->notice, sizeof(d->notice), "Could not send add source directory request.");
-                        d->notice_is_error = true;
+                if (d->src_tab == 1 && i == 1) {
+                    dlg_src_excl_submit_add(ui, ipc);
+                } else if (i == 0) {
+                    const char *p = p6_text_input_text(&d->inputs[0]);
+                    if (p[0] != '\0' && ipc != NULL) {
+                        const mzt_ipc_state *st_cur = mzt_ipc_get_state(ipc);
+                        if (st_cur != NULL) d->notice_seen_rev = st_cur->dialog_notice_rev;
+                        if (mzt_ipc_library_roots_add(ipc, p)) {
+                            p6_text_input_reset(&d->inputs[0]);
+                            d->src_add_open = false;
+                            cat_copy(d->notice, sizeof(d->notice), "Adding source directory...");
+                            d->notice_is_error = false;
+                        } else {
+                            cat_copy(d->notice, sizeof(d->notice), "Could not send add source directory request.");
+                            d->notice_is_error = true;
+                        }
                     }
                 }
             } else if (d->active == MZT_DLG_PLAYLIST_IMPORT) {

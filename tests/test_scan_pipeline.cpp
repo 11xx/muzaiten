@@ -1,4 +1,5 @@
 #include "db/Database.h"
+#include "scanner/DirectoryExclusion.h"
 #include "scanner/DirectoryWalker.h"
 #include "scanner/LibraryScanner.h"
 #include "scanner/ScanDelivery.h"
@@ -42,6 +43,7 @@ private slots:
     void placeholderChunksFollowEnumeration_data();
     void placeholderChunksFollowEnumeration();
     void finishedWaitsForMissingRelease();
+    void directoryExclusionsSkipTrashCustomGlobsUnreadableAndRetire();
 
 private:
     static void writeWav(const QString &path, int sampleRate, int bitsPerSample, int channels, int frames);
@@ -563,6 +565,153 @@ void ScanPipelineTest::audioExtensionsAreSupported()
     QVERIFY(!LibraryScanner::isSupportedAudioFile(QStringLiteral("/music/example.mkv")));
     // Video containers stay out; MP4-family audio is reached through m4a/m4b.
     QVERIFY(!LibraryScanner::isSupportedAudioFile(QStringLiteral("/music/example.mp4")));
+}
+
+void ScanPipelineTest::directoryExclusionsSkipTrashCustomGlobsUnreadableAndRetire()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString root = tmp.filePath(QStringLiteral("library"));
+    const QString keepDir = root + QStringLiteral("/Artist/Album");
+    const QString trashUidDir = root + QStringLiteral("/.Trash-1000/files");
+    const QString trashDotDir = root + QStringLiteral("/.Trash");
+    const QString lostFoundDir = root + QStringLiteral("/lost+found");
+    const QString customGlobDir = root + QStringLiteral("/tmp-staging");
+    const QString archiveOldDir = root + QStringLiteral("/archive/old");
+    const QString nestedArchiveOldDir = root + QStringLiteral("/keep/archive/old");
+    for (const QString &d : {keepDir, trashUidDir, trashDotDir, lostFoundDir,
+                             customGlobDir, archiveOldDir, nestedArchiveOldDir}) {
+        QVERIFY(QDir().mkpath(d));
+    }
+
+    const QString keepWav = keepDir + QStringLiteral("/01.wav");
+    const QString trashUidWav = trashUidDir + QStringLiteral("/deleted.wav");
+    const QString trashDotWav = trashDotDir + QStringLiteral("/trash.wav");
+    const QString lostFoundWav = lostFoundDir + QStringLiteral("/orphan.wav");
+    const QString customGlobWav = customGlobDir + QStringLiteral("/wip.wav");
+    const QString archiveOldWav = archiveOldDir + QStringLiteral("/old.wav");
+    const QString nestedArchiveOldWav = nestedArchiveOldDir + QStringLiteral("/nested.wav");
+    for (const QString &f : {keepWav, trashUidWav, trashDotWav, lostFoundWav,
+                             customGlobWav, archiveOldWav, nestedArchiveOldWav}) {
+        writeWav(f, 44100, 16, 2, 32);
+    }
+
+    // 1. Default exclusions skip .Trash-1000, .Trash, and lost+found while indexing normal dirs.
+    {
+        Database db(QStringLiteral("excl-default-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        QVERIFY(db.open(tmp.filePath(QStringLiteral("default.sqlite"))));
+        ScanPipeline::Options opts;
+        opts.walkerThreads = 2;
+        opts.tagThreads = 2;
+        opts.lowPriority = false;
+        ScanPipeline scan(root, 0, {}, opts);
+        QSignalSpy warning(&scan, &ScanPipeline::enumerationIncomplete);
+        runPipeline(scan, db, /*ingestPlaceholders=*/true);
+        QCOMPARE(warning.count(), 0);
+
+        const auto fps = db.trackFingerprints().value();
+        QVERIFY(fps.contains(keepWav));
+        QVERIFY(fps.contains(customGlobWav));
+        QVERIFY(fps.contains(archiveOldWav));
+        QVERIFY(fps.contains(nestedArchiveOldWav));
+        QVERIFY(!fps.contains(trashUidWav));
+        QVERIFY(!fps.contains(trashDotWav));
+        QVERIFY(!fps.contains(lostFoundWav));
+    }
+
+    // 2. Custom glob (tmp-*) and root-relative path (archive/old, NOT keep/archive/old).
+    {
+        Database db(QStringLiteral("excl-custom-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        QVERIFY(db.open(tmp.filePath(QStringLiteral("custom.sqlite"))));
+        ScanPipeline::Options opts;
+        opts.walkerThreads = 2;
+        opts.tagThreads = 2;
+        opts.lowPriority = false;
+        opts.excludedDirectories = muzaiten::scanner::defaultExcludedDirectories();
+        opts.excludedDirectories.push_back(" tmp-* ");
+        opts.excludedDirectories.push_back("/archive/old/");
+        ScanPipeline scan(root, 0, {}, opts);
+        runPipeline(scan, db, /*ingestPlaceholders=*/true);
+
+        const auto fps = db.trackFingerprints().value();
+        QVERIFY(fps.contains(keepWav));
+        QVERIFY(fps.contains(nestedArchiveOldWav));
+        QVERIFY(!fps.contains(customGlobWav));
+        QVERIFY(!fps.contains(archiveOldWav));
+        QVERIFY(!fps.contains(trashUidWav));
+    }
+
+    // 3. Explicit empty list override scans .Trash-1000 and all system dirs.
+    {
+        Database db(QStringLiteral("excl-empty-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        QVERIFY(db.open(tmp.filePath(QStringLiteral("empty.sqlite"))));
+        ScanPipeline::Options opts;
+        opts.walkerThreads = 2;
+        opts.tagThreads = 2;
+        opts.lowPriority = false;
+        opts.excludedDirectories = {};
+        ScanPipeline scan(root, 0, {}, opts);
+        runPipeline(scan, db, /*ingestPlaceholders=*/true);
+
+        const auto fps = db.trackFingerprints().value();
+        QVERIFY(fps.contains(keepWav));
+        QVERIFY(fps.contains(trashUidWav));
+        QVERIFY(fps.contains(trashDotWav));
+        QVERIFY(fps.contains(lostFoundWav));
+        QVERIFY(fps.contains(customGlobWav));
+        QVERIFY(fps.contains(archiveOldWav));
+    }
+
+    // 4. Rescan after adding a directory to excludedDirectories retires previously indexed tracks inside it.
+    {
+        Database db(QStringLiteral("excl-retire-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        QVERIFY(db.open(tmp.filePath(QStringLiteral("retire.sqlite"))));
+        ScanPipeline::Options opts;
+        opts.walkerThreads = 2;
+        opts.tagThreads = 2;
+        opts.lowPriority = false;
+        ScanPipeline initial(root, 0, {}, opts);
+        runPipeline(initial, db, /*ingestPlaceholders=*/true);
+        QVERIFY(db.trackFingerprints().value().contains(archiveOldWav));
+
+        opts.excludedDirectories.push_back("archive/old");
+        ScanPipeline rescan(root, 0, db.trackFingerprints().value(), opts);
+        QStringList retired;
+        QSignalSpy warning(&rescan, &ScanPipeline::enumerationIncomplete);
+        connect(&rescan, &ScanPipeline::missingReady, this, [&](const QStringList &paths) {
+            retired.append(paths);
+        });
+        runPipeline(rescan, db, /*ingestPlaceholders=*/true);
+        QCOMPARE(warning.count(), 0);
+        QVERIFY(retired.contains(archiveOldWav));
+        QVERIFY(!retired.contains(keepWav));
+        QVERIFY(!retired.contains(nestedArchiveOldWav));
+    }
+
+    // 5. Unreadable 0000-mode excluded directory does NOT trip enumerationIncomplete.
+    if (geteuid() != 0) {
+        const QString lockedTrash = root + QStringLiteral("/.Trash-1000");
+        const auto restore = qScopeGuard([&] {
+            QFile::setPermissions(lockedTrash,
+                                  QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        });
+        QVERIFY(QFile::setPermissions(lockedTrash, {}));
+
+        Database db(QStringLiteral("excl-locked-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        QVERIFY(db.open(tmp.filePath(QStringLiteral("locked_trash.sqlite"))));
+        ScanPipeline::Options opts;
+        opts.walkerThreads = 2;
+        opts.tagThreads = 2;
+        opts.lowPriority = false;
+        ScanPipeline scan(root, 0, {}, opts);
+        QSignalSpy warning(&scan, &ScanPipeline::enumerationIncomplete);
+        runPipeline(scan, db, /*ingestPlaceholders=*/true);
+        QCOMPARE(warning.count(), 0);
+
+        const auto fps = db.trackFingerprints().value();
+        QVERIFY(fps.contains(keepWav));
+        QVERIFY(!fps.contains(trashUidWav));
+    }
 }
 
 QTEST_MAIN(ScanPipelineTest)

@@ -2101,8 +2101,101 @@ static bool smoke_artwork_core_evidence(mzt_renderer *rnd) {
         "]}";
     if (!smoke_peer_send_and_poll(peer, ipc, ready_push)) goto done;
     const mzt_art_entry *e1 = mzt_ipc_artwork_entry(st, "trk_core_1");
-    ok = (e1 != NULL && e1->status == MZT_ART_DEFINITIVE_MISS &&
-          e1->palette_rgb >= 0 && e1->placeholder_len == 18U);
+    if (e1 == NULL || e1->status != MZT_ART_DEFINITIVE_MISS ||
+        e1->palette_rgb < 0 || e1->placeholder_len != 18U) {
+        goto done;
+    }
+
+    /* 5. artwork-sync dedupe by key, hash stability across PENDING->READY, resident content_id, transient-miss backoff */
+    {
+        mzt_art_sync_set aset;
+        memset(&aset, 0, sizeof(aset));
+        mzt_art_sync_item trk_it;
+        memset(&trk_it, 0, sizeof(trk_it));
+        snprintf(trk_it.key, sizeof(trk_it.key), "local:dirhash1");
+        trk_it.source = MZT_ART_SRC_LOCAL;
+        trk_it.priority = MZT_ART_PRIO_VIEWPORT;
+        trk_it.tier = 64;
+        trk_it.file_path = "/music/a/01.flac";
+        trk_it.recording_id = "rec_dup";
+        trk_it.prefer_release = false;
+
+        mzt_art_sync_item alb_it;
+        memset(&alb_it, 0, sizeof(alb_it));
+        snprintf(alb_it.key, sizeof(alb_it.key), "local:dirhash1");
+        alb_it.source = MZT_ART_SRC_LOCAL;
+        alb_it.priority = MZT_ART_PRIO_PREFETCH;
+        alb_it.tier = 256;
+        alb_it.directory = "/music/a";
+        alb_it.release_id = "rel_dup";
+        alb_it.prefer_release = true;
+
+        mzt_art_sync_item pref_it;
+        memset(&pref_it, 0, sizeof(pref_it));
+        snprintf(pref_it.key, sizeof(pref_it.key), "local:prefetch1");
+        pref_it.source = MZT_ART_SRC_LOCAL;
+        pref_it.priority = MZT_ART_PRIO_PREFETCH;
+        pref_it.tier = 256;
+        pref_it.directory = "/music/b";
+
+        mzt_art_sync_add(&aset, st, &trk_it, 1000.0, false);
+        mzt_art_sync_add(&aset, st, &alb_it, 1000.0, false);
+        if (aset.count != 1U || aset.items[0].tier != 256 ||
+            aset.items[0].priority != MZT_ART_PRIO_VIEWPORT ||
+            !aset.items[0].prefer_release || aset.items[0].resident ||
+            aset.items[0].recording_id == NULL || strcmp(aset.items[0].recording_id, "rec_dup") != 0 ||
+            aset.items[0].release_id == NULL || strcmp(aset.items[0].release_id, "rel_dup") != 0 ||
+            aset.items[0].directory == NULL || strcmp(aset.items[0].directory, "/music/a") != 0) {
+            goto done;
+        }
+        mzt_art_sync_add(&aset, st, &pref_it, 1000.0, false);
+        if (aset.count != 2U) goto done;
+        uint64_t h_before = mzt_art_sync_hash(&aset, 120);
+
+        if (!mzt_ipc_artwork_apply_result_ex(ipc, "local:dirhash1", "local:dirhash1", "ready", true,
+                                             "/tmp/mzt_smoke_art_a.png", 256, 256, "cid_dirhash1",
+                                             256, true, 0x112233, 1010.0) ||
+            !mzt_ipc_artwork_apply_result_ex(ipc, "local:prefetch1", "local:prefetch1", "ready", true,
+                                             "/tmp/mzt_smoke_art_b.png", 256, 256, "cid_prefetch1",
+                                             256, true, 0x445566, 1010.0)) {
+            goto done;
+        }
+        mzt_art_sync_set aset2;
+        memset(&aset2, 0, sizeof(aset2));
+        mzt_art_sync_add(&aset2, st, &trk_it, 1020.0, false);
+        mzt_art_sync_add(&aset2, st, &alb_it, 1020.0, false);
+        mzt_art_sync_add(&aset2, st, &pref_it, 1020.0, false);
+        if (aset2.count != 2U || !aset2.items[0].resident || !aset2.items[1].resident ||
+            mzt_art_sync_hash(&aset2, 120) != h_before) {
+            goto done;
+        }
+        if (!mzt_ipc_artwork_sync(ipc, 120, &aset2.items[0], 1U)) goto done;
+        (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+        if (strstr(wire, "\"resident\":true") == NULL ||
+            strstr(wire, "\"content_id\":\"cid_dirhash1\"") == NULL) {
+            goto done;
+        }
+
+        if (!mzt_ipc_artwork_apply_result_ex(ipc, "local:tmiss1", "local:tmiss1", "transient_missing", false,
+                                             "", 0, 0, "", 0, false, -1, 1000.0)) {
+            goto done;
+        }
+        mzt_art_sync_item tm_it;
+        memset(&tm_it, 0, sizeof(tm_it));
+        snprintf(tm_it.key, sizeof(tm_it.key), "local:tmiss1");
+        tm_it.source = MZT_ART_SRC_LOCAL;
+        tm_it.priority = MZT_ART_PRIO_VIEWPORT;
+        tm_it.tier = 256;
+        tm_it.directory = "/music/c";
+
+        mzt_art_sync_set aset_tm;
+        memset(&aset_tm, 0, sizeof(aset_tm));
+        mzt_art_sync_add(&aset_tm, st, &tm_it, 1100.0, false);
+        if (aset_tm.count != 0U) goto done;
+        mzt_art_sync_add(&aset_tm, st, &tm_it, 6100.0, false);
+        if (aset_tm.count != 1U || !aset_tm.items[0].force_check) goto done;
+    }
+    ok = true;
 done:
     if (peer >= 0) close(peer);
     mzt_ipc_destroy(ipc);
@@ -4007,6 +4100,17 @@ static bool smoke_s3d_indicators_pickers_tooltips(mzt_renderer *rnd) {
     if (!smoke_reply(peer, ipc, smoke_command_id(wire, "extension-catalogue-open"),
         "\"ok\":true,\"route_id\":\"reports\",\"extension_id\":\"fixture\",\"destination\":\"home\"") ||
         !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        smoke_frame_has_text(&frame, ID_S3D_CATALOGUE, "Manage reports") ||
+        !ui->catalogue_notice_pending) goto done;
+    ui->catalogue_notice_since_ms -= 100.0;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        smoke_frame_has_text(&frame, ID_S3D_CATALOGUE, "Manage reports") ||
+        !ui->catalogue_notice_pending) goto done;
+    ui->catalogue_notice_since_ms -= 2000.0;
+    if (!mzt_ui_tick(ui, mzt_now_ms()) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        ui->catalogue_notice_pending ||
+        !smoke_frame_has_text(&frame, ID_S3D_CATALOGUE, "Manage reports") ||
         !smoke_click_label(ui, ipc, &frame, "Manage reports") || ui->active_sheet != MZT_SHEET_AUTH ||
         ui->ext_mgr_selected != 1 || !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
         !smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, "original account unknown") ||
@@ -8790,6 +8894,88 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                                     "smoke-layout: r5(10) paused Source Dirs failed (txt=%d res=%d dis=%d em=%d)\n",
                                     has_paused_txt ? 1 : 0, has_resume_btn ? 1 : 0,
                                     has_discard_btn ? 1 : 0, no_emdash ? 1 : 0);
+                            r5_ok = false;
+                        }
+                    }
+                    /* Verify Excluded directories tab renders defaults, adds, removes, resets with zero overlaps. */
+                    if (r5_ok) {
+                        (void)mzt_ui_build_frame(ui, width, height, rst, rnd, &uf);
+                        bool clicked_tab = false;
+                        for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                            if (ui->dlg.hits[hi].kind == MZT_DHIT_TAB && ui->dlg.hits[hi].index == 1) {
+                                gishur_box tb = ui->dlg.hits[hi].rect;
+                                send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, tb.x + 8.0f, tb.y + 8.0f, 1);
+                                clicked_tab = true;
+                                break;
+                            }
+                        }
+                        bool excl_built = clicked_tab && ui->dlg.src_tab == 1 &&
+                                          mzt_ui_build_frame(ui, width, height, rst, rnd, &uf) &&
+                                          mzt_renderer_draw(rnd, &uf, false, true);
+                        bool has_def = excl_built && rst->scan_excluded_dir_count == 11U &&
+                                       smoke_frame_has_text(&uf, 0U, ".Trash-*") &&
+                                       !smoke_frame_has_text(&uf, 0U, "\xE2\x80\x94");
+                        bool geom_ok = has_def && ui->dlg.hit_count > 0;
+                        const gishur_box ecr = ui->dlg.card_rect;
+                        for (int hi = 0; geom_ok && hi < ui->dlg.hit_count; ++hi) {
+                            const gishur_box ha = ui->dlg.hits[hi].rect;
+                            if (ha.x < ecr.x - 1.0f || ha.y < ecr.y - 1.0f ||
+                                (ha.x + ha.width) > (ecr.x + ecr.width) + 1.0f ||
+                                (ha.y + ha.height) > (ecr.y + ecr.height) + 1.0f) {
+                                geom_ok = false;
+                                break;
+                            }
+                            for (int hj = hi + 1; hj < ui->dlg.hit_count; ++hj) {
+                                const gishur_box hb = ui->dlg.hits[hj].rect;
+                                if (ha.x < hb.x + hb.width - 0.5f && ha.x + ha.width > hb.x + 0.5f &&
+                                    ha.y < hb.y + hb.height - 0.5f && ha.y + ha.height > hb.y + 0.5f) {
+                                    geom_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        bool add_ok = false, rm_ok = false, reset_ok = false;
+                        if (geom_ok) {
+                            (void)p6_text_input_set_text(&ui->dlg.inputs[1], "backups/old");
+                            for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                                if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN &&
+                                    strcmp(ui->dlg.hits[hi].label, "Add") == 0) {
+                                    gishur_box ab = ui->dlg.hits[hi].rect;
+                                    send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, ab.x + 8.0f, ab.y + 8.0f, 1);
+                                    break;
+                                }
+                            }
+                            add_ok = (rst->scan_excluded_dir_count == 12U &&
+                                      strcmp(rst->scan_excluded_dirs[11], "backups/old") == 0);
+                            (void)mzt_ui_build_frame(ui, width, height, rst, rnd, &uf);
+                            for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                                if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN &&
+                                    strcmp(ui->dlg.hits[hi].label, "Remove") == 0) {
+                                    gishur_box rb = ui->dlg.hits[hi].rect;
+                                    send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, rb.x + 8.0f, rb.y + 8.0f, 1);
+                                    break;
+                                }
+                            }
+                            rm_ok = (rst->scan_excluded_dir_count == 11U &&
+                                     strcmp(rst->scan_excluded_dirs[0], ".Trash-*") == 0);
+                            (void)mzt_ui_build_frame(ui, width, height, rst, rnd, &uf);
+                            for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                                if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN &&
+                                    strcmp(ui->dlg.hits[hi].label, "Reset defaults") == 0) {
+                                    gishur_box rsb = ui->dlg.hits[hi].rect;
+                                    send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, rsb.x + 8.0f, rsb.y + 8.0f, 1);
+                                    break;
+                                }
+                            }
+                            reset_ok = (rst->scan_excluded_dir_count == 11U &&
+                                        strcmp(rst->scan_excluded_dirs[0], ".Trash") == 0 &&
+                                        strcmp(rst->scan_excluded_dirs[1], ".Trash-*") == 0);
+                        }
+                        if (!geom_ok || !add_ok || !rm_ok || !reset_ok) {
+                            fprintf(stderr,
+                                    "smoke-layout: r5(10) Excluded dirs tab failed (geom=%d add=%d rm=%d reset=%d count=%zu)\n",
+                                    geom_ok ? 1 : 0, add_ok ? 1 : 0, rm_ok ? 1 : 0, reset_ok ? 1 : 0,
+                                    rst->scan_excluded_dir_count);
                             r5_ok = false;
                         }
                     }

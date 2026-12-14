@@ -4,6 +4,7 @@
 #include "core/Track.h"
 #include "core/TrackFingerprint.h"
 #include "domain/binding/FileContentProof.h"
+#include "scanner/DirectoryExclusion.h"
 #include "scanner/DirectoryWalker.h"
 #include "domain/FilePlacements.h"
 
@@ -51,6 +52,7 @@ public:
         bool forceFullRescan = false;  // ignore fingerprint skip, re-read everything
         bool guessPlaceholders = false;  // fill placeholder artist/album/title from the path
         Profile profile = Profile::Balanced;
+        std::vector<std::string> excludedDirectories = muzaiten::scanner::defaultExcludedDirectories();
         // When set, each emitted batch waits
         // for the receiver's release of the previous one; tag reads wait for
         // the last placeholder chunk and finished for the last release. A

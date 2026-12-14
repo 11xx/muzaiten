@@ -4,6 +4,7 @@
 #include "core/Playlist.h"
 #include "core/RuntimeIdentity.h"
 #include "core/Track.h"
+#include "domain/CoreStore.h"
 #include "domain/DomainCommands.h"
 #include "extensions/ExtensionArtwork.h"
 #include "extensions/ExtensionCatalogue.h"
@@ -306,6 +307,8 @@ private:
     bool hasPendingOrActiveHighPriorityArtworkSync() const;
     void syncArtworkSyncDwellTimer();
     void cleanupClientArtworkSync(quint64 clientId);
+    muzaiten::domain::CoreStore *ensureArtworkSyncCoreReader();
+    void resetArtworkSyncCoreReader();
 
     CoreArtworkLookup resolveArtworkViaCore(muzaiten::domain::CoreStore *coreReader,
                                             const QString &recordingId,
@@ -589,6 +592,9 @@ private:
     QHash<quint64, ClientArtworkSyncState> m_artworkSyncClients;
     QTimer *m_artworkSyncDwellTimer = nullptr;
     QTimer *m_artworkReadyCoalesceTimer = nullptr;
+    std::optional<muzaiten::domain::CoreStore> m_artworkSyncCoreReader;
+    QString m_artworkSyncCoreFilePath;
+    std::string m_artworkSyncCoreGeneration;
 
     // Bounded low-priority post-delivery artwork signing & batched Core crystallization.
     static constexpr std::size_t kMaxArtworkSignQueue = 256;

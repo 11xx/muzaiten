@@ -1731,6 +1731,7 @@ RuntimeIpcV2::~RuntimeIpcV2()
     if (m_artworkSyncDwellTimer != nullptr) m_artworkSyncDwellTimer->stop();
     if (m_artworkReadyCoalesceTimer != nullptr) m_artworkReadyCoalesceTimer->stop();
     shutdownArtworkSigning();
+    resetArtworkSyncCoreReader();
     m_artworkSyncClients.clear();
     m_legacyArtworkDedupCounts.clear();
     cancelAllSignIns();
@@ -2460,6 +2461,7 @@ void RuntimeIpcV2::wireSignals()
 
 void RuntimeIpcV2::onCoreCatalogueBound()
 {
+    resetArtworkSyncCoreReader();
     m_playlistHistory.clear();
     m_playlistImportPreviews.clear();
     // DomainCoordinator holds a single observer slot per change category;
@@ -2510,6 +2512,7 @@ void RuntimeIpcV2::beginShutdown(std::function<void()> done)
     if (m_artworkSyncDwellTimer != nullptr) m_artworkSyncDwellTimer->stop();
     if (m_artworkReadyCoalesceTimer != nullptr) m_artworkReadyCoalesceTimer->stop();
     shutdownArtworkSigning();
+    resetArtworkSyncCoreReader();
     m_artworkSyncClients.clear();
     m_legacyArtworkDedupCounts.clear();
     if (m_artworkStore) {
@@ -4713,6 +4716,8 @@ QJsonObject RuntimeIpcV2::handleLibraryScanConfig(const QJsonObject &args)
     if (!m_core.m_state) return makeError(QStringLiteral("Runtime settings are unavailable"));
     const auto profile = args.value(QStringLiteral("power"));
     const auto placeholders = args.value(QStringLiteral("show_placeholders"));
+    const auto excludedDirs = args.value(QStringLiteral("excluded_directories"));
+    const auto resetExcluded = args.value(QStringLiteral("reset_excluded_directories"));
     if (!profile.isUndefined() && profile != QLatin1String("background")
         && profile != QLatin1String("balanced") && profile != QLatin1String("turbo")) {
         return makeError(QStringLiteral("Choose Background, Balanced, or Turbo"), QStringLiteral("invalid-request"));
@@ -4720,15 +4725,39 @@ QJsonObject RuntimeIpcV2::handleLibraryScanConfig(const QJsonObject &args)
     if (!placeholders.isUndefined() && !placeholders.isBool()) {
         return makeError(QStringLiteral("show_placeholders must be a boolean"), QStringLiteral("invalid-request"));
     }
+    if (!resetExcluded.isUndefined() && !resetExcluded.isBool()) {
+        return makeError(QStringLiteral("reset_excluded_directories must be a boolean"), QStringLiteral("invalid-request"));
+    }
+    std::vector<std::string> parsedExcluded;
+    if (!excludedDirs.isUndefined()) {
+        if (!excludedDirs.isArray()) {
+            return makeError(QStringLiteral("excluded_directories must be an array of strings"), QStringLiteral("invalid-request"));
+        }
+        const QJsonArray arr = excludedDirs.toArray();
+        parsedExcluded.reserve(static_cast<std::size_t>(arr.size()));
+        for (const QJsonValue &entry : arr) {
+            if (!entry.isString()) {
+                return makeError(QStringLiteral("excluded_directories entries must be strings"), QStringLiteral("invalid-request"));
+            }
+            parsedExcluded.push_back(entry.toString().toUtf8().toStdString());
+        }
+    }
     const auto profileKey = QStringLiteral("scan.profile");
     const auto guessedKey = QStringLiteral("scan.guessedPlaceholders");
+    const bool doResetExcluded = resetExcluded.toBool(false);
     if (!profile.isUndefined()) m_core.m_state->setSetting(profileKey, profile.toString());
     if (!placeholders.isUndefined()) m_core.m_state->setSetting(guessedKey, placeholders.toBool() ? QStringLiteral("1") : QStringLiteral("0"));
+    if (doResetExcluded) {
+        ScanService::resetExcludedDirectories(*m_core.m_state);
+    } else if (!excludedDirs.isUndefined()) {
+        ScanService::saveExcludedDirectories(*m_core.m_state, parsedExcluded);
+    }
     const QJsonObject config{
         {QStringLiteral("power"), m_core.m_state->setting(profileKey, QStringLiteral("balanced"))},
         {QStringLiteral("show_placeholders"), m_core.m_state->setting(guessedKey, QStringLiteral("0")) == QLatin1String("1")},
+        {QStringLiteral("excluded_directories"), ScanService::excludedDirectoriesJson(*m_core.m_state)},
     };
-    if (!profile.isUndefined() || !placeholders.isUndefined()) {
+    if (!profile.isUndefined() || !placeholders.isUndefined() || doResetExcluded || !excludedDirs.isUndefined()) {
         publishDomainEvent(QStringLiteral("library"), {QStringLiteral("scan_config")},
                            {{QStringLiteral("scan_config"), config}});
     }
@@ -5951,7 +5980,7 @@ void RuntimeIpcV2::onCatalogueArtworkUpdated(ExtensionArtwork::RouteImage update
     std::memcpy(raw.data(), update.encoded.constData(), raw.size());
     const QString shaHex = (update.sha256.size() == 32)
         ? QString::fromLatin1(update.sha256.toHex())
-        : req.sha256;
+        : (req.tier > 0 && req.tier < 1200 ? QString{} : req.sha256);
     ingestExtensionArtworkBytes(std::move(req), std::move(raw), shaHex);
 }
 
@@ -5995,7 +6024,7 @@ Async::RequestId RuntimeIpcV2::resolveExtensionArtworkViaHelper(PendingExtension
             std::memcpy(raw.data(), verified.encoded.constData(), raw.size());
             const QString shaHex = (verified.sha256.size() == 32)
                 ? QString::fromLatin1(verified.sha256.toHex())
-                : req.sha256;
+                : (req.tier > 0 && req.tier < 1200 ? QString{} : req.sha256);
             guard->ingestExtensionArtworkBytes(std::move(req), std::move(raw), shaHex);
         },
         sha256, tier, highPriority);
@@ -6616,28 +6645,29 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
     std::vector<std::pair<std::string, int>> localTouches;
     std::vector<std::pair<std::string, int>> extTouches;
     QVector<DroppedArtworkSyncJob> droppedJobs;
-    std::optional<muzaiten::domain::CoreStore> coreReader;
-    bool coreReaderAttempted = false;
     auto getCoreReader = [&]() -> muzaiten::domain::CoreStore * {
-        if (!coreReaderAttempted) {
-            coreReaderAttempted = true;
-            if (m_core.m_selectedHistory) {
-                if (auto opened = muzaiten::domain::CoreStore::openReusableReader(
-                        m_core.m_selectedHistory->corePath())) {
-                    coreReader.emplace(std::move(*opened));
-                }
-            }
-        }
-        return coreReader ? &*coreReader : nullptr;
+        return ensureArtworkSyncCoreReader();
     };
+
+    struct ParsedSyncEntry {
+        ArtworkSyncItem item;
+        bool isCoreKey = false;
+        bool invalidCurrent = false;
+        bool staleCatalogueHandle = false;
+    };
+    QVector<ParsedSyncEntry> mergedEntries;
+    mergedEntries.reserve(static_cast<int>(itemCount));
+    QHash<QString, qsizetype> mergedIndexByKey;
+    mergedIndexByKey.reserve(static_cast<int>(itemCount));
 
     for (qsizetype i = 0; i < itemCount; ++i) {
         if (!itemsArr.at(i).isObject()) continue;
         const QJsonObject obj = itemsArr.at(i).toObject();
         const QString key = obj.value(QStringLiteral("key")).toString();
-        if (key.isEmpty() || newDesired.contains(key)) continue;
+        if (key.isEmpty()) continue;
 
-        ArtworkSyncItem item;
+        ParsedSyncEntry parsed;
+        ArtworkSyncItem &item = parsed.item;
         item.key = key;
         item.source = obj.value(QStringLiteral("source")).toString().trimmed().toLower();
         item.resident = obj.value(QStringLiteral("resident")).toBool(false);
@@ -6656,8 +6686,8 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
         item.listingId = obj.value(QStringLiteral("listing_id")).toString().trimmed();
         item.preferRelease = obj.value(QStringLiteral("prefer_release")).toBool(true);
 
-        const bool isCoreKey = key.startsWith(QLatin1String("core:"));
-        if (isCoreKey) {
+        parsed.isCoreKey = key.startsWith(QLatin1String("core:"));
+        if (parsed.isCoreKey) {
             const QString coreId = key.mid(5).trimmed();
             if (item.recordingId.isEmpty() && coreId.startsWith(QLatin1String("recording_"))) {
                 item.recordingId = coreId;
@@ -6670,12 +6700,11 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
         const QUuid routeId = QUuid::fromString(obj.value(QStringLiteral("route_id")).toString());
         const QUuid artworkHandle = QUuid::fromString(obj.value(QStringLiteral("artwork_handle")).toString());
 
-        bool invalidCurrent = false;
         if (item.source == QLatin1String("current")) {
             item.isCurrentTrack = true;
             const Track cur = m_core.m_player ? m_core.m_player->currentTrack() : Track{};
             if (cur.path.isEmpty()) {
-                invalidCurrent = true;
+                parsed.invalidCurrent = true;
             } else {
                 item.currentTrackIdentity = artworkKeyForTrack(cur);
                 if (cur.localCatalogue) {
@@ -6701,7 +6730,7 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
                 }
             }
         } else if (item.source.isEmpty()) {
-            if (isCoreKey) {
+            if (parsed.isCoreKey) {
                 item.source = QStringLiteral("core");
             } else {
                 item.source = (!item.extensionId.isEmpty() || !item.artworkRef.isEmpty() || !artworkHandle.isNull())
@@ -6719,11 +6748,6 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
             || obj.value(QStringLiteral("now_playing")).toBool(false);
         item.tier = ArtworkSizing::canonicalTier(requestedPx, item.allowNowPlaying1024);
 
-        // Preserve firstSeenMs from previous desired entry so smooth scrolling never resets dwell.
-        const auto prevIt = oldDesired.find(key);
-        const bool hadPrev = (prevIt != oldDesired.end());
-        const qint64 firstSeenMs = hadPrev ? prevIt->firstSeenMs : nowMs;
-
         if (item.source == QLatin1String("local")) {
             if (!item.directory.isEmpty() && item.filePath == item.directory) {
                 item.filePath.clear();
@@ -6739,7 +6763,6 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
         }
 
         // Resolve catalogue handle metadata when provided for extension items.
-        bool staleCatalogueHandle = false;
         if (item.source == QLatin1String("extension") && !artworkHandle.isNull()) {
             const auto route = m_catalogueRoutes.constFind(routeId);
             const bool hasExplicitDetail = obj.contains(QStringLiteral("detail"));
@@ -6748,14 +6771,14 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
                 ? static_cast<quint64>(std::max<qint64>(0, obj.value(QStringLiteral("serial")).toInteger(0)))
                 : 0;
             if (route == m_catalogueRoutes.cend() || !route->lastSession || route->clientId != clientId) {
-                staleCatalogueHandle = true;
+                parsed.staleCatalogueHandle = true;
             } else {
                 const auto *found = (hasExplicitDetail && !explicitDetail) ? nullptr : route->artwork(artworkHandle, true);
                 const bool matchedDetail = (found != nullptr);
                 if (!found && (!hasExplicitDetail || !explicitDetail)) found = route->artwork(artworkHandle, false);
                 const quint64 matchedSerial = matchedDetail ? route->lastDetailSerial : route->lastPageSerial;
                 if (!found || !matchedSerial || (explicitSerial && explicitSerial != matchedSerial)) {
-                    staleCatalogueHandle = true;
+                    parsed.staleCatalogueHandle = true;
                 } else {
                     item.routeId = routeId;
                     item.artworkHandle = artworkHandle;
@@ -6768,6 +6791,82 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
                 }
             }
         }
+
+        if (const auto existingIt = mergedIndexByKey.constFind(key); existingIt != mergedIndexByKey.cend()) {
+            auto &existing = mergedEntries[existingIt.value()];
+            existing.item.tier = std::max(existing.item.tier, item.tier);
+            existing.item.allowNowPlaying1024 = existing.item.allowNowPlaying1024 || item.allowNowPlaying1024;
+            if (static_cast<std::uint8_t>(item.priority) < static_cast<std::uint8_t>(existing.item.priority)) {
+                existing.item.priority = item.priority;
+            }
+            existing.item.isCurrentTrack = existing.item.isCurrentTrack || item.isCurrentTrack;
+            if (existing.item.currentTrackIdentity.isEmpty() && !item.currentTrackIdentity.isEmpty()) {
+                existing.item.currentTrackIdentity = item.currentTrackIdentity;
+            }
+            existing.item.forceCheck = existing.item.forceCheck || item.forceCheck;
+            existing.item.resident = existing.item.resident && item.resident;
+            if (existing.item.recordingId.isEmpty() && !item.recordingId.isEmpty()) {
+                existing.item.recordingId = item.recordingId;
+            }
+            if (existing.item.releaseId.isEmpty() && !item.releaseId.isEmpty()) {
+                existing.item.releaseId = item.releaseId;
+            }
+            if (existing.item.listingId.isEmpty() && !item.listingId.isEmpty()) {
+                existing.item.listingId = item.listingId;
+            }
+            if (existing.item.filePath.isEmpty() && !item.filePath.isEmpty()) {
+                existing.item.filePath = item.filePath;
+            }
+            if (existing.item.directory.isEmpty() && !item.directory.isEmpty()) {
+                existing.item.directory = item.directory;
+            }
+            if (existing.item.contentId.isEmpty() && !item.contentId.isEmpty()) {
+                existing.item.contentId = item.contentId;
+            }
+            if (existing.item.extensionId.isEmpty() && !item.extensionId.isEmpty()) {
+                existing.item.extensionId = item.extensionId;
+            }
+            if (existing.item.connectionId.isEmpty() && !item.connectionId.isEmpty()) {
+                existing.item.connectionId = item.connectionId;
+            }
+            if (existing.item.artworkRef.isEmpty() && !item.artworkRef.isEmpty()) {
+                existing.item.artworkRef = item.artworkRef;
+            }
+            if (existing.item.sha256.isEmpty() && !item.sha256.isEmpty()) {
+                existing.item.sha256 = item.sha256;
+            }
+            if (existing.item.artworkHandle.isNull() && !item.artworkHandle.isNull()) {
+                existing.item.routeId = item.routeId;
+                existing.item.artworkHandle = item.artworkHandle;
+                existing.item.catalogueSerial = item.catalogueSerial;
+                existing.item.catalogueDetail = item.catalogueDetail;
+                existing.staleCatalogueHandle = parsed.staleCatalogueHandle;
+            }
+            if ((existing.item.source == QLatin1String("core") || existing.invalidCurrent)
+                && !parsed.invalidCurrent
+                && (item.source == QLatin1String("local") || item.source == QLatin1String("extension"))) {
+                existing.item.source = item.source;
+                existing.invalidCurrent = false;
+                existing.staleCatalogueHandle = parsed.staleCatalogueHandle;
+            }
+            continue;
+        }
+
+        mergedIndexByKey.insert(key, mergedEntries.size());
+        mergedEntries.push_back(std::move(parsed));
+    }
+
+    for (ParsedSyncEntry &parsed : mergedEntries) {
+        ArtworkSyncItem item = std::move(parsed.item);
+        const QString key = item.key;
+        const bool isCoreKey = parsed.isCoreKey;
+        const bool invalidCurrent = parsed.invalidCurrent;
+        const bool staleCatalogueHandle = parsed.staleCatalogueHandle;
+
+        // Preserve firstSeenMs from previous desired entry so smooth scrolling never resets dwell.
+        const auto prevIt = oldDesired.find(key);
+        const bool hadPrev = (prevIt != oldDesired.end());
+        const qint64 firstSeenMs = hadPrev ? prevIt->firstSeenMs : nowMs;
 
         if (item.source == QLatin1String("local")) {
             item.negativeCacheKey = localArtworkNegativeKey(item.directory, item.filePath, item.tier);
@@ -7155,6 +7254,35 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
     };
 }
 
+muzaiten::domain::CoreStore *RuntimeIpcV2::ensureArtworkSyncCoreReader()
+{
+    if (m_shuttingDown || !m_core.m_selectedHistory) {
+        resetArtworkSyncCoreReader();
+        return nullptr;
+    }
+    const auto corePath = m_core.m_selectedHistory->corePath();
+    const QString targetFile = corePath.filePath();
+    const std::string targetGen = corePath.generationId().text();
+    if (!m_artworkSyncCoreReader
+        || m_artworkSyncCoreFilePath != targetFile
+        || m_artworkSyncCoreGeneration != targetGen) {
+        resetArtworkSyncCoreReader();
+        if (auto opened = muzaiten::domain::CoreStore::openReusableReader(corePath)) {
+            m_artworkSyncCoreReader.emplace(std::move(*opened));
+            m_artworkSyncCoreFilePath = targetFile;
+            m_artworkSyncCoreGeneration = targetGen;
+        }
+    }
+    return m_artworkSyncCoreReader ? &*m_artworkSyncCoreReader : nullptr;
+}
+
+void RuntimeIpcV2::resetArtworkSyncCoreReader()
+{
+    m_artworkSyncCoreReader.reset();
+    m_artworkSyncCoreFilePath.clear();
+    m_artworkSyncCoreGeneration.clear();
+}
+
 RuntimeIpcV2::CoreArtworkLookup RuntimeIpcV2::resolveArtworkViaCore(
     muzaiten::domain::CoreStore *coreReader,
     const QString &recordingId,
@@ -7169,14 +7297,7 @@ RuntimeIpcV2::CoreArtworkLookup RuntimeIpcV2::resolveArtworkViaCore(
         return out;
     }
 
-    std::optional<muzaiten::domain::CoreStore> ownedReader;
-    muzaiten::domain::CoreStore *core = coreReader;
-    if (core == nullptr) {
-        if (auto opened = muzaiten::domain::CoreStore::openReusableReader(m_core.m_selectedHistory->corePath())) {
-            ownedReader.emplace(std::move(*opened));
-            core = &*ownedReader;
-        }
-    }
+    muzaiten::domain::CoreStore *core = coreReader ? coreReader : ensureArtworkSyncCoreReader();
     if (core == nullptr) return out;
 
     const std::string recStd = recordingId.startsWith(QLatin1String("recording_"))

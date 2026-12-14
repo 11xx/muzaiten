@@ -1809,6 +1809,9 @@ struct mzt_ui {
     char ext_disable_target[96];
     gishur_box report_warning_box;
     char report_warning_id[96], report_confirm[65], report_focus[65];
+    double catalogue_notice_since_ms;
+    bool catalogue_notice_pending;
+    char catalogue_notice_ext_id[96];
     mzt_ext_mgr_hit_kind report_focus_kind;
     gishur_box ext_disable_confirm_box;
     gishur_box ext_disable_cancel_box;
@@ -2522,6 +2525,15 @@ bool mzt_ext_carousels_push(mzt_ui *ui, int sec_idx, const gishur_box *rect);
 int mzt_ext_carousel_at(const mzt_ui *ui, float mx, float my);
 void mzt_ext_vis_art_clear(mzt_ui *ui);
 bool mzt_ext_vis_art_push(mzt_ui *ui, int item_index, int size_px, bool is_detail);
+typedef struct mzt_art_sync_set {
+    mzt_art_sync_item items[MZT_ART_SYNC_MAX_ITEMS];
+    size_t count;
+} mzt_art_sync_set;
+
+void mzt_art_sync_add(mzt_art_sync_set *set, const mzt_ipc_state *st, const mzt_art_sync_item *cand,
+                      double now_ms, bool ext_ready_changed);
+uint64_t mzt_art_sync_hash(const mzt_art_sync_set *set, int idle_ms);
+
 void mzt_ui_note_scroll_input(mzt_ui *ui, double dir, double now_ms);
 void mzt_ui_note_scroll_settled(mzt_ui *ui, double now_ms);
 void mzt_ext_vis_order_clear(mzt_ui *ui);

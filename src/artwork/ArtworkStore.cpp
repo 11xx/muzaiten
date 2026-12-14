@@ -1289,17 +1289,25 @@ void ArtworkStore::executeExtensionLookup(const Job &job, ResolveResult &out)
     const bool hasValidSha = isValidSha256Hex(lowerSha);
 
     std::scoped_lock lock(dbMutex_);
+    std::optional<RenditionRow> rend;
     if (hasValidSha) {
-        contentId = lowerSha;
-    } else {
-        auto alias = lookupExtRefAliasLocked(job.extensionId, job.connectionId, job.artworkRef);
-        if (alias) contentId = std::move(*alias);
+        if (auto direct = findRenditionLocked(lowerSha, job.tier);
+            direct && fileExistsNonEmpty(joinPath(storeDir_, direct->relPath))) {
+            contentId = lowerSha;
+            rend = std::move(direct);
+        }
+    }
+    if (!rend && !job.extensionId.empty() && !job.artworkRef.empty()) {
+        if (auto alias = lookupExtRefAliasLocked(job.extensionId, job.connectionId, job.artworkRef)) {
+            if (auto aliased = findRenditionLocked(*alias, job.tier);
+                aliased && fileExistsNonEmpty(joinPath(storeDir_, aliased->relPath))) {
+                contentId = std::move(*alias);
+                rend = std::move(aliased);
+            }
+        }
     }
 
-    if (contentId.empty()) return;
-
-    auto rend = findRenditionLocked(contentId, job.tier);
-    if (!rend || !fileExistsNonEmpty(joinPath(storeDir_, rend->relPath))) return;
+    if (contentId.empty() || !rend) return;
 
     const std::int64_t nowSec = nowEpochSeconds();
     if (!job.extensionId.empty() && !job.artworkRef.empty()) {
@@ -1697,22 +1705,31 @@ ProbeResult ArtworkStore::probeExtension(std::string_view extensionId,
     std::scoped_lock lock(dbMutex_);
     if (!persistent_ || db_ == nullptr) return {};
 
-    std::string contentId;
+    std::optional<RenditionRow> rend;
+    std::string absPath;
     if (hasValidSha) {
-        contentId = lowerSha;
-    } else if (!extensionId.empty() && !artworkRef.empty()) {
+        if (auto direct = findRenditionLocked(lowerSha, tier); direct && !direct->relPath.empty()) {
+            std::string candidate = joinPath(storeDir_, direct->relPath);
+            if (fileExistsNonEmpty(candidate)) {
+                rend = std::move(direct);
+                absPath = std::move(candidate);
+            }
+        }
+    }
+    if (!rend && !extensionId.empty() && !artworkRef.empty()) {
         if (auto alias = lookupExtRefAliasLocked(std::string(extensionId),
                                                  std::string(connectionId),
                                                  std::string(artworkRef))) {
-            contentId = std::move(*alias);
+            if (auto aliased = findRenditionLocked(*alias, tier); aliased && !aliased->relPath.empty()) {
+                std::string candidate = joinPath(storeDir_, aliased->relPath);
+                if (fileExistsNonEmpty(candidate)) {
+                    rend = std::move(aliased);
+                    absPath = std::move(candidate);
+                }
+            }
         }
     }
-    if (contentId.empty()) return {};
-
-    const auto rend = findRenditionLocked(contentId, tier);
-    if (!rend || rend->relPath.empty()) return {};
-    const std::string absPath = joinPath(storeDir_, rend->relPath);
-    if (!fileExistsNonEmpty(absPath)) return {};
+    if (!rend) return {};
 
     ProbeResult out;
     out.hit = true;
@@ -1772,8 +1789,38 @@ std::size_t ArtworkStore::touchRenditions(std::span<const std::pair<std::string,
 {
     if (contentAndTier.empty()) return 0;
 
+    static constexpr std::int64_t kTouchThrottleSeconds = 60;
+    static constexpr std::size_t kMaxTouchCacheEntries = 16384;
+
     std::scoped_lock lock(dbMutex_);
     if (!persistent_ || db_ == nullptr) return 0;
+
+    const std::int64_t nowSec = nowEpochSeconds();
+    struct DueTouch {
+        std::string_view contentId;
+        int tier;
+        std::string cacheKey;
+    };
+    std::vector<DueTouch> due;
+    due.reserve(contentAndTier.size());
+    std::unordered_set<std::string> batchSeen;
+    batchSeen.reserve(contentAndTier.size());
+    for (const auto &[contentId, tier] : contentAndTier) {
+        if (contentId.empty() || tier <= 0) continue;
+        std::string cacheKey;
+        cacheKey.reserve(contentId.size() + 16);
+        cacheKey.append(contentId);
+        cacheKey.push_back(':');
+        cacheKey.append(std::to_string(tier));
+        cacheKey.push_back(isExtensionDelivery ? 'e' : 'l');
+        if (const auto it = lastTouchSec_.find(cacheKey);
+            it != lastTouchSec_.end() && (nowSec - it->second) < kTouchThrottleSeconds) {
+            continue;
+        }
+        if (!batchSeen.insert(cacheKey).second) continue;
+        due.push_back({contentId, tier, std::move(cacheKey)});
+    }
+    if (due.empty()) return 0;
 
     char *err = nullptr;
     if (sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, &err) != SQLITE_OK) {
@@ -1781,7 +1828,6 @@ std::size_t ArtworkStore::touchRenditions(std::span<const std::pair<std::string,
         return 0;
     }
 
-    const std::int64_t nowSec = nowEpochSeconds();
     std::size_t touched = 0;
     StmtGuard st;
     const char *sql = isExtensionDelivery
@@ -1789,29 +1835,47 @@ std::size_t ArtworkStore::touchRenditions(std::span<const std::pair<std::string,
           "WHERE content_id = ?3 AND tier = ?4"
         : "UPDATE renditions SET last_access = ?1 WHERE content_id = ?2 AND tier = ?3";
 
+    std::vector<std::string> touchedKeys;
+    touchedKeys.reserve(due.size());
     if (sqlite3_prepare_v2(db_, sql, -1, &st.stmt, nullptr) == SQLITE_OK) {
-        for (const auto &[contentId, tier] : contentAndTier) {
-            if (contentId.empty() || tier <= 0) continue;
+        for (auto &item : due) {
             const std::int64_t access = nextAccessLocked();
             sqlite3_reset(st.stmt);
             sqlite3_bind_int64(st.stmt, 1, access);
             if (isExtensionDelivery) {
                 sqlite3_bind_int64(st.stmt, 2, nowSec);
-                sqlite3_bind_text(st.stmt, 3, contentId.c_str(), static_cast<int>(contentId.size()), SQLITE_TRANSIENT);
-                sqlite3_bind_int(st.stmt, 4, tier);
+                sqlite3_bind_text(st.stmt, 3, item.contentId.data(), static_cast<int>(item.contentId.size()), SQLITE_TRANSIENT);
+                sqlite3_bind_int(st.stmt, 4, item.tier);
             } else {
-                sqlite3_bind_text(st.stmt, 2, contentId.c_str(), static_cast<int>(contentId.size()), SQLITE_TRANSIENT);
-                sqlite3_bind_int(st.stmt, 3, tier);
+                sqlite3_bind_text(st.stmt, 2, item.contentId.data(), static_cast<int>(item.contentId.size()), SQLITE_TRANSIENT);
+                sqlite3_bind_int(st.stmt, 3, item.tier);
             }
             if (sqlite3_step(st.stmt) == SQLITE_DONE) {
-                touched += static_cast<std::size_t>(std::max(0, sqlite3_changes(db_)));
+                const int changes = std::max(0, sqlite3_changes(db_));
+                touched += static_cast<std::size_t>(changes);
+                if (changes > 0) {
+                    touchedKeys.push_back(std::move(item.cacheKey));
+                }
             }
         }
     }
 
-    sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, &err);
+    const bool committed = (sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, &err) == SQLITE_OK);
     if (err) sqlite3_free(err);
-    return touched;
+    if (committed) {
+        if (lastTouchSec_.size() + touchedKeys.size() > kMaxTouchCacheEntries) {
+            std::erase_if(lastTouchSec_, [nowSec](const auto &kv) {
+                return (nowSec - kv.second) >= kTouchThrottleSeconds;
+            });
+            if (lastTouchSec_.size() + touchedKeys.size() > kMaxTouchCacheEntries) {
+                lastTouchSec_.clear();
+            }
+        }
+        for (auto &key : touchedKeys) {
+            lastTouchSec_[std::move(key)] = nowSec;
+        }
+    }
+    return committed ? touched : 0;
 }
 
 JobId ArtworkStore::resolveLocalAsync(std::string directory,
@@ -2053,6 +2117,7 @@ int ArtworkStore::clear()
         }
         poolBytes_ = 0;
         entryCount_ = 0;
+        lastTouchSec_.clear();
     }
 
     for (auto &cb : canceledCallbacks) {
@@ -2097,6 +2162,7 @@ void ArtworkStore::shutdown()
     workers_.clear();
 
     std::scoped_lock lock(dbMutex_);
+    lastTouchSec_.clear();
     if (db_ != nullptr) {
         sqlite3_close(db_);
         db_ = nullptr;

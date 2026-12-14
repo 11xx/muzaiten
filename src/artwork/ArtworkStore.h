@@ -372,6 +372,7 @@ private:
     std::int64_t fixedBudgetBytes_ = 0;
     std::int64_t localAlbumCount_ = 0;
     int gridTier_ = 256;
+    std::unordered_map<std::string, std::int64_t> lastTouchSec_;
 
     mutable std::mutex queueMutex_;
     std::condition_variable queueCv_;

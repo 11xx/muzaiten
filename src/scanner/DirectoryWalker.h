@@ -29,6 +29,7 @@ public:
         bool lowPriority = true;
         const std::atomic_bool *cancel = nullptr;
         ReadIssue *issue = nullptr;
+        std::vector<std::string> excludedDirectories = {};
     };
 
     explicit DirectoryWalker(Config config);

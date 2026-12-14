@@ -1,6 +1,7 @@
 #include "scanner/DirectoryWalker.h"
 
 #include "core/ScanReadWitness.h"
+#include "scanner/DirectoryExclusion.h"
 #include "scanner/LibraryScanner.h"
 
 #include <condition_variable>
@@ -50,13 +51,19 @@ std::string lowerSuffix(const char *name, std::size_t length)
 } // namespace
 
 DirectoryWalker::DirectoryWalker(Config config)
-    : m_config(config)
+    : m_config(std::move(config))
 {
 }
 
 std::vector<DirectoryWalker::Found> DirectoryWalker::enumerate(const std::string &root) const
 {
     const std::unordered_set<std::string> audioExtensions = lowercaseExtensionSet();
+    const muzaiten::scanner::DirectoryExclusionMatcher exclusionMatcher(m_config.excludedDirectories);
+
+    std::string rootPrefix = root;
+    while (rootPrefix.size() > 1 && rootPrefix.back() == '/') {
+        rootPrefix.pop_back();
+    }
 
     std::deque<std::string> queue;
     std::mutex mutex;
@@ -66,7 +73,7 @@ std::vector<DirectoryWalker::Found> DirectoryWalker::enumerate(const std::string
 
     {
         std::lock_guard<std::mutex> lock(mutex);
-        queue.push_back(root);
+        queue.push_back(rootPrefix);
         ++pending;
     }
 
@@ -141,6 +148,17 @@ std::vector<DirectoryWalker::Found> DirectoryWalker::enumerate(const std::string
                         }
 
                         if (type == DT_DIR) {
+                            if (!exclusionMatcher.empty()) {
+                                std::string_view relPath;
+                                if (rootPrefix == "/") {
+                                    if (childPath.size() > 1) relPath = std::string_view(childPath).substr(1);
+                                } else if (childPath.size() > rootPrefix.size() + 1) {
+                                    relPath = std::string_view(childPath).substr(rootPrefix.size() + 1);
+                                }
+                                if (exclusionMatcher.matches(name, relPath)) {
+                                    continue;
+                                }
+                            }
                             std::lock_guard<std::mutex> lock(mutex);
                             queue.push_back(std::move(childPath));
                             ++pending;

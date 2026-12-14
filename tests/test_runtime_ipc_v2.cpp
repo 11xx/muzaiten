@@ -926,6 +926,8 @@ private slots:
     void artworkCoreCrossServiceResolutionPrecedence();
     void artworkPostDeliverySigningAndScanHoldback();
     void artworkColdLocalBeatsWarmCoreAndBatchHardening();
+    void extensionArtworkDownsizedTargetSideAndDigestIntegrity();
+    void scanConfigExcludedDirectoriesPersistenceAndReset();
 };
 
 void RuntimeIpcV2Test::umberActorsAcrossDedupExpiry()
@@ -8152,6 +8154,7 @@ void RuntimeIpcV2Test::artworkSyncDwellAdmissionAndCoalescedReadyPush()
     });
     QVERIFY(warmSyncRep.value(u"ok"_s).toBool());
     QCOMPARE(warmSyncRep.value(u"pending"_s).toInt(), 0);
+    QVERIFY(warmSyncRep.value(u"touched"_s).toInt() >= 1);
     const QJsonArray warmResults = warmSyncRep.value(u"results"_s).toArray();
     QCOMPARE(warmResults.size(), 1);
     const QJsonObject warmHit = warmResults.at(0).toObject();
@@ -8164,7 +8167,7 @@ void RuntimeIpcV2Test::artworkSyncDwellAdmissionAndCoalescedReadyPush()
     QVERIFY(warmHit.contains(u"avg_rgb"_s));
     QVERIFY(!warmHit.contains(u"bytes_b64"_s));
 
-    // Resident item: batched LRU touch only, empty results, 0 pending.
+    // Resident item at the already-touched 256 tier: throttled within 60s -> 0 SQLite touches.
     const QJsonObject residentRep = clientA.request(u"artwork-sync"_s, {
         {u"idle_ms"_s, 0},
         {u"items"_s, QJsonArray{
@@ -8174,7 +8177,66 @@ void RuntimeIpcV2Test::artworkSyncDwellAdmissionAndCoalescedReadyPush()
     QVERIFY(residentRep.value(u"ok"_s).toBool());
     QCOMPARE(residentRep.value(u"results"_s).toArray().size(), 0);
     QCOMPARE(residentRep.value(u"pending"_s).toInt(), 0);
-    QVERIFY(residentRep.value(u"touched"_s).toInt() >= 1);
+    QCOMPARE(residentRep.value(u"touched"_s).toInt(), 0);
+
+    // Untouched canonical 128 tier materialized during prewarm: resident touch writes once, then throttles.
+    const QJsonObject residentRep128 = clientA.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{
+            makeLocalSyncItem(u"res-0-128"_s, 0, u"viewport"_s, 128, /*resident=*/true, warmContentId),
+        }},
+    });
+    QVERIFY(residentRep128.value(u"ok"_s).toBool());
+    QCOMPARE(residentRep128.value(u"results"_s).toArray().size(), 0);
+    QCOMPARE(residentRep128.value(u"pending"_s).toInt(), 0);
+    QVERIFY(residentRep128.value(u"touched"_s).toInt() >= 1);
+    const QJsonObject residentRep128Repeat = clientA.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{
+            makeLocalSyncItem(u"res-0-128"_s, 0, u"viewport"_s, 128, /*resident=*/true, warmContentId),
+        }},
+    });
+    QVERIFY(residentRep128Repeat.value(u"ok"_s).toBool());
+    QCOMPARE(residentRep128Repeat.value(u"touched"_s).toInt(), 0);
+
+    // Duplicate key in one artwork-sync batch upgrades tier, priority, and resident flag instead of dropping.
+    clientA.clearEvents();
+    const QJsonObject dupUpgradeRep = clientA.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{
+            QJsonObject{
+                {u"key"_s, u"dup-upgrade-0"_s},
+                {u"source"_s, u"local"_s},
+                {u"priority"_s, u"prefetch"_s},
+                {u"tier"_s, 64},
+                {u"resident"_s, true},
+            },
+            makeLocalSyncItem(u"dup-upgrade-0"_s, 0, u"critical"_s, 512, /*resident=*/false),
+        }},
+    });
+    QVERIFY(dupUpgradeRep.value(u"ok"_s).toBool());
+    QJsonObject dupUpgradeReady;
+    for (const QJsonValue &v : dupUpgradeRep.value(u"results"_s).toArray()) {
+        if (v.toObject().value(u"key"_s).toString() == u"dup-upgrade-0"_s) {
+            dupUpgradeReady = v.toObject();
+        }
+    }
+    if (dupUpgradeReady.isEmpty()) {
+        QVERIFY(clientA.waitForEvent([&](const QJsonObject &ev) {
+            if (ev.value(u"type"_s).toString() != u"artwork-ready"_s) return false;
+            for (const QJsonValue &v : ev.value(u"items"_s).toArray()) {
+                const QJsonObject it = v.toObject();
+                if (it.value(u"key"_s).toString() == u"dup-upgrade-0"_s) {
+                    dupUpgradeReady = it;
+                    return true;
+                }
+            }
+            return false;
+        }, 5000));
+    }
+    QCOMPARE(dupUpgradeReady.value(u"status"_s).toString(), u"ready"_s);
+    QCOMPARE(dupUpgradeReady.value(u"tier"_s).toInt(), 512);
+    QCOMPARE(dupUpgradeReady.value(u"content_id"_s).toString(), warmContentId);
 
     // 2. Rapid page flips (< 100 ms dwell, idle_ms == 0) must NOT start cold work for flipped-away P1 items;
     //    dwelling >= 100 ms admits current page and delivers coalesced "artwork-ready" to clientA ONLY!
@@ -9336,6 +9398,396 @@ void RuntimeIpcV2Test::artworkColdLocalBeatsWarmCoreAndBatchHardening()
     QSqlDatabase::removeDatabase(u"nb5-url-check"_s);
 
     client.close();
+    runtime.shutdown();
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+}
+
+void RuntimeIpcV2Test::extensionArtworkDownsizedTargetSideAndDigestIntegrity()
+{
+    using namespace Qt::StringLiterals;
+    RuntimeFixture fx;
+    QVERIFY2(fx.seed(), "Failed to seed isolated synthetic profile");
+    fx.selectEndpoint();
+
+    // Generate a genuine 256x256 JPEG variant and a distinct 1200x1200 descriptor sha256.
+    const auto jpg256Vec = makeGradientCoverJpegBytes(256, 256, 42);
+    QVERIFY(!jpg256Vec.empty());
+    const QByteArray jpg256Bytes(reinterpret_cast<const char *>(jpg256Vec.data()),
+                                 static_cast<qsizetype>(jpg256Vec.size()));
+    const QString jpg256Sha = QString::fromLatin1(
+        QCryptographicHash::hash(jpg256Bytes, QCryptographicHash::Sha256).toHex());
+    const QString descriptor1200Sha = QString::fromLatin1(
+        QCryptographicHash::hash(QByteArrayLiteral("fake-1200px-canonical-cover"), QCryptographicHash::Sha256).toHex());
+    QVERIFY(jpg256Sha != descriptor1200Sha);
+
+    const QString jpg256Path = QDir(fx.tempDir.path()).filePath(u"variant_256.jpg"_s);
+    {
+        QFile f(jpg256Path);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QCOMPARE(f.write(jpg256Bytes), jpg256Bytes.size());
+    }
+
+    const QString extId = u"fixture.ipc.downsized"_s;
+    const QDir manifestDir(QDir(fx.stateRoot).filePath(u"data/extensions"_s));
+    QVERIFY(QDir().mkpath(manifestDir.path()));
+    const QString helperPath = QDir(fx.tempDir.path()).filePath(u"downsized_artwork_helper.py"_s);
+    const QString fetchLogPath = QDir(fx.tempDir.path()).filePath(u"downsized_fetch.log"_s);
+    const auto pyLit = [](const QString &s) {
+        return QString::fromUtf8(QJsonDocument(QJsonArray{s}).toJson(QJsonDocument::Compact)).mid(1).chopped(1);
+    };
+    {
+        QFile py(helperPath);
+        QVERIFY(py.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QString script = QStringLiteral(R"PY(#!/usr/bin/python3
+import hashlib, json, os, pathlib, sys
+
+LOG_PATH = pathlib.Path(%1)
+JPG_256_PATH = pathlib.Path(%2)
+DESC_1200_SHA = %3
+
+def send(kind, **body):
+    print(json.dumps(dict(v=1, type=kind, **body)), flush=True)
+
+context = {}
+next_id = 0
+pending = {}
+staged = {}
+
+def req(tag, method, params):
+    global next_id
+    next_id += 1
+    pending[next_id] = tag
+    send("request", id=next_id, method=method, params=params, deadline_ms=4000)
+
+def reply(rid, **result):
+    send("reply", id=rid, result=result)
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    kind = msg["type"]
+    method = msg.get("method")
+    if kind == "hello":
+        send("hello", protocol_version=1,
+             extension={"id": "fixture.ipc.downsized", "version": "1.0.0"},
+             capabilities=msg["granted"])
+        req("connect", "connections.open", {"account": "acct-ds", "name": "Downsized Fixture"})
+    elif kind == "reply":
+        tag = pending.pop(msg["id"], None)
+        data = msg.get("result", {})
+        if tag == "connect" and "connection" in data:
+            context = {"connection": data["connection"], "generation": data["generation"]}
+            for cap in ("catalogue", "resource.fetch"):
+                send("notify", name="status", data=dict(context, capability=cap, state="ready"))
+    elif kind == "request":
+        params = msg.get("params") or {}
+        if method == "catalogue.page":
+            items = [
+                {
+                    "ref": {"service": "dssvc", "item": "recording", "key": "trk-valid-256"},
+                    "subject_kind": "recording",
+                    "scope": "public",
+                    "artwork": {"ref": "art-valid-256", "w": 1200, "h": 1200, "sha256": DESC_1200_SHA},
+                    "fields": {"title": "Downsized Valid Track", "duration_ms": 180000},
+                    "listing": {"service": "dssvc", "item": "recording", "key": "trk-valid-256",
+                                "scope": "public", "playable": True},
+                },
+                {
+                    "ref": {"service": "dssvc", "item": "recording", "key": "trk-corrupt-256"},
+                    "subject_kind": "recording",
+                    "scope": "public",
+                    "artwork": {"ref": "art-corrupt-256", "w": 1200, "h": 1200, "sha256": DESC_1200_SHA},
+                    "fields": {"title": "Downsized Corrupt Track", "duration_ms": 190000},
+                    "listing": {"service": "dssvc", "item": "recording", "key": "trk-corrupt-256",
+                                "scope": "public", "playable": True},
+                },
+            ]
+            reply(msg["id"], **context, items=items, next=None, total_count=2)
+        elif method == "resource.fetch":
+            ticket = params.get("ticket", "")
+            ref = params.get("ref", "")
+            cache_dir = pathlib.Path(os.environ["MUZAITEN_EXTENSION_CACHE_DIR"])
+            rel = f"staged/{ticket}.jpg"
+            full = cache_dir / rel
+            full.parent.mkdir(parents=True, exist_ok=True)
+            data = JPG_256_PATH.read_bytes()
+            full.write_bytes(data)
+            staged[ticket] = full
+            actual_sha = hashlib.sha256(data).hexdigest()
+            reported_sha = ("0" * 64) if ref == "art-corrupt-256" else actual_sha
+            with LOG_PATH.open("a", encoding="utf-8") as fh:
+                fh.write(f"fetch:{ref}:target_side={params.get('target_side')}\n")
+            reply(msg["id"], **context, ticket=ticket, path=rel, mime="image/jpeg",
+                  size=len(data), sha256=reported_sha)
+        elif method == "resource.consumed":
+            ticket = params.get("ticket", "")
+            p = staged.pop(ticket, None)
+            if p is not None:
+                p.unlink(missing_ok=True)
+            with LOG_PATH.open("a", encoding="utf-8") as fh:
+                fh.write(f"consumed:{ticket}\n")
+            reply(msg["id"], **context, ticket=ticket, released=True)
+        elif method == "shutdown":
+            reply(msg["id"])
+            break
+        else:
+            send("reply", id=msg["id"], error=dict(context, code="unsupported"))
+)PY").arg(pyLit(fetchLogPath), pyLit(jpg256Path), pyLit(descriptor1200Sha));
+        const QByteArray bytes = script.toUtf8();
+        QCOMPARE(py.write(bytes), bytes.size());
+        py.close();
+        QVERIFY(QFile::setPermissions(helperPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+    }
+    {
+        const QJsonObject manifest{
+            {u"manifest_version"_s, 1},
+            {u"id"_s, extId},
+            {u"name"_s, u"Fixture Downsized Artwork"_s},
+            {u"version"_s, u"1.0.0"_s},
+            {u"executable"_s, helperPath},
+            {u"protocol_versions"_s, QJsonArray{1}},
+            {u"capabilities"_s, QJsonArray{u"connections"_s, u"catalogue"_s, u"resource.fetch"_s}},
+            {u"services"_s, QJsonArray{u"dssvc"_s}},
+            {u"service_items"_s, QJsonObject{
+                {u"recording"_s, QJsonObject{
+                    {u"service"_s, u"dssvc"_s},
+                    {u"item"_s, u"recording"_s},
+                    {u"playable"_s, true},
+                }},
+            }},
+            {u"destinations"_s, QJsonArray{QJsonObject{
+                {u"id"_s, u"home"_s},
+                {u"label"_s, u"Home"_s},
+            }}},
+        };
+        QFile mf(manifestDir.filePath(extId + u".extension.json"_s));
+        QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray bytes = QJsonDocument(manifest).toJson();
+        QCOMPARE(mf.write(bytes), bytes.size());
+    }
+
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto restoreRoot = qScopeGuard([&] {
+        if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+
+    RuntimeHost runtime(RuntimeHost::Mode::Inline);
+    runtime.start(StoreGeneration::select());
+    QTRY_VERIFY(runtime.isReady());
+    auto *app = runtime.inlineRuntime();
+    QVERIFY(app != nullptr && app->extensionHost() != nullptr);
+
+    JsonIpcClient admin;
+    QVERIFY(admin.connectTo(fx.socketPath));
+    QVERIFY(admin.request(u"hello"_s, {
+        {u"client_id"_s, u"downsized-admin"_s},
+        {u"access_tier"_s, u"admin"_s},
+    }).value(u"ok"_s).toBool());
+
+    QVERIFY(QTest::qWaitFor([&] {
+        return admin.request(u"extensions-status"_s).value(u"storage_ready"_s).toBool();
+    }, 10000));
+    QVERIFY(admin.request(u"extensions-enable"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+    QVERIFY(admin.request(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+    QVERIFY(waitForExtensionCatalogueReady(admin, extId));
+
+    const QJsonObject openRep = admin.request(u"extension-catalogue-open"_s, {
+        {u"extension_id"_s, extId},
+        {u"destination"_s, u"home"_s},
+    });
+    QVERIFY(openRep.value(u"ok"_s).toBool());
+    const QString routeId = openRep.value(u"route_id"_s).toString();
+    const QJsonObject browseRep = admin.request(u"extension-catalogue-browse"_s, {
+        {u"route_id"_s, routeId},
+        {u"destination"_s, u"home"_s},
+    });
+    QVERIFY(browseRep.value(u"ok"_s).toBool());
+    const QString connId = browseRep.value(u"session"_s).toObject().value(u"connection_id"_s).toString();
+    const QJsonArray items = browseRep.value(u"items"_s).toArray();
+    QCOMPARE(items.size(), 2);
+    const QString validHandle = items.at(0).toObject().value(u"artwork"_s).toObject().value(u"handle"_s).toString();
+    QVERIFY(!validHandle.isEmpty());
+
+    // 1. Catalogue artwork with 1200 px descriptor sha256/dimensions fetched at target_side=256
+    //    must succeed when staged 256 px JPEG matches file.sha256!
+    const QJsonObject validRep = admin.request(u"artwork-resolve"_s, {
+        {u"source"_s, u"extension"_s},
+        {u"route_id"_s, routeId},
+        {u"artwork_handle"_s, validHandle},
+        {u"size"_s, 256},
+        {u"delivery"_s, u"path"_s},
+    }, 10000);
+    QVERIFY2(validRep.value(u"ok"_s).toBool(),
+             qPrintable(QJsonDocument(validRep).toJson(QJsonDocument::Compact)));
+    QCOMPARE(validRep.value(u"status"_s).toString(), u"ready"_s);
+    QCOMPARE(validRep.value(u"tier"_s).toInt(), 256);
+    QCOMPARE(validRep.value(u"content_id"_s).toString(), jpg256Sha);
+    QVERIFY(QFileInfo::exists(validRep.value(u"path"_s).toString()));
+
+    const auto readLog = [&fetchLogPath]() {
+        QFile f(fetchLogPath);
+        return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString{};
+    };
+    QTRY_VERIFY(readLog().contains(u"consumed:"_s));
+    QCOMPARE(readLog().count(u"fetch:art-valid-256:target_side=256"_s), 1);
+
+    // 2. Second resolve for the same item hits the warm ArtworkStore alias without re-fetching!
+    const QJsonObject warmRep = admin.request(u"artwork-resolve"_s, {
+        {u"source"_s, u"extension"_s},
+        {u"route_id"_s, routeId},
+        {u"artwork_handle"_s, validHandle},
+        {u"size"_s, 256},
+        {u"delivery"_s, u"path"_s},
+    }, 10000);
+    QVERIFY(warmRep.value(u"ok"_s).toBool());
+    QCOMPARE(warmRep.value(u"status"_s).toString(), u"ready"_s);
+    QCOMPARE(warmRep.value(u"content_id"_s).toString(), jpg256Sha);
+    QCOMPARE(readLog().count(u"fetch:art-valid-256:target_side=256"_s), 1);
+
+    // 3. Corrupted file.sha256 at target_side=256 MUST still fail with resource_digest_mismatch!
+    QString corruptErr;
+    bool corruptDone = false;
+    const auto reqId = app->extensionHost()->requestTrackArtworkBytes(
+        extId, connId, u"art-corrupt-256"_s,
+        [&](ExtensionArtwork::VerifiedBytes verified, QString err) {
+            QVERIFY(verified.encoded.isEmpty());
+            corruptErr = err;
+            corruptDone = true;
+        },
+        descriptor1200Sha, /*targetTier=*/256, /*highPriority=*/true);
+    QVERIFY(reqId != 0);
+    QTRY_VERIFY_WITH_TIMEOUT(corruptDone, 10000);
+    QCOMPARE(corruptErr, u"resource_digest_mismatch"_s);
+    QCOMPARE(readLog().count(u"fetch:art-corrupt-256:target_side=256"_s), 1);
+    QCOMPARE(readLog().count(u"consumed:"_s), 1); // corrupt staged file is never consumed!
+
+    admin.close();
+    runtime.shutdown();
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+}
+
+void RuntimeIpcV2Test::scanConfigExcludedDirectoriesPersistenceAndReset()
+{
+    using namespace Qt::StringLiterals;
+    RuntimeFixture fx;
+    QVERIFY2(fx.seed(), "Failed to seed isolated synthetic profile");
+    fx.selectEndpoint();
+
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto restoreRoot = qScopeGuard([&] {
+        if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+
+    RuntimeHost runtime(RuntimeHost::Mode::Inline);
+    runtime.start(StoreGeneration::select());
+    QTRY_VERIFY(runtime.isReady());
+
+    JsonIpcClient admin;
+    QVERIFY(admin.connectTo(fx.socketPath));
+    const QJsonObject helloRep = admin.request(u"hello"_s, {
+        {u"client_id"_s, u"scan-excl-admin"_s},
+        {u"access_tier"_s, u"admin"_s},
+    });
+    QVERIFY(helloRep.value(u"ok"_s).toBool());
+
+    // 1. hello includes built-in default excluded_directories.
+    const QJsonArray defaultExcl = helloRep.value(u"scan_config"_s).toObject()
+        .value(u"excluded_directories"_s).toArray();
+    QVERIFY(defaultExcl.contains(u".Trash"_s));
+    QVERIFY(defaultExcl.contains(u".Trash-*"_s));
+    QVERIFY(defaultExcl.contains(u"lost+found"_s));
+    QVERIFY(defaultExcl.contains(u"$RECYCLE.BIN"_s));
+
+    // Subscribe to domain events so we verify scan_config deltas.
+    JsonIpcClient subscriber;
+    QVERIFY(subscriber.connectTo(fx.socketPath));
+    QVERIFY(subscriber.request(u"hello"_s, {{u"client_id"_s, u"scan-excl-sub"_s}}).value(u"ok"_s).toBool());
+    QVERIFY(subscriber.request(u"subscribe"_s, {
+        {u"domains"_s, QJsonArray{u"library"_s}},
+    }).value(u"ok"_s).toBool());
+    subscriber.clearEvents();
+
+    // 2. Persist custom list (with normalization + deduplication) and verify delta.
+    const QJsonObject customRep = admin.request(u"library-scan-config"_s, {
+        {u"excluded_directories"_s, QJsonArray{
+            u" tmp-* "_s, u"/archive/old/"_s, u"tmp-*"_s, u""_s, u"///"_s,
+        }},
+    });
+    QVERIFY(customRep.value(u"ok"_s).toBool());
+    const QJsonArray expectedCustom{u"tmp-*"_s, u"archive/old"_s};
+    QCOMPARE(customRep.value(u"excluded_directories"_s).toArray(), expectedCustom);
+
+    QJsonObject deltaConfig;
+    QVERIFY(subscriber.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(u"type"_s).toString() != u"delta"_s) return false;
+        if (ev.value(u"domain"_s).toString() != u"library"_s) return false;
+        if (!ev.value(u"changed_keys"_s).toArray().contains(u"scan_config"_s)) return false;
+        deltaConfig = ev.value(u"scan_config"_s).toObject();
+        return true;
+    }, 5000));
+    QCOMPARE(deltaConfig.value(u"excluded_directories"_s).toArray(), expectedCustom);
+
+    // 3. Explicit empty list [] persists as [] and does NOT resurrect defaults on hello.
+    subscriber.clearEvents();
+    const QJsonObject emptyRep = admin.request(u"library-scan-config"_s, {
+        {u"excluded_directories"_s, QJsonArray{}},
+    });
+    QVERIFY(emptyRep.value(u"ok"_s).toBool());
+    QCOMPARE(emptyRep.value(u"excluded_directories"_s).toArray(), QJsonArray{});
+
+    QJsonObject emptyDeltaConfig;
+    QVERIFY(subscriber.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(u"type"_s).toString() != u"delta"_s) return false;
+        if (ev.value(u"domain"_s).toString() != u"library"_s) return false;
+        if (!ev.value(u"changed_keys"_s).toArray().contains(u"scan_config"_s)) return false;
+        emptyDeltaConfig = ev.value(u"scan_config"_s).toObject();
+        return true;
+    }, 5000));
+    QCOMPARE(emptyDeltaConfig.value(u"excluded_directories"_s).toArray(), QJsonArray{});
+
+    const QJsonObject helloAfterEmpty = admin.request(u"hello"_s, {
+        {u"client_id"_s, u"scan-excl-admin"_s},
+        {u"access_tier"_s, u"admin"_s},
+    });
+    QVERIFY(helloAfterEmpty.value(u"ok"_s).toBool());
+    QCOMPARE(helloAfterEmpty.value(u"scan_config"_s).toObject()
+                 .value(u"excluded_directories"_s).toArray(),
+             QJsonArray{});
+
+    // 4. reset_excluded_directories: true restores defaults and emits delta.
+    subscriber.clearEvents();
+    const QJsonObject resetRep = admin.request(u"library-scan-config"_s, {
+        {u"reset_excluded_directories"_s, true},
+    });
+    QVERIFY(resetRep.value(u"ok"_s).toBool());
+    QCOMPARE(resetRep.value(u"excluded_directories"_s).toArray(), defaultExcl);
+
+    QJsonObject resetDeltaConfig;
+    QVERIFY(subscriber.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(u"type"_s).toString() != u"delta"_s) return false;
+        if (ev.value(u"domain"_s).toString() != u"library"_s) return false;
+        if (!ev.value(u"changed_keys"_s).toArray().contains(u"scan_config"_s)) return false;
+        resetDeltaConfig = ev.value(u"scan_config"_s).toObject();
+        return true;
+    }, 5000));
+    QCOMPARE(resetDeltaConfig.value(u"excluded_directories"_s).toArray(), defaultExcl);
+
+    // 5. Invalid types are rejected cleanly.
+    QCOMPARE(admin.request(u"library-scan-config"_s, {
+        {u"excluded_directories"_s, u"not-an-array"_s},
+    }).value(u"code"_s).toString(), u"invalid-request"_s);
+    QCOMPARE(admin.request(u"library-scan-config"_s, {
+        {u"excluded_directories"_s, QJsonArray{123}},
+    }).value(u"code"_s).toString(), u"invalid-request"_s);
+    QCOMPARE(admin.request(u"library-scan-config"_s, {
+        {u"reset_excluded_directories"_s, u"true"_s},
+    }).value(u"code"_s).toString(), u"invalid-request"_s);
+
+    subscriber.close();
+    admin.close();
     runtime.shutdown();
     QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
 }
