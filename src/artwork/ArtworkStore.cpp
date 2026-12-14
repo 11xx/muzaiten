@@ -1583,6 +1583,189 @@ void ArtworkStore::scheduleMaintenanceJob(JobKind kind)
     enqueueJob(std::move(job));
 }
 
+std::string ArtworkStore::localJobKey(std::string_view directory, std::string_view filePath, int tier)
+{
+    std::string out;
+    out.reserve(8 + directory.size() + filePath.size() + 12);
+    out += "local:";
+    out += directory;
+    out.push_back('|');
+    out += filePath;
+    out.push_back(':');
+    out += std::to_string(tier);
+    return out;
+}
+
+std::string ArtworkStore::extensionLookupJobKey(std::string_view extensionId,
+                                                std::string_view connectionId,
+                                                std::string_view artworkRef,
+                                                std::string_view sha256Hex,
+                                                int tier)
+{
+    std::string out;
+    out.reserve(14 + extensionId.size() + connectionId.size() + artworkRef.size() + sha256Hex.size() + 12);
+    out += "extlookup:";
+    out += extensionId;
+    out.push_back('|');
+    out += connectionId;
+    out.push_back('|');
+    out += artworkRef;
+    out.push_back('|');
+    out += sha256Hex;
+    out.push_back(':');
+    out += std::to_string(tier);
+    return out;
+}
+
+std::string ArtworkStore::extensionIngestJobKey(std::string_view sha256Hex, int tier)
+{
+    if (sha256Hex.empty()) return {};
+    std::string out;
+    out.reserve(12 + sha256Hex.size() + 12);
+    out += "extingest:";
+    out += sha256Hex;
+    out.push_back(':');
+    out += std::to_string(tier);
+    return out;
+}
+
+ProbeResult ArtworkStore::probeLocal(std::string_view directory,
+                                     std::string_view filePath,
+                                     int requestedPx,
+                                     bool allowNowPlaying1024) const
+{
+    const int tier = ArtworkSizing::canonicalTier(requestedPx, allowNowPlaying1024);
+    const std::string dir = !directory.empty()
+        ? std::string(directory)
+        : (!filePath.empty() ? std::filesystem::path(filePath).parent_path().string() : std::string{});
+
+    std::scoped_lock lock(dbMutex_);
+    if (!persistent_ || db_ == nullptr) return {};
+
+    auto tryAlias = [&](const std::string &sourceKey) -> ProbeResult {
+        const auto alias = lookupSourceAliasLocked(sourceKey);
+        if (!alias || alias->contentId.empty()) return {};
+        const auto rend = findRenditionLocked(alias->contentId, tier);
+        if (!rend || rend->relPath.empty()) return {};
+        const std::string absPath = joinPath(storeDir_, rend->relPath);
+        if (!fileExistsNonEmpty(absPath)) return {};
+        ProbeResult out;
+        out.hit = true;
+        out.path = absPath;
+        out.contentId = rend->contentId;
+        out.tier = rend->tier;
+        out.format = rend->format;
+        out.opaque = rend->opaque;
+        out.avgRgb = rend->avgRgb;
+        return out;
+    };
+
+    if (!dir.empty()) {
+        if (const auto probe = lookupFolderProbeLocked(dir); probe && !probe->resolvedPath.empty()) {
+            if (ProbeResult hit = tryAlias("file:" + probe->resolvedPath); hit.hit) {
+                return hit;
+            }
+        }
+    }
+
+    if (!filePath.empty()) {
+        if (ProbeResult hit = tryAlias("embedded:" + std::string(filePath)); hit.hit) {
+            return hit;
+        }
+    }
+
+    return {};
+}
+
+ProbeResult ArtworkStore::probeExtension(std::string_view extensionId,
+                                         std::string_view connectionId,
+                                         std::string_view artworkRef,
+                                         std::string_view sha256Hex,
+                                         int requestedPx,
+                                         bool allowNowPlaying1024) const
+{
+    const int tier = ArtworkSizing::canonicalTier(requestedPx, allowNowPlaying1024);
+    const std::string lowerSha = toLowerAscii(sha256Hex);
+    const bool hasValidSha = isValidSha256Hex(lowerSha);
+
+    std::scoped_lock lock(dbMutex_);
+    if (!persistent_ || db_ == nullptr) return {};
+
+    std::string contentId;
+    if (hasValidSha) {
+        contentId = lowerSha;
+    } else if (!extensionId.empty() && !artworkRef.empty()) {
+        if (auto alias = lookupExtRefAliasLocked(std::string(extensionId),
+                                                 std::string(connectionId),
+                                                 std::string(artworkRef))) {
+            contentId = std::move(*alias);
+        }
+    }
+    if (contentId.empty()) return {};
+
+    const auto rend = findRenditionLocked(contentId, tier);
+    if (!rend || rend->relPath.empty()) return {};
+    const std::string absPath = joinPath(storeDir_, rend->relPath);
+    if (!fileExistsNonEmpty(absPath)) return {};
+
+    ProbeResult out;
+    out.hit = true;
+    out.path = absPath;
+    out.contentId = rend->contentId;
+    out.tier = rend->tier;
+    out.format = rend->format;
+    out.opaque = rend->opaque;
+    out.avgRgb = rend->avgRgb;
+    return out;
+}
+
+std::size_t ArtworkStore::touchRenditions(std::span<const std::pair<std::string, int>> contentAndTier,
+                                          bool isExtensionDelivery)
+{
+    if (contentAndTier.empty()) return 0;
+
+    std::scoped_lock lock(dbMutex_);
+    if (!persistent_ || db_ == nullptr) return 0;
+
+    char *err = nullptr;
+    if (sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, &err) != SQLITE_OK) {
+        if (err) sqlite3_free(err);
+        return 0;
+    }
+
+    const std::int64_t nowSec = nowEpochSeconds();
+    std::size_t touched = 0;
+    StmtGuard st;
+    const char *sql = isExtensionDelivery
+        ? "UPDATE renditions SET last_access = ?1, last_delivered_ext = MAX(last_delivered_ext, ?2) "
+          "WHERE content_id = ?3 AND tier = ?4"
+        : "UPDATE renditions SET last_access = ?1 WHERE content_id = ?2 AND tier = ?3";
+
+    if (sqlite3_prepare_v2(db_, sql, -1, &st.stmt, nullptr) == SQLITE_OK) {
+        for (const auto &[contentId, tier] : contentAndTier) {
+            if (contentId.empty() || tier <= 0) continue;
+            const std::int64_t access = nextAccessLocked();
+            sqlite3_reset(st.stmt);
+            sqlite3_bind_int64(st.stmt, 1, access);
+            if (isExtensionDelivery) {
+                sqlite3_bind_int64(st.stmt, 2, nowSec);
+                sqlite3_bind_text(st.stmt, 3, contentId.c_str(), static_cast<int>(contentId.size()), SQLITE_TRANSIENT);
+                sqlite3_bind_int(st.stmt, 4, tier);
+            } else {
+                sqlite3_bind_text(st.stmt, 2, contentId.c_str(), static_cast<int>(contentId.size()), SQLITE_TRANSIENT);
+                sqlite3_bind_int(st.stmt, 3, tier);
+            }
+            if (sqlite3_step(st.stmt) == SQLITE_DONE) {
+                touched += static_cast<std::size_t>(std::max(0, sqlite3_changes(db_)));
+            }
+        }
+    }
+
+    sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, &err);
+    if (err) sqlite3_free(err);
+    return touched;
+}
+
 JobId ArtworkStore::resolveLocalAsync(std::string directory,
                                       std::string filePath,
                                       int requestedPx,
@@ -1601,7 +1784,7 @@ JobId ArtworkStore::resolveLocalAsync(std::string directory,
     job.tier = tier;
     job.forceCheck = forceCheck;
     job.readBytes = readBytes;
-    job.dedupKey = "local:" + job.directory + "|" + job.filePath + ":" + std::to_string(tier);
+    job.dedupKey = localJobKey(job.directory, job.filePath, tier);
     if (callback) {
         job.waiters.push_back({0, readBytes, std::move(callback)});
     }
@@ -1628,8 +1811,7 @@ JobId ArtworkStore::lookupExtensionAsync(std::string extensionId,
     job.sha256Hex = std::move(sha256Hex);
     job.tier = tier;
     job.readBytes = readBytes;
-    job.dedupKey = "extlookup:" + job.extensionId + "|" + job.connectionId + "|"
-        + job.artworkRef + "|" + job.sha256Hex + ":" + std::to_string(tier);
+    job.dedupKey = extensionLookupJobKey(job.extensionId, job.connectionId, job.artworkRef, job.sha256Hex, tier);
     if (callback) {
         job.waiters.push_back({0, readBytes, std::move(callback)});
     }
@@ -1660,7 +1842,7 @@ JobId ArtworkStore::ingestExtensionBytesAsync(std::string extensionId,
     job.readBytes = readBytes;
     // Dedup only if expectedSha256Hex is known (avoid conflating different payloads for the same ref).
     if (!job.sha256Hex.empty()) {
-        job.dedupKey = "extingest:" + job.sha256Hex + ":" + std::to_string(tier);
+        job.dedupKey = extensionIngestJobKey(job.sha256Hex, tier);
     }
     if (callback) {
         job.waiters.push_back({0, readBytes, std::move(callback)});
@@ -1707,7 +1889,8 @@ std::size_t ArtworkStore::reconcileDesiredKeys(const std::unordered_set<std::str
             const bool isMaintenance = (it->kind == JobKind::TrimBudget
                                         || it->kind == JobKind::LegacyCleanup
                                         || it->kind == JobKind::StartupSweep);
-            if (isMaintenance || (preserveCritical && it->priority == Priority::Critical)
+            const bool isAnonymousIngest = (it->kind == JobKind::ExtensionIngest && it->dedupKey.empty());
+            if (isMaintenance || isAnonymousIngest || (preserveCritical && it->priority == Priority::Critical)
                 || desiredKeys.contains(it->dedupKey)) {
                 ++it;
                 continue;
@@ -1716,6 +1899,9 @@ std::size_t ArtworkStore::reconcileDesiredKeys(const std::unordered_set<std::str
                 if (w.callback) canceledCallbacks.push_back(std::move(w.callback));
             }
             it = pendingJobs_.erase(it);
+        }
+        if (activeWorkers_ == 0 && pendingJobs_.empty()) {
+            idleCv_.notify_all();
         }
     }
     for (auto &cb : canceledCallbacks) {

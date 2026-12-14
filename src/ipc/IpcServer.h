@@ -163,6 +163,12 @@ public:
     void publishEvent(const QString &domain, quint64 revision, const QJsonObject &eventPayload,
                       QObject *onlySocket = nullptr);
 
+    // Non-blocking targeted single-client event push by connectionId
+    // (`currentIpcClientId()`). Never broadcasts globally, does not require
+    // `subscribe`, and does not perturb delta-revision ack/rebase tracking.
+    // Returns false if the client is gone or would exceed `maxOutboundBytes`.
+    bool sendEventToClient(quint64 clientId, const QJsonObject &eventPayload);
+
     // Un-reclaimable external pin accounting reported in diagnosticsJson().
     void registerExternalPin(ExternalPin pin);
     void releaseExternalPin(const QString &pinId);

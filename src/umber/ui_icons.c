@@ -1857,7 +1857,15 @@ static void sidecar_miss_clear(mzt_icon_bank *bank, int bucket, const char *dir,
     }
 }
 
-/* ==================== O(1) Cover Hash & Async Decode Worker ==================== */
+/* ==================== O(1) Tombstone Cover Hash, Fallback Index & Worker Pool ==================== */
+
+enum {
+    MZT_COVER_HASH_EMPTY = -1,
+    MZT_COVER_HASH_TOMB = -2,
+    MZT_UPLOAD_BYTE_BUDGET = 4U * 1024U * 1024U,
+};
+
+#define MZT_UPLOAD_TIME_BUDGET_MS 1.5
 
 static uint64_t icon_fnv1a64(const char *s) {
     uint64_t h = UINT64_C(14695981039346656037);
@@ -1869,28 +1877,98 @@ static uint64_t icon_fnv1a64(const char *s) {
     return h;
 }
 
-static void cover_hash_rebuild(mzt_icon_bank *bank) {
-    for (int i = 0; i < MZT_COVER_HASH_CAP; ++i) {
-        bank->cover_hash[i] = -1;
+static bool icon_bank_ensure_covers(mzt_icon_bank *bank) {
+    if (bank == NULL) return false;
+    if (bank->covers != NULL) return true;
+    bank->covers = (mzt_cover_entry *)calloc((size_t)MZT_COVER_CACHE_SLOTS, sizeof(*bank->covers));
+    return bank->covers != NULL;
+}
+
+static void cover_fallback_reset(mzt_icon_bank *bank) {
+    for (int i = 0; i < MZT_COVER_FALLBACK_BUCKETS; ++i) {
+        bank->cover_cid_heads[i] = -1;
+        bank->cover_id_heads[i] = -1;
     }
     for (int i = 0; i < MZT_COVER_CACHE_SLOTS; ++i) {
+        bank->cover_cid_next[i] = -1;
+        bank->cover_id_next[i] = -1;
+    }
+}
+
+static void cover_fallback_unlink(mzt_icon_bank *bank, int slot_idx) {
+    if (bank == NULL || bank->covers == NULL || slot_idx < 0 || slot_idx >= MZT_COVER_CACHE_SLOTS) return;
+    const mzt_cover_entry *e = &bank->covers[slot_idx];
+    if (e->content_id[0] != '\0') {
+        uint32_t b = (uint32_t)(icon_fnv1a64(e->content_id) & (uint64_t)(MZT_COVER_FALLBACK_BUCKETS - 1));
+        int16_t *cur = &bank->cover_cid_heads[b];
+        while (*cur >= 0) {
+            if (*cur == (int16_t)slot_idx) {
+                *cur = bank->cover_cid_next[slot_idx];
+                break;
+            }
+            cur = &bank->cover_cid_next[*cur];
+        }
+        bank->cover_cid_next[slot_idx] = -1;
+    }
+    if (e->identity_hash != 0ULL) {
+        uint32_t b = (uint32_t)(e->identity_hash & (uint64_t)(MZT_COVER_FALLBACK_BUCKETS - 1));
+        int16_t *cur = &bank->cover_id_heads[b];
+        while (*cur >= 0) {
+            if (*cur == (int16_t)slot_idx) {
+                *cur = bank->cover_id_next[slot_idx];
+                break;
+            }
+            cur = &bank->cover_id_next[*cur];
+        }
+        bank->cover_id_next[slot_idx] = -1;
+    }
+}
+
+static void cover_fallback_link(mzt_icon_bank *bank, int slot_idx) {
+    if (bank == NULL || bank->covers == NULL || slot_idx < 0 || slot_idx >= MZT_COVER_CACHE_SLOTS) return;
+    const mzt_cover_entry *e = &bank->covers[slot_idx];
+    if (!e->occupied || e->slot == 0U) return;
+    if (e->content_id[0] != '\0') {
+        uint32_t b = (uint32_t)(icon_fnv1a64(e->content_id) & (uint64_t)(MZT_COVER_FALLBACK_BUCKETS - 1));
+        bank->cover_cid_next[slot_idx] = bank->cover_cid_heads[b];
+        bank->cover_cid_heads[b] = (int16_t)slot_idx;
+    }
+    if (e->identity_hash != 0ULL) {
+        uint32_t b = (uint32_t)(e->identity_hash & (uint64_t)(MZT_COVER_FALLBACK_BUCKETS - 1));
+        bank->cover_id_next[slot_idx] = bank->cover_id_heads[b];
+        bank->cover_id_heads[b] = (int16_t)slot_idx;
+    }
+}
+
+static void cover_hash_rebuild(mzt_icon_bank *bank) {
+    for (int i = 0; i < MZT_COVER_HASH_CAP; ++i) {
+        bank->cover_hash[i] = MZT_COVER_HASH_EMPTY;
+    }
+    bank->cover_hash_live = 0;
+    bank->cover_hash_tombstones = 0;
+    cover_fallback_reset(bank);
+    if (bank->covers == NULL) return;
+    uint32_t mask = (uint32_t)(MZT_COVER_HASH_CAP - 1);
+    for (int i = 0; i < MZT_COVER_CACHE_SLOTS; ++i) {
         if (!bank->covers[i].occupied) continue;
-        uint32_t mask = (uint32_t)(MZT_COVER_HASH_CAP - 1);
         uint32_t idx = (uint32_t)(icon_fnv1a64(bank->covers[i].key) & (uint64_t)mask);
         while (bank->cover_hash[idx] >= 0) {
             idx = (idx + 1U) & mask;
         }
         bank->cover_hash[idx] = (int16_t)i;
+        bank->cover_hash_live++;
+        cover_fallback_link(bank, i);
     }
 }
 
 static int cover_hash_find(const mzt_icon_bank *bank, const char *key) {
+    if (bank == NULL || bank->covers == NULL || key == NULL) return -1;
     uint32_t mask = (uint32_t)(MZT_COVER_HASH_CAP - 1);
     uint32_t idx = (uint32_t)(icon_fnv1a64(key) & (uint64_t)mask);
     for (int probes = 0; probes < MZT_COVER_HASH_CAP; ++probes) {
         int16_t slot = bank->cover_hash[idx];
-        if (slot < 0) return -1;
-        if (slot < MZT_COVER_CACHE_SLOTS && bank->covers[slot].occupied &&
+        if (slot == MZT_COVER_HASH_EMPTY) return -1;
+        if (slot >= 0 && slot < MZT_COVER_CACHE_SLOTS && bank->covers[slot].occupied &&
             strcmp(bank->covers[slot].key, key) == 0) {
             return (int)slot;
         }
@@ -1899,25 +1977,83 @@ static int cover_hash_find(const mzt_icon_bank *bank, const char *key) {
     return -1;
 }
 
-static void cover_hash_insert(mzt_icon_bank *bank, int slot_idx) {
-    if (slot_idx < 0 || slot_idx >= MZT_COVER_CACHE_SLOTS || !bank->covers[slot_idx].occupied) return;
+static void cover_hash_remove(mzt_icon_bank *bank, int slot_idx) {
+    if (bank == NULL || bank->covers == NULL || slot_idx < 0 || slot_idx >= MZT_COVER_CACHE_SLOTS) return;
+    if (!bank->covers[slot_idx].occupied) return;
     uint32_t mask = (uint32_t)(MZT_COVER_HASH_CAP - 1);
     uint32_t idx = (uint32_t)(icon_fnv1a64(bank->covers[slot_idx].key) & (uint64_t)mask);
     for (int probes = 0; probes < MZT_COVER_HASH_CAP; ++probes) {
-        if (bank->cover_hash[idx] < 0) {
-            bank->cover_hash[idx] = (int16_t)slot_idx;
+        int16_t slot = bank->cover_hash[idx];
+        if (slot == MZT_COVER_HASH_EMPTY) return;
+        if (slot == (int16_t)slot_idx) {
+            bank->cover_hash[idx] = MZT_COVER_HASH_TOMB;
+            if (bank->cover_hash_live > 0) bank->cover_hash_live--;
+            bank->cover_hash_tombstones++;
             return;
         }
-        if (bank->cover_hash[idx] == (int16_t)slot_idx) return;
+        idx = (idx + 1U) & mask;
+    }
+}
+
+static void cover_hash_insert(mzt_icon_bank *bank, int slot_idx) {
+    if (bank == NULL || bank->covers == NULL || slot_idx < 0 || slot_idx >= MZT_COVER_CACHE_SLOTS ||
+        !bank->covers[slot_idx].occupied) {
+        return;
+    }
+    if ((bank->cover_hash_live + bank->cover_hash_tombstones) > (MZT_COVER_HASH_CAP * 7) / 10 ||
+        bank->cover_hash_tombstones > MZT_COVER_HASH_CAP / 4) {
+        cover_hash_rebuild(bank);
+        return;
+    }
+    uint32_t mask = (uint32_t)(MZT_COVER_HASH_CAP - 1);
+    uint32_t idx = (uint32_t)(icon_fnv1a64(bank->covers[slot_idx].key) & (uint64_t)mask);
+    int first_tomb = -1;
+    for (int probes = 0; probes < MZT_COVER_HASH_CAP; ++probes) {
+        int16_t cur = bank->cover_hash[idx];
+        if (cur == (int16_t)slot_idx) {
+            return;
+        }
+        if (cur == MZT_COVER_HASH_TOMB) {
+            if (first_tomb < 0) first_tomb = (int)idx;
+        } else if (cur == MZT_COVER_HASH_EMPTY) {
+            if (first_tomb >= 0) {
+                bank->cover_hash[first_tomb] = (int16_t)slot_idx;
+                if (bank->cover_hash_tombstones > 0) bank->cover_hash_tombstones--;
+            } else {
+                bank->cover_hash[idx] = (int16_t)slot_idx;
+            }
+            bank->cover_hash_live++;
+            return;
+        }
         idx = (idx + 1U) & mask;
     }
     cover_hash_rebuild(bank);
 }
 
+static void cover_clear_entry(mzt_icon_bank *bank, mzt_renderer *r, int slot_idx, bool drop_gpu) {
+    if (bank == NULL || bank->covers == NULL || slot_idx < 0 || slot_idx >= MZT_COVER_CACHE_SLOTS) return;
+    mzt_cover_entry *e = &bank->covers[slot_idx];
+    if (!e->occupied) return;
+    if (e->pixel_bytes > 0U) {
+        bank->resident_bytes = (bank->resident_bytes >= (size_t)e->pixel_bytes)
+            ? (bank->resident_bytes - (size_t)e->pixel_bytes) : 0U;
+    }
+    uint32_t old_slot = e->slot;
+    cover_fallback_unlink(bank, slot_idx);
+    cover_hash_remove(bank, slot_idx);
+    memset(e, 0, sizeof(*e));
+    if (drop_gpu && r != NULL && old_slot != 0U) {
+        mzt_renderer_drop_image(r, old_slot);
+    }
+}
+
 static int cover_pick_lru_slot(const mzt_icon_bank *bank, bool allow_evict_loaded) {
+    if (bank == NULL || bank->covers == NULL) return -1;
     int empty_idx = -1;
     int miss_lru_idx = -1;
     uint64_t miss_lru_min = UINT64_MAX;
+    int noncrit_lru_idx = -1;
+    uint64_t noncrit_lru_min = UINT64_MAX;
     int lru_idx = 0;
     uint64_t lru_min = UINT64_MAX;
     for (int i = 0; i < MZT_COVER_CACHE_SLOTS; ++i) {
@@ -1930,6 +2066,10 @@ static int cover_pick_lru_slot(const mzt_icon_bank *bank, bool allow_evict_loade
             miss_lru_min = e->last_used;
             miss_lru_idx = i;
         }
+        if (!e->is_critical && e->last_used < noncrit_lru_min) {
+            noncrit_lru_min = e->last_used;
+            noncrit_lru_idx = i;
+        }
         if (e->last_used < lru_min) {
             lru_min = e->last_used;
             lru_idx = i;
@@ -1937,7 +2077,117 @@ static int cover_pick_lru_slot(const mzt_icon_bank *bank, bool allow_evict_loade
     }
     if (empty_idx >= 0) return empty_idx;
     if (miss_lru_idx >= 0) return miss_lru_idx;
-    return allow_evict_loaded ? lru_idx : -1;
+    if (!allow_evict_loaded) return -1;
+    return noncrit_lru_idx >= 0 ? noncrit_lru_idx : lru_idx;
+}
+
+static void cover_enforce_byte_budget(mzt_icon_bank *bank, mzt_renderer *r,
+                                      int exclude_idx, size_t incoming_bytes) {
+    if (bank == NULL || bank->covers == NULL || incoming_bytes == 0U) return;
+    size_t replaced_bytes = 0U;
+    if (exclude_idx >= 0 && exclude_idx < MZT_COVER_CACHE_SLOTS && bank->covers[exclude_idx].occupied) {
+        replaced_bytes = (size_t)bank->covers[exclude_idx].pixel_bytes;
+    }
+    for (;;) {
+        size_t base_bytes = bank->resident_bytes >= replaced_bytes
+            ? (bank->resident_bytes - replaced_bytes) : 0U;
+        if (base_bytes + incoming_bytes <= (size_t)MZT_COVER_RESIDENT_BUDGET_BYTES) break;
+        int victim_noncrit = -1;
+        uint64_t noncrit_min = UINT64_MAX;
+        int victim_any = -1;
+        uint64_t any_min = UINT64_MAX;
+        for (int i = 0; i < MZT_COVER_CACHE_SLOTS; ++i) {
+            if (i == exclude_idx) continue;
+            const mzt_cover_entry *e = &bank->covers[i];
+            if (!e->occupied || e->slot == 0U || e->pixel_bytes == 0U) continue;
+            if (!e->is_critical && e->last_used < noncrit_min) {
+                noncrit_min = e->last_used;
+                victim_noncrit = i;
+            }
+            if (e->last_used < any_min) {
+                any_min = e->last_used;
+                victim_any = i;
+            }
+        }
+        int victim = victim_noncrit >= 0 ? victim_noncrit : victim_any;
+        if (victim < 0) break;
+        cover_clear_entry(bank, r, victim, true);
+    }
+}
+
+static void cover_attach_identity(mzt_icon_bank *bank, int slot_idx,
+                                  const char *content_id, uint64_t identity_hash, bool is_critical) {
+    if (bank == NULL || bank->covers == NULL || slot_idx < 0 || slot_idx >= MZT_COVER_CACHE_SLOTS) return;
+    mzt_cover_entry *e = &bank->covers[slot_idx];
+    if (!e->occupied || e->slot == 0U) return;
+    bool need_relink = false;
+    bool want_cid = (content_id != NULL && content_id[0] != '\0' && strcmp(e->content_id, content_id) != 0);
+    bool want_id = (identity_hash != 0ULL && e->identity_hash != identity_hash);
+    if (is_critical) e->is_critical = true;
+    if (!want_cid && !want_id) return;
+    need_relink = true;
+    if (need_relink) cover_fallback_unlink(bank, slot_idx);
+    if (want_cid) {
+        snprintf(e->content_id, sizeof(e->content_id), "%s", content_id);
+    }
+    if (want_id) {
+        e->identity_hash = identity_hash;
+    }
+    if (need_relink) cover_fallback_link(bank, slot_idx);
+}
+
+static int cover_fallback_score_better(int cand_bucket, int best_bucket, int target_bucket) {
+    if (best_bucket <= 0) return 1;
+    bool cand_le = cand_bucket <= target_bucket;
+    bool best_le = best_bucket <= target_bucket;
+    if (cand_le && best_le) return cand_bucket > best_bucket ? 1 : 0;
+    if (cand_le && !best_le) return 1;
+    if (!cand_le && best_le) return 0;
+    return cand_bucket < best_bucket ? 1 : 0;
+}
+
+uint32_t mzt_icon_bank_find_resident_fallback(mzt_icon_bank *bank, const char *content_id,
+                                              const char *identity_key, int target_phys_px,
+                                              uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
+    if (bank == NULL || bank->covers == NULL) return 0U;
+    int target_bucket = mzt_cover_bucket_px(target_phys_px);
+    int best_idx = -1;
+    int best_bucket = 0;
+
+    if (content_id != NULL && content_id[0] != '\0') {
+        uint32_t b = (uint32_t)(icon_fnv1a64(content_id) & (uint64_t)(MZT_COVER_FALLBACK_BUCKETS - 1));
+        for (int16_t cur = bank->cover_cid_heads[b]; cur >= 0; cur = bank->cover_cid_next[cur]) {
+            const mzt_cover_entry *e = &bank->covers[cur];
+            if (!e->occupied || e->slot == 0U || strcmp(e->content_id, content_id) != 0) continue;
+            int eb = e->bucket_px > 0U ? (int)e->bucket_px : 256;
+            if (cover_fallback_score_better(eb, best_bucket, target_bucket)) {
+                best_idx = (int)cur;
+                best_bucket = eb;
+            }
+        }
+    }
+    if (best_idx < 0 && identity_key != NULL && identity_key[0] != '\0') {
+        uint64_t ih = icon_fnv1a64(identity_key);
+        if (ih != 0ULL) {
+            uint32_t b = (uint32_t)(ih & (uint64_t)(MZT_COVER_FALLBACK_BUCKETS - 1));
+            for (int16_t cur = bank->cover_id_heads[b]; cur >= 0; cur = bank->cover_id_next[cur]) {
+                const mzt_cover_entry *e = &bank->covers[cur];
+                if (!e->occupied || e->slot == 0U || e->identity_hash != ih) continue;
+                int eb = e->bucket_px > 0U ? (int)e->bucket_px : 256;
+                if (cover_fallback_score_better(eb, best_bucket, target_bucket)) {
+                    best_idx = (int)cur;
+                    best_bucket = eb;
+                }
+            }
+        }
+    }
+    if (best_idx < 0) return 0U;
+    mzt_cover_entry *hit = &bank->covers[best_idx];
+    hit->last_used = ++bank->lru_clock;
+    if (out_r != NULL) *out_r = hit->avg_r;
+    if (out_g != NULL) *out_g = hit->avg_g;
+    if (out_b != NULL) *out_b = hit->avg_b;
+    return hit->slot;
 }
 
 static bool stat_png_file(const char *path, int64_t *out_mtime_sec,
@@ -1962,21 +2212,61 @@ static const char *png_path_from_cache_key(const char *cache_key) {
     return p[0] != '\0' ? p : NULL;
 }
 
+uint8_t *mzt_icon_bank_rehydrate_cover_rgba(void *ctx, uint32_t slot, int *out_w, int *out_h) {
+    if (out_w != NULL) *out_w = 0;
+    if (out_h != NULL) *out_h = 0;
+    const mzt_icon_bank *bank = (const mzt_icon_bank *)ctx;
+    if (bank == NULL || bank->covers == NULL ||
+        slot < (uint32_t)MZT_IMG_COVER_BASE || slot > (uint32_t)MZT_IMG_COVER_MAX) {
+        return NULL;
+    }
+    int idx = (int)(slot - (uint32_t)MZT_IMG_COVER_BASE);
+    if (idx < 0 || idx >= MZT_COVER_CACHE_SLOTS) return NULL;
+    const mzt_cover_entry *e = &bank->covers[idx];
+    if (!e->occupied || e->slot != slot) return NULL;
+    const char *path = e->file_path[0] != '\0' ? e->file_path : png_path_from_cache_key(e->key);
+    if (path == NULL || path[0] == '\0') return NULL;
+    int max_dim = e->bucket_px > 0U ? (int)e->bucket_px : 256;
+    uint8_t *rgba = NULL;
+    int w = 0, h = 0;
+    if (!load_image_downscaled(path, max_dim, &rgba, &w, &h, NULL, NULL, NULL, NULL)) {
+        return NULL;
+    }
+    if (out_w != NULL) *out_w = w;
+    if (out_h != NULL) *out_h = h;
+    return rgba;
+}
+
+static bool job_higher_priority(const mzt_icon_decode_job *a, const mzt_icon_decode_job *b) {
+    if (a->is_critical != b->is_critical) return a->is_critical;
+    return a->last_requested_frame > b->last_requested_frame;
+}
+
+static bool result_higher_priority(const mzt_icon_decode_result *a, const mzt_icon_decode_result *b) {
+    if (a->is_critical != b->is_critical) return a->is_critical;
+    return a->last_requested_frame > b->last_requested_frame;
+}
+
 static void *icon_decode_worker(void *arg) {
-    mzt_icon_bank *bank = (mzt_icon_bank *)arg;
+    mzt_icon_worker_arg *warg = (mzt_icon_worker_arg *)arg;
+    mzt_icon_bank *bank = warg->bank;
+    int widx = warg->worker_idx;
     for (;;) {
         pthread_mutex_lock(&bank->mu);
         while (bank->pending_count == 0U && !bank->worker_stop) {
             pthread_cond_wait(&bank->cv, &bank->mu);
         }
         if (bank->worker_stop) {
-            bank->has_inflight = false;
+            bank->has_inflight[widx] = false;
+            bank->inflight_keys[widx][0] = '\0';
+            bank->inflight_requested_frames[widx] = 0ULL;
+            bank->inflight_critical[widx] = false;
             pthread_mutex_unlock(&bank->mu);
             break;
         }
         size_t best_idx = 0U;
         for (size_t i = 1U; i < bank->pending_count; ++i) {
-            if (bank->pending[i].last_requested_frame > bank->pending[best_idx].last_requested_frame) {
+            if (job_higher_priority(&bank->pending[i], &bank->pending[best_idx])) {
                 best_idx = i;
             }
         }
@@ -1986,9 +2276,18 @@ static void *icon_decode_worker(void *arg) {
                     (bank->pending_count - best_idx - 1U) * sizeof(bank->pending[0]));
         }
         bank->pending_count--;
-        snprintf(bank->inflight_key, sizeof(bank->inflight_key), "%s", job.cache_key);
-        bank->inflight_requested_frame = job.last_requested_frame;
-        bank->has_inflight = true;
+
+        /* Generation-stamped wanted check: drop invalidated or scrolled-off non-critical jobs before decoding. */
+        if (job.generation != bank->invalidation_gen ||
+            (!job.is_critical && job.last_requested_frame + 2ULL < bank->frame_epoch)) {
+            pthread_mutex_unlock(&bank->mu);
+            continue;
+        }
+
+        snprintf(bank->inflight_keys[widx], sizeof(bank->inflight_keys[widx]), "%s", job.cache_key);
+        bank->inflight_requested_frames[widx] = job.last_requested_frame;
+        bank->inflight_critical[widx] = job.is_critical;
+        bank->has_inflight[widx] = true;
         pthread_mutex_unlock(&bank->mu);
 
         uint8_t *rgba = NULL;
@@ -1998,23 +2297,31 @@ static void *icon_decode_worker(void *arg) {
         bool has_stat = false;
         bool ok = false;
         bool enoent = false;
+        char resolved_path[512];
+        resolved_path[0] = '\0';
         int target_dim = job.max_dim > 0 ? job.max_dim : 256;
         if (job.is_sidecar) {
             char sidecar_path[PATH_MAX];
             if (find_sidecar_image(job.path, sidecar_path)) {
+                size_t sp_len = strlen(sidecar_path);
+                if (sp_len < sizeof(resolved_path)) memcpy(resolved_path, sidecar_path, sp_len + 1U);
                 has_stat = stat_png_file(sidecar_path, &fms, &fmn, &fsz);
                 ok = load_image_downscaled(sidecar_path, target_dim, &rgba, &w, &h, &ar, &ag, &ab, NULL);
             }
         } else {
+            size_t jp_len = strlen(job.path);
+            if (jp_len < sizeof(resolved_path)) memcpy(resolved_path, job.path, jp_len + 1U);
             has_stat = stat_png_file(job.path, &fms, &fmn, &fsz);
             ok = load_image_downscaled(job.path, target_dim, &rgba, &w, &h, &ar, &ag, &ab, &enoent);
         }
 
         pthread_mutex_lock(&bank->mu);
-        uint64_t final_req_frame = bank->inflight_requested_frame;
-        bank->has_inflight = false;
-        bank->inflight_key[0] = '\0';
-        bank->inflight_requested_frame = 0ULL;
+        uint64_t final_req_frame = bank->inflight_requested_frames[widx];
+        bool final_critical = bank->inflight_critical[widx];
+        bank->has_inflight[widx] = false;
+        bank->inflight_keys[widx][0] = '\0';
+        bank->inflight_requested_frames[widx] = 0ULL;
+        bank->inflight_critical[widx] = false;
         if (bank->worker_stop || job.generation != bank->invalidation_gen) {
             free(rgba);
         } else {
@@ -2031,6 +2338,9 @@ static void *icon_decode_worker(void *arg) {
                 mzt_icon_decode_result *res = &bank->completed[bank->completed_count++];
                 memset(res, 0, sizeof(*res));
                 snprintf(res->cache_key, sizeof(res->cache_key), "%s", job.cache_key);
+                snprintf(res->file_path, sizeof(res->file_path), "%s", resolved_path);
+                snprintf(res->content_id, sizeof(res->content_id), "%s", job.content_id);
+                res->identity_hash = job.identity_hash;
                 res->rgba = rgba;
                 res->enoent = (!ok && !job.is_sidecar && enoent);
                 if (res->enoent) {
@@ -2038,6 +2348,7 @@ static void *icon_decode_worker(void *arg) {
                 }
                 res->width = w;
                 res->height = h;
+                res->bucket_px = target_dim;
                 res->avg_r = ar;
                 res->avg_g = ag;
                 res->avg_b = ab;
@@ -2047,6 +2358,7 @@ static void *icon_decode_worker(void *arg) {
                 res->has_file_stat = has_stat;
                 res->ok = ok;
                 res->is_sidecar = job.is_sidecar;
+                res->is_critical = final_critical;
                 res->generation = job.generation;
                 res->last_requested_frame = final_req_frame;
             } else {
@@ -2059,7 +2371,9 @@ static void *icon_decode_worker(void *arg) {
 }
 
 static void icon_bank_enqueue_async(mzt_icon_bank *bank, const char *cache_key,
-                                    const char *path, int max_dim, bool is_sidecar) {
+                                    const char *path, const char *content_id,
+                                    uint64_t identity_hash, int max_dim,
+                                    bool is_sidecar, bool is_critical) {
     if (bank == NULL || !bank->sync_inited || cache_key == NULL || path == NULL) return;
     pthread_mutex_lock(&bank->mu);
     if (bank->worker_stop) {
@@ -2067,14 +2381,24 @@ static void icon_bank_enqueue_async(mzt_icon_bank *bank, const char *cache_key,
         return;
     }
     uint64_t req_frame = bank->frame_epoch;
-    if (bank->has_inflight && strcmp(bank->inflight_key, cache_key) == 0) {
-        if (req_frame > bank->inflight_requested_frame) bank->inflight_requested_frame = req_frame;
-        pthread_mutex_unlock(&bank->mu);
-        return;
+    for (int w = 0; w < bank->worker_count; ++w) {
+        if (bank->has_inflight[w] && strcmp(bank->inflight_keys[w], cache_key) == 0) {
+            if (req_frame > bank->inflight_requested_frames[w]) bank->inflight_requested_frames[w] = req_frame;
+            if (is_critical) bank->inflight_critical[w] = true;
+            pthread_mutex_unlock(&bank->mu);
+            return;
+        }
     }
     for (size_t i = 0U; i < bank->pending_count; ++i) {
         if (strcmp(bank->pending[i].cache_key, cache_key) == 0) {
             if (req_frame > bank->pending[i].last_requested_frame) bank->pending[i].last_requested_frame = req_frame;
+            if (is_critical) bank->pending[i].is_critical = true;
+            if (content_id != NULL && content_id[0] != '\0' && bank->pending[i].content_id[0] == '\0') {
+                snprintf(bank->pending[i].content_id, sizeof(bank->pending[i].content_id), "%s", content_id);
+            }
+            if (identity_hash != 0ULL && bank->pending[i].identity_hash == 0ULL) {
+                bank->pending[i].identity_hash = identity_hash;
+            }
             pthread_mutex_unlock(&bank->mu);
             return;
         }
@@ -2082,13 +2406,35 @@ static void icon_bank_enqueue_async(mzt_icon_bank *bank, const char *cache_key,
     for (size_t i = 0U; i < bank->completed_count; ++i) {
         if (strcmp(bank->completed[i].cache_key, cache_key) == 0) {
             if (req_frame > bank->completed[i].last_requested_frame) bank->completed[i].last_requested_frame = req_frame;
+            if (is_critical) bank->completed[i].is_critical = true;
+            if (content_id != NULL && content_id[0] != '\0' && bank->completed[i].content_id[0] == '\0') {
+                snprintf(bank->completed[i].content_id, sizeof(bank->completed[i].content_id), "%s", content_id);
+            }
+            if (identity_hash != 0ULL && bank->completed[i].identity_hash == 0ULL) {
+                bank->completed[i].identity_hash = identity_hash;
+            }
             pthread_mutex_unlock(&bank->mu);
             return;
         }
     }
 
     if (!bank->worker_started) {
-        if (pthread_create(&bank->worker_thread, NULL, icon_decode_worker, bank) == 0) {
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        int target_workers = (ncpu > 0L) ? (int)(ncpu / 2L) : 2;
+        if (target_workers < 2) target_workers = 2;
+        if (target_workers > MZT_ICON_MAX_WORKERS) target_workers = MZT_ICON_MAX_WORKERS;
+        int created = 0;
+        for (int w = 0; w < target_workers; ++w) {
+            bank->worker_args[w].bank = bank;
+            bank->worker_args[w].worker_idx = w;
+            if (pthread_create(&bank->worker_threads[w], NULL, icon_decode_worker, &bank->worker_args[w]) == 0) {
+                created++;
+            } else {
+                break;
+            }
+        }
+        if (created > 0) {
+            bank->worker_count = created;
             bank->worker_started = true;
         } else {
             pthread_mutex_unlock(&bank->mu);
@@ -2110,8 +2456,13 @@ static void icon_bank_enqueue_async(mzt_icon_bank *bank, const char *cache_key,
     memset(j, 0, sizeof(*j));
     snprintf(j->cache_key, sizeof(j->cache_key), "%s", cache_key);
     snprintf(j->path, sizeof(j->path), "%s", path);
+    if (content_id != NULL && content_id[0] != '\0') {
+        snprintf(j->content_id, sizeof(j->content_id), "%s", content_id);
+    }
+    j->identity_hash = identity_hash;
     j->max_dim = max_dim > 0 ? max_dim : 256;
     j->is_sidecar = is_sidecar;
+    j->is_critical = is_critical;
     j->generation = bank->invalidation_gen;
     j->last_requested_frame = req_frame;
     pthread_cond_signal(&bank->cv);
@@ -2125,6 +2476,7 @@ void mzt_icon_bank_init(mzt_icon_bank *bank) {
     memset(bank, 0, sizeof(*bank));
     bank->sync_decode = true;
     bank->frame_epoch = 1ULL;
+    (void)icon_bank_ensure_covers(bank);
     cover_hash_rebuild(bank);
     if (pthread_mutex_init(&bank->mu, NULL) == 0) {
         if (pthread_cond_init(&bank->cv, NULL) == 0) {
@@ -2140,12 +2492,12 @@ void mzt_icon_bank_destroy(mzt_icon_bank *bank) {
     if (bank->sync_inited) {
         pthread_mutex_lock(&bank->mu);
         bank->worker_stop = true;
-        bool need_join = bank->worker_started;
+        int njoin = bank->worker_started ? bank->worker_count : 0;
         pthread_cond_broadcast(&bank->cv);
         pthread_mutex_unlock(&bank->mu);
 
-        if (need_join) {
-            (void)pthread_join(bank->worker_thread, NULL);
+        for (int w = 0; w < njoin; ++w) {
+            (void)pthread_join(bank->worker_threads[w], NULL);
         }
         for (size_t i = 0U; i < bank->completed_count; ++i) {
             free(bank->completed[i].rgba);
@@ -2160,6 +2512,7 @@ void mzt_icon_bank_destroy(mzt_icon_bank *bank) {
         free(bank->enoent_paths[i]);
     }
     free(bank->enoent_paths);
+    free(bank->covers);
     memset(bank, 0, sizeof(*bank));
     cover_hash_rebuild(bank);
 }
@@ -2171,24 +2524,44 @@ void mzt_icon_bank_set_sync_decode(mzt_icon_bank *bank, bool sync_decode) {
 
 void mzt_icon_bank_begin_frame(mzt_icon_bank *bank) {
     if (bank == NULL) return;
-    bank->frame_epoch++;
+    if (bank->sync_inited) {
+        pthread_mutex_lock(&bank->mu);
+        bank->frame_epoch++;
+        pthread_mutex_unlock(&bank->mu);
+    } else {
+        bank->frame_epoch++;
+    }
 }
 
 bool mzt_icon_bank_has_pending(mzt_icon_bank *bank) {
     if (bank == NULL || !bank->sync_inited) return false;
     pthread_mutex_lock(&bank->mu);
-    bool busy = (bank->pending_count > 0U || bank->completed_count > 0U || bank->has_inflight);
+    bool inflight_any = false;
+    for (int w = 0; w < bank->worker_count; ++w) {
+        if (bank->has_inflight[w]) {
+            inflight_any = true;
+            break;
+        }
+    }
+    bool busy = (bank->pending_count > 0U || bank->completed_count > 0U || inflight_any);
     pthread_mutex_unlock(&bank->mu);
     return busy;
 }
 
 bool mzt_icon_bank_pump_decoded(mzt_icon_bank *bank, mzt_renderer *r, int max_uploads_per_frame) {
-    if (bank == NULL || r == NULL || !bank->sync_inited) return false;
-    if (max_uploads_per_frame <= 0) max_uploads_per_frame = 8;
+    if (bank == NULL || r == NULL || !bank->sync_inited || !icon_bank_ensure_covers(bank)) return false;
 
     bool uploaded_any = false;
-    int budget = max_uploads_per_frame;
-    while (budget > 0 && !mzt_renderer_image_backpressured(r)) {
+    int uploaded_count = 0;
+    size_t uploaded_bytes = 0U;
+    double start_ms = mzt_now_ms();
+
+    while (!mzt_renderer_image_backpressured(r)) {
+        if (uploaded_count >= 1) {
+            if (uploaded_bytes >= (size_t)MZT_UPLOAD_BYTE_BUDGET) break;
+            if ((mzt_now_ms() - start_ms) >= MZT_UPLOAD_TIME_BUDGET_MS) break;
+            if (max_uploads_per_frame > 0 && uploaded_count >= max_uploads_per_frame) break;
+        }
         pthread_mutex_lock(&bank->mu);
         if (bank->completed_count == 0U) {
             pthread_mutex_unlock(&bank->mu);
@@ -2196,7 +2569,7 @@ bool mzt_icon_bank_pump_decoded(mzt_icon_bank *bank, mzt_renderer *r, int max_up
         }
         size_t best_idx = 0U;
         for (size_t i = 1U; i < bank->completed_count; ++i) {
-            if (bank->completed[i].last_requested_frame > bank->completed[best_idx].last_requested_frame) {
+            if (result_higher_priority(&bank->completed[i], &bank->completed[best_idx])) {
                 best_idx = i;
             }
         }
@@ -2213,8 +2586,15 @@ bool mzt_icon_bank_pump_decoded(mzt_icon_bank *bank, mzt_renderer *r, int max_up
         bool decoded = res.ok && res.rgba != NULL && res.width > 0 && res.height > 0;
         int existing = current ? cover_hash_find(bank, res.cache_key) : -1;
         int target = decoded && current ? (existing >= 0 ? existing : cover_pick_lru_slot(bank, true)) : -1;
+        size_t img_bytes = (decoded && (size_t)res.width <= SIZE_MAX / 4U / (size_t)res.height)
+            ? ((size_t)res.width * (size_t)res.height * 4U) : 0U;
+        if (target >= 0 && img_bytes > 0U) {
+            cover_enforce_byte_budget(bank, r, target, img_bytes);
+        }
         uint32_t slot = target >= 0 ? (uint32_t)(MZT_IMG_COVER_BASE + target) : 0U;
-        bool uploaded = slot != 0U && mzt_renderer_set_image(r, slot, res.width, res.height, res.rgba);
+        uint64_t next_stamp = bank->lru_clock + 1ULL;
+        bool uploaded = slot != 0U &&
+            mzt_renderer_set_cover_image(r, slot, res.width, res.height, res.rgba, next_stamp);
         if (!uploaded && mzt_renderer_image_backpressured(r)) {
             /* Re-queue until the renderer retires an upload. */
             pthread_mutex_lock(&bank->mu);
@@ -2248,60 +2628,83 @@ bool mzt_icon_bank_pump_decoded(mzt_icon_bank *bank, mzt_renderer *r, int max_up
         if (decoded) {
             if (uploaded) {
                 mzt_cover_entry *e = &bank->covers[target];
-                bool replaced = existing < 0 && e->occupied;
+                uint64_t keep_resident_id = (existing >= 0 && e->slot != 0U) ? e->resident_id : 0ULL;
+                char keep_cid[65];
+                keep_cid[0] = '\0';
+                uint64_t keep_id_hash = 0ULL;
+                if (existing >= 0) {
+                    snprintf(keep_cid, sizeof(keep_cid), "%s", e->content_id);
+                    keep_id_hash = e->identity_hash;
+                }
+                if (e->occupied) {
+                    cover_clear_entry(bank, NULL, target, false);
+                }
                 uint64_t stamp = ++bank->lru_clock;
                 *e = (mzt_cover_entry){
+                    .identity_hash = res.identity_hash != 0ULL ? res.identity_hash : keep_id_hash,
                     .slot = slot,
-                    .last_used = stamp,
-                    .resident_id = existing >= 0 && e->slot != 0U ? e->resident_id : stamp,
-                    .occupied = true,
+                    .pixel_bytes = (uint32_t)img_bytes,
+                    .bucket_px = (uint16_t)(res.bucket_px > 0 ? res.bucket_px : 256),
                     .avg_r = res.avg_r,
                     .avg_g = res.avg_g,
                     .avg_b = res.avg_b,
+                    .last_used = stamp,
+                    .resident_id = keep_resident_id != 0ULL ? keep_resident_id : stamp,
                     .file_mtime_sec = res.file_mtime_sec,
                     .file_mtime_nsec = res.file_mtime_nsec,
                     .file_size = res.file_size,
                     .has_file_stat = res.has_file_stat,
+                    .occupied = true,
+                    .is_critical = res.is_critical,
+                    .is_sidecar = res.is_sidecar,
                 };
                 snprintf(e->key, sizeof(e->key), "%s", res.cache_key);
-                if (replaced) cover_hash_rebuild(bank);
-                else cover_hash_insert(bank, target);
+                snprintf(e->file_path, sizeof(e->file_path), "%s", res.file_path);
+                if (res.content_id[0] != '\0') {
+                    snprintf(e->content_id, sizeof(e->content_id), "%s", res.content_id);
+                } else if (keep_cid[0] != '\0') {
+                    snprintf(e->content_id, sizeof(e->content_id), "%s", keep_cid);
+                }
+                bank->resident_bytes += img_bytes;
+                cover_hash_insert(bank, target);
+                cover_fallback_link(bank, target);
                 uploaded_any = true;
+                uploaded_bytes += img_bytes;
+                uploaded_count++;
             }
             free(res.rgba);
             free(res.enoent_path);
-            budget--;
         } else {
             free(res.rgba);
             if (res.is_sidecar) {
                 bank->lru_clock++;
                 int miss_target = existing >= 0 ? existing : cover_pick_lru_slot(bank, false);
                 if (miss_target >= 0) {
-                    bool replaced = (existing < 0 && bank->covers[miss_target].occupied);
+                    if (bank->covers[miss_target].occupied) {
+                        cover_clear_entry(bank, r, miss_target, true);
+                    }
                     mzt_cover_entry *e = &bank->covers[miss_target];
                     memset(e, 0, sizeof(*e));
                     snprintf(e->key, sizeof(e->key), "%s", res.cache_key);
                     e->last_used = bank->lru_clock;
                     e->occupied = true;
+                    e->is_sidecar = true;
                     e->slot = 0U;
                     e->avg_r = 96U;
                     e->avg_g = 124U;
                     e->avg_b = 158U;
-                    if (replaced) cover_hash_rebuild(bank);
-                    else cover_hash_insert(bank, miss_target);
+                    cover_hash_insert(bank, miss_target);
                 }
             } else {
                 if (res.enoent && res.enoent_path != NULL) {
                     icon_bank_record_enoent(bank, res.enoent_path);
                     if (existing >= 0) {
-                        memset(&bank->covers[existing], 0, sizeof(bank->covers[existing]));
-                        cover_hash_rebuild(bank);
+                        cover_clear_entry(bank, r, existing, true);
                     }
                     uploaded_any = true;
                 } else if (existing >= 0 && bank->covers[existing].stale) {
                     /* Stale runtime artwork disappeared or failed decode: drop cached slot so UI shows fallback. */
-                    memset(&bank->covers[existing], 0, sizeof(bank->covers[existing]));
-                    cover_hash_rebuild(bank);
+                    cover_clear_entry(bank, r, existing, true);
                     uploaded_any = true;
                 }
             }
@@ -2425,12 +2828,13 @@ uint32_t mzt_icon_bank_resolve_cover_sized(mzt_icon_bank *bank, mzt_renderer *r,
     if (out_g != NULL) *out_g = def_g;
     if (out_b != NULL) *out_b = def_b;
 
-    if (bank == NULL || r == NULL || audio_path == NULL || audio_path[0] == '\0') {
+    if (bank == NULL || r == NULL || audio_path == NULL || audio_path[0] == '\0' ||
+        !icon_bank_ensure_covers(bank)) {
         return fallback;
     }
 
     const char *key = audio_path;
-    (void)album_key;
+    uint64_t id_hash = (album_key != NULL && album_key[0] != '\0') ? icon_fnv1a64(album_key) : 0ULL;
     size_t key_len = strlen(key);
     bool key_is_img = has_cover_image_ext(key, key_len);
     const char *slash = strrchr(key, '/');
@@ -2459,6 +2863,7 @@ uint32_t mzt_icon_bank_resolve_cover_sized(mzt_icon_bank *bank, mzt_renderer *r,
         mzt_cover_entry *e = &bank->covers[found];
         e->last_used = bank->lru_clock;
         if (e->slot != 0U) {
+            if (id_hash != 0ULL) cover_attach_identity(bank, found, NULL, id_hash, false);
             if (out_r != NULL) *out_r = e->avg_r;
             if (out_g != NULL) *out_g = e->avg_g;
             if (out_b != NULL) *out_b = e->avg_b;
@@ -2472,7 +2877,7 @@ uint32_t mzt_icon_bank_resolve_cover_sized(mzt_icon_bank *bank, mzt_renderer *r,
     }
 
     if (!bank->sync_decode) {
-        icon_bank_enqueue_async(bank, dir_key, audio_path, bucket, true);
+        icon_bank_enqueue_async(bank, dir_key, audio_path, NULL, id_hash, bucket, true, false);
         return fallback;
     }
 
@@ -2485,29 +2890,51 @@ uint32_t mzt_icon_bank_resolve_cover_sized(mzt_icon_bank *bank, mzt_renderer *r,
     }
 
     int target = cover_pick_lru_slot(bank, true);
-    mzt_cover_entry entry = {
-        .last_used = bank->lru_clock, .occupied = true, .avg_r = def_r, .avg_g = def_g, .avg_b = def_b,
-    };
+    if (target < 0) return fallback;
     uint8_t *rgba = NULL;
     int w = 0, h = 0;
-    if (!load_image_downscaled(img_path, bucket, &rgba, &w, &h, &entry.avg_r, &entry.avg_g, &entry.avg_b, NULL)) {
+    uint8_t ar = def_r, ag = def_g, ab = def_b;
+    if (!load_image_downscaled(img_path, bucket, &rgba, &w, &h, &ar, &ag, &ab, NULL)) {
         return fallback;
     }
+    size_t img_bytes = (size_t)w * (size_t)h * 4U;
+    cover_enforce_byte_budget(bank, r, target, img_bytes);
     uint32_t slot = (uint32_t)(MZT_IMG_COVER_BASE + target);
-    bool uploaded = mzt_renderer_set_image(r, slot, w, h, rgba);
+    uint64_t stamp = ++bank->lru_clock;
+    bool uploaded = mzt_renderer_set_cover_image(r, slot, w, h, rgba, stamp);
     free(rgba);
     if (!uploaded) return fallback;
 
-    entry.slot = slot;
-    snprintf(entry.key, sizeof(entry.key), "%s", dir_key);
-    bool replaced = bank->covers[target].occupied;
-    bank->covers[target] = entry;
+    if (bank->covers[target].occupied) {
+        cover_clear_entry(bank, NULL, target, false);
+    }
+    mzt_cover_entry *e = &bank->covers[target];
+    *e = (mzt_cover_entry){
+        .identity_hash = id_hash,
+        .slot = slot,
+        .pixel_bytes = (uint32_t)img_bytes,
+        .bucket_px = (uint16_t)bucket,
+        .avg_r = ar,
+        .avg_g = ag,
+        .avg_b = ab,
+        .last_used = stamp,
+        .resident_id = stamp,
+        .occupied = true,
+        .is_sidecar = true,
+    };
+    snprintf(e->key, sizeof(e->key), "%s", dir_key);
+    {
+        size_t ip_len = strlen(img_path);
+        if (ip_len < sizeof(e->file_path)) memcpy(e->file_path, img_path, ip_len + 1U);
+        else e->file_path[0] = '\0';
+    }
+    bank->resident_bytes += img_bytes;
     if (slash != NULL && slash > key) sidecar_miss_clear(bank, bucket, key, dir_len);
-    if (replaced) cover_hash_rebuild(bank);
-    else cover_hash_insert(bank, target);
-    if (out_r != NULL) *out_r = entry.avg_r;
-    if (out_g != NULL) *out_g = entry.avg_g;
-    if (out_b != NULL) *out_b = entry.avg_b;
+    cover_hash_insert(bank, target);
+    cover_fallback_link(bank, target);
+    if (out_r != NULL) *out_r = ar;
+    if (out_g != NULL) *out_g = ag;
+    if (out_b != NULL) *out_b = ab;
     return slot;
 }
 
@@ -2522,53 +2949,57 @@ void mzt_icon_bank_invalidate_png(mzt_icon_bank *bank, const char *png_path) {
     memset(bank->sidecar_misses, 0, sizeof(bank->sidecar_misses));
     bool all = (png_path == NULL || png_path[0] == '\0');
     const char *match_path = all ? NULL : png_path;
-    bool need_hash_rebuild = false;
     bool need_worker_scrub = false;
 
-    if (!all) {
-        int64_t fms = 0, fmn = 0, fsz = 0;
-        bool have_stat = stat_png_file(png_path, &fms, &fmn, &fsz);
-        bool matched_cached = false;
-        for (int i = 0; i < MZT_COVER_CACHE_SLOTS; ++i) {
-            mzt_cover_entry *e = &bank->covers[i];
-            if (!e->occupied || !png_cache_key_matches(e->key, match_path)) continue;
-            matched_cached = true;
-            if (have_stat && e->slot != 0U && e->has_file_stat &&
-                e->file_mtime_sec == fms && e->file_mtime_nsec == fmn && e->file_size == fsz) {
-                e->stale = false;
-                continue;
-            }
-            /* Keep existing GPU slot visible while a background re-decode refreshes it. */
-            e->stale = true;
-            need_worker_scrub = true;
-        }
-        if (!matched_cached) {
-            need_worker_scrub = true;
-        }
-    } else {
-        for (int i = 0; i < MZT_COVER_CACHE_SLOTS; ++i) {
-            mzt_cover_entry *e = &bank->covers[i];
-            if (!e->occupied || !png_cache_key_matches(e->key, NULL)) continue;
-            const char *ep = png_path_from_cache_key(e->key);
+    if (bank->covers != NULL) {
+        if (!all) {
             int64_t fms = 0, fmn = 0, fsz = 0;
-            if (!stat_png_file(ep, &fms, &fmn, &fsz)) {
-                memset(e, 0, sizeof(*e));
-                need_hash_rebuild = true;
-            } else {
-                e->stale = !e->has_file_stat || e->file_mtime_sec != fms ||
-                           e->file_mtime_nsec != fmn || e->file_size != fsz;
+            bool have_stat = stat_png_file(png_path, &fms, &fmn, &fsz);
+            bool matched_cached = false;
+            for (int i = 0; i < MZT_COVER_CACHE_SLOTS; ++i) {
+                mzt_cover_entry *e = &bank->covers[i];
+                if (!e->occupied || !png_cache_key_matches(e->key, match_path)) continue;
+                matched_cached = true;
+                if (have_stat && e->slot != 0U && e->has_file_stat &&
+                    e->file_mtime_sec == fms && e->file_mtime_nsec == fmn && e->file_size == fsz) {
+                    e->stale = false;
+                    continue;
+                }
+                /* Keep existing GPU slot visible while a background re-decode refreshes it. */
+                e->stale = true;
+                need_worker_scrub = true;
             }
+            if (!matched_cached) {
+                need_worker_scrub = true;
+            }
+        } else {
+            for (int i = 0; i < MZT_COVER_CACHE_SLOTS; ++i) {
+                mzt_cover_entry *e = &bank->covers[i];
+                if (!e->occupied || !png_cache_key_matches(e->key, NULL)) continue;
+                const char *ep = png_path_from_cache_key(e->key);
+                int64_t fms = 0, fmn = 0, fsz = 0;
+                if (!stat_png_file(ep, &fms, &fmn, &fsz)) {
+                    cover_clear_entry(bank, NULL, i, false);
+                } else {
+                    e->stale = !e->has_file_stat || e->file_mtime_sec != fms ||
+                               e->file_mtime_nsec != fmn || e->file_size != fsz;
+                }
+            }
+            need_worker_scrub = true;
         }
-        need_worker_scrub = true;
-    }
-
-    if (need_hash_rebuild) {
-        cover_hash_rebuild(bank);
     }
 
     if (bank->sync_inited && need_worker_scrub) {
         pthread_mutex_lock(&bank->mu);
-        bool bump_gen = all || (bank->has_inflight && png_cache_key_matches(bank->inflight_key, match_path));
+        bool bump_gen = all;
+        if (!bump_gen) {
+            for (int w = 0; w < bank->worker_count; ++w) {
+                if (bank->has_inflight[w] && png_cache_key_matches(bank->inflight_keys[w], match_path)) {
+                    bump_gen = true;
+                    break;
+                }
+            }
+        }
         if (bump_gen) {
             bank->invalidation_gen++;
         }
@@ -2598,9 +3029,11 @@ void mzt_icon_bank_invalidate_png(mzt_icon_bank *bank, const char *png_path) {
     }
 }
 
-uint32_t mzt_icon_bank_resolve_png_file_sized(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
-                                              const char *png_path, int target_phys_px,
-                                              uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
+static uint32_t resolve_png_file_internal(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
+                                          const char *png_path, const char *content_id,
+                                          uint64_t identity_hash, bool is_critical,
+                                          int target_phys_px,
+                                          uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
     uint32_t fallback = (th != NULL && th->is_dark)
         ? (uint32_t)MZT_IMG_ALBUM_FALLBACK_DARK
         : (uint32_t)MZT_IMG_ALBUM_FALLBACK_LIGHT;
@@ -2609,7 +3042,8 @@ uint32_t mzt_icon_bank_resolve_png_file_sized(mzt_icon_bank *bank, mzt_renderer 
     if (out_g != NULL) *out_g = def_g;
     if (out_b != NULL) *out_b = def_b;
 
-    if (bank == NULL || r == NULL || png_path == NULL || png_path[0] == '\0') {
+    if (bank == NULL || r == NULL || png_path == NULL || png_path[0] == '\0' ||
+        !icon_bank_ensure_covers(bank)) {
         return fallback;
     }
 
@@ -2624,8 +3058,10 @@ uint32_t mzt_icon_bank_resolve_png_file_sized(mzt_icon_bank *bank, mzt_renderer 
         e->last_used = bank->lru_clock;
         if (e->stale) {
             if (!bank->sync_decode) {
-                icon_bank_enqueue_async(bank, cache_key, png_path, bucket, false);
+                icon_bank_enqueue_async(bank, cache_key, png_path, content_id, identity_hash,
+                                        bucket, false, is_critical);
                 if (e->slot != 0U) {
+                    cover_attach_identity(bank, found, content_id, identity_hash, is_critical);
                     if (out_r != NULL) *out_r = e->avg_r;
                     if (out_g != NULL) *out_g = e->avg_g;
                     if (out_b != NULL) *out_b = e->avg_b;
@@ -2640,9 +3076,17 @@ uint32_t mzt_icon_bank_resolve_png_file_sized(mzt_icon_bank *bank, mzt_renderer 
             uint8_t ar = def_r, ag = def_g, ab = def_b;
             bool enoent = false;
             if (load_image_downscaled(png_path, bucket, &rgba, &w, &h, &ar, &ag, &ab, &enoent)) {
+                size_t img_bytes = (size_t)w * (size_t)h * 4U;
+                cover_enforce_byte_budget(bank, r, found, img_bytes);
                 uint32_t slot = e->slot != 0U ? e->slot : (uint32_t)(MZT_IMG_COVER_BASE + found);
-                if (mzt_renderer_set_image(r, slot, w, h, rgba)) {
+                uint64_t ver = ++bank->lru_clock;
+                if (mzt_renderer_set_cover_image(r, slot, w, h, rgba, ver)) {
+                    bank->resident_bytes = (bank->resident_bytes >= (size_t)e->pixel_bytes)
+                        ? (bank->resident_bytes - (size_t)e->pixel_bytes) : 0U;
                     e->slot = slot;
+                    e->pixel_bytes = (uint32_t)img_bytes;
+                    e->bucket_px = (uint16_t)bucket;
+                    snprintf(e->file_path, sizeof(e->file_path), "%s", png_path);
                     e->avg_r = ar;
                     e->avg_g = ag;
                     e->avg_b = ab;
@@ -2651,6 +3095,8 @@ uint32_t mzt_icon_bank_resolve_png_file_sized(mzt_icon_bank *bank, mzt_renderer 
                     e->file_size = fsz;
                     e->has_file_stat = has_stat;
                     e->stale = false;
+                    bank->resident_bytes += img_bytes;
+                    cover_attach_identity(bank, found, content_id, identity_hash, is_critical);
                     if (out_r != NULL) *out_r = e->avg_r;
                     if (out_g != NULL) *out_g = e->avg_g;
                     if (out_b != NULL) *out_b = e->avg_b;
@@ -2661,11 +3107,11 @@ uint32_t mzt_icon_bank_resolve_png_file_sized(mzt_icon_bank *bank, mzt_renderer 
             } else if (enoent) {
                 icon_bank_record_enoent(bank, png_path);
             }
-            memset(e, 0, sizeof(*e));
-            cover_hash_rebuild(bank);
+            cover_clear_entry(bank, r, found, true);
             return fallback;
         }
         if (e->slot != 0U) {
+            cover_attach_identity(bank, found, content_id, identity_hash, is_critical);
             if (out_r != NULL) *out_r = e->avg_r;
             if (out_g != NULL) *out_g = e->avg_g;
             if (out_b != NULL) *out_b = e->avg_b;
@@ -2675,7 +3121,8 @@ uint32_t mzt_icon_bank_resolve_png_file_sized(mzt_icon_bank *bank, mzt_renderer 
     }
 
     if (!bank->sync_decode) {
-        icon_bank_enqueue_async(bank, cache_key, png_path, bucket, false);
+        icon_bank_enqueue_async(bank, cache_key, png_path, content_id, identity_hash,
+                                bucket, false, is_critical);
         return fallback;
     }
 
@@ -2692,26 +3139,58 @@ uint32_t mzt_icon_bank_resolve_png_file_sized(mzt_icon_bank *bank, mzt_renderer 
     }
 
     int target = cover_pick_lru_slot(bank, true);
+    if (target < 0) {
+        free(rgba);
+        return fallback;
+    }
+    size_t img_bytes = (size_t)w * (size_t)h * 4U;
+    cover_enforce_byte_budget(bank, r, target, img_bytes);
     uint32_t slot = (uint32_t)(MZT_IMG_COVER_BASE + target);
-    bool uploaded = mzt_renderer_set_image(r, slot, w, h, rgba);
+    uint64_t stamp = ++bank->lru_clock;
+    bool uploaded = mzt_renderer_set_cover_image(r, slot, w, h, rgba, stamp);
     free(rgba);
     if (!uploaded) return fallback;
 
+    if (bank->covers[target].occupied) {
+        cover_clear_entry(bank, NULL, target, false);
+    }
     mzt_cover_entry *e = &bank->covers[target];
-    bool replaced = e->occupied;
-    uint64_t stamp = bank->lru_clock;
     *e = (mzt_cover_entry){
-        .slot = slot, .last_used = stamp, .resident_id = stamp, .occupied = true,
-        .avg_r = ar, .avg_g = ag, .avg_b = ab,
-        .file_mtime_sec = fms, .file_mtime_nsec = fmn, .file_size = fsz, .has_file_stat = has_stat,
+        .identity_hash = identity_hash,
+        .slot = slot,
+        .pixel_bytes = (uint32_t)img_bytes,
+        .bucket_px = (uint16_t)bucket,
+        .avg_r = ar,
+        .avg_g = ag,
+        .avg_b = ab,
+        .last_used = stamp,
+        .resident_id = stamp,
+        .file_mtime_sec = fms,
+        .file_mtime_nsec = fmn,
+        .file_size = fsz,
+        .has_file_stat = has_stat,
+        .occupied = true,
+        .is_critical = is_critical,
     };
     snprintf(e->key, sizeof(e->key), "%s", cache_key);
-    if (replaced) cover_hash_rebuild(bank);
-    else cover_hash_insert(bank, target);
+    snprintf(e->file_path, sizeof(e->file_path), "%s", png_path);
+    if (content_id != NULL && content_id[0] != '\0') {
+        snprintf(e->content_id, sizeof(e->content_id), "%s", content_id);
+    }
+    bank->resident_bytes += img_bytes;
+    cover_hash_insert(bank, target);
+    cover_fallback_link(bank, target);
     if (out_r != NULL) *out_r = ar;
     if (out_g != NULL) *out_g = ag;
     if (out_b != NULL) *out_b = ab;
     return slot;
+}
+
+uint32_t mzt_icon_bank_resolve_png_file_sized(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
+                                              const char *png_path, int target_phys_px,
+                                              uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
+    return resolve_png_file_internal(bank, r, th, png_path, NULL, 0ULL, false, target_phys_px,
+                                     out_r, out_g, out_b);
 }
 
 uint32_t mzt_icon_bank_resolve_png_file(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
@@ -2720,44 +3199,68 @@ uint32_t mzt_icon_bank_resolve_png_file(mzt_icon_bank *bank, mzt_renderer *r, co
     return mzt_icon_bank_resolve_png_file_sized(bank, r, th, png_path, 0, out_r, out_g, out_b);
 }
 
+uint32_t mzt_icon_bank_resolve_png_presented_ex(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
+                                                const char *png_path, const char *display_key,
+                                                const char *content_id, bool is_critical,
+                                                int target_phys_px,
+                                                uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
+    uint64_t identity_hash = (display_key != NULL && display_key[0] != '\0')
+        ? icon_fnv1a64(display_key) : 0ULL;
+    uint32_t slot = resolve_png_file_internal(bank, r, th, png_path, content_id, identity_hash,
+                                              is_critical, target_phys_px, out_r, out_g, out_b);
+    if (bank == NULL || bank->covers == NULL) return slot;
+
+    if (display_key != NULL && display_key[0] != '\0') {
+        uint64_t key_hash = identity_hash ^
+            ((uint64_t)mzt_cover_bucket_px(target_phys_px) * UINT64_C(0x9e3779b97f4a7c15));
+        mzt_png_presentation *bucket = bank->png_presentations[key_hash % MZT_PNG_PRESENTATION_BUCKETS];
+        mzt_png_presentation *oldest = &bucket[0];
+        mzt_png_presentation *visible = NULL;
+        for (size_t i = 0U; i < MZT_PNG_PRESENTATION_WAYS; ++i) {
+            mzt_png_presentation *entry = &bucket[i];
+            if (entry->slot != 0U && entry->key_hash == key_hash) {
+                visible = entry;
+                break;
+            }
+            if (entry->last_used < oldest->last_used) oldest = entry;
+        }
+        if (slot >= (uint32_t)MZT_IMG_COVER_BASE && slot <= (uint32_t)MZT_IMG_COVER_MAX) {
+            mzt_cover_entry *cover = &bank->covers[slot - (uint32_t)MZT_IMG_COVER_BASE];
+            if (visible == NULL) visible = oldest;
+            *visible = (mzt_png_presentation){key_hash, cover->resident_id, bank->lru_clock, slot};
+            return slot;
+        }
+        if (visible != NULL) {
+            mzt_cover_entry *cover = &bank->covers[visible->slot - (uint32_t)MZT_IMG_COVER_BASE];
+            if (png_path == NULL || png_path[0] == '\0' ||
+                cover->slot != visible->slot || cover->resident_id != visible->resident_id) {
+                *visible = (mzt_png_presentation){0};
+            } else {
+                cover->last_used = visible->last_used = ++bank->lru_clock;
+                if (out_r != NULL) *out_r = cover->avg_r;
+                if (out_g != NULL) *out_g = cover->avg_g;
+                if (out_b != NULL) *out_b = cover->avg_b;
+                return cover->slot;
+            }
+        }
+    }
+
+    /* Frame-0 cross-tier fallback: draw any resident tier for this content_id/identity while target tier decodes. */
+    if ((png_path != NULL && png_path[0] != '\0') || (content_id != NULL && content_id[0] != '\0')) {
+        uint32_t fb_slot = mzt_icon_bank_find_resident_fallback(bank, content_id, display_key,
+                                                                target_phys_px, out_r, out_g, out_b);
+        if (fb_slot >= (uint32_t)MZT_IMG_COVER_BASE && fb_slot <= (uint32_t)MZT_IMG_COVER_MAX) {
+            return fb_slot;
+        }
+    }
+    return slot;
+}
+
 uint32_t mzt_icon_bank_resolve_png_presented(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
                                              const char *png_path, const char *display_key, int target_phys_px,
                                              uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
-    uint32_t slot = mzt_icon_bank_resolve_png_file_sized(bank, r, th, png_path, target_phys_px,
-                                                       out_r, out_g, out_b);
-    if (bank == NULL || display_key == NULL || display_key[0] == '\0') return slot;
-
-    uint64_t key_hash = icon_fnv1a64(display_key) ^
-        ((uint64_t)mzt_cover_bucket_px(target_phys_px) * UINT64_C(0x9e3779b97f4a7c15));
-    mzt_png_presentation *bucket = bank->png_presentations[key_hash % MZT_PNG_PRESENTATION_BUCKETS];
-    mzt_png_presentation *oldest = &bucket[0];
-    mzt_png_presentation *visible = NULL;
-    for (size_t i = 0U; i < MZT_PNG_PRESENTATION_WAYS; ++i) {
-        mzt_png_presentation *entry = &bucket[i];
-        if (entry->slot != 0U && entry->key_hash == key_hash) {
-            visible = entry;
-            break;
-        }
-        if (entry->last_used < oldest->last_used) oldest = entry;
-    }
-    if (slot >= MZT_IMG_COVER_BASE) {
-        mzt_cover_entry *cover = &bank->covers[slot - MZT_IMG_COVER_BASE];
-        if (visible == NULL) visible = oldest;
-        *visible = (mzt_png_presentation){key_hash, cover->resident_id, bank->lru_clock, slot};
-        return slot;
-    }
-    if (visible == NULL) return slot;
-    mzt_cover_entry *cover = &bank->covers[visible->slot - MZT_IMG_COVER_BASE];
-    if (png_path == NULL || png_path[0] == '\0' ||
-        cover->slot != visible->slot || cover->resident_id != visible->resident_id) {
-        *visible = (mzt_png_presentation){0};
-        return slot;
-    }
-    cover->last_used = visible->last_used = ++bank->lru_clock;
-    if (out_r != NULL) *out_r = cover->avg_r;
-    if (out_g != NULL) *out_g = cover->avg_g;
-    if (out_b != NULL) *out_b = cover->avg_b;
-    return cover->slot;
+    return mzt_icon_bank_resolve_png_presented_ex(bank, r, th, png_path, display_key, NULL, false,
+                                                  target_phys_px, out_r, out_g, out_b);
 }
 
 uint32_t mzt_icon_slot_for_nav(mzt_view view) {

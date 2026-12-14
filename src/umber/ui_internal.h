@@ -284,6 +284,18 @@ typedef struct mzt_ext_hit {
     int aux;        /* section idx for cards/rows, col kind for col hdr, or sub-index */
 } mzt_ext_hit;
 
+enum {
+    MZT_ART_ARRIVAL_CAP = 512,
+};
+
+typedef struct mzt_art_arrival_entry {
+    uint64_t key_hash;
+    double first_seen_ms;
+    double arrived_ms;
+    uint64_t last_frame;
+    bool was_cold;
+} mzt_art_arrival_entry;
+
 typedef struct mzt_ext_vis_art {
     int item_index; /* -1 for detail root, >= 0 for ext_items[item_index] */
     int size_px;    /* 48 (row), 160 (card), 512 (detail hero) */
@@ -1890,6 +1902,22 @@ struct mzt_ui {
     uint64_t live_seen_art_inval_rev;
     uint64_t live_seen_ext_ready_gen;
 
+    /* Desired-set artwork-sync throttle, scroll idle/velocity & calm arrival transitions */
+    double art_scroll_last_move_ms;
+    double art_scroll_sample_ms;
+    double art_scroll_last_y;
+    double art_scroll_velocity_vps;
+    double art_scroll_dir;
+    bool art_scroll_force_idle;
+    int art_scroll_last_view;
+    uint64_t art_sync_last_hash;
+    double art_sync_last_sent_ms;
+    bool art_sync_dirty;
+    bool art_sync_last_was_moving;
+    double frame_now_ms;
+    bool art_fade_active;
+    mzt_art_arrival_entry art_arrivals[MZT_ART_ARRIVAL_CAP];
+
     /* Scroll & pointer state */
     double queue_scroll_y;
     double library_scroll_y;
@@ -2492,6 +2520,8 @@ bool mzt_ext_carousels_push(mzt_ui *ui, int sec_idx, const gishur_box *rect);
 int mzt_ext_carousel_at(const mzt_ui *ui, float mx, float my);
 void mzt_ext_vis_art_clear(mzt_ui *ui);
 bool mzt_ext_vis_art_push(mzt_ui *ui, int item_index, int size_px, bool is_detail);
+void mzt_ui_note_scroll_input(mzt_ui *ui, double dir, double now_ms);
+void mzt_ui_note_scroll_settled(mzt_ui *ui, double now_ms);
 void mzt_ext_vis_order_clear(mzt_ui *ui);
 bool mzt_ext_vis_order_push(mzt_ui *ui, int item_index, float content_y, float item_h);
 void mzt_ext_sel_clear(mzt_ui *ui);

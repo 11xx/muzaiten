@@ -10,7 +10,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Reserved UMBER_IMAGE slot indices (1..63 icons & fallbacks, 64..510 cover art LRU pool, 511 Studio thumb). */
+/* Reserved UMBER_IMAGE slot indices (1..63 icons & fallbacks, 64..1463 cover art LRU pool,
+ * 1464 Studio thumb, 1465..1475 pre-composited 5-star rating strips). */
 typedef enum mzt_icon_slot {
     MZT_IMG_STAR_FULL = 1,
     MZT_IMG_STAR_HALF = 2,
@@ -75,18 +76,21 @@ typedef enum mzt_icon_slot {
     MZT_IMG_CLOSE_X = 53,
     MZT_IMG_AUTOPLAY = 54,
 
-    /* Cover art LRU pool bounds (64..510; 511 reserved for MZT_STUDIO_THUMB_IMAGE_REF) */
-    MZT_IMG_COVER_BASE = 64,
-    MZT_IMG_COVER_MAX = 510,
+    /* Cover art LRU pool bounds (64..1463; 1464 reserved for MZT_STUDIO_THUMB_IMAGE_REF) */
+    MZT_IMG_COVER_BASE = MZT_RENDERER_COVER_BASE,
+    MZT_IMG_COVER_MAX = MZT_RENDERER_COVER_MAX,
 
     /* Pre-composited 5-star rating strips (11 half-star states 0..10, theme-synced) */
-    MZT_IMG_STAR_STRIP_TABLE_BASE = 512, /* 512..522: step=18, sz=16 */
-    MZT_IMG_STAR_STRIP_MAX = 522,
+    MZT_IMG_STAR_STRIP_TABLE_BASE = 1465, /* 1465..1475: step=18, sz=16 */
+    MZT_IMG_STAR_STRIP_MAX = 1475,
 } mzt_icon_slot;
 
 enum {
-    MZT_COVER_CACHE_SLOTS = 446,
-    MZT_COVER_HASH_CAP = 1024,
+    MZT_COVER_CACHE_SLOTS = 1400,
+    MZT_COVER_HASH_CAP = 4096,
+    MZT_COVER_FALLBACK_BUCKETS = 1024,
+    MZT_COVER_RESIDENT_BUDGET_BYTES = 160U * 1024U * 1024U,
+    MZT_ICON_MAX_WORKERS = 4,
     MZT_PNG_PRESENTATION_BUCKETS = 256,
     MZT_PNG_PRESENTATION_WAYS = 4,
     MZT_SIDECAR_MISS_CAP = 1024,
@@ -103,7 +107,12 @@ typedef struct mzt_sidecar_miss_entry {
 
 typedef struct mzt_cover_entry {
     char key[384];
+    char file_path[512];
+    char content_id[65];
+    uint64_t identity_hash;
     uint32_t slot;        /* 0 if miss (no sidecar PNG on disk), else MZT_IMG_COVER_BASE.. */
+    uint32_t pixel_bytes; /* w * h * 4 resident byte footprint */
+    uint16_t bucket_px;
     uint8_t avg_r;
     uint8_t avg_g;
     uint8_t avg_b;
@@ -115,6 +124,8 @@ typedef struct mzt_cover_entry {
     bool has_file_stat;
     bool stale;
     bool occupied;
+    bool is_critical;
+    bool is_sidecar;
 } mzt_cover_entry;
 
 typedef struct mzt_png_presentation {
@@ -127,18 +138,25 @@ typedef struct mzt_png_presentation {
 typedef struct mzt_icon_decode_job {
     char cache_key[384];
     char path[PATH_MAX];
+    char content_id[65];
+    uint64_t identity_hash;
     int max_dim;
     bool is_sidecar;
+    bool is_critical;
     uint64_t generation;
     uint64_t last_requested_frame;
 } mzt_icon_decode_job;
 
 typedef struct mzt_icon_decode_result {
     char cache_key[384];
+    char file_path[512];
+    char content_id[65];
+    uint64_t identity_hash;
     uint8_t *rgba;
     char *enoent_path;
     int width;
     int height;
+    int bucket_px;
     uint8_t avg_r;
     uint8_t avg_g;
     uint8_t avg_b;
@@ -149,11 +167,19 @@ typedef struct mzt_icon_decode_result {
     bool ok;
     bool enoent;
     bool is_sidecar;
+    bool is_critical;
     uint64_t generation;
     uint64_t last_requested_frame;
 } mzt_icon_decode_result;
 
-typedef struct mzt_icon_bank {
+typedef struct mzt_icon_bank mzt_icon_bank;
+
+typedef struct mzt_icon_worker_arg {
+    mzt_icon_bank *bank;
+    int worker_idx;
+} mzt_icon_worker_arg;
+
+struct mzt_icon_bank {
     bool static_uploaded;
     bool theme_uploaded;
     mzt_theme_id uploaded_theme;
@@ -162,34 +188,44 @@ typedef struct mzt_icon_bank {
     uint32_t uploaded_accent;
     int uploaded_scale_key;
     uint64_t lru_clock;
-    mzt_cover_entry covers[MZT_COVER_CACHE_SLOTS];
+    size_t resident_bytes;
+    mzt_cover_entry *covers; /* Heap-allocated MZT_COVER_CACHE_SLOTS entries */
     int16_t cover_hash[MZT_COVER_HASH_CAP];
+    int cover_hash_live;
+    int cover_hash_tombstones;
+    int16_t cover_cid_heads[MZT_COVER_FALLBACK_BUCKETS];
+    int16_t cover_cid_next[MZT_COVER_CACHE_SLOTS];
+    int16_t cover_id_heads[MZT_COVER_FALLBACK_BUCKETS];
+    int16_t cover_id_next[MZT_COVER_CACHE_SLOTS];
     mzt_png_presentation png_presentations[MZT_PNG_PRESENTATION_BUCKETS][MZT_PNG_PRESENTATION_WAYS];
     mzt_sidecar_miss_entry sidecar_misses[MZT_SIDECAR_MISS_CAP];
     char **enoent_paths;
     size_t enoent_count;
     size_t enoent_cap;
 
-    /* Async background cover image decode worker (disabled when sync_decode == true) */
+    /* Async background cover image decode worker pool (2..4 pthreads; disabled when sync_decode == true) */
     bool sync_decode;
     bool sync_inited;
     bool worker_started;
     bool worker_stop;
+    int worker_count;
     uint64_t invalidation_gen;
     uint64_t frame_epoch;
-    pthread_t worker_thread;
+    pthread_t worker_threads[MZT_ICON_MAX_WORKERS];
+    mzt_icon_worker_arg worker_args[MZT_ICON_MAX_WORKERS];
     pthread_mutex_t mu;
     pthread_cond_t cv;
     mzt_icon_decode_job *pending;
     size_t pending_count;
     size_t pending_cap;
-    char inflight_key[384];
-    uint64_t inflight_requested_frame;
-    bool has_inflight;
+    char inflight_keys[MZT_ICON_MAX_WORKERS][384];
+    uint64_t inflight_requested_frames[MZT_ICON_MAX_WORKERS];
+    bool inflight_critical[MZT_ICON_MAX_WORKERS];
+    bool has_inflight[MZT_ICON_MAX_WORKERS];
     mzt_icon_decode_result *completed;
     size_t completed_count;
     size_t completed_cap;
-} mzt_icon_bank;
+};
 
 void mzt_icon_bank_init(mzt_icon_bank *bank);
 void mzt_icon_bank_destroy(mzt_icon_bank *bank);
@@ -239,10 +275,26 @@ uint32_t mzt_icon_bank_resolve_png_file_sized(mzt_icon_bank *bank, mzt_renderer 
                                               const char *png_path, int target_phys_px,
                                               uint8_t *out_r, uint8_t *out_g, uint8_t *out_b);
 
+/* Rehydrates straight-RGBA8 pixels for a resident cover slot on demand (for backend replay / UMBF).
+ * Caller must free() the returned buffer. */
+uint8_t *mzt_icon_bank_rehydrate_cover_rgba(void *ctx, uint32_t slot, int *out_w, int *out_h);
+
 /* Keeps the last presented image for a cover identity until its next artwork file is ready. */
 uint32_t mzt_icon_bank_resolve_png_presented(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
                                              const char *png_path, const char *display_key, int target_phys_px,
                                              uint8_t *out_r, uint8_t *out_g, uint8_t *out_b);
+
+/* Extended presentation resolver with content_id/identity cross-tier frame-0 fallback and critical flag. */
+uint32_t mzt_icon_bank_resolve_png_presented_ex(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
+                                                const char *png_path, const char *display_key,
+                                                const char *content_id, bool is_critical,
+                                                int target_phys_px,
+                                                uint8_t *out_r, uint8_t *out_g, uint8_t *out_b);
+
+/* Looks up any already-resident cover tier matching content_id or display_key (O(1) frame-0 fallback). */
+uint32_t mzt_icon_bank_find_resident_fallback(mzt_icon_bank *bank, const char *content_id,
+                                              const char *identity_key, int target_phys_px,
+                                              uint8_t *out_r, uint8_t *out_g, uint8_t *out_b);
 
 /* Loads a runtime-resolved local JPEG/PNG artwork path using default full-res tier. */
 uint32_t mzt_icon_bank_resolve_png_file(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,

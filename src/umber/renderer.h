@@ -52,6 +52,14 @@ typedef struct mzt_render_timings {
     uint64_t vk_frames;
 } mzt_render_timings;
 
+enum {
+    MZT_RENDERER_MAX_IMAGES = 1536,
+    MZT_RENDERER_COVER_BASE = 64,
+    MZT_RENDERER_COVER_MAX = 1463,
+};
+
+typedef uint8_t *(*mzt_cover_rehydrate_fn)(void *ctx, uint32_t slot, int *out_w, int *out_h);
+
 typedef struct mzt_renderer mzt_renderer;
 typedef struct mzt_ui mzt_ui;
 typedef struct mzt_studio_bridge mzt_studio_bridge;
@@ -139,10 +147,22 @@ bool mzt_renderer_draw_for_geometry(mzt_renderer *r, const umber_frame *frame,
 /* Captures a clean pre-overlay frame (skipping pin/inspector overlays) into internal RGBA buffer. */
 bool mzt_renderer_draw_clean(mzt_renderer *r, const umber_frame *frame, bool capture);
 
-/* Uploads straight-RGBA8 image to slot (1..512) on CPU & Vulkan (replayed on async handoff + UMBF). */
+/* Uploads straight-RGBA8 image to slot (1..MZT_RENDERER_MAX_IMAGES) on CPU & Vulkan.
+ * Non-cover slots keep a CPU mirror for replay & UMBF; cover slots omit the CPU mirror
+ * and rely on the registered cover rehydrator for rare replay or UMBF capture. */
 bool mzt_renderer_set_image(mzt_renderer *r, uint32_t slot, int w, int h, const uint8_t *rgba);
 
-/* Read-only inspection of the RGBA8 image currently stored in slot (1..512). */
+/* Uploads a cover-slot RGBA8 image without keeping a CPU mirror, using O(1) version dedup. */
+bool mzt_renderer_set_cover_image(mzt_renderer *r, uint32_t slot, int w, int h,
+                                  const uint8_t *rgba, uint64_t version);
+
+/* Drops an uploaded image slot from host/CPU/Vulkan and clears renderer metadata. */
+void mzt_renderer_drop_image(mzt_renderer *r, uint32_t slot);
+
+/* Registers on-demand cover RGBA rehydration for backend replay and UMBF capture. */
+void mzt_renderer_set_cover_rehydrator(mzt_renderer *r, mzt_cover_rehydrate_fn fn, void *ctx);
+
+/* Read-only inspection of the image metadata (and CPU mirror RGBA for non-cover slots). */
 bool mzt_renderer_get_image(const mzt_renderer *r, uint32_t slot,
                             int *out_w, int *out_h, const uint8_t **out_rgba);
 

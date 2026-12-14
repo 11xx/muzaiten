@@ -116,6 +116,58 @@ private:
         bool isCurrentTrack = false;
         QString currentTrackIdentity;
         IpcServer::Reply reply;
+        quint64 syncClientId = 0;
+        QString syncKey;
+    };
+
+    struct ArtworkSyncItem {
+        QString key;
+        QString source;
+        bool isCurrentTrack = false;
+        QString currentTrackIdentity;
+        muzaiten::artwork::Priority priority = muzaiten::artwork::Priority::Viewport;
+        int tier = 256;
+        bool allowNowPlaying1024 = false;
+        bool resident = false;
+        bool forceCheck = false;
+        QString contentId;
+        QString directory;
+        QString filePath;
+        QString extensionId;
+        QString connectionId;
+        QString artworkRef;
+        QString sha256;
+        QUuid routeId;
+        QUuid artworkHandle;
+        quint64 catalogueSerial = 0;
+        bool catalogueDetail = false;
+        QString negativeCacheKey;
+        std::string storeDedupKey;
+        std::string ingestDedupKey;
+    };
+
+    struct DesiredArtworkEntry {
+        ArtworkSyncItem item;
+        qint64 firstSeenMs = 0;
+        bool admitted = false;
+        bool completed = false;
+        muzaiten::artwork::JobId storeJobId = 0;
+        Async::RequestId extTrackRequestId = 0;
+    };
+
+    struct DroppedArtworkSyncJob {
+        QString key;
+        muzaiten::artwork::JobId storeJobId = 0;
+        Async::RequestId extTrackRequestId = 0;
+        muzaiten::artwork::Priority priority = muzaiten::artwork::Priority::Viewport;
+    };
+
+    struct ClientArtworkSyncState {
+        quint64 clientId = 0;
+        qint64 lastSyncAtMs = 0;
+        qint64 reportedIdleMs = 0;
+        QHash<QString, DesiredArtworkEntry> desired;
+        QVector<QJsonObject> readyQueue;
     };
 
     struct CatalogueRouteState {
@@ -180,10 +232,23 @@ private:
     void pumpQueuedCatalogueArtwork();
     void onCatalogueArtworkUpdated(ExtensionArtwork::RouteImage update);
     void failCatalogueArtworkForRoute(const QUuid &routeId);
-    void resolveExtensionArtworkViaHelper(PendingExtensionArtworkRequest req);
+    Async::RequestId resolveExtensionArtworkViaHelper(PendingExtensionArtworkRequest req);
     void ingestExtensionArtworkBytes(PendingExtensionArtworkRequest req,
                                      std::vector<std::uint8_t> encodedBytes,
                                      const QString &verifiedSha256Hex);
+    void trackLegacyArtworkDedupKey(const std::string &dedupKey);
+    void releaseLegacyArtworkDedupKey(const std::string &dedupKey);
+    void reconcileAllArtworkSyncQueues(quint64 callingClientId,
+                                       const QVector<DroppedArtworkSyncJob> &droppedJobs);
+    void pumpArtworkSyncAdmissions();
+    void admitArtworkSyncEntry(quint64 clientId, DesiredArtworkEntry &entry);
+    void onArtworkSyncJobCompleted(quint64 clientId, const QString &key, const QJsonObject &resultItem);
+    void enqueueArtworkReadyItem(quint64 clientId, QJsonObject item);
+    void flushArtworkReadyQueues();
+    bool hasUnadmittedArtworkSyncItems() const;
+    bool hasPendingOrActiveHighPriorityArtworkSync() const;
+    void syncArtworkSyncDwellTimer();
+    void cleanupClientArtworkSync(quint64 clientId);
 
     void onCatalogueUpdated(const ExtensionCatalogue::Update &update);
     QJsonObject requestCataloguePage(const QJsonObject &args, ExtensionCatalogue::Query query);
@@ -224,6 +289,7 @@ private:
     QJsonObject handleSearchRebuild();
 
     QJsonObject handleArtworkResolve(const QJsonObject &args);
+    QJsonObject handleArtworkSync(const QJsonObject &args);
     QJsonObject handleArtworkCacheStatus();
     QJsonObject handleArtworkCacheSetBudget(const QJsonObject &args);
     QJsonObject handleArtworkCacheClear();
@@ -445,6 +511,10 @@ private:
     QString m_currentArtworkPath;
     QSet<QString> m_localArtworkMisses;
     QSet<QString> m_extensionArtworkMisses;
+    QHash<QString, int> m_legacyArtworkDedupCounts;
+    QHash<quint64, ClientArtworkSyncState> m_artworkSyncClients;
+    QTimer *m_artworkSyncDwellTimer = nullptr;
+    QTimer *m_artworkReadyCoalesceTimer = nullptr;
 
     // Last observed scan state for library-scan-status.
     std::optional<ScanProgress> m_lastScanProgress;

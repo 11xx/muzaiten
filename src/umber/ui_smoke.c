@@ -343,20 +343,30 @@ static size_t smoke_peer_drain_and_ack(int fd, mzt_ipc *ipc, char *out, size_t c
     size_t total_len = 0U;
     if (out != NULL && cap > 0U) out[0] = '\0';
     for (int round = 0; round < 16; ++round) {
-        char chunk[4096];
-        size_t len = smoke_peer_drain(fd, ipc, chunk, sizeof(chunk));
-        if (len == 0U) break;
-        if (out != NULL && cap > 1U && total_len + 1U < cap) {
-            size_t avail = cap - 1U - total_len;
-            size_t cp = len < avail ? len : avail;
-            memcpy(out + total_len, chunk, cp);
-            total_len += cp;
-            out[total_len] = '\0';
-        }
         int lines = 0;
-        for (size_t i = 0U; i < len; ++i) {
-            if (chunk[i] == '\n') lines++;
+        size_t round_bytes = 0U;
+        for (int iter = 0; iter < 16; ++iter) {
+            if (ipc != NULL) (void)mzt_ipc_poll(ipc, 0);
+            char tmp[4096];
+            ssize_t n = read(fd, tmp, sizeof(tmp));
+            if (n > 0) {
+                round_bytes += (size_t)n;
+                for (ssize_t i = 0; i < n; ++i) {
+                    if (tmp[i] == '\n') lines++;
+                }
+                if (out != NULL && cap > 1U && total_len + 1U < cap) {
+                    size_t avail = cap - 1U - total_len;
+                    size_t cp = (size_t)n < avail ? (size_t)n : avail;
+                    memcpy(out + total_len, tmp, cp);
+                    total_len += cp;
+                    out[total_len] = '\0';
+                }
+            } else {
+                if (round_bytes > 0U || iter >= 1) break;
+                if (ipc != NULL) (void)mzt_ipc_poll(ipc, 0);
+            }
         }
+        if (round_bytes == 0U) break;
         for (int i = 0; i < lines; ++i) {
             static const char ack[] = "{\"ok\":true}\n";
             (void)write(fd, ack, sizeof(ack) - 1U);
@@ -9707,10 +9717,11 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                         (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
                         mzt_ui_sync_live_ipc(ui, sb_ipc, mzt_now_ms());
                         (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
-                        bool art_ok = (strstr(wire_buf, "\"command\":\"artwork-resolve\"") != NULL) &&
+                        bool art_ok = (strstr(wire_buf, "\"command\":\"artwork-sync\"") != NULL) &&
                                       (strstr(wire_buf, "\"route_id\":\"route-sliceb-1\"") != NULL) &&
                                       (strstr(wire_buf, "\"artwork_handle\":\"hdl-") != NULL) &&
-                                      (strstr(wire_buf, "\"size\":256") != NULL);
+                                      (strstr(wire_buf, "\"tier\":256") != NULL) &&
+                                      (strstr(wire_buf, "\"priority\":\"viewport\"") != NULL);
                         if (!art_ok) {
                             fprintf(stderr, "smoke-layout: slice-b visible artwork resolve wire check failed (%s)\n", wire_buf);
                             sb_ok = false;
@@ -9916,13 +9927,13 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     }
                 }
 
-                /* Detail hero artwork requests size=512 & hdl-root */
+                /* Detail hero artwork requests tier=512 & hdl-root */
                 if (sb_ok) {
                     (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
-                    mzt_ui_sync_live_ipc(ui, sb_ipc, mzt_now_ms());
+                    mzt_ui_sync_live_ipc(ui, sb_ipc, mzt_now_ms() + 100.0);
                     (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
                     bool hero_art_ok = (strstr(wire_buf, "\"artwork_handle\":\"hdl-root\"") != NULL) &&
-                                       (strstr(wire_buf, "\"size\":512") != NULL);
+                                       (strstr(wire_buf, "\"tier\":512") != NULL);
                     if (!hero_art_ok) {
                         fprintf(stderr, "smoke-layout: slice-b detail hero 512px artwork failed (%s)\n", wire_buf);
                         sb_ok = false;

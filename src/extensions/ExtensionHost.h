@@ -149,6 +149,10 @@ public:
         const QString &sha256Hex = {},
         int targetTier = 256,
         bool highPriority = false);
+    // Cancels a queued not-yet-started raw track artwork request by RequestId,
+    // invoking its callback with errorCode = "superseded". Never interrupts an
+    // already-started fetch. Returns true if found and canceled before starting.
+    bool cancelQueuedTrackArtworkBytes(Async::RequestId requestId);
     void closeCatalogue(QObject &owner);
     void openCatalogueRoute(QUuid route, quint64 serial, QString extension, QString destination);
     void openCatalogueDetailRoute(QUuid route, quint64 serial, const ExtensionCatalogue::Session &session,

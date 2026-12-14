@@ -12091,6 +12091,9 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         hover_redraw = mzt_hover_clear(ui) || m->count != 0;
         break;
     case SDL_EVENT_MOUSE_BUTTON_UP:
+        if (ui->album_sb.dragging || ui->list_sb.dragging || ui->ext_sb.dragging || ui->rs_queue_sb.dragging) {
+            mzt_ui_note_scroll_settled(ui, mzt_now_ms());
+        }
         m->tapped = m->touch_down && ev->button.which == SDL_TOUCH_MOUSEID &&
                     fabsf(ev->button.x - m->touch_x) <= 6 && fabsf(ev->button.y - m->touch_y) <= 6 &&
                     !mzt_has_any_overlay(ui);
@@ -12110,9 +12113,26 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         hover_redraw = mzt_hover_clear(ui) || m->count != 0;
         break;
     case SDL_EVENT_MOUSE_WHEEL:
+        m->touch_down = false;
+        hover_redraw = mzt_hover_clear(ui);
+        mzt_ui_note_scroll_input(ui, ev->wheel.y < 0.0f ? 1.0 : (ev->wheel.y > 0.0f ? -1.0 : 0.0), mzt_now_ms());
+        break;
     case SDL_EVENT_KEY_DOWN:
         m->touch_down = false;
         hover_redraw = mzt_hover_clear(ui);
+        if (!mzt_ui_has_focused_text_input(ui)) {
+            SDL_Keycode sk = ev->key.key;
+            if (sk == SDLK_PAGEDOWN || sk == SDLK_DOWN || sk == SDLK_END) {
+                mzt_ui_note_scroll_input(ui, 1.0, mzt_now_ms());
+            } else if (sk == SDLK_PAGEUP || sk == SDLK_UP || sk == SDLK_HOME) {
+                mzt_ui_note_scroll_input(ui, -1.0, mzt_now_ms());
+            }
+        }
+        break;
+    case SDL_EVENT_KEY_UP:
+        if (ev->key.key == SDLK_PAGEDOWN || ev->key.key == SDLK_PAGEUP) {
+            mzt_ui_note_scroll_settled(ui, mzt_now_ms());
+        }
         break;
     default: break;
     }

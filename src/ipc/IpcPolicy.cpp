@@ -153,6 +153,7 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         QStringLiteral("library-link-roots-list"),
         QStringLiteral("library-scan-status"),
         QStringLiteral("artwork-resolve"),
+        QStringLiteral("artwork-sync"),
         QStringLiteral("artwork-cache-status"),
         QStringLiteral("audio-profile-status"),
         QStringLiteral("playback-resume-status"),

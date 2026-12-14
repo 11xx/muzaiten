@@ -21,7 +21,7 @@ enum {
     MZT_STUDIO_INSPECTOR_FAMILY = 3U,
     MZT_STUDIO_UI_GROUP = 1,
     MZT_STUDIO_MONO_GROUP = 2,
-    MZT_STUDIO_THUMB_IMAGE_REF = 511U,
+    MZT_STUDIO_THUMB_IMAGE_REF = 1464U,
 };
 
 /* Opaque Studio + Pins + Isolate + Thumb + Pop-out host adapter (zero mutable globals). */

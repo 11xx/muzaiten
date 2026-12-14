@@ -410,6 +410,10 @@ public:
         std::function<void(QByteArray, int, std::optional<ExtensionArtwork::CacheKey>, QString)>;
     using RawArtworkCallback =
         std::function<void(ExtensionArtwork::VerifiedBytes, QString)>;
+    struct RawArtworkWaiter {
+        Async::RequestId id = 0;
+        RawArtworkCallback callback;
+    };
     struct PlaybackThumbWaiter {
         ExtensionArtwork::Size size = ExtensionArtwork::Size::Row;
         QString sha256Hex;
@@ -428,11 +432,11 @@ public:
         bool rawBytesMode = false;
         int targetTier = 0;
         bool highPriority = false;
-        QVector<RawArtworkCallback> rawCallbacks;
+        QVector<RawArtworkWaiter> rawCallbacks;
     };
     QVector<PendingTrackThumb> pendingTrackThumbs;
     QHash<QString, QVector<TrackThumbCallback>> activeTrackThumbCallbacks;
-    QHash<QString, QVector<RawArtworkCallback>> activeRawArtworkCallbacks;
+    QHash<QString, QVector<RawArtworkWaiter>> activeRawArtworkCallbacks;
 
     enum class ArtworkKind { Catalogue, Playback, TrackThumbnail };
     struct ArtworkPending {
@@ -3907,8 +3911,8 @@ public:
                 cb({}, 0, {}, code);
             });
         }
-        for (auto &cb : job.rawCallbacks) {
-            if (cb) QTimer::singleShot(0, q, [cb = std::move(cb), code]() mutable {
+        for (auto &w : job.rawCallbacks) {
+            if (w.callback) QTimer::singleShot(0, q, [cb = std::move(w.callback), code]() mutable {
                 cb({}, code);
             });
         }
@@ -4014,8 +4018,8 @@ public:
                         } else {
                             errCode = QStringLiteral("decode_failed");
                         }
-                        for (auto &cb : callbacks) {
-                            if (cb) cb(out, errCode);
+                        for (auto &w : callbacks) {
+                            if (w.callback) w.callback(out, errCode);
                         }
                     },
                     std::nullopt, targetSide);
@@ -6486,20 +6490,23 @@ Async::RequestId ExtensionHost::requestTrackArtworkBytes(
     const QString key = QStringLiteral("raw|") + extensionId + QLatin1Char('|') + conn.id + QLatin1Char('|')
         + artworkRef + QLatin1Char('|') + QString::number(clampedSide);
     if (const auto activeIt = d->activeRawArtworkCallbacks.find(key); activeIt != d->activeRawArtworkCallbacks.end()) {
-        activeIt.value().append(std::move(done));
-        return ++d->nextRequest;
+        const auto id = ++d->nextRequest;
+        activeIt.value().append({id, std::move(done)});
+        return id;
     }
     for (auto &queued : d->pendingTrackThumbs) {
         if (queued.rawBytesMode && queued.key == key) {
             if (queued.sha256Hex.isEmpty() && sha256Hex.size() == 64) queued.sha256Hex = sha256Hex;
             if (highPriority) queued.highPriority = true;
-            queued.rawCallbacks.append(std::move(done));
-            return ++d->nextRequest;
+            const auto id = ++d->nextRequest;
+            queued.rawCallbacks.append({id, std::move(done)});
+            return id;
         }
     }
     if (d->pendingTrackThumbs.size() >= 256) {
         return fail(QStringLiteral("resource_busy"));
     }
+    const auto id = ++d->nextRequest;
     Impl::PendingTrackThumb job;
     job.key = key;
     job.extensionId = extensionId;
@@ -6510,7 +6517,7 @@ Async::RequestId ExtensionHost::requestTrackArtworkBytes(
     job.rawBytesMode = true;
     job.targetTier = clampedSide;
     job.highPriority = highPriority;
-    job.rawCallbacks.append(std::move(done));
+    job.rawCallbacks.append({id, std::move(done)});
     if (highPriority) {
         d->pendingTrackThumbs.prepend(std::move(job));
     } else {
@@ -6518,7 +6525,32 @@ Async::RequestId ExtensionHost::requestTrackArtworkBytes(
     }
     d->syncMaintenanceTimer();
     d->pumpPendingTrackThumbnails();
-    return ++d->nextRequest;
+    return id;
+}
+
+bool ExtensionHost::cancelQueuedTrackArtworkBytes(Async::RequestId requestId)
+{
+    if (requestId == 0) return false;
+    for (qsizetype i = 0; i < d->pendingTrackThumbs.size(); ++i) {
+        auto &job = d->pendingTrackThumbs[i];
+        if (!job.rawBytesMode) continue;
+        for (qsizetype wi = 0; wi < job.rawCallbacks.size(); ++wi) {
+            if (job.rawCallbacks.at(wi).id != requestId) continue;
+            auto cb = std::move(job.rawCallbacks[wi].callback);
+            job.rawCallbacks.removeAt(wi);
+            if (job.rawCallbacks.isEmpty()) {
+                d->pendingTrackThumbs.removeAt(i);
+                d->syncMaintenanceTimer();
+            }
+            if (cb) {
+                QTimer::singleShot(0, this, [cb = std::move(cb)]() mutable {
+                    cb({}, QStringLiteral("superseded"));
+                });
+            }
+            return true;
+        }
+    }
+    return false;
 }
 void ExtensionHost::closeCatalogue(QObject &owner) { d->abandonCatalogue(&owner, u"canceled"_s); }
 std::optional<ExtensionCatalogue::Session> ExtensionHost::readyTrackSession(

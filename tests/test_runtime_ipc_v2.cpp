@@ -918,6 +918,7 @@ private slots:
     void libraryReadSupersessionArtworkReservationAndMpdCancel();
     void draft5EntryProvenanceMarksAnd64KiBComment();
     void catalogueSilentEvictionEmitsEventAndRetainsTombstone();
+    void artworkSyncDwellAdmissionAndCoalescedReadyPush();
 };
 
 void RuntimeIpcV2Test::umberActorsAcrossDedupExpiry()
@@ -8049,6 +8050,424 @@ for line in sys.stdin:
 
     const QJsonObject shutdownRep = admin.request(u"runtime-shutdown"_s, {{u"wait"_s, true}});
     QVERIFY(ok(shutdownRep));
+    QVERIFY(shutdownRep.value(u"clean"_s).toBool());
+}
+
+void RuntimeIpcV2Test::artworkSyncDwellAdmissionAndCoalescedReadyPush()
+{
+    using namespace Qt::StringLiterals;
+    RuntimeFixture fx;
+    QVERIFY2(fx.seed(), "Failed to seed isolated synthetic profile");
+    QVERIFY2(fx.start(), "Failed to start isolated muzaiten-runtime");
+
+    // Create 12 distinct local album directories with valid covers.
+    QVector<QString> albumDirs;
+    QVector<QString> trackPaths;
+    for (int i = 0; i < 12; ++i) {
+        const QString dir = QDir(fx.mediaDir).filePath(QStringLiteral("SyncAlbum%1").arg(i));
+        QVERIFY(QDir().mkpath(dir));
+        const QString coverPath = QDir(dir).filePath(QStringLiteral("cover.png"));
+        QVERIFY(writeSolidPng(coverPath, 192, 192,
+                              static_cast<quint8>((30 + i * 19) & 0xFF),
+                              static_cast<quint8>((80 + i * 29) & 0xFF),
+                              static_cast<quint8>((150 + i * 13) & 0xFF)));
+        const QString trackPath = QDir(dir).filePath(QStringLiteral("01.wav"));
+        QVERIFY(writeTaggedWav(trackPath, "Track", "Artist", "AlbumArtist", "Album", "2024", "1", 500,
+                               static_cast<quint8>(0x10 + i)));
+        albumDirs.push_back(dir);
+        trackPaths.push_back(trackPath);
+    }
+
+    JsonIpcClient clientA;
+    QVERIFY(clientA.connectTo(fx.socketPath));
+    const QJsonObject helloA = clientA.request(u"hello"_s, {
+        {u"client_id"_s, u"artwork-sync-a"_s},
+        {u"access_tier"_s, u"interactive"_s},
+    });
+    QVERIFY(helloA.value(u"ok"_s).toBool());
+    QVERIFY(helloA.value(u"v2_capabilities"_s).toArray().contains(u"artwork-sync"_s));
+
+    // Second connected client subscribed to "artwork" — MUST NEVER receive clientA's artwork-ready pushes!
+    JsonIpcClient clientB;
+    QVERIFY(clientB.connectTo(fx.socketPath));
+    QVERIFY(clientB.request(u"hello"_s, {{u"client_id"_s, u"artwork-sync-b"_s}}).value(u"ok"_s).toBool());
+    QVERIFY(clientB.request(u"subscribe"_s, {
+        {u"domains"_s, QJsonArray{u"artwork"_s}},
+    }).value(u"subscribed"_s).toBool());
+    clientB.clearEvents();
+
+    auto makeLocalSyncItem = [&](const QString &key, int idx, const QString &priority, int tier = 256,
+                                 bool resident = false, const QString &contentId = {}) {
+        QJsonObject obj{
+            {u"key"_s, key},
+            {u"source"_s, u"local"_s},
+            {u"priority"_s, priority},
+            {u"tier"_s, tier},
+            {u"resident"_s, resident},
+            {u"file_path"_s, trackPaths.at(idx)},
+        };
+        if (!contentId.isEmpty()) obj.insert(u"content_id"_s, contentId);
+        return obj;
+    };
+
+    auto collectArtworkReadyItems = [](JsonIpcClient &c, QHash<QString, QJsonObject> &out, int &pushLinesOut) {
+        for (const QJsonObject &ev : c.events()) {
+            if (ev.value(u"type"_s).toString() != u"artwork-ready"_s) continue;
+            ++pushLinesOut;
+            const QJsonArray arr = ev.value(u"items"_s).toArray();
+            for (const QJsonValue &v : arr) {
+                const QJsonObject item = v.toObject();
+                out.insert(item.value(u"key"_s).toString(), item);
+            }
+        }
+    };
+
+    // 1. Pre-warm album 0 via legacy artwork-resolve, then verify warm hit returns
+    //    synchronously in artwork-sync even when idle_ms == 0 (never blocked by dwell!),
+    //    path-only (never bytes_b64), and resident:true triggers batched LRU touch.
+    const QJsonObject prewarm = clientA.request(u"artwork-resolve"_s, {
+        {u"source"_s, u"local"_s},
+        {u"path"_s, trackPaths.at(0)},
+        {u"size"_s, 256},
+    });
+    QVERIFY(prewarm.value(u"ok"_s).toBool());
+    QCOMPARE(prewarm.value(u"status"_s).toString(), u"ready"_s);
+    const QString warmContentId = prewarm.value(u"content_id"_s).toString();
+    const QString warmPath = prewarm.value(u"path"_s).toString();
+    QVERIFY(!warmContentId.isEmpty());
+    QVERIFY(!warmPath.isEmpty());
+
+    const QJsonObject warmSyncRep = clientA.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{
+            makeLocalSyncItem(u"warm-0"_s, 0, u"viewport"_s, 256, /*resident=*/false),
+        }},
+    });
+    QVERIFY(warmSyncRep.value(u"ok"_s).toBool());
+    QCOMPARE(warmSyncRep.value(u"pending"_s).toInt(), 0);
+    const QJsonArray warmResults = warmSyncRep.value(u"results"_s).toArray();
+    QCOMPARE(warmResults.size(), 1);
+    const QJsonObject warmHit = warmResults.at(0).toObject();
+    QCOMPARE(warmHit.value(u"key"_s).toString(), u"warm-0"_s);
+    QCOMPARE(warmHit.value(u"status"_s).toString(), u"ready"_s);
+    QCOMPARE(warmHit.value(u"path"_s).toString(), warmPath);
+    QCOMPARE(warmHit.value(u"content_id"_s).toString(), warmContentId);
+    QCOMPARE(warmHit.value(u"tier"_s).toInt(), 256);
+    QCOMPARE(warmHit.value(u"opaque"_s).toBool(), true);
+    QVERIFY(warmHit.contains(u"avg_rgb"_s));
+    QVERIFY(!warmHit.contains(u"bytes_b64"_s));
+
+    // Resident item: batched LRU touch only, empty results, 0 pending.
+    const QJsonObject residentRep = clientA.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{
+            makeLocalSyncItem(u"res-0"_s, 0, u"viewport"_s, 256, /*resident=*/true, warmContentId),
+        }},
+    });
+    QVERIFY(residentRep.value(u"ok"_s).toBool());
+    QCOMPARE(residentRep.value(u"results"_s).toArray().size(), 0);
+    QCOMPARE(residentRep.value(u"pending"_s).toInt(), 0);
+    QVERIFY(residentRep.value(u"touched"_s).toInt() >= 1);
+
+    // 2. Rapid page flips (< 100 ms dwell, idle_ms == 0) must NOT start cold work for flipped-away P1 items;
+    //    dwelling >= 100 ms admits current page and delivers coalesced "artwork-ready" to clientA ONLY!
+    clientA.clearEvents();
+    clientB.clearEvents();
+
+    // Flip to page 1 (albums 1, 2) with idle_ms = 0.
+    const QJsonObject flip1 = clientA.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{
+            makeLocalSyncItem(u"flip-1"_s, 1, u"viewport"_s),
+            makeLocalSyncItem(u"flip-2"_s, 2, u"viewport"_s),
+        }},
+    });
+    QVERIFY(flip1.value(u"ok"_s).toBool());
+    QCOMPARE(flip1.value(u"results"_s).toArray().size(), 0);
+    QCOMPARE(flip1.value(u"pending"_s).toInt(), 2);
+
+    // Wait 35 ms (< 100 ms dwell), then flip to page 2 (albums 3, 4) with idle_ms = 0.
+    QTest::qWait(35);
+    const QJsonObject flip2 = clientA.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{
+            makeLocalSyncItem(u"dwell-3"_s, 3, u"viewport"_s),
+            makeLocalSyncItem(u"dwell-4"_s, 4, u"viewport"_s),
+        }},
+    });
+    QVERIFY(flip2.value(u"ok"_s).toBool());
+    QCOMPARE(flip2.value(u"results"_s).toArray().size(), 0);
+    QCOMPARE(flip2.value(u"pending"_s).toInt(), 2);
+
+    // Wait 35 ms (< 100 ms dwell on page 2): still ZERO artwork-ready pushes should have arrived!
+    QVERIFY(!clientA.waitForEvent([](const QJsonObject &ev) {
+        return ev.value(u"type"_s).toString() == u"artwork-ready"_s;
+    }, 35));
+
+    // Now let page 2 dwell past 100 ms (+ decode + 16 ms coalesce) and wait for both dwell-3 and dwell-4!
+    QHash<QString, QJsonObject> readyPage2;
+    QVERIFY2(clientA.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(u"type"_s).toString() != u"artwork-ready"_s) return false;
+        for (const QJsonValue &v : ev.value(u"items"_s).toArray()) {
+            const QJsonObject item = v.toObject();
+            readyPage2.insert(item.value(u"key"_s).toString(), item);
+        }
+        return readyPage2.contains(u"dwell-3"_s) && readyPage2.contains(u"dwell-4"_s);
+    }, 5000), "Expected coalesced artwork-ready push for dwelled P1 items");
+
+    QCOMPARE(readyPage2.value(u"dwell-3"_s).value(u"status"_s).toString(), u"ready"_s);
+    QCOMPARE(readyPage2.value(u"dwell-4"_s).value(u"status"_s).toString(), u"ready"_s);
+    QVERIFY(QFileInfo::exists(readyPage2.value(u"dwell-3"_s).value(u"path"_s).toString()));
+    QVERIFY(QFileInfo::exists(readyPage2.value(u"dwell-4"_s).value(u"path"_s).toString()));
+    QVERIFY(!readyPage2.value(u"dwell-3"_s).contains(u"bytes_b64"_s));
+    QVERIFY(!readyPage2.contains(u"flip-1"_s));
+    QVERIFY(!readyPage2.contains(u"flip-2"_s));
+
+    // Confirm flipped-away albums 1 and 2 were NEVER materialized (still cold miss on warm probe!).
+    const QJsonObject checkFlipMiss = clientA.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{
+            makeLocalSyncItem(u"probe-1"_s, 1, u"viewport"_s),
+            makeLocalSyncItem(u"probe-2"_s, 2, u"viewport"_s),
+        }},
+    });
+    QVERIFY(checkFlipMiss.value(u"ok"_s).toBool());
+    QCOMPARE(checkFlipMiss.value(u"results"_s).toArray().size(), 0);
+    // Immediately clear desired set so probe-1/probe-2 don't dwell and materialize.
+    QVERIFY(clientA.request(u"artwork-sync"_s, {{u"idle_ms"_s, 0}, {u"items"_s, QJsonArray{}}}).value(u"ok"_s).toBool());
+
+    // Client B MUST have received ZERO artwork-ready pushes!
+    QVERIFY(!clientB.waitForEvent([](const QJsonObject &ev) {
+        return ev.value(u"type"_s).toString() == u"artwork-ready"_s;
+    }, 80));
+
+    // Verify idle_ms >= 80 admits a cold P1 cover immediately (no 100 ms dwell wait!).
+    clientA.clearEvents();
+    QElapsedTimer idleTimer;
+    idleTimer.start();
+    const QJsonObject idleAdmitRep = clientA.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 80},
+        {u"items"_s, QJsonArray{
+            makeLocalSyncItem(u"idle-5"_s, 5, u"viewport"_s),
+        }},
+    });
+    QVERIFY(idleAdmitRep.value(u"ok"_s).toBool());
+    QJsonObject idleItem;
+    QVERIFY(clientA.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(u"type"_s).toString() != u"artwork-ready"_s) return false;
+        for (const QJsonValue &v : ev.value(u"items"_s).toArray()) {
+            const QJsonObject it = v.toObject();
+            if (it.value(u"key"_s).toString() == u"idle-5"_s) {
+                idleItem = it;
+                return true;
+            }
+        }
+        return false;
+    }, 3000));
+    QCOMPARE(idleItem.value(u"status"_s).toString(), u"ready"_s);
+    QVERIFY(QFileInfo::exists(idleItem.value(u"path"_s).toString()));
+
+    // 3. P0 (critical) starts immediately with 0 ms dwell even while P1 and P2 items exist;
+    //    P2 (prefetch) waits until P1 finishes AND idle >= 250 ms.
+    clientA.clearEvents();
+    const QJsonObject prioRep = clientA.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{
+            makeLocalSyncItem(u"crit-6"_s, 6, u"critical"_s, 1024),
+            makeLocalSyncItem(u"view-7"_s, 7, u"viewport"_s, 256),
+            makeLocalSyncItem(u"pref-8"_s, 8, u"prefetch"_s, 256),
+        }},
+    });
+    QVERIFY(prioRep.value(u"ok"_s).toBool());
+    QCOMPARE(prioRep.value(u"pending"_s).toInt(), 3);
+
+    // crit-6 arrives immediately (< 90 ms, before P1 100 ms dwell!) at tier 1024.
+    QHash<QString, QJsonObject> prioReady;
+    QVERIFY2(clientA.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(u"type"_s).toString() != u"artwork-ready"_s) return false;
+        for (const QJsonValue &v : ev.value(u"items"_s).toArray()) {
+            const QJsonObject it = v.toObject();
+            prioReady.insert(it.value(u"key"_s).toString(), it);
+        }
+        return prioReady.contains(u"crit-6"_s);
+    }, 3000), "Expected P0 critical cover immediately with 0 ms dwell");
+    QCOMPARE(prioReady.value(u"crit-6"_s).value(u"status"_s).toString(), u"ready"_s);
+    QCOMPARE(prioReady.value(u"crit-6"_s).value(u"tier"_s).toInt(), 1024);
+    QVERIFY(!prioReady.contains(u"pref-8"_s));
+
+    // Eventually view-7 (at >=100 ms dwell) and pref-8 (once P1 done and >=250 ms idle) both arrive!
+    QVERIFY2(clientA.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(u"type"_s).toString() != u"artwork-ready"_s) return false;
+        for (const QJsonValue &v : ev.value(u"items"_s).toArray()) {
+            const QJsonObject it = v.toObject();
+            prioReady.insert(it.value(u"key"_s).toString(), it);
+        }
+        return prioReady.contains(u"view-7"_s) && prioReady.contains(u"pref-8"_s);
+    }, 5000), "Expected P1 view-7 and P2 pref-8 to complete after dwell/idle thresholds");
+    QCOMPARE(prioReady.value(u"view-7"_s).value(u"status"_s).toString(), u"ready"_s);
+    QCOMPARE(prioReady.value(u"pref-8"_s).value(u"status"_s).toString(), u"ready"_s);
+
+    // 4. Re-syncing keeps firstSeenMs (no dwell reset!) and dropping keys reconciles cleanly without churning kept keys.
+    clientA.clearEvents();
+    const QJsonObject smooth1 = clientA.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{
+            makeLocalSyncItem(u"keep-9"_s, 9, u"viewport"_s),
+            makeLocalSyncItem(u"drop-10"_s, 10, u"viewport"_s),
+        }},
+    });
+    QVERIFY(smooth1.value(u"ok"_s).toBool());
+    QTest::qWait(55);
+    // Keep keep-9 (should preserve firstSeenMs!) and drop drop-10 before dwell expires.
+    const QJsonObject smooth2 = clientA.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{
+            makeLocalSyncItem(u"keep-9"_s, 9, u"viewport"_s),
+        }},
+    });
+    QVERIFY(smooth2.value(u"ok"_s).toBool());
+    QHash<QString, QJsonObject> smoothReady;
+    QVERIFY2(clientA.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(u"type"_s).toString() != u"artwork-ready"_s) return false;
+        for (const QJsonValue &v : ev.value(u"items"_s).toArray()) {
+            const QJsonObject it = v.toObject();
+            smoothReady.insert(it.value(u"key"_s).toString(), it);
+        }
+        return smoothReady.contains(u"keep-9"_s);
+    }, 3000), "Expected keep-9 to complete without dwell reset");
+    QCOMPARE(smoothReady.value(u"keep-9"_s).value(u"status"_s).toString(), u"ready"_s);
+    QVERIFY(!smoothReady.contains(u"drop-10"_s));
+
+    // Also test dropping queued unstarted admitted jobs (burst with idle_ms=80, immediately narrow to 1 kept key).
+    QVector<QString> burstTracks;
+    QJsonArray burstItems;
+    for (int i = 0; i < 16; ++i) {
+        const QString bDir = QDir(fx.mediaDir).filePath(QStringLiteral("BurstAlbum%1").arg(i));
+        QVERIFY(QDir().mkpath(bDir));
+        QVERIFY(writeSolidPng(QDir(bDir).filePath(QStringLiteral("cover.png")), 512, 512,
+                              static_cast<quint8>(i * 15), static_cast<quint8>(255 - i * 11), 100));
+        const QString bTrack = QDir(bDir).filePath(QStringLiteral("01.wav"));
+        QVERIFY(writeTaggedWav(bTrack, "Burst", "A", "AA", "B", "2024", "1", 500,
+                               static_cast<quint8>(0x30 + i)));
+        burstTracks.push_back(bTrack);
+        burstItems.append(QJsonObject{
+            {u"key"_s, QStringLiteral("burst-%1").arg(i)},
+            {u"source"_s, u"local"_s},
+            {u"priority"_s, u"viewport"_s},
+            {u"tier"_s, 256},
+            {u"file_path"_s, bTrack},
+        });
+    }
+    clientA.clearEvents();
+    const QJsonObject burstRep1 = clientA.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 80},
+        {u"items"_s, burstItems},
+    });
+    QVERIFY(burstRep1.value(u"ok"_s).toBool());
+    // Immediately keep only burst-15 (last queued item) and drop burst-0..burst-14!
+    const QJsonObject burstRep2 = clientA.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 80},
+        {u"items"_s, QJsonArray{burstItems.at(15)}},
+    });
+    QVERIFY(burstRep2.value(u"ok"_s).toBool());
+
+    QHash<QString, QJsonObject> burstOutcomes;
+    int burstPushLines = 0;
+    QVERIFY2(clientA.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(u"type"_s).toString() != u"artwork-ready"_s) return false;
+        for (const QJsonValue &v : ev.value(u"items"_s).toArray()) {
+            const QJsonObject it = v.toObject();
+            burstOutcomes.insert(it.value(u"key"_s).toString(), it);
+        }
+        return burstOutcomes.contains(u"burst-15"_s);
+    }, 5000), "Expected kept burst-15 to finish cleanly");
+    QTest::qWait(50);
+    collectArtworkReadyItems(clientA, burstOutcomes, burstPushLines);
+    QCOMPARE(burstOutcomes.value(u"burst-15"_s).value(u"status"_s).toString(), u"ready"_s);
+    // At least several unstarted dropped items should have been canceled cleanly with "superseded"!
+    int supersededCount = 0;
+    for (int i = 0; i < 15; ++i) {
+        const QString k = QStringLiteral("burst-%1").arg(i);
+        if (burstOutcomes.value(k).value(u"status"_s).toString() == u"superseded"_s) {
+            ++supersededCount;
+        }
+    }
+    QVERIFY2(supersededCount >= 1,
+             qPrintable(QStringLiteral("Expected at least 1 queued unstarted burst item superseded, got %1")
+                            .arg(supersededCount)));
+
+    // 5. Client disconnect cleans up its desired set and coalescing state cleanly (album 11 never decodes!).
+    {
+        JsonIpcClient clientC;
+        QVERIFY(clientC.connectTo(fx.socketPath));
+        QVERIFY(clientC.request(u"hello"_s, {{u"client_id"_s, u"artwork-sync-c"_s}}).value(u"ok"_s).toBool());
+        const QJsonObject cSync = clientC.request(u"artwork-sync"_s, {
+            {u"idle_ms"_s, 0},
+            {u"items"_s, QJsonArray{
+                makeLocalSyncItem(u"disc-11"_s, 11, u"viewport"_s),
+            }},
+        });
+        QVERIFY(cSync.value(u"ok"_s).toBool());
+        QCOMPARE(cSync.value(u"pending"_s).toInt(), 1);
+        clientC.close();
+    }
+    // Wait past the 100 ms dwell window; album 11 MUST NOT have been decoded after clientC disconnected!
+    QTest::qWait(180);
+    const QJsonObject checkDiscMiss = clientA.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 0},
+        {u"items"_s, QJsonArray{
+            makeLocalSyncItem(u"check-11"_s, 11, u"viewport"_s),
+        }},
+    });
+    QVERIFY(checkDiscMiss.value(u"ok"_s).toBool());
+    QCOMPARE(checkDiscMiss.value(u"results"_s).toArray().size(), 0);
+    QVERIFY(clientA.request(u"artwork-sync"_s, {{u"idle_ms"_s, 0}, {u"items"_s, QJsonArray{}}}).value(u"ok"_s).toBool());
+
+    // Client B still received ZERO artwork-ready pushes across the entire test!
+    QVERIFY(!clientB.waitForEvent([](const QJsonObject &ev) {
+        return ev.value(u"type"_s).toString() == u"artwork-ready"_s;
+    }, 50));
+
+    // Directory-only local sync item (file_path == directory, empty coverless album dir)
+    // must classify cleanly as definitive_missing (not transient_missing).
+    const QString emptyAlbDir = QDir(fx.mediaDir).filePath(u"SyncEmptyAlbum"_s);
+    QVERIFY(QDir().mkpath(emptyAlbDir));
+    clientA.clearEvents();
+    const QJsonObject emptyDirSync = clientA.request(u"artwork-sync"_s, {
+        {u"idle_ms"_s, 80},
+        {u"items"_s, QJsonArray{QJsonObject{
+            {u"key"_s, u"empty-dir"_s},
+            {u"source"_s, u"local"_s},
+            {u"priority"_s, u"viewport"_s},
+            {u"tier"_s, 256},
+            {u"file_path"_s, emptyAlbDir},
+            {u"directory"_s, emptyAlbDir},
+        }}},
+    });
+    QVERIFY(emptyDirSync.value(u"ok"_s).toBool());
+    QJsonObject emptyDirRes;
+    QVERIFY(clientA.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(u"type"_s).toString() != u"artwork-ready"_s) return false;
+        for (const QJsonValue &v : ev.value(u"items"_s).toArray()) {
+            const QJsonObject it = v.toObject();
+            if (it.value(u"key"_s).toString() == u"empty-dir"_s) {
+                emptyDirRes = it;
+                return true;
+            }
+        }
+        return false;
+    }, 3000));
+    QCOMPARE(emptyDirRes.value(u"status"_s).toString(), u"definitive_missing"_s);
+
+    // Clean shutdown.
+    JsonIpcClient admin;
+    QVERIFY(admin.connectTo(fx.socketPath));
+    QVERIFY(admin.request(u"hello"_s, {
+        {u"client_id"_s, u"artwork-sync-admin"_s},
+        {u"access_tier"_s, u"admin"_s},
+    }).value(u"ok"_s).toBool());
+    const QJsonObject shutdownRep = admin.request(u"runtime-shutdown"_s, {{u"wait"_s, true}});
+    QVERIFY(shutdownRep.value(u"ok"_s).toBool());
     QVERIFY(shutdownRep.value(u"clean"_s).toBool());
 }
 

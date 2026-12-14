@@ -12,11 +12,13 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 struct sqlite3;
@@ -48,6 +50,16 @@ struct ResolveResult {
     std::string path;         // absolute path to rendition file on disk
     bool newlyMaterialized = false;
     std::vector<std::uint8_t> bytes; // populated only when readBytes == true
+};
+
+struct ProbeResult {
+    bool hit = false;
+    std::string path;
+    std::string contentId;
+    int tier = 0;
+    RenditionFormat format = RenditionFormat::Jpeg;
+    bool opaque = true;
+    std::uint32_t avgRgb = 0; // 0x00RRGGBB
 };
 
 using JobId = std::uint64_t;
@@ -147,6 +159,35 @@ public:
                                     Priority priority,
                                     bool readBytes,
                                     ResolveCallback callback);
+
+    // Fast warm-only index probes (SQLite index + local cache file check).
+    // Never performs decode, encode, directory scanning, TagLib I/O, or network work.
+    [[nodiscard]] ProbeResult probeLocal(std::string_view directory,
+                                         std::string_view filePath,
+                                         int requestedPx,
+                                         bool allowNowPlaying1024 = false) const;
+    [[nodiscard]] ProbeResult probeExtension(std::string_view extensionId,
+                                             std::string_view connectionId,
+                                             std::string_view artworkRef,
+                                             std::string_view sha256Hex,
+                                             int requestedPx,
+                                             bool allowNowPlaying1024 = false) const;
+
+    // Batched LRU touch for resident/warm renditions in one SQLite transaction.
+    // Returns the number of rendition rows updated.
+    std::size_t touchRenditions(std::span<const std::pair<std::string, int>> contentAndTier,
+                                bool isExtensionDelivery = false);
+
+    // Canonical dedup keys matching queued jobs for reconcileDesiredKeys().
+    [[nodiscard]] static std::string localJobKey(std::string_view directory,
+                                                 std::string_view filePath,
+                                                 int tier);
+    [[nodiscard]] static std::string extensionLookupJobKey(std::string_view extensionId,
+                                                           std::string_view connectionId,
+                                                           std::string_view artworkRef,
+                                                           std::string_view sha256Hex,
+                                                           int tier);
+    [[nodiscard]] static std::string extensionIngestJobKey(std::string_view sha256Hex, int tier);
 
     // Cancels a not-yet-started job by JobId (invoking its callback with Superseded).
     // Returns true if the job was found and canceled before starting.

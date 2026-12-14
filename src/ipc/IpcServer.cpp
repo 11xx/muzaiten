@@ -611,6 +611,38 @@ void IpcServer::publishEvent(const QString &domain, quint64 revision, const QJso
     }
 }
 
+bool IpcServer::sendEventToClient(quint64 clientId, const QJsonObject &eventPayload)
+{
+    if (clientId == 0 || m_clients.isEmpty()) {
+        return false;
+    }
+    QLocalSocket *targetSocket = nullptr;
+    for (auto it = m_clients.cbegin(); it != m_clients.cend(); ++it) {
+        if (it.value().connectionId == clientId) {
+            targetSocket = it.key();
+            break;
+        }
+    }
+    if (targetSocket == nullptr || targetSocket->state() != QLocalSocket::ConnectedState) {
+        return false;
+    }
+    auto clientIt = m_clients.find(targetSocket);
+    auto orderIt = m_replyOrder.find(targetSocket);
+    if (clientIt == m_clients.end() || orderIt == m_replyOrder.end()) {
+        return false;
+    }
+    const QByteArray frame = encodeEvent(eventPayload);
+    const qsizetype currentQueued = static_cast<qsizetype>(targetSocket->bytesToWrite()) + orderIt->readyBytes;
+    if (currentQueued + frame.size() > m_limits.maxOutboundBytes) {
+        return false;
+    }
+    targetSocket->write(frame);
+    targetSocket->flush();
+    const qsizetype queuedAfter = static_cast<qsizetype>(targetSocket->bytesToWrite()) + orderIt->readyBytes;
+    clientIt->peakOutboundBytes = std::max(clientIt->peakOutboundBytes, queuedAfter);
+    return true;
+}
+
 void IpcServer::tryFlushRebaseNotice(QLocalSocket *socket)
 {
     auto clientIt = m_clients.find(socket);

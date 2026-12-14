@@ -192,16 +192,53 @@ typedef struct mzt_search_hit {
     int path_span_count;
 } mzt_search_hit;
 
+enum {
+    MZT_ART_CACHE_MAX_ENTRIES = 16384,
+    MZT_ART_SYNC_MAX_ITEMS = 96,
+};
+
+typedef enum mzt_art_sync_source {
+    MZT_ART_SRC_CURRENT = 0,
+    MZT_ART_SRC_LOCAL,
+    MZT_ART_SRC_EXTENSION,
+} mzt_art_sync_source;
+
+typedef enum mzt_art_sync_priority {
+    MZT_ART_PRIO_CRITICAL = 0,
+    MZT_ART_PRIO_VIEWPORT,
+    MZT_ART_PRIO_PREFETCH,
+} mzt_art_sync_priority;
+
+typedef struct mzt_art_sync_item {
+    char key[256];
+    mzt_art_sync_source source;
+    mzt_art_sync_priority priority;
+    int tier;
+    bool resident;
+    bool force_check;
+    const char *file_path;
+    const char *directory;
+    const char *extension_id;
+    const char *connection_id;
+    const char *artwork_ref;
+    const char *artwork_sha256;
+    const char *route_id;
+    const char *artwork_handle;
+    bool detail;
+    uint64_t serial;
+} mzt_art_sync_item;
+
 typedef struct mzt_art_entry {
-    char key[384];
-    char resolved_key[128];
-    char path[PATH_MAX];
+    char key[256];
+    char resolved_key[80];
+    char path[384];
     char content_id[65];
-    int width;
-    int height;
-    int delivered_tier;
-    int requested_tier;
-    int32_t avg_rgb; /* 24-bit (r << 16) | (g << 8) | b, or -1 if absent */
+    int16_t width;
+    int16_t height;
+    int16_t delivered_tier;
+    int16_t requested_tier;
+    int32_t avg_rgb;     /* 24-bit (r << 16) | (g << 8) | b, or -1 if absent */
+    int32_t palette_rgb; /* optional dominant/palette RGB tint, or -1 if absent */
     mzt_art_status status;
     bool opaque;
     bool occupied;
@@ -1148,11 +1185,16 @@ typedef struct mzt_ipc_state {
     bool search_has_more;
     bool search_pending;
 
-    /* Live Artwork resolution cache (dynamically grown open-addressed hash table) */
+    /* Live Artwork resolution cache (compact LRU-bounded dense pool + O(1) key & content_id hash indices) */
     mzt_art_entry *art_cache;
     size_t art_cache_count;
     size_t art_cache_cap;
+    int32_t *art_hash;
+    size_t art_hash_cap;
+    int32_t *art_cid_hash;
+    size_t art_cid_hash_cap;
     uint64_t art_clock;
+    bool art_sync_unsupported;
 
     /* Live Playlists & Queue Snapshots */
     mzt_playlist_info *playlists;
@@ -1578,6 +1620,9 @@ bool mzt_ipc_artwork_resolve_extension_cat(mzt_ipc *c, const char *req_key,
 const char *mzt_ipc_artwork_lookup(const mzt_ipc_state *st, const char *req_key,
                                    bool *out_pending, bool *out_resolved);
 const mzt_art_entry *mzt_ipc_artwork_entry(const mzt_ipc_state *st, const char *req_key);
+const mzt_art_entry *mzt_ipc_artwork_find_by_content_id(const mzt_ipc_state *st, const char *content_id);
+bool mzt_ipc_artwork_sync(mzt_ipc *c, int idle_ms,
+                          const mzt_art_sync_item *items, size_t item_count);
 bool mzt_ipc_artwork_needs_recheck(const mzt_art_entry *e, double now_ms, bool extensions_ready_changed);
 bool mzt_ipc_artwork_apply_result(mzt_ipc *c, const char *req_key, const char *resolved_key,
                                   const char *status_str, bool hit, const char *png_path,

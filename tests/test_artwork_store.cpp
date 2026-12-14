@@ -727,6 +727,163 @@ void testPriorityOrderingAndCancellation()
     std::cout << "PASS testPriorityOrderingAndCancellation\n";
 }
 
+// 9. Warm-only probes (probeLocal / probeExtension), batched touchRenditions, and reconcileDesiredKeys.
+void testWarmProbesBatchedTouchAndReconcile()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1; // deterministic queue ordering for reconcileDesiredKeys
+    cfg.minFixedBudgetBytes = 4 * 1024;
+    cfg.minFreeReserveBytes = 0;
+    cfg.runLegacyCleanup = false;
+    cfg.runStartupSweep = false;
+    cfg.volumeSpaceProvider = [](const std::string &) {
+        return VolumeSpace{100LL * 1024 * 1024 * 1024, 200LL * 1024 * 1024 * 1024};
+    };
+    ArtworkStore store(cfg);
+    store.waitForIdle();
+
+    // 1. Cold local probe must miss without incrementing decode/encode/folderProbe counts.
+    const fs::path warmDir = tmp.path / "warm_local";
+    const auto coverBytes = makeSolidPngBytes(256, 256, 45, 135, 225);
+    writeFileBytes(warmDir / "cover.png", coverBytes);
+
+    const auto coldLocal = store.probeLocal(warmDir.string(), "", 256);
+    CHECK(!coldLocal.hit);
+    CHECK(store.stats().decodeCount == 0);
+    CHECK(store.stats().encodeCount == 0);
+    CHECK(store.stats().folderProbeCount == 0);
+
+    // Warm via resolveLocalAsync -> probeLocal hits immediately for 256 & 128, misses for 512, ZERO extra decode!
+    const auto resolved = resolveLocalSync(store, warmDir.string(), "", 256);
+    CHECK(resolved.status == ResolveStatus::Ready);
+    const auto statsAfterWarm = store.stats();
+
+    const auto hit256 = store.probeLocal(warmDir.string(), "", 256);
+    CHECK(hit256.hit);
+    CHECK(hit256.path == resolved.path);
+    CHECK(hit256.contentId == resolved.contentId);
+    CHECK(hit256.tier == 256);
+    CHECK(hit256.opaque);
+    CHECK(hit256.avgRgb == resolved.avgRgb);
+
+    const auto hit128 = store.probeLocal(warmDir.string(), "", 128);
+    CHECK(hit128.hit && hit128.tier == 128 && hit128.contentId == resolved.contentId);
+
+    const auto miss512 = store.probeLocal(warmDir.string(), "", 512);
+    CHECK(!miss512.hit);
+
+    CHECK(store.stats().decodeCount == statsAfterWarm.decodeCount);
+    CHECK(store.stats().encodeCount == statsAfterWarm.encodeCount);
+    CHECK(store.stats().folderProbeCount == statsAfterWarm.folderProbeCount);
+
+    // Embedded FLAC warm probe works without folder art.
+    const fs::path embDir = tmp.path / "warm_emb";
+    const fs::path flacPath = embDir / "01.flac";
+    const auto embBytes = makeSolidPngBytes(200, 200, 210, 60, 80);
+    writeFlacWithPicture(flacPath, embBytes, "image/png");
+    CHECK(!store.probeLocal("", flacPath.string(), 256).hit);
+    const auto embRes = resolveLocalSync(store, "", flacPath.string(), 256);
+    CHECK(embRes.status == ResolveStatus::Ready);
+    const auto embProbe = store.probeLocal("", flacPath.string(), 256);
+    CHECK(embProbe.hit && embProbe.contentId == embRes.contentId && embProbe.path == embRes.path);
+
+    // 2. Warm extension probe by sha256 AND by alias, ZERO decode/network!
+    const auto extBytes = makeNoisyJpegBytes(256, 256, 777);
+    const std::string extSha = sha256Hex(extBytes);
+    CHECK(!store.probeExtension("org.test.ext", "conn-1", "ref-1", extSha, 256).hit);
+    const auto extIng = ingestExtSync(store, "org.test.ext", "conn-1", "ref-1", extBytes, extSha, 256);
+    CHECK(extIng.status == ResolveStatus::Ready);
+    const auto decBeforeExtProbe = store.stats().decodeCount;
+
+    const auto extProbeSha = store.probeExtension("org.test.ext", "conn-2", "ref-other", extSha, 256);
+    CHECK(extProbeSha.hit && extProbeSha.contentId == extSha && extProbeSha.path == extIng.path);
+    const auto extProbeAlias = store.probeExtension("org.test.ext", "conn-1", "ref-1", "", 128);
+    CHECK(extProbeAlias.hit && extProbeAlias.contentId == extSha && extProbeAlias.tier == 128);
+    CHECK(store.stats().decodeCount == decBeforeExtProbe);
+
+    // 3. Batched touchRenditions refreshes LRU order in one transaction.
+    std::vector<ResolveResult> lruCovers;
+    for (int i = 0; i < 6; ++i) {
+        const fs::path d = tmp.path / ("touch_alb_" + std::to_string(i));
+        writeFileBytes(d / "cover.jpg", makeNoisyJpegBytes(256, 256, static_cast<std::uint32_t>(900 + i * 19)));
+        auto r = resolveLocalSync(store, d.string(), "", 256);
+        CHECK(r.status == ResolveStatus::Ready);
+        lruCovers.push_back(std::move(r));
+    }
+    const std::vector<std::pair<std::string, int>> toTouch = {
+        {lruCovers[0].contentId, 256},
+        {lruCovers[1].contentId, 256},
+    };
+    const std::size_t touched = store.touchRenditions(toTouch);
+    CHECK(touched == 2);
+
+    const auto beforeTrim = store.status();
+    store.setFixedBudgetBytes(beforeTrim.usedBytes / 2);
+    store.waitForIdle();
+    // Touched covers 0 & 1 survive LRU eviction while untouched older cover 2 is evicted!
+    CHECK(fs::exists(lruCovers[0].path));
+    CHECK(fs::exists(lruCovers[1].path));
+    CHECK(!fs::exists(lruCovers[2].path));
+
+    // Raise budget back so subsequent jobs aren't evicted.
+    store.setFixedBudgetBytes(0);
+    store.waitForIdle();
+
+    // 4. reconcileDesiredKeys drops queued unstarted non-critical jobs outside desiredKeys
+    //    with Superseded, preserves desired keys & Critical jobs, never interrupts running jobs!
+    std::vector<fs::path> recDirs;
+    for (int i = 0; i < 4; ++i) {
+        fs::path d = tmp.path / ("rec_" + std::to_string(i));
+        writeFileBytes(d / "cover.jpg", makeNoisyJpegBytes(256, 256, static_cast<std::uint32_t>(1200 + i)));
+        recDirs.push_back(d);
+    }
+    std::promise<void> runningStarted;
+    std::promise<void> releaseRunning;
+    auto releaseFut = releaseRunning.get_future().share();
+    std::atomic<int> runningDone{0}, keptDone{0}, critDone{0}, droppedSuperseded{0};
+
+    // Job 0 occupies the single worker (already started -> must NOT be interrupted!).
+    store.resolveLocalAsync(recDirs[0].string(), "", 256, false, Priority::Viewport, false, false,
+                            [&](ResolveResult r) {
+                                runningStarted.set_value();
+                                releaseFut.wait();
+                                if (r.status == ResolveStatus::Ready) ++runningDone;
+                            });
+    runningStarted.get_future().wait();
+
+    // Queue 3 unstarted jobs: kept (Viewport), dropped (Viewport), critical (Critical).
+    store.resolveLocalAsync(recDirs[1].string(), "", 256, false, Priority::Viewport, false, false,
+                            [&](ResolveResult r) {
+                                if (r.status == ResolveStatus::Ready) ++keptDone;
+                            });
+    store.resolveLocalAsync(recDirs[2].string(), "", 256, false, Priority::Viewport, false, false,
+                            [&](ResolveResult r) {
+                                if (r.status == ResolveStatus::Superseded) ++droppedSuperseded;
+                            });
+    store.resolveLocalAsync(recDirs[3].string(), "", 256, false, Priority::Critical, false, false,
+                            [&](ResolveResult r) {
+                                if (r.status == ResolveStatus::Ready) ++critDone;
+                            });
+
+    const std::unordered_set<std::string> desired = {
+        ArtworkStore::localJobKey(recDirs[1].string(), "", 256),
+    };
+    const std::size_t canceled = store.reconcileDesiredKeys(desired, /*preserveCritical=*/true);
+    releaseRunning.set_value();
+    store.waitForIdle();
+
+    CHECK(canceled == 1);
+    CHECK(runningDone.load() == 1);
+    CHECK(keptDone.load() == 1);
+    CHECK(critDone.load() == 1);
+    CHECK(droppedSuperseded.load() == 1);
+    // Dropped cover recDirs[2] was never materialized on disk!
+    CHECK(!store.probeLocal(recDirs[2].string(), "", 256).hit);
+    std::cout << "PASS testWarmProbesBatchedTouchAndReconcile\n";
+}
+
 } // namespace
 
 int main()
@@ -739,6 +896,7 @@ int main()
     testOneDialBudgetLruAndOrphanSweep();
     testLegacyMigrationCleanup();
     testPriorityOrderingAndCancellation();
+    testWarmProbesBatchedTouchAndReconcile();
 
     if (gFailures > 0) {
         std::cerr << gFailures << " check(s) failed\n";
