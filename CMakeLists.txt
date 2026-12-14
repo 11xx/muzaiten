@@ -1334,6 +1334,67 @@ function(muzaiten_require_headless target visited)
     endforeach()
 endfunction()
 
+function(muzaiten_require_qt_free target visited)
+    if(target IN_LIST visited)
+        return()
+    endif()
+    list(APPEND visited "${target}")
+    foreach(property LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
+        get_target_property(dependencies "${target}" "${property}")
+        if(NOT dependencies)
+            continue()
+        endif()
+        foreach(dependency IN LISTS dependencies)
+            if(dependency MATCHES "Qt6?::" OR dependency MATCHES "(^|[/\\\\])libQt6?")
+                message(FATAL_ERROR "Qt-free target ${target} links ${dependency}")
+            endif()
+            string(REGEX REPLACE "^\\$<LINK_ONLY:([^>]+)>$" "\\1" dependency "${dependency}")
+            if(TARGET "${dependency}")
+                muzaiten_require_qt_free("${dependency}" "${visited}")
+            endif()
+        endforeach()
+    endforeach()
+endfunction()
+
+# Pure Qt-free C++20 artwork engine (content-addressed file store + SQLite WAL
+# index + explicit mutex-guarded priority worker pool).
+add_library(muzaiten_artwork_engine STATIC
+    src/artwork/ArtworkEncoder.cpp
+    src/artwork/ArtworkStore.cpp
+)
+set_target_properties(muzaiten_artwork_engine PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+muzaiten_configure_library(muzaiten_artwork_engine)
+target_link_libraries(muzaiten_artwork_engine
+    PRIVATE
+        ${MUZAITEN_SQLITE_TARGET}
+        PkgConfig::TAGLIB
+        PkgConfig::SODIUM
+        PNG::PNG
+        JPEG::JPEG
+        pthread
+)
+if(WEBP_FOUND)
+    target_link_libraries(muzaiten_artwork_engine PRIVATE PkgConfig::WEBP)
+    target_compile_definitions(muzaiten_artwork_engine PRIVATE MUZAITEN_HAVE_WEBP=1)
+endif()
+if(JXL_FOUND)
+    target_include_directories(muzaiten_artwork_engine PRIVATE ${JXL_INCLUDE_DIRS})
+    target_compile_definitions(muzaiten_artwork_engine PRIVATE
+        MUZAITEN_HAVE_JXL=1
+        MUZAITEN_JXL_SONAME="${MUZAITEN_JXL_SONAME}"
+    )
+    target_link_libraries(muzaiten_artwork_engine PRIVATE ${CMAKE_DL_LIBS})
+endif()
+if(TIFF_FOUND)
+    target_link_libraries(muzaiten_artwork_engine PRIVATE PkgConfig::TIFF)
+    target_compile_definitions(muzaiten_artwork_engine PRIVATE MUZAITEN_HAVE_TIFF=1)
+endif()
+if(GIF_FOUND)
+    target_link_libraries(muzaiten_artwork_engine PRIVATE GIF::GIF)
+    target_compile_definitions(muzaiten_artwork_engine PRIVATE MUZAITEN_HAVE_GIF=1)
+endif()
+muzaiten_require_qt_free(muzaiten_artwork_engine "")
+
 add_library(muzaiten_artwork STATIC ${MUZAITEN_ARTWORK_SOURCES})
 muzaiten_configure_library(muzaiten_artwork)
 target_link_libraries(muzaiten_artwork
@@ -1368,6 +1429,7 @@ qt_add_resources(muzaiten_runtime extension_release_worker PREFIX "/release"
     BASE src/extensions FILES src/extensions/release_worker.py)
 target_link_libraries(muzaiten_runtime PUBLIC
     muzaiten_artwork
+    muzaiten_artwork_engine
     muzaiten_core muzaiten_audio_fingerprint muzaiten_catalogue_search muzaiten_db muzaiten_features muzaiten_ipc muzaiten_mpd
     muzaiten_mpris muzaiten_player muzaiten_playback muzaiten_playlist
     muzaiten_reco muzaiten_scanner muzaiten_scrobble muzaiten_search
@@ -1457,28 +1519,6 @@ target_compile_options(muzaiten_dsp PRIVATE
 
 target_link_libraries(muzaiten PRIVATE muzaiten_dsp)
 muzaiten_require_headless(muzaiten "")
-
-function(muzaiten_require_qt_free target visited)
-    if(target IN_LIST visited)
-        return()
-    endif()
-    list(APPEND visited "${target}")
-    foreach(property LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
-        get_target_property(dependencies "${target}" "${property}")
-        if(NOT dependencies)
-            continue()
-        endif()
-        foreach(dependency IN LISTS dependencies)
-            if(dependency MATCHES "Qt6?::" OR dependency MATCHES "(^|[/\\\\])libQt6?")
-                message(FATAL_ERROR "Qt-free target ${target} links ${dependency}")
-            endif()
-            string(REGEX REPLACE "^\\$<LINK_ONLY:([^>]+)>$" "\\1" dependency "${dependency}")
-            if(TARGET "${dependency}")
-                muzaiten_require_qt_free("${dependency}" "${visited}")
-            endif()
-        endforeach()
-    endforeach()
-endfunction()
 
 add_library(muzaiten_p6 STATIC
     src/umber/p6/p6_utf8.c

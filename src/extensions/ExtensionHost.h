@@ -141,6 +141,14 @@ public:
         std::function<void(QByteArray, int, std::optional<ExtensionArtwork::CacheKey>, QString)> done,
         const QString &sha256Hex = {},
         ExtensionArtwork::Size size = ExtensionArtwork::Size::Header);
+    // Fetches raw verified original image bytes + sha256 for ingestion into ArtworkStore.
+    Async::RequestId requestTrackArtworkBytes(
+        const QString &extensionId, const QString &connectionId,
+        const QString &artworkRef,
+        std::function<void(ExtensionArtwork::VerifiedBytes, QString)> done,
+        const QString &sha256Hex = {},
+        int targetTier = 256,
+        bool highPriority = false);
     void closeCatalogue(QObject &owner);
     void openCatalogueRoute(QUuid route, quint64 serial, QString extension, QString destination);
     void openCatalogueDetailRoute(QUuid route, quint64 serial, const ExtensionCatalogue::Session &session,

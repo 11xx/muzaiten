@@ -1,13 +1,14 @@
 #include "ui_icons.h"
 
-#include <png.h>
 #include <umber-shell/media.h>
 
+#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -1627,99 +1628,91 @@ static void raster_album_fallback(mzt_renderer *r, uint32_t slot, bool dark) {
     free(rgba);
 }
 
-/* ==================== Real Local PNG Cover Loader & Downscaler ==================== */
+/* ==================== Real Local JPEG/PNG Cover Loader & Downscaler ==================== */
 
-static bool decode_png_rgba_raw(const char *path, uint8_t **out_rgba, int *out_w, int *out_h) {
-    FILE *fp = fopen(path, "rb");
-    if (fp == NULL) return false;
+static char *icon_dup_str(const char *s) {
+    if (s == NULL || s[0] == '\0') return NULL;
+    size_t len = strlen(s) + 1U;
+    char *copy = (char *)malloc(len);
+    if (copy != NULL) memcpy(copy, s, len);
+    return copy;
+}
 
-    uint8_t sig[8];
-    if (fread(sig, 1U, 8U, fp) != 8U || png_sig_cmp(sig, 0, 8) != 0) {
-        fclose(fp);
+static bool has_cover_image_ext(const char *path, size_t len) {
+    if (path == NULL) return false;
+    if (len > 4U && (strcasecmp(path + len - 4U, ".png") == 0 ||
+                     strcasecmp(path + len - 4U, ".jpg") == 0)) {
+        return true;
+    }
+    if (len > 5U && strcasecmp(path + len - 5U, ".jpeg") == 0) {
+        return true;
+    }
+    return false;
+}
+
+static void icon_bank_record_enoent(mzt_icon_bank *bank, const char *path) {
+    if (bank == NULL || path == NULL || path[0] == '\0') return;
+    for (size_t i = 0U; i < bank->enoent_count; ++i) {
+        if (bank->enoent_paths[i] != NULL && strcmp(bank->enoent_paths[i], path) == 0) {
+            return;
+        }
+    }
+    if (bank->enoent_count >= 256U) return;
+    if (bank->enoent_count >= bank->enoent_cap) {
+        size_t ncap = bank->enoent_cap == 0U ? 16U : bank->enoent_cap * 2U;
+        if (ncap > 256U) ncap = 256U;
+        char **grown = (char **)realloc(bank->enoent_paths, ncap * sizeof(*grown));
+        if (grown == NULL) return;
+        bank->enoent_paths = grown;
+        bank->enoent_cap = ncap;
+    }
+    char *copy = icon_dup_str(path);
+    if (copy == NULL) return;
+    bank->enoent_paths[bank->enoent_count++] = copy;
+}
+
+static bool decode_image_rgba_raw(const char *path, uint8_t **out_rgba, int *out_w, int *out_h,
+                                  bool *out_enoent) {
+    if (out_enoent != NULL) *out_enoent = false;
+    if (path == NULL || path[0] == '\0') return false;
+
+    const ush_image_limits lim = {
+        .max_width = 4096U,
+        .max_height = 4096U,
+        .max_pixels = 4096ULL * 4096ULL,
+        .max_file_bytes = 64U * 1024U * 1024U,
+    };
+    ush_image img = {0};
+    errno = 0;
+    ush_status st = ush_image_decode_file(path, &lim, &img);
+    if (st != USH_OK || img.rgba == NULL || img.width == 0U || img.height == 0U) {
+        if (out_enoent != NULL && st == USH_ERR_IO) {
+            if (errno == ENOENT) {
+                *out_enoent = true;
+            } else {
+                struct stat sb;
+                if (stat(path, &sb) != 0 && errno == ENOENT) {
+                    *out_enoent = true;
+                }
+            }
+        }
+        ush_image_deinit(&img);
         return false;
     }
 
-    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
-    if (png == NULL) {
-        fclose(fp);
-        return false;
-    }
-    png_infop info = png_create_info_struct(png);
-    if (info == NULL) {
-        png_destroy_read_struct(&png, NULL, NULL);
-        fclose(fp);
-        return false;
-    }
-
-    uint8_t *volatile src_rgba = NULL;
-    png_bytep *volatile rows = NULL;
-    if (setjmp(png_jmpbuf(png)) != 0) {
-        free(rows);
-        free(src_rgba);
-        png_destroy_read_struct(&png, &info, NULL);
-        fclose(fp);
-        return false;
-    }
-
-    png_init_io(png, fp);
-    png_set_sig_bytes(png, 8);
-    png_read_info(png, info);
-
-    png_uint_32 sw = png_get_image_width(png, info);
-    png_uint_32 sh = png_get_image_height(png, info);
-    int bit_depth = png_get_bit_depth(png, info);
-    int color_type = png_get_color_type(png, info);
-
-    if (sw == 0U || sh == 0U || sw > 4096U || sh > 4096U) {
-        png_destroy_read_struct(&png, &info, NULL);
-        fclose(fp);
-        return false;
-    }
-
-    if (bit_depth == 16) png_set_strip_16(png);
-    if (color_type == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png);
-    if (color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8) png_set_expand_gray_1_2_4_to_8(png);
-    if (png_get_valid(png, info, PNG_INFO_tRNS)) png_set_tRNS_to_alpha(png);
-    if (color_type == PNG_COLOR_TYPE_RGB || color_type == PNG_COLOR_TYPE_GRAY ||
-        color_type == PNG_COLOR_TYPE_PALETTE) {
-        png_set_filler(png, 0xFFU, PNG_FILLER_AFTER);
-    }
-    if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA) {
-        png_set_gray_to_rgb(png);
-    }
-    png_read_update_info(png, info);
-
-    uint8_t *buf = (uint8_t *)malloc((size_t)sw * (size_t)sh * 4U);
-    png_bytep *row_ptrs = (png_bytep *)malloc((size_t)sh * sizeof(*row_ptrs));
-    src_rgba = buf;
-    rows = row_ptrs;
-    if (buf == NULL || row_ptrs == NULL) {
-        free(row_ptrs);
-        free(buf);
-        png_destroy_read_struct(&png, &info, NULL);
-        fclose(fp);
-        return false;
-    }
-    for (png_uint_32 y = 0U; y < sh; ++y) {
-        row_ptrs[y] = (png_bytep)(buf + (size_t)y * (size_t)sw * 4U);
-    }
-    png_read_image(png, row_ptrs);
-    png_destroy_read_struct(&png, &info, NULL);
-    free(row_ptrs);
-    fclose(fp);
-
-    *out_rgba = buf;
-    *out_w = (int)sw;
-    *out_h = (int)sh;
+    *out_rgba = (uint8_t *)img.rgba;
+    *out_w = (int)img.width;
+    *out_h = (int)img.height;
     return true;
 }
 
-static bool load_png_downscaled(const char *path, int max_dim,
-                                uint8_t **out_rgba, int *out_w, int *out_h,
-                                uint8_t *avg_r, uint8_t *avg_g, uint8_t *avg_b) {
+static bool load_image_downscaled(const char *path, int max_dim,
+                                  uint8_t **out_rgba, int *out_w, int *out_h,
+                                  uint8_t *avg_r, uint8_t *avg_g, uint8_t *avg_b,
+                                  bool *out_enoent) {
     uint8_t *src_rgba = NULL;
     int sw_i = 0, sh_i = 0;
-    if (!decode_png_rgba_raw(path, &src_rgba, &sw_i, &sh_i)) return false;
+    if (!decode_image_rgba_raw(path, &src_rgba, &sw_i, &sh_i, out_enoent)) return false;
 
     int dw = sw_i;
     int dh = sh_i;
@@ -1763,10 +1756,10 @@ static bool load_png_downscaled(const char *path, int max_dim,
     return true;
 }
 
-static bool find_sidecar_png(const char *audio_path, char out_path[PATH_MAX]) {
+static bool find_sidecar_image(const char *audio_path, char out_path[PATH_MAX]) {
     if (audio_path == NULL || audio_path[0] == '\0') return false;
     size_t len = strlen(audio_path);
-    if (len > 4U && strcmp(audio_path + len - 4U, ".png") == 0 && access(audio_path, R_OK) == 0) {
+    if (has_cover_image_ext(audio_path, len) && access(audio_path, R_OK) == 0) {
         snprintf(out_path, PATH_MAX, "%s", audio_path);
         return true;
     }
@@ -1775,13 +1768,18 @@ static bool find_sidecar_png(const char *audio_path, char out_path[PATH_MAX]) {
     size_t dlen = (size_t)(slash - audio_path);
     if (dlen + 20U >= PATH_MAX) return false;
 
-    /* Check directory existence once before probing 6 candidate cover filenames. */
+    /* Check directory existence once before probing candidate cover filenames. */
     memcpy(out_path, audio_path, dlen);
     out_path[dlen] = '\0';
     if (access(out_path, X_OK) != 0) return false;
 
     static const char *const names[] = {
-        "cover.png", "folder.png", "front.png", "album.png", "Cover.png", "Folder.png",
+        "cover.png", "cover.jpg", "cover.jpeg",
+        "folder.png", "folder.jpg",
+        "front.png", "front.jpg",
+        "album.png", "album.jpg",
+        "Cover.png", "Cover.jpg",
+        "Folder.png", "Folder.jpg",
     };
     for (size_t i = 0U; i < sizeof(names) / sizeof(names[0]); ++i) {
         size_t nlen = strlen(names[i]);
@@ -1999,16 +1997,17 @@ static void *icon_decode_worker(void *arg) {
         int64_t fms = 0, fmn = 0, fsz = 0;
         bool has_stat = false;
         bool ok = false;
+        bool enoent = false;
         int target_dim = job.max_dim > 0 ? job.max_dim : 256;
         if (job.is_sidecar) {
             char sidecar_path[PATH_MAX];
-            if (find_sidecar_png(job.path, sidecar_path)) {
+            if (find_sidecar_image(job.path, sidecar_path)) {
                 has_stat = stat_png_file(sidecar_path, &fms, &fmn, &fsz);
-                ok = load_png_downscaled(sidecar_path, target_dim, &rgba, &w, &h, &ar, &ag, &ab);
+                ok = load_image_downscaled(sidecar_path, target_dim, &rgba, &w, &h, &ar, &ag, &ab, NULL);
             }
         } else {
             has_stat = stat_png_file(job.path, &fms, &fmn, &fsz);
-            ok = load_png_downscaled(job.path, target_dim, &rgba, &w, &h, &ar, &ag, &ab);
+            ok = load_image_downscaled(job.path, target_dim, &rgba, &w, &h, &ar, &ag, &ab, &enoent);
         }
 
         pthread_mutex_lock(&bank->mu);
@@ -2033,6 +2032,10 @@ static void *icon_decode_worker(void *arg) {
                 memset(res, 0, sizeof(*res));
                 snprintf(res->cache_key, sizeof(res->cache_key), "%s", job.cache_key);
                 res->rgba = rgba;
+                res->enoent = (!ok && !job.is_sidecar && enoent);
+                if (res->enoent) {
+                    res->enoent_path = icon_dup_str(job.path);
+                }
                 res->width = w;
                 res->height = h;
                 res->avg_r = ar;
@@ -2146,12 +2149,17 @@ void mzt_icon_bank_destroy(mzt_icon_bank *bank) {
         }
         for (size_t i = 0U; i < bank->completed_count; ++i) {
             free(bank->completed[i].rgba);
+            free(bank->completed[i].enoent_path);
         }
         free(bank->completed);
         free(bank->pending);
         pthread_cond_destroy(&bank->cv);
         pthread_mutex_destroy(&bank->mu);
     }
+    for (size_t i = 0U; i < bank->enoent_count; ++i) {
+        free(bank->enoent_paths[i]);
+    }
+    free(bank->enoent_paths);
     memset(bank, 0, sizeof(*bank));
     cover_hash_rebuild(bank);
 }
@@ -2226,6 +2234,7 @@ bool mzt_icon_bank_pump_decoded(mzt_icon_bank *bank, mzt_renderer *r, int max_up
                 bank->completed[bank->completed_count++] = res;
             } else {
                 free(res.rgba);
+                free(res.enoent_path);
             }
             pthread_mutex_unlock(&bank->mu);
             break;
@@ -2233,6 +2242,7 @@ bool mzt_icon_bank_pump_decoded(mzt_icon_bank *bank, mzt_renderer *r, int max_up
 
         if (!current) {
             free(res.rgba);
+            free(res.enoent_path);
             continue;
         }
         if (decoded) {
@@ -2259,6 +2269,7 @@ bool mzt_icon_bank_pump_decoded(mzt_icon_bank *bank, mzt_renderer *r, int max_up
                 uploaded_any = true;
             }
             free(res.rgba);
+            free(res.enoent_path);
             budget--;
         } else {
             free(res.rgba);
@@ -2280,16 +2291,37 @@ bool mzt_icon_bank_pump_decoded(mzt_icon_bank *bank, mzt_renderer *r, int max_up
                     else cover_hash_insert(bank, miss_target);
                 }
             } else {
-                /* Stale runtime PNG disappeared or failed decode: drop cached slot so UI shows fallback. */
-                if (existing >= 0 && bank->covers[existing].stale) {
+                if (res.enoent && res.enoent_path != NULL) {
+                    icon_bank_record_enoent(bank, res.enoent_path);
+                    if (existing >= 0) {
+                        memset(&bank->covers[existing], 0, sizeof(bank->covers[existing]));
+                        cover_hash_rebuild(bank);
+                    }
+                    uploaded_any = true;
+                } else if (existing >= 0 && bank->covers[existing].stale) {
+                    /* Stale runtime artwork disappeared or failed decode: drop cached slot so UI shows fallback. */
                     memset(&bank->covers[existing], 0, sizeof(bank->covers[existing]));
                     cover_hash_rebuild(bank);
                     uploaded_any = true;
                 }
             }
+            free(res.enoent_path);
         }
     }
     return uploaded_any;
+}
+
+bool mzt_icon_bank_pop_enoent(mzt_icon_bank *bank, char out_path[PATH_MAX]) {
+    if (out_path != NULL) out_path[0] = '\0';
+    if (bank == NULL || bank->enoent_count == 0U) return false;
+    char *p = bank->enoent_paths[--bank->enoent_count];
+    bank->enoent_paths[bank->enoent_count] = NULL;
+    if (p == NULL) return false;
+    if (out_path != NULL) {
+        snprintf(out_path, PATH_MAX, "%s", p);
+    }
+    free(p);
+    return true;
 }
 
 static bool png_cache_key_matches(const char *cache_key, const char *png_path) {
@@ -2400,7 +2432,7 @@ uint32_t mzt_icon_bank_resolve_cover_sized(mzt_icon_bank *bank, mzt_renderer *r,
     const char *key = audio_path;
     (void)album_key;
     size_t key_len = strlen(key);
-    bool key_is_png = (key_len > 4U && strcmp(key + key_len - 4U, ".png") == 0);
+    bool key_is_img = has_cover_image_ext(key, key_len);
     const char *slash = strrchr(key, '/');
     size_t dir_len = (slash != NULL && slash > key) ? (size_t)(slash - key) : key_len;
 
@@ -2435,7 +2467,7 @@ uint32_t mzt_icon_bank_resolve_cover_sized(mzt_icon_bank *bank, mzt_renderer *r,
         return fallback;
     }
 
-    if (!key_is_png && slash != NULL && slash > key && sidecar_miss_lookup(bank, bucket, key, dir_len)) {
+    if (!key_is_img && slash != NULL && slash > key && sidecar_miss_lookup(bank, bucket, key, dir_len)) {
         return fallback;
     }
 
@@ -2444,9 +2476,9 @@ uint32_t mzt_icon_bank_resolve_cover_sized(mzt_icon_bank *bank, mzt_renderer *r,
         return fallback;
     }
 
-    char png_path[PATH_MAX];
-    if (!find_sidecar_png(audio_path, png_path)) {
-        if (!key_is_png && slash != NULL && slash > key) {
+    char img_path[PATH_MAX];
+    if (!find_sidecar_image(audio_path, img_path)) {
+        if (!key_is_img && slash != NULL && slash > key) {
             sidecar_miss_record(bank, bucket, key, dir_len);
         }
         return fallback;
@@ -2458,7 +2490,7 @@ uint32_t mzt_icon_bank_resolve_cover_sized(mzt_icon_bank *bank, mzt_renderer *r,
     };
     uint8_t *rgba = NULL;
     int w = 0, h = 0;
-    if (!load_png_downscaled(png_path, bucket, &rgba, &w, &h, &entry.avg_r, &entry.avg_g, &entry.avg_b)) {
+    if (!load_image_downscaled(img_path, bucket, &rgba, &w, &h, &entry.avg_r, &entry.avg_g, &entry.avg_b, NULL)) {
         return fallback;
     }
     uint32_t slot = (uint32_t)(MZT_IMG_COVER_BASE + target);
@@ -2555,6 +2587,7 @@ void mzt_icon_bank_invalidate_png(mzt_icon_bank *bank, const char *png_path) {
             bool drop = png_cache_key_matches(bank->completed[i].cache_key, match_path);
             if (drop) {
                 free(bank->completed[i].rgba);
+                free(bank->completed[i].enoent_path);
             } else {
                 if (bump_gen) bank->completed[i].generation = bank->invalidation_gen;
                 bank->completed[cw++] = bank->completed[i];
@@ -2605,7 +2638,8 @@ uint32_t mzt_icon_bank_resolve_png_file_sized(mzt_icon_bank *bank, mzt_renderer 
             uint8_t *rgba = NULL;
             int w = 0, h = 0;
             uint8_t ar = def_r, ag = def_g, ab = def_b;
-            if (load_png_downscaled(png_path, bucket, &rgba, &w, &h, &ar, &ag, &ab)) {
+            bool enoent = false;
+            if (load_image_downscaled(png_path, bucket, &rgba, &w, &h, &ar, &ag, &ab, &enoent)) {
                 uint32_t slot = e->slot != 0U ? e->slot : (uint32_t)(MZT_IMG_COVER_BASE + found);
                 if (mzt_renderer_set_image(r, slot, w, h, rgba)) {
                     e->slot = slot;
@@ -2624,6 +2658,8 @@ uint32_t mzt_icon_bank_resolve_png_file_sized(mzt_icon_bank *bank, mzt_renderer 
                     return e->slot;
                 }
                 free(rgba);
+            } else if (enoent) {
+                icon_bank_record_enoent(bank, png_path);
             }
             memset(e, 0, sizeof(*e));
             cover_hash_rebuild(bank);
@@ -2648,8 +2684,10 @@ uint32_t mzt_icon_bank_resolve_png_file_sized(mzt_icon_bank *bank, mzt_renderer 
     uint8_t *rgba = NULL;
     int w = 0, h = 0;
     uint8_t ar = def_r, ag = def_g, ab = def_b;
-    if (!load_png_downscaled(png_path, bucket, &rgba, &w, &h, &ar, &ag, &ab)) {
-        /* Never permanently cache a runtime PNG load failure: allow retry when file becomes ready. */
+    bool enoent = false;
+    if (!load_image_downscaled(png_path, bucket, &rgba, &w, &h, &ar, &ag, &ab, &enoent)) {
+        if (enoent) icon_bank_record_enoent(bank, png_path);
+        /* Never permanently cache a runtime artwork load failure: allow retry when file becomes ready. */
         return fallback;
     }
 

@@ -257,7 +257,8 @@ function(link_muzaiten_test_offscreen)
     get_property(test_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
     foreach(test_target IN LISTS test_targets)
         get_target_property(test_target_type ${test_target} TYPE)
-        if(test_target_type STREQUAL "EXECUTABLE")
+        get_target_property(test_qt_free ${test_target} MUZAITEN_QT_FREE)
+        if(test_target_type STREQUAL "EXECUTABLE" AND NOT test_qt_free)
             target_link_libraries(${test_target} PRIVATE muzaiten_test_offscreen)
         endif()
     endforeach()
@@ -311,6 +312,22 @@ if(GIF_FOUND)
 endif()
 target_compile_features(test_artwork_cache PRIVATE cxx_std_26)
 add_test(NAME test_artwork_cache COMMAND test_artwork_cache)
+
+add_executable(test_artwork_store test_artwork_store.cpp)
+set_target_properties(test_artwork_store PROPERTIES
+    AUTOMOC OFF
+    AUTOUIC OFF
+    AUTORCC OFF
+    MUZAITEN_QT_FREE TRUE
+)
+target_include_directories(test_artwork_store PRIVATE ../src)
+target_link_libraries(test_artwork_store PRIVATE muzaiten_artwork_engine ${MUZAITEN_SQLITE_TARGET} PkgConfig::TAGLIB JPEG::JPEG PNG::PNG pthread)
+target_compile_features(test_artwork_store PRIVATE cxx_std_26)
+target_compile_options(test_artwork_store PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+)
+muzaiten_require_qt_free(test_artwork_store "")
+add_test(NAME test_artwork_store COMMAND test_artwork_store)
 
 add_executable(test_artwork_sizing test_artwork_sizing.cpp)
 target_include_directories(test_artwork_sizing PRIVATE ../src)

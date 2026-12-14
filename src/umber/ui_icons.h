@@ -136,6 +136,7 @@ typedef struct mzt_icon_decode_job {
 typedef struct mzt_icon_decode_result {
     char cache_key[384];
     uint8_t *rgba;
+    char *enoent_path;
     int width;
     int height;
     uint8_t avg_r;
@@ -146,6 +147,7 @@ typedef struct mzt_icon_decode_result {
     int64_t file_size;
     bool has_file_stat;
     bool ok;
+    bool enoent;
     bool is_sidecar;
     uint64_t generation;
     uint64_t last_requested_frame;
@@ -164,8 +166,11 @@ typedef struct mzt_icon_bank {
     int16_t cover_hash[MZT_COVER_HASH_CAP];
     mzt_png_presentation png_presentations[MZT_PNG_PRESENTATION_BUCKETS][MZT_PNG_PRESENTATION_WAYS];
     mzt_sidecar_miss_entry sidecar_misses[MZT_SIDECAR_MISS_CAP];
+    char **enoent_paths;
+    size_t enoent_count;
+    size_t enoent_cap;
 
-    /* Async background PNG decode worker (disabled when sync_decode == true) */
+    /* Async background cover image decode worker (disabled when sync_decode == true) */
     bool sync_decode;
     bool sync_inited;
     bool worker_started;
@@ -191,9 +196,13 @@ void mzt_icon_bank_destroy(mzt_icon_bank *bank);
 void mzt_icon_bank_set_sync_decode(mzt_icon_bank *bank, bool sync_decode);
 void mzt_icon_bank_begin_frame(mzt_icon_bank *bank);
 
-/* Uploads up to max_uploads_per_frame completed background PNG decodes into R.
- * Returns true if at least one cover texture landed and callers should redraw. */
+/* Uploads up to max_uploads_per_frame completed background image decodes into R.
+ * Returns true if at least one cover texture landed or an evicted file failed with ENOENT. */
 bool mzt_icon_bank_pump_decoded(mzt_icon_bank *bank, mzt_renderer *r, int max_uploads_per_frame);
+
+/* Pops one runtime artwork path whose decode failed with ENOENT (for example after disk LRU eviction).
+ * Returns false when no pending ENOENT notifications remain. */
+bool mzt_icon_bank_pop_enoent(mzt_icon_bank *bank, char out_path[PATH_MAX]);
 
 /* Returns true if async cover decodes are queued, in flight, or awaiting GPU upload. */
 bool mzt_icon_bank_has_pending(mzt_icon_bank *bank);
@@ -211,7 +220,7 @@ int mzt_cover_bucket_px(int phys_px);
 /* Rasterizes the nav.queue 3-bar icon alpha mask (SZ x SZ bytes) with integer bar thickness and symmetric spacing. */
 void mzt_icon_raster_nav_queue_alpha(int sz, uint8_t *out_alpha);
 
-/* Resolves a track's sidecar cover PNG (cover.png / folder.png / front.png / album.png beside audio_path)
+/* Resolves a track's sidecar cover image (cover/folder/front/album PNG or JPEG beside audio_path)
  * into an LRU UMBER_IMAGE slot area-downsampled in memory for TARGET_PHYS_PX (<=0 uses default full tier).
  * Never modifies files on disk. */
 uint32_t mzt_icon_bank_resolve_cover_sized(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
@@ -219,28 +228,28 @@ uint32_t mzt_icon_bank_resolve_cover_sized(mzt_icon_bank *bank, mzt_renderer *r,
                                            int target_phys_px,
                                            uint8_t *out_r, uint8_t *out_g, uint8_t *out_b);
 
-/* Resolves a track's sidecar cover PNG using default full-res tier. */
+/* Resolves a track's sidecar cover image using default full-res tier. */
 uint32_t mzt_icon_bank_resolve_cover(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
                                      const char *audio_path, const char *album_key,
                                      uint8_t *out_r, uint8_t *out_g, uint8_t *out_b);
 
-/* Loads a runtime-resolved local PNG artwork path into an LRU UMBER_IMAGE slot area-downsampled
+/* Loads a runtime-resolved local JPEG/PNG artwork path into an LRU UMBER_IMAGE slot area-downsampled
  * in memory for TARGET_PHYS_PX (<=0 uses default full tier). Never modifies files on disk. */
 uint32_t mzt_icon_bank_resolve_png_file_sized(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
                                               const char *png_path, int target_phys_px,
                                               uint8_t *out_r, uint8_t *out_g, uint8_t *out_b);
 
-/* Keeps the last presented image for a cover identity until its next PNG is ready. */
+/* Keeps the last presented image for a cover identity until its next artwork file is ready. */
 uint32_t mzt_icon_bank_resolve_png_presented(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
                                              const char *png_path, const char *display_key, int target_phys_px,
                                              uint8_t *out_r, uint8_t *out_g, uint8_t *out_b);
 
-/* Loads a runtime-resolved local PNG artwork path using default full-res tier. */
+/* Loads a runtime-resolved local JPEG/PNG artwork path using default full-res tier. */
 uint32_t mzt_icon_bank_resolve_png_file(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
                                         const char *png_path,
                                         uint8_t *out_r, uint8_t *out_g, uint8_t *out_b);
 
-/* Invalidates a cached runtime PNG entry (or all runtime PNG entries when png_path is NULL/empty)
+/* Invalidates a cached runtime artwork entry (or all runtime artwork entries when png_path is NULL/empty)
  * so refreshed artwork files reload cleanly on the next frame. */
 void mzt_icon_bank_invalidate_png(mzt_icon_bank *bank, const char *png_path);
 

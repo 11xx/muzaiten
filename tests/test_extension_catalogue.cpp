@@ -2698,6 +2698,19 @@ private slots:
         const auto pending = f.host().requestArtwork(two, delayedTwo->first, delayedTwo->second, waiting.receive());
         QTRY_VERIFY(f.checks().contains(u"fetch:hold-fetch"_s));
         QTRY_VERIFY(f.checks().contains(u"fetch:hold-fetch-two"_s));
+        // Fill remaining slots up to ExtensionArtwork::maxPending before checking resource_busy.
+        std::vector<std::unique_ptr<QObject>> extraOwners;
+        std::vector<ArtworkReplies> extraReplies(static_cast<std::size_t>(std::max(0, ExtensionArtwork::maxPending - 2)));
+        for (int slot = 2; slot < ExtensionArtwork::maxPending; ++slot) {
+            auto extraOwner = std::make_unique<QObject>();
+            const QString refName = u"hold-fetch-extra-%1"_s.arg(slot);
+            const auto desc = descriptor(f, *extraOwner, refName);
+            QVERIFY(desc);
+            f.host().requestArtwork(*extraOwner, desc->first, desc->second,
+                                    extraReplies[static_cast<std::size_t>(slot - 2)].receive());
+            QTRY_VERIFY(f.checks().contains(u"fetch:"_s + refName));
+            extraOwners.push_back(std::move(extraOwner));
+        }
         f.host().requestArtwork(three, good->first, good->second, busy.receive());
         QVERIFY(busy.ready());
         QCOMPARE(busy.error(), u"resource_busy"_s);
@@ -2705,6 +2718,7 @@ private slots:
         cancellation.start();
         owner.reset();
         f.host().cancel(pending);
+        extraOwners.clear();
         QVERIFY(waiting.ready());
         QCOMPARE(waiting.values.first().status, Async::Status::Canceled);
         const auto cancelNs = cancellation.nsecsElapsed();

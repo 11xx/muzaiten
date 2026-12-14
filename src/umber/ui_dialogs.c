@@ -609,7 +609,7 @@ void mzt_dialogs_init(mzt_ui *ui) {
     d->rebinding_idx = -1;
     d->stop_after_count = 1;
     d->stop_after_minutes = 60;
-    d->art_budget_mib = 256;
+    d->art_budget_mib = 0;
     d->radio_exploration = 40;
     d->radio_batch_size = 20;
     d->radio_refill_threshold = 5;
@@ -920,9 +920,15 @@ static void dlg_sync_drafts_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *s
         }
     }
     if (d->active == MZT_DLG_ARTWORK_CACHE && st->artwork_cache.loaded && !d->art_budget_dirty) {
-        int64_t b = st->artwork_cache.user_budget_bytes > 0 ? st->artwork_cache.user_budget_bytes
-                                                            : st->artwork_cache.budget_bytes;
-        d->art_budget_mib = (int)(b / (1024LL * 1024LL));
+        int64_t ub = st->artwork_cache.user_budget_bytes;
+        if (ub <= 0) {
+            d->art_budget_mib = 0;
+        } else {
+            int mib = (int)((ub + (512LL * 1024LL)) / (1024LL * 1024LL));
+            if (mib < 64) mib = 64;
+            if (mib > 16384) mib = 16384;
+            d->art_budget_mib = mib;
+        }
     }
     if (d->active == MZT_DLG_RADIO_CUSTOM && st->radio_cfg.loaded && !d->radio_draft_dirty) {
         d->radio_exploration = st->radio_cfg.exploration;
@@ -3581,22 +3587,23 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             STYLE_SMALL, th->text_primary, 17.0f, bclip, &desc_h);
         y += desc_h + 10.0f;
 
-        /* Budget stepper + [Use recommended] */
+        /* Budget stepper (Auto or Fixed >= 64 MiB) + [Use Auto] */
         gishur_box blbl = {bx, y, 124.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
         mzt_emit_text(ui, elem++, &blbl, "Budget:", STYLE_SMALL, th->text_primary, false, false, bclip);
         float rec_btn_w = 132.0f;
         gishur_box bstp = {bx + 128.0f, y, bw - 128.0f - rec_btn_w - 8.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
-        const char *bval = d->art_budget_mib > 0 ? mzt_arena_printf(ui, "%d MiB", d->art_budget_mib) : "Automatic";
+        const char *bval = d->art_budget_mib > 0 ? mzt_arena_printf(ui, "%d MiB", d->art_budget_mib) : "Auto";
         dlg_emit_compact_stepper(ui, elem++, &bstp, bval, true, bclip, DACT_ART_BUDGET_DEC, DACT_ART_BUDGET_INC, 0, true);
         gishur_box brec = {bx + bw - rec_btn_w, y, rec_btn_w, 28.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &brec, "Use recommended", false, false, bclip, DACT_ART_BUDGET_RECOMMENDED, (int)rec_mib, 0, true);
+        dlg_emit_btn_ex(ui, elem++, &brec, "Use Auto", false, false, d->art_budget_mib > 0,
+                        bclip, DACT_ART_BUDGET_RECOMMENDED, 0, 0, true);
         y += 34.0f;
 
         gishur_box fnote = {bx, y, bw, 18.0f, gishur_attach_idx_invalid(), 0U};
         mzt_emit_text(ui, elem++, &fnote,
                       d->art_budget_mib > 0
-                          ? "Fixed budget; it stays at this size as your library changes."
-                          : "Automatic budget; grows with your library.",
+                          ? "Fixed budget (minimum 64 MiB); stays at this size as your library changes."
+                          : "Automatic budget; follows the recommendation as your library changes.",
                       STYLE_SMALL, th->text_secondary, false, false, bclip);
         y += 24.0f;
 
@@ -6713,20 +6720,29 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
 
     /* 5. Artwork Cache */
     case DACT_ART_BUDGET_DEC:
-        d->art_budget_mib -= 64;
-        if (d->art_budget_mib < 0) d->art_budget_mib = 0;
+        if (d->art_budget_mib <= 64) {
+            d->art_budget_mib = 0;
+        } else {
+            d->art_budget_mib -= 64;
+            if (d->art_budget_mib < 64) d->art_budget_mib = 64;
+        }
         d->art_budget_dirty = true;
         return true;
     case DACT_ART_BUDGET_INC:
-        d->art_budget_mib += 64;
-        if (d->art_budget_mib > 16384) d->art_budget_mib = 16384;
+        if (d->art_budget_mib <= 0) {
+            d->art_budget_mib = 64;
+        } else {
+            d->art_budget_mib += 64;
+            if (d->art_budget_mib > 16384) d->art_budget_mib = 16384;
+        }
         d->art_budget_dirty = true;
         return true;
     case DACT_ART_BUDGET_RECOMMENDED:
-        d->art_budget_mib = h->index > 0 ? h->index : 512;
+        d->art_budget_mib = 0;
         d->art_budget_dirty = true;
         return true;
     case DACT_ART_BUDGET_SAVE:
+        if (d->art_budget_mib > 0 && d->art_budget_mib < 64) d->art_budget_mib = 64;
         if (ipc != NULL) {
             (void)mzt_ipc_artwork_cache_set_budget(ipc, (int64_t)d->art_budget_mib * 1024LL * 1024LL);
             d->art_budget_dirty = false;

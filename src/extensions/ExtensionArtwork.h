@@ -4,11 +4,20 @@
 
 namespace ExtensionArtwork {
 inline const QString capability = QStringLiteral("resource.fetch");
-inline constexpr int maxPending = 2;
+inline constexpr int maxPending = 6;
+inline constexpr int reservedPrioritySlots = 2; // reserved for P0/P1 (Playback / Critical / Viewport)
 inline constexpr int deadlineMs = 8000;
 inline constexpr qsizetype maxEncoded = 8 * 1024 * 1024;
 inline constexpr qsizetype maxPixelsBytes = 64 * 1024 * 1024;
 inline constexpr int maxDimension = 32768;
+
+struct VerifiedBytes {
+    QByteArray encoded;
+    QByteArray sha256; // 32 raw digest bytes
+    QString mime;
+    int width = 0;
+    int height = 0;
+};
 
 struct Image {
     QByteArray encoded, sha256, rgba;
@@ -43,6 +52,7 @@ struct RouteRequest {
     bool detail;
     Size size;
     std::optional<CachedRendition> cached;
+    int targetTier = 0; // 0 = legacy Qt rgba rendition; >0 = verified raw encoded bytes + sha256
 };
 // Token zero revokes all pixels for the route.
 struct RouteImage {
@@ -50,6 +60,8 @@ struct RouteImage {
     quint64 token;
     QByteArray rgba;
     std::optional<CacheKey> admission;
+    QByteArray encoded = {};
+    QByteArray sha256 = {};
 };
 inline constexpr Size playbackSize = Size::Detail;
 

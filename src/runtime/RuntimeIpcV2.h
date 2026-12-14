@@ -1,5 +1,6 @@
 #pragma once
 
+#include "artwork/ArtworkStore.h"
 #include "core/Playlist.h"
 #include "core/RuntimeIdentity.h"
 #include "core/Track.h"
@@ -8,7 +9,6 @@
 #include "ipc/IpcServer.h"
 #include "playback/AudioDeviceControl.h"
 #include "runtime/ScanService.h"
-#include "scanner/ArtworkCache.h"
 #include "scrobble/ScrobbleDestination.h"
 #include "search/SearchWorker.h"
 
@@ -98,17 +98,6 @@ private:
         IpcServer::Reply reply;
     };
 
-    struct PendingArtworkRequest {
-        QString directory;
-        QString filePath;
-        QString negativeCacheKey;
-        QString delivery;
-        bool forceCheck = false;
-        bool isCurrentTrack = false;
-        QString currentTrackIdentity;
-        IpcServer::Reply reply;
-    };
-
     struct PendingExtensionArtworkRequest {
         QString extensionId;
         QString connectionId;
@@ -118,7 +107,9 @@ private:
         QUuid artworkHandle;
         quint64 catalogueSerial = 0;
         bool catalogueDetail = false;
-        ExtensionArtwork::Size size = ExtensionArtwork::Size::Header;
+        int tier = 256;
+        bool allowNowPlaying1024 = false;
+        muzaiten::artwork::Priority priority = muzaiten::artwork::Priority::Viewport;
         QString negativeCacheKey;
         QString delivery;
         bool forceCheck = false;
@@ -165,37 +156,34 @@ private:
     LibraryReader *ensureLibraryReader();
     Search::SearchWorker *ensureSearchWorker();
     void refreshSearchRanking();
-    ArtworkCache *ensureArtworkCache();
+    muzaiten::artwork::ArtworkStore *ensureArtworkStore();
 
     QString searchIndexStateName() const;
     void dispatchOrQueueSearch(PendingSearchRequest req);
     void executeSearchRequest(PendingSearchRequest req);
     void flushPendingSearchRequests();
 
-    QString artworkFilesDir() const;
-    QString materializeArtworkPng(const QString &cacheKey, const QByteArray &png,
-                                  bool forceReplace = false, bool *newlyMaterialized = nullptr) const;
-    QJsonObject buildArtworkReply(bool hit, const QString &cacheKey, int width, int height,
-                                  const QByteArray &png, const QString &delivery,
-                                  bool isCurrentTrack, const QString &currentTrackIdentity,
-                                  const QString &missStatus = QStringLiteral("definitive_missing"),
-                                  bool forceReplace = false, bool *newlyMaterializedOut = nullptr,
-                                  QString *materializedPathOut = nullptr);
+    QJsonObject buildArtworkMissReply(const QString &missStatus,
+                                      bool isCurrentTrack, const QString &currentTrackIdentity);
+    QJsonObject buildArtworkStoreReply(const muzaiten::artwork::ResolveResult &res,
+                                       const QString &delivery,
+                                       bool isCurrentTrack, const QString &currentTrackIdentity,
+                                       QString *cacheKeyOut = nullptr,
+                                       QString *pathOut = nullptr);
+    QJsonObject buildArtworkStatusJson(const muzaiten::artwork::StoreStatus &st) const;
     void rememberLocalArtworkMiss(const QString &key);
     void rememberExtensionArtworkMiss(const QString &key);
-    void publishArtworkUpdatedEvent(const QString &cacheKey, const QString &path, bool invalidated);
+    void publishArtworkUpdatedEvent(const QString &cacheKey, const QString &path, bool invalidated,
+                                    const QString &contentId = {}, int tier = 0);
     void resolveExtensionArtworkViaCatalogueOrHelper(PendingExtensionArtworkRequest req);
     bool refreshCatalogueArtwork(PendingExtensionArtworkRequest &req);
     void pumpQueuedCatalogueArtwork();
     void onCatalogueArtworkUpdated(ExtensionArtwork::RouteImage update);
     void failCatalogueArtworkForRoute(const QUuid &routeId);
     void resolveExtensionArtworkViaHelper(PendingExtensionArtworkRequest req);
-    void onArtworkPngReady(const QString &token, const QString &cacheKey, int width, int height,
-                           const QByteArray &png, quint64 generation);
-    void onArtworkPngMissing(const QString &token, quint64 generation);
-    void onExtensionRenditionPngReady(QUuid route, quint64 token, const QString &cacheKey,
-                                      int width, int height, const QByteArray &png);
-    void onArtworkUsageChanged(const ArtworkCacheUsage &usage);
+    void ingestExtensionArtworkBytes(PendingExtensionArtworkRequest req,
+                                     std::vector<std::uint8_t> encodedBytes,
+                                     const QString &verifiedSha256Hex);
 
     void onCatalogueUpdated(const ExtensionCatalogue::Update &update);
     QJsonObject requestCataloguePage(const QJsonObject &args, ExtensionCatalogue::Query query);
@@ -446,17 +434,12 @@ private:
     quint64 m_nextSearchQueryId = 1;
     QVector<PendingSearchRequest> m_pendingSearchQueries;
 
-    // Headless ArtworkCache (lazy).
-    ArtworkCache *m_artworkCache = nullptr;
+    // Pure Qt-free C++20 ArtworkStore (lazy).
+    std::unique_ptr<muzaiten::artwork::ArtworkStore> m_artworkStore;
     quint64 m_artworkGeneration = 1;
     quint64 m_nextArtworkToken = 1;
-    QHash<QString, PendingArtworkRequest> m_pendingArtwork;
-    QHash<quint64, PendingExtensionArtworkRequest> m_pendingExtensionArtwork;
     QHash<quint64, PendingExtensionArtworkRequest> m_activeCatalogueArtwork;
     QVector<PendingExtensionArtworkRequest> m_queuedCatalogueArtwork;
-    QUuid m_artworkRouteId = QUuid::createUuid();
-    std::optional<ArtworkCacheUsage> m_lastArtworkUsage;
-    QVector<IpcServer::Reply> m_pendingArtworkUsageReplies;
     QString m_currentArtworkTrackIdentity;
     QString m_currentArtworkKey;
     QString m_currentArtworkPath;

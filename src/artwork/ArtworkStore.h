@@ -1,0 +1,335 @@
+#pragma once
+
+#include "artwork/ArtworkEncoder.h"
+#include "scanner/ArtworkSizing.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+struct sqlite3;
+
+namespace muzaiten::artwork {
+
+enum class Priority : std::uint8_t {
+    Critical = 0, // P0: Now Playing / interactive
+    Viewport = 1, // P1: Visible grid/list rows
+    Prefetch = 2, // P2: Speculative / off-screen
+};
+
+enum class ResolveStatus : std::uint8_t {
+    Ready = 0,
+    DefinitiveMissing = 1,
+    TransientMissing = 2,
+    Superseded = 3,
+};
+
+struct ResolveResult {
+    ResolveStatus status = ResolveStatus::DefinitiveMissing;
+    std::string contentId;
+    int tier = 0;
+    int width = 0;
+    int height = 0;
+    RenditionFormat format = RenditionFormat::Jpeg;
+    bool opaque = true;
+    std::uint32_t avgRgb = 0; // 0x00RRGGBB
+    std::string path;         // absolute path to rendition file on disk
+    bool newlyMaterialized = false;
+    std::vector<std::uint8_t> bytes; // populated only when readBytes == true
+};
+
+using JobId = std::uint64_t;
+using ResolveCallback = std::function<void(ResolveResult)>;
+
+struct VolumeSpace {
+    std::int64_t freeBytes = -1;
+    std::int64_t totalBytes = -1;
+};
+
+using VolumeSpaceProvider = std::function<VolumeSpace(const std::string &path)>;
+
+struct StoreStatus {
+    bool persistent = false;
+    bool isFixedBudget = false;
+    std::int64_t effectiveBudgetBytes = 0;
+    std::int64_t usedBytes = 0;
+    std::int64_t diskBytes = 0; // usedBytes + sqlite main & wal size
+    std::int64_t entryCount = 0;
+    std::int64_t autoCeilingBytes = 0;
+    std::int64_t fixedBudgetBytes = 0;
+    std::int64_t localAlbumCount = 0;
+    int gridTier = 256;
+    bool limitedByFreeSpace = false;
+};
+
+struct StoreStats {
+    std::uint64_t decodeCount = 0;
+    std::uint64_t encodeCount = 0;
+    std::uint64_t folderProbeCount = 0;
+    std::uint64_t folderProbeCacheHits = 0;
+    std::uint64_t evictionCount = 0;
+    std::uint64_t orphanFilesRemoved = 0;
+    std::uint64_t staleRowsPurged = 0;
+    bool legacyCleanupDone = false;
+    bool startupSweepDone = false;
+};
+
+struct StoreConfig {
+    std::string cacheDir;
+    int workerThreads = 0; // 0 = min(4, max(2, hw_concurrency / 2))
+    std::int64_t fixedBudgetBytes = 0; // 0 = auto mode
+    std::int64_t localAlbumCount = 0;
+    int gridTier = 256;
+    std::int64_t autoFloorBytes = ArtworkSizing::kAutoBudgetFloorBytes;
+    std::int64_t minFixedBudgetBytes = ArtworkSizing::kMinFixedBudgetBytes;
+    std::int64_t minFreeReserveBytes = ArtworkSizing::kMinVolumeFreeReserveBytes;
+    bool runLegacyCleanup = true;
+    bool runStartupSweep = true;
+    VolumeSpaceProvider volumeSpaceProvider; // optional override for tests
+};
+
+// Pure Qt-free C++20 artwork engine: content-addressed sharded file store
+// (<cacheDir>/artwork-v2/<ab>/<sha256>-<tier>.{jpg,png}) + SQLite WAL index
+// (<cacheDir>/artwork-v2.sqlite) + explicit mutex-guarded priority worker pool.
+class ArtworkStore final {
+public:
+    explicit ArtworkStore(StoreConfig config);
+    ~ArtworkStore();
+
+    ArtworkStore(const ArtworkStore &) = delete;
+    ArtworkStore &operator=(const ArtworkStore &) = delete;
+
+    // Async local resolution (folder art -> embedded TagLib PICTURE -> miss).
+    // Returns a JobId usable with cancelJob() if not yet started.
+    JobId resolveLocalAsync(std::string directory,
+                            std::string filePath,
+                            int requestedPx,
+                            bool allowNowPlaying1024,
+                            Priority priority,
+                            bool forceCheck,
+                            bool readBytes,
+                            ResolveCallback callback);
+
+    // Async warm lookup for extension artwork by sha256 (preferred) or
+    // (extensionId, connectionId, artworkRef) alias. Never performs network I/O.
+    JobId lookupExtensionAsync(std::string extensionId,
+                               std::string connectionId,
+                               std::string artworkRef,
+                               std::string sha256Hex,
+                               int requestedPx,
+                               bool allowNowPlaying1024,
+                               Priority priority,
+                               bool readBytes,
+                               ResolveCallback callback);
+
+    // Async ingestion of raw verified original extension image bytes (JPEG/PNG).
+    // Decodes once on a worker thread, emits requested tier + all smaller missing
+    // canonical tiers, records ext_ref_alias + renditions, and replies with Ready.
+    JobId ingestExtensionBytesAsync(std::string extensionId,
+                                    std::string connectionId,
+                                    std::string artworkRef,
+                                    std::vector<std::uint8_t> rawBytes,
+                                    std::string expectedSha256Hex,
+                                    int requestedPx,
+                                    bool allowNowPlaying1024,
+                                    Priority priority,
+                                    bool readBytes,
+                                    ResolveCallback callback);
+
+    // Cancels a not-yet-started job by JobId (invoking its callback with Superseded).
+    // Returns true if the job was found and canceled before starting.
+    bool cancelJob(JobId id);
+
+    // Reconciles pending (not-yet-started) jobs against a set of desired dedup keys
+    // (foundation for Phase A2 artwork-sync). Cancels any pending job whose dedupKey
+    // is not in `desiredKeys` (except Critical jobs if `preserveCritical` is true).
+    std::size_t reconcileDesiredKeys(const std::unordered_set<std::string> &desiredKeys,
+                                     bool preserveCritical = true);
+
+    // Updates the one-dial budget (0 = auto, >0 = fixed) and triggers background
+    // LRU trimming if current pool usage exceeds the new ceiling.
+    StoreStatus setFixedBudgetBytes(std::int64_t fixedBytes);
+
+    // Updates library album count & grid tier used by Auto budget computation.
+    void setLibraryMetrics(std::int64_t localAlbumCount, int gridTier);
+
+    // Synchronous snapshot of pool usage & budget status.
+    [[nodiscard]] StoreStatus status() const;
+
+    // Telemetry counters for diagnostics & tests.
+    [[nodiscard]] StoreStats stats() const;
+
+    // Clears all cached rendition files and index tables; returns count of unlinked files.
+    int clear();
+
+    // Waits until all currently queued and in-flight jobs (including maintenance) finish.
+    void waitForIdle();
+
+    // Cancels pending jobs, joins worker threads, and closes SQLite.
+    void shutdown();
+
+    [[nodiscard]] const std::string &storeDir() const noexcept { return storeDir_; }
+    [[nodiscard]] const std::string &dbPath() const noexcept { return dbPath_; }
+
+private:
+    enum class JobKind : std::uint8_t {
+        LocalResolve,
+        ExtensionLookup,
+        ExtensionIngest,
+        TrimBudget,
+        LegacyCleanup,
+        StartupSweep,
+    };
+
+    struct Job {
+        JobId id = 0;
+        JobKind kind = JobKind::LocalResolve;
+        Priority priority = Priority::Viewport;
+        std::uint64_t seq = 0;
+        std::uint64_t clearEpoch = 0;
+        std::string dedupKey;
+
+        // Payload fields
+        std::string directory;
+        std::string filePath;
+        std::string extensionId;
+        std::string connectionId;
+        std::string artworkRef;
+        std::string sha256Hex;
+        std::vector<std::uint8_t> rawBytes;
+        int tier = 256;
+        bool forceCheck = false;
+        bool readBytes = false;
+
+        struct Waiter {
+            JobId id = 0;
+            bool readBytes = false;
+            ResolveCallback callback;
+        };
+        std::vector<Waiter> waiters;
+    };
+
+    void initializeDb();
+    void workerLoop();
+    JobId enqueueJob(Job job);
+    void scheduleMaintenanceJob(JobKind kind);
+
+    void executeLocalResolve(const Job &job, ResolveResult &out);
+    void executeExtensionLookup(const Job &job, ResolveResult &out);
+    void executeExtensionIngest(const Job &job, ResolveResult &out);
+    void executeTrimBudget();
+    void executeLegacyCleanup();
+    void executeStartupSweep();
+
+    // Internal DB helpers (caller holds dbMutex_)
+    bool openDbLocked();
+    void reloadPoolTotalsLocked();
+    std::int64_t recentExtensionBytesLocked(std::int64_t nowSec) const;
+    std::int64_t nextAccessLocked();
+    ArtworkSizing::PoolBudgetResult computeBudgetLocked(std::int64_t nowSec) const;
+    StoreStatus buildStatusLocked() const;
+    void evictIfOverBudgetLocked(const std::string &protectedContentId);
+
+    struct RenditionRow {
+        std::string contentId;
+        int tier = 0;
+        RenditionFormat format = RenditionFormat::Jpeg;
+        std::string relPath;
+        std::int64_t bytes = 0;
+        bool opaque = true;
+        std::uint32_t avgRgb = 0;
+    };
+
+    std::optional<RenditionRow> findRenditionLocked(const std::string &contentId, int tier) const;
+    std::vector<int> missingCanonicalTiersLocked(const std::string &contentId, int requestedTier) const;
+    void touchRenditionLocked(const std::string &contentId, int tier, bool isExtensionDelivery, std::int64_t nowSec);
+    void upsertRenditionsLocked(const std::string &contentId,
+                                const std::vector<EncodedRendition> &emitted,
+                                const std::vector<std::string> &relPaths,
+                                bool isExtensionDelivery,
+                                std::int64_t nowSec);
+
+    struct SourceAliasRow {
+        std::int64_t mtimeNs = 0;
+        std::int64_t fileSize = 0;
+        std::string contentId;
+    };
+    std::optional<SourceAliasRow> lookupSourceAliasLocked(const std::string &sourceKey) const;
+    void upsertSourceAliasLocked(const std::string &sourceKey, std::int64_t mtimeNs,
+                                 std::int64_t fileSize, const std::string &contentId, std::int64_t nowSec);
+
+    struct FolderProbeRow {
+        std::int64_t dirMtimeNs = 0;
+        std::string subdirsDigest;
+        std::string resolvedPath;
+    };
+    std::optional<FolderProbeRow> lookupFolderProbeLocked(const std::string &dirPath) const;
+    void upsertFolderProbeLocked(const std::string &dirPath, std::int64_t dirMtimeNs,
+                                 const std::string &subdirsDigest, const std::string &resolvedPath,
+                                 std::int64_t nowSec);
+
+    std::optional<std::string> lookupExtRefAliasLocked(const std::string &extensionId,
+                                                       const std::string &connectionId,
+                                                       const std::string &artworkRef) const;
+    void upsertExtRefAliasLocked(const std::string &extensionId,
+                                 const std::string &connectionId,
+                                 const std::string &artworkRef,
+                                 const std::string &contentId,
+                                 std::int64_t nowSec);
+
+    // Pure filesystem / decode helpers (run WITHOUT dbMutex_!)
+    std::string resolveFolderArtPath(const std::string &dirPath, bool forceCheck);
+    bool writeRenditionAtomic(const std::string &contentId, const EncodedRendition &rendition,
+                              std::string &relPathOut, std::string &absPathOut);
+    ResolveResult materializeOrHitContent(const std::string &contentId,
+                                          std::span<const std::uint8_t> sourceBytes,
+                                          int requestedTier,
+                                          bool isExtensionDelivery,
+                                          std::uint64_t jobClearEpoch,
+                                          bool readBytes);
+    ResolveResult makeReadyResult(const RenditionRow &row, bool newlyMaterialized, bool readBytes) const;
+
+    StoreConfig config_;
+    std::string cacheDir_;
+    std::string storeDir_;
+    std::string dbPath_;
+
+    mutable std::mutex dbMutex_;
+    sqlite3 *db_ = nullptr;
+    bool persistent_ = false;
+    std::int64_t poolBytes_ = 0;
+    std::int64_t entryCount_ = 0;
+    std::int64_t lastAccessCounter_ = 0;
+    std::int64_t fixedBudgetBytes_ = 0;
+    std::int64_t localAlbumCount_ = 0;
+    int gridTier_ = 256;
+
+    mutable std::mutex queueMutex_;
+    std::condition_variable queueCv_;
+    std::condition_variable idleCv_;
+    std::vector<Job> pendingJobs_;
+    std::vector<std::thread> workers_;
+    std::size_t activeWorkers_ = 0;
+    bool stopping_ = false;
+    std::uint64_t nextJobId_ = 1;
+    std::uint64_t nextSeq_ = 1;
+    std::atomic<std::uint64_t> clearEpoch_{0};
+    std::atomic<std::uint64_t> tmpSeq_{1};
+
+    mutable std::mutex statsMutex_;
+    StoreStats stats_;
+};
+
+} // namespace muzaiten::artwork

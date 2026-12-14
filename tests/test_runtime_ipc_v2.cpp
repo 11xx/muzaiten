@@ -1513,15 +1513,20 @@ void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
     QVERIFY(artPathRep.value(QStringLiteral("hit")).toBool());
     QCOMPARE(artPathRep.value(QStringLiteral("status")).toString(), QStringLiteral("ready"));
     QVERIFY(!artPathRep.value(QStringLiteral("cache_key")).toString().isEmpty());
-    QCOMPARE(artPathRep.value(QStringLiteral("mime")).toString(), QStringLiteral("image/png"));
+    QCOMPARE(artPathRep.value(QStringLiteral("content_id")).toString().size(), 64);
+    QCOMPARE(artPathRep.value(QStringLiteral("tier")).toInt(), 256);
+    QCOMPARE(artPathRep.value(QStringLiteral("opaque")).toBool(), true);
+    QVERIFY(artPathRep.contains(QStringLiteral("avg_rgb")));
+    QCOMPARE(artPathRep.value(QStringLiteral("mime")).toString(), QStringLiteral("image/jpeg"));
     const QString materializedPath = artPathRep.value(QStringLiteral("path")).toString();
     QVERIFY(QFileInfo::exists(materializedPath));
+    QVERIFY(materializedPath.endsWith(QStringLiteral("-256.jpg")));
     {
-        QFile pngFile(materializedPath);
-        QVERIFY(pngFile.open(QIODevice::ReadOnly));
-        const QByteArray bytes = pngFile.readAll();
-        QVERIFY(bytes.startsWith(QByteArray("\x89PNG\r\n\x1a\n", 8)));
-        QVERIFY(ArtworkCodec::decodePngSize(bytes).has_value());
+        QFile imgFile(materializedPath);
+        QVERIFY(imgFile.open(QIODevice::ReadOnly));
+        const QByteArray bytes = imgFile.readAll();
+        QVERIFY(bytes.startsWith(QByteArray("\xff\xd8", 2)));
+        QVERIFY(!ArtworkCodec::decodeBytes(bytes, 256).isNull());
     }
 
     const QJsonObject artB64Rep = client.request(QStringLiteral("artwork-resolve"), {
@@ -1532,13 +1537,19 @@ void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
     });
     QVERIFY(artB64Rep.value(QStringLiteral("ok")).toBool());
     QVERIFY(artB64Rep.value(QStringLiteral("hit")).toBool());
-    const QByteArray decodedPng = QByteArray::fromBase64(artB64Rep.value(QStringLiteral("bytes_b64")).toString().toLatin1());
-    QVERIFY(decodedPng.startsWith(QByteArray("\x89PNG\r\n\x1a\n", 8)));
-    QVERIFY(ArtworkCodec::decodePngSize(decodedPng).has_value());
+    const QByteArray decodedImg = QByteArray::fromBase64(artB64Rep.value(QStringLiteral("bytes_b64")).toString().toLatin1());
+    QVERIFY(decodedImg.startsWith(QByteArray("\xff\xd8", 2)));
+    QVERIFY(!ArtworkCodec::decodeBytes(decodedImg, 256).isNull());
 
     const QJsonObject artCacheStatus = client.request(QStringLiteral("artwork-cache-status"));
     QVERIFY(artCacheStatus.value(QStringLiteral("ok")).toBool());
     QVERIFY(artCacheStatus.contains(QStringLiteral("covers")));
+    QCOMPARE(artCacheStatus.value(QStringLiteral("budget_mode")).toString(), QStringLiteral("auto"));
+    QVERIFY(artCacheStatus.contains(QStringLiteral("effective_budget_bytes")));
+    QVERIFY(artCacheStatus.contains(QStringLiteral("used_bytes")));
+    QVERIFY(artCacheStatus.contains(QStringLiteral("entry_count")));
+    QVERIFY(artCacheStatus.contains(QStringLiteral("auto_ceiling_bytes")));
+    QVERIFY(artCacheStatus.contains(QStringLiteral("fixed_budget_bytes")));
 
     // 6. Queue extras, stop-after, shuffle-percent
     const QJsonObject playNextRep = client.request(QStringLiteral("queue-play-next"), {
@@ -5564,7 +5575,7 @@ for line in sys.stdin:
     QVERIFY(!artHandle0.isEmpty());
     QCOMPARE(artRef0, QStringLiteral("art-cat-1"));
 
-    // 1. Catalogue artwork path (route_id + artwork_handle): size 96 -> Header (96x96).
+    // 1. Catalogue artwork path (route_id + artwork_handle): size 96 -> canonical tier 128 (JPEG q90 4:4:4).
     const QJsonObject catHeaderRep = admin.request(QStringLiteral("artwork-resolve"), {
         {QStringLiteral("source"), QStringLiteral("extension")},
         {QStringLiteral("route_id"), routeId},
@@ -5576,17 +5587,20 @@ for line in sys.stdin:
              qPrintable(QJsonDocument(catHeaderRep).toJson(QJsonDocument::Compact)));
     QCOMPARE(catHeaderRep.value(QStringLiteral("hit")).toBool(), true);
     QCOMPARE(catHeaderRep.value(QStringLiteral("status")).toString(), QStringLiteral("ready"));
-    QCOMPARE(catHeaderRep.value(QStringLiteral("width")).toInt(), 96);
-    QCOMPARE(catHeaderRep.value(QStringLiteral("height")).toInt(), 96);
-    const QString headerPngPath = catHeaderRep.value(QStringLiteral("path")).toString();
-    QVERIFY(QFileInfo::exists(headerPngPath));
+    QCOMPARE(catHeaderRep.value(QStringLiteral("tier")).toInt(), 128);
+    QCOMPARE(catHeaderRep.value(QStringLiteral("width")).toInt(), 128);
+    QCOMPARE(catHeaderRep.value(QStringLiteral("height")).toInt(), 128);
+    QCOMPARE(catHeaderRep.value(QStringLiteral("content_id")).toString().size(), 64);
+    QCOMPARE(catHeaderRep.value(QStringLiteral("opaque")).toBool(), true);
+    const QString headerImgPath = catHeaderRep.value(QStringLiteral("path")).toString();
+    QVERIFY(QFileInfo::exists(headerImgPath));
     {
-        QFile f(headerPngPath);
+        QFile f(headerImgPath);
         QVERIFY(f.open(QIODevice::ReadOnly));
-        QCOMPARE(f.read(8), QByteArray("\x89PNG\r\n\x1a\n", 8));
+        QCOMPARE(f.read(2), QByteArray("\xff\xd8", 2));
     }
 
-    // 2. Catalogue artwork path at size 160 & 512 -> Detail (192x192) so 160px+ cards never upscale 96px Header.
+    // 2. Catalogue artwork path at size 160 -> canonical tier 256, and size 512 -> canonical tier 512.
     const QJsonObject catCardRep = admin.request(QStringLiteral("artwork-resolve"), {
         {QStringLiteral("source"), QStringLiteral("extension")},
         {QStringLiteral("route_id"), routeId},
@@ -5598,8 +5612,9 @@ for line in sys.stdin:
              qPrintable(QJsonDocument(catCardRep).toJson(QJsonDocument::Compact)));
     QCOMPARE(catCardRep.value(QStringLiteral("hit")).toBool(), true);
     QCOMPARE(catCardRep.value(QStringLiteral("status")).toString(), QStringLiteral("ready"));
-    QCOMPARE(catCardRep.value(QStringLiteral("width")).toInt(), 192);
-    QCOMPARE(catCardRep.value(QStringLiteral("height")).toInt(), 192);
+    QCOMPARE(catCardRep.value(QStringLiteral("tier")).toInt(), 256);
+    QCOMPARE(catCardRep.value(QStringLiteral("width")).toInt(), 256);
+    QCOMPARE(catCardRep.value(QStringLiteral("height")).toInt(), 256);
 
     const QJsonObject catDetailRep = admin.request(QStringLiteral("artwork-resolve"), {
         {QStringLiteral("source"), QStringLiteral("extension")},
@@ -5612,13 +5627,14 @@ for line in sys.stdin:
              qPrintable(QJsonDocument(catDetailRep).toJson(QJsonDocument::Compact)));
     QCOMPARE(catDetailRep.value(QStringLiteral("hit")).toBool(), true);
     QCOMPARE(catDetailRep.value(QStringLiteral("status")).toString(), QStringLiteral("ready"));
-    QCOMPARE(catDetailRep.value(QStringLiteral("width")).toInt(), 192);
-    QCOMPARE(catDetailRep.value(QStringLiteral("height")).toInt(), 192);
+    QCOMPARE(catDetailRep.value(QStringLiteral("tier")).toInt(), 512);
+    QCOMPARE(catDetailRep.value(QStringLiteral("width")).toInt(), 512);
+    QCOMPARE(catDetailRep.value(QStringLiteral("height")).toInt(), 512);
     QVERIFY(QFileInfo::exists(catDetailRep.value(QStringLiteral("path")).toString()));
 
     // 3. Uncached track thumbnail path (NO route_id / artwork_handle): goes through
-    //    ExtensionHost::requestTrackThumbnailDetailed -> pumpPendingTrackThumbnails ->
-    //    ArtworkKind::TrackThumbnail -> helper resource.fetch (size 48 -> Row 32x32).
+    //    ExtensionHost::requestTrackArtworkBytes -> ArtworkStore::ingestExtensionBytesAsync
+    //    (size 48 -> canonical tier 64, JPEG q90 4:4:4).
     const QJsonObject thumbRep = admin.request(QStringLiteral("artwork-resolve"), {
         {QStringLiteral("source"), QStringLiteral("extension")},
         {QStringLiteral("extension_id"), extId},
@@ -5631,14 +5647,15 @@ for line in sys.stdin:
              qPrintable(QJsonDocument(thumbRep).toJson(QJsonDocument::Compact)));
     QCOMPARE(thumbRep.value(QStringLiteral("hit")).toBool(), true);
     QCOMPARE(thumbRep.value(QStringLiteral("status")).toString(), QStringLiteral("ready"));
-    QCOMPARE(thumbRep.value(QStringLiteral("width")).toInt(), 32);
-    QCOMPARE(thumbRep.value(QStringLiteral("height")).toInt(), 32);
-    const QString thumbPngPath = thumbRep.value(QStringLiteral("path")).toString();
-    QVERIFY(QFileInfo::exists(thumbPngPath));
+    QCOMPARE(thumbRep.value(QStringLiteral("tier")).toInt(), 64);
+    QCOMPARE(thumbRep.value(QStringLiteral("width")).toInt(), 64);
+    QCOMPARE(thumbRep.value(QStringLiteral("height")).toInt(), 64);
+    const QString thumbImgPath = thumbRep.value(QStringLiteral("path")).toString();
+    QVERIFY(QFileInfo::exists(thumbImgPath));
     {
-        QFile f(thumbPngPath);
+        QFile f(thumbImgPath);
         QVERIFY(f.open(QIODevice::ReadOnly));
-        QCOMPARE(f.read(8), QByteArray("\x89PNG\r\n\x1a\n", 8));
+        QCOMPARE(f.read(2), QByteArray("\xff\xd8", 2));
     }
 
     // 4. Verify the helper actually received resource.fetch (with target_side >= 256) and resource.consumed.

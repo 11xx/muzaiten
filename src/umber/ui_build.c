@@ -7,7 +7,7 @@
 #include <string.h>
 #include <time.h>
 
-/* Helper: resolves album cover UMBER_IMAGE slot (runtime-resolved PNG, sidecar PNG, or vinyl fallback) and draws it. */
+/* Helper: resolves album cover UMBER_IMAGE slot (runtime-resolved image, disconnected sidecar fallback, or vinyl fallback) and draws it. */
 static void emit_cover_art_live(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t elem, const gishur_box *b,
                                 const char *audio_path, const char *art_key, const char *explicit_png,
                                 const char *display_key,
@@ -20,6 +20,9 @@ static void emit_cover_art_live(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t e
     uint32_t fallback = th->is_dark
         ? (uint32_t)MZT_IMG_ALBUM_FALLBACK_DARK
         : (uint32_t)MZT_IMG_ALBUM_FALLBACK_LIGHT;
+    if (out_r != NULL) *out_r = 96U;
+    if (out_g != NULL) *out_g = 124U;
+    if (out_b != NULL) *out_b = 158U;
     float sx = (ui->scale_x > 0.0f) ? ui->scale_x : 1.0f;
     float sy = (ui->scale_y > 0.0f) ? ui->scale_y : 1.0f;
     int phys_px = (int)lroundf(fmaxf(b->width * sx, b->height * sy));
@@ -28,8 +31,17 @@ static void emit_cover_art_live(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t e
         slot = mzt_icon_bank_resolve_png_presented(&ui->icon_bank, ui->renderer_mut, th,
                                                    png, display_key != NULL ? display_key : art_key,
                                                    phys_px, out_r, out_g, out_b);
+        if (slot == fallback && live && art_key != NULL && art_key[0] != '\0') {
+            const mzt_art_entry *ae = mzt_ipc_artwork_entry(ipc, art_key);
+            if (ae != NULL && ae->avg_rgb >= 0) {
+                if (out_r != NULL) *out_r = (uint8_t)((ae->avg_rgb >> 16) & 0xFF);
+                if (out_g != NULL) *out_g = (uint8_t)((ae->avg_rgb >> 8) & 0xFF);
+                if (out_b != NULL) *out_b = (uint8_t)(ae->avg_rgb & 0xFF);
+            }
+        }
     }
-    if (slot == fallback && (!live || (audio_path != NULL && audio_path[0] != '\0'))) {
+    /* Sidecar filesystem probing runs only when disconnected/demo; connected sessions resolve via Runtime IPC. */
+    if (slot == fallback && !live && audio_path != NULL && audio_path[0] != '\0') {
         slot = mzt_icon_bank_resolve_cover_sized(&ui->icon_bank, ui->renderer_mut, th,
                                                  audio_path, art_key, phys_px, out_r, out_g, out_b);
     }
@@ -61,16 +73,26 @@ static void emit_ext_cover_art(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t el
                                float radius, uint16_t clip) {
     if (ipc != NULL && ipc->conn == MZT_CONN_CONNECTED && ipc->ext_active_id[0] != '\0' &&
         it != NULL && it->artwork_ref[0] != '\0') {
-        (void)mzt_ext_vis_art_push(ui, item_index, size_px, is_detail);
+        int req_tier = mzt_artwork_canonical_tier(size_px > 0 ? size_px : 256, false);
+        (void)mzt_ext_vis_art_push(ui, item_index, req_tier, is_detail);
         char rk_sized[384];
-        mzt_ext_format_art_key(ipc->ext_active_id, it->artwork_ref, size_px, rk_sized);
-        const char *png = mzt_ipc_artwork_lookup(ipc, rk_sized, NULL, NULL);
-        if (png == NULL) {
+        mzt_ext_format_art_key(ipc->ext_active_id, it->artwork_ref, req_tier, rk_sized);
+        const char *art_path = mzt_ipc_artwork_lookup(ipc, rk_sized, NULL, NULL);
+        if (art_path == NULL) {
+            static const int tiers[4] = {64, 128, 256, 512};
+            for (size_t i = 0U; i < 4U && art_path == NULL; ++i) {
+                if (tiers[i] <= req_tier) continue;
+                char rk_hi[384];
+                mzt_ext_format_art_key(ipc->ext_active_id, it->artwork_ref, tiers[i], rk_hi);
+                art_path = mzt_ipc_artwork_lookup(ipc, rk_hi, NULL, NULL);
+            }
+        }
+        if (art_path == NULL) {
             char rk_plain[384];
             mzt_ext_format_art_key(ipc->ext_active_id, it->artwork_ref, 0, rk_plain);
-            png = mzt_ipc_artwork_lookup(ipc, rk_plain, NULL, NULL);
+            art_path = mzt_ipc_artwork_lookup(ipc, rk_plain, NULL, NULL);
         }
-        emit_cover_art_live(ui, ipc, elem, b, "", rk_sized, png, NULL, radius, false, clip, NULL, NULL, NULL);
+        emit_cover_art_live(ui, ipc, elem, b, "", rk_sized, art_path, NULL, radius, false, clip, NULL, NULL, NULL);
         return;
     }
     const char *fallback_lbl = (it != NULL && it->title[0] != '\0') ? it->title : "";
@@ -440,7 +462,7 @@ static void emit_ext_track_table_row(mzt_ui *ui, const mzt_ipc_state *ipc, const
             float esx = (ui->scale_x > 0.0f) ? ui->scale_x : 1.0f;
             float esy = (ui->scale_y > 0.0f) ? ui->scale_y : 1.0f;
             int row_phys = (int)ceilf(fmaxf(thb.width * esx, thb.height * esy));
-            int row_req = (row_phys <= 48) ? 48 : (row_phys <= 96 ? 96 : 192);
+            int row_req = mzt_artwork_canonical_tier(row_phys, false);
             emit_ext_cover_art(ui, ipc, ID_LIST_VIEWPORT, &thb, ridx, it, row_req, is_detail, 2.0f, clip);
             break;
         }
@@ -7563,7 +7585,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                             float csx = (ui->scale_x > 0.0f) ? ui->scale_x : 1.0f;
                                             float csy = (ui->scale_y > 0.0f) ? ui->scale_y : 1.0f;
                                             int card_phys = (int)ceilf(fmaxf(cov.width * csx, cov.height * csy));
-                                            int card_req = (card_phys <= 96) ? 96 : (card_phys <= 192 ? 192 : (card_phys <= 256 ? 256 : 512));
+                                            int card_req = mzt_artwork_canonical_tier(card_phys, false);
+                                            if (card_req < 128) card_req = 128;
                                             emit_ext_cover_art(ui, ipc, ID_LIST_VIEWPORT, &cov, ridx, it,
                                                                card_req, ipc->ext_in_detail, 4.0f, car_clip);
                                             (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_CARD, &cb, &cclip_rect, ridx, (int)si);
@@ -7659,7 +7682,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                         float csx = (ui->scale_x > 0.0f) ? ui->scale_x : 1.0f;
                                         float csy = (ui->scale_y > 0.0f) ? ui->scale_y : 1.0f;
                                         int card_phys = (int)ceilf(fmaxf(cov.width * csx, cov.height * csy));
-                                        int card_req = (card_phys <= 96) ? 96 : (card_phys <= 192 ? 192 : (card_phys <= 256 ? 256 : 512));
+                                        int card_req = mzt_artwork_canonical_tier(card_phys, false);
+                                        if (card_req < 128) card_req = 128;
                                         emit_ext_cover_art(ui, ipc, ID_LIST_VIEWPORT, &cov, ridx, it,
                                                            card_req, ipc->ext_in_detail, 4.0f, eclip);
                                         (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_CARD, &cb, &vp, ridx, (int)si);

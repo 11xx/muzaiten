@@ -9702,7 +9702,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                         }
                     }
 
-                    /* 35f. Visible-only extension artwork scheduler passes route_id + artwork_handle + size>=card_px (192) */
+                    /* 35f. Visible-only extension artwork scheduler passes route_id + artwork_handle + canonical tier (256) */
                     if (sb_ok) {
                         (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
                         mzt_ui_sync_live_ipc(ui, sb_ipc, mzt_now_ms());
@@ -9710,7 +9710,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                         bool art_ok = (strstr(wire_buf, "\"command\":\"artwork-resolve\"") != NULL) &&
                                       (strstr(wire_buf, "\"route_id\":\"route-sliceb-1\"") != NULL) &&
                                       (strstr(wire_buf, "\"artwork_handle\":\"hdl-") != NULL) &&
-                                      (strstr(wire_buf, "\"size\":192") != NULL);
+                                      (strstr(wire_buf, "\"size\":256") != NULL);
                         if (!art_ok) {
                             fprintf(stderr, "smoke-layout: slice-b visible artwork resolve wire check failed (%s)\n", wire_buf);
                             sb_ok = false;

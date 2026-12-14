@@ -196,9 +196,14 @@ typedef struct mzt_art_entry {
     char key[384];
     char resolved_key[128];
     char path[PATH_MAX];
+    char content_id[65];
     int width;
     int height;
+    int delivered_tier;
+    int requested_tier;
+    int32_t avg_rgb; /* 24-bit (r << 16) | (g << 8) | b, or -1 if absent */
     mzt_art_status status;
+    bool opaque;
     bool occupied;
     bool damage_checked;
     bool needs_recheck;
@@ -1549,6 +1554,7 @@ bool mzt_ipc_track_flags_get(mzt_ipc *c, const char *path);
 bool mzt_ipc_track_flags_set(mzt_ipc *c, const char *path, const char *flag, bool on);
 
 /* Artwork v2 */
+int mzt_artwork_canonical_tier(int phys_px, bool allow_1024);
 bool mzt_ipc_artwork_resolve_local(mzt_ipc *c, const char *req_key,
                                    const char *directory, const char *path, int size);
 bool mzt_ipc_artwork_resolve_local_ex(mzt_ipc *c, const char *req_key,
@@ -1576,8 +1582,14 @@ bool mzt_ipc_artwork_needs_recheck(const mzt_art_entry *e, double now_ms, bool e
 bool mzt_ipc_artwork_apply_result(mzt_ipc *c, const char *req_key, const char *resolved_key,
                                   const char *status_str, bool hit, const char *png_path,
                                   int width, int height, double now_ms);
+bool mzt_ipc_artwork_apply_result_ex(mzt_ipc *c, const char *req_key, const char *resolved_key,
+                                     const char *status_str, bool hit, const char *path,
+                                     int width, int height, const char *content_id,
+                                     int delivered_tier, bool opaque, int32_t avg_rgb,
+                                     double now_ms);
 bool mzt_ipc_artwork_handle_update(mzt_ipc *c, const char *cache_key, const char *path,
                                    bool invalidated);
+bool mzt_ipc_artwork_handle_enoent(mzt_ipc *c, const char *path);
 void mzt_ipc_artwork_mark_damage_checked(mzt_ipc *c, const char *req_key, double now_ms);
 
 typedef struct mzt_playlist_edit_request {

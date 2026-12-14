@@ -1,0 +1,749 @@
+#include "artwork/ArtworkEncoder.h"
+#include "artwork/ArtworkStore.h"
+#include "scanner/ArtworkSizing.h"
+
+#include <jpeglib.h>
+#include <sqlite3.h>
+#include <taglib/flacfile.h>
+#include <taglib/flacpicture.h>
+
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <utime.h>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace muzaiten::artwork;
+
+namespace {
+
+int gFailures = 0;
+
+#define CHECK(expr)                                                                                 \
+    do {                                                                                            \
+        if (!(expr)) {                                                                              \
+            std::cerr << "FAIL " << __FILE__ << ":" << __LINE__ << ": " << #expr << "\n";           \
+            ++gFailures;                                                                            \
+            return;                                                                                 \
+        }                                                                                           \
+    } while (0)
+
+struct TempDir {
+    fs::path path;
+    TempDir()
+    {
+        std::string tmpl = (fs::temp_directory_path() / "muzaiten_artwork_store_XXXXXX").string();
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        char *created = ::mkdtemp(buf.data());
+        assert(created != nullptr);
+        path = created;
+    }
+    ~TempDir()
+    {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+};
+
+std::vector<std::uint8_t> makeSolidPngBytes(int w, int h, std::uint8_t r, std::uint8_t g, std::uint8_t b,
+                                            std::uint8_t a = 255)
+{
+    RawImage img;
+    img.width = w;
+    img.height = h;
+    if (a == 255) {
+        img.format = PixelFormat::Rgb888;
+        img.pixels.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 3U);
+        for (std::size_t i = 0; i < static_cast<std::size_t>(w) * static_cast<std::size_t>(h); ++i) {
+            img.pixels[i * 3U + 0U] = r;
+            img.pixels[i * 3U + 1U] = g;
+            img.pixels[i * 3U + 2U] = b;
+        }
+    } else {
+        img.format = PixelFormat::Rgba8888;
+        img.pixels.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4U);
+        for (std::size_t i = 0; i < static_cast<std::size_t>(w) * static_cast<std::size_t>(h); ++i) {
+            img.pixels[i * 4U + 0U] = r;
+            img.pixels[i * 4U + 1U] = g;
+            img.pixels[i * 4U + 2U] = b;
+            img.pixels[i * 4U + 3U] = a;
+        }
+    }
+    return encodePng(img, 3);
+}
+
+std::vector<std::uint8_t> makeNoisyJpegBytes(int w, int h, std::uint32_t seed)
+{
+    RawImage img;
+    img.width = w;
+    img.height = h;
+    img.format = PixelFormat::Rgb888;
+    img.pixels.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 3U);
+    std::uint32_t state = seed ? seed : 1U;
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            state = state * 1664525U + 1013904223U;
+            const std::size_t idx = (static_cast<std::size_t>(y) * static_cast<std::size_t>(w)
+                                     + static_cast<std::size_t>(x)) * 3U;
+            img.pixels[idx + 0U] = static_cast<std::uint8_t>((state >> 24U) & 0xFFU);
+            img.pixels[idx + 1U] = static_cast<std::uint8_t>(((state >> 16U) + static_cast<std::uint32_t>(x)) & 0xFFU);
+            img.pixels[idx + 2U] = static_cast<std::uint8_t>(((state >> 8U) + static_cast<std::uint32_t>(y)) & 0xFFU);
+        }
+    }
+    return encodeJpeg(img, 512, 95);
+}
+
+void writeFileBytes(const fs::path &p, const std::vector<std::uint8_t> &bytes)
+{
+    fs::create_directories(p.parent_path());
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    out.close();
+}
+
+std::vector<std::uint8_t> readFileBytes(const fs::path &p)
+{
+    std::ifstream in(p, std::ios::binary | std::ios::ate);
+    if (!in) return {};
+    const auto sz = in.tellg();
+    if (sz <= 0) return {};
+    in.seekg(0, std::ios::beg);
+    std::vector<std::uint8_t> buf(static_cast<std::size_t>(sz));
+    in.read(reinterpret_cast<char *>(buf.data()), sz);
+    return buf;
+}
+
+// Writes a minimal valid FLAC file containing a single embedded PICTURE block.
+void writeFlacWithPicture(const fs::path &p, const std::vector<std::uint8_t> &imgBytes, const char *mime)
+{
+    // Minimal 42-byte FLAC header ("fLaC" + final STREAMINFO metadata block, 34 bytes).
+    static constexpr std::uint8_t kMinFlac[42] = {
+        'f', 'L', 'a', 'C',
+        0x80, 0x00, 0x00, 0x22, // last-metadata-block=1, type=0 (STREAMINFO), length=34
+        0x10, 0x00, 0x10, 0x00, // min/max block size = 4096
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // min/max frame size = 0
+        0x0A, 0xC4, 0x42, 0xF0, // 44100 Hz, 2ch, 16-bit
+        0x00, 0x00, 0x00, 0x00, // total samples = 0
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 // MD5
+    };
+    writeFileBytes(p, std::vector<std::uint8_t>(std::begin(kMinFlac), std::end(kMinFlac)));
+
+    TagLib::FLAC::File flac(p.c_str());
+    assert(flac.isValid());
+    auto *pic = new TagLib::FLAC::Picture();
+    pic->setType(TagLib::FLAC::Picture::FrontCover);
+    pic->setMimeType(mime);
+    pic->setData(TagLib::ByteVector(reinterpret_cast<const char *>(imgBytes.data()),
+                                    static_cast<unsigned int>(imgBytes.size())));
+    flac.addPicture(pic);
+    const bool saved = flac.save();
+    assert(saved);
+    (void)saved;
+}
+
+struct JpegHeaderInfo {
+    bool valid = false;
+    int width = 0;
+    int height = 0;
+    int yHSamp = 0;
+    int yVSamp = 0;
+    int cbHSamp = 0;
+    int cbVSamp = 0;
+};
+
+JpegHeaderInfo inspectJpegHeader(const std::vector<std::uint8_t> &bytes)
+{
+    JpegHeaderInfo info;
+    if (bytes.size() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8) return info;
+    jpeg_decompress_struct cinfo{};
+    jpeg_error_mgr jerr{};
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, bytes.data(), static_cast<unsigned long>(bytes.size()));
+    if (jpeg_read_header(&cinfo, TRUE) == JPEG_HEADER_OK) {
+        info.valid = true;
+        info.width = static_cast<int>(cinfo.image_width);
+        info.height = static_cast<int>(cinfo.image_height);
+        if (cinfo.num_components >= 3 && cinfo.comp_info != nullptr) {
+            info.yHSamp = cinfo.comp_info[0].h_samp_factor;
+            info.yVSamp = cinfo.comp_info[0].v_samp_factor;
+            info.cbHSamp = cinfo.comp_info[1].h_samp_factor;
+            info.cbVSamp = cinfo.comp_info[1].v_samp_factor;
+        }
+    }
+    jpeg_destroy_decompress(&cinfo);
+    return info;
+}
+
+ResolveResult resolveLocalSync(ArtworkStore &store, const std::string &dir, const std::string &file,
+                               int px, bool allow1024 = false, bool forceCheck = false, bool readBytes = false)
+{
+    std::promise<ResolveResult> prom;
+    auto fut = prom.get_future();
+    store.resolveLocalAsync(dir, file, px, allow1024, Priority::Viewport, forceCheck, readBytes,
+                            [&prom](ResolveResult r) { prom.set_value(std::move(r)); });
+    return fut.get();
+}
+
+ResolveResult lookupExtSync(ArtworkStore &store, const std::string &ext, const std::string &conn,
+                            const std::string &ref, const std::string &sha, int px, bool allow1024 = false)
+{
+    std::promise<ResolveResult> prom;
+    auto fut = prom.get_future();
+    store.lookupExtensionAsync(ext, conn, ref, sha, px, allow1024, Priority::Viewport, false,
+                               [&prom](ResolveResult r) { prom.set_value(std::move(r)); });
+    return fut.get();
+}
+
+ResolveResult ingestExtSync(ArtworkStore &store, const std::string &ext, const std::string &conn,
+                            const std::string &ref, std::vector<std::uint8_t> raw,
+                            const std::string &sha, int px, bool allow1024 = false)
+{
+    std::promise<ResolveResult> prom;
+    auto fut = prom.get_future();
+    store.ingestExtensionBytesAsync(ext, conn, ref, std::move(raw), sha, px, allow1024, Priority::Viewport, false,
+                                    [&prom](ResolveResult r) { prom.set_value(std::move(r)); });
+    return fut.get();
+}
+
+// 1. Canonical tier selector tests.
+void testCanonicalTiers()
+{
+    CHECK(ArtworkSizing::kMinCoverSize == 64);
+    CHECK(ArtworkSizing::canonicalTier(16, false) == 64);
+    CHECK(ArtworkSizing::canonicalTier(64, false) == 64);
+    CHECK(ArtworkSizing::canonicalTier(65, false) == 128);
+    CHECK(ArtworkSizing::canonicalTier(128, false) == 128);
+    CHECK(ArtworkSizing::canonicalTier(200, false) == 256);
+    CHECK(ArtworkSizing::canonicalTier(256, false) == 256);
+    CHECK(ArtworkSizing::canonicalTier(384, false) == 512);
+    CHECK(ArtworkSizing::canonicalTier(512, false) == 512);
+    CHECK(ArtworkSizing::canonicalTier(800, false) == 512);
+    CHECK(ArtworkSizing::canonicalTier(1024, false) == 512);
+    CHECK(ArtworkSizing::canonicalTier(513, true) == 1024);
+    CHECK(ArtworkSizing::canonicalTier(1024, true) == 1024);
+    CHECK(ArtworkSizing::canonicalTier(2048, true) == 1024);
+    std::cout << "PASS testCanonicalTiers\n";
+}
+
+// 2. Source-byte SHA-256 dedup (folder covers + embedded FLAC tracks).
+void testSourceByteSha256Dedup()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 2;
+    ArtworkStore store(cfg);
+    store.waitForIdle();
+
+    const auto coverBytes = makeSolidPngBytes(512, 512, 40, 120, 200);
+    const std::string expectedSha = sha256Hex(coverBytes);
+
+    // Two distinct album directories with identical cover.png bytes.
+    const fs::path albumA = tmp.path / "albumA";
+    const fs::path albumB = tmp.path / "albumB";
+    writeFileBytes(albumA / "cover.png", coverBytes);
+    writeFileBytes(albumB / "cover.png", coverBytes);
+
+    const auto rA = resolveLocalSync(store, albumA.string(), "", 256);
+    CHECK(rA.status == ResolveStatus::Ready);
+    CHECK(rA.contentId == expectedSha);
+    CHECK(rA.tier == 256);
+    CHECK(rA.newlyMaterialized);
+    CHECK(store.stats().decodeCount == 1);
+
+    const auto rB = resolveLocalSync(store, albumB.string(), "", 256);
+    CHECK(rB.status == ResolveStatus::Ready);
+    CHECK(rB.contentId == expectedSha);
+    CHECK(rB.path == rA.path);
+    CHECK(!rB.newlyMaterialized);
+    CHECK(store.stats().decodeCount == 1); // ZERO extra decode!
+
+    // Two distinct FLAC tracks with identical embedded PICTURE bytes in a folder without folder art.
+    const auto embBytes = makeSolidPngBytes(300, 300, 180, 70, 50);
+    const std::string expectedEmbSha = sha256Hex(embBytes);
+    const fs::path embDir = tmp.path / "embAlbum";
+    const fs::path track1 = embDir / "01.flac";
+    const fs::path track2 = embDir / "02.flac";
+    writeFlacWithPicture(track1, embBytes, "image/png");
+    writeFlacWithPicture(track2, embBytes, "image/png");
+
+    const auto r1 = resolveLocalSync(store, embDir.string(), track1.string(), 256);
+    CHECK(r1.status == ResolveStatus::Ready);
+    CHECK(r1.contentId == expectedEmbSha);
+    CHECK(store.stats().decodeCount == 2);
+
+    const auto r2 = resolveLocalSync(store, embDir.string(), track2.string(), 256);
+    CHECK(r2.status == ResolveStatus::Ready);
+    CHECK(r2.contentId == expectedEmbSha);
+    CHECK(r2.path == r1.path);
+    CHECK(store.stats().decodeCount == 2); // Track 2 deduped! ZERO extra decode!
+    std::cout << "PASS testSourceByteSha256Dedup\n";
+}
+
+// 3. Multi-tier emission + JPEG q90 4:4:4@64/128 & 4:2:0@256 + real alpha PNG + avg_rgb.
+void testMultiTierAndCodecInvariants()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 2;
+    ArtworkStore store(cfg);
+    store.waitForIdle();
+
+    // Opaque cover: (R=30, G=150, B=220).
+    const fs::path opaqueDir = tmp.path / "opaque";
+    const auto opaqueSrc = makeSolidPngBytes(512, 512, 30, 150, 220, 255);
+    writeFileBytes(opaqueDir / "cover.png", opaqueSrc);
+
+    const auto r256 = resolveLocalSync(store, opaqueDir.string(), "", 256);
+    CHECK(r256.status == ResolveStatus::Ready);
+    CHECK(r256.tier == 256);
+    CHECK(r256.format == RenditionFormat::Jpeg);
+    CHECK(r256.opaque);
+    CHECK(store.stats().decodeCount == 1);
+    CHECK(store.stats().encodeCount == 3); // 256 + 128 + 64 emitted from ONE decode!
+
+    // Check avg_rgb accuracy.
+    const int avgR = static_cast<int>((r256.avgRgb >> 16U) & 0xFFU);
+    const int avgG = static_cast<int>((r256.avgRgb >> 8U) & 0xFFU);
+    const int avgB = static_cast<int>(r256.avgRgb & 0xFFU);
+    CHECK(std::abs(avgR - 30) <= 2);
+    CHECK(std::abs(avgG - 150) <= 2);
+    CHECK(std::abs(avgB - 220) <= 2);
+
+    // Verify sharded paths and exact JPEG chroma subsampling for 64, 128, 256!
+    const fs::path shard = fs::path(store.storeDir()) / r256.contentId.substr(0, 2);
+    const fs::path p64 = shard / (r256.contentId + "-64.jpg");
+    const fs::path p128 = shard / (r256.contentId + "-128.jpg");
+    const fs::path p256 = shard / (r256.contentId + "-256.jpg");
+    CHECK(fs::exists(p64));
+    CHECK(fs::exists(p128));
+    CHECK(fs::exists(p256));
+
+    const auto h64 = inspectJpegHeader(readFileBytes(p64));
+    CHECK(h64.valid && h64.width == 64 && h64.height == 64);
+    CHECK(h64.yHSamp == 1 && h64.yVSamp == 1); // 4:4:4!
+
+    const auto h128 = inspectJpegHeader(readFileBytes(p128));
+    CHECK(h128.valid && h128.width == 128 && h128.height == 128);
+    CHECK(h128.yHSamp == 1 && h128.yVSamp == 1); // 4:4:4!
+
+    const auto h256 = inspectJpegHeader(readFileBytes(p256));
+    CHECK(h256.valid && h256.width == 256 && h256.height == 256);
+    CHECK(h256.yHSamp == 2 && h256.yVSamp == 2); // 4:2:0!
+
+    // Requesting 128 and 64 now hits immediately with ZERO new decode/encode!
+    const auto r128 = resolveLocalSync(store, opaqueDir.string(), "", 128);
+    CHECK(r128.status == ResolveStatus::Ready && r128.tier == 128 && r128.path == p128.string());
+    CHECK(store.stats().decodeCount == 1);
+    CHECK(store.stats().encodeCount == 3);
+
+    // Requesting 1024 (Now Playing) decodes once and only emits missing {512, 1024} (encodeCount 3 -> 5)!
+    const auto r1024 = resolveLocalSync(store, opaqueDir.string(), "", 1024, /*allow1024=*/true);
+    CHECK(r1024.status == ResolveStatus::Ready && r1024.tier == 1024);
+    CHECK(store.stats().decodeCount == 2);
+    CHECK(store.stats().encodeCount == 5);
+    const auto h1024 = inspectJpegHeader(readFileBytes(r1024.path));
+    CHECK(h1024.valid && h1024.width == 1024 && h1024.height == 1024 && h1024.yHSamp == 2 && h1024.yVSamp == 2);
+
+    // Cover with real alpha -> must emit PNG with opaque=false!
+    const fs::path alphaDir = tmp.path / "alpha";
+    RawImage alphaImg;
+    alphaImg.width = 256;
+    alphaImg.height = 256;
+    alphaImg.format = PixelFormat::Rgba8888;
+    alphaImg.pixels.resize(256U * 256U * 4U);
+    for (int y = 0; y < 256; ++y) {
+        for (int x = 0; x < 256; ++x) {
+            const std::size_t off = (static_cast<std::size_t>(y) * 256U + static_cast<std::size_t>(x)) * 4U;
+            if (x < 128) {
+                alphaImg.pixels[off + 0] = 200;
+                alphaImg.pixels[off + 1] = 40;
+                alphaImg.pixels[off + 2] = 60;
+                alphaImg.pixels[off + 3] = 255;
+            } else {
+                alphaImg.pixels[off + 0] = 0;
+                alphaImg.pixels[off + 1] = 0;
+                alphaImg.pixels[off + 2] = 0;
+                alphaImg.pixels[off + 3] = 0;
+            }
+        }
+    }
+    writeFileBytes(alphaDir / "cover.png", encodePng(alphaImg, 3));
+    const auto rAlpha = resolveLocalSync(store, alphaDir.string(), "", 128);
+    CHECK(rAlpha.status == ResolveStatus::Ready);
+    CHECK(rAlpha.format == RenditionFormat::Png);
+    CHECK(!rAlpha.opaque);
+    CHECK(rAlpha.path.ends_with("-128.png"));
+    const auto pngBytes = readFileBytes(rAlpha.path);
+    CHECK(pngBytes.size() >= 8 && std::memcmp(pngBytes.data(), "\x89PNG\r\n\x1a\n", 8) == 0);
+    // Alpha-weighted avg_rgb must reflect the opaque left half (200, 40, 60), NOT diluted by transparent black!
+    CHECK(static_cast<int>((rAlpha.avgRgb >> 16U) & 0xFFU) == 200);
+    CHECK(static_cast<int>((rAlpha.avgRgb >> 8U) & 0xFFU) == 40);
+    CHECK(static_cast<int>(rAlpha.avgRgb & 0xFFU) == 60);
+    std::cout << "PASS testMultiTierAndCodecInvariants\n";
+}
+
+// 4. Folder-probe negative/positive caching & invalidation (dir mtime, file overwrite, subdir mtime).
+void testFolderProbeCacheAndInvalidation()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 2;
+    ArtworkStore store(cfg);
+    store.waitForIdle();
+
+    const fs::path dir = tmp.path / "probeAlbum";
+    fs::create_directories(dir);
+
+    // Negative probe cached: first call probes disk, second call hits folder_probe cache!
+    const auto m1 = resolveLocalSync(store, dir.string(), "", 128);
+    CHECK(m1.status == ResolveStatus::DefinitiveMissing);
+    CHECK(store.stats().folderProbeCount == 1);
+
+    const auto m2 = resolveLocalSync(store, dir.string(), "", 128);
+    CHECK(m2.status == ResolveStatus::DefinitiveMissing);
+    CHECK(store.stats().folderProbeCount == 1);
+    CHECK(store.stats().folderProbeCacheHits >= 1);
+
+    // Add cover inside covers/ subdir -> changes dir mtime -> invalidates negative cache!
+    const fs::path coversSub = dir / "covers";
+    fs::create_directories(coversSub);
+    const auto redBytes = makeSolidPngBytes(128, 128, 220, 20, 20);
+    writeFileBytes(coversSub / "scan.png", redBytes);
+    // Ensure distinct mtime (bump +2s) to avoid filesystem coarse timestamp granularity.
+    {
+        struct utimbuf ut{};
+        ut.actime = std::time(nullptr) + 2;
+        ut.modtime = std::time(nullptr) + 2;
+        ::utime(dir.c_str(), &ut);
+    }
+
+    const auto h1 = resolveLocalSync(store, dir.string(), "", 128);
+    CHECK(h1.status == ResolveStatus::Ready);
+    CHECK(h1.contentId == sha256Hex(redBytes));
+    CHECK(store.stats().folderProbeCount == 2);
+
+    // Second resolve hits positive folder_probe cache (no re-probe!).
+    const auto h1Again = resolveLocalSync(store, dir.string(), "", 128);
+    CHECK(h1Again.status == ResolveStatus::Ready && h1Again.contentId == h1.contentId);
+    CHECK(store.stats().folderProbeCount == 2);
+
+    // Add a higher-priority cover.png inside covers/ (WITHOUT changing parent `dir` mtime!)
+    // -> `covers` subdir mtime changes -> subdirs_digest invalidates folder_probe!
+    const auto blueBytes = makeSolidPngBytes(128, 128, 20, 40, 230);
+    writeFileBytes(coversSub / "cover.png", blueBytes);
+    {
+        struct utimbuf ut{};
+        ut.actime = std::time(nullptr) + 5;
+        ut.modtime = std::time(nullptr) + 5;
+        ::utime(coversSub.c_str(), &ut);
+    }
+
+    const auto h2 = resolveLocalSync(store, dir.string(), "", 128);
+    CHECK(h2.status == ResolveStatus::Ready);
+    CHECK(h2.contentId == sha256Hex(blueBytes));
+    CHECK(store.stats().folderProbeCount == 3);
+
+    // Overwrite covers/cover.png in-place -> source_alias invalidates on new mtime/size!
+    const auto greenBytes = makeSolidPngBytes(160, 160, 20, 210, 40);
+    writeFileBytes(coversSub / "cover.png", greenBytes);
+    {
+        struct utimbuf ut{};
+        ut.actime = std::time(nullptr) + 8;
+        ut.modtime = std::time(nullptr) + 8;
+        ::utime((coversSub / "cover.png").c_str(), &ut);
+    }
+    const auto h3 = resolveLocalSync(store, dir.string(), "", 128);
+    CHECK(h3.status == ResolveStatus::Ready);
+    CHECK(h3.contentId == sha256Hex(greenBytes));
+    std::cout << "PASS testFolderProbeCacheAndInvalidation\n";
+}
+
+// 5. Extension ref alias lookup (without sha256) + survival across extension upgrade / reconnect.
+void testExtensionAliasAndReconnectSurvival()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 2;
+    ArtworkStore store(cfg);
+    store.waitForIdle();
+
+    const auto jpgBytes = makeNoisyJpegBytes(320, 320, 42);
+    const std::string expectedSha = sha256Hex(jpgBytes);
+
+    // Initial lookup misses.
+    const auto miss = lookupExtSync(store, "org.test.ytm", "conn-1", "ref-abc", "", 256);
+    CHECK(miss.status != ResolveStatus::Ready);
+
+    // Ingest verified original bytes once.
+    const auto ing = ingestExtSync(store, "org.test.ytm", "conn-1", "ref-abc", jpgBytes, expectedSha, 256);
+    CHECK(ing.status == ResolveStatus::Ready);
+    CHECK(ing.contentId == expectedSha);
+    CHECK(ing.tier == 256);
+    CHECK(store.stats().decodeCount == 1);
+
+    // Lookup WITHOUT sha256 (via ext_ref_alias) hits for 256 AND smaller emitted tier 64!
+    const auto hitNoSha = lookupExtSync(store, "org.test.ytm", "conn-1", "ref-abc", "", 256);
+    CHECK(hitNoSha.status == ResolveStatus::Ready);
+    CHECK(hitNoSha.contentId == expectedSha);
+    CHECK(hitNoSha.path == ing.path);
+
+    const auto hitSmall = lookupExtSync(store, "org.test.ytm", "conn-1", "ref-abc", "", 64);
+    CHECK(hitSmall.status == ResolveStatus::Ready);
+    CHECK(hitSmall.contentId == expectedSha);
+    CHECK(hitSmall.tier == 64);
+
+    // Simulated extension upgrade + reconnect (different connection_id & ref, known sha256):
+    // hits content-addressed rendition immediately with ZERO extra decode!
+    const auto hitReconnect = lookupExtSync(store, "org.test.ytm", "conn-2-upgraded", "ref-new", expectedSha, 256);
+    CHECK(hitReconnect.status == ResolveStatus::Ready);
+    CHECK(hitReconnect.contentId == expectedSha);
+    CHECK(hitReconnect.path == ing.path);
+    CHECK(store.stats().decodeCount == 1);
+    std::cout << "PASS testExtensionAliasAndReconnectSurvival\n";
+}
+
+// 6. One-dial auto + fixed budget LRU eviction down to 90% + disk unlink + startup orphan sweep.
+void testOneDialBudgetLruAndOrphanSweep()
+{
+    // Verify pure Auto budget formula + free-space guard.
+    {
+        ArtworkSizing::PoolBudgetInputs in;
+        in.localAlbumCount = 10000;
+        in.gridTier = 256;
+        in.recentExtensionBytes30d = 50LL * ArtworkSizing::kMiB;
+        in.poolBytes = 10LL * ArtworkSizing::kMiB;
+        in.volumeFreeBytes = 100LL * 1024 * ArtworkSizing::kMiB; // 100 GiB free
+        in.volumeTotalBytes = 500LL * 1024 * ArtworkSizing::kMiB;
+        in.fixedBudgetBytes = 0;
+        const auto res = ArtworkSizing::computePoolBudget(in);
+        CHECK(!res.isFixed);
+        CHECK(!res.limitedByFreeSpace);
+        // L = 10000 * (22 KiB + 3 KiB) = 250,000 KiB (~244.14 MiB), E = 50 MiB, N = 12 MiB
+        // 1.25 * (244.14 + 50) + 12 = ~380 MiB
+        CHECK(res.effectiveBudgetBytes >= 370LL * ArtworkSizing::kMiB);
+        CHECK(res.effectiveBudgetBytes <= 390LL * ArtworkSizing::kMiB);
+
+        // Tiny free space triggers free-space guard (free >= max(1 GiB, 1% of volume)).
+        in.volumeFreeBytes = 1024LL * ArtworkSizing::kMiB; // 1 GiB free
+        in.volumeTotalBytes = 10LL * 1024 * ArtworkSizing::kMiB; // 10 GiB total -> reserve = 1 GiB
+        in.poolBytes = 20LL * ArtworkSizing::kMiB;
+        in.fixedBudgetBytes = 200LL * ArtworkSizing::kMiB;
+        const auto guarded = ArtworkSizing::computePoolBudget(in);
+        CHECK(guarded.isFixed);
+        CHECK(guarded.limitedByFreeSpace);
+        CHECK(guarded.effectiveBudgetBytes <= 20LL * ArtworkSizing::kMiB);
+    }
+
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1;
+    cfg.minFixedBudgetBytes = 4 * 1024; // allow small fixed cap for fast deterministic LRU test
+    cfg.minFreeReserveBytes = 0;
+    cfg.volumeSpaceProvider = [](const std::string &) {
+        return VolumeSpace{100LL * 1024 * 1024 * 1024, 200LL * 1024 * 1024 * 1024};
+    };
+
+    std::vector<ResolveResult> inserted;
+    {
+        ArtworkStore store(cfg);
+        store.waitForIdle();
+
+        // Insert 6 noisy covers (~20-40 KiB each at tier 256+128+64).
+        for (int i = 0; i < 6; ++i) {
+            const fs::path d = tmp.path / ("album_" + std::to_string(i));
+            writeFileBytes(d / "cover.jpg", makeNoisyJpegBytes(256, 256, static_cast<std::uint32_t>(100 + i * 17)));
+            auto r = resolveLocalSync(store, d.string(), "", 256);
+            CHECK(r.status == ResolveStatus::Ready);
+            inserted.push_back(std::move(r));
+        }
+        const auto beforeStatus = store.status();
+        CHECK(beforeStatus.entryCount == 18); // 6 covers * 3 tiers
+        CHECK(beforeStatus.usedBytes > 40 * 1024);
+
+        // Touch cover 0 so it becomes MRU; cover 1 becomes oldest LRU.
+        const auto touched0 = resolveLocalSync(store, (tmp.path / "album_0").string(), "", 256);
+        CHECK(touched0.status == ResolveStatus::Ready);
+
+        // Lower fixed budget to half of current usage -> trims down to <= 90% of ceiling!
+        const std::int64_t tightCeiling = beforeStatus.usedBytes / 2;
+        store.setFixedBudgetBytes(tightCeiling);
+        store.waitForIdle();
+
+        const auto afterStatus = store.status();
+        CHECK(afterStatus.isFixedBudget);
+        CHECK(afterStatus.effectiveBudgetBytes == tightCeiling);
+        CHECK(afterStatus.usedBytes <= (tightCeiling * 90) / 100);
+        CHECK(store.stats().evictionCount > 0);
+        // Oldest untouched cover (album_1's 256px) must be unlinked on disk, while MRU album_0 survives!
+        CHECK(!fs::exists(inserted[1].path));
+        CHECK(fs::exists(inserted[0].path));
+    }
+
+    // Plant an orphan file and delete one live file, then reopen ArtworkStore to test startup sweep!
+    const fs::path orphanPath = tmp.path / "cache/artwork-v2/ff/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff-64.jpg";
+    writeFileBytes(orphanPath, {0xFF, 0xD8, 0xFF, 0xD9});
+    CHECK(fs::exists(orphanPath));
+    CHECK(fs::remove(inserted[0].path));
+
+    {
+        ArtworkStore store2(cfg);
+        store2.waitForIdle();
+        const auto st = store2.stats();
+        CHECK(st.startupSweepDone);
+        CHECK(st.orphanFilesRemoved >= 1);
+        CHECK(st.staleRowsPurged >= 1);
+        CHECK(!fs::exists(orphanPath));
+    }
+    std::cout << "PASS testOneDialBudgetLruAndOrphanSweep\n";
+}
+
+// 7. Disposable legacy migration: unlinks legacy artwork.sqlite* and artwork-files/ asynchronously.
+void testLegacyMigrationCleanup()
+{
+    TempDir tmp;
+    const fs::path cacheDir = tmp.path / "cache";
+    writeFileBytes(cacheDir / "artwork.sqlite", {'l', 'e', 'g', 'a', 'c', 'y'});
+    writeFileBytes(cacheDir / "artwork.sqlite-wal", {'w', 'a', 'l'});
+    writeFileBytes(cacheDir / "artwork-files" / "old.png", {'p', 'n', 'g'});
+    CHECK(fs::exists(cacheDir / "artwork.sqlite"));
+    CHECK(fs::exists(cacheDir / "artwork-files" / "old.png"));
+
+    StoreConfig cfg;
+    cfg.cacheDir = cacheDir.string();
+    cfg.workerThreads = 2;
+    cfg.runLegacyCleanup = true;
+    ArtworkStore store(cfg);
+    store.waitForIdle();
+
+    CHECK(store.stats().legacyCleanupDone);
+    CHECK(!fs::exists(cacheDir / "artwork.sqlite"));
+    CHECK(!fs::exists(cacheDir / "artwork.sqlite-wal"));
+    CHECK(!fs::exists(cacheDir / "artwork-files"));
+    CHECK(fs::exists(cacheDir / "artwork-v2.sqlite"));
+    CHECK(fs::is_directory(cacheDir / "artwork-v2"));
+    std::cout << "PASS testLegacyMigrationCleanup\n";
+}
+
+// 8. Priority ordering (Critical preempts Prefetch) & cancellation of not-yet-started jobs.
+void testPriorityOrderingAndCancellation()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1; // single worker for deterministic ordering
+    cfg.runLegacyCleanup = false;
+    cfg.runStartupSweep = false;
+    ArtworkStore store(cfg);
+    store.waitForIdle();
+
+    // Prepare 4 distinct covers.
+    std::vector<fs::path> dirs;
+    for (int i = 0; i < 4; ++i) {
+        fs::path d = tmp.path / ("prio_" + std::to_string(i));
+        writeFileBytes(d / "cover.png", makeNoisyJpegBytes(512, 512, static_cast<std::uint32_t>(500 + i)));
+        dirs.push_back(d);
+    }
+
+    // Occupy the single worker with job0 and hold it in job0's callback via a gate
+    // so prefetch1, prefetch2 (canceled), and critical3 are guaranteed to sit in the
+    // pending queue simultaneously (100% deterministic, zero sleep races).
+    std::mutex orderMu;
+    std::vector<std::string> completionOrder;
+    std::atomic<int> canceledCount{0};
+    std::promise<void> workerStarted;
+    std::promise<void> releaseWorker;
+    auto releaseFuture = releaseWorker.get_future().share();
+
+    store.resolveLocalAsync(dirs[0].string(), "", 256, false, Priority::Viewport, false, false,
+                            [&](ResolveResult) {
+                                workerStarted.set_value();
+                                releaseFuture.wait();
+                                std::scoped_lock lk(orderMu);
+                                completionOrder.push_back("job0");
+                            });
+    workerStarted.get_future().wait();
+
+    const JobId idPrefetchKeep = store.resolveLocalAsync(
+        dirs[1].string(), "", 256, false, Priority::Prefetch, false, false,
+        [&](ResolveResult r) {
+            if (r.status == ResolveStatus::Ready) {
+                std::scoped_lock lk(orderMu);
+                completionOrder.push_back("prefetch1");
+            }
+        });
+    const JobId idPrefetchCancel = store.resolveLocalAsync(
+        dirs[2].string(), "", 256, false, Priority::Prefetch, false, false,
+        [&](ResolveResult r) {
+            if (r.status == ResolveStatus::Superseded) {
+                ++canceledCount;
+            }
+        });
+    store.resolveLocalAsync(
+        dirs[3].string(), "", 256, false, Priority::Critical, false, false,
+        [&](ResolveResult r) {
+            if (r.status == ResolveStatus::Ready) {
+                std::scoped_lock lk(orderMu);
+                completionOrder.push_back("critical3");
+            }
+        });
+
+    (void)idPrefetchKeep;
+    const bool didCancel = store.cancelJob(idPrefetchCancel);
+    releaseWorker.set_value();
+    store.waitForIdle();
+
+    CHECK(didCancel);
+    CHECK(canceledCount.load() == 1);
+
+    // Find positions of critical3 and prefetch1: critical3 MUST complete before prefetch1!
+    std::size_t posCrit = completionOrder.size();
+    std::size_t posPref = completionOrder.size();
+    for (std::size_t i = 0; i < completionOrder.size(); ++i) {
+        if (completionOrder[i] == "critical3") posCrit = i;
+        if (completionOrder[i] == "prefetch1") posPref = i;
+    }
+    CHECK(posCrit < posPref);
+    std::cout << "PASS testPriorityOrderingAndCancellation\n";
+}
+
+} // namespace
+
+int main()
+{
+    testCanonicalTiers();
+    testSourceByteSha256Dedup();
+    testMultiTierAndCodecInvariants();
+    testFolderProbeCacheAndInvalidation();
+    testExtensionAliasAndReconnectSurvival();
+    testOneDialBudgetLruAndOrphanSweep();
+    testLegacyMigrationCleanup();
+    testPriorityOrderingAndCancellation();
+
+    if (gFailures > 0) {
+        std::cerr << gFailures << " check(s) failed\n";
+        return 1;
+    }
+    std::cout << "ALL ArtworkStore tests passed!\n";
+    return 0;
+}
