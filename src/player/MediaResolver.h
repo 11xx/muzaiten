@@ -100,6 +100,7 @@ struct MediaArtworkRef {
     int width = 0;
     int height = 0;
     QString attribution;
+    bool provisional = false;
 
     bool isEmpty() const { return ref.isEmpty() && attribution.isEmpty(); }
     bool operator==(const MediaArtworkRef &) const = default;

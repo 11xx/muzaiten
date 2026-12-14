@@ -3282,7 +3282,7 @@ public:
             auto scope = wire->params;
             scope.remove(u"refresh"_s);
             current = catalogue.insert(&owner, {session, ++nextNavigation, &owner, destroyed, wire->method, std::move(scope),
-                                                {}, {}, {}, {}, {}, detail ? std::optional(detail->kind) : std::nullopt});
+                                                {}, {}, {}, {}, {}, detail ? std::optional(detail->kind) : std::nullopt, {}});
         } else {
             wire->params.insert(u"cursor"_s, current->wireCursor);
         }
@@ -7456,7 +7456,7 @@ ExtensionCatalogue::Cursor ExtensionHost::forkCatalogueCursor(QObject &newOwner,
         d->abandonCatalogue(key, u"canceled"_s);
     });
     d->catalogue.insert(&newOwner, {session, ++d->nextNavigation, &newOwner, destroyed,
-                                    method, params, forked, wireCursor, {}, {}, pagination, detailKind});
+                                    method, params, forked, wireCursor, {}, {}, pagination, detailKind, {}});
     return forked;
 }
 ExtensionCatalogue::Cursor ExtensionHost::seedDetailContinuationCursor(QObject &newOwner,
@@ -7486,7 +7486,7 @@ ExtensionCatalogue::Cursor ExtensionHost::seedDetailContinuationCursor(QObject &
     }
     d->catalogue.insert(&newOwner, {session, ++d->nextNavigation, &newOwner, destroyed,
                                     std::move(wire->method), std::move(wire->params), seeded, wireCursor, {}, {},
-                                    std::move(pagination), detailKind});
+                                    std::move(pagination), detailKind, {}});
     return seeded;
 }
 void ExtensionHost::cancel(Async::RequestId request) { d->cancel(request); }

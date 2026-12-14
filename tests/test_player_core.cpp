@@ -337,6 +337,7 @@ private slots:
     void freshServiceLikeStateReplacesExisting();
     void serviceDeferralCancellationAndNoEarlyMutation();
     void publicListingDuplicateMetadataAndArtworkPreservation();
+    void mediaResolveProvisionalArtworkNeverOverwritesRealCover();
 
 private:
     // A natural end as the backend reports it: the preloaded row takes over
@@ -4798,6 +4799,114 @@ void PlayerCoreTest::publicListingDuplicateMetadataAndArtworkPreservation()
     QVERIFY(m_core->queue().at(1).isrc.isEmpty());
     QVERIFY(m_core->queue().at(1).extensionArtworkRef.isEmpty());
     QVERIFY(m_core->queue().at(1).extensionConnectionId.isEmpty());
+}
+
+void PlayerCoreTest::mediaResolveProvisionalArtworkNeverOverwritesRealCover()
+{
+    struct ProvisionalArtResolver final : MediaResolver {
+        MediaArtworkRef nextArtwork;
+        QString nextConnectionId = QStringLiteral("conn-A");
+
+        std::optional<ServiceRouteResult> trackRoute(
+            const Track &track, ServiceRoutingTable::TrackUse = ServiceRoutingTable::TrackUse::Playback) const override
+        {
+            if (!track.path.startsWith(QLatin1String("muzaiten-ext:"))) return std::nullopt;
+            return ServiceRouteResult{ServiceRouteResult::Status::Routed, QStringLiteral("ext.ytm"),
+                                      track.extensionConnectionId, QStringLiteral("ytm"), track.path, {}, {}};
+        }
+        Async::RequestId resolve(const Track &track, ResolvePurpose, Done done) override
+        {
+            Async::Result<PlayableSource> res;
+            res.status = Async::Status::Ok;
+            PlayableSource src;
+            src.url = QUrl(QStringLiteral("https://example.invalid/stream"));
+            src.local = false;
+            src.extensionId = QStringLiteral("ext.ytm");
+            src.connectionId = nextConnectionId;
+            src.mediaPath = track.path;
+            src.queueOccurrenceId = track.queueOccurrenceId;
+            src.artwork = nextArtwork;
+            res.value = std::move(src);
+            done(std::move(res));
+            return 1;
+        }
+        void cancel(Async::RequestId) override {}
+    };
+
+    ProvisionalArtResolver resolver;
+    m_core->setMediaResolver(&resolver);
+    const QScopeGuard clearResolver([this] { m_core->setMediaResolver(nullptr); });
+
+    const QString uriReal = MediaRef{QStringLiteral("ext.ytm"), QStringLiteral("vid-real")}.toUri();
+    const QString uriProv = MediaRef{QStringLiteral("ext.ytm"), QStringLiteral("vid-prov")}.toUri();
+    const QString uriEmpty = MediaRef{QStringLiteral("ext.ytm"), QStringLiteral("vid-empty")}.toUri();
+
+    Track rowReal0;
+    rowReal0.path = uriReal;
+    rowReal0.title = QStringLiteral("Real Track");
+    rowReal0.extensionConnectionId = QStringLiteral("conn-A");
+    rowReal0.extensionArtworkRef = QStringLiteral("art-real-lh3");
+    rowReal0.extensionArtworkProvisional = false;
+
+    Track rowRealSibling = rowReal0;
+
+    Track rowProv;
+    rowProv.path = uriProv;
+    rowProv.title = QStringLiteral("Provisional Track");
+    rowProv.extensionConnectionId = QStringLiteral("conn-A");
+    rowProv.extensionArtworkRef = QStringLiteral("art-hqdefault");
+    rowProv.extensionArtworkProvisional = true;
+
+    Track rowEmpty;
+    rowEmpty.path = uriEmpty;
+    rowEmpty.title = QStringLiteral("Empty Art Track");
+    rowEmpty.extensionConnectionId = QStringLiteral("conn-A");
+
+    m_core->resetQueue({rowReal0, rowRealSibling, rowProv, rowEmpty}, 0, 1);
+
+    // 1. Provisional media.resolve fallback must never overwrite a real stored cover on
+    //    either the playing row or its same-owner queue sibling.
+    resolver.nextArtwork = MediaArtworkRef{QStringLiteral("art-hqdefault"), {}, 480, 360, {}, /*provisional=*/true};
+    m_core->playAt(0, true, false, false);
+    QCOMPARE(m_core->currentTrack().extensionArtworkRef, QStringLiteral("art-real-lh3"));
+    QCOMPARE(m_core->currentTrack().extensionArtworkProvisional, false);
+    QCOMPARE(m_core->queue().at(0).extensionArtworkRef, QStringLiteral("art-real-lh3"));
+    QCOMPARE(m_core->queue().at(0).extensionArtworkProvisional, false);
+    QCOMPARE(m_core->queue().at(1).extensionArtworkRef, QStringLiteral("art-real-lh3"));
+    QCOMPARE(m_core->queue().at(1).extensionArtworkProvisional, false);
+
+    // 2. Even a non-provisional unverified media.resolve thumbnail must not displace a stored
+    //    real catalogue cover (media.resolve uses incomingIsFresherLive=false).
+    resolver.nextArtwork = MediaArtworkRef{QStringLiteral("art-video-frame"), {}, 1280, 720, {}, /*provisional=*/false};
+    m_core->playAt(1, true, false, false);
+    QCOMPARE(m_core->currentTrack().extensionArtworkRef, QStringLiteral("art-real-lh3"));
+    QCOMPARE(m_core->currentTrack().extensionArtworkProvisional, false);
+    QCOMPARE(m_core->queue().at(0).extensionArtworkRef, QStringLiteral("art-real-lh3"));
+    QCOMPARE(m_core->queue().at(1).extensionArtworkRef, QStringLiteral("art-real-lh3"));
+
+    // 3. Re-applying the same provisional ref via media.resolve preserves provisional=true.
+    resolver.nextArtwork = MediaArtworkRef{QStringLiteral("art-hqdefault"), {}, 480, 360, {}, /*provisional=*/true};
+    m_core->playAt(2, true, false, false);
+    QCOMPARE(m_core->currentTrack().extensionArtworkRef, QStringLiteral("art-hqdefault"));
+    QCOMPARE(m_core->currentTrack().extensionArtworkProvisional, true);
+    QCOMPARE(m_core->queue().at(2).extensionArtworkRef, QStringLiteral("art-hqdefault"));
+    QCOMPARE(m_core->queue().at(2).extensionArtworkProvisional, true);
+
+    // 4. A non-provisional media.resolve cover upgrades a stored provisional fallback.
+    resolver.nextArtwork = MediaArtworkRef{QStringLiteral("art-real-upgrade"), {}, 544, 544, {}, /*provisional=*/false};
+    m_core->playAt(2, true, false, false);
+    QCOMPARE(m_core->currentTrack().extensionArtworkRef, QStringLiteral("art-real-upgrade"));
+    QCOMPARE(m_core->currentTrack().extensionArtworkProvisional, false);
+    QCOMPARE(m_core->queue().at(2).extensionArtworkRef, QStringLiteral("art-real-upgrade"));
+    QCOMPARE(m_core->queue().at(2).extensionArtworkProvisional, false);
+
+    // 5. An empty stored ref accepts a provisional fallback and marks it provisional=true.
+    resolver.nextArtwork = MediaArtworkRef{QStringLiteral("art-hqdefault-empty"), {}, 480, 360, {}, /*provisional=*/true};
+    m_core->playAt(3, true, false, false);
+    QCOMPARE(m_core->currentTrack().extensionArtworkRef, QStringLiteral("art-hqdefault-empty"));
+    QCOMPARE(m_core->currentTrack().extensionArtworkProvisional, true);
+    QCOMPARE(m_core->queue().at(3).extensionArtworkRef, QStringLiteral("art-hqdefault-empty"));
+    QCOMPARE(m_core->queue().at(3).extensionArtworkProvisional, true);
 }
 
 QTEST_GUILESS_MAIN(PlayerCoreTest)

@@ -111,6 +111,11 @@ bool parseArtwork(const QJsonObject &obj, MediaArtworkRef &out)
         if (!safePlainText(attr, 256)) return false;
         out.attribution = attr;
     }
+    if (const auto provVal = obj.value(QStringLiteral("provisional"));
+        !provVal.isUndefined() && !provVal.isNull()) {
+        if (!provVal.isBool()) return false;
+        out.provisional = provVal.toBool();
+    }
     return true;
 }
 

@@ -5794,7 +5794,7 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
             // 1. Warm probe by stable subject URI first.
             if (!subjUriStd.empty()) {
                 const auto subjProbe = ensureArtworkStore()->probeExtensionSubject(
-                    extStd, connStd, subjUriStd, tier, allowNowPlaying1024);
+                    extStd, subjConnStd, subjUriStd, tier, allowNowPlaying1024);
                 if (subjProbe.hit) {
                     const std::pair<std::string, int> touchPair{subjProbe.contentId, subjProbe.tier};
                     ensureArtworkStore()->touchRenditions(
@@ -6697,7 +6697,7 @@ void RuntimeIpcV2::admitArtworkSyncEntry(quint64 clientId, DesiredArtworkEntry &
             bool hitViaRefAlias = false;
             if (!subjUriStd.empty()) {
                 probe = store->probeExtensionSubject(
-                    extStd, connStd, subjUriStd, item.tier, item.allowNowPlaying1024);
+                    extStd, subjConnStd, subjUriStd, item.tier, item.allowNowPlaying1024);
             }
             if (!probe.hit && (!item.artworkRef.isEmpty() || !item.sha256.isEmpty())) {
                 const std::string refStd = item.artworkRef.toUtf8().toStdString();
@@ -7481,7 +7481,7 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
                 if (!item.subjectUri.isEmpty()) {
                     probe = store->probeExtensionSubject(
                         item.extensionId.toUtf8().toStdString(),
-                        item.connectionId.toUtf8().toStdString(),
+                        item.subjectConnectionId.toUtf8().toStdString(),
                         item.subjectUri.toUtf8().toStdString(),
                         item.tier, item.allowNowPlaying1024);
                 }
@@ -7750,7 +7750,7 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
                 // 1. Warm probe by stable subject URI first (survives ref rotation/expiration).
                 if (!extStd.empty() && !subjUriStd.empty()) {
                     const auto subjProbe = store->probeExtensionSubject(
-                        extStd, connStd, subjUriStd, item.tier, item.allowNowPlaying1024);
+                        extStd, subjConnStd, subjUriStd, item.tier, item.allowNowPlaying1024);
                     if (subjProbe.hit) {
                         m_extensionArtworkMisses.remove(item.negativeCacheKey);
                         emitWarmReady(subjProbe, /*isExtTouch=*/true, {}, {},
@@ -8315,6 +8315,7 @@ QJsonObject RuntimeIpcV2::handleDebugTelemetryExplainArtwork(const QJsonObject &
         QString directory;
         QString extensionId;
         QString connectionId;
+        QString subjectConnectionId;
         QString artworkRef;
         QString sha256;
         bool artworkProvisional = false;
@@ -8358,6 +8359,9 @@ QJsonObject RuntimeIpcV2::handleDebugTelemetryExplainArtwork(const QJsonObject &
                 in.extensionId = track.extensionListing->ownerExtension;
             }
             in.connectionId = track.extensionConnectionId;
+            in.subjectConnectionId = (track.isPublicExtensionListing() || track.extensionConnectionId.isEmpty())
+                ? QString{}
+                : track.extensionConnectionId;
             in.artworkRef = track.extensionArtworkRef;
             in.sha256 = track.extensionArtworkSha256;
             in.artworkProvisional = track.extensionArtworkProvisional;
@@ -8393,6 +8397,9 @@ QJsonObject RuntimeIpcV2::handleDebugTelemetryExplainArtwork(const QJsonObject &
             if (in.connectionId.isEmpty()) {
                 in.connectionId = obj.value(QStringLiteral("extension_connection_id")).toString().trimmed();
             }
+            in.subjectConnectionId = obj.value(QStringLiteral("is_public")).toBool(false)
+                ? QString{}
+                : obj.value(QStringLiteral("subject_connection_id")).toString(in.connectionId).trimmed();
             in.artworkRef = obj.value(QStringLiteral("artwork_ref")).toString().trimmed();
             if (in.artworkRef.isEmpty()) {
                 in.artworkRef = obj.value(QStringLiteral("extension_artwork_ref")).toString().trimmed();
@@ -8596,22 +8603,23 @@ QJsonObject RuntimeIpcV2::handleDebugTelemetryExplainArtwork(const QJsonObject &
         if (isService) {
             const std::string extStd = effectiveExtId.toUtf8().toStdString();
             const std::string connStd = in.connectionId.toUtf8().toStdString();
+            const std::string subjConnStd = in.subjectConnectionId.toUtf8().toStdString();
             const std::string subjStd = in.subjectUri.toUtf8().toStdString();
             if (store != nullptr && !extStd.empty() && !subjStd.empty()) {
                 const auto exactSubj = store->probeExtensionSubject(
-                    extStd, connStd, subjStd, in.tier, in.allowNowPlaying1024, /*allowLowerTierFallback=*/false);
+                    extStd, subjConnStd, subjStd, in.tier, in.allowNowPlaying1024, /*allowLowerTierFallback=*/false);
                 extSubjectExactHit = exactSubj.hit;
                 const auto fallbackSubj = exactSubj.hit
                     ? exactSubj
                     : store->probeExtensionSubject(
-                          extStd, connStd, subjStd, in.tier, in.allowNowPlaying1024, /*allowLowerTierFallback=*/true);
+                          extStd, subjConnStd, subjStd, in.tier, in.allowNowPlaying1024, /*allowLowerTierFallback=*/true);
                 if (fallbackSubj.hit) {
                     extSubjectHit = true;
                     extSubjectTier = fallbackSubj.tier;
                     highestDiskTier = std::max(highestDiskTier, fallbackSubj.tier);
                 }
                 const auto maxSubj = store->probeExtensionSubject(
-                    extStd, connStd, subjStd, ArtworkSizing::kNowPlayingTier, /*allowNowPlaying1024=*/true,
+                    extStd, subjConnStd, subjStd, ArtworkSizing::kNowPlayingTier, /*allowNowPlaying1024=*/true,
                     /*allowLowerTierFallback=*/true);
                 if (maxSubj.hit) {
                     highestDiskTier = std::max(highestDiskTier, maxSubj.tier);

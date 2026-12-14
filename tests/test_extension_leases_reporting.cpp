@@ -522,6 +522,7 @@ private slots:
     void listenTrackerUpdateDurationShortensThreshold();
     void coldStartScopedWaitsForSecrets();
     void coldStartQueuedRequestsKeepDeadlines();
+    void mediaResolveParsesProvisionalArtworkFlag();
 };
 
 void ExtensionLeasesReportingTest::initTestCase()
@@ -4470,6 +4471,47 @@ for raw in sys.stdin:
         QVERIFY(flushSeen.contains(u"actions.invoke"_s));
         QVERIFY(fxFlush.close());
     }
+}
+
+void ExtensionLeasesReportingTest::mediaResolveParsesProvisionalArtworkFlag()
+{
+    Track track = makeExtTrack(u"example.art"_s, u"fixture-song"_s);
+    track.queueOccurrenceId = u"art-occurrence"_s;
+    const auto expiry = QDateTime::currentMSecsSinceEpoch() + 600000;
+    const QJsonObject handle{{u"url"_s, u"http://127.0.0.1/stream"_s},
+                             {u"expires_at_ms"_s, expiry}, {u"report_context"_s, QJsonObject{}}};
+    QJsonObject replyArtwork;
+    ExtensionMediaHooks hooks;
+    hooks.request = [&](QString, QString, QJsonObject, auto done, quint64) {
+        done({1, 0, Async::Status::Ok, QJsonObject{{u"handle"_s, handle}, {u"artwork"_s, replyArtwork}}, {}});
+        return 1;
+    };
+    ExtensionMediaResolver resolver(std::move(hooks));
+    const auto resolveOnce = [&] {
+        Async::Result<PlayableSource> result;
+        resolver.resolve(track, ResolvePurpose::Play, QualityPolicy{}, [&](auto value) { result = std::move(value); });
+        return result;
+    };
+
+    // 1. Provisional flag true propagates onto MediaArtworkRef.
+    replyArtwork = QJsonObject{{u"ref"_s, u"art-hqdefault"_s}, {u"provisional"_s, true}};
+    auto result = resolveOnce();
+    QVERIFY(result.ok());
+    QCOMPARE(result.value->artwork.ref, u"art-hqdefault"_s);
+    QCOMPARE(result.value->artwork.provisional, true);
+
+    // 2. Omitted provisional flag defaults to false.
+    replyArtwork = QJsonObject{{u"ref"_s, u"art-real-lh3"_s}};
+    result = resolveOnce();
+    QVERIFY(result.ok());
+    QCOMPARE(result.value->artwork.ref, u"art-real-lh3"_s);
+    QCOMPARE(result.value->artwork.provisional, false);
+
+    // 3. Explicit non-bool provisional value is rejected with invalid_media_handle.
+    replyArtwork = QJsonObject{{u"ref"_s, u"art-bad-prov"_s}, {u"provisional"_s, u"yes"_s}};
+    result = resolveOnce();
+    QVERIFY(!result.ok());
+    QCOMPARE(result.error.code, u"invalid_media_handle"_s);
 }
 
 QTEST_MAIN(ExtensionLeasesReportingTest)

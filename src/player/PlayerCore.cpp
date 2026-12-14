@@ -2232,7 +2232,8 @@ PlayerCore::ResolvedMetadataUpdate PlayerCore::applySourceMetadata(Track &track,
             track.extensionArtworkProvisional, track.extensionArtworkRefDead,
             source.artwork.ref, source.artwork.sha256,
             source.artwork.width, source.artwork.height,
-            /*incomingProvisional=*/false, /*incomingDead=*/false, /*incomingIsFresherLive=*/true);
+            /*incomingProvisional=*/source.artwork.provisional, /*incomingDead=*/false,
+            /*incomingIsFresherLive=*/false);
     }
     const auto &meta = source.metadata;
     if (!meta.isEmpty()) {
