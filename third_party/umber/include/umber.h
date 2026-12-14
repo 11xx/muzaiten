@@ -29,7 +29,7 @@ typedef enum umber_kind {
     UMBER_ARC, /* band p[0] px wide in circle, p[1] start turns, p[2] sweep turns */
     UMBER_SHADOW, /* rounded box blurred with Gaussian sigma p[0] / 2 */
     UMBER_TEXT, /* UTF-8 text at p[0] px, weight p[1], pen-on-edge if p[2] != 0 */
-    UMBER_IMAGE, /* image ref (1..UMBER_MAX_IMAGES) tinted by colour */
+    UMBER_IMAGE, /* image ref (1..UMBER_MAX_IMAGES) tinted by colour; optional UV crop p={u0,v0,u1,v1} */
     UMBER_LENS, /* blurred and bent backdrop from frame.lenses[ref] */
     UMBER_PUNCH, /* clears colour and alpha under the rounded box coverage */
     UMBER_TURN, /* rotates the next ref commands p[0] deg clockwise around box centre */
@@ -569,13 +569,33 @@ int umber_target_read(umber_target *target, uint8_t *rgba, size_t capacity);
 /* Closes TARGET; window targets block for pending presents. Safe on NULL. */
 void umber_target_close(umber_target *target);
 
+/* Flags for umber_image_ex/take/subrect; if OPAQUE and TRANSPARENT are both set, TRANSPARENT wins. */
+typedef enum umber_image_flag {
+    UMBER_IMAGE_OPAQUE = 1u << 0, /* caller guarantees all alpha == 255; skip CPU alpha scan */
+    UMBER_IMAGE_TRANSPARENT = 1u << 1, /* caller guarantees image has alpha; skip CPU alpha scan */
+    UMBER_IMAGE_VOLATILE = 1u << 2, /* caller owns rehydration; backend drops CPU pixel mirror */
+} umber_image_flag;
+
 /* Uploads straight RGBA pixels to slot REF (1..UMBER_MAX_IMAGES), copying RGBA.
  * W and H must fit the backend's texture limit and the pixel bytes must fit in size_t.
  * Returns 0 on failure (reason in umber_error), leaving REF without an image. */
 int umber_image(umber *g, uint32_t ref, int w, int h, const uint8_t *rgba);
-/* Returns non-zero if slot REF currently holds an image. */
+/* Uploads straight RGBA pixels to slot REF with umber_image_flag hints (0 matches umber_image).
+ * Same-size resident updates reuse GPU storage in place; returns 0 on failure, leaving REF empty. */
+int umber_image_ex(umber *g, uint32_t ref, int w, int h, const uint8_t *rgba, uint32_t flags);
+/* Transfers ownership of caller-allocated RGBA to slot REF with umber_image_flag hints.
+ * Releases non-NULL RGBA via FREE_FN(FREE_CTX, RGBA) (or free) on both success and failure. */
+int umber_image_take(umber *g, uint32_t ref, int w, int h, uint8_t *rgba, void (*free_fn)(void *ctx, uint8_t *rgba),
+                     void *free_ctx, uint32_t flags);
+/* Updates bounded sub-rectangle (X, Y, W, H) of resident slot REF with straight RGBA pixels.
+ * Rejects out-of-bounds or missing slots without dropping REF; returns 0 on failure. */
+int umber_image_subrect(umber *g, uint32_t ref, int x, int y, int w, int h, const uint8_t *rgba, uint32_t flags);
+/* Returns non-zero if slot REF currently holds a live image (0 if empty or volatile-lost). */
 int umber_has_image(const umber *g, uint32_t ref);
-/* Drops image REF; GPU storage frees once in-flight frames finish. */
+/* Returns non-zero if volatile slot REF was dropped on VRAM reclaim or device reset.
+ * Cleared on the next upload to REF or umber_image_drop(g, REF). */
+int umber_image_was_lost(const umber *g, uint32_t ref);
+/* Drops image REF (clearing any volatile-lost state); GPU storage frees after in-flight frames. */
 void umber_image_drop(umber *g, uint32_t ref);
 
 /* Sets optional record sections (umber_record_what mask) for subsequent frames. */

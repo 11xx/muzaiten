@@ -22,6 +22,8 @@ typedef struct cpu_image_entry {
     int width;
     int height;
     uint8_t *rgba;
+    void (*free_fn)(void *ctx, uint8_t *rgba);
+    void *free_ctx;
 } cpu_image_entry;
 
 typedef struct cpu_face_entry {

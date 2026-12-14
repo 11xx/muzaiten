@@ -135,6 +135,7 @@ typedef struct umber_op {
 typedef struct umber_plan {
     uint64_t frame;
     uint64_t plan_generation; /* non-zero monotonic id for live core plans; 0 for external/replay/prepare */
+    uint64_t image_loss_generation; /* backend volatile image loss generation seen when planning */
     uint32_t recording;
     bool no_lenses; /* capability used when planning a live frame */
     bool no_blur; /* blur capability used when planning a live frame */
@@ -186,6 +187,12 @@ static inline bool umber_frame_submitted(int result) {
 
 typedef struct umber_backend_ops {
     int (*image)(umber_backend *b, uint32_t slot, int w, int h, const uint8_t *rgba);
+    int (*image_ex)(umber_backend *b, uint32_t slot, int w, int h, const uint8_t *rgba, uint32_t flags);
+    int (*image_take)(umber_backend *b, uint32_t slot, int w, int h, uint8_t *rgba,
+                      void (*free_fn)(void *ctx, uint8_t *rgba), void *free_ctx, uint32_t flags);
+    int (*image_subrect)(umber_backend *b, uint32_t slot, int x, int y, int w, int h, const uint8_t *rgba,
+                         uint32_t flags);
+    int (*image_lost)(const umber_backend *b, uint32_t slot);
     void (*drop_image)(umber_backend *b, uint32_t slot);
     umber_target *(*offscreen)(umber_backend *b, int w, int h, int background, char *why, size_t why_size);
     int (*resize)(umber_target *t, int w, int h);
@@ -215,6 +222,7 @@ struct umber_backend {
     umber *core;
     uint64_t next_frame;
     uint64_t atlas_generation;
+    uint64_t image_loss_generation;
     bool no_lenses; /* skips UMBER_OP_TAKE and draws lens fallbacks */
     bool no_blur; /* skips blurred UMBER_OP_TAKE while allowing copy-only takes */
     bool split_pipelines; /* splits flat/solid/textured/lens into separate draw ops */

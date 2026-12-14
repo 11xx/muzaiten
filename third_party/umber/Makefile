@@ -198,6 +198,9 @@ check-install:
 	  '  umber_lens_estimate le = umber_estimate_lens(&li);' \
 	  '  if (le.outcome != UMBER_LENS_GLASS || le.bytes == 0u || UMBER_LENS_BUDGET_BYTES != (UINT64_C(128) << 20)) return 12;' \
 	  '  if (umber_text_continuous(NULL)) return 13;' \
+	  '  if (umber_image_was_lost(NULL, 1u) != 0 || umber_image_ex(NULL, 1u, 1, 1, NULL, UMBER_IMAGE_OPAQUE | UMBER_IMAGE_VOLATILE) != 0 ||' \
+	  '      umber_image_subrect(NULL, 1u, 0, 0, 1, 1, NULL, UMBER_IMAGE_TRANSPARENT) != 0 ||' \
+	  '      umber_image_take(NULL, 1u, 1, 1, NULL, NULL, NULL, 0u) != 0) return 14;' \
 	  '  umber_ref_material mat = umber_ref_default_material();' \
 	  '  if (mat.ior < 1.0f) return 6;' \
 	  '  umber_gate_layout gl = umber_gate_layout_for(&mat, 8.0f, 0.0f, 0.0f);' \

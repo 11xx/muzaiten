@@ -181,6 +181,7 @@ typedef struct plan_cache {
     uint64_t atlas_gen;
     uint64_t run_epoch;
     uint64_t images_gen;
+    uint64_t image_loss_gen;
     umber_glass glass;
     umber_text_optics text_optics;
     bool text_continuous;
@@ -255,6 +256,8 @@ struct umber {
     bool has_materials;
     bool images[UMBER_IMAGES + 1];
     bool image_opaque[UMBER_IMAGES + 1];
+    int image_w[UMBER_IMAGES + 1];
+    int image_h[UMBER_IMAGES + 1];
     uint64_t image_bytes; /* uploaded since the last visible frame */
     uint64_t images_generation;
     uint64_t atlas_generation;
@@ -788,55 +791,210 @@ void umber_target_close(umber_target *t) {
     }
 }
 
-int umber_image(umber *g, uint32_t ref, int w, int h, const uint8_t *rgba) {
+static const uint32_t IMAGE_FLAG_MASK = UMBER_IMAGE_OPAQUE | UMBER_IMAGE_TRANSPARENT | UMBER_IMAGE_VOLATILE;
+
+static void release_core_rgba(uint8_t *rgba, void (*free_fn)(void *ctx, uint8_t *rgba), void *free_ctx) {
+    if (rgba == NULL) {
+        return;
+    }
+    if (free_fn != NULL) {
+        free_fn(free_ctx, rgba);
+    } else {
+        free(rgba);
+    }
+}
+
+static bool scan_rgba_opaque(const uint8_t *rgba, size_t pixels) {
+    for (size_t p = 0; p < pixels; p++) {
+        if (rgba[4 * p + 3] != 255u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool image_flags_opaque(const uint8_t *rgba, size_t pixels, uint32_t flags) {
+    if ((flags & UMBER_IMAGE_TRANSPARENT) != 0u) {
+        return false;
+    }
+    if ((flags & UMBER_IMAGE_OPAQUE) != 0u) {
+        return true;
+    }
+    return scan_rgba_opaque(rgba, pixels);
+}
+
+static void clear_image_slot_meta(umber *g, uint32_t ref) {
+    g->images[ref] = false;
+    g->image_opaque[ref] = false;
+    g->image_w[ref] = 0;
+    g->image_h[ref] = 0;
+    g->images_generation++;
+    g->plan_cache.valid = false;
+}
+
+static bool validate_image_upload(umber *g, uint32_t ref, int w, int h, const uint8_t *rgba, uint32_t flags,
+                                  size_t *pixels_out, size_t *bytes_out) {
     if (ref < 1 || ref > UMBER_IMAGES || g->backend == NULL) {
         snprintf(g->error, sizeof g->error, "image %u: a backend and a valid image slot are required", ref);
+        return false;
+    }
+    if ((flags & ~IMAGE_FLAG_MASK) != 0u) {
+        snprintf(g->error, sizeof g->error, "image %u: unknown flags 0x%x", ref, flags);
+        umber_image_drop(g, ref);
+        return false;
+    }
+    size_t pixels = 0;
+    size_t rgba_bytes = 0;
+    if (rgba == NULL || w < 1 || h < 1 || !umber_base_mul_size((size_t)w, (size_t)h, &pixels) ||
+        !umber_base_mul_size(pixels, 4u, &rgba_bytes)) {
+        snprintf(g->error, sizeof g->error, "image %u: invalid RGBA dimensions %dx%d", ref, w, h);
+        umber_image_drop(g, ref);
+        return false;
+    }
+    *pixels_out = pixels;
+    *bytes_out = rgba_bytes;
+    return true;
+}
+
+int umber_image_ex(umber *g, uint32_t ref, int w, int h, const uint8_t *rgba, uint32_t flags) {
+    if (g == NULL) {
         return 0;
     }
     size_t pixels = 0;
     size_t rgba_bytes = 0;
-    if (w < 1 || h < 1 || !umber_base_mul_size((size_t)w, (size_t)h, &pixels) ||
-        !umber_base_mul_size(pixels, 4u, &rgba_bytes)) {
-        snprintf(g->error, sizeof g->error, "image %u: invalid RGBA dimensions %dx%d", ref, w, h);
-        umber_image_drop(g, ref);
+    if (!validate_image_upload(g, ref, w, h, rgba, flags, &pixels, &rgba_bytes)) {
         return 0;
     }
-    if (!g->backend->ops->image(g->backend, ref, w, h, rgba)) {
+    bool opaque = image_flags_opaque(rgba, pixels, flags);
+    int ok = g->backend->ops->image_ex != NULL ? g->backend->ops->image_ex(g->backend, ref, w, h, rgba, flags)
+                                               : g->backend->ops->image(g->backend, ref, w, h, rgba);
+    if (!ok) {
         snprintf(g->error, sizeof g->error, "image %u: %s", ref, g->backend->ops->error(g->backend));
-        g->images[ref] = false; /* a failed replacement leaves the slot empty */
-        g->image_opaque[ref] = false;
-        g->images_generation++;
-        g->plan_cache.valid = false;
+        clear_image_slot_meta(g, ref); /* a failed replacement leaves the slot empty */
         return 0;
-    }
-    bool opaque = true;
-    for (size_t p = 0; p < pixels; p++) {
-        if (rgba[4 * p + 3] != 255u) {
-            opaque = false;
-            break;
-        }
     }
     g->images[ref] = true;
     g->image_opaque[ref] = opaque;
+    g->image_w[ref] = w;
+    g->image_h[ref] = h;
     g->image_bytes += (uint64_t)rgba_bytes;
     g->images_generation++;
     g->plan_cache.valid = false;
     return 1;
 }
 
+int umber_image(umber *g, uint32_t ref, int w, int h, const uint8_t *rgba) {
+    return umber_image_ex(g, ref, w, h, rgba, 0u);
+}
+
+int umber_image_take(umber *g, uint32_t ref, int w, int h, uint8_t *rgba, void (*free_fn)(void *ctx, uint8_t *rgba),
+                     void *free_ctx, uint32_t flags) {
+    if (g == NULL) {
+        release_core_rgba(rgba, free_fn, free_ctx);
+        return 0;
+    }
+    size_t pixels = 0;
+    size_t rgba_bytes = 0;
+    if (!validate_image_upload(g, ref, w, h, rgba, flags, &pixels, &rgba_bytes)) {
+        release_core_rgba(rgba, free_fn, free_ctx);
+        return 0;
+    }
+    bool opaque = image_flags_opaque(rgba, pixels, flags);
+    int ok = 0;
+    if (g->backend->ops->image_take != NULL) {
+        ok = g->backend->ops->image_take(g->backend, ref, w, h, rgba, free_fn, free_ctx, flags);
+    } else {
+        ok = g->backend->ops->image_ex != NULL ? g->backend->ops->image_ex(g->backend, ref, w, h, rgba, flags)
+                                               : g->backend->ops->image(g->backend, ref, w, h, rgba);
+        release_core_rgba(rgba, free_fn, free_ctx);
+    }
+    if (!ok) {
+        snprintf(g->error, sizeof g->error, "image %u: %s", ref, g->backend->ops->error(g->backend));
+        clear_image_slot_meta(g, ref);
+        return 0;
+    }
+    g->images[ref] = true;
+    g->image_opaque[ref] = opaque;
+    g->image_w[ref] = w;
+    g->image_h[ref] = h;
+    g->image_bytes += (uint64_t)rgba_bytes;
+    g->images_generation++;
+    g->plan_cache.valid = false;
+    return 1;
+}
+
+int umber_image_subrect(umber *g, uint32_t ref, int x, int y, int w, int h, const uint8_t *rgba, uint32_t flags) {
+    if (g == NULL) {
+        return 0;
+    }
+    if (ref < 1 || ref > UMBER_IMAGES || g->backend == NULL || !umber_has_image(g, ref)) {
+        snprintf(g->error, sizeof g->error, "image %u: subrect requires a resident image slot", ref);
+        return 0;
+    }
+    if ((flags & ~IMAGE_FLAG_MASK) != 0u) {
+        snprintf(g->error, sizeof g->error, "image %u: unknown flags 0x%x", ref, flags);
+        return 0;
+    }
+    size_t pixels = 0;
+    size_t rgba_bytes = 0;
+    if (rgba == NULL || x < 0 || y < 0 || w < 1 || h < 1 || (int64_t)x + (int64_t)w > (int64_t)g->image_w[ref] ||
+        (int64_t)y + (int64_t)h > (int64_t)g->image_h[ref] || !umber_base_mul_size((size_t)w, (size_t)h, &pixels) ||
+        !umber_base_mul_size(pixels, 4u, &rgba_bytes)) {
+        snprintf(g->error, sizeof g->error, "image %u: subrect (%d,%d %dx%d) out of bounds for %dx%d", ref, x, y, w, h,
+                 g->image_w[ref], g->image_h[ref]);
+        return 0;
+    }
+    if (g->backend->ops->image_subrect == NULL) {
+        snprintf(g->error, sizeof g->error, "image %u: backend does not support subrect updates", ref);
+        return 0;
+    }
+    if (!g->backend->ops->image_subrect(g->backend, ref, x, y, w, h, rgba, flags)) {
+        snprintf(g->error, sizeof g->error, "image %u: %s", ref, g->backend->ops->error(g->backend));
+        return 0;
+    }
+    bool whole = x == 0 && y == 0 && w == g->image_w[ref] && h == g->image_h[ref];
+    if ((flags & UMBER_IMAGE_TRANSPARENT) != 0u) {
+        g->image_opaque[ref] = false;
+    } else if ((flags & UMBER_IMAGE_OPAQUE) != 0u) {
+        if (whole) {
+            g->image_opaque[ref] = true;
+        }
+    } else if (whole || g->image_opaque[ref]) {
+        g->image_opaque[ref] = scan_rgba_opaque(rgba, pixels);
+    }
+    g->image_bytes += (uint64_t)rgba_bytes;
+    g->images_generation++;
+    g->plan_cache.valid = false;
+    return 1;
+}
+
+int umber_image_was_lost(const umber *g, uint32_t ref) {
+    if (g == NULL || ref < 1 || ref > UMBER_IMAGES || g->backend == NULL || g->backend->ops->image_lost == NULL) {
+        return 0;
+    }
+    return g->backend->ops->image_lost(g->backend, ref) != 0;
+}
+
 int umber_has_image(const umber *g, uint32_t ref) {
-    return ref >= 1 && ref <= UMBER_IMAGES && g->images[ref];
+    if (g == NULL || ref < 1 || ref > UMBER_IMAGES || !g->images[ref]) {
+        return 0;
+    }
+    if (g->backend != NULL && g->backend->ops->image_lost != NULL && g->backend->ops->image_lost(g->backend, ref)) {
+        return 0;
+    }
+    return 1;
 }
 
 void umber_image_drop(umber *g, uint32_t ref) {
-    if (!umber_has_image(g, ref)) {
+    if (g == NULL || ref < 1 || ref > UMBER_IMAGES || g->backend == NULL) {
+        return;
+    }
+    bool was_lost = g->backend->ops->image_lost != NULL && g->backend->ops->image_lost(g->backend, ref) != 0;
+    if (!g->images[ref] && !was_lost) {
         return;
     }
     g->backend->ops->drop_image(g->backend, ref);
-    g->images[ref] = false;
-    g->image_opaque[ref] = false;
-    g->images_generation++;
-    g->plan_cache.valid = false;
+    clear_image_slot_meta(g, ref);
 }
 
 static bool text_size(float size) {
@@ -2499,14 +2657,17 @@ static bool fill_shape_instance(umber *g, umber_instance *i, uint32_t k, const u
         *grow = shadow_grow(blur, i->c0[3]);
         return keep;
     }
-    case UMBER_IMAGE:
+    case UMBER_IMAGE: {
         i->meta[0] = UMBER_I_IMAGE;
         i->meta[1] = c->ref;
-        i->p1[0] = 0;
-        i->p1[1] = 0;
-        i->p1[2] = 1.0f;
-        i->p1[3] = 1.0f;
+        bool has_uv = isfinite(c->p[0]) && isfinite(c->p[1]) && isfinite(c->p[2]) && isfinite(c->p[3]) &&
+                      c->p[2] > c->p[0] && c->p[3] > c->p[1];
+        i->p1[0] = has_uv ? c->p[0] : 0.0f;
+        i->p1[1] = has_uv ? c->p[1] : 0.0f;
+        i->p1[2] = has_uv ? c->p[2] : 1.0f;
+        i->p1[3] = has_uv ? c->p[3] : 1.0f;
         return keep && umber_has_image(g, c->ref);
+    }
     case UMBER_LENS:
         return fill_lens_instance(g, i, k, c, clip, frame, lenses, skip, turned, failed) && keep;
     default:
@@ -5013,6 +5174,7 @@ static umber_plan frame_plan(umber *g, const clear_fold *cf, const umber_record 
                              bool no_blur, bool split, uint32_t max_w, uint32_t max_h) {
     umber_plan plan = {
         .frame = r->frame,
+        .image_loss_generation = g->backend->image_loss_generation,
         .recording = r->recorded,
         .no_lenses = no_lenses,
         .no_blur = no_blur,
@@ -5204,7 +5366,8 @@ static bool plan_cache_matches(const plan_cache *pc, const umber *g, const umber
     return pc->valid && pc->h0 == h0 && pc->h1 == h1 && pc->cmd_count == frame->count && pc->clip_count == clip_n &&
            pc->lens_count == lens_n && pc->mat_count == mat_n && pc->pl_count == pl_n &&
            pc->clear_rgba == frame->clear && pc->has_studio == (frame->studio != NULL) && pc->atlas_gen == atlas_gen &&
-           pc->run_epoch == run_epoch && pc->images_gen == g->images_generation && pc->glass == g->glass &&
+           pc->run_epoch == run_epoch && pc->images_gen == g->images_generation &&
+           pc->image_loss_gen == g->backend->image_loss_generation && pc->glass == g->glass &&
            pc->text_optics.gamma == g->text_optics.gamma && pc->text_optics.contrast == g->text_optics.contrast &&
            pc->text_continuous == g->text_continuous && pc->text_quarter == g->text_quarter &&
            pc->faults == g->faults && pc->opt_disable == g->opt_disable && pc->max_w == max_w && pc->max_h == max_h &&
@@ -5260,6 +5423,7 @@ static void capture_plan_cache_candidate(live_plan_state *st, uint64_t h0, uint6
         .atlas_gen = atlas_gen,
         .run_epoch = run_epoch,
         .images_gen = g->images_generation,
+        .image_loss_gen = g->backend->image_loss_generation,
         .glass = g->glass,
         .text_optics = g->text_optics,
         .text_continuous = g->text_continuous,

@@ -172,6 +172,7 @@ typedef struct mzt_icon_decode_result {
     bool has_file_stat;
     bool ok;
     bool enoent;
+    bool is_opaque;
     bool is_sidecar;
     bool is_critical;
     uint64_t generation;

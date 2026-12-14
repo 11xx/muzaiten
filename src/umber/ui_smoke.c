@@ -2695,6 +2695,224 @@ done:
     return ok;
 }
 
+static bool smoke_umber_phase_b_volatile_images(mzt_renderer *rnd, const mzt_theme *th, const char *png_path) {
+    if (rnd == NULL || th == NULL || png_path == NULL || png_path[0] == '\0') return false;
+
+    const uint32_t slot_opaque = (uint32_t)MZT_IMG_COVER_MAX - 1U;
+    const uint32_t slot_trans = (uint32_t)MZT_IMG_COVER_MAX;
+    uint8_t red_px[16 * 16 * 4];
+    uint8_t green_px[16 * 16 * 4];
+    uint8_t semi_px[16 * 16 * 4];
+    for (int i = 0; i < 16 * 16; ++i) {
+        red_px[i * 4 + 0] = 220U;
+        red_px[i * 4 + 1] = 30U;
+        red_px[i * 4 + 2] = 20U;
+        red_px[i * 4 + 3] = 255U;
+
+        green_px[i * 4 + 0] = 20U;
+        green_px[i * 4 + 1] = 210U;
+        green_px[i * 4 + 2] = 40U;
+        green_px[i * 4 + 3] = 255U;
+
+        semi_px[i * 4 + 0] = 30U;
+        semi_px[i * 4 + 1] = 80U;
+        semi_px[i * 4 + 2] = 220U;
+        semi_px[i * 4 + 3] = 180U;
+    }
+
+    /* 1. Unknown flag bits are rejected cleanly without corrupting slots. */
+    if (mzt_renderer_set_image_ex(rnd, slot_opaque, 16, 16, red_px, 1U << 10) ||
+        mzt_renderer_set_cover_image_ex(rnd, slot_opaque, 16, 16, red_px, 1ULL, 1U << 10)) {
+        fprintf(stderr, "smoke-layout: phase-b failed to reject invalid image flags\n");
+        return false;
+    }
+
+    /* 2. Volatile cover uploads omit CPU mirrors and honor OPAQUE / TRANSPARENT hints. */
+    bool ok = false;
+    const uint8_t *mirror = NULL;
+    int iw = 0, ih = 0;
+    if (!mzt_renderer_set_cover_image_ex(rnd, slot_opaque, 16, 16, red_px, 101ULL,
+                                         (uint32_t)UMBER_IMAGE_VOLATILE | (uint32_t)UMBER_IMAGE_OPAQUE) ||
+        !mzt_renderer_set_cover_image_ex(rnd, slot_trans, 16, 16, semi_px, 102ULL,
+                                         (uint32_t)UMBER_IMAGE_VOLATILE | (uint32_t)UMBER_IMAGE_TRANSPARENT)) {
+        fprintf(stderr, "smoke-layout: phase-b volatile cover upload failed\n");
+        goto cleanup;
+    }
+    if (!mzt_renderer_get_image(rnd, slot_opaque, &iw, &ih, NULL) || iw != 16 || ih != 16 ||
+        mzt_renderer_get_image(rnd, slot_opaque, &iw, &ih, &mirror) ||
+        mzt_renderer_image_was_lost(rnd, slot_opaque) ||
+        !mzt_renderer_get_image(rnd, slot_trans, &iw, &ih, NULL) || iw != 16 || ih != 16 ||
+        mzt_renderer_get_image(rnd, slot_trans, &iw, &ih, &mirror) ||
+        mzt_renderer_image_was_lost(rnd, slot_trans)) {
+        fprintf(stderr, "smoke-layout: phase-b volatile cover metadata/mirror check failed\n");
+        goto cleanup;
+    }
+
+    /* 3. Same-size volatile in-place re-upload updates rendered pixels cleanly on CPU and Vulkan. */
+    if (!mzt_renderer_set_cover_image_ex(rnd, slot_opaque, 16, 16, green_px, 103ULL,
+                                         (uint32_t)UMBER_IMAGE_VOLATILE | (uint32_t)UMBER_IMAGE_OPAQUE)) {
+        fprintf(stderr, "smoke-layout: phase-b volatile in-place re-upload failed\n");
+        goto cleanup;
+    }
+    {
+        umber_command cmd;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.kind = UMBER_IMAGE;
+        cmd.element = 9001U;
+        cmd.x = 0.0f;
+        cmd.y = 0.0f;
+        cmd.w = 32.0f;
+        cmd.h = 32.0f;
+        cmd.colour = MZT_RGBA(255, 255, 255, 255);
+        cmd.ref = slot_opaque;
+        umber_frame fr;
+        memset(&fr, 0, sizeof(fr));
+        fr.commands = &cmd;
+        fr.count = 1U;
+        fr.clear = MZT_RGBA(0, 0, 0, 255);
+        const uint8_t *fb = NULL;
+        int fbw = 0, fbh = 0;
+        if (!mzt_renderer_draw_clean(rnd, &fr, true) ||
+            !mzt_renderer_captured_rgba(rnd, &fb, &fbw, &fbh) ||
+            fb == NULL || fbw < 32 || fbh < 32) {
+            fprintf(stderr, "smoke-layout: phase-b volatile draw/capture failed\n");
+            goto cleanup;
+        }
+        const uint8_t *p = fb + ((size_t)16 * (size_t)fbw + 16U) * 4U;
+        if (p[0] > 40U || p[1] < 180U || p[2] > 60U) {
+            fprintf(stderr, "smoke-layout: phase-b volatile re-upload pixel mismatch (%u,%u,%u,%u)\n",
+                    p[0], p[1], p[2], p[3]);
+            goto cleanup;
+        }
+    }
+
+    /* 4. On Vulkan, verify OPAQUE hint culls occluded fills while TRANSPARENT hint keeps them. */
+    if (mzt_renderer_is_vulkan_active(rnd) && mzt_renderer_host(rnd) == NULL) {
+        umber *vk = mzt_renderer_vk_core(rnd);
+        umber_backend *vkb = mzt_renderer_vk_backend(rnd);
+        if (vk == NULL || vkb == NULL ||
+            !umber_has_image(vk, slot_opaque) || umber_image_was_lost(vk, slot_opaque) ||
+            !umber_has_image(vk, slot_trans) || umber_image_was_lost(vk, slot_trans)) {
+            fprintf(stderr, "smoke-layout: phase-b vulkan image state check failed\n");
+            goto cleanup;
+        }
+        char vk_why[128] = "";
+        umber_target *ot = umber_offscreen_target(vkb, 128, 64, vk_why, sizeof(vk_why));
+        if (ot == NULL) {
+            fprintf(stderr, "smoke-layout: phase-b offscreen target failed (%s)\n", vk_why);
+            goto cleanup;
+        }
+        umber_command cmds[4];
+        memset(cmds, 0, sizeof(cmds));
+        cmds[0].kind = UMBER_FILL;
+        cmds[0].element = 1U;
+        cmds[0].x = 0.0f; cmds[0].y = 0.0f; cmds[0].w = 32.0f; cmds[0].h = 32.0f;
+        cmds[0].colour = MZT_RGBA(200, 10, 10, 255);
+        cmds[1].kind = UMBER_IMAGE;
+        cmds[1].element = 2U;
+        cmds[1].x = 0.0f; cmds[1].y = 0.0f; cmds[1].w = 32.0f; cmds[1].h = 32.0f;
+        cmds[1].colour = MZT_RGBA(255, 255, 255, 255);
+        cmds[1].ref = slot_opaque;
+        cmds[2].kind = UMBER_FILL;
+        cmds[2].element = 3U;
+        cmds[2].x = 48.0f; cmds[2].y = 0.0f; cmds[2].w = 32.0f; cmds[2].h = 32.0f;
+        cmds[2].colour = MZT_RGBA(200, 10, 10, 255);
+        cmds[3].kind = UMBER_IMAGE;
+        cmds[3].element = 4U;
+        cmds[3].x = 48.0f; cmds[3].y = 0.0f; cmds[3].w = 32.0f; cmds[3].h = 32.0f;
+        cmds[3].colour = MZT_RGBA(255, 255, 255, 255);
+        cmds[3].ref = slot_trans;
+
+        umber_frame fr;
+        memset(&fr, 0, sizeof(fr));
+        fr.commands = cmds;
+        fr.count = 4U;
+        fr.clear = MZT_RGBA(0, 0, 0, 255);
+        umber_record rec;
+        memset(&rec, 0, sizeof(rec));
+        umber_recording(vk, UMBER_RECORD_KINDS);
+        bool drew = umber_draw(vk, ot, &fr, &rec) != 0 && umber_finish(vk, &rec) != 0;
+        umber_forget_record(vk, &rec);
+        umber_target_close(ot);
+        mzt_renderer_sync_studio_recording(rnd);
+        if (!drew || rec.kind_instances[UMBER_STAT_FILL] != 1U) {
+            fprintf(stderr, "smoke-layout: phase-b vulkan opaque/transparent culling check failed "
+                    "(drew=%d fills=%u)\n", drew ? 1 : 0, rec.kind_instances[UMBER_STAT_FILL]);
+            goto cleanup;
+        }
+    }
+
+    /* 5. Static UI icons remain non-volatile with a retained CPU mirror. */
+    mirror = NULL;
+    if (!mzt_renderer_get_image(rnd, MZT_IMG_NAV_QUEUE, &iw, &ih, &mirror) ||
+        mirror == NULL || iw <= 0 || ih <= 0 ||
+        mzt_renderer_image_was_lost(rnd, MZT_IMG_NAV_QUEUE)) {
+        fprintf(stderr, "smoke-layout: phase-b static icon non-volatile mirror check failed\n");
+        goto cleanup;
+    }
+
+    /* 6. Cover LRU & placeholder pool detect lost/dropped volatile slots and re-upload cleanly. */
+    {
+        static const uint8_t ph_sq[25] = {
+            0x29U, 0xF8U, 0x01U, 0x07U, 0x00U, 0x49U, 0x64U, 0x56U, 0x43U, 0x60U, 0x36U, 0x77U, 0x05U,
+            0x48U, 0x25U, 0x47U, 0x39U, 0x65U, 0x85U, 0x2AU, 0xF3U, 0x0CU, 0x96U, 0x04U, 0xFFU,
+        };
+        mzt_icon_bank bank;
+        mzt_icon_bank_init(&bank);
+        mzt_icon_bank_set_sync_decode(&bank, true);
+
+        uint32_t cslot1 = mzt_icon_bank_resolve_png_file_sized(&bank, rnd, th, png_path, 64, NULL, NULL, NULL);
+        bool cover_ok = cslot1 >= (uint32_t)MZT_IMG_COVER_BASE && cslot1 <= (uint32_t)MZT_IMG_COVER_MAX &&
+                        mzt_renderer_get_image(rnd, cslot1, &iw, &ih, NULL) &&
+                        !mzt_renderer_get_image(rnd, cslot1, &iw, &ih, &mirror) &&
+                        !mzt_renderer_image_was_lost(rnd, cslot1);
+        if (cover_ok) {
+            mzt_renderer_drop_image(rnd, cslot1);
+            bool dropped = !mzt_renderer_get_image(rnd, cslot1, NULL, NULL, NULL);
+            uint32_t cslot2 = mzt_icon_bank_resolve_png_file_sized(&bank, rnd, th, png_path, 64, NULL, NULL, NULL);
+            cover_ok = dropped &&
+                       cslot2 >= (uint32_t)MZT_IMG_COVER_BASE && cslot2 <= (uint32_t)MZT_IMG_COVER_MAX &&
+                       mzt_renderer_get_image(rnd, cslot2, &iw, &ih, NULL) &&
+                       !mzt_renderer_get_image(rnd, cslot2, &iw, &ih, &mirror);
+            if (cslot2 >= (uint32_t)MZT_IMG_COVER_BASE && cslot2 <= (uint32_t)MZT_IMG_COVER_MAX) {
+                mzt_renderer_drop_image(rnd, cslot2);
+            }
+        }
+
+        uint32_t pslot1 = mzt_icon_bank_resolve_placeholder(&bank, rnd, ph_sq, sizeof(ph_sq));
+        int rw = 0, rh = 0;
+        uint8_t *rehyd = mzt_icon_bank_rehydrate_cover_rgba(&bank, pslot1, &rw, &rh);
+        bool ph_ok = pslot1 >= (uint32_t)MZT_IMG_PLACEHOLDER_BASE && pslot1 <= (uint32_t)MZT_IMG_PLACEHOLDER_MAX &&
+                     mzt_renderer_get_image(rnd, pslot1, &iw, &ih, NULL) && iw == 32 && ih == 32 &&
+                     !mzt_renderer_get_image(rnd, pslot1, &iw, &ih, &mirror) &&
+                     !mzt_renderer_image_was_lost(rnd, pslot1) &&
+                     rehyd != NULL && rw == 32 && rh == 32;
+        free(rehyd);
+        if (ph_ok) {
+            mzt_renderer_drop_image(rnd, pslot1);
+            bool dropped = !mzt_renderer_get_image(rnd, pslot1, NULL, NULL, NULL);
+            uint32_t pslot2 = mzt_icon_bank_resolve_placeholder(&bank, rnd, ph_sq, sizeof(ph_sq));
+            ph_ok = dropped && pslot2 == pslot1 &&
+                    mzt_renderer_get_image(rnd, pslot2, &iw, &ih, NULL) && iw == 32 && ih == 32 &&
+                    !mzt_renderer_get_image(rnd, pslot2, &iw, &ih, &mirror);
+            mzt_renderer_drop_image(rnd, pslot2);
+        }
+
+        mzt_icon_bank_destroy(&bank);
+        if (!cover_ok || !ph_ok) {
+            fprintf(stderr, "smoke-layout: phase-b volatile cover/placeholder recovery failed "
+                    "(cover_ok=%d ph_ok=%d)\n", cover_ok ? 1 : 0, ph_ok ? 1 : 0);
+            goto cleanup;
+        }
+    }
+
+    ok = true;
+cleanup:
+    mzt_renderer_drop_image(rnd, slot_opaque);
+    mzt_renderer_drop_image(rnd, slot_trans);
+    return ok;
+}
+
 static void smoke_drain_scroll(mzt_ui *ui, double now_ms) {
     for (int i = 1; i <= 30; ++i) (void)mzt_ui_tick(ui, now_ms + (double)i * 16.0);
 }
@@ -11673,16 +11891,18 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
             bool got_t = mzt_renderer_get_image(rnd, thumb_slot, &tw8, &th8, NULL);
             bool got_c = mzt_renderer_get_image(rnd, card_slot, &cw8, &ch8, NULL);
             bool stat_after_ok = (stat(pin8_png, &st_after) == 0);
+            bool phase_b_ok = smoke_umber_phase_b_volatile_images(rnd, ui->theme, pin8_png);
             mzt_icon_bank_destroy(&tb8);
             (void)remove(pin8_png);
             if (!stat_ok || !stat_after_ok || st_before.st_size != st_after.st_size ||
                 !got_t || !got_c || thumb_slot == card_slot ||
                 tw8 > 32 || th8 > 32 || (tw8 != 32 && th8 != 32) ||
-                (cw8 != 256 && ch8 != 256)) {
-                fprintf(stderr, "smoke-layout: pin8 area-downsampled tiers failed "
-                        "(slots=%u/%u thumb=%dx%d card=%dx%d sz=%lld/%lld)\n",
+                (cw8 != 256 && ch8 != 256) || !phase_b_ok) {
+                fprintf(stderr, "smoke-layout: pin8 area-downsampled tiers / phase-b volatile failed "
+                        "(slots=%u/%u thumb=%dx%d card=%dx%d sz=%lld/%lld phase_b=%d)\n",
                         thumb_slot, card_slot, tw8, th8, cw8, ch8,
-                        (long long)st_before.st_size, (long long)st_after.st_size);
+                        (long long)st_before.st_size, (long long)st_after.st_size,
+                        phase_b_ok ? 1 : 0);
                 return false;
             }
         }

@@ -265,6 +265,12 @@ typedef struct pending {
     uint32_t slot;
     uint32_t page;
     VkDeviceSize offset;
+    int x;
+    int y;
+    int w;
+    int h;
+    bool in_place;
+    VkImageLayout prev_layout;
 } pending;
 
 typedef struct retired {
@@ -640,9 +646,13 @@ struct vk {
     target *targets;
     struct {
         uint8_t *rgba;
+        void (*free_fn)(void *ctx, uint8_t *rgba);
+        void *free_ctx;
         int w;
         int h;
     } kept[UMBER_IMAGES + 1];
+    bool volatile_image[UMBER_IMAGES + 1];
+    bool image_lost[UMBER_IMAGES + 1];
     bool evicted[UMBER_IMAGES + 1];
     bool reclaim_kept[UMBER_IMAGES + 1];
     uint32_t evicted_count;
@@ -4280,6 +4290,7 @@ static bool plan_needs_rebuild(const vk *v, const umber_plan *plan) {
     }
     return v->base.no_lenses != plan->no_lenses || v->base.no_blur != plan->no_blur ||
            v->base.split_pipelines != plan->split_pipelines || !takes_fit_lenses(v, plan->ops, plan->op_count) ||
+           v->base.image_loss_generation != plan->image_loss_generation ||
            (plan->max_render_width != 0 && v->base.max_render_width != plan->max_render_width) ||
            (plan->max_render_height != 0 && v->base.max_render_height != plan->max_render_height);
 }
@@ -7370,8 +7381,8 @@ static int unsubmit(vk *v, lane *l, target *t, slot *r, const unsubmitted *u, bo
     memset(r->lens_cache, 0, sizeof r->lens_cache);
     v->lens_fp_valid = false;
     v->taken_back_latest = u->taken_back_latest;
-    for (uint32_t i = 0; i < r->done_count; i++) {
-        v->textures[r->done[i].slot].layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    for (uint32_t i = r->done_count; i-- > 0;) {
+        v->textures[r->done[i].slot].layout = r->done[i].prev_layout;
         v->taken_back[r->done[i].slot] = 0;
     }
     if (r->done_count > 0) {
@@ -7472,14 +7483,15 @@ static bool carry(vk *v, int lane_number, const umber_plan *plan, image_ref_set 
         snprintf(v->error, sizeof v->error, "the frame's uploads: no memory");
         return false;
     }
-    for (uint32_t i = 0; i < v->pending_count;) {
-        if (!image_ref_has(refs, v->pending[i].slot)) {
-            i++;
-            continue;
+    uint32_t keep = 0;
+    for (uint32_t i = 0; i < v->pending_count; i++) {
+        if (image_ref_has(refs, v->pending[i].slot)) {
+            (*taken)[(*count)++] = v->pending[i];
+        } else {
+            v->pending[keep++] = v->pending[i];
         }
-        (*taken)[(*count)++] = v->pending[i];
-        v->pending[i] = v->pending[--v->pending_count];
     }
+    v->pending_count = keep;
     return true;
 }
 
@@ -8375,12 +8387,18 @@ static void record_frame_uploads(vk *v, lane *l, slot *r, bool back, bool passes
     stamp(v, r, passes ? "upload" : NULL, 0);
     for (uint32_t i = 0; i < carried_count; i++) {
         image *im = &v->textures[carried[i].slot];
-        move(v, r->cmd, im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_NONE, 0,
+        carried[i].prev_layout = im->layout;
+        bool first = im->layout == VK_IMAGE_LAYOUT_UNDEFINED;
+        move(v, r->cmd, im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+             first ? VK_PIPELINE_STAGE_2_NONE : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+             first ? 0 : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
              VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
         VkBufferImageCopy c = {
             .bufferOffset = carried[i].offset,
+            .bufferRowLength = (uint32_t)carried[i].w,
             .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-            .imageExtent = {(uint32_t)im->w, (uint32_t)im->h, 1},
+            .imageOffset = {carried[i].x, carried[i].y, 0},
+            .imageExtent = {(uint32_t)carried[i].w, (uint32_t)carried[i].h, 1},
         };
         vkCmdCopyBufferToImage(r->cmd, v->pages[carried[i].page].buf.buffer, im->image,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
@@ -9580,6 +9598,15 @@ static bool record_frame_present_and_capture(vk *v, target *t, slot *r, const um
     return check(v, vkEndCommandBuffer(r->cmd), "vkEndCommandBuffer");
 }
 
+static bool has_in_place_upload(const slot *r) {
+    for (uint32_t i = 0; i < r->done_count; i++) {
+        if (r->done[i].in_place) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool submit_frame(vk *v, lane *l, target *t, slot *r, int s, const umber_plan *plan, image_ref_set *refs,
                          bool back, bool window, bool direct, uint32_t swap, bool atlas_whole, bool did_capture) {
     VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = r->cmd};
@@ -9595,6 +9622,10 @@ static bool submit_frame(vk *v, lane *l, target *t, slot *r, int s, const umber_
         };
     }
     uint64_t after = back ? v->lanes[FRONT].submitted : waits_for_back(v, plan, refs);
+    if (!back && has_in_place_upload(r) && v->lanes[BACKGROUND].submitted > v->lanes[BACKGROUND].completed &&
+        v->lanes[BACKGROUND].submitted > after) {
+        after = v->lanes[BACKGROUND].submitted;
+    }
     if (after > 0) {
         waits[wait_count++] = (VkSemaphoreSubmitInfo){
             VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
@@ -9727,9 +9758,10 @@ static bool begin_frame_cmd(vk *v, slot *r) {
 }
 
 static uint64_t carried_image_bytes(const vk *v, const pending *carried, uint32_t count) {
+    (void)v;
     uint64_t bytes = 0;
     for (uint32_t i = 0; i < count; i++) {
-        bytes += (uint64_t)v->textures[carried[i].slot].w * (uint64_t)v->textures[carried[i].slot].h * 4;
+        bytes += (uint64_t)carried[i].w * (uint64_t)carried[i].h * 4u;
     }
     return bytes;
 }
@@ -10463,14 +10495,27 @@ const char *umber_vulkan_describe_target(umber_target *t) {
     return ((target *)t)->described;
 }
 
+static void release_rgba(uint8_t *rgba, void (*free_fn)(void *ctx, uint8_t *rgba), void *free_ctx) {
+    if (rgba == NULL) {
+        return;
+    }
+    if (free_fn != NULL) {
+        free_fn(free_ctx, rgba);
+    } else {
+        free(rgba);
+    }
+}
+
 static void forget_pending(vk *v, uint32_t slot_number) {
+    uint32_t keep = 0;
     for (uint32_t i = 0; i < v->pending_count; i++) {
         if (v->pending[i].slot == slot_number) {
             let_staging_go(v, &v->pending[i]);
-            v->pending[i] = v->pending[--v->pending_count];
-            return;
+        } else {
+            v->pending[keep++] = v->pending[i];
         }
     }
+    v->pending_count = keep;
 }
 
 static void evict(vk *v, uint32_t slot_number) {
@@ -10483,30 +10528,21 @@ static void evict(vk *v, uint32_t slot_number) {
     v->taken_back[slot_number] = 0;
 }
 
-static bool made_upload(vk *v, uint32_t slot_number);
-
-static bool upload(vk *v, uint32_t slot_number) {
-    uint32_t outer = v->uploading;
-    v->uploading = slot_number;
-    bool made = made_upload(v, slot_number);
-    v->uploading = outer;
-    return made;
+static void lose_volatile(vk *v, uint32_t slot_number) {
+    v->given_at[slot_number] = ++v->images_given;
+    v->volatile_image[slot_number] = false;
+    v->image_lost[slot_number] = true;
+    v->base.image_loss_generation++;
+    v->stale[slot_number] = (uint8_t)((1u << SLOTS) - 1);
+    v->stale_slots = (uint8_t)((1u << SLOTS) - 1);
+    v->taken_back[slot_number] = 0;
+    if (v->evicted[slot_number]) {
+        v->evicted[slot_number] = false;
+        v->evicted_count--;
+    }
 }
 
-static bool made_upload(vk *v, uint32_t slot_number) {
-    image *im = &v->textures[slot_number];
-    int w = v->kept[slot_number].w;
-    int h = v->kept[slot_number].h;
-    if (!image_fits(v, w, h) ||
-        !make_image_with_memory(v, im, w, h, VK_FORMAT_R8G8B8A8_UNORM,
-                                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, true)) {
-        return false;
-    }
-    pending staged = {.slot = slot_number};
-    if (!take_staging(v, &staged, (VkDeviceSize)w * (VkDeviceSize)h * 4)) {
-        free_image(v, im);
-        return false;
-    }
+static bool push_pending(vk *v, pending staged) {
     if (v->pending_count == v->pending_capacity) {
         uint32_t needed = 0;
         uint32_t capacity = 0;
@@ -10516,24 +10552,63 @@ static bool made_upload(vk *v, uint32_t slot_number) {
                   umber_base_mul_size((size_t)capacity, sizeof *v->pending, &bytes);
         pending *grown = ok ? realloc(v->pending, bytes) : NULL;
         if (grown == NULL) {
-            let_staging_go(v, &staged);
-            free_image(v, im);
             return starve(v, "the image's upload");
         }
         v->pending = grown;
         v->pending_capacity = capacity;
     }
     v->pending[v->pending_count++] = staged;
-    memcpy((uint8_t *)v->pages[staged.page].buf.mapped + staged.offset, v->kept[slot_number].rgba,
-           (size_t)w * (size_t)h * 4);
+    return true;
+}
+
+static bool made_upload_pixels(vk *v, uint32_t slot_number, int w, int h, const uint8_t *rgba, bool reuse) {
+    image *im = &v->textures[slot_number];
+    if (!reuse) {
+        if (!image_fits(v, w, h) ||
+            !make_image_with_memory(v, im, w, h, VK_FORMAT_R8G8B8A8_UNORM,
+                                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, true)) {
+            return false;
+        }
+    }
+    pending staged = {.slot = slot_number, .x = 0, .y = 0, .w = w, .h = h, .in_place = reuse};
+    VkDeviceSize bytes = (VkDeviceSize)w * (VkDeviceSize)h * 4u;
+    if (!take_staging(v, &staged, bytes)) {
+        if (!reuse) {
+            free_image(v, im);
+        }
+        return false;
+    }
+    if (!push_pending(v, staged)) {
+        let_staging_go(v, &staged);
+        if (!reuse) {
+            free_image(v, im);
+        }
+        return false;
+    }
+    memcpy((uint8_t *)v->pages[staged.page].buf.mapped + staged.offset, rgba, (size_t)bytes);
     if (v->evicted[slot_number]) {
         v->evicted[slot_number] = false;
         v->evicted_count--;
     }
-    v->stale[slot_number] = (uint8_t)((1u << SLOTS) - 1);
-    v->stale_slots = (uint8_t)((1u << SLOTS) - 1);
-    v->taken_back[slot_number] = 0;
+    if (!reuse) {
+        v->stale[slot_number] = (uint8_t)((1u << SLOTS) - 1);
+        v->stale_slots = (uint8_t)((1u << SLOTS) - 1);
+        v->taken_back[slot_number] = 0;
+    }
     return true;
+}
+
+static bool upload_pixels(vk *v, uint32_t slot_number, int w, int h, const uint8_t *rgba, bool reuse) {
+    uint32_t outer = v->uploading;
+    v->uploading = slot_number;
+    bool made = made_upload_pixels(v, slot_number, w, h, rgba, reuse);
+    v->uploading = outer;
+    return made;
+}
+
+static bool upload(vk *v, uint32_t slot_number) {
+    return upload_pixels(v, slot_number, v->kept[slot_number].w, v->kept[slot_number].h, v->kept[slot_number].rgba,
+                         false);
 }
 
 static bool restore(vk *v, const umber_plan *plan) {
@@ -10555,8 +10630,10 @@ static bool restore(vk *v, const umber_plan *plan) {
 }
 
 static void forget_kept(vk *v, uint32_t slot_number) {
-    free(v->kept[slot_number].rgba);
+    release_rgba(v->kept[slot_number].rgba, v->kept[slot_number].free_fn, v->kept[slot_number].free_ctx);
     v->kept[slot_number].rgba = NULL;
+    v->kept[slot_number].free_fn = NULL;
+    v->kept[slot_number].free_ctx = NULL;
     v->kept[slot_number].w = 0;
     v->kept[slot_number].h = 0;
     if (v->evicted[slot_number]) {
@@ -10565,55 +10642,224 @@ static void forget_kept(vk *v, uint32_t slot_number) {
     }
 }
 
-static int op_image(umber_backend *b, uint32_t slot_number, int w, int h, const uint8_t *rgba) {
-    vk *v = (vk *)b;
-    entered(v);
-    v->given_at[slot_number] = ++v->images_given;
-    image *im = &v->textures[slot_number];
-    forget_pending(v, slot_number);
-    retire(v, im);
+static void drop_texture_slot(vk *v, uint32_t slot_number) {
+    retire(v, &v->textures[slot_number]);
     v->stale[slot_number] = (uint8_t)((1u << SLOTS) - 1);
     v->stale_slots = (uint8_t)((1u << SLOTS) - 1);
     v->taken_back[slot_number] = 0;
-    if (v->abandoned_device || !image_fits(v, w, h)) {
-        forget_kept(v, slot_number);
+}
+
+static int upload_volatile_image(vk *v, uint32_t slot_number, int w, int h, const uint8_t *rgba, bool take,
+                                 uint8_t *owned, void (*free_fn)(void *ctx, uint8_t *rgba), void *free_ctx,
+                                 bool reuse) {
+    forget_kept(v, slot_number);
+    v->volatile_image[slot_number] = false;
+    if (broken(v) && (!recover(v, NULL) || !image_fits(v, w, h))) {
+        if (reuse) {
+            drop_texture_slot(v, slot_number);
+        }
+        if (take) {
+            release_rgba(owned, free_fn, free_ctx);
+        }
         return 0;
     }
-    size_t pixels = (size_t)w * (size_t)h;
-    size_t bytes = pixels * 4;
-    size_t prev_pixels = (size_t)v->kept[slot_number].w * (size_t)v->kept[slot_number].h;
-    uint8_t *kept = prev_pixels == pixels ? v->kept[slot_number].rgba : NULL;
-    if (kept == NULL) {
-        forget_kept(v, slot_number);
-        kept = malloc(bytes);
-        if (kept == NULL) {
-            return starve(v, "the image's pixels");
-        }
+    bool ok = upload_pixels(v, slot_number, w, h, rgba, reuse);
+    if (take) {
+        release_rgba(owned, free_fn, free_ctx);
     }
-    memcpy(kept, rgba, bytes);
-    v->kept[slot_number].rgba = kept;
-    v->kept[slot_number].w = w;
-    v->kept[slot_number].h = h;
-    if (!broken(v) && upload(v, slot_number)) {
+    if (ok) {
+        v->volatile_image[slot_number] = true;
+        return 1;
+    }
+    if (reuse) {
+        drop_texture_slot(v, slot_number);
+    }
+    return 0;
+}
+
+static int upload_kept_image(vk *v, uint32_t slot_number, int w, int h, const uint8_t *rgba, bool take, uint8_t *owned,
+                             void (*free_fn)(void *ctx, uint8_t *rgba), void *free_ctx, bool reuse) {
+    v->volatile_image[slot_number] = false;
+    if (take) {
+        forget_kept(v, slot_number);
+        v->kept[slot_number].rgba = owned;
+        v->kept[slot_number].free_fn = free_fn;
+        v->kept[slot_number].free_ctx = free_ctx;
+        v->kept[slot_number].w = w;
+        v->kept[slot_number].h = h;
+    } else {
+        size_t pixels = (size_t)w * (size_t)h;
+        size_t bytes = pixels * 4u;
+        size_t prev_pixels = (size_t)v->kept[slot_number].w * (size_t)v->kept[slot_number].h;
+        uint8_t *kept =
+            prev_pixels == pixels && v->kept[slot_number].free_fn == NULL ? v->kept[slot_number].rgba : NULL;
+        if (kept == NULL) {
+            forget_kept(v, slot_number);
+            kept = malloc(bytes);
+            if (kept == NULL) {
+                if (reuse) {
+                    drop_texture_slot(v, slot_number);
+                }
+                return starve(v, "the image's pixels");
+            }
+        }
+        memcpy(kept, rgba, bytes);
+        v->kept[slot_number].rgba = kept;
+        v->kept[slot_number].free_fn = NULL;
+        v->kept[slot_number].free_ctx = NULL;
+        v->kept[slot_number].w = w;
+        v->kept[slot_number].h = h;
+    }
+    if (!broken(v) && upload_pixels(v, slot_number, w, h, v->kept[slot_number].rgba, reuse)) {
         return 1;
     }
     if (broken(v)) {
+        if (reuse) {
+            drop_texture_slot(v, slot_number);
+        }
         evict(v, slot_number);
         return 1;
+    }
+    if (reuse) {
+        drop_texture_slot(v, slot_number);
     }
     forget_kept(v, slot_number);
     return 0;
 }
 
+static int op_image_impl(vk *v, uint32_t slot_number, int w, int h, const uint8_t *rgba, bool take, uint8_t *owned,
+                         void (*free_fn)(void *ctx, uint8_t *rgba), void *free_ctx, uint32_t flags) {
+    entered(v);
+    v->given_at[slot_number] = ++v->images_given;
+    v->image_lost[slot_number] = false;
+    image *im = &v->textures[slot_number];
+    forget_pending(v, slot_number);
+    if (v->abandoned_device || !image_fits(v, w, h)) {
+        drop_texture_slot(v, slot_number);
+        v->volatile_image[slot_number] = false;
+        forget_kept(v, slot_number);
+        if (take) {
+            release_rgba(owned, free_fn, free_ctx);
+        }
+        return 0;
+    }
+    bool reuse = !broken(v) && im->image != VK_NULL_HANDLE && im->w == w && im->h == h;
+    if (!reuse) {
+        drop_texture_slot(v, slot_number);
+    }
+    if ((flags & UMBER_IMAGE_VOLATILE) != 0u) {
+        return upload_volatile_image(v, slot_number, w, h, rgba, take, owned, free_fn, free_ctx, reuse);
+    }
+    return upload_kept_image(v, slot_number, w, h, rgba, take, owned, free_fn, free_ctx, reuse);
+}
+
+static int op_image_ex(umber_backend *b, uint32_t slot_number, int w, int h, const uint8_t *rgba, uint32_t flags) {
+    return op_image_impl((vk *)b, slot_number, w, h, rgba, false, NULL, NULL, NULL, flags);
+}
+
+static int op_image(umber_backend *b, uint32_t slot_number, int w, int h, const uint8_t *rgba) {
+    return op_image_ex(b, slot_number, w, h, rgba, 0u);
+}
+
+static int op_image_take(umber_backend *b, uint32_t slot_number, int w, int h, uint8_t *rgba,
+                         void (*free_fn)(void *ctx, uint8_t *rgba), void *free_ctx, uint32_t flags) {
+    return op_image_impl((vk *)b, slot_number, w, h, rgba, true, rgba, free_fn, free_ctx, flags);
+}
+
+static void patch_kept_subrect(vk *v, uint32_t slot_number, int x, int y, int w, int h, const uint8_t *rgba) {
+    uint8_t *dst_base = v->kept[slot_number].rgba;
+    if (dst_base == NULL) {
+        return;
+    }
+    int full_w = v->kept[slot_number].w;
+    size_t row_bytes = (size_t)w * 4u;
+    for (int row = 0; row < h; row++) {
+        uint8_t *dst = dst_base + ((size_t)(y + row) * (size_t)full_w + (size_t)x) * 4u;
+        memcpy(dst, rgba + (size_t)row * row_bytes, row_bytes);
+    }
+}
+
+static bool stage_subrect(vk *v, uint32_t slot_number, int x, int y, int w, int h, const uint8_t *rgba) {
+    uint32_t outer = v->uploading;
+    v->uploading = slot_number;
+    pending staged = {.slot = slot_number, .x = x, .y = y, .w = w, .h = h, .in_place = true};
+    VkDeviceSize bytes = (VkDeviceSize)w * (VkDeviceSize)h * 4u;
+    bool ok = take_staging(v, &staged, bytes);
+    if (ok && !push_pending(v, staged)) {
+        let_staging_go(v, &staged);
+        ok = false;
+    }
+    v->uploading = outer;
+    if (ok) {
+        memcpy((uint8_t *)v->pages[staged.page].buf.mapped + staged.offset, rgba, (size_t)bytes);
+    }
+    return ok;
+}
+
+static int op_image_subrect(umber_backend *b, uint32_t slot_number, int x, int y, int w, int h, const uint8_t *rgba,
+                            uint32_t flags) {
+    (void)flags;
+    vk *v = (vk *)b;
+    entered(v);
+    if (v->abandoned_device) {
+        snprintf(v->error, sizeof v->error, "device was abandoned");
+        return 0;
+    }
+    if (v->image_lost[slot_number]) {
+        snprintf(v->error, sizeof v->error, "volatile image was lost");
+        return 0;
+    }
+    image *im = &v->textures[slot_number];
+    bool has_kept = v->kept[slot_number].rgba != NULL;
+    if (has_kept && (v->evicted[slot_number] || im->image == VK_NULL_HANDLE || broken(v))) {
+        if (x < 0 || y < 0 || w < 1 || h < 1 || x + w > v->kept[slot_number].w || y + h > v->kept[slot_number].h) {
+            snprintf(v->error, sizeof v->error, "subrect out of bounds");
+            return 0;
+        }
+        patch_kept_subrect(v, slot_number, x, y, w, h, rgba);
+        v->given_at[slot_number] = ++v->images_given;
+        if (im->image != VK_NULL_HANDLE && broken(v)) {
+            drop_texture_slot(v, slot_number);
+            evict(v, slot_number);
+        }
+        return 1;
+    }
+    if (broken(v) || im->image == VK_NULL_HANDLE) {
+        snprintf(v->error, sizeof v->error, "image slot is not resident");
+        return 0;
+    }
+    if (x < 0 || y < 0 || w < 1 || h < 1 || x + w > im->w || y + h > im->h) {
+        snprintf(v->error, sizeof v->error, "subrect out of bounds");
+        return 0;
+    }
+    if (!stage_subrect(v, slot_number, x, y, w, h, rgba)) {
+        if (has_kept && broken(v)) {
+            patch_kept_subrect(v, slot_number, x, y, w, h, rgba);
+            v->given_at[slot_number] = ++v->images_given;
+            drop_texture_slot(v, slot_number);
+            evict(v, slot_number);
+            return 1;
+        }
+        return 0;
+    }
+    patch_kept_subrect(v, slot_number, x, y, w, h, rgba);
+    v->given_at[slot_number] = ++v->images_given;
+    return 1;
+}
+
+static int op_image_lost(const umber_backend *b, uint32_t slot_number) {
+    const vk *v = (const vk *)b;
+    return slot_number >= 1u && slot_number <= UMBER_IMAGES && v->image_lost[slot_number];
+}
+
 static void op_drop_image(umber_backend *b, uint32_t slot_number) {
     vk *v = (vk *)b;
     v->given_at[slot_number] = ++v->images_given;
+    v->volatile_image[slot_number] = false;
+    v->image_lost[slot_number] = false;
     forget_pending(v, slot_number);
     forget_kept(v, slot_number);
-    retire(v, &v->textures[slot_number]);
-    v->stale[slot_number] = (uint8_t)((1u << SLOTS) - 1);
-    v->stale_slots = (uint8_t)((1u << SLOTS) - 1);
-    v->taken_back[slot_number] = 0;
+    drop_texture_slot(v, slot_number);
 }
 
 static void free_slot_lenses(vk *v, slot *r) {
@@ -10634,6 +10880,7 @@ static bool reclaim(vk *v) {
     uint64_t held = v->memory;
     uint32_t retired_before = v->retired_count;
     uint32_t evicted = v->evicted_count;
+    bool freed_volatile = false;
     VkResult idle = vkDeviceWaitIdle(v->device);
     if (idle == VK_ERROR_DEVICE_LOST) {
         check(v, idle, "vkDeviceWaitIdle");
@@ -10661,13 +10908,18 @@ static bool reclaim(vk *v) {
         }
         reclaim_presentation(v, true);
         for (uint32_t i = 1; i <= UMBER_IMAGES; i++) {
-            if (v->kept[i].rgba == NULL || v->textures[i].image == VK_NULL_HANDLE || v->reclaim_kept[i] ||
-                i == v->uploading) {
+            bool reclaimable = v->kept[i].rgba != NULL || v->volatile_image[i];
+            if (!reclaimable || v->textures[i].image == VK_NULL_HANDLE || v->reclaim_kept[i] || i == v->uploading) {
                 continue;
             }
             forget_pending(v, i);
             free_image(v, &v->textures[i]);
-            evict(v, i);
+            if (v->volatile_image[i]) {
+                lose_volatile(v, i);
+                freed_volatile = true;
+            } else {
+                evict(v, i);
+            }
         }
         for (uint32_t i = 0; i < v->page_count; i++) {
             if (v->pages[i].holders == 0 && &v->pages[i].buf != v->making_buffer) {
@@ -10681,7 +10933,8 @@ static bool reclaim(vk *v) {
         }
     }
     v->reclaiming = false;
-    return !v->lost && (v->memory < held || v->retired_count < retired_before || v->evicted_count > evicted);
+    return !v->lost &&
+           (v->memory < held || v->retired_count < retired_before || v->evicted_count > evicted || freed_volatile);
 }
 
 const char *umber_vulkan_retried(umber_backend *b) {
@@ -10930,6 +11183,22 @@ static void reset_pipeline_handles(vk *v) {
     v->empty_layout = VK_NULL_HANDLE;
 }
 
+static void reset_device_images(vk *v) {
+    for (uint32_t i = 1; i <= UMBER_IMAGES; i++) {
+        v->stale[i] = (uint8_t)((1u << SLOTS) - 1);
+        if (v->kept[i].rgba != NULL && !v->evicted[i]) {
+            v->evicted[i] = true;
+            v->evicted_count++;
+        } else if (v->volatile_image[i]) {
+            v->given_at[i] = ++v->images_given;
+            v->volatile_image[i] = false;
+            v->image_lost[i] = true;
+            v->base.image_loss_generation++;
+        }
+    }
+    v->stale_slots = (uint8_t)((1u << SLOTS) - 1);
+}
+
 static void reset_device_state(vk *v) {
     free(v->pages);
     free(v->pending);
@@ -11017,14 +11286,7 @@ static void reset_device_state(vk *v) {
     v->last = -1;
     v->lost = false;
     v->device_lost = false;
-    for (uint32_t i = 1; i <= UMBER_IMAGES; i++) {
-        v->stale[i] = (uint8_t)((1u << SLOTS) - 1);
-        if (v->kept[i].rgba != NULL && !v->evicted[i]) {
-            v->evicted[i] = true;
-            v->evicted_count++;
-        }
-    }
-    v->stale_slots = (uint8_t)((1u << SLOTS) - 1);
+    reset_device_images(v);
 }
 
 static void close_device(vk *v) {
@@ -11037,7 +11299,7 @@ static void op_destroy(umber_backend *b) {
     vk *v = (vk *)b;
     close_device(v);
     for (uint32_t i = 1; i <= UMBER_IMAGES; i++) {
-        free(v->kept[i].rgba);
+        forget_kept(v, i);
     }
     if (v->instance != VK_NULL_HANDLE && vkDestroyInstance != NULL && !v->abandoned_device) {
         if (v->messenger != VK_NULL_HANDLE) {
@@ -11073,6 +11335,10 @@ static int op_device_identity(umber_backend *b, umber_device_identity *out) {
 
 static const umber_backend_ops OPS = {
     .image = op_image,
+    .image_ex = op_image_ex,
+    .image_take = op_image_take,
+    .image_subrect = op_image_subrect,
+    .image_lost = op_image_lost,
     .drop_image = op_drop_image,
     .offscreen = op_offscreen,
     .resize = op_resize,

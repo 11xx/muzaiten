@@ -516,8 +516,12 @@ typedef struct mzt_renderer_image {
     int height;
     uint8_t *rgba;
     uint64_t version;
+    uint32_t flags;
     bool valid;
 } mzt_renderer_image;
+
+#define MZT_IMAGE_FLAG_MASK \
+    ((uint32_t)UMBER_IMAGE_OPAQUE | (uint32_t)UMBER_IMAGE_TRANSPARENT | (uint32_t)UMBER_IMAGE_VOLATILE)
 
 static inline bool is_cover_image_slot(uint32_t slot) {
     return slot >= (uint32_t)MZT_RENDERER_COVER_BASE &&
@@ -1039,12 +1043,13 @@ static void replay_images_to_vk(mzt_renderer *r) {
         const mzt_renderer_image *img = &r->images[s];
         if (!img->valid || img->width <= 0 || img->height <= 0) continue;
         if (img->rgba != NULL) {
-            (void)umber_image(r->vk_core, s, img->width, img->height, img->rgba);
-        } else if (is_cover_image_slot(s) && r->cover_rehydrate != NULL) {
+            (void)umber_image_ex(r->vk_core, s, img->width, img->height, img->rgba, img->flags);
+        } else if ((is_cover_image_slot(s) || (img->flags & (uint32_t)UMBER_IMAGE_VOLATILE) != 0U) &&
+                   r->cover_rehydrate != NULL) {
             int rw = 0, rh = 0;
             uint8_t *tmp = r->cover_rehydrate(r->cover_rehydrate_ctx, s, &rw, &rh);
             if (tmp != NULL && rw > 0 && rh > 0) {
-                (void)umber_image(r->vk_core, s, rw, rh, tmp);
+                (void)umber_image_ex(r->vk_core, s, rw, rh, tmp, img->flags);
             }
             free(tmp);
         }
@@ -1057,7 +1062,9 @@ void mzt_renderer_set_cover_rehydrator(mzt_renderer *r, mzt_cover_rehydrate_fn f
     r->cover_rehydrate_ctx = ctx;
 }
 
-static bool renderer_upload_slot_pixels(mzt_renderer *r, uint32_t slot, int w, int h, const uint8_t *rgba) {
+static bool renderer_upload_slot_pixels(mzt_renderer *r, uint32_t slot, int w, int h,
+                                        const uint8_t *rgba, uint32_t flags) {
+    if ((flags & ~MZT_IMAGE_FLAG_MASK) != 0U) return false;
     bool ok = true;
     if (r->host != NULL) {
         ush_status status = ush_host_set_image(r->host, slot, w, h, rgba);
@@ -1065,30 +1072,40 @@ static bool renderer_upload_slot_pixels(mzt_renderer *r, uint32_t slot, int w, i
         ok = status == USH_OK;
     } else {
         if (r->cpu != NULL) {
-            ok = umber_cpu_set_image(r->cpu, slot, w, h, rgba) && ok;
+            ok = umber_cpu_set_image_ex(r->cpu, slot, w, h, rgba, flags) && ok;
         }
         if (r->vk_active && r->vk_core != NULL) {
-            ok = (umber_image(r->vk_core, slot, w, h, rgba) != 0) && ok;
+            ok = (umber_image_ex(r->vk_core, slot, w, h, rgba, flags) != 0) && ok;
         }
     }
     return ok;
 }
 
-bool mzt_renderer_set_cover_image(mzt_renderer *r, uint32_t slot, int w, int h,
-                                  const uint8_t *rgba, uint64_t version) {
-    if (r == NULL || slot < 1U || slot > (uint32_t)MZT_RENDERER_MAX_IMAGES || w <= 0 || h <= 0 || rgba == NULL) {
+bool mzt_renderer_image_was_lost(const mzt_renderer *r, uint32_t slot) {
+    if (r == NULL || slot < 1U || slot > (uint32_t)MZT_RENDERER_MAX_IMAGES) return false;
+    if (r->host == NULL && r->vk_active && r->vk_core != NULL) {
+        return umber_image_was_lost(r->vk_core, slot) != 0;
+    }
+    return false;
+}
+
+bool mzt_renderer_set_cover_image_ex(mzt_renderer *r, uint32_t slot, int w, int h,
+                                     const uint8_t *rgba, uint64_t version, uint32_t flags) {
+    if (r == NULL || slot < 1U || slot > (uint32_t)MZT_RENDERER_MAX_IMAGES || w <= 0 || h <= 0 || rgba == NULL ||
+        (flags & ~MZT_IMAGE_FLAG_MASK) != 0U) {
         return false;
     }
     if (!is_cover_image_slot(slot)) {
-        return mzt_renderer_set_image(r, slot, w, h, rgba);
+        return mzt_renderer_set_image_ex(r, slot, w, h, rgba, flags);
     }
     if ((size_t)w > SIZE_MAX / 4U / (size_t)h) return false;
     mzt_renderer_image *image = &r->images[slot];
     if (image->valid && version != 0ULL && image->version == version &&
-        image->width == w && image->height == h) {
+        image->width == w && image->height == h && image->flags == flags &&
+        !mzt_renderer_image_was_lost(r, slot)) {
         return true;
     }
-    if (!renderer_upload_slot_pixels(r, slot, w, h, rgba)) {
+    if (!renderer_upload_slot_pixels(r, slot, w, h, rgba, flags)) {
         return false;
     }
     free(image->rgba);
@@ -1097,31 +1114,56 @@ bool mzt_renderer_set_cover_image(mzt_renderer *r, uint32_t slot, int w, int h,
         .height = h,
         .rgba = NULL,
         .version = version,
+        .flags = flags,
         .valid = true,
     };
     return true;
 }
 
-bool mzt_renderer_set_image(mzt_renderer *r, uint32_t slot, int w, int h, const uint8_t *rgba) {
-    if (r == NULL || slot < 1U || slot > (uint32_t)MZT_RENDERER_MAX_IMAGES || w <= 0 || h <= 0 || rgba == NULL) {
+bool mzt_renderer_set_cover_image(mzt_renderer *r, uint32_t slot, int w, int h,
+                                  const uint8_t *rgba, uint64_t version) {
+    return mzt_renderer_set_cover_image_ex(r, slot, w, h, rgba, version, (uint32_t)UMBER_IMAGE_VOLATILE);
+}
+
+bool mzt_renderer_set_image_ex(mzt_renderer *r, uint32_t slot, int w, int h,
+                               const uint8_t *rgba, uint32_t flags) {
+    if (r == NULL || slot < 1U || slot > (uint32_t)MZT_RENDERER_MAX_IMAGES || w <= 0 || h <= 0 || rgba == NULL ||
+        (flags & ~MZT_IMAGE_FLAG_MASK) != 0U) {
         return false;
     }
     if ((size_t)w > SIZE_MAX / 4U / (size_t)h) return false;
     if (is_cover_image_slot(slot)) {
         uint64_t next_ver = r->images[slot].version + 1ULL;
         if (next_ver == 0ULL) next_ver = 1ULL;
-        return mzt_renderer_set_cover_image(r, slot, w, h, rgba, next_ver);
+        return mzt_renderer_set_cover_image_ex(r, slot, w, h, rgba, next_ver, flags);
+    }
+    mzt_renderer_image *image = &r->images[slot];
+    if ((flags & (uint32_t)UMBER_IMAGE_VOLATILE) != 0U) {
+        if (!renderer_upload_slot_pixels(r, slot, w, h, rgba, flags)) {
+            return false;
+        }
+        uint64_t next_ver = image->version + 1ULL;
+        free(image->rgba);
+        *image = (mzt_renderer_image){
+            .width = w,
+            .height = h,
+            .rgba = NULL,
+            .version = next_ver,
+            .flags = flags,
+            .valid = true,
+        };
+        return true;
     }
     size_t bytes = (size_t)w * (size_t)h * 4U;
-    mzt_renderer_image *image = &r->images[slot];
     if (r->host != NULL && image->rgba != NULL && image->width == w && image->height == h &&
+        image->flags == flags && !mzt_renderer_image_was_lost(r, slot) &&
         memcmp(image->rgba, rgba, bytes) == 0) {
         return true;
     }
     uint8_t *copy = (uint8_t *)malloc(bytes);
     if (copy == NULL) return false;
     memcpy(copy, rgba, bytes);
-    bool ok = renderer_upload_slot_pixels(r, slot, w, h, copy);
+    bool ok = renderer_upload_slot_pixels(r, slot, w, h, copy, flags);
     if (!ok) {
         free(copy);
         return false;
@@ -1133,9 +1175,14 @@ bool mzt_renderer_set_image(mzt_renderer *r, uint32_t slot, int w, int h, const 
         .height = h,
         .rgba = copy,
         .version = next_ver,
+        .flags = flags,
         .valid = true,
     };
     return true;
+}
+
+bool mzt_renderer_set_image(mzt_renderer *r, uint32_t slot, int w, int h, const uint8_t *rgba) {
+    return mzt_renderer_set_image_ex(r, slot, w, h, rgba, 0U);
 }
 
 void mzt_renderer_drop_image(mzt_renderer *r, uint32_t slot) {
@@ -1153,6 +1200,7 @@ void mzt_renderer_drop_image(mzt_renderer *r, uint32_t slot) {
 bool mzt_renderer_get_image(const mzt_renderer *r, uint32_t slot,
                             int *out_w, int *out_h, const uint8_t **out_rgba) {
     if (r == NULL || slot < 1U || slot > (uint32_t)MZT_RENDERER_MAX_IMAGES) return false;
+    if (mzt_renderer_image_was_lost(r, slot)) return false;
     const mzt_renderer_image *img = &r->images[slot];
     if (!img->valid || img->width <= 0 || img->height <= 0) return false;
     if (out_rgba != NULL && img->rgba == NULL) return false;
@@ -2780,7 +2828,8 @@ bool mzt_renderer_save_umbf(const mzt_renderer *r, const umber_frame *frame,
                 cap_images[cap_image_count].height = img->height;
                 cap_images[cap_image_count].rgba = img->rgba;
                 cap_image_count++;
-            } else if (is_cover_image_slot(slot) && r->cover_rehydrate != NULL) {
+            } else if ((is_cover_image_slot(slot) || (img->flags & (uint32_t)UMBER_IMAGE_VOLATILE) != 0U) &&
+                       r->cover_rehydrate != NULL) {
                 int rw = 0, rh = 0;
                 uint8_t *tmp = r->cover_rehydrate(r->cover_rehydrate_ctx, slot, &rw, &rh);
                 if (tmp != NULL && rw > 0 && rh > 0) {

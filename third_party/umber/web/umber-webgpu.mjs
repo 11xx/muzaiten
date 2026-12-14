@@ -581,20 +581,46 @@ export class UmberWebGPU {
     if (too !== null) return this.failed(too);
     try {
       return this.scoped(`image ${slot}`, () => {
-        this.textures.get(slot)?.texture.destroy();
-        const texture = this.device.createTexture({
-          size: [w, h],
-          format: "rgba8unorm",
-          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-        });
+        const held = this.textures.get(slot);
+        let texture = held !== undefined && held.w === w && held.h === h ? held.texture : null;
+        let view = texture !== null ? held.view : null;
+        if (texture === null) {
+          held?.texture.destroy();
+          texture = this.device.createTexture({
+            size: [w, h],
+            format: "rgba8unorm",
+            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+          });
+          view = texture.createView();
+          this.textures.set(slot, { texture, view, bytes: w * h * 4, w, h });
+          this.invalidatePages(slot);
+        }
         this.device.queue.writeTexture(
           { texture },
           this.memory.buffer,
           { offset: rgba, bytesPerRow: w * 4, rowsPerImage: h },
           [w, h],
         );
-        this.textures.set(slot, { texture, view: texture.createView(), bytes: w * h * 4 });
-        this.invalidatePages(slot);
+        return 1;
+      });
+    } catch (e) {
+      return this.failed(String(e));
+    }
+  }
+
+  textureSubrectImport(slot, x, y, w, h, rgba) {
+    const held = this.textures.get(slot);
+    if (held === undefined || x < 0 || y < 0 || w < 1 || h < 1 || x + w > held.w || y + h > held.h) {
+      return this.failed(`image ${slot}: subrect out of bounds`);
+    }
+    try {
+      return this.scoped(`image ${slot} subrect`, () => {
+        this.device.queue.writeTexture(
+          { texture: held.texture, origin: [x, y, 0] },
+          this.memory.buffer,
+          { offset: rgba, bytesPerRow: w * 4, rowsPerImage: h },
+          [w, h],
+        );
         return 1;
       });
     } catch (e) {
@@ -731,6 +757,7 @@ export class UmberWebGPU {
       },
       destroy: () => g.release(),
       texture: (slot, w, h, rgba) => g.textureImport(slot, w, h, rgba),
+      texture_subrect: (slot, x, y, w, h, rgba) => g.textureSubrectImport(slot, x, y, w, h, rgba),
       drop: (slot) => {
         g.textures.get(slot)?.texture.destroy();
         g.textures.delete(slot);

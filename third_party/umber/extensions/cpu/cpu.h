@@ -36,6 +36,17 @@ umber_text_optics umber_cpu_text_optics_get(const umber_cpu *c);
 /* Uploads straight RGBA8 pixels into dynamic slot SLOT (1..UMBER_MAX_IMAGES), copying RGBA. */
 bool umber_cpu_set_image(umber_cpu *c, uint32_t slot, int w, int h, const uint8_t *rgba);
 
+/* Uploads straight RGBA8 pixels into dynamic slot SLOT with umber_image_flag hints. */
+bool umber_cpu_set_image_ex(umber_cpu *c, uint32_t slot, int w, int h, const uint8_t *rgba, uint32_t flags);
+
+/* Transfers ownership of caller-allocated RGBA into dynamic slot SLOT; frees via FREE_FN or free. */
+bool umber_cpu_set_image_take(umber_cpu *c, uint32_t slot, int w, int h, uint8_t *rgba,
+                              void (*free_fn)(void *ctx, uint8_t *rgba), void *free_ctx, uint32_t flags);
+
+/* Updates bounded sub-rectangle (X, Y, W, H) of resident dynamic slot SLOT with straight RGBA8. */
+bool umber_cpu_set_image_subrect(umber_cpu *c, uint32_t slot, int x, int y, int w, int h, const uint8_t *rgba,
+                                 uint32_t flags);
+
 /* Drops any image held in SLOT; safe on NULL or empty slots. */
 void umber_cpu_drop_image(umber_cpu *c, uint32_t slot);
 

@@ -410,8 +410,16 @@ static void draw_image(const umber_cpu *c, uint8_t *rgba, int w, int h, const um
     float cy = cmd->y + cmd->h * 0.5f;
     float hx = cmd->w * 0.5f;
     float hy = cmd->h * 0.5f;
-    float inv_w = (float)img->width / cmd->w;
-    float inv_h = (float)img->height / cmd->h;
+    bool has_uv = isfinite(cmd->p[0]) && isfinite(cmd->p[1]) && isfinite(cmd->p[2]) && isfinite(cmd->p[3]) &&
+                  cmd->p[2] > cmd->p[0] && cmd->p[3] > cmd->p[1];
+    float u0 = has_uv ? cmd->p[0] : 0.0f;
+    float v0 = has_uv ? cmd->p[1] : 0.0f;
+    float u_span = has_uv ? (cmd->p[2] - cmd->p[0]) : 1.0f;
+    float v_span = has_uv ? (cmd->p[3] - cmd->p[1]) : 1.0f;
+    float inv_w = ((float)img->width * u_span) / cmd->w;
+    float inv_h = ((float)img->height * v_span) / cmd->h;
+    float u_off = u0 * (float)img->width - 0.5f;
+    float v_off = v0 * (float)img->height - 0.5f;
     int max_ix = img->width - 1;
     int max_iy = img->height - 1;
     for (int y = y0; y < y1; y++) {
@@ -421,7 +429,7 @@ static void draw_image(const umber_cpu *c, uint8_t *rgba, int w, int h, const um
         if (y_cov <= 0.0f) {
             continue;
         }
-        float sy = cpu_clampf((py_abs - cmd->y) * inv_h - 0.5f, 0.0f, (float)max_iy);
+        float sy = cpu_clampf(v_off + (py_abs - cmd->y) * inv_h, 0.0f, (float)max_iy);
         int iy0 = (int)floorf(sy);
         int iy1 = iy0 < max_iy ? (iy0 + 1) : max_iy;
         uint32_t wy1 = (uint32_t)lroundf((sy - (float)iy0) * 256.0f);
@@ -438,7 +446,7 @@ static void draw_image(const umber_cpu *c, uint8_t *rgba, int w, int h, const um
                 continue;
             }
             uint32_t tex[4];
-            sample_bilinear_rgba(row0, row1, max_ix, (px_abs - cmd->x) * inv_w - 0.5f, wy0, wy1, tex);
+            sample_bilinear_rgba(row0, row1, max_ix, u_off + (px_abs - cmd->x) * inv_w, wy0, wy1, tex);
             if (tex[3] == 0u) {
                 continue;
             }
@@ -487,13 +495,46 @@ umber_cpu *umber_cpu_open(const umber_face *faces, int face_count, char *why, si
     return c;
 }
 
+static void release_cpu_rgba(uint8_t *rgba, void (*free_fn)(void *ctx, uint8_t *rgba), void *free_ctx) {
+    if (rgba == NULL) {
+        return;
+    }
+    if (free_fn != NULL) {
+        free_fn(free_ctx, rgba);
+    } else {
+        free(rgba);
+    }
+}
+
+static bool ensure_cpu_image_cap(umber_cpu *c, uint32_t slot) {
+    if (slot < c->image_cap) {
+        return true;
+    }
+    uint32_t new_cap = c->image_cap == 0u ? 64u : c->image_cap;
+    while (new_cap <= slot) {
+        new_cap =
+            new_cap <= ((uint32_t)UMBER_MAX_IMAGES + 1u) / 2u ? (new_cap * 2u) : ((uint32_t)UMBER_MAX_IMAGES + 1u);
+    }
+    if (new_cap > (uint32_t)UMBER_MAX_IMAGES + 1u) {
+        new_cap = (uint32_t)UMBER_MAX_IMAGES + 1u;
+    }
+    cpu_image_entry *grown = realloc(c->images, (size_t)new_cap * sizeof *grown);
+    if (grown == NULL) {
+        return false;
+    }
+    memset(grown + c->image_cap, 0, (size_t)(new_cap - c->image_cap) * sizeof *grown);
+    c->images = grown;
+    c->image_cap = new_cap;
+    return true;
+}
+
 void umber_cpu_close(umber_cpu *c) {
     if (c == NULL) {
         return;
     }
     if (c->images != NULL) {
         for (uint32_t i = 0u; i < c->image_cap; i++) {
-            free(c->images[i].rgba);
+            release_cpu_rgba(c->images[i].rgba, c->images[i].free_fn, c->images[i].free_ctx);
         }
         free(c->images);
     }
@@ -518,40 +559,68 @@ umber_text_optics umber_cpu_text_optics_get(const umber_cpu *c) {
     return c != NULL ? c->text_optics : umber_text_optics_default();
 }
 
-bool umber_cpu_set_image(umber_cpu *c, uint32_t slot, int w, int h, const uint8_t *rgba) {
-    if (c == NULL || slot < 1u || slot > (uint32_t)UMBER_MAX_IMAGES || w <= 0 || h <= 0 || rgba == NULL) {
+static const uint32_t CPU_IMAGE_FLAG_MASK = UMBER_IMAGE_OPAQUE | UMBER_IMAGE_TRANSPARENT | UMBER_IMAGE_VOLATILE;
+
+bool umber_cpu_set_image_ex(umber_cpu *c, uint32_t slot, int w, int h, const uint8_t *rgba, uint32_t flags) {
+    if (c == NULL || slot < 1u || slot > (uint32_t)UMBER_MAX_IMAGES || w <= 0 || h <= 0 || rgba == NULL ||
+        (flags & ~CPU_IMAGE_FLAG_MASK) != 0u) {
         return false;
     }
     if ((size_t)w > SIZE_MAX / 4u / (size_t)h) {
         return false;
     }
     size_t bytes = (size_t)w * (size_t)h * 4u;
-    if (slot >= c->image_cap) {
-        uint32_t new_cap = c->image_cap == 0u ? 64u : c->image_cap;
-        while (new_cap <= slot) {
-            new_cap =
-                new_cap <= ((uint32_t)UMBER_MAX_IMAGES + 1u) / 2u ? (new_cap * 2u) : ((uint32_t)UMBER_MAX_IMAGES + 1u);
-        }
-        if (new_cap > (uint32_t)UMBER_MAX_IMAGES + 1u) {
-            new_cap = (uint32_t)UMBER_MAX_IMAGES + 1u;
-        }
-        cpu_image_entry *grown = realloc(c->images, (size_t)new_cap * sizeof *grown);
-        if (grown == NULL) {
-            return false;
-        }
-        memset(grown + c->image_cap, 0, (size_t)(new_cap - c->image_cap) * sizeof *grown);
-        c->images = grown;
-        c->image_cap = new_cap;
+    if (!ensure_cpu_image_cap(c, slot)) {
+        return false;
+    }
+    cpu_image_entry *ent = &c->images[slot];
+    if (ent->rgba != NULL && ent->width == w && ent->height == h && ent->free_fn == NULL) {
+        memcpy(ent->rgba, rgba, bytes);
+        return true;
     }
     uint8_t *copy = malloc(bytes);
     if (copy == NULL) {
         return false;
     }
     memcpy(copy, rgba, bytes);
-    free(c->images[slot].rgba);
-    c->images[slot].rgba = copy;
-    c->images[slot].width = w;
-    c->images[slot].height = h;
+    release_cpu_rgba(ent->rgba, ent->free_fn, ent->free_ctx);
+    *ent = (cpu_image_entry){.width = w, .height = h, .rgba = copy};
+    return true;
+}
+
+bool umber_cpu_set_image(umber_cpu *c, uint32_t slot, int w, int h, const uint8_t *rgba) {
+    return umber_cpu_set_image_ex(c, slot, w, h, rgba, 0u);
+}
+
+bool umber_cpu_set_image_take(umber_cpu *c, uint32_t slot, int w, int h, uint8_t *rgba,
+                              void (*free_fn)(void *ctx, uint8_t *rgba), void *free_ctx, uint32_t flags) {
+    if (c == NULL || slot < 1u || slot > (uint32_t)UMBER_MAX_IMAGES || w <= 0 || h <= 0 || rgba == NULL ||
+        (flags & ~CPU_IMAGE_FLAG_MASK) != 0u || (size_t)w > SIZE_MAX / 4u / (size_t)h ||
+        !ensure_cpu_image_cap(c, slot)) {
+        release_cpu_rgba(rgba, free_fn, free_ctx);
+        return false;
+    }
+    cpu_image_entry *ent = &c->images[slot];
+    release_cpu_rgba(ent->rgba, ent->free_fn, ent->free_ctx);
+    *ent = (cpu_image_entry){.width = w, .height = h, .rgba = rgba, .free_fn = free_fn, .free_ctx = free_ctx};
+    return true;
+}
+
+bool umber_cpu_set_image_subrect(umber_cpu *c, uint32_t slot, int x, int y, int w, int h, const uint8_t *rgba,
+                                 uint32_t flags) {
+    if (c == NULL || slot < 1u || slot >= c->image_cap || rgba == NULL || (flags & ~CPU_IMAGE_FLAG_MASK) != 0u) {
+        return false;
+    }
+    cpu_image_entry *ent = &c->images[slot];
+    if (ent->rgba == NULL || x < 0 || y < 0 || w <= 0 || h <= 0 || (int64_t)x + (int64_t)w > (int64_t)ent->width ||
+        (int64_t)y + (int64_t)h > (int64_t)ent->height) {
+        return false;
+    }
+    size_t row_bytes = (size_t)w * 4u;
+    for (int row = 0; row < h; row++) {
+        uint8_t *dst = ent->rgba + ((size_t)(y + row) * (size_t)ent->width + (size_t)x) * 4u;
+        memcpy(dst, rgba + (size_t)row * row_bytes, row_bytes);
+    }
     return true;
 }
 
@@ -559,7 +628,7 @@ void umber_cpu_drop_image(umber_cpu *c, uint32_t slot) {
     if (c == NULL || slot < 1u || slot >= c->image_cap) {
         return;
     }
-    free(c->images[slot].rgba);
+    release_cpu_rgba(c->images[slot].rgba, c->images[slot].free_fn, c->images[slot].free_ctx);
     c->images[slot] = (cpu_image_entry){0};
 }
 

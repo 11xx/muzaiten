@@ -148,21 +148,34 @@ bool mzt_renderer_draw_for_geometry(mzt_renderer *r, const umber_frame *frame,
 bool mzt_renderer_draw_clean(mzt_renderer *r, const umber_frame *frame, bool capture);
 
 /* Uploads straight-RGBA8 image to slot (1..MZT_RENDERER_MAX_IMAGES) on CPU & Vulkan.
- * Non-cover slots keep a CPU mirror for replay & UMBF; cover slots omit the CPU mirror
- * and rely on the registered cover rehydrator for rare replay or UMBF capture. */
+ * Non-volatile non-cover slots keep a CPU mirror for replay & UMBF; cover slots and
+ * UMBER_IMAGE_VOLATILE slots omit the CPU mirror and rely on the registered rehydrator
+ * or caller re-upload on loss. */
 bool mzt_renderer_set_image(mzt_renderer *r, uint32_t slot, int w, int h, const uint8_t *rgba);
+
+/* Uploads straight-RGBA8 image to slot with umber_image_flag hints (0 matches mzt_renderer_set_image). */
+bool mzt_renderer_set_image_ex(mzt_renderer *r, uint32_t slot, int w, int h,
+                               const uint8_t *rgba, uint32_t flags);
 
 /* Uploads a cover-slot RGBA8 image without keeping a CPU mirror, using O(1) version dedup. */
 bool mzt_renderer_set_cover_image(mzt_renderer *r, uint32_t slot, int w, int h,
                                   const uint8_t *rgba, uint64_t version);
 
+/* Uploads a cover-slot RGBA8 image with umber_image_flag hints and O(1) version dedup. */
+bool mzt_renderer_set_cover_image_ex(mzt_renderer *r, uint32_t slot, int w, int h,
+                                     const uint8_t *rgba, uint64_t version, uint32_t flags);
+
+/* Returns true if volatile slot SLOT was dropped by Vulkan on VRAM reclaim or device reset. */
+bool mzt_renderer_image_was_lost(const mzt_renderer *r, uint32_t slot);
+
 /* Drops an uploaded image slot from host/CPU/Vulkan and clears renderer metadata. */
 void mzt_renderer_drop_image(mzt_renderer *r, uint32_t slot);
 
-/* Registers on-demand cover RGBA rehydration for backend replay and UMBF capture. */
+/* Registers on-demand cover/placeholder RGBA rehydration for backend replay and UMBF capture. */
 void mzt_renderer_set_cover_rehydrator(mzt_renderer *r, mzt_cover_rehydrate_fn fn, void *ctx);
 
-/* Read-only inspection of the image metadata (and CPU mirror RGBA for non-cover slots). */
+/* Read-only inspection of the image metadata (and CPU mirror RGBA for non-volatile slots).
+ * Returns false if SLOT is empty or was reported lost via mzt_renderer_image_was_lost(). */
 bool mzt_renderer_get_image(const mzt_renderer *r, uint32_t slot,
                             int *out_w, int *out_h, const uint8_t **out_rgba);
 

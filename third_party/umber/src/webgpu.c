@@ -154,6 +154,7 @@ IMPORT(lenses) int wg_lenses(char *why, size_t why_size);
 IMPORT(max_side) uint32_t wg_max_side(void);
 IMPORT(cache_id) void wg_cache_id(char *out, size_t size);
 IMPORT(texture) int wg_texture(uint32_t slot, int w, int h, const uint8_t *rgba);
+IMPORT(texture_subrect) int wg_texture_subrect(uint32_t slot, int x, int y, int w, int h, const uint8_t *rgba);
 IMPORT(drop) void wg_drop(uint32_t slot);
 IMPORT(target) int wg_target(uint32_t id, int w, int h);
 IMPORT(close_target) void wg_close_target(uint32_t id);
@@ -259,6 +260,41 @@ static int op_image(umber_backend *b, uint32_t slot, int width, int height, cons
     }
     w->image_bytes += (uint64_t)width * (uint64_t)height * 4;
     return 1;
+}
+
+static int op_image_ex(umber_backend *b, uint32_t slot, int width, int height, const uint8_t *rgba, uint32_t flags) {
+    (void)flags;
+    return op_image(b, slot, width, height, rgba);
+}
+
+static int op_image_take(umber_backend *b, uint32_t slot, int width, int height, uint8_t *rgba,
+                         void (*free_fn)(void *ctx, uint8_t *rgba), void *free_ctx, uint32_t flags) {
+    int ok = op_image_ex(b, slot, width, height, rgba, flags);
+    if (rgba != NULL) {
+        if (free_fn != NULL) {
+            free_fn(free_ctx, rgba);
+        } else {
+            free(rgba);
+        }
+    }
+    return ok;
+}
+
+static int op_image_subrect(umber_backend *b, uint32_t slot, int x, int y, int width, int height, const uint8_t *rgba,
+                            uint32_t flags) {
+    (void)flags;
+    wg *w = (wg *)b;
+    if (!wg_texture_subrect(slot, x, y, width, height, rgba)) {
+        return failed(w, "the image's subrect");
+    }
+    w->image_bytes += (uint64_t)width * (uint64_t)height * 4;
+    return 1;
+}
+
+static int op_image_lost(const umber_backend *b, uint32_t slot) {
+    (void)b;
+    (void)slot;
+    return 0;
 }
 
 static void op_drop_image(umber_backend *b, uint32_t slot) {
@@ -935,6 +971,10 @@ static void op_destroy(umber_backend *b) {
 
 static const umber_backend_ops OPS = {
     .image = op_image,
+    .image_ex = op_image_ex,
+    .image_take = op_image_take,
+    .image_subrect = op_image_subrect,
+    .image_lost = op_image_lost,
     .drop_image = op_drop_image,
     .offscreen = op_offscreen,
     .resize = op_resize,
