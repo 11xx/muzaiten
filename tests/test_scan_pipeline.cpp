@@ -44,6 +44,7 @@ private slots:
     void placeholderChunksFollowEnumeration();
     void finishedWaitsForMissingRelease();
     void directoryExclusionsSkipTrashCustomGlobsUnreadableAndRetire();
+    void failedPlacementUnchangedSignatureRetryPolicy();
 
 private:
     static void writeWav(const QString &path, int sampleRate, int bitsPerSample, int channels, int frames);
@@ -819,6 +820,115 @@ void ScanPipelineTest::directoryExclusionsSkipTrashCustomGlobsUnreadableAndRetir
         QVERIFY(fps.contains(keepWav));
         QVERIFY(!fps.contains(trashUidWav));
     }
+}
+
+void ScanPipelineTest::failedPlacementUnchangedSignatureRetryPolicy()
+{
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+
+    const QString failedUnchanged = root.filePath(QStringLiteral("failed_unchanged.wav"));
+    const QString failedCurrentOnly = root.filePath(QStringLiteral("failed_current_only.wav"));
+    const QString failedModified = root.filePath(QStringLiteral("failed_modified.wav"));
+    const QString staleFailure = root.filePath(QStringLiteral("stale_failure.wav"));
+
+    writeWav(failedUnchanged, 44100, 16, 2, 32);
+    writeWav(failedCurrentOnly, 44100, 16, 2, 48);
+    writeWav(failedModified, 44100, 16, 2, 64);
+    writeWav(staleFailure, 44100, 16, 2, 80);
+
+    const auto observed = DirectoryWalker({1, false}).enumerate(root.path().toStdString());
+    const auto findObserved = [&](const QString &absPath) -> std::optional<ScanReadWitness> {
+        const auto it = std::ranges::find(observed, absPath.toStdString(), &DirectoryWalker::Found::path);
+        if (it == observed.end()) return std::nullopt;
+        return it->observed;
+    };
+
+    const auto obsUnchanged = findObserved(failedUnchanged);
+    const auto obsCurrentOnly = findObserved(failedCurrentOnly);
+    const auto obsModified = findObserved(failedModified);
+    const auto obsStale = findObserved(staleFailure);
+    QVERIFY(obsUnchanged.has_value());
+    QVERIFY(obsCurrentOnly.has_value());
+    QVERIFY(obsModified.has_value());
+    QVERIFY(obsStale.has_value());
+
+    // Build an older captured witness that differs from the current file on disk,
+    // simulating a previously captured file that was later edited and failed capture.
+    ScanReadWitness olderWitness = *obsUnchanged;
+    olderWitness.signature.size = obsUnchanged->signature.size > 0 ? obsUnchanged->signature.size - 1 : 1;
+    olderWitness.ctimeSeconds = obsUnchanged->ctimeSeconds - 10;
+
+    ScanFileSignature modifiedSignature = obsModified->signature;
+    modifiedSignature.size = obsModified->signature.size > 0 ? obsModified->signature.size - 1 : 1;
+
+    const ScanPipeline::PlacementMap known{
+        {"failed_unchanged.wav",
+            {obsUnchanged->signature, 3, true, true, olderWitness, false, true}},
+        {"failed_current_only.wav",
+            {obsCurrentOnly->signature, 3, true, false, olderWitness, false, true}},
+        {"failed_modified.wav",
+            {modifiedSignature, 3, true, true, std::nullopt, false, true}},
+        {"stale_failure.wav",
+            {obsStale->signature, 3, true, true, std::nullopt, false, false}},
+    };
+
+    struct RunResult {
+        std::vector<std::string> reads;
+        std::vector<std::string> emittedPaths;
+        std::vector<std::string> rereadPaths;
+        qint64 skipped = -1;
+    };
+
+    const auto runCoreScan = [&](bool forceFullRescan) {
+        RunResult result;
+        ScanPipeline::Options options;
+        options.walkerThreads = 1;
+        options.tagThreads = 1;
+        options.lowPriority = false;
+        options.forceFullRescan = forceFullRescan;
+        options.delivery = std::make_shared<ScanDelivery>();
+
+        ScanPipeline core(root.path(), 0, {}, options);
+        core.selectFilePlacements([&] { return known; }, [&](const std::vector<std::string> &paths) {
+            result.reads.insert(result.reads.end(), paths.begin(), paths.end());
+            return ScanPipeline::FileReadList{};
+        });
+        connect(&core, &ScanPipeline::fileScanStarted, [&] { options.delivery->release(); });
+        connect(&core, &ScanPipeline::filePlacementsReady, [&](const ScanFileChanges &changes) {
+            for (const auto &change : changes) {
+                result.emittedPaths.push_back(change.relativePath);
+                if (change.reread) result.rereadPaths.push_back(change.relativePath);
+            }
+            options.delivery->release();
+        });
+        connect(&core, &ScanPipeline::finished, [&](qint64, qint64, qint64 skipped, bool canceled) {
+            QVERIFY(!canceled);
+            result.skipped = skipped;
+        });
+        core.run();
+        std::ranges::sort(result.reads);
+        std::ranges::sort(result.emittedPaths);
+        std::ranges::sort(result.rereadPaths);
+        return result;
+    };
+
+    // Normal scan skips unchanged current-version failures (even with an older captured witness),
+    // while still retrying modified failed files and stale failure rows.
+    const auto normal = runCoreScan(/*forceFullRescan=*/false);
+    QCOMPARE(normal.skipped, qint64(2));
+    QVERIFY(normal.reads == (std::vector<std::string>{"failed_modified.wav", "stale_failure.wav"}));
+    QVERIFY(normal.emittedPaths == (std::vector<std::string>{"failed_modified.wav", "stale_failure.wav"}));
+    QVERIFY(std::ranges::find(normal.rereadPaths, std::string("stale_failure.wav")) != normal.rereadPaths.end());
+
+    // Forced rescan retries every file, including unchanged current-version failures.
+    const auto forced = runCoreScan(/*forceFullRescan=*/true);
+    const std::vector<std::string> allFour{
+        "failed_current_only.wav", "failed_modified.wav", "failed_unchanged.wav", "stale_failure.wav"};
+    QCOMPARE(forced.skipped, qint64(0));
+    QVERIFY(forced.reads == allFour);
+    QVERIFY(forced.emittedPaths == allFour);
+    QVERIFY(forced.rereadPaths == allFour);
 }
 
 QTEST_MAIN(ScanPipelineTest)

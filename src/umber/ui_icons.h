@@ -12,7 +12,7 @@
 
 /* Reserved UMBER_IMAGE slot indices (1..63 icons & fallbacks, 64..1463 cover art LRU pool,
  * 1464 Studio thumb, 1465..1475 pre-composited 5-star rating strips,
- * 1476..1477 dedicated non-evicting hero placeholder/1 ThumbHash slots). */
+ * 1476..1599 content-addressed placeholder/1 ThumbHash LRU pool). */
 typedef enum mzt_icon_slot {
     MZT_IMG_STAR_FULL = 1,
     MZT_IMG_STAR_HALF = 2,
@@ -85,13 +85,14 @@ typedef enum mzt_icon_slot {
     MZT_IMG_STAR_STRIP_TABLE_BASE = 1465, /* 1465..1475: step=18, sz=16 */
     MZT_IMG_STAR_STRIP_MAX = 1475,
 
-    /* Dedicated non-evicting hero placeholder/1 ThumbHash slots (never consume cover LRU slots) */
-    MZT_IMG_HERO_PLACEHOLDER_DETAIL = 1476,
-    MZT_IMG_HERO_PLACEHOLDER_NOW_PLAYING = 1477,
+    /* Content-addressed placeholder/1 ThumbHash LRU pool (1476..1599, 124 slots, outside cover LRU) */
+    MZT_IMG_PLACEHOLDER_BASE = 1476,
+    MZT_IMG_PLACEHOLDER_MAX = 1599,
 } mzt_icon_slot;
 
 enum {
     MZT_COVER_CACHE_SLOTS = 1400,
+    MZT_PLACEHOLDER_POOL_SLOTS = 124,
     MZT_COVER_HASH_CAP = 4096,
     MZT_COVER_FALLBACK_BUCKETS = 1024,
     MZT_COVER_RESIDENT_BUDGET_BYTES = 160U * 1024U * 1024U,
@@ -184,11 +185,13 @@ typedef struct mzt_icon_worker_arg {
     int worker_idx;
 } mzt_icon_worker_arg;
 
-typedef struct mzt_hero_placeholder_slot {
+typedef struct mzt_placeholder_pool_slot {
+    uint64_t hash;
     uint8_t bytes[48];
     uint8_t len;
-    bool uploaded;
-} mzt_hero_placeholder_slot;
+    uint64_t last_used;
+    bool used;
+} mzt_placeholder_pool_slot;
 
 struct mzt_icon_bank {
     bool static_uploaded;
@@ -210,7 +213,8 @@ struct mzt_icon_bank {
     int16_t cover_id_next[MZT_COVER_CACHE_SLOTS];
     mzt_png_presentation png_presentations[MZT_PNG_PRESENTATION_BUCKETS][MZT_PNG_PRESENTATION_WAYS];
     mzt_sidecar_miss_entry sidecar_misses[MZT_SIDECAR_MISS_CAP];
-    mzt_hero_placeholder_slot hero_placeholders[2];
+    mzt_placeholder_pool_slot placeholder_pool[MZT_PLACEHOLDER_POOL_SLOTS];
+    uint64_t placeholder_tick;
     char **enoent_paths;
     size_t enoent_count;
     size_t enoent_cap;
@@ -332,13 +336,11 @@ bool mzt_placeholder1_validate(const uint8_t *bytes, size_t len);
 bool mzt_placeholder1_decode_rgba(const uint8_t *bytes, size_t len,
                                   uint8_t **out_rgba, int *out_w, int *out_h);
 
-/* Decodes and uploads a placeholder/1 ThumbHash into a dedicated non-evicting hero slot
- * (MZT_IMG_HERO_PLACEHOLDER_DETAIL or MZT_IMG_HERO_PLACEHOLDER_NOW_PLAYING).
- * Caches the last uploaded bytes per slot so unchanged previews do zero decode/upload work.
- * Returns hero_slot on success, or 0 on invalid slot/bytes. */
-uint32_t mzt_icon_bank_resolve_hero_placeholder(mzt_icon_bank *bank, mzt_renderer *r,
-                                                uint32_t hero_slot,
-                                                const uint8_t *placeholder_bytes,
-                                                size_t placeholder_len);
+/* Resolves a music-data placeholder/1 ThumbHash blob into the 124-slot content-addressed
+ * placeholder LRU pool (MZT_IMG_PLACEHOLDER_BASE..MZT_IMG_PLACEHOLDER_MAX).
+ * Identical ThumbHash bytes share one cached texture slot with zero decode or upload on hits.
+ * Returns the resolved slot ID on success, or 0 on invalid/malformed input. */
+uint32_t mzt_icon_bank_resolve_placeholder(mzt_icon_bank *bank, mzt_renderer *r,
+                                           const uint8_t *bytes, size_t len);
 
 #endif

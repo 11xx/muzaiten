@@ -163,6 +163,7 @@ private:
         bool isCoreFallbackLocal = false;
         QString corePaletteHex;
         QString corePlaceholderHex;
+        QString coreContentId;
         QString negativeCacheKey;
         std::string storeDedupKey;
         std::string ingestDedupKey;
@@ -202,6 +203,7 @@ private:
         QString fallbackLocalPath;
         QString paletteHex;
         QString placeholderHex;
+        QString contentId;
     };
 
     struct DesiredArtworkEntry {
@@ -316,7 +318,8 @@ private:
                                             bool preferRelease,
                                             int tier,
                                             bool allowNowPlaying1024,
-                                            bool hintsOnly = false);
+                                            bool hintsOnly = false,
+                                            bool allowLowerTierFallback = false);
     bool isLibraryScanActive() const;
     void enqueuePostDeliveryArtworkSigning(ArtworkSignJob job);
     void artworkSignWorkerLoop(QPointer<RuntimeIpcV2> guard);

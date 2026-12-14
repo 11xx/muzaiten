@@ -6379,12 +6379,13 @@ static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
     }
 
     /* P1 (viewport, center-out): Visible Right-Sidebar queue rows */
+    const int rs_row_art_tier = 64;
     bool rs_renders_art = false;
     for (int step = 0; step < ui->vis_rs_row_count && set.count < (size_t)MZT_ART_SYNC_MAX_ITEMS; ++step) {
         int pos = center_out_idx(step, ui->vis_rs_row_count);
         if (pos < 0 || pos >= ui->vis_rs_row_count) continue;
         if (ui->vis_rs_rows[pos].renders_artwork) rs_renders_art = true;
-        art_sync_add_row(&set, st, &ui->vis_rs_rows[pos], row_art_tier,
+        art_sync_add_row(&set, st, &ui->vis_rs_rows[pos], rs_row_art_tier,
                          MZT_ART_PRIO_VIEWPORT, now_ms, ext_ready_changed);
     }
 
@@ -6484,13 +6485,13 @@ static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
             for (int k = 0; k < ahead && set.count < (size_t)MZT_ART_SYNC_MAX_ITEMS; ++k) {
                 int local = (max_g + 1 + k) - st->queue_slice_offset;
                 if (local < 0 || (size_t)local >= st->queue_count) break;
-                art_sync_add_mzt_track(&set, st, &st->queue_items[local], NULL, row_art_tier,
+                art_sync_add_mzt_track(&set, st, &st->queue_items[local], NULL, rs_row_art_tier,
                                        MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed);
             }
             for (int k = 0; k < behind && set.count < (size_t)MZT_ART_SYNC_MAX_ITEMS; ++k) {
                 int local = (min_g - 1 - k) - st->queue_slice_offset;
                 if (local < 0 || (size_t)local >= st->queue_count) break;
-                art_sync_add_mzt_track(&set, st, &st->queue_items[local], NULL, row_art_tier,
+                art_sync_add_mzt_track(&set, st, &st->queue_items[local], NULL, rs_row_art_tier,
                                        MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed);
             }
         }
@@ -6924,7 +6925,12 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
                                   ? ui->layout.albums_art_size : 176);
     int album_art_tier = mzt_artwork_canonical_tier((int)ceilf(album_art_cfg * ui_scale), false);
     if (album_art_tier < 128) album_art_tier = 128;
-    const int row_art_tier = 64;
+    int row_art_tier = 64;
+    if (ui->view == MZT_VIEW_SEARCH) {
+        float search_row_h = (float)mzt_ui_current_search_card_height(ui);
+        float search_art_s = floorf(fminf(64.0f, fmaxf(48.0f, search_row_h - 14.0f)));
+        row_art_tier = mzt_artwork_canonical_tier((int)ceilf(search_art_s * ui_scale), false);
+    }
     int current_phys = 0;
     gishur_box rs_art_box = {0};
     if (ui->layout.show_right_album_art && ui->last_gframe.boxes != NULL &&
@@ -7186,7 +7192,7 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
             sync_art_visible_row(ipc, st, &ui->vis_rows[i], row_art_tier, now_ms, ext_ready_changed, &art_budget);
         }
         for (int i = 0; i < ui->vis_rs_row_count && art_budget > 0; ++i) {
-            sync_art_visible_row(ipc, st, &ui->vis_rs_rows[i], row_art_tier, now_ms, ext_ready_changed, &art_budget);
+            sync_art_visible_row(ipc, st, &ui->vis_rs_rows[i], 64, now_ms, ext_ready_changed, &art_budget);
         }
     }
 

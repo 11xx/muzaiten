@@ -3002,6 +3002,10 @@ void AppCore::setupMprisWiring()
             clearDynamicQueueContinuation();
             if (!m_player->radioActive()) endRadioAutoplay();
         }
+        if (!m_exhaustedTail.isEmpty() && m_exhaustedTail != tail) {
+            m_exhaustedTail.clear();
+            emit dynamicQueueStateChanged();
+        }
         if (!m_player->radioActive()) playbackIntentChanged();
     });
     connect(m_player, &PlayerCore::currentIndexChanged, this, [this, playbackIntentChanged](int, bool user) {
@@ -6591,11 +6595,14 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
 
     if (checked->component.action == Invoke) {
         const bool isStartRadio = checked->component.target == QLatin1String("start-radio");
+        const bool isPlayCollection = checked->component.target == QLatin1String("play-collection");
         const auto actionSession = selection.session;
         const auto subjectRef = checked->item.source.ref;
         const auto subjectKind = checked->item.kind;
+        const auto subjectArtwork = checked->item.artwork;
         m_extensions->invokeCatalogueAction(std::move(selection), std::move(input),
-            [this, submitTracks, enqueue, reply, isStartRadio, actionSession, subjectRef, subjectKind, intent,
+            [this, submitTracks, enqueue, reply, isStartRadio, isPlayCollection, actionSession, subjectRef, subjectKind,
+             subjectArtwork, intent,
              revision = m_player->queueRevision(), playing = m_player->currentOccurrenceId(),
              extId = actionSession.extension, connId = actionSession.connection.id](QJsonObject result) {
                 if (isStartRadio && (m_shutdownStarted || revision != m_player->queueRevision()
@@ -6661,6 +6668,19 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
                         track.extensionArtworkSha256 = art.value(QStringLiteral("sha256")).toString();
                         track.extensionArtworkWidth = std::max(0, art.value(QStringLiteral("w")).toInt());
                         track.extensionArtworkHeight = std::max(0, art.value(QStringLiteral("h")).toInt());
+                    }
+                    if (isPlayCollection && track.extensionArtworkRef.isEmpty()
+                        && subjectArtwork && !subjectArtwork->ref.isEmpty()) {
+                        track.extensionArtworkRef = subjectArtwork->ref;
+                        if (track.extensionArtworkSha256.isEmpty() && subjectArtwork->sha256) {
+                            track.extensionArtworkSha256 = QString::fromLatin1(subjectArtwork->sha256->toHex());
+                        }
+                        if (track.extensionArtworkWidth == 0 && subjectArtwork->width) {
+                            track.extensionArtworkWidth = std::max(0, *subjectArtwork->width);
+                        }
+                        if (track.extensionArtworkHeight == 0 && subjectArtwork->height) {
+                            track.extensionArtworkHeight = std::max(0, *subjectArtwork->height);
+                        }
                     }
                     tracks.append(std::move(track));
                 }
@@ -6847,6 +6867,7 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
 
     const auto session = selection.session;
     const bool isStartRadio = selection.action == QLatin1String("start-radio");
+    const bool isPlayCollection = selection.action == QLatin1String("play-collection");
     const Reference subjectRef = selection.items.isEmpty() ? Reference{} : selection.items.first().subject;
     SubjectKind subjectKind = (subjectRef.item == QLatin1String("release")
                                || subjectRef.item == QLatin1String("release_group")
@@ -6857,14 +6878,17 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
                : ((subjectRef.item == QLatin1String("recording") || subjectRef.item == QLatin1String("track"))
                       ? SubjectKind::Recording
                       : SubjectKind::Playlist));
+    std::optional<ExtensionCatalogue::Artwork> subjectArtwork;
     if (const auto resolvedSubject = m_extensions->resolveDirectCatalogueItems(selection);
         resolvedSubject && !resolvedSubject->isEmpty()) {
         subjectKind = resolvedSubject->first().kind;
+        subjectArtwork = resolvedSubject->first().artwork;
     } else if (selection.detail) {
         subjectKind = selection.continuationDetailKind;
     }
     m_extensions->invokeDirectCatalogueAction(std::move(selection),
-        [this, submitTracks, reply, isStartRadio, session, subjectRef, subjectKind, intent,
+        [this, submitTracks, reply, isStartRadio, isPlayCollection, session, subjectRef, subjectKind,
+         subjectArtwork, intent,
          revision = m_player->queueRevision(), playing = m_player->currentOccurrenceId(),
          extId = session.extension, connId = session.connection.id](QJsonObject result) {
             if (isStartRadio && (m_shutdownStarted || revision != m_player->queueRevision()
@@ -6919,6 +6943,19 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
                     track.extensionArtworkSha256 = art.value(QStringLiteral("sha256")).toString();
                     track.extensionArtworkWidth = std::max(0, art.value(QStringLiteral("w")).toInt());
                     track.extensionArtworkHeight = std::max(0, art.value(QStringLiteral("h")).toInt());
+                }
+                if (isPlayCollection && track.extensionArtworkRef.isEmpty()
+                    && subjectArtwork && !subjectArtwork->ref.isEmpty()) {
+                    track.extensionArtworkRef = subjectArtwork->ref;
+                    if (track.extensionArtworkSha256.isEmpty() && subjectArtwork->sha256) {
+                        track.extensionArtworkSha256 = QString::fromLatin1(subjectArtwork->sha256->toHex());
+                    }
+                    if (track.extensionArtworkWidth == 0 && subjectArtwork->width) {
+                        track.extensionArtworkWidth = std::max(0, *subjectArtwork->width);
+                    }
+                    if (track.extensionArtworkHeight == 0 && subjectArtwork->height) {
+                        track.extensionArtworkHeight = std::max(0, *subjectArtwork->height);
+                    }
                 }
                 tracks.append(std::move(track));
             }
@@ -7669,7 +7706,7 @@ bool AppCore::queueCanGenerate() const
     const auto &track = m_player->queue().at(index);
     if (track.queueOccurrenceId == m_exhaustedTail) return false;
     if (track.hasServiceSource())
-        return m_extensions && m_extensions->readyTrackSession(track, QStringLiteral("radio")).has_value();
+        return m_extensions && m_extensions->canStartTrackRadio(track);
     // Selected queues carry admitted library identity. Opening the catalogue
     // for each status event would put storage reads on the playback path.
     if (m_selectedHistory) return track.localFile && !track.localFile->adHoc && track.localCatalogue;
@@ -8446,11 +8483,11 @@ void AppCore::hydrateExtensionTracks(QVector<Track> &tracks)
     }
 }
 
-void AppCore::scheduleExtensionQueueBackfill()
+void AppCore::scheduleExtensionQueueBackfill(int delayMs)
 {
     if (m_shutdownStarted || !m_extensions || !m_player || m_extensionBackfillScheduled) return;
     m_extensionBackfillScheduled = true;
-    QTimer::singleShot(250, this, [this]() {
+    QTimer::singleShot(std::max(0, delayMs), this, [this]() {
         m_extensionBackfillScheduled = false;
         pumpExtensionQueueBackfill();
     });
@@ -8508,7 +8545,10 @@ void AppCore::pumpExtensionQueueBackfill()
 
         if (ref->extensionId == QLatin1String("org.muzaiten.ytm")) {
             const QString attemptKey = QStringLiteral("rec|") + ownerKey->cacheKey();
-            if (m_extensionBackfillAttempted.contains(attemptKey)) continue;
+            if (m_extensionBackfillAttempted.contains(attemptKey)
+                || m_extensionBackfillInFlightKeys.contains(attemptKey)) {
+                continue;
+            }
             const qsizetype itemBytes = ref->item.toUtf8().size() + (ytmBatchIds.isEmpty() ? 0 : 1);
             if (!ytmBatchIds.contains(ref->item) && ytmBatchIds.size() < 38
                 && ytmBatchBytes + itemBytes <= 480) {
@@ -8523,23 +8563,23 @@ void AppCore::pumpExtensionQueueBackfill()
         const QString service = primary.isEmpty() ? ref->extensionId : primary;
         if (!t.extensionAlbumKey.isEmpty()) {
             const QString attemptKey = QStringLiteral("alb|") + extensionAlbumCacheKey(*ownerKey, t.extensionAlbumKey);
-            if (!m_extensionBackfillAttempted.contains(attemptKey)) {
+            if (!m_extensionBackfillAttempted.contains(attemptKey)
+                && !m_extensionBackfillInFlightKeys.contains(attemptKey)) {
                 chosen = PendingBackfillJob{ref->extensionId, activeConnId, service, t.extensionAlbumKey, {}, route.uri, attemptKey};
-                m_extensionBackfillAttempted.insert(attemptKey);
                 break;
             }
         }
         if (!chosen) {
             const QString attemptKey = QStringLiteral("rec|") + ownerKey->cacheKey();
-            if (!m_extensionBackfillAttempted.contains(attemptKey)) {
+            if (!m_extensionBackfillAttempted.contains(attemptKey)
+                && !m_extensionBackfillInFlightKeys.contains(attemptKey)) {
                 chosen = PendingBackfillJob{ref->extensionId, activeConnId, service, {}, ref->item, route.uri, attemptKey};
             }
         }
     }
+    QStringList attemptKeys;
     if (!ytmBatchIds.isEmpty()) {
-        for (const QString &key : ytmBatchAttemptKeys) {
-            m_extensionBackfillAttempted.insert(key);
-        }
+        attemptKeys = ytmBatchAttemptKeys;
         const QString ytmId = QStringLiteral("org.muzaiten.ytm");
         const QString ytmPrimary = routing ? routing->primaryService(ytmId) : QString{};
         chosen = PendingBackfillJob{
@@ -8553,17 +8593,17 @@ void AppCore::pumpExtensionQueueBackfill()
         };
     } else if (!chosen) {
         return;
-    } else if (chosen->albumKey.isEmpty() && !chosen->attemptKey.isEmpty()) {
-        m_extensionBackfillAttempted.insert(chosen->attemptKey);
-    }
-    if (m_extensionBackfillAttempted.size() > 8000) {
-        m_extensionBackfillAttempted.clear();
+    } else if (!chosen->attemptKey.isEmpty()) {
+        attemptKeys.append(chosen->attemptKey);
     }
 
     const auto connIt = readyConnections.constFind(chosen->extensionId);
     if (connIt == readyConnections.cend()) return;
 
     m_extensionBackfillInFlight = true;
+    for (const QString &key : attemptKeys) {
+        m_extensionBackfillInFlightKeys.insert(key);
+    }
     ++m_extensionBackfillRequestsThisRev;
 
     const bool isRelease = !chosen->albumKey.isEmpty();
@@ -8591,10 +8631,21 @@ void AppCore::pumpExtensionQueueBackfill()
 
     m_extensions->requestCatalogue(m_extensionBackfillOwner, extId, connIt.value(),
         Detail{queryRef, queryKind, {}, isRelease ? 200 : (isBatch ? 50 : 1)},
-        [guard, extId, connId](Async::Result<ExtensionCatalogue::Result> reply) {
+        [guard, extId, connId, attemptKeys](Async::Result<ExtensionCatalogue::Result> reply) {
             if (!guard || guard->m_shutdownStarted) return;
             guard->m_extensionBackfillInFlight = false;
-            if (reply.ok() && reply.value) {
+            for (const QString &key : attemptKeys) {
+                guard->m_extensionBackfillInFlightKeys.remove(key);
+            }
+            const bool succeeded = reply.ok() && reply.value;
+            if (succeeded) {
+                for (const QString &key : attemptKeys) {
+                    guard->m_extensionBackfillAttempted.insert(key);
+                    guard->m_extensionBackfillFailCounts.remove(key);
+                }
+                if (guard->m_extensionBackfillAttempted.size() > 8000) {
+                    guard->m_extensionBackfillAttempted.clear();
+                }
                 const auto &res = *reply.value;
                 const auto replyRouting = guard->serviceRouting();
                 const QStringList replyServices = replyRouting->declaredServices(extId);
@@ -8661,8 +8712,21 @@ void AppCore::pumpExtensionQueueBackfill()
                         guard->m_queueSession->scheduleQueueStateSave();
                     }
                 }
+            } else if (reply.status != Async::Status::Canceled) {
+                for (const QString &key : attemptKeys) {
+                    const int fails = ++guard->m_extensionBackfillFailCounts[key];
+                    if (fails >= 2) {
+                        guard->m_extensionBackfillAttempted.insert(key);
+                        guard->m_extensionBackfillFailCounts.remove(key);
+                    }
+                }
+                if (guard->m_extensionBackfillFailCounts.size() > 8000) {
+                    guard->m_extensionBackfillFailCounts.clear();
+                }
             }
-            guard->scheduleExtensionQueueBackfill();
+            if (reply.status != Async::Status::Canceled) {
+                guard->scheduleExtensionQueueBackfill(succeeded ? 250 : 2000);
+            }
         });
 }
 
@@ -9034,18 +9098,46 @@ QJsonObject AppCore::startServiceRadioQueue(const ExtensionCatalogue::Session &s
 
 void AppCore::requestServiceRecommendations(const Track &seed, quint64 request)
 {
-    const auto session = m_extensions ? m_extensions->readyTrackSession(seed, QStringLiteral("radio")) : std::nullopt;
     const auto media = MediaRef::fromUri(seed.path);
-    if (!session || !media || (m_serviceRadio && m_serviceRadio->session != *session))
-        return finishQueueRequest(request);
+    if (!m_extensions || !media) return finishQueueRequest(request);
+    const auto initialSession = m_extensions->readyTrackSession(seed, QStringLiteral("radio"));
+    QString targetExtension;
+    QString targetConnectionId;
+    if (initialSession) {
+        if (m_serviceRadio && m_serviceRadio->session != *initialSession) {
+            return finishQueueRequest(request);
+        }
+        targetExtension = initialSession->extension;
+        targetConnectionId = initialSession->connection.id;
+    } else {
+        if (m_serviceRadio || !m_extensions->canStartTrackRadio(seed)) {
+            return finishQueueRequest(request);
+        }
+        const auto routing = serviceRouting();
+        const auto route = routing->routeTrack(seed, ServiceRoutingTable::TrackUse::ExtensionAction);
+        if (route.status != ServiceRouteResult::Status::Routed || route.extensionId != media->extensionId) {
+            return finishQueueRequest(request);
+        }
+        targetExtension = route.extensionId;
+        targetConnectionId = m_extensions->extensionUsesConnections(targetExtension)
+            ? routing->artworkConnection(route)
+            : QString{};
+    }
     const QPointer<AppCore> guard(this);
-    auto done = [guard, request, session = *session](Async::Result<ExtensionRadioPage> result) {
+    auto done = [guard, request, initialSession, targetExtension, targetConnectionId](Async::Result<ExtensionRadioPage> result) {
         if (!guard) return;
         const auto finish = qScopeGuard([&] { guard->finishQueueRequest(request); });
         if (!guard->acceptQueueRequest(request) || !result.ok() || !result.value) return;
         const auto &queue = guard->m_player->queue();
         const auto &live = queue.at(guard->m_player->continuationSeedIndex());
-        if (guard->m_extensions->readyTrackSession(live, QStringLiteral("radio")) != session) return;
+        const auto liveSession = guard->m_extensions->readyTrackSession(live, QStringLiteral("radio"));
+        if (!liveSession) return;
+        if (initialSession) {
+            if (*liveSession != *initialSession) return;
+        } else if (liveSession->extension != targetExtension || liveSession->connection.id != targetConnectionId) {
+            return;
+        }
+        const auto &session = *liveSession;
         auto &page = *result.value;
         if (page.accountPin != session.connection.id || (guard->m_serviceRadio
             && (guard->m_serviceRadio->id != page.sessionId || guard->m_serviceRadio->cursor == page.nextCursor))) return;
@@ -9073,13 +9165,13 @@ void AppCore::requestServiceRecommendations(const Track &seed, quint64 request)
         }
     };
     if (m_serviceRadio) {
-        m_extensions->nextExtensionRadio(session->extension, m_serviceRadio->id, m_serviceRadio->cursor,
-                                         std::move(done), session->connection.id);
+        m_extensions->nextExtensionRadio(targetExtension, m_serviceRadio->id, m_serviceRadio->cursor,
+                                         std::move(done), targetConnectionId);
     } else {
         ExtensionRadioSeed radioSeed;
         radioSeed.kind = QStringLiteral("item");
         radioSeed.id = media->item;
-        m_extensions->startExtensionRadio(session->extension, radioSeed, {}, std::move(done), session->connection.id);
+        m_extensions->startExtensionRadio(targetExtension, radioSeed, {}, std::move(done), targetConnectionId);
     }
 }
 

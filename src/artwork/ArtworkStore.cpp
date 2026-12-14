@@ -962,22 +962,48 @@ void ArtworkStore::upsertFolderProbeLocked(const std::string &dirPath, std::int6
 }
 
 std::optional<std::string> ArtworkStore::lookupExtRefAliasLocked(
-    const std::string &extensionId, const std::string &connectionId, const std::string &artworkRef) const
+    const std::string &extensionId, const std::string &connectionId, const std::string &artworkRef,
+    bool allowConnectionFallback) const
 {
     if (!persistent_ || db_ == nullptr || extensionId.empty() || artworkRef.empty()) return std::nullopt;
-    StmtGuard st;
-    if (sqlite3_prepare_v2(
-            db_,
-            "SELECT content_id FROM ext_ref_alias "
-            "WHERE extension_id = ?1 AND connection_id = ?2 AND artwork_ref = ?3",
-            -1, &st.stmt, nullptr) != SQLITE_OK) {
+    {
+        StmtGuard st;
+        if (sqlite3_prepare_v2(
+                db_,
+                "SELECT content_id FROM ext_ref_alias "
+                "WHERE extension_id = ?1 AND connection_id = ?2 AND artwork_ref = ?3",
+                -1, &st.stmt, nullptr) != SQLITE_OK) {
+            return std::nullopt;
+        }
+        sqlite3_bind_text(st.stmt, 1, extensionId.c_str(), static_cast<int>(extensionId.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(st.stmt, 2, connectionId.c_str(), static_cast<int>(connectionId.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(st.stmt, 3, artworkRef.c_str(), static_cast<int>(artworkRef.size()), SQLITE_TRANSIENT);
+        if (sqlite3_step(st.stmt) == SQLITE_ROW) {
+            const char *cid = reinterpret_cast<const char *>(sqlite3_column_text(st.stmt, 0));
+            if (cid && isValidSha256Hex(cid)) return std::string(cid);
+        }
+    }
+    if (!allowConnectionFallback) return std::nullopt;
+
+    // Public queue tracks carry an empty connection_id while catalogue pages cache aliases under
+    // the active connection_id. Allow public lookups to reuse any cached alias for the same
+    // (extension_id, artwork_ref), and allow scoped lookups to fall back to public ('') aliases
+    // without crossing between two distinct non-empty connections.
+    StmtGuard fb;
+    const char *fallbackSql = connectionId.empty()
+        ? "SELECT content_id FROM ext_ref_alias "
+          "WHERE extension_id = ?1 AND artwork_ref = ?2 "
+          "ORDER BY updated_at DESC LIMIT 1"
+        : "SELECT content_id FROM ext_ref_alias "
+          "WHERE extension_id = ?1 AND connection_id = '' AND artwork_ref = ?2 "
+          "ORDER BY updated_at DESC LIMIT 1";
+    if (sqlite3_prepare_v2(db_, fallbackSql, -1, &fb.stmt, nullptr) != SQLITE_OK) {
         return std::nullopt;
     }
-    sqlite3_bind_text(st.stmt, 1, extensionId.c_str(), static_cast<int>(extensionId.size()), SQLITE_TRANSIENT);
-    sqlite3_bind_text(st.stmt, 2, connectionId.c_str(), static_cast<int>(connectionId.size()), SQLITE_TRANSIENT);
-    sqlite3_bind_text(st.stmt, 3, artworkRef.c_str(), static_cast<int>(artworkRef.size()), SQLITE_TRANSIENT);
-    if (sqlite3_step(st.stmt) != SQLITE_ROW) return std::nullopt;
-    const char *cid = reinterpret_cast<const char *>(sqlite3_column_text(st.stmt, 0));
+    sqlite3_bind_text(fb.stmt, 1, extensionId.c_str(), static_cast<int>(extensionId.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(fb.stmt, 2, artworkRef.c_str(), static_cast<int>(artworkRef.size()), SQLITE_TRANSIENT);
+    if (sqlite3_step(fb.stmt) != SQLITE_ROW) return std::nullopt;
+    const char *cid = reinterpret_cast<const char *>(sqlite3_column_text(fb.stmt, 0));
     if (!cid || !isValidSha256Hex(cid)) return std::nullopt;
     return std::string(cid);
 }
@@ -989,7 +1015,8 @@ void ArtworkStore::upsertExtRefAliasLocked(const std::string &extensionId,
                                            std::int64_t nowSec)
 {
     if (!persistent_ || db_ == nullptr || extensionId.empty() || artworkRef.empty() || contentId.empty()) return;
-    if (auto existing = lookupExtRefAliasLocked(extensionId, connectionId, artworkRef)) {
+    if (auto existing = lookupExtRefAliasLocked(extensionId, connectionId, artworkRef,
+                                                /*allowConnectionFallback=*/false)) {
         if (*existing != contentId) {
             const int existingMaxTier = maxAvailableTierLocked(*existing);
             const int candidateMaxTier = maxAvailableTierLocked(contentId);
@@ -1774,7 +1801,8 @@ ProbeResult ArtworkStore::probeExtension(std::string_view extensionId,
 
 ProbeResult ArtworkStore::probeByContentId(std::string_view sha256Hex,
                                            int requestedPx,
-                                           bool allowNowPlaying1024) const
+                                           bool allowNowPlaying1024,
+                                           bool allowLowerTierFallback) const
 {
     const std::string lowerSha = toLowerAscii(sha256Hex);
     if (!isValidSha256Hex(lowerSha)) return {};
@@ -1783,10 +1811,66 @@ ProbeResult ArtworkStore::probeByContentId(std::string_view sha256Hex,
     std::scoped_lock lock(dbMutex_);
     if (!persistent_ || db_ == nullptr) return {};
 
-    const auto rend = findRenditionLocked(lowerSha, tier);
-    if (!rend || rend->relPath.empty()) return {};
-    const std::string absPath = joinPath(storeDir_, rend->relPath);
-    if (!fileExistsNonEmpty(absPath)) return {};
+    auto rend = findRenditionLocked(lowerSha, tier);
+    std::string absPath;
+    if (rend) {
+        if (rend->relPath.empty()) {
+            rend.reset();
+        } else {
+            absPath = joinPath(storeDir_, rend->relPath);
+            if (!fileExistsNonEmpty(absPath)) {
+                rend.reset();
+                absPath.clear();
+            }
+        }
+    }
+
+    if (!rend && allowLowerTierFallback) {
+        // Select the largest live on-disk rendition at or below the requested tier,
+        // falling back to the largest live rendition overall when only higher tiers exist.
+        StmtGuard st;
+        if (sqlite3_prepare_v2(
+                db_,
+                "SELECT tier, format, rel_path, bytes, opaque, avg_rgb FROM renditions "
+                "WHERE content_id = ?1 ORDER BY tier DESC",
+                -1, &st.stmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_text(st.stmt, 1, lowerSha.c_str(), static_cast<int>(lowerSha.size()), SQLITE_TRANSIENT);
+            std::optional<RenditionRow> bestHigher;
+            std::string bestHigherPath;
+            while (sqlite3_step(st.stmt) == SQLITE_ROW) {
+                const int rowTier = sqlite3_column_int(st.stmt, 0);
+                const char *rel = reinterpret_cast<const char *>(sqlite3_column_text(st.stmt, 2));
+                if (rel == nullptr || rel[0] == '\0') continue;
+                std::string candidatePath = joinPath(storeDir_, rel);
+                if (!fileExistsNonEmpty(candidatePath)) continue;
+
+                RenditionRow row;
+                row.contentId = lowerSha;
+                row.tier = rowTier;
+                row.format = (sqlite3_column_int(st.stmt, 1) == 1) ? RenditionFormat::Png : RenditionFormat::Jpeg;
+                row.relPath = rel;
+                row.bytes = sqlite3_column_int64(st.stmt, 3);
+                row.opaque = sqlite3_column_int(st.stmt, 4) != 0;
+                row.avgRgb = static_cast<std::uint32_t>(sqlite3_column_int64(st.stmt, 5));
+
+                if (rowTier <= tier) {
+                    rend = std::move(row);
+                    absPath = std::move(candidatePath);
+                    break;
+                }
+                if (!bestHigher) {
+                    bestHigher = std::move(row);
+                    bestHigherPath = std::move(candidatePath);
+                }
+            }
+            if (!rend && bestHigher) {
+                rend = std::move(bestHigher);
+                absPath = std::move(bestHigherPath);
+            }
+        }
+    }
+
+    if (!rend) return {};
 
     ProbeResult out;
     out.hit = true;

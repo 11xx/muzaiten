@@ -5332,9 +5332,13 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
     const muzaiten::artwork::Priority priority = parseArtworkPriority(args, isCurrentTrack);
     const bool readBytes = (delivery == QLatin1String("base64"));
 
-    auto attachCoreHints = [](QJsonObject obj, const QString &pal, const QString &ph) -> QJsonObject {
+    auto attachCoreHints = [](QJsonObject obj, const QString &pal, const QString &ph,
+                              const QString &contentId = {}) -> QJsonObject {
         if (!pal.isEmpty()) obj.insert(QStringLiteral("palette"), pal);
         if (!ph.isEmpty()) obj.insert(QStringLiteral("placeholder"), ph);
+        if (!contentId.isEmpty() && obj.value(QStringLiteral("content_id")).toString().isEmpty()) {
+            obj.insert(QStringLiteral("content_id"), contentId);
+        }
         return obj;
     };
 
@@ -5363,6 +5367,7 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
 
     QString corePaletteHex;
     QString corePlaceholderHex;
+    QString coreContentId;
     bool isCoreFallbackLocal = false;
 
     if (source == QLatin1String("core")
@@ -5372,9 +5377,11 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
             return buildArtworkMissReply(QStringLiteral("missing"), isCurrentTrack, currentIdentity);
         }
         const CoreArtworkLookup coreLookup = resolveArtworkViaCore(
-            nullptr, recordingId, releaseId, preferRelease, tier, allowNowPlaying1024);
+            nullptr, recordingId, releaseId, preferRelease, tier, allowNowPlaying1024,
+            /*hintsOnly=*/false, /*allowLowerTierFallback=*/true);
         corePaletteHex = coreLookup.paletteHex;
         corePlaceholderHex = coreLookup.placeholderHex;
+        coreContentId = coreLookup.contentId;
         if (coreLookup.warmHit.hit) {
             const std::pair<std::string, int> touchPair{coreLookup.warmHit.contentId, coreLookup.warmHit.tier};
             ensureArtworkStore()->touchRenditions(
@@ -5389,7 +5396,7 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
         } else {
             return attachCoreHints(
                 buildArtworkMissReply(QStringLiteral("missing"), isCurrentTrack, currentIdentity),
-                corePaletteHex, corePlaceholderHex);
+                corePaletteHex, corePlaceholderHex, coreContentId);
         }
     }
 
@@ -5421,9 +5428,11 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
                 bool switchedToFallbackLocal = false;
                 if (!isCoreFallbackLocal && (!recordingId.isEmpty() || !releaseId.isEmpty())) {
                     const CoreArtworkLookup coreLookup = resolveArtworkViaCore(
-                        nullptr, recordingId, releaseId, preferRelease, tier, allowNowPlaying1024);
+                        nullptr, recordingId, releaseId, preferRelease, tier, allowNowPlaying1024,
+                        /*hintsOnly=*/false, /*allowLowerTierFallback=*/true);
                     if (!coreLookup.paletteHex.isEmpty()) corePaletteHex = coreLookup.paletteHex;
                     if (!coreLookup.placeholderHex.isEmpty()) corePlaceholderHex = coreLookup.placeholderHex;
+                    if (!coreLookup.contentId.isEmpty()) coreContentId = coreLookup.contentId;
                     if (coreLookup.warmHit.hit) {
                         const std::pair<std::string, int> touchPair{coreLookup.warmHit.contentId, coreLookup.warmHit.tier};
                         ensureArtworkStore()->touchRenditions(
@@ -5445,7 +5454,7 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
                 if (!switchedToFallbackLocal) {
                     return attachCoreHints(
                         buildArtworkMissReply(QStringLiteral("definitive_missing"), isCurrentTrack, currentIdentity),
-                        corePaletteHex, corePlaceholderHex);
+                        corePaletteHex, corePlaceholderHex, coreContentId);
                 }
             } else if (!isCoreFallbackLocal && (!recordingId.isEmpty() || !releaseId.isEmpty())) {
                 // Cold local file: decode its own art first; only fetch Core hints for metadata.
@@ -5526,12 +5535,15 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
                         }
                         QString pal = corePaletteHex;
                         QString ph = corePlaceholderHex;
+                        QString fallbackContentId;
                         if (definitive && !forceCheck && !isCoreFallbackLocal
                             && (!recordingId.isEmpty() || !releaseId.isEmpty())) {
                             const CoreArtworkLookup coreLookup = guard->resolveArtworkViaCore(
-                                nullptr, recordingId, releaseId, preferRelease, tier, allowNowPlaying1024);
+                                nullptr, recordingId, releaseId, preferRelease, tier, allowNowPlaying1024,
+                                /*hintsOnly=*/false, /*allowLowerTierFallback=*/true);
                             if (!coreLookup.paletteHex.isEmpty()) pal = coreLookup.paletteHex;
                             if (!coreLookup.placeholderHex.isEmpty()) ph = coreLookup.placeholderHex;
+                            if (!coreLookup.contentId.isEmpty()) fallbackContentId = coreLookup.contentId;
                             if (coreLookup.warmHit.hit) {
                                 const std::pair<std::string, int> touchPair{
                                     coreLookup.warmHit.contentId, coreLookup.warmHit.tier};
@@ -5621,6 +5633,7 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
                             missStatus, isCurrentTrack && generation == guard->m_artworkGeneration, currentIdentity);
                         if (!pal.isEmpty()) missPayload.insert(QStringLiteral("palette"), pal);
                         if (!ph.isEmpty()) missPayload.insert(QStringLiteral("placeholder"), ph);
+                        if (!fallbackContentId.isEmpty()) missPayload.insert(QStringLiteral("content_id"), fallbackContentId);
                         (*sharedReply)(missPayload);
                     },
                     Qt::QueuedConnection);
@@ -5677,10 +5690,14 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
             }
         }
         if (!forceCheck && (!recordingId.isEmpty() || !releaseId.isEmpty())) {
+            const bool extFetchable = m_core.m_extensions != nullptr
+                && !extensionId.isEmpty() && !artworkRef.isEmpty();
             const CoreArtworkLookup coreLookup = resolveArtworkViaCore(
-                nullptr, recordingId, releaseId, preferRelease, tier, allowNowPlaying1024);
+                nullptr, recordingId, releaseId, preferRelease, tier, allowNowPlaying1024,
+                /*hintsOnly=*/false, /*allowLowerTierFallback=*/!extFetchable);
             corePaletteHex = coreLookup.paletteHex;
             corePlaceholderHex = coreLookup.placeholderHex;
+            coreContentId = coreLookup.contentId;
             if (coreLookup.warmHit.hit) {
                 const std::pair<std::string, int> touchPair{coreLookup.warmHit.contentId, coreLookup.warmHit.tier};
                 ensureArtworkStore()->touchRenditions(
@@ -5692,12 +5709,12 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
         if (extensionId.isEmpty() || artworkRef.isEmpty()) {
             return attachCoreHints(
                 buildArtworkMissReply(QStringLiteral("definitive_missing"), isCurrentTrack, currentIdentity),
-                corePaletteHex, corePlaceholderHex);
+                corePaletteHex, corePlaceholderHex, coreContentId);
         }
         if (m_core.m_extensions == nullptr) {
             return attachCoreHints(
                 buildArtworkMissReply(QStringLiteral("transient_missing"), false, {}),
-                corePaletteHex, corePlaceholderHex);
+                corePaletteHex, corePlaceholderHex, coreContentId);
         }
         const QString negKey = extensionArtworkNegativeKey(extensionId, connectionId, artworkRef, sha256, tier);
         if (forceCheck) {
@@ -5705,7 +5722,7 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
         } else if (m_extensionArtworkMisses.contains(negKey)) {
             return attachCoreHints(
                 buildArtworkMissReply(QStringLiteral("definitive_missing"), isCurrentTrack, currentIdentity),
-                corePaletteHex, corePlaceholderHex);
+                corePaletteHex, corePlaceholderHex, coreContentId);
         }
         const auto deferCat = isCurrentTrack
             ? IpcServer::DeferCategory::Interactive
@@ -6420,13 +6437,16 @@ void RuntimeIpcV2::admitArtworkSyncEntry(quint64 clientId, DesiredArtworkEntry &
                         }
                         QString pal = corePaletteHex;
                         QString ph = corePlaceholderHex;
+                        QString fallbackContentId;
                         // Only after local decode completes definitive-missing may we fall back to Core.
                         if (definitive && !forceCheck && !isCoreFallbackLocal
                             && (!recordingId.isEmpty() || !releaseId.isEmpty())) {
                             const CoreArtworkLookup coreLookup = guard->resolveArtworkViaCore(
-                                nullptr, recordingId, releaseId, preferRelease, tier, allowNowPlaying1024);
+                                nullptr, recordingId, releaseId, preferRelease, tier, allowNowPlaying1024,
+                                /*hintsOnly=*/false, /*allowLowerTierFallback=*/true);
                             if (!coreLookup.paletteHex.isEmpty()) pal = coreLookup.paletteHex;
                             if (!coreLookup.placeholderHex.isEmpty()) ph = coreLookup.placeholderHex;
+                            if (!coreLookup.contentId.isEmpty()) fallbackContentId = coreLookup.contentId;
                             if (coreLookup.warmHit.hit) {
                                 const std::pair<std::string, int> touchPair{
                                     coreLookup.warmHit.contentId, coreLookup.warmHit.tier};
@@ -6524,7 +6544,7 @@ void RuntimeIpcV2::admitArtworkSyncEntry(quint64 clientId, DesiredArtworkEntry &
                             : QStringLiteral("transient_missing");
                         guard->onArtworkSyncJobCompleted(
                             clientId, key,
-                            buildArtworkSyncResultObject(key, status, {}, {}, 0, true, 0, pal, ph));
+                            buildArtworkSyncResultObject(key, status, {}, fallbackContentId, 0, true, 0, pal, ph));
                     },
                     Qt::QueuedConnection);
             });
@@ -7000,16 +7020,18 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
             newDesired.insert(key, std::move(entry));
         };
 
-        auto tryCoreFallback = [&](CoreArtworkLookup &lookupOut) -> bool {
+        auto tryCoreFallback = [&](CoreArtworkLookup &lookupOut, bool allowLowerTierFallback) -> bool {
             if (item.forceCheck || (item.recordingId.isEmpty() && item.releaseId.isEmpty())) {
                 return false;
             }
             auto *core = getCoreReader();
             if (core == nullptr) return false;
             lookupOut = resolveArtworkViaCore(
-                core, item.recordingId, item.releaseId, item.preferRelease, item.tier, item.allowNowPlaying1024);
+                core, item.recordingId, item.releaseId, item.preferRelease, item.tier,
+                item.allowNowPlaying1024, /*hintsOnly=*/false, allowLowerTierFallback);
             item.corePaletteHex = lookupOut.paletteHex;
             item.corePlaceholderHex = lookupOut.placeholderHex;
+            if (!lookupOut.contentId.isEmpty()) item.coreContentId = lookupOut.contentId;
             if (lookupOut.warmHit.hit) {
                 emitWarmReady(lookupOut.warmHit, lookupOut.warmHitIsExtension,
                               lookupOut.paletteHex, lookupOut.placeholderHex);
@@ -7025,7 +7047,7 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
         if (item.source == QLatin1String("core")
             || (item.source == QLatin1String("local") && item.directory.isEmpty() && item.filePath.isEmpty())) {
             CoreArtworkLookup coreLookup;
-            if (tryCoreFallback(coreLookup)) {
+            if (tryCoreFallback(coreLookup, /*allowLowerTierFallback=*/true)) {
                 continue;
             }
             if (!coreLookup.fallbackLocalPath.isEmpty()) {
@@ -7038,17 +7060,20 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
                     QFile::encodeName(item.directory).toStdString(),
                     QFile::encodeName(item.filePath).toStdString(),
                     item.tier);
-                if (!item.corePaletteHex.isEmpty() || !item.corePlaceholderHex.isEmpty()) {
+                if (!item.corePaletteHex.isEmpty() || !item.corePlaceholderHex.isEmpty() || !item.coreContentId.isEmpty()) {
                     syncResults.append(buildArtworkSyncResultObject(
-                        key, QStringLiteral("pending"), {}, {}, 0, true, 0,
+                        key, QStringLiteral("pending"), {}, item.coreContentId, 0, true, 0,
                         item.corePaletteHex, item.corePlaceholderHex));
                 }
             } else {
-                const QString missStatus = isCoreKey || item.source == QLatin1String("core")
-                    ? QStringLiteral("missing")
-                    : QStringLiteral("definitive_missing");
+                const bool isExtensionKey = key.startsWith(QLatin1String("muzaiten-ext:"));
+                const QString missStatus = isExtensionKey
+                    ? QStringLiteral("transient_missing")
+                    : (isCoreKey || item.source == QLatin1String("core")
+                        ? QStringLiteral("missing")
+                        : QStringLiteral("definitive_missing"));
                 syncResults.append(buildArtworkSyncResultObject(
-                    key, missStatus, {}, {}, 0, true, 0,
+                    key, missStatus, {}, item.coreContentId, 0, true, 0,
                     item.corePaletteHex, item.corePlaceholderHex));
                 DesiredArtworkEntry entry;
                 entry.item = std::move(item);
@@ -7074,7 +7099,7 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
                 if (m_localArtworkMisses.contains(item.negativeCacheKey)) {
                     // Local file was already confirmed missing: Core fallback may now supply art.
                     CoreArtworkLookup coreLookup;
-                    if (tryCoreFallback(coreLookup)) {
+                    if (tryCoreFallback(coreLookup, /*allowLowerTierFallback=*/true)) {
                         continue;
                     }
                     bool switchedToFallbackLocal = false;
@@ -7092,9 +7117,9 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
                                 QFile::encodeName(item.directory).toStdString(),
                                 QFile::encodeName(item.filePath).toStdString(),
                                 item.tier);
-                            if (!item.corePaletteHex.isEmpty() || !item.corePlaceholderHex.isEmpty()) {
+                            if (!item.corePaletteHex.isEmpty() || !item.corePlaceholderHex.isEmpty() || !item.coreContentId.isEmpty()) {
                                 syncResults.append(buildArtworkSyncResultObject(
-                                    key, QStringLiteral("pending"), {}, {}, 0, true, 0,
+                                    key, QStringLiteral("pending"), {}, item.coreContentId, 0, true, 0,
                                     item.corePaletteHex, item.corePlaceholderHex));
                             }
                             switchedToFallbackLocal = true;
@@ -7102,7 +7127,7 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
                     }
                     if (!switchedToFallbackLocal) {
                         syncResults.append(buildArtworkSyncResultObject(
-                            key, QStringLiteral("definitive_missing"), {}, {}, 0, true, 0,
+                            key, QStringLiteral("definitive_missing"), {}, item.coreContentId, 0, true, 0,
                             item.corePaletteHex, item.corePlaceholderHex));
                         DesiredArtworkEntry entry;
                         entry.item = std::move(item);
@@ -7152,7 +7177,7 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
                 }
                 // 2. Core cross-service fallback when direct alias misses.
                 CoreArtworkLookup coreLookup;
-                if (tryCoreFallback(coreLookup)) {
+                if (tryCoreFallback(coreLookup, /*allowLowerTierFallback=*/!extFetchable)) {
                     continue;
                 }
                 if (!extFetchable && !coreLookup.fallbackLocalPath.isEmpty()) {
@@ -7164,24 +7189,15 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
                         QFile::encodeName(item.directory).toStdString(),
                         QFile::encodeName(item.filePath).toStdString(),
                         item.tier);
-                    if (!item.corePaletteHex.isEmpty() || !item.corePlaceholderHex.isEmpty()) {
+                    if (!item.corePaletteHex.isEmpty() || !item.corePlaceholderHex.isEmpty() || !item.coreContentId.isEmpty()) {
                         syncResults.append(buildArtworkSyncResultObject(
-                            key, QStringLiteral("pending"), {}, {}, 0, true, 0,
+                            key, QStringLiteral("pending"), {}, item.coreContentId, 0, true, 0,
                             item.corePaletteHex, item.corePlaceholderHex));
                     }
-                } else if (staleCatalogueHandle || m_core.m_extensions == nullptr) {
+                } else if (staleCatalogueHandle || m_core.m_extensions == nullptr
+                           || item.extensionId.isEmpty() || item.artworkRef.isEmpty()) {
                     syncResults.append(buildArtworkSyncResultObject(
-                        key, QStringLiteral("transient_missing"), {}, {}, 0, true, 0,
-                        item.corePaletteHex, item.corePlaceholderHex));
-                    DesiredArtworkEntry entry;
-                    entry.item = std::move(item);
-                    entry.firstSeenMs = firstSeenMs;
-                    entry.completed = true;
-                    newDesired.insert(key, std::move(entry));
-                    continue;
-                } else if (item.extensionId.isEmpty() || item.artworkRef.isEmpty()) {
-                    syncResults.append(buildArtworkSyncResultObject(
-                        key, QStringLiteral("definitive_missing"), {}, {}, 0, true, 0,
+                        key, QStringLiteral("transient_missing"), {}, item.coreContentId, 0, true, 0,
                         item.corePaletteHex, item.corePlaceholderHex));
                     DesiredArtworkEntry entry;
                     entry.item = std::move(item);
@@ -7191,7 +7207,7 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
                     continue;
                 } else if (m_extensionArtworkMisses.contains(item.negativeCacheKey)) {
                     syncResults.append(buildArtworkSyncResultObject(
-                        key, QStringLiteral("definitive_missing"), {}, {}, 0, true, 0,
+                        key, QStringLiteral("definitive_missing"), {}, item.coreContentId, 0, true, 0,
                         item.corePaletteHex, item.corePlaceholderHex));
                     DesiredArtworkEntry entry;
                     entry.item = std::move(item);
@@ -7199,18 +7215,15 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
                     entry.completed = true;
                     newDesired.insert(key, std::move(entry));
                     continue;
-                } else if (!item.corePaletteHex.isEmpty() || !item.corePlaceholderHex.isEmpty()) {
+                } else if (!item.corePaletteHex.isEmpty() || !item.corePlaceholderHex.isEmpty() || !item.coreContentId.isEmpty()) {
                     syncResults.append(buildArtworkSyncResultObject(
-                        key, QStringLiteral("pending"), {}, {}, 0, true, 0,
+                        key, QStringLiteral("pending"), {}, item.coreContentId, 0, true, 0,
                         item.corePaletteHex, item.corePlaceholderHex));
                 }
             }
             if (item.source == QLatin1String("extension") && !extFetchable) {
-                const QString missStatus = (staleCatalogueHandle || m_core.m_extensions == nullptr)
-                    ? QStringLiteral("transient_missing")
-                    : QStringLiteral("definitive_missing");
                 syncResults.append(buildArtworkSyncResultObject(
-                    key, missStatus, {}, {}, 0, true, 0,
+                    key, QStringLiteral("transient_missing"), {}, item.coreContentId, 0, true, 0,
                     item.corePaletteHex, item.corePlaceholderHex));
                 DesiredArtworkEntry entry;
                 entry.item = std::move(item);
@@ -7331,7 +7344,8 @@ RuntimeIpcV2::CoreArtworkLookup RuntimeIpcV2::resolveArtworkViaCore(
     bool preferRelease,
     int tier,
     bool allowNowPlaying1024,
-    bool hintsOnly)
+    bool hintsOnly,
+    bool allowLowerTierFallback)
 {
     CoreArtworkLookup out;
     if ((recordingId.isEmpty() && releaseId.isEmpty()) || !m_core.m_selectedHistory) {
@@ -7382,6 +7396,12 @@ RuntimeIpcV2::CoreArtworkLookup RuntimeIpcV2::resolveArtworkViaCore(
         }
     };
     extractBestHints(res->direct);
+    for (const auto &art : res->direct) {
+        if (!art.sha256Hex.empty()) {
+            out.contentId = QString::fromStdString(art.sha256Hex);
+            break;
+        }
+    }
     if (out.paletteHex.isEmpty() || out.placeholderHex.isEmpty()) {
         extractBestHints(res->similarNeighbors);
     }
@@ -7391,9 +7411,11 @@ RuntimeIpcV2::CoreArtworkLookup RuntimeIpcV2::resolveArtworkViaCore(
 
     // 1. Direct depicted-by (already ordered release-first or recording-first by CoreStore).
     for (const auto &art : res->direct) {
-        const auto probe = store->probeByContentId(art.sha256Hex, tier, allowNowPlaying1024);
+        const auto probe = store->probeByContentId(
+            art.sha256Hex, tier, allowNowPlaying1024, allowLowerTierFallback);
         if (probe.hit) {
             out.warmHit = probe;
+            out.contentId = QString::fromStdString(probe.contentId);
             if (!art.paletteBytes.empty()) out.paletteHex = bytesToLowerHexString(art.paletteBytes);
             if (!art.placeholderBytes.empty()) out.placeholderHex = bytesToLowerHexString(art.placeholderBytes);
             return out;
@@ -7407,6 +7429,7 @@ RuntimeIpcV2::CoreArtworkLookup RuntimeIpcV2::resolveArtworkViaCore(
         if (probe.hit) {
             out.warmHit = probe;
             out.warmHitIsExtension = false;
+            out.contentId = QString::fromStdString(probe.contentId);
             return out;
         }
         if (out.fallbackLocalPath.isEmpty()) {
@@ -7420,9 +7443,11 @@ RuntimeIpcV2::CoreArtworkLookup RuntimeIpcV2::resolveArtworkViaCore(
 
     // 3. 1-hop accepted similar-cover neighbors.
     for (const auto &art : res->similarNeighbors) {
-        const auto probe = store->probeByContentId(art.sha256Hex, tier, allowNowPlaying1024);
+        const auto probe = store->probeByContentId(
+            art.sha256Hex, tier, allowNowPlaying1024, allowLowerTierFallback);
         if (probe.hit) {
             out.warmHit = probe;
+            out.contentId = QString::fromStdString(probe.contentId);
             if (!art.paletteBytes.empty()) out.paletteHex = bytesToLowerHexString(art.paletteBytes);
             if (!art.placeholderBytes.empty()) out.placeholderHex = bytesToLowerHexString(art.placeholderBytes);
             return out;

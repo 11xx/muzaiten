@@ -32,6 +32,7 @@ struct ScanFileState {
     bool retry = false;
     std::optional<ScanReadWitness> captured = std::nullopt;
     bool pending = false;
+    bool failedCurrent = false;
 };
 
 struct ScanFileChange {

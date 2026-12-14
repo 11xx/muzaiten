@@ -3558,41 +3558,57 @@ bool mzt_placeholder1_decode_rgba(const uint8_t *bytes, size_t len,
     return true;
 }
 
-uint32_t mzt_icon_bank_resolve_hero_placeholder(mzt_icon_bank *bank, mzt_renderer *r,
-                                                uint32_t hero_slot,
-                                                const uint8_t *placeholder_bytes,
-                                                size_t placeholder_len) {
-    if (bank == NULL || r == NULL || placeholder_bytes == NULL ||
-        placeholder_len < 6U || placeholder_len > sizeof(bank->hero_placeholders[0].bytes)) {
-        return 0U;
-    }
-    int idx = -1;
-    if (hero_slot == (uint32_t)MZT_IMG_HERO_PLACEHOLDER_DETAIL) {
-        idx = 0;
-    } else if (hero_slot == (uint32_t)MZT_IMG_HERO_PLACEHOLDER_NOW_PLAYING) {
-        idx = 1;
-    } else {
+uint32_t mzt_icon_bank_resolve_placeholder(mzt_icon_bank *bank, mzt_renderer *r,
+                                           const uint8_t *bytes, size_t len) {
+    if (bank == NULL || r == NULL || bytes == NULL ||
+        len < 5U || len > sizeof(bank->placeholder_pool[0].bytes)) {
         return 0U;
     }
 
-    mzt_hero_placeholder_slot *hp = &bank->hero_placeholders[idx];
-    if (hp->uploaded && (size_t)hp->len == placeholder_len &&
-        memcmp(hp->bytes, placeholder_bytes, placeholder_len) == 0 &&
-        mzt_renderer_get_image(r, hero_slot, NULL, NULL, NULL)) {
-        return hero_slot;
+    uint64_t h = icon_fnv1a64_bytes((const char *)bytes, len);
+    for (uint32_t i = 0U; i < (uint32_t)MZT_PLACEHOLDER_POOL_SLOTS; ++i) {
+        mzt_placeholder_pool_slot *ps = &bank->placeholder_pool[i];
+        if (ps->used && ps->hash == h && (size_t)ps->len == len &&
+            memcmp(ps->bytes, bytes, len) == 0) {
+            uint32_t slot_id = (uint32_t)MZT_IMG_PLACEHOLDER_BASE + i;
+            if (mzt_renderer_get_image(r, slot_id, NULL, NULL, NULL)) {
+                ps->last_used = ++bank->placeholder_tick;
+                return slot_id;
+            }
+            ps->used = false;
+            break;
+        }
     }
 
     uint8_t *rgba = NULL;
-    int w = 0, h = 0;
-    if (!mzt_placeholder1_decode_rgba(placeholder_bytes, placeholder_len, &rgba, &w, &h)) {
+    int w = 0, h_px = 0;
+    if (!mzt_placeholder1_decode_rgba(bytes, len, &rgba, &w, &h_px)) {
         return 0U;
     }
-    bool ok = mzt_renderer_set_image(r, hero_slot, w, h, rgba);
+
+    uint32_t victim = 0U;
+    uint64_t best_lru = UINT64_MAX;
+    for (uint32_t i = 0U; i < (uint32_t)MZT_PLACEHOLDER_POOL_SLOTS; ++i) {
+        if (!bank->placeholder_pool[i].used) {
+            victim = i;
+            break;
+        }
+        if (bank->placeholder_pool[i].last_used < best_lru) {
+            best_lru = bank->placeholder_pool[i].last_used;
+            victim = i;
+        }
+    }
+
+    uint32_t slot_id = (uint32_t)MZT_IMG_PLACEHOLDER_BASE + victim;
+    bool ok = mzt_renderer_set_image(r, slot_id, w, h_px, rgba);
     free(rgba);
     if (!ok) return 0U;
 
-    memcpy(hp->bytes, placeholder_bytes, placeholder_len);
-    hp->len = (uint8_t)placeholder_len;
-    hp->uploaded = true;
-    return hero_slot;
+    mzt_placeholder_pool_slot *ps = &bank->placeholder_pool[victim];
+    ps->hash = h;
+    memcpy(ps->bytes, bytes, len);
+    ps->len = (uint8_t)len;
+    ps->last_used = ++bank->placeholder_tick;
+    ps->used = true;
+    return slot_id;
 }

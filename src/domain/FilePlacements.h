@@ -48,6 +48,8 @@ struct FilePlacement {
     bool present, pending;
     bool retry = false;
     std::optional<ScanReadWitness> captured = std::nullopt;
+    bool failed = false;
+    bool failedCurrent = false;
 };
 
 struct FileCaptureTarget {

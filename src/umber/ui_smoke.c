@@ -1982,6 +1982,207 @@ done:
     return ok;
 }
 
+static bool smoke_artwork_placeholder_and_search(mzt_renderer *rnd) {
+    int pair[2] = {-1, -1};
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    bool ok = false;
+    char wire[16384];
+    if (ui == NULL || ipc == NULL ||
+        socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) != 0 ||
+        !mzt_ipc_attach_smoke_socket(ipc, pair[0])) {
+        goto done;
+    }
+    pair[0] = -1;
+    int peer = pair[1];
+    (void)smoke_peer_drain(peer, ipc, NULL, 0);
+    if (!smoke_peer_send_and_poll(peer, ipc,
+            "{\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":true}")) {
+        goto done;
+    }
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    mzt_ui_attach_renderer(ui, rnd);
+    mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+    mzt_ui_set_view(ui, MZT_VIEW_SEARCH);
+
+    /* PlayerBar (ID_PB_MINI_ART) renders placeholder/1 from __current__ when no full cover exists,
+     * and shares one pooled slot across surfaces using identical ThumbHash bytes. */
+    if (!smoke_peer_send_and_poll(peer, ipc,
+            "{\"type\":\"delta\",\"domain\":\"playback\","
+            "\"status\":{\"playback\":{\"state\":\"Playing\"},"
+            "\"track\":{\"title\":\"Thumb Track\",\"artist\":\"Artist\","
+            "\"album\":\"Album\",\"path\":\"/music/thumb.flac\"}}}") ||
+        !smoke_peer_send_and_poll(peer, ipc,
+            "{\"type\":\"artwork-ready\",\"domain\":\"artwork\",\"items\":["
+            "{\"key\":\"__current__\",\"status\":\"pending\","
+            "\"placeholder\":\"29f801070049645643603677054825473965852af30c9604ff\"},"
+            "{\"key\":\"core:rec_search_core\",\"status\":\"pending\","
+            "\"placeholder\":\"29f801070049645643603677054825473965852af30c9604ff\"}]}")) {
+        goto done;
+    }
+    const mzt_art_entry *cur_ae = mzt_ipc_artwork_entry(st, "__current__");
+    if (st->current_artwork_path[0] != '\0' || cur_ae == NULL || cur_ae->placeholder_len != 25U) {
+        goto done;
+    }
+
+    /* Populate Search v2 results (1 local + 1 Core-only recording_id) */
+    if (!mzt_ipc_search_v2(ipc, "kind", false, 0, 50)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t search_req_id = smoke_command_id(wire, "search-query");
+    if (!smoke_reply(peer, ipc, search_req_id,
+            "\"ok\":true,\"query_id\":1,\"index_state\":\"ready\",\"indexed_tracks\":2,\"total_matches\":2,"
+            "\"results\":["
+            "{\"score\":1.0,\"track\":{\"title\":\"So What\",\"artist\":\"Miles Davis\","
+            "\"album\":\"Kind of Blue\",\"date\":\"1959\",\"path\":\"/music/kind_of_blue.flac\","
+            "\"recording_id\":\"rec_search_local\",\"duration_sec\":562.0}},"
+            "{\"score\":0.9,\"track\":{\"title\":\"Core Only\",\"artist\":\"Core Artist\","
+            "\"album\":\"Core Album\",\"date\":\"2020\",\"path\":\"\","
+            "\"recording_id\":\"rec_search_core\",\"duration_sec\":210.0}}"
+            "]")) {
+        goto done;
+    }
+    if (st->search_hit_count != 2U) goto done;
+    mzt_ui_set_search_query(ui, "kind");
+    cat_copy(ui->live_search_sent, sizeof(ui->live_search_sent), "kind");
+    ui->live_search_dirty = false;
+
+    umber_frame uf;
+    memset(&uf, 0, sizeof(uf));
+    if (!mzt_ui_build_frame(ui, 1280, 800, st, rnd, &uf)) goto done;
+
+    /* Verify PlayerBar mini artwork, RS hero (if visible), and Search row 1 share one pooled slot */
+    uint32_t pb_ph_slot = 0U;
+    uint32_t rs_ph_slot = 0U;
+    uint32_t sr1_ph_slot = 0U;
+    for (uint32_t k = 0U; k < uf.count; ++k) {
+        const umber_command *cmd = &uf.commands[k];
+        if (cmd->kind != UMBER_IMAGE) continue;
+        if (cmd->ref < (uint32_t)MZT_IMG_PLACEHOLDER_BASE ||
+            cmd->ref >= (uint32_t)(MZT_IMG_PLACEHOLDER_BASE + MZT_PLACEHOLDER_POOL_SLOTS)) {
+            continue;
+        }
+        if (cmd->element == (uint32_t)ID_PB_MINI_ART) {
+            pb_ph_slot = cmd->ref;
+        } else if (cmd->element == (uint32_t)ID_RS_ART_BOX) {
+            rs_ph_slot = cmd->ref;
+        } else if (cmd->element == (uint32_t)ID_ROW_BASE + 16U + 1U) {
+            sr1_ph_slot = cmd->ref;
+        }
+    }
+    if (pb_ph_slot == 0U || sr1_ph_slot != pb_ph_slot ||
+        (rs_ph_slot != 0U && rs_ph_slot != pb_ph_slot)) {
+        fprintf(stderr, "smoke-placeholder: slots mismatch pb=%u rs=%u sr1=%u\n",
+                pb_ph_slot, rs_ph_slot, sr1_ph_slot);
+        goto done;
+    }
+
+    /* Verify Search visible rows set renders_artwork and populate core:<recording_id> fallback */
+    if (ui->vis_row_count < 2 || !ui->vis_rows[0].renders_artwork || !ui->vis_rows[1].renders_artwork ||
+        strcmp(ui->vis_rows[0].artwork_key, "/music/kind_of_blue.flac") != 0 ||
+        strcmp(ui->vis_rows[1].artwork_key, "core:rec_search_core") != 0) {
+        fprintf(stderr, "smoke-placeholder: vis_rows mismatch count=%d k0=%s k1=%s\n",
+                ui->vis_row_count,
+                ui->vis_row_count > 0 ? ui->vis_rows[0].artwork_key : "",
+                ui->vis_row_count > 1 ? ui->vis_rows[1].artwork_key : "");
+        goto done;
+    }
+
+    /* Verify artwork-sync dispatches both Search row keys */
+    (void)smoke_peer_drain(peer, ipc, NULL, 0);
+    mzt_ui_sync_live_ipc(ui, ipc, 2000.0);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (strstr(wire, "\"command\":\"artwork-sync\"") == NULL ||
+        strstr(wire, "/music/kind_of_blue.flac") == NULL ||
+        strstr(wire, "core:rec_search_core") == NULL) {
+        fprintf(stderr, "smoke-placeholder: artwork-sync missing keys wire=%.240s\n", wire);
+        goto done;
+    }
+
+    /* Verify zero bounds/overlap issues on Search row 0: leading artwork, 4 icons, and 4+ text lines */
+    gishur_box row_b = {0};
+    if (!mzt_find_box(&ui->last_gframe, ID_ROW_BASE, &row_b)) {
+        fprintf(stderr, "smoke-placeholder: row_b missing\n");
+        goto done;
+    }
+    float sx = 1.0f, sy = 1.0f;
+    mzt_renderer_scale(rnd, &sx, &sy);
+    float row_x0 = row_b.x * sx;
+    float row_y0 = row_b.y * sy;
+    float row_x1 = (row_b.x + row_b.width) * sx;
+    float row_y1 = (row_b.y + row_b.height) * sy;
+
+    bool found_art = false;
+    float art_x0 = 0.0f, art_y0 = 0.0f, art_x1 = 0.0f, art_y1 = 0.0f;
+    int icon_count = 0;
+    float icon_min_x = 1e9f;
+    float icon_max_x1 = 0.0f;
+    int text_count = 0;
+    for (uint32_t k = 0U; k < uf.count; ++k) {
+        const umber_command *cmd = &uf.commands[k];
+        if (cmd->kind == UMBER_IMAGE && cmd->element == (uint32_t)ID_ROW_BASE + 1U) {
+            if (!found_art) {
+                found_art = true;
+                art_x0 = cmd->x;
+                art_y0 = cmd->y;
+                art_x1 = cmd->x + cmd->w;
+                art_y1 = cmd->y + cmd->h;
+                if (fabsf(cmd->w - cmd->h) > 1.5f ||
+                    cmd->w < 48.0f * sx - 1.5f || cmd->w > 64.0f * sx + 1.5f ||
+                    art_x0 < row_x0 - 1.0f || art_y0 < row_y0 - 1.0f ||
+                    art_x1 > row_x1 + 1.0f || art_y1 > row_y1 + 1.0f) {
+                    fprintf(stderr, "smoke-placeholder: art bounds fail w=%.1f h=%.1f\n", cmd->w, cmd->h);
+                    goto done;
+                }
+            }
+        } else if (cmd->kind == UMBER_IMAGE && cmd->element == (uint32_t)ID_ROW_BASE &&
+                   (cmd->ref == (uint32_t)MZT_IMG_MUSIC_NOTE ||
+                    cmd->ref == (uint32_t)MZT_IMG_PERSON ||
+                    cmd->ref == (uint32_t)MZT_IMG_DISC ||
+                    cmd->ref == (uint32_t)MZT_IMG_FOLDER_OUTLINE)) {
+            icon_count++;
+            if (cmd->x < icon_min_x) icon_min_x = cmd->x;
+            if (cmd->x + cmd->w > icon_max_x1) icon_max_x1 = cmd->x + cmd->w;
+            if (cmd->y < row_y0 - 1.0f || cmd->y + cmd->h > row_y1 + 1.0f ||
+                cmd->x + cmd->w > row_x1 + 1.0f) {
+                fprintf(stderr, "smoke-placeholder: icon bounds fail\n");
+                goto done;
+            }
+        }
+    }
+    if (!found_art || icon_count != 4 || icon_min_x < art_x1 + 1.0f) {
+        fprintf(stderr, "smoke-placeholder: icon/art overlap found=%d icons=%d min_x=%.1f art_x1=%.1f\n",
+                found_art ? 1 : 0, icon_count, icon_min_x, art_x1);
+        goto done;
+    }
+
+    for (uint32_t k = 0U; k < uf.count; ++k) {
+        const umber_command *cmd = &uf.commands[k];
+        if (cmd->kind == UMBER_TEXT && cmd->element == (uint32_t)ID_ROW_BASE) {
+            text_count++;
+            if (cmd->x < icon_max_x1 + 1.0f ||
+                cmd->y < row_y0 - 1.0f || cmd->y + cmd->h > row_y1 + 1.0f ||
+                cmd->x + cmd->w > row_x1 + 1.0f) {
+                fprintf(stderr, "smoke-placeholder: text bounds fail x=%.1f icon_max=%.1f\n",
+                        cmd->x, icon_max_x1);
+                goto done;
+            }
+        }
+    }
+    if (text_count < 4) {
+        fprintf(stderr, "smoke-placeholder: text_count=%d\n", text_count);
+        goto done;
+    }
+
+    ok = true;
+done:
+    if (pair[0] >= 0) close(pair[0]);
+    if (pair[1] >= 0) close(pair[1]);
+    mzt_ui_attach_renderer(ui, NULL);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
 static bool smoke_artwork_core_evidence(mzt_renderer *rnd) {
     /* 1. palette/1 dominant OKLab -> sRGB decoding & validation */
     static const uint8_t pal_white[9] = {0x01, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00};
@@ -2029,22 +2230,27 @@ static bool smoke_artwork_core_evidence(mzt_renderer *rnd) {
         return false;
     }
 
-    /* 3. Dedicated hero placeholder slots (1476 & 1477), never cover LRU slots */
+    /* 3. Content-addressed placeholder/1 ThumbHash LRU pool (1476..1599, outside cover LRU) */
     mzt_icon_bank bank;
     mzt_icon_bank_init(&bank);
+    uint32_t s_bad_len = mzt_icon_bank_resolve_placeholder(&bank, rnd, ph_sq, 4U);
+    uint32_t s_bad_hdr = mzt_icon_bank_resolve_placeholder(&bank, rnd, ph_bad_bit23, sizeof(ph_bad_bit23));
+    uint32_t s1 = mzt_icon_bank_resolve_placeholder(&bank, rnd, ph_sq, sizeof(ph_sq));
+    uint32_t s1_dup = mzt_icon_bank_resolve_placeholder(&bank, rnd, ph_sq, sizeof(ph_sq));
+    uint32_t s2 = mzt_icon_bank_resolve_placeholder(&bank, rnd, ph_land, sizeof(ph_land));
     bool slots_ok =
-        mzt_icon_bank_resolve_hero_placeholder(&bank, rnd, MZT_IMG_COVER_BASE, ph_sq, sizeof(ph_sq)) == 0U &&
-        mzt_icon_bank_resolve_hero_placeholder(&bank, rnd, MZT_IMG_HERO_PLACEHOLDER_DETAIL, ph_sq, sizeof(ph_sq)) ==
-            (uint32_t)MZT_IMG_HERO_PLACEHOLDER_DETAIL &&
-        mzt_icon_bank_resolve_hero_placeholder(&bank, rnd, MZT_IMG_HERO_PLACEHOLDER_DETAIL, ph_sq, sizeof(ph_sq)) ==
-            (uint32_t)MZT_IMG_HERO_PLACEHOLDER_DETAIL &&
-        mzt_icon_bank_resolve_hero_placeholder(&bank, rnd, MZT_IMG_HERO_PLACEHOLDER_NOW_PLAYING, ph_land, sizeof(ph_land)) ==
-            (uint32_t)MZT_IMG_HERO_PLACEHOLDER_NOW_PLAYING;
+        s_bad_len == 0U && s_bad_hdr == 0U &&
+        s1 >= (uint32_t)MZT_IMG_PLACEHOLDER_BASE &&
+        s1 < (uint32_t)(MZT_IMG_PLACEHOLDER_BASE + MZT_PLACEHOLDER_POOL_SLOTS) &&
+        s1_dup == s1 &&
+        s2 >= (uint32_t)MZT_IMG_PLACEHOLDER_BASE &&
+        s2 < (uint32_t)(MZT_IMG_PLACEHOLDER_BASE + MZT_PLACEHOLDER_POOL_SLOTS) &&
+        s2 != s1;
     int img_w = 0, img_h = 0;
     slots_ok = slots_ok &&
-        mzt_renderer_get_image(rnd, MZT_IMG_HERO_PLACEHOLDER_DETAIL, &img_w, &img_h, NULL) &&
+        mzt_renderer_get_image(rnd, s1, &img_w, &img_h, NULL) &&
         img_w == 32 && img_h == 32 &&
-        mzt_renderer_get_image(rnd, MZT_IMG_HERO_PLACEHOLDER_NOW_PLAYING, &img_w, &img_h, NULL) &&
+        mzt_renderer_get_image(rnd, s2, &img_w, &img_h, NULL) &&
         img_w == 32 && img_h == 11;
     mzt_icon_bank_destroy(&bank);
     if (!slots_ok) return false;
@@ -2197,6 +2403,10 @@ static bool smoke_artwork_core_evidence(mzt_renderer *rnd) {
         mzt_art_sync_add(&aset_tm, st, &tm_it, 6100.0, false);
         if (aset_tm.count != 1U || !aset_tm.items[0].force_check) goto done;
     }
+
+    /* 6. Universal placeholder/1 PlayerBar rendering & Search results leading artwork */
+    if (!smoke_artwork_placeholder_and_search(rnd)) goto done;
+
     ok = true;
 done:
     if (peer >= 0) close(peer);

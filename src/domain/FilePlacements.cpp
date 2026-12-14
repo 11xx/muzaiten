@@ -24,14 +24,15 @@ FilePlacement placement(const Query &row, bool withWitness)
 {
     ScanFileSignature signature{row.integer(3), row.integer(4), std::nullopt};
     if (!row.null(5)) signature.mtimeNanoseconds = static_cast<int>(row.integer(5));
+    const auto failState = row.integer(8);
     FilePlacement file{std::string(row.text(0)), {std::string(row.text(1)), row.integer(2)}, signature,
-        row.integer(6) != 0, row.integer(7) != 0, row.integer(8) != 0};
+        row.integer(6) != 0, row.integer(7) != 0, failState != 0, std::nullopt, failState != 0, failState == 2};
     if (withWitness) {
         if (!row.null(9)) {
             const ScanFileSignature captured{row.integer(13), row.integer(14), static_cast<int>(row.integer(15))};
             file.captured = storedFileWitness(row, 9, captured);
         } else if (!row.null(13)) {
-            file.retry = true;
+            if (!file.failedCurrent) file.retry = true;
         }
     }
     return file;
@@ -112,7 +113,8 @@ std::string placementSelect(bool captureSchema, bool withWitness)
     std::string sql = R"(SELECT p.relative_path,i.public_id,p.version,p.byte_size,p.mtime_seconds,
         p.mtime_nanoseconds,p.present,p.pending,)";
     if (captureSchema)
-        sql += "EXISTS(SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid)";
+        sql += "COALESCE((SELECT CASE WHEN f.version=p.version THEN 2 ELSE 1 END"
+               " FROM ops_file_failure f WHERE f.file_rid=p.file_rid), 0)";
     else
         sql += "0";
     if (withWitness)
@@ -324,7 +326,7 @@ PlacementUpdate updateFilePlacements(const Database &db, const UpdateFilePlaceme
             handle.version = nextVersion(handle.version);
             const auto &signature = present ? *change.signature : before->signature;
             const bool returned = present && !before->present;
-            const bool pending = before->pending || modified || change.reread || (present && before->retry)
+            const bool pending = before->pending || modified || change.reread || (present && before->failed)
                 || (returned && retiredScannerBinding(db, handle.file));
             write(db, R"(UPDATE ops_file_placement SET version=?3,byte_size=?4,mtime_seconds=?5,
                 mtime_nanoseconds=?6,present=?7,pending=?8 WHERE root=?1 AND relative_path=?2)",
@@ -334,7 +336,7 @@ PlacementUpdate updateFilePlacements(const Database &db, const UpdateFilePlaceme
                 result.changedLocalFiles.push_back(handle.file);
                 recordBindingPlacement(db, command.scan, *before, handle, present);
             }
-            if (present && before->retry)
+            if (present && before->failed)
                 write(db, "DELETE FROM ops_file_failure WHERE file_rid=?1", *identityRow(db, handle.file));
             result.changed = true;
         }

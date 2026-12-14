@@ -158,6 +158,7 @@ public:
     void openCatalogueDetailRoute(QUuid route, quint64 serial, const ExtensionCatalogue::Session &session,
                                   QString destination, ExtensionCatalogue::Detail detail);
     std::optional<ExtensionCatalogue::Session> readyTrackSession(const Track &track, const QString &capability) const;
+    bool canStartTrackRadio(const Track &track) const;
     QString declaredEntityDestination(const ExtensionCatalogue::Session &session,
                                       const ExtensionCatalogue::Detail &detail) const;
     void queryCatalogueRoute(QUuid route, quint64 serial, ExtensionCatalogue::Query query,

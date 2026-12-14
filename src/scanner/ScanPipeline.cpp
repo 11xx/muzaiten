@@ -428,8 +428,13 @@ qint64 ScanPipeline::deliverFilePlacements(std::string_view root,
         if (old != unseen.end()) {
             const auto observed = old->second;
             unseen.erase(old);
-            reread = reread || (m_fileReads && (observed.retry
-                || (observed.captured && *observed.captured != item.observed)));
+            const bool skipFailedUnchanged = !m_options.forceFullRescan
+                && observed.failedCurrent && observed.present
+                && observed.signature == item.observed.signature;
+            if (!skipFailedUnchanged) {
+                reread = reread || (m_fileReads && (observed.retry
+                    || (observed.captured && *observed.captured != item.observed)));
+            }
             if (!reread && observed.present && observed.signature == item.observed.signature) {
                 if (incomplete && observed.pending && m_fileReads) foreground.push_back(item.path);
                 else ++unchanged;

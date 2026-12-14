@@ -182,7 +182,8 @@ public:
                                              bool allowNowPlaying1024 = false) const;
     [[nodiscard]] ProbeResult probeByContentId(std::string_view sha256Hex,
                                                int requestedPx,
-                                               bool allowNowPlaying1024 = false) const;
+                                               bool allowNowPlaying1024 = false,
+                                               bool allowLowerTierFallback = false) const;
 
     // Reads untouched original local artwork bytes (sidecar image or TagLib
     // embedded PICTURE) off the display path for post-delivery Core signing.
@@ -340,7 +341,8 @@ private:
 
     std::optional<std::string> lookupExtRefAliasLocked(const std::string &extensionId,
                                                        const std::string &connectionId,
-                                                       const std::string &artworkRef) const;
+                                                       const std::string &artworkRef,
+                                                       bool allowConnectionFallback = true) const;
     void upsertExtRefAliasLocked(const std::string &extensionId,
                                  const std::string &connectionId,
                                  const std::string &artworkRef,

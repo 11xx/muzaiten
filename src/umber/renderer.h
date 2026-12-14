@@ -53,7 +53,7 @@ typedef struct mzt_render_timings {
 } mzt_render_timings;
 
 enum {
-    MZT_RENDERER_MAX_IMAGES = 1536,
+    MZT_RENDERER_MAX_IMAGES = 1600,
     MZT_RENDERER_COVER_BASE = 64,
     MZT_RENDERER_COVER_MAX = 1463,
 };

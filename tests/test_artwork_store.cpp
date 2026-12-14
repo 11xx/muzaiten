@@ -939,6 +939,55 @@ void testExtensionMultiSizeAliasNoDowngrade()
     std::cout << "PASS testExtensionMultiSizeAliasNoDowngrade\n";
 }
 
+// 11. probeByContentId exact tier miss vs allowLowerTierFallback returning largest live lower tier.
+void testProbeByContentIdLowerTierFallback()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 2;
+    ArtworkStore store(cfg);
+    store.waitForIdle();
+
+    const auto img256 = makeNoisyJpegBytes(256, 256, 7331);
+    const std::string sha = sha256Hex(img256);
+
+    const auto ing = ingestExtSync(store, "org.test.ext", "conn-fb", "cover-256", img256, sha, 256);
+    CHECK(ing.status == ResolveStatus::Ready);
+    CHECK(ing.contentId == sha);
+    CHECK(ing.tier == 256);
+    CHECK(fs::exists(ing.path));
+
+    // Exact probe at 512 px misses because only {64, 128, 256} were materialized.
+    const auto exactMiss = store.probeByContentId(sha, 512, true, false);
+    CHECK(!exactMiss.hit);
+
+    // Lower-tier fallback at 512 px hits the largest live on-disk tier (256 px).
+    const auto fallbackHit = store.probeByContentId(sha, 512, true, true);
+    CHECK(fallbackHit.hit);
+    CHECK(fallbackHit.contentId == sha);
+    CHECK(fallbackHit.tier == 256);
+    CHECK(fallbackHit.path == ing.path);
+    CHECK(fs::exists(fallbackHit.path));
+
+    // Exact probe at 256 px still returns 256 px directly.
+    const auto exactHit = store.probeByContentId(sha, 256, true, true);
+    CHECK(exactHit.hit);
+    CHECK(exactHit.tier == 256);
+    CHECK(exactHit.path == ing.path);
+
+    // Public queue probe (empty connection_id) reuses an alias stored under a scoped connection,
+    // while another distinct non-empty connection does NOT inherit conn-fb's private alias.
+    const auto publicProbe = store.probeExtension("org.test.ext", "", "cover-256", "", 64);
+    CHECK(publicProbe.hit);
+    CHECK(publicProbe.contentId == sha);
+    CHECK(publicProbe.tier == 64);
+    const auto otherConnProbe = store.probeExtension("org.test.ext", "conn-other", "cover-256", "", 64);
+    CHECK(!otherConnProbe.hit);
+
+    std::cout << "PASS testProbeByContentIdLowerTierFallback\n";
+}
+
 } // namespace
 
 int main()
@@ -953,6 +1002,7 @@ int main()
     testPriorityOrderingAndCancellation();
     testWarmProbesBatchedTouchAndReconcile();
     testExtensionMultiSizeAliasNoDowngrade();
+    testProbeByContentIdLowerTierFallback();
 
     if (gFailures > 0) {
         std::cerr << gFailures << " check(s) failed\n";

@@ -545,8 +545,14 @@ QString PlayerCore::sourceDisplayName(const QString &extensionId) const
 int PlayerCore::continuationSeedIndex() const
 {
     // A shuffled queue has a known final occurrence once the last draw plays.
-    if (m_shuffleMode != ShuffleMode::Off && !m_radioActive && m_queueIndex >= 0
-        && !shuffleHasPendingRows()) return m_queueIndex;
+    if (m_shuffleMode != ShuffleMode::Off && !m_radioActive
+        && m_queueIndex >= 0 && m_queueIndex < m_queue.size()
+        && !shuffleHasPendingRows()) {
+        const Track &current = m_queue.at(m_queueIndex);
+        if (!current.missing && !current.path.isEmpty() && current.extensionListingError.isEmpty()) {
+            return m_queueIndex;
+        }
+    }
     for (int i = static_cast<int>(m_queue.size()) - 1; i >= 0; --i) {
         const Track &track = m_queue.at(i);
         if (!track.missing && !track.path.isEmpty() && track.extensionListingError.isEmpty()) return i;

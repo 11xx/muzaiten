@@ -6600,6 +6600,46 @@ std::optional<ExtensionCatalogue::Session> ExtensionHost::readyTrackSession(
     return ExtensionCatalogue::Session{route.extensionId, entry->approval.fingerprint, entry->generation, *entry->binding};
 }
 
+bool ExtensionHost::canStartTrackRadio(const Track &track) const
+{
+    if (readyTrackSession(track, u"radio"_s).has_value()) return true;
+    const auto media = MediaRef::fromUri(track.path);
+    if (!media || !track.hasServiceSource() || track.missing) return false;
+    const auto routing = serviceRouting();
+    const auto route = routing->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
+    if (route.status != ServiceRouteResult::Status::Routed || route.extensionId != media->extensionId
+        || route.uri != track.path)
+        return false;
+    const auto *entry = d->find(route.extensionId);
+    if (!entry || !d->backlogsLoaded || !d->eligible(*entry) || entry->removing || entry->opening
+        || entry->reopenRejected)
+        return false;
+    // Allow radio availability when an enabled helper is merely idle-stopped;
+    // if the helper is live and readyTrackSession missed, admission failed for a real reason.
+    if (d->live(*entry, entry->generation)) return false;
+    const auto approval = readApproval(d->settings.setting(approvalKey(route.extensionId)));
+    const auto granted = grantFor(entry->manifest, approval);
+    if (!entry->manifest.status.granted.contains(u"radio"_s)
+        || !entry->manifest.status.granted.contains(u"media.resolve"_s)
+        || !granted.contains(u"radio"_s)
+        || !granted.contains(u"media.resolve"_s))
+        return false;
+    if (const auto ready = d->explicitCapabilityReadiness(*entry, u"radio"_s);
+        ready && ready->state != ExtensionReadiness::State::Ready)
+        return false;
+    if (const auto ready = d->explicitCapabilityReadiness(*entry, u"media.resolve"_s);
+        ready && ready->state != ExtensionReadiness::State::Ready)
+        return false;
+    if (!entry->manifest.status.granted.contains(u"connections"_s)) {
+        return route.connectionId.isEmpty();
+    }
+    const auto *storedConn = d->currentConnection(*entry);
+    if (!storedConn || storedConn->removed || storedConn->status.retired
+        || storedConn->fingerprint != approval.fingerprint)
+        return false;
+    return routing->artworkConnection(route) == storedConn->status.ref.id;
+}
+
 QString ExtensionHost::declaredEntityDestination(const ExtensionCatalogue::Session &session,
                                                  const ExtensionCatalogue::Detail &detail) const
 {

@@ -81,6 +81,7 @@ class AppCore final : public QObject {
     friend class LocalFileExplorerTest;
     friend class TestScrobbleBackfill;
     friend class RuntimeIpcV2;
+    friend class RuntimeIpcV2Test;
     Q_OBJECT
 
 public:
@@ -385,7 +386,7 @@ public:
     void rememberExtensionTrackMetadata(const Track &track);
     void rememberExtensionArtworkSha256(const QString &extensionId, const QString &artworkRef,
                                         const QString &sha256Hex);
-    void scheduleExtensionQueueBackfill();
+    void scheduleExtensionQueueBackfill(int delayMs = 250);
     void propagatePreferenceToExtension(const Track &track, const QString &recordingSubject,
                                         const QString &preference, bool playbackCheckOnly = false);
     const StoreGeneration &stores() const { return m_stores; }
@@ -837,6 +838,8 @@ private:
     bool m_extensionMetaCacheDirty = false;
     qint64 m_extensionMetaLastSavedMs = 0;
     QSet<QString> m_extensionBackfillAttempted;
+    QSet<QString> m_extensionBackfillInFlightKeys;
+    QHash<QString, int> m_extensionBackfillFailCounts;
     bool m_extensionBackfillInFlight = false;
     bool m_extensionBackfillScheduled = false;
     int m_extensionBackfillRequestsThisRev = 0;
