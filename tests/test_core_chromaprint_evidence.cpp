@@ -749,9 +749,16 @@ void CoreChromaprintEvidenceTest::artworkPdqListingChromaprintAndCatalogueTable(
     art1.height = 128;
     art1.pdq = pdqA.encoded;
     art1.at = 1700000101000LL;
+    const std::string art1CmdId = md::TypeId::mint("cmd").format();
     const auto art1Res = submitCoreCommand(fixture,
-        domain::CoreCommand{md::TypeId::mint("cmd").format(), art1, std::nullopt});
+        domain::CoreCommand{art1CmdId, art1, std::nullopt});
     QVERIFY2(art1Res.has_value(), art1Res.has_value() ? "" : art1Res.error().detail.c_str());
+    QVERIFY(art1Res->evidenceId.has_value());
+    // Receipt replay for AdmitArtworkObservation must return the original evidenceId cleanly.
+    const auto art1Replay = submitCoreCommand(fixture,
+        domain::CoreCommand{art1CmdId, art1, std::nullopt});
+    QVERIFY2(art1Replay.has_value(), art1Replay.has_value() ? "" : art1Replay.error().detail.c_str());
+    QCOMPARE(art1Replay->evidenceId, art1Res->evidenceId);
 
     domain::AdmitArtworkObservation art2 = art1;
     art2.recording = extRecId;
@@ -774,11 +781,67 @@ void CoreChromaprintEvidenceTest::artworkPdqListingChromaprintAndCatalogueTable(
     listFp.durationMs = localFp->durationMs;
     listFp.fingerprint = localFp->rawFingerprint;
     listFp.at = 1700000103000LL;
+    const std::string listFpCmdId = md::TypeId::mint("cmd").format();
     const auto listFpRes = submitCoreCommand(fixture,
-        domain::CoreCommand{md::TypeId::mint("cmd").format(), listFp, std::nullopt});
+        domain::CoreCommand{listFpCmdId, listFp, std::nullopt});
     QVERIFY2(listFpRes.has_value(), listFpRes.has_value() ? "" : listFpRes.error().detail.c_str());
+    QVERIFY(listFpRes->evidenceId.has_value());
+    // Receipt replay for AdmitListingChromaprint must return the original evidenceId cleanly.
+    const auto listFpReplay = submitCoreCommand(fixture,
+        domain::CoreCommand{listFpCmdId, listFp, std::nullopt});
+    QVERIFY2(listFpReplay.has_value(), listFpReplay.has_value() ? "" : listFpReplay.error().detail.c_str());
+    QCOMPARE(listFpReplay->evidenceId, listFpRes->evidenceId);
 
     QCOMPARE(revision(), beforeArtwork);
+
+    // AdmitAcoustIdCandidates accepts an active listing_* subject and rejects unknown/inactive listings.
+    {
+        domain::AdmitAcoustIdCandidates listingCand;
+        listingCand.file = extListingId;
+        listingCand.acoustIdTracks = {"acoustid/track:11111111-2222-3333-4444-555555555555"};
+        listingCand.recordingMbids = {"musicbrainz-recording:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"};
+        listingCand.at = 1700000103500LL;
+        const auto listingCandRes = submitCoreCommand(fixture,
+            domain::CoreCommand{md::TypeId::mint("cmd").format(), listingCand, std::nullopt});
+        QVERIFY2(listingCandRes.has_value(),
+                 listingCandRes.has_value() ? "" : listingCandRes.error().detail.c_str());
+        QCOMPARE(listingCandRes->revisions.size(), std::size_t{2});
+
+        // Unknown listing_* must be rejected as unheld.
+        domain::AdmitAcoustIdCandidates unknownListingCand = listingCand;
+        unknownListingCand.file = md::TypeId::mint("listing").format();
+        const auto unknownRes = submitCoreCommand(fixture,
+            domain::CoreCommand{md::TypeId::mint("cmd").format(), unknownListingCand, std::nullopt});
+        QVERIFY(!unknownRes.has_value());
+        QCOMPARE(unknownRes.error().code, domain::CoreErrorCode::Unheld);
+
+        // Inactive listing_* (held without an accepted listing-of link) must be rejected as unheld.
+        const std::string unlinkedListingId = md::TypeId::mint("listing").format();
+        {
+            auto core = domain::CoreStore::open(pair->corePath());
+            QVERIFY(core.has_value());
+            const auto inst = core->installation();
+            QVERIFY(inst.has_value());
+            domain::AdmitCatalogue seedUnlinked;
+            seedUnlinked.origin = inst->writerOrigin;
+            auto lstObj = md::object();
+            md::setMember(lstObj, "id", md::stringValue(unlinkedListingId));
+            md::setMember(lstObj, "scope", md::stringValue("account"));
+            md::setMember(lstObj, "service", md::stringValue("youtube-music"));
+            md::setMember(lstObj, "key", md::stringValue("vid-unlinked-1"));
+            md::setMember(lstObj, "instance", md::stringValue("org.muzaiten.ytm/conn/track/recording"));
+            seedUnlinked.records.push_back({md::RecordKind::Listing, md::encodeRecord(lstObj)});
+            const auto seeded = submitCoreCommand(fixture,
+                domain::CoreCommand{md::TypeId::mint("cmd").format(), std::move(seedUnlinked), std::nullopt});
+            QVERIFY2(seeded.has_value(), seeded.has_value() ? "" : seeded.error().detail.c_str());
+        }
+        domain::AdmitAcoustIdCandidates unlinkedCand = listingCand;
+        unlinkedCand.file = unlinkedListingId;
+        const auto unlinkedRes = submitCoreCommand(fixture,
+            domain::CoreCommand{md::TypeId::mint("cmd").format(), unlinkedCand, std::nullopt});
+        QVERIFY(!unlinkedRes.has_value());
+        QCOMPARE(unlinkedRes.error().code, domain::CoreErrorCode::Unheld);
+    }
 
     // Verify LSH candidate lookup finds the local file from the listing and AdmitAudioMatch links them.
     {

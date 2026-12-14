@@ -5682,7 +5682,7 @@ static void sync_art_ext_with_damage(mzt_ipc *ipc, const mzt_ipc_state *st, cons
 
 static void sync_art_visible_row(mzt_ipc *ipc, const mzt_ipc_state *st, const mzt_visible_row_meta *rm,
                                  int art_res, double now_ms, bool ext_ready_changed, int *art_budget) {
-    if (*art_budget <= 0 || rm == NULL || rm->is_dir) return;
+    if (*art_budget <= 0 || rm == NULL || rm->is_dir || rm->is_separator || !rm->renders_artwork) return;
     char rk[384];
     mzt_format_track_art_key(rm->artwork_key, rm->ext_id, rm->ext_artwork_ref, rm->path, rk);
     if (rk[0] == '\0') return;

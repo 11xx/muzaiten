@@ -4493,6 +4493,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         }
     }
     mzt_refresh_active_theme(ui);
+    mzt_icon_bank_begin_frame(&ui->icon_bank);
 
     if (ui->renderer_mut != NULL) {
         umber *mc = mzt_renderer_measure_core(ui->renderer_mut);
@@ -6426,25 +6427,27 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                     int tidx = ui->tmp_drawer_indices[dt];
                     const mzt_cat_track *tr = &ui->catalog.tracks[tidx];
                     uint32_t drid = ID_EXPLORER_DRAWER;
+                    mzt_visible_row_meta *drawer_rm = NULL;
                     if (mzt_ui_ensure_vis_drawer_rows(ui, ui->vis_drawer_row_count + 1)) {
                         drid = ID_EXPLORER_ROW_BASE + (uint32_t)ui->vis_drawer_row_count;
-                        mzt_visible_row_meta *rm = &ui->vis_drawer_rows[ui->vis_drawer_row_count++];
+                        drawer_rm = &ui->vis_drawer_rows[ui->vis_drawer_row_count++];
+                        memset(drawer_rm, 0, sizeof(*drawer_rm));
                         float top = has_alb_vp ? fmaxf(rb.y, alb_vp.y) : rb.y;
                         float bottom = has_alb_vp ? fminf(rb.y + rb.height, alb_vp.y + alb_vp.height) : rb.y + rb.height;
-                        rm->hit_rect = (gishur_rect){rb.x, top, rb.width, bottom - top};
-                        rm->global_index = tr->queue_index;
-                        rm->catalog_index = tidx;
-                        rm->is_dir = false;
-                        cat_copy(rm->occurrence_id, sizeof(rm->occurrence_id), tr->occurrence_id);
-                        cat_copy(rm->title, sizeof(rm->title), tr->title);
-                        cat_copy(rm->path, sizeof(rm->path), tr->path);
-                        cat_copy(rm->parent_dir, sizeof(rm->parent_dir), tr->parent_dir);
-                        cat_copy(rm->ext_id, sizeof(rm->ext_id), tr->ext_id);
-                        cat_copy(rm->ext_connection_id, sizeof(rm->ext_connection_id), tr->ext_connection_id);
-                        cat_copy(rm->ext_artwork_ref, sizeof(rm->ext_artwork_ref), tr->ext_artwork_ref);
-                        cat_copy(rm->ext_artwork_sha256, sizeof(rm->ext_artwork_sha256), tr->ext_artwork_sha256);
+                        drawer_rm->hit_rect = (gishur_rect){rb.x, top, rb.width, bottom - top};
+                        drawer_rm->global_index = tr->queue_index;
+                        drawer_rm->catalog_index = tidx;
+                        drawer_rm->is_dir = false;
+                        cat_copy(drawer_rm->occurrence_id, sizeof(drawer_rm->occurrence_id), tr->occurrence_id);
+                        cat_copy(drawer_rm->title, sizeof(drawer_rm->title), tr->title);
+                        cat_copy(drawer_rm->path, sizeof(drawer_rm->path), tr->path);
+                        cat_copy(drawer_rm->parent_dir, sizeof(drawer_rm->parent_dir), tr->parent_dir);
+                        cat_copy(drawer_rm->ext_id, sizeof(drawer_rm->ext_id), tr->ext_id);
+                        cat_copy(drawer_rm->ext_connection_id, sizeof(drawer_rm->ext_connection_id), tr->ext_connection_id);
+                        cat_copy(drawer_rm->ext_artwork_ref, sizeof(drawer_rm->ext_artwork_ref), tr->ext_artwork_ref);
+                        cat_copy(drawer_rm->ext_artwork_sha256, sizeof(drawer_rm->ext_artwork_sha256), tr->ext_artwork_sha256);
                         mzt_format_track_art_key(tr->artwork_key, tr->ext_id, tr->ext_artwork_ref, tr->path,
-                                                 rm->artwork_key);
+                                                 drawer_rm->artwork_key);
                     }
                     bool is_cur = mzt_ipc_has_active_track(ipc) &&
                         (tr->path[0] != '\0' && ipc->current_path[0] != '\0'
@@ -6470,6 +6473,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                         int ck = ui->active_cols[c].col_kind;
                         gishur_box cb = {cx, rb.y, dcw[c], rb.height, gishur_attach_idx_invalid(), 0U};
                         if (ck == COL_KIND_ART) {
+                            if (drawer_rm != NULL) drawer_rm->renders_artwork = true;
                             gishur_box thb = {cx + 4.0f, floorf(rb.y + (rb.height - 16.0f) * 0.5f),
                                               16.0f, 16.0f, gishur_attach_idx_invalid(), 0U};
                             emit_cover_art_live(ui, ipc, drid, &thb, tr->path,
@@ -8369,23 +8373,25 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                           (ui->view == MZT_VIEW_FILES && ui->selected_row < 0 && ui->selected_row_count == 0 && slot == 0U);
             bool full_accent_sel = is_sel && (ui->view == MZT_VIEW_FILES);
 
+            mzt_visible_row_meta *row_rm = NULL;
             if (mzt_ui_ensure_vis_rows(ui, ui->vis_row_count + 1)) {
-                mzt_visible_row_meta *rm = &ui->vis_rows[ui->vis_row_count++];
-                rm->global_index = (ui->view == MZT_VIEW_QUEUE && live_tr != NULL && live_tr->index >= 0)
+                row_rm = &ui->vis_rows[ui->vis_row_count++];
+                memset(row_rm, 0, sizeof(*row_rm));
+                row_rm->global_index = (ui->view == MZT_VIEW_QUEUE && live_tr != NULL && live_tr->index >= 0)
                     ? live_tr->index : (int)gidx;
-                rm->playlist_item_id = pl_row ? pl_row->item_id : 0;
-                rm->catalog_index = cat_idx;
-                rm->is_dir = (fe != NULL && fe->is_dir);
-                rm->is_separator = false;
-                cat_copy(rm->occurrence_id, sizeof(rm->occurrence_id), t_occ);
-                cat_copy(rm->title, sizeof(rm->title), t_title);
-                cat_copy(rm->path, sizeof(rm->path), t_path);
-                cat_copy(rm->parent_dir, sizeof(rm->parent_dir), t_pdir);
-                cat_copy(rm->artwork_key, sizeof(rm->artwork_key), t_artk);
-                cat_copy(rm->ext_id, sizeof(rm->ext_id), t_eid);
-                cat_copy(rm->ext_connection_id, sizeof(rm->ext_connection_id), t_ecid);
-                cat_copy(rm->ext_artwork_ref, sizeof(rm->ext_artwork_ref), t_eref);
-                cat_copy(rm->ext_artwork_sha256, sizeof(rm->ext_artwork_sha256), t_esha);
+                row_rm->playlist_item_id = pl_row ? pl_row->item_id : 0;
+                row_rm->catalog_index = cat_idx;
+                row_rm->is_dir = (fe != NULL && fe->is_dir);
+                row_rm->is_separator = false;
+                cat_copy(row_rm->occurrence_id, sizeof(row_rm->occurrence_id), t_occ);
+                cat_copy(row_rm->title, sizeof(row_rm->title), t_title);
+                cat_copy(row_rm->path, sizeof(row_rm->path), t_path);
+                cat_copy(row_rm->parent_dir, sizeof(row_rm->parent_dir), t_pdir);
+                cat_copy(row_rm->artwork_key, sizeof(row_rm->artwork_key), t_artk);
+                cat_copy(row_rm->ext_id, sizeof(row_rm->ext_id), t_eid);
+                cat_copy(row_rm->ext_connection_id, sizeof(row_rm->ext_connection_id), t_ecid);
+                cat_copy(row_rm->ext_artwork_ref, sizeof(row_rm->ext_artwork_ref), t_eref);
+                cat_copy(row_rm->ext_artwork_sha256, sizeof(row_rm->ext_artwork_sha256), t_esha);
             }
 
             /* Saved / imported playlist match-state styling (matches Qt PlaylistView roles). */
@@ -8490,6 +8496,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 }
 
                 if (ck == COL_KIND_ART) {
+                    if (row_rm != NULL && ui->view != MZT_VIEW_FILES) row_rm->renders_artwork = true;
                     emit_cover_art_fit(ui, ipc, (uint32_t)(rid + UINT64_C(1) + (uint64_t)c), &b,
                                        cfg->tracks_art_fit, t_path, t_artk, 2.0f, list_clip);
                 } else if (ck == COL_KIND_RATING) {
@@ -8513,6 +8520,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 } else if (ck == COL_KIND_TITLE &&
                            (ui->view == MZT_VIEW_LIBRARY || ui->view == MZT_VIEW_QUEUE || ui->view == MZT_VIEW_PLAYLISTS) &&
                            (cfg->tracks_art_mode == MZT_ART_INLINE || cfg->tracks_art_mode == MZT_ART_BOTH)) {
+                    if (row_rm != NULL) row_rm->renders_artwork = true;
                     float thumb_sz = b.height - 2.0f;
                     if (thumb_sz < 14.0f) thumb_sz = 14.0f;
                     if (thumb_sz > 42.0f) thumb_sz = 42.0f;
@@ -8753,21 +8761,23 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 }
                 char artk[384];
                 mzt_format_track_art_key(raw_ak, eid, eref, path, artk);
+                mzt_visible_row_meta *rs_rm = NULL;
                 if (mzt_ui_ensure_vis_rs_rows(ui, ui->vis_rs_row_count + 1)) {
-                    mzt_visible_row_meta *rm = &ui->vis_rs_rows[ui->vis_rs_row_count++];
-                    rm->global_index = qi;
-                    rm->catalog_index = qi;
-                    rm->is_dir = false;
-                    rm->is_separator = false;
-                    cat_copy(rm->occurrence_id, sizeof(rm->occurrence_id), occ);
-                    cat_copy(rm->title, sizeof(rm->title), title);
-                    cat_copy(rm->path, sizeof(rm->path), path);
-                    cat_copy(rm->parent_dir, sizeof(rm->parent_dir), pdir);
-                    cat_copy(rm->artwork_key, sizeof(rm->artwork_key), artk);
-                    cat_copy(rm->ext_id, sizeof(rm->ext_id), eid);
-                    cat_copy(rm->ext_connection_id, sizeof(rm->ext_connection_id), ecid);
-                    cat_copy(rm->ext_artwork_ref, sizeof(rm->ext_artwork_ref), eref);
-                    cat_copy(rm->ext_artwork_sha256, sizeof(rm->ext_artwork_sha256), esha);
+                    rs_rm = &ui->vis_rs_rows[ui->vis_rs_row_count++];
+                    memset(rs_rm, 0, sizeof(*rs_rm));
+                    rs_rm->global_index = qi;
+                    rs_rm->catalog_index = qi;
+                    rs_rm->is_dir = false;
+                    rs_rm->is_separator = false;
+                    cat_copy(rs_rm->occurrence_id, sizeof(rs_rm->occurrence_id), occ);
+                    cat_copy(rs_rm->title, sizeof(rs_rm->title), title);
+                    cat_copy(rs_rm->path, sizeof(rs_rm->path), path);
+                    cat_copy(rs_rm->parent_dir, sizeof(rs_rm->parent_dir), pdir);
+                    cat_copy(rs_rm->artwork_key, sizeof(rs_rm->artwork_key), artk);
+                    cat_copy(rs_rm->ext_id, sizeof(rs_rm->ext_id), eid);
+                    cat_copy(rs_rm->ext_connection_id, sizeof(rs_rm->ext_connection_id), ecid);
+                    cat_copy(rs_rm->ext_artwork_ref, sizeof(rs_rm->ext_artwork_ref), eref);
+                    cat_copy(rs_rm->ext_artwork_sha256, sizeof(rs_rm->ext_artwork_sha256), esha);
                 }
                 if (has_rq_vp && (b.y >= rq_vp.y + rq_vp.height - 0.5f || b.y + b.height <= rq_vp.y + 0.5f)) {
                     continue;
@@ -8815,6 +8825,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 if (rs_th < 14.0f) rs_th = 14.0f;
                 gishur_box thb = {b.x + 34.0f, floorf(b.y + (b.height - rs_th) * 0.5f), rs_th, rs_th,
                                   gishur_attach_idx_invalid(), 0U};
+                if (rs_rm != NULL) rs_rm->renders_artwork = true;
                 emit_cover_art_live(ui, ipc, (uint32_t)rrid, &thb, path,
                                     artk[0] ? artk : (alb[0] ? alb : title), NULL, NULL, 2.0f, false, rq_clip,
                                     NULL, NULL, NULL);

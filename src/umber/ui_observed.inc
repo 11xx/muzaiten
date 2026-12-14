@@ -69,7 +69,7 @@ static bool live_playlist(const mzt_ipc_state *st) {
 }
 
 const char *mzt_observed_extension_id(const mzt_ipc_state *st) {
-    if (!live_playlist(st) || st->ext_loading) return "";
+    if (!live_playlist(st)) return "";
     const mzt_json *rows = mzt_json_get(st->workflows[MZT_WORKFLOW_OBS_LIST].data, "playlists");
     for (size_t i = 0; i < mzt_json_len(rows); ++i) {
         const mzt_json *r = mzt_json_at(rows, i);
@@ -199,7 +199,7 @@ static bool observed_visit(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, co
     /* Preserve the route's accepted prefix and its opaque cursor on return.
      * Paging still needs directional input or an explicit request. */
     mzt_ext_history *h = ui->ext_history;
-    if (h && h->count && !strcmp(h->extension_id, ext) && st->ext_has_more &&
+    if (h && h->count && !strcmp(h->extension_id, ext) && !st->ext_loading && st->ext_has_more &&
         !strcmp(mzt_observed_extension_id(st), ui->observed.id)) {
         mzt_ext_visit *current = &h->visits[h->cursor];
         if (current->entry.is_detail && !strcmp(current->entry.service, service) &&

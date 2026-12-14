@@ -706,7 +706,6 @@ private:
     void armPlaybackFingerprintIfNeeded(const Track &track,
                                         const muzaiten::domain::CoreStore *openedCore = nullptr,
                                         std::string_view knownListingId = {});
-    void observePlaybackArtworkEvidence(const ExtensionArtwork::PlaybackImage &cover);
     void admitPlaybackFingerprintEvidence(const QString &mediaUri, quint32 algorithm,
                                           quint64 durationMs, const QByteArray &rawFingerprint);
     void clearDynamicQueueContinuation();

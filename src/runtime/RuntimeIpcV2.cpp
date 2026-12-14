@@ -5431,7 +5431,7 @@ void RuntimeIpcV2::onCatalogueArtworkUpdated(ExtensionArtwork::RouteImage update
         QStringLiteral("definitive_missing"), req.forceCheck,
         &newlyMaterialized, &materializedPath);
     req.reply(payload);
-    if (!payload.contains(QStringLiteral("error"))) {
+    if (!payload.contains(QStringLiteral("error")) && newlyMaterialized) {
         publishArtworkUpdatedEvent(key, materializedPath, /*invalidated=*/false);
     }
 }
@@ -5495,7 +5495,7 @@ void RuntimeIpcV2::resolveExtensionArtworkViaHelper(PendingExtensionArtworkReque
                 QStringLiteral("definitive_missing"), req.forceCheck,
                 &newlyMaterialized, &materializedPath);
             req.reply(payload);
-            if (!payload.contains(QStringLiteral("error"))) {
+            if (!payload.contains(QStringLiteral("error")) && newlyMaterialized) {
                 guard->publishArtworkUpdatedEvent(key, materializedPath, /*invalidated=*/false);
             }
         },

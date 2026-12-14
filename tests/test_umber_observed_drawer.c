@@ -177,6 +177,16 @@ int main(void) {
     assert(!strcmp(mzt_observed_extension_id(state), "A"));
     draw();
     assert(!strcmp(ui->observed.edit_id, "A"));
+    gishur_box edit_rect_before = {0};
+    bool found_edit_before = false;
+    for (int i = 0; i < ui->ext_hit_count; ++i) {
+        if (ui->ext_hits[i].kind == MZT_EXT_HIT_EDIT_OBSERVED) {
+            edit_rect_before = ui->ext_hits[i].rect;
+            found_edit_before = true;
+            break;
+        }
+    }
+    assert(found_edit_before);
     mzt_ui_set_view(ui, MZT_VIEW_PLAYLISTS);
     draw();
     activate("playlists/online");
@@ -184,6 +194,22 @@ int main(void) {
     mzt_ext_page_input(ui, ipc, -1, 0.0, true);
     unsigned long long more = command("extension-catalogue-detail", "", "", "");
     assert(state->ext_loading && state->ext_item_count == 1);
+    /* Edit playlist remains anchored at the same geometry during pagination loading (pin-01). */
+    assert(!strcmp(mzt_observed_extension_id(state), "A"));
+    draw();
+    assert(!strcmp(ui->observed.edit_id, "A"));
+    bool found_edit_loading = false;
+    for (int i = 0; i < ui->ext_hit_count; ++i) {
+        if (ui->ext_hits[i].kind == MZT_EXT_HIT_EDIT_OBSERVED) {
+            assert(ui->ext_hits[i].rect.x == edit_rect_before.x &&
+                   ui->ext_hits[i].rect.y == edit_rect_before.y &&
+                   ui->ext_hits[i].rect.width == edit_rect_before.width &&
+                   ui->ext_hits[i].rect.height == edit_rect_before.height);
+            found_edit_loading = true;
+            break;
+        }
+    }
+    assert(found_edit_loading);
     reply(more, "{\"ok\":true,\"route_id\":\"route\",\"serial\":4,\"session\":{\"extension_id\":\"provider\","
           "\"connection_id\":\"one\",\"connection_generation\":1,\"process_generation\":1},"
           "\"kind\":\"item\"," ROOT ",\"collection_kind\":\"finite\","

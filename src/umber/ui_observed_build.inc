@@ -137,7 +137,10 @@ static void observed_track(const mzt_json *row, mzt_track *tr) {
 static void observed_edit_button(mzt_ui *ui, const mzt_ipc_state *ipc, gishur_box b,
                                  const gishur_box *vp, uint16_t clip, bool hover) {
     const char *id = mzt_observed_extension_id(ipc);
-    if (!*id) return;
+    if (!*id) {
+        ui->observed.edit_id[0] = '\0';
+        return;
+    }
     b.x += b.width + 8;
     b.width = mzt_measure_text_w(ui, "Edit playlist", STYLE_SMALL_BOLD) + 24;
     if (b.x + b.width > vp->x + vp->width) return;

@@ -29,7 +29,6 @@
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
 #include "db/WalCheckpointer.h"
-#include "features/ArtworkPdq.h"
 #include "scanner/ArtworkCodec.h"
 #include "features/AudioFingerprint.h"
 #include "features/FeatureStore.h"
@@ -797,7 +796,6 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     else connect(m_extensions, &ExtensionHost::secretVaultChanged, this, vaultChanged);
     m_player->setMediaResolver(&m_extensions->resolver());
     m_extensions->bindPlaybackArtwork(*m_player);
-    connect(m_extensions, &ExtensionHost::playbackArtworkReady, this, &AppCore::observePlaybackArtworkEvidence);
     connect(m_playback, &PlaybackBackend::playbackFingerprintReady, this, &AppCore::admitPlaybackFingerprintEvidence);
     m_extensions->setQueueBridge({
         .currentQueue = [this]() { return m_player ? m_player->queue() : QVector<Track>{}; },
@@ -3088,76 +3086,6 @@ void AppCore::armPlaybackFingerprintIfNeeded(const Track &track,
     m_armedFingerprintUri = targetUri;
     m_armedFingerprintTrack = track;
     m_playback->setPlaybackFingerprintTarget(targetUri);
-}
-
-void AppCore::observePlaybackArtworkEvidence(const ExtensionArtwork::PlaybackImage &cover)
-{
-    if (m_shutdownStarted || !m_selectedHistory || !m_catalogueOwner || !m_player) return;
-    constexpr int side = static_cast<int>(ExtensionArtwork::playbackSize);
-    if (cover.rgba.size() != side * side * 4) return;
-    const Track track = m_player->currentTrack();
-    if (!track.hasServiceSource()) return;
-    std::optional<MediaRef> ref;
-    if (!m_player->activeSource().mediaPath.isEmpty()) {
-        ref = MediaRef::fromUri(m_player->activeSource().mediaPath);
-    }
-    if (!ref) {
-        const auto route = serviceRouting()->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
-        if (route.status == ServiceRouteResult::Status::Routed) ref = MediaRef::fromUri(route.uri);
-    }
-    if (!ref) ref = MediaRef::fromUri(track.path);
-    if (!ref) return;
-    const QString artworkKey = !track.extensionArtworkRef.isEmpty()
-        ? track.extensionArtworkRef : ref->item;
-    if (artworkKey.isEmpty() || artworkKey.contains(QStringLiteral("://"))) return;
-
-    const QByteArray rgba = cover.rgba;
-    const QString primarySvc = serviceRouting()->primaryService(ref->extensionId);
-    const QString service = (track.extensionListing && !track.extensionListing->service.isEmpty())
-        ? track.extensionListing->service
-        : (!primarySvc.isEmpty() ? primarySvc : ref->extensionId);
-    struct ArtworkDigest {
-        std::array<std::uint8_t, 32> sha;
-        std::array<std::uint8_t, 33> pdq;
-    };
-    auto *watch = new QFutureWatcher<ArtworkDigest>(this);
-    const QPointer<AppCore> guard(this);
-    connect(watch, &QFutureWatcher<ArtworkDigest>::finished, this, [guard, watch, track, service, artworkKey] {
-        watch->deleteLater();
-        if (!guard || guard->m_shutdownStarted || !guard->m_catalogueOwner) return;
-        const auto [sha, pdq] = watch->result();
-        guard->admitExtensionTracks(guard, {track},
-            [guard, service, artworkKey, sha, pdq](LocalFileAdmissionResult admitted) {
-                if (!guard || guard->m_shutdownStarted || !guard->m_catalogueOwner) return;
-                if (!admitted.error.isEmpty() || admitted.items.isEmpty()) return;
-                const auto &item = admitted.items.first();
-                if (!item.track || !item.track->localCatalogue) return;
-                muzaiten::domain::AdmitArtworkObservation cmd;
-                cmd.recording = item.track->localCatalogue->recording.toStdString();
-                cmd.service = service.toStdString();
-                cmd.artworkKey = artworkKey.toStdString();
-                cmd.sha256 = sha;
-                cmd.width = static_cast<std::uint32_t>(ExtensionArtwork::playbackSize);
-                cmd.height = static_cast<std::uint32_t>(ExtensionArtwork::playbackSize);
-                cmd.format = "rgba";
-                cmd.pdq = pdq;
-                cmd.at = QDateTime::currentMSecsSinceEpoch();
-                (void)guard->m_catalogueOwner->submit(guard, muzaiten::domain::CoreCommand{
-                    QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
-                    std::move(cmd), {}}, {});
-            });
-    });
-    watch->setFuture(QtConcurrent::run([rgba] {
-        const auto pdq = muzaiten::features::computeArtworkPdq2Rgba8888(
-            side, side,
-            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(rgba.constData()),
-                                          static_cast<std::size_t>(rgba.size())));
-        const QByteArray digest = QCryptographicHash::hash(rgba, QCryptographicHash::Sha256);
-        ArtworkDigest result{};
-        std::memcpy(result.sha.data(), digest.constData(), result.sha.size());
-        result.pdq = pdq.encoded;
-        return result;
-    }));
 }
 
 void AppCore::admitPlaybackFingerprintEvidence(const QString &mediaUri, quint32 algorithm,

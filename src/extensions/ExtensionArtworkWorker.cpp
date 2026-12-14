@@ -128,7 +128,7 @@ bool sameSource(const struct stat &a, const struct stat &b)
         && sameTime(a.st_ctim, b.st_ctim) && sameTime(a.st_mtim, b.st_mtim);
 }
 
-bool allocate(Image &image, const ExtensionCatalogue::Artwork &descriptor, quint32 w, quint32 h, QString &error)
+bool validateDimensions(const ExtensionCatalogue::Artwork &descriptor, quint32 w, quint32 h, QString &error)
 {
     if (w == 0 || h == 0) return false;
     if (w > maxDimension || h > maxDimension || quint64(w) * h * 4 > maxPixelsBytes) {
@@ -140,6 +140,12 @@ bool allocate(Image &image, const ExtensionCatalogue::Artwork &descriptor, quint
         error = u"descriptor_mismatch"_s;
         return false;
     }
+    return true;
+}
+
+bool allocate(Image &image, const ExtensionCatalogue::Artwork &descriptor, quint32 w, quint32 h, QString &error)
+{
+    if (!validateDimensions(descriptor, w, h, error)) return false;
     image.width = static_cast<int>(w);
     image.height = static_cast<int>(h);
     image.rgba.resize(qsizetype(w) * h * 4);
@@ -262,7 +268,8 @@ void jpegFailure(j_common_ptr jpeg) { std::longjmp(reinterpret_cast<JpegError *>
 void jpegMessage(j_common_ptr jpeg, int level) { if (level < 0) jpegFailure(jpeg); }
 
 bool jpegRows(jpeg_decompress_struct &jpeg, JpegError &handler, Image &image,
-              const ExtensionCatalogue::Artwork &descriptor, const Permit &permit, QString &error)
+              const ExtensionCatalogue::Artwork &descriptor, const Permit &permit, QString &error,
+              std::optional<Size> rendition)
 {
     if (setjmp(handler.jump)) return false;
     jpeg_create_decompress(&jpeg);
@@ -274,10 +281,28 @@ bool jpegRows(jpeg_decompress_struct &jpeg, JpegError &handler, Image &image,
         error = u"unsupported_image"_s;
         return false;
     }
-    if (!permit.active() || !allocate(image, descriptor, jpeg.image_width, jpeg.image_height, error)) return false;
+    if (!permit.active() || !validateDimensions(descriptor, jpeg.image_width, jpeg.image_height, error)) return false;
+    jpeg.scale_num = 1;
+    jpeg.scale_denom = 1;
+    if (rendition) {
+        const quint64 targetSide = static_cast<quint64>(*rendition);
+        const quint64 longest = std::max(jpeg.image_width, jpeg.image_height);
+        const quint64 shortest = std::min(jpeg.image_width, jpeg.image_height);
+        for (const unsigned int denom : {8U, 4U, 2U}) {
+            if (longest >= targetSide * denom && shortest >= denom) {
+                jpeg.scale_denom = denom;
+                break;
+            }
+        }
+    }
     jpeg.out_color_space = JCS_EXT_RGBA;
-    if (!jpeg_start_decompress(&jpeg) || jpeg.output_width != jpeg.image_width
-        || jpeg.output_height != jpeg.image_height || jpeg.output_components != 4) return false;
+    if (!jpeg_start_decompress(&jpeg) || jpeg.output_width == 0 || jpeg.output_height == 0
+        || jpeg.output_width > jpeg.image_width || jpeg.output_height > jpeg.image_height
+        || jpeg.output_components != 4) return false;
+    if (!rendition && (jpeg.output_width != jpeg.image_width || jpeg.output_height != jpeg.image_height)) return false;
+    image.width = static_cast<int>(jpeg.output_width);
+    image.height = static_cast<int>(jpeg.output_height);
+    image.rgba.resize(qsizetype(image.width) * image.height * 4);
     auto *pixels = reinterpret_cast<JSAMPLE *>(image.rgba.data());
     if (const auto hook = currentDecodeHook()) hook(permit);
     while (jpeg.output_scanline < jpeg.output_height) {
@@ -288,7 +313,8 @@ bool jpegRows(jpeg_decompress_struct &jpeg, JpegError &handler, Image &image,
     return jpeg_finish_decompress(&jpeg) && jpeg.src->bytes_in_buffer == 0;
 }
 
-bool decodeJpeg(Image &image, const ExtensionCatalogue::Artwork &descriptor, const Permit &permit, QString &error)
+bool decodeJpeg(Image &image, const ExtensionCatalogue::Artwork &descriptor, const Permit &permit, QString &error,
+                std::optional<Size> rendition)
 {
     if (!image.encoded.startsWith("\xff\xd8") || !image.encoded.endsWith("\xff\xd9")) return false;
     jpeg_decompress_struct jpeg{};
@@ -297,14 +323,27 @@ bool decodeJpeg(Image &image, const ExtensionCatalogue::Artwork &descriptor, con
     handler.manager.error_exit = jpegFailure;
     handler.manager.emit_message = jpegMessage;
     const auto cleanup = qScopeGuard([&] { jpeg_destroy_decompress(&jpeg); });
-    return jpegRows(jpeg, handler, image, descriptor, permit, error);
+    return jpegRows(jpeg, handler, image, descriptor, permit, error, rendition);
 }
 }
 
 struct Root {
-    explicit Root(QByteArray name) : path(std::move(name)), fd(openRoot(path)) {}
+    explicit Root(QByteArray name) : path(std::move(name)), fd(openRoot(path))
+    {
+        if (fd.get() >= 0) {
+            struct stat st{};
+            if (::fstat(fd.get(), &st) == 0 && S_ISDIR(st.st_mode)) {
+                dev = st.st_dev;
+                ino = st.st_ino;
+                valid = true;
+            }
+        }
+    }
     QByteArray path;
     Fd fd;
+    dev_t dev = 0;
+    ino_t ino = 0;
+    bool valid = false;
 };
 
 std::shared_ptr<const Root> pinRoot(const QString &path, const Permit &permit)
@@ -313,7 +352,19 @@ std::shared_ptr<const Root> pinRoot(const QString &path, const Permit &permit)
     const auto absolute = QDir::cleanPath(QDir(path).absolutePath());
     if (absolute.size() < 2 || !absolute.startsWith(u'/')) return {};
     auto root = std::make_shared<Root>(QFile::encodeName(absolute.sliced(1)));
-    return root->fd.get() >= 0 ? root : nullptr;
+    return root->valid ? root : nullptr;
+}
+
+bool rootMatchesPath(const Root &root, const QString &path)
+{
+    if (!root.valid) return false;
+    const auto absolute = QDir::cleanPath(QDir(path).absolutePath());
+    if (absolute.size() < 2 || !absolute.startsWith(u'/')) return false;
+    const auto encodedAbs = QFile::encodeName(absolute);
+    if (QFile::encodeName(absolute.sliced(1)) != root.path) return false;
+    struct stat st{};
+    return ::stat(encodedAbs.constData(), &st) == 0 && S_ISDIR(st.st_mode)
+        && st.st_dev == root.dev && st.st_ino == root.ino;
 }
 
 std::optional<StagedFile> stagedFile(const QJsonObject &value, QStringView ticket, QString &error)
@@ -389,7 +440,8 @@ CheckedImage verify(const Root &root, const StagedFile &file, const ExtensionCat
     if ((png && image.encoded.startsWith("\xff\xd8"))
         || (!png && image.encoded.startsWith("\x89PNG\r\n\x1a\n"))) return {{}, u"resource_mime_mismatch"_s};
     QString error = u"invalid_image"_s;
-    const bool decoded = png ? decodePng(image, descriptor, permit, error) : decodeJpeg(image, descriptor, permit, error);
+    const bool decoded = png ? decodePng(image, descriptor, permit, error)
+                             : decodeJpeg(image, descriptor, permit, error, rendition);
     if (!decoded) return {{}, std::move(error)};
     if (rendition) {
         if (!permit.active()) return {{}, u"canceled"_s};

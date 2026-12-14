@@ -5460,7 +5460,7 @@ for line in sys.stdin:
             full.write_bytes(png)
             staged[ticket] = full
             with LOG_PATH.open("a", encoding="utf-8") as fh:
-                fh.write(f"fetch:{ref}\n")
+                fh.write(f"fetch:{ref}:target_side={params.get('target_side')}\n")
             reply(msg["id"], **context, ticket=ticket, path=rel, mime="image/png",
                   size=len(png), sha256=hashlib.sha256(png).hexdigest())
         elif method == "resource.consumed":
@@ -5641,13 +5641,16 @@ for line in sys.stdin:
         QCOMPARE(f.read(8), QByteArray("\x89PNG\r\n\x1a\n", 8));
     }
 
-    // 4. Verify the helper actually received resource.fetch and resource.consumed for BOTH refs.
-    QFile logFile(fetchLogPath);
-    QVERIFY(logFile.open(QIODevice::ReadOnly));
-    const QString logText = QString::fromUtf8(logFile.readAll());
-    QVERIFY2(logText.contains(QStringLiteral("fetch:art-cat-1")), qPrintable(logText));
-    QVERIFY2(logText.contains(QStringLiteral("fetch:art-thumb-2")), qPrintable(logText));
-    QVERIFY2(logText.contains(QStringLiteral("consumed:")), qPrintable(logText));
+    // 4. Verify the helper actually received resource.fetch (with target_side >= 256) and resource.consumed.
+    const auto readLog = [&fetchLogPath]() {
+        QFile logFile(fetchLogPath);
+        if (!logFile.open(QIODevice::ReadOnly)) return QString{};
+        return QString::fromUtf8(logFile.readAll());
+    };
+    QTRY_VERIFY2(readLog().contains(QStringLiteral("consumed:")), qPrintable(readLog()));
+    const QString logText = readLog();
+    QVERIFY2(logText.contains(QStringLiteral("fetch:art-cat-1:target_side=256")), qPrintable(logText));
+    QVERIFY2(logText.contains(QStringLiteral("fetch:art-thumb-2:target_side=256")), qPrintable(logText));
 
     const QJsonObject shutdownRep = admin.request(QStringLiteral("runtime-shutdown"), {{QStringLiteral("wait"), true}});
     QVERIFY(shutdownRep.value(QStringLiteral("ok")).toBool());

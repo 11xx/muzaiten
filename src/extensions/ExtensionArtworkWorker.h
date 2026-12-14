@@ -24,6 +24,7 @@ struct CheckedImage {
 };
 
 std::shared_ptr<const Root> pinRoot(const QString &path, const Permit &permit);
+bool rootMatchesPath(const Root &root, const QString &path);
 std::optional<StagedFile> stagedFile(const QJsonObject &value, QStringView ticket, QString &error);
 CheckedImage verify(const Root &root, const StagedFile &file, const ExtensionCatalogue::Artwork &descriptor,
                     const Permit &permit, std::optional<Size> rendition = {});

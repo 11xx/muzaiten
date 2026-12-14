@@ -970,6 +970,7 @@ typedef struct mzt_visible_row_meta {
     int catalog_index;
     bool is_dir;
     bool is_separator;
+    bool renders_artwork;
     char occurrence_id[128];
     char title[192];
     char path[512];

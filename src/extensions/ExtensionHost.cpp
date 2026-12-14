@@ -347,6 +347,8 @@ public:
         };
         QHash<ExtensionTrackOwnerKey, CheckedPublicProvenance> publicProvenance;
         QVector<ExtensionTrackOwnerKey> publicProvenanceOrder;
+        std::shared_ptr<const ExtensionArtwork::Root> artworkRoot;
+        quint64 artworkRootGeneration = 0;
         QTimer *disableStopTimer = nullptr;
     };
     struct CataloguePending {
@@ -438,7 +440,6 @@ public:
         ExtensionArtwork::Reply done;
         std::shared_ptr<ExtensionArtwork::Permit> permit;
         std::shared_ptr<const ExtensionArtwork::Root> root;
-        ExtensionArtwork::Image image;
         QTimer *timer;
         bool worker = false;
         std::optional<ExtensionArtwork::Size> rendition;
@@ -1358,6 +1359,7 @@ public:
     {
         failPendingScoped(entry, QStringLiteral("extension_unavailable"), failMessage);
         failPendingTrackThumbs(entry.manifest.status.id);
+        entry.artworkRoot.reset();
         entry.speculativeResolves.clear();
         if (entry.process) {
             ++entry.generation;
@@ -2561,6 +2563,7 @@ public:
             failPendingScoped(*current, QStringLiteral("extension_unavailable"),
                               QStringLiteral("Extension stopped before its connection opened"));
             failPendingTrackThumbs(id);
+            current->artworkRoot.reset();
             clearBinding(*current, QStringLiteral("extension_exited"));
             current->allowAfterRemoval = false;
             current->manifest.status.readiness.clear();
@@ -4087,17 +4090,28 @@ public:
         watch->setFuture(QtConcurrent::run(&artworkWorker, std::move(work)));
     }
     void artworkWireRequest(Async::RequestId request, const ArtworkPending &pending, const QString &method,
-                            QJsonObject params, bool consuming)
+                            QJsonObject params)
     {
         auto *entry = find(pending.session.extension);
         entry->process->request(request, method, std::move(params), static_cast<int>(pending.permit->deadline.remainingTime()),
-            [this, request, consuming](auto reply) {
-                QTimer::singleShot(0, q, [this, request, consuming, reply = std::move(reply)]() mutable {
-                    artworkWireReply(request, consuming, std::move(reply));
+            [this, request](auto reply) {
+                QTimer::singleShot(0, q, [this, request, reply = std::move(reply)]() mutable {
+                    artworkWireReply(request, std::move(reply));
                 });
             });
     }
-    void artworkWireReply(Async::RequestId request, bool consuming, Async::Result<QJsonObject> reply)
+    void sendArtworkFetch(Async::RequestId id, ArtworkPending &job, std::shared_ptr<const ExtensionArtwork::Root> root)
+    {
+        job.root = std::move(root);
+        auto params = job.session.connection.toJson();
+        params.insert(u"ticket"_s, job.ticket);
+        params.insert(u"ref"_s, job.descriptor.ref);
+        if (job.rendition) {
+            params.insert(u"target_side"_s, std::clamp(static_cast<int>(*job.rendition), 256, 1200));
+        }
+        artworkWireRequest(id, job, ExtensionArtwork::capability, std::move(params));
+    }
+    void artworkWireReply(Async::RequestId request, Async::Result<QJsonObject> reply)
     {
         auto it = artwork.find(request);
         if (it == artwork.end() || !it->done || it->permit->canceled) return;
@@ -4106,20 +4120,6 @@ public:
         if (code.isEmpty() && !reply.ok()) code = reply.error.code;
         if (!code.isEmpty()) {
             abandonArtwork(request, code);
-            return;
-        }
-        if (consuming) {
-            if (reply.value->value(u"released"_s) != QJsonValue(true)
-                || reply.value->value(u"ticket"_s).toString() != pending.ticket) {
-                abandonArtwork(request, u"invalid_consumption_reply"_s);
-                return;
-            }
-            pending.timer->stop();
-            pending.timer->deleteLater();
-            auto delivered = std::move(pending);
-            releaseArtworkSlot(it);
-            delivered.done({request, 0, Async::Status::Ok,
-                ExtensionArtwork::Result{std::move(delivered.session), delivered.descriptor.handle, std::move(delivered.image)}, {}});
             return;
         }
         auto file = ExtensionArtwork::stagedFile(*reply.value, pending.ticket, code);
@@ -4133,13 +4133,27 @@ public:
                 return ExtensionArtwork::verify(*root, file, descriptor, *permit, rendition);
             }, [this](auto id, auto &job, ExtensionArtwork::CheckedImage checked) {
                 if (!checked.error.isEmpty()) {
+                    if (checked.error == u"invalid_resource_source"_s) {
+                        if (auto *entry = find(job.session.extension)) entry->artworkRoot.reset();
+                    }
                     abandonArtwork(id, checked.error);
                     return;
                 }
-                job.image = std::move(checked.image);
-                auto params = job.session.connection.toJson();
-                params.insert(u"ticket"_s, job.ticket);
-                artworkWireRequest(id, job, u"resource.consumed"_s, std::move(params), true);
+                if (auto *entry = find(job.session.extension);
+                    entry && entry->generation == job.session.processGeneration
+                    && entry->process && entry->process->running()) {
+                    auto params = job.session.connection.toJson();
+                    params.insert(u"ticket"_s, job.ticket);
+                    entry->process->request(++nextRequest, u"resource.consumed"_s, std::move(params),
+                                            ExtensionArtwork::deadlineMs, [](auto) {});
+                }
+                job.timer->stop();
+                job.timer->deleteLater();
+                auto delivered = std::move(job);
+                releaseArtworkSlot(artwork.find(id));
+                delivered.done({id, 0, Async::Status::Ok,
+                    ExtensionArtwork::Result{std::move(delivered.session), delivered.descriptor.handle,
+                                             std::move(checked.image)}, {}});
             });
     }
     Async::RequestId requestArtwork(QObject &owner, const ExtensionCatalogue::Session &session,
@@ -4176,22 +4190,31 @@ public:
         QObject::connect(timer, &QTimer::timeout, q, [this, request] { abandonArtwork(request, u"timeout"_s); });
         auto pending = artwork.insert(request, {&owner, &owner, kind, navigation, session, descriptor,
             QUuid::createUuid().toString(QUuid::WithoutBraces), std::move(done),
-            std::make_shared<ExtensionArtwork::Permit>(), {}, {}, timer, false, rendition, {}});
+            std::make_shared<ExtensionArtwork::Permit>(), {}, timer, false, rendition, {}});
         timer->start(ExtensionArtwork::deadlineMs);
-        find(session.extension)->idleSince = now();
+        auto *entry = find(session.extension);
+        entry->idleSince = now();
+        const QString cachePath = QDir(paths.cacheRoot).filePath(session.extension);
+        if (entry->artworkRoot && entry->artworkRootGeneration == entry->generation
+            && ExtensionArtwork::rootMatchesPath(*entry->artworkRoot, cachePath)) {
+            sendArtworkFetch(request, *pending, entry->artworkRoot);
+            return;
+        }
+        entry->artworkRoot.reset();
         runArtworkWorker(request, *pending,
-            [path = QDir(paths.cacheRoot).filePath(session.extension), permit = pending->permit] {
+            [path = cachePath, permit = pending->permit] {
                 return ExtensionArtwork::pinRoot(path, *permit);
             }, [this](auto id, auto &job, std::shared_ptr<const ExtensionArtwork::Root> root) {
                 if (!root) {
                     abandonArtwork(id, u"resource_cache_unavailable"_s);
                     return;
                 }
-                job.root = std::move(root);
-                auto params = job.session.connection.toJson();
-                params.insert(u"ticket"_s, job.ticket);
-                params.insert(u"ref"_s, job.descriptor.ref);
-                artworkWireRequest(id, job, ExtensionArtwork::capability, std::move(params), false);
+                if (auto *current = find(job.session.extension);
+                    current && current->generation == job.session.processGeneration) {
+                    current->artworkRoot = root;
+                    current->artworkRootGeneration = current->generation;
+                }
+                sendArtworkFetch(id, job, std::move(root));
             });
     }
     static QString reportReason(const Entry &entry, const ExtensionReportGroup &group)
@@ -4459,6 +4482,7 @@ public:
             entry.leases.clear();
             failPendingScoped(entry, QStringLiteral("extension_unavailable"), QStringLiteral("Extension host is shutting down"));
             failPendingTrackThumbs(id);
+            entry.artworkRoot.reset();
             clearLibraryCursors(entry);
             if (entry.process) entry.process->stop();
         }
@@ -4859,6 +4883,7 @@ bool ExtensionHost::setEnabledForFingerprint(const QString &id, bool enabled, bo
         // Cancel every queued consumer for this extension.
         d->failPendingScoped(*entry, QStringLiteral("extension_unavailable"), QStringLiteral("Extension was disabled"));
         d->failPendingTrackThumbs(id);
+        entry->artworkRoot.reset();
         for (const auto reqId : d->requests.keys()) {
             if (d->requests.value(reqId) == id) d->cancel(reqId);
         }

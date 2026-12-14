@@ -130,6 +130,7 @@ typedef struct mzt_icon_decode_job {
     int max_dim;
     bool is_sidecar;
     uint64_t generation;
+    uint64_t last_requested_frame;
 } mzt_icon_decode_job;
 
 typedef struct mzt_icon_decode_result {
@@ -147,6 +148,7 @@ typedef struct mzt_icon_decode_result {
     bool ok;
     bool is_sidecar;
     uint64_t generation;
+    uint64_t last_requested_frame;
 } mzt_icon_decode_result;
 
 typedef struct mzt_icon_bank {
@@ -169,6 +171,7 @@ typedef struct mzt_icon_bank {
     bool worker_started;
     bool worker_stop;
     uint64_t invalidation_gen;
+    uint64_t frame_epoch;
     pthread_t worker_thread;
     pthread_mutex_t mu;
     pthread_cond_t cv;
@@ -176,6 +179,7 @@ typedef struct mzt_icon_bank {
     size_t pending_count;
     size_t pending_cap;
     char inflight_key[384];
+    uint64_t inflight_requested_frame;
     bool has_inflight;
     mzt_icon_decode_result *completed;
     size_t completed_count;
@@ -185,6 +189,7 @@ typedef struct mzt_icon_bank {
 void mzt_icon_bank_init(mzt_icon_bank *bank);
 void mzt_icon_bank_destroy(mzt_icon_bank *bank);
 void mzt_icon_bank_set_sync_decode(mzt_icon_bank *bank, bool sync_decode);
+void mzt_icon_bank_begin_frame(mzt_icon_bank *bank);
 
 /* Uploads up to max_uploads_per_frame completed background PNG decodes into R.
  * Returns true if at least one cover texture landed and callers should redraw. */

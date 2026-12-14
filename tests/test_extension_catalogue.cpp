@@ -2523,7 +2523,7 @@ private slots:
         QVERIFY2(a.ready() && a.result(), qPrintable(a.error()));
         auto pngNs = wall.nsecsElapsed();
         QVERIFY2(b.ready() && b.result(), qPrintable(b.error()));
-        QVERIFY(f.stagedArtworkAbsent() && f.stagedArtworkAbsent(other));
+        QTRY_VERIFY(f.stagedArtworkAbsent() && f.stagedArtworkAbsent(other));
         QCOMPARE(a.result()->session, png->first);
         QCOMPARE(a.result()->artwork, png->second.handle);
         const auto &image = a.result()->image;
@@ -2535,7 +2535,7 @@ private slots:
         QCOMPARE(image.rgba.size(), image.width * image.height * 4);
         QVERIFY(colorNear(image.rgba, QColor(18, 52, 86), 0));
         QVERIFY(colorNear(b.result()->image.rgba, QColor(228, 17, 42), 0));
-        QCOMPARE(f.checks().count(u"consumed:cover"_s), 1);
+        QTRY_COMPARE(f.checks().count(u"consumed:cover"_s), 1);
 
         const auto helperCache = f.root.filePath(u"cache/extensions/"_s + id);
         QVERIFY(QDir().rename(helperCache, helperCache + u".offline"_s));
@@ -2557,9 +2557,9 @@ private slots:
         f.host().requestArtwork(owner, jpeg->first, jpeg->second, jpg.receive());
         QVERIFY2(jpg.ready() && jpg.result(), qPrintable(jpg.error()));
         const auto jpegNs = wall.nsecsElapsed();
-        QVERIFY(f.stagedArtworkAbsent());
+        QTRY_VERIFY(f.stagedArtworkAbsent());
         QVERIFY(QFileInfo(appCache).isDir());
-        QCOMPARE(f.checks().count(u"consumed:jpeg"_s), 1);
+        QTRY_COMPARE(f.checks().count(u"consumed:jpeg"_s), 1);
         const auto &jpegImage = jpg.result()->image;
         QCOMPARE(jpegImage.mime, u"image/jpeg"_s);
         QCOMPARE(jpegImage.width, 512);
@@ -2567,6 +2567,27 @@ private slots:
         QVERIFY(jpegImage.sha256 == *jpeg->second.sha256);
         QVERIFY(jpegImage.sha256 == QCryptographicHash::hash(jpegImage.encoded, QCryptographicHash::Sha256));
         QVERIFY(colorNear(jpegImage.rgba, QColor(214, 38, 63), 3));
+        // Verify libjpeg DCT downscaling (1/8, 1/4, 1/2) produces exact renditions while preserving descriptor checks.
+        {
+            QFile specimen(f.root.filePath(u"specimen.jpg"_s));
+            QVERIFY(specimen.open(QIODevice::WriteOnly));
+            QCOMPARE(specimen.write(jpegImage.encoded), jpegImage.encoded.size());
+            specimen.close();
+            const ExtensionArtwork::Permit permit;
+            const auto root = ExtensionArtwork::pinRoot(f.root.path(), permit);
+            QVERIFY(root);
+            QVERIFY(ExtensionArtwork::rootMatchesPath(*root, f.root.path()));
+            for (const auto size : {ExtensionArtwork::Size::Row, ExtensionArtwork::Size::Header, ExtensionArtwork::Size::Detail}) {
+                const auto scaled = ExtensionArtwork::verify(*root,
+                    {u"specimen.jpg"_s, jpegImage.mime, jpegImage.sha256, jpegImage.encoded.size()},
+                    jpeg->second, permit, size);
+                QVERIFY2(scaled.error.isEmpty(), qPrintable(scaled.error));
+                const int side = static_cast<int>(size);
+                QCOMPARE(scaled.image.rendition.size(), side * side * 4);
+                QVERIFY(colorNear(scaled.image.rendition, QColor(214, 38, 63), 5));
+            }
+            specimen.remove();
+        }
         qInfo() << "PNG and JPEG encoded bytes / native round trip ns:"
                 << image.encoded.size() << pngNs << jpegImage.encoded.size() << jpegNs;
 
@@ -2583,7 +2604,7 @@ private slots:
         QCOMPARE(oldAccount.error(), u"stale_connection"_s);
         QVERIFY2(newAccount.ready() && newAccount.result(), qPrintable(newAccount.error()));
         QVERIFY(colorNear(newAccount.result()->image.rgba, QColor(228, 17, 42), 0));
-        QCOMPARE(f.checks().count(u"consumed:cover"_s), 2);
+        QTRY_COMPARE(f.checks().count(u"consumed:cover"_s), 2);
         QVERIFY(!f.checks().contains(u"reused-ticket"_s));
         QVERIFY(!f.checks().contains(u"bad-consume"_s));
         QVERIFY(f.cleanDiagnostics());
@@ -2669,14 +2690,14 @@ private slots:
         QVERIFY(descriptor(f, three, u"resource-ready"_s));
 
         const auto delayed = descriptor(f, *owner, u"hold-fetch"_s);
-        const auto retained = descriptor(f, two, u"hold-consume"_s);
+        const auto delayedTwo = descriptor(f, two, u"hold-fetch-two"_s);
         const auto good = descriptor(f, three, u"cover"_s);
-        QVERIFY(delayed && retained && good);
+        QVERIFY(delayed && delayedTwo && good);
         ArtworkReplies silentOwner, waiting, busy, recovered;
         f.host().requestArtwork(*owner, delayed->first, delayed->second, silentOwner.receive());
-        const auto pending = f.host().requestArtwork(two, retained->first, retained->second, waiting.receive());
-        QTRY_VERIFY(f.checks().contains(u"consumed:hold-consume"_s));
+        const auto pending = f.host().requestArtwork(two, delayedTwo->first, delayedTwo->second, waiting.receive());
         QTRY_VERIFY(f.checks().contains(u"fetch:hold-fetch"_s));
+        QTRY_VERIFY(f.checks().contains(u"fetch:hold-fetch-two"_s));
         f.host().requestArtwork(three, good->first, good->second, busy.receive());
         QVERIFY(busy.ready());
         QCOMPARE(busy.error(), u"resource_busy"_s);
@@ -2687,25 +2708,33 @@ private slots:
         QVERIFY(waiting.ready());
         QCOMPARE(waiting.values.first().status, Async::Status::Canceled);
         const auto cancelNs = cancellation.nsecsElapsed();
-        QTRY_VERIFY(f.checks().contains(u"cancel-art:hold-fetch"_s) && f.checks().contains(u"cancel-art:hold-consume"_s));
+        QTRY_VERIFY(f.checks().contains(u"cancel-art:hold-fetch"_s) && f.checks().contains(u"cancel-art:hold-fetch-two"_s));
         QCOMPARE(silentOwner.values.size(), 0);
-        QVERIFY(f.stagedArtworkAbsent());
+        QTRY_VERIFY(f.stagedArtworkAbsent());
         f.host().requestArtwork(three, good->first, good->second, recovered.receive());
         QVERIFY2(recovered.ready() && recovered.result(), qPrintable(recovered.error()));
         QCOMPARE(waiting.values.size(), 1);
-        QCOMPARE(f.checks().count(u"consumed:hold-consume"_s), 1);
         QCOMPARE(f.checks().count(u"consumed:hold-fetch"_s), 0);
+        QCOMPARE(f.checks().count(u"consumed:hold-fetch-two"_s), 0);
         qInfo() << "Artwork retained slots / cancellation to native completion ns:"
                 << ExtensionArtwork::maxPending << cancelNs;
 
+        // Fire-and-forget resource.consumed completes immediately after verify() and frees the slot
+        // without blocking on consumption replies.
         const auto badAck = descriptor(f, two, u"wrong-consume"_s);
         QVERIFY(badAck);
         ArtworkReplies badConsumption;
         f.host().requestArtwork(two, badAck->first, badAck->second, badConsumption.receive());
-        QVERIFY(badConsumption.ready());
-        QCOMPARE(badConsumption.error(), u"invalid_consumption_reply"_s);
-        QCOMPARE(f.checks().count(u"consumed:wrong-consume"_s), 1);
-        QVERIFY(f.stagedArtworkAbsent());
+        QVERIFY2(badConsumption.ready() && badConsumption.result(), qPrintable(badConsumption.error()));
+        QTRY_COMPARE(f.checks().count(u"consumed:wrong-consume"_s), 1);
+        QTRY_VERIFY(f.stagedArtworkAbsent());
+
+        const auto retained = descriptor(f, two, u"hold-consume"_s);
+        QVERIFY(retained);
+        ArtworkReplies fireAndForget;
+        f.host().requestArtwork(two, retained->first, retained->second, fireAndForget.receive());
+        QVERIFY2(fireAndForget.ready() && fireAndForget.result(), qPrintable(fireAndForget.error()));
+        QTRY_COMPARE(f.checks().count(u"consumed:hold-consume"_s), 1);
 
         const auto oldBinding = descriptor(f, two, u"hold-retire"_s);
         QVERIFY(oldBinding);
@@ -2775,12 +2804,12 @@ private slots:
             f.host().requestArtwork(owner, item->first, item->second, reply.receive());
             QVERIFY2(reply.ready() && reply.result(), qPrintable(reply.error()));
             const auto nativeNs = wall.nsecsElapsed();
-            QVERIFY(f.stagedArtworkAbsent());
+            QTRY_VERIFY(f.stagedArtworkAbsent());
             const auto &image = reply.result()->image;
             QCOMPARE(image.rgba.size(), pixels);
             if (encoded) QCOMPARE(image.encoded.size(), encoded);
             QVERIFY(colorNear(QByteArrayView(image.rgba).last(4), QColor(18, 52, 86), 0));
-            QCOMPARE(f.checks().count(u"consumed:"_s + ref), 1);
+            QTRY_COMPARE(f.checks().count(u"consumed:"_s + ref), 1);
             struct rusage usage{};
             QVERIFY(::getrusage(RUSAGE_SELF, &usage) == 0);
             const auto nativePeak = usage.ru_maxrss;

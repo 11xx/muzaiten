@@ -2944,10 +2944,12 @@ CoreCommandOutcome admitAuthorityResolution(const Database &db, const AdmitAutho
 CoreCommandOutcome admitAcoustIdCandidates(const Database &db, const AdmitAcoustIdCandidates &command,
     const std::function<bool()> &cancelled, CatalogueCommit &commit)
 {
-    checkIdentity(command.file, "file");
+    const auto parsed = TypeId::parse(command.file);
+    if (parsed.prefix != "file" && parsed.prefix != "listing")
+        fail(CoreErrorCode::Rejected, "AcoustID lookup target must be a file or listing");
     if (command.at < 0) fail(CoreErrorCode::Rejected, "Invalid AcoustID candidate timestamp");
-    const auto fileInfo = lookupActiveLocalFile(db, command.file);
-    if (!fileInfo) fail(CoreErrorCode::Unheld, "AcoustID lookup target must be an active local file");
+    const auto fileInfo = lookupActiveAudioSubject(db, command.file);
+    if (!fileInfo) fail(CoreErrorCode::Unheld, "AcoustID lookup target must be an active file or listing");
 
     std::set<std::string> candidateKeys;
     constexpr std::string_view acoustPrefix = "acoustid/track:";
@@ -3802,7 +3804,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             auto outcome = previousOutcome(prior);
             if (bool(outcome.bindings) != bool(bindings) || bool(outcome.fileCapture) != bool(capture) || bool(outcome.observation) != bool(observation) || bool(outcome.fileScan) != bool(scan)
                 || bool(outcome.linkProposal) != bool(proposeLink) || bool(outcome.adHocFile) != bool(adHoc)
-                || bool(outcome.evidenceId) != bool(chromaprint)
+                || bool(outcome.evidenceId) != bool(chromaprint || artworkObs || listingFp)
                 || bool(outcome.audioMatch) != bool(audioMatch)
                 || bool(outcome.authorityResolution) != bool(authorityRes)
                 || outcome.filePlacements.size() != (placements ? placements->files.size() : 0))
