@@ -133,7 +133,8 @@ private:
     qint64 deliverFilePlacements(std::string_view root, std::vector<DirectoryWalker::Found> &found,
         PlacementMap &unseen, bool incomplete, std::vector<std::string> &foreground,
         muzaiten::domain::binding::PlacementWalk *walk);
-    qint64 processFileReads(FileReadList &files);
+    qint64 processFileReads(FileReadList &files, qint64 enumerated = 0, qint64 overallTotal = 0,
+        qint64 baseProcessed = 0, const QString &phase = {});
     FileReadLoader m_fileReads;
     std::shared_ptr<std::atomic_uint64_t> m_contentBudget;
     std::function<std::optional<Options::ObservePlacements>()> m_placementObserver;

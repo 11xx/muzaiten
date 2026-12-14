@@ -21,6 +21,7 @@
 #include "musicdata/ReaderRules.h"
 #include "projections/CatalogueCompiler.h"
 #include "reco/SelectedRadioLibrary.h"
+#include "scanner/DirectoryExclusion.h"
 #include "scrobble/ListenHistoryStore.h"
 
 #include <QCollator>
@@ -37,6 +38,8 @@
 #include <QVarLengthArray>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <tuple>
@@ -156,7 +159,13 @@ public:
     }
     void releaseIdleMemory(bool dropBrowseIndex)
     {
-        if (dropBrowseIndex) browse = {};
+        if (dropBrowseIndex) {
+            browse = {};
+            browseExcludedKey.clear();
+            browseBuiltAt = {};
+            browseBuildDuration = std::chrono::milliseconds{0};
+            browseScanEpoch = 0;
+        }
         if (libraryReady) library.shrinkCacheMemory();
         if (ready) {
             playlists.releaseCacheMemory();
@@ -176,6 +185,10 @@ public:
     bool ready = false;
     bool libraryReady = false;
     BrowseIndex browse;
+    std::string browseExcludedKey;
+    std::chrono::steady_clock::time_point browseBuiltAt{};
+    std::chrono::milliseconds browseBuildDuration{0};
+    std::uint64_t browseScanEpoch = 0;
     LibraryReader::CoreCache core;
 private:
     static qint64 featureStamp(const QString &path)
@@ -239,6 +252,24 @@ struct RoutingState {
         value = next ? std::move(next) : ServiceRoutingTable::empty();
     }
 };
+
+struct ScanActivityState {
+    std::atomic_bool running{false};
+    std::atomic_uint64_t finishedEpoch{0};
+
+    void setRunning(bool active)
+    {
+        const bool wasRunning = running.exchange(active, std::memory_order_acq_rel);
+        if (wasRunning && !active) {
+            finishedEpoch.fetch_add(1, std::memory_order_acq_rel);
+        }
+    }
+};
+
+struct PublishBrowsePayload {
+    LocalCatalogue::BrowseIndex browse;
+    std::string excludedKey;
+};
 }
 
 class LibraryReader::Impl final {
@@ -247,6 +278,7 @@ public:
         : workers(owner, 2, [paths, coreFile] { return std::make_unique<ReadStores>(paths, coreFile); })
         , budgets(std::make_shared<BudgetState>())
         , routing(std::make_shared<RoutingState>())
+        , scanActivity(std::make_shared<ScanActivityState>())
     {
         if (!coreFile.isEmpty()) catalogue = std::make_unique<AsyncStoreWorker<ReadStores>>(owner, 1,
             [paths = std::move(paths), coreFile] { return std::make_unique<ReadStores>(paths, coreFile); });
@@ -255,27 +287,31 @@ public:
     std::unique_ptr<AsyncStoreWorker<ReadStores>> catalogue;
     std::shared_ptr<BudgetState> budgets;
     std::shared_ptr<RoutingState> routing;
+    std::shared_ptr<ScanActivityState> scanActivity;
     QObject projectionContext;
     Async::Revision buildRevision = 0;
 
-    void publishBrowse(const std::shared_ptr<const muzaiten::domain::CorePath> &path, LocalCatalogue::BrowseIndex browse)
+    void publishBrowse(const std::shared_ptr<const muzaiten::domain::CorePath> &path, PublishBrowsePayload payload)
     {
+        if (scanActivity->running.load(std::memory_order_acquire)) return;
         // The serialized catalogue lane stays available to answer the other panes.
         // Superseding a build cancels its remaining reads and uncommitted output.
         workers.submitCancellable(&projectionContext, ++buildRevision,
-            [path, browse = std::move(browse)](ReadStores &owned, const auto &cancelled) {
+            [path, payload = std::move(payload), activity = scanActivity](ReadStores &owned, const auto &cancelled) {
+                if (cancelled() || activity->running.load(std::memory_order_acquire)) return;
                 auto [core, snapshot] = owned.core.acquire(*path);
-                if (cancelled()) return;
+                if (cancelled() || activity->running.load(std::memory_order_acquire)) return;
                 const auto dest = muzaiten::projections::catalogueProjectionPath(*path);
                 const auto stamp = muzaiten::projections::buildCatalogueStamp(owned.library, *path, core);
-                if (stamp.empty() || cancelled()) return;
+                if (stamp.empty() || cancelled() || activity->running.load(std::memory_order_acquire)) return;
                 using muzaiten::projections::OpenFailure;
                 OpenFailure failure = OpenFailure::None;
                 const auto cached = muzaiten::projections::CatalogueRegistry::openCached(dest, stamp, {}, &failure);
                 if ((cached && cached->hasBrowseSection()) || failure == OpenFailure::DisabledByEnv
                     || failure == OpenFailure::NotRegularFile || !muzaiten::projections::isPathMmapSafe(dest))
                     return;
-                muzaiten::projections::compileCatalogueProjection(owned.library, *path, core, {}, cancelled, true, &browse);
+                muzaiten::projections::compileCatalogueProjection(
+                    owned.library, *path, core, {}, cancelled, true, &payload.browse, payload.excludedKey);
             }, {});
     }
 };
@@ -308,6 +344,11 @@ void LibraryReader::setServiceRouting(std::shared_ptr<const ServiceRoutingTable>
 std::shared_ptr<const ServiceRoutingTable> LibraryReader::serviceRouting() const
 {
     return m_impl->routing->snapshot();
+}
+
+void LibraryReader::setScanRunning(bool running)
+{
+    m_impl->scanActivity->setRunning(running);
 }
 
 static std::optional<qint64> listenSeconds(const muzaiten::musicdata::Value &body)
@@ -503,6 +544,7 @@ LibraryReader::DirectoryRows selectedDirectory(const CorePath &path, ReadStores 
     const QString &directory, const LibraryReader::ReadBudgets &budgets, const std::function<bool()> &cancelled)
 {
     const auto scope = configuredLocalRoots(owned.library, directory);
+    const auto excluded = owned.library.effectiveExcludedDirectories();
     if (cancelled()) return {};
     auto [core, snapshot] = owned.core.acquire(path, QStringLiteral("local_directory"));
     LibraryReader::DirectoryRows rows;
@@ -540,7 +582,7 @@ LibraryReader::DirectoryRows selectedDirectory(const CorePath &path, ReadStores 
         files.insert(display);
         rows.hasPendingFiles = rows.hasPendingFiles || file.pending;
         rows.tracks.push_back(std::move(track));
-    }}, cancelled));
+    }}, cancelled, &excluded));
     const auto directoryLess = [](const QString &a, const QString &b) {
         const auto order = QString::localeAwareCompare(a, b);
         return order == 0 ? a < b : order < 0;
@@ -552,7 +594,7 @@ LibraryReader::DirectoryRows selectedDirectory(const CorePath &path, ReadStores 
     };
     rows.directories = sortDirectories();
     if (!directory.isEmpty() && rows.directories.isEmpty() && rows.tracks.isEmpty()) {
-        requireRead(core.visitLocalDirectory({}, configuredLocalRoots(owned.library, {}), {addDirectory, {}}, cancelled));
+        requireRead(core.visitLocalDirectory({}, configuredLocalRoots(owned.library, {}), {addDirectory, {}}, cancelled, &excluded));
         rows.rootDirectories = sortDirectories();
     }
     std::sort(rows.tracks.begin(), rows.tracks.end(), [](const Track &a, const Track &b) {
@@ -848,13 +890,15 @@ bool compareCompactSourcesStrict(MusicSort::SortField primary,
 }
 
 LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores &owned,
-    const LibraryReader::CatalogueQuery &query, BudgetState &budgetState, const std::function<bool()> &cancelled,
-    std::optional<BrowseIndex> &toPublish)
+    const LibraryReader::CatalogueQuery &query, BudgetState &budgetState, const ScanActivityState &scanActivity,
+    const std::function<bool()> &cancelled, std::optional<PublishBrowsePayload> &toPublish)
 {
     using Page = LibraryReader::CatalogueQuery::Page;
     const auto budgets = budgetState.snapshot();
     auto roots = configuredLocalRoots(owned.library, {});
     if (roots) std::ranges::sort(*roots);
+    const auto excluded = owned.library.effectiveExcludedDirectories();
+    const std::string excludedKey = muzaiten::scanner::DirectoryExclusionMatcher::canonicalKey(excluded);
     auto [core, snapshot] = owned.core.acquire(path, QStringLiteral("local_catalogue"));
     auto revision = requireRead(core.localCatalogueRevision(), QStringLiteral("local_catalogue"));
     const bool reindexRequested = budgetState.consumeReindex();
@@ -876,27 +920,57 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 mappedBrowse = std::move(candidate);
                 mappedProjectionPath = candidatePath;
                 owned.browse = {};
+                owned.browseExcludedKey.clear();
+                owned.browseBuiltAt = {};
+                owned.browseBuildDuration = std::chrono::milliseconds{0};
+                owned.browseScanEpoch = 0;
             }
         }
     }
 
-    const bool browseCurrent = !mappedBrowse
-        && !reindexRequested
-        && owned.browse.revision == revision
-        && owned.browse.roots == roots
+    const bool isScanActive = scanActivity.running.load(std::memory_order_acquire);
+    const std::uint64_t currentScanEpoch = scanActivity.finishedEpoch.load(std::memory_order_acquire);
+    const bool scopeMatches = owned.browse.roots == roots
+        && owned.browseExcludedKey == excludedKey
         && owned.browse.showPlaceholders == query.showPlaceholders
         && owned.browse.groupMode == query.groupMode;
+    const bool hasPopulatedBrowse = owned.browse.revision.revision >= 0
+        && owned.browseBuiltAt.time_since_epoch().count() > 0;
+    const auto now = std::chrono::steady_clock::now();
+    const bool reuseDuringScan = isScanActive
+        && (now - owned.browseBuiltAt) < std::chrono::seconds(8);
+    const bool reuseDuringBackgroundChurn = !isScanActive
+        && owned.browseScanEpoch == currentScanEpoch
+        && owned.browseBuildDuration >= std::chrono::milliseconds(200)
+        && (now - owned.browseBuiltAt) < std::chrono::milliseconds(1500);
+    const bool browseCurrent = !mappedBrowse
+        && !reindexRequested
+        && scopeMatches
+        && (owned.browse.revision == revision
+            || (hasPopulatedBrowse && (reuseDuringScan || reuseDuringBackgroundChurn)));
     if (needsBrowse && !mappedBrowse && !browseCurrent) {
+        const auto buildStart = std::chrono::steady_clock::now();
         owned.browse = {};
+        owned.browseExcludedKey.clear();
+        owned.browseBuiltAt = {};
+        owned.browseBuildDuration = std::chrono::milliseconds{0};
+        CoreStore::ExcludedDirectoriesScope excludedScope(core, &excluded);
         auto refreshed = makeBrowseIndex(core, std::move(revision), roots, query.showPlaceholders, cancelled,
             budgets.browseMemoryBytes, query.groupMode);
         if (cancelled()) return {};
+        const auto buildEnd = std::chrono::steady_clock::now();
         owned.browse = std::move(refreshed);
+        owned.browseExcludedKey = excludedKey;
+        owned.browseBuiltAt = buildEnd;
+        owned.browseBuildDuration = std::chrono::duration_cast<std::chrono::milliseconds>(buildEnd - buildStart);
+        owned.browseScanEpoch = currentScanEpoch;
         // A request for artists can populate the lane before the first sliced page.
-        if (!reindexRequested && !query.showPlaceholders && query.groupMode == BrowseGroupMode::AlbumArtist
+        // Skip background projection compilation while a scan is active to avoid
+        // write/read contention with the scanner.
+        if (!isScanActive && !reindexRequested && !query.showPlaceholders && query.groupMode == BrowseGroupMode::AlbumArtist
             && budgets.browseMemoryBytes == LibraryReader::ReadBudgets{}.browseMemoryBytes
             && !owned.browse.albums.isEmpty())
-            toPublish.emplace(owned.browse);
+            toPublish.emplace(PublishBrowsePayload{owned.browse, excludedKey});
         muzaiten::AllocatorTuning::reclaimUnusedMemory();
     }
 
@@ -1040,6 +1114,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             }
             if (track.localCatalogue && !track.localCatalogue->albumKey.isEmpty() && !reindexRequested
                 && owned.browse.revision == revision && owned.browse.roots == roots
+                && owned.browseExcludedKey == excludedKey
                 && owned.browse.showPlaceholders == query.showPlaceholders) {
                 acceptedKeys.clear();
                 const auto before = result.tracks.size();
@@ -2287,12 +2362,14 @@ void LibraryReader::localCatalogue(QObject *context, Async::Revision revision, C
 {
     Q_ASSERT(m_catalogue);
     auto value = std::make_shared<CatalogueRows>();
-    auto toPublish = std::make_shared<std::optional<BrowseIndex>>();
+    auto toPublish = std::make_shared<std::optional<PublishBrowsePayload>>();
     m_impl->catalogue->submitCancellable(context, revision,
-        [path = m_catalogue, budgets = m_impl->budgets, value, toPublish, query = std::move(query)](ReadStores &owned, const auto &cancelled) {
-            *value = selectedCatalogue(*path, owned, query, *budgets, cancelled, *toPublish);
+        [path = m_catalogue, budgets = m_impl->budgets, scanActivity = m_impl->scanActivity, value, toPublish,
+         query = std::move(query)](ReadStores &owned, const auto &cancelled) {
+            *value = selectedCatalogue(*path, owned, query, *budgets, *scanActivity, cancelled, *toPublish);
         }, [this, value, toPublish, done = std::move(done)](auto id, auto completedRevision, auto status, auto error) {
-            if (status == Async::Status::Ok && *toPublish)
+            if (status == Async::Status::Ok && *toPublish
+                && !m_impl->scanActivity->running.load(std::memory_order_acquire))
                 m_impl->publishBrowse(m_catalogue, std::move(**toPublish));
             done(localResult(id, completedRevision, status, std::move(error), std::move(*value)));
         });

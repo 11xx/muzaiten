@@ -354,11 +354,22 @@ public:
     bool radioAdventurous() const;
     void setRadioAdventurous(bool on);
 
+    enum class QueuePlacement { Append, Next, Play, Replace };
+    enum class PlayItemClass { Item, Collection };
+    enum class PlayIntent { Default, Append, Replace };
+    static std::optional<PlayIntent> parsePlayIntent(const QString &value);
+    QString queuePlayItemsMode() const;
+    QString queuePlayCollectionsMode() const;
+    QJsonObject queuePlayConfigJson() const;
+    QueuePlacement resolvePlayPlacement(PlayItemClass itemClass, PlayIntent intent, bool singleTrack) const;
+
     QString databasePath() const;
     void submitCatalogueAction(ExtensionCatalogue::ActionSelection selection, QJsonObject input,
-                               std::function<void(QJsonObject)> reply);
+                               std::function<void(QJsonObject)> reply,
+                               PlayIntent intent = PlayIntent::Default);
     void submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelection selection,
-                                     std::function<void(QJsonObject)> reply, QString observedRevision = {});
+                                     std::function<void(QJsonObject)> reply, QString observedRevision = {},
+                                     PlayIntent intent = PlayIntent::Default);
     void requestMoreDynamicQueueTracks();
     bool dynamicQueueHasMore() const;
     bool dynamicQueueLoading() const;
@@ -494,7 +505,6 @@ private:
     void updateMprisCapabilities();
     void updateRecoveryBulkActivity();
     void notifyScrobblersTrackStarted(const Track &track);
-    enum class QueuePlacement { Append, Next, Play, Replace };
     QJsonObject submitQueueTracks(const QVector<Track> &tracks, QueuePlacement placement, bool play = false,
                                   int replaceStartIndex = 0, const QString &actorId = {});
     QVector<Track> portableTracks(const QString &kind, const QString &id) const;

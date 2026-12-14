@@ -688,6 +688,18 @@ enum {
     ID_SH_BOTTOM_LBL,
     ID_SH_BOTTOM_SW,
 
+    ID_SH_QPLAY_ITEMS_GRP,
+    ID_SH_QPLAY_ITEMS_LBL,
+    ID_SH_QPLAY_ITEMS_ROW,
+    ID_SH_QPLAY_ITEMS_APPEND,
+    ID_SH_QPLAY_ITEMS_REPLACE,
+
+    ID_SH_QPLAY_COLL_GRP,
+    ID_SH_QPLAY_COLL_LBL,
+    ID_SH_QPLAY_COLL_ROW,
+    ID_SH_QPLAY_COLL_REPLACE,
+    ID_SH_QPLAY_COLL_APPEND,
+
     ID_SH_SELECTS_ROW,
     ID_SH_REP_GRP,
     ID_SH_REP_LBL,
@@ -1849,6 +1861,8 @@ struct mzt_ui {
     bool live_lib_init_requested;
     uint64_t live_seen_lib_rev;
     double live_lib_last_refresh_ms;
+    bool live_lib_was_inflight;
+    bool live_lib_was_scan_running;
     mzt_sidebar_tab live_lib_tab_sent;
     char live_lib_group_mode_sent[32];
     char live_lib_album_sort_sent[24];
@@ -2228,6 +2242,8 @@ enum {
 };
 uint64_t mzt_visible_overlay(const mzt_ui *ui);
 bool mzt_menu_entry_checked(const mzt_ui *ui, mzt_menu_action action_id);
+bool mzt_menu_action_enabled(const mzt_ui *ui, const mzt_ipc_state *ipc, mzt_menu_action action_id);
+bool mzt_files_can_navigate_up(const mzt_ui *ui, const mzt_ipc_state *st);
 uint64_t mzt_sync_overlays(mzt_ui *ui, SDL_Window *win);
 void mzt_overlay_remember_focus(mzt_ui *ui);
 
@@ -2358,6 +2374,7 @@ void mzt_ctx_menu_add_check(mzt_ui *ui, const char *label, bool checked,
                             int action_id, int arg_int, const char *arg_str);
 void mzt_ctx_menu_add_header(mzt_ui *ui, const char *label);
 void mzt_ctx_menu_add_sep(mzt_ui *ui);
+void mzt_open_ext_item_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st, int item_idx);
 void mzt_ctx_menu_update_hover(mzt_ui *ui, float mx, float my);
 const char *mzt_menu_key_hint(mzt_ui *ui, const mzt_ipc_state *st, const mzt_menu_entry *e);
 const char *mzt_context_key_hint(mzt_ui *ui, const mzt_ipc_state *st, const mzt_ctx_item *it);

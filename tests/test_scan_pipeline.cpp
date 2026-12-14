@@ -662,18 +662,33 @@ void ScanPipelineTest::directoryExclusionsSkipTrashCustomGlobsUnreadableAndRetir
         QVERIFY(fps.contains(archiveOldWav));
     }
 
-    // 4. Rescan after adding a directory to excludedDirectories retires previously indexed tracks inside it.
+    // 4. Rescan after adding a directory to excludedDirectories retains previously indexed tracks
+    //    non-destructively (no false disappearance in Legacy or Core mode) while hiding them at read time.
     {
-        Database db(QStringLiteral("excl-retire-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-        QVERIFY(db.open(tmp.filePath(QStringLiteral("retire.sqlite"))));
+        Database db(QStringLiteral("excl-retain-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        QVERIFY(db.open(tmp.filePath(QStringLiteral("retain.sqlite"))));
+        db.setGuessedPlaceholdersVisible(true);
+        ScanRoot sr;
+        sr.path = root;
+        sr.scanEnabled = true;
+        sr.libraryEnabled = true;
+        QVERIFY(db.saveScanRoot(sr));
+
         ScanPipeline::Options opts;
         opts.walkerThreads = 2;
         opts.tagThreads = 2;
         opts.lowPriority = false;
+        opts.profile = ScanPipeline::Profile::Turbo;
+        opts.guessPlaceholders = true;
         ScanPipeline initial(root, 0, {}, opts);
         runPipeline(initial, db, /*ingestPlaceholders=*/true);
+        ScanPipeline fill(root, QStringList{keepWav, archiveOldWav, nestedArchiveOldWav}, opts);
+        runPipeline(fill, db, /*ingestPlaceholders=*/false);
         QVERIFY(db.trackFingerprints().value().contains(archiveOldWav));
+        QVERIFY(db.trackFingerprints().value().value(keepWav).metadataScanned);
+        QVERIFY(db.trackFingerprints().value().value(archiveOldWav).metadataScanned);
 
+        // Legacy rescan must NOT mark excluded tracks as missing.
         opts.excludedDirectories.push_back("archive/old");
         ScanPipeline rescan(root, 0, db.trackFingerprints().value(), opts);
         QStringList retired;
@@ -683,9 +698,101 @@ void ScanPipelineTest::directoryExclusionsSkipTrashCustomGlobsUnreadableAndRetir
         });
         runPipeline(rescan, db, /*ingestPlaceholders=*/true);
         QCOMPARE(warning.count(), 0);
-        QVERIFY(retired.contains(archiveOldWav));
+        QVERIFY(!retired.contains(archiveOldWav));
         QVERIFY(!retired.contains(keepWav));
         QVERIFY(!retired.contains(nestedArchiveOldWav));
+        QVERIFY(db.trackFingerprints().value().contains(archiveOldWav));
+        QVERIFY(!db.trackFingerprints().value().value(archiveOldWav).missing);
+
+        // Read-time hiding in Database: excluded tracks vanish from browse/search/directories
+        // immediately on setting change without rescanning, while direct lookup stays intact.
+        const QString searchTokenBefore = db.searchContentState().revisionToken;
+        QVERIFY(db.setSetting(QStringLiteral("scan.excludedDirectories"),
+                              QStringLiteral("[\".Trash-*\",\"archive/old\"]")));
+        const QString searchTokenAfter = db.searchContentState().revisionToken;
+        QCOMPARE(searchTokenAfter.size(), 32);
+        QVERIFY(searchTokenAfter != searchTokenBefore);
+
+        const auto searchRecords = db.allTracksForSearch();
+        const auto hasSearchPath = [&](const QString &p) {
+            return std::ranges::any_of(searchRecords, [&](const Search::SearchRecord &r) { return r.path == p; });
+        };
+        QVERIFY(!hasSearchPath(archiveOldWav));
+        QVERIFY(hasSearchPath(keepWav));
+        QVERIFY(hasSearchPath(nestedArchiveOldWav));
+        QVERIFY(!db.trackForPath(archiveOldWav).path.isEmpty());
+        QVERIFY(db.tracksForDirectory(root + QStringLiteral("/archive/old")).isEmpty());
+
+        // Clearing the exclusion restores visibility immediately with zero rescan.
+        QVERIFY(db.setSetting(QStringLiteral("scan.excludedDirectories"), QStringLiteral("[]")));
+        const auto restoredRecords = db.allTracksForSearch();
+        QVERIFY(std::ranges::any_of(restoredRecords,
+            [&](const Search::SearchRecord &r) { return r.path == archiveOldWav; }));
+
+        // Core placement mode rescan must NOT emit an absence sighting (std::nullopt) for excluded paths.
+        ScanPipeline::Options coreOpts;
+        coreOpts.walkerThreads = 2;
+        coreOpts.tagThreads = 2;
+        coreOpts.lowPriority = false;
+        coreOpts.excludedDirectories = muzaiten::scanner::defaultExcludedDirectories();
+        coreOpts.excludedDirectories.push_back("archive/old");
+        coreOpts.delivery = std::make_shared<ScanDelivery>();
+        coreOpts.loadFilePlacements = [&]() -> std::expected<ScanPipeline::PlacementMap, QString> {
+            ScanPipeline::PlacementMap map;
+            ScanFileState present;
+            present.version = 1;
+            present.present = true;
+            present.signature = {100, 1000, 0};
+            map.emplace("archive/old/d.wav", present);
+            map.emplace("keep/deleted.wav", present);
+            return map;
+        };
+        ScanPipeline coreScan(root, 0, {}, coreOpts);
+        QStringList coreAbsent;
+        connect(&coreScan, &ScanPipeline::filePlacementsReady, this,
+                [&](const ScanFileChanges &changes) {
+            for (const auto &ch : changes) {
+                if (!ch.signature.has_value()) {
+                    coreAbsent.append(QString::fromStdString(ch.relativePath));
+                }
+            }
+            coreOpts.delivery->release();
+        });
+        QSignalSpy coreDone(&coreScan, &ScanPipeline::finished);
+        coreScan.run();
+        QCOMPARE(coreDone.count(), 1);
+        QVERIFY(!coreAbsent.contains(QStringLiteral("archive/old/d.wav")));
+        QVERIFY(coreAbsent.contains(QStringLiteral("keep/deleted.wav")));
+    }
+
+    // 4b. Direct unit checks for DirectoryExclusionMatcher path/JSON helpers.
+    {
+        using muzaiten::scanner::DirectoryExclusionMatcher;
+        const std::vector<std::string> patterns = {".Trash-*", "archive/old", "*/temp"};
+        const DirectoryExclusionMatcher matcher(patterns);
+        const std::optional<std::vector<std::string>> roots(
+            std::in_place, std::vector<std::string>{"/music"});
+
+        QVERIFY(matcher.matchesPathUnderRoot("archive/old/sub/track.flac", true));
+        QVERIFY(matcher.matchesPathUnderRoot("archive/old", false));
+        QVERIFY(!matcher.matchesPathUnderRoot("keep/archive/old/track.flac", true));
+        QVERIFY(matcher.matchesPathUnderRoot("artist/temp/song.wav", true));
+        QVERIFY(matcher.matchesPathUnderRoot("a/b/.Trash-1000/c.wav", true));
+        QVERIFY(!matcher.matchesPathUnderRoot(".Trash-1000", true));
+
+        QVERIFY(matcher.matchesAbsolutePath("/music/archive/old/sub/track.flac", roots, true));
+        QVERIFY(!matcher.matchesAbsolutePath("/music/keep/archive/old/track.flac", roots, true));
+        QVERIFY(matcher.matchesAbsolutePath("/music/sub/.Trash-1000/track.flac", roots, true));
+        QVERIFY(!matcher.matchesAbsolutePath("/music/archive/old/track.flac", std::nullopt, true));
+        QVERIFY(matcher.matchesAbsolutePath("/music/sub/.Trash-1000/track.flac", std::nullopt, true));
+
+        QCOMPARE(DirectoryExclusionMatcher::canonicalKey({"b", "a", "b"}),
+                 DirectoryExclusionMatcher::canonicalKey({"a", "b"}));
+        QVERIFY(DirectoryExclusionMatcher::parseJsonArrayOrDefaults("[]").empty());
+        QCOMPARE(DirectoryExclusionMatcher::parseJsonArrayOrDefaults(""),
+                 muzaiten::scanner::defaultExcludedDirectories());
+        QCOMPARE(DirectoryExclusionMatcher::parseJsonArrayOrDefaults("[\"archive/old\", \".Trash-*\"]"),
+                 (std::vector<std::string>{"archive/old", ".Trash-*"}));
     }
 
     // 5. Unreadable 0000-mode excluded directory does NOT trip enumerationIncomplete.

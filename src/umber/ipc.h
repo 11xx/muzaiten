@@ -939,6 +939,7 @@ typedef enum mzt_workflow {
     MZT_WORKFLOW_OBS_RECOVER,
     MZT_WORKFLOW_OBS_PLAY,
     MZT_WORKFLOW_OBS_EXPORT,
+    MZT_WORKFLOW_QUEUE_PLAY_CONFIG,
     MZT_WORKFLOW_COUNT,
 } mzt_workflow;
 
@@ -1092,6 +1093,9 @@ typedef struct mzt_ipc_state {
     char queue_autoplay_source[96];
     char queue_autoplay_run[96];
     char queue_session_id[128];
+    char queue_play_items[16];       /* "append" or "replace" */
+    char queue_play_collections[16]; /* "replace" or "append" */
+    uint64_t queue_play_config_rev;
 
     /* Extension Radio Tuner bar state (QueueScreen) */
     bool radio_tuner_active;
@@ -1568,7 +1572,9 @@ bool mzt_ipc_fetch_queue_playlist_diff(mzt_ipc *c, bool include_ephemeral);
 bool mzt_ipc_queue_diff_toggle(mzt_ipc *c, size_t row);
 bool mzt_ipc_queue_diff_edit(mzt_ipc *c, const char *action, const char *token, const char *name);
 bool mzt_ipc_queue_playlist_sync(mzt_ipc *c, const char *direction);
+bool mzt_ipc_queue_play_config_set(mzt_ipc *c, const char *items_mode, const char *collections_mode);
 bool mzt_ipc_play_file(mzt_ipc *c, const char *path);
+bool mzt_ipc_play_file_ex(mzt_ipc *c, const char *path, const char *placement);
 bool mzt_ipc_set_autoplay(mzt_ipc *c, bool enabled);
 static inline bool mzt_ipc_queue_set_autoplay(mzt_ipc *c, bool enabled) {
     return mzt_ipc_set_autoplay(c, enabled);
@@ -1583,8 +1589,13 @@ typedef enum mzt_library_queue_action {
 
 bool mzt_ipc_queue_library(mzt_ipc *c, mzt_library_queue_action action, const char *group_mode,
                            const char *artist, const char *const *albums, size_t album_count);
+bool mzt_ipc_queue_library_ex(mzt_ipc *c, mzt_library_queue_action action, const char *group_mode,
+                              const char *artist, const char *const *albums, size_t album_count,
+                              const char *placement);
 bool mzt_ipc_queue_library_paths(mzt_ipc *c, mzt_library_queue_action action,
                                  const char *const *paths, size_t count);
+bool mzt_ipc_queue_library_paths_ex(mzt_ipc *c, mzt_library_queue_action action,
+                                    const char *const *paths, size_t count, const char *placement);
 bool mzt_ipc_files_import_directory(mzt_ipc *c, const char *directory);
 
 /* Library v2 */
@@ -1677,6 +1688,8 @@ bool mzt_ipc_queue_ephemeral(mzt_ipc *c, const char *path, const char *connectio
 bool mzt_ipc_fetch_playlists(mzt_ipc *c);
 bool mzt_ipc_fetch_playlist_tracks(mzt_ipc *c, int64_t id, const char *core_id, int offset, int limit);
 bool mzt_ipc_playlist_play(mzt_ipc *c, int64_t id, const char *core_id, int start_index);
+bool mzt_ipc_playlist_play_ex(mzt_ipc *c, int64_t id, const char *core_id, int start_index,
+                              const char *placement);
 bool mzt_ipc_playlist_enqueue(mzt_ipc *c, int64_t id, const char *core_id, bool play_next);
 bool mzt_ipc_playlist_create(mzt_ipc *c, const char *name, const char *comment);
 bool mzt_ipc_playlist_albums(mzt_ipc *c, const mzt_playlist_album *albums, size_t count,
@@ -1886,13 +1899,26 @@ bool mzt_ipc_ext_catalogue_detail_ex(mzt_ipc *c, const char *service, const char
 bool mzt_ipc_ext_catalogue_close(mzt_ipc *c, bool detail_only);
 bool mzt_ipc_ext_catalogue_action(mzt_ipc *c, bool detail, uint64_t serial, int action_index,
                                   const char *service, const char *item_type, const char *key);
+bool mzt_ipc_ext_catalogue_action_ex(mzt_ipc *c, bool detail, uint64_t serial, int action_index,
+                                     const char *service, const char *item_type, const char *key,
+                                     const char *placement);
 bool mzt_ipc_ext_catalogue_direct_action(mzt_ipc *c, const char *action, int row_index, bool detail);
+bool mzt_ipc_ext_catalogue_direct_action_ex(mzt_ipc *c, const char *action, int row_index, bool detail,
+                                            const char *placement);
 bool mzt_ipc_ext_catalogue_direct_action_item(mzt_ipc *c, const char *action,
                                               const mzt_ext_item *it, bool detail);
+bool mzt_ipc_ext_catalogue_direct_action_item_ex(mzt_ipc *c, const char *action,
+                                                 const mzt_ext_item *it, bool detail,
+                                                 const char *placement);
 bool mzt_ipc_ext_catalogue_direct_action_rows(mzt_ipc *c, const char *action,
                                               const int *rows, size_t row_count, bool detail,
                                               int start_index, bool with_continuation);
+bool mzt_ipc_ext_catalogue_direct_action_rows_ex(mzt_ipc *c, const char *action,
+                                                 const int *rows, size_t row_count, bool detail,
+                                                 int start_index, bool with_continuation,
+                                                 const char *placement);
 bool mzt_ipc_ext_catalogue_direct_action_root(mzt_ipc *c, const char *action);
+bool mzt_ipc_ext_catalogue_direct_action_root_ex(mzt_ipc *c, const char *action, const char *placement);
 void mzt_ipc_ext_item_set_rating(mzt_ipc *c, int item_idx, int rating0to100);
 bool mzt_ipc_ext_accounts_list(mzt_ipc *c, const char *extension_id);
 bool mzt_ipc_ext_account_switch(mzt_ipc *c, const char *extension_id, const char *account_id,

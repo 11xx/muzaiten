@@ -9,6 +9,7 @@
 #include "db/Schema.h"
 #include "db/SqlUtil.h"
 #include "mpd/MpdCatalogueSql.h"
+#include "scanner/DirectoryExclusion.h"
 #include "search/SearchRecord.h"
 #include "search/fold/Fold.h"
 
@@ -16,12 +17,17 @@
 #include <QFileInfo>
 #include <QHash>
 #include <QScopeGuard>
+#include <QSqlDriver>
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QStringList>
 #include <QVariant>
 
+#include <sqlite3.h>
+
 #include <algorithm>
+#include <cstring>
+#include <unordered_map>
 
 namespace {
 
@@ -326,6 +332,48 @@ RadioCandidateRow readRadioCandidateRow(const QSqlQuery &query)
 
 } // namespace
 
+struct Database::ExclusionFilterState {
+    std::string excludedKey;
+    bool hasRoots = false;
+    std::optional<std::vector<std::string>> roots;
+    muzaiten::scanner::DirectoryExclusionMatcher matcher;
+    std::unordered_map<std::string, bool> dirCache;
+    bool active = false;
+
+    static void sqlPathExcludedFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv)
+    {
+        auto *state = static_cast<ExclusionFilterState *>(sqlite3_user_data(ctx));
+        if (!state || !state->active || argc < 1 || sqlite3_value_type(argv[0]) == SQLITE_NULL) {
+            sqlite3_result_int(ctx, 0);
+            return;
+        }
+        const auto *text = reinterpret_cast<const char *>(sqlite3_value_text(argv[0]));
+        const int bytes = sqlite3_value_bytes(argv[0]);
+        if (!text || bytes <= 0) {
+            sqlite3_result_int(ctx, 0);
+            return;
+        }
+        const std::string_view path(text, static_cast<std::size_t>(bytes));
+        const std::size_t lastSlash = path.rfind('/');
+        if (lastSlash == std::string_view::npos) {
+            sqlite3_result_int(ctx, 0);
+            return;
+        }
+        const std::string_view parent = lastSlash == 0 ? std::string_view("/") : path.substr(0, lastSlash);
+        std::string key(parent);
+        if (const auto it = state->dirCache.find(key); it != state->dirCache.end()) {
+            sqlite3_result_int(ctx, it->second ? 1 : 0);
+            return;
+        }
+        if (state->dirCache.size() >= 32768) {
+            state->dirCache.clear();
+        }
+        const bool excluded = state->matcher.matchesAbsolutePath(parent, state->roots, /*isFile=*/false);
+        state->dirCache.emplace(std::move(key), excluded);
+        sqlite3_result_int(ctx, excluded ? 1 : 0);
+    }
+};
+
 Database::Database(QString connectionName)
     : m_connectionName(std::move(connectionName))
 {
@@ -352,6 +400,7 @@ bool Database::open(const QString &path)
         m_lastError = m_db.lastError().text();
         return false;
     }
+    registerExclusionSqlFunction();
 
     SqlUtil::Query pragma(m_db);
     pragma.exec(QStringLiteral("PRAGMA journal_mode=WAL"));
@@ -396,6 +445,7 @@ bool Database::openReadOnly(const QString &path)
         m_lastError = m_db.lastError().text();
         return false;
     }
+    registerExclusionSqlFunction();
     SqlUtil::Query query(m_db);
     if (!execSql(query, QStringLiteral("SELECT MAX(version) FROM schema_migrations"), &m_lastError)) return false;
     const int version = query.next() ? query.value(0).toInt() : -1;
@@ -1889,6 +1939,9 @@ QVector<Artist> Database::albumArtists() const
     if (hasScanRoots(m_db)) {
         sql += QStringLiteral(" AND %1").arg(enabledLibraryRootPredicate(QStringLiteral("t"), enabledLibraryRoots()));
     }
+    if (prepareExclusionFilter()) {
+        sql += QStringLiteral(" AND mzt_path_excluded(t.path) = 0");
+    }
     sql += QStringLiteral(" GROUP BY album_artist_name ORDER BY lower(album_artist_name)");
     query.exec(sql);
     while (query.next()) {
@@ -1908,6 +1961,9 @@ QVector<Album> Database::albumsForArtist(const QString &albumArtist) const
     const QString effectiveTrackRating = effectiveRatingSql(QStringLiteral("t.rating_0_100"),
                                                             QStringLiteral("utr.rating_0_100"),
                                                             QStringLiteral("p.status"));
+    const QString excludedClause = prepareExclusionFilter()
+        ? QStringLiteral(" AND mzt_path_excluded(t.path) = 0")
+        : QString();
     query.prepare(QStringLiteral(
         "SELECT t.album_title, MIN(t.date), COUNT(*), "
         "AVG(%1), "
@@ -1918,11 +1974,12 @@ QVector<Album> Database::albumsForArtist(const QString &albumArtist) const
         "LEFT JOIN user_track_ratings utr ON utr.track_path = t.path "
         "LEFT JOIN pending_track_rating_writes p ON p.track_path = t.path "
         "LEFT JOIN user_album_ratings uar ON uar.album_artist_name = t.album_artist_name AND uar.album_title = t.album_title "
-        "WHERE t.album_artist_name = ? AND t.missing = 0 AND %3 %2 "
+        "WHERE t.album_artist_name = ? AND t.missing = 0 AND %3 %2%4 "
         "GROUP BY t.album_title, uar.rating_0_100")
                       .arg(effectiveTrackRating,
                            hasScanRoots(m_db) ? QStringLiteral("AND %1").arg(enabledLibraryRootPredicate(QStringLiteral("t"), enabledLibraryRoots())) : QString(),
-                           visibleTrackPredicate(QStringLiteral("t"), m_showGuessedPlaceholders)));
+                           visibleTrackPredicate(QStringLiteral("t"), m_showGuessedPlaceholders),
+                           excludedClause));
     query.addBindValue(albumArtist);
     query.exec();
     while (query.next()) {
@@ -1951,6 +2008,9 @@ QVector<Database::AlbumWithPath> Database::allAlbumsWithRepresentativePath() con
     const QString effectiveTrackRating = effectiveRatingSql(QStringLiteral("t.rating_0_100"),
                                                             QStringLiteral("utr.rating_0_100"),
                                                             QStringLiteral("p.status"));
+    const QString excludedClause = prepareExclusionFilter()
+        ? QStringLiteral(" AND mzt_path_excluded(t.path) = 0")
+        : QString();
     query.prepare(QStringLiteral(
         "SELECT t.album_artist_name, t.album_title, MIN(t.date), COUNT(*), "
         "AVG(%1), "
@@ -1961,11 +2021,12 @@ QVector<Database::AlbumWithPath> Database::allAlbumsWithRepresentativePath() con
         "LEFT JOIN user_track_ratings utr ON utr.track_path = t.path "
         "LEFT JOIN pending_track_rating_writes p ON p.track_path = t.path "
         "LEFT JOIN user_album_ratings uar ON uar.album_artist_name = t.album_artist_name AND uar.album_title = t.album_title "
-        "WHERE t.missing = 0 AND %3 %2 "
+        "WHERE t.missing = 0 AND %3 %2%4 "
         "GROUP BY t.album_artist_name, t.album_title, uar.rating_0_100")
                       .arg(effectiveTrackRating,
                            hasScanRoots(m_db) ? QStringLiteral("AND %1").arg(enabledLibraryRootPredicate(QStringLiteral("t"), enabledLibraryRoots())) : QString(),
-                           visibleTrackPredicate(QStringLiteral("t"), m_showGuessedPlaceholders)));
+                           visibleTrackPredicate(QStringLiteral("t"), m_showGuessedPlaceholders),
+                           excludedClause));
     query.exec();
     while (query.next()) {
         AlbumWithPath row;
@@ -2007,6 +2068,9 @@ QVector<Track> Database::tracksForArtist(const QString &albumArtist, const QStri
     if (hasScanRoots(m_db)) {
         sql += QStringLiteral(" AND %1").arg(enabledLibraryRootPredicate(QStringLiteral("t"), enabledLibraryRoots()));
     }
+    if (prepareExclusionFilter()) {
+        sql += QStringLiteral(" AND mzt_path_excluded(t.path) = 0");
+    }
     if (!filters.isEmpty()) {
         sql += QStringLiteral(" AND t.album_title IN (%1)").arg(SqlUtil::sqlPlaceholders(filters.size()));
     }
@@ -2036,6 +2100,9 @@ QVector<Track> Database::allTracks(const QStringList &albumTitleFilters) const
         + visibleTrackPredicate(QStringLiteral("t"), m_showGuessedPlaceholders);
     if (hasScanRoots(m_db)) {
         sql += QStringLiteral(" AND %1").arg(enabledLibraryRootPredicate(QStringLiteral("t"), enabledLibraryRoots()));
+    }
+    if (prepareExclusionFilter()) {
+        sql += QStringLiteral(" AND mzt_path_excluded(t.path) = 0");
     }
     if (!filters.isEmpty()) {
         sql += QStringLiteral(" AND t.album_title IN (%1)").arg(SqlUtil::sqlPlaceholders(filters.size()));
@@ -2612,6 +2679,72 @@ bool Database::removeSetting(const QString &key)
     return m_settingsMirror && m_settingsMirror->removeSetting(key);
 }
 
+std::vector<std::string> Database::effectiveExcludedDirectories() const
+{
+    const QString raw = setting(QStringLiteral("scan.excludedDirectories"));
+    if (raw.isEmpty()) {
+        return muzaiten::scanner::defaultExcludedDirectories();
+    }
+    const QByteArray utf8 = raw.toUtf8();
+    return muzaiten::scanner::DirectoryExclusionMatcher::parseJsonArrayOrDefaults(
+        std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+}
+
+void Database::registerExclusionSqlFunction()
+{
+    m_exclusionFuncRegistered = false;
+    if (!m_db.isOpen() || !m_db.driver()) return;
+    const QVariant handle = m_db.driver()->handle();
+    if (!handle.isValid() || std::strcmp(handle.typeName(), "sqlite3*") != 0) return;
+    sqlite3 *sqlite = *static_cast<sqlite3 *const *>(handle.constData());
+    if (!sqlite) return;
+    if (!m_exclusionState) m_exclusionState = std::make_unique<ExclusionFilterState>();
+    if (sqlite3_create_function_v2(
+            sqlite, "mzt_path_excluded", 1, SQLITE_UTF8, m_exclusionState.get(),
+            &Database::ExclusionFilterState::sqlPathExcludedFunc, nullptr, nullptr, nullptr) == SQLITE_OK) {
+        m_exclusionFuncRegistered = true;
+    }
+}
+
+bool Database::prepareExclusionFilter() const
+{
+    if (!m_exclusionFuncRegistered || !m_exclusionState) return false;
+    const auto patterns = effectiveExcludedDirectories();
+    const std::string key = muzaiten::scanner::DirectoryExclusionMatcher::canonicalKey(patterns);
+    if (key.empty()) {
+        m_exclusionState->active = false;
+        if (!m_exclusionState->excludedKey.empty()) {
+            m_exclusionState->excludedKey.clear();
+            m_exclusionState->matcher = {};
+            m_exclusionState->dirCache.clear();
+        }
+        return false;
+    }
+    const bool rootsConfigured = hasScanRoots(m_db);
+    std::optional<std::vector<std::string>> currentRoots;
+    if (rootsConfigured) {
+        std::vector<std::string> r;
+        const auto enabled = enabledLibraryRoots();
+        r.reserve(static_cast<std::size_t>(enabled.size()));
+        for (const ScanRoot &sr : enabled) {
+            r.push_back(sr.path.toUtf8().toStdString());
+        }
+        std::sort(r.begin(), r.end());
+        currentRoots = std::move(r);
+    }
+    if (m_exclusionState->excludedKey != key
+        || m_exclusionState->hasRoots != rootsConfigured
+        || m_exclusionState->roots != currentRoots) {
+        m_exclusionState->excludedKey = key;
+        m_exclusionState->hasRoots = rootsConfigured;
+        m_exclusionState->roots = std::move(currentRoots);
+        m_exclusionState->matcher = muzaiten::scanner::DirectoryExclusionMatcher(patterns);
+        m_exclusionState->dirCache.clear();
+    }
+    m_exclusionState->active = !m_exclusionState->matcher.empty();
+    return m_exclusionState->active;
+}
+
 QVector<LinkRoot> Database::linkRoots() const
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::linkRoots");
@@ -2828,10 +2961,19 @@ QVector<Track> Database::tracksForDirectory(const QString &directory) const
     MUZAITEN_ASSERT_NOT_GUI("Database::tracksForDirectory");
     QVector<Track> tracks;
     const QString cleanDirectory = cleanRootPath(directory);
+    const bool filterExcluded = prepareExclusionFilter();
+    if (filterExcluded && m_exclusionState
+        && m_exclusionState->matcher.matchesAbsolutePath(
+            cleanDirectory.toUtf8().toStdString(), m_exclusionState->roots, /*isFile=*/false)) {
+        return tracks;
+    }
     SqlUtil::Query query(m_db);
     QString sql = trackSelectPrefix() + QStringLiteral("WHERE t.parent_dir = ? AND t.missing = 0");
     if (hasScanRoots(m_db)) {
         sql += QStringLiteral(" AND %1").arg(enabledLibraryRootPredicate(QStringLiteral("t"), enabledLibraryRoots()));
+    }
+    if (filterExcluded) {
+        sql += QStringLiteral(" AND mzt_path_excluded(t.path) = 0");
     }
     sql += QStringLiteral(" ORDER BY t.disc_number, t.track_number, lower(t.filename)");
     query.prepare(sql);
@@ -3101,6 +3243,12 @@ QStringList Database::localLibraryDirectories(const QString &parentDirectory) co
     MUZAITEN_ASSERT_NOT_GUI("Database::localLibraryDirectories");
     QStringList directories;
     const QString parent = parentDirectory.trimmed().isEmpty() ? QString() : cleanRootPath(parentDirectory);
+    const bool filterExcluded = prepareExclusionFilter();
+    if (filterExcluded && m_exclusionState && !parent.isEmpty()
+        && m_exclusionState->matcher.matchesAbsolutePath(
+            parent.toUtf8().toStdString(), m_exclusionState->roots, /*isFile=*/false)) {
+        return directories;
+    }
     SqlUtil::Query query(m_db);
     QString sql = QStringLiteral("SELECT DISTINCT t.parent_dir FROM tracks t WHERE t.missing = 0");
     if (hasScanRoots(m_db)) {
@@ -3112,6 +3260,11 @@ QStringList Database::localLibraryDirectories(const QString &parentDirectory) co
     const QVector<ScanRoot> libraryRoots = enabledLibraryRoots();
     while (query.next()) {
         const QString dir = cleanRootPath(query.value(0).toString());
+        if (filterExcluded && m_exclusionState
+            && m_exclusionState->matcher.matchesAbsolutePath(
+                dir.toUtf8().toStdString(), m_exclusionState->roots, /*isFile=*/false)) {
+            continue;
+        }
         if (parent.isEmpty()) {
             if (libraryRoots.isEmpty()) {
                 directories.push_back(dir);
@@ -3453,6 +3606,9 @@ QVector<Search::SearchRecord> Database::allTracksForSearch() const
     if (hasScanRoots(m_db)) {
         sql += QStringLiteral(" AND %1").arg(enabledLibraryRootPredicate(QStringLiteral("t"), enabledLibraryRoots()));
     }
+    if (prepareExclusionFilter()) {
+        sql += QStringLiteral(" AND mzt_path_excluded(t.path) = 0");
+    }
     if (!query.exec(sql)) {
         return records;
     }
@@ -3492,6 +3648,9 @@ std::unique_ptr<TrackSearchCursor> Database::beginTrackSearchStream(bool mpdOnly
     QString localSql = kLocalSearchSelect;
     if (hasScanRoots(m_db)) {
         localSql += QStringLiteral(" AND %1").arg(enabledLibraryRootPredicate(QStringLiteral("t"), enabledLibraryRoots()));
+    }
+    if (prepareExclusionFilter()) {
+        localSql += QStringLiteral(" AND mzt_path_excluded(t.path) = 0");
     }
     return std::unique_ptr<TrackSearchCursor>(
         new TrackSearchCursor(m_db, std::move(localSql), QString::fromLatin1(kMpdSearchSelect)));

@@ -8,6 +8,7 @@
 #include "domain/CoreStore.h"
 #include "runtime/CoreErrorClassify.h"
 #include "runtime/LocalCatalogue.h"
+#include "scanner/DirectoryExclusion.h"
 #include "scanner/LibraryScanner.h"
 #include "search/SearchRecord.h"
 
@@ -125,6 +126,8 @@ std::string buildCatalogueStamp(const Database &profile,
     auto roots = configuredLocalRoots(profile, {});
     const auto mpdRevision = core.mpdCatalogueRevision();
     if (!mpdRevision) throw AsyncStoreRejection(Async::errorFromCore(mpdRevision.error(), QStringLiteral("search_index")));
+    const auto excluded = profile.effectiveExcludedDirectories();
+    const std::string excludedKey = muzaiten::scanner::DirectoryExclusionMatcher::canonicalKey(excluded);
     QByteArray scope;
     QDataStream stream(&scope, QIODevice::WriteOnly);
     stream.setVersion(QDataStream::Qt_6_0);
@@ -135,6 +138,7 @@ std::string buildCatalogueStamp(const Database &profile,
             stream << QByteArray(root.data(), static_cast<qsizetype>(root.size()));
         }
     }
+    stream << QByteArray(excludedKey.data(), static_cast<qsizetype>(excludedKey.size()));
     Search::CacheSignature sig = Search::IndexCache::sourceSignature(
         QString::fromStdString(revision->writerOrigin),
         AppPaths::dataDir(path.profilePaths(), false), 0);
@@ -234,11 +238,14 @@ CatalogueCompileResult compileCatalogueProjection(
     const Search::SelectedSearchSource::Budgets &budgets,
     const std::function<bool()> &cancelled,
     bool writeProjectionFile,
-    const LocalCatalogue::BrowseIndex *preparedBrowse)
+    const LocalCatalogue::BrowseIndex *preparedBrowse,
+    std::optional<std::string_view> preparedExcludedKey)
 {
     const std::function<bool()> isCancelled = [&cancelled] { return cancelled && cancelled(); };
     CatalogueCompileResult out;
 
+    const auto excluded = profile.effectiveExcludedDirectories();
+    const std::string excludedKey = muzaiten::scanner::DirectoryExclusionMatcher::canonicalKey(excluded);
     std::optional<std::vector<std::string>> roots;
     std::string mpdRevision;
     out.stamp = buildCatalogueStamp(profile, path, core, &out.signature, &roots, &mpdRevision);
@@ -249,10 +256,17 @@ CatalogueCompileResult compileCatalogueProjection(
     // A background build may have waited behind writes since the foreground read.
     // Never attach the new snapshot's stamp to old rows or a different root selection.
     if (preparedBrowse && (preparedBrowse->revision != revision || preparedBrowse->roots != roots
-        || preparedBrowse->showPlaceholders || preparedBrowse->groupMode != BrowseGroupMode::AlbumArtist))
+        || preparedBrowse->showPlaceholders || preparedBrowse->groupMode != BrowseGroupMode::AlbumArtist
+        || (preparedExcludedKey.has_value() && *preparedExcludedKey != excludedKey)))
         return out;
-    auto browse = preparedBrowse ? *preparedBrowse : makeBrowseIndex(core, revision,
-        roots, /*showPlaceholders=*/false, isCancelled, budgets.browseMemoryBytes, BrowseGroupMode::AlbumArtist);
+    LocalCatalogue::BrowseIndex browse;
+    if (preparedBrowse) {
+        browse = *preparedBrowse;
+    } else {
+        CoreStore::ExcludedDirectoriesScope excludedScope(core, &excluded);
+        browse = makeBrowseIndex(core, revision,
+            roots, /*showPlaceholders=*/false, isCancelled, budgets.browseMemoryBytes, BrowseGroupMode::AlbumArtist);
+    }
     if (isCancelled()) return out;
 
     const auto install = core.installation();
@@ -590,7 +604,7 @@ CatalogueCompileResult compileCatalogueProjection(
             batchExtras.push_back(std::move(extra));
             if (batchRecords.size() == 3000) flushBatch();
         }
-    }, cancelled);
+    }, cancelled, &excluded);
     if (!visited) throw AsyncStoreRejection(Async::errorFromCore(visited.error(), QStringLiteral("search_index")));
     if (isCancelled()) return out;
     flushBatch();

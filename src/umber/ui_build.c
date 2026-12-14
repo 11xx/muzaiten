@@ -1118,16 +1118,17 @@ static void emit_panel_search_bar(mzt_ui *ui, const gishur_box *bar, const mzt_i
     ui->last_psb_next_box = bn;
     ui->last_psb_close_box = bc;
     const bool hover = !mzt_has_any_overlay(ui);
-    bool phov = hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bp);
-    bool nhov = hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bn);
-    mzt_emit_kv_button(ui, ID_PANEL_SEARCH_PREV, &bp, "", false, false, phov, 0U);
+    const bool has_matches = ui->psb_match_count > 0;
+    bool phov = has_matches && hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bp);
+    bool nhov = has_matches && hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bn);
+    mzt_emit_kv_button_ex(ui, ID_PANEL_SEARCH_PREV, &bp, "", false, false, has_matches, phov, 0U);
     mzt_emit_image_xywh(ui, ID_PANEL_SEARCH_PREV, MZT_IMG_CHEVRON_LEFT,
                         floorf(bp.x + (bp.width - 11.0f) * 0.5f), floorf(bp.y + (bp.height - 11.0f) * 0.5f),
-                        11.0f, 11.0f, 0.0f, th->text_primary, 0U);
-    mzt_emit_kv_button(ui, ID_PANEL_SEARCH_NEXT, &bn, "", false, false, nhov, 0U);
+                        11.0f, 11.0f, 0.0f, has_matches ? th->text_primary : th->text_muted, 0U);
+    mzt_emit_kv_button_ex(ui, ID_PANEL_SEARCH_NEXT, &bn, "", false, false, has_matches, nhov, 0U);
     mzt_emit_image_xywh(ui, ID_PANEL_SEARCH_NEXT, MZT_IMG_CHEVRON_RIGHT,
                         floorf(bn.x + (bn.width - 11.0f) * 0.5f), floorf(bn.y + (bn.height - 11.0f) * 0.5f),
-                        11.0f, 11.0f, 0.0f, th->text_primary, 0U);
+                        11.0f, 11.0f, 0.0f, has_matches ? th->text_primary : th->text_muted, 0U);
     bool chov = hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bc);
     if (chov) mzt_emit_fill(ui, ID_PANEL_SEARCH_CLOSE, &bc, 4.0f, th->btn_hover, 0U);
     mzt_emit_image_xywh(ui, ID_PANEL_SEARCH_CLOSE, MZT_IMG_CLOSE_X,
@@ -1444,13 +1445,23 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
             {"Clear backlog",                       MZT_HHIT_BTN_CLEAR_BACKLOG, false, true},
             {"Refresh",                             MZT_HHIT_BTN_REFRESH,       false, true},
         };
-        bool can_scrobble = !ipc || !ipc->backlog_pending;
+        size_t sel_n = 0;
+        const size_t *indices = ush_selection_indices(pane->selection, &sel_n);
+        bool has_sel = sel_n > 0U;
+        bool can_scrobble = has_sel && (!ipc || !ipc->backlog_pending);
         if (live_history && can_scrobble) {
-            size_t n = 0;
-            const size_t *indices = ush_selection_indices(pane->selection, &n);
-            for (size_t i = 0; i < n; ++i) {
+            for (size_t i = 0; i < sel_n; ++i) {
                 if (indices[i] >= ipc->history_count || !ipc->history_rows[indices[i]].locally_recorded) {
                     can_scrobble = false;
+                    break;
+                }
+            }
+        }
+        bool any_pending = false;
+        if (ipc != NULL) {
+            for (size_t si = 0U; si < ipc->scrobbler_count; ++si) {
+                if (ipc->scrobblers[si].pending > 0 || ipc->scrobblers[si].queued_count > 0) {
+                    any_pending = true;
                     break;
                 }
             }
@@ -1460,11 +1471,11 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
         for (int i = 0; i < 2; ++i) {
             float bw = mzt_measure_text_w(ui, hbtns[i].lbl, STYLE_SMALL) + 20.0f;
             gishur_box bb = {lx, content_bottom + 7.0f, bw, 26.0f, gishur_attach_idx_invalid(), 0U};
-            bool enabled = hbtns[i].kind != MZT_HHIT_BTN_SCROBBLE_SEL || can_scrobble;
+            bool enabled = (hbtns[i].kind == MZT_HHIT_BTN_SCROBBLE_SEL) ? can_scrobble : has_sel;
             if (mzt_hist_hits_push(ui, hbtns[i].kind, &bb, i, 0) && !enabled)
                 ui->hist_hits[ui->hist_hit_count - 1].kind = MZT_HHIT_NONE;
             mzt_emit_kv_button_ex(ui, (uint32_t)(ID_HIST_BTN_BASE + i), &bb, hbtns[i].lbl,
-                               hbtns[i].primary, false, enabled, allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bb), outer_clip);
+                               hbtns[i].primary, false, enabled, enabled && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bb), outer_clip);
             lx += bw + 8.0f;
         }
         for (int i = 4; i >= 2; --i) {
@@ -1472,11 +1483,12 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
             rx -= bw;
             gishur_box bb = {rx, content_bottom + 7.0f, bw, 26.0f, gishur_attach_idx_invalid(), 0U};
             bool enabled = hbtns[i].kind == MZT_HHIT_BTN_REFRESH ||
-                (scrobblers_ready && ipc->scrobbler_count && !ipc->backlog_pending && !ipc->scrobbler_removal_pending);
+                (scrobblers_ready && ipc != NULL && ipc->scrobbler_count > 0U && any_pending &&
+                 !ipc->backlog_pending && !ipc->scrobbler_removal_pending);
             if (mzt_hist_hits_push(ui, hbtns[i].kind, &bb, i, 0) && !enabled)
                 ui->hist_hits[ui->hist_hit_count - 1].kind = MZT_HHIT_NONE;
             mzt_emit_kv_button_ex(ui, (uint32_t)(ID_HIST_BTN_BASE + i), &bb, hbtns[i].lbl,
-                                  false, false, enabled, allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bb), outer_clip);
+                                  false, false, enabled, enabled && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bb), outer_clip);
             rx -= 8.0f;
         }
     } else {
@@ -1633,6 +1645,9 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
         const char *bf_svc_lbl = (ui->scrobbler_backfill_svc_idx == 1) ? "Last.fm" : "ListenBrainz";
         bool bf_run = (ipc != NULL && ipc->scrobbler_backfill.running);
         bool bf_resume = (ui->scrobbler_backfill_svc_idx == 0 && ipc != NULL && ipc->scrobbler_backfill.can_resume_lb);
+        bool bf_can_start = !bf_run && scrobblers_ready && ipc != NULL && ipc->scrobbler_count > 0U;
+        bool bf_can_cancel = bf_run;
+        bool bf_can_reset = bf_can_start;
         float bx = px + 10.0f;
         gishur_box b_svc = {bx, list_bottom + 6.0f, 106.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
         mzt_hist_hits_push(ui, MZT_HHIT_BF_SVC, &b_svc, 0, 0);
@@ -1640,20 +1655,21 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
                            allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b_svc), outer_clip);
         bx += 114.0f;
         gishur_box b_go = {bx, list_bottom + 6.0f, 114.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_hist_hits_push(ui, MZT_HHIT_BF_START, &b_go, 0, 0);
-        mzt_emit_kv_button(ui, ID_SCROB_BF_START, &b_go,
-                           bf_run ? "Running..." : (bf_resume ? "Resume Backfill" : "Start Backfill"),
-                           !bf_run, bf_run, allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b_go), outer_clip);
+        if (bf_can_start) mzt_hist_hits_push(ui, MZT_HHIT_BF_START, &b_go, 0, 0);
+        mzt_emit_kv_button_ex(ui, ID_SCROB_BF_START, &b_go,
+                              bf_run ? "Running..." : (bf_resume ? "Resume Backfill" : "Start Backfill"),
+                              !bf_run, bf_run, bf_can_start,
+                              bf_can_start && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b_go), outer_clip);
         bx += 122.0f;
         gishur_box b_can = {bx, list_bottom + 6.0f, 64.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_hist_hits_push(ui, MZT_HHIT_BF_CANCEL, &b_can, 0, 0);
-        mzt_emit_kv_button(ui, ID_SCROB_BF_CANCEL, &b_can, "Cancel", false, bf_run,
-                           allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b_can), outer_clip);
+        if (bf_can_cancel) mzt_hist_hits_push(ui, MZT_HHIT_BF_CANCEL, &b_can, 0, 0);
+        mzt_emit_kv_button_ex(ui, ID_SCROB_BF_CANCEL, &b_can, "Cancel", false, bf_run, bf_can_cancel,
+                              bf_can_cancel && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b_can), outer_clip);
         bx += 72.0f;
         gishur_box b_rst = {bx, list_bottom + 6.0f, 60.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_hist_hits_push(ui, MZT_HHIT_BF_RESET, &b_rst, 0, 0);
-        mzt_emit_kv_button(ui, ID_SCROB_BF_RESET, &b_rst, "Reset", false, false,
-                           allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b_rst), outer_clip);
+        if (bf_can_reset) mzt_hist_hits_push(ui, MZT_HHIT_BF_RESET, &b_rst, 0, 0);
+        mzt_emit_kv_button_ex(ui, ID_SCROB_BF_RESET, &b_rst, "Reset", false, false, bf_can_reset,
+                              bf_can_reset && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b_rst), outer_clip);
         bx += 68.0f;
         const char *msg_txt = "";
         bool is_err = false;
@@ -2106,24 +2122,27 @@ static void emit_player_bar_commands(mzt_ui *ui, const gishur_frame *gf,
         ? ipc->is_playing
         : true;
     bool allow_hover = !mzt_has_any_overlay(ui);
+    bool has_track = mzt_ipc_has_active_track(ipc);
+    bool has_transport = has_track || ipc->queue_total > 0;
 
     if (mzt_find_box_ui(ui, gf, ID_BTN_PREV, &b)) {
-        bool hov = allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
+        bool hov = has_transport && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
         if (hov) mzt_emit_fill(ui, ID_BTN_PREV, &b, 5.0f, th->btn_hover, 0U);
         mzt_emit_image_xywh(ui, ID_BTN_PREV, MZT_IMG_PREV, b.x + 7.0f, b.y + 7.0f, 20.0f, 20.0f,
-                            0.0f, th->text_primary, 0U);
+                            0.0f, has_transport ? th->text_primary : th->text_muted, 0U);
     }
     if (mzt_find_box_ui(ui, gf, ID_BTN_PLAY, &b)) {
-        bool hov = allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
+        bool hov = has_transport && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
         if (hov) mzt_emit_fill(ui, ID_BTN_PLAY, &b, 5.0f, th->btn_hover, 0U);
         mzt_emit_image_xywh(ui, ID_BTN_PLAY, is_playing ? MZT_IMG_PAUSE : MZT_IMG_PLAY,
-                            b.x + 7.0f, b.y + 7.0f, 20.0f, 20.0f, 0.0f, th->text_primary, 0U);
+                            b.x + 7.0f, b.y + 7.0f, 20.0f, 20.0f, 0.0f,
+                            has_transport ? th->text_primary : th->text_muted, 0U);
     }
     if (mzt_find_box_ui(ui, gf, ID_BTN_NEXT, &b)) {
-        bool hov = allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
+        bool hov = has_transport && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
         if (hov) mzt_emit_fill(ui, ID_BTN_NEXT, &b, 5.0f, th->btn_hover, 0U);
         mzt_emit_image_xywh(ui, ID_BTN_NEXT, MZT_IMG_NEXT, b.x + 7.0f, b.y + 7.0f, 20.0f, 20.0f,
-                            0.0f, th->text_primary, 0U);
+                            0.0f, has_transport ? th->text_primary : th->text_muted, 0U);
     }
 
     if (mzt_find_box_ui(ui, gf, ID_PB_TITLE_GRP, &b)) {
@@ -2153,8 +2172,8 @@ static void emit_player_bar_commands(mzt_ui *ui, const gishur_frame *gf,
         else ui->track_preference = 0;
     }
     if (mzt_find_box_ui(ui, gf, ID_PB_RATING_STRIP, &b)) {
-        int disp_rating = cur_rating;
-        if (allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b)) {
+        int disp_rating = has_track ? cur_rating : 0;
+        if (has_track && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b)) {
             float rel = ui->mouse_x - (b.x + 5.0f);
             int half_idx = (int)floorf(rel / 9.0f);
             if (half_idx >= 0 && half_idx < 10) {
@@ -2166,8 +2185,8 @@ static void emit_player_bar_commands(mzt_ui *ui, const gishur_frame *gf,
     }
 
     if (mzt_find_box_ui(ui, gf, ID_PB_FAV_BTN, &b)) {
-        bool hov = allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
-        if (ui->heart_menu_open || hov) {
+        bool hov = has_track && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
+        if (has_track && (ui->heart_menu_open || hov)) {
             mzt_emit_fill(ui, ID_PB_FAV_BTN, &b, 4.0f,
                           ui->heart_menu_open ? th->tab_active_bg : th->btn_hover, 0U);
             mzt_emit_border(ui, ID_PB_FAV_BTN, &b, 4.0f, 1.0f,
@@ -2175,15 +2194,16 @@ static void emit_player_bar_commands(mzt_ui *ui, const gishur_frame *gf,
             mzt_emit_fill_xywh(ui, ID_PB_FAV_BTN, b.x + 28.0f, b.y + 3.0f, 1.0f, b.height - 6.0f,
                                0.0f, th->hairline_dark, 0U);
         }
-        bool liked = (ui->track_preference > 0);
+        bool liked = has_track && (ui->track_preference > 0);
         mzt_emit_image_xywh(ui, ID_PB_FAV_BTN, liked ? MZT_IMG_HEART_FILLED : MZT_IMG_HEART_OUTLINE,
                             b.x + 5.0f, b.y + 3.0f, 18.0f, 18.0f, 0.0f,
-                            liked ? th->accent : th->text_secondary, 0U);
+                            !has_track ? th->text_muted : (liked ? th->accent : th->text_secondary), 0U);
         mzt_emit_image_xywh(ui, ID_PB_FAV_BTN, MZT_IMG_CHEVRON_DOWN,
-                            b.x + 31.0f, b.y + 6.0f, 12.0f, 12.0f, 0.0f, th->text_secondary, 0U);
+                            b.x + 31.0f, b.y + 6.0f, 12.0f, 12.0f, 0.0f,
+                            has_track ? th->text_secondary : th->text_muted, 0U);
     }
 
-    if (ui->track_preference < 0 && mzt_find_box_ui(ui, gf, ID_PB_DISLIKE_BTN, &b)) {
+    if (has_track && ui->track_preference < 0 && mzt_find_box_ui(ui, gf, ID_PB_DISLIKE_BTN, &b)) {
         bool hov = allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
         if (hov) mzt_emit_fill(ui, ID_PB_DISLIKE_BTN, &b, 4.0f, th->btn_hover, 0U);
         mzt_emit_image_xywh(ui, ID_PB_DISLIKE_BTN, MZT_IMG_DISLIKE,
@@ -2191,13 +2211,14 @@ static void emit_player_bar_commands(mzt_ui *ui, const gishur_frame *gf,
     }
 
     if (mzt_find_box_ui(ui, gf, ID_PB_DETAILS_BTN, &b)) {
-        bool hov = allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
-        bool inspecting = ui->dlg.active == MZT_DLG_ANNOTATION_DETAILS;
+        bool hov = has_track && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
+        bool inspecting = has_track && ui->dlg.active == MZT_DLG_ANNOTATION_DETAILS;
         if (inspecting || hov) {
             mzt_emit_fill(ui, ID_PB_DETAILS_BTN, &b, 4.0f,
                           inspecting ? th->tab_active_bg : th->btn_hover, 0U);
         }
-        mzt_emit_text(ui, ID_PB_DETAILS_BTN, &b, "Details", STYLE_SMALL, th->text_primary, true, false, 0U);
+        mzt_emit_text(ui, ID_PB_DETAILS_BTN, &b, "Details", STYLE_SMALL,
+                      has_track ? th->text_primary : th->text_muted, true, false, 0U);
     }
 
     double dur = (ipc->duration_sec > 0.01) ? ipc->duration_sec
@@ -2231,18 +2252,20 @@ static void emit_player_bar_commands(mzt_ui *ui, const gishur_frame *gf,
         float ry = floorf(b.y + (b.height - 4.0f) * 0.5f);
         mzt_emit_fill_xywh(ui, ID_SEEK_TRACK, b.x, ry, b.width, 4.0f, 2.0f, th->slider_trough, 0U);
         mzt_emit_border_xywh(ui, ID_SEEK_TRACK, b.x, ry, b.width, 4.0f, 2.0f, 0.75f, th->slider_trough_rim, 0U);
-        if (frac > 0.001f) {
+        if (has_track && frac > 0.001f) {
             mzt_emit_fill_xywh(ui, ID_SEEK_TRACK, b.x, ry, b.width * frac, 4.0f, 2.0f, th->seek_fill, 0U);
         }
-        float ksz = ui->seek_dragging ? 16.0f : 14.0f;
-        float kx = b.x + b.width * frac - ksz * 0.5f;
+        float ksz = (has_track && ui->seek_dragging) ? 16.0f : 14.0f;
+        float kfrac = has_track ? frac : 0.0f;
+        float kx = b.x + b.width * kfrac - ksz * 0.5f;
         if (kx < b.x) kx = b.x;
         if (kx > b.x + b.width - ksz) kx = b.x + b.width - ksz;
         float ky = floorf(b.y + (b.height - ksz) * 0.5f);
-        mzt_emit_fill_xywh(ui, ID_SEEK_TRACK, kx, ky, ksz, ksz, ksz * 0.5f, th->slider_knob, 0U);
+        mzt_emit_fill_xywh(ui, ID_SEEK_TRACK, kx, ky, ksz, ksz, ksz * 0.5f,
+                           has_track ? th->slider_knob : th->surface_mid, 0U);
         mzt_emit_border_xywh(ui, ID_SEEK_TRACK, kx, ky, ksz, ksz, ksz * 0.5f, 1.0f,
-                             ui->seek_dragging ? th->accent : th->slider_knob_border, 0U);
-        if (dur > 0.01 && b.width > 4.0f &&
+                             has_track ? (ui->seek_dragging ? th->accent : th->slider_knob_border) : th->border_subtle, 0U);
+        if (has_track && dur > 0.01 && b.width > 4.0f &&
             (ui->seek_dragging || (allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b)))) {
             double hr = ui->seek_dragging ? ui->seek_drag_ratio : (double)((ui->mouse_x - b.x) / b.width);
             if (hr < 0.0) hr = 0.0;
@@ -2916,15 +2939,18 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
 
         float by_btn = my + mh - 42.0f;
         const bool selected = ipc != NULL && ipc->diff_selected_count > 0U;
+        const bool diff_actionable = ipc != NULL && !ipc->diff_loading && en_cnt > 0U;
         gishur_box ubtn = {mx + 16.0f, by_btn, 182.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
-        ui->popup_diff_btn_update_rect = (mzt_popup_rect){ubtn.x, ubtn.y, ubtn.width, ubtn.height, true};
-        mzt_emit_kv_button(ui, ID_ROOT, &ubtn, selected ? "Apply selected changes" : "Update Playlist from Queue", true, false,
-                           mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ubtn), 0U);
+        ui->popup_diff_btn_update_rect = (mzt_popup_rect){ubtn.x, ubtn.y, ubtn.width, ubtn.height, diff_actionable};
+        mzt_emit_kv_button_ex(ui, ID_ROOT, &ubtn, selected ? "Apply selected changes" : "Update Playlist from Queue",
+                              true, false, diff_actionable,
+                              diff_actionable && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ubtn), 0U);
 
         gishur_box rbtn = {mx + 206.0f, by_btn, 166.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
-        ui->popup_diff_btn_reset_rect = (mzt_popup_rect){rbtn.x, rbtn.y, rbtn.width, rbtn.height, true};
-        mzt_emit_kv_button(ui, ID_ROOT, &rbtn, selected ? "Revert selected changes" : "Reset Queue to Playlist", false, false,
-                           mzt_point_in_box(ui->mouse_x, ui->mouse_y, &rbtn), 0U);
+        ui->popup_diff_btn_reset_rect = (mzt_popup_rect){rbtn.x, rbtn.y, rbtn.width, rbtn.height, diff_actionable};
+        mzt_emit_kv_button_ex(ui, ID_ROOT, &rbtn, selected ? "Revert selected changes" : "Reset Queue to Playlist",
+                              false, false, diff_actionable,
+                              diff_actionable && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &rbtn), 0U);
 
         if (ipc != NULL && !ipc->diff_loading && ipc->diff_token[0] && mw > 560.0f) {
             gishur_box fork = {mx + 380.0f, by_btn, 156.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
@@ -3382,23 +3408,24 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
                     continue;
                 }
                 gishur_box ib = {px + 4.0f, cy, max_w - 8.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-                bool hov = ui->menu_cursor.owner == MZT_OVERLAY_MENU
-                    ? ui->menu_cursor.row == (int)i : mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ib);
+                bool enabled = (i >= (size_t)md->count) || mzt_menu_action_enabled(ui, ipc, e->action_id);
+                bool hov = enabled && (ui->menu_cursor.owner == MZT_OVERLAY_MENU
+                    ? ui->menu_cursor.row == (int)i : mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ib));
                 if (hov) {
                     mzt_emit_fill(ui, ID_MENU_STRIP, &ib, 4.0f, th->accent, pclip);
                 }
-                uint32_t fg = hov ? th->text_on_accent : th->text_primary;
-                uint32_t fg_hint = hov ? MZT_RGBA(255, 255, 255, 200) : th->text_muted;
+                uint32_t fg = !enabled ? th->text_muted : (hov ? th->text_on_accent : th->text_primary);
+                uint32_t fg_hint = (!enabled || !hov) ? th->text_muted : MZT_RGBA(255, 255, 255, 200);
 
                 if (e->is_check) {
                     bool chk = mzt_menu_entry_checked(ui, e->action_id);
                     float csz = 13.0f;
                     float cx = ib.x + 6.0f;
                     float cby = floorf(ib.y + (ib.height - csz) * 0.5f);
-                    mzt_emit_fill_xywh(ui, ID_MENU_STRIP, cx, cby, csz, csz, 3.0f,
-                                       chk ? (hov ? th->text_on_accent : th->accent) : th->input_bg, pclip);
-                    mzt_emit_border_xywh(ui, ID_MENU_STRIP, cx, cby, csz, csz, 3.0f, 1.0f,
-                                         chk ? (hov ? th->text_on_accent : th->accent) : th->btn_border, pclip);
+                    uint32_t cfill = chk ? (!enabled ? th->text_muted : (hov ? th->text_on_accent : th->accent)) : th->input_bg;
+                    uint32_t cbd = chk ? (!enabled ? th->text_muted : (hov ? th->text_on_accent : th->accent)) : th->btn_border;
+                    mzt_emit_fill_xywh(ui, ID_MENU_STRIP, cx, cby, csz, csz, 3.0f, cfill, pclip);
+                    mzt_emit_border_xywh(ui, ID_MENU_STRIP, cx, cby, csz, csz, 3.0f, 1.0f, cbd, pclip);
                     if (chk) {
                         mzt_emit_image_xywh(ui, ID_MENU_STRIP, MZT_IMG_CHECK, cx + 1.0f, cby + 1.0f,
                                             11.0f, 11.0f, 0.0f, hov ? th->accent : th->text_on_accent, pclip);
@@ -8335,11 +8362,15 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                   STYLE_SMALL_BOLD, th->text_primary, false, false, 0U);
                 }
                 if (mzt_find_box_ui(ui, &gf, ID_BTN_FILES_UP, &b)) {
-                    bool hov = allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
-                    mzt_emit_fill(ui, ID_BTN_FILES_UP, &b, 4.0f, hov ? th->btn_hover : th->btn_normal, 0U);
-                    mzt_emit_border(ui, ID_BTN_FILES_UP, &b, 4.0f, 1.0f, th->btn_border, 0U);
+                    bool can_up = mzt_files_can_navigate_up(ui, ipc);
+                    bool hov = can_up && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
+                    mzt_emit_fill(ui, ID_BTN_FILES_UP, &b, 4.0f,
+                                  !can_up ? th->window_base : (hov ? th->btn_hover : th->btn_normal), 0U);
+                    mzt_emit_border(ui, ID_BTN_FILES_UP, &b, 4.0f, 1.0f,
+                                    can_up ? th->btn_border : th->border_subtle, 0U);
                     mzt_emit_image_xywh(ui, ID_BTN_FILES_UP, MZT_IMG_UP_ARROW,
-                                        b.x + 8.0f, b.y + 6.0f, 12.0f, 12.0f, 0.0f, th->text_primary, 0U);
+                                        b.x + 8.0f, b.y + 6.0f, 12.0f, 12.0f, 0.0f,
+                                        can_up ? th->text_primary : th->text_muted, 0U);
                 }
                 if (mzt_find_box_ui(ui, &gf, ID_BTN_ACTION_AUX, &b)) {
                     const char *path = ui->files_current_path;

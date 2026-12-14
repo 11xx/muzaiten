@@ -18,6 +18,8 @@
 #include <expected>
 #include <memory>
 #include <optional>
+#include <string>
+#include <vector>
 
 #include "core/Album.h"
 #include "core/Artist.h"
@@ -242,6 +244,7 @@ public:
     QStringList settingKeys(const QString &prefix) const;
     bool setSetting(const QString &key, const QString &value);
     bool removeSetting(const QString &key);
+    std::vector<std::string> effectiveExcludedDirectories() const;
     QVector<LinkRoot> linkRoots() const;
     bool saveLinkRoot(const LinkRoot &linkRoot);
     bool removeLinkRoot(int id);
@@ -335,6 +338,9 @@ public:
     void setRejectContentGroupPinWrites(bool reject) { m_rejectContentGroupPinWrites = reject; }
 
 private:
+    struct ExclusionFilterState;
+    void registerExclusionSqlFunction();
+    bool prepareExclusionFilter() const;
     bool loadSettingsMirror(const QString &path);
     bool ensureSearchRevision();
     bool rebuildTrackGenres(bool clearFirst, QString *error);
@@ -356,4 +362,6 @@ private:
     QHash<QString, qint64> m_albumIdCache;
     bool m_showGuessedPlaceholders = false;
     bool m_rejectContentGroupPinWrites = false;
+    bool m_exclusionFuncRegistered = false;
+    mutable std::unique_ptr<ExclusionFilterState> m_exclusionState;
 };

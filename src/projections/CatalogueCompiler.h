@@ -75,7 +75,8 @@ CatalogueCompileResult compileCatalogueProjection(
     const Search::SelectedSearchSource::Budgets &budgets = {},
     const std::function<bool()> &cancelled = {},
     bool writeProjectionFile = true,
-    const LocalCatalogue::BrowseIndex *preparedBrowse = nullptr);
+    const LocalCatalogue::BrowseIndex *preparedBrowse = nullptr,
+    std::optional<std::string_view> preparedExcludedKey = std::nullopt);
 
 // Materializes a single BrowseAlbum (with its BrowseFile entries) directly from
 // a mapped CatalogueSnapshot without building a full BrowseIndex QMap.

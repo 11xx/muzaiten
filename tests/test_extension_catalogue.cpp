@@ -1988,9 +1988,10 @@ private slots:
             return ActionSelection{route.route, subject.serial, false, route.reply->value->session, index,
                 subject.expected.ref, core.player()->queueRevision()};
         };
-        const auto submit = [&](ActionSelection selection, const QJsonObject &input = {}) {
+        const auto submit = [&](ActionSelection selection, const QJsonObject &input = {},
+                                AppCore::PlayIntent intent = AppCore::PlayIntent::Default) {
             const auto reply = std::make_shared<std::optional<QJsonObject>>();
-            core.submitCatalogueAction(selection, input, [reply](auto result) { *reply = std::move(result); });
+            core.submitCatalogueAction(selection, input, [reply](auto result) { *reply = std::move(result); }, intent);
             if (!QTest::qWaitFor([reply] { return reply->has_value(); }))
                 return QJsonObject{{u"error"_s, u"Action did not return a receipt"_s}};
             return **reply;
@@ -2042,7 +2043,10 @@ private slots:
             QVERIFY(submit(select(index)).contains(u"revision"_s));
             QCOMPARE(core.player()->queue().size(), before + 1);
         }
+        // Default PlayNow on an already-queued recording jumps without replacing; explicit Replace resets queue to 1.
         QVERIFY(submit(select(3)).contains(u"revision"_s));
+        QCOMPARE(core.player()->queue().size(), 3);
+        QVERIFY(submit(select(3), {}, AppCore::PlayIntent::Replace).contains(u"revision"_s));
         QCOMPARE(core.player()->queue().size(), 1);
         // A playlist subject cannot use direct single-track enqueue, but a manifest-declared
         // catalogue invoke action returning an items list queues all returned tracks.
@@ -17100,7 +17104,8 @@ for raw in sys.stdin:
         QCOMPARE(resolvedDetailChildren->at(0).deliveringKey(), u"dQw4w9WgXcQ"_s);
         QCOMPARE(resolvedDetailChildren->at(1).deliveringKey(), u"detail-alt-delivery"_s);
         std::optional<QJsonObject> playDetailReceipt;
-        app.submitDirectCatalogueAction(captured.last(), [&](QJsonObject r) { playDetailReceipt = std::move(r); });
+        app.submitDirectCatalogueAction(
+            captured.last(), [&](QJsonObject r) { playDetailReceipt = std::move(r); }, {}, AppCore::PlayIntent::Replace);
         QVERIFY(QTest::qWaitFor([&] { return playDetailReceipt.has_value(); }));
         QCOMPARE(app.player()->queue().size(), 2);
         QCOMPARE(app.player()->queue().at(0).path, (MediaRef{extId, u"dQw4w9WgXcQ"_s}.toUri()));

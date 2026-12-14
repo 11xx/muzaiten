@@ -27,6 +27,7 @@ public:
 private:
     std::unique_ptr<muzaiten::domain::CoreStore> m_core;
     std::optional<std::vector<std::string>> m_roots;
+    std::vector<std::string> m_excludedDirectories;
     CacheSignature m_signature;
     Budgets m_budgets;
 };

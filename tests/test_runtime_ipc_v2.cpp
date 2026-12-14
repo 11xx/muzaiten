@@ -928,6 +928,7 @@ private slots:
     void artworkColdLocalBeatsWarmCoreAndBatchHardening();
     void extensionArtworkDownsizedTargetSideAndDigestIntegrity();
     void scanConfigExcludedDirectoriesPersistenceAndReset();
+    void queuePlayConfigAndExtensionQueueSemantics();
 };
 
 void RuntimeIpcV2Test::umberActorsAcrossDedupExpiry()
@@ -6055,7 +6056,7 @@ for line in sys.stdin:
                 return admin.request(u"extension-catalogue-direct-action"_s, {
                     {u"route_id"_s, routeId}, {u"serial"_s, page.value(u"serial"_s)},
                     {u"action"_s, u"play_now"_s}, {u"detail"_s, detail}, {u"rows"_s, rows},
-                    {u"with_continuation"_s, false}});
+                    {u"with_continuation"_s, false}, {u"placement"_s, u"replace"_s}});
             };
             QVERIFY(select(first, {0}).value(u"ok"_s).toBool());
             admin.sendAsyncWithId(command, 93, args);
@@ -9729,6 +9730,11 @@ void RuntimeIpcV2Test::scanConfigExcludedDirectoriesPersistenceAndReset()
         return true;
     }, 5000));
     QCOMPARE(deltaConfig.value(u"excluded_directories"_s).toArray(), expectedCustom);
+    QVERIFY(subscriber.waitForEvent([&](const QJsonObject &ev) {
+        return ev.value(u"type"_s).toString() == u"delta"_s
+            && ev.value(u"domain"_s).toString() == u"library"_s
+            && ev.value(u"changed_keys"_s).toArray().contains(u"library"_s);
+    }, 5000));
 
     // 3. Explicit empty list [] persists as [] and does NOT resurrect defaults on hello.
     subscriber.clearEvents();
@@ -9747,6 +9753,11 @@ void RuntimeIpcV2Test::scanConfigExcludedDirectoriesPersistenceAndReset()
         return true;
     }, 5000));
     QCOMPARE(emptyDeltaConfig.value(u"excluded_directories"_s).toArray(), QJsonArray{});
+    QVERIFY(subscriber.waitForEvent([&](const QJsonObject &ev) {
+        return ev.value(u"type"_s).toString() == u"delta"_s
+            && ev.value(u"domain"_s).toString() == u"library"_s
+            && ev.value(u"changed_keys"_s).toArray().contains(u"library"_s);
+    }, 5000));
 
     const QJsonObject helloAfterEmpty = admin.request(u"hello"_s, {
         {u"client_id"_s, u"scan-excl-admin"_s},
@@ -9774,6 +9785,11 @@ void RuntimeIpcV2Test::scanConfigExcludedDirectoriesPersistenceAndReset()
         return true;
     }, 5000));
     QCOMPARE(resetDeltaConfig.value(u"excluded_directories"_s).toArray(), defaultExcl);
+    QVERIFY(subscriber.waitForEvent([&](const QJsonObject &ev) {
+        return ev.value(u"type"_s).toString() == u"delta"_s
+            && ev.value(u"domain"_s).toString() == u"library"_s
+            && ev.value(u"changed_keys"_s).toArray().contains(u"library"_s);
+    }, 5000));
 
     // 5. Invalid types are rejected cleanly.
     QCOMPARE(admin.request(u"library-scan-config"_s, {
@@ -9790,6 +9806,427 @@ void RuntimeIpcV2Test::scanConfigExcludedDirectoriesPersistenceAndReset()
     admin.close();
     runtime.shutdown();
     QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+}
+
+void RuntimeIpcV2Test::queuePlayConfigAndExtensionQueueSemantics()
+{
+    using namespace Qt::StringLiterals;
+    RuntimeFixture fx;
+    QVERIFY2(fx.seed(), "Failed to seed isolated synthetic profile");
+
+    const QString extId = u"fixture.ipc.qplay"_s;
+    const QDir manifestDir(QDir(fx.stateRoot).filePath(u"data/extensions"_s));
+    QVERIFY(QDir().mkpath(manifestDir.path()));
+    const QString helperPath = QDir(fx.tempDir.path()).filePath(u"ipc_qplay_helper.py"_s);
+    {
+        QFile py(helperPath);
+        QVERIFY(py.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray script = R"PY(#!/usr/bin/python3
+import json, sys
+
+def send(kind, **body):
+    print(json.dumps(dict(v=1, type=kind, **body)), flush=True)
+
+context = {}
+next_id = 0
+pending = {}
+
+def req(tag, method, params):
+    global next_id
+    next_id += 1
+    pending[next_id] = tag
+    send("request", id=next_id, method=method, params=params, deadline_ms=4000)
+
+def reply(rid, **result):
+    send("reply", id=rid, result=result)
+
+def make_track(key, title):
+    return {
+        "ref": {"service": "qsvc", "item": "recording", "key": key},
+        "subject_kind": "recording",
+        "scope": "public",
+        "fields": {"title": title, "duration_ms": 180000},
+        "listing": {"service": "qsvc", "item": "recording", "key": key, "scope": "public", "playable": True},
+    }
+
+ALBUM_ITEM = {
+    "ref": {"service": "qsvc", "item": "release", "key": "alb-1"},
+    "subject_kind": "release",
+    "scope": "public",
+    "fields": {"title": "Ext Album One"},
+}
+
+MIX_ITEM = {
+    "ref": {"service": "qsvc", "item": "playlist", "key": "mix-1"},
+    "subject_kind": "playlist",
+    "scope": "public",
+    "fields": {"title": "Ext Generated Mix"},
+}
+
+HOME_ITEMS = [
+    make_track("trk-a", "Ext Track A"),
+    make_track("trk-b", "Ext Track B"),
+    ALBUM_ITEM,
+    MIX_ITEM,
+]
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    kind = msg["type"]
+    method = msg.get("method")
+    if kind == "hello":
+        send("hello", protocol_version=1,
+             extension={"id": "fixture.ipc.qplay", "version": "1.0.0"},
+             capabilities=msg["granted"])
+        req("connect", "connections.open", {"account": "acct-qplay", "name": "Queue Play Fixture"})
+    elif kind == "reply":
+        tag = pending.pop(msg["id"], None)
+        data = msg.get("result", {})
+        if tag == "connect" and "connection" in data:
+            context = {"connection": data["connection"], "generation": data["generation"]}
+            for cap in ("catalogue", "media.resolve", "actions"):
+                send("notify", name="status", data=dict(context, capability=cap, state="ready"))
+    elif kind == "request":
+        params = msg.get("params") or {}
+        if method == "catalogue.page":
+            reply(msg["id"], **context, items=HOME_ITEMS, next=None, total_count=len(HOME_ITEMS))
+        elif method == "catalogue.detail":
+            ref = params.get("ref") or {}
+            key = ref.get("key")
+            if key == "alb-1":
+                reply(msg["id"], **context, item=ALBUM_ITEM,
+                      items=[make_track("alb-t1", "Album Track 1"), make_track("alb-t2", "Album Track 2")],
+                      next=None, collection_kind="finite")
+            elif key == "mix-1":
+                reply(msg["id"], **context, item=MIX_ITEM,
+                      items=[make_track("mix-t1", "Mix Track 1"), make_track("mix-t2", "Mix Track 2")],
+                      next="mix-page-2", collection_kind="generated")
+            else:
+                send("reply", id=msg["id"], error=dict(context, code="not_found"))
+        elif method == "actions.invoke":
+            subj = params.get("subject") or {}
+            binding = {
+                "action": params.get("action"),
+                "route_serial": params.get("route_serial"),
+                "subject": subj,
+            }
+            if subj.get("key") == "alb-1":
+                reply(msg["id"], **context, binding=binding, kind="play-now",
+                      collection_kind="finite",
+                      items=[
+                          {"item": "alb-t1", "title": "Album Track 1", "artist": "Ext Artist", "duration_ms": 180000},
+                          {"item": "alb-t2", "title": "Album Track 2", "artist": "Ext Artist", "duration_ms": 185000},
+                      ])
+            elif subj.get("key") == "mix-1":
+                reply(msg["id"], **context, binding=binding, kind="play-now",
+                      collection_kind="generated", is_dynamic=True, next="mix-page-2",
+                      items=[
+                          {"item": "mix-t1", "title": "Mix Track 1", "artist": "Mix Artist", "duration_ms": 170000},
+                          {"item": "mix-t2", "title": "Mix Track 2", "artist": "Mix Artist", "duration_ms": 175000},
+                      ])
+            else:
+                send("reply", id=msg["id"], error=dict(context, code="not_found"))
+        elif method == "media.resolve":
+            continue
+        elif method == "shutdown":
+            reply(msg["id"])
+            break
+        else:
+            send("reply", id=msg["id"], error=dict(context, code="unsupported"))
+)PY";
+        QCOMPARE(py.write(script), script.size());
+        py.close();
+        QVERIFY(QFile::setPermissions(helperPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+    }
+    {
+        const QJsonObject manifest{
+            {u"manifest_version"_s, 1},
+            {u"id"_s, extId},
+            {u"name"_s, u"Fixture Queue Play"_s},
+            {u"version"_s, u"1.0.0"_s},
+            {u"executable"_s, helperPath},
+            {u"protocol_versions"_s, QJsonArray{1}},
+            {u"capabilities"_s, QJsonArray{u"connections"_s, u"catalogue"_s, u"media.resolve"_s, u"actions"_s}},
+            {u"services"_s, QJsonArray{u"qsvc"_s}},
+            {u"service_items"_s, QJsonObject{
+                {u"recording"_s, QJsonObject{{u"service"_s, u"qsvc"_s}, {u"item"_s, u"recording"_s}, {u"playable"_s, true}}},
+                {u"release"_s, QJsonObject{{u"service"_s, u"qsvc"_s}, {u"item"_s, u"release"_s}}},
+                {u"playlist"_s, QJsonObject{{u"service"_s, u"qsvc"_s}, {u"item"_s, u"playlist"_s}}},
+            }},
+            {u"actions"_s, QJsonArray{
+                QJsonObject{
+                    {u"id"_s, u"play-collection"_s},
+                    {u"label"_s, u"Play now"_s},
+                    {u"placement"_s, u"extensions-menu"_s},
+                    {u"input"_s, u"none"_s},
+                    {u"catalogue"_s, QJsonObject{{u"outcome"_s, u"play-now"_s}}},
+                },
+            }},
+            {u"destinations"_s, QJsonArray{
+                QJsonObject{{u"id"_s, u"home"_s}, {u"label"_s, u"Home"_s}},
+            }},
+        };
+        QFile mf(manifestDir.filePath(extId + u".extension.json"_s));
+        QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray bytes = QJsonDocument(manifest).toJson();
+        QCOMPARE(mf.write(bytes), bytes.size());
+    }
+
+    QVERIFY2(fx.start(), "Failed to start isolated muzaiten-runtime");
+
+    JsonIpcClient admin;
+    QVERIFY(admin.connectTo(fx.socketPath));
+    const QJsonObject helloRep = admin.request(u"hello"_s, {
+        {u"client_id"_s, u"qplay-admin"_s},
+        {u"access_tier"_s, u"admin"_s},
+    });
+    QVERIFY(helloRep.value(u"ok"_s).toBool());
+
+    // 1. hello returns default queue_play_config.
+    const QJsonObject defaultCfg = helloRep.value(u"queue_play_config"_s).toObject();
+    QCOMPARE(defaultCfg.value(u"items"_s).toString(), u"append"_s);
+    QCOMPARE(defaultCfg.value(u"collections"_s).toString(), u"replace"_s);
+
+    // 2. queue-play-config validates, persists, and emits queue delta.
+    JsonIpcClient subscriber;
+    QVERIFY(subscriber.connectTo(fx.socketPath));
+    QVERIFY(subscriber.request(u"hello"_s, {{u"client_id"_s, u"qplay-sub"_s}}).value(u"ok"_s).toBool());
+    QVERIFY(subscriber.request(u"subscribe"_s, {
+        {u"domains"_s, QJsonArray{u"queue"_s}},
+    }).value(u"ok"_s).toBool());
+    subscriber.clearEvents();
+
+    QCOMPARE(admin.request(u"queue-play-config"_s, {{u"items"_s, u"bogus"_s}})
+                 .value(u"code"_s).toString(), u"invalid-request"_s);
+    QCOMPARE(admin.request(u"queue-play-config"_s, {{u"collections"_s, 42}})
+                 .value(u"code"_s).toString(), u"invalid-request"_s);
+
+    const QJsonObject setRep = admin.request(u"queue-play-config"_s, {
+        {u"items"_s, u"replace"_s},
+        {u"collections"_s, u"append"_s},
+    });
+    QVERIFY2(setRep.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(setRep).toJson(QJsonDocument::Compact)));
+    QCOMPARE(setRep.value(u"items"_s).toString(), u"replace"_s);
+    QCOMPARE(setRep.value(u"collections"_s).toString(), u"append"_s);
+    QCOMPARE(setRep.value(u"queue_play_config"_s).toObject().value(u"items"_s).toString(), u"replace"_s);
+    QCOMPARE(setRep.value(u"queue_play_config"_s).toObject().value(u"collections"_s).toString(), u"append"_s);
+
+    QJsonObject deltaCfg;
+    QVERIFY(subscriber.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(u"type"_s).toString() != u"delta"_s) return false;
+        if (ev.value(u"domain"_s).toString() != u"queue"_s) return false;
+        if (!ev.value(u"changed_keys"_s).toArray().contains(u"queue_play_config"_s)) return false;
+        deltaCfg = ev.value(u"queue_play_config"_s).toObject();
+        return true;
+    }, 5000));
+    QCOMPARE(deltaCfg.value(u"items"_s).toString(), u"replace"_s);
+    QCOMPARE(deltaCfg.value(u"collections"_s).toString(), u"append"_s);
+
+    const QJsonObject helloAfterSet = admin.request(u"hello"_s, {
+        {u"client_id"_s, u"qplay-admin"_s},
+        {u"access_tier"_s, u"admin"_s},
+    });
+    QCOMPARE(helloAfterSet.value(u"queue_play_config"_s).toObject().value(u"items"_s).toString(), u"replace"_s);
+    QCOMPARE(helloAfterSet.value(u"queue_play_config"_s).toObject().value(u"collections"_s).toString(), u"append"_s);
+
+    // Restore defaults for default-semantics verification.
+    QVERIFY(admin.request(u"queue-play-config"_s, {
+        {u"items"_s, u"append"_s},
+        {u"collections"_s, u"replace"_s},
+    }).value(u"ok"_s).toBool());
+
+    QVERIFY(QTest::qWaitFor([&] {
+        return admin.request(u"extensions-status"_s).value(u"storage_ready"_s).toBool();
+    }, 10000));
+    QVERIFY2(admin.request(u"extensions-enable"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool(),
+             "extensions-enable failed");
+    QVERIFY2(admin.request(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool(),
+             "extensions-connect failed");
+    QVERIFY2(waitForExtensionCatalogueReady(admin, extId),
+             "Fixture qplay catalogue did not become ready");
+
+    const QJsonObject openRep = admin.request(u"extension-catalogue-open"_s, {
+        {u"extension_id"_s, extId},
+        {u"destination"_s, u"home"_s},
+    });
+    QVERIFY(openRep.value(u"ok"_s).toBool());
+    const QString routeId = openRep.value(u"route_id"_s).toString();
+    const QJsonObject pageRep = admin.request(u"extension-catalogue-browse"_s, {
+        {u"route_id"_s, routeId},
+        {u"destination"_s, u"home"_s},
+    });
+    QVERIFY(pageRep.value(u"ok"_s).toBool());
+    const qint64 pageSerial = pageRep.value(u"serial"_s).toInteger(0);
+    QVERIFY(pageSerial > 0);
+
+    // 3. Extension track play_now appends by default and jumps to existing without duplicating.
+    QVERIFY(admin.request(u"queue-replace"_s, {{u"paths"_s, QJsonArray{fx.track1Path}}}).value(u"ok"_s).toBool());
+    const auto playExtTrackA = admin.request(u"extension-catalogue-direct-action"_s, {
+        {u"route_id"_s, routeId},
+        {u"serial"_s, pageSerial},
+        {u"action"_s, u"play_now"_s},
+        {u"detail"_s, false},
+        {u"rows"_s, QJsonArray{0}},
+    });
+    QVERIFY2(playExtTrackA.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(playExtTrackA).toJson(QJsonDocument::Compact)));
+    auto q = admin.request(u"queue"_s);
+    auto qTracks = q.value(u"tracks"_s).toArray();
+    QCOMPARE(qTracks.size(), 2);
+    QCOMPARE(qTracks.at(0).toObject().value(u"path"_s).toString(), fx.track1Path);
+    QCOMPARE(qTracks.at(1).toObject().value(u"path"_s).toString(), u"muzaiten-ext:%1/trk-a"_s.arg(extId));
+    QCOMPARE(q.value(u"index"_s).toInt(), 1);
+
+    const auto playExtTrackB = admin.request(u"extension-catalogue-direct-action"_s, {
+        {u"route_id"_s, routeId},
+        {u"serial"_s, pageSerial},
+        {u"action"_s, u"play_now"_s},
+        {u"detail"_s, false},
+        {u"rows"_s, QJsonArray{1}},
+    });
+    QVERIFY(playExtTrackB.value(u"ok"_s).toBool());
+    q = admin.request(u"queue"_s);
+    QCOMPARE(q.value(u"tracks"_s).toArray().size(), 3);
+    QCOMPARE(q.value(u"index"_s).toInt(), 2);
+
+    // Clicking trk-a again jumps to index 1 without duplicating.
+    const auto replayExtTrackA = admin.request(u"extension-catalogue-direct-action"_s, {
+        {u"route_id"_s, routeId},
+        {u"serial"_s, pageSerial},
+        {u"action"_s, u"play_now"_s},
+        {u"detail"_s, false},
+        {u"rows"_s, QJsonArray{0}},
+    });
+    QVERIFY(replayExtTrackA.value(u"ok"_s).toBool());
+    q = admin.request(u"queue"_s);
+    QCOMPARE(q.value(u"tracks"_s).toArray().size(), 3);
+    QCOMPARE(q.value(u"index"_s).toInt(), 1);
+
+    // 4. Extension album (release / play-collection) appends by default and replaces with placement: "replace".
+    const auto playAlbumDefault = admin.request(u"extension-catalogue-direct-action"_s, {
+        {u"route_id"_s, routeId},
+        {u"serial"_s, pageSerial},
+        {u"action"_s, u"play-collection"_s},
+        {u"detail"_s, false},
+        {u"rows"_s, QJsonArray{2}},
+    });
+    QVERIFY2(playAlbumDefault.value(u"ok"_s).toBool(),
+             qPrintable(QJsonDocument(playAlbumDefault).toJson(QJsonDocument::Compact)));
+    q = admin.request(u"queue"_s);
+    qTracks = q.value(u"tracks"_s).toArray();
+    QCOMPARE(qTracks.size(), 5);
+    QCOMPARE(qTracks.at(3).toObject().value(u"path"_s).toString(), u"muzaiten-ext:%1/alb-t1"_s.arg(extId));
+    QCOMPARE(qTracks.at(4).toObject().value(u"path"_s).toString(), u"muzaiten-ext:%1/alb-t2"_s.arg(extId));
+    QCOMPARE(q.value(u"index"_s).toInt(), 3);
+
+    const auto playAlbumReplace = admin.request(u"extension-catalogue-direct-action"_s, {
+        {u"route_id"_s, routeId},
+        {u"serial"_s, pageSerial},
+        {u"action"_s, u"play-collection"_s},
+        {u"detail"_s, false},
+        {u"rows"_s, QJsonArray{2}},
+        {u"placement"_s, u"replace"_s},
+    });
+    QVERIFY(playAlbumReplace.value(u"ok"_s).toBool());
+    q = admin.request(u"queue"_s);
+    qTracks = q.value(u"tracks"_s).toArray();
+    QCOMPARE(qTracks.size(), 2);
+    QCOMPARE(qTracks.at(0).toObject().value(u"path"_s).toString(), u"muzaiten-ext:%1/alb-t1"_s.arg(extId));
+    QCOMPARE(q.value(u"index"_s).toInt(), 0);
+
+    // 5. Extension playlist/mix (collection_kind: "generated") appends without continuation on placement: "append",
+    //    and replaces with dynamic continuation by default.
+    QVERIFY(admin.request(u"queue-replace"_s, {{u"paths"_s, QJsonArray{fx.track1Path}}}).value(u"ok"_s).toBool());
+    const auto playMixAppend = admin.request(u"extension-catalogue-direct-action"_s, {
+        {u"route_id"_s, routeId},
+        {u"serial"_s, pageSerial},
+        {u"action"_s, u"play-collection"_s},
+        {u"detail"_s, false},
+        {u"rows"_s, QJsonArray{3}},
+        {u"placement"_s, u"append"_s},
+    });
+    QVERIFY2(playMixAppend.value(u"ok"_s).toBool(),
+             qPrintable(QJsonDocument(playMixAppend).toJson(QJsonDocument::Compact)));
+    q = admin.request(u"queue"_s);
+    qTracks = q.value(u"tracks"_s).toArray();
+    QCOMPARE(qTracks.size(), 3);
+    QCOMPARE(qTracks.at(0).toObject().value(u"path"_s).toString(), fx.track1Path);
+    QCOMPARE(qTracks.at(1).toObject().value(u"path"_s).toString(), u"muzaiten-ext:%1/mix-t1"_s.arg(extId));
+    QCOMPARE(q.value(u"index"_s).toInt(), 1);
+    QVERIFY(!q.value(u"dynamic_queue_has_more"_s).toBool());
+    QCOMPARE(q.value(u"queue_continuation_kind"_s).toString(), u"none"_s);
+
+    const auto playMixDefault = admin.request(u"extension-catalogue-direct-action"_s, {
+        {u"route_id"_s, routeId},
+        {u"serial"_s, pageSerial},
+        {u"action"_s, u"play-collection"_s},
+        {u"detail"_s, false},
+        {u"rows"_s, QJsonArray{3}},
+    });
+    QVERIFY2(playMixDefault.value(u"ok"_s).toBool(),
+             qPrintable(QJsonDocument(playMixDefault).toJson(QJsonDocument::Compact)));
+    q = admin.request(u"queue"_s);
+    qTracks = q.value(u"tracks"_s).toArray();
+    QCOMPARE(qTracks.size(), 2);
+    QCOMPARE(qTracks.at(0).toObject().value(u"path"_s).toString(), u"muzaiten-ext:%1/mix-t1"_s.arg(extId));
+    QCOMPARE(q.value(u"index"_s).toInt(), 0);
+    QVERIFY(q.value(u"dynamic_queue_has_more"_s).toBool());
+    QCOMPARE(q.value(u"queue_continuation_kind"_s).toString(), u"generated"_s);
+
+    // 6. Changing queue.play.items = "replace" makes default play_now replace the queue.
+    QVERIFY(admin.request(u"queue-play-config"_s, {{u"items"_s, u"replace"_s}}).value(u"ok"_s).toBool());
+    const auto playTrackReplaceMode = admin.request(u"extension-catalogue-direct-action"_s, {
+        {u"route_id"_s, routeId},
+        {u"serial"_s, pageSerial},
+        {u"action"_s, u"play_now"_s},
+        {u"detail"_s, false},
+        {u"rows"_s, QJsonArray{0}},
+    });
+    QVERIFY(playTrackReplaceMode.value(u"ok"_s).toBool());
+    q = admin.request(u"queue"_s);
+    qTracks = q.value(u"tracks"_s).toArray();
+    QCOMPARE(qTracks.size(), 1);
+    QCOMPARE(qTracks.at(0).toObject().value(u"path"_s).toString(), u"muzaiten-ext:%1/trk-a"_s.arg(extId));
+    QCOMPARE(q.value(u"index"_s).toInt(), 0);
+
+    // 7. Local play-file and playlist-play respect placement and queue-play-config identically.
+    QVERIFY(admin.request(u"queue-play-config"_s, {
+        {u"items"_s, u"append"_s},
+        {u"collections"_s, u"replace"_s},
+    }).value(u"ok"_s).toBool());
+    QVERIFY(admin.request(u"play-file"_s, {{u"path"_s, fx.track1Path}}).value(u"ok"_s).toBool());
+    q = admin.request(u"queue"_s);
+    QCOMPARE(q.value(u"tracks"_s).toArray().size(), 2);
+    QCOMPARE(q.value(u"index"_s).toInt(), 1);
+
+    QVERIFY(admin.request(u"play-file"_s, {
+        {u"path"_s, fx.track2Path},
+        {u"placement"_s, u"replace"_s},
+    }).value(u"ok"_s).toBool());
+    q = admin.request(u"queue"_s);
+    QCOMPARE(q.value(u"tracks"_s).toArray().size(), 1);
+    QCOMPARE(q.value(u"tracks"_s).toArray().at(0).toObject().value(u"path"_s).toString(), fx.track2Path);
+
+    const QJsonObject plCreate = admin.request(u"playlist-create"_s, {
+        {u"name"_s, u"Local Append Test"_s},
+        {u"paths"_s, QJsonArray{fx.track1Path, fx.track2Path}},
+    });
+    QVERIFY(plCreate.value(u"ok"_s).toBool());
+    const qint64 plId = plCreate.value(u"id"_s).toInteger();
+    QVERIFY(plId > 0);
+    const QJsonObject plAppend = admin.request(u"playlist-play"_s, {
+        {u"id"_s, plId},
+        {u"index"_s, 1},
+        {u"placement"_s, u"append"_s},
+    });
+    QVERIFY2(plAppend.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(plAppend).toJson(QJsonDocument::Compact)));
+    q = admin.request(u"queue"_s);
+    QCOMPARE(q.value(u"tracks"_s).toArray().size(), 3);
+    QCOMPARE(q.value(u"index"_s).toInt(), 2);
+
+    subscriber.close();
+    const QJsonObject shutdownRep = admin.request(u"runtime-shutdown"_s, {{u"wait"_s, true}});
+    QVERIFY(shutdownRep.value(u"ok"_s).toBool());
+    QVERIFY(shutdownRep.value(u"clean"_s).toBool());
 }
 
 QTEST_GUILESS_MAIN(RuntimeIpcV2Test)

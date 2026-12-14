@@ -1728,6 +1728,7 @@ RuntimeIpcV2::~RuntimeIpcV2()
     m_shuttingDown = true;
     if (m_libraryChangedTimer != nullptr) m_libraryChangedTimer->stop();
     m_libraryChangedPending = false;
+    m_deferredSearchRebuildAfterScan = false;
     if (m_artworkSyncDwellTimer != nullptr) m_artworkSyncDwellTimer->stop();
     if (m_artworkReadyCoalesceTimer != nullptr) m_artworkReadyCoalesceTimer->stop();
     shutdownArtworkSigning();
@@ -2061,9 +2062,20 @@ void RuntimeIpcV2::wireSignals()
     }
     if (m_core.m_scanService != nullptr) {
         connect(m_core.m_scanService, &ScanService::busyChanged, this, [this](bool busy) {
+            if (m_libraryReader != nullptr) {
+                m_libraryReader->setScanRunning(busy);
+            }
             if (!busy) {
                 m_lastScanProgress.reset();
-                if (m_libraryChangedPending) flushLibraryChanged();
+                if (m_libraryChangedPending) {
+                    flushLibraryChanged();
+                } else if (m_deferredSearchRebuildAfterScan) {
+                    m_deferredSearchRebuildAfterScan = false;
+                    if (m_searchWorker != nullptr && !m_shuttingDown) {
+                        QMetaObject::invokeMethod(m_searchWorker, &Search::SearchWorker::buildIndex,
+                                                  Qt::QueuedConnection);
+                    }
+                }
                 maybeFlushSignedArtworkObservations();
             }
             const QJsonObject jobs = m_core.ipcActiveJobsJson();
@@ -2109,7 +2121,21 @@ void RuntimeIpcV2::wireSignals()
         connect(m_core.m_scanService, &ScanService::finished, this, [this](ScanOutcome value) {
             m_lastScanOutcome = value;
             m_lastScanProgress.reset();
-            if (m_libraryChangedPending) flushLibraryChanged();
+            const bool stillRunning = m_core.m_scanService != nullptr && m_core.m_scanService->running();
+            if (!stillRunning) {
+                if (m_libraryReader != nullptr) {
+                    m_libraryReader->setScanRunning(false);
+                }
+                if (m_libraryChangedPending) {
+                    flushLibraryChanged();
+                } else if (m_deferredSearchRebuildAfterScan) {
+                    m_deferredSearchRebuildAfterScan = false;
+                    if (m_searchWorker != nullptr && !m_shuttingDown) {
+                        QMetaObject::invokeMethod(m_searchWorker, &Search::SearchWorker::buildIndex,
+                                                  Qt::QueuedConnection);
+                    }
+                }
+            }
             maybeFlushSignedArtworkObservations();
             const QJsonObject jobs = m_core.ipcActiveJobsJson();
             publishDomainEvent(QStringLiteral("library"),
@@ -2486,6 +2512,7 @@ void RuntimeIpcV2::beginShutdown(std::function<void()> done)
     m_shuttingDown = true;
     if (m_libraryChangedTimer != nullptr) m_libraryChangedTimer->stop();
     m_libraryChangedPending = false;
+    m_deferredSearchRebuildAfterScan = false;
     cancelAllSignIns();
     closeAllCatalogueRoutes();
     m_pendingSearchQueries.clear();
@@ -2553,6 +2580,9 @@ LibraryReader *RuntimeIpcV2::ensureLibraryReader()
         : std::shared_ptr<const muzaiten::domain::CorePath>{};
     m_libraryReader = new LibraryReader(std::move(paths), std::move(catalogue), this);
     m_libraryReader->setServiceRouting(m_core.serviceRouting());
+    if (m_core.m_scanService != nullptr && m_core.m_scanService->running()) {
+        m_libraryReader->setScanRunning(true);
+    }
     return m_libraryReader;
 }
 
@@ -2663,8 +2693,14 @@ void RuntimeIpcV2::flushLibraryChanged()
     m_localArtworkMisses.clear();
     m_extensionArtworkMisses.clear();
     ++m_artworkGeneration;
-    if (m_searchWorker != nullptr && !m_shuttingDown) {
-        QMetaObject::invokeMethod(m_searchWorker, &Search::SearchWorker::buildIndex, Qt::QueuedConnection);
+    const bool scanRunning = m_core.m_scanService != nullptr && m_core.m_scanService->running();
+    if (scanRunning) {
+        m_deferredSearchRebuildAfterScan = true;
+    } else {
+        m_deferredSearchRebuildAfterScan = false;
+        if (m_searchWorker != nullptr && !m_shuttingDown) {
+            QMetaObject::invokeMethod(m_searchWorker, &Search::SearchWorker::buildIndex, Qt::QueuedConnection);
+        }
     }
     publishDomainEvent(QStringLiteral("library"), {QStringLiteral("library")}, {
         {QStringLiteral("library_revision"), static_cast<qint64>(m_libraryRevision)},
@@ -2679,7 +2715,7 @@ void RuntimeIpcV2::notifyLibraryChanged()
         if (m_libraryChangedTimer == nullptr) {
             m_libraryChangedTimer = new QTimer(this);
             m_libraryChangedTimer->setSingleShot(true);
-            m_libraryChangedTimer->setInterval(500);
+            m_libraryChangedTimer->setInterval(10000);
             connect(m_libraryChangedTimer, &QTimer::timeout, this, &RuntimeIpcV2::flushLibraryChanged);
         }
         if (!m_libraryChangedTimer->isActive()) {
@@ -3070,6 +3106,7 @@ std::optional<QJsonObject> RuntimeIpcV2::dispatch(const QString &command, const 
     if (command == QLatin1String("queue-deduplicate")) return handleQueueDeduplicate(effectiveActor);
     if (command == QLatin1String("queue-collapse-play-next")) return handleQueueCollapsePlayNext();
     if (command == QLatin1String("queue-set-autoplay")) return handleQueueSetAutoplay(args);
+    if (command == QLatin1String("queue-play-config")) return handleQueuePlayConfig(args);
     if (command == QLatin1String("queue-set-live-mirror")) return handleQueueSetLiveMirror(args);
     if (command == QLatin1String("queue-load-more")) return handleQueueLoadMore(args);
     if (command == QLatin1String("queue-playlist-diff")) return handleQueuePlaylistDiff(args);
@@ -4745,21 +4782,25 @@ QJsonObject RuntimeIpcV2::handleLibraryScanConfig(const QJsonObject &args)
     const auto profileKey = QStringLiteral("scan.profile");
     const auto guessedKey = QStringLiteral("scan.guessedPlaceholders");
     const bool doResetExcluded = resetExcluded.toBool(false);
+    const bool exclusionsUpdated = doResetExcluded || !excludedDirs.isUndefined();
     if (!profile.isUndefined()) m_core.m_state->setSetting(profileKey, profile.toString());
     if (!placeholders.isUndefined()) m_core.m_state->setSetting(guessedKey, placeholders.toBool() ? QStringLiteral("1") : QStringLiteral("0"));
     if (doResetExcluded) {
-        ScanService::resetExcludedDirectories(*m_core.m_state);
+        ScanService::resetExcludedDirectories(*m_core.m_state, m_core.m_database.get());
     } else if (!excludedDirs.isUndefined()) {
-        ScanService::saveExcludedDirectories(*m_core.m_state, parsedExcluded);
+        ScanService::saveExcludedDirectories(*m_core.m_state, parsedExcluded, m_core.m_database.get());
     }
     const QJsonObject config{
         {QStringLiteral("power"), m_core.m_state->setting(profileKey, QStringLiteral("balanced"))},
         {QStringLiteral("show_placeholders"), m_core.m_state->setting(guessedKey, QStringLiteral("0")) == QLatin1String("1")},
         {QStringLiteral("excluded_directories"), ScanService::excludedDirectoriesJson(*m_core.m_state)},
     };
-    if (!profile.isUndefined() || !placeholders.isUndefined() || doResetExcluded || !excludedDirs.isUndefined()) {
+    if (!profile.isUndefined() || !placeholders.isUndefined() || exclusionsUpdated) {
         publishDomainEvent(QStringLiteral("library"), {QStringLiteral("scan_config")},
                            {{QStringLiteral("scan_config"), config}});
+    }
+    if (exclusionsUpdated) {
+        flushLibraryChanged();
     }
     return config;
 }
@@ -8047,6 +8088,46 @@ QJsonObject RuntimeIpcV2::handleQueueSetAutoplay(const QJsonObject &args)
     };
 }
 
+QJsonObject RuntimeIpcV2::handleQueuePlayConfig(const QJsonObject &args)
+{
+    if (!m_core.m_state) return makeError(QStringLiteral("Runtime settings are unavailable"));
+    const auto itemsVal = args.value(QStringLiteral("items"));
+    const auto collectionsVal = args.value(QStringLiteral("collections"));
+    const auto parseMode = [](const QJsonValue &val, QString &out) -> bool {
+        if (!val.isString()) return false;
+        const QString norm = val.toString().trimmed().toLower();
+        if (norm != QLatin1String("append") && norm != QLatin1String("replace")) return false;
+        out = norm;
+        return true;
+    };
+    QString newItems;
+    QString newCollections;
+    if (!itemsVal.isUndefined() && !parseMode(itemsVal, newItems)) {
+        return makeError(QStringLiteral("items must be \"append\" or \"replace\""),
+                         QStringLiteral("invalid-request"));
+    }
+    if (!collectionsVal.isUndefined() && !parseMode(collectionsVal, newCollections)) {
+        return makeError(QStringLiteral("collections must be \"append\" or \"replace\""),
+                         QStringLiteral("invalid-request"));
+    }
+    if (!itemsVal.isUndefined()) {
+        m_core.m_state->setSetting(QStringLiteral("queue.play.items"), newItems);
+    }
+    if (!collectionsVal.isUndefined()) {
+        m_core.m_state->setSetting(QStringLiteral("queue.play.collections"), newCollections);
+    }
+    const QJsonObject cfg = m_core.queuePlayConfigJson();
+    if (!itemsVal.isUndefined() || !collectionsVal.isUndefined()) {
+        publishDomainEvent(QStringLiteral("queue"), {QStringLiteral("queue_play_config")},
+                           {{QStringLiteral("queue_play_config"), cfg}});
+    }
+    return {
+        {QStringLiteral("queue_play_config"), cfg},
+        {QStringLiteral("items"), cfg.value(QStringLiteral("items"))},
+        {QStringLiteral("collections"), cfg.value(QStringLiteral("collections"))},
+    };
+}
+
 QJsonObject RuntimeIpcV2::handleQueueSetLiveMirror(const QJsonObject &args)
 {
     if (m_core.m_queueSession == nullptr) {
@@ -11216,11 +11297,24 @@ QJsonObject RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const QJsonObject &args, b
         return makeError(QStringLiteral("Invalid playlist row"), QStringLiteral("invalid-request"));
     }
     const bool playNext = args.value(QStringLiteral("play_next")).toBool(false);
+    AppCore::PlayIntent playIntent = AppCore::PlayIntent::Default;
+    if (args.contains(QStringLiteral("placement"))) {
+        if (!args.value(QStringLiteral("placement")).isString()) {
+            return makeError(QStringLiteral("placement must be \"default\", \"append\", or \"replace\""),
+                             QStringLiteral("invalid-request"));
+        }
+        const auto parsed = AppCore::parsePlayIntent(args.value(QStringLiteral("placement")).toString());
+        if (!parsed) {
+            return makeError(QStringLiteral("placement must be \"default\", \"append\", or \"replace\""),
+                             QStringLiteral("invalid-request"));
+        }
+        playIntent = *parsed;
+    }
     if (id <= 0 && coreId.isEmpty()) {
         return makeError(QStringLiteral("Playlist command requires \"id\" or \"core_id\""), QStringLiteral("invalid-request"));
     }
 
-    auto applyTracks = [this, play, activateRow, playNext, effectiveActor](
+    auto applyTracks = [this, play, activateRow, playNext, playIntent, effectiveActor](
                            const Playlist &pl, QVector<Track> tracks, int startIndex) -> QJsonObject {
         if (activateRow && startIndex < 0) {
             return makeError(QStringLiteral("This playlist item is missing or unresolved"),
@@ -11231,17 +11325,34 @@ QJsonObject RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const QJsonObject &args, b
         }
         m_core.hydrateExtensionTracks(tracks);
         if (play) {
-            const auto links = projectPlaylistRows(tracks);
+            const auto placement = m_core.resolvePlayPlacement(
+                AppCore::PlayItemClass::Collection, playIntent, /*singleTrack=*/false);
+            if (placement == AppCore::QueuePlacement::Replace) {
+                const auto links = projectPlaylistRows(tracks);
+                QJsonObject receipt = m_core.submitQueueTracks(
+                    tracks, AppCore::QueuePlacement::Replace, true, activateRow ? startIndex : 0, effectiveActor);
+                if (!receipt.contains(QStringLiteral("error")) && m_core.m_queueSession != nullptr) {
+                    m_core.m_queueSession->setQueueIdentity(
+                        QUuid::createUuid().toString(QUuid::WithoutBraces),
+                        QStringLiteral("playlist"), pl.id, pl.name, pl.coreId);
+                    m_core.m_queueSession->setPlaylistLinks(links);
+                    m_core.m_queueSession->setBasePlaylistTracks(
+                        m_core.m_player != nullptr ? m_core.m_player->queue() : tracks);
+                    receipt.insert(QStringLiteral("status"), m_core.ipcStatus());
+                }
+                return receipt;
+            }
+            for (Track &track : tracks) {
+                track.queueOccurrenceId.clear();
+            }
+            if (m_core.m_queueSession != nullptr) {
+                if (!m_core.m_queueSession->hasObservedLink()) m_core.m_queueSession->markQueueAsSpontaneous();
+                m_core.m_queueSession->setPlaylistMirrorSuppressed(true);
+            }
             QJsonObject receipt = m_core.submitQueueTracks(
-                tracks, AppCore::QueuePlacement::Replace, true, activateRow ? startIndex : 0, effectiveActor);
-            if (!receipt.contains(QStringLiteral("error")) && m_core.m_queueSession != nullptr) {
-                m_core.m_queueSession->setQueueIdentity(
-                    QUuid::createUuid().toString(QUuid::WithoutBraces),
-                    QStringLiteral("playlist"), pl.id, pl.name, pl.coreId);
-                m_core.m_queueSession->setPlaylistLinks(links);
-                m_core.m_queueSession->setBasePlaylistTracks(
-                    m_core.m_player != nullptr ? m_core.m_player->queue() : tracks);
-                receipt.insert(QStringLiteral("status"), m_core.ipcStatus());
+                tracks, placement, true, activateRow ? startIndex : 0, effectiveActor);
+            if (m_core.m_queueSession != nullptr) {
+                m_core.m_queueSession->setPlaylistMirrorSuppressed(false);
             }
             return receipt;
         }
@@ -14295,6 +14406,19 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueAction(const QJsonObject &args
     if (!it->lastSession) {
         return makeError(QStringLiteral("Catalogue route has no active session"), QStringLiteral("not-found"));
     }
+    AppCore::PlayIntent playIntent = AppCore::PlayIntent::Default;
+    if (args.contains(QStringLiteral("placement"))) {
+        if (!args.value(QStringLiteral("placement")).isString()) {
+            return makeError(QStringLiteral("placement must be \"default\", \"append\", or \"replace\""),
+                             QStringLiteral("invalid-request"));
+        }
+        const auto parsed = AppCore::parsePlayIntent(args.value(QStringLiteral("placement")).toString());
+        if (!parsed) {
+            return makeError(QStringLiteral("placement must be \"default\", \"append\", or \"replace\""),
+                             QStringLiteral("invalid-request"));
+        }
+        playIntent = *parsed;
+    }
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
     if (!reply) {
         if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
@@ -14319,7 +14443,7 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueAction(const QJsonObject &args
         : m_core.m_player->queueRevision();
     const QJsonObject input = args.value(QStringLiteral("input")).toObject();
 
-    m_core.submitCatalogueAction(std::move(sel), input, std::move(reply));
+    m_core.submitCatalogueAction(std::move(sel), input, std::move(reply), playIntent);
     return {};
 }
 
@@ -14339,6 +14463,19 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueDirectAction(const QJsonObject
     if (action.isEmpty()) {
         return makeError(QStringLiteral("extension-catalogue-direct-action requires \"action\""),
                          QStringLiteral("invalid-request"));
+    }
+    AppCore::PlayIntent playIntent = AppCore::PlayIntent::Default;
+    if (args.contains(QStringLiteral("placement"))) {
+        if (!args.value(QStringLiteral("placement")).isString()) {
+            return makeError(QStringLiteral("placement must be \"default\", \"append\", or \"replace\""),
+                             QStringLiteral("invalid-request"));
+        }
+        const auto parsed = AppCore::parsePlayIntent(args.value(QStringLiteral("placement")).toString());
+        if (!parsed) {
+            return makeError(QStringLiteral("placement must be \"default\", \"append\", or \"replace\""),
+                             QStringLiteral("invalid-request"));
+        }
+        playIntent = *parsed;
     }
 
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
@@ -14418,7 +14555,7 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueDirectAction(const QJsonObject
     }
 
     const auto observation = detail && sel.serial == it->lastDetailSerial ? it->observedRevision : QString{};
-    m_core.submitDirectCatalogueAction(std::move(sel), std::move(reply), observation);
+    m_core.submitDirectCatalogueAction(std::move(sel), std::move(reply), observation, playIntent);
     return {};
 }
 

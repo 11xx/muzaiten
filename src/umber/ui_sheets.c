@@ -399,6 +399,93 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             bsw.height = gishur_size_fixed(22.0f);
             mzt_push_node(ui->sheet_gctx, &bsw);
 
+            /* Generic queue play semantics: tracks & albums / playlists & mixes */
+            if (!compact_h) {
+                gishur_decl qig = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_ITEMS_GRP), n_left);
+                qig.axis = GISHUR_AXIS_VERTICAL;
+                qig.cross_align = GISHUR_ALIGN_STRETCH;
+                qig.width = gishur_size_grow(0.0f, 0.0f);
+                qig.gap = 3.0f;
+                gishur_node_idx n_qig = mzt_push_node(ui->sheet_gctx, &qig);
+                mzt_push_text_node(ui->sheet_gctx, ID_SH_QPLAY_ITEMS_LBL, n_qig, "Play tracks & albums",
+                                   STYLE_SMALL_BOLD, gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(15.0f));
+                gishur_decl qir = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_ITEMS_ROW), n_qig);
+                qir.axis = GISHUR_AXIS_HORIZONTAL;
+                qir.cross_align = GISHUR_ALIGN_STRETCH;
+                qir.width = gishur_size_grow(0.0f, 0.0f);
+                qir.height = gishur_size_fixed(24.0f);
+                qir.gap = 6.0f;
+                gishur_node_idx n_qir = mzt_push_node(ui->sheet_gctx, &qir);
+                gishur_decl qia = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_ITEMS_APPEND), n_qir);
+                qia.width = gishur_size_grow(0.0f, 0.0f);
+                qia.height = gishur_size_fixed(24.0f);
+                mzt_push_node(ui->sheet_gctx, &qia);
+                gishur_decl qip = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_ITEMS_REPLACE), n_qir);
+                qip.width = gishur_size_grow(0.0f, 0.0f);
+                qip.height = gishur_size_fixed(24.0f);
+                mzt_push_node(ui->sheet_gctx, &qip);
+
+                gishur_decl qcg = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_COLL_GRP), n_left);
+                qcg.axis = GISHUR_AXIS_VERTICAL;
+                qcg.cross_align = GISHUR_ALIGN_STRETCH;
+                qcg.width = gishur_size_grow(0.0f, 0.0f);
+                qcg.gap = 3.0f;
+                gishur_node_idx n_qcg = mzt_push_node(ui->sheet_gctx, &qcg);
+                mzt_push_text_node(ui->sheet_gctx, ID_SH_QPLAY_COLL_LBL, n_qcg, "Play playlists & mixes",
+                                   STYLE_SMALL_BOLD, gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(15.0f));
+                gishur_decl qcr = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_COLL_ROW), n_qcg);
+                qcr.axis = GISHUR_AXIS_HORIZONTAL;
+                qcr.cross_align = GISHUR_ALIGN_STRETCH;
+                qcr.width = gishur_size_grow(0.0f, 0.0f);
+                qcr.height = gishur_size_fixed(24.0f);
+                qcr.gap = 6.0f;
+                gishur_node_idx n_qcr = mzt_push_node(ui->sheet_gctx, &qcr);
+                gishur_decl qcp = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_COLL_REPLACE), n_qcr);
+                qcp.width = gishur_size_grow(0.0f, 0.0f);
+                qcp.height = gishur_size_fixed(24.0f);
+                mzt_push_node(ui->sheet_gctx, &qcp);
+                gishur_decl qca = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_COLL_APPEND), n_qcr);
+                qca.width = gishur_size_grow(0.0f, 0.0f);
+                qca.height = gishur_size_fixed(24.0f);
+                mzt_push_node(ui->sheet_gctx, &qca);
+            } else {
+                gishur_decl qir = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_ITEMS_ROW), n_left);
+                qir.axis = GISHUR_AXIS_HORIZONTAL;
+                qir.cross_align = GISHUR_ALIGN_CENTER;
+                qir.width = gishur_size_grow(0.0f, 0.0f);
+                qir.height = gishur_size_fixed(24.0f);
+                qir.gap = 6.0f;
+                gishur_node_idx n_qir = mzt_push_node(ui->sheet_gctx, &qir);
+                mzt_push_text_node(ui->sheet_gctx, ID_SH_QPLAY_ITEMS_LBL, n_qir, "Play tracks & albums",
+                                   STYLE_SMALL_BOLD, gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(15.0f));
+                gishur_decl qia = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_ITEMS_APPEND), n_qir);
+                qia.width = gishur_size_fixed(114.0f);
+                qia.height = gishur_size_fixed(24.0f);
+                mzt_push_node(ui->sheet_gctx, &qia);
+                gishur_decl qip = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_ITEMS_REPLACE), n_qir);
+                qip.width = gishur_size_fixed(104.0f);
+                qip.height = gishur_size_fixed(24.0f);
+                mzt_push_node(ui->sheet_gctx, &qip);
+
+                gishur_decl qcr = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_COLL_ROW), n_left);
+                qcr.axis = GISHUR_AXIS_HORIZONTAL;
+                qcr.cross_align = GISHUR_ALIGN_CENTER;
+                qcr.width = gishur_size_grow(0.0f, 0.0f);
+                qcr.height = gishur_size_fixed(24.0f);
+                qcr.gap = 6.0f;
+                gishur_node_idx n_qcr = mzt_push_node(ui->sheet_gctx, &qcr);
+                mzt_push_text_node(ui->sheet_gctx, ID_SH_QPLAY_COLL_LBL, n_qcr, "Play playlists & mixes",
+                                   STYLE_SMALL_BOLD, gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(15.0f));
+                gishur_decl qcp = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_COLL_REPLACE), n_qcr);
+                qcp.width = gishur_size_fixed(104.0f);
+                qcp.height = gishur_size_fixed(24.0f);
+                mzt_push_node(ui->sheet_gctx, &qcp);
+                gishur_decl qca = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_COLL_APPEND), n_qcr);
+                qca.width = gishur_size_fixed(114.0f);
+                qca.height = gishur_size_fixed(24.0f);
+                mzt_push_node(ui->sheet_gctx, &qca);
+            }
+
             /* Repeat & Shuffle selects (bottom of left column for flip test) */
             gishur_decl selrow = gishur_decl_default(gishur_id_make(ID_SH_SELECTS_ROW), n_left);
             selrow.axis = GISHUR_AXIS_HORIZONTAL;
@@ -940,6 +1027,33 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
         }
         if (mzt_find_box(&sgf, ID_SH_BOTTOM_SW, &b)) {
             mzt_emit_adwaita_switch(ui, ID_SH_BOTTOM_SW, &b, ui->bottom_bar_toggle.checked, ui->bottom_bar_toggle.focused, 0U);
+        }
+
+        const bool qplay_items_replace = (ipc != NULL && strcasecmp(ipc->queue_play_items, "replace") == 0);
+        const bool qplay_coll_append = (ipc != NULL && strcasecmp(ipc->queue_play_collections, "append") == 0);
+        if (mzt_find_box(&sgf, ID_SH_QPLAY_ITEMS_LBL, &b)) {
+            mzt_emit_text(ui, ID_SH_QPLAY_ITEMS_LBL, &b, "Play tracks & albums", STYLE_SMALL_BOLD,
+                          th->text_primary, false, false, 0U);
+        }
+        if (mzt_find_box(&sgf, ID_SH_QPLAY_ITEMS_APPEND, &b)) {
+            mzt_emit_kv_button(ui, ID_SH_QPLAY_ITEMS_APPEND, &b, "Append to queue", false,
+                               !qplay_items_replace, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+        }
+        if (mzt_find_box(&sgf, ID_SH_QPLAY_ITEMS_REPLACE, &b)) {
+            mzt_emit_kv_button(ui, ID_SH_QPLAY_ITEMS_REPLACE, &b, "Replace queue", false,
+                               qplay_items_replace, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+        }
+        if (mzt_find_box(&sgf, ID_SH_QPLAY_COLL_LBL, &b)) {
+            mzt_emit_text(ui, ID_SH_QPLAY_COLL_LBL, &b, "Play playlists & mixes", STYLE_SMALL_BOLD,
+                          th->text_primary, false, false, 0U);
+        }
+        if (mzt_find_box(&sgf, ID_SH_QPLAY_COLL_REPLACE, &b)) {
+            mzt_emit_kv_button(ui, ID_SH_QPLAY_COLL_REPLACE, &b, "Replace queue", false,
+                               !qplay_coll_append, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+        }
+        if (mzt_find_box(&sgf, ID_SH_QPLAY_COLL_APPEND, &b)) {
+            mzt_emit_kv_button(ui, ID_SH_QPLAY_COLL_APPEND, &b, "Append to queue", false,
+                               qplay_coll_append, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
         }
 
         const struct {

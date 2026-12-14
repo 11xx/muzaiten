@@ -310,6 +310,7 @@ private:
     };
 
     std::optional<RenditionRow> findRenditionLocked(const std::string &contentId, int tier) const;
+    int maxAvailableTierLocked(const std::string &contentId) const;
     std::vector<int> missingCanonicalTiersLocked(const std::string &contentId, int requestedTier) const;
     void touchRenditionLocked(const std::string &contentId, int tier, bool isExtensionDelivery, std::int64_t nowSec);
     void upsertRenditionsLocked(const std::string &contentId,

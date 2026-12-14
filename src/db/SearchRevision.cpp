@@ -1,7 +1,9 @@
 #include "db/Database.h"
 #include "db/SqlUtil.h"
 #include "core/ThreadGuard.h"
+#include "scanner/DirectoryExclusion.h"
 
+#include <QCryptographicHash>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
@@ -216,6 +218,15 @@ Database::SearchContentState Database::searchContentState(bool mpdOnly) const
     state.revision = query.value(1).toLongLong(&ok);
     state.revisionToken = query.value(2).toString();
     if (!ok || state.revision < 0 || !validRevisionToken(state.revisionToken)) return {};
+    if (!mpdOnly) {
+        const std::string excludedKey =
+            muzaiten::scanner::DirectoryExclusionMatcher::canonicalKey(effectiveExcludedDirectories());
+        QByteArray tokenInput = state.revisionToken.toUtf8();
+        tokenInput.append('|');
+        tokenInput.append(excludedKey.data(), static_cast<qsizetype>(excludedKey.size()));
+        state.revisionToken = QString::fromLatin1(
+            QCryptographicHash::hash(tokenInput, QCryptographicHash::Sha256).toHex().left(32));
+    }
     const QFileInfo file(m_db.databaseName());
     state.databasePath = file.canonicalFilePath();
     if (state.databasePath.isEmpty()) state.databasePath = file.absoluteFilePath();

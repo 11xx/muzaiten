@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+class Database;
 class SettingsStore;
 class QThread;
 class ScanPipeline;
@@ -65,8 +66,9 @@ public:
 
     static std::vector<std::string> excludedDirectories(const SettingsStore &settings);
     static QJsonArray excludedDirectoriesJson(const SettingsStore &settings);
-    static void saveExcludedDirectories(SettingsStore &settings, const std::vector<std::string> &patterns);
-    static void resetExcludedDirectories(SettingsStore &settings);
+    static void saveExcludedDirectories(SettingsStore &settings, const std::vector<std::string> &patterns,
+                                        Database *library = nullptr);
+    static void resetExcludedDirectories(SettingsStore &settings, Database *library = nullptr);
 signals:
     void progress(ScanProgress value);
     void finished(ScanOutcome value);

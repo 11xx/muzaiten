@@ -884,6 +884,61 @@ void testWarmProbesBatchedTouchAndReconcile()
     std::cout << "PASS testWarmProbesBatchedTouchAndReconcile\n";
 }
 
+// 10. Extension multi-size ingest never downgrades a higher-tier ext_ref_alias,
+//     and higher-tier ingest upgrades a lower-tier alias cleanly.
+void testExtensionMultiSizeAliasNoDowngrade()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 2;
+    ArtworkStore store(cfg);
+    store.waitForIdle();
+
+    // Case A: 512 px ingested first, then a distinct 256 px variant under the same (ext, conn, ref).
+    const auto img512 = makeNoisyJpegBytes(512, 512, 4242);
+    const auto img256 = makeNoisyJpegBytes(256, 256, 9898);
+    const std::string sha512 = sha256Hex(img512);
+    const std::string sha256 = sha256Hex(img256);
+    CHECK(sha512 != sha256);
+
+    const auto r512 = ingestExtSync(store, "org.test.ext", "conn-a", "cover-1", img512, sha512, 512);
+    CHECK(r512.status == ResolveStatus::Ready);
+    CHECK(r512.contentId == sha512);
+    CHECK(r512.tier == 512);
+
+    // 512 px ingest populates 64, 128, 256, and 512 renditions.
+    CHECK(store.probeExtension("org.test.ext", "conn-a", "cover-1", "", 64).hit);
+    CHECK(store.probeExtension("org.test.ext", "conn-a", "cover-1", "", 128).hit);
+    CHECK(store.probeExtension("org.test.ext", "conn-a", "cover-1", "", 256).hit);
+    CHECK(store.probeExtension("org.test.ext", "conn-a", "cover-1", "", 512).hit);
+
+    // Ingesting a smaller 256 px variant under the same ref must NOT downgrade the alias.
+    const auto r256 = ingestExtSync(store, "org.test.ext", "conn-a", "cover-1", img256, sha256, 256);
+    CHECK(r256.status == ResolveStatus::Ready);
+    CHECK(r256.contentId == sha256);
+
+    const auto probe256After = store.probeExtension("org.test.ext", "conn-a", "cover-1", "", 256);
+    const auto probe512After = store.probeExtension("org.test.ext", "conn-a", "cover-1", "", 512);
+    CHECK(probe256After.hit && probe256After.contentId == sha512 && probe256After.tier == 256);
+    CHECK(probe512After.hit && probe512After.contentId == sha512 && probe512After.tier == 512);
+
+    // Case B: 256 px ingested first, then 512 px upgrades the alias so both tiers hit the 512 px blob.
+    const auto r256First = ingestExtSync(store, "org.test.ext", "conn-a", "cover-2", img256, sha256, 256);
+    CHECK(r256First.status == ResolveStatus::Ready);
+    CHECK(store.probeExtension("org.test.ext", "conn-a", "cover-2", "", 256).contentId == sha256);
+    CHECK(!store.probeExtension("org.test.ext", "conn-a", "cover-2", "", 512).hit);
+
+    const auto r512Upgrade = ingestExtSync(store, "org.test.ext", "conn-a", "cover-2", img512, sha512, 512);
+    CHECK(r512Upgrade.status == ResolveStatus::Ready);
+    const auto upgraded256 = store.probeExtension("org.test.ext", "conn-a", "cover-2", "", 256);
+    const auto upgraded512 = store.probeExtension("org.test.ext", "conn-a", "cover-2", "", 512);
+    CHECK(upgraded256.hit && upgraded256.contentId == sha512 && upgraded256.tier == 256);
+    CHECK(upgraded512.hit && upgraded512.contentId == sha512 && upgraded512.tier == 512);
+
+    std::cout << "PASS testExtensionMultiSizeAliasNoDowngrade\n";
+}
+
 } // namespace
 
 int main()
@@ -897,6 +952,7 @@ int main()
     testLegacyMigrationCleanup();
     testPriorityOrderingAndCancellation();
     testWarmProbesBatchedTouchAndReconcile();
+    testExtensionMultiSizeAliasNoDowngrade();
 
     if (gFailures > 0) {
         std::cerr << gFailures << " check(s) failed\n";

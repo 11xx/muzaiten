@@ -738,6 +738,28 @@ std::optional<ArtworkStore::RenditionRow> ArtworkStore::findRenditionLocked(
     return row;
 }
 
+int ArtworkStore::maxAvailableTierLocked(const std::string &contentId) const
+{
+    if (!persistent_ || db_ == nullptr || contentId.empty()) return 0;
+    StmtGuard st;
+    if (sqlite3_prepare_v2(
+            db_,
+            "SELECT tier, rel_path FROM renditions WHERE content_id = ?1 ORDER BY tier DESC",
+            -1, &st.stmt, nullptr) != SQLITE_OK) {
+        return 0;
+    }
+    sqlite3_bind_text(st.stmt, 1, contentId.c_str(), static_cast<int>(contentId.size()), SQLITE_TRANSIENT);
+    while (sqlite3_step(st.stmt) == SQLITE_ROW) {
+        const int tier = sqlite3_column_int(st.stmt, 0);
+        const char *relPtr = reinterpret_cast<const char *>(sqlite3_column_text(st.stmt, 1));
+        if (relPtr != nullptr && relPtr[0] != '\0'
+            && fileExistsNonEmpty(joinPath(storeDir_, relPtr))) {
+            return tier;
+        }
+    }
+    return 0;
+}
+
 std::vector<int> ArtworkStore::missingCanonicalTiersLocked(const std::string &contentId, int requestedTier) const
 {
     const auto targets = targetTiersFor(requestedTier);
@@ -967,6 +989,15 @@ void ArtworkStore::upsertExtRefAliasLocked(const std::string &extensionId,
                                            std::int64_t nowSec)
 {
     if (!persistent_ || db_ == nullptr || extensionId.empty() || artworkRef.empty() || contentId.empty()) return;
+    if (auto existing = lookupExtRefAliasLocked(extensionId, connectionId, artworkRef)) {
+        if (*existing != contentId) {
+            const int existingMaxTier = maxAvailableTierLocked(*existing);
+            const int candidateMaxTier = maxAvailableTierLocked(contentId);
+            if (existingMaxTier > candidateMaxTier) {
+                return;
+            }
+        }
+    }
     StmtGuard st;
     if (sqlite3_prepare_v2(
             db_,
@@ -1331,16 +1362,15 @@ void ArtworkStore::executeExtensionIngest(const Job &job, ResolveResult &out)
         }
     }
 
-    {
-        std::scoped_lock lock(dbMutex_);
-        if (!job.extensionId.empty() && !job.artworkRef.empty()) {
-            upsertExtRefAliasLocked(job.extensionId, job.connectionId, job.artworkRef, contentId, nowEpochSeconds());
-        }
-    }
-
     ResolveResult res = materializeOrHitContent(
         contentId, job.rawBytes, job.tier, /*isExtensionDelivery=*/true, job.clearEpoch, job.readBytes);
-    if (res.status == ResolveStatus::Ready || res.status == ResolveStatus::Superseded) {
+    if (res.status == ResolveStatus::Ready) {
+        if (!job.extensionId.empty() && !job.artworkRef.empty()) {
+            std::scoped_lock lock(dbMutex_);
+            upsertExtRefAliasLocked(job.extensionId, job.connectionId, job.artworkRef, contentId, nowEpochSeconds());
+        }
+        out = std::move(res);
+    } else if (res.status == ResolveStatus::Superseded) {
         out = std::move(res);
     }
 }

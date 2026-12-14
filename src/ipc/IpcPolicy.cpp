@@ -220,6 +220,7 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         QStringLiteral("queue-deduplicate"),
         QStringLiteral("queue-collapse-play-next"),
         QStringLiteral("queue-set-autoplay"),
+        QStringLiteral("queue-play-config"),
         QStringLiteral("queue-set-live-mirror"),
         QStringLiteral("queue-load-more"),
         QStringLiteral("queue-playlist-sync"),

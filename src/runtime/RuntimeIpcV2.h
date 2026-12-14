@@ -375,6 +375,7 @@ private:
     QJsonObject handleQueueDeduplicate(const QString &effectiveActor);
     QJsonObject handleQueueCollapsePlayNext();
     QJsonObject handleQueueSetAutoplay(const QJsonObject &args);
+    QJsonObject handleQueuePlayConfig(const QJsonObject &args);
     QJsonObject handleQueueSetLiveMirror(const QJsonObject &args);
     QJsonObject handleQueueLoadMore(const QJsonObject &args);
     QJsonObject handleQueuePlaylistDiff(const QJsonObject &args, const QString &actor = {}, bool edit = false);
@@ -566,6 +567,7 @@ private:
     quint64 m_playlistsRevision = 1;
     QTimer *m_libraryChangedTimer = nullptr;
     bool m_libraryChangedPending = false;
+    bool m_deferredSearchRebuildAfterScan = false;
     QHash<QPair<quint64, int>, LibraryReadSlot> m_libraryReadSlots;
 
     // Resident SearchWorker (lazy).

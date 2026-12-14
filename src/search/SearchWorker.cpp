@@ -15,6 +15,7 @@
 #include <QPointer>
 #include <QScopeGuard>
 #include <QThread>
+#include <QTimer>
 #include <QUuid>
 #include <chrono>
 #ifdef __GLIBC__
@@ -284,9 +285,13 @@ void SearchWorker::startBuild(bool forceRefresh, bool preserveLiveIndex)
 
 void SearchWorker::scheduleRefresh(quint64 generation)
 {
-    QMetaObject::invokeMethod(this, [this, generation] {
-        if (m_buildGeneration == generation) startBuild(false, true);
-    }, Qt::QueuedConnection);
+    const auto epoch = m_scopeEpoch.load();
+    QTimer::singleShot(150, this, [this, generation, epoch] {
+        if (m_buildGeneration == generation && m_scopeEpoch.load() == epoch
+            && !QThread::currentThread()->isInterruptionRequested()) {
+            startBuild(false, true);
+        }
+    });
 }
 
 CacheSignature SearchWorker::currentLiveSignature()
@@ -438,7 +443,8 @@ void SearchWorker::startSelectedBuild(quint64 generation, const CacheSignature &
         outcome->mapped.reset();
         outcome->records = QVector<SearchRecord>{};
         trimMallocHeap();
-        if (wasPending && !QThread::currentThread()->isInterruptionRequested()) {
+        if (wasPending && epoch == m_scopeEpoch.load()
+            && !QThread::currentThread()->isInterruptionRequested()) {
             buildSelected(pendingForce);
         }
     }, Qt::QueuedConnection);

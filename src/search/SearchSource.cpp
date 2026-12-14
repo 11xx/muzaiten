@@ -6,6 +6,7 @@
 #include "db/Database.h"
 #include "runtime/CoreErrorClassify.h"
 #include "runtime/LocalCatalogue.h"
+#include "scanner/DirectoryExclusion.h"
 
 #include <QCryptographicHash>
 #include <QDataStream>
@@ -40,21 +41,25 @@ Async::Error searchRecordBudgetError(qsizetype limit, qsizetype observed)
     return err;
 }
 CacheSignature buildSelectedSignature(const Database &profile, const CorePath &path, const CoreStore &core,
-    std::optional<std::vector<std::string>> *outRoots)
+    std::optional<std::vector<std::string>> *outRoots,
+    std::vector<std::string> *outExcluded = nullptr)
 {
     const auto revision = core.localCatalogueRevision();
     if (!revision) throw AsyncStoreRejection(Async::errorFromCore(revision.error(), QStringLiteral("search_index")));
     auto roots = configuredLocalRoots(profile, {});
     const auto mpdRevision = core.mpdCatalogueRevision();
     if (!mpdRevision) throw AsyncStoreRejection(Async::errorFromCore(mpdRevision.error(), QStringLiteral("search_index")));
+    auto excluded = profile.effectiveExcludedDirectories();
+    const std::string excludedKey = muzaiten::scanner::DirectoryExclusionMatcher::canonicalKey(excluded);
     QByteArray scope;
     QDataStream stream(&scope, QIODevice::WriteOnly);
     stream.setVersion(QDataStream::Qt_6_0);
     stream << bool(roots) << *mpdRevision;
     if (roots) {
         std::ranges::sort(*roots);
-        for (const auto &root : *roots) stream << QByteArray(root.data(), root.size());
+        for (const auto &root : *roots) stream << QByteArray(root.data(), static_cast<qsizetype>(root.size()));
     }
+    stream << QByteArray(excludedKey.data(), static_cast<qsizetype>(excludedKey.size()));
     CacheSignature signature = IndexCache::sourceSignature(QString::fromStdString(revision->writerOrigin),
         AppPaths::dataDir(path.profilePaths(), false), 0);
     signature.coreGeneration = QString::fromStdString(revision->localGeneration);
@@ -62,6 +67,7 @@ CacheSignature buildSelectedSignature(const Database &profile, const CorePath &p
     signature.coreScopeDigest = QString::fromLatin1(QCryptographicHash::hash(scope, QCryptographicHash::Sha256).toHex());
     signature.catalogueRevision = revision->revision;
     if (outRoots) *outRoots = std::move(roots);
+    if (outExcluded) *outExcluded = std::move(excluded);
     return signature;
 }
 } // namespace
@@ -72,16 +78,20 @@ SelectedSearchSource::SelectedSearchSource(const Database &profile, const CorePa
     auto core = CoreStore::open(path);
     if (!core) throw AsyncStoreRejection(Async::errorFromCore(core.error(), QStringLiteral("search_index")));
     m_core = std::make_unique<CoreStore>(std::move(*core));
-    m_signature = buildSelectedSignature(profile, path, *m_core, &m_roots);
+    m_signature = buildSelectedSignature(profile, path, *m_core, &m_roots, &m_excludedDirectories);
 }
 
 SelectedSearchSource::~SelectedSearchSource() = default;
 
 QVector<SearchRecord> SelectedSearchSource::read(const std::function<bool()> &cancelled) const
 {
-    auto browse = makeBrowseIndex(*m_core, {m_signature.coreGeneration.toStdString(),
-        m_signature.coreWriterOrigin.toStdString(), m_signature.catalogueRevision}, m_roots, false, cancelled,
-        m_budgets.browseMemoryBytes);
+    LocalCatalogue::BrowseIndex browse;
+    {
+        CoreStore::ExcludedDirectoriesScope excludedScope(*m_core, &m_excludedDirectories);
+        browse = makeBrowseIndex(*m_core, {m_signature.coreGeneration.toStdString(),
+            m_signature.coreWriterOrigin.toStdString(), m_signature.catalogueRevision}, m_roots, false, cancelled,
+            m_budgets.browseMemoryBytes);
+    }
     if (cancelled()) return {};
 
     const auto install = m_core->installation();
@@ -241,7 +251,7 @@ QVector<SearchRecord> SelectedSearchSource::read(const std::function<bool()> &ca
             batch.push_back(std::move(record));
             if (batch.size() == 3000) foldBatch();
         }
-    }, cancelled);
+    }, cancelled, &m_excludedDirectories);
     if (!visited) throw AsyncStoreRejection(Async::errorFromCore(visited.error(), QStringLiteral("search_index")));
     if (cancelled()) return {};
     if (!batch.isEmpty()) foldBatch();

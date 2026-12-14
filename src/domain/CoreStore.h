@@ -378,6 +378,26 @@ public:
         Connection *connection = nullptr;
     };
 
+    class ExcludedDirectoriesScope {
+    public:
+        ExcludedDirectoriesScope() = default;
+        ExcludedDirectoriesScope(const CoreStore &store, const std::vector<std::string> *patterns) noexcept
+            : m_store(&store), m_previous(store.m_scopedExcludedDirectories)
+        {
+            store.m_scopedExcludedDirectories = patterns;
+        }
+        ~ExcludedDirectoriesScope()
+        {
+            if (m_store) m_store->m_scopedExcludedDirectories = m_previous;
+        }
+        ExcludedDirectoriesScope(const ExcludedDirectoriesScope &) = delete;
+        ExcludedDirectoriesScope &operator=(const ExcludedDirectoriesScope &) = delete;
+
+    private:
+        const CoreStore *m_store = nullptr;
+        const std::vector<std::string> *m_previous = nullptr;
+    };
+
     static CoreResult<CoreStore> open(const CorePath &path);
     static CoreResult<CoreStore> openReusableReader(const CorePath &path);
     static CoreResult<CoreStore> openBoundedSnapshot(const CorePath &path,
@@ -403,7 +423,8 @@ public:
     // A missing scope means no source directories are configured.
     CoreResult<void> visitLocalDirectory(std::string_view directory,
         const std::optional<std::vector<std::string>> &enabledRoots,
-        const LocalDirectoryVisitor &visit, const std::function<bool()> &cancelled = {}) const;
+        const LocalDirectoryVisitor &visit, const std::function<bool()> &cancelled = {},
+        const std::vector<std::string> *excludedDirectories = nullptr) const;
     CoreResult<void> visitLocalFile(std::string_view path, const FilePlacementHandle &file,
         const std::function<void(const LocalDirectoryFile &)> &visit, bool allowNewerVersion = false) const;
     CoreResult<void> visitLocalFileRatingArchives(std::span<const FilePlacementHandle> files,
@@ -451,14 +472,16 @@ public:
     };
     CoreResult<void> visitLocalFileSummaries(const std::optional<std::vector<std::string>> &enabledRoots,
         const std::function<void(const LocalFileSummaryRow &)> &visit,
-        const std::function<bool()> &cancelled = {}) const;
+        const std::function<bool()> &cancelled = {},
+        const std::vector<std::string> *excludedDirectories = nullptr) const;
     CoreResult<void> visitCapturedLocalFile(std::string_view path, const std::optional<ScanReadWitness> &expected,
         const std::function<void(const LocalDirectoryFile &)> &visit,
         const std::optional<ScanReadWitness> &observedLive = {}) const;
 
     CoreResult<void> visitLocalCatalogue(const std::optional<std::vector<std::string>> &enabledRoots,
         const std::function<void(LocalCatalogueFile)> &visit, const std::function<bool()> &cancelled,
-        LocalCatalogueReadOptions options = {}) const;
+        LocalCatalogueReadOptions options = {},
+        const std::vector<std::string> *excludedDirectories = nullptr) const;
     CoreResult<LocalCatalogueFileLookup> visitLocalCatalogueFile(std::string_view path,
         const std::optional<std::vector<std::string>> &enabledRoots,
         const std::function<void(const LocalDirectoryFile &,
@@ -748,6 +771,7 @@ private:
     template<class Call> auto queryView(const CoreViewOptions &options, Call call) const;
     explicit CoreStore(std::unique_ptr<Connection> connection);
     std::unique_ptr<Connection> db;
+    mutable const std::vector<std::string> *m_scopedExcludedDirectories = nullptr;
 };
 
 }

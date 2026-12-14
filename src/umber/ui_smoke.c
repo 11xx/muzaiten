@@ -884,8 +884,8 @@ static bool smoke_history_hydration(mzt_renderer *rnd, int width, int height) {
         smoke_frame_has_text(&frame, 0U, "No listening history recorded yet") ||
         ui->library_scroll_y != 37.0 || ui->last_list_max_scroll != library_max ||
         ui->list_sb.last_vp.y != library_viewport.y || ui->list_sb.last_vp.h != library_viewport.h ||
-        !smoke_click_history(ui, ipc, MZT_HHIT_BTN_SCROBBLE_SEL, -1) ||
-        !smoke_click_history(ui, ipc, MZT_HHIT_BTN_FORGET, -1) ||
+        smoke_click_history(ui, ipc, MZT_HHIT_BTN_SCROBBLE_SEL, -1) ||
+        smoke_click_history(ui, ipc, MZT_HHIT_BTN_FORGET, -1) ||
         ui->active_modal != MZT_MODAL_SCROBBLING ||
         smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) goto done;
 
@@ -955,6 +955,7 @@ static bool smoke_history_hydration(mzt_renderer *rnd, int width, int height) {
     if (!smoke_click_history(ui, ipc, MZT_HHIT_ROW, 0)) goto done;
     send_key_ev(ui, ipc, SDLK_DOWN, SDL_KMOD_SHIFT);
     send_key_ev(ui, ipc, SDLK_DOWN, SDL_KMOD_SHIFT);
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
     if (!smoke_click_history(ui, ipc, MZT_HHIT_BTN_SCROBBLE_SEL, -1)) goto done;
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     uint64_t queue_id = smoke_command_id(wire, "history-scrobble-selected");
@@ -968,6 +969,7 @@ static bool smoke_history_hydration(mzt_renderer *rnd, int width, int height) {
     if (!ids_ok || !smoke_click_history(ui, ipc, MZT_HHIT_BTN_FORGET, -1) ||
         ui->active_modal != MZT_MODAL_SCROBBLING ||
         !smoke_click_history(ui, ipc, MZT_HHIT_ROW, 2) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
         !smoke_click_history(ui, ipc, MZT_HHIT_BTN_FORGET, -1) ||
         ui->active_modal != MZT_MODAL_CONFIRM_FORGET) goto done;
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
@@ -999,8 +1001,8 @@ static bool smoke_history_hydration(mzt_renderer *rnd, int width, int height) {
     new_list = smoke_history_query(wire, 0, "alpha", "beta");
     if (!smoke_reply(peer, ipc, new_list, empty) ||
         !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
-        !smoke_click_history(ui, ipc, MZT_HHIT_BTN_SCROBBLE_SEL, -1) ||
-        !smoke_click_history(ui, ipc, MZT_HHIT_BTN_FORGET, -1) ||
+        smoke_click_history(ui, ipc, MZT_HHIT_BTN_SCROBBLE_SEL, -1) ||
+        smoke_click_history(ui, ipc, MZT_HHIT_BTN_FORGET, -1) ||
         ui->active_modal != MZT_MODAL_SCROBBLING || smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) goto done;
 
     step = "workspace entry retains its own filter and initial reads";
@@ -3570,6 +3572,11 @@ static bool smoke_s3b_fixes_dialogs_ipc(mzt_renderer *rnd, int width, int height
     step = "Last.fm and vault use separate fields";
     mzt_scrobbler_dest lastfm = {.id = "lastfm", .name = "Last.fm", .username = "listener"};
     mzt_dialogs_open_scrobble_creds(ui, &lastfm, ipc, NULL);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    {
+        uint64_t vs_id = smoke_command_id(wire, "extension-vault-status");
+        if (vs_id != 0U && !smoke_reply(peer, ipc, vs_id, "\"ok\":true,\"vault_exists\":true,\"vault_unlocked\":false")) goto done;
+    }
     (void)smoke_peer_drain_and_ack(peer, ipc, NULL, 0);
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
     if (!smoke_frame_has_text(&frame, 0, "listener") || !smoke_frame_has_text(&frame, 0, "Last.fm API key")) {
@@ -5029,7 +5036,7 @@ static bool smoke_s3e_secondary_workflows(mzt_renderer *rnd) {
     if (!smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":true}") ||
         !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"subscribed\":true}") ||
         !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"queue_index\":0,\"queue_size\":2}") ||
-        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"tracks\":[]}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"tracks\":[],\"total\":2}") ||
         !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true}")) goto done;
 
     step = "queue confirmation cancel and accept";
@@ -5660,7 +5667,8 @@ static bool smoke_keyboard_menus(mzt_renderer *rnd) {
     const mzt_menu_def *library = mzt_get_menu_def(0);
     int i = 0;
     for (; i < library->count && !library->entries[i].has_submenu; ++i)
-        if (!library->entries[i].is_sep) send_key_ev(ui, ipc, SDLK_DOWN, SDL_KMOD_NONE);
+        if (!library->entries[i].is_sep && mzt_menu_action_enabled(ui, st, library->entries[i].action_id))
+            send_key_ev(ui, ipc, SDLK_DOWN, SDL_KMOD_NONE);
     if (i >= library->count || ui->menu_cursor.row != i) goto done;
     send_key_ev(ui, ipc, SDLK_RIGHT, SDL_KMOD_NONE);
     if (!ui->ctx_menu.open || ui->ctx_menu.hover_idx != 0 || ush_overlay_stack_count(ui->overlays) != 3U) goto done;
@@ -8204,7 +8212,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 else if (hh->kind == MZT_HHIT_BF_CANCEL) { b_bf_can = hh->rect; has_bf_can = true; }
                 else if (hh->kind == MZT_HHIT_SCROB_ADD) { b_add = hh->rect; has_add = true; }
             }
-            bool boxes_ok = has_tog && has_test && has_bf_go && has_bf_can && has_add;
+            bool boxes_ok = has_tog && has_test && has_bf_go && !has_bf_can && has_add;
 
             bool toggle_ok = false, test_ok = false, backfill_ok = false, creds_scrub_ok = false;
             if (boxes_ok && sst->scrobbler_count >= 1U) {
@@ -8220,11 +8228,14 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 bool bf_frame = mzt_ui_build_frame(ui, width, height, sst, rnd, &uf);
                 gishur_box b_stat = {0};
                 bool bf_bar = bf_frame && mzt_find_box(&ui->last_gframe, ID_STATUS_BAR, &b_stat);
+                has_bf_can = false;
                 for (int hi = 0; hi < ui->hist_hit_count; ++hi) {
-                    if (ui->hist_hits[hi].kind == MZT_HHIT_BF_CANCEL) { b_bf_can = ui->hist_hits[hi].rect; break; }
+                    if (ui->hist_hits[hi].kind == MZT_HHIT_BF_CANCEL) { b_bf_can = ui->hist_hits[hi].rect; has_bf_can = true; break; }
                 }
-                send_mouse_btn_ev(ui, sc_ipc, true, SDL_BUTTON_LEFT, b_bf_can.x + 8.0f, b_bf_can.y + 8.0f, 1);
-                bool bf_cancelled = !sst->scrobbler_backfill.running && !sst->backfill_running;
+                if (has_bf_can) {
+                    send_mouse_btn_ev(ui, sc_ipc, true, SDL_BUTTON_LEFT, b_bf_can.x + 8.0f, b_bf_can.y + 8.0f, 1);
+                }
+                bool bf_cancelled = has_bf_can && !sst->scrobbler_backfill.running && !sst->backfill_running;
                 backfill_ok = bf_started && bf_bar && bf_cancelled;
 
                 /* Open MZT_DLG_SCROBBLE_CREDS via Add server... button, type secret, test copy block + Esc scrub */
@@ -8897,7 +8908,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                             r5_ok = false;
                         }
                     }
-                    /* Verify Excluded directories tab renders defaults, adds, removes, resets with zero overlaps. */
+                    /* Verify Excluded directories tab renders defaults, pins header/input when scrolled, adds, removes, resets with zero overlaps. */
                     if (r5_ok) {
                         (void)mzt_ui_build_frame(ui, width, height, rst, rnd, &uf);
                         bool clicked_tab = false;
@@ -8915,7 +8926,53 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                         bool has_def = excl_built && rst->scan_excluded_dir_count == 11U &&
                                        smoke_frame_has_text(&uf, 0U, ".Trash-*") &&
                                        !smoke_frame_has_text(&uf, 0U, "\xE2\x80\x94");
-                        bool geom_ok = has_def && ui->dlg.hit_count > 0;
+                        gishur_box tab0_y0 = {0}, in0_y0 = {0}, add0_y0 = {0};
+                        bool add_disabled_empty = false;
+                        for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                            if (ui->dlg.hits[hi].kind == MZT_DHIT_TAB && ui->dlg.hits[hi].index == 0) tab0_y0 = ui->dlg.hits[hi].rect;
+                            else if (ui->dlg.hits[hi].kind == MZT_DHIT_TEXT_INPUT && ui->dlg.hits[hi].index == 1) in0_y0 = ui->dlg.hits[hi].rect;
+                            else if (ui->dlg.hits[hi].control == MZT_DHIT_BTN && strcmp(ui->dlg.hits[hi].label, "Add") == 0) {
+                                add0_y0 = ui->dlg.hits[hi].rect;
+                                add_disabled_empty = (ui->dlg.hits[hi].kind == MZT_DHIT_NONE);
+                            }
+                        }
+                        /* Scroll excluded list to 60 px and verify tab strip, subtitle, and input stay pinned inside body_rect with zero overlap. */
+                        ui->dlg.scroll_y = 60.0;
+                        bool scrolled_ok = has_def && add_disabled_empty && ui->dlg.max_scroll > 0.0 &&
+                                           mzt_ui_build_frame(ui, width, height, rst, rnd, &uf);
+                        gishur_box tab0_sc = {0}, in0_sc = {0}, add0_sc = {0};
+                        for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                            if (ui->dlg.hits[hi].kind == MZT_DHIT_TAB && ui->dlg.hits[hi].index == 0) tab0_sc = ui->dlg.hits[hi].rect;
+                            else if (ui->dlg.hits[hi].kind == MZT_DHIT_TEXT_INPUT && ui->dlg.hits[hi].index == 1) in0_sc = ui->dlg.hits[hi].rect;
+                            else if (ui->dlg.hits[hi].control == MZT_DHIT_BTN && strcmp(ui->dlg.hits[hi].label, "Add") == 0) add0_sc = ui->dlg.hits[hi].rect;
+                        }
+                        const gishur_box ebr = ui->dlg.body_rect;
+                        bool pinned_ok = scrolled_ok && ui->dlg.scroll_y > 0.0 &&
+                                         fabsf(tab0_sc.y - tab0_y0.y) < 0.5f &&
+                                         fabsf(in0_sc.y - in0_y0.y) < 0.5f &&
+                                         fabsf(add0_sc.y - add0_y0.y) < 0.5f &&
+                                         tab0_sc.y >= ebr.y - 0.5f &&
+                                         in0_sc.y >= ebr.y - 0.5f;
+                        /* Verify every clipped text command inside the dialog body stays within body_rect (text input clip intersection). */
+                        for (uint32_t ci = 0U; pinned_ok && ci < uf.count; ++ci) {
+                            const umber_command *cmd = &uf.commands[ci];
+                            if (cmd->kind == UMBER_TEXT && cmd->clip > 0U && cmd->clip <= uf.clip_count) {
+                                const int32_t *cl = &uf.clips[(size_t)(cmd->clip - 1U) * 4U];
+                                float cx0 = (float)cl[0];
+                                float cy0 = (float)cl[1];
+                                float cx1 = (float)(cl[0] + cl[2]);
+                                float cy1 = (float)(cl[1] + cl[3]);
+                                if (cx0 >= ui->dlg.card_rect.x - 1.0f &&
+                                    cx1 <= ui->dlg.card_rect.x + ui->dlg.card_rect.width + 1.0f &&
+                                    cy0 >= ui->dlg.card_rect.y - 1.0f &&
+                                    cy1 <= ui->dlg.card_rect.y + ui->dlg.card_rect.height + 1.0f) {
+                                    if (cy0 < ebr.y - 1.5f || cy1 > ebr.y + ebr.height + 1.5f) {
+                                        pinned_ok = false;
+                                    }
+                                }
+                            }
+                        }
+                        bool geom_ok = pinned_ok && ui->dlg.hit_count > 0;
                         const gishur_box ecr = ui->dlg.card_rect;
                         for (int hi = 0; geom_ok && hi < ui->dlg.hit_count; ++hi) {
                             const gishur_box ha = ui->dlg.hits[hi].rect;
@@ -8934,9 +8991,11 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                                 }
                             }
                         }
+                        ui->dlg.scroll_y = 0.0;
                         bool add_ok = false, rm_ok = false, reset_ok = false;
                         if (geom_ok) {
                             (void)p6_text_input_set_text(&ui->dlg.inputs[1], "backups/old");
+                            (void)mzt_ui_build_frame(ui, width, height, rst, rnd, &uf);
                             for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
                                 if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN &&
                                     strcmp(ui->dlg.hits[hi].label, "Add") == 0) {
@@ -8973,14 +9032,123 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                         }
                         if (!geom_ok || !add_ok || !rm_ok || !reset_ok) {
                             fprintf(stderr,
-                                    "smoke-layout: r5(10) Excluded dirs tab failed (geom=%d add=%d rm=%d reset=%d count=%zu)\n",
-                                    geom_ok ? 1 : 0, add_ok ? 1 : 0, rm_ok ? 1 : 0, reset_ok ? 1 : 0,
+                                    "smoke-layout: r5(10) Excluded dirs tab failed (pinned=%d geom=%d add=%d rm=%d reset=%d count=%zu)\n",
+                                    pinned_ok ? 1 : 0, geom_ok ? 1 : 0, add_ok ? 1 : 0, rm_ok ? 1 : 0, reset_ok ? 1 : 0,
                                     rst->scan_excluded_dir_count);
                             r5_ok = false;
                         }
                     }
                 }
                 mzt_dialogs_close(ui, NULL);
+            }
+
+            /* (10b) Conditional menu enablement, Settings queue_play_config controls, and ext context overrides */
+            if (r5_ok) {
+                mzt_ipc_state probe = *rst;
+                probe.scan_running = false;
+                bool en_scan_idle = !mzt_menu_action_enabled(ui, &probe, MZT_ACT_LIB_STOP_SCAN);
+                probe.scan_running = true;
+                bool en_scan_busy = mzt_menu_action_enabled(ui, &probe, MZT_ACT_LIB_STOP_SCAN);
+                probe.queue_total = 0;
+                bool en_q_empty = !mzt_menu_action_enabled(ui, &probe, MZT_ACT_QUEUE_CLEAR);
+                probe.queue_total = 3;
+                bool en_q_full = mzt_menu_action_enabled(ui, &probe, MZT_ACT_QUEUE_CLEAR);
+                probe.radio_active = false;
+                probe.radio_loading = false;
+                bool en_rad_off = !mzt_menu_action_enabled(ui, &probe, MZT_ACT_RADIO_STOP);
+                probe.radio_active = true;
+                bool en_rad_on = mzt_menu_action_enabled(ui, &probe, MZT_ACT_RADIO_STOP);
+                bool menu_en_ok = en_scan_idle && en_scan_busy && en_q_empty && en_q_full && en_rad_off && en_rad_on;
+
+                /* Settings sheet generic queue_play_config controls layout & bounds */
+                mzt_ui_set_sheet(ui, MZT_SHEET_SETTINGS, NULL);
+                bool sh_built = mzt_ui_build_frame(ui, width, height, rst, rnd, &uf);
+                gishur_box scard = {0}, qboxes[6] = {{0}}, repb = {0}, shufb = {0};
+                static const uint64_t qids[6] = {
+                    ID_SH_QPLAY_ITEMS_LBL, ID_SH_QPLAY_ITEMS_APPEND, ID_SH_QPLAY_ITEMS_REPLACE,
+                    ID_SH_QPLAY_COLL_LBL, ID_SH_QPLAY_COLL_REPLACE, ID_SH_QPLAY_COLL_APPEND
+                };
+                bool qplay_ok = sh_built &&
+                                mzt_find_box(&ui->last_sheet_gframe, ID_SH_CARD, &scard) &&
+                                mzt_find_box(&ui->last_sheet_gframe, ID_SH_REP_TRIG, &repb) &&
+                                mzt_find_box(&ui->last_sheet_gframe, ID_SH_SHUF_TRIG, &shufb);
+                for (int qi = 0; qplay_ok && qi < 6; ++qi) {
+                    if (!mzt_find_box(&ui->last_sheet_gframe, qids[qi], &qboxes[qi])) {
+                        qplay_ok = false;
+                        break;
+                    }
+                    if (qboxes[qi].x < scard.x - 0.5f || qboxes[qi].y < scard.y - 0.5f ||
+                        qboxes[qi].x + qboxes[qi].width > scard.x + scard.width + 0.5f ||
+                        qboxes[qi].y + qboxes[qi].height > scard.y + scard.height + 0.5f) {
+                        qplay_ok = false;
+                        break;
+                    }
+                    if ((qboxes[qi].x < repb.x + repb.width - 0.5f && qboxes[qi].x + qboxes[qi].width > repb.x + 0.5f &&
+                         qboxes[qi].y < repb.y + repb.height - 0.5f && qboxes[qi].y + qboxes[qi].height > repb.y + 0.5f) ||
+                        (qboxes[qi].x < shufb.x + shufb.width - 0.5f && qboxes[qi].x + qboxes[qi].width > shufb.x + 0.5f &&
+                         qboxes[qi].y < shufb.y + shufb.height - 0.5f && qboxes[qi].y + qboxes[qi].height > shufb.y + 0.5f)) {
+                        qplay_ok = false;
+                        break;
+                    }
+                    for (int qj = 0; qj < qi; ++qj) {
+                        if (qboxes[qi].x < qboxes[qj].x + qboxes[qj].width - 0.5f &&
+                            qboxes[qi].x + qboxes[qi].width > qboxes[qj].x + 0.5f &&
+                            qboxes[qi].y < qboxes[qj].y + qboxes[qj].height - 0.5f &&
+                            qboxes[qi].y + qboxes[qi].height > qboxes[qj].y + 0.5f) {
+                            qplay_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (qplay_ok) {
+                    send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT,
+                                      qboxes[2].x + 8.0f, qboxes[2].y + 8.0f, 1);
+                    send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT,
+                                      qboxes[5].x + 8.0f, qboxes[5].y + 8.0f, 1);
+                    qplay_ok = (strcmp(rst->queue_play_items, "replace") == 0 &&
+                                strcmp(rst->queue_play_collections, "append") == 0);
+                    /* Restore defaults */
+                    (void)mzt_ipc_queue_play_config_set(r5_ipc, "append", "replace");
+                }
+                mzt_ui_set_sheet(ui, MZT_SHEET_NONE, NULL);
+
+                /* Verify extension item right-click menu opposite-placement override labels */
+                mzt_ext_item ext_pair[2];
+                memset(ext_pair, 0, sizeof(ext_pair));
+                snprintf(ext_pair[0].kind, sizeof(ext_pair[0].kind), "album");
+                snprintf(ext_pair[0].title, sizeof(ext_pair[0].title), "Test Album");
+                snprintf(ext_pair[1].kind, sizeof(ext_pair[1].kind), "playlist");
+                snprintf(ext_pair[1].title, sizeof(ext_pair[1].title), "Test Playlist");
+                mzt_ipc_state ext_st = *rst;
+                snprintf(ext_st.queue_play_items, sizeof(ext_st.queue_play_items), "append");
+                snprintf(ext_st.queue_play_collections, sizeof(ext_st.queue_play_collections), "replace");
+                ext_st.ext_items = ext_pair;
+                ext_st.ext_item_count = 2U;
+
+                mzt_open_ext_item_ctx_menu(ui, 120.0f, 120.0f, &ext_st, 0);
+                bool album_alt_ok = false;
+                for (int ci = 0; ci < ui->ctx_menu.count; ++ci) {
+                    if (strcmp(ui->ctx_menu.items[ci].label, "Play (replace queue)") == 0) {
+                        album_alt_ok = true;
+                        break;
+                    }
+                }
+                mzt_open_ext_item_ctx_menu(ui, 120.0f, 120.0f, &ext_st, 1);
+                bool pl_alt_ok = false;
+                for (int ci = 0; ci < ui->ctx_menu.count; ++ci) {
+                    if (strcmp(ui->ctx_menu.items[ci].label, "Play (append to queue)") == 0) {
+                        pl_alt_ok = true;
+                        break;
+                    }
+                }
+                mzt_ctx_menu_close(ui);
+
+                if (!menu_en_ok || !qplay_ok || !album_alt_ok || !pl_alt_ok) {
+                    fprintf(stderr,
+                            "smoke-layout: r5(10b) polish checks failed (menu_en=%d qplay=%d album_alt=%d pl_alt=%d)\n",
+                            menu_en_ok ? 1 : 0, qplay_ok ? 1 : 0, album_alt_ok ? 1 : 0, pl_alt_ok ? 1 : 0);
+                    r5_ok = false;
+                }
             }
 
             /* (11 & 12) Track Info Cancel discards; OK commits, round-trips through DSL, and changes playback display */

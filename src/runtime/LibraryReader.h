@@ -83,6 +83,7 @@ public:
     ReadBudgets readBudgets() const;
     void setServiceRouting(std::shared_ptr<const ServiceRoutingTable> routing);
     std::shared_ptr<const ServiceRoutingTable> serviceRouting() const;
+    void setScanRunning(bool running);
 
     struct DirectoryRows {
         QStringList directories;

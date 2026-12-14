@@ -37,6 +37,7 @@
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 #include "mpd/MpdCatalogueSql.h"
+#include "scanner/DirectoryExclusion.h"
 
 #include <QDebug>
 #include <QDir>
@@ -1388,16 +1389,95 @@ std::string relativeDirectoryPrefix(std::string_view root, std::string_view dire
     return std::string(directory.substr(root == "/" ? 1 : root.size() + 1)) + '/';
 }
 
-bool hasDirectoryFiles(const Database &db, std::string_view directory, const DirectoryReadCancellation &cancel)
+struct ExcludedPathFilter {
+    muzaiten::scanner::DirectoryExclusionMatcher matcher;
+    const std::optional<std::vector<std::string>> *roots = nullptr;
+    std::unordered_map<std::string, bool> dirCache;
+
+    ExcludedPathFilter(const std::vector<std::string> *patterns,
+                       const std::optional<std::vector<std::string>> *enabledRoots)
+        : matcher(patterns ? *patterns : std::vector<std::string>{})
+        , roots(enabledRoots)
+    {
+    }
+
+    bool active() const noexcept { return !matcher.empty(); }
+
+    bool isDirExcluded(std::string_view dirPath)
+    {
+        if (matcher.empty()) return false;
+        std::string key(dirPath);
+        if (const auto it = dirCache.find(key); it != dirCache.end()) {
+            return it->second;
+        }
+        const bool excluded = matcher.matchesAbsolutePath(dirPath, roots ? *roots : std::nullopt, /*isFile=*/false);
+        dirCache.emplace(std::move(key), excluded);
+        return excluded;
+    }
+
+    bool isFileExcluded(std::string_view filePath)
+    {
+        if (matcher.empty()) return false;
+        const auto slash = filePath.rfind('/');
+        if (slash == std::string_view::npos) return false;
+        const std::string_view parent = slash == 0 ? std::string_view("/") : filePath.substr(0, slash);
+        return isDirExcluded(parent);
+    }
+
+    bool isPlacementDirExcluded(std::string_view absDirPath, std::string_view relDir)
+    {
+        if (matcher.empty()) return false;
+        if (roots && *roots) {
+            return isDirExcluded(absDirPath);
+        }
+        std::string key(absDirPath);
+        if (const auto it = dirCache.find(key); it != dirCache.end()) {
+            return it->second;
+        }
+        const bool excluded = matcher.matchesPathUnderRoot(relDir, /*isFile=*/false);
+        dirCache.emplace(std::move(key), excluded);
+        return excluded;
+    }
+
+    bool isPlacementFileExcluded(std::string_view absFilePath, std::string_view relFilePath)
+    {
+        if (matcher.empty()) return false;
+        if (roots && *roots) {
+            return isFileExcluded(absFilePath);
+        }
+        const auto slash = absFilePath.rfind('/');
+        const auto relSlash = relFilePath.rfind('/');
+        if (slash == std::string_view::npos || relSlash == std::string_view::npos) return false;
+        const std::string_view absParent = slash == 0 ? std::string_view("/") : absFilePath.substr(0, slash);
+        return isPlacementDirExcluded(absParent, relFilePath.substr(0, relSlash));
+    }
+};
+
+bool hasDirectoryFiles(const Database &db, std::string_view directory, const DirectoryReadCancellation &cancel,
+    ExcludedPathFilter &excluded)
 {
     return visitDirectoryRoots(db, directory, [&](RowId root, std::string_view path) {
         cancel.check();
         const auto prefix = relativeDirectoryPrefix(path, directory);
-        const auto sql = std::string("SELECT 1 FROM ops_file_placement p WHERE p.root=?1 AND ")
-            + std::string(eligiblePlacement);
-        if (prefix.empty()) return Query(db, sql + " LIMIT 1", root).next();
-        return Query(db, sql + " AND p.relative_path>=?2 AND p.relative_path<?3 LIMIT 1",
-            root, prefix, directoryEnd(prefix)).next();
+        if (!excluded.active()) {
+            const auto sql = std::string("SELECT 1 FROM ops_file_placement p WHERE p.root=?1 AND ")
+                + std::string(eligiblePlacement);
+            if (prefix.empty()) return Query(db, sql + " LIMIT 1", root).next();
+            return Query(db, sql + " AND p.relative_path>=?2 AND p.relative_path<?3 LIMIT 1",
+                root, prefix, directoryEnd(prefix)).next();
+        }
+        const auto sql = std::string("SELECT p.relative_path FROM ops_file_placement p WHERE p.root=?1 AND ")
+            + std::string(eligiblePlacement)
+            + (prefix.empty() ? "" : " AND p.relative_path>=?2 AND p.relative_path<?3");
+        auto rows = prefix.empty()
+            ? Query(db, sql, root)
+            : Query(db, sql, root, prefix, directoryEnd(prefix));
+        while (rows.next()) {
+            cancel.check();
+            const auto rel = rows.text(0);
+            if (!excluded.isPlacementFileExcluded(nativeFilePath(path, rel), rel)) return true;
+        }
+        return false;
     });
 }
 
@@ -1470,15 +1550,21 @@ DirectoryFileSql directoryFileSql(int version)
 }
 
 void visitImmediateDirectory(const Database &db, int version, std::string_view directory, const LocalDirectoryVisitor &visit,
-    const DirectoryReadCancellation &cancel)
+    const DirectoryReadCancellation &cancel, ExcludedPathFilter &excluded)
 {
+    if (excluded.active() && !directory.empty() && excluded.isDirExcluded(directory)) {
+        return;
+    }
     visitDirectoryRoots(db, directory, [&](RowId root, std::string_view rootPath) {
         cancel.check();
         const auto base = directoryPrefix(directory);
         if (rootPath.size() > directory.size()) {
-            if (Query(db, "SELECT 1 FROM ops_file_placement p WHERE p.root=?1 AND "
-                + std::string(eligiblePlacement) + " LIMIT 1", root).next()) {
-                visit.directory(rootPath.substr(0, rootPath.find('/', base.size())));
+            const auto child = rootPath.substr(0, rootPath.find('/', base.size()));
+            if (excluded.active() && excluded.isDirExcluded(child)) {
+                return false;
+            }
+            if (hasDirectoryFiles(db, rootPath, cancel, excluded)) {
+                visit.directory(child);
             }
             return false;
         }
@@ -1502,10 +1588,17 @@ void visitImmediateDirectory(const Database &db, int version, std::string_view d
                 const auto relative = rows.text(0);
                 const auto slash = relative.find('/', prefix.size());
                 if (slash == relative.npos) {
-                    visitDirectoryFile(rows, nativeFilePath(rootPath, relative), visit.file);
+                    const std::string fullFile = nativeFilePath(rootPath, relative);
+                    if (!excluded.isPlacementFileExcluded(fullFile, relative)) {
+                        visitDirectoryFile(rows, fullFile, visit.file);
+                    }
                     continue;
                 }
-                visit.directory(nativeFilePath(rootPath, relative.substr(0, slash)));
+                const std::string_view subRel = relative.substr(0, slash);
+                const std::string subAbs = nativeFilePath(rootPath, subRel);
+                if (!excluded.isPlacementDirExcluded(subAbs, subRel)) {
+                    visit.directory(subAbs);
+                }
                 after = directoryEnd(std::string(relative.substr(0, slash + 1)));
                 seek = true;
                 break;
@@ -1519,7 +1612,7 @@ void visitImmediateDirectory(const Database &db, int version, std::string_view d
 
 CoreResult<void> CoreStore::visitLocalDirectory(std::string_view directory,
     const std::optional<std::vector<std::string>> &enabledRoots, const LocalDirectoryVisitor &visit,
-    const std::function<bool()> &cancelled) const
+    const std::function<bool()> &cancelled, const std::vector<std::string> *excludedDirectories) const
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
@@ -1528,6 +1621,9 @@ CoreResult<void> CoreStore::visitLocalDirectory(std::string_view directory,
         if (!directory.empty()) checkScanPath(directory, true);
         DirectoryReadCancellation cancel(db->sql, cancelled);
         cancel.check();
+        const std::vector<std::string> *effectiveExcluded =
+            excludedDirectories ? excludedDirectories : m_scopedExcludedDirectories;
+        ExcludedPathFilter excluded(effectiveExcluded, &enabledRoots);
         if (directory.empty() && !enabledRoots) {
             // Without source configuration the virtual root lists the distinct
             // containing directories. This is a placement-only scan.
@@ -1540,8 +1636,12 @@ CoreResult<void> CoreStore::visitLocalDirectory(std::string_view directory,
                     const auto relative = rows.text(0);
                     const auto slash = relative.rfind('/');
                     const auto parent = relative.substr(0, slash == relative.npos ? 0 : slash);
-                    if (parents.emplace(parent).second)
-                        visit.directory(parent.empty() ? std::string(path) : nativeFilePath(path, parent));
+                    if (parents.emplace(parent).second) {
+                        const std::string fullParent = parent.empty() ? std::string(path) : nativeFilePath(path, parent);
+                        if (!excluded.isPlacementDirExcluded(fullParent, parent)) {
+                            visit.directory(fullParent);
+                        }
+                    }
                 }
                 return false;
             });
@@ -1552,13 +1652,13 @@ CoreResult<void> CoreStore::visitLocalDirectory(std::string_view directory,
         if (!enabledRoots || (!directory.empty() && std::ranges::any_of(*enabledRoots, [&](const auto &root) {
             return directory == root || directory.starts_with(directoryPrefix(root));
         }))) {
-            visitImmediateDirectory(db->sql, db->version, directory, visit, cancel);
+            visitImmediateDirectory(db->sql, db->version, directory, visit, cancel, excluded);
         } else {
             for (const auto &root : *enabledRoots) {
                 cancel.check();
                 if (directory.empty()) {
-                    if (hasDirectoryFiles(db->sql, root, cancel)) visit.directory(root);
-                } else if (root.starts_with(base) && hasDirectoryFiles(db->sql, root, cancel)) {
+                    if (hasDirectoryFiles(db->sql, root, cancel, excluded)) visit.directory(root);
+                } else if (root.starts_with(base) && hasDirectoryFiles(db->sql, root, cancel, excluded)) {
                     visit.directory(std::string_view(root).substr(0, root.find('/', base.size())));
                 }
             }
@@ -1780,7 +1880,8 @@ CoreResult<void> CoreStore::visitLocalFileRatings(std::span<const FilePlacementH
 
 CoreResult<void> CoreStore::visitLocalFileSummaries(const std::optional<std::vector<std::string>> &enabledRoots,
     const std::function<void(const LocalFileSummaryRow &)> &visit,
-    const std::function<bool()> &cancelled) const
+    const std::function<bool()> &cancelled,
+    const std::vector<std::string> *excludedDirectories) const
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
@@ -1789,6 +1890,10 @@ CoreResult<void> CoreStore::visitLocalFileSummaries(const std::optional<std::vec
         DirectoryReadCancellation cancel(db->sql, cancelled);
         cancel.check();
         if (enabledRoots && enabledRoots->empty()) return;
+
+        const std::vector<std::string> *effectiveExcluded =
+            excludedDirectories ? excludedDirectories : m_scopedExcludedDirectories;
+        ExcludedPathFilter excluded(effectiveExcluded, &enabledRoots);
 
         std::vector<std::string> prefixes;
         if (enabledRoots) {
@@ -1846,8 +1951,9 @@ CoreResult<void> CoreStore::visitLocalFileSummaries(const std::optional<std::vec
         std::optional<Query> fallbackCapture;
         while (rows.next()) {
             cancel.check();
-            const std::string fullPath = nativeFilePath(rows.text(5), rows.text(6));
-            if (!inScope(fullPath)) continue;
+            const auto relPath = rows.text(6);
+            const std::string fullPath = nativeFilePath(rows.text(5), relPath);
+            if (!inScope(fullPath) || excluded.isPlacementFileExcluded(fullPath, relPath)) continue;
 
             const ScanFileSignature signature{
                 rows.integer(2),
@@ -2996,7 +3102,8 @@ private:
 
 CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<std::string>> &enabledRoots,
     const std::function<void(LocalCatalogueFile)> &visit, const std::function<bool()> &cancelled,
-    LocalCatalogueReadOptions options) const
+    LocalCatalogueReadOptions options,
+    const std::vector<std::string> *excludedDirectories) const
 {
     return storeResult([&] {
         using namespace musicdata;
@@ -3006,6 +3113,9 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
         DirectoryReadCancellation cancel(db->sql, cancelled);
         cancel.check();
         if (enabledRoots && enabledRoots->empty()) return;
+        const std::vector<std::string> *effectiveExcluded =
+            excludedDirectories ? excludedDirectories : m_scopedExcludedDirectories;
+        ExcludedPathFilter excluded(effectiveExcluded, &enabledRoots);
         const auto &sql = db->sql;
         std::vector<std::string> prefixes;
         if (enabledRoots) {
@@ -3024,7 +3134,8 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
             LocalCatalogueMemberships::Text canonical;
             for (const auto &source : group.sources) {
                 const auto *address = std::get_if<LocalSourceAddress>(&source.address);
-                if (!address || address->managedPresent != true || !inScope(address->locator)) continue;
+                if (!address || address->managedPresent != true || !inScope(address->locator)
+                    || excluded.isFileExcluded(address->locator)) continue;
                 if (canonical.size == 0) canonical = memberships.retain(group.canonical);
                 const auto file = memberships.retain(source.accepted.id);
                 for (const auto &binding : source.accepted.bindings) {
@@ -3110,8 +3221,9 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
         std::unordered_map<std::string, bool> bareCache;
         while (rows.next()) {
             cancel.check();
-            auto path = nativeFilePath(rows.text(0), rows.text(1));
-            if (!inScope(path)) continue;
+            const auto relPath = rows.text(1);
+            auto path = nativeFilePath(rows.text(0), relPath);
+            if (!inScope(path) || excluded.isPlacementFileExcluded(path, relPath)) continue;
             LocalCatalogueFile file{std::move(path), std::string(rows.text(2)), std::string(rows.text(5)),
                 rows.integer(3), rows.integer(4), {}, {}, {}, {}, {}, false, {}};
             if (!rows.null(7)) {
