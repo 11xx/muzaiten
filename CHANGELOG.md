@@ -104,6 +104,11 @@
 
 ### Changed
 
+- Classic Settings saves preferences as you edit them. Appearance groups
+  Display and Layout, Queue owns playback placement and Autoplay, and
+  volume, repeat and shuffle stay in the player. Keyboard shortcuts,
+  audio, radio, resume, search, artwork and extension preferences use
+  the same controls from Settings and their menu shortcuts.
 - Group Classic dialog controls by task with clearer confirmations,
   playlist and match previews, file rating comparisons and explicit
   bit-perfect device actions.

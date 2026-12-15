@@ -162,13 +162,25 @@ and are not restored after restart.
 
 Use `Ctrl+,` to open Preferences & layout. Type a setting in **Find a
 setting** (`Ctrl+F`), use the arrow keys to choose a result and press
-`Enter`. `Ctrl+Tab` and `Ctrl+Shift+Tab` move between categories. In
-Appearance, preview a color scheme, row height and cover column, then use
-**Apply** or **Cancel**. **Reset** previews the Classic defaults for this
-category. Volume, repeat, shuffle and queue choices take effect immediately.
-In Audio output, **Take over** and **Release** act on the displayed device
-immediately. **Cancel** discards the profile draft and leaves those device
-actions in effect.
+`Enter`. `Ctrl+Tab` and `Ctrl+Shift+Tab` move between categories.
+
+Choose a switch, option or stepper to change it immediately. Press
+`Enter` or leave a text field to commit a valid edit. `Escape` cancels
+an unfinished edit. Closing Settings keeps completed changes.
+
+- **Appearance > Display** controls the color scheme, track row height,
+  cover column, player bar position and long text in Track Info.
+  **Reset appearance** restores these controls to the Classic defaults.
+- **Appearance > Layout** contains workspace presets, skins, bar visibility,
+  the Album and Rating columns and the position of the current tab.
+  Use **Panel order** for Library panes and **Shortcuts** for traversal.
+- **Queue** controls how Play handles tracks, albums, playlists and mixes,
+  plus Autoplay and its source. Adjust volume, repeat and shuffle in the player.
+- **Audio output** applies profile changes to playback. **Take over** and
+  **Release** act on the displayed device only when you press them.
+- **Audio analysis** remembers the power choice for the next analysis job.
+  Starting analysis, setting a provider executable and checking the provider
+  are separate actions.
 
 - The artist sidebar shows a loading message during its first read. If the
   read fails, the sidebar displays the error. A completed empty listing shows

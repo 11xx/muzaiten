@@ -538,7 +538,7 @@ declared action, **Copy credentials...** to copy an active account's registered
 credentials between storage backends, or **Preferences...** (also available as
 the **Preferences** button in the detail action bar for extensions that declare
 preferences) to edit extension-global `bool`, `choice`, `int`, and `text`
-preferences with inline validation, **Save**, **Reset to defaults**, and helper
+preferences with inline validation, automatic saving, **Reset to defaults**, and helper
 restart notices. See [Extension preferences](extensions.md#extension-preferences).
 
 ## Library and queue workflows
@@ -654,14 +654,17 @@ to print it. The limit is 63 UTF-8 bytes. A blank field restores
 `yyyy-MM-dd HH:mm`.
 
 Space opens the list, arrow keys move through choices and Enter selects.
-Tab switches between the list and the date field. **OK** saves the choice
-in the workspace. **Cancel** discards the draft. Use **View > Save layout
-to config...** to write the settings to the layout file.
+Tab switches between the list and the date field. The metadata choice takes
+effect immediately. Enter or leaving the date field saves a valid format.
+Escape cancels the unfinished date edit. Use **View > Save layout to
+config...** to write the workspace settings to the layout file.
 
 ## Scrobblers and dialogs
 
 **Settings > Preferences & layout** (`Ctrl+,`) opens the Classic settings
-window. Search by category or setting name, including `take over`,
+window. **Appearance** groups the **Display** and **Layout** tabs.
+**Queue** groups playback placement and Autoplay. Changes take effect in the
+open window. Search by category or setting name, including `take over`,
 `threshold`, or `history`. The sidebar and menu shortcuts share the same
 editors and the same runtime state. **Scrobbling** keeps **Listening
 history** and **Scrobblers** together. The built-in services show their
@@ -812,9 +815,9 @@ If another action in the same scope owns a shortcut, **Keep** leaves it there.
 **Reassign** transfers only that shortcut. A single key cannot also start a
 chord in the same scope. A local shortcut cannot take a key used by Navigation.
 **Reset to preset** restores the selected action. **Restore Queue defaults**,
-for example, restores the whole Queue scope. **Save** applies the draft and
-writes `keybindings.dsl`. If saving fails, the dialog keeps the draft for retry.
-**Cancel** discards it. In the demo, Save applies changes in memory only.
+for example, restores the whole Queue scope. Each completed change writes
+`keybindings.dsl` immediately. If storage fails, the previous bindings
+stay active and the editor reports the error. Demo edits stay in memory.
 
 The regular and compact menus and row context menus show shortcuts for the
 focused pane. A hint describes the command after you dismiss the menu. For
@@ -854,7 +857,7 @@ An explicit `focus-order` in the `[library]` section of `keybindings.dsl`
 takes precedence, even when the list matches the original order. This
 includes an order imported from `mainPanel.focusOrder`. Both editors show
 which order is active. To follow the layout again, choose **Follow Panel
-Order** on the Library tab of **Settings > Keybindings...** and save. You
+Order** on the Library tab of **Settings > Keybindings...**. You
 can also write `focus-order auto` or remove the line. Other bindings stay
 intact. Changing panel positions preserves an explicit keyboard order.
 

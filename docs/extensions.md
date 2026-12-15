@@ -453,8 +453,10 @@ extension declares settings, choose **Preferences** in its detail bar or
 while the extension is disabled. Opening the editor does not start the helper.
 
 Switches, choices, whole numbers and short text fields reflect the extension's
-[declared settings](extension-protocol.md). **Save** stores changes locally for
-all accounts of this extension. **Reset to defaults** removes the overrides.
+[declared settings](extension-protocol.md). Switches, choices and number
+steps save immediately. Press Enter or leave a text or number field to save
+a valid edit. Escape cancels an unfinished edit. Preferences apply to all
+accounts of this extension. **Reset to defaults** removes the overrides.
 When **Restart required** appears, the new values take effect at the helper's
 next start. Playback continues uninterrupted.
 
