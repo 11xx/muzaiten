@@ -578,6 +578,7 @@ private:
     QJsonObject handleHistoryForgetBehavior(const QJsonObject &args);
     QJsonObject handleScrobblersStatus();
     QJsonObject handleScrobblersSetOffline(const QJsonObject &args);
+    QJsonObject handleScrobblersSetThreshold(const QJsonObject &args);
     QJsonObject handleScrobblerCredentialAction(const QJsonObject &args);
     QJsonObject handleScrobblerRetryPending(const QJsonObject &args);
     QJsonObject handleScrobblerClearBacklog(const QJsonObject &args);

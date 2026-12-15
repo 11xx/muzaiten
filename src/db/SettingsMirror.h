@@ -22,6 +22,11 @@ public:
     QString setting(const QString &key, const QString &fallback = {}) const;
     QStringList settingKeys(const QString &prefix = {}) const;
     bool setSetting(const QString &key, const QString &value);
+    // Persists one setting durably on the writer thread before updating the
+    // mirror cache. On failure, neither the cache nor the pending queue changes.
+    void persistSetting(const QString &key, const QString &value,
+                        QObject *context = nullptr,
+                        std::function<void(bool, QString)> done = {});
     bool removeSetting(const QString &key);
     Async::Revision revision() const;
     Async::Revision persistedRevision() const;

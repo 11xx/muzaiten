@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -33,6 +34,7 @@
 #include "search/SearchRecord.h"
 
 class Database;
+class QObject;
 class SettingsMirror;
 
 // One library track offered to the radio recommender (Stage 1). Deliberately
@@ -243,6 +245,9 @@ public:
     QString setting(const QString &key, const QString &fallback = {}) const;
     QStringList settingKeys(const QString &prefix) const;
     bool setSetting(const QString &key, const QString &value);
+    void persistSetting(const QString &key, const QString &value,
+                        QObject *context = nullptr,
+                        std::function<void(bool, QString)> done = {});
     bool removeSetting(const QString &key);
     std::vector<std::string> effectiveExcludedDirectories() const;
     QVector<LinkRoot> linkRoots() const;

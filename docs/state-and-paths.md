@@ -51,9 +51,11 @@ Native scrobbler sessions use this profile’s keyring, vault or process memory.
 The library’s `scrobbler_session_routes` table records the selected backend
 and slot identity for each destination. The table contains routing metadata.
 A retained legacy row has authority only while the destination has never
-been moved or disconnected. Last.fm application credentials have their own
-settings. Portable MZT, MHM and MLB files carry no scrobbler sessions or
-storage routes.
+been moved or disconnected. Last.fm application credentials and the active
+listen threshold policy (`scrobble.threshold` in `app_settings`, storing
+`scrobble_percent` and `scrobble_min_secs` atomically) have their own local
+settings. Portable MZT, MHM and MLB files carry no scrobbler sessions,
+threshold settings or storage routes.
 
 An explicitly selected isolated generation stores listening history in
 `data/generations/<gen>/history.sqlite`. Its upload backlog and backfill

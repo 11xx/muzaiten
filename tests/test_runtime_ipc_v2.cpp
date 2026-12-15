@@ -46,6 +46,7 @@
 #include <QProcessEnvironment>
 #include <QScopeGuard>
 #include <QSqlDatabase>
+#include <QSqlError>
 #include <QSqlQuery>
 #include <QStandardPaths>
 #include <QTcpServer>
@@ -947,6 +948,7 @@ private slots:
     void extensionArtworkItemFetchSelfHealCatalogueSubjectAndCacheClear();
     void artworkCacheClearToleratesUnknownMethod();
     void extensionSettingsIpcContract();
+    void scrobbleThresholdIpcAndPersistence();
     void largeCommentPlaylistPagingAndRestartPreservation();
     void idleMemoryTrimDisarmsWhenIdleAndPreservesBrowseAndSearch();
 };
@@ -13657,6 +13659,164 @@ void RuntimeIpcV2Test::idleMemoryTrimDisarmsWhenIdleAndPreservesBrowseAndSearch(
     client.close();
     runtime.shutdown();
     QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+}
+
+void RuntimeIpcV2Test::scrobbleThresholdIpcAndPersistence()
+{
+    using namespace Qt::StringLiterals;
+
+    RuntimeFixture fx;
+    QVERIFY(fx.seed());
+    QVERIFY(fx.start());
+
+    JsonIpcClient admin;
+    QVERIFY(admin.connectTo(fx.socketPath));
+    const QJsonObject hello = admin.request(u"hello"_s, {
+        {u"client_id"_s, u"threshold-admin"_s},
+        {u"access_tier"_s, u"admin"_s},
+    });
+    QVERIFY(hello.value(u"ok"_s).toBool());
+    QVERIFY(hello.value(u"v2_capabilities"_s).toArray().contains(u"scrobble-threshold"_s));
+
+    JsonIpcClient semantic;
+    QVERIFY(semantic.connectTo(fx.socketPath));
+    QVERIFY(semantic.request(u"hello"_s, {
+        {u"client_id"_s, u"threshold-semantic"_s},
+        {u"access_tier"_s, u"semantic"_s},
+    }).value(u"ok"_s).toBool());
+
+    JsonIpcClient subscriber;
+    QVERIFY(subscriber.connectTo(fx.socketPath));
+    QVERIFY(subscriber.request(u"subscribe"_s, {
+        {u"domains"_s, QJsonArray{u"scrobble"_s}},
+    }).value(u"ok"_s).toBool());
+
+    // 1. Default policy is 50% / 240s.
+    const QJsonObject st0 = admin.request(u"scrobblers-status"_s);
+    QVERIFY(st0.value(u"ok"_s).toBool());
+    QCOMPARE(st0.value(u"scrobble_percent"_s).toInt(), 50);
+    QCOMPARE(st0.value(u"scrobble_min_secs"_s).toInt(), 240);
+
+    // 2. Non-admin client is refused (administrative command).
+    const QJsonObject denied = semantic.request(u"scrobblers-set-threshold"_s, {
+        {u"scrobble_percent"_s, 75},
+        {u"scrobble_min_secs"_s, 120},
+    });
+    QCOMPARE(denied.value(u"ok"_s).toBool(), false);
+    QVERIFY(!denied.value(u"error"_s).toString().isEmpty());
+
+    // 3. Invalid arguments (missing, non-integral, wrong type, out-of-range) are rejected.
+    subscriber.clearEvents();
+    const QVector<QJsonObject> invalidRequests = {
+        {},
+        {{u"scrobble_percent"_s, 50}},
+        {{u"scrobble_min_secs"_s, 240}},
+        {{u"scrobble_percent"_s, 0}, {u"scrobble_min_secs"_s, 240}},
+        {{u"scrobble_percent"_s, -1}, {u"scrobble_min_secs"_s, 240}},
+        {{u"scrobble_percent"_s, 101}, {u"scrobble_min_secs"_s, 240}},
+        {{u"scrobble_percent"_s, 50}, {u"scrobble_min_secs"_s, 0}},
+        {{u"scrobble_percent"_s, 50}, {u"scrobble_min_secs"_s, -5}},
+        {{u"scrobble_percent"_s, 50}, {u"scrobble_min_secs"_s, 3601}},
+        {{u"scrobble_percent"_s, 50.5}, {u"scrobble_min_secs"_s, 240}},
+        {{u"scrobble_percent"_s, 50}, {u"scrobble_min_secs"_s, 240.25}},
+        {{u"scrobble_percent"_s, u"50"_s}, {u"scrobble_min_secs"_s, 240}},
+        {{u"scrobble_percent"_s, true}, {u"scrobble_min_secs"_s, 240}},
+    };
+    for (const QJsonObject &bad : invalidRequests) {
+        const QJsonObject rep = admin.request(u"scrobblers-set-threshold"_s, bad);
+        QCOMPARE(rep.value(u"ok"_s).toBool(), false);
+        QCOMPARE(rep.value(u"code"_s).toString(), u"invalid-request"_s);
+        QVERIFY(!rep.value(u"error"_s).toString().contains(QChar(0x2014)));
+    }
+    const QJsonObject stAfterBad = admin.request(u"scrobblers-status"_s);
+    QCOMPARE(stAfterBad.value(u"scrobble_percent"_s).toInt(), 50);
+    QCOMPARE(stAfterBad.value(u"scrobble_min_secs"_s).toInt(), 240);
+    QVERIFY(subscriber.events().isEmpty());
+
+    // 4. Valid edit persists atomically, echoes values, updates status, and publishes domain event.
+    const QJsonObject setRep = admin.request(u"scrobblers-set-threshold"_s, {
+        {u"scrobble_percent"_s, 75},
+        {u"scrobble_min_secs"_s, 120},
+    });
+    QVERIFY2(setRep.value(u"ok"_s).toBool(),
+             qPrintable(QJsonDocument(setRep).toJson(QJsonDocument::Compact)));
+    QCOMPARE(setRep.value(u"scrobble_percent"_s).toInt(), 75);
+    QCOMPARE(setRep.value(u"scrobble_min_secs"_s).toInt(), 120);
+    QVERIFY(subscriber.waitForEvent([](const QJsonObject &ev) {
+        return ev.value(u"domain"_s) == QLatin1String("scrobble")
+            && ev.value(u"scrobble_percent"_s).toInt() == 75
+            && ev.value(u"scrobble_min_secs"_s).toInt() == 120;
+    }));
+    const QJsonObject st1 = admin.request(u"scrobblers-status"_s);
+    QCOMPARE(st1.value(u"scrobble_percent"_s).toInt(), 75);
+    QCOMPARE(st1.value(u"scrobble_min_secs"_s).toInt(), 120);
+
+    // 5. Persistence failure reports storage-error without mutating live status or emitting events.
+    subscriber.clearEvents();
+    {
+        const QString connName = u"threshold-lock-holder"_s;
+        {
+            QSqlDatabase lockDb = QSqlDatabase::addDatabase(u"QSQLITE"_s, connName);
+            lockDb.setDatabaseName(QDir(fx.dataDir).filePath(u"library.sqlite"_s));
+            QVERIFY(lockDb.open());
+            QSqlQuery lockQuery(lockDb);
+            QVERIFY2(lockQuery.exec(u"BEGIN EXCLUSIVE"_s), qPrintable(lockQuery.lastError().text()));
+
+            const QJsonObject failedRep = admin.request(u"scrobblers-set-threshold"_s, {
+                {u"scrobble_percent"_s, 30},
+                {u"scrobble_min_secs"_s, 60},
+            }, 12000);
+            QCOMPARE(failedRep.value(u"ok"_s).toBool(), false);
+            QCOMPARE(failedRep.value(u"code"_s).toString(), u"storage-error"_s);
+            QVERIFY(!failedRep.value(u"error"_s).toString().contains(QChar(0x2014)));
+
+            QVERIFY(lockQuery.exec(u"ROLLBACK"_s));
+            lockDb.close();
+        }
+        QSqlDatabase::removeDatabase(connName);
+    }
+    const QJsonObject stAfterFail = admin.request(u"scrobblers-status"_s);
+    QCOMPARE(stAfterFail.value(u"scrobble_percent"_s).toInt(), 75);
+    QCOMPARE(stAfterFail.value(u"scrobble_min_secs"_s).toInt(), 120);
+    QVERIFY(subscriber.events().isEmpty());
+
+    // 6. Restart runtime on same isolated profile: persisted values survive cleanly.
+    admin.close();
+    semantic.close();
+    subscriber.close();
+    fx.stop();
+
+    QVERIFY(fx.start());
+    JsonIpcClient afterRestart;
+    QVERIFY(afterRestart.connectTo(fx.socketPath));
+    QVERIFY(afterRestart.request(u"hello"_s, {
+        {u"client_id"_s, u"threshold-after-restart"_s},
+        {u"access_tier"_s, u"admin"_s},
+    }).value(u"ok"_s).toBool());
+    const QJsonObject stRestart = afterRestart.request(u"scrobblers-status"_s);
+    QVERIFY(stRestart.value(u"ok"_s).toBool());
+    QCOMPARE(stRestart.value(u"scrobble_percent"_s).toInt(), 75);
+    QCOMPARE(stRestart.value(u"scrobble_min_secs"_s).toInt(), 120);
+
+    // Boundaries 1/1 and 100/3600 succeed after recovery.
+    const QJsonObject minRep = afterRestart.request(u"scrobblers-set-threshold"_s, {
+        {u"scrobble_percent"_s, 1},
+        {u"scrobble_min_secs"_s, 1},
+    });
+    QVERIFY(minRep.value(u"ok"_s).toBool());
+    QCOMPARE(minRep.value(u"scrobble_percent"_s).toInt(), 1);
+    QCOMPARE(minRep.value(u"scrobble_min_secs"_s).toInt(), 1);
+
+    const QJsonObject maxRep = afterRestart.request(u"scrobblers-set-threshold"_s, {
+        {u"scrobble_percent"_s, 100},
+        {u"scrobble_min_secs"_s, 3600},
+    });
+    QVERIFY(maxRep.value(u"ok"_s).toBool());
+    QCOMPARE(maxRep.value(u"scrobble_percent"_s).toInt(), 100);
+    QCOMPARE(maxRep.value(u"scrobble_min_secs"_s).toInt(), 3600);
+
+    afterRestart.close();
+    fx.stop();
 }
 
 QTEST_GUILESS_MAIN(RuntimeIpcV2Test)

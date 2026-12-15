@@ -2479,6 +2479,10 @@ void stageDeliveryContinuity(const Capture &source, const LegacyPreparation &req
     };
     ScrobbleDestinationConfig::save(saveSetting, ScrobbleDestinationConfig::load(setting));
     saveSetting(QStringLiteral("scrobble.offline"), setting(QStringLiteral("scrobble.offline")));
+    const QString threshold = setting(QStringLiteral("scrobble.threshold"));
+    if (!threshold.isEmpty()) {
+        saveSetting(QStringLiteral("scrobble.threshold"), threshold);
+    }
     runtime.exec("CREATE TABLE IF NOT EXISTS scrobbler_session_routes("
                  "id TEXT PRIMARY KEY, backend TEXT NOT NULL, slot TEXT NOT NULL, account TEXT NOT NULL)");
     if (Query(library, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scrobbler_session_routes'").next()) {

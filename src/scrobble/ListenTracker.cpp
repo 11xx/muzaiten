@@ -1,12 +1,35 @@
 #include "scrobble/ListenTracker.h"
 
 #include <QDateTime>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
 
 #include <algorithm>
+#include <cmath>
 
 namespace {
-constexpr qint64 maxRequiredListenMs = 4 * 60 * 1000;
+
+constexpr int kThresholdDocumentVersion = 1;
+
+bool parseStrictIntegralRange(const QJsonObject &obj, QLatin1String key, int minVal, int maxVal, int &out)
+{
+    const QJsonValue value = obj.value(key);
+    if (!value.isDouble()) {
+        return false;
+    }
+    const double number = value.toDouble();
+    if (!std::isfinite(number) || std::floor(number) != number) {
+        return false;
+    }
+    if (number < static_cast<double>(minVal) || number > static_cast<double>(maxVal)) {
+        return false;
+    }
+    out = static_cast<int>(number);
+    return true;
 }
+
+} // namespace
 
 ListenTracker::ListenTracker(QObject *parent)
     : QObject(parent)
@@ -16,14 +39,98 @@ ListenTracker::ListenTracker(QObject *parent)
     connect(m_progressTimer, &QTimer::timeout, this, &ListenTracker::checkListenProgress);
 }
 
+QString ListenTracker::thresholdSettingKey()
+{
+    return QStringLiteral("scrobble.threshold");
+}
+
+std::optional<ListenTracker::Policy> ListenTracker::policyFromJson(const QString &json)
+{
+    if (json.trimmed().isEmpty()) {
+        return std::nullopt;
+    }
+    QJsonParseError parseError;
+    const QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
+        return std::nullopt;
+    }
+    const QJsonObject obj = doc.object();
+    Policy parsed;
+    if (!parseStrictIntegralRange(obj, QLatin1String("scrobble_percent"),
+                                  Policy::kMinPercent, Policy::kMaxPercent, parsed.percent)
+        || !parseStrictIntegralRange(obj, QLatin1String("scrobble_min_secs"),
+                                     Policy::kMinSeconds, Policy::kMaxSeconds, parsed.minSecs)) {
+        return std::nullopt;
+    }
+    return parsed;
+}
+
+QString ListenTracker::policyToJson(Policy policy)
+{
+    if (!policy.isValid()) {
+        policy = Policy{};
+    }
+    const QJsonObject obj{
+        {QStringLiteral("version"), kThresholdDocumentVersion},
+        {QStringLiteral("scrobble_percent"), policy.percent},
+        {QStringLiteral("scrobble_min_secs"), policy.minSecs},
+    };
+    return QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+}
+
+ListenTracker::Policy ListenTracker::loadPolicy(const QString &json)
+{
+    return policyFromJson(json).value_or(Policy{});
+}
+
+qint64 ListenTracker::requiredListenMs(qint64 durationMs, Policy policy) noexcept
+{
+    if (!policy.isValid()) {
+        policy = Policy{};
+    }
+    const qint64 capMs = static_cast<qint64>(policy.minSecs) * 1000;
+    if (durationMs <= 0) {
+        return capMs;
+    }
+    const qint64 percentMs = (durationMs / 100) * policy.percent
+        + ((durationMs % 100) * policy.percent) / 100;
+    return std::min(percentMs, capMs);
+}
+
+bool ListenTracker::setPolicy(Policy policy)
+{
+    if (!policy.isValid()) {
+        return false;
+    }
+    m_policy = policy;
+    return true;
+}
+
+bool ListenTracker::setThreshold(int percent, int minSecs)
+{
+    return setPolicy(Policy{percent, minSecs});
+}
+
+bool ListenTracker::isTrackingTrack(const Track &track) const
+{
+    if (!m_hasCurrentTrack || m_currentTrack.path.isEmpty() || m_currentTrack.path != track.path) {
+        return false;
+    }
+    if (!m_currentTrack.queueOccurrenceId.isEmpty() && !track.queueOccurrenceId.isEmpty()) {
+        return m_currentTrack.queueOccurrenceId == track.queueOccurrenceId;
+    }
+    return true;
+}
+
 void ListenTracker::trackStarted(const Track &track)
 {
     m_currentTrack = track;
     m_hasCurrentTrack = true;
     m_playing = true;
     m_listenReached = false;
+    m_activePolicy = m_policy;
     m_startedAtSecs = QDateTime::currentSecsSinceEpoch();
-    m_requiredMs = requiredListenMs(track);
+    m_requiredMs = requiredListenMs(track, m_activePolicy);
     m_accumulatedMs = 0;
     m_segmentTimer.restart();
     m_progressTimer->start();
@@ -31,16 +138,30 @@ void ListenTracker::trackStarted(const Track &track)
 
 void ListenTracker::resumeTrack(const Track &track, qint64 elapsedMs, bool playing)
 {
+    resumeTrack(track, elapsedMs, playing, ResumeState{});
+}
+
+void ListenTracker::resumeTrack(const Track &track, qint64 elapsedMs, bool playing, const ResumeState &state)
+{
+    const bool sameActivePlay = isTrackingTrack(track);
+    const bool wasReached = state.alreadyReached || (sameActivePlay && m_listenReached);
+    if (state.policy && state.policy->isValid()) {
+        m_activePolicy = *state.policy;
+    } else if (!sameActivePlay) {
+        m_activePolicy = m_policy;
+    }
+
     m_currentTrack = track;
     m_hasCurrentTrack = true;
     m_playing = playing;
-    m_requiredMs = requiredListenMs(track);
+    m_requiredMs = requiredListenMs(track, m_activePolicy);
     m_accumulatedMs = std::max<qint64>(0, elapsedMs);
     // Anchor the timestamp to when the track originally began so the listen
     // reports the real start time.
     m_startedAtSecs = QDateTime::currentSecsSinceEpoch() - m_accumulatedMs / 1000;
-    // If we already passed the threshold assume the prior session recorded it.
-    m_listenReached = (m_accumulatedMs >= m_requiredMs);
+    // If we already passed the threshold or the prior session recorded the
+    // listen under its frozen policy, do not emit a duplicate listen.
+    m_listenReached = wasReached || (m_accumulatedMs >= m_requiredMs);
     m_segmentTimer.restart();
 
     if (m_playing && !m_listenReached) {
@@ -86,7 +207,7 @@ void ListenTracker::updateDuration(qint64 durationMs, bool accountProvenance,
     if (accountProvenance && hadNoPublicDuration && m_currentTrack.isPublicExtensionListing()) {
         m_currentTrack.markAccountDisplayField(Track::AccountDisplayDuration, supplierExtension, supplierAccount);
     }
-    m_requiredMs = requiredListenMs(m_currentTrack);
+    m_requiredMs = requiredListenMs(m_currentTrack, m_activePolicy);
     checkListenProgress();
 }
 
@@ -103,13 +224,10 @@ void ListenTracker::checkListenProgress()
     }
 }
 
-qint64 ListenTracker::requiredListenMs(const Track &track) const
+qint64 ListenTracker::requiredListenMs(const Track &track, Policy policy) const
 {
     const qint64 durationMs = track.persistedDisplayFields(Track::Destination::Private).durationMs;
-    if (durationMs <= 0) {
-        return maxRequiredListenMs;
-    }
-    return std::min(durationMs / 2, maxRequiredListenMs);
+    return requiredListenMs(durationMs, policy);
 }
 
 qint64 ListenTracker::playedMs() const

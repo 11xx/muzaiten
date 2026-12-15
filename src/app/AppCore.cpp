@@ -848,7 +848,16 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     if (!scanner) m_mpris->setDatabase(m_database.get());
 
     m_listenTracker = new ListenTracker(this);
+    m_scrobbleThreshold = ListenTracker::loadPolicy(
+        scrobbleSettings().setting(ListenTracker::thresholdSettingKey()));
+    m_listenTracker->setPolicy(m_scrobbleThreshold);
+    if (m_playbackStateKeeper) {
+        m_playbackStateKeeper->setListenTracker(m_listenTracker);
+    }
     connect(m_listenTracker, &ListenTracker::listenReached, this, [this](const Track &track, qint64 startedAtSecs) {
+        if (m_playbackStateKeeper) {
+            m_playbackStateKeeper->schedule(true);
+        }
         // Only destinations enabled at this moment are owed the listen; one
         // enabled later must not inherit history it never saw.
         const ScrobbleDestinationSet destinations = scrobbleDestinations();
@@ -2629,6 +2638,44 @@ bool AppCore::scrobbleOffline() const
     return scrobbleSettings().setting(QStringLiteral("scrobble.offline"), QStringLiteral("false")) == QStringLiteral("true");
 }
 
+ListenTracker::Policy AppCore::scrobbleThreshold() const
+{
+    return m_scrobbleThreshold;
+}
+
+void AppCore::persistScrobbleThreshold(ListenTracker::Policy policy, QObject *context,
+                                       std::function<void(bool, QString)> done)
+{
+    const bool hasContext = context != nullptr;
+    const QPointer<QObject> target(context);
+    auto finish = [hasContext, target, done = std::move(done)](bool ok, QString error) mutable {
+        if (!done) return;
+        if (hasContext && !target) return;
+        done(ok, std::move(error));
+    };
+    if (!policy.isValid()) {
+        finish(false, QStringLiteral("Invalid scrobble threshold."));
+        return;
+    }
+    if (m_shutdownStarted) {
+        finish(false, QStringLiteral("Runtime is shutting down."));
+        return;
+    }
+    scrobbleSettings().persistSetting(
+        ListenTracker::thresholdSettingKey(),
+        ListenTracker::policyToJson(policy),
+        this,
+        [this, policy, finish = std::move(finish)](bool ok, QString error) mutable {
+            if (ok) {
+                m_scrobbleThreshold = policy;
+                if (m_listenTracker) {
+                    m_listenTracker->setPolicy(policy);
+                }
+            }
+            finish(ok, std::move(error));
+        });
+}
+
 bool AppCore::isQuitting() const
 {
     return m_quitting;
@@ -3679,7 +3726,13 @@ void AppCore::resumeScrobblers(const Track &track, qint64 elapsedMs, bool playin
 {
     m_playingListenId.clear();
     m_acceptedPlayingListenId.clear();
-    m_listenTracker->resumeTrack(track, elapsedMs, playing);
+    if (const auto restored = m_playbackStateKeeper
+            ? m_playbackStateKeeper->takeRestoredListenState(track)
+            : std::nullopt) {
+        m_listenTracker->resumeTrack(track, elapsedMs, playing, *restored);
+    } else {
+        m_listenTracker->resumeTrack(track, elapsedMs, playing);
+    }
     m_playEventRecorder->resumeTrack(track, elapsedMs, playing, QStringLiteral("resume"));
     m_listenBrainzHub->resumeTrack(track, elapsedMs, playing);
     QMetaObject::invokeMethod(m_lastFmScrobbler, "resumeTrack", Qt::QueuedConnection,

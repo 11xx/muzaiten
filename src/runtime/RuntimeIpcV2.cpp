@@ -1784,6 +1784,7 @@ QJsonArray RuntimeIpcV2::v2Capabilities()
         QStringLiteral("history"),
         QStringLiteral("history-local-scrobbles"),
         QStringLiteral("scrobble"),
+        QStringLiteral("scrobble-threshold"),
         QStringLiteral("ratings"),
         QStringLiteral("extensions-catalogue"),
         QStringLiteral("extensions-signin"),
@@ -3327,6 +3328,7 @@ std::optional<QJsonObject> RuntimeIpcV2::dispatch(const QString &command, const 
     if (command == QLatin1String("history-forget-behavior")) return handleHistoryForgetBehavior(args);
     if (command == QLatin1String("scrobblers-status")) return handleScrobblersStatus();
     if (command == QLatin1String("scrobblers-set-offline")) return handleScrobblersSetOffline(args);
+    if (command == QLatin1String("scrobblers-set-threshold")) return handleScrobblersSetThreshold(args);
     if (command == QLatin1String("scrobbler-retry-pending")) return handleScrobblerRetryPending(args);
     if (command == QLatin1String("scrobbler-clear-backlog")) return handleScrobblerClearBacklog(args);
     if (command == QLatin1String("scrobbler-set-enabled")) return handleScrobblerSetEnabled(args);
@@ -14857,10 +14859,11 @@ QJsonObject RuntimeIpcV2::handleScrobblersStatus()
                 arr.append(serializeScrobbleDestination(
                     d, res.value->pending.value(d.id, 0), res.value->sent.value(d.id, 0), offline));
             }
+            const ListenTracker::Policy threshold = m_core.scrobbleThreshold();
             reply({
                 {QStringLiteral("offline"), offline},
-                {QStringLiteral("scrobble_percent"), 50},
-                {QStringLiteral("scrobble_min_secs"), 240},
+                {QStringLiteral("scrobble_percent"), threshold.percent},
+                {QStringLiteral("scrobble_min_secs"), threshold.minSecs},
                 {QStringLiteral("destinations"), arr},
                 {QStringLiteral("backfill"), backfill},
             });
@@ -14879,6 +14882,62 @@ QJsonObject RuntimeIpcV2::handleScrobblersSetOffline(const QJsonObject &args)
         {QStringLiteral("offline"), m_core.scrobbleOffline()},
     });
     return {{QStringLiteral("offline"), m_core.scrobbleOffline()}};
+}
+
+QJsonObject RuntimeIpcV2::handleScrobblersSetThreshold(const QJsonObject &args)
+{
+    auto parseStrictInt = [&args](QLatin1String key, int minVal, int maxVal, int &out) -> bool {
+        const QJsonValue value = args.value(key);
+        if (!value.isDouble()) return false;
+        const double num = value.toDouble();
+        if (!std::isfinite(num) || std::floor(num) != num) return false;
+        if (num < static_cast<double>(minVal) || num > static_cast<double>(maxVal)) return false;
+        out = static_cast<int>(num);
+        return true;
+    };
+
+    ListenTracker::Policy policy;
+    if (!parseStrictInt(QLatin1String("scrobble_percent"),
+                        ListenTracker::Policy::kMinPercent, ListenTracker::Policy::kMaxPercent,
+                        policy.percent)
+        || !parseStrictInt(QLatin1String("scrobble_min_secs"),
+                           ListenTracker::Policy::kMinSeconds, ListenTracker::Policy::kMaxSeconds,
+                           policy.minSecs)) {
+        return makeError(
+            QStringLiteral("scrobblers-set-threshold requires integer \"scrobble_percent\" (1 to 100) and \"scrobble_min_secs\" (1 to 3600)"),
+            QStringLiteral("invalid-request"));
+    }
+
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+
+    m_core.persistScrobbleThreshold(
+        policy, this,
+        [this, policy, sharedReply](bool ok, const QString &error) mutable {
+            if (!ok) {
+                if (*sharedReply) {
+                    (*sharedReply)(makeError(
+                        error.isEmpty() ? QStringLiteral("Failed to save scrobble threshold settings.") : error,
+                        QStringLiteral("storage-error")));
+                }
+                return;
+            }
+            publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("threshold")}, {
+                {QStringLiteral("scrobble_percent"), policy.percent},
+                {QStringLiteral("scrobble_min_secs"), policy.minSecs},
+            });
+            if (*sharedReply) {
+                (*sharedReply)({
+                    {QStringLiteral("scrobble_percent"), policy.percent},
+                    {QStringLiteral("scrobble_min_secs"), policy.minSecs},
+                });
+            }
+        });
+    return {};
 }
 
 QJsonObject RuntimeIpcV2::handleScrobblerSetEnabled(const QJsonObject &args)

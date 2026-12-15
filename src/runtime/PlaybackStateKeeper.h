@@ -1,5 +1,7 @@
 #pragma once
 
+#include "scrobble/ListenTracker.h"
+
 #include <QObject>
 #include <QTimer>
 #include <optional>
@@ -16,6 +18,8 @@ class PlaybackStateKeeper final : public QObject {
 public:
     PlaybackStateKeeper(PlayerCore &player, PlaybackBackend &backend, Database &library,
                         SettingsStore &state, QueueSession &queue, QObject *parent = nullptr);
+    void setListenTracker(const ListenTracker *tracker) { m_listenTracker = tracker; }
+    std::optional<ListenTracker::ResumeState> takeRestoredListenState(const Track &track);
     void schedule(bool immediate = false, int delayMs = 250);
     void save(bool force = false);
     void restore();
@@ -36,6 +40,7 @@ private:
     Database &m_library;
     SettingsStore &m_state;
     QueueSession &m_queue;
+    const ListenTracker *m_listenTracker = nullptr;
     QTimer m_saveTimer;
     enum class ResumePhase { PendingStart, Settling };
     struct ResumeIntent {
@@ -47,10 +52,16 @@ private:
         int settleDelayMs = 250;
         quint64 generation = 0;
         ResumePhase phase = ResumePhase::PendingStart;
+        std::optional<ListenTracker::ResumeState> listenState;
     };
+    void resumeAtWithListenState(int queueIndex, qint64 positionMs, bool playing, int settleDelayMs,
+                                 std::optional<ListenTracker::ResumeState> listenState);
     bool resumeOccurrenceStillActive() const;
     void settleResume(const ResumeIntent &intent);
     std::optional<ResumeIntent> m_resume;
+    std::optional<ListenTracker::ResumeState> m_settledListenState;
+    QString m_settledListenTrack;
+    QString m_settledListenOccurrence;
     bool m_issuingResume = false;
     bool m_stopping = false;
     bool m_restored = false;
@@ -60,4 +71,6 @@ private:
     qint64 m_lastPosition = -1;
     QString m_lastTrack;
     QString m_lastState;
+    bool m_lastListenReached = false;
+    std::optional<ListenTracker::Policy> m_lastListenPolicy;
 };

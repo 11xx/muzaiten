@@ -1401,6 +1401,8 @@ typedef struct mzt_ipc_state {
     mzt_scrobbler_backfill scrobbler_backfill;
     int scrobble_percent;
     int scrobble_min_secs;
+    bool scrobble_threshold_pending;
+    bool scrobble_threshold_unsupported;
     char scrobbler_notice[256];
     bool scrobbler_notice_is_error;
     char scrobbler_pending_auth_url[512];
@@ -1864,6 +1866,7 @@ bool mzt_ipc_fetch_scrobblers(mzt_ipc *c);
 /* A null ID selects global Offline mode. */
 bool mzt_ipc_toggle_scrobbler(mzt_ipc *c, const char *id);
 bool mzt_ipc_scrobblers_set_offline(mzt_ipc *c, bool offline);
+bool mzt_ipc_scrobblers_set_threshold(mzt_ipc *c, int percent, int seconds);
 bool mzt_ipc_scrobbler_set_enabled(mzt_ipc *c, const char *id, bool enabled);
 bool mzt_ipc_scrobbler_add(mzt_ipc *c, const char *kind, const char *name,
                            const char *endpoint, const char *username, const char *token);
