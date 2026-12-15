@@ -90,6 +90,10 @@ public slots:
     // reloads it from the database.
     void clearIndex();
 
+    // Release SQLite page caches, transient narrowing vectors, and unused
+    // allocator pages while keeping the live search index attached.
+    void releaseIdleMemory();
+
     // Update the exclusion rules; compiled once and applied to every query.
     void setExclusions(QVector<Search::ExcludeRule> rules);
     void setDetailedRanking(const RankConfig &config);

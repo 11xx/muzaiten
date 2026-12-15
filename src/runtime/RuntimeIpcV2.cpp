@@ -9,6 +9,7 @@
 #include "app/StoreGeneration.h"
 #include "app/StorePathChecks.h"
 #include "core/Album.h"
+#include "core/AllocatorTuning.h"
 #include "core/Artist.h"
 #include "core/GenreTags.h"
 #include "core/MediaRef.h"
@@ -1740,6 +1741,7 @@ RuntimeIpcV2::~RuntimeIpcV2()
     m_telemetry.shutdown();
     m_clientTelemetryStates.clear();
     if (m_libraryChangedTimer != nullptr) m_libraryChangedTimer->stop();
+    if (m_idleMemoryTrimTimer != nullptr) m_idleMemoryTrimTimer->stop();
     m_libraryChangedPending = false;
     m_deferredSearchRebuildAfterScan = false;
     if (m_artworkSyncDwellTimer != nullptr) m_artworkSyncDwellTimer->stop();
@@ -2120,6 +2122,7 @@ void RuntimeIpcV2::wireSignals()
                     }
                 }
                 maybeFlushSignedArtworkObservations();
+                scheduleIdleMemoryTrim();
             }
             const QJsonObject jobs = m_core.ipcActiveJobsJson();
             publishDomainEvent(QStringLiteral("library"),
@@ -2178,6 +2181,7 @@ void RuntimeIpcV2::wireSignals()
                                                   Qt::QueuedConnection);
                     }
                 }
+                scheduleIdleMemoryTrim();
             }
             maybeFlushSignedArtworkObservations();
             const QJsonObject jobs = m_core.ipcActiveJobsJson();
@@ -2559,6 +2563,7 @@ void RuntimeIpcV2::beginShutdown(std::function<void()> done)
     m_telemetry.shutdown();
     m_clientTelemetryStates.clear();
     if (m_libraryChangedTimer != nullptr) m_libraryChangedTimer->stop();
+    if (m_idleMemoryTrimTimer != nullptr) m_idleMemoryTrimTimer->stop();
     m_libraryChangedPending = false;
     m_deferredSearchRebuildAfterScan = false;
     cancelAllSignIns();
@@ -2614,8 +2619,51 @@ void RuntimeIpcV2::beginShutdown(std::function<void()> done)
     arrived();
 }
 
+bool RuntimeIpcV2::isIdleMemoryTrimTimerActiveForTest() const
+{
+    return m_idleMemoryTrimTimer != nullptr && m_idleMemoryTrimTimer->isActive();
+}
+
+void RuntimeIpcV2::scheduleIdleMemoryTrim()
+{
+    if (m_shuttingDown) return;
+    if (m_idleMemoryTrimTimer == nullptr) {
+        m_idleMemoryTrimTimer = new QTimer(this);
+        m_idleMemoryTrimTimer->setSingleShot(true);
+        connect(m_idleMemoryTrimTimer, &QTimer::timeout, this, &RuntimeIpcV2::performIdleMemoryTrim);
+    }
+    int delayMs = 30000;
+    if (const QByteArray override = qgetenv("MZT_RUNTIME_IDLE_TRIM_MS"); !override.isEmpty()) {
+        bool ok = false;
+        const int parsed = override.toInt(&ok);
+        if (ok) delayMs = std::clamp(parsed, 20, 600000);
+    }
+    m_idleMemoryTrimTimer->start(delayMs);
+}
+
+void RuntimeIpcV2::performIdleMemoryTrim()
+{
+    if (m_shuttingDown) return;
+    if (isLibraryScanActive()) {
+        scheduleIdleMemoryTrim();
+        return;
+    }
+    if (m_libraryReader != nullptr) {
+        m_libraryReader->releaseIdleMemory(/*dropBrowseIndex=*/true);
+    }
+    m_core.trimMemoryCaches();
+    if (m_searchWorker != nullptr) {
+        QMetaObject::invokeMethod(m_searchWorker, &Search::SearchWorker::releaseIdleMemory, Qt::QueuedConnection);
+    }
+    if (m_artworkSyncCoreReader) {
+        m_artworkSyncCoreReader->shrinkMemory();
+    }
+    muzaiten::AllocatorTuning::reclaimUnusedMemory();
+}
+
 LibraryReader *RuntimeIpcV2::ensureLibraryReader()
 {
+    scheduleIdleMemoryTrim();
     if (m_libraryReader != nullptr) return m_libraryReader;
     LibraryReader::Paths paths;
     paths.library = m_core.m_stores.library(false);
@@ -2637,6 +2685,7 @@ LibraryReader *RuntimeIpcV2::ensureLibraryReader()
 
 Search::SearchWorker *RuntimeIpcV2::ensureSearchWorker()
 {
+    scheduleIdleMemoryTrim();
     if (m_searchWorker != nullptr) return m_searchWorker;
     auto corePath = m_core.m_selectedHistory
         ? std::make_shared<muzaiten::domain::CorePath>(m_core.m_selectedHistory->corePath())
@@ -2766,6 +2815,7 @@ QString RuntimeIpcV2::searchIndexStateName() const
 void RuntimeIpcV2::flushLibraryChanged()
 {
     if (m_libraryChangedTimer != nullptr) m_libraryChangedTimer->stop();
+    if (m_idleMemoryTrimTimer != nullptr) m_idleMemoryTrimTimer->stop();
     m_libraryChangedPending = false;
     if (m_shuttingDown) return;
     ++m_libraryRevision;
@@ -3001,7 +3051,7 @@ QJsonObject RuntimeIpcV2::serializeCatalogueResult(const QUuid &routeId, quint64
                 }
                 if (recOut.isEmpty() && !t.extensionListingId.isEmpty()) {
                     if (!coreReader) {
-                        if (auto opened = muzaiten::domain::CoreStore::openReusableReader(
+                        if (auto opened = muzaiten::domain::CoreStore::open(
                                 m_core.m_selectedHistory->corePath())) {
                             coreReader.emplace(std::move(*opened));
                         }
@@ -3060,7 +3110,7 @@ QJsonObject RuntimeIpcV2::serializeCatalogueResult(const QUuid &routeId, quint64
                 }
                 if (recOut.isEmpty() && !t.extensionListingId.isEmpty()) {
                     if (!coreReader) {
-                        if (auto opened = muzaiten::domain::CoreStore::openReusableReader(
+                        if (auto opened = muzaiten::domain::CoreStore::open(
                                 m_core.m_selectedHistory->corePath())) {
                             coreReader.emplace(std::move(*opened));
                         }
@@ -5116,6 +5166,7 @@ void RuntimeIpcV2::executeSearchRequest(PendingSearchRequest req)
         if (req.reply) req.reply(makeError(QStringLiteral("Search worker is unavailable")));
         return;
     }
+    scheduleIdleMemoryTrim();
     const auto submitStart = std::chrono::steady_clock::now();
     const quint64 queryId = req.queryId;
     const QString query = req.query;
@@ -7983,6 +8034,7 @@ muzaiten::domain::CoreStore *RuntimeIpcV2::ensureArtworkSyncCoreReader()
         resetArtworkSyncCoreReader();
         return nullptr;
     }
+    scheduleIdleMemoryTrim();
     const auto corePath = m_core.m_selectedHistory->corePath();
     const QString targetFile = corePath.filePath();
     const std::string targetGen = corePath.generationId().text();
@@ -9209,11 +9261,19 @@ void RuntimeIpcV2::artworkSignWorkerLoop(QPointer<RuntimeIpcV2> guard)
             Qt::QueuedConnection);
     };
 
+    bool coreReaderDirty = false;
     for (;;) {
         ArtworkSignJob job;
         std::string signerBinOverride;
         {
             std::unique_lock lock(m_artworkSignMutex);
+            if (!m_artworkSignStopping && m_artworkSignQueue.empty() && coreReaderDirty) {
+                coreReaderDirty = false;
+                lock.unlock();
+                if (coreReader) coreReader->shrinkMemory();
+                muzaiten::AllocatorTuning::reclaimUnusedMemory();
+                lock.lock();
+            }
             m_artworkSignCv.wait(lock, [this] {
                 return m_artworkSignStopping || !m_artworkSignQueue.empty();
             });
@@ -9222,6 +9282,7 @@ void RuntimeIpcV2::artworkSignWorkerLoop(QPointer<RuntimeIpcV2> guard)
             m_artworkSignQueue.pop_front();
             m_artworkSignQueuedBytes -= job.rawBytes.size();
             signerBinOverride = m_artworkSignerBinOverride;
+            coreReaderDirty = true;
         }
 
         if (!job.corePath) {
@@ -9563,6 +9624,8 @@ void RuntimeIpcV2::flushSignedArtworkObservationsNow()
             }
             if (!guard->m_shuttingDown && !guard->m_pendingArtworkObservations.empty()) {
                 guard->maybeFlushSignedArtworkObservations();
+            } else if (!guard->m_shuttingDown) {
+                guard->scheduleIdleMemoryTrim();
             }
         });
 }

@@ -296,8 +296,18 @@ public:
         if (scanActivity->running.load(std::memory_order_acquire)) return;
         // The serialized catalogue lane stays available to answer the other panes.
         // Superseding a build cancels its remaining reads and uncommitted output.
+        const auto publishedRevision = payload.browse.revision;
+        const auto publishedRoots = payload.browse.roots;
+        const auto publishedExcludedKey = payload.excludedKey;
+        auto publishedMapped = std::make_shared<bool>(false);
         workers.submitCancellable(&projectionContext, ++buildRevision,
-            [path, payload = std::move(payload), activity = scanActivity](ReadStores &owned, const auto &cancelled) {
+            [path, payload = std::move(payload), activity = scanActivity, publishedMapped](ReadStores &owned, const auto &cancelled) mutable {
+                const auto cleanupWorker = qScopeGuard([&] {
+                    payload = {};
+                    owned.core.shrinkMemory();
+                    owned.library.shrinkCacheMemory();
+                    muzaiten::AllocatorTuning::reclaimUnusedMemory();
+                });
                 if (cancelled() || activity->running.load(std::memory_order_acquire)) return;
                 auto [core, snapshot] = owned.core.acquire(*path);
                 if (cancelled() || activity->running.load(std::memory_order_acquire)) return;
@@ -307,12 +317,41 @@ public:
                 using muzaiten::projections::OpenFailure;
                 OpenFailure failure = OpenFailure::None;
                 const auto cached = muzaiten::projections::CatalogueRegistry::openCached(dest, stamp, {}, &failure);
-                if ((cached && cached->hasBrowseSection()) || failure == OpenFailure::DisabledByEnv
+                if (cached && cached->hasBrowseSection()) {
+                    *publishedMapped = true;
+                    return;
+                }
+                if (failure == OpenFailure::DisabledByEnv
                     || failure == OpenFailure::NotRegularFile || !muzaiten::projections::isPathMmapSafe(dest))
                     return;
-                muzaiten::projections::compileCatalogueProjection(
+                const auto outcome = muzaiten::projections::compileCatalogueProjection(
                     owned.library, *path, core, {}, cancelled, true, &payload.browse, payload.excludedKey);
-            }, {});
+                if (outcome.ok && outcome.snapshot && outcome.snapshot->hasBrowseSection()) {
+                    *publishedMapped = true;
+                }
+            },
+            [this, publishedMapped, publishedRevision, publishedRoots, publishedExcludedKey](
+                Async::RequestId, Async::Revision, Async::Status status, Async::Error) {
+                if (status != Async::Status::Ok || !*publishedMapped || !catalogue) return;
+                // The shared zero-copy mmap snapshot now covers this default browse scope;
+                // drop the superseded heap BrowseIndex on the catalogue lane immediately.
+                catalogue->forEachLane([publishedRevision, publishedRoots, publishedExcludedKey](ReadStores &owned) {
+                    if (!owned.browse.showPlaceholders
+                        && owned.browse.groupMode == BrowseGroupMode::AlbumArtist
+                        && owned.browse.revision == publishedRevision
+                        && owned.browse.roots == publishedRoots
+                        && owned.browseExcludedKey == publishedExcludedKey) {
+                        owned.browse = {};
+                        owned.browseExcludedKey.clear();
+                        owned.browseBuiltAt = {};
+                        owned.browseBuildDuration = std::chrono::milliseconds{0};
+                        owned.browseScanEpoch = 0;
+                        owned.core.shrinkMemory();
+                        owned.library.shrinkCacheMemory();
+                        muzaiten::AllocatorTuning::reclaimUnusedMemory();
+                    }
+                });
+            });
     }
 };
 
@@ -919,11 +958,16 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             if (candidate && candidate->hasBrowseSection()) {
                 mappedBrowse = std::move(candidate);
                 mappedProjectionPath = candidatePath;
+                const bool hadHeapBrowse = !owned.browse.albums.isEmpty() || !owned.browse.artists.isEmpty();
                 owned.browse = {};
                 owned.browseExcludedKey.clear();
                 owned.browseBuiltAt = {};
                 owned.browseBuildDuration = std::chrono::milliseconds{0};
                 owned.browseScanEpoch = 0;
+                if (hadHeapBrowse) {
+                    owned.core.shrinkMemory();
+                    muzaiten::AllocatorTuning::reclaimUnusedMemory();
+                }
             }
         }
     }

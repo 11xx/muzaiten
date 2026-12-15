@@ -941,6 +941,7 @@ private slots:
     void extensionArtworkItemFetchSelfHealCatalogueSubjectAndCacheClear_data();
     void extensionArtworkItemFetchSelfHealCatalogueSubjectAndCacheClear();
     void artworkCacheClearToleratesUnknownMethod();
+    void idleMemoryTrimDisarmsWhenIdleAndPreservesBrowseAndSearch();
 };
 
 void RuntimeIpcV2Test::umberActorsAcrossDedupExpiry()
@@ -12535,6 +12536,99 @@ for raw in sys.stdin:
     QVERIFY2(notices.isEmpty(), qPrintable(notices.join(u"; "_s)));
 
     admin.close();
+    runtime.shutdown();
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+}
+
+void RuntimeIpcV2Test::idleMemoryTrimDisarmsWhenIdleAndPreservesBrowseAndSearch()
+{
+    using namespace Qt::StringLiterals;
+    using muzaiten::projections::CatalogueSnapshot;
+
+    RuntimeFixture fx;
+    QVERIFY(fx.seedCore(true));
+    fx.selectEndpoint();
+
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto priorGen = qgetenv("MUZAITEN_STORE_GENERATION");
+    const auto priorIdle = qgetenv("MZT_RUNTIME_IDLE_TRIM_MS");
+    const auto restoreEnv = qScopeGuard([&] {
+        if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+        if (priorGen.isNull()) qunsetenv("MUZAITEN_STORE_GENERATION");
+        else qputenv("MUZAITEN_STORE_GENERATION", priorGen);
+        if (priorIdle.isNull()) qunsetenv("MZT_RUNTIME_IDLE_TRIM_MS");
+        else qputenv("MZT_RUNTIME_IDLE_TRIM_MS", priorIdle);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+    qputenv("MUZAITEN_STORE_GENERATION", "selected");
+    qputenv("MZT_RUNTIME_IDLE_TRIM_MS", "60");
+
+    RuntimeHost runtime(RuntimeHost::Mode::Inline);
+    runtime.start(StoreGeneration::select());
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isReady(), 10000);
+    auto *app = runtime.inlineRuntime();
+    QVERIFY(app != nullptr && app->runtimeIpcV2() != nullptr);
+
+    // Cold idle runtime must not arm a repeating memory-trim timer before activity.
+    QVERIFY(!app->runtimeIpcV2()->isIdleMemoryTrimTimerActiveForTest());
+
+    JsonIpcClient client;
+    QVERIFY(client.connectTo(fx.socketPath));
+    QVERIFY(client.request(u"hello"_s).value(u"ok"_s).toBool());
+    QVERIFY(client.request(u"library-scan-start"_s).value(u"ok"_s).toBool());
+    QVERIFY(QTest::qWaitFor([&] {
+        const auto status = client.request(u"library-scan-status"_s);
+        return !status.value(u"running"_s).toBool()
+            && status.value(u"last_outcome"_s).isObject();
+    }, 15000));
+
+    // Cold AlbumArtist browse publishes the shared mmap catalogue.idx projection.
+    const auto artistsBefore = client.request(u"library-artists"_s, {{u"group_mode"_s, u"album_artist"_s}});
+    QVERIFY(artistsBefore.value(u"ok"_s).toBool());
+    QCOMPARE(artistsBefore.value(u"total_count"_s).toInt(), 2);
+
+    const QString indexPath = QDir(fx.stateRoot).filePath(
+        QStringLiteral("cache/projections/catalogue-%1.idx").arg(fx.coreGeneration));
+    QVERIFY(QTest::qWaitFor([&] {
+        const auto snap = CatalogueSnapshot::open(indexPath);
+        return snap && snap->hasBrowseSection() && snap->trackCount() == 4;
+    }, 15000));
+
+    // Exercise non-default TrackArtist browse and SearchWorker, which arm single-shot idle trim.
+    const auto trackArtists = client.request(u"library-artists"_s, {{u"group_mode"_s, u"track_artist"_s}});
+    QVERIFY(trackArtists.value(u"ok"_s).toBool());
+    QCOMPARE(trackArtists.value(u"total_count"_s).toInt(), 2);
+
+    const auto searchBefore = client.request(u"search-query"_s, {{u"query"_s, u"Aurora"_s}, {u"limit"_s, 10}});
+    QVERIFY(searchBefore.value(u"ok"_s).toBool());
+    QCOMPARE(searchBefore.value(u"total_matches"_s).toInt(), 1);
+    QVERIFY(app->runtimeIpcV2()->isIdleMemoryTrimTimerActiveForTest());
+
+    // Single-shot trim fires after the idle delay and disarms cleanly.
+    QTRY_VERIFY_WITH_TIMEOUT(!app->runtimeIpcV2()->isIdleMemoryTrimTimerActiveForTest(), 5000);
+    QTest::qWait(100);
+    QVERIFY(!app->runtimeIpcV2()->isIdleMemoryTrimTimerActiveForTest());
+
+    // Post-idle browse and search remain intact with identical results.
+    const auto artistsAfter = client.request(u"library-artists"_s, {{u"group_mode"_s, u"album_artist"_s}});
+    QVERIFY(artistsAfter.value(u"ok"_s).toBool());
+    QCOMPARE(artistsAfter.value(u"total_count"_s).toInt(), 2);
+    QCOMPARE(artistsAfter.value(u"artists"_s), artistsBefore.value(u"artists"_s));
+
+    const auto albumsAfter = client.request(u"library-albums"_s, {{u"group_mode"_s, u"album_artist"_s}});
+    QVERIFY(albumsAfter.value(u"ok"_s).toBool());
+    QCOMPARE(albumsAfter.value(u"total_count"_s).toInt(), 2);
+
+    const auto tracksAfter = client.request(u"library-tracks"_s, {{u"group_mode"_s, u"album_artist"_s}});
+    QVERIFY(tracksAfter.value(u"ok"_s).toBool());
+    QCOMPARE(tracksAfter.value(u"total_count"_s).toInt(), 4);
+
+    const auto searchAfter = client.request(u"search-query"_s, {{u"query"_s, u"Aurora"_s}, {u"limit"_s, 10}});
+    QVERIFY(searchAfter.value(u"ok"_s).toBool());
+    QCOMPARE(searchAfter.value(u"total_matches"_s).toInt(), 1);
+
+    client.close();
     runtime.shutdown();
     QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
 }

@@ -732,6 +732,29 @@ private slots:
         QVERIFY(saved.ok);
         QCOMPARE(saved.signature, targetSig);
     }
+
+    void releaseIdleMemoryPreservesLiveIndexAndQueries()
+    {
+        QVERIFY(seedLibrary(64));
+        WorkerThread worker(dbPath());
+        QSignalSpy loaded(&worker.observer, &WorkerObserver::indexLoaded);
+        QSignalSpy results(&worker.observer, &WorkerObserver::resultsReady);
+
+        worker.build();
+        QTRY_COMPARE_WITH_TIMEOUT(loaded.count(), 1, 15000);
+        QVERIFY(loaded.first().first().toInt() >= 64);
+
+        worker.worker->submitQuery(1, QStringLiteral("Sigur"), false);
+        QTRY_COMPARE_WITH_TIMEOUT(results.count(), 1, 5000);
+        const int beforeTotal = results.last().at(2).toInt();
+        QVERIFY(beforeTotal > 0);
+
+        QMetaObject::invokeMethod(worker.worker, &SearchWorker::releaseIdleMemory, Qt::BlockingQueuedConnection);
+
+        worker.worker->submitQuery(2, QStringLiteral("Sigur"), false);
+        QTRY_COMPARE_WITH_TIMEOUT(results.count(), 2, 5000);
+        QCOMPARE(results.last().at(2).toInt(), beforeTotal);
+    }
 };
 
 QTEST_GUILESS_MAIN(TestSearchWorker)

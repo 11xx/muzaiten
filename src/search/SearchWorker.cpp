@@ -835,6 +835,18 @@ void SearchWorker::clearIndex()
     trimMallocHeap();
 }
 
+void SearchWorker::releaseIdleMemory()
+{
+    if (m_coreReader) {
+        m_coreReader->shrinkMemory();
+    }
+    if (m_db && !m_snapshotOpen) {
+        m_db->shrinkCacheMemory();
+    }
+    m_narrowingCache = {};
+    trimMallocHeap();
+}
+
 void SearchWorker::setExclusions(QVector<Search::ExcludeRule> rules)
 {
     m_excludes = compileExcludes(rules);

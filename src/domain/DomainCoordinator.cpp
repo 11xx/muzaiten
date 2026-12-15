@@ -1552,7 +1552,12 @@ void DomainCoordinator::backfillFileSummaries(QObject *requester, unsigned limit
     const QPointer self(this);
     dispatch<std::size_t>(lanes->core, requester,
         [limit](CoreStore &store, const std::function<bool()> &cancelled) {
-            return store.backfillFileSummaries(limit, cancelled);
+            auto res = store.backfillFileSummaries(limit, cancelled);
+            if (!res || *res < limit) {
+                store.shrinkMemory();
+                AllocatorTuning::reclaimUnusedMemory();
+            }
+            return res;
         }, [self, limit, reply = std::move(reply)](CoreResult<std::size_t> result) mutable {
             if (self && result && *result < limit) self->fileSummaryBackfillNeeded = false;
             if (reply) reply(std::move(result));

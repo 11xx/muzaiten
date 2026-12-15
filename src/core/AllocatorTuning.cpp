@@ -17,6 +17,15 @@ void configureProcess() noexcept
     // scans, imports, or checkpoints do not linger as private dirty RSS.
     mi_option_set(mi_option_purge_delay, 250);
     mi_option_set(mi_option_purge_decommits, 1);
+#if defined(MI_MALLOC_VERSION) && MI_MALLOC_VERSION >= 30000
+    // On Linux, mimalloc 3 defaults allow_thp to 2 ("avoid splitting on purge"),
+    // raising the minimum arena purge unit to 2 MiB so a single live object can
+    // pin an entire 2 MiB THP segment in anonymous RSS. Defaulting allow_thp to 0
+    // and minimum purge size to 64 KiB preserves environment overrides while
+    // letting idle purges return sub-2 MiB chunks to the OS.
+    mi_option_set_default(mi_option_allow_thp, 0);
+    mi_option_set_default(mi_option_arena_purge_min_size, 64);
+#endif
 #elif defined(MUZAITEN_HAVE_JEMALLOC)
     // jemalloc manages background decay per arena; no extra runtime setup needed.
 #elif defined(__GLIBC__)

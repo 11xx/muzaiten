@@ -99,6 +99,7 @@ public:
     QString currentArtworkPath() const;
     QString telemetrySessionId() const { return m_telemetry.sessionId(); }
     bool debugTelemetryEnabled() const { return m_telemetry.enabled(); }
+    bool isIdleMemoryTrimTimerActiveForTest() const;
     std::optional<Track> findCachedExtensionTrack(const QString &uri, const QString &connectionId = {}) const;
     QVector<Track> findCachedExtensionTracks(const QString &uri, const QString &connectionId = {}) const;
 
@@ -686,12 +687,15 @@ private:
     };
     std::pair<QObject *, Async::Revision> acquireLibraryReadSlot(LibraryReadKind kind);
     void flushLibraryChanged();
+    void scheduleIdleMemoryTrim();
+    void performIdleMemoryTrim();
 
     // Headless LibraryReader (lazy).
     LibraryReader *m_libraryReader = nullptr;
     quint64 m_libraryRevision = 1;
     quint64 m_playlistsRevision = 1;
     QTimer *m_libraryChangedTimer = nullptr;
+    QTimer *m_idleMemoryTrimTimer = nullptr;
     bool m_libraryChangedPending = false;
     bool m_deferredSearchRebuildAfterScan = false;
     QHash<QPair<quint64, int>, LibraryReadSlot> m_libraryReadSlots;
