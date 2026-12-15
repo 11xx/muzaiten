@@ -2461,6 +2461,113 @@ static uint16_t modal_list_clip(mzt_ui *ui, const gishur_box *card, float header
     return mzt_push_clip(ui, &vp);
 }
 
+static void emit_classic_text_prompt(mzt_ui *ui, const mzt_theme *th, float vw, float vh) {
+    const bool dark = th->is_dark;
+    const uint32_t sheet_bg = dark ? MZT_RGBA(34, 34, 34, 255) : MZT_RGBA(249, 248, 247, 255);
+    const uint32_t chrome_bg = dark ? MZT_RGBA(40, 40, 40, 255) : MZT_RGBA(246, 245, 244, 255);
+    const uint32_t ink = dark ? MZT_RGBA(246, 245, 244, 255) : MZT_RGBA(36, 36, 36, 255);
+    const uint32_t sec_ink = dark ? MZT_RGBA(191, 193, 197, 255) : MZT_RGBA(98, 100, 107, 255);
+    const uint32_t line = dark ? MZT_RGBA(81, 81, 81, 255) : MZT_RGBA(222, 222, 220, 255);
+    const uint32_t sheet_bd = dark ? MZT_RGBA(255, 255, 255, 28) : MZT_RGBA(34, 31, 35, 36);
+    const uint32_t sh_amb = dark ? MZT_RGBA(0, 0, 0, 140) : MZT_RGBA(17, 21, 28, 66);
+    const uint32_t sh_con = dark ? MZT_RGBA(0, 0, 0, 76) : MZT_RGBA(23, 32, 50, 34);
+    const uint32_t btn_bg = dark ? MZT_RGBA(69, 69, 69, 255) : MZT_RGBA(238, 237, 235, 255);
+    const uint32_t btn_hov = dark ? MZT_RGBA(80, 80, 80, 255) : MZT_RGBA(230, 229, 227, 255);
+    const uint32_t blue = dark ? MZT_RGBA(121, 175, 246, 255) : MZT_RGBA(53, 132, 228, 255);
+    const uint32_t focus_ring = dark ? MZT_RGBA(121, 175, 246, 76) : MZT_RGBA(218, 229, 242, 210);
+    const uint32_t pri_bg = MZT_RGBA(32, 109, 203, 255);
+    const uint32_t pri_hov = dark ? MZT_RGBA(44, 125, 224, 255) : MZT_RGBA(21, 93, 181, 255);
+    const float card_r = 12.0f;
+    const float ftr_h = 44.0f;
+
+    float mw = 420.0f;
+    if (mw > vw - 32.0f) {
+        mw = vw > 32.0f ? (vw - 32.0f) : vw;
+    }
+    if (mw < 240.0f) {
+        mw = vw > 240.0f ? 240.0f : vw;
+    }
+    float mh = 176.0f;
+    if (mh > vh - 32.0f) {
+        mh = vh > 32.0f ? (vh - 32.0f) : vh;
+    }
+    if (mh < 156.0f) {
+        mh = vh > 156.0f ? 156.0f : vh;
+    }
+    float mx = floorf((vw - mw) * 0.5f);
+    float my = floorf((vh - mh) * 0.5f);
+    if (mx < 0.0f) {
+        mx = 0.0f;
+    }
+    if (my < 0.0f) {
+        my = 0.0f;
+    }
+    gishur_box mb = {mx, my, mw, mh, gishur_attach_idx_invalid(), 0U};
+    ui->popup_modal_rect = (mzt_popup_rect){mx, my, mw, mh, true};
+
+    mzt_emit_shadow(ui, ID_ROOT, &mb, card_r, 28.0f, 10.0f, sh_amb, 0U);
+    mzt_emit_shadow(ui, ID_ROOT, &mb, card_r, 8.0f, 2.0f, sh_con, 0U);
+    mzt_emit_fill(ui, ID_ROOT, &mb, card_r, sheet_bg, 0U);
+
+    const float pad_x = 16.0f;
+    const float inner_w = mw > pad_x * 2.0f ? (mw - pad_x * 2.0f) : mw;
+    const char *title = ui->prompt_title[0] != '\0' ? ui->prompt_title : "Enter Name";
+    gishur_box hdr = {mx + pad_x, my + 8.0f, inner_w, 26.0f, gishur_attach_idx_invalid(), 0U};
+    mzt_emit_text(ui, ID_ROOT, &hdr, mzt_arena_ellipsize(ui, title, inner_w, STYLE_HEADING),
+                  STYLE_HEADING, ink, false, false, 0U);
+
+    const char *label = ui->prompt_label[0] != '\0' ? ui->prompt_label : "Name:";
+    gishur_box lbl = {mx + pad_x, my + 44.0f, inner_w, 18.0f, gishur_attach_idx_invalid(), 0U};
+    mzt_emit_text(ui, ID_ROOT, &lbl, mzt_arena_ellipsize(ui, label, inner_w, STYLE_SMALL),
+                  STYLE_SMALL, sec_ink, false, false, 0U);
+
+    gishur_box inp = {mx + pad_x, my + 68.0f, inner_w, 32.0f, gishur_attach_idx_invalid(), 0U};
+    ui->popup_prompt_input_rect = (mzt_popup_rect){inp.x, inp.y, inp.width, inp.height, true};
+    if (ui->modal_text_input.focused) {
+        gishur_box halo = {inp.x - 2.0f, inp.y - 2.0f, inp.width + 4.0f, inp.height + 4.0f,
+                           gishur_attach_idx_invalid(), 0U};
+        mzt_emit_fill(ui, ID_ROOT, &halo, 8.5f, focus_ring, 0U);
+    }
+    mzt_emit_text_input(ui, ID_ROOT, &inp, &ui->modal_text_input,
+                        ui->prompt_placeholder[0] != '\0' ? ui->prompt_placeholder : "Enter name...",
+                        STYLE_SMALL, 9.0f, 9.0f, 6.5f, 0U, &ui->last_prompt_text_box);
+    mzt_emit_border(ui, ID_ROOT, &inp, 6.5f, ui->modal_text_input.focused ? 1.5f : 1.0f,
+                    ui->modal_text_input.focused ? blue : line, 0U);
+
+    gishur_box ftr = {mx, my + mh - ftr_h, mw, ftr_h, gishur_attach_idx_invalid(), 0U};
+    mzt_emit_fill(ui, ID_ROOT, &ftr, card_r, chrome_bg, 0U);
+    mzt_emit_fill_xywh(ui, ID_ROOT, ftr.x, ftr.y, ftr.width, card_r, 0.0f, chrome_bg, 0U);
+    mzt_emit_fill_xywh(ui, ID_ROOT, ftr.x + 1.0f, ftr.y, ftr.width - 2.0f, 1.0f, 0.0f, line, 0U);
+    mzt_emit_border(ui, ID_ROOT, &mb, card_r, 1.0f, sheet_bd, 0U);
+
+    const char *ok_lbl = ui->prompt_ok_label[0] != '\0' ? ui->prompt_ok_label : "OK";
+    float ok_w = ceilf(mzt_measure_text_w(ui, ok_lbl, STYLE_SMALL_SEMIBOLD) + 28.0f);
+    if (ok_w < 84.0f) {
+        ok_w = 84.0f;
+    }
+    float cn_w = 76.0f;
+    const float gap = 8.0f;
+    if (ok_w + cn_w + gap > inner_w && inner_w > 96.0f) {
+        const float scale = (inner_w - gap) / (ok_w + cn_w);
+        ok_w = floorf(ok_w * scale);
+        cn_w = floorf(cn_w * scale);
+    }
+    const float fy = ftr.y + 8.0f;
+    gishur_box okb = {mx + mw - 14.0f - ok_w, fy, ok_w, 28.0f, gishur_attach_idx_invalid(), 0U};
+    gishur_box cnb = {okb.x - gap - cn_w, fy, cn_w, 28.0f, gishur_attach_idx_invalid(), 0U};
+    ui->popup_prompt_ok_rect = (mzt_popup_rect){okb.x, okb.y, okb.width, okb.height, true};
+    ui->popup_prompt_cancel_rect = (mzt_popup_rect){cnb.x, cnb.y, cnb.width, cnb.height, true};
+    ui->popup_modal_close_rect = ui->popup_prompt_cancel_rect;
+
+    const bool cn_hov = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &cnb);
+    const bool ok_hov = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &okb);
+    mzt_emit_fill(ui, ID_ROOT, &cnb, 7.0f, cn_hov ? btn_hov : btn_bg, 0U);
+    mzt_emit_text(ui, ID_ROOT, &cnb, "Cancel", STYLE_SMALL_MEDIUM, ink, true, false, 0U);
+    mzt_emit_fill(ui, ID_ROOT, &okb, 7.0f, ok_hov ? pri_hov : pri_bg, 0U);
+    mzt_emit_text(ui, ID_ROOT, &okb, mzt_arena_ellipsize(ui, ok_lbl, okb.width - 10.0f, STYLE_SMALL_SEMIBOLD),
+                  STYLE_SMALL_SEMIBOLD, MZT_RGBA(255, 255, 255, 255), true, false, 0U);
+}
+
 static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) {
     ui->popup_modal_rect.visible = false;
     ui->popup_modal_scroll_rect.visible = false;
@@ -2982,45 +3089,7 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
         mzt_emit_kv_button(ui, ID_ROOT, &cbtn, "Close", true, false,
                            mzt_point_in_box(ui->mouse_x, ui->mouse_y, &cbtn), 0U);
     } else if (mk == MZT_MODAL_TEXT_PROMPT) {
-        float mw = 420.0f;
-        if (mw > vw - 32.0f) mw = vw - 32.0f;
-        float mh = 166.0f;
-        float mx = floorf((vw - mw) * 0.5f);
-        float my = floorf((vh - mh) * 0.5f);
-        gishur_box mb = {mx, my, mw, mh, gishur_attach_idx_invalid(), 0U};
-        ui->popup_modal_rect = (mzt_popup_rect){mx, my, mw, mh, true};
-
-        mzt_emit_shadow(ui, ID_ROOT, &mb, 8.0f, 20.0f, 6.0f, th->shadow_soft, 0U);
-        mzt_emit_fill(ui, ID_ROOT, &mb, 8.0f, th->popup_bg, 0U);
-        mzt_emit_border(ui, ID_ROOT, &mb, 8.0f, 1.0f, th->border_subtle, 0U);
-
-        gishur_box hdr = {mx + 18.0f, my + 14.0f, mw - 36.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, ID_ROOT, &hdr,
-                      ui->prompt_title[0] != '\0' ? ui->prompt_title : "Enter Name",
-                      STYLE_TITLE, th->text_primary, false, false, 0U);
-
-        gishur_box lbl = {mx + 18.0f, my + 42.0f, mw - 36.0f, 18.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, ID_ROOT, &lbl,
-                      ui->prompt_label[0] != '\0' ? ui->prompt_label : "Name:",
-                      STYLE_SMALL, th->text_secondary, false, false, 0U);
-
-        gishur_box inp = {mx + 18.0f, my + 68.0f, mw - 36.0f, 32.0f, gishur_attach_idx_invalid(), 0U};
-        ui->popup_prompt_input_rect = (mzt_popup_rect){inp.x, inp.y, inp.width, inp.height, true};
-        mzt_emit_text_input(ui, ID_ROOT, &inp, &ui->modal_text_input,
-                            ui->prompt_placeholder[0] != '\0' ? ui->prompt_placeholder : "Enter name...",
-                            STYLE_SMALL, 8.0f, 8.0f, 5.0f, 0U, &ui->last_prompt_text_box);
-
-        gishur_box okb = {mx + mw - 102.0f, my + mh - 42.0f, 84.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
-        gishur_box cnb = {okb.x - 84.0f, my + mh - 42.0f, 76.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
-        ui->popup_prompt_ok_rect = (mzt_popup_rect){okb.x, okb.y, okb.width, okb.height, true};
-        ui->popup_prompt_cancel_rect = (mzt_popup_rect){cnb.x, cnb.y, cnb.width, cnb.height, true};
-        ui->popup_modal_close_rect = ui->popup_prompt_cancel_rect;
-        mzt_emit_kv_button(ui, ID_ROOT, &cnb, "Cancel", false, false,
-                           mzt_point_in_box(ui->mouse_x, ui->mouse_y, &cnb), 0U);
-        mzt_emit_kv_button(ui, ID_ROOT, &okb,
-                           ui->prompt_ok_label[0] != '\0' ? ui->prompt_ok_label : "OK",
-                           true, false,
-                           mzt_point_in_box(ui->mouse_x, ui->mouse_y, &okb), 0U);
+        emit_classic_text_prompt(ui, th, vw, vh);
     } else if (mk == MZT_MODAL_SCROBBLING) {
         float mw = 880.0f;
         float mh = 560.0f;
