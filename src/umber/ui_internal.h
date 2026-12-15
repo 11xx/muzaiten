@@ -529,6 +529,8 @@ enum {
     ID_FILES_HINT_CLOSE = 255,
     ID_EXT_FORWARD = 256,
     ID_RS_QUEUE_FOOTER = 257,
+    ID_RS_QUEUE_AUTOPLAY_REASON = 258,
+    ID_RS_QUEUE_AUTOPLAY_ACTION = 259,
     ID_EXPLORER_DRAWER = 300,    /* LibraryMusicExplorer inline tracklist drawer */
     ID_EXPLORER_HDR = 301,
     ID_EXPLORER_ROW_BASE = 1000000,  /* Dynamic, clipped drawer hit IDs */
@@ -567,6 +569,8 @@ enum {
     ID_QUEUE_FOOTER,
     ID_BTN_LOAD_MORE,
     ID_CHK_AUTOPLAY,
+    ID_QUEUE_AUTOPLAY_REASON,
+    ID_QUEUE_AUTOPLAY_ACTION,
 
     /* Secondary left pane for Playlists (260px) */
     ID_SEC_SIDEBAR = 380,
@@ -912,6 +916,7 @@ typedef enum mzt_menu_action {
     MZT_ACT_PB_STOP_AFTER_10,
     MZT_ACT_PB_STOP_AFTER_CANCEL,
     MZT_ACT_PB_AUTOPLAY,
+    MZT_ACT_PB_AUTOPLAY_SOURCE,
 
     /* Radio */
     MZT_ACT_RADIO_FROM_TRACK,
@@ -1451,6 +1456,9 @@ struct mzt_ui {
     uint64_t rs_info_track_gen;
     int rs_info_hover_field;
     gishur_box last_queue_load_more_box, last_rs_load_more_box;
+    gishur_box last_queue_autoplay_reason_box, last_rs_autoplay_reason_box;
+    gishur_box last_queue_autoplay_action_box, last_rs_autoplay_action_box;
+    char autoplay_hover_buf[256];
     uint64_t queue_button_revision, queue_button_connection, queue_button_incarnation;
     double queue_wheel_ms, rs_queue_wheel_ms;
     ush_paging queue_pages, rs_queue_pages;
@@ -2406,9 +2414,23 @@ typedef enum mzt_queue_footer_mode {
     MZT_QUEUE_FOOTER_FINITE_RETRY,
     MZT_QUEUE_FOOTER_RECOMMEND,
     MZT_QUEUE_FOOTER_MANUAL_MORE,
+    MZT_QUEUE_FOOTER_REASON,
 } mzt_queue_footer_mode;
+static inline bool mzt_queue_autoplay_is_pinned(const mzt_ipc_state *st) {
+    return st != NULL && st->queue_autoplay_preference[0] != '\0' &&
+           strcmp(st->queue_autoplay_preference, "auto") != 0;
+}
+static inline bool mzt_queue_autoplay_has_visible_reason(const mzt_ipc_state *st) {
+    if (!st || st->queue_total <= 0 || st->queue_autoplay_reason[0] == '\0') return false;
+    return mzt_queue_autoplay_is_pinned(st) || st->queue_autoplay;
+}
 static inline mzt_queue_footer_mode mzt_queue_footer_mode_for(const mzt_ui *ui, const mzt_ipc_state *st) {
-    if (!ui || !st || !mzt_queue_has_action(st)) return MZT_QUEUE_FOOTER_NONE;
+    if (!ui || !st) return MZT_QUEUE_FOOTER_NONE;
+    if (!mzt_queue_has_action(st)) {
+        if (!mzt_queue_can_page(st) && mzt_queue_autoplay_has_visible_reason(st))
+            return MZT_QUEUE_FOOTER_REASON;
+        return MZT_QUEUE_FOOTER_NONE;
+    }
     bool blocked = ui->queue_pages.blocked || ui->rs_queue_pages.blocked;
     bool busy = mzt_queue_busy(st);
     if (mzt_queue_can_page(st)) {
@@ -2425,13 +2447,34 @@ static inline mzt_queue_footer_mode mzt_queue_footer_mode_for(const mzt_ui *ui, 
 static inline bool mzt_queue_footer_visible(const mzt_ui *ui, const mzt_ipc_state *st) {
     return mzt_queue_footer_mode_for(ui, st) != MZT_QUEUE_FOOTER_NONE;
 }
-static inline const char *mzt_queue_more_label(const mzt_ui *ui, const mzt_ipc_state *st) {
+static inline const char *mzt_queue_more_label_buf(const mzt_ui *ui, const mzt_ipc_state *st,
+                                                   char *buf, size_t cap) {
     mzt_queue_footer_mode mode = mzt_queue_footer_mode_for(ui, st);
     if (mode == MZT_QUEUE_FOOTER_FINITE_RETRY) return "Retry loading tracks";
-    if (mode == MZT_QUEUE_FOOTER_RECOMMEND)
+    if (mode == MZT_QUEUE_FOOTER_RECOMMEND) {
+        if (st && st->queue_autoplay_label[0] != '\0' && buf && cap > 0U) {
+            snprintf(buf, cap, mzt_queue_busy(st) ? "Adding %s..." : "Add %s",
+                     st->queue_autoplay_label);
+            return buf;
+        }
         return mzt_queue_busy(st) ? "Adding recommended tracks..." : "Add recommended tracks";
+    }
     if (mode == MZT_QUEUE_FOOTER_FINITE_LOADING || mzt_queue_busy(st)) return "Loading more tracks...";
     return "Load more tracks";
+}
+static inline const char *mzt_queue_more_label(const mzt_ui *ui, const mzt_ipc_state *st) {
+    return mzt_queue_more_label_buf(ui, st, NULL, 0U);
+}
+static inline void mzt_queue_sep_labels(const mzt_ipc_state *st, const char **out_left, const char **out_right) {
+    const char *left = (st != NULL && st->queue_autoplay_label[0] != '\0')
+        ? st->queue_autoplay_label : "Autoplay";
+    const char *right = NULL;
+    if (st != NULL && st->queue_autoplay_source[0] != '\0' &&
+        strcasecmp(left, st->queue_autoplay_source) != 0) {
+        right = st->queue_autoplay_source;
+    }
+    if (out_left) *out_left = left;
+    if (out_right) *out_right = right;
 }
 static inline bool mzt_ext_is_finite_detail(const mzt_ipc_state *st) {
     return st != NULL && st->ext_in_detail && !st->ext_detail_dynamic &&

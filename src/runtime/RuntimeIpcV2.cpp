@@ -2452,6 +2452,11 @@ void RuntimeIpcV2::wireSignals()
             {QStringLiteral("queue_continuation_kind"), m_core.queueContinuationKind()},
             {QStringLiteral("queue_can_generate"), m_core.queueCanGenerate()},
             {QStringLiteral("queue_autoplay_source"), m_core.queueAutoplaySource()},
+            {QStringLiteral("queue_autoplay_source_id"), m_core.queueAutoplaySourceId()},
+            {QStringLiteral("queue_autoplay_preference"), m_core.queueAutoplayPreference()},
+            {QStringLiteral("queue_autoplay_label"), m_core.queueAutoplayLabel()},
+            {QStringLiteral("queue_autoplay_reason"), m_core.queueAutoplayReason()},
+            {QStringLiteral("queue_autoplay_sources"), m_core.queueAutoplaySourcesJson()},
             {QStringLiteral("queue_autoplay_run"), m_core.queueAutoplayRun()},
             {QStringLiteral("queue_generated_start_index"), m_core.queueGeneratedStartIndex()},
             {QStringLiteral("status"), m_core.ipcStatus()},
@@ -3199,6 +3204,7 @@ std::optional<QJsonObject> RuntimeIpcV2::dispatch(const QString &command, const 
     if (command == QLatin1String("queue-deduplicate")) return handleQueueDeduplicate(effectiveActor);
     if (command == QLatin1String("queue-collapse-play-next")) return handleQueueCollapsePlayNext();
     if (command == QLatin1String("queue-set-autoplay")) return handleQueueSetAutoplay(args);
+    if (command == QLatin1String("queue-set-autoplay-source")) return handleQueueSetAutoplaySource(args);
     if (command == QLatin1String("queue-play-config")) return handleQueuePlayConfig(args);
     if (command == QLatin1String("queue-set-live-mirror")) return handleQueueSetLiveMirror(args);
     if (command == QLatin1String("queue-load-more")) return handleQueueLoadMore(args);
@@ -9830,6 +9836,30 @@ QJsonObject RuntimeIpcV2::handleQueueSetAutoplay(const QJsonObject &args)
     };
 }
 
+QJsonObject RuntimeIpcV2::handleQueueSetAutoplaySource(const QJsonObject &args)
+{
+    const auto sourceVal = args.value(QStringLiteral("source"));
+    if (!sourceVal.isString()) {
+        return makeError(QStringLiteral("queue-set-autoplay-source needs string \"source\""),
+                         QStringLiteral("invalid-request"));
+    }
+    QString err;
+    if (!m_core.setQueueAutoplaySource(sourceVal.toString(), &err)) {
+        return makeError(err.isEmpty() ? QStringLiteral("Invalid Autoplay source") : err,
+                         QStringLiteral("invalid-request"));
+    }
+    return {
+        {QStringLiteral("source"), m_core.queueAutoplayPreference()},
+        {QStringLiteral("queue_autoplay_preference"), m_core.queueAutoplayPreference()},
+        {QStringLiteral("queue_autoplay_source"), m_core.queueAutoplaySource()},
+        {QStringLiteral("queue_autoplay_source_id"), m_core.queueAutoplaySourceId()},
+        {QStringLiteral("queue_autoplay_label"), m_core.queueAutoplayLabel()},
+        {QStringLiteral("queue_autoplay_reason"), m_core.queueAutoplayReason()},
+        {QStringLiteral("queue_autoplay_sources"), m_core.queueAutoplaySourcesJson()},
+        {QStringLiteral("status"), m_core.ipcStatus()},
+    };
+}
+
 QJsonObject RuntimeIpcV2::handleQueuePlayConfig(const QJsonObject &args)
 {
     if (!m_core.m_state) return makeError(QStringLiteral("Runtime settings are unavailable"));
@@ -9898,6 +9928,11 @@ QJsonObject RuntimeIpcV2::handleQueueLoadMore(const QJsonObject &args)
         {QStringLiteral("queue_continuation_kind"), m_core.queueContinuationKind()},
         {QStringLiteral("queue_can_generate"), m_core.queueCanGenerate()},
         {QStringLiteral("queue_autoplay_source"), m_core.queueAutoplaySource()},
+        {QStringLiteral("queue_autoplay_source_id"), m_core.queueAutoplaySourceId()},
+        {QStringLiteral("queue_autoplay_preference"), m_core.queueAutoplayPreference()},
+        {QStringLiteral("queue_autoplay_label"), m_core.queueAutoplayLabel()},
+        {QStringLiteral("queue_autoplay_reason"), m_core.queueAutoplayReason()},
+        {QStringLiteral("queue_autoplay_sources"), m_core.queueAutoplaySourcesJson()},
         {QStringLiteral("queue_autoplay_run"), m_core.queueAutoplayRun()},
         {QStringLiteral("queue_generated_start_index"), m_core.queueGeneratedStartIndex()},
         {QStringLiteral("has_more"), m_core.dynamicQueueHasMore()},
@@ -19435,6 +19470,7 @@ QJsonObject RuntimeIpcV2::handleUiLegacySettingsExport()
         QStringLiteral("ui.tabBarConfig"),
         QStringLiteral("tray.alwaysVisible"),
         QStringLiteral("queue.autoplay"),
+        QStringLiteral("queue.autoplay.source"),
         QStringLiteral("artwork.size"),
     };
 

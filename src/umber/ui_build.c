@@ -2316,7 +2316,19 @@ static void emit_player_bar_commands(mzt_ui *ui, const gishur_frame *gf,
                             0.0f, th->accent, 0U);
     }
     if (ui->autoplay_enabled && mzt_find_box_ui(ui, gf, ID_BTN_AUTOPLAY, &b)) {
-        if (mzt_hover_hit(ui, &b, allow_hover)) ui->hover_text = "Autoplay is on. Click to turn it off.";
+        if (mzt_hover_hit(ui, &b, allow_hover)) {
+            if (ipc->queue_autoplay_reason[0] != '\0') {
+                snprintf(ui->autoplay_hover_buf, sizeof(ui->autoplay_hover_buf),
+                         "Autoplay skipped: %s. Right-click to choose source.", ipc->queue_autoplay_reason);
+                ui->hover_text = ui->autoplay_hover_buf;
+            } else if (ipc->queue_autoplay_source[0] != '\0') {
+                snprintf(ui->autoplay_hover_buf, sizeof(ui->autoplay_hover_buf),
+                         "Autoplay is on (%s). Click to turn off, right-click for source.", ipc->queue_autoplay_source);
+                ui->hover_text = ui->autoplay_hover_buf;
+            } else {
+                ui->hover_text = "Autoplay is on. Click to turn it off, right-click for source.";
+            }
+        }
         bool hov = allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
         if (hov) mzt_emit_fill(ui, ID_BTN_AUTOPLAY, &b, 5.0f, th->btn_hover, 0U);
         mzt_emit_image_xywh(ui, ID_BTN_AUTOPLAY, MZT_IMG_AUTOPLAY, b.x + 7.0f, b.y + 7.0f, 20.0f, 20.0f,
@@ -4602,17 +4614,44 @@ static int ext_section_header_count(const mzt_ipc_state *ipc, const mzt_ext_sect
 }
 
 static void declare_queue_more(mzt_ui *ui, const mzt_ipc_state *st, gishur_node_idx list, bool sidebar, float max_w) {
+    mzt_queue_footer_mode mode = mzt_queue_footer_mode_for(ui, st);
     gishur_decl footer = gishur_decl_default(gishur_id_make(sidebar ? ID_RS_QUEUE_FOOTER : ID_QUEUE_FOOTER), list);
     footer.axis = GISHUR_AXIS_HORIZONTAL;
     footer.main_align = footer.cross_align = GISHUR_ALIGN_CENTER;
     footer.width = gishur_size_grow(0.0f, 0.0f);
     footer.height = gishur_size_fixed(QUEUE_FOOTER_H);
+    if (mode == MZT_QUEUE_FOOTER_REASON) {
+        footer.gap = 8.0f;
+        gishur_node_idx parent = mzt_push_node(ui->gctx, &footer);
+        const char *act_lbl = mzt_queue_autoplay_is_pinned(st) ? "Use Automatic" : "Autoplay source...";
+        float bw = ceilf(mzt_measure_text_w(ui, act_lbl, STYLE_SMALL_BOLD)) + 20.0f;
+        if (bw < 96.0f) bw = 96.0f;
+        if (max_w > 32.0f && bw > max_w - 16.0f) bw = floorf(max_w - 16.0f);
+        float avail_reason = max_w - bw - 28.0f;
+        if (avail_reason >= 64.0f && st != NULL && st->queue_autoplay_reason[0] != '\0') {
+            float rw = ceilf(mzt_measure_text_w(ui, st->queue_autoplay_reason, STYLE_SMALL)) + 4.0f;
+            if (rw > avail_reason) rw = floorf(avail_reason);
+            gishur_decl reason = gishur_decl_default(
+                gishur_id_make(sidebar ? ID_RS_QUEUE_AUTOPLAY_REASON : ID_QUEUE_AUTOPLAY_REASON), parent);
+            reason.width = gishur_size_fixed(rw);
+            reason.height = gishur_size_fixed(20.0f);
+            mzt_push_node(ui->gctx, &reason);
+        }
+        gishur_decl action = gishur_decl_default(
+            gishur_id_make(sidebar ? ID_RS_QUEUE_AUTOPLAY_ACTION : ID_QUEUE_AUTOPLAY_ACTION), parent);
+        action.width = gishur_size_fixed(bw);
+        action.height = gishur_size_fixed(24.0f);
+        mzt_push_node(ui->gctx, &action);
+        return;
+    }
     gishur_node_idx parent = mzt_push_node(ui->gctx, &footer);
     gishur_decl button = gishur_decl_default(gishur_id_make(sidebar ? ID_RS_QUEUE_LOAD_MORE : ID_BTN_LOAD_MORE), parent);
-    const char *lbl = mzt_queue_more_label(ui, st);
+    char lbl_buf[128];
+    const char *lbl = mzt_queue_more_label_buf(ui, st, lbl_buf, sizeof(lbl_buf));
     float bw = ceilf(mzt_measure_text_w(ui, lbl, STYLE_SMALL_BOLD)) + 28.0f;
+    float max_bw = (st != NULL && st->queue_autoplay_label[0] != '\0') ? 280.0f : 240.0f;
     if (bw < 176.0f) bw = 176.0f;
-    if (bw > 240.0f) bw = 240.0f;
+    if (bw > max_bw) bw = max_bw;
     if (max_w > 32.0f && bw > max_w - 16.0f) bw = floorf(max_w - 16.0f);
     button.width = gishur_size_fixed(bw);
     button.height = gishur_size_fixed(24.0f);
@@ -4623,6 +4662,36 @@ static void emit_queue_more(mzt_ui *ui, const mzt_ipc_state *st, const gishur_fr
                             const gishur_box *vp, uint16_t clip, bool sidebar, bool hover) {
     mzt_queue_footer_mode mode = mzt_queue_footer_mode_for(ui, st);
     if (mode == MZT_QUEUE_FOOTER_NONE) return;
+    if (mode == MZT_QUEUE_FOOTER_REASON) {
+        uint32_t rid = sidebar ? ID_RS_QUEUE_AUTOPLAY_REASON : ID_QUEUE_AUTOPLAY_REASON;
+        uint32_t aid = sidebar ? ID_RS_QUEUE_AUTOPLAY_ACTION : ID_QUEUE_AUTOPLAY_ACTION;
+        gishur_box rb;
+        if (mzt_find_box_ui(ui, gf, rid, &rb)) {
+            gishur_box rhit = {.x = fmaxf(rb.x, vp->x), .y = fmaxf(rb.y, vp->y)};
+            rhit.width = fminf(rb.x + rb.width, vp->x + vp->width) - rhit.x;
+            rhit.height = fminf(rb.y + rb.height, vp->y + vp->height) - rhit.y;
+            if (rhit.width > 0.0f && rhit.height > 0.0f) {
+                if (sidebar) ui->last_rs_autoplay_reason_box = rhit;
+                else ui->last_queue_autoplay_reason_box = rhit;
+                mzt_emit_text(ui, rid, &rb, st->queue_autoplay_reason, STYLE_SMALL,
+                              ui->theme->text_muted, false, false, clip);
+            }
+        }
+        gishur_box ab;
+        if (mzt_find_box_ui(ui, gf, aid, &ab)) {
+            gishur_box ahit = {.x = fmaxf(ab.x, vp->x), .y = fmaxf(ab.y, vp->y)};
+            ahit.width = fminf(ab.x + ab.width, vp->x + vp->width) - ahit.x;
+            ahit.height = fminf(ab.y + ab.height, vp->y + vp->height) - ahit.y;
+            if (ahit.width > 0.0f && ahit.height > 0.0f) {
+                if (sidebar) ui->last_rs_autoplay_action_box = ahit;
+                else ui->last_queue_autoplay_action_box = ahit;
+                const char *act_lbl = mzt_queue_autoplay_is_pinned(st) ? "Use Automatic" : "Autoplay source...";
+                mzt_emit_kv_button(ui, aid, &ab, act_lbl, false, false,
+                                   hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ahit), clip);
+            }
+        }
+        return;
+    }
     uint32_t id = sidebar ? ID_RS_QUEUE_LOAD_MORE : ID_BTN_LOAD_MORE;
     gishur_box b;
     if (!mzt_find_box_ui(ui, gf, id, &b)) return;
@@ -4639,7 +4708,9 @@ static void emit_queue_more(mzt_ui *ui, const mzt_ipc_state *st, const gishur_fr
     ui->queue_button_revision = st->queue_revision;
     ui->queue_button_connection = st->connection_generation;
     ui->queue_button_incarnation = st->incarnation;
-    mzt_emit_kv_button(ui, id, &b, mzt_queue_more_label(ui, st), false, false,
+    char lbl_buf[128];
+    const char *lbl = mzt_queue_more_label_buf(ui, st, lbl_buf, sizeof(lbl_buf));
+    mzt_emit_kv_button(ui, id, &b, lbl, false, false,
                        hover && !mzt_queue_busy(st) && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &hit), clip);
 }
 
@@ -6381,9 +6452,13 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     ui->last_track_corner_box = (gishur_box){0};
     ui->last_tuner_bar_box = (gishur_box){0};
     ui->last_queue_load_more_box = (gishur_box){0};
+    ui->last_queue_autoplay_reason_box = (gishur_box){0};
+    ui->last_queue_autoplay_action_box = (gishur_box){0};
     ui->last_tuner_close_box = (gishur_box){0};
     ui->tuner_chip_box_count = 0;
     ui->last_rs_load_more_box = (gishur_box){0};
+    ui->last_rs_autoplay_reason_box = (gishur_box){0};
+    ui->last_rs_autoplay_action_box = (gishur_box){0};
     ui->last_files_hint_close_box = (gishur_box){0};
     ui->rs_info_hover_field = -1;
     memset(ui->rs_info_link_valid, 0, sizeof(ui->rs_info_link_valid));
@@ -8581,8 +8656,10 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 }
                 if (mzt_find_box_ui(ui, &gf, rid, &b) &&
                     (!has_table_vp || (b.y < table_vp.y + table_vp.height - 0.5f && b.y + b.height > table_vp.y + 0.5f))) {
-                    emit_table_section_separator(ui, (uint32_t)rid, &b, "Autoplay",
-                                                 ipc->queue_autoplay_source, 8.0f, list_clip);
+                    const char *sep_left = NULL, *sep_right = NULL;
+                    mzt_queue_sep_labels(ipc, &sep_left, &sep_right);
+                    emit_table_section_separator(ui, (uint32_t)rid, &b, sep_left,
+                                                 sep_right, 8.0f, list_clip);
                 }
                 continue;
             }
@@ -9047,8 +9124,10 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                         rm->is_separator = true;
                     }
                     if (!has_rq_vp || (b.y < rq_vp.y + rq_vp.height - 0.5f && b.y + b.height > rq_vp.y + 0.5f)) {
-                        emit_table_section_separator(ui, (uint32_t)rrid, &b, "Autoplay",
-                                                     ipc->queue_autoplay_source, 6.0f, rq_clip);
+                        const char *sep_left = NULL, *sep_right = NULL;
+                        mzt_queue_sep_labels(ipc, &sep_left, &sep_right);
+                        emit_table_section_separator(ui, (uint32_t)rrid, &b, sep_left,
+                                                     sep_right, 6.0f, rq_clip);
                     }
                     continue;
                 }

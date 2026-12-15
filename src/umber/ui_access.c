@@ -311,9 +311,11 @@ static void rows(mzt_access *a, const char *parent, bool sidebar) {
         gishur_box b = intersect(box(a, tag), vp);
         if (b.height < 1 || b.width < 1) continue;
         if (r->is_separator || r->global_index < 0) {
-            const char *sep_lbl = (a->st && a->st->queue_autoplay_source[0] != '\0')
-                ? format(a, "Autoplay \xC2\xB7 %s", a->st->queue_autoplay_source)
-                : "Autoplay";
+            const char *sep_left = NULL, *sep_right = NULL;
+            mzt_queue_sep_labels(a->st, &sep_left, &sep_right);
+            const char *sep_lbl = (sep_right != NULL && sep_right[0] != '\0')
+                ? format(a, "%s \xC2\xB7 %s", sep_left, sep_right)
+                : copy(a, sep_left);
             node(a, p, b, format(a, "%s/%s-separator", view, sidebar ? "queue" : "list"),
                  "separator", sep_lbl, "", ENABLED, 0);
             continue;
@@ -632,15 +634,32 @@ static void workspace(mzt_access *a, const char *root) {
             button(a, p, box(a, ID_TH_BASE + (uint64_t)i), format(a, "%s/column[%d]", a->tree.screen, u->active_cols[i].col_kind),
                    u->active_cols[i].label);
         rows(a, p, false);
-        if (u->view == MZT_VIEW_QUEUE)
-            node(a, p, u->last_queue_load_more_box, "queue/load-more", "button", mzt_queue_more_label(u, a->st),
+        if (u->view == MZT_VIEW_QUEUE) {
+            char q_more_lbl[128];
+            node(a, p, u->last_queue_load_more_box, "queue/load-more", "button",
+                 mzt_queue_more_label_buf(u, a->st, q_more_lbl, sizeof(q_more_lbl)),
                  "", mzt_queue_busy(a->st) ? 0U : ENABLED, ACT);
+            if (u->last_queue_autoplay_reason_box.width > 0.0f && a->st && a->st->queue_autoplay_reason[0] != '\0')
+                node(a, p, u->last_queue_autoplay_reason_box, "queue/autoplay-reason", "text",
+                     a->st->queue_autoplay_reason, "", ENABLED, 0);
+            if (u->last_queue_autoplay_action_box.width > 0.0f)
+                node(a, p, u->last_queue_autoplay_action_box, "queue/autoplay-action", "button",
+                     mzt_queue_autoplay_is_pinned(a->st) ? "Use Automatic" : "Autoplay source...", "", ENABLED, ACT);
+        }
         if (u->view == MZT_VIEW_LIBRARY) button(a, p, u->last_track_corner_box, "library/columns", "Track columns");
     }
     if (mzt_right_sidebar_active(&u->layout, u->view)) {
         rows(a, p, true);
-        node(a, p, u->last_rs_load_more_box, "frame/load-queue", "button", mzt_queue_more_label(u, a->st),
+        char rs_more_lbl[128];
+        node(a, p, u->last_rs_load_more_box, "frame/load-queue", "button",
+             mzt_queue_more_label_buf(u, a->st, rs_more_lbl, sizeof(rs_more_lbl)),
              "", mzt_queue_busy(a->st) ? 0U : ENABLED, ACT);
+        if (u->last_rs_autoplay_reason_box.width > 0.0f && a->st && a->st->queue_autoplay_reason[0] != '\0')
+            node(a, p, u->last_rs_autoplay_reason_box, "frame/autoplay-reason", "text",
+                 a->st->queue_autoplay_reason, "", ENABLED, 0);
+        if (u->last_rs_autoplay_action_box.width > 0.0f)
+            node(a, p, u->last_rs_autoplay_action_box, "frame/autoplay-action", "button",
+                 mzt_queue_autoplay_is_pinned(a->st) ? "Use Automatic" : "Autoplay source...", "", ENABLED, ACT);
         static const char *const info[] = {"Track", "Artist", "Album", "Genre", "Year", "Source"};
         for (int i = 0; i < 6; ++i) if (u->rs_info_link_valid[i])
             node(a, p, u->rs_info_link_boxes[i], format(a, "frame/info[%d]", i), "link", info[i], "", ENABLED, ACT);

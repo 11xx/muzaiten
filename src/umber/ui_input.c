@@ -86,6 +86,8 @@ typedef enum mzt_ctx_action {
     CTX_Q_PASTE,
     CTX_Q_REMOVE,
     CTX_Q_TOGGLE_AUTOPLAY,
+    CTX_Q_SET_AUTOPLAY_SOURCE,
+    CTX_Q_OPEN_AUTOPLAY_SOURCES,
     CTX_Q_UNDO,
     CTX_Q_REDO,
     CTX_Q_DEDUP,
@@ -3622,6 +3624,55 @@ static void open_files_ctx_menu(mzt_ui *ui, float mx, float my,
     mzt_ctx_menu_add_item(ui, "Import directory into library", "i", CTX_FILES_SCAN_DIR, rm != NULL && rm->is_dir ? 1 : 0, NULL);
 }
 
+static const char *autoplay_source_pref_label(const mzt_ipc_state *st) {
+    if (st == NULL || st->queue_autoplay_preference[0] == '\0' ||
+        strcmp(st->queue_autoplay_preference, "auto") == 0) {
+        return "Automatic";
+    }
+    for (size_t i = 0U; i < st->queue_autoplay_source_count; ++i) {
+        if (strcmp(st->queue_autoplay_sources[i].id, st->queue_autoplay_preference) == 0 &&
+            st->queue_autoplay_sources[i].label[0] != '\0') {
+            return st->queue_autoplay_sources[i].label;
+        }
+    }
+    if (strcmp(st->queue_autoplay_preference, "local") == 0) return "Local Radio";
+    if (strncmp(st->queue_autoplay_preference, "extension:", 10U) == 0)
+        return st->queue_autoplay_preference + 10U;
+    return st->queue_autoplay_preference;
+}
+
+static void populate_autoplay_source_menu(mzt_ui *ui, const mzt_ipc_state *st) {
+    const char *pref = (st != NULL && st->queue_autoplay_preference[0] != '\0')
+        ? st->queue_autoplay_preference : "auto";
+    if (st != NULL && st->queue_autoplay_source_count > 0U) {
+        for (size_t i = 0U; i < st->queue_autoplay_source_count; ++i) {
+            const mzt_autoplay_source *src = &st->queue_autoplay_sources[i];
+            if (src->id[0] == '\0') continue;
+            bool checked = src->selected || (strcmp(src->id, pref) == 0);
+            mzt_ctx_menu_add_check(ui, src->label[0] != '\0' ? src->label : src->id,
+                                   checked, CTX_Q_SET_AUTOPLAY_SOURCE, 0, src->id);
+            if (ui->ctx_menu.count > 0) {
+                mzt_ctx_item *it = &ui->ctx_menu.items[ui->ctx_menu.count - 1];
+                if (!src->available && src->reason[0] != '\0') {
+                    cat_copy(it->shortcut, sizeof(it->shortcut), src->reason);
+                } else if (src->recommendation_label[0] != '\0' &&
+                           strcasecmp(src->recommendation_label, it->label) != 0) {
+                    cat_copy(it->shortcut, sizeof(it->shortcut), src->recommendation_label);
+                }
+            }
+        }
+    } else {
+        mzt_ctx_menu_add_check(ui, "Automatic", strcmp(pref, "auto") == 0,
+                               CTX_Q_SET_AUTOPLAY_SOURCE, 0, "auto");
+        mzt_ctx_menu_add_check(ui, "Local Radio", strcmp(pref, "local") == 0,
+                               CTX_Q_SET_AUTOPLAY_SOURCE, 0, "local");
+    }
+    if (st != NULL && st->queue_autoplay_reason[0] != '\0') {
+        mzt_ctx_menu_add_sep(ui);
+        mzt_ctx_menu_add_header(ui, st->queue_autoplay_reason);
+    }
+}
+
 static void open_queue_separator_ctx_menu(mzt_ui *ui, float mx, float my, bool sidebar) {
     mzt_ctx_menu_begin(ui, mx, my);
     ui->ctx_menu.rs_queue = sidebar;
@@ -3683,6 +3734,11 @@ static void open_queue_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_visibl
         mzt_ctx_menu_add_sep(ui);
     }
     mzt_ctx_menu_add_check(ui, "Autoplay", ui->autoplay_enabled, CTX_Q_TOGGLE_AUTOPLAY, 0, NULL);
+    {
+        char src_lbl[128];
+        snprintf(src_lbl, sizeof(src_lbl), "Autoplay source: %s...", autoplay_source_pref_label(st));
+        mzt_ctx_menu_add_item(ui, src_lbl, NULL, CTX_Q_OPEN_AUTOPLAY_SOURCES, 0, NULL);
+    }
     mzt_ctx_menu_add_sep(ui);
     mzt_ctx_menu_add_item(ui, "Undo queue edit", "Ctrl+Z", CTX_Q_UNDO, 0, NULL);
     mzt_ctx_menu_add_item(ui, "Redo queue edit", "Ctrl+Shift+Z", CTX_Q_REDO, 0, NULL);
@@ -4095,6 +4151,9 @@ bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_s
     if (rhit == ID_BTN_AUTOPLAY) {
         mzt_ctx_menu_begin(ui, mx, my);
         mzt_ctx_menu_add_check(ui, "Autoplay", ui->autoplay_enabled, CTX_Q_TOGGLE_AUTOPLAY, 0, NULL);
+        mzt_ctx_menu_add_sep(ui);
+        mzt_ctx_menu_add_header(ui, "Autoplay source");
+        populate_autoplay_source_menu(ui, st);
         ui->ctx_menu.open = true;
         return true;
     }
@@ -4355,6 +4414,8 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
     int t_pl = ui->ctx_menu.target_playlist_idx;
     int64_t t_item = ui->ctx_menu.target_playlist_item_id;
     const uint64_t playlist_serial = ui->ctx_menu.target_playlist_serial;
+    const float ctx_ax = ui->ctx_menu.anchor_x;
+    const float ctx_ay = ui->ctx_menu.anchor_y;
 
     mzt_ctx_menu_close(ui);
     if (ui->open_menu_idx >= 0) mzt_close_all_popups(ui);
@@ -4700,6 +4761,19 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
         if (ipc != NULL) mzt_ipc_queue_set_autoplay(ipc, ui->autoplay_enabled);
         mzt_ui_set_notice(ui, ui->autoplay_enabled ? "Autoplay enabled" : "Autoplay disabled");
         return true;
+    case CTX_Q_OPEN_AUTOPLAY_SOURCES:
+        mzt_ctx_menu_begin(ui, ctx_ax, ctx_ay);
+        mzt_ctx_menu_add_header(ui, "Autoplay source");
+        populate_autoplay_source_menu(ui, st);
+        return true;
+    case CTX_Q_SET_AUTOPLAY_SOURCE: {
+        const char *src_id = it.arg_str[0] != '\0' ? it.arg_str : "auto";
+        if (ipc != NULL) mzt_ipc_queue_set_autoplay_source(ipc, src_id);
+        char notice_buf[160];
+        snprintf(notice_buf, sizeof(notice_buf), "Autoplay source: %s", it.label[0] != '\0' ? it.label : src_id);
+        mzt_ui_set_notice(ui, notice_buf);
+        return true;
+    }
     case CTX_Q_UNDO:
         if (ipc != NULL) mzt_ipc_queue_undo(ipc);
         return true;
@@ -5844,6 +5918,10 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
         mzt_ipc_queue_set_autoplay(ipc, ui->autoplay_enabled);
         mzt_ui_set_notice(ui, ui->autoplay_enabled ? "Autoplay enabled" : "Autoplay disabled");
         break;
+    case MZT_ACT_PB_AUTOPLAY_SOURCE:
+        mzt_ctx_submenu_begin(ui);
+        populate_autoplay_source_menu(ui, st);
+        return true;
 
     /* Radio */
     case MZT_ACT_RADIO_FROM_TRACK:
@@ -10373,6 +10451,20 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         }
 
         /* RightSidebar TrackInfoPanel clickable Artist / Album / File links & Queue Load more */
+        bool rs_ap_act = ui->last_rs_autoplay_action_box.width > 0 &&
+                         mzt_point_in_box(mx, my, &ui->last_rs_autoplay_action_box);
+        if (rs_ap_act || (ui->last_queue_autoplay_action_box.width > 0 &&
+                          mzt_point_in_box(mx, my, &ui->last_queue_autoplay_action_box))) {
+            if (mzt_queue_autoplay_is_pinned(st)) {
+                if (ipc != NULL) mzt_ipc_queue_set_autoplay_source(ipc, "auto");
+                mzt_ui_set_notice(ui, "Autoplay source: Automatic");
+            } else {
+                mzt_ctx_menu_begin(ui, mx, my);
+                mzt_ctx_menu_add_header(ui, "Autoplay source");
+                populate_autoplay_source_menu(ui, st);
+            }
+            return true;
+        }
         bool rs_more_hit = ui->last_rs_load_more_box.width > 0 && mzt_point_in_box(mx, my, &ui->last_rs_load_more_box);
         if (rs_more_hit || (ui->last_queue_load_more_box.width > 0 && mzt_point_in_box(mx, my, &ui->last_queue_load_more_box))) {
             queue_intent(ui, ipc, rs_more_hit, USH_PAGING_MANUAL, 0.0);

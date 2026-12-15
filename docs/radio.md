@@ -484,6 +484,33 @@ The full `features.sqlite` layout — identity, scalar, and embedding tables,
 with units and caveats — is documented in
 [features-schema.md](features-schema.md).
 
+## Mixed-queue Autoplay source choice
+
+Queue Autoplay can continue local, extension, or mixed queues from one control.
+The stored preference (`queue.autoplay.source`, changeable mid-session from
+`Playback > Autoplay source`, the Queue context menu, or the player bar
+Autoplay button right-click menu) accepts three modes:
+
+- **Automatic** (default): follows an intact generated session through its own
+  source, or seeds from the final playable explicit track in intended playback
+  order using that track's own origin (Local Radio for admitted library files,
+  or the owning extension and active account for service tracks).
+- **Local Radio**: finds the latest playable explicit admitted library file in
+  the queue and generates picks locally. Service tracks and loose files are
+  skipped; service metadata is never passed to Local Radio.
+- **Specific enabled provider** (`extension:<id>`): finds that provider's own
+  latest playable explicit track in the queue bound to its active account.
+  Local metadata and other services' tracks are never sent to that provider.
+
+Finite playlist pages always load ahead of Autoplay generation, explicit
+**Start Radio** sessions stay bound to the radio session that started them,
+generated recommendations remain out of backing playlists unless explicitly
+included via Diff, and replies whose queue tail, seed, account binding, or
+source preference changed in flight are discarded. When the chosen source is
+missing, disabled, signed out, or has no eligible track in the queue, Autoplay
+skips generation without guessing, displays the reason, and offers a direct
+switch back to **Automatic**.
+
 ## Telemetry and privacy
 
 The engine records its own picks, your play/skip outcomes, and queue removals

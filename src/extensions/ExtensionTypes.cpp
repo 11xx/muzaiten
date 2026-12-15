@@ -180,6 +180,7 @@ QJsonObject extensionStatusJson(const ExtensionStatus &status)
             {"auto_update_eligible", status.autoUpdateEligible}, {"auto_update_reason", status.autoUpdateReason},
             {"failed_version", status.failedVersion}, {"rollback_reason", status.rollbackReason},
             {QStringLiteral("id"), status.id}, {QStringLiteral("name"), status.name},
+            {QStringLiteral("recommendation_label"), status.recommendationLabel},
             {QStringLiteral("version"), status.version}, {QStringLiteral("publisher"), status.publisher},
             {QStringLiteral("executable"), status.executable},
             {QStringLiteral("capabilities"), QJsonArray::fromStringList(status.capabilities)},

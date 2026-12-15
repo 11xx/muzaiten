@@ -151,6 +151,7 @@ static const mzt_menu_entry MENU_PLAYBACK_ITEMS[] = {
     {"Release device", NULL, false, false, false, MZT_ACT_PB_RELEASE_DEVICE},
     {"Playback resume...", NULL, false, false, false, MZT_ACT_PB_RESUME},
     {"Autoplay", NULL, false, true, false, MZT_ACT_PB_AUTOPLAY},
+    {"Autoplay source", NULL, false, false, true, MZT_ACT_PB_AUTOPLAY_SOURCE},
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
     STOP_AFTER_ITEMS("Stop after: "),
 };
