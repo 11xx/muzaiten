@@ -6649,7 +6649,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             } else if (ui->selected_album[0] != '\0') {
                 alb_match = (strcmp(ui->selected_album, al->album) == 0);
             }
-            bool is_marked = mzt_album_is_marked(ui, al_key);
+            bool is_marked = mzt_album_is_marked(ui, al);
             bool has_alb_sel = (ui->selected_album_key[0] != '\0' || ui->selected_album[0] != '\0' || ui->album_marked_count > 0);
             bool is_sel = ui->library_music_explorer
                 ? (aidx == expanded_album_idx)

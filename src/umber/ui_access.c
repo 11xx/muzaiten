@@ -357,7 +357,7 @@ static void library(mzt_access *a, const char *p) {
         const char *key = *al->selection_key ? al->selection_key : al->album;
         bool selected = u->library_music_explorer ? !strcmp(key, u->explorer_expanded_album_key) :
             ((*u->selected_album_key && *al->selection_key ? !strcmp(key, u->selected_album_key) :
-              !strcmp(al->album, u->selected_album)) || mzt_album_is_marked(u, key) ||
+              !strcmp(al->album, u->selected_album)) || mzt_album_is_marked(u, al) ||
              (!*u->selected_album_key && !*u->selected_album && !u->album_marked_count && !i));
         const char *id = node(a, list, intersect(box(a, ID_ALBUM_TILE_BASE + (uint64_t)i), vp), keyed(a, "library/album", key),
              "row", al->album, al->artist, ENABLED | SELECTED(selected) | EXPANDED(selected && u->library_music_explorer) |

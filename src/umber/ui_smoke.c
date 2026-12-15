@@ -6486,12 +6486,27 @@ static bool smoke_playlist_albums(mzt_renderer *rnd) {
     ui->popup_modal_rect = (mzt_popup_rect){20, 20, 540, 440, true};
     ui->popup_add_pl_list_rect = (mzt_popup_rect){45, 100, 480, 300, true};
     ui->popup_add_pl_new_rect = (mzt_popup_rect){45, 50, 480, 30, true};
+    step = "same legacy title under two artists";
+    if (ui->catalog.album_count != 2) goto done;
+    const mzt_cat_album a = ui->catalog.albums[1], b = ui->catalog.albums[0];
+    const mzt_cat_album gone = {.selection_key = "gone"};
+    if (strcmp(a.selection_key, "A") || strcmp(b.selection_key, "B")) goto done;
+    cat_copy(ui->catalog.albums[0].selection_key, sizeof(b.selection_key), "A");
+    cat_copy(ui->catalog.albums[0].artist, sizeof(b.artist), "Two");
+    if (!mzt_album_mark_add(ui, &a) || mzt_album_is_marked(ui, &ui->catalog.albums[0])) goto done;
+    mzt_album_mark_all(ui);
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_NONE);
+    if (ui->active_modal != MZT_MODAL_ADD_TO_PLAYLIST || ui->album_add.count != 2 ||
+        strcmp(ui->album_add.albums[0].artist, "Two") || strcmp(ui->album_add.albums[1].artist, "One")) goto done;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    mzt_album_mark_clear(ui);
+    ui->catalog.albums[0] = b;
     step = "missing mark";
-    if (!mzt_album_mark_add(ui, "A") || !mzt_album_mark_add(ui, "gone")) goto done;
+    if (!mzt_album_mark_add(ui, &a) || !mzt_album_mark_add(ui, &gone)) goto done;
     send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_NONE);
     if (ui->active_modal != MZT_MODAL_NONE) goto done;
-    mzt_album_mark_remove(ui, "gone");
-    if (!mzt_album_mark_add(ui, "B")) goto done;
+    mzt_album_mark_remove(ui, &gone);
+    if (!mzt_album_mark_add(ui, &b)) goto done;
     step = "track pane owns its shortcut";
     ui->lib_focus_panel = MZT_LP_TRACKS;
     send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_NONE);
@@ -6511,10 +6526,10 @@ static bool smoke_playlist_albums(mzt_renderer *rnd) {
     send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
     step = "selection drift";
     send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_NONE);
-    mzt_album_mark_remove(ui, "A");
+    mzt_album_mark_remove(ui, &a);
     send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, 60, 110, 1);
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
-    if (strstr(wire, "playlist-") || st->album_write_pending || !mzt_album_mark_add(ui, "A")) goto done;
+    if (strstr(wire, "playlist-") || st->album_write_pending || !mzt_album_mark_add(ui, &a)) goto done;
     step = "marked model order and delayed reply";
     if (!mzt_ui_open_context_menu_at(ui, album.x + 8.0f, album.y + 8.0f, st) ||
         !smoke_invoke_context_label(ui, ipc, "Add to Playlist...")) goto done;
