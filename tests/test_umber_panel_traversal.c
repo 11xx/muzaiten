@@ -287,22 +287,26 @@ int main(void) {
     ui->layout.show_tracks_pane = true;
     ui->layout.show_right_sidebar = true;
 
-    /* Navigation cannot steal the Queue's down key. */
+    /* Navigation cannot steal the Queue's down key; captured keys do not trigger workspace commands. */
     mzt_dialogs_open(ui, MZT_DLG_KEYBINDINGS, ipc, NULL);
+    const ush_access_tree *nav_tree = build_tree(ui, st, NULL);
+    assert(!tree_has_label_substr(nav_tree, "button", "Save"));
+    assert(!tree_has_label_substr(nav_tree, "button", "Cancel"));
+    assert(tree_has_label_substr(nav_tree, "button", "Close"));
     ui->dlg.kb_tab = MZT_KB_SCOPE_NAVIGATION;
     ui->dlg.kb_selected_action = 0;
     ui->dlg.kb_capturing = true;
     ui->dlg.kb_chord = false;
     send_key(ui, ipc, SDLK_J, SDL_KMOD_NONE);
+    assert(ui->dlg.active == MZT_DLG_KEYBINDINGS);
     assert(ui->dlg.notice_is_error && strstr(ui->dlg.notice, "Queue"));
+    assert(!mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_NAVIGATION, "open_queue"));
     assert(!mzt_kb_action_is_customized(&ui->dlg.kb_draft, MZT_KB_SCOPE_NAVIGATION, "open_queue"));
-    activate_label(ui, ipc, "button", "Cancel");
+    assert(ui->view == MZT_VIEW_LIBRARY && ui->lib_focus_panel == MZT_LP_TRACKS);
+    activate_label(ui, ipc, "button", "Close");
+    assert(ui->dlg.active == MZT_DLG_NONE);
 
-    /* 4. Key-only save (remapping focus_previous/focus_next + non-layout entries) stays automatic across restart. */
-    mzt_key_seq prev_seq = {0}, next_seq = {0}, nav_seq = {0};
-    assert(mzt_kb_parse_seq("Alt+Left", &prev_seq));
-    assert(mzt_kb_parse_seq("Alt+Right", &next_seq));
-    assert(mzt_kb_parse_seq("Ctrl+Shift+Q", &nav_seq));
+    /* 4. Immediate key-only edits (remapping focus_previous/focus_next + non-layout entries) stay automatic across restart. */
     mzt_dialogs_open(ui, MZT_DLG_KEYBINDINGS, ipc, NULL);
     activate_label(ui, ipc, "tab", "Library");
     umber_frame kb_auto_frame;
@@ -311,15 +315,46 @@ int main(void) {
     assert(tree_has_label_substr(kbtree, "label", "Automatic (follows View > Panel order)"));
     assert(tree_has_label_substr(kbtree, "label", "Albums, Artists, Tracks, Queue"));
     assert(!tree_has_label_substr(kbtree, "button", "Follow Panel Order"));
-    mzt_kb_set_action_override(&ui->dlg.kb_draft, MZT_KB_SCOPE_LIBRARY, "focus_previous", &prev_seq, 1);
-    mzt_kb_set_action_override(&ui->dlg.kb_draft, MZT_KB_SCOPE_LIBRARY, "focus_next", &next_seq, 1);
-    mzt_kb_set_action_override(&ui->dlg.kb_draft, MZT_KB_SCOPE_NAVIGATION, "open_queue", &nav_seq, 1);
-    mzt_kb_set_profile(&ui->dlg.kb_draft, MZT_KB_SCOPE_EXPLORER, "dired_hjkl");
-    ui->dlg.kb_draft.explorer_show_hints = true;
-    activate_label(ui, ipc, "button", "Save");
-    assert(ui->dlg.active == MZT_DLG_NONE);
+    assert(!tree_has_label_substr(kbtree, "button", "Save"));
+    assert(!tree_has_label_substr(kbtree, "button", "Cancel"));
+
+    ui->dlg.scroll_y = 80.0;
+    activate_label(ui, ipc, "row", "Previous panel");
+    activate_label(ui, ipc, "button", "H  x");
+    assert(ui->dlg.active == MZT_DLG_KEYBINDINGS);
+    activate_label(ui, ipc, "button", "Add key");
+    send_key(ui, ipc, SDLK_LEFT, SDL_KMOD_ALT);
+    assert(ui->dlg.active == MZT_DLG_KEYBINDINGS);
+    assert(mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_LIBRARY, "focus_previous"));
     assert(!mzt_kb_has_explicit_focus_order(&ui->kb));
 
+    activate_label(ui, ipc, "row", "Next panel");
+    activate_label(ui, ipc, "button", "L  x");
+    activate_label(ui, ipc, "button", "Add key");
+    send_key(ui, ipc, SDLK_RIGHT, SDL_KMOD_ALT);
+    assert(ui->dlg.active == MZT_DLG_KEYBINDINGS);
+    assert(mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_LIBRARY, "focus_next"));
+    assert(!mzt_kb_has_explicit_focus_order(&ui->kb));
+
+    activate_label(ui, ipc, "tab", "Navigation");
+    activate_label(ui, ipc, "row", "Queue (again reveals playing track)");
+    activate_label(ui, ipc, "button", "Add key");
+    send_key(ui, ipc, SDLK_Q, SDL_KMOD_CTRL | SDL_KMOD_SHIFT);
+    assert(ui->dlg.active == MZT_DLG_KEYBINDINGS);
+    assert(ui->view == MZT_VIEW_LIBRARY);
+    assert(mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_NAVIGATION, "open_queue"));
+
+    activate_label(ui, ipc, "tab", "File explorer");
+    activate_label(ui, ipc, "combobox", "Vim-style (j/k/h/l)");
+    activate_label(ui, ipc, "menuitem", "Dired-style + hjkl arrows");
+    assert(ui->dlg.active == MZT_DLG_KEYBINDINGS);
+    assert(strcmp(ui->kb.scopes[MZT_KB_SCOPE_EXPLORER].profile, "dired_hjkl") == 0);
+    activate_label(ui, ipc, "checkbox", "Show keyboard hints in File explorer");
+    assert(ui->dlg.active == MZT_DLG_KEYBINDINGS);
+    assert(ui->kb.explorer_show_hints);
+    assert(!mzt_kb_has_explicit_focus_order(&ui->kb));
+
+    /* Durability is already on disk before closing the editor. */
     char *dsl_key_only = read_file_text(ui->keybinds_path);
     assert(strstr(dsl_key_only, "focus-order") == NULL);
     assert(strstr(dsl_key_only, "bind focus_previous") != NULL);
@@ -328,6 +363,9 @@ int main(void) {
     assert(strstr(dsl_key_only, "profile dired_hjkl") != NULL);
     assert(strstr(dsl_key_only, "show-hints yes") != NULL);
     free(dsl_key_only);
+
+    activate_label(ui, ipc, "button", "Close");
+    assert(ui->dlg.active == MZT_DLG_NONE);
 
     /* Simulate process restart: fresh UI loads workspace.state + keybindings.dsl. */
     mzt_ui_destroy(ui);
@@ -376,7 +414,7 @@ int main(void) {
     assert(strstr(dsl_after_panel, "focus-order artists albums tracks queue") != NULL);
     free(dsl_after_panel);
 
-    /* Keybindings Library tab shows override; Follow Panel Order respects Cancel vs Save and preserves other entries. */
+    /* Keybindings Library tab shows override; Follow Panel Order applies immediately while preserving other entries. */
     mzt_dialogs_open(ui, MZT_DLG_KEYBINDINGS, ipc, NULL);
     activate_label(ui, ipc, "tab", "Library");
     umber_frame kb_exp_frame;
@@ -384,23 +422,18 @@ int main(void) {
     assert(!frame_has_em_dash(&kb_exp_frame));
     assert(tree_has_label_substr(kbtree, "label", "Custom keyboard focus-order"));
     assert(tree_has_label_substr(kbtree, "label", "Artists, Albums, Tracks, Queue"));
+    assert(!tree_has_label_substr(kbtree, "button", "Save"));
+    assert(!tree_has_label_substr(kbtree, "button", "Cancel"));
     activate_label(ui, ipc, "button", "Follow Panel Order");
-    kbtree = build_tree(ui, st, NULL);
-    assert(tree_has_label_substr(kbtree, "label", "Automatic (follows View > Panel order)"));
-    assert(tree_has_label_substr(kbtree, "label", "Albums, Artists, Tracks, Queue"));
-    /* Cancel keeps the explicit override untouched. */
-    activate_label(ui, ipc, "button", "Cancel");
-    assert(mzt_kb_has_explicit_focus_order(&ui->kb));
-
-    /* Now Follow Panel Order + Save returns to automatic while preserving non-layout keybinds/profiles. */
-    mzt_dialogs_open(ui, MZT_DLG_KEYBINDINGS, ipc, NULL);
-    activate_label(ui, ipc, "tab", "Library");
-    activate_label(ui, ipc, "button", "Follow Panel Order");
-    activate_label(ui, ipc, "button", "Save");
+    assert(ui->dlg.active == MZT_DLG_KEYBINDINGS);
     assert(!mzt_kb_has_explicit_focus_order(&ui->kb));
     assert(mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_NAVIGATION, "open_queue"));
     assert(strcmp(ui->kb.scopes[MZT_KB_SCOPE_EXPLORER].profile, "dired_hjkl") == 0);
     assert(ui->kb.explorer_show_hints);
+    kbtree = build_tree(ui, st, NULL);
+    assert(tree_has_label_substr(kbtree, "label", "Automatic (follows View > Panel order)"));
+    assert(tree_has_label_substr(kbtree, "label", "Albums, Artists, Tracks, Queue"));
+    assert(!tree_has_label_substr(kbtree, "button", "Follow Panel Order"));
 
     char *dsl_after_auto = read_file_text(ui->keybinds_path);
     assert(strstr(dsl_after_auto, "focus-order") == NULL);
@@ -408,6 +441,16 @@ int main(void) {
     assert(strstr(dsl_after_auto, "profile dired_hjkl") != NULL);
     assert(strstr(dsl_after_auto, "show-hints yes") != NULL);
     free(dsl_after_auto);
+
+    activate_label(ui, ipc, "button", "Close");
+    assert(ui->dlg.active == MZT_DLG_NONE);
+    mzt_dialogs_open(ui, MZT_DLG_KEYBINDINGS, ipc, NULL);
+    activate_label(ui, ipc, "tab", "Library");
+    kbtree = build_tree(ui, st, NULL);
+    assert(tree_has_label_substr(kbtree, "label", "Automatic (follows View > Panel order)"));
+    assert(!tree_has_label_substr(kbtree, "button", "Follow Panel Order"));
+    activate_label(ui, ipc, "button", "Close");
+    assert(ui->dlg.active == MZT_DLG_NONE);
 
     /* Traversal immediately follows layout.panel_order again, and Panel Order reflects automatic mode. */
     ui->lib_focus_panel = MZT_LP_TRACKS;
