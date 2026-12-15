@@ -632,97 +632,51 @@ not mean that playback or a provider-side operation completed. See
 
 ### Convert stored extension observations
 
+Use this offline command when older extension listings and recordings still
+have separate identities. A normal writable start prepares Core schema 34.
+Changing observation coordinates is a separate, explicit operation. Earlier
+builds that support only schema 33 cannot open a schema 34 store.
+
+Close the desktop and runtime. Keep a verified private copy of the complete
+generation, including both Core and History, before applying a conversion.
+The preview requires a readable matching pair. It reads the installed
+extension manifests by default. Use `--extensions-path <directory>` for a
+specific set of manifests and use the same directory when applying.
+
 ```sh
-muzaiten [--json] identity convert-extension-observations [--dry-run | --apply --confirm-digest <sha256>] [--extensions-path <dir>]
+muzaiten --json identity convert-extension-observations --dry-run
 ```
 
-Converts legacy extension observation coordinates, resolves v29 collision groups,
-retires fabricated artist lookup rows, quarantines invalid release keys
-(`OLAK5uy_...`), flags legacy RGBA or unregistered `private-image/1` records, and
-converges account-scoped extension observations onto public entities where the
-store already holds public proof.
+The default mode is a read-only preview. Check `manifests_loaded`, `counts`,
+`resolved_collisions`, `unproved_rows`, `skipped` and `anomalies`. Store the
+report privately. It can contain local paths and account identifiers.
+Review the proposed assignments for old coordinates, retired artist lookups
+and quarantined release keys. A syntactically valid key alone cannot prove a
+public identity. Unproved account observations remain private. A disputed
+pair or conflicting public listing can prevent an entire group from merging.
 
-**Invariants and safety boundaries:**
-- Existing MDM records (`entity`, `record`, `evidence`, `link`, `annotation`,
-  `playlist`, `occurrence`, `history_listen`, and `ops_queue_doc`) are never
-  edited or deleted, and retained `ops_observation_identity_v29` rows remain
-  immutable. Retired v29 coordinates are indexed in
-  `ops_observation_identity_v29_retired`, and resolved or retired v29 and
-  active `scope=1` coordinate mappings are recorded in full (including
-  `subject_kind` and `public_id`) inside `plan_digest`, the report
-  (`resolved_collisions[].source_assignments`, `retired_v29_mappings`,
-  `retired_coord_mappings`), and the durable `ops_command` audit receipt.
-- Applied conversion state is stored in `ops_observation_identity_conversion`;
-  dry-run planning reads only dedicated operational state and never consults
-  `ops_command` receipts. Command receipts are audit-only, use chunked storage
-  for large plans, and bound the stored JSON report payload (signaling
-  truncation of verbose detail arrays via `report_truncated: true` while keeping
-  summary counts and `plan_digest` exact).
-- Promotion never runs on key grammar alone: an account-scoped row converges
-  only when the store already holds public proof for the same coordinate (a
-  `scope=0` coordinate, a held public listing from a checked catalogue
-  observation or Mahaf import, or public catalogue evidence for non-listing
-  entities). Unproved rows remain account-scoped and are reported under
-  `counts.unproved_account_rows` and `unproved_rows`.
-- Private metadata (`private-metadata/1`), likes, account labels, and
-  credentials are never copied into `catalogue-metadata/1`.
-- `--dry-run` is the default, opens strictly read-only, creates no lock file,
-  and computes a deterministic SHA-256 `plan_digest`.
-- `--apply` requires `--confirm-digest <sha256>`, runs atomically in one write
-  transaction under the exclusive generation lease, records the applied digest
-  in `ops_observation_identity_conversion` and an audit receipt in `ops_command`,
-  and replays the stored receipt (`replayed: true`, `changed: false`) on
-  repeated runs with the same digest.
-- Anomalous groups (such as standing `rejected`, `retracted`, or `disputed`
-  `same-as` heads, duplicate held public listings, or account coordinates
-  pointing to a distinct held public listing) are skipped and reported under
-  `anomalies` without blocking other groups; `plan_digest` commits to the exact
-  reported anomalies.
-- Exit codes: `0` on success, `1` on usage or storage error, `2` on `Busy` (a
-  live instance holds the store), `StaleRevision` (digest mismatch or store
-  changed), or `MigrationRequired` (store schema is older than v34).
+Use the exact `plan_digest` from the reviewed preview as `$digest`.
 
-**Operator flow (offline):**
-1. **Close Muzaiten:** stop the desktop app and confirm no background
-   `muzaiten` process holds the generation lease.
-2. **Back up the store:** copy the active generation directory (including
-   `core.sqlite*` and `history.sqlite*`) to a timestamped `0700` backup
-   directory, and export a full private library bundle:
-   ```sh
-   cp -a "$GEN_DIR" "$BACKUP_DIR" && chmod 700 "$BACKUP_DIR"
-   muzaiten export library "$BACKUP_DIR/pre-conversion-backup.mlb"
-   ```
-3. **Dry run and inspect:**
-   ```sh
-   muzaiten --json identity convert-extension-observations --dry-run > dry-run.json
-   ```
-   Review `plan_digest`, `manifests_loaded`, `counts` (including
-   `unproved_account_rows`, `observation_pair_conflict`,
-   `collision_groups_resolved`, `releases_quarantined_olak`,
-   `artists_retired_fabricated`, and `skipped_unmapped`), `pair_conflicts`,
-   `resolved_collisions`, `quarantined_releases`, `retired_artist_lookups`,
-   `unproved_rows`, `skipped`, and `anomalies`. Confirm active extensions appear
-   in `manifests_loaded` rather than `skipped_unmapped`.
-4. **Apply with the reviewed digest:**
-   ```sh
-   muzaiten --json identity convert-extension-observations --apply --confirm-digest <plan_digest>
-   ```
-   Confirm exit code `0` and `"changed": true`.
-5. **Verify the result:**
-   - Re-run `--dry-run` and confirm `"planned_actions": 0`,
-     `"already_converted": true`, and `"applied_sentinels"` contains the applied
-     digest.
-   - Export a sharing bundle (`muzaiten export library verify-share.mlb --sharing`)
-     and validate it with `mdcheck check --profile <music-data>/profiles/org.muzaiten`
-     and `mdcheck lint` (0 errors and 0 warnings on sharing exports; advisory
-     lint warnings in private exports apply only to retained immutable legacy
-     private records).
-   - Start Muzaiten and verify rated tracks, radio flags, playlists, queues, and
-     listening history. If unproved rows later gain public proof through
-     catalogue browsing or import, re-running `--dry-run` and `--apply`
-     converges them idempotently.
-6. **Rollback (if needed):** close Muzaiten and restore the timestamped
-   generation directory backup from step 2.
+```sh
+muzaiten --json identity convert-extension-observations --apply --confirm-digest "$digest"
+```
+
+The writer checks the plan again under the exclusive generation lock. A
+changed plan requires a fresh preview. Exit status 2 indicates a busy store,
+a stale plan or a required migration. Status 1 indicates a usage or storage
+error. Check the reported reason before retrying.
+
+The transaction preserves the original records, saved account bindings,
+playlist occurrences and listens. It adds links and updates the active
+lookup tables. Retired mappings remain available for provenance. The applied
+plan and audit receipt are stored separately. Repeating the same confirmed
+operation returns the original receipt with `replayed` true. A large receipt
+can have `report_truncated` true. Its counts and digest remain exact.
+
+Run another preview to check the remaining work. New evidence from imports
+or catalogue browsing can qualify additional matches. If the result needs
+recovery, keep both stores together and follow the
+[recovery guide](data-safety.md).
 
 ## Radio
 

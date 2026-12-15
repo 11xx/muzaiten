@@ -4,6 +4,15 @@
 
 ### Added
 
+- Choose Automatic, Local Radio or a specific extension under **Playback >
+  Autoplay source**. Each source uses a track from its own catalogue. The
+  Queue explains when the selected source has no eligible starting track.
+- Edit an extension's declared preferences in Extensions Manager. Save or
+  reset values while the helper is disabled and see when a restart is needed.
+- Preview and explicitly confirm conversion of older extension observations
+  with `muzaiten identity convert-extension-observations`. Review unresolved
+  identities and account bindings before applying changes.
+
 - Export eligible compact cover measurements with saved service playlists.
   The private MZT confirmation shows how many tracks have artwork information.
 - Retry missing artwork for the current view and player from the View menu.
@@ -88,6 +97,17 @@
 
 ### Changed
 
+- Enqueue places new songs after the complete finite playlist, including
+  tracks still loading. Play Next keeps priority after the current song.
+- Library keyboard navigation follows visible Panel Order by default. An
+  explicit keyboard order takes precedence until you choose **Follow Panel
+  Order** in Keybindings.
+- Artist Radio can use the sound of up to eight distinct recordings by the
+  artist. Genre and era guide the selection when no usable audio data exists.
+- Match trusted, unique public service listings across playlist import and
+  catalogue playback in either order. The match preserves the original
+  identifiers and can be withdrawn.
+
 - Open the interactive Umber window while the runtime checks the stores.
   Reuse verified source groups after unrelated writes. Preserve the local
   Library index when playback updates only standalone extension evidence.
@@ -122,6 +142,15 @@
   scrolling and system reduced-motion behavior apply across these surfaces.
 
 ### Reliability
+
+- Resolve selections and destinations across large Queue pages before
+  removing, moving or pasting. Reject an edit if the Queue changed.
+- Keep each recommendation's original run and source after restart. Load
+  playlists with large comments in complete, revision-checked pages.
+- Find the correct file in a sorted playlist, mark same-title albums by
+  different artists independently and locate a song when a different track
+  on its album is missing. Check for conflicting navigation keys when
+  assigning shortcuts, resetting them or changing profiles.
 
 - Keep service covers with their account, prefer confirmed covers over
   temporary thumbnails and refresh changed local artwork. Prioritize the
