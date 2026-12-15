@@ -1792,6 +1792,7 @@ QJsonArray RuntimeIpcV2::v2Capabilities()
         QStringLiteral("extensions-settings"),
         QStringLiteral("radio"),
         QStringLiteral("timebase"),
+        QStringLiteral("playback-spectrum"),
         QStringLiteral("audio-profile"),
         QStringLiteral("curation"),
         QStringLiteral("analysis"),
@@ -3269,6 +3270,7 @@ std::optional<QJsonObject> RuntimeIpcV2::dispatch(const QString &command, const 
     if (command == QLatin1String("shuffle-percent")) return handleShufflePercent(args);
 
     // Output / Playback Profile & Playback Resume
+    if (command == QLatin1String("playback-spectrum")) return handlePlaybackSpectrum(args);
     if (command == QLatin1String("audio-profile-status")) return handleAudioProfileStatus();
     if (command == QLatin1String("audio-profile-set")) return handleAudioProfileSet(args);
     if (command == QLatin1String("audio-device-takeover")) return handleAudioDeviceTakeover(args);
@@ -11141,6 +11143,37 @@ QJsonObject RuntimeIpcV2::stopAfterStatusJson() const
         {QStringLiteral("remaining_tracks"), sa.remainingCompletions},
         {QStringLiteral("remaining_ms"), sa.remainingMs},
         {QStringLiteral("status"), m_core.ipcStatus()},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handlePlaybackSpectrum(const QJsonObject &args)
+{
+    using namespace Qt::StringLiterals;
+    const auto unavailable = [] { return QJsonObject{{u"available"_s, false}}; };
+    const auto *player = m_core.m_player;
+    const auto occurrence = args.value(u"occurrence_id"_s).toString();
+    const auto instance = args.value(u"play_instance_id"_s).toString();
+    if (!player || !player->backend() || occurrence.isEmpty() || instance.isEmpty()
+        || occurrence != player->currentOccurrenceId() || occurrence != player->playInstanceOccurrenceId()
+        || instance != player->playInstanceId() || player->timebaseSnapshot().rate <= 0
+        || player->backend()->state() != PlaybackBackend::State::Playing) {
+        return unavailable();
+    }
+
+    const auto frame = player->backend()->audioAnalysis();
+    if (!frame.available || !frame.sequence) return unavailable();
+
+    // Four decimal places bound the JSON payload without losing visible movement.
+    QJsonArray bands;
+    for (float band : frame.bands) bands.append(std::round(band * 10000.0) / 10000.0);
+    return {
+        {u"available"_s, true},
+        {u"occurrence_id"_s, occurrence},
+        {u"play_instance_id"_s, instance},
+        {u"sequence"_s, static_cast<qint64>(frame.sequence)},
+        {u"bands"_s, bands},
+        {u"level"_s, frame.level},
+        {u"peak"_s, frame.peak},
     };
 }
 

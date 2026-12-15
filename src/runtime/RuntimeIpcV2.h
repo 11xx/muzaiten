@@ -518,6 +518,7 @@ private:
     QJsonObject handleStopAfterSet(const QJsonObject &args);
     QJsonObject handleShufflePercent(const QJsonObject &args);
 
+    QJsonObject handlePlaybackSpectrum(const QJsonObject &args);
     QJsonObject handleAudioProfileStatus();
     QJsonObject handleAudioProfileSet(const QJsonObject &args);
     QJsonObject handleAudioDeviceTakeover(const QJsonObject &args);

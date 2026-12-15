@@ -7,6 +7,7 @@
 #include <QUrl>
 #include <QVector>
 
+#include <array>
 #include <functional>
 #include <optional>
 
@@ -76,6 +77,18 @@ public:
     }
 
     ~PlaybackBackend() override = default;
+
+    // Polling requests a short period of analysis of the playing output.
+    // A silent frame is available with zero levels. An unavailable frame
+    // carries no samples or measurements from an earlier playback interval.
+    struct AudioAnalysis {
+        std::array<float, 32> bands{}; // Normalized magnitudes, low to high.
+        float level = 0;               // Linear RMS and absolute peak, [0, 1].
+        float peak = 0;
+        quint64 sequence = 0;          // Positive within a playing graph.
+        bool available = false;
+    };
+    virtual AudioAnalysis audioAnalysis() { return {}; }
 
     virtual void setProfile(const PlaybackProfile &profile) = 0;
     virtual void setTimingAttempt(quint64) {}

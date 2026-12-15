@@ -366,6 +366,7 @@ set(MUZAITEN_SOURCES
     src/playback/DirectDeviceResolver.cpp
     src/playback/GStreamerInit.cpp
     src/playback/GStreamerPlaybackBackend.cpp
+    src/playback/GstPlaybackAnalysis.cpp
     src/playback/GstPlaybackTiming.cpp
     src/playback/HostStreamFetcher.cpp
     src/playback/OutputEndpointMonitor.cpp
@@ -825,6 +826,7 @@ set(MUZAITEN_PLAYBACK_SOURCES
     src/playback/DirectDeviceResolver.h
     src/playback/GStreamerInit.cpp
     src/playback/GStreamerPlaybackBackend.cpp
+    src/playback/GstPlaybackAnalysis.cpp
     src/playback/GstPlaybackTiming.cpp
     src/playback/HostStreamFetcher.cpp
     src/playback/HostStreamFetcher.h
@@ -1564,6 +1566,7 @@ target_compile_options(muzaiten_dsp PRIVATE
 )
 
 target_link_libraries(muzaiten PRIVATE muzaiten_dsp)
+target_link_libraries(muzaiten_playback PRIVATE muzaiten_dsp)
 muzaiten_require_headless(muzaiten "")
 
 add_library(muzaiten_p6 STATIC

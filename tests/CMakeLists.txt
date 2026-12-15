@@ -1155,6 +1155,13 @@ set_tests_properties(test_player_core PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=of
 add_test(NAME test_s0_fresh_like_state COMMAND test_player_core freshServiceLikeStateReplacesExisting)
 set_tests_properties(test_s0_fresh_like_state PROPERTIES TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
+add_executable(test_playback_analysis test_playback_analysis.cpp)
+target_include_directories(test_playback_analysis PRIVATE ../src)
+target_link_libraries(test_playback_analysis PRIVATE testlib::playback Qt6::Core Qt6::Network Qt6::Test PkgConfig::GSTREAMER)
+target_compile_features(test_playback_analysis PRIVATE cxx_std_26)
+add_test(NAME test_playback_analysis COMMAND test_playback_analysis)
+set_tests_properties(test_playback_analysis PROPERTIES ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1")
+
 add_executable(test_gstreamer_playback
     test_gstreamer_playback.cpp
 )

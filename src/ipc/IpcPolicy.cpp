@@ -155,6 +155,7 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         QStringLiteral("artwork-resolve"),
         QStringLiteral("artwork-sync"),
         QStringLiteral("artwork-cache-status"),
+        QStringLiteral("playback-spectrum"),
         QStringLiteral("audio-profile-status"),
         QStringLiteral("playback-resume-status"),
         QStringLiteral("stop-after-status"),

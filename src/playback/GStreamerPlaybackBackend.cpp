@@ -2,6 +2,7 @@
 #include "core/StartupTiming.h"
 #include "core/PlaybackTiming.h"
 #include "playback/GStreamerInit.h"
+#include "playback/GstPlaybackAnalysis.h"
 #include "playback/GstPlaybackTiming.h"
 #include "playback/SilentOutput.h"
 
@@ -312,6 +313,7 @@ struct GStreamerPlaybackBackend::GraphCallbacks {
     std::atomic<quint64> skipGeneration{0};
     // Only the serialized audio sink pad accesses the segment and its stream boundary.
     GstSegment segment;
+    GstPlaybackAnalysis analysis;
     std::shared_ptr<ServiceHandoff> incoming;
     static void observeBuffer(const Ref &graph, GstPad *pad, GstBuffer *buffer);
     ~GraphCallbacks() { drained.set_value(); }
@@ -470,6 +472,21 @@ bool GStreamerPlaybackBackend::acceptsSource(const QUrl &url) const
         return false;
     const QString scheme = url.scheme().toLower();
     return scheme == QStringLiteral("file") || scheme == QStringLiteral("http") || scheme == QStringLiteral("https");
+}
+
+PlaybackBackend::AudioAnalysis GStreamerPlaybackBackend::audioAnalysis()
+{
+    assertRuntimeEntry();
+    if (!m_callbacks || !m_audioSinkProbeId || m_dsdActive || m_state != State::Playing
+        || m_targetState != State::Playing || m_waitingForTargetState || m_softPaused
+        || m_nativePositionRestore || m_seekInFlight || m_pendingSeekMs >= 0 || m_drainingServiceFetcher) {
+        return {};
+    }
+    const auto frame = m_callbacks->analysis.poll();
+    if (!frame.available || (m_serviceHandoff && m_serviceHandoff->atSink.load())) return {};
+    // The new sink stream can precede the runtime's preparedTrackStarted.
+    const std::unique_lock lock(m_mutex, std::try_to_lock);
+    return lock && !m_gaplessStartQueued ? frame : AudioAnalysis{};
 }
 
 void GStreamerPlaybackBackend::setProfile(const PlaybackProfile &profile)
@@ -2233,6 +2250,7 @@ void GStreamerPlaybackBackend::seek(qint64 positionMs)
 {
     emit serviceHandoffInterrupted("seek");
     assertRuntimeEntry();
+    if (m_callbacks) m_callbacks->analysis.suspend();
     if (positionMs > 0) disarmFingerprintCapture();
     noteTransportRequest();
     if (m_waitingStart) {
@@ -2987,6 +3005,7 @@ bool GStreamerPlaybackBackend::configureSink()
                     }, Qt::QueuedConnection);
                 }
                 GraphCallbacks::observeBuffer(graph, pad, buffer);
+                graph->analysis.observe(pad, graph->segment, buffer);
                 self->m_sinkBuffers.fetch_add(1, std::memory_order_relaxed);
                 if (self->m_fpArmed.load(std::memory_order_acquire) && buffer != nullptr) {
                     self->handleSinkBufferForFingerprint(buffer);
@@ -3000,6 +3019,7 @@ bool GStreamerPlaybackBackend::configureSink()
             if (event == nullptr) {
                 return GST_PAD_PROBE_OK;
             }
+            graph->analysis.event(event);
             if (GST_EVENT_TYPE(event) == GST_EVENT_SEGMENT) {
                 if (!graph->skipSendingSegment.load(std::memory_order_acquire)) {
                     const qint64 skipTargetNs = graph->skipTargetNs.load(std::memory_order_acquire);
@@ -3940,6 +3960,7 @@ void GStreamerPlaybackBackend::beginTargetTransition(State targetState, bool set
     if (m_timing) m_timing->setPlayingRequested(targetState == State::Playing);
     if (m_serviceSource && m_serviceProgress.isValid() && m_targetState != targetState)
         resetServiceProgress();
+    if (m_callbacks && m_targetState != targetState) m_callbacks->analysis.suspend();
     m_zeroPrerollAbandoned = false;
     m_targetState = targetState;
     m_waitingForTargetState = targetState == State::Playing || targetState == State::Paused;
@@ -4286,6 +4307,7 @@ void GStreamerPlaybackBackend::updateState(State state)
     if (m_state == state) {
         return;
     }
+    if (m_callbacks && state != State::Playing) m_callbacks->analysis.suspend();
     m_state = state;
     const bool watchingDelivery = m_serviceSource && m_serviceProgress.isValid() && m_targetState == State::Playing;
     if (m_state == State::Error || (m_state == State::Paused && !hasSource())

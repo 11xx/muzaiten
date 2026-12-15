@@ -15,6 +15,7 @@
 #include "domain/HistoryStore.h"
 #include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionTypes.h"
+#include "ipc/IpcPolicy.h"
 #include "ipc/IpcSocket.h"
 #include "musicdata/Cbor.h"
 #include "musicdata/DocumentReader.h"
@@ -895,6 +896,7 @@ private slots:
     void linkedPlaylistDuplicates();
     void fullV2SurfaceEndToEnd();
     void queueAvailabilityAndPlayNext();
+    void playbackSpectrum();
     void occurrenceStallAndSkipNotice();
     void coreGenerationEndToEndAndPipelinedReads();
     void libraryProjectionAcrossRestarts();
@@ -1280,6 +1282,110 @@ void RuntimeIpcV2Test::queueAvailabilityAndPlayNext()
     QCOMPARE(player->queueRevision(), revision);
     QVERIFY(client.request(u"queue-undo"_s).value(u"applied"_s).toBool());
     checkSlice(client.request(u"queue-slice"_s, slice));
+}
+
+void RuntimeIpcV2Test::playbackSpectrum()
+{
+    using namespace Qt::StringLiterals;
+    class SpectrumBackend final : public PlaybackBackend {
+    public:
+        State current = State::Stopped;
+        quint64 attempt = 0;
+        int queries = 0;
+        AudioAnalysis audioAnalysis() override
+        {
+            ++queries;
+            AudioAnalysis frame;
+            frame.available = true;
+            frame.sequence = 17;
+            frame.bands.front() = 0.25f;
+            frame.bands.back() = 0.75f;
+            frame.level = 0.5f;
+            frame.peak = 1;
+            return frame;
+        }
+        void setProfile(const PlaybackProfile &) override {}
+        void setTimingAttempt(quint64 value) override { attempt = value; }
+        void play(const QUrl &) override { resume(); emit firstAudioRendered(attempt); }
+        void prepareNext(const QUrl &) override {}
+        void pause() override { current = State::Paused; emit stateChanged(current); }
+        void resume() override { current = State::Playing; emit stateChanged(current); }
+        void stop() override { current = State::Stopped; emit stateChanged(current); }
+        void seek(qint64) override {}
+        void setVolume(double) override {}
+        State state() const override { return current; }
+        bool hasSource() const override { return current != State::Stopped; }
+        qint64 position() const override { return 0; }
+        qint64 duration() const override { return 2000; }
+    };
+
+    RuntimeFixture fx;
+    QVERIFY(fx.seed());
+    fx.selectEndpoint();
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto restoreRoot = qScopeGuard([&] {
+        if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+    auto *backend = new SpectrumBackend;
+    RuntimeHost runtime(RuntimeHost::Mode::Inline, [backend] { return backend; });
+    runtime.start(StoreGeneration::select());
+    QTRY_VERIFY(runtime.isReady());
+    JsonIpcClient client;
+    QVERIFY(client.connectTo(fx.socketPath));
+    const auto hello = client.request(u"hello"_s, {{u"access_tier"_s, u"semantic"_s}});
+    QVERIFY(hello.value(u"v2_capabilities"_s).toArray().contains(u"playback-spectrum"_s));
+    QVERIFY(client.request(u"queue-append"_s, {{u"paths"_s, QJsonArray{fx.track1Path, fx.track1Path}}})
+                .value(u"ok"_s).toBool());
+    QVERIFY(client.request(u"queue-jump"_s, {{u"index"_s, 0}}).value(u"ok"_s).toBool());
+    auto *player = runtime.inlineRuntime()->player();
+    QTRY_VERIFY(player->timebaseSnapshot().rate > 0);
+    QCOMPARE(muzaiten::ipc::classifyRuntimeCommand(u"playback-spectrum"_s, {}),
+             muzaiten::ipc::CommandCategory::SemanticRead);
+    const auto occurrence = player->currentOccurrenceId();
+    const auto instance = player->playInstanceId();
+    QCOMPARE(player->queue().size(), 2);
+    QVERIFY(!occurrence.isEmpty() && !instance.isEmpty());
+    const QJsonObject owner{{u"occurrence_id"_s, occurrence}, {u"play_instance_id"_s, instance},
+                            {u"store_generation"_s, hello.value(u"generation"_s).toString()},
+                            {u"incarnation"_s, hello.value(u"incarnation"_s)}};
+    const auto query = [&](const QJsonObject &args) {
+        return client.requestWithId(u"playback-spectrum"_s, u"spectrum-1"_s, args);
+    };
+    auto stale = owner;
+    stale.insert(u"store_generation"_s, u"wrong-generation"_s);
+    QCOMPARE(query(stale).value(u"code"_s).toString(), u"wrong-generation"_s);
+    stale = owner;
+    stale.insert(u"not_after_ms"_s, 1);
+    QCOMPARE(query(stale).value(u"code"_s).toString(), u"command-expired"_s);
+    stale = owner;
+    stale.insert(u"occurrence_id"_s, player->queue().at(1).queueOccurrenceId);
+    QCOMPARE(query(stale).value(u"available"_s), QJsonValue(false));
+    stale = owner;
+    stale.insert(u"play_instance_id"_s, u"other"_s);
+    QCOMPARE(query(stale).value(u"available"_s), QJsonValue(false));
+    QCOMPARE(backend->queries, 0);
+
+    const auto frame = query(owner);
+    QCOMPARE(frame.value(u"ok"_s), QJsonValue(true));
+    QCOMPARE(frame.value(u"request_id"_s).toString(), u"spectrum-1"_s);
+    QCOMPARE(frame.value(u"available"_s), QJsonValue(true));
+    QCOMPARE(frame.value(u"occurrence_id"_s).toString(), occurrence);
+    QCOMPARE(frame.value(u"play_instance_id"_s).toString(), instance);
+    QCOMPARE(frame.value(u"sequence"_s).toInteger(), 17);
+    const auto bands = frame.value(u"bands"_s).toArray();
+    QCOMPARE(bands.size(), 32);
+    QCOMPARE(bands.first().toDouble(), 0.25);
+    QCOMPARE(bands.last().toDouble(), 0.75);
+    QCOMPARE(frame.value(u"level"_s).toDouble(), 0.5);
+    QCOMPARE(frame.value(u"peak"_s).toDouble(), 1.0);
+    QCOMPARE(frame.size(), 9);
+    QVERIFY(client.request(u"pause"_s).value(u"ok"_s).toBool());
+    const auto paused = query(owner);
+    QCOMPARE(paused.value(u"available"_s), QJsonValue(false));
+    QVERIFY(!paused.contains(u"bands"_s));
+    QCOMPARE(backend->queries, 1);
 }
 
 void RuntimeIpcV2Test::occurrenceStallAndSkipNotice()

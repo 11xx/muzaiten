@@ -39,6 +39,7 @@ public:
     explicit GStreamerPlaybackBackend(QObject *parent = nullptr, InitPolicy initPolicy = InitPolicy::Eager);
     ~GStreamerPlaybackBackend() override;
 
+    AudioAnalysis audioAnalysis() override;
     void setProfile(const PlaybackProfile &profile) override;
     void setTimingAttempt(quint64 attempt) override { m_nextTimingAttempt = attempt; }
     void play(const QUrl &url) override;
