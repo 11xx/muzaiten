@@ -34,6 +34,8 @@ private slots:
     void untouchedOldStoreServesNoScalars();
     void openInspectedAndClosedHandleValidAndInvalidStores();
     void selectedGroupPathsRecoversBothRenamedCopies();
+    void embeddingsRejectMixedLegacyModelsDualActiveGenerationsAndDimMismatch();
+    void selectedEmbeddingsRequireProvenanceAndLiveWitness();
 };
 
 namespace {
@@ -914,6 +916,215 @@ void FeatureStoreTest::selectedGroupPathsRecoversBothRenamedCopies()
         });
     QCOMPARE(observedKeys, QStringList({contentKeyA}));
     QCOMPARE(resolved, QStringList({renamedA, renamedB}));
+}
+
+void FeatureStoreTest::embeddingsRejectMixedLegacyModelsDualActiveGenerationsAndDimMismatch()
+{
+    // 1. Schema v5 with mismatched row dim ignores the bad row; dual active
+    //    generations are rejected as mixed incompatible.
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        QString error;
+        const QString path = createFixture(temp, 5, &error);
+        QVERIFY2(!path.isEmpty(), qPrintable(error));
+
+        {
+            const QString conn = QStringLiteral("feature-dim-mismatch-%1")
+                .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+            {
+                QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+                db.setDatabaseName(path);
+                QVERIFY(db.open());
+                QSqlQuery q(db);
+                // Group 11 gets a 3-float vector while generation 1 declares vector_dim = 2.
+                QVERIFY(q.exec(QStringLiteral(
+                    "UPDATE embeddings SET dim = 3, vector = x'0000803f0000000000000000'"
+                    " WHERE content_group_id = 11 AND generation_id = 1")));
+                db.close();
+            }
+            QSqlDatabase::removeDatabase(conn);
+        }
+
+        {
+            FeatureStore store(path);
+            QVERIFY(store.isOpen());
+            const auto embs = store.embeddingsForGroups({10, 11});
+            QCOMPARE(embs.size(), 1);
+            QVERIFY(embs.contains(10));
+            QVERIFY(!embs.contains(11));
+            QVERIFY(store.embeddingForGroup(11).isEmpty());
+        }
+
+        // Activate a second generation simultaneously -> mixed active generations -> empty fallback.
+        {
+            const QString conn = QStringLiteral("feature-dual-active-%1")
+                .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+            {
+                QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+                db.setDatabaseName(path);
+                QVERIFY(db.open());
+                QSqlQuery q(db);
+                QVERIFY(q.exec(QStringLiteral(
+                    "INSERT INTO semantic_generations VALUES(2, 'clap', 'other-model', 'other-sha', 'rev2', 2, 1)")));
+                db.close();
+            }
+            QSqlDatabase::removeDatabase(conn);
+        }
+
+        {
+            FeatureStore store(path);
+            QVERIFY(store.isOpen());
+            QVERIFY(!store.activeSemanticGeneration().valid());
+            QVERIFY(store.embeddingsForGroups({10, 11}).isEmpty());
+            QVERIFY(store.embeddingForGroup(10).isEmpty());
+        }
+    }
+
+    // 2. Schema v3 legacy store with mixed (model, version) rows refuses to mix them.
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        QString error;
+        const QString path = createFixture(temp, 3, &error);
+        QVERIFY2(!path.isEmpty(), qPrintable(error));
+
+        {
+            const QString conn = QStringLiteral("feature-mixed-legacy-%1")
+                .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+            {
+                QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+                db.setDatabaseName(path);
+                QVERIFY(db.open());
+                QSqlQuery q(db);
+                QVERIFY(q.exec(QStringLiteral(
+                    "UPDATE embeddings SET model = 'other-model', version = 'v2' WHERE content_group_id = 11")));
+                db.close();
+            }
+            QSqlDatabase::removeDatabase(conn);
+        }
+
+        FeatureStore store(path);
+        QVERIFY(store.isOpen());
+        QVERIFY(store.embeddingsForGroups({10, 11}).isEmpty());
+    }
+}
+
+void FeatureStoreTest::selectedEmbeddingsRequireProvenanceAndLiveWitness()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+
+    const QString fileA = temp.filePath(QStringLiteral("qualified-a.flac"));
+    const QString fileB = temp.filePath(QStringLiteral("unprovenanced-b.flac"));
+    const auto writeBytes = [](const QString &path, const QByteArray &data) {
+        QFile f(path);
+        return f.open(QIODevice::WriteOnly) && f.write(data) == data.size();
+    };
+    QVERIFY(writeBytes(fileA, QByteArrayLiteral("qualified-audio-a")));
+    QVERIFY(writeBytes(fileB, QByteArrayLiteral("unprovenanced-audio-b")));
+    const auto witA = AnalysisSource::observe(fileA);
+    const auto witB = AnalysisSource::observe(fileB);
+    QVERIFY(witA && witB);
+
+    const QString dbPath = temp.filePath(QStringLiteral("qualified-embs.sqlite"));
+    {
+        const QString conn = QStringLiteral("feature-qualified-embs-%1")
+            .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+            db.setDatabaseName(dbPath);
+            QVERIFY(db.open());
+            QSqlQuery q(db);
+            QString error;
+            QVERIFY2(execSql(q, QStringLiteral("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)"), &error),
+                     qPrintable(error));
+            QVERIFY2(execSql(q, QStringLiteral("INSERT INTO meta VALUES('schema_version', '5')"), &error),
+                     qPrintable(error));
+            QVERIFY2(execSql(q, QStringLiteral(
+                "CREATE TABLE files(path TEXT PRIMARY KEY, content_group_id INTEGER, status TEXT NOT NULL DEFAULT 'ok')"),
+                &error), qPrintable(error));
+            QVERIFY2(execSql(q, QStringLiteral("CREATE TABLE content_groups(id INTEGER PRIMARY KEY)"), &error),
+                     qPrintable(error));
+            QVERIFY2(execSql(q, QStringLiteral("INSERT INTO content_groups VALUES(10)"), &error), qPrintable(error));
+            QVERIFY2(execSql(q, QStringLiteral("INSERT INTO content_groups VALUES(11)"), &error), qPrintable(error));
+            QVERIFY2(execSql(q, QStringLiteral(
+                "CREATE TABLE semantic_generations(id INTEGER PRIMARY KEY, capability TEXT, model TEXT,"
+                " checkpoint_sha256 TEXT, feature_revision TEXT, vector_dim INTEGER, active INTEGER)"),
+                &error), qPrintable(error));
+            QVERIFY2(execSql(q, QStringLiteral(
+                "CREATE TABLE embeddings(content_group_id INTEGER, generation_id INTEGER, dim INTEGER,"
+                " vector BLOB, PRIMARY KEY(content_group_id, generation_id))"), &error), qPrintable(error));
+            QVERIFY2(execSql(q, QStringLiteral(
+                "CREATE TABLE analysis_file_sources(path TEXT PRIMARY KEY, file_version TEXT NOT NULL,"
+                " content_key TEXT, scalar_version TEXT)"), &error), qPrintable(error));
+            QVERIFY2(execSql(q, QStringLiteral(
+                "CREATE TABLE analysis_embedding_sources(content_group_id INTEGER, generation_id INTEGER,"
+                " path TEXT NOT NULL, file_version TEXT NOT NULL, content_key TEXT,"
+                " PRIMARY KEY(content_group_id, generation_id))"), &error), qPrintable(error));
+
+            const QString sha = QString(64, u'c');
+            q.prepare(QStringLiteral(
+                "INSERT INTO semantic_generations VALUES(1, 'clap', 'fixture-clap', ?, 'rev1', 2, 1)"));
+            q.addBindValue(sha);
+            QVERIFY(q.exec());
+
+            QSqlQuery insFile(db);
+            QVERIFY(insFile.prepare(QStringLiteral("INSERT INTO files(path, content_group_id) VALUES(?, ?)")));
+            QSqlQuery insSrc(db);
+            QVERIFY(insSrc.prepare(QStringLiteral(
+                "INSERT INTO analysis_file_sources(path, file_version, content_key, scalar_version) "
+                "VALUES(?, ?, '', NULL)")));
+            for (const auto &[p, g, w] : {
+                     std::tuple{fileA, 10, *witA},
+                     std::tuple{fileB, 11, *witB}}) {
+                insFile.bindValue(0, p);
+                insFile.bindValue(1, g);
+                QVERIFY(insFile.exec());
+                insSrc.bindValue(0, p);
+                insSrc.bindValue(1, AnalysisSource::version(w));
+                QVERIFY(insSrc.exec());
+            }
+
+            // Both groups have embeddings in SQLite, but only group 10 carries valid provenance;
+            // empty content_key must not falsely qualify a mismatched entry.
+            QVERIFY2(execSql(q, QStringLiteral(
+                "INSERT INTO embeddings VALUES(10, 1, 2, x'0000803f00000000')"), &error), qPrintable(error));
+            QVERIFY2(execSql(q, QStringLiteral(
+                "INSERT INTO embeddings VALUES(11, 1, 2, x'000000000000803f')"), &error), qPrintable(error));
+
+            QSqlQuery insEmbSrc(db);
+            QVERIFY(insEmbSrc.prepare(QStringLiteral(
+                "INSERT INTO analysis_embedding_sources(content_group_id, generation_id, path, file_version, content_key) "
+                "VALUES(?, 1, ?, ?, '')")));
+            insEmbSrc.bindValue(0, 10);
+            insEmbSrc.bindValue(1, fileA);
+            insEmbSrc.bindValue(2, AnalysisSource::version(*witA));
+            QVERIFY(insEmbSrc.exec());
+            // Group 11 provenance has stale file_version and empty content_key -> must not match empty content_key.
+            insEmbSrc.bindValue(0, 11);
+            insEmbSrc.bindValue(1, fileB);
+            insEmbSrc.bindValue(2, QStringLiteral("stale-version"));
+            QVERIFY(insEmbSrc.exec());
+            db.close();
+        }
+        QSqlDatabase::removeDatabase(conn);
+    }
+
+    FeatureStore store(dbPath);
+    QVERIFY(store.isOpen());
+    const auto selected = store.forSelectedFiles({{fileA, *witA}, {fileB, *witB}});
+    QVERIFY(selected && selected->isOpen());
+    const auto embs = selected->embeddingsForGroups({10, 11});
+    QCOMPARE(embs.size(), 1);
+    QVERIFY(embs.contains(10));
+    QVERIFY(!embs.contains(11));
+
+    // Mutate fileA on disk -> stale live witness rejects group 10 as well.
+    QVERIFY(writeBytes(fileA, QByteArrayLiteral("modified-audio-a-changed-size")));
+    const auto staleSelected = store.forSelectedFiles({{fileA, *witA}, {fileB, *witB}});
+    QVERIFY(staleSelected && staleSelected->isOpen());
+    QVERIFY(staleSelected->embeddingsForGroups({10, 11}).isEmpty());
 }
 
 QTEST_MAIN(FeatureStoreTest)

@@ -28,7 +28,9 @@
 #include <QtTest>
 #include <QVariant>
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace {
 
@@ -314,6 +316,9 @@ private slots:
     void artistSeedGenresAggregateFrequencyAliasesIgnoresAndCap();
     void artistMedianYearIgnoresUnknowns();
     void artistRepresentativeTrackUsesRatingThenAffinity();
+    void artistAudioCentroidAveragesUpToEightRatedAndAffinityGroupsDeterministically();
+    void artistAudioCentroidHandlesSparseInvalidIncompatibleDuplicatesAndFallbacks();
+    void artistAudioCentroidShiftsRadioScoringContrastingExampleAndKeepsEligibility();
     void sampleArtistsForGenreReturnsDeterministicNames();
     void genrePipeBackfillResplitsStoredMetadata();
     void trackAffinitiesAggregateAllSources();
@@ -4229,6 +4234,304 @@ void RadioTest::artistRepresentativeTrackUsesRatingThenAffinity()
 
     QCOMPARE(ArtistRadio::representativeTrack({lowerRated, lowerAffinity, higherAffinity}, affinities).path,
              QStringLiteral("/b"));
+}
+
+void RadioTest::artistAudioCentroidAveragesUpToEightRatedAndAffinityGroupsDeterministically()
+{
+    // Ten distinct analyzed tracks by the same artist:
+    // - Tracks 1..4 are rated (with a user-rating tiebreak between 2 and 3).
+    // - Tracks 5..8 are unrated with positive listening affinity (including baselineMax and skip penalty).
+    // - Tracks 9..10 are lower-affinity / unplayed and must be excluded by the 8-group cap.
+    QVector<Track> tracks;
+    QHash<QString, TrackScorer::Affinity> affinities;
+    QHash<QString, qint64> groupByPath;
+    QHash<qint64, QVector<float>> embeddings;
+
+    const auto addTrack = [&](const QString &path, const QString &title, int rating, bool userRating,
+                              TrackScorer::Affinity affinity, qint64 groupId, const QVector<float> &vec) {
+        Track track;
+        track.path = path;
+        track.title = title;
+        track.artistName = track.albumArtistName = QStringLiteral("Centroid Artist");
+        track.effectiveRating0To100 = rating;
+        track.hasUserRating = userRating;
+        tracks.push_back(track);
+        affinities.insert(path, affinity);
+        groupByPath.insert(path, groupId);
+        embeddings.insert(groupId, vec);
+    };
+
+    // Unnormalized input vectors verify unit normalization happens before averaging.
+    addTrack(QStringLiteral("/artist/t01.flac"), QStringLiteral("T1"), 100, true, {}, 101, {4.0F, 0.0F, 0.0F});
+    addTrack(QStringLiteral("/artist/t02.flac"), QStringLiteral("T2"), 80, true, {}, 102, {3.0F, 0.0F, 0.0F});
+    addTrack(QStringLiteral("/artist/t03.flac"), QStringLiteral("T3"), 80, false, makeAffinity(5, 5, 0, 0, 5, 0), 103,
+             {2.0F, 0.0F, 0.0F});
+    addTrack(QStringLiteral("/artist/t04.flac"), QStringLiteral("T4"), 60, false, {}, 104, {1.0F, 0.0F, 0.0F});
+    addTrack(QStringLiteral("/artist/t05.flac"), QStringLiteral("T5"), -1, false, makeAffinity(0, 0, 0, 0, 0, 20), 105,
+             {0.0F, 5.0F, 0.0F});
+    addTrack(QStringLiteral("/artist/t06.flac"), QStringLiteral("T6"), -1, false, makeAffinity(4, 4, 0, 0, 4, 0), 106,
+             {0.0F, 2.0F, 0.0F});
+    addTrack(QStringLiteral("/artist/t07.flac"), QStringLiteral("T7"), -1, false, makeAffinity(2, 2, 0, 0, 2, 0), 107,
+             {0.0F, 1.0F, 0.0F});
+    addTrack(QStringLiteral("/artist/t08.flac"), QStringLiteral("T8"), -1, false, makeAffinity(2, 1, 1, 0, 2, 0), 108,
+             {0.0F, 9.0F, 0.0F});
+    // Tracks 9..10 point exclusively along axis 2; exclusion by cap leaves component 2 at 0.
+    addTrack(QStringLiteral("/artist/t09.flac"), QStringLiteral("T9"), -1, false, makeAffinity(1, 0, 0, 0, 1, 0), 109,
+             {0.0F, 0.0F, 1.0F});
+    addTrack(QStringLiteral("/artist/t10.flac"), QStringLiteral("T10"), -1, false, {}, 110, {0.0F, 0.0F, 1.0F});
+
+    const ArtistRadio::AudioCentroid forward = ArtistRadio::aggregateAudioCentroid(
+        tracks, affinities, groupByPath, embeddings);
+
+    QVector<Track> reversed = tracks;
+    std::reverse(reversed.begin(), reversed.end());
+    const ArtistRadio::AudioCentroid reverseOrder = ArtistRadio::aggregateAudioCentroid(
+        reversed, affinities, groupByPath, embeddings);
+
+    QCOMPARE(forward.contentGroupIds, QVector<qint64>({101, 102, 103, 104, 105, 106, 107, 108}));
+    QCOMPARE(forward.primaryPath, QStringLiteral("/artist/t01.flac"));
+    QCOMPARE(reverseOrder.contentGroupIds, forward.contentGroupIds);
+    QCOMPARE(reverseOrder.primaryPath, forward.primaryPath);
+    QCOMPARE(forward.vector.size(), 3);
+    QCOMPARE(reverseOrder.vector.size(), 3);
+
+    // 4 unit vectors on +X and 4 unit vectors on +Y -> normalized mean is (1/sqrt(2), 1/sqrt(2), 0).
+    const float expectedCoord = static_cast<float>(1.0 / std::sqrt(2.0));
+    QVERIFY(std::abs(forward.vector.at(0) - expectedCoord) < 1e-5F);
+    QVERIFY(std::abs(forward.vector.at(1) - expectedCoord) < 1e-5F);
+    QVERIFY(std::abs(forward.vector.at(2)) < 1e-6F);
+    for (int i = 0; i < 3; ++i) {
+        QVERIFY(std::abs(forward.vector.at(i) - reverseOrder.vector.at(i)) < 1e-6F);
+    }
+    const double norm = std::sqrt(static_cast<double>(forward.vector.at(0)) * forward.vector.at(0)
+                                  + static_cast<double>(forward.vector.at(1)) * forward.vector.at(1)
+                                  + static_cast<double>(forward.vector.at(2)) * forward.vector.at(2));
+    QVERIFY(std::abs(norm - 1.0) < 1e-5);
+}
+
+void RadioTest::artistAudioCentroidHandlesSparseInvalidIncompatibleDuplicatesAndFallbacks()
+{
+    const auto makeTrack = [](const QString &path, const QString &title, int rating,
+                              const QString &mbid = {}) {
+        Track t;
+        t.path = path;
+        t.title = title;
+        t.artistName = t.albumArtistName = QStringLiteral("Edge Artist");
+        t.effectiveRating0To100 = rating;
+        t.musicBrainz.recordingId = mbid;
+        return t;
+    };
+
+    // 1. Zero analyzed tracks -> empty fallback.
+    const Track unanalyzed = makeTrack(QStringLiteral("/edge/u1.flac"), QStringLiteral("U1"), 100);
+    const ArtistRadio::AudioCentroid none = ArtistRadio::aggregateAudioCentroid({unanalyzed}, {}, {}, {});
+    QVERIFY(none.vector.isEmpty());
+    QVERIFY(none.contentGroupIds.isEmpty());
+    QVERIFY(none.primaryPath.isEmpty());
+
+    // 2. Single analyzed track with non-unit vector -> unit normalized single vector.
+    const Track single = makeTrack(QStringLiteral("/edge/s1.flac"), QStringLiteral("S1"), 90);
+    const ArtistRadio::AudioCentroid one = ArtistRadio::aggregateAudioCentroid(
+        {single}, {}, {{single.path, 10}}, {{10, {3.0F, 4.0F}}});
+    QCOMPARE(one.contentGroupIds, QVector<qint64>({10}));
+    QCOMPARE(one.primaryPath, single.path);
+    QCOMPARE(one.vector.size(), 2);
+    QVERIFY(std::abs(one.vector.at(0) - 0.6F) < 1e-5F);
+    QVERIFY(std::abs(one.vector.at(1) - 0.8F) < 1e-5F);
+
+    // 3. Sparse, excluded (NeverRadio), invalid (NaN/Inf/zero/empty), incompatible dim,
+    //    and duplicate copies (same contentGroupId and same resolvedSongKey across groups).
+    const Track neverRadio = makeTrack(QStringLiteral("/edge/never.flac"), QStringLiteral("Never"), 100);
+    const Track sparseTop = makeTrack(QStringLiteral("/edge/sparse.flac"), QStringLiteral("Sparse"), 99);
+    const Track nanTrack = makeTrack(QStringLiteral("/edge/nan.flac"), QStringLiteral("NaN"), 98);
+    const Track infTrack = makeTrack(QStringLiteral("/edge/inf.flac"), QStringLiteral("Inf"), 97);
+    const Track zeroTrack = makeTrack(QStringLiteral("/edge/zero.flac"), QStringLiteral("Zero"), 96);
+    const Track emptyVec = makeTrack(QStringLiteral("/edge/empty.flac"), QStringLiteral("Empty"), 95);
+    const Track dupUnanalyzed = makeTrack(QStringLiteral("/edge/song1-mp3.mp3"), QStringLiteral("Song 1"), 94,
+                                          QStringLiteral("mbid-song-1"));
+    const Track song1Flac = makeTrack(QStringLiteral("/edge/song1-a.flac"), QStringLiteral("Song 1"), 90,
+                                      QStringLiteral("mbid-song-1"));
+    const Track song1SameGroup = makeTrack(QStringLiteral("/edge/song1-b.flac"), QStringLiteral("Song 1"), 89,
+                                           QStringLiteral("mbid-song-1"));
+    const Track song1AltGroup = makeTrack(QStringLiteral("/edge/song1-alt.flac"), QStringLiteral("Song 1"), 88,
+                                          QStringLiteral("mbid-song-1"));
+    const Track wrongDim = makeTrack(QStringLiteral("/edge/wrong-dim.flac"), QStringLiteral("WrongDim"), 87);
+    const Track song2 = makeTrack(QStringLiteral("/edge/song2.flac"), QStringLiteral("Song 2"), 80);
+
+    const QVector<Track> mixedTracks{
+        neverRadio, sparseTop, nanTrack, infTrack, zeroTrack, emptyVec,
+        dupUnanalyzed, song1Flac, song1SameGroup, song1AltGroup, wrongDim, song2,
+    };
+    const QHash<QString, qint64> groups{
+        {neverRadio.path, 1},
+        {nanTrack.path, 2},
+        {infTrack.path, 3},
+        {zeroTrack.path, 4},
+        {emptyVec.path, 5},
+        {song1Flac.path, 10},
+        {song1SameGroup.path, 10},
+        {song1AltGroup.path, 11},
+        {wrongDim.path, 12},
+        {song2.path, 20},
+    };
+    const QHash<qint64, QVector<float>> embs{
+        {1, {0.0F, 0.0F, 1.0F}},
+        {2, {std::numeric_limits<float>::quiet_NaN(), 1.0F, 0.0F}},
+        {3, {std::numeric_limits<float>::infinity(), 0.0F, 0.0F}},
+        {4, {0.0F, 0.0F, 0.0F}},
+        {5, {}},
+        {10, {1.0F, 0.0F, 0.0F}},
+        {11, {1.0F, 0.0F, 0.0F}},
+        {12, {0.0F, 1.0F}},
+        {20, {0.0F, 1.0F, 0.0F}},
+    };
+    const QHash<QString, QString> songKeys{
+        {dupUnanalyzed.path, QStringLiteral("mbid:mbid-song-1")},
+        {song1Flac.path, QStringLiteral("mbid:mbid-song-1")},
+        {song1SameGroup.path, QStringLiteral("mbid:mbid-song-1")},
+        {song1AltGroup.path, QStringLiteral("mbid:mbid-song-1")},
+        {song2.path, QStringLiteral("cg:20")},
+    };
+    const ArtistRadio::AudioCentroid cleaned = ArtistRadio::aggregateAudioCentroid(
+        mixedTracks, {}, groups, embs, {neverRadio.path}, songKeys);
+    // Only group 10 (Song 1) and group 20 (Song 2) survive; duplicates do not double-count Song 1.
+    QCOMPARE(cleaned.contentGroupIds, QVector<qint64>({10, 20}));
+    QCOMPARE(cleaned.primaryPath, song1Flac.path);
+    const float halfDiag = static_cast<float>(1.0 / std::sqrt(2.0));
+    QVERIFY(std::abs(cleaned.vector.at(0) - halfDiag) < 1e-5F);
+    QVERIFY(std::abs(cleaned.vector.at(1) - halfDiag) < 1e-5F);
+    QVERIFY(std::abs(cleaned.vector.at(2)) < 1e-6F);
+
+    // 4. Explicit expectedDimension rejects a higher-rated wrong-dimension row and keeps matching rows.
+    const ArtistRadio::AudioCentroid dimFiltered = ArtistRadio::aggregateAudioCentroid(
+        {wrongDim, song2}, {}, {{wrongDim.path, 12}, {song2.path, 20}}, embs, {}, {}, /*expectedDimension=*/3);
+    QCOMPARE(dimFiltered.contentGroupIds, QVector<qint64>({20}));
+    QCOMPARE(dimFiltered.vector, QVector<float>({0.0F, 1.0F, 0.0F}));
+
+    // 5. All incompatible dimensions -> empty fallback.
+    const ArtistRadio::AudioCentroid allWrongDim = ArtistRadio::aggregateAudioCentroid(
+        {wrongDim}, {}, {{wrongDim.path, 12}}, embs, {}, {}, /*expectedDimension=*/3);
+    QVERIFY(allWrongDim.vector.isEmpty());
+    QVERIFY(allWrongDim.contentGroupIds.isEmpty());
+
+    // 6. Exact canceling unit vectors ([1, 0] + [-1, 0] = [0, 0]) -> empty fallback.
+    const Track pos = makeTrack(QStringLiteral("/edge/pos.flac"), QStringLiteral("Pos"), 90);
+    const Track neg = makeTrack(QStringLiteral("/edge/neg.flac"), QStringLiteral("Neg"), 80);
+    const ArtistRadio::AudioCentroid canceled = ArtistRadio::aggregateAudioCentroid(
+        {pos, neg}, {}, {{pos.path, 30}, {neg.path, 31}}, {{30, {1.0F, 0.0F}}, {31, {-1.0F, 0.0F}}});
+    QVERIFY(canceled.vector.isEmpty());
+    QVERIFY(canceled.contentGroupIds.isEmpty());
+}
+
+void RadioTest::artistAudioCentroidShiftsRadioScoringContrastingExampleAndKeepsEligibility()
+{
+    // Contrasting synthetic artist:
+    // - Representative track (rating 100) is an acoustic outlier along [1, 0].
+    // - Three other top tracks (ratings 95, 90, 85) represent the artist's core sound [0, 1].
+    // A single-track anchor scores the outlier match higher; the multi-recording centroid
+    // (normalize([1, 3])) decisively favors the core-sound candidate in both pinned and drift modes.
+    QVector<Track> artistTracks;
+    QHash<QString, qint64> artistGroups;
+    QHash<qint64, QVector<float>> embeddings{
+        {10, {1.0F, 0.0F}},
+        {11, {0.0F, 1.0F}},
+        {12, {0.0F, 1.0F}},
+        {13, {0.0F, 1.0F}},
+        {100, {1.0F, 0.0F}},
+        {200, {0.0F, 1.0F}},
+    };
+    for (int i = 0; i < 4; ++i) {
+        Track t;
+        t.path = QStringLiteral("/seed-artist/track-%1.flac").arg(i);
+        t.title = QStringLiteral("Artist Track %1").arg(i);
+        t.artistName = t.albumArtistName = QStringLiteral("Contrast Artist");
+        t.effectiveRating0To100 = 100 - i * 5;
+        artistTracks.push_back(t);
+        artistGroups.insert(t.path, 10 + i);
+    }
+
+    const ArtistRadio::AudioCentroid centroid = ArtistRadio::aggregateAudioCentroid(
+        artistTracks, {}, artistGroups, embeddings);
+    QCOMPARE(centroid.contentGroupIds, QVector<qint64>({10, 11, 12, 13}));
+    QCOMPARE(centroid.vector.size(), 2);
+    QVERIFY(centroid.vector.at(1) > centroid.vector.at(0));
+
+    // Pool holds two competing non-artist candidates with identical metadata plus
+    // one additional eligible song by Contrast Artist (to verify song eligibility).
+    const QVector<TrackScorer::Candidate> pool{
+        makeCandidate(QStringLiteral("/pool/outlier-match.flac"), QStringLiteral("other-a"),
+                      {QStringLiteral("rock")}, 2000, 70, false,
+                      QStringLiteral("other-a\nalbum"), QStringLiteral("song:outlier"), -1.0, -1.0, 100),
+        makeCandidate(QStringLiteral("/pool/core-match.flac"), QStringLiteral("other-b"),
+                      {QStringLiteral("rock")}, 2000, 70, false,
+                      QStringLiteral("other-b\nalbum"), QStringLiteral("song:core"), -1.0, -1.0, 200),
+        makeCandidate(QStringLiteral("/pool/filler-c.flac"), QStringLiteral("other-c"),
+                      {QStringLiteral("rock")}, 2000, 50, false,
+                      QStringLiteral("other-c\nalbum"), QStringLiteral("song:filler-c"), -1.0, -1.0, 200),
+        makeCandidate(QStringLiteral("/pool/filler-d.flac"), QStringLiteral("other-d"),
+                      {QStringLiteral("rock")}, 2000, 50, false,
+                      QStringLiteral("other-d\nalbum"), QStringLiteral("song:filler-d"), -1.0, -1.0, 200),
+        makeCandidate(artistTracks.at(1).path, QStringLiteral("contrast artist"),
+                      {QStringLiteral("rock")}, 2000, 95, false,
+                      QStringLiteral("contrast artist\nalbum"), QStringLiteral("song:artist-1"), -1.0, -1.0, 11),
+    };
+    const QHash<QString, double> genreIdf{{QStringLiteral("rock"), 2.0}};
+
+    // Control: single-representative anchor favors /pool/outlier-match.flac.
+    const TrackScorer::Candidate singleRepSeed = ArtistRadio::syntheticSeedCandidate(
+        QStringLiteral("Contrast Artist"), {QStringLiteral("rock")}, 2000, 10);
+    {
+        QRandomGenerator rng(12345u);
+        RadioSession control(pool, {}, genreIdf, singleRepSeed, /*exploration=*/0, 1'700'000'000,
+                             &rng, TrackScorer::defaultWeights(), embeddings);
+        const QVector<Track> picks = control.nextTracks(2, {}, resolvePathToTrack);
+        QCOMPARE(picks.size(), 2);
+        const double outlierAudio = componentValue(control.reasonComponentsFor(QStringLiteral("/pool/outlier-match.flac")),
+                                                   QStringLiteral("audio"));
+        const double coreAudio = componentValue(control.reasonComponentsFor(QStringLiteral("/pool/core-match.flac")),
+                                                QStringLiteral("audio"));
+        QVERIFY(outlierAudio > coreAudio);
+    }
+
+    // Multi-recording centroid seed keeps synthetic seed identity (empty path/songKey, contentGroupId == -1).
+    const TrackScorer::Candidate multiSeed = ArtistRadio::syntheticSeedCandidate(
+        QStringLiteral("Contrast Artist"), {QStringLiteral("rock")}, 2000, -1, centroid.vector);
+    QVERIFY(multiSeed.path.isEmpty());
+    QVERIFY(multiSeed.songKey.isEmpty());
+    QCOMPARE(multiSeed.contentGroupId, qint64(-1));
+
+    // Pinned mode: core-match scores decisively higher than outlier-match, and
+    // Contrast Artist's other track remains eligible once artist throttling clears.
+    {
+        QRandomGenerator rng(12345u);
+        RadioSession pinned(pool, {}, genreIdf, multiSeed, /*exploration=*/0, 1'700'000'000,
+                            &rng, TrackScorer::defaultWeights(), embeddings);
+        const QVector<Track> picks = pinned.nextTracks(5, {}, resolvePathToTrack);
+        QCOMPARE(picks.size(), 5);
+        const double coreAudio = componentValue(pinned.reasonComponentsFor(QStringLiteral("/pool/core-match.flac")),
+                                                QStringLiteral("audio"));
+        const double outlierAudio = componentValue(pinned.reasonComponentsFor(QStringLiteral("/pool/outlier-match.flac")),
+                                                   QStringLiteral("audio"));
+        QVERIFY2(coreAudio > outlierAudio + 0.5,
+                 qPrintable(QStringLiteral("expected core (%1) >> outlier (%2)").arg(coreAudio).arg(outlierAudio)));
+        QVERIFY(trackPaths(picks).contains(artistTracks.at(1).path));
+    }
+
+    // Drift (MovingContext) mode: core-match likewise gets the multi-recording centroid audio score.
+    {
+        QRandomGenerator rng(12345u);
+        RadioSession drift(pool, {}, genreIdf, QVector<TrackScorer::Candidate>{multiSeed},
+                           RadioSession::ContextMode::MovingContext, /*exploration=*/0, 1'700'000'000,
+                           &rng, TrackScorer::defaultWeights(), embeddings);
+        const QVector<Track> picks = drift.nextTracks(2, {}, resolvePathToTrack);
+        QCOMPARE(picks.size(), 2);
+        const double coreAudio = componentValue(drift.reasonComponentsFor(QStringLiteral("/pool/core-match.flac")),
+                                                QStringLiteral("audio"));
+        const double outlierAudio = componentValue(drift.reasonComponentsFor(QStringLiteral("/pool/outlier-match.flac")),
+                                                   QStringLiteral("audio"));
+        QVERIFY2(coreAudio > outlierAudio + 0.5,
+                 qPrintable(QStringLiteral("expected drift core (%1) >> outlier (%2)").arg(coreAudio).arg(outlierAudio)));
+    }
 }
 
 void RadioTest::sampleArtistsForGenreReturnsDeterministicNames()
