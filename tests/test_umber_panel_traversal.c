@@ -126,16 +126,6 @@ int main(void) {
     assert(!mzt_kb_has_explicit_focus_order(&ui->kb));
     ui->lib_focus_panel = MZT_LP_TRACKS;
 
-    /* Set independent per-panel scroll offsets and focus/selection anchors. */
-    ui->facet_scroll_y = 111.0;
-    ui->album_scroll_y = 222.0;
-    ui->library_scroll_y = 333.0;
-    ui->rs_queue_scroll_y = 444.0;
-    snprintf(ui->selected_facet, sizeof(ui->selected_facet), "Artist0042");
-    ui->album_cursor_idx = 5;
-    ui->focused_row = 7;
-    (void)ush_selection_click(ui->rs_queue_sel, 3U, 10U, USH_MOD_NONE);
-
     /* 1. Default automatic order: Artists, Albums, Tracks, Queue. */
     (void)build_tree(ui, st, NULL);
     send_key(ui, ipc, SDLK_H, SDL_KMOD_NONE);
@@ -158,6 +148,16 @@ int main(void) {
     assert(ui->dlg.active == MZT_DLG_NONE);
     assert(ui->layout.panel_order[0] == MZT_LP_ALBUMS && ui->layout.panel_order[1] == MZT_LP_ARTISTS);
     assert(!mzt_kb_has_explicit_focus_order(&ui->kb));
+
+    /* Isolate traversal from the empty fixture frame that clamps scroll positions. */
+    ui->facet_scroll_y = 111.0;
+    ui->album_scroll_y = 222.0;
+    ui->library_scroll_y = 333.0;
+    ui->rs_queue_scroll_y = 444.0;
+    snprintf(ui->selected_facet, sizeof(ui->selected_facet), "Artist0042");
+    ui->album_cursor_idx = 5;
+    ui->focused_row = 7;
+    (void)ush_selection_click(ui->rs_queue_sel, 3U, 10U, USH_MOD_NONE);
 
     /* From Tracks, h now lands on Artists and / searches Artists; scroll and anchors stay intact. */
     send_key(ui, ipc, SDLK_H, SDL_KMOD_NONE);

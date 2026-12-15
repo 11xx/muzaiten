@@ -5497,7 +5497,7 @@ static bool smoke_kb_edits(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd) {
         !smoke_kb_click(ui, ipc, rnd, "Save") || ui->dlg.active != MZT_DLG_NONE ||
         !mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_NAVIGATION, "open_queue")) goto done;
     mzt_kb_format_action_keys(&ui->kb, MZT_KB_SCOPE_NAVIGATION, "open_queue", text, sizeof(text));
-    if (strcmp(text, "1, Ctrl+P") != 0) goto done;
+    if (strcmp(text, "1, Alt+9") != 0) goto done;
     mzt_kb_format_action_keys(&ui->kb, MZT_KB_SCOPE_QUEUE, "move_down", text, sizeof(text));
     if (strcmp(text, "N, Down, Ctrl+N, G, Ctrl+H, K") != 0) goto done;
     mzt_kb_format_action_keys(&ui->kb, MZT_KB_SCOPE_QUEUE, "move_up", text, sizeof(text));
@@ -9875,7 +9875,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                         }
                     }
                     bool cap_ok = (ui->dlg.kb_capturing && ui->dlg.rebinding_idx == 0);
-                    send_key_ev(ui, dlg_ipc, SDLK_P, SDL_KMOD_CTRL);
+                    send_key_ev(ui, dlg_ipc, SDLK_9, SDL_KMOD_ALT);
                     bool bound_ok = (!ui->dlg.kb_capturing && ui->dlg.rebinding_idx == -1) &&
                                     mzt_kb_action_is_customized(&ui->dlg.kb_draft, MZT_KB_SCOPE_NAVIGATION, "open_queue") &&
                                     !mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_NAVIGATION, "open_queue") &&
