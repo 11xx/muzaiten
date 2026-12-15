@@ -360,6 +360,10 @@
 
 ### Performance
 
+- Release temporary browse data after publishing the shared catalogue.
+  Trim idle database, search and artwork caches while keeping the catalogue
+  available for the next browse.
+
 - `muzaiten-umber` now presents interactive desktop windows directly on a Vulkan
   WSI swapchain (`frames_in_flight = 2`, tear-free `FIFO` by default with
   `MUZAITEN_VK_VSYNC=0` override and automatic CPU/offscreen fallback) without
