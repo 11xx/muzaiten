@@ -110,7 +110,6 @@ enum {
     DACT_RADIO_ANCHOR_SEL,
     DACT_RADIO_ADVENTUROUS,
     DACT_RADIO_RESET,
-    DACT_RADIO_SAVE,
     DACT_RADIO_UNDO,
     DACT_RADIO_REDO,
     DACT_LIBRARY_SHUFFLE_DEC,
@@ -814,8 +813,57 @@ bool mzt_dialog_from_name(const char *name, mzt_dialog_id *out) {
     return false;
 }
 
+static bool radio_commit_weight_input(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, bool keep_open_on_error);
+static void radio_sync_weight_editor(mzt_dialog_state *d, const mzt_ipc_state *st);
+
+static int radio_anchor_from_str(const char *mode) {
+    if (mode == NULL) return 0;
+    for (int i = 0; i < 4; ++i) {
+        if (strcasecmp(mode, ANCHOR_MODES[i]) == 0) return i;
+    }
+    return 0;
+}
+
+static void radio_sync_tuning_fields(mzt_dialog_state *d, const mzt_radio_config *rc) {
+    d->radio_exploration = rc->exploration;
+    d->radio_batch_size = rc->batch_size > 0 ? rc->batch_size : 20;
+    d->radio_refill_threshold = rc->refill_threshold > 0 ? rc->refill_threshold : 5;
+    d->radio_anchor_idx = radio_anchor_from_str(rc->anchor_mode);
+    d->radio_adventurous = rc->adventurous;
+}
+
+static bool radio_cfg_matches_pending(const mzt_dialog_state *d, const mzt_radio_config *rc) {
+    const int batch = rc->batch_size > 0 ? rc->batch_size : 20;
+    const int refill = rc->refill_threshold > 0 ? rc->refill_threshold : 5;
+    return rc->exploration == d->radio_pending_exploration &&
+           batch == d->radio_pending_batch_size &&
+           refill == d->radio_pending_refill_threshold &&
+           radio_anchor_from_str(rc->anchor_mode) == d->radio_pending_anchor_idx &&
+           rc->adventurous == d->radio_pending_adventurous;
+}
+
+static void radio_reset_live_state(mzt_dialog_state *d) {
+    d->radio_draft_dirty = false;
+    d->shuffle_draft_dirty = false;
+    d->radio_tuning_pending = false;
+    d->radio_tuning_saw_stale = false;
+    d->radio_tuning_refresh_needed = false;
+    d->radio_tuning_profile[0] = '\0';
+    d->radio_tuning_notice_rev = 0U;
+    d->radio_tuning_push_rev = 0U;
+    d->radio_weight_profile[0] = '\0';
+    d->radio_weight_origin = 0.0;
+    d->radio_action_profiles_serial = 0U;
+    d->radio_action_push_rev = 0U;
+    d->shuffle_write_pending = false;
+    d->shuffle_notice_seq = 0U;
+}
+
 void mzt_dialogs_close(mzt_ui *ui, SDL_Window *win) {
     if (ui == NULL) return;
+    if (ui->dlg.active == MZT_DLG_RADIO_CUSTOM && ui->dlg.inputs[2].focused && ui->dlg.workflow_row >= 0) {
+        (void)radio_commit_weight_input(ui, ui->dlg.workflow_ipc, win, false);
+    }
     edit_destroy(&ui->dlg);
     free(ui->dlg.confirm_items);
     ui->dlg.confirm_items = NULL;
@@ -944,19 +992,54 @@ static void dlg_sync_drafts_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *s
             d->art_budget_mib = mib;
         }
     }
-    if (d->active == MZT_DLG_RADIO_CUSTOM && st->radio_cfg.loaded && !d->radio_draft_dirty) {
-        d->radio_exploration = st->radio_cfg.exploration;
-        d->radio_batch_size = st->radio_cfg.batch_size > 0 ? st->radio_cfg.batch_size : 20;
-        d->radio_refill_threshold = st->radio_cfg.refill_threshold > 0 ? st->radio_cfg.refill_threshold : 5;
-        d->radio_anchor_idx = 0;
-        for (int i = 0; i < 4; ++i) {
-            if (strcasecmp(st->radio_cfg.anchor_mode, ANCHOR_MODES[i]) == 0) d->radio_anchor_idx = i;
+    if (d->active == MZT_DLG_RADIO_CUSTOM && st->radio_cfg.loaded) {
+        if (d->radio_tuning_pending) {
+            if (st->conn != MZT_CONN_CONNECTED ||
+                strcmp(st->radio_cfg.active_profile, d->radio_tuning_profile) != 0) {
+                d->radio_tuning_pending = false;
+                d->radio_tuning_saw_stale = false;
+            } else if (st->dialog_notice_rev != d->radio_tuning_notice_rev && st->dialog_notice_is_error) {
+                d->radio_tuning_pending = false;
+                d->radio_tuning_saw_stale = false;
+                d->radio_exploration = d->radio_confirmed_exploration;
+                d->radio_batch_size = d->radio_confirmed_batch_size;
+                d->radio_refill_threshold = d->radio_confirmed_refill_threshold;
+                d->radio_anchor_idx = d->radio_confirmed_anchor_idx;
+                d->radio_adventurous = d->radio_confirmed_adventurous;
+                d->radio_tuning_refresh_needed = true;
+                cat_copy(d->notice, sizeof(d->notice),
+                         st->dialog_notice[0] ? st->dialog_notice : "Could not save radio settings.");
+                d->notice_is_error = true;
+            } else if (!radio_cfg_matches_pending(d, &st->radio_cfg)) {
+                d->radio_tuning_saw_stale = true;
+            } else if (d->radio_tuning_saw_stale || st->radio_push_rev != d->radio_tuning_push_rev) {
+                d->radio_tuning_pending = false;
+                d->radio_tuning_saw_stale = false;
+            }
         }
-        d->radio_adventurous = st->radio_cfg.adventurous;
+        if (!d->radio_tuning_pending && !d->radio_tuning_refresh_needed) {
+            radio_sync_tuning_fields(d, &st->radio_cfg);
+        }
     }
-    if (d->active == MZT_DLG_RADIO_CUSTOM && !d->shuffle_draft_dirty) {
-        d->library_shuffle_percent = st->library_shuffle_percent;
-        d->radio_shuffle_percent = st->radio_shuffle_percent;
+    if (d->active == MZT_DLG_RADIO_CUSTOM) {
+        if (d->shuffle_write_pending) {
+            if (st->conn != MZT_CONN_CONNECTED) {
+                d->shuffle_write_pending = false;
+            } else if (st->notice_seq != d->shuffle_notice_seq && st->notice_is_error) {
+                d->shuffle_write_pending = false;
+                cat_copy(d->notice, sizeof(d->notice),
+                         st->notice_text[0] ? st->notice_text : "Could not save shuffle settings.");
+                d->notice_is_error = true;
+            } else if (st->library_shuffle_percent == d->shuffle_pending_lib &&
+                       st->radio_shuffle_percent == d->shuffle_pending_radio) {
+                d->shuffle_write_pending = false;
+            }
+        }
+        if (!d->shuffle_write_pending) {
+            d->library_shuffle_percent = st->library_shuffle_percent;
+            d->radio_shuffle_percent = st->radio_shuffle_percent;
+        }
+        radio_sync_weight_editor(d, st);
     }
     if (d->active == MZT_DLG_RANKING && st->ranking_loaded) {
         if (d->ranking_save_pending && !st->ranking_saving) {
@@ -992,6 +1075,9 @@ static uint64_t request_annotation(mzt_ipc *ipc, const char *path, const char *c
 static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const char *conn_id,
                          mzt_ipc *ipc, SDL_Window *win) {
     if (ui == NULL || id <= MZT_DLG_NONE || id >= MZT_DLG_COUNT) return;
+    if (ui->dlg.active == MZT_DLG_RADIO_CUSTOM && ui->dlg.inputs[2].focused && ui->dlg.workflow_row >= 0) {
+        (void)radio_commit_weight_input(ui, ui->dlg.workflow_ipc, win, false);
+    }
     mzt_overlay_remember_focus(ui);
     bool from_history_modal = (id == MZT_DLG_SCROBBLE_CREDS || id == MZT_DLG_CONFIRM_ACTION) &&
                               ui->active_modal == MZT_MODAL_SCROBBLING;
@@ -1063,14 +1149,13 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     d->stop_after_dirty = false;
     d->resume_draft_dirty = false;
     d->art_budget_dirty = false;
-    d->radio_draft_dirty = false;
+    radio_reset_live_state(d);
     d->ranking_draft_dirty = false;
     d->ranking_draft_loaded = false;
     d->ranking_save_pending = false;
     d->rank_add_kind = 0;
     d->rank_exclude_any = false;
     d->analysis_power = 0;
-    d->shuffle_draft_dirty = false;
     d->src_tab = 0;
     d->src_add_open = false;
     d->src_selected_idx = 0;
@@ -1138,6 +1223,11 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
         if (ipc != NULL) (void)mzt_ipc_fetch_playlists(ipc);
         break;
     case MZT_DLG_RADIO_CUSTOM:
+        if (st != NULL) {
+            if (st->radio_cfg.loaded) radio_sync_tuning_fields(d, &st->radio_cfg);
+            d->library_shuffle_percent = st->library_shuffle_percent;
+            d->radio_shuffle_percent = st->radio_shuffle_percent;
+        }
         if (ipc != NULL) {
             (void)mzt_ipc_radio_profiles_list(ipc);
             (void)mzt_ipc_radio_status(ipc);
@@ -1743,6 +1833,251 @@ static bool workflow_button_ready(const mzt_ipc_state *st) {
     return st != NULL && !st->workflows[MZT_WORKFLOW_ACTION].pending;
 }
 
+static const mzt_json *radio_profile_state(const mzt_dialog_state *d, const mzt_ipc_state *st) {
+    if (st == NULL) return NULL;
+    if (d != NULL && d->radio_action_profiles_serial != 0U &&
+        st->workflows[MZT_WORKFLOW_ACTION].serial == d->radio_action_profiles_serial &&
+        !st->workflows[MZT_WORKFLOW_ACTION].pending &&
+        st->radio_push_rev == d->radio_action_push_rev &&
+        mzt_json_get(st->workflows[MZT_WORKFLOW_ACTION].data, "profiles") != NULL) {
+        return st->workflows[MZT_WORKFLOW_ACTION].data;
+    }
+    return workflow_data(st, MZT_WORKFLOW_RADIO_PROFILE);
+}
+
+static void radio_close_weight_editor(mzt_ui *ui, SDL_Window *win) {
+    mzt_dialog_state *d = &ui->dlg;
+    d->workflow_row = -1;
+    d->radio_weight_profile[0] = '\0';
+    d->radio_weight_origin = 0.0;
+    if (d->inputs[2].focused) {
+        p6_text_input_set_focused(&d->inputs[2], false, 0ULL);
+        mzt_sync_text_input_mode(ui, win);
+    }
+    p6_text_input_reset(&d->inputs[2]);
+}
+
+static void radio_sync_weight_editor(mzt_dialog_state *d, const mzt_ipc_state *st) {
+    if (d->workflow_row < 0) return;
+    const mzt_json *result = radio_profile_state(d, st);
+    const mzt_json *profile = current_radio_workflow_profile(result);
+    const mzt_json *specs = mzt_json_get(result, "weight_specs");
+    if (profile == NULL || strcmp(workflow_text(profile, "name"), d->radio_weight_profile) != 0 ||
+        (size_t)d->workflow_row >= mzt_json_len(specs)) {
+        d->workflow_row = -1;
+        d->radio_weight_profile[0] = '\0';
+        d->radio_weight_origin = 0.0;
+        p6_text_input_set_focused(&d->inputs[2], false, 0ULL);
+        p6_text_input_reset(&d->inputs[2]);
+        return;
+    }
+    if (!d->inputs[2].focused) {
+        const mzt_json *spec = mzt_json_at(specs, (size_t)d->workflow_row);
+        const double value = mzt_json_num(mzt_json_get(mzt_json_get(profile, "weights"), workflow_text(spec, "key")), 0.0);
+        if (fabs(value - d->radio_weight_origin) > 1e-9) {
+            char text[32];
+            snprintf(text, sizeof(text), "%.17g", value);
+            (void)p6_text_input_set_text(&d->inputs[2], text);
+            d->radio_weight_origin = value;
+        }
+    }
+}
+
+static bool radio_parse_weight_input(const char *input, double minimum, double maximum, double *out) {
+    if (input == NULL || out == NULL) return false;
+    while (*input == ' ' || *input == '\t') ++input;
+    if (*input == '\0') return false;
+    char *end = NULL;
+    double value = strtod(input, &end);
+    if (end == input || !isfinite(value)) return false;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end != '\0' || value < minimum || value > maximum) return false;
+    *out = value;
+    return true;
+}
+
+static bool radio_send_weight_edit(mzt_dialog_state *d, mzt_ipc *ipc, const mzt_ipc_state *st,
+                                   const char *profile_name, const char *key, double next) {
+    char expected[1212], weight[384], args[2048];
+    if (ipc == NULL || st == NULL || !workflow_button_ready(st) ||
+        !mzt_json_quote(profile_name, expected, sizeof(expected)) ||
+        !mzt_json_quote(key, weight, sizeof(weight))) {
+        cat_copy(d->notice, sizeof(d->notice), "Could not save radio weight.");
+        d->notice_is_error = true;
+        return false;
+    }
+    snprintf(args, sizeof(args), "{\"action\":\"settings\",\"expected_profile\":%s,\"weights\":{%s:%.17g}}",
+             expected, weight, next);
+    if (!mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ACTION, "radio-profile-edit", args)) {
+        cat_copy(d->notice, sizeof(d->notice), "Could not save radio weight.");
+        d->notice_is_error = true;
+        return false;
+    }
+    d->workflow_serial = st->workflows[MZT_WORKFLOW_ACTION].serial;
+    d->notice[0] = '\0';
+    d->notice_is_error = false;
+    return true;
+}
+
+static bool radio_commit_weight_input(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, bool keep_open_on_error) {
+    mzt_dialog_state *d = &ui->dlg;
+    if (d->active != MZT_DLG_RADIO_CUSTOM || !d->inputs[2].focused || d->workflow_row < 0) return true;
+    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    const mzt_json *result = radio_profile_state(d, st);
+    const mzt_json *profile = current_radio_workflow_profile(result);
+    const mzt_json *spec = mzt_json_at(mzt_json_get(result, "weight_specs"), (size_t)d->workflow_row);
+    if (profile == NULL || spec == NULL || strcmp(workflow_text(profile, "name"), d->radio_weight_profile) != 0) {
+        radio_close_weight_editor(ui, win);
+        return true;
+    }
+    const char *key = workflow_text(spec, "key");
+    const double current = mzt_json_num(mzt_json_get(mzt_json_get(profile, "weights"), key), 0.0);
+    const double minimum = mzt_json_num(mzt_json_get(spec, "minimum"), -1e9);
+    const double maximum = mzt_json_num(mzt_json_get(spec, "maximum"), 1e9);
+    double next = current;
+    if (!radio_parse_weight_input(p6_text_input_text(&d->inputs[2]), minimum, maximum, &next)) {
+        cat_copy(d->notice, sizeof(d->notice), "Enter a weight within the supported range.");
+        d->notice_is_error = true;
+        if (!keep_open_on_error) radio_close_weight_editor(ui, win);
+        return false;
+    }
+    if (fabs(next - current) <= 1e-9) {
+        if (d->notice_is_error) {
+            d->notice[0] = '\0';
+            d->notice_is_error = false;
+        }
+        radio_close_weight_editor(ui, win);
+        return true;
+    }
+    if (!radio_send_weight_edit(d, ipc, st, workflow_text(profile, "name"), key, next)) {
+        if (!keep_open_on_error) radio_close_weight_editor(ui, win);
+        return false;
+    }
+    radio_close_weight_editor(ui, win);
+    return true;
+}
+
+static bool radio_revert_focused_input(mzt_ui *ui, SDL_Window *win) {
+    mzt_dialog_state *d = &ui->dlg;
+    if (d->inputs[2].focused) {
+        radio_close_weight_editor(ui, win);
+        if (d->notice_is_error) {
+            d->notice[0] = '\0';
+            d->notice_is_error = false;
+        }
+        return true;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (d->inputs[i].focused) {
+            (void)p6_text_input_clear(&d->inputs[i]);
+            p6_text_input_set_focused(&d->inputs[i], false, 0ULL);
+            mzt_sync_text_input_mode(ui, win);
+            return true;
+        }
+    }
+    if (d->radio_delete_pending) {
+        d->radio_delete_pending = false;
+        return true;
+    }
+    return false;
+}
+
+static bool radio_commit_tuning(mzt_ui *ui, mzt_ipc *ipc, int expl, int batch, int refill,
+                                int anchor_idx, bool adventurous) {
+    mzt_dialog_state *d = &ui->dlg;
+    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    expl = SDL_clamp(expl, 0, 100);
+    batch = SDL_clamp(batch, 1, 200);
+    refill = SDL_clamp(refill, 1, 100);
+    anchor_idx = ((anchor_idx % 4) + 4) % 4;
+    d->radio_delete_pending = false;
+    if (expl == d->radio_exploration &&
+        batch == d->radio_batch_size &&
+        refill == d->radio_refill_threshold &&
+        anchor_idx == d->radio_anchor_idx &&
+        adventurous == d->radio_adventurous) {
+        return true;
+    }
+    if (ipc == NULL || st == NULL || (st->conn != MZT_CONN_CONNECTED && st->conn != MZT_CONN_DEMO)) {
+        cat_copy(d->notice, sizeof(d->notice), "Cannot save radio settings while disconnected.");
+        d->notice_is_error = true;
+        return true;
+    }
+    if (!d->radio_tuning_pending) {
+        d->radio_confirmed_exploration = d->radio_exploration;
+        d->radio_confirmed_batch_size = d->radio_batch_size;
+        d->radio_confirmed_refill_threshold = d->radio_refill_threshold;
+        d->radio_confirmed_anchor_idx = d->radio_anchor_idx;
+        d->radio_confirmed_adventurous = d->radio_adventurous;
+    }
+    if (!mzt_ipc_radio_config_set(ipc, expl, batch, refill, ANCHOR_MODES[anchor_idx], adventurous)) {
+        cat_copy(d->notice, sizeof(d->notice), "Could not save radio settings.");
+        d->notice_is_error = true;
+        return true;
+    }
+    d->radio_exploration = expl;
+    d->radio_batch_size = batch;
+    d->radio_refill_threshold = refill;
+    d->radio_anchor_idx = anchor_idx;
+    d->radio_adventurous = adventurous;
+    d->radio_draft_dirty = false;
+    d->radio_tuning_refresh_needed = false;
+    d->notice[0] = '\0';
+    d->notice_is_error = false;
+    if (st->conn == MZT_CONN_CONNECTED) {
+        d->radio_tuning_pending = true;
+        d->radio_tuning_saw_stale = false;
+        d->radio_pending_exploration = expl;
+        d->radio_pending_batch_size = batch;
+        d->radio_pending_refill_threshold = refill;
+        d->radio_pending_anchor_idx = anchor_idx;
+        d->radio_pending_adventurous = adventurous;
+        d->radio_tuning_notice_rev = st->dialog_notice_rev;
+        d->radio_tuning_push_rev = st->radio_push_rev;
+        cat_copy(d->radio_tuning_profile, sizeof(d->radio_tuning_profile), st->radio_cfg.active_profile);
+    } else {
+        d->radio_tuning_pending = false;
+        d->radio_tuning_saw_stale = false;
+    }
+    return true;
+}
+
+static bool radio_commit_shuffle(mzt_ui *ui, mzt_ipc *ipc, int next_lib, int next_radio) {
+    mzt_dialog_state *d = &ui->dlg;
+    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    next_lib = SDL_clamp(next_lib, 0, 100);
+    next_radio = SDL_clamp(next_radio, 0, 100);
+    d->radio_delete_pending = false;
+    if (next_lib == d->library_shuffle_percent && next_radio == d->radio_shuffle_percent) {
+        return true;
+    }
+    if (ipc == NULL || st == NULL || (st->conn != MZT_CONN_CONNECTED && st->conn != MZT_CONN_DEMO)) {
+        cat_copy(d->notice, sizeof(d->notice), "Cannot save shuffle settings while disconnected.");
+        d->notice_is_error = true;
+        return true;
+    }
+    if (!mzt_ipc_shuffle_percent(ipc, next_lib, next_radio)) {
+        cat_copy(d->notice, sizeof(d->notice), "Could not save shuffle settings.");
+        d->notice_is_error = true;
+        return true;
+    }
+    d->library_shuffle_percent = next_lib;
+    d->radio_shuffle_percent = next_radio;
+    d->shuffle_draft_dirty = false;
+    d->notice[0] = '\0';
+    d->notice_is_error = false;
+    if (st->conn == MZT_CONN_CONNECTED &&
+        (st->library_shuffle_percent != next_lib || st->radio_shuffle_percent != next_radio)) {
+        d->shuffle_write_pending = true;
+        d->shuffle_pending_lib = next_lib;
+        d->shuffle_pending_radio = next_radio;
+        d->shuffle_notice_seq = st->notice_seq;
+    } else {
+        d->shuffle_write_pending = false;
+    }
+    return true;
+}
+
 static void request_rating_review(mzt_dialog_state *d) {
     char path[3076], recording[772], split[772], args[4900];
     if (!mzt_json_quote(d->workflow_path, path, sizeof(path)) ||
@@ -1871,6 +2206,10 @@ bool mzt_dialogs_tick(mzt_ui *ui, double now_ms) {
     if (ui == NULL || ui->dlg.active == MZT_DLG_NONE) return false;
     mzt_dialog_state *d = &ui->dlg;
     const mzt_ipc_state *st = d->workflow_ipc != NULL ? mzt_ipc_get_state(d->workflow_ipc) : NULL;
+    if (d->active == MZT_DLG_RADIO_CUSTOM && d->radio_tuning_refresh_needed && d->workflow_ipc != NULL) {
+        d->radio_tuning_refresh_needed = false;
+        (void)mzt_ipc_radio_status(d->workflow_ipc);
+    }
     if (d->workflow_serial && st != NULL) {
         const mzt_workflow_reply *reply = &st->workflows[MZT_WORKFLOW_ACTION];
         if (reply->serial == d->workflow_serial && !reply->pending) {
@@ -1906,7 +2245,17 @@ bool mzt_dialogs_tick(mzt_ui *ui, double now_ms) {
                     (void)mzt_ipc_workflow_request(d->workflow_ipc, MZT_WORKFLOW_SEMANTIC_CONFIG,
                                                     "analysis-semantic-config", "{}");
                 } else if (d->active == MZT_DLG_RADIO_CUSTOM) {
-                    (void)mzt_ipc_radio_profiles_list(d->workflow_ipc);
+                    d->notice[0] = '\0';
+                    d->notice_is_error = false;
+                    if (mzt_json_bool(mzt_json_get(reply->data, "exported"), false)) {
+                        cat_copy(d->notice, sizeof(d->notice), "Radio profile exported.");
+                    } else {
+                        if (mzt_json_get(reply->data, "profiles") != NULL) {
+                            d->radio_action_profiles_serial = reply->serial;
+                            d->radio_action_push_rev = st->radio_push_rev;
+                        }
+                        (void)mzt_ipc_radio_profiles_list(d->workflow_ipc);
+                    }
                 } else if (d->active == MZT_DLG_ANNOTATION_CONFLICT) {
                     d->notice[0] = '\0';
                     d->notice_is_error = false;
@@ -1920,10 +2269,21 @@ bool mzt_dialogs_tick(mzt_ui *ui, double now_ms) {
                 return true;
             } else if (d->active == MZT_DLG_RATING_REVIEW ||
                        d->active == MZT_DLG_DUPLICATE_COPIES ||
-                       d->active == MZT_DLG_ANNOTATION_CONFLICT) {
+                       d->active == MZT_DLG_ANNOTATION_CONFLICT ||
+                       d->active == MZT_DLG_RADIO_CUSTOM) {
                 const char *err = workflow_text(reply->data, "error");
                 cat_copy(d->notice, sizeof(d->notice), err[0] ? err : "Request failed.");
                 d->notice_is_error = true;
+                if (d->active == MZT_DLG_RADIO_CUSTOM &&
+                    strcmp(workflow_text(reply->data, "code"), "stale-precondition") == 0) {
+                    d->workflow_row = -1;
+                    d->radio_weight_profile[0] = '\0';
+                    d->radio_weight_origin = 0.0;
+                    d->radio_action_profiles_serial = 0U;
+                    p6_text_input_set_focused(&d->inputs[2], false, 0ULL);
+                    p6_text_input_reset(&d->inputs[2]);
+                    (void)mzt_ipc_radio_profiles_list(d->workflow_ipc);
+                }
                 return true;
             }
         }
@@ -7955,16 +8315,18 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
                                    DACT_RANK_APPLY, 0, 0);
         break;
     case MZT_DLG_RADIO_CUSTOM: {
-        const float pair_res = dlg_footer_measure_w(ui, "Close", 74.0f)
-            + dlg_footer_measure_w(ui, "Apply", 78.0f) + fb.gap * 2.0f;
+        const mzt_json *prof_st = radio_profile_state(d, ipc);
+        const mzt_json *undo_node = mzt_json_get(prof_st, "can_undo");
+        const mzt_json *redo_node = mzt_json_get(prof_st, "can_redo");
+        const bool can_undo = undo_node != NULL ? mzt_json_bool(undo_node, false) : (ipc != NULL && ipc->radio_can_undo);
+        const bool can_redo = redo_node != NULL ? mzt_json_bool(redo_node, false) : (ipc != NULL && ipc->radio_can_redo);
         const dlg_footer_item left[] = {
             {"Reset to Default", 122.0f, DLG_BTN_QUIET, false, true, DACT_RADIO_RESET, 0, 0},
-            {"Undo", 56.0f, DLG_BTN_SECONDARY, false, ipc != NULL && ipc->radio_can_undo, DACT_RADIO_UNDO, 0, 0},
-            {"Redo", 56.0f, DLG_BTN_SECONDARY, false, ipc != NULL && ipc->radio_can_redo, DACT_RADIO_REDO, 0, 0},
+            {"Undo", 56.0f, DLG_BTN_SECONDARY, false, can_undo, DACT_RADIO_UNDO, 0, 0},
+            {"Redo", 56.0f, DLG_BTN_SECONDARY, false, can_redo, DACT_RADIO_REDO, 0, 0},
         };
-        dlg_footer_emit_left_items(ui, &fb, &elem, left, 3U, pair_res);
-        dlg_footer_emit_pair_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY,
-                                   "Apply", DLG_BTN_PRIMARY, true, DACT_RADIO_SAVE, 0, 0);
+        dlg_footer_emit_left_items(ui, &fb, &elem, left, 3U, close_reserve);
+        dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
         break;
     }
     case MZT_DLG_AUDIO_ANALYSIS: {
@@ -9509,12 +9871,23 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
 
     /* 6. Radio Customization */
     case DACT_RADIO_WEIGHT_SELECT: {
-        const mzt_json *result = workflow_data(st, MZT_WORKFLOW_RADIO_PROFILE);
+        d->radio_delete_pending = false;
+        const bool same_row = (d->workflow_row == h->index);
+        if (d->inputs[2].focused && d->workflow_row >= 0) {
+            if (!radio_commit_weight_input(ui, ipc, win, true)) return true;
+            if (same_row) return true;
+        } else if (same_row && d->workflow_row >= 0) {
+            radio_close_weight_editor(ui, win);
+            return true;
+        }
+        const mzt_json *result = radio_profile_state(d, st);
         const mzt_json *spec = h->index >= 0 ? mzt_json_at(mzt_json_get(result, "weight_specs"), (size_t)h->index) : NULL;
         const mzt_json *profile = current_radio_workflow_profile(result);
         if (spec && profile) {
             d->workflow_row = h->index;
+            cat_copy(d->radio_weight_profile, sizeof(d->radio_weight_profile), workflow_text(profile, "name"));
             const double value = mzt_json_num(mzt_json_get(mzt_json_get(profile, "weights"), workflow_text(spec, "key")), 0.0);
+            d->radio_weight_origin = value;
             char text[32];
             snprintf(text, sizeof(text), "%.17g", value);
             (void)p6_text_input_set_text(&d->inputs[2], text);
@@ -9525,19 +9898,29 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     case DACT_RADIO_PROFILE_ACTION:
     case DACT_RADIO_WEIGHT:
     case DACT_RADIO_DECAY: {
-        const mzt_json *result = workflow_data(st, MZT_WORKFLOW_RADIO_PROFILE);
+        const mzt_json *result = radio_profile_state(d, st);
         const mzt_json *profile = current_radio_workflow_profile(result);
         char expected[1212], args[8192];
-        if (!workflow_button_ready(st) || profile == NULL || !mzt_json_quote(workflow_text(profile, "name"), expected, sizeof(expected))) return true;
-        const char *command = "radio-profile-edit";
+        if (h->action_id == DACT_RADIO_WEIGHT && h->aux == 0) {
+            (void)radio_commit_weight_input(ui, ipc, win, true);
+            return true;
+        }
         if (h->action_id == DACT_RADIO_PROFILE_ACTION) {
             const char *const actions[] = {"create", "duplicate", "rename", "delete", "reset", "import", "export"};
             if (h->index < 0 || h->index >= (int)(sizeof(actions) / sizeof(actions[0]))) return true;
+            radio_close_weight_editor(ui, win);
             if (h->index == 3 && !d->radio_delete_pending) {
                 d->radio_delete_pending = true;
                 return true;
             }
             d->radio_delete_pending = false;
+            if (!workflow_button_ready(st) || profile == NULL ||
+                !mzt_json_quote(workflow_text(profile, "name"), expected, sizeof(expected))) {
+                cat_copy(d->notice, sizeof(d->notice), "Could not update radio profile.");
+                d->notice_is_error = true;
+                return true;
+            }
+            const char *command = "radio-profile-edit";
             if (h->index >= 5) {
                 char path[6150];
                 if (!mzt_json_quote(p6_text_input_text(&d->inputs[1]), path, sizeof(path))) return true;
@@ -9549,146 +9932,187 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
                 snprintf(args, sizeof(args), "{\"action\":\"%s\",\"expected_profile\":%s,\"name\":%s}",
                          actions[h->index], expected, name);
             }
-        } else if (h->action_id == DACT_RADIO_WEIGHT) {
+            if (h->index != 6) d->radio_action_profiles_serial = 0U;
+            if (mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ACTION, command, args)) {
+                d->workflow_serial = st->workflows[MZT_WORKFLOW_ACTION].serial;
+                d->notice[0] = '\0';
+                d->notice_is_error = false;
+            } else {
+                cat_copy(d->notice, sizeof(d->notice), "Could not send radio profile action.");
+                d->notice_is_error = true;
+            }
+            return true;
+        }
+        d->radio_delete_pending = false;
+        if (!workflow_button_ready(st) || profile == NULL ||
+            !mzt_json_quote(workflow_text(profile, "name"), expected, sizeof(expected))) return true;
+        if (h->action_id == DACT_RADIO_WEIGHT) {
+            if (d->inputs[2].focused) {
+                p6_text_input_set_focused(&d->inputs[2], false, 0ULL);
+                mzt_sync_text_input_mode(ui, win);
+            }
             const mzt_json *spec = h->index >= 0
                 ? mzt_json_at(mzt_json_get(result, "weight_specs"), (size_t)h->index) : NULL;
             if (spec == NULL) return true;
             const char *key = workflow_text(spec, "key");
-            char weight[384];
-            if (!mzt_json_quote(key, weight, sizeof(weight))) return true;
             const double value = mzt_json_num(mzt_json_get(mzt_json_get(profile, "weights"), key), 0.0);
-            double next = value + 0.05 * (double)h->aux;
-            const double minimum = mzt_json_num(mzt_json_get(spec, "minimum"), next);
-            const double maximum = mzt_json_num(mzt_json_get(spec, "maximum"), next);
-            if (h->aux == 0) {
-                const char *input = p6_text_input_text(&d->inputs[2]);
-                char *end = NULL;
-                next = strtod(input, &end);
-                if (input == end || *end || !isfinite(next) || next < minimum || next > maximum) {
-                    cat_copy(d->notice, sizeof(d->notice), "Enter a weight within the supported range.");
-                    d->notice_is_error = true;
-                    return true;
-                }
-            } else {
-                next = fmin(maximum, fmax(minimum, next));
+            const double minimum = mzt_json_num(mzt_json_get(spec, "minimum"), value);
+            const double maximum = mzt_json_num(mzt_json_get(spec, "maximum"), value);
+            const double stepped = round((value + 0.05 * (double)h->aux) * 10000.0) / 10000.0;
+            const double next = fmin(maximum, fmax(minimum, stepped));
+            if (fabs(next - value) <= 1e-9) return true;
+            if (radio_send_weight_edit(d, ipc, st, workflow_text(profile, "name"), key, next) &&
+                h->index == d->workflow_row) {
+                char text[32];
+                snprintf(text, sizeof(text), "%.17g", next);
+                (void)p6_text_input_set_text(&d->inputs[2], text);
+                d->radio_weight_origin = next;
             }
-            snprintf(args, sizeof(args), "{\"action\":\"settings\",\"expected_profile\":%s,\"weights\":{%s:%.17g}}",
-                     expected, weight, next);
-        } else {
-            const mzt_json *decay = mzt_json_get(profile, "session_decay");
-            const char *const keys[] = {"start_after", "curve", "novelty_floor", "rating_floor"};
-            if (h->index < 0 || h->index >= 4) return true;
-            const char *key = keys[h->index];
-            char value[32];
-            if (h->index == 1) {
-                const char *curve_val = h->aux == 1 ? "linear"
-                    : (h->aux == 2 ? "exponential"
-                       : (strcmp(workflow_text(decay, key), "exponential") == 0 ? "linear" : "exponential"));
-                snprintf(value, sizeof(value), "\"%s\"", curve_val);
-            } else {
-                const double step = h->index == 0 ? 1.0 : 0.05;
-                const double next = mzt_json_num(mzt_json_get(decay, key), h->index == 0 ? 5.0 : 0.1) + step * (double)h->aux;
-                const double clamped = h->index == 0 ? fmin(1000.0, fmax(1.0, next)) : fmin(1.0, fmax(0.0, next));
-                snprintf(value, sizeof(value), "%.8g", clamped);
-            }
-            snprintf(args, sizeof(args), "{\"action\":\"settings\",\"expected_profile\":%s,\"session_decay\":{\"%s\":%s}}",
-                     expected, key, value);
+            return true;
         }
-        if (mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ACTION, command, args)) {
+        const mzt_json *decay = mzt_json_get(profile, "session_decay");
+        const char *const keys[] = {"start_after", "curve", "novelty_floor", "rating_floor"};
+        if (h->index < 0 || h->index >= 4) return true;
+        const char *key = keys[h->index];
+        char value[32];
+        if (h->index == 1) {
+            const bool cur_exp = strcmp(workflow_text(decay, key), "exponential") == 0;
+            const bool next_exp = h->aux == 1 ? false : (h->aux == 2 ? true : !cur_exp);
+            if (next_exp == cur_exp) return true;
+            snprintf(value, sizeof(value), "\"%s\"", next_exp ? "exponential" : "linear");
+        } else if (h->index == 0) {
+            const int64_t cur = mzt_json_i64(mzt_json_get(decay, key), 5);
+            int64_t next = cur + (int64_t)h->aux;
+            if (next < 1) next = 1;
+            if (next > 1000) next = 1000;
+            if (next == cur) return true;
+            snprintf(value, sizeof(value), "%" PRId64, next);
+        } else {
+            const double cur = mzt_json_num(mzt_json_get(decay, key), h->index == 2 ? 0.1 : 0.2);
+            const double stepped = round((cur + 0.05 * (double)h->aux) * 100.0) / 100.0;
+            const double clamped = fmin(1.0, fmax(0.0, stepped));
+            if (fabs(clamped - cur) <= 1e-9) return true;
+            snprintf(value, sizeof(value), "%.8g", clamped);
+        }
+        snprintf(args, sizeof(args), "{\"action\":\"settings\",\"expected_profile\":%s,\"session_decay\":{\"%s\":%s}}",
+                 expected, key, value);
+        if (mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ACTION, "radio-profile-edit", args)) {
             d->workflow_serial = st->workflows[MZT_WORKFLOW_ACTION].serial;
+            d->notice[0] = '\0';
+            d->notice_is_error = false;
+        } else {
+            cat_copy(d->notice, sizeof(d->notice), "Could not save session decay setting.");
+            d->notice_is_error = true;
         }
         return true;
     }
     case DACT_RADIO_PROF_SEL:
         if (ipc != NULL && st != NULL && h->index >= 0 && (size_t)h->index < st->radio_cfg.profile_count) {
-            d->radio_draft_dirty = false;
-            (void)mzt_ipc_radio_profile_select(ipc, st->radio_cfg.profiles[h->index].name);
+            const mzt_radio_profile *target = &st->radio_cfg.profiles[h->index];
             d->radio_delete_pending = false;
+            if (target->active || strcmp(st->radio_cfg.active_profile, target->name) == 0) {
+                return true;
+            }
+            radio_close_weight_editor(ui, win);
+            d->radio_draft_dirty = false;
+            d->radio_tuning_pending = false;
+            d->radio_tuning_saw_stale = false;
+            d->radio_tuning_refresh_needed = false;
+            d->radio_action_profiles_serial = 0U;
+            if (mzt_ipc_radio_profile_select(ipc, target->name)) {
+                d->notice[0] = '\0';
+                d->notice_is_error = false;
+                if (st->conn == MZT_CONN_DEMO && st->radio_cfg.loaded) {
+                    radio_sync_tuning_fields(d, &st->radio_cfg);
+                }
+            } else {
+                cat_copy(d->notice, sizeof(d->notice), "Could not switch radio profile.");
+                d->notice_is_error = true;
+            }
         }
         return true;
     case DACT_RADIO_EXPL_DEC:
-        d->radio_exploration -= 5;
-        if (d->radio_exploration < 0) d->radio_exploration = 0;
-        d->radio_draft_dirty = true;
-        return true;
+        return radio_commit_tuning(ui, ipc, d->radio_exploration - 5, d->radio_batch_size,
+                                   d->radio_refill_threshold, d->radio_anchor_idx, d->radio_adventurous);
     case DACT_RADIO_EXPL_INC:
-        d->radio_exploration += 5;
-        if (d->radio_exploration > 100) d->radio_exploration = 100;
-        d->radio_draft_dirty = true;
-        return true;
+        return radio_commit_tuning(ui, ipc, d->radio_exploration + 5, d->radio_batch_size,
+                                   d->radio_refill_threshold, d->radio_anchor_idx, d->radio_adventurous);
     case DACT_RADIO_BATCH_DEC:
-        if (d->radio_batch_size > 1) d->radio_batch_size -= 1;
-        d->radio_draft_dirty = true;
-        return true;
+        return radio_commit_tuning(ui, ipc, d->radio_exploration, d->radio_batch_size - 1,
+                                   d->radio_refill_threshold, d->radio_anchor_idx, d->radio_adventurous);
     case DACT_RADIO_BATCH_INC:
-        if (d->radio_batch_size < 200) d->radio_batch_size += 1;
-        d->radio_draft_dirty = true;
-        return true;
+        return radio_commit_tuning(ui, ipc, d->radio_exploration, d->radio_batch_size + 1,
+                                   d->radio_refill_threshold, d->radio_anchor_idx, d->radio_adventurous);
     case DACT_RADIO_REFILL_DEC:
-        if (d->radio_refill_threshold > 1) d->radio_refill_threshold -= 1;
-        d->radio_draft_dirty = true;
-        return true;
+        return radio_commit_tuning(ui, ipc, d->radio_exploration, d->radio_batch_size,
+                                   d->radio_refill_threshold - 1, d->radio_anchor_idx, d->radio_adventurous);
     case DACT_RADIO_REFILL_INC:
-        if (d->radio_refill_threshold < 100) d->radio_refill_threshold += 1;
-        d->radio_draft_dirty = true;
-        return true;
+        return radio_commit_tuning(ui, ipc, d->radio_exploration, d->radio_batch_size,
+                                   d->radio_refill_threshold + 1, d->radio_anchor_idx, d->radio_adventurous);
     case DACT_RADIO_ANCHOR_SEL:
-        d->radio_anchor_idx = h->index % 4;
-        d->radio_draft_dirty = true;
-        return true;
+        return radio_commit_tuning(ui, ipc, d->radio_exploration, d->radio_batch_size,
+                                   d->radio_refill_threshold, h->index % 4, d->radio_adventurous);
     case DACT_RADIO_ADVENTUROUS:
-        d->radio_adventurous = !d->radio_adventurous;
-        d->radio_draft_dirty = true;
-        return true;
+        return radio_commit_tuning(ui, ipc, d->radio_exploration, d->radio_batch_size,
+                                   d->radio_refill_threshold, d->radio_anchor_idx, !d->radio_adventurous);
     case DACT_RADIO_RESET:
-        d->radio_exploration = 40;
-        d->radio_batch_size = 20;
-        d->radio_refill_threshold = 5;
-        d->radio_anchor_idx = 0;
-        d->radio_adventurous = false;
-        d->radio_draft_dirty = true;
-        cat_copy(d->notice, sizeof(d->notice), "Reset to defaults.");
-        d->notice_is_error = false;
-        return true;
+        return radio_commit_tuning(ui, ipc, 40, 20, 5, 0, false);
     case DACT_RADIO_UNDO:
     case DACT_RADIO_REDO:
+        radio_close_weight_editor(ui, win);
+        d->radio_delete_pending = false;
+        d->radio_draft_dirty = false;
+        d->radio_tuning_pending = false;
+        d->radio_tuning_saw_stale = false;
+        d->radio_tuning_refresh_needed = false;
+        d->radio_action_profiles_serial = 0U;
         if (mzt_ipc_radio_profile_history(ipc, h->action_id == DACT_RADIO_REDO)) {
-            d->radio_draft_dirty = false;
+            d->notice[0] = '\0';
+            d->notice_is_error = false;
+        } else {
+            cat_copy(d->notice, sizeof(d->notice),
+                     h->action_id == DACT_RADIO_REDO ? "Could not redo radio change." : "Could not undo radio change.");
+            d->notice_is_error = true;
         }
         return true;
     case DACT_LIBRARY_SHUFFLE_DEC:
     case DACT_LIBRARY_SHUFFLE_INC:
-        d->library_shuffle_percent = SDL_clamp(d->library_shuffle_percent +
-            (h->action_id == DACT_LIBRARY_SHUFFLE_INC ? 5 : -5), 0, 100);
-        d->shuffle_draft_dirty = true;
-        return true;
+        return radio_commit_shuffle(ui, ipc,
+                                    d->library_shuffle_percent + (h->action_id == DACT_LIBRARY_SHUFFLE_INC ? 5 : -5),
+                                    d->radio_shuffle_percent);
     case DACT_RADIO_SHUFFLE_DEC:
     case DACT_RADIO_SHUFFLE_INC:
-        d->radio_shuffle_percent = SDL_clamp(d->radio_shuffle_percent +
-            (h->action_id == DACT_RADIO_SHUFFLE_INC ? 5 : -5), 0, 100);
-        d->shuffle_draft_dirty = true;
-        return true;
-    case DACT_RADIO_SAVE:
-        if (ipc != NULL) {
-            if (d->shuffle_draft_dirty && mzt_ipc_shuffle_percent(ipc, d->library_shuffle_percent, d->radio_shuffle_percent)) {
-                d->shuffle_draft_dirty = false;
-            }
-            if (d->radio_draft_dirty) (void)mzt_ipc_radio_config_set(ipc, d->radio_exploration, d->radio_batch_size,
-                                           d->radio_refill_threshold, ANCHOR_MODES[d->radio_anchor_idx % 4],
-                                           d->radio_adventurous);
-            d->radio_draft_dirty = false;
-            cat_copy(d->notice, sizeof(d->notice), "Radio configuration applied.");
+        return radio_commit_shuffle(ui, ipc, d->library_shuffle_percent,
+                                    d->radio_shuffle_percent + (h->action_id == DACT_RADIO_SHUFFLE_INC ? 5 : -5));
+    case DACT_RADIO_START:
+        d->radio_delete_pending = false;
+        if (ipc == NULL || !mzt_ipc_start_radio(ipc, st != NULL ? st->current_path : NULL)) {
+            cat_copy(d->notice, sizeof(d->notice), "Could not start radio.");
+            d->notice_is_error = true;
+        } else {
+            d->notice[0] = '\0';
             d->notice_is_error = false;
         }
         return true;
-    case DACT_RADIO_START:
-        if (ipc != NULL) (void)mzt_ipc_start_radio(ipc, st != NULL ? st->current_path : NULL);
-        return true;
     case DACT_RADIO_REFRESH:
-        if (ipc != NULL) (void)mzt_ipc_radio_refresh(ipc);
+        d->radio_delete_pending = false;
+        if (ipc == NULL || !mzt_ipc_radio_refresh(ipc)) {
+            cat_copy(d->notice, sizeof(d->notice), "Could not refresh radio.");
+            d->notice_is_error = true;
+        } else {
+            d->notice[0] = '\0';
+            d->notice_is_error = false;
+        }
         return true;
     case DACT_RADIO_STOP:
-        if (ipc != NULL) (void)mzt_ipc_stop_radio(ipc);
+        d->radio_delete_pending = false;
+        if (ipc == NULL || !mzt_ipc_stop_radio(ipc)) {
+            cat_copy(d->notice, sizeof(d->notice), "Could not stop radio.");
+            d->notice_is_error = true;
+        } else {
+            d->notice[0] = '\0';
+            d->notice_is_error = false;
+        }
         return true;
 
     /* 7. Taste Profile */
@@ -10492,11 +10916,17 @@ bool mzt_dialogs_handle_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *ip
             d->notice_is_error = false;
         }
         if (h->kind == MZT_DHIT_COMBO) {
+            if (d->active == MZT_DLG_RADIO_CUSTOM && d->inputs[2].focused) {
+                (void)radio_commit_weight_input(ui, ipc, win, false);
+            }
             if (d->active == MZT_DLG_PLAYLIST_METADATA) dlg_focus_input(ui, -1, win);
             dlg_open_combo(ui, h, st);
             return true;
         }
         if (h->kind == MZT_DHIT_TEXT_INPUT && h->index >= 0 && h->index < 3) {
+            if (d->active == MZT_DLG_RADIO_CUSTOM && d->inputs[2].focused && h->index != 2) {
+                (void)radio_commit_weight_input(ui, ipc, win, false);
+            }
             if (d->active == MZT_DLG_STOP_AFTER) d->stop_after_dirty = true;
             dlg_focus_input(ui, h->index, win);
             gishur_box tb = d->input_boxes[h->index];
@@ -10513,10 +10943,22 @@ bool mzt_dialogs_handle_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *ip
             dlg_focus_input(ui, h->index, win);
             return true;
         }
+        if (d->active == MZT_DLG_RADIO_CUSTOM && d->inputs[2].focused &&
+            h->action_id != DACT_RADIO_WEIGHT_SELECT &&
+            h->action_id != DACT_RADIO_WEIGHT &&
+            h->action_id != DACT_RADIO_UNDO &&
+            h->action_id != DACT_RADIO_REDO &&
+            h->action_id != DACT_RADIO_PROF_SEL &&
+            h->action_id != DACT_RADIO_PROFILE_ACTION) {
+            (void)radio_commit_weight_input(ui, ipc, win, false);
+        }
         return dlg_execute_action(ui, h, mx, ipc, win);
     }
 
     d->pb_info_tooltip_open = false;
+    if (d->active == MZT_DLG_RADIO_CUSTOM && d->inputs[2].focused) {
+        (void)radio_commit_weight_input(ui, ipc, win, false);
+    }
     mzt_dialogs_blur_inputs(ui);
     mzt_sync_text_input_mode(ui, win);
     return true;
@@ -10654,12 +11096,13 @@ static bool is_modifier_only_key(SDL_Keycode key) {
            key == SDLK_LGUI || key == SDLK_RGUI;
 }
 
-static bool rdlg_handle_focused_key(mzt_ui *ui, int slot, SDL_Keycode key, mzt_ipc *ipc, SDL_Window *win) {
+static bool rdlg_handle_focused_key(mzt_ui *ui, int slot, SDL_Keycode key, SDL_Keymod mod,
+                                    mzt_ipc *ipc, SDL_Window *win) {
     const mzt_dialog_state *d = &ui->dlg;
     if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
         if (d->active == MZT_DLG_RADIO_CUSTOM && slot == 2 && d->workflow_row >= 0) {
-            const mzt_dlg_hit hit = {.action_id = DACT_RADIO_WEIGHT, .index = d->workflow_row, .aux = 0};
-            return dlg_execute_action(ui, &hit, 0.0f, ipc, win);
+            (void)radio_commit_weight_input(ui, ipc, win, true);
+            return true;
         }
         if (d->active == MZT_DLG_AUDIO_ANALYSIS && slot == 0) {
             const mzt_dlg_hit hit = {.action_id = DACT_SEMANTIC_PROVIDER, .index = 0, .aux = 0};
@@ -10672,8 +11115,14 @@ static bool rdlg_handle_focused_key(mzt_ui *ui, int slot, SDL_Keycode key, mzt_i
         return false;
     }
     if (key == SDLK_TAB && d->active == MZT_DLG_RADIO_CUSTOM) {
+        if (slot == 2 && d->workflow_row >= 0) {
+            if (!radio_commit_weight_input(ui, ipc, win, true)) return true;
+            dlg_focus_input(ui, (mod & SDL_KMOD_SHIFT) ? 1 : 0, win);
+            return true;
+        }
         int slots = d->workflow_row >= 0 ? 3 : 2;
-        dlg_focus_input(ui, (slot + 1) % slots, win);
+        int next = (mod & SDL_KMOD_SHIFT) ? ((slot + slots - 1) % slots) : ((slot + 1) % slots);
+        dlg_focus_input(ui, next, win);
         return true;
     }
     return false;
@@ -10803,6 +11252,9 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
     if (key == SDLK_ESCAPE) {
         if (d->active == MZT_DLG_PLAYBACK_PROFILE && d->pb_info_tooltip_open) {
             d->pb_info_tooltip_open = false;
+            return true;
+        }
+        if (d->active == MZT_DLG_RADIO_CUSTOM && radio_revert_focused_input(ui, win)) {
             return true;
         }
         mzt_dialogs_close(ui, win);
@@ -10972,7 +11424,7 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
     /* Active plain p6_text_input keyboard handling */
     for (int i = 0; i < 3; ++i) {
         if (!d->inputs[i].focused) continue;
-        if (rdlg_handle_focused_key(ui, i, key, ipc, win)) return true;
+        if (rdlg_handle_focused_key(ui, i, key, mod, ipc, win)) return true;
         if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
             if (d->active == MZT_DLG_SEMANTIC_SEARCH) {
                 const char *q = p6_text_input_text(&d->inputs[0]);

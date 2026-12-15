@@ -623,18 +623,16 @@ static float rdlg_emit_radio_profiles(mzt_ui *ui, const mzt_ipc_state *ipc,
         ? ipc->radio_cfg.active_profile : "Balanced";
 
     y = rdlg_emit_section_bar(ui, elem, bx, y, bw, "Profile & session",
-                              active ? "Immediate · Radio active" : "Immediate", active, clip);
+                              active ? "Radio active" : "Applies immediately", active, clip);
     gishur_box card = rdlg_box(bx, y, bw, 192.0f);
     rdlg_emit_card_bg(ui, elem, &card, clip);
 
     float ry = y;
     float ctrl_w = active ? 174.0f : 96.0f;
-    float cmb_w = bw - 82.0f - ctrl_w - 24.0f;
-    if (cmb_w > 220.0f) {
-        cmb_w = 220.0f;
-    }
-    if (cmb_w < 120.0f) {
-        cmb_w = 120.0f;
+    float max_cmb = bw - 82.0f - ctrl_w - 16.0f;
+    float cmb_w = max_cmb > 220.0f ? 220.0f : max_cmb;
+    if (cmb_w < 72.0f) {
+        cmb_w = 72.0f;
     }
     gishur_box plbl = rdlg_box(bx + 12.0f, ry + 8.0f, 54.0f, 28.0f);
     mzt_emit_text(ui, (*elem)++, &plbl, "Profile", STYLE_SMALL_MEDIUM, th->text_primary, false, false, clip);
@@ -687,8 +685,7 @@ static float rdlg_emit_radio_tuning(mzt_ui *ui, float bx, float y, float bw, uin
     const mzt_theme *th = ui->theme;
 
     y = rdlg_emit_section_bar(ui, elem, bx, y, bw, "Session tuning",
-                              d->radio_draft_dirty ? "Unsaved, click Apply" : "Saved on Apply",
-                              d->radio_draft_dirty, clip);
+                              "Applies immediately", false, clip);
     gishur_box c1 = rdlg_box(bx, y, bw, 224.0f);
     rdlg_emit_card_bg(ui, elem, &c1, clip);
 
@@ -730,8 +727,7 @@ static float rdlg_emit_radio_tuning(mzt_ui *ui, float bx, float y, float bw, uin
     y += 236.0f;
 
     y = rdlg_emit_section_bar(ui, elem, bx, y, bw, "Shuffle mix",
-                              d->shuffle_draft_dirty ? "Unsaved, click Apply" : "Saved on Apply",
-                              d->shuffle_draft_dirty, clip);
+                              "Applies immediately", false, clip);
     gishur_box c2 = rdlg_box(bx, y, bw, 98.0f);
     rdlg_emit_card_bg(ui, elem, &c2, clip);
     (void)th;
@@ -761,7 +757,7 @@ static float rdlg_emit_radio_weights(mzt_ui *ui, const mzt_json *profile_state,
     size_t count = mzt_json_len(specs);
 
     y = rdlg_emit_section_bar(ui, elem, bx, y, bw, "Track scoring weights",
-                              "Immediate · click weight to type", false, clip);
+                              "Click weight to type", false, clip);
     if (count == 0U) {
         gishur_box empty = rdlg_box(bx, y, bw, 38.0f);
         rdlg_emit_card_bg(ui, elem, &empty, clip);
@@ -808,11 +804,8 @@ static float rdlg_emit_radio_weights(mzt_ui *ui, const mzt_json *profile_state,
         if (sel) {
             gishur_box sub_bg = rdlg_box(bx + 1.0f, ry, bw - 2.0f, 40.0f);
             mzt_emit_fill(ui, (*elem)++, &sub_bg, 0.0f, th->row_alt, clip);
-            gishur_box inb = rdlg_box(bx + 12.0f, ry + 6.0f, bw - 134.0f, 28.0f);
-            gishur_box sav = rdlg_box(bx + bw - 116.0f, ry + 6.0f, 104.0f, 28.0f);
+            gishur_box inb = rdlg_box(bx + 12.0f, ry + 6.0f, bw - 24.0f, 28.0f);
             dlg_emit_input_field(ui, (*elem)++, &inb, 2, "Scoring weight", clip);
-            dlg_emit_btn_ex(ui, (*elem)++, &sav, "Set weight", true, false, profile_ready,
-                            clip, DACT_RADIO_WEIGHT, (int)i, 0, true);
             ry += 40.0f;
         }
     }
@@ -828,7 +821,7 @@ static float rdlg_emit_radio_decay(mzt_ui *ui, const mzt_json *profile, bool pro
     const double rat_floor = mzt_json_num(mzt_json_get(decay, "rating_floor"), 0.2);
     static const char *const curves[2] = {"Linear", "Exponential"};
 
-    y = rdlg_emit_section_bar(ui, elem, bx, y, bw, "Session decay", "Immediate", false, clip);
+    y = rdlg_emit_section_bar(ui, elem, bx, y, bw, "Session decay", "Applies immediately", false, clip);
     gishur_box card = rdlg_box(bx, y, bw, 156.0f);
     rdlg_emit_card_bg(ui, elem, &card, clip);
 
@@ -859,7 +852,7 @@ static float rdlg_emit_radio_decay(mzt_ui *ui, const mzt_json *profile, bool pro
 static float rdlg_emit_radio_custom(mzt_ui *ui, const mzt_ipc_state *ipc,
                                     float bx, float y, float bw, uint16_t clip, uint32_t *elem) {
     const mzt_dialog_state *d = &ui->dlg;
-    const mzt_json *profile_state = workflow_data(ipc, MZT_WORKFLOW_RADIO_PROFILE);
+    const mzt_json *profile_state = radio_profile_state(d, ipc);
     const mzt_json *profile = current_radio_workflow_profile(profile_state);
     const bool profile_ready = profile != NULL && workflow_button_ready(ipc);
 
