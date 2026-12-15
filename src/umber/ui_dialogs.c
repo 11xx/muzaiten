@@ -96,7 +96,6 @@ enum {
     DACT_ART_BUDGET_DEC,
     DACT_ART_BUDGET_INC,
     DACT_ART_BUDGET_RECOMMENDED,
-    DACT_ART_BUDGET_SAVE,
     DACT_ART_CLEAR,
 
     /* 6. Radio Customization */
@@ -242,7 +241,6 @@ enum {
     DACT_RESUME_TOGGLE_SAVE,
     DACT_RESUME_TOGGLE_START,
     DACT_RESUME_APPLY,
-    DACT_RESUME_OK,
     DACT_RESUME_DISMISS,
 
     /* 20. Scrobbler Credentials / Add Destination */
@@ -872,6 +870,210 @@ static void stop_show_value(mzt_dialog_state *d) {
         (void)p6_text_input_set_text(&d->inputs[0], text);
 }
 
+static int art_budget_mib_from_bytes(int64_t bytes) {
+    if (bytes <= 0) {
+        return 0;
+    }
+    int mib = (int)((bytes + (512LL * 1024LL)) / (1024LL * 1024LL));
+    if (mib < 64) {
+        mib = 64;
+    }
+    if (mib > 16384) {
+        mib = 16384;
+    }
+    return mib;
+}
+
+static void dlg_sync_playback_resume(mzt_dialog_state *d, const mzt_ipc_state *st) {
+    if (!st->playback_resume.loaded) {
+        return;
+    }
+    if (d->resume_pending_ops > 0U) {
+        if (st->connection_generation != d->resume_conn_gen) {
+            d->resume_pending_ops = 0U;
+        } else if (st->dialog_notice_rev != d->resume_notice_rev) {
+            const uint64_t delta = st->dialog_notice_rev - d->resume_notice_rev;
+            d->resume_notice_rev = st->dialog_notice_rev;
+            if (delta >= (uint64_t)d->resume_pending_ops) {
+                d->resume_pending_ops = 0U;
+            } else {
+                d->resume_pending_ops -= (uint32_t)delta;
+            }
+        }
+    }
+    if (d->resume_pending_ops == 0U) {
+        d->resume_save_pos = st->playback_resume.save_position;
+        d->resume_restore_startup = st->playback_resume.restore_state;
+        for (int k = 0; k < 2; ++k) {
+            d->resume_unlimited[k] = st->playback_resume.queue_unlimited[k];
+            if (st->playback_resume.queue_limits[k] > 0) {
+                d->resume_limits[k] = st->playback_resume.queue_limits[k];
+            }
+        }
+    }
+}
+
+static void dlg_sync_artwork_cache(mzt_dialog_state *d, const mzt_ipc_state *st) {
+    if (!st->artwork_cache.loaded) {
+        return;
+    }
+    if (d->art_budget_pending) {
+        if (st->connection_generation != d->art_budget_conn_gen) {
+            d->art_budget_pending = false;
+            d->art_budget_refresh_needed = false;
+            d->art_budget_rejected_bytes = -1;
+        } else if (st->dialog_notice_rev != d->art_budget_notice_rev && st->dialog_notice_is_error) {
+            const int64_t failed_bytes = (int64_t)d->art_budget_mib * 1024LL * 1024LL;
+            d->art_budget_mib = d->art_budget_rollback_mib;
+            d->art_budget_notice_rev = st->dialog_notice_rev;
+            d->art_budget_rejected_bytes = failed_bytes;
+            d->art_budget_refresh_needed = true;
+            d->art_budget_pending = false;
+            if (d->workflow_ipc != NULL && mzt_ipc_get_state(d->workflow_ipc) == st &&
+                st->conn == MZT_CONN_CONNECTED) {
+                (void)mzt_ipc_artwork_cache_status(d->workflow_ipc);
+            }
+        }
+    }
+    if (!d->art_budget_pending) {
+        const int64_t ub = st->artwork_cache.user_budget_bytes;
+        if (d->art_budget_refresh_needed) {
+            if (ub != d->art_budget_rejected_bytes) {
+                d->art_budget_refresh_needed = false;
+                d->art_budget_rejected_bytes = -1;
+                d->art_budget_mib = art_budget_mib_from_bytes(ub);
+                d->art_budget_rollback_mib = d->art_budget_mib;
+            }
+        } else {
+            d->art_budget_mib = art_budget_mib_from_bytes(ub);
+            d->art_budget_rollback_mib = d->art_budget_mib;
+        }
+    }
+}
+
+static void dlg_sync_audio_analysis(mzt_dialog_state *d, const mzt_ipc_state *st) {
+    const mzt_workflow_reply *reply = &st->workflows[MZT_WORKFLOW_SEMANTIC_CONFIG];
+    if (reply->pending || reply->data == NULL || reply->serial == d->analysis_semantic_seen_serial) {
+        return;
+    }
+    d->analysis_semantic_seen_serial = reply->serial;
+    if (mzt_json_bool(mzt_json_get(reply->data, "ok"), false)) {
+        d->analysis_semantic_loaded = true;
+        d->analysis_semantic_enabled = mzt_json_bool(mzt_json_get(reply->data, "enabled"), false);
+        const char *pp = mzt_json_str(mzt_json_get(reply->data, "provider_path"), "");
+        cat_copy(d->analysis_provider_path, sizeof(d->analysis_provider_path), pp);
+        if (!d->analysis_provider_dirty || strcmp(p6_text_input_text(&d->inputs[0]), pp) == 0) {
+            d->analysis_provider_dirty = false;
+            if (strcmp(p6_text_input_text(&d->inputs[0]), pp) != 0) {
+                (void)p6_text_input_set_text(&d->inputs[0], pp);
+            }
+        }
+        if (d->notice_is_error) {
+            d->notice[0] = '\0';
+            d->notice_is_error = false;
+        }
+        return;
+    }
+    const char *err = mzt_json_str(mzt_json_get(reply->data, "error"), "");
+    cat_copy(d->notice, sizeof(d->notice),
+             err[0] != '\0' ? err : "Could not update semantic analysis settings.");
+    d->notice_is_error = true;
+}
+
+static bool dlg_apply_art_budget(mzt_ui *ui, mzt_ipc *ipc, int next_mib) {
+    mzt_dialog_state *d = &ui->dlg;
+    if (next_mib < 0) {
+        next_mib = 0;
+    } else if (next_mib > 0 && next_mib < 64) {
+        next_mib = 64;
+    } else if (next_mib > 16384) {
+        next_mib = 16384;
+    }
+    if (next_mib == d->art_budget_mib) {
+        return true;
+    }
+    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    if (ipc == NULL || st == NULL || !st->artwork_cache.loaded ||
+        (st->conn != MZT_CONN_CONNECTED && st->conn != MZT_CONN_DEMO)) {
+        cat_copy(d->notice, sizeof(d->notice), "Could not save artwork cache budget.");
+        d->notice_is_error = true;
+        return true;
+    }
+    const int prev_mib = d->art_budget_mib;
+    if (!d->art_budget_pending) {
+        d->art_budget_rollback_mib = prev_mib;
+    }
+    d->art_budget_notice_rev = st->dialog_notice_rev;
+    d->art_budget_conn_gen = st->connection_generation;
+    const int64_t next_bytes = (int64_t)next_mib * 1024LL * 1024LL;
+    if (!mzt_ipc_artwork_cache_set_budget(ipc, next_bytes)) {
+        d->art_budget_mib = prev_mib;
+        d->art_budget_pending = false;
+        d->art_budget_refresh_needed = true;
+        d->art_budget_rejected_bytes = next_bytes;
+        cat_copy(d->notice, sizeof(d->notice), "Could not save artwork cache budget.");
+        d->notice_is_error = true;
+        return true;
+    }
+    d->art_budget_mib = next_mib;
+    d->art_budget_dirty = false;
+    d->art_budget_refresh_needed = false;
+    d->art_budget_rejected_bytes = -1;
+    d->pref_open_notice_rev = st->dialog_notice_rev;
+    d->notice[0] = '\0';
+    d->notice_is_error = false;
+    if (st->conn == MZT_CONN_DEMO) {
+        d->art_budget_pending = false;
+        d->art_budget_rollback_mib = next_mib;
+    } else {
+        d->art_budget_pending = true;
+    }
+    return true;
+}
+
+static bool dlg_apply_playback_resume(mzt_ui *ui, mzt_ipc *ipc, bool save_pos, bool restore_startup,
+                                      const bool unlimited[2], const int limits[2]) {
+    mzt_dialog_state *d = &ui->dlg;
+    if (save_pos == d->resume_save_pos && restore_startup == d->resume_restore_startup &&
+        unlimited[0] == d->resume_unlimited[0] && unlimited[1] == d->resume_unlimited[1] &&
+        limits[0] == d->resume_limits[0] && limits[1] == d->resume_limits[1]) {
+        return true;
+    }
+    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    if (ipc == NULL || st == NULL || !st->playback_resume.loaded ||
+        (st->conn != MZT_CONN_CONNECTED && st->conn != MZT_CONN_DEMO)) {
+        cat_copy(d->notice, sizeof(d->notice), "Failed to save playback resume settings.");
+        d->notice_is_error = true;
+        return true;
+    }
+    if (d->resume_pending_ops == 0U) {
+        d->resume_notice_rev = st->dialog_notice_rev;
+        d->resume_conn_gen = st->connection_generation;
+    }
+    if (!mzt_ipc_playback_resume_set_queue_limits(ipc, save_pos, restore_startup, unlimited, limits)) {
+        cat_copy(d->notice, sizeof(d->notice), "Failed to save playback resume settings.");
+        d->notice_is_error = true;
+        return true;
+    }
+    d->resume_save_pos = save_pos;
+    d->resume_restore_startup = restore_startup;
+    d->resume_unlimited[0] = unlimited[0];
+    d->resume_unlimited[1] = unlimited[1];
+    d->resume_limits[0] = limits[0];
+    d->resume_limits[1] = limits[1];
+    d->resume_draft_dirty = false;
+    d->pref_open_notice_rev = st->dialog_notice_rev;
+    d->notice[0] = '\0';
+    d->notice_is_error = false;
+    if (st->conn == MZT_CONN_DEMO) {
+        d->resume_pending_ops = 0U;
+        d->resume_notice_rev = st->dialog_notice_rev;
+    } else {
+        d->resume_pending_ops++;
+    }
+    return true;
+}
+
 static void dlg_sync_drafts_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *st) {
     if (d == NULL || st == NULL) return;
     if (d->active == MZT_DLG_PLAYBACK_PROFILE && st->audio_profile.loaded && !d->audio_draft_dirty) {
@@ -925,24 +1127,14 @@ static void dlg_sync_drafts_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *s
         if (stop_limit(d->stop_after_mode_idx)) stop_show_value(d);
         else p6_text_input_set_focused(&d->inputs[0], false, 0ULL);
     }
-    if (d->active == MZT_DLG_PLAYBACK_RESUME && st->playback_resume.loaded && !d->resume_draft_dirty) {
-        d->resume_save_pos = st->playback_resume.save_position;
-        d->resume_restore_startup = st->playback_resume.restore_state;
-        for (int k = 0; k < 2; ++k) {
-            d->resume_unlimited[k] = st->playback_resume.queue_unlimited[k];
-            if (st->playback_resume.queue_limits[k] > 0) d->resume_limits[k] = st->playback_resume.queue_limits[k];
-        }
+    if (d->active == MZT_DLG_PLAYBACK_RESUME) {
+        dlg_sync_playback_resume(d, st);
     }
-    if (d->active == MZT_DLG_ARTWORK_CACHE && st->artwork_cache.loaded && !d->art_budget_dirty) {
-        int64_t ub = st->artwork_cache.user_budget_bytes;
-        if (ub <= 0) {
-            d->art_budget_mib = 0;
-        } else {
-            int mib = (int)((ub + (512LL * 1024LL)) / (1024LL * 1024LL));
-            if (mib < 64) mib = 64;
-            if (mib > 16384) mib = 16384;
-            d->art_budget_mib = mib;
-        }
+    if (d->active == MZT_DLG_ARTWORK_CACHE) {
+        dlg_sync_artwork_cache(d, st);
+    }
+    if (d->active == MZT_DLG_AUDIO_ANALYSIS) {
+        dlg_sync_audio_analysis(d, st);
     }
     if (d->active == MZT_DLG_RADIO_CUSTOM && st->radio_cfg.loaded && !d->radio_draft_dirty) {
         d->radio_exploration = st->radio_cfg.exploration;
@@ -1062,14 +1254,22 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     d->radio_delete_pending = false;
     d->stop_after_dirty = false;
     d->resume_draft_dirty = false;
+    d->resume_pending_ops = 0U;
     d->art_budget_dirty = false;
+    d->art_budget_pending = false;
+    d->art_budget_refresh_needed = false;
+    d->art_budget_rejected_bytes = -1;
     d->radio_draft_dirty = false;
     d->ranking_draft_dirty = false;
     d->ranking_draft_loaded = false;
     d->ranking_save_pending = false;
     d->rank_add_kind = 0;
     d->rank_exclude_any = false;
-    d->analysis_power = 0;
+    d->analysis_semantic_loaded = false;
+    d->analysis_semantic_enabled = false;
+    d->analysis_provider_dirty = false;
+    d->analysis_semantic_seen_serial = 0U;
+    d->analysis_provider_path[0] = '\0';
     d->shuffle_draft_dirty = false;
     d->src_tab = 0;
     d->src_add_open = false;
@@ -1090,6 +1290,11 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
 
     const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
     d->notice_seen_rev = (st != NULL) ? st->dialog_notice_rev : 0ULL;
+    d->pref_open_notice_rev = d->notice_seen_rev;
+    d->art_budget_notice_rev = d->notice_seen_rev;
+    d->art_budget_conn_gen = st != NULL ? st->connection_generation : 0ULL;
+    d->resume_notice_rev = d->notice_seen_rev;
+    d->resume_conn_gen = d->art_budget_conn_gen;
 
     switch (id) {
     case MZT_DLG_SOURCE_DIRS:
@@ -1159,7 +1364,16 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
         break;
     case MZT_DLG_AUDIO_ANALYSIS:
         d->analysis_seen_rev = st != NULL ? st->analysis_push_rev : 0U;
-        if (ipc != NULL) (void)mzt_ipc_analysis_status(ipc);
+        d->semantic_seen_rev = st != NULL ? st->semantic_model_rev : 0U;
+        if (st != NULL && !st->workflows[MZT_WORKFLOW_SEMANTIC_CONFIG].pending &&
+            st->workflows[MZT_WORKFLOW_SEMANTIC_CONFIG].data != NULL &&
+            mzt_json_bool(mzt_json_get(st->workflows[MZT_WORKFLOW_SEMANTIC_CONFIG].data, "ok"), false)) {
+            dlg_sync_audio_analysis(d, st);
+        }
+        if (ipc != NULL) {
+            (void)mzt_ipc_analysis_status(ipc);
+            (void)mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_SEMANTIC_CONFIG, "analysis-semantic-config", "{}");
+        }
         break;
     case MZT_DLG_SEMANTIC_SEARCH:
         if (ipc != NULL) (void)mzt_ipc_semantic_search_status(ipc);
@@ -1920,7 +2134,8 @@ bool mzt_dialogs_tick(mzt_ui *ui, double now_ms) {
                 return true;
             } else if (d->active == MZT_DLG_RATING_REVIEW ||
                        d->active == MZT_DLG_DUPLICATE_COPIES ||
-                       d->active == MZT_DLG_ANNOTATION_CONFLICT) {
+                       d->active == MZT_DLG_ANNOTATION_CONFLICT ||
+                       d->active == MZT_DLG_AUDIO_ANALYSIS) {
                 const char *err = workflow_text(reply->data, "error");
                 cat_copy(d->notice, sizeof(d->notice), err[0] ? err : "Request failed.");
                 d->notice_is_error = true;
@@ -7790,16 +8005,13 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         break;
     }
     case MZT_DLG_PLAYBACK_RESUME: {
-        const float pair_res = dlg_footer_measure_w(ui, "Cancel", 74.0f)
-            + dlg_footer_measure_w(ui, "OK", 78.0f) + fb.gap * 2.0f;
         if (ipc != NULL && ipc->playback_resume.available) {
             const dlg_footer_item left[] = {
                 {"Resume now", 100.0f, DLG_BTN_SECONDARY, false, true, DACT_RESUME_APPLY, 0, 0},
             };
-            dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, pair_res);
+            dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, close_reserve);
         }
-        dlg_footer_emit_pair_right(ui, &fb, &elem, "Cancel", DLG_BTN_SECONDARY,
-                                   "OK", DLG_BTN_PRIMARY, true, DACT_RESUME_OK, 0, 0);
+        dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
         break;
     }
     case MZT_DLG_PANEL_ORDER: {
@@ -7823,14 +8035,11 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     }
     case MZT_DLG_ARTWORK_CACHE: {
         bool can_clear_art = (ipc != NULL && (ipc->artwork_cache.entry_count > 0 || ipc->artwork_cache.disk_bytes > 0));
-        const float pair_res = dlg_footer_measure_w(ui, "Cancel", 74.0f)
-            + dlg_footer_measure_w(ui, "OK", 78.0f) + fb.gap * 2.0f;
         const dlg_footer_item left[] = {
             {"Clear Cache", 100.0f, DLG_BTN_DESTRUCTIVE_QUIET, false, can_clear_art, DACT_ART_CLEAR, 0, 0},
         };
-        dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, pair_res);
-        dlg_footer_emit_pair_right(ui, &fb, &elem, "Cancel", DLG_BTN_SECONDARY,
-                                   "OK", DLG_BTN_PRIMARY, true, DACT_ART_BUDGET_SAVE, 0, 0);
+        dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, close_reserve);
+        dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
         break;
     }
     case MZT_DLG_KEYBINDINGS: {
@@ -8847,24 +9056,72 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
     }
     case DACT_SEMANTIC_ENABLE: {
-        const bool enabled = mzt_json_bool(mzt_json_get(workflow_data(st, MZT_WORKFLOW_SEMANTIC_CONFIG), "enabled"), false);
-        (void)mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_SEMANTIC_CONFIG, "analysis-semantic-config",
-                                       enabled ? "{\"enabled\":false}" : "{\"enabled\":true}");
+        if (!d->analysis_semantic_loaded || ipc == NULL || st == NULL ||
+            st->workflows[MZT_WORKFLOW_SEMANTIC_CONFIG].pending) {
+            return true;
+        }
+        const bool next = !d->analysis_semantic_enabled;
+        if (!mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_SEMANTIC_CONFIG, "analysis-semantic-config",
+                                      next ? "{\"enabled\":true}" : "{\"enabled\":false}")) {
+            cat_copy(d->notice, sizeof(d->notice), "Could not update semantic analysis setting.");
+            d->notice_is_error = true;
+            return true;
+        }
+        d->notice[0] = '\0';
+        d->notice_is_error = false;
+        if (st->conn == MZT_CONN_DEMO) {
+            d->analysis_semantic_enabled = next;
+        }
         return true;
     }
     case DACT_SEMANTIC_PROVIDER:
         if (h->index == 0) {
-            char path[6150], args[6200];
-            if (mzt_json_quote(p6_text_input_text(&d->inputs[0]), path, sizeof(path))) {
-                snprintf(args, sizeof(args), "{\"provider_path\":%s}", path);
-                (void)mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_SEMANTIC_CONFIG, "analysis-semantic-config", args);
-                (void)mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_SEMANTIC_PROVIDER, "semantic-provider-status", "{}");
+            const char *typed = p6_text_input_text(&d->inputs[0]);
+            if (d->analysis_semantic_loaded && strcmp(typed, d->analysis_provider_path) == 0) {
+                d->analysis_provider_dirty = false;
+                d->notice[0] = '\0';
+                d->notice_is_error = false;
+                return true;
+            }
+            char path[6150];
+            char args[6200];
+            if (!mzt_json_quote(typed, path, sizeof(path))) {
+                cat_copy(d->notice, sizeof(d->notice), "Provider path is too long.");
+                d->notice_is_error = true;
+                return true;
+            }
+            snprintf(args, sizeof(args), "{\"provider_path\":%s}", path);
+            if (!mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_SEMANTIC_CONFIG, "analysis-semantic-config", args)) {
+                cat_copy(d->notice, sizeof(d->notice), "Could not update semantic provider path.");
+                d->notice_is_error = true;
+                return true;
+            }
+            d->notice[0] = '\0';
+            d->notice_is_error = false;
+            if (st != NULL && st->conn == MZT_CONN_DEMO) {
+                cat_copy(d->analysis_provider_path, sizeof(d->analysis_provider_path), typed);
+                d->analysis_provider_dirty = false;
             }
         } else if (h->index == 1) {
-            (void)mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_SEMANTIC_PROVIDER, "semantic-provider-status", "{}");
-        } else if (workflow_button_ready(st) && mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ACTION, "semantic-model-download",
-            h->index == 2 ? "{\"components\":\"full\",\"confirmed\":true}" : "{\"components\":\"audio\",\"confirmed\":true}")) {
-            d->workflow_serial = st->workflows[MZT_WORKFLOW_ACTION].serial;
+            if (!mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_SEMANTIC_PROVIDER, "semantic-provider-status", "{}")) {
+                cat_copy(d->notice, sizeof(d->notice), "Could not check semantic provider.");
+                d->notice_is_error = true;
+            } else {
+                d->notice[0] = '\0';
+                d->notice_is_error = false;
+            }
+        } else if (workflow_button_ready(st)) {
+            const char *dl_args = h->index == 2
+                ? "{\"components\":\"full\",\"confirmed\":true}"
+                : "{\"components\":\"audio\",\"confirmed\":true}";
+            if (mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ACTION, "semantic-model-download", dl_args)) {
+                d->workflow_serial = st->workflows[MZT_WORKFLOW_ACTION].serial;
+                d->notice[0] = '\0';
+                d->notice_is_error = false;
+            } else {
+                cat_copy(d->notice, sizeof(d->notice), "Could not start semantic model download.");
+                d->notice_is_error = true;
+            }
         }
         return true;
     case DACT_MPD_APPLY:
@@ -9049,14 +9306,20 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     case DACT_RESUME_LIMIT:
         if (h->index >= 0 && h->index < 2) {
             const int next = d->resume_limits[h->index] + h->aux;
-            if (next >= 1 && next <= 10000) d->resume_limits[h->index] = next;
-            d->resume_draft_dirty = true;
+            if (next >= 1 && next <= 10000 && next != d->resume_limits[h->index]) {
+                int next_limits[2] = {d->resume_limits[0], d->resume_limits[1]};
+                next_limits[h->index] = next;
+                return dlg_apply_playback_resume(ui, ipc, d->resume_save_pos, d->resume_restore_startup,
+                                                 d->resume_unlimited, next_limits);
+            }
         }
         return true;
     case DACT_RESUME_UNLIMITED:
         if (h->index >= 0 && h->index < 2) {
-            d->resume_unlimited[h->index] = !d->resume_unlimited[h->index];
-            d->resume_draft_dirty = true;
+            bool next_unlim[2] = {d->resume_unlimited[0], d->resume_unlimited[1]};
+            next_unlim[h->index] = !next_unlim[h->index];
+            return dlg_apply_playback_resume(ui, ipc, d->resume_save_pos, d->resume_restore_startup,
+                                             next_unlim, d->resume_limits);
         }
         return true;
     /* 1. Source Directories */
@@ -9467,45 +9730,37 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     }
 
     /* 5. Artwork Cache */
-    case DACT_ART_BUDGET_DEC:
-        if (d->art_budget_mib <= 64) {
-            d->art_budget_mib = 0;
-        } else {
-            d->art_budget_mib -= 64;
-            if (d->art_budget_mib < 64) d->art_budget_mib = 64;
+    case DACT_ART_BUDGET_DEC: {
+        int next = d->art_budget_mib <= 64 ? 0 : d->art_budget_mib - 64;
+        if (next > 0 && next < 64) {
+            next = 64;
         }
-        d->art_budget_dirty = true;
-        return true;
-    case DACT_ART_BUDGET_INC:
-        if (d->art_budget_mib <= 0) {
-            d->art_budget_mib = 64;
-        } else {
-            d->art_budget_mib += 64;
-            if (d->art_budget_mib > 16384) d->art_budget_mib = 16384;
+        return dlg_apply_art_budget(ui, ipc, next);
+    }
+    case DACT_ART_BUDGET_INC: {
+        int next = d->art_budget_mib <= 0 ? 64 : d->art_budget_mib + 64;
+        if (next > 16384) {
+            next = 16384;
         }
-        d->art_budget_dirty = true;
-        return true;
+        return dlg_apply_art_budget(ui, ipc, next);
+    }
     case DACT_ART_BUDGET_RECOMMENDED:
-        d->art_budget_mib = 0;
-        d->art_budget_dirty = true;
-        return true;
-    case DACT_ART_BUDGET_SAVE:
-        if (d->art_budget_mib > 0 && d->art_budget_mib < 64) d->art_budget_mib = 64;
-        if (ipc != NULL) {
-            (void)mzt_ipc_artwork_cache_set_budget(ipc, (int64_t)d->art_budget_mib * 1024LL * 1024LL);
-            d->art_budget_dirty = false;
-        }
-        mzt_ui_set_notice(ui, "Artwork cache budget saved");
-        mzt_dialogs_close(ui, win);
-        return true;
-    case DACT_ART_CLEAR:
-        if (ipc != NULL) {
-            bool requested = mzt_ipc_artwork_cache_clear(ipc);
+        return dlg_apply_art_budget(ui, ipc, 0);
+    case DACT_ART_CLEAR: {
+        const bool connected = ipc != NULL && st != NULL &&
+            (st->conn == MZT_CONN_CONNECTED || st->conn == MZT_CONN_DEMO);
+        const bool requested = connected && mzt_ipc_artwork_cache_clear(ipc);
+        if (requested) {
+            d->pref_open_notice_rev = st->dialog_notice_rev;
             cat_copy(d->notice, sizeof(d->notice),
-                     requested ? "Clearing artwork cache..." : "Could not request artwork cleanup.");
-            d->notice_is_error = !requested;
+                     st->conn == MZT_CONN_DEMO ? "Artwork cache cleared." : "Clearing artwork cache...");
+            d->notice_is_error = false;
+        } else {
+            cat_copy(d->notice, sizeof(d->notice), "Could not request artwork cleanup.");
+            d->notice_is_error = true;
         }
         return true;
+    }
 
     /* 6. Radio Customization */
     case DACT_RADIO_WEIGHT_SELECT: {
@@ -9797,16 +10052,45 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
 
     /* 10. Audio Analysis */
     case DACT_ANALYSIS_POWER:
-        d->analysis_power = h->index;
+        if (h->index >= 0 && h->index < 3) {
+            d->analysis_power = h->index;
+        }
         return true;
     case DACT_ANALYSIS_START:
-        if (ipc != NULL) (void)mzt_ipc_analysis_start(ipc, false, d->analysis_power);
+        if (ipc == NULL || !mzt_ipc_analysis_start(ipc, false, d->analysis_power)) {
+            cat_copy(d->notice, sizeof(d->notice), "Could not start audio analysis.");
+            d->notice_is_error = true;
+        } else {
+            if (st != NULL) {
+                d->pref_open_notice_rev = st->dialog_notice_rev;
+            }
+            d->notice[0] = '\0';
+            d->notice_is_error = false;
+        }
         return true;
     case DACT_ANALYSIS_FORCE:
-        if (ipc != NULL) (void)mzt_ipc_analysis_start(ipc, true, d->analysis_power);
+        if (ipc == NULL || !mzt_ipc_analysis_start(ipc, true, d->analysis_power)) {
+            cat_copy(d->notice, sizeof(d->notice), "Could not start audio analysis.");
+            d->notice_is_error = true;
+        } else {
+            if (st != NULL) {
+                d->pref_open_notice_rev = st->dialog_notice_rev;
+            }
+            d->notice[0] = '\0';
+            d->notice_is_error = false;
+        }
         return true;
     case DACT_ANALYSIS_CANCEL:
-        if (ipc != NULL) (void)mzt_ipc_analysis_cancel(ipc);
+        if (ipc == NULL || !mzt_ipc_analysis_cancel(ipc)) {
+            cat_copy(d->notice, sizeof(d->notice), "Could not cancel audio analysis.");
+            d->notice_is_error = true;
+        } else {
+            if (st != NULL) {
+                d->pref_open_notice_rev = st->dialog_notice_rev;
+            }
+            d->notice[0] = '\0';
+            d->notice_is_error = false;
+        }
         return true;
 
     /* 11. Semantic Search */
@@ -10157,31 +10441,25 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
 
     /* 19. Playback Resume */
     case DACT_RESUME_TOGGLE_SAVE:
-        d->resume_save_pos = !d->resume_save_pos;
-        d->resume_draft_dirty = true;
-        return true;
+        return dlg_apply_playback_resume(ui, ipc, !d->resume_save_pos, d->resume_restore_startup,
+                                         d->resume_unlimited, d->resume_limits);
     case DACT_RESUME_TOGGLE_START:
-        d->resume_restore_startup = !d->resume_restore_startup;
-        d->resume_draft_dirty = true;
-        return true;
+        return dlg_apply_playback_resume(ui, ipc, d->resume_save_pos, !d->resume_restore_startup,
+                                         d->resume_unlimited, d->resume_limits);
     case DACT_RESUME_APPLY:
-        if (ipc != NULL) (void)mzt_ipc_playback_resume_apply(ipc, "resume");
-        mzt_dialogs_close(ui, win);
-        return true;
-    case DACT_RESUME_OK:
-        if (ipc != NULL) {
-            if (!mzt_ipc_playback_resume_set_queue_limits(ipc, d->resume_save_pos, d->resume_restore_startup,
-                                                            d->resume_unlimited, d->resume_limits)) {
-                cat_copy(d->notice, sizeof(d->notice), "Failed to save playback resume settings.");
-                d->notice_is_error = true;
-                return true;
-            }
-            d->resume_draft_dirty = false;
+        if (ipc == NULL || !mzt_ipc_playback_resume_apply(ipc, "resume")) {
+            cat_copy(d->notice, sizeof(d->notice), "Failed to resume saved playback.");
+            d->notice_is_error = true;
+            return true;
         }
         mzt_dialogs_close(ui, win);
         return true;
     case DACT_RESUME_DISMISS:
-        if (ipc != NULL) (void)mzt_ipc_playback_resume_apply(ipc, "dismiss");
+        if (ipc == NULL || !mzt_ipc_playback_resume_apply(ipc, "dismiss")) {
+            cat_copy(d->notice, sizeof(d->notice), "Failed to dismiss saved playback.");
+            d->notice_is_error = true;
+            return true;
+        }
         mzt_dialogs_close(ui, win);
         return true;
 
@@ -10641,6 +10919,10 @@ bool mzt_dialogs_handle_text_input(mzt_ui *ui, const char *utf8, size_t len) {
             bool changed = p6_text_input_insert_utf8(&d->inputs[i], utf8, len, (uint64_t)dlg_now_ms(), vw_in, &geom);
             if (changed && d->active == MZT_DLG_STOP_AFTER) d->stop_after_dirty = true;
             if (changed && d->active == MZT_DLG_RANKING && i == 0) d->ranking_draft_dirty = true;
+            if (changed && d->active == MZT_DLG_AUDIO_ANALYSIS && i == 0) {
+                d->analysis_provider_dirty =
+                    strcmp(p6_text_input_text(&d->inputs[0]), d->analysis_provider_path) != 0;
+            }
             return changed;
         }
     }
@@ -10803,6 +11085,14 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
     if (key == SDLK_ESCAPE) {
         if (d->active == MZT_DLG_PLAYBACK_PROFILE && d->pb_info_tooltip_open) {
             d->pb_info_tooltip_open = false;
+            return true;
+        }
+        if (d->active == MZT_DLG_AUDIO_ANALYSIS && d->inputs[0].focused &&
+            strcmp(p6_text_input_text(&d->inputs[0]), d->analysis_provider_path) != 0) {
+            (void)p6_text_input_set_text(&d->inputs[0], d->analysis_provider_path);
+            d->analysis_provider_dirty = false;
+            mzt_dialogs_blur_inputs(ui);
+            mzt_sync_text_input_mode(ui, win);
             return true;
         }
         mzt_dialogs_close(ui, win);
@@ -11046,6 +11336,10 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
         (void)p6_text_input_handle_key(&d->inputs[i], key, mod, (uint64_t)dlg_now_ms(), vw_in, &geom, &changed);
         if (changed && d->active == MZT_DLG_STOP_AFTER) d->stop_after_dirty = true;
         if (changed && d->active == MZT_DLG_RANKING && i == 0) d->ranking_draft_dirty = true;
+        if (changed && d->active == MZT_DLG_AUDIO_ANALYSIS && i == 0) {
+            d->analysis_provider_dirty =
+                strcmp(p6_text_input_text(&d->inputs[0]), d->analysis_provider_path) != 0;
+        }
         if (changed && (d->active == MZT_DLG_PLAYLIST_IMPORT || d->active == MZT_DLG_PLAYLIST_ADD))
             mzt_dialogs_playlist_query_changed(ui, ipc);
         mzt_sync_text_input_mode(ui, win);
