@@ -18059,6 +18059,900 @@ for raw in sys.stdin:
         QCOMPARE(provisional, true);
         QCOMPARE(dead, false);
     }
+
+    void mahafPublicVideoConvergesBothOrders()
+    {
+        QTemporaryDir stateRoot;
+        QVERIFY(stateRoot.isValid());
+        qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(stateRoot.path()));
+        const QString extDir = stateRoot.filePath(u"data/extensions"_s);
+        QVERIFY(QDir().mkpath(extDir));
+        const QString wavPath = stateRoot.filePath(u"silence.wav"_s);
+        {
+            QFile wav(wavPath);
+            QVERIFY(wav.open(QIODevice::WriteOnly));
+            wav.write("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00", 44);
+        }
+
+        const QString ytmId = u"example.mahaf.ytm"_s;
+        const QString helperPath = stateRoot.filePath(u"mahaf_conv_helper.py"_s);
+        const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
+import json, pathlib, sys
+
+ext_id = sys.argv[1]
+wav_uri = pathlib.Path(%1).as_uri()
+binding = {}
+
+def emit(obj):
+    obj["v"] = 1
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+KEYS = [
+    ("MahafOrd1K1", "Mahaf Import First", "isrc:GBARL9300135"),
+    ("MahafOrd2K2", "Mahaf Import Second", "isrc:USRC17607839"),
+    ("MahafDupK01", "Mahaf Duplicate Control", "isrc:GBARL9300135"),
+    ("MahafConfK1", "Mahaf Conflict Control", "isrc:GBARL9300135"),
+    ("MahafCandK1", "Mahaf Candidate Control", "isrc:GBARL9300135"),
+    ("MahafAcctK1", "Mahaf Account Control", "isrc:GBARL9300135"),
+    ("MahafDisK01", "Mahaf Disagreement Control", "isrc:GBARL9300135"),
+    ("MahafUntrK1", "Mahaf Untrusted Control", "isrc:GBARL9300135"),
+    ("MahafNearK1", "Mahaf Near Match Control", "isrc:GBARL9300135"),
+    ("MahafNegK01", "Mahaf Negative Control", "isrc:GBARL9300135"),
+    ("MahafUntrF1", "Mahaf Untrusted Import First", "isrc:GBARL9300135"),
+]
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    t = msg.get("type")
+    if t == "hello":
+        emit({"type": "hello", "protocol_version": 1,
+              "extension": {"id": ext_id, "version": "1.0"},
+              "capabilities": msg["granted"]})
+        emit({"type": "request", "id": 1, "method": "connections.open",
+              "params": {"account": "acct-ytm", "name": "ytm"}, "deadline_ms": 4000})
+    elif t == "reply" and msg.get("id") == 1:
+        binding = msg.get("result", {})
+        for cap in ("catalogue", "media.resolve"):
+            emit({"type": "notify", "name": "status",
+                  "data": {**binding, "capability": cap, "state": "ready"}})
+    elif t == "request":
+        rid = msg["id"]
+        m = msg.get("method", "")
+        p = msg.get("params") or {}
+        if m == "catalogue.page":
+            items = [{
+                "ref": {"service": "youtube", "item": "video", "key": k},
+                "subject_kind": "recording", "scope": "public",
+                "listing": {"service": "youtube-music", "item": "video", "key": k,
+                            "scope": "public", "playable": True, "form": "audio-track",
+                            "identifiers": [f"youtube/video:{k}"]},
+                "fields": {"title": title, "duration_ms": 205000, "identifiers": [isrc]},
+            } for k, title, isrc in KEYS]
+            emit({"type": "reply", "id": rid, "result": {**binding, "items": items, "next": None}})
+        elif m == "media.resolve":
+            key = p.get("item", "")
+            emit({"type": "reply", "id": rid, "result": {
+                **binding,
+                "handle": {"url": wav_uri, "expires_at_ms": 4102444800000},
+                "metadata": {"title": f"Resolved {key}", "artist": "Synthetic Artist", "duration_ms": 205000},
+            }})
+        else:
+            emit({"type": "reply", "id": rid, "error": {**binding, "code": "unknown_method"}})
+)PY").arg(QString::fromUtf8(QJsonDocument(QJsonArray{wavPath}).toJson(QJsonDocument::Compact)).mid(1).chopped(1)).toUtf8();
+        {
+            QFile f(helperPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            QCOMPARE(f.write(script), script.size());
+            QVERIFY(f.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        }
+        {
+            const QJsonObject manifest{
+                {u"manifest_version"_s, 1}, {u"id"_s, ytmId}, {u"name"_s, ytmId}, {u"version"_s, u"1.0"_s},
+                {u"executable"_s, helperPath}, {u"args"_s, QJsonArray{ytmId}},
+                {u"protocol_versions"_s, QJsonArray{1}},
+                {u"capabilities"_s, QJsonArray{u"connections"_s, u"media.resolve"_s}},
+                {u"optional_capabilities"_s, QJsonArray{capability}},
+                {u"services"_s, QJsonArray{u"youtube-music"_s, u"youtube"_s}},
+                {u"service_items"_s, QJsonObject{
+                    {u"recording"_s, QJsonObject{{u"service"_s, u"youtube"_s}, {u"item"_s, u"video"_s}, {u"playable"_s, true}}},
+                    {u"artist"_s, QJsonObject{{u"service"_s, u"youtube"_s}, {u"item"_s, u"channel"_s}}},
+                }},
+                {u"destinations"_s, QJsonArray{QJsonObject{{u"id"_s, u"home"_s}, {u"label"_s, u"Home"_s}}}},
+            };
+            QFile mf(QDir(extDir).filePath(ytmId + u".extension.json"_s));
+            QVERIFY(mf.open(QIODevice::WriteOnly));
+            mf.write(QJsonDocument(manifest).toJson(QJsonDocument::Compact));
+        }
+
+        const auto gen = domain::GenerationId::mint();
+        std::optional<domain::CorePath> corePath;
+        std::optional<domain::HistoryPath> historyPath;
+        QVERIFY(initializeIsolatedGeneration(gen, corePath, historyPath));
+
+        const std::string mahafOrigin = md::TypeId::mint("origin").format();
+        const std::string untrustedOrigin = md::TypeId::mint("origin").format();
+
+        auto makeRecBody = [](std::string_view id, std::string_view title) {
+            auto b = md::object();
+            md::setMember(b, "id", md::stringValue(id));
+            md::setMember(b, "title", md::stringValue(title));
+            return b;
+        };
+        auto makeListingBody = [](std::string_view id, std::string_view svc, std::string_view key,
+                                  std::string_view scope, std::string_view instance = {}) {
+            auto b = md::object();
+            md::setMember(b, "id", md::stringValue(id));
+            md::setMember(b, "scope", md::stringValue(scope));
+            md::setMember(b, "service", md::stringValue(svc));
+            md::setMember(b, "key", md::stringValue(key));
+            if (!instance.empty()) md::setMember(b, "instance", md::stringValue(instance));
+            return b;
+        };
+        auto makeLinkBody = [](std::string_view id, std::string_view from, std::string_view relation,
+                               std::string_view to, std::string_view state, std::string_view origin) {
+            auto b = md::object();
+            md::setMember(b, "id", md::stringValue(id));
+            md::setMember(b, "origin", md::stringValue(origin));
+            md::setMember(b, "at", md::Value{std::uint64_t{2000}});
+            md::setMember(b, "from", md::stringValue(from));
+            md::setMember(b, "relation", md::stringValue(relation));
+            md::setMember(b, "to", md::stringValue(to));
+            md::setMember(b, "state", md::stringValue(state));
+            md::setMember(b, "supersedes", md::Value{md::Value::Array{}});
+            return b;
+        };
+        auto makeOccBody = [](std::string_view id, std::string_view recId, std::string_view title,
+                              std::string_view boundTo = {}) {
+            auto display = md::object();
+            md::setMember(display, "title", md::stringValue(title));
+            md::setMember(display, "artist", md::stringValue("Mahaf Artist"));
+            md::setMember(display, "duration_ms", md::Value{std::uint64_t{205000}});
+            auto b = md::object();
+            md::setMember(b, "id", md::stringValue(id));
+            md::setMember(b, "recording", md::stringValue(recId));
+            md::setMember(b, "status", md::stringValue("resolved"));
+            if (!boundTo.empty()) md::setMember(b, "bound_to", md::stringValue(boundTo));
+            md::setMember(b, "display", std::move(display));
+            return b;
+        };
+        auto writeMzt = [&](const QString &fileName, std::string_view origin, std::string_view playlistId,
+                            std::string_view kind, std::string_view name,
+                            const std::function<void(const std::function<void(md::RecordKind, const md::Value &)> &)> &emitRows) {
+            md::TransformOptions options;
+            md::TransformContext transform(options);
+            md::TransformRecords rows(&transform.memory);
+            const auto add = [&](md::RecordKind recKind, const md::Value &body) {
+                rows.emplace_back(recKind, md::encodeNamed(recKind, body), &transform.memory);
+            };
+            emitRows(add);
+            auto header = md::object();
+            md::setMember(header, "format", md::stringValue("mzt"));
+            md::setMember(header, "version", md::Value{std::uint64_t{1}});
+            md::setMember(header, "draft", md::Value{std::uint64_t{6}});
+            md::setMember(header, "profile", md::stringValue("private"));
+            md::setMember(header, "kind", md::stringValue(kind));
+            md::setMember(header, "name", md::stringValue(name));
+            md::setMember(header, "playlist", md::stringValue(playlistId));
+            md::setMember(header, "origin", md::stringValue(origin));
+            md::setMember(header, "revision", md::stringValue(md::TypeId::mint("revision").format()));
+            const auto outPath = QFile::encodeName(stateRoot.filePath(fileName)).toStdString();
+            md::writeCheckedDocument(md::Carrier::Mzt, header, rows, outPath, transform, false);
+            return outPath;
+        };
+
+        // Pre-seed trust for mahafOrigin (untrustedOrigin stays untrusted), plus refusal-control fixtures.
+        const std::string recDupA = md::TypeId::mint("recording").format();
+        const std::string lstDupA = md::TypeId::mint("listing").format();
+        const std::string recDupB = md::TypeId::mint("recording").format();
+        const std::string lstDupB = md::TypeId::mint("listing").format();
+        const std::string recConf1 = md::TypeId::mint("recording").format();
+        const std::string recConf2 = md::TypeId::mint("recording").format();
+        const std::string lstConf = md::TypeId::mint("listing").format();
+        const std::string recCand = md::TypeId::mint("recording").format();
+        const std::string lstCand = md::TypeId::mint("listing").format();
+        const std::string recDisPre = md::TypeId::mint("recording").format();
+        const std::string recDisOther = md::TypeId::mint("recording").format();
+        const std::string lstDisOther = md::TypeId::mint("listing").format();
+        const std::string recAliasRoute = md::TypeId::mint("recording").format();
+        const std::string lstUnroutedPub = md::TypeId::mint("listing").format();
+        const std::string lstRoutedPub = md::TypeId::mint("listing").format();
+        const std::string recAliasAcctGuard = md::TypeId::mint("recording").format();
+        const std::string lstUnroutedPub2 = md::TypeId::mint("listing").format();
+        const std::string lstAcctMember = md::TypeId::mint("listing").format();
+        std::string aliasTestPlaylistId;
+        std::string localOrigin;
+        {
+            const auto initCore = domain::CoreStore::open(*corePath);
+            QVERIFY(initCore);
+            const auto inst = initCore->installation();
+            QVERIFY(inst);
+            localOrigin = inst->writerOrigin;
+        }
+        {
+            std::optional<domain::CoreResult<void>> ready;
+            domain::DomainCoordinator owner(*historyPath, domain::DomainOpen::ExistingPair,
+                [&](auto r) { ready = std::move(r); });
+            QTRY_VERIFY(ready && *ready);
+            auto submitSync = [&](domain::CoreCommand cmd) {
+                std::optional<domain::CoreResult<domain::CoreCommandOutcome>> out;
+                const auto ok = owner.submit(this, std::move(cmd), [&](auto r) { out = std::move(r); });
+                if (!ok || !QTest::qWaitFor([&] { return out.has_value(); }, 5000)) return domain::CoreResult<domain::CoreCommandOutcome>(std::unexpected(domain::CoreError{domain::CoreErrorCode::Cancelled, "timeout"}));
+                return std::move(*out);
+            };
+            QVERIFY(submitSync({"grant-mahaf", domain::SetOriginTrust{mahafOrigin, domain::UserTrust::Grant}, {}}).has_value());
+
+            domain::AdmitCatalogue seed;
+            seed.origin = localOrigin;
+            const auto addSeed = [&](md::RecordKind k, const md::Value &v) {
+                seed.records.push_back({k, md::encodeRecord(v)});
+            };
+            // Duplicate public listings on (youtube-music, MahafDupK01).
+            addSeed(md::RecordKind::Recording, makeRecBody(recDupA, "Dup A"));
+            addSeed(md::RecordKind::Listing, makeListingBody(lstDupA, "youtube-music", "MahafDupK01", "public"));
+            addSeed(md::RecordKind::Link, makeLinkBody(md::TypeId::mint("link").format(), lstDupA, "listing-of", recDupA, "accepted", localOrigin));
+            addSeed(md::RecordKind::Recording, makeRecBody(recDupB, "Dup B"));
+            addSeed(md::RecordKind::Listing, makeListingBody(lstDupB, "youtube-music", "MahafDupK01", "public"));
+            addSeed(md::RecordKind::Link, makeLinkBody(md::TypeId::mint("link").format(), lstDupB, "listing-of", recDupB, "accepted", localOrigin));
+
+            // Conflicting listing-of on (youtube-music, MahafConfK1).
+            addSeed(md::RecordKind::Recording, makeRecBody(recConf1, "Conf 1"));
+            addSeed(md::RecordKind::Recording, makeRecBody(recConf2, "Conf 2"));
+            addSeed(md::RecordKind::Listing, makeListingBody(lstConf, "youtube-music", "MahafConfK1", "public"));
+            addSeed(md::RecordKind::Link, makeLinkBody(md::TypeId::mint("link").format(), lstConf, "listing-of", recConf1, "accepted", localOrigin));
+            addSeed(md::RecordKind::Link, makeLinkBody(md::TypeId::mint("link").format(), lstConf, "listing-of", recConf2, "accepted", localOrigin));
+
+            // Candidate-only listing-of and candidate-only identified-by on (youtube-music, MahafCandK1).
+            addSeed(md::RecordKind::Recording, makeRecBody(recCand, "Cand Only"));
+            addSeed(md::RecordKind::Listing, makeListingBody(lstCand, "youtube-music", "MahafCandK1", "public"));
+            addSeed(md::RecordKind::Link, makeLinkBody(md::TypeId::mint("link").format(), lstCand, "listing-of", recCand, "candidate", localOrigin));
+            addSeed(md::RecordKind::Link, makeLinkBody(md::TypeId::mint("link").format(), lstCand, "identified-by", "youtube/video:MahafCandK1", "candidate", localOrigin));
+
+            // Existing coordinate disagreement on MahafDisK01.
+            addSeed(md::RecordKind::Recording, makeRecBody(recDisPre, "Pre Existing Subject"));
+            addSeed(md::RecordKind::Recording, makeRecBody(recDisOther, "Held Listing Other"));
+            addSeed(md::RecordKind::Listing, makeListingBody(lstDisOther, "youtube-music", "MahafDisK01", "public"));
+            addSeed(md::RecordKind::Link, makeLinkBody(md::TypeId::mint("link").format(), lstDisOther, "listing-of", recDisOther, "accepted", localOrigin));
+
+            // Public listing alias routing & account-scope isolation guard.
+            addSeed(md::RecordKind::Recording, makeRecBody(recAliasRoute, "Alias Routed Public"));
+            addSeed(md::RecordKind::Listing, makeListingBody(lstUnroutedPub, "musicbrainz", "unrouted-pub-1", "public"));
+            addSeed(md::RecordKind::Listing, makeListingBody(lstRoutedPub, "youtube-music", "MahafAliK01", "public"));
+            addSeed(md::RecordKind::Link, makeLinkBody(md::TypeId::mint("link").format(), lstUnroutedPub, "listing-of", recAliasRoute, "accepted", localOrigin));
+            addSeed(md::RecordKind::Link, makeLinkBody(md::TypeId::mint("link").format(), lstRoutedPub, "listing-of", recAliasRoute, "accepted", localOrigin));
+            addSeed(md::RecordKind::Link, makeLinkBody(md::TypeId::mint("link").format(),
+                std::min(lstUnroutedPub, lstRoutedPub), "same-as", std::max(lstUnroutedPub, lstRoutedPub), "accepted", localOrigin));
+
+            addSeed(md::RecordKind::Recording, makeRecBody(recAliasAcctGuard, "Alias Account Guard"));
+            addSeed(md::RecordKind::Listing, makeListingBody(lstUnroutedPub2, "musicbrainz", "unrouted-pub-2", "public"));
+            addSeed(md::RecordKind::Listing, makeListingBody(lstAcctMember, "youtube-music", "MahafAliK02", "account",
+                "example.mahaf.ytm/acct-ytm/video/recording"));
+            addSeed(md::RecordKind::Link, makeLinkBody(md::TypeId::mint("link").format(), lstUnroutedPub2, "listing-of", recAliasAcctGuard, "accepted", localOrigin));
+            addSeed(md::RecordKind::Link, makeLinkBody(md::TypeId::mint("link").format(), lstAcctMember, "listing-of", recAliasAcctGuard, "accepted", localOrigin));
+            addSeed(md::RecordKind::Link, makeLinkBody(md::TypeId::mint("link").format(),
+                std::min(lstUnroutedPub2, lstAcctMember), "same-as", std::max(lstUnroutedPub2, lstAcctMember), "accepted", localOrigin));
+
+            QVERIFY(submitSync({"seed-controls", std::move(seed), {}}).has_value());
+
+            domain::CreatePlaylist aliasPl;
+            aliasPl.name = "Alias Routing Controls";
+            auto makePlInput = [](std::string_view recId, std::string_view title, std::string_view bound) {
+                auto display = md::object();
+                md::setMember(display, "title", md::stringValue(title));
+                auto b = md::object();
+                md::setMember(b, "status", md::stringValue("resolved"));
+                md::setMember(b, "recording", md::stringValue(recId));
+                md::setMember(b, "bound_to", md::stringValue(bound));
+                md::setMember(b, "display", std::move(display));
+                return domain::PlaylistOccurrenceInput{md::encodeRecord(b)};
+            };
+            aliasPl.occurrences = {
+                makePlInput(recAliasRoute, "Alias Routed Public", lstUnroutedPub),
+                makePlInput(recAliasAcctGuard, "Alias Account Guard", lstUnroutedPub2),
+            };
+            const auto plCreated = submitSync({"create-alias-pl", domain::PlaylistCommand{std::move(aliasPl)}, {}});
+            QVERIFY(plCreated && plCreated->playlistId);
+            aliasTestPlaylistId = *plCreated->playlistId;
+
+            bool closed = false;
+            owner.close([&] { closed = true; });
+            QTRY_VERIFY(closed);
+        }
+
+        // Seed ops_observation_identity for existing coordinate disagreement (youtube/video/MahafDisK01 -> recDisPre).
+        {
+            sqlite3 *rawDb = nullptr;
+            QCOMPARE(sqlite3_open(QFile::encodeName(corePath->filePath()).constData(), &rawDb), SQLITE_OK);
+            const auto closeRaw = qScopeGuard([&] { sqlite3_close(rawDb); });
+            const QString sql = QStringLiteral(
+                "INSERT INTO ops_observation_identity(scope,extension,account,service,item,opaque_key,record_kind,public_id) "
+                "VALUES(0,'','','youtube','video','MahafDisK01','recording','%1');")
+                .arg(QString::fromStdString(recDisPre));
+            QCOMPARE(sqlite3_exec(rawDb, sql.toUtf8().constData(), nullptr, nullptr, nullptr), SQLITE_OK);
+        }
+
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start({}, 10000, &gen), qPrintable(runtime.startupError()));
+        auto &app = runtime.core();
+        auto &host = *app.extensionHost();
+        auto &client = runtime.client();
+        QVERIFY(QTest::qWaitFor([&] { return host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool(); }));
+        QVERIFY2(host.setEnabled(ytmId, true, false, {capability}), qPrintable(host.lastError()));
+        QVERIFY(host.handleIpc(u"extensions-connect"_s, {{u"id"_s, ytmId}}).value(u"ok"_s).toBool());
+        QVERIFY(QTest::qWaitFor([&] {
+            for (const auto &st : host.extensions()) {
+                if (st.id != ytmId) continue;
+                return std::ranges::any_of(st.readiness, [](const auto &r) {
+                    return r.capability == capability && r.state == ExtensionReadiness::State::Ready;
+                });
+            }
+            return false;
+        }));
+
+        const auto importMztSync = [&](const std::string &path) -> domain::CoreResult<domain::PortableImportOutcome> {
+            std::optional<domain::CoreResult<domain::PortableImportOutcome>> out;
+            app.importPortable(&app, domain::ImportPortable{path, {}}, [&](auto res) { out = std::move(res); });
+            if (!QTest::qWaitFor([&] { return out.has_value(); }, 10000))
+                return std::unexpected(domain::CoreError{domain::CoreErrorCode::Cancelled, "importPortable timed out"});
+            return std::move(*out);
+        };
+        const auto admitTrackSync = [&](const Track &t) -> std::optional<std::pair<std::string, std::string>> {
+            std::optional<AppCore::LocalFileAdmissionResult> res;
+            app.admitExtensionTracks(&app, {t}, [&](AppCore::LocalFileAdmissionResult r) { res = std::move(r); });
+            if (!QTest::qWaitFor([&] { return res.has_value(); }) || res->items.size() != 1
+                || !res->items.first().track || !res->items.first().track->localCatalogue) {
+                return std::nullopt;
+            }
+            const auto &tr = *res->items.first().track;
+            return std::pair{tr.localCatalogue->recording.toStdString(), tr.extensionListingId.toStdString()};
+        };
+
+        RouteReplies ytmRoute(host);
+        host.openCatalogueRoute(ytmRoute.route, ytmRoute.next(), ytmId, u"home"_s);
+        QVERIFY(ytmRoute.ready());
+        const auto ytmSession = ytmRoute.reply->value->session;
+        const auto routing = host.serviceRouting();
+        QVERIFY(routing != nullptr);
+
+        // =====================================================================
+        // 1. IMPORT-FIRST: valid synthetic Mahaf public MZT -> catalogue & playback reuse actual pair.
+        // =====================================================================
+        const std::string recM1 = md::TypeId::mint("recording").format();
+        const std::string lstM1 = md::TypeId::mint("listing").format();
+        const std::string linkM1 = md::TypeId::mint("link").format();
+        const std::string plM1 = md::TypeId::mint("playlist").format();
+        const std::string occM1Bound = md::TypeId::mint("occurrence").format();
+        const std::string occM1Unbound = md::TypeId::mint("occurrence").format();
+        const auto mzt1 = writeMzt(u"mahaf-import-first.mzt"_s, mahafOrigin, plM1, "playlist", "Mahaf First", [&](const auto &add) {
+            add(md::RecordKind::Recording, makeRecBody(recM1, "Mahaf Import First"));
+            add(md::RecordKind::Listing, makeListingBody(lstM1, "youtube-music", "MahafOrd1K1", "public"));
+            add(md::RecordKind::Link, makeLinkBody(linkM1, lstM1, "listing-of", recM1, "accepted", mahafOrigin));
+            add(md::RecordKind::Occurrence, makeOccBody(occM1Bound, recM1, "Mahaf Import First", lstM1));
+            add(md::RecordKind::Occurrence, makeOccBody(occM1Unbound, recM1, "Mahaf Import First"));
+        });
+        const auto imp1 = importMztSync(mzt1);
+        QVERIFY2(imp1.has_value(), imp1 ? "" : imp1.error().detail.c_str());
+        QCOMPARE(imp1->playlists, std::size_t{1});
+
+        // Pre-admission lookup already resolves the exact held public pair.
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto pub = core->publicListingPair("youtube-music", "MahafOrd1K1");
+            QVERIFY(pub && *pub);
+            QCOMPARE((*pub)->listingId, lstM1);
+            QCOMPARE((*pub)->recordingId, recM1);
+            const auto preObs = resolveCatalogueItemObservation(
+                *core, *routing, ytmSession, ytmRoute.page().items[0], md::RecordKind::Recording);
+            QVERIFY(preObs && *preObs == recM1);
+        }
+
+        // Catalogue admission + proved playback admission + retry all reuse the actual Mahaf pair (recM1, lstM1).
+        const auto cat1 = admitCatalogueSync(client, ytmRoute.select(0));
+        QVERIFY2(cat1 && cat1->observation, cat1 ? "" : cat1.error().detail.c_str());
+        QCOMPARE(cat1->observation->subject, recM1);
+        QCOMPARE(cat1->observation->listing, lstM1);
+
+        const auto tr1 = projectTrackFromItem(ytmId, ytmSession.connection.id, routing.get(), ytmRoute.page().items[0], true);
+        QVERIFY(tr1.has_value());
+        const auto play1 = admitTrackSync(*tr1);
+        QVERIFY(play1.has_value());
+        QCOMPARE(play1->first, recM1);
+        QCOMPARE(play1->second, lstM1);
+
+        const auto cat1Retry = admitCatalogueSync(client, ytmRoute.select(0));
+        QVERIFY(cat1Retry && cat1Retry->observation);
+        QCOMPARE(cat1Retry->observation->subject, recM1);
+        QCOMPARE(cat1Retry->observation->listing, lstM1);
+
+        // =====================================================================
+        // 2. IMPORT-SECOND: catalogue & playback first -> Mahaf public MZT auto-links both listings & recordings.
+        // =====================================================================
+        const auto cat2 = admitCatalogueSync(client, ytmRoute.select(1));
+        QVERIFY2(cat2 && cat2->observation, cat2 ? "" : cat2.error().detail.c_str());
+        const std::string recH2 = cat2->observation->subject;
+        const std::string lstH2 = cat2->observation->listing;
+        const auto tr2 = projectTrackFromItem(ytmId, ytmSession.connection.id, routing.get(), ytmRoute.page().items[1], true);
+        QVERIFY(tr2.has_value());
+        const auto play2 = admitTrackSync(*tr2);
+        QVERIFY(play2.has_value());
+        QCOMPARE(play2->first, recH2);
+        QCOMPARE(play2->second, lstH2);
+
+        // Rate recH2 so converged playlist & queue projections prove rating visibility across the alias.
+        {
+            std::optional<QString> err;
+            app.ratingSyncService()->editPersonalAnnotation(QString::fromStdString(recH2), {}, 80, std::nullopt,
+                [&](QString, std::vector<std::string>, QString error) { err = std::move(error); });
+            QVERIFY(QTest::qWaitFor([&] { return err.has_value(); }, 5000));
+            QVERIFY2(err->isEmpty(), qPrintable(*err));
+        }
+
+        const std::string recM2 = md::TypeId::mint("recording").format();
+        const std::string lstM2 = md::TypeId::mint("listing").format();
+        const std::string linkM2 = md::TypeId::mint("link").format();
+        const std::string plM2 = md::TypeId::mint("playlist").format();
+        const std::string occM2Bound = md::TypeId::mint("occurrence").format();
+        const std::string occM2Unbound = md::TypeId::mint("occurrence").format();
+        const auto mzt2 = writeMzt(u"mahaf-import-second.mzt"_s, mahafOrigin, plM2, "playlist", "Mahaf Second", [&](const auto &add) {
+            add(md::RecordKind::Recording, makeRecBody(recM2, "Mahaf Import Second"));
+            add(md::RecordKind::Listing, makeListingBody(lstM2, "youtube-music", "MahafOrd2K2", "public"));
+            add(md::RecordKind::Link, makeLinkBody(linkM2, lstM2, "listing-of", recM2, "accepted", mahafOrigin));
+            add(md::RecordKind::Occurrence, makeOccBody(occM2Bound, recM2, "Mahaf Import Second", lstM2));
+            add(md::RecordKind::Occurrence, makeOccBody(occM2Unbound, recM2, "Mahaf Import Second"));
+        });
+        const auto imp2 = importMztSync(mzt2);
+        QVERIFY2(imp2.has_value(), imp2 ? "" : imp2.error().detail.c_str());
+        QCOMPARE(imp2->playlists, std::size_t{1});
+
+        // Also import a queue MZT referencing recM2 (both bound to lstM2 and unbound) to test QueueSession hydration.
+        const std::string qM2 = md::TypeId::mint("playlist").format();
+        const std::string qOccBound = md::TypeId::mint("occurrence").format();
+        const std::string qOccUnbound = md::TypeId::mint("occurrence").format();
+        const auto mzt2Queue = writeMzt(u"mahaf-import-second-queue.mzt"_s, mahafOrigin, qM2, "queue", "Mahaf Queue", [&](const auto &add) {
+            add(md::RecordKind::Recording, makeRecBody(recM2, "Mahaf Import Second"));
+            add(md::RecordKind::Listing, makeListingBody(lstM2, "youtube-music", "MahafOrd2K2", "public"));
+            add(md::RecordKind::Link, makeLinkBody(linkM2, lstM2, "listing-of", recM2, "accepted", mahafOrigin));
+            add(md::RecordKind::Occurrence, makeOccBody(qOccBound, recM2, "Mahaf Import Second", lstM2));
+            add(md::RecordKind::Occurrence, makeOccBody(qOccUnbound, recM2, "Mahaf Import Second"));
+        });
+        const auto imp2q = importMztSync(mzt2Queue);
+        QVERIFY2(imp2q.has_value(), imp2q ? "" : imp2q.error().detail.c_str());
+
+        std::string canonRec2;
+        std::string canonLst2;
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            // Both original IDs and playlist occurrence references are preserved.
+            for (const auto &heldId : {recH2, lstH2, recM2, lstM2, linkM2}) {
+                const auto found = core->find(heldId);
+                QVERIFY(found && *found);
+            }
+            const auto occs = core->playlistOccurrences(plM2);
+            QVERIFY(occs && occs->size() == 2);
+            QCOMPARE(md::textMember((*occs)[0].body, "id"), occM2Bound);
+            QCOMPARE(md::textMember((*occs)[0].body, "recording"), recM2);
+            QCOMPARE(md::textMember((*occs)[0].body, "bound_to"), lstM2);
+            QCOMPARE(md::textMember((*occs)[1].body, "id"), occM2Unbound);
+            QCOMPARE(md::textMember((*occs)[1].body, "recording"), recM2);
+            QVERIFY(md::textMember((*occs)[1].body, "bound_to").empty());
+
+            // Both recording and listing same-as links exist, are accepted with the required rule, and have verifiable citations.
+            const auto recHeads = core->linkHeads({std::min(recH2, recM2), "same-as", domain::EntityTarget{std::max(recH2, recM2)}});
+            const auto lstHeads = core->linkHeads({std::min(lstH2, lstM2), "same-as", domain::EntityTarget{std::max(lstH2, lstM2)}});
+            QVERIFY(recHeads && recHeads->state == domain::LinkState::Accepted && recHeads->heads.ids.size() == 1);
+            QVERIFY(lstHeads && lstHeads->state == domain::LinkState::Accepted && lstHeads->heads.ids.size() == 1);
+            for (const auto &sameId : {recHeads->heads.ids.front(), lstHeads->heads.ids.front()}) {
+                const auto heldLink = core->find(sameId);
+                QVERIFY(heldLink && *heldLink);
+                const auto linkBody = md::decodeRecord((*heldLink)->body);
+                QCOMPARE(md::textMember(linkBody, "rule"), "org.muzaiten.public-listing-identity/1");
+                const auto basis = core->citationBasis(sameId);
+                QVERIFY(basis && basis->status == domain::BasisStatus::Verifiable);
+                QVERIFY(basis->missing.empty() && basis->ineffective.empty());
+            }
+
+            // Canonical groups converge for BOTH recordings and listings.
+            const auto recCanonH = core->canonical(domain::AliasRelation::SameAs, recH2);
+            const auto recCanonM = core->canonical(domain::AliasRelation::SameAs, recM2);
+            QVERIFY(recCanonH && recCanonM);
+            QCOMPARE(recCanonH->canonical, recCanonM->canonical);
+            canonRec2 = recCanonH->canonical;
+
+            const auto lstCanonH = core->canonical(domain::AliasRelation::SameAs, lstH2);
+            const auto lstCanonM = core->canonical(domain::AliasRelation::SameAs, lstM2);
+            QVERIFY(lstCanonH && lstCanonM);
+            QCOMPARE(lstCanonH->canonical, lstCanonM->canonical);
+            canonLst2 = lstCanonH->canonical;
+
+            // recordingSources collapses the aliased public listings to ONE canonical public RecordingSource.
+            const auto srcsH = core->recordingSources(recH2);
+            const auto srcsM = core->recordingSources(recM2);
+            QVERIFY(srcsH && srcsM);
+            QCOMPARE(srcsH->size(), std::size_t{1});
+            QCOMPARE(srcsM->size(), std::size_t{1});
+            QCOMPARE(srcsH->front().id, canonLst2);
+            QCOMPARE(srcsM->front().id, canonLst2);
+            QCOMPARE(srcsH->front().kind, domain::RecordingSourceKind::Listing);
+            QCOMPARE(srcsH->front().privateSource, false);
+        }
+
+        // Verify LibraryReader bound & unbound projections for import-first, import-second, and alias routing controls.
+        {
+            const StoreFile libFile = StoreFixtureFile::at(stateRoot.filePath(u"lib-reader.sqlite"_s));
+            {
+                Database initDb(u"mahaf-conv-lib-init"_s);
+                QVERIFY(initDb.open(libFile.path()));
+            }
+            LibraryReader::Paths readerPaths{libFile, {}, {}, {}};
+            LibraryReader reader(readerPaths, std::make_shared<const domain::CorePath>(*corePath), nullptr);
+            const auto closeReader = qScopeGuard([&] {
+                bool stopped = false;
+                QObject ctx;
+                QObject::connect(&reader, &LibraryReader::stopped, &ctx, [&] { stopped = true; });
+                reader.stop();
+                (void)QTest::qWaitFor([&] { return stopped; }, 5000);
+            });
+            reader.setServiceRouting(routing);
+
+            auto loadPlaylist = [&](const std::string &pid) -> std::optional<LibraryReader::PlaylistSnapshot> {
+                QObject ctx;
+                std::optional<Async::Result<LibraryReader::PlaylistSnapshot>> snapRes;
+                reader.corePlaylists(&ctx, 1, QString::fromStdString(pid), true,
+                    [&](auto r) { snapRes = std::move(r); });
+                if (!QTest::qWaitFor([&] { return snapRes.has_value(); }, 5000)) return std::nullopt;
+                if (!snapRes->ok() || !snapRes->value.has_value()) return std::nullopt;
+                return std::move(*snapRes->value);
+            };
+
+            const auto snap1Opt = loadPlaylist(plM1);
+            QVERIFY(snap1Opt.has_value());
+            const auto &snap1 = *snap1Opt;
+            const auto items1 = snap1.items.value(snap1.playlists.first().id);
+            QCOMPARE(items1.size(), 2);
+            for (const auto &it : items1) {
+                QCOMPARE(it.status, PlaylistItemStatus::Matched);
+                QCOMPARE(it.trackPath, (MediaRef{ytmId, u"MahafOrd1K1"_s}.toUri()));
+            }
+            QCOMPARE(items1[0].boundSourceId, QString::fromStdString(lstM1));
+            QVERIFY(items1[1].boundSourceId.isEmpty());
+
+            const auto snap2Opt = loadPlaylist(plM2);
+            QVERIFY(snap2Opt.has_value());
+            const auto &snap2 = *snap2Opt;
+            const auto items2 = snap2.items.value(snap2.playlists.first().id);
+            QCOMPARE(items2.size(), 2);
+            QCOMPARE(items2[0].boundSourceId, QString::fromStdString(lstM2));
+            QCOMPARE(items2[0].status, PlaylistItemStatus::Matched);
+            QCOMPARE(items2[0].trackPath, (MediaRef{ytmId, u"MahafOrd2K2"_s}.toUri()));
+            QCOMPARE(items2[0].effectiveRating0To100, 80);
+            QVERIFY(items2[0].localCatalogue && items2[0].localCatalogue->canonicalRecording == QString::fromStdString(canonRec2));
+            QVERIFY(items2[1].boundSourceId.isEmpty());
+            QCOMPARE(items2[1].status, PlaylistItemStatus::Matched);
+            QCOMPARE(items2[1].trackPath, (MediaRef{ytmId, u"MahafOrd2K2"_s}.toUri()));
+            QCOMPARE(items2[1].effectiveRating0To100, 80);
+            QCOMPARE(snap2.tracks.value(items2[1].occurrenceId).extensionListingId, QString::fromStdString(canonLst2));
+
+            // Bound public listing alias routes eligible public member while preserving original boundSourceId,
+            // and never widens into an account-scoped alias member.
+            const auto snapAliasOpt = loadPlaylist(aliasTestPlaylistId);
+            QVERIFY(snapAliasOpt.has_value());
+            const auto &snapAlias = *snapAliasOpt;
+            const auto itemsAlias = snapAlias.items.value(snapAlias.playlists.first().id);
+            QCOMPARE(itemsAlias.size(), 2);
+            QCOMPARE(itemsAlias[0].boundSourceId, QString::fromStdString(lstUnroutedPub));
+            QCOMPARE(itemsAlias[0].status, PlaylistItemStatus::Matched);
+            QCOMPARE(itemsAlias[0].trackPath, (MediaRef{ytmId, u"MahafAliK01"_s}.toUri()));
+            QCOMPARE(itemsAlias[1].boundSourceId, QString::fromStdString(lstUnroutedPub2));
+            QCOMPARE(itemsAlias[1].status, PlaylistItemStatus::Missing);
+            QVERIFY(itemsAlias[1].trackPath.isEmpty());
+        }
+
+        // Verify QueueSession bound & unbound hydration on the imported queue MZT.
+        {
+            auto *queue = app.queueSession();
+            auto *player = app.player();
+            QVERIFY(queue && player);
+            (void)queue->scheduleCoreSnapshotRefresh();
+            QJsonObject targetSnap;
+            QVERIFY(QTest::qWaitFor([&] {
+                const QJsonObject root = queue->loadQueueSnapshotsRoot();
+                const QJsonArray saved = root.value(u"saved"_s).toArray();
+                for (const auto &v : saved) {
+                    const auto obj = v.toObject();
+                    if (obj.value(u"name"_s).toString() == u"Mahaf Queue"_s) {
+                        targetSnap = obj;
+                        return true;
+                    }
+                }
+                return false;
+            }, 5000));
+            queue->restoreSnapshot(targetSnap, targetSnap.value(u"id"_s).toString(), -1);
+            QCOMPARE(player->queue().size(), 2);
+            const auto &qtBound = player->queue().at(0);
+            const auto &qtUnbound = player->queue().at(1);
+            QCOMPARE(qtBound.extensionListingId, QString::fromStdString(lstM2));
+            QCOMPARE(qtBound.path, (MediaRef{ytmId, u"MahafOrd2K2"_s}.toUri()));
+            QVERIFY(!qtBound.missing);
+            QCOMPARE(qtBound.effectiveRating0To100, 80);
+            QCOMPARE(qtUnbound.extensionListingId, QString::fromStdString(canonLst2));
+            QCOMPARE(qtUnbound.path, (MediaRef{ytmId, u"MahafOrd2K2"_s}.toUri()));
+            QVERIFY(!qtUnbound.missing);
+            QCOMPARE(qtUnbound.effectiveRating0To100, 80);
+            player->stop();
+        }
+
+        // =====================================================================
+        // 3. WITHDRAWAL & RE-CONFIRMATION: withdrawing retracts BOTH edges, re-import does not revive.
+        // =====================================================================
+        {
+            const auto matchesBefore = domain::portableMatches(*corePath, recM2);
+            QVERIFY(matchesBefore && matchesBefore->size() == 1);
+            QVERIFY(matchesBefore->front().withdraw);
+            QCOMPARE(matchesBefore->front().other, recH2);
+
+            std::optional<QJsonObject> withdrawReply;
+            app.matchPortable(&app, matchesBefore->front(), [&](QJsonObject r) { withdrawReply = std::move(r); });
+            QVERIFY(QTest::qWaitFor([&] { return withdrawReply.has_value(); }, 5000));
+            QVERIFY2(!withdrawReply->contains(u"error"_s), qPrintable(withdrawReply->value(u"error"_s).toString()));
+
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto recAfter = core->linkHeads({std::min(recH2, recM2), "same-as", domain::EntityTarget{std::max(recH2, recM2)}});
+            const auto lstAfter = core->linkHeads({std::min(lstH2, lstM2), "same-as", domain::EntityTarget{std::max(lstH2, lstM2)}});
+            QVERIFY(recAfter && recAfter->state == domain::LinkState::Inactive);
+            QVERIFY(lstAfter && lstAfter->state == domain::LinkState::Inactive);
+            QVERIFY(core->canonical(domain::AliasRelation::SameAs, recH2)->canonical
+                    != core->canonical(domain::AliasRelation::SameAs, recM2)->canonical);
+            QVERIFY(core->canonical(domain::AliasRelation::SameAs, lstH2)->canonical
+                    != core->canonical(domain::AliasRelation::SameAs, lstM2)->canonical);
+        }
+
+        // A new MZT carrying the same withdrawn pair must NOT automatically revive the retracted same-as links.
+        {
+            const auto mzt2Again = writeMzt(u"mahaf-import-second-after-withdraw.mzt"_s, mahafOrigin,
+                md::TypeId::mint("playlist").format(), "playlist", "Mahaf After Withdraw", [&](const auto &add) {
+                    add(md::RecordKind::Recording, makeRecBody(recM2, "Mahaf Import Second"));
+                    add(md::RecordKind::Listing, makeListingBody(lstM2, "youtube-music", "MahafOrd2K2", "public"));
+                    add(md::RecordKind::Link, makeLinkBody(linkM2, lstM2, "listing-of", recM2, "accepted", mahafOrigin));
+                    add(md::RecordKind::Occurrence, makeOccBody(md::TypeId::mint("occurrence").format(), recM2, "After Withdraw", lstM2));
+                });
+            QVERIFY(importMztSync(mzt2Again).has_value());
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            QCOMPARE(core->linkHeads({std::min(recH2, recM2), "same-as", domain::EntityTarget{std::max(recH2, recM2)}})->state,
+                     domain::LinkState::Inactive);
+            QCOMPARE(core->linkHeads({std::min(lstH2, lstM2), "same-as", domain::EntityTarget{std::max(lstH2, lstM2)}})->state,
+                     domain::LinkState::Inactive);
+        }
+
+        // Manual re-confirmation via portableMatches restores BOTH listing and recording same-as links.
+        {
+            const auto offered = domain::portableMatches(*corePath, recM2);
+            QVERIFY(offered && offered->size() == 1);
+            QVERIFY(!offered->front().withdraw);
+            QCOMPARE(offered->front().other, recH2);
+            QVERIFY(offered->front().basis.starts_with("public:"));
+
+            std::optional<QJsonObject> acceptReply;
+            app.matchPortable(&app, offered->front(), [&](QJsonObject r) { acceptReply = std::move(r); });
+            QVERIFY(QTest::qWaitFor([&] { return acceptReply.has_value(); }, 5000));
+            QVERIFY2(!acceptReply->contains(u"error"_s), qPrintable(acceptReply->value(u"error"_s).toString()));
+
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            QCOMPARE(core->linkHeads({std::min(recH2, recM2), "same-as", domain::EntityTarget{std::max(recH2, recM2)}})->state,
+                     domain::LinkState::Accepted);
+            QCOMPARE(core->linkHeads({std::min(lstH2, lstM2), "same-as", domain::EntityTarget{std::max(lstH2, lstM2)}})->state,
+                     domain::LinkState::Accepted);
+            QCOMPARE(core->recordingSources(recM2)->size(), std::size_t{1});
+        }
+
+        // =====================================================================
+        // 4. NEGATIVE LINK CONTROL: rejected same-as on either half blocks BOTH halves.
+        // =====================================================================
+        {
+            const auto catNeg = admitCatalogueSync(client, ytmRoute.select(9));
+            QVERIFY(catNeg && catNeg->observation);
+            const std::string recHNeg = catNeg->observation->subject;
+            const std::string lstHNeg = catNeg->observation->listing;
+            const std::string recMNeg = md::TypeId::mint("recording").format();
+            const std::string lstMNeg = md::TypeId::mint("listing").format();
+            const std::string linkMNeg = md::TypeId::mint("link").format();
+
+            // Pre-seed a trusted rejected (negative) listing same-as between lstHNeg and lstMNeg before the listing-of MZT.
+            const auto mztNegSeed = writeMzt(u"mahaf-negative-seed.mzt"_s, mahafOrigin,
+                md::TypeId::mint("playlist").format(), "playlist", "Mahaf Negative Seed", [&](const auto &add) {
+                    add(md::RecordKind::Recording, makeRecBody(recMNeg, "Mahaf Negative"));
+                    add(md::RecordKind::Listing, makeListingBody(lstMNeg, "youtube-music", "MahafNegK01", "public"));
+                    add(md::RecordKind::Link, makeLinkBody(
+                        md::TypeId::mint("link").format(), std::min(lstHNeg, lstMNeg), "same-as", std::max(lstHNeg, lstMNeg), "rejected", mahafOrigin));
+                    add(md::RecordKind::Occurrence, makeOccBody(md::TypeId::mint("occurrence").format(), recMNeg, "Mahaf Negative"));
+                });
+            QVERIFY(importMztSync(mztNegSeed).has_value());
+
+            const auto mztNeg = writeMzt(u"mahaf-negative.mzt"_s, mahafOrigin,
+                md::TypeId::mint("playlist").format(), "playlist", "Mahaf Negative", [&](const auto &add) {
+                    add(md::RecordKind::Recording, makeRecBody(recMNeg, "Mahaf Negative"));
+                    add(md::RecordKind::Listing, makeListingBody(lstMNeg, "youtube-music", "MahafNegK01", "public"));
+                    add(md::RecordKind::Link, makeLinkBody(linkMNeg, lstMNeg, "listing-of", recMNeg, "accepted", mahafOrigin));
+                    add(md::RecordKind::Occurrence, makeOccBody(md::TypeId::mint("occurrence").format(), recMNeg, "Mahaf Negative", lstMNeg));
+                });
+            QVERIFY(importMztSync(mztNeg).has_value());
+
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto negRecHeads = core->linkHeads({std::min(recHNeg, recMNeg), "same-as", domain::EntityTarget{std::max(recHNeg, recMNeg)}});
+            QVERIFY(negRecHeads && negRecHeads->state == domain::LinkState::Inactive);
+            const auto negLstHeads = core->linkHeads({std::min(lstHNeg, lstMNeg), "same-as", domain::EntityTarget{std::max(lstHNeg, lstMNeg)}});
+            QVERIFY(negLstHeads && negLstHeads->negative);
+            const auto negMatches = domain::portableMatches(*corePath, recMNeg);
+            QVERIFY(negMatches && negMatches->empty());
+        }
+
+        // =====================================================================
+        // 5. REFUSAL & ISOLATION CONTROLS
+        // =====================================================================
+        // 5a. Duplicate public listings (MahafDupK01): import-first omits listing; import-second writes no same-as.
+        {
+            const auto catDup = admitCatalogueSync(client, ytmRoute.select(2));
+            QVERIFY(catDup && catDup->observation);
+            QVERIFY(catDup->observation->listing.empty());
+            QVERIFY(catDup->observation->subject != recDupA && catDup->observation->subject != recDupB);
+
+            const std::string recMDup = md::TypeId::mint("recording").format();
+            const std::string lstMDup = md::TypeId::mint("listing").format();
+            const auto mztDup = writeMzt(u"mahaf-dup.mzt"_s, mahafOrigin,
+                md::TypeId::mint("playlist").format(), "playlist", "Mahaf Dup", [&](const auto &add) {
+                    add(md::RecordKind::Recording, makeRecBody(recMDup, "Dup MZT"));
+                    add(md::RecordKind::Listing, makeListingBody(lstMDup, "youtube-music", "MahafDupK01", "public"));
+                    add(md::RecordKind::Link, makeLinkBody(md::TypeId::mint("link").format(), lstMDup, "listing-of", recMDup, "accepted", mahafOrigin));
+                    add(md::RecordKind::Occurrence, makeOccBody(md::TypeId::mint("occurrence").format(), recMDup, "Dup MZT", lstMDup));
+                });
+            QVERIFY(importMztSync(mztDup).has_value());
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            QCOMPARE(core->canonical(domain::AliasRelation::SameAs, recMDup)->members.size(), std::size_t{1});
+            QCOMPARE(core->canonical(domain::AliasRelation::SameAs, lstMDup)->members.size(), std::size_t{1});
+        }
+
+        // 5b. Conflicting listing-of (MahafConfK1): import-first omits listing; import-second writes no same-as.
+        {
+            const auto catConf = admitCatalogueSync(client, ytmRoute.select(3));
+            QVERIFY(catConf && catConf->observation);
+            QVERIFY(catConf->observation->listing.empty());
+            QVERIFY(catConf->observation->subject != recConf1 && catConf->observation->subject != recConf2);
+
+            const std::string recMConf = md::TypeId::mint("recording").format();
+            const std::string lstMConf = md::TypeId::mint("listing").format();
+            const auto mztConf = writeMzt(u"mahaf-conf.mzt"_s, mahafOrigin,
+                md::TypeId::mint("playlist").format(), "playlist", "Mahaf Conf", [&](const auto &add) {
+                    add(md::RecordKind::Recording, makeRecBody(recMConf, "Conf MZT"));
+                    add(md::RecordKind::Listing, makeListingBody(lstMConf, "youtube-music", "MahafConfK1", "public"));
+                    add(md::RecordKind::Link, makeLinkBody(md::TypeId::mint("link").format(), lstMConf, "listing-of", recMConf, "accepted", mahafOrigin));
+                    add(md::RecordKind::Occurrence, makeOccBody(md::TypeId::mint("occurrence").format(), recMConf, "Conf MZT", lstMConf));
+                });
+            QVERIFY(importMztSync(mztConf).has_value());
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            QCOMPARE(core->canonical(domain::AliasRelation::SameAs, recMConf)->members.size(), std::size_t{1});
+            QCOMPARE(core->canonical(domain::AliasRelation::SameAs, lstMConf)->members.size(), std::size_t{1});
+        }
+
+        // 5c. Candidate-only listing-of / identified-by (MahafCandK1): never adopted.
+        {
+            const auto catCand = admitCatalogueSync(client, ytmRoute.select(4));
+            QVERIFY(catCand && catCand->observation);
+            QVERIFY(catCand->observation->subject != recCand);
+            QVERIFY(catCand->observation->listing != lstCand && !catCand->observation->listing.empty());
+        }
+
+        // 5d. Old account-scoped MZT (MahafAcctK1): never adopted or converged into public lane.
+        {
+            const std::string recMAcct = md::TypeId::mint("recording").format();
+            const std::string lstMAcct = md::TypeId::mint("listing").format();
+            const auto mztAcct = writeMzt(u"mahaf-account-old.mzt"_s, mahafOrigin,
+                md::TypeId::mint("playlist").format(), "playlist", "Mahaf Old Account", [&](const auto &add) {
+                    add(md::RecordKind::Recording, makeRecBody(recMAcct, "Old Account"));
+                    add(md::RecordKind::Listing, makeListingBody(lstMAcct, "youtube-music", "MahafAcctK1", "account",
+                        "example.mahaf.ytm/acct-old/video/recording"));
+                    add(md::RecordKind::Link, makeLinkBody(md::TypeId::mint("link").format(), lstMAcct, "listing-of", recMAcct, "accepted", mahafOrigin));
+                    add(md::RecordKind::Occurrence, makeOccBody(md::TypeId::mint("occurrence").format(), recMAcct, "Old Account", lstMAcct));
+                });
+            QVERIFY(importMztSync(mztAcct).has_value());
+            const auto catAcct = admitCatalogueSync(client, ytmRoute.select(5));
+            QVERIFY(catAcct && catAcct->observation);
+            QVERIFY(catAcct->observation->subject != recMAcct);
+            QVERIFY(catAcct->observation->listing != lstMAcct && !catAcct->observation->listing.empty());
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            QCOMPARE(core->canonical(domain::AliasRelation::SameAs, recMAcct)->members.size(), std::size_t{1});
+            QCOMPARE(core->canonical(domain::AliasRelation::SameAs, lstMAcct)->members.size(), std::size_t{1});
+        }
+
+        // 5e. Existing coordinate disagreement (MahafDisK01): refuses conflicting listing pair, preserves recDisPre.
+        {
+            const auto catDis = admitCatalogueSync(client, ytmRoute.select(6));
+            QVERIFY(catDis && catDis->observation);
+            QCOMPARE(catDis->observation->subject, recDisPre);
+            QVERIFY(catDis->observation->listing.empty());
+        }
+
+        // 5f. Untrusted MZT origin: never auto-links in import-second, never adopts in import-first.
+        {
+            const auto catUntr = admitCatalogueSync(client, ytmRoute.select(7));
+            QVERIFY(catUntr && catUntr->observation);
+            const std::string recMUntr = md::TypeId::mint("recording").format();
+            const std::string lstMUntr = md::TypeId::mint("listing").format();
+            const auto mztUntr = writeMzt(u"mahaf-untrusted.mzt"_s, untrustedOrigin,
+                md::TypeId::mint("playlist").format(), "playlist", "Mahaf Untrusted", [&](const auto &add) {
+                    add(md::RecordKind::Recording, makeRecBody(recMUntr, "Untrusted"));
+                    add(md::RecordKind::Listing, makeListingBody(lstMUntr, "youtube-music", "MahafUntrK1", "public"));
+                    add(md::RecordKind::Link, makeLinkBody(md::TypeId::mint("link").format(), lstMUntr, "listing-of", recMUntr, "accepted", untrustedOrigin));
+                    add(md::RecordKind::Occurrence, makeOccBody(md::TypeId::mint("occurrence").format(), recMUntr, "Untrusted", lstMUntr));
+                });
+            QVERIFY(importMztSync(mztUntr).has_value());
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            QCOMPARE(core->canonical(domain::AliasRelation::SameAs, recMUntr)->members.size(), std::size_t{1});
+            QCOMPARE(core->canonical(domain::AliasRelation::SameAs, lstMUntr)->members.size(), std::size_t{1});
+
+            const std::string recMUntrFst = md::TypeId::mint("recording").format();
+            const std::string lstMUntrFst = md::TypeId::mint("listing").format();
+            const auto mztUntrFst = writeMzt(u"mahaf-untrusted-first.mzt"_s, untrustedOrigin,
+                md::TypeId::mint("playlist").format(), "playlist", "Mahaf Untrusted First", [&](const auto &add) {
+                    add(md::RecordKind::Recording, makeRecBody(recMUntrFst, "Untrusted First"));
+                    add(md::RecordKind::Listing, makeListingBody(lstMUntrFst, "youtube-music", "MahafUntrF1", "public"));
+                    add(md::RecordKind::Link, makeLinkBody(md::TypeId::mint("link").format(), lstMUntrFst, "listing-of", recMUntrFst, "accepted", untrustedOrigin));
+                    add(md::RecordKind::Occurrence, makeOccBody(md::TypeId::mint("occurrence").format(), recMUntrFst, "Untrusted First", lstMUntrFst));
+                });
+            QVERIFY(importMztSync(mztUntrFst).has_value());
+            const auto catUntrFst = admitCatalogueSync(client, ytmRoute.select(10));
+            QVERIFY(catUntrFst && catUntrFst->observation);
+            QVERIFY(catUntrFst->observation->subject != recMUntrFst);
+            QVERIFY(catUntrFst->observation->listing != lstMUntrFst);
+        }
+
+        // 5g. Near-matches & different/paid/unregistered services (MahafNearK1): never conflated.
+        {
+            const auto catNear = admitCatalogueSync(client, ytmRoute.select(8));
+            QVERIFY(catNear && catNear->observation);
+            const std::string recDiffSvc = md::TypeId::mint("recording").format();
+            const std::string lstDiffSvc = md::TypeId::mint("listing").format();
+            const std::string recPaidSvc = md::TypeId::mint("recording").format();
+            const std::string lstPaidSvc = md::TypeId::mint("listing").format();
+            const std::string recUnregSvc = md::TypeId::mint("recording").format();
+            const std::string lstUnregSvc = md::TypeId::mint("listing").format();
+            const auto mztNear = writeMzt(u"mahaf-near.mzt"_s, mahafOrigin,
+                md::TypeId::mint("playlist").format(), "playlist", "Mahaf Near Matches", [&](const auto &add) {
+                    add(md::RecordKind::Recording, makeRecBody(recDiffSvc, "Same Key Different Service"));
+                    add(md::RecordKind::Listing, makeListingBody(lstDiffSvc, "youtube", "MahafNearK1", "public"));
+                    add(md::RecordKind::Link, makeLinkBody(md::TypeId::mint("link").format(), lstDiffSvc, "listing-of", recDiffSvc, "accepted", mahafOrigin));
+                    add(md::RecordKind::Recording, makeRecBody(recPaidSvc, "Paid Service Same ISRC"));
+                    add(md::RecordKind::Listing, makeListingBody(lstPaidSvc, "qobuz", "999888777", "public"));
+                    add(md::RecordKind::Link, makeLinkBody(md::TypeId::mint("link").format(), lstPaidSvc, "listing-of", recPaidSvc, "accepted", mahafOrigin));
+                    add(md::RecordKind::Link, makeLinkBody(md::TypeId::mint("link").format(), recPaidSvc, "identified-by", "isrc:GBARL9300135", "candidate", mahafOrigin));
+                    add(md::RecordKind::Recording, makeRecBody(recUnregSvc, "Unregistered Service"));
+                    add(md::RecordKind::Listing, makeListingBody(lstUnregSvc, "example.paid", "MahafNearK1", "public"));
+                    add(md::RecordKind::Link, makeLinkBody(md::TypeId::mint("link").format(), lstUnregSvc, "listing-of", recUnregSvc, "accepted", mahafOrigin));
+                    add(md::RecordKind::Occurrence, makeOccBody(md::TypeId::mint("occurrence").format(), recDiffSvc, "Diff Svc", lstDiffSvc));
+                    add(md::RecordKind::Occurrence, makeOccBody(md::TypeId::mint("occurrence").format(), recPaidSvc, "Paid Svc", lstPaidSvc));
+                    add(md::RecordKind::Occurrence, makeOccBody(md::TypeId::mint("occurrence").format(), recUnregSvc, "Unreg Svc", lstUnregSvc));
+                });
+            QVERIFY(importMztSync(mztNear).has_value());
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            for (const auto &id : {recDiffSvc, lstDiffSvc, recPaidSvc, lstPaidSvc, recUnregSvc, lstUnregSvc,
+                                   catNear->observation->subject, catNear->observation->listing}) {
+                QCOMPARE(core->canonical(domain::AliasRelation::SameAs, id)->members.size(), std::size_t{1});
+            }
+        }
+
+        QVERIFY(runtime.shutdown());
+    }
 };
 
 int main(int argc, char **argv)
