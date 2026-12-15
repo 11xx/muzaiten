@@ -97,6 +97,7 @@ typedef enum req_kind {
     REQ_RUNTIME_SHUTDOWN,
     REQ_SCROBBLER_MUTATE,
     REQ_SCROBBLER_TOGGLE,
+    REQ_SCROBBLER_THRESHOLD,
     REQ_SCROBBLER_REMOVE,
     REQ_SCROBBLER_CLEAR,
     REQ_SCROBBLER_RETRY,
@@ -1340,6 +1341,10 @@ static void interrupt_pending_actions(mzt_ipc *c) {
     if (c->st.scrobbler_toggles_pending) {
         c->st.scrobbler_toggles_pending = 0;
         scrobbler_switch_error(c, "Connection lost. Check scrobbler settings after reconnecting.");
+    }
+    if (c->st.scrobble_threshold_pending) {
+        c->st.scrobble_threshold_pending = false;
+        scrobbler_switch_error(c, "Connection lost. Check scrobble threshold settings after reconnecting.");
     }
     if (c->st.ext_settings.loading || c->st.ext_settings.saving) {
         bool was_saving = c->st.ext_settings.saving;
@@ -5397,6 +5402,24 @@ static void apply_scrobbler_switch(mzt_ipc_state *s, const char *key, bool value
     }
 }
 
+static bool scrobble_threshold_valid(int percent, int seconds) {
+    return percent >= 1 && percent <= 100 && seconds >= 1 && seconds <= 3600;
+}
+
+static bool json_parse_strict_threshold_int(const mzt_json *v, int min_val, int max_val, int *out) {
+    if (v == NULL || v->type != MZT_JSON_NUMBER || out == NULL) return false;
+    double num = mzt_json_num(v, 0.0);
+    if (!isfinite(num) || floor(num) != num) return false;
+    if (num < (double)min_val || num > (double)max_val) return false;
+    *out = (int)num;
+    return true;
+}
+
+static void apply_scrobble_threshold(mzt_ipc_state *s, int percent, int seconds) {
+    s->scrobble_percent = percent;
+    s->scrobble_min_secs = seconds;
+}
+
 static bool apply_scrobblers_status_reply(mzt_ipc *c, const mzt_json *msg) {
     const mzt_json *dests = mzt_json_get(msg, "destinations");
     const mzt_json *offline = mzt_json_get(msg, "offline");
@@ -5427,15 +5450,17 @@ static bool apply_scrobblers_status_reply(mzt_ipc *c, const mzt_json *msg) {
     mzt_ipc_state *s = &c->st;
     ++c->scrobblers_authority;
     if (offline) apply_scrobbler_switch(s, "", mzt_json_bool(offline, false));
-    if (mzt_json_get(msg, "scrobble_percent") != NULL) {
-        s->scrobble_percent = (int)mzt_json_i64(mzt_json_get(msg, "scrobble_percent"), 50);
+    int parsed_pct = 0;
+    int parsed_secs = 0;
+    if (json_parse_strict_threshold_int(mzt_json_get(msg, "scrobble_percent"), 1, 100, &parsed_pct)) {
+        s->scrobble_percent = parsed_pct;
     } else if (s->scrobble_percent <= 0) {
         s->scrobble_percent = 50;
     }
-    if (mzt_json_get(msg, "scrobble_min_secs") != NULL) {
-        s->scrobble_min_secs = (int)mzt_json_i64(mzt_json_get(msg, "scrobble_min_secs"), 30);
+    if (json_parse_strict_threshold_int(mzt_json_get(msg, "scrobble_min_secs"), 1, 3600, &parsed_secs)) {
+        s->scrobble_min_secs = parsed_secs;
     } else if (s->scrobble_min_secs <= 0) {
-        s->scrobble_min_secs = 30;
+        s->scrobble_min_secs = 240;
     }
 
     s->scrobbler_count = n;
@@ -8212,6 +8237,13 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
                 if (enabled && enabled->type == MZT_JSON_BOOL && id[0] &&
                     strlen(id) == mzt_json_len(mzt_json_get(msg, "id")))
                     apply_scrobbler_switch(s, id, mzt_json_bool(enabled, false));
+                int ev_pct = 0;
+                int ev_secs = 0;
+                if (json_parse_strict_threshold_int(mzt_json_get(msg, "scrobble_percent"), 1, 100, &ev_pct) &&
+                    json_parse_strict_threshold_int(mzt_json_get(msg, "scrobble_min_secs"), 1, 3600, &ev_secs)) {
+                    apply_scrobble_threshold(s, ev_pct, ev_secs);
+                    ++s->scrobblers_revision;
+                }
             } else if (strcmp(domain, "extensions") == 0) {
                 const char *extension = mzt_json_str(mzt_json_get(msg, "extension_id"), "");
                 const char *account = mzt_json_str(mzt_json_get(msg, "connection_id"), "");
@@ -8543,6 +8575,11 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         if (s->scrobbler_toggles_pending) --s->scrobbler_toggles_pending;
         if (!ok) schedule_scrobblers_refresh(c);
     }
+    if (pr.kind == REQ_SCROBBLER_THRESHOLD) {
+        if (pr.toggle_superseded || s->conn != MZT_CONN_CONNECTED) return true;
+        s->scrobble_threshold_pending = false;
+        if (!ok) schedule_scrobblers_refresh(c);
+    }
     if (pr.kind == REQ_EXT_TRACK_LINK) {
         if (!s->ext_track_link_pending || pr.aux_id != c->link_serial) {
             if (ok) close_unused_track_route(c, mzt_json_str(mzt_json_get(msg, "route_id"), ""));
@@ -8833,6 +8870,17 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         if (pr.kind == REQ_SEARCH || pr.kind == REQ_SEARCH_V2) {
             s->search_pending = false;
         }
+        if (pr.kind == REQ_SCROBBLER_THRESHOLD) {
+            bool is_unsup = (strcmp(code, "unknown-command") == 0 || strcmp(code, "unsupported") == 0 ||
+                             strstr(err, "Unknown command") != NULL || strstr(err, "unknown command") != NULL ||
+                             strstr(err, "unsupported") != NULL || strstr(err, "Unsupported") != NULL);
+            if (is_unsup) {
+                s->scrobble_threshold_unsupported = true;
+                scrobbler_switch_error(c, "This runtime does not support editing the scrobble threshold.");
+            } else {
+                scrobbler_switch_error(c, err);
+            }
+        }
         if (pr.kind == REQ_SCROBBLER_REMOVE || pr.kind == REQ_SCROBBLER_MUTATE || pr.kind == REQ_SCROBBLER_TOGGLE ||
             pr.kind == REQ_SCROBBLER_TEST ||
             pr.kind == REQ_SCROBBLER_LASTFM_AUTH || pr.kind == REQ_SCROBBLER_BACKFILL ||
@@ -8937,6 +8985,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         s->hello_done = true;
         const mzt_json *capabilities = mzt_json_get(msg, "v2_capabilities");
         s->history_requires_upgrade = capabilities && !json_array_has_str(capabilities, "history-local-scrobbles");
+        s->scrobble_threshold_unsupported = capabilities && !json_array_has_str(capabilities, "scrobble-threshold");
         s->protocol_version = (int)mzt_json_i64(mzt_json_get(msg, "protocol_version"), 1);
         s->multiplexed_requests = mzt_json_bool(mzt_json_get(msg, "multiplexed_requests"), false);
         copy_str(s->access_tier, sizeof(s->access_tier), mzt_json_str(mzt_json_get(msg, "tier"), "admin"));
@@ -9455,6 +9504,22 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         schedule_scrobblers_refresh(c);
         break;
     }
+    case REQ_SCROBBLER_THRESHOLD: {
+        int confirmed_pct = 0;
+        int confirmed_secs = 0;
+        bool matches =
+            json_parse_strict_threshold_int(mzt_json_get(msg, "scrobble_percent"), 1, 100, &confirmed_pct) &&
+            json_parse_strict_threshold_int(mzt_json_get(msg, "scrobble_min_secs"), 1, 3600, &confirmed_secs) &&
+            confirmed_pct == pr.req_offset && confirmed_secs == pr.req_limit;
+        if (!matches) {
+            scrobbler_switch_error(c, "Could not confirm the scrobble threshold setting.");
+        } else if (c->scrobblers_authority == pr.aux_id) {
+            apply_scrobble_threshold(s, confirmed_pct, confirmed_secs);
+            ++s->scrobblers_revision;
+        }
+        schedule_scrobblers_refresh(c);
+        break;
+    }
     case REQ_SCROBBLER_MUTATE:
         /* Action replies can list affected IDs, including an empty set. */
         s->scrobble_push_rev++;
@@ -9830,6 +9895,8 @@ mzt_ipc *mzt_ipc_create(void) {
     c->st.volume_percent = 80.0;
     c->st.library_shuffle_percent = 20;
     c->st.radio_shuffle_percent = 80;
+    c->st.scrobble_percent = 50;
+    c->st.scrobble_min_secs = 240;
     c->st.tb_rate = 1.0;
     copy_str(c->st.playback_state, sizeof(c->st.playback_state), "Stopped");
     c->last_slice_offset = 0;
@@ -10057,6 +10124,10 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     interrupt_pending_actions(c);
     c->st.scrobblers_offline = false;
     c->st.scrobblers_offline_known = false;
+    c->st.scrobble_percent = 50;
+    c->st.scrobble_min_secs = 240;
+    c->st.scrobble_threshold_pending = false;
+    c->st.scrobble_threshold_unsupported = false;
     c->st.scrobblers_read = MZT_READ_IDLE;
     c->st.scrobblers_loaded = false;
     c->st.scrobbler_removal_pending = false;
@@ -10296,7 +10367,9 @@ void mzt_ipc_load_demo_fixture(mzt_ipc *c) {
 
     /* Realistic demo fixture for scrobblers and runtime dialogs (zero fake demo-status strings). */
     s->scrobble_percent = 50;
-    s->scrobble_min_secs = 30;
+    s->scrobble_min_secs = 240;
+    s->scrobble_threshold_pending = false;
+    s->scrobble_threshold_unsupported = false;
     if (s->scrobbler_cap < 3U) {
         mzt_scrobbler_dest *ns = (mzt_scrobbler_dest *)realloc(s->scrobblers, 4U * sizeof(*ns));
         if (ns != NULL) {
@@ -13241,6 +13314,57 @@ bool mzt_ipc_toggle_scrobbler(mzt_ipc *c, const char *id) {
 
 bool mzt_ipc_scrobblers_set_offline(mzt_ipc *c, bool offline) {
     return c && set_scrobbler_switch(c, "", offline);
+}
+
+bool mzt_ipc_scrobblers_set_threshold(mzt_ipc *c, int percent, int seconds) {
+    if (c == NULL) return false;
+    if (!scrobble_threshold_valid(percent, seconds)) {
+        scrobbler_switch_error(c, "Scrobble threshold must be 1 to 100% and 1 to 3600 seconds.");
+        ++c->st.state_version;
+        return false;
+    }
+    if (c->st.conn == MZT_CONN_DEMO) {
+        apply_scrobble_threshold(&c->st, percent, seconds);
+        c->st.scrobbler_notice[0] = '\0';
+        c->st.scrobbler_notice_is_error = false;
+        ++c->st.scrobblers_revision;
+        ++c->st.state_version;
+        return true;
+    }
+    if (c->st.conn != MZT_CONN_CONNECTED) {
+        scrobbler_switch_error(c, "Connect to the runtime to edit the scrobble threshold.");
+        ++c->st.state_version;
+        return false;
+    }
+    if (c->st.protocol_version < 2 || c->st.scrobble_threshold_unsupported) {
+        if (c->st.hello_done) {
+            c->st.scrobble_threshold_unsupported = true;
+        }
+        scrobbler_switch_error(c, "This runtime does not support editing the scrobble threshold.");
+        ++c->st.state_version;
+        return false;
+    }
+    char args[128];
+    snprintf(args, sizeof(args), "{\"scrobble_percent\":%d,\"scrobble_min_secs\":%d}", percent, seconds);
+    if (!send_simple_action(c, "scrobblers-set-threshold", args, REQ_SCROBBLER_THRESHOLD)) {
+        scrobbler_switch_error(c, "Could not send the scrobble threshold setting.");
+        ++c->st.state_version;
+        return false;
+    }
+    pending_req *sent = &c->pending[c->pending_count - 1];
+    sent->req_offset = percent;
+    sent->req_limit = seconds;
+    sent->aux_id = c->scrobblers_authority;
+    for (size_t i = 0; i + 1 < c->pending_count; ++i) {
+        if (c->pending[i].kind == REQ_SCROBBLER_THRESHOLD) {
+            c->pending[i].toggle_superseded = true;
+        }
+    }
+    c->st.scrobble_threshold_pending = true;
+    c->st.scrobbler_notice[0] = '\0';
+    c->st.scrobbler_notice_is_error = false;
+    ++c->st.state_version;
+    return true;
 }
 
 void mzt_ipc_apply_track_rating_ex(mzt_ipc *c, const char *path, const char *ext_id,

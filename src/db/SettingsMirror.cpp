@@ -124,6 +124,21 @@ public:
         // Retrying on a timer would hide a persistent storage failure in a loop.
         return ok;
     }
+    bool persistSingle(const QString &key, const QString &value, QString &error)
+    {
+        if (idleCloseTimer) idleCloseTimer->stop();
+        if (!open(error)) {
+            return false;
+        }
+        QHash<QString, std::optional<QString>> single;
+        single.insert(key, value);
+        const bool ok = persist(single, error);
+        if (db.isOpen()) {
+            QReadLocker guard(&state->lock);
+            if (state->pending.isEmpty() && idleCloseTimer) idleCloseTimer->start();
+        }
+        return ok;
+    }
     bool applyPolicy(QString &error)
     {
         if (!db.isOpen()) return true;
@@ -300,6 +315,67 @@ bool SettingsMirror::setSetting(const QString &key, const QString &value)
     }
     emit changed(key, value, false);
     return true;
+}
+
+void SettingsMirror::persistSetting(const QString &key, const QString &value,
+                                    QObject *context, std::function<void(bool, QString)> done)
+{
+    QPointer<QObject> recipient(context ? context : this);
+    QPointer<SettingsMirror> owner(this);
+    if (key.isEmpty()) {
+        if (recipient && done) {
+            QMetaObject::invokeMethod(recipient, [recipient, done = std::move(done)] {
+                if (recipient && done) done(false, QStringLiteral("Setting key is empty."));
+            }, Qt::QueuedConnection);
+        }
+        return;
+    }
+    QWriteLocker guard(&m_impl->state->lock);
+    if (m_impl->state->stopping) {
+        if (recipient && done) {
+            QMetaObject::invokeMethod(recipient, [recipient, done = std::move(done)] {
+                if (recipient && done) done(false, QStringLiteral("Settings store is shutting down."));
+            }, Qt::QueuedConnection);
+        }
+        return;
+    }
+    const auto queuedRevision = m_impl->state->revision;
+    QMetaObject::invokeMethod(m_impl->worker,
+        [worker = m_impl->worker, state = m_impl->state, owner, recipient, key, value, queuedRevision,
+         done = std::move(done)]() mutable {
+            QString error;
+            const bool ok = worker->persistSingle(key, value, error);
+            Async::Revision committedRevision = queuedRevision;
+            if (ok) {
+                QWriteLocker lock(&state->lock);
+                state->values.insert(key, value);
+                if (state->pending.contains(key) && state->revision == queuedRevision) {
+                    state->pending.remove(key);
+                }
+                ++state->revision;
+                committedRevision = state->revision;
+                if (state->pending.isEmpty()) {
+                    state->persisted = committedRevision;
+                }
+            }
+            if (owner) {
+                QMetaObject::invokeMethod(owner, [owner, key, value, committedRevision, ok, error] {
+                    if (!owner) return;
+                    if (ok) {
+                        emit owner->changed(key, value, false);
+                        emit owner->persisted(committedRevision);
+                    } else {
+                        emit owner->writeFailed(committedRevision, error);
+                    }
+                }, Qt::QueuedConnection);
+            }
+            if (recipient && done) {
+                QMetaObject::invokeMethod(recipient, [recipient, ok, error, done = std::move(done)] {
+                    if (recipient && done) done(ok, error);
+                }, Qt::QueuedConnection);
+            }
+        },
+        Qt::QueuedConnection);
 }
 
 bool SettingsMirror::removeSetting(const QString &key)

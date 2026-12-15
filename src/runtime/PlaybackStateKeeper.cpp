@@ -8,7 +8,9 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
+#include <utility>
 
 namespace {
 QString stateName(PlaybackBackend::State state)
@@ -21,6 +23,17 @@ QString stateName(PlaybackBackend::State state)
     case PlaybackBackend::State::Stopped: return QStringLiteral("stopped");
     }
     return QStringLiteral("stopped");
+}
+
+bool parseStrictIntegralRange(const QJsonObject &obj, QLatin1String key, int minVal, int maxVal, int &out)
+{
+    const QJsonValue value = obj.value(key);
+    if (!value.isDouble()) return false;
+    const double number = value.toDouble();
+    if (!std::isfinite(number) || std::floor(number) != number) return false;
+    if (number < static_cast<double>(minVal) || number > static_cast<double>(maxVal)) return false;
+    out = static_cast<int>(number);
+    return true;
 }
 }
 
@@ -107,6 +120,20 @@ void PlaybackStateKeeper::schedule(bool immediate, int delayMs)
     }
 }
 
+std::optional<ListenTracker::ResumeState> PlaybackStateKeeper::takeRestoredListenState(const Track &track)
+{
+    if (!m_settledListenState || m_settledListenTrack != track.path) {
+        return std::nullopt;
+    }
+    if (!m_settledListenOccurrence.isEmpty() && !track.queueOccurrenceId.isEmpty()
+        && m_settledListenOccurrence != track.queueOccurrenceId) {
+        return std::nullopt;
+    }
+    m_settledListenTrack.clear();
+    m_settledListenOccurrence.clear();
+    return std::exchange(m_settledListenState, std::nullopt);
+}
+
 void PlaybackStateKeeper::save(bool force)
 {
     if (!m_restored || m_stopping || (!m_savePosition && !m_restoreState)) return;
@@ -115,11 +142,34 @@ void PlaybackStateKeeper::save(bool force)
     const QString name = m_resume ? (m_resume->playing ? QStringLiteral("playing") : QStringLiteral("paused"))
                                  : stateName(m_backend.state());
     const QString track = m_resume ? m_resume->path : m_player.currentTrack().path;
-    if (!force && std::llabs(position - m_lastPosition) < 5000 && name == m_lastState && track == m_lastTrack) return;
+    std::optional<ListenTracker::ResumeState> listenState;
+    if (m_savePosition) {
+        if (m_resume) {
+            listenState = m_resume->listenState;
+        } else if (m_listenTracker && m_listenTracker->isTrackingTrack(m_player.currentTrack())) {
+            listenState = ListenTracker::ResumeState{
+                m_listenTracker->isListenReached(),
+                m_listenTracker->activePolicy(),
+            };
+        }
+    }
+    const bool listenReached = listenState ? listenState->alreadyReached : false;
+    const std::optional<ListenTracker::Policy> listenPolicy = listenState ? listenState->policy : std::nullopt;
+    if (!force && std::llabs(position - m_lastPosition) < 5000 && name == m_lastState && track == m_lastTrack
+        && listenReached == m_lastListenReached && listenPolicy == m_lastListenPolicy) {
+        return;
+    }
     QJsonObject root{{QStringLiteral("queueIndex"), m_resume ? m_resume->index : m_player.queueIndex()},
                      {QStringLiteral("trackPath"), track},
                      {QStringLiteral("positionMs"), QString::number(position)},
                      {QStringLiteral("state"), name}};
+    if (listenState) {
+        root.insert(QStringLiteral("listenReached"), listenState->alreadyReached);
+        if (listenState->policy && listenState->policy->isValid()) {
+            root.insert(QStringLiteral("listenPolicyPercent"), listenState->policy->percent);
+            root.insert(QStringLiteral("listenPolicyMinSecs"), listenState->policy->minSecs);
+        }
+    }
     m_queue.scheduleQueueStateSave(true);
     auto saved = QJsonDocument::fromJson(m_state.setting(QStringLiteral("playback.state")).toUtf8()).object();
     saved.remove(QStringLiteral("savedAt"));
@@ -132,6 +182,8 @@ void PlaybackStateKeeper::save(bool force)
     m_lastPosition = position;
     m_lastState = name;
     m_lastTrack = track;
+    m_lastListenReached = listenReached;
+    m_lastListenPolicy = listenPolicy;
 }
 
 void PlaybackStateKeeper::restore()
@@ -146,7 +198,26 @@ void PlaybackStateKeeper::restore()
     if (index < 0 || index >= m_player.queue().size() || path.isEmpty() || m_player.queue().at(index).path != path
         || (state != QStringLiteral("playing") && state != QStringLiteral("paused"))) return;
     const bool playing = state == QStringLiteral("playing") && !m_player.queue().at(index).hasServiceSource();
-    resumeAt(index, root.value(QStringLiteral("positionMs")).toString().toLongLong(), playing);
+    std::optional<ListenTracker::ResumeState> listenState;
+    const QJsonValue reachedVal = root.value(QStringLiteral("listenReached"));
+    int savedPct = 0;
+    int savedSecs = 0;
+    const bool hasPolicy = parseStrictIntegralRange(root, QLatin1String("listenPolicyPercent"),
+                                                    ListenTracker::Policy::kMinPercent,
+                                                    ListenTracker::Policy::kMaxPercent, savedPct)
+        && parseStrictIntegralRange(root, QLatin1String("listenPolicyMinSecs"),
+                                    ListenTracker::Policy::kMinSeconds,
+                                    ListenTracker::Policy::kMaxSeconds, savedSecs);
+    if (reachedVal.isBool() || hasPolicy) {
+        ListenTracker::ResumeState parsed;
+        parsed.alreadyReached = reachedVal.isBool() && reachedVal.toBool();
+        if (hasPolicy) {
+            parsed.policy = ListenTracker::Policy{savedPct, savedSecs};
+        }
+        listenState = parsed;
+    }
+    resumeAtWithListenState(index, root.value(QStringLiteral("positionMs")).toString().toLongLong(),
+                            playing, 250, listenState);
 }
 
 void PlaybackStateKeeper::invalidateResume() { ++m_resumeGeneration; m_resume.reset(); }
@@ -167,11 +238,17 @@ bool PlaybackStateKeeper::resumeOccurrenceStillActive() const
 
 void PlaybackStateKeeper::resumeAt(int queueIndex, qint64 positionMs, bool playing, int settleDelayMs)
 {
+    resumeAtWithListenState(queueIndex, positionMs, playing, settleDelayMs, std::nullopt);
+}
+
+void PlaybackStateKeeper::resumeAtWithListenState(int queueIndex, qint64 positionMs, bool playing, int settleDelayMs,
+                                                  std::optional<ListenTracker::ResumeState> listenState)
+{
     if (m_stopping || queueIndex < 0 || queueIndex >= m_player.queue().size()) return;
     const quint64 generation = ++m_resumeGeneration;
     const Track &row = m_player.queue().at(queueIndex);
     m_resume = ResumeIntent{queueIndex, row.path, row.queueOccurrenceId, positionMs, playing, settleDelayMs,
-                            generation, ResumePhase::PendingStart};
+                            generation, ResumePhase::PendingStart, listenState};
     m_issuingResume = true;
     if (row.hasServiceSource() && !playing) m_player.restoreServicePaused(queueIndex, positionMs);
     else m_player.playAt(queueIndex, false, !playing);
@@ -198,7 +275,14 @@ void PlaybackStateKeeper::settleResume(const ResumeIntent &intent)
             emit positionRestored(settled.positionMs);
         }
         const bool actuallyPlaying = settled.playing && m_backend.state() == PlaybackBackend::State::Playing;
-        emit resumeScrobblers(m_player.currentTrack(), std::max<qint64>(0, settled.positionMs), actuallyPlaying);
+        const Track current = m_player.currentTrack();
+        m_settledListenTrack = current.path;
+        m_settledListenOccurrence = current.queueOccurrenceId;
+        m_settledListenState = settled.listenState;
+        emit resumeScrobblers(current, std::max<qint64>(0, settled.positionMs), actuallyPlaying);
+        m_settledListenState.reset();
+        m_settledListenTrack.clear();
+        m_settledListenOccurrence.clear();
         const bool restored = actuallyPlaying || (!settled.playing && m_backend.state() == PlaybackBackend::State::Paused);
         emit resumeSettled(restored, settled.path);
         save(true);

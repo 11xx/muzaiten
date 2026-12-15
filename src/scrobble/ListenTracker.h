@@ -4,27 +4,75 @@
 
 #include <QElapsedTimer>
 #include <QObject>
+#include <QString>
 #include <QTimer>
 
+#include <optional>
+
 // The single listen-progress engine: watches playback and decides when the
-// current track counts as "listened" (half the duration, capped at 4 minutes —
-// the Last.fm/ListenBrainz rule). Runs always, regardless of any scrobbling
-// service being enabled, so the local listen history never has gaps. Emits
-// listenReached() exactly once per track start, timestamped to the second
-// playback began.
+// current track counts as "listened" (configurable percentage of duration,
+// capped at a configurable number of seconds; default min(50%, 240 s), with
+// unknown duration falling back to the seconds cap). Each play freezes the
+// active policy at track start across duration updates; policy edits take
+// effect on the next track. Runs always, regardless of any scrobbling service
+// being enabled, so local listen history never has gaps. Emits listenReached()
+// at most once per play, timestamped to the second playback began.
 class ListenTracker final : public QObject {
     Q_OBJECT
 
 public:
+    struct Policy {
+        static constexpr int kDefaultPercent = 50;
+        static constexpr int kDefaultMinSecs = 240;
+        static constexpr int kMinPercent = 1;
+        static constexpr int kMaxPercent = 100;
+        static constexpr int kMinSeconds = 1;
+        static constexpr int kMaxSeconds = 3600;
+
+        int percent = kDefaultPercent;
+        int minSecs = kDefaultMinSecs;
+
+        constexpr bool isValid() const noexcept
+        {
+            return percent >= kMinPercent && percent <= kMaxPercent
+                && minSecs >= kMinSeconds && minSecs <= kMaxSeconds;
+        }
+        constexpr bool operator==(const Policy &) const = default;
+    };
+
+    struct ResumeState {
+        bool alreadyReached = false;
+        std::optional<Policy> policy;
+    };
+
     explicit ListenTracker(QObject *parent = nullptr);
+
+    static QString thresholdSettingKey();
+    static std::optional<Policy> policyFromJson(const QString &json);
+    static QString policyToJson(Policy policy);
+    static Policy loadPolicy(const QString &json);
+    static qint64 requiredListenMs(qint64 durationMs, Policy policy) noexcept;
+
+    Policy policy() const noexcept { return m_policy; }
+    Policy activePolicy() const noexcept { return m_activePolicy; }
+    bool setPolicy(Policy policy);
+    bool setThreshold(int percent, int minSecs);
+
+    bool hasCurrentTrack() const noexcept { return m_hasCurrentTrack; }
+    bool isListenReached() const noexcept { return m_listenReached; }
+    bool isTrackingTrack(const Track &track) const;
+    qint64 currentRequiredListenMs() const noexcept { return m_requiredMs; }
 
 public slots:
     void trackStarted(const Track &track);
     // Resume an already-in-progress listen (e.g. playback restored with a
-    // non-zero position). elapsedMs is how much of this track has already been
-    // played; playing is the current play/pause state. A listen that already
+    // non-zero position or continued across an output switch). elapsedMs is how
+    // much of this track has already been played; playing is the current
+    // play/pause state. Preserves the active play's frozen policy and reached
+    // state when resuming the currently tracked play; a listen that already
     // crossed the threshold is assumed recorded by the prior session.
     void resumeTrack(const Track &track, qint64 elapsedMs, bool playing);
+    void resumeTrack(const Track &track, qint64 elapsedMs, bool playing, const ResumeState &state);
     void playbackStateChanged(bool playing);
     void updateDuration(qint64 durationMs, bool accountProvenance = false,
                         const QString &supplierExtension = {}, const QString &supplierAccount = {});
@@ -34,10 +82,12 @@ signals:
     void listenReached(Track track, qint64 startedAtSecs);
 
 private:
-    qint64 requiredListenMs(const Track &track) const;
+    qint64 requiredListenMs(const Track &track, Policy policy) const;
     qint64 playedMs() const;
 
     QTimer *m_progressTimer = nullptr;
+    Policy m_policy;
+    Policy m_activePolicy;
     Track m_currentTrack;
     bool m_hasCurrentTrack = false;
     bool m_playing = false;

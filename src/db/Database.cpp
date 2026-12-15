@@ -2674,6 +2674,18 @@ bool Database::setSetting(const QString &key, const QString &value)
     return m_settingsMirror && m_settingsMirror->setSetting(key, value);
 }
 
+void Database::persistSetting(const QString &key, const QString &value,
+                              QObject *context, std::function<void(bool, QString)> done)
+{
+    if (!m_settingsMirror) {
+        if (done) {
+            done(false, QStringLiteral("Settings store is unavailable."));
+        }
+        return;
+    }
+    m_settingsMirror->persistSetting(key, value, context, std::move(done));
+}
+
 bool Database::removeSetting(const QString &key)
 {
     return m_settingsMirror && m_settingsMirror->removeSetting(key);

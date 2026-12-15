@@ -946,7 +946,7 @@ muzaiten-umber --demo-fixture --view queue --wait-vulkan --capture queue.png --d
 
 On handshake, `hello` and `runtime-info` advertise `protocol_version: 2` and `v2_capabilities`:
 
-`library`, `search`, `artwork`, `playlists`, `files`, `history`, `history-local-scrobbles`, `scrobble`, `ratings`, `extensions-catalogue`, `radio`, `timebase`.
+`library`, `search`, `artwork`, `playlists`, `files`, `history`, `history-local-scrobbles`, `scrobble`, `scrobble-threshold`, `ratings`, `extensions-catalogue`, `radio`, `timebase`.
 
 Clients subscribe to push deltas across 11 domains via `subscribe`:
 
@@ -1053,7 +1053,7 @@ for the visible items.
 | Queue & transport extras | `queue-play-next`, `queue-deduplicate`, `queue-collapse-play-next`, `queue-set-autoplay`, `queue-set-autoplay-source`, `queue-set-live-mirror`, `queue-load-more`, `queue-playlist-diff`, `queue-playlist-sync`, `stop-after-set`, `shuffle-percent` (alongside v1 transport, `queue`, `queue-slice`, `repeat`, `shuffle`, `undo`/`redo`) |
 | Playlists & queue snapshots | `playlists-list`, `playlist-tracks`, `playlist-create`, `playlist-rename`, `playlist-delete`, `playlist-edit-comment`, `playlist-add-items`, `playlist-remove-items`, `playlist-reorder-items`, `playlist-move-items`, `playlist-insert-items`, `playlist-play`, `playlist-enqueue`, `queue-snapshots-list`, `queue-snapshot-tracks`, `queue-snapshot-restore`, `queue-snapshot-save-as`, `queue-snapshots-remove` |
 | Files | `files-roots`, `files-list`, `files-import-directory` |
-| History & scrobblers | `history-list`, `history-stats`, `history-scrobble-selected`, `history-forget-behavior`, `scrobblers-status`, `scrobblers-set-offline`, `scrobbler-remove`, `scrobbler-retry-pending`, `scrobbler-clear-backlog` |
+| History & scrobblers | `history-list`, `history-stats`, `history-scrobble-selected`, `history-forget-behavior`, `scrobblers-status`, `scrobblers-set-offline`, `scrobblers-set-threshold`, `scrobbler-remove`, `scrobbler-retry-pending`, `scrobbler-clear-backlog` |
 | Legacy settings export | `ui-legacy-settings-export` (read-only snapshot of Qt `state.sqlite` keybind and view settings for one-time client migration) |
 | Ratings & track flags | `rate-album`, `track-flags-get`, `track-flags-set` (alongside `rate` and track preferences) |
 | Extensions catalogue, sign-in, vault & preferences | `extension-catalogue-open`, `extension-catalogue-browse`, `extension-catalogue-search`, `extension-catalogue-detail`, `extension-catalogue-close`, `extension-catalogue-action`, `extension-catalogue-direct-action`, `extension-accounts-list`, `extension-account-switch`, `extension-signin-begin`, `extension-signin-view`, `extension-signin-answer`, `extension-signin-launch`, `extension-signin-cancel`, `extension-vault-status`, `extension-vault-select-backend`, `extension-vault-open`, `extension-vault-lock`, `extension-settings-get`, `extension-settings-set` |
@@ -1092,5 +1092,20 @@ with no enabled server fails before dispatch. The response echoes the distinct
 acknowledges a retry request. Each worker checks its credentials and any
 upload in progress. A `scrobble` event with the `backlog` key signals a change
 in delivery state. Read `scrobblers-status` for updated counts.
+
+`scrobblers-set-threshold` is an administrative command (advertised via the
+`scrobble-threshold` capability in `v2_capabilities`) that updates the listen
+threshold policy used by `ListenTracker`. Send integral `scrobble_percent`
+(`1` to `100`) and `scrobble_min_secs` (`1` to `3600`). A track counts as
+listened once playback reaches `min(duration * scrobble_percent / 100, scrobble_min_secs)`
+(default `50%` and `240` seconds; tracks with unknown duration fall back to
+`scrobble_min_secs`). Invalid values or storage persistence failures reject the
+request without mutating the active policy. Each play freezes the policy active
+when it starts across duration updates and resumes, so edits apply starting on
+the next track without duplicating resumed listens or reinterpreting historical
+listens and delivery backlogs. Successful writes publish a `scrobble` domain
+event with the `threshold` key carrying the updated `scrobble_percent` and
+`scrobble_min_secs`, which are also echoed in the reply and in
+`scrobblers-status`.
 
 See [CLI reference](cli.md) for managing `muzaiten-runtime` from the command line (`muzaiten runtime start|status|stop`) and [Runtime state and paths](state-and-paths.md) for the complete directory layout.

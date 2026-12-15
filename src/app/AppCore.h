@@ -13,6 +13,7 @@
 #include "reco/RadioProfile.h"
 #include "reco/TrackScorer.h"
 #include "runtime/PlaybackSources.h"
+#include "scrobble/ListenTracker.h"
 #include "scrobble/ScrobbleBackfill.h"
 #include "scrobble/ScrobbleDestination.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
@@ -48,7 +49,6 @@ namespace LegacySource { class ProfileLease; }
 class LastFmScrobbler;
 class ListenBrainzHub;
 class ListenHistoryStore;
-class ListenTracker;
 class PlayEventRecorder;
 class MprisService;
 class PlaybackBackend;
@@ -450,6 +450,9 @@ public:
     // the feature store's writer lock.
     bool featureIndexMaintenanceRunning() const;
     bool scrobbleOffline() const;
+    ListenTracker::Policy scrobbleThreshold() const;
+    void persistScrobbleThreshold(ListenTracker::Policy policy, QObject *context,
+                                  std::function<void(bool, QString)> done);
     bool isQuitting() const;
 
 
@@ -1000,6 +1003,7 @@ private:
     bool m_shutdownStarted = false;
     PlaybackProfile m_activePlaybackProfile;
     QString m_playbackProfileSaveError;
+    ListenTracker::Policy m_scrobbleThreshold;
     ListenTracker    *m_listenTracker = nullptr;
     PlayEventRecorder *m_playEventRecorder = nullptr;
     ListenBrainzHub  *m_listenBrainzHub = nullptr;

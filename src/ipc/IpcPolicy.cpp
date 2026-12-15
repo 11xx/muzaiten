@@ -306,6 +306,7 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
     if (command == QLatin1String("runtime-shutdown")
         || command == QLatin1String("artwork-cache-set-budget")
         || command == QLatin1String("artwork-cache-clear")
+        || command == QLatin1String("scrobblers-set-threshold")
         || command == QLatin1String("scrobbler-set-enabled")
         || command == QLatin1String("scrobbler-add")
         || command == QLatin1String("scrobbler-remove")
