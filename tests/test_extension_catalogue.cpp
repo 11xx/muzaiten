@@ -7894,6 +7894,8 @@ for raw in sys.stdin:
             "DROP TRIGGER IF EXISTS ops_file_summary_pending_summary_ins;"
             "DROP TRIGGER IF EXISTS ops_file_summary_pending_summary_upd;"
             "DROP TRIGGER IF EXISTS ops_file_summary_pending_summary_del;"
+            "DROP TABLE IF EXISTS ops_observation_identity_conversion;"
+            "DROP TABLE IF EXISTS ops_observation_identity_v29_retired;"
             "DROP TABLE IF EXISTS ops_file_summary_pending;"
             "DROP TABLE ops_observation_identity_v29;"
             "DROP TABLE ops_local_credit_artist;"
@@ -18058,6 +18060,306 @@ for raw in sys.stdin:
         QCOMPARE(ref, u"ytimg-hq-2"_s);
         QCOMPARE(provisional, true);
         QCOMPARE(dead, false);
+    }
+
+    void promotedPublicPairPreservesPinnedOwnerKeyEnrichmentAndQueueBoundTo()
+    {
+        QTemporaryDir stateRoot;
+        QVERIFY(stateRoot.isValid());
+        const auto previousRoot = qgetenv("MUZAITEN_STATE_ROOT");
+        const auto resetEnv = qScopeGuard([&] {
+            if (previousRoot.isEmpty()) qunsetenv("MUZAITEN_STATE_ROOT");
+            else qputenv("MUZAITEN_STATE_ROOT", previousRoot);
+        });
+        qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(stateRoot.path()));
+
+        const QString extId = u"example.r7.siblings"_s;
+        const QString extDir = stateRoot.filePath(u"data/extensions"_s);
+        const QString resolveLog = stateRoot.filePath(u"r7_resolves.jsonl"_s);
+        QVERIFY(writeAccountRoutingHelper(stateRoot, extId, extDir, resolveLog, /*connected=*/true));
+        {
+            QFile mf(QDir(extDir).filePath(extId + u".extension.json"_s));
+            QVERIFY(mf.open(QIODevice::ReadWrite));
+            auto obj = QJsonDocument::fromJson(mf.readAll()).object();
+            obj.insert(u"services"_s, QJsonArray{u"youtube-music"_s, u"youtube"_s});
+            obj.insert(u"service_items"_s, QJsonObject{{u"recording"_s, QJsonObject{
+                {u"service"_s, u"youtube"_s}, {u"item"_s, u"video"_s}, {u"playable"_s, true}}}});
+            const auto encoded = QJsonDocument(obj).toJson(QJsonDocument::Compact);
+            QVERIFY(mf.resize(0) && mf.seek(0) && mf.write(encoded) == encoded.size());
+        }
+
+        const auto stores = StoreGeneration::select();
+        const auto gen = domain::GenerationId::mint();
+        const auto corePath = domain::CorePath::checked(stores.profile(), gen);
+        const auto historyPath = domain::HistoryPath::checked(stores.profile(), gen);
+        QVERIFY(corePath && historyPath);
+
+        const std::string keyVid = "R7SibVid001";
+        const auto connCore = md::TypeId::mint("connection").format();
+        const std::string recOld = md::TypeId::mint("recording").format();
+        const std::string lstOld = md::TypeId::mint("listing").format();
+        const std::string recPub = md::TypeId::mint("recording").format();
+        const std::string lstPub = md::TypeId::mint("listing").format();
+        const auto nowMs = static_cast<std::int64_t>(QDateTime::currentMSecsSinceEpoch());
+
+        {
+            std::optional<domain::CoreResult<void>> ready;
+            domain::DomainCoordinator owner(*historyPath, domain::DomainOpen::InitializePair,
+                [&](auto r) { ready = std::move(r); });
+            QVERIFY(QTest::qWaitFor([&] { return ready.has_value(); }) && *ready);
+            const auto snap = domain::CoreStore::open(*corePath);
+            QVERIFY(snap && snap->installation());
+            const std::string writerOrigin = snap->installation()->writerOrigin;
+
+            auto makeAnchor = [](std::string_view id) {
+                auto m = md::object();
+                md::setMember(m, "id", md::stringValue(id));
+                return md::encodeRecord(m);
+            };
+            auto makeListing = [](std::string_view id, std::string_view svc, std::string_view key,
+                                  std::string_view scope, std::string_view inst = {}) {
+                auto m = md::object();
+                md::setMember(m, "id", md::stringValue(id));
+                md::setMember(m, "service", md::stringValue(svc));
+                md::setMember(m, "key", md::stringValue(key));
+                md::setMember(m, "scope", md::stringValue(scope));
+                if (!inst.empty()) md::setMember(m, "instance", md::stringValue(inst));
+                return md::encodeRecord(m);
+            };
+            auto makeLink = [&](std::string_view from, std::string_view rel, std::string_view to,
+                                std::string_view privDerived = {}) {
+                auto m = md::object();
+                md::setMember(m, "id", md::stringValue(md::TypeId::mint("link").format()));
+                md::setMember(m, "origin", md::stringValue(writerOrigin));
+                md::setMember(m, "at", md::Value{static_cast<std::uint64_t>(nowMs)});
+                md::setMember(m, "supersedes", md::Value{md::Value::Array{}});
+                md::setMember(m, "from", md::stringValue(from));
+                md::setMember(m, "relation", md::stringValue(rel));
+                md::setMember(m, "to", md::stringValue(to));
+                md::setMember(m, "state", md::stringValue("accepted"));
+                md::setMember(m, "rule", md::stringValue("org.muzaiten.s1-identity-conversion/1"));
+                if (!privDerived.empty()) {
+                    md::setMember(m, "sensitivity", md::stringValue("private-derived"));
+                    md::setMember(m, "private_derived", md::stringValue(privDerived));
+                }
+                return md::encodeRecord(m);
+            };
+
+            const std::string recLo = std::min(recOld, recPub);
+            const std::string recHi = std::max(recOld, recPub);
+            const std::string lstLo = std::min(lstOld, lstPub);
+            const std::string lstHi = std::max(lstOld, lstPub);
+
+            domain::AdmitCatalogue batch;
+            batch.origin = writerOrigin;
+            batch.carrier = md::Carrier::Mhm;
+            auto connectionRecord = md::object();
+            md::setMember(connectionRecord, "id", md::stringValue(connCore));
+            md::setMember(connectionRecord, "service", md::stringValue("youtube-music"));
+            batch.records = {
+                {md::RecordKind::Connection, md::encodeRecord(connectionRecord)},
+                {md::RecordKind::Recording, makeAnchor(recOld)},
+                {md::RecordKind::Recording, makeAnchor(recPub)},
+                {md::RecordKind::Listing, makeListing(lstOld, extId.toStdString(), keyVid, "account",
+                                                      (extId + u"/media/recording/recording"_s).toStdString())},
+                {md::RecordKind::Listing, makeListing(lstPub, "youtube-music", keyVid, "public")},
+                {md::RecordKind::Link, makeLink(lstPub, "listing-of", recPub)},
+                {md::RecordKind::Link, makeLink(recLo, "same-as", recHi)},
+                {md::RecordKind::Link, makeLink(lstLo, "same-as", lstHi, lstOld)},
+            };
+            std::optional<domain::CoreResult<domain::CoreCommandOutcome>> admitted;
+            QVERIFY(owner.submit(this, domain::CoreCommand{"r7-sib-seed", std::move(batch), {}},
+                [&](auto r) { admitted = std::move(r); }).has_value());
+            QVERIFY(QTest::qWaitFor([&] { return admitted.has_value(); }) && *admitted);
+            bool closed = false;
+            owner.close([&] { closed = true; });
+            QVERIFY(QTest::qWaitFor([&] { return closed; }));
+        }
+
+        // Seed promoted scope=0 coordinates with legacy scope=1 retired, as after offline conversion apply.
+        {
+            sqlite3 *db = nullptr;
+            QCOMPARE(sqlite3_open_v2(QFile::encodeName(corePath->filePath()).constData(), &db, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+            const auto closeDb = qScopeGuard([&] { sqlite3_close(db); });
+            const QString sql = QStringLiteral(
+                "INSERT INTO ops_observation_identity VALUES(0,'','','youtube','video','%1','recording','%2');"
+                "INSERT INTO ops_observation_identity VALUES(0,'','','youtube-music','video','%1','listing','%3');"
+                "INSERT INTO ops_observation_identity_v29 VALUES('%4','media','%4','recording','%1',1,'recording','%5');"
+                "INSERT INTO ops_observation_identity_v29 VALUES('%4','media','%4','recording','%1',1,'listing','%6');"
+                "INSERT INTO ops_observation_identity_v29_retired VALUES('%4','media','%4','recording','%1',1,'recording');"
+                "INSERT INTO ops_observation_identity_v29_retired VALUES('%4','media','%4','recording','%1',1,'listing');")
+                .arg(QString::fromStdString(keyVid), QString::fromStdString(recPub), QString::fromStdString(lstPub),
+                     extId, QString::fromStdString(recOld), QString::fromStdString(lstOld));
+            char *err = nullptr;
+            const int rc = sqlite3_exec(db, sql.toUtf8().constData(), nullptr, nullptr, &err);
+            const QString msg = err ? QString::fromUtf8(err) : QString{};
+            if (err) sqlite3_free(err);
+            QVERIFY2(rc == SQLITE_OK, qPrintable(msg));
+        }
+
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start({}, 10000, &gen), qPrintable(runtime.startupError()));
+        auto &app = runtime.core();
+        auto &host = *app.extensionHost();
+        auto &player = *app.player();
+        QVERIFY(QTest::qWaitFor([&] {
+            return host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool();
+        }));
+        QVERIFY2(host.setEnabled(extId, true), qPrintable(host.lastError()));
+        QVERIFY(host.handleIpc(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+        QString connA;
+        QVERIFY(QTest::qWaitFor([&] { connA = host.activeConnectionId(extId); return !connA.isEmpty(); }));
+
+        const QString sharedUri = MediaRef{extId, QString::fromStdString(keyVid)}.toUri();
+
+        // 1. AppCore::admitExtensionTracks (attachExisting): with both a pinned account row (row 0) and a
+        //    Public row (row 1) on the same URI, resolving the pinned track through scope=0 patches only
+        //    the pinned account row and never flips the patch owner key to Public.
+        Track pinnedRow;
+        pinnedRow.path = sharedUri;
+        pinnedRow.extensionConnectionId = connA;
+        pinnedRow.title = u"Pinned Row"_s;
+
+        Track pubRow;
+        pubRow.path = sharedUri;
+        pubRow.title = u"Public Row"_s;
+        pubRow.extensionListing = TrackListingIdentity{
+            .service = u"youtube-music"_s, .key = QString::fromStdString(keyVid),
+            .ownerExtension = {}, .ownerAccount = {}, .instance = {}, .accountScoped = false,
+        };
+
+        player.resetQueue({pinnedRow, pubRow});
+        {
+            std::optional<AppCore::LocalFileAdmissionResult> res;
+            app.admitExtensionTracks(&app, {pinnedRow}, [&](auto r) { res = std::move(r); });
+            QVERIFY(QTest::qWaitFor([&] { return res.has_value(); }));
+            QVERIFY(res->items.size() == 1 && res->items.first().track.has_value());
+            QCOMPARE(res->items.first().track->localCatalogue->recording, QString::fromStdString(recPub));
+            QCOMPARE(res->items.first().track->extensionListingId, QString::fromStdString(lstPub));
+        }
+        // Row 0 (Account(connA)) was patched; Row 1 (Public) stayed completely untouched.
+        QVERIFY(player.queue().at(0).localCatalogue.has_value());
+        QCOMPARE(player.queue().at(0).localCatalogue->recording, QString::fromStdString(recPub));
+        QCOMPARE(player.queue().at(0).extensionListingId, QString::fromStdString(lstPub));
+        QVERIFY(!player.queue().at(1).localCatalogue.has_value());
+        QVERIFY(player.queue().at(1).extensionListingId.isEmpty());
+
+        // 2. QueueSession persistence (playlistMirrorInputs): persisting a pinned row holding promoted public
+        //    lstPub must preserve BOTH bound_to and the held connection pin, and reloading through
+        //    LibraryReader must enforce that pin rather than routing on the active account.
+        Track pinnedWithPubListing = player.queue().at(0);
+        pinnedWithPubListing.extensionConnectionId = QString::fromStdString(connCore);
+        pinnedWithPubListing.extensionListingId = QString::fromStdString(lstPub);
+        QVERIFY(app.queueSession()->forkQueueAsNewPlaylist(u"R7 Promoted Pin Playlist"_s, {pinnedWithPubListing}));
+        std::string createdPlId;
+        QVERIFY(QTest::qWaitFor([&] {
+            const auto core = domain::CoreStore::open(*corePath);
+            if (!core) return false;
+            const auto pls = core->playlists();
+            if (!pls) return false;
+            for (const auto &pl : *pls) {
+                if (md::textMember(pl.header, "name") == "R7 Promoted Pin Playlist") {
+                    createdPlId = std::string(md::textMember(pl.header, "playlist"));
+                    return true;
+                }
+            }
+            return false;
+        }, 5000));
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto rows = core->playlistOccurrences(createdPlId);
+            QVERIFY(rows && rows->size() == 1);
+            QCOMPARE(std::string(md::textMember(rows->front().body, "bound_to")), lstPub);
+            const auto heldConnection = core->find(connCore);
+            QVERIFY(heldConnection && *heldConnection && (*heldConnection)->kind == "connection");
+            QCOMPARE(std::string(md::textMember(rows->front().body, "connection")), connCore);
+        }
+        {
+            // Reloading the pinned playlist through LibraryReader enforces the saved connCore pin:
+            // because the currently signed-in account is connA (not connCore), routing refuses with
+            // AccountNotSignedIn rather than falling back to connA.
+            const StoreFile libFile = StoreFixtureFile::at(stateRoot.filePath(u"r7-pin-lib.sqlite"_s));
+            {
+                Database initDb(u"r7-pin-lib-init"_s);
+                QVERIFY(initDb.open(libFile.path()));
+            }
+            LibraryReader::Paths paths{libFile, {}, {}, {}};
+            LibraryReader reader(paths, std::make_shared<const domain::CorePath>(*corePath), nullptr);
+            const auto closeReader = qScopeGuard([&] {
+                bool stopped = false;
+                QObject ctx;
+                QObject::connect(&reader, &LibraryReader::stopped, &ctx, [&] { stopped = true; });
+                reader.stop();
+                (void)QTest::qWaitFor([&] { return stopped; }, 5000);
+            });
+            reader.setServiceRouting(host.serviceRouting());
+            QObject reqCtx;
+            std::optional<Async::Result<LibraryReader::PlaylistSnapshot>> snap;
+            reader.corePlaylists(&reqCtx, 1, QString::fromStdString(createdPlId), true,
+                [&](Async::Result<LibraryReader::PlaylistSnapshot> r) { snap = std::move(r); });
+            QVERIFY(QTest::qWaitFor([&] { return snap.has_value(); }, 5000));
+            QVERIFY2(snap->ok() && snap->value.has_value(),
+                qPrintable(snap->error.code + u": "_s + snap->error.message));
+            const auto items = snap->value->items.value(QString::fromStdString(createdPlId));
+            QCOMPARE(items.size(), 1);
+            QVERIFY(items.first().trackPath.isEmpty());
+            QCOMPARE(items.first().routeIssue.kind, ListingRouteFailure::Kind::AccountNotSignedIn);
+            QVERIFY(!snap->value->tracks.contains(items.first().occurrenceId));
+        }
+
+        // 3. AppCore::enrichExtensionTrackObservation: with a pinned row holding legacy (recOld, lstOld)
+        //    same-as promoted (recPub, lstPub) beside an unbound Public row, enrichment must:
+        //    (a) keep the pinned account owner key (patching row 0 and never patching the Public row),
+        //    (b) never write account private-metadata/1 onto a promoted public recording,
+        //    (c) mint zero new recordings, listings, or scope=1 observation coordinates.
+        const auto queryCount = [&](const char *sql) -> qint64 {
+            sqlite3 *db = nullptr;
+            if (sqlite3_open_v2(QFile::encodeName(corePath->filePath()).constData(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK)
+                return -1;
+            const auto closeDb = qScopeGuard([&] { sqlite3_close(db); });
+            sqlite3_stmt *stmt = nullptr;
+            if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) return -1;
+            const auto fin = qScopeGuard([&] { sqlite3_finalize(stmt); });
+            return sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int64(stmt, 0) : -1;
+        };
+
+        const qint64 evBefore = queryCount("SELECT count(*) FROM evidence WHERE kind='private-metadata/1'");
+        const qint64 recBefore = queryCount("SELECT count(*) FROM entity WHERE kind='recording'");
+        const qint64 lstBefore = queryCount("SELECT count(*) FROM entity WHERE kind='listing'");
+        const qint64 obsBefore = queryCount("SELECT count(*) FROM ops_observation_identity");
+
+        Track enrichRow;
+        enrichRow.path = sharedUri;
+        enrichRow.extensionConnectionId = connA;
+        enrichRow.title = u"Enriched Title After Conversion"_s;
+        enrichRow.durationMs = 212000;
+        enrichRow.localCatalogue = LocalCatalogueIdentity{};
+        enrichRow.localCatalogue->recording = QString::fromStdString(recOld);
+        enrichRow.localCatalogue->observedRecording = QString::fromStdString(recOld);
+        enrichRow.localCatalogue->canonicalRecording = QString::fromStdString(recPub);
+        enrichRow.extensionListingId = QString::fromStdString(lstOld);
+
+        Track unboundPinned;
+        unboundPinned.path = sharedUri;
+        unboundPinned.extensionConnectionId = connA;
+        unboundPinned.title = u"Enriched Title After Conversion"_s;
+        player.resetQueue({unboundPinned, pubRow});
+        emit player.extensionTrackMetadataBackfilled(enrichRow);
+
+        QVERIFY(QTest::qWaitFor([&] {
+            return player.queue().at(0).localCatalogue.has_value();
+        }, 5000));
+        // Public row (row 1) stayed unpatched; pinned row (row 0) received the patched identity.
+        QVERIFY(!player.queue().at(1).localCatalogue.has_value());
+        QVERIFY(player.queue().at(1).extensionListingId.isEmpty());
+        QCOMPARE(player.queue().at(0).localCatalogue->recording, QString::fromStdString(recPub));
+        QCOMPARE(player.queue().at(0).extensionListingId, QString::fromStdString(lstPub));
+        QCOMPARE(queryCount("SELECT count(*) FROM evidence WHERE kind='private-metadata/1'"), evBefore);
+        QCOMPARE(queryCount("SELECT count(*) FROM entity WHERE kind='recording'"), recBefore);
+        QCOMPARE(queryCount("SELECT count(*) FROM entity WHERE kind='listing'"), lstBefore);
+        QCOMPARE(queryCount("SELECT count(*) FROM ops_observation_identity"), obsBefore);
+        QVERIFY(runtime.shutdown());
     }
 };
 
