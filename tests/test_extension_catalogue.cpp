@@ -7856,7 +7856,7 @@ for raw in sys.stdin:
                 domain::EditAnnotation{listenerId, recColRec, static_cast<std::int64_t>(nowMs), domain::RatingEdit{90U}}, {}},
                 [&](auto r) { rated = std::move(r); }).has_value());
             QVERIFY(QTest::qWaitFor([&] { return rated.has_value(); }));
-            QVERIFY2(*rated, rated->error().detail.c_str());
+            QVERIFY2(*rated, *rated ? "" : rated->error().detail.c_str());
 
             bool closed = false;
             owner.close([&] { closed = true; });
@@ -7931,7 +7931,7 @@ for raw in sys.stdin:
         domain::DomainCoordinator owner(*historyPath, domain::DomainOpen::ExistingPair,
             [&](auto r) { upgraded = std::move(r); });
         QVERIFY(QTest::qWaitFor([&] { return upgraded.has_value(); }));
-        QVERIFY2(*upgraded, upgraded->error().detail.c_str());
+        QVERIFY2(*upgraded, *upgraded ? "" : upgraded->error().detail.c_str());
 
         bool flushed = false;
         owner.flush(this, [&](bool) { flushed = true; });
@@ -14204,7 +14204,7 @@ for raw in sys.stdin:
                     else err = std::move(failure);
                 });
             QVERIFY(QTest::qWaitFor([&] { return !mirrorId.empty() || err.has_value(); }));
-            QVERIFY2(!err.has_value(), qPrintable(*err));
+            QVERIFY2(!err.has_value(), qPrintable(err.value_or(QString{})));
             qs->setQueueIdentity(qs->queueId(), u"playlist"_s, 0, u"Unbound Mirror"_s, QString::fromStdString(mirrorId));
             Track mirrored = playingPub;
             mirrored.queueOccurrenceId.clear();
@@ -14283,7 +14283,7 @@ for raw in sys.stdin:
                     else err = std::move(failure);
                 });
             QVERIFY(QTest::qWaitFor([&] { return !allPathsId.empty() || err.has_value(); }));
-            QVERIFY2(!err.has_value(), qPrintable(*err));
+            QVERIFY2(!err.has_value(), qPrintable(err.value_or(QString{})));
         }
 
         auto dumpExport = [&](md::Carrier carrier, const std::string &selection, bool sharing,
@@ -16765,7 +16765,7 @@ for raw in sys.stdin:
             domain::DomainCoordinator owner(*historyPath, domain::DomainOpen::ExistingPair,
                 [&](auto r) { opened = std::move(r); });
             QVERIFY(QTest::qWaitFor([&] { return opened.has_value(); }));
-            QVERIFY2(*opened, opened->error().detail.c_str());
+            QVERIFY2(*opened, *opened ? "" : opened->error().detail.c_str());
 
             const auto submitSync = [&](domain::CoreCommand cmd) -> domain::CoreResult<domain::CoreCommandOutcome> {
                 std::optional<domain::CoreResult<domain::CoreCommandOutcome>> out;

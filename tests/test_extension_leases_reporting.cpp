@@ -3278,35 +3278,63 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
         QCOMPARE(storedOrder(), edited);
     }
 
-    // A completion for the outgoing queue must leave a native replacement intact.
-    const auto replacement = makeExtTrack(id, u"native-replacement"_s);
-    fx.host->setQueueBridge({
-        .currentQueue = [&] { return player.queue(); },
-        .beginEnqueue = [&](bool next) {
-            auto project = session.beginExtensionEnqueue(next);
-            return [&, project = std::move(project)](const CoreCommandOutcome *outcome) {
-                QVERIFY(outcome);
-                QCOMPARE(QString::fromStdString(outcome->committedQueueKey), session.queueId());
-                session.markQueueAsSpontaneous();
-                player.resetQueue({replacement});
-                project(outcome);
-            };
-        },
-    });
-    auto outgoing = enqueuePayload;
-    outgoing.insert(u"operation_id"_s, u"op-replaced-during-publication"_s);
-    const auto current = CoreStore::open(*corePathRes);
-    QVERIFY(current);
-    const auto installation = current->installation();
-    QVERIFY(installation);
-    outgoing.insert(u"expected_revision"_s, static_cast<qint64>(installation->frontier));
-    QVERIFY(fx.callAction(id, u"lib-command"_s, outgoing).contains(u"result"_s));
-    QCOMPARE(player.queue().size(), 1);
-    QCOMPARE(player.queue().first().path, replacement.path);
-    saved->reset();
-    session.flushCoreQueue([saved](bool ok) { *saved = ok; });
-    QTRY_VERIFY(saved->value_or(false));
-    QCOMPARE(storedOrder(), nativeOrder());
+    // Interleave a native edit between the extension commit and its live projection.
+    // Only an append keeps the queue that admitted the two committed rows.
+    for (const bool replace : {true, false}) {
+        const auto before = nativeOrder();
+        const auto admittedId = session.queueId();
+        QVERIFY(!admittedId.isEmpty());
+        const auto native = makeExtTrack(id, replace ? u"native-replacement"_s : u"native-append"_s);
+        fx.host->setQueueBridge({
+            .currentQueue = [&] { return player.queue(); },
+            .beginEnqueue = [&, replace, native](bool next) {
+                auto project = session.beginExtensionEnqueue(next);
+                return [&, replace, native, project = std::move(project)](const CoreCommandOutcome *outcome) {
+                    QVERIFY(outcome);
+                    QCOMPARE(QString::fromStdString(outcome->committedQueueKey), session.queueId());
+                    QCOMPARE(outcome->committedQueueAppend.size(), 2);
+                    if (replace) {
+                        session.markQueueAsSpontaneous({}, /*preserveGenerated=*/false);
+                        player.resetQueue({native}, 0);
+                    } else {
+                        session.markQueueAsSpontaneous();
+                        player.appendTracks({native});
+                    }
+                    const auto nativeId = session.queueId();
+                    project(outcome);
+                    QCOMPARE(session.queueId(), nativeId);
+                };
+            },
+        });
+        auto outgoing = enqueuePayload;
+        outgoing.insert(u"operation_id"_s, replace ? u"op-replaced-during-publication"_s : u"op-appended-during-publication"_s);
+        const auto current = CoreStore::open(*corePathRes);
+        QVERIFY(current);
+        const auto installation = current->installation();
+        QVERIFY(installation);
+        outgoing.insert(u"expected_revision"_s, static_cast<qint64>(installation->frontier));
+        const auto reply = fx.callAction(id, u"lib-command"_s, outgoing);
+        QVERIFY2(reply.contains(u"result"_s), QJsonDocument(reply).toJson(QJsonDocument::Compact).constData());
+        if (replace) {
+            QVERIFY(!session.queueId().isEmpty());
+            QVERIFY(session.queueId() != admittedId);
+            QCOMPARE(player.queue().size(), 1);
+            QCOMPARE(player.queue().first().path, native.path);
+        } else {
+            QCOMPARE(session.queueId(), admittedId);
+            const auto ids = reply.value(u"result"_s).toObject().value(u"occurrences"_s).toArray();
+            QCOMPARE(ids.size(), 2);
+            QCOMPARE(player.queue().size(), before.size() + 3);
+            const auto &appended = player.queue().at(before.size());
+            QCOMPARE(appended.path, native.path);
+            QCOMPARE(nativeOrder(), (before + QStringList{appended.queueOccurrenceId,
+                ids.at(0).toString(), ids.at(1).toString()}));
+        }
+        saved->reset();
+        session.flushCoreQueue([saved](bool ok) { *saved = ok; });
+        QTRY_VERIFY(saved->value_or(false));
+        QCOMPARE(storedOrder(), nativeOrder());
+    }
 
     bool closed = false;
     coordinator.close([&] { closed = true; });
