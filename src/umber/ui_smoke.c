@@ -6863,12 +6863,14 @@ static bool smoke_playlist_albums(mzt_renderer *rnd) {
     send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_NONE);
     mzt_album_mark_remove(ui, &a);
     send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, 60, 110, 1);
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     if (strstr(wire, "playlist-") || st->album_write_pending || !mzt_album_mark_add(ui, &a)) goto done;
     step = "marked model order and delayed reply";
     if (!mzt_ui_open_context_menu_at(ui, album.x + 8.0f, album.y + 8.0f, st) ||
         !smoke_invoke_context_label(ui, ipc, "Add to Playlist...")) goto done;
     send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, 60, 110, 1);
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     uint64_t id = smoke_command_id(wire, "playlist-add-items");
     if (!id || !st->album_write_pending || !strstr(wire, "\"albums\":[\"B\",\"A\"]") ||
@@ -6900,11 +6902,13 @@ static bool smoke_playlist_albums(mzt_renderer *rnd) {
     if (!smoke_reply(peer, ipc, smoke_command_id(wire, "playlists-list"),
         "\"ok\":true,\"revision\":6,\"playlists\":[{\"id\":21,\"core_id\":\"other\"}]")) goto done;
     send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, 60, 110, 1);
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     if (strstr(wire, "playlist-add-items") || st->album_write_pending) goto done;
     step = "disconnect";
     send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_NONE);
     send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, 60, 110, 1);
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
     if (!st->album_write_pending) goto done;
     close(peer);
     sockets[1] = -1;

@@ -304,6 +304,18 @@ static bool playlist_albums_current(const mzt_ui *ui, const mzt_ipc_state *st) {
     return n == ui->album_add.count;
 }
 
+static void activate_add_pl_modal(mzt_ui *ui, const mzt_ipc_state *st, SDL_Window *win) {
+    if (ui == NULL) {
+        return;
+    }
+    mzt_overlay_remember_focus(ui);
+    mzt_blur_all_text_inputs(ui);
+    mzt_add_pl_reset_state(ui, st);
+    ui->active_modal = MZT_MODAL_ADD_TO_PLAYLIST;
+    p6_text_input_set_focused(&ui->add_pl_search_input, true, (uint64_t)mzt_now_ms());
+    mzt_sync_text_input_mode(ui, win);
+}
+
 static void open_album_playlist_picker(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st) {
     if (!playlist_albums_current(ui, st)) {
         mzt_ui_set_notice(ui, "Select complete, current albums before adding to a playlist.");
@@ -313,9 +325,7 @@ static void open_album_playlist_picker(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_s
     ui->modal_add_pl_path[0] = 0;
     const bool current = st->playlists_loaded && st->playlist_list_push == st->playlists_push_rev;
     ui->album_add.list_revision = current ? st->playlist_list_revision : 0;
-    mzt_smooth_cancel(&ui->add_pl_smooth);
-    ui->add_pl_scroll_y = 0.0;
-    ui->active_modal = MZT_MODAL_ADD_TO_PLAYLIST;
+    activate_add_pl_modal(ui, st, NULL);
     if (!current) mzt_ipc_fetch_playlists(ipc);
 }
 
@@ -327,6 +337,108 @@ static void submit_playlist_albums(mzt_ui *ui, mzt_ipc *ipc, const mzt_playlist_
         mzt_ipc_playlist_albums(ipc, ui->album_add.albums, ui->album_add.count, target, name);
     ui->album_add.count = 0;
     mzt_ui_set_notice(ui, sent ? "Adding albums to playlist..." : "Cannot add these albums. Refresh and try again.");
+}
+
+static void add_pl_scroll_selected_into_view(mzt_ui *ui, const mzt_ipc_state *st) {
+    if (ui == NULL) {
+        return;
+    }
+    int sel = mzt_add_pl_resolve_selected(ui, st);
+    int vpos = mzt_add_pl_visible_pos(ui, st, sel);
+    if (vpos < 0) {
+        return;
+    }
+    double pitch = (double)MZT_ADD_PL_ROW_PITCH;
+    double top = (double)vpos * pitch;
+    double bot = top + pitch;
+    double view_h = ui->popup_add_pl_list_rect.visible && ui->popup_add_pl_list_rect.h > 1.0f
+        ? (double)ui->popup_add_pl_list_rect.h : 184.0;
+    mzt_smooth_cancel(&ui->add_pl_smooth);
+    if (top < ui->add_pl_scroll_y) {
+        ui->add_pl_scroll_y = top;
+    } else if (bot > ui->add_pl_scroll_y + view_h) {
+        ui->add_pl_scroll_y = bot - view_h;
+    }
+    if (ui->add_pl_scroll_y < 0.0) {
+        ui->add_pl_scroll_y = 0.0;
+    }
+    if (ui->add_pl_scroll_y > ui->add_pl_max_scroll) {
+        ui->add_pl_scroll_y = ui->add_pl_max_scroll;
+    }
+}
+
+static void open_new_playlist_from_add_modal(mzt_ui *ui, const mzt_ipc_state *st, SDL_Window *win) {
+    if (ui == NULL || !mzt_add_pl_can_create_new(ui, st)) {
+        return;
+    }
+    const char *raw = p6_text_input_text(&ui->add_pl_search_input);
+    while (*raw == ' ' || *raw == '\t') {
+        raw++;
+    }
+    size_t len = strlen(raw);
+    while (len > 0U && (raw[len - 1U] == ' ' || raw[len - 1U] == '\t')) {
+        len--;
+    }
+    char init[192] = "";
+    if (len > 0U) {
+        if (len >= sizeof(init)) {
+            len = sizeof(init) - 1U;
+        }
+        memcpy(init, raw, len);
+        init[len] = '\0';
+    }
+    open_text_prompt_modal(ui, MZT_PROMPT_NEW_PLAYLIST_WITH_PATHS, "Add to playlist",
+                           "New playlist name", "Playlist name", "Create and add",
+                           init, init[0] != '\0', 0, NULL, win);
+}
+
+static bool confirm_add_to_playlist(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
+    if (ui == NULL || ui->active_modal != MZT_MODAL_ADD_TO_PLAYLIST) {
+        return false;
+    }
+    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    bool use_ipc_pl = mzt_add_pl_use_live(ui, st);
+    int idx = mzt_add_pl_resolve_selected(ui, st);
+    if (idx < 0) {
+        return false;
+    }
+    if (ui->album_add.count > 0U) {
+        if (use_ipc_pl && st != NULL && (size_t)idx < st->playlist_count) {
+            submit_playlist_albums(ui, ipc, &st->playlists[idx], NULL);
+        } else {
+            mzt_ui_set_notice(ui, "Playlist unavailable");
+        }
+        p6_text_input_set_focused(&ui->add_pl_search_input, false, 0ULL);
+        ui->active_modal = MZT_MODAL_NONE;
+        mzt_ui_cancel_modal_sb_drags(ui);
+        mzt_sync_text_input_mode(ui, win);
+        return true;
+    }
+    if (ipc != NULL && use_ipc_pl && st != NULL && (size_t)idx < st->playlist_count) {
+        if (ui->modal_add_pl_path_count > 0 && ui->modal_add_pl_paths != NULL) {
+            size_t pc = (size_t)ui->modal_add_pl_path_count;
+            const char **ptrs = malloc(pc * sizeof(*ptrs));
+            if (ptrs != NULL) {
+                for (size_t k = 0U; k < pc; ++k) {
+                    ptrs[k] = ui->modal_add_pl_paths[k];
+                }
+                (void)mzt_ipc_playlist_add_items(ipc, st->playlists[idx].id,
+                                                 st->playlists[idx].core_id, ptrs, pc);
+                free((void *)ptrs);
+            }
+        } else if (ui->modal_add_pl_path[0] != '\0') {
+            (void)mzt_ipc_playlist_add_item(ipc, st->playlists[idx].id,
+                                            st->playlists[idx].core_id, ui->modal_add_pl_path);
+        }
+    }
+    mzt_ui_set_notice(ui, ui->modal_add_pl_path_count > 1
+                          ? "Added selected tracks to playlist"
+                          : "Added track to playlist");
+    p6_text_input_set_focused(&ui->add_pl_search_input, false, 0ULL);
+    ui->active_modal = MZT_MODAL_NONE;
+    mzt_ui_cancel_modal_sb_drags(ui);
+    mzt_sync_text_input_mode(ui, win);
+    return true;
 }
 
 static bool commit_text_prompt_modal(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
@@ -1073,9 +1185,7 @@ static void open_add_to_playlist_for_paths(mzt_ui *ui, mzt_ipc *ipc, const mzt_i
                                            const char *const *paths, size_t n) {
     if (ui == NULL || paths == NULL || n == 0U) return;
     (void)mzt_ui_set_add_pl_paths(ui, paths, (int)n);
-    mzt_smooth_cancel(&ui->add_pl_smooth);
-    ui->add_pl_scroll_y = 0.0;
-    ui->active_modal = MZT_MODAL_ADD_TO_PLAYLIST;
+    activate_add_pl_modal(ui, st, NULL);
     if (ipc != NULL && st != NULL && !st->playlists_loaded) mzt_ipc_fetch_playlists(ipc);
 }
 
@@ -5084,9 +5194,7 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
         size_t n = collect_selected_paths(ui, st, t_path, &paths);
         (void)mzt_ui_set_add_pl_paths(ui, paths, (int)n);
         free((void *)paths);
-        mzt_smooth_cancel(&ui->add_pl_smooth);
-        ui->add_pl_scroll_y = 0.0;
-        ui->active_modal = MZT_MODAL_ADD_TO_PLAYLIST;
+        activate_add_pl_modal(ui, st, win);
         if (ipc != NULL && st != NULL && !st->playlists_loaded) mzt_ipc_fetch_playlists(ipc);
         return true;
     }
@@ -5234,8 +5342,8 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
         mzt_dialogs_confirm(ui, MZT_CONFIRM_CLEAR_QUEUE, NULL, ipc, win);
         return true;
     case CTX_Q_SAVE_AS:
-        open_text_prompt_modal(ui, MZT_PROMPT_SAVE_QUEUE_AS, "Save Queue As",
-                               "Enter a name for the saved queue:", "Saved queue name",
+        open_text_prompt_modal(ui, MZT_PROMPT_SAVE_QUEUE_AS, "Save queue as",
+                               "Saved queue name", "Saved queue name",
                                "Save", "", false, 0, NULL, win);
         return true;
     case MZT_CTX_QUEUE_HIDE_SEPARATOR:
@@ -5288,19 +5396,19 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
         }
         return true;
     case CTX_PL_NEW:
-        open_text_prompt_modal(ui, MZT_PROMPT_NEW_PLAYLIST, "New Playlist",
-                               "Enter a name for the new playlist:", "Playlist name",
+        open_text_prompt_modal(ui, MZT_PROMPT_NEW_PLAYLIST, "New playlist",
+                               "Playlist name", "Playlist name",
                                "Create", "", false, 0, NULL, win);
         return true;
     case CTX_PL_RENAME:
         if (st != NULL && t_pl >= 0 && (size_t)t_pl < st->playlist_count) {
-            open_text_prompt_modal(ui, MZT_PROMPT_RENAME_PLAYLIST, "Rename Playlist",
-                                   "Enter a new name for this playlist:", "Playlist name",
+            open_text_prompt_modal(ui, MZT_PROMPT_RENAME_PLAYLIST, "Rename playlist",
+                                   "Playlist name", "Playlist name",
                                    "Rename", st->playlists[t_pl].name, true,
                                    st->playlists[t_pl].id, st->playlists[t_pl].core_id, win);
         } else if (t_pl >= 0 && t_pl < 5) {
-            open_text_prompt_modal(ui, MZT_PROMPT_RENAME_PLAYLIST, "Rename Playlist",
-                                   "Enter a new name for this playlist:", "Playlist name",
+            open_text_prompt_modal(ui, MZT_PROMPT_RENAME_PLAYLIST, "Rename playlist",
+                                   "Playlist name", "Playlist name",
                                    "Rename", mzt_demo_playlist_name(t_pl), true,
                                    (int64_t)(t_pl + 1), NULL, win);
         }
@@ -5640,9 +5748,7 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
                     }
                     if (n_uris > 0U) {
                         (void)mzt_ui_set_add_pl_paths(ui, ptrs, (int)n_uris);
-                        mzt_smooth_cancel(&ui->add_pl_smooth);
-                        ui->add_pl_scroll_y = 0.0;
-                        ui->active_modal = MZT_MODAL_ADD_TO_PLAYLIST;
+                        activate_add_pl_modal(ui, st, win);
                         if (ipc != NULL && !st->playlists_loaded) mzt_ipc_fetch_playlists(ipc);
                     } else {
                         mzt_ui_set_notice(ui, "No playable items in selection");
@@ -6208,8 +6314,8 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
         mzt_dialogs_confirm(ui, MZT_CONFIRM_CLEAR_QUEUE, NULL, ipc, win);
         break;
     case MZT_ACT_QUEUE_SAVE_AS:
-        open_text_prompt_modal(ui, MZT_PROMPT_SAVE_QUEUE_AS, "Save Queue As",
-                               "Enter a name for the saved queue:", "Saved queue name",
+        open_text_prompt_modal(ui, MZT_PROMPT_SAVE_QUEUE_AS, "Save queue as",
+                               "Saved queue name", "Saved queue name",
                                "Save", "", false, 0, NULL, win);
         break;
     case MZT_ACT_QUEUE_RESTORE:
@@ -6221,8 +6327,8 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
         mzt_ui_set_view(ui, MZT_VIEW_PLAYLISTS);
         break;
     case MZT_ACT_PL_NEW:
-        open_text_prompt_modal(ui, MZT_PROMPT_NEW_PLAYLIST, "New Playlist",
-                               "Enter a name for the new playlist:", "Playlist name",
+        open_text_prompt_modal(ui, MZT_PROMPT_NEW_PLAYLIST, "New playlist",
+                               "Playlist name", "Playlist name",
                                "Create", "", false, 0, NULL, win);
         break;
     case MZT_ACT_PL_IMPORT:
@@ -6298,14 +6404,14 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
     case MZT_ACT_PL_RENAME:
         if (!ui->selected_is_snapshot && st != NULL &&
             ui->selected_playlist >= 0 && (size_t)ui->selected_playlist < st->playlist_count) {
-            open_text_prompt_modal(ui, MZT_PROMPT_RENAME_PLAYLIST, "Rename Playlist",
-                                   "Enter a new name for this playlist:", "Playlist name",
+            open_text_prompt_modal(ui, MZT_PROMPT_RENAME_PLAYLIST, "Rename playlist",
+                                   "Playlist name", "Playlist name",
                                    "Rename", st->playlists[ui->selected_playlist].name, true,
                                    st->playlists[ui->selected_playlist].id,
                                    st->playlists[ui->selected_playlist].core_id, win);
         } else if (!ui->selected_is_snapshot && ui->selected_playlist >= 0 && ui->selected_playlist < 5) {
-            open_text_prompt_modal(ui, MZT_PROMPT_RENAME_PLAYLIST, "Rename Playlist",
-                                   "Enter a new name for this playlist:", "Playlist name",
+            open_text_prompt_modal(ui, MZT_PROMPT_RENAME_PLAYLIST, "Rename playlist",
+                                   "Playlist name", "Playlist name",
                                    "Rename", mzt_demo_playlist_name(ui->selected_playlist), true,
                                    (int64_t)(ui->selected_playlist + 1), NULL, win);
         }
@@ -6520,11 +6626,28 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
     return true;
 }
 
-static bool handle_modal_click(mzt_ui *ui, float mx, float my, mzt_ipc *ipc, SDL_Window *win) {
+static bool handle_modal_click(mzt_ui *ui, float mx, float my, uint8_t clicks,
+                               mzt_ipc *ipc, SDL_Window *win) {
     if (ui->active_modal == MZT_MODAL_NONE && !ui->diff_modal_open) return false;
     mzt_modal_kind mk = (ui->active_modal != MZT_MODAL_NONE) ? ui->active_modal : MZT_MODAL_QUEUE_DIFF;
     if (mk == MZT_MODAL_TEXT_PROMPT) {
+        if (mzt_point_in_popup(mx, my, &ui->popup_prompt_close_x_rect)) {
+            close_text_prompt_modal(ui, win);
+            return true;
+        }
+        if (ui->prompt_action == MZT_PROMPT_NEW_PLAYLIST_WITH_PATHS &&
+            mzt_point_in_popup(mx, my, &ui->popup_prompt_back_rect)) {
+            p6_text_input_set_focused(&ui->modal_text_input, false, 0ULL);
+            ui->prompt_action = MZT_PROMPT_NONE;
+            ui->active_modal = MZT_MODAL_ADD_TO_PLAYLIST;
+            p6_text_input_set_focused(&ui->add_pl_search_input, true, (uint64_t)mzt_now_ms());
+            mzt_sync_text_input_mode(ui, win);
+            return true;
+        }
         if (mzt_point_in_popup(mx, my, &ui->popup_prompt_ok_rect)) {
+            if (mzt_prompt_is_playlist_action(ui->prompt_action) && !mzt_prompt_has_trimmed_text(ui)) {
+                return true;
+            }
             return commit_text_prompt_modal(ui, ipc, win);
         }
         if (mzt_point_in_popup(mx, my, &ui->popup_prompt_cancel_rect) ||
@@ -6762,47 +6885,59 @@ static bool handle_modal_click(mzt_ui *ui, float mx, float my, mzt_ipc *ipc, SDL
     }
 
     if (mk == MZT_MODAL_ADD_TO_PLAYLIST) {
+        if (mzt_point_in_popup(mx, my, &ui->popup_add_pl_close_x_rect)) {
+            p6_text_input_set_focused(&ui->add_pl_search_input, false, 0ULL);
+            ui->active_modal = MZT_MODAL_NONE;
+            mzt_ui_cancel_modal_sb_drags(ui);
+            mzt_sync_text_input_mode(ui, win);
+            return true;
+        }
         if (mzt_overlay_sb_mouse_down(&ui->add_pl_sb, &ui->add_pl_smooth, &ui->add_pl_scroll_y, mx, my)) {
             return true;
         }
         const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
-        bool use_ipc_pl = (st != NULL && (st->playlists_loaded || st->playlist_count > 0U));
-        int n = use_ipc_pl ? (int)st->playlist_count : 5;
-        if (mzt_point_in_popup(mx, my, &ui->popup_add_pl_new_rect)) {
-            open_text_prompt_modal(ui, MZT_PROMPT_NEW_PLAYLIST_WITH_PATHS, "New Playlist",
-                                   "Enter a name for the new playlist:", "Playlist name",
-                                   "Create", "", false, 0, NULL, win);
+        if (mzt_point_in_popup(mx, my, &ui->popup_add_pl_search_clear_rect)) {
+            (void)p6_text_input_clear(&ui->add_pl_search_input);
+            mzt_smooth_cancel(&ui->add_pl_smooth);
+            ui->add_pl_scroll_y = 0.0;
+            (void)mzt_add_pl_resolve_selected(ui, st);
+            p6_text_input_set_focused(&ui->add_pl_search_input, true, (uint64_t)mzt_now_ms());
+            mzt_sync_text_input_mode(ui, win);
             return true;
         }
-        if (mzt_point_in_popup(mx, my, &ui->popup_add_pl_list_rect) && n > 0) {
+        if (mzt_point_in_popup(mx, my, &ui->popup_add_pl_search_rect)) {
+            gishur_box tb = ui->last_add_pl_search_text_box;
+            if (tb.width <= 1.0f) {
+                tb = (gishur_box){ui->popup_add_pl_search_rect.x + 28.0f, ui->popup_add_pl_search_rect.y,
+                                  ui->popup_add_pl_search_rect.w - 38.0f, ui->popup_add_pl_search_rect.h,
+                                  gishur_attach_idx_invalid(), 0U};
+            }
+            bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+            mzt_text_geom_ctx gctx;
+            p6_text_geom geom = mzt_make_text_geom(&gctx, ui, STYLE_SMALL);
+            (void)p6_text_input_mouse_down(&ui->add_pl_search_input, mx - tb.x, tb.width, shift,
+                                           (uint64_t)mzt_now_ms(), &geom);
+            mzt_sync_text_input_mode(ui, win);
+            return true;
+        }
+        if (mzt_point_in_popup(mx, my, &ui->popup_add_pl_new_rect)) {
+            open_new_playlist_from_add_modal(ui, st, win);
+            return true;
+        }
+        if (mzt_point_in_popup(mx, my, &ui->popup_add_pl_confirm_rect)) {
+            (void)confirm_add_to_playlist(ui, ipc, win);
+            return true;
+        }
+        int vis_n = mzt_add_pl_visible_count(ui, st, NULL);
+        if (mzt_point_in_popup(mx, my, &ui->popup_add_pl_list_rect) && vis_n > 0) {
             double rel_y = (double)(my - ui->popup_add_pl_list_rect.y) + ui->add_pl_scroll_y;
-            int idx = (int)floor(rel_y / 30.0);
-            if (idx >= 0 && idx < n) {
-                if (ui->album_add.count) {
-                    if (use_ipc_pl) submit_playlist_albums(ui, ipc, &st->playlists[idx], NULL);
-                    else mzt_ui_set_notice(ui, "Playlist unavailable");
-                    ui->active_modal = MZT_MODAL_NONE;
-                    mzt_ui_cancel_modal_sb_drags(ui);
-                    return true;
+            int vis_idx = (int)floor(rel_y / (double)MZT_ADD_PL_ROW_PITCH);
+            int orig_idx = mzt_add_pl_visible_at(ui, st, vis_idx);
+            if (orig_idx >= 0) {
+                mzt_add_pl_select_index(ui, st, orig_idx);
+                if (clicks >= 2U) {
+                    (void)confirm_add_to_playlist(ui, ipc, win);
                 }
-                if (ipc != NULL && use_ipc_pl && (size_t)idx < st->playlist_count) {
-                    if (ui->modal_add_pl_path_count > 0 && ui->modal_add_pl_paths != NULL) {
-                        size_t pc = (size_t)ui->modal_add_pl_path_count;
-                        const char **ptrs = (const char **)malloc(pc * sizeof(*ptrs));
-                        if (ptrs != NULL) {
-                            for (size_t k = 0U; k < pc; ++k) ptrs[k] = ui->modal_add_pl_paths[k];
-                            mzt_ipc_playlist_add_items(ipc, st->playlists[idx].id, st->playlists[idx].core_id, ptrs, pc);
-                            free((void *)ptrs);
-                        }
-                    } else if (ui->modal_add_pl_path[0] != '\0') {
-                        mzt_ipc_playlist_add_item(ipc, st->playlists[idx].id, st->playlists[idx].core_id, ui->modal_add_pl_path);
-                    }
-                }
-                mzt_ui_set_notice(ui, ui->modal_add_pl_path_count > 1
-                                      ? "Added selected tracks to playlist"
-                                      : "Added track to playlist");
-                ui->active_modal = MZT_MODAL_NONE;
-                mzt_ui_cancel_modal_sb_drags(ui);
                 return true;
             }
         }
@@ -6834,8 +6969,8 @@ static bool handle_modal_click(mzt_ui *ui, float mx, float my, mzt_ipc *ipc, SDL
         }
         if (state != NULL && !state->diff_loading && mzt_point_in_popup(mx, my, &ui->popup_diff_fork_rect)) {
             ui->diff_modal_open = false;
-            open_text_prompt_modal(ui, MZT_PROMPT_FORK_QUEUE, "Fork as New Playlist",
-                "Enter a name for the new playlist.", "Playlist name", "Fork", "", false, 0,
+            open_text_prompt_modal(ui, MZT_PROMPT_FORK_QUEUE, "Fork as new playlist",
+                "New playlist name", "Playlist name", "Fork", "", false, 0,
                 state->diff_token, win);
             return true;
         }
@@ -6991,7 +7126,8 @@ static void choose_top_extension(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, size
     mzt_ui_set_notice(ui, item.invoke ? "Extension action is unavailable" : "Extension destination is unavailable");
 }
 
-static bool handle_floating_popups_click(mzt_ui *ui, float mx, float my, mzt_ipc *ipc, SDL_Window *win) {
+static bool handle_floating_popups_click(mzt_ui *ui, float mx, float my, uint8_t clicks,
+                                         mzt_ipc *ipc, SDL_Window *win) {
     /* Dismiss bottom-left floating toast bubble on click */
     if (ui->popup_toast_rect.visible && mzt_point_in_popup(mx, my, &ui->popup_toast_rect)) {
         ui->status_notice[0] = '\0';
@@ -7052,7 +7188,7 @@ static bool handle_floating_popups_click(mzt_ui *ui, float mx, float my, mzt_ipc
 
     /* 0b. Local modal */
     if (ui->active_modal != MZT_MODAL_NONE || ui->diff_modal_open) {
-        return handle_modal_click(ui, mx, my, ipc, win);
+        return handle_modal_click(ui, mx, my, clicks, ipc, win);
     }
 
     /* 0c. Library Artists Floating Corner Popover (8 group modes + Show counts + Filter shortcut) */
@@ -10595,8 +10731,11 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         ui->hover_splitter = MZT_SPLIT_NONE;
         ui->hover_col_handle = -1;
         int want_cursor = 0;
-        if (ui->active_modal == MZT_MODAL_TEXT_PROMPT &&
-            mzt_point_in_popup(mx, my, &ui->popup_prompt_input_rect)) {
+        if ((ui->active_modal == MZT_MODAL_TEXT_PROMPT &&
+             mzt_point_in_popup(mx, my, &ui->popup_prompt_input_rect)) ||
+            (ui->active_modal == MZT_MODAL_ADD_TO_PLAYLIST &&
+             mzt_point_in_popup(mx, my, &ui->popup_add_pl_search_rect) &&
+             !mzt_point_in_popup(mx, my, &ui->popup_add_pl_search_clear_rect))) {
             want_cursor = 3;
         } else if (!mzt_has_any_overlay(ui) && ui->has_gframe) {
             mzt_splitter_id hs = hit_splitter_at(ui, mx, my);
@@ -10888,7 +11027,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             (void)mzt_dialogs_handle_pointer_down(ui, mx, my, ipc, win);
             return true;
         }
-        if (handle_floating_popups_click(ui, mx, my, ipc, win)) return true;
+        if (handle_floating_popups_click(ui, mx, my, ev->button.clicks, ipc, win)) return true;
         if (contained) return true;
         if (!ui->has_gframe) return false;
 
@@ -11696,20 +11835,20 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                     mzt_ipc_snapshot_restore(ipc, skey, -1);
                 }
             } else if (act == 1) {
-                open_text_prompt_modal(ui, MZT_PROMPT_NEW_PLAYLIST, "New Playlist",
-                                       "Enter a name for the new playlist:", "Playlist name",
+                open_text_prompt_modal(ui, MZT_PROMPT_NEW_PLAYLIST, "New playlist",
+                                       "Playlist name", "Playlist name",
                                        "Create", "", false, 0, NULL, win);
             } else if (act == 2) {
                 if (!is_snap && st != NULL && ui->selected_playlist >= 0 &&
                     (size_t)ui->selected_playlist < st->playlist_count) {
-                    open_text_prompt_modal(ui, MZT_PROMPT_RENAME_PLAYLIST, "Rename Playlist",
-                                           "Enter a new name for this playlist:", "Playlist name",
+                    open_text_prompt_modal(ui, MZT_PROMPT_RENAME_PLAYLIST, "Rename playlist",
+                                           "Playlist name", "Playlist name",
                                            "Rename", st->playlists[ui->selected_playlist].name, true,
                                            st->playlists[ui->selected_playlist].id,
                                            st->playlists[ui->selected_playlist].core_id, win);
                 } else if (!is_snap && ui->selected_playlist >= 0 && ui->selected_playlist < 5) {
-                    open_text_prompt_modal(ui, MZT_PROMPT_RENAME_PLAYLIST, "Rename Playlist",
-                                           "Enter a new name for this playlist:", "Playlist name",
+                    open_text_prompt_modal(ui, MZT_PROMPT_RENAME_PLAYLIST, "Rename playlist",
+                                           "Playlist name", "Playlist name",
                                            "Rename", mzt_demo_playlist_name(ui->selected_playlist), true,
                                            (int64_t)(ui->selected_playlist + 1), NULL, win);
                 }
@@ -12130,6 +12269,10 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         } else if (active_ti == &ui->psb_input) {
             mzt_psb_recompute_matches(ui, st);
             mzt_psb_step_match(ui, st, 0);
+        } else if (active_ti == &ui->add_pl_search_input) {
+            mzt_smooth_cancel(&ui->add_pl_smooth);
+            ui->add_pl_scroll_y = 0.0;
+            (void)mzt_add_pl_resolve_selected(ui, st);
         }
         mzt_sync_text_input_mode(ui, win);
         return true;
@@ -12442,7 +12585,8 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 }
                 return true;
             }
-            if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+            if ((key == SDLK_RETURN || key == SDLK_KP_ENTER) &&
+                !(mod & (SDL_KMOD_ALT | SDL_KMOD_CTRL | SDL_KMOD_GUI))) {
                 return commit_text_prompt_modal(ui, ipc, win);
             }
             mzt_text_geom_ctx gctx;
@@ -12452,6 +12596,86 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             (void)p6_text_input_handle_key(&ui->modal_text_input, key, mod,
                                            (uint64_t)mzt_now_ms(), vw_in, &geom, &changed);
             mzt_sync_text_input_mode(ui, win);
+            return true;
+        }
+
+        if (ui->active_modal == MZT_MODAL_ADD_TO_PLAYLIST) {
+            bool no_mods = !(mod & (SDL_KMOD_ALT | SDL_KMOD_CTRL | SDL_KMOD_GUI));
+            if (key == SDLK_ESCAPE) {
+                if (ui->add_pl_search_input.preedit_len > 0U) {
+                    p6_text_input_clear_preedit(&ui->add_pl_search_input);
+                } else if (ui->add_pl_search_input.len > 0U) {
+                    (void)p6_text_input_clear(&ui->add_pl_search_input);
+                    mzt_smooth_cancel(&ui->add_pl_smooth);
+                    ui->add_pl_scroll_y = 0.0;
+                    (void)mzt_add_pl_resolve_selected(ui, st);
+                } else {
+                    mzt_close_all_popups(ui);
+                    mzt_sync_text_input_mode(ui, win);
+                }
+                return true;
+            }
+            if ((key == SDLK_RETURN || key == SDLK_KP_ENTER) && no_mods) {
+                (void)confirm_add_to_playlist(ui, ipc, win);
+                return true;
+            }
+            if (ctrl && (key == SDLK_F || key == SDLK_L)) {
+                p6_text_input_set_focused(&ui->add_pl_search_input, true, (uint64_t)mzt_now_ms());
+                p6_text_input_select_all(&ui->add_pl_search_input);
+                mzt_sync_text_input_mode(ui, win);
+                return true;
+            }
+            if (ctrl && key == SDLK_N && mzt_add_pl_can_create_new(ui, st)) {
+                open_new_playlist_from_add_modal(ui, st, win);
+                return true;
+            }
+            if (no_mods && (key == SDLK_UP || key == SDLK_DOWN ||
+                            key == SDLK_PAGEUP || key == SDLK_PAGEDOWN ||
+                            key == SDLK_HOME || key == SDLK_END)) {
+                int vis_n = mzt_add_pl_visible_count(ui, st, NULL);
+                if (vis_n > 0) {
+                    int sel = mzt_add_pl_resolve_selected(ui, st);
+                    int pos = mzt_add_pl_visible_pos(ui, st, sel);
+                    if (pos < 0) {
+                        pos = 0;
+                    }
+                    int next = pos;
+                    if (key == SDLK_UP) {
+                        next = pos > 0 ? pos - 1 : 0;
+                    } else if (key == SDLK_DOWN) {
+                        next = pos + 1 < vis_n ? pos + 1 : vis_n - 1;
+                    } else if (key == SDLK_PAGEUP) {
+                        next = pos > 4 ? pos - 4 : 0;
+                    } else if (key == SDLK_PAGEDOWN) {
+                        next = pos + 4 < vis_n ? pos + 4 : vis_n - 1;
+                    } else if (key == SDLK_HOME) {
+                        next = 0;
+                    } else if (key == SDLK_END) {
+                        next = vis_n - 1;
+                    }
+                    int orig = mzt_add_pl_visible_at(ui, st, next);
+                    if (orig >= 0) {
+                        mzt_add_pl_select_index(ui, st, orig);
+                        add_pl_scroll_selected_into_view(ui, st);
+                    }
+                }
+                return true;
+            }
+            if (ui->add_pl_search_input.focused) {
+                mzt_text_geom_ctx gctx;
+                p6_text_geom geom = mzt_make_text_geom(&gctx, ui, STYLE_SMALL);
+                float vw_in = ui->last_add_pl_search_text_box.width > 1.0f
+                    ? ui->last_add_pl_search_text_box.width : 340.0f;
+                bool changed = false;
+                (void)p6_text_input_handle_key(&ui->add_pl_search_input, key, mod,
+                                               (uint64_t)mzt_now_ms(), vw_in, &geom, &changed);
+                if (changed) {
+                    mzt_smooth_cancel(&ui->add_pl_smooth);
+                    ui->add_pl_scroll_y = 0.0;
+                    (void)mzt_add_pl_resolve_selected(ui, st);
+                }
+                mzt_sync_text_input_mode(ui, win);
+            }
             return true;
         }
 

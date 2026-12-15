@@ -251,6 +251,9 @@ typedef struct mzt_dialog_state {
     uint64_t confirm_scrobble_rev;
     bool confirm_remove_selected;
     char confirm_text[256];
+    char confirm_playlist_name[192];
+    int confirm_track_count;
+    bool confirm_is_core;
     mzt_confirm_playlist *confirm_items;
     size_t confirm_count;
     bool snapshot_delete;

@@ -125,6 +125,7 @@ static p6_text_input *editor(mzt_ui *ui, const char *id, int *filter) {
     if (!strcmp(id, "extensions/query") && ui->view == MZT_VIEW_EXTENSIONS) return &ui->ext_search_input;
     if (!strcmp(id, "frame/find") && ui->psb_open) return &ui->psb_input;
     if (!strcmp(id, "modal/prompt") && ui->active_modal == MZT_MODAL_TEXT_PROMPT) return &ui->modal_text_input;
+    if (!strcmp(id, "modal/playlist-search") && ui->active_modal == MZT_MODAL_ADD_TO_PLAYLIST) return &ui->add_pl_search_input;
     if (ui->view == MZT_VIEW_LIBRARY) {
         if (!strcmp(id, "library/artist-filter")) { *filter = 0; return &ui->filter_artists_input; }
         if (!strcmp(id, "library/album-filter")) { *filter = 1; return &ui->filter_albums_input; }

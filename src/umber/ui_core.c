@@ -1232,6 +1232,7 @@ void mzt_blur_all_text_inputs(mzt_ui *ui) {
         p6_text_input_set_focused(&ui->history_view.inline_input, false, 0ULL);
     }
     p6_text_input_set_focused(&ui->modal_text_input, false, 0ULL);
+    p6_text_input_set_focused(&ui->add_pl_search_input, false, 0ULL);
     mzt_dialogs_blur_inputs(ui);
     ui->lib_active_filter_panel = -1;
 }
@@ -1266,6 +1267,11 @@ p6_text_input *mzt_active_text_input(mzt_ui *ui, uint32_t *out_style_id, gishur_
         if (out_style_id != NULL) *out_style_id = STYLE_SMALL;
         if (out_text_box != NULL) *out_text_box = ui->last_prompt_text_box;
         return &ui->modal_text_input;
+    }
+    if (ui->active_modal == MZT_MODAL_ADD_TO_PLAYLIST && ui->add_pl_search_input.focused) {
+        if (out_style_id != NULL) *out_style_id = STYLE_SMALL;
+        if (out_text_box != NULL) *out_text_box = ui->last_add_pl_search_text_box;
+        return &ui->add_pl_search_input;
     }
     if (!ui->hist_dest_popover_open &&
         (ui->active_modal == MZT_MODAL_SCROBBLING || !mzt_has_any_overlay(ui))) {
@@ -2031,6 +2037,309 @@ bool mzt_ui_set_add_pl_paths(mzt_ui *ui, const char *const *paths, int count) {
     return true;
 }
 
+static unsigned char add_pl_ascii_lower(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') {
+        return (unsigned char)(c - 'A' + 'a');
+    }
+    return c;
+}
+
+bool mzt_add_pl_use_live(const mzt_ui *ui, const mzt_ipc_state *st) {
+    bool live = st != NULL && (st->playlists_loaded || st->playlist_count > 0U);
+    if (ui != NULL && ui->album_add.count && live) {
+        live = st->playlists_loaded && st->playlist_list_push == st->playlists_push_rev;
+    }
+    return live;
+}
+
+int mzt_add_pl_total_count(const mzt_ui *ui, const mzt_ipc_state *st, bool *out_live) {
+    bool live = mzt_add_pl_use_live(ui, st);
+    if (out_live != NULL) {
+        *out_live = live;
+    }
+    if (live) {
+        return (int)st->playlist_count;
+    }
+    return (ui != NULL && ui->album_add.count > 0U) ? 0 : 5;
+}
+
+const char *mzt_add_pl_item_name(const mzt_ipc_state *st, bool live, int idx) {
+    if (idx < 0) {
+        return "";
+    }
+    if (live) {
+        if (st == NULL || (size_t)idx >= st->playlist_count) {
+            return "";
+        }
+        return st->playlists[idx].name;
+    }
+    return mzt_demo_playlist_name(idx);
+}
+
+int mzt_add_pl_item_track_count(const mzt_ipc_state *st, bool live, int idx) {
+    if (idx < 0) {
+        return 0;
+    }
+    if (live) {
+        if (st == NULL || (size_t)idx >= st->playlist_count) {
+            return 0;
+        }
+        return st->playlists[idx].track_count;
+    }
+    return mzt_demo_playlist_count(idx);
+}
+
+bool mzt_add_pl_name_matches(const char *name, const char *query) {
+    if (query == NULL) {
+        return true;
+    }
+    while (*query == ' ' || *query == '\t') {
+        query++;
+    }
+    size_t qlen = strlen(query);
+    while (qlen > 0U && (query[qlen - 1U] == ' ' || query[qlen - 1U] == '\t')) {
+        qlen--;
+    }
+    if (qlen == 0U) {
+        return true;
+    }
+    if (name == NULL || name[0] == '\0') {
+        return false;
+    }
+    size_t nlen = strlen(name);
+    if (qlen > nlen) {
+        return false;
+    }
+    for (size_t i = 0U; i + qlen <= nlen; ++i) {
+        bool match = true;
+        for (size_t j = 0U; j < qlen; ++j) {
+            if (add_pl_ascii_lower((unsigned char)name[i + j]) !=
+                add_pl_ascii_lower((unsigned char)query[j])) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int mzt_add_pl_visible_count(const mzt_ui *ui, const mzt_ipc_state *st, bool *out_live) {
+    bool live = false;
+    int total = mzt_add_pl_total_count(ui, st, &live);
+    if (out_live != NULL) {
+        *out_live = live;
+    }
+    const char *query = ui != NULL ? p6_text_input_text(&ui->add_pl_search_input) : "";
+    int count = 0;
+    for (int i = 0; i < total; ++i) {
+        if (mzt_add_pl_name_matches(mzt_add_pl_item_name(st, live, i), query)) {
+            count++;
+        }
+    }
+    return count;
+}
+
+int mzt_add_pl_visible_at(const mzt_ui *ui, const mzt_ipc_state *st, int vis_pos) {
+    if (vis_pos < 0) {
+        return -1;
+    }
+    bool live = false;
+    int total = mzt_add_pl_total_count(ui, st, &live);
+    const char *query = ui != NULL ? p6_text_input_text(&ui->add_pl_search_input) : "";
+    int seen = 0;
+    for (int i = 0; i < total; ++i) {
+        if (!mzt_add_pl_name_matches(mzt_add_pl_item_name(st, live, i), query)) {
+            continue;
+        }
+        if (seen == vis_pos) {
+            return i;
+        }
+        seen++;
+    }
+    return -1;
+}
+
+int mzt_add_pl_visible_pos(const mzt_ui *ui, const mzt_ipc_state *st, int orig_idx) {
+    if (orig_idx < 0) {
+        return -1;
+    }
+    bool live = false;
+    int total = mzt_add_pl_total_count(ui, st, &live);
+    if (orig_idx >= total) {
+        return -1;
+    }
+    const char *query = ui != NULL ? p6_text_input_text(&ui->add_pl_search_input) : "";
+    int pos = 0;
+    for (int i = 0; i < total; ++i) {
+        if (!mzt_add_pl_name_matches(mzt_add_pl_item_name(st, live, i), query)) {
+            continue;
+        }
+        if (i == orig_idx) {
+            return pos;
+        }
+        pos++;
+    }
+    return -1;
+}
+
+void mzt_add_pl_select_index(mzt_ui *ui, const mzt_ipc_state *st, int idx) {
+    if (ui == NULL) {
+        return;
+    }
+    bool live = false;
+    int total = mzt_add_pl_total_count(ui, st, &live);
+    if (idx < 0 || idx >= total) {
+        ui->add_pl_selected_idx = -1;
+        ui->add_pl_selected_id = 0;
+        ui->add_pl_selected_core_id[0] = '\0';
+        return;
+    }
+    ui->add_pl_selected_idx = idx;
+    if (live && st != NULL && (size_t)idx < st->playlist_count) {
+        ui->add_pl_selected_id = st->playlists[idx].id;
+        cat_copy(ui->add_pl_selected_core_id, sizeof(ui->add_pl_selected_core_id),
+                 st->playlists[idx].core_id);
+    } else {
+        ui->add_pl_selected_id = 0;
+        ui->add_pl_selected_core_id[0] = '\0';
+    }
+}
+
+int mzt_add_pl_resolve_selected(mzt_ui *ui, const mzt_ipc_state *st) {
+    if (ui == NULL) {
+        return -1;
+    }
+    bool live = false;
+    int total = mzt_add_pl_total_count(ui, st, &live);
+    const char *query = p6_text_input_text(&ui->add_pl_search_input);
+    if (live && st != NULL && (ui->add_pl_selected_core_id[0] != '\0' || ui->add_pl_selected_id > 0)) {
+        for (int i = 0; i < total; ++i) {
+            const mzt_playlist_info *pl = &st->playlists[i];
+            bool same = ui->add_pl_selected_core_id[0] != '\0'
+                ? strcmp(pl->core_id, ui->add_pl_selected_core_id) == 0
+                : (pl->core_id[0] == '\0' && pl->id == ui->add_pl_selected_id);
+            if (same && mzt_add_pl_name_matches(pl->name, query)) {
+                ui->add_pl_selected_idx = i;
+                return i;
+            }
+        }
+    }
+    if (ui->add_pl_selected_idx >= 0 && ui->add_pl_selected_idx < total &&
+        mzt_add_pl_name_matches(mzt_add_pl_item_name(st, live, ui->add_pl_selected_idx), query)) {
+        mzt_add_pl_select_index(ui, st, ui->add_pl_selected_idx);
+        return ui->add_pl_selected_idx;
+    }
+    int first = mzt_add_pl_visible_at(ui, st, 0);
+    mzt_add_pl_select_index(ui, st, first);
+    return first;
+}
+
+void mzt_add_pl_reset_state(mzt_ui *ui, const mzt_ipc_state *st) {
+    if (ui == NULL) {
+        return;
+    }
+    mzt_smooth_cancel(&ui->add_pl_smooth);
+    ui->add_pl_scroll_y = 0.0;
+    p6_text_input_reset(&ui->add_pl_search_input);
+    ui->add_pl_selected_idx = -1;
+    ui->add_pl_selected_id = 0;
+    ui->add_pl_selected_core_id[0] = '\0';
+    (void)mzt_add_pl_resolve_selected(ui, st);
+}
+
+bool mzt_add_pl_can_create_new(const mzt_ui *ui, const mzt_ipc_state *st) {
+    if (ui != NULL && ui->album_add.count > 0U) {
+        return st != NULL && st->playlist_editions;
+    }
+    return true;
+}
+
+bool mzt_add_pl_has_duplicate_name(const mzt_ipc_state *st, bool live, int idx) {
+    if (!live || st == NULL || idx < 0 || (size_t)idx >= st->playlist_count) {
+        return false;
+    }
+    const char *name = st->playlists[idx].name;
+    if (name[0] == '\0') {
+        return false;
+    }
+    for (size_t i = 0U; i < st->playlist_count; ++i) {
+        if ((int)i != idx && strcasecmp(st->playlists[i].name, name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool mzt_prompt_is_playlist_action(mzt_prompt_action action) {
+    switch (action) {
+    case MZT_PROMPT_NEW_PLAYLIST:
+    case MZT_PROMPT_NEW_PLAYLIST_WITH_PATHS:
+    case MZT_PROMPT_RENAME_PLAYLIST:
+    case MZT_PROMPT_SAVE_QUEUE_AS:
+    case MZT_PROMPT_FORK_QUEUE:
+        return true;
+    case MZT_PROMPT_NONE:
+    case MZT_PROMPT_EXTENSION_ACTION:
+        return false;
+    }
+    return false;
+}
+
+bool mzt_prompt_has_trimmed_text(const mzt_ui *ui) {
+    if (ui == NULL) {
+        return false;
+    }
+    const char *raw = p6_text_input_text(&ui->modal_text_input);
+    if (raw == NULL) {
+        return false;
+    }
+    while (*raw == ' ' || *raw == '\t') {
+        raw++;
+    }
+    return *raw != '\0';
+}
+
+bool mzt_prompt_matches_existing_playlist(const mzt_ui *ui, const mzt_ipc_state *st) {
+    if (ui == NULL || st == NULL || st->playlist_count == 0U) {
+        return false;
+    }
+    if (ui->prompt_action != MZT_PROMPT_NEW_PLAYLIST &&
+        ui->prompt_action != MZT_PROMPT_NEW_PLAYLIST_WITH_PATHS &&
+        ui->prompt_action != MZT_PROMPT_RENAME_PLAYLIST &&
+        ui->prompt_action != MZT_PROMPT_FORK_QUEUE) {
+        return false;
+    }
+    const char *s = p6_text_input_text(&ui->modal_text_input);
+    while (*s == ' ' || *s == '\t') {
+        s++;
+    }
+    size_t len = strlen(s);
+    while (len > 0U && (s[len - 1U] == ' ' || s[len - 1U] == '\t')) {
+        len--;
+    }
+    if (len == 0U) {
+        return false;
+    }
+    for (size_t i = 0U; i < st->playlist_count; ++i) {
+        const mzt_playlist_info *pl = &st->playlists[i];
+        if (ui->prompt_action == MZT_PROMPT_RENAME_PLAYLIST) {
+            bool self = ui->prompt_target_pl_core_id[0] != '\0'
+                ? strcmp(pl->core_id, ui->prompt_target_pl_core_id) == 0
+                : (ui->prompt_target_pl_id > 0 && pl->id == ui->prompt_target_pl_id);
+            if (self) {
+                continue;
+            }
+        }
+        if (strlen(pl->name) == len && strncasecmp(pl->name, s, len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void mzt_sel_clear(mzt_ui *ui) {
     if (ui == NULL) return;
     ush_selection_clear(ui->row_selection);
@@ -2555,6 +2864,8 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
     p6_text_input_init(&ui->history_view.inline_input);
     p6_text_input_init(&ui->history_modal.inline_input);
     p6_text_input_init(&ui->modal_text_input);
+    p6_text_input_init(&ui->add_pl_search_input);
+    ui->add_pl_selected_idx = -1;
 
     mzt_layout_apply_preset(&ui->layout, MZT_PRESET_CLASSIC);
     mzt_refresh_active_theme(ui);
@@ -2709,6 +3020,7 @@ void mzt_ui_destroy(mzt_ui *ui) {
     p6_text_input_destroy(&ui->history_view.inline_input);
     p6_text_input_destroy(&ui->history_modal.inline_input);
     p6_text_input_destroy(&ui->modal_text_input);
+    p6_text_input_destroy(&ui->add_pl_search_input);
     free(ui->psb_matches);
     free(ui->album_marked_keys);
     free(ui->track_clipboard);
@@ -7898,6 +8210,9 @@ void mzt_close_all_popups(mzt_ui *ui) {
     if (ui->active_modal == MZT_MODAL_TEXT_PROMPT) {
         p6_text_input_set_focused(&ui->modal_text_input, false, 0ULL);
         ui->prompt_action = MZT_PROMPT_NONE;
+    }
+    if (ui->active_modal == MZT_MODAL_ADD_TO_PLAYLIST) {
+        p6_text_input_set_focused(&ui->add_pl_search_input, false, 0ULL);
     }
     ui->active_modal = MZT_MODAL_NONE;
     mzt_ui_cancel_modal_sb_drags(ui);
