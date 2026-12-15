@@ -23,6 +23,9 @@ BUILD = Path(sys.argv[1]).resolve()
 TESTS = Path(__file__).resolve().parent
 EXT = "example.service-seek"
 
+sys.path.insert(0, str(TESTS))
+from check_umber_ipc import UnixJsonClient  # noqa: E402
+
 sys.path.insert(0, str(TESTS / "bridge"))
 _saved_argv = list(sys.argv)
 sys.argv[1:] = [str(BUILD / "muzaiten"), str(BUILD / "muzaiten-qt-fixture"), str(TESTS / "musicdata/contract.tar.gz")]
@@ -432,6 +435,26 @@ def verify_seek_sequence(env, gateway, item: str, label: str, sequential: bool, 
         assert not range_reqs, f"{label}: unexpected Range headers on sequential handle: {range_reqs}"
 
 
+def verify_webm_spectrum(env):
+    """After a service seek, the audible occurrence owns fresh frames of the 440 Hz fixture."""
+    status = ctl(env, "status")
+    owner = {"occurrence_id": status["track"]["occurrence_id"], "play_instance_id": status["play_instance_id"]}
+    with UnixJsonClient(ctl(env, "runtime", "status")["runtime_socket"]) as runtime:
+        def sample(after):
+            reply = runtime.request({"command": "playback-spectrum", "args": owner})
+            assert reply["ok"], reply
+            if not reply["available"] or reply["sequence"] <= after:
+                return None
+            assert all(reply[key] == value for key, value in owner.items()), reply
+            bands = reply["bands"]
+            assert len(bands) == 32 and max(bands) > 0 and reply["level"] > 0, reply
+            assert 11 <= bands.index(max(bands)) <= 13, reply
+            return reply["sequence"]
+
+        first = until(lambda: sample(0), "service spectrum after seek", timeout=3)
+        until(lambda: sample(first), "advancing service spectrum", timeout=3)
+
+
 def seed_chromaprint_rows(core_db: Path, count: int = 1000):
     assert core_db.is_file(), f"core.sqlite not found at {core_db}"
     blob = bytes([0x5A] * 4096)
@@ -590,6 +613,7 @@ def main():
         with desktop(env_host, root / "host.log"):
             enable_extension(env_host, state_host, helper_cfg)
             verify_seek_sequence(env_host, gateway, "seq-cues-end", "host/seq-cues-end", sequential=True)
+            verify_webm_spectrum(env_host)
             verify_seek_sequence(env_host, gateway, "seq-cues-front", "host/seq-cues-front", sequential=True)
             verify_seek_sequence(env_host, gateway, "seq-no-cues", "host/seq-no-cues", sequential=True)
             verify_seek_sequence(env_host, gateway, "seq-paced", "host/seq-paced", sequential=True)
@@ -830,6 +854,7 @@ def main():
         with desktop(env_gst, root / "gst.log"):
             enable_extension(env_gst, state_gst, helper_cfg)
             verify_seek_sequence(env_gst, gateway, "seq-cues-end", "gstreamer/seq-cues-end", sequential=False)
+            verify_webm_spectrum(env_gst)
             verify_seek_sequence(env_gst, gateway, "seq-no-cues", "gstreamer/seq-no-cues", sequential=False)
             verify_seek_sequence(env_gst, gateway, "dash-ranged", "gstreamer/dash-ranged", sequential=False)
             print("PASS: gstreamer fallback fetcher seeks (cues-end + no-cues + dash-ranged)")
