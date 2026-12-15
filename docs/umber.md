@@ -416,22 +416,22 @@ to toggle Play-Next badges and enable Live Mirror for a linked playlist. The
 playlist difference bar shows additions, removals, moves, or temporary detours.
 It hides when the queue is in sync and Live Mirror is off.
 
-A finite playlist loads further members as you scroll toward the end or
-playback approaches the loaded boundary. This works with Autoplay off and
-with Repeat All, without eagerly downloading remaining pages. Manual Enqueue
-additions sit after the complete finite selection and never behind unbounded
-recommendations: later pages splice at the virtual boundary before those manual
-rows, leaving manual edits, the playing occurrence, and the upstream playlist
-untouched. Explicit Play can start a new song immediately while keeping its
-queue position after the finite selection, and Play Next keeps priority ahead
-of upcoming finite pages. Removing or moving the loaded tail keeps remaining
-pages available while at least one row from the finite collection stays in
-Queue; clearing or replacing Queue, or removing every row of the collection,
-ends continuation. Live provider cursors are session-scoped and do not resume
-across runtime restarts, though Queue order and any linked playlist draft
-restore intact. An expired page can resume only after the service confirms the
-entries already read in the same order. A failed refresh leaves a **Retry**
-action on the saved view.
+A finite playlist loads more tracks as you scroll or play toward the end.
+This works with Autoplay off and with Repeat All.
+
+- **Enqueue** puts your song after the full selection and before generated
+  recommendations. Later playlist pages arrive ahead of your song.
+- **Play** starts the song immediately. A new song keeps its position after
+  the selection.
+- **Play Next** takes priority over the remaining playlist tracks.
+
+You can move or remove the last loaded track. Loading continues while at
+least one track from the selection remains. Clearing or replacing the Queue
+ends that session. Restarting the runtime restores loaded tracks and the
+linked playlist draft. Reopen the collection to load more from the service.
+An expired page can resume only after the service confirms the order of
+tracks already read. A failed refresh leaves a **Retry** action on the saved
+view.
 
 When you reopen a service playlist, the header shows how many displayed
 rows the service has confirmed. Rows marked **Saved** show the previous
@@ -449,7 +449,7 @@ Use **Playback > Autoplay source**, the Queue context menu (`Autoplay source: â€
 or right-clicking the player bar Autoplay button to keep **Automatic** selection
 or pin **Local Radio** or a specific enabled radio-capable extension mid-session.
 When an active extension declares a manifest `recommendation_label`, the Queue
-divider and continuation button use that bounded label; otherwise they default to
+divider and continuation button use that label. Otherwise they default to
 `Autoplay Â· <Source>` and `Add recommended tracks`. If a selected source is
 unavailable or has no eligible track in the queue, the Queue footer shows the
 reason alongside a **Use Automatic** recovery button.
@@ -837,7 +837,17 @@ keeps the catalogue open. Alt+Right still goes forward.
 
 Per-scope keybindings are stored in `keybindings.dsl` (`[navigation]`, `[queue]`, `[library]`, `[explorer]`) and dispatched according to the active view and focused pane so scope bindings (such as `Space`, `n`, `s`, `/`, `a`, `q`) never collide with global shortcuts. `Settings > Keybindings...` edits all four scopes and per-scope presets (`dired_hjkl`, `vim`, `dired`).
 
-By default, Library panel traversal (`h`/`l` or any keys bound to **Previous panel** / **Next panel**) follows the visible panel order configured in `View > Panel order...` (`panel-order` in `.layout` / `workspace.state`), skipping hidden panes (including a hidden Artists, Albums, Tracks, or right-sidebar Queue pane, and Tracks in Music Explorer mode) while preserving each pane's independent focus and scroll anchors. If `[library]` in `keybindings.dsl` explicitly sets `focus-order <panels...>` (including when it matches the default `artists albums tracks queue`, or when migrated from a legacy `mainPanel.focusOrder` setting), that keyboard `focus-order` takes precedence over `View > Panel order...` and is never overwritten by the Panel Order dialog. Saving key-only edits in `Settings > Keybindings...` omits `focus-order` while in automatic mode so it never shadows `View > Panel order...`. Both `View > Panel order...` and the **Library** tab of `Settings > Keybindings...` display the active traversal precedence; click **Follow Panel Order** in `Settings > Keybindings...` (or write `focus-order auto` / omit `focus-order` in `keybindings.dsl`) to return to automatic mode without discarding other keybindings or profiles.
+In Library, **Previous panel** and **Next panel** (`h` and `l` by default)
+follow **View > Panel order...** and skip hidden panes. Each pane keeps its
+focus and scroll position. Music Explorer hides Tracks.
+
+An explicit `focus-order` in the `[library]` section of `keybindings.dsl`
+takes precedence, even when the list matches the original order. This
+includes an order imported from `mainPanel.focusOrder`. Both editors show
+which order is active. To follow the layout again, choose **Follow Panel
+Order** on the Library tab of **Settings > Keybindings...** and save. You
+can also write `focus-order auto` or remove the line. Other bindings stay
+intact. Changing panel positions preserves an explicit keyboard order.
 
 | Scope / Key | Default action |
 |-------------|----------------|
@@ -938,7 +948,12 @@ Clients subscribe to push deltas across 11 domains via `subscribe`:
 - **Request-ID multiplexed IPC:** requests carry an opt-in `request_id` (advertised via `multiplexed_requests` on `hello`/`runtime-info`) so replies correlate out-of-order without head-of-line blocking behind slow reader, artwork (up to 32 concurrent in-flight requests), or extension queries while preserving FIFO ordering when `request_id` is omitted.
 - **Authoritative live track-advance sync:** `status` and `playback` deltas carry current track metadata from `PlayerCore::currentTrack()`, firing on track change, metadata update, and duration change with generation-guarded current artwork updates and a monotonic `timebase` snapshot (`PlayerCore` anchor position, timestamp, and playback rate) for 60 fps seek-bar interpolation without polling.
 - **Uncapped list queries and viewport-sliced queue:** runtime list RPCs accept `limit: 0` for unbounded reads while `queue` and `queue-slice` support `offset`, `limit`, and `around_current`; `status` exposes `dynamic_queue_has_more`/`loading`/`generated` and `active_jobs`, and `trackToJson` includes `duration_ms`, top-level `occurrence_id`, audio format fields, ratings, flags, artwork keys, and extension metadata sparsely.
-- **Occurrence-bound queue edits:** `queue-remove`, `queue-move`, and `queue-insert` carry `expected_queue_revision` alongside complete source `occurrences` and destination anchors (`before_start` or `after_occurrence`). On viewport-sliced queues (> 512 items), the main Queue resolves off-slice selected rows and destination anchors via bounded `queue` window fetches pinned to the current connection, incarnation, and revision; any revision or incarnation change, missing occurrence, or exceeded window budget cancels the edit without partial mutation or raw-row fallback.
+- Queue edits use `expected_queue_revision`. Removal and move requests
+  identify every selected occurrence. Insert and move requests specify
+  `before_start` or an `after_occurrence` anchor. For queues over 512 items,
+  the desktop can fetch missing rows or anchors across up to 64 windows
+  within five seconds. A change in connection, Queue revision or runtime
+  incarnation invalidates the whole edit.
 - Active-track status, track details and queue rows can carry `entity_links.artist` and `entity_links.album`. Pass the published object as `target` to `extension-catalogue-detail` with the track's `occurrence_id` and `field` (`artist` or `album`). The reply opens a route at the detail result. `extension-radio-start` takes `occurrence_id` and the row's `extension_radio` target. Both commands validate the target against the current extension connection.
 - **Core playlist writes** accept an ordered array of library file paths in
   `paths` for `playlist-create` and `playlist-add-items`. Every occurrence
@@ -991,13 +1006,13 @@ for the visible items.
   (4 MiB by default) even when playlists and items carry full 64 KiB comments
   or heavily JSON-escaped text. Both commands accept optional `offset`
   (default `0`) and `limit` (`playlists-list` defaults to `0`, meaning
-  unbounded by item count; `playlist-tracks` defaults to `500`, with `0`
+  unbounded by item count. `playlist-tracks` defaults to `500`, with `0`
   requesting all remaining items). The runtime measures the actual compact
   UTF-8 JSON response bytes (including JSON escapes, framing, `request_id`,
   and playlist metadata) and ends a page before exceeding its per-reply byte
   budget (half of the active IPC cap minus framing margin), while always
   admitting at least one entry when entries remain at `offset`. Both replies
-  return `revision`, `total_count`, `offset`, `limit`, and `has_more`;
+  return `revision`, `total_count`, `offset`, `limit`, and `has_more`.
   `playlist-tracks` also includes `playlist` and the full-playlist
   `playlist_basis` on every page. When `has_more` is true, continue from
   `offset` plus the returned array length while checking that `revision`,

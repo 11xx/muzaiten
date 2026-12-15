@@ -1609,7 +1609,7 @@ static bool queue_step_action_inner(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         mzt_queue_cancel_action(ui);
         if (sent) {
             mzt_sel_clear(ui);
-            mzt_ui_set_notice(ui, n > 1U ? "Removed selected tracks from queue" : "Removed track from queue");
+            mzt_ui_set_notice(ui, n > 1U ? "Removing selected tracks from queue" : "Removing track from queue");
         } else {
             mzt_ui_set_notice(ui, fail_notice);
         }
