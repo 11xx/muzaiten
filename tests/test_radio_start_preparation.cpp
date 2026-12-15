@@ -1243,21 +1243,8 @@ private slots:
         QVERIFY(std::abs(inputs.seedCandidate.audioCentroid.at(0) - expectedX) < 1e-5F);
         QVERIFY(std::abs(inputs.seedCandidate.audioCentroid.at(1) - expectedY) < 1e-5F);
 
-        double freshPinnedCoreAudio = 0.0;
-        double freshPinnedOutlierAudio = 0.0;
-        {
-            QRandomGenerator rng(777u);
-            RadioSession session(inputs.pool, inputs.affinities, inputs.genreIdf, inputs.seedCandidate,
-                                 /*exploration=*/0, 1'700'000'000, &rng, TrackScorer::defaultWeights(),
-                                 inputs.embeddings);
-            const QVector<Track> picks = session.nextTracks(2, {}, resolve);
-            QCOMPARE(picks.size(), 2);
-            freshPinnedCoreAudio = audioComponent(session.reasonComponentsFor(coreCandidate.path));
-            freshPinnedOutlierAudio = audioComponent(session.reasonComponentsFor(outlierCandidate.path));
-            QVERIFY(freshPinnedCoreAudio > freshPinnedOutlierAudio + 0.5);
-        }
-
-        // 2. Restored artist sessions (pinned and drift) match the fresh multi-recording centroid scoring.
+        // Compare matching session modes. A drifting session updates its
+        // musical context as it selects tracks, unlike a pinned session.
         const QJsonObject savedArtistState{
             {QStringLiteral("active"), true},
             {QStringLiteral("kind"), QStringLiteral("artist")},
@@ -1272,6 +1259,18 @@ private slots:
             req.nowSecs = 1'700'000'000;
             req.weights = TrackScorer::defaultWeights();
             req.sessionDecay = TrackScorer::defaultSessionDecay();
+            QRandomGenerator rng(777u);
+            auto fresh = anchorMode == QStringLiteral("pinned")
+                ? std::make_unique<RadioSession>(inputs.pool, inputs.affinities, inputs.genreIdf,
+                    inputs.seedCandidate, req.exploration, req.nowSecs, &rng, req.weights,
+                    inputs.embeddings, req.sessionDecay)
+                : std::make_unique<RadioSession>(inputs.pool, inputs.affinities, inputs.genreIdf,
+                    QVector<TrackScorer::Candidate>{inputs.seedCandidate}, RadioSession::ContextMode::MovingContext,
+                    req.exploration, req.nowSecs, &rng, req.weights, inputs.embeddings, req.sessionDecay);
+            QCOMPARE(fresh->nextTracks(2, {}, resolve).size(), 2);
+            const double freshCoreAudio = audioComponent(fresh->reasonComponentsFor(coreCandidate.path));
+            const double freshOutlierAudio = audioComponent(fresh->reasonComponentsFor(outlierCandidate.path));
+            QVERIFY(freshCoreAudio > freshOutlierAudio + 0.5);
             const RestoredRadio restored = prepareRestoredRadio(sources, req);
             QVERIFY2(restored.session != nullptr, qPrintable(restored.discardReason));
             QCOMPARE(restored.representativePath, rep.path);
@@ -1280,8 +1279,8 @@ private slots:
             const double restoredCoreAudio = audioComponent(restored.session->reasonComponentsFor(coreCandidate.path));
             const double restoredOutlierAudio = audioComponent(restored.session->reasonComponentsFor(outlierCandidate.path));
             QVERIFY(restoredCoreAudio > restoredOutlierAudio + 0.5);
-            QVERIFY(std::abs(restoredCoreAudio - freshPinnedCoreAudio) < 1e-5);
-            QVERIFY(std::abs(restoredOutlierAudio - freshPinnedOutlierAudio) < 1e-5);
+            QVERIFY(std::abs(restoredCoreAudio - freshCoreAudio) < 1e-5);
+            QVERIFY(std::abs(restoredOutlierAudio - freshOutlierAudio) < 1e-5);
         }
 
         // 3. Mixed incompatible active generations in v5 fall back cleanly to genre/era scoring.
