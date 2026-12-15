@@ -152,6 +152,10 @@ static bool password_focused(const mzt_ui *ui) {
 }
 
 static bool focus_entry(mzt_ui *ui, SDL_Window *win, const char *id, bool set_focus) {
+    if (!strcmp(id, "settings/find") && mzt_settings_hosted(ui)) {
+        if (set_focus) (void)mzt_settings_activate(ui, MZT_SETTINGS_PAGES, NULL, win);
+        return ui->hub.searching;
+    }
     if (ui->active_sheet == MZT_SHEET_SETTINGS) {
         int slot = !strcmp(id, "settings/volume") ? 0 : !strcmp(id, "settings/slice") ? 1 : -1;
         if (slot < 0 || ui->repeat_select.expanded || ui->shuffle_select.expanded) return false;

@@ -460,6 +460,11 @@ bool mzt_ui_run_smoke_sheets(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd, int wi
         return false;
     }
 
+    if (ui->hub.page != MZT_SETTINGS_APPEARANCE) return false;
+    send_key_ev(ui, ipc, SDLK_F, SDL_KMOD_CTRL);
+    send_text_ev(ui, ipc, "volume");
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    if (ui->hub.page != MZT_SETTINGS_PLAYBACK) return false;
     send_text_ev(ui, ipc, "150");
     send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
     (void)mzt_ipc_drain(ipc, 3000);
@@ -3412,6 +3417,7 @@ static bool smoke_overlay_containment(mzt_renderer *rnd, int width, int height) 
     p6_text_input_set_focused(&ui->search_input, true, 1U);
     send_key_ev(ui, ipc, SDLK_COMMA, SDL_KMOD_CTRL);
     if (ui->active_sheet != MZT_SHEET_SETTINGS || mzt_active_text_input(ui, NULL, NULL) != NULL) goto done;
+    if (!mzt_settings_activate(ui, MZT_SETTINGS_PLAYBACK, ipc, NULL)) goto done;
     p6_select_set_expanded(&ui->repeat_select, true);
     send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
     if (ui->active_sheet != MZT_SHEET_SETTINGS || ui->repeat_select.expanded) goto done;

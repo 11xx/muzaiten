@@ -6450,7 +6450,7 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
         break;
     /* Settings */
     case MZT_ACT_SET_PREFS:
-        mzt_ui_set_sheet(ui, MZT_SHEET_SETTINGS, win);
+        mzt_settings_open(ui, win);
         break;
     case MZT_ACT_SET_KEYBINDINGS:
         mzt_dialogs_open(ui, MZT_DLG_KEYBINDINGS, ipc, win);
@@ -11422,7 +11422,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
 
         /* PlayerBar controls */
         if (hit_id == ID_STATUS_LAYOUT) {
-            mzt_ui_set_sheet(ui, MZT_SHEET_SETTINGS, win);
+            mzt_settings_open(ui, win);
             return true;
         }
         if (activate_player(ui, ipc, st, win, hit_id, mx >= hit_rect.x + 28.0f)) return true;
@@ -12163,7 +12163,8 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         }
 
         if (!contained && ctrl && !shift && key == SDLK_COMMA) {
-            mzt_ui_set_sheet(ui, ui->active_sheet == MZT_SHEET_SETTINGS ? MZT_SHEET_NONE : MZT_SHEET_SETTINGS, win);
+            if (ui->active_sheet == MZT_SHEET_SETTINGS) mzt_ui_set_sheet(ui, MZT_SHEET_NONE, win);
+            else mzt_settings_open(ui, win);
             return true;
         }
         if (!contained && ctrl && shift && key == SDLK_A) {
@@ -13095,7 +13096,11 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
     const mzt_lib_panel_id prior_panel = ui->lib_focus_panel;
     const bool pending_link = mzt_ipc_get_state(ipc)->ext_track_link_pending;
     const uint64_t prior_lookup = ui->locate_serial;
-    bool handled = handle_event(ui, ev, ipc, win, overlay);
+    bool handled = ((overlay == MZT_OVERLAY_SHEET_BASE + MZT_SHEET_SETTINGS ||
+         (overlay == MZT_OVERLAY_MODAL_BASE + MZT_MODAL_SCROBBLING && ui->dlg.active == MZT_DLG_NONE) ||
+         (ui->dlg.active != MZT_DLG_NONE && overlay == (uint64_t)(MZT_OVERLAY_DIALOG_BASE + ui->dlg.active) &&
+          ui->hub.page != MZT_SETTINGS_SCROBBLING)) && mzt_settings_handle(ui, ev, ipc, win));
+    if (!handled) handled = handle_event(ui, ev, ipc, win, overlay);
     mzt_playlist_sync_marks(ui, mzt_ipc_get_state(ipc));
     if (prior_view != ui->view || (navigation && prior_row != keyboard_row(ui)) ||
         (ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN && handled)) {

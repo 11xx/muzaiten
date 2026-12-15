@@ -1248,6 +1248,38 @@ typedef struct mzt_marquees {
     float touch_x, touch_y;
 } mzt_marquees;
 
+typedef enum mzt_settings_page {
+    MZT_SETTINGS_APPEARANCE, MZT_SETTINGS_LIBRARY, MZT_SETTINGS_PLAYBACK,
+    MZT_SETTINGS_QUEUE, MZT_SETTINGS_OUTPUT, MZT_SETTINGS_RESUME,
+    MZT_SETTINGS_RADIO, MZT_SETTINGS_SEARCH, MZT_SETTINGS_KEYS,
+    MZT_SETTINGS_SCROBBLING, MZT_SETTINGS_RECOVERY, MZT_SETTINGS_PANELS,
+    MZT_SETTINGS_PAGES
+} mzt_settings_page;
+
+typedef struct mzt_appearance {
+    mzt_theme_id theme;
+    int height;
+    bool cover, bottom, scroll;
+} mzt_appearance;
+
+typedef struct mzt_settings_hit {
+    gishur_box box;
+    const char *label;
+    int action;
+    bool selected;
+} mzt_settings_hit;
+
+typedef struct mzt_settings_hub {
+    bool open, searching;
+    mzt_settings_page page;
+    int pending, keyboard, result;
+    char query[64];
+    gishur_box rail, body;
+    mzt_settings_hit hits[48];
+    int count;
+    mzt_appearance draft, initial;
+} mzt_settings_hub;
+
 struct mzt_ui {
     mzt_marquees marquees;
     umber *measure_core;
@@ -2082,6 +2114,7 @@ struct mzt_ui {
     mzt_ascii_adv_table ascii_adv_cache[MZT_ASCII_ADV_STYLE_CAP];
 
     /* Settings & Auth Sheets (P6b + P6c) */
+    mzt_settings_hub hub;
     mzt_sheet active_sheet;
     p6_select repeat_select;
     p6_select shuffle_select;
@@ -2253,6 +2286,16 @@ void mzt_emit_combo_box(mzt_ui *ui, uint32_t elem, const gishur_box *b,
 bool mzt_backing_buffer_is_zeroed(const mzt_ui *ui);
 void mzt_sync_text_input_mode(mzt_ui *ui, SDL_Window *win);
 void mzt_clear_settings_focus(mzt_ui *ui);
+void mzt_settings_open(mzt_ui *ui, SDL_Window *win);
+void mzt_settings_begin(mzt_ui *ui);
+float mzt_settings_rail_width(float vw);
+bool mzt_settings_hosted(const mzt_ui *ui);
+void mzt_settings_rail(mzt_ui *ui, gishur_box body);
+gishur_box mzt_settings_frame(mzt_ui *ui, float vw, float vh);
+void mzt_settings_emit(mzt_ui *ui, const mzt_ipc_state *st, float vw, float vh);
+bool mzt_settings_handle(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Window *win);
+bool mzt_settings_activate(mzt_ui *ui, int action, mzt_ipc *ipc, SDL_Window *win);
+
 void mzt_set_settings_focus_slot(mzt_ui *ui, int slot, SDL_Window *win);
 int mzt_current_settings_focus_slot(const mzt_ui *ui);
 void mzt_scrub_auth_sheet_secret(mzt_ui *ui, bool clear_notice);

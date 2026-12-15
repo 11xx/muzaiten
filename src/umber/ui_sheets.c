@@ -458,10 +458,16 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
 
     bool compact_h = (vh < 460.0f);
     bool is_settings = (ui->active_sheet == MZT_SHEET_SETTINGS);
-    bool two_col = is_settings && !compact_h && vw >= 760.0f;
+    if (is_settings && ui->hub.open && ui->hub.page != MZT_SETTINGS_PLAYBACK) {
+        mzt_settings_emit(ui, ipc, vw, vh);
+        out_frame->count = ui->cmd_count;
+        return;
+    }
+    float rail = is_settings ? mzt_settings_rail_width(vw) : 0;
+    bool two_col = is_settings && !compact_h && vw - rail >= 740.0f;
     bool two_col_mgr = !is_settings && !compact_h && vw >= 780.0f && vh >= 520.0f;
     float card_w = is_settings ? (two_col ? 740.0f : 520.0f) : (two_col_mgr ? 860.0f : 540.0f);
-    if (card_w > vw - 32.0f) card_w = vw - 32.0f;
+    if (card_w > vw - rail - 32.0f) card_w = vw - rail - 32.0f;
     if (card_w < 300.0f) card_w = 300.0f;
 
     p6_select *active_sel = NULL;
@@ -506,7 +512,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
         sr.cross_align = GISHUR_ALIGN_CENTER;
         sr.width = gishur_size_fixed(vw);
         sr.height = gishur_size_fixed(vh);
-        sr.padding = gishur_edges_xy(16.0f, compact_h ? 8.0f : 16.0f);
+        sr.padding = gishur_edges_make(16 + rail, 16, compact_h ? 8 : 16, compact_h ? 8 : 16);
         gishur_node_idx n_sroot = mzt_push_node(ui->sheet_gctx, &sr);
 
         gishur_decl sc = gishur_decl_default(gishur_id_make(ID_SH_CARD), n_sroot);
@@ -527,7 +533,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
         shdr.gap = 8.0f;
         gishur_node_idx n_shdr = mzt_push_node(ui->sheet_gctx, &shdr);
 
-        const char *stitle = is_settings ? "Settings & Layout" : "Extensions";
+        const char *stitle = is_settings ? "Playback and layout" : "Extensions";
         mzt_push_text_node(ui->sheet_gctx, ID_SH_TITLE, n_shdr, stitle, STYLE_HEADING,
                            gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(22.0f));
         if (is_settings) {
@@ -538,7 +544,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
         }
 
         const char *ssub = is_settings
-            ? "Audio playback controls, live runtime sync, theme, and declarative workspace layout"
+            ? "Playback changes take effect immediately."
             : "Extensions run locally with your user permissions and are not sandboxed.";
         mzt_push_text_node(ui->sheet_gctx, ID_SH_SUBTITLE, n_sh_card, ssub, STYLE_CAPTION,
                            gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(15.0f));
@@ -576,7 +582,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             }
 
             if (!compact_h) {
-                mzt_push_text_node(ui->sheet_gctx, ID_SH_SEC_AUDIO, n_left, "AUDIO & PLAYBACK", STYLE_CAPTION,
+                mzt_push_text_node(ui->sheet_gctx, ID_SH_SEC_AUDIO, n_left, "Playback", STYLE_CAPTION,
                                    gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(15.0f));
             }
 
@@ -588,7 +594,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             vg.gap = 4.0f;
             gishur_node_idx n_vg = mzt_push_node(ui->sheet_gctx, &vg);
 
-            mzt_push_text_node(ui->sheet_gctx, ID_SH_VOL_LBL, n_vg, "Volume (%) [0..100, step 5]",
+            mzt_push_text_node(ui->sheet_gctx, ID_SH_VOL_LBL, n_vg, "Volume (%)",
                                STYLE_SMALL_BOLD, gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(15.0f));
 
             gishur_decl vr = gishur_decl_default(gishur_id_make(ID_SH_VOL_ROW), n_vg);
@@ -636,7 +642,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             sg.gap = 4.0f;
             gishur_node_idx n_sg = mzt_push_node(ui->sheet_gctx, &sg);
 
-            mzt_push_text_node(ui->sheet_gctx, ID_SH_SLICE_LBL, n_sg, "Queue Slice Size [20..500]",
+            mzt_push_text_node(ui->sheet_gctx, ID_SH_SLICE_LBL, n_sg, "Queue page size",
                                STYLE_SMALL_BOLD, gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(15.0f));
 
             gishur_decl srw = gishur_decl_default(gishur_id_make(ID_SH_SLICE_ROW), n_sg);
@@ -821,7 +827,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             n_shuf_trig = mzt_push_node(ui->sheet_gctx, &strig);
 
             if (two_col) {
-                mzt_push_text_node(ui->sheet_gctx, ID_SH_SEC_LAYOUT, n_right, "THEME & LAYOUT CUSTOMIZATION",
+                mzt_push_text_node(ui->sheet_gctx, ID_SH_SEC_LAYOUT, n_right, "Layout",
                                    STYLE_CAPTION, gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(15.0f));
 
                 gishur_decl th_row = gishur_decl_default(gishur_id_make(ID_SH_THEME_ROW), n_right);
@@ -1224,13 +1230,17 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
     mzt_emit_fill(ui, ID_SH_ROOT, &full_vp, 0.0f, th->sheet_scrim, 0U);
 
     if (mzt_find_box(&sgf, ID_SH_CARD, &b)) {
+        if (is_settings) {
+            ui->hub.rail.x = b.x - rail;
+            mzt_settings_rail(ui, b);
+        }
         mzt_emit_shadow(ui, ID_SH_CARD, &b, 8.0f, 18.0f, 6.0f, th->shadow_soft, 0U);
         mzt_emit_fill(ui, ID_SH_CARD, &b, 8.0f, th->is_dark ? th->chrome_elev : th->surface_mid, 0U);
         mzt_emit_border(ui, ID_SH_CARD, &b, 8.0f, 1.0f, th->btn_border, 0U);
     }
 
     if (mzt_find_box(&sgf, ID_SH_TITLE, &b)) {
-        const char *stitle = is_settings ? "Settings & Layout" : "Extensions";
+        const char *stitle = is_settings ? "Playback and layout" : "Extensions";
         mzt_emit_text(ui, ID_SH_TITLE, &b, stitle, STYLE_HEADING, th->text_primary, false, false, 0U);
     }
     bool sheet_hover = active_sel == NULL && !ui->ext_mgr_manage_open && !ui->ext_mgr_storage_open &&
@@ -1240,14 +1250,14 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
     }
     if (mzt_find_box(&sgf, ID_SH_SUBTITLE, &b)) {
         const char *ssub = is_settings
-            ? "Audio playback controls, live runtime sync, theme, and declarative workspace layout"
+            ? "Playback changes take effect immediately."
             : "Extensions run locally with your user permissions and are not sandboxed.";
         mzt_emit_text(ui, ID_SH_SUBTITLE, &b, ssub, STYLE_CAPTION, th->text_secondary, false, false, 0U);
     }
 
     if (is_settings) {
         if (mzt_find_box(&sgf, ID_SH_SEC_AUDIO, &b)) {
-            mzt_emit_text(ui, ID_SH_SEC_AUDIO, &b, "AUDIO & PLAYBACK", STYLE_CAPTION_BOLD, th->text_secondary, false, false, 0U);
+            mzt_emit_text(ui, ID_SH_SEC_AUDIO, &b, "Playback", STYLE_CAPTION_BOLD, th->text_secondary, false, false, 0U);
         }
 
         const struct {
@@ -1256,9 +1266,9 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             const char *lbl;
         } num_specs[2] = {
             {&ui->volume_numeric, ID_SH_VOL_LBL, ID_SH_VOL_DEC, ID_SH_VOL_FIELD, ID_SH_VOL_INC,
-             ID_SH_VOL_NOTE, "Volume (%) [0..100, step 5]"},
+             ID_SH_VOL_NOTE, "Volume (%)"},
             {&ui->slice_numeric, ID_SH_SLICE_LBL, ID_SH_SLICE_DEC, ID_SH_SLICE_FIELD, ID_SH_SLICE_INC,
-             ID_SH_SLICE_NOTE, "Queue Slice Size [20..500]"},
+             ID_SH_SLICE_NOTE, "Queue page size"},
         };
         for (int ni = 0; ni < 2; ++ni) {
             const p6_numeric *num = num_specs[ni].num;
@@ -1392,7 +1402,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                 mzt_emit_fill_xywh(ui, ID_SH_COL_RIGHT, b.x - 9.0f, b.y, 1.0f, b.height, 0.0f, th->hairline_dark, 0U);
             }
             if (mzt_find_box(&sgf, ID_SH_SEC_LAYOUT, &b)) {
-                mzt_emit_text(ui, ID_SH_SEC_LAYOUT, &b, "THEME & LAYOUT CUSTOMIZATION", STYLE_CAPTION_BOLD, th->text_secondary, false, false, 0U);
+                mzt_emit_text(ui, ID_SH_SEC_LAYOUT, &b, "Layout", STYLE_CAPTION_BOLD, th->text_secondary, false, false, 0U);
             }
             if (mzt_find_box(&sgf, ID_SH_THEME_SYSTEM, &b)) {
                 mzt_emit_kv_button(ui, ID_SH_THEME_SYSTEM, &b, "System", false,

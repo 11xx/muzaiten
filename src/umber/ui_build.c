@@ -3030,6 +3030,13 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
         if (mh < 300.0f) mh = vh > 300.0f ? 300.0f : vh;
         float mx = floorf((vw - mw) * 0.5f);
         float my = floorf((vh - mh) * 0.5f);
+        if (mzt_settings_hosted(ui)) {
+            gishur_box panel = mzt_settings_frame(ui, vw, vh);
+            mx = panel.x;
+            my = panel.y;
+            mw = panel.width;
+            mh = panel.height;
+        }
         gishur_box mb = {mx, my, mw, mh, gishur_attach_idx_invalid(), 0U};
         ui->popup_modal_rect = (mzt_popup_rect){mx, my, mw, mh, true};
         mzt_emit_shadow(ui, ID_ROOT, &mb, 8.0f, 22.0f, 6.0f, th->shadow_soft, 0U);

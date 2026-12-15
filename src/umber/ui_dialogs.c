@@ -2694,6 +2694,13 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     if (cx < 0.0f) cx = 0.0f;
     if (cy < 0.0f) cy = 0.0f;
 
+    if (mzt_settings_hosted(ui) && ui->hub.page != MZT_SETTINGS_SCROBBLING) {
+        gishur_box panel = mzt_settings_frame(ui, vw, vh);
+        cx = panel.x;
+        cy = panel.y;
+        cw = panel.width;
+        ch = panel.height;
+    }
     d->card_rect = (gishur_box){cx, cy, cw, ch, gishur_attach_idx_invalid(), 0U};
     mzt_emit_shadow(ui, ID_DLG_CARD, &d->card_rect, 8.0f, 18.0f, 6.0f, MZT_RGBA(0, 0, 0, 88), 0U);
     mzt_emit_fill(ui, ID_DLG_CARD, &d->card_rect, 8.0f, th->window_base, 0U);

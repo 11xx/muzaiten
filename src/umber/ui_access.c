@@ -673,11 +673,37 @@ static void workspace(mzt_access *a, const char *root) {
     button(a, root, u->report_warning_box, "frame/manage-reports", "Manage undelivered reports");
 }
 
+static gishur_box settings_bounds(mzt_ui *u, gishur_box body) {
+    if (mzt_settings_hosted(u) && u->hub.rail.width > 0) {
+        body.x = u->hub.rail.x;
+        body.width += u->hub.rail.width;
+    }
+    return body;
+}
+
+static void categories(mzt_access *a, const char *parent) {
+    const mzt_settings_hub *h = &a->ui->hub;
+    if (!mzt_settings_hosted(a->ui)) return;
+    for (int i = 0; i < h->count; ++i) {
+        const mzt_settings_hit *item = &h->hits[i];
+        if (item->action == MZT_SETTINGS_PAGES) {
+            entry(a, parent, item->box, "settings/find", item->label, h->query, h->searching, false);
+            continue;
+        }
+        bool category = item->action < MZT_SETTINGS_PAGES;
+        const char *id = format(a, category ? "settings/category[%d]" : "settings/action[%d]", item->action);
+        node(a, parent, item->box, id, category ? "tab" : "button", item->label, "",
+             ENABLED | SELECTED(item->selected) | (h->keyboard == item->action ? FOCUSED : 0), ACT);
+    }
+}
+
 static void settings(mzt_access *a, const char *root) {
     mzt_ui *u = a->ui;
     const mzt_layout_config *c = &u->layout;
-    const char *p = node(a, root, box(a, ID_SH_CARD), "settings/sheet", "dialog", "Settings & Layout", "",
+    const char *p = node(a, root, settings_bounds(u, u->hub.body), "settings/sheet", "dialog", "Settings & Layout", "",
                          ENABLED | MODAL, 0);
+    categories(a, p);
+    if (u->hub.page != MZT_SETTINGS_PLAYBACK) return;
     button(a, p, box(a, ID_SH_CLOSE), "settings/close", "Close");
     entry(a, p, box(a, ID_SH_VOL_FIELD), "settings/volume", "Volume (%)", u->volume_numeric.text,
           u->volume_numeric.focused, false);
@@ -896,9 +922,10 @@ static void dialog(mzt_access *a, const char *root) {
         }
         return;
     }
-    const char *p = node(a, root, d->card_rect, format(a, "dialog/window[%d]", d->active),
+    const char *p = node(a, root, a->ui->hub.page == MZT_SETTINGS_SCROBBLING ? d->card_rect : settings_bounds(a->ui, d->card_rect), format(a, "dialog/window[%d]", d->active),
                          "dialog", mzt_dialog_title(d->editor_remote ? MZT_DLG_REMOTE_PUSH : d->active),
                          "", ENABLED | MODAL, SCROLL);
+    if (a->ui->hub.page != MZT_SETTINGS_SCROBBLING) categories(a, p);
     static const char *const roles[] = {"", "button", "button", "checkbox", "row", "entry", "entry", "slider", "tab", "combobox", "label"};
     for (int i = 0; i < d->hit_count; ++i) {
         const mzt_dlg_hit *h = &d->hits[i];
@@ -1001,9 +1028,9 @@ static void modal(mzt_access *a, const char *root) {
     bool secret = k == MZT_MODAL_TEXT_PROMPT && u->prompt_action == MZT_PROMPT_EXTENSION_ACTION;
     gishur_box card = popup(u->popup_modal_rect);
     const char *title = k == MZT_MODAL_TEXT_PROMPT && !secret ? u->prompt_title : titles[k];
-    const char *p = node(a, root, card, format(a, "modal/window[%d]", k), "dialog", title, "", ENABLED | MODAL, 0);
+    const char *p = node(a, root, settings_bounds(u, card), format(a, "modal/window[%d]", k), "dialog", title, "", ENABLED | MODAL, 0);
     if (u->popup_modal_scroll_rect.visible) customize(a, p, k, card);
-    if (k == MZT_MODAL_SCROBBLING) history(a, p);
+    if (k == MZT_MODAL_SCROBBLING) { categories(a, p); history(a, p); }
     if (k == MZT_MODAL_ART_RES) {
         gishur_box b = {.x=card.x + 18, .y=card.y + 84, .width=54, .height=26};
         button(a, p, b, "modal/decrease", "Decrease by 64 px");

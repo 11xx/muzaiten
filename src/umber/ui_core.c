@@ -7875,6 +7875,7 @@ uint64_t mzt_sync_overlays(mzt_ui *ui, SDL_Window *win) {
 
 void mzt_close_all_popups(mzt_ui *ui) {
     if (ui == NULL) return;
+    if (ui->active_sheet != MZT_SHEET_SETTINGS) ui->hub.open = false;
     for (int i = 0; i < MZT_POPUP_SCROLL_COUNT; ++i) mzt_popup_scroll_reset(ui, (mzt_popup_scroll_id)i);
     ui->open_menu_idx = -1;
     ui->menu_cursor.owner = 0;
@@ -8296,7 +8297,9 @@ void mzt_sync_text_input_mode(mzt_ui *ui, SDL_Window *win) {
     gishur_box active_box = {0};
     uint32_t active_style = STYLE_SMALL;
     p6_text_input *active_ti = NULL;
-    if (ui->active_sheet == MZT_SHEET_AUTH && !ui->ext_mgr_manage_open && !ui->ext_mgr_storage_open &&
+    if (mzt_settings_hosted(ui) && ui->hub.searching) {
+        need_text = true;
+    } else if (ui->active_sheet == MZT_SHEET_AUTH && !ui->ext_mgr_manage_open && !ui->ext_mgr_storage_open &&
         ui->ext_mgr_prefs_choice_open < 0 && ui->auth_password.focused) {
         need_text = true;
     } else if (mzt_dialogs_has_password_focus(ui)) {
@@ -8406,7 +8409,9 @@ void mzt_ui_set_sheet(mzt_ui *ui, mzt_sheet sheet, SDL_Window *win) {
     ui->picker_epoch++;
     ui->ext_disable_target[0] = '\0';
     ui->report_confirm[0] = ui->report_focus[0] = '\0';
+    ui->hub.open = false;
     ui->active_sheet = sheet;
+    if (sheet == MZT_SHEET_SETTINGS) mzt_settings_begin(ui);
     if (sheet != MZT_SHEET_NONE) {
         mzt_blur_all_text_inputs(ui);
     }
