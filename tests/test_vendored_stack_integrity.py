@@ -9,6 +9,7 @@ import unittest
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent
 
 COMPONENTS = (
+    ("glasswave", r"git\.[0-9a-f]{12}"),
     ("gishur", r"\d+\.\d+\.\d+"),
     ("umber", r"\d+\.\d+\.\d+\.\d+"),
     ("umber-shell", r"\d+\.\d+\.\d+"),

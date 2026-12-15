@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Export the native component at a complete, immutable research commit.
+set -euo pipefail
+if [[ $# != 2 || ! $2 =~ ^[0-9a-f]{40}$ ]]; then
+  echo "usage: $0 UI_STACK_RESEARCH_CHECKOUT FULL_COMMIT" >&2
+  exit 2
+fi
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+checkout=$1
+commit=$2
+study=studies/ushpar/08-glasswave
+dest=$repo/third_party/glasswave
+if [[ $(git -C "$checkout" rev-parse --verify --end-of-options "$commit^{commit}") != "$commit" ]]; then
+  echo "Glasswave requires a commit id" >&2
+  exit 1
+fi
+if [[ -e $dest && -n $(git -C "$repo" status --porcelain --ignored --untracked-files=all -- third_party/glasswave) ]]; then
+  echo 'Commit or set aside changes in third_party/glasswave before refreshing it.' >&2
+  exit 1
+fi
+stage=$(mktemp -d "$repo/third_party/.glasswave.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+git -C "$checkout" archive "$commit" -- "$study"/{Makefile,tools,src,shaders,vendor} | tar -xf - -C "$stage"
+python3 -IB "$stage/$study/tools/compile.py" --check
+make -C "$stage/$study" export DEST="$stage/component"
+(
+  cd "$stage/component"
+  sha256sum --quiet -c SHA256SUMS
+  version="git.${commit:0:12}"
+  printf '%s\n' "$version" >VERSION
+  cat >SOURCE <<EOF
+glasswave $version, ref $commit, commit $commit, unmodified.
+Exported from ui-stack-research/$study with make export.
+The C11 source, shader inputs, optical compiler and Sleeve V2 header come
+from the pinned source. The shader and profile includes are build products.
+The consumer requires neither a shader compiler nor Blender. SLEEVE-UNLICENSE
+applies to sleeve_v2.h. SHA256SUMS covers every file except itself.
+Refresh with scripts/refresh-glasswave UI_STACK_RESEARCH_CHECKOUT FULL_COMMIT.
+EOF
+  find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >SHA256SUMS
+)
+if [[ -d $dest ]]; then
+  mv -- "$dest" "$stage/previous"
+fi
+if ! mv -- "$stage/component" "$dest"; then
+  if [[ -d $stage/previous ]]; then mv -- "$stage/previous" "$dest"; fi
+  exit 1
+fi

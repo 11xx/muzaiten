@@ -1595,6 +1595,28 @@ target_link_libraries(muzaiten_p6 PUBLIC
     PkgConfig::SDL3
 )
 
+# Glasswave is a local rendering component. The release snapshot includes its
+# validated Vulkan modules and the static part of the fin profile.
+add_library(muzaiten_glasswave STATIC
+    third_party/glasswave/art.c
+    third_party/glasswave/gpu.c
+    third_party/glasswave/input.c
+    third_party/glasswave/labels.c
+    third_party/glasswave/layout.c
+    third_party/glasswave/profile.c
+    third_party/glasswave/software.c
+    third_party/glasswave/view.c
+    third_party/glasswave/viscous.c
+)
+set_target_properties(muzaiten_glasswave PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF
+    C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+target_include_directories(muzaiten_glasswave PUBLIC third_party/glasswave)
+target_compile_definitions(muzaiten_glasswave PRIVATE _XOPEN_SOURCE=700)
+target_compile_options(muzaiten_glasswave PRIVATE
+    $<$<C_COMPILER_ID:GNU,Clang>:-ffp-contract=off -Wpedantic -Wall -Wextra>)
+target_link_libraries(muzaiten_glasswave PUBLIC PkgConfig::SDL3 PRIVATE
+    muzaiten::umber_shell_host muzaiten::umber m)
+
 add_executable(muzaiten-umber
     src/umber/sha1.c
     src/umber/sha256.c
