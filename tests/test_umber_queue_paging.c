@@ -842,6 +842,127 @@ int main(void) {
     CHECK(drain_cmd_id("library-scan-discard") != 0ULL);
     mzt_dialogs_close(ui, NULL);
 
+    /* Mixed-queue Autoplay source choice, custom recommendation_label, and visible skip reason recovery. */
+    ui->view = MZT_VIEW_QUEUE;
+    ui->queue_sep_hidden = false;
+    ui->queue_sep_hidden_run[0] = '\0';
+    push("{\"type\":\"delta\",\"domain\":\"queue\",\"queue_size\":4,\"queue_revision\":30,"
+         "\"queue_continuation_kind\":\"none\",\"queue_can_generate\":true,"
+         "\"queue_autoplay_preference\":\"extension:fixture.ext.alpha\","
+         "\"queue_autoplay_source\":\"Alpha Stream\","
+         "\"queue_autoplay_source_id\":\"extension:fixture.ext.alpha\","
+         "\"queue_autoplay_label\":\"Similar tracks\","
+         "\"queue_autoplay_reason\":\"\","
+         "\"queue_autoplay_sources\":["
+         "{\"id\":\"auto\",\"label\":\"Automatic\",\"recommendation_label\":\"\",\"available\":true,\"selected\":false,\"reason\":\"\"},"
+         "{\"id\":\"local\",\"label\":\"Local Radio\",\"recommendation_label\":\"\",\"available\":true,\"selected\":false,\"reason\":\"\"},"
+         "{\"id\":\"extension:fixture.ext.alpha\",\"label\":\"Alpha Stream\",\"recommendation_label\":\"Similar tracks\",\"available\":true,\"selected\":true,\"reason\":\"\"},"
+         "{\"id\":\"extension:fixture.ext.beta\",\"label\":\"Beta Wave\",\"recommendation_label\":\"\",\"available\":false,\"selected\":false,\"reason\":\"Disabled\"}"
+         "],"
+         "\"status\":{\"queue\":{\"queue_generated_start_index\":2,\"queue_autoplay_source\":\"Alpha Stream\","
+         "\"queue_autoplay_label\":\"Similar tracks\",\"queue_autoplay_preference\":\"extension:fixture.ext.alpha\"}}}");
+    push("{\"ok\":true,\"revision\":30,\"offset\":0,\"total\":4,\"queue_generated_start_index\":2,\"tracks\":["
+         "{\"index\":0,\"occurrence_id\":\"a0\",\"title\":\"Explicit 1\",\"is_generated\":false},"
+         "{\"index\":1,\"occurrence_id\":\"a1\",\"title\":\"Explicit 2\",\"is_generated\":false},"
+         "{\"index\":2,\"occurrence_id\":\"ag0\",\"title\":\"Rec 1\",\"is_generated\":true},"
+         "{\"index\":3,\"occurrence_id\":\"ag1\",\"title\":\"Rec 2\",\"is_generated\":true}]}");
+    ui->queue_scroll_y = 0.0;
+    umber_frame ap_frame;
+    CHECK(mzt_ui_build_frame(ui, 1280, 640, st, renderer, &ap_frame));
+    CHECK(frame_has_text(&ap_frame, "Similar tracks"));
+    CHECK(frame_has_text(&ap_frame, "Alpha Stream"));
+    CHECK(frame_has_text(&ap_frame, "Add Similar tracks"));
+    CHECK(!frame_has_text(&ap_frame, "\xE2\x80\x94"));
+    tree = mzt_access_build(accessibility, ui, st, 1280, 640, true);
+    CHECK(tree != NULL);
+    bool found_custom_sep = false, found_custom_btn = false;
+    for (size_t i = 0; i < tree->count; ++i) {
+        if (!strcmp(tree->nodes[i].role, "separator") &&
+            !strcmp(tree->nodes[i].name, "Similar tracks \xC2\xB7 Alpha Stream")) {
+            found_custom_sep = true;
+        }
+        if (!strcmp(tree->nodes[i].id, "queue/load-more") &&
+            !strcmp(tree->nodes[i].name, "Add Similar tracks")) {
+            found_custom_btn = true;
+        }
+    }
+    CHECK(found_custom_sep && found_custom_btn);
+
+    /* Playback > Autoplay source submenu opens with checked state & hints, and dispatches queue-set-autoplay-source. */
+    (void)drain_cmd_id(NULL);
+    CHECK(mzt_ui_execute_menu_action(ui, MZT_ACT_PB_AUTOPLAY_SOURCE, ipc, NULL));
+    CHECK(ui->ctx_menu.open && ui->ctx_menu.count == 4);
+    CHECK(!strcmp(ui->ctx_menu.items[0].label, "Automatic") && !ui->ctx_menu.items[0].checked);
+    CHECK(!strcmp(ui->ctx_menu.items[1].label, "Local Radio") && !ui->ctx_menu.items[1].checked);
+    CHECK(!strcmp(ui->ctx_menu.items[2].label, "Alpha Stream") && ui->ctx_menu.items[2].checked &&
+          !strcmp(ui->ctx_menu.items[2].shortcut, "Similar tracks"));
+    CHECK(!strcmp(ui->ctx_menu.items[3].label, "Beta Wave") &&
+          !strcmp(ui->ctx_menu.items[3].shortcut, "Disabled"));
+    CHECK(mzt_ui_invoke_ctx_action(ui, 1, ipc, NULL));
+    {
+        char *wire = drain_wire_alloc();
+        CHECK(strstr(wire, "\"command\":\"queue-set-autoplay-source\"") != NULL);
+        CHECK(strstr(wire, "\"source\":\"local\"") != NULL);
+        free(wire);
+    }
+
+    /* Queue context menu exposes Autoplay source picker and allows switching mid-session. */
+    gishur_box q_row0 = {0};
+    CHECK(mzt_ui_find_node_box(ui, ID_ROW_BASE, &q_row0));
+    CHECK(mzt_ui_open_context_menu_at(ui, q_row0.x + 20.0f, q_row0.y + q_row0.height * 0.5f, st));
+    int ap_src_item = -1;
+    for (int ci = 0; ci < ui->ctx_menu.count; ++ci) {
+        if (!strncmp(ui->ctx_menu.items[ci].label, "Autoplay source:", 16U)) {
+            ap_src_item = ci;
+            break;
+        }
+    }
+    CHECK(ap_src_item >= 0);
+    CHECK(mzt_ui_invoke_ctx_action(ui, ap_src_item, ipc, NULL));
+    CHECK(ui->ctx_menu.open && ui->ctx_menu.count >= 5);
+    CHECK(mzt_ui_invoke_ctx_action(ui, 3, ipc, NULL));
+    {
+        char *wire = drain_wire_alloc();
+        CHECK(strstr(wire, "\"command\":\"queue-set-autoplay-source\"") != NULL);
+        CHECK(strstr(wire, "\"source\":\"extension:fixture.ext.alpha\"") != NULL);
+        free(wire);
+    }
+
+    /* Missing/ineligible pinned source displays visible reason and one-click Use Automatic recovery. */
+    push("{\"type\":\"delta\",\"domain\":\"queue\",\"queue_size\":2,\"queue_revision\":31,"
+         "\"dynamic_queue_has_more\":false,\"queue_can_generate\":false,\"queue_continuation_kind\":\"none\","
+         "\"queue_autoplay_preference\":\"extension:fixture.ext.alpha\","
+         "\"queue_autoplay_source\":\"\",\"queue_autoplay_label\":\"\","
+         "\"queue_autoplay_reason\":\"No Alpha Stream track in the queue\","
+         "\"status\":{\"queue\":{\"queue_generated_start_index\":-1,\"queue_can_generate\":false,"
+         "\"queue_autoplay_preference\":\"extension:fixture.ext.alpha\","
+         "\"queue_autoplay_reason\":\"No Alpha Stream track in the queue\"}}}");
+    push("{\"ok\":true,\"revision\":31,\"offset\":0,\"total\":2,\"queue_generated_start_index\":-1,\"tracks\":["
+         "{\"index\":0,\"occurrence_id\":\"l0\",\"title\":\"Local 1\",\"is_generated\":false},"
+         "{\"index\":1,\"occurrence_id\":\"l1\",\"title\":\"Local 2\",\"is_generated\":false}]}");
+    CHECK(mzt_ui_build_frame(ui, 1280, 640, st, renderer, &ap_frame));
+    CHECK(frame_has_text(&ap_frame, "No Alpha Stream track in the queue"));
+    CHECK(frame_has_text(&ap_frame, "Use Automatic"));
+    tree = mzt_access_build(accessibility, ui, st, 1280, 640, true);
+    CHECK(tree != NULL);
+    const ush_access_node *reason_node = NULL, *recover_node = NULL;
+    for (size_t i = 0; i < tree->count; ++i) {
+        if (!strcmp(tree->nodes[i].id, "queue/autoplay-reason")) reason_node = &tree->nodes[i];
+        if (!strcmp(tree->nodes[i].id, "queue/autoplay-action")) recover_node = &tree->nodes[i];
+        CHECK(strcmp(tree->nodes[i].id, "queue/load-more") != 0);
+    }
+    CHECK(reason_node != NULL && !strcmp(reason_node->name, "No Alpha Stream track in the queue"));
+    CHECK(recover_node != NULL && !strcmp(recover_node->name, "Use Automatic"));
+    (void)drain_cmd_id(NULL);
+    CHECK(!mzt_access_action(ui, ipc, NULL, tree, &(ush_access_request){
+        .op = "act.activate", .node = recover_node->id, .revision = tree->revision}));
+    {
+        char *wire = drain_wire_alloc();
+        CHECK(strstr(wire, "\"command\":\"queue-set-autoplay-source\"") != NULL);
+        CHECK(strstr(wire, "\"source\":\"auto\"") != NULL);
+        free(wire);
+    }
+
     mzt_access_destroy(accessibility);
     mzt_ui_destroy(ui);
     mzt_ipc_destroy(ipc);

@@ -436,6 +436,14 @@ it and **Ctrl+Enter** to activate it with Queue focused. For a generated mix,
 use the button to request another batch, or enable Autoplay to continue
 as playback reaches the end. Scrolling and pressing End never generate
 recommendations. Local recommendations use the library's Radio engine.
+Use **Playback > Autoplay source**, the Queue context menu (`Autoplay source: …`),
+or right-clicking the player bar Autoplay button to keep **Automatic** selection
+or pin **Local Radio** or a specific enabled radio-capable extension mid-session.
+When an active extension declares a manifest `recommendation_label`, the Queue
+divider and continuation button use that bounded label; otherwise they default to
+`Autoplay · <Source>` and `Add recommended tracks`. If a selected source is
+unavailable or has no eligible track in the queue, the Queue footer shows the
+reason alongside a **Use Automatic** recovery button.
 
 Hover over a track, rating, album, scrobbler, or playback control for details.
 An output warning opens the playback profile. A DSD takeover request shows
@@ -979,7 +987,7 @@ for the visible items.
 | Library | `library-artists`, `library-albums`, `library-tracks`, `library-track-details`, `library-roots-list`, `library-scan-start`, `library-scan-status`, `library-scan-cancel` |
 | Search | `search-query`, `search`, `search-status`, `search-rebuild` |
 | Artwork | `artwork-resolve`, `artwork-sync`, `artwork-cache-status`, `artwork-cache-set-budget`, `artwork-cache-clear` |
-| Queue & transport extras | `queue-play-next`, `queue-deduplicate`, `queue-collapse-play-next`, `queue-set-autoplay`, `queue-set-live-mirror`, `queue-load-more`, `queue-playlist-diff`, `queue-playlist-sync`, `stop-after-set`, `shuffle-percent` (alongside v1 transport, `queue`, `queue-slice`, `repeat`, `shuffle`, `undo`/`redo`) |
+| Queue & transport extras | `queue-play-next`, `queue-deduplicate`, `queue-collapse-play-next`, `queue-set-autoplay`, `queue-set-autoplay-source`, `queue-set-live-mirror`, `queue-load-more`, `queue-playlist-diff`, `queue-playlist-sync`, `stop-after-set`, `shuffle-percent` (alongside v1 transport, `queue`, `queue-slice`, `repeat`, `shuffle`, `undo`/`redo`) |
 | Playlists & queue snapshots | `playlists-list`, `playlist-tracks`, `playlist-create`, `playlist-rename`, `playlist-delete`, `playlist-add-items`, `playlist-remove-items`, `playlist-reorder-items`, `playlist-move-items`, `playlist-insert-items`, `playlist-play`, `playlist-enqueue`, `queue-snapshots-list`, `queue-snapshot-tracks`, `queue-snapshot-restore`, `queue-snapshot-save-as`, `queue-snapshots-remove` |
 | Files | `files-roots`, `files-list`, `files-import-directory` |
 | History & scrobblers | `history-list`, `history-stats`, `history-scrobble-selected`, `history-forget-behavior`, `scrobblers-status`, `scrobblers-set-offline`, `scrobbler-remove`, `scrobbler-retry-pending`, `scrobbler-clear-backlog` |

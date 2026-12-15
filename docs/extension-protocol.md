@@ -161,6 +161,19 @@ refuse the manifest. An omitted declaration uses 2 peak leases, 1 read,
 0 ms interval, and depth 1. Extension status and its JSON expose the
 effective limits.
 
+`recommendation_label` is an optional top-level string declaring a short
+provider-native label for recommendation continuations (for example `"Similar
+tracks"` or `"Radio"`). It is covered by the manifest fingerprint and validated
+at discovery: trimmed non-empty single-line plain UTF-8 text, at most 48
+characters and 80 UTF-8 bytes, with no control characters, line/paragraph
+separators, or bidirectional formatting overrides. When declared, the host
+exposes it in extension status (`recommendation_label`) and Queue Autoplay
+status (`queue_autoplay_label`, `queue_autoplay_sources[].recommendation_label`)
+so clients label the Queue divider (`<recommendation_label> · <Source>`) and
+continuation button (`Add <recommendation_label>`) without hardcoding provider
+names. When omitted, clients use the defaults (`Autoplay · <Source>` and
+`Add recommended tracks`).
+
 The host publishes an immutable service routing table built from valid, enabled
 extensions granted `media.resolve`. Extensions without `media.resolve` never
 claim playback routes. Account-scoped listings route through their owning

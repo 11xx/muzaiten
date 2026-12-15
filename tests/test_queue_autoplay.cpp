@@ -6,7 +6,9 @@
 #include "RuntimeFixture.h"
 #include "core/MediaRef.h"
 #include "db/Database.h"
+#include "db/SettingsStore.h"
 #include "extensions/ExtensionHost.h"
+#include "extensions/ExtensionManifest.h"
 #include "musicdata/TypeId.h"
 #include "player/PlayerCore.h"
 #include "runtime/RuntimeIpcV2.h"
@@ -481,6 +483,324 @@ for line in sys.stdin:
         session->restoreEphemeralIds(ids, ids, validRun, u"autoplay"_s);
         QCOMPARE(session->autoplayRun(), validRun);
         QCOMPARE(core.queueAutoplayRun(), validRun);
+    }
+
+    void manifestRecommendationLabelValidation()
+    {
+        QFile helper(root->filePath(u"helper.sh"_s));
+        QVERIFY(helper.open(QIODevice::WriteOnly));
+        helper.write("#!/bin/sh\nexit 0\n");
+        helper.close();
+        QVERIFY(helper.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        auto readManifest = [&](const QString &name, const QJsonObject &extra) {
+            QJsonObject obj{
+                {u"manifest_version"_s, 1},
+                {u"id"_s, name},
+                {u"name"_s, u"Label Fixture"_s},
+                {u"version"_s, u"1.0.0"_s},
+                {u"executable"_s, helper.fileName()},
+                {u"protocol_versions"_s, QJsonArray{1}},
+                {u"capabilities"_s, QJsonArray{u"media.resolve"_s}},
+                {u"optional_capabilities"_s, QJsonArray{u"radio"_s}},
+            };
+            for (auto it = extra.constBegin(); it != extra.constEnd(); ++it) obj.insert(it.key(), it.value());
+            const QString path = root->filePath(name + u".extension.json"_s);
+            QFile file(path);
+            Q_ASSERT(file.open(QIODevice::WriteOnly));
+            file.write(QJsonDocument(obj).toJson());
+            file.close();
+            return ExtensionManifestReader::read(path);
+        };
+
+        const auto omitted = readManifest(u"label.omitted"_s, {});
+        QVERIFY(omitted.valid);
+        QCOMPARE(omitted.status.recommendationLabel, QString{});
+        QCOMPARE(extensionStatusJson(omitted.status).value(u"recommendation_label"_s).toString(), QString{});
+
+        const auto bounded = readManifest(u"label.valid"_s, {{u"recommendation_label"_s, u"  Similar tracks  "_s}});
+        QVERIFY(bounded.valid);
+        QCOMPARE(bounded.status.recommendationLabel, u"Similar tracks"_s);
+        QCOMPARE(extensionStatusJson(bounded.status).value(u"recommendation_label"_s).toString(), u"Similar tracks"_s);
+
+        QVERIFY(!readManifest(u"label.nonstring"_s, {{u"recommendation_label"_s, 42}}).valid);
+        QVERIFY(!readManifest(u"label.empty"_s, {{u"recommendation_label"_s, u"   "_s}}).valid);
+        QVERIFY(!readManifest(u"label.toolong"_s, {{u"recommendation_label"_s, QString(49, QLatin1Char('a'))}}).valid);
+        QVERIFY(!readManifest(u"label.utf8bytes"_s, {{u"recommendation_label"_s, QString(28, QChar(0x3042))}}).valid);
+        QVERIFY(!readManifest(u"label.newline"_s, {{u"recommendation_label"_s, u"Similar\ntracks"_s}}).valid);
+        QVERIFY(!readManifest(u"label.bidi"_s, {{u"recommendation_label"_s, u"Similar \u202Etracks"_s}}).valid);
+    }
+
+    void multiSourceMixedQueuePreferenceAndLabels()
+    {
+        const auto dir = root->filePath(u"data/extensions"_s);
+        QVERIFY(QDir().mkpath(dir));
+        QFile script(root->filePath(u"multi_radio.py"_s));
+        QVERIFY(script.open(QIODevice::WriteOnly));
+        script.write(R"PY(#!/usr/bin/python3
+import json, sys, time
+owner, log, tag, delay_ms = sys.argv[1:]
+delay = int(delay_ms) / 1000.0
+def send(kind, **body):
+    print(json.dumps(dict(v=1, type=kind, **body)), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    if m["type"] == "hello":
+        send("hello", protocol_version=1, extension=dict(id=owner, version="1.0.0"), capabilities=m["granted"])
+        send("request", id=1, method="connections.open", deadline_ms=4000, params=dict(account=tag, name=tag))
+    elif m["type"] == "reply" and m["id"] == 1:
+        context = {k: m["result"][k] for k in ("connection", "generation")}
+        for cap in ("media.resolve", "catalogue", "radio"):
+            send("notify", name="status", data=dict(context, capability=cap, state="ready"))
+    elif m["type"] == "request":
+        method, rid, p = m["method"], m["id"], m.get("params", {})
+        if method.startswith("radio."):
+            with open(log, "a") as out:
+                print(json.dumps(dict(method=method, seed=p.get("seed"), session_id=p.get("session_id"), cursor=p.get("cursor"))), file=out)
+            if delay > 0:
+                time.sleep(delay)
+        if method == "radio.start":
+            sid = p["seed"]["id"]
+            send("reply", id=rid, result=dict(context, session_id=f"{tag}-{sid}", next_cursor=f"cur-{tag}",
+                tracks=[dict(item=f"{tag}-rec-1", title=f"{tag} Rec 1 from {sid}")]))
+        elif method == "radio.next":
+            send("reply", id=rid, result=dict(context, session_id=p["session_id"],
+                tracks=[dict(item=f"{tag}-rec-2", title=f"{tag} Rec 2")]))
+        elif method == "catalogue.detail":
+            root_item = dict(ref=p["ref"], scope="account", subject_kind="playlist", fields=dict(title="Finite"))
+            ref = dict(service=f"svc-{tag}", item="recording", key=f"{tag}-member")
+            row = dict(ref=ref, scope="account", subject_kind="recording", fields=dict(title=f"{tag} Member"),
+                       listing=dict(ref, scope="account", playable=True))
+            send("reply", id=rid, result=dict(context, item=root_item, items=[row], collection_kind="finite"))
+        elif method == "shutdown":
+            send("reply", id=rid, result={})
+            break
+        else:
+            send("reply", id=rid, error=dict(context, code="unavailable"))
+)PY");
+        script.close();
+        QVERIFY(script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        const auto idAlpha = u"fixture.ext.alpha"_s;
+        const auto idBeta = u"fixture.ext.beta"_s;
+        const QString logAlphaPath = root->filePath(u"alpha.log"_s);
+        const QString logBetaPath = root->filePath(u"beta.log"_s);
+
+        auto writeExt = [&](const QString &extId, const QString &displayName, const QString &tag,
+                            const QString &logPath, const QString &recLabel, int delayMs) {
+            const QString service = u"svc-"_s + tag;
+            QJsonObject manifest{
+                {u"manifest_version"_s, 1}, {u"id"_s, extId}, {u"name"_s, displayName}, {u"version"_s, u"1.0.0"_s},
+                {u"executable"_s, script.fileName()},
+                {u"args"_s, QJsonArray{extId, logPath, tag, QString::number(delayMs)}},
+                {u"protocol_versions"_s, QJsonArray{1}},
+                {u"capabilities"_s, QJsonArray{u"connections"_s, u"catalogue"_s, u"media.resolve"_s}},
+                {u"optional_capabilities"_s, QJsonArray{u"radio"_s}},
+                {u"services"_s, QJsonArray{service}},
+                {u"service_items"_s, QJsonObject{
+                    {u"recording"_s, QJsonObject{{u"service"_s, service}, {u"item"_s, u"recording"_s}, {u"playable"_s, true}}},
+                    {u"playlist"_s, QJsonObject{{u"service"_s, service}, {u"item"_s, u"playlist"_s}}},
+                }},
+                {u"destinations"_s, QJsonArray{QJsonObject{{u"id"_s, u"home"_s}, {u"label"_s, u"Home"_s}}}},
+            };
+            if (!recLabel.isEmpty()) manifest.insert(u"recommendation_label"_s, recLabel);
+            QFile file(QDir(dir).filePath(extId + u".extension.json"_s));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            file.write(QJsonDocument(manifest).toJson());
+            file.close();
+        };
+
+        writeExt(idAlpha, u"Alpha Stream"_s, u"alpha"_s, logAlphaPath, u"Similar tracks"_s, 0);
+        writeExt(idBeta, u"Beta Wave"_s, u"beta"_s, logBetaPath, {}, 250);
+
+        start();
+        auto &core = runtime->core();
+        auto *host = core.extensionHost();
+        auto *player = core.player();
+        auto setSource = [&](const QString &src) {
+            return core.m_runtimeIpcV2->dispatch(
+                u"queue-set-autoplay-source"_s, {{u"source"_s, src}}, u"test"_s, 1).value();
+        };
+        auto readLogLines = [](const QString &path) {
+            QFile f(path);
+            if (!f.open(QIODevice::ReadOnly)) return QStringList{};
+            return QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        };
+
+        QTRY_VERIFY(host->handleIpc(u"extensions-status"_s, {})[u"storage_ready"_s].toBool());
+        QVERIFY(host->setEnabled(idAlpha, true, false, {u"radio"_s}));
+        QVERIFY(host->setEnabled(idBeta, true, false, {u"radio"_s}));
+        QVERIFY(host->handleIpc(u"extensions-connect"_s, {{u"id"_s, idAlpha}})[u"ok"_s].toBool());
+        QVERIFY(host->handleIpc(u"extensions-connect"_s, {{u"id"_s, idBeta}})[u"ok"_s].toBool());
+        QTRY_VERIFY(!host->activeConnectionId(idAlpha).isEmpty());
+        QTRY_VERIFY(!host->activeConnectionId(idBeta).isEmpty());
+
+        Track alpha1, alpha2, beta1;
+        alpha1.path = MediaRef{idAlpha, u"seed-a1"_s}.toUri();
+        alpha1.title = u"Alpha One"_s;
+        alpha1.extensionConnectionId = host->activeConnectionId(idAlpha);
+        alpha2.path = MediaRef{idAlpha, u"seed-a2"_s}.toUri();
+        alpha2.title = u"Alpha Two"_s;
+        alpha2.extensionConnectionId = host->activeConnectionId(idAlpha);
+        beta1.path = MediaRef{idBeta, u"seed-b1"_s}.toUri();
+        beta1.title = u"Beta One"_s;
+        beta1.extensionConnectionId = host->activeConnectionId(idBeta);
+        QTRY_VERIFY(host->readyTrackSession(alpha1, u"radio"_s));
+        QTRY_VERIFY(host->readyTrackSession(beta1, u"radio"_s));
+
+        // 1. Default Automatic picks last eligible explicit origin and exposes bounded recommendation_label.
+        QCOMPARE(core.queueAutoplayPreference(), u"auto"_s);
+        player->resetQueue({alpha1, beta1, library[1]}, 0);
+        QCOMPARE(core.queueAutoplaySource(), u"Local Radio"_s);
+        QCOMPARE(core.queueAutoplayLabel(), QString{});
+        player->resetQueue({library[1], beta1, alpha1}, 0);
+        QCOMPARE(core.queueAutoplaySource(), u"Alpha Stream"_s);
+        QCOMPARE(core.queueAutoplayLabel(), u"Similar tracks"_s);
+        const auto sources = core.queueAutoplaySourcesJson();
+        QCOMPARE(sources.size(), 4);
+        QCOMPARE(sources[0].toObject()[u"id"_s].toString(), u"auto"_s);
+        QCOMPARE(sources[1].toObject()[u"id"_s].toString(), u"local"_s);
+        QCOMPARE(sources[2].toObject()[u"id"_s].toString(), u"extension:fixture.ext.alpha"_s);
+        QCOMPARE(sources[2].toObject()[u"recommendation_label"_s].toString(), u"Similar tracks"_s);
+        QCOMPARE(sources[3].toObject()[u"id"_s].toString(), u"extension:fixture.ext.beta"_s);
+        QCOMPARE(sources[3].toObject()[u"recommendation_label"_s].toString(), QString{});
+
+        // 2. Reject invalid source preferences without mutating stored preference.
+        QVERIFY(!setSource(u"bogus"_s)[u"ok"_s].toBool());
+        QVERIFY(!setSource(u"extension:INVALID!"_s)[u"ok"_s].toBool());
+        QCOMPARE(core.queueAutoplayPreference(), u"auto"_s);
+
+        // 3. Explicit Local Radio preference on mixed queue ending in service tracks uses latest explicit local seed.
+        player->resetQueue({library[2], alpha1, beta1}, 0);
+        const auto pinLocal = setSource(u"local"_s);
+        QVERIFY(pinLocal[u"ok"_s].toBool());
+        QCOMPARE(core.queueAutoplayPreference(), u"local"_s);
+        QCOMPARE(core.m_state->setting(u"queue.autoplay.source"_s), u"local"_s);
+        QCOMPARE(core.queueAutoplaySource(), u"Local Radio"_s);
+        QCOMPARE(core.queueAutoplayLabel(), QString{});
+        QVERIFY(load()[u"loading"_s].toBool());
+        QTRY_VERIFY(!core.dynamicQueueLoading());
+        QCOMPARE(player->queue().size(), 7);
+        QVERIFY(readLogLines(logAlphaPath).isEmpty());
+        QVERIFY(readLogLines(logBetaPath).isEmpty());
+        for (const auto &row : player->queue().sliced(3)) {
+            QVERIFY(!row.hasServiceSource());
+            QVERIFY(core.m_queueSession->generatedOccurrenceIds().contains(row.queueOccurrenceId));
+        }
+
+        // 4. Explicit provider preference finds that provider's own latest playable explicit seed in mixed queue.
+        player->resetQueue({alpha1, library[2], alpha2, beta1, library[3]}, 0);
+        const auto pinAlpha = setSource(u"extension:fixture.ext.alpha"_s);
+        QVERIFY(pinAlpha[u"ok"_s].toBool());
+        QCOMPARE(core.queueAutoplaySource(), u"Alpha Stream"_s);
+        QCOMPARE(core.queueAutoplayLabel(), u"Similar tracks"_s);
+        QVERIFY(load()[u"loading"_s].toBool());
+        QTRY_VERIFY(!core.dynamicQueueLoading());
+        QCOMPARE(player->queue().size(), 6);
+        QCOMPARE(player->queue().last().title, u"alpha Rec 1 from seed-a2"_s);
+        QVERIFY(core.m_queueSession->generatedOccurrenceIds().contains(player->queue().last().queueOccurrenceId));
+        const QStringList alphaLog = readLogLines(logAlphaPath);
+        QCOMPARE(alphaLog.size(), 1);
+        QCOMPARE(QJsonDocument::fromJson(alphaLog.first().toUtf8()).object()[u"seed"_s].toObject()[u"id"_s].toString(),
+                 u"seed-a2"_s);
+        QVERIFY(readLogLines(logBetaPath).isEmpty());
+
+        // 5. Reselecting another provider mid-session drops previous Autoplay continuation and uses new provider's seed.
+        QVERIFY(core.m_serviceRadio.has_value());
+        const auto pinBeta = setSource(u"extension:fixture.ext.beta"_s);
+        QVERIFY(pinBeta[u"ok"_s].toBool());
+        QVERIFY(!core.m_serviceRadio.has_value());
+        QCOMPARE(core.queueAutoplaySource(), u"Beta Wave"_s);
+        QCOMPARE(core.queueAutoplayLabel(), QString{});
+        QVERIFY(load()[u"loading"_s].toBool());
+        QTRY_VERIFY(!core.dynamicQueueLoading());
+        QCOMPARE(player->queue().size(), 7);
+        QCOMPARE(player->queue().last().title, u"beta Rec 1 from seed-b1"_s);
+        QCOMPARE(readLogLines(logAlphaPath).size(), 1);
+        QCOMPARE(readLogLines(logBetaPath).size(), 1);
+
+        // 6. Stale reply rejection when switching preference while a recommendation request is in flight.
+        player->resetQueue({library[3], beta1, alpha2}, 0);
+        QVERIFY(setSource(u"extension:fixture.ext.beta"_s)[u"ok"_s].toBool());
+        const int beforeStale = player->queue().size();
+        QVERIFY(load()[u"loading"_s].toBool());
+        QVERIFY(setSource(u"extension:fixture.ext.alpha"_s)[u"ok"_s].toBool());
+        QTRY_VERIFY(!core.dynamicQueueLoading());
+        QCOMPARE(player->queue().size(), beforeStale);
+
+        // 7. Account/binding isolation + missing/ineligible skip with visible reason + return to Automatic.
+        Track alphaWrongAccount = alpha1;
+        alphaWrongAccount.extensionConnectionId = u"0000000000000000000000000000dead"_s;
+        Track alphaMissing = alpha2;
+        alphaMissing.missing = true;
+        player->resetQueue({alphaWrongAccount, alphaMissing, library[3]}, 0);
+        QVERIFY(setSource(u"extension:fixture.ext.alpha"_s)[u"ok"_s].toBool());
+        QVERIFY(!core.queueCanGenerate());
+        QVERIFY(core.queueAutoplayReason().contains(u"another account"_s));
+        QVERIFY(!load()[u"loading"_s].toBool());
+        QCOMPARE(readLogLines(logAlphaPath).size(), 1);
+
+        player->resetQueue({library[3]}, 0);
+        QVERIFY(!core.queueCanGenerate());
+        QCOMPARE(core.queueAutoplayReason(), u"No Alpha Stream track in the queue"_s);
+
+        QVERIFY(host->setEnabled(idAlpha, false, false, {}));
+        QVERIFY(!core.queueCanGenerate());
+        QCOMPARE(core.queueAutoplayReason(), u"Alpha Stream is disabled"_s);
+        // Switching back to Automatic restores local Autoplay immediately.
+        QVERIFY(setSource(u"auto"_s)[u"ok"_s].toBool());
+        QVERIFY(core.queueCanGenerate());
+        QCOMPARE(core.queueAutoplaySource(), u"Local Radio"_s);
+        QCOMPARE(core.queueAutoplayReason(), QString{});
+
+        // 8. Explicit Start Radio stays explicit and finite pages run before Autoplay even with local preference pinned.
+        QVERIFY(host->setEnabled(idAlpha, true, false, {u"radio"_s}));
+        QVERIFY(host->handleIpc(u"extensions-connect"_s, {{u"id"_s, idAlpha}})[u"ok"_s].toBool());
+        QTRY_VERIFY(!host->activeConnectionId(idAlpha).isEmpty());
+        alpha2.extensionConnectionId = host->activeConnectionId(idAlpha);
+        QTRY_VERIFY(host->readyTrackSession(alpha2, u"radio"_s));
+        QVERIFY(setSource(u"local"_s)[u"ok"_s].toBool());
+        const auto alphaSession = host->readyTrackSession(alpha2, u"radio"_s).value();
+        ExtensionRadioPage startPage;
+        startPage.sessionId = u"explicit-radio"_s;
+        startPage.nextCursor = u"cur-exp"_s;
+        startPage.accountPin = alphaSession.connection.id;
+        Track expTrack = alpha2;
+        expTrack.path = MediaRef{idAlpha, u"exp-1"_s}.toUri();
+        expTrack.title = u"Explicit Radio 1"_s;
+        startPage.tracks = {alpha2, expTrack};
+        const auto started = core.startServiceRadioQueue(alphaSession, alpha2, startPage, u"test"_s);
+        QVERIFY(!started.contains(u"error"_s));
+        QCOMPARE(core.queueAutoplaySource(), u"Alpha Stream"_s);
+        QCOMPARE(core.queueAutoplayLabel(), u"Similar tracks"_s);
+        QVERIFY(core.queueCanGenerate());
+
+        // Finite continuation takes precedence over Autoplay generation.
+        const auto catSession = host->readyTrackSession(alpha2, u"catalogue"_s).value();
+        player->resetQueue({library[3], alpha2}, 0);
+        AppCore::DynamicQueueContinuation finiteCont;
+        finiteCont.kind = u"finite"_s;
+        finiteCont.tail = player->queue().last().queueOccurrenceId;
+        finiteCont.extensionId = idAlpha;
+        finiteCont.connection = catSession.connection;
+        finiteCont.detailRef = ExtensionCatalogue::Reference{u"svc-alpha"_s, u"playlist"_s, u"list"_s};
+        finiteCont.nextCursor = host->seedDetailContinuationCursor(
+            core.m_dynamicQueueOwner, catSession, *finiteCont.detailRef,
+            finiteCont.detailKind, finiteCont.limit, u"p2"_s);
+        QVERIFY(!finiteCont.nextCursor.isNull());
+        core.m_dynamicQueueContinuation = finiteCont;
+        QCOMPARE(core.queueContinuationKind(), u"finite"_s);
+        QVERIFY(!core.queueCanGenerate());
+        QVERIFY(load({{u"paging"_s, true}})[u"loading"_s].toBool());
+        QTRY_COMPARE(player->queue().size(), 3);
+        QCOMPARE(player->queue().last().title, u"alpha Member"_s);
+        QVERIFY(!core.m_queueSession->generatedOccurrenceIds().contains(player->queue().last().queueOccurrenceId));
+        // Once finite pages finish, pinned Local Radio becomes eligible again.
+        QVERIFY(core.queueCanGenerate());
+        QCOMPARE(core.queueAutoplaySource(), u"Local Radio"_s);
+        QCOMPARE(core.m_runtimeIpcV2->dispatch(u"ui-legacy-settings-export"_s, {}, u"test"_s, 1)
+                     .value()[u"settings"_s].toObject()[u"queue.autoplay.source"_s].toString(),
+                 u"local"_s);
     }
 };
 
