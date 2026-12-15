@@ -228,7 +228,7 @@ static const mzt_menu_entry MENU_SETTINGS_ITEMS[] = {
 #if MUZAITEN_UMBER_DEV_TOOLS
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
     {"Toggle Studio", "F12", false, false, false, MZT_ACT_SET_STUDIO},
-    {"Drop Annotation Pin", NULL, false, false, false, MZT_ACT_SET_PIN},
+    {"Drop Annotation Pin", "F9", false, false, false, MZT_ACT_SET_PIN},
 #endif
 };
 

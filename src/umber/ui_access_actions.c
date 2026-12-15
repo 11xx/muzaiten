@@ -154,7 +154,7 @@ static bool password_focused(const mzt_ui *ui) {
 
 static bool focus_entry(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, const char *id, bool set_focus) {
     if (!strcmp(id, "settings/find") && mzt_settings_hosted(ui)) {
-        if (set_focus) (void)mzt_settings_activate(ui, MZT_SETTINGS_PAGES, ipc, win);
+        if (set_focus) (void)mzt_settings_activate(ui, MZT_SETTINGS_FIND, ipc, win);
         return ui->hub.searching;
     }
     if (!strcmp(id, "history/threshold-percent") || !strcmp(id, "history/threshold-seconds")) {

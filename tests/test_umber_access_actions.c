@@ -137,7 +137,7 @@ static void boundaries(void) {
     ACT(.op="act.activate", .node="settings/category[0]");
     CHECK(ui->hub.page == MZT_SETTINGS_APPEARANCE);
     int height = ui->layout.tracks_row_height;
-    ACT(.op="act.activate", .node="settings/action[18]");
+    ACT(.op="act.activate", .node="settings/action[106]");
     CHECK(ui->hub.draft.height == height + 1 && ui->layout.tracks_row_height == height);
     ACT(.op="act.activate", .node="settings/category[4]");
     CHECK(ui->hub.pending == MZT_SETTINGS_OUTPUT && ui->hub.page == MZT_SETTINGS_APPEARANCE);

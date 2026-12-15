@@ -20,14 +20,17 @@ static const category pages[MZT_SETTINGS_PAGES] = {
     {"Resume", "playback startup remember position", MZT_IMG_REPEAT, MZT_DLG_PLAYBACK_RESUME},
     {"Radio", "recommendations taste weights", MZT_IMG_RADIO, MZT_DLG_RADIO_CUSTOM},
     {"Search", "ranking relevance", MZT_IMG_NAV_SEARCH, MZT_DLG_RANKING},
-    {"Shortcuts", "keyboard keybindings focus order", MZT_IMG_DOCUMENT, MZT_DLG_KEYBINDINGS},
+    {"Shortcuts", "keyboard keybindings focus order", MZT_IMG_KEY, MZT_DLG_KEYBINDINGS},
     {"Scrobbling", "history listens scrobblers server address last.fm listenbrainz offline threshold seconds backfill", MZT_IMG_NAV_HISTORY, MZT_DLG_NONE},
     {"Recovery", "directory backup checkpoint restore", MZT_IMG_FOLDER_OUTLINE, MZT_DLG_CHECKPOINT_RESTORE},
     {"Panel order", "library panes arrangement", MZT_IMG_SORT, MZT_DLG_PANEL_ORDER},
+    {"Artwork cache", "cover art disk space budget", MZT_IMG_DISC, MZT_DLG_ARTWORK_CACHE},
+    {"Audio analysis", "semantic search provider features", MZT_IMG_WAVE, MZT_DLG_AUDIO_ANALYSIS},
+    {"Track info", "fields metadata separator alignment spacing", MZT_IMG_MUSIC_NOTE, MZT_DLG_TRACK_INFO_CFG},
 };
 
 enum {
-    FIND = MZT_SETTINGS_PAGES, CLOSE, SYSTEM, LIGHT, DARK, SHORTER, TALLER,
+    FIND = MZT_SETTINGS_FIND, CLOSE, SYSTEM, LIGHT, DARK, SHORTER, TALLER,
     COVER, TOP, BOTTOM, SCROLL, TRUNCATE, RESET, APPLY, ITEMS_APPEND,
     ITEMS_REPLACE, MIX_APPEND, MIX_REPLACE, AUTOPLAY, PREV_SOURCE, NEXT_SOURCE
 };
@@ -151,7 +154,7 @@ void mzt_settings_rail(mzt_ui *ui, gishur_box body) {
         y += row;
         ++shown;
     }
-    if (!shown) label(ui, rect(x, y, rw, 30), "No results", STYLE_SMALL, t->text_secondary, true);
+    if (!shown) label(ui, rect(x, y, rw, 30), compact ? "?" : "No results", STYLE_SMALL, t->text_secondary, true);
 }
 
 gishur_box mzt_settings_frame(mzt_ui *ui, float vw, float vh) {
@@ -341,6 +344,23 @@ static bool dirty(const mzt_ui *ui) {
         return a->theme != b->theme || a->height != b->height || a->bottom != b->bottom ||
                a->cover != b->cover || a->scroll != b->scroll;
     }
+    case MZT_SETTINGS_ARTWORK: return d->art_budget_dirty;
+    case MZT_SETTINGS_TRACK_INFO: {
+        static const char *const align[] = {"top", "center", "bottom"};
+        const mzt_layout_config *c = &ui->layout;
+        return d->ti_line_spacing_draft != c->ti_line_spacing ||
+               d->ti_overflow_scroll_draft != c->ti_overflow_scroll ||
+               d->ti_line_justify != c->ti_line_justify || d->ti_item_spacing != c->ti_item_spacing ||
+               strcasecmp(d->ti_align_draft, c->ti_align) || strcasecmp(align[d->ti_vert_idx], c->ti_vert_align) ||
+               strcmp(p6_text_input_text(&d->inputs[0]), c->ti_separator) ||
+               memcmp(d->ti_field_order_draft, c->ti_field_order, sizeof(c->ti_field_order)) ||
+               memcmp(d->ti_field_visible_draft, c->ti_field_visible, sizeof(c->ti_field_visible)) ||
+               memcmp(d->ti_field_opacity, c->ti_field_opacity, sizeof(c->ti_field_opacity)) ||
+               memcmp(d->ti_field_size, c->ti_field_size, sizeof(c->ti_field_size)) ||
+               memcmp(d->ti_meta_order, c->ti_meta_order, sizeof(c->ti_meta_order)) ||
+               memcmp(d->ti_meta_visible, c->ti_meta_visible, sizeof(c->ti_meta_visible)) ||
+               memcmp(d->ti_meta_when, c->ti_meta_when, sizeof(c->ti_meta_when));
+    }
     case MZT_SETTINGS_OUTPUT: return d->audio_draft_dirty;
     case MZT_SETTINGS_RADIO: return d->radio_draft_dirty || d->shuffle_draft_dirty;
     case MZT_SETTINGS_RESUME: return d->resume_draft_dirty;
@@ -515,6 +535,8 @@ bool mzt_settings_handle(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         if (custom && !mzt_point_in_box(x, y, &h->body)) mzt_ui_set_sheet(ui, MZT_SHEET_NONE, win);
         return custom;
     }
+    if (ev->type == SDL_EVENT_TEXT_INPUT || (ev->type == SDL_EVENT_KEY_DOWN && ev->key.key != SDLK_TAB))
+        h->pending = -1;
     if (h->searching && ev->type == SDL_EVENT_TEXT_INPUT) {
         size_t len = strlen(h->query);
         if (strlen(ev->text.text) < sizeof(h->query) - len) strcpy(h->query + len, ev->text.text);

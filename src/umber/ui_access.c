@@ -721,7 +721,7 @@ static void categories(mzt_access *a, const char *parent) {
     if (!mzt_settings_hosted(a->ui)) return;
     for (int i = 0; i < h->count; ++i) {
         const mzt_settings_hit *item = &h->hits[i];
-        if (item->action == MZT_SETTINGS_PAGES) {
+        if (item->action == MZT_SETTINGS_FIND) {
             entry(a, parent, item->box, "settings/find", item->label, h->query, h->searching, false);
             continue;
         }
