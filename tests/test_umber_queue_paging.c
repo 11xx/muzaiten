@@ -213,6 +213,9 @@ static void push_queue_window(uint64_t req_id, uint64_t rev, int offset, int cou
 
 static uint64_t expect_queue_window_req(const char *wire, int want_row, int *out_offset, int *out_limit) {
     mzt_json *cmd = find_wire_command(wire, "queue");
+    if (!cmd)
+        fprintf(stderr, "Missing window for row %d, notice '%s', commands %.512s\n",
+                want_row, ui->status_notice, wire);
     CHECK(cmd != NULL);
     uint64_t rid = mzt_json_u64(mzt_json_get(cmd, "request_id"), 0ULL);
     const mzt_json *args = mzt_json_get(cmd, "args");
@@ -309,14 +312,17 @@ static void test_large_queue_edits(void) {
     CHECK(mzt_json_get(rm_args, "rows") == NULL);
     CHECK(mzt_json_u64(mzt_json_get(rm_args, "expected_queue_revision"), 0ULL) == rev);
     mzt_json_free(rm);
+    /* The sync that dispatches the removal also fetches the visible
+     * window again. The next edit must reuse that outstanding read. */
+    qrid = expect_queue_window_req(w, 10, &off, &lim);
     free(w);
 
-    /* D1b: Off-screen selection (rows 10..12 while [364..620) is loaded) never sends raw rows; fetches 0..255 first. */
     mzt_sel_set_range(ui, 10, 12);
     key(SDLK_D, SDL_KMOD_NONE);
     w = drain_wire_alloc();
     CHECK(find_wire_command(w, "queue-remove") == NULL);
-    qrid = expect_queue_window_req(w, 10, &off, &lim);
+    CHECK(find_wire_command(w, "queue") == NULL);
+    CHECK(ui->queue_action != NULL && ui->selected_row_count == 3);
     free(w);
     push_queue_window(qrid, rev, off, (off + lim > total) ? (total - off) : lim, total, 580);
     mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
