@@ -1988,8 +1988,14 @@ void ExtensionLeasesReportingTest::selectedHistoryRecoversCommittedSessionCorrel
         if (outboxFault) QVERIFY(outboxQuery(fx.paths.outboxPath, u"DROP TRIGGER reject_mapping"_s).isValid());
         if (restart == 1) {
             // The outbox may have committed before the pending row could be retired.
+            // Replay the committed association exactly. The service track
+            // can already have a held recording when the listen is written.
+            const auto recording = outboxQuery(fx.paths.outboxPath,
+                u"SELECT recording_id FROM session_listens"_s);
+            QVERIFY(recording.isValid());
+            QCOMPARE(outboxQuery(fx.paths.outboxPath, u"SELECT occurrence_id FROM session_listens"_s).toString(), occurrence);
             ScrobbleDeliveryStore delivery(deliveryPath);
-            QVERIFY(delivery.stageSessionListen({listen, id, playbackSession, {}, occurrence, connection}));
+            QVERIFY(delivery.stageSessionListen({listen, id, playbackSession, recording.toString(), occurrence, connection}));
         }
     }
 }

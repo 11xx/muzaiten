@@ -200,7 +200,7 @@ int main(int argc, char **argv)
     const auto occurrence = [&](int i) { return baseRows[i].toObject()["occurrence_id"].toString(); };
     const auto readReplay = [&] { return session.observedDiff(store, {{"id", replayId}}); };
     const auto startReplay = [&] {
-        session.markQueueAsSpontaneous();
+        session.markQueueAsSpontaneous({}, /*preserveGenerated=*/false);
         player.resetQueue({track("same"), track("same"), track("tail")}, 0);
         session.linkObserved(replay, {occurrence(0), occurrence(2), occurrence(3)}, {0, 2, 3}, true);
     };
@@ -209,7 +209,9 @@ int main(int argc, char **argv)
     auto edited = session.observedDiff(store, request(readReplay(), "remove", {{"index", 0}}));
     edited = session.observedDiff(store, request(edited, "move", {{"index", 2}, {"to", 0}}));
     CHECK(edited["items"].toArray() == Array{baseRows[3], baseRows[1], baseRows[2]});
-    session.markQueueAsSpontaneous();
+    const auto previousQueue = session.queueId();
+    session.markQueueAsSpontaneous({}, /*preserveGenerated=*/false);
+    CHECK(session.queueId() != previousQueue && !session.hasObservedLink());
     player.resetQueue({track("tail"), track("same")}, 0);
     session.linkObserved(replay, {occurrence(3), occurrence(2)}, {0, 2}, true);
     CHECK(session.observedId() == replayId);
@@ -218,7 +220,7 @@ int main(int argc, char **argv)
 
     // A catalogue replay of the original rows cannot adopt conflicting
     // edits. A subsequent native removal belongs only to the fresh queue.
-    session.markQueueAsSpontaneous();
+    session.markQueueAsSpontaneous({}, /*preserveGenerated=*/false);
     player.resetQueue({track("same"), track("same"), track("tail")}, 0);
     session.linkObserved(replay, {"first", "second", "tail"}, {0, 2, 3});
     CHECK(!session.hasObservedLink());
@@ -230,7 +232,7 @@ int main(int argc, char **argv)
     const auto reset = session.observedDiff(store, request(readReplay(), "reset"));
     const auto moved = session.observedDiff(store, request(reset, "move", {{"index", 3}, {"to", 0}}));
     CHECK(!hunks(moved, "move").isEmpty());
-    session.markQueueAsSpontaneous();
+    session.markQueueAsSpontaneous({}, /*preserveGenerated=*/false);
     player.resetQueue({track("same"), track("same"), track("tail")}, 0);
     session.linkObserved(replay, {"first", "second", "tail"}, {0, 2, 3});
     CHECK(!session.hasObservedLink());
