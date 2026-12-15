@@ -113,6 +113,43 @@ portable IDs. Parent and citation references may arrive before their
 record. History owns assertions on histories or listens and all
 same-listen links.
 
+### Public listing pair convergence
+
+Public listings with an empty `instance` and a registered service token are
+indexed by exact delivering coordinate `(service, key)` in
+`ops_portable_listing_key`. Automatic convergence operates strictly on an
+exact, unique, installation-trusted public listing pair (one canonical held
+public listing linked by unconflicted, non-private-derived accepted
+`listing-of` to one canonical held recording). Account-scoped listings,
+untrusted origins, candidate-only links, duplicate listings, conflicting
+`listing-of` targets, cross-service near-matches, and unregistered services
+never establish equivalence.
+
+- **Import-first:** When a proven public catalogue or playback observation
+  misses `ops_observation_identity`, Core checks the public listing index
+  under the writer transaction. A unique proven pair is adopted in place,
+  reusing both the actual held listing and recording IDs unless the subject
+  coordinate already points to a different canonical recording.
+- **Import-second:** When a portable MZT import introduces a public listing
+  whose exact `(service, key)` matches a unique previously held public pair,
+  Core preserves both writers' original IDs and commits accepted `same-as`
+  links for both the listings and the recordings in the same import
+  transaction under rule `org.muzaiten.public-listing-identity/1`, citing
+  the accepted `listing-of` proof links from both sides. Any standing
+  rejected, disputed, conflicted, or retracted `same-as` head on either half
+  blocks the entire pair.
+- **Canonical read boundary and withdrawal:** `recordingSources` collapses
+  accepted `same-as` aliases among held public listings to one canonical
+  public listing while keeping account-scoped listings separate and private.
+  Bound public occurrences keep their original `bound_to` listing ID and may
+  route through an eligible public alias member without widening account
+  scope. Unbound playlist and queue occurrences resolve through the
+  canonical public listing. Withdrawing a `org.muzaiten.public-listing-identity/1`
+  or `org.muzaiten.portable-match/1` pair retracts both the recording and
+  listing `same-as` links together; re-importing the document does not
+  revive withdrawn links, while explicit match confirmation can re-accept
+  both edges unless a negative (`rejected`) or `disputed` head stands.
+
 The store indexes each revision by its original key. An unheld parent is
 pending. A late parent updates all keys that referred to it. Cross-key and
 same-key cycle edges stay held as void claims, with ordered

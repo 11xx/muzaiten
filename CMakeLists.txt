@@ -1179,6 +1179,7 @@ add_library(muzaiten_domain STATIC
     src/domain/PortableStage.cpp
     src/domain/PortableImport.cpp
     src/domain/PortableMatch.cpp
+    src/domain/PublicListingIdentity.cpp
     src/domain/PortableExport.cpp
     src/domain/Catalogue.cpp
     src/domain/CoreAssertions.cpp

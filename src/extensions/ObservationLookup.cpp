@@ -193,6 +193,16 @@ ExtensionObservationMatch resolveExtensionObservation(
                     out.fromHeldListing = true;
                     return true;
                 }
+            } else if (listingCoord.scope == ObservationScope::Public) {
+                const auto pubPair = core.publicListingPair(
+                    listingCoord.ref.service.toStdString(), listingCoord.ref.key.toStdString());
+                if (pubPair && *pubPair) {
+                    out.recordingId = (*pubPair)->recordingId;
+                    out.listingId = (*pubPair)->listingId;
+                    out.scope = ObservationScope::Public;
+                    out.fromHeldListing = true;
+                    return true;
+                }
             }
         }
         if (!subjectCoord.valid()) return false;
@@ -374,9 +384,17 @@ std::optional<std::string> resolveCatalogueItemObservation(
 
     const auto lookupListingRecording = [&](const ObservationIdentity &listingCoord) -> std::optional<std::string> {
         const auto listingId = lookup(listingCoord);
-        if (!listingId || listingId->empty()) return std::nullopt;
-        const auto rec = core.recordingForHeldListing(*listingId);
-        if (rec && *rec && !(*rec)->empty()) return *rec;
+        if (listingId && !listingId->empty()) {
+            const auto rec = core.recordingForHeldListing(*listingId);
+            if (rec && *rec && !(*rec)->empty()) return *rec;
+            return std::nullopt;
+        }
+        if (listingCoord.scope == ObservationScope::Public && listingCoord.valid()) {
+            const auto pubPair = core.publicListingPair(
+                listingCoord.ref.service.toStdString(), listingCoord.ref.key.toStdString());
+            if (pubPair && *pubPair && !(*pubPair)->recordingId.empty())
+                return (*pubPair)->recordingId;
+        }
         return std::nullopt;
     };
 

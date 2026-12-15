@@ -2759,6 +2759,47 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                         if (const auto routed = routeHeldListing(item.boundSourceId)) {
                             if (routed->route.status == ServiceRouteResult::Status::Routed && !routed->route.uri.isEmpty()) {
                                 applyRoutedListing(slot, item, canonicalId, item.boundSourceId, *routed);
+                            } else if (!routed->identity.accountScoped) {
+                                // Preserve the original bound listing ID while routing an eligible
+                                // public same-as alias member; never widen to account listings.
+                                struct AliasCandidate {
+                                    QString listingId;
+                                    HeldListing listing;
+                                    bool isPrimary = false;
+                                };
+                                std::vector<AliasCandidate> aliasCandidates;
+                                ServiceRouteResult bestFailure = routed->route;
+                                if (const auto aliasGroup = core.canonical(
+                                        AliasRelation::SameAs, item.boundSourceId.toStdString());
+                                    aliasGroup && aliasGroup->members.size() > 1) {
+                                    for (const auto &memberId : aliasGroup->members) {
+                                        if (cancelled()) return;
+                                        const QString memberListingId = QString::fromStdString(memberId);
+                                        if (memberListingId == item.boundSourceId) continue;
+                                        const auto memberRouted = routeHeldListing(memberListingId, /*allowAccount=*/false);
+                                        if (!memberRouted) continue;
+                                        if (memberRouted->route.status == ServiceRouteResult::Status::Routed
+                                            && !memberRouted->route.uri.isEmpty()) {
+                                            const bool isPrimary = serviceRouting->primaryService(memberRouted->route.extensionId)
+                                                == memberRouted->route.service;
+                                            aliasCandidates.push_back({memberListingId, *memberRouted, isPrimary});
+                                        } else if (failurePriority(memberRouted->route.status) > failurePriority(bestFailure.status)) {
+                                            bestFailure = memberRouted->route;
+                                        }
+                                    }
+                                }
+                                if (!aliasCandidates.empty()) {
+                                    std::ranges::sort(aliasCandidates, [](const auto &a, const auto &b) {
+                                        if (a.isPrimary != b.isPrimary) return a.isPrimary > b.isPrimary;
+                                        if (a.listing.route.service != b.listing.route.service)
+                                            return a.listing.route.service < b.listing.route.service;
+                                        return a.listingId < b.listingId;
+                                    });
+                                    applyRoutedListing(slot, item, canonicalId, item.boundSourceId,
+                                        aliasCandidates.front().listing);
+                                } else {
+                                    item.routeIssue = failureFromRoute(bestFailure);
+                                }
                             } else {
                                 item.routeIssue = failureFromRoute(routed->route);
                             }
@@ -2783,18 +2824,36 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                                 };
                                 std::vector<ListingCandidate> routedCandidates;
                                 std::optional<ServiceRouteResult> bestFailure;
+                                const auto considerPublicListing = [&](const QString &candidateId) {
+                                    const auto routed = routeHeldListing(candidateId, /*allowAccount=*/false);
+                                    if (!routed) return false;
+                                    if (routed->route.status == ServiceRouteResult::Status::Routed
+                                        && !routed->route.uri.isEmpty()) {
+                                        const bool isPrimary = serviceRouting->primaryService(routed->route.extensionId)
+                                            == routed->route.service;
+                                        routedCandidates.push_back({candidateId, *routed, isPrimary});
+                                        return true;
+                                    }
+                                    if (!bestFailure
+                                        || failurePriority(routed->route.status) > failurePriority(bestFailure->status)) {
+                                        bestFailure = routed->route;
+                                    }
+                                    return false;
+                                };
                                 for (const auto &source : *sources) {
                                     if (cancelled()) return;
                                     if (source.kind != RecordingSourceKind::Listing || source.privateSource) continue;
                                     const QString listingId = QString::fromStdString(source.id);
-                                    const auto routed = routeHeldListing(listingId, /*allowAccount=*/false);
-                                    if (!routed) continue;
-                                    if (routed->route.status == ServiceRouteResult::Status::Routed && !routed->route.uri.isEmpty()) {
-                                        const bool isPrimary = serviceRouting->primaryService(routed->route.extensionId) == routed->route.service;
-                                        routedCandidates.push_back({listingId, *routed, isPrimary});
-                                    } else if (!bestFailure
-                                               || failurePriority(routed->route.status) > failurePriority(bestFailure->status)) {
-                                        bestFailure = routed->route;
+                                    if (considerPublicListing(listingId)) continue;
+                                    if (const auto aliasGroup = core.canonical(
+                                            AliasRelation::SameAs, source.id);
+                                        aliasGroup && aliasGroup->members.size() > 1) {
+                                        for (const auto &memberId : aliasGroup->members) {
+                                            if (cancelled()) return;
+                                            const QString memberListingId = QString::fromStdString(memberId);
+                                            if (memberListingId == listingId) continue;
+                                            (void)considerPublicListing(memberListingId);
+                                        }
                                     }
                                 }
                                 if (!routedCandidates.empty()) {

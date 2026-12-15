@@ -165,15 +165,37 @@ std::vector<RecordingSource> CoreView::sources(const AliasGroup &group, const Tr
             for (const auto &key : links(*rid, relation, LinkDirection::To)) {
                 if (key.state != LinkState::Accepted && !includeUnacceptedFiles) continue;
                 const auto id = publicId(db, key.from);
-                auto source = found.find(id);
+                const auto body = entity(id);
+                if (!body || prefix(id) != type) continue;
+                const bool file = prefix(id) == "file";
+                const bool accountListing = !file && textMember(*body, "scope") == "account";
+                std::string sourceId = id;
+                if (!file && !accountListing && textMember(*body, "scope") == "public") {
+                    const auto &listingGroup = aliases(AliasRelation::SameAs, id);
+                    if (listingGroup.members.size() > 1) {
+                        const auto canonBody = entity(listingGroup.canonical);
+                        if (canonBody && prefix(listingGroup.canonical) == "listing"
+                            && textMember(*canonBody, "scope") == "public") {
+                            sourceId = listingGroup.canonical;
+                        } else {
+                            for (const auto &memberId : listingGroup.members) {
+                                budget.step();
+                                if (prefix(memberId) != "listing") continue;
+                                const auto memberBody = entity(memberId);
+                                if (memberBody && textMember(*memberBody, "scope") == "public") {
+                                    sourceId = memberId;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                auto source = found.find(sourceId);
                 if (source == found.end()) {
-                    const auto body = entity(id);
-                    if (!body || prefix(id) != type) continue;
-                    const bool file = prefix(id) == "file";
-                    budget.bytes(id.size());
-                    source = found.emplace(id, RecordingSource{id,
+                    budget.bytes(sourceId.size());
+                    source = found.emplace(sourceId, RecordingSource{sourceId,
                         file ? RecordingSourceKind::File : RecordingSourceKind::Listing,
-                        file || textMember(*body, "scope") == "account", {}}).first;
+                        file || accountListing, {}}).first;
                 }
                 if (key.state != LinkState::Accepted) continue;
                 budget.bytes(target.size() + (release ? release->size() : 0));
@@ -181,7 +203,18 @@ std::vector<RecordingSource> CoreView::sources(const AliasGroup &group, const Tr
                     budget.step();
                     budget.bytes(play.size());
                 }
-                source->second.bindings.push_back({target, linkIds(key.key), acts, release});
+                auto bindingLinks = linkIds(key.key);
+                auto existing = std::ranges::find_if(source->second.bindings, [&](const SourceBinding &b) {
+                    return b.target == target && b.playsRecording == acts && b.release == release;
+                });
+                if (existing != source->second.bindings.end()) {
+                    existing->links.insert(existing->links.end(), bindingLinks.begin(), bindingLinks.end());
+                    std::ranges::sort(existing->links);
+                    existing->links.erase(std::unique(existing->links.begin(), existing->links.end()),
+                                          existing->links.end());
+                } else {
+                    source->second.bindings.push_back({target, std::move(bindingLinks), acts, release});
+                }
             }
         }
     }
@@ -539,9 +572,18 @@ PublicCatalogueDisplay CoreView::publicListingCatalogueDisplay(std::string_view 
         if (prefix(listingId) != "listing") return result;
         const auto listingBody = entity(listingId);
         if (!listingBody || textMember(*listingBody, "scope") != "public") return result;
-        const auto listingRid = identityRow(db, listingId);
-        if (!listingRid) return result;
-        collectFromListing(*listingRid);
+        const auto &listingGroup = aliases(AliasRelation::SameAs, listingId);
+        for (const auto &memberId : listingGroup.members) {
+            budget.step();
+            if (prefix(memberId) != "listing") continue;
+            if (memberId != listingId) {
+                const auto memberBody = entity(memberId);
+                if (!memberBody || textMember(*memberBody, "scope") != "public") continue;
+            }
+            const auto memberRid = identityRow(db, memberId);
+            if (!memberRid) continue;
+            collectFromListing(*memberRid);
+        }
         if (recordings.size() > 1) return result;
         if (recordings.empty() && !fallbackRecordingId.empty() && prefix(fallbackRecordingId) == "recording"
             && identityRow(db, fallbackRecordingId)) {

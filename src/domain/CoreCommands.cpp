@@ -11,6 +11,7 @@
 #include "domain/binding/LocalBindingRestore.h"
 #include "domain/FilePlacementsSql.h"
 #include "domain/PairProtocol.h"
+#include "domain/PublicListingIdentity.h"
 #include "domain/RatingIntentsSql.h"
 #include "domain/SourceIndexWriter.h"
 #include "extensions/CatalogueObservation.h"
@@ -582,6 +583,41 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
                         fresh.emplace_back(std::move(subjectCoordinate), heldCanon);
                     assignments.insert(*listingKey, std::move(*existingListing));
                     assignments.insert(subjectKey, heldCanon);
+                    skipListingOf = true;
+                }
+            }
+        } else if (observation.effectiveScope() == ExtensionCatalogue::ObservationScope::Public
+                   && listingKey->scope == ExtensionCatalogue::ObservationScope::Public) {
+            const auto foundPair = findUniquePublicListingPair(
+                db, listingCoordinate.service, listingCoordinate.opaqueKey, budget);
+            if (foundPair.status == PublicPairLookupStatus::Ambiguous) {
+                // Ambiguous or conflicting held public listing pair on this delivering coordinate;
+                // refuse only the conflicting listing pair without adopting one half or minting a duplicate.
+                omitListing = true;
+                skipListingOf = true;
+            } else if (foundPair.status == PublicPairLookupStatus::Unique && foundPair.pair) {
+                const auto &pair = *foundPair.pair;
+                ObservationCoordinate subjectCoordinate(subjectKey);
+                if (const auto existingSubject = subjectCoordinate.find(db)) {
+                    const auto subjCanon = readCanonical(db, AliasRelation::SameAs, *existingSubject, GraphTrust{}, budget);
+                    if (subjCanon.canonical != pair.canonicalRecording) {
+                        omitListing = true;
+                        skipListingOf = true;
+                    } else {
+                        reusedListingId = pair.listingId;
+                        existingSubjectId = *existingSubject;
+                        fresh.emplace_back(std::move(listingCoordinate), pair.listingId);
+                        assignments.insert(*listingKey, pair.listingId);
+                        assignments.insert(subjectKey, *existingSubject);
+                        skipListingOf = true;
+                    }
+                } else {
+                    reusedListingId = pair.listingId;
+                    existingSubjectId = pair.recordingId;
+                    fresh.emplace_back(std::move(listingCoordinate), pair.listingId);
+                    fresh.emplace_back(std::move(subjectCoordinate), pair.recordingId);
+                    assignments.insert(*listingKey, pair.listingId);
+                    assignments.insert(subjectKey, pair.recordingId);
                     skipListingOf = true;
                 }
             }
