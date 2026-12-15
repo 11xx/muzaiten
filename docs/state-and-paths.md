@@ -43,6 +43,9 @@ connection ID local to the installation. The optional passphrase vault is
 directory and file, separate from SQLite and portable exports. Its
 authenticated profile association resolves directory aliases, so moving or
 cloning a profile to a different location requires fresh credentials.
+Host-persisted extension preferences live in per-extension atomic JSON files
+under `extension-settings/<id>.json` in the state directory, isolated from
+`state.sqlite`, helper state directories, credentials, and portable exports.
 
 Native scrobbler sessions use this profile’s keyring, vault or process memory.
 The library’s `scrobbler_session_routes` table records the selected backend

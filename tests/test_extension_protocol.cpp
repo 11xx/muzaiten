@@ -3,6 +3,7 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
+#include <QJsonDocument>
 #include <QTest>
 #include <QTemporaryDir>
 #include <memory>
@@ -77,6 +78,7 @@ private slots:
     void helperDirectionRejectsRepeatedAndOverLimitIds_data();
     void helperDirectionRejectsRepeatedAndOverLimitIds();
     void publicReasonAndRequestErrorAllowlist();
+    void settingsStartupDeliveryOptIn();
 };
 
 void ExtensionProtocolTest::initTestCase()
@@ -297,6 +299,84 @@ void ExtensionProtocolTest::publicReasonAndRequestErrorAllowlist()
                  QStringLiteral("media.resolve"),
                  QJsonObject{{QStringLiteral("code"), QStringLiteral("secret_token_xyz")}}),
              QStringLiteral("extension_request_failed"));
+}
+
+// Claim: declaring helpers receive validated effective settings in the startup
+// hello frame; undeclared helpers receive no settings member.
+void ExtensionProtocolTest::settingsStartupDeliveryOptIn()
+{
+    const QString prefsFixture = QFileInfo(fixturePath()).dir().filePath(QStringLiteral("extension_preferences_fixture.py"));
+    QVERIFY2(QFileInfo(prefsFixture).isExecutable(), qPrintable(prefsFixture));
+
+    // 1. Undeclared helper receives no settings key in hello.
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        ExtensionManifest manifest;
+        manifest.valid = true;
+        manifest.protocolVersions = {1};
+        manifest.status.id = QStringLiteral("example.undeclared");
+        manifest.status.version = QStringLiteral("1.0");
+        manifest.status.executable = prefsFixture;
+        manifest.arguments = {QStringLiteral("--id"), manifest.status.id, QStringLiteral("--version"), manifest.status.version};
+        manifest.status.capabilities = {QStringLiteral("actions")};
+        manifest.status.granted = manifest.status.capabilities;
+
+        ExtensionProcess process(manifest, dir.filePath(QStringLiteral("data")),
+                                 dir.filePath(QStringLiteral("state")), dir.filePath(QStringLiteral("cache")));
+        auto observed = std::make_shared<Observations>();
+        process.becameReady = [observed] { ++observed->ready; };
+        process.notified = [observed](QString, QJsonObject) { ++observed->status; };
+        QVERIFY(process.start());
+        QVERIFY(QTest::qWaitFor([&] { return observed->ready == 1; }, 5000));
+        process.request(1, QStringLiteral("actions.invoke"),
+                        {{QStringLiteral("action"), QStringLiteral("inspect-settings")}, {QStringLiteral("input"), QJsonObject{}}},
+                        2000, [observed](Async::Result<QJsonObject> r) { observed->replies.append(std::move(r)); });
+        QVERIFY(QTest::qWaitFor([&] { return observed->replies.size() == 1; }, 5000));
+        QVERIFY(observed->replies.first().ok());
+        const QJsonObject payload = QJsonDocument::fromJson(
+            observed->replies.first().value->value(QStringLiteral("text")).toString().toUtf8()).object();
+        QCOMPARE(payload.value(QStringLiteral("has_settings")).toBool(), false);
+        QVERIFY(payload.value(QStringLiteral("settings")).isNull());
+        process.stop();
+        QVERIFY(QTest::qWaitFor([&] { return !process.running(); }, 5000));
+    }
+
+    // 2. Declaring helper receives effective settings in hello.
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString samplePath = QFileInfo(fixturePath()).dir().filePath(QStringLiteral("extension_preferences_sample.extension.json"));
+        ExtensionManifest manifest = ExtensionManifestReader::read(samplePath);
+        QVERIFY2(manifest.valid, qPrintable(manifest.status.message));
+        manifest.status.granted = manifest.status.capabilities;
+
+        const QJsonObject supplied{
+            {QStringLiteral("prefer_high_quality"), false},
+            {QStringLiteral("preferred_codec"), QStringLiteral("aac")},
+            {QStringLiteral("catalogue_page_size"), 120},
+            {QStringLiteral("content_region"), QStringLiteral("JP")},
+        };
+        ExtensionProcess process(manifest, dir.filePath(QStringLiteral("data")),
+                                 dir.filePath(QStringLiteral("state")), dir.filePath(QStringLiteral("cache")),
+                                 nullptr, std::make_shared<ExtensionDiagnostics>(), supplied);
+        auto observed = std::make_shared<Observations>();
+        process.becameReady = [observed] { ++observed->ready; };
+        process.notified = [observed](QString, QJsonObject) { ++observed->status; };
+        QVERIFY(process.start());
+        QVERIFY(QTest::qWaitFor([&] { return observed->ready == 1; }, 5000));
+        process.request(2, QStringLiteral("actions.invoke"),
+                        {{QStringLiteral("action"), QStringLiteral("inspect-settings")}, {QStringLiteral("input"), QJsonObject{}}},
+                        2000, [observed](Async::Result<QJsonObject> r) { observed->replies.append(std::move(r)); });
+        QVERIFY(QTest::qWaitFor([&] { return observed->replies.size() == 1; }, 5000));
+        QVERIFY(observed->replies.first().ok());
+        const QJsonObject payload = QJsonDocument::fromJson(
+            observed->replies.first().value->value(QStringLiteral("text")).toString().toUtf8()).object();
+        QCOMPARE(payload.value(QStringLiteral("has_settings")).toBool(), true);
+        QCOMPARE(payload.value(QStringLiteral("settings")).toObject(), supplied);
+        process.stop();
+        QVERIFY(QTest::qWaitFor([&] { return !process.running(); }, 5000));
+    }
 }
 
 QTEST_GUILESS_MAIN(ExtensionProtocolTest)

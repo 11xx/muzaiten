@@ -4,6 +4,7 @@
 #include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionCatalogueWire.h"
 #include "extensions/ExtensionManifest.h"
+#include "extensions/ExtensionSettings.h"
 #include "player/PlaybackSessionEvent.h"
 
 #include <QCoreApplication>
@@ -235,6 +236,8 @@ private slots:
     void durableWakeRespectsDisableAndCurrentBinding();
     void activeWorkHasABoundedIdleHold();
     void catalogueRoutePreventsIdleStop();
+    void manifestSettingsValidation();
+    void extensionSettingsPersistenceUpgradeAndRestart();
 };
 
 void ExtensionHostTest::initTestCase()
@@ -1275,6 +1278,495 @@ void ExtensionHostTest::manifestServicesAndServiceItemsValidation()
             {QStringLiteral("track"), QJsonObject{{QStringLiteral("item"), QStringLiteral("track")}, {QStringLiteral("playable"), true}}},
         }},
     });
+}
+
+void ExtensionHostTest::manifestSettingsValidation()
+{
+    // 1. Validate the shipped sample manifest directly.
+    const QString samplePath = QFileInfo(fixturePath()).dir().filePath(QStringLiteral("extension_preferences_sample.extension.json"));
+    const auto sample = ExtensionManifestReader::read(samplePath);
+    QVERIFY2(sample.valid, qPrintable(sample.status.message));
+    QCOMPARE(sample.status.id, QStringLiteral("example.preferences"));
+    QCOMPARE(sample.status.settings.size(), 4);
+    QCOMPARE(sample.status.settings[0].type, ExtensionSettingType::Bool);
+    QCOMPARE(sample.status.settings[1].type, ExtensionSettingType::Choice);
+    QCOMPARE(sample.status.settings[1].options.size(), 3);
+    QCOMPARE(sample.status.settings[2].type, ExtensionSettingType::Int);
+    QCOMPARE(sample.status.settings[2].min, 10);
+    QCOMPARE(sample.status.settings[2].max, 200);
+    QCOMPARE(sample.status.settings[2].step, 10);
+    QCOMPARE(sample.status.settings[3].type, ExtensionSettingType::Text);
+    QVERIFY(sample.status.settings[3].description.isEmpty());
+    QCOMPARE(sample.status.settings[3].maxLength, 16);
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString exe = dir.filePath(QStringLiteral("dummy.sh"));
+    {
+        QFile f(exe);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("#!/bin/sh\nexit 0\n");
+    }
+    QVERIFY(QFile::setPermissions(exe, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+    auto readWithSettings = [&](const QJsonValue &settingsVal) -> ExtensionManifest {
+        QJsonObject obj{
+            {QStringLiteral("manifest_version"), 1},
+            {QStringLiteral("id"), QStringLiteral("example.settings.test")},
+            {QStringLiteral("name"), QStringLiteral("Settings Test")},
+            {QStringLiteral("version"), QStringLiteral("1.0")},
+            {QStringLiteral("executable"), exe},
+            {QStringLiteral("protocol_versions"), QJsonArray{1}},
+            {QStringLiteral("capabilities"), QJsonArray{QStringLiteral("actions")}},
+        };
+        if (!settingsVal.isUndefined()) obj.insert(QStringLiteral("settings"), settingsVal);
+        const QString path = dir.filePath(QStringLiteral("example.settings.test.extension.json"));
+        QFile f(path);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return {};
+        f.write(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+        f.close();
+        return ExtensionManifestReader::read(path);
+    };
+
+    // 2. Boundary acceptance: 24 fields, 48-char key, 80-char label, 240-char description,
+    //    24 choice options with 64-char id, 256 UTF-8 byte text.
+    {
+        QJsonArray maxFields;
+        QJsonArray maxOptions;
+        for (int i = 0; i < 24; ++i) {
+            const QString id = QStringLiteral("opt_%1_").arg(i, 2, 10, QLatin1Char('0'))
+                + QString(57, QLatin1Char('a'));
+            QCOMPARE(id.size(), 64);
+            maxOptions.append(QJsonObject{{QStringLiteral("id"), id}, {QStringLiteral("label"), QString(80, QLatin1Char('L'))}});
+        }
+        const QString maxKey(48, QLatin1Char('k'));
+        maxFields.append(QJsonObject{
+            {QStringLiteral("key"), maxKey},
+            {QStringLiteral("type"), QStringLiteral("choice")},
+            {QStringLiteral("label"), QString(80, QLatin1Char('X'))},
+            {QStringLiteral("description"), QString(240, QLatin1Char('D'))},
+            {QStringLiteral("default"), maxOptions.first().toObject().value(QStringLiteral("id")).toString()},
+            {QStringLiteral("options"), maxOptions},
+        });
+        // 85 * 3-byte UTF-8 chars + 1 ASCII char = 256 UTF-8 bytes exactly.
+        const QString utf8Max = QString(85, QChar(0x3042)) + QLatin1Char('z');
+        QCOMPARE(utf8Max.toUtf8().size(), 256);
+        maxFields.append(QJsonObject{
+            {QStringLiteral("key"), QStringLiteral("utf8_text-1")},
+            {QStringLiteral("type"), QStringLiteral("text")},
+            {QStringLiteral("label"), QStringLiteral("UTF-8 Text")},
+            {QStringLiteral("default"), utf8Max},
+            {QStringLiteral("max_length"), 256},
+        });
+        for (int i = 2; i < 24; ++i) {
+            maxFields.append(QJsonObject{
+                {QStringLiteral("key"), QStringLiteral("flag_%1").arg(i)},
+                {QStringLiteral("type"), QStringLiteral("bool")},
+                {QStringLiteral("label"), QStringLiteral("Flag %1").arg(i)},
+                {QStringLiteral("default"), false},
+            });
+        }
+        const auto m = readWithSettings(maxFields);
+        QVERIFY2(m.valid, qPrintable(m.status.message));
+        QCOMPARE(m.status.settings.size(), 24);
+    }
+
+    // 3. Reject out-of-bounds, bad types, duplicates, unknown fields, and secrets.
+    auto expectBad = [&](const char *label, const QJsonValue &val) {
+        const auto m = readWithSettings(val);
+        QVERIFY2(!m.valid, label);
+        QCOMPARE(m.status.state, ExtensionStatus::State::Refused);
+    };
+
+    expectBad("settings not an array", QJsonObject{});
+    {
+        QJsonArray over24;
+        for (int i = 0; i < 25; ++i) {
+            over24.append(QJsonObject{
+                {QStringLiteral("key"), QStringLiteral("k_%1").arg(i)},
+                {QStringLiteral("type"), QStringLiteral("bool")},
+                {QStringLiteral("label"), QStringLiteral("L")},
+                {QStringLiteral("default"), false},
+            });
+        }
+        expectBad("more than 24 settings", over24);
+    }
+    expectBad("duplicate key", QJsonArray{
+        QJsonObject{{QStringLiteral("key"), QStringLiteral("dup")}, {QStringLiteral("type"), QStringLiteral("bool")},
+                    {QStringLiteral("label"), QStringLiteral("A")}, {QStringLiteral("default"), true}},
+        QJsonObject{{QStringLiteral("key"), QStringLiteral("dup")}, {QStringLiteral("type"), QStringLiteral("bool")},
+                    {QStringLiteral("label"), QStringLiteral("B")}, {QStringLiteral("default"), false}},
+    });
+    expectBad("key empty", QJsonArray{
+        QJsonObject{{QStringLiteral("key"), QStringLiteral("")}, {QStringLiteral("type"), QStringLiteral("bool")},
+                    {QStringLiteral("label"), QStringLiteral("A")}, {QStringLiteral("default"), true}},
+    });
+    expectBad("key > 48", QJsonArray{
+        QJsonObject{{QStringLiteral("key"), QString(49, QLatin1Char('a'))}, {QStringLiteral("type"), QStringLiteral("bool")},
+                    {QStringLiteral("label"), QStringLiteral("A")}, {QStringLiteral("default"), true}},
+    });
+    expectBad("key invalid char (dot)", QJsonArray{
+        QJsonObject{{QStringLiteral("key"), QStringLiteral("bad.key")}, {QStringLiteral("type"), QStringLiteral("bool")},
+                    {QStringLiteral("label"), QStringLiteral("A")}, {QStringLiteral("default"), true}},
+    });
+    expectBad("secret key password", QJsonArray{
+        QJsonObject{{QStringLiteral("key"), QStringLiteral("user_password")}, {QStringLiteral("type"), QStringLiteral("text")},
+                    {QStringLiteral("label"), QStringLiteral("Password")}, {QStringLiteral("default"), QStringLiteral("")}},
+    });
+    expectBad("secret key api_key", QJsonArray{
+        QJsonObject{{QStringLiteral("key"), QStringLiteral("api_key")}, {QStringLiteral("type"), QStringLiteral("text")},
+                    {QStringLiteral("label"), QStringLiteral("API Key")}, {QStringLiteral("default"), QStringLiteral("")}},
+    });
+    expectBad("secret key oauth_token", QJsonArray{
+        QJsonObject{{QStringLiteral("key"), QStringLiteral("oauth_token")}, {QStringLiteral("type"), QStringLiteral("text")},
+                    {QStringLiteral("label"), QStringLiteral("Token")}, {QStringLiteral("default"), QStringLiteral("")}},
+    });
+    expectBad("unsupported type secret", QJsonArray{
+        QJsonObject{{QStringLiteral("key"), QStringLiteral("auth")}, {QStringLiteral("type"), QStringLiteral("secret")},
+                    {QStringLiteral("label"), QStringLiteral("Auth")}, {QStringLiteral("default"), QStringLiteral("")}},
+    });
+    expectBad("unknown scope field", QJsonArray{
+        QJsonObject{{QStringLiteral("key"), QStringLiteral("flag")}, {QStringLiteral("type"), QStringLiteral("bool")},
+                    {QStringLiteral("label"), QStringLiteral("Flag")}, {QStringLiteral("default"), true},
+                    {QStringLiteral("scope"), QStringLiteral("connection")}},
+    });
+    expectBad("label > 80", QJsonArray{
+        QJsonObject{{QStringLiteral("key"), QStringLiteral("flag")}, {QStringLiteral("type"), QStringLiteral("bool")},
+                    {QStringLiteral("label"), QString(81, QLatin1Char('a'))}, {QStringLiteral("default"), true}},
+    });
+    expectBad("description > 240", QJsonArray{
+        QJsonObject{{QStringLiteral("key"), QStringLiteral("flag")}, {QStringLiteral("type"), QStringLiteral("bool")},
+                    {QStringLiteral("label"), QStringLiteral("Flag")},
+                    {QStringLiteral("description"), QString(241, QLatin1Char('d'))},
+                    {QStringLiteral("default"), true}},
+    });
+    expectBad("bool non-bool default", QJsonArray{
+        QJsonObject{{QStringLiteral("key"), QStringLiteral("flag")}, {QStringLiteral("type"), QStringLiteral("bool")},
+                    {QStringLiteral("label"), QStringLiteral("Flag")}, {QStringLiteral("default"), 1}},
+    });
+    expectBad("choice empty options", QJsonArray{
+        QJsonObject{{QStringLiteral("key"), QStringLiteral("mode")}, {QStringLiteral("type"), QStringLiteral("choice")},
+                    {QStringLiteral("label"), QStringLiteral("Mode")}, {QStringLiteral("default"), QStringLiteral("a")},
+                    {QStringLiteral("options"), QJsonArray{}}},
+    });
+    {
+        QJsonArray over24Opts;
+        for (int i = 0; i < 25; ++i) {
+            over24Opts.append(QJsonObject{{QStringLiteral("id"), QStringLiteral("o%1").arg(i)},
+                                          {QStringLiteral("label"), QStringLiteral("Option %1").arg(i)}});
+        }
+        expectBad("choice > 24 options", QJsonArray{
+            QJsonObject{{QStringLiteral("key"), QStringLiteral("mode")}, {QStringLiteral("type"), QStringLiteral("choice")},
+                        {QStringLiteral("label"), QStringLiteral("Mode")}, {QStringLiteral("default"), QStringLiteral("o0")},
+                        {QStringLiteral("options"), over24Opts}},
+        });
+    }
+    expectBad("choice duplicate option id", QJsonArray{
+        QJsonObject{{QStringLiteral("key"), QStringLiteral("mode")}, {QStringLiteral("type"), QStringLiteral("choice")},
+                    {QStringLiteral("label"), QStringLiteral("Mode")}, {QStringLiteral("default"), QStringLiteral("a")},
+                    {QStringLiteral("options"), QJsonArray{
+                        QJsonObject{{QStringLiteral("id"), QStringLiteral("a")}, {QStringLiteral("label"), QStringLiteral("A")}},
+                        QJsonObject{{QStringLiteral("id"), QStringLiteral("a")}, {QStringLiteral("label"), QStringLiteral("A2")}},
+                    }}},
+    });
+    expectBad("choice option id > 64", QJsonArray{
+        QJsonObject{{QStringLiteral("key"), QStringLiteral("mode")}, {QStringLiteral("type"), QStringLiteral("choice")},
+                    {QStringLiteral("label"), QStringLiteral("Mode")},
+                    {QStringLiteral("default"), QString(65, QLatin1Char('a'))},
+                    {QStringLiteral("options"), QJsonArray{
+                        QJsonObject{{QStringLiteral("id"), QString(65, QLatin1Char('a'))}, {QStringLiteral("label"), QStringLiteral("A")}},
+                    }}},
+    });
+    expectBad("choice default missing from options", QJsonArray{
+        QJsonObject{{QStringLiteral("key"), QStringLiteral("mode")}, {QStringLiteral("type"), QStringLiteral("choice")},
+                    {QStringLiteral("label"), QStringLiteral("Mode")}, {QStringLiteral("default"), QStringLiteral("missing")},
+                    {QStringLiteral("options"), QJsonArray{
+                        QJsonObject{{QStringLiteral("id"), QStringLiteral("a")}, {QStringLiteral("label"), QStringLiteral("A")}},
+                    }}},
+    });
+    expectBad("int missing bounds", QJsonArray{
+        QJsonObject{{QStringLiteral("key"), QStringLiteral("n")}, {QStringLiteral("type"), QStringLiteral("int")},
+                    {QStringLiteral("label"), QStringLiteral("N")}, {QStringLiteral("default"), 5}},
+    });
+    expectBad("int min > max", QJsonArray{
+        QJsonObject{{QStringLiteral("key"), QStringLiteral("n")}, {QStringLiteral("type"), QStringLiteral("int")},
+                    {QStringLiteral("label"), QStringLiteral("N")}, {QStringLiteral("default"), 5},
+                    {QStringLiteral("min"), 10}, {QStringLiteral("max"), 5}},
+    });
+    expectBad("int float default", QJsonArray{
+        QJsonObject{{QStringLiteral("key"), QStringLiteral("n")}, {QStringLiteral("type"), QStringLiteral("int")},
+                    {QStringLiteral("label"), QStringLiteral("N")}, {QStringLiteral("default"), 5.5},
+                    {QStringLiteral("min"), 0}, {QStringLiteral("max"), 10}},
+    });
+    expectBad("int unaligned step default", QJsonArray{
+        QJsonObject{{QStringLiteral("key"), QStringLiteral("n")}, {QStringLiteral("type"), QStringLiteral("int")},
+                    {QStringLiteral("label"), QStringLiteral("N")}, {QStringLiteral("default"), 15},
+                    {QStringLiteral("min"), 10}, {QStringLiteral("max"), 100}, {QStringLiteral("step"), 10}},
+    });
+    expectBad("text max_length > 256", QJsonArray{
+        QJsonObject{{QStringLiteral("key"), QStringLiteral("t")}, {QStringLiteral("type"), QStringLiteral("text")},
+                    {QStringLiteral("label"), QStringLiteral("T")}, {QStringLiteral("default"), QStringLiteral("")},
+                    {QStringLiteral("max_length"), 257}},
+    });
+    expectBad("text default > 256 UTF-8 bytes", QJsonArray{
+        QJsonObject{{QStringLiteral("key"), QStringLiteral("t")}, {QStringLiteral("type"), QStringLiteral("text")},
+                    {QStringLiteral("label"), QStringLiteral("T")},
+                    {QStringLiteral("default"), QString(86, QChar(0x3042))}},
+    });
+    expectBad("text multiline default", QJsonArray{
+        QJsonObject{{QStringLiteral("key"), QStringLiteral("t")}, {QStringLiteral("type"), QStringLiteral("text")},
+                    {QStringLiteral("label"), QStringLiteral("T")}, {QStringLiteral("default"), QStringLiteral("a\nb")}},
+    });
+}
+
+void ExtensionHostTest::extensionSettingsPersistenceUpgradeAndRestart()
+{
+    Fixture fx;
+    const QString prefsFixture = QFileInfo(fixturePath()).dir().filePath(QStringLiteral("extension_preferences_fixture.py"));
+    const QString samplePath = QFileInfo(fixturePath()).dir().filePath(QStringLiteral("extension_preferences_sample.extension.json"));
+    QVERIFY2(QFileInfo(prefsFixture).isExecutable(), qPrintable(prefsFixture));
+
+    // Install declaring extension from the tested sample manifest.
+    const QString declId = QStringLiteral("example.preferences");
+    const QString declExe = fx.executable(declId);
+    QVERIFY(QFile::copy(prefsFixture, declExe));
+    QVERIFY(QFile::setPermissions(declExe, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+    QJsonObject sampleManifest;
+    {
+        QFile sf(samplePath);
+        QVERIFY(sf.open(QIODevice::ReadOnly));
+        sampleManifest = QJsonDocument::fromJson(sf.readAll()).object();
+    }
+    sampleManifest.insert(QStringLiteral("executable"), declExe);
+    {
+        QFile out(fx.manifestPath(declId));
+        QVERIFY(out.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray bytes = QJsonDocument(sampleManifest).toJson(QJsonDocument::Compact);
+        QCOMPARE(out.write(bytes), bytes.size());
+    }
+
+    // Install undeclared extension using the same probe executable (no settings key in manifest).
+    const QString undeclId = QStringLiteral("example.undeclared");
+    const QString undeclExe = fx.executable(undeclId);
+    QVERIFY(QFile::copy(prefsFixture, undeclExe));
+    QVERIFY(QFile::setPermissions(undeclExe, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+    {
+        QJsonObject m{
+            {QStringLiteral("manifest_version"), 1},
+            {QStringLiteral("id"), undeclId},
+            {QStringLiteral("name"), QStringLiteral("Undeclared Sample")},
+            {QStringLiteral("version"), QStringLiteral("1.0")},
+            {QStringLiteral("executable"), undeclExe},
+            {QStringLiteral("args"), QJsonArray{QStringLiteral("--id"), undeclId, QStringLiteral("--version"), QStringLiteral("1.0")}},
+            {QStringLiteral("protocol_versions"), QJsonArray{1}},
+            {QStringLiteral("capabilities"), QJsonArray{QStringLiteral("actions")}},
+            {QStringLiteral("actions"), QJsonArray{QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("inspect-settings")},
+                {QStringLiteral("label"), QStringLiteral("Inspect settings")},
+                {QStringLiteral("placement"), QStringLiteral("extensions-menu")},
+                {QStringLiteral("input"), QStringLiteral("none")},
+            }}},
+        };
+        QFile out(fx.manifestPath(undeclId));
+        QVERIFY(out.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray bytes = QJsonDocument(m).toJson(QJsonDocument::Compact);
+        QCOMPARE(out.write(bytes), bytes.size());
+    }
+
+    QVERIFY(fx.start());
+
+    // 1. Offline inspection, edit, validation rejection, and reset while disabled (zero launches).
+    QCOMPARE(fx.status(declId)->state, ExtensionStatus::State::Disabled);
+    const auto initial = fx.host->extensionSettings(declId);
+    QVERIFY(initial.ok);
+    QCOMPARE(initial.snapshot.extensionId, declId);
+    QCOMPARE(initial.snapshot.settings.size(), 4);
+    QCOMPARE(initial.snapshot.restartRequired, false);
+    QCOMPARE(initial.snapshot.values.value(QStringLiteral("prefer_high_quality")).toBool(), true);
+    QCOMPARE(initial.snapshot.values.value(QStringLiteral("preferred_codec")).toString(), QStringLiteral("opus"));
+    QCOMPARE(initial.snapshot.values.value(QStringLiteral("catalogue_page_size")).toInt(), 50);
+    QCOMPARE(initial.snapshot.values.value(QStringLiteral("content_region")).toString(), QStringLiteral(""));
+    QCOMPARE(fx.launches(declId), 0);
+
+    // Invalid updates are rejected atomically without mutating disk.
+    QVERIFY(!fx.host->setExtensionSettings(declId, {{QStringLiteral("unknown_key"), true}}).ok);
+    QVERIFY(!fx.host->setExtensionSettings(declId, {{QStringLiteral("prefer_high_quality"), QStringLiteral("yes")}}).ok);
+    QVERIFY(!fx.host->setExtensionSettings(declId, {{QStringLiteral("preferred_codec"), QStringLiteral("flac")}}).ok);
+    QVERIFY(!fx.host->setExtensionSettings(declId, {{QStringLiteral("catalogue_page_size"), 55}}).ok);
+    QVERIFY(!fx.host->setExtensionSettings(declId, {{QStringLiteral("catalogue_page_size"), 250}}).ok);
+    QVERIFY(!fx.host->setExtensionSettings(declId, {{QStringLiteral("content_region"), QString(17, QLatin1Char('x'))}}).ok);
+    QVERIFY(!fx.host->setExtensionSettings(declId, {{QStringLiteral("content_region"), QStringLiteral("US\nJP")}}).ok);
+
+    QStringList changedEvents;
+    QObject::connect(fx.host.get(), &ExtensionHost::extensionSettingsChanged, fx.host.get(),
+                     [&](const QString &id) { changedEvents.append(id); });
+
+    const auto updated = fx.host->setExtensionSettings(declId, {
+        {QStringLiteral("prefer_high_quality"), false},
+        {QStringLiteral("preferred_codec"), QStringLiteral("aac")},
+        {QStringLiteral("catalogue_page_size"), 120},
+        {QStringLiteral("content_region"), QStringLiteral("JP")},
+    });
+    QVERIFY2(updated.ok, qPrintable(updated.errorMessage));
+    QCOMPARE(updated.snapshot.restartRequired, false);
+    QCOMPARE(updated.snapshot.values.value(QStringLiteral("preferred_codec")).toString(), QStringLiteral("aac"));
+    QCOMPARE(updated.snapshot.values.value(QStringLiteral("catalogue_page_size")).toInt(), 120);
+    QCOMPARE(changedEvents, QStringList{declId});
+    QCOMPARE(fx.launches(declId), 0);
+
+    // Persisted in isolated host-owned per-extension JSON file, not in state.sqlite.
+    const QString storeDir = QDir(QFileInfo(fx.paths.outboxPath).absolutePath()).filePath(QStringLiteral("extension-settings"));
+    const QString storeFile = ExtensionSettings::storeFilePath(storeDir, declId);
+    QVERIFY(QFileInfo::exists(storeFile));
+    QVERIFY(fx.settings->setting(QStringLiteral("extensions/settings/") + declId).isEmpty());
+
+    // Offline reset while disabled clears overrides and returns defaults.
+    const auto resetOffline = fx.host->resetExtensionSettings(declId);
+    QVERIFY(resetOffline.ok);
+    QCOMPARE(resetOffline.snapshot.restartRequired, false);
+    QCOMPARE(resetOffline.snapshot.values.value(QStringLiteral("preferred_codec")).toString(), QStringLiteral("opus"));
+    QVERIFY(!QFileInfo::exists(storeFile));
+    QCOMPARE(fx.launches(declId), 0);
+
+    // Set non-default values before first startup so helper receives them at session open.
+    QVERIFY(fx.host->setExtensionSettings(declId, {
+        {QStringLiteral("prefer_high_quality"), false},
+        {QStringLiteral("preferred_codec"), QStringLiteral("aac")},
+        {QStringLiteral("catalogue_page_size"), 100},
+        {QStringLiteral("content_region"), QStringLiteral("DE")},
+    }).ok);
+
+    // 2. Enable and invoke action: declaring helper gets settings in hello; undeclared does not.
+    auto invokeInspect = [&](const QString &extId) -> QJsonObject {
+        QVector<Async::Result<ActionResult>> replies;
+        fx.host->invokeAction(extId, QStringLiteral("inspect-settings"), {}, [&](Async::Result<ActionResult> r) {
+            replies.append(std::move(r));
+        });
+        if (!QTest::qWaitFor([&] { return !replies.isEmpty(); }, 5000)) return {};
+        if (!replies.first().ok()) return {};
+        return QJsonDocument::fromJson(replies.first().value->message.toUtf8()).object();
+    };
+
+    QVERIFY(fx.accepted(QStringLiteral("enable"), declId));
+    QVERIFY(fx.accepted(QStringLiteral("enable"), undeclId));
+
+    const QJsonObject firstObserved = invokeInspect(declId);
+    QCOMPARE(firstObserved.value(QStringLiteral("has_settings")).toBool(), true);
+    QCOMPARE(firstObserved.value(QStringLiteral("settings")).toObject().value(QStringLiteral("preferred_codec")).toString(),
+             QStringLiteral("aac"));
+    QCOMPARE(firstObserved.value(QStringLiteral("settings")).toObject().value(QStringLiteral("catalogue_page_size")).toInt(), 100);
+    QCOMPARE(firstObserved.value(QStringLiteral("settings")).toObject().value(QStringLiteral("content_region")).toString(),
+             QStringLiteral("DE"));
+    QCOMPARE(fx.launches(declId), 1);
+
+    const QJsonObject undeclObserved = invokeInspect(undeclId);
+    QCOMPARE(undeclObserved.value(QStringLiteral("has_settings")).toBool(), false);
+    QVERIFY(undeclObserved.value(QStringLiteral("settings")).isNull());
+
+    // 3. Running helper: edit sets restart_required=true without restarting helper; reverting clears it.
+    QCOMPARE(fx.host->extensionSettings(declId).snapshot.restartRequired, false);
+    const auto liveEdit = fx.host->setExtensionSettings(declId, {{QStringLiteral("preferred_codec"), QStringLiteral("auto")}});
+    QVERIFY(liveEdit.ok);
+    QCOMPARE(liveEdit.snapshot.restartRequired, true);
+    QCOMPARE(fx.launches(declId), 1);
+    QCOMPARE(fx.host->extensionSettings(declId).snapshot.restartRequired, true);
+
+    // Active helper still holds original startup values (apply on next start).
+    const QJsonObject stillOld = invokeInspect(declId);
+    QCOMPARE(stillOld.value(QStringLiteral("settings")).toObject().value(QStringLiteral("preferred_codec")).toString(),
+             QStringLiteral("aac"));
+    QCOMPARE(fx.launches(declId), 1);
+
+    // Reverting to delivered value clears restart_required.
+    const auto reverted = fx.host->setExtensionSettings(declId, {{QStringLiteral("preferred_codec"), QStringLiteral("aac")}});
+    QVERIFY(reverted.ok);
+    QCOMPARE(reverted.snapshot.restartRequired, false);
+
+    // Apply new edit, then restart helper (disable -> enable -> invoke) to verify next start delivers it.
+    QVERIFY(fx.host->setExtensionSettings(declId, {
+        {QStringLiteral("preferred_codec"), QStringLiteral("auto")},
+        {QStringLiteral("catalogue_page_size"), 180},
+    }).snapshot.restartRequired);
+    QVERIFY(fx.accepted(QStringLiteral("disable"), declId));
+    QVERIFY(QTest::qWaitFor([&] { return fx.status(declId)->state == ExtensionStatus::State::Disabled; }, 5000));
+    QCOMPARE(fx.host->extensionSettings(declId).snapshot.restartRequired, false);
+    QVERIFY(fx.accepted(QStringLiteral("enable"), declId));
+    const QJsonObject secondObserved = invokeInspect(declId);
+    QCOMPARE(fx.launches(declId), 2);
+    QCOMPARE(secondObserved.value(QStringLiteral("settings")).toObject().value(QStringLiteral("preferred_codec")).toString(),
+             QStringLiteral("auto"));
+    QCOMPARE(secondObserved.value(QStringLiteral("settings")).toObject().value(QStringLiteral("catalogue_page_size")).toInt(), 180);
+    QCOMPARE(fx.host->extensionSettings(declId).snapshot.restartRequired, false);
+
+    // 4. Safe upgrade defaults: remove "auto" choice, narrow int max to 100, add a new field, drop content_region.
+    QJsonObject upgradedManifest = sampleManifest;
+    upgradedManifest.insert(QStringLiteral("version"), QStringLiteral("2.0"));
+    upgradedManifest.insert(QStringLiteral("args"), QJsonArray{QStringLiteral("--id"), declId, QStringLiteral("--version"), QStringLiteral("2.0")});
+    upgradedManifest.insert(QStringLiteral("settings"), QJsonArray{
+        QJsonObject{
+            {QStringLiteral("key"), QStringLiteral("prefer_high_quality")},
+            {QStringLiteral("type"), QStringLiteral("bool")},
+            {QStringLiteral("label"), QStringLiteral("Prefer higher stream quality")},
+            {QStringLiteral("default"), true},
+        },
+        QJsonObject{
+            {QStringLiteral("key"), QStringLiteral("preferred_codec")},
+            {QStringLiteral("type"), QStringLiteral("choice")},
+            {QStringLiteral("label"), QStringLiteral("Preferred audio codec")},
+            {QStringLiteral("default"), QStringLiteral("opus")},
+            {QStringLiteral("options"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("opus")}, {QStringLiteral("label"), QStringLiteral("Opus")}},
+            }},
+        },
+        QJsonObject{
+            {QStringLiteral("key"), QStringLiteral("catalogue_page_size")},
+            {QStringLiteral("type"), QStringLiteral("int")},
+            {QStringLiteral("label"), QStringLiteral("Catalogue page size")},
+            {QStringLiteral("default"), 40},
+            {QStringLiteral("min"), 10},
+            {QStringLiteral("max"), 100},
+            {QStringLiteral("step"), 10},
+        },
+        QJsonObject{
+            {QStringLiteral("key"), QStringLiteral("enable_prefetch_hints")},
+            {QStringLiteral("type"), QStringLiteral("bool")},
+            {QStringLiteral("label"), QStringLiteral("Enable prefetch hints")},
+            {QStringLiteral("default"), true},
+        },
+    });
+    {
+        QFile out(fx.manifestPath(declId));
+        QVERIFY(out.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray bytes = QJsonDocument(upgradedManifest).toJson(QJsonDocument::Compact);
+        QCOMPARE(out.write(bytes), bytes.size());
+    }
+    QVERIFY(fx.update(declId));
+
+    const auto afterUpgrade = fx.host->extensionSettings(declId);
+    QVERIFY(afterUpgrade.ok);
+    // Still-valid override survives upgrade:
+    QCOMPARE(afterUpgrade.snapshot.values.value(QStringLiteral("prefer_high_quality")).toBool(), false);
+    // Removed choice ("auto") and out-of-range int (180 > 100) safely fall back to v2 defaults:
+    QCOMPARE(afterUpgrade.snapshot.values.value(QStringLiteral("preferred_codec")).toString(), QStringLiteral("opus"));
+    QCOMPARE(afterUpgrade.snapshot.values.value(QStringLiteral("catalogue_page_size")).toInt(), 40);
+    // Newly added field gets its v2 default; removed field is omitted:
+    QCOMPARE(afterUpgrade.snapshot.values.value(QStringLiteral("enable_prefetch_hints")).toBool(), true);
+    QVERIFY(!afterUpgrade.snapshot.values.contains(QStringLiteral("content_region")));
+
+    const QJsonObject upgradedObserved = invokeInspect(declId);
+    QCOMPARE(upgradedObserved.value(QStringLiteral("settings")).toObject(), afterUpgrade.snapshot.values);
+
+    // 5. Corrupt persisted file falls back safely to defaults and can be reset cleanly.
+    {
+        QFile corrupt(storeFile);
+        QVERIFY(corrupt.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        corrupt.write("{corrupt-json");
+    }
+    const auto recovered = fx.host->extensionSettings(declId);
+    QVERIFY(recovered.ok);
+    QCOMPARE(recovered.snapshot.values.value(QStringLiteral("prefer_high_quality")).toBool(), true);
+    QVERIFY(fx.host->resetExtensionSettings(declId).ok);
+    QVERIFY(!QFileInfo::exists(storeFile));
 }
 
 QTEST_GUILESS_MAIN(ExtensionHostTest)

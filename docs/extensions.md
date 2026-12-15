@@ -444,3 +444,22 @@ The vault is private application state. MZT, MHM and MLB exports carry no
 vault data, passphrase or reusable key. A copied profile has its own storage
 association and requires its own credentials. The queue, undelivered reports
 and pending provider work remain available during storage and upstream outages.
+
+## Extension settings
+
+An extension may declare static, extension-global preferences in its manifest
+using bounded `bool`, `choice`, `int`, and `text` fields. Muzaiten validates
+all declarations and edits against the manifest schema and stores each
+extension's overrides atomically in a host-owned file isolated from host
+preferences and credentials.
+
+Declared settings can be inspected, edited, and reset to defaults offline,
+including while the extension is disabled, without launching the helper.
+Declaring helpers receive their validated effective values at session startup.
+Editing or resetting settings while a helper is running applies on the helper's
+next start without interrupting playback or invalidating active queues; the
+administrative IPC surface reports `restart_required: true` while the running
+helper still holds earlier startup values. After an extension update, any
+missing or out-of-bounds stored value falls back safely to the updated
+manifest's default. Credentials and secrets remain strictly outside extension
+settings and use [Credential storage](#credential-storage).

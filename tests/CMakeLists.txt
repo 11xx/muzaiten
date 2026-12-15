@@ -75,12 +75,15 @@ target_compile_features(test_playback_source_breaker PRIVATE cxx_std_26)
 add_test(NAME test_playback_source_breaker COMMAND test_playback_source_breaker)
 set_tests_properties(test_playback_source_breaker PROPERTIES TIMEOUT 60)
 add_test(NAME test_s1_manifest_service_validation COMMAND test_extension_host manifestServicesAndServiceItemsValidation)
+add_test(NAME test_extension_settings_host COMMAND test_extension_host manifestSettingsValidation extensionSettingsPersistenceUpgradeAndRestart)
 add_test(NAME test_stream_gateway_fixture COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/extension_conformance/stream_gateway_cases.py")
 add_test(NAME test_stream_host_conformance COMMAND test_extension_leases_reporting speculativeCapacityAndPushback)
 add_test(NAME test_stream_gateway_conformance COMMAND test_host_stream_fetcher
     rangedJoinAndValidatorMismatchRefused heldContinuationDetectedWhileBufferIsFull)
 set_tests_properties(test_s1_manifest_service_validation PROPERTIES
+    TIMEOUT 30 ENVIRONMENT "MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py")
+set_tests_properties(test_extension_settings_host PROPERTIES
     TIMEOUT 30 ENVIRONMENT "MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py")
 
 add_executable(test_extension_catalogue test_extension_catalogue.cpp)
@@ -1442,7 +1445,12 @@ add_test(NAME test_runtime_ipc_v2 COMMAND test_runtime_ipc_v2)
 # The end-to-end cases start separate legacy and Core runtimes and wait for clean shutdown.
 set_tests_properties(test_runtime_ipc_v2 PROPERTIES
     TIMEOUT 150
-    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_ARTWORK_SIGNER_BIN=$<TARGET_FILE:muzaiten-artwork-signer>;MUZAITEN_DEMO_SILENT_AUDIO=1"
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_ARTWORK_SIGNER_BIN=$<TARGET_FILE:muzaiten-artwork-signer>;MUZAITEN_PREFERENCES_SAMPLE_MANIFEST=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_preferences_sample.extension.json;MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+add_test(NAME test_extension_settings_ipc COMMAND test_runtime_ipc_v2 extensionSettingsIpcContract)
+set_tests_properties(test_extension_settings_ipc PROPERTIES
+    TIMEOUT 45
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_ARTWORK_SIGNER_BIN=$<TARGET_FILE:muzaiten-artwork-signer>;MUZAITEN_PREFERENCES_SAMPLE_MANIFEST=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_preferences_sample.extension.json;MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
 # Cross the compact-page threshold so that the first scan cannot rely on

@@ -1,0 +1,57 @@
+{
+  "manifest_version": 1,
+  "id": "example.preferences",
+  "name": "Preferences Sample",
+  "version": "1.0",
+  "publisher": "Muzaiten Test Fixture",
+  "executable": "./extension_preferences_fixture.py",
+  "args": ["--id", "example.preferences", "--version", "1.0"],
+  "protocol_versions": [1],
+  "capabilities": ["actions"],
+  "actions": [
+    {
+      "id": "inspect-settings",
+      "label": "Inspect settings",
+      "placement": "extensions-menu",
+      "input": "none"
+    }
+  ],
+  "settings": [
+    {
+      "key": "prefer_high_quality",
+      "type": "bool",
+      "label": "Prefer higher stream quality",
+      "description": "Request higher bitrate streams when available.",
+      "default": true
+    },
+    {
+      "key": "preferred_codec",
+      "type": "choice",
+      "label": "Preferred audio codec",
+      "description": "Codec preference delivered to the helper on session start.",
+      "default": "opus",
+      "options": [
+        { "id": "auto", "label": "Automatic" },
+        { "id": "opus", "label": "Opus" },
+        { "id": "aac", "label": "AAC" }
+      ]
+    },
+    {
+      "key": "catalogue_page_size",
+      "type": "int",
+      "label": "Catalogue page size",
+      "description": "Items requested per page.",
+      "default": 50,
+      "min": 10,
+      "max": 200,
+      "step": 10
+    },
+    {
+      "key": "content_region",
+      "type": "text",
+      "label": "Content region override",
+      "default": "",
+      "max_length": 16
+    }
+  ]
+}

@@ -1144,6 +1144,59 @@ it. The host closes the session in the queue interface when the active account c
 - **`radio.tune` (host -> helper):** takes `{connection?, generation?, session_id, chip}`
   and returns `{session_id, title?, tracks: [...], chips: [{id, label, active}], next_cursor}`.
 
+### Declared settings
+
+An extension may declare static, extension-global preferences in an optional
+`settings` array in its `*.extension.json` manifest. Declarations are validated
+at discovery and covered by the manifest approval fingerprint. Manifests that
+omit `settings` remain unchanged and receive no `settings` field in the host
+`hello` frame.
+
+Each entry in `settings` is an object with `key`, `type`, `label`, optional
+`description`, and mandatory `default`, plus type-specific fields:
+
+- `bool`: boolean `default`.
+- `choice`: `options` array of 1 to 24 objects `{id, label}` with unique option
+  identifiers matching `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` (at most 64 bytes) and
+  non-empty single-line labels (at most 80 characters); `default` must match a
+  declared option `id`.
+- `int`: signed 32-bit integer `min` and `max` (`min <= max`), optional positive
+  integer `step` (default `1`), and integer `default` within `[min, max]` aligned
+  to `(default - min) % step == 0`.
+- `text`: optional integer `max_length` from 1 to 256 (default `256`) and
+  single-line plain-text `default` of at most `max_length` UTF-8 bytes without
+  NUL or control characters.
+
+| Limit | Value |
+| --- | --- |
+| Declared settings per extension | At most 24 |
+| Setting `key` | 1 to 48 ASCII characters (`[A-Za-z0-9_-]`), unique per extension |
+| `label` / choice option `label` | Non-empty single-line plain text, at most 80 characters |
+| `description` | Optional single-line plain text, at most 240 characters |
+| `choice` options | 1 to 24 entries; option `id` at most 64 bytes |
+| `text` value | Single-line plain text, at most `max_length` (ceiling 256) UTF-8 bytes |
+
+Unknown fields, cross-type fields, duplicate keys or option IDs, out-of-bounds
+values, unsupported types, and credential- or secret-named keys are rejected at
+manifest validation. Credentials belong strictly in `secret_slots` under the
+`secrets` capability. Extension settings are isolated from host-owned settings
+(queue, library, scan, artwork, audio, and scrobbler policy) and never control
+host behavior.
+
+The host persists each extension's overrides atomically in its own host-owned
+state file (`extension-settings/<id>.json` under the profile's state directory).
+Settings can be inspected, modified, and reset offline, including while the
+extension is disabled, without starting the helper. On read and after extension
+upgrades, missing, removed, corrupt, or out-of-bounds stored values fall back
+safely to the current manifest's defaults.
+
+When launching a helper whose manifest declares settings, the host includes the
+validated effective values in the startup `hello` message as `"settings": { ... }`.
+Changes made while a helper is running are persisted for the next session
+without killing the helper or invalidating active queues; callers observe
+`restart_required: true` until the helper restarts or effective values match
+the running session's delivered values again.
+
 ## IPC and command line
 
 The runtime handles these commands, with arguments in an `args` object:
@@ -1163,6 +1216,8 @@ The runtime handles these commands, with arguments in an `args` object:
 | `extensions-connect` | `id` | starts the approved helper to open a connection |
 | `extensions-remove-connection` | `id`, `connection`, `generation` | accepts retirement of the current association |
 | `extensions-invoke` | `id`, `action`, `input` object | `accepted: true`, `request` |
+| `extension-settings-get` | `extension_id` (IPC v2, administrative tier) | `extension_id`, `settings` schema array, effective `values` object, `restart_required` boolean |
+| `extension-settings-set` | `extension_id` plus either `values` object or `reset: true` (IPC v2, administrative tier) | `extension_id`, `settings` schema array, effective `values` object, `restart_required` boolean; publishes `extensions` domain event with `changed_keys: ["settings"]` |
 
 Status returns `capabilities` (required declarations), `optional_capabilities`,
 `available_optional` and `granted` separately. The `readiness` array
@@ -1216,3 +1271,9 @@ The fixture durably accepts reports in its own SQLite store before sending ack.
 `tests/fixtures/extension_session_fixture.py` drives the Qt host's directional
 requests, connection lifecycle, readiness and work scheduling with synthetic
 references and a local subprocess.
+
+`tests/fixtures/extension_preferences_fixture.py` and
+`tests/fixtures/extension_preferences_sample.extension.json` provide a synthetic
+offline helper and sample manifest declaring all four setting types (`bool`,
+`choice`, `int`, `text`) for verifying startup `hello.settings` delivery,
+offline inspection/reset, and `restart_required` behavior.

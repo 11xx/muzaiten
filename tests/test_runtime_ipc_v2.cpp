@@ -941,6 +941,7 @@ private slots:
     void extensionArtworkItemFetchSelfHealCatalogueSubjectAndCacheClear_data();
     void extensionArtworkItemFetchSelfHealCatalogueSubjectAndCacheClear();
     void artworkCacheClearToleratesUnknownMethod();
+    void extensionSettingsIpcContract();
 };
 
 void RuntimeIpcV2Test::umberActorsAcrossDedupExpiry()
@@ -4230,6 +4231,8 @@ for line in sys.stdin:
     const QStringList restrictedCommands{
         QStringLiteral("extension-management-options"),
         QStringLiteral("extension-capability-grant"),
+        QStringLiteral("extension-settings-get"),
+        QStringLiteral("extension-settings-set"),
         QStringLiteral("extension-credentials-copy"),
         QStringLiteral("extension-signin-begin"),
         QStringLiteral("extension-signin-view"),
@@ -4268,6 +4271,7 @@ for line in sys.stdin:
     const QJsonArray v2Caps = adminHello.value(QStringLiteral("v2_capabilities")).toArray();
     QVERIFY(v2Caps.contains(QStringLiteral("extensions-signin")));
     QVERIFY(v2Caps.contains(QStringLiteral("extensions-vault")));
+    QVERIFY(v2Caps.contains(QStringLiteral("extensions-settings")));
 
     JsonIpcClient subscriber;
     QVERIFY(subscriber.connectTo(fx.socketPath));
@@ -12534,6 +12538,242 @@ for raw in sys.stdin:
     QTest::qWait(150);
     QVERIFY2(notices.isEmpty(), qPrintable(notices.join(u"; "_s)));
 
+    admin.close();
+    runtime.shutdown();
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+}
+
+void RuntimeIpcV2Test::extensionSettingsIpcContract()
+{
+    using namespace Qt::StringLiterals;
+    const QString python = QStandardPaths::findExecutable(u"python3"_s);
+    if (python.isEmpty()) QSKIP("python3 is not available");
+
+    const QString envSample = qEnvironmentVariable("MUZAITEN_PREFERENCES_SAMPLE_MANIFEST");
+    const QString samplePath = !envSample.isEmpty()
+        ? envSample
+        : QFileInfo(QDir(QCoreApplication::applicationDirPath())
+                        .filePath(u"../../tests/fixtures/extension_preferences_sample.extension.json"_s))
+              .canonicalFilePath();
+    const QString helperSrc = QFileInfo(samplePath).dir().filePath(u"extension_preferences_fixture.py"_s);
+    QVERIFY2(QFileInfo::exists(samplePath), qPrintable(samplePath));
+    QVERIFY2(QFileInfo(helperSrc).isExecutable(), qPrintable(helperSrc));
+
+    RuntimeFixture fx;
+    QVERIFY(fx.seed());
+    fx.selectEndpoint();
+
+    const QString extDir = QDir(fx.stateRoot).filePath(u"data/extensions"_s);
+    QVERIFY(QDir().mkpath(extDir));
+    const QString helperDst = QDir(extDir).filePath(u"extension_preferences_fixture.py"_s);
+    QVERIFY(QFile::copy(helperSrc, helperDst));
+    QVERIFY(QFile::setPermissions(helperDst, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+    const QString declId = u"example.preferences"_s;
+    QVERIFY(QFile::copy(samplePath, QDir(extDir).filePath(declId + u".extension.json"_s)));
+
+    const QString undeclId = u"example.undeclared"_s;
+    {
+        const QJsonObject m{
+            {u"manifest_version"_s, 1},
+            {u"id"_s, undeclId},
+            {u"name"_s, u"Undeclared Sample"_s},
+            {u"version"_s, u"1.0"_s},
+            {u"executable"_s, u"./extension_preferences_fixture.py"_s},
+            {u"args"_s, QJsonArray{u"--id"_s, undeclId, u"--version"_s, u"1.0"_s}},
+            {u"protocol_versions"_s, QJsonArray{1}},
+            {u"capabilities"_s, QJsonArray{u"actions"_s}},
+            {u"actions"_s, QJsonArray{QJsonObject{
+                {u"id"_s, u"inspect-settings"_s},
+                {u"label"_s, u"Inspect settings"_s},
+                {u"placement"_s, u"extensions-menu"_s},
+                {u"input"_s, u"none"_s},
+            }}},
+        };
+        QFile mf(QDir(extDir).filePath(undeclId + u".extension.json"_s));
+        QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray bytes = QJsonDocument(m).toJson(QJsonDocument::Compact);
+        QCOMPARE(mf.write(bytes), bytes.size());
+    }
+
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto restoreRoot = qScopeGuard([&] {
+        if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+
+    RuntimeHost runtime(RuntimeHost::Mode::Inline);
+    runtime.start(StoreGeneration::select());
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isReady(), 10000);
+    auto *app = runtime.inlineRuntime();
+    QVERIFY(app != nullptr && app->extensionHost() != nullptr);
+
+    // 1. Non-admin tiers are refused with unauthorized-tier.
+    for (const QString &tier : {u"diagnostic"_s, u"semantic"_s, u"interactive"_s}) {
+        JsonIpcClient restricted;
+        QVERIFY(restricted.connectTo(fx.socketPath));
+        QVERIFY(restricted.request(u"hello"_s, {
+            {u"client_id"_s, u"settings-tier-"_s + tier},
+            {u"access_tier"_s, tier},
+        }).value(u"ok"_s).toBool());
+        const auto getRep = restricted.request(u"extension-settings-get"_s, {{u"extension_id"_s, declId}});
+        QVERIFY(!getRep.value(u"ok"_s).toBool());
+        QCOMPARE(getRep.value(u"code"_s).toString(), u"unauthorized-tier"_s);
+        const auto setRep = restricted.request(u"extension-settings-set"_s, {
+            {u"extension_id"_s, declId},
+            {u"reset"_s, true},
+        });
+        QVERIFY(!setRep.value(u"ok"_s).toBool());
+        QCOMPARE(setRep.value(u"code"_s).toString(), u"unauthorized-tier"_s);
+        restricted.close();
+    }
+
+    JsonIpcClient admin;
+    QVERIFY(admin.connectTo(fx.socketPath));
+    const QJsonObject helloRep = admin.request(u"hello"_s, {
+        {u"client_id"_s, u"settings-admin"_s},
+        {u"access_tier"_s, u"admin"_s},
+    });
+    QVERIFY(helloRep.value(u"ok"_s).toBool());
+    QVERIFY(helloRep.value(u"v2_capabilities"_s).toArray().contains(u"extensions-settings"_s));
+
+    JsonIpcClient subscriber;
+    QVERIFY(subscriber.connectTo(fx.socketPath));
+    QVERIFY(subscriber.request(u"subscribe"_s, {
+        {u"domains"_s, QJsonArray{u"extensions"_s}},
+    }).value(u"ok"_s).toBool());
+
+    QVERIFY(QTest::qWaitFor([&] {
+        return admin.request(u"extensions-status"_s).value(u"storage_ready"_s).toBool();
+    }, 10000));
+
+    // 2. Offline get while disabled returns exact wire schema and defaults without starting helper.
+    const QJsonObject getInit = admin.request(u"extension-settings-get"_s, {{u"extension_id"_s, declId}});
+    QVERIFY2(getInit.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(getInit).toJson(QJsonDocument::Compact)));
+    QCOMPARE(getInit.value(u"extension_id"_s).toString(), declId);
+    QCOMPARE(getInit.value(u"restart_required"_s).toBool(), false);
+    const QJsonArray settingsArr = getInit.value(u"settings"_s).toArray();
+    QCOMPARE(settingsArr.size(), 4);
+    QCOMPARE(settingsArr[0].toObject().value(u"type"_s).toString(), u"bool"_s);
+    QVERIFY(settingsArr[0].toObject().contains(u"description"_s));
+    QCOMPARE(settingsArr[1].toObject().value(u"type"_s).toString(), u"choice"_s);
+    QCOMPARE(settingsArr[1].toObject().value(u"options"_s).toArray().size(), 3);
+    QCOMPARE(settingsArr[2].toObject().value(u"type"_s).toString(), u"int"_s);
+    QCOMPARE(settingsArr[2].toObject().value(u"min"_s).toInt(), 10);
+    QCOMPARE(settingsArr[2].toObject().value(u"max"_s).toInt(), 200);
+    QCOMPARE(settingsArr[2].toObject().value(u"step"_s).toInt(), 10);
+    QCOMPARE(settingsArr[3].toObject().value(u"type"_s).toString(), u"text"_s);
+    QVERIFY(!settingsArr[3].toObject().contains(u"description"_s));
+    QCOMPARE(settingsArr[3].toObject().value(u"max_length"_s).toInt(), 16);
+    QCOMPARE(getInit.value(u"values"_s).toObject().value(u"preferred_codec"_s).toString(), u"opus"_s);
+
+    const QString launchesPath = QDir(fx.stateRoot).filePath(u"state/extensions/"_s + declId + u"/launches"_s);
+    QVERIFY(!QFileInfo::exists(launchesPath));
+
+    // 3. Offline set while disabled persists values and publishes extensions domain delta.
+    subscriber.clearEvents();
+    const QJsonObject setOffline = admin.request(u"extension-settings-set"_s, {
+        {u"extension_id"_s, declId},
+        {u"values"_s, QJsonObject{
+            {u"prefer_high_quality"_s, false},
+            {u"preferred_codec"_s, u"aac"_s},
+            {u"catalogue_page_size"_s, 120},
+            {u"content_region"_s, u"JP"_s},
+        }},
+    });
+    QVERIFY2(setOffline.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(setOffline).toJson(QJsonDocument::Compact)));
+    QCOMPARE(setOffline.value(u"extension_id"_s).toString(), declId);
+    QCOMPARE(setOffline.value(u"restart_required"_s).toBool(), false);
+    QCOMPARE(setOffline.value(u"values"_s).toObject().value(u"preferred_codec"_s).toString(), u"aac"_s);
+    QVERIFY(!QFileInfo::exists(launchesPath));
+    QVERIFY(subscriber.waitForEvent([&declId](const QJsonObject &ev) {
+        return ev.value(u"domain"_s).toString() == u"extensions"_s
+            && ev.value(u"changed_keys"_s).toArray().contains(u"settings"_s)
+            && ev.value(u"extension_id"_s).toString() == declId;
+    }, 5000));
+
+    // 4. Strict validation rejections leave persisted values unchanged.
+    QCOMPARE(admin.request(u"extension-settings-get"_s).value(u"code"_s).toString(), u"invalid-request"_s);
+    QCOMPARE(admin.request(u"extension-settings-get"_s, {{u"extension_id"_s, 123}}).value(u"code"_s).toString(),
+             u"invalid-request"_s);
+    QCOMPARE(admin.request(u"extension-settings-get"_s, {{u"extension_id"_s, u"no.such.ext"_s}}).value(u"code"_s).toString(),
+             u"not-found"_s);
+    QCOMPARE(admin.request(u"extension-settings-set"_s, {{u"extension_id"_s, declId}}).value(u"code"_s).toString(),
+             u"invalid-request"_s);
+    QCOMPARE(admin.request(u"extension-settings-set"_s, {
+        {u"extension_id"_s, declId}, {u"reset"_s, true}, {u"values"_s, QJsonObject{}},
+    }).value(u"code"_s).toString(), u"invalid-request"_s);
+    QCOMPARE(admin.request(u"extension-settings-set"_s, {
+        {u"extension_id"_s, declId}, {u"reset"_s, u"yes"_s},
+    }).value(u"code"_s).toString(), u"invalid-request"_s);
+    QCOMPARE(admin.request(u"extension-settings-set"_s, {
+        {u"extension_id"_s, declId}, {u"values"_s, QJsonArray{}},
+    }).value(u"code"_s).toString(), u"invalid-request"_s);
+    QCOMPARE(admin.request(u"extension-settings-set"_s, {
+        {u"extension_id"_s, declId}, {u"values"_s, QJsonObject{{u"catalogue_page_size"_s, 205}}},
+    }).value(u"code"_s).toString(), u"invalid-request"_s);
+
+    // Undeclared extension returns empty settings and rejects unknown keys.
+    const QJsonObject undeclGet = admin.request(u"extension-settings-get"_s, {{u"extension_id"_s, undeclId}});
+    QVERIFY(undeclGet.value(u"ok"_s).toBool());
+    QCOMPARE(undeclGet.value(u"settings"_s).toArray().size(), 0);
+    QCOMPARE(undeclGet.value(u"values"_s).toObject().size(), 0);
+    QCOMPARE(undeclGet.value(u"restart_required"_s).toBool(), false);
+    QCOMPARE(admin.request(u"extension-settings-set"_s, {
+        {u"extension_id"_s, undeclId}, {u"values"_s, QJsonObject{{u"anything"_s, true}}},
+    }).value(u"code"_s).toString(), u"invalid-request"_s);
+
+    // 5. Enable declaring extension, start helper, verify startup delivery, live edit -> restart_required,
+    //    and verify active queue is not invalidated.
+    QVERIFY(admin.request(u"extensions-enable"_s, {{u"id"_s, declId}}).value(u"ok"_s).toBool());
+    auto invokeInspect = [&](const QString &id) -> QJsonObject {
+        QVector<Async::Result<ActionResult>> replies;
+        app->extensionHost()->invokeAction(id, u"inspect-settings"_s, {}, [&](Async::Result<ActionResult> r) {
+            replies.append(std::move(r));
+        });
+        if (!QTest::qWaitFor([&] { return !replies.isEmpty(); }, 5000) || !replies.first().ok()) return {};
+        return QJsonDocument::fromJson(replies.first().value->message.toUtf8()).object();
+    };
+    const QJsonObject firstRun = invokeInspect(declId);
+    QCOMPARE(firstRun.value(u"has_settings"_s).toBool(), true);
+    QCOMPARE(firstRun.value(u"settings"_s).toObject().value(u"preferred_codec"_s).toString(), u"aac"_s);
+    QCOMPARE(firstRun.value(u"settings"_s).toObject().value(u"catalogue_page_size"_s).toInt(), 120);
+
+    const qint64 queueRevBefore = admin.request(u"status"_s).value(u"queue_revision"_s).toInteger();
+    const QJsonObject liveSet = admin.request(u"extension-settings-set"_s, {
+        {u"extension_id"_s, declId},
+        {u"values"_s, QJsonObject{{u"preferred_codec"_s, u"auto"_s}}},
+    });
+    QVERIFY(liveSet.value(u"ok"_s).toBool());
+    QCOMPARE(liveSet.value(u"restart_required"_s).toBool(), true);
+    QCOMPARE(liveSet.value(u"values"_s).toObject().value(u"preferred_codec"_s).toString(), u"auto"_s);
+    QCOMPARE(admin.request(u"extension-settings-get"_s, {{u"extension_id"_s, declId}}).value(u"restart_required"_s).toBool(), true);
+    QCOMPARE(admin.request(u"status"_s).value(u"queue_revision"_s).toInteger(), queueRevBefore);
+
+    // Reset while running resets effective values to defaults and keeps restart_required true.
+    const QJsonObject resetLive = admin.request(u"extension-settings-set"_s, {
+        {u"extension_id"_s, declId},
+        {u"reset"_s, true},
+    });
+    QVERIFY(resetLive.value(u"ok"_s).toBool());
+    QCOMPARE(resetLive.value(u"values"_s).toObject().value(u"preferred_codec"_s).toString(), u"opus"_s);
+    QCOMPARE(resetLive.value(u"values"_s).toObject().value(u"prefer_high_quality"_s).toBool(), true);
+    QCOMPARE(resetLive.value(u"restart_required"_s).toBool(), true);
+
+    // Restart helper: next session receives defaults and restart_required clears.
+    QVERIFY(admin.request(u"extensions-disable"_s, {{u"id"_s, declId}}).value(u"ok"_s).toBool());
+    QVERIFY(QTest::qWaitFor([&] {
+        return admin.request(u"extension-settings-get"_s, {{u"extension_id"_s, declId}})
+            .value(u"restart_required"_s).toBool() == false;
+    }, 5000));
+    QVERIFY(admin.request(u"extensions-enable"_s, {{u"id"_s, declId}}).value(u"ok"_s).toBool());
+    const QJsonObject secondRun = invokeInspect(declId);
+    QCOMPARE(secondRun.value(u"settings"_s).toObject().value(u"preferred_codec"_s).toString(), u"opus"_s);
+    QCOMPARE(secondRun.value(u"settings"_s).toObject().value(u"prefer_high_quality"_s).toBool(), true);
+    QCOMPARE(admin.request(u"extension-settings-get"_s, {{u"extension_id"_s, declId}}).value(u"restart_required"_s).toBool(), false);
+
+    subscriber.close();
     admin.close();
     runtime.shutdown();
     QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
