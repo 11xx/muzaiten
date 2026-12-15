@@ -314,7 +314,6 @@ typedef struct mzt_dialog_state {
     bool resume_restore_startup;
     bool resume_draft_dirty;
     int scrob_storage_idx; /* 0=System keyring, 1=Passphrase vault, 2=Session memory */
-    mzt_playlist_subtitle playlist_subtitle_draft;
     char ti_align_draft[16];
     int ti_line_spacing_draft;
     bool ti_overflow_scroll_draft;

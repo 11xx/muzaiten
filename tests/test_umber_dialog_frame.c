@@ -119,6 +119,22 @@ static void check_dialog_frame_invariants(mzt_dialog_id id, int w, int h) {
     CHECK(g_ui->dlg.active == MZT_DLG_NONE);
 }
 
+static void check_live_footer(mzt_dialog_id id) {
+    mzt_dialogs_open(g_ui, id, g_ipc, NULL);
+    (void)build_and_verify_access(1280, 800, NULL);
+    const float top = g_ui->dlg.card_rect.y + g_ui->dlg.card_rect.height - 44.0f;
+    int count = 0;
+    for (int i = 0; i < g_ui->dlg.hit_count; ++i) {
+        const mzt_dlg_hit *h = &g_ui->dlg.hits[i];
+        if (h->rect.y < top - 1.0f) continue;
+        CHECK(strcmp(h->label, "Cancel") && strcmp(h->label, "OK") &&
+              strcmp(h->label, "Apply") && strcmp(h->label, "Save"));
+        if (h->control == MZT_DHIT_CLOSE && !strcmp(h->label, "Close")) ++count;
+    }
+    CHECK(count == 1);
+    mzt_dialogs_close(g_ui, NULL);
+}
+
 static void check_footer_pair_alignment(mzt_dialog_id id, const char *cancel_lbl, const char *primary_lbl) {
     mzt_dialogs_open(g_ui, id, g_ipc, NULL);
     (void)build_and_verify_access(1280, 800, NULL);
@@ -278,7 +294,7 @@ int main(void) {
         check_footer_pair_alignment(MZT_DLG_PANEL_ORDER, "Cancel", "OK");
         check_footer_pair_alignment(MZT_DLG_ARTWORK_CACHE, "Cancel", "OK");
         check_footer_pair_alignment(MZT_DLG_KEYBINDINGS, "Cancel", "Save");
-        check_footer_pair_alignment(MZT_DLG_PLAYLIST_METADATA, "Cancel", "OK");
+        check_live_footer(MZT_DLG_PLAYLIST_METADATA);
         check_footer_pair_alignment(MZT_DLG_TRACK_INFO_CFG, "Cancel", "OK");
         check_footer_pair_alignment(MZT_DLG_RANKING, "Cancel", "Save");
         check_footer_pair_alignment(MZT_DLG_RADIO_CUSTOM, "Close", "Apply");

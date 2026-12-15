@@ -4076,16 +4076,24 @@ static bool smoke_playlist_metadata(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     send_key_ev(ui, ipc, SDLK_DOWN, 0);
     send_key_ev(ui, ipc, SDLK_DOWN, 0);
     send_key_ev(ui, ipc, SDLK_RETURN, 0);
-    if (ui->dlg.playlist_subtitle_draft != MZT_PL_CREATED) goto cleanup;
+    if (ui->layout.playlist_subtitle != MZT_PL_CREATED) goto cleanup;
     send_key_ev(ui, ipc, SDLK_TAB, 0);
     send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
     send_text_ev(ui, ipc, "yyyy '");
     send_key_ev(ui, ipc, SDLK_RETURN, 0);
-    if (ui->dlg.active != MZT_DLG_PLAYLIST_METADATA || ui->layout.playlist_subtitle != MZT_PL_CLASSIC ||
+    if (ui->dlg.active != MZT_DLG_PLAYLIST_METADATA || ui->layout.playlist_subtitle != MZT_PL_CREATED ||
         !ui->dlg.notice[0]) goto cleanup;
     send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
     send_text_ev(ui, ipc, "yyyy '年 #'");
     send_key_ev(ui, ipc, SDLK_RETURN, 0);
+    if (ui->dlg.active != MZT_DLG_PLAYLIST_METADATA || strcmp(ui->layout.playlist_date_format, "yyyy '年 #'"))
+        goto cleanup;
+    send_key_ev(ui, ipc, SDLK_TAB, 0);
+    send_text_ev(ui, ipc, "MM");
+    send_key_ev(ui, ipc, SDLK_ESCAPE, 0);
+    if (ui->dlg.active != MZT_DLG_PLAYLIST_METADATA || strcmp(ui->layout.playlist_date_format, "yyyy '年 #'"))
+        goto cleanup;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, 0);
     if (ui->dlg.active != MZT_DLG_NONE) goto cleanup;
     mzt_ui_load_workspace_and_skin(ui, NULL, false, MZT_PRESET_CLASSIC, false, NULL);
     if (ui->layout.playlist_subtitle != MZT_PL_CREATED ||
