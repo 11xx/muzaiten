@@ -103,6 +103,72 @@ static void queue_guard(mzt_ipc *ipc, int peer) {
     CHECK(mzt_ipc_poll(ipc, 0) && !mzt_ipc_queue_mutation_pending(ipc));
 }
 
+/* Fail just the first allocation for a preference read on a live connection.
+ * Jump forward to verify retry timing without a sleep. */
+static bool fail_one_buffer;
+static time_t advance_clock;
+void *__real_realloc(void *ptr, size_t bytes);
+void *__wrap_realloc(void *ptr, size_t bytes) {
+    if (fail_one_buffer) {
+        fail_one_buffer = false;
+        errno = ENOMEM;
+        return NULL;
+    }
+    return __real_realloc(ptr, bytes);
+}
+int __real_clock_gettime(clockid_t id, struct timespec *stamp);
+int __wrap_clock_gettime(clockid_t id, struct timespec *stamp) {
+    int status = __real_clock_gettime(id, stamp);
+    if (!status && id == CLOCK_MONOTONIC) {
+        stamp->tv_sec += advance_clock;
+    }
+    return status;
+}
+
+static void retry_like(void) {
+    mzt_ipc *ipc = mzt_ipc_create();
+    int peer = start(ipc, true);
+    CHECK(mzt_ipc_ingest_json_line(
+        ipc, "{\"type\":\"delta\",\"domain\":\"playback\","
+             "\"status\":{\"portable_annotations\":true,\"track\":{\"path\":\"/fixture/song.flac\","
+             "\"recording_id\":\"recording_1\"},\"current_occurrence_id\":\"one\","
+             "\"play_instance_id\":\"live\",\"playback\":{\"state\":\"Playing\"}}}"));
+    const mzt_ipc_state *s = mzt_ipc_get_state(ipc);
+    CHECK(s->portable_annotations && mzt_ipc_has_active_track(s));
+    quiet(peer);
+    fail_one_buffer = true;
+    bool liked = false;
+    CHECK(!mzt_ipc_now_preference(ipc, true, &liked));
+    CHECK(!fail_one_buffer && s->conn == MZT_CONN_CONNECTED);
+    CHECK(!mzt_ipc_now_preference(ipc, true, &liked));
+    quiet(peer);
+    ++advance_clock;
+    CHECK(!mzt_ipc_now_preference(ipc, true, &liked));
+    CHECK(s->workflows[MZT_WORKFLOW_NOW_PREFERENCE].pending);
+    unsigned long long id = command_id(peer, "personal-annotation-inspect");
+    CHECK(dprintf(peer,
+                  "{\"request_id\":%llu,\"ok\":true,\"recording\":\"recording_1\","
+                  "\"preference\":{\"conflict\":false,\"values\":[{\"state\":\"set\",\"value\":\"like\"}],"
+                  "\"heads\":[\"one\"]}}\n",
+                  id) > 0);
+    (void)mzt_ipc_poll(ipc, 0);
+    CHECK(mzt_ipc_now_preference(ipc, true, &liked) && liked);
+    quiet(peer);
+    fail_one_buffer = true;
+    CHECK(!mzt_ipc_now_set_like(ipc, false) && !fail_one_buffer);
+    ++advance_clock;
+    CHECK(mzt_ipc_now_preference(ipc, true, &liked) && liked);
+    quiet(peer);
+    CHECK(!mzt_ipc_now_preference(ipc, false, NULL));
+    fail_one_buffer = true;
+    CHECK(!mzt_ipc_now_preference(ipc, true, &liked) && !fail_one_buffer);
+    ++advance_clock;
+    CHECK(!mzt_ipc_now_preference(ipc, false, NULL));
+    quiet(peer);
+    close(peer);
+    mzt_ipc_destroy(ipc);
+}
+
 int main(void) {
     struct timespec stamp;
     CHECK(clock_gettime(CLOCK_MONOTONIC, &stamp) == 0);
@@ -220,5 +286,6 @@ int main(void) {
     CHECK(s->visualizer_available && s->visualizer_sequence == 1 && s->visualizer_bands[0] == 0.35f);
     close(peer);
     mzt_ipc_destroy(ipc);
+    retry_like();
     return 0;
 }

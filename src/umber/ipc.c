@@ -198,6 +198,7 @@ typedef struct portable_transfer {
 typedef struct now_preference {
     char store[96], occurrence[128], instance[128], recording[128];
     uint64_t connection, incarnation, serial;
+    double retry_read_ms;
     bool ready, liked, writing, refresh;
 } now_preference;
 
@@ -11582,7 +11583,12 @@ static bool inspect_like(mzt_ipc *c) {
     char id[772], args[832];
     if (!mzt_json_quote(p->recording, id, sizeof id)) return false;
     snprintf(args, sizeof args, "{\"recording\":%s}", id);
-    if (!mzt_ipc_workflow_request(c, MZT_WORKFLOW_NOW_PREFERENCE, "personal-annotation-inspect", args)) return false;
+    if (!mzt_ipc_workflow_request(c, MZT_WORKFLOW_NOW_PREFERENCE, "personal-annotation-inspect", args)) {
+        /* A failed local allocation can leave the connection intact. Only
+         * retry the read while this same recording remains visible. */
+        p->retry_read_ms = ipc_now_ms() + 500.;
+        return false;
+    }
     p->serial = s->workflows[MZT_WORKFLOW_NOW_PREFERENCE].serial;
     return true;
 }
@@ -11630,7 +11636,8 @@ bool mzt_ipc_now_preference(mzt_ipc *c, bool visible, bool *liked) {
         return false;
     }
     const mzt_workflow_reply *r = &s->workflows[MZT_WORKFLOW_NOW_PREFERENCE];
-    if (!now_preference_matches(c) || (p->refresh && !r->pending)) {
+    bool retry = p->retry_read_ms > 0 && ipc_now_ms() >= p->retry_read_ms;
+    if (!now_preference_matches(c) || ((p->refresh || retry) && !r->pending)) {
         (void)inspect_like(c);
         return false;
     }

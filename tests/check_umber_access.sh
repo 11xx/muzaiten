@@ -38,7 +38,11 @@ for fixture in test_umber_access test_umber_access_actions test_umber_artwork te
                test_umber_pins test_umber_radio_editors test_umber_import_dialog test_umber_dialog_frame \
                test_umber_classic_editors test_umber_playlist_dialogs test_umber_scrobble_threshold_ipc test_umber_visualizer_ipc \
                test_now_art test_now_access; do
-    cc -std=c11 -D_XOPEN_SOURCE=700 "${features[@]}" -Wall -Wextra -Werror \
+    hooks=()
+    if [[ "$fixture" == test_umber_visualizer_ipc ]]; then
+        hooks=(-Wl,--wrap=realloc,--wrap=clock_gettime)
+    fi
+    cc -std=c11 -D_XOPEN_SOURCE=700 "${features[@]}" -Wall -Wextra -Werror "${hooks[@]}" \
         -o "$scratch/$fixture" "../tests/$fixture.c" "${desktop[@]}" "${libs[@]}"
     env -i HOME="$scratch/home" PATH="$PATH" LANG=C.UTF-8 TMPDIR="$scratch" \
         XDG_RUNTIME_DIR="$scratch/run" MUZAITEN_STATE_ROOT="$(mktemp -d "$scratch/profile.XXXXXXXX")" \
