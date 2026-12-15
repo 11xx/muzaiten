@@ -1098,8 +1098,8 @@ in delivery state. Read `scrobblers-status` for updated counts.
 threshold policy used by `ListenTracker`. Send integral `scrobble_percent`
 (`1` to `100`) and `scrobble_min_secs` (`1` to `3600`). A track counts as
 listened once playback reaches `min(duration * scrobble_percent / 100, scrobble_min_secs)`
-(default `50%` and `240` seconds; tracks with unknown duration fall back to
-`scrobble_min_secs`). Invalid values or storage persistence failures reject the
+in seconds. The defaults are 50% and 240 seconds. Tracks of unknown duration use
+`scrobble_min_secs`. Invalid values or storage persistence failures reject the
 request without mutating the active policy. Each play freezes the policy active
 when it starts across duration updates and resumes, so edits apply starting on
 the next track without duplicating resumed listens or reinterpreting historical

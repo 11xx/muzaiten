@@ -2083,7 +2083,7 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
         emit_history_log_footer(ui, ipc, pane, px, content_bottom, pw, footer_h, pad_x,
                                 log_two_row, live_history, scrobblers_ready, allow_hover, outer_clip);
     } else {
-        /* Tab 1: Scrobblers (round2 card list; click-to-edit custom Name and URL) */
+        /* Custom destinations expose independent name and URL targets. */
         const float hdr_h = 36.0f;
         gishur_box hdr = hist_box(px, y, pw, hdr_h);
         mzt_emit_fill(ui, ID_VIEW_TOOLBAR, &hdr, 0.0f, th->popup_bg, outer_clip);

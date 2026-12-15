@@ -148,6 +148,17 @@ static void boundaries(void) {
     CHECK(ui->active_modal == MZT_MODAL_SCROBBLING && ui->history_modal_subtab == 0);
     ACT(.op="act.activate", .node="settings/category[3]");
     CHECK(ui->hub.page == MZT_SETTINGS_QUEUE);
+    const mzt_ipc_state *state = mzt_ipc_get_state(ipc);
+    bool autoplay = state->queue_autoplay;
+    CHECK(!strcmp(find("settings/action[116]")->name, "Append"));
+    ACT(.op="act.activate", .node="settings/action[116]");
+    CHECK(!strcmp(state->queue_play_collections, "append") && state->queue_autoplay == autoplay);
+    ACT(.op="act.activate", .node="settings/action[117]");
+    CHECK(!strcmp(state->queue_play_collections, "replace") && state->queue_autoplay == autoplay);
+    ACT(.op="act.activate", .node="settings/action[115]");
+    CHECK(!strcmp(state->queue_play_items, "replace") && !strcmp(state->queue_play_collections, "replace"));
+    ACT(.op="act.activate", .node="settings/action[114]");
+    CHECK(!strcmp(state->queue_play_items, "append") && state->queue_autoplay == autoplay);
     ACT(.op="act.key", .key="Control+Tab");
     CHECK(ui->dlg.active == MZT_DLG_PLAYBACK_PROFILE);
     ACT(.op="act.key", .key="Escape");

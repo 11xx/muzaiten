@@ -466,8 +466,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
     float rail = is_settings ? mzt_settings_rail_width(vw) : 0;
     bool two_col = is_settings && !compact_h && vw - rail >= 740.0f;
     bool two_col_mgr = !is_settings && !compact_h && vw >= 780.0f && vh >= 520.0f;
-    float card_w = is_settings ? (two_col ? 740.0f : 520.0f) : (two_col_mgr ? 860.0f : 540.0f);
-    if (card_w > vw - rail - 32.0f) card_w = vw - rail - 32.0f;
+    float card_w = is_settings ? fminf(720, vw - rail - 24) : fminf(vw - 32, two_col_mgr ? 860 : 540);
     if (card_w < 300.0f) card_w = 300.0f;
 
     p6_select *active_sel = NULL;
@@ -512,14 +511,16 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
         sr.cross_align = GISHUR_ALIGN_CENTER;
         sr.width = gishur_size_fixed(vw);
         sr.height = gishur_size_fixed(vh);
-        sr.padding = gishur_edges_make(16 + rail, 16, compact_h ? 8 : 16, compact_h ? 8 : 16);
+        sr.padding = is_settings ? gishur_edges_make(12 + rail, 12, 8, 8)
+                                 : gishur_edges_xy(16, compact_h ? 8 : 16);
         gishur_node_idx n_sroot = mzt_push_node(ui->sheet_gctx, &sr);
 
         gishur_decl sc = gishur_decl_default(gishur_id_make(ID_SH_CARD), n_sroot);
         sc.axis = GISHUR_AXIS_VERTICAL;
         sc.cross_align = GISHUR_ALIGN_STRETCH;
         sc.width = gishur_size_fixed(card_w);
-        sc.height = gishur_size_fit(0.0f, 0.0f);
+        sc.height = is_settings && vh >= 540 ? gishur_size_fixed(fminf(vh - 24, 634))
+                                              : gishur_size_fit(0.0f, 0.0f);
         sc.padding = gishur_edges_xy(20.0f, compact_h ? 10.0f : 16.0f);
         sc.gap = compact_h ? 6.0f : 10.0f;
         gishur_node_idx n_sh_card = mzt_push_node(ui->sheet_gctx, &sc);

@@ -219,12 +219,13 @@ static void scheme(mzt_ui *ui, gishur_box b, const char *title, int action, bool
     label(ui, rect(b.x, b.y + b.height, b.width, 23), title, STYLE_SMALL_BOLD, t->text_primary, true);
 }
 
-static void switch_pair(mzt_ui *ui, gishur_box row, const char *name, const char *a, const char *b, int act, bool second) {
+static void switch_pair(mzt_ui *ui, gishur_box row, const char *name, const char *a, const char *b,
+                        int first_action, int second_action, bool second) {
     float w = row.width >= 440 ? 88 : 69;
     label(ui, rect(row.x, row.y, row.width - 2 * w - 10, row.height), name, STYLE_SMALL_BOLD, ui->theme->text_primary, false);
     float x = row.x + row.width - 2 * w - 4, y = row.y + (row.height - 26) / 2;
-    button(ui, rect(x, y, w, 26), a, act, false, !second);
-    button(ui, rect(x + w + 4, y, w, 26), b, act + 1, false, second);
+    button(ui, rect(x, y, w, 26), a, first_action, false, !second);
+    button(ui, rect(x + w + 4, y, w, 26), b, second_action, false, second);
 }
 
 static void appearance_page(mzt_ui *ui, gishur_box b) {
@@ -283,9 +284,9 @@ static void appearance_page(mzt_ui *ui, gishur_box b) {
         y += 30;
     }
     surface(ui, rect(x, y, w, 2 * rh), t->surface_content);
-    switch_pair(ui, rect(x + 12, y, w - 24, rh), w >= 400 ? "Player bar position" : "Player bar", "Top", "Bottom", TOP, a->bottom);
+    switch_pair(ui, rect(x + 12, y, w - 24, rh), w >= 400 ? "Player bar position" : "Player bar", "Top", "Bottom", TOP, BOTTOM, a->bottom);
     switch_pair(ui, rect(x + 12, y + rh, w - 24, rh), w >= 400 ? "Long text in Track Info" : "Long text",
-                "Scroll", "Truncate", SCROLL, !a->scroll);
+                "Scroll", "Truncate", SCROLL, TRUNCATE, !a->scroll);
     y = b.y + b.height - 41;
     button(ui, rect(x, y, 86, 29), "Reset", RESET, false, false);
     button(ui, rect(x + w - 158, y, 74, 29), "Cancel", CLOSE, false, false);
@@ -298,24 +299,59 @@ static int source_index(const mzt_ipc_state *st) {
     return -1;
 }
 
+static void queue_example(mzt_ui *ui, gishur_box row, bool append, int count) {
+    const mzt_theme *t = ui->theme;
+    float edge = fminf(26, row.height - 8);
+    float pitch = edge + 5;
+    float x = row.x + row.width - pitch * (float)(count + (append ? 3 : 0));
+    float y = row.y + (row.height - edge) / 2;
+    const char *caption = append ? "Keep the queue and play the addition" : "Play a new queue";
+    if (x - row.x < 260) caption = append ? "Append" : "Replace";
+    if (x - row.x > 62)
+        label(ui, rect(row.x, row.y, x - row.x - 8, row.height), caption, STYLE_SMALL, t->text_secondary, false);
+    for (int i = append ? -3 : 0; i < count; ++i, x += pitch) {
+        bool added = i >= 0;
+        gishur_box tile = rect(x, y, edge, edge);
+        mzt_emit_fill(ui, ID_SH_ROOT, &tile, 5, added ? t->tab_active_bg : t->row_alt, 0U);
+        const char *text = added ? mzt_arena_printf(ui, "%d", i + 1) : mzt_arena_printf(ui, "%c", 'D' + i);
+        label(ui, tile, text, STYLE_SMALL_BOLD, added ? t->tab_active_text : t->text_secondary, true);
+    }
+}
+
 static void queue_page(mzt_ui *ui, const mzt_ipc_state *st, gishur_box b) {
     const mzt_theme *t = ui->theme;
     float x = b.x + 12, w = b.width - 24, y = b.y + 52;
     float rh = fminf(52, (b.height - 116) / 6);
     bool items = !strcasecmp(st->queue_play_items, "replace");
     bool mix = !strcasecmp(st->queue_play_collections, "append");
-    surface(ui, rect(x, y, w, 3 * rh), t->surface_content);
-    switch_pair(ui, rect(x + 10, y, w - 20, rh), w < 405 ? "Tracks" : "Tracks and albums", "Append", "Replace", ITEMS_APPEND, items);
-    switch_pair(ui, rect(x + 10, y + rh, w - 20, rh), w < 405 ? "Playlists" : "Playlists and mixes",
-                "Replace", "Append", MIX_REPLACE, mix);
-    label(ui, rect(x + 10, y + 2 * rh, w - 20, rh), mix ? "Play a playlist    A   B   C    +    1   2   3" :
-          "Play a playlist    A   B   C    →    1   2   3", STYLE_SMALL, t->text_secondary, true);
-    y += 3 * rh + 14;
+    bool examples = b.height >= 425;
+    if (examples) {
+        label(ui, rect(x, y, w, 28), "When you press Play", STYLE_SMALL_BOLD, t->text_primary, false);
+        y += 28;
+        rh = fminf(54, (b.height - 160) / 7);
+    }
+    float group = examples ? 2 * rh : rh;
+    surface(ui, rect(x, y, w, group * 2), t->surface_content);
+    switch_pair(ui, rect(x + 12, y, w - 24, rh), w < 405 ? "Tracks" : "Tracks and albums",
+                "Append", "Replace", ITEMS_APPEND, ITEMS_REPLACE, items);
+    if (examples) queue_example(ui, rect(x + 12, y + rh - 5, w - 24, rh), !items, 1);
+    y += group;
+    mzt_emit_fill_xywh(ui, ID_SH_ROOT, x + 12, y, w - 24, 1, 0, t->border_subtle, 0U);
+    switch_pair(ui, rect(x + 12, y, w - 24, rh), w < 405 ? "Playlists" : "Playlists and mixes",
+                "Append", "Replace", MIX_APPEND, MIX_REPLACE, !mix);
+    if (examples) queue_example(ui, rect(x + 12, y + rh - 5, w - 24, rh), mix, 3);
+    y += group + 14;
+    if (examples) {
+        label(ui, rect(x, y, w, 28), "After the queue ends", STYLE_SMALL_BOLD, t->text_primary, false);
+        y += 28;
+    }
     surface(ui, rect(x, y, w, 2 * rh), t->surface_content);
     toggle(ui, rect(x + 10, y, w - 20, rh), "Autoplay", AUTOPLAY, st->queue_autoplay);
     int index = source_index(st);
     const char *choice = index >= 0 ? st->queue_autoplay_sources[index].label : st->queue_autoplay_preference;
-    label(ui, rect(x + 10, y + rh, w - 100, rh), choice[0] ? choice : "Automatic", STYLE_SMALL, t->text_primary, false);
+    const char *source = mzt_arena_printf(ui, "Source   %s", choice[0] ? choice : "Automatic");
+    label(ui, rect(x + 10, y + rh, w - 100, rh), mzt_arena_ellipsize(ui, source, w - 100, STYLE_SMALL),
+          STYLE_SMALL, t->text_primary, false);
     if (st->queue_autoplay_source_count > 1) {
         button(ui, rect(x + w - 83, y + rh * 1.5f - 13, 32, 26), "‹", PREV_SOURCE, false, false);
         button(ui, rect(x + w - 46, y + rh * 1.5f - 13, 32, 26), "›", NEXT_SOURCE, false, false);
