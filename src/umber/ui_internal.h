@@ -2845,8 +2845,6 @@ bool mzt_hover_clear(mzt_ui *ui);
 int mzt_stop_after_seconds(const mzt_ipc_state *ipc, double now_ms);
 int mzt_dsd_seconds(const mzt_ipc_state *ipc, double now_ms);
 
-/* Supplied by sibling IPC change; identical prototype keeps UI self-contained. */
-bool mzt_ipc_scrobblers_set_threshold(mzt_ipc *c, int percent, int seconds);
 
 int mzt_scrob_threshold_percent(const mzt_ipc_state *st);
 int mzt_scrob_threshold_seconds(const mzt_ipc_state *st);
