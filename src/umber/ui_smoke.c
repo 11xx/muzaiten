@@ -213,16 +213,9 @@ size_t mzt_ui_format_sheet_snapshot_json(const mzt_ui *ui, char *out, size_t cap
                   ui->volume_numeric.clamped ? "true" : "false",
                   ui->volume_numeric.parse_error ? "true" : "false");
     sb_append_json_str(&sb, ui->volume_numeric.clamp_note, ui->volume_numeric.clamp_note_len);
-    sb_append_fmt(&sb, "},\"queue_slice\":{\"value\":%.1f,\"editing\":%s,\"clamped\":%s,\"parse_error\":%s,\"note\":",
-                  ui->slice_numeric.value,
-                  ui->slice_numeric.editing ? "true" : "false",
-                  ui->slice_numeric.clamped ? "true" : "false",
-                  ui->slice_numeric.parse_error ? "true" : "false");
-    sb_append_json_str(&sb, ui->slice_numeric.clamp_note, ui->slice_numeric.clamp_note_len);
-    sb_append_fmt(&sb, "},\"follow_playing\":%s,\"player_bar_bottom\":%s,"
+    sb_append_fmt(&sb, "},\"player_bar_bottom\":%s,"
                        "\"repeat\":{\"selected\":%u,\"label\":\"%s\",\"expanded\":%s,\"popover_flipped\":%s},"
                        "\"shuffle\":{\"selected\":%u,\"label\":\"%s\",\"expanded\":%s,\"popover_flipped\":%s}},",
-                  ui->follow_toggle.checked ? "true" : "false",
                   ui->layout.player_bar_bottom ? "true" : "false",
                   ui->repeat_select.selected_index,
                   ui->repeat_select.selected_index < 3U ? MZT_REPEAT_OPTIONS[ui->repeat_select.selected_index].label : "",
@@ -461,104 +454,39 @@ bool mzt_ui_run_smoke_sheets(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd, int wi
     }
 
     if (ui->hub.page != MZT_SETTINGS_APPEARANCE) return false;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf)) return false;
+    mzt_theme_id saved = ui->layout.theme;
+    bool found_scheme = false;
+    for (int i = 0; i < ui->hub.count; ++i) {
+        const mzt_settings_hit *hit = &ui->hub.hits[i];
+        if (!strcmp(hit->label, "Apply") || !strcmp(hit->label, "Playback")) return false;
+        if (strcmp(hit->label, saved == MZT_THEME_DARK ? "Light" : "Dark")) continue;
+        send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, hit->box.x + 12, hit->box.y + 12, 1);
+        send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, hit->box.x + 12, hit->box.y + 12, 1);
+        found_scheme = true;
+    }
+    if (!found_scheme || ui->layout.theme == saved || !mzt_settings_hosted(ui)) return false;
     send_key_ev(ui, ipc, SDLK_F, SDL_KMOD_CTRL);
-    send_text_ev(ui, ipc, "volume");
+    send_text_ev(ui, ipc, "queue");
     send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
-    if (ui->hub.page != MZT_SETTINGS_PLAYBACK) return false;
-    send_text_ev(ui, ipc, "150");
+    if (ui->hub.page != MZT_SETTINGS_QUEUE || ui->layout.theme == saved) return false;
+    send_key_ev(ui, ipc, SDLK_F, SDL_KMOD_CTRL);
+    send_text_ev(ui, ipc, "layout");
     send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
-    (void)mzt_ipc_drain(ipc, 3000);
-    if (fabs(ui->volume_numeric.value - 100.0) > 0.1 || !ui->volume_numeric.clamped ||
-        ui->volume_numeric.clamp_note_len == 0U) {
-        fprintf(stderr, "smoke-sheets: volume clamp failed (val=%.1f clamped=%d note='%s')\n",
-                ui->volume_numeric.value, ui->volume_numeric.clamped ? 1 : 0, ui->volume_numeric.clamp_note);
-        return false;
+    if (ui->hub.page != MZT_SETTINGS_APPEARANCE || !ui->hub.layout_tab) return false;
+    if (!mzt_ui_build_frame(ui, 500, 380, st, rnd, &uf)) return false;
+    bool bars = ui->layout.show_status_bar;
+    for (int i = 0; i < ui->hub.count; ++i) {
+        const mzt_settings_hit *hit = &ui->hub.hits[i];
+        if (hit->box.x < 0 || hit->box.y < 0 || hit->box.x + hit->box.width > 500 ||
+            hit->box.y + hit->box.height > 380) return false;
+        if (!strcmp(hit->label, "Status bar"))
+            send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, hit->box.x + 12, hit->box.y + 12, 1);
     }
-    if (buf_contains_bytes(ui->volume_numeric.clamp_note, ui->volume_numeric.clamp_note_len, "\xE2\x80\x94")) {
-        fprintf(stderr, "smoke-sheets: forbidden em-dash in volume clamp note\n");
-        return false;
-    }
-    if (fabs(st->volume_percent - 100.0) > 2.0) {
-        fprintf(stderr, "smoke-sheets: live IPC volume expected ~100, got %.1f\n", st->volume_percent);
-        return false;
-    }
-
-    send_key_ev(ui, ipc, SDLK_TAB, SDL_KMOD_NONE);
-    send_key_ev(ui, ipc, SDLK_UP, SDL_KMOD_NONE);
-    (void)mzt_ipc_drain(ipc, 3000);
-    if (fabs(ui->slice_numeric.value - 84.0) > 0.1) {
-        fprintf(stderr, "smoke-sheets: queue slice expected 84, got %.1f\n", ui->slice_numeric.value);
-        return false;
-    }
-
-    send_key_ev(ui, ipc, SDLK_TAB, SDL_KMOD_NONE);
-    send_key_ev(ui, ipc, SDLK_SPACE, SDL_KMOD_NONE);
-    send_key_ev(ui, ipc, SDLK_TAB, SDL_KMOD_NONE);
-    send_key_ev(ui, ipc, SDLK_TAB, SDL_KMOD_NONE);
-    send_key_ev(ui, ipc, SDLK_SPACE, SDL_KMOD_NONE);
-    send_key_ev(ui, ipc, SDLK_HOME, SDL_KMOD_NONE);
-    send_key_ev(ui, ipc, SDLK_DOWN, SDL_KMOD_NONE);
-    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
-    (void)mzt_ipc_drain(ipc, 3000);
-    if (ui->repeat_select.selected_index != 1U) {
-        fprintf(stderr, "smoke-sheets: repeat select expected index 1 (All), got %u\n",
-                ui->repeat_select.selected_index);
-        return false;
-    }
-    if (!st->repeat_ipc_unsupported && strcasecmp(st->repeat_mode, "all") != 0 &&
-        (st->conn != MZT_CONN_CONNECTED && st->conn != MZT_CONN_DEMO)) {
-        fprintf(stderr, "smoke-sheets: repeat IPC mismatch (%s)\n", st->repeat_mode);
-        return false;
-    }
-
-    send_key_ev(ui, ipc, SDLK_TAB, SDL_KMOD_NONE);
-    send_key_ev(ui, ipc, SDLK_SPACE, SDL_KMOD_NONE);
-    send_key_ev(ui, ipc, SDLK_HOME, SDL_KMOD_NONE);
-
-    if (!mzt_ui_build_frame(ui, 1280, 800, st, rnd, &uf)) {
-        fprintf(stderr, "smoke-sheets: 1280x800 popover frame build failed\n");
-        return false;
-    }
-    bool flipped_normal = ui->shuffle_select.popover_flipped;
-
-    if (!mzt_ui_build_frame(ui, 960, 380, st, rnd, &uf)) {
-        fprintf(stderr, "smoke-sheets: 960x380 popover flip build failed\n");
-        return false;
-    }
-    bool flipped_short = ui->shuffle_select.popover_flipped;
-    gishur_box pop_short = {0};
-    bool pop_short_in_bounds = false;
-    if (mzt_find_box(&ui->last_sheet_gframe, ID_SH_POPOVER, &pop_short)) {
-        pop_short_in_bounds = (pop_short.y >= -0.5f && pop_short.y + pop_short.height <= 380.5f);
-    }
-    if (flipped_normal || !flipped_short || !pop_short_in_bounds) {
-        fprintf(stderr, "smoke-sheets: popover flip failed (normal=%d short=%d in_bounds=%d y=%.1f h=%.1f)\n",
-                flipped_normal ? 1 : 0, flipped_short ? 1 : 0, pop_short_in_bounds ? 1 : 0,
-                pop_short.y, pop_short.height);
-        return false;
-    }
-
-    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
-    if (ui->shuffle_select.expanded || ui->active_sheet != MZT_SHEET_SETTINGS) {
-        fprintf(stderr, "smoke-sheets: Esc should collapse popover only\n");
-        return false;
-    }
-    send_key_ev(ui, ipc, SDLK_SPACE, SDL_KMOD_NONE);
-    send_key_ev(ui, ipc, SDLK_HOME, SDL_KMOD_NONE);
-    send_key_ev(ui, ipc, SDLK_DOWN, SDL_KMOD_NONE);
-    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
-    (void)mzt_ipc_drain(ipc, 3000);
-    if (ui->shuffle_select.selected_index != 1U) {
-        fprintf(stderr, "smoke-sheets: shuffle select expected index 1 (Queue), got %u\n",
-                ui->shuffle_select.selected_index);
-        return false;
-    }
-    if (!st->shuffle_ipc_unsupported && strcasecmp(st->shuffle_mode, "queue") != 0 &&
-        (st->conn != MZT_CONN_CONNECTED && st->conn != MZT_CONN_DEMO)) {
-        fprintf(stderr, "smoke-sheets: shuffle IPC mismatch (%s)\n", st->shuffle_mode);
-        return false;
-    }
-
+    if (ui->layout.show_status_bar == bars || !mzt_settings_hosted(ui)) return false;
+    ui->layout.show_status_bar = bars;
+    mzt_ui_set_theme(ui, saved);
+    if (!mzt_ui_persist_workspace_runtime(ui)) return false;
     send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
     if (ui->active_sheet != MZT_SHEET_NONE) {
         fprintf(stderr, "smoke-sheets: Esc did not close Settings sheet\n");
@@ -643,24 +571,18 @@ bool mzt_ui_run_smoke_sheets(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd, int wi
 
     bool em_dash_found = buf_contains_bytes(snap, slen, "\xE2\x80\x94");
     printf("SHEETS_SMOKE_JSON {\"ok\":true,"
-           "\"volume_clamped\":%.1f,\"volume_ipc_percent\":%.1f,"
-           "\"slice_size\":%.1f,"
+           "\"live_appearance\":true,\"volume_percent\":%.1f,\"volume_ipc_percent\":%.1f,"
            "\"repeat_mode\":\"%s\",\"repeat_ipc_unsupported\":%s,"
            "\"shuffle_mode\":\"%s\",\"shuffle_ipc_unsupported\":%s,"
-           "\"popover_flipped_normal\":%s,\"popover_flipped_short\":%s,\"popover_short_in_bounds\":%s,"
            "\"clipboard_blocked_count\":%u,\"ctrl_x_slack_zeroed\":%s,"
            "\"text_arena_scrubbed\":%s,\"canary_in_snapshot\":%s,"
            "\"backing_zeroed_after_close\":%s,\"em_dash_found\":%s}\n",
            ui->volume_numeric.value,
            st->volume_percent,
-           ui->slice_numeric.value,
            MZT_REPEAT_MODES[ui->repeat_select.selected_index],
            st->repeat_ipc_unsupported ? "true" : "false",
            MZT_SHUFFLE_MODES[ui->shuffle_select.selected_index],
            st->shuffle_ipc_unsupported ? "true" : "false",
-           flipped_normal ? "true" : "false",
-           flipped_short ? "true" : "false",
-           pop_short_in_bounds ? "true" : "false",
            ui->auth_clipboard_blocked_count,
            slack_zeroed ? "true" : "false",
            arena_scrubbed ? "true" : "false",
@@ -3417,10 +3339,10 @@ static bool smoke_overlay_containment(mzt_renderer *rnd, int width, int height) 
     p6_text_input_set_focused(&ui->search_input, true, 1U);
     send_key_ev(ui, ipc, SDLK_COMMA, SDL_KMOD_CTRL);
     if (ui->active_sheet != MZT_SHEET_SETTINGS || mzt_active_text_input(ui, NULL, NULL) != NULL) goto done;
-    if (!mzt_settings_activate(ui, MZT_SETTINGS_PLAYBACK, ipc, NULL)) goto done;
-    p6_select_set_expanded(&ui->repeat_select, true);
+    send_key_ev(ui, ipc, SDLK_F, SDL_KMOD_CTRL);
+    if (!ui->hub.searching) goto done;
     send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
-    if (ui->active_sheet != MZT_SHEET_SETTINGS || ui->repeat_select.expanded) goto done;
+    if (ui->active_sheet != MZT_SHEET_SETTINGS || ui->hub.searching) goto done;
     send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
     if (mzt_active_text_input(ui, NULL, NULL) != &ui->search_input ||
         strcmp(p6_text_input_text(&ui->search_input), "retained query") != 0 ||
@@ -11319,31 +11241,19 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
 
                 /* Settings sheet generic queue_play_config controls layout & bounds */
                 mzt_ui_set_sheet(ui, MZT_SHEET_SETTINGS, NULL);
-                bool sh_built = mzt_ui_build_frame(ui, width, height, rst, rnd, &uf);
-                gishur_box scard = {0}, qboxes[6] = {{0}}, repb = {0}, shufb = {0};
-                static const uint64_t qids[6] = {
-                    ID_SH_QPLAY_ITEMS_LBL, ID_SH_QPLAY_ITEMS_APPEND, ID_SH_QPLAY_ITEMS_REPLACE,
-                    ID_SH_QPLAY_COLL_LBL, ID_SH_QPLAY_COLL_REPLACE, ID_SH_QPLAY_COLL_APPEND
-                };
-                bool qplay_ok = sh_built &&
-                                mzt_find_box(&ui->last_sheet_gframe, ID_SH_CARD, &scard) &&
-                                mzt_find_box(&ui->last_sheet_gframe, ID_SH_REP_TRIG, &repb) &&
-                                mzt_find_box(&ui->last_sheet_gframe, ID_SH_SHUF_TRIG, &shufb);
-                for (int qi = 0; qplay_ok && qi < 6; ++qi) {
-                    if (!mzt_find_box(&ui->last_sheet_gframe, qids[qi], &qboxes[qi])) {
+                bool qplay_ok = mzt_settings_activate(ui, MZT_SETTINGS_QUEUE, r5_ipc, NULL) &&
+                                mzt_ui_build_frame(ui, width, height, rst, rnd, &uf);
+                gishur_box scard = ui->hub.body, qboxes[4] = {{0}};
+                for (int qi = 0; qplay_ok && qi < 4; ++qi) {
+                    for (int j = 0; j < ui->hub.count; ++j)
+                        if (ui->hub.hits[j].action == 114 + qi) qboxes[qi] = ui->hub.hits[j].box;
+                    if (qboxes[qi].width <= 0 || qboxes[qi].height <= 0) {
                         qplay_ok = false;
                         break;
                     }
                     if (qboxes[qi].x < scard.x - 0.5f || qboxes[qi].y < scard.y - 0.5f ||
                         qboxes[qi].x + qboxes[qi].width > scard.x + scard.width + 0.5f ||
                         qboxes[qi].y + qboxes[qi].height > scard.y + scard.height + 0.5f) {
-                        qplay_ok = false;
-                        break;
-                    }
-                    if ((qboxes[qi].x < repb.x + repb.width - 0.5f && qboxes[qi].x + qboxes[qi].width > repb.x + 0.5f &&
-                         qboxes[qi].y < repb.y + repb.height - 0.5f && qboxes[qi].y + qboxes[qi].height > repb.y + 0.5f) ||
-                        (qboxes[qi].x < shufb.x + shufb.width - 0.5f && qboxes[qi].x + qboxes[qi].width > shufb.x + 0.5f &&
-                         qboxes[qi].y < shufb.y + shufb.height - 0.5f && qboxes[qi].y + qboxes[qi].height > shufb.y + 0.5f)) {
                         qplay_ok = false;
                         break;
                     }
@@ -11359,9 +11269,9 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 }
                 if (qplay_ok) {
                     send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT,
-                                      qboxes[2].x + 8.0f, qboxes[2].y + 8.0f, 1);
+                                      qboxes[1].x + 8.0f, qboxes[1].y + 8.0f, 1);
                     send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT,
-                                      qboxes[5].x + 8.0f, qboxes[5].y + 8.0f, 1);
+                                      qboxes[2].x + 8.0f, qboxes[2].y + 8.0f, 1);
                     qplay_ok = (strcmp(rst->queue_play_items, "replace") == 0 &&
                                 strcmp(rst->queue_play_collections, "append") == 0);
                     /* Restore defaults */

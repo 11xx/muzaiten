@@ -2957,25 +2957,6 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
     };
     (void)p6_numeric_init(&ui->volume_numeric, &vcfg);
 
-    p6_numeric_config scfg = {
-        .id = ID_SH_SLICE_FIELD,
-        .label = "Queue Slice Size",
-        .label_len = 16U,
-        .initial_value = 64.0,
-        .min_value = 20.0,
-        .max_value = 500.0,
-        .step = 20.0,
-        .fine_step = 5.0,
-        .coarse_step = 50.0,
-        .precision = 0U,
-        .is_integer = true,
-    };
-    (void)p6_numeric_init(&ui->slice_numeric, &scfg);
-
-    (void)p6_toggle_init(&ui->follow_toggle, ID_SH_FOLLOW_SW, "Follow Playing Track", 20U, true);
-    (void)p6_toggle_init(&ui->bottom_bar_toggle, ID_SH_BOTTOM_SW, "Player Bar on Bottom", 20U,
-                         ui->layout.player_bar_bottom);
-
     (void)p6_password_init(&ui->auth_password, ID_SH_PW_FIELD, "Service API Token", 17U,
                            ui->auth_token_buf, sizeof(ui->auth_token_buf));
     (void)p6_toggle_init(&ui->auth_reveal_toggle, ID_SH_REVEAL_SW, "Reveal Token", 12U, false);
@@ -8083,13 +8064,11 @@ static size_t overlay_layers(const mzt_ui *ui, ush_overlay_layer layers[24]) {
     /* Project the visible layers in paint order. The controls keep their own
      * interaction state, including the rules for clicks on their backdrops. */
     const mzt_popup_rect empty = {0};
-    gishur_box sb = {0}, sp = {0};
+    gishur_box sb = {0};
     if (ui->active_sheet != MZT_SHEET_NONE && ui->has_sheet_gframe) {
         (void)mzt_find_box(&ui->last_sheet_gframe, ID_SH_CARD, &sb);
-        (void)mzt_find_box(&ui->last_sheet_gframe, ID_SH_POPOVER, &sp);
     }
     mzt_popup_rect sheet = {sb.x, sb.y, sb.width, sb.height, sb.width > 0.0f};
-    mzt_popup_rect sheet_combo = {sp.x, sp.y, sp.width, sp.height, sp.width > 0.0f};
     const gishur_box *db = &ui->dlg.card_rect;
     const gishur_box *dc = &ui->dlg.combo.rect;
     mzt_popup_rect dialog = {db->x, db->y, db->width, db->height, db->width > 0.0f};
@@ -8127,8 +8106,6 @@ static size_t overlay_layers(const mzt_ui *ui, ush_overlay_layer layers[24]) {
     LAYER(ui->dlg.active != MZT_DLG_NONE, MZT_OVERLAY_DIALOG_BASE + ui->dlg.active, USH_OVERLAY_MODAL, dialog)
     LAYER(ui->dlg.active != MZT_DLG_NONE && ui->dlg.combo.open, MZT_OVERLAY_DIALOG_COMBO, USH_OVERLAY_POPOVER, dialog_combo)
     LAYER(ui->active_sheet != MZT_SHEET_NONE, MZT_OVERLAY_SHEET_BASE + ui->active_sheet, USH_OVERLAY_MODAL, sheet)
-    LAYER(ui->active_sheet == MZT_SHEET_SETTINGS && (ui->repeat_select.expanded || ui->shuffle_select.expanded),
-          MZT_OVERLAY_SETTINGS_COMBO, USH_OVERLAY_POPOVER, sheet_combo)
     LAYER(ui->active_sheet == MZT_SHEET_AUTH &&
           (ui->ext_mgr_manage_open || ui->ext_mgr_storage_open || ui->ext_mgr_prefs_choice_open >= 0),
           MZT_OVERLAY_EXT_MANAGER_MENU, USH_OVERLAY_MENU, empty)
@@ -8346,7 +8323,6 @@ void mzt_ui_apply_preset(mzt_ui *ui, mzt_preset preset, bool update_view) {
     mzt_layout_apply_preset(&ui->layout, preset);
     ui->layout.theme = keep_theme;
     mzt_refresh_active_theme(ui);
-    ui->bottom_bar_toggle.checked = ui->layout.player_bar_bottom;
     if (update_view) {
         mzt_ui_set_view(ui, ui->layout.default_view);
     }
@@ -8357,7 +8333,6 @@ void mzt_ui_set_layout(mzt_ui *ui, const mzt_layout_config *cfg, bool update_vie
     ui->layout = *cfg;
     ui->allow_legacy_overflow = false;
     mzt_refresh_active_theme(ui);
-    ui->bottom_bar_toggle.checked = ui->layout.player_bar_bottom;
     if (update_view) {
         mzt_ui_set_view(ui, ui->layout.default_view);
     }
@@ -8653,11 +8628,6 @@ void mzt_sync_text_input_mode(mzt_ui *ui, SDL_Window *win) {
         need_text = true;
     } else if (mzt_dialogs_has_password_focus(ui)) {
         need_text = true;
-    } else if (ui->active_sheet == MZT_SHEET_SETTINGS &&
-               !ui->repeat_select.expanded &&
-               !ui->shuffle_select.expanded &&
-               (ui->volume_numeric.focused || ui->slice_numeric.focused)) {
-        need_text = true;
     } else {
         active_ti = mzt_active_text_input(ui, &active_style, &active_box);
         if (active_ti != NULL) need_text = true;
@@ -8688,39 +8658,6 @@ void mzt_sync_text_input_mode(mzt_ui *ui, SDL_Window *win) {
     }
 }
 
-void mzt_clear_settings_focus(mzt_ui *ui) {
-    p6_numeric_set_focused(&ui->volume_numeric, false);
-    p6_numeric_set_focused(&ui->slice_numeric, false);
-    p6_toggle_set_focused(&ui->follow_toggle, false);
-    p6_toggle_set_focused(&ui->bottom_bar_toggle, false);
-    p6_select_set_focused(&ui->repeat_select, false);
-    p6_select_set_focused(&ui->shuffle_select, false);
-}
-
-void mzt_set_settings_focus_slot(mzt_ui *ui, int slot, SDL_Window *win) {
-    mzt_clear_settings_focus(ui);
-    switch (slot) {
-    case 0: p6_numeric_set_focused(&ui->volume_numeric, true); break;
-    case 1: p6_numeric_set_focused(&ui->slice_numeric, true); break;
-    case 2: p6_toggle_set_focused(&ui->follow_toggle, true); break;
-    case 3: p6_toggle_set_focused(&ui->bottom_bar_toggle, true); break;
-    case 4: p6_select_set_focused(&ui->repeat_select, true); break;
-    case 5: p6_select_set_focused(&ui->shuffle_select, true); break;
-    default: break;
-    }
-    mzt_sync_text_input_mode(ui, win);
-}
-
-int mzt_current_settings_focus_slot(const mzt_ui *ui) {
-    if (ui->volume_numeric.focused) return 0;
-    if (ui->slice_numeric.focused) return 1;
-    if (ui->follow_toggle.focused) return 2;
-    if (ui->bottom_bar_toggle.focused) return 3;
-    if (ui->repeat_select.focused) return 4;
-    if (ui->shuffle_select.focused) return 5;
-    return -1;
-}
-
 void mzt_scrub_auth_sheet_secret(mzt_ui *ui, bool clear_notice) {
     if (ui == NULL) return;
     p6_password_clear(&ui->auth_password);
@@ -8749,13 +8686,6 @@ void mzt_ui_set_sheet(mzt_ui *ui, mzt_sheet sheet, SDL_Window *win) {
         p6_password_set_focused(&ui->auth_password, false);
         mzt_scrub_auth_sheet_secret(ui, true);
     }
-    if (ui->active_sheet == MZT_SHEET_SETTINGS && sheet != MZT_SHEET_SETTINGS) {
-        p6_select_set_expanded(&ui->repeat_select, false);
-        p6_select_set_expanded(&ui->shuffle_select, false);
-        ui->repeat_select.popover_flipped = false;
-        ui->shuffle_select.popover_flipped = false;
-        mzt_clear_settings_focus(ui);
-    }
     ui->picker_epoch++;
     ui->ext_disable_target[0] = '\0';
     ui->report_confirm[0] = ui->report_focus[0] = '\0';
@@ -8765,10 +8695,7 @@ void mzt_ui_set_sheet(mzt_ui *ui, mzt_sheet sheet, SDL_Window *win) {
     if (sheet != MZT_SHEET_NONE) {
         mzt_blur_all_text_inputs(ui);
     }
-    if (sheet == MZT_SHEET_SETTINGS) {
-        ui->bottom_bar_toggle.checked = ui->layout.player_bar_bottom;
-        mzt_set_settings_focus_slot(ui, 0, win);
-    } else if (sheet == MZT_SHEET_AUTH) {
+    if (sheet == MZT_SHEET_AUTH) {
         p6_password_set_focused(&ui->auth_password, true);
         p6_toggle_set_focused(&ui->auth_reveal_toggle, false);
         ui->auth_submitted = false;
@@ -9022,20 +8949,7 @@ void mzt_ui_apply_sheet_demo_state(mzt_ui *ui, mzt_sheet sheet, mzt_ipc *ipc) {
         mzt_sync_ipc_to_settings(ui, mzt_ipc_get_state(ipc));
     }
     mzt_ui_set_sheet(ui, sheet, NULL);
-    if (sheet == MZT_SHEET_SETTINGS) {
-        (void)p6_numeric_set_value(&ui->volume_numeric, 76.0);
-        (void)p6_numeric_set_value(&ui->slice_numeric, 64.0);
-        ui->repeat_select.selected_index = 1U;
-        ui->repeat_select.highlighted_index = 1U;
-        ui->shuffle_select.selected_index = 0U;
-        ui->shuffle_select.highlighted_index = 0U;
-        ui->follow_toggle.checked = true;
-        ui->bottom_bar_toggle.checked = ui->layout.player_bar_bottom;
-        p6_select_set_expanded(&ui->repeat_select, false);
-        p6_select_set_expanded(&ui->shuffle_select, false);
-        snprintf(ui->settings_status, sizeof(ui->settings_status),
-                 "Connected · Declarative layout ready");
-    } else if (sheet == MZT_SHEET_AUTH) {
+    if (sheet == MZT_SHEET_AUTH) {
         if (ipc != NULL) {
             (void)mzt_ipc_fetch_extensions_status(ipc);
             (void)mzt_ipc_ext_vault_status(ipc);
@@ -10069,30 +9983,7 @@ size_t mzt_ui_node_label(uint64_t id, char *out, size_t cap) {
     case ID_SH_TITLE:        s = "sheet.title"; break;
     case ID_SH_CLOSE:        s = "sheet.close"; break;
     case ID_SH_SUBTITLE:     s = "sheet.subtitle"; break;
-    case ID_SH_VOL_FIELD:    s = "settings.volume_field"; break;
-    case ID_SH_VOL_SLIDER:   s = "settings.volume_slider"; break;
-    case ID_SH_SLICE_FIELD:  s = "settings.slice_field"; break;
-    case ID_SH_FOLLOW_SW:    s = "settings.follow_toggle"; break;
-    case ID_SH_BOTTOM_SW:    s = "settings.bottom_bar_toggle"; break;
-    case ID_SH_REP_TRIG:     s = "settings.repeat_select"; break;
-    case ID_SH_SHUF_TRIG:    s = "settings.shuffle_select"; break;
-    case ID_SH_PRESET_CLASSIC: s = "settings.preset_classic"; break;
-    case ID_SH_PRESET_QUEUE:   s = "settings.preset_queue"; break;
-    case ID_SH_PRESET_COMPACT: s = "settings.preset_compact"; break;
-    case ID_SH_THEME_SYSTEM:   s = "settings.theme_system"; break;
-    case ID_SH_THEME_LIGHT:    s = "settings.theme_light"; break;
-    case ID_SH_THEME_DARK:     s = "settings.theme_dark"; break;
-    case ID_SH_SKIN_BTN:       s = "settings.skin_button"; break;
-    case ID_SH_BTN_RESET_LAYOUT: s = "settings.reset_layout"; break;
-    case ID_SH_BTN_SAVE_LAYOUT:  s = "settings.save_layout"; break;
-    case ID_SH_FOOTER:         s = "sheet.footer"; break;
-    case ID_SH_POPOVER:        s = "sheet.popover"; break;
-    default:
-        if (id >= ID_SH_POP_OPT_BASE && id < ID_SH_POP_OPT_BASE + P6_SELECT_MAX_OPTIONS) {
-            return (size_t)snprintf(out, cap, "sheet.popover_option[%llu]",
-                                    (unsigned long long)(id - ID_SH_POP_OPT_BASE));
-        }
-        return (size_t)snprintf(out, cap, "node#%llu", (unsigned long long)id);
+    default: return (size_t)snprintf(out, cap, "node#%llu", (unsigned long long)id);
     }
     return (size_t)snprintf(out, cap, "%s", s);
 }
@@ -10345,7 +10236,7 @@ bool mzt_ui_pin_hit_test(const mzt_ui *ui, float px, float py,
             if (out_rect) *out_rect = (gishur_rect){target->box.x, target->box.y, target->box.width, target->box.height};
             return true;
         }
-        if (ui->active_sheet == MZT_SHEET_SETTINGS && ui->hub.page != MZT_SETTINGS_PLAYBACK) {
+        if (ui->active_sheet == MZT_SHEET_SETTINGS) {
             const gishur_box b = ui->hub.body;
             if (!mzt_point_in_box(px, py, &b)) return false;
             if (out_id) *out_id = ID_SH_CARD;
@@ -10418,7 +10309,7 @@ bool mzt_ui_pin_find_box(const mzt_ui *ui, uint64_t id, gishur_box *out_box) {
             *out_box = target->box;
             return true;
         }
-        if (ui->active_sheet == MZT_SHEET_SETTINGS && ui->hub.page != MZT_SETTINGS_PLAYBACK) {
+        if (ui->active_sheet == MZT_SHEET_SETTINGS) {
             *out_box = ui->hub.body;
             return id == ID_SH_CARD;
         }

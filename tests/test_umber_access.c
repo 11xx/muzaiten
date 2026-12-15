@@ -117,12 +117,10 @@ static void editors(mzt_ipc *ipc) {
     mzt_ui_set_open_menu(ui, -1);
     mzt_ui_apply_sheet_demo_state(ui, MZT_SHEET_SETTINGS, ipc);
     build(800);
-    assert(get("settings/volume")->actions & USH_ACCESS_TEXT);
-    assert(get("settings/follow")->flags & USH_ACCESS_CHECKED);
-    p6_select_set_expanded(&ui->repeat_select, true);
-    build(800);
-    assert(get("settings/options")->flags & USH_ACCESS_MODAL);
-    assert(!find("settings/volume"));
+    assert(get("settings/find")->actions & USH_ACCESS_TEXT);
+    assert(get("settings/category[0]")->flags & USH_ACCESS_SELECTED);
+    assert(!find("settings/category[2]") && !find("settings/volume") && !find("settings/slice"));
+    assert(get("settings/action[104]")->actions & USH_ACCESS_ACTIVATE);
     mzt_ui_apply_sheet_demo_state(ui, MZT_SHEET_AUTH, ipc);
     p6_password_set_reveal(&ui->auth_password, true);
     strcpy(state->ext_signin.message, "private-canary");

@@ -725,59 +725,18 @@ static void categories(mzt_access *a, const char *parent) {
         }
         bool category = item->action < MZT_SETTINGS_PAGES;
         const char *id = format(a, category ? "settings/category[%d]" : "settings/action[%d]", item->action);
-        node(a, parent, item->box, id, category ? "tab" : "button", item->label, "",
-             ENABLED | SELECTED(item->selected) | (h->keyboard == item->action ? FOCUSED : 0), ACT);
+        const char *role = item->tab ? "tab" : item->toggle ? "checkbox" : "button";
+        uint32_t state = item->toggle ? CHECKED(item->selected) : SELECTED(item->selected);
+        node(a, parent, item->box, id, role, item->label, "",
+             ENABLED | state | (h->keyboard == item->action ? FOCUSED : 0), ACT);
     }
 }
 
 static void settings(mzt_access *a, const char *root) {
     mzt_ui *u = a->ui;
-    const mzt_layout_config *c = &u->layout;
-    const char *p = node(a, root, settings_bounds(u, u->hub.body), "settings/sheet", "dialog", "Settings & Layout", "",
+    const char *p = node(a, root, settings_bounds(u, u->hub.body), "settings/sheet", "dialog", "Settings", "",
                          ENABLED | MODAL, 0);
     categories(a, p);
-    if (u->hub.page != MZT_SETTINGS_PLAYBACK) return;
-    button(a, p, box(a, ID_SH_CLOSE), "settings/close", "Close");
-    entry(a, p, box(a, ID_SH_VOL_FIELD), "settings/volume", "Volume (%)", u->volume_numeric.text,
-          u->volume_numeric.focused, false);
-    entry(a, p, box(a, ID_SH_SLICE_FIELD), "settings/slice", "Queue slice size", u->slice_numeric.text,
-          u->slice_numeric.focused, false);
-    node(a, p, box(a, ID_SH_VOL_SLIDER), "settings/volume-slider", "slider", "Volume", u->volume_numeric.text, ENABLED, 0);
-    const struct { uint64_t id; const char *key, *label; uint32_t state; } controls[] = {
-        {ID_SH_VOL_DEC, "volume-down", "Decrease volume", 0},
-        {ID_SH_VOL_INC, "volume-up", "Increase volume", 0},
-        {ID_SH_SLICE_DEC, "slice-down", "Decrease queue slice size", 0},
-        {ID_SH_SLICE_INC, "slice-up", "Increase queue slice size", 0},
-        {ID_SH_FOLLOW_SW, "follow", "Follow Playing Track", CHECKED(u->follow_toggle.checked) | (u->follow_toggle.focused ? FOCUSED : 0)},
-        {ID_SH_BOTTOM_SW, "bottom", "Player Bar on Bottom", CHECKED(u->bottom_bar_toggle.checked) | (u->bottom_bar_toggle.focused ? FOCUSED : 0)},
-        {ID_SH_PRESET_CLASSIC, "classic", "Classic", SELECTED(c->preset == MZT_PRESET_CLASSIC)},
-        {ID_SH_PRESET_QUEUE, "queue-focus", "Queue Focus", SELECTED(c->preset == MZT_PRESET_QUEUE_FOCUS)},
-        {ID_SH_PRESET_COMPACT, "compact", "Compact", SELECTED(c->preset == MZT_PRESET_COMPACT)},
-        {ID_SH_THEME_SYSTEM, "system", "System", SELECTED(c->theme == MZT_THEME_SYSTEM)},
-        {ID_SH_THEME_LIGHT, "light", "Light", SELECTED(c->theme == MZT_THEME_LIGHT)},
-        {ID_SH_THEME_DARK, "dark", "Dark", SELECTED(c->theme == MZT_THEME_DARK)},
-        {ID_SH_SKIN_BTN, "skin", "Skin", 0},
-        {ID_SH_TOG_MENU, "menu", "Show menu bar", CHECKED(c->show_menu_bar)},
-        {ID_SH_TOG_NAV, "navigation", "Show navigation tabs", CHECKED(c->show_nav_bar)},
-        {ID_SH_TOG_ARTIST, "artists", "Show artist sidebar", CHECKED(c->show_artist_sidebar)},
-        {ID_SH_TOG_ALBUM, "albums", "Show album grid", CHECKED(c->show_album_grid)},
-        {ID_SH_TOG_RIGHT, "sidebar", "Show right sidebar", CHECKED(c->show_right_sidebar)},
-        {ID_SH_TOG_STATUS, "status", "Show status bar", CHECKED(c->show_status_bar)},
-        {ID_SH_COL_ALBUM_BTN, "album-column", "Album column", CHECKED(c->col_album)},
-        {ID_SH_COL_RATING_BTN, "rating-column", "Rating column", CHECKED(c->col_rating)},
-        {ID_SH_TAB_LEFT_BTN, "move-left", "Move Tab Left", 0},
-        {ID_SH_TAB_RIGHT_BTN, "move-right", "Move Tab Right", 0},
-        {ID_SH_BTN_RESET_LAYOUT, "reset", "Reset Classic", 0},
-        {ID_SH_BTN_SAVE_LAYOUT, "save", "Save Layout", 0},
-    };
-    for (size_t i = 0; i < COUNT(controls); ++i)
-        node(a, p, box(a, controls[i].id), format(a, "settings/%s", controls[i].key),
-             controls[i].state & USH_ACCESS_CHECKABLE ? "checkbox" : "button", controls[i].label,
-             "", ENABLED | controls[i].state, ACT);
-    node(a, p, box(a, ID_SH_REP_TRIG), "settings/repeat", "combobox", "Repeat", option(&u->repeat_select),
-         ENABLED | (u->repeat_select.focused ? FOCUSED : 0), ACT);
-    node(a, p, box(a, ID_SH_SHUF_TRIG), "settings/shuffle", "combobox", "Shuffle", option(&u->shuffle_select),
-         ENABLED | (u->shuffle_select.focused ? FOCUSED : 0), ACT);
 }
 
 static void manager(mzt_access *a, const char *root, bool menu) {
@@ -1332,15 +1291,7 @@ static void menus(mzt_access *a, const char *root, uint64_t owner) {
 }
 
 static void overlay(mzt_access *a, const char *root, uint64_t owner) {
-    mzt_ui *u = a->ui;
-    if (owner == MZT_OVERLAY_SETTINGS_COMBO) {
-        p6_select *sel = u->repeat_select.expanded ? &u->repeat_select : &u->shuffle_select;
-        const char *p = node(a, root, box(a, ID_SH_POPOVER), "settings/options", "menu", sel->label, "", ENABLED | MODAL, 0);
-        for (uint32_t i = 0; i < sel->option_count; ++i)
-            node(a, p, box(a, ID_SH_POP_OPT_BASE + i), format(a, "settings/option[%" PRIu64 ",%u]", sel->id, i),
-                 "menuitem", sel->options[i].label, "", ENABLED | SELECTED(sel->selected_index == i) |
-                 (sel->highlighted_index == i ? FOCUSED : 0), ACT);
-    } else if (owner == MZT_OVERLAY_SHEET_BASE + MZT_SHEET_SETTINGS) settings(a, root);
+    if (owner == MZT_OVERLAY_SHEET_BASE + MZT_SHEET_SETTINGS) settings(a, root);
     else if (owner == MZT_OVERLAY_SHEET_BASE + MZT_SHEET_AUTH || owner == MZT_OVERLAY_EXT_MANAGER_MENU)
         manager(a, root, owner == MZT_OVERLAY_EXT_MANAGER_MENU);
     else if (owner >= MZT_OVERLAY_DIALOG_BASE || owner == MZT_OVERLAY_DIALOG_COMBO) dialog(a, root);

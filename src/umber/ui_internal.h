@@ -701,90 +701,11 @@ enum {
     ID_SH_CLOSE,
     ID_SH_SUBTITLE,
     ID_SH_COLUMNS,
-    ID_SH_COL_LEFT,
-    ID_SH_COL_RIGHT,
+    ID_SH_VOL_FIELD = 5014,
+    ID_SH_REP_TRIG = 5046,
+    ID_SH_SHUF_TRIG = 5049,
 
-    /* Settings sheet left column (P6c controls) */
-    ID_SH_SEC_AUDIO,
-    ID_SH_VOL_GRP,
-    ID_SH_VOL_LBL,
-    ID_SH_VOL_ROW,
-    ID_SH_VOL_DEC,
-    ID_SH_VOL_FIELD,
-    ID_SH_VOL_INC,
-    ID_SH_VOL_SLIDER,
-    ID_SH_VOL_NOTE,
-
-    ID_SH_SLICE_GRP,
-    ID_SH_SLICE_LBL,
-    ID_SH_SLICE_ROW,
-    ID_SH_SLICE_DEC,
-    ID_SH_SLICE_FIELD,
-    ID_SH_SLICE_INC,
-    ID_SH_SLICE_NOTE,
-
-    ID_SH_FOLLOW_ROW,
-    ID_SH_FOLLOW_LBL,
-    ID_SH_FOLLOW_SW,
-
-    ID_SH_BOTTOM_ROW,
-    ID_SH_BOTTOM_LBL,
-    ID_SH_BOTTOM_SW,
-
-    ID_SH_QPLAY_ITEMS_GRP,
-    ID_SH_QPLAY_ITEMS_LBL,
-    ID_SH_QPLAY_ITEMS_ROW,
-    ID_SH_QPLAY_ITEMS_APPEND,
-    ID_SH_QPLAY_ITEMS_REPLACE,
-
-    ID_SH_QPLAY_COLL_GRP,
-    ID_SH_QPLAY_COLL_LBL,
-    ID_SH_QPLAY_COLL_ROW,
-    ID_SH_QPLAY_COLL_REPLACE,
-    ID_SH_QPLAY_COLL_APPEND,
-
-    ID_SH_SELECTS_ROW,
-    ID_SH_REP_GRP,
-    ID_SH_REP_LBL,
-    ID_SH_REP_TRIG,
-    ID_SH_SHUF_GRP,
-    ID_SH_SHUF_LBL,
-    ID_SH_SHUF_TRIG,
-
-    /* Settings sheet right column */
-    ID_SH_SEC_LAYOUT,
-    ID_SH_PRESET_ROW,
-    ID_SH_PRESET_CLASSIC,
-    ID_SH_PRESET_QUEUE,
-    ID_SH_PRESET_COMPACT,
-
-    ID_SH_THEME_ROW,
-    ID_SH_THEME_SYSTEM,
-    ID_SH_THEME_LIGHT,
-    ID_SH_THEME_DARK,
-    ID_SH_SKIN_BTN,
-
-    ID_SH_TOG_MENU,
-    ID_SH_TOG_NAV,
-    ID_SH_TOG_ARTIST,
-    ID_SH_TOG_ALBUM,
-    ID_SH_TOG_RIGHT,
-    ID_SH_TOG_STATUS,
-
-    ID_SH_COL_ROW,
-    ID_SH_COL_ALBUM_BTN,
-    ID_SH_COL_RATING_BTN,
-
-    ID_SH_TAB_ROW,
-    ID_SH_TAB_LEFT_BTN,
-    ID_SH_TAB_RIGHT_BTN,
-
-    ID_SH_LAYOUT_ACTIONS,
-    ID_SH_BTN_RESET_LAYOUT,
-    ID_SH_BTN_SAVE_LAYOUT,
-
-    /* Auth & Extensions Manager sheet controls (P6b + Slice 4) */
-    ID_SH_EXT_TOPBAR,
+    ID_SH_EXT_TOPBAR = 5073,
     ID_SH_EXT_CHECK_UPD,
     ID_SH_EXT_ONLINE_CHK,
     ID_SH_EXT_INSTALL_BOX,
@@ -831,8 +752,6 @@ enum {
     ID_SH_FOOTER,
 
     /* Popover overlay */
-    ID_SH_POPOVER = 5200,
-    ID_SH_POP_OPT_BASE = 5210,
 
     /* Non-overlapping dynamic virtualized node ranges */
     ID_AS_ROW_BASE = 10000,       /* 10000..11999 (artist/facet sidebar rows) */
@@ -1291,8 +1210,9 @@ typedef struct mzt_marquees {
 } mzt_marquees;
 
 typedef enum mzt_settings_page {
-    MZT_SETTINGS_APPEARANCE, MZT_SETTINGS_LIBRARY, MZT_SETTINGS_PLAYBACK,
-    MZT_SETTINGS_QUEUE, MZT_SETTINGS_OUTPUT, MZT_SETTINGS_RESUME,
+    MZT_SETTINGS_APPEARANCE, MZT_SETTINGS_LIBRARY,
+    /* Stable IDs for accessibility clients and saved pins. */
+    MZT_SETTINGS_QUEUE = 3, MZT_SETTINGS_OUTPUT, MZT_SETTINGS_RESUME,
     MZT_SETTINGS_RADIO, MZT_SETTINGS_SEARCH, MZT_SETTINGS_KEYS,
     MZT_SETTINGS_SCROBBLING, MZT_SETTINGS_RECOVERY, MZT_SETTINGS_PANELS,
     MZT_SETTINGS_ARTWORK, MZT_SETTINGS_ANALYSIS, MZT_SETTINGS_TRACK_INFO,
@@ -1309,18 +1229,20 @@ typedef struct mzt_settings_hit {
     gishur_box box;
     const char *label;
     int action;
-    bool selected;
+    bool selected, tab, toggle;
 } mzt_settings_hit;
 
 typedef struct mzt_settings_hub {
-    bool open, searching;
+    bool open, searching, layout_tab;
+    char skins[32][64];
+    size_t skin_count;
     mzt_settings_page page;
-    int pending, keyboard, result;
+    int keyboard, result;
     char query[64];
     gishur_box rail, body;
     mzt_settings_hit hits[48];
     int count;
-    mzt_appearance draft, initial;
+    char error[128];
 } mzt_settings_hub;
 
 struct mzt_ui {
@@ -2173,10 +2095,6 @@ struct mzt_ui {
     p6_select repeat_select;
     p6_select shuffle_select;
     p6_numeric volume_numeric;
-    p6_numeric slice_numeric;
-    p6_toggle follow_toggle;
-    p6_toggle bottom_bar_toggle;
-    char settings_status[160];
     bool initial_ipc_synced;
     double last_synced_volume;
     char last_synced_repeat[32];
@@ -2339,7 +2257,6 @@ void mzt_emit_combo_box(mzt_ui *ui, uint32_t elem, const gishur_box *b,
 
 bool mzt_backing_buffer_is_zeroed(const mzt_ui *ui);
 void mzt_sync_text_input_mode(mzt_ui *ui, SDL_Window *win);
-void mzt_clear_settings_focus(mzt_ui *ui);
 void mzt_settings_open(mzt_ui *ui, SDL_Window *win);
 void mzt_settings_begin(mzt_ui *ui);
 float mzt_settings_rail_width(float vw);
@@ -2350,8 +2267,6 @@ void mzt_settings_emit(mzt_ui *ui, const mzt_ipc_state *st, float vw, float vh);
 bool mzt_settings_handle(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Window *win);
 bool mzt_settings_activate(mzt_ui *ui, int action, mzt_ipc *ipc, SDL_Window *win);
 
-void mzt_set_settings_focus_slot(mzt_ui *ui, int slot, SDL_Window *win);
-int mzt_current_settings_focus_slot(const mzt_ui *ui);
 void mzt_scrub_auth_sheet_secret(mzt_ui *ui, bool clear_notice);
 void mzt_sync_ipc_to_settings(mzt_ui *ui, const mzt_ipc_state *ipc);
 void mzt_refresh_active_theme(mzt_ui *ui);
@@ -2405,7 +2320,6 @@ enum {
     MZT_OVERLAY_HISTORY_DEST,
     MZT_OVERLAY_CONTEXT,
     MZT_OVERLAY_DIALOG_COMBO,
-    MZT_OVERLAY_SETTINGS_COMBO,
     MZT_OVERLAY_EXT_MANAGER_MENU,
     MZT_OVERLAY_MODAL_BASE = 1100,
     MZT_OVERLAY_DIALOG_BASE = 1200,

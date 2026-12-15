@@ -452,46 +452,22 @@ static void ext_mgr_render_prefs_editor(mzt_ui *ui, const mzt_ipc_state *ipc, co
 }
 
 void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh, umber_frame *out_frame) {
-    const mzt_layout_config *cfg = &ui->layout;
     const mzt_theme *th = ui->theme;
     gishur_box b = {0};
 
     bool compact_h = (vh < 460.0f);
-    bool is_settings = (ui->active_sheet == MZT_SHEET_SETTINGS);
-    if (is_settings && ui->hub.open && ui->hub.page != MZT_SETTINGS_PLAYBACK) {
+    if (ui->active_sheet == MZT_SHEET_SETTINGS) {
         mzt_settings_emit(ui, ipc, vw, vh);
         out_frame->count = ui->cmd_count;
         return;
     }
-    float rail = is_settings ? mzt_settings_rail_width(vw) : 0;
-    bool two_col = is_settings && !compact_h && vw - rail >= 740.0f;
-    bool two_col_mgr = !is_settings && !compact_h && vw >= 780.0f && vh >= 520.0f;
-    float card_w = is_settings ? fminf(720, vw - rail - 24) : fminf(vw - 32, two_col_mgr ? 860 : 540);
+    bool two_col_mgr = !compact_h && vw >= 780.0f && vh >= 520.0f;
+    float card_w = fminf(vw - 32, two_col_mgr ? 860 : 540);
     if (card_w < 300.0f) card_w = 300.0f;
 
-    p6_select *active_sel = NULL;
-    uint64_t active_trig_id = 0ULL;
-    if (is_settings) {
-        if (ui->repeat_select.expanded) {
-            active_sel = &ui->repeat_select;
-            active_trig_id = ID_SH_REP_TRIG;
-            ui->shuffle_select.popover_flipped = false;
-        } else if (ui->shuffle_select.expanded) {
-            active_sel = &ui->shuffle_select;
-            active_trig_id = ID_SH_SHUF_TRIG;
-            ui->repeat_select.popover_flipped = false;
-        } else {
-            ui->repeat_select.popover_flipped = false;
-            ui->shuffle_select.popover_flipped = false;
-        }
-    }
-
-    float left_col_w = two_col ? floorf((card_w - 40.0f - 18.0f) * 0.52f) : (card_w - 40.0f);
-    float pop_w = floorf((left_col_w - 10.0f) * 0.5f);
-    bool pop_flipped = false;
     gishur_frame sgf = {0};
 
-    for (int pass = 0; pass < 2; ++pass) {
+    {
         ui->sheet_env_rev++;
         gishur_solve_config scfg = {
             .viewport_width = vw,
@@ -511,16 +487,14 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
         sr.cross_align = GISHUR_ALIGN_CENTER;
         sr.width = gishur_size_fixed(vw);
         sr.height = gishur_size_fixed(vh);
-        sr.padding = is_settings ? gishur_edges_make(12 + rail, 12, 8, 8)
-                                 : gishur_edges_xy(16, compact_h ? 8 : 16);
+        sr.padding = gishur_edges_xy(16, compact_h ? 8 : 16);
         gishur_node_idx n_sroot = mzt_push_node(ui->sheet_gctx, &sr);
 
         gishur_decl sc = gishur_decl_default(gishur_id_make(ID_SH_CARD), n_sroot);
         sc.axis = GISHUR_AXIS_VERTICAL;
         sc.cross_align = GISHUR_ALIGN_STRETCH;
         sc.width = gishur_size_fixed(card_w);
-        sc.height = is_settings && vh >= 540 ? gishur_size_fixed(fminf(vh - 24, 634))
-                                              : gishur_size_fit(0.0f, 0.0f);
+        sc.height = gishur_size_fit(0.0f, 0.0f);
         sc.padding = gishur_edges_xy(20.0f, compact_h ? 10.0f : 16.0f);
         sc.gap = compact_h ? 6.0f : 10.0f;
         gishur_node_idx n_sh_card = mzt_push_node(ui->sheet_gctx, &sc);
@@ -534,404 +508,14 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
         shdr.gap = 8.0f;
         gishur_node_idx n_shdr = mzt_push_node(ui->sheet_gctx, &shdr);
 
-        const char *stitle = is_settings ? "Playback and layout" : "Extensions";
+        const char *stitle = "Extensions";
         mzt_push_text_node(ui->sheet_gctx, ID_SH_TITLE, n_shdr, stitle, STYLE_HEADING,
                            gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(22.0f));
-        if (is_settings) {
-            gishur_decl sclose = gishur_decl_default(gishur_id_make(ID_SH_CLOSE), n_shdr);
-            sclose.width = gishur_size_fixed(58.0f);
-            sclose.height = gishur_size_fixed(24.0f);
-            mzt_push_node(ui->sheet_gctx, &sclose);
-        }
-
-        const char *ssub = is_settings
-            ? "Playback changes take effect immediately."
-            : "Extensions run locally with your user permissions and are not sandboxed.";
+        const char *ssub = "Extensions run locally with your user permissions and are not sandboxed.";
         mzt_push_text_node(ui->sheet_gctx, ID_SH_SUBTITLE, n_sh_card, ssub, STYLE_CAPTION,
                            gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(15.0f));
 
-        gishur_node_idx n_rep_trig = gishur_node_idx_invalid();
-        gishur_node_idx n_shuf_trig = gishur_node_idx_invalid();
-
-        if (is_settings) {
-            gishur_node_idx n_left = n_sh_card;
-            gishur_node_idx n_right = gishur_node_idx_invalid();
-            if (two_col) {
-                gishur_decl cols = gishur_decl_default(gishur_id_make(ID_SH_COLUMNS), n_sh_card);
-                cols.axis = GISHUR_AXIS_HORIZONTAL;
-                cols.cross_align = GISHUR_ALIGN_START;
-                cols.width = gishur_size_grow(0.0f, 0.0f);
-                cols.height = gishur_size_fit(0.0f, 0.0f);
-                cols.gap = 18.0f;
-                gishur_node_idx n_cols = mzt_push_node(ui->sheet_gctx, &cols);
-
-                gishur_decl cl = gishur_decl_default(gishur_id_make(ID_SH_COL_LEFT), n_cols);
-                cl.axis = GISHUR_AXIS_VERTICAL;
-                cl.cross_align = GISHUR_ALIGN_STRETCH;
-                cl.width = gishur_size_fixed(left_col_w);
-                cl.height = gishur_size_fit(0.0f, 0.0f);
-                cl.gap = 8.0f;
-                n_left = mzt_push_node(ui->sheet_gctx, &cl);
-
-                gishur_decl cr = gishur_decl_default(gishur_id_make(ID_SH_COL_RIGHT), n_cols);
-                cr.axis = GISHUR_AXIS_VERTICAL;
-                cr.cross_align = GISHUR_ALIGN_STRETCH;
-                cr.width = gishur_size_grow(200.0f, 0.0f);
-                cr.height = gishur_size_fit(0.0f, 0.0f);
-                cr.gap = 6.0f;
-                n_right = mzt_push_node(ui->sheet_gctx, &cr);
-            }
-
-            if (!compact_h) {
-                mzt_push_text_node(ui->sheet_gctx, ID_SH_SEC_AUDIO, n_left, "Playback", STYLE_CAPTION,
-                                   gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(15.0f));
-            }
-
-            /* Volume (%) numeric + slider */
-            gishur_decl vg = gishur_decl_default(gishur_id_make(ID_SH_VOL_GRP), n_left);
-            vg.axis = GISHUR_AXIS_VERTICAL;
-            vg.cross_align = GISHUR_ALIGN_STRETCH;
-            vg.width = gishur_size_grow(0.0f, 0.0f);
-            vg.gap = 4.0f;
-            gishur_node_idx n_vg = mzt_push_node(ui->sheet_gctx, &vg);
-
-            mzt_push_text_node(ui->sheet_gctx, ID_SH_VOL_LBL, n_vg, "Volume (%)",
-                               STYLE_SMALL_BOLD, gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(15.0f));
-
-            gishur_decl vr = gishur_decl_default(gishur_id_make(ID_SH_VOL_ROW), n_vg);
-            vr.axis = GISHUR_AXIS_HORIZONTAL;
-            vr.cross_align = GISHUR_ALIGN_STRETCH;
-            vr.width = gishur_size_grow(0.0f, 0.0f);
-            vr.height = gishur_size_fixed(30.0f);
-            vr.gap = 6.0f;
-            gishur_node_idx n_vr = mzt_push_node(ui->sheet_gctx, &vr);
-
-            gishur_decl vdec = gishur_decl_default(gishur_id_make(ID_SH_VOL_DEC), n_vr);
-            vdec.width = gishur_size_fixed(32.0f);
-            vdec.height = gishur_size_fixed(30.0f);
-            mzt_push_node(ui->sheet_gctx, &vdec);
-
-            gishur_decl vfld = gishur_decl_default(gishur_id_make(ID_SH_VOL_FIELD), n_vr);
-            vfld.width = gishur_size_grow(70.0f, 0.0f);
-            vfld.height = gishur_size_fixed(30.0f);
-            mzt_push_node(ui->sheet_gctx, &vfld);
-
-            gishur_decl vinc = gishur_decl_default(gishur_id_make(ID_SH_VOL_INC), n_vr);
-            vinc.width = gishur_size_fixed(32.0f);
-            vinc.height = gishur_size_fixed(30.0f);
-            mzt_push_node(ui->sheet_gctx, &vinc);
-
-            if (!compact_h) {
-                gishur_decl vsl = gishur_decl_default(gishur_id_make(ID_SH_VOL_SLIDER), n_vg);
-                vsl.width = gishur_size_grow(0.0f, 0.0f);
-                vsl.height = gishur_size_fixed(16.0f);
-                mzt_push_node(ui->sheet_gctx, &vsl);
-            }
-
-            if (ui->volume_numeric.clamp_note_len > 0U) {
-                gishur_decl vnote = gishur_decl_default(gishur_id_make(ID_SH_VOL_NOTE), n_vg);
-                vnote.width = gishur_size_grow(0.0f, 0.0f);
-                vnote.height = gishur_size_fixed(24.0f);
-                mzt_push_node(ui->sheet_gctx, &vnote);
-            }
-
-            /* Queue Slice Size */
-            gishur_decl sg = gishur_decl_default(gishur_id_make(ID_SH_SLICE_GRP), n_left);
-            sg.axis = GISHUR_AXIS_VERTICAL;
-            sg.cross_align = GISHUR_ALIGN_STRETCH;
-            sg.width = gishur_size_grow(0.0f, 0.0f);
-            sg.gap = 4.0f;
-            gishur_node_idx n_sg = mzt_push_node(ui->sheet_gctx, &sg);
-
-            mzt_push_text_node(ui->sheet_gctx, ID_SH_SLICE_LBL, n_sg, "Queue page size",
-                               STYLE_SMALL_BOLD, gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(15.0f));
-
-            gishur_decl srw = gishur_decl_default(gishur_id_make(ID_SH_SLICE_ROW), n_sg);
-            srw.axis = GISHUR_AXIS_HORIZONTAL;
-            srw.cross_align = GISHUR_ALIGN_STRETCH;
-            srw.width = gishur_size_grow(0.0f, 0.0f);
-            srw.height = gishur_size_fixed(30.0f);
-            srw.gap = 6.0f;
-            gishur_node_idx n_srw = mzt_push_node(ui->sheet_gctx, &srw);
-
-            gishur_decl sdec = gishur_decl_default(gishur_id_make(ID_SH_SLICE_DEC), n_srw);
-            sdec.width = gishur_size_fixed(32.0f);
-            sdec.height = gishur_size_fixed(30.0f);
-            mzt_push_node(ui->sheet_gctx, &sdec);
-
-            gishur_decl sfld = gishur_decl_default(gishur_id_make(ID_SH_SLICE_FIELD), n_srw);
-            sfld.width = gishur_size_grow(70.0f, 0.0f);
-            sfld.height = gishur_size_fixed(30.0f);
-            mzt_push_node(ui->sheet_gctx, &sfld);
-
-            gishur_decl sinc = gishur_decl_default(gishur_id_make(ID_SH_SLICE_INC), n_srw);
-            sinc.width = gishur_size_fixed(32.0f);
-            sinc.height = gishur_size_fixed(30.0f);
-            mzt_push_node(ui->sheet_gctx, &sinc);
-
-            if (ui->slice_numeric.clamp_note_len > 0U) {
-                gishur_decl snote = gishur_decl_default(gishur_id_make(ID_SH_SLICE_NOTE), n_sg);
-                snote.width = gishur_size_grow(0.0f, 0.0f);
-                snote.height = gishur_size_fixed(24.0f);
-                mzt_push_node(ui->sheet_gctx, &snote);
-            }
-
-            /* Follow Playing & Player Bar Bottom toggles */
-            gishur_decl frow = gishur_decl_default(gishur_id_make(ID_SH_FOLLOW_ROW), n_left);
-            frow.axis = GISHUR_AXIS_HORIZONTAL;
-            frow.cross_align = GISHUR_ALIGN_CENTER;
-            frow.width = gishur_size_grow(0.0f, 0.0f);
-            frow.height = gishur_size_fixed(26.0f);
-            frow.gap = 8.0f;
-            gishur_node_idx n_frow = mzt_push_node(ui->sheet_gctx, &frow);
-            mzt_push_text_node(ui->sheet_gctx, ID_SH_FOLLOW_LBL, n_frow, "Follow Playing Track",
-                               STYLE_SMALL_BOLD, gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(16.0f));
-            gishur_decl fsw = gishur_decl_default(gishur_id_make(ID_SH_FOLLOW_SW), n_frow);
-            fsw.width = gishur_size_fixed(42.0f);
-            fsw.height = gishur_size_fixed(22.0f);
-            mzt_push_node(ui->sheet_gctx, &fsw);
-
-            gishur_decl brow = gishur_decl_default(gishur_id_make(ID_SH_BOTTOM_ROW), n_left);
-            brow.axis = GISHUR_AXIS_HORIZONTAL;
-            brow.cross_align = GISHUR_ALIGN_CENTER;
-            brow.width = gishur_size_grow(0.0f, 0.0f);
-            brow.height = gishur_size_fixed(26.0f);
-            brow.gap = 8.0f;
-            gishur_node_idx n_brow = mzt_push_node(ui->sheet_gctx, &brow);
-            mzt_push_text_node(ui->sheet_gctx, ID_SH_BOTTOM_LBL, n_brow, "Player Bar on Bottom",
-                               STYLE_SMALL_BOLD, gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(16.0f));
-            gishur_decl bsw = gishur_decl_default(gishur_id_make(ID_SH_BOTTOM_SW), n_brow);
-            bsw.width = gishur_size_fixed(42.0f);
-            bsw.height = gishur_size_fixed(22.0f);
-            mzt_push_node(ui->sheet_gctx, &bsw);
-
-            /* Generic queue play semantics: tracks & albums / playlists & mixes */
-            if (!compact_h) {
-                gishur_decl qig = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_ITEMS_GRP), n_left);
-                qig.axis = GISHUR_AXIS_VERTICAL;
-                qig.cross_align = GISHUR_ALIGN_STRETCH;
-                qig.width = gishur_size_grow(0.0f, 0.0f);
-                qig.gap = 3.0f;
-                gishur_node_idx n_qig = mzt_push_node(ui->sheet_gctx, &qig);
-                mzt_push_text_node(ui->sheet_gctx, ID_SH_QPLAY_ITEMS_LBL, n_qig, "Play tracks & albums",
-                                   STYLE_SMALL_BOLD, gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(15.0f));
-                gishur_decl qir = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_ITEMS_ROW), n_qig);
-                qir.axis = GISHUR_AXIS_HORIZONTAL;
-                qir.cross_align = GISHUR_ALIGN_STRETCH;
-                qir.width = gishur_size_grow(0.0f, 0.0f);
-                qir.height = gishur_size_fixed(24.0f);
-                qir.gap = 6.0f;
-                gishur_node_idx n_qir = mzt_push_node(ui->sheet_gctx, &qir);
-                gishur_decl qia = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_ITEMS_APPEND), n_qir);
-                qia.width = gishur_size_grow(0.0f, 0.0f);
-                qia.height = gishur_size_fixed(24.0f);
-                mzt_push_node(ui->sheet_gctx, &qia);
-                gishur_decl qip = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_ITEMS_REPLACE), n_qir);
-                qip.width = gishur_size_grow(0.0f, 0.0f);
-                qip.height = gishur_size_fixed(24.0f);
-                mzt_push_node(ui->sheet_gctx, &qip);
-
-                gishur_decl qcg = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_COLL_GRP), n_left);
-                qcg.axis = GISHUR_AXIS_VERTICAL;
-                qcg.cross_align = GISHUR_ALIGN_STRETCH;
-                qcg.width = gishur_size_grow(0.0f, 0.0f);
-                qcg.gap = 3.0f;
-                gishur_node_idx n_qcg = mzt_push_node(ui->sheet_gctx, &qcg);
-                mzt_push_text_node(ui->sheet_gctx, ID_SH_QPLAY_COLL_LBL, n_qcg, "Play playlists & mixes",
-                                   STYLE_SMALL_BOLD, gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(15.0f));
-                gishur_decl qcr = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_COLL_ROW), n_qcg);
-                qcr.axis = GISHUR_AXIS_HORIZONTAL;
-                qcr.cross_align = GISHUR_ALIGN_STRETCH;
-                qcr.width = gishur_size_grow(0.0f, 0.0f);
-                qcr.height = gishur_size_fixed(24.0f);
-                qcr.gap = 6.0f;
-                gishur_node_idx n_qcr = mzt_push_node(ui->sheet_gctx, &qcr);
-                gishur_decl qcp = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_COLL_REPLACE), n_qcr);
-                qcp.width = gishur_size_grow(0.0f, 0.0f);
-                qcp.height = gishur_size_fixed(24.0f);
-                mzt_push_node(ui->sheet_gctx, &qcp);
-                gishur_decl qca = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_COLL_APPEND), n_qcr);
-                qca.width = gishur_size_grow(0.0f, 0.0f);
-                qca.height = gishur_size_fixed(24.0f);
-                mzt_push_node(ui->sheet_gctx, &qca);
-            } else {
-                gishur_decl qir = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_ITEMS_ROW), n_left);
-                qir.axis = GISHUR_AXIS_HORIZONTAL;
-                qir.cross_align = GISHUR_ALIGN_CENTER;
-                qir.width = gishur_size_grow(0.0f, 0.0f);
-                qir.height = gishur_size_fixed(24.0f);
-                qir.gap = 6.0f;
-                gishur_node_idx n_qir = mzt_push_node(ui->sheet_gctx, &qir);
-                mzt_push_text_node(ui->sheet_gctx, ID_SH_QPLAY_ITEMS_LBL, n_qir, "Play tracks & albums",
-                                   STYLE_SMALL_BOLD, gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(15.0f));
-                gishur_decl qia = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_ITEMS_APPEND), n_qir);
-                qia.width = gishur_size_fixed(114.0f);
-                qia.height = gishur_size_fixed(24.0f);
-                mzt_push_node(ui->sheet_gctx, &qia);
-                gishur_decl qip = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_ITEMS_REPLACE), n_qir);
-                qip.width = gishur_size_fixed(104.0f);
-                qip.height = gishur_size_fixed(24.0f);
-                mzt_push_node(ui->sheet_gctx, &qip);
-
-                gishur_decl qcr = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_COLL_ROW), n_left);
-                qcr.axis = GISHUR_AXIS_HORIZONTAL;
-                qcr.cross_align = GISHUR_ALIGN_CENTER;
-                qcr.width = gishur_size_grow(0.0f, 0.0f);
-                qcr.height = gishur_size_fixed(24.0f);
-                qcr.gap = 6.0f;
-                gishur_node_idx n_qcr = mzt_push_node(ui->sheet_gctx, &qcr);
-                mzt_push_text_node(ui->sheet_gctx, ID_SH_QPLAY_COLL_LBL, n_qcr, "Play playlists & mixes",
-                                   STYLE_SMALL_BOLD, gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(15.0f));
-                gishur_decl qcp = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_COLL_REPLACE), n_qcr);
-                qcp.width = gishur_size_fixed(104.0f);
-                qcp.height = gishur_size_fixed(24.0f);
-                mzt_push_node(ui->sheet_gctx, &qcp);
-                gishur_decl qca = gishur_decl_default(gishur_id_make(ID_SH_QPLAY_COLL_APPEND), n_qcr);
-                qca.width = gishur_size_fixed(114.0f);
-                qca.height = gishur_size_fixed(24.0f);
-                mzt_push_node(ui->sheet_gctx, &qca);
-            }
-
-            /* Repeat & Shuffle selects (bottom of left column for flip test) */
-            gishur_decl selrow = gishur_decl_default(gishur_id_make(ID_SH_SELECTS_ROW), n_left);
-            selrow.axis = GISHUR_AXIS_HORIZONTAL;
-            selrow.cross_align = GISHUR_ALIGN_STRETCH;
-            selrow.width = gishur_size_grow(0.0f, 0.0f);
-            selrow.height = gishur_size_fit(0.0f, 0.0f);
-            selrow.gap = 10.0f;
-            gishur_node_idx n_selrow = mzt_push_node(ui->sheet_gctx, &selrow);
-
-            gishur_decl repg = gishur_decl_default(gishur_id_make(ID_SH_REP_GRP), n_selrow);
-            repg.axis = GISHUR_AXIS_VERTICAL;
-            repg.cross_align = GISHUR_ALIGN_STRETCH;
-            repg.width = gishur_size_grow(80.0f, 0.0f);
-            repg.gap = 4.0f;
-            gishur_node_idx n_repg = mzt_push_node(ui->sheet_gctx, &repg);
-            mzt_push_text_node(ui->sheet_gctx, ID_SH_REP_LBL, n_repg, "Repeat Mode", STYLE_SMALL_BOLD,
-                               gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(15.0f));
-            gishur_decl rtrig = gishur_decl_default(gishur_id_make(ID_SH_REP_TRIG), n_repg);
-            rtrig.width = gishur_size_grow(0.0f, 0.0f);
-            rtrig.height = gishur_size_fixed(30.0f);
-            n_rep_trig = mzt_push_node(ui->sheet_gctx, &rtrig);
-
-            gishur_decl shufg = gishur_decl_default(gishur_id_make(ID_SH_SHUF_GRP), n_selrow);
-            shufg.axis = GISHUR_AXIS_VERTICAL;
-            shufg.cross_align = GISHUR_ALIGN_STRETCH;
-            shufg.width = gishur_size_grow(80.0f, 0.0f);
-            shufg.gap = 4.0f;
-            gishur_node_idx n_shufg = mzt_push_node(ui->sheet_gctx, &shufg);
-            mzt_push_text_node(ui->sheet_gctx, ID_SH_SHUF_LBL, n_shufg, "Shuffle Mode", STYLE_SMALL_BOLD,
-                               gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(15.0f));
-            gishur_decl strig = gishur_decl_default(gishur_id_make(ID_SH_SHUF_TRIG), n_shufg);
-            strig.width = gishur_size_grow(0.0f, 0.0f);
-            strig.height = gishur_size_fixed(30.0f);
-            n_shuf_trig = mzt_push_node(ui->sheet_gctx, &strig);
-
-            if (two_col) {
-                mzt_push_text_node(ui->sheet_gctx, ID_SH_SEC_LAYOUT, n_right, "Layout",
-                                   STYLE_CAPTION, gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(15.0f));
-
-                gishur_decl th_row = gishur_decl_default(gishur_id_make(ID_SH_THEME_ROW), n_right);
-                th_row.axis = GISHUR_AXIS_HORIZONTAL;
-                th_row.cross_align = GISHUR_ALIGN_STRETCH;
-                th_row.width = gishur_size_grow(0.0f, 0.0f);
-                th_row.height = gishur_size_fixed(26.0f);
-                th_row.gap = 6.0f;
-                gishur_node_idx n_th_row = mzt_push_node(ui->sheet_gctx, &th_row);
-                gishur_decl ts = gishur_decl_default(gishur_id_make(ID_SH_THEME_SYSTEM), n_th_row);
-                ts.width = gishur_size_grow(0.0f, 0.0f);
-                ts.height = gishur_size_fixed(26.0f);
-                mzt_push_node(ui->sheet_gctx, &ts);
-                gishur_decl tl = gishur_decl_default(gishur_id_make(ID_SH_THEME_LIGHT), n_th_row);
-                tl.width = gishur_size_grow(0.0f, 0.0f);
-                tl.height = gishur_size_fixed(26.0f);
-                mzt_push_node(ui->sheet_gctx, &tl);
-                gishur_decl td = gishur_decl_default(gishur_id_make(ID_SH_THEME_DARK), n_th_row);
-                td.width = gishur_size_grow(0.0f, 0.0f);
-                td.height = gishur_size_fixed(26.0f);
-                mzt_push_node(ui->sheet_gctx, &td);
-
-                gishur_decl skb = gishur_decl_default(gishur_id_make(ID_SH_SKIN_BTN), n_right);
-                skb.width = gishur_size_grow(0.0f, 0.0f);
-                skb.height = gishur_size_fixed(24.0f);
-                mzt_push_node(ui->sheet_gctx, &skb);
-
-                gishur_decl prow = gishur_decl_default(gishur_id_make(ID_SH_PRESET_ROW), n_right);
-                prow.axis = GISHUR_AXIS_HORIZONTAL;
-                prow.cross_align = GISHUR_ALIGN_STRETCH;
-                prow.width = gishur_size_grow(0.0f, 0.0f);
-                prow.height = gishur_size_fixed(26.0f);
-                prow.gap = 6.0f;
-                gishur_node_idx n_prow = mzt_push_node(ui->sheet_gctx, &prow);
-
-                uint64_t pids[3] = {ID_SH_PRESET_CLASSIC, ID_SH_PRESET_QUEUE, ID_SH_PRESET_COMPACT};
-                for (int p = 0; p < 3; ++p) {
-                    gishur_decl pb = gishur_decl_default(gishur_id_make(pids[p]), n_prow);
-                    pb.width = gishur_size_grow(0.0f, 0.0f);
-                    pb.height = gishur_size_fixed(26.0f);
-                    mzt_push_node(ui->sheet_gctx, &pb);
-                }
-
-                uint64_t tids[6] = {
-                    ID_SH_TOG_MENU, ID_SH_TOG_NAV, ID_SH_TOG_ARTIST,
-                    ID_SH_TOG_ALBUM, ID_SH_TOG_RIGHT, ID_SH_TOG_STATUS
-                };
-                for (int ti = 0; ti < 6; ++ti) {
-                    gishur_decl tr = gishur_decl_default(gishur_id_make(tids[ti]), n_right);
-                    tr.width = gishur_size_grow(0.0f, 0.0f);
-                    tr.height = gishur_size_fixed(22.0f);
-                    mzt_push_node(ui->sheet_gctx, &tr);
-                }
-
-                gishur_decl crow = gishur_decl_default(gishur_id_make(ID_SH_COL_ROW), n_right);
-                crow.axis = GISHUR_AXIS_HORIZONTAL;
-                crow.cross_align = GISHUR_ALIGN_STRETCH;
-                crow.width = gishur_size_grow(0.0f, 0.0f);
-                crow.height = gishur_size_fixed(26.0f);
-                crow.gap = 6.0f;
-                gishur_node_idx n_crow = mzt_push_node(ui->sheet_gctx, &crow);
-                gishur_decl cab = gishur_decl_default(gishur_id_make(ID_SH_COL_ALBUM_BTN), n_crow);
-                cab.width = gishur_size_grow(0.0f, 0.0f);
-                cab.height = gishur_size_fixed(26.0f);
-                mzt_push_node(ui->sheet_gctx, &cab);
-                gishur_decl crb = gishur_decl_default(gishur_id_make(ID_SH_COL_RATING_BTN), n_crow);
-                crb.width = gishur_size_grow(0.0f, 0.0f);
-                crb.height = gishur_size_fixed(26.0f);
-                mzt_push_node(ui->sheet_gctx, &crb);
-
-                gishur_decl trow = gishur_decl_default(gishur_id_make(ID_SH_TAB_ROW), n_right);
-                trow.axis = GISHUR_AXIS_HORIZONTAL;
-                trow.cross_align = GISHUR_ALIGN_STRETCH;
-                trow.width = gishur_size_grow(0.0f, 0.0f);
-                trow.height = gishur_size_fixed(26.0f);
-                trow.gap = 6.0f;
-                gishur_node_idx n_trow = mzt_push_node(ui->sheet_gctx, &trow);
-                gishur_decl tlb = gishur_decl_default(gishur_id_make(ID_SH_TAB_LEFT_BTN), n_trow);
-                tlb.width = gishur_size_grow(0.0f, 0.0f);
-                tlb.height = gishur_size_fixed(26.0f);
-                mzt_push_node(ui->sheet_gctx, &tlb);
-                gishur_decl trb = gishur_decl_default(gishur_id_make(ID_SH_TAB_RIGHT_BTN), n_trow);
-                trb.width = gishur_size_grow(0.0f, 0.0f);
-                trb.height = gishur_size_fixed(26.0f);
-                mzt_push_node(ui->sheet_gctx, &trb);
-
-                gishur_decl arow = gishur_decl_default(gishur_id_make(ID_SH_LAYOUT_ACTIONS), n_right);
-                arow.axis = GISHUR_AXIS_HORIZONTAL;
-                arow.cross_align = GISHUR_ALIGN_STRETCH;
-                arow.width = gishur_size_grow(0.0f, 0.0f);
-                arow.height = gishur_size_fixed(28.0f);
-                arow.gap = 8.0f;
-                gishur_node_idx n_arow = mzt_push_node(ui->sheet_gctx, &arow);
-                gishur_decl brst = gishur_decl_default(gishur_id_make(ID_SH_BTN_RESET_LAYOUT), n_arow);
-                brst.width = gishur_size_grow(0.0f, 0.0f);
-                brst.height = gishur_size_fixed(28.0f);
-                mzt_push_node(ui->sheet_gctx, &brst);
-                gishur_decl bsav = gishur_decl_default(gishur_id_make(ID_SH_BTN_SAVE_LAYOUT), n_arow);
-                bsav.width = gishur_size_grow(0.0f, 0.0f);
-                bsav.height = gishur_size_fixed(28.0f);
-                mzt_push_node(ui->sheet_gctx, &bsav);
-            }
-        } else {
+        {
             if (ipc != NULL && ipc->ext_manager_notice_rev != ui->ext_mgr_notice_seen_rev) {
                 ui->ext_mgr_notice_seen_rev = ipc->ext_manager_notice_rev;
                 ui->auth_notice[0] = '\0';
@@ -1154,75 +738,12 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             mzt_push_node(ui->sheet_gctx, &bcls);
         }
 
-        if (is_settings) {
-            mzt_push_text_node(ui->sheet_gctx, ID_SH_FOOTER, n_sh_card, NULL, STYLE_CAPTION,
-                               gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(16.0f));
-        }
-
-        if (active_sel != NULL && active_sel->option_count > 0U) {
-            gishur_node_idx trig_idx = (active_trig_id == ID_SH_REP_TRIG) ? n_rep_trig : n_shuf_trig;
-            gishur_attach att = {
-                .kind = GISHUR_ATTACH_POPOVER,
-                .flags = 0U,
-                .topology = gishur_topology_empty(),
-                .data.popover = {
-                    .offset_x = 0.0f,
-                    .offset_y = pop_flipped ? -6.0f : 6.0f,
-                    .expand_x = 0.0f,
-                    .expand_y = 0.0f,
-                    .element_point = pop_flipped ? GISHUR_ANCHOR_LEFT_BOTTOM : GISHUR_ANCHOR_LEFT_TOP,
-                    .target_point = pop_flipped ? GISHUR_ANCHOR_LEFT_TOP : GISHUR_ANCHOR_LEFT_BOTTOM,
-                    .placement_flags = 0U,
-                },
-            };
-            att.topology.anchor_target = trig_idx;
-            att.topology.collision_boundary = n_sroot;
-            gishur_attach_idx aidx = gishur_attach_idx_invalid();
-            if (gishur_attach_push(ui->sheet_gctx, &att, &aidx) == GISHUR_OK) {
-                gishur_decl pop = gishur_decl_default(gishur_id_make(ID_SH_POPOVER), n_sroot);
-                pop.axis = GISHUR_AXIS_VERTICAL;
-                pop.cross_align = GISHUR_ALIGN_STRETCH;
-                pop.width = gishur_size_fixed(pop_w);
-                pop.height = gishur_size_fit(0.0f, 0.0f);
-                pop.padding = gishur_edges_all(6.0f);
-                pop.gap = 3.0f;
-                pop.attach = aidx;
-                gishur_node_idx n_pop = mzt_push_node(ui->sheet_gctx, &pop);
-
-                uint32_t oc = active_sel->option_count;
-                if (oc > P6_SELECT_MAX_OPTIONS) oc = P6_SELECT_MAX_OPTIONS;
-                for (uint32_t oi = 0U; oi < oc; ++oi) {
-                    gishur_decl opt = gishur_decl_default(
-                        gishur_id_make((uint64_t)ID_SH_POP_OPT_BASE + (uint64_t)oi), n_pop);
-                    opt.width = gishur_size_grow(0.0f, 0.0f);
-                    opt.height = gishur_size_fixed(28.0f);
-                    mzt_push_node(ui->sheet_gctx, &opt);
-                }
-            }
-        }
-
         if (gishur_frame_commit(ui->sheet_gctx, &sgf) != GISHUR_OK) {
             gishur_frame_abort(ui->sheet_gctx);
             ui->has_sheet_gframe = false;
             return;
         }
 
-        if (pass == 0 && active_sel != NULL) {
-            gishur_box tbox = {0};
-            gishur_box pbox = {0};
-            if (mzt_find_box(&sgf, active_trig_id, &tbox) && mzt_find_box(&sgf, ID_SH_POPOVER, &pbox)) {
-                float down_bottom = tbox.y + tbox.height + 6.0f + pbox.height;
-                if (down_bottom > vh - 4.0f && tbox.y - 6.0f - pbox.height >= 0.0f) {
-                    pop_flipped = true;
-                    continue;
-                }
-            }
-        }
-        break;
-    }
-
-    if (active_sel != NULL) {
-        active_sel->popover_flipped = pop_flipped;
     }
     ui->last_sheet_gframe = sgf;
     ui->has_sheet_gframe = true;
@@ -1231,299 +752,21 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
     mzt_emit_fill(ui, ID_SH_ROOT, &full_vp, 0.0f, th->sheet_scrim, 0U);
 
     if (mzt_find_box(&sgf, ID_SH_CARD, &b)) {
-        if (is_settings) {
-            ui->hub.rail.x = b.x - rail;
-            mzt_settings_rail(ui, b);
-        }
         mzt_emit_shadow(ui, ID_SH_CARD, &b, 8.0f, 18.0f, 6.0f, th->shadow_soft, 0U);
         mzt_emit_fill(ui, ID_SH_CARD, &b, 8.0f, th->is_dark ? th->chrome_elev : th->surface_mid, 0U);
         mzt_emit_border(ui, ID_SH_CARD, &b, 8.0f, 1.0f, th->btn_border, 0U);
     }
 
     if (mzt_find_box(&sgf, ID_SH_TITLE, &b)) {
-        const char *stitle = is_settings ? "Playback and layout" : "Extensions";
+        const char *stitle = "Extensions";
         mzt_emit_text(ui, ID_SH_TITLE, &b, stitle, STYLE_HEADING, th->text_primary, false, false, 0U);
     }
-    bool sheet_hover = active_sel == NULL && !ui->ext_mgr_manage_open && !ui->ext_mgr_storage_open &&
-                       ui->ext_mgr_prefs_choice_open < 0;
-    if (mzt_find_box(&sgf, ID_SH_CLOSE, &b)) {
-        mzt_emit_kv_button(ui, ID_SH_CLOSE, &b, "Close", false, false, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
-    }
     if (mzt_find_box(&sgf, ID_SH_SUBTITLE, &b)) {
-        const char *ssub = is_settings
-            ? "Playback changes take effect immediately."
-            : "Extensions run locally with your user permissions and are not sandboxed.";
+        const char *ssub = "Extensions run locally with your user permissions and are not sandboxed.";
         mzt_emit_text(ui, ID_SH_SUBTITLE, &b, ssub, STYLE_CAPTION, th->text_secondary, false, false, 0U);
     }
 
-    if (is_settings) {
-        if (mzt_find_box(&sgf, ID_SH_SEC_AUDIO, &b)) {
-            mzt_emit_text(ui, ID_SH_SEC_AUDIO, &b, "Playback", STYLE_CAPTION_BOLD, th->text_secondary, false, false, 0U);
-        }
-
-        const struct {
-            const p6_numeric *num;
-            uint64_t lbl_id, dec_id, fld_id, inc_id, note_id;
-            const char *lbl;
-        } num_specs[2] = {
-            {&ui->volume_numeric, ID_SH_VOL_LBL, ID_SH_VOL_DEC, ID_SH_VOL_FIELD, ID_SH_VOL_INC,
-             ID_SH_VOL_NOTE, "Volume (%)"},
-            {&ui->slice_numeric, ID_SH_SLICE_LBL, ID_SH_SLICE_DEC, ID_SH_SLICE_FIELD, ID_SH_SLICE_INC,
-             ID_SH_SLICE_NOTE, "Queue page size"},
-        };
-        for (int ni = 0; ni < 2; ++ni) {
-            const p6_numeric *num = num_specs[ni].num;
-            if (mzt_find_box(&sgf, num_specs[ni].lbl_id, &b)) {
-                mzt_emit_text(ui, (uint32_t)num_specs[ni].lbl_id, &b, num_specs[ni].lbl,
-                              STYLE_SMALL_BOLD, th->text_primary, false, false, 0U);
-            }
-            if (mzt_find_box(&sgf, num_specs[ni].dec_id, &b)) {
-                mzt_emit_kv_button(ui, (uint32_t)num_specs[ni].dec_id, &b, "-", false, false,
-                                   sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
-            }
-            if (mzt_find_box(&sgf, num_specs[ni].fld_id, &b)) {
-                uint32_t bd = th->btn_border;
-                float bw = 1.0f;
-                if (num->parse_error) { bd = th->err_red; bw = 1.5f; }
-                else if (num->focused || num->clamped) { bd = th->accent; bw = 1.5f; }
-                mzt_emit_fill(ui, (uint32_t)num_specs[ni].fld_id, &b, 5.0f, th->input_bg, 0U);
-                mzt_emit_border(ui, (uint32_t)num_specs[ni].fld_id, &b, 5.0f, bw, bd, 0U);
-                gishur_box tb = {b.x + 10.0f, b.y, b.width - 20.0f, b.height, gishur_attach_idx_invalid(), 0U};
-                const char *disp = num->editing
-                    ? mzt_arena_printf(ui, "%s|", num->text)
-                    : mzt_arena_printf(ui, "%s", num->text);
-                mzt_emit_text(ui, (uint32_t)num_specs[ni].fld_id, &tb, disp, STYLE_MONO_BOLD,
-                              th->text_primary, false, false, 0U);
-            }
-            if (mzt_find_box(&sgf, num_specs[ni].inc_id, &b)) {
-                mzt_emit_kv_button(ui, (uint32_t)num_specs[ni].inc_id, &b, "+", false, false,
-                                   sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
-            }
-            if (num->clamp_note_len > 0U && mzt_find_box(&sgf, num_specs[ni].note_id, &b)) {
-                uint32_t bg = num->parse_error ? th->err_bg : th->info_bg;
-                uint32_t bd = num->parse_error ? th->err_red : th->accent;
-                uint32_t fg = num->parse_error ? th->err_text : th->info_text;
-                mzt_emit_fill(ui, (uint32_t)num_specs[ni].note_id, &b, 4.0f, bg, 0U);
-                mzt_emit_border(ui, (uint32_t)num_specs[ni].note_id, &b, 4.0f, 1.0f, bd, 0U);
-                gishur_box nb = {b.x + 8.0f, b.y, b.width - 16.0f, b.height, gishur_attach_idx_invalid(), 0U};
-                mzt_emit_text(ui, (uint32_t)num_specs[ni].note_id, &nb, num->clamp_note, STYLE_CAPTION, fg, false, false, 0U);
-            }
-        }
-
-        if (mzt_find_box(&sgf, ID_SH_VOL_SLIDER, &b)) {
-            float vfrac = (float)(ui->volume_numeric.value / 100.0);
-            if (vfrac < 0.0f) vfrac = 0.0f;
-            if (vfrac > 1.0f) vfrac = 1.0f;
-            float ry = floorf(b.y + (b.height - 3.0f) * 0.5f);
-            mzt_emit_fill_xywh(ui, ID_SH_VOL_SLIDER, b.x, ry, b.width, 3.0f, 1.5f, th->slider_trough, 0U);
-            if (vfrac > 0.001f) {
-                mzt_emit_fill_xywh(ui, ID_SH_VOL_SLIDER, b.x, ry, b.width * vfrac, 3.0f, 1.5f, th->accent, 0U);
-            }
-            float kx = b.x + b.width * vfrac - 6.0f;
-            if (kx < b.x) kx = b.x;
-            if (kx > b.x + b.width - 12.0f) kx = b.x + b.width - 12.0f;
-            float ky = floorf(b.y + (b.height - 12.0f) * 0.5f);
-            mzt_emit_fill_xywh(ui, ID_SH_VOL_SLIDER, kx, ky, 12.0f, 12.0f, 6.0f, th->slider_knob, 0U);
-            mzt_emit_border_xywh(ui, ID_SH_VOL_SLIDER, kx, ky, 12.0f, 12.0f, 6.0f, 1.0f, th->slider_knob_border, 0U);
-        }
-
-        if (mzt_find_box(&sgf, ID_SH_FOLLOW_LBL, &b)) {
-            mzt_emit_text(ui, ID_SH_FOLLOW_LBL, &b, "Follow Playing Track", STYLE_SMALL, th->text_primary, false, false, 0U);
-        }
-        if (mzt_find_box(&sgf, ID_SH_FOLLOW_SW, &b)) {
-            mzt_emit_adwaita_switch(ui, ID_SH_FOLLOW_SW, &b, ui->follow_toggle.checked, ui->follow_toggle.focused, 0U);
-        }
-        if (mzt_find_box(&sgf, ID_SH_BOTTOM_LBL, &b)) {
-            mzt_emit_text(ui, ID_SH_BOTTOM_LBL, &b, "Player Bar on Bottom", STYLE_SMALL, th->text_primary, false, false, 0U);
-        }
-        if (mzt_find_box(&sgf, ID_SH_BOTTOM_SW, &b)) {
-            mzt_emit_adwaita_switch(ui, ID_SH_BOTTOM_SW, &b, ui->bottom_bar_toggle.checked, ui->bottom_bar_toggle.focused, 0U);
-        }
-
-        const bool qplay_items_replace = (ipc != NULL && strcasecmp(ipc->queue_play_items, "replace") == 0);
-        const bool qplay_coll_append = (ipc != NULL && strcasecmp(ipc->queue_play_collections, "append") == 0);
-        if (mzt_find_box(&sgf, ID_SH_QPLAY_ITEMS_LBL, &b)) {
-            mzt_emit_text(ui, ID_SH_QPLAY_ITEMS_LBL, &b, "Play tracks & albums", STYLE_SMALL_BOLD,
-                          th->text_primary, false, false, 0U);
-        }
-        if (mzt_find_box(&sgf, ID_SH_QPLAY_ITEMS_APPEND, &b)) {
-            mzt_emit_kv_button(ui, ID_SH_QPLAY_ITEMS_APPEND, &b, "Append to queue", false,
-                               !qplay_items_replace, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
-        }
-        if (mzt_find_box(&sgf, ID_SH_QPLAY_ITEMS_REPLACE, &b)) {
-            mzt_emit_kv_button(ui, ID_SH_QPLAY_ITEMS_REPLACE, &b, "Replace queue", false,
-                               qplay_items_replace, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
-        }
-        if (mzt_find_box(&sgf, ID_SH_QPLAY_COLL_LBL, &b)) {
-            mzt_emit_text(ui, ID_SH_QPLAY_COLL_LBL, &b, "Play playlists & mixes", STYLE_SMALL_BOLD,
-                          th->text_primary, false, false, 0U);
-        }
-        if (mzt_find_box(&sgf, ID_SH_QPLAY_COLL_REPLACE, &b)) {
-            mzt_emit_kv_button(ui, ID_SH_QPLAY_COLL_REPLACE, &b, "Replace queue", false,
-                               !qplay_coll_append, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
-        }
-        if (mzt_find_box(&sgf, ID_SH_QPLAY_COLL_APPEND, &b)) {
-            mzt_emit_kv_button(ui, ID_SH_QPLAY_COLL_APPEND, &b, "Append to queue", false,
-                               qplay_coll_append, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
-        }
-
-        const struct {
-            const p6_select *sel;
-            uint64_t lbl_id, trig_id;
-            const char *lbl;
-        } sel_specs[2] = {
-            {&ui->repeat_select, ID_SH_REP_LBL, ID_SH_REP_TRIG, "Repeat Mode"},
-            {&ui->shuffle_select, ID_SH_SHUF_LBL, ID_SH_SHUF_TRIG, "Shuffle Mode"},
-        };
-        for (int si = 0; si < 2; ++si) {
-            const p6_select *sel = sel_specs[si].sel;
-            if (mzt_find_box(&sgf, sel_specs[si].lbl_id, &b)) {
-                mzt_emit_text(ui, (uint32_t)sel_specs[si].lbl_id, &b, sel_specs[si].lbl,
-                              STYLE_SMALL_BOLD, th->text_primary, false, false, 0U);
-            }
-            if (mzt_find_box(&sgf, sel_specs[si].trig_id, &b)) {
-                bool act = sel->focused || sel->expanded;
-                mzt_emit_fill(ui, (uint32_t)sel_specs[si].trig_id, &b, 5.0f, th->input_bg, 0U);
-                mzt_emit_border(ui, (uint32_t)sel_specs[si].trig_id, &b, 5.0f, act ? 1.5f : 1.0f,
-                                act ? th->accent : th->btn_border, 0U);
-                if (sel->options != NULL && sel->selected_index < sel->option_count) {
-                    gishur_box tb = {b.x + 10.0f, b.y, b.width - 30.0f, b.height, gishur_attach_idx_invalid(), 0U};
-                    mzt_emit_text(ui, (uint32_t)sel_specs[si].trig_id, &tb, sel->options[sel->selected_index].label,
-                                  STYLE_SMALL_BOLD, th->text_primary, false, false, 0U);
-                }
-                mzt_emit_image_xywh(ui, (uint32_t)sel_specs[si].trig_id,
-                                    sel->expanded ? MZT_IMG_CHEVRON_UP : MZT_IMG_CHEVRON_DOWN,
-                                    b.x + b.width - 19.0f, floorf(b.y + (b.height - 11.0f) * 0.5f),
-                                    11.0f, 11.0f, 0.0f, act ? th->accent : th->text_secondary, 0U);
-            }
-        }
-
-        if (two_col) {
-            if (mzt_find_box(&sgf, ID_SH_COL_RIGHT, &b)) {
-                mzt_emit_fill_xywh(ui, ID_SH_COL_RIGHT, b.x - 9.0f, b.y, 1.0f, b.height, 0.0f, th->hairline_dark, 0U);
-            }
-            if (mzt_find_box(&sgf, ID_SH_SEC_LAYOUT, &b)) {
-                mzt_emit_text(ui, ID_SH_SEC_LAYOUT, &b, "Layout", STYLE_CAPTION_BOLD, th->text_secondary, false, false, 0U);
-            }
-            if (mzt_find_box(&sgf, ID_SH_THEME_SYSTEM, &b)) {
-                mzt_emit_kv_button(ui, ID_SH_THEME_SYSTEM, &b, "System", false,
-                                   cfg->theme == MZT_THEME_SYSTEM, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
-            }
-            if (mzt_find_box(&sgf, ID_SH_THEME_LIGHT, &b)) {
-                mzt_emit_kv_button(ui, ID_SH_THEME_LIGHT, &b, "Light", false,
-                                   cfg->theme == MZT_THEME_LIGHT, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
-            }
-            if (mzt_find_box(&sgf, ID_SH_THEME_DARK, &b)) {
-                mzt_emit_kv_button(ui, ID_SH_THEME_DARK, &b, "Dark", false,
-                                   cfg->theme == MZT_THEME_DARK, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
-            }
-            if (mzt_find_box(&sgf, ID_SH_SKIN_BTN, &b)) {
-                const char *sn = (cfg->skin_name[0] != '\0' && strcasecmp(cfg->skin_name, "classic") != 0)
-                    ? cfg->skin_name : "Classic";
-                mzt_emit_kv_button(ui, ID_SH_SKIN_BTN, &b, mzt_arena_printf(ui, "Skin: %s...", sn),
-                                   false, false, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
-            }
-
-            const struct {
-                uint64_t id;
-                mzt_preset pr;
-                const char *lbl;
-            } pbtns[3] = {
-                {ID_SH_PRESET_CLASSIC, MZT_PRESET_CLASSIC, "Classic"},
-                {ID_SH_PRESET_QUEUE, MZT_PRESET_QUEUE_FOCUS, "Queue Focus"},
-                {ID_SH_PRESET_COMPACT, MZT_PRESET_COMPACT, "Compact"},
-            };
-            for (int p = 0; p < 3; ++p) {
-                if (mzt_find_box(&sgf, pbtns[p].id, &b)) {
-                    mzt_emit_kv_button(ui, (uint32_t)pbtns[p].id, &b, pbtns[p].lbl,
-                                       false, cfg->preset == pbtns[p].pr,
-                                       sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
-                }
-            }
-
-            const struct {
-                uint64_t id;
-                const char *lbl;
-                bool val;
-            } ltogs[6] = {
-                {ID_SH_TOG_MENU, "Show menu bar", cfg->show_menu_bar},
-                {ID_SH_TOG_NAV, "Show navigation tabs", cfg->show_nav_bar},
-                {ID_SH_TOG_ARTIST, "Show artist sidebar", cfg->show_artist_sidebar},
-                {ID_SH_TOG_ALBUM, "Show album grid", cfg->show_album_grid},
-                {ID_SH_TOG_RIGHT, "Show right sidebar", cfg->show_right_sidebar},
-                {ID_SH_TOG_STATUS, "Show status bar", cfg->show_status_bar},
-            };
-            for (int ti = 0; ti < 6; ++ti) {
-                if (mzt_find_box(&sgf, ltogs[ti].id, &b)) {
-                    mzt_emit_adwaita_checkbox_row(ui, (uint32_t)ltogs[ti].id, &b, ltogs[ti].lbl, ltogs[ti].val,
-                                                  sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
-                }
-            }
-
-            if (mzt_find_box(&sgf, ID_SH_COL_ALBUM_BTN, &b)) {
-                mzt_emit_kv_button(ui, ID_SH_COL_ALBUM_BTN, &b, cfg->col_album ? "Album Col: On" : "Album Col: Off",
-                                   false, cfg->col_album, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
-            }
-            if (mzt_find_box(&sgf, ID_SH_COL_RATING_BTN, &b)) {
-                mzt_emit_kv_button(ui, ID_SH_COL_RATING_BTN, &b, cfg->col_rating ? "Rating Col: On" : "Rating Col: Off",
-                                   false, cfg->col_rating, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
-            }
-            if (mzt_find_box(&sgf, ID_SH_TAB_LEFT_BTN, &b)) {
-                mzt_emit_kv_button(ui, ID_SH_TAB_LEFT_BTN, &b, "< Move Tab Left",
-                                   false, false, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
-            }
-            if (mzt_find_box(&sgf, ID_SH_TAB_RIGHT_BTN, &b)) {
-                mzt_emit_kv_button(ui, ID_SH_TAB_RIGHT_BTN, &b, "Move Tab Right >",
-                                   false, false, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
-            }
-            if (mzt_find_box(&sgf, ID_SH_BTN_RESET_LAYOUT, &b)) {
-                mzt_emit_kv_button(ui, ID_SH_BTN_RESET_LAYOUT, &b, "Reset Classic",
-                                   false, false, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
-            }
-            if (mzt_find_box(&sgf, ID_SH_BTN_SAVE_LAYOUT, &b)) {
-                mzt_emit_kv_button(ui, ID_SH_BTN_SAVE_LAYOUT, &b, "Save Layout",
-                                   true, false, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
-            }
-        }
-
-        if (mzt_find_box(&sgf, ID_SH_FOOTER, &b)) {
-            const char *fmsg = ui->settings_status[0] != '\0'
-                ? ui->settings_status
-                : "Tab cycles controls · Up/Down step · F9 Pins · F12 Inspector · Esc closes";
-            mzt_emit_text(ui, ID_SH_FOOTER, &b, fmsg, STYLE_CAPTION, th->text_secondary, false, false, 0U);
-        }
-
-        if (active_sel != NULL && mzt_find_box(&sgf, ID_SH_POPOVER, &b)) {
-            mzt_emit_shadow(ui, ID_SH_POPOVER, &b, 6.0f, 14.0f, 4.0f, th->shadow_soft, 0U);
-            mzt_emit_fill(ui, ID_SH_POPOVER, &b, 6.0f, th->surface_mid, 0U);
-            mzt_emit_border(ui, ID_SH_POPOVER, &b, 6.0f, 1.0f, th->accent, 0U);
-
-            uint32_t oc = active_sel->option_count;
-            if (oc > P6_SELECT_MAX_OPTIONS) oc = P6_SELECT_MAX_OPTIONS;
-            for (uint32_t oi = 0U; oi < oc; ++oi) {
-                gishur_box ob = {0};
-                if (!mzt_find_box(&sgf, (uint64_t)ID_SH_POP_OPT_BASE + (uint64_t)oi, &ob)) continue;
-                bool is_hi = (oi == active_sel->highlighted_index);
-                bool is_sel = (oi == active_sel->selected_index);
-                bool is_hov = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ob);
-                if (is_hi || is_hov) {
-                    mzt_emit_fill(ui, (uint32_t)(ID_SH_POP_OPT_BASE + oi), &ob, 4.0f, th->accent, 0U);
-                } else if (is_sel) {
-                    mzt_emit_fill(ui, (uint32_t)(ID_SH_POP_OPT_BASE + oi), &ob, 4.0f, th->btn_normal, 0U);
-                }
-                if (is_sel) {
-                    mzt_emit_fill_xywh(ui, (uint32_t)(ID_SH_POP_OPT_BASE + oi),
-                                       ob.x + 8.0f, floorf(ob.y + (ob.height - 6.0f) * 0.5f),
-                                       6.0f, 6.0f, 3.0f,
-                                       (is_hi || is_hov) ? th->text_on_accent : th->accent, 0U);
-                }
-                gishur_box ot = {ob.x + 22.0f, ob.y, ob.width - 28.0f, ob.height, gishur_attach_idx_invalid(), 0U};
-                mzt_emit_text(ui, (uint32_t)(ID_SH_POP_OPT_BASE + oi), &ot, active_sel->options[oi].label,
-                              is_sel ? STYLE_SMALL_BOLD : STYLE_SMALL,
-                              (is_hi || is_hov) ? th->text_on_accent : th->text_primary, false, false, 0U);
-            }
-        }
-    } else {
+    {
         mzt_ext_mgr_hits_clear(ui);
         size_t ext_n = (ipc != NULL) ? ipc->extension_count : 0U;
         if (ext_n == 0U) ui->ext_mgr_selected = 0;

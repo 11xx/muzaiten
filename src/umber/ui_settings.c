@@ -11,11 +11,13 @@ typedef struct category {
     mzt_dialog_id dialog;
 } category;
 
+static const char layout_terms[] =
+    "layout skin preset queue focus compact menu bar navigation tabs status bar album column rating column";
+
 static const category pages[MZT_SETTINGS_PAGES] = {
     {"Appearance", "cover art light dark theme color scheme row height bar position truncate scroll", MZT_IMG_DISC, MZT_DLG_NONE},
     {"Library", "music directories scan exclude sources", MZT_IMG_NAV_LIBRARY, MZT_DLG_SOURCE_DIRS},
-    {"Playback", "volume repeat shuffle follow slice skin layout preset sidebar status menu tabs", MZT_IMG_PLAY, MZT_DLG_NONE},
-    {"Queue", "add append replace autoplay playlist mixes", MZT_IMG_NAV_QUEUE, MZT_DLG_NONE},
+    [MZT_SETTINGS_QUEUE] = {"Queue", "add append replace autoplay playlist mixes", MZT_IMG_NAV_QUEUE, MZT_DLG_NONE},
     {"Audio output", "device bit-perfect bit perfect alsa take over release delay", MZT_IMG_VOL_HIGH, MZT_DLG_PLAYBACK_PROFILE},
     {"Resume", "playback startup remember position", MZT_IMG_REPEAT, MZT_DLG_PLAYBACK_RESUME},
     {"Radio", "recommendations taste weights", MZT_IMG_RADIO, MZT_DLG_RADIO_CUSTOM},
@@ -23,7 +25,7 @@ static const category pages[MZT_SETTINGS_PAGES] = {
     {"Shortcuts", "keyboard keybindings focus order", MZT_IMG_KEY, MZT_DLG_KEYBINDINGS},
     {"Scrobbling", "history listens scrobblers server address last.fm listenbrainz offline threshold seconds backfill", MZT_IMG_NAV_HISTORY, MZT_DLG_NONE},
     {"Recovery", "directory backup checkpoint restore", MZT_IMG_FOLDER_OUTLINE, MZT_DLG_CHECKPOINT_RESTORE},
-    {"Panel order", "library panes arrangement", MZT_IMG_SORT, MZT_DLG_PANEL_ORDER},
+    {"Panel order", "library panes sidebar artist album grid tracks arrangement", MZT_IMG_SORT, MZT_DLG_PANEL_ORDER},
     {"Artwork cache", "cover art disk space budget", MZT_IMG_DISC, MZT_DLG_ARTWORK_CACHE},
     {"Audio analysis", "semantic search provider features", MZT_IMG_WAVE, MZT_DLG_AUDIO_ANALYSIS},
     {"Track info", "fields metadata separator alignment spacing", MZT_IMG_MUSIC_NOTE, MZT_DLG_TRACK_INFO_CFG},
@@ -31,8 +33,11 @@ static const category pages[MZT_SETTINGS_PAGES] = {
 
 enum {
     FIND = MZT_SETTINGS_FIND, CLOSE, SYSTEM, LIGHT, DARK, SHORTER, TALLER,
-    COVER, TOP, BOTTOM, SCROLL, TRUNCATE, RESET, APPLY, ITEMS_APPEND,
-    ITEMS_REPLACE, MIX_APPEND, MIX_REPLACE, AUTOPLAY, PREV_SOURCE, NEXT_SOURCE
+    COVER, TOP, BOTTOM, SCROLL, TRUNCATE, RESET, ITEMS_APPEND = 114,
+    ITEMS_REPLACE, MIX_APPEND, MIX_REPLACE, AUTOPLAY, PREV_SOURCE, NEXT_SOURCE,
+    STYLE_TAB, LAYOUT_TAB, PRESET_CLASSIC, PRESET_QUEUE, PRESET_COMPACT,
+    MENU_BAR, TAB_BAR, STATUS_BAR, ALBUM_COL, RATING_COL, SKIN_PREV, SKIN_NEXT,
+    TAB_LEFT, TAB_RIGHT
 };
 
 static gishur_box rect(float x, float y, float w, float h) {
@@ -51,7 +56,22 @@ static void surface(mzt_ui *ui, gishur_box b, uint32_t fill) {
 static bool hit(mzt_ui *ui, gishur_box b, const char *text, int action, bool selected) {
     mzt_settings_hub *h = &ui->hub;
     if (h->count >= (int)(sizeof(h->hits) / sizeof(h->hits[0]))) return false;
-    h->hits[h->count++] = (mzt_settings_hit){b, text, action, selected};
+    bool tab = action < MZT_SETTINGS_PAGES || action == STYLE_TAB || action == LAYOUT_TAB;
+    bool check = action == COVER || action == AUTOPLAY || (action >= MENU_BAR && action <= RATING_COL);
+    const char *name = text;
+    switch (action) {
+    case CLOSE: name = "Close"; break;
+    case SHORTER: name = "Decrease row height"; break;
+    case TALLER: name = "Increase row height"; break;
+    case PREV_SOURCE: name = "Previous Autoplay source"; break;
+    case NEXT_SOURCE: name = "Next Autoplay source"; break;
+    case SKIN_PREV: name = "Previous skin"; break;
+    case SKIN_NEXT: name = "Next skin"; break;
+    case TAB_LEFT: name = "Move current tab left"; break;
+    case TAB_RIGHT: name = "Move current tab right"; break;
+    default: break;
+    }
+    h->hits[h->count++] = (mzt_settings_hit){b, name, action, selected, tab, check};
     if (h->keyboard == action)
         mzt_emit_border_xywh(ui, ID_SH_ROOT, b.x - 2, b.y - 2, b.width + 4, b.height + 4, 7, 2, ui->theme->accent, 0U);
     return mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
@@ -79,14 +99,11 @@ static mzt_appearance appearance(const mzt_layout_config *cfg) {
 }
 
 void mzt_settings_begin(mzt_ui *ui) {
-    ui->hub = (mzt_settings_hub){.open = true, .page = MZT_SETTINGS_PLAYBACK, .pending = -1, .keyboard = -1};
+    ui->hub = (mzt_settings_hub){.open = true, .page = MZT_SETTINGS_APPEARANCE, .keyboard = -1};
 }
 
 void mzt_settings_open(mzt_ui *ui, SDL_Window *win) {
     mzt_ui_set_sheet(ui, MZT_SHEET_SETTINGS, win);
-    mzt_clear_settings_focus(ui);
-    ui->hub.page = MZT_SETTINGS_APPEARANCE;
-    ui->hub.initial = ui->hub.draft = appearance(&ui->layout);
     mzt_sync_text_input_mode(ui, win);
 }
 
@@ -98,7 +115,9 @@ bool mzt_settings_hosted(const mzt_ui *ui) {
 }
 
 static bool matches(int page, const char *q) {
-    return !q[0] || SDL_strcasestr(pages[page].title, q) || SDL_strcasestr(pages[page].keywords, q);
+    if (!pages[page].title) return false;
+    return !q[0] || SDL_strcasestr(pages[page].title, q) || SDL_strcasestr(pages[page].keywords, q) ||
+           (page == MZT_SETTINGS_APPEARANCE && SDL_strcasestr(layout_terms, q));
 }
 
 float mzt_settings_rail_width(float vw) {
@@ -133,7 +152,7 @@ void mzt_settings_rail(mzt_ui *ui, gishur_box body) {
               STYLE_SMALL, h->query[0] ? t->text_primary : t->text_secondary, false);
     y += filter.height + 8;
     float gap = short_view ? 0 : 10;
-    float row = fminf(41, floorf((body.y + body.height - y - 6 - gap * 2) / MZT_SETTINGS_PAGES));
+    float row = fminf(41, floorf((body.y + body.height - y - 6 - gap * 2) / (MZT_SETTINGS_PAGES - 1)));
     int shown = 0;
     for (int i = 0; i < MZT_SETTINGS_PAGES; ++i) {
         if (!matches(i, h->query)) continue;
@@ -149,7 +168,7 @@ void mzt_settings_rail(mzt_ui *ui, gishur_box body) {
         mzt_emit_image_xywh(ui, ID_SH_ROOT, pages[i].icon, x + 16, y + (row - 16) / 2, 16, 16, 0,
                             high ? t->accent : t->text_secondary, 0U);
         if (!compact)
-            label(ui, rect(x + 41, y, rw - 49, row), h->pending == i ? "Discard edits?" : pages[i].title,
+            label(ui, rect(x + 41, y, rw - 49, row), pages[i].title,
                   high ? STYLE_SMALL_BOLD : STYLE_SMALL, t->text_primary, false);
         y += row;
         ++shown;
@@ -201,6 +220,10 @@ static void preview_half(mzt_ui *ui, gishur_box b, bool dark, uint16_t clip) {
 static void scheme(mzt_ui *ui, gishur_box b, const char *title, int action, bool selected) {
     const mzt_theme *t = ui->theme;
     bool hover = hit(ui, b, title, action, selected);
+    if (b.height < 48) {
+        mzt_emit_kv_button(ui, ID_SH_ROOT, &b, title, false, selected, hover, 0U);
+        return;
+    }
     b.height -= 23;
     if (action == SYSTEM) {
         gishur_box half = b;
@@ -228,13 +251,84 @@ static void switch_pair(mzt_ui *ui, gishur_box row, const char *name, const char
     button(ui, rect(x + w + 4, y, w, 26), b, second_action, false, second);
 }
 
+static void appearance_tabs(mzt_ui *ui, gishur_box b) {
+    const mzt_theme *t = ui->theme;
+    mzt_emit_fill_xywh(ui, ID_SH_ROOT, b.x + 16, b.y + 70, b.width - 32, 1, 0, t->border_subtle, 0);
+    for (int n = 0; n < 2; ++n) {
+        gishur_box tab = rect(b.x + 16 + 88 * (float)n, b.y + 40, 86, 30);
+        bool selected = ui->hub.layout_tab == (n == 1);
+        const char *name = n ? "Layout" : "Display";
+        if (hit(ui, tab, name, n ? LAYOUT_TAB : STYLE_TAB, selected))
+            mzt_emit_fill(ui, ID_SH_ROOT, &tab, 5, t->row_hover, 0);
+        label(ui, tab, name, STYLE_SMALL_BOLD, selected ? t->accent : t->text_secondary, true);
+        if (selected)
+            mzt_emit_fill_xywh(ui, ID_SH_ROOT, tab.x, tab.y + 28, tab.width, 2, 1, t->accent, 0);
+    }
+}
+
+static bool column_visible(const mzt_layout_config *cfg, mzt_col_kind kind) {
+    int i = mzt_col_table_find_kind(&cfg->track_cols, kind);
+    return i >= 0 && cfg->track_cols.cols[i].visible;
+}
+
+static void layout_page(mzt_ui *ui, gishur_box b) {
+    const mzt_layout_config *cfg = &ui->layout;
+    const mzt_theme *t = ui->theme;
+    float x = b.x + 16, w = b.width - 32, y = b.y + 80;
+    float rh = fminf(49, floorf((b.height - 104) / 8));
+    float col = (w - 12) / 3;
+    if (b.height >= 530) {
+        label(ui, rect(x, y, w, 32), "Workspace preset", STYLE_SMALL_BOLD, t->text_primary, false);
+        y += 32;
+    }
+    for (int i = 0; i < 3; ++i) {
+        button(ui, rect(x + (float)i * (col + 6), y, col, fminf(34, rh)),
+               mzt_preset_label((mzt_preset)i), PRESET_CLASSIC + i, false, (int)cfg->preset == i);
+    }
+    y += rh + 6;
+    surface(ui, rect(x, y, w, 4 * rh), t->surface_content);
+    float bx = x + w - 82;
+    const char *skin = cfg->skin_name[0] && strcasecmp(cfg->skin_name, "classic") ? cfg->skin_name : "Classic";
+    label(ui, rect(x + 12, y, w - 104, rh), mzt_arena_ellipsize(ui, mzt_arena_printf(ui, "Skin    %s", skin),
+          w - 104, STYLE_SMALL_BOLD), STYLE_SMALL_BOLD, t->text_primary, false);
+    float h = fminf(28, rh - 2);
+    if (ui->hub.skin_count > 1) {
+        button(ui, rect(bx, y + (rh - h) / 2, 32, h), "‹", SKIN_PREV, false, false);
+        button(ui, rect(bx + 37, y + (rh - h) / 2, 32, h), "›", SKIN_NEXT, false, false);
+    }
+    toggle(ui, rect(x + 12, y + rh, w - 24, rh), "Menu bar", MENU_BAR, cfg->show_menu_bar);
+    toggle(ui, rect(x + 12, y + 2 * rh, w - 24, rh), "Navigation tabs", TAB_BAR, cfg->show_nav_bar);
+    toggle(ui, rect(x + 12, y + 3 * rh, w - 24, rh), "Status bar", STATUS_BAR, cfg->show_status_bar);
+    y += 4 * rh + 6;
+    if (b.height >= 565) {
+        label(ui, rect(x, y, w, 32), "Library tracks", STYLE_SMALL_BOLD, t->text_primary, false);
+        y += 32;
+    }
+    surface(ui, rect(x, y, w, 2 * rh), t->surface_content);
+    toggle(ui, rect(x + 12, y, w - 24, rh), "Album column", ALBUM_COL, column_visible(cfg, MZT_CK_ALBUM));
+    toggle(ui, rect(x + 12, y + rh, w - 24, rh), "Rating column", RATING_COL, column_visible(cfg, MZT_CK_RATING));
+    y += 2 * rh + 6;
+    if (cfg->show_nav_bar && !ui->hub.error[0]) {
+        label(ui, rect(x + 12, y, w - 105, rh), mzt_arena_printf(ui, "Move %s tab", mzt_view_label(ui->view)),
+              STYLE_SMALL_BOLD, t->text_primary, false);
+        for (int i = 0; i < MZT_NAV_TAB_COUNT; ++i) {
+            if (cfg->tab_order[i] != ui->view) continue;
+            if (i > 0) button(ui, rect(bx, y + (rh - h) / 2, 32, h), "←", TAB_LEFT, false, false);
+            if (i + 1 < MZT_NAV_TAB_COUNT)
+                button(ui, rect(bx + 37, y + (rh - h) / 2, 32, h), "→", TAB_RIGHT, false, false);
+        }
+    }
+}
+
 static void appearance_page(mzt_ui *ui, gishur_box b) {
     const mzt_theme *t = ui->theme;
-    const mzt_appearance *a = &ui->hub.draft;
+    const mzt_appearance current = appearance(&ui->layout);
+    const mzt_appearance *a = &current;
     float x = b.x + 16, w = b.width - 32;
-    float y = b.y + 43;
-    bool short_view = b.height < 510;
-    float thumb = fminf(114, fmaxf(54, (b.height - 264) / 3));
+    float y = b.y + 78;
+    bool short_view = b.height < 528;
+    float thumb = fminf(114, fmaxf(53, (b.height - 264) / 3));
+    if (b.height < 324) thumb = 28;
     float col = floorf((w - 24) / 3);
     if (!short_view) {
         label(ui, rect(x, y, w, 28), "Color scheme", STYLE_SMALL_BOLD, t->text_primary, false);
@@ -244,7 +338,7 @@ static void appearance_page(mzt_ui *ui, gishur_box b) {
     scheme(ui, rect(x + col + 12, y, col, thumb), "Light", LIGHT, a->theme == MZT_THEME_LIGHT);
     scheme(ui, rect(x + col * 2 + 24, y, col, thumb), "Dark", DARK, a->theme == MZT_THEME_DARK);
     y += thumb + 6;
-    float rh = short_view ? 33 : 46;
+    float rh = short_view ? fminf(33, fmaxf(28, (b.height - 163) / 4)) : 46;
     if (!short_view) {
         label(ui, rect(x, y, w, 30), "Library tracks", STYLE_SMALL_BOLD, t->text_primary, false);
         y += 30;
@@ -287,10 +381,8 @@ static void appearance_page(mzt_ui *ui, gishur_box b) {
     switch_pair(ui, rect(x + 12, y, w - 24, rh), w >= 400 ? "Player bar position" : "Player bar", "Top", "Bottom", TOP, BOTTOM, a->bottom);
     switch_pair(ui, rect(x + 12, y + rh, w - 24, rh), w >= 400 ? "Long text in Track Info" : "Long text",
                 "Scroll", "Truncate", SCROLL, TRUNCATE, !a->scroll);
-    y = b.y + b.height - 41;
-    button(ui, rect(x, y, 86, 29), "Reset", RESET, false, false);
-    button(ui, rect(x + w - 158, y, 74, 29), "Cancel", CLOSE, false, false);
-    button(ui, rect(x + w - 80, y, 80, 29), "Apply", APPLY, true, false);
+    if (b.height >= 310 && !ui->hub.error[0])
+        button(ui, rect(x, b.y + b.height - 39, 139, 28), "Reset appearance", RESET, false, false);
 }
 
 static int source_index(const mzt_ipc_state *st) {
@@ -366,49 +458,16 @@ void mzt_settings_emit(mzt_ui *ui, const mzt_ipc_state *st, float vw, float vh) 
     gishur_box b = mzt_settings_frame(ui, vw, vh);
     surface(ui, b, ui->theme->popup_bg);
     label(ui, rect(b.x + 16, b.y, b.width - 70, 43), pages[ui->hub.page].title, STYLE_TITLE, ui->theme->text_primary, false);
-    if (ui->hub.page != MZT_SETTINGS_APPEARANCE)
-        button(ui, rect(b.x + b.width - 40, b.y + 9, 26, 26), "×", CLOSE, false, false);
-    if (ui->hub.page == MZT_SETTINGS_APPEARANCE) appearance_page(ui, b);
-    else if (st) queue_page(ui, st, b);
-}
-
-static bool dirty(const mzt_ui *ui) {
-    const mzt_dialog_state *d = &ui->dlg;
-    switch (ui->hub.page) {
-    case MZT_SETTINGS_APPEARANCE: {
-        const mzt_appearance *a = &ui->hub.initial, *b = &ui->hub.draft;
-        return a->theme != b->theme || a->height != b->height || a->bottom != b->bottom ||
-               a->cover != b->cover || a->scroll != b->scroll;
-    }
-    case MZT_SETTINGS_ARTWORK: return d->art_budget_dirty;
-    case MZT_SETTINGS_TRACK_INFO: {
-        static const char *const align[] = {"top", "center", "bottom"};
-        const mzt_layout_config *c = &ui->layout;
-        return d->ti_line_spacing_draft != c->ti_line_spacing ||
-               d->ti_overflow_scroll_draft != c->ti_overflow_scroll ||
-               d->ti_line_justify != c->ti_line_justify || d->ti_item_spacing != c->ti_item_spacing ||
-               strcasecmp(d->ti_align_draft, c->ti_align) || strcasecmp(align[d->ti_vert_idx], c->ti_vert_align) ||
-               strcmp(p6_text_input_text(&d->inputs[0]), c->ti_separator) ||
-               memcmp(d->ti_field_order_draft, c->ti_field_order, sizeof(c->ti_field_order)) ||
-               memcmp(d->ti_field_visible_draft, c->ti_field_visible, sizeof(c->ti_field_visible)) ||
-               memcmp(d->ti_field_opacity, c->ti_field_opacity, sizeof(c->ti_field_opacity)) ||
-               memcmp(d->ti_field_size, c->ti_field_size, sizeof(c->ti_field_size)) ||
-               memcmp(d->ti_meta_order, c->ti_meta_order, sizeof(c->ti_meta_order)) ||
-               memcmp(d->ti_meta_visible, c->ti_meta_visible, sizeof(c->ti_meta_visible)) ||
-               memcmp(d->ti_meta_when, c->ti_meta_when, sizeof(c->ti_meta_when));
-    }
-    case MZT_SETTINGS_OUTPUT: return d->audio_draft_dirty;
-    case MZT_SETTINGS_RADIO: return d->radio_draft_dirty || d->shuffle_draft_dirty;
-    case MZT_SETTINGS_RESUME: return d->resume_draft_dirty;
-    case MZT_SETTINGS_SEARCH: return d->ranking_draft_dirty;
-    case MZT_SETTINGS_KEYS: return memcmp(&d->kb_draft, &ui->kb, sizeof(ui->kb)) != 0;
-    case MZT_SETTINGS_PANELS:
-        return memcmp(d->panel_order_draft, ui->layout.panel_order, sizeof(d->panel_order_draft)) ||
-               d->panel_vis_draft[0] != ui->layout.show_artist_sidebar ||
-               d->panel_vis_draft[1] != ui->layout.show_album_grid ||
-               d->panel_vis_draft[2] != ui->layout.show_tracks_pane ||
-               d->panel_vis_draft[3] != ui->layout.show_right_sidebar;
-    default: return false;
+    button(ui, rect(b.x + b.width - 40, b.y + 9, 26, 26), "×", CLOSE, false, false);
+    if (ui->hub.page == MZT_SETTINGS_APPEARANCE) {
+        appearance_tabs(ui, b);
+        if (ui->hub.layout_tab) layout_page(ui, b);
+        else appearance_page(ui, b);
+    } else if (st) queue_page(ui, st, b);
+    if (ui->hub.error[0]) {
+        gishur_box err = rect(b.x + 12, b.y + b.height - 43, b.width - 24, 37);
+        surface(ui, err, ui->theme->surface_content);
+        label(ui, err, ui->hub.error, STYLE_SMALL_BOLD, ui->theme->status_warn, true);
     }
 }
 
@@ -416,18 +475,18 @@ static void select_page(mzt_ui *ui, int index, mzt_ipc *ipc, SDL_Window *win) {
     mzt_settings_hub *h = &ui->hub;
     bool history = index == MZT_SETTINGS_SCROBBLING &&
                    (SDL_strcasestr(h->query, "history") || SDL_strcasestr(h->query, "listens"));
+    bool layout_tab = h->layout_tab;
+    if (index == MZT_SETTINGS_APPEARANCE && h->query[0])
+        layout_tab = SDL_strcasestr(layout_terms, h->query) && !SDL_strcasestr(pages[index].keywords, h->query);
     h->searching = false;
     h->keyboard = -1;
     h->query[0] = '\0';
     mzt_sync_text_input_mode(ui, win);
     if (index == (int)h->page) {
         if (history) ui->history_modal_subtab = 0;
-        h->pending = -1;
-        return;
-    }
-    if (h->pending != index && dirty(ui)) {
-        h->pending = index;
-        mzt_ui_set_notice(ui, "Select the category again to discard unsaved changes.");
+        if (layout_tab && index == MZT_SETTINGS_APPEARANCE)
+            h->skin_count = mzt_ui_list_skins(ui, h->skins, 32);
+        h->layout_tab = layout_tab;
         return;
     }
     bool was_history = ui->active_modal == MZT_MODAL_SCROBBLING;
@@ -447,29 +506,17 @@ static void select_page(mzt_ui *ui, int index, mzt_ipc *ipc, SDL_Window *win) {
         mzt_ui_sync_history(ui, ipc, mzt_now_ms());
     } else {
         mzt_ui_set_sheet(ui, MZT_SHEET_SETTINGS, win);
-        if (index != MZT_SETTINGS_PLAYBACK) mzt_clear_settings_focus(ui);
     }
-    *h = (mzt_settings_hub){.open = true, .page = (mzt_settings_page)index, .pending = -1, .keyboard = -1};
-    h->initial = h->draft = appearance(&ui->layout);
+    *h = (mzt_settings_hub){.open = true, .page = (mzt_settings_page)index, .layout_tab = layout_tab, .keyboard = -1};
+    if (layout_tab && index == MZT_SETTINGS_APPEARANCE)
+        h->skin_count = mzt_ui_list_skins(ui, h->skins, 32);
     mzt_sync_text_input_mode(ui, win);
 }
 
-static void apply_appearance(mzt_ui *ui) {
-    mzt_appearance a = ui->hub.draft;
-    mzt_layout_config *cfg = &ui->layout;
-    mzt_ui_set_theme(ui, a.theme);
-    cfg->tracks_row_height = a.height;
-    ui->bottom_bar_toggle.checked = cfg->player_bar_bottom = a.bottom;
-    cfg->ti_overflow_scroll = a.scroll;
-    int ci = mzt_col_table_find_kind(&cfg->track_cols, MZT_CK_COVER);
-    if (ci >= 0 && a.cover != cfg->track_cols.cols[ci].visible) {
-        cfg->track_cols.cols[ci].visible = a.cover;
-        if (cfg->tracks_art_mode == MZT_ART_INLINE && a.cover) cfg->tracks_art_mode = MZT_ART_BOTH;
-        else if (cfg->tracks_art_mode == MZT_ART_BOTH && !a.cover) cfg->tracks_art_mode = MZT_ART_INLINE;
-    }
-}
-
 static int next_result(const mzt_settings_hub *h, int step) {
+    if (h->result < 0 && h->query[0])
+        for (int k = 0; k < MZT_SETTINGS_PAGES; ++k)
+            if (pages[k].title && !strcasecmp(pages[k].title, h->query)) return k;
     int i = h->result;
     for (int k = 0; k < MZT_SETTINGS_PAGES; ++k) {
         i = (i + MZT_SETTINGS_PAGES + step) % MZT_SETTINGS_PAGES;
@@ -478,15 +525,88 @@ static int next_result(const mzt_settings_hub *h, int step) {
     return -1;
 }
 
+static void set_column(mzt_layout_config *cfg, mzt_col_kind kind, bool visible) {
+    int index = mzt_col_table_find_kind(&cfg->track_cols, kind);
+    if (index < 0) return;
+    cfg->track_cols.cols[index].visible = visible;
+    if (kind != MZT_CK_COVER) return;
+    if (cfg->tracks_art_mode == MZT_ART_INLINE && visible) cfg->tracks_art_mode = MZT_ART_BOTH;
+    else if (cfg->tracks_art_mode == MZT_ART_BOTH && !visible) cfg->tracks_art_mode = MZT_ART_INLINE;
+}
+
+static bool switch_skin(mzt_ui *ui, int step) {
+    mzt_settings_hub *h = &ui->hub;
+    int n = (int)h->skin_count;
+    if (n < 2) return false;
+    int i = 0;
+    while (i < n && strcasecmp(h->skins[i], ui->layout.skin_name)) ++i;
+    char saved[64];
+    snprintf(saved, sizeof(saved), "%s", ui->layout.skin_name);
+    if (mzt_ui_load_skin_name(ui, h->skins[(i + n + step) % n], h->error, sizeof(h->error)) &&
+        mzt_ui_persist_workspace_runtime(ui)) return true;
+    (void)mzt_ui_load_skin_name(ui, saved, NULL, 0);
+    if (!h->error[0]) snprintf(h->error, sizeof(h->error), "Could not save this skin.");
+    return false;
+}
+
+static bool change_appearance(mzt_ui *ui, int action) {
+    const mzt_layout_config saved = ui->layout;
+    mzt_layout_config *cfg = &ui->layout;
+    switch (action) {
+    case SYSTEM: cfg->theme = MZT_THEME_SYSTEM; break;
+    case LIGHT: cfg->theme = MZT_THEME_LIGHT; break;
+    case DARK: cfg->theme = MZT_THEME_DARK; break;
+    case SHORTER: if (cfg->tracks_row_height > 18) --cfg->tracks_row_height; break;
+    case TALLER: if (cfg->tracks_row_height < 48) ++cfg->tracks_row_height; break;
+    case COVER: set_column(cfg, MZT_CK_COVER, !column_visible(cfg, MZT_CK_COVER)); break;
+    case TOP: case BOTTOM: cfg->player_bar_bottom = action == BOTTOM; break;
+    case SCROLL: case TRUNCATE: cfg->ti_overflow_scroll = action == SCROLL; break;
+    case RESET: {
+        mzt_layout_config defaults;
+        mzt_layout_apply_preset(&defaults, MZT_PRESET_CLASSIC);
+        cfg->theme = defaults.theme;
+        cfg->tracks_row_height = defaults.tracks_row_height;
+        cfg->player_bar_bottom = defaults.player_bar_bottom;
+        cfg->ti_overflow_scroll = defaults.ti_overflow_scroll;
+        set_column(cfg, MZT_CK_COVER, column_visible(&defaults, MZT_CK_COVER));
+        break;
+    }
+    case MENU_BAR: cfg->show_menu_bar = !cfg->show_menu_bar; break;
+    case TAB_BAR: cfg->show_nav_bar = !cfg->show_nav_bar; break;
+    case STATUS_BAR: cfg->show_status_bar = !cfg->show_status_bar; break;
+    case ALBUM_COL: set_column(cfg, MZT_CK_ALBUM, !column_visible(cfg, MZT_CK_ALBUM)); break;
+    case RATING_COL: set_column(cfg, MZT_CK_RATING, !column_visible(cfg, MZT_CK_RATING)); break;
+    case SKIN_PREV: case SKIN_NEXT: return switch_skin(ui, action == SKIN_NEXT ? 1 : -1);
+    case TAB_LEFT: case TAB_RIGHT:
+        if (!mzt_layout_move_tab(cfg, ui->view, action == TAB_LEFT ? -1 : 1)) return false;
+        break;
+    case PRESET_CLASSIC: case PRESET_QUEUE: case PRESET_COMPACT:
+        mzt_layout_apply_preset(cfg, (mzt_preset)(action - PRESET_CLASSIC));
+        cfg->theme = saved.theme;
+        memcpy(cfg->skin_name, saved.skin_name, sizeof(cfg->skin_name));
+        break;
+    default: return false;
+    }
+    if (!memcmp(&saved, cfg, sizeof(saved))) return true;
+    if (!mzt_ui_persist_workspace_runtime(ui)) {
+        ui->layout = saved;
+        snprintf(ui->hub.error, sizeof(ui->hub.error), "Could not save appearance. Check the workspace folder.");
+        return false;
+    }
+    if (cfg->theme != saved.theme) mzt_ui_set_theme(ui, cfg->theme);
+    ui->allow_legacy_overflow = false;
+    return true;
+}
+
 bool mzt_settings_activate(mzt_ui *ui, int action, mzt_ipc *ipc, SDL_Window *win) {
     mzt_settings_hub *h = &ui->hub;
     if (!mzt_settings_hosted(ui) || action < 0) return false;
     if (action < MZT_SETTINGS_PAGES) {
+        if (!pages[action].title) return false;
         select_page(ui, action, ipc, win);
         return true;
     }
-    h->pending = -1;
-    mzt_appearance *a = &h->draft;
+    h->error[0] = '\0';
     const mzt_ipc_state *st = ipc ? mzt_ipc_get_state(ipc) : NULL;
     switch (action) {
     case FIND:
@@ -500,31 +620,10 @@ bool mzt_settings_activate(mzt_ui *ui, int action, mzt_ipc *ipc, SDL_Window *win
         mzt_sync_text_input_mode(ui, win);
         break;
     case CLOSE: mzt_ui_set_sheet(ui, MZT_SHEET_NONE, win); break;
-    case SYSTEM: a->theme = MZT_THEME_SYSTEM; break;
-    case LIGHT: a->theme = MZT_THEME_LIGHT; break;
-    case DARK: a->theme = MZT_THEME_DARK; break;
-    case SHORTER: if (a->height > 18) --a->height; break;
-    case TALLER: if (a->height < 48) ++a->height; break;
-    case COVER: a->cover = !a->cover; break;
-    case TOP: case BOTTOM: a->bottom = action == BOTTOM; break;
-    case SCROLL: case TRUNCATE: a->scroll = action == SCROLL; break;
-    case RESET: {
-        mzt_layout_config defaults = {0};
-        mzt_layout_apply_preset(&defaults, MZT_PRESET_CLASSIC);
-        *a = appearance(&defaults);
-        break;
-    }
-    case APPLY:
-        apply_appearance(ui);
-        if (!mzt_ui_persist_workspace_runtime(ui)) {
-            mzt_appearance draft = h->draft;
-            h->draft = h->initial;
-            apply_appearance(ui);
-            h->draft = draft;
-            mzt_ui_set_notice(ui, "Could not save the appearance settings.");
-            break;
-        }
-        mzt_ui_set_sheet(ui, MZT_SHEET_NONE, win);
+    case STYLE_TAB: case LAYOUT_TAB:
+        h->layout_tab = action == LAYOUT_TAB;
+        if (h->layout_tab) h->skin_count = mzt_ui_list_skins(ui, h->skins, 32);
+        h->count = 0;
         break;
     case ITEMS_APPEND: case ITEMS_REPLACE:
         return mzt_ipc_queue_play_config_set(ipc, action == ITEMS_APPEND ? "append" : "replace", NULL);
@@ -537,7 +636,7 @@ bool mzt_settings_activate(mzt_ui *ui, int action, mzt_ipc *ipc, SDL_Window *win
         int i = (source_index(st) + n + (action == PREV_SOURCE ? -1 : 1)) % n;
         return mzt_ipc_set_autoplay_source(ipc, st->queue_autoplay_sources[i].id);
     }
-    default: return false;
+    default: return change_appearance(ui, action);
     }
     return true;
 }
@@ -550,8 +649,10 @@ static void finish_find(mzt_ui *ui, SDL_Window *win) {
 
 bool mzt_settings_handle(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Window *win) {
     mzt_settings_hub *h = &ui->hub;
-    if (!mzt_settings_hosted(ui) || ui->dlg.kb_capturing || ui->dlg.combo.open ||
-        ui->hist_dest_popover_open || ui->repeat_select.expanded || ui->shuffle_select.expanded) return false;
+    if (!mzt_settings_hosted(ui) || ui->dlg.combo.open ||
+        (ui->dlg.active == MZT_DLG_KEYBINDINGS &&
+         (ui->dlg.kb_capturing || ui->dlg.kb_find_key_mode || ui->dlg.kb_conflict_idx >= 0)) ||
+        ui->hist_dest_popover_open) return false;
     bool custom = h->page == MZT_SETTINGS_APPEARANCE || h->page == MZT_SETTINGS_QUEUE;
     if (ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
         float x = ev->button.x, y = ev->button.y;
@@ -566,13 +667,11 @@ bool mzt_settings_handle(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             }
         }
         if (h->searching) finish_find(ui, win);
-        h->pending = -1;
         if (mzt_point_in_box(x, y, &h->rail)) return true;
-        if (custom && !mzt_point_in_box(x, y, &h->body)) mzt_ui_set_sheet(ui, MZT_SHEET_NONE, win);
+        if (custom && ev->button.button == SDL_BUTTON_LEFT && !mzt_point_in_box(x, y, &h->body))
+            mzt_ui_set_sheet(ui, MZT_SHEET_NONE, win);
         return custom;
     }
-    if (ev->type == SDL_EVENT_TEXT_INPUT || (ev->type == SDL_EVENT_KEY_DOWN && ev->key.key != SDLK_TAB))
-        h->pending = -1;
     if (h->searching && ev->type == SDL_EVENT_TEXT_INPUT) {
         size_t len = strlen(h->query);
         if (strlen(ev->text.text) < sizeof(h->query) - len) strcpy(h->query + len, ev->text.text);
@@ -586,7 +685,9 @@ bool mzt_settings_handle(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
     if ((ev->key.mod & SDL_KMOD_CTRL) && key == SDLK_F)
         return mzt_settings_activate(ui, FIND, ipc, win);
     if ((ev->key.mod & SDL_KMOD_CTRL) && key == SDLK_TAB) {
-        select_page(ui, ((int)h->page + step + MZT_SETTINGS_PAGES) % MZT_SETTINGS_PAGES, ipc, win);
+        finish_find(ui, win);
+        h->result = (int)h->page;
+        select_page(ui, next_result(h, step), ipc, win);
         return true;
     }
     if (h->searching) {

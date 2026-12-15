@@ -164,9 +164,9 @@ static void test_settings_sheet_pins(void) {
     fixture_init(&fx, "pins-settings");
 
     mzt_ui_set_sheet(fx.ui, MZT_SHEET_SETTINGS, fx.win);
-    mzt_set_settings_focus_slot(fx.ui, 0, fx.win);
+    assert(mzt_settings_activate(fx.ui, MZT_SETTINGS_FIND, NULL, fx.win));
     assert(fx.ui->active_sheet == MZT_SHEET_SETTINGS);
-    assert(fx.ui->volume_numeric.focused);
+    assert(fx.ui->hub.searching);
     assert(SDL_TextInputActive(fx.win));
     assert(mzt_ui_overlay_active(fx.ui));
     assert(!mzt_ui_surface_is_sensitive(fx.ui));
@@ -184,7 +184,9 @@ static void test_settings_sheet_pins(void) {
     assert(!file_exists(fx.pins_json));
 
     gishur_box dark_btn = {0};
-    assert(mzt_ui_pin_find_box(fx.ui, ID_SH_THEME_DARK, &dark_btn));
+    for (int i = 0; i < fx.ui->hub.count; i++)
+        if (!strcmp(fx.ui->hub.hits[i].label, "Dark")) dark_btn = fx.ui->hub.hits[i].box;
+    assert(dark_btn.width > 0);
     float cx = dark_btn.x + dark_btn.width * 0.5f;
     float cy = dark_btn.y + dark_btn.height * 0.5f;
 
@@ -202,9 +204,10 @@ static void test_settings_sheet_pins(void) {
     assert(umber_studio_pins_open_index(pins) == 0);
     const umber_studio_pin *p0 = umber_studio_pins_get(pins, 0);
     assert(p0 != NULL);
-    assert(strcmp(p0->view, "settings") == 0);
-    assert(p0->node_id == (uint64_t)ID_SH_THEME_DARK);
-    assert(strcmp(p0->node_label, "settings.theme_dark") == 0);
+    assert(strcmp(p0->view, "settings.appearance") == 0);
+    uint64_t dark_id = p0->node_id;
+    assert(dark_id != 0);
+    assert(strcmp(p0->node_label, "settings.Dark") == 0);
 
     assert(mzt_studio_bridge_process_pending_shot(fx.studio, fx.ui, fx.rnd, &uf));
     assert(file_exists(fx.pins_json));
@@ -213,7 +216,7 @@ static void test_settings_sheet_pins(void) {
     SDL_Event tab = make_key_event(fx.win_id, SDL_EVENT_KEY_DOWN, SDLK_TAB, SDL_KMOD_NONE, false);
     (void)dispatch_event(&fx, &uf, &tab, 1280, 720, &consumed);
     assert(consumed);
-    assert(fx.ui->volume_numeric.focused);
+    assert(fx.ui->hub.searching);
 
     SDL_Event note = make_text_event(fx.win_id, "Dark theme chip spacing");
     assert(dispatch_event(&fx, &uf, &note, 1280, 720, &consumed) && consumed);
@@ -224,7 +227,7 @@ static void test_settings_sheet_pins(void) {
 
     build_frame(&fx, 1440, 900, &uf);
     gishur_box dark_resized = {0};
-    assert(mzt_ui_pin_find_box(fx.ui, ID_SH_THEME_DARK, &dark_resized));
+    assert(mzt_ui_pin_find_box(fx.ui, dark_id, &dark_resized));
     const umber_studio_pin *after = umber_studio_pins_get(pins, 0);
     assert(after->resolved != 0);
     assert(after->resolved_x >= dark_resized.x && after->resolved_x <= dark_resized.x + dark_resized.width);
@@ -234,7 +237,7 @@ static void test_settings_sheet_pins(void) {
     assert(dispatch_event(&fx, &uf, &esc, 1440, 900, &consumed) && consumed);
     assert(!mzt_studio_bridge_pins_visible(fx.studio));
     assert(fx.ui->active_sheet == MZT_SHEET_SETTINGS);
-    assert(fx.ui->volume_numeric.focused);
+    assert(fx.ui->hub.searching);
     assert(SDL_TextInputActive(fx.win));
 
     mzt_ui_set_sheet(fx.ui, MZT_SHEET_NONE, fx.win);

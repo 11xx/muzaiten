@@ -167,12 +167,6 @@ static bool focus_entry(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, const char *i
         }
         return pane->thresh_field == field && pane->thresh_input.focused;
     }
-    if (ui->active_sheet == MZT_SHEET_SETTINGS) {
-        int slot = !strcmp(id, "settings/volume") ? 0 : !strcmp(id, "settings/slice") ? 1 : -1;
-        if (slot < 0 || ui->repeat_select.expanded || ui->shuffle_select.expanded) return false;
-        if (set_focus && mzt_current_settings_focus_slot(ui) != slot) mzt_set_settings_focus_slot(ui, slot, win);
-        return mzt_current_settings_focus_slot(ui) == slot;
-    }
     int filter;
     p6_text_input *input = editor(ui, id, &filter);
     if (!input) return false;
