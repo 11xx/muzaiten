@@ -34,7 +34,7 @@ for arg in "${link[@]}"; do
 done
 for fixture in test_umber_access test_umber_access_actions test_umber_artwork test_umber_queue_paging \
                test_umber_catalogue_scroll test_umber_catalogue_cache test_umber_observed_drawer test_umber_savedplay \
-               test_umber_panel_traversal test_umber_player_dialogs test_umber_audio_dialog \
+               test_umber_panel_traversal test_umber_live_view test_umber_player_dialogs test_umber_audio_dialog \
                test_umber_pins test_umber_radio_editors test_umber_import_dialog test_umber_dialog_frame \
                test_umber_classic_editors test_umber_playlist_dialogs test_umber_scrobble_threshold_ipc; do
     cc -std=c11 -D_XOPEN_SOURCE=700 "${features[@]}" -Wall -Wextra -Werror \

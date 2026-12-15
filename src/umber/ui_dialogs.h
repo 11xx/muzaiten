@@ -300,7 +300,6 @@ typedef struct mzt_dialog_state {
     int kb_tab; /* 0=Navigation, 1=Queue, 2=Library, 3=Explorer, 4=Search, 5=Playlists, 6=Global */
     int kb_selected_action;
     bool kb_capturing;
-    mzt_keybinds kb_draft;
     mzt_key_seq kb_capture;
     bool kb_chord;
     bool kb_reset_pending;

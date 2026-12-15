@@ -1364,7 +1364,6 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
         d->kb_chord = false;
         mzt_kb_cancel_chord(&ui->kb);
         ui->kb.chord_scope = MZT_KB_SCOPE_NAVIGATION;
-        d->kb_draft = ui->kb;
         d->kb_capture = (mzt_key_seq){0};
         d->kb_conflict_idx = -1;
         d->kb_reset_pending = false;
@@ -9429,7 +9428,6 @@ static bool dlg_kb_commit(mzt_ui *ui, const mzt_keybinds *next) {
         return false;
     }
     ui->kb = clean;
-    d->kb_draft = ui->kb;
     d->notice[0] = '\0';
     d->notice_is_error = false;
     return true;

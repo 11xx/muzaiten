@@ -289,14 +289,14 @@ int main(void) {
             check_dialog_frame_invariants((mzt_dialog_id)id, 1280, 800);
             check_dialog_frame_invariants((mzt_dialog_id)id, 420, 340);
         }
-        check_footer_pair_alignment(MZT_DLG_PLAYBACK_PROFILE, "Cancel", "Apply");
+        check_live_footer(MZT_DLG_PLAYBACK_PROFILE);
         check_footer_pair_alignment(MZT_DLG_STOP_AFTER, "Cancel", "Stop after 60 minutes");
-        check_footer_pair_alignment(MZT_DLG_PANEL_ORDER, "Cancel", "OK");
+        check_live_footer(MZT_DLG_PANEL_ORDER);
         check_footer_pair_alignment(MZT_DLG_ARTWORK_CACHE, "Cancel", "OK");
-        check_footer_pair_alignment(MZT_DLG_KEYBINDINGS, "Cancel", "Save");
+        check_live_footer(MZT_DLG_KEYBINDINGS);
         check_live_footer(MZT_DLG_PLAYLIST_METADATA);
-        check_footer_pair_alignment(MZT_DLG_TRACK_INFO_CFG, "Cancel", "OK");
-        check_footer_pair_alignment(MZT_DLG_RANKING, "Cancel", "Save");
+        check_live_footer(MZT_DLG_TRACK_INFO_CFG);
+        check_live_footer(MZT_DLG_RANKING);
         check_footer_pair_alignment(MZT_DLG_RADIO_CUSTOM, "Close", "Apply");
         check_footer_pair_alignment(MZT_DLG_PLAYLIST_IMPORT, "Cancel", "Import");
         check_scrobbler_confirm_safety();

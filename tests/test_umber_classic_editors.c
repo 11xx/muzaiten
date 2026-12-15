@@ -315,7 +315,7 @@ static void test_ranking_dir_and_validation(void) {
     click_hit(MZT_DHIT_COMBO, "Relevance");
     send_key(SDLK_DOWN, SDL_KMOD_NONE);
     send_key(SDLK_DOWN, SDL_KMOD_NONE);
-    send_key(SDLK_DOWN, SDL_KMOD_NONE);
+    CHECK(!strcmp(ui->dlg.combo.labels[ui->dlg.combo.selected_idx], "Preferred directory"));
     send_key(SDLK_RETURN, SDL_KMOD_NONE);
     build_and_check(1280, 800, &frame, true);
     click_hit(MZT_DHIT_BTN, "Add criterion");
@@ -606,7 +606,6 @@ static void test_keybindings_write_failure(void) {
     click_hit(MZT_DHIT_TOGGLE, "Show keyboard hints in File explorer");
     CHECK(ui->dlg.active == MZT_DLG_KEYBINDINGS);
     CHECK(ui->kb.explorer_show_hints == hints_before_fail);
-    CHECK(ui->dlg.kb_draft.explorer_show_hints == hints_before_fail);
     CHECK(ui->dlg.notice_is_error && strstr(ui->dlg.notice, "Could not save keybindings.dsl") != NULL);
     build_and_check(1280, 800, &frame, true);
     CHECK(frame_has_text(&frame, "Could not save keybindings.dsl"));
@@ -674,7 +673,6 @@ static void test_keybindings_editor(void) {
     click_hit(MZT_DHIT_TOGGLE, "Show keyboard hints in File explorer");
     CHECK(ui->dlg.active == MZT_DLG_KEYBINDINGS);
     CHECK(ui->kb.explorer_show_hints == !before_hints);
-    CHECK(ui->dlg.kb_draft.explorer_show_hints == ui->kb.explorer_show_hints);
 
     build_and_check(1280, 800, &frame, true);
     click_hit(MZT_DHIT_COMBO, "Vim-style (j/k/h/l)");

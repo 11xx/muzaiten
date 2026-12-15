@@ -213,7 +213,7 @@ int main(void) {
     assert(!frame_has_em_dash(&panel_frame));
     assert(tree_has_label_substr(ptree, "label", "follows visible Panel Order"));
     activate_label(ui, ipc, "button", "Move down");
-    activate_label(ui, ipc, "button", "OK");
+    activate_label(ui, ipc, "button", "Close");
     assert(ui->dlg.active == MZT_DLG_NONE);
     assert(ui->layout.panel_order[0] == MZT_LP_ALBUMS && ui->layout.panel_order[1] == MZT_LP_ARTISTS);
     assert(!mzt_kb_has_explicit_focus_order(&ui->kb));
@@ -301,7 +301,6 @@ int main(void) {
     assert(ui->dlg.active == MZT_DLG_KEYBINDINGS);
     assert(ui->dlg.notice_is_error && strstr(ui->dlg.notice, "Queue"));
     assert(!mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_NAVIGATION, "open_queue"));
-    assert(!mzt_kb_action_is_customized(&ui->dlg.kb_draft, MZT_KB_SCOPE_NAVIGATION, "open_queue"));
     assert(ui->view == MZT_VIEW_LIBRARY && ui->lib_focus_panel == MZT_LP_TRACKS);
     activate_label(ui, ipc, "button", "Close");
     assert(ui->dlg.active == MZT_DLG_NONE);
@@ -408,7 +407,7 @@ int main(void) {
     assert(!frame_has_em_dash(&panel_frame));
     assert(tree_has_label_substr(ptree, "label", "Overridden by Keybindings focus-order"));
     assert(tree_has_label_substr(ptree, "label", "Artists, Albums, Tracks, Queue"));
-    activate_label(ui, ipc, "button", "OK");
+    activate_label(ui, ipc, "button", "Close");
     assert(mzt_kb_has_explicit_focus_order(&ui->kb));
     char *dsl_after_panel = read_file_text(ui->keybinds_path);
     assert(strstr(dsl_after_panel, "focus-order artists albums tracks queue") != NULL);
@@ -461,7 +460,7 @@ int main(void) {
     assert(!frame_has_em_dash(&panel_frame));
     assert(tree_has_label_substr(ptree, "label", "follows visible Panel Order"));
     assert(!tree_has_label_substr(ptree, "label", "Overridden by Keybindings"));
-    activate_label(ui, ipc, "button", "Cancel");
+    activate_label(ui, ipc, "button", "Close");
 
     /* 6. Legacy state.sqlite JSON migration distinguishes explicit mainPanel.focusOrder from absent order,
      * and hand-edited `focus-order auto` parses back to automatic. */
