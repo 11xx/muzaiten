@@ -226,6 +226,7 @@ public:
 
     void clearEvents() { m_events.clear(); }
     const QVector<QJsonObject> &events() const { return m_events; }
+    qsizetype lastReplyBytes() const { return m_lastReplyBytes; }
 
     void flush() { m_socket.flush(); }
 
@@ -237,11 +238,13 @@ public:
             m_buf += m_socket.readAll();
             qsizetype nl = -1;
             while (replies.size() < expectedCount && (nl = m_buf.indexOf('\n')) >= 0) {
+                const qsizetype frameBytes = nl + 1;
                 const QByteArray line = m_buf.left(nl).trimmed();
-                m_buf.remove(0, nl + 1);
+                m_buf.remove(0, frameBytes);
                 if (line.isEmpty()) continue;
                 const QJsonObject obj = QJsonDocument::fromJson(line).object();
                 if (obj.contains(QStringLiteral("ok"))) {
+                    m_lastReplyBytes = frameBytes;
                     replies.push_back(obj);
                 } else {
                     m_events.push_back(obj);
@@ -290,6 +293,7 @@ private:
     QLocalSocket m_socket;
     QByteArray m_buf;
     QVector<QJsonObject> m_events;
+    qsizetype m_lastReplyBytes = 0;
 };
 
 bool writeSelectedCoreFixture(const AppPaths::Profile &profile,
@@ -941,6 +945,7 @@ private slots:
     void extensionArtworkItemFetchSelfHealCatalogueSubjectAndCacheClear_data();
     void extensionArtworkItemFetchSelfHealCatalogueSubjectAndCacheClear();
     void artworkCacheClearToleratesUnknownMethod();
+    void largeCommentPlaylistPagingAndRestartPreservation();
 };
 
 void RuntimeIpcV2Test::umberActorsAcrossDedupExpiry()
@@ -12537,6 +12542,374 @@ for raw in sys.stdin:
     admin.close();
     runtime.shutdown();
     QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+}
+
+void RuntimeIpcV2Test::largeCommentPlaylistPagingAndRestartPreservation()
+{
+    using namespace Qt::StringLiterals;
+
+    constexpr qsizetype kIpcHardCap = 4 * 1024 * 1024;
+    constexpr qsizetype kPageCap = 2 * 1024 * 1024;
+    constexpr int kCount = 36;
+    constexpr qsizetype kCommentBytes = 65536;
+
+    // Build exact 65,536-byte UTF-8 comments packed with JSON-escaped chars (", \, \n, \t)
+    // so each comment expands to ~128 KiB on the wire: 36 entries stay ~2.25 MiB raw UTF-8
+    // yet exceed 4.5 MiB once JSON-encoded, proving byte-budgeted paging counts encoded bytes.
+    const auto makeEscaped64KiBComment = [](const QByteArray &tag) -> QString {
+        QByteArray utf8 = QByteArrayLiteral("\xe2\x99\xaa ") + tag + QByteArrayLiteral(" \"\\\n\t");
+        const QByteArray unit = QByteArrayLiteral("\"\\\n\t");
+        while (utf8.size() + unit.size() <= kCommentBytes) {
+            utf8.append(unit);
+        }
+        while (utf8.size() < kCommentBytes) {
+            utf8.append('"');
+        }
+        return QString::fromUtf8(utf8);
+    };
+
+    const auto readAllPlaylistSummaries = [](JsonIpcClient &client, int expectedTotal,
+                                             int &pageCountOut, qint64 &revisionOut) -> QVector<QJsonObject> {
+        QVector<QJsonObject> out;
+        int offset = 0;
+        pageCountOut = 0;
+        revisionOut = -1;
+        while (true) {
+            const QJsonObject args = offset == 0
+                ? QJsonObject{}
+                : QJsonObject{{u"offset"_s, offset}, {u"limit"_s, 0}};
+            const QJsonObject rep = client.request(u"playlists-list"_s, args, 15000);
+            if (!rep.value(u"ok"_s).toBool()) return {};
+            const qsizetype wireBytes = client.lastReplyBytes();
+            if (wireBytes <= 0 || wireBytes > kPageCap || wireBytes >= kIpcHardCap) return {};
+            const qint64 rev = rep.value(u"revision"_s).toInteger(-1);
+            if (revisionOut < 0) revisionOut = rev;
+            else if (rev != revisionOut) return {};
+            if (rep.value(u"offset"_s).toInt(-1) != offset) return {};
+            if (rep.value(u"total_count"_s).toInt(-1) != expectedTotal) return {};
+            const QJsonArray batch = rep.value(u"playlists"_s).toArray();
+            if (batch.isEmpty() && rep.value(u"has_more"_s).toBool()) return {};
+            for (const QJsonValue &v : batch) out.push_back(v.toObject());
+            ++pageCountOut;
+            offset += static_cast<int>(batch.size());
+            if (!rep.value(u"has_more"_s).toBool()) break;
+            if (pageCountOut > expectedTotal + 1) return {};
+        }
+        return out;
+    };
+
+    const auto readAllPlaylistTracks = [](JsonIpcClient &client, const QJsonObject &target,
+                                          int expectedTotal, int &pageCountOut,
+                                          qint64 &revisionOut, QString &basisOut,
+                                          QJsonObject &playlistOut) -> QVector<QJsonObject> {
+        QVector<QJsonObject> out;
+        int offset = 0;
+        pageCountOut = 0;
+        revisionOut = -1;
+        basisOut.clear();
+        playlistOut = {};
+        while (true) {
+            QJsonObject args = target;
+            args.insert(u"offset"_s, offset);
+            args.insert(u"limit"_s, 0);
+            const QJsonObject rep = client.request(u"playlist-tracks"_s, args, 15000);
+            if (!rep.value(u"ok"_s).toBool()) return {};
+            const qsizetype wireBytes = client.lastReplyBytes();
+            if (wireBytes <= 0 || wireBytes > kPageCap || wireBytes >= kIpcHardCap) return {};
+            const qint64 rev = rep.value(u"revision"_s).toInteger(-1);
+            const QString basis = rep.value(u"playlist_basis"_s).toString();
+            const QJsonObject plObj = rep.value(u"playlist"_s).toObject();
+            if (basis.size() != 64) return {};
+            if (revisionOut < 0) {
+                revisionOut = rev;
+                basisOut = basis;
+                playlistOut = plObj;
+            } else {
+                if (rev != revisionOut || basis != basisOut) return {};
+                if (plObj.value(u"id"_s).toInteger(-1) != playlistOut.value(u"id"_s).toInteger(-2)) return {};
+                if (plObj.value(u"core_id"_s).toString() != playlistOut.value(u"core_id"_s).toString()) return {};
+            }
+            if (rep.value(u"offset"_s).toInt(-1) != offset) return {};
+            if (rep.value(u"total_count"_s).toInt(-1) != expectedTotal) return {};
+            const QJsonArray batch = rep.value(u"items"_s).toArray();
+            if (batch.isEmpty() && rep.value(u"has_more"_s).toBool()) return {};
+            for (const QJsonValue &v : batch) out.push_back(v.toObject());
+            ++pageCountOut;
+            offset += static_cast<int>(batch.size());
+            if (!rep.value(u"has_more"_s).toBool()) break;
+            if (pageCountOut > expectedTotal + 1) return {};
+        }
+        return out;
+    };
+
+    // 1. Core generation: 36 playlists and 36 tracks with 64 KiB JSON-escaped comments.
+    {
+        RuntimeFixture fx;
+        QVERIFY2(fx.seedSlice2Core(), "Failed to seed isolated Core generation profile");
+        QVERIFY(fx.start());
+
+        JsonIpcClient c;
+        QVERIFY(c.connectTo(fx.socketPath));
+        const QJsonObject hello = c.request(u"hello"_s, {
+            {u"client_id"_s, u"large-comments-core"_s},
+            {u"access_tier"_s, u"admin"_s},
+        });
+        QVERIFY(hello.value(u"ok"_s).toBool());
+        const QString generation = hello.value(u"generation"_s).toString();
+        QVERIFY(!generation.isEmpty());
+
+        QVERIFY(c.request(u"library-scan-start"_s).value(u"ok"_s).toBool());
+        QVERIFY2(QTest::qWaitFor([&] {
+            const QJsonObject st = c.request(u"library-scan-status"_s);
+            return st.value(u"ok"_s).toBool()
+                && !st.value(u"running"_s).toBool()
+                && st.value(u"last_outcome"_s).isObject();
+        }, 15000), "Core scan did not finish in time");
+
+        QHash<QString, QString> expectedPlaylistComments;
+        QHash<QString, qint64> expectedPlaylistIds;
+        QString primaryCoreId;
+        QJsonArray repeatedPaths;
+        for (int i = 0; i < kCount; ++i) repeatedPaths.append(fx.track1Path);
+
+        for (int i = 0; i < kCount; ++i) {
+            const QString comment = makeEscaped64KiBComment(QByteArray("core-pl-") + QByteArray::number(i));
+            QCOMPARE(comment.toUtf8().size(), kCommentBytes);
+            QJsonObject createArgs{
+                {u"name"_s, QStringLiteral("Large Core %1").arg(i, 2, 10, QLatin1Char('0'))},
+                {u"comment"_s, comment},
+            };
+            if (i == 0) createArgs.insert(u"paths"_s, repeatedPaths);
+            const QJsonObject created = c.request(u"playlist-create"_s, createArgs, 15000);
+            QVERIFY2(created.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(created).toJson(QJsonDocument::Compact)));
+            const QString coreId = created.value(u"core_id"_s).toString();
+            QVERIFY(!coreId.isEmpty());
+            expectedPlaylistComments.insert(coreId, comment);
+            if (i == 0) primaryCoreId = coreId;
+        }
+
+        // Read initial items (no item comments yet) and populate each with a unique 64 KiB escaped comment.
+        int initPages = 0;
+        qint64 initRev = -1;
+        QString initBasis;
+        QJsonObject initPl;
+        const QVector<QJsonObject> initialItems = readAllPlaylistTracks(
+            c, {{u"core_id"_s, primaryCoreId}}, kCount, initPages, initRev, initBasis, initPl);
+        QCOMPARE(initialItems.size(), kCount);
+
+        QStringList expectedOccOrder;
+        QHash<QString, QString> expectedItemComments;
+        for (int i = 0; i < kCount; ++i) {
+            const QString occId = initialItems.at(i).value(u"occurrence_id"_s).toString();
+            QVERIFY(!occId.isEmpty());
+            const QString comment = makeEscaped64KiBComment(QByteArray("core-item-") + QByteArray::number(i));
+            QCOMPARE(comment.toUtf8().size(), kCommentBytes);
+            const QJsonObject edited = c.request(u"playlist-edit-comment"_s, {
+                {u"core_id"_s, primaryCoreId},
+                {u"occurrence_id"_s, occId},
+                {u"comment"_s, comment},
+            }, 15000);
+            QVERIFY2(edited.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(edited).toJson(QJsonDocument::Compact)));
+            expectedOccOrder.append(occId);
+            expectedItemComments.insert(occId, comment);
+        }
+
+        // Verify playlists-list pages cleanly under the 4 MiB IPC cap with zero data loss.
+        int listPages = 0;
+        qint64 listRev = -1;
+        const QVector<QJsonObject> summaries = readAllPlaylistSummaries(c, kCount, listPages, listRev);
+        QCOMPARE(summaries.size(), kCount);
+        QVERIFY2(listPages >= 3, qPrintable(QStringLiteral("expected >=3 pages, got %1").arg(listPages)));
+        QSet<QString> seenCoreIds;
+        for (const QJsonObject &pl : summaries) {
+            const QString cid = pl.value(u"core_id"_s).toString();
+            QVERIFY(expectedPlaylistComments.contains(cid));
+            QVERIFY(!seenCoreIds.contains(cid));
+            seenCoreIds.insert(cid);
+            expectedPlaylistIds.insert(cid, pl.value(u"id"_s).toInteger(0));
+            QVERIFY(pl.value(u"id"_s).toInteger(0) > 0);
+            QCOMPARE(pl.value(u"comment"_s).toString().toUtf8(), expectedPlaylistComments.value(cid).toUtf8());
+        }
+
+        // Verify playlist-tracks pages cleanly under the 4 MiB IPC cap and preserves playlist_basis.
+        int trackPages = 0;
+        qint64 trackRev = -1;
+        QString trackBasis;
+        QJsonObject trackPlSummary;
+        const QVector<QJsonObject> items = readAllPlaylistTracks(
+            c, {{u"core_id"_s, primaryCoreId}}, kCount, trackPages, trackRev, trackBasis, trackPlSummary);
+        QCOMPARE(items.size(), kCount);
+        QVERIFY2(trackPages >= 3, qPrintable(QStringLiteral("expected >=3 pages, got %1").arg(trackPages)));
+        QCOMPARE(trackPlSummary.value(u"comment"_s).toString().toUtf8(),
+                 expectedPlaylistComments.value(primaryCoreId).toUtf8());
+        for (int i = 0; i < kCount; ++i) {
+            const QString occId = items.at(i).value(u"occurrence_id"_s).toString();
+            QCOMPARE(occId, expectedOccOrder.at(i));
+            QCOMPARE(items.at(i).value(u"ordinal"_s).toInt(-1), i);
+            QCOMPARE(items.at(i).value(u"comment"_s).toString().toUtf8(),
+                     expectedItemComments.value(occId).toUtf8());
+        }
+
+        // Guarded reorder across page boundaries using the multi-page basis and revision.
+        QStringList movedOrder = expectedOccOrder;
+        movedOrder.swapItemsAt(0, kCount - 1);
+        QJsonArray movedArr;
+        for (const QString &occ : movedOrder) movedArr.append(occ);
+        const QJsonObject moved = c.request(u"playlist-move-items"_s, {
+            {u"core_id"_s, primaryCoreId},
+            {u"expected_playlist_revision"_s, trackRev},
+            {u"playlist_basis"_s, trackBasis},
+            {u"store_generation"_s, generation},
+            {u"occurrence_ids"_s, movedArr},
+        }, 15000);
+        QVERIFY2(moved.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(moved).toJson(QJsonDocument::Compact)));
+
+        // Confirm IPC limits stayed at 4 MiB and zero clients were evicted.
+        const QJsonObject diag = c.request(u"ipc-diagnostics"_s);
+        QVERIFY(diag.value(u"ok"_s).toBool());
+        const QJsonObject ipcDiag = diag.value(u"ipc"_s).toObject();
+        const QJsonObject lim = ipcDiag.value(u"limits"_s).toObject();
+        QCOMPARE(lim.value(u"max_outbound_bytes"_s).toInteger(), static_cast<qint64>(kIpcHardCap));
+        QCOMPARE(lim.value(u"max_ready_reply_bytes"_s).toInteger(), static_cast<qint64>(kIpcHardCap));
+        QCOMPARE(ipcDiag.value(u"evicted_slow_clients"_s).toInteger(), qint64{0});
+
+        c.close();
+        fx.stop();
+
+        // Restart runtime on the same isolated profile and verify complete byte-exact preservation.
+        QVERIFY(fx.start());
+        JsonIpcClient c2;
+        QVERIFY(c2.connectTo(fx.socketPath));
+        QVERIFY(c2.request(u"hello"_s, {
+            {u"client_id"_s, u"large-comments-core-restart"_s},
+            {u"access_tier"_s, u"admin"_s},
+        }).value(u"ok"_s).toBool());
+
+        int restartListPages = 0;
+        qint64 restartListRev = -1;
+        const QVector<QJsonObject> restartSummaries = readAllPlaylistSummaries(
+            c2, kCount, restartListPages, restartListRev);
+        QCOMPARE(restartSummaries.size(), kCount);
+        QVERIFY(restartListPages >= 3);
+        for (const QJsonObject &pl : restartSummaries) {
+            const QString cid = pl.value(u"core_id"_s).toString();
+            QVERIFY(expectedPlaylistComments.contains(cid));
+            QCOMPARE(pl.value(u"id"_s).toInteger(0), expectedPlaylistIds.value(cid));
+            QCOMPARE(pl.value(u"comment"_s).toString().toUtf8(), expectedPlaylistComments.value(cid).toUtf8());
+        }
+
+        int restartTrackPages = 0;
+        qint64 restartTrackRev = -1;
+        QString restartBasis;
+        QJsonObject restartPlSummary;
+        const QVector<QJsonObject> restartItems = readAllPlaylistTracks(
+            c2, {{u"core_id"_s, primaryCoreId}}, kCount, restartTrackPages, restartTrackRev,
+            restartBasis, restartPlSummary);
+        QCOMPARE(restartItems.size(), kCount);
+        QVERIFY(restartTrackPages >= 3);
+        QCOMPARE(restartPlSummary.value(u"comment"_s).toString().toUtf8(),
+                 expectedPlaylistComments.value(primaryCoreId).toUtf8());
+        for (int i = 0; i < kCount; ++i) {
+            const QString occId = restartItems.at(i).value(u"occurrence_id"_s).toString();
+            QCOMPARE(occId, movedOrder.at(i));
+            QCOMPARE(restartItems.at(i).value(u"ordinal"_s).toInt(-1), i);
+            QCOMPARE(restartItems.at(i).value(u"comment"_s).toString().toUtf8(),
+                     expectedItemComments.value(occId).toUtf8());
+        }
+
+        const QJsonObject diagAfter = c2.request(u"ipc-diagnostics"_s);
+        QVERIFY(diagAfter.value(u"ok"_s).toBool());
+        QCOMPARE(diagAfter.value(u"ipc"_s).toObject().value(u"evicted_slow_clients"_s).toInteger(), qint64{0});
+        c2.close();
+        fx.stop();
+    }
+
+    // 2. Legacy SQLite playlists: verify bounded paging and restart preservation as well.
+    {
+        RuntimeFixture fx;
+        QVERIFY(fx.seed());
+        qint64 primaryId = 0;
+        QHash<qint64, QString> expectedLegacyPlComments;
+        QVector<qint64> expectedLegacyItemIds;
+        QHash<qint64, QString> expectedLegacyItemComments;
+        {
+            PlaylistDatabase playlists(u"ipc-large-comments-legacy"_s);
+            QVERIFY(playlists.open(QDir(fx.dataDir).filePath(u"playlists.sqlite"_s)));
+            for (int i = 0; i < kCount; ++i) {
+                const QString comment = makeEscaped64KiBComment(QByteArray("legacy-pl-") + QByteArray::number(i));
+                const qint64 pid = playlists.createPlaylist(
+                    QStringLiteral("Large Legacy %1").arg(i, 2, 10, QLatin1Char('0')), comment);
+                QVERIFY(pid > 0);
+                expectedLegacyPlComments.insert(pid, comment);
+                if (i == 0) {
+                    primaryId = pid;
+                    QVector<PlaylistItem> seedItems;
+                    seedItems.reserve(kCount);
+                    for (int j = 0; j < kCount; ++j) {
+                        PlaylistItem item;
+                        item.trackPath = fx.track1Path;
+                        item.comment = makeEscaped64KiBComment(QByteArray("legacy-item-") + QByteArray::number(j));
+                        seedItems.push_back(item);
+                    }
+                    const QVector<qint64> savedIds = playlists.appendItems(pid, seedItems);
+                    QCOMPARE(savedIds.size(), kCount);
+                    for (int j = 0; j < kCount; ++j) {
+                        expectedLegacyItemIds.push_back(savedIds.at(j));
+                        expectedLegacyItemComments.insert(savedIds.at(j), seedItems.at(j).comment);
+                    }
+                }
+            }
+        }
+
+        QVERIFY(fx.start());
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 1) {
+                fx.stop();
+                QVERIFY(fx.start());
+            }
+            JsonIpcClient c;
+            QVERIFY(c.connectTo(fx.socketPath));
+            QVERIFY(c.request(u"hello"_s, {
+                {u"client_id"_s, QStringLiteral("large-comments-legacy-%1").arg(pass)},
+                {u"access_tier"_s, u"admin"_s},
+            }).value(u"ok"_s).toBool());
+
+            int listPages = 0;
+            qint64 listRev = -1;
+            const QVector<QJsonObject> summaries = readAllPlaylistSummaries(c, kCount, listPages, listRev);
+            QCOMPARE(summaries.size(), kCount);
+            QVERIFY(listPages >= 3);
+            for (const QJsonObject &pl : summaries) {
+                const qint64 pid = pl.value(u"id"_s).toInteger(0);
+                QVERIFY(expectedLegacyPlComments.contains(pid));
+                QCOMPARE(pl.value(u"comment"_s).toString().toUtf8(),
+                         expectedLegacyPlComments.value(pid).toUtf8());
+            }
+
+            int trackPages = 0;
+            qint64 trackRev = -1;
+            QString basis;
+            QJsonObject plSummary;
+            const QVector<QJsonObject> items = readAllPlaylistTracks(
+                c, {{u"id"_s, primaryId}}, kCount, trackPages, trackRev, basis, plSummary);
+            QCOMPARE(items.size(), kCount);
+            QVERIFY(trackPages >= 3);
+            QCOMPARE(plSummary.value(u"comment"_s).toString().toUtf8(),
+                     expectedLegacyPlComments.value(primaryId).toUtf8());
+            for (int i = 0; i < kCount; ++i) {
+                const qint64 itemId = items.at(i).value(u"item_id"_s).toInteger(0);
+                QCOMPARE(itemId, expectedLegacyItemIds.at(i));
+                QCOMPARE(items.at(i).value(u"comment"_s).toString().toUtf8(),
+                         expectedLegacyItemComments.value(itemId).toUtf8());
+            }
+
+            const QJsonObject diag = c.request(u"ipc-diagnostics"_s);
+            QVERIFY(diag.value(u"ok"_s).toBool());
+            QCOMPARE(diag.value(u"ipc"_s).toObject().value(u"evicted_slow_clients"_s).toInteger(), qint64{0});
+            c.close();
+        }
+        fx.stop();
+    }
 }
 
 QTEST_GUILESS_MAIN(RuntimeIpcV2Test)

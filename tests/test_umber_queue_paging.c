@@ -766,6 +766,247 @@ int main(void) {
         free(comment_64k);
     }
 
+    /* Multi-page playlists-list & playlist-tracks assembly: page boundaries, 64 KiB comments,
+     * basis/reorder continuity, concurrent revision restart, and explicit incomplete-page failure. */
+    {
+        static const char basis_a[] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        static const char basis_b[] = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        char *pl_comments[3] = {NULL, NULL, NULL};
+        char *pl_quoted[3] = {NULL, NULL, NULL};
+        char *it_comments[3] = {NULL, NULL, NULL};
+        char *it_quoted[3] = {NULL, NULL, NULL};
+        const size_t qcap = MZT_COMMENT_MAX_BYTES * 2U + 64U;
+        for (int idx = 0; idx < 3; ++idx) {
+            pl_comments[idx] = (char *)malloc(MZT_COMMENT_MAX_BYTES + 1U);
+            pl_quoted[idx] = (char *)malloc(qcap);
+            it_comments[idx] = (char *)malloc(MZT_COMMENT_MAX_BYTES + 1U);
+            it_quoted[idx] = (char *)malloc(qcap);
+            CHECK(pl_comments[idx] != NULL && pl_quoted[idx] != NULL &&
+                  it_comments[idx] != NULL && it_quoted[idx] != NULL);
+            int pn = snprintf(pl_comments[idx], MZT_COMMENT_MAX_BYTES + 1U,
+                              "Am\xC3\xA9lie playlist-page-%d \"quote\" \\slash\\ ", idx);
+            CHECK(pn > 0 && (size_t)pn < MZT_COMMENT_MAX_BYTES);
+            memset(pl_comments[idx] + pn, 'A' + idx, MZT_COMMENT_MAX_BYTES - (size_t)pn);
+            pl_comments[idx][MZT_COMMENT_MAX_BYTES] = '\0';
+            CHECK(mzt_json_quote(pl_comments[idx], pl_quoted[idx], qcap) > MZT_COMMENT_MAX_BYTES);
+
+            int in = snprintf(it_comments[idx], MZT_COMMENT_MAX_BYTES + 1U,
+                              "Am\xC3\xA9lie item-page-%d \"quote\" \\slash\\ ", idx);
+            CHECK(in > 0 && (size_t)in < MZT_COMMENT_MAX_BYTES);
+            memset(it_comments[idx] + in, 'a' + idx, MZT_COMMENT_MAX_BYTES - (size_t)in);
+            it_comments[idx][MZT_COMMENT_MAX_BYTES] = '\0';
+            CHECK(mzt_json_quote(it_comments[idx], it_quoted[idx], qcap) > MZT_COMMENT_MAX_BYTES);
+        }
+
+        const size_t page_cap = qcap + 1024U;
+        char *page_buf = (char *)malloc(page_cap);
+        CHECK(page_buf != NULL);
+
+        /* 1) 3-page playlists-list assembly across page boundaries (no premature partial commit). */
+        free(drain_wire_alloc());
+        CHECK(mzt_ipc_fetch_playlists(ipc));
+        uint64_t next_pl_rid = 0ULL;
+        for (int p = 0; p < 3; ++p) {
+            char *wire_p = drain_wire_alloc();
+            mzt_json *req_p = find_wire_command(wire_p, "playlists-list");
+            CHECK(req_p != NULL);
+            const mzt_json *rargs = mzt_json_get(req_p, "args");
+            CHECK(mzt_json_i64(mzt_json_get(rargs, "offset"), -1) == (int64_t)p);
+            CHECK(mzt_json_i64(mzt_json_get(rargs, "limit"), -1) == 0);
+            next_pl_rid = mzt_json_u64(mzt_json_get(req_p, "request_id"), 0ULL);
+            CHECK(next_pl_rid != 0ULL);
+            mzt_json_free(req_p);
+            free(wire_p);
+
+            int rn = snprintf(page_buf, page_cap,
+                              "{\"request_id\":%llu,\"ok\":true,\"revision\":42,\"total_count\":3,"
+                              "\"offset\":%d,\"limit\":0,\"has_more\":%s,\"playlists\":["
+                              "{\"id\":%d,\"core_id\":\"pl_page_%d\",\"is_core\":true,"
+                              "\"name\":\"Paged %d\",\"comment\":%s,\"track_count\":3}]}",
+                              (unsigned long long)next_pl_rid, p, (p < 2 ? "true" : "false"),
+                              801 + p, p, p, pl_quoted[p]);
+            CHECK(rn > 0 && (size_t)rn < page_cap);
+            push_large(page_buf, (size_t)rn);
+            if (p < 2) {
+                /* Earlier pages stay staged; state keeps the prior list instead of publishing a partial list. */
+                CHECK(st->playlist_list_revision == 0ULL);
+                CHECK(st->playlist_count == 1U && st->playlists[0].id == 701);
+            }
+        }
+        CHECK(st->playlists_loaded && st->playlist_count == 3U && st->playlist_list_revision == 42ULL);
+        for (int p = 0; p < 3; ++p) {
+            CHECK(st->playlists[p].id == (int64_t)(801 + p));
+            CHECK(!st->playlists[p].comment_truncated);
+            CHECK(st->playlists[p].comment != NULL && strlen(st->playlists[p].comment) == MZT_COMMENT_MAX_BYTES);
+            CHECK(memcmp(st->playlists[p].comment, pl_comments[p], MZT_COMMENT_MAX_BYTES) == 0);
+        }
+        /* Open Edit Playlist Comment on the entry from page 3 and verify exact 64 KiB round-trip. */
+        mzt_dialogs_open_playlist_action(ui, MZT_PLAYLIST_DIALOG_EDIT_COMMENT, &st->playlists[2],
+                                         NULL, NULL, ipc, NULL);
+        CHECK(ui->dlg.active == MZT_DLG_PLAYLIST_ACTION && !ui->dlg.comment_truncated);
+        CHECK(ui->dlg.inputs[0].len == MZT_COMMENT_MAX_BYTES);
+        CHECK(memcmp(p6_text_input_text(&ui->dlg.inputs[0]), pl_comments[2], MZT_COMMENT_MAX_BYTES) == 0);
+        mzt_dialogs_close(ui, NULL);
+
+        /* 2) 3-page playlist-tracks assembly with basis, cross-page added_at ranks, and 64 KiB comments. */
+        static const int64_t added_ts[3] = {300, 100, 200};
+        free(drain_wire_alloc());
+        CHECK(mzt_ipc_fetch_playlist_tracks(ipc, 803, "pl_page_2", 0, 0));
+        for (int p = 0; p < 3; ++p) {
+            char *wire_t = drain_wire_alloc();
+            mzt_json *req_t = find_wire_command(wire_t, "playlist-tracks");
+            CHECK(req_t != NULL);
+            const mzt_json *rargs = mzt_json_get(req_t, "args");
+            CHECK(!strcmp(mzt_json_str(mzt_json_get(rargs, "core_id"), ""), "pl_page_2"));
+            CHECK(mzt_json_i64(mzt_json_get(rargs, "offset"), -1) == (int64_t)p);
+            CHECK(mzt_json_i64(mzt_json_get(rargs, "limit"), -1) == 0);
+            uint64_t rid_t = mzt_json_u64(mzt_json_get(req_t, "request_id"), 0ULL);
+            CHECK(rid_t != 0ULL);
+            mzt_json_free(req_t);
+            free(wire_t);
+
+            int rn = snprintf(page_buf, page_cap,
+                              "{\"request_id\":%llu,\"ok\":true,\"revision\":42,\"total_count\":3,"
+                              "\"offset\":%d,\"limit\":0,\"has_more\":%s,"
+                              "\"playlist\":{\"id\":803,\"core_id\":\"pl_page_2\",\"name\":\"Paged 2\"},"
+                              "\"playlist_basis\":\"%s\",\"items\":["
+                              "{\"item_id\":%d,\"ordinal\":%d,\"added_at\":%lld,"
+                              "\"occurrence_id\":\"occ_page_%d\",\"status\":\"matched\",\"comment\":%s,"
+                              "\"track\":{\"path\":\"/music/page_%d.flac\",\"title\":\"Page %d\"}}]}",
+                              (unsigned long long)rid_t, p, (p < 2 ? "true" : "false"),
+                              basis_a, 901 + p, p, (long long)added_ts[p], p, it_quoted[p], p, p);
+            CHECK(rn > 0 && (size_t)rn < page_cap);
+            push_large(page_buf, (size_t)rn);
+            if (p < 2) {
+                CHECK(st->loaded_playlist_id != 803);
+            }
+        }
+        CHECK(st->loaded_playlist_id == 803 && !strcmp(st->loaded_playlist_core_id, "pl_page_2"));
+        CHECK(st->playlist_track_count == 3U && st->playlist_tracks_revision == 42ULL);
+        CHECK(!strcmp(st->playlist_basis, basis_a));
+        CHECK(st->playlist_tracks[1].added_rank == 0 && st->playlist_tracks[2].added_rank == 1 &&
+              st->playlist_tracks[0].added_rank == 2);
+        for (int p = 0; p < 3; ++p) {
+            CHECK(!st->playlist_tracks[p].comment_truncated);
+            CHECK(st->playlist_tracks[p].comment != NULL &&
+                  strlen(st->playlist_tracks[p].comment) == MZT_COMMENT_MAX_BYTES);
+            CHECK(memcmp(st->playlist_tracks[p].comment, it_comments[p], MZT_COMMENT_MAX_BYTES) == 0);
+        }
+        /* Open Edit Track Comment on the page-3 item and confirm exact 64 KiB body. */
+        mzt_dialogs_open_playlist_action(ui, MZT_PLAYLIST_DIALOG_EDIT_COMMENT, &st->playlists[2],
+                                         &st->playlist_tracks[2], NULL, ipc, NULL);
+        CHECK(ui->dlg.active == MZT_DLG_PLAYLIST_ACTION && !ui->dlg.comment_truncated);
+        CHECK(ui->dlg.inputs[0].len == MZT_COMMENT_MAX_BYTES);
+        CHECK(memcmp(p6_text_input_text(&ui->dlg.inputs[0]), it_comments[2], MZT_COMMENT_MAX_BYTES) == 0);
+        mzt_dialogs_close(ui, NULL);
+
+        /* Guarded reorder works using the assembled multi-page basis and revision. */
+        free(drain_wire_alloc());
+        int move_order[3] = {2, 0, 1};
+        CHECK(mzt_ipc_playlist_reorder_items(ipc, &st->playlists[2], move_order, 3U));
+        char *wire_move = drain_wire_alloc();
+        mzt_json *cmd_move = find_wire_command(wire_move, "playlist-move-items");
+        CHECK(cmd_move != NULL);
+        const mzt_json *margs = mzt_json_get(cmd_move, "args");
+        CHECK(!strcmp(mzt_json_str(mzt_json_get(margs, "playlist_basis"), ""), basis_a));
+        CHECK(mzt_json_i64(mzt_json_get(margs, "expected_playlist_revision"), 0) == 42);
+        mzt_json_free(cmd_move);
+        free(wire_move);
+
+        /* 3) Concurrent revision/basis change mid-paging restarts cleanly from offset 0. */
+        free(drain_wire_alloc());
+        CHECK(mzt_ipc_fetch_playlist_tracks(ipc, 803, "pl_page_2", 0, 0));
+        char *w_r0 = drain_wire_alloc();
+        mzt_json *req_r0 = find_wire_command(w_r0, "playlist-tracks");
+        CHECK(req_r0 != NULL);
+        uint64_t rid_r0 = mzt_json_u64(mzt_json_get(req_r0, "request_id"), 0ULL);
+        mzt_json_free(req_r0);
+        free(w_r0);
+        int rn_r0 = snprintf(page_buf, page_cap,
+                             "{\"request_id\":%llu,\"ok\":true,\"revision\":42,\"total_count\":2,"
+                             "\"offset\":0,\"limit\":0,\"has_more\":true,"
+                             "\"playlist\":{\"id\":803,\"core_id\":\"pl_page_2\"},\"playlist_basis\":\"%s\","
+                             "\"items\":[{\"item_id\":901,\"ordinal\":0,\"occurrence_id\":\"occ_old_0\","
+                             "\"track\":{\"path\":\"/music/old0.flac\",\"title\":\"Old 0\"}}]}",
+                             (unsigned long long)rid_r0, basis_a);
+        CHECK(rn_r0 > 0 && (size_t)rn_r0 < page_cap);
+        push_large(page_buf, (size_t)rn_r0);
+
+        char *w_r1 = drain_wire_alloc();
+        mzt_json *req_r1 = find_wire_command(w_r1, "playlist-tracks");
+        CHECK(req_r1 != NULL);
+        CHECK(mzt_json_i64(mzt_json_get(mzt_json_get(req_r1, "args"), "offset"), -1) == 1);
+        uint64_t rid_r1 = mzt_json_u64(mzt_json_get(req_r1, "request_id"), 0ULL);
+        mzt_json_free(req_r1);
+        free(w_r1);
+        /* Server reports revision 43 + basis_b on page 2 -> client discards stage and restarts at offset 0. */
+        int rn_r1 = snprintf(page_buf, page_cap,
+                             "{\"request_id\":%llu,\"ok\":true,\"revision\":43,\"total_count\":2,"
+                             "\"offset\":1,\"limit\":0,\"has_more\":false,"
+                             "\"playlist\":{\"id\":803,\"core_id\":\"pl_page_2\"},\"playlist_basis\":\"%s\","
+                             "\"items\":[{\"item_id\":912,\"ordinal\":1,\"occurrence_id\":\"occ_new_1\","
+                             "\"track\":{\"path\":\"/music/new1.flac\",\"title\":\"New 1\"}}]}",
+                             (unsigned long long)rid_r1, basis_b);
+        CHECK(rn_r1 > 0 && (size_t)rn_r1 < page_cap);
+        push_large(page_buf, (size_t)rn_r1);
+        CHECK(st->playlist_tracks_revision == 42ULL);
+
+        for (int p = 0; p < 2; ++p) {
+            char *w_fresh = drain_wire_alloc();
+            mzt_json *req_fresh = find_wire_command(w_fresh, "playlist-tracks");
+            CHECK(req_fresh != NULL);
+            CHECK(mzt_json_i64(mzt_json_get(mzt_json_get(req_fresh, "args"), "offset"), -1) == (int64_t)p);
+            uint64_t rid_f = mzt_json_u64(mzt_json_get(req_fresh, "request_id"), 0ULL);
+            mzt_json_free(req_fresh);
+            free(w_fresh);
+            int rn_f = snprintf(page_buf, page_cap,
+                                "{\"request_id\":%llu,\"ok\":true,\"revision\":43,\"total_count\":2,"
+                                "\"offset\":%d,\"limit\":0,\"has_more\":%s,"
+                                "\"playlist\":{\"id\":803,\"core_id\":\"pl_page_2\"},\"playlist_basis\":\"%s\","
+                                "\"items\":[{\"item_id\":%d,\"ordinal\":%d,\"occurrence_id\":\"occ_new_%d\","
+                                "\"comment\":%s,\"track\":{\"path\":\"/music/new%d.flac\",\"title\":\"New %d\"}}]}",
+                                (unsigned long long)rid_f, p, (p == 0 ? "true" : "false"),
+                                basis_b, 911 + p, p, p, it_quoted[p], p, p);
+            CHECK(rn_f > 0 && (size_t)rn_f < page_cap);
+            push_large(page_buf, (size_t)rn_f);
+        }
+        CHECK(st->playlist_tracks_revision == 43ULL && !strcmp(st->playlist_basis, basis_b));
+        CHECK(st->playlist_track_count == 2U);
+        CHECK(!strcmp(st->playlist_tracks[0].occurrence_id, "occ_new_0"));
+        CHECK(!strcmp(st->playlist_tracks[1].occurrence_id, "occ_new_1"));
+        CHECK(st->playlist_tracks[1].comment != NULL &&
+              memcmp(st->playlist_tracks[1].comment, it_comments[1], MZT_COMMENT_MAX_BYTES) == 0);
+
+        /* 4) Empty has_more:true reply records an explicit read failure rather than looping or silently truncating. */
+        free(drain_wire_alloc());
+        CHECK(mzt_ipc_fetch_playlists(ipc));
+        char *w_bad = drain_wire_alloc();
+        mzt_json *req_bad = find_wire_command(w_bad, "playlists-list");
+        CHECK(req_bad != NULL);
+        uint64_t rid_bad = mzt_json_u64(mzt_json_get(req_bad, "request_id"), 0ULL);
+        mzt_json_free(req_bad);
+        free(w_bad);
+        int rn_bad = snprintf(page_buf, page_cap,
+                              "{\"request_id\":%llu,\"ok\":true,\"revision\":44,\"total_count\":3,"
+                              "\"offset\":0,\"limit\":0,\"has_more\":true,\"playlists\":[]}",
+                              (unsigned long long)rid_bad);
+        CHECK(rn_bad > 0 && (size_t)rn_bad < page_cap);
+        push_large(page_buf, (size_t)rn_bad);
+        CHECK(st->read_failures[MZT_READ_SCOPE_PLAYLISTS].failed_request == rid_bad);
+        CHECK(st->playlist_count == 3U && st->playlist_list_revision == 42ULL);
+        char *w_none = drain_wire_alloc();
+        CHECK(find_wire_command(w_none, "playlists-list") == NULL);
+        free(w_none);
+
+        free(page_buf);
+        for (int idx = 0; idx < 3; ++idx) {
+            free(pl_comments[idx]);
+            free(pl_quoted[idx]);
+            free(it_comments[idx]);
+            free(it_quoted[idx]);
+        }
+    }
+
     /* Workstream 1: scan_progress does NOT bump library_push_rev; artwork backpressure clears needs_recheck & no red toast. */
     uint64_t rev0 = st->library_push_rev;
     push("{\"type\":\"delta\",\"domain\":\"library\",\"changed_keys\":[\"scan_progress\"],"
