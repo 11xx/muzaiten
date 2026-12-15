@@ -2,8 +2,9 @@
 #include <QByteArray>
 #include <QHash>
 #include <QJsonArray>
-#include <QObject>
 #include <QJsonObject>
+#include <QJsonValue>
+#include <QObject>
 #include <QSet>
 #include <QStringList>
 #include <QVector>
@@ -57,6 +58,9 @@ public:
     void beginGeneratedBatch(const QString &via, bool newRun = false);
     void resetAutoplayRun();
     std::optional<muzaiten::domain::EntryProvenanceInput> entryProvenanceForTrack(const Track &track) const;
+    std::optional<muzaiten::domain::EntryProvenanceInput> queueEntryProvenanceForTrack(const Track &track) const;
+    static bool isValidEntryRunId(const QString &run);
+    static bool isValidEntryVia(const QString &via);
     QString observedId() const;
     bool hasObservedLink() const { return !m_observed.isEmpty(); }
     // Save the linked draft while the queue still describes the user's edits.
@@ -146,7 +150,9 @@ private:
     bool submitCore(muzaiten::domain::CoreCommand command, bool current = false);
     void saveCoreQueueState();
     void restoreEphemeralIds(const QJsonArray &ids, const QJsonArray &generated,
-                             const QString &autoplayRun = {}, const QString &autoplayVia = {});
+                             const QString &autoplayRun = {}, const QString &autoplayVia = {},
+                             const QJsonValue &generatedProvenance = {});
+    void writeGeneratedProvenance(QJsonObject &target, const QJsonArray &generated) const;
     void saveCoreEphemeralIds();
     void syncObservedQueue(qsizetype skipStart = 0, qsizetype skipCount = 0);
     void restoreObservedQueue();

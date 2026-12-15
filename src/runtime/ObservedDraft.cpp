@@ -2,6 +2,7 @@
 
 #include "db/SettingsStore.h"
 #include "extensions/ServiceRouting.h"
+#include "musicdata/CodecError.h"
 #include "musicdata/TypeId.h"
 #include "player/PlayerCore.h"
 #include "runtime/ObservedPlaylists.h"
@@ -223,9 +224,50 @@ void QueueSession::markDetours(const QStringList &ids)
     scheduleQueueStateSave();
 }
 
+bool QueueSession::isValidEntryRunId(const QString &run)
+{
+    if (run.isEmpty() || run.size() > 64) return false;
+    try {
+        const auto raw = run.toStdString();
+        const auto parsed = muzaiten::musicdata::TypeId::parse(raw);
+        return parsed.prefix == "run" && parsed.format() == raw;
+    } catch (const muzaiten::musicdata::CodecError &) {
+        return false;
+    }
+}
+
+bool QueueSession::isValidEntryVia(const QString &via)
+{
+    if (via.isEmpty() || via.size() > 128) return false;
+    if (via == QLatin1String("autoplay") || via == QLatin1String("radio")) return true;
+    int dotCount = 0;
+    bool segmentStart = true;
+    for (const QChar ch : via) {
+        const ushort u = ch.unicode();
+        if (u == '.') {
+            if (segmentStart) return false;
+            ++dotCount;
+            segmentStart = true;
+            continue;
+        }
+        const bool lower = u >= 'a' && u <= 'z';
+        const bool digit = u >= '0' && u <= '9';
+        if (segmentStart) {
+            if (!lower) return false;
+            segmentStart = false;
+        } else if (!lower && !digit && u != '-') {
+            return false;
+        }
+    }
+    return dotCount >= 1 && !segmentStart;
+}
+
 void QueueSession::beginGeneratedBatch(const QString &via, bool newRun)
 {
-    if (!via.isEmpty()) m_autoplayVia = via;
+    if (!via.isEmpty()) {
+        if (isValidEntryVia(via)) m_autoplayVia = via;
+        else m_autoplayVia.clear();
+    }
     if (newRun && !m_autoplayRun.isEmpty()) {
         m_autoplayRun.clear();
         emit autoplayRunChanged();
@@ -245,20 +287,31 @@ std::optional<muzaiten::domain::EntryProvenanceInput> QueueSession::entryProvena
 {
     using muzaiten::domain::EntryProvenanceInput;
     if (!track.queueOccurrenceId.isEmpty() && m_generatedIds.contains(track.queueOccurrenceId)) {
-        const auto it = m_generatedProvenance.constFind(track.queueOccurrenceId);
-        const QString via = (it != m_generatedProvenance.cend() && !it->first.isEmpty())
-            ? it->first
-            : (!m_autoplayVia.isEmpty() ? m_autoplayVia : QStringLiteral("autoplay"));
-        const QString run = (it != m_generatedProvenance.cend() && !it->second.isEmpty())
-            ? it->second
-            : m_autoplayRun;
         EntryProvenanceInput prov;
         prov.act = "listener";
-        prov.via = via.toStdString();
-        if (!run.isEmpty()) prov.run = run.toStdString();
+        if (const auto it = m_generatedProvenance.constFind(track.queueOccurrenceId);
+            it != m_generatedProvenance.cend()) {
+            if (isValidEntryVia(it->first)) prov.via = it->first.toStdString();
+            if (isValidEntryRunId(it->second)) prov.run = it->second.toStdString();
+        }
         return prov;
     }
     return EntryProvenanceInput{"listener", std::nullopt, std::nullopt};
+}
+
+std::optional<muzaiten::domain::EntryProvenanceInput> QueueSession::queueEntryProvenanceForTrack(const Track &track) const
+{
+    using muzaiten::domain::EntryProvenanceInput;
+    if (track.queueOccurrenceId.isEmpty() || !m_generatedIds.contains(track.queueOccurrenceId))
+        return std::nullopt;
+    EntryProvenanceInput prov;
+    prov.act = "generated";
+    if (const auto it = m_generatedProvenance.constFind(track.queueOccurrenceId);
+        it != m_generatedProvenance.cend()) {
+        if (isValidEntryVia(it->first)) prov.via = it->first.toStdString();
+        if (isValidEntryRunId(it->second)) prov.run = it->second.toStdString();
+    }
+    return prov;
 }
 
 void QueueSession::markGenerated(const QStringList &ids)
@@ -275,11 +328,11 @@ void QueueSession::markGenerated(const QStringList &ids)
     }
     if (anyAdded) {
         bool runChanged = false;
-        if (m_autoplayRun.isEmpty()) {
+        if (!isValidEntryRunId(m_autoplayRun)) {
             m_autoplayRun = QString::fromStdString(muzaiten::musicdata::TypeId::mint("run").format());
             runChanged = true;
         }
-        const QString via = !m_autoplayVia.isEmpty()
+        const QString via = isValidEntryVia(m_autoplayVia)
             ? m_autoplayVia
             : (m_queueSourceKind == QStringLiteral("radio") ? QStringLiteral("radio") : QStringLiteral("autoplay"));
         for (const auto &id : ids) {

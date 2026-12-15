@@ -1117,7 +1117,8 @@ std::string resolveLocalTrackRecording(CoreStore &core, const Track &track)
 }
 
 std::vector<QueueOccurrenceInput> queueInputs(const QVector<Track> &tracks, const CorePath &path,
-                                              const QueueSession::PlaylistLinks &links = {})
+                                              const QueueSession::PlaylistLinks &links = {},
+                                              const std::function<std::optional<EntryProvenanceInput>(const Track &)> &provenanceFor = {})
 {
     std::vector<QueueOccurrenceInput> inputs;
     inputs.reserve(tracks.size());
@@ -1154,7 +1155,9 @@ std::vector<QueueOccurrenceInput> queueInputs(const QVector<Track> &tracks, cons
         if (const auto conn = textMember(body, "connection"); !conn.empty() && !isHeld(conn, "connection"))
             eraseMember(body, "connection");
         const auto *hintMap = get<Value::Map>(&privateHints);
-        inputs.push_back({track.queueOccurrenceId.toStdString(), {encodeRecord(body)},
+        PlaylistOccurrenceInput occInput{encodeRecord(body)};
+        if (provenanceFor) occInput.entryProvenance = provenanceFor(track);
+        inputs.push_back({track.queueOccurrenceId.toStdString(), std::move(occInput),
             hintMap && !hintMap->empty() ? encodeRecord(privateHints) : Bytes{}});
     }
     return inputs;
@@ -1726,11 +1729,16 @@ void QueueSession::finishExtensionEnqueue(const CoreCommandOutcome *outcome, boo
 }
 
 void QueueSession::restoreEphemeralIds(const QJsonArray &ids, const QJsonArray &generated,
-                                       const QString &autoplayRun, const QString &autoplayVia)
+                                       const QString &autoplayRun, const QString &autoplayVia,
+                                       const QJsonValue &generatedProvenance)
 {
+    const QString previousRun = m_autoplayRun;
     QSet<QString> live;
-    for (const auto &track : m_player.queue()) live.insert(track.queueOccurrenceId);
+    for (const auto &track : m_player.queue()) {
+        if (!track.queueOccurrenceId.isEmpty()) live.insert(track.queueOccurrenceId);
+    }
     for (const auto &id : ids) {
+        if (!id.isString()) continue;
         const auto occurrence = id.toString();
         if (!occurrence.isEmpty() && live.contains(occurrence)) {
             m_explicitEphemeralIds.insert(occurrence);
@@ -1738,45 +1746,139 @@ void QueueSession::restoreEphemeralIds(const QJsonArray &ids, const QJsonArray &
         }
     }
     for (const auto &id : generated) {
+        if (!id.isString()) continue;
         const auto occurrence = id.toString();
-        if (m_explicitEphemeralIds.contains(occurrence)) m_generatedIds.insert(occurrence);
-    }
-    QString validatedRun;
-    if (!autoplayRun.isEmpty()) {
-        try {
-            const auto raw = autoplayRun.toStdString();
-            const auto parsed = TypeId::parse(raw);
-            if (parsed.prefix == "run" && parsed.format() == raw) validatedRun = autoplayRun;
-        } catch (const CodecError &) {
+        if (live.contains(occurrence) && m_explicitEphemeralIds.contains(occurrence)) {
+            m_generatedIds.insert(occurrence);
         }
     }
-    if (!m_generatedIds.isEmpty() && !validatedRun.isEmpty()) {
-        m_autoplayRun = validatedRun;
-        m_autoplayVia = autoplayVia;
-        const QString via = !autoplayVia.isEmpty() ? autoplayVia : QStringLiteral("autoplay");
-        for (const auto &occurrence : std::as_const(m_generatedIds))
-            m_generatedProvenance.insert(occurrence, {via, validatedRun});
+
+    // Recompute provenance strictly for live generated rows.
+    m_generatedProvenance.clear();
+    const QString validatedTopRun = isValidEntryRunId(autoplayRun) ? autoplayRun : QString{};
+    const QString validatedTopVia = isValidEntryVia(autoplayVia) ? autoplayVia : QString{};
+
+    QString restoredRun;
+    QString restoredVia;
+    if (!generatedProvenance.isUndefined()) {
+        if (generatedProvenance.isObject()) {
+            const QJsonObject provObj = generatedProvenance.toObject();
+            QString lastRun, lastVia, matchedTopVia;
+            bool topRunMatched = false;
+            for (const auto &track : m_player.queue()) {
+                const QString &occ = track.queueOccurrenceId;
+                if (occ.isEmpty() || !m_generatedIds.contains(occ)) continue;
+                const QJsonValue entryVal = provObj.value(occ);
+                if (!entryVal.isObject()) continue;
+                const QJsonObject entry = entryVal.toObject();
+                const QJsonValue viaVal = entry.value(QStringLiteral("via"));
+                const QJsonValue runVal = entry.value(QStringLiteral("run"));
+                const QString via = (viaVal.isString() && isValidEntryVia(viaVal.toString()))
+                    ? viaVal.toString() : QString{};
+                const QString run = (runVal.isString() && isValidEntryRunId(runVal.toString()))
+                    ? runVal.toString() : QString{};
+                if (via.isEmpty() && run.isEmpty()) continue;
+                m_generatedProvenance.insert(occ, {via, run});
+                if (!run.isEmpty()) {
+                    lastRun = run;
+                    lastVia = via;
+                    if (!validatedTopRun.isEmpty() && run == validatedTopRun) {
+                        topRunMatched = true;
+                        if (!via.isEmpty()) matchedTopVia = via;
+                    }
+                }
+            }
+            if (topRunMatched) {
+                restoredRun = validatedTopRun;
+                restoredVia = !validatedTopVia.isEmpty() ? validatedTopVia : matchedTopVia;
+            } else if (!lastRun.isEmpty()) {
+                restoredRun = lastRun;
+                restoredVia = lastVia;
+            }
+        }
     } else {
-        m_autoplayRun.clear();
-        m_autoplayVia.clear();
+        // Legacy settings payload without per-occurrence generated_provenance.
+        const bool hasLiveGenerated = std::ranges::any_of(m_player.queue(), [this](const Track &track) {
+            return !track.queueOccurrenceId.isEmpty() && m_generatedIds.contains(track.queueOccurrenceId);
+        });
+        if (hasLiveGenerated) {
+            const QString legacyVia = !validatedTopVia.isEmpty()
+                ? validatedTopVia
+                : (autoplayVia.isEmpty() ? QStringLiteral("autoplay") : QString{});
+            if (!validatedTopRun.isEmpty() || !legacyVia.isEmpty()) {
+                for (const auto &track : m_player.queue()) {
+                    const QString &occ = track.queueOccurrenceId;
+                    if (occ.isEmpty() || !m_generatedIds.contains(occ)) continue;
+                    m_generatedProvenance.insert(occ, {legacyVia, validatedTopRun});
+                }
+            }
+            if (!validatedTopRun.isEmpty()) {
+                restoredRun = validatedTopRun;
+                restoredVia = validatedTopVia;
+            }
+        }
+    }
+
+    m_autoplayRun = restoredRun;
+    m_autoplayVia = restoredVia;
+    if (m_autoplayRun != previousRun) emit autoplayRunChanged();
+}
+
+void QueueSession::writeGeneratedProvenance(QJsonObject &target, const QJsonArray &generated) const
+{
+    if (generated.isEmpty()) return;
+    QJsonObject provenance;
+    QString fallbackRun, fallbackVia, activeRunVia;
+    bool activeRunLive = false;
+    for (const QJsonValue &idVal : generated) {
+        const QString occ = idVal.toString();
+        if (occ.isEmpty()) continue;
+        if (const auto it = m_generatedProvenance.constFind(occ); it != m_generatedProvenance.cend()) {
+            const QString via = isValidEntryVia(it->first) ? it->first : QString{};
+            const QString run = isValidEntryRunId(it->second) ? it->second : QString{};
+            QJsonObject entry;
+            if (!via.isEmpty()) entry.insert(QStringLiteral("via"), via);
+            if (!run.isEmpty()) entry.insert(QStringLiteral("run"), run);
+            if (!entry.isEmpty()) provenance.insert(occ, entry);
+            if (!run.isEmpty()) {
+                fallbackRun = run;
+                fallbackVia = via;
+                if (run == m_autoplayRun) {
+                    activeRunLive = true;
+                    if (!via.isEmpty()) activeRunVia = via;
+                }
+            }
+        }
+    }
+    if (!provenance.isEmpty()) {
+        target.insert(QStringLiteral("generated_provenance"), provenance);
+    }
+    const QString topRun = (activeRunLive && isValidEntryRunId(m_autoplayRun))
+        ? m_autoplayRun
+        : fallbackRun;
+    const QString topVia = activeRunLive
+        ? (isValidEntryVia(m_autoplayVia) ? m_autoplayVia : activeRunVia)
+        : fallbackVia;
+    if (!topRun.isEmpty()) {
+        target.insert(QStringLiteral("autoplay_run"), topRun);
+        if (!topVia.isEmpty()) target.insert(QStringLiteral("autoplay_via"), topVia);
     }
 }
 
 void QueueSession::saveCoreEphemeralIds()
 {
-    if (m_explicitEphemeralIds.isEmpty() && m_savedEphemeralJson.isEmpty()) return;
+    if (m_explicitEphemeralIds.isEmpty() && m_generatedIds.isEmpty() && m_savedEphemeralJson.isEmpty()) return;
     QJsonArray ids, generated;
     for (const auto &track : m_player.queue()) {
-        if (m_explicitEphemeralIds.contains(track.queueOccurrenceId)) ids.append(track.queueOccurrenceId);
-        if (m_generatedIds.contains(track.queueOccurrenceId)) generated.append(track.queueOccurrenceId);
+        const QString &occ = track.queueOccurrenceId;
+        if (occ.isEmpty()) continue;
+        if (m_explicitEphemeralIds.contains(occ)) ids.append(occ);
+        if (m_generatedIds.contains(occ)) generated.append(occ);
     }
     const auto key = QStringLiteral("queue.ephemeral");
     QJsonObject payload{{QStringLiteral("key"), m_queueId}, {QStringLiteral("ids"), ids},
                         {QStringLiteral("generated"), generated}};
-    if (!generated.isEmpty() && !m_autoplayRun.isEmpty()) {
-        payload.insert(QStringLiteral("autoplay_run"), m_autoplayRun);
-        if (!m_autoplayVia.isEmpty()) payload.insert(QStringLiteral("autoplay_via"), m_autoplayVia);
-    }
+    writeGeneratedProvenance(payload, generated);
     const auto encoded = ids.isEmpty() ? QString{} : QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Compact));
     if (encoded == m_savedEphemeralJson) return;
     if (encoded.isEmpty() ? m_state.removeSetting(key) : m_state.setSetting(key, encoded)) {
@@ -1798,7 +1900,8 @@ void QueueSession::saveCoreQueueState()
         QueueMetadata metadata{m_queueId.toStdString(), {}, index, next,
             m_queueSourceKind.toStdString(), m_queueSourcePlaylistCoreId.toStdString(), m_queueSourceName.toStdString(),
             QDateTime::currentSecsSinceEpoch(), {}};
-        command.body = ReplaceCurrentQueue{std::move(metadata), queueInputs(m_player.queue(), m_core->ratingCorePath(), m_playlistLinks)};
+        command.body = ReplaceCurrentQueue{std::move(metadata), queueInputs(m_player.queue(), m_core->ratingCorePath(), m_playlistLinks,
+            [this](const Track &track) { return queueEntryProvenanceForTrack(track); })};
     }
     if (submitCore({newQueueIdentity().toStdString(), std::move(command), {}}, true)) {
         m_savedStructureFingerprint = fingerprint;
@@ -1910,6 +2013,18 @@ QByteArray QueueSession::currentQueueStructureFingerprint() const
             hash.addData(QJsonDocument(trackEntitiesJson(*track.extensionEntities)).toJson(QJsonDocument::Compact));
         addInt(track.extensionEntities.has_value());
         addString(track.queueOccurrenceId);
+        const bool isGenerated = !track.queueOccurrenceId.isEmpty() && m_generatedIds.contains(track.queueOccurrenceId);
+        addInt(isGenerated ? 1 : 0);
+        if (isGenerated) {
+            if (const auto it = m_generatedProvenance.constFind(track.queueOccurrenceId);
+                it != m_generatedProvenance.cend()) {
+                addString(isValidEntryVia(it->first) ? QStringView(it->first) : QStringView{});
+                addString(isValidEntryRunId(it->second) ? QStringView(it->second) : QStringView{});
+            } else {
+                addString({});
+                addString({});
+            }
+        }
         if (m_core) {
             addString(m_playlistLinks.value(track.queueOccurrenceId));
             addString(display.title);
@@ -1994,7 +2109,8 @@ bool QueueSession::loadQueueState()
                 restoreEphemeralIds(detours.value(QStringLiteral("ids")).toArray(),
                                     detours.value(QStringLiteral("generated")).toArray(),
                                     detours.value(QStringLiteral("autoplay_run")).toString(),
-                                    detours.value(QStringLiteral("autoplay_via")).toString());
+                                    detours.value(QStringLiteral("autoplay_via")).toString(),
+                                    detours.value(QStringLiteral("generated_provenance")));
             }
             StartupTiming::mark("queue_model_inserted");
             if (m_extensionQueueRestored) m_extensionQueueRestored();
@@ -2056,7 +2172,10 @@ bool QueueSession::loadQueueState()
     m_player.resetQueue(tracks, savedIndex,
                          cursorSource.value(QStringLiteral("playNextInsertIndex")).toInt(savedIndex + 1));
     restoreEphemeralIds(root.value(QStringLiteral("ephemeral")).toArray(),
-                        root.value(QStringLiteral("generated")).toArray());
+                        root.value(QStringLiteral("generated")).toArray(),
+                        root.value(QStringLiteral("autoplay_run")).toString(),
+                        root.value(QStringLiteral("autoplay_via")).toString(),
+                        root.value(QStringLiteral("generated_provenance")));
     restoreObservedQueue();
     StartupTiming::mark("queue_model_inserted");
     if (m_extensionQueueRestored) m_extensionQueueRestored();
@@ -2091,15 +2210,20 @@ void QueueSession::saveQueueState()
         for (const Track &track : m_player.queue()) {
             auto stored = trackToJson(track);
             stored.insert(QStringLiteral("occurrenceId"), track.queueOccurrenceId);
-            if (m_generatedIds.contains(track.queueOccurrenceId)) generated.append(track.queueOccurrenceId);
-            if (m_explicitEphemeralIds.contains(track.queueOccurrenceId)) {
+            if (!track.queueOccurrenceId.isEmpty() && m_generatedIds.contains(track.queueOccurrenceId)) {
+                generated.append(track.queueOccurrenceId);
+            }
+            if (!track.queueOccurrenceId.isEmpty() && m_explicitEphemeralIds.contains(track.queueOccurrenceId)) {
                 ephemeral.append(track.queueOccurrenceId);
             }
             tracks.append(stored);
         }
         QJsonObject root;
         if (!ephemeral.isEmpty()) root.insert(QStringLiteral("ephemeral"), ephemeral);
-        if (!generated.isEmpty()) root.insert(QStringLiteral("generated"), generated);
+        if (!generated.isEmpty()) {
+            root.insert(QStringLiteral("generated"), generated);
+            writeGeneratedProvenance(root, generated);
+        }
         root.insert(QStringLiteral("tracks"), tracks);
         root.insert(QStringLiteral("queueId"), m_queueId);
         root.insert(QStringLiteral("queueSourceKind"), m_queueSourceKind);
@@ -2493,7 +2617,8 @@ void QueueSession::saveCurrentQueueAs(const QString &name)
     QJsonObject snapshot = queueSnapshotObject(name);
     if (m_core) {
         submitCore({newQueueIdentity().toStdString(),
-            QueueCommand{SaveNamedQueue{queueMetadata(snapshot), queueInputs(m_player.queue(), m_core->ratingCorePath())}}, {}});
+            QueueCommand{SaveNamedQueue{queueMetadata(snapshot), queueInputs(m_player.queue(), m_core->ratingCorePath(), {},
+                [this](const Track &track) { return queueEntryProvenanceForTrack(track); })}}, {}});
         return;
     }
     snapshot.insert(QStringLiteral("id"), newQueueIdentity());

@@ -1443,6 +1443,216 @@ for line in sys.stdin:
                      .value()[u"settings"_s].toObject()[u"queue.autoplay.source"_s].toString(),
                  u"local"_s);
     }
+
+    void perOccurrenceGeneratedProvenanceSurvivesRestartAndRejectsMalformedOrManual()
+    {
+        start();
+        QString manual0Occ, radio1Occ, radio2Occ, manual1Occ, detourOcc, auto1Occ, auto2Occ, manual2Occ, deadOcc;
+        QString run1, run2;
+        QString persistedQueueId;
+        {
+            auto &core = runtime->core();
+            auto *player = core.player();
+            auto *session = core.m_queueSession;
+            QVERIFY(session != nullptr);
+
+            // 1. Manual seed track.
+            player->appendAndPlay(library[0]);
+            manual0Occ = player->queue().at(0).queueOccurrenceId;
+            QVERIFY(!manual0Occ.isEmpty());
+
+            // 2. First generated run (via = "radio").
+            session->beginGeneratedBatch(u"radio"_s, /*newRun=*/true);
+            player->injectTracks({library[1], library[2]});
+            QCOMPARE(player->queue().size(), 3);
+            radio1Occ = player->queue().at(1).queueOccurrenceId;
+            radio2Occ = player->queue().at(2).queueOccurrenceId;
+            run1 = session->autoplayRun();
+            QVERIFY(QueueSession::isValidEntryRunId(run1));
+
+            // 3. Manual neighbor + explicit non-generated manual detour between runs.
+            player->appendTracks({library[3]});
+            manual1Occ = player->queue().at(3).queueOccurrenceId;
+            const QStringList detourIds = session->enqueueEphemeral({library[4]}, /*playNext=*/false, u"test"_s);
+            QCOMPARE(detourIds.size(), 1);
+            detourOcc = detourIds.at(0);
+
+            // 4. Second generated run (via = "autoplay", distinct run ID).
+            session->beginGeneratedBatch(u"autoplay"_s, /*newRun=*/true);
+            player->injectTracks({library[5], library[6]});
+            auto1Occ = player->queue().at(5).queueOccurrenceId;
+            auto2Occ = player->queue().at(6).queueOccurrenceId;
+            run2 = session->autoplayRun();
+            QVERIFY(QueueSession::isValidEntryRunId(run2));
+            QVERIFY(run2 != run1);
+
+            // 5. Trailing manual neighbor + a generated track that is removed before save.
+            player->appendTracks({library[7]});
+            manual2Occ = player->queue().at(7).queueOccurrenceId;
+            player->injectTracks({library[8]});
+            deadOcc = player->queue().at(8).queueOccurrenceId;
+            QVERIFY(session->generatedOccurrenceIds().contains(deadOcc));
+            player->removeRows({8});
+            QCOMPARE(player->queue().size(), 8);
+
+            // Persist queue state and verify live-only per-occurrence provenance in both queue.state and queue.ephemeral.
+            session->saveQueueState();
+            session->saveCoreEphemeralIds();
+            QVERIFY(RuntimeFixture::flushSettings(*core.settings()));
+            persistedQueueId = session->queueId();
+
+            const QJsonObject persistedEphemeral = QJsonDocument::fromJson(
+                core.settings()->setting(u"queue.ephemeral"_s).toUtf8()).object();
+            QCOMPARE(persistedEphemeral.value(u"key"_s).toString(), persistedQueueId);
+            const QJsonObject persistedProv = persistedEphemeral.value(u"generated_provenance"_s).toObject();
+            QCOMPARE(persistedProv.size(), 4);
+            QVERIFY(!persistedProv.contains(manual0Occ));
+            QVERIFY(!persistedProv.contains(manual1Occ));
+            QVERIFY(!persistedProv.contains(detourOcc));
+            QVERIFY(!persistedProv.contains(manual2Occ));
+            QVERIFY(!persistedProv.contains(deadOcc));
+            QCOMPARE(persistedProv.value(radio1Occ).toObject().value(u"via"_s).toString(), u"radio"_s);
+            QCOMPARE(persistedProv.value(radio1Occ).toObject().value(u"run"_s).toString(), run1);
+            QCOMPARE(persistedProv.value(radio2Occ).toObject().value(u"via"_s).toString(), u"radio"_s);
+            QCOMPARE(persistedProv.value(radio2Occ).toObject().value(u"run"_s).toString(), run1);
+            QCOMPARE(persistedProv.value(auto1Occ).toObject().value(u"via"_s).toString(), u"autoplay"_s);
+            QCOMPARE(persistedProv.value(auto1Occ).toObject().value(u"run"_s).toString(), run2);
+            QCOMPARE(persistedProv.value(auto2Occ).toObject().value(u"via"_s).toString(), u"autoplay"_s);
+            QCOMPARE(persistedProv.value(auto2Occ).toObject().value(u"run"_s).toString(), run2);
+            QCOMPARE(persistedEphemeral.value(u"autoplay_run"_s).toString(), run2);
+            QCOMPARE(persistedEphemeral.value(u"autoplay_via"_s).toString(), u"autoplay"_s);
+        }
+
+        // Full restart against the same isolated state root.
+        QVERIFY(runtime->shutdown());
+        runtime.reset();
+        runtime = std::make_unique<RuntimeFixture>();
+        QVERIFY2(runtime->start(), qPrintable(runtime->startupError()));
+
+        auto &core = runtime->core();
+        auto *player = core.player();
+        auto *session = core.m_queueSession;
+        QVERIFY(session != nullptr);
+        QCOMPARE(session->queueId(), persistedQueueId);
+        QCOMPARE(player->queue().size(), 8);
+        QCOMPARE(session->generatedOccurrenceIds().size(), 4);
+        QVERIFY(!session->generatedOccurrenceIds().contains(manual0Occ));
+        QVERIFY(!session->generatedOccurrenceIds().contains(manual1Occ));
+        QVERIFY(!session->generatedOccurrenceIds().contains(detourOcc));
+        QVERIFY(!session->generatedOccurrenceIds().contains(manual2Occ));
+        QVERIFY(!session->generatedOccurrenceIds().contains(deadOcc));
+        QCOMPARE(session->autoplayRun(), run2);
+        QCOMPARE(core.queueAutoplayRun(), run2);
+
+        const auto trackByOcc = [&](const QString &occ) -> Track {
+            for (const Track &t : player->queue()) {
+                if (t.queueOccurrenceId == occ) return t;
+            }
+            return {};
+        };
+
+        // Verify per-occurrence playlist (act:listener) and queue (act:generated) provenance across restart.
+        for (const QString &manualOcc : {manual0Occ, manual1Occ, detourOcc, manual2Occ}) {
+            const Track t = trackByOcc(manualOcc);
+            QVERIFY(!t.queueOccurrenceId.isEmpty());
+            const auto plProv = session->entryProvenanceForTrack(t);
+            QVERIFY(plProv.has_value());
+            QCOMPARE(QString::fromStdString(plProv->act), u"listener"_s);
+            QVERIFY(!plProv->via.has_value());
+            QVERIFY(!plProv->run.has_value());
+            QVERIFY(!session->queueEntryProvenanceForTrack(t).has_value());
+        }
+        for (const QString &rOcc : {radio1Occ, radio2Occ}) {
+            const Track t = trackByOcc(rOcc);
+            const auto plProv = session->entryProvenanceForTrack(t);
+            QVERIFY(plProv.has_value());
+            QCOMPARE(QString::fromStdString(plProv->act), u"listener"_s);
+            QVERIFY(plProv->via.has_value() && *plProv->via == "radio");
+            QVERIFY(plProv->run.has_value() && QString::fromStdString(*plProv->run) == run1);
+            const auto qProv = session->queueEntryProvenanceForTrack(t);
+            QVERIFY(qProv.has_value());
+            QCOMPARE(QString::fromStdString(qProv->act), u"generated"_s);
+            QVERIFY(qProv->via.has_value() && *qProv->via == "radio");
+            QVERIFY(qProv->run.has_value() && QString::fromStdString(*qProv->run) == run1);
+        }
+        for (const QString &aOcc : {auto1Occ, auto2Occ}) {
+            const Track t = trackByOcc(aOcc);
+            const auto plProv = session->entryProvenanceForTrack(t);
+            QVERIFY(plProv.has_value());
+            QCOMPARE(QString::fromStdString(plProv->act), u"listener"_s);
+            QVERIFY(plProv->via.has_value() && *plProv->via == "autoplay");
+            QVERIFY(plProv->run.has_value() && QString::fromStdString(*plProv->run) == run2);
+            const auto qProv = session->queueEntryProvenanceForTrack(t);
+            QVERIFY(qProv.has_value());
+            QCOMPARE(QString::fromStdString(qProv->act), u"generated"_s);
+            QVERIFY(qProv->via.has_value() && *qProv->via == "autoplay");
+            QVERIFY(qProv->run.has_value() && QString::fromStdString(*qProv->run) == run2);
+        }
+
+        // Verify legacy settings restore (no generated_provenance key): valid via, empty via default, and corrupt via.
+        const QJsonArray allEphemeral{radio1Occ, radio2Occ, detourOcc, auto1Occ, auto2Occ, deadOcc};
+        const QJsonArray allGenerated{radio1Occ, radio2Occ, auto1Occ, auto2Occ, deadOcc};
+        const QString legacyRun = QString::fromStdString(muzaiten::musicdata::TypeId::mint("run").format());
+
+        session->restoreEphemeralIds(allEphemeral, allGenerated, legacyRun, u"radio"_s);
+        QCOMPARE(session->autoplayRun(), legacyRun);
+        QCOMPARE(session->generatedOccurrenceIds().size(), 4);
+        QVERIFY(!session->queueEntryProvenanceForTrack(trackByOcc(manual0Occ)).has_value());
+        QVERIFY(!session->queueEntryProvenanceForTrack(trackByOcc(detourOcc)).has_value());
+        {
+            const auto qProv = session->queueEntryProvenanceForTrack(trackByOcc(radio1Occ));
+            QVERIFY(qProv.has_value() && qProv->via == "radio" && qProv->run == legacyRun.toStdString());
+        }
+
+        session->restoreEphemeralIds(allEphemeral, allGenerated, legacyRun, QString{});
+        {
+            const auto qProv = session->queueEntryProvenanceForTrack(trackByOcc(auto1Occ));
+            QVERIFY(qProv.has_value() && qProv->via == "autoplay" && qProv->run == legacyRun.toStdString());
+        }
+
+        session->restoreEphemeralIds(allEphemeral, allGenerated, legacyRun, u"INVALID VIA!"_s);
+        {
+            const auto qProv = session->queueEntryProvenanceForTrack(trackByOcc(auto1Occ));
+            QVERIFY(qProv.has_value() && !qProv->via.has_value() && qProv->run == legacyRun.toStdString());
+        }
+
+        // Verify malformed generated_provenance shapes (non-object, bad run/via, manual/detour/dead rows).
+        session->restoreEphemeralIds(allEphemeral, allGenerated, legacyRun, u"radio"_s, QJsonValue(u"corrupt"_s));
+        QCOMPARE(session->autoplayRun(), QString{});
+        {
+            const auto qProv = session->queueEntryProvenanceForTrack(trackByOcc(radio1Occ));
+            QVERIFY(qProv.has_value() && qProv->act == "generated" && !qProv->via.has_value() && !qProv->run.has_value());
+        }
+
+        const QJsonObject mixedProv{
+            {radio1Occ, QJsonObject{{u"via"_s, u"radio"_s}, {u"run"_s, run1}}},
+            {radio2Occ, QJsonObject{{u"via"_s, u"org.example.mix"_s}, {u"run"_s, run1}}},
+            {auto1Occ, QJsonObject{{u"via"_s, u"autoplay"_s}, {u"run"_s, u"playlist_00000000000000000000000001"_s}}},
+            {auto2Occ, QJsonObject{{u"via"_s, u"Bad Via!"_s}, {u"run"_s, run2}}},
+            {manual0Occ, QJsonObject{{u"via"_s, u"radio"_s}, {u"run"_s, run1}}},
+            {detourOcc, QJsonObject{{u"via"_s, u"radio"_s}, {u"run"_s, run1}}},
+            {deadOcc, QJsonObject{{u"via"_s, u"radio"_s}, {u"run"_s, run1}}},
+        };
+        session->restoreEphemeralIds(allEphemeral, allGenerated, run2, u"autoplay"_s, mixedProv);
+        QCOMPARE(session->autoplayRun(), run2);
+        QVERIFY(!session->generatedOccurrenceIds().contains(manual0Occ));
+        QVERIFY(!session->generatedOccurrenceIds().contains(detourOcc));
+        QVERIFY(!session->generatedOccurrenceIds().contains(deadOcc));
+        QVERIFY(!session->queueEntryProvenanceForTrack(trackByOcc(manual0Occ)).has_value());
+        QVERIFY(!session->queueEntryProvenanceForTrack(trackByOcc(detourOcc)).has_value());
+        {
+            const auto r1 = session->entryProvenanceForTrack(trackByOcc(radio1Occ));
+            QVERIFY(r1 && r1->act == "listener" && r1->via == "radio" && r1->run == run1.toStdString());
+            const auto r2 = session->entryProvenanceForTrack(trackByOcc(radio2Occ));
+            QVERIFY(r2 && r2->act == "listener" && r2->via == "org.example.mix" && r2->run == run1.toStdString());
+            // Wrong-prefix run dropped without inheriting another run; valid via retained.
+            const auto a1 = session->entryProvenanceForTrack(trackByOcc(auto1Occ));
+            QVERIFY(a1 && a1->act == "listener" && a1->via == "autoplay" && !a1->run.has_value());
+            // Invalid via dropped; valid run retained.
+            const auto a2 = session->entryProvenanceForTrack(trackByOcc(auto2Occ));
+            QVERIFY(a2 && a2->act == "listener" && !a2->via.has_value() && a2->run == run2.toStdString());
+        }
+    }
 };
 
 QTEST_MAIN(QueueAutoplayTest)

@@ -240,3 +240,22 @@ state persists.
 Restoring, adding, or merging a saved queue keeps its private service tracks.
 Those tracks wait in place for their owning account. Signing in restores
 playback access at each track's existing queue position.
+
+### Generated queue provenance
+
+Each generated Queue occurrence retains its own generation source (`via`, such
+as `autoplay`, `radio`, or an owned reverse-DNS token) and canonical `run_*`
+identifier across restarts, scoped strictly to live generated occurrences.
+Persisted provenance is validated on load against Music Data Draft 6 `entry/1`
+rules: malformed or dead entries are discarded without affecting valid sibling
+occurrences, manual rows and non-generated detours are never labeled as
+generated, and older single-run settings payloads remain readable on upgrade.
+
+Persisting the current queue or saving a named queue in a Core generation
+records `entry/1` evidence with `act: "generated"` (and any validated `via` and
+`run`) for generated queue occurrences while leaving manual rows unlabeled.
+Saving queue rows into a Core playlist mints fresh playlist occurrence IDs and
+records `entry/1` evidence with `act: "listener"`, carrying each generated
+row's individual `via` and `run` and omitting both for manual rows. Generated
+recommendations stay excluded from queue-to-playlist diffs unless explicitly
+included.
