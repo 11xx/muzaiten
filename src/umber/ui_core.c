@@ -1,5 +1,6 @@
 #include "ui_internal.h"
 #include "ui_catalogue_cache.h"
+#include "p6/p6_utf8.h"
 #include "json.h"
 #include "sha256.h"
 
@@ -1271,7 +1272,7 @@ p6_text_input *mzt_active_text_input(mzt_ui *ui, uint32_t *out_style_id, gishur_
         (ui->active_modal == MZT_MODAL_SCROBBLING || !mzt_has_any_overlay(ui))) {
         mzt_history_pane *pane = mzt_ui_active_history_pane(ui);
         if (pane != NULL && pane->inline_row >= 0 && pane->inline_input.focused) {
-            if (out_style_id != NULL) *out_style_id = STYLE_SMALL;
+            if (out_style_id != NULL) *out_style_id = pane->inline_field == 0 ? STYLE_SMALL_BOLD : STYLE_SMALL;
             if (out_text_box != NULL) *out_text_box = pane->inline_box;
             return &pane->inline_input;
         }
@@ -10386,16 +10387,20 @@ static const char *inline_value(const mzt_scrobbler_dest *dest, int field) {
     return dest->endpoint[0] ? dest->endpoint : dest->api_root;
 }
 
-static bool inline_editable(const mzt_scrobbler_dest *dest) {
-    return dest != NULL && !dest->reserved && strcmp(dest->id, "lastfm") != 0 &&
-           strcmp(dest->id, "listenbrainz") != 0 && strcmp(dest->health, "busy") != 0;
+bool mzt_scrobbler_is_builtin(const mzt_scrobbler_dest *dest) {
+    return dest != NULL &&
+           (dest->reserved || strcmp(dest->id, "lastfm") == 0 || strcmp(dest->id, "listenbrainz") == 0);
+}
+
+bool mzt_scrobbler_inline_editable(const mzt_scrobbler_dest *dest) {
+    return dest != NULL && !mzt_scrobbler_is_builtin(dest) && strcmp(dest->health, "busy") != 0;
 }
 
 bool mzt_ui_sync_scrob_inline(mzt_ui *ui, mzt_history_pane *pane, const mzt_ipc_state *st) {
     if (pane->inline_row < 0) return false;
     const mzt_scrobbler_dest *dest = mzt_scrobbler_target(st, pane->inline_id);
     /* A skipped snapshot can conceal deletion and reuse of the ID. */
-    if (!inline_editable(dest) || st->connection_generation != pane->inline_connection ||
+    if (!mzt_scrobbler_inline_editable(dest) || st->connection_generation != pane->inline_connection ||
         (st->conn != MZT_CONN_DEMO && ui->live_seen_scrobble_rev != st->scrobble_push_rev) ||
         st->scrobblers_revision - pane->inline_revision > 1 ||
         strcmp(dest->kind, pane->inline_kind) != 0 ||
@@ -10417,15 +10422,28 @@ void mzt_ui_commit_scrob_inline(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
         if (win != NULL) mzt_sync_text_input_mode(ui, win);
         return;
     }
-    const char *val = p6_text_input_text(&pane->inline_input);
-    while (isspace((unsigned char)*val)) ++val;
+    const char *start = p6_text_input_text(&pane->inline_input);
+    while (*start == ' ' || *start == '\t' || *start == '\r' || *start == '\n') ++start;
+    size_t len = strlen(start);
+    while (len > 0U && (start[len - 1U] == ' ' || start[len - 1U] == '\t' ||
+                        start[len - 1U] == '\r' || start[len - 1U] == '\n')) {
+        --len;
+    }
     bool name = pane->inline_field == 0;
-    if (!*val) {
+    if (len == 0U) {
         mzt_ui_set_notice_ex(ui, "A scrobbler name or URL cannot be blank.", true, false, 5000);
-    } else if (strcmp(val, pane->inline_original) != 0 &&
-               !mzt_ipc_scrobbler_credentials_set_ex(ipc, pane->inline_id, name ? val : NULL,
-                                                      NULL, name ? NULL : val, NULL)) {
-        mzt_ui_set_notice_ex(ui, "Could not send the scrobbler edit.", true, false, 5000);
+    } else if (len >= sizeof(pane->inline_original) ||
+               p6_utf8_validate_single_line(start, len) != P6_OK) {
+        mzt_ui_set_notice_ex(ui, "Enter a valid single-line scrobbler name or URL.", true, false, 5000);
+    } else {
+        char trimmed[sizeof(pane->inline_original)];
+        memcpy(trimmed, start, len);
+        trimmed[len] = '\0';
+        if (strcmp(trimmed, pane->inline_original) != 0 &&
+            !mzt_ipc_scrobbler_credentials_set_ex(ipc, pane->inline_id, name ? trimmed : NULL,
+                                                   NULL, name ? NULL : trimmed, NULL)) {
+            mzt_ui_set_notice_ex(ui, "Could not send the scrobbler edit.", true, false, 5000);
+        }
     }
     mzt_ui_cancel_scrob_inline(ui, win);
 }
@@ -10642,10 +10660,17 @@ bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ip
         return true;
     case MZT_HHIT_SCROB_NAME:
     case MZT_HHIT_SCROB_URL:
-        if (inline_editable(&st->scrobblers[hit->index])) {
+        if (mzt_scrobbler_inline_editable(&st->scrobblers[hit->index])) {
             int field = hit->kind == MZT_HHIT_SCROB_NAME ? 0 : 1;
             if (pane->inline_row == hit->index && pane->inline_field == field) {
                 p6_text_input_set_focused(&pane->inline_input, true, (uint64_t)SDL_GetTicks());
+                if (pane->inline_box.width > 1.0f) {
+                    mzt_text_geom_ctx gctx;
+                    p6_text_geom geom = mzt_make_text_geom(&gctx, ui, field == 0 ? STYLE_SMALL_BOLD : STYLE_SMALL);
+                    bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+                    (void)p6_text_input_mouse_down(&pane->inline_input, ui->mouse_x - pane->inline_box.x,
+                                                   pane->inline_box.width, shift, (uint64_t)mzt_now_ms(), &geom);
+                }
                 mzt_sync_text_input_mode(ui, win);
                 return true;
             }
