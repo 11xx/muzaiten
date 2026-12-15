@@ -609,6 +609,8 @@ private:
 
     QJsonObject handleExtensionManagementOptions(const QJsonObject &args);
     QJsonObject handleExtensionCapabilityGrant(const QJsonObject &args);
+    QJsonObject handleExtensionSettingsGet(const QJsonObject &args);
+    QJsonObject handleExtensionSettingsSet(const QJsonObject &args);
     QJsonObject handleExtensionCredentialsCopy(const QJsonObject &args);
     QJsonObject handleExtensionSignInBegin(const QJsonObject &args);
     QJsonObject handleExtensionSignInView(const QJsonObject &args);

@@ -2,6 +2,7 @@
 
 #include "core/AsyncResult.h"
 #include "core/Track.h"
+#include "extensions/ExtensionSettings.h"
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QMetaType>
@@ -105,6 +106,7 @@ struct ExtensionStatus {
     QString message;
     QVector<ExtensionAction> actions;
     QVector<ExtensionDestination> destinations;
+    QVector<ExtensionSettingDefinition> settings;
     QStringList services;
     QVector<ExtensionServiceItem> serviceItems;
     ExtensionStreamingCapacity streamingCapacity;

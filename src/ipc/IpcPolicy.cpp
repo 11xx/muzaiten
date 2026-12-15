@@ -339,6 +339,8 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         || command == QLatin1String("legacy-adoption-run")
         || command == QLatin1String("extension-management-options")
         || command == QLatin1String("extension-capability-grant")
+        || command == QLatin1String("extension-settings-get")
+        || command == QLatin1String("extension-settings-set")
         || command == QLatin1String("extension-credentials-copy")
         || command == QLatin1String("extension-signin-begin")
         || command == QLatin1String("extension-signin-view")

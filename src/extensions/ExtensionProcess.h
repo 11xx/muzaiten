@@ -42,8 +42,11 @@ public:
     using IncomingReply = std::function<void(QJsonObject, QString)>;
     using Reply = std::function<void(Async::Result<QJsonObject>)>;
     ExtensionProcess(ExtensionManifest manifest, QString data, QString state, QString cache,
-                     QObject *parent = nullptr, std::shared_ptr<ExtensionDiagnostics> diagnostics = std::make_shared<ExtensionDiagnostics>());
+                     QObject *parent = nullptr,
+                     std::shared_ptr<ExtensionDiagnostics> diagnostics = std::make_shared<ExtensionDiagnostics>(),
+                     QJsonObject effectiveSettings = {});
     ~ExtensionProcess() override;
+    const QJsonObject &effectiveSettings() const { return m_effectiveSettings; }
     static QString publicReason(const QString &value);
     static QString requestError(const QString &method, const QJsonObject &error,
                                 const std::optional<ExtensionConnectionRef> &scope = std::nullopt);
@@ -78,6 +81,7 @@ private:
     };
     ExtensionManifest m_manifest;
     QString m_data, m_state, m_cache;
+    QJsonObject m_effectiveSettings;
     QProcess *m_process = nullptr;
     QTimer m_timer;
     QByteArray m_input;

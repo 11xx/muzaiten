@@ -35,6 +35,7 @@
 #include "extensions/ServiceRouting.h"
 #include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionSecrets.h"
+#include "extensions/ExtensionSettings.h"
 #include "features/FeatureStore.h"
 #include "ui/AudioAnalysisData.h"
 #include "features/QueryEmbedding.h"
@@ -1785,6 +1786,7 @@ QJsonArray RuntimeIpcV2::v2Capabilities()
         QStringLiteral("extensions-catalogue"),
         QStringLiteral("extensions-signin"),
         QStringLiteral("extensions-vault"),
+        QStringLiteral("extensions-settings"),
         QStringLiteral("radio"),
         QStringLiteral("timebase"),
         QStringLiteral("audio-profile"),
@@ -2252,6 +2254,10 @@ void RuntimeIpcV2::wireSignals()
         connect(m_core.m_extensions, &ExtensionHost::catalogueArtworkUpdated, this, &RuntimeIpcV2::onCatalogueArtworkUpdated);
         connect(m_core.m_extensions, &ExtensionHost::extensionsChanged, this, [this] {
             publishDomainEvent(QStringLiteral("extensions"), {QStringLiteral("extensions")});
+        });
+        connect(m_core.m_extensions, &ExtensionHost::extensionSettingsChanged, this, [this](const QString &extensionId) {
+            publishDomainEvent(QStringLiteral("extensions"), {QStringLiteral("settings")},
+                               {{QStringLiteral("extension_id"), extensionId}});
         });
         connect(m_core.m_extensions, &ExtensionHost::signInChanged, this, [this](const QString &extensionId) {
             publishDomainEvent(QStringLiteral("extensions"), {QStringLiteral("signin")},
@@ -3306,6 +3312,8 @@ std::optional<QJsonObject> RuntimeIpcV2::dispatch(const QString &command, const 
     // Extension Sign-In & Secret Vault
     if (command == QLatin1String("extension-management-options")) return handleExtensionManagementOptions(args);
     if (command == QLatin1String("extension-capability-grant")) return handleExtensionCapabilityGrant(args);
+    if (command == QLatin1String("extension-settings-get")) return handleExtensionSettingsGet(args);
+    if (command == QLatin1String("extension-settings-set")) return handleExtensionSettingsSet(args);
     if (command == QLatin1String("extension-credentials-copy")) return handleExtensionCredentialsCopy(args);
     if (command == QLatin1String("extension-signin-begin")) return handleExtensionSignInBegin(args);
     if (command == QLatin1String("extension-signin-view")) return handleExtensionSignInView(args);
@@ -16456,6 +16464,72 @@ QJsonObject RuntimeIpcV2::handleExtensionCapabilityGrant(const QJsonObject &args
         return makeError(host->lastError(), QStringLiteral("extension-grant-error"));
     }
     return handleExtensionManagementOptions(args);
+}
+
+QJsonObject RuntimeIpcV2::handleExtensionSettingsGet(const QJsonObject &args)
+{
+    auto *host = m_core.m_extensions;
+    if (!host) {
+        return makeError(QStringLiteral("Extensions are unavailable"), QStringLiteral("unavailable"));
+    }
+    const QJsonValue idVal = args.value(QStringLiteral("extension_id"));
+    if (!idVal.isString() || !ExtensionSettings::isValidExtensionId(idVal.toString())) {
+        return makeError(QStringLiteral("extension-settings-get requires a valid string \"extension_id\""),
+                         QStringLiteral("invalid-request"));
+    }
+    const auto res = host->extensionSettings(idVal.toString());
+    if (!res.ok) {
+        return makeError(res.errorMessage, res.errorCode);
+    }
+    return {
+        {QStringLiteral("extension_id"), res.snapshot.extensionId},
+        {QStringLiteral("settings"), ExtensionSettings::schemaToJson(res.snapshot.settings)},
+        {QStringLiteral("values"), res.snapshot.values},
+        {QStringLiteral("restart_required"), res.snapshot.restartRequired},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handleExtensionSettingsSet(const QJsonObject &args)
+{
+    auto *host = m_core.m_extensions;
+    if (!host) {
+        return makeError(QStringLiteral("Extensions are unavailable"), QStringLiteral("unavailable"));
+    }
+    const QJsonValue idVal = args.value(QStringLiteral("extension_id"));
+    if (!idVal.isString() || !ExtensionSettings::isValidExtensionId(idVal.toString())) {
+        return makeError(QStringLiteral("extension-settings-set requires a valid string \"extension_id\""),
+                         QStringLiteral("invalid-request"));
+    }
+    const QJsonValue resetVal = args.value(QStringLiteral("reset"));
+    const QJsonValue valuesVal = args.value(QStringLiteral("values"));
+    if (!resetVal.isUndefined() && !resetVal.isBool()) {
+        return makeError(QStringLiteral("extension-settings-set \"reset\" must be a boolean"),
+                         QStringLiteral("invalid-request"));
+    }
+    const bool reset = resetVal.toBool(false);
+    ExtensionHost::ExtensionSettingsResult res;
+    if (reset) {
+        if (!valuesVal.isUndefined()) {
+            return makeError(QStringLiteral("Specify either \"values\" or \"reset\": true, not both"),
+                             QStringLiteral("invalid-request"));
+        }
+        res = host->resetExtensionSettings(idVal.toString());
+    } else {
+        if (!valuesVal.isObject()) {
+            return makeError(QStringLiteral("extension-settings-set requires a \"values\" object or \"reset\": true"),
+                             QStringLiteral("invalid-request"));
+        }
+        res = host->setExtensionSettings(idVal.toString(), valuesVal.toObject());
+    }
+    if (!res.ok) {
+        return makeError(res.errorMessage, res.errorCode);
+    }
+    return {
+        {QStringLiteral("extension_id"), res.snapshot.extensionId},
+        {QStringLiteral("settings"), ExtensionSettings::schemaToJson(res.snapshot.settings)},
+        {QStringLiteral("values"), res.snapshot.values},
+        {QStringLiteral("restart_required"), res.snapshot.restartRequired},
+    };
 }
 
 QJsonObject RuntimeIpcV2::handleExtensionCredentialsCopy(const QJsonObject &args)

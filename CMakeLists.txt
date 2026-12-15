@@ -1053,6 +1053,7 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/extensions/ExtensionMediaResolver.cpp
     src/extensions/ExtensionOutbox.cpp
     src/extensions/ExtensionProcess.cpp
+    src/extensions/ExtensionSettings.cpp
     src/extensions/ExtensionTypes.cpp
     src/extensions/ObservationLookup.cpp
 )

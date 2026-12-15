@@ -45,6 +45,18 @@ public:
         int activationCheckTimeoutOverrideMs = 0;
         int launchProbationMs = 10000;
     };
+    struct ExtensionSettingsSnapshot {
+        QString extensionId;
+        QVector<ExtensionSettingDefinition> settings;
+        QJsonObject values;
+        bool restartRequired = false;
+    };
+    struct ExtensionSettingsResult {
+        bool ok = false;
+        QString errorCode;
+        QString errorMessage;
+        ExtensionSettingsSnapshot snapshot;
+    };
     static Paths defaultPaths(const AppPaths::Profile &profile);
     ExtensionHost(Paths paths, SettingsStore &settings, QObject *parent = nullptr);
     ExtensionHost(Paths paths, SettingsStore &settings, Timing timing, QObject *parent = nullptr);
@@ -53,6 +65,9 @@ public:
     bool needsCompatibilityReleaseCheck(const QString &id, bool remoteChecksEnabled) const;
     std::shared_ptr<const ServiceRoutingTable> serviceRouting() const;
     bool setServiceRoute(const QString &service, const QString &extensionId);
+    ExtensionSettingsResult extensionSettings(const QString &id) const;
+    ExtensionSettingsResult setExtensionSettings(const QString &id, const QJsonObject &values);
+    ExtensionSettingsResult resetExtensionSettings(const QString &id);
     bool setEnabled(const QString &id, bool enabled, bool acknowledgeBacklog = false,
                     const QStringList &optionalGrants = {});
     void approveUpdate(const QString &id, const QStringList &optionalGrants,
@@ -217,6 +232,7 @@ public:
     QJsonObject handleIpc(const QString &command, const QJsonObject &args);
 signals:
     void extensionsChanged();
+    void extensionSettingsChanged(QString extensionId);
     void serviceRoutingChanged(std::shared_ptr<const ServiceRoutingTable> routing);
     void catalogueUpdated(ExtensionCatalogue::Update update);
     void catalogueArtworkUpdated(ExtensionArtwork::RouteImage update);

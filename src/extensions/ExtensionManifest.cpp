@@ -2,6 +2,7 @@
 #include "extensions/ExtensionArtwork.h"
 #include "extensions/ExtensionCatalogueWire.h"
 #include "extensions/ExtensionSecrets.h"
+#include "extensions/ExtensionSettings.h"
 
 #include <QCryptographicHash>
 #include <QDir>
@@ -381,6 +382,12 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
         }
         check.declared = true;
         result.activationCheck = std::move(check);
+    }
+    const auto settingsValue = object.value(QStringLiteral("settings"));
+    if (!settingsValue.isUndefined()) {
+        auto parsedSettings = ExtensionSettings::parseManifestSettings(settingsValue);
+        if (!parsedSettings) return fail(parsedSettings.error());
+        result.status.settings = std::move(*parsedSettings);
     }
     if (verifyExecutable) {
         QFile binary(result.status.executable);

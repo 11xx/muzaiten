@@ -118,10 +118,14 @@ void ExtensionProcess::Incoming::retire()
 }
 
 ExtensionProcess::ExtensionProcess(ExtensionManifest manifest, QString data, QString state,
-                                   QString cache, QObject *parent, std::shared_ptr<ExtensionDiagnostics> diagnostics)
+                                   QString cache, QObject *parent, std::shared_ptr<ExtensionDiagnostics> diagnostics,
+                                   QJsonObject effectiveSettings)
     : QObject(parent), m_manifest(std::move(manifest)), m_data(std::move(data)),
       m_state(std::move(state)), m_cache(std::move(cache)), m_diagnostics(std::move(diagnostics))
 {
+    if (!m_manifest.status.settings.isEmpty()) {
+        m_effectiveSettings = ExtensionSettings::effectiveValues(m_manifest.status.settings, effectiveSettings);
+    }
     m_timer.setInterval(100);
     connect(&m_timer, &QTimer::timeout, this, &ExtensionProcess::tick);
 }
@@ -183,13 +187,17 @@ bool ExtensionProcess::start()
     m_process->setProgram(m_manifest.status.executable);
     m_process->setArguments(m_manifest.arguments);
     connect(m_process, &QProcess::started, this, [this] {
-        send({{QStringLiteral("v"), 1}, {QStringLiteral("type"), QStringLiteral("hello")},
-              {QStringLiteral("protocol_versions"), ExtensionProtocol::versions},
-              {QStringLiteral("host_features"), QJsonArray::fromStringList(ExtensionProtocol::features)},
-              {QStringLiteral("features"), QJsonArray::fromStringList(m_manifest.negotiatedFeatures)},
-              {QStringLiteral("host"), QJsonObject{{QStringLiteral("name"), QStringLiteral("muzaiten")},
-                                                  {QStringLiteral("version"), QString::fromLatin1(muzaiten::buildVersion)}}},
-              {QStringLiteral("granted"), QJsonArray::fromStringList(m_manifest.status.granted)}});
+        QJsonObject hello{{QStringLiteral("v"), 1}, {QStringLiteral("type"), QStringLiteral("hello")},
+                          {QStringLiteral("protocol_versions"), ExtensionProtocol::versions},
+                          {QStringLiteral("host_features"), QJsonArray::fromStringList(ExtensionProtocol::features)},
+                          {QStringLiteral("features"), QJsonArray::fromStringList(m_manifest.negotiatedFeatures)},
+                          {QStringLiteral("host"), QJsonObject{{QStringLiteral("name"), QStringLiteral("muzaiten")},
+                                                              {QStringLiteral("version"), QString::fromLatin1(muzaiten::buildVersion)}}},
+                          {QStringLiteral("granted"), QJsonArray::fromStringList(m_manifest.status.granted)}};
+        if (!m_manifest.status.settings.isEmpty()) {
+            hello.insert(QStringLiteral("settings"), m_effectiveSettings);
+        }
+        send(hello);
     });
     connect(m_process, &QProcess::readyReadStandardOutput, this, &ExtensionProcess::readOutput);
     connect(m_process, &QProcess::readyReadStandardError, this, &ExtensionProcess::readTimingOutput);

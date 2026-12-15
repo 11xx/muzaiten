@@ -15,6 +15,7 @@
 #include "extensions/ExtensionOutbox.h"
 #include "extensions/ExtensionProcess.h"
 #include "extensions/ExtensionSecrets.h"
+#include "extensions/ExtensionSettings.h"
 #include "app/AppPaths.h"
 #include "core/MediaRef.h"
 #include "core/SecretRedactor.h"
@@ -264,6 +265,7 @@ public:
     struct Entry {
         ExtensionManifest manifest;
         ExtensionProcess *process = nullptr;
+        std::optional<QJsonObject> deliveredSettings;
         std::shared_ptr<ExtensionDiagnostics> diagnostics = std::make_shared<ExtensionDiagnostics>();
         ExtensionAuth *signIn = nullptr;
         Approval approval;
@@ -508,6 +510,7 @@ public:
     quint64 nextNavigation = 0;
     Async::RequestId nextRequest = 0;
     QString error;
+    QString settingsRoot;
     bool initialized = false, storageHealthy = false, backlogsLoaded = false, shuttingDown = false;
     bool shutdownStarting = false, shutdownDraining = false, refreshPending = false, outboxClosed = false, outboxClosing = false;
     bool correlationsDrained = true, shutdownStorageClean = true;
@@ -631,6 +634,10 @@ public:
           })
     {
         qRegisterMetaType<std::shared_ptr<const ServiceRoutingTable>>("std::shared_ptr<const ServiceRoutingTable>");
+        const QString hostStateDir = !paths.outboxPath.isEmpty()
+            ? QFileInfo(paths.outboxPath).absolutePath()
+            : QFileInfo(paths.stateRoot).absolutePath();
+        settingsRoot = QDir(hostStateDir).filePath(QStringLiteral("extension-settings"));
         const int idealThreads = QThread::idealThreadCount();
         artworkWorker.setMaxThreadCount(std::clamp(idealThreads > 0 ? idealThreads / 2 : 2, 2, 3));
         for (auto manifest : ExtensionManifestReader::discover(paths.manifestDirs + releases.directories())) {
@@ -1381,12 +1388,24 @@ public:
         failPendingTrackThumbs(entry.manifest.status.id);
         entry.artworkRoot.reset();
         entry.speculativeResolves.clear();
+        entry.deliveredSettings.reset();
         if (entry.process) {
             ++entry.generation;
             entry.process->stop();
             entry.process->deleteLater();
             entry.process = nullptr;
         }
+    }
+    QJsonObject effectiveSettingsFor(const Entry &entry) const
+    {
+        if (entry.manifest.status.settings.isEmpty()) return {};
+        const QJsonObject stored = ExtensionSettings::loadStoredValues(settingsRoot, entry.manifest.status.id);
+        return ExtensionSettings::effectiveValues(entry.manifest.status.settings, stored);
+    }
+    bool restartRequiredFor(const Entry &entry, const QJsonObject &effective) const
+    {
+        return entry.process && entry.process->running() && !entry.process->stopping()
+            && entry.deliveredSettings.has_value() && *entry.deliveredSettings != effective;
     }
     void flushPendingScoped(Entry &entry)
     {
@@ -2535,9 +2554,13 @@ public:
         resetDelivery(entry);
         entry.retiredDelivery.clear();
         const auto generation = ++entry.generation;
+        const QJsonObject effectiveSettings = effectiveSettingsFor(entry);
         auto *process = new ExtensionProcess(entry.manifest,
-            QDir(paths.dataRoot).filePath(id), QDir(paths.stateRoot).filePath(id), QDir(paths.cacheRoot).filePath(id), q, entry.diagnostics);
+            QDir(paths.dataRoot).filePath(id), QDir(paths.stateRoot).filePath(id), QDir(paths.cacheRoot).filePath(id),
+            q, entry.diagnostics, effectiveSettings);
         entry.process = process;
+        entry.deliveredSettings = entry.manifest.status.settings.isEmpty()
+            ? std::nullopt : std::optional<QJsonObject>(effectiveSettings);
         process->speculativeLeaseCount = [this, id, generation]() -> qsizetype {
             const auto *current = find(id);
             if (!current || current->generation != generation) return 0;
@@ -2602,6 +2625,7 @@ public:
             current->fetching = false;
             current->idleStopping = false;
             current->opening.reset();
+            current->deliveredSettings.reset();
             invalidateCatalogue(*current, reason == u"extension_protocol_error"_s
                 ? u"invalid_catalogue_reply"_s : u"extension_unavailable"_s, false);
             failPendingScoped(*current, QStringLiteral("extension_unavailable"),
@@ -2642,7 +2666,11 @@ public:
             requested(id, generation, method, params, incoming, std::move(reply));
         };
         emit q->extensionsChanged();
-        return process->start();
+        if (!process->start()) {
+            entry.deliveredSettings.reset();
+            return false;
+        }
+        return true;
     }
     Async::RequestId requestTrackAction(const QString &id, const QString &method, QJsonObject params,
                                         const QString &accountPin, std::function<void(Async::Result<QJsonObject>)> done,
@@ -4900,6 +4928,129 @@ QVector<ExtensionStatus> ExtensionHost::extensionStatuses(const QString &filter,
 std::shared_ptr<const ServiceRoutingTable> ExtensionHost::serviceRouting() const
 {
     return d && d->routingTable ? d->routingTable : ServiceRoutingTable::empty();
+}
+ExtensionHost::ExtensionSettingsResult ExtensionHost::extensionSettings(const QString &id) const
+{
+    if (d->shuttingDown) {
+        return {false, QStringLiteral("unavailable"), QStringLiteral("Extension host is shutting down"), {}};
+    }
+    if (!ExtensionSettings::isValidExtensionId(id)) {
+        return {false, QStringLiteral("invalid-request"), QStringLiteral("Invalid extension identifier"), {}};
+    }
+    const auto *entry = d->find(id);
+    if (!entry) {
+        return {false, QStringLiteral("not-found"), QStringLiteral("Extension not found"), {}};
+    }
+    if (!entry->manifest.valid) {
+        if (entry->manifest.status.state == ExtensionStatus::State::NeedsUpdate) {
+            return {false, QStringLiteral("needs-update"),
+                    QStringLiteral("Extension requires a host update before settings can be inspected"), {}};
+        }
+        return {false, QStringLiteral("invalid-manifest"), QStringLiteral("Extension manifest is invalid"), {}};
+    }
+    const QJsonObject effective = d->effectiveSettingsFor(*entry);
+    return {
+        true,
+        {},
+        {},
+        ExtensionSettingsSnapshot{
+            id,
+            entry->manifest.status.settings,
+            effective,
+            d->restartRequiredFor(*entry, effective),
+        },
+    };
+}
+ExtensionHost::ExtensionSettingsResult ExtensionHost::setExtensionSettings(const QString &id, const QJsonObject &values)
+{
+    if (d->shuttingDown) {
+        return {false, QStringLiteral("unavailable"), QStringLiteral("Extension host is shutting down"), {}};
+    }
+    if (!ExtensionSettings::isValidExtensionId(id)) {
+        return {false, QStringLiteral("invalid-request"), QStringLiteral("Invalid extension identifier"), {}};
+    }
+    const auto *entry = d->find(id);
+    if (!entry) {
+        return {false, QStringLiteral("not-found"), QStringLiteral("Extension not found"), {}};
+    }
+    if (!entry->manifest.valid) {
+        if (entry->manifest.status.state == ExtensionStatus::State::NeedsUpdate) {
+            return {false, QStringLiteral("needs-update"),
+                    QStringLiteral("Extension requires a host update before settings can be changed"), {}};
+        }
+        return {false, QStringLiteral("invalid-manifest"), QStringLiteral("Extension manifest is invalid"), {}};
+    }
+    const auto validated = ExtensionSettings::validateUpdate(entry->manifest.status.settings, values);
+    if (!validated) {
+        return {false, QStringLiteral("invalid-request"), validated.error(), {}};
+    }
+    const QJsonObject existingStored = ExtensionSettings::loadStoredValues(d->settingsRoot, id);
+    const QJsonObject beforeEffective = ExtensionSettings::effectiveValues(entry->manifest.status.settings, existingStored);
+    QJsonObject afterEffective = beforeEffective;
+    if (!validated->isEmpty()) {
+        const QJsonObject merged = ExtensionSettings::mergeStoredValues(entry->manifest.status.settings, existingStored, *validated);
+        QString saveError;
+        if (!ExtensionSettings::saveStoredValues(d->settingsRoot, id, merged, &saveError)) {
+            return {false, QStringLiteral("storage-error"),
+                    saveError.isEmpty() ? QStringLiteral("Cannot save extension settings") : saveError, {}};
+        }
+        afterEffective = ExtensionSettings::effectiveValues(entry->manifest.status.settings, merged);
+    }
+    if (beforeEffective != afterEffective) {
+        emit extensionSettingsChanged(id);
+    }
+    return {
+        true,
+        {},
+        {},
+        ExtensionSettingsSnapshot{
+            id,
+            entry->manifest.status.settings,
+            afterEffective,
+            d->restartRequiredFor(*entry, afterEffective),
+        },
+    };
+}
+ExtensionHost::ExtensionSettingsResult ExtensionHost::resetExtensionSettings(const QString &id)
+{
+    if (d->shuttingDown) {
+        return {false, QStringLiteral("unavailable"), QStringLiteral("Extension host is shutting down"), {}};
+    }
+    if (!ExtensionSettings::isValidExtensionId(id)) {
+        return {false, QStringLiteral("invalid-request"), QStringLiteral("Invalid extension identifier"), {}};
+    }
+    const auto *entry = d->find(id);
+    if (!entry) {
+        return {false, QStringLiteral("not-found"), QStringLiteral("Extension not found"), {}};
+    }
+    if (!entry->manifest.valid) {
+        if (entry->manifest.status.state == ExtensionStatus::State::NeedsUpdate) {
+            return {false, QStringLiteral("needs-update"),
+                    QStringLiteral("Extension requires a host update before settings can be reset"), {}};
+        }
+        return {false, QStringLiteral("invalid-manifest"), QStringLiteral("Extension manifest is invalid"), {}};
+    }
+    const QJsonObject beforeEffective = d->effectiveSettingsFor(*entry);
+    QString resetError;
+    if (!ExtensionSettings::resetStoredValues(d->settingsRoot, id, &resetError)) {
+        return {false, QStringLiteral("storage-error"),
+                resetError.isEmpty() ? QStringLiteral("Cannot reset extension settings") : resetError, {}};
+    }
+    const QJsonObject afterEffective = ExtensionSettings::effectiveValues(entry->manifest.status.settings, {});
+    if (beforeEffective != afterEffective) {
+        emit extensionSettingsChanged(id);
+    }
+    return {
+        true,
+        {},
+        {},
+        ExtensionSettingsSnapshot{
+            id,
+            entry->manifest.status.settings,
+            afterEffective,
+            d->restartRequiredFor(*entry, afterEffective),
+        },
+    };
 }
 bool ExtensionHost::setServiceRoute(const QString &service, const QString &extensionId)
 {
