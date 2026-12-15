@@ -2543,6 +2543,7 @@ private slots:
                 return {-1, {}};
             }
             const QByteArray err = p.readAllStandardError();
+            if (p.exitStatus() != QProcess::NormalExit) return {-1, err};
             if (p.exitCode() != 0) qWarning("mdcheck stderr: %s", err.constData());
             return {p.exitCode(), p.readAllStandardOutput()};
         };
@@ -2554,7 +2555,9 @@ private slots:
 
             const auto [lintCode, lintOut] = runMdcheck({u"lint"_s, qpath});
             QVERIFY2(lintCode == 0, qPrintable(u"mdcheck lint failed on "_s + qpath));
-            const auto lintArr = QJsonDocument::fromJson(lintOut).array();
+            const auto lintDoc = QJsonDocument::fromJson(lintOut);
+            QVERIFY2(lintDoc.isArray(), "Expected a JSON array of lint findings");
+            const auto lintArr = lintDoc.array();
 
             if (path == shareMlb || path == sharePersMlb || path == shareMzt || path == sharePersMzt) {
                 QVERIFY2(lintArr.isEmpty(),
