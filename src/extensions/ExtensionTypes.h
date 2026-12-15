@@ -97,6 +97,7 @@ struct ExtensionStatus {
     QString publisherFingerprint, remoteVersion, releaseHold, autoUpdateReason, failedVersion, rollbackReason, reviewDigest;
     bool autoUpdate = false, autoUpdateEligible = false;
     QString id, name, version, publisher, executable;
+    QString recommendationLabel;
     QStringList capabilities, optionalCapabilities, availableOptional, granted;
     QVector<ExtensionReadiness> readiness;
     QVector<ExtensionConnectionStatus> connections;

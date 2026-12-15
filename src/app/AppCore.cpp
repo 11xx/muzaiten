@@ -658,6 +658,10 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     });
     m_queueAutoplay = m_state != nullptr
         && m_state->setting(QStringLiteral("queue.autoplay"), QStringLiteral("0")) == QStringLiteral("1");
+    if (m_state != nullptr) {
+        const QString storedSource = m_state->setting(QStringLiteral("queue.autoplay.source"), QStringLiteral("auto"));
+        m_queueAutoplaySourcePref = normalizeAutoplaySourcePreference(storedSource).value_or(QStringLiteral("auto"));
+    }
     loadExtensionMetadataCache();
     m_queueSession->setServiceRoutingProvider([this] { return serviceRouting(); });
     m_queueSession->setExtensionTrackHydrator(
@@ -762,16 +766,20 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
             lastRouting = next;
             if (m_queueSession) m_queueSession->serviceRoutingChanged();
             m_player->serviceRoutingChanged(wasChecking && !next->checkingFingerprints());
-            if (!m_player->queue().isEmpty() && m_player->queue().last().hasServiceSource()) {
+            if (!m_player->queue().isEmpty()
+                || m_queueAutoplaySourcePref.startsWith(QLatin1String("extension:"))) {
                 emit dynamicQueueStateChanged();
-                maybeTopUpDynamicQueue(m_player->queueIndex());
+                if (!m_player->queue().isEmpty()) maybeTopUpDynamicQueue(m_player->queueIndex());
             }
         });
     connect(m_player, &PlayerCore::trackStartBlocked, this, [this](const QString &message) {
         emit notice(message, 8000);
     });
     connect(m_extensions, &ExtensionHost::extensionsChanged, this, [this]() {
-        if (!m_shutdownStarted) scheduleExtensionQueueBackfill();
+        if (!m_shutdownStarted) {
+            scheduleExtensionQueueBackfill();
+            emit dynamicQueueStateChanged();
+        }
     });
     auto &settings = scrobbleSettings();
     ScrobbleSessions::RetainedSettings retained;
@@ -3000,6 +3008,8 @@ void AppCore::setupMprisWiring()
         }
         if (!m_exhaustedTail.isEmpty() && m_exhaustedTail != tail) {
             m_exhaustedTail.clear();
+            m_exhaustedSeed.clear();
+            m_exhaustedOrigin.clear();
             emit dynamicQueueStateChanged();
         }
         if (!m_player->radioActive()) playbackIntentChanged();
@@ -3976,6 +3986,11 @@ QJsonObject AppCore::ipcStatus() const
     const bool canGenerate = queueCanGenerate();
     const QString continuationKind = queueContinuationKind();
     const QString autoplaySource = queueAutoplaySource();
+    const QString autoplaySourceId = queueAutoplaySourceId();
+    const QString autoplayPref = queueAutoplayPreference();
+    const QString autoplayLabel = queueAutoplayLabel();
+    const QString autoplayReason = queueAutoplayReason();
+    const QJsonArray autoplaySources = queueAutoplaySourcesJson();
     const QString autoplayRun = queueAutoplayRun();
     const QString observedId = m_queueSession ? m_queueSession->observedId() : QString{};
     QJsonObject queueObj{
@@ -3990,6 +4005,11 @@ QJsonObject AppCore::ipcStatus() const
         {QStringLiteral("queue_can_generate"), canGenerate},
         {QStringLiteral("queue_continuation_kind"), continuationKind},
         {QStringLiteral("queue_autoplay_source"), autoplaySource},
+        {QStringLiteral("queue_autoplay_source_id"), autoplaySourceId},
+        {QStringLiteral("queue_autoplay_preference"), autoplayPref},
+        {QStringLiteral("queue_autoplay_label"), autoplayLabel},
+        {QStringLiteral("queue_autoplay_reason"), autoplayReason},
+        {QStringLiteral("queue_autoplay_sources"), autoplaySources},
         {QStringLiteral("queue_autoplay_run"), autoplayRun},
         {QStringLiteral("queue_generated_start_index"), queueGeneratedStartIndex()},
         {QStringLiteral("dynamic_queue_has_more"), dynHasMore},
@@ -4022,6 +4042,11 @@ QJsonObject AppCore::ipcStatus() const
     status.insert(QStringLiteral("queue_can_generate"), canGenerate);
     status.insert(QStringLiteral("queue_continuation_kind"), continuationKind);
     status.insert(QStringLiteral("queue_autoplay_source"), autoplaySource);
+    status.insert(QStringLiteral("queue_autoplay_source_id"), autoplaySourceId);
+    status.insert(QStringLiteral("queue_autoplay_preference"), autoplayPref);
+    status.insert(QStringLiteral("queue_autoplay_label"), autoplayLabel);
+    status.insert(QStringLiteral("queue_autoplay_reason"), autoplayReason);
+    status.insert(QStringLiteral("queue_autoplay_sources"), autoplaySources);
     status.insert(QStringLiteral("queue_autoplay_run"), autoplayRun);
     status.insert(QStringLiteral("dynamic_queue_has_more"), dynHasMore);
     status.insert(QStringLiteral("dynamic_queue_loading"), dynLoading);
@@ -7662,8 +7687,8 @@ QJsonObject AppCore::submitQueueTracks(const QVector<Track> &tracks, QueuePlacem
 
 bool AppCore::dynamicQueueHasMore() const
 {
-    return m_serviceRadio.has_value() || (m_dynamicQueueContinuation
-        && !m_dynamicQueueContinuation->nextCursor.isNull());
+    return (m_serviceRadio.has_value() && resolveQueueAutoplay().continueServiceRadio)
+        || (m_dynamicQueueContinuation && !m_dynamicQueueContinuation->nextCursor.isNull());
 }
 
 bool AppCore::dynamicQueueLoading() const
@@ -7678,7 +7703,10 @@ bool AppCore::dynamicQueueIsGenerated() const
 
 QString AppCore::queueContinuationKind() const
 {
-    if (m_serviceRadio || (m_player && m_player->radioActive())) return QStringLiteral("generated");
+    if ((m_serviceRadio && resolveQueueAutoplay().continueServiceRadio)
+        || (m_player && m_player->radioActive())) {
+        return QStringLiteral("generated");
+    }
     return m_dynamicQueueContinuation ? m_dynamicQueueContinuation->kind : QStringLiteral("none");
 }
 
@@ -7710,17 +7738,46 @@ int AppCore::queueGeneratedStartIndex() const
     return -1;
 }
 
-bool AppCore::queueCanGenerate() const
+std::optional<QString> AppCore::normalizeAutoplaySourcePreference(const QString &raw)
 {
-    if (!m_player || m_shutdownStarted) return false;
-    if (dynamicQueueIsGenerated()) return true;
-    if (m_dynamicQueueContinuation) return false;
-    const int index = m_player->continuationSeedIndex();
-    if (index < 0) return false;
-    const auto &track = m_player->queue().at(index);
-    if (track.queueOccurrenceId == m_exhaustedTail) return false;
-    if (track.hasServiceSource())
-        return m_extensions && m_extensions->canStartTrackRadio(track);
+    const QString trimmed = raw.trimmed();
+    if (trimmed.isEmpty() || trimmed.compare(QLatin1String("auto"), Qt::CaseInsensitive) == 0) {
+        return QStringLiteral("auto");
+    }
+    if (trimmed.compare(QLatin1String("local"), Qt::CaseInsensitive) == 0) {
+        return QStringLiteral("local");
+    }
+    if (trimmed.startsWith(QLatin1String("extension:"))) {
+        const QString extId = trimmed.mid(10);
+        if (extId.isEmpty() || extId.size() > 64) return std::nullopt;
+        const QChar first = extId.at(0);
+        const bool firstOk = (first >= QLatin1Char('a') && first <= QLatin1Char('z'))
+            || (first >= QLatin1Char('0') && first <= QLatin1Char('9'));
+        if (!firstOk) return std::nullopt;
+        for (qsizetype i = 1; i < extId.size(); ++i) {
+            const QChar c = extId.at(i);
+            const bool ok = (c >= QLatin1Char('a') && c <= QLatin1Char('z'))
+                || (c >= QLatin1Char('0') && c <= QLatin1Char('9'))
+                || c == QLatin1Char('.') || c == QLatin1Char('-');
+            if (!ok) return std::nullopt;
+        }
+        return QStringLiteral("extension:") + extId;
+    }
+    return std::nullopt;
+}
+
+bool AppCore::isGeneratedQueueRow(const Track &track) const
+{
+    if (m_queueSession != nullptr && !track.queueOccurrenceId.isEmpty()
+        && m_queueSession->generatedOccurrenceIds().contains(track.queueOccurrenceId)) {
+        return true;
+    }
+    return !track.path.isEmpty() && m_radioPickPaths.contains(track.path);
+}
+
+bool AppCore::isEligibleLocalAutoplaySeed(const Track &track) const
+{
+    if (track.hasServiceSource() || track.missing || track.path.isEmpty()) return false;
     // Selected queues carry admitted library identity. Opening the catalogue
     // for each status event would put storage reads on the playback path.
     if (m_selectedHistory) return track.localFile && !track.localFile->adHoc && track.localCatalogue;
@@ -7728,43 +7785,405 @@ bool AppCore::queueCanGenerate() const
     return !local.path.isEmpty() && !local.missing && !local.hasServiceSource();
 }
 
-QString AppCore::queueAutoplaySource() const
+QString AppCore::extensionIdForTrack(const Track &track) const
 {
-    const auto extensionDisplayName = [this](const QString &extensionId) -> QString {
-        if (extensionId.isEmpty()) return {};
-        if (m_extensions) {
-            for (const auto &st : m_extensions->extensions()) {
-                if (st.id == extensionId) {
-                    const QString display = st.name.trimmed();
-                    return display.isEmpty() ? extensionId : display;
-                }
+    if (const auto media = MediaRef::fromUri(track.path)) {
+        if (!media->extensionId.isEmpty()) return media->extensionId;
+    }
+    if (track.extensionListing && !track.extensionListing->ownerExtension.isEmpty()) {
+        return track.extensionListing->ownerExtension;
+    }
+    if (track.hasServiceSource() && m_extensions) {
+        if (const auto session = m_extensions->readyTrackSession(track, QStringLiteral("radio"))) {
+            return session->extension;
+        }
+        const auto route = serviceRouting()->routeTrack(track);
+        if (!route.extensionId.isEmpty()) return route.extensionId;
+        if (const auto routed = MediaRef::fromUri(route.uri)) return routed->extensionId;
+    }
+    return {};
+}
+
+QString AppCore::extensionDisplayName(const QString &extensionId) const
+{
+    if (extensionId.isEmpty()) return {};
+    if (m_extensions) {
+        for (const auto &st : m_extensions->extensions()) {
+            if (st.id == extensionId) {
+                const QString display = st.name.trimmed();
+                return display.isEmpty() ? extensionId : display;
             }
         }
-        return extensionId;
-    };
-    const auto trackExtensionId = [this](const Track &track) -> QString {
-        if (const auto media = MediaRef::fromUri(track.path)) {
-            if (!media->extensionId.isEmpty()) return media->extensionId;
-        }
-        if (track.extensionListing && !track.extensionListing->ownerExtension.isEmpty()) {
-            return track.extensionListing->ownerExtension;
-        }
-        if (track.hasServiceSource() && m_extensions) {
-            if (const auto session = m_extensions->readyTrackSession(track, QStringLiteral("radio"))) {
-                return session->extension;
+    }
+    return extensionId;
+}
+
+QString AppCore::extensionRecommendationLabel(const QString &extensionId) const
+{
+    if (extensionId.isEmpty() || !m_extensions) return {};
+    for (const auto &st : m_extensions->extensions()) {
+        if (st.id == extensionId) return st.recommendationLabel;
+    }
+    return {};
+}
+
+AppCore::AutoplayResolution AppCore::resolveQueueAutoplay() const
+{
+    AutoplayResolution out;
+    if (!m_player || m_shutdownStarted) return out;
+
+    if (m_player->radioActive()) {
+        out.canGenerate = true;
+        out.explicitStartRadio = true;
+        out.origin = QStringLiteral("local");
+        out.sourceName = QStringLiteral("Local Radio");
+        return out;
+    }
+
+    const auto extensionRadioProblem = [this](const QString &extId) -> QString {
+        if (!m_extensions) return QStringLiteral("Extensions are unavailable");
+        const auto statuses = m_extensions->extensions();
+        const ExtensionStatus *found = nullptr;
+        for (const auto &st : statuses) {
+            if (st.id == extId) {
+                found = &st;
+                break;
             }
-            const auto route = serviceRouting()->routeTrack(track);
-            if (!route.extensionId.isEmpty()) return route.extensionId;
-            if (const auto routed = MediaRef::fromUri(route.uri)) return routed->extensionId;
+        }
+        if (!found) {
+            return QStringLiteral("Selected Autoplay source (%1) is not installed").arg(extId);
+        }
+        const QString name = found->name.trimmed().isEmpty() ? extId : found->name.trimmed();
+        if (!extensionCanInvokeActions(found->state)) {
+            if (found->state == ExtensionStatus::State::Disabled) {
+                return QStringLiteral("%1 is disabled").arg(name);
+            }
+            if (found->state == ExtensionStatus::State::NeedsApproval) {
+                return QStringLiteral("%1 needs approval").arg(name);
+            }
+            if (found->state == ExtensionStatus::State::NeedsUpdate) {
+                return QStringLiteral("%1 needs an update").arg(name);
+            }
+            return QStringLiteral("%1 is unavailable").arg(name);
+        }
+        if (!found->granted.contains(QStringLiteral("radio"))
+            || !found->granted.contains(QStringLiteral("media.resolve"))) {
+            return QStringLiteral("%1 does not provide radio recommendations").arg(name);
+        }
+        if (found->state == ExtensionStatus::State::NeedsSignIn) {
+            return QStringLiteral("%1 needs sign-in").arg(name);
+        }
+        for (const auto &r : found->readiness) {
+            if (r.capability != QLatin1String("radio") && r.capability != QLatin1String("media.resolve")) {
+                continue;
+            }
+            if (r.state == ExtensionReadiness::State::NeedsSignIn) {
+                return QStringLiteral("%1 needs sign-in").arg(name);
+            }
+            if (r.state == ExtensionReadiness::State::Degraded
+                || r.state == ExtensionReadiness::State::Unavailable) {
+                return QStringLiteral("%1 recommendations are unavailable").arg(name);
+            }
+        }
+        if (found->granted.contains(QStringLiteral("connections"))
+            && m_extensions->activeConnectionId(extId).isEmpty()) {
+            return QStringLiteral("%1 is not connected").arg(name);
         }
         return {};
     };
 
+    const auto &queue = m_player->queue();
+    const bool explicitServiceRadio = m_radioAutoplay.has_value();
+    const QString &pref = m_queueAutoplaySourcePref;
+    const bool isAuto = pref.isEmpty() || pref == QLatin1String("auto");
+    const bool isLocalPref = pref == QLatin1String("local");
+    const QString prefExtId = pref.startsWith(QLatin1String("extension:")) ? pref.mid(10) : QString{};
+
+    // Explicit Start Radio stays explicit regardless of Autoplay source preference.
+    if (explicitServiceRadio) {
+        if (m_serviceRadio) {
+            const QString &extId = m_serviceRadio->session.extension;
+            out.canGenerate = true;
+            out.continueServiceRadio = true;
+            out.explicitStartRadio = true;
+            out.seedIndex = m_player->continuationSeedIndex();
+            out.origin = QStringLiteral("extension:") + extId;
+            out.extensionId = extId;
+            out.sourceName = extensionDisplayName(extId);
+            out.label = extensionRecommendationLabel(extId);
+            return out;
+        }
+        if (m_dynamicQueueContinuation && m_dynamicQueueContinuation->kind == QLatin1String("generated")
+            && !m_dynamicQueueContinuation->extensionId.isEmpty()) {
+            const QString &extId = m_dynamicQueueContinuation->extensionId;
+            out.canGenerate = true;
+            out.continueGeneratedCatalogue = true;
+            out.explicitStartRadio = true;
+            out.seedIndex = m_player->continuationSeedIndex();
+            out.origin = QStringLiteral("extension:") + extId;
+            out.extensionId = extId;
+            out.sourceName = extensionDisplayName(extId);
+            out.label = extensionRecommendationLabel(extId);
+            return out;
+        }
+    }
+
+    // Finite or unknown collection continuations run ahead of Autoplay generation.
+    if (m_dynamicQueueContinuation && m_dynamicQueueContinuation->kind != QLatin1String("generated")) {
+        return out;
+    }
+
+    // Continue an intact generated Autoplay session when compatible with current preference.
     if (m_serviceRadio) {
+        const QString &extId = m_serviceRadio->session.extension;
+        const QString radioOrigin = QStringLiteral("extension:") + extId;
+        if (isAuto || pref == radioOrigin) {
+            out.origin = radioOrigin;
+            out.extensionId = extId;
+            out.sourceName = extensionDisplayName(extId);
+            out.label = extensionRecommendationLabel(extId);
+            const QString problem = extensionRadioProblem(extId);
+            if (!problem.isEmpty()) {
+                out.reason = problem;
+                return out;
+            }
+            const int tailIdx = m_player->continuationSeedIndex();
+            if (tailIdx >= 0 && tailIdx < queue.size()) {
+                const auto liveSession = m_extensions
+                    ? m_extensions->readyTrackSession(queue.at(tailIdx), QStringLiteral("radio"))
+                    : std::nullopt;
+                if (liveSession && *liveSession == m_serviceRadio->session) {
+                    out.canGenerate = true;
+                    out.continueServiceRadio = true;
+                    out.seedIndex = tailIdx;
+                    return out;
+                }
+            }
+            out.reason = QStringLiteral("%1 radio session is no longer active").arg(out.sourceName);
+            return out;
+        }
+    }
+    if (m_dynamicQueueContinuation && m_dynamicQueueContinuation->kind == QLatin1String("generated")
+        && !m_dynamicQueueContinuation->extensionId.isEmpty()) {
+        const QString &extId = m_dynamicQueueContinuation->extensionId;
+        const QString contOrigin = QStringLiteral("extension:") + extId;
+        if (isAuto || pref == contOrigin) {
+            out.canGenerate = true;
+            out.continueGeneratedCatalogue = true;
+            out.seedIndex = m_player->continuationSeedIndex();
+            out.origin = contOrigin;
+            out.extensionId = extId;
+            out.sourceName = extensionDisplayName(extId);
+            out.label = extensionRecommendationLabel(extId);
+            return out;
+        }
+    }
+
+    if (queue.isEmpty()) return out;
+
+    const int tailIdx = m_player->continuationSeedIndex();
+    const QString tailOcc = (tailIdx >= 0 && tailIdx < queue.size())
+        ? queue.at(tailIdx).queueOccurrenceId : QString{};
+
+    QVector<int> scanOrder;
+    scanOrder.reserve(queue.size());
+    int shuffledLast = -1;
+    if (m_player->shuffleMode() != ShuffleMode::Off && !m_player->radioActive()
+        && m_player->queueIndex() >= 0 && m_player->queueIndex() < queue.size()
+        && !m_player->shuffleHasPendingRows()) {
+        shuffledLast = m_player->queueIndex();
+        scanOrder.append(shuffledLast);
+    }
+    for (int i = static_cast<int>(queue.size()) - 1; i >= 0; --i) {
+        if (i != shuffledLast) scanOrder.append(i);
+    }
+
+    const auto isPlayableRow = [](const Track &track) {
+        return !track.missing && !track.path.isEmpty() && track.extensionListingError.isEmpty();
+    };
+    const auto originForTrack = [this](const Track &track) -> QString {
+        if (!track.hasServiceSource()) return QStringLiteral("local");
+        const QString extId = extensionIdForTrack(track);
+        return extId.isEmpty() ? QString{} : (QStringLiteral("extension:") + extId);
+    };
+    const auto isExhausted = [&](const QString &origin, const QString &seedOcc) {
+        if (m_exhaustedTail.isEmpty() || tailOcc.isEmpty() || m_exhaustedTail != tailOcc) return false;
+        if (!m_exhaustedOrigin.isEmpty() && m_exhaustedOrigin != origin) return false;
+        if (!m_exhaustedSeed.isEmpty() && m_exhaustedSeed != seedOcc) return false;
+        return true;
+    };
+
+    if (isLocalPref) {
+        out.origin = QStringLiteral("local");
+        out.sourceName = QStringLiteral("Local Radio");
+        bool sawLocal = false;
+        bool sawMissingLocal = false;
+        for (int idx : scanOrder) {
+            const Track &track = queue.at(idx);
+            if (isGeneratedQueueRow(track) || track.hasServiceSource()) continue;
+            sawLocal = true;
+            if (!isPlayableRow(track)) {
+                sawMissingLocal = true;
+                continue;
+            }
+            if (!isEligibleLocalAutoplaySeed(track)) continue;
+            if (isExhausted(out.origin, track.queueOccurrenceId)) {
+                out.reason = QStringLiteral("No more recommendations from Local Radio");
+                return out;
+            }
+            out.canGenerate = true;
+            out.seedIndex = idx;
+            return out;
+        }
+        if (sawLocal) {
+            out.reason = sawMissingLocal
+                ? QStringLiteral("Local tracks in the queue are unavailable for Local Radio")
+                : QStringLiteral("Local tracks in the queue are not in the library");
+        } else {
+            out.reason = QStringLiteral("No local library track in the queue");
+        }
+        return out;
+    }
+
+    if (!prefExtId.isEmpty()) {
+        out.origin = pref;
+        out.extensionId = prefExtId;
+        out.sourceName = extensionDisplayName(prefExtId);
+        out.label = extensionRecommendationLabel(prefExtId);
+        const QString problem = extensionRadioProblem(prefExtId);
+        if (!problem.isEmpty()) {
+            out.reason = problem;
+            return out;
+        }
+        const QString activeConnId = m_extensions ? m_extensions->activeConnectionId(prefExtId) : QString{};
+        bool sawOrigin = false;
+        bool sawMissing = false;
+        bool sawOtherAccount = false;
+        for (int idx : scanOrder) {
+            const Track &track = queue.at(idx);
+            if (isGeneratedQueueRow(track) || !track.hasServiceSource()) continue;
+            if (extensionIdForTrack(track) != prefExtId) continue;
+            sawOrigin = true;
+            if (!isPlayableRow(track)) {
+                sawMissing = true;
+                continue;
+            }
+            if (m_extensions && m_extensions->canStartTrackRadio(track)) {
+                if (isExhausted(out.origin, track.queueOccurrenceId)) {
+                    out.reason = QStringLiteral("No more recommendations from %1").arg(out.sourceName);
+                    return out;
+                }
+                out.canGenerate = true;
+                out.seedIndex = idx;
+                return out;
+            }
+            if (!track.extensionConnectionId.isEmpty() && !activeConnId.isEmpty()
+                && track.extensionConnectionId != activeConnId) {
+                sawOtherAccount = true;
+            }
+        }
+        if (sawOtherAccount) {
+            out.reason = QStringLiteral("%1 tracks in the queue belong to another account").arg(out.sourceName);
+        } else if (sawOrigin && sawMissing) {
+            out.reason = QStringLiteral("%1 tracks in the queue are unavailable").arg(out.sourceName);
+        } else if (sawOrigin) {
+            out.reason = QStringLiteral("No eligible %1 track in the queue").arg(out.sourceName);
+        } else {
+            out.reason = QStringLiteral("No %1 track in the queue").arg(out.sourceName);
+        }
+        return out;
+    }
+
+    int explicitIdx = -1;
+    for (int idx : scanOrder) {
+        const Track &track = queue.at(idx);
+        if (!isGeneratedQueueRow(track) && isPlayableRow(track)) {
+            explicitIdx = idx;
+            break;
+        }
+    }
+    int chosenIdx = tailIdx;
+    if (explicitIdx >= 0 && tailIdx >= 0 && tailIdx < queue.size() && isGeneratedQueueRow(queue.at(tailIdx))) {
+        const QString tailOrigin = originForTrack(queue.at(tailIdx));
+        const QString explicitOrigin = originForTrack(queue.at(explicitIdx));
+        if (!explicitOrigin.isEmpty() && tailOrigin != explicitOrigin) {
+            chosenIdx = explicitIdx;
+        }
+    } else if (chosenIdx < 0) {
+        chosenIdx = explicitIdx;
+    }
+
+    if (chosenIdx < 0 || chosenIdx >= queue.size()) {
+        out.reason = QStringLiteral("No playable track in the queue");
+        return out;
+    }
+    const Track &seed = queue.at(chosenIdx);
+    const QString seedOrigin = originForTrack(seed);
+
+    if (seed.hasServiceSource()) {
+        const QString extId = extensionIdForTrack(seed);
+        out.origin = seedOrigin;
+        out.extensionId = extId;
+        out.sourceName = extensionDisplayName(extId);
+        out.label = extensionRecommendationLabel(extId);
+        if (isExhausted(out.origin, seed.queueOccurrenceId)) {
+            out.reason = QStringLiteral("No more recommendations from %1").arg(out.sourceName);
+            return out;
+        }
+        if (m_extensions && m_extensions->canStartTrackRadio(seed)) {
+            out.canGenerate = true;
+            out.seedIndex = chosenIdx;
+            return out;
+        }
+        if (!extId.isEmpty()) {
+            const QString problem = extensionRadioProblem(extId);
+            if (!problem.isEmpty()) {
+                out.reason = problem;
+            } else {
+                const QString activeConnId = m_extensions ? m_extensions->activeConnectionId(extId) : QString{};
+                if (!seed.extensionConnectionId.isEmpty() && !activeConnId.isEmpty()
+                    && seed.extensionConnectionId != activeConnId) {
+                    out.reason = QStringLiteral("%1 track belongs to another account").arg(out.sourceName);
+                } else {
+                    out.reason = QStringLiteral("%1 cannot start radio from this track").arg(out.sourceName);
+                }
+            }
+        } else {
+            out.reason = QStringLiteral("Extension radio is unavailable for this track");
+        }
+        return out;
+    }
+
+    out.origin = QStringLiteral("local");
+    out.sourceName = QStringLiteral("Local Radio");
+    if (isExhausted(out.origin, seed.queueOccurrenceId)) {
+        out.reason = QStringLiteral("No more recommendations from Local Radio");
+        return out;
+    }
+    if (isEligibleLocalAutoplaySeed(seed)) {
+        out.canGenerate = true;
+        out.seedIndex = chosenIdx;
+        return out;
+    }
+    out.reason = QStringLiteral("Track is not in the library");
+    return out;
+}
+
+bool AppCore::queueCanGenerate() const
+{
+    return resolveQueueAutoplay().canGenerate;
+}
+
+QString AppCore::queueAutoplaySource() const
+{
+    const auto resolved = resolveQueueAutoplay();
+    if (resolved.canGenerate && !resolved.sourceName.isEmpty()) {
+        return resolved.sourceName;
+    }
+    if (m_serviceRadio && resolved.continueServiceRadio) {
         return extensionDisplayName(m_serviceRadio->session.extension);
     }
-    if (m_dynamicQueueContinuation
-        && m_dynamicQueueContinuation->kind == QLatin1String("generated")
+    if (m_dynamicQueueContinuation && m_dynamicQueueContinuation->kind == QLatin1String("generated")
         && !m_dynamicQueueContinuation->extensionId.isEmpty()) {
         return extensionDisplayName(m_dynamicQueueContinuation->extensionId);
     }
@@ -7781,7 +8200,7 @@ QString AppCore::queueAutoplaySource() const
                 if (track.queueOccurrenceId.isEmpty() || !generated.contains(track.queueOccurrenceId)) {
                     continue;
                 }
-                const QString extId = trackExtensionId(track);
+                const QString extId = extensionIdForTrack(track);
                 if (!extId.isEmpty()) {
                     return extensionDisplayName(extId);
                 }
@@ -7792,19 +8211,6 @@ QString AppCore::queueAutoplaySource() const
             }
         }
     }
-    if (queueCanGenerate()) {
-        const int index = m_player ? m_player->continuationSeedIndex() : -1;
-        if (index >= 0 && index < m_player->queue().size()) {
-            const auto &seed = m_player->queue().at(index);
-            if (seed.hasServiceSource()) {
-                const QString extId = trackExtensionId(seed);
-                if (!extId.isEmpty()) {
-                    return extensionDisplayName(extId);
-                }
-            }
-        }
-        return QStringLiteral("Local Radio");
-    }
     if (m_player && !m_radioPickPaths.isEmpty()) {
         for (const auto &track : m_player->queue()) {
             if (m_radioPickPaths.contains(track.path)) {
@@ -7813,6 +8219,172 @@ QString AppCore::queueAutoplaySource() const
         }
     }
     return {};
+}
+
+QString AppCore::queueAutoplaySourceId() const
+{
+    const auto resolved = resolveQueueAutoplay();
+    if (resolved.canGenerate && !resolved.origin.isEmpty()) {
+        return resolved.origin;
+    }
+    if (m_player && m_player->radioActive()) {
+        return QStringLiteral("local");
+    }
+    if (m_player && m_queueSession) {
+        const auto &generated = m_queueSession->generatedOccurrenceIds();
+        if (!generated.isEmpty()) {
+            const auto &queue = m_player->queue();
+            bool hasLocalGenerated = false;
+            for (qsizetype i = queue.size(); i-- > 0;) {
+                const auto &track = queue.at(i);
+                if (track.queueOccurrenceId.isEmpty() || !generated.contains(track.queueOccurrenceId)) {
+                    continue;
+                }
+                const QString extId = extensionIdForTrack(track);
+                if (!extId.isEmpty()) {
+                    return QStringLiteral("extension:") + extId;
+                }
+                hasLocalGenerated = true;
+            }
+            if (hasLocalGenerated) return QStringLiteral("local");
+        }
+    }
+    return {};
+}
+
+QString AppCore::queueAutoplayLabel() const
+{
+    const QString sourceId = queueAutoplaySourceId();
+    if (sourceId.startsWith(QLatin1String("extension:"))) {
+        return extensionRecommendationLabel(sourceId.mid(10));
+    }
+    return {};
+}
+
+QString AppCore::queueAutoplayReason() const
+{
+    const auto resolved = resolveQueueAutoplay();
+    return resolved.canGenerate ? QString{} : resolved.reason;
+}
+
+QJsonArray AppCore::queueAutoplaySourcesJson() const
+{
+    QJsonArray out;
+    const QString &pref = m_queueAutoplaySourcePref;
+    out.append(QJsonObject{
+        {QStringLiteral("id"), QStringLiteral("auto")},
+        {QStringLiteral("label"), QStringLiteral("Automatic")},
+        {QStringLiteral("recommendation_label"), QString{}},
+        {QStringLiteral("available"), true},
+        {QStringLiteral("selected"), pref.isEmpty() || pref == QLatin1String("auto")},
+        {QStringLiteral("reason"), QString{}},
+    });
+    out.append(QJsonObject{
+        {QStringLiteral("id"), QStringLiteral("local")},
+        {QStringLiteral("label"), QStringLiteral("Local Radio")},
+        {QStringLiteral("recommendation_label"), QString{}},
+        {QStringLiteral("available"), true},
+        {QStringLiteral("selected"), pref == QLatin1String("local")},
+        {QStringLiteral("reason"), QString{}},
+    });
+    const QString prefExtId = pref.startsWith(QLatin1String("extension:")) ? pref.mid(10) : QString{};
+    bool prefIncluded = pref.isEmpty() || pref == QLatin1String("auto") || pref == QLatin1String("local");
+    if (m_extensions) {
+        auto statuses = m_extensions->extensions();
+        std::ranges::sort(statuses, [](const ExtensionStatus &a, const ExtensionStatus &b) {
+            const QString na = a.name.trimmed().isEmpty() ? a.id : a.name.trimmed();
+            const QString nb = b.name.trimmed().isEmpty() ? b.id : b.name.trimmed();
+            const int cmp = na.compare(nb, Qt::CaseInsensitive);
+            return cmp != 0 ? cmp < 0 : a.id < b.id;
+        });
+        for (const auto &st : statuses) {
+            const bool isSelected = !prefExtId.isEmpty() && st.id == prefExtId;
+            const bool enabled = extensionCanInvokeActions(st.state);
+            const bool hasRadio = st.granted.contains(QStringLiteral("radio"))
+                && st.granted.contains(QStringLiteral("media.resolve"));
+            if ((!enabled || !hasRadio) && !isSelected) continue;
+            const QString name = st.name.trimmed().isEmpty() ? st.id : st.name.trimmed();
+            QString reason;
+            if (!enabled) {
+                reason = st.state == ExtensionStatus::State::Disabled
+                    ? QStringLiteral("Disabled") : QStringLiteral("Unavailable");
+            } else if (!hasRadio) {
+                reason = QStringLiteral("Radio not granted");
+            } else if (st.state == ExtensionStatus::State::NeedsSignIn) {
+                reason = QStringLiteral("Needs sign-in");
+            } else {
+                for (const auto &r : st.readiness) {
+                    if (r.capability != QLatin1String("radio")
+                        && r.capability != QLatin1String("media.resolve")) {
+                        continue;
+                    }
+                    if (r.state == ExtensionReadiness::State::NeedsSignIn) {
+                        reason = QStringLiteral("Needs sign-in");
+                        break;
+                    }
+                    if (r.state == ExtensionReadiness::State::Degraded
+                        || r.state == ExtensionReadiness::State::Unavailable) {
+                        reason = QStringLiteral("Unavailable");
+                        break;
+                    }
+                }
+                if (reason.isEmpty() && st.granted.contains(QStringLiteral("connections"))
+                    && m_extensions->activeConnectionId(st.id).isEmpty()) {
+                    reason = QStringLiteral("Not connected");
+                }
+            }
+            out.append(QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("extension:") + st.id},
+                {QStringLiteral("label"), name},
+                {QStringLiteral("recommendation_label"), st.recommendationLabel},
+                {QStringLiteral("available"), reason.isEmpty()},
+                {QStringLiteral("selected"), isSelected},
+                {QStringLiteral("reason"), reason},
+            });
+            if (isSelected) prefIncluded = true;
+        }
+    }
+    if (!prefIncluded && !prefExtId.isEmpty()) {
+        out.append(QJsonObject{
+            {QStringLiteral("id"), pref},
+            {QStringLiteral("label"), prefExtId},
+            {QStringLiteral("recommendation_label"), QString{}},
+            {QStringLiteral("available"), false},
+            {QStringLiteral("selected"), true},
+            {QStringLiteral("reason"), QStringLiteral("Not installed")},
+        });
+    }
+    return out;
+}
+
+bool AppCore::setQueueAutoplaySource(const QString &source, QString *error)
+{
+    const auto normalized = normalizeAutoplaySourcePreference(source);
+    if (!normalized) {
+        if (error) *error = QStringLiteral("Invalid Autoplay source");
+        return false;
+    }
+    if (m_queueAutoplaySourcePref == *normalized) return true;
+    m_queueAutoplaySourcePref = *normalized;
+    if (m_state) {
+        m_state->setSetting(QStringLiteral("queue.autoplay.source"), m_queueAutoplaySourcePref);
+    }
+    ++m_playbackIntent;
+    m_exhaustedTail.clear();
+    m_exhaustedSeed.clear();
+    m_exhaustedOrigin.clear();
+    if (!m_radioAutoplay) {
+        m_serviceRadio.reset();
+        if (m_dynamicQueueContinuation && m_dynamicQueueContinuation->kind == QLatin1String("generated")) {
+            m_dynamicQueueContinuation.reset();
+            if (m_extensions) m_extensions->closeCatalogue(m_dynamicQueueOwner);
+        }
+    }
+    emit dynamicQueueStateChanged();
+    if (queueAutoplay() && m_player && !m_player->radioActive()) {
+        maybeTopUpDynamicQueue(m_player->queueIndex());
+    }
+    return true;
 }
 
 QString AppCore::queueAutoplayRun() const
@@ -9142,6 +9714,8 @@ void AppCore::clearDynamicQueueContinuation()
     m_queueRequest.reset();
     m_serviceRadio.reset();
     m_exhaustedTail.clear();
+    m_exhaustedSeed.clear();
+    m_exhaustedOrigin.clear();
     if (m_dynamicQueueContinuation) {
         m_dynamicQueueContinuation.reset();
         if (m_extensions && !m_settingDynamicQueue) m_extensions->closeCatalogue(m_dynamicQueueOwner);
@@ -9184,18 +9758,48 @@ void AppCore::requestQueueContinuation(bool automatic)
         if (!automatic) appendRadioBatch(m_radioBatchSize);
         return;
     }
-    if (!dynamicQueueHasMore() && !queueCanGenerate()) return;
-    const int index = m_player->continuationSeedIndex();
-    if (index < 0) return;
-    const Track seed = m_player->queue().at(index);
+    const int tailIndex = m_player->continuationSeedIndex();
+    if (tailIndex < 0) return;
+    const Track &tailTrack = m_player->queue().at(tailIndex);
+
+    if (m_dynamicQueueContinuation && m_dynamicQueueContinuation->kind != QLatin1String("generated")) {
+        if (m_dynamicQueueContinuation->nextCursor.isNull()) return;
+        const auto request = ++m_queueRequestSerial;
+        m_queueRequest = QueueRequest{request, m_player->queueRevision(), tailTrack.queueOccurrenceId,
+                                      tailTrack.queueOccurrenceId, tailTrack.path, automatic,
+                                      m_playbackIntent, m_queueAutoplaySourcePref, {}, true};
+        emit dynamicQueueStateChanged();
+        if (!acceptQueueRequest(request)) return finishQueueRequest(request);
+        requestCataloguePage(request);
+        return;
+    }
+
+    const auto resolved = resolveQueueAutoplay();
+    if (!resolved.canGenerate) return;
+    if (resolved.continueGeneratedCatalogue && m_dynamicQueueContinuation) {
+        if (m_dynamicQueueContinuation->nextCursor.isNull()) return;
+        const auto request = ++m_queueRequestSerial;
+        m_queueRequest = QueueRequest{request, m_player->queueRevision(), tailTrack.queueOccurrenceId,
+                                      tailTrack.queueOccurrenceId, tailTrack.path, automatic,
+                                      m_playbackIntent, m_queueAutoplaySourcePref, resolved.origin, true};
+        emit dynamicQueueStateChanged();
+        if (!acceptQueueRequest(request)) return finishQueueRequest(request);
+        requestCataloguePage(request);
+        return;
+    }
+    if (resolved.seedIndex < 0 || resolved.seedIndex >= m_player->queue().size()) return;
+    const Track seed = m_player->queue().at(resolved.seedIndex);
     const auto request = ++m_queueRequestSerial;
-    m_queueRequest = QueueRequest{request, m_player->queueRevision(), seed.queueOccurrenceId,
-                                  seed.path, automatic, m_playbackIntent};
+    m_queueRequest = QueueRequest{request, m_player->queueRevision(), tailTrack.queueOccurrenceId,
+                                  seed.queueOccurrenceId, seed.path, automatic,
+                                  m_playbackIntent, m_queueAutoplaySourcePref, resolved.origin, false};
     emit dynamicQueueStateChanged();
     if (!acceptQueueRequest(request)) return finishQueueRequest(request);
-    if (m_dynamicQueueContinuation) requestCataloguePage(request);
-    else if (m_serviceRadio || seed.hasServiceSource()) requestServiceRecommendations(seed, request);
-    else requestLocalRecommendations(seed, request);
+    if (resolved.continueServiceRadio || !resolved.extensionId.isEmpty()) {
+        requestServiceRecommendations(seed, request);
+    } else {
+        requestLocalRecommendations(seed, request);
+    }
 }
 
 bool AppCore::acceptQueueRequest(quint64 request) const
@@ -9212,9 +9816,20 @@ bool AppCore::acceptQueueRequest(quint64 request) const
         || blockedByRepeat
         || m_player->stopAfterStatus().mode != PlayerCore::StopAfterMode::None
         || (!finite && !queueAutoplay()))) return false;
-    const int index = m_player->continuationSeedIndex();
-    return index >= 0 && m_player->queue().at(index).queueOccurrenceId == m_queueRequest->tail
-        && m_player->queue().at(index).path == m_queueRequest->path;
+    const int tailIndex = m_player->continuationSeedIndex();
+    if (tailIndex < 0 || m_player->queue().at(tailIndex).queueOccurrenceId != m_queueRequest->tail) return false;
+    if (m_queueRequest->catalogueContinuation) {
+        return m_player->queue().at(tailIndex).path == m_queueRequest->path;
+    }
+    if (m_queueRequest->preference != m_queueAutoplaySourcePref) return false;
+    const auto resolved = resolveQueueAutoplay();
+    if (!resolved.canGenerate || resolved.origin != m_queueRequest->origin
+        || resolved.seedIndex < 0 || resolved.seedIndex >= m_player->queue().size()) {
+        return false;
+    }
+    const Track &liveSeed = m_player->queue().at(resolved.seedIndex);
+    return liveSeed.queueOccurrenceId == m_queueRequest->seedOccurrenceId
+        && liveSeed.path == m_queueRequest->path;
 }
 
 void AppCore::finishQueueRequest(quint64 request)
@@ -9281,7 +9896,14 @@ void AppCore::requestLocalRecommendations(const Track &seed, quint64 request)
                 return track.hasServiceSource() || track.path == seed.path || track.missing
                     || sources.trackFlag(track, Database::TrackFlag::NeverRadio);
             });
-            if (prepared.result.isEmpty()) m_exhaustedTail = seed.queueOccurrenceId;
+            if (prepared.result.isEmpty()) {
+                const int tailIdx = m_player->continuationSeedIndex();
+                m_exhaustedTail = (tailIdx >= 0 && tailIdx < m_player->queue().size())
+                    ? m_player->queue().at(tailIdx).queueOccurrenceId
+                    : seed.queueOccurrenceId;
+                m_exhaustedSeed = seed.queueOccurrenceId;
+                m_exhaustedOrigin = QStringLiteral("local");
+            }
             if (m_queueSession) m_queueSession->beginGeneratedBatch(QStringLiteral("autoplay"), false);
             appendContinuation(std::move(prepared.result), true);
             finishQueueRequest(request);
@@ -9342,7 +9964,11 @@ QJsonObject AppCore::startServiceRadioQueue(const ExtensionCatalogue::Session &s
         const auto tail = m_player->queue().last().queueOccurrenceId;
         if (!page.nextCursor.isEmpty())
             m_serviceRadio = ServiceRadioContinuation{session, page.sessionId, page.nextCursor, tail};
-        else m_exhaustedTail = tail;
+        else {
+            m_exhaustedTail = tail;
+            m_exhaustedSeed = tail;
+            m_exhaustedOrigin = QStringLiteral("extension:") + session.extension;
+        }
         emit dynamicQueueStateChanged();
         receipt.insert(QStringLiteral("status"), ipcStatus());
     }
@@ -9382,7 +10008,10 @@ void AppCore::requestServiceRecommendations(const Track &seed, quint64 request)
         const auto finish = qScopeGuard([&] { guard->finishQueueRequest(request); });
         if (!guard->acceptQueueRequest(request) || !result.ok() || !result.value) return;
         const auto &queue = guard->m_player->queue();
-        const auto &live = queue.at(guard->m_player->continuationSeedIndex());
+        const QString seedOcc = guard->m_queueRequest->seedOccurrenceId;
+        const auto seedIt = std::ranges::find(queue, seedOcc, &Track::queueOccurrenceId);
+        if (seedIt == queue.end()) return;
+        const auto &live = *seedIt;
         const auto liveSession = guard->m_extensions->readyTrackSession(live, QStringLiteral("radio"));
         if (!liveSession) return;
         if (initialSession) {
@@ -9411,6 +10040,22 @@ void AppCore::requestServiceRecommendations(const Track &seed, quint64 request)
         if (queue.isEmpty()) return;
         if (page.nextCursor.isEmpty()) {
             guard->m_exhaustedTail = queue.last().queueOccurrenceId;
+            guard->m_exhaustedOrigin = QStringLiteral("extension:") + session.extension;
+            if (guard->m_queueAutoplaySourcePref.isEmpty()
+                || guard->m_queueAutoplaySourcePref == QLatin1String("auto")) {
+                guard->m_exhaustedSeed = queue.last().queueOccurrenceId;
+            } else {
+                QString explicitSeedOcc = seedOcc;
+                for (qsizetype i = queue.size(); i-- > 0;) {
+                    const Track &row = queue.at(i);
+                    if (!guard->isGeneratedQueueRow(row) && row.hasServiceSource()
+                        && guard->extensionIdForTrack(row) == session.extension) {
+                        explicitSeedOcc = row.queueOccurrenceId;
+                        break;
+                    }
+                }
+                guard->m_exhaustedSeed = explicitSeedOcc;
+            }
         } else {
             guard->m_serviceRadio = ServiceRadioContinuation{session, page.sessionId, page.nextCursor,
                                                             queue.last().queueOccurrenceId};
@@ -9474,6 +10119,8 @@ void AppCore::requestCataloguePage(quint64 request)
                 live.retryManually = false;
             } else {
                 guard->m_exhaustedTail = live.tail;
+                guard->m_exhaustedSeed = live.tail;
+                guard->m_exhaustedOrigin = QStringLiteral("extension:") + cont.extensionId;
                 guard->m_dynamicQueueContinuation.reset();
                 guard->m_extensions->closeCatalogue(guard->m_dynamicQueueOwner);
             }
@@ -9533,7 +10180,11 @@ void AppCore::requestCataloguePage(quint64 request)
         }
         live.tail = guard->m_player->queue().last().queueOccurrenceId;
         if (next.isNull()) {
-            if (generated) guard->m_exhaustedTail = live.tail;
+            if (generated) {
+                guard->m_exhaustedTail = live.tail;
+                guard->m_exhaustedSeed = live.tail;
+                guard->m_exhaustedOrigin = QStringLiteral("extension:") + cont.extensionId;
+            }
             guard->m_dynamicQueueContinuation.reset();
             guard->m_extensions->closeCatalogue(guard->m_dynamicQueueOwner);
         }
@@ -10593,6 +11244,11 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
             {QStringLiteral("queue_can_generate"), queueCanGenerate()},
             {QStringLiteral("queue_continuation_kind"), queueContinuationKind()},
             {QStringLiteral("queue_autoplay_source"), queueAutoplaySource()},
+            {QStringLiteral("queue_autoplay_source_id"), queueAutoplaySourceId()},
+            {QStringLiteral("queue_autoplay_preference"), queueAutoplayPreference()},
+            {QStringLiteral("queue_autoplay_label"), queueAutoplayLabel()},
+            {QStringLiteral("queue_autoplay_reason"), queueAutoplayReason()},
+            {QStringLiteral("queue_autoplay_sources"), queueAutoplaySourcesJson()},
             {QStringLiteral("queue_autoplay_run"), queueAutoplayRun()},
             {QStringLiteral("queue_generated_start_index"), queueGeneratedStartIndex()},
             {QStringLiteral("dynamic_queue_has_more"), dynamicQueueHasMore()},

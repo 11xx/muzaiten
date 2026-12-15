@@ -501,6 +501,7 @@ private:
     QJsonObject handleQueueDeduplicate(const QString &effectiveActor);
     QJsonObject handleQueueCollapsePlayNext();
     QJsonObject handleQueueSetAutoplay(const QJsonObject &args);
+    QJsonObject handleQueueSetAutoplaySource(const QJsonObject &args);
     QJsonObject handleQueuePlayConfig(const QJsonObject &args);
     QJsonObject handleQueueSetLiveMirror(const QJsonObject &args);
     QJsonObject handleQueueLoadMore(const QJsonObject &args);

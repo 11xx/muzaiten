@@ -379,9 +379,15 @@ public:
     bool queueCanGenerate() const;
     QString queueContinuationKind() const;
     QString queueAutoplaySource() const;
+    QString queueAutoplaySourceId() const;
+    QString queueAutoplayPreference() const { return m_queueAutoplaySourcePref; }
+    QString queueAutoplayLabel() const;
+    QString queueAutoplayReason() const;
+    QJsonArray queueAutoplaySourcesJson() const;
     QString queueAutoplayRun() const;
     int queueGeneratedStartIndex() const;
     void setQueueAutoplay(bool enabled);
+    bool setQueueAutoplaySource(const QString &source, QString *error = nullptr);
     struct CachedArtworkHint {
         QString artworkRef;
         QString artworkSha256;
@@ -865,13 +871,36 @@ private:
                                     const ExtensionCatalogue::Session &session,
                                     std::optional<DynamicQueueContinuation> cursor,
                                     const QString &actor = {});
+    struct AutoplayResolution {
+        bool canGenerate = false;
+        bool continueServiceRadio = false;
+        bool continueGeneratedCatalogue = false;
+        bool explicitStartRadio = false;
+        int seedIndex = -1;
+        QString origin;
+        QString extensionId;
+        QString sourceName;
+        QString label;
+        QString reason;
+    };
+    AutoplayResolution resolveQueueAutoplay() const;
+    bool isGeneratedQueueRow(const Track &track) const;
+    bool isEligibleLocalAutoplaySeed(const Track &track) const;
+    QString extensionIdForTrack(const Track &track) const;
+    QString extensionDisplayName(const QString &extensionId) const;
+    QString extensionRecommendationLabel(const QString &extensionId) const;
+    static std::optional<QString> normalizeAutoplaySourcePreference(const QString &raw);
     struct QueueRequest {
         quint64 id;
         quint64 revision;
         QString tail;
+        QString seedOccurrenceId;
         QString path;
         bool automatic;
         quint64 intent;
+        QString preference;
+        QString origin;
+        bool catalogueContinuation = false;
     };
     std::optional<ServiceRadioContinuation> m_serviceRadio;
     std::optional<QueueRequest> m_queueRequest;
@@ -879,6 +908,8 @@ private:
     quint64 m_playbackIntent = 0;
     bool m_appendingContinuation = false;
     QString m_exhaustedTail;
+    QString m_exhaustedSeed;
+    QString m_exhaustedOrigin;
     std::optional<bool> m_radioAutoplay;
     QObject m_dynamicQueueOwner;
     QObject m_extensionBackfillOwner;
@@ -887,6 +918,7 @@ private:
     std::optional<DynamicQueueContinuation> m_dynamicQueueContinuation;
     bool m_settingDynamicQueue = false;
     bool m_queueAutoplay = false;
+    QString m_queueAutoplaySourcePref = QStringLiteral("auto");
     QSet<QString> m_enrichedExtensionObservationKeys;
     QHash<QString, QString> m_syncedServiceFeedback;
     QSet<QString> m_extensionsWithoutDislike;

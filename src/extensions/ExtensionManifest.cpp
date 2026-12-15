@@ -101,6 +101,26 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
         || result.status.version.isEmpty() || result.status.version.size() > 80
         || result.status.publisher.size() > 256)
         return fail(QStringLiteral("Invalid extension name, version or publisher"));
+    if (const auto recLabelVal = object.value(QStringLiteral("recommendation_label")); !recLabelVal.isUndefined()) {
+        if (!recLabelVal.isString())
+            return fail(QStringLiteral("Extension recommendation_label must be a string"));
+        const QString rawLabel = recLabelVal.toString();
+        const QString trimmedLabel = rawLabel.trimmed();
+        const auto hasForbiddenChar = [](const QString &text) {
+            return std::ranges::any_of(text, [](QChar ch) {
+                const char16_t u = ch.unicode();
+                return ch == QChar::Null || ch == QLatin1Char('\t') || ch == QLatin1Char('\r')
+                    || ch == QLatin1Char('\n') || ch.category() == QChar::Other_Control
+                    || ch.category() == QChar::Separator_Line || ch.category() == QChar::Separator_Paragraph
+                    || u == 0x061C || u == 0x200E || u == 0x200F
+                    || (u >= 0x202A && u <= 0x202E) || (u >= 0x2066 && u <= 0x2069);
+            });
+        };
+        if (trimmedLabel.isEmpty() || trimmedLabel.size() > 48 || trimmedLabel.toUtf8().size() > 80
+            || !trimmedLabel.isValidUtf16() || hasForbiddenChar(rawLabel))
+            return fail(QStringLiteral("Invalid extension recommendation_label"));
+        result.status.recommendationLabel = trimmedLabel;
+    }
     const QString executable = object.value(QStringLiteral("executable")).toString();
     const QFileInfo executableInfo(QDir(QFileInfo(path).absolutePath()).absoluteFilePath(executable));
     if (executable.isEmpty() || !executableInfo.isFile() || !executableInfo.isExecutable()
