@@ -1396,7 +1396,7 @@ private slots:
             "SELECT count(*) FROM ops_observation_identity_v29 WHERE opaque_key='%1' AND subject_kind=4 AND record_kind='artist' AND public_id='%2'")
             .arg(QString::fromStdString(keyFabArt), QString::fromStdString(artFab)).toUtf8().constData()), qint64(1));
 
-        // Live lookups see zero collisions and retired v29 entries no longer short-circuit on scope=1.
+        // Live account lookups exclude retired coordinates and return the unique active assignment.
         {
             const auto store = domain::CoreStore::open(*pair.corePath);
             QVERIFY2(store.has_value(), store ? "" : store.error().detail.c_str());

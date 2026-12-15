@@ -25,7 +25,7 @@ explicit Library `focus-order` overrides are stored in declarative
 `keybindings.dsl` (migrated once read-only from `state.sqlite` on first launch)
 and edited in `Settings > Keybindings...`. By default Library `h`/`l` (and
 remapped panel focus keys) traverse visible panels in `View > Panel order...`
-order, skipping hidden panes; an explicit `[library] focus-order` overrides that
+order, skipping hidden panes. An explicit `[library] focus-order` overrides that
 layout order until returned to automatic via **Follow Panel Order** in
 `Settings > Keybindings...`. Development builds with Umber Studio support these shortcuts.
 

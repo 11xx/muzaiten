@@ -340,7 +340,7 @@ int main(void) {
     assert(ui->lib_focus_panel == MZT_LP_ARTISTS);
     send_key(ui, ipc, SDLK_RIGHT, SDL_KMOD_ALT);
     assert(ui->lib_focus_panel == MZT_LP_TRACKS);
-    /* Original h was remapped away and no longer steps focus. */
+    /* An unbound H leaves focus unchanged. */
     send_key(ui, ipc, SDLK_H, SDL_KMOD_NONE);
     assert(ui->lib_focus_panel == MZT_LP_TRACKS);
 

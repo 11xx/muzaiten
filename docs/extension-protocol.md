@@ -1166,18 +1166,18 @@ omit `settings` remain unchanged and receive no `settings` field in the host
 `hello` frame.
 
 Each entry in `settings` is an object with `key`, `type`, `label`, optional
-`description`, and mandatory `default`, plus type-specific fields:
+`description` and mandatory `default`. Additional fields depend on the type.
 
-- `bool`: boolean `default`.
-- `choice`: `options` array of 1 to 24 objects `{id, label}` with unique option
+- A `bool` requires a boolean `default`.
+- A `choice` requires an `options` array of 1 to 24 objects `{id, label}` with unique option
   identifiers matching `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` (at most 64 bytes) and
-  non-empty single-line labels (at most 80 UTF-8 bytes); `default` must match a
+  non-empty single-line labels (at most 80 UTF-8 bytes). The `default` must match a
   declared option `id`.
-- `int`: signed 32-bit integer `min` and `max` (`min <= max`), optional positive
+- An `int` declares signed 32-bit integer `min` and `max` (`min <= max`), optional positive
   integer `step` (default `1`), and integer `default` within `[min, max]` aligned
   to `(default - min) % step == 0`.
-- `text`: optional integer `max_length` from 1 to 256 (default `256`) and
-  single-line plain-text `default` of at most `max_length` UTF-8 bytes without
+- A `text` field takes an optional integer `max_length` from 1 to 256 (default `256`) and
+  a single-line plain-text `default` of at most `max_length` UTF-8 bytes without
   NUL or control characters.
 
 | Limit | Value |
@@ -1186,7 +1186,7 @@ Each entry in `settings` is an object with `key`, `type`, `label`, optional
 | Setting `key` | 1 to 48 ASCII characters (`[A-Za-z0-9_-]`), unique per extension |
 | `label` / choice option `label` | Non-empty single-line plain text, at most 80 UTF-8 bytes |
 | `description` | Optional single-line plain text, at most 240 UTF-8 bytes |
-| `choice` options | 1 to 24 entries; option `id` at most 64 bytes |
+| `choice` options | 1 to 24 entries with option `id` at most 64 bytes |
 | `text` value | Single-line plain text, at most `max_length` (ceiling 256) UTF-8 bytes |
 
 Unknown fields, cross-type fields, duplicate keys or option IDs, out-of-bounds
@@ -1206,7 +1206,7 @@ safely to the current manifest's defaults.
 When launching a helper whose manifest declares settings, the host includes the
 validated effective values in the startup `hello` message as `"settings": { ... }`.
 Changes made while a helper is running are persisted for the next session
-without killing the helper or invalidating active queues; callers observe
+without killing the helper or invalidating active queues. Callers observe
 `restart_required: true` until the helper restarts or effective values match
 the running session's delivered values again.
 
@@ -1230,7 +1230,7 @@ The runtime handles these commands, with arguments in an `args` object:
 | `extensions-remove-connection` | `id`, `connection`, `generation` | accepts retirement of the current association |
 | `extensions-invoke` | `id`, `action`, `input` object | `accepted: true`, `request` |
 | `extension-settings-get` | `extension_id` (IPC v2, administrative tier) | `extension_id`, `settings` schema array, effective `values` object, `restart_required` boolean |
-| `extension-settings-set` | `extension_id` plus either `values` object or `reset: true` (IPC v2, administrative tier) | `extension_id`, `settings` schema array, effective `values` object, `restart_required` boolean; publishes `extensions` domain event with `changed_keys: ["settings"]` |
+| `extension-settings-set` | `extension_id` plus either `values` object or `reset: true` (IPC v2, administrative tier) | `extension_id`, `settings` schema array, effective `values` object, `restart_required` boolean. Publishes an `extensions` domain event with `changed_keys: ["settings"]` |
 
 Status returns `capabilities` (required declarations), `optional_capabilities`,
 `available_optional` and `granted` separately. The `readiness` array

@@ -165,10 +165,10 @@ configuration separate from app-owned runtime state and disposable caches:
   `[queue]`, `[library]`, `[explorer]`), seeded once on first live startup from the
   read-only `ui-legacy-settings-export` IPC snapshot of `state.sqlite` when
   absent. `focus-order` is written only when explicitly configured (or migrated
-  from `mainPanel.focusOrder`); when omitted (or set to `focus-order auto`),
+  from `mainPanel.focusOrder`). When omitted (or set to `focus-order auto`),
   Library panel traversal follows `layout.panel_order` from the active `.layout`
   or `workspace.state`. Under `--state-dir` isolated profiles it is stored at
-  `<state_dir>/umber/keybindings.dsl`; `--demo-fixture` never writes to disk.
+  `<state_dir>/umber/keybindings.dsl`. The `--demo-fixture` option never writes to disk.
 - `$XDG_STATE_HOME/muzaiten/umber/` — app-owned runtime state split into
   `session.state` (window geometry, active view, selections, sorting, folded
   sections, scroll offsets, and the last folder in each Files mode),
