@@ -2173,6 +2173,16 @@ private slots:
             QVERIFY(!dryTable.stdoutBytes.contains("\xe2\x80\x94"));
             for (const auto &p : storeFiles) QCOMPARE(sha256File(p), hashesBefore.value(p));
 
+            // Omitting History must never turn listen evidence into an empty signal.
+            const QString parkedHistory = histFile + u".held"_s;
+            QVERIFY(QFile::rename(histFile, parkedHistory));
+            const auto incomplete = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
+                {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
+            QVERIFY(QFile::rename(parkedHistory, histFile));
+            QVERIFY(incomplete.exitCode != 0);
+            QVERIFY(!incomplete.json.contains(u"plan_digest"_s));
+            for (const auto &p : storeFiles) QCOMPARE(sha256File(p), hashesBefore.value(p));
+
             // Digest mismatch -> exit 2 + StaleRevision.
             const QString badDigest(64, QLatin1Char('0'));
             const auto mismatch = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),

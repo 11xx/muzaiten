@@ -445,37 +445,37 @@ std::set<std::string> personalSignalsForComponent(const Database &db, StoreState
     return personalSignals;
 }
 
-void loadPairedHistoryListens(const std::filesystem::path &coreFilePath, std::set<std::string> &out,
-    const std::function<bool()> &cancelled)
+void loadPairedHistoryListens(const std::filesystem::path &coreFilePath, const CoreInstallation &core,
+    std::set<std::string> &out, const std::function<bool()> &cancelled)
 {
-    if (coreFilePath.empty()) return;
+    // Listen evidence influences the survivor of a collision. Both the
+    // preview and the writer must read the same installation's History.
     const auto historyPath = coreFilePath.parent_path() / "history.sqlite";
-    if (!privateFileExists(historyPath)) return;
-    if (privateFileExists(historyPath.native() + "-journal")) return;
-    try {
-        Database history(historyPath, false, true, CacheProfile::TransientReader);
-        history.exec("BEGIN");
-        if (Query(history, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_listen'").next()) {
-            Query direct(history, "SELECT DISTINCT recording_id FROM history_listen WHERE recording_id IS NOT NULL AND recording_id<>''");
-            while (direct.next()) {
-                checkCancelled(cancelled);
-                out.emplace(direct.text(0));
-            }
-        }
-        if (Query(history, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_assertion_key'").next()) {
-            Query linked(history, R"(SELECT DISTINCT k.third FROM history_assertion_key k
-                JOIN history_head h USING(k) JOIN history_revision v ON v.rid=h.rid
-                WHERE k.kind='link' AND k.second='listen-of' AND v.state='accepted'
-                  AND k.third IS NOT NULL AND k.third<>'')");
-            while (linked.next()) {
-                checkCancelled(cancelled);
-                out.emplace(linked.text(0));
-            }
-        }
-        history.exec("ROLLBACK");
-    } catch (const Failure &) {
-        // Paired history read failure does not corrupt Core planning; fall back to Core-only signals.
+    if (coreFilePath.empty() || !privateFileExists(historyPath)
+        || privateFileExists(historyPath.native() + "-journal"))
+        fail(CoreErrorCode::RecoveryRequired, "A readable paired History is required for conversion");
+    for (const auto *suffix : {"-wal", "-shm"})
+        (void)privateFileExists(historyPath.native() + suffix);
+    Database history(historyPath, false, true, CacheProfile::TransientReader);
+    history.exec("BEGIN");
+    Query pair(history, R"(SELECT 1 FROM history_meta WHERE singleton=1 AND local_generation=?1
+        AND listener_id=?2 AND core_writer_origin=?3 AND writer_origin<>core_writer_origin)",
+        core.localGeneration, core.listener, core.writerOrigin);
+    if (!pair.next()) fail(CoreErrorCode::UnknownSchema, "History belongs to a different installation");
+    Query direct(history, "SELECT DISTINCT recording_id FROM history_listen WHERE recording_id IS NOT NULL AND recording_id<>''");
+    while (direct.next()) {
+        checkCancelled(cancelled);
+        out.emplace(direct.text(0));
     }
+    Query linked(history, R"(SELECT DISTINCT k.third FROM history_assertion_key k
+        JOIN history_head h USING(k) JOIN history_revision v ON v.rid=h.rid
+        WHERE k.kind='link' AND k.second='listen-of' AND v.state='accepted'
+          AND k.third IS NOT NULL AND k.third<>'')");
+    while (linked.next()) {
+        checkCancelled(cancelled);
+        out.emplace(linked.text(0));
+    }
+    history.exec("ROLLBACK");
 }
 
 StoreState loadStoreState(const Database &db, const std::filesystem::path &coreFilePath,
@@ -791,7 +791,7 @@ StoreState loadStoreState(const Database &db, const std::filesystem::path &coreF
         }
     }
 
-    loadPairedHistoryListens(coreFilePath, state.listenedRecordings, cancelled);
+    loadPairedHistoryListens(coreFilePath, state.meta, state.listenedRecordings, cancelled);
 
     // Track listings bound by active playlist occurrences and audit queue URIs.
     {
