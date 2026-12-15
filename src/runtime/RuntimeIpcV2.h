@@ -526,7 +526,7 @@ private:
 
     void observeCatalogueResult(const QJsonObject &result);
     QJsonObject handleObservedPlaylists(const QJsonObject &args, const QString &actor);
-    QJsonObject handlePlaylistsList();
+    QJsonObject handlePlaylistsList(const QJsonObject &args);
     QJsonObject handlePlaylistTracks(const QJsonObject &args);
     void readPlaylistAlbums(const QJsonObject &args, bool create,
         std::function<void(const QVector<Track> &, std::optional<std::uint64_t>)> apply,

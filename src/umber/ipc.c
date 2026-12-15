@@ -226,6 +226,34 @@ struct mzt_ipc {
     bool scrobblers_refresh_needed;
     int64_t track_flags_serial;
     int64_t queue_diff_serial;
+    uint64_t pl_list_serial;
+    mzt_playlist_info *pl_list_stage;
+    size_t pl_list_stage_count;
+    size_t pl_list_stage_cap;
+    uint64_t pl_list_stage_revision;
+    uint64_t pl_list_stage_push;
+    int64_t pl_list_stage_total;
+    bool pl_list_stage_has_total;
+    bool pl_list_stage_rev_valid;
+    int pl_list_restarts;
+    uint64_t pl_tracks_serial;
+    bool pl_tracks_auto_page;
+    int64_t pl_tracks_req_id;
+    char pl_tracks_req_core_id[128];
+    mzt_playlist_track *pl_tracks_stage;
+    int64_t *pl_tracks_stage_added;
+    size_t pl_tracks_stage_count;
+    size_t pl_tracks_stage_cap;
+    uint64_t pl_tracks_stage_revision;
+    uint64_t pl_tracks_stage_push;
+    char pl_tracks_stage_basis[65];
+    bool pl_tracks_stage_basis_ok;
+    bool pl_tracks_stage_has_playlist;
+    int64_t pl_tracks_stage_playlist_id;
+    char pl_tracks_stage_playlist_core_id[128];
+    int64_t pl_tracks_stage_total;
+    bool pl_tracks_stage_has_total;
+    int pl_tracks_restarts;
     int fd;
     mzt_ipc_state st;
     char client_id[64];
@@ -1283,7 +1311,23 @@ static void free_backlog_requests(mzt_ipc *c) {
     c->st.backlog_pending = 0;
 }
 
+static void clear_playlists_list_stage(mzt_ipc *c);
+static void clear_playlist_tracks_stage(mzt_ipc *c);
+static bool send_playlists_list_page(mzt_ipc *c, int offset, int limit, uint64_t serial);
+static bool send_playlist_tracks_page(mzt_ipc *c, int64_t id, const char *core_id,
+                                      int offset, int limit, uint64_t serial);
+
+static uint64_t parse_u64_key(const char *s) {
+    if (s == NULL || s[0] == '\0') return 0ULL;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (end == s || *end != '\0') return 0ULL;
+    return (uint64_t)v;
+}
+
 static void interrupt_pending_actions(mzt_ipc *c) {
+    clear_playlists_list_stage(c);
+    clear_playlist_tracks_stage(c);
     if (c->st.album_write_pending) {
         c->st.album_write_pending = false;
         mzt_ipc_push_notice(c, "playlists", "Connection lost. Check the playlist before trying again.",
@@ -1596,6 +1640,11 @@ bool mzt_ipc_retry_read(mzt_ipc *c, mzt_read_scope scope) {
     queued_reader_req retry = c->read_retry[scope];
     if (retry.line == NULL) return false;
     if (scope == MZT_READ_SCOPE_SCROBBLERS) return mzt_ipc_fetch_scrobblers(c);
+    if (scope == MZT_READ_SCOPE_PLAYLISTS) return mzt_ipc_fetch_playlists(c);
+    if (scope == MZT_READ_SCOPE_PLAYLIST_TRACKS) {
+        if (c->pl_tracks_req_id <= 0 && c->pl_tracks_req_core_id[0] == '\0') return false;
+        return mzt_ipc_fetch_playlist_tracks(c, c->pl_tracks_req_id, c->pl_tracks_req_core_id, 0, 0);
+    }
     if (scope == MZT_READ_SCOPE_FILES) {
         if (c->st.files_read != MZT_READ_ERROR || retry.aux_id != c->files_list_serial) return false;
         return mzt_ipc_fetch_files_page(c, c->files_system ? "system" : "library", c->st.files_directory,
@@ -4341,37 +4390,132 @@ static void free_playlists_fields(mzt_ipc_state *s) {
     }
 }
 
-static void apply_playlists_list_reply(mzt_ipc *c, const mzt_json *msg) {
+static void clear_playlists_list_stage(mzt_ipc *c) {
+    if (c == NULL) return;
+    for (size_t i = 0U; i < c->pl_list_stage_count; ++i) {
+        free(c->pl_list_stage[i].comment);
+        c->pl_list_stage[i].comment = NULL;
+        c->pl_list_stage[i].comment_truncated = false;
+    }
+    free(c->pl_list_stage);
+    c->pl_list_stage = NULL;
+    c->pl_list_stage_count = 0U;
+    c->pl_list_stage_cap = 0U;
+    c->pl_list_stage_revision = 0ULL;
+    c->pl_list_stage_push = 0ULL;
+    c->pl_list_stage_total = 0;
+    c->pl_list_stage_has_total = false;
+    c->pl_list_stage_rev_valid = false;
+}
+
+static void record_playlist_read_failure(mzt_ipc_state *s, mzt_read_scope scope, uint64_t req_id,
+                                         bool has_data, const char *message) {
+    mzt_read_failure *failed = &s->read_failures[scope];
+    failed->failed_request = req_id;
+    failed->has_data = has_data;
+    copy_str(failed->message, sizeof(failed->message), message);
+}
+
+static void apply_playlists_list_reply(mzt_ipc *c, const pending_req *pr, const mzt_json *msg) {
     mzt_ipc_state *s = &c->st;
     const mzt_json *arr = mzt_json_get(msg, "playlists");
     if (arr == NULL || arr->type != MZT_JSON_ARRAY) {
-        free_playlists_fields(s);
-        s->playlist_count = 0U;
-        s->playlists_loaded = true;
+        clear_playlists_list_stage(c);
+        if (pr->req_offset == 0) {
+            free_playlists_fields(s);
+            s->playlist_count = 0U;
+            s->playlists_loaded = true;
+            c->pl_list_restarts = 0;
+        } else {
+            record_playlist_read_failure(s, MZT_READ_SCOPE_PLAYLISTS, pr->req_id, s->playlists_loaded,
+                                         "Playlist list page was incomplete. Retry to reload.");
+        }
         return;
     }
-    size_t n = mzt_json_len(arr);
-    if (n > s->playlist_cap) {
-        size_t ncap = n < 32U ? 32U : n;
-        mzt_playlist_info *np = (mzt_playlist_info *)realloc(s->playlists, ncap * sizeof(*np));
-        if (np == NULL) return;
-        s->playlists = np;
-        s->playlist_cap = ncap;
+
+    const size_t n = mzt_json_len(arr);
+    const mzt_json *off_node = mzt_json_get(msg, "offset");
+    const mzt_json *total_node = mzt_json_get(msg, "total_count");
+    const mzt_json *more_node = mzt_json_get(msg, "has_more");
+    const bool has_more = mzt_json_bool(more_node, false);
+    const int64_t resp_offset = off_node != NULL ? mzt_json_i64(off_node, -1) : (int64_t)pr->req_offset;
+    const int64_t resp_total = total_node != NULL ? mzt_json_i64(total_node, -1)
+                                                  : (int64_t)pr->req_offset + (int64_t)n;
+    const uint64_t resp_rev = mzt_json_u64(mzt_json_get(msg, "revision"), 0);
+    const bool bad_more = more_node != NULL && more_node->type != MZT_JSON_BOOL;
+    const bool bad_progress = has_more && n == 0U;
+
+    if (pr->req_offset > 0) {
+        const bool snapshot_changed = resp_rev != c->pl_list_stage_revision ||
+            (c->pl_list_stage_has_total && (total_node == NULL || resp_total != c->pl_list_stage_total)) ||
+            resp_offset != (int64_t)pr->req_offset ||
+            (size_t)pr->req_offset != c->pl_list_stage_count;
+        if (snapshot_changed && !bad_more && !bad_progress) {
+            clear_playlists_list_stage(c);
+            if (c->pl_list_restarts < 3) {
+                c->pl_list_restarts++;
+                uint64_t next_serial = ++c->pl_list_serial;
+                if (next_serial == 0ULL) next_serial = ++c->pl_list_serial;
+                if (send_playlists_list_page(c, 0, 0, next_serial)) {
+                    s->read_failures[MZT_READ_SCOPE_PLAYLISTS].has_data = s->playlists_loaded;
+                    return;
+                }
+            }
+            record_playlist_read_failure(s, MZT_READ_SCOPE_PLAYLISTS, pr->req_id, s->playlists_loaded,
+                                         "Playlists changed while loading. Retry to reload.");
+            return;
+        }
     }
-    free_playlists_fields(s);
-    s->playlist_list_push = s->playlists_push_rev;
-    s->playlist_list_revision = mzt_json_u64(mzt_json_get(msg, "revision"), 0);
-    s->playlist_count = n;
-    for (size_t i = 0; i < n; ++i) {
+
+    const bool bad_offset = resp_offset != (int64_t)pr->req_offset;
+    const bool bad_total = total_node != NULL &&
+        (resp_total < 0 || resp_total > 10000000 ||
+         (int64_t)pr->req_offset + (int64_t)n > resp_total ||
+         (!has_more && (int64_t)pr->req_offset + (int64_t)n != resp_total));
+    if (bad_more || bad_offset || bad_progress || bad_total ||
+        (pr->req_offset == 0 && n > 10000000U) ||
+        (pr->req_offset > 0 && n > 10000000U - c->pl_list_stage_count)) {
+        clear_playlists_list_stage(c);
+        record_playlist_read_failure(s, MZT_READ_SCOPE_PLAYLISTS, pr->req_id, s->playlists_loaded,
+                                     "Playlist list page was incomplete. Retry to reload.");
+        return;
+    }
+
+    if (pr->req_offset == 0) {
+        clear_playlists_list_stage(c);
+        c->pl_list_stage_revision = resp_rev;
+        c->pl_list_stage_push = s->playlists_push_rev;
+        c->pl_list_stage_total = resp_total;
+        c->pl_list_stage_has_total = (total_node != NULL);
+        c->pl_list_stage_rev_valid = true;
+    }
+
+    const size_t base = c->pl_list_stage_count;
+    const size_t need = base + n;
+    if (need > c->pl_list_stage_cap) {
+        size_t ncap = c->pl_list_stage_cap == 0U ? 32U : c->pl_list_stage_cap * 2U;
+        while (ncap < need) ncap *= 2U;
+        mzt_playlist_info *np = (mzt_playlist_info *)realloc(c->pl_list_stage, ncap * sizeof(*np));
+        if (np == NULL) {
+            clear_playlists_list_stage(c);
+            record_playlist_read_failure(s, MZT_READ_SCOPE_PLAYLISTS, pr->req_id, s->playlists_loaded,
+                                         "Could not allocate playlist list page.");
+            return;
+        }
+        c->pl_list_stage = np;
+        c->pl_list_stage_cap = ncap;
+    }
+
+    for (size_t i = 0U; i < n; ++i) {
         const mzt_json *it = mzt_json_at(arr, i);
-        mzt_playlist_info *dst = &s->playlists[i];
+        mzt_playlist_info *dst = &c->pl_list_stage[base + i];
         memset(dst, 0, sizeof(*dst));
         dst->id = mzt_json_i64(mzt_json_get(it, "id"), 0);
         const mzt_json *core_id = mzt_json_get(it, "core_id");
         if (mzt_json_len(core_id) >= sizeof(dst->core_id) ||
             mzt_json_len(core_id) != strlen(mzt_json_str(core_id, "")))
-            s->playlist_list_revision = 0;
-        copy_str(dst->core_id, sizeof(dst->core_id), mzt_json_str(mzt_json_get(it, "core_id"), ""));
+            c->pl_list_stage_rev_valid = false;
+        copy_str(dst->core_id, sizeof(dst->core_id), mzt_json_str(core_id, ""));
         copy_str(dst->name, sizeof(dst->name), mzt_json_str(mzt_json_get(it, "name"), "Untitled"));
         mzt_comment_assign_json(&dst->comment, &dst->comment_truncated, mzt_json_get(it, "comment"));
         dst->track_count = (int)mzt_json_i64(mzt_json_get(it, "track_count"), 0);
@@ -4380,7 +4524,33 @@ static void apply_playlists_list_reply(mzt_ipc *c, const mzt_json *msg) {
         dst->updated_at = mzt_json_i64(mzt_json_get(it, "updated_at"), 0);
         dst->is_core = mzt_json_bool(mzt_json_get(it, "is_core"), dst->core_id[0] != '\0');
     }
+    c->pl_list_stage_count = need;
+
+    if (has_more) {
+        s->read_failures[MZT_READ_SCOPE_PLAYLISTS].has_data = s->playlists_loaded;
+        if (c->pl_list_stage_count > (size_t)INT_MAX ||
+            !send_playlists_list_page(c, (int)c->pl_list_stage_count, 0, c->pl_list_serial)) {
+            clear_playlists_list_stage(c);
+            record_playlist_read_failure(s, MZT_READ_SCOPE_PLAYLISTS, pr->req_id, s->playlists_loaded,
+                                         "Could not request next playlist list page. Retry to reload.");
+        }
+        return;
+    }
+
+    free_playlists_fields(s);
+    free(s->playlists);
+    s->playlists = c->pl_list_stage;
+    s->playlist_count = c->pl_list_stage_count;
+    s->playlist_cap = c->pl_list_stage_cap;
+    c->pl_list_stage = NULL;
+    c->pl_list_stage_count = 0U;
+    c->pl_list_stage_cap = 0U;
+    s->playlist_list_push = c->pl_list_stage_push;
+    s->playlist_list_revision = c->pl_list_stage_rev_valid ? c->pl_list_stage_revision : 0ULL;
     s->playlists_loaded = true;
+    c->pl_list_restarts = 0;
+    clear_playlists_list_stage(c);
+    s->read_failures[MZT_READ_SCOPE_PLAYLISTS].has_data = true;
 }
 
 static void apply_snapshots_list_reply(mzt_ipc *c, const mzt_json *msg) {
@@ -4495,6 +4665,33 @@ static void free_playlist_track_candidates(mzt_ipc_state *s) {
     }
 }
 
+static void clear_playlist_tracks_stage(mzt_ipc *c) {
+    if (c == NULL) return;
+    for (size_t i = 0U; i < c->pl_tracks_stage_count; ++i) {
+        free(c->pl_tracks_stage[i].candidates);
+        c->pl_tracks_stage[i].candidates = NULL;
+        c->pl_tracks_stage[i].candidate_count = 0U;
+        free(c->pl_tracks_stage[i].comment);
+        c->pl_tracks_stage[i].comment = NULL;
+        c->pl_tracks_stage[i].comment_truncated = false;
+    }
+    free(c->pl_tracks_stage);
+    c->pl_tracks_stage = NULL;
+    free(c->pl_tracks_stage_added);
+    c->pl_tracks_stage_added = NULL;
+    c->pl_tracks_stage_count = 0U;
+    c->pl_tracks_stage_cap = 0U;
+    c->pl_tracks_stage_revision = 0ULL;
+    c->pl_tracks_stage_push = 0ULL;
+    c->pl_tracks_stage_basis[0] = '\0';
+    c->pl_tracks_stage_basis_ok = false;
+    c->pl_tracks_stage_has_playlist = false;
+    c->pl_tracks_stage_playlist_id = 0;
+    c->pl_tracks_stage_playlist_core_id[0] = '\0';
+    c->pl_tracks_stage_total = 0;
+    c->pl_tracks_stage_has_total = false;
+}
+
 static void clear_playlist_import_entries(mzt_playlist_import_result *r) {
     for (size_t i = 0U; i < r->entry_count; ++i) free(r->entries[i].candidates);
     r->entry_count = 0U;
@@ -4513,48 +4710,151 @@ static int compare_playlist_dates(const void *lhs, const void *rhs) {
 
 static void apply_playlist_tracks_reply(mzt_ipc *c, const pending_req *pr, const mzt_json *msg) {
     mzt_ipc_state *s = &c->st;
-    free_playlist_track_candidates(s);
-    ++s->playlist_tracks_serial;
-    s->playlist_basis[0] = 0;
-    s->playlist_track_count = 0;
-    s->loaded_playlist_id = pr->aux_id;
-    copy_str(s->loaded_playlist_core_id, sizeof(s->loaded_playlist_core_id), pr->aux_str);
+    const bool had_tracks = s->loaded_playlist_id > 0 || s->loaded_playlist_core_id[0] != '\0';
     const mzt_json *arr = mzt_json_get(msg, "items");
     if (arr == NULL || arr->type != MZT_JSON_ARRAY) {
-        s->playlist_track_count = 0U;
+        clear_playlist_tracks_stage(c);
+        if (pr->req_offset == 0 || !c->pl_tracks_auto_page) {
+            free_playlist_track_candidates(s);
+            ++s->playlist_tracks_serial;
+            s->playlist_basis[0] = '\0';
+            s->playlist_track_count = 0U;
+            s->loaded_playlist_id = pr->aux_id;
+            copy_str(s->loaded_playlist_core_id, sizeof(s->loaded_playlist_core_id), pr->aux_str);
+            c->pl_tracks_restarts = 0;
+        } else {
+            record_playlist_read_failure(s, MZT_READ_SCOPE_PLAYLIST_TRACKS, pr->req_id, had_tracks,
+                                         "Playlist page was incomplete. Retry to reload.");
+        }
         return;
     }
-    size_t n = mzt_json_len(arr);
+
+    const size_t n = mzt_json_len(arr);
     const mzt_json *playlist = mzt_json_get(msg, "playlist");
-    const char *basis = mzt_json_str(mzt_json_get(msg, "playlist_basis"), "");
-    s->playlist_tracks_revision = mzt_json_u64(mzt_json_get(msg, "revision"), 0);
-    s->playlist_tracks_push = s->playlists_push_rev;
-    if (s->playlist_tracks_revision && strlen(basis) == sizeof(s->playlist_basis) - 1U &&
-        mzt_json_i64(mzt_json_get(playlist, "id"), -1) == pr->aux_id &&
-        !strcmp(mzt_json_str(mzt_json_get(playlist, "core_id"), ""), pr->aux_str) &&
-        mzt_json_i64(mzt_json_get(msg, "offset"), -1) == 0 &&
-        mzt_json_i64(mzt_json_get(msg, "total_count"), -1) == (int64_t)n &&
-        !mzt_json_bool(mzt_json_get(msg, "has_more"), true))
-        copy_str(s->playlist_basis, sizeof(s->playlist_basis), basis);
-    if (n > s->playlist_track_cap) {
-        size_t ncap = n < 64U ? 64U : n;
-        mzt_playlist_track *nt = (mzt_playlist_track *)realloc(s->playlist_tracks, ncap * sizeof(*nt));
-        if (nt == NULL) { s->playlist_basis[0] = 0; return; }
-        s->playlist_tracks = nt;
-        s->playlist_track_cap = ncap;
+    const mzt_json *basis_node = mzt_json_get(msg, "playlist_basis");
+    const char *basis = mzt_json_str(basis_node, "");
+    const uint64_t resp_rev = mzt_json_u64(mzt_json_get(msg, "revision"), 0);
+    const mzt_json *off_node = mzt_json_get(msg, "offset");
+    const mzt_json *total_node = mzt_json_get(msg, "total_count");
+    const mzt_json *more_node = mzt_json_get(msg, "has_more");
+    const bool has_more = mzt_json_bool(more_node, false);
+    const int64_t resp_offset = off_node != NULL ? mzt_json_i64(off_node, -1) : (int64_t)pr->req_offset;
+    const int64_t resp_total = total_node != NULL ? mzt_json_i64(total_node, -1)
+                                                  : (int64_t)pr->req_offset + (int64_t)n;
+    const bool bad_more = more_node != NULL && more_node->type != MZT_JSON_BOOL;
+    const bool bad_progress = has_more && n == 0U;
+    const bool is_continuation = pr->req_offset > 0 && c->pl_tracks_auto_page;
+
+    if (is_continuation) {
+        bool playlist_changed = false;
+        if (c->pl_tracks_stage_has_playlist) {
+            if (playlist == NULL || playlist->type != MZT_JSON_OBJECT ||
+                mzt_json_i64(mzt_json_get(playlist, "id"), -1) != c->pl_tracks_stage_playlist_id ||
+                strcmp(mzt_json_str(mzt_json_get(playlist, "core_id"), ""),
+                       c->pl_tracks_stage_playlist_core_id) != 0) {
+                playlist_changed = true;
+            }
+        }
+        const bool basis_changed = c->pl_tracks_stage_basis_ok &&
+            (mzt_json_len(basis_node) != sizeof(c->pl_tracks_stage_basis) - 1U ||
+             strcmp(basis, c->pl_tracks_stage_basis) != 0);
+        const bool snapshot_changed = playlist_changed || basis_changed ||
+            resp_rev != c->pl_tracks_stage_revision ||
+            (c->pl_tracks_stage_has_total && (total_node == NULL || resp_total != c->pl_tracks_stage_total)) ||
+            resp_offset != (int64_t)pr->req_offset ||
+            (size_t)pr->req_offset != c->pl_tracks_stage_count;
+        if (snapshot_changed && !bad_more && !bad_progress) {
+            clear_playlist_tracks_stage(c);
+            if (c->pl_tracks_restarts < 3) {
+                c->pl_tracks_restarts++;
+                uint64_t next_serial = ++c->pl_tracks_serial;
+                if (next_serial == 0ULL) next_serial = ++c->pl_tracks_serial;
+                if (send_playlist_tracks_page(c, pr->aux_id, pr->aux_str, 0, 0, next_serial)) {
+                    s->read_failures[MZT_READ_SCOPE_PLAYLIST_TRACKS].has_data = had_tracks;
+                    return;
+                }
+            }
+            record_playlist_read_failure(s, MZT_READ_SCOPE_PLAYLIST_TRACKS, pr->req_id, had_tracks,
+                                         "Playlist changed while loading. Retry to reload.");
+            return;
+        }
     }
-    s->playlist_track_count = n;
-    playlist_sort_key *keys = n && n <= INT_MAX ? calloc(n, sizeof(*keys)) : NULL;
-    for (size_t i = 0; i < n; ++i) {
+
+    const bool bad_offset = resp_offset != (int64_t)pr->req_offset;
+    const bool bad_total = total_node != NULL &&
+        (resp_total < 0 || resp_total > 10000000 ||
+         (int64_t)pr->req_offset + (int64_t)n > resp_total ||
+         (!has_more && (int64_t)pr->req_offset + (int64_t)n != resp_total));
+    if (bad_more || bad_offset || bad_progress || bad_total ||
+        (!is_continuation && n > 10000000U) ||
+        (is_continuation && n > 10000000U - c->pl_tracks_stage_count)) {
+        clear_playlist_tracks_stage(c);
+        record_playlist_read_failure(s, MZT_READ_SCOPE_PLAYLIST_TRACKS, pr->req_id, had_tracks,
+                                     "Playlist page was incomplete. Retry to reload.");
+        return;
+    }
+
+    if (!is_continuation) {
+        clear_playlist_tracks_stage(c);
+        c->pl_tracks_stage_revision = resp_rev;
+        c->pl_tracks_stage_push = s->playlists_push_rev;
+        c->pl_tracks_stage_total = resp_total;
+        c->pl_tracks_stage_has_total = (total_node != NULL);
+        if (playlist != NULL && playlist->type == MZT_JSON_OBJECT) {
+            c->pl_tracks_stage_has_playlist = true;
+            c->pl_tracks_stage_playlist_id = mzt_json_i64(mzt_json_get(playlist, "id"), -1);
+            copy_str(c->pl_tracks_stage_playlist_core_id, sizeof(c->pl_tracks_stage_playlist_core_id),
+                     mzt_json_str(mzt_json_get(playlist, "core_id"), ""));
+        }
+        if (resp_rev != 0ULL &&
+            mzt_json_len(basis_node) == sizeof(c->pl_tracks_stage_basis) - 1U &&
+            strlen(basis) == sizeof(c->pl_tracks_stage_basis) - 1U &&
+            playlist != NULL && playlist->type == MZT_JSON_OBJECT &&
+            mzt_json_i64(mzt_json_get(playlist, "id"), -1) == pr->aux_id &&
+            strcmp(mzt_json_str(mzt_json_get(playlist, "core_id"), ""), pr->aux_str) == 0 &&
+            off_node != NULL && resp_offset == 0 &&
+            total_node != NULL && resp_total >= (int64_t)n &&
+            more_node != NULL) {
+            copy_str(c->pl_tracks_stage_basis, sizeof(c->pl_tracks_stage_basis), basis);
+            c->pl_tracks_stage_basis_ok = true;
+        }
+    }
+
+    const size_t base = c->pl_tracks_stage_count;
+    const size_t need = base + n;
+    if (need > c->pl_tracks_stage_cap) {
+        size_t ncap = c->pl_tracks_stage_cap == 0U ? 64U : c->pl_tracks_stage_cap * 2U;
+        while (ncap < need) ncap *= 2U;
+        mzt_playlist_track *nt = (mzt_playlist_track *)realloc(c->pl_tracks_stage, ncap * sizeof(*nt));
+        if (nt == NULL) {
+            clear_playlist_tracks_stage(c);
+            record_playlist_read_failure(s, MZT_READ_SCOPE_PLAYLIST_TRACKS, pr->req_id, had_tracks,
+                                         "Could not allocate playlist page.");
+            return;
+        }
+        c->pl_tracks_stage = nt;
+        int64_t *na = (int64_t *)realloc(c->pl_tracks_stage_added, ncap * sizeof(*na));
+        if (na == NULL) {
+            clear_playlist_tracks_stage(c);
+            record_playlist_read_failure(s, MZT_READ_SCOPE_PLAYLIST_TRACKS, pr->req_id, had_tracks,
+                                         "Could not allocate playlist page.");
+            return;
+        }
+        c->pl_tracks_stage_added = na;
+        c->pl_tracks_stage_cap = ncap;
+    }
+
+    for (size_t i = 0U; i < n; ++i) {
+        const size_t idx = base + i;
         const mzt_json *it = mzt_json_at(arr, i);
-        mzt_playlist_track *dst = &s->playlist_tracks[i];
+        mzt_playlist_track *dst = &c->pl_tracks_stage[idx];
         memset(dst, 0, sizeof(*dst));
         dst->item_id = mzt_json_i64(mzt_json_get(it, "item_id"), 0);
         copy_str(dst->occurrence_id, sizeof(dst->occurrence_id),
                  mzt_json_str(mzt_json_get(it, "occurrence_id"), ""));
-        dst->ordinal = (int)mzt_json_i64(mzt_json_get(it, "ordinal"), (int64_t)i);
-        if (keys) keys[i] = (playlist_sort_key){mzt_json_i64(mzt_json_get(it, "added_at"), 0), (int)i};
-        dst->added_source = dst->added_rank = (int)i;
+        dst->ordinal = (int)mzt_json_i64(mzt_json_get(it, "ordinal"), (int64_t)idx);
+        c->pl_tracks_stage_added[idx] = mzt_json_i64(mzt_json_get(it, "added_at"), 0);
+        dst->added_source = dst->added_rank = (int)idx;
         copy_str(dst->status, sizeof(dst->status), mzt_json_str(mzt_json_get(it, "status"), "ok"));
         copy_str(dst->source_text, sizeof(dst->source_text), mzt_json_str(mzt_json_get(it, "source_text"), ""));
         mzt_comment_assign_json(&dst->comment, &dst->comment_truncated, mzt_json_get(it, "comment"));
@@ -4564,22 +4864,64 @@ static void apply_playlist_tracks_reply(mzt_ipc *c, const pending_req *pr, const
                              mzt_json_len(path) == strlen(mzt_json_str(path, ""));
         if (pr->aux_str[0] ? (!dst->occurrence_id[0] ||
             mzt_json_len(mzt_json_get(it, "occurrence_id")) != strlen(dst->occurrence_id)) : dst->item_id <= 0)
-            s->playlist_basis[0] = 0;
+            c->pl_tracks_stage_basis_ok = false;
         const mzt_json *issue = mzt_json_get(it, "route_issue");
         copy_str(dst->route_kind, sizeof(dst->route_kind), mzt_json_str(mzt_json_get(issue, "kind"), ""));
         copy_str(dst->route_message, sizeof(dst->route_message), mzt_json_str(mzt_json_get(issue, "message"), ""));
         dst->candidates = parse_playlist_candidates(mzt_json_get(it, "candidates"), &dst->candidate_count);
-        parse_track_obj(mzt_json_get(it, "track"), (int)i, &dst->track);
+        parse_track_obj(mzt_json_get(it, "track"), (int)idx, &dst->track);
         if (!path_ok) dst->track.path[0] = 0;
     }
-    if (keys) {
-        qsort(keys, n, sizeof(*keys), compare_playlist_dates);
-        for (size_t i = 0; i < n; ++i) {
-            s->playlist_tracks[i].added_source = keys[i].row;
-            s->playlist_tracks[keys[i].row].added_rank = (int)i;
+    c->pl_tracks_stage_count = need;
+
+    if (has_more && c->pl_tracks_auto_page) {
+        s->read_failures[MZT_READ_SCOPE_PLAYLIST_TRACKS].has_data = had_tracks;
+        if (c->pl_tracks_stage_count > (size_t)INT_MAX ||
+            !send_playlist_tracks_page(c, pr->aux_id, pr->aux_str, (int)c->pl_tracks_stage_count, 0,
+                                       c->pl_tracks_serial)) {
+            clear_playlist_tracks_stage(c);
+            record_playlist_read_failure(s, MZT_READ_SCOPE_PLAYLIST_TRACKS, pr->req_id, had_tracks,
+                                         "Could not request next playlist page. Retry to reload.");
+        }
+        return;
+    }
+
+    const size_t total_n = c->pl_tracks_stage_count;
+    playlist_sort_key *keys = total_n && total_n <= (size_t)INT_MAX ? calloc(total_n, sizeof(*keys)) : NULL;
+    if (keys != NULL) {
+        for (size_t i = 0U; i < total_n; ++i) {
+            keys[i] = (playlist_sort_key){c->pl_tracks_stage_added[i], (int)i};
+        }
+        qsort(keys, total_n, sizeof(*keys), compare_playlist_dates);
+        for (size_t i = 0U; i < total_n; ++i) {
+            c->pl_tracks_stage[i].added_source = keys[i].row;
+            c->pl_tracks_stage[keys[i].row].added_rank = (int)i;
         }
         free(keys);
     }
+
+    free_playlist_track_candidates(s);
+    free(s->playlist_tracks);
+    s->playlist_tracks = c->pl_tracks_stage;
+    s->playlist_track_count = c->pl_tracks_stage_count;
+    s->playlist_track_cap = c->pl_tracks_stage_cap;
+    c->pl_tracks_stage = NULL;
+    c->pl_tracks_stage_count = 0U;
+    c->pl_tracks_stage_cap = 0U;
+    ++s->playlist_tracks_serial;
+    s->loaded_playlist_id = pr->aux_id;
+    copy_str(s->loaded_playlist_core_id, sizeof(s->loaded_playlist_core_id), pr->aux_str);
+    s->playlist_tracks_revision = c->pl_tracks_stage_revision;
+    s->playlist_tracks_push = c->pl_tracks_stage_push;
+    if (c->pl_tracks_stage_basis_ok && !has_more && c->pl_tracks_stage_has_total &&
+        (int64_t)s->playlist_track_count == c->pl_tracks_stage_total) {
+        copy_str(s->playlist_basis, sizeof(s->playlist_basis), c->pl_tracks_stage_basis);
+    } else {
+        s->playlist_basis[0] = '\0';
+    }
+    c->pl_tracks_restarts = 0;
+    clear_playlist_tracks_stage(c);
+    s->read_failures[MZT_READ_SCOPE_PLAYLIST_TRACKS].has_data = true;
 }
 
 static void apply_files_roots_reply(mzt_ipc *c, const mzt_json *msg) {
@@ -8118,7 +8460,9 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
 
     if ((pr.kind == REQ_LIB_QUEUE_TRACKS && pr.aux_id != c->library_queue.serial) ||
         (pr.kind == REQ_TRACK_FLAGS_GET && pr.aux_id != c->track_flags_serial) ||
-        (pr.kind == REQ_QUEUE_DIFF && pr.aux_id != c->queue_diff_serial)) return true;
+        (pr.kind == REQ_QUEUE_DIFF && pr.aux_id != c->queue_diff_serial) ||
+        (pr.kind == REQ_PLAYLISTS_LIST && (uint64_t)pr.aux_id != c->pl_list_serial) ||
+        (pr.kind == REQ_PLAYLIST_TRACKS && parse_u64_key(pr.aux_key) != c->pl_tracks_serial)) return true;
 
     mzt_read_scope scope = read_scope(pr.kind);
     if (scope != MZT_READ_SCOPE_NONE && req_id != 0ULL && req_id != c->read_request_id[scope]) return true;
@@ -8138,6 +8482,8 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
             s->startup_reply_invalid = true;
     }
     if (pr.kind == REQ_FILES_LIST && !ok) s->files_read = MZT_READ_ERROR;
+    if (pr.kind == REQ_PLAYLISTS_LIST && !ok) clear_playlists_list_stage(c);
+    if (pr.kind == REQ_PLAYLIST_TRACKS && !ok) clear_playlist_tracks_stage(c);
     if (scope != MZT_READ_SCOPE_NONE) {
         mzt_read_failure *failure = &s->read_failures[scope];
         failure->failed_request = ok ? 0ULL : pr.req_id;
@@ -8751,7 +9097,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         break;
     }
     case REQ_PLAYLISTS_LIST:
-        apply_playlists_list_reply(c, msg);
+        apply_playlists_list_reply(c, &pr, msg);
         break;
     case REQ_QUEUE_SNAPSHOTS:
         apply_snapshots_list_reply(c, msg);
@@ -9539,6 +9885,8 @@ void mzt_ipc_destroy(mzt_ipc *c) {
     free(c->st.art_cache);
     free(c->st.art_hash);
     free(c->st.art_cid_hash);
+    clear_playlists_list_stage(c);
+    clear_playlist_tracks_stage(c);
     free_playlists_fields(&c->st);
     free(c->st.playlists);
     free(c->st.snapshots);
@@ -12395,17 +12743,24 @@ bool mzt_ipc_artwork_resolve_extension(mzt_ipc *c, const char *req_key,
                                                 artwork_ref, sha256, size, false);
 }
 
-bool mzt_ipc_fetch_playlists(mzt_ipc *c) {
-    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED) return false;
-    bool a = send_json_line(c, "{\"command\":\"playlists-list\",\"args\":{}}", REQ_PLAYLISTS_LIST, 0, 0);
-    bool b = send_json_line(c, "{\"command\":\"queue-snapshots-list\",\"args\":{}}", REQ_QUEUE_SNAPSHOTS, 0, 0);
-    return a && b;
-}
-
-bool mzt_ipc_fetch_playlist_tracks(mzt_ipc *c, int64_t id, const char *core_id, int offset, int limit) {
+static bool send_playlists_list_page(mzt_ipc *c, int offset, int limit, uint64_t serial) {
     if (c == NULL || c->st.conn != MZT_CONN_CONNECTED) return false;
     if (offset < 0) offset = 0;
     if (limit < 0) limit = 0;
+    char buf[160];
+    snprintf(buf, sizeof(buf),
+             "{\"command\":\"playlists-list\",\"args\":{\"offset\":%d,\"limit\":%d}}",
+             offset, limit);
+    return send_json_line_full(c, buf, REQ_PLAYLISTS_LIST, offset, limit, (int64_t)serial, NULL, NULL);
+}
+
+static bool send_playlist_tracks_page(mzt_ipc *c, int64_t id, const char *core_id, int offset, int limit,
+                                      uint64_t serial) {
+    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED) return false;
+    if (offset < 0) offset = 0;
+    if (limit < 0) limit = 0;
+    char serial_key[32];
+    snprintf(serial_key, sizeof(serial_key), "%llu", (unsigned long long)serial);
     char buf[512];
     if (core_id != NULL && core_id[0] != '\0') {
         char qc[256];
@@ -12418,7 +12773,32 @@ bool mzt_ipc_fetch_playlist_tracks(mzt_ipc *c, int64_t id, const char *core_id, 
                  "{\"command\":\"playlist-tracks\",\"args\":{\"id\":%lld,\"offset\":%d,\"limit\":%d}}",
                  (long long)id, offset, limit);
     }
-    return send_json_line_full(c, buf, REQ_PLAYLIST_TRACKS, offset, limit, id, NULL, core_id);
+    return send_json_line_full(c, buf, REQ_PLAYLIST_TRACKS, offset, limit, id, serial_key, core_id);
+}
+
+bool mzt_ipc_fetch_playlists(mzt_ipc *c) {
+    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED) return false;
+    clear_playlists_list_stage(c);
+    c->pl_list_restarts = 0;
+    uint64_t serial = ++c->pl_list_serial;
+    if (serial == 0ULL) serial = ++c->pl_list_serial;
+    bool a = send_playlists_list_page(c, 0, 0, serial);
+    bool b = send_json_line(c, "{\"command\":\"queue-snapshots-list\",\"args\":{}}", REQ_QUEUE_SNAPSHOTS, 0, 0);
+    return a && b;
+}
+
+bool mzt_ipc_fetch_playlist_tracks(mzt_ipc *c, int64_t id, const char *core_id, int offset, int limit) {
+    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED) return false;
+    if (offset < 0) offset = 0;
+    if (limit < 0) limit = 0;
+    clear_playlist_tracks_stage(c);
+    c->pl_tracks_restarts = 0;
+    c->pl_tracks_auto_page = (offset == 0 && limit == 0);
+    c->pl_tracks_req_id = id;
+    copy_str(c->pl_tracks_req_core_id, sizeof(c->pl_tracks_req_core_id), core_id);
+    uint64_t serial = ++c->pl_tracks_serial;
+    if (serial == 0ULL) serial = ++c->pl_tracks_serial;
+    return send_playlist_tracks_page(c, id, core_id, offset, limit, serial);
 }
 
 bool mzt_ipc_playlist_play_ex(mzt_ipc *c, int64_t id, const char *core_id, int start_index,
