@@ -882,28 +882,30 @@ static float rdlg_emit_ti_layout_card(mzt_ui *ui, float bx, float y, float bw, u
         }
     }
     static const char *const dist_labels[2] = {"Fixed", "Justify"};
+    float seg3_w = fminf(204.0f, fmaxf(120.0f, bw - 110.0f));
+    float seg2_w = fminf(168.0f, fmaxf(108.0f, bw - 110.0f));
 
-    y = rdlg_emit_section_bar(ui, elem, bx, y, bw, "Layout & overflow", "Saved on OK", false, clip);
+    y = rdlg_emit_section_bar(ui, elem, bx, y, bw, "Layout & overflow", "Immediate", false, clip);
     gishur_box card = rdlg_box(bx, y, bw, 196.0f);
     rdlg_emit_card_bg(ui, elem, &card, clip);
 
     float ry = y;
-    rdlg_emit_segmented_row(ui, elem, bx, ry, bw, 38.0f, "Horizontal alignment", NULL, 204.0f, 3,
+    rdlg_emit_segmented_row(ui, elem, bx, ry, bw, 38.0f, "Horizontal alignment", NULL, seg3_w, 3,
                             TI_ALIGN_LABELS, align_idx, true, clip, DACT_TI_ALIGN, 0, false);
     ry += 38.0f;
     rdlg_emit_divider(ui, elem, bx, ry, bw, clip);
-    rdlg_emit_segmented_row(ui, elem, bx, ry, bw, 38.0f, "Long text overflow", NULL, 168.0f, 2,
+    rdlg_emit_segmented_row(ui, elem, bx, ry, bw, 38.0f, "Long text overflow", NULL, seg2_w, 2,
                             TI_OVERFLOW_LABELS, d->ti_overflow_scroll_draft ? 1 : 0, true,
                             clip, DACT_TI_OVERFLOW_SEL, 0, false);
     ry += 38.0f;
     rdlg_emit_divider(ui, elem, bx, ry, bw, clip);
-    rdlg_emit_segmented_row(ui, elem, bx, ry, bw, 38.0f, "Line distribution", NULL, 168.0f, 2,
+    rdlg_emit_segmented_row(ui, elem, bx, ry, bw, 38.0f, "Line distribution", NULL, seg2_w, 2,
                             dist_labels, d->ti_line_justify ? 1 : 0, true,
                             clip, DACT_TI_LINE_MODE, 0, true);
     ry += 38.0f;
     rdlg_emit_divider(ui, elem, bx, ry, bw, clip);
     rdlg_emit_segmented_row(ui, elem, bx, ry, bw, 44.0f, "Vertical alignment",
-                            d->ti_line_justify ? "Available in Fixed mode" : NULL, 204.0f, 3,
+                            d->ti_line_justify ? "Available in Fixed mode" : NULL, seg3_w, 3,
                             TI_VERT_LABELS, d->ti_vert_idx % 3, !d->ti_line_justify,
                             clip, DACT_TI_VERT_SEL, 0, false);
     ry += 44.0f;
@@ -925,17 +927,18 @@ static float rdlg_emit_ti_fields_card(mzt_ui *ui, float bx, float y, float bw, u
     }
 
     y = rdlg_emit_section_bar(ui, elem, bx, y, bw, "Track fields", "Order, visibility, opacity, size", false, clip);
+    bool narrow = bw < 460.0f;
     float hdr_h = 24.0f;
     float row_h = 26.0f;
-    float foot_h = 40.0f;
+    float foot_h = narrow ? 74.0f : 40.0f;
     float card_h = hdr_h + row_h * 6.0f + foot_h;
     gishur_box card = rdlg_box(bx, y, bw, card_h);
     rdlg_emit_card_bg(ui, elem, &card, clip);
     uint16_t tclip = mzt_push_clip_intersect(ui, &card, clip);
 
     float w_sh = 48.0f;
-    float w_op = 88.0f;
-    float w_sz = 76.0f;
+    float w_op = fminf(88.0f, floorf(bw * 0.22f));
+    float w_sz = fminf(76.0f, floorf(bw * 0.19f));
     float w_fld = bw - w_sh - w_op - w_sz;
     mzt_emit_fill_xywh(ui, *elem, bx + 1.0f, y + 1.0f, bw - 2.0f, hdr_h - 1.0f, 0.0f, th->table_header_bg, tclip);
     mzt_emit_fill_xywh(ui, *elem, bx + 1.0f, y + hdr_h - 1.0f, bw - 2.0f, 1.0f, 0.0f, th->border_subtle, tclip);
@@ -994,14 +997,16 @@ static float rdlg_emit_ti_fields_card(mzt_ui *ui, float bx, float y, float bw, u
     dlg_emit_btn_ex(ui, (*elem)++, &b_fd, "Down", false, false, d->ti_selected_field < 5,
                     tclip, DACT_TI_FIELD_DOWN, d->ti_selected_field, 0, true);
 
-    float sz_x = bx + bw - 10.0f - 96.0f;
+    float ctrl_y = narrow ? (ry + 40.0f) : (ry + 7.0f);
+    float stp_w = narrow ? fmaxf(72.0f, fminf(96.0f, floorf((bw - 114.0f) * 0.5f))) : 96.0f;
+    float sz_x = bx + bw - 10.0f - stp_w;
     float lsz_x = sz_x - 36.0f;
-    float op_x = lsz_x - 108.0f;
-    float lop_x = op_x - 52.0f;
-    gishur_box lop = rdlg_box(lop_x, ry + 7.0f, 48.0f, 26.0f);
-    gishur_box sop = rdlg_box(op_x, ry + 7.0f, 96.0f, 26.0f);
-    gishur_box lsz = rdlg_box(lsz_x, ry + 7.0f, 32.0f, 26.0f);
-    gishur_box ssz = rdlg_box(sz_x, ry + 7.0f, 96.0f, 26.0f);
+    float op_x = lsz_x - (stp_w + 12.0f);
+    float lop_x = op_x - 50.0f;
+    gishur_box lop = rdlg_box(lop_x, ctrl_y, 46.0f, 26.0f);
+    gishur_box sop = rdlg_box(op_x, ctrl_y, stp_w, 26.0f);
+    gishur_box lsz = rdlg_box(lsz_x, ctrl_y, 32.0f, 26.0f);
+    gishur_box ssz = rdlg_box(sz_x, ctrl_y, stp_w, 26.0f);
     mzt_emit_text(ui, (*elem)++, &lop, "Opacity", STYLE_CAPTION, th->text_secondary, false, true, tclip);
     rdlg_emit_stepper(ui, elem, &sop, "Field opacity", mzt_arena_printf(ui, "%d%%", d->ti_field_opacity[sel_fid]),
                       d->ti_field_opacity[sel_fid] > 10, d->ti_field_opacity[sel_fid] < 100,
@@ -1050,16 +1055,17 @@ static float rdlg_emit_ti_meta_card(mzt_ui *ui, float bx, float y, float bw, uin
     }
 
     y = rdlg_emit_section_bar(ui, elem, bx, y, bw, "Technical metadata", "Format line items & separator", false, clip);
+    bool narrow = bw < 400.0f;
     float hdr_h = 24.0f;
     float row_h = 28.0f;
-    float foot_h = 82.0f;
+    float foot_h = narrow ? 118.0f : 82.0f;
     float card_h = hdr_h + row_h * (float)MZT_TI_META_COUNT + foot_h;
     gishur_box card = rdlg_box(bx, y, bw, card_h);
     rdlg_emit_card_bg(ui, elem, &card, clip);
     uint16_t tclip = mzt_push_clip_intersect(ui, &card, clip);
 
     float w_sh = 48.0f;
-    float w_when = 160.0f;
+    float w_when = fminf(160.0f, floorf(bw * 0.40f));
     float w_meta = bw - w_sh - w_when;
     mzt_emit_fill_xywh(ui, *elem, bx + 1.0f, y + 1.0f, bw - 2.0f, hdr_h - 1.0f, 0.0f, th->table_header_bg, tclip);
     mzt_emit_fill_xywh(ui, *elem, bx + 1.0f, y + hdr_h - 1.0f, bw - 2.0f, 1.0f, 0.0f, th->border_subtle, tclip);
@@ -1106,28 +1112,42 @@ static float rdlg_emit_ti_meta_card(mzt_ui *ui, float bx, float y, float bw, uin
                     tclip, DACT_TI_META_MOVE, 0, -1, true);
     dlg_emit_btn_ex(ui, (*elem)++, &bdn, "Move down", false, false, d->ti_selected_meta + 1 < MZT_TI_META_COUNT,
                     tclip, DACT_TI_META_MOVE, 0, 1, true);
-    gishur_box prev = rdlg_box(bx + 194.0f, ry + 6.0f, bw - 206.0f, 26.0f);
-    mzt_emit_text(ui, (*elem)++, &prev,
-                  mzt_arena_ellipsize(ui, rdlg_ti_meta_preview(ui, d), prev.width, STYLE_CAPTION),
-                  STYLE_CAPTION, th->text_secondary, false, true, tclip);
+    if (bw >= 260.0f) {
+        gishur_box prev = rdlg_box(bx + 194.0f, ry + 6.0f, bw - 206.0f, 26.0f);
+        mzt_emit_text(ui, (*elem)++, &prev,
+                      mzt_arena_ellipsize(ui, rdlg_ti_meta_preview(ui, d), prev.width, STYLE_CAPTION),
+                      STYLE_CAPTION, th->text_secondary, false, true, tclip);
+    }
     ry += 38.0f;
 
     rdlg_emit_divider(ui, elem, bx, ry, bw, tclip);
     gishur_box lsep = rdlg_box(bx + 12.0f, ry + 8.0f, 68.0f, 28.0f);
-    gishur_box csep = rdlg_box(bx + 84.0f, ry + 8.0f, fmaxf(64.0f, fminf(180.0f, bw - 310.0f)), 28.0f);
     mzt_emit_text(ui, (*elem)++, &lsep, "Separator", STYLE_SMALL_MEDIUM, th->text_primary, false, false, tclip);
-    dlg_emit_input_field(ui, (*elem)++, &csep, 0, "Enter separator", tclip);
-
-    gishur_box sis = rdlg_box(bx + bw - 12.0f - 108.0f, ry + 8.0f, 108.0f, 28.0f);
-    gishur_box lis = rdlg_box(sis.x - 90.0f, ry + 8.0f, 84.0f, 28.0f);
-    mzt_emit_text(ui, (*elem)++, &lis, "Item spacing", STYLE_SMALL_MEDIUM, th->text_primary, false, true, tclip);
-    rdlg_emit_stepper(ui, elem, &sis, "Item spacing", mzt_arena_printf(ui, "%d", d->ti_item_spacing),
-                      d->ti_item_spacing > 0, d->ti_item_spacing < 12,
-                      tclip, DACT_TI_ITEM_SP_DEC, DACT_TI_ITEM_SP_INC, 0);
+    if (narrow) {
+        gishur_box csep = rdlg_box(bx + 84.0f, ry + 8.0f, fmaxf(64.0f, bw - 96.0f), 28.0f);
+        dlg_emit_input_field(ui, (*elem)++, &csep, 0, "Enter separator", tclip);
+        gishur_box sis = rdlg_box(bx + bw - 12.0f - 108.0f, ry + 44.0f, 108.0f, 28.0f);
+        gishur_box lis = rdlg_box(bx + 12.0f, ry + 44.0f, fmaxf(64.0f, sis.x - (bx + 20.0f)), 28.0f);
+        mzt_emit_text(ui, (*elem)++, &lis, "Item spacing", STYLE_SMALL_MEDIUM, th->text_primary, false, false, tclip);
+        rdlg_emit_stepper(ui, elem, &sis, "Item spacing", mzt_arena_printf(ui, "%d", d->ti_item_spacing),
+                          d->ti_item_spacing > 0, d->ti_item_spacing < 12,
+                          tclip, DACT_TI_ITEM_SP_DEC, DACT_TI_ITEM_SP_INC, 0);
+    } else {
+        gishur_box sis = rdlg_box(bx + bw - 12.0f - 108.0f, ry + 8.0f, 108.0f, 28.0f);
+        gishur_box lis = rdlg_box(sis.x - 90.0f, ry + 8.0f, 84.0f, 28.0f);
+        float sep_w = fmaxf(64.0f, fminf(180.0f, lis.x - (bx + 84.0f) - 10.0f));
+        gishur_box csep = rdlg_box(bx + 84.0f, ry + 8.0f, sep_w, 28.0f);
+        dlg_emit_input_field(ui, (*elem)++, &csep, 0, "Enter separator", tclip);
+        mzt_emit_text(ui, (*elem)++, &lis, "Item spacing", STYLE_SMALL_MEDIUM, th->text_primary, false, true, tclip);
+        rdlg_emit_stepper(ui, elem, &sis, "Item spacing", mzt_arena_printf(ui, "%d", d->ti_item_spacing),
+                          d->ti_item_spacing > 0, d->ti_item_spacing < 12,
+                          tclip, DACT_TI_ITEM_SP_DEC, DACT_TI_ITEM_SP_INC, 0);
+    }
     return y + card_h + 10.0f;
 }
 
 static float rdlg_emit_track_info(mzt_ui *ui, float bx, float y, float bw, uint16_t clip, uint32_t *elem) {
+    dlg_sync_ti_draft(ui, false);
     const mzt_dialog_state *d = &ui->dlg;
     if (d->notice[0] != '\0') {
         y = rdlg_emit_callout(ui, elem, bx, y, bw, d->notice, d->notice_is_error, false, clip);

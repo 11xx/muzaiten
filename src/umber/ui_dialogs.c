@@ -219,7 +219,6 @@ enum {
     DACT_PANEL_DOWN,
     DACT_PANEL_TOGGLE,
     DACT_PANEL_RESET,
-    DACT_PANEL_OK,
 
     /* 18. Column Options */
     DACT_COL_TABLE_TAB,
@@ -279,7 +278,6 @@ enum {
     DACT_TI_ITEM_SP_DEC,
     DACT_TI_ITEM_SP_INC,
     DACT_TI_RESET,
-    DACT_TI_OK,
     DACT_PL_SUBTITLE,
     DACT_PL_METADATA_OK,
 };
@@ -713,7 +711,153 @@ void mzt_dialogs_destroy(mzt_ui *ui) {
     ui->dlg.keybind_cap = 0U;
 }
 
-void mzt_dialogs_blur_inputs(mzt_ui *ui) {
+static void dlg_sync_panel_order_draft(mzt_ui *ui) {
+    mzt_dialog_state *d = &ui->dlg;
+    for (int i = 0; i < 4; ++i) {
+        d->panel_order_draft[i] = ui->layout.panel_order[i];
+    }
+    d->panel_vis_draft[0] = ui->layout.show_artist_sidebar;
+    d->panel_vis_draft[1] = ui->layout.show_album_grid;
+    d->panel_vis_draft[2] = ui->layout.show_tracks_pane;
+    d->panel_vis_draft[3] = ui->layout.show_right_sidebar;
+}
+
+static bool dlg_panel_commit(mzt_ui *ui, const mzt_layout_config *prev, int prev_sel) {
+    mzt_dialog_state *d = &ui->dlg;
+    if (mzt_layout_equals(prev, &ui->layout)) {
+        dlg_sync_panel_order_draft(ui);
+        d->notice[0] = '\0';
+        d->notice_is_error = false;
+        return true;
+    }
+    if (!mzt_ui_persist_workspace_runtime(ui)) {
+        ui->layout = *prev;
+        d->panel_selected_idx = prev_sel;
+        dlg_sync_panel_order_draft(ui);
+        cat_copy(d->notice, sizeof(d->notice),
+                 "Could not save panel order. Check workspace storage and try again.");
+        d->notice_is_error = true;
+        return false;
+    }
+    dlg_sync_panel_order_draft(ui);
+    d->notice[0] = '\0';
+    d->notice_is_error = false;
+    return true;
+}
+
+static void dlg_col_sync_art_mode_to_cover(mzt_ui *ui) {
+    int ci = mzt_col_table_find_kind(&ui->layout.track_cols, MZT_CK_COVER);
+    if (ci >= 0) {
+        ui->layout.track_cols.cols[ci].visible =
+            (ui->layout.tracks_art_mode == MZT_ART_SEPARATE || ui->layout.tracks_art_mode == MZT_ART_BOTH);
+    }
+}
+
+static bool dlg_col_commit(mzt_ui *ui, const mzt_layout_config *prev, int prev_sel) {
+    mzt_dialog_state *d = &ui->dlg;
+    if (mzt_layout_equals(prev, &ui->layout)) {
+        d->notice[0] = '\0';
+        d->notice_is_error = false;
+        return true;
+    }
+    if (!mzt_ui_persist_workspace_runtime(ui)) {
+        ui->layout = *prev;
+        d->col_selected_idx = prev_sel;
+        cat_copy(d->notice, sizeof(d->notice),
+                 "Could not save column options. Check workspace storage and try again.");
+        d->notice_is_error = true;
+        return false;
+    }
+    d->notice[0] = '\0';
+    d->notice_is_error = false;
+    return true;
+}
+
+static void dlg_sync_ti_draft(mzt_ui *ui, bool sync_separator) {
+    mzt_dialog_state *d = &ui->dlg;
+    const mzt_layout_config *cfg = &ui->layout;
+    cat_copy(d->ti_align_draft, sizeof(d->ti_align_draft),
+             cfg->ti_align[0] != '\0' ? cfg->ti_align : "left");
+    d->ti_line_spacing_draft = cfg->ti_line_spacing;
+    d->ti_overflow_scroll_draft = cfg->ti_overflow_scroll;
+    d->ti_vert_idx = 0;
+    for (int i = 0; i < 3; ++i) {
+        if (strcasecmp(cfg->ti_vert_align, TI_VERT_KEYS[i]) == 0) {
+            d->ti_vert_idx = i;
+        }
+    }
+    d->ti_line_justify = cfg->ti_line_justify;
+    if (sync_separator) {
+        (void)p6_text_input_set_text(&d->inputs[0], cfg->ti_separator);
+    }
+    d->ti_item_spacing = cfg->ti_item_spacing;
+    for (int i = 0; i < 6; ++i) {
+        d->ti_field_order_draft[i] = cfg->ti_field_order[i];
+        d->ti_field_visible_draft[i] = cfg->ti_field_visible[i];
+        d->ti_field_opacity[i] = cfg->ti_field_opacity[i];
+        d->ti_field_size[i] = cfg->ti_field_size[i];
+    }
+    for (int i = 0; i < MZT_TI_META_COUNT; ++i) {
+        d->ti_meta_order[i] = cfg->ti_meta_order[i];
+        d->ti_meta_visible[i] = cfg->ti_meta_visible[i];
+        d->ti_meta_when[i] = cfg->ti_meta_when[i];
+    }
+}
+
+static bool dlg_ti_commit(mzt_ui *ui, const mzt_layout_config *prev, bool prev_allow_legacy,
+                          int prev_field, int prev_meta, bool sync_separator) {
+    mzt_dialog_state *d = &ui->dlg;
+    const bool keep_sep_err = !sync_separator && d->notice_is_error &&
+                              strcmp(p6_text_input_text(&d->inputs[0]), ui->layout.ti_separator) != 0;
+    const bool changed = !mzt_layout_equals(prev, &ui->layout) ||
+                         prev_allow_legacy != ui->allow_legacy_overflow;
+    if (changed && !mzt_ui_persist_workspace_runtime(ui)) {
+        ui->layout = *prev;
+        ui->allow_legacy_overflow = prev_allow_legacy;
+        d->ti_selected_field = prev_field;
+        d->ti_selected_meta = prev_meta;
+        dlg_sync_ti_draft(ui, sync_separator);
+        cat_copy(d->notice, sizeof(d->notice),
+                 "Could not save track info settings. Check workspace storage and try again.");
+        d->notice_is_error = true;
+        return false;
+    }
+    dlg_sync_ti_draft(ui, sync_separator);
+    if (!keep_sep_err) {
+        d->notice[0] = '\0';
+        d->notice_is_error = false;
+    }
+    return true;
+}
+
+static bool dlg_ti_commit_separator(mzt_ui *ui) {
+    mzt_dialog_state *d = &ui->dlg;
+    const char *sep = p6_text_input_text(&d->inputs[0]);
+    if (strlen(sep) >= sizeof(ui->layout.ti_separator)) {
+        cat_copy(d->notice, sizeof(d->notice), "The separator must fit within 127 UTF-8 bytes.");
+        d->notice_is_error = true;
+        return false;
+    }
+    if (strcmp(sep, ui->layout.ti_separator) == 0) {
+        d->notice[0] = '\0';
+        d->notice_is_error = false;
+        return true;
+    }
+    const mzt_layout_config prev = ui->layout;
+    cat_copy(ui->layout.ti_separator, sizeof(ui->layout.ti_separator), sep);
+    if (!mzt_ui_persist_workspace_runtime(ui)) {
+        ui->layout = prev;
+        cat_copy(d->notice, sizeof(d->notice),
+                 "Could not save track info settings. Check workspace storage and try again.");
+        d->notice_is_error = true;
+        return false;
+    }
+    d->notice[0] = '\0';
+    d->notice_is_error = false;
+    return true;
+}
+
+static void dlg_blur_inputs_raw(mzt_ui *ui) {
     if (ui == NULL) return;
     for (int i = 0; i < 3; ++i) {
         p6_text_input_set_focused(&ui->dlg.inputs[i], false, 0ULL);
@@ -723,8 +867,19 @@ void mzt_dialogs_blur_inputs(mzt_ui *ui) {
     }
 }
 
+void mzt_dialogs_blur_inputs(mzt_ui *ui) {
+    if (ui == NULL) return;
+    if (ui->dlg.active == MZT_DLG_TRACK_INFO_CFG && ui->dlg.inputs[0].focused) {
+        (void)dlg_ti_commit_separator(ui);
+    }
+    dlg_blur_inputs_raw(ui);
+}
+
 static void dlg_focus_input(mzt_ui *ui, int idx, SDL_Window *win) {
-    mzt_dialogs_blur_inputs(ui);
+    if (ui->dlg.active == MZT_DLG_TRACK_INFO_CFG && ui->dlg.inputs[0].focused && idx != 0) {
+        (void)dlg_ti_commit_separator(ui);
+    }
+    dlg_blur_inputs_raw(ui);
     if (idx >= 0 && idx < 3) {
         p6_text_input_set_focused(&ui->dlg.inputs[idx], true, (uint64_t)dlg_now_ms());
     } else {
@@ -1196,28 +1351,7 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     case MZT_DLG_TRACK_INFO_CFG:
         d->ti_selected_field = 0;
         d->ti_selected_meta = 0;
-        cat_copy(d->ti_align_draft, sizeof(d->ti_align_draft),
-                 ui->layout.ti_align[0] ? ui->layout.ti_align : "left");
-        d->ti_line_spacing_draft = ui->layout.ti_line_spacing;
-        d->ti_overflow_scroll_draft = ui->layout.ti_overflow_scroll;
-        d->ti_vert_idx = 0;
-        for (int i = 0; i < 3; ++i) {
-            if (strcasecmp(ui->layout.ti_vert_align, TI_VERT_KEYS[i]) == 0) d->ti_vert_idx = i;
-        }
-        d->ti_line_justify = ui->layout.ti_line_justify;
-        (void)p6_text_input_set_text(&d->inputs[0], ui->layout.ti_separator);
-        d->ti_item_spacing = ui->layout.ti_item_spacing;
-        for (int i = 0; i < 6; ++i) {
-            d->ti_field_order_draft[i] = ui->layout.ti_field_order[i];
-            d->ti_field_visible_draft[i] = ui->layout.ti_field_visible[i];
-            d->ti_field_opacity[i] = ui->layout.ti_field_opacity[i];
-            d->ti_field_size[i] = ui->layout.ti_field_size[i];
-        }
-        for (int i = 0; i < MZT_TI_META_COUNT; ++i) {
-            d->ti_meta_order[i] = ui->layout.ti_meta_order[i];
-            d->ti_meta_visible[i] = ui->layout.ti_meta_visible[i];
-            d->ti_meta_when[i] = ui->layout.ti_meta_when[i];
-        }
+        dlg_sync_ti_draft(ui, true);
         break;
     case MZT_DLG_PLAYLIST_ADD:
     case MZT_DLG_PLAYLIST_ACTION:
@@ -1228,11 +1362,7 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
         dlg_focus_input(ui, 0, win);
         break;
     case MZT_DLG_PANEL_ORDER:
-        for (int i = 0; i < 4; ++i) d->panel_order_draft[i] = ui->layout.panel_order[i];
-        d->panel_vis_draft[0] = ui->layout.show_artist_sidebar;
-        d->panel_vis_draft[1] = ui->layout.show_album_grid;
-        d->panel_vis_draft[2] = ui->layout.show_tracks_pane;
-        d->panel_vis_draft[3] = ui->layout.show_right_sidebar;
+        dlg_sync_panel_order_draft(ui);
         break;
     case MZT_DLG_COLUMN_OPTIONS:
         d->col_table_view = mzt_ui_col_table_for_view(ui, ui->view) != NULL ? ui->view : MZT_VIEW_LIBRARY;
@@ -2798,6 +2928,18 @@ static void dlg_footer_emit_pair_right(mzt_ui *ui, dlg_footer_bar *fb, uint32_t 
     dlg_emit_btn_tone(ui, (*elem)++, &pbox, primary_label, primary_tone, false, primary_enabled,
                       fb->clip, action_id, index, aux, false);
     fb->right_x = cbox.x - fb->gap;
+}
+
+static void dlg_footer_emit_immediate_hint(mzt_ui *ui, const dlg_footer_bar *fb,
+                                           const dlg_chrome_palette *pal) {
+    const float avail = fb->right_x - fb->left_x;
+    if (avail < 110.0f) {
+        return;
+    }
+    gishur_box box = {fb->left_x, fb->y, avail, fb->h, gishur_attach_idx_invalid(), 0U};
+    mzt_emit_text(ui, ID_DLG_FOOTER, &box,
+                  mzt_arena_ellipsize(ui, "Changes apply immediately.", avail, STYLE_CAPTION),
+                  STYLE_CAPTION, pal->secondary_ink, true, false, fb->clip);
 }
 
 /* Route dialog-body checkbox and button helpers to Classic modal primitives in this TU only. */
@@ -7365,7 +7507,10 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         break;
 
     case MZT_DLG_PANEL_ORDER: {
-        allow_body_scroll = false;
+        dlg_sync_panel_order_draft(ui);
+        if (d->notice[0] != '\0') {
+            y = rdlg_emit_callout(ui, &elem, bx, y, bw, d->notice, d->notice_is_error, false, bclip);
+        }
         bool explicit_fo = mzt_kb_has_explicit_focus_order(&ui->kb);
         float ih = 0.0f;
         dlg_emit_wrapped_2lines(
@@ -7422,7 +7567,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             mzt_kb_format_focus_order_list(ui->kb.focus_order, ui->kb.focus_order_count, kb_ord, sizeof(kb_ord));
             const char *hdr = "Overridden by Keybindings focus-order";
             const char *det = mzt_arena_printf(
-                ui, "Active: %s. OK keeps that override; reset in Settings > Keybindings.", kb_ord);
+                ui, "Active: %s. Changes here keep that override; reset in Settings > Keybindings.", kb_ord);
             gishur_box hb = {bx + 8.0f, y + 6.0f, bw - 16.0f, 18.0f, gishur_attach_idx_invalid(), 0U};
             mzt_emit_text(ui, elem++, &hb, hdr, STYLE_SMALL_BOLD, th->text_primary, false, false, bclip);
             float dh = 0.0f;
@@ -7439,11 +7584,15 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             gishur_box mb = {bx + 8.0f, y + 6.0f, bw - 16.0f, mh > 0.0f ? mh : 32.0f, gishur_attach_idx_invalid(), 0U};
             (void)dlg_hits_push_clipped(d, MZT_DHIT_INFO, &mb, DACT_NONE, 0, 1, msg, false, false);
         }
+        y += note_h + 4.0f;
         break;
     }
 
     case MZT_DLG_COLUMN_OPTIONS: {
         mzt_col_table *tbl = mzt_ui_col_table_for_view(ui, d->col_table_view);
+        if (d->notice[0] != '\0') {
+            y = rdlg_emit_callout(ui, &elem, bx, y, bw, d->notice, d->notice_is_error, false, bclip);
+        }
         float tab_gap = 4.0f;
         int tab_count = (int)(sizeof(column_tabs) / sizeof(column_tabs[0]));
         int tabs_per_row = bw >= 550.0f ? tab_count : 3;
@@ -7464,10 +7613,11 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         const float list_h = 4.0f + row_h * (float)tbl->count;
         if (d->col_selected_idx < 0 || d->col_selected_idx >= tbl->count) d->col_selected_idx = 0;
 
-        float left_w = floorf(bw * 0.48f);
+        bool stacked = bw < 360.0f;
+        float left_w = stacked ? bw : floorf(bw * 0.48f);
         float gap = 12.0f;
-        float right_x = bx + left_w + gap;
-        float right_w = bw - left_w - gap;
+        float right_x = stacked ? bx : (bx + left_w + gap);
+        float right_w = stacked ? bw : (bw - left_w - gap);
 
         /* Left column list */
         gishur_box lbox = {bx, list_y, left_w, list_h, gishur_attach_idx_invalid(), 0U};
@@ -7498,7 +7648,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         }
 
         /* Right controls for selected column */
-        float ry = list_y;
+        float ry = stacked ? (list_y + list_h + 10.0f) : list_y;
         gishur_box bup = {right_x, ry, right_w, 28.0f, gishur_attach_idx_invalid(), 0U};
         dlg_emit_btn_ex(ui, elem++, &bup, "Move up", false, false, d->col_selected_idx > 0, bclip, DACT_COL_UP, d->col_selected_idx, 0, true);
         ry += 34.0f;
@@ -7512,7 +7662,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             float lw = fminf(96.0f, right_w * 0.45f);
             float cw_ctrl = right_w - lw - 6.0f;
             gishur_box dlbl = {right_x, ry, lw, 26.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, elem++, &dlbl, "Drop behavior", STYLE_SMALL, th->text_primary, false, false, bclip);
+            mzt_emit_text(ui, elem++, &dlbl, mzt_arena_ellipsize(ui, "Drop behavior", lw, STYLE_SMALL),
+                          STYLE_SMALL, th->text_primary, false, false, bclip);
             gishur_box dcmb = {right_x + lw + 6.0f, ry, cw_ctrl, 26.0f, gishur_attach_idx_invalid(), 0U};
             dlg_emit_combo(ui, elem++, &dcmb, DCOMBO_COL_DROP, COL_DROP_LABELS[(int)cs->priority % 3],
                            true, bclip, DACT_COL_PRIO_SEL, d->col_selected_idx, true);
@@ -7531,7 +7682,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             };
             for (size_t i = 0U; i < sizeof(steppers) / sizeof(steppers[0]); ++i) {
                 gishur_box label = {right_x, ry, lw, 26.0f, gishur_attach_idx_invalid(), 0U};
-                mzt_emit_text(ui, elem++, &label, steppers[i].label, STYLE_SMALL, th->text_primary, false, false, bclip);
+                mzt_emit_text(ui, elem++, &label, mzt_arena_ellipsize(ui, steppers[i].label, lw, STYLE_SMALL),
+                              STYLE_SMALL, th->text_primary, false, false, bclip);
                 gishur_box stepper = {right_x + lw + 6.0f, ry, cw_ctrl, 26.0f, gishur_attach_idx_invalid(), 0U};
                 dlg_emit_compact_stepper(ui, elem++, &stepper, steppers[i].value, true, bclip,
                                          steppers[i].dec, steppers[i].inc, d->col_selected_idx, true);
@@ -7803,14 +7955,12 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         break;
     }
     case MZT_DLG_PANEL_ORDER: {
-        const float pair_res = dlg_footer_measure_w(ui, "Cancel", 74.0f)
-            + dlg_footer_measure_w(ui, "OK", 78.0f) + fb.gap * 2.0f;
         const dlg_footer_item left[] = {
             {"Reset", 70.0f, DLG_BTN_QUIET, false, true, DACT_PANEL_RESET, 0, 0},
         };
-        dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, pair_res);
-        dlg_footer_emit_pair_right(ui, &fb, &elem, "Cancel", DLG_BTN_SECONDARY,
-                                   "OK", DLG_BTN_PRIMARY, true, DACT_PANEL_OK, 0, 0);
+        dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, close_reserve);
+        dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
+        dlg_footer_emit_immediate_hint(ui, &fb, &pal);
         break;
     }
     case MZT_DLG_COLUMN_OPTIONS: {
@@ -7819,6 +7969,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         };
         dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, close_reserve);
         dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
+        dlg_footer_emit_immediate_hint(ui, &fb, &pal);
         break;
     }
     case MZT_DLG_ARTWORK_CACHE: {
@@ -7938,14 +8089,12 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
                                    "OK", DLG_BTN_PRIMARY, true, DACT_PL_METADATA_OK, 0, 0);
         break;
     case MZT_DLG_TRACK_INFO_CFG: {
-        const float pair_res = dlg_footer_measure_w(ui, "Cancel", 74.0f)
-            + dlg_footer_measure_w(ui, "OK", 78.0f) + fb.gap * 2.0f;
         const dlg_footer_item left[] = {
             {"Reset", 72.0f, DLG_BTN_QUIET, false, true, DACT_TI_RESET, 0, 0},
         };
-        dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, pair_res);
-        dlg_footer_emit_pair_right(ui, &fb, &elem, "Cancel", DLG_BTN_SECONDARY,
-                                   "OK", DLG_BTN_PRIMARY, true, DACT_TI_OK, 0, 0);
+        dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, close_reserve);
+        dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
+        dlg_footer_emit_immediate_hint(ui, &fb, &pal);
         break;
     }
     case MZT_DLG_RANKING:
@@ -10013,47 +10162,64 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
     }
 
-    /* 17. Panel Order (staged in draft; persisted only on OK) */
+    /* 17. Panel Order (immediate via workspace layout owner) */
     case DACT_PANEL_SELECT:
-        d->panel_selected_idx = h->index;
+        if (h->index >= 0 && h->index < 4) {
+            d->panel_selected_idx = h->index;
+        }
         return true;
     case DACT_PANEL_UP:
         if (h->index > 0 && h->index < 4) {
-            int tmp = d->panel_order_draft[h->index - 1];
-            d->panel_order_draft[h->index - 1] = d->panel_order_draft[h->index];
-            d->panel_order_draft[h->index] = tmp;
+            const mzt_layout_config prev = ui->layout;
+            const int prev_sel = d->panel_selected_idx;
+            int tmp = ui->layout.panel_order[h->index - 1];
+            ui->layout.panel_order[h->index - 1] = ui->layout.panel_order[h->index];
+            ui->layout.panel_order[h->index] = tmp;
             d->panel_selected_idx = h->index - 1;
+            (void)dlg_panel_commit(ui, &prev, prev_sel);
         }
         return true;
     case DACT_PANEL_DOWN:
         if (h->index >= 0 && h->index < 3) {
-            int tmp = d->panel_order_draft[h->index + 1];
-            d->panel_order_draft[h->index + 1] = d->panel_order_draft[h->index];
-            d->panel_order_draft[h->index] = tmp;
+            const mzt_layout_config prev = ui->layout;
+            const int prev_sel = d->panel_selected_idx;
+            int tmp = ui->layout.panel_order[h->index + 1];
+            ui->layout.panel_order[h->index + 1] = ui->layout.panel_order[h->index];
+            ui->layout.panel_order[h->index] = tmp;
             d->panel_selected_idx = h->index + 1;
+            (void)dlg_panel_commit(ui, &prev, prev_sel);
         }
         return true;
     case DACT_PANEL_TOGGLE:
         if (h->index >= 0 && h->index < 4) {
-            d->panel_vis_draft[h->index] = !d->panel_vis_draft[h->index];
+            const mzt_layout_config prev = ui->layout;
+            const int prev_sel = d->panel_selected_idx;
+            if (h->index == 0) {
+                ui->layout.show_artist_sidebar = !ui->layout.show_artist_sidebar;
+            } else if (h->index == 1) {
+                ui->layout.show_album_grid = !ui->layout.show_album_grid;
+            } else if (h->index == 2) {
+                ui->layout.show_tracks_pane = !ui->layout.show_tracks_pane;
+            } else {
+                ui->layout.show_right_sidebar = !ui->layout.show_right_sidebar;
+            }
+            (void)dlg_panel_commit(ui, &prev, prev_sel);
         }
         return true;
-    case DACT_PANEL_RESET:
+    case DACT_PANEL_RESET: {
+        const mzt_layout_config prev = ui->layout;
+        const int prev_sel = d->panel_selected_idx;
         for (int i = 0; i < 4; ++i) {
-            d->panel_order_draft[i] = i;
-            d->panel_vis_draft[i] = true;
+            ui->layout.panel_order[i] = i;
         }
+        ui->layout.show_artist_sidebar = true;
+        ui->layout.show_album_grid = true;
+        ui->layout.show_tracks_pane = true;
+        ui->layout.show_right_sidebar = true;
         d->panel_selected_idx = 0;
+        (void)dlg_panel_commit(ui, &prev, prev_sel);
         return true;
-    case DACT_PANEL_OK:
-        for (int i = 0; i < 4; ++i) ui->layout.panel_order[i] = d->panel_order_draft[i];
-        ui->layout.show_artist_sidebar = d->panel_vis_draft[0];
-        ui->layout.show_album_grid = d->panel_vis_draft[1];
-        ui->layout.show_tracks_pane = d->panel_vis_draft[2];
-        ui->layout.show_right_sidebar = d->panel_vis_draft[3];
-        mzt_ui_persist_workspace_runtime(ui);
-        mzt_dialogs_close(ui, win);
-        return true;
+    }
 
     /* 18. Responsive Column Options */
     case DACT_COL_TABLE_TAB:
@@ -10067,9 +10233,18 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
     case DACT_COL_TOGGLE: {
         mzt_col_table *tbl = mzt_ui_col_table_for_view(ui, d->col_table_view);
-        if (h->index >= 0 && h->index < tbl->count && tbl->cols[h->index].kind != MZT_CK_TITLE) {
+        if (tbl != NULL && h->index >= 0 && h->index < tbl->count && tbl->cols[h->index].kind != MZT_CK_TITLE) {
+            const mzt_layout_config prev = ui->layout;
+            const int prev_sel = d->col_selected_idx;
             tbl->cols[h->index].visible = !tbl->cols[h->index].visible;
-            mzt_ui_persist_workspace_runtime(ui);
+            if (d->col_table_view == MZT_VIEW_LIBRARY && tbl->cols[h->index].kind == MZT_CK_COVER) {
+                if (tbl->cols[h->index].visible && ui->layout.tracks_art_mode == MZT_ART_INLINE) {
+                    ui->layout.tracks_art_mode = MZT_ART_BOTH;
+                } else if (!tbl->cols[h->index].visible && ui->layout.tracks_art_mode == MZT_ART_BOTH) {
+                    ui->layout.tracks_art_mode = MZT_ART_INLINE;
+                }
+            }
+            (void)dlg_col_commit(ui, &prev, prev_sel);
         }
         return true;
     }
@@ -10077,9 +10252,11 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     case DACT_COL_DOWN: {
         mzt_col_table *tbl = mzt_ui_col_table_for_view(ui, d->col_table_view);
         int target = h->index + (h->action_id == DACT_COL_UP ? -1 : 1);
-        if (mzt_col_table_swap(tbl, h->index, target)) {
+        const mzt_layout_config prev = ui->layout;
+        const int prev_sel = d->col_selected_idx;
+        if (tbl != NULL && mzt_col_table_swap(tbl, h->index, target)) {
             d->col_selected_idx = target;
-            mzt_ui_persist_workspace_runtime(ui);
+            (void)dlg_col_commit(ui, &prev, prev_sel);
         }
         return true;
     }
@@ -10088,23 +10265,27 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     case DACT_COL_MIN_DEC:
     case DACT_COL_MIN_INC: {
         mzt_col_table *tbl = mzt_ui_col_table_for_view(ui, d->col_table_view);
-        if (h->index >= 0 && h->index < tbl->count) {
+        if (tbl != NULL && h->index >= 0 && h->index < tbl->count) {
+            const mzt_layout_config prev = ui->layout;
+            const int prev_sel = d->col_selected_idx;
             mzt_col_spec *cs = &tbl->cols[h->index];
             bool minimum = h->action_id == DACT_COL_MIN_DEC || h->action_id == DACT_COL_MIN_INC;
             bool increment = h->action_id == DACT_COL_WIDTH_INC || h->action_id == DACT_COL_MIN_INC;
             float *width = minimum ? &cs->min_width : &cs->baseline_width;
             *width = fmaxf(16.0f, *width + (increment ? 10.0f : -10.0f));
-            mzt_ui_persist_workspace_runtime(ui);
+            (void)dlg_col_commit(ui, &prev, prev_sel);
         }
         return true;
     }
     case DACT_COL_RANK_DEC:
     case DACT_COL_RANK_INC: {
         mzt_col_table *tbl = mzt_ui_col_table_for_view(ui, d->col_table_view);
-        if (h->index < 0 || h->index >= tbl->count) return true;
+        if (tbl == NULL || h->index < 0 || h->index >= tbl->count) return true;
         const char *key = tbl->cols[h->index].key;
         int rank = column_drop_rank(tbl, key);
         int direction = h->action_id == DACT_COL_RANK_DEC ? -1 : 1;
+        const mzt_layout_config prev = ui->layout;
+        const int prev_sel = d->col_selected_idx;
         if (rank < 0 && tbl->drop_order_count < MZT_MAX_TABLE_COLS) {
             rank = tbl->drop_order_count++;
             cat_copy(tbl->drop_order[rank], sizeof(tbl->drop_order[rank]), key);
@@ -10116,44 +10297,56 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
             cat_copy(tbl->drop_order[rank], sizeof(tbl->drop_order[rank]), tbl->drop_order[target]);
             cat_copy(tbl->drop_order[target], sizeof(tbl->drop_order[target]), key);
         }
-        mzt_ui_persist_workspace_runtime(ui);
+        (void)dlg_col_commit(ui, &prev, prev_sel);
         return true;
     }
     case DACT_COL_PRIO_SEL: {
         mzt_col_table *tbl = mzt_ui_col_table_for_view(ui, d->col_table_view);
-        if (h->aux >= 0 && h->aux < tbl->count && h->index >= 0 && h->index < 3) {
+        if (tbl != NULL && h->aux >= 0 && h->aux < tbl->count && h->index >= 0 && h->index < 3) {
+            const mzt_layout_config prev = ui->layout;
+            const int prev_sel = d->col_selected_idx;
             tbl->cols[h->aux].priority = (mzt_col_priority)h->index;
-            mzt_ui_persist_workspace_runtime(ui);
+            (void)dlg_col_commit(ui, &prev, prev_sel);
         }
         return true;
     }
     case DACT_COL_ART_SEP: {
+        const mzt_layout_config prev = ui->layout;
+        const int prev_sel = d->col_selected_idx;
         bool has_sep = (ui->layout.tracks_art_mode == MZT_ART_SEPARATE || ui->layout.tracks_art_mode == MZT_ART_BOTH);
         bool has_inl = (ui->layout.tracks_art_mode == MZT_ART_INLINE || ui->layout.tracks_art_mode == MZT_ART_BOTH);
         has_sep = !has_sep;
         if (!has_sep && !has_inl) has_inl = true;
         ui->layout.tracks_art_mode = (has_sep && has_inl) ? MZT_ART_BOTH : (has_sep ? MZT_ART_SEPARATE : MZT_ART_INLINE);
-        mzt_ui_persist_workspace_runtime(ui);
+        dlg_col_sync_art_mode_to_cover(ui);
+        (void)dlg_col_commit(ui, &prev, prev_sel);
         return true;
     }
     case DACT_COL_ART_INLINE: {
+        const mzt_layout_config prev = ui->layout;
+        const int prev_sel = d->col_selected_idx;
         bool has_sep = (ui->layout.tracks_art_mode == MZT_ART_SEPARATE || ui->layout.tracks_art_mode == MZT_ART_BOTH);
         bool has_inl = (ui->layout.tracks_art_mode == MZT_ART_INLINE || ui->layout.tracks_art_mode == MZT_ART_BOTH);
         has_inl = !has_inl;
         if (!has_sep && !has_inl) has_sep = true;
         ui->layout.tracks_art_mode = (has_sep && has_inl) ? MZT_ART_BOTH : (has_sep ? MZT_ART_SEPARATE : MZT_ART_INLINE);
-        mzt_ui_persist_workspace_runtime(ui);
+        dlg_col_sync_art_mode_to_cover(ui);
+        (void)dlg_col_commit(ui, &prev, prev_sel);
         return true;
     }
-    case DACT_COL_RESET:
+    case DACT_COL_RESET: {
+        const mzt_layout_config prev = ui->layout;
+        const int prev_sel = d->col_selected_idx;
         mzt_ui_reset_col_table_for_view(ui, d->col_table_view);
         if (d->col_table_view == MZT_VIEW_LIBRARY) {
             ui->layout.tracks_art_mode = MZT_ART_SEPARATE;
             ui->layout.tracks_art_fit = MZT_ART_FIT;
+            dlg_col_sync_art_mode_to_cover(ui);
         }
         d->col_selected_idx = 0;
-        mzt_ui_persist_workspace_runtime(ui);
+        (void)dlg_col_commit(ui, &prev, prev_sel);
         return true;
+    }
 
     /* 19. Playback Resume */
     case DACT_RESUME_TOGGLE_SAVE:
@@ -10267,156 +10460,211 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
     }
 
-    /* 21. Track Info Settings (staged in draft; committed & persisted only on OK) */
+    /* 21. Track Info Settings (immediate via workspace layout owner) */
     case DACT_TI_ALIGN:
         if (h->index >= 0 && h->index < 3) {
-            cat_copy(d->ti_align_draft, sizeof(d->ti_align_draft), TI_ALIGN_KEYS[h->index]);
+            const mzt_layout_config prev = ui->layout;
+            cat_copy(ui->layout.ti_align, sizeof(ui->layout.ti_align), TI_ALIGN_KEYS[h->index]);
+            (void)dlg_ti_commit(ui, &prev, ui->allow_legacy_overflow,
+                                d->ti_selected_field, d->ti_selected_meta, false);
         }
         return true;
     case DACT_TI_SPACING_DEC:
-        if (d->ti_line_spacing_draft > 0) d->ti_line_spacing_draft--;
+        if (ui->layout.ti_line_spacing > 0) {
+            const mzt_layout_config prev = ui->layout;
+            ui->layout.ti_line_spacing--;
+            (void)dlg_ti_commit(ui, &prev, ui->allow_legacy_overflow,
+                                d->ti_selected_field, d->ti_selected_meta, false);
+        }
         return true;
     case DACT_TI_SPACING_INC:
-        if (d->ti_line_spacing_draft < 12) d->ti_line_spacing_draft++;
+        if (ui->layout.ti_line_spacing < 12) {
+            const mzt_layout_config prev = ui->layout;
+            ui->layout.ti_line_spacing++;
+            (void)dlg_ti_commit(ui, &prev, ui->allow_legacy_overflow,
+                                d->ti_selected_field, d->ti_selected_meta, false);
+        }
         return true;
-    case DACT_TI_VERT_SEL:
-        d->ti_vert_idx = h->index % 3;
+    case DACT_TI_VERT_SEL: {
+        const mzt_layout_config prev = ui->layout;
+        cat_copy(ui->layout.ti_vert_align, sizeof(ui->layout.ti_vert_align), TI_VERT_KEYS[h->index % 3]);
+        (void)dlg_ti_commit(ui, &prev, ui->allow_legacy_overflow,
+                            d->ti_selected_field, d->ti_selected_meta, false);
         return true;
-    case DACT_TI_OVERFLOW_SEL:
-        d->ti_overflow_scroll_draft = (h->index != 0);
+    }
+    case DACT_TI_OVERFLOW_SEL: {
+        const mzt_layout_config prev = ui->layout;
+        const bool prev_allow = ui->allow_legacy_overflow;
+        ui->layout.ti_overflow_scroll = (h->index != 0);
+        ui->allow_legacy_overflow = false;
+        (void)dlg_ti_commit(ui, &prev, prev_allow, d->ti_selected_field, d->ti_selected_meta, false);
         return true;
+    }
     case DACT_TI_FIELD_SELECT:
-        d->ti_selected_field = h->index;
+        if (h->index >= 0 && h->index < 6) {
+            d->ti_selected_field = h->index;
+        }
         return true;
     case DACT_TI_FIELD_TOGGLE:
         if (h->index >= 0 && h->index < 6) {
-            d->ti_field_visible_draft[h->index] = !d->ti_field_visible_draft[h->index];
+            const mzt_layout_config prev = ui->layout;
+            ui->layout.ti_field_visible[h->index] = !ui->layout.ti_field_visible[h->index];
+            (void)dlg_ti_commit(ui, &prev, ui->allow_legacy_overflow,
+                                d->ti_selected_field, d->ti_selected_meta, false);
         }
         return true;
     case DACT_TI_FIELD_UP:
         if (h->index > 0 && h->index < 6) {
-            int tmp = d->ti_field_order_draft[h->index - 1];
-            d->ti_field_order_draft[h->index - 1] = d->ti_field_order_draft[h->index];
-            d->ti_field_order_draft[h->index] = tmp;
+            const mzt_layout_config prev = ui->layout;
+            const int prev_field = d->ti_selected_field;
+            int tmp = ui->layout.ti_field_order[h->index - 1];
+            ui->layout.ti_field_order[h->index - 1] = ui->layout.ti_field_order[h->index];
+            ui->layout.ti_field_order[h->index] = tmp;
             d->ti_selected_field = h->index - 1;
+            (void)dlg_ti_commit(ui, &prev, ui->allow_legacy_overflow,
+                                prev_field, d->ti_selected_meta, false);
         }
         return true;
     case DACT_TI_FIELD_DOWN:
         if (h->index >= 0 && h->index < 5) {
-            int tmp = d->ti_field_order_draft[h->index + 1];
-            d->ti_field_order_draft[h->index + 1] = d->ti_field_order_draft[h->index];
-            d->ti_field_order_draft[h->index] = tmp;
+            const mzt_layout_config prev = ui->layout;
+            const int prev_field = d->ti_selected_field;
+            int tmp = ui->layout.ti_field_order[h->index + 1];
+            ui->layout.ti_field_order[h->index + 1] = ui->layout.ti_field_order[h->index];
+            ui->layout.ti_field_order[h->index] = tmp;
             d->ti_selected_field = h->index + 1;
+            (void)dlg_ti_commit(ui, &prev, ui->allow_legacy_overflow,
+                                prev_field, d->ti_selected_meta, false);
         }
         return true;
     case DACT_TI_OPACITY_DEC:
         if (h->index >= 0 && h->index < 6) {
-            d->ti_field_opacity[h->index] -= 5;
-            if (d->ti_field_opacity[h->index] < 10) d->ti_field_opacity[h->index] = 10;
+            const mzt_layout_config prev = ui->layout;
+            int val = ui->layout.ti_field_opacity[h->index] - 5;
+            if (val < 10) val = 10;
+            ui->layout.ti_field_opacity[h->index] = val;
+            (void)dlg_ti_commit(ui, &prev, ui->allow_legacy_overflow,
+                                d->ti_selected_field, d->ti_selected_meta, false);
         }
         return true;
     case DACT_TI_OPACITY_INC:
         if (h->index >= 0 && h->index < 6) {
-            d->ti_field_opacity[h->index] += 5;
-            if (d->ti_field_opacity[h->index] > 100) d->ti_field_opacity[h->index] = 100;
+            const mzt_layout_config prev = ui->layout;
+            int val = ui->layout.ti_field_opacity[h->index] + 5;
+            if (val > 100) val = 100;
+            ui->layout.ti_field_opacity[h->index] = val;
+            (void)dlg_ti_commit(ui, &prev, ui->allow_legacy_overflow,
+                                d->ti_selected_field, d->ti_selected_meta, false);
         }
         return true;
     case DACT_TI_SIZE_DEC:
-        if (h->index >= 0 && h->index < 6 && d->ti_field_size[h->index] > -4) {
-            d->ti_field_size[h->index]--;
+        if (h->index >= 0 && h->index < 6 && ui->layout.ti_field_size[h->index] > -4) {
+            const mzt_layout_config prev = ui->layout;
+            ui->layout.ti_field_size[h->index]--;
+            (void)dlg_ti_commit(ui, &prev, ui->allow_legacy_overflow,
+                                d->ti_selected_field, d->ti_selected_meta, false);
         }
         return true;
     case DACT_TI_SIZE_INC:
-        if (h->index >= 0 && h->index < 6 && d->ti_field_size[h->index] < 6) {
-            d->ti_field_size[h->index]++;
+        if (h->index >= 0 && h->index < 6 && ui->layout.ti_field_size[h->index] < 6) {
+            const mzt_layout_config prev = ui->layout;
+            ui->layout.ti_field_size[h->index]++;
+            (void)dlg_ti_commit(ui, &prev, ui->allow_legacy_overflow,
+                                d->ti_selected_field, d->ti_selected_meta, false);
         }
         return true;
     case DACT_TI_META_SELECT:
-        d->ti_selected_meta = h->index;
-        return true;
-    case DACT_TI_META_TOGGLE:
-        if (h->index >= 0 && h->index < MZT_TI_META_COUNT) d->ti_meta_visible[h->index] = !d->ti_meta_visible[h->index];
-        return true;
-    case DACT_TI_META_WHEN_SEL:
-        if (h->aux >= 0 && h->aux < MZT_TI_META_COUNT) d->ti_meta_when[h->aux] = h->index % 3;
-        return true;
-    case DACT_TI_LINE_MODE:
-        if (h->aux == 1) {
-            d->ti_line_justify = false;
-        } else if (h->aux == 2) {
-            d->ti_line_justify = true;
-        } else {
-            d->ti_line_justify = !d->ti_line_justify;
+        if (h->index >= 0 && h->index < MZT_TI_META_COUNT) {
+            d->ti_selected_meta = h->index;
         }
         return true;
+    case DACT_TI_META_TOGGLE:
+        if (h->index >= 0 && h->index < MZT_TI_META_COUNT) {
+            const mzt_layout_config prev = ui->layout;
+            ui->layout.ti_meta_visible[h->index] = !ui->layout.ti_meta_visible[h->index];
+            (void)dlg_ti_commit(ui, &prev, ui->allow_legacy_overflow,
+                                d->ti_selected_field, d->ti_selected_meta, false);
+        }
+        return true;
+    case DACT_TI_META_WHEN_SEL:
+        if (h->aux >= 0 && h->aux < MZT_TI_META_COUNT) {
+            const mzt_layout_config prev = ui->layout;
+            ui->layout.ti_meta_when[h->aux] = h->index % 3;
+            (void)dlg_ti_commit(ui, &prev, ui->allow_legacy_overflow,
+                                d->ti_selected_field, d->ti_selected_meta, false);
+        }
+        return true;
+    case DACT_TI_LINE_MODE: {
+        const mzt_layout_config prev = ui->layout;
+        if (h->aux == 1) {
+            ui->layout.ti_line_justify = false;
+        } else if (h->aux == 2) {
+            ui->layout.ti_line_justify = true;
+        } else {
+            ui->layout.ti_line_justify = !ui->layout.ti_line_justify;
+        }
+        (void)dlg_ti_commit(ui, &prev, ui->allow_legacy_overflow,
+                            d->ti_selected_field, d->ti_selected_meta, false);
+        return true;
+    }
     case DACT_TI_META_MOVE: {
         const int from = d->ti_selected_meta;
         const int to = from + h->aux;
         if (from >= 0 && from < MZT_TI_META_COUNT && to >= 0 && to < MZT_TI_META_COUNT) {
-            const int field = d->ti_meta_order[from];
-            d->ti_meta_order[from] = d->ti_meta_order[to];
-            d->ti_meta_order[to] = field;
+            const mzt_layout_config prev = ui->layout;
+            const int prev_meta = d->ti_selected_meta;
+            const int field = ui->layout.ti_meta_order[from];
+            ui->layout.ti_meta_order[from] = ui->layout.ti_meta_order[to];
+            ui->layout.ti_meta_order[to] = field;
             d->ti_selected_meta = to;
+            (void)dlg_ti_commit(ui, &prev, ui->allow_legacy_overflow,
+                                d->ti_selected_field, prev_meta, false);
         }
         return true;
     }
     case DACT_TI_ITEM_SP_DEC:
-        if (d->ti_item_spacing > 0) d->ti_item_spacing--;
+        if (ui->layout.ti_item_spacing > 0) {
+            const mzt_layout_config prev = ui->layout;
+            ui->layout.ti_item_spacing--;
+            (void)dlg_ti_commit(ui, &prev, ui->allow_legacy_overflow,
+                                d->ti_selected_field, d->ti_selected_meta, false);
+        }
         return true;
     case DACT_TI_ITEM_SP_INC:
-        if (d->ti_item_spacing < 12) d->ti_item_spacing++;
+        if (ui->layout.ti_item_spacing < 12) {
+            const mzt_layout_config prev = ui->layout;
+            ui->layout.ti_item_spacing++;
+            (void)dlg_ti_commit(ui, &prev, ui->allow_legacy_overflow,
+                                d->ti_selected_field, d->ti_selected_meta, false);
+        }
         return true;
     case DACT_TI_RESET: {
         static const int DEF_TI_OP[6] = {90, 55, 55, 42, 42, 36};
         static const int DEF_TI_SZ[6] = {1, 0, 0, 0, 0, -1};
-        cat_copy(d->ti_align_draft, sizeof(d->ti_align_draft), "left");
-        d->ti_line_spacing_draft = 2;
-        d->ti_overflow_scroll_draft = true;
-        d->ti_vert_idx = 0;
-        d->ti_line_justify = false;
-        (void)p6_text_input_set_text(&d->inputs[0], " · ");
-        d->ti_item_spacing = 1;
+        const mzt_layout_config prev = ui->layout;
+        const bool prev_allow = ui->allow_legacy_overflow;
+        cat_copy(ui->layout.ti_align, sizeof(ui->layout.ti_align), "left");
+        cat_copy(ui->layout.ti_vert_align, sizeof(ui->layout.ti_vert_align), "top");
+        ui->layout.ti_line_spacing = 2;
+        ui->layout.ti_overflow_scroll = true;
+        ui->allow_legacy_overflow = false;
+        ui->layout.ti_line_justify = false;
+        cat_copy(ui->layout.ti_separator, sizeof(ui->layout.ti_separator), " · ");
+        ui->layout.ti_item_spacing = 1;
         for (int i = 0; i < 6; ++i) {
-            d->ti_field_order_draft[i] = i;
-            d->ti_field_visible_draft[i] = true;
-            d->ti_field_opacity[i] = DEF_TI_OP[i];
-            d->ti_field_size[i] = DEF_TI_SZ[i];
+            ui->layout.ti_field_order[i] = i;
+            ui->layout.ti_field_visible[i] = true;
+            ui->layout.ti_field_opacity[i] = DEF_TI_OP[i];
+            ui->layout.ti_field_size[i] = DEF_TI_SZ[i];
         }
         for (int i = 0; i < MZT_TI_META_COUNT; ++i) {
-            d->ti_meta_order[i] = i;
-            d->ti_meta_visible[i] = (i < 3);
-            d->ti_meta_when[i] = 0;
+            ui->layout.ti_meta_order[i] = i;
+            ui->layout.ti_meta_visible[i] = (i < 3);
+            ui->layout.ti_meta_when[i] = 0;
         }
+        (void)dlg_ti_commit(ui, &prev, prev_allow, d->ti_selected_field, d->ti_selected_meta, true);
         return true;
     }
-    case DACT_TI_OK:
-        if (strlen(p6_text_input_text(&d->inputs[0])) >= sizeof(ui->layout.ti_separator)) {
-            cat_copy(d->notice, sizeof(d->notice), "The separator must fit within 127 UTF-8 bytes.");
-            d->notice_is_error = true;
-            return true;
-        }
-        ui->layout.ti_line_justify = d->ti_line_justify;
-        cat_copy(ui->layout.ti_align, sizeof(ui->layout.ti_align), d->ti_align_draft);
-        cat_copy(ui->layout.ti_vert_align, sizeof(ui->layout.ti_vert_align), TI_VERT_KEYS[d->ti_vert_idx % 3]);
-        ui->layout.ti_line_spacing = d->ti_line_spacing_draft;
-        ui->layout.ti_overflow_scroll = d->ti_overflow_scroll_draft;
-        ui->allow_legacy_overflow = false;
-        cat_copy(ui->layout.ti_separator, sizeof(ui->layout.ti_separator), p6_text_input_text(&d->inputs[0]));
-        ui->layout.ti_item_spacing = d->ti_item_spacing;
-        for (int i = 0; i < 6; ++i) {
-            ui->layout.ti_field_order[i] = d->ti_field_order_draft[i];
-            ui->layout.ti_field_visible[i] = d->ti_field_visible_draft[i];
-            ui->layout.ti_field_opacity[i] = d->ti_field_opacity[i];
-            ui->layout.ti_field_size[i] = d->ti_field_size[i];
-        }
-        for (int i = 0; i < MZT_TI_META_COUNT; ++i) {
-            ui->layout.ti_meta_order[i] = d->ti_meta_order[i];
-            ui->layout.ti_meta_visible[i] = d->ti_meta_visible[i];
-            ui->layout.ti_meta_when[i] = d->ti_meta_when[i];
-        }
-        mzt_ui_persist_workspace_runtime(ui);
-        mzt_dialogs_close(ui, win);
-        return true;
 
     default:
         return false;
@@ -10492,7 +10740,9 @@ bool mzt_dialogs_handle_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *ip
             d->notice_is_error = false;
         }
         if (h->kind == MZT_DHIT_COMBO) {
-            if (d->active == MZT_DLG_PLAYLIST_METADATA) dlg_focus_input(ui, -1, win);
+            if (d->active == MZT_DLG_PLAYLIST_METADATA || d->active == MZT_DLG_TRACK_INFO_CFG) {
+                dlg_focus_input(ui, -1, win);
+            }
             dlg_open_combo(ui, h, st);
             return true;
         }
@@ -10512,6 +10762,14 @@ bool mzt_dialogs_handle_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *ip
         if (h->kind == MZT_DHIT_PW_INPUT) {
             dlg_focus_input(ui, h->index, win);
             return true;
+        }
+        if (d->active == MZT_DLG_TRACK_INFO_CFG && d->inputs[0].focused) {
+            if (h->action_id == DACT_TI_RESET) {
+                dlg_blur_inputs_raw(ui);
+                mzt_sync_text_input_mode(ui, win);
+            } else {
+                dlg_focus_input(ui, -1, win);
+            }
         }
         return dlg_execute_action(ui, h, mx, ipc, win);
     }
@@ -10666,10 +10924,17 @@ static bool rdlg_handle_focused_key(mzt_ui *ui, int slot, SDL_Keycode key, mzt_i
             return dlg_execute_action(ui, &hit, 0.0f, ipc, win);
         }
         if (d->active == MZT_DLG_TRACK_INFO_CFG && slot == 0) {
-            const mzt_dlg_hit hit = {.action_id = DACT_TI_OK};
-            return dlg_execute_action(ui, &hit, 0.0f, ipc, win);
+            if (dlg_ti_commit_separator(ui)) {
+                dlg_blur_inputs_raw(ui);
+                mzt_sync_text_input_mode(ui, win);
+            }
+            return true;
         }
         return false;
+    }
+    if (key == SDLK_TAB && d->active == MZT_DLG_TRACK_INFO_CFG && slot == 0) {
+        dlg_focus_input(ui, -1, win);
+        return true;
     }
     if (key == SDLK_TAB && d->active == MZT_DLG_RADIO_CUSTOM) {
         int slots = d->workflow_row >= 0 ? 3 : 2;
@@ -10805,8 +11070,76 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
             d->pb_info_tooltip_open = false;
             return true;
         }
+        if (d->active == MZT_DLG_TRACK_INFO_CFG && d->inputs[0].focused) {
+            if (d->inputs[0].preedit_len > 0U) {
+                p6_text_input_clear_preedit(&d->inputs[0]);
+                return true;
+            }
+            if (strcmp(p6_text_input_text(&d->inputs[0]), ui->layout.ti_separator) != 0 || d->notice_is_error) {
+                (void)p6_text_input_set_text(&d->inputs[0], ui->layout.ti_separator);
+                d->notice[0] = '\0';
+                d->notice_is_error = false;
+                dlg_blur_inputs_raw(ui);
+                mzt_sync_text_input_mode(ui, win);
+                return true;
+            }
+        }
         mzt_dialogs_close(ui, win);
         return true;
+    }
+
+    if (d->active == MZT_DLG_PANEL_ORDER) {
+        if (d->panel_selected_idx < 0 || d->panel_selected_idx > 3) {
+            d->panel_selected_idx = 0;
+        }
+        if (key == SDLK_UP || key == SDLK_DOWN) {
+            if ((mod & SDL_KMOD_ALT) != 0) {
+                const mzt_dlg_hit hit = {
+                    .action_id = key == SDLK_UP ? DACT_PANEL_UP : DACT_PANEL_DOWN,
+                    .index = d->panel_selected_idx,
+                };
+                return dlg_execute_action(ui, &hit, 0.0f, ipc, win);
+            }
+            int next = d->panel_selected_idx + (key == SDLK_UP ? -1 : 1);
+            if (next >= 0 && next < 4) {
+                d->panel_selected_idx = next;
+            }
+            return true;
+        }
+        if (key == SDLK_SPACE) {
+            int pid = ui->layout.panel_order[d->panel_selected_idx];
+            if (pid >= 0 && pid < 4) {
+                const mzt_dlg_hit hit = {.action_id = DACT_PANEL_TOGGLE, .index = pid};
+                return dlg_execute_action(ui, &hit, 0.0f, ipc, win);
+            }
+            return true;
+        }
+    }
+    if (d->active == MZT_DLG_COLUMN_OPTIONS) {
+        mzt_col_table *tbl = mzt_ui_col_table_for_view(ui, d->col_table_view);
+        if (tbl != NULL && tbl->count > 0) {
+            if (d->col_selected_idx < 0 || d->col_selected_idx >= tbl->count) {
+                d->col_selected_idx = 0;
+            }
+            if (key == SDLK_UP || key == SDLK_DOWN) {
+                if ((mod & SDL_KMOD_ALT) != 0) {
+                    const mzt_dlg_hit hit = {
+                        .action_id = key == SDLK_UP ? DACT_COL_UP : DACT_COL_DOWN,
+                        .index = d->col_selected_idx,
+                    };
+                    return dlg_execute_action(ui, &hit, 0.0f, ipc, win);
+                }
+                int next = d->col_selected_idx + (key == SDLK_UP ? -1 : 1);
+                if (next >= 0 && next < tbl->count) {
+                    d->col_selected_idx = next;
+                }
+                return true;
+            }
+            if (key == SDLK_SPACE) {
+                const mzt_dlg_hit hit = {.action_id = DACT_COL_TOGGLE, .index = d->col_selected_idx};
+                return dlg_execute_action(ui, &hit, 0.0f, ipc, win);
+            }
+        }
     }
 
     if (d->active == MZT_DLG_PLAYBACK_PROFILE && (key == SDLK_RETURN || key == SDLK_KP_ENTER)) {
