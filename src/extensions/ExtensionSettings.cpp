@@ -498,7 +498,9 @@ bool saveStoredValues(const QString &settingsDir, const QString &extensionId,
     const QFileInfo dirInfo(settingsDir);
     if (dirInfo.isSymLink()) return fail(QStringLiteral("Refusing symlinked extension settings directory"));
     if (!QDir().mkpath(settingsDir)) return fail(QStringLiteral("Cannot create extension settings directory"));
-    QFile::setPermissions(settingsDir, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+    if (!QFile::setPermissions(settingsDir, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner)) {
+        return fail(QStringLiteral("Cannot make the extension settings directory private"));
+    }
     const QFileInfo fileInfo(path);
     if (fileInfo.isSymLink() || (fileInfo.exists() && !fileInfo.isFile())) {
         return fail(QStringLiteral("Refusing non-regular extension settings file"));
@@ -516,7 +518,10 @@ bool saveStoredValues(const QString &settingsDir, const QString &extensionId,
     if (!file.open(QIODevice::WriteOnly)) {
         return fail(QStringLiteral("Cannot open extension settings file for writing"));
     }
-    file.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
+    if (!file.setPermissions(QFile::ReadOwner | QFile::WriteOwner)) {
+        file.cancelWriting();
+        return fail(QStringLiteral("Cannot make the extension settings file private"));
+    }
     if (file.write(bytes) != bytes.size() || !file.flush()) {
         file.cancelWriting();
         return fail(QStringLiteral("Cannot write extension settings file"));
