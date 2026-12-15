@@ -187,6 +187,8 @@ typedef struct mzt_dialog_state {
     mzt_ipc *props_ipc;
 
     bool audio_draft_dirty;
+    bool audio_sync_pending;
+    bool audio_error_refresh;
     char audio_device_id[128];
     bool audio_exclusive;
     int audio_shared_sink_idx; /* 0=auto, 1=pipewire, 2=pulse, 3=alsa */
@@ -198,6 +200,10 @@ typedef struct mzt_dialog_state {
     char audio_direct_device[128];
     char audio_action_device[128];
     char audio_action_path[64];
+    int audio_combo_indices[MZT_DLG_COMBO_MAX];
+    char audio_combo_ids[MZT_DLG_COMBO_MAX][128];
+    char audio_combo_paths[MZT_DLG_COMBO_MAX][64];
+    int audio_combo_count;
     bool audio_auto_release;
     int audio_auto_release_sec;
     int audio_read_ahead_mb;
