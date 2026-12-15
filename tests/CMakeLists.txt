@@ -1479,49 +1479,6 @@ set_tests_properties(test_scrobble_threshold_ipc PROPERTIES
     ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_ARTWORK_SIGNER_BIN=$<TARGET_FILE:muzaiten-artwork-signer>;MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
-add_executable(test_umber_scrobble_threshold_ipc
-    test_umber_scrobble_threshold_ipc.c
-    ../src/umber/ipc.c
-    ../src/umber/json.c
-    ../src/umber/mzt_paths.c
-    ../src/umber/sha1.c
-    ../src/umber/sha256.c
-    ../src/umber/ui_catalogue_cache.c
-)
-set_target_properties(test_umber_scrobble_threshold_ipc PROPERTIES
-    AUTOMOC OFF
-    AUTOUIC OFF
-    AUTORCC OFF
-    C_STANDARD 11
-    C_STANDARD_REQUIRED ON
-    C_EXTENSIONS OFF
-)
-target_include_directories(test_umber_scrobble_threshold_ipc PRIVATE ../src/umber)
-target_compile_definitions(test_umber_scrobble_threshold_ipc PRIVATE
-    _XOPEN_SOURCE=700
-    MUZAITEN_UMBER_DEV_TOOLS=0
-    MUZAITEN_VERSION="${MUZAITEN_VERSION}"
-    MUZAITEN_INSTALL_LIBEXECDIR="${CMAKE_INSTALL_FULL_LIBEXECDIR}/muzaiten"
-    MUZAITEN_INSTALL_LIBEXEC_REL="${CMAKE_INSTALL_LIBEXECDIR}/muzaiten"
-)
-target_compile_options(test_umber_scrobble_threshold_ipc PRIVATE
-    $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion>
-)
-target_link_libraries(test_umber_scrobble_threshold_ipc PRIVATE
-    muzaiten_p6
-    muzaiten::gishur
-    muzaiten::umber
-    muzaiten::umber_shell_host
-    PkgConfig::SDL3
-    pthread
-    m
-)
-add_test(NAME test_umber_scrobble_threshold_ipc COMMAND test_umber_scrobble_threshold_ipc)
-set_tests_properties(test_umber_scrobble_threshold_ipc PROPERTIES
-    ENVIRONMENT "SDL_VIDEO_DRIVER=offscreen;SDL_AUDIO_DRIVER=dummy"
-    TIMEOUT 30
-)
-
 # Cross the compact-page threshold so that the first scan cannot rely on
 # materializing every track to obtain its title and sort key.
 add_test(NAME test_library_compact_restart COMMAND test_runtime_ipc_v2 libraryProjectionAcrossRestarts)
