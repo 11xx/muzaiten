@@ -51,10 +51,10 @@ bool hasDisallowedChars(const QString &text)
     });
 }
 
-bool isValidPlainText(const QString &text, qsizetype maxChars, bool allowEmpty)
+bool isValidPlainText(const QString &text, qsizetype maxBytes, bool allowEmpty)
 {
     if (!allowEmpty && text.trimmed().isEmpty()) return false;
-    if (text.size() > maxChars) return false;
+    if (text.toUtf8().size() > maxBytes) return false;
     return !hasDisallowedChars(text);
 }
 
@@ -203,14 +203,14 @@ std::expected<QVector<ExtensionSettingDefinition>, QString> parseManifestSetting
         seenKeys.insert(key);
 
         const QJsonValue labelVal = obj.value(QStringLiteral("label"));
-        if (!labelVal.isString() || !isValidPlainText(labelVal.toString(), kLabelMaxChars, false)) {
+        if (!labelVal.isString() || !isValidPlainText(labelVal.toString(), kLabelMaxBytes, false)) {
             return std::unexpected(QStringLiteral("Invalid extension setting label"));
         }
 
         QString description;
         const QJsonValue descVal = obj.value(QStringLiteral("description"));
         if (!descVal.isUndefined()) {
-            if (!descVal.isString() || !isValidPlainText(descVal.toString(), kDescriptionMaxChars, true)) {
+            if (!descVal.isString() || !isValidPlainText(descVal.toString(), kDescriptionMaxBytes, true)) {
                 return std::unexpected(QStringLiteral("Invalid extension setting description"));
             }
             if (!descVal.toString().trimmed().isEmpty()) {
@@ -270,7 +270,7 @@ std::expected<QVector<ExtensionSettingDefinition>, QString> parseManifestSetting
                 const QString optLabel = optLabelVal.toString();
                 if (optId.size() > kChoiceIdMaxLength || !choiceIdPattern.match(optId).hasMatch()
                     || seenOptionIds.contains(optId)
-                    || !isValidPlainText(optLabel, kLabelMaxChars, false)) {
+                    || !isValidPlainText(optLabel, kLabelMaxBytes, false)) {
                     return std::unexpected(QStringLiteral("Invalid or duplicate choice option"));
                 }
                 seenOptionIds.insert(optId);

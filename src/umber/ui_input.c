@@ -2700,7 +2700,159 @@ static void focus_auth_sheet_input(mzt_ui *ui, int which, SDL_Window *win) {
     p6_toggle_set_focused(&ui->auth_reveal_toggle, false);
     p6_text_input_set_focused(&ui->ext_install_input, which == 1, which == 1 ? (uint64_t)mzt_now_ms() : 0ULL);
     p6_text_input_set_focused(&ui->ext_signin_text_input, which == 2, which == 2 ? (uint64_t)mzt_now_ms() : 0ULL);
+    p6_text_input_set_focused(&ui->ext_prefs_input, which == 3, which == 3 ? (uint64_t)mzt_now_ms() : 0ULL);
+    if (which != 3) ui->ext_mgr_prefs_focus_field = -1;
     mzt_sync_text_input_mode(ui, win);
+}
+
+static void ext_mgr_prefs_commit_active_input(mzt_ui *ui, const mzt_ipc_state *st) {
+    if (ui == NULL || st == NULL) return;
+    int idx = ui->ext_mgr_prefs_focus_field;
+    if (idx < 0 || idx >= ui->ext_mgr_prefs_field_count || idx >= st->ext_settings.field_count) return;
+    cat_copy(ui->ext_mgr_prefs_draft[idx].text, sizeof(ui->ext_mgr_prefs_draft[idx].text),
+             p6_text_input_text(&ui->ext_prefs_input));
+    (void)mzt_ext_mgr_prefs_validate_field(ui, st, idx);
+    mzt_ext_mgr_prefs_recompute_dirty(ui, st);
+}
+
+static void ext_mgr_prefs_focus_field_idx(mzt_ui *ui, const mzt_ipc_state *st, int idx, SDL_Window *win) {
+    if (ui == NULL || st == NULL) return;
+    ext_mgr_prefs_commit_active_input(ui, st);
+    if (idx >= 0 && idx < ui->ext_mgr_prefs_field_count && idx < st->ext_settings.field_count) {
+        ui->ext_mgr_prefs_focus_field = idx;
+        (void)p6_text_input_set_text(&ui->ext_prefs_input, ui->ext_mgr_prefs_draft[idx].text);
+        focus_auth_sheet_input(ui, 3, win);
+    } else {
+        focus_auth_sheet_input(ui, -1, win);
+    }
+}
+
+static void ext_mgr_prefs_step_int(mzt_ui *ui, const mzt_ipc_state *st, int idx, int dir, SDL_Window *win) {
+    if (ui == NULL || st == NULL || !st->ext_settings.loaded) return;
+    if (idx < 0 || idx >= st->ext_settings.field_count || idx >= ui->ext_mgr_prefs_field_count) return;
+    const mzt_ext_setting_field *f = &st->ext_settings.fields[idx];
+    if (f->type != MZT_EXT_SETTING_INT) return;
+    if (ui->ext_mgr_prefs_focus_field == idx) ext_mgr_prefs_commit_active_input(ui, st);
+
+    int64_t cur = st->ext_settings.values[idx].i;
+    int64_t parsed = 0;
+    if (mzt_ext_settings_validate_int_str(f, ui->ext_mgr_prefs_draft[idx].text, &parsed, NULL, 0U)) {
+        cur = parsed;
+    } else {
+        char *end = NULL;
+        errno = 0;
+        long long raw_v = strtoll(ui->ext_mgr_prefs_draft[idx].text, &end, 10);
+        if (end != ui->ext_mgr_prefs_draft[idx].text && errno != ERANGE) {
+            cur = (int64_t)raw_v;
+        }
+    }
+    int64_t step = (f->has_step && f->step_val > 0) ? f->step_val : 1;
+    int64_t next = cur;
+    if (dir > 0) {
+        if (next <= 9007199254740991LL - step) next += step;
+        else next = 9007199254740991LL;
+    } else if (dir < 0) {
+        if (next >= -9007199254740991LL + step) next -= step;
+        else next = -9007199254740991LL;
+    }
+    if (f->has_min && next < f->min_val) next = f->min_val;
+    if (f->has_max && next > f->max_val) next = f->max_val;
+
+    snprintf(ui->ext_mgr_prefs_draft[idx].text, sizeof(ui->ext_mgr_prefs_draft[idx].text),
+             "%lld", (long long)next);
+    if (ui->ext_mgr_prefs_focus_field == idx && ui->ext_prefs_input.focused) {
+        (void)p6_text_input_set_text(&ui->ext_prefs_input, ui->ext_mgr_prefs_draft[idx].text);
+    }
+    (void)mzt_ext_mgr_prefs_validate_field(ui, st, idx);
+    mzt_ext_mgr_prefs_recompute_dirty(ui, st);
+    ui->ext_mgr_prefs_notice[0] = '\0';
+    ui->ext_mgr_prefs_notice_is_error = false;
+    (void)win;
+}
+
+static void ext_mgr_prefs_submit_save(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, SDL_Window *win) {
+    if (ui == NULL || ipc == NULL || st == NULL) return;
+    ext_mgr_prefs_commit_active_input(ui, st);
+    if (st->extension_count == 0U) return;
+    int sel_idx = ui->ext_mgr_selected;
+    if (sel_idx < 0 || (size_t)sel_idx >= st->extension_count) sel_idx = 0;
+    const mzt_ext_info *sel = &st->extensions[sel_idx];
+    const mzt_ext_settings_state *es = &st->ext_settings;
+    if (!mzt_ext_mgr_has_declared_prefs(st, sel) || es->loading || es->saving) return;
+
+    const char *keys[MZT_EXT_SETTINGS_MAX_FIELDS];
+    mzt_ext_setting_value vals[MZT_EXT_SETTINGS_MAX_FIELDS];
+    int first_err = -1;
+    int fc = es->field_count;
+    if (fc > ui->ext_mgr_prefs_field_count) fc = ui->ext_mgr_prefs_field_count;
+
+    for (int i = 0; i < fc; ++i) {
+        const mzt_ext_setting_field *f = &es->fields[i];
+        mzt_ext_pref_draft_val *dv = &ui->ext_mgr_prefs_draft[i];
+        keys[i] = f->key;
+        memset(&vals[i], 0, sizeof(vals[i]));
+        vals[i].type = f->type;
+        if (!mzt_ext_mgr_prefs_validate_field(ui, st, i)) {
+            if (first_err < 0) first_err = i;
+            continue;
+        }
+        if (f->type == MZT_EXT_SETTING_BOOL) {
+            vals[i].b = dv->b;
+        } else if (f->type == MZT_EXT_SETTING_CHOICE) {
+            cat_copy(vals[i].s, sizeof(vals[i].s), f->options[dv->choice_idx].id);
+        } else if (f->type == MZT_EXT_SETTING_INT) {
+            int64_t parsed = 0;
+            if (!mzt_ext_settings_validate_int_str(f, dv->text, &parsed, dv->err, sizeof(dv->err))) {
+                if (first_err < 0) first_err = i;
+                continue;
+            }
+            vals[i].i = parsed;
+        } else if (f->type == MZT_EXT_SETTING_TEXT) {
+            cat_copy(vals[i].s, sizeof(vals[i].s), dv->text);
+        }
+    }
+
+    if (first_err >= 0) {
+        snprintf(ui->ext_mgr_prefs_notice, sizeof(ui->ext_mgr_prefs_notice), "%s: %s",
+                 es->fields[first_err].label, ui->ext_mgr_prefs_draft[first_err].err);
+        ui->ext_mgr_prefs_notice_is_error = true;
+        if (es->fields[first_err].type == MZT_EXT_SETTING_INT ||
+            es->fields[first_err].type == MZT_EXT_SETTING_TEXT) {
+            ext_mgr_prefs_focus_field_idx(ui, st, first_err, win);
+        }
+        return;
+    }
+
+    ui->ext_mgr_prefs_choice_open = -1;
+    focus_auth_sheet_input(ui, -1, win);
+    if (mzt_ipc_ext_settings_set(ipc, es->extension_id, keys, vals, fc)) {
+        snprintf(ui->ext_mgr_prefs_notice, sizeof(ui->ext_mgr_prefs_notice), "Saving preferences...");
+        ui->ext_mgr_prefs_notice_is_error = false;
+    } else {
+        snprintf(ui->ext_mgr_prefs_notice, sizeof(ui->ext_mgr_prefs_notice),
+                 "Could not send extension preferences.");
+        ui->ext_mgr_prefs_notice_is_error = true;
+    }
+}
+
+static void ext_mgr_prefs_submit_reset(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, SDL_Window *win) {
+    if (ui == NULL || ipc == NULL || st == NULL || st->extension_count == 0U) return;
+    int sel_idx = ui->ext_mgr_selected;
+    if (sel_idx < 0 || (size_t)sel_idx >= st->extension_count) sel_idx = 0;
+    const mzt_ext_info *sel = &st->extensions[sel_idx];
+    const mzt_ext_settings_state *es = &st->ext_settings;
+    if (!mzt_ext_mgr_has_declared_prefs(st, sel) || es->loading || es->saving) return;
+    ui->ext_mgr_prefs_choice_open = -1;
+    focus_auth_sheet_input(ui, -1, win);
+    if (mzt_ipc_ext_settings_reset(ipc, es->extension_id)) {
+        snprintf(ui->ext_mgr_prefs_notice, sizeof(ui->ext_mgr_prefs_notice),
+                 "Resetting preferences to defaults...");
+        ui->ext_mgr_prefs_notice_is_error = false;
+    } else {
+        snprintf(ui->ext_mgr_prefs_notice, sizeof(ui->ext_mgr_prefs_notice),
+                 "Could not reset extension preferences.");
+        ui->ext_mgr_prefs_notice_is_error = true;
+    }
 }
 
 static void dismiss_ext_installer(mzt_ui *ui, SDL_Window *win) {
@@ -2775,7 +2927,7 @@ static bool report_key(mzt_ui *ui, mzt_ipc *ipc, SDL_Keycode key, SDL_Keymod mod
     for (int i = 0; i < ui->ext_mgr_hit_count; ++i) {
         int j = (mod & SDL_KMOD_SHIFT) ? ui->ext_mgr_hit_count - i - 1 : i;
         const mzt_ext_mgr_hit *hit = &ui->ext_mgr_hits[j];
-        if (hit->kind < MZT_MGR_HIT_REPORT_RETRY ||
+        if (hit->kind < MZT_MGR_HIT_REPORT_RETRY || hit->kind > MZT_MGR_HIT_REPORT_CONFIRM ||
             (ui->report_confirm[0] && strcmp(ui->report_confirm, hit->report_target))) continue;
         if (!first) first = hit;
         if (focus && !next) next = hit;
@@ -2875,6 +3027,17 @@ static bool handle_wheel(mzt_ui *ui, float mx, float my, float wheel_y,
     double delta_px = mzt_wheel_delta_px(-wheel_y, is_precise);
     bool immediate = is_precise || ui->system_reduced_motion;
     double now = mzt_now_ms();
+    if (overlay == MZT_OVERLAY_EXT_MANAGER_MENU) {
+        if (ui->ext_mgr_prefs_choice_open >= 0 && ui->ext_mgr_prefs_choice_max_scroll > 0.0 &&
+            mzt_point_in_box(mx, my, &ui->ext_mgr_prefs_choice_rect)) {
+            ui->ext_mgr_prefs_choice_scroll_y += delta_px;
+            if (ui->ext_mgr_prefs_choice_scroll_y < 0.0) ui->ext_mgr_prefs_choice_scroll_y = 0.0;
+            if (ui->ext_mgr_prefs_choice_scroll_y > ui->ext_mgr_prefs_choice_max_scroll) {
+                ui->ext_mgr_prefs_choice_scroll_y = ui->ext_mgr_prefs_choice_max_scroll;
+            }
+        }
+        return true;
+    }
     if (overlay == MZT_OVERLAY_SHEET_BASE + MZT_SHEET_AUTH) {
         if (ctrl || !ui->has_sheet_gframe) return true;
         gishur_box sb = {0};
@@ -2883,9 +3046,15 @@ static bool handle_wheel(mzt_ui *ui, float mx, float my, float wheel_y,
             (void)mzt_smooth_apply_wheel(&ui->ext_mgr_list_smooth, &ui->ext_mgr_list_scroll_y,
                                          delta_px, immediate, ui->ext_mgr_list_max_scroll, now);
         } else if (mzt_find_box(&ui->last_sheet_gframe, ID_SH_EXT_DETAIL_VP, &sb) && mzt_point_in_box(mx, my, &sb)) {
-            if (ui->ext_mgr_detail_sb.dragging) return true;
-            (void)mzt_smooth_apply_wheel(&ui->ext_mgr_detail_smooth, &ui->ext_mgr_detail_scroll_y,
-                                         delta_px, immediate, ui->ext_mgr_detail_max_scroll, now);
+            if (ui->ext_mgr_prefs_open) {
+                if (ui->ext_mgr_prefs_sb.dragging) return true;
+                (void)mzt_smooth_apply_wheel(&ui->ext_mgr_prefs_smooth, &ui->ext_mgr_prefs_scroll_y,
+                                             delta_px, immediate, ui->ext_mgr_prefs_max_scroll, now);
+            } else {
+                if (ui->ext_mgr_detail_sb.dragging) return true;
+                (void)mzt_smooth_apply_wheel(&ui->ext_mgr_detail_smooth, &ui->ext_mgr_detail_scroll_y,
+                                             delta_px, immediate, ui->ext_mgr_detail_max_scroll, now);
+            }
         }
         return true;
     }
@@ -7196,9 +7365,27 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
     if (ui->active_sheet == MZT_SHEET_AUTH) {
         const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
 
-        /* Top-most popovers (Manage v / Credential storage combo) intercept clicks first */
-        if (ui->ext_mgr_manage_open || ui->ext_mgr_storage_open) {
+        /* Top-most popovers (Manage v / Credential storage combo / Preference choice) intercept clicks first */
+        if (ui->ext_mgr_manage_open || ui->ext_mgr_storage_open || ui->ext_mgr_prefs_choice_open >= 0) {
             const mzt_ext_mgr_hit *ph = mzt_ext_mgr_hit_at(ui, mx, my);
+            if (ui->ext_mgr_prefs_choice_open >= 0) {
+                int open_field = ui->ext_mgr_prefs_choice_open;
+                ui->ext_mgr_prefs_choice_open = -1;
+                if (ph != NULL && ph->kind == MZT_MGR_HIT_PREF_CHOICE_ITEM &&
+                    ph->ext_index == open_field && st != NULL && st->ext_settings.loaded &&
+                    open_field < st->ext_settings.field_count && open_field < ui->ext_mgr_prefs_field_count) {
+                    const mzt_ext_setting_field *cf = &st->ext_settings.fields[open_field];
+                    if (cf->type == MZT_EXT_SETTING_CHOICE && ph->aux_index >= 0 &&
+                        ph->aux_index < cf->option_count) {
+                        ui->ext_mgr_prefs_draft[open_field].choice_idx = ph->aux_index;
+                        (void)mzt_ext_mgr_prefs_validate_field(ui, st, open_field);
+                        mzt_ext_mgr_prefs_recompute_dirty(ui, st);
+                        ui->ext_mgr_prefs_notice[0] = '\0';
+                        ui->ext_mgr_prefs_notice_is_error = false;
+                    }
+                }
+                return true;
+            }
             if (ui->ext_mgr_manage_open) {
                 ui->ext_mgr_manage_open = false;
                 if (ph != NULL && ph->kind == MZT_MGR_HIT_MANAGE_ITEM && st != NULL &&
@@ -7255,6 +7442,16 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
                     case 6:
                     case 7:
                         mzt_dialogs_open_extension_workflow(ui, ext->id, ph->aux_index - 5, ipc, win);
+                        break;
+                    case 8: /* Preferences... */
+                        if (mzt_ext_mgr_has_declared_prefs(st, ext)) {
+                            mzt_ext_mgr_prefs_sync_draft(ui, st);
+                            ui->ext_mgr_prefs_open = true;
+                            ui->ext_mgr_prefs_choice_open = -1;
+                            ui->ext_mgr_prefs_scroll_y = 0.0;
+                            mzt_smooth_cancel(&ui->ext_mgr_prefs_smooth);
+                            focus_auth_sheet_input(ui, -1, win);
+                        }
                         break;
                     default:
                         if (ph->aux_index >= 100 && ipc != NULL) {
@@ -7452,11 +7649,16 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
                                       &ui->ext_mgr_detail_scroll_y, mx, my)) {
             return true;
         }
+        if (ui->ext_mgr_prefs_open &&
+            mzt_overlay_sb_mouse_down(&ui->ext_mgr_prefs_sb, &ui->ext_mgr_prefs_smooth,
+                                      &ui->ext_mgr_prefs_scroll_y, mx, my)) {
+            return true;
+        }
 
-        /* Dynamic hits inside Installed Extensions list, Connections inspector, and Sign-In panel */
+        /* Dynamic hits inside Installed Extensions list, Connections inspector, Preferences, and Sign-In panel */
         const mzt_ext_mgr_hit *mh = mzt_ext_mgr_hit_at(ui, mx, my);
         if (mh != NULL) {
-            if (mh->kind >= MZT_MGR_HIT_REPORT_RETRY) {
+            if (mh->kind >= MZT_MGR_HIT_REPORT_RETRY && mh->kind <= MZT_MGR_HIT_REPORT_CONFIRM) {
                 report_control(ui, ipc, mh);
                 return true;
             }
@@ -7466,9 +7668,24 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
                 ? &st->extensions[mh->ext_index] : NULL;
             switch (mh->kind) {
             case MZT_MGR_HIT_EXT_ROW:
-                ui->ext_mgr_selected = mh->ext_index;
-                ui->ext_mgr_detail_scroll_y = 0.0;
-                mzt_smooth_cancel(&ui->ext_mgr_detail_smooth);
+                if (ui->ext_mgr_selected != mh->ext_index) {
+                    ui->ext_mgr_selected = mh->ext_index;
+                    ui->ext_mgr_detail_scroll_y = 0.0;
+                    mzt_smooth_cancel(&ui->ext_mgr_detail_smooth);
+                    mzt_ext_mgr_prefs_reset_ui(ui);
+                    mzt_sync_text_input_mode(ui, win);
+                    if (ipc != NULL && ext != NULL && ext->id[0] != '\0') {
+                        if (ext->has_settings_known && !ext->has_settings) {
+                            mzt_ipc_ext_settings_clear(ipc);
+                            ui->live_ext_settings_id[0] = '\0';
+                        } else {
+                            cat_copy(ui->live_ext_settings_id, sizeof(ui->live_ext_settings_id), ext->id);
+                            ui->live_ext_settings_conn = st != NULL ? st->connection_generation : 0ULL;
+                            ui->live_seen_ext_settings_rev = st != NULL ? st->extensions_push_rev : 0ULL;
+                            (void)mzt_ipc_ext_settings_get(ipc, ext->id);
+                        }
+                    }
+                }
                 return true;
             case MZT_MGR_HIT_EXT_TOGGLE:
                 request_extension_toggle(ui, ipc, ext);
@@ -7636,6 +7853,82 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
                 ui->ext_mgr_storage_open = false;
                 focus_auth_sheet_input(ui, 1, win);
                 return true;
+            case MZT_MGR_HIT_EXT_PREFS_OPEN:
+                if (st != NULL && ext != NULL && mzt_ext_mgr_has_declared_prefs(st, ext)) {
+                    mzt_ext_mgr_prefs_sync_draft(ui, st);
+                    ui->ext_mgr_prefs_open = true;
+                    ui->ext_mgr_prefs_choice_open = -1;
+                    ui->ext_mgr_prefs_scroll_y = 0.0;
+                    mzt_smooth_cancel(&ui->ext_mgr_prefs_smooth);
+                    focus_auth_sheet_input(ui, -1, win);
+                }
+                return true;
+            case MZT_MGR_HIT_PREF_BACK:
+                ext_mgr_prefs_commit_active_input(ui, st);
+                ui->ext_mgr_prefs_open = false;
+                ui->ext_mgr_prefs_choice_open = -1;
+                focus_auth_sheet_input(ui, -1, win);
+                return true;
+            case MZT_MGR_HIT_PREF_SAVE:
+                ext_mgr_prefs_submit_save(ui, ipc, st, win);
+                return true;
+            case MZT_MGR_HIT_PREF_RESET:
+                ext_mgr_prefs_submit_reset(ui, ipc, st, win);
+                return true;
+            case MZT_MGR_HIT_PREF_BOOL:
+                if (st != NULL && st->ext_settings.loaded &&
+                    mh->aux_index >= 0 && mh->aux_index < st->ext_settings.field_count &&
+                    mh->aux_index < ui->ext_mgr_prefs_field_count &&
+                    st->ext_settings.fields[mh->aux_index].type == MZT_EXT_SETTING_BOOL) {
+                    ext_mgr_prefs_commit_active_input(ui, st);
+                    focus_auth_sheet_input(ui, -1, win);
+                    ui->ext_mgr_prefs_draft[mh->aux_index].b = !ui->ext_mgr_prefs_draft[mh->aux_index].b;
+                    mzt_ext_mgr_prefs_recompute_dirty(ui, st);
+                    ui->ext_mgr_prefs_notice[0] = '\0';
+                    ui->ext_mgr_prefs_notice_is_error = false;
+                }
+                return true;
+            case MZT_MGR_HIT_PREF_CHOICE:
+                if (st != NULL && st->ext_settings.loaded &&
+                    mh->aux_index >= 0 && mh->aux_index < st->ext_settings.field_count &&
+                    st->ext_settings.fields[mh->aux_index].type == MZT_EXT_SETTING_CHOICE) {
+                    ext_mgr_prefs_commit_active_input(ui, st);
+                    focus_auth_sheet_input(ui, -1, win);
+                    ui->ext_mgr_prefs_choice_open = (ui->ext_mgr_prefs_choice_open == mh->aux_index)
+                        ? -1 : mh->aux_index;
+                    ui->ext_mgr_prefs_choice_scroll_y = 0.0;
+                    ui->ext_mgr_manage_open = false;
+                    ui->ext_mgr_storage_open = false;
+                }
+                return true;
+            case MZT_MGR_HIT_PREF_INT_DEC:
+                ext_mgr_prefs_step_int(ui, st, mh->aux_index, -1, win);
+                return true;
+            case MZT_MGR_HIT_PREF_INT_INC:
+                ext_mgr_prefs_step_int(ui, st, mh->aux_index, 1, win);
+                return true;
+            case MZT_MGR_HIT_PREF_TEXT: {
+                if (st != NULL && st->ext_settings.loaded &&
+                    mh->aux_index >= 0 && mh->aux_index < st->ext_settings.field_count &&
+                    mh->aux_index < ui->ext_mgr_prefs_field_count) {
+                    bool was_same = (ui->ext_mgr_prefs_focus_field == mh->aux_index && ui->ext_prefs_input.focused);
+                    if (!was_same) {
+                        ext_mgr_prefs_focus_field_idx(ui, st, mh->aux_index, win);
+                    }
+                    gishur_box tb = was_same ? ui->last_ext_prefs_text_box : (gishur_box){0};
+                    if (tb.width <= 1.0f) {
+                        tb = (gishur_box){mh->rect.x + 6.0f, mh->rect.y, mh->rect.width - 12.0f,
+                                          mh->rect.height, gishur_attach_idx_invalid(), 0U};
+                    }
+                    bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+                    mzt_text_geom_ctx gctx;
+                    p6_text_geom geom = mzt_make_text_geom(&gctx, ui, STYLE_SMALL);
+                    (void)p6_text_input_mouse_down(&ui->ext_prefs_input, mx - tb.x, tb.width, shift,
+                                                   (uint64_t)mzt_now_ms(), &geom);
+                }
+                return true;
+            }
+            case MZT_MGR_HIT_PREF_CHOICE_ITEM:
             case MZT_MGR_HIT_MANAGE_ITEM:
             case MZT_MGR_HIT_STORAGE_ITEM:
             case MZT_MGR_HIT_NONE:
@@ -7653,6 +7946,8 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
             p6_password_set_focused(&ui->auth_password, false);
             p6_text_input_set_focused(&ui->ext_install_input, false, 0ULL);
             p6_text_input_set_focused(&ui->ext_signin_text_input, false, 0ULL);
+            p6_text_input_set_focused(&ui->ext_prefs_input, false, 0ULL);
+            ui->ext_mgr_prefs_focus_field = -1;
             p6_password_set_reveal(&ui->auth_password, ui->auth_reveal_toggle.checked);
             mzt_sync_text_input_mode(ui, win);
             return true;
@@ -7688,6 +7983,10 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
             }
             mzt_sync_text_input_mode(ui, win);
             return true;
+        }
+        if (ui->ext_mgr_prefs_focus_field >= 0) {
+            ext_mgr_prefs_commit_active_input(ui, st);
+            focus_auth_sheet_input(ui, -1, win);
         }
         return true;
     }
@@ -9431,6 +9730,7 @@ static bool release_text_drags(mzt_ui *ui) {
     if (p6_text_input_mouse_up(&ui->ext_search_input)) handled = true;
     if (p6_text_input_mouse_up(&ui->ext_install_input)) handled = true;
     if (p6_text_input_mouse_up(&ui->ext_signin_text_input)) handled = true;
+    if (p6_text_input_mouse_up(&ui->ext_prefs_input)) handled = true;
     if (p6_text_input_mouse_up(&ui->filter_artists_input)) handled = true;
     if (p6_text_input_mouse_up(&ui->filter_albums_input)) handled = true;
     if (p6_text_input_mouse_up(&ui->filter_tracks_input)) handled = true;
@@ -9458,6 +9758,7 @@ static bool release_scrollbar_drags(mzt_ui *ui) {
     if (mzt_overlay_sb_mouse_up(&ui->diff_modal_sb)) handled = true;
     if (mzt_overlay_sb_mouse_up(&ui->ext_mgr_list_sb)) handled = true;
     if (mzt_overlay_sb_mouse_up(&ui->ext_mgr_detail_sb)) handled = true;
+    if (mzt_overlay_sb_mouse_up(&ui->ext_mgr_prefs_sb)) handled = true;
     for (int ci = 0; ci < ui->ext_sec_scroll_cap; ++ci) {
         if (mzt_overlay_sb_h_mouse_up(&ui->ext_sec_scroll[ci].sb)) {
             handled = true;
@@ -9820,6 +10121,16 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                     return true;
                 }
             }
+            if (ui->ext_mgr_prefs_sb.dragging) {
+                if (!lmb_held || overlay != MZT_OVERLAY_SHEET_BASE + MZT_SHEET_AUTH || !ui->ext_mgr_prefs_open) {
+                    ui->ext_mgr_prefs_sb.dragging = false;
+                    ui->ext_mgr_prefs_sb.hovered = false;
+                } else {
+                    (void)mzt_overlay_sb_mouse_move(&ui->ext_mgr_prefs_sb, &ui->ext_mgr_prefs_smooth,
+                                                    &ui->ext_mgr_prefs_scroll_y, mx, my, true, &sb_redraw);
+                    return true;
+                }
+            }
             for (int ci = 0; ci < ui->ext_sec_scroll_cap; ++ci) {
                 if (ui->ext_sec_scroll[ci].sb.dragging) {
                     if (!lmb_held || !no_overlay || ui->view != MZT_VIEW_EXTENSIONS) {
@@ -9860,8 +10171,13 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             } else if (overlay == MZT_OVERLAY_SHEET_BASE + MZT_SHEET_AUTH) {
                 (void)mzt_overlay_sb_mouse_move(&ui->ext_mgr_list_sb, &ui->ext_mgr_list_smooth,
                                                 &ui->ext_mgr_list_scroll_y, mx, my, false, &sb_redraw);
-                (void)mzt_overlay_sb_mouse_move(&ui->ext_mgr_detail_sb, &ui->ext_mgr_detail_smooth,
-                                                &ui->ext_mgr_detail_scroll_y, mx, my, false, &sb_redraw);
+                if (ui->ext_mgr_prefs_open) {
+                    (void)mzt_overlay_sb_mouse_move(&ui->ext_mgr_prefs_sb, &ui->ext_mgr_prefs_smooth,
+                                                    &ui->ext_mgr_prefs_scroll_y, mx, my, false, &sb_redraw);
+                } else {
+                    (void)mzt_overlay_sb_mouse_move(&ui->ext_mgr_detail_sb, &ui->ext_mgr_detail_smooth,
+                                                    &ui->ext_mgr_detail_scroll_y, mx, my, false, &sb_redraw);
+                }
             }
             (void)sb_redraw;
         }
@@ -11444,7 +11760,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         if (ev->text.text == NULL || ev->text.text[0] == '\0') return false;
         size_t add = strlen(ev->text.text);
         if (ui->active_sheet == MZT_SHEET_AUTH) {
-            if (ui->ext_mgr_manage_open || ui->ext_mgr_storage_open) return true;
+            if (ui->ext_mgr_manage_open || ui->ext_mgr_storage_open || ui->ext_mgr_prefs_choice_open >= 0) return true;
             if (ui->auth_password.focused) {
                 ui->ext_mgr_vault_expanded = true;
                 p6_status ps = p6_password_insert_utf8(&ui->auth_password, ev->text.text, add);
@@ -11468,6 +11784,19 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 float vw_in = ui->last_ext_signin_text_box.width > 1.0f ? ui->last_ext_signin_text_box.width : 200.0f;
                 return p6_text_input_insert_utf8(&ui->ext_signin_text_input, ev->text.text, add,
                                                  (uint64_t)mzt_now_ms(), vw_in, &geom);
+            }
+            if (ui->ext_mgr_prefs_open && ui->ext_mgr_prefs_focus_field >= 0 && ui->ext_prefs_input.focused) {
+                mzt_text_geom_ctx gctx;
+                p6_text_geom geom = mzt_make_text_geom(&gctx, ui, STYLE_SMALL);
+                float vw_in = ui->last_ext_prefs_text_box.width > 1.0f ? ui->last_ext_prefs_text_box.width : 200.0f;
+                bool ins = p6_text_input_insert_utf8(&ui->ext_prefs_input, ev->text.text, add,
+                                                     (uint64_t)mzt_now_ms(), vw_in, &geom);
+                if (ins) {
+                    ext_mgr_prefs_commit_active_input(ui, st);
+                    ui->ext_mgr_prefs_notice[0] = '\0';
+                    ui->ext_mgr_prefs_notice_is_error = false;
+                }
+                return ins;
             }
             return false;
         }
@@ -11647,18 +11976,71 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         if (ui->active_sheet == MZT_SHEET_AUTH) {
             p6_key_event pev = sdl_to_p6_key_event(key, mod);
             if (!ui->ext_mgr_manage_open && !ui->ext_mgr_storage_open && !ui->ext_mgr_vault_expanded &&
+                !ui->ext_mgr_prefs_open && ui->ext_mgr_prefs_choice_open < 0 &&
                 !ui->ext_install_input.focused && !ui->ext_signin_text_input.focused &&
+                !ui->ext_prefs_input.focused &&
                 !(st && st->ext_signin.active) && report_key(ui, ipc, key, mod)) return true;
             if (key == SDLK_ESCAPE) {
-                if (ui->ext_mgr_manage_open || ui->ext_mgr_storage_open) {
+                if (ui->ext_mgr_manage_open || ui->ext_mgr_storage_open || ui->ext_mgr_prefs_choice_open >= 0) {
                     ui->ext_mgr_manage_open = false;
                     ui->ext_mgr_storage_open = false;
+                    ui->ext_mgr_prefs_choice_open = -1;
+                    return true;
+                }
+                if (ui->ext_mgr_prefs_open) {
+                    ext_mgr_prefs_commit_active_input(ui, st);
+                    ui->ext_mgr_prefs_open = false;
+                    focus_auth_sheet_input(ui, -1, win);
                     return true;
                 }
                 mzt_ui_set_sheet(ui, MZT_SHEET_NONE, win);
                 return true;
             }
-            if (ui->ext_mgr_manage_open || ui->ext_mgr_storage_open) return true;
+            if (ui->ext_mgr_manage_open || ui->ext_mgr_storage_open || ui->ext_mgr_prefs_choice_open >= 0) return true;
+            if (ui->ext_mgr_prefs_open && ui->ext_mgr_prefs_focus_field >= 0 && ui->ext_prefs_input.focused) {
+                int fidx = ui->ext_mgr_prefs_focus_field;
+                bool is_int = (st != NULL && st->ext_settings.loaded && fidx >= 0 &&
+                               fidx < st->ext_settings.field_count &&
+                               st->ext_settings.fields[fidx].type == MZT_EXT_SETTING_INT);
+                if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+                    ext_mgr_prefs_commit_active_input(ui, st);
+                    focus_auth_sheet_input(ui, -1, win);
+                    return true;
+                }
+                if (is_int && (key == SDLK_UP || key == SDLK_DOWN)) {
+                    ext_mgr_prefs_step_int(ui, st, fidx, key == SDLK_UP ? 1 : -1, win);
+                    return true;
+                }
+                if (key == SDLK_TAB && st != NULL && st->ext_settings.loaded && st->ext_settings.field_count > 0) {
+                    int fc = st->ext_settings.field_count;
+                    int dir = shift ? -1 : 1;
+                    int next = -1;
+                    for (int step_i = 1; step_i <= fc; ++step_i) {
+                        int cand = (fidx + dir * step_i + fc * 4) % fc;
+                        mzt_ext_setting_type t = st->ext_settings.fields[cand].type;
+                        if (t == MZT_EXT_SETTING_INT || t == MZT_EXT_SETTING_TEXT) {
+                            next = cand;
+                            break;
+                        }
+                    }
+                    ext_mgr_prefs_focus_field_idx(ui, st, next, win);
+                    return true;
+                }
+                if (key != SDLK_TAB) {
+                    mzt_text_geom_ctx gctx;
+                    p6_text_geom geom = mzt_make_text_geom(&gctx, ui, STYLE_SMALL);
+                    float vw_in = ui->last_ext_prefs_text_box.width > 1.0f ? ui->last_ext_prefs_text_box.width : 200.0f;
+                    bool changed = false;
+                    (void)p6_text_input_handle_key(&ui->ext_prefs_input, key, mod,
+                                                   (uint64_t)mzt_now_ms(), vw_in, &geom, &changed);
+                    if (changed) {
+                        ext_mgr_prefs_commit_active_input(ui, st);
+                        ui->ext_mgr_prefs_notice[0] = '\0';
+                        ui->ext_mgr_prefs_notice_is_error = false;
+                    }
+                    return true;
+                }
+            }
             if (ui->ext_mgr_install_open && ui->ext_install_input.focused) {
                 if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
                     submit_ext_installer(ui, ipc, st, win);
@@ -11701,6 +12083,8 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                     bool next_pw = !ui->auth_password.focused;
                     p6_text_input_set_focused(&ui->ext_install_input, false, 0ULL);
                     p6_text_input_set_focused(&ui->ext_signin_text_input, false, 0ULL);
+                    p6_text_input_set_focused(&ui->ext_prefs_input, false, 0ULL);
+                    ui->ext_mgr_prefs_focus_field = -1;
                     p6_password_set_focused(&ui->auth_password, next_pw);
                     p6_toggle_set_focused(&ui->auth_reveal_toggle, !next_pw);
                     mzt_sync_text_input_mode(ui, win);

@@ -5118,6 +5118,341 @@ done:
     return ok;
 }
 
+static bool smoke_click_mgr_hit(mzt_ui *ui, mzt_ipc *ipc, mzt_ext_mgr_hit_kind kind, int ext_idx, int aux_idx) {
+    for (int i = ui->ext_mgr_hit_count - 1; i >= 0; --i) {
+        const mzt_ext_mgr_hit *h = &ui->ext_mgr_hits[i];
+        if (h->kind != kind) continue;
+        if (ext_idx >= 0 && h->ext_index != ext_idx) continue;
+        if (aux_idx >= 0 && h->aux_index != aux_idx) continue;
+        float cx = h->rect.x + h->rect.width * 0.5f;
+        float cy = h->rect.y + h->rect.height * 0.5f;
+        send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, cx, cy, 1U);
+        send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, cx, cy, 1U);
+        return true;
+    }
+    return false;
+}
+
+static bool smoke_has_mgr_hit(const mzt_ui *ui, mzt_ext_mgr_hit_kind kind, int aux_idx) {
+    for (int i = 0; i < ui->ext_mgr_hit_count; ++i) {
+        if (ui->ext_mgr_hits[i].kind != kind) continue;
+        if (aux_idx >= 0 && ui->ext_mgr_hits[i].aux_index != aux_idx) continue;
+        return true;
+    }
+    return false;
+}
+
+static bool smoke_ext_manager_preferences(mzt_renderer *rnd) {
+    const int width = 1280, height = 800;
+    int pair[2] = {-1, -1};
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    bool ok = false;
+    const char *step = "handshake";
+    char wire[16384];
+    char big_reply[16384];
+    umber_frame frame;
+    if (ui == NULL || ipc == NULL || socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) != 0 ||
+        !mzt_ipc_attach_smoke_socket(ipc, pair[0])) goto done;
+    pair[0] = -1;
+    int peer = pair[1];
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":true}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"subscribed\":true}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"index\":0,\"total_count\":0,\"tracks\":[]}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true}")) goto done;
+
+    step = "extensions status and empty preferences";
+    mzt_ui_set_sheet(ui, MZT_SHEET_AUTH, NULL);
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t ext_status_id = smoke_command_id(wire, "extensions-status");
+    uint64_t vault_id = smoke_command_id(wire, "extension-vault-status");
+    if (!ext_status_id ||
+        !smoke_reply(peer, ipc, ext_status_id,
+            "\"ok\":true,\"storage_ready\":true,\"extensions\":["
+            "{\"id\":\"ext.plain\",\"name\":\"Plain Helper\",\"version\":\"1.0.0\",\"state\":\"ready\",\"enabled\":true},"
+            "{\"id\":\"ext.cfg\",\"name\":\"Configurable Helper\",\"version\":\"2.1.0\",\"state\":\"ready\",\"enabled\":true}]")) {
+        goto done;
+    }
+    if (vault_id && !smoke_reply(peer, ipc, vault_id, "\"ok\":true,\"backend\":\"keyring\",\"state\":\"ready\"")) {
+        goto done;
+    }
+
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t plain_get_id = smoke_command_id(wire, "extension-settings-get");
+    if (!plain_get_id || strstr(wire, "\"extension_id\":\"ext.plain\"") == NULL ||
+        !smoke_reply(peer, ipc, plain_get_id,
+            "\"ok\":true,\"extension_id\":\"ext.plain\",\"settings\":[],\"values\":{},\"restart_required\":false") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        smoke_has_mgr_hit(ui, MZT_MGR_HIT_EXT_PREFS_OPEN, -1) ||
+        ui->ext_mgr_prefs_open) goto done;
+
+    step = "stale extension reply rejection";
+    if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_EXT_ROW, 1, -1)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t cfg_get_1 = smoke_command_id(wire, "extension-settings-get");
+    if (!cfg_get_1 || strstr(wire, "\"extension_id\":\"ext.cfg\"") == NULL) goto done;
+    /* Switch back to ext.plain before ext.cfg replies, then switch back to ext.cfg */
+    if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_EXT_ROW, 0, -1)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t plain_get_2 = smoke_command_id(wire, "extension-settings-get");
+    if (!plain_get_2) goto done;
+    if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_EXT_ROW, 1, -1)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t cfg_get_2 = smoke_command_id(wire, "extension-settings-get");
+    if (!cfg_get_2) goto done;
+    /* Late reply for ext.plain must be ignored while ext.cfg is active */
+    if (!smoke_reply(peer, ipc, plain_get_2,
+            "\"ok\":true,\"extension_id\":\"ext.plain\","
+            "\"settings\":[{\"key\":\"stale\",\"type\":\"bool\",\"label\":\"Stale\",\"default\":true}],"
+            "\"values\":{\"stale\":true},\"restart_required\":false") ||
+        strcmp(st->ext_settings.extension_id, "ext.cfg") != 0 ||
+        st->ext_settings.loaded) goto done;
+
+    step = "mismatched extension_id reply rejected";
+    if (!smoke_reply(peer, ipc, cfg_get_2,
+            "\"ok\":true,\"extension_id\":\"ext.other\","
+            "\"settings\":[{\"key\":\"wrong\",\"type\":\"bool\",\"label\":\"Wrong\",\"default\":true}],"
+            "\"values\":{\"wrong\":true},\"restart_required\":false") ||
+        !st->ext_settings.has_error || st->ext_settings.loaded) goto done;
+
+    step = "load valid multi-type scrollable schema";
+    static const char valid_settings[] =
+        "\"ok\":true,\"extension_id\":\"ext.cfg\",\"restart_required\":false,"
+        "\"settings\":["
+        "{\"key\":\"enable_cache\",\"type\":\"bool\",\"label\":\"Enable local cache\",\"description\":\"Store responses for faster browsing.\",\"default\":true},"
+        "{\"key\":\"stream_quality\",\"type\":\"choice\",\"label\":\"Preferred quality\",\"description\":\"Upstream stream preference.\",\"default\":\"std\","
+         "\"options\":[{\"id\":\"std\",\"label\":\"Standard\"},{\"id\":\"hi\",\"label\":\"High Fidelity\"}]},"
+        "{\"key\":\"max_items\",\"type\":\"int\",\"label\":\"Page size\",\"description\":\"Items requested per page.\",\"default\":20,\"min\":10,\"max\":100,\"step\":10},"
+        "{\"key\":\"region_tag\",\"type\":\"text\",\"label\":\"Region tag\",\"description\":\"Short region code.\",\"default\":\"en-US\",\"max_length\":8},"
+        "{\"key\":\"extra_1\",\"type\":\"bool\",\"label\":\"Extra toggle 1\",\"default\":false},"
+        "{\"key\":\"extra_2\",\"type\":\"bool\",\"label\":\"Extra toggle 2\",\"default\":false},"
+        "{\"key\":\"extra_3\",\"type\":\"bool\",\"label\":\"Extra toggle 3\",\"default\":false},"
+        "{\"key\":\"extra_4\",\"type\":\"bool\",\"label\":\"Extra toggle 4\",\"default\":false},"
+        "{\"key\":\"extra_5\",\"type\":\"bool\",\"label\":\"Extra toggle 5\",\"default\":false},"
+        "{\"key\":\"extra_6\",\"type\":\"bool\",\"label\":\"Extra toggle 6\",\"default\":false},"
+        "{\"key\":\"extra_7\",\"type\":\"bool\",\"label\":\"Extra toggle 7\",\"default\":false},"
+        "{\"key\":\"extra_8\",\"type\":\"bool\",\"label\":\"Extra toggle 8\",\"default\":false}"
+        "],"
+        "\"values\":{\"enable_cache\":true,\"stream_quality\":\"std\",\"max_items\":20,\"region_tag\":\"en-US\","
+        "\"extra_1\":false,\"extra_2\":false,\"extra_3\":false,\"extra_4\":false,"
+        "\"extra_5\":false,\"extra_6\":false,\"extra_7\":false,\"extra_8\":false}";
+    if (!mzt_ipc_ext_settings_get(ipc, "ext.cfg")) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t cfg_get_3 = smoke_command_id(wire, "extension-settings-get");
+    if (!cfg_get_3 || !smoke_reply(peer, ipc, cfg_get_3, valid_settings) ||
+        !st->ext_settings.loaded || st->ext_settings.field_count != 12 ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_has_mgr_hit(ui, MZT_MGR_HIT_EXT_PREFS_OPEN, -1)) goto done;
+
+    step = "open preferences editor, scroll, edit bool/choice/int/text";
+    if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_EXT_PREFS_OPEN, -1, -1) ||
+        !ui->ext_mgr_prefs_open ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        ui->ext_mgr_prefs_max_scroll <= 1.0 ||
+        !smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, "Extension-global") ||
+        smoke_frame_has_text(&frame, 0U, "\xE2\x80\x94")) goto done;
+
+    gishur_box det_box = {0};
+    if (!mzt_find_box(&ui->last_sheet_gframe, ID_SH_EXT_DETAIL_VP, &det_box)) goto done;
+    (void)mzt_ui_handle_wheel(ui, det_box.x + 80.0f, det_box.y + 120.0f, -1.0f, false, true, ipc);
+    if (ui->ext_mgr_prefs_scroll_y <= 0.0) goto done;
+    ui->ext_mgr_prefs_scroll_y = 0.0;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
+
+    /* Toggle bool field 0 */
+    if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_BOOL, -1, 0) ||
+        ui->ext_mgr_prefs_draft[0].b != false || !ui->ext_mgr_prefs_dirty) goto done;
+
+    /* Open choice popover for field 1 -> Esc closes popover only -> re-open and select option 1 */
+    if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_CHOICE, -1, 1) ||
+        ui->ext_mgr_prefs_choice_open != 1 ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    if (ui->ext_mgr_prefs_choice_open >= 0 || !ui->ext_mgr_prefs_open) goto done;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_CHOICE, -1, 1) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_CHOICE_ITEM, 1, 1) ||
+        ui->ext_mgr_prefs_draft[1].choice_idx != 1 ||
+        ui->ext_mgr_prefs_choice_open >= 0) goto done;
+
+    /* Step int field 2 by +10 (20 -> 30) */
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_INT_INC, -1, 2) ||
+        strcmp(ui->ext_mgr_prefs_draft[2].text, "30") != 0) goto done;
+
+    step = "client-side validation rejects out-of-bounds int and UTF-8 byte overflow text";
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_TEXT, -1, 2) ||
+        ui->ext_mgr_prefs_focus_field != 2) goto done;
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
+    send_text_ev(ui, ipc, "999");
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_SAVE, -1, -1) ||
+        !ui->ext_mgr_prefs_notice_is_error || ui->ext_mgr_prefs_draft[2].err[0] == '\0' ||
+        smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) goto done;
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
+    send_text_ev(ui, ipc, "50");
+
+    /* Text field 3 max_length=8: 5x 2-byte UTF-8 char = 10 bytes must be rejected */
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_TEXT, -1, 3) ||
+        ui->ext_mgr_prefs_focus_field != 3) goto done;
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
+    send_text_ev(ui, ipc, "\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9");
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_SAVE, -1, -1) ||
+        !ui->ext_mgr_prefs_notice_is_error || ui->ext_mgr_prefs_draft[3].err[0] == '\0' ||
+        smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) goto done;
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
+    send_text_ev(ui, ipc, "pt-BR");
+
+    step = "IPC direct duplicate and type/bounds rejection";
+    {
+        const char *dup_keys[2] = {"enable_cache", "enable_cache"};
+        mzt_ext_setting_value dup_vals[2] = {
+            {.type = MZT_EXT_SETTING_BOOL, .b = true},
+            {.type = MZT_EXT_SETTING_BOOL, .b = false},
+        };
+        const char *bad_key[1] = {"max_items"};
+        mzt_ext_setting_value bad_val[1] = {{.type = MZT_EXT_SETTING_INT, .i = 500}};
+        mzt_ext_setting_value wrong_type[1] = {{.type = MZT_EXT_SETTING_BOOL, .b = true}};
+        if (mzt_ipc_ext_settings_set(ipc, "ext.cfg", dup_keys, dup_vals, 2) ||
+            mzt_ipc_ext_settings_set(ipc, "ext.cfg", bad_key, bad_val, 1) ||
+            mzt_ipc_ext_settings_set(ipc, "ext.cfg", bad_key, wrong_type, 1) ||
+            smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) goto done;
+    }
+
+    step = "save sends extension-settings-set and surfaces restart_required";
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_SAVE, -1, -1)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t set_id = smoke_command_id(wire, "extension-settings-set");
+    mzt_json *set_cmd = smoke_find_command(wire, "extension-settings-set");
+    const mzt_json *set_args = mzt_json_get(set_cmd, "args");
+    const mzt_json *set_vals = mzt_json_get(set_args, "values");
+    bool set_wire_ok = set_id != 0ULL &&
+        strcmp(mzt_json_str(mzt_json_get(set_args, "extension_id"), ""), "ext.cfg") == 0 &&
+        mzt_json_bool(mzt_json_get(set_vals, "enable_cache"), true) == false &&
+        strcmp(mzt_json_str(mzt_json_get(set_vals, "stream_quality"), ""), "hi") == 0 &&
+        mzt_json_i64(mzt_json_get(set_vals, "max_items"), 0) == 50 &&
+        strcmp(mzt_json_str(mzt_json_get(set_vals, "region_tag"), ""), "pt-BR") == 0;
+    mzt_json_free(set_cmd);
+    if (!set_wire_ok) goto done;
+
+    /* Simulate an older in-flight get reply arriving after Save was sent: must be dropped */
+    if (!smoke_reply(peer, ipc, cfg_get_1,
+            "\"ok\":true,\"extension_id\":\"ext.cfg\",\"restart_required\":false,"
+            "\"settings\":[{\"key\":\"enable_cache\",\"type\":\"bool\",\"label\":\"Enable local cache\",\"default\":true}],"
+            "\"values\":{\"enable_cache\":true}") ||
+        !st->ext_settings.saving) goto done;
+
+    /* Reply with updated values + restart_required: true */
+    if (!smoke_reply(peer, ipc, set_id,
+            "\"ok\":true,\"extension_id\":\"ext.cfg\",\"restart_required\":true,"
+            "\"settings\":["
+            "{\"key\":\"enable_cache\",\"type\":\"bool\",\"label\":\"Enable local cache\",\"default\":true},"
+            "{\"key\":\"stream_quality\",\"type\":\"choice\",\"label\":\"Preferred quality\",\"default\":\"std\","
+             "\"options\":[{\"id\":\"std\",\"label\":\"Standard\"},{\"id\":\"hi\",\"label\":\"High Fidelity\"}]},"
+            "{\"key\":\"max_items\",\"type\":\"int\",\"label\":\"Page size\",\"default\":20,\"min\":10,\"max\":100,\"step\":10},"
+            "{\"key\":\"region_tag\",\"type\":\"text\",\"label\":\"Region tag\",\"default\":\"en-US\",\"max_length\":8}"
+            "],"
+            "\"values\":{\"enable_cache\":false,\"stream_quality\":\"hi\",\"max_items\":50,\"region_tag\":\"pt-BR\"}") ||
+        !st->ext_settings.restart_required ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        ui->ext_mgr_prefs_dirty ||
+        !smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, "Restart required") ||
+        smoke_frame_has_text(&frame, 0U, "\xE2\x80\x94")) goto done;
+
+    step = "reset sends reset:true and restores defaults";
+    if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_RESET, -1, -1)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t reset_id = smoke_command_id(wire, "extension-settings-set");
+    mzt_json *rst_cmd = smoke_find_command(wire, "extension-settings-set");
+    const mzt_json *rst_args = mzt_json_get(rst_cmd, "args");
+    bool rst_wire_ok = reset_id != 0ULL &&
+        strcmp(mzt_json_str(mzt_json_get(rst_args, "extension_id"), ""), "ext.cfg") == 0 &&
+        mzt_json_bool(mzt_json_get(rst_args, "reset"), false) == true &&
+        mzt_json_get(rst_args, "values") == NULL;
+    mzt_json_free(rst_cmd);
+    if (!rst_wire_ok ||
+        !smoke_reply(peer, ipc, reset_id,
+            "\"ok\":true,\"extension_id\":\"ext.cfg\",\"restart_required\":true,"
+            "\"settings\":["
+            "{\"key\":\"enable_cache\",\"type\":\"bool\",\"label\":\"Enable local cache\",\"default\":true},"
+            "{\"key\":\"stream_quality\",\"type\":\"choice\",\"label\":\"Preferred quality\",\"default\":\"std\","
+             "\"options\":[{\"id\":\"std\",\"label\":\"Standard\"},{\"id\":\"hi\",\"label\":\"High Fidelity\"}]},"
+            "{\"key\":\"max_items\",\"type\":\"int\",\"label\":\"Page size\",\"default\":20,\"min\":10,\"max\":100,\"step\":10},"
+            "{\"key\":\"region_tag\",\"type\":\"text\",\"label\":\"Region tag\",\"default\":\"en-US\",\"max_length\":8}"
+            "],"
+            "\"values\":{\"enable_cache\":true,\"stream_quality\":\"std\",\"max_items\":20,\"region_tag\":\"en-US\"}") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        ui->ext_mgr_prefs_draft[0].b != true ||
+        ui->ext_mgr_prefs_draft[1].choice_idx != 0 ||
+        strcmp(ui->ext_mgr_prefs_draft[2].text, "20") != 0 ||
+        strcmp(ui->ext_mgr_prefs_draft[3].text, "en-US") != 0) goto done;
+
+    step = "reject malformed schemas (duplicates, invalid key, >24 fields, unknown type, out of bounds)";
+    {
+        static const char *const bad_replies[] = {
+            /* Duplicate key */
+            "\"ok\":true,\"extension_id\":\"ext.cfg\",\"restart_required\":false,"
+            "\"settings\":[{\"key\":\"dup\",\"type\":\"bool\",\"label\":\"A\",\"default\":true},"
+            "{\"key\":\"dup\",\"type\":\"bool\",\"label\":\"B\",\"default\":false}],\"values\":{\"dup\":true}",
+            /* Invalid key character */
+            "\"ok\":true,\"extension_id\":\"ext.cfg\",\"restart_required\":false,"
+            "\"settings\":[{\"key\":\"bad key!\",\"type\":\"bool\",\"label\":\"A\",\"default\":true}],\"values\":{\"bad key!\":true}",
+            /* Unknown type */
+            "\"ok\":true,\"extension_id\":\"ext.cfg\",\"restart_required\":false,"
+            "\"settings\":[{\"key\":\"tok\",\"type\":\"secret\",\"label\":\"A\",\"default\":\"x\"}],\"values\":{\"tok\":\"x\"}",
+            /* Out-of-bounds effective int */
+            "\"ok\":true,\"extension_id\":\"ext.cfg\",\"restart_required\":false,"
+            "\"settings\":[{\"key\":\"n\",\"type\":\"int\",\"label\":\"N\",\"default\":5,\"min\":1,\"max\":10}],\"values\":{\"n\":99}",
+        };
+        for (size_t bi = 0U; bi < sizeof(bad_replies) / sizeof(bad_replies[0]); ++bi) {
+            if (!mzt_ipc_ext_settings_get(ipc, "ext.cfg")) goto done;
+            (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+            uint64_t bid = smoke_command_id(wire, "extension-settings-get");
+            if (!bid || !smoke_reply(peer, ipc, bid, bad_replies[bi]) ||
+                !st->ext_settings.has_error || st->ext_settings.loaded) goto done;
+        }
+        /* >24 fields (25 fields) */
+        size_t pos = (size_t)snprintf(big_reply, sizeof(big_reply),
+            "\"ok\":true,\"extension_id\":\"ext.cfg\",\"restart_required\":false,\"settings\":[");
+        for (int fi = 0; fi < 25; ++fi) {
+            pos += (size_t)snprintf(big_reply + pos, sizeof(big_reply) - pos,
+                "%s{\"key\":\"k%d\",\"type\":\"bool\",\"label\":\"L%d\",\"default\":false}",
+                fi > 0 ? "," : "", fi, fi);
+        }
+        pos += (size_t)snprintf(big_reply + pos, sizeof(big_reply) - pos, "],\"values\":{");
+        for (int fi = 0; fi < 25; ++fi) {
+            pos += (size_t)snprintf(big_reply + pos, sizeof(big_reply) - pos,
+                "%s\"k%d\":false", fi > 0 ? "," : "", fi);
+        }
+        (void)snprintf(big_reply + pos, sizeof(big_reply) - pos, "}");
+        if (!mzt_ipc_ext_settings_get(ipc, "ext.cfg")) goto done;
+        (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+        uint64_t b25 = smoke_command_id(wire, "extension-settings-get");
+        if (!b25 || !smoke_reply(peer, ipc, b25, big_reply) ||
+            !st->ext_settings.has_error || st->ext_settings.loaded) goto done;
+    }
+
+    ok = true;
+
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: ext_manager_preferences_ok failed (%s)\n", step);
+    if (pair[0] >= 0) close(pair[0]);
+    if (pair[1] >= 0) close(pair[1]);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
 static bool smoke_click_dialog_text(mzt_ui *ui, mzt_ipc *ipc, const umber_frame *frame, const char *label) {
     const size_t length = strlen(label);
     for (uint32_t i = 0U; i < frame->count; ++i) {
@@ -12964,6 +13299,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     if (!smoke_playlist_edit(rnd)) return false;
     if (!smoke_s3b_fixes_dialogs_ipc(rnd, width, height)) return false;
     if (!smoke_s3d_indicators_pickers_tooltips(rnd)) return false;
+    if (!smoke_ext_manager_preferences(rnd)) return false;
     if (!smoke_player_annotations(rnd)) return false;
     if (!smoke_s3e_secondary_workflows(rnd)) return false;
     if (!smoke_s3c_playlist_resolution_portable(rnd, width, height)) return false;
@@ -12985,6 +13321,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"p6_text_input_ok\":true,\"search_fuzzy_spans_ok\":true,"
            "\"text_prompt_modals_ok\":true,\"multiscript_thai_ok\":true,"
            "\"ext_lazy_stopped_ok\":true,\"ext_uncapped_scroll_ok\":true,\"ext_manager_vault_signin_ok\":true,"
+           "\"ext_manager_preferences_ok\":true,"
            "\"real_scrobblers_ok\":true,\"qt_dialogs_parity_ok\":true,"
            "\"subpixel_scroll_and_perf_ok\":true,"
            "\"text_sharpness_hidpi_ok\":true,\"error_toast_persist_ok\":true,"

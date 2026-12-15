@@ -89,6 +89,8 @@ typedef enum req_kind {
     REQ_EXT_SIGNIN_CANCEL,
     REQ_EXT_VAULT_STATUS,
     REQ_EXT_VAULT_MUTATE,
+    REQ_EXT_SETTINGS_GET,
+    REQ_EXT_SETTINGS_SET,
     REQ_QUEUE_LOAD_MORE,
     REQ_QUEUE_DIFF,
     REQ_QUEUE_SYNC,
@@ -249,6 +251,8 @@ struct mzt_ipc {
     int64_t next_detail_serial;
     int64_t ext_request_seq;
     int64_t ext_accounts_seq;
+    int64_t ext_settings_seq;
+    char ext_settings_req_ext[96];
     mzt_catalogue_cache catalogue;
     bool ext_reopen_replay;
     bool ext_reopen_preserve_view;
@@ -1292,6 +1296,19 @@ static void interrupt_pending_actions(mzt_ipc *c) {
     if (c->st.scrobbler_toggles_pending) {
         c->st.scrobbler_toggles_pending = 0;
         scrobbler_switch_error(c, "Connection lost. Check scrobbler settings after reconnecting.");
+    }
+    if (c->st.ext_settings.loading || c->st.ext_settings.saving) {
+        bool was_saving = c->st.ext_settings.saving;
+        c->st.ext_settings.loading = false;
+        c->st.ext_settings.saving = false;
+        ++c->ext_settings_seq;
+        if (was_saving) {
+            c->st.ext_settings.has_error = true;
+            c->st.ext_settings.unsupported = false;
+            copy_str(c->st.ext_settings.error, sizeof(c->st.ext_settings.error),
+                     "Connection lost. Check extension preferences after reconnecting.");
+            c->st.ext_settings.serial++;
+        }
     }
     if (!c->st.scrobbler_removal_pending) return;
     c->st.scrobbler_removal_pending = false;
@@ -6403,6 +6420,362 @@ static void parse_report_groups(mzt_ext_info *dst, const mzt_json *groups) {
     }
 }
 
+static bool ext_settings_str_bounded(const mzt_json *v, size_t min_len, size_t max_len) {
+    if (v == NULL || v->type != MZT_JSON_STRING || v->u.str.ptr == NULL) return false;
+    if (v->u.str.len < min_len || v->u.str.len > max_len) return false;
+    return strlen(v->u.str.ptr) == v->u.str.len;
+}
+
+static bool ext_settings_exact_int(const mzt_json *v, int64_t *out) {
+    if (v == NULL || v->type != MZT_JSON_NUMBER) return false;
+    double n = v->u.num;
+    if (!isfinite(n) || floor(n) != n) return false;
+    if (n < -9007199254740991.0 || n > 9007199254740991.0) return false;
+    if (out != NULL) *out = (int64_t)n;
+    return true;
+}
+
+static bool ext_settings_json_obj_has_duplicates(const mzt_json *obj) {
+    if (obj == NULL || obj->type != MZT_JSON_OBJECT) return false;
+    for (size_t i = 0U; i < obj->u.obj.len; ++i) {
+        const char *ki = obj->u.obj.entries[i].key;
+        if (ki == NULL) continue;
+        for (size_t j = i + 1U; j < obj->u.obj.len; ++j) {
+            const char *kj = obj->u.obj.entries[j].key;
+            if (kj != NULL && strcmp(ki, kj) == 0) return true;
+        }
+    }
+    return false;
+}
+
+bool mzt_ext_settings_key_valid(const char *key) {
+    if (key == NULL) return false;
+    size_t len = strlen(key);
+    if (len < 1U || len > MZT_EXT_SETTINGS_KEY_MAX) return false;
+    for (size_t i = 0U; i < len; ++i) {
+        unsigned char ch = (unsigned char)key[i];
+        bool ok = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                  (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+int mzt_ext_settings_find_choice(const mzt_ext_setting_field *f, const char *id) {
+    if (f == NULL || id == NULL || f->type != MZT_EXT_SETTING_CHOICE) return -1;
+    for (int i = 0; i < f->option_count; ++i) {
+        if (strcmp(f->options[i].id, id) == 0) return i;
+    }
+    return -1;
+}
+
+bool mzt_ext_settings_validate_int_str(const mzt_ext_setting_field *f, const char *raw,
+                                       int64_t *out_val, char *err_buf, size_t err_cap) {
+    if (err_buf != NULL && err_cap > 0U) err_buf[0] = '\0';
+    if (f == NULL || f->type != MZT_EXT_SETTING_INT) {
+        if (err_buf != NULL && err_cap > 0U) copy_str(err_buf, err_cap, "Invalid integer field.");
+        return false;
+    }
+    if (raw == NULL) {
+        if (err_buf != NULL && err_cap > 0U) copy_str(err_buf, err_cap, "Enter a whole number.");
+        return false;
+    }
+    while (*raw == ' ' || *raw == '\t') ++raw;
+    if (*raw == '\0') {
+        if (err_buf != NULL && err_cap > 0U) copy_str(err_buf, err_cap, "Enter a whole number.");
+        return false;
+    }
+    errno = 0;
+    char *end = NULL;
+    long long parsed = strtoll(raw, &end, 10);
+    if (end == raw || errno == ERANGE) {
+        if (err_buf != NULL && err_cap > 0U) copy_str(err_buf, err_cap, "Enter a valid whole number.");
+        return false;
+    }
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end != '\0') {
+        if (err_buf != NULL && err_cap > 0U) copy_str(err_buf, err_cap, "Enter a whole number only.");
+        return false;
+    }
+    if (parsed < -9007199254740991LL || parsed > 9007199254740991LL) {
+        if (err_buf != NULL && err_cap > 0U) copy_str(err_buf, err_cap, "Number is out of supported integer range.");
+        return false;
+    }
+    int64_t val = (int64_t)parsed;
+    if (f->has_min && val < f->min_val) {
+        if (err_buf != NULL && err_cap > 0U) {
+            if (f->has_max) {
+                snprintf(err_buf, err_cap, "Must be between %lld and %lld.",
+                         (long long)f->min_val, (long long)f->max_val);
+            } else {
+                snprintf(err_buf, err_cap, "Must be at least %lld.", (long long)f->min_val);
+            }
+        }
+        return false;
+    }
+    if (f->has_max && val > f->max_val) {
+        if (err_buf != NULL && err_cap > 0U) {
+            if (f->has_min) {
+                snprintf(err_buf, err_cap, "Must be between %lld and %lld.",
+                         (long long)f->min_val, (long long)f->max_val);
+            } else {
+                snprintf(err_buf, err_cap, "Must be at most %lld.", (long long)f->max_val);
+            }
+        }
+        return false;
+    }
+    if (out_val != NULL) *out_val = val;
+    return true;
+}
+
+bool mzt_ext_settings_validate_text(const mzt_ext_setting_field *f, const char *raw,
+                                    char *err_buf, size_t err_cap) {
+    if (err_buf != NULL && err_cap > 0U) err_buf[0] = '\0';
+    if (f == NULL || f->type != MZT_EXT_SETTING_TEXT || raw == NULL) {
+        if (err_buf != NULL && err_cap > 0U) copy_str(err_buf, err_cap, "Invalid text value.");
+        return false;
+    }
+    int lim = (f->has_max_length && f->max_length > 0 && f->max_length <= MZT_EXT_SETTINGS_TEXT_MAX)
+        ? f->max_length : MZT_EXT_SETTINGS_TEXT_MAX;
+    size_t len = strlen(raw);
+    if (len > (size_t)lim) {
+        if (err_buf != NULL && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "Exceeds maximum of %d UTF-8 bytes (%zu/%d).", lim, len, lim);
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool ext_settings_parse_and_validate(const mzt_json *msg, const char *expected_ext_id,
+                                            mzt_ext_setting_field *out_fields,
+                                            mzt_ext_setting_value *out_values,
+                                            int *out_count, bool *out_restart_required) {
+    if (msg == NULL || msg->type != MZT_JSON_OBJECT || expected_ext_id == NULL || expected_ext_id[0] == '\0') {
+        return false;
+    }
+    const mzt_json *j_eid = mzt_json_get(msg, "extension_id");
+    if (!ext_settings_str_bounded(j_eid, 1U, 95U) || strcmp(j_eid->u.str.ptr, expected_ext_id) != 0) {
+        return false;
+    }
+    const mzt_json *j_rr = mzt_json_get(msg, "restart_required");
+    bool restart_req = false;
+    if (j_rr != NULL && j_rr->type != MZT_JSON_NULL) {
+        if (j_rr->type != MZT_JSON_BOOL) return false;
+        restart_req = j_rr->u.b;
+    }
+    const mzt_json *j_settings = mzt_json_get(msg, "settings");
+    if (j_settings == NULL || j_settings->type != MZT_JSON_ARRAY) return false;
+    size_t count = mzt_json_len(j_settings);
+    if (count > MZT_EXT_SETTINGS_MAX_FIELDS) return false;
+
+    const mzt_json *j_values = mzt_json_get(msg, "values");
+    if (j_values != NULL && j_values->type != MZT_JSON_NULL) {
+        if (j_values->type != MZT_JSON_OBJECT || ext_settings_json_obj_has_duplicates(j_values)) {
+            return false;
+        }
+    } else if (count > 0U) {
+        return false;
+    }
+
+    for (size_t i = 0U; i < count; ++i) {
+        const mzt_json *jf = mzt_json_at(j_settings, i);
+        if (jf == NULL || jf->type != MZT_JSON_OBJECT) return false;
+
+        const mzt_json *j_key = mzt_json_get(jf, "key");
+        if (!ext_settings_str_bounded(j_key, 1U, MZT_EXT_SETTINGS_KEY_MAX) ||
+            !mzt_ext_settings_key_valid(j_key->u.str.ptr)) {
+            return false;
+        }
+        for (size_t prev = 0U; prev < i; ++prev) {
+            if (strcmp(out_fields[prev].key, j_key->u.str.ptr) == 0) return false;
+        }
+
+        const mzt_json *j_type = mzt_json_get(jf, "type");
+        if (!ext_settings_str_bounded(j_type, 1U, 16U)) return false;
+
+        const mzt_json *j_label = mzt_json_get(jf, "label");
+        if (!ext_settings_str_bounded(j_label, 1U, MZT_EXT_SETTINGS_LABEL_MAX)) return false;
+
+        const mzt_json *j_desc = mzt_json_get(jf, "description");
+        if (j_desc != NULL && j_desc->type != MZT_JSON_NULL &&
+            !ext_settings_str_bounded(j_desc, 0U, MZT_EXT_SETTINGS_DESC_MAX)) {
+            return false;
+        }
+
+        const mzt_json *j_def = mzt_json_get(jf, "default");
+        if (j_def == NULL) return false;
+
+        mzt_ext_setting_field *f = &out_fields[i];
+        mzt_ext_setting_value *v = &out_values[i];
+        memset(f, 0, sizeof(*f));
+        memset(v, 0, sizeof(*v));
+        copy_str(f->key, sizeof(f->key), j_key->u.str.ptr);
+        copy_str(f->label, sizeof(f->label), j_label->u.str.ptr);
+        if (j_desc != NULL && j_desc->type == MZT_JSON_STRING) {
+            copy_str(f->description, sizeof(f->description), j_desc->u.str.ptr);
+        }
+
+        const mzt_json *j_eff = (j_values != NULL && j_values->type == MZT_JSON_OBJECT)
+            ? mzt_json_get(j_values, f->key) : NULL;
+
+        if (strcmp(j_type->u.str.ptr, "bool") == 0) {
+            if (j_def->type != MZT_JSON_BOOL) return false;
+            f->type = MZT_EXT_SETTING_BOOL;
+            f->default_bool = j_def->u.b;
+            v->type = MZT_EXT_SETTING_BOOL;
+            if (j_eff != NULL) {
+                if (j_eff->type != MZT_JSON_BOOL) return false;
+                v->b = j_eff->u.b;
+            } else {
+                v->b = f->default_bool;
+            }
+        } else if (strcmp(j_type->u.str.ptr, "choice") == 0) {
+            f->type = MZT_EXT_SETTING_CHOICE;
+            v->type = MZT_EXT_SETTING_CHOICE;
+            const mzt_json *j_opts = mzt_json_get(jf, "options");
+            if (j_opts == NULL || j_opts->type != MZT_JSON_ARRAY) return false;
+            size_t oc = mzt_json_len(j_opts);
+            if (oc < 1U || oc > MZT_EXT_SETTINGS_MAX_OPTIONS) return false;
+            for (size_t oi = 0U; oi < oc; ++oi) {
+                const mzt_json *jo = mzt_json_at(j_opts, oi);
+                if (jo == NULL || jo->type != MZT_JSON_OBJECT) return false;
+                const mzt_json *joid = mzt_json_get(jo, "id");
+                const mzt_json *jolbl = mzt_json_get(jo, "label");
+                if (!ext_settings_str_bounded(joid, 1U, MZT_EXT_SETTINGS_OPT_ID_MAX) ||
+                    !ext_settings_str_bounded(jolbl, 1U, MZT_EXT_SETTINGS_LABEL_MAX)) {
+                    return false;
+                }
+                for (size_t po = 0U; po < oi; ++po) {
+                    if (strcmp(f->options[po].id, joid->u.str.ptr) == 0) return false;
+                }
+                copy_str(f->options[oi].id, sizeof(f->options[oi].id), joid->u.str.ptr);
+                copy_str(f->options[oi].label, sizeof(f->options[oi].label), jolbl->u.str.ptr);
+                f->option_count++;
+            }
+            if (!ext_settings_str_bounded(j_def, 1U, MZT_EXT_SETTINGS_OPT_ID_MAX) ||
+                mzt_ext_settings_find_choice(f, j_def->u.str.ptr) < 0) {
+                return false;
+            }
+            copy_str(f->default_str, sizeof(f->default_str), j_def->u.str.ptr);
+            if (j_eff != NULL) {
+                if (!ext_settings_str_bounded(j_eff, 1U, MZT_EXT_SETTINGS_OPT_ID_MAX) ||
+                    mzt_ext_settings_find_choice(f, j_eff->u.str.ptr) < 0) {
+                    return false;
+                }
+                copy_str(v->s, sizeof(v->s), j_eff->u.str.ptr);
+            } else {
+                copy_str(v->s, sizeof(v->s), f->default_str);
+            }
+        } else if (strcmp(j_type->u.str.ptr, "int") == 0) {
+            f->type = MZT_EXT_SETTING_INT;
+            v->type = MZT_EXT_SETTING_INT;
+            const mzt_json *j_min = mzt_json_get(jf, "min");
+            const mzt_json *j_max = mzt_json_get(jf, "max");
+            const mzt_json *j_step = mzt_json_get(jf, "step");
+            if (j_min != NULL && j_min->type != MZT_JSON_NULL) {
+                if (!ext_settings_exact_int(j_min, &f->min_val)) return false;
+                f->has_min = true;
+            }
+            if (j_max != NULL && j_max->type != MZT_JSON_NULL) {
+                if (!ext_settings_exact_int(j_max, &f->max_val)) return false;
+                f->has_max = true;
+            }
+            if (f->has_min && f->has_max && f->min_val > f->max_val) return false;
+            if (j_step != NULL && j_step->type != MZT_JSON_NULL) {
+                if (!ext_settings_exact_int(j_step, &f->step_val) || f->step_val <= 0) return false;
+                f->has_step = true;
+            }
+            if (!ext_settings_exact_int(j_def, &f->default_int)) return false;
+            if ((f->has_min && f->default_int < f->min_val) ||
+                (f->has_max && f->default_int > f->max_val)) {
+                return false;
+            }
+            if (j_eff != NULL) {
+                if (!ext_settings_exact_int(j_eff, &v->i)) return false;
+                if ((f->has_min && v->i < f->min_val) || (f->has_max && v->i > f->max_val)) {
+                    return false;
+                }
+            } else {
+                v->i = f->default_int;
+            }
+        } else if (strcmp(j_type->u.str.ptr, "text") == 0) {
+            f->type = MZT_EXT_SETTING_TEXT;
+            v->type = MZT_EXT_SETTING_TEXT;
+            const mzt_json *j_ml = mzt_json_get(jf, "max_length");
+            int eff_max = MZT_EXT_SETTINGS_TEXT_MAX;
+            if (j_ml != NULL && j_ml->type != MZT_JSON_NULL) {
+                int64_t ml = 0;
+                if (!ext_settings_exact_int(j_ml, &ml) || ml < 1 || ml > MZT_EXT_SETTINGS_TEXT_MAX) {
+                    return false;
+                }
+                f->has_max_length = true;
+                f->max_length = (int)ml;
+                eff_max = f->max_length;
+            }
+            if (!ext_settings_str_bounded(j_def, 0U, (size_t)eff_max)) return false;
+            copy_str(f->default_str, sizeof(f->default_str), j_def->u.str.ptr);
+            if (j_eff != NULL) {
+                if (!ext_settings_str_bounded(j_eff, 0U, (size_t)eff_max)) return false;
+                copy_str(v->s, sizeof(v->s), j_eff->u.str.ptr);
+            } else {
+                copy_str(v->s, sizeof(v->s), f->default_str);
+            }
+        } else {
+            return false;
+        }
+    }
+
+    *out_count = (int)count;
+    *out_restart_required = restart_req;
+    return true;
+}
+
+static void apply_ext_settings_reply(mzt_ipc *c, const pending_req *pr, const mzt_json *msg,
+                                     bool from_write, bool was_reset) {
+    mzt_ext_settings_state *es = &c->st.ext_settings;
+    mzt_ext_setting_field parsed_fields[MZT_EXT_SETTINGS_MAX_FIELDS];
+    mzt_ext_setting_value parsed_values[MZT_EXT_SETTINGS_MAX_FIELDS];
+    int parsed_count = 0;
+    bool restart_req = false;
+
+    if (!ext_settings_parse_and_validate(msg, pr->aux_str, parsed_fields, parsed_values,
+                                         &parsed_count, &restart_req)) {
+        es->loading = false;
+        es->saving = false;
+        es->has_error = true;
+        es->unsupported = false;
+        if (!from_write) {
+            copy_str(es->extension_id, sizeof(es->extension_id), pr->aux_str);
+            es->field_count = 0;
+            es->loaded = false;
+            es->restart_required = false;
+            copy_str(es->error, sizeof(es->error), "Extension returned an invalid preferences schema.");
+        } else {
+            copy_str(es->error, sizeof(es->error), "Extension returned an invalid preferences reply.");
+        }
+        es->serial++;
+        return;
+    }
+
+    copy_str(es->extension_id, sizeof(es->extension_id), pr->aux_str);
+    es->field_count = parsed_count;
+    if (parsed_count > 0) {
+        memcpy(es->fields, parsed_fields, (size_t)parsed_count * sizeof(es->fields[0]));
+        memcpy(es->values, parsed_values, (size_t)parsed_count * sizeof(es->values[0]));
+    }
+    es->loading = false;
+    es->saving = false;
+    es->loaded = true;
+    es->from_write = from_write;
+    es->last_was_reset = was_reset;
+    es->has_error = false;
+    es->unsupported = false;
+    es->error[0] = '\0';
+    es->restart_required = restart_req;
+    es->serial++;
+}
+
 static void apply_extensions_list_reply(mzt_ipc *c, const mzt_json *msg) {
     mzt_ipc_state *s = &c->st;
     size_t prev_browsable = 0U;
@@ -6521,6 +6894,18 @@ static void apply_extensions_list_reply(mzt_ipc *c, const mzt_json *msg) {
             dst->auto_update = mzt_json_bool(mzt_json_get(e, "auto_update"), false);
             dst->auto_update_eligible = mzt_json_bool(mzt_json_get(e, "auto_update_eligible"),
                                                       strcasecmp(dst->release_source, "managed") == 0);
+            const mzt_json *j_hs = mzt_json_get(e, "has_settings");
+            const mzt_json *j_sc = mzt_json_get(e, "settings_count");
+            if (j_hs != NULL && j_hs->type == MZT_JSON_BOOL) {
+                dst->has_settings_known = true;
+                dst->has_settings = j_hs->u.b;
+            } else if (j_sc != NULL && j_sc->type == MZT_JSON_NUMBER) {
+                dst->has_settings_known = true;
+                dst->has_settings = mzt_json_i64(j_sc, 0) > 0;
+            } else {
+                dst->has_settings_known = false;
+                dst->has_settings = false;
+            }
 
             const mzt_json *j_en = mzt_json_get(e, "enabled");
             if (j_en != NULL && j_en->type == MZT_JSON_BOOL) {
@@ -7714,6 +8099,8 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         strcmp(pr.aux_key, s->ext_route_id) != 0) return true;
     if (pr.kind == REQ_EXT_ACCOUNTS &&
         (pr.aux_id != c->ext_accounts_seq || strcmp(pr.aux_str, s->ext_active_id))) return true;
+    if ((pr.kind == REQ_EXT_SETTINGS_GET || pr.kind == REQ_EXT_SETTINGS_SET) &&
+        (pr.aux_id != c->ext_settings_seq || strcmp(pr.aux_str, c->ext_settings_req_ext) != 0)) return true;
     if ((pr.kind == REQ_EXT_CAT_OPEN || pr.kind == REQ_EXT_CAT_BROWSE ||
          pr.kind == REQ_EXT_CAT_DETAIL || pr.kind == REQ_EXT_CAT_CLOSE) &&
         pr.aux_id != c->ext_request_seq) {
@@ -8044,6 +8431,27 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
                 s->ext_route_id[0] = '\0';
                 s->ext_route_closed_err = true;
             }
+            s->state_version++;
+            return true;
+        }
+        if (pr.kind == REQ_EXT_SETTINGS_GET || pr.kind == REQ_EXT_SETTINGS_SET) {
+            s->ext_settings.loading = false;
+            s->ext_settings.saving = false;
+            s->ext_settings.from_write = (pr.kind == REQ_EXT_SETTINGS_SET);
+            s->ext_settings.last_was_reset = (pr.kind == REQ_EXT_SETTINGS_SET && pr.req_offset != 0);
+            s->ext_settings.has_error = true;
+            bool is_unsup = (pr.kind == REQ_EXT_SETTINGS_GET) &&
+                (strstr(err, "Unknown command") != NULL || strstr(err, "unknown command") != NULL ||
+                 strstr(err, "unsupported") != NULL || strstr(err, "Unsupported") != NULL);
+            s->ext_settings.unsupported = is_unsup;
+            if (pr.kind == REQ_EXT_SETTINGS_GET) {
+                copy_str(s->ext_settings.extension_id, sizeof(s->ext_settings.extension_id), pr.aux_str);
+                s->ext_settings.field_count = 0;
+                s->ext_settings.loaded = false;
+                s->ext_settings.restart_required = false;
+            }
+            copy_str(s->ext_settings.error, sizeof(s->ext_settings.error), err);
+            s->ext_settings.serial++;
             s->state_version++;
             return true;
         }
@@ -8669,6 +9077,12 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         s->ext_manager_notice_is_error = false;
         s->ext_manager_notice_rev++;
         break;
+    case REQ_EXT_SETTINGS_GET:
+        apply_ext_settings_reply(c, &pr, msg, false, false);
+        break;
+    case REQ_EXT_SETTINGS_SET:
+        apply_ext_settings_reply(c, &pr, msg, true, pr.req_offset != 0);
+        break;
     case REQ_RUNTIME_SHUTDOWN:
     case REQ_ACK:
         break;
@@ -9223,6 +9637,13 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.current_navigation = (mzt_track_navigation){0};
     c->st.ext_track_link_pending = false;
     ++c->ext_accounts_seq;
+    ++c->ext_settings_seq;
+    c->ext_settings_req_ext[0] = '\0';
+    {
+        uint64_t next_ser = c->st.ext_settings.serial + 1U;
+        memset(&c->st.ext_settings, 0, sizeof(c->st.ext_settings));
+        c->st.ext_settings.serial = next_ser;
+    }
     mzt_catalogue_reset(&c->catalogue, &c->st);
     c->st.ext_route_closed_err = false;
     c->st.ext_route_open = false;
@@ -14234,6 +14655,149 @@ bool mzt_ipc_ext_vault_lock(mzt_ipc *c) {
     if (c->st.conn != MZT_CONN_CONNECTED) return false;
     return send_json_line_full(c, "{\"command\":\"extension-vault-lock\",\"args\":{}}",
                                REQ_EXT_VAULT_MUTATE, 0, 0, 0, NULL, "Vault locked.");
+}
+
+void mzt_ipc_ext_settings_clear(mzt_ipc *c) {
+    if (c == NULL) return;
+    ++c->ext_settings_seq;
+    c->ext_settings_req_ext[0] = '\0';
+    uint64_t next_ser = c->st.ext_settings.serial + 1U;
+    memset(&c->st.ext_settings, 0, sizeof(c->st.ext_settings));
+    c->st.ext_settings.serial = next_ser;
+    c->st.state_version++;
+}
+
+bool mzt_ipc_ext_settings_get(mzt_ipc *c, const char *extension_id) {
+    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED ||
+        extension_id == NULL || extension_id[0] == '\0') {
+        return false;
+    }
+    char qe[256];
+    if (mzt_json_quote(extension_id, qe, sizeof(qe)) == 0U) return false;
+    char buf[384];
+    int n = snprintf(buf, sizeof(buf),
+                     "{\"command\":\"extension-settings-get\",\"args\":{\"extension_id\":%s}}", qe);
+    if (n <= 0 || (size_t)n >= sizeof(buf)) return false;
+
+    int64_t seq = ++c->ext_settings_seq;
+    copy_str(c->ext_settings_req_ext, sizeof(c->ext_settings_req_ext), extension_id);
+    if (strcmp(c->st.ext_settings.extension_id, extension_id) != 0) {
+        uint64_t next_ser = c->st.ext_settings.serial + 1U;
+        memset(&c->st.ext_settings, 0, sizeof(c->st.ext_settings));
+        copy_str(c->st.ext_settings.extension_id, sizeof(c->st.ext_settings.extension_id), extension_id);
+        c->st.ext_settings.serial = next_ser;
+    }
+    c->st.ext_settings.loading = true;
+    c->st.ext_settings.saving = false;
+    c->st.ext_settings.has_error = false;
+    c->st.ext_settings.unsupported = false;
+    c->st.ext_settings.error[0] = '\0';
+    bool ok = send_json_line_full(c, buf, REQ_EXT_SETTINGS_GET, 0, 0, seq, NULL, extension_id);
+    if (!ok) c->st.ext_settings.loading = false;
+    c->st.state_version++;
+    return ok;
+}
+
+bool mzt_ipc_ext_settings_set(mzt_ipc *c, const char *extension_id,
+                              const char *const *keys,
+                              const mzt_ext_setting_value *values, int count) {
+    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED ||
+        extension_id == NULL || extension_id[0] == '\0' ||
+        keys == NULL || values == NULL || count <= 0 || count > MZT_EXT_SETTINGS_MAX_FIELDS) {
+        return false;
+    }
+    mzt_ext_settings_state *es = &c->st.ext_settings;
+    if (!es->loaded || strcmp(es->extension_id, extension_id) != 0 || es->field_count <= 0) {
+        return false;
+    }
+
+    for (int i = 0; i < count; ++i) {
+        if (!mzt_ext_settings_key_valid(keys[i])) return false;
+        for (int j = 0; j < i; ++j) {
+            if (strcmp(keys[i], keys[j]) == 0) return false;
+        }
+        const mzt_ext_setting_field *f = NULL;
+        for (int fi = 0; fi < es->field_count; ++fi) {
+            if (strcmp(es->fields[fi].key, keys[i]) == 0) {
+                f = &es->fields[fi];
+                break;
+            }
+        }
+        if (f == NULL || values[i].type != f->type) return false;
+        if (f->type == MZT_EXT_SETTING_CHOICE) {
+            if (mzt_ext_settings_find_choice(f, values[i].s) < 0) return false;
+        } else if (f->type == MZT_EXT_SETTING_INT) {
+            if (values[i].i < -9007199254740991LL || values[i].i > 9007199254740991LL) return false;
+            if ((f->has_min && values[i].i < f->min_val) || (f->has_max && values[i].i > f->max_val)) {
+                return false;
+            }
+        } else if (f->type == MZT_EXT_SETTING_TEXT) {
+            if (!mzt_ext_settings_validate_text(f, values[i].s, NULL, 0U)) return false;
+        }
+    }
+
+    mzt_jbuf jb;
+    memset(&jb, 0, sizeof(jb));
+    jbuf_append_raw(&jb, "{\"command\":\"extension-settings-set\",\"args\":{\"extension_id\":");
+    jbuf_append_quoted(&jb, extension_id);
+    jbuf_append_raw(&jb, ",\"values\":{");
+    for (int i = 0; i < count; ++i) {
+        if (i > 0) jbuf_append_raw(&jb, ",");
+        jbuf_append_quoted(&jb, keys[i]);
+        jbuf_append_raw(&jb, ":");
+        if (values[i].type == MZT_EXT_SETTING_BOOL) {
+            jbuf_append_raw(&jb, values[i].b ? "true" : "false");
+        } else if (values[i].type == MZT_EXT_SETTING_INT) {
+            char nbuf[48];
+            snprintf(nbuf, sizeof(nbuf), "%lld", (long long)values[i].i);
+            jbuf_append_raw(&jb, nbuf);
+        } else {
+            jbuf_append_quoted(&jb, values[i].s);
+        }
+    }
+    jbuf_append_raw(&jb, "}}}");
+
+    int64_t seq = ++c->ext_settings_seq;
+    copy_str(c->ext_settings_req_ext, sizeof(c->ext_settings_req_ext), extension_id);
+    es->saving = true;
+    es->loading = false;
+    es->has_error = false;
+    es->unsupported = false;
+    es->error[0] = '\0';
+    bool ok = !jb.failed && send_json_line_full(c, jb.data, REQ_EXT_SETTINGS_SET, 0, 0, seq, NULL, extension_id);
+    jbuf_free(&jb);
+    if (!ok) es->saving = false;
+    c->st.state_version++;
+    return ok;
+}
+
+bool mzt_ipc_ext_settings_reset(mzt_ipc *c, const char *extension_id) {
+    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED ||
+        extension_id == NULL || extension_id[0] == '\0') {
+        return false;
+    }
+    mzt_ext_settings_state *es = &c->st.ext_settings;
+    if (!es->loaded || strcmp(es->extension_id, extension_id) != 0 || es->field_count <= 0) {
+        return false;
+    }
+    char qe[256];
+    if (mzt_json_quote(extension_id, qe, sizeof(qe)) == 0U) return false;
+    char buf[384];
+    int n = snprintf(buf, sizeof(buf),
+                     "{\"command\":\"extension-settings-set\",\"args\":{\"extension_id\":%s,\"reset\":true}}", qe);
+    if (n <= 0 || (size_t)n >= sizeof(buf)) return false;
+
+    int64_t seq = ++c->ext_settings_seq;
+    copy_str(c->ext_settings_req_ext, sizeof(c->ext_settings_req_ext), extension_id);
+    es->saving = true;
+    es->loading = false;
+    es->has_error = false;
+    es->unsupported = false;
+    es->error[0] = '\0';
+    bool ok = send_json_line_full(c, buf, REQ_EXT_SETTINGS_SET, 1, 0, seq, NULL, extension_id);
+    if (!ok) es->saving = false;
+    c->st.state_version++;
+    return ok;
 }
 
 /* ==================== Slice 5: Real Scrobblers & Qt Dialogs RPCs ==================== */

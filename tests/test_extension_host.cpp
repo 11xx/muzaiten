@@ -1434,6 +1434,10 @@ void ExtensionHostTest::manifestSettingsValidation()
         QJsonObject{{QStringLiteral("key"), QStringLiteral("flag")}, {QStringLiteral("type"), QStringLiteral("bool")},
                     {QStringLiteral("label"), QString(81, QLatin1Char('a'))}, {QStringLiteral("default"), true}},
     });
+    expectBad("label > 80 UTF-8 bytes", QJsonArray{
+        QJsonObject{{QStringLiteral("key"), QStringLiteral("flag")}, {QStringLiteral("type"), QStringLiteral("bool")},
+                    {QStringLiteral("label"), QString(27, QChar(0x754c))}, {QStringLiteral("default"), true}},
+    });
     expectBad("description > 240", QJsonArray{
         QJsonObject{{QStringLiteral("key"), QStringLiteral("flag")}, {QStringLiteral("type"), QStringLiteral("bool")},
                     {QStringLiteral("label"), QStringLiteral("Flag")},

@@ -40,8 +40,8 @@ namespace ExtensionSettings {
 
 inline constexpr qsizetype kMaxFields = 24;
 inline constexpr qsizetype kKeyMaxLength = 48;
-inline constexpr qsizetype kLabelMaxChars = 80;
-inline constexpr qsizetype kDescriptionMaxChars = 240;
+inline constexpr qsizetype kLabelMaxBytes = 80;
+inline constexpr qsizetype kDescriptionMaxBytes = 240;
 inline constexpr qsizetype kChoiceMaxOptions = 24;
 inline constexpr qsizetype kChoiceIdMaxLength = 64;
 inline constexpr int kTextMaxBytes = 256;

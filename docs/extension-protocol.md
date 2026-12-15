@@ -1171,7 +1171,7 @@ Each entry in `settings` is an object with `key`, `type`, `label`, optional
 - `bool`: boolean `default`.
 - `choice`: `options` array of 1 to 24 objects `{id, label}` with unique option
   identifiers matching `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` (at most 64 bytes) and
-  non-empty single-line labels (at most 80 characters); `default` must match a
+  non-empty single-line labels (at most 80 UTF-8 bytes); `default` must match a
   declared option `id`.
 - `int`: signed 32-bit integer `min` and `max` (`min <= max`), optional positive
   integer `step` (default `1`), and integer `default` within `[min, max]` aligned
@@ -1184,8 +1184,8 @@ Each entry in `settings` is an object with `key`, `type`, `label`, optional
 | --- | --- |
 | Declared settings per extension | At most 24 |
 | Setting `key` | 1 to 48 ASCII characters (`[A-Za-z0-9_-]`), unique per extension |
-| `label` / choice option `label` | Non-empty single-line plain text, at most 80 characters |
-| `description` | Optional single-line plain text, at most 240 characters |
+| `label` / choice option `label` | Non-empty single-line plain text, at most 80 UTF-8 bytes |
+| `description` | Optional single-line plain text, at most 240 UTF-8 bytes |
 | `choice` options | 1 to 24 entries; option `id` at most 64 bytes |
 | `text` value | Single-line plain text, at most `max_length` (ceiling 256) UTF-8 bytes |
 

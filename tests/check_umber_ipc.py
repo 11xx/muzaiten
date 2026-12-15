@@ -255,6 +255,7 @@ def run_demo_and_capture_checks(umber_bin: Path, root: Path, env: dict[str, str]
         "unrated_stars_ok",
         "text_sharpness_hidpi_ok",
         "error_toast_persist_ok",
+        "ext_manager_preferences_ok",
     ):
         assert layout_data.get(req_key) is True, f"Expected {req_key}=true in LAYOUT_SMOKE_JSON: {layout_data}"
     assert "startup:" in res_jxl.stderr and "optics=(gamma=1.60,contrast=0.35)" in res_jxl.stderr, (

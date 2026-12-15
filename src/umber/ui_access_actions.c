@@ -130,6 +130,13 @@ static p6_text_input *editor(mzt_ui *ui, const char *id, int *filter) {
         if (!strcmp(id, "library/album-filter")) { *filter = 1; return &ui->filter_albums_input; }
         if (!strcmp(id, "library/track-filter")) { *filter = 2; return &ui->filter_tracks_input; }
     }
+    if (ui->active_sheet == MZT_SHEET_AUTH && ui->ext_mgr_prefs_open &&
+        ui->ext_mgr_prefs_focus_field >= 0 && ui->ext_prefs_input.focused) {
+        char name[96];
+        snprintf(name, sizeof(name), "extensions-manager/control[%d,%d,%d]",
+                 (int)MZT_MGR_HIT_PREF_TEXT, ui->ext_mgr_selected, ui->ext_mgr_prefs_focus_field);
+        if (!strcmp(id, name)) return &ui->ext_prefs_input;
+    }
     if (ui->dlg.active != MZT_DLG_NONE) {
         for (int i = 0; i < 3; ++i) {
             char name[64];
