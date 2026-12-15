@@ -74,7 +74,6 @@ enum {
     DACT_AUDIO_READAHEAD_DEC,
     DACT_AUDIO_READAHEAD_INC,
     DACT_AUDIO_READAHEAD_INFO,
-    DACT_AUDIO_APPLY,
 
     /* 3. Track Properties */
     DACT_PROPS_STAR_RATE,
@@ -828,6 +827,9 @@ void mzt_dialogs_close(mzt_ui *ui, SDL_Window *win) {
     mzt_smooth_cancel(&ui->dlg.combo.smooth);
     ui->dlg.combo.open = false;
     ui->dlg.pb_info_tooltip_open = false;
+    ui->dlg.audio_sync_pending = false;
+    ui->dlg.audio_error_refresh = false;
+    ui->dlg.audio_combo_count = 0;
     ui->dlg.rebinding_idx = -1;
     ui->dlg.kb_capturing = false;
     ui->dlg.kb_chord = false;
@@ -873,41 +875,39 @@ static void stop_show_value(mzt_dialog_state *d) {
         (void)p6_text_input_set_text(&d->inputs[0], text);
 }
 
+static void dlg_audio_sync_from_ipc(mzt_dialog_state *d, const mzt_audio_profile *ap) {
+    cat_copy(d->audio_device_id, sizeof(d->audio_device_id), ap->device_id);
+    d->audio_exclusive = ap->exclusive_mode;
+    d->audio_shared_sink_idx = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (strcasecmp(ap->shared_sink, SHARED_SINK_KEYS[i]) == 0) {
+            d->audio_shared_sink_idx = i;
+            break;
+        }
+    }
+    cat_copy(d->audio_shared_endpoint, sizeof(d->audio_shared_endpoint), ap->shared_endpoint);
+    d->audio_shared_fallback = ap->shared_endpoint_fallback;
+    d->audio_software_volume = ap->shared_software_volume;
+    d->audio_allow_resample = ap->shared_allow_resample;
+    d->audio_release_on_pause = ap->shared_release_sink_on_pause;
+    if (ap->direct_device_id[0] != '\0') {
+        cat_copy(d->audio_direct_device, sizeof(d->audio_direct_device), ap->direct_device_id);
+    } else if (ap->direct_device[0] != '\0') {
+        cat_copy(d->audio_direct_device, sizeof(d->audio_direct_device), ap->direct_device);
+    } else {
+        d->audio_direct_device[0] = '\0';
+    }
+    d->audio_auto_release = ap->auto_release_exclusive;
+    d->audio_auto_release_sec = ap->auto_release_timeout_sec >= 1 ? ap->auto_release_timeout_sec : 15;
+    d->audio_read_ahead_mb = ap->read_ahead_mb >= 0 ? ap->read_ahead_mb : 0;
+    d->audio_gapless = ap->gapless;
+}
+
 static void dlg_sync_drafts_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *st) {
     if (d == NULL || st == NULL) return;
-    if (d->active == MZT_DLG_PLAYBACK_PROFILE && st->audio_profile.loaded && !d->audio_draft_dirty) {
-        const mzt_audio_profile *ap = &st->audio_profile;
-        cat_copy(d->audio_device_id, sizeof(d->audio_device_id), ap->device_id);
-        d->audio_exclusive = ap->exclusive_mode;
-        d->audio_shared_sink_idx = 0;
-        for (int i = 0; i < 4; ++i) {
-            if (strcasecmp(ap->shared_sink, SHARED_SINK_KEYS[i]) == 0) {
-                d->audio_shared_sink_idx = i;
-                break;
-            }
-        }
-        cat_copy(d->audio_shared_endpoint, sizeof(d->audio_shared_endpoint), ap->shared_endpoint);
-        d->audio_shared_fallback = ap->shared_endpoint_fallback;
-        d->audio_software_volume = ap->shared_software_volume;
-        d->audio_allow_resample = ap->shared_allow_resample;
-        d->audio_release_on_pause = ap->shared_release_sink_on_pause;
-        if (ap->direct_device_id[0] != '\0') {
-            cat_copy(d->audio_direct_device, sizeof(d->audio_direct_device), ap->direct_device_id);
-        } else if (ap->direct_device[0] != '\0') {
-            cat_copy(d->audio_direct_device, sizeof(d->audio_direct_device), ap->direct_device);
-        } else {
-            d->audio_direct_device[0] = '\0';
-            for (size_t i = 0U; i < ap->device_count; ++i) {
-                if (ap->devices[i].is_direct) {
-                    cat_copy(d->audio_direct_device, sizeof(d->audio_direct_device), ap->devices[i].id);
-                    break;
-                }
-            }
-        }
-        d->audio_auto_release = ap->auto_release_exclusive;
-        d->audio_auto_release_sec = ap->auto_release_timeout_sec >= 1 ? ap->auto_release_timeout_sec : 15;
-        d->audio_read_ahead_mb = ap->read_ahead_mb >= 0 ? ap->read_ahead_mb : 0;
-        d->audio_gapless = ap->gapless;
+    if (d->active == MZT_DLG_PLAYBACK_PROFILE && st->audio_profile.loaded &&
+        !d->audio_draft_dirty && !d->audio_sync_pending) {
+        dlg_audio_sync_from_ipc(d, &st->audio_profile);
     }
     if (d->active == MZT_DLG_STOP_AFTER && !d->stop_after_dirty && !d->inputs[0].preedit_len) {
         d->stop_after_mode_idx = 3;
@@ -1046,6 +1046,9 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     d->notice_is_error = false;
     d->rebinding_idx = -1;
     d->audio_draft_dirty = false;
+    d->audio_sync_pending = false;
+    d->audio_error_refresh = false;
+    d->audio_combo_count = 0;
     d->workflow_ipc = ipc;
     d->workflow_serial = 0U;
     d->annotation_serial = 0U;
@@ -1097,7 +1100,12 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
         if (ipc != NULL) (void)mzt_ipc_library_roots_list(ipc);
         break;
     case MZT_DLG_PLAYBACK_PROFILE:
-        if (ipc != NULL) (void)mzt_ipc_audio_profile_status(ipc);
+        if (st != NULL && st->audio_profile.loaded) {
+            dlg_audio_sync_from_ipc(d, &st->audio_profile);
+        }
+        if (ipc != NULL) {
+            (void)mzt_ipc_audio_profile_status(ipc);
+        }
         break;
     case MZT_DLG_ANNOTATION_DETAILS:
         if (mzt_ipc_has_active_track(st)) {
@@ -1873,6 +1881,10 @@ bool mzt_dialogs_tick(mzt_ui *ui, double now_ms) {
     if (ui == NULL || ui->dlg.active == MZT_DLG_NONE) return false;
     mzt_dialog_state *d = &ui->dlg;
     const mzt_ipc_state *st = d->workflow_ipc != NULL ? mzt_ipc_get_state(d->workflow_ipc) : NULL;
+    if (d->active == MZT_DLG_PLAYBACK_PROFILE && d->audio_error_refresh && d->workflow_ipc != NULL) {
+        d->audio_error_refresh = false;
+        (void)mzt_ipc_audio_profile_status(d->workflow_ipc);
+    }
     if (d->workflow_serial && st != NULL) {
         const mzt_workflow_reply *reply = &st->workflows[MZT_WORKFLOW_ACTION];
         if (reply->serial == d->workflow_serial && !reply->pending) {
@@ -4689,6 +4701,155 @@ static dlg_audio_palette dlg_audio_palette_make(const mzt_theme *th) {
     };
 }
 
+typedef struct dlg_audio_prefs {
+    bool exclusive;
+    int shared_sink_idx;
+    char shared_endpoint[128];
+    bool shared_fallback;
+    bool software_volume;
+    bool allow_resample;
+    bool release_on_pause;
+    char direct_device[128];
+    bool auto_release;
+    int auto_release_sec;
+    int read_ahead_mb;
+} dlg_audio_prefs;
+
+static dlg_audio_prefs dlg_audio_snapshot_dialog(const mzt_dialog_state *d) {
+    dlg_audio_prefs p = {
+        .exclusive = d->audio_exclusive,
+        .shared_sink_idx = d->audio_shared_sink_idx,
+        .shared_fallback = d->audio_shared_fallback,
+        .software_volume = d->audio_software_volume,
+        .allow_resample = d->audio_allow_resample,
+        .release_on_pause = d->audio_release_on_pause,
+        .auto_release = d->audio_auto_release,
+        .auto_release_sec = d->audio_auto_release_sec,
+        .read_ahead_mb = d->audio_read_ahead_mb,
+    };
+    cat_copy(p.shared_endpoint, sizeof(p.shared_endpoint), d->audio_shared_endpoint);
+    cat_copy(p.direct_device, sizeof(p.direct_device), d->audio_direct_device);
+    return p;
+}
+
+static void dlg_audio_store_dialog(mzt_dialog_state *d, const dlg_audio_prefs *p) {
+    d->audio_exclusive = p->exclusive;
+    d->audio_shared_sink_idx = p->shared_sink_idx;
+    cat_copy(d->audio_shared_endpoint, sizeof(d->audio_shared_endpoint), p->shared_endpoint);
+    d->audio_shared_fallback = p->shared_fallback;
+    d->audio_software_volume = p->software_volume;
+    d->audio_allow_resample = p->allow_resample;
+    d->audio_release_on_pause = p->release_on_pause;
+    cat_copy(d->audio_direct_device, sizeof(d->audio_direct_device), p->direct_device);
+    d->audio_auto_release = p->auto_release;
+    d->audio_auto_release_sec = p->auto_release_sec;
+    d->audio_read_ahead_mb = p->read_ahead_mb;
+}
+
+static bool dlg_audio_ep_equal(const char *a, const char *b) {
+    bool a_def = (a == NULL || a[0] == '\0' || strcmp(a, "default") == 0);
+    bool b_def = (b == NULL || b[0] == '\0' || strcmp(b, "default") == 0);
+    if (a_def && b_def) {
+        return true;
+    }
+    if (a_def != b_def) {
+        return false;
+    }
+    return strcmp(a, b) == 0;
+}
+
+static bool dlg_audio_prefs_equal(const dlg_audio_prefs *a, const dlg_audio_prefs *b) {
+    return a->exclusive == b->exclusive &&
+           a->shared_sink_idx == b->shared_sink_idx &&
+           dlg_audio_ep_equal(a->shared_endpoint, b->shared_endpoint) &&
+           a->shared_fallback == b->shared_fallback &&
+           a->software_volume == b->software_volume &&
+           a->allow_resample == b->allow_resample &&
+           a->release_on_pause == b->release_on_pause &&
+           strcmp(a->direct_device, b->direct_device) == 0 &&
+           a->auto_release == b->auto_release &&
+           a->auto_release_sec == b->auto_release_sec &&
+           a->read_ahead_mb == b->read_ahead_mb;
+}
+
+static bool dlg_audio_validate_combo_device(const mzt_dialog_state *d, const mzt_audio_profile *ap,
+                                            int idx, bool expect_direct,
+                                            const mzt_audio_device **out_dev) {
+    if (d == NULL || ap == NULL || idx < 0 || (size_t)idx >= ap->device_count) {
+        return false;
+    }
+    const mzt_audio_device *dev = &ap->devices[idx];
+    if (dev->is_direct != expect_direct) {
+        return false;
+    }
+    if (expect_direct && dev->id[0] == '\0' && dev->hw_path[0] == '\0') {
+        return false;
+    }
+    if (d->audio_combo_count > 0) {
+        bool found = false;
+        for (int i = 0; i < d->audio_combo_count; ++i) {
+            if (d->audio_combo_indices[i] == idx) {
+                found = (strcmp(dev->id, d->audio_combo_ids[i]) == 0 &&
+                         strcmp(dev->hw_path, d->audio_combo_paths[i]) == 0);
+                break;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    if (out_dev != NULL) {
+        *out_dev = dev;
+    }
+    return true;
+}
+
+static bool dlg_audio_commit_live(mzt_ui *ui, mzt_ipc *ipc, const dlg_audio_prefs *next) {
+    mzt_dialog_state *d = &ui->dlg;
+    dlg_audio_prefs prev = dlg_audio_snapshot_dialog(d);
+    if (dlg_audio_prefs_equal(&prev, next)) {
+        return false;
+    }
+    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    if (ipc == NULL || st == NULL) {
+        cat_copy(d->notice, sizeof(d->notice), "Could not update playback profile.");
+        d->notice_is_error = true;
+        return false;
+    }
+    if (!st->audio_profile.loaded) {
+        cat_copy(d->notice, sizeof(d->notice), "Playback profile is still loading.");
+        d->notice_is_error = false;
+        return false;
+    }
+    d->notice_seen_rev = st->dialog_notice_rev;
+    bool sent = mzt_ipc_audio_profile_set_full(
+        ipc, next->exclusive,
+        SHARED_SINK_KEYS[next->shared_sink_idx % 4],
+        next->shared_endpoint,
+        next->shared_fallback,
+        next->software_volume,
+        next->allow_resample,
+        next->release_on_pause,
+        next->direct_device,
+        next->auto_release,
+        next->auto_release_sec,
+        next->read_ahead_mb);
+    if (!sent) {
+        dlg_audio_store_dialog(d, &prev);
+        d->audio_sync_pending = true;
+        cat_copy(d->notice, sizeof(d->notice), "Could not update playback profile.");
+        d->notice_is_error = true;
+        return false;
+    }
+    dlg_audio_store_dialog(d, next);
+    d->audio_draft_dirty = false;
+    d->audio_sync_pending = (st->conn == MZT_CONN_CONNECTED);
+    d->audio_error_refresh = false;
+    d->notice[0] = '\0';
+    d->notice_is_error = false;
+    return true;
+}
+
 static bool dlg_audio_device_matches(const char *wanted, const mzt_audio_device *dev) {
     if (wanted == NULL || wanted[0] == '\0' || dev == NULL) {
         return false;
@@ -5379,9 +5540,10 @@ static float dlg_audio_emit_body(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t 
 
     if (d->audio_exclusive) {
         float tip_h = 0.0f;
-        dlg_emit_wrapped_2lines(ui, (*elem_io)++, bx + 2.0f, y, bw - 4.0f,
-                                "Device actions take effect immediately. Apply saves your playback preferences.",
-                                STYLE_CAPTION, th->text_secondary, 15.0f, bclip, &tip_h);
+        dlg_emit_wrapped_2lines(
+            ui, (*elem_io)++, bx + 2.0f, y, bw - 4.0f,
+            "Playback settings apply immediately. Take over and Release change PipeWire device ownership.",
+            STYLE_CAPTION, th->text_secondary, 15.0f, bclip, &tip_h);
         y += tip_h + 6.0f;
     }
 
@@ -6493,6 +6655,10 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             d->notice_seen_rev = ipc->dialog_notice_rev;
             d->notice[0] = '\0';
             d->notice_is_error = false;
+            if (d->active == MZT_DLG_PLAYBACK_PROFILE && ipc->dialog_notice_is_error) {
+                d->audio_sync_pending = false;
+                d->audio_error_refresh = true;
+            }
         }
         dlg_sync_drafts_from_ipc(d, ipc);
     }
@@ -7777,8 +7943,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         break;
     }
     case MZT_DLG_PLAYBACK_PROFILE:
-        dlg_footer_emit_pair_right(ui, &fb, &elem, "Cancel", DLG_BTN_SECONDARY,
-                                   "Apply", DLG_BTN_PRIMARY, true, DACT_AUDIO_APPLY, 0, 0);
+        dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
         break;
     case MZT_DLG_STOP_AFTER: {
         const int midx = (d->stop_after_mode_idx >= 0 && d->stop_after_mode_idx < 6)
@@ -8188,6 +8353,7 @@ static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state
         const mzt_audio_profile *ap = st != NULL ? &st->audio_profile : NULL;
         int n = 0;
         bool matched = false;
+        d->audio_combo_count = 0;
         if (ap != NULL) {
             for (size_t i = 0U; i < ap->device_count && n < MZT_DLG_COMBO_MAX; ++i) {
                 if (ap->devices[i].is_direct) {
@@ -8196,6 +8362,12 @@ static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state
                 bool is_sys = ap->devices[i].is_default || strcmp(ap->devices[i].id, "default") == 0;
                 cat_copy(d->combo.labels[n], sizeof(d->combo.labels[n]), is_sys ? "System managed" : ap->devices[i].name);
                 d->combo.values[n] = (int)i;
+                d->audio_combo_indices[d->audio_combo_count] = (int)i;
+                cat_copy(d->audio_combo_ids[d->audio_combo_count],
+                         sizeof(d->audio_combo_ids[0]), ap->devices[i].id);
+                cat_copy(d->audio_combo_paths[d->audio_combo_count],
+                         sizeof(d->audio_combo_paths[0]), ap->devices[i].hw_path);
+                d->audio_combo_count++;
                 bool sel = is_sys ? (d->audio_shared_endpoint[0] == '\0' || strcmp(d->audio_shared_endpoint, "default") == 0)
                                   : (strcmp(d->audio_shared_endpoint, ap->devices[i].id) == 0);
                 if (sel) {
@@ -8225,6 +8397,7 @@ static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state
         const mzt_audio_profile *ap = st != NULL ? &st->audio_profile : NULL;
         int n = 0;
         bool matched = false;
+        d->audio_combo_count = 0;
         if (ap != NULL) {
             for (size_t i = 0U; i < ap->device_count && n < MZT_DLG_COMBO_MAX; ++i) {
                 if (!ap->devices[i].is_direct) {
@@ -8239,6 +8412,12 @@ static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state
                     (void)snprintf(d->combo.labels[n], sizeof(d->combo.labels[n]), "%s%s", name, suffix);
                 }
                 d->combo.values[n] = (int)i;
+                d->audio_combo_indices[d->audio_combo_count] = (int)i;
+                cat_copy(d->audio_combo_ids[d->audio_combo_count],
+                         sizeof(d->audio_combo_ids[0]), ap->devices[i].id);
+                cat_copy(d->audio_combo_paths[d->audio_combo_count],
+                         sizeof(d->audio_combo_paths[0]), ap->devices[i].hw_path);
+                d->audio_combo_count++;
                 if (dlg_audio_device_matches(d->audio_direct_device, &ap->devices[i])) {
                     d->combo.selected_idx = n;
                     matched = true;
@@ -9347,68 +9526,127 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
 
     /* 2. Playback Profile */
-    case DACT_AUDIO_MODE_SHARED:
-        d->audio_exclusive = false;
-        d->audio_draft_dirty = true;
+    case DACT_AUDIO_MODE_SHARED: {
         d->pb_info_tooltip_open = false;
+        dlg_audio_prefs next = dlg_audio_snapshot_dialog(d);
+        next.exclusive = false;
+        (void)dlg_audio_commit_live(ui, ipc, &next);
         return true;
-    case DACT_AUDIO_MODE_BITPERFECT:
-        d->audio_exclusive = true;
-        d->audio_draft_dirty = true;
+    }
+    case DACT_AUDIO_MODE_BITPERFECT: {
         d->pb_info_tooltip_open = false;
+        dlg_audio_prefs next = dlg_audio_snapshot_dialog(d);
+        next.exclusive = true;
+        if (next.direct_device[0] == '\0' && st != NULL) {
+            const mzt_audio_device *dev = dlg_audio_find_present_direct(d, &st->audio_profile, NULL);
+            if (dev != NULL) {
+                cat_copy(next.direct_device, sizeof(next.direct_device),
+                         dev->id[0] != '\0' ? dev->id : dev->hw_path);
+            }
+        }
+        (void)dlg_audio_commit_live(ui, ipc, &next);
         return true;
+    }
     case DACT_AUDIO_SINK_SEL:
         if (h->index >= 0 && h->index < 4) {
-            d->audio_shared_sink_idx = h->index;
-            d->audio_exclusive = false;
-            d->audio_draft_dirty = true;
+            dlg_audio_prefs next = dlg_audio_snapshot_dialog(d);
+            next.shared_sink_idx = h->index;
+            next.exclusive = false;
+            (void)dlg_audio_commit_live(ui, ipc, &next);
         }
         return true;
-    case DACT_AUDIO_SHARED_EP_SEL:
+    case DACT_AUDIO_SHARED_EP_SEL: {
         if (h->index == -2) {
-            d->audio_exclusive = false;
+            d->audio_combo_count = 0;
+            dlg_audio_prefs next = dlg_audio_snapshot_dialog(d);
+            next.exclusive = false;
+            (void)dlg_audio_commit_live(ui, ipc, &next);
             return true;
         }
-        if (st != NULL && h->index >= 0 && (size_t)h->index < st->audio_profile.device_count) {
-            const mzt_audio_device *dev = &st->audio_profile.devices[h->index];
-            if (dev->is_default || strcmp(dev->id, "default") == 0) {
-                d->audio_shared_endpoint[0] = '\0';
-            } else {
-                cat_copy(d->audio_shared_endpoint, sizeof(d->audio_shared_endpoint), dev->id);
-            }
-            d->audio_exclusive = false;
-            d->audio_draft_dirty = true;
-        }
-        return true;
-    case DACT_AUDIO_SHARED_FALLBACK:
-        d->audio_shared_fallback = !d->audio_shared_fallback;
-        d->audio_draft_dirty = true;
-        return true;
-    case DACT_AUDIO_SW_VOL:
-        d->audio_software_volume = !d->audio_software_volume;
-        d->audio_draft_dirty = true;
-        return true;
-    case DACT_AUDIO_ALLOW_RESAMPLE:
-        d->audio_allow_resample = !d->audio_allow_resample;
-        d->audio_draft_dirty = true;
-        return true;
-    case DACT_AUDIO_RELEASE_ON_PAUSE:
-        d->audio_release_on_pause = !d->audio_release_on_pause;
-        d->audio_draft_dirty = true;
-        return true;
-    case DACT_AUDIO_DIRECT_DEV_SEL:
-        if (h->index == -2) {
-            d->audio_exclusive = true;
+        if (h->index == -1) {
+            d->audio_combo_count = 0;
+            dlg_audio_prefs next = dlg_audio_snapshot_dialog(d);
+            next.shared_endpoint[0] = '\0';
+            next.exclusive = false;
+            (void)dlg_audio_commit_live(ui, ipc, &next);
             return true;
         }
-        if (st != NULL && h->index >= 0 && (size_t)h->index < st->audio_profile.device_count) {
-            const mzt_audio_device *dev = &st->audio_profile.devices[h->index];
-            const char *dev_id = dev->id[0] != '\0' ? dev->id : dev->hw_path;
-            cat_copy(d->audio_direct_device, sizeof(d->audio_direct_device), dev_id);
-            d->audio_exclusive = true;
-            d->audio_draft_dirty = true;
+        const mzt_audio_profile *ap = st != NULL ? &st->audio_profile : NULL;
+        const mzt_audio_device *dev = NULL;
+        bool valid = dlg_audio_validate_combo_device(d, ap, h->index, false, &dev);
+        d->audio_combo_count = 0;
+        if (!valid) {
+            cat_copy(d->notice, sizeof(d->notice), "Output devices changed. Check the device and try again.");
+            d->notice_is_error = true;
+            return true;
         }
+        dlg_audio_prefs next = dlg_audio_snapshot_dialog(d);
+        if (dev->is_default || strcmp(dev->id, "default") == 0) {
+            next.shared_endpoint[0] = '\0';
+        } else {
+            cat_copy(next.shared_endpoint, sizeof(next.shared_endpoint), dev->id);
+        }
+        next.exclusive = false;
+        (void)dlg_audio_commit_live(ui, ipc, &next);
         return true;
+    }
+    case DACT_AUDIO_SHARED_FALLBACK: {
+        const mzt_audio_profile *ap = st != NULL ? &st->audio_profile : NULL;
+        dlg_audio_resolved res;
+        dlg_audio_resolve(ui, d, ap, &res);
+        if (!res.has_named_ep) {
+            return true;
+        }
+        dlg_audio_prefs next = dlg_audio_snapshot_dialog(d);
+        next.shared_fallback = !next.shared_fallback;
+        (void)dlg_audio_commit_live(ui, ipc, &next);
+        return true;
+    }
+    case DACT_AUDIO_SW_VOL: {
+        dlg_audio_prefs next = dlg_audio_snapshot_dialog(d);
+        next.software_volume = !next.software_volume;
+        (void)dlg_audio_commit_live(ui, ipc, &next);
+        return true;
+    }
+    case DACT_AUDIO_ALLOW_RESAMPLE: {
+        dlg_audio_prefs next = dlg_audio_snapshot_dialog(d);
+        next.allow_resample = !next.allow_resample;
+        (void)dlg_audio_commit_live(ui, ipc, &next);
+        return true;
+    }
+    case DACT_AUDIO_RELEASE_ON_PAUSE: {
+        dlg_audio_prefs next = dlg_audio_snapshot_dialog(d);
+        next.release_on_pause = !next.release_on_pause;
+        (void)dlg_audio_commit_live(ui, ipc, &next);
+        return true;
+    }
+    case DACT_AUDIO_DIRECT_DEV_SEL: {
+        if (h->index == -2) {
+            d->audio_combo_count = 0;
+            dlg_audio_prefs next = dlg_audio_snapshot_dialog(d);
+            next.exclusive = true;
+            (void)dlg_audio_commit_live(ui, ipc, &next);
+            return true;
+        }
+        const mzt_audio_profile *ap = st != NULL ? &st->audio_profile : NULL;
+        const mzt_audio_device *dev = NULL;
+        bool valid = dlg_audio_validate_combo_device(d, ap, h->index, true, &dev);
+        d->audio_combo_count = 0;
+        if (!valid) {
+            cat_copy(d->notice, sizeof(d->notice), "Output devices changed. Check the device and try again.");
+            d->notice_is_error = true;
+            return true;
+        }
+        if (d->audio_exclusive && dlg_audio_device_matches(d->audio_direct_device, dev)) {
+            return true;
+        }
+        const char *dev_id = dev->id[0] != '\0' ? dev->id : dev->hw_path;
+        dlg_audio_prefs next = dlg_audio_snapshot_dialog(d);
+        cat_copy(next.direct_device, sizeof(next.direct_device), dev_id);
+        next.exclusive = true;
+        (void)dlg_audio_commit_live(ui, ipc, &next);
+        return true;
+    }
     case DACT_AUDIO_DIRECT_TAKEOVER: {
         const mzt_audio_profile *ap = st != NULL ? &st->audio_profile : NULL;
         if (ipc == NULL || ap == NULL) {
@@ -9428,57 +9666,68 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
             return true;
         }
         const char *dev_id = dev->id[0] ? dev->id : dev->hw_path;
+        d->notice_seen_rev = st->dialog_notice_rev;
         bool sent = h->index ? mzt_ipc_audio_device_takeover(ipc, dev_id) : mzt_ipc_audio_device_release(ipc, dev_id);
-        cat_copy(d->notice, sizeof(d->notice), !sent ? "Could not send the device request." :
-                 h->index ? "Requesting device takeover from PipeWire..." : "Releasing device back to PipeWire...");
-        d->notice_is_error = !sent;
+        if (sent && st->conn != MZT_CONN_CONNECTED) {
+            d->notice[0] = '\0';
+            d->notice_is_error = false;
+        } else {
+            cat_copy(d->notice, sizeof(d->notice), !sent ? "Could not send the device request." :
+                     h->index ? "Requesting device takeover from PipeWire..." : "Releasing device back to PipeWire...");
+            d->notice_is_error = !sent;
+        }
         return true;
     }
-    case DACT_AUDIO_AUTO_RELEASE:
-        d->audio_auto_release = !d->audio_auto_release;
-        d->audio_draft_dirty = true;
+    case DACT_AUDIO_AUTO_RELEASE: {
+        dlg_audio_prefs next = dlg_audio_snapshot_dialog(d);
+        next.auto_release = !next.auto_release;
+        (void)dlg_audio_commit_live(ui, ipc, &next);
         return true;
-    case DACT_AUDIO_AUTO_REL_DEC:
-        d->audio_auto_release_sec -= (d->audio_auto_release_sec > 10 ? 5 : 1);
-        if (d->audio_auto_release_sec < 1) d->audio_auto_release_sec = 1;
-        d->audio_draft_dirty = true;
+    }
+    case DACT_AUDIO_AUTO_REL_DEC: {
+        if (!d->audio_auto_release) {
+            return true;
+        }
+        dlg_audio_prefs next = dlg_audio_snapshot_dialog(d);
+        next.auto_release_sec -= (next.auto_release_sec > 10 ? 5 : 1);
+        if (next.auto_release_sec < 1) {
+            next.auto_release_sec = 1;
+        }
+        (void)dlg_audio_commit_live(ui, ipc, &next);
         return true;
-    case DACT_AUDIO_AUTO_REL_INC:
-        d->audio_auto_release_sec += (d->audio_auto_release_sec >= 10 ? 5 : 1);
-        if (d->audio_auto_release_sec > 600) d->audio_auto_release_sec = 600;
-        d->audio_draft_dirty = true;
+    }
+    case DACT_AUDIO_AUTO_REL_INC: {
+        if (!d->audio_auto_release) {
+            return true;
+        }
+        dlg_audio_prefs next = dlg_audio_snapshot_dialog(d);
+        next.auto_release_sec += (next.auto_release_sec >= 10 ? 5 : 1);
+        if (next.auto_release_sec > 600) {
+            next.auto_release_sec = 600;
+        }
+        (void)dlg_audio_commit_live(ui, ipc, &next);
         return true;
-    case DACT_AUDIO_READAHEAD_DEC:
-        d->audio_read_ahead_mb -= 16;
-        if (d->audio_read_ahead_mb < 0) d->audio_read_ahead_mb = 0;
-        d->audio_draft_dirty = true;
+    }
+    case DACT_AUDIO_READAHEAD_DEC: {
+        dlg_audio_prefs next = dlg_audio_snapshot_dialog(d);
+        next.read_ahead_mb -= 16;
+        if (next.read_ahead_mb < 0) {
+            next.read_ahead_mb = 0;
+        }
+        (void)dlg_audio_commit_live(ui, ipc, &next);
         return true;
-    case DACT_AUDIO_READAHEAD_INC:
-        d->audio_read_ahead_mb += 16;
-        if (d->audio_read_ahead_mb > 1024) d->audio_read_ahead_mb = 1024;
-        d->audio_draft_dirty = true;
+    }
+    case DACT_AUDIO_READAHEAD_INC: {
+        dlg_audio_prefs next = dlg_audio_snapshot_dialog(d);
+        next.read_ahead_mb += 16;
+        if (next.read_ahead_mb > 1024) {
+            next.read_ahead_mb = 1024;
+        }
+        (void)dlg_audio_commit_live(ui, ipc, &next);
         return true;
+    }
     case DACT_AUDIO_READAHEAD_INFO:
         d->pb_info_tooltip_open = !d->pb_info_tooltip_open;
-        return true;
-    case DACT_AUDIO_APPLY:
-        if (ipc != NULL) {
-            (void)mzt_ipc_audio_profile_set_full(
-                ipc, d->audio_exclusive,
-                SHARED_SINK_KEYS[d->audio_shared_sink_idx % 4],
-                d->audio_shared_endpoint,
-                d->audio_shared_fallback,
-                d->audio_software_volume,
-                d->audio_allow_resample,
-                d->audio_release_on_pause,
-                d->audio_direct_device,
-                d->audio_auto_release,
-                d->audio_auto_release_sec,
-                d->audio_read_ahead_mb);
-            d->audio_draft_dirty = false;
-        }
-        mzt_ui_set_notice(ui, "Playback profile applied");
-        mzt_dialogs_close(ui, win);
         return true;
 
     /* 3. Track Properties */
@@ -10949,11 +11198,6 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
         }
         mzt_dialogs_close(ui, win);
         return true;
-    }
-
-    if (d->active == MZT_DLG_PLAYBACK_PROFILE && (key == SDLK_RETURN || key == SDLK_KP_ENTER)) {
-        const mzt_dlg_hit hit = {.action_id = DACT_AUDIO_APPLY};
-        return dlg_execute_action(ui, &hit, 0.0f, ipc, win);
     }
 
     if (d->editor && edit_keyboard(ui, key, mod, ipc, win)) return true;
