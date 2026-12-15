@@ -3949,6 +3949,44 @@ void preserveRetiredInertContext(const Database &db, RowId row, std::string_view
     if (mergedAny) validatePlaylistCoordinates(db, row, header, checkStop);
 }
 
+void appendEntryProvenanceRecord(const Database &db, std::string_view writerOrigin, std::uint64_t nowMs,
+    std::string_view occurrenceId, RowId occurrenceRid, const EntryProvenanceInput &provenance,
+    std::vector<CatalogueRecord> &out)
+{
+    if (provenance.act.empty()) return;
+    auto payload = object();
+    setMember(payload, "act", stringValue(provenance.act));
+    if (provenance.via && !provenance.via->empty())
+        setMember(payload, "via", stringValue(*provenance.via));
+    if (provenance.run && !provenance.run->empty())
+        setMember(payload, "run", stringValue(*provenance.run));
+    const auto encodedPayload = encodeRecord(payload);
+    Query existing(db, R"(SELECT r.body FROM evidence e
+        JOIN record r ON r.rid=e.rid
+        WHERE e.subject_rid=?1 AND e.kind='entry/1')", occurrenceRid);
+    while (existing.next()) {
+        try {
+            const auto prevEv = decodeRecord(existing.bytes(0));
+            if (textMember(prevEv, "origin") != writerOrigin) continue;
+            if (const auto *prevVal = member(prevEv, "value");
+                prevVal && encodeRecord(*prevVal) == encodedPayload) {
+                return;
+            }
+        } catch (const CodecError &) {
+        }
+    }
+    auto ev = object();
+    setMember(ev, "id", stringValue(TypeId::mint("evidence").format()));
+    setMember(ev, "subject", stringValue(occurrenceId));
+    setMember(ev, "kind", stringValue("entry/1"));
+    setMember(ev, "origin", stringValue(writerOrigin));
+    setMember(ev, "at", Value{nowMs});
+    setMember(ev, "method", stringValue("observed"));
+    setMember(ev, "attribution", object());
+    setMember(ev, "value", std::move(payload));
+    out.push_back({RecordKind::Evidence, encodeRecord(ev)});
+}
+
 void savePlaylistOccurrenceSidecars(const Database &db, std::string_view occurrenceId, RowId occurrenceRid,
     const PlaylistOccurrenceInput &input, const std::function<bool()> &cancelled)
 {
@@ -4089,29 +4127,15 @@ void savePlaylistOccurrenceSidecars(const Database &db, std::string_view occurre
         }
     }
 
+    std::vector<CatalogueRecord> records;
+    records.reserve(ownedRecords.size() + (input.entryProvenance ? 1 : 0));
+    for (const auto &[kind, bytes] : ownedRecords) records.push_back({kind, bytes});
     if (input.entryProvenance && !input.entryProvenance->act.empty()) {
-        auto payload = object();
-        setMember(payload, "act", stringValue(input.entryProvenance->act));
-        if (input.entryProvenance->via && !input.entryProvenance->via->empty())
-            setMember(payload, "via", stringValue(*input.entryProvenance->via));
-        if (input.entryProvenance->run && !input.entryProvenance->run->empty())
-            setMember(payload, "run", stringValue(*input.entryProvenance->run));
-        auto ev = object();
-        setMember(ev, "id", stringValue(TypeId::mint("evidence").format()));
-        setMember(ev, "subject", stringValue(occurrenceId));
-        setMember(ev, "kind", stringValue("entry/1"));
-        setMember(ev, "origin", stringValue(installation.writerOrigin));
-        setMember(ev, "at", Value{nowMs});
-        setMember(ev, "method", stringValue("observed"));
-        setMember(ev, "attribution", object());
-        setMember(ev, "value", std::move(payload));
-        ownedRecords.emplace_back(RecordKind::Evidence, encodeRecord(ev));
+        appendEntryProvenanceRecord(db, installation.writerOrigin, nowMs,
+            occurrenceId, occurrenceRid, *input.entryProvenance, records);
     }
 
-    if (!ownedRecords.empty()) {
-        std::vector<CatalogueRecord> records;
-        records.reserve(ownedRecords.size());
-        for (const auto &[kind, bytes] : ownedRecords) records.push_back({kind, bytes});
+    if (!records.empty()) {
         (void)acceptCatalogue(db, {{Carrier::Mzt, installation.writerOrigin, {}, {}, ValueProfile::Muzaiten, true},
             std::move(records)}, cancelled);
     }
@@ -4371,6 +4395,9 @@ void storeQueue(const Database &db, std::string_view role, const QueueMetadata &
         oldPlaces.emplace_back(old.text(0));
         all.insert(oldPlaces.back());
     }
+    std::vector<CatalogueRecord> entryRecords;
+    std::optional<std::string> writerOrigin;
+    std::uint64_t nowMs = 0;
     for (const auto &input : inputs) {
         if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Queue command cancelled");
         auto occurrence = current ? input.id : std::string{};
@@ -4384,9 +4411,21 @@ void storeQueue(const Database &db, std::string_view role, const QueueMetadata &
         const auto occRid = holdIdentity(db, occurrence);
         saveOccurrence(db, row, occRid, value);
         (void)saveQueueHints(db, occRid, input.privateHints);
+        if (input.value.entryProvenance && !input.value.entryProvenance->act.empty()) {
+            if (!writerOrigin) {
+                writerOrigin = readInstallation(db).writerOrigin;
+                nowMs = static_cast<std::uint64_t>(std::max<qint64>(1, QDateTime::currentMSecsSinceEpoch()));
+            }
+            appendEntryProvenanceRecord(db, *writerOrigin, nowMs,
+                occurrence, occRid, *input.value.entryProvenance, entryRecords);
+        }
         seen.insert(occurrence);
         all.insert(occurrence);
         order.push_back(std::move(occurrence));
+    }
+    if (!entryRecords.empty()) {
+        (void)acceptCatalogue(db, {{Carrier::Mzt, *writerOrigin, {}, {}, ValueProfile::Muzaiten, true},
+            std::move(entryRecords)}, cancelled);
     }
     write(db, "UPDATE occurrence SET current=0,place=NULL WHERE playlist_rid=?1 AND current=1", row);
     for (std::size_t place = 0; place < order.size(); ++place)
@@ -4581,6 +4620,22 @@ Bytes queueFingerprint(const QueueCommand &command, std::optional<std::uint64_t>
     auto body = object();
     setMember(body, "operation", number(command.body.index()));
     if (frontier) setMember(body, "frontier", number(*frontier));
+    const auto encodeQueueOccurrence = [](const QueueOccurrenceInput &input) -> Value {
+        Value::Array encoded;
+        encoded.push_back(stringValue(input.id));
+        encoded.push_back(Value{input.value.body});
+        if (!input.privateHints.empty()) encoded.push_back(Value{input.privateHints});
+        if (input.value.entryProvenance) {
+            auto prov = object();
+            setMember(prov, "act", stringValue(input.value.entryProvenance->act));
+            if (input.value.entryProvenance->via)
+                setMember(prov, "via", stringValue(*input.value.entryProvenance->via));
+            if (input.value.entryProvenance->run)
+                setMember(prov, "run", stringValue(*input.value.entryProvenance->run));
+            encoded.push_back(std::move(prov));
+        }
+        return Value{std::move(encoded)};
+    };
     std::visit([&](const auto &edit) {
         if constexpr (requires { edit.metadata; }) {
             const auto &metadata = edit.metadata;
@@ -4592,13 +4647,7 @@ Bytes queueFingerprint(const QueueCommand &command, std::optional<std::uint64_t>
             if (edit.occurrences.size() > CatalogueBatch::maxRecords)
                 fail(CoreErrorCode::ResourceRefused, "Too many queue occurrences");
             Value::Array values;
-            for (const auto &input : edit.occurrences) {
-                Value::Array encoded;
-                encoded.push_back(stringValue(input.id));
-                encoded.push_back(Value{input.value.body});
-                if (!input.privateHints.empty()) encoded.push_back(Value{input.privateHints});
-                values.push_back(Value{std::move(encoded)});
-            }
+            for (const auto &input : edit.occurrences) values.push_back(encodeQueueOccurrence(input));
             setMember(body, "occurrences", Value{std::move(values)});
         }
         using T = std::decay_t<decltype(edit)>;
@@ -4622,13 +4671,7 @@ Bytes queueFingerprint(const QueueCommand &command, std::optional<std::uint64_t>
             if (edit.occurrences.size() > 200)
                 fail(CoreErrorCode::ResourceRefused, "Too many queue occurrences");
             Value::Array values;
-            for (const auto &input : edit.occurrences) {
-                Value::Array encoded;
-                encoded.push_back(stringValue(input.id));
-                encoded.push_back(Value{input.value.body});
-                if (!input.privateHints.empty()) encoded.push_back(Value{input.privateHints});
-                values.push_back(Value{std::move(encoded)});
-            }
+            for (const auto &input : edit.occurrences) values.push_back(encodeQueueOccurrence(input));
             setMember(body, "occurrences", Value{std::move(values)});
         }
     }, command.body);
