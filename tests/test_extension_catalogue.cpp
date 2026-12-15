@@ -81,6 +81,7 @@
 #include <algorithm>
 #include <array>
 #include <iostream>
+#include <map>
 #include <semaphore>
 #include <sys/resource.h>
 #include <sqlite3.h>
@@ -18227,13 +18228,17 @@ for raw in sys.stdin:
             md::TransformOptions options;
             md::TransformContext transform(options);
             md::TransformRecords rows(&transform.memory);
-            const auto add = [&](md::RecordKind recKind, md::Value body) {
-                rows.emplace_back(recKind, md::encodeNamed(recKind, body), &transform.memory);
-            };
-            emitRows(add);
-            // Public pair fixtures assemble each coordinate together. Emit
-            // MZT record classes in wire order while preserving occurrence order.
-            std::ranges::stable_sort(rows, {}, &md::TransformRecord::kind);
+            // Sort each entity class by ID. Equivalent keys in a multimap
+            // preserve the insertion order of playlist occurrences.
+            using SortKey = std::pair<md::RecordKind, std::string>;
+            std::multimap<SortKey, md::Bytes> records;
+            emitRows([&](md::RecordKind recKind, md::Value body) {
+                const auto id = recKind == md::RecordKind::Occurrence
+                    ? std::string{} : std::string(md::textMember(body, "id"));
+                records.emplace(SortKey{recKind, id}, md::encodeNamed(recKind, body));
+            });
+            for (const auto &[key, bytes] : records)
+                rows.emplace_back(key.first, bytes, &transform.memory);
             auto header = md::object();
             md::setMember(header, "format", md::stringValue("mzt"));
             md::setMember(header, "version", md::Value{std::uint64_t{1}});
