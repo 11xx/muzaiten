@@ -211,33 +211,109 @@ static void test_track_info(radio_test_env *env) {
     umber_frame frame = {0};
     (void)render_and_audit(env, 1280, 720, &frame);
     CHECK(frame_has_text(&frame, "Layout & overflow"));
+    CHECK(frame_has_text(&frame, "Immediate"));
+    CHECK(!frame_has_text(&frame, "Saved on OK"));
     CHECK(frame_has_text(&frame, "Track fields"));
     CHECK(frame_has_text(&frame, "Technical metadata"));
+    CHECK(frame_has_text(&frame, "Changes apply immediately."));
     CHECK(env->ui->dlg.max_scroll > 0.0);
+    CHECK(find_hit(&env->ui->dlg, MZT_DHIT_BTN, "Reset") != NULL);
+    CHECK(find_hit(&env->ui->dlg, MZT_DHIT_CLOSE, "Close") != NULL);
+    CHECK(find_hit(&env->ui->dlg, MZT_DHIT_BTN, "OK") == NULL);
+    CHECK(find_hit(&env->ui->dlg, MZT_DHIT_CLOSE, "Cancel") == NULL);
+
+    (void)render_and_audit(env, 420, 340, &frame);
+    (void)render_and_audit(env, 1280, 720, &frame);
 
     click_hit(env, find_hit(&env->ui->dlg, MZT_DHIT_BTN, "Right"));
+    CHECK(env->ui->dlg.active == MZT_DLG_TRACK_INFO_CFG);
+    CHECK(strcmp(env->ui->layout.ti_align, "right") == 0);
     CHECK(strcmp(env->ui->dlg.ti_align_draft, "right") == 0);
     click_hit(env, find_hit(&env->ui->dlg, MZT_DHIT_BTN, "Justify"));
-    CHECK(env->ui->dlg.ti_line_justify);
+    CHECK(env->ui->dlg.active == MZT_DLG_TRACK_INFO_CFG);
+    CHECK(env->ui->layout.ti_line_justify && env->ui->dlg.ti_line_justify);
     (void)render_and_audit(env, 1280, 720, &frame);
     CHECK(find_hit(&env->ui->dlg, MZT_DHIT_BTN, "Center") != NULL);
     CHECK(find_hit(&env->ui->dlg, MZT_DHIT_BTN, "Increase Line spacing") == NULL);
 
+    mzt_layout_config loaded = {0};
+    mzt_workspace_load_result wres = {0};
+    char err[128] = "";
+    CHECK(mzt_workspace_load(&env->ui->paths, env->ui->layout_path, MZT_PRESET_CLASSIC,
+                             &loaded, &wres, err, sizeof(err)));
+    CHECK(wres.applied_workspace_state);
+    CHECK(strcmp(loaded.ti_align, "right") == 0 && loaded.ti_line_justify);
+
+    env->ui->dlg.scroll_y = env->ui->dlg.max_scroll;
+    (void)render_and_audit(env, 1280, 720, &frame);
+    const mzt_dlg_hit *sep_hit = NULL;
+    for (int i = 0; i < env->ui->dlg.hit_count; ++i) {
+        if (env->ui->dlg.hits[i].kind == MZT_DHIT_TEXT_INPUT) {
+            sep_hit = &env->ui->dlg.hits[i];
+            break;
+        }
+    }
+    CHECK(sep_hit != NULL);
+    click_hit(env, sep_hit);
+    CHECK(env->ui->dlg.inputs[0].focused);
+    CHECK(mzt_dialogs_handle_text_input(env->ui, "!", 1U));
+    CHECK(strcmp(env->ui->layout.ti_separator, before.ti_separator) == 0);
+    CHECK(mzt_dialogs_handle_key(env->ui, SDLK_ESCAPE, SDL_KMOD_NONE, env->ipc, NULL));
+    CHECK(env->ui->dlg.active == MZT_DLG_TRACK_INFO_CFG && !env->ui->dlg.inputs[0].focused);
+    CHECK(strcmp(p6_text_input_text(&env->ui->dlg.inputs[0]), before.ti_separator) == 0);
+
+    click_hit(env, sep_hit);
     char too_long[140];
     memset(too_long, 'x', sizeof(too_long) - 1U);
     too_long[sizeof(too_long) - 1U] = '\0';
     (void)p6_text_input_set_text(&env->ui->dlg.inputs[0], too_long);
-    click_hit(env, find_hit(&env->ui->dlg, MZT_DHIT_BTN, "OK"));
+    CHECK(mzt_dialogs_handle_key(env->ui, SDLK_RETURN, SDL_KMOD_NONE, env->ipc, NULL));
     CHECK(env->ui->dlg.active == MZT_DLG_TRACK_INFO_CFG && env->ui->dlg.notice_is_error);
+    CHECK(strcmp(env->ui->layout.ti_separator, before.ti_separator) == 0);
+    CHECK(mzt_dialogs_handle_key(env->ui, SDLK_ESCAPE, SDL_KMOD_NONE, env->ipc, NULL));
+    CHECK(env->ui->dlg.active == MZT_DLG_TRACK_INFO_CFG && !env->ui->dlg.notice_is_error);
 
+    click_hit(env, sep_hit);
     (void)p6_text_input_set_text(&env->ui->dlg.inputs[0], " / ");
-    click_hit(env, find_hit(&env->ui->dlg, MZT_DHIT_BTN, "OK"));
-    CHECK(env->ui->dlg.active == MZT_DLG_NONE);
-    CHECK(strcmp(env->ui->layout.ti_align, "right") == 0);
-    CHECK(env->ui->layout.ti_line_justify);
+    CHECK(mzt_dialogs_handle_key(env->ui, SDLK_RETURN, SDL_KMOD_NONE, env->ipc, NULL));
+    CHECK(env->ui->dlg.active == MZT_DLG_TRACK_INFO_CFG && !env->ui->dlg.notice_is_error);
     CHECK(strcmp(env->ui->layout.ti_separator, " / ") == 0);
 
+    click_hit(env, sep_hit);
+    (void)p6_text_input_set_text(&env->ui->dlg.inputs[0], " | ");
+    CHECK(mzt_dialogs_handle_key(env->ui, SDLK_TAB, SDL_KMOD_NONE, env->ipc, NULL));
+    CHECK(env->ui->dlg.active == MZT_DLG_TRACK_INFO_CFG && !env->ui->dlg.inputs[0].focused);
+    CHECK(strcmp(env->ui->layout.ti_separator, " | ") == 0);
+
+    click_hit(env, find_hit(&env->ui->dlg, MZT_DHIT_CLOSE, "Close"));
+    CHECK(env->ui->dlg.active == MZT_DLG_NONE);
+
+    mzt_dialogs_open(env->ui, MZT_DLG_TRACK_INFO_CFG, env->ipc, NULL);
+    CHECK(strcmp(env->ui->dlg.ti_align_draft, "right") == 0);
+    CHECK(env->ui->dlg.ti_line_justify);
+    CHECK(strcmp(p6_text_input_text(&env->ui->dlg.inputs[0]), " | ") == 0);
+
+    mzt_paths saved_paths = env->ui->paths;
+    char ws_file[PATH_MAX] = "";
+    mzt_paths_workspace_state_file(&saved_paths, ws_file, sizeof(ws_file));
+    CHECK(snprintf(env->ui->paths.state_dir, sizeof(env->ui->paths.state_dir), "%s/blocked", ws_file) > 0);
+    (void)render_and_audit(env, 1280, 720, &frame);
+    click_hit(env, find_hit(&env->ui->dlg, MZT_DHIT_BTN, "Left"));
+    CHECK(env->ui->dlg.active == MZT_DLG_TRACK_INFO_CFG && env->ui->dlg.notice_is_error);
+    CHECK(strcmp(env->ui->layout.ti_align, "right") == 0);
+    CHECK(strcmp(env->ui->dlg.ti_align_draft, "right") == 0);
+    env->ui->paths = saved_paths;
+
+    (void)render_and_audit(env, 1280, 720, &frame);
+    click_hit(env, find_hit(&env->ui->dlg, MZT_DHIT_BTN, "Reset"));
+    CHECK(env->ui->dlg.active == MZT_DLG_TRACK_INFO_CFG && !env->ui->dlg.notice_is_error);
+    CHECK(strcmp(env->ui->layout.ti_align, "left") == 0);
+    CHECK(!env->ui->layout.ti_line_justify);
+    CHECK(strcmp(env->ui->layout.ti_separator, " · ") == 0);
+
+    mzt_dialogs_close(env->ui, NULL);
     env->ui->layout = before;
+    (void)mzt_ui_persist_workspace_runtime(env->ui);
 }
 
 static void run_suite(radio_test_env *env, mzt_theme_id theme_id) {
