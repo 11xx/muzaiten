@@ -1044,8 +1044,11 @@ void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change, b
     for (const auto &link : change.invalidation.links)
         if (const auto *endpoint = std::get_if<EntityTarget>(&link.to); endpoint && bindingLink(link.relation))
             affected.target(endpoint->id);
-    for (const auto &alias : change.invalidation.aliases)
-        if (alias.relation == AliasRelation::SameAs) affected.target(alias.id);
+    for (const auto &alias : change.invalidation.aliases) {
+        if (alias.relation != AliasRelation::SameAs) continue;
+        if (musicdata::prefix(alias.id) == "listing") affected.listing(alias.id);
+        else affected.target(alias.id);
+    }
     for (const auto &listing : change.changedListingInstances) affected.listing(listing);
     for (const auto &file : change.changedLocalFiles) {
         Query targets(db, R"(SELECT k.to_term FROM identity i CROSS JOIN link_key k

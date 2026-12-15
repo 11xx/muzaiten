@@ -540,8 +540,14 @@ public:
     CoreResult<std::optional<std::pair<std::string, std::string>>> ratingIntentPlacement(std::int64_t intent) const;
     CoreResult<std::optional<RatingIntentRootContext>> ratingIntentRoot(std::int64_t intent) const;
 
+    struct PublicListingPairMatch {
+        std::string listingId;
+        std::string recordingId;
+    };
     CoreResult<bool> hasOwnOriginTrust(std::string_view origin) const;
     CoreResult<std::optional<std::string>> observationIdentity(const ExtensionCatalogue::ObservationIdentity &key) const;
+    CoreResult<std::optional<PublicListingPairMatch>> publicListingPair(std::string_view service,
+        std::string_view key, const CoreViewOptions &options = {}) const;
     CoreResult<std::optional<std::string>> recordingForHeldListing(std::string_view listing,
         const CoreViewOptions &options = {}) const;
     CoreResult<bool> hasPairedHistoryListen(std::string_view recordingId) const;

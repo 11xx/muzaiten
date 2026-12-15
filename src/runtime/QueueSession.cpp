@@ -908,7 +908,55 @@ void readQueueListingIdentity(const CoreStore &core, const ServiceRoutingTable &
             }
         } else if (scope == "public") {
             track.extensionConnectionId.clear();
-            applyPublicListingRoute(track, routing.routePublicListing(identity.service, identity.key));
+            auto route = routing.routePublicListing(identity.service, identity.key);
+            if (route.status != ServiceRouteResult::Status::Routed || route.uri.isEmpty()) {
+                // Preserve the original bound listing ID while routing an eligible
+                // public same-as alias member; never widen to account listings.
+                struct PublicAliasChoice {
+                    QString listingId;
+                    TrackListingIdentity identity;
+                    ServiceRouteResult route;
+                    bool isPrimary = false;
+                };
+                std::vector<PublicAliasChoice> choices;
+                if (const auto aliasGroup = core.canonical(
+                        AliasRelation::SameAs, track.extensionListingId.toStdString());
+                    aliasGroup && aliasGroup->members.size() > 1) {
+                    for (const auto &memberId : aliasGroup->members) {
+                        const QString memberListingId = QString::fromStdString(memberId);
+                        if (memberListingId == track.extensionListingId) continue;
+                        const auto memberHeld = core.find(memberId);
+                        if (!memberHeld || !*memberHeld || (*memberHeld)->kind != "listing") continue;
+                        try {
+                            const auto memberBody = decodeRecord((*memberHeld)->body);
+                            if (textMember(memberBody, "scope") != "public") continue;
+                            TrackListingIdentity memberIdentity{
+                                .service = coreText(&memberBody, "service"),
+                                .key = coreText(&memberBody, "key"),
+                                .ownerExtension = {},
+                                .ownerAccount = {},
+                                .instance = coreText(&memberBody, "instance"),
+                            };
+                            auto memberRoute = routing.routePublicListing(memberIdentity.service, memberIdentity.key);
+                            if (memberRoute.status == ServiceRouteResult::Status::Routed && !memberRoute.uri.isEmpty()) {
+                                const bool isPrimary = routing.primaryService(memberRoute.extensionId) == memberRoute.service;
+                                choices.push_back({memberListingId, std::move(memberIdentity), std::move(memberRoute), isPrimary});
+                            }
+                        } catch (const CodecError &) {
+                        }
+                    }
+                }
+                if (!choices.empty()) {
+                    std::ranges::sort(choices, [](const auto &a, const auto &b) {
+                        if (a.isPrimary != b.isPrimary) return a.isPrimary > b.isPrimary;
+                        if (a.route.service != b.route.service) return a.route.service < b.route.service;
+                        return a.listingId < b.listingId;
+                    });
+                    identity = std::move(choices.front().identity);
+                    route = std::move(choices.front().route);
+                }
+            }
+            applyPublicListingRoute(track, route);
         } else {
             track.extensionListingError = QStringLiteral("Could not read the saved listing.");
             return;
@@ -1079,7 +1127,79 @@ QVector<Track> hydrateQueueTracks(CoreStore &core, LegacySource::PlaybackWitness
         }
     }
     if (timing) StartupTiming::mark("queue_ratings_read");
-    for (auto &track : tracks) readQueueListingIdentity(core, routing, track);
+    const auto resolveUnboundPublicQueueListing = [&](Track &track) {
+        if (track.localFile || !track.extensionListingId.isEmpty() || !track.extensionConnectionId.isEmpty()
+            || !track.localCatalogue)
+            return;
+        const std::string targetRec = !track.localCatalogue->canonicalRecording.isEmpty()
+            ? track.localCatalogue->canonicalRecording.toStdString()
+            : track.localCatalogue->recording.toStdString();
+        if (targetRec.empty()) return;
+        const auto sources = core.recordingSources(targetRec);
+        if (!sources) return;
+        struct PublicChoice {
+            QString listingId;
+            TrackListingIdentity identity;
+            ServiceRouteResult route;
+            bool isPrimary = false;
+        };
+        std::vector<PublicChoice> choices;
+        const auto tryPublicListing = [&](const std::string &candidateId) -> bool {
+            const auto held = core.find(candidateId);
+            if (!held || !*held || (*held)->kind != "listing") return false;
+            try {
+                const auto body = decodeRecord((*held)->body);
+                if (textMember(body, "scope") != "public") return false;
+                TrackListingIdentity identity{
+                    .service = coreText(&body, "service"),
+                    .key = coreText(&body, "key"),
+                    .ownerExtension = {},
+                    .ownerAccount = {},
+                    .instance = coreText(&body, "instance"),
+                };
+                auto route = routing.routePublicListing(identity.service, identity.key);
+                if (route.status == ServiceRouteResult::Status::Routed && !route.uri.isEmpty()) {
+                    const bool isPrimary = routing.primaryService(route.extensionId) == route.service;
+                    choices.push_back({QString::fromStdString(candidateId), std::move(identity),
+                                       std::move(route), isPrimary});
+                    return true;
+                }
+            } catch (const CodecError &) {
+            }
+            return false;
+        };
+        for (const auto &source : *sources) {
+            if (source.kind != RecordingSourceKind::Listing || source.privateSource) continue;
+            if (tryPublicListing(source.id)) continue;
+            if (const auto aliasGroup = core.canonical(AliasRelation::SameAs, source.id);
+                aliasGroup && aliasGroup->members.size() > 1) {
+                for (const auto &memberId : aliasGroup->members) {
+                    if (memberId == source.id) continue;
+                    (void)tryPublicListing(memberId);
+                }
+            }
+        }
+        if (choices.empty()) return;
+        std::ranges::sort(choices, [](const auto &a, const auto &b) {
+            if (a.isPrimary != b.isPrimary) return a.isPrimary > b.isPrimary;
+            if (a.route.service != b.route.service) return a.route.service < b.route.service;
+            return a.listingId < b.listingId;
+        });
+        auto &chosen = choices.front();
+        track.extensionListingId = chosen.listingId;
+        track.extensionListing = std::move(chosen.identity);
+        track.extensionConnectionId.clear();
+        applyPublicListingRoute(track, chosen.route);
+        track.missing = false;
+    };
+    for (qsizetype i = 0; i < tracks.size(); ++i) {
+        auto &track = tracks[i];
+        if (!track.extensionListingId.isEmpty()) {
+            readQueueListingIdentity(core, routing, track);
+        } else if (textMember(occurrences[static_cast<std::size_t>(i)].body, "bound_to").empty()) {
+            resolveUnboundPublicQueueListing(track);
+        }
+    }
     if (timing) StartupTiming::mark("queue_listings_resolved");
     return tracks;
 }

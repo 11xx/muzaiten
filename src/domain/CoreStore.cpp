@@ -24,6 +24,7 @@
 #include "domain/RatingPublicationProof.h"
 #include "domain/PairProtocol.h"
 #include "domain/PortableImport.h"
+#include "domain/PublicListingIdentity.h"
 #include "domain/PairSchema.h"
 #include "domain/GenerationLease.h"
 #include "domain/DomainCommands.h"
@@ -5037,6 +5038,22 @@ CoreResult<std::optional<std::string>> CoreStore::observationIdentity(const Exte
     });
 }
 
+CoreResult<std::optional<CoreStore::PublicListingPairMatch>> CoreStore::publicListingPair(
+    std::string_view service, std::string_view key, const CoreViewOptions &options) const
+{
+    return storeResult([&]() -> std::optional<PublicListingPairMatch> {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < observationCoordinateSchemaVersion) return std::nullopt;
+        std::optional<Transaction> snapshot;
+        if (db->writable) snapshot.emplace(db->sql, false);
+        GraphBudget budget(options.cancelled, options.maxRows, options.maxBytes);
+        const auto found = detail::findUniquePublicListingPair(db->sql, service, key, budget);
+        if (found.status != detail::PublicPairLookupStatus::Unique || !found.pair)
+            return std::nullopt;
+        return PublicListingPairMatch{found.pair->listingId, found.pair->recordingId};
+    });
+}
+
 CoreResult<std::optional<std::string>> CoreStore::recordingForHeldListing(std::string_view listing,
     const CoreViewOptions &options) const
 {
@@ -5050,10 +5067,10 @@ CoreResult<std::optional<std::string>> CoreStore::recordingForHeldListing(std::s
         GraphBudget budget(options.cancelled, options.maxRows, options.maxBytes);
         const GraphTrust trust(options.trust);
         std::set<std::string> recordings;
-        if (db->version >= assertionSchemaVersion) {
+        const auto collectFromRid = [&](RowId rid) {
             Query targets(db->sql, R"(SELECT i.public_id,k.to_rid FROM link_key k JOIN identity i ON i.rid=k.to_rid
                 WHERE k.from_rid=?1 AND k.relation='listing-of' AND k.state=3 AND k.to_rid IS NOT NULL
-                ORDER BY i.public_id)", *listingRid);
+                ORDER BY i.public_id)", rid);
             while (targets.next()) {
                 budget.step();
                 const std::string target(targets.text(0));
@@ -5071,6 +5088,33 @@ CoreResult<std::optional<std::string>> CoreStore::recordingForHeldListing(std::s
                         recordings.insert(group.canonical);
                     }
                 }
+            }
+        };
+        if (db->version >= assertionSchemaVersion) {
+            bool publicScope = false;
+            Query rec(db->sql, R"(SELECT r.body FROM entity e JOIN record r USING(rid)
+                WHERE e.rid=?1 AND e.kind='listing')", *listingRid);
+            if (rec.next()) {
+                const auto body = musicdata::decodeRecord(rec.bytes(0));
+                publicScope = musicdata::textMember(body, "scope") == "public";
+            }
+            if (publicScope) {
+                const auto listingGroup = readCanonical(db->sql, AliasRelation::SameAs, listing, trust, budget);
+                for (const auto &memberId : listingGroup.members) {
+                    budget.step();
+                    if (musicdata::prefix(memberId) != "listing") continue;
+                    const auto memberRid = identityRow(db->sql, memberId);
+                    if (!memberRid) continue;
+                    if (memberId != listing) {
+                        Query mRec(db->sql, R"(SELECT r.body FROM entity e JOIN record r USING(rid)
+                            WHERE e.rid=?1 AND e.kind='listing')", *memberRid);
+                        if (!mRec.next() || musicdata::textMember(musicdata::decodeRecord(mRec.bytes(0)), "scope") != "public")
+                            continue;
+                    }
+                    collectFromRid(*memberRid);
+                }
+            } else {
+                collectFromRid(*listingRid);
             }
         }
         if (recordings.size() == 1) return *recordings.begin();
@@ -6507,8 +6551,21 @@ CoreResult<std::optional<std::string>> CoreStore::listingForResolvedSubject(std:
             while (listings.next()) {
                 budget.step();
                 const std::string id(listings.text(0));
-                if (detail::listingOwnedBy(db->sql, extension, connection, id, allowedServices, bounded))
-                    return id;
+                if (!detail::listingOwnedBy(db->sql, extension, connection, id, allowedServices, bounded))
+                    continue;
+                Query rec(db->sql, R"(SELECT r.body FROM identity i JOIN entity e USING(rid) JOIN record r USING(rid)
+                    WHERE i.public_id=?1 AND e.kind='listing')", id);
+                if (rec.next() && musicdata::textMember(musicdata::decodeRecord(rec.bytes(0)), "scope") == "public") {
+                    const auto canon = readCanonical(db->sql, AliasRelation::SameAs, id,
+                        GraphTrust(options.trust), budget).canonical;
+                    if (canon != id && detail::listingOwnedBy(db->sql, extension, connection, canon, allowedServices, bounded)) {
+                        Query cRec(db->sql, R"(SELECT r.body FROM identity i JOIN entity e USING(rid) JOIN record r USING(rid)
+                            WHERE i.public_id=?1 AND e.kind='listing')", canon);
+                        if (cRec.next() && musicdata::textMember(musicdata::decodeRecord(cRec.bytes(0)), "scope") == "public")
+                            return canon;
+                    }
+                }
+                return id;
             }
         }
         for (const auto &member : group.members) {
@@ -6584,10 +6641,20 @@ CoreResult<std::vector<std::string>> CoreStore::listingResolvedSubjects(std::str
             for (const auto &member : group.members) subjects.insert(member);
         };
         const auto rid = identityRow(db->sql, listing);
+        bool accountScoped = false;
+        bool publicScoped = false;
         if (rid) {
+            Query rec(db->sql, "SELECT r.body FROM entity e JOIN record r USING(rid) WHERE e.rid=?1 AND e.kind='listing'", *rid);
+            if (rec.next()) {
+                const auto scope = musicdata::textMember(musicdata::decodeRecord(rec.bytes(0)), "scope");
+                accountScoped = scope == "account";
+                publicScoped = scope == "public";
+            }
+        }
+        const auto collectListingSubjects = [&](RowId memberRid) {
             Query targets(db->sql, R"(SELECT i.public_id,k.to_rid FROM link_key k JOIN identity i ON i.rid=k.to_rid
                 WHERE k.from_rid=?1 AND k.relation='listing-of' AND k.state=3 AND k.to_rid IS NOT NULL
-                ORDER BY i.public_id)", *rid);
+                ORDER BY i.public_id)", memberRid);
             while (targets.next()) {
                 budget.step();
                 const std::string target(targets.text(0));
@@ -6602,11 +6669,25 @@ CoreResult<std::vector<std::string>> CoreStore::listingResolvedSubjects(std::str
                     }
                 }
             }
-        }
-        bool accountScoped = false;
+        };
         if (rid) {
-            Query rec(db->sql, "SELECT r.body FROM entity e JOIN record r USING(rid) WHERE e.rid=?1 AND e.kind='listing'", *rid);
-            if (rec.next()) accountScoped = musicdata::textMember(musicdata::decodeRecord(rec.bytes(0)), "scope") == "account";
+            if (publicScoped) {
+                const auto listingGroup = readCanonical(db->sql, AliasRelation::SameAs, listing, trust, budget);
+                for (const auto &memberId : listingGroup.members) {
+                    budget.step();
+                    if (musicdata::prefix(memberId) != "listing") continue;
+                    const auto memberRid = identityRow(db->sql, memberId);
+                    if (!memberRid) continue;
+                    if (memberId != listing) {
+                        Query mRec(db->sql, "SELECT r.body FROM entity e JOIN record r USING(rid) WHERE e.rid=?1 AND e.kind='listing'", *memberRid);
+                        if (!mRec.next() || musicdata::textMember(musicdata::decodeRecord(mRec.bytes(0)), "scope") != "public")
+                            continue;
+                    }
+                    collectListingSubjects(*memberRid);
+                }
+            } else {
+                collectListingSubjects(*rid);
+            }
         }
         if (accountScoped) {
             if (db->version >= observationCoordinateSchemaVersion) {
