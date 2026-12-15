@@ -129,11 +129,25 @@ storage and stay on this installation.
 Exports create new files at the selected destination.
 
 On a recording row, **Inspect recording matches…** shows a qualified
-identifier or account-qualified source with the two assigned recording IDs.
-Both endpoints can open the same match. Account sources show their service,
-account and item key. Choose the accept or withdraw action in that dialog. Occurrences and listens
-keep their original recording IDs. The match changes how the library
-presents the recordings together.
+identifier, exact public listing coordinate, or account-qualified source with
+the two assigned recording IDs. Both endpoints can open the same match.
+Account sources show their service, account and item key. Choose the accept or
+withdraw action in that dialog. Occurrences and listens keep their original
+recording and bound listing IDs. The match changes how the library presents
+the recordings together.
+
+When an imported MZT carries a trusted, exact public delivering listing
+`(service, key)` that uniquely matches an already-held public listing and
+recording pair, import automatically records accepted `same-as` links for both
+the listings and the recordings under rule
+`org.muzaiten.public-listing-identity/1` while preserving both writers'
+original IDs. Importing first and later admitting the same proven public video
+through catalogue or playback reuses the held listing and recording pair
+directly. Withdrawing a converged match retracts both the recording and
+listing links together and prevents automatic revival on later imports.
+Account-scoped listings, untrusted origins, ambiguous pairs, and near-matches
+across services never converge automatically and remain subject to explicit
+review and account isolation.
 
 ## Importing in the legacy generation
 
