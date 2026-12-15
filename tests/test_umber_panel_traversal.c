@@ -218,6 +218,17 @@ int main(void) {
     ui->layout.show_tracks_pane = true;
     ui->layout.show_right_sidebar = true;
 
+    /* Navigation cannot steal the Queue's down key. */
+    mzt_dialogs_open(ui, MZT_DLG_KEYBINDINGS, ipc, NULL);
+    ui->dlg.kb_tab = MZT_KB_SCOPE_NAVIGATION;
+    ui->dlg.kb_selected_action = 0;
+    ui->dlg.kb_capturing = true;
+    ui->dlg.kb_chord = false;
+    send_key(ui, ipc, SDLK_J, SDL_KMOD_NONE);
+    assert(ui->dlg.notice_is_error && strstr(ui->dlg.notice, "Queue"));
+    assert(!mzt_kb_action_is_customized(&ui->dlg.kb_draft, MZT_KB_SCOPE_NAVIGATION, "open_queue"));
+    activate_label(ui, ipc, "button", "Cancel");
+
     /* 4. Key-only save (remapping focus_previous/focus_next + non-layout entries) stays automatic across restart. */
     mzt_key_seq prev_seq = {0}, next_seq = {0}, nav_seq = {0};
     assert(mzt_kb_parse_seq("Alt+Left", &prev_seq));

@@ -6279,6 +6279,31 @@ static bool dlg_kb_prefix(const mzt_key_seq *a, const mzt_key_seq *b) {
     return a->count != b->count && a->key[0] == b->key[0] && a->mod[0] == b->mod[0];
 }
 
+/* Local views consume the first stroke before Navigation sees it. A chord
+ * in one scope can therefore hide an entire chord family in the other. */
+static bool dlg_kb_scope_conflict(mzt_dialog_state *d, mzt_kb_scope scope,
+                                  const mzt_key_seq *seq, bool preset) {
+    for (int index = 0; index < MZT_KB_SCOPE_COUNT; ++index) {
+        mzt_kb_scope other = (mzt_kb_scope)index;
+        if ((scope == MZT_KB_SCOPE_NAVIGATION) == (other == MZT_KB_SCOPE_NAVIGATION)) continue;
+        mzt_keybinds *kb = &d->kb_draft;
+        mzt_kb_cancel_chord(kb);
+        mzt_kb_match_result hit = mzt_kb_match(kb, other, seq->key[0], seq->mod[0], 0.0);
+        mzt_kb_cancel_chord(kb);
+        if (!hit.consumed) continue;
+        /* Built-in profiles intentionally share keys such as O. Keep those
+         * defaults unless the other owner was explicitly customized. */
+        if (preset && hit.action_id && !mzt_kb_action_is_customized(kb, other, hit.action_id))
+            continue;
+        char key[128], message[256];
+        mzt_kb_format_seq(seq, key, sizeof(key));
+        snprintf(message, sizeof(message), "%s is in use in %s.", key, mzt_kb_scope_label(other));
+        dlg_kb_error(d, message);
+        return true;
+    }
+    return false;
+}
+
 /* A profile can introduce a new preset that shadows a shortcut from a different profile. */
 static void dlg_kb_profile(mzt_dialog_state *d, mzt_kb_scope scope, const char *profile) {
     mzt_keybinds candidate = d->kb_draft;
@@ -6305,6 +6330,19 @@ static void dlg_kb_profile(mzt_dialog_state *d, mzt_kb_scope scope, const char *
                     }
                 }
             }
+        }
+    }
+    for (int j = 0; j < count; ++j) {
+        if (mzt_kb_action_is_customized(&candidate, scope, defs[j].id)) continue;
+        mzt_key_seq before[MZT_KB_MAX_KEYS_PER_ACTION], after[MZT_KB_MAX_KEYS_PER_ACTION];
+        int old_count = mzt_kb_effective_keys(&d->kb_draft, scope, defs[j].id, before, MZT_KB_MAX_KEYS_PER_ACTION);
+        int new_count = mzt_kb_effective_keys(&candidate, scope, defs[j].id, after, MZT_KB_MAX_KEYS_PER_ACTION);
+        for (int k = 0; k < new_count; ++k) {
+            bool existing = false;
+            for (int l = 0; l < old_count; ++l) {
+                if (mzt_kb_seq_equals(&before[l], &after[k])) existing = true;
+            }
+            if (!existing && dlg_kb_scope_conflict(d, scope, &after[k], true)) return;
         }
     }
     d->kb_draft = candidate;
@@ -6343,16 +6381,10 @@ static void dlg_kb_assign(mzt_dialog_state *d, bool confirmed) {
             dlg_kb_error(d, "Remove a shortcut before adding another.");
             return;
         }
-        if (scope != MZT_KB_SCOPE_NAVIGATION) {
-            mzt_kb_match_result nav = mzt_kb_match(&d->kb_draft, MZT_KB_SCOPE_NAVIGATION,
-                                                   parsed.key[0], parsed.mod[0], 0.0);
-            mzt_kb_cancel_chord(&d->kb_draft);
-            if (nav.action_id || nav.chord_started) {
-                dlg_kb_error(d, "This key is in use in Navigation.");
-                return;
-            }
-        }
         keys[n++] = d->kb_capture;
+    }
+    for (int k = first; k < n; ++k) {
+        if (dlg_kb_scope_conflict(d, scope, &keys[k], d->kb_reset_pending)) return;
     }
 
     /* Inspect every affected owner before the override setter can transfer any key. */
