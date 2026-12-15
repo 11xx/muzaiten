@@ -8375,6 +8375,8 @@ void RuntimeIpcV2Test::queueGeneratedProvenanceSurvivesRestartAndEmitsDraft6Entr
     }
     fx.stop();
 }
+
+void RuntimeIpcV2Test::catalogueSilentEvictionEmitsEventAndRetainsTombstone()
 {
     using namespace Qt::StringLiterals;
     RuntimeFixture fx;
