@@ -151,6 +151,45 @@ static void boundaries(void) {
     REFUSE("inactive", .op="act.pointer", .node="extensions/back", .action="click", .clicks=1);
 }
 
+static void scrobbler_threshold(void) {
+    const mzt_ipc_state *state = mzt_ipc_get_state(ipc);
+    ACT(.op="act.activate", .node="frame/tab[history]");
+    CHECK(ui->view == MZT_VIEW_HISTORY);
+    ACT(.op="act.activate", .node="history/control[2,1]");
+    CHECK(ui->history_subtab == 1);
+
+    int before_pct = mzt_scrob_threshold_percent(state);
+    int before_secs = mzt_scrob_threshold_seconds(state);
+    ACT(.op="act.focus", .node="history/threshold-percent");
+    CHECK((find("history/threshold-percent")->flags & USH_ACCESS_FOCUSED) &&
+          ui->history_view.thresh_field == MZT_THRESH_PERCENT);
+    ACT(.op="act.text", .text="72");
+    ACT(.op="act.key", .key="Up");
+    CHECK(!strcmp(find("history/threshold-percent")->value, "73") &&
+          mzt_scrob_threshold_percent(state) == before_pct);
+    ACT(.op="act.key", .key="Enter");
+    CHECK(state->scrobble_percent == 73 && !strcmp(find("history/threshold-percent")->value, "73%"));
+
+    ACT(.op="act.focus", .node="history/threshold-percent");
+    ACT(.op="act.key", .key="Tab");
+    CHECK((find("history/threshold-seconds")->flags & USH_ACCESS_FOCUSED) &&
+          ui->history_view.thresh_field == MZT_THRESH_SECONDS);
+    ACT(.op="act.text", .text="180");
+    ACT(.op="act.key", .key="Escape");
+    CHECK(ui->history_view.thresh_field == MZT_THRESH_NONE &&
+          mzt_scrob_threshold_seconds(state) == before_secs);
+
+    ACT(.op="act.pointer", .node="history/threshold-percent", .action="drag", .moves=5, .dx=20);
+    CHECK(state->scrobble_percent == 83);
+    ACT(.op="act.pointer", .node="history/threshold-percent", .action="drag", .moves=5, .dx=-20, .lose_focus=true);
+    CHECK(state->scrobble_percent == 83 && !ui->history_view.thresh_drag_armed);
+
+    double one_detent = mzt_wheel_delta_px(1, true);
+    int expected_secs = before_secs < 3600 ? before_secs + 1 : 3600;
+    ACT(.op="act.scroll", .node="history/threshold-seconds", .dy=-one_detent);
+    CHECK(state->scrobble_min_secs == expected_secs && ui->history_view.tabs[1].y == 0.0);
+}
+
 int main(void) {
     mzt_paths paths;
     CHECK(getenv("MUZAITEN_STATE_ROOT") && mzt_paths_resolve(&(mzt_paths_cli){0}, &paths));
@@ -172,6 +211,7 @@ int main(void) {
     editing();
     playback();
     boundaries();
+    scrobbler_threshold();
     mzt_access_destroy(accessibility);
     mzt_ui_destroy(ui);
     mzt_ipc_destroy(ipc);

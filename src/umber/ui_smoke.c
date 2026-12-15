@@ -6038,11 +6038,527 @@ done:
     return ok;
 }
 
+static bool smoke_find_hist_hit(const mzt_ui *ui, mzt_hist_hit_kind kind, gishur_box *out) {
+    for (int i = 0; i < ui->hist_hit_count; ++i) {
+        const mzt_hist_hit *hit = &ui->hist_hits[i];
+        if (hit->kind == kind) {
+            if (out != NULL) {
+                *out = hit->rect;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool smoke_boxes_overlap(const gishur_box *a, const gishur_box *b) {
+    return a->x < b->x + b->width - 0.5f && a->x + a->width > b->x + 0.5f &&
+           a->y < b->y + b->height - 0.5f && a->y + a->height > b->y + 0.5f;
+}
+
+static bool smoke_click_threshold(mzt_ui *ui, mzt_ipc *ipc, mzt_hist_hit_kind kind) {
+    gishur_box box = {0};
+    if (!smoke_find_hist_hit(ui, kind, &box)) {
+        return false;
+    }
+    float cx = box.x + box.width * 0.5f;
+    float cy = box.y + box.height * 0.5f;
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, cx, cy, 1U);
+    send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, cx, cy, 1U);
+    return true;
+}
+
+static bool smoke_scrobbler_status_threshold(int peer, mzt_ipc *ipc, int percent, int seconds,
+                                             const char *first, const char *second) {
+    char wire[4096];
+    char reply[1024];
+    if (!mzt_ipc_fetch_scrobblers(ipc)) {
+        return false;
+    }
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    snprintf(reply, sizeof(reply),
+             "\"ok\":true,\"scrobble_percent\":%d,\"scrobble_min_secs\":%d,\"destinations\":[%s,%s]",
+             percent, seconds, first, second);
+    return smoke_reply(peer, ipc, smoke_command_id(wire, "scrobblers-status"), reply);
+}
+
+static uint64_t smoke_threshold_request(int peer, mzt_ipc *ipc, int want_pct, int want_secs) {
+    char wire[4096];
+    size_t n = smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (n == 0U) {
+        return 0U;
+    }
+    const char *nl = strchr(wire, '\n');
+    if (nl == NULL || nl != wire + n - 1U) {
+        return 0U;
+    }
+    mzt_json *msg = mzt_json_parse(wire, n);
+    if (msg == NULL) {
+        return 0U;
+    }
+    uint64_t rid = mzt_json_u64(mzt_json_get(msg, "request_id"), 0U);
+    const mzt_json *args = mzt_json_get(msg, "args");
+    bool found_pct = false;
+    bool found_secs = false;
+    int got_pct = -1;
+    int got_secs = -1;
+    if (args != NULL && args->type == MZT_JSON_OBJECT && args->u.obj.len == 2U) {
+        for (size_t i = 0U; i < args->u.obj.len; ++i) {
+            const char *k = args->u.obj.entries[i].key;
+            const mzt_json *v = args->u.obj.entries[i].val;
+            if (k == NULL || v == NULL || v->type != MZT_JSON_NUMBER) {
+                continue;
+            }
+            if (strstr(k, "percent") != NULL) {
+                found_pct = true;
+                got_pct = (int)mzt_json_i64(v, -1);
+            } else if (strstr(k, "sec") != NULL) {
+                found_secs = true;
+                got_secs = (int)mzt_json_i64(v, -1);
+            }
+        }
+    }
+    mzt_json_free(msg);
+    return (rid > 0U && found_pct && found_secs && got_pct == want_pct && got_secs == want_secs) ? rid : 0U;
+}
+
+static bool smoke_threshold_ack(int peer, mzt_ipc *ipc, uint64_t rid, int pct, int secs) {
+    char reply[512];
+    char wire[4096];
+    snprintf(reply, sizeof(reply),
+             "\"ok\":true,\"scrobble_percent\":%d,\"scrobble_min_secs\":%d,"
+             "\"percent\":%d,\"seconds\":%d",
+             pct, secs, pct, secs);
+    if (!smoke_reply(peer, ipc, rid, reply)) {
+        return false;
+    }
+    if (smoke_peer_drain(peer, ipc, wire, sizeof(wire)) > 0U) {
+        uint64_t status_id = smoke_command_id(wire, "scrobblers-status");
+        if (status_id == 0U) {
+            return false;
+        }
+        char status_reply[1024];
+        snprintf(status_reply, sizeof(status_reply),
+                 "\"ok\":true,\"scrobble_percent\":%d,\"scrobble_min_secs\":%d,"
+                 "\"destinations\":[%s,%s]",
+                 pct, secs, scrob_a, scrob_b);
+        if (!smoke_reply(peer, ipc, status_id, status_reply)) {
+            return false;
+        }
+    }
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    if (st->scrobble_percent != pct || st->scrobble_min_secs != secs) {
+        if (!smoke_scrobbler_status_threshold(peer, ipc, pct, secs, scrob_a, scrob_b)) {
+            return false;
+        }
+    }
+    return st->scrobble_percent == pct && st->scrobble_min_secs == secs;
+}
+
+static bool smoke_threshold_compact_layout(mzt_ui *ui, const mzt_ipc_state *st,
+                                           mzt_renderer *rnd, bool modal) {
+    int win_w = modal ? 548 : 500;
+    umber_frame frame;
+    if (!mzt_ui_build_frame(ui, win_w, 600, st, rnd, &frame)) {
+        return false;
+    }
+    const mzt_history_pane *pane = mzt_ui_active_history_pane(ui);
+    if (pane == NULL) {
+        return false;
+    }
+    gishur_box panel = {0};
+    if (modal) {
+        panel = (gishur_box){ui->popup_modal_rect.x, ui->popup_modal_rect.y,
+                             ui->popup_modal_rect.w, ui->popup_modal_rect.h,
+                             gishur_attach_idx_invalid(), 0U};
+    } else if (!mzt_ui_find_node_box(ui, ID_CENTER_PANE, &panel)) {
+        return false;
+    }
+    const mzt_hist_hit_kind kinds[5] = {
+        MZT_HHIT_BF_SVC, MZT_HHIT_BF_START, MZT_HHIT_BF_RESET,
+        MZT_HHIT_SCROB_THRESH_PCT, MZT_HHIT_SCROB_THRESH_SECS,
+    };
+    gishur_box boxes[5] = {0};
+    const gishur_box vp = pane->tabs[1].viewport;
+    float content_bottom = panel.y + panel.height - 40.0f;
+    for (int i = 0; i < 5; ++i) {
+        if (!smoke_find_hist_hit(ui, kinds[i], &boxes[i])) {
+            return false;
+        }
+        if (boxes[i].width <= 4.0f || boxes[i].height <= 4.0f) {
+            return false;
+        }
+        if (boxes[i].x < panel.x - 0.5f || boxes[i].x + boxes[i].width > panel.x + panel.width + 0.5f) {
+            return false;
+        }
+        if (boxes[i].y < vp.y + vp.height - 0.5f || boxes[i].y + boxes[i].height > content_bottom + 0.5f) {
+            return false;
+        }
+    }
+    for (int i = 0; i < 5; ++i) {
+        for (int j = i + 1; j < 5; ++j) {
+            if (smoke_boxes_overlap(&boxes[i], &boxes[j])) {
+                return false;
+            }
+        }
+    }
+    /* At 500px width threshold wraps below backfill buttons on row 2. */
+    return boxes[3].y >= boxes[0].y + boxes[0].height && boxes[4].y >= boxes[0].y + boxes[0].height;
+}
+
+static bool smoke_threshold_typing_and_validation(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
+                                                  int peer, bool modal) {
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    mzt_history_pane *pane = mzt_ui_active_history_pane(ui);
+    umber_frame frame;
+    char wire[4096];
+    if (!mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, ID_SCROB_THRESH_LBL, "Threshold") ||
+        !smoke_frame_has_text(&frame, ID_SCROB_THRESH_PCT, "50%") ||
+        !smoke_frame_has_text(&frame, ID_SCROB_THRESH_OR, "or") ||
+        !smoke_frame_has_text(&frame, ID_SCROB_THRESH_SECS, "240 s")) {
+        return false;
+    }
+
+    /* Click pct, type, arrow keys (no transient writes), Enter commits once. */
+    if (!smoke_click_threshold(ui, ipc, MZT_HHIT_SCROB_THRESH_PCT) ||
+        pane->thresh_field != MZT_THRESH_PERCENT || !pane->thresh_input.focused ||
+        !p6_text_input_has_selection(&pane->thresh_input)) {
+        return false;
+    }
+    send_text_ev(ui, ipc, "75");
+    send_key_ev(ui, ipc, SDLK_UP, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_DOWN, SDL_KMOD_NONE);
+    if (strcmp(p6_text_input_text(&pane->thresh_input), "75") != 0 ||
+        smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) {
+        return false;
+    }
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    uint64_t rid = smoke_threshold_request(peer, ipc, 75, 240);
+    if (rid == 0U || pane->thresh_field != MZT_THRESH_NONE ||
+        !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, ID_SCROB_THRESH_PCT, "50%")) {
+        return false;
+    }
+    if (!smoke_threshold_ack(peer, ipc, rid, 75, 240) ||
+        !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, ID_SCROB_THRESH_PCT, "75%")) {
+        return false;
+    }
+
+    /* Escape reverts without writing. */
+    if (!smoke_click_threshold(ui, ipc, MZT_HHIT_SCROB_THRESH_SECS) ||
+        pane->thresh_field != MZT_THRESH_SECONDS) {
+        return false;
+    }
+    send_text_ev(ui, ipc, "180");
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    if (pane->thresh_field != MZT_THRESH_NONE ||
+        smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) {
+        return false;
+    }
+
+    /* Blur submits seconds once. */
+    if (!smoke_click_threshold(ui, ipc, MZT_HHIT_SCROB_THRESH_SECS) ||
+        pane->thresh_field != MZT_THRESH_SECONDS) {
+        return false;
+    }
+    send_text_ev(ui, ipc, "300");
+    float blur_x = modal ? (ui->popup_modal_rect.x + 12.0f) : 12.0f;
+    float blur_y = pane->tabs[1].viewport.y + 4.0f;
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, blur_x, blur_y, 1U);
+    send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, blur_x, blur_y, 1U);
+    rid = smoke_threshold_request(peer, ipc, 75, 300);
+    if (rid == 0U || pane->thresh_field != MZT_THRESH_NONE ||
+        !smoke_threshold_ack(peer, ipc, rid, 75, 300) ||
+        !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, ID_SCROB_THRESH_SECS, "300 s")) {
+        return false;
+    }
+
+    /* Unchanged submit does not write and sets no error. */
+    mzt_ui_set_notice(ui, "");
+    if (!smoke_click_threshold(ui, ipc, MZT_HHIT_SCROB_THRESH_PCT)) {
+        return false;
+    }
+    send_key_ev(ui, ipc, SDLK_KP_ENTER, SDL_KMOD_NONE);
+    return pane->thresh_field == MZT_THRESH_NONE && !ui->status_notice_is_error &&
+           smoke_peer_drain(peer, ipc, wire, sizeof(wire)) == 0U;
+}
+
+static bool smoke_threshold_invalid_inputs(mzt_ui *ui, mzt_ipc *ipc, int peer) {
+    mzt_history_pane *pane = mzt_ui_active_history_pane(ui);
+    char wire[4096];
+    static const char *const bad_pct[] = {"0", "101", "-5", "12.5", "abc", "", "9999999999"};
+    for (size_t i = 0U; i < sizeof(bad_pct) / sizeof(bad_pct[0]); ++i) {
+        mzt_ui_set_notice(ui, "");
+        if (!smoke_click_threshold(ui, ipc, MZT_HHIT_SCROB_THRESH_PCT)) {
+            return false;
+        }
+        (void)p6_text_input_set_text(&pane->thresh_input, bad_pct[i]);
+        send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+        if (pane->thresh_field != MZT_THRESH_NONE || !ui->status_notice_is_error ||
+            smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) {
+            return false;
+        }
+    }
+    static const char *const bad_secs[] = {"0", "3601", "-1", "240s", ""};
+    for (size_t i = 0U; i < sizeof(bad_secs) / sizeof(bad_secs[0]); ++i) {
+        mzt_ui_set_notice(ui, "");
+        if (!smoke_click_threshold(ui, ipc, MZT_HHIT_SCROB_THRESH_SECS)) {
+            return false;
+        }
+        (void)p6_text_input_set_text(&pane->thresh_input, bad_secs[i]);
+        send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+        if (pane->thresh_field != MZT_THRESH_NONE || !ui->status_notice_is_error ||
+            smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool smoke_threshold_drag_and_wheel(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd, int peer) {
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    mzt_history_pane *pane = mzt_ui_active_history_pane(ui);
+    umber_frame frame;
+    char wire[4096];
+    gishur_box pct_b = {0};
+    gishur_box secs_b = {0};
+    if (!mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+        !smoke_find_hist_hit(ui, MZT_HHIT_SCROB_THRESH_PCT, &pct_b) ||
+        !smoke_find_hist_hit(ui, MZT_HHIT_SCROB_THRESH_SECS, &secs_b)) {
+        return false;
+    }
+
+    /* Horizontal drag on percentage previews with clamping and commits once on release. */
+    float px0 = pct_b.x + pct_b.width * 0.5f;
+    float py0 = pct_b.y + pct_b.height * 0.5f;
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, px0, py0, 1U);
+    send_mouse_move_ev(ui, ipc, px0 + 300.0f, py0, SDL_BUTTON_LMASK);
+    if (!pane->thresh_drag_active || pane->thresh_drag_preview != 100 ||
+        smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) {
+        return false;
+    }
+    send_mouse_move_ev(ui, ipc, px0 - 300.0f, py0, SDL_BUTTON_LMASK);
+    if (pane->thresh_drag_preview != 1 || smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) {
+        return false;
+    }
+    send_mouse_move_ev(ui, ipc, px0 + 10.0f, py0, SDL_BUTTON_LMASK);
+    if (pane->thresh_drag_preview != 80 || smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) {
+        return false;
+    }
+    send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, px0 + 10.0f, py0, 1U);
+    uint64_t rid = smoke_threshold_request(peer, ipc, 80, 300);
+    if (rid == 0U || pane->thresh_drag_armed || !smoke_threshold_ack(peer, ipc, rid, 80, 300) ||
+        !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame)) {
+        return false;
+    }
+
+    /* Escape cancels drag with zero writes. */
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, px0, py0, 1U);
+    send_mouse_move_ev(ui, ipc, px0 + 20.0f, py0, SDL_BUTTON_LMASK);
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, px0 + 20.0f, py0, 1U);
+    if (pane->thresh_drag_armed || smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) {
+        return false;
+    }
+
+    /* Wheel on seconds: 1s per detent, trackpad fractional accumulation, consumed locally. */
+    float sx0 = secs_b.x + secs_b.width * 0.5f;
+    float sy0 = secs_b.y + secs_b.height * 0.5f;
+    pane->tabs[1].y = 0.0;
+    send_wheel_ev(ui, ipc, sx0, sy0, 0.0f, 1.0f);
+    rid = smoke_threshold_request(peer, ipc, 80, 301);
+    if (rid == 0U || pane->tabs[1].y != 0.0 || !smoke_threshold_ack(peer, ipc, rid, 80, 301) ||
+        !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame)) {
+        return false;
+    }
+    for (int i = 0; i < 3; ++i) {
+        send_wheel_ev(ui, ipc, sx0, sy0, 0.0f, 0.3f);
+        if (smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) {
+            return false;
+        }
+    }
+    send_wheel_ev(ui, ipc, sx0, sy0, 0.0f, 0.3f);
+    rid = smoke_threshold_request(peer, ipc, 80, 302);
+    if (rid == 0U || !smoke_threshold_ack(peer, ipc, rid, 80, 302) ||
+        !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame)) {
+        return false;
+    }
+
+    /* Bounds clamping on wheel (3600 upper and 1 lower) writes nothing. */
+    if (!smoke_scrobbler_status_threshold(peer, ipc, 80, 3600, scrob_a, scrob_b) ||
+        !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame)) {
+        return false;
+    }
+    send_wheel_ev(ui, ipc, sx0, sy0, 0.0f, 1.0f);
+    if (smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) {
+        return false;
+    }
+    if (!smoke_scrobbler_status_threshold(peer, ipc, 80, 1, scrob_a, scrob_b) ||
+        !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame)) {
+        return false;
+    }
+    send_wheel_ev(ui, ipc, sx0, sy0, 0.0f, -1.0f);
+    if (smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) {
+        return false;
+    }
+
+    /* Wheel on percentage steps 1% and consumes locally. */
+    send_wheel_ev(ui, ipc, px0, py0, 0.0f, -1.0f);
+    rid = smoke_threshold_request(peer, ipc, 79, 1);
+    return rid != 0U && smoke_threshold_ack(peer, ipc, rid, 79, 1);
+}
+
+static bool smoke_threshold_stale_and_reconnect(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
+                                                int *peer_ptr) {
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    mzt_history_pane *pane = mzt_ui_active_history_pane(ui);
+    umber_frame frame;
+    char wire[4096];
+
+    /* Stale click before repaint is refused. */
+    if (!smoke_scrobbler_status_threshold(*peer_ptr, ipc, 50, 240, scrob_a, scrob_b) ||
+        !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+        !smoke_scrobbler_status_threshold(*peer_ptr, ipc, 55, 240, scrob_a, scrob_b)) {
+        return false;
+    }
+    mzt_ui_set_notice(ui, "");
+    if (!smoke_click_threshold(ui, ipc, MZT_HHIT_SCROB_THRESH_PCT) ||
+        pane->thresh_field != MZT_THRESH_NONE || !ui->status_notice_is_error ||
+        smoke_peer_drain(*peer_ptr, ipc, wire, sizeof(wire)) != 0U) {
+        return false;
+    }
+
+    /* Non-threshold status refresh preserves active edit. */
+    if (!mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+        !smoke_click_threshold(ui, ipc, MZT_HHIT_SCROB_THRESH_PCT) ||
+        pane->thresh_field != MZT_THRESH_PERCENT) {
+        return false;
+    }
+    send_text_ev(ui, ipc, "62");
+    if (!smoke_scrobbler_status_threshold(*peer_ptr, ipc, 55, 240, scrob_b, scrob_a) ||
+        !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+        pane->thresh_field != MZT_THRESH_PERCENT ||
+        strcmp(p6_text_input_text(&pane->thresh_input), "62") != 0) {
+        return false;
+    }
+
+    /* External threshold change cancels edit without overwriting server state. */
+    mzt_ui_set_notice(ui, "");
+    if (!smoke_scrobbler_status_threshold(*peer_ptr, ipc, 55, 180, scrob_b, scrob_a)) {
+        return false;
+    }
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    if (pane->thresh_field != MZT_THRESH_NONE || !ui->status_notice_is_error ||
+        smoke_peer_drain(*peer_ptr, ipc, wire, sizeof(wire)) != 0U) {
+        return false;
+    }
+
+    /* Reconnect cancels active edit even if values match. */
+    if (!mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+        !smoke_click_threshold(ui, ipc, MZT_HHIT_SCROB_THRESH_SECS) ||
+        pane->thresh_field != MZT_THRESH_SECONDS) {
+        return false;
+    }
+    send_text_ev(ui, ipc, "200");
+    close(*peer_ptr);
+    *peer_ptr = -1;
+    if (!smoke_scrobbler_peer(ipc, peer_ptr) ||
+        !smoke_scrobbler_status_threshold(*peer_ptr, ipc, 55, 180, scrob_a, scrob_b)) {
+        return false;
+    }
+    mzt_ui_set_notice(ui, "");
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    if (pane->thresh_field != MZT_THRESH_NONE || !ui->status_notice_is_error ||
+        smoke_peer_drain(*peer_ptr, ipc, wire, sizeof(wire)) != 0U) {
+        return false;
+    }
+
+    /* Demo mode click+type and wheel update confirmed state directly. */
+    mzt_ipc_load_demo_fixture(ipc);
+    if (!mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+        !smoke_click_threshold(ui, ipc, MZT_HHIT_SCROB_THRESH_PCT)) {
+        return false;
+    }
+    send_text_ev(ui, ipc, "65");
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    if (st->scrobble_percent != 65) {
+        return false;
+    }
+    int secs_before = mzt_scrob_threshold_seconds(st);
+    gishur_box secs_b = {0};
+    if (!mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, ID_SCROB_THRESH_PCT, "65%") ||
+        !smoke_find_hist_hit(ui, MZT_HHIT_SCROB_THRESH_SECS, &secs_b)) {
+        return false;
+    }
+    send_wheel_ev(ui, ipc, secs_b.x + secs_b.width * 0.5f, secs_b.y + secs_b.height * 0.5f, 0.0f, 1.0f);
+    return st->scrobble_min_secs == (secs_before < 3600 ? secs_before + 1 : 3600);
+}
+
+static bool smoke_scrobbler_threshold(mzt_renderer *rnd, bool modal) {
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    int peer = -1;
+    bool ok = false;
+    const char *step = "setup";
+    if (!ui || !ipc || !smoke_scrobbler_peer(ipc, &peer)) {
+        goto done;
+    }
+    mzt_ui_set_view(ui, modal ? MZT_VIEW_LIBRARY : MZT_VIEW_HISTORY);
+    if (modal) {
+        (void)mzt_ui_execute_menu_action(ui, MZT_ACT_HIST_SCROBBLERS, ipc, NULL);
+    } else {
+        ui->history_subtab = 1;
+    }
+    mzt_ui_sync_history(ui, ipc, mzt_now_ms());
+    (void)smoke_peer_drain(peer, ipc, NULL, 0);
+    if (!smoke_scrobbler_status_threshold(peer, ipc, 50, 240, scrob_a, scrob_b)) {
+        goto done;
+    }
+
+    step = "compact 500px layout";
+    if (!smoke_threshold_compact_layout(ui, st, rnd, modal)) {
+        goto done;
+    }
+    step = "typing and commit";
+    if (!smoke_threshold_typing_and_validation(ui, ipc, rnd, peer, modal)) {
+        goto done;
+    }
+    step = "invalid input rejection";
+    if (!smoke_threshold_invalid_inputs(ui, ipc, peer)) {
+        goto done;
+    }
+    step = "drag and wheel";
+    if (!smoke_threshold_drag_and_wheel(ui, ipc, rnd, peer)) {
+        goto done;
+    }
+    step = "stale, reconnect, and demo";
+    if (!smoke_threshold_stale_and_reconnect(ui, ipc, rnd, &peer)) {
+        goto done;
+    }
+    ok = true;
+done:
+    if (!ok) {
+        fprintf(stderr, "scrobbler threshold (%s) failed at %s\n", modal ? "modal" : "view", step);
+    }
+    if (peer >= 0) {
+        close(peer);
+    }
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
 bool mzt_ui_run_smoke_scrobblers(mzt_renderer *rnd) {
     for (int modal = 0; modal < 2; ++modal) {
         if (!smoke_selected_listens(rnd, modal) || !smoke_history_backlog(rnd, modal) ||
             !smoke_scrobbler_edits(rnd, modal) || !smoke_scrobbler_replies(rnd, modal) ||
-            !smoke_scrobbler_switches(rnd, modal, false) || !smoke_scrobbler_switches(rnd, modal, true)) return false;
+            !smoke_scrobbler_switches(rnd, modal, false) || !smoke_scrobbler_switches(rnd, modal, true) ||
+            !smoke_scrobbler_threshold(rnd, modal)) return false;
     }
     return true;
 }
