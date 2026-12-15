@@ -7,7 +7,13 @@
 - Open **View > Now Playing** or press **F11** for a fullscreen player.
   Choose Glasswave for a glass wave that responds to the music, or Sleeve
   for a large album cover. Both views control the current playback and
-  queue. Reduce motion with **M** and return to Classic with **Esc**.
+  queue. Glasswave reflects the moving fins in water and responds to
+  presses on the amber play control. Reduce motion with **M** and return
+  to Classic with **Esc**.
+- In development builds, use **F9** for fullscreen notes with clean scene
+  captures and **F12** to adjust and compare materials. Glasswave and
+  Sleeve keep separate settings. Check the live audio indicator and tune
+  the strength of the music response independently of ambient motion.
 - Find Classic settings with `Ctrl+,`, preview appearance changes, and
   adjust playback, queue and audio options alongside the existing menus.
 - Edit the scrobbling percentage and seconds in place by dragging, turning

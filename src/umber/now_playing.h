@@ -2,11 +2,19 @@
 
 #include "access_host.h"
 #include "now_art.h"
+#include "studio_bridge.h"
 
 /* SDL and IPC share the desktop thread. The completed frame owns the presented
  * control identities until dispatch, withdrawal or the next successful draw. */
 typedef struct mzt_now_player {
     mzt_access_host *host;
+    mzt_studio_bridge *bridge;
+    const mzt_paths *paths;
+#if MUZAITEN_UMBER_DEV_TOOLS
+    struct mzt_now_canvas *canvas;
+    struct mzt_now_pins *pins;
+    struct mzt_now_studio *studio;
+#endif
     const mzt_renderer *renderer;
     SDL_Window *window;
     SDL_GPUDevice *device;

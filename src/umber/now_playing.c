@@ -8,6 +8,60 @@
 #include <string.h>
 #include <strings.h>
 
+#if MUZAITEN_UMBER_DEV_TOOLS
+#include "now_canvas.h"
+#include "now_pins.h"
+#include "now_studio.h"
+
+static bool editing(const mzt_now_player *p) {
+    return mzt_now_pins_active(p->pins) || mzt_now_studio_active(p->studio);
+}
+
+static bool tool_event(mzt_now_player *p, const SDL_Event *e) {
+    bool was = editing(p);
+    if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat &&
+        !(e->key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI | SDL_KMOD_ALT | SDL_KMOD_SHIFT))) {
+        if (e->key.key == SDLK_F9 && p->pins) {
+            mzt_now_studio_cancel(p->studio);
+        } else if (e->key.key == SDLK_F12 && p->studio) {
+            mzt_now_pins_cancel(p->pins);
+        }
+    }
+    bool used = mzt_now_pins_event(p->pins, e) || mzt_now_studio_event(p->studio, e);
+    if (was != editing(p)) {
+        mzt_access_host_withdraw(p->host);
+    }
+    if (used || was || editing(p)) {
+        p->redraw = true;
+        return true;
+    }
+    return false;
+}
+
+static void decorate(void *data, int w, int h) {
+    mzt_now_player *p = data;
+    if (!editing(p)) {
+        return;
+    }
+    const umber_studio_canvas_ops *ops = mzt_now_canvas_begin(p->canvas, w, h);
+    if (!ops) {
+        return;
+    }
+    if (mzt_now_pins_active(p->pins)) {
+        mzt_now_pins_draw(p->pins, ops);
+    } else {
+        mzt_now_studio_draw(p->studio, ops);
+    }
+    const uint8_t *rgba = mzt_now_canvas_finish(p->canvas);
+    gw_overlay(p->view, rgba, w, h, mzt_now_canvas_revision(p->canvas));
+}
+#else
+static bool editing(const mzt_now_player *p) {
+    (void)p;
+    return false;
+}
+#endif
+
 _Static_assert((int)MZT_VISUALIZER_BAND_COUNT == (int)GW_BANDS, "spectrum projection size");
 
 /* The epoch gates track-scoped gestures. A new playback of the same occurrence
@@ -177,7 +231,7 @@ static bool commit(mzt_now_player *p, gw_intent intent) {
 
 static bool send_event(void *data, const SDL_Event *e) {
     mzt_now_player *p = data;
-    if (!p->view || !p->visible || p->closing) {
+    if (!p->view || !p->visible || p->closing || editing(p)) {
         return false;
     }
     gw_intent intent = {0};
@@ -195,6 +249,11 @@ static double display_rate(SDL_Window *win) {
 
 bool mzt_now_player_event(mzt_now_player *p, const SDL_Event *e) {
     if (e->type == SDL_EVENT_MOUSE_REMOVED && p->window) {
+#if MUZAITEN_UMBER_DEV_TOOLS
+        if (p->canvas) {
+            (void)tool_event(p, e);
+        }
+#endif
         (void)send_event(p, e);
     }
     if (!p->window || SDL_GetWindowFromEvent(e) != p->window) {
@@ -209,6 +268,11 @@ bool mzt_now_player_event(mzt_now_player *p, const SDL_Event *e) {
             p->refresh = display_rate(p->window);
         }
     }
+#if MUZAITEN_UMBER_DEV_TOOLS
+    if (p->canvas && tool_event(p, e)) {
+        return true;
+    }
+#endif
     (void)send_event(p, e);
     return true;
 }
@@ -226,6 +290,14 @@ void mzt_now_player_close(mzt_now_player *p) {
         fprintf(stderr, "Now Playing closed: frames=%llu signal_frames=%llu first_draw_ms=%.1f\n",
                 (unsigned long long)p->frames, (unsigned long long)p->signals, p->first_ms);
     }
+#if MUZAITEN_UMBER_DEV_TOOLS
+    mzt_now_pins_destroy(p->pins);
+    mzt_now_studio_destroy(p->studio);
+    mzt_now_canvas_destroy(p->canvas);
+    p->pins = NULL;
+    p->studio = NULL;
+    p->canvas = NULL;
+#endif
     mzt_now_art_destroy(p->art);
     gw_close(p->view);
     SDL_DestroyWindow(p->window);
@@ -283,11 +355,22 @@ static bool start(mzt_now_player *p) {
         }
     }
     gw_host context = {.device = p->device};
+#if MUZAITEN_UMBER_DEV_TOOLS
+    context.decorate = decorate;
+    context.user = p;
+#endif
     context.faces = mzt_renderer_faces(p->renderer, &context.face_count);
     p->view = gw_open_on(p->window, p->style, p->reduced, &context);
     if (!p->view || !p->art) {
         return false;
     }
+#if MUZAITEN_UMBER_DEV_TOOLS
+    p->canvas = mzt_now_canvas_create(context.faces, context.face_count);
+    if (p->canvas) {
+        p->pins = mzt_now_pins_create(p->bridge, p->window, p->view, p->paths);
+        p->studio = mzt_now_studio_create(p->window, p->view, p->paths);
+    }
+#endif
     (void)SDL_SetWindowFullscreen(p->window, true);
     if (!SDL_ShowWindow(p->window)) {
         return false;
@@ -320,7 +403,7 @@ static bool present(mzt_now_player *p, double now, bool active) {
     gw_frame fresh;
     project(p, s, now, &fresh);
     bool changed = mzt_now_art_update(p->art, p->host->ui, p->host->ipc, &fresh);
-    if (!p->redraw && !changed && p->reduced && !fresh.playing && !gw_art_waiting(p->view) && !p->host->accepted &&
+    if (!editing(p) && !p->redraw && !changed && p->reduced && !fresh.playing && !gw_art_waiting(p->view) && !p->host->accepted &&
         p->frames) {
         gw_frame state = fresh;
         for (int i = 0; i < GW_TRACKS; i++) {
@@ -335,6 +418,12 @@ static bool present(mzt_now_player *p, double now, bool active) {
             return true;
         }
     }
+#if MUZAITEN_UMBER_DEV_TOOLS
+    if (p->canvas) {
+        mzt_now_studio_signal(p->studio, s->visualizer_available && fresh.playing && !p->reduced);
+        mzt_now_studio_sync(p->studio);
+    }
+#endif
     if (!gw_draw(p->view, &fresh, w, h, (now - p->origin_ms) * .001, NULL)) {
         return false;
     }
@@ -350,7 +439,7 @@ static bool present(mzt_now_player *p, double now, bool active) {
     for (int i = 0; i < GW_TRACKS; i++) {
         p->shown.tracks[i].rgba = NULL;
     }
-    if (active) {
+    if (active && !editing(p)) {
         mzt_access_host_publish_now(p->host, p->window, gw_controls(p->view), gw_selection(p->view), &p->shown,
                                     send_event, p);
     }

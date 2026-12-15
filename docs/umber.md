@@ -416,6 +416,40 @@ Unsupported audio formats and runtimes without analysis leave the slow
 ambient motion available. The software renderer simplifies refraction
 and lighting and targets at most 60 frames per second.
 
+### Now Playing Studio
+
+In a desktop build with Umber developer tools, **F12** opens the material
+editor in the fullscreen window. Select a surface to filter the controls
+or press **A** for all materials. A setting applies to the material across
+the view. For example, selecting a queue sleeve reveals the frame and
+artwork controls shared by the covers. **D** moves the panel to the other
+side. **Esc** cancels a drag or closes the panel.
+
+Glasswave separates **Ambient speed** from **Audio response**. Set speed
+to zero to watch only the sound-driven movement. The indicator beside
+Audio response shows whether the player is receiving live spectrum data.
+**M** outside Studio toggles reduced motion, which also suspends the
+spectrum request. The playhead and transport continue to follow playback.
+
+Use **Tab** or **Up/Down** to choose a slider, **Left/Right** to adjust
+it, and **Shift** with the arrows for finer steps. **F** freezes material
+motion for inspection. **B** compares against the values at panel open.
+**Ctrl+Z** and **Ctrl+Y** undo and redo, and **R** restores defaults.
+The desktop saves changes on release or keyboard adjustment in
+`now-playing/glasswave.material` and `now-playing/sleeve.material` under
+the configuration directory. Values are integer percentages from 0 to 200.
+An unreadable profile disables saving to protect its contents.
+
+**F9** opens spatial pins for the current view. Click a point to attach
+a note, type and press **Enter** to save. Click a marker to edit the note,
+drag to re-anchor it or use the camera to retake its capture. **F9**
+returns to the player. Editing consumes player input. A queue annotation
+follows the occurrence while it is visible. The default files are
+`pins-glasswave.json` and `pins-sleeve.json` beside Classic's pins. The
+paired JPEG XL and UMBF files show the scene without editor overlays,
+including visible track titles and cover art. The UMBF holds a single
+rendered image. Treat captures as private listening data.
+
 ## Interaction and desktop controls
 
 The Library track table starts with the first page from the runtime and applies

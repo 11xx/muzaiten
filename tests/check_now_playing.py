@@ -1,9 +1,10 @@
 """Exercise Now Playing through the launcher, desktop protocol and real runtime.
 
-    tools/test-session build python3 -IBu tests/check_now_playing.py build [--core]
+    tools/test-session build python3 -IBu tests/check_now_playing.py build [--core] [--studio]
 
 The default checks legacy storage. --core stages the synthetic paired stores
-and verifies saved likes. Requires Xvfb, xauth, xdotool and FFmpeg.
+and verifies saved likes. --studio exercises fullscreen pins and material
+editing on a developer build instead of the transport checks. Requires Xvfb, xauth, xdotool and FFmpeg.
 For screenshots, pass a writable directory as the first argument to
 tools/test-session and after --capture. Only screenshot collection requires
 ImageMagick.
@@ -15,12 +16,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess as sp
 import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check_umber_ipc import UnixJsonClient, write_minimal_png
+from check_umber_ipc import UnixJsonClient, is_valid_jxl, write_minimal_png
 
 
 def until(description, read, ready):
@@ -81,6 +83,148 @@ def ctl(*args):
     reply = json.loads(result.stdout)
     assert reply["ok"], reply
     return reply
+
+
+def exercise_studio(classic, visible, tree, stale, paused):
+    profile = Path(os.environ["MUZAITEN_STATE_ROOT"])
+    pins = profile / "state/umber/pins-glasswave.json"
+    materials = profile / "config/now-playing"
+    glass = materials / "glasswave.material"
+    sleeve = materials / "sleeve.material"
+    rows = "water reflection caustics amber edge tint lens response motion".split()
+    defaults = dict.fromkeys(rows, 100)
+
+    def open_player():
+        xdo("windowfocus", "--sync", classic, "key", "F11")
+        _, nodes = tree("now-playing", lambda n: n["now/toggle"]["label"] == "Play")
+        assert nodes["now/switch"]["label"] == "Switch to Sleeve"
+        window, = set(visible()) - {classic}
+        xdo("windowfocus", "--sync", window)
+        x, y, w, h = nodes["now/toggle"]["box"]
+        return window, (round(x + w / 2), round(y + h / 2)), nodes["now/window"]["box"][2:]
+
+    def unchanged():
+        current = ctl("status")
+        assert current["play_instance_id"] == paused["play_instance_id"], current
+        assert current["track"]["occurrence_id"] == paused["track"]["occurrence_id"], current
+        for field in ("state", "volume", "repeat", "shuffle"):
+            assert current["playback"][field] == paused["playback"][field], current
+        assert abs(current["playback"]["elapsed"] - paused["playback"]["elapsed"]) < .5, current
+
+    def pixels(x, y, w, h):
+        return sp.check_output([
+            "ffmpeg", "-v", "error", "-nostdin", "-f", "x11grab", "-probesize", "32", "-draw_mouse", "0",
+            "-window_id", window, "-video_size", f"{w}x{h}", "-i", f"{os.environ['DISPLAY']}+{x},{y}",
+            "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"], timeout=5)
+
+    def banner():
+        # Wait for the pin banner so the reopened marks are laid out before hit testing.
+        strip = pixels(width // 2 - 48, 12, 96, 10)
+        return sum(r > 185 and g < 90 and b > 90 for r, g, b in struct.iter_unpack("BBB", strip)) > 100
+
+    def annotate(text, expected):
+        revision, _ = tree("now-playing")
+        xdo("key", "F9")
+        until("pin banner", banner, bool)
+        stale(revision)
+        xdo("mousemove", "--window", window, *orb, "click", 1)
+        until("pin capture", pins.exists, bool)
+        unchanged()
+        xdo("type", "--delay", 35, text)
+        capture("pin-card" if text == expected else "pin-reopened", window)
+        xdo("key", "Return")
+        data = until("saved pin", lambda: json.loads(pins.read_text()),
+                     lambda d: len(d["pins"]) == 1 and d["pins"][0]["text"] == expected)
+        assert data["format"] == "umber-pins/1"
+        xdo("key", "F9")
+        until("pin mode closed", banner, lambda shown: not shown)
+        unchanged()
+        return data["pins"][0]
+
+    def saved(path, expected):
+        def read():
+            if not path.exists():
+                return None
+            settings = {}
+            for line in path.read_text().splitlines():
+                if line and not line.startswith("#"):
+                    key, value = line.split("=", 1)
+                    settings[key] = int(value)
+            return settings
+        until(f"{path.name} {expected}", read, lambda actual: actual == expected)
+
+    def water():
+        # Only sample the scene, excluding the editor on the right.
+        return hashlib.sha256(pixels(0, height // 3, width // 2, height // 4)).hexdigest()
+
+    window, orb, (width, height) = open_player()
+    pin = annotate("play pin", "play pin")
+    assert (pin["view"], pin["theme"], pin["node_label"]) == ("now-playing", "glasswave", "Play orb"), pin
+    assert pin["node_id"] and abs(pin["u"] - .5) < .02 and abs(pin["v"] - .5) < .02, pin
+    assert (pin["shot_w"], pin["shot_h"]) == (width, height), pin
+    shot, frame = Path(pin["shot_png"]), Path(pin["shot_umbf"])
+    assert shot.parent == frame.parent == pins.parent and shot == frame.with_suffix(".jxl"), pin
+    assert frame.suffix == ".umbf" and frame.stat().st_size > width * height * 4
+    assert shot.stat().st_size > 64 and is_valid_jxl(shot.read_bytes())
+    with frame.open("rb") as stream:
+        magic, _, _, w, h, _, images, _, frames = struct.unpack("<4s8I", stream.read(36))
+    assert (magic, w, h, images, frames) == (b"UMBF", width, height, 1, 1)
+    print("Pinned the Play orb with a note, JPEG XL and a fullscreen Umber frame")
+
+    revision, _ = tree("now-playing")
+    xdo("key", "F12")
+    initial = water()
+    until("moving water", water, lambda digest: digest != initial)
+    xdo("key", "f", "Right")
+    edited = dict(defaults, water=105)
+    saved(glass, edited)
+    stale(revision)
+    frozen = until("frozen water", water, lambda digest: water() == digest)
+    capture("studio-glasswave", window)
+    xdo("key", "b")
+    before = until("original ripples", water, lambda digest: digest != frozen and water() == digest)
+    saved(glass, edited)
+    xdo("key", "b")
+    until("edited ripples", water, lambda digest: digest == frozen)
+    xdo("key", "ctrl+z")
+    saved(glass, defaults)
+    until("undo on screen", water, lambda digest: digest == before)
+    xdo("key", "ctrl+y")
+    saved(glass, edited)
+    until("redo on screen", water, lambda digest: digest == frozen)
+    xdo("key", *(["Down", "Right"] * (len(rows) - 1)))
+    saved(glass, dict.fromkeys(rows, 105))
+    xdo("key", "r")
+    saved(glass, defaults)
+    xdo("mousemove", "--window", window, *orb, "click", 1, "key", "Right")
+    saved(glass, dict(defaults, amber=105))
+    unchanged()
+    xdo("key", "r", "a", "Right")
+    saved(glass, edited)
+    print("All Glasswave sliders saved. Freeze, Before, Undo and Redo matched rendered water. Reset restored defaults")
+
+    xdo("key", "Escape", "2")
+    tree("now-playing", lambda n: n["now/switch"]["label"] == "Switch to Glasswave")
+    xdo("key", "F12", "Left")
+    saved(sleeve, dict(edge=95, tint=100, motion=100))
+    saved(glass, edited)
+    capture("studio-sleeve", window)
+    unchanged()
+    xdo("key", "Escape", "1")
+    tree("now-playing", lambda n: n["now/switch"]["label"] == "Switch to Sleeve")
+    xdo("key", "Escape")
+    tree("queue")
+
+    window, orb, (width, height) = open_player()
+    reopened = annotate(" saved", "play pin saved")
+    assert reopened == dict(pin, text="play pin saved"), reopened
+    xdo("key", "F12", "Right")
+    saved(glass, dict(defaults, water=110))
+    saved(sleeve, dict(edge=95, tint=100, motion=100))
+    xdo("key", "Escape", "Escape")
+    tree("queue")
+    unchanged()
+    print("Reopened the same pin and persisted material. Sleeve stayed separate and transport stayed paused")
 
 
 def exercise(host, desktop, runtime, files):
@@ -187,6 +331,11 @@ def exercise(host, desktop, runtime, files):
     assert active["output"]["transport"] == "silent" and active["track"]["occurrence_id"] == original[0]
     assert active["track"]["title"] == files[0].stem
     classic_window, = visible()
+    if options.studio:
+        ctl("pause")
+        exercise_studio(classic_window, visible, tree, stale, status(state="paused"))
+        assert queue() == original
+        return
     revision, classic = tree("queue", lambda n: "frame/menu[1]" in n)
     assert classic["frame/menu[1]"]["label"] == "View"
     activate("frame/menu[1]")
@@ -375,6 +524,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
     parser.add_argument("--core", action="store_true")
+    parser.add_argument("--studio", action="store_true")
     parser.add_argument("--capture", type=Path)
     parser.add_argument("--backend", default="cpu", choices=("cpu", "vulkan"))
     options = parser.parse_args()

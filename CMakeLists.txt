@@ -1652,7 +1652,8 @@ add_executable(muzaiten-umber
     src/umber/main.c
 )
 if(MUZAITEN_UMBER_DEV_TOOLS)
-    target_sources(muzaiten-umber PRIVATE src/umber/studio_bridge.c)
+    target_sources(muzaiten-umber PRIVATE src/umber/studio_bridge.c
+        src/umber/now_canvas.c src/umber/now_pins.c src/umber/now_studio.c)
 endif()
 set_target_properties(muzaiten-umber PROPERTIES
     AUTOMOC OFF
