@@ -261,6 +261,10 @@ struct mzt_ipc {
     char actor_id[64];
     uint64_t next_command_id;
     uint64_t next_request_id;
+    uint64_t last_audio_request;
+    uint64_t last_ranking_write;
+    uint64_t last_resume_write;
+    uint64_t last_budget_write;
 
     char *rx_buf;
     size_t rx_len;
@@ -1183,6 +1187,15 @@ static bool push_pending_full(mzt_ipc *c, uint64_t req_id, req_kind kind, int of
     copy_str(pr->aux_str, sizeof(pr->aux_str), aux_str);
     copy_str(pr->cmd_name, sizeof(pr->cmd_name), cmd_name);
     pr->sent_ms = ipc_now_ms();
+    if (kind == REQ_PLAYBACK_RESUME_APPLY) {
+        c->last_resume_write = req_id;
+        c->st.resume_saving = true;
+    }
+    if (kind == REQ_ARTWORK_CACHE_MUTATE && aux_id > 0) {
+        c->last_budget_write = req_id;
+        c->st.artwork_budget_saving = true;
+    }
+    if (kind == REQ_RANKING_CONFIG_SET) c->last_ranking_write = req_id;
     return true;
 }
 
@@ -8502,6 +8515,31 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
     mzt_read_scope scope = read_scope(pr.kind);
     if (scope != MZT_READ_SCOPE_NONE && req_id != 0ULL && req_id != c->read_request_id[scope]) return true;
     bool ok = mzt_json_bool(j_ok, false);
+    if ((pr.kind == REQ_RANKING_CONFIG_SET || pr.kind == REQ_RANKING_CONFIG_GET) &&
+        pr.req_id < c->last_ranking_write) return true;
+    if (pr.kind == REQ_PLAYBACK_RESUME_APPLY && pr.req_id == c->last_resume_write)
+        s->resume_saving = false;
+    if (pr.kind == REQ_PLAYBACK_RESUME_STATUS && pr.req_id < c->last_resume_write) return true;
+    if (pr.kind == REQ_ARTWORK_CACHE_STATUS && pr.req_id < c->last_budget_write) return true;
+    if (pr.kind == REQ_ARTWORK_CACHE_MUTATE && pr.aux_id > 0) {
+        if (pr.req_id == c->last_budget_write) {
+            s->artwork_budget_saving = false;
+            if (!ok) (void)mzt_ipc_artwork_cache_status(c);
+        }
+        if (ok) s->artwork_cache.user_budget_bytes = pr.aux_id - 1;
+    }
+    if (pr.kind == REQ_AUDIO_PROFILE_STATUS || pr.kind == REQ_AUDIO_PROFILE_SET ||
+        pr.kind == REQ_AUDIO_DEVICE_MUTATE) {
+        /* A late device enumeration must not undo a newer profile selection. */
+        if (pr.req_id < c->last_audio_request && ok) return true;
+        if (pr.req_id >= c->last_audio_request) {
+            c->last_audio_request = pr.req_id;
+            if (!ok && pr.kind == REQ_AUDIO_PROFILE_SET) {
+                s->audio_profile.loaded = false;
+                (void)mzt_ipc_audio_profile_status(c);
+            }
+        }
+    }
     /* A startup measurement needs explicit v2 acknowledgements even when
      * the interactive client can tolerate missing fields from older peers. */
     if (pr.kind == REQ_HELLO || pr.kind == REQ_SUBSCRIBE ||
@@ -10135,6 +10173,8 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.scrobblers_loaded = false;
     c->st.scrobbler_removal_pending = false;
     c->st.ranking_saving = false;
+    c->st.artwork_budget_saving = false;
+    c->st.resume_saving = false;
     c->st.analysis_status_pending = false;
     c->st.search_status_requested = false;
     c->st.search_index_state[0] = '\0';
@@ -16216,8 +16256,9 @@ bool mzt_ipc_audio_profile_set_full(mzt_ipc *c, bool bit_perfect,
                                     const char *direct_device,
                                     bool auto_release_exclusive, int auto_release_timeout_sec,
                                     int read_ahead_mb) {
-    if (c == NULL) return false;
-    mzt_audio_profile *p = &c->st.audio_profile;
+    if (!c || (c->st.conn != MZT_CONN_CONNECTED && c->st.conn != MZT_CONN_DEMO)) return false;
+    mzt_audio_profile candidate = c->st.audio_profile;
+    mzt_audio_profile *p = &candidate;
     p->exclusive_mode = bit_perfect;
     copy_str(p->shared_sink, sizeof(p->shared_sink),
              (shared_sink != NULL && shared_sink[0] != '\0') ? shared_sink : "auto");
@@ -16242,15 +16283,15 @@ bool mzt_ipc_audio_profile_set_full(mzt_ipc *c, bool bit_perfect,
         copy_str(p->output_status_text, sizeof(p->output_status_text), "Playing directly to an ALSA device.");
     } else {
         snprintf(p->output_status_text, sizeof(p->output_status_text),
-                 "Using %s. Now playing to %s.",
+                 "Using %.31s. Now playing to %.127s.",
                  p->shared_sink[0] ? p->shared_sink : "auto",
                  p->shared_endpoint[0] ? p->shared_endpoint : "System managed");
     }
-    for (size_t i = 0U; i < p->device_count; ++i) {
-        p->devices[i].active = (active_dev[0] != '\0' && strcmp(p->devices[i].id, active_dev) == 0);
-    }
-    c->st.state_version++;
-    if (c->st.conn != MZT_CONN_CONNECTED) {
+    if (c->st.conn == MZT_CONN_DEMO) {
+        c->st.audio_profile = candidate;
+        for (size_t i = 0; i < p->device_count; ++i)
+            p->devices[i].active = active_dev[0] && !strcmp(p->devices[i].id, active_dev);
+        c->st.state_version++;
         copy_str(c->st.dialog_notice, sizeof(c->st.dialog_notice), "Playback profile applied.");
         c->st.dialog_notice_is_error = false;
         return true;
@@ -16288,6 +16329,11 @@ bool mzt_ipc_audio_profile_set_full(mzt_ipc *c, bool bit_perfect,
     bool ok = !jb.failed && send_json_line_full(c, jb.data, REQ_AUDIO_PROFILE_SET, 0, 0, 0, NULL,
                                                 "Playback profile applied.");
     jbuf_free(&jb);
+    if (ok) {
+        c->last_audio_request = c->next_request_id - 1U;
+        c->st.audio_profile = candidate;
+        c->st.state_version++;
+    }
     return ok;
 }
 
@@ -16439,6 +16485,15 @@ bool mzt_ipc_artwork_cache_set_budget(mzt_ipc *c, int64_t budget_bytes) {
     const int64_t min_fixed = 64LL * 1024LL * 1024LL;
     if (budget_bytes < 0) budget_bytes = 0;
     if (budget_bytes > 0 && budget_bytes < min_fixed) budget_bytes = min_fixed;
+    if (c->st.conn == MZT_CONN_CONNECTED) {
+        if (budget_bytes == INT64_MAX) return false;
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "{\"command\":\"artwork-cache-set-budget\",\"args\":{\"budget_bytes\":%lld}}",
+                 (long long)budget_bytes);
+        return send_json_line_full(c, line, REQ_ARTWORK_CACHE_MUTATE, 0, 0, budget_bytes + 1, NULL, "Artwork cache budget saved.");
+    }
+    if (c->st.conn != MZT_CONN_DEMO) return false;
     c->st.artwork_cache.user_budget_bytes = budget_bytes;
     if (budget_bytes > 0) {
         c->st.artwork_cache.budget_bytes = budget_bytes;
@@ -16446,16 +16501,9 @@ bool mzt_ipc_artwork_cache_set_budget(mzt_ipc *c, int64_t budget_bytes) {
         c->st.artwork_cache.budget_bytes = c->st.artwork_cache.recommended_budget_bytes;
     }
     c->st.state_version++;
-    if (c->st.conn != MZT_CONN_CONNECTED) {
-        copy_str(c->st.dialog_notice, sizeof(c->st.dialog_notice), "Artwork cache budget saved.");
-        c->st.dialog_notice_is_error = false;
-        return true;
-    }
-    char line[192];
-    snprintf(line, sizeof(line),
-             "{\"command\":\"artwork-cache-set-budget\",\"args\":{\"budget_bytes\":%lld}}",
-             (long long)budget_bytes);
-    return send_json_line_full(c, line, REQ_ARTWORK_CACHE_MUTATE, 0, 0, 0, NULL, "Artwork cache budget saved.");
+    copy_str(c->st.dialog_notice, sizeof(c->st.dialog_notice), "Artwork cache budget saved.");
+    c->st.dialog_notice_is_error = false;
+    return true;
 }
 
 bool mzt_ipc_artwork_cache_clear(mzt_ipc *c) {
@@ -16687,7 +16735,7 @@ bool mzt_ipc_ranking_config_get(mzt_ipc *c) {
 }
 
 bool mzt_ipc_ranking_config_set(mzt_ipc *c, const mzt_search_ranking *cfg) {
-    if (c == NULL || cfg == NULL || c->st.ranking_saving) return false;
+    if (c == NULL || cfg == NULL) return false;
     if (c->st.conn == MZT_CONN_DEMO) {
         if (!mzt_search_ranking_copy(&c->st.ranking, cfg)) return false;
         c->st.ranking_rev++;
@@ -16719,7 +16767,7 @@ bool mzt_ipc_ranking_config_set(mzt_ipc *c, const mzt_search_ranking *cfg) {
     jbuf_append_raw(&jb, "]}}");
     bool ok = !jb.failed && send_json_line(c, jb.data, REQ_RANKING_CONFIG_SET, 0, 0);
     jbuf_free(&jb);
-    c->st.ranking_saving = ok;
+    if (ok) c->st.ranking_saving = true;
     return ok;
 }
 

@@ -1420,6 +1420,7 @@ typedef struct mzt_ipc_state {
     bool stop_after_loaded;
 
     mzt_artwork_cache_info artwork_cache;
+    bool artwork_budget_saving;
     mzt_radio_config radio_cfg;
     mzt_taste_profile taste_profile;
 
@@ -1472,6 +1473,7 @@ typedef struct mzt_ipc_state {
     bool playlist_notice_error;
     uint64_t playlist_notice_rev;
     mzt_playback_resume playback_resume;
+    bool resume_saving;
 
     mzt_workflow_reply workflows[MZT_WORKFLOW_COUNT];
     uint64_t observed_write_serial[2];

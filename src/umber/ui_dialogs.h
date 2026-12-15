@@ -186,9 +186,6 @@ typedef struct mzt_dialog_state {
     char props_path[512];
     mzt_ipc *props_ipc;
 
-    bool audio_draft_dirty;
-    bool audio_sync_pending;
-    bool audio_error_refresh;
     char audio_device_id[128];
     bool audio_exclusive;
     int audio_shared_sink_idx; /* 0=auto, 1=pipewire, 2=pulse, 3=alsa */
@@ -216,16 +213,8 @@ typedef struct mzt_dialog_state {
 
     int stop_after_count;
 
-    bool art_budget_dirty;
     int art_budget_mib;
-    bool art_budget_pending;
-    bool art_budget_refresh_needed;
-    int art_budget_rollback_mib;
-    int64_t art_budget_rejected_bytes;
-    uint64_t art_budget_notice_rev;
-    uint64_t art_budget_conn_gen;
 
-    bool radio_draft_dirty;
     int radio_exploration;
     int radio_batch_size;
     int radio_refill_threshold;
@@ -302,9 +291,6 @@ typedef struct mzt_dialog_state {
     bool radio_delete_pending;
     bool resume_unlimited[2];
     int resume_limits[2];
-    uint32_t resume_pending_ops;
-    uint64_t resume_notice_rev;
-    uint64_t resume_conn_gen;
     int analysis_power;
     bool analysis_semantic_loaded;
     bool analysis_semantic_enabled;
@@ -317,7 +303,6 @@ typedef struct mzt_dialog_state {
     uint64_t mpd_seen_rev;
     int library_shuffle_percent;
     int radio_shuffle_percent;
-    bool shuffle_draft_dirty;
     bool shuffle_write_pending;
     int shuffle_pending_lib;
     int shuffle_pending_radio;
@@ -364,7 +349,6 @@ typedef struct mzt_dialog_state {
     bool panel_vis_draft[4]; /* 0=artists, 1=albums, 2=tracks, 3=right_sidebar */
     bool resume_save_pos;
     bool resume_restore_startup;
-    bool resume_draft_dirty;
     int scrob_storage_idx; /* 0=System keyring, 1=Passphrase vault, 2=Session memory */
     char ti_align_draft[16];
     int ti_line_spacing_draft;

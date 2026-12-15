@@ -50,6 +50,7 @@ typedef struct mzt_session_state {
     bool track_sort_desc;
     bool files_show_unsupported;
     int lib_focus_panel;
+    int analysis_power;
     bool saved_queue_group_open[3];
     char ext_sec_collapsed[4096]; /* One '0' or '1' per shelf, omitting trailing unfolded shelves. */
     double queue_scroll_y;

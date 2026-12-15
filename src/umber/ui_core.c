@@ -3327,6 +3327,7 @@ void mzt_ui_load_workspace_and_skin(mzt_ui *ui, const char *explicit_layout_path
     if (ss->lib_focus_panel >= 0 && ss->lib_focus_panel < MZT_LP_COUNT) {
         ui->lib_focus_panel = (mzt_lib_panel_id)ss->lib_focus_panel;
     }
+    ui->dlg.analysis_power = ss->analysis_power >= 0 && ss->analysis_power < 3 ? ss->analysis_power : 0;
     memcpy(ui->saved_queue_group_open, ss->saved_queue_group_open, sizeof(ui->saved_queue_group_open));
     for (size_t i = 0U; ss->ext_sec_collapsed[i] != '\0'; ++i) {
         if (ss->ext_sec_collapsed[i] == '1' && !mzt_ext_sec_is_collapsed(ui, (int)i)) {
@@ -3381,6 +3382,7 @@ void mzt_ui_update_session(mzt_ui *ui, const mzt_window_state *window, double no
     ss.track_sort_col = ui->track_sort_col;
     ss.track_sort_desc = ui->track_sort_desc;
     ss.lib_focus_panel = (int)ui->lib_focus_panel;
+    ss.analysis_power = ui->dlg.analysis_power;
     memcpy(ss.saved_queue_group_open, ui->saved_queue_group_open, sizeof(ss.saved_queue_group_open));
     size_t folds = (size_t)ui->ext_sec_collapsed_cap;
     if (folds >= sizeof(ss.ext_sec_collapsed)) folds = sizeof(ss.ext_sec_collapsed) - 1U;

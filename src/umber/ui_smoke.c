@@ -5113,6 +5113,19 @@ static const char *smoke_ext_cfg_reply(char *buf, size_t cap, bool enable_cache,
     return (n > 0 && (size_t)n < cap) ? buf : "";
 }
 
+static bool smoke_focus_region(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
+                               umber_frame *frame, int width, int height) {
+    /* Restart and validation notices can shorten the scrollable viewport. */
+    for (int i = 0; i < 6; ++i) {
+        if (smoke_has_mgr_hit(ui, MZT_MGR_HIT_PREF_TEXT, 3))
+            return smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_TEXT, -1, 3);
+        if (ui->ext_mgr_prefs_scroll_y >= ui->ext_mgr_prefs_max_scroll) return false;
+        ui->ext_mgr_prefs_scroll_y += 44;
+        if (!mzt_ui_build_frame(ui, width, height, mzt_ipc_get_state(ipc), rnd, frame)) return false;
+    }
+    return false;
+}
+
 static bool smoke_ext_manager_preferences(mzt_renderer *rnd) {
     const int width = 1280, height = 800;
     int pair[2] = {-1, -1};
@@ -5349,14 +5362,17 @@ static bool smoke_ext_manager_preferences(mzt_renderer *rnd) {
     if (smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U ||
         ui->ext_mgr_prefs_focus_field >= 0) goto done;
 
-    step = "invalid text cue preserved across unrelated bool save and rejected text kept";
+    step = "edit the region tag";
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
-        !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_TEXT, -1, 3) ||
+        !smoke_focus_region(ui, ipc, rnd, &frame, width, height) ||
         ui->ext_mgr_prefs_focus_field != 3) goto done;
+    step = "UTF-8 field byte limit";
     send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
     send_text_ev(ui, ipc, "\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9");
     if (smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U ||
         ui->ext_mgr_prefs_draft[3].err[0] == '\0') goto done;
+    step = "click independent toggle";
+    ui->ext_mgr_prefs_scroll_y = 0;
     /* Toggling bool 0 saves bool 0 without sending invalid text 3, and preserves text 3 cue */
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
         !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_BOOL, -1, 0)) goto done;
@@ -5368,6 +5384,7 @@ static bool smoke_ext_manager_preferences(mzt_renderer *rnd) {
         mzt_json_bool(mzt_json_get(bool2_vals, "enable_cache"), false) == true &&
         mzt_json_get(bool2_vals, "region_tag") == NULL;
     mzt_json_free(bool2_cmd);
+    step = "confirm independent toggle";
     if (!bool2_ok ||
         !smoke_reply(peer, ipc, bool2_id,
             smoke_ext_cfg_reply(reply_buf, sizeof(reply_buf), true, "hi", 50, "en-US", true)) ||
@@ -5375,22 +5392,26 @@ static bool smoke_ext_manager_preferences(mzt_renderer *rnd) {
         ui->ext_mgr_prefs_draft[0].b != true ||
         ui->ext_mgr_prefs_draft[3].err[0] == '\0') goto done;
 
+    step = "rejected text cue";
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
     /* Rejected text commit must preserve typed value and show error, allowing retry */
-    if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_TEXT, -1, 3) ||
+    if (!smoke_focus_region(ui, ipc, rnd, &frame, width, height) ||
         ui->ext_mgr_prefs_focus_field != 3) goto done;
     send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
     send_text_ev(ui, ipc, "pt-BR");
     send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     uint64_t rej_txt_id = smoke_command_id(wire, "extension-settings-set");
+    step = "text rejection reply";
     if (!rej_txt_id ||
         !smoke_reply(peer, ipc, rej_txt_id, "\"ok\":false,\"error\":\"Disk full\"") ||
         !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
         strcmp(ui->ext_mgr_prefs_draft[3].text, "pt-BR") != 0 ||
         !ui->ext_mgr_prefs_notice_is_error || ui->ext_mgr_prefs_draft[3].err[0] == '\0') goto done;
-    if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_TEXT, -1, 3)) goto done;
+    if (!smoke_focus_region(ui, ipc, rnd, &frame, width, height)) goto done;
     send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    step = "retry rejected text";
     uint64_t retry_txt_id = smoke_command_id(wire, "extension-settings-set");
     if (!retry_txt_id ||
         !smoke_reply(peer, ipc, retry_txt_id,
@@ -5400,7 +5421,7 @@ static bool smoke_ext_manager_preferences(mzt_renderer *rnd) {
         ui->ext_mgr_prefs_draft[3].err[0] != '\0' || ui->ext_mgr_prefs_dirty) goto done;
 
     step = "blur commits on Back, sheet close/reopen, and helper switch";
-    if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_TEXT, -1, 3)) goto done;
+    if (!smoke_focus_region(ui, ipc, rnd, &frame, width, height)) goto done;
     send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
     send_text_ev(ui, ipc, "de-DE");
     if (smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) goto done;
@@ -5423,7 +5444,7 @@ static bool smoke_ext_manager_preferences(mzt_renderer *rnd) {
         strcmp(ui->ext_mgr_prefs_draft[3].text, "de-DE") != 0) goto done;
 
     /* Commit valid text on sheet close, then reopen and verify persisted state */
-    if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_TEXT, -1, 3)) goto done;
+    if (!smoke_focus_region(ui, ipc, rnd, &frame, width, height)) goto done;
     send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
     send_text_ev(ui, ipc, "ja-JP");
     if (smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) goto done;
@@ -5479,7 +5500,7 @@ static bool smoke_ext_manager_preferences(mzt_renderer *rnd) {
         !smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, "Restart required")) goto done;
 
     /* Helper switch commits active valid text for ext.cfg and drops its late reply */
-    if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_TEXT, -1, 3)) goto done;
+    if (!smoke_focus_region(ui, ipc, rnd, &frame, width, height)) goto done;
     send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
     send_text_ev(ui, ipc, "fr-FR");
     if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_EXT_ROW, 0, -1)) goto done;
@@ -11171,7 +11192,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 }
             }
 
-            /* (9) Playback Resume Cancel discards; OK persists save_position & restore_state */
+            /* Resume and queue retention changes survive close and reopen. */
             if (r5_ok) {
                 mzt_dialogs_open(ui, MZT_DLG_PLAYBACK_RESUME, r5_ipc, NULL);
                 (void)mzt_ui_build_frame(ui, width, height, rst, rnd, &uf);
@@ -11188,28 +11209,14 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                         t_cnt++;
                     }
                 }
-                /* Cancel discards */
+                bool can_ok = t_cnt == 4 && ui->dlg.active == MZT_DLG_PLAYBACK_RESUME &&
+                    rst->playback_resume.save_position != sp0 && rst->playback_resume.restore_state != rs0 &&
+                    rst->playback_resume.queue_unlimited[0] != regular0 &&
+                    rst->playback_resume.queue_unlimited[1] != radio0;
                 send_key_ev(ui, r5_ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
-                bool can_ok = (t_cnt == 4) && rst->playback_resume.save_position == sp0 &&
-                    rst->playback_resume.restore_state == rs0 && rst->playback_resume.queue_unlimited[0] == regular0 &&
-                    rst->playback_resume.queue_unlimited[1] == radio0;
-                /* Reopen, toggle both, click OK (rightmost footer btn) */
                 mzt_dialogs_open(ui, MZT_DLG_PLAYBACK_RESUME, r5_ipc, NULL);
                 (void)mzt_ui_build_frame(ui, width, height, rst, rnd, &uf);
-                gishur_box okb = {0};
-                float max_x = -1.0f;
-                for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
-                    if (ui->dlg.hits[hi].kind == MZT_DHIT_TOGGLE) {
-                        gishur_box tr = ui->dlg.hits[hi].rect;
-                        send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, tr.x + 8.0f, tr.y + 8.0f, 1);
-                    } else if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN &&
-                               ui->dlg.hits[hi].rect.y >= ui->dlg.body_rect.y + ui->dlg.body_rect.height &&
-                               ui->dlg.hits[hi].rect.x > max_x) {
-                        max_x = ui->dlg.hits[hi].rect.x;
-                        okb = ui->dlg.hits[hi].rect;
-                    }
-                }
-                send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, okb.x + 8.0f, okb.y + 8.0f, 1);
+                send_key_ev(ui, r5_ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
                 bool ok_saved = (rst->playback_resume.save_position == !sp0) && (rst->playback_resume.restore_state == !rs0) &&
                     rst->playback_resume.queue_unlimited[0] != regular0 && rst->playback_resume.queue_unlimited[1] != radio0;
                 if (!can_ok || !ok_saved) {

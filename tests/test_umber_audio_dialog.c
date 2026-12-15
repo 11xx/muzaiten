@@ -332,7 +332,6 @@ static void test_live_bitperfect_takeover_and_close(audio_fixture *fx) {
     activate_node(fx, "Increase disk read-ahead");
     CHECK(fx->ui->dlg.audio_read_ahead_mb == ra0 + 16);
     CHECK(st->audio_profile.read_ahead_mb == ra0 + 16);
-    CHECK(!fx->ui->dlg.audio_draft_dirty);
 
     /* Info tooltip and Enter have no IPC side effects; first Escape dismisses only tooltip. */
     uint64_t ver_pre_tip = st->state_version;
@@ -453,6 +452,8 @@ static void test_failure_and_stale_sync_protection(audio_fixture *fx) {
     activate_node(fx, "Allow resampling");
     CHECK(!st->audio_profile.shared_allow_resample);
     CHECK(st->state_version == ver_unloaded);
+    CHECK(!find_by_name(fx->tree, "Allow resampling"));
+    CHECK(!find_by_name(fx->tree, "Increase disk read-ahead"));
     st->audio_profile.loaded = true;
     draw_frame(fx, 1280, 800);
 
@@ -460,21 +461,12 @@ static void test_failure_and_stale_sync_protection(audio_fixture *fx) {
     activate_node(fx, "Allow resampling");
     CHECK(!fx->ui->dlg.audio_allow_resample);
     CHECK(fx->ui->dlg.notice_is_error);
-    CHECK(fx->ui->dlg.audio_sync_pending);
+    CHECK(!st->audio_profile.shared_allow_resample);
     draw_frame(fx, 1280, 800);
     CHECK(!fx->ui->dlg.audio_allow_resample);
-
-    /* Backend error clears sync lock, surfaces notice, and schedules authoritative reconciliation. */
-    st->audio_profile.shared_allow_resample = false;
-    snprintf(st->dialog_notice, sizeof(st->dialog_notice), "%s", "Backend rejected audio profile.");
-    st->dialog_notice_is_error = true;
-    st->dialog_notice_rev++;
+    st->audio_profile.shared_allow_resample = true;
     draw_frame(fx, 1280, 800);
-    CHECK(!fx->ui->dlg.audio_sync_pending);
-    CHECK(fx->ui->dlg.audio_error_refresh);
-    CHECK(!fx->ui->dlg.audio_allow_resample);
-    (void)mzt_dialogs_tick(fx->ui, 100.0);
-    CHECK(!fx->ui->dlg.audio_error_refresh);
+    CHECK(fx->ui->dlg.audio_allow_resample);
 
     st->conn = orig_conn;
     st->dialog_notice[0] = '\0';

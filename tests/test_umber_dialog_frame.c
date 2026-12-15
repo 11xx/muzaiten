@@ -292,12 +292,13 @@ int main(void) {
         check_live_footer(MZT_DLG_PLAYBACK_PROFILE);
         check_footer_pair_alignment(MZT_DLG_STOP_AFTER, "Cancel", "Stop after 60 minutes");
         check_live_footer(MZT_DLG_PANEL_ORDER);
-        check_footer_pair_alignment(MZT_DLG_ARTWORK_CACHE, "Cancel", "OK");
+        check_live_footer(MZT_DLG_ARTWORK_CACHE);
+        check_live_footer(MZT_DLG_PLAYBACK_RESUME);
         check_live_footer(MZT_DLG_KEYBINDINGS);
         check_live_footer(MZT_DLG_PLAYLIST_METADATA);
         check_live_footer(MZT_DLG_TRACK_INFO_CFG);
         check_live_footer(MZT_DLG_RANKING);
-        check_footer_pair_alignment(MZT_DLG_RADIO_CUSTOM, "Close", "Apply");
+        check_live_footer(MZT_DLG_RADIO_CUSTOM);
         check_footer_pair_alignment(MZT_DLG_PLAYLIST_IMPORT, "Cancel", "Import");
         check_scrobbler_confirm_safety();
         check_combo_and_escape();

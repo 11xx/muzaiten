@@ -122,7 +122,7 @@ static void test_artwork_cache(radio_test_env *env) {
     CHECK(inc != NULL);
     click_hit(env, inc);
     CHECK(env->ui->dlg.active == MZT_DLG_ARTWORK_CACHE);
-    CHECK(env->ui->dlg.art_budget_mib == 64 && !env->ui->dlg.art_budget_dirty);
+    CHECK(env->ui->dlg.art_budget_mib == 64);
     CHECK(st->artwork_cache.user_budget_bytes == 64LL * 1024LL * 1024LL);
 
     (void)render_and_audit(env, 1280, 720, &frame);
@@ -137,7 +137,7 @@ static void test_artwork_cache(radio_test_env *env) {
     CHECK(use_auto != NULL);
     click_hit(env, use_auto);
     CHECK(env->ui->dlg.active == MZT_DLG_ARTWORK_CACHE);
-    CHECK(env->ui->dlg.art_budget_mib == 0 && !env->ui->dlg.art_budget_dirty);
+    CHECK(env->ui->dlg.art_budget_mib == 0);
     CHECK(st->artwork_cache.user_budget_bytes == 0LL);
 
     (void)render_and_audit(env, 1280, 720, &frame);
@@ -186,15 +186,15 @@ static void test_playback_resume(radio_test_env *env) {
     const int limit0 = env->ui->dlg.resume_limits[0];
     click_hit(env, find_hit(&env->ui->dlg, MZT_DHIT_TOGGLE, "Save current track position"));
     CHECK(env->ui->dlg.active == MZT_DLG_PLAYBACK_RESUME);
-    CHECK(st->playback_resume.save_position == !save0 && !env->ui->dlg.resume_draft_dirty);
+    CHECK(st->playback_resume.save_position == !save0);
 
     click_hit(env, find_hit(&env->ui->dlg, MZT_DHIT_TOGGLE, "Restore playback state on startup"));
-    CHECK(st->playback_resume.restore_state == !restore0 && !env->ui->dlg.resume_draft_dirty);
+    CHECK(st->playback_resume.restore_state == !restore0);
 
     const mzt_dlg_hit *inc = find_hit(&env->ui->dlg, MZT_DHIT_BTN, "Increase Saved queue limit");
     CHECK(inc != NULL);
     click_hit(env, inc);
-    CHECK(env->ui->dlg.resume_limits[0] == limit0 + 1 && !env->ui->dlg.resume_draft_dirty);
+    CHECK(env->ui->dlg.resume_limits[0] == limit0 + 1);
     CHECK(st->playback_resume.queue_limits[0] == limit0 + 1);
 
     const mzt_dlg_hit *unlim = find_hit(&env->ui->dlg, MZT_DHIT_TOGGLE, "Unlimited saved queues");
@@ -369,7 +369,7 @@ static void test_radio_custom(radio_test_env *env) {
     int expl_before = env->ui->dlg.radio_exploration;
     click_hit(env, inc_expl);
     CHECK(env->ui->dlg.active == MZT_DLG_RADIO_CUSTOM);
-    CHECK(env->ui->dlg.radio_exploration == expl_before + 5 && !env->ui->dlg.radio_draft_dirty);
+    CHECK(env->ui->dlg.radio_exploration == expl_before + 5);
     CHECK(st->radio_cfg.exploration == expl_before + 5);
 
     click_hit(env, find_hit(&env->ui->dlg, MZT_DHIT_BTN, "Increase Batch size"));
@@ -378,7 +378,7 @@ static void test_radio_custom(radio_test_env *env) {
     CHECK(env->ui->dlg.radio_refill_threshold == 6 && st->radio_cfg.refill_threshold == 6);
     click_hit(env, find_hit(&env->ui->dlg, MZT_DHIT_TOGGLE, "Adventurous picks"));
     CHECK(env->ui->dlg.radio_adventurous && st->radio_cfg.adventurous);
-    const mzt_dlg_hit *anchor_cmb = find_hit(&env->ui->dlg, MZT_DHIT_COMBO, "Current seed");
+    const mzt_dlg_hit *anchor_cmb = find_hit(&env->ui->dlg, MZT_DHIT_COMBO, "Seed Track");
     CHECK(anchor_cmb != NULL);
     click_combo_row(env, anchor_cmb, 2);
     CHECK(env->ui->dlg.radio_anchor_idx == 2 && strcmp(st->radio_cfg.anchor_mode, "taste") == 0);
@@ -390,7 +390,6 @@ static void test_radio_custom(radio_test_env *env) {
     click_hit(env, find_hit(&env->ui->dlg, MZT_DHIT_BTN, "Increase Library shuffle"));
     click_hit(env, find_hit(&env->ui->dlg, MZT_DHIT_BTN, "Decrease Radio shuffle"));
     CHECK(env->ui->dlg.active == MZT_DLG_RADIO_CUSTOM);
-    CHECK(!env->ui->dlg.shuffle_draft_dirty);
     CHECK(env->ui->dlg.library_shuffle_percent == lib_before + 5 && st->library_shuffle_percent == lib_before + 5);
     CHECK(env->ui->dlg.radio_shuffle_percent == rad_before - 5 && st->radio_shuffle_percent == rad_before - 5);
 
@@ -418,7 +417,7 @@ static void test_radio_custom(radio_test_env *env) {
     const mzt_dlg_hit *reset = find_hit(&env->ui->dlg, MZT_DHIT_BTN, "Reset to Default");
     CHECK(reset != NULL);
     click_hit(env, reset);
-    CHECK(env->ui->dlg.active == MZT_DLG_RADIO_CUSTOM && !env->ui->dlg.radio_draft_dirty);
+    CHECK(env->ui->dlg.active == MZT_DLG_RADIO_CUSTOM);
     CHECK(env->ui->dlg.radio_exploration == 40 && st->radio_cfg.exploration == 40);
     CHECK(env->ui->dlg.radio_batch_size == 20 && st->radio_cfg.batch_size == 20);
     CHECK(env->ui->dlg.radio_refill_threshold == 5 && st->radio_cfg.refill_threshold == 5);
@@ -551,7 +550,7 @@ static void test_radio_wire_weights_and_decay(radio_test_env *env, int peer, con
     (void)mzt_dialogs_tick(env->ui, 0.0);
     (void)radio_peer_drain(peer, env->ipc, wire, sizeof(wire));
 
-    env->ui->dlg.scroll_y = 820.0;
+    env->ui->dlg.scroll_y = env->ui->dlg.max_scroll;
     (void)render_and_audit(env, 1280, 720, &frame);
     click_hit(env, find_hit(&env->ui->dlg, MZT_DHIT_BTN, "Linear"));
     CHECK(!radio_peer_drain(peer, env->ipc, wire, sizeof(wire)));
@@ -844,6 +843,42 @@ static void wire_reply_err(int peer, mzt_ipc *ipc, uint64_t req_id, const char *
     (void)mzt_ipc_poll(ipc, 0);
 }
 
+static void test_preferences_wire_audio(radio_test_env *env, int peer) {
+    const mzt_ipc_state *st = mzt_ipc_get_state(env->ipc);
+    mzt_dialog_state *d = &env->ui->dlg;
+    char wire[8192];
+    mzt_dialogs_open(env->ui, MZT_DLG_PLAYBACK_PROFILE, env->ipc, NULL);
+    uint64_t initial = wire_drain(peer, env->ipc, "audio-profile-status", wire, sizeof(wire));
+    (void)render_and_audit(env, 1280, 720, NULL);
+    CHECK(find_hit(d, MZT_DHIT_BTN, "Increase disk read-ahead") == NULL);
+    wire_reply_ok(peer, env->ipc, initial,
+                  "\"read_ahead_mb\":0,\"tooling_available\":true,"
+                  "\"devices\":[{\"kind\":\"direct\",\"id\":\"unrelated\",\"held_by_pipewire\":false}]");
+    (void)render_and_audit(env, 1280, 720, NULL);
+    CHECK(find_hit(d, MZT_DHIT_BTN, "Release") == NULL);
+    click_hit(env, find_hit(d, MZT_DHIT_BTN, "Increase disk read-ahead"));
+    uint64_t one = wire_drain(peer, env->ipc, "audio-profile-set", wire, sizeof(wire));
+    CHECK(strstr(wire, "\"read_ahead_mb\":16") && !strstr(wire, "audio-device-takeover"));
+    (void)render_and_audit(env, 1280, 720, NULL);
+    click_hit(env, find_hit(d, MZT_DHIT_BTN, "Increase disk read-ahead"));
+    uint64_t two = wire_drain(peer, env->ipc, "audio-profile-set", wire, sizeof(wire));
+    CHECK(strstr(wire, "\"read_ahead_mb\":32") && !strstr(wire, "audio-device-takeover"));
+    wire_reply_ok(peer, env->ipc, two, "\"read_ahead_mb\":32");
+    wire_reply_ok(peer, env->ipc, one, "\"read_ahead_mb\":16");
+    (void)render_and_audit(env, 1280, 720, NULL);
+    CHECK(d->audio_read_ahead_mb == 32 && st->audio_profile.read_ahead_mb == 32);
+    click_hit(env, find_hit(d, MZT_DHIT_BTN, "Increase disk read-ahead"));
+    uint64_t bad = wire_drain(peer, env->ipc, "audio-profile-set", wire, sizeof(wire));
+    wire_reply_err(peer, env->ipc, bad, "Audio profile rejected");
+    CHECK(!st->audio_profile.loaded);
+    uint64_t refresh = wire_drain(peer, env->ipc, "audio-profile-status", wire, sizeof(wire));
+    wire_reply_ok(peer, env->ipc, refresh, "\"read_ahead_mb\":32");
+    (void)render_and_audit(env, 1280, 720, NULL);
+    CHECK(d->audio_read_ahead_mb == 32 && st->audio_profile.loaded);
+    CHECK(d->active == MZT_DLG_PLAYBACK_PROFILE);
+    mzt_dialogs_close(env->ui, NULL);
+}
+
 static void test_preferences_wire_artwork(radio_test_env *env, int peer) {
     umber_frame frame = {0};
     char wire[8192];
@@ -980,6 +1015,8 @@ static void test_preferences_wire_analysis(radio_test_env *env, int peer) {
     CHECK(strcmp(env->ui->dlg.analysis_provider_path, "/usr/bin/prov-a") == 0);
     CHECK(frame_has_text(&frame, "Choose an executable semantic provider"));
 
+    env->ui->dlg.scroll_y = env->ui->dlg.max_scroll;
+    (void)render_and_audit(env, 1280, 720, &frame);
     click_hit(env, find_hit(&env->ui->dlg, MZT_DHIT_BTN, "Check provider"));
     uint64_t chk_id = wire_drain(peer, env->ipc, "semantic-provider-status", wire, sizeof(wire));
     CHECK(chk_id != 0U);
@@ -1009,6 +1046,7 @@ static void test_preferences_wire_suite(mzt_renderer *renderer, mzt_access *acce
     mzt_ui_apply_preset(env.ui, MZT_PRESET_CLASSIC, true);
     env.ui->theme = mzt_theme_get(MZT_THEME_LIGHT);
 
+    test_preferences_wire_audio(&env, pair[1]);
     test_preferences_wire_artwork(&env, pair[1]);
     test_preferences_wire_resume(&env, pair[1]);
     test_preferences_wire_analysis(&env, pair[1]);

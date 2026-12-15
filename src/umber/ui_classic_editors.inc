@@ -1170,7 +1170,7 @@ static uint32_t dlg_emit_kb_toolbar(mzt_ui *ui, uint32_t elem, bool is_editable,
                 break;
             }
         }
-        float prof_w = bw >= 680.0f ? 156.0f : 136.0f;
+        float prof_w = bw >= 640.0f ? 210.0f : 156.0f;
         gishur_box pcmb = dlg_ed_box(right_x - prof_w, y, prof_w, 28.0f);
         dlg_emit_combo(ui, elem++, &pcmb, DCOMBO_KB_PROFILE, cur_plbl, true, bclip, DACT_KB_PROFILE, d->kb_tab, true);
         right_x -= prof_w + 8.0f;

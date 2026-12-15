@@ -315,7 +315,7 @@ static void test_ranking_dir_and_validation(void) {
     click_hit(MZT_DHIT_COMBO, "Relevance");
     send_key(SDLK_DOWN, SDL_KMOD_NONE);
     send_key(SDLK_DOWN, SDL_KMOD_NONE);
-    CHECK(!strcmp(ui->dlg.combo.labels[ui->dlg.combo.selected_idx], "Preferred directory"));
+    CHECK(!strcmp(ui->dlg.combo.labels[ui->dlg.combo.hover_idx], "Preferred directory"));
     send_key(SDLK_RETURN, SDL_KMOD_NONE);
     build_and_check(1280, 800, &frame, true);
     click_hit(MZT_DHIT_BTN, "Add criterion");
@@ -491,7 +491,20 @@ static void test_ranking_editor(void) {
     build_and_check(1280, 800, &frame, true);
     CHECK(frame_has_text(&frame, "Preferred directory: /music/vinyl"));
     CHECK(!ui->dlg.ranking_draft.rules[0].enabled && ui->dlg.ranking_draft.exclude_count == 1U);
-    mzt_dialogs_close(ui, NULL);
+
+    /* Closing the editor hands off a change queued behind a delayed reply. */
+    click_hit(MZT_DHIT_TOGGLE, "Relevance");
+    uint64_t first = drain_command("ranking-config-set", wire, sizeof(wire));
+    CHECK(first && strstr(wire, "\"enabled\":true"));
+    build_and_check(1280, 800, &frame, true);
+    click_hit(MZT_DHIT_TOGGLE, "Relevance");
+    CHECK(!drain_command("ranking-config-set", wire, sizeof(wire)));
+    send_key(SDLK_ESCAPE, SDL_KMOD_NONE);
+    uint64_t last = drain_command("ranking-config-set", wire, sizeof(wire));
+    CHECK(last && last != first && strstr(wire, "\"enabled\":false"));
+    reply_id(last, "\"rules\":[{\"kind\":\"relevance\",\"enabled\":false,\"dir\":\"desc\"}]");
+    reply_id(first, "\"rules\":[{\"kind\":\"relevance\",\"enabled\":true,\"dir\":\"desc\"}]");
+    CHECK(!state->ranking_saving && state->ranking.rule_count && !state->ranking.rules[0].enabled);
 }
 
 static void test_checkpoint_restore_editor(void) {

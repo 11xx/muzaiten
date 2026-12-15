@@ -297,6 +297,7 @@ bool mzt_workspace_reset_to_base(const mzt_paths *paths, const char *base_layout
     F(TEXT, search_query, search_query) \
     F(INT, track_sort_col, track_sort_col) \
     F(BOOL, track_sort_desc, track_sort_desc) \
+    F(INT, analysis_power, analysis_power) \
     F(INT, lib_focus_panel, lib_focus_panel) \
     F(BOOL, saved_queue_group_0_open, saved_queue_group_open[0]) \
     F(BOOL, saved_queue_group_1_open, saved_queue_group_open[1]) \

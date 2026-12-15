@@ -634,7 +634,7 @@ static float rdlg_emit_audio_analysis(mzt_ui *ui, const mzt_ipc_state *ipc,
     gishur_box pcard = rdlg_box(bx, y, bw, 46.0f);
     rdlg_emit_card_bg(ui, elem, &pcard, clip);
     float seg_w = bw >= 600.0f ? 264.0f : 228.0f;
-    rdlg_emit_segmented_row(ui, elem, bx, y, bw, 46.0f, "Analysis power", "CPU budget while analyzing",
+    rdlg_emit_segmented_row(ui, elem, bx, y, bw, 46.0f, "Analysis power", "CPU budget for the next run",
                             seg_w, 3, ANALYSIS_POWERS, d->analysis_power % 3, true,
                             clip, DACT_ANALYSIS_POWER, 0, false);
     y += 58.0f;

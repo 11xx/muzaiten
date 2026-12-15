@@ -1003,8 +1003,6 @@ static bool radio_cfg_matches_pending(const mzt_dialog_state *d, const mzt_radio
 }
 
 static void radio_reset_live_state(mzt_dialog_state *d) {
-    d->radio_draft_dirty = false;
-    d->shuffle_draft_dirty = false;
     d->radio_tuning_pending = false;
     d->radio_tuning_saw_stale = false;
     d->radio_tuning_refresh_needed = false;
@@ -1030,6 +1028,13 @@ void mzt_dialogs_close(mzt_ui *ui, SDL_Window *win) {
     ui->dlg.confirm_count = 0U;
     mzt_dialogs_scrub_secret(ui);
     mzt_dialogs_blur_inputs(ui);
+    mzt_dialog_state *d = &ui->dlg;
+    /* The dialog owns coalescing only while it is open. Hand off the final
+     * complete change before a category switch releases its buffer. */
+    if (d->active == MZT_DLG_RANKING && d->ranking_save_pending &&
+        d->ranking_draft_gen != d->ranking_sent_gen && dlg_ranking_validate_draft(&d->ranking_draft, NULL) &&
+        !mzt_ipc_ranking_config_set(d->workflow_ipc, &d->ranking_draft))
+        mzt_ui_set_notice(ui, "Could not save search ranking.");
     mzt_ipc_clear_properties_details(ui->dlg.props_ipc);
     ui->dlg.props_ipc = NULL;
     ui->dlg.props_path[0] = '\0';
@@ -1038,8 +1043,6 @@ void mzt_dialogs_close(mzt_ui *ui, SDL_Window *win) {
     mzt_smooth_cancel(&ui->dlg.combo.smooth);
     ui->dlg.combo.open = false;
     ui->dlg.pb_info_tooltip_open = false;
-    ui->dlg.audio_sync_pending = false;
-    ui->dlg.audio_error_refresh = false;
     ui->dlg.audio_combo_count = 0;
     ui->dlg.rebinding_idx = -1;
     ui->dlg.kb_capturing = false;
@@ -1132,20 +1135,7 @@ static void dlg_sync_playback_resume(mzt_dialog_state *d, const mzt_ipc_state *s
     if (!st->playback_resume.loaded) {
         return;
     }
-    if (d->resume_pending_ops > 0U) {
-        if (st->connection_generation != d->resume_conn_gen) {
-            d->resume_pending_ops = 0U;
-        } else if (st->dialog_notice_rev != d->resume_notice_rev) {
-            const uint64_t delta = st->dialog_notice_rev - d->resume_notice_rev;
-            d->resume_notice_rev = st->dialog_notice_rev;
-            if (delta >= (uint64_t)d->resume_pending_ops) {
-                d->resume_pending_ops = 0U;
-            } else {
-                d->resume_pending_ops -= (uint32_t)delta;
-            }
-        }
-    }
-    if (d->resume_pending_ops == 0U) {
+    if (!st->resume_saving) {
         d->resume_save_pos = st->playback_resume.save_position;
         d->resume_restore_startup = st->playback_resume.restore_state;
         for (int k = 0; k < 2; ++k) {
@@ -1158,41 +1148,8 @@ static void dlg_sync_playback_resume(mzt_dialog_state *d, const mzt_ipc_state *s
 }
 
 static void dlg_sync_artwork_cache(mzt_dialog_state *d, const mzt_ipc_state *st) {
-    if (!st->artwork_cache.loaded) {
-        return;
-    }
-    if (d->art_budget_pending) {
-        if (st->connection_generation != d->art_budget_conn_gen) {
-            d->art_budget_pending = false;
-            d->art_budget_refresh_needed = false;
-            d->art_budget_rejected_bytes = -1;
-        } else if (st->dialog_notice_rev != d->art_budget_notice_rev && st->dialog_notice_is_error) {
-            const int64_t failed_bytes = (int64_t)d->art_budget_mib * 1024LL * 1024LL;
-            d->art_budget_mib = d->art_budget_rollback_mib;
-            d->art_budget_notice_rev = st->dialog_notice_rev;
-            d->art_budget_rejected_bytes = failed_bytes;
-            d->art_budget_refresh_needed = true;
-            d->art_budget_pending = false;
-            if (d->workflow_ipc != NULL && mzt_ipc_get_state(d->workflow_ipc) == st &&
-                st->conn == MZT_CONN_CONNECTED) {
-                (void)mzt_ipc_artwork_cache_status(d->workflow_ipc);
-            }
-        }
-    }
-    if (!d->art_budget_pending) {
-        const int64_t ub = st->artwork_cache.user_budget_bytes;
-        if (d->art_budget_refresh_needed) {
-            if (ub != d->art_budget_rejected_bytes) {
-                d->art_budget_refresh_needed = false;
-                d->art_budget_rejected_bytes = -1;
-                d->art_budget_mib = art_budget_mib_from_bytes(ub);
-                d->art_budget_rollback_mib = d->art_budget_mib;
-            }
-        } else {
-            d->art_budget_mib = art_budget_mib_from_bytes(ub);
-            d->art_budget_rollback_mib = d->art_budget_mib;
-        }
-    }
+    if (st->artwork_cache.loaded && !st->artwork_budget_saving)
+        d->art_budget_mib = art_budget_mib_from_bytes(st->artwork_cache.user_budget_bytes);
 }
 
 static void dlg_sync_audio_analysis(mzt_dialog_state *d, const mzt_ipc_state *st) {
@@ -1243,35 +1200,16 @@ static bool dlg_apply_art_budget(mzt_ui *ui, mzt_ipc *ipc, int next_mib) {
         d->notice_is_error = true;
         return true;
     }
-    const int prev_mib = d->art_budget_mib;
-    if (!d->art_budget_pending) {
-        d->art_budget_rollback_mib = prev_mib;
-    }
-    d->art_budget_notice_rev = st->dialog_notice_rev;
-    d->art_budget_conn_gen = st->connection_generation;
     const int64_t next_bytes = (int64_t)next_mib * 1024LL * 1024LL;
     if (!mzt_ipc_artwork_cache_set_budget(ipc, next_bytes)) {
-        d->art_budget_mib = prev_mib;
-        d->art_budget_pending = false;
-        d->art_budget_refresh_needed = true;
-        d->art_budget_rejected_bytes = next_bytes;
         cat_copy(d->notice, sizeof(d->notice), "Could not save artwork cache budget.");
         d->notice_is_error = true;
         return true;
     }
     d->art_budget_mib = next_mib;
-    d->art_budget_dirty = false;
-    d->art_budget_refresh_needed = false;
-    d->art_budget_rejected_bytes = -1;
     d->pref_open_notice_rev = st->dialog_notice_rev;
     d->notice[0] = '\0';
     d->notice_is_error = false;
-    if (st->conn == MZT_CONN_DEMO) {
-        d->art_budget_pending = false;
-        d->art_budget_rollback_mib = next_mib;
-    } else {
-        d->art_budget_pending = true;
-    }
     return true;
 }
 
@@ -1290,10 +1228,6 @@ static bool dlg_apply_playback_resume(mzt_ui *ui, mzt_ipc *ipc, bool save_pos, b
         d->notice_is_error = true;
         return true;
     }
-    if (d->resume_pending_ops == 0U) {
-        d->resume_notice_rev = st->dialog_notice_rev;
-        d->resume_conn_gen = st->connection_generation;
-    }
     if (!mzt_ipc_playback_resume_set_queue_limits(ipc, save_pos, restore_startup, unlimited, limits)) {
         cat_copy(d->notice, sizeof(d->notice), "Failed to save playback resume settings.");
         d->notice_is_error = true;
@@ -1305,23 +1239,15 @@ static bool dlg_apply_playback_resume(mzt_ui *ui, mzt_ipc *ipc, bool save_pos, b
     d->resume_unlimited[1] = unlimited[1];
     d->resume_limits[0] = limits[0];
     d->resume_limits[1] = limits[1];
-    d->resume_draft_dirty = false;
     d->pref_open_notice_rev = st->dialog_notice_rev;
     d->notice[0] = '\0';
     d->notice_is_error = false;
-    if (st->conn == MZT_CONN_DEMO) {
-        d->resume_pending_ops = 0U;
-        d->resume_notice_rev = st->dialog_notice_rev;
-    } else {
-        d->resume_pending_ops++;
-    }
     return true;
 }
 
 static void dlg_sync_drafts_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *st) {
     if (d == NULL || st == NULL) return;
-    if (d->active == MZT_DLG_PLAYBACK_PROFILE && st->audio_profile.loaded &&
-        !d->audio_draft_dirty && !d->audio_sync_pending) {
+    if (d->active == MZT_DLG_PLAYBACK_PROFILE && st->audio_profile.loaded) {
         dlg_audio_sync_from_ipc(d, &st->audio_profile);
     }
     if (d->active == MZT_DLG_STOP_AFTER && !d->stop_after_dirty && !d->inputs[0].preedit_len) {
@@ -1479,9 +1405,6 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     d->notice[0] = '\0';
     d->notice_is_error = false;
     d->rebinding_idx = -1;
-    d->audio_draft_dirty = false;
-    d->audio_sync_pending = false;
-    d->audio_error_refresh = false;
     d->audio_combo_count = 0;
     d->workflow_ipc = ipc;
     d->workflow_serial = 0U;
@@ -1499,12 +1422,6 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     d->confirm_is_core = false;
     d->radio_delete_pending = false;
     d->stop_after_dirty = false;
-    d->resume_draft_dirty = false;
-    d->resume_pending_ops = 0U;
-    d->art_budget_dirty = false;
-    d->art_budget_pending = false;
-    d->art_budget_refresh_needed = false;
-    d->art_budget_rejected_bytes = -1;
     radio_reset_live_state(d);
     d->ranking_draft_dirty = false;
     d->ranking_draft_loaded = false;
@@ -1544,10 +1461,6 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
     d->notice_seen_rev = (st != NULL) ? st->dialog_notice_rev : 0ULL;
     d->pref_open_notice_rev = d->notice_seen_rev;
-    d->art_budget_notice_rev = d->notice_seen_rev;
-    d->art_budget_conn_gen = st != NULL ? st->connection_generation : 0ULL;
-    d->resume_notice_rev = d->notice_seen_rev;
-    d->resume_conn_gen = d->art_budget_conn_gen;
 
     switch (id) {
     case MZT_DLG_SOURCE_DIRS:
@@ -2388,7 +2301,6 @@ static bool radio_commit_tuning(mzt_ui *ui, mzt_ipc *ipc, int expl, int batch, i
     d->radio_refill_threshold = refill;
     d->radio_anchor_idx = anchor_idx;
     d->radio_adventurous = adventurous;
-    d->radio_draft_dirty = false;
     d->radio_tuning_refresh_needed = false;
     d->notice[0] = '\0';
     d->notice_is_error = false;
@@ -2431,7 +2343,6 @@ static bool radio_commit_shuffle(mzt_ui *ui, mzt_ipc *ipc, int next_lib, int nex
     }
     d->library_shuffle_percent = next_lib;
     d->radio_shuffle_percent = next_radio;
-    d->shuffle_draft_dirty = false;
     d->notice[0] = '\0';
     d->notice_is_error = false;
     if (st->conn == MZT_CONN_CONNECTED &&
@@ -2574,10 +2485,6 @@ bool mzt_dialogs_tick(mzt_ui *ui, double now_ms) {
     if (ui == NULL || ui->dlg.active == MZT_DLG_NONE) return false;
     mzt_dialog_state *d = &ui->dlg;
     const mzt_ipc_state *st = d->workflow_ipc != NULL ? mzt_ipc_get_state(d->workflow_ipc) : NULL;
-    if (d->active == MZT_DLG_PLAYBACK_PROFILE && d->audio_error_refresh && d->workflow_ipc != NULL) {
-        d->audio_error_refresh = false;
-        (void)mzt_ipc_audio_profile_status(d->workflow_ipc);
-    }
     if (d->active == MZT_DLG_RANKING && st != NULL && dlg_ranking_sync_from_ipc(d, st)) {
         return true;
     }
@@ -5569,15 +5476,11 @@ static bool dlg_audio_commit_live(mzt_ui *ui, mzt_ipc *ipc, const dlg_audio_pref
         next->read_ahead_mb);
     if (!sent) {
         dlg_audio_store_dialog(d, &prev);
-        d->audio_sync_pending = true;
         cat_copy(d->notice, sizeof(d->notice), "Could not update playback profile.");
         d->notice_is_error = true;
         return false;
     }
     dlg_audio_store_dialog(d, next);
-    d->audio_draft_dirty = false;
-    d->audio_sync_pending = (st->conn == MZT_CONN_CONNECTED);
-    d->audio_error_refresh = false;
     d->notice[0] = '\0';
     d->notice_is_error = false;
     return true;
@@ -5672,7 +5575,8 @@ static void dlg_audio_resolve(mzt_ui *ui, const mzt_dialog_state *d,
                 }
             } else {
                 out->has_any_direct = true;
-                if (!dev->held_by_pipewire && out->held_direct == NULL) {
+                if (!dev->held_by_pipewire && out->held_direct == NULL &&
+                    dlg_audio_device_matches(d->audio_direct_device, dev)) {
                     out->held_direct = dev;
                     out->held_direct_idx = (int)i;
                 }
@@ -5920,7 +5824,7 @@ static float dlg_audio_emit_device_banner(mzt_ui *ui, const mzt_audio_profile *a
         primary = false;
         act_lbl = "Release";
         act_flag = 0;
-        title = mzt_arena_printf(ui, "%s held for direct playback", name);
+        title = mzt_arena_printf(ui, "%s available for direct playback", name);
         hint = "Release returns this device to PipeWire for shared apps.";
     } else if (direct_missing) {
         title = "Device unavailable";
@@ -6263,6 +6167,14 @@ static float dlg_audio_emit_body(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t 
     const mzt_theme *th = ui->theme;
     const mzt_dialog_state *d = &ui->dlg;
     const mzt_audio_profile *ap = (ipc != NULL) ? &ipc->audio_profile : NULL;
+    if (!ap || !ap->loaded) {
+        const bool failed = ipc && ipc->dialog_notice_is_error && ipc->dialog_notice_rev != d->pref_open_notice_rev;
+        const char *message = failed ? ipc->dialog_notice : "Loading audio settings...";
+        float height = 0;
+        dlg_emit_wrapped_2lines(ui, (*elem_io)++, bx + 2, y + 8, bw - 4, message,
+                                STYLE_SMALL, failed ? th->err_text : th->text_secondary, 18, bclip, &height);
+        return y + height + 16;
+    }
     dlg_audio_palette pal = dlg_audio_palette_make(th);
     dlg_audio_resolved res;
     dlg_audio_resolve(ui, d, ap, &res);
@@ -7388,10 +7300,6 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             d->notice_seen_rev = ipc->dialog_notice_rev;
             d->notice[0] = '\0';
             d->notice_is_error = false;
-            if (d->active == MZT_DLG_PLAYBACK_PROFILE && ipc->dialog_notice_is_error) {
-                d->audio_sync_pending = false;
-                d->audio_error_refresh = true;
-            }
         }
         dlg_sync_drafts_from_ipc(d, ipc);
     }
@@ -11273,7 +11181,6 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
                 return true;
             }
             radio_close_weight_editor(ui, win);
-            d->radio_draft_dirty = false;
             d->radio_tuning_pending = false;
             d->radio_tuning_saw_stale = false;
             d->radio_tuning_refresh_needed = false;
@@ -11320,7 +11227,6 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     case DACT_RADIO_REDO:
         radio_close_weight_editor(ui, win);
         d->radio_delete_pending = false;
-        d->radio_draft_dirty = false;
         d->radio_tuning_pending = false;
         d->radio_tuning_saw_stale = false;
         d->radio_tuning_refresh_needed = false;
