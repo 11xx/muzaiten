@@ -962,15 +962,38 @@ stays visible during background revalidation and while a replacement decodes.
 An explicit cache clear removes the materialized files and requests fresh covers
 for the visible items.
 
-- **Playlist moves and insertions** use a complete `playlist-tracks` reply.
-  Send its `playlist_basis` and its `revision` as `expected_playlist_revision`,
-  with `store_generation` from the connection. `playlist-move-items` accepts
-  the complete new order as `occurrence_ids` for Core or `item_ids` for a
-  legacy library. `playlist-insert-items` takes ordered `paths` and one
-  `after_occurrence_id` or `after_item_id`. An explicit null anchor is valid
-  only for an empty playlist. Repeated files acquire distinct IDs. Older
-  clients can use `playlist-reorder-items` and `playlist-add-items` without
-  these preconditions. The runtime checks any supplied expected revision.
+- **Bounded playlist paging** keeps `playlists-list` and `playlist-tracks`
+  replies inside the runtime's IPC outbound and ready-reply byte limits
+  (4 MiB by default) even when playlists and items carry full 64 KiB comments
+  or heavily JSON-escaped text. Both commands accept optional `offset`
+  (default `0`) and `limit` (`playlists-list` defaults to `0`, meaning
+  unbounded by item count; `playlist-tracks` defaults to `500`, with `0`
+  requesting all remaining items). The runtime measures the actual compact
+  UTF-8 JSON response bytes (including JSON escapes, framing, `request_id`,
+  and playlist metadata) and ends a page before exceeding its per-reply byte
+  budget (half of the active IPC cap minus framing margin), while always
+  admitting at least one entry when entries remain at `offset`. Both replies
+  return `revision`, `total_count`, `offset`, `limit`, and `has_more`;
+  `playlist-tracks` also includes `playlist` and the full-playlist
+  `playlist_basis` on every page. When `has_more` is true, continue from
+  `offset` plus the returned array length while checking that `revision`,
+  `total_count`, and (for `playlist-tracks`) `playlist_basis` stay constant,
+  restarting from `offset: 0` if a concurrent edit changes them. Umber
+  automatically follows `has_more` across pages for `playlists-list` and
+  unbounded (`limit: 0`) `playlist-tracks` reads, staging entries until the
+  final page completes without exposing partial playlists or losing comment
+  bytes.
+- **Playlist moves and insertions** use a complete `playlist-tracks` read
+  (single-page or assembled across all pages with a matching `revision` and
+  `playlist_basis`). Send its `playlist_basis` and its `revision` as
+  `expected_playlist_revision`, with `store_generation` from the connection.
+  `playlist-move-items` accepts the complete new order as `occurrence_ids` for
+  Core or `item_ids` for a legacy library. `playlist-insert-items` takes
+  ordered `paths` and one `after_occurrence_id` or `after_item_id`. An
+  explicit null anchor is valid only for an empty playlist. Repeated files
+  acquire distinct IDs. Older clients can use `playlist-reorder-items` and
+  `playlist-add-items` without these preconditions. The runtime checks any
+  supplied expected revision.
 
 ### IPC v2 command families
 
@@ -980,7 +1003,7 @@ for the visible items.
 | Search | `search-query`, `search`, `search-status`, `search-rebuild` |
 | Artwork | `artwork-resolve`, `artwork-sync`, `artwork-cache-status`, `artwork-cache-set-budget`, `artwork-cache-clear` |
 | Queue & transport extras | `queue-play-next`, `queue-deduplicate`, `queue-collapse-play-next`, `queue-set-autoplay`, `queue-set-live-mirror`, `queue-load-more`, `queue-playlist-diff`, `queue-playlist-sync`, `stop-after-set`, `shuffle-percent` (alongside v1 transport, `queue`, `queue-slice`, `repeat`, `shuffle`, `undo`/`redo`) |
-| Playlists & queue snapshots | `playlists-list`, `playlist-tracks`, `playlist-create`, `playlist-rename`, `playlist-delete`, `playlist-add-items`, `playlist-remove-items`, `playlist-reorder-items`, `playlist-move-items`, `playlist-insert-items`, `playlist-play`, `playlist-enqueue`, `queue-snapshots-list`, `queue-snapshot-tracks`, `queue-snapshot-restore`, `queue-snapshot-save-as`, `queue-snapshots-remove` |
+| Playlists & queue snapshots | `playlists-list`, `playlist-tracks`, `playlist-create`, `playlist-rename`, `playlist-delete`, `playlist-edit-comment`, `playlist-add-items`, `playlist-remove-items`, `playlist-reorder-items`, `playlist-move-items`, `playlist-insert-items`, `playlist-play`, `playlist-enqueue`, `queue-snapshots-list`, `queue-snapshot-tracks`, `queue-snapshot-restore`, `queue-snapshot-save-as`, `queue-snapshots-remove` |
 | Files | `files-roots`, `files-list`, `files-import-directory` |
 | History & scrobblers | `history-list`, `history-stats`, `history-scrobble-selected`, `history-forget-behavior`, `scrobblers-status`, `scrobblers-set-offline`, `scrobbler-remove`, `scrobbler-retry-pending`, `scrobbler-clear-backlog` |
 | Legacy settings export | `ui-legacy-settings-export` (read-only snapshot of Qt `state.sqlite` keybind and view settings for one-time client migration) |

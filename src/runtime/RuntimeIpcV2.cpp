@@ -3215,7 +3215,7 @@ std::optional<QJsonObject> RuntimeIpcV2::dispatch(const QString &command, const 
 
     // Playlists & Auto-saved Queue Snapshots
     if (command == QLatin1String("observed-playlists")) return handleObservedPlaylists(args, effectiveActor);
-    if (command == QLatin1String("playlists-list")) return handlePlaylistsList();
+    if (command == QLatin1String("playlists-list")) return handlePlaylistsList(args);
     if (command == QLatin1String("playlist-tracks")) return handlePlaylistTracks(args);
     if (command == QLatin1String("playlist-create")) return handlePlaylistCreate(args);
     if (command == QLatin1String("playlist-rename")) return handlePlaylistRename(args);
@@ -12022,8 +12022,86 @@ QJsonObject RuntimeIpcV2::handleObservedPlaylists(const QJsonObject &args, const
     return result;
 }
 
-QJsonObject RuntimeIpcV2::handlePlaylistsList()
+namespace {
+
+constexpr qsizetype kPlaylistReplyEnvelopeMargin = 4096;
+
+qsizetype playlistReplyByteBudget(qsizetype hardCap) noexcept
 {
+    const qsizetype safeHardCap = std::max<qsizetype>(1024, hardCap);
+    const qsizetype halfCap = safeHardCap / 2;
+    if (halfCap > kPlaylistReplyEnvelopeMargin + 1024) {
+        return halfCap - kPlaylistReplyEnvelopeMargin;
+    }
+    return std::max<qsizetype>(1024, safeHardCap - std::min<qsizetype>(kPlaylistReplyEnvelopeMargin, safeHardCap / 4));
+}
+
+struct PlaylistPageEnvelope {
+    qsizetype byteBudget = 0;
+    bool hasRequestId = false;
+    QJsonValue requestId;
+};
+
+PlaylistPageEnvelope capturePlaylistPageEnvelope(const IpcServer *ipc)
+{
+    const IpcServer::ClientLimits limits = ipc != nullptr ? ipc->limits() : IpcServer::ClientLimits{};
+    const qsizetype hardCap = std::min(limits.maxOutboundBytes, limits.maxReadyReplyBytes);
+    PlaylistPageEnvelope env;
+    env.byteBudget = playlistReplyByteBudget(hardCap);
+    if (ipc != nullptr) {
+        if (const IpcServer::RequestContext *req = ipc->currentRequest(); req != nullptr) {
+            env.hasRequestId = req->hasRequestId;
+            env.requestId = req->requestId;
+        }
+    }
+    return env;
+}
+
+qsizetype playlistBaseReplyEncodedBytes(QJsonObject baseReply, const PlaylistPageEnvelope &env)
+{
+    baseReply.insert(QStringLiteral("ok"), true);
+    if (env.hasRequestId) {
+        baseReply.insert(QStringLiteral("request_id"), env.requestId);
+    }
+    return QJsonDocument(baseReply).toJson(QJsonDocument::Compact).size() + 1;
+}
+
+template <typename BuildFn>
+void fillBoundedPlaylistReplyArray(QJsonObject &baseReply, const QString &arrayKey,
+                                   int total, int start, int maxEnd,
+                                   const PlaylistPageEnvelope &env, BuildFn &&buildElement)
+{
+    // Measure exact compact UTF-8 JSON bytes (including JSON escapes and framing)
+    // against the active IPC cap while always admitting one entry for progress.
+    baseReply.insert(QStringLiteral("has_more"), false);
+    baseReply.insert(arrayKey, QJsonArray{});
+    qsizetype usedBytes = playlistBaseReplyEncodedBytes(baseReply, env);
+
+    QJsonArray arr;
+    for (int i = start; i < maxEnd; ++i) {
+        QJsonObject elem = buildElement(i);
+        const qsizetype elemBytes = QJsonDocument(elem).toJson(QJsonDocument::Compact).size();
+        const qsizetype delta = elemBytes + (arr.isEmpty() ? 0 : 1);
+        if (!arr.isEmpty() && usedBytes + delta > env.byteBudget) {
+            break;
+        }
+        arr.append(std::move(elem));
+        usedBytes += delta;
+    }
+
+    const int actualEnd = start + static_cast<int>(arr.size());
+    baseReply.insert(QStringLiteral("has_more"), actualEnd < total);
+    baseReply.insert(arrayKey, std::move(arr));
+}
+
+} // namespace
+
+QJsonObject RuntimeIpcV2::handlePlaylistsList(const QJsonObject &args)
+{
+    const int offset = parseClampedInt(args, QStringLiteral("offset"), 0, 0, kMaxCollectionLimit);
+    const int limit = parseClampedInt(args, QStringLiteral("limit"), 0, 0, kMaxCollectionLimit);
+    const PlaylistPageEnvelope pageEnv = capturePlaylistPageEnvelope(m_core.m_ipc);
+
     if (m_core.m_selectedHistory) {
         auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
         if (!reply) {
@@ -12033,43 +12111,60 @@ QJsonObject RuntimeIpcV2::handlePlaylistsList()
         auto *ctx = new QObject(this);
         ensureLibraryReader()->corePlaylists(
             ctx, 1, std::nullopt, /*includeItems=*/false,
-            [revision = m_playlistsRevision, ctx, reply = std::move(reply)](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
+            [revision = m_playlistsRevision, offset, limit, pageEnv, ctx,
+             reply = std::move(reply)](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
                 ctx->deleteLater();
                 if (!res.ok() || !res.value) {
                     reply(makeError(res.error.message.isEmpty() ? QStringLiteral("Playlists read failed") : res.error.message));
                     return;
                 }
-                QJsonArray arr;
-                for (const Playlist &pl : res.value->playlists) {
-                    arr.append(playlistSummaryToJson(pl, 0, /*isCore=*/true));
-                }
-                reply({
+                const auto &playlists = res.value->playlists;
+                const int total = static_cast<int>(playlists.size());
+                const auto [start, maxEnd] = computeCollectionSlice(total, offset, limit);
+                QJsonObject out{
                     {QStringLiteral("revision"), static_cast<qint64>(revision)},
-                    {QStringLiteral("playlists"), arr},
-                });
+                    {QStringLiteral("total_count"), total},
+                    {QStringLiteral("offset"), start},
+                    {QStringLiteral("limit"), limit},
+                };
+                fillBoundedPlaylistReplyArray(out, QStringLiteral("playlists"), total, start, maxEnd, pageEnv,
+                                              [&playlists](int i) {
+                                                  return playlistSummaryToJson(playlists.at(i), 0, /*isCore=*/true);
+                                              });
+                reply(std::move(out));
             });
         return {};
     }
 
-    QJsonArray arr;
+    QVector<Playlist> pls;
     if (m_core.m_playlistDb != nullptr) {
-        const QVector<Playlist> pls = m_core.m_playlistDb->playlists();
-        QVector<qint64> ids;
-        ids.reserve(pls.size());
-        for (const Playlist &p : pls) ids.push_back(p.id);
-        const auto itemsMap = m_core.m_playlistDb->itemsForPlaylists(ids);
-        for (const Playlist &pl : pls) {
-            qint64 totalMs = 0;
-            for (const PlaylistItem &item : itemsMap.value(pl.id)) {
-                totalMs += std::max<qint64>(0, item.durationMs);
-            }
-            arr.append(playlistSummaryToJson(pl, totalMs, /*isCore=*/false));
-        }
+        pls = m_core.m_playlistDb->playlists();
     }
-    return {
+    const int total = static_cast<int>(pls.size());
+    const auto [start, maxEnd] = computeCollectionSlice(total, offset, limit);
+    QHash<qint64, QVector<PlaylistItem>> itemsMap;
+    if (m_core.m_playlistDb != nullptr && start < maxEnd) {
+        QVector<qint64> ids;
+        ids.reserve(maxEnd - start);
+        for (int i = start; i < maxEnd; ++i) ids.push_back(pls.at(i).id);
+        itemsMap = m_core.m_playlistDb->itemsForPlaylists(ids);
+    }
+    QJsonObject out{
         {QStringLiteral("revision"), static_cast<qint64>(m_playlistsRevision)},
-        {QStringLiteral("playlists"), arr},
+        {QStringLiteral("total_count"), total},
+        {QStringLiteral("offset"), start},
+        {QStringLiteral("limit"), limit},
     };
+    fillBoundedPlaylistReplyArray(out, QStringLiteral("playlists"), total, start, maxEnd, pageEnv,
+                                  [&pls, &itemsMap](int i) {
+                                      const Playlist &pl = pls.at(i);
+                                      qint64 totalMs = 0;
+                                      for (const PlaylistItem &item : itemsMap.value(pl.id)) {
+                                          totalMs += std::max<qint64>(0, item.durationMs);
+                                      }
+                                      return playlistSummaryToJson(pl, totalMs, /*isCore=*/false);
+                                  });
+    return out;
 }
 
 // A collection revision alone cannot distinguish two orders returned across an
@@ -12092,6 +12187,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistTracks(const QJsonObject &args)
     }
     const int offset = parseClampedInt(args, QStringLiteral("offset"), 0, 0, kMaxCollectionLimit);
     const int limit = parseClampedInt(args, QStringLiteral("limit"), kDefaultListLimit, 0, kMaxCollectionLimit);
+    const PlaylistPageEnvelope pageEnv = capturePlaylistPageEnvelope(m_core.m_ipc);
 
     if (m_core.m_selectedHistory) {
         auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
@@ -12103,7 +12199,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistTracks(const QJsonObject &args)
         auto *ctx = new QObject(this);
         ensureLibraryReader()->corePlaylists(
             ctx, 1, targetCore, /*includeItems=*/true,
-            [this, ctx, id, coreId, offset, limit, revision = m_playlistsRevision,
+            [this, ctx, id, coreId, offset, limit, pageEnv, revision = m_playlistsRevision,
              reply = std::move(reply)](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
                 ctx->deleteLater();
                 if (!res.ok() || !res.value) {
@@ -12125,32 +12221,31 @@ QJsonObject RuntimeIpcV2::handlePlaylistTracks(const QJsonObject &args)
                 qint64 totalMs = 0;
                 for (const PlaylistItem &it : items) totalMs += std::max<qint64>(0, it.durationMs);
                 const int total = static_cast<int>(items.size());
-                const auto [start, end] = computeCollectionSlice(total, offset, limit);
-                QJsonArray arr;
-                for (int i = start; i < end; ++i) {
-                    const PlaylistItem &it = items.at(i);
-                    Track track = res.value->tracks.value(it.occurrenceId);
-                    if (track.path.isEmpty()) {
-                        track.path = it.trackPath;
-                        track.title = it.titleSnapshot;
-                        track.artistName = it.artistSnapshot;
-                        track.albumTitle = it.albumSnapshot;
-                        track.durationMs = it.durationMs;
-                        track.rating0To100 = it.fileRating0To100;
-                        track.effectiveRating0To100 = it.effectiveRating0To100;
-                    }
-                    arr.append(playlistTrackJson(it, serializeTrack(track)));
-                }
-                reply({
+                const auto [start, maxEnd] = computeCollectionSlice(total, offset, limit);
+                QJsonObject out{
                     {QStringLiteral("revision"), static_cast<qint64>(revision)},
                     {QStringLiteral("playlist_basis"), playlistBasis(*found, items)},
                     {QStringLiteral("playlist"), playlistSummaryToJson(*found, totalMs, /*isCore=*/true)},
                     {QStringLiteral("total_count"), total},
                     {QStringLiteral("offset"), start},
                     {QStringLiteral("limit"), limit},
-                    {QStringLiteral("has_more"), end < total},
-                    {QStringLiteral("items"), arr},
-                });
+                };
+                fillBoundedPlaylistReplyArray(out, QStringLiteral("items"), total, start, maxEnd, pageEnv,
+                                              [this, &items, &res](int i) {
+                                                  const PlaylistItem &it = items.at(i);
+                                                  Track track = res.value->tracks.value(it.occurrenceId);
+                                                  if (track.path.isEmpty()) {
+                                                      track.path = it.trackPath;
+                                                      track.title = it.titleSnapshot;
+                                                      track.artistName = it.artistSnapshot;
+                                                      track.albumTitle = it.albumSnapshot;
+                                                      track.durationMs = it.durationMs;
+                                                      track.rating0To100 = it.fileRating0To100;
+                                                      track.effectiveRating0To100 = it.effectiveRating0To100;
+                                                  }
+                                                  return playlistTrackJson(it, serializeTrack(track));
+                                              });
+                reply(std::move(out));
             });
         return {};
     }
@@ -12172,34 +12267,33 @@ QJsonObject RuntimeIpcV2::handlePlaylistTracks(const QJsonObject &args)
     }
     const QVector<Track> resolved = m_core.m_database ? m_core.m_database->tracksForPaths(paths) : QVector<Track>{};
     const int total = static_cast<int>(items.size());
-    const auto [start, end] = computeCollectionSlice(total, offset, limit);
-    QJsonArray arr;
-    for (int i = start; i < end; ++i) {
-        const PlaylistItem &it = items.at(i);
-        Track track = (i < resolved.size() && !resolved.at(i).path.isEmpty()) ? resolved.at(i) : Track{};
-        if (track.path.isEmpty()) {
-            track.path = it.trackPath;
-            track.title = it.titleSnapshot;
-            track.artistName = it.artistSnapshot;
-            track.albumTitle = it.albumSnapshot;
-            track.durationMs = it.durationMs;
-            track.rating0To100 = it.fileRating0To100;
-            track.effectiveRating0To100 = it.effectiveRating0To100;
-        }
-        arr.append(playlistTrackJson(it, serializeTrack(track)));
-    }
+    const auto [start, maxEnd] = computeCollectionSlice(total, offset, limit);
     Playlist summary = pl;
     summary.itemCount = total;
-    return {
+    QJsonObject out{
         {QStringLiteral("revision"), static_cast<qint64>(m_playlistsRevision)},
         {QStringLiteral("playlist_basis"), playlistBasis(pl, items)},
         {QStringLiteral("playlist"), playlistSummaryToJson(summary, totalMs, /*isCore=*/false)},
         {QStringLiteral("total_count"), total},
         {QStringLiteral("offset"), start},
         {QStringLiteral("limit"), limit},
-        {QStringLiteral("has_more"), end < total},
-        {QStringLiteral("items"), arr},
     };
+    fillBoundedPlaylistReplyArray(out, QStringLiteral("items"), total, start, maxEnd, pageEnv,
+                                  [this, &items, &resolved](int i) {
+                                      const PlaylistItem &it = items.at(i);
+                                      Track track = (i < resolved.size() && !resolved.at(i).path.isEmpty()) ? resolved.at(i) : Track{};
+                                      if (track.path.isEmpty()) {
+                                          track.path = it.trackPath;
+                                          track.title = it.titleSnapshot;
+                                          track.artistName = it.artistSnapshot;
+                                          track.albumTitle = it.albumSnapshot;
+                                          track.durationMs = it.durationMs;
+                                          track.rating0To100 = it.fileRating0To100;
+                                          track.effectiveRating0To100 = it.effectiveRating0To100;
+                                      }
+                                      return playlistTrackJson(it, serializeTrack(track));
+                                  });
+    return out;
 }
 
 void RuntimeIpcV2::readPlaylistAlbums(const QJsonObject &args, bool create,
