@@ -11968,6 +11968,32 @@ for raw in sys.stdin:
             QCOMPARE(result[u"status"_s], u"transient_missing"_s);
             QCOMPARE(result[u"generation"_s].toInt(), 3);
             QVERIFY(winner->current);
+
+            // A second surface may finish publishing before the original
+            // immediately reissues the withdrawn descriptor without force.
+            const auto pixels = makeGradientCoverJpegBytes(256, 256, 13);
+            const auto digest = QString::fromLatin1(QCryptographicHash::hash(
+                QByteArrayView(reinterpret_cast<const char *>(pixels.data()), pixels.size()),
+                QCryptographicHash::Sha256).toHex());
+            QVERIFY(!pixels.empty() && digest != jpg256Sha);
+            RuntimeIpcV2::PendingExtensionArtworkRequest newer;
+            newer.extensionId = extId;
+            newer.subjectUri = u"muzaiten-ext:"_s + extId + u"/batch-5"_s;
+            newer.artworkRef = newer.requestedRef = winner->ref;
+            newer.tier = 64;
+            newer.version = winner;
+            newer.epoch = ipc->m_artworkEvidenceEpoch;
+            newer.transport = ipc->artworkTransport(extId);
+            QString published;
+            newer.reply = [&](const QJsonObject &reply) { published = reply[u"content_id"_s].toString(); };
+            ipc->ingestExtensionArtworkBytes(std::move(newer), pixels, digest);
+            QTRY_COMPARE_WITH_TIMEOUT(published, digest, 5000);
+            const auto beforeRetry = log().count("fetch:");
+            const auto ordinary = findSyncResultByKey(sync(admin, {item(5, u"5"_s)}), u"5"_s);
+            QVERIFY(winner->current);
+            QCOMPARE(ordinary[u"status"_s], u"ready"_s);
+            QCOMPARE(ordinary[u"content_id"_s].toString(), digest);
+            QCOMPARE(log().count("fetch:"), beforeRetry);
             peer.close();
             admin.close();
             runtime.shutdown();

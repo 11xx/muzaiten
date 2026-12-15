@@ -7480,8 +7480,7 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
             const auto live = item.subjectUri.isEmpty() ? Version{} :
                 m_artworkVersions.value({item.extensionId, item.subjectConnectionId, item.subjectUri, QString{}}).lock();
             if (live && live->withdrawn && live->withdrawn->ref == item.artworkRef
-                && live->withdrawn->sha == item.sha256 && live->withdrawn->provisional == item.subjectProvisional
-                && (refresh || !live->publishedTier)) {
+                && live->withdrawn->sha == item.sha256 && live->withdrawn->provisional == item.subjectProvisional) {
                 // A withdrawn descriptor cannot revoke the newer image. Use
                 // the current scoped subject, or pause while it is in flight.
                 const auto hit = store->probeExtensionSubject(item.extensionId.toStdString(),

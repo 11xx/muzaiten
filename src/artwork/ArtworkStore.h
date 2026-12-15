@@ -223,7 +223,8 @@ public:
     void backfillExtension(const ExtensionRequest &request, const ExtensionSelection &selection);
 
     // Stage bytes with an empty extensionId, then publish only after validating
-    // the consumer generation and owner. representationPx is the original side.
+    // the consumer generation and owner. representationPx is the requested
+    // provider side in pixels, or zero when unknown.
     void publishExtension(const ExtensionRequest &request, const std::string &contentId,
                           int representationPx = 0, bool revalidated = false);
     void invalidateExtension(const ExtensionRequest &request, const std::string &expectedContentId);
