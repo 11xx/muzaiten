@@ -9749,6 +9749,7 @@ size_t mzt_ui_node_label(uint64_t id, char *out, size_t cap) {
 }
 
 enum {
+    MZT_PIN_SETTINGS_BASE = 19000000,
     MZT_PIN_DLG_ID_BASE = 20000000,
     MZT_PIN_DLG_ID_STRIDE = 1000000,
     MZT_PIN_DLG_PART_BACKDROP = 0,
@@ -9859,7 +9860,8 @@ bool mzt_ui_surface_is_sensitive(const mzt_ui *ui) {
     if (ui == NULL) {
         return false;
     }
-    if (ui->active_sheet == MZT_SHEET_AUTH) {
+    if (ui->active_sheet == MZT_SHEET_AUTH ||
+        (ui->active_modal == MZT_MODAL_TEXT_PROMPT && ui->prompt_action == MZT_PROMPT_EXTENSION_ACTION)) {
         return true;
     }
     if (ui->dlg.active == MZT_DLG_SCROBBLE_CREDS ||
@@ -9895,6 +9897,10 @@ size_t mzt_ui_pin_surface_name(const mzt_ui *ui, char *out, size_t cap) {
     if (ui == NULL) {
         return (size_t)snprintf(out, cap, "library");
     }
+    if (mzt_settings_hosted(ui) && ui->hub.page == MZT_SETTINGS_APPEARANCE)
+        return (size_t)snprintf(out, cap, "settings.appearance");
+    if (mzt_settings_hosted(ui) && ui->hub.page == MZT_SETTINGS_QUEUE)
+        return (size_t)snprintf(out, cap, "settings.queue");
     if (ui->active_sheet == MZT_SHEET_SETTINGS) {
         return (size_t)snprintf(out, cap, "settings");
     }
@@ -9981,6 +9987,24 @@ bool mzt_ui_pin_hit_test(const mzt_ui *ui, float px, float py,
     if (ui == NULL || mzt_ui_surface_is_sensitive(ui)) {
         return false;
     }
+    if (mzt_settings_hosted(ui)) {
+        for (int k = 0; k < ui->hub.count; ++k) {
+            const mzt_settings_hit *target = &ui->hub.hits[k];
+            if (!mzt_point_in_box(px, py, &target->box)) continue;
+            if (out_id) *out_id = (uint64_t)MZT_PIN_SETTINGS_BASE + (uint64_t)target->action;
+            if (out_label && label_cap) (void)snprintf(out_label, label_cap, "settings.%s", target->label);
+            if (out_rect) *out_rect = (gishur_rect){target->box.x, target->box.y, target->box.width, target->box.height};
+            return true;
+        }
+        if (ui->active_sheet == MZT_SHEET_SETTINGS && ui->hub.page != MZT_SETTINGS_PLAYBACK) {
+            const gishur_box b = ui->hub.body;
+            if (!mzt_point_in_box(px, py, &b)) return false;
+            if (out_id) *out_id = ID_SH_CARD;
+            if (out_label && label_cap) (void)snprintf(out_label, label_cap, "settings.card");
+            if (out_rect) *out_rect = (gishur_rect){b.x, b.y, b.width, b.height};
+            return true;
+        }
+    }
     if (ui->active_sheet != MZT_SHEET_NONE) {
         uint64_t nid = 0ULL;
         if (!mzt_ui_hit_test_node(ui, px, py, &nid, out_rect)) {
@@ -10037,6 +10061,18 @@ bool mzt_ui_pin_hit_test(const mzt_ui *ui, float px, float py,
 bool mzt_ui_pin_find_box(const mzt_ui *ui, uint64_t id, gishur_box *out_box) {
     if (ui == NULL || out_box == NULL || id == 0ULL || mzt_ui_surface_is_sensitive(ui)) {
         return false;
+    }
+    if (mzt_settings_hosted(ui)) {
+        for (int k = 0; k < ui->hub.count; ++k) {
+            const mzt_settings_hit *target = &ui->hub.hits[k];
+            if (id != (uint64_t)MZT_PIN_SETTINGS_BASE + (uint64_t)target->action) continue;
+            *out_box = target->box;
+            return true;
+        }
+        if (ui->active_sheet == MZT_SHEET_SETTINGS && ui->hub.page != MZT_SETTINGS_PLAYBACK) {
+            *out_box = ui->hub.body;
+            return id == ID_SH_CARD;
+        }
     }
     if (ui->active_sheet != MZT_SHEET_NONE) {
         return ui->has_sheet_gframe && mzt_find_box(&ui->last_sheet_gframe, id, out_box);

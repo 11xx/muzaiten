@@ -2352,24 +2352,6 @@ static void dlg_emit_checkbox_row(mzt_ui *ui, uint32_t elem, const gishur_box *b
     dlg_emit_checkbox_row_ex(ui, elem, b, label, checked, true, hov, clip);
 }
 
-static void dlg_emit_stepper_row(mzt_ui *ui, uint32_t elem, float x, float y, float w,
-                                 const char *label, const char *val_str, uint16_t clip,
-                                 int dec_action, int inc_action, int idx) {
-    const dlg_chrome_palette p = dlg_palette(ui->theme);
-    float st_w = 136.0f;
-    if (st_w > w * 0.55f) {
-        st_w = floorf(w * 0.55f);
-        if (st_w < 84.0f) {
-            st_w = 84.0f;
-        }
-    }
-    const float lw = w > st_w + 10.0f ? (w - st_w - 10.0f) : 20.0f;
-    gishur_box lb = {x, y, lw, 26.0f, gishur_attach_idx_invalid(), 0U};
-    gishur_box sb = {x + w - st_w, y, st_w, 26.0f, gishur_attach_idx_invalid(), 0U};
-    mzt_emit_text(ui, elem, &lb, mzt_arena_ellipsize(ui, label != NULL ? label : "", lw, STYLE_SMALL_MEDIUM),
-                  STYLE_SMALL_MEDIUM, p.ink, false, false, clip);
-    dlg_emit_compact_stepper(ui, elem, &sb, val_str, true, clip, dec_action, inc_action, idx, true);
-}
 
 static void dlg_emit_input_field(mzt_ui *ui, uint32_t elem, const gishur_box *b,
                                  int slot, const char *placeholder, uint16_t clip) {
@@ -8669,7 +8651,6 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     if (d->active == MZT_DLG_PLAYBACK_PROFILE && !d->combo.open &&
         d->pb_info_btn_rect.width > 1.0f && d->pb_info_btn_rect.height > 1.0f &&
         (d->pb_info_tooltip_open || mzt_point_in_box(ui->mouse_x, ui->mouse_y, &d->pb_info_btn_rect))) {
-        dlg_audio_palette pal = dlg_audio_palette_make(th);
         float tw = vw > 326.0f ? 310.0f : fmaxf(180.0f, vw - 16.0f);
         float th_tip = 48.0f;
         float tx = d->pb_info_btn_rect.x - 10.0f;
