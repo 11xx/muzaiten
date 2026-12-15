@@ -3951,7 +3951,7 @@ void preserveRetiredInertContext(const Database &db, RowId row, std::string_view
 
 void appendEntryProvenanceRecord(const Database &db, std::string_view writerOrigin, std::uint64_t nowMs,
     std::string_view occurrenceId, RowId occurrenceRid, const EntryProvenanceInput &provenance,
-    std::vector<CatalogueRecord> &out)
+    std::vector<CatalogueItem> &out)
 {
     if (provenance.act.empty()) return;
     auto payload = object();
@@ -3987,6 +3987,29 @@ void appendEntryProvenanceRecord(const Database &db, std::string_view writerOrig
     out.push_back({RecordKind::Evidence, encodeRecord(ev)});
 }
 
+void acceptOccurrenceSidecars(const Database &db, const std::string &origin,
+    const std::vector<CatalogueItem> &items, const std::function<bool()> &cancelled)
+{
+    // CatalogueRecord borrows each body until admission returns.
+    std::vector<CatalogueRecord> batch;
+    batch.reserve(std::min(items.size(), CatalogueBatch::maxRecords));
+    std::size_t bytes = 0;
+    const auto flush = [&] {
+        if (batch.empty()) return;
+        (void)acceptCatalogue(db, {{Carrier::Mzt, origin, {}, {}, ValueProfile::Muzaiten, true},
+            batch}, cancelled);
+        batch.clear();
+        bytes = 0;
+    };
+    for (const auto &item : items) {
+        if (batch.size() == CatalogueBatch::maxRecords || bytes + item.body.size() > CatalogueBatch::maxBytes)
+            flush();
+        batch.push_back({item.kind, item.body});
+        bytes += item.body.size();
+    }
+    flush();
+}
+
 void savePlaylistOccurrenceSidecars(const Database &db, std::string_view occurrenceId, RowId occurrenceRid,
     const PlaylistOccurrenceInput &input, const std::function<bool()> &cancelled)
 {
@@ -3995,7 +4018,7 @@ void savePlaylistOccurrenceSidecars(const Database &db, std::string_view occurre
         fail(CoreErrorCode::Rejected, "Refusing to supersede a comment from a truncated copy");
     const auto installation = readInstallation(db);
     const auto nowMs = static_cast<std::uint64_t>(std::max<qint64>(1, QDateTime::currentMSecsSinceEpoch()));
-    std::vector<std::pair<RecordKind, Bytes>> ownedRecords;
+    std::vector<CatalogueItem> ownedRecords;
 
     if (input.comment) {
         std::vector<std::string> headIds;
@@ -4127,18 +4150,11 @@ void savePlaylistOccurrenceSidecars(const Database &db, std::string_view occurre
         }
     }
 
-    std::vector<CatalogueRecord> records;
-    records.reserve(ownedRecords.size() + (input.entryProvenance ? 1 : 0));
-    for (const auto &[kind, bytes] : ownedRecords) records.push_back({kind, bytes});
-    if (input.entryProvenance && !input.entryProvenance->act.empty()) {
+    if (input.entryProvenance) {
         appendEntryProvenanceRecord(db, installation.writerOrigin, nowMs,
-            occurrenceId, occurrenceRid, *input.entryProvenance, records);
+            occurrenceId, occurrenceRid, *input.entryProvenance, ownedRecords);
     }
-
-    if (!records.empty()) {
-        (void)acceptCatalogue(db, {{Carrier::Mzt, installation.writerOrigin, {}, {}, ValueProfile::Muzaiten, true},
-            std::move(records)}, cancelled);
-    }
+    acceptOccurrenceSidecars(db, installation.writerOrigin, ownedRecords, cancelled);
 }
 
 } // namespace
@@ -4395,7 +4411,7 @@ void storeQueue(const Database &db, std::string_view role, const QueueMetadata &
         oldPlaces.emplace_back(old.text(0));
         all.insert(oldPlaces.back());
     }
-    std::vector<CatalogueRecord> entryRecords;
+    std::vector<CatalogueItem> entryRecords;
     std::optional<std::string> writerOrigin;
     std::uint64_t nowMs = 0;
     for (const auto &input : inputs) {
@@ -4423,10 +4439,8 @@ void storeQueue(const Database &db, std::string_view role, const QueueMetadata &
         all.insert(occurrence);
         order.push_back(std::move(occurrence));
     }
-    if (!entryRecords.empty()) {
-        (void)acceptCatalogue(db, {{Carrier::Mzt, *writerOrigin, {}, {}, ValueProfile::Muzaiten, true},
-            std::move(entryRecords)}, cancelled);
-    }
+    if (!entryRecords.empty())
+        acceptOccurrenceSidecars(db, *writerOrigin, entryRecords, cancelled);
     write(db, "UPDATE occurrence SET current=0,place=NULL WHERE playlist_rid=?1 AND current=1", row);
     for (std::size_t place = 0; place < order.size(); ++place)
         write(db, "UPDATE occurrence SET current=1,place=?2 WHERE occurrence_rid=?1",
