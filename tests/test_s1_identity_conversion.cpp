@@ -3453,6 +3453,25 @@ for raw in sys.stdin:
         QVERIFY2(dryAfterCorrupt.exitCode == 0, dryAfterCorrupt.diag().constData());
         QCOMPARE(dryAfterCorrupt.json.value(u"already_converted"_s).toBool(), true);
 
+        // A well-formed JSON object alone cannot attest a completed conversion.
+        {
+            auto m = md::object();
+            md::setMember(m, "changed", md::Value{true});
+            md::setMember(m, "revisions", md::Value{md::Value::Array{}});
+            auto conv = md::object();
+            md::setMember(conv, "plan-digest", md::stringValue(digest.toStdString()));
+            md::setMember(conv, "frontier-before", md::Value{std::uint64_t{0}});
+            md::setMember(conv, "frontier-after", md::Value{std::uint64_t{1}});
+            md::setMember(conv, "planned-actions", md::Value{std::uint64_t{1}});
+            md::setMember(conv, "report-json", md::stringValue("{}"));
+            md::setMember(m, "conversion", std::move(conv));
+            replaceReceiptBytes(md::encodeRecord(m));
+            const auto rep = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(), applyArgs);
+            QCOMPARE(rep.exitCode, 1);
+            QCOMPARE(rep.json.value(u"code"_s).toString(), u"Storage"_s);
+            QVERIFY(rep.json.value(u"error"_s).toString().contains(u"Mismatched"_s));
+        }
+
         // 2. Oversized chunk count (> conversionReceiptMaxChunkCount) -> rejected before allocation.
         {
             auto m = md::object();

@@ -25,6 +25,7 @@
 #include <QDateTime>
 #include <QFile>
 #include <QJsonDocument>
+#include <QJsonObject>
 #include <QUrl>
 #include <QtEndian>
 
@@ -1165,7 +1166,8 @@ void requireWithinReceiptBudget(ByteView encoded)
     }
 }
 
-void requireValidConversionReportJson(std::string_view jsonText)
+void requireValidConversionReportJson(std::string_view jsonText, std::string_view digest,
+    std::uint64_t before, std::uint64_t after, std::uint64_t actions, bool changed)
 {
     if (jsonText.empty() || jsonText.size() > conversionReceiptMaxTotalReportBytes)
         fail(CoreErrorCode::Storage, "Invalid Core identity conversion receipt payload size");
@@ -1174,6 +1176,18 @@ void requireValidConversionReportJson(std::string_view jsonText)
         QByteArray::fromRawData(jsonText.data(), static_cast<qsizetype>(jsonText.size())), &err);
     if (err.error != QJsonParseError::NoError || !parsed.isObject())
         fail(CoreErrorCode::Storage, "Malformed JSON in Core identity conversion receipt");
+    const auto report = parsed.object();
+    const auto matches = [&](const char *field, std::uint64_t expected) {
+        const qint64 n = report.value(QLatin1String(field)).toInteger(-1);
+        return n >= 0 && static_cast<std::uint64_t>(n) == expected;
+    };
+    if (report.value(QStringLiteral("schema")).toString().toStdString() != identityConversionSchema
+        || report.value(QStringLiteral("mode")).toString() != QLatin1String("apply")
+        || report.value(QStringLiteral("plan_digest")).toString().toStdString() != digest
+        || report.value(QStringLiteral("changed")) != QJsonValue(changed)
+        || !matches("frontier_before", before) || !matches("frontier_after", after)
+        || !matches("planned_actions", actions) || !report.value(QStringLiteral("counts")).isObject())
+        fail(CoreErrorCode::Storage, "Mismatched identity conversion report");
 }
 
 EncodedOutcome encodeOutcome(const CoreCommandOutcome &outcome)
@@ -1563,7 +1577,7 @@ CoreCommandOutcome previousOutcome(const Database &db, const Query &row)
                 fail(CoreErrorCode::Storage, "Core identity conversion receipt chunk checksum mismatch");
             }
         }
-        requireValidConversionReportJson(reportJson);
+        requireValidConversionReportJson(reportJson, digest, *fBefore, *fAfter, *actions, *changed);
         outcome.conversion = ConversionReceipt{
             std::string(digest), *fBefore, *fAfter, *actions, std::move(reportJson)};
     }
@@ -4306,6 +4320,17 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
                 || bool(outcome.conversion) != bool(convertObs)
                 || outcome.filePlacements.size() != (placements ? placements->files.size() : 0))
                 fail(CoreErrorCode::Storage, "Core receipt result does not match the command");
+            if (convertObs) {
+                const auto &receipt = *outcome.conversion;
+                Query applied(db, R"(SELECT frontier_after FROM ops_observation_identity_conversion
+                    WHERE plan_digest=?1 AND sentinel_id=?2)", convertObs->confirmDigest,
+                    std::string(identityConversionSentinelPrefix) + convertObs->confirmDigest);
+                if (receipt.planDigest != convertObs->confirmDigest || !applied.next()
+                    || applied.integer(0) != prior.integer(2)
+                    || receipt.frontierAfter != *outcome.acceptedFrontier
+                    || receipt.frontierBefore > receipt.frontierAfter)
+                    fail(CoreErrorCode::Storage, "Identity conversion receipt does not match the applied plan");
+            }
             if ((edit && !local) || observationEdit) {
                 const auto replayedEdit = observationEdit
                     ? EditAnnotation{readInstallation(db).listener, outcome.observation->subject,
