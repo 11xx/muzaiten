@@ -6583,7 +6583,7 @@ static bool smoke_s3c_playlist_resolution_portable(mzt_renderer *rnd, int width,
     if (ui->dlg.pl_first <= 0 || !mzt_ui_build_frame(ui, width, height, st, rnd, &frame)
         || !smoke_click_label(ui, ipc, &frame, "No match")
         || st->playlist_import.entries[ui->dlg.pl_first].choice != -1
-        || !smoke_click_label(ui, ipc, &frame, "Add")) goto done;
+        || !smoke_click_label(ui, ipc, &frame, "Import 20 songs")) goto done;
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     if (!strstr(wire, "\"preview_token\":\"fixture-preview\"") ||
         !strstr(wire, "\"index\":0,\"action\":\"select\",\"path\":\"/candidate.wav\"") ||
