@@ -723,6 +723,7 @@ typedef struct mzt_report_group {
 typedef struct mzt_ext_info {
     char id[96];
     char name[128];
+    char recommendation_label[96];
     char version[64];
     char latest_version[64];
     char publisher[128];
@@ -762,6 +763,15 @@ typedef struct mzt_ext_info {
     int action_count;
     int action_cap;
 } mzt_ext_info;
+
+typedef struct mzt_autoplay_source {
+    char id[96];
+    char label[128];
+    char recommendation_label[96];
+    char reason[128];
+    bool available;
+    bool selected;
+} mzt_autoplay_source;
 
 typedef struct mzt_ext_account {
     char id[128];
@@ -1107,6 +1117,13 @@ typedef struct mzt_ipc_state {
     bool queue_more_pending;
     char queue_continuation_kind[16];
     char queue_autoplay_source[96];
+    char queue_autoplay_source_id[96];
+    char queue_autoplay_preference[96];
+    char queue_autoplay_label[96];
+    char queue_autoplay_reason[192];
+    mzt_autoplay_source *queue_autoplay_sources;
+    size_t queue_autoplay_source_count;
+    size_t queue_autoplay_source_cap;
     char queue_autoplay_run[96];
     char queue_session_id[128];
     char queue_play_items[16];       /* "append" or "replace" */
@@ -1613,6 +1630,10 @@ bool mzt_ipc_play_file_ex(mzt_ipc *c, const char *path, const char *placement);
 bool mzt_ipc_set_autoplay(mzt_ipc *c, bool enabled);
 static inline bool mzt_ipc_queue_set_autoplay(mzt_ipc *c, bool enabled) {
     return mzt_ipc_set_autoplay(c, enabled);
+}
+bool mzt_ipc_set_autoplay_source(mzt_ipc *c, const char *source);
+static inline bool mzt_ipc_queue_set_autoplay_source(mzt_ipc *c, const char *source) {
+    return mzt_ipc_set_autoplay_source(c, source);
 }
 bool mzt_ipc_set_live_mirror(mzt_ipc *c, bool enabled);
 

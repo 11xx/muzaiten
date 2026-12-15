@@ -2077,6 +2077,48 @@ static void parse_queue_continuation(mzt_ipc_state *s, const mzt_json *obj) {
     const mzt_json *autoplay_src = mzt_json_get(obj, "queue_autoplay_source");
     if (autoplay_src != NULL)
         copy_str(s->queue_autoplay_source, sizeof(s->queue_autoplay_source), mzt_json_str(autoplay_src, ""));
+    const mzt_json *autoplay_src_id = mzt_json_get(obj, "queue_autoplay_source_id");
+    if (autoplay_src_id != NULL)
+        copy_str(s->queue_autoplay_source_id, sizeof(s->queue_autoplay_source_id), mzt_json_str(autoplay_src_id, ""));
+    const mzt_json *autoplay_pref = mzt_json_get(obj, "queue_autoplay_preference");
+    if (autoplay_pref != NULL) {
+        const char *pref = mzt_json_str(autoplay_pref, "auto");
+        copy_str(s->queue_autoplay_preference, sizeof(s->queue_autoplay_preference),
+                 (pref != NULL && pref[0] != '\0') ? pref : "auto");
+    }
+    const mzt_json *autoplay_lbl = mzt_json_get(obj, "queue_autoplay_label");
+    if (autoplay_lbl != NULL)
+        copy_str(s->queue_autoplay_label, sizeof(s->queue_autoplay_label), mzt_json_str(autoplay_lbl, ""));
+    const mzt_json *autoplay_reason = mzt_json_get(obj, "queue_autoplay_reason");
+    if (autoplay_reason != NULL)
+        copy_str(s->queue_autoplay_reason, sizeof(s->queue_autoplay_reason), mzt_json_str(autoplay_reason, ""));
+    const mzt_json *autoplay_sources = mzt_json_get(obj, "queue_autoplay_sources");
+    if (autoplay_sources != NULL && autoplay_sources->type == MZT_JSON_ARRAY) {
+        size_t n = mzt_json_len(autoplay_sources);
+        if (n > 64U) n = 64U;
+        if (n > s->queue_autoplay_source_cap) {
+            mzt_autoplay_source *grown = (mzt_autoplay_source *)realloc(
+                s->queue_autoplay_sources, n * sizeof(*grown));
+            if (grown != NULL) {
+                s->queue_autoplay_sources = grown;
+                s->queue_autoplay_source_cap = n;
+            }
+        }
+        s->queue_autoplay_source_count = 0U;
+        for (size_t i = 0U; i < n && s->queue_autoplay_source_count < s->queue_autoplay_source_cap; ++i) {
+            const mzt_json *row = mzt_json_at(autoplay_sources, i);
+            if (row == NULL || row->type != MZT_JSON_OBJECT) continue;
+            mzt_autoplay_source *dst = &s->queue_autoplay_sources[s->queue_autoplay_source_count++];
+            memset(dst, 0, sizeof(*dst));
+            copy_str(dst->id, sizeof(dst->id), mzt_json_str(mzt_json_get(row, "id"), ""));
+            copy_str(dst->label, sizeof(dst->label), mzt_json_str(mzt_json_get(row, "label"), dst->id));
+            copy_str(dst->recommendation_label, sizeof(dst->recommendation_label),
+                     mzt_json_str(mzt_json_get(row, "recommendation_label"), ""));
+            copy_str(dst->reason, sizeof(dst->reason), mzt_json_str(mzt_json_get(row, "reason"), ""));
+            dst->available = mzt_json_bool(mzt_json_get(row, "available"), true);
+            dst->selected = mzt_json_bool(mzt_json_get(row, "selected"), false);
+        }
+    }
     const mzt_json *autoplay_run = mzt_json_get(obj, "queue_autoplay_run");
     if (autoplay_run != NULL)
         copy_str(s->queue_autoplay_run, sizeof(s->queue_autoplay_run), mzt_json_str(autoplay_run, ""));
@@ -6432,6 +6474,8 @@ static void apply_extensions_list_reply(mzt_ipc *c, const mzt_json *msg) {
 
             copy_str(dst->id, sizeof(dst->id), mzt_json_str(mzt_json_get(e, "id"), ""));
             copy_str(dst->name, sizeof(dst->name), mzt_json_str(mzt_json_get(e, "name"), dst->id));
+            copy_str(dst->recommendation_label, sizeof(dst->recommendation_label),
+                     mzt_json_str(mzt_json_get(e, "recommendation_label"), ""));
             copy_str(dst->version, sizeof(dst->version), mzt_json_str(mzt_json_get(e, "version"), ""));
             const char *lver = mzt_json_str(mzt_json_get(e, "latest_version"), NULL);
             if (lver == NULL || lver[0] == '\0') lver = mzt_json_str(mzt_json_get(e, "remote_version"), "");
@@ -9063,6 +9107,7 @@ void mzt_ipc_destroy(mzt_ipc *c) {
         free(c->tx_buf);
     }
     free(c->st.queue_items);
+    free(c->st.queue_autoplay_sources);
     free(c->st.diff_entries);
     for (size_t i = 0; i < MZT_WORKFLOW_COUNT; ++i) mzt_json_free(c->st.workflows[i].data);
     free(c->st.radio_tuner_chips);
@@ -9294,6 +9339,10 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.dynamic_queue_has_more = c->st.queue_can_generate = false;
     c->st.queue_continuation_kind[0] = c->st.queue_session_id[0] = '\0';
     c->st.queue_autoplay_source[0] = '\0';
+    c->st.queue_autoplay_source_id[0] = '\0';
+    c->st.queue_autoplay_label[0] = '\0';
+    c->st.queue_autoplay_reason[0] = '\0';
+    c->st.queue_autoplay_source_count = 0U;
     c->st.queue_autoplay_run[0] = '\0';
     c->art_inflight = 0;
     c->art_current_inflight = 0;
@@ -11161,6 +11210,22 @@ bool mzt_ipc_set_autoplay(mzt_ipc *c, bool enabled) {
     char args[64];
     snprintf(args, sizeof(args), "{\"enabled\":%s}", enabled ? "true" : "false");
     return send_simple_action(c, "queue-set-autoplay", args, REQ_ACTION);
+}
+
+bool mzt_ipc_set_autoplay_source(mzt_ipc *c, const char *source) {
+    if (c == NULL) return false;
+    const char *norm = (source != NULL && source[0] != '\0') ? source : "auto";
+    copy_str(c->st.queue_autoplay_preference, sizeof(c->st.queue_autoplay_preference), norm);
+    for (size_t i = 0U; i < c->st.queue_autoplay_source_count; ++i) {
+        c->st.queue_autoplay_sources[i].selected = (strcmp(c->st.queue_autoplay_sources[i].id, norm) == 0);
+    }
+    c->st.state_version++;
+    if (c->st.conn != MZT_CONN_CONNECTED) return true;
+    char qsrc[192];
+    if (mzt_json_quote(norm, qsrc, sizeof(qsrc)) == 0U) return false;
+    char args[256];
+    snprintf(args, sizeof(args), "{\"source\":%s}", qsrc);
+    return send_simple_action(c, "queue-set-autoplay-source", args, REQ_ACTION);
 }
 
 bool mzt_ipc_set_live_mirror(mzt_ipc *c, bool enabled) {
