@@ -363,5 +363,86 @@ int main(int argc, char **argv)
     CHECK(store.read(other)["revision"] == pinned["revision"] && store.read(other)["title"] == "Pinned");
     const auto afterPage = session.observedDiff(store, {});
     CHECK(!afterPage["stale"].toBool() && afterPage["items"] == pinned["items"] && afterPage["hunks"] == pinned["hunks"]);
+
+    // Finite page spliced before manual enqueue additions keeps page rows linked,
+    // preserves manual additions at the end of the draft, never edits upstream,
+    // and survives queue save/restore intact.
+    {
+        auto finiteP1 = detail({row("a", "k1"), missing, row("b", "k2")}, true);
+        finiteP1.insert("account_pin", "stable-finite");
+        finiteP1.insert("session", Object{{"extension_id", "music"}, {"connection_id", "c-fin"}, {"connection_generation", 1}});
+        session.setServiceRoutingProvider([&] { return routing("c-fin", "stable-finite"); });
+        const auto obs1 = store.observe(finiteP1);
+        const auto finId = obs1["id"].toString();
+        CHECK(!finId.isEmpty());
+        auto makeFinTrack = [](const QString &key) {
+            Track t = track(key);
+            t.extensionConnectionId = "c-fin";
+            return t;
+        };
+        session.markQueueAsSpontaneous({}, /*preserveGenerated=*/false);
+        player.resetQueue({makeFinTrack("a"), makeFinTrack("b")}, 0);
+        session.linkObserved(obs1, {"k1", "k2"});
+        CHECK(session.observedId() == finId);
+        const QString finQueueId = session.queueId();
+
+        // User enqueues X and Y manually before Page 2 arrives.
+        player.appendTracks({makeFinTrack("manual-x"), makeFinTrack("manual-y")});
+        CHECK(player.queue().size() == 4);
+
+        // Page 2 arrives and splices at index 2 (after P1, before manual-x and manual-y).
+        const QStringList page2Ids = player.insertContinuationTracksAt(2, {makeFinTrack("c"), makeFinTrack("d")});
+        CHECK(page2Ids.size() == 2 && player.queue().size() == 6);
+        CHECK(player.queue().at(2).title == "c" && player.queue().at(3).title == "d");
+        CHECK(player.queue().at(4).title == "manual-x" && player.queue().at(5).title == "manual-y");
+
+        auto finiteP2 = finiteP1;
+        finiteP2.insert("items", Array{row("c", "k3"), row("d", "k4")});
+        finiteP2.insert("total_count", 5);
+        finiteP2.insert("has_more", false);
+        const auto obs2Rev = session.appendObservedPage(store, finId, obs1["revision"].toString(),
+                                                        finiteP2, page2Ids, {0, 1});
+        CHECK(!obs2Rev.isEmpty());
+        // Upstream observed playlist must contain ONLY provider items, never manual-x/manual-y.
+        const auto upstream = store.read(finId);
+        CHECK(upstream["revision"] == obs2Rev && upstream["complete"].toBool() && upstream["count"].toInt() == 5);
+        const auto diff = session.observedDiff(store, {});
+        CHECK(!diff["stale"].toBool());
+        CHECK(diff["items"].toArray().size() == 7);
+        CHECK(diff["items"].toArray()[0].toObject()["title"] == "a");
+        CHECK(diff["items"].toArray()[1].toObject()["title"] == "unavailable");
+        CHECK(diff["items"].toArray()[2].toObject()["title"] == "b");
+        CHECK(diff["items"].toArray()[3].toObject()["title"] == "c");
+        CHECK(diff["items"].toArray()[4].toObject()["title"] == "d");
+        CHECK(diff["items"].toArray()[5].toObject()["title"] == "manual-x");
+        CHECK(diff["items"].toArray()[6].toObject()["title"] == "manual-y");
+        // Only manual-x and manual-y are additions; zero false moves or removals; neither is a recommendation.
+        CHECK(hunks(diff, "add").size() == 2);
+        CHECK(hunks(diff, "add", true).isEmpty());
+        CHECK(hunks(diff, "move").isEmpty());
+        CHECK(hunks(diff, "remove").isEmpty());
+        // Page 2 occurrences must not be misclassified as detours or generated picks.
+        for (const QString &occ : page2Ids) {
+            CHECK(!session.ephemeralOccurrenceIds().contains(occ));
+            CHECK(!session.generatedOccurrenceIds().contains(occ));
+        }
+        CHECK(!session.generatedOccurrenceIds().contains(player.queue().at(4).queueOccurrenceId));
+        CHECK(!session.generatedOccurrenceIds().contains(player.queue().at(5).queueOccurrenceId));
+
+        // Save and restore into a fresh PlayerCore + QueueSession.
+        session.saveQueueState();
+        PlayerCore restoredPlayer(new SilentBackend());
+        QueueSession restoredSession(restoredPlayer, db, playlists, state, nullptr);
+        restoredSession.setServiceRoutingProvider([&] { return routing("c-fin", "stable-finite"); });
+        CHECK(restoredSession.loadQueueState());
+        CHECK(restoredSession.queueId() == finQueueId && restoredSession.observedId() == finId);
+        CHECK(restoredPlayer.queue().size() == 6);
+        CHECK(restoredPlayer.queue().at(2).title == "c" && restoredPlayer.queue().at(3).title == "d");
+        CHECK(restoredPlayer.queue().at(4).title == "manual-x" && restoredPlayer.queue().at(5).title == "manual-y");
+        const auto restoredDiff = restoredSession.observedDiff(store, {});
+        CHECK(!restoredDiff["stale"].toBool() && hunks(restoredDiff, "add").size() == 2);
+        CHECK(hunks(restoredDiff, "move").isEmpty() && hunks(restoredDiff, "remove").isEmpty());
+        CHECK(restoredSession.generatedOccurrenceIds().isEmpty());
+    }
     return 0;
 }
