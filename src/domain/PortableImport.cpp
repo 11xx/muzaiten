@@ -7,12 +7,16 @@
 #include "domain/HistoryRecords.h"
 #include "domain/LegacyPreparation.h"
 #include "domain/PairProtocol.h"
+#include "domain/PublicListingIdentity.h"
 #include "domain/binding/BindingWriter.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/RecordMerge.h"
 #include "musicdata/TransformRecords.h"
+#include "musicdata/TypeId.h"
 
+#include <QDateTime>
 #include <algorithm>
+#include <map>
 #include <set>
 
 namespace muzaiten::domain::detail {
@@ -273,6 +277,159 @@ void admitSections(const Database &db, const PortableStage &stage, const Portabl
     }
 }
 
+struct PendingPublicConvergence {
+    std::string service;
+    std::string key;
+    std::string incomingListingId;
+    PublicListingPair held;
+};
+
+std::vector<PendingPublicConvergence> collectPendingPublicConvergences(const Database &db,
+    const PortableStage &stage, const PortableStop &stop)
+{
+    std::vector<PendingPublicConvergence> pending;
+    if (stage.carrier() != Carrier::Mzt) return pending;
+
+    std::map<std::pair<std::string, std::string>, std::set<std::string>> incomingByCoord;
+    Query rows(stage.rows(), "SELECT body FROM incoming WHERE kind=?1 ORDER BY position", RowId(Listing));
+    while (rows.next()) {
+        checkCancelled(stop);
+        const auto body = decodeRecord(rows.bytes(0));
+        if (textMember(body, "scope") != "public") continue;
+        if (!textMember(body, "instance").empty()) continue;
+        const auto service = textMember(body, "service");
+        const auto key = textMember(body, "key");
+        const auto id = textMember(body, "id");
+        if (id.empty() || service.empty() || key.empty() || !isRegisteredService(service)) continue;
+        incomingByCoord[{std::string(service), std::string(key)}].emplace(id);
+    }
+    if (incomingByCoord.empty()) return pending;
+
+    GraphBudget budget(stop);
+    for (const auto &[coord, incomingIds] : incomingByCoord) {
+        checkCancelled(stop);
+        if (incomingIds.size() != 1) continue;
+        const auto existing = findUniquePublicListingPair(db, coord.first, coord.second, budget);
+        if (existing.status == PublicPairLookupStatus::Unique && existing.pair) {
+            pending.push_back({coord.first, coord.second, *incomingIds.begin(), *existing.pair});
+        }
+    }
+    return pending;
+}
+
+void convergeImportedPublicListings(const Database &db, const std::vector<PendingPublicConvergence> &pending,
+    std::string_view writerOrigin, CatalogueCommit &catalogue, const PortableStop &stop)
+{
+    if (pending.empty()) return;
+    GraphBudget budget(stop);
+    std::set<std::string> mintedIds;
+    const auto mintLinkId = [&] {
+        for (;;) {
+            auto id = TypeId::mint("link").format();
+            if (!identityRow(db, id) && mintedIds.insert(id).second) return id;
+        }
+    };
+    const auto stringArray = [](const std::set<std::string> &items) {
+        Value::Array array;
+        array.reserve(items.size());
+        for (const auto &item : items) array.push_back(stringValue(item));
+        return Value{std::move(array)};
+    };
+    const auto at = static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch());
+
+    std::vector<Bytes> encodedLinks;
+    const auto flush = [&] {
+        if (encodedLinks.empty()) return;
+        std::vector<CatalogueRecord> batch;
+        batch.reserve(encodedLinks.size());
+        for (const auto &raw : encodedLinks) batch.push_back({Link, raw});
+        auto commit = acceptCatalogue(db, {{Carrier::Mlb, writerOrigin, {}, {}, ValueProfile::Muzaiten, false}, batch}, stop);
+        if (commit.changed) {
+            catalogue.frontier = commit.frontier;
+            catalogue.changed = true;
+            queueBindingChanges(db, commit.invalidation);
+            recordInvalidation(db, commit);
+            append(catalogue.invalidation.links, std::move(commit.invalidation.links));
+            append(catalogue.invalidation.aliases, std::move(commit.invalidation.aliases));
+            append(catalogue.changedListingInstances, std::move(commit.changedListingInstances));
+        }
+        encodedLinks.clear();
+    };
+
+    const auto makeSameAs = [&](std::string_view a, std::string_view b, const std::set<std::string> &cites) {
+        const auto first = std::min(a, b);
+        const auto second = std::max(a, b);
+        auto body = object();
+        setMember(body, "id", stringValue(mintLinkId()));
+        setMember(body, "origin", stringValue(writerOrigin));
+        setMember(body, "at", Value{at});
+        setMember(body, "from", stringValue(first));
+        setMember(body, "to", stringValue(second));
+        setMember(body, "relation", stringValue("same-as"));
+        setMember(body, "state", stringValue("accepted"));
+        setMember(body, "rule", stringValue(publicListingIdentityRule));
+        setMember(body, "supersedes", Value{Value::Array{}});
+        setMember(body, "cites", stringArray(cites));
+        return encodeRecord(body);
+    };
+
+    for (const auto &entry : pending) {
+        checkCancelled(stop);
+        if (entry.incomingListingId == entry.held.listingId) continue;
+
+        const auto incoming = inspectHeldPublicListing(db, entry.incomingListingId, entry.service, entry.key, budget);
+        if (incoming.status != PublicPairLookupStatus::Unique || !incoming.pair) continue;
+
+        const auto held = inspectHeldPublicListing(db, entry.held.listingId, entry.service, entry.key, budget);
+        if (held.status != PublicPairLookupStatus::Unique || !held.pair) continue;
+        if (held.pair->canonicalRecording != entry.held.canonicalRecording) continue;
+
+        Query allAtCoord(db, R"(SELECT i.public_id FROM ops_portable_listing_key s
+            JOIN identity i ON i.rid=s.rid
+            WHERE s.service=?1 AND s.instance='' AND s.opaque_key=?2
+            ORDER BY i.public_id)", entry.service, entry.key);
+        bool coordAmbiguous = false;
+        while (allAtCoord.next()) {
+            budget.step();
+            const std::string candidateId(allAtCoord.text(0));
+            const auto checked = inspectHeldPublicListing(db, candidateId, entry.service, entry.key, budget);
+            if (checked.status == PublicPairLookupStatus::Ambiguous) {
+                coordAmbiguous = true;
+                break;
+            }
+            if (checked.status == PublicPairLookupStatus::Unique && checked.pair) {
+                if (checked.pair->canonicalListing != held.pair->canonicalListing
+                    && checked.pair->canonicalListing != incoming.pair->canonicalListing) {
+                    coordAmbiguous = true;
+                    break;
+                }
+            }
+        }
+        if (coordAmbiguous) continue;
+
+        const bool listingsSame = held.pair->canonicalListing == incoming.pair->canonicalListing;
+        const bool recordingsSame = held.pair->canonicalRecording == incoming.pair->canonicalRecording;
+        if (listingsSame && recordingsSame) continue;
+
+        if (sameAsPairBlockedByStandingState(db, held.pair->listingId, incoming.pair->listingId, budget)
+            || sameAsPairBlockedByStandingState(db, held.pair->recordingId, incoming.pair->recordingId, budget))
+            continue;
+
+        std::set<std::string> cites;
+        cites.insert(held.pair->listingOfLinks.begin(), held.pair->listingOfLinks.end());
+        cites.insert(incoming.pair->listingOfLinks.begin(), incoming.pair->listingOfLinks.end());
+        if (cites.empty()) continue;
+
+        const std::size_t needed = (listingsSame ? 0U : 1U) + (recordingsSame ? 0U : 1U);
+        if (encodedLinks.size() + needed > CatalogueBatch::maxRecords) flush();
+        if (!listingsSame)
+            encodedLinks.push_back(makeSameAs(held.pair->listingId, incoming.pair->listingId, cites));
+        if (!recordingsSame)
+            encodedLinks.push_back(makeSameAs(held.pair->recordingId, incoming.pair->recordingId, cites));
+    }
+    flush();
+}
+
 }
 
 void recoverLegacyPortableExtensions(const Database &db, const PortableStop &stop)
@@ -390,8 +547,14 @@ PortableImportOutcome admitPortable(const Database &core, const PortableStage &s
     recordMeanings(core, stage, stop);
     recordOccurrenceOwners(core, stage, stop);
     retainSections(core, stage, stop);
+    const auto pendingPublicConvergences = !restore
+        ? collectPendingPublicConvergences(core, stage, stop)
+        : std::vector<PendingPublicConvergence>{};
     admitRows(core, stage, stop, catalogue, result, restore != nullptr);
-    if (!restore) recordExtensionSources(core, stage, stop, catalogue);
+    if (!restore) {
+        convergeImportedPublicListings(core, pendingPublicConvergences, installation.writerOrigin, catalogue, stop);
+        recordExtensionSources(core, stage, stop, catalogue);
+    }
     admitSections(core, stage, stop, catalogue, result, restore != nullptr);
     if (restore) {
         const auto curation = selectCheckpointGenreSettings(stage, restore->prior ? restore->prior->core : nullptr, stop);
