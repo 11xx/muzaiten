@@ -62,8 +62,8 @@ struct Offer {
     PortableMatch display;
     Identifiers evidence;
     std::string rule = std::string(matchRule);
-    std::optional<std::pair<std::string, std::string>> listingPair;
-    std::optional<WithdrawListing> withdrawListing;
+    std::optional<std::pair<std::string, std::string>> listingPair = std::nullopt;
+    std::optional<WithdrawListing> withdrawListing = std::nullopt;
 };
 
 bool isManagedMatchRule(std::string_view rule)
