@@ -760,12 +760,12 @@ const char *mzt_dialog_title(mzt_dialog_id id) {
     case MZT_DLG_PLAYBACK_RESUME:    return "Playback Resume";
     case MZT_DLG_SCROBBLE_CREDS:     return "Scrobbler Credentials";
     case MZT_DLG_TRACK_INFO_CFG:     return "Track Info Settings";
-    case MZT_DLG_RATING_REVIEW:      return "Pending Rating Review";
-    case MZT_DLG_DUPLICATE_COPIES:   return "Duplicate Copies";
+    case MZT_DLG_RATING_REVIEW:      return "Review rating change";
+    case MZT_DLG_DUPLICATE_COPIES:   return "Duplicate copies";
     case MZT_DLG_SAVED_QUEUE_CHOOSER:return "Saved Queues";
     case MZT_DLG_CONFIRM_ACTION:    return "Confirm Action";
     case MZT_DLG_ANNOTATION_DETAILS: return "Rating and preference";
-    case MZT_DLG_ANNOTATION_CONFLICT:return "Personal Annotation Conflict";
+    case MZT_DLG_ANNOTATION_CONFLICT:return "Personal annotation conflict";
     case MZT_DLG_MPD_CONFIG:        return "MPD Source";
     case MZT_DLG_EXTENSION_WORKFLOW:return "Extension Management";
     case MZT_DLG_REMOTE_PUSH:        return "Review upstream changes";
@@ -1774,6 +1774,12 @@ void mzt_dialogs_open_extension_workflow(mzt_ui *ui, const char *id, int workflo
 void mzt_dialogs_open_annotation(mzt_ui *ui, const char *path, const char *connection,
                                  mzt_ipc *ipc, SDL_Window *win) {
     mzt_dialogs_open(ui, MZT_DLG_ANNOTATION_CONFLICT, ipc, win);
+    if (path != NULL && path[0] != '\0') {
+        cat_copy(ui->dlg.workflow_path, sizeof(ui->dlg.workflow_path), path);
+    }
+    if (connection != NULL && connection[0] != '\0') {
+        cat_copy(ui->dlg.workflow_key, sizeof(ui->dlg.workflow_key), connection);
+    }
     ui->dlg.annotation_serial = request_annotation(ipc, path, connection);
 }
 
@@ -1866,8 +1872,13 @@ bool mzt_dialogs_tick(mzt_ui *ui, double now_ms) {
                 if (d->active == MZT_DLG_RATING_REVIEW) {
                     const char *split = workflow_text(reply->data, "split");
                     if (split[0]) cat_copy(d->review_split, sizeof(d->review_split), split);
+                    d->workflow_subrow = -1;
+                    d->notice[0] = '\0';
+                    d->notice_is_error = false;
                     request_rating_review(d);
                 } else if (d->active == MZT_DLG_DUPLICATE_COPIES) {
+                    d->notice[0] = '\0';
+                    d->notice_is_error = false;
                     (void)mzt_ipc_workflow_request(d->workflow_ipc, MZT_WORKFLOW_DUPLICATE_COPIES,
                                                     "duplicate-copies-list", "{}");
                 } else if (d->active == MZT_DLG_EXTENSION_WORKFLOW) {
@@ -1890,6 +1901,8 @@ bool mzt_dialogs_tick(mzt_ui *ui, double now_ms) {
                 } else if (d->active == MZT_DLG_RADIO_CUSTOM) {
                     (void)mzt_ipc_radio_profiles_list(d->workflow_ipc);
                 } else if (d->active == MZT_DLG_ANNOTATION_CONFLICT) {
+                    d->notice[0] = '\0';
+                    d->notice_is_error = false;
                     char recording[772], args[800];
                     if (mzt_json_quote(workflow_text(reply->data, "recording"), recording, sizeof(recording))) {
                         snprintf(args, sizeof(args), "{\"recording\":%s}", recording);
@@ -1897,6 +1910,13 @@ bool mzt_dialogs_tick(mzt_ui *ui, double now_ms) {
                             "personal-annotation-inspect", args) ? st->workflows[MZT_WORKFLOW_ANNOTATION].serial : 0U;
                     }
                 }
+                return true;
+            } else if (d->active == MZT_DLG_RATING_REVIEW ||
+                       d->active == MZT_DLG_DUPLICATE_COPIES ||
+                       d->active == MZT_DLG_ANNOTATION_CONFLICT) {
+                const char *err = workflow_text(reply->data, "error");
+                cat_copy(d->notice, sizeof(d->notice), err[0] ? err : "Request failed.");
+                d->notice_is_error = true;
                 return true;
             }
         }
@@ -3503,8 +3523,14 @@ static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *
         w = 940.0f; h = 452.0f; break;
     case MZT_DLG_SCROBBLE_CREDS:
         w = 500.0f; h = 460.0f; break;
+    case MZT_DLG_RATING_REVIEW:
+        w = 540.0f; h = 468.0f; break;
+    case MZT_DLG_DUPLICATE_COPIES:
+        w = 580.0f; h = 468.0f; break;
     case MZT_DLG_ANNOTATION_DETAILS:
-        w = 680.0f; h = 438.0f; break;
+        w = 620.0f; h = 464.0f; break;
+    case MZT_DLG_ANNOTATION_CONFLICT:
+        w = 560.0f; h = 448.0f; break;
     case MZT_DLG_TRACK_PROPERTIES:
         w = 500.0f; h = 620.0f; break;
     case MZT_DLG_TRACK_INFO_CFG:
@@ -5288,6 +5314,1094 @@ static float dlg_audio_emit_body(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t 
     return y + st_h + 4.0f;
 }
 
+typedef struct dlg_track_context {
+    const char *title;
+    const char *artist;
+    const char *album;
+    const char *art_path;
+    const char *art_key;
+    double duration_sec;
+} dlg_track_context;
+
+static const char *dlg_path_basename(const char *path) {
+    if (path == NULL || path[0] == '\0') {
+        return "";
+    }
+    const char *slash = strrchr(path, '/');
+    const char *bslash = strrchr(path, '\\');
+    const char *sep = (bslash != NULL && (slash == NULL || bslash > slash)) ? bslash : slash;
+    return (sep != NULL && sep[1] != '\0') ? (sep + 1) : path;
+}
+
+static const char *dlg_path_dir(mzt_ui *ui, const char *path) {
+    if (path == NULL || path[0] == '\0') {
+        return "";
+    }
+    const char *slash = strrchr(path, '/');
+    const char *bslash = strrchr(path, '\\');
+    const char *sep = (bslash != NULL && (slash == NULL || bslash > slash)) ? bslash : slash;
+    if (sep == NULL) {
+        return "";
+    }
+    size_t len = (size_t)(sep - path);
+    if (len == 0U) {
+        return "/";
+    }
+    return mzt_arena_printf(ui, "%.*s", (int)len, path);
+}
+
+static dlg_track_context dlg_lookup_track_context(const mzt_ipc_state *ipc, const char *path,
+                                                  const char *fallback_title) {
+    dlg_track_context ctx = {
+        .title = (fallback_title != NULL && fallback_title[0] != '\0')
+            ? fallback_title : dlg_path_basename(path),
+        .artist = "",
+        .album = "",
+        .art_path = "",
+        .art_key = "",
+        .duration_sec = 0.0,
+    };
+    if (ipc == NULL || path == NULL || path[0] == '\0') {
+        return ctx;
+    }
+    if (strcmp(ipc->current_path, path) == 0) {
+        if (ipc->current_title[0] != '\0') {
+            ctx.title = ipc->current_title;
+        }
+        ctx.artist = ipc->current_artist;
+        ctx.album = ipc->current_album;
+        ctx.art_path = ipc->current_artwork_path;
+        ctx.art_key = ipc->current_artwork_key;
+        ctx.duration_sec = ipc->duration_sec;
+        return ctx;
+    }
+    const mzt_track *found = NULL;
+    for (size_t i = 0U; i < ipc->lib_track_count && found == NULL; ++i) {
+        if (strcmp(ipc->lib_tracks[i].path, path) == 0) {
+            found = &ipc->lib_tracks[i];
+        }
+    }
+    for (size_t i = 0U; i < ipc->queue_count && found == NULL; ++i) {
+        if (strcmp(ipc->queue_items[i].path, path) == 0) {
+            found = &ipc->queue_items[i];
+        }
+    }
+    if (found != NULL) {
+        if (found->title[0] != '\0') {
+            ctx.title = found->title;
+        }
+        ctx.artist = found->artist;
+        ctx.album = found->album;
+        ctx.art_key = found->artwork_key;
+        ctx.duration_sec = found->duration_sec;
+        const mzt_art_entry *ae = found->artwork_key[0] != '\0'
+            ? mzt_ipc_artwork_entry(ipc, found->artwork_key) : NULL;
+        if (ae != NULL && ae->path[0] != '\0') {
+            ctx.art_path = ae->path;
+        }
+    }
+    return ctx;
+}
+
+static const char *dlg_format_stars_label(mzt_ui *ui, int rating) {
+    if (rating < 0 || rating > 100) {
+        return "Unrated";
+    }
+    if (rating % 20 == 0) {
+        int stars = rating / 20;
+        return stars == 1 ? "1 star" : mzt_arena_printf(ui, "%d stars", stars);
+    }
+    if (rating % 10 == 0) {
+        return mzt_arena_printf(ui, "%d.5 stars", rating / 20);
+    }
+    return mzt_arena_printf(ui, "%d / 100", rating);
+}
+
+static const char *dlg_format_rating_compact(mzt_ui *ui, int rating) {
+    if (rating < 0 || rating > 100) {
+        return "Unrated";
+    }
+    if (rating % 20 == 0) {
+        return mzt_arena_printf(ui, "%d/5 (%d)", rating / 20, rating);
+    }
+    if (rating % 10 == 0) {
+        return mzt_arena_printf(ui, "%d.5/5 (%d)", rating / 20, rating);
+    }
+    return mzt_arena_printf(ui, "%d / 100", rating);
+}
+
+static uint32_t dlg_pick_bg(const mzt_theme *th) {
+    return th->is_dark ? th->tab_active_bg : th->album_card_selected;
+}
+
+static uint32_t dlg_accent_ink(const mzt_theme *th) {
+    return th->info_text;
+}
+
+static uint32_t dlg_warn_bg(const mzt_theme *th) {
+    return th->is_dark ? MZT_RGBA(72, 58, 36, 255) : MZT_RGBA(255, 245, 223, 255);
+}
+
+static uint32_t dlg_warn_ink(const mzt_theme *th) {
+    return th->is_dark ? MZT_RGBA(255, 197, 130, 255) : MZT_RGBA(154, 81, 14, 255);
+}
+
+static void dlg_emit_radio_badge(mzt_ui *ui, uint32_t elem, float x, float y, bool selected, uint16_t clip) {
+    const mzt_theme *th = ui->theme;
+    gishur_box badge = playlist_box(x, y, 16.0f, 16.0f);
+    if (selected) {
+        mzt_emit_fill(ui, elem, &badge, 8.0f, th->accent, clip);
+        mzt_emit_image_xywh(ui, elem, MZT_IMG_CHECK, x + 3.0f, y + 3.0f, 10.0f, 10.0f,
+                            0.0f, th->text_on_accent, clip);
+    } else {
+        mzt_emit_fill(ui, elem, &badge, 8.0f, th->surface_content, clip);
+        mzt_emit_border(ui, elem, &badge, 8.0f, 1.25f, th->btn_border, clip);
+    }
+}
+
+static float dlg_emit_pill(mzt_ui *ui, uint32_t elem, float rx, float y, const char *text,
+                           uint32_t bg, uint32_t fg, uint16_t clip) {
+    if (text == NULL || text[0] == '\0') {
+        return 0.0f;
+    }
+    float pw = floorf(mzt_measure_text_w(ui, text, STYLE_CAPTION_BOLD) + 14.0f);
+    if (pw < 40.0f) {
+        pw = 40.0f;
+    }
+    gishur_box pill = playlist_box(rx - pw, y, pw, 20.0f);
+    mzt_emit_fill(ui, elem, &pill, 5.0f, bg, clip);
+    mzt_emit_text(ui, elem, &pill, text, STYLE_CAPTION_BOLD, fg, true, false, clip);
+    return pw + 6.0f;
+}
+
+static float dlg_emit_notice_banner(mzt_ui *ui, uint32_t *elem, float x, float y, float w,
+                                    const char *text, bool is_error, uint16_t clip) {
+    if (text == NULL || text[0] == '\0') {
+        return y;
+    }
+    const mzt_theme *th = ui->theme;
+    uint32_t bg = is_error ? th->err_bg : th->info_bg;
+    uint32_t fg = is_error ? th->err_text : th->info_text;
+    uint32_t bd = is_error ? th->err_red : th->accent;
+    size_t len = strlen(text);
+    size_t l1 = len;
+    size_t l2 = len;
+    bool two_lines = mzt_wrap_two_lines(ui, text, len, w - 42.0f, STYLE_SMALL, &l1, &l2) && l2 < len;
+    float h = two_lines ? 48.0f : 32.0f;
+    gishur_box box = playlist_box(x, y, w, h);
+    uint32_t e = (*elem)++;
+    mzt_emit_fill(ui, e, &box, 7.0f, bg, clip);
+    mzt_emit_border(ui, e, &box, 7.0f, 1.0f, bd, clip);
+    mzt_emit_image_xywh(ui, e, is_error ? MZT_IMG_ALERT : MZT_IMG_DOCUMENT,
+                        x + 10.0f, y + (two_lines ? 9.0f : 8.5f), 15.0f, 15.0f, 0.0f, fg, clip);
+    float used_h = 0.0f;
+    dlg_emit_wrapped_2lines(ui, e, x + 31.0f, y + (two_lines ? 7.0f : 8.0f), w - 41.0f,
+                            text, STYLE_SMALL, fg, 16.0f, clip, &used_h);
+    return y + h + 10.0f;
+}
+
+static float dlg_emit_empty_card(mzt_ui *ui, uint32_t *elem, float x, float y, float w,
+                                 uint32_t icon_slot, uint32_t icon_bg, uint32_t icon_fg,
+                                 const char *headline, const char *subline, uint16_t clip) {
+    const mzt_theme *th = ui->theme;
+    bool has_sub = (subline != NULL && subline[0] != '\0');
+    float h = has_sub ? 78.0f : 56.0f;
+    gishur_box card = playlist_box(x, y, w, h);
+    uint32_t e = (*elem)++;
+    mzt_emit_fill(ui, e, &card, 9.0f, th->surface_content, clip);
+    mzt_emit_border(ui, e, &card, 9.0f, 1.0f, th->border_subtle, clip);
+    gishur_box med = playlist_box(x + 14.0f, y + floorf((h - 32.0f) * 0.5f), 32.0f, 32.0f);
+    mzt_emit_fill(ui, e, &med, 16.0f, icon_bg, clip);
+    mzt_emit_image_xywh(ui, e, icon_slot, med.x + 8.0f, med.y + 8.0f, 16.0f, 16.0f, 0.0f, icon_fg, clip);
+    float tx = x + 56.0f;
+    float tw = w - 70.0f;
+    gishur_box hb = playlist_box(tx, y + (has_sub ? 14.0f : 18.0f), tw, 20.0f);
+    mzt_emit_text(ui, (*elem)++, &hb, mzt_arena_ellipsize(ui, headline, tw, STYLE_BODY_BOLD),
+                  STYLE_BODY_BOLD, th->text_primary, false, false, clip);
+    if (has_sub) {
+        float used_h = 0.0f;
+        dlg_emit_wrapped_2lines(ui, (*elem)++, tx, y + 36.0f, tw, subline,
+                                STYLE_SMALL, th->text_secondary, 16.0f, clip, &used_h);
+    }
+    return y + h + 10.0f;
+}
+
+static float dlg_emit_songbar(mzt_ui *ui, uint32_t *elem, float x, float y, float w,
+                              const dlg_track_context *ctx, const char *fallback_sub,
+                              const char *right_text, int right_rating, uint16_t clip) {
+    const mzt_theme *th = ui->theme;
+    float art_sz = 44.0f;
+    gishur_box art = playlist_box(x, y + 4.0f, art_sz, art_sz);
+    uint32_t e = (*elem)++;
+    uint32_t fallback = th->is_dark
+        ? (uint32_t)MZT_IMG_ALBUM_FALLBACK_DARK : (uint32_t)MZT_IMG_ALBUM_FALLBACK_LIGHT;
+    uint32_t slot = fallback;
+    if (ctx != NULL && ctx->art_path != NULL && ctx->art_path[0] != '\0') {
+        float sx = ui->scale_x > 0.0f ? ui->scale_x : 1.0f;
+        int phys_px = (int)lroundf(art_sz * sx);
+        const char *ident = (ctx->art_key != NULL && ctx->art_key[0] != '\0')
+            ? ctx->art_key : ctx->art_path;
+        slot = mzt_icon_bank_resolve_png_presented_ex(&ui->icon_bank, ui->renderer_mut, th,
+                                                      ctx->art_path, ident, NULL, false,
+                                                      phys_px, NULL, NULL, NULL);
+    }
+    mzt_emit_fill(ui, e, &art, 5.0f, th->placeholder_bg, clip);
+    mzt_emit_image_xywh(ui, e, slot, art.x, art.y, art.width, art.height,
+                        5.0f, MZT_RGBA(255, 255, 255, 255), clip);
+    mzt_emit_border(ui, e, &art, 5.0f, 1.0f, th->border_subtle, clip);
+
+    float right_w = 0.0f;
+    if (right_rating >= 0) {
+        right_w = 96.0f;
+        mzt_emit_stars_row(ui, (*elem)++, x + w - right_w + 4.0f, y + 26.0f,
+                           right_rating, 18.0f, 15.0f, false, true, clip);
+    } else if (right_text != NULL && right_text[0] != '\0') {
+        right_w = floorf(mzt_measure_text_w(ui, right_text, STYLE_SMALL) + 10.0f);
+        if (right_w > 130.0f) {
+            right_w = 130.0f;
+        }
+        gishur_box rb = playlist_box(x + w - right_w, y + 16.0f, right_w, 18.0f);
+        mzt_emit_text(ui, (*elem)++, &rb, right_text, STYLE_SMALL, th->text_secondary, false, true, clip);
+    }
+
+    float tx = x + art_sz + 12.0f;
+    float tw = w - art_sz - 12.0f - (right_w > 0.0f ? (right_w + 8.0f) : 0.0f);
+    if (tw < 60.0f) {
+        tw = 60.0f;
+    }
+    const char *title = (ctx != NULL && ctx->title != NULL && ctx->title[0] != '\0') ? ctx->title : "Track";
+    const char *sub = fallback_sub != NULL ? fallback_sub : "";
+    if (ctx != NULL && ctx->artist[0] != '\0' && ctx->album[0] != '\0') {
+        sub = mzt_arena_printf(ui, "%s · %s", ctx->artist, ctx->album);
+    } else if (ctx != NULL && ctx->artist[0] != '\0') {
+        sub = ctx->artist;
+    } else if (ctx != NULL && ctx->album[0] != '\0') {
+        sub = ctx->album;
+    }
+    gishur_box tb = playlist_box(tx, y + 6.0f, tw, 20.0f);
+    mzt_emit_text(ui, (*elem)++, &tb, mzt_arena_ellipsize(ui, title, tw, STYLE_BODY_BOLD),
+                  STYLE_BODY_BOLD, th->text_primary, false, false, clip);
+    if (sub[0] != '\0') {
+        gishur_box sb = playlist_box(tx, y + 27.0f, tw, 18.0f);
+        mzt_emit_text(ui, (*elem)++, &sb, mzt_arena_ellipsize(ui, sub, tw, STYLE_SMALL),
+                      STYLE_SMALL, th->text_secondary, false, false, clip);
+    }
+    return y + 52.0f;
+}
+
+static float dlg_emit_consequence_strip(mzt_ui *ui, uint32_t *elem, float x, float y, float w,
+                                        const char *text, const char *sub_path, uint16_t clip) {
+    const mzt_theme *th = ui->theme;
+    uint32_t e = (*elem)++;
+    mzt_emit_image_xywh(ui, e, MZT_IMG_DOCUMENT, x + 2.0f, y + 1.0f, 15.0f, 15.0f,
+                        0.0f, th->text_secondary, clip);
+    float used_h = 0.0f;
+    dlg_emit_wrapped_2lines(ui, e, x + 24.0f, y, w - 24.0f, text,
+                            STYLE_SMALL, th->text_secondary, 16.0f, clip, &used_h);
+    float next_y = y + fmaxf(used_h, 17.0f);
+    if (sub_path != NULL && sub_path[0] != '\0') {
+        gishur_box pb = playlist_box(x + 24.0f, next_y + 2.0f, w - 24.0f, 16.0f);
+        mzt_emit_text(ui, (*elem)++, &pb, mzt_arena_ellipsize(ui, sub_path, pb.width, STYLE_CAPTION),
+                      STYLE_CAPTION, th->text_muted, false, false, clip);
+        next_y += 18.0f;
+    }
+    return next_y + 8.0f;
+}
+
+static void dlg_emit_rating_choice_card(mzt_ui *ui, uint32_t *elem, const gishur_box *card,
+                                        const char *heading, int rating_val, const char *state_text,
+                                        const char *caption, bool selected, bool available,
+                                        int choice_idx, int row_idx, uint16_t clip) {
+    const mzt_theme *th = ui->theme;
+    bool hov = !ui->dlg.combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, card);
+    uint32_t bg = selected ? dlg_pick_bg(th) : (hov ? th->row_alt : th->surface_content);
+    uint32_t bd = (selected || hov) ? th->accent : th->border_subtle;
+    float bw = selected ? 1.5f : 1.0f;
+    uint32_t e = (*elem)++;
+    mzt_emit_fill(ui, e, card, 9.0f, bg, clip);
+    mzt_emit_border(ui, e, card, 9.0f, bw, bd, clip);
+
+    float pad = 13.0f;
+    float inner_w = card->width - pad * 2.0f;
+    gishur_box hb = playlist_box(card->x + pad, card->y + 11.0f, inner_w - 22.0f, 18.0f);
+    mzt_emit_text(ui, e, &hb, heading, STYLE_SMALL_BOLD,
+                  selected ? dlg_accent_ink(th) : th->text_primary, false, false, clip);
+    dlg_emit_radio_badge(ui, e, card->x + card->width - pad - 16.0f, card->y + 11.0f, selected, clip);
+
+    if (rating_val >= 0 && rating_val <= 100) {
+        mzt_emit_stars_row(ui, (*elem)++, card->x + pad, card->y + 46.0f,
+                           rating_val, 20.0f, 17.0f, false, true, clip);
+        const char *num = mzt_arena_printf(ui, "%d / 100", rating_val);
+        float star_w = 100.0f;
+        if (inner_w > star_w + 46.0f) {
+            gishur_box nb = playlist_box(card->x + pad + star_w + 4.0f, card->y + 38.0f,
+                                         inner_w - star_w - 4.0f, 18.0f);
+            mzt_emit_text(ui, (*elem)++, &nb, num, STYLE_CAPTION,
+                          selected ? dlg_accent_ink(th) : th->text_secondary, false, true, clip);
+        }
+    } else {
+        const char *label = (state_text != NULL && state_text[0] != '\0') ? state_text : "Unconfirmed";
+        gishur_box sb = playlist_box(card->x + pad, card->y + 37.0f, inner_w, 20.0f);
+        mzt_emit_text(ui, (*elem)++, &sb, mzt_arena_ellipsize(ui, label, inner_w, STYLE_SMALL_MEDIUM),
+                      STYLE_SMALL_MEDIUM, available ? th->text_primary : th->text_muted, false, false, clip);
+    }
+
+    float used_h = 0.0f;
+    uint32_t cap_col = !available ? th->text_muted : (selected ? dlg_accent_ink(th) : th->text_secondary);
+    dlg_emit_wrapped_2lines(ui, (*elem)++, card->x + pad, card->y + 64.0f, inner_w,
+                            caption, STYLE_CAPTION, cap_col, 15.5f, clip, &used_h);
+    (void)dlg_hits_push_clipped(&ui->dlg, MZT_DHIT_BTN, card, DACT_WORKFLOW_SUBROW,
+                                choice_idx, row_idx, heading, selected, true);
+}
+
+static const char *dlg_rating_consequence_text(mzt_ui *ui, int choice, bool can_apply, bool can_keep,
+                                               int intended, const char *fields, const char *target_name) {
+    if (choice == 1) {
+        if (!can_apply) {
+            return mzt_arena_printf(ui, "Writing the library rating to \"%s\" is not available for this item.",
+                                    target_name);
+        }
+        if (fields[0] != '\0' && intended >= 0) {
+            return mzt_arena_printf(ui, "Write %s (%s, %d / 100) to \"%s\".",
+                                    fields, dlg_format_stars_label(ui, intended), intended, target_name);
+        }
+        if (fields[0] != '\0') {
+            return mzt_arena_printf(ui, "Write %s to \"%s\".", fields, target_name);
+        }
+        if (intended >= 0) {
+            return mzt_arena_printf(ui, "Write the library rating (%s, %d / 100) to \"%s\".",
+                                    dlg_format_stars_label(ui, intended), intended, target_name);
+        }
+        return mzt_arena_printf(ui, "Clear rating tags in \"%s\".", target_name);
+    }
+    if (choice == 0) {
+        if (!can_keep) {
+            return mzt_arena_printf(ui, "Keeping the file rating for \"%s\" is not available for this item.",
+                                    target_name);
+        }
+        if (intended >= 0) {
+            return mzt_arena_printf(ui, "\"%s\" will stay unchanged. Your library rating stays at %s (%d / 100).",
+                                    target_name, dlg_format_stars_label(ui, intended), intended);
+        }
+        return mzt_arena_printf(ui, "\"%s\" will stay unchanged. Your library keeps its current state.",
+                                target_name);
+    }
+    return mzt_arena_printf(ui, "No write or keep action is currently available for \"%s\".", target_name);
+}
+
+static float dlg_emit_rating_review_panel(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t *elem,
+                                          const mzt_json *row, size_t idx, float x, float y, float w,
+                                          bool ready, uint16_t clip) {
+    mzt_dialog_state *d = &ui->dlg;
+    const char *title = workflow_text(row, "title");
+    const char *path = workflow_text(row, "path");
+    const char *file = path[0] != '\0' ? path : workflow_text(row, "file");
+    const char *base = dlg_path_basename(file);
+    const char *dir = dlg_path_dir(ui, file);
+    const int observed = (int)mzt_json_i64(mzt_json_get(row, "observed_rating"), -1);
+    const int intended = (int)mzt_json_i64(mzt_json_get(row, "intended_rating"), -1);
+    const bool obs_missing = mzt_json_bool(mzt_json_get(row, "observed_missing"), false);
+    const char *fields = workflow_text(row, "intended_fields");
+    const char *observation = workflow_text(row, "observation");
+    const char *binding = workflow_text(row, "binding");
+    const char *recording = workflow_text(row, "recording");
+    const bool can_apply = mzt_json_bool(mzt_json_get(row, "can_apply"), false);
+    const bool can_keep = mzt_json_bool(mzt_json_get(row, "can_keep_file"), false);
+
+    int choice = d->workflow_subrow;
+    if (choice != 0 && choice != 1) {
+        choice = can_apply ? 1 : (can_keep ? 0 : -1);
+    }
+
+    dlg_track_context tctx = dlg_lookup_track_context(ipc, path, title);
+    char dur_buf[32] = "";
+    if (tctx.duration_sec > 0.01) {
+        mzt_format_duration(tctx.duration_sec, dur_buf);
+    }
+    const char *sub_fallback = dir[0] != '\0' ? mzt_arena_printf(ui, "%s · %s", base, dir) : file;
+    gishur_box bar_hit = playlist_box(x, y, w, 52.0f);
+    y = dlg_emit_songbar(ui, elem, x, y, w, &tctx, sub_fallback, dur_buf, -1, clip);
+    (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &bar_hit, DACT_WORKFLOW_ROW, (int)idx, 0,
+                                tctx.title[0] != '\0' ? tctx.title : file, true, true);
+    y += 8.0f;
+
+    const char *file_state = observation[0] != '\0' ? observation
+        : (obs_missing ? "No rating tags" : "Unconfirmed");
+    const char *file_cap = observed >= 0
+        ? mzt_arena_printf(ui, "Keep %s in the file", dlg_format_stars_label(ui, observed))
+        : (obs_missing ? "Keep file without rating tags" : "Keep current file unchanged");
+    if (!can_keep) {
+        file_cap = mzt_arena_printf(ui, "%s (unavailable)", file_cap);
+    }
+
+    const char *lib_state = fields[0] != '\0' ? fields : "Clear rating";
+    const char *lib_cap = d->review_split[0] != '\0'
+        ? "Apply split correction to the file"
+        : (fields[0] != '\0' ? mzt_arena_printf(ui, "Write %s to the file", fields)
+           : (intended >= 0
+              ? mzt_arena_printf(ui, "Write %s to the file", dlg_format_stars_label(ui, intended))
+              : "Clear rating tags in the file"));
+    if (!can_apply) {
+        lib_cap = mzt_arena_printf(ui, "%s (unavailable)", lib_cap);
+    }
+
+    float gap = 10.0f;
+    float card_w = floorf((w - gap) * 0.5f);
+    float card_h = 104.0f;
+    gishur_box left_card = playlist_box(x, y, card_w, card_h);
+    gishur_box right_card = playlist_box(x + card_w + gap, y, w - card_w - gap, card_h);
+    dlg_emit_rating_choice_card(ui, elem, &left_card, "File rating", observed, file_state,
+                                file_cap, choice == 0, can_keep, 0, (int)idx, clip);
+    dlg_emit_rating_choice_card(ui, elem, &right_card, "Library rating", intended, lib_state,
+                                lib_cap, choice == 1, can_apply, 1, (int)idx, clip);
+    y += card_h + 12.0f;
+
+    const char *target_name = base[0] != '\0' ? base : "this file";
+    const char *conseq = dlg_rating_consequence_text(ui, choice, can_apply, can_keep,
+                                                     intended, fields, target_name);
+    const char *detail_sub = (file[0] != '\0' && strcmp(file, base) != 0) ? file : "";
+    if (binding[0] != '\0' && detail_sub[0] != '\0') {
+        detail_sub = mzt_arena_printf(ui, "%s · %s", detail_sub, binding);
+    } else if (binding[0] != '\0') {
+        detail_sub = binding;
+    }
+    y = dlg_emit_consequence_strip(ui, elem, x, y, w, conseq, detail_sub, clip);
+
+    const char *apply_lbl = d->review_split[0] != '\0' ? "Apply correction" : "Apply to file";
+    float apply_w = fmaxf(108.0f, floorf(mzt_measure_text_w(ui, apply_lbl, STYLE_SMALL_BOLD) + 26.0f));
+    float keep_w = fmaxf(88.0f, floorf(mzt_measure_text_w(ui, "Keep file", STYLE_SMALL_BOLD) + 24.0f));
+    float act_h = 30.0f;
+    gishur_box apply_b = playlist_box(x + w - apply_w, y, apply_w, act_h);
+    gishur_box keep_b = playlist_box(apply_b.x - 8.0f - keep_w, y, keep_w, act_h);
+    if (!d->workflow_recording[0] && recording[0] != '\0') {
+        float rec_w = fmaxf(126.0f, floorf(mzt_measure_text_w(ui, "Review recording...", STYLE_SMALL_MEDIUM) + 22.0f));
+        if (x + rec_w + 8.0f <= keep_b.x) {
+            gishur_box rec_b = playlist_box(x, y, rec_w, act_h);
+            dlg_emit_btn(ui, (*elem)++, &rec_b, "Review recording...", false, false, clip,
+                         DACT_REVIEW_RESOLVE, (int)idx, 2, true);
+        }
+    }
+    dlg_emit_btn_ex(ui, (*elem)++, &keep_b, "Keep file", choice == 0, false,
+                    ready && can_keep, clip, DACT_REVIEW_RESOLVE, (int)idx, 1, true);
+    dlg_emit_btn_ex(ui, (*elem)++, &apply_b, apply_lbl, choice != 0, false,
+                    ready && can_apply, clip, DACT_REVIEW_RESOLVE, (int)idx, 0, true);
+    return y + act_h + 6.0f;
+}
+
+static float dlg_emit_rating_summary_row(mzt_ui *ui, uint32_t *elem, const mzt_json *row,
+                                         size_t idx, float bx, float y, float bw, uint16_t bclip) {
+    mzt_dialog_state *d = &ui->dlg;
+    const mzt_theme *th = ui->theme;
+    const char *title = workflow_text(row, "title");
+    const char *path = workflow_text(row, "path");
+    const char *file = path[0] != '\0' ? path : workflow_text(row, "file");
+    const int observed = (int)mzt_json_i64(mzt_json_get(row, "observed_rating"), -1);
+    const int intended = (int)mzt_json_i64(mzt_json_get(row, "intended_rating"), -1);
+    const char *fields = workflow_text(row, "intended_fields");
+    const char *obs_txt = observed >= 0 ? dlg_format_rating_compact(ui, observed)
+        : (mzt_json_bool(mzt_json_get(row, "observed_missing"), false) ? "No tags" : "Unconfirmed");
+    const char *int_txt = fields[0] != '\0' ? fields
+        : (intended >= 0 ? dlg_format_rating_compact(ui, intended) : "Clear");
+    const char *diff_txt = mzt_arena_printf(ui, "File %s · Lib %s", obs_txt, int_txt);
+
+    gishur_box item = playlist_box(bx, y, bw, 46.0f);
+    bool hov = !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &item);
+    uint32_t re = (*elem)++;
+    mzt_emit_fill(ui, re, &item, 8.0f, hov ? th->row_alt : th->surface_content, bclip);
+    mzt_emit_border(ui, re, &item, 8.0f, 1.0f, hov ? th->accent : th->border_subtle, bclip);
+    float pill_w = dlg_emit_pill(ui, re, item.x + item.width - 10.0f, item.y + 13.0f,
+                                 diff_txt, th->btn_normal, th->text_secondary, bclip);
+    float tw = item.width - 24.0f - pill_w;
+    if (tw < 80.0f) {
+        tw = 80.0f;
+    }
+    gishur_box tb = playlist_box(item.x + 12.0f, item.y + 6.0f, tw, 18.0f);
+    gishur_box sb = playlist_box(item.x + 12.0f, item.y + 24.0f, tw, 16.0f);
+    const char *row_title = title[0] != '\0' ? title : dlg_path_basename(file);
+    mzt_emit_text(ui, (*elem)++, &tb, mzt_arena_ellipsize(ui, row_title, tw, STYLE_SMALL_BOLD),
+                  STYLE_SMALL_BOLD, th->text_primary, false, false, bclip);
+    mzt_emit_text(ui, (*elem)++, &sb, mzt_arena_ellipsize(ui, file, tw, STYLE_CAPTION),
+                  STYLE_CAPTION, th->text_secondary, false, false, bclip);
+    (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &item, DACT_WORKFLOW_ROW, (int)idx, 0,
+                                row_title, false, true);
+    return y + 52.0f;
+}
+
+static float dlg_emit_rating_splits(mzt_ui *ui, uint32_t *elem, const mzt_json *splits,
+                                    float bx, float y, float bw, bool ready, uint16_t bclip) {
+    size_t split_count = mzt_json_len(splits);
+    if (split_count == 0U) {
+        return y;
+    }
+    const mzt_theme *th = ui->theme;
+    y += 6.0f;
+    dlg_emit_section_hdr(ui, (*elem)++, bx, y, bw, "Recording split options", bclip);
+    y += 20.0f;
+    float used_h = 0.0f;
+    dlg_emit_wrapped_2lines(ui, (*elem)++, bx, y, bw,
+        "Split linked recordings when files belong to different tracks, or revisit a previous split.",
+        STYLE_CAPTION, th->text_secondary, 15.5f, bclip, &used_h);
+    y += used_h + 8.0f;
+    for (size_t i = 0U; i < split_count; ++i) {
+        const mzt_json *choice = mzt_json_at(splits, i);
+        const bool is_split = mzt_json_bool(mzt_json_get(choice, "split"), false);
+        gishur_box sbox = playlist_box(bx, y, bw, 32.0f);
+        const char *lbl = mzt_arena_printf(ui, "%s (%s / %s)",
+            is_split ? "Review previous split" : "Split recording",
+            workflow_text(choice, "left"), workflow_text(choice, "right"));
+        dlg_emit_btn_ex(ui, (*elem)++, &sbox, mzt_arena_ellipsize(ui, lbl, bw - 20.0f, STYLE_SMALL_MEDIUM),
+                        false, false, ready, bclip, DACT_REVIEW_SPLIT, (int)i, is_split ? 1 : 0, true);
+        y += 38.0f;
+    }
+    return y;
+}
+
+static float dlg_emit_rating_review(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t *elem,
+                                    float bx, float y, float bw, uint16_t bclip) {
+    mzt_dialog_state *d = &ui->dlg;
+    const mzt_theme *th = ui->theme;
+    const mzt_json *reply = workflow_data(ipc, MZT_WORKFLOW_RATING_REVIEW);
+    const mzt_json *rows = mzt_json_get(reply, "items");
+    const mzt_json *splits = mzt_json_get(reply, "splits");
+    const size_t count = mzt_json_len(rows);
+    const bool ready = workflow_button_ready(ipc);
+
+    if (d->notice[0] != '\0') {
+        y = dlg_emit_notice_banner(ui, elem, bx, y, bw, d->notice, d->notice_is_error, bclip);
+    }
+    if (d->review_split[0] != '\0') {
+        y = dlg_emit_notice_banner(ui, elem, bx, y, bw,
+            "Reviewing recording after split. Apply correction or keep the file as is.", false, bclip);
+    } else if (d->workflow_recording[0] != '\0') {
+        const char *rec = workflow_text(reply, "recording");
+        y = dlg_emit_notice_banner(ui, elem, bx, y, bw,
+            mzt_arena_printf(ui, "Recording scope: %s", rec[0] != '\0' ? rec : d->workflow_recording),
+            false, bclip);
+    } else if (d->review_before > 0) {
+        y = dlg_emit_notice_banner(ui, elem, bx, y, bw,
+            "Showing older pending rating reviews. Use Pending writes to return to the latest items.",
+            false, bclip);
+    }
+
+    if (count == 0U) {
+        const char *error = workflow_text(reply, "error");
+        bool loading = reply == NULL && ipc != NULL && ipc->conn == MZT_CONN_CONNECTED;
+        if (error[0] != '\0') {
+            y = dlg_emit_empty_card(ui, elem, bx, y, bw, MZT_IMG_ALERT, th->err_bg, th->err_red,
+                                    error, "Retry with Refresh after checking the library or file.", bclip);
+        } else if (loading) {
+            y = dlg_emit_empty_card(ui, elem, bx, y, bw, MZT_IMG_DOCUMENT, th->info_bg, th->accent,
+                                    "Loading rating review...",
+                                    "Inspecting pending file and library rating differences.", bclip);
+        } else {
+            y = dlg_emit_empty_card(ui, elem, bx, y, bw, MZT_IMG_CHECK, th->ok_bg, th->ok_green,
+                                    "No pending rating reviews.",
+                                    "File and library ratings are currently in sync.", bclip);
+        }
+    } else if (count == 1U) {
+        y = dlg_emit_rating_review_panel(ui, ipc, elem, mzt_json_at(rows, 0U), 0U, bx, y, bw, ready, bclip);
+    } else {
+        int active_row = (d->workflow_row >= 0 && (size_t)d->workflow_row < count) ? d->workflow_row : 0;
+        gishur_box summary = playlist_box(bx, y, bw, 18.0f);
+        mzt_emit_text(ui, (*elem)++, &summary, mzt_arena_printf(ui, "%zu pending rating changes", count),
+                      STYLE_SMALL_BOLD, th->text_secondary, false, false, bclip);
+        y += 24.0f;
+        for (size_t i = 0U; i < count; ++i) {
+            const mzt_json *row = mzt_json_at(rows, i);
+            if ((int)i == active_row) {
+                float panel_top = y;
+                float pad = 12.0f;
+                gishur_box frame_bg = playlist_box(bx, panel_top, bw, 278.0f);
+                uint32_t bg_elem = (*elem)++;
+                float inner_y = dlg_emit_rating_review_panel(ui, ipc, elem, row, i, bx + pad,
+                                                             panel_top + pad, bw - pad * 2.0f, ready, bclip);
+                frame_bg.height = (inner_y - panel_top) + 6.0f;
+                mzt_emit_border(ui, bg_elem, &frame_bg, 9.0f, 1.0f, th->border_subtle, bclip);
+                y = panel_top + frame_bg.height + 10.0f;
+            } else {
+                y = dlg_emit_rating_summary_row(ui, elem, row, i, bx, y, bw, bclip);
+            }
+        }
+    }
+    return dlg_emit_rating_splits(ui, elem, splits, bx, y, bw, ready, bclip);
+}
+
+static const char *dlg_format_copy_quality(mzt_ui *ui, const mzt_json *copy) {
+    const char *quality = workflow_text(copy, "quality");
+    const int64_t bytes = mzt_json_i64(mzt_json_get(copy, "size_bytes"), 0);
+    char sz_buf[24] = "";
+    if (bytes > 0) {
+        mzt_format_bytes((uint64_t)bytes, sz_buf);
+    }
+    if (quality[0] == '\0') {
+        const char *codec = workflow_text(copy, "codec");
+        int bit_depth = (int)mzt_json_i64(mzt_json_get(copy, "bit_depth"), 0);
+        int sr = (int)mzt_json_i64(mzt_json_get(copy, "sample_rate_hz"), 0);
+        int kbps = (int)mzt_json_i64(mzt_json_get(copy, "bitrate_kbps"), 0);
+        if (codec[0] != '\0' && bit_depth > 0 && sr > 0) {
+            quality = mzt_arena_printf(ui, "%s %d-bit / %.1f kHz", codec, bit_depth, (double)sr / 1000.0);
+        } else if (codec[0] != '\0' && kbps > 0) {
+            quality = mzt_arena_printf(ui, "%s %d kbps", codec, kbps);
+        } else if (codec[0] != '\0') {
+            quality = codec;
+        }
+    }
+    if (quality[0] != '\0' && sz_buf[0] != '\0') {
+        return mzt_arena_printf(ui, "%s · %s", quality, sz_buf);
+    }
+    if (quality[0] != '\0') {
+        return quality;
+    }
+    if (sz_buf[0] != '\0') {
+        return mzt_arena_printf(ui, "%s", sz_buf);
+    }
+    return "Audio file copy";
+}
+
+static float dlg_emit_duplicate_group_copies(mzt_ui *ui, uint32_t *elem, const mzt_json *copies,
+                                             size_t group_idx, bool group_pinned, bool ready,
+                                             float bx, float y, float bw, uint16_t bclip) {
+    mzt_dialog_state *d = &ui->dlg;
+    const mzt_theme *th = ui->theme;
+    const size_t n_copies = mzt_json_len(copies);
+    const char *sel_path = "";
+    bool sel_is_pinned = false;
+    for (size_t j = 0U; j < n_copies; ++j) {
+        const mzt_json *copy = mzt_json_at(copies, j);
+        const char *cpath = workflow_text(copy, "path");
+        const bool is_pinned = mzt_json_bool(mzt_json_get(copy, "pinned"), false);
+        const bool is_best = mzt_json_bool(mzt_json_get(copy, "best"), false);
+        const bool is_sel = (d->workflow_subrow == (int)j);
+        if (is_sel) {
+            sel_path = cpath;
+            sel_is_pinned = is_pinned;
+        }
+        gishur_box cbox = playlist_box(bx + 12.0f, y, bw - 12.0f, 50.0f);
+        bool chov = !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &cbox);
+        uint32_t ce = (*elem)++;
+        mzt_emit_fill(ui, ce, &cbox, 8.0f,
+                      is_sel ? dlg_pick_bg(th) : (chov ? th->row_alt : th->surface_content), bclip);
+        mzt_emit_border(ui, ce, &cbox, 8.0f, is_sel ? 1.5f : 1.0f,
+                        (is_sel || chov) ? th->accent : th->border_subtle, bclip);
+        dlg_emit_radio_badge(ui, ce, cbox.x + 11.0f, cbox.y + 17.0f, is_sel, bclip);
+
+        float crx = cbox.x + cbox.width - 10.0f;
+        if (is_pinned) {
+            crx -= dlg_emit_pill(ui, ce, crx, cbox.y + 7.0f, "Pinned", th->ok_bg, th->ok_text, bclip);
+        }
+        if (is_best) {
+            crx -= dlg_emit_pill(ui, ce, crx, cbox.y + 7.0f, "Best quality", th->info_bg, th->info_text, bclip);
+        }
+        float p_w = (crx - 6.0f) - (cbox.x + 36.0f);
+        if (p_w < 90.0f) {
+            p_w = 90.0f;
+        }
+        gishur_box pb = playlist_box(cbox.x + 36.0f, cbox.y + 7.0f, p_w, 18.0f);
+        mzt_emit_text(ui, (*elem)++, &pb, mzt_arena_ellipsize(ui, cpath, p_w, STYLE_SMALL_MEDIUM),
+                      STYLE_SMALL_MEDIUM, is_sel ? dlg_accent_ink(th) : th->text_primary, false, false, bclip);
+        gishur_box mb = playlist_box(cbox.x + 36.0f, cbox.y + 27.0f, cbox.width - 46.0f, 16.0f);
+        const char *qline = dlg_format_copy_quality(ui, copy);
+        mzt_emit_text(ui, (*elem)++, &mb, mzt_arena_ellipsize(ui, qline, mb.width, STYLE_CAPTION),
+                      STYLE_CAPTION, th->text_secondary, false, false, bclip);
+        (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &cbox, DACT_WORKFLOW_SUBROW, (int)j, (int)group_idx,
+                                    cpath, is_sel, true);
+        y += 56.0f;
+    }
+
+    const char *conseq = NULL;
+    if (sel_path[0] != '\0') {
+        const char *base = dlg_path_basename(sel_path);
+        conseq = sel_is_pinned
+            ? mzt_arena_printf(ui, "\"%s\" is currently pinned for this group. Other copies stay untouched.", base)
+            : mzt_arena_printf(ui, "Pin \"%s\" as the preferred copy. Other copies stay on disk untouched.", base);
+    } else {
+        conseq = group_pinned
+            ? "Select a copy to change the pin, or unpin to return to automatic quality selection."
+            : "Select a copy to pin it as preferred. Automatic quality selection is active.";
+    }
+    y = dlg_emit_consequence_strip(ui, elem, bx + 12.0f, y + 2.0f, bw - 12.0f, conseq, "", bclip);
+
+    float pin_w = fmaxf(132.0f, floorf(mzt_measure_text_w(ui, "Pin selected copy", STYLE_SMALL_BOLD) + 24.0f));
+    float unpin_w = fmaxf(108.0f, floorf(mzt_measure_text_w(ui, "Unpin group", STYLE_SMALL_MEDIUM) + 24.0f));
+    gishur_box pin_b = playlist_box(bx + bw - pin_w, y, pin_w, 28.0f);
+    gishur_box unpin_b = playlist_box(pin_b.x - 8.0f - unpin_w, y, unpin_w, 28.0f);
+    dlg_emit_btn_ex(ui, (*elem)++, &unpin_b, "Unpin group", false, false,
+                    ready && group_pinned, bclip, DACT_DUPLICATE_PIN, (int)group_idx, 1, true);
+    dlg_emit_btn_ex(ui, (*elem)++, &pin_b, "Pin selected copy", true, false,
+                    ready && d->workflow_subrow >= 0 && (size_t)d->workflow_subrow < n_copies,
+                    bclip, DACT_DUPLICATE_PIN, (int)group_idx, 0, true);
+    return y + 38.0f;
+}
+
+static float dlg_emit_duplicate_copies(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t *elem,
+                                       float bx, float y, float bw, uint16_t bclip) {
+    mzt_dialog_state *d = &ui->dlg;
+    const mzt_theme *th = ui->theme;
+    const mzt_json *reply = workflow_data(ipc, MZT_WORKFLOW_DUPLICATE_COPIES);
+    const mzt_json *groups = mzt_json_get(reply, "groups");
+    const size_t count = mzt_json_len(groups);
+    const bool ready = workflow_button_ready(ipc);
+
+    if (d->notice[0] != '\0') {
+        y = dlg_emit_notice_banner(ui, elem, bx, y, bw, d->notice, d->notice_is_error, bclip);
+    }
+    if (count == 0U) {
+        const char *error = workflow_text(reply, "error");
+        bool loading = reply == NULL && ipc != NULL && ipc->conn == MZT_CONN_CONNECTED;
+        if (error[0] != '\0') {
+            return dlg_emit_empty_card(ui, elem, bx, y, bw, MZT_IMG_ALERT, th->err_bg, th->err_red,
+                                       error, "Use Refresh to retry loading duplicate groups.", bclip);
+        }
+        if (loading) {
+            return dlg_emit_empty_card(ui, elem, bx, y, bw, MZT_IMG_DOCUMENT, th->info_bg, th->accent,
+                                       "Loading duplicate copies...",
+                                       "Checking library groups with multiple audio files.", bclip);
+        }
+        return dlg_emit_empty_card(ui, elem, bx, y, bw, MZT_IMG_CHECK, th->ok_bg, th->ok_green,
+                                   "No duplicate groups found.",
+                                   "Each analyzed track currently has a single copy in your library.", bclip);
+    }
+
+    float used_h = 0.0f;
+    dlg_emit_wrapped_2lines(ui, (*elem)++, bx, y, bw,
+        mzt_arena_printf(ui, "%zu duplicate %s. Pinning prefers one copy without modifying or deleting files.",
+                         count, count == 1U ? "group" : "groups"),
+        STYLE_SMALL, th->text_secondary, 16.0f, bclip, &used_h);
+    y += used_h + 10.0f;
+
+    for (size_t i = 0U; i < count; ++i) {
+        const mzt_json *group = mzt_json_at(groups, i);
+        const mzt_json *copies = mzt_json_get(group, "copies");
+        const size_t n_copies = mzt_json_len(copies);
+        const mzt_json *first = mzt_json_at(copies, 0U);
+        const char *title = workflow_text(first, "title");
+        const char *artist = workflow_text(first, "artist");
+        const char *album = workflow_text(first, "album");
+        const char *hdr_title = title[0] != '\0' ? title : workflow_text(first, "path");
+        bool expanded = (d->workflow_row == (int)i);
+
+        bool group_pinned = false;
+        for (size_t j = 0U; j < n_copies; ++j) {
+            if (mzt_json_bool(mzt_json_get(mzt_json_at(copies, j), "pinned"), false)) {
+                group_pinned = true;
+            }
+        }
+
+        bool has_sub = artist[0] != '\0' || album[0] != '\0';
+        float hdr_h = has_sub ? 46.0f : 36.0f;
+        gishur_box hdr = playlist_box(bx, y, bw, hdr_h);
+        bool hdr_hov = !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &hdr);
+        uint32_t he = (*elem)++;
+        mzt_emit_fill(ui, he, &hdr, 9.0f,
+                      expanded ? dlg_pick_bg(th) : (hdr_hov ? th->row_alt : th->surface_content), bclip);
+        mzt_emit_border(ui, he, &hdr, 9.0f, expanded ? 1.5f : 1.0f,
+                        (expanded || hdr_hov) ? th->accent : th->border_subtle, bclip);
+        mzt_emit_image_xywh(ui, he, expanded ? MZT_IMG_CHEVRON_DOWN : MZT_IMG_CHEVRON_RIGHT,
+                            hdr.x + 11.0f, hdr.y + floorf((hdr_h - 12.0f) * 0.5f), 12.0f, 12.0f,
+                            0.0f, expanded ? dlg_accent_ink(th) : th->text_secondary, bclip);
+
+        float rx_pill = hdr.x + hdr.width - 10.0f;
+        rx_pill -= dlg_emit_pill(ui, he, rx_pill, hdr.y + floorf((hdr_h - 20.0f) * 0.5f),
+                                 mzt_arena_printf(ui, "%zu copies", n_copies),
+                                 th->btn_normal, th->text_secondary, bclip);
+        if (group_pinned) {
+            rx_pill -= dlg_emit_pill(ui, he, rx_pill, hdr.y + floorf((hdr_h - 20.0f) * 0.5f),
+                                     "Pinned", th->ok_bg, th->ok_text, bclip);
+        }
+        float title_w = (rx_pill - 6.0f) - (hdr.x + 30.0f);
+        if (title_w < 80.0f) {
+            title_w = 80.0f;
+        }
+        gishur_box tb = playlist_box(hdr.x + 30.0f, hdr.y + (has_sub ? 6.0f : 9.0f), title_w, 18.0f);
+        mzt_emit_text(ui, (*elem)++, &tb, mzt_arena_ellipsize(ui, hdr_title, title_w, STYLE_SMALL_BOLD),
+                      STYLE_SMALL_BOLD, expanded ? dlg_accent_ink(th) : th->text_primary, false, false, bclip);
+        if (has_sub) {
+            const char *sub_txt = (artist[0] != '\0' && album[0] != '\0')
+                ? mzt_arena_printf(ui, "%s · %s", artist, album)
+                : (artist[0] != '\0' ? artist : album);
+            gishur_box sb = playlist_box(hdr.x + 30.0f, hdr.y + 24.0f, title_w, 16.0f);
+            mzt_emit_text(ui, (*elem)++, &sb, mzt_arena_ellipsize(ui, sub_txt, title_w, STYLE_CAPTION),
+                          STYLE_CAPTION, th->text_secondary, false, false, bclip);
+        }
+        (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &hdr, DACT_WORKFLOW_ROW, (int)i, 0,
+                                    hdr_title, expanded, true);
+        y += hdr_h + 8.0f;
+        if (expanded) {
+            y = dlg_emit_duplicate_group_copies(ui, elem, copies, i, group_pinned, ready, bx, y, bw, bclip);
+        }
+    }
+    return y;
+}
+
+static float dlg_emit_annotation_section(mzt_ui *ui, uint32_t *elem, const mzt_json *section,
+                                         bool is_rating, float bx, float y, float bw, uint16_t bclip) {
+    mzt_dialog_state *d = &ui->dlg;
+    const mzt_theme *th = ui->theme;
+    const mzt_json *values = mzt_json_get(section, "values");
+    const bool complete = annotation_complete(section);
+    const bool is_conflict = complete && mzt_json_bool(mzt_json_get(section, "conflict"), false);
+    const size_t n_vals = complete ? mzt_json_len(values) : 0U;
+    const char *status = !complete ? " · Unknown" : n_vals == 0U ? " · Never set" :
+        is_conflict ? " · Conflict" : "";
+    gishur_box shdr = playlist_box(bx, y, bw, 20.0f);
+    mzt_emit_text(ui, (*elem)++, &shdr,
+                  mzt_arena_printf(ui, "%s%s", is_rating ? "Rating" : "Preference", status),
+                  STYLE_BODY_BOLD, is_conflict ? dlg_warn_ink(th) : th->text_primary,
+                  false, false, bclip);
+    y += 24.0f;
+    if (!complete) {
+        return y;
+    }
+    if (n_vals == 0U) {
+        gishur_box empty = playlist_box(bx, y, bw, 34.0f);
+        uint32_t ee = (*elem)++;
+        mzt_emit_fill(ui, ee, &empty, 8.0f, th->surface_content, bclip);
+        mzt_emit_border(ui, ee, &empty, 8.0f, 1.0f, th->border_subtle, bclip);
+        gishur_box et = playlist_box(bx + 12.0f, y + 8.0f, bw - 24.0f, 18.0f);
+        mzt_emit_text(ui, (*elem)++, &et, "No saved revisions recorded.",
+                      STYLE_SMALL, th->text_secondary, false, false, bclip);
+        return y + 44.0f;
+    }
+    float card_h = (float)n_vals * 50.0f + 8.0f;
+    gishur_box scard = playlist_box(bx, y, bw, card_h);
+    uint32_t ce = (*elem)++;
+    mzt_emit_fill(ui, ce, &scard, 9.0f, th->surface_content, bclip);
+    mzt_emit_border(ui, ce, &scard, 9.0f, 1.0f, is_conflict ? th->status_warn : th->border_subtle, bclip);
+    float ry = y + 4.0f;
+    for (size_t i = 0U; i < n_vals; ++i) {
+        if (i > 0U) {
+            mzt_emit_fill_xywh(ui, ce, bx + 12.0f, ry - 2.0f, bw - 24.0f, 1.0f, 0.0f,
+                               th->border_subtle, bclip);
+        }
+        if (ry + 48.0f >= d->body_rect.y && ry < d->body_rect.y + d->body_rect.height) {
+            const mzt_json *entry = mzt_json_at(values, i);
+            const char *val_str = annotation_value(ui, entry, is_rating);
+            double raw_num = mzt_json_num(mzt_json_get(entry, "value"), -1.0);
+            bool has_stars = (is_rating && val_str != NULL && raw_num >= 0.0 && raw_num <= 100.0 &&
+                              raw_num == (int)raw_num);
+            float star_reserve = has_stars ? 96.0f : 0.0f;
+            /* Emit key and origin as consecutive texts on one element for kv-field checks. */
+            dlg_emit_kv_row(ui, (*elem)++, bx + 14.0f, ry + 4.0f, bw - 28.0f - star_reserve,
+                            96.0f, val_str != NULL ? val_str : "Unknown",
+                            workflow_text(entry, "origin"), bclip);
+            if (has_stars) {
+                mzt_emit_stars_row(ui, (*elem)++, bx + bw - 102.0f, ry + 13.0f,
+                                   (int)raw_num, 17.0f, 14.0f, false, true, bclip);
+            }
+            dlg_emit_kv_row(ui, (*elem)++, bx + 14.0f, ry + 24.0f, bw - 28.0f,
+                            96.0f, "Revision", workflow_text(entry, "id"), bclip);
+        }
+        ry += 50.0f;
+    }
+    return y + card_h + 12.0f;
+}
+
+static float dlg_emit_annotation_details(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t *elem,
+                                         float bx, float y, float bw, uint16_t bclip) {
+    mzt_dialog_state *d = &ui->dlg;
+    const mzt_theme *th = ui->theme;
+    if (!mzt_ipc_has_active_track(ipc) || !d->workflow_path[0] ||
+        d->annotation_generation != ipc->current_track_gen ||
+        strcmp(d->workflow_path, ipc->current_path) != 0 ||
+        strcmp(d->workflow_key, ipc->current_ext_connection_id) != 0) {
+        const char *head = d->workflow_path[0] != '\0'
+            ? "Playback changed. Reopen details." : "No track playing";
+        const char *sub = d->workflow_path[0] != '\0'
+            ? "Annotation details remain bound to the track that was playing when opened."
+            : "Start playback to inspect saved rating and preference revisions.";
+        return dlg_emit_empty_card(ui, elem, bx, y, bw, MZT_IMG_ALERT, th->info_bg, th->accent,
+                                   head, sub, bclip);
+    }
+
+    dlg_track_context tctx = dlg_lookup_track_context(ipc, d->workflow_path,
+        ipc->current_title[0] != '\0' ? ipc->current_title : d->workflow_path);
+    int live_rating = (ipc->current_rating >= 0 && ipc->current_rating <= 100) ? ipc->current_rating : -1;
+    y = dlg_emit_songbar(ui, elem, bx, y, bw, &tctx, d->workflow_path, "", live_rating, bclip);
+    y += 8.0f;
+
+    const char *pref = ipc->current_preference;
+    const char *score = live_rating >= 0 ? mzt_arena_printf(ui, "%d / 100", live_rating) : "Unknown";
+    const char *preference = strcmp(pref, "neutral") == 0 ? "Neutral" : strcmp(pref, "like") == 0
+        ? "Liked" : strcmp(pref, "dislike") == 0 ? "Disliked" : "Unknown";
+    const mzt_json *reply = annotation_reply(d, ipc);
+
+    float sum_h = reply != NULL ? 86.0f : 56.0f;
+    gishur_box sum_card = playlist_box(bx, y, bw, sum_h);
+    uint32_t se = (*elem)++;
+    mzt_emit_fill(ui, se, &sum_card, 9.0f, th->surface_content, bclip);
+    mzt_emit_border(ui, se, &sum_card, 9.0f, 1.0f, th->border_subtle, bclip);
+    float half_w = floorf(bw * 0.5f);
+    mzt_emit_fill_xywh(ui, se, bx + half_w, y + 10.0f, 1.0f, 36.0f, 0.0f, th->border_subtle, bclip);
+    gishur_box lk = playlist_box(bx + 14.0f, y + 8.0f, half_w - 22.0f, 16.0f);
+    gishur_box lv = playlist_box(bx + 14.0f, y + 26.0f, half_w - 22.0f, 20.0f);
+    gishur_box rk = playlist_box(bx + half_w + 14.0f, y + 8.0f, bw - half_w - 22.0f, 16.0f);
+    gishur_box rv = playlist_box(bx + half_w + 14.0f, y + 26.0f, bw - half_w - 22.0f, 20.0f);
+    mzt_emit_text(ui, se, &lk, "Playback rating", STYLE_CAPTION, th->text_secondary, false, false, bclip);
+    mzt_emit_text(ui, (*elem)++, &lv, score, STYLE_SMALL_BOLD, th->text_primary, false, false, bclip);
+    mzt_emit_text(ui, se, &rk, "Playback preference", STYLE_CAPTION, th->text_secondary, false, false, bclip);
+    mzt_emit_text(ui, (*elem)++, &rv, preference, STYLE_SMALL_BOLD, th->text_primary, false, false, bclip);
+    if (reply != NULL) {
+        mzt_emit_fill_xywh(ui, se, bx + 1.0f, y + 54.0f, bw - 2.0f, 1.0f, 0.0f, th->border_subtle, bclip);
+        dlg_emit_kv_row(ui, (*elem)++, bx + 14.0f, y + 60.0f, bw - 28.0f, 96.0f,
+                        "Recording", workflow_text(reply, "recording"), bclip);
+    }
+    y += sum_h + 14.0f;
+
+    if (reply == NULL) {
+        bool pending = annotation_pending(d, ipc);
+        return dlg_emit_empty_card(ui, elem, bx, y, bw,
+                                   pending ? MZT_IMG_DOCUMENT : MZT_IMG_ALERT,
+                                   pending ? th->info_bg : th->err_bg,
+                                   pending ? th->accent : th->err_red,
+                                   pending ? "Inspecting personal annotations..."
+                                           : "Personal annotations unavailable",
+                                   pending ? "Reading saved revision heads for the playing recording."
+                                           : "No personal annotation record was returned for this track.",
+                                   bclip);
+    }
+    y = dlg_emit_annotation_section(ui, elem, mzt_json_get(reply, "rating"), true, bx, y, bw, bclip);
+    return dlg_emit_annotation_section(ui, elem, mzt_json_get(reply, "preference"), false, bx, y, bw, bclip);
+}
+
+static void dlg_emit_annotation_conflict_card(mzt_ui *ui, uint32_t *elem, const gishur_box *card,
+                                              const mzt_json *entry, int kind, size_t idx,
+                                              bool ready, uint16_t clip) {
+    const mzt_theme *th = ui->theme;
+    const char *label = annotation_value(ui, entry, kind != 0);
+    const bool resolvable = annotation_resolvable(entry, label);
+    const char *origin = workflow_text(entry, "origin");
+    const char *rev_id = workflow_text(entry, "id");
+    uint32_t e = (*elem)++;
+    mzt_emit_fill(ui, e, card, 9.0f, th->surface_content, clip);
+    mzt_emit_border(ui, e, card, 9.0f, 1.0f, th->border_subtle, clip);
+
+    float pad = 12.0f;
+    float iw = card->width - pad * 2.0f;
+    gishur_box val_b = playlist_box(card->x + pad, card->y + 10.0f, iw, 20.0f);
+    mzt_emit_text(ui, (*elem)++, &val_b, label != NULL ? label : "Unknown",
+                  STYLE_BODY_BOLD, th->text_primary, false, false, clip);
+
+    float mid_y = card->y + 33.0f;
+    if (kind != 0) {
+        double score = mzt_json_num(mzt_json_get(entry, "value"), -1.0);
+        if (label != NULL && score >= 0.0 && score <= 100.0 && score == (int)score) {
+            mzt_emit_stars_row(ui, (*elem)++, card->x + pad, mid_y + 8.0f,
+                               (int)score, 19.0f, 16.0f, false, true, clip);
+        }
+    } else {
+        const char *pref = workflow_text(entry, "value");
+        if (strcmp(pref, "like") == 0) {
+            mzt_emit_image_xywh(ui, e, MZT_IMG_HEART_FILLED, card->x + pad, mid_y + 1.0f,
+                                15.0f, 15.0f, 0.0f, th->accent, clip);
+        } else if (strcmp(pref, "dislike") == 0) {
+            mzt_emit_image_xywh(ui, e, MZT_IMG_DISLIKE, card->x + pad, mid_y + 1.0f,
+                                15.0f, 15.0f, 0.0f, th->text_secondary, clip);
+        }
+    }
+
+    gishur_box orig_b = playlist_box(card->x + pad, card->y + 56.0f, iw, 17.0f);
+    mzt_emit_text(ui, (*elem)++, &orig_b,
+                  mzt_arena_ellipsize(ui, mzt_arena_printf(ui, "Source: %s",
+                                                           origin[0] != '\0' ? origin : "Unknown"),
+                                      iw, STYLE_SMALL),
+                  STYLE_SMALL, th->text_secondary, false, false, clip);
+    gishur_box id_b = playlist_box(card->x + pad, card->y + 74.0f, iw, 16.0f);
+    mzt_emit_text(ui, (*elem)++, &id_b,
+                  mzt_arena_ellipsize(ui, mzt_arena_printf(ui, "Revision: %s",
+                                                           rev_id[0] != '\0' ? rev_id : "-"),
+                                      iw, STYLE_CAPTION),
+                  STYLE_CAPTION, th->text_muted, false, false, clip);
+
+    gishur_box btn = playlist_box(card->x + pad, card->y + card->height - 38.0f, iw, 28.0f);
+    const char *btn_lbl = resolvable
+        ? mzt_arena_printf(ui, "Keep %s", label)
+        : "Cannot select";
+    dlg_emit_btn_ex(ui, (*elem)++, &btn, mzt_arena_ellipsize(ui, btn_lbl, iw - 12.0f, STYLE_SMALL_MEDIUM),
+                    false, false, resolvable && ready, clip, DACT_ANNOTATION_RESOLVE, (int)idx, kind, true);
+}
+
+static float dlg_emit_annotation_conflict(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t *elem,
+                                          float bx, float y, float bw, uint16_t bclip) {
+    mzt_dialog_state *d = &ui->dlg;
+    const mzt_theme *th = ui->theme;
+    const mzt_json *reply = annotation_reply(d, ipc);
+    if (!annotation_complete(mzt_json_get(reply, "rating")) ||
+        !annotation_complete(mzt_json_get(reply, "preference"))) {
+        reply = NULL;
+    }
+
+    if (d->notice[0] != '\0') {
+        y = dlg_emit_notice_banner(ui, elem, bx, y, bw, d->notice, d->notice_is_error, bclip);
+    }
+
+    const char *rec = reply != NULL ? workflow_text(reply, "recording") : "";
+    if (d->workflow_path[0] != '\0' || rec[0] != '\0') {
+        dlg_track_context tctx = dlg_lookup_track_context(ipc, d->workflow_path,
+            d->workflow_path[0] != '\0' ? dlg_path_basename(d->workflow_path) : rec);
+        const char *sub_fb = rec[0] != '\0' ? mzt_arena_printf(ui, "Recording: %s", rec) : d->workflow_path;
+        y = dlg_emit_songbar(ui, elem, bx, y, bw, &tctx, sub_fb, "", -1, bclip);
+        y += 10.0f;
+    }
+
+    bool ready = workflow_button_ready(ipc);
+    bool conflict = false;
+    for (int kind = 0; kind < 2; ++kind) {
+        const mzt_json *section = mzt_json_get(reply, kind == 0 ? "preference" : "rating");
+        if (!mzt_json_bool(mzt_json_get(section, "conflict"), false)) {
+            continue;
+        }
+        conflict = true;
+        const mzt_json *values = mzt_json_get(section, "values");
+        const size_t n_vals = mzt_json_len(values);
+        gishur_box shdr = playlist_box(bx, y, bw - 140.0f, 20.0f);
+        mzt_emit_text(ui, (*elem)++, &shdr, kind == 0 ? "Preference" : "Rating override",
+                      STYLE_BODY_BOLD, th->text_primary, false, false, bclip);
+        (void)dlg_emit_pill(ui, (*elem)++, bx + bw, y,
+                            mzt_arena_printf(ui, "%zu competing revisions", n_vals),
+                            dlg_warn_bg(th), dlg_warn_ink(th), bclip);
+        y += 24.0f;
+
+        float used_h = 0.0f;
+        dlg_emit_wrapped_2lines(ui, (*elem)++, bx, y, bw,
+            "Choose which revision to keep in your library. Audio files are not modified.",
+            STYLE_SMALL, th->text_secondary, 16.0f, bclip, &used_h);
+        y += used_h + 10.0f;
+
+        float card_h = 138.0f;
+        if (n_vals == 2U) {
+            float gap = 10.0f;
+            float cw = floorf((bw - gap) * 0.5f);
+            gishur_box c0 = playlist_box(bx, y, cw, card_h);
+            gishur_box c1 = playlist_box(bx + cw + gap, y, bw - cw - gap, card_h);
+            dlg_emit_annotation_conflict_card(ui, elem, &c0, mzt_json_at(values, 0U), kind, 0U, ready, bclip);
+            dlg_emit_annotation_conflict_card(ui, elem, &c1, mzt_json_at(values, 1U), kind, 1U, ready, bclip);
+            y += card_h + 14.0f;
+        } else {
+            for (size_t i = 0U; i < n_vals; ++i) {
+                gishur_box ci = playlist_box(bx, y, bw, card_h);
+                dlg_emit_annotation_conflict_card(ui, elem, &ci, mzt_json_at(values, i), kind, i, ready, bclip);
+                y += card_h + 10.0f;
+            }
+            y += 4.0f;
+        }
+    }
+
+    if (!conflict) {
+        bool pending = annotation_pending(d, ipc);
+        const char *head = pending ? "Inspecting personal annotations..."
+            : (reply == NULL ? "Personal annotations unavailable" : "No conflicting personal annotations.");
+        const char *sub = pending ? "Checking saved annotation revision heads for conflicts."
+            : (reply == NULL ? "No complete personal annotation record was returned."
+                             : "Your rating and preference revisions are consistent.");
+        y = dlg_emit_empty_card(ui, elem, bx, y, bw,
+                                pending ? MZT_IMG_DOCUMENT : (reply == NULL ? MZT_IMG_ALERT : MZT_IMG_CHECK),
+                                pending ? th->info_bg : (reply == NULL ? th->err_bg : th->ok_bg),
+                                pending ? th->accent : (reply == NULL ? th->err_red : th->ok_green),
+                                head, sub, bclip);
+    }
+    return y;
+}
+
 void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) {
     if (ui == NULL || ui->dlg.active == MZT_DLG_NONE) return;
     mzt_dialog_state *d = &ui->dlg;
@@ -5535,207 +6649,18 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         }
         break;
     }
-    case MZT_DLG_RATING_REVIEW: {
-        const mzt_json *reply = workflow_data(ipc, MZT_WORKFLOW_RATING_REVIEW);
-        const mzt_json *rows = mzt_json_get(reply, "items");
-        const mzt_json *splits = mzt_json_get(reply, "splits");
-        const size_t count = mzt_json_len(rows);
-        const bool ready = workflow_button_ready(ipc);
-        if (count == 0U) {
-            gishur_box line = playlist_box(bx, y, bw, 28.0f);
-            const char *error = workflow_text(reply, "error");
-            dlg_emit_playlist_line(ui, elem++, &line, error[0] ? error : reply == NULL && ipc != NULL &&
-                ipc->conn == MZT_CONN_CONNECTED ? "Loading rating review..." : "No pending rating reviews.",
-                th->text_secondary, bclip);
-            y += 32.0f;
-        }
-        for (size_t i = 0; i < count; ++i) {
-            const mzt_json *row = mzt_json_at(rows, i);
-            const char *title = workflow_text(row, "title");
-            const char *path = workflow_text(row, "path");
-            const char *file = path[0] ? path : workflow_text(row, "file");
-            gishur_box line = playlist_box(bx, y, bw, 28.0f);
-            dlg_emit_btn(ui, elem++, &line, mzt_arena_printf(ui, "%s  ·  %s", title, file),
-                false, d->workflow_row == (int)i, bclip, DACT_WORKFLOW_ROW, (int)i, 0, true);
-            y += 30.0f;
-            if (d->workflow_row != (int)i) continue;
-            const int observed = (int)mzt_json_i64(mzt_json_get(row, "observed_rating"), -1);
-            const int intended = (int)mzt_json_i64(mzt_json_get(row, "intended_rating"), -1);
-            const char *fields = workflow_text(row, "intended_fields");
-            const char *observation = workflow_text(row, "observation");
-            dlg_emit_kv_row(ui, elem++, bx + 10.0f, y, bw - 10.0f, 116.0f, "Intended",
-                fields[0] ? fields : intended >= 0 ? mzt_arena_printf(ui, "%d", intended) : "Clear", bclip);
-            y += 20.0f;
-            dlg_emit_kv_row(ui, elem++, bx + 10.0f, y, bw - 10.0f, 116.0f, "Observed",
-                observed >= 0 ? mzt_arena_printf(ui, "%d", observed)
-                : observation[0] ? observation : mzt_json_bool(mzt_json_get(row, "observed_missing"), false)
-                ? "No rating tags" : "Unconfirmed", bclip);
-            y += 20.0f;
-            gishur_box apply = playlist_box(bx + 10.0f, y, 120.0f, 26.0f);
-            gishur_box keep = playlist_box(bx + 136.0f, y, 96.0f, 26.0f);
-            gishur_box detail = playlist_box(bx + 238.0f, y, 134.0f, 26.0f);
-            dlg_emit_btn_ex(ui, elem++, &apply, d->review_split[0] ? "Apply correction" : "Apply", true,
-                false, ready && mzt_json_bool(mzt_json_get(row, "can_apply"), false),
-                bclip, DACT_REVIEW_RESOLVE, (int)i, 0, true);
-            dlg_emit_btn_ex(ui, elem++, &keep, "Keep file", false, false,
-                ready && mzt_json_bool(mzt_json_get(row, "can_keep_file"), false),
-                bclip, DACT_REVIEW_RESOLVE, (int)i, 1, true);
-            if (!d->workflow_recording[0] && workflow_text(row, "recording")[0]) {
-                dlg_emit_btn(ui, elem++, &detail, "Review recording...", false, false, bclip,
-                             DACT_REVIEW_RESOLVE, (int)i, 2, true);
-            }
-            y += 32.0f;
-        }
-        for (size_t i = 0; i < mzt_json_len(splits); ++i) {
-            const mzt_json *choice = mzt_json_at(splits, i);
-            const bool split = mzt_json_bool(mzt_json_get(choice, "split"), false);
-            gishur_box line = playlist_box(bx, y, bw, 28.0f);
-            dlg_emit_btn_ex(ui, elem++, &line, mzt_arena_printf(ui, "%s  (%s / %s)",
-                split ? "Review previous split" : "Split recording", workflow_text(choice, "left"), workflow_text(choice, "right")),
-                false, false, ready, bclip, DACT_REVIEW_SPLIT, (int)i, split ? 1 : 0, true);
-            y += 32.0f;
-        }
+    case MZT_DLG_RATING_REVIEW:
+        y = dlg_emit_rating_review(ui, ipc, &elem, bx, y, bw, bclip);
         break;
-    }
-    case MZT_DLG_DUPLICATE_COPIES: {
-        const mzt_json *reply = workflow_data(ipc, MZT_WORKFLOW_DUPLICATE_COPIES);
-        const mzt_json *groups = mzt_json_get(reply, "groups");
-        const size_t count = mzt_json_len(groups);
-        const bool ready = workflow_button_ready(ipc);
-        if (count == 0U) {
-            const char *error = workflow_text(reply, "error");
-            gishur_box line = playlist_box(bx, y, bw, 28.0f);
-            dlg_emit_playlist_line(ui, elem++, &line, error[0] ? error : reply == NULL && ipc != NULL &&
-                ipc->conn == MZT_CONN_CONNECTED ? "Loading duplicate copies..." : "No duplicate groups found.",
-                th->text_secondary, bclip);
-            y += 32.0f;
-        }
-        for (size_t i = 0; i < count; ++i) {
-            const mzt_json *group = mzt_json_at(groups, i);
-            const mzt_json *copies = mzt_json_get(group, "copies");
-            const mzt_json *first = mzt_json_at(copies, 0);
-            const char *title = workflow_text(first, "title");
-            gishur_box line = playlist_box(bx, y, bw, 28.0f);
-            dlg_emit_btn(ui, elem++, &line, mzt_arena_printf(ui, "%s  ·  %zu copies",
-                title[0] ? title : workflow_text(first, "path"), mzt_json_len(copies)),
-                false, d->workflow_row == (int)i, bclip, DACT_WORKFLOW_ROW, (int)i, 0, true);
-            y += 30.0f;
-            if (d->workflow_row != (int)i) continue;
-            bool pinned = false;
-            for (size_t j = 0; j < mzt_json_len(copies); ++j) {
-                const mzt_json *copy = mzt_json_at(copies, j);
-                const bool is_pinned = mzt_json_bool(mzt_json_get(copy, "pinned"), false);
-                pinned |= is_pinned;
-                gishur_box copy_box = playlist_box(bx + 12.0f, y, bw - 12.0f, 26.0f);
-                dlg_emit_btn(ui, elem++, &copy_box, mzt_arena_printf(ui, "%s%s",
-                    is_pinned ? "Pinned: " : "", workflow_text(copy, "path")), false,
-                    d->workflow_subrow == (int)j, bclip, DACT_WORKFLOW_SUBROW, (int)j, 0, true);
-                y += 26.0f;
-                gishur_box meta = playlist_box(bx + 20.0f, y, bw - 20.0f, 18.0f);
-                dlg_emit_playlist_line(ui, elem++, &meta, mzt_arena_printf(ui, "%s  ·  %" PRId64 " bytes",
-                    workflow_text(copy, "quality"), mzt_json_i64(mzt_json_get(copy, "size_bytes"), 0)),
-                    th->text_secondary, bclip);
-                y += 20.0f;
-            }
-            gishur_box pin = playlist_box(bx + 12.0f, y, 132.0f, 26.0f);
-            gishur_box unpin = playlist_box(bx + 150.0f, y, 112.0f, 26.0f);
-            dlg_emit_btn_ex(ui, elem++, &pin, "Pin selected copy", true, false,
-                ready && d->workflow_subrow >= 0, bclip, DACT_DUPLICATE_PIN, (int)i, 0, true);
-            dlg_emit_btn_ex(ui, elem++, &unpin, "Unpin group", false, false,
-                ready && pinned, bclip, DACT_DUPLICATE_PIN, (int)i, 1, true);
-            y += 32.0f;
-        }
+    case MZT_DLG_DUPLICATE_COPIES:
+        y = dlg_emit_duplicate_copies(ui, ipc, &elem, bx, y, bw, bclip);
         break;
-    }
-    case MZT_DLG_ANNOTATION_DETAILS: {
-        if (!mzt_ipc_has_active_track(ipc) || !d->workflow_path[0] ||
-            d->annotation_generation != ipc->current_track_gen ||
-            strcmp(d->workflow_path, ipc->current_path) != 0 ||
-            strcmp(d->workflow_key, ipc->current_ext_connection_id) != 0) {
-            dlg_emit_section_hdr(ui, elem++, bx, y, bw, d->workflow_path[0]
-                ? "Playback changed. Reopen details." : "No track playing", bclip);
-            y += 26.0f;
-            break;
-        }
-        gishur_box line = playlist_box(bx, y, bw, 22.0f);
-        dlg_emit_playlist_line(ui, elem++, &line, ipc->current_title[0] ? ipc->current_title : d->workflow_path,
-                               th->text_primary, bclip);
-        y += 26.0f;
-        const char *pref = ipc->current_preference;
-        const char *score = ipc->current_rating >= 0 && ipc->current_rating <= 100
-            ? mzt_arena_printf(ui, "%d / 100", ipc->current_rating) : "Unknown";
-        const char *preference = strcmp(pref, "neutral") == 0 ? "Neutral" : strcmp(pref, "like") == 0
-            ? "Liked" : strcmp(pref, "dislike") == 0 ? "Disliked" : "Unknown";
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 96.0f, "Playback",
-            mzt_arena_printf(ui, "%s  ·  %s", score, preference), bclip);
-        y += 26.0f;
-        const mzt_json *reply = annotation_reply(d, ipc);
-        if (reply == NULL) {
-            dlg_emit_section_hdr(ui, elem++, bx, y, bw, annotation_pending(d, ipc)
-                ? "Inspecting personal annotations..." : "Personal annotations unavailable", bclip);
-            y += 26.0f;
-            break;
-        }
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 96.0f, "Recording", workflow_text(reply, "recording"), bclip);
-        y += 30.0f;
-        for (int kind = 0; kind < 2; ++kind) {
-            const mzt_json *section = mzt_json_get(reply, kind ? "preference" : "rating");
-            const mzt_json *values = mzt_json_get(section, "values");
-            const bool complete = annotation_complete(section);
-            const char *status = !complete ? " · Unknown" : !mzt_json_len(values) ? " · Never set" :
-                mzt_json_bool(mzt_json_get(section, "conflict"), false) ? " · Conflict" : "";
-            dlg_emit_section_hdr(ui, elem++, bx, y, bw,
-                mzt_arena_printf(ui, "%s%s", kind ? "Preference" : "Rating", status), bclip);
-            y += 24.0f;
-            if (!complete) continue;
-            for (size_t i = 0; i < mzt_json_len(values); ++i) {
-                if (y + 44.0f >= d->body_rect.y && y < d->body_rect.y + d->body_rect.height) {
-                    const mzt_json *entry = mzt_json_at(values, i);
-                    const char *value = annotation_value(ui, entry, kind == 0);
-                    dlg_emit_kv_row(ui, elem++, bx, y, bw, 96.0f, value ? value : "Unknown",
-                        workflow_text(entry, "origin"), bclip);
-                    dlg_emit_kv_row(ui, elem++, bx, y + 20.0f, bw, 96.0f, "Revision",
-                        workflow_text(entry, "id"), bclip);
-                }
-                y += 46.0f;
-            }
-        }
+    case MZT_DLG_ANNOTATION_DETAILS:
+        y = dlg_emit_annotation_details(ui, ipc, &elem, bx, y, bw, bclip);
         break;
-    }
-    case MZT_DLG_ANNOTATION_CONFLICT: {
-        const mzt_json *reply = annotation_reply(d, ipc);
-        if (!annotation_complete(mzt_json_get(reply, "rating")) ||
-            !annotation_complete(mzt_json_get(reply, "preference"))) reply = NULL;
-        bool conflict = false;
-        for (int kind = 0; kind < 2; ++kind) {
-            const mzt_json *section = mzt_json_get(reply, kind == 0 ? "preference" : "rating");
-            if (!mzt_json_bool(mzt_json_get(section, "conflict"), false)) continue;
-            conflict = true;
-            const mzt_json *values = mzt_json_get(section, "values");
-            dlg_emit_section_hdr(ui, elem++, bx, y, bw, kind == 0 ? "Preference" : "Rating override", bclip);
-            y += 24.0f;
-            for (size_t i = 0; i < mzt_json_len(values); ++i) {
-                const mzt_json *entry = mzt_json_at(values, i);
-                const char *label = annotation_value(ui, entry, kind != 0);
-                const bool enabled = annotation_resolvable(entry, label);
-                gishur_box row = playlist_box(bx, y, bw, 28.0f);
-                dlg_emit_btn_ex(ui, elem++, &row, mzt_arena_printf(ui, "%s%s  ·  %s",
-                    enabled ? "Keep " : "", label ? label : "Unknown", workflow_text(entry, "origin")),
-                    false, false, enabled && workflow_button_ready(ipc),
-                    bclip, DACT_ANNOTATION_RESOLVE, (int)i, kind, true);
-                y += 32.0f;
-            }
-        }
-        if (!conflict) {
-            gishur_box line = playlist_box(bx, y, bw, 28.0f);
-            dlg_emit_playlist_line(ui, elem++, &line, annotation_pending(d, ipc)
-                ? "Inspecting personal annotations..." : reply == NULL
-                ? "Personal annotations unavailable" : "No conflicting personal annotations.",
-                th->text_secondary, bclip);
-            y += 32.0f;
-        }
+    case MZT_DLG_ANNOTATION_CONFLICT:
+        y = dlg_emit_annotation_conflict(ui, ipc, &elem, bx, y, bw, bclip);
         break;
-    }
     case MZT_DLG_SOURCE_DIRS: {
         allow_body_scroll = false;
         y = by;
@@ -7729,7 +8654,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         f_err = ipc->playlist_notice_error;
     }
     if (f_notice[0] != '\0' && d->active != MZT_DLG_SOURCE_DIRS && d->active != MZT_DLG_GENRE_CURATION &&
-        d->active != MZT_DLG_SEMANTIC_SEARCH && d->active != MZT_DLG_KEYBINDINGS) {
+        d->active != MZT_DLG_SEMANTIC_SEARCH && d->active != MZT_DLG_KEYBINDINGS &&
+        d->active != MZT_DLG_RATING_REVIEW && d->active != MZT_DLG_DUPLICATE_COPIES) {
         const float n_x = fb.left_x;
         const float n_w = fb.right_x - n_x;
         if (n_w > 72.0f) {
@@ -8541,6 +9467,11 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         d->workflow_subrow = -1;
         return true;
     case DACT_WORKFLOW_SUBROW:
+        if (d->active == MZT_DLG_RATING_REVIEW && h->aux >= 0) {
+            d->workflow_row = h->aux;
+        } else if (d->active == MZT_DLG_DUPLICATE_COPIES && h->aux >= 0 && d->workflow_row < 0) {
+            d->workflow_row = h->aux;
+        }
         d->workflow_subrow = h->index;
         return true;
     case DACT_SNAPSHOT_SELECT:
@@ -8565,13 +9496,18 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         }
         return true;
     case DACT_WORKFLOW_REFRESH:
+        d->notice[0] = '\0';
+        d->notice_is_error = false;
         if (d->active == MZT_DLG_RATING_REVIEW) request_rating_review(d);
         else (void)mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_DUPLICATE_COPIES, "duplicate-copies-list", "{}");
         return true;
     case DACT_REVIEW_OLDER:
+        d->notice[0] = '\0';
+        d->notice_is_error = false;
         d->review_before = h->aux ? 0 : mzt_json_i64(mzt_json_get(
             workflow_data(st, MZT_WORKFLOW_RATING_REVIEW), "before"), 0);
         d->workflow_row = -1;
+        d->workflow_subrow = -1;
         d->workflow_path[0] = '\0';
         d->workflow_recording[0] = '\0';
         d->review_split[0] = '\0';
@@ -8583,9 +9519,12 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         if (h->index < 0) return true;
         const mzt_json *row = mzt_json_at(mzt_json_get(review, "items"), (size_t)h->index);
         if (row == NULL) return true;
+        d->notice[0] = '\0';
+        d->notice_is_error = false;
         if (h->aux == 2) {
             cat_copy(d->workflow_recording, sizeof(d->workflow_recording), workflow_text(row, "recording"));
             d->workflow_row = -1;
+            d->workflow_subrow = -1;
             d->scroll_y = 0.0;
             request_rating_review(d);
             return true;
@@ -8606,8 +9545,11 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         const mzt_json *review = workflow_data(st, MZT_WORKFLOW_RATING_REVIEW);
         const mzt_json *choice = h->index >= 0 ? mzt_json_at(mzt_json_get(review, "splits"), (size_t)h->index) : NULL;
         if (choice == NULL) return true;
+        d->notice[0] = '\0';
+        d->notice_is_error = false;
         if (h->aux != 0) {
             cat_copy(d->review_split, sizeof(d->review_split), workflow_text(choice, "link"));
+            d->workflow_subrow = -1;
             request_rating_review(d);
         } else {
             char link[772], args[850];
@@ -8624,6 +9566,8 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         const mzt_json *copy = d->workflow_subrow >= 0
             ? mzt_json_at(mzt_json_get(group, "copies"), (size_t)d->workflow_subrow) : NULL;
         if (group == NULL || (h->aux == 0 && copy == NULL)) return true;
+        d->notice[0] = '\0';
+        d->notice_is_error = false;
         char path[3076], args[3140];
         if (!mzt_json_quote(h->aux ? "" : workflow_text(copy, "path"), path, sizeof(path))) return true;
         snprintf(args, sizeof(args), "{\"group_id\":%" PRId64 ",\"path\":%s}",
@@ -8638,6 +9582,8 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         const mzt_json *view = mzt_json_get(review, kind);
         const mzt_json *values = mzt_json_get(view, "values");
         const mzt_json *entry = h->index >= 0 ? mzt_json_at(values, (size_t)h->index) : NULL;
+        d->notice[0] = '\0';
+        d->notice_is_error = false;
         if (entry && annotation_complete(view) && mzt_json_bool(mzt_json_get(view, "conflict"), false) &&
             annotation_resolvable(entry, annotation_value(ui, entry, h->aux != 0)) &&
             mzt_ipc_resolve_personal(ipc, workflow_text(review, "recording"), kind,
@@ -10414,6 +11360,49 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
     }
 
     if (d->editor && edit_keyboard(ui, key, mod, ipc, win)) return true;
+
+    if (d->active == MZT_DLG_RATING_REVIEW) {
+        const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+        const size_t count = mzt_json_len(mzt_json_get(workflow_data(st, MZT_WORKFLOW_RATING_REVIEW), "items"));
+        if (count > 0U && (key == SDLK_LEFT || key == SDLK_RIGHT)) {
+            if (d->workflow_row < 0 || (size_t)d->workflow_row >= count) {
+                d->workflow_row = 0;
+            }
+            d->workflow_subrow = (key == SDLK_LEFT) ? 0 : 1;
+            return true;
+        }
+        if (count > 1U && (key == SDLK_UP || key == SDLK_DOWN)) {
+            int cur = (d->workflow_row >= 0 && (size_t)d->workflow_row < count) ? d->workflow_row : 0;
+            int next = cur + (key == SDLK_UP ? -1 : 1);
+            if (next < 0) next = 0;
+            if ((size_t)next >= count) next = (int)count - 1;
+            if (next != cur) {
+                d->workflow_row = next;
+                d->workflow_subrow = -1;
+            }
+            return true;
+        }
+    }
+    if (d->active == MZT_DLG_DUPLICATE_COPIES && (key == SDLK_UP || key == SDLK_DOWN)) {
+        const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+        const mzt_json *groups = mzt_json_get(workflow_data(st, MZT_WORKFLOW_DUPLICATE_COPIES), "groups");
+        const size_t gcount = mzt_json_len(groups);
+        if (gcount > 0U) {
+            if (d->workflow_row >= 0 && (size_t)d->workflow_row < gcount) {
+                const size_t ccount = mzt_json_len(mzt_json_get(mzt_json_at(groups, (size_t)d->workflow_row), "copies"));
+                if (ccount > 0U) {
+                    int next = d->workflow_subrow < 0 ? 0 : d->workflow_subrow + (key == SDLK_UP ? -1 : 1);
+                    if (next < 0) next = 0;
+                    if ((size_t)next >= ccount) next = (int)ccount - 1;
+                    d->workflow_subrow = next;
+                }
+            } else {
+                d->workflow_row = 0;
+                d->workflow_subrow = -1;
+            }
+            return true;
+        }
+    }
 
     if (d->active == MZT_DLG_PLAYLIST_METADATA) {
         if (key == SDLK_TAB) {
