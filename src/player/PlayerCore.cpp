@@ -4595,8 +4595,10 @@ bool PlayerCore::updateExtensionArtwork(const ExtensionTrackOwnerKey &owner, con
                                       && update.albumKey != row.extensionAlbumKey)) return false;
         const auto key = playerTrackOwnerKey(row, m_mediaResolver);
         if (!key || key->extension != owner.extension || key->uri != owner.uri) return false;
-        const bool fallback = owner.isPublic() && !key->isPublic();
-        if (!owner.isPublic() && (*key != owner || !hasExplicitAccountPin(row))) return false;
+        // A playback pin cannot turn a public cover into account-owned artwork.
+        const bool publicArtwork = row.isPublicExtensionListing() || key->isPublic();
+        const bool fallback = owner.isPublic() && !publicArtwork;
+        if (!owner.isPublic() && (publicArtwork || *key != owner || !hasExplicitAccountPin(row))) return false;
         if (fallback != row.extensionArtworkPublicFallback) {
             if (update.kind != ExtensionArtworkUpdate::Kind::Heal) return false;
             return mergeExtensionArtwork(row, update.resolvedRef, update.sha256, 0, 0,
