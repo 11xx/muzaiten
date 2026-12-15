@@ -231,6 +231,26 @@ typedef struct mzt_dialog_state {
     int radio_refill_threshold;
     int radio_anchor_idx; /* 0=seed, 1=artist, 2=taste, 3=queue */
     bool radio_adventurous;
+    bool radio_tuning_pending;
+    bool radio_tuning_saw_stale;
+    bool radio_tuning_refresh_needed;
+    int radio_pending_exploration;
+    int radio_pending_batch_size;
+    int radio_pending_refill_threshold;
+    int radio_pending_anchor_idx;
+    bool radio_pending_adventurous;
+    int radio_confirmed_exploration;
+    int radio_confirmed_batch_size;
+    int radio_confirmed_refill_threshold;
+    int radio_confirmed_anchor_idx;
+    bool radio_confirmed_adventurous;
+    char radio_tuning_profile[128];
+    uint64_t radio_tuning_notice_rev;
+    uint64_t radio_tuning_push_rev;
+    char radio_weight_profile[128];
+    double radio_weight_origin;
+    uint64_t radio_action_profiles_serial;
+    uint64_t radio_action_push_rev;
 
     char taste_selected_seed[192];
     uint64_t taste_radio_rev;
@@ -298,6 +318,10 @@ typedef struct mzt_dialog_state {
     int library_shuffle_percent;
     int radio_shuffle_percent;
     bool shuffle_draft_dirty;
+    bool shuffle_write_pending;
+    int shuffle_pending_lib;
+    int shuffle_pending_radio;
+    uint64_t shuffle_notice_seq;
 
     int selected_genre_idx;
 
