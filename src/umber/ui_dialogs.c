@@ -192,6 +192,7 @@ enum {
     DACT_KB_UNBIND,
     DACT_KB_RESET_ACTION,
     DACT_KB_RESET_ALL,
+    DACT_KB_FOCUS_ORDER_AUTO,
     DACT_KB_SAVE,
 
     /* 16. Import Playlist */
@@ -2294,7 +2295,7 @@ static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *
     case MZT_DLG_PLAYLIST_METADATA:
         w = 480.0f; h = 250.0f; break;
     case MZT_DLG_PANEL_ORDER:
-        w = 360.0f; h = 326.0f; break;
+        w = 430.0f; h = mzt_kb_has_explicit_focus_order(&ui->kb) ? 416.0f : 384.0f; break;
     case MZT_DLG_COLUMN_OPTIONS:
         w = 600.0f; h = 434.0f; break;
     case MZT_DLG_ARTWORK_CACHE:
@@ -4636,6 +4637,44 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
                      d->kb_find_key_mode, d->kb_find_key_mode, bclip, DACT_KB_FIND_KEY, 0, 0, true);
         ry += 32.0f;
 
+        if (d->kb_tab == MZT_KB_SCOPE_LIBRARY) {
+            bool explicit_fo = mzt_kb_has_explicit_focus_order(&d->kb_draft);
+            mzt_lib_panel_id eff[MZT_LP_COUNT];
+            int eff_cnt = mzt_kb_effective_focus_order(&d->kb_draft, &ui->layout, eff);
+            char ord_txt[96];
+            mzt_kb_format_focus_order_list(eff, eff_cnt, ord_txt, sizeof(ord_txt));
+            float banner_h = 48.0f;
+            gishur_box pbox = {rx0, ry, rw, banner_h, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_fill(ui, elem, &pbox, 4.0f, th->surface_content, bclip);
+            mzt_emit_border(ui, elem++, &pbox, 4.0f, 1.0f,
+                            explicit_fo ? th->accent : th->btn_border, bclip);
+
+            float btn_w = explicit_fo ? 136.0f : 0.0f;
+            float text_w = rw - 16.0f - (explicit_fo ? (btn_w + 8.0f) : 0.0f);
+            const char *line1 = explicit_fo
+                ? "Panel traversal: Custom keyboard focus-order (overrides Panel Order)"
+                : "Panel traversal: Automatic (follows View > Panel order)";
+            const char *line2 = mzt_arena_printf(ui, "Active order: %s (hidden panes skipped)", ord_txt);
+
+            gishur_box l1 = {rx0 + 8.0f, ry + 6.0f, text_w, 18.0f, gishur_attach_idx_invalid(), 0U};
+            gishur_box l2 = {rx0 + 8.0f, ry + 24.0f, text_w, 18.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text(ui, elem++, &l1, mzt_arena_ellipsize(ui, line1, l1.width, STYLE_SMALL_BOLD),
+                          STYLE_SMALL_BOLD, th->text_primary, false, false, bclip);
+            mzt_emit_text(ui, elem++, &l2, mzt_arena_ellipsize(ui, line2, l2.width, STYLE_CAPTION),
+                          STYLE_CAPTION, th->text_secondary, false, false, bclip);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_INFO, &l1, DACT_NONE, 0, 1, line1, false, false);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_INFO, &l2, DACT_NONE, 1, 1, line2, false, false);
+
+            if (explicit_fo) {
+                gishur_box abtn = {rx0 + rw - btn_w - 8.0f, ry + 11.0f, btn_w, 26.0f,
+                                   gishur_attach_idx_invalid(), 0U};
+                dlg_emit_btn_ex(ui, elem++, &abtn, "Follow Panel Order", false, false,
+                                !d->kb_capturing && d->kb_conflict_idx < 0, bclip,
+                                DACT_KB_FOCUS_ORDER_AUTO, 0, 0, true);
+            }
+            ry += banner_h + 8.0f;
+        }
+
         /* Contextual bottom chip bar height for editable scopes */
         bool is_editable = (d->kb_tab >= 0 && d->kb_tab < MZT_KB_SCOPE_COUNT);
         float chip_bar_h = is_editable ? 108.0f : 0.0f;
@@ -5020,10 +5059,11 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
 
     case MZT_DLG_PANEL_ORDER: {
         allow_body_scroll = false;
+        bool explicit_fo = mzt_kb_has_explicit_focus_order(&ui->kb);
         float ih = 0.0f;
         dlg_emit_wrapped_2lines(
             ui, elem++, bx, y, bw,
-            "Reorder how h/l moves between panels on the main view. Uncheck a panel to remove it from focus cycling.",
+            "Reorder Library panels and toggle pane visibility. Hidden panes are skipped during h/l traversal.",
             STYLE_SMALL, th->text_primary, 17.0f, bclip, &ih);
         y += ih + 8.0f;
 
@@ -5063,6 +5103,35 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         gishur_box bdn = {bx + 82.0f, y, 76.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
         dlg_emit_btn_ex(ui, elem++, &bup, "Move up", false, false, d->panel_selected_idx > 0, bclip, DACT_PANEL_UP, d->panel_selected_idx, 0, true);
         dlg_emit_btn_ex(ui, elem++, &bdn, "Move down", false, false, d->panel_selected_idx < 3, bclip, DACT_PANEL_DOWN, d->panel_selected_idx, 0, true);
+        y += 36.0f;
+
+        float note_h = explicit_fo ? 74.0f : 44.0f;
+        gishur_box nbox = {bx, y, bw, note_h, gishur_attach_idx_invalid(), 0U};
+        mzt_emit_fill(ui, elem, &nbox, 4.0f, th->surface_content, bclip);
+        mzt_emit_border(ui, elem++, &nbox, 4.0f, 1.0f,
+                        explicit_fo ? th->accent : th->btn_border, bclip);
+        if (explicit_fo) {
+            char kb_ord[96];
+            mzt_kb_format_focus_order_list(ui->kb.focus_order, ui->kb.focus_order_count, kb_ord, sizeof(kb_ord));
+            const char *hdr = "Overridden by Keybindings focus-order";
+            const char *det = mzt_arena_printf(
+                ui, "Active: %s. OK keeps that override; reset in Settings > Keybindings.", kb_ord);
+            gishur_box hb = {bx + 8.0f, y + 6.0f, bw - 16.0f, 18.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text(ui, elem++, &hb, hdr, STYLE_SMALL_BOLD, th->text_primary, false, false, bclip);
+            float dh = 0.0f;
+            dlg_emit_wrapped_2lines(ui, elem++, bx + 8.0f, y + 26.0f, bw - 16.0f, det,
+                                    STYLE_CAPTION, th->text_secondary, 16.0f, bclip, &dh);
+            gishur_box db = {bx + 8.0f, y + 26.0f, bw - 16.0f, dh > 0.0f ? dh : 32.0f, gishur_attach_idx_invalid(), 0U};
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_INFO, &hb, DACT_NONE, 0, 1, hdr, false, false);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_INFO, &db, DACT_NONE, 1, 1, det, false, false);
+        } else {
+            const char *msg = "Active traversal: follows visible Panel Order above unless Keybindings sets a focus-order.";
+            float mh = 0.0f;
+            dlg_emit_wrapped_2lines(ui, elem++, bx + 8.0f, y + 6.0f, bw - 16.0f, msg,
+                                    STYLE_CAPTION, th->text_secondary, 16.0f, bclip, &mh);
+            gishur_box mb = {bx + 8.0f, y + 6.0f, bw - 16.0f, mh > 0.0f ? mh : 32.0f, gishur_attach_idx_invalid(), 0U};
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_INFO, &mb, DACT_NONE, 0, 1, msg, false, false);
+        }
         break;
     }
 
@@ -7458,6 +7527,9 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     case DACT_KB_RESET_ALL:
         if (d->kb_tab >= 0 && d->kb_tab < MZT_KB_SCOPE_COUNT)
             mzt_keybinds_reset_scope(&d->kb_draft, (mzt_kb_scope)d->kb_tab);
+        return true;
+    case DACT_KB_FOCUS_ORDER_AUTO:
+        mzt_keybinds_reset_focus_order(&d->kb_draft);
         return true;
     case DACT_KB_SAVE:
         if (!ui->demo_mode && !mzt_keybinds_save_file(&d->kb_draft, ui->keybinds_path, NULL, 0U)) {

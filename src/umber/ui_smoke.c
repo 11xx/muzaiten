@@ -11677,9 +11677,29 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 bool dsl_kb_ok = loaded_ok &&
                                  strcmp(kb_b.scopes[MZT_KB_SCOPE_EXPLORER].profile, "dired_hjkl") == 0 &&
                                  kb_b.explorer_show_hints &&
+                                 mzt_kb_has_explicit_focus_order(&kb_b) &&
                                  kb_b.focus_order[0] == MZT_LP_ALBUMS &&
                                  n_eff_q == 1 && mzt_kb_seq_equals(&eff_q[0], &s_custom) &&
                                  n_eff_clr == 0;
+
+                /* Key-only save omits focus-order and stays automatic; explicit default wins over panel_order. */
+                mzt_keybinds kb_key_only, kb_key_only_reloaded, kb_explicit_def;
+                mzt_keybinds_init_defaults(&kb_key_only);
+                mzt_kb_set_action_override(&kb_key_only, MZT_KB_SCOPE_NAVIGATION, "open_queue", &s_custom, 1);
+                char *dsl_auto = NULL;
+                size_t dsl_auto_len = 0U;
+                bool key_only_ok = mzt_keybinds_format_dsl(&kb_key_only, &dsl_auto, &dsl_auto_len) &&
+                                   dsl_auto != NULL && strstr(dsl_auto, "focus-order") == NULL &&
+                                   mzt_keybinds_parse_dsl(&kb_key_only_reloaded, dsl_auto, dsl_auto_len, NULL, 0U) &&
+                                   !mzt_kb_has_explicit_focus_order(&kb_key_only_reloaded);
+                free(dsl_auto);
+                static const char k_explicit_default_dsl[] =
+                    "[library]\nprofile dired_hjkl\nfocus-order artists albums tracks queue\n";
+                mzt_keybinds_init_defaults(&kb_explicit_def);
+                bool exp_def_ok = mzt_keybinds_parse_dsl(&kb_explicit_def, k_explicit_default_dsl,
+                                                         strlen(k_explicit_default_dsl), NULL, 0U) &&
+                                  mzt_kb_has_explicit_focus_order(&kb_explicit_def);
+                dsl_kb_ok = dsl_kb_ok && key_only_ok && exp_def_ok;
 
                 /* One-time legacy state.sqlite JSON migration */
                 mzt_keybinds kb_mig;
@@ -11718,6 +11738,33 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 send_key_ev(ui, c_ipc, SDLK_SLASH, SDL_KMOD_NONE);
                 bool lib_slash_psb = (ui->view == MZT_VIEW_LIBRARY && ui->psb_open && ui->psb_target == MZT_PSB_LIB_ALBUMS);
                 mzt_psb_close(ui, NULL);
+
+                /* Automatic traversal follows layout.panel_order and skips hidden panes; explicit default overrides. */
+                int saved_po[4];
+                memcpy(saved_po, ui->layout.panel_order, sizeof(saved_po));
+                bool saved_show_tracks = ui->layout.show_tracks_pane;
+                ui->layout.panel_order[0] = MZT_LP_ALBUMS;
+                ui->layout.panel_order[1] = MZT_LP_ARTISTS;
+                ui->layout.panel_order[2] = MZT_LP_TRACKS;
+                ui->layout.panel_order[3] = MZT_LP_QUEUE;
+                ui->lib_focus_panel = MZT_LP_TRACKS;
+                send_key_ev(ui, c_ipc, SDLK_H, SDL_KMOD_NONE);
+                bool po_auto_ok = (ui->lib_focus_panel == MZT_LP_ARTISTS);
+                ui->layout.show_tracks_pane = false;
+                send_key_ev(ui, c_ipc, SDLK_L, SDL_KMOD_NONE);
+                po_auto_ok = po_auto_ok && (ui->lib_focus_panel == MZT_LP_QUEUE);
+                ui->layout.show_tracks_pane = saved_show_tracks;
+                ui->kb = kb_explicit_def;
+                ui->lib_focus_panel = MZT_LP_TRACKS;
+                send_key_ev(ui, c_ipc, SDLK_H, SDL_KMOD_NONE);
+                bool po_exp_ok = (ui->lib_focus_panel == MZT_LP_ALBUMS);
+                mzt_keybinds_reset_focus_order(&ui->kb);
+                ui->lib_focus_panel = MZT_LP_TRACKS;
+                send_key_ev(ui, c_ipc, SDLK_H, SDL_KMOD_NONE);
+                bool po_back_auto_ok = (ui->lib_focus_panel == MZT_LP_ARTISTS);
+                memcpy(ui->layout.panel_order, saved_po, sizeof(saved_po));
+                mzt_keybinds_init_defaults(&ui->kb);
+                hl3 = hl3 && po_auto_ok && po_exp_ok && po_back_auto_ok;
 
                 /* Queue scope: j/k/n/p, Alt+W copy -> track_clipboard, y paste, / opens PanelSearchBar */
                 mzt_ui_set_view(ui, MZT_VIEW_QUEUE);

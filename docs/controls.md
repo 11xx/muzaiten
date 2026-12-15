@@ -20,9 +20,13 @@ scrollbars, context menus, and the 10-menu top bar). Library panes use compact
 floating top-right corner icon popovers (grouping, sorting, alignment, and
 columns) paired with an on-demand bottom `/` panel search bar across Library,
 Queue, Playlists, and Files. Per-scope keybindings (`[navigation]`, `[queue]`,
-`[library]`, `[explorer]`), presets (`dired_hjkl`, `vim`, `dired`), and Library
-`focus-order` are stored in declarative `keybindings.dsl` (migrated once
-read-only from `state.sqlite` on first launch) and edited in
+`[library]`, `[explorer]`), presets (`dired_hjkl`, `vim`, `dired`), and optional
+explicit Library `focus-order` overrides are stored in declarative
+`keybindings.dsl` (migrated once read-only from `state.sqlite` on first launch)
+and edited in `Settings > Keybindings...`. By default Library `h`/`l` (and
+remapped panel focus keys) traverse visible panels in `View > Panel order...`
+order, skipping hidden panes; an explicit `[library] focus-order` overrides that
+layout order until returned to automatic via **Follow Panel Order** in
 `Settings > Keybindings...`. Development builds with Umber Studio support these shortcuts.
 
 - `F12`: toggle the live Umber Studio panel (`Element`, `Theme`, `Layout`, and

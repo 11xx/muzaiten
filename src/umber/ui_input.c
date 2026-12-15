@@ -5632,7 +5632,9 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
     case MZT_ACT_VIEW_RESET_PANEL_ORDER:
         for (int i = 0; i < 4; ++i) ui->layout.panel_order[i] = i;
         mzt_ui_persist_workspace_runtime(ui);
-        mzt_ui_set_notice(ui, "Reset panel order to default");
+        mzt_ui_set_notice(ui, mzt_kb_has_explicit_focus_order(&ui->kb)
+            ? "Reset panel order to default (Keybindings focus-order still overrides traversal)"
+            : "Reset panel order to default");
         break;
     case MZT_ACT_VIEW_ART_SEPARATE:
         toggle_tracks_art_separate(ui);
@@ -8384,7 +8386,7 @@ static bool lib_panel_is_visible(const mzt_ui *ui, mzt_lib_panel_id p) {
     switch (p) {
     case MZT_LP_ARTISTS: return ui->layout.show_artist_sidebar;
     case MZT_LP_ALBUMS:  return ui->layout.show_album_grid || ui->library_music_explorer;
-    case MZT_LP_TRACKS:  return !ui->library_music_explorer;
+    case MZT_LP_TRACKS:  return !ui->library_music_explorer && ui->layout.show_tracks_pane;
     case MZT_LP_QUEUE:   return mzt_right_sidebar_active(&ui->layout, MZT_VIEW_LIBRARY) && ui->layout.show_right_queue;
     default:             return false;
     }
@@ -8553,14 +8555,12 @@ static bool dispatch_scope_library(mzt_ui *ui, const char *act, mzt_ipc *ipc,
     }
     if (strcmp(act, "focus_previous") == 0 || strcmp(act, "focus_next") == 0) {
         int dir = (strcmp(act, "focus_next") == 0) ? +1 : -1;
-        mzt_lib_panel_id cur = ui->lib_focus_panel;
-        for (int tries = 0; tries < MZT_LP_COUNT; ++tries) {
-            cur = mzt_kb_focus_order_step(&ui->kb, cur, dir);
-            if (lib_panel_is_visible(ui, cur)) {
-                ui->lib_focus_panel = cur;
-                break;
-            }
+        bool visible[MZT_LP_COUNT];
+        for (int i = 0; i < MZT_LP_COUNT; ++i) {
+            visible[i] = lib_panel_is_visible(ui, (mzt_lib_panel_id)i);
         }
+        ui->lib_focus_panel = mzt_kb_effective_focus_order_step(
+            &ui->kb, &ui->layout, visible, ui->lib_focus_panel, dir);
         return true;
     }
     if (strcmp(act, "focus_queue") == 0) {
