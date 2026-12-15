@@ -2229,11 +2229,17 @@ int mzt_add_pl_resolve_selected(mzt_ui *ui, const mzt_ipc_state *st) {
             bool same = ui->add_pl_selected_core_id[0] != '\0'
                 ? strcmp(pl->core_id, ui->add_pl_selected_core_id) == 0
                 : (pl->core_id[0] == '\0' && pl->id == ui->add_pl_selected_id);
-            if (same && mzt_add_pl_name_matches(pl->name, query)) {
+            if (!same) continue;
+            if (mzt_add_pl_name_matches(pl->name, query)) {
                 ui->add_pl_selected_idx = i;
                 return i;
             }
+            /* A changed filter can select the first visible result. */
+            mzt_add_pl_select_index(ui, st, -1);
+            break;
         }
+        /* A vanished destination must never select the playlist now occupying its row. */
+        if (ui->add_pl_selected_core_id[0] || ui->add_pl_selected_id > 0) return -1;
     }
     if (ui->add_pl_selected_idx >= 0 && ui->add_pl_selected_idx < total &&
         mzt_add_pl_name_matches(mzt_add_pl_item_name(st, live, ui->add_pl_selected_idx), query)) {

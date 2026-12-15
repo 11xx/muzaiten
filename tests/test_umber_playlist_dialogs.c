@@ -201,6 +201,14 @@ static void test_add_to_playlist_selector(void) {
     CHECK(strcmp(ui->add_pl_selected_core_id, "core-jazz") == 0);
     draw_and_audit();
 
+    mzt_playlist_info saved = state->playlists[0];
+    state->playlists[0] = state->playlists[2];
+    CHECK(mzt_add_pl_resolve_selected(ui, state) == -1);
+    send_key(SDLK_RETURN, SDL_KMOD_NONE);
+    CHECK(ui->active_modal == MZT_MODAL_ADD_TO_PLAYLIST);
+    state->playlists[0] = saved;
+    CHECK(mzt_add_pl_resolve_selected(ui, state) == 0);
+
     /* Live search filtering via accessibility text action and empty state. */
     act_expect((ush_access_request){.op = "act.text", .node = "modal/playlist-search", .text = "piano"}, NULL);
     CHECK(mzt_add_pl_visible_count(ui, state, NULL) == 1);
