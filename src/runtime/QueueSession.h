@@ -151,7 +151,7 @@ private:
     void saveCoreQueueState();
     void restoreEphemeralIds(const QJsonArray &ids, const QJsonArray &generated,
                              const QString &autoplayRun = {}, const QString &autoplayVia = {},
-                             const QJsonValue &generatedProvenance = {});
+                             const QJsonValue &generatedProvenance = QJsonValue::Undefined);
     void writeGeneratedProvenance(QJsonObject &target, const QJsonArray &generated) const;
     void saveCoreEphemeralIds();
     void syncObservedQueue(qsizetype skipStart = 0, qsizetype skipCount = 0);

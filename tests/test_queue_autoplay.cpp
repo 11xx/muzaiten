@@ -1148,8 +1148,9 @@ for line in sys.stdin:
             for (auto it = extra.constBegin(); it != extra.constEnd(); ++it) obj.insert(it.key(), it.value());
             const QString path = root->filePath(name + u".extension.json"_s);
             QFile file(path);
-            Q_ASSERT(file.open(QIODevice::WriteOnly));
-            file.write(QJsonDocument(obj).toJson());
+            const QByteArray data = QJsonDocument(obj).toJson();
+            if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size())
+                qFatal("Cannot prepare test extension manifest");
             file.close();
             return ExtensionManifestReader::read(path);
         };
@@ -1307,14 +1308,14 @@ for line in sys.stdin:
         QCOMPARE(sources[3].toObject()[u"recommendation_label"_s].toString(), QString{});
 
         // 2. Reject invalid source preferences without mutating stored preference.
-        QVERIFY(!setSource(u"bogus"_s)[u"ok"_s].toBool());
-        QVERIFY(!setSource(u"extension:INVALID!"_s)[u"ok"_s].toBool());
+        QCOMPARE(setSource(u"bogus"_s)[u"code"_s].toString(), u"invalid-request"_s);
+        QCOMPARE(setSource(u"extension:INVALID!"_s)[u"code"_s].toString(), u"invalid-request"_s);
         QCOMPARE(core.queueAutoplayPreference(), u"auto"_s);
 
         // 3. Explicit Local Radio preference on mixed queue ending in service tracks uses latest explicit local seed.
         player->resetQueue({library[2], alpha1, beta1}, 0);
         const auto pinLocal = setSource(u"local"_s);
-        QVERIFY(pinLocal[u"ok"_s].toBool());
+        QCOMPARE(pinLocal[u"source"_s].toString(), u"local"_s);
         QCOMPARE(core.queueAutoplayPreference(), u"local"_s);
         QCOMPARE(core.m_state->setting(u"queue.autoplay.source"_s), u"local"_s);
         QCOMPARE(core.queueAutoplaySource(), u"Local Radio"_s);
@@ -1332,7 +1333,7 @@ for line in sys.stdin:
         // 4. Explicit provider preference finds that provider's own latest playable explicit seed in mixed queue.
         player->resetQueue({alpha1, library[2], alpha2, beta1, library[3]}, 0);
         const auto pinAlpha = setSource(u"extension:fixture.ext.alpha"_s);
-        QVERIFY(pinAlpha[u"ok"_s].toBool());
+        QCOMPARE(pinAlpha[u"source"_s].toString(), u"extension:fixture.ext.alpha"_s);
         QCOMPARE(core.queueAutoplaySource(), u"Alpha Stream"_s);
         QCOMPARE(core.queueAutoplayLabel(), u"Similar tracks"_s);
         QVERIFY(load()[u"loading"_s].toBool());
@@ -1349,7 +1350,7 @@ for line in sys.stdin:
         // 5. Reselecting another provider mid-session drops previous Autoplay continuation and uses new provider's seed.
         QVERIFY(core.m_serviceRadio.has_value());
         const auto pinBeta = setSource(u"extension:fixture.ext.beta"_s);
-        QVERIFY(pinBeta[u"ok"_s].toBool());
+        QCOMPARE(pinBeta[u"source"_s].toString(), u"extension:fixture.ext.beta"_s);
         QVERIFY(!core.m_serviceRadio.has_value());
         QCOMPARE(core.queueAutoplaySource(), u"Beta Wave"_s);
         QCOMPARE(core.queueAutoplayLabel(), QString{});
@@ -1362,10 +1363,10 @@ for line in sys.stdin:
 
         // 6. Stale reply rejection when switching preference while a recommendation request is in flight.
         player->resetQueue({library[3], beta1, alpha2}, 0);
-        QVERIFY(setSource(u"extension:fixture.ext.beta"_s)[u"ok"_s].toBool());
+        QCOMPARE(setSource(u"extension:fixture.ext.beta"_s)[u"source"_s].toString(), u"extension:fixture.ext.beta"_s);
         const int beforeStale = player->queue().size();
         QVERIFY(load()[u"loading"_s].toBool());
-        QVERIFY(setSource(u"extension:fixture.ext.alpha"_s)[u"ok"_s].toBool());
+        QCOMPARE(setSource(u"extension:fixture.ext.alpha"_s)[u"source"_s].toString(), u"extension:fixture.ext.alpha"_s);
         QTRY_VERIFY(!core.dynamicQueueLoading());
         QCOMPARE(player->queue().size(), beforeStale);
 
@@ -1375,7 +1376,7 @@ for line in sys.stdin:
         Track alphaMissing = alpha2;
         alphaMissing.missing = true;
         player->resetQueue({alphaWrongAccount, alphaMissing, library[3]}, 0);
-        QVERIFY(setSource(u"extension:fixture.ext.alpha"_s)[u"ok"_s].toBool());
+        QCOMPARE(setSource(u"extension:fixture.ext.alpha"_s)[u"source"_s].toString(), u"extension:fixture.ext.alpha"_s);
         QVERIFY(!core.queueCanGenerate());
         QVERIFY(core.queueAutoplayReason().contains(u"another account"_s));
         QVERIFY(!load()[u"loading"_s].toBool());
@@ -1389,7 +1390,7 @@ for line in sys.stdin:
         QVERIFY(!core.queueCanGenerate());
         QCOMPARE(core.queueAutoplayReason(), u"Alpha Stream is disabled"_s);
         // Switching back to Automatic restores local Autoplay immediately.
-        QVERIFY(setSource(u"auto"_s)[u"ok"_s].toBool());
+        QCOMPARE(setSource(u"auto"_s)[u"source"_s].toString(), u"auto"_s);
         QVERIFY(core.queueCanGenerate());
         QCOMPARE(core.queueAutoplaySource(), u"Local Radio"_s);
         QCOMPARE(core.queueAutoplayReason(), QString{});
@@ -1400,7 +1401,7 @@ for line in sys.stdin:
         QTRY_VERIFY(!host->activeConnectionId(idAlpha).isEmpty());
         alpha2.extensionConnectionId = host->activeConnectionId(idAlpha);
         QTRY_VERIFY(host->readyTrackSession(alpha2, u"radio"_s));
-        QVERIFY(setSource(u"local"_s)[u"ok"_s].toBool());
+        QCOMPARE(setSource(u"local"_s)[u"source"_s].toString(), u"local"_s);
         const auto alphaSession = host->readyTrackSession(alpha2, u"radio"_s).value();
         ExtensionRadioPage startPage;
         startPage.sessionId = u"explicit-radio"_s;
@@ -1617,6 +1618,8 @@ for line in sys.stdin:
         }
 
         // Verify malformed generated_provenance shapes (non-object, bad run/via, manual/detour/dead rows).
+        session->restoreEphemeralIds(allEphemeral, allGenerated, legacyRun, u"radio"_s, QJsonValue::Null);
+        QVERIFY(session->autoplayRun().isEmpty());
         session->restoreEphemeralIds(allEphemeral, allGenerated, legacyRun, u"radio"_s, QJsonValue(u"corrupt"_s));
         QCOMPARE(session->autoplayRun(), QString{});
         {
