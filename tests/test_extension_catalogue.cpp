@@ -18222,11 +18222,11 @@ for raw in sys.stdin:
         };
         auto writeMzt = [&](const QString &fileName, std::string_view origin, std::string_view playlistId,
                             std::string_view kind, std::string_view name,
-                            const std::function<void(const std::function<void(md::RecordKind, const md::Value &)> &)> &emitRows) {
+                            const std::function<void(const std::function<void(md::RecordKind, md::Value)> &)> &emitRows) {
             md::TransformOptions options;
             md::TransformContext transform(options);
             md::TransformRecords rows(&transform.memory);
-            const auto add = [&](md::RecordKind recKind, const md::Value &body) {
+            const auto add = [&](md::RecordKind recKind, md::Value body) {
                 rows.emplace_back(recKind, md::encodeNamed(recKind, body), &transform.memory);
             };
             emitRows(add);
@@ -19236,7 +19236,10 @@ for raw in sys.stdin:
             QVERIFY(QTest::qWaitFor([&] { return snap.has_value(); }, 5000));
             QVERIFY2(snap->ok() && snap->value.has_value(),
                 qPrintable(snap->error.code + u": "_s + snap->error.message));
-            const auto items = snap->value->items.value(QString::fromStdString(createdPlId));
+            const auto &playlists = snap->value->playlists;
+            const auto selected = std::ranges::find(playlists, QString::fromStdString(createdPlId), &Playlist::coreId);
+            QVERIFY(selected != playlists.end());
+            const auto items = snap->value->items.value(selected->id);
             QCOMPARE(items.size(), 1);
             QVERIFY(items.first().trackPath.isEmpty());
             QCOMPARE(items.first().routeIssue.kind, ListingRouteFailure::Kind::AccountNotSignedIn);

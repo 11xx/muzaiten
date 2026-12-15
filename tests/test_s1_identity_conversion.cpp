@@ -3281,7 +3281,7 @@ for raw in sys.stdin:
             const auto retiredSubjects = store->listingResolvedSubjects(connExtId.toStdString(), "conn-1", lstFabArt);
             QVERIFY(retiredSubjects.has_value());
             QVERIFY2(retiredSubjects->empty(), retiredSubjects->empty() ? "" : retiredSubjects->front().c_str());
-            const auto retiredListingForArtist = store->listingForResolvedSubject(connExtId.toStdString(), "conn-1", artFab);
+            const auto retiredListingForArtist = store->listingForResolvedSubject(connExtId.toStdString(), "conn-1", artFab, {});
             QVERIFY(retiredListingForArtist.has_value() && !retiredListingForArtist->has_value());
             const auto retiredRecForListing = store->recordingForHeldListing(lstPinOld);
             QVERIFY(retiredRecForListing.has_value() && !retiredRecForListing->has_value());
