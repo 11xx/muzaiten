@@ -4,6 +4,13 @@
 
 ### Added
 
+- Find Classic settings with `Ctrl+,`, preview appearance changes, and
+  adjust playback, queue and audio options alongside the existing menus.
+- Edit the scrobbling percentage and seconds in place by dragging, turning
+  the wheel or typing. Custom servers have separate name and address
+  controls in Scrobblers.
+- Use F9 to annotate Settings and ordinary dialogs in development builds.
+  Credential screens block capture.
 - Choose Automatic, Local Radio or a specific extension under **Playback >
   Autoplay source**. Each source uses a track from its own catalogue. The
   Queue explains when the selected source has no eligible starting track.
@@ -97,6 +104,9 @@
 
 ### Changed
 
+- Group Classic dialog controls by task with clearer confirmations,
+  playlist and match previews, file rating comparisons and explicit
+  bit-perfect device actions.
 - Enqueue places new songs after the complete finite playlist, including
   tracks still loading. Play Next keeps priority after the current song.
 - Library keyboard navigation follows visible Panel Order by default. An

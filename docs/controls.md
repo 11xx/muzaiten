@@ -32,7 +32,9 @@ layout order until returned to automatic via **Follow Panel Order** in
 - `F12`: toggle the live Umber Studio panel (`Element`, `Theme`, `Layout`, and
   `Inspector` tabs)
 - `F9`: toggle node-anchored Spatial Pin mode (click any element to attach a
-  note and capture a lossless `.jxl` + `.umbf` pair)
+  note and capture a lossless `.jxl` + `.umbf` pair). Use `Enter` to save
+  the note. Settings and ordinary dialogs accept pins. Credential screens
+  block capture and shortcut recording receives its own keystrokes.
 - `Ctrl+B`: toggle persistent OKLCH layout bounding boxes while Studio is open
 
 See [Umber desktop client](umber.md) for the complete `muzaiten-umber` shortcut
@@ -158,6 +160,16 @@ and are not restored after restart.
 
 ## Settings worth knowing
 
+Use `Ctrl+,` to open Preferences & layout. Type a setting in **Find a
+setting** (`Ctrl+F`), use the arrow keys to choose a result and press
+`Enter`. `Ctrl+Tab` and `Ctrl+Shift+Tab` move between categories. In
+Appearance, preview a color scheme, row height and cover column, then use
+**Apply** or **Cancel**. **Reset** previews the Classic defaults for this
+category. Volume, repeat, shuffle and queue choices take effect immediately.
+In Audio output, **Take over** and **Release** act on the displayed device
+immediately. **Cancel** discards the profile draft and leaves those device
+actions in effect.
+
 - The artist sidebar shows a loading message during its first read. If the
   read fails, the sidebar displays the error. A completed empty listing shows
   **No artists in this library.**
@@ -205,14 +217,24 @@ and are not restored after restart.
 - `View > Retry missing artwork` checks the covers missing from the visible
   rows and the player. It keeps existing covers on screen.
 
-Both scrobbling entries open one window with two tabs, `Scrobblers` and
-`Listening history`; the entry you use decides which tab it opens on.
+The History menu and **Settings > Preferences & layout > Scrobbling** open
+the same two tabs, **Scrobblers** and **Listening history**. The entry
+determines the initial tab.
+
+The **Threshold** line uses whichever comes first, a percentage of the
+track or a number of seconds played. The defaults are 50% and 240 seconds.
+For a track of unknown length, only the seconds value applies. Drag a number
+sideways or turn the wheel over it. One wheel step changes the value by one.
+Click to type a whole number (1–100% or 1–3600 seconds), press `Enter` to
+confirm or `Esc` to cancel. Changes apply to the next play.
 
 - `History > Scrobblers ▸ > Manage scrobblers…` — every scrobbling
   destination in one list: Last.fm, ListenBrainz, and any number of
   ListenBrainz-compatible servers such as Koito. Each row carries its own
-  switch, name, address, **Credentials…**, status and pending count. An
-  address edit commits when you leave the field. A custom server keeps its
+  switch, name, **Credentials…**, status and pending count. ListenBrainz and
+  Last.fm use fixed names and endpoints. Click the name or address beside a
+  pencil to edit that field on a custom server. Press `Enter` or leave the
+  field to save, or press `Esc` to cancel. A custom server keeps its
   credential and delivery history when renamed or moved. **Test** checks the
   saved credential at the current address and reports the account, a refusal
   or a missing response. A storage failure is shown in the row and in

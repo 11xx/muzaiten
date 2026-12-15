@@ -660,6 +660,15 @@ to config...** to write the settings to the layout file.
 
 ## Scrobblers and dialogs
 
+**Settings > Preferences & layout** (`Ctrl+,`) opens the Classic settings
+window. Search by category or setting name, including `take over`,
+`threshold`, or `history`. The sidebar and menu shortcuts share the same
+editors and the same runtime state. **Scrobbling** keeps **Listening
+history** and **Scrobblers** together. The built-in services show their
+fixed name. Each custom service has independent inline name and URL
+editors. See [desktop controls](controls.md#settings-worth-knowing) for
+the numeric gestures, limits and save behavior.
+
 - Failed reads in Library, Search, Files, Playlists, and History have a scoped
   **Retry** and dismiss control. Search and Semantic Search show runtime index
   status and explanations when available.
