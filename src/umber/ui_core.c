@@ -11250,7 +11250,7 @@ int mzt_scrob_threshold_seconds(const mzt_ipc_state *st) {
 }
 
 static bool scrob_threshold_editable(const mzt_ipc_state *st) {
-    if (st == NULL) {
+    if (st == NULL || st->scrobble_threshold_unsupported) {
         return false;
     }
     if (st->conn == MZT_CONN_DEMO) {
@@ -11688,6 +11688,7 @@ bool mzt_ui_handle_scrob_threshold_wheel(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *w
     }
     int cur_pct = mzt_scrob_threshold_percent(st);
     int cur_secs = mzt_scrob_threshold_seconds(st);
+    mzt_ipc_scrobble_wheel_target(ipc, &cur_pct, &cur_secs);
     int next_pct = (field == MZT_THRESH_PERCENT)
         ? thresh_clamp(cur_pct + steps, MZT_SCROB_THRESH_PCT_MIN, MZT_SCROB_THRESH_PCT_MAX)
         : cur_pct;

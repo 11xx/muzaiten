@@ -498,10 +498,8 @@ static void history(mzt_access *a, const char *p) {
             const char *val = editing ? p6_text_input_text(&pane->thresh_input)
                 : (is_pct ? format(a, "%d%%", cur_val) : format(a, "%d s", cur_val));
             const char *desc = is_pct
-                ? "Percentage of track duration before scrobbling, 1 to 100. "
-                  "Whichever comes first with seconds; tracks with unknown duration use seconds."
-                : "Seconds before scrobbling, 1 to 3600. "
-                  "Whichever comes first with percentage; also used when track duration is unknown.";
+                ? "1 to 100 percent. Tracks of unknown duration use seconds. The first threshold reached counts."
+                : "1 to 3600 seconds. Tracks of unknown duration use this value. The first threshold reached counts.";
             uint32_t tflags = (h->kind == MZT_HHIT_NONE ? 0U : (ENABLED | USH_ACCESS_EDITABLE)) |
                               (editing ? FOCUSED : 0U);
             node_with_desc(a, parent, b,

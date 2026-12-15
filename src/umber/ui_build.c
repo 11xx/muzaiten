@@ -1760,7 +1760,7 @@ static void emit_scrob_backfill_and_threshold(mzt_ui *ui, mzt_history_pane *pane
                           bf_can_reset && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b_rst),
                           outer_clip);
 
-    pane->thresh_editable = scrobblers_ready;
+    pane->thresh_editable = scrobblers_ready && ipc && !ipc->scrobble_threshold_unsupported;
     float tx = m->thresh_on_row2 ? (px + 10.0f) : (px + pw - 10.0f - m->thresh_w);
     float ty = m->thresh_on_row2 ? (list_bottom + 34.0f) : row1_y;
     gishur_box lbl_b = {tx, ty, m->lbl_w, 24.0f, gishur_attach_idx_invalid(), 0U};
@@ -1771,7 +1771,7 @@ static void emit_scrob_backfill_and_threshold(mzt_ui *ui, mzt_history_pane *pane
     gishur_box pct_b = {tx, ty, m->pct_w, 24.0f, gishur_attach_idx_invalid(), 0U};
     emit_scrob_thresh_control(ui, pane, &pct_b, MZT_THRESH_PERCENT, ID_SCROB_THRESH_PCT,
                               m->disp_pct, m->disp_pct, m->disp_secs, m->pct_unit_w,
-                              scrobblers_ready, allow_hover, outer_clip);
+                              pane->thresh_editable, allow_hover, outer_clip);
     tx += m->pct_w + 6.0f;
 
     gishur_box or_b = {tx, ty, m->or_w, 24.0f, gishur_attach_idx_invalid(), 0U};
@@ -1782,7 +1782,7 @@ static void emit_scrob_backfill_and_threshold(mzt_ui *ui, mzt_history_pane *pane
     gishur_box secs_b = {tx, ty, m->secs_w, 24.0f, gishur_attach_idx_invalid(), 0U};
     emit_scrob_thresh_control(ui, pane, &secs_b, MZT_THRESH_SECONDS, ID_SCROB_THRESH_SECS,
                               m->disp_secs, m->disp_pct, m->disp_secs, m->secs_unit_w,
-                              scrobblers_ready, allow_hover, outer_clip);
+                              pane->thresh_editable, allow_hover, outer_clip);
     tx += m->secs_w;
 
     if (m->msg_txt[0] != '\0') {

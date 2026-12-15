@@ -1866,6 +1866,7 @@ bool mzt_ipc_fetch_scrobblers(mzt_ipc *c);
 /* A null ID selects global Offline mode. */
 bool mzt_ipc_toggle_scrobbler(mzt_ipc *c, const char *id);
 bool mzt_ipc_scrobblers_set_offline(mzt_ipc *c, bool offline);
+void mzt_ipc_scrobble_wheel_target(const mzt_ipc *c, int *percent, int *seconds);
 bool mzt_ipc_scrobblers_set_threshold(mzt_ipc *c, int percent, int seconds);
 bool mzt_ipc_scrobbler_set_enabled(mzt_ipc *c, const char *id, bool enabled);
 bool mzt_ipc_scrobbler_add(mzt_ipc *c, const char *kind, const char *name,

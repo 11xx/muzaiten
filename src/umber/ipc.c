@@ -13316,6 +13316,21 @@ bool mzt_ipc_scrobblers_set_offline(mzt_ipc *c, bool offline) {
     return c && set_scrobbler_switch(c, "", offline);
 }
 
+/* Detents before the acknowledgement advance the outstanding request.
+ * A refresh from another writer supersedes the local target. */
+void mzt_ipc_scrobble_wheel_target(const mzt_ipc *c, int *percent, int *seconds) {
+    if (!c || !c->st.scrobble_threshold_pending) return;
+    for (size_t i = c->pending_count; i > 0; --i) {
+        const pending_req *pr = &c->pending[i - 1];
+        if (pr->kind != REQ_SCROBBLER_THRESHOLD || pr->toggle_superseded) continue;
+        if (pr->aux_id == c->scrobblers_authority) {
+            *percent = pr->req_offset;
+            *seconds = pr->req_limit;
+        }
+        break;
+    }
+}
+
 bool mzt_ipc_scrobblers_set_threshold(mzt_ipc *c, int percent, int seconds) {
     if (c == NULL) return false;
     if (!scrobble_threshold_valid(percent, seconds)) {

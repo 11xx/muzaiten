@@ -6278,37 +6278,18 @@ static uint64_t smoke_threshold_request(int peer, mzt_ipc *ipc, int want_pct, in
     }
     uint64_t rid = mzt_json_u64(mzt_json_get(msg, "request_id"), 0U);
     const mzt_json *args = mzt_json_get(msg, "args");
-    bool found_pct = false;
-    bool found_secs = false;
-    int got_pct = -1;
-    int got_secs = -1;
-    if (args != NULL && args->type == MZT_JSON_OBJECT && args->u.obj.len == 2U) {
-        for (size_t i = 0U; i < args->u.obj.len; ++i) {
-            const char *k = args->u.obj.entries[i].key;
-            const mzt_json *v = args->u.obj.entries[i].val;
-            if (k == NULL || v == NULL || v->type != MZT_JSON_NUMBER) {
-                continue;
-            }
-            if (strstr(k, "percent") != NULL) {
-                found_pct = true;
-                got_pct = (int)mzt_json_i64(v, -1);
-            } else if (strstr(k, "sec") != NULL) {
-                found_secs = true;
-                got_secs = (int)mzt_json_i64(v, -1);
-            }
-        }
-    }
+    bool matches = !strcmp(mzt_json_str(mzt_json_get(msg, "command"), ""), "scrobblers-set-threshold") &&
+                   args && args->type == MZT_JSON_OBJECT && args->u.obj.len == 2U &&
+                   mzt_json_i64(mzt_json_get(args, "scrobble_percent"), -1) == want_pct &&
+                   mzt_json_i64(mzt_json_get(args, "scrobble_min_secs"), -1) == want_secs;
     mzt_json_free(msg);
-    return (rid > 0U && found_pct && found_secs && got_pct == want_pct && got_secs == want_secs) ? rid : 0U;
+    return matches ? rid : 0U;
 }
 
 static bool smoke_threshold_ack(int peer, mzt_ipc *ipc, uint64_t rid, int pct, int secs) {
     char reply[512];
     char wire[4096];
-    snprintf(reply, sizeof(reply),
-             "\"ok\":true,\"scrobble_percent\":%d,\"scrobble_min_secs\":%d,"
-             "\"percent\":%d,\"seconds\":%d",
-             pct, secs, pct, secs);
+    snprintf(reply, sizeof(reply), "\"ok\":true,\"scrobble_percent\":%d,\"scrobble_min_secs\":%d", pct, secs);
     if (!smoke_reply(peer, ipc, rid, reply)) {
         return false;
     }
@@ -6550,10 +6531,8 @@ static bool smoke_threshold_drag_and_wheel(mzt_ui *ui, mzt_ipc *ipc, mzt_rendere
     pane->tabs[1].y = 0.0;
     send_wheel_ev(ui, ipc, sx0, sy0, 0.0f, 1.0f);
     rid = smoke_threshold_request(peer, ipc, 80, 301);
-    if (rid == 0U || pane->tabs[1].y != 0.0 || !smoke_threshold_ack(peer, ipc, rid, 80, 301) ||
-        !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame)) {
-        return false;
-    }
+    if (rid == 0U || pane->tabs[1].y != 0.0 || st->scrobble_min_secs != 300) return false;
+    /* Two detents may land before the first reply arrives. */
     for (int i = 0; i < 3; ++i) {
         send_wheel_ev(ui, ipc, sx0, sy0, 0.0f, 0.3f);
         if (smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) {
@@ -6561,8 +6540,9 @@ static bool smoke_threshold_drag_and_wheel(mzt_ui *ui, mzt_ipc *ipc, mzt_rendere
         }
     }
     send_wheel_ev(ui, ipc, sx0, sy0, 0.0f, 0.3f);
-    rid = smoke_threshold_request(peer, ipc, 80, 302);
-    if (rid == 0U || !smoke_threshold_ack(peer, ipc, rid, 80, 302) ||
+    uint64_t second = smoke_threshold_request(peer, ipc, 80, 302);
+    if (!second || !smoke_reply(peer, ipc, rid, "\"ok\":true,\"scrobble_percent\":80,\"scrobble_min_secs\":301") ||
+        st->scrobble_min_secs != 300 || !smoke_threshold_ack(peer, ipc, second, 80, 302) ||
         !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame)) {
         return false;
     }
