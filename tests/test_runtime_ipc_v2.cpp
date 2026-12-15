@@ -922,6 +922,7 @@ private slots:
     void scanCancelPersistsPauseResumeDiscardAndCorePendingCount();
     void libraryReadSupersessionArtworkReservationAndMpdCancel();
     void draft5EntryProvenanceMarksAnd64KiBComment();
+    void queueGeneratedProvenanceSurvivesRestartAndEmitsDraft6EntryEvidence();
     void catalogueSilentEvictionEmitsEventAndRetainsTombstone();
     void artworkSyncDwellAdmissionAndCoalescedReadyPush();
     void localArtworkChangesWakeVisibleConsumers();
@@ -7953,7 +7954,414 @@ void RuntimeIpcV2Test::draft5EntryProvenanceMarksAnd64KiBComment()
     fx.stop();
 }
 
-void RuntimeIpcV2Test::catalogueSilentEvictionEmitsEventAndRetainsTombstone()
+void RuntimeIpcV2Test::queueGeneratedProvenanceSurvivesRestartAndEmitsDraft6EntryEvidence()
+{
+    using namespace Qt::StringLiterals;
+    namespace md = muzaiten::musicdata;
+
+    RuntimeFixture fx;
+    QVERIFY2(fx.seedSlice2Core(), "Failed to seed isolated Core generation profile");
+    // Add two extra distinct-artist tracks so radio artist throttling still yields >= 3 generated picks.
+    QVERIFY(writeTaggedWav(QDir(fx.album2Dir).filePath(u"02-vernal.wav"_s),
+                           "Vernal", "Soloist Four", "Artist Gamma", "Beta Noon", "2020", "1/1",
+                           1700, 0x55, "Ambient", "Erik Satie"));
+    QVERIFY(writeTaggedWav(QDir(fx.album2Dir).filePath(u"03-equinox.wav"_s),
+                           "Equinox", "Soloist Five", "Artist Delta", "Gamma Dusk", "2021", "1/1",
+                           1750, 0x66, "Ambient", "Erik Satie"));
+    QVERIFY(fx.start());
+
+    struct EntryRecord {
+        QString act;
+        QString via;
+        QString run;
+        int count = 0;
+    };
+    const auto readMztEntriesByTitle = [](const QString &path, QHash<QString, EntryRecord> &out) -> bool {
+        const auto readRes = md::readDocumentFile(std::filesystem::path(QFile::encodeName(path).constData()), {});
+        if (readRes.carrier != md::Carrier::Mzt) return false;
+        std::ifstream in(QFile::encodeName(path).constData(), std::ios::binary);
+        if (!in.is_open()) return false;
+        QHash<QString, QString> titleByOcc;
+        QHash<QString, EntryRecord> entryByOcc;
+        md::FrameReader reader(in);
+        while (const auto frame = reader.nextFrame()) {
+            auto pending = md::ByteView(*frame);
+            while (!pending.empty()) {
+                const auto [rec, size] = md::decodeNextRecord(pending, 16 * 1024 * 1024);
+                pending = pending.subspan(size);
+                const auto &[kVal, body] = std::get<md::Value::Map>(rec.data).front();
+                const auto kind = md::recordKind(md::asText(kVal));
+                if (kind == md::RecordKind::Occurrence) {
+                    const QString occ = QString::fromStdString(std::string(md::textMember(body, "id")));
+                    const auto *disp = md::member(body, "display");
+                    const QString title = disp ? QString::fromStdString(std::string(md::textMember(*disp, "title"))) : QString{};
+                    titleByOcc.insert(occ, title);
+                } else if (kind == md::RecordKind::Evidence && md::textMember(body, "kind") == "entry/1") {
+                    const QString subj = QString::fromStdString(std::string(md::textMember(body, "subject")));
+                    const auto *val = md::member(body, "value");
+                    if (!val || md::textMember(body, "origin").empty()) return false;
+                    auto &entry = entryByOcc[subj];
+                    entry.act = QString::fromStdString(std::string(md::textMember(*val, "act")));
+                    entry.via = QString::fromStdString(std::string(md::textMember(*val, "via")));
+                    entry.run = QString::fromStdString(std::string(md::textMember(*val, "run")));
+                    ++entry.count;
+                }
+            }
+        }
+        out.clear();
+        for (auto it = titleByOcc.cbegin(); it != titleByOcc.cend(); ++it) {
+            if (entryByOcc.contains(it.key())) out.insert(it.value(), entryByOcc.value(it.key()));
+        }
+        return !titleByOcc.isEmpty();
+    };
+
+    struct QueueSectionSnapshot {
+        QHash<QString, EntryRecord> entryByTitle;
+        QSet<QString> titles;
+    };
+    const auto readMlbQueueSections = [](const QString &path, QHash<QString, QueueSectionSnapshot> &out) -> bool {
+        const auto readRes = md::readDocumentFile(std::filesystem::path(QFile::encodeName(path).constData()), {});
+        if (readRes.carrier != md::Carrier::Mlb) return false;
+        std::ifstream in(QFile::encodeName(path).constData(), std::ios::binary);
+        if (!in.is_open()) return false;
+        QHash<QString, EntryRecord> entryByOcc;
+        QHash<QString, QHash<QString, QString>> occTitlesBySection;
+        QString activeQueueSection;
+        md::FrameReader reader(in);
+        while (const auto frame = reader.nextFrame()) {
+            auto pending = md::ByteView(*frame);
+            while (!pending.empty()) {
+                const auto [rec, size] = md::decodeNextRecord(pending, 16 * 1024 * 1024);
+                pending = pending.subspan(size);
+                const auto &[kVal, body] = std::get<md::Value::Map>(rec.data).front();
+                const auto kind = md::recordKind(md::asText(kVal));
+                if (kind == md::RecordKind::Evidence && md::textMember(body, "kind") == "entry/1") {
+                    const QString subj = QString::fromStdString(std::string(md::textMember(body, "subject")));
+                    const auto *val = md::member(body, "value");
+                    if (!val || md::textMember(body, "origin").empty()) return false;
+                    auto &entry = entryByOcc[subj];
+                    entry.act = QString::fromStdString(std::string(md::textMember(*val, "act")));
+                    entry.via = QString::fromStdString(std::string(md::textMember(*val, "via")));
+                    entry.run = QString::fromStdString(std::string(md::textMember(*val, "run")));
+                    ++entry.count;
+                } else if (kind == md::RecordKind::Section) {
+                    if (md::textMember(body, "kind") == "queue") {
+                        activeQueueSection = QString::fromStdString(std::string(md::textMember(body, "name")));
+                    } else {
+                        activeQueueSection.clear();
+                    }
+                } else if (kind == md::RecordKind::Occurrence && !activeQueueSection.isEmpty()) {
+                    const QString occ = QString::fromStdString(std::string(md::textMember(body, "id")));
+                    const auto *disp = md::member(body, "display");
+                    const QString title = disp ? QString::fromStdString(std::string(md::textMember(*disp, "title"))) : QString{};
+                    occTitlesBySection[activeQueueSection].insert(occ, title);
+                }
+            }
+        }
+        out.clear();
+        for (auto secIt = occTitlesBySection.cbegin(); secIt != occTitlesBySection.cend(); ++secIt) {
+            QueueSectionSnapshot snap;
+            for (auto occIt = secIt.value().cbegin(); occIt != secIt.value().cend(); ++occIt) {
+                snap.titles.insert(occIt.value());
+                if (entryByOcc.contains(occIt.key())) {
+                    snap.entryByTitle.insert(occIt.value(), entryByOcc.value(occIt.key()));
+                }
+            }
+            out.insert(secIt.key(), snap);
+        }
+        return !out.isEmpty();
+    };
+
+    QString plCoreId;
+    QString manualOccId;
+    QString manualTitle;
+    QStringList genOccIds;
+    QStringList genTitles;
+    QString initialRunId;
+    {
+        JsonIpcClient c;
+        QVERIFY(c.connectTo(fx.socketPath));
+        QVERIFY(c.request(u"hello"_s, {{u"client_id"_s, u"prov-client"_s}, {u"access_tier"_s, u"admin"_s}})
+                    .value(u"ok"_s).toBool());
+        QVERIFY(c.request(u"library-scan-start"_s).value(u"ok"_s).toBool());
+        QVERIFY2(QTest::qWaitFor([&] {
+            const QJsonObject st = c.request(u"library-scan-status"_s);
+            return st.value(u"ok"_s).toBool() && !st.value(u"running"_s).toBool() && st.value(u"last_outcome"_s).isObject();
+        }, 15000), "Core scan did not finish in time");
+
+        const QJsonObject created = c.request(u"playlist-create"_s, {
+            {u"name"_s, u"Seed Playlist"_s},
+            {u"paths"_s, QJsonArray{fx.track1Path}},
+        });
+        QVERIFY2(created.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(created).toJson(QJsonDocument::Compact)));
+        plCoreId = created.value(u"core_id"_s).toString();
+        QVERIFY(!plCoreId.isEmpty());
+
+        QVERIFY(c.request(u"queue-playlist-sync"_s, {
+            {u"direction"_s, u"playlist_to_queue"_s},
+            {u"core_id"_s, plCoreId},
+        }).value(u"ok"_s).toBool());
+
+        QVERIFY(c.request(u"queue-load-more"_s).value(u"ok"_s).toBool());
+        QVERIFY(QTest::qWaitFor([&] {
+            const auto st = c.request(u"status"_s);
+            return !st.value(u"dynamic_queue_loading"_s).toBool()
+                && st.value(u"queue"_s).toObject().value(u"count"_s).toInt() >= 4;
+        }, 10000));
+
+        const QJsonObject qAfter = c.request(u"queue"_s);
+        initialRunId = qAfter.value(u"queue_autoplay_run"_s).toString();
+        QVERIFY(!initialRunId.isEmpty());
+        for (const auto &v : qAfter.value(u"tracks"_s).toArray()) {
+            const auto obj = v.toObject();
+            const QString occ = obj.value(u"occurrence_id"_s).toString();
+            const QString title = obj.value(u"title"_s).toString();
+            if (obj.value(u"is_generated"_s).toBool()) {
+                genOccIds.append(occ);
+                genTitles.append(title);
+            } else if (manualOccId.isEmpty()) {
+                manualOccId = occ;
+                manualTitle = title;
+            }
+        }
+        QVERIFY(!manualOccId.isEmpty());
+        QVERIFY(genOccIds.size() >= 3);
+    }
+
+    // Stop cleanly so Core current queue and queue.ephemeral flush to disk.
+    fx.stop();
+
+    const QString stateDbPath = QDir(fx.stateDir).filePath(u"state.sqlite"_s);
+    const QString runA = QString::fromStdString(md::TypeId::mint("run").format());
+    const QString runB = QString::fromStdString(md::TypeId::mint("run").format());
+    QVERIFY(runA != runB);
+    const QString deadOcc = QString::fromStdString(md::TypeId::mint("occurrence").format());
+    QString queueKey;
+    {
+        SettingsStore state(stateDbPath);
+        QVERIFY(state.isOpen());
+        const QJsonObject saved = QJsonDocument::fromJson(state.setting(u"queue.ephemeral"_s).toUtf8()).object();
+        queueKey = saved.value(u"key"_s).toString();
+        QVERIFY(!queueKey.isEmpty());
+        const QJsonObject savedProv = saved.value(u"generated_provenance"_s).toObject();
+        QCOMPARE(savedProv.size(), genOccIds.size());
+        QVERIFY(!savedProv.contains(manualOccId));
+        for (const QString &occ : genOccIds) {
+            QCOMPARE(savedProv.value(occ).toObject().value(u"via"_s).toString(), u"autoplay"_s);
+            QCOMPARE(savedProv.value(occ).toObject().value(u"run"_s).toString(), initialRunId);
+        }
+
+        // Seed a two-run + malformed + manual-row + dead-ID queue.ephemeral before restart.
+        QJsonArray idsArr, genArr;
+        for (const QString &occ : genOccIds) {
+            idsArr.append(occ);
+            genArr.append(occ);
+        }
+        idsArr.append(deadOcc);
+        genArr.append(deadOcc);
+
+        QJsonObject provObj{
+            {genOccIds.at(0), QJsonObject{{u"via"_s, u"radio"_s}, {u"run"_s, runA}}},
+            {genOccIds.at(1), QJsonObject{{u"via"_s, u"autoplay"_s}, {u"run"_s, runB}}},
+            {genOccIds.at(2), QJsonObject{{u"via"_s, u"BAD VIA!"_s}, {u"run"_s, u"playlist_00000000000000000000000001"_s}}},
+            {manualOccId, QJsonObject{{u"via"_s, u"radio"_s}, {u"run"_s, runA}}},
+            {deadOcc, QJsonObject{{u"via"_s, u"radio"_s}, {u"run"_s, runA}}},
+        };
+        const QJsonObject edited{
+            {u"key"_s, queueKey},
+            {u"ids"_s, idsArr},
+            {u"generated"_s, genArr},
+            {u"generated_provenance"_s, provObj},
+            {u"autoplay_run"_s, runB},
+            {u"autoplay_via"_s, u"autoplay"_s},
+        };
+        QVERIFY(state.setSetting(u"queue.ephemeral"_s, QString::fromUtf8(QJsonDocument(edited).toJson(QJsonDocument::Compact))));
+    }
+
+    // Restart runtime and verify per-occurrence provenance survives into both Saved Queue (act:generated)
+    // and Forked Playlist (act:listener) exports under strict Draft 6 validation.
+    QVERIFY(fx.start());
+    {
+        JsonIpcClient c;
+        QVERIFY(c.connectTo(fx.socketPath));
+        QVERIFY(c.request(u"hello"_s, {{u"client_id"_s, u"prov-restart"_s}, {u"access_tier"_s, u"admin"_s}})
+                    .value(u"ok"_s).toBool());
+
+        const QJsonObject qRestored = c.request(u"queue"_s);
+        QCOMPARE(qRestored.value(u"queue_autoplay_run"_s).toString(), runB);
+        for (const auto &v : qRestored.value(u"tracks"_s).toArray()) {
+            const auto obj = v.toObject();
+            const QString occ = obj.value(u"occurrence_id"_s).toString();
+            if (occ == manualOccId) QVERIFY(!obj.value(u"is_generated"_s).toBool());
+            else if (genOccIds.contains(occ)) QVERIFY(obj.value(u"is_generated"_s).toBool());
+        }
+
+        // Eligibility unchanged: default diff still excludes generated detours.
+        const QJsonObject defaultDiff = c.request(u"queue-playlist-diff"_s);
+        QVERIFY(defaultDiff.value(u"ok"_s).toBool());
+        QCOMPARE(defaultDiff.value(u"has_diff"_s).toBool(), false);
+
+        // Save named queue (act:generated) and verify MLB export.
+        QVERIFY(c.request(u"queue-snapshot-save-as"_s, {{u"name"_s, u"Saved Two Runs"_s}}).value(u"ok"_s).toBool());
+        QVERIFY(QTest::qWaitFor([&] {
+            const auto snaps = c.request(u"queue-snapshots-list"_s);
+            for (const auto &v : snaps.value(u"saved"_s).toArray()) {
+                if (v.toObject().value(u"name"_s).toString() == u"Saved Two Runs"_s) return true;
+            }
+            return false;
+        }, 10000));
+
+        const QString mlbPath = QDir(fx.tempDir.path()).filePath(u"queues-two-runs.mlb"_s);
+        const QJsonObject mlbExport = c.request(u"portable-export"_s, {
+            {u"store_generation"_s, fx.coreGeneration},
+            {u"format"_s, u"mlb"_s},
+            {u"file"_s, mlbPath},
+        });
+        QVERIFY2(mlbExport.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(mlbExport).toJson(QJsonDocument::Compact)));
+        QHash<QString, QueueSectionSnapshot> queueSections;
+        QVERIFY(readMlbQueueSections(mlbPath, queueSections));
+        QVERIFY(queueSections.contains(u"Queue"_s));
+        QVERIFY(queueSections.contains(u"Saved Two Runs"_s));
+
+        // Current Queue persisted on initial run: generated occurrences carry act:generated, manual carries none.
+        const auto &currentQueue = queueSections[u"Queue"_s];
+        QVERIFY(!currentQueue.entryByTitle.contains(manualTitle));
+        QCOMPARE(currentQueue.entryByTitle.value(genTitles.at(0)).act, u"generated"_s);
+        QCOMPARE(currentQueue.entryByTitle.value(genTitles.at(0)).via, u"autoplay"_s);
+        QCOMPARE(currentQueue.entryByTitle.value(genTitles.at(0)).run, initialRunId);
+        QCOMPARE(currentQueue.entryByTitle.value(genTitles.at(0)).count, 1);
+
+        // Saved Two Runs queue carries individual per-occurrence act:generated evidence after restart.
+        const auto &savedQueue = queueSections[u"Saved Two Runs"_s];
+        QVERIFY(!savedQueue.entryByTitle.contains(manualTitle));
+        QCOMPARE(savedQueue.entryByTitle.value(genTitles.at(0)).act, u"generated"_s);
+        QCOMPARE(savedQueue.entryByTitle.value(genTitles.at(0)).via, u"radio"_s);
+        QCOMPARE(savedQueue.entryByTitle.value(genTitles.at(0)).run, runA);
+        QCOMPARE(savedQueue.entryByTitle.value(genTitles.at(1)).act, u"generated"_s);
+        QCOMPARE(savedQueue.entryByTitle.value(genTitles.at(1)).via, u"autoplay"_s);
+        QCOMPARE(savedQueue.entryByTitle.value(genTitles.at(1)).run, runB);
+        QCOMPARE(savedQueue.entryByTitle.value(genTitles.at(2)).act, u"generated"_s);
+        QCOMPARE(savedQueue.entryByTitle.value(genTitles.at(2)).via, QString{});
+        QCOMPARE(savedQueue.entryByTitle.value(genTitles.at(2)).run, QString{});
+
+        // Opt-in fork to playlist (act:listener) preserves distinct runs, omits malformed via/run, never labels manual.
+        const QJsonObject optInDiff = c.request(u"queue-playlist-diff"_s, {{u"include_ephemeral"_s, true}});
+        QVERIFY(optInDiff.value(u"ok"_s).toBool());
+        const QString diffToken = optInDiff.value(u"diff_token"_s).toString();
+        QVERIFY(!diffToken.isEmpty());
+        QVERIFY(c.request(u"queue-playlist-edit-diff"_s, {
+            {u"action"_s, u"fork"_s},
+            {u"name"_s, u"Forked Two Runs"_s},
+            {u"include_ephemeral"_s, true},
+            {u"diff_token"_s, diffToken},
+        }).value(u"ok"_s).toBool());
+
+        QString forkedCoreId;
+        QVERIFY(QTest::qWaitFor([&] {
+            const auto pls = c.request(u"playlists-list"_s);
+            for (const auto &v : pls.value(u"playlists"_s).toArray()) {
+                const auto obj = v.toObject();
+                if (obj.value(u"name"_s).toString() == u"Forked Two Runs"_s) {
+                    forkedCoreId = obj.value(u"core_id"_s).toString();
+                    return !forkedCoreId.isEmpty();
+                }
+            }
+            return false;
+        }, 10000));
+
+        const QString mztPath = QDir(fx.tempDir.path()).filePath(u"forked-two-runs.mzt"_s);
+        QVERIFY(c.request(u"portable-export"_s, {
+            {u"store_generation"_s, fx.coreGeneration},
+            {u"format"_s, u"mzt"_s},
+            {u"selection"_s, forkedCoreId},
+            {u"file"_s, mztPath},
+        }).value(u"ok"_s).toBool());
+
+        QHash<QString, EntryRecord> entries;
+        QVERIFY(readMztEntriesByTitle(mztPath, entries));
+        QCOMPARE(entries.value(manualTitle).act, u"listener"_s);
+        QCOMPARE(entries.value(manualTitle).via, QString{});
+        QCOMPARE(entries.value(manualTitle).run, QString{});
+        QCOMPARE(entries.value(genTitles.at(0)).act, u"listener"_s);
+        QCOMPARE(entries.value(genTitles.at(0)).via, u"radio"_s);
+        QCOMPARE(entries.value(genTitles.at(0)).run, runA);
+        QCOMPARE(entries.value(genTitles.at(1)).act, u"listener"_s);
+        QCOMPARE(entries.value(genTitles.at(1)).via, u"autoplay"_s);
+        QCOMPARE(entries.value(genTitles.at(1)).run, runB);
+        QCOMPARE(entries.value(genTitles.at(2)).act, u"listener"_s);
+        QCOMPARE(entries.value(genTitles.at(2)).via, QString{});
+        QCOMPARE(entries.value(genTitles.at(2)).run, QString{});
+    }
+    fx.stop();
+
+    // Legacy settings fallback: queue.ephemeral with autoplay_run/autoplay_via only (no generated_provenance).
+    const QString legacyRun = QString::fromStdString(md::TypeId::mint("run").format());
+    {
+        SettingsStore state(stateDbPath);
+        QVERIFY(state.isOpen());
+        QJsonArray idsArr;
+        for (const QString &occ : genOccIds) idsArr.append(occ);
+        const QJsonObject legacy{
+            {u"key"_s, queueKey},
+            {u"ids"_s, idsArr},
+            {u"generated"_s, idsArr},
+            {u"autoplay_run"_s, legacyRun},
+            {u"autoplay_via"_s, u"radio"_s},
+        };
+        QVERIFY(state.setSetting(u"queue.ephemeral"_s, QString::fromUtf8(QJsonDocument(legacy).toJson(QJsonDocument::Compact))));
+    }
+
+    QVERIFY(fx.start());
+    {
+        JsonIpcClient c;
+        QVERIFY(c.connectTo(fx.socketPath));
+        QVERIFY(c.request(u"hello"_s, {{u"client_id"_s, u"prov-legacy"_s}, {u"access_tier"_s, u"admin"_s}})
+                    .value(u"ok"_s).toBool());
+        QCOMPARE(c.request(u"queue"_s).value(u"queue_autoplay_run"_s).toString(), legacyRun);
+
+        const QJsonObject optInDiff = c.request(u"queue-playlist-diff"_s, {{u"include_ephemeral"_s, true}});
+        QVERIFY(optInDiff.value(u"ok"_s).toBool());
+        QVERIFY(c.request(u"queue-playlist-edit-diff"_s, {
+            {u"action"_s, u"fork"_s},
+            {u"name"_s, u"Forked Legacy Run"_s},
+            {u"include_ephemeral"_s, true},
+            {u"diff_token"_s, optInDiff.value(u"diff_token"_s).toString()},
+        }).value(u"ok"_s).toBool());
+
+        QString legacyCoreId;
+        QVERIFY(QTest::qWaitFor([&] {
+            const auto pls = c.request(u"playlists-list"_s);
+            for (const auto &v : pls.value(u"playlists"_s).toArray()) {
+                const auto obj = v.toObject();
+                if (obj.value(u"name"_s).toString() == u"Forked Legacy Run"_s) {
+                    legacyCoreId = obj.value(u"core_id"_s).toString();
+                    return !legacyCoreId.isEmpty();
+                }
+            }
+            return false;
+        }, 10000));
+
+        const QString legacyMzt = QDir(fx.tempDir.path()).filePath(u"forked-legacy.mzt"_s);
+        QVERIFY(c.request(u"portable-export"_s, {
+            {u"store_generation"_s, fx.coreGeneration},
+            {u"format"_s, u"mzt"_s},
+            {u"selection"_s, legacyCoreId},
+            {u"file"_s, legacyMzt},
+        }).value(u"ok"_s).toBool());
+
+        QHash<QString, EntryRecord> entries;
+        QVERIFY(readMztEntriesByTitle(legacyMzt, entries));
+        QCOMPARE(entries.value(manualTitle).act, u"listener"_s);
+        QCOMPARE(entries.value(manualTitle).via, QString{});
+        QCOMPARE(entries.value(manualTitle).run, QString{});
+        for (const QString &title : genTitles) {
+            QCOMPARE(entries.value(title).act, u"listener"_s);
+            QCOMPARE(entries.value(title).via, u"radio"_s);
+            QCOMPARE(entries.value(title).run, legacyRun);
+        }
+    }
+    fx.stop();
+}
 {
     using namespace Qt::StringLiterals;
     RuntimeFixture fx;
