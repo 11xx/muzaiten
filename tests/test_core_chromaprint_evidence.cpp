@@ -1520,6 +1520,7 @@ void CoreChromaprintEvidenceTest::draft6ArtworkIndexBatchAndResolution()
         sqlite3 *raw = nullptr;
         QCOMPARE(sqlite3_open(coreDb.toUtf8().constData(), &raw), SQLITE_OK);
         QVERIFY(sqlite3_exec(raw,
+            "DROP TABLE IF EXISTS ops_retired_listing_owner;"
             "DROP TABLE IF EXISTS ops_observation_identity_conversion;"
             "DROP TABLE IF EXISTS ops_observation_identity_v29_retired;"
             "DROP TABLE ops_artwork_index; PRAGMA user_version=32;", nullptr, nullptr, nullptr) == SQLITE_OK);
@@ -1625,6 +1626,7 @@ void CoreChromaprintEvidenceTest::artworkDraft5LegacyMigrationAndCheckpointRound
         const QScopeGuard closeSql([&] { sqlite3_close(sql); });
         QCOMPARE(sqlite3_exec(sql,
             "PRAGMA foreign_keys=ON;"
+            "DROP TABLE IF EXISTS ops_retired_listing_owner;"
             "DROP TABLE IF EXISTS ops_observation_identity_conversion;"
             "DROP TABLE IF EXISTS ops_observation_identity_v29_retired;"
             "DROP TABLE ops_artwork_index; PRAGMA user_version=32;",

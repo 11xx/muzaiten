@@ -9696,6 +9696,7 @@ def draft4_stored_headers_migration_and_checkpoint_advance(root):
                     "UPDATE ops_portable_proposal SET header=? WHERE playlist_rid=? AND digest=?",
                     (encode_cbor_value(hdr), rid, dig),
                 )
+            db.execute("DROP TABLE IF EXISTS ops_retired_listing_owner")
             db.execute("DROP TABLE IF EXISTS ops_observation_identity_conversion")
             db.execute("DROP TABLE IF EXISTS ops_observation_identity_v29_retired")
             db.execute("DROP TABLE IF EXISTS ops_artwork_index")

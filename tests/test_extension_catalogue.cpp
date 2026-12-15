@@ -7894,6 +7894,7 @@ for raw in sys.stdin:
             "DROP TRIGGER IF EXISTS ops_file_summary_pending_summary_ins;"
             "DROP TRIGGER IF EXISTS ops_file_summary_pending_summary_upd;"
             "DROP TRIGGER IF EXISTS ops_file_summary_pending_summary_del;"
+            "DROP TABLE IF EXISTS ops_retired_listing_owner;"
             "DROP TABLE IF EXISTS ops_observation_identity_conversion;"
             "DROP TABLE IF EXISTS ops_observation_identity_v29_retired;"
             "DROP TABLE IF EXISTS ops_file_summary_pending;"

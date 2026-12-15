@@ -46,7 +46,7 @@ def state(directory, core_version, history_version=9):
                       "ops_portable_meaning", "ops_genre_settings", "ops_queue_occurrence_hint", "ops_adhoc_file",
                       "ops_adhoc_content", "ops_chromaprint_index", "ops_chromaprint_band", "ops_file_summary",
                       "ops_file_summary_pending", "ops_local_credit_artist", "ops_artwork_index",
-                      "ops_observation_identity_v29_retired", "ops_observation_identity_conversion"}
+                      "ops_observation_identity_v29_retired", "ops_retired_listing_owner", "ops_observation_identity_conversion"}
             assert names & added == (added if version == 34 else set())
             if version == 34:
                 assert all(db.execute(f'SELECT count(*) FROM "{name}"').fetchone() == (0,) for name in added)

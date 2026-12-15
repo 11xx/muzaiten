@@ -3376,6 +3376,15 @@ CoreCommandOutcome executeExtensionObservationConversion(
     }
     for (const auto &del : plan.coordDeletes) {
         checkCancelled(cancelled);
+        // A bound occurrence still needs the original owner after conversion.
+        // Keep only the owner proof, never a second active lookup coordinate.
+        if (del.scope == 1 && del.recordKind == "listing") {
+            write(db, R"(INSERT OR IGNORE INTO ops_retired_listing_owner
+                SELECT public_id,extension,account FROM ops_observation_identity
+                WHERE scope=1 AND extension=?1 AND account=?2 AND service=?3 AND item=?4
+                  AND opaque_key=?5 AND record_kind='listing' AND public_id=?6)",
+                del.extension, del.account, del.service, del.item, del.opaqueKey, del.publicId);
+        }
         Query stmt(db, R"(DELETE FROM ops_observation_identity
             WHERE scope=?1 AND extension=?2 AND account=?3 AND service=?4 AND item=?5
               AND opaque_key=?6 AND record_kind=?7)",

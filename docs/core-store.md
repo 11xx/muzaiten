@@ -150,6 +150,12 @@ never establish equivalence.
   revive withdrawn links, while explicit match confirmation can re-accept
   both edges unless a negative (`rejected`) or `disputed` head stands.
 
+Core schema 34 retains a private listing's observed owner when conversion
+retires its lookup coordinate. This proof can authorize an existing binding
+only when the listing body and active account agree. It cannot supply a new
+observation lookup. Missing or contradictory ownership keeps the row
+unavailable.
+
 The store indexes each revision by its original key. An unheld parent is
 pending. A late parent updates all keys that referred to it. Cross-key and
 same-key cycle edges stay held as void claims, with ordered

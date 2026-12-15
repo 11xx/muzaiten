@@ -1136,6 +1136,7 @@ private slots:
         // Downgrade to exact v29 layout with all three collision groups, then upgrade cleanly to v34.
         const QString dbFile = pair.corePath->filePath();
         const QString v29Sql = QStringLiteral(
+            "DROP TABLE IF EXISTS ops_retired_listing_owner;"
             "DROP TABLE IF EXISTS ops_observation_identity_conversion;"
             "DROP TABLE IF EXISTS ops_observation_identity_v29_retired;"
             "DROP TABLE IF EXISTS ops_artwork_index;"
@@ -1290,6 +1291,7 @@ private slots:
 
         const QString dbFile = pair.corePath->filePath();
         const QString v29Sql = QStringLiteral(
+            "DROP TABLE IF EXISTS ops_retired_listing_owner;"
             "DROP TABLE IF EXISTS ops_observation_identity_conversion;"
             "DROP TABLE IF EXISTS ops_observation_identity_v29_retired;"
             "DROP TABLE IF EXISTS ops_artwork_index;"
@@ -1996,14 +1998,20 @@ private slots:
             MediaRef{u"org.muzaiten.ytm"_s, QString::fromStdString(key1)}, {});
         QVERIFY(after1.found());
         QCOMPARE(after1.scope, std::optional<ExtensionCatalogue::ObservationScope>(ExtensionCatalogue::ObservationScope::Public));
-        QCOMPARE(after1.recordingId, rec1_media);
+        // The active coordinate names the chosen survivor. Listing reads
+        // return the canonical representative of its accepted aliases.
+        const auto group1 = store->canonical(domain::AliasRelation::SameAs, rec1_media);
+        QVERIFY(group1);
+        QCOMPARE(after1.recordingId, group1->canonical);
         QCOMPARE(after1.pairConflict, false);
 
         const auto after2 = resolveExtensionObservation(*store, *routing,
             MediaRef{u"org.muzaiten.ytm"_s, QString::fromStdString(key2)}, {});
         QVERIFY(after2.found());
         QCOMPARE(after2.scope, std::optional<ExtensionCatalogue::ObservationScope>(ExtensionCatalogue::ObservationScope::Public));
-        QCOMPARE(after2.recordingId, rec2_media);
+        const auto group2 = store->canonical(domain::AliasRelation::SameAs, rec2_media);
+        QVERIFY(group2);
+        QCOMPARE(after2.recordingId, group2->canonical);
         QCOMPARE(after2.pairConflict, false);
 
         // Both concurrent ratings/preferences and history_listen survive via same-as.
@@ -2239,6 +2247,7 @@ private slots:
 
             const QString dbFile = pair.corePath->filePath();
             runSql(dbFile, QStringLiteral(
+                "DROP TABLE IF EXISTS ops_retired_listing_owner;"
                 "DROP TABLE IF EXISTS ops_observation_identity_conversion;"
                 "DROP TABLE IF EXISTS ops_observation_identity_v29_retired;"
                 "DROP TABLE IF EXISTS ops_artwork_index;"
@@ -2416,7 +2425,7 @@ private slots:
             for (const auto &r : {recOld, recPub, recFix})
                 batch.records.push_back({md::RecordKind::Recording, encodeAnchor(r)});
             batch.records.push_back({md::RecordKind::Listing, encodeListing(lstOld, "org.muzaiten.ytm", vid, "account", "org.muzaiten.ytm/media/recording/recording")});
-            batch.records.push_back({md::RecordKind::Listing, encodeListing(lstPubYt, "youtube", vid, "public")});
+            batch.records.push_back({md::RecordKind::Listing, encodeListing(lstPubYt, "youtube-music", vid, "public")});
             batch.records.push_back({md::RecordKind::Listing, encodeListing(lstFix, "example.fixture", "fx-9", "account", "example.fixture/conn-1/recording/recording")});
             batch.records.push_back({md::RecordKind::Link, encodeLink(md::TypeId::mint("link").format(), pair.writerOrigin, nowMs, lstOld, "listing-of", recOld, "accepted")});
             batch.records.push_back({md::RecordKind::Link, encodeLink(md::TypeId::mint("link").format(), pair.writerOrigin, nowMs, lstPubYt, "listing-of", recPub, "accepted")});
@@ -2588,8 +2597,6 @@ private slots:
         }
     }
 
-    // Read-boundary witness: unbound occurrences route to lst_PUB via recording same-as,
-    // while bound_to=lst_OLD public-alias collapse awaits read-boundary listing alias collapse.
     void convertedAliasesPreserveBoundAccountOwnership()
     {
         IsolatedPair pair;
@@ -2661,6 +2668,9 @@ private slots:
             const auto canonLst = store->canonical(domain::AliasRelation::SameAs, lstOld);
             QVERIFY(canonLst);
             QCOMPARE(canonLst->canonical, lstPub);
+            const auto retainedOwner = store->listingObservationOwner(lstOld);
+            QVERIFY(retainedOwner && *retainedOwner);
+            QCOMPARE((*retainedOwner)->account, std::string("conn-1"));
         }
 
         // Verify unbound occurrence routes through lstPub via LibraryReader without any account connection.
@@ -2757,6 +2767,7 @@ private slots:
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','listing','%3');"
             "INSERT INTO ops_observation_identity_v29 VALUES('org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1',1,'recording','%2');"
             "INSERT INTO ops_observation_identity_v29 VALUES('org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1',1,'listing','%3');"
+            "DROP TABLE ops_retired_listing_owner;"
             "DROP TABLE ops_observation_identity_conversion;"
             "DROP TABLE ops_observation_identity_v29_retired;"
             "PRAGMA user_version = 33;"
@@ -3654,7 +3665,7 @@ for raw in sys.stdin:
         QVERIFY(writeManifest(extDir, u"org.muzaiten.ytm"_s, ytmManifestServiceFields()));
 
         const std::int64_t nowMs = 1796241100000LL;
-        const std::string keyVid = "ProjPubV01";
+        const std::string keyVid = "ProjPubV001";
         const std::string recPub = md::TypeId::mint("recording").format();
         const std::string lstPubTarget = md::TypeId::mint("listing").format();
         const std::string recAcct = md::TypeId::mint("recording").format();

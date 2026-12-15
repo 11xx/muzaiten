@@ -429,6 +429,7 @@ def test_private_derived_privacy(directory):
             with sqlite3.connect(core_db) as db:
                 with db:
                     db.execute("UPDATE link SET private_rid=NULL")
+                    db.execute("DROP TABLE IF EXISTS ops_retired_listing_owner")
                     db.execute("DROP TABLE IF EXISTS ops_observation_identity_conversion")
                     db.execute("DROP TABLE IF EXISTS ops_observation_identity_v29_retired")
                     db.execute("DROP TABLE IF EXISTS ops_local_credit_artist")

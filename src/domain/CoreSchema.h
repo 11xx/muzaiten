@@ -42,6 +42,12 @@ inline constexpr int observationRetirementSchemaVersion = 34;
 inline constexpr int schemaVersion = observationRetirementSchemaVersion;
 
 inline constexpr const char *observationRetirementSchema[] = {
+    R"(CREATE TABLE ops_retired_listing_owner(
+        public_id TEXT NOT NULL COLLATE BINARY,
+        extension TEXT NOT NULL COLLATE BINARY,
+        account TEXT NOT NULL COLLATE BINARY,
+        PRIMARY KEY(public_id,extension,account)
+    ) WITHOUT ROWID)",
     R"(CREATE TABLE ops_observation_identity_v29_retired(
         extension TEXT NOT NULL COLLATE BINARY,
         account TEXT NOT NULL COLLATE BINARY,

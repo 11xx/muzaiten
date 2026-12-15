@@ -37,6 +37,7 @@ FILE_SUMMARY_PENDING_TRIGGERS = (
 
 
 def drop_v31_file_summary_pending(db):
+    db.execute("DROP TABLE IF EXISTS ops_retired_listing_owner")
     db.execute("DROP TABLE IF EXISTS ops_observation_identity_conversion")
     db.execute("DROP TABLE IF EXISTS ops_observation_identity_v29_retired")
     db.execute("DROP TABLE IF EXISTS ops_artwork_index")
@@ -156,15 +157,17 @@ def snapshot(directory, core_version, *, history_version=9, ignore_catalogue=Fal
                 assert (set(FILE_SUMMARY_PENDING_TRIGGERS).issubset(triggers)) == (version >= 31)
                 assert ("ops_artwork_index" in installed) == (version >= 33)
                 assert ("ops_observation_identity_v29_retired" in installed) == (version >= 34)
+                assert ("ops_retired_listing_owner" in installed) == (version >= 34)
                 assert ("ops_observation_identity_conversion" in installed) == (version >= 34)
                 if version >= 34:
                     assert db.execute("SELECT * FROM ops_observation_identity_v29_retired").fetchall() == []
+                    assert db.execute("SELECT * FROM ops_retired_listing_owner").fetchall() == []
                     assert db.execute("SELECT * FROM ops_observation_identity_conversion").fetchall() == []
             tables = installed - {"ops_queue_doc", "ops_queue_occurrence_hint", "ops_file_locator", "ops_adhoc_file",
                                   "ops_adhoc_content", "ops_chromaprint_index", "ops_chromaprint_band", "ops_file_summary",
                                   "ops_file_summary_pending", "ops_artwork_index",
                                   "ops_local_credit_artist", "ops_observation_identity_v29",
-                                  "ops_observation_identity_v29_retired", "ops_observation_identity_conversion",
+                                  "ops_observation_identity_v29_retired", "ops_retired_listing_owner", "ops_observation_identity_conversion",
                                   "ops_binding_audio_proof", "ops_binding_content_match_policy", "ops_binding_content_work",
                                   "history_timeline", "history_recovery_occurrence", "history_count_edit_origin",
                                   "ops_portable_proposal_carrier", "ops_genre_settings"} - MPD_TABLES - set(PORTABLE_TABLES + PROVENANCE_TABLES)
@@ -367,6 +370,7 @@ with TemporaryDirectory(prefix="mzt-catalogue-migration-") as scratch:
         assert db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ops_observation_by_id'").fetchone()
         assert db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_local_credit_artist'").fetchone()
         assert db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_observation_identity_v29_retired'").fetchone()
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_retired_listing_owner'").fetchone()
         assert db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_observation_identity_conversion'").fetchone()
     print("Core 29 to 34 migrated observation coordinates and preserved rows and witnesses")
 
@@ -388,6 +392,7 @@ with TemporaryDirectory(prefix="mzt-catalogue-migration-") as scratch:
 
     # Schema 33 -> 34 upgrade creates ops_observation_identity_v29_retired and ops_observation_identity_conversion.
     with closing(sqlite3.connect(core)) as db, db:
+        db.execute("DROP TABLE IF EXISTS ops_retired_listing_owner")
         db.execute("DROP TABLE IF EXISTS ops_observation_identity_conversion")
         db.execute("DROP TABLE IF EXISTS ops_observation_identity_v29_retired")
         db.execute("PRAGMA user_version=33")
@@ -399,6 +404,7 @@ with TemporaryDirectory(prefix="mzt-catalogue-migration-") as scratch:
     assert snapshot(directory, 34, include_playlists=True) == before
     with closing(sqlite3.connect(f"{core.as_uri()}?mode=ro", uri=True)) as db:
         assert db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_observation_identity_v29_retired'").fetchone()
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_retired_listing_owner'").fetchone()
         assert db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_observation_identity_conversion'").fetchone()
     print("Core 33 to 34 created v29 retirement and conversion state tables, preserving rows and witnesses")
 

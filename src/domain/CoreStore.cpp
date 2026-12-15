@@ -6306,6 +6306,10 @@ bool listingOwnedBy(const Database &db, std::string_view extension, std::string_
         Query legacy(db, R"(SELECT extension,account FROM ops_observation_identity_v29
             WHERE public_id=?1 AND record_kind='listing')", listing);
         if (!verifyRows(legacy)) return false;
+        if (version >= observationRetirementSchemaVersion) {
+            Query retired(db, "SELECT extension,account FROM ops_retired_listing_owner WHERE public_id=?1", listing);
+            if (!verifyRows(retired)) return false;
+        }
     } else if (version >= observationSchemaVersion) {
         Query obs(db, R"(SELECT extension,account FROM ops_observation_identity
             WHERE public_id=?1 AND record_kind='listing')", listing);
@@ -6342,6 +6346,12 @@ std::optional<ListingObservationOwner> readListingObservationOwner(
             WHERE public_id=?1 AND record_kind='listing')", listing);
         while (legacy.next()) {
             if (!merge(legacy.text(0), legacy.text(1))) return std::nullopt;
+        }
+        if (version >= observationRetirementSchemaVersion) {
+            Query retired(db, "SELECT extension,account FROM ops_retired_listing_owner WHERE public_id=?1", listing);
+            while (retired.next()) {
+                if (!merge(retired.text(0), retired.text(1))) return std::nullopt;
+            }
         }
         return found;
     }
