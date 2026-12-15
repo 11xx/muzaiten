@@ -1882,8 +1882,8 @@ void ExtensionLeasesReportingTest::selectedHistoryRecoversCommittedSessionCorrel
 
     const auto historyFile = selectedDatabase(stores.profile(), generation, u"history.sqlite"_s);
     const auto acceptedHistory = historyFile + u".accepted"_s;
-    const auto priorWitness = readRawFile(acceptedHistory);
-    QVERIFY(!priorWitness.isEmpty());
+    QByteArray priorWitness;
+    QVERIFY(!readRawFile(acceptedHistory).isEmpty());
     const auto stageCount = u"SELECT count(*) FROM scrobble_meta WHERE key LIKE 'session-listen/%'"_s;
     const auto pendingCount = u"SELECT count(*) FROM history_runtime WHERE kind='native-listen-association'"_s;
     const auto mappingCount = u"SELECT count(*) FROM session_listens"_s;
@@ -1919,6 +1919,11 @@ void ExtensionLeasesReportingTest::selectedHistoryRecoversCommittedSessionCorrel
         QVERIFY(!playbackSession.isEmpty() && !connection.isEmpty());
 
         QVERIFY(witness.block());
+        // Startup and playback can commit before the fault. Compare with the
+        // exact accepted witness that the fault displaced, before the listen.
+        priorWitness = readRawFile(acceptedHistory + u".saved"_s);
+        QVERIFY(!priorWitness.isEmpty());
+        QCOMPARE(outboxQuery(historyFile, u"SELECT count(*) FROM ops_command WHERE kind='native-listen'"_s).toInt(), 0);
         QSignalSpy notices(app, &AppCore::notice);
         emit app->listenTracker()->listenReached(app->player()->currentTrack(), 1700000100);
         QTRY_VERIFY(std::ranges::any_of(notices, [](const auto &args) {
