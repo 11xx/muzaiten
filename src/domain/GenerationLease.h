@@ -11,6 +11,7 @@ namespace detail {
 class GenerationLease {
 public:
     static std::shared_ptr<GenerationLease> acquire(const CorePath &path, bool initialize);
+    static bool isLocked(const CorePath &path);
     ~GenerationLease();
     bool covers(const CorePath &path) const;
     void publishReaders();

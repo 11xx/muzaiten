@@ -126,6 +126,15 @@ add_test(NAME test_s1_catalogue_detail_service COMMAND test_extension_catalogue 
 set_tests_properties(test_s1_catalogue_detail_service PROPERTIES
     TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 
+add_executable(test_s1_identity_conversion test_s1_identity_conversion.cpp)
+target_include_directories(test_s1_identity_conversion PRIVATE ../src)
+target_link_libraries(test_s1_identity_conversion PRIVATE testlib::runtime testlib::domain testlib::db Qt6::Core Qt6::Sql Qt6::Network Qt6::Test ${MUZAITEN_SQLITE_TARGET})
+target_compile_features(test_s1_identity_conversion PRIVATE cxx_std_26)
+add_dependencies(test_s1_identity_conversion muzaiten)
+add_test(NAME test_s1_identity_conversion COMMAND test_s1_identity_conversion)
+set_tests_properties(test_s1_identity_conversion PROPERTIES
+    TIMEOUT 120 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>")
+
 add_executable(test_extension_leases_reporting test_extension_leases_reporting.cpp)
 target_include_directories(test_extension_leases_reporting PRIVATE ../src)
 target_link_libraries(test_extension_leases_reporting PRIVATE testlib::app testlib::domain testlib::runtime Qt6::Core Qt6::Sql Qt6::Network Qt6::Test ${MUZAITEN_SQLITE_TARGET})

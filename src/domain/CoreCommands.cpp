@@ -24,6 +24,7 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QFile>
+#include <QJsonDocument>
 #include <QUrl>
 #include <QtEndian>
 
@@ -368,7 +369,7 @@ enum class HashedAct : std::uint8_t { Observation = 1, FileScan = 2, FilePlaceme
     FileRootCapture = 20, RootFilePlacements = 21, RootRereadPlacements = 22, ReconcileLegacyIdentities = 23, AdHocFile = 24,
     FileChromaprint = 25, AudioMatch = 26, ResolveAudioMatch = 27, AuthorityResolution = 28, AcoustIdCandidates = 29,
     ArtworkObservation = 30, ListingChromaprint = 31, ObservationAnnotation = 32, ClearPendingCaptures = 33,
-    ArtworkObservations = 34 };
+    ArtworkObservations = 34, ConvertExtensionObservations = 35 };
 
 class CommandFingerprint {
 public:
@@ -460,18 +461,8 @@ struct ObservationCoordinate {
                 AND record_kind=?7)", scope, extension, account, service, item, opaqueKey, recordKind);
         if (row.next()) return std::string(row.text(0));
         if (raw.scope == ExtensionCatalogue::ObservationScope::Account) {
-            Query legacy(db, R"(SELECT public_id FROM ops_observation_identity_v29
-                WHERE extension=?1 AND account=?2 AND service=?3 AND item=?4 AND opaque_key=?5
-                    AND record_kind=?6)", extension, account, service, item, opaqueKey, recordKind);
-            std::optional<std::string> found;
-            while (legacy.next()) {
-                if (found) {
-                    recordObservationCollisionRefusal("admit", raw);
-                    fail(CoreErrorCode::Rejected, "observation_identity_collision");
-                }
-                found = std::string(legacy.text(0));
-            }
-            if (found) return found;
+            return lookupActiveV29Observation(
+                db, raw, "admit", true, extension, account, service, item, opaqueKey, recordKind);
         }
         return std::nullopt;
     }
@@ -659,6 +650,56 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
         }
     }
 
+    if (!assignments.contains(subjectKey)
+        && !existingSubjectId
+        && !legacySubjectId
+        && observation.effectiveScope() == ExtensionCatalogue::ObservationScope::Account
+        && subjectKey.valid()) {
+        checkCancelled(cancelled);
+        if (!ObservationCoordinate(subjectKey).find(db)) {
+            const auto publicSubCoord = ExtensionCatalogue::ObservationIdentity::publicCoordinate(
+                subjectKey.ref, subjectKey.recordKind);
+            if (publicSubCoord.valid()) {
+                if (auto foundPubRec = ObservationCoordinate(publicSubCoord).find(db)) {
+                    existingSubjectId = std::move(*foundPubRec);
+                    if (!omitListing && listingKey && listingKey->valid()) {
+                        const auto publicLstCoord = ExtensionCatalogue::ObservationIdentity::publicCoordinate(
+                            listingKey->ref, RecordKind::Listing);
+                        if (publicLstCoord.valid()) {
+                            if (auto foundPubLst = ObservationCoordinate(publicLstCoord).find(db)) {
+                                reusedListingId = std::move(*foundPubLst);
+                                reuseExistingListing = true;
+                            }
+                        }
+                        if (!reusedListingId) {
+                            Query linkedPub(db, R"(SELECT DISTINCT o.public_id FROM ops_observation_identity o
+                                JOIN identity li ON li.public_id=o.public_id
+                                JOIN link_key lk ON lk.from_rid=li.rid AND lk.relation='listing-of' AND lk.state=3
+                                JOIN identity ri ON ri.rid=lk.to_rid
+                                WHERE o.scope=0 AND o.item=?1 AND o.opaque_key=?2 AND o.record_kind='listing'
+                                  AND ri.public_id=?3)",
+                                listingKey->ref.item.toStdString(), listingKey->ref.key.toStdString(),
+                                *existingSubjectId);
+                            std::optional<std::string> uniquePubLst;
+                            bool ambiguous = false;
+                            while (linkedPub.next()) {
+                                if (uniquePubLst) {
+                                    ambiguous = true;
+                                    break;
+                                }
+                                uniquePubLst = std::string(linkedPub.text(0));
+                            }
+                            if (uniquePubLst && !ambiguous) {
+                                reusedListingId = std::move(*uniquePubLst);
+                                reuseExistingListing = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Account observations write metadata only onto subjects owned by that account.
     // When the reachable subject is public or owned elsewhere, reuse the held IDs
     // without storing private-metadata/1, local credits, or candidate identifiers.
@@ -703,6 +744,16 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
         }
         ObservationCoordinate coordinate(key);
         auto id = coordinate.find(db);
+        if (!id && key.scope == ExtensionCatalogue::ObservationScope::Account) {
+            const auto publicCoord = ExtensionCatalogue::ObservationIdentity::publicCoordinate(key.ref, key.recordKind);
+            if (publicCoord.valid()) {
+                if (auto pubId = ObservationCoordinate(publicCoord).find(db)) {
+                    if (listingKey && key == *listingKey) reuseExistingListing = true;
+                    assignments.insert(key, std::move(*pubId));
+                    continue;
+                }
+            }
+        }
         if (!id) {
             id = mintDistinct(coordinate.recordKind);
             fresh.emplace_back(std::move(coordinate), *id);
@@ -1011,6 +1062,33 @@ Bytes fingerprint(const AdmitAcoustIdCandidates &command)
     return body.result(HashedAct::AcoustIdCandidates);
 }
 
+Bytes fingerprint(const ConvertExtensionObservations &command)
+{
+    CommandFingerprint body;
+    body.add(QByteArrayView(command.confirmDigest));
+    auto manifests = command.manifests;
+    std::ranges::sort(manifests, {}, &ExtensionConversionManifest::id);
+    body.add(manifests.size());
+    for (const auto &m : manifests) {
+        body.add(QByteArrayView(m.id));
+        body.add(m.services.size());
+        for (const auto &svc : m.services) body.add(QByteArrayView(svc));
+        auto items = m.serviceItems;
+        std::ranges::sort(items, [](const auto &a, const auto &b) {
+            return std::tie(a.subjectKind, a.service, a.item) < std::tie(b.subjectKind, b.service, b.item);
+        });
+        body.add(items.size());
+        for (const auto &si : items) {
+            body.add(QByteArrayView(si.subjectKind));
+            body.add(QByteArrayView(si.service));
+            body.add(QByteArrayView(si.item));
+            body.add(si.playable.has_value());
+            if (si.playable) body.add(*si.playable);
+        }
+    }
+    return body.result(HashedAct::ConvertExtensionObservations);
+}
+
 Bytes fingerprint(const UpdateFilePlacements &command)
 {
     CommandFingerprint body;
@@ -1059,8 +1137,48 @@ std::int64_t receiptSigned(const Value *value)
     fail(CoreErrorCode::Storage, "Invalid signed integer in Core command receipt");
 }
 
-Bytes encodeOutcome(const CoreCommandOutcome &outcome)
+struct ConversionChunkRow {
+    std::string clientId;
+    Bytes body;
+    Bytes result;
+};
+
+struct EncodedOutcome {
+    Bytes result;
+    std::vector<ConversionChunkRow> chunks;
+};
+
+std::string sha256HexString(std::string_view text)
 {
+    return QCryptographicHash::hash(
+        QByteArrayView(text.data(), static_cast<qsizetype>(text.size())),
+        QCryptographicHash::Sha256).toHex().toStdString();
+}
+
+void requireWithinReceiptBudget(ByteView encoded)
+{
+    static_assert(conversionReceiptMaxDecodedBytes == CatalogueBatch::maxBytes);
+    try {
+        (void)decodeRecord(encoded, conversionReceiptMaxDecodedBytes);
+    } catch (const CodecError &) {
+        fail(CoreErrorCode::ResourceRefused, "Core command receipt exceeds size budget");
+    }
+}
+
+void requireValidConversionReportJson(std::string_view jsonText)
+{
+    if (jsonText.empty() || jsonText.size() > conversionReceiptMaxTotalReportBytes)
+        fail(CoreErrorCode::Storage, "Invalid Core identity conversion receipt payload size");
+    QJsonParseError err{};
+    const auto parsed = QJsonDocument::fromJson(
+        QByteArray::fromRawData(jsonText.data(), static_cast<qsizetype>(jsonText.size())), &err);
+    if (err.error != QJsonParseError::NoError || !parsed.isObject())
+        fail(CoreErrorCode::Storage, "Malformed JSON in Core identity conversion receipt");
+}
+
+EncodedOutcome encodeOutcome(const CoreCommandOutcome &outcome)
+{
+    EncodedOutcome encoded;
     auto body = object();
     setMember(body, "changed", Value{outcome.changed});
     setMember(body, "revisions", idArray(outcome.revisions));
@@ -1173,13 +1291,72 @@ Bytes encodeOutcome(const CoreCommandOutcome &outcome)
         setMember(value, "outcome", stringValue(auth->outcome));
         setMember(body, "authority-resolution", std::move(value));
     }
-    return encodeRecord(body);
+    if (const auto &conv = outcome.conversion) {
+        if (!isValidConversionDigest(conv->planDigest) || conv->reportJson.empty()
+            || conv->reportJson.size() > conversionReceiptMaxTotalReportBytes) {
+            fail(CoreErrorCode::ResourceRefused, "Core identity conversion receipt exceeds total size budget");
+        }
+        auto value = object();
+        setMember(value, "plan-digest", stringValue(conv->planDigest));
+        setMember(value, "frontier-before", Value{conv->frontierBefore});
+        setMember(value, "frontier-after", Value{conv->frontierAfter});
+        setMember(value, "planned-actions", Value{conv->plannedActions});
+        if (conv->reportJson.size() <= conversionReceiptChunkTargetBytes) {
+            setMember(value, "report-json", stringValue(conv->reportJson));
+        } else {
+            const std::size_t total = conv->reportJson.size();
+            const std::size_t chunkCount = (total + conversionReceiptChunkTargetBytes - 1) / conversionReceiptChunkTargetBytes;
+            if (chunkCount == 0 || chunkCount > conversionReceiptMaxChunkCount) {
+                fail(CoreErrorCode::ResourceRefused, "Core identity conversion receipt exceeds chunk limit");
+            }
+            encoded.chunks.reserve(chunkCount);
+            for (std::size_t i = 0; i < chunkCount; ++i) {
+                const std::size_t offset = i * conversionReceiptChunkTargetBytes;
+                const std::size_t len = std::min(conversionReceiptChunkTargetBytes, total - offset);
+                Bytes slice(len);
+                std::copy_n(reinterpret_cast<const std::uint8_t *>(conv->reportJson.data() + offset), len, slice.begin());
+
+                auto chunkBodyObj = object();
+                setMember(chunkBodyObj, "plan-digest", stringValue(conv->planDigest));
+                setMember(chunkBodyObj, "index", Value{static_cast<std::uint64_t>(i)});
+
+                auto chunkVal = object();
+                setMember(chunkVal, "plan-digest", stringValue(conv->planDigest));
+                setMember(chunkVal, "index", Value{static_cast<std::uint64_t>(i)});
+                setMember(chunkVal, "data", Value{std::move(slice)});
+
+                auto chunkWrap = object();
+                setMember(chunkWrap, "conversion-chunk", std::move(chunkVal));
+
+                Bytes chunkResult = encodeRecord(chunkWrap);
+                requireWithinReceiptBudget(ByteView(chunkResult));
+
+                encoded.chunks.push_back(ConversionChunkRow{
+                    std::string(identityConversionChunkPrefix) + conv->planDigest + ":" + std::to_string(i),
+                    encodeRecord(chunkBodyObj),
+                    std::move(chunkResult),
+                });
+            }
+            setMember(value, "report-chunks", Value{static_cast<std::uint64_t>(chunkCount)});
+            setMember(value, "report-bytes", Value{static_cast<std::uint64_t>(total)});
+            setMember(value, "report-sha256", stringValue(sha256HexString(conv->reportJson)));
+        }
+        setMember(body, "conversion", std::move(value));
+    }
+    encoded.result = encodeRecord(body);
+    requireWithinReceiptBudget(ByteView(encoded.result));
+    return encoded;
 }
 
-CoreCommandOutcome previousOutcome(const Query &row)
+CoreCommandOutcome previousOutcome(const Database &db, const Query &row)
 {
     using musicdata::get;
-    const auto body = decodeRecord(row.bytes(3), CatalogueBatch::maxBytes);
+    Value body;
+    try {
+        body = decodeRecord(row.bytes(3), conversionReceiptMaxDecodedBytes);
+    } catch (const CodecError &) {
+        fail(CoreErrorCode::Storage, "Corrupt Core command receipt");
+    }
     const auto *changed = get<bool>(member(body, "changed"));
     const auto *ids = get<Value::Array>(member(body, "revisions"));
     if (!changed || !ids || row.integer(2) < 0) fail(CoreErrorCode::Storage, "Invalid Core command receipt");
@@ -1331,6 +1508,64 @@ CoreCommandOutcome previousOutcome(const Query &row)
         outcome.authorityResolution = AuthorityResolutionOutcome{
             std::string(reqEnt), std::move(resEnt), std::string(ev),
             std::move(linkId), std::move(redirectLinkId), std::move(metaEvId), std::string(out)};
+    }
+    if (const auto *value = member(body, "conversion")) {
+        const auto digest = textMember(*value, "plan-digest");
+        const auto *fBefore = get<std::uint64_t>(member(*value, "frontier-before"));
+        const auto *fAfter = get<std::uint64_t>(member(*value, "frontier-after"));
+        const auto *actions = get<std::uint64_t>(member(*value, "planned-actions"));
+        if (!isValidConversionDigest(digest) || !fBefore || !fAfter || !actions)
+            fail(CoreErrorCode::Storage, "Invalid Core identity conversion receipt");
+        const auto *inlineMember = member(*value, "report-json");
+        const auto *chunksMember = member(*value, "report-chunks");
+        if ((inlineMember != nullptr) == (chunksMember != nullptr))
+            fail(CoreErrorCode::Storage, "Ambiguous or missing payload in Core identity conversion receipt");
+        std::string reportJson;
+        if (inlineMember) {
+            const auto inlineJson = text(inlineMember);
+            if (inlineJson.empty() || inlineJson.size() > conversionReceiptMaxDecodedBytes)
+                fail(CoreErrorCode::Storage, "Invalid inline Core identity conversion receipt");
+            reportJson.assign(inlineJson);
+        } else {
+            const auto *chunkCount = get<std::uint64_t>(chunksMember);
+            const auto *expectedBytes = get<std::uint64_t>(member(*value, "report-bytes"));
+            const auto expectedSha = textMember(*value, "report-sha256");
+            if (!chunkCount || *chunkCount == 0 || *chunkCount > conversionReceiptMaxChunkCount
+                || !expectedBytes || *expectedBytes == 0 || *expectedBytes > conversionReceiptMaxTotalReportBytes
+                || !isValidConversionDigest(expectedSha)
+                || (*expectedBytes + conversionReceiptMaxDecodedBytes - 1) / conversionReceiptMaxDecodedBytes > *chunkCount) {
+                fail(CoreErrorCode::Storage, "Invalid chunked Core identity conversion receipt");
+            }
+            reportJson.reserve(static_cast<std::size_t>(*expectedBytes));
+            for (std::uint64_t i = 0; i < *chunkCount; ++i) {
+                const std::string chunkId = std::string(identityConversionChunkPrefix)
+                    + std::string(digest) + ":" + std::to_string(i);
+                Query chunkRow(db, "SELECT kind,result FROM ops_command WHERE client_id=?1", chunkId);
+                if (!chunkRow.next() || chunkRow.text(0) != "catalogue")
+                    fail(CoreErrorCode::Storage, "Missing Core identity conversion receipt chunk");
+                Value chunkDoc;
+                try {
+                    chunkDoc = decodeRecord(chunkRow.bytes(1), conversionReceiptMaxDecodedBytes);
+                } catch (const CodecError &) {
+                    fail(CoreErrorCode::Storage, "Corrupt Core identity conversion receipt chunk");
+                }
+                const auto *chunk = member(chunkDoc, "conversion-chunk");
+                const auto *chunkIndex = chunk ? get<std::uint64_t>(member(*chunk, "index")) : nullptr;
+                const auto *chunkData = chunk ? get<Bytes>(member(*chunk, "data")) : nullptr;
+                if (!chunk || textMember(*chunk, "plan-digest") != digest
+                    || !chunkIndex || *chunkIndex != i || !chunkData || chunkData->empty()
+                    || chunkData->size() > *expectedBytes - reportJson.size()) {
+                    fail(CoreErrorCode::Storage, "Invalid Core identity conversion receipt chunk");
+                }
+                reportJson.append(reinterpret_cast<const char *>(chunkData->data()), chunkData->size());
+            }
+            if (reportJson.size() != *expectedBytes || sha256HexString(reportJson) != expectedSha) {
+                fail(CoreErrorCode::Storage, "Core identity conversion receipt chunk checksum mismatch");
+            }
+        }
+        requireValidConversionReportJson(reportJson);
+        outcome.conversion = ConversionReceipt{
+            std::string(digest), *fBefore, *fAfter, *actions, std::move(reportJson)};
     }
     return outcome;
 }
@@ -3759,7 +3994,8 @@ StorePaths::LibraryRootsLock verifyLegacyIdentityProofs(const Database &db,
 CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &command,
     const std::function<bool()> &cancelled, bool &invalidated,
     const std::function<void(Transaction &, const CatalogueCommit &, bool)> &commitSources,
-    const LegacyReconciliationContext *reconcileContext)
+    const LegacyReconciliationContext *reconcileContext,
+    const std::filesystem::path *coreFilePath)
 {
     if (command.id.empty() || command.id.size() > 128)
         fail(CoreErrorCode::Rejected, "Invalid Core command ID");
@@ -3799,6 +4035,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     const auto *artworkObs = std::get_if<AdmitArtworkObservation>(&command.body);
     const auto *artworkObsBatch = std::get_if<AdmitArtworkObservations>(&command.body);
     const auto *listingFp = std::get_if<AdmitListingChromaprint>(&command.body);
+    const auto *convertObs = std::get_if<ConvertExtensionObservations>(&command.body);
     const std::string_view kind = (edit || observationEdit) ? "annotation" : trust ? "trust" : "catalogue";
 
     auto act = object();
@@ -4042,6 +4279,8 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         body = fingerprint(*artworkObsBatch);
     } else if (listingFp) {
         body = fingerprint(*listingFp);
+    } else if (convertObs) {
+        body = fingerprint(*convertObs);
     } else {
         if (trust->decision != UserTrust::Grant && trust->decision != UserTrust::Revoke)
             fail(CoreErrorCode::Rejected, "Invalid Core trust decision");
@@ -4057,13 +4296,14 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         if (prior.next()) {
             if (prior.text(0) != kind || !std::ranges::equal(prior.bytes(1), body))
                 fail(CoreErrorCode::Rejected, (edit || observationEdit) ? "WRITE-EDIT-REUSED" : "CORE-COMMAND-ID-REUSED");
-            auto outcome = previousOutcome(prior);
+            auto outcome = previousOutcome(db, prior);
             if (bool(outcome.bindings) != bool(bindings) || bool(outcome.fileCapture) != bool(capture) || bool(outcome.observation) != bool(observation) || bool(outcome.fileScan) != bool(scan)
                 || bool(outcome.linkProposal) != bool(proposeLink) || bool(outcome.adHocFile) != bool(adHoc)
                 || bool(outcome.evidenceId) != bool(chromaprint || artworkObs || listingFp)
                 || outcome.evidenceIds.size() != (artworkObsBatch ? artworkObsBatch->observations.size() : 0)
                 || bool(outcome.audioMatch) != bool(audioMatch)
                 || bool(outcome.authorityResolution) != bool(authorityRes)
+                || bool(outcome.conversion) != bool(convertObs)
                 || outcome.filePlacements.size() != (placements ? placements->files.size() : 0))
                 fail(CoreErrorCode::Storage, "Core receipt result does not match the command");
             if ((edit && !local) || observationEdit) {
@@ -4209,6 +4449,9 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         outcome = admitArtworkObservations(db, *artworkObsBatch, cancelled, commit);
     } else if (listingFp) {
         outcome = admitListingChromaprint(db, *listingFp, cancelled, commit);
+    } else if (convertObs) {
+        outcome = executeExtensionObservationConversion(
+            db, coreFilePath ? *coreFilePath : std::filesystem::path{}, *convertObs, cancelled, commit);
     } else {
         commit = changeUserTrust(db, trust->origin, trust->decision, cancelled);
         outcome = {commit.frontier, commit.changed, false, {}};
@@ -4221,18 +4464,22 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         });
     if (!bindings) {
         if ((batch && !ratingContextOnly) || observation || trust || capture || split || proposeLink || reconcile
-            || audioMatch || resolveMatch || authorityRes || acoustIdCand || artworkObs || artworkObsBatch || listingFp)
+            || audioMatch || resolveMatch || authorityRes || acoustIdCand || artworkObs || artworkObsBatch || listingFp || convertObs)
             queueBindingChanges(db, commit.invalidation);
         if (placements)
             for (const auto &file : commit.changedLocalFiles) queueBindingFile(db, file);
     }
     outcome.catalogueChanged = observationChanged || capture || defer || commit.changedFileRoot
-        || ((placements || bindings || clearPending) && outcome.changed)
+        || ((placements || bindings || clearPending || convertObs) && outcome.changed)
         || ((radio || split || (batch && !ratingContextOnly) || trust || proposeLink || reconcile
             || audioMatch || resolveMatch || authorityRes || acoustIdCand || artworkObs || artworkObsBatch || listingFp) && commit.changed);
-    const auto result = encodeOutcome(outcome);
+    const auto encoded = encodeOutcome(outcome);
     write(db, "INSERT INTO ops_command VALUES(?1,?2,?3,?4,?5)", command.id, kind, ByteView(body),
-        ByteView(result), static_cast<RowId>(*outcome.acceptedFrontier));
+        ByteView(encoded.result), static_cast<RowId>(*outcome.acceptedFrontier));
+    for (const auto &chunk : encoded.chunks) {
+        write(db, "INSERT INTO ops_command VALUES(?1,?2,?3,?4,?5)", chunk.clientId, kind,
+            ByteView(chunk.body), ByteView(chunk.result), static_cast<RowId>(*outcome.acceptedFrontier));
+    }
     const bool obligation = recordInvalidation(db, commit);
     recordStamp(db);
     checkCancelled(cancelled);

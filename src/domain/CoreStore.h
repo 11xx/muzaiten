@@ -4,6 +4,7 @@
 #include "core/FileRatingObservation.h"
 #include "domain/CoreViews.h"
 #include "domain/GenreSettings.h"
+#include "domain/IdentityConversion.h"
 #include "domain/SourceIndex.h"
 #include "domain/FilePlacements.h"
 #include "domain/RatingIntents.h"
@@ -410,6 +411,12 @@ public:
     CoreStore &operator=(CoreStore &&) noexcept;
 
     CoreResult<CoreInstallation> installation() const;
+    CoreResult<int> storeSchemaVersion() const;
+    static bool isGenerationLocked(const CorePath &path);
+    CoreResult<ExtensionConversionReport> planExtensionObservationConversion(
+        const std::vector<ExtensionConversionManifest> &manifests,
+        bool liveInstanceDetected = false,
+        const std::function<bool()> &cancelled = {}) const;
     CoreResult<std::optional<FileScanToken>> fileRoot(std::string_view absoluteRoot) const;
     CoreResult<std::optional<FilePlacement>> filePlacement(std::int64_t root, std::string_view relativePath) const;
     CoreResult<std::vector<FilePlacement>> filePlacements(std::int64_t root, std::string_view after,

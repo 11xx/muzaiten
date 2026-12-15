@@ -493,6 +493,27 @@ std::size_t boundedBytes(const CoreCommand &command)
             || lfp->fingerprint.size() > 64 * 1024)
             detail::fail(CoreErrorCode::Rejected, "Invalid listing chromaprint evidence payload");
         return 1 + lfp->listing.size() + lfp->recording.size() + lfp->fingerprint.size();
+    } else if (const auto *conv = std::get_if<ConvertExtensionObservations>(&command.body)) {
+        if (!isValidConversionDigest(conv->confirmDigest) || conv->at < 0 || conv->manifests.size() > 256)
+            detail::fail(CoreErrorCode::Rejected, "Invalid extension observation conversion command");
+        std::size_t bytes = 1 + conv->confirmDigest.size();
+        for (const auto &m : conv->manifests) {
+            boundedCoordinate(m.id);
+            bytes += m.id.size();
+            if (m.services.size() > 16 || m.serviceItems.size() > 32)
+                detail::fail(CoreErrorCode::ResourceRefused, "Conversion manifest exceeds limits");
+            for (const auto &s : m.services) {
+                boundedCoordinate(s);
+                bytes += s.size();
+            }
+            for (const auto &si : m.serviceItems) {
+                boundedCoordinate(si.subjectKind);
+                boundedCoordinate(si.service);
+                boundedCoordinate(si.item);
+                bytes += si.subjectKind.size() + si.service.size() + si.item.size();
+            }
+        }
+        return bytes;
     } else {
         boundedCoordinate(std::get<SetOriginTrust>(command.body).origin);
     }

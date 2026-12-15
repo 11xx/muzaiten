@@ -78,7 +78,39 @@ ExtensionObservationMatch resolveExtensionObservation(
                     || !track.extensionConnectionId.isEmpty();
 
                 if (storedScope == "public") {
-                    if (!trackExplicitAccount) {
+                    const bool allowed = !trackExplicitAccount || [&] {
+                        if (track.extensionConnectionId == extensionOwnerAccountToken) return false;
+                        const auto heldRef = MediaRef::fromUri(track.path);
+                        const QString extId = heldRef ? heldRef->extensionId
+                            : (track.extensionListing ? track.extensionListing->ownerExtension : QString{});
+                        const QString storedService = QString::fromStdString(
+                            std::string(muzaiten::musicdata::textMember(body, "service")));
+                        const QString storedKey = QString::fromStdString(
+                            std::string(muzaiten::musicdata::textMember(body, "key")));
+                        if (heldRef && storedKey != heldRef->item) return false;
+                        const auto extEntry = !extId.isEmpty() ? routing.extension(extId) : std::nullopt;
+                        if (extEntry && !extEntry->services.contains(storedService)) {
+                            return false;
+                        }
+                        if (!track.extensionConnectionId.isEmpty()) {
+                            return !extId.isEmpty()
+                                && routing.connectionForAccountPin(extId, track.extensionConnectionId).has_value();
+                        }
+                        if (track.extensionListing && track.extensionListing->accountScoped) {
+                            const QString &ownerAcct = track.extensionListing->ownerAccount;
+                            if (ownerAcct == extensionOwnerAccountToken) {
+                                return !extEntry || !extEntry->hasAccountConnections();
+                            }
+                            if (ownerAcct.isEmpty() || ownerAcct == QLatin1String("media")) {
+                                return !extEntry || !extEntry->hasAccountConnections()
+                                    || (!extEntry->activeConnectionId.isEmpty() && extEntry->eligibleAccounts().size() == 1);
+                            }
+                            return !extId.isEmpty()
+                                && routing.connectionForAccountPin(extId, ownerAcct).has_value();
+                        }
+                        return false;
+                    }();
+                    if (allowed) {
                         const auto rec = core.recordingForHeldListing(listingId);
                         if (rec && *rec && !(*rec)->empty()) {
                             match.recordingId = **rec;
@@ -224,14 +256,20 @@ ExtensionObservationMatch resolveExtensionObservation(
 
     const bool explicitPublicListing = track.extensionListing && !track.extensionListing->accountScoped;
     const bool explicitAccountListing = track.extensionListing && track.extensionListing->accountScoped;
-    const bool explicitAccount = explicitAccountListing || !track.extensionConnectionId.isEmpty();
-    const bool publicEligible = !explicitAccount
-        && effectiveExtensionScope(routing, ref->extensionId, ReportedScope::Public,
-                                   refs.subjectRef, refs.listingRef.service) == ObservationScope::Public;
+    const bool canResolvePublic = effectiveExtensionScope(
+        routing, ref->extensionId, ReportedScope::Public,
+        refs.subjectRef, refs.listingRef.service) == ObservationScope::Public;
 
-    // An explicitly public track resolves strictly in the public lane and never falls back to account data.
+    // An explicitly public track resolves strictly in the public lane and never falls back to account data,
+    // while still enforcing any saved account pin carried on the row.
     if (explicitPublicListing) {
-        if (publicEligible) {
+        if (!track.extensionConnectionId.isEmpty()) {
+            if (track.extensionConnectionId == extensionOwnerAccountToken
+                || !routing.connectionForAccountPin(ref->extensionId, track.extensionConnectionId).has_value()) {
+                return match;
+            }
+        }
+        if (canResolvePublic) {
             (void)tryPair(ObservationIdentity::publicCoordinate(refs.subjectRef, RecordKind::Recording),
                           ObservationIdentity::publicCoordinate(refs.listingRef, RecordKind::Listing),
                           match);
@@ -278,6 +316,16 @@ ExtensionObservationMatch resolveExtensionObservation(
         } else {
             return match;
         }
+    } else if (explicitAccountListing
+               && track.extensionListing->ownerAccount == extensionOwnerAccountToken
+               && ext && ext->hasAccountConnections()) {
+        return match;
+    } else if (explicitAccountListing
+               && (track.extensionListing->ownerAccount.isEmpty()
+                   || track.extensionListing->ownerAccount == QLatin1String("media"))
+               && ext && ext->hasAccountConnections()
+               && (ext->activeConnectionId.isEmpty() || ext->eligibleAccounts().size() != 1)) {
+        return match;
     } else if (owner && !owner->isPublic() && owner->account != QLatin1String("media")) {
         if (owner->account == extensionOwnerAccountToken) {
             if (!ext || !ext->hasAccountConnections()) {
@@ -340,7 +388,7 @@ ExtensionObservationMatch resolveExtensionObservation(
     if (accountMatch.found()) return accountMatch;
     if (legacyMatch.found()) return legacyMatch;
 
-    if (!explicitAccount && publicEligible) {
+    if (canResolvePublic) {
         (void)tryPair(ObservationIdentity::publicCoordinate(refs.subjectRef, RecordKind::Recording),
                       ObservationIdentity::publicCoordinate(refs.listingRef, RecordKind::Listing),
                       match);
@@ -399,8 +447,15 @@ std::optional<std::string> resolveCatalogueItemObservation(
     };
 
     const auto ext = routing.extension(session.extension);
+    bool accountPinAuthorized = true;
+    if (!session.connection.id.isEmpty()) {
+        if (session.connection.id == extensionOwnerAccountToken
+            || !routing.connectionForAccountPin(session.extension, session.connection.id).has_value()) {
+            accountPinAuthorized = false;
+        }
+    }
     QStringList sessionAccounts;
-    if (!session.connection.id.isEmpty() && session.connection.id != extensionOwnerAccountToken) {
+    if (accountPinAuthorized && !session.connection.id.isEmpty() && session.connection.id != extensionOwnerAccountToken) {
         sessionAccounts.append(session.connection.id);
         if (ext && ext->activeConnectionId == session.connection.id) {
             for (const QString &connId : ext->activeAccountConnectionIds) {
@@ -408,7 +463,7 @@ std::optional<std::string> resolveCatalogueItemObservation(
                     sessionAccounts.append(connId);
             }
         }
-    } else if (!ext || !ext->hasAccountConnections()) {
+    } else if (session.connection.id.isEmpty() && (!ext || !ext->hasAccountConnections())) {
         sessionAccounts.append(QString(extensionOwnerAccountToken));
     }
 
@@ -533,6 +588,22 @@ std::optional<std::string> resolveCatalogueItemObservation(
             core, routing, MediaRef{session.extension, fallbackKey}, session.connection.id);
         if (playback.collisionRefused && collisionRefused) *collisionRefused = true;
         if (playback.found()) return playback.recordingId;
+    }
+    if (!directAccount && accountPinAuthorized) {
+        if (recordKind == muzaiten::musicdata::RecordKind::Recording && item.listing.has_value()
+            && effectiveExtensionScope(routing, session.extension, ReportedScope::Public,
+                                       item.source.ref, item.listing->source.ref.service)
+                == ObservationScope::Public) {
+            directAccount = lookupListingRecording(ObservationIdentity::publicCoordinate(
+                item.listing->source.ref, muzaiten::musicdata::RecordKind::Listing));
+            if (collisionRefused && *collisionRefused) return std::nullopt;
+        }
+        if (!directAccount
+            && effectiveExtensionScope(routing, session.extension, ReportedScope::Public, item.source.ref)
+                == ObservationScope::Public) {
+            directAccount = lookup(ObservationIdentity::publicCoordinate(item.source.ref, recordKind));
+            if (collisionRefused && *collisionRefused) return std::nullopt;
+        }
     }
     return directAccount;
 }

@@ -1515,11 +1515,14 @@ void CoreChromaprintEvidenceTest::draft6ArtworkIndexBatchAndResolution()
 
     QVERIFY(fixture.shutdown());
 
-    // Schema v32 -> v33 migration backfill check: drop ops_artwork_index, set user_version=32, reopen writable -> repopulated!
+    // Schema v32 -> current migration backfill check: drop v33+ tables, set user_version=32, reopen writable -> repopulated!
     {
         sqlite3 *raw = nullptr;
         QCOMPARE(sqlite3_open(coreDb.toUtf8().constData(), &raw), SQLITE_OK);
-        QVERIFY(sqlite3_exec(raw, "DROP TABLE ops_artwork_index; PRAGMA user_version=32;", nullptr, nullptr, nullptr) == SQLITE_OK);
+        QVERIFY(sqlite3_exec(raw,
+            "DROP TABLE IF EXISTS ops_observation_identity_conversion;"
+            "DROP TABLE IF EXISTS ops_observation_identity_v29_retired;"
+            "DROP TABLE ops_artwork_index; PRAGMA user_version=32;", nullptr, nullptr, nullptr) == SQLITE_OK);
         sqlite3_close(raw);
     }
     {
@@ -1527,7 +1530,7 @@ void CoreChromaprintEvidenceTest::draft6ArtworkIndexBatchAndResolution()
         QVERIFY2(upgraded.start({}, 10000, &generation), qPrintable(upgraded.startupError()));
         QVERIFY(upgraded.shutdown());
     }
-    QCOMPARE(sqlText(coreDb, "PRAGMA user_version"), u"33"_s);
+    QCOMPARE(sqlText(coreDb, "PRAGMA user_version"), u"34"_s);
     QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index"), u"6"_s);
 }
 
@@ -1620,7 +1623,11 @@ void CoreChromaprintEvidenceTest::artworkDraft5LegacyMigrationAndCheckpointRound
         sqlite3 *sql = nullptr;
         QCOMPARE(sqlite3_open(QFile::encodeName(coreDb).constData(), &sql), SQLITE_OK);
         const QScopeGuard closeSql([&] { sqlite3_close(sql); });
-        QCOMPARE(sqlite3_exec(sql, "PRAGMA foreign_keys=ON; DROP TABLE ops_artwork_index; PRAGMA user_version=32;",
+        QCOMPARE(sqlite3_exec(sql,
+            "PRAGMA foreign_keys=ON;"
+            "DROP TABLE IF EXISTS ops_observation_identity_conversion;"
+            "DROP TABLE IF EXISTS ops_observation_identity_v29_retired;"
+            "DROP TABLE ops_artwork_index; PRAGMA user_version=32;",
                               nullptr, nullptr, nullptr), SQLITE_OK);
 
         const auto execBind = [&](const char *query, const std::function<void(sqlite3_stmt *)> &bind) -> sqlite3_int64 {
@@ -1845,8 +1852,8 @@ void CoreChromaprintEvidenceTest::artworkDraft5LegacyMigrationAndCheckpointRound
         QVERIFY2(opened.has_value() && opened->has_value(),
                  opened.has_value() && !opened->has_value() ? opened->error().detail.c_str() : "open timed out");
 
-        // Verify v33 schema & migrated records.
-        QCOMPARE(sqlText(coreDb, "PRAGMA user_version"), u"33"_s);
+        // Verify current schema & migrated records.
+        QCOMPARE(sqlText(coreDb, "PRAGMA user_version"), u"34"_s);
         QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index"), u"3"_s);
         QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE pdq2 IS NOT NULL"), u"0"_s);
         QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE placeholder IS NOT NULL"), u"1"_s);

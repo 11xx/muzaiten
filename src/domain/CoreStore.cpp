@@ -297,6 +297,7 @@ const std::vector<std::string_view> &expectedCoreSchemaDefinitions(RowId version
     else if (version >= fileSummaryRadioSchemaVersion) definitions.push_back(fileSummaryRadioSchema);
     if (version >= fileSummaryPendingSchemaVersion) appendRange(fileSummaryPendingSchema);
     if (version >= artworkIndexSchemaVersion) appendRange(artworkIndexSchema);
+    if (version >= observationRetirementSchemaVersion) appendRange(observationRetirementSchema);
     std::sort(definitions.begin(), definitions.end());
     definitions.erase(std::unique(definitions.begin(), definitions.end()), definitions.end());
     return cache.emplace(version, std::move(definitions)).first->second;
@@ -480,7 +481,8 @@ enum class FileState {
     ObservationCoordinate = observationCoordinateSchemaVersion,
     FileSummaryPending = fileSummaryPendingSchemaVersion,
     Draft5Header = draft5HeaderSchemaVersion,
-    ArtworkIndex = artworkIndexSchemaVersion
+    ArtworkIndex = artworkIndexSchemaVersion,
+    ObservationRetirement = observationRetirementSchemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -525,6 +527,7 @@ FileState diskFile(const fs::path &file)
     case fileSummaryPendingSchemaVersion: return FileState::FileSummaryPending;
     case draft5HeaderSchemaVersion: return FileState::Draft5Header;
     case artworkIndexSchemaVersion: return FileState::ArtworkIndex;
+    case observationRetirementSchemaVersion: return FileState::ObservationRetirement;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -928,6 +931,9 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
             }
         }
     }
+    if (version < observationRetirementSchemaVersion) {
+        for (const auto *definition : observationRetirementSchema) db.exec(definition);
+    }
     if (sourceInputsMigrated) db.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     tx.commit();
@@ -1011,6 +1017,7 @@ void initializeCoreSchema(const Database &db, std::string_view generation, std::
     db.exec(fileSummaryRadioSchema);
     for (const auto *definition : fileSummaryPendingSchema) db.exec(definition);
     for (const auto *definition : artworkIndexSchema) db.exec(definition);
+    for (const auto *definition : observationRetirementSchema) db.exec(definition);
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     write(db, "INSERT INTO core_meta VALUES(1,?1,?2,?3,0)", generation, listener, origin);
     write(db, "INSERT INTO identity(public_id,required_kind) VALUES(?1,'listener'),(?2,'origin')", listener, origin);
@@ -1039,7 +1046,7 @@ struct CoreStore::Connection {
     std::unique_ptr<LocalSnapshot> snapshot;
     detail::Database sql;
     SourceIndexWriter sources;
-    std::unique_ptr<Query> observationLookup, legacyObservationLookup;
+    std::unique_ptr<Query> observationLookup;
     bool writable;
     bool witnessAdvanced = false;
     int version = schemaVersion;
@@ -1270,6 +1277,31 @@ CoreResult<CoreInstallation> CoreStore::installation() const
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
         if (db->snapshotInstallation) return *db->snapshotInstallation;
         return readInstallation(db->sql);
+    });
+}
+
+CoreResult<int> CoreStore::storeSchemaVersion() const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        return db->version;
+    });
+}
+
+bool CoreStore::isGenerationLocked(const CorePath &path)
+{
+    return GenerationLease::isLocked(path);
+}
+
+CoreResult<ExtensionConversionReport> CoreStore::planExtensionObservationConversion(
+    const std::vector<ExtensionConversionManifest> &manifests,
+    bool liveInstanceDetected,
+    const std::function<bool()> &cancelled) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        return detail::planExtensionObservationConversion(
+            db->sql, db->file, manifests, liveInstanceDetected, cancelled);
     });
 }
 
@@ -4991,33 +5023,26 @@ CoreResult<std::optional<std::string>> CoreStore::observationIdentity(const Exte
         if (db->version >= observationCoordinateSchemaVersion) {
             // Only the prepared statement belongs to the connection. Each lookup binds
             // the entire coordinate and reads the caller's current transaction.
-            const auto lookup = [&](std::unique_ptr<Query> &cached, const char *sql, bool scoped) {
-                auto row = std::move(cached);
-                if (!row) row = std::make_unique<Query>(db->sql, sql);
-                int i = 0;
-                if (scoped) row->bindInteger(++i, static_cast<RowId>(key.scope));
-                for (const auto field : {std::string_view(ext), std::string_view(acct), std::string_view(svc),
-                                         std::string_view(item), std::string_view(opaque), kind})
-                    row->bindText(++i, field);
-                std::optional<std::string> found;
-                if (row->next()) {
-                    found = std::string(row->text(0));
-                    if (!scoped && row->next()) {
-                        detail::recordObservationCollisionRefusal("lookup", key);
-                        fail(CoreErrorCode::Rejected, "observation_identity_collision");
-                    }
-                }
-                row->reset();
-                cached = std::move(row);
-                return found;
-            };
-            if (auto found = lookup(db->observationLookup, R"(SELECT public_id FROM ops_observation_identity
-                WHERE scope=?1 AND extension=?2 AND account=?3 AND service=?4 AND item=?5 AND opaque_key=?6
-                    AND record_kind=?7)", true)) return found;
+            auto row = std::move(db->observationLookup);
+            if (!row) {
+                row = std::make_unique<Query>(db->sql, R"(SELECT public_id FROM ops_observation_identity
+                    WHERE scope=?1 AND extension=?2 AND account=?3 AND service=?4 AND item=?5 AND opaque_key=?6
+                        AND record_kind=?7)");
+            }
+            int i = 0;
+            row->bindInteger(++i, static_cast<RowId>(key.scope));
+            for (const auto field : {std::string_view(ext), std::string_view(acct), std::string_view(svc),
+                                     std::string_view(item), std::string_view(opaque), kind})
+                row->bindText(++i, field);
+            std::optional<std::string> found;
+            if (row->next()) found = std::string(row->text(0));
+            row->reset();
+            db->observationLookup = std::move(row);
+            if (found) return found;
             if (key.scope == ExtensionCatalogue::ObservationScope::Account) {
-                return lookup(db->legacyObservationLookup, R"(SELECT public_id FROM ops_observation_identity_v29
-                    WHERE extension=?1 AND account=?2 AND service=?3 AND item=?4 AND opaque_key=?5
-                        AND record_kind=?6)", false);
+                return detail::lookupActiveV29Observation(
+                    db->sql, key, "lookup", db->version >= observationRetirementSchemaVersion,
+                    ext, acct, svc, item, opaque, kind);
             }
             return std::nullopt;
         }
@@ -5142,7 +5167,26 @@ CoreResult<std::optional<std::string>> CoreStore::recordingForHeldListing(std::s
                 }
             }
             if (recordings.empty()) {
-                Query legacy(db->sql, R"(SELECT DISTINCT s.public_id FROM ops_observation_identity_v29 l
+                const bool hasRetirement = db->version >= observationRetirementSchemaVersion;
+                Query legacy(db->sql, hasRetirement ? R"(SELECT DISTINCT s.public_id FROM ops_observation_identity_v29 l
+                    JOIN ops_observation_identity_v29 s ON s.extension=l.extension AND s.account=l.account
+                        AND s.service=l.service AND s.item=l.item AND s.opaque_key=l.opaque_key
+                        AND s.subject_kind=l.subject_kind AND s.record_kind='recording'
+                    WHERE l.public_id=?1 AND l.record_kind='listing'
+                        AND NOT EXISTS (
+                            SELECT 1 FROM ops_observation_identity_v29_retired rl
+                            WHERE rl.extension=l.extension AND rl.account=l.account
+                              AND rl.service=l.service AND rl.item=l.item
+                              AND rl.opaque_key=l.opaque_key AND rl.subject_kind=l.subject_kind
+                              AND rl.record_kind=l.record_kind
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1 FROM ops_observation_identity_v29_retired rs
+                            WHERE rs.extension=s.extension AND rs.account=s.account
+                              AND rs.service=s.service AND rs.item=s.item
+                              AND rs.opaque_key=s.opaque_key AND rs.subject_kind=s.subject_kind
+                              AND rs.record_kind=s.record_kind
+                        ))" : R"(SELECT DISTINCT s.public_id FROM ops_observation_identity_v29 l
                     JOIN ops_observation_identity_v29 s ON s.extension=l.extension AND s.account=l.account
                         AND s.service=l.service AND s.item=l.item AND s.opaque_key=l.opaque_key
                         AND s.subject_kind=l.subject_kind AND s.record_kind='recording'
@@ -5261,7 +5305,7 @@ void CoreStore::commitSources(Transaction &tx, const CatalogueCommit &change,
 namespace detail {
 CoreCommandOutcome executeCoreCommand(const Database &, const CoreCommand &, const std::function<bool()> &,
     bool &, const std::function<void(Transaction &, const CatalogueCommit &, bool)> &,
-    const LegacyReconciliationContext * = nullptr);
+    const LegacyReconciliationContext * = nullptr, const std::filesystem::path * = nullptr);
 }
 
 namespace {
@@ -5321,7 +5365,7 @@ CoreResult<CoreCommandOutcome> CoreStore::execute(const CoreCommand &command,
                 db->sources.commit(tx, commit, catalogueChanged, cancelled, beforeCommit,
                     command.queueRevision ? &*command.queueRevision : nullptr);
             },
-            reconcileContext ? &*reconcileContext : nullptr);
+            reconcileContext ? &*reconcileContext : nullptr, &db->file);
         auto published = storeResult([&] { PairProtocol::publish(*this); });
         if (!published && unpublishedEnqueue && !outcome.committedQueueKey.empty())
             *unpublishedEnqueue = std::move(outcome);
@@ -6584,7 +6628,27 @@ CoreResult<std::optional<std::string>> CoreStore::listingForResolvedSubject(std:
                     if (detail::listingOwnedBy(db->sql, extension, connection, id, allowedServices, bounded))
                         return id;
                 }
-                Query legacy(db->sql, R"(SELECT l.public_id FROM ops_observation_identity_v29 s
+                const bool hasRetirement = db->version >= observationRetirementSchemaVersion;
+                Query legacy(db->sql, hasRetirement ? R"(SELECT l.public_id FROM ops_observation_identity_v29 s
+                    JOIN ops_observation_identity_v29 l ON l.extension=s.extension AND l.account=s.account
+                      AND l.service=s.service AND l.item=s.item AND l.opaque_key=s.opaque_key
+                      AND l.subject_kind=s.subject_kind AND l.record_kind='listing'
+                    WHERE s.public_id=?1 AND s.extension=?2
+                      AND (s.account=?3 OR s.account=?4) AND s.record_kind<>'listing'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM ops_observation_identity_v29_retired rs
+                          WHERE rs.extension=s.extension AND rs.account=s.account
+                            AND rs.service=s.service AND rs.item=s.item
+                            AND rs.opaque_key=s.opaque_key AND rs.subject_kind=s.subject_kind
+                            AND rs.record_kind=s.record_kind
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM ops_observation_identity_v29_retired rl
+                          WHERE rl.extension=l.extension AND rl.account=l.account
+                            AND rl.service=l.service AND rl.item=l.item
+                            AND rl.opaque_key=l.opaque_key AND rl.subject_kind=l.subject_kind
+                            AND rl.record_kind=l.record_kind
+                      ))" : R"(SELECT l.public_id FROM ops_observation_identity_v29 s
                     JOIN ops_observation_identity_v29 l ON l.extension=s.extension AND l.account=s.account
                       AND l.service=s.service AND l.item=s.item AND l.opaque_key=s.opaque_key
                       AND l.subject_kind=s.subject_kind AND l.record_kind='listing'
@@ -6702,7 +6766,27 @@ CoreResult<std::vector<std::string>> CoreStore::listingResolvedSubjects(std::str
                     budget.step();
                     addCanonical(sibling.text(0));
                 }
-                Query legacy(db->sql, R"(SELECT s.public_id FROM ops_observation_identity_v29 l
+                const bool hasRetirement = db->version >= observationRetirementSchemaVersion;
+                Query legacy(db->sql, hasRetirement ? R"(SELECT s.public_id FROM ops_observation_identity_v29 l
+                    JOIN ops_observation_identity_v29 s ON s.extension=l.extension AND s.account=l.account
+                        AND s.service=l.service AND s.item=l.item AND s.opaque_key=l.opaque_key
+                        AND s.subject_kind=l.subject_kind AND s.record_kind<>'listing'
+                    WHERE l.public_id=?1 AND l.record_kind='listing' AND l.extension=?2
+                        AND (l.account=?3 OR l.account=?4)
+                        AND NOT EXISTS (
+                            SELECT 1 FROM ops_observation_identity_v29_retired rl
+                            WHERE rl.extension=l.extension AND rl.account=l.account
+                              AND rl.service=l.service AND rl.item=l.item
+                              AND rl.opaque_key=l.opaque_key AND rl.subject_kind=l.subject_kind
+                              AND rl.record_kind=l.record_kind
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1 FROM ops_observation_identity_v29_retired rs
+                            WHERE rs.extension=s.extension AND rs.account=s.account
+                              AND rs.service=s.service AND rs.item=s.item
+                              AND rs.opaque_key=s.opaque_key AND rs.subject_kind=s.subject_kind
+                              AND rs.record_kind=s.record_kind
+                        ))" : R"(SELECT s.public_id FROM ops_observation_identity_v29 l
                     JOIN ops_observation_identity_v29 s ON s.extension=l.extension AND s.account=l.account
                         AND s.service=l.service AND s.item=l.item AND s.opaque_key=l.opaque_key
                         AND s.subject_kind=l.subject_kind AND s.record_kind<>'listing'

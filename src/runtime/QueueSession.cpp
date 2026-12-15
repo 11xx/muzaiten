@@ -278,7 +278,18 @@ QJsonObject trackToJson(const Track &track)
     root.insert(QStringLiteral("bitDepth"), track.bitDepth);
     if (!track.extensionListingId.isEmpty()) root.insert(QStringLiteral("extensionListingId"), track.extensionListingId);
     const auto &savedPin = track.extensionConnectionId;
-    if (!savedPin.isEmpty() && (!track.extensionListing || track.extensionListing->accountScoped))
+    bool savedOccurrencePin = false;
+    if (!track.queueOccurrenceBody.isEmpty()) {
+        try {
+            const auto occBody = decodeRecord(ByteView{
+                reinterpret_cast<const std::uint8_t *>(track.queueOccurrenceBody.constData()),
+                static_cast<std::size_t>(track.queueOccurrenceBody.size())});
+            savedOccurrencePin = !textMember(occBody, "connection").empty();
+        } catch (const CodecError &) {
+        }
+    }
+    if (!savedPin.isEmpty()
+        && (!track.extensionListing || track.extensionListing->accountScoped || savedOccurrencePin))
         root.insert(QStringLiteral("extensionConnectionId"), savedPin);
     if (!track.extensionArtworkRefDead && !track.extensionArtworkPublicFallback) {
         if (!track.extensionArtworkRef.isEmpty()) root.insert(QStringLiteral("extensionArtworkRef"), track.extensionArtworkRef);
@@ -484,11 +495,12 @@ std::pair<Value, Value> queueOccurrenceParts(const Track &track)
             else if (!track.extensionListingId.isEmpty()) setMember(body, "bound_to", stringValue(track.extensionListingId.toStdString()));
         }
     }
-    if (publicListing) {
+    const bool hasSavedCorePin = !textMember(body, "connection").empty();
+    if (publicListing && !hasSavedCorePin) {
         eraseMember(body, "connection");
         eraseMember(privateHints, "extension_connection");
     }
-    const auto savedPin = publicListing ? QString{} : track.extensionConnectionId;
+    const auto savedPin = (publicListing && !hasSavedCorePin) ? QString{} : track.extensionConnectionId;
     if (!member(body, "connection") && validConnectionTypeId(savedPin))
         setMember(body, "connection", stringValue(savedPin.toStdString()));
 
@@ -907,9 +919,34 @@ void readQueueListingIdentity(const CoreStore &core, const ServiceRoutingTable &
                 }
             }
         } else if (scope == "public") {
-            track.extensionConnectionId.clear();
-            auto route = routing.routePublicListing(identity.service, identity.key);
-            if (route.status != ServiceRouteResult::Status::Routed || route.uri.isEmpty()) {
+            QString savedCorePin;
+            if (!track.queueOccurrenceBody.isEmpty()) {
+                try {
+                    const auto occBody = decodeRecord(ByteView{
+                        reinterpret_cast<const std::uint8_t *>(track.queueOccurrenceBody.constData()),
+                        static_cast<std::size_t>(track.queueOccurrenceBody.size())});
+                    const auto occConn = coreText(&occBody, "connection");
+                    if (validConnectionTypeId(occConn)) savedCorePin = occConn;
+                } catch (const CodecError &) {
+                    track.extensionListingError = QStringLiteral("Could not verify the saved account.");
+                    return;
+                }
+            } else if (!track.isPublicExtensionListing() && validConnectionTypeId(track.extensionConnectionId)) {
+                const auto connRow = core.find(track.extensionConnectionId.toStdString());
+                if (connRow && *connRow && (*connRow)->kind == "connection") {
+                    savedCorePin = track.extensionConnectionId;
+                }
+            }
+            if (!savedCorePin.isEmpty()) {
+                track.extensionConnectionId = savedCorePin;
+            } else {
+                track.extensionConnectionId.clear();
+            }
+            track.extensionListing = identity;
+            auto route = !savedCorePin.isEmpty()
+                ? routing.routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction)
+                : routing.routePublicListing(identity.service, identity.key);
+            if (savedCorePin.isEmpty() && (route.status != ServiceRouteResult::Status::Routed || route.uri.isEmpty())) {
                 // Preserve the original bound listing ID while routing an eligible
                 // public same-as alias member; never widen to account listings.
                 struct PublicAliasChoice {
@@ -1366,9 +1403,6 @@ std::vector<PlaylistOccurrenceInput> playlistMirrorInputs(const QVector<Track> &
         }
         setMember(body, "recording", recording.empty() ? Value{} : stringValue(recording));
         setMember(body, "status", stringValue(!recording.empty() ? "resolved" : track.missing ? "missing" : "unresolved"));
-        bool storedPublicListing = false;
-        const bool trackExplicitAccount = (track.extensionListing && track.extensionListing->accountScoped)
-            || !track.extensionConnectionId.isEmpty();
         if (track.localFile) {
             const auto id = track.localFile->id.toStdString();
             if (isHeld(id, "file")) setMember(body, "bound_to", stringValue(id));
@@ -1378,19 +1412,27 @@ std::vector<PlaylistOccurrenceInput> playlistMirrorInputs(const QVector<Track> &
                     try {
                         const auto listingBody = decodeRecord((*rec)->body);
                         const auto storedScope = textMember(listingBody, "scope");
-                        const bool scopeCompatible = (storedScope == "public" && !trackExplicitAccount)
+                        const bool scopeCompatible = (storedScope == "public")
                             || (storedScope == "account" && !trackExplicitPublic);
                         if (scopeCompatible) {
                             setMember(body, "bound_to", stringValue(extensionListing));
-                            storedPublicListing = storedScope == "public";
                         }
                     } catch (const CodecError &) {
                     }
                 }
             }
         }
-        const bool publicListing = storedPublicListing || trackExplicitPublic;
-        if (!publicListing && validConnectionTypeId(track.extensionConnectionId)) {
+        bool savedOccurrencePin = false;
+        if (!track.queueOccurrenceBody.isEmpty()) {
+            try {
+                const auto occBody = decodeRecord(ByteView{
+                    reinterpret_cast<const std::uint8_t *>(track.queueOccurrenceBody.constData()),
+                    static_cast<std::size_t>(track.queueOccurrenceBody.size())});
+                savedOccurrencePin = !textMember(occBody, "connection").empty();
+            } catch (const CodecError &) {
+            }
+        }
+        if ((!trackExplicitPublic || savedOccurrencePin) && validConnectionTypeId(track.extensionConnectionId)) {
             const auto id = track.extensionConnectionId.toStdString();
             if (isHeld(id, "connection")) setMember(body, "connection", stringValue(id));
         }

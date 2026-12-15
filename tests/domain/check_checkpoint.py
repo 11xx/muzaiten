@@ -9696,6 +9696,8 @@ def draft4_stored_headers_migration_and_checkpoint_advance(root):
                     "UPDATE ops_portable_proposal SET header=? WHERE playlist_rid=? AND digest=?",
                     (encode_cbor_value(hdr), rid, dig),
                 )
+            db.execute("DROP TABLE IF EXISTS ops_observation_identity_conversion")
+            db.execute("DROP TABLE IF EXISTS ops_observation_identity_v29_retired")
             db.execute("DROP TABLE IF EXISTS ops_artwork_index")
             db.execute("PRAGMA user_version=31")
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -9712,10 +9714,10 @@ def draft4_stored_headers_migration_and_checkpoint_advance(root):
     ]
     assert prop_headers and all(h["draft"] == 6 for h in prop_headers), prop_headers
 
-    # Writable open upgrades schema 31 -> 33 and rewrites stored Draft 4 & Draft 5 headers to Draft 6.
+    # Writable open upgrades schema 31 -> 34 and rewrites stored Draft 4 & Draft 5 headers to Draft 6.
     app.call("append")
     with closing(sqlite3.connect(f"{core_db.as_uri()}?mode=ro", uri=True)) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (33,)
+        assert db.execute("PRAGMA user_version").fetchone() == (34,)
         for (raw,) in db.execute("SELECT header FROM playlist").fetchall():
             assert decode_cbor(raw)["draft"] == 6
         for (raw,) in db.execute("SELECT header FROM ops_portable_proposal").fetchall():

@@ -2419,6 +2419,7 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                     qsizetype itemIndex = 0;
                     std::string recording;
                     std::string boundSource;
+                    std::string connectionId;
                     bool hasConnection = false;
                 };
                 std::vector<PendingResolved> pendingResolved;
@@ -2520,8 +2521,9 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                         item.status = PlaylistItemStatus::MultiMatch;
                     const qsizetype itemIndex = items.size();
                     if (status == "resolved") {
+                        const std::string connId(textMember(body, "connection"));
                         pendingResolved.push_back({itemIndex, item.recordingId.toStdString(),
-                            item.boundSourceId.toStdString(), !textMember(body, "connection").empty()});
+                            item.boundSourceId.toStdString(), connId, !connId.empty()});
                     }
                     items.push_back(std::move(item));
                 }, cancelled));
@@ -2532,6 +2534,7 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                 struct ResolvedSlot {
                     qsizetype itemIndex = 0;
                     std::string canonical;
+                    std::string connectionId;
                     Track track;
                 };
                 std::vector<ResolvedSlot> resolvedSlots;
@@ -2564,9 +2567,9 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                     if (matchedOriginal) {
                         auto canonical = requireRead(core.canonical(AliasRelation::SameAs, entry.recording),
                             QStringLiteral("core_playlists")).canonical;
-                        resolvedSlots.push_back({entry.itemIndex, std::move(canonical), std::move(track)});
+                        resolvedSlots.push_back({entry.itemIndex, std::move(canonical), entry.connectionId, std::move(track)});
                     } else {
-                        resolvedSlots.push_back({entry.itemIndex, {}, {}});
+                        resolvedSlots.push_back({entry.itemIndex, {}, entry.connectionId, {}});
                         coreQueryIndexes.push_back(slotPos);
                         coreQueries.push_back({entry.recording, entry.boundSource});
                     }
@@ -2668,12 +2671,14 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                     TrackListingIdentity identity;
                     ServiceRouteResult route;
                 };
-                const auto routeHeldListing = [&](const QString &listingId, bool allowAccount = true) -> std::optional<HeldListing> {
+                const auto routeHeldListing = [&](const QString &listingId, bool allowAccount = true,
+                    const QString &savedConnectionPin = {}) -> std::optional<HeldListing> {
                     const auto held = core.find(listingId.toStdString());
                     if (!held || !*held || (*held)->body.empty()) return std::nullopt;
                     try {
                         const auto body = decodeRecord((*held)->body);
                         Track candidate;
+                        candidate.extensionConnectionId = savedConnectionPin;
                         auto &identity = candidate.extensionListing.emplace(TrackListingIdentity{
                             .service = text(body, "service"),
                             .key = text(body, "key"),
@@ -2703,7 +2708,8 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                     }
                 };
                 const auto applyRoutedListing = [&](ResolvedSlot &slot, PlaylistItem &item,
-                    const QString &canonicalId, const QString &listingId, const HeldListing &listing) {
+                    const QString &canonicalId, const QString &listingId, const HeldListing &listing,
+                    const QString &savedConnectionPin = {}) {
                     const auto &route = listing.route;
                     slot.track.path = route.uri;
                     slot.track.title = item.titleSnapshot;
@@ -2714,6 +2720,8 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                     slot.track.extensionListing = listing.identity;
                     if (listing.identity.accountScoped) {
                         slot.track.extensionConnectionId = route.connectionId;
+                    } else if (!savedConnectionPin.isEmpty()) {
+                        slot.track.extensionConnectionId = savedConnectionPin;
                     }
                     LocalCatalogueIdentity identity;
                     identity.recording = item.recordingId;
@@ -2756,10 +2764,11 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                         item.routeIssue = {};
                         snapshot->tracks.insert(item.occurrenceId, std::move(slot.track));
                     } else if (item.boundSourceId.startsWith(QLatin1String("listing_"))) {
-                        if (const auto routed = routeHeldListing(item.boundSourceId)) {
+                        const QString savedConnectionPin = QString::fromStdString(slot.connectionId);
+                        if (const auto routed = routeHeldListing(item.boundSourceId, /*allowAccount=*/true, savedConnectionPin)) {
                             if (routed->route.status == ServiceRouteResult::Status::Routed && !routed->route.uri.isEmpty()) {
-                                applyRoutedListing(slot, item, canonicalId, item.boundSourceId, *routed);
-                            } else if (!routed->identity.accountScoped) {
+                                applyRoutedListing(slot, item, canonicalId, item.boundSourceId, *routed, savedConnectionPin);
+                            } else if (!routed->identity.accountScoped && savedConnectionPin.isEmpty()) {
                                 // Preserve the original bound listing ID while routing an eligible
                                 // public same-as alias member; never widen to account listings.
                                 struct AliasCandidate {
@@ -2825,7 +2834,8 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                                 std::vector<ListingCandidate> routedCandidates;
                                 std::optional<ServiceRouteResult> bestFailure;
                                 const auto considerPublicListing = [&](const QString &candidateId) {
-                                    const auto routed = routeHeldListing(candidateId, /*allowAccount=*/false);
+                                    const auto routed = routeHeldListing(candidateId, /*allowAccount=*/false,
+                                        QString::fromStdString(slot.connectionId));
                                     if (!routed) return false;
                                     if (routed->route.status == ServiceRouteResult::Status::Routed
                                         && !routed->route.uri.isEmpty()) {
@@ -2863,7 +2873,8 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                                         return a.listingId < b.listingId;
                                     });
                                     const auto &chosen = routedCandidates.front();
-                                    applyRoutedListing(slot, item, canonicalId, chosen.listingId, chosen.listing);
+                                    const QString savedConnectionPin = QString::fromStdString(slot.connectionId);
+                                    applyRoutedListing(slot, item, canonicalId, chosen.listingId, chosen.listing, savedConnectionPin);
                                 } else if (bestFailure) {
                                     item.routeIssue = failureFromRoute(*bestFailure);
                                 }

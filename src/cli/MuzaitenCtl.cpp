@@ -139,6 +139,8 @@ void printUsage()
         "                          match local Chromaprint evidence and link identical audio (works offline)\n"
         "  identity matches [--state candidate|accepted|rejected|retracted|all]\n"
         "  identity accept|reject|retract <REC_A> <REC_B>\n"
+        "  identity convert-extension-observations [--dry-run | --apply --confirm-digest <sha256>] [--extensions-path <dir>]\n"
+        "                          preview or apply offline additive conversion of stored extension observations\n"
         "  authority status        show MusicBrainz authority and AcoustID resolution coverage (works offline)\n"
         "  authority resolve [--mbid UUID | --pending] [--base-url URL] [--cache-dir DIR] [--limit N] [--no-apply-bindings]\n"
         "                          resolve MusicBrainz recording MBIDs and unify authority recordings\n"

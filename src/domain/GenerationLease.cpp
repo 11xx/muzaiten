@@ -76,6 +76,27 @@ std::shared_ptr<GenerationLease> GenerationLease::acquire(const CorePath &path, 
     return lease;
 }
 
+bool GenerationLease::isLocked(const CorePath &path)
+{
+    const auto directory = path.file.parent_path();
+    {
+        const std::scoped_lock lock(usesMutex);
+        if (const auto it = uses.find(directory); it != uses.end() && it->second.owner)
+            return true;
+    }
+    const auto lockFile = directory.parent_path() / (path.generation.text() + ".lock");
+    const int fd = ::open(lockFile.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return false;
+    int status;
+    do {
+        status = ::flock(fd, LOCK_SH | LOCK_NB);
+    } while (status != 0 && errno == EINTR);
+    const bool locked = (status != 0 && errno == EWOULDBLOCK);
+    if (status == 0) ::flock(fd, LOCK_UN);
+    ::close(fd);
+    return locked;
+}
+
 GenerationLease::~GenerationLease()
 {
     if (fd >= 0) ::close(fd);

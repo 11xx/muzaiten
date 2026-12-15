@@ -1,20 +1,27 @@
 #include "cli/IdentityCli.h"
 
+#include "app/AppPaths.h"
 #include "app/StoreGeneration.h"
 #include "core/ScanReadWitness.h"
+#include "domain/CoreSchema.h"
 #include "domain/CoreStore.h"
 #include "domain/DomainCommands.h"
 #include "domain/DomainCoordinator.h"
+#include "domain/IdentityConversion.h"
+#include "extensions/ExtensionManifest.h"
 #include "features/AudioFingerprint.h"
+#include "ipc/IpcSocket.h"
 #include "musicdata/TypeId.h"
 
 #include <QDateTime>
+#include <QDir>
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLocalSocket>
 
 #include <cstdio>
 #include <fcntl.h>
@@ -612,13 +619,297 @@ int runResolve(ResolveAudioMatch::Decision decision, QStringList arguments, bool
     return 0;
 }
 
+const char *coreErrorCodeName(CoreErrorCode code)
+{
+    switch (code) {
+    case CoreErrorCode::Unopened: return "Unopened";
+    case CoreErrorCode::UnsafePath: return "UnsafePath";
+    case CoreErrorCode::Busy: return "Busy";
+    case CoreErrorCode::WrongApplication: return "WrongApplication";
+    case CoreErrorCode::UnknownSchema: return "UnknownSchema";
+    case CoreErrorCode::Rejected: return "Rejected";
+    case CoreErrorCode::Cancelled: return "Cancelled";
+    case CoreErrorCode::Storage: return "Storage";
+    case CoreErrorCode::MigrationRequired: return "MigrationRequired";
+    case CoreErrorCode::StaleRevision: return "StaleRevision";
+    case CoreErrorCode::WrongOwner: return "WrongOwner";
+    case CoreErrorCode::Unheld: return "Unheld";
+    case CoreErrorCode::ResourceRefused: return "ResourceRefused";
+    case CoreErrorCode::Unrouted: return "Unrouted";
+    case CoreErrorCode::RecoveryRequired: return "RecoveryRequired";
+    case CoreErrorCode::InvalidAncestry: return "InvalidAncestry";
+    }
+    return "Storage";
+}
+
+int exitCodeForCoreError(CoreErrorCode code)
+{
+    switch (code) {
+    case CoreErrorCode::Busy:
+    case CoreErrorCode::StaleRevision:
+    case CoreErrorCode::MigrationRequired:
+        return 2;
+    default:
+        return 1;
+    }
+}
+
+int printCoreError(const CoreError &error, bool json)
+{
+    const QString message = QString::fromStdString(error.detail);
+    if (json) {
+        const QJsonObject payload{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("code"), QString::fromLatin1(coreErrorCodeName(error.code))},
+            {QStringLiteral("error"), message},
+        };
+        std::printf("%s\n", QJsonDocument(payload).toJson(QJsonDocument::Compact).constData());
+    } else {
+        std::fprintf(stderr, "muzaiten: %s (%s)\n", qPrintable(message), coreErrorCodeName(error.code));
+    }
+    return exitCodeForCoreError(error.code);
+}
+
+std::vector<ExtensionConversionManifest> discoverConversionManifests(
+    const AppPaths::Profile &profile, const QStringList &explicitPaths)
+{
+    QStringList dirs;
+    if (!explicitPaths.isEmpty()) {
+        for (const QString &entry : explicitPaths) {
+            for (const QString &part : entry.split(QDir::listSeparator(), Qt::SkipEmptyParts)) {
+                dirs.append(part);
+            }
+        }
+    } else {
+        const QString &root = profile.root;
+        dirs.append(root.isEmpty()
+            ? QDir(AppPaths::dataDir(profile, false)).filePath(QStringLiteral("extensions"))
+            : QDir(root).filePath(QStringLiteral("data/extensions")));
+        if (root.isEmpty()) {
+            const QString system = qEnvironmentVariable("XDG_DATA_DIRS", QStringLiteral("/usr/local/share:/usr/share"));
+            for (const auto &dir : system.split(QDir::listSeparator(), Qt::SkipEmptyParts)) {
+                dirs.append(QDir(dir).filePath(QStringLiteral("muzaiten/extensions")));
+            }
+        }
+        dirs.append(qEnvironmentVariable("MUZAITEN_EXTENSIONS_PATH").split(QDir::listSeparator(), Qt::SkipEmptyParts));
+    }
+
+    std::vector<ExtensionConversionManifest> result;
+    const auto discovered = ExtensionManifestReader::discover(dirs);
+    result.reserve(static_cast<std::size_t>(discovered.size()));
+    for (const auto &manifest : discovered) {
+        if (!manifest.valid) continue;
+        ExtensionConversionManifest entry;
+        entry.id = manifest.status.id.toStdString();
+        for (const QString &svc : manifest.status.services) {
+            entry.services.push_back(svc.toStdString());
+        }
+        for (const auto &si : manifest.status.serviceItems) {
+            entry.serviceItems.push_back(ExtensionConversionServiceItem{
+                si.subjectKind.toStdString(),
+                si.service.toStdString(),
+                si.item.toStdString(),
+                si.playable,
+            });
+        }
+        result.push_back(std::move(entry));
+    }
+    return result;
+}
+
+bool detectLiveInstanceReadOnly(const AppPaths::Profile &profile, const CorePath &corePath)
+{
+    if (CoreStore::isGenerationLocked(corePath)) return true;
+    const QString stateDir = AppPaths::stateDir(profile, false);
+    if (stateDir.isEmpty()) return false;
+    const QString sockPath = IpcSocket::serverPath(stateDir);
+    if (sockPath.isEmpty() || !QFileInfo::exists(sockPath)) return false;
+    QLocalSocket probe;
+    probe.connectToServer(sockPath);
+    if (probe.waitForConnected(50)) {
+        probe.disconnectFromServer();
+        return true;
+    }
+    return false;
+}
+
+int runConvertExtensionObservations(QStringList arguments, bool json)
+{
+    bool dryRunFlag = false;
+    bool applyFlag = false;
+    std::optional<std::string> confirmDigest;
+    QStringList extensionsPaths;
+
+    for (qsizetype i = 0; i < arguments.size(); ++i) {
+        const QString &arg = arguments[i];
+        if (arg == QLatin1String("--dry-run")) {
+            dryRunFlag = true;
+        } else if (arg == QLatin1String("--apply")) {
+            applyFlag = true;
+        } else if (arg == QLatin1String("--confirm-digest")) {
+            if (i + 1 >= arguments.size()) {
+                return printError(QStringLiteral("--confirm-digest requires a 64-character lowercase SHA-256 hex digest"), json);
+            }
+            confirmDigest = arguments[++i].toStdString();
+        } else if (arg == QLatin1String("--extensions-path")) {
+            if (i + 1 >= arguments.size()) {
+                return printError(QStringLiteral("--extensions-path requires a directory path"), json);
+            }
+            extensionsPaths.append(arguments[++i]);
+        } else {
+            return printError(QStringLiteral("Unknown convert-extension-observations option: %1").arg(arg), json);
+        }
+    }
+
+    if (dryRunFlag && applyFlag) {
+        return printError(QStringLiteral("Specify either --dry-run or --apply, not both"), json);
+    }
+    if (confirmDigest && !applyFlag) {
+        return printError(QStringLiteral("--confirm-digest requires --apply"), json);
+    }
+    if (applyFlag) {
+        if (!confirmDigest) {
+            return printError(QStringLiteral("--apply requires --confirm-digest <sha256>"), json);
+        }
+        if (!isValidConversionDigest(*confirmDigest)) {
+            return printError(QStringLiteral("--confirm-digest must be 64 lowercase hexadecimal characters"), json);
+        }
+    }
+
+    const auto generation = StoreGeneration::process();
+    const auto selected = generation.selectedHistory();
+    if (!selected) {
+        return printError(QStringLiteral("Select an isolated Core library to convert extension observations"), json);
+    }
+    const auto manifests = discoverConversionManifests(selected->corePath().profilePaths(), extensionsPaths);
+
+    if (!applyFlag) {
+        const bool liveInstance = detectLiveInstanceReadOnly(
+            selected->corePath().profilePaths(), selected->corePath());
+        const auto store = CoreStore::open(selected->corePath());
+        if (!store) {
+            return printCoreError(store.error(), json);
+        }
+        const auto report = store->planExtensionObservationConversion(manifests, liveInstance);
+        if (!report) {
+            return printCoreError(report.error(), json);
+        }
+        if (json) {
+            const auto payload = extensionConversionReportJson(*report);
+            std::printf("%s\n", QJsonDocument(payload).toJson(QJsonDocument::Compact).constData());
+        } else {
+            const auto table = formatExtensionConversionTable(*report);
+            std::fputs(table.c_str(), stdout);
+        }
+        return 0;
+    }
+
+    // Refuse immediately when a live writer holds the generation lease.
+    if (CoreStore::isGenerationLocked(selected->corePath())) {
+        return printCoreError(
+            CoreError{CoreErrorCode::Busy, "Cannot convert while a live instance holds the generation lease"},
+            json);
+    }
+
+    // Pre-flight schema check read-only so DomainCoordinator never auto-upgrades an older store.
+    {
+        const auto store = CoreStore::open(selected->corePath());
+        if (!store) {
+            return printCoreError(store.error(), json);
+        }
+        const auto version = store->storeSchemaVersion();
+        if (!version) {
+            return printCoreError(version.error(), json);
+        }
+        if (*version < detail::observationRetirementSchemaVersion) {
+            return printCoreError(
+                CoreError{CoreErrorCode::MigrationRequired,
+                    "Extension observation conversion requires Core schema v"
+                    + std::to_string(detail::observationRetirementSchemaVersion)
+                    + " (found v" + std::to_string(*version) + ")"},
+                json);
+        }
+    }
+
+    ConvertExtensionObservations cmd;
+    cmd.confirmDigest = *confirmDigest;
+    cmd.manifests = manifests;
+    cmd.at = std::max<std::int64_t>(0, QDateTime::currentMSecsSinceEpoch());
+    const std::string commandId = std::string(identityConversionSentinelPrefix) + *confirmDigest;
+
+    QEventLoop loop;
+    std::optional<CoreError> error;
+    std::optional<CoreCommandOutcome> outcome;
+    DomainCoordinator owner(*selected, DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
+        if (!opened) {
+            error = opened.error();
+            owner.close([&] { loop.quit(); });
+            return;
+        }
+        CoreCommand coreCmd{commandId, std::move(cmd), std::nullopt};
+        const auto req = owner.submit(&loop, std::move(coreCmd), [&](CoreResult<CoreCommandOutcome> res) {
+            if (!res) {
+                error = res.error();
+            } else {
+                outcome = std::move(*res);
+            }
+            owner.close([&] { loop.quit(); });
+        });
+        if (!req) {
+            error = req.error();
+            owner.close([&] { loop.quit(); });
+        }
+    });
+    loop.exec();
+
+    if (error) {
+        return printCoreError(*error, json);
+    }
+    if (!outcome || !outcome->conversion) {
+        return printCoreError(CoreError{CoreErrorCode::Storage, "Missing extension observation conversion receipt"}, json);
+    }
+
+    QJsonParseError parseError{};
+    const auto parsed = QJsonDocument::fromJson(
+        QByteArray::fromStdString(outcome->conversion->reportJson), &parseError);
+    QJsonObject reportObj = (parseError.error == QJsonParseError::NoError && parsed.isObject())
+        ? parsed.object()
+        : QJsonObject{};
+    const bool replayed = outcome->replayed;
+    const bool changed = outcome->changed && !replayed;
+    reportObj.insert(QStringLiteral("ok"), true);
+    reportObj.insert(QStringLiteral("mode"), QStringLiteral("apply"));
+    reportObj.insert(QStringLiteral("replayed"), replayed);
+    reportObj.insert(QStringLiteral("changed"), changed);
+    reportObj.insert(QStringLiteral("plan_digest"), QString::fromStdString(outcome->conversion->planDigest));
+    reportObj.insert(QStringLiteral("frontier_before"), static_cast<qint64>(outcome->conversion->frontierBefore));
+    reportObj.insert(QStringLiteral("frontier_after"), static_cast<qint64>(outcome->conversion->frontierAfter));
+    reportObj.insert(QStringLiteral("planned_actions"), static_cast<qint64>(outcome->conversion->plannedActions));
+    if (!reportObj.contains(QStringLiteral("report_truncated"))) {
+        reportObj.insert(QStringLiteral("report_truncated"), false);
+    }
+
+    if (json) {
+        std::printf("%s\n", QJsonDocument(reportObj).toJson(QJsonDocument::Compact).constData());
+    } else {
+        std::printf("identity convert-extension-observations (apply): changed=%s replayed=%s frontier=%llu->%llu planned_actions=%llu plan_digest=%s\n",
+            changed ? "true" : "false",
+            replayed ? "true" : "false",
+            static_cast<unsigned long long>(outcome->conversion->frontierBefore),
+            static_cast<unsigned long long>(outcome->conversion->frontierAfter),
+            static_cast<unsigned long long>(outcome->conversion->plannedActions),
+            outcome->conversion->planDigest.c_str());
+    }
+    return 0;
+}
+
 } // namespace
 
 int runIdentityCli(QStringList arguments, bool json)
 {
     if (arguments.isEmpty()) {
         return printError(
-            QStringLiteral("Usage: muzaiten [--json] identity fingerprint|match|matches|accept|reject|retract ..."),
+            QStringLiteral("Usage: muzaiten [--json] identity fingerprint|match|matches|accept|reject|retract|convert-extension-observations ..."),
             json);
     }
     const QString verb = arguments.takeFirst();
@@ -639,6 +930,9 @@ int runIdentityCli(QStringList arguments, bool json)
     }
     if (verb == QLatin1String("retract")) {
         return runResolve(ResolveAudioMatch::Decision::Retract, std::move(arguments), json);
+    }
+    if (verb == QLatin1String("convert-extension-observations")) {
+        return runConvertExtensionObservations(std::move(arguments), json);
     }
     return printError(QStringLiteral("Unknown identity subcommand: %1").arg(verb), json);
 }
