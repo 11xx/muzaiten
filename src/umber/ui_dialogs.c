@@ -1056,6 +1056,9 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     d->workflow_path[0] = '\0';
     d->review_split[0] = '\0';
     d->snapshot_delete = false;
+    d->confirm_playlist_name[0] = '\0';
+    d->confirm_track_count = -1;
+    d->confirm_is_core = false;
     d->radio_delete_pending = false;
     d->stop_after_dirty = false;
     d->resume_draft_dirty = false;
@@ -1805,6 +1808,10 @@ void mzt_dialogs_confirm(mzt_ui *ui, mzt_confirm_action action, const mzt_playli
     d->confirm_connection = st != NULL ? st->connection_generation : 0U;
     d->confirm_id = playlist != NULL ? playlist->id : 0;
     cat_copy(d->workflow_key, sizeof(d->workflow_key), playlist != NULL ? playlist->core_id : "");
+    cat_copy(d->confirm_playlist_name, sizeof(d->confirm_playlist_name),
+             playlist != NULL ? playlist->name : "");
+    d->confirm_track_count = playlist != NULL ? playlist->track_count : -1;
+    d->confirm_is_core = playlist != NULL ? playlist->is_core : false;
     if (action == MZT_CONFIRM_REMOVE_SCROBBLER) {
         d->confirm_scrobbler = (mzt_scrobbler_dest){0};
         d->confirm_scrobble_rev = st != NULL ? st->scrobble_push_rev : 0U;
@@ -2206,6 +2213,37 @@ static void dlg_emit_header_close_btn(mzt_ui *ui, const gishur_box *b) {
                         isz, isz, 0.0f, hov ? p.ink : p.secondary_ink, 0U);
     /* Index 1 keeps header close distinct from footer Close/Cancel (index 0) in ui_access.c. */
     (void)dlg_hits_push(&ui->dlg, MZT_DHIT_CLOSE, b, DACT_NONE, 1, 0, "Close", false, true);
+}
+
+
+static void dlg_count_confirm_selection(const mzt_dialog_state *d, size_t *out_playlists, size_t *out_snaps) {
+    size_t pl = 0U;
+    size_t sn = 0U;
+    for (size_t i = 0U; i < d->confirm_count; ++i) {
+        if (d->confirm_items[i].snapshot) {
+            sn++;
+        } else {
+            pl++;
+        }
+    }
+    *out_playlists = pl;
+    *out_snaps = sn;
+}
+
+static const char *dlg_delete_confirm_title(const mzt_dialog_state *d) {
+    if (d->confirm_action == MZT_CONFIRM_DELETE_PLAYLIST) {
+        return "Delete playlist?";
+    }
+    size_t pl = 0U;
+    size_t sn = 0U;
+    dlg_count_confirm_selection(d, &pl, &sn);
+    if (pl > 0U && sn == 0U) {
+        return pl == 1U ? "Delete playlist?" : "Delete playlists?";
+    }
+    if (sn > 0U && pl == 0U) {
+        return sn == 1U ? "Delete saved queue?" : "Delete saved queues?";
+    }
+    return "Delete selected items?";
 }
 
 static void dlg_emit_combo(mzt_ui *ui, uint32_t elem, const gishur_box *b, int combo_id,
@@ -3485,6 +3523,9 @@ static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *
     case MZT_DLG_CONFIRM_ACTION:
         if (d->confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER) {
             w = 480.0f; h = 268.0f;
+        } else if (d->confirm_action == MZT_CONFIRM_DELETE_PLAYLIST ||
+                   d->confirm_action == MZT_CONFIRM_DELETE_SELECTION) {
+            w = 416.0f; h = 198.0f;
         } else {
             w = 440.0f; h = 176.0f;
         }
@@ -3552,6 +3593,61 @@ static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *
 
 static gishur_box playlist_box(float x, float y, float w, float h) {
     return (gishur_box){x, y, w, h, gishur_attach_idx_invalid(), 0U};
+}
+
+static float dlg_emit_delete_playlist_body(mzt_ui *ui, uint32_t *elem, float bx, float y,
+                                           float bw, uint16_t clip) {
+    const mzt_dialog_state *d = &ui->dlg;
+    const mzt_theme *th = ui->theme;
+    gishur_box icon_bg = playlist_box(bx + 2.0f, y + 6.0f, 42.0f, 42.0f);
+    uint32_t danger_fg = th->is_dark ? MZT_RGBA(252, 133, 142, 255) : MZT_RGBA(180, 35, 48, 255);
+    mzt_emit_fill(ui, (*elem)++, &icon_bg, 21.0f, th->err_bg, clip);
+    mzt_emit_image_xywh(ui, (*elem)++, MZT_IMG_TRASH, icon_bg.x + 11.0f, icon_bg.y + 11.0f,
+                        20.0f, 20.0f, 0.0f, danger_fg, clip);
+
+    float tx = icon_bg.x + icon_bg.width + 14.0f;
+    float tw = fmaxf(80.0f, bx + bw - tx);
+    const char *heading = NULL;
+    const char *detail = NULL;
+    if (d->confirm_action == MZT_CONFIRM_DELETE_PLAYLIST) {
+        heading = d->confirm_playlist_name[0] != '\0' ? d->confirm_playlist_name : "Selected playlist";
+        if (d->confirm_track_count > 1) {
+            detail = mzt_arena_printf(ui,
+                "This removes the playlist and its saved order. All %d songs stay in your library.",
+                d->confirm_track_count);
+        } else if (d->confirm_track_count == 1) {
+            detail = "This removes the playlist and its saved order. The song stays in your library.";
+        } else {
+            detail = "This removes the playlist and its saved order. Songs in your library are not affected.";
+        }
+    } else {
+        size_t pl = 0U;
+        size_t sn = 0U;
+        dlg_count_confirm_selection(d, &pl, &sn);
+        if (pl > 0U && sn > 0U) {
+            heading = mzt_arena_printf(ui, "%zu playlist%s and %zu saved queue%s",
+                                       pl, pl == 1U ? "" : "s", sn, sn == 1U ? "" : "s");
+            detail = "This removes the selected playlists and saved queues. Songs in your library stay intact.";
+        } else if (pl > 0U) {
+            heading = mzt_arena_printf(ui, "%zu selected playlist%s", pl, pl == 1U ? "" : "s");
+            detail = "This removes the selected playlists and their saved order. Songs in your library stay intact.";
+        } else {
+            heading = mzt_arena_printf(ui, "%zu saved queue%s", sn, sn == 1U ? "" : "s");
+            detail = "This removes the selected saved queues. Songs in your library stay intact.";
+        }
+    }
+
+    float cur_y = y + 4.0f;
+    gishur_box hb = playlist_box(tx, cur_y, tw, 22.0f);
+    mzt_emit_text(ui, (*elem)++, &hb, mzt_arena_ellipsize(ui, heading, tw, STYLE_HEADING),
+                  STYLE_HEADING, th->text_primary, false, false, clip);
+    cur_y += 26.0f;
+
+    float desc_h = 0.0f;
+    dlg_emit_wrapped_2lines(ui, (*elem)++, tx, cur_y, tw, detail, STYLE_SMALL,
+                            th->text_secondary, 19.0f, clip, &desc_h);
+    cur_y += desc_h + 8.0f;
+    return cur_y > (icon_bg.y + icon_bg.height + 8.0f) ? cur_y : (icon_bg.y + icon_bg.height + 8.0f);
 }
 
 static void dlg_emit_playlist_line(mzt_ui *ui, uint32_t elem, const gishur_box *rect, const char *text,
@@ -6463,6 +6559,9 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             : mzt_dialog_title(d->active);
     if (d->active == MZT_DLG_CONFIRM_ACTION && d->confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER) {
         dialog_title = "Remove scrobbler";
+    } else if (d->active == MZT_DLG_CONFIRM_ACTION &&
+               (d->confirm_action == MZT_CONFIRM_DELETE_PLAYLIST || d->confirm_action == MZT_CONFIRM_DELETE_SELECTION)) {
+        dialog_title = dlg_delete_confirm_title(d);
     }
     mzt_emit_text(ui, ID_DLG_HDR, &title_box, mzt_arena_ellipsize(ui, dialog_title, title_w, STYLE_HEADING),
                   STYLE_HEADING, pal.ink, false, false, 0U);
@@ -6594,6 +6693,11 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
                                         th->text_primary, 20.0f, bclip, &height);
                 y += height + 6.0f;
             }
+            break;
+        }
+        if (d->confirm_action == MZT_CONFIRM_DELETE_PLAYLIST ||
+            d->confirm_action == MZT_CONFIRM_DELETE_SELECTION) {
+            y = dlg_emit_delete_playlist_body(ui, &elem, bx, y, bw, bclip);
             break;
         }
         dlg_emit_wrapped_2lines(ui, elem++, bx, y + 6.0f, bw, d->confirm_text,
@@ -7625,7 +7729,9 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         } else {
             dlg_footer_emit_pair_right(ui, &fb, &elem,
                                        "Cancel", DLG_BTN_SECONDARY,
-                                       "Confirm", DLG_BTN_DESTRUCTIVE,
+                                       d->confirm_action == MZT_CONFIRM_DELETE_PLAYLIST ? "Delete playlist" :
+                                       d->confirm_action == MZT_CONFIRM_DELETE_SELECTION ? "Delete selected" : "Confirm",
+                                       DLG_BTN_DESTRUCTIVE,
                                        true, DACT_CONFIRM_ACTION, 0, 0);
         }
         break;

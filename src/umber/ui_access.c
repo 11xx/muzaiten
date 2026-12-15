@@ -957,9 +957,14 @@ static void dialog(mzt_access *a, const char *root) {
         }
         return;
     }
+    const char *dlg_title = mzt_dialog_title(d->editor_remote ? MZT_DLG_REMOTE_PUSH : d->active);
+    if (d->active == MZT_DLG_CONFIRM_ACTION && d->confirm_action == MZT_CONFIRM_DELETE_PLAYLIST) {
+        dlg_title = "Delete playlist?";
+    } else if (d->active == MZT_DLG_CONFIRM_ACTION && d->confirm_action == MZT_CONFIRM_DELETE_SELECTION) {
+        dlg_title = "Delete selected playlists?";
+    }
     const char *p = node(a, root, a->ui->hub.page == MZT_SETTINGS_SCROBBLING ? d->card_rect : settings_bounds(a->ui, d->card_rect), format(a, "dialog/window[%d]", d->active),
-                         "dialog", mzt_dialog_title(d->editor_remote ? MZT_DLG_REMOTE_PUSH : d->active),
-                         "", ENABLED | MODAL, SCROLL);
+                         "dialog", dlg_title, "", ENABLED | MODAL, SCROLL);
     if (a->ui->hub.page != MZT_SETTINGS_SCROBBLING) categories(a, p);
     static const char *const roles[] = {"", "button", "button", "checkbox", "row", "entry", "entry", "slider", "tab", "combobox", "label"};
     for (int i = 0; i < d->hit_count; ++i) {
@@ -1080,10 +1085,18 @@ static void modal(mzt_access *a, const char *root) {
         }
     }
     if (k == MZT_MODAL_TEXT_PROMPT) {
+        if (u->popup_prompt_close_x_rect.visible) {
+            button(a, p, popup(u->popup_prompt_close_x_rect), "modal/dismiss", "Close");
+        }
         editor(a, p, popup(u->popup_prompt_input_rect), "modal/prompt", secret ? "Extension input" : u->prompt_label,
                &u->modal_text_input, secret);
+        if (u->popup_prompt_back_rect.visible) {
+            button(a, p, popup(u->popup_prompt_back_rect), "modal/back", "Existing playlists");
+        }
+        bool ok_enabled = !mzt_prompt_is_playlist_action(u->prompt_action) || mzt_prompt_has_trimmed_text(u);
         node(a, p, popup(u->popup_prompt_ok_rect), "modal/accept", "button",
-             !secret && *u->prompt_ok_label ? u->prompt_ok_label : "OK", "", ENABLED | (secret ? PRIVATE : 0), ACT);
+             !secret && *u->prompt_ok_label ? u->prompt_ok_label : "OK", "",
+             (ok_enabled ? ENABLED : 0) | (secret ? PRIVATE : 0), ok_enabled ? ACT : 0);
     } else if (k == MZT_MODAL_CONFIRM_FORGET) {
         node(a, p, popup(u->forget_imported_rect), "modal/imported", "checkbox", "Include imported listens", "",
              ENABLED | CHECKED(u->forget_include_imported), ACT);
@@ -1106,21 +1119,52 @@ static void modal(mzt_access *a, const char *root) {
         button(a, p, popup(u->popup_diff_fork_rect), "modal/fork", "Fork queue");
         button(a, p, popup(u->popup_diff_remote_rect), "modal/push", "Review upstream");
     } else if (k == MZT_MODAL_ADD_TO_PLAYLIST) {
-        button(a, p, popup(u->popup_add_pl_new_rect), "modal/new", "New playlist");
+        if (u->popup_add_pl_close_x_rect.visible) {
+            button(a, p, popup(u->popup_add_pl_close_x_rect), "modal/dismiss", "Close");
+        }
+        gishur_box sbox = popup(u->popup_add_pl_search_rect);
+        if (u->popup_add_pl_search_clear_rect.visible && sbox.width > 30.0f) {
+            sbox.width -= 26.0f;
+        }
+        editor(a, p, sbox, "modal/playlist-search", "Find a playlist", &u->add_pl_search_input, false);
+        if (u->popup_add_pl_search_clear_rect.visible) {
+            button(a, p, popup(u->popup_add_pl_search_clear_rect), "modal/playlist-search-clear", "Clear playlist search");
+        }
         gishur_box vp = popup(u->popup_add_pl_list_rect);
         const char *list = node(a, p, vp, "modal/playlists", "list", "Playlists", "", ENABLED, SCROLL);
-        bool live = a->st->playlists_loaded || a->st->playlist_count;
-        if (u->album_add.count && (!a->st->playlists_loaded || a->st->playlist_list_push != a->st->playlists_push_rev)) live = false;
-        int count = live ? (int)a->st->playlist_count : u->album_add.count ? 0 : 5;
-        for (int i = (int)(u->add_pl_scroll_y / 30); i < count; ++i) {
-            float y = vp.y + (float)i * 30 - (float)u->add_pl_scroll_y + 1;
-            if (y > vp.y + vp.height) break;
-            button(a, list, line(vp, y, 28), format(a, "modal/playlist[%" PRId64 "]", live ? a->st->playlists[i].id : (int64_t)i),
-                   live ? a->st->playlists[i].name : mzt_demo_playlist_name(i));
+        bool live = false;
+        int vis_count = mzt_add_pl_visible_count(u, a->st, &live);
+        int sel_idx = mzt_add_pl_resolve_selected(u, a->st);
+        float pitch = (float)MZT_ADD_PL_ROW_PITCH;
+        int first = (int)(u->add_pl_scroll_y / (double)pitch);
+        if (first < 0) first = 0;
+        for (int vi = first; vi < vis_count; ++vi) {
+            float y = vp.y + (float)vi * pitch - (float)u->add_pl_scroll_y + 1.0f;
+            if (y >= vp.y + vp.height) break;
+            int idx = mzt_add_pl_visible_at(u, a->st, vi);
+            if (idx < 0) continue;
+            const char *pname = mzt_add_pl_item_name(a->st, live, idx);
+            if (pname == NULL || pname[0] == '\0') pname = "Untitled playlist";
+            int cnt = mzt_add_pl_item_track_count(a->st, live, idx);
+            const char *rid = (live && (size_t)idx < a->st->playlist_count && a->st->playlists[idx].core_id[0])
+                ? format(a, "modal/playlist[%s]", a->st->playlists[idx].core_id)
+                : format(a, "modal/playlist[%" PRId64 "]",
+                         (live && (size_t)idx < a->st->playlist_count && a->st->playlists[idx].id > 0)
+                             ? a->st->playlists[idx].id : (int64_t)idx);
+            const char *desc = format(a, "%d %s", cnt, cnt == 1 ? "song" : "songs");
+            node(a, list, line(vp, y, pitch - 2.0f), rid, "button", pname, desc,
+                 ENABLED | SELECTED(idx == sel_idx), ACT);
         }
+        if (u->popup_add_pl_new_rect.visible) {
+            button(a, p, popup(u->popup_add_pl_new_rect), "modal/new", "New playlist");
+        }
+        bool can_add = sel_idx >= 0 && (u->album_add.count == 0U || live);
+        node(a, p, popup(u->popup_add_pl_confirm_rect), "modal/add", "button", "Add", "",
+             can_add ? ENABLED : 0, can_add ? ACT : 0);
     }
     button(a, p, popup(u->popup_modal_close_rect), "modal/close",
-           k == MZT_MODAL_TEXT_PROMPT || k == MZT_MODAL_CONFIRM_FORGET ? "Cancel" : "Close");
+           k == MZT_MODAL_TEXT_PROMPT || k == MZT_MODAL_CONFIRM_FORGET || k == MZT_MODAL_ADD_TO_PLAYLIST
+               ? "Cancel" : "Close");
 }
 
 static void menus(mzt_access *a, const char *root, uint64_t owner) {

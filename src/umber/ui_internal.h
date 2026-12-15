@@ -1671,6 +1671,10 @@ struct mzt_ui {
     double add_pl_scroll_y;
     double add_pl_max_scroll;
     mzt_overlay_scrollbar add_pl_sb;
+    p6_text_input add_pl_search_input;
+    int add_pl_selected_idx;
+    int64_t add_pl_selected_id;
+    char add_pl_selected_core_id[128];
     mzt_smooth_scroller diff_modal_smooth;
     double diff_modal_scroll_y;
     double diff_modal_max_scroll;
@@ -1702,6 +1706,10 @@ struct mzt_ui {
     mzt_popup_rect popup_files_root_rect;
     mzt_popup_rect popup_add_pl_list_rect;
     mzt_popup_rect popup_add_pl_new_rect;
+    mzt_popup_rect popup_add_pl_search_rect;
+    mzt_popup_rect popup_add_pl_search_clear_rect;
+    mzt_popup_rect popup_add_pl_confirm_rect;
+    mzt_popup_rect popup_add_pl_close_x_rect;
     mzt_popup_rect popup_diff_include_rect;
     mzt_popup_rect popup_diff_list_rect;
     mzt_popup_rect popup_diff_btn_update_rect;
@@ -1723,12 +1731,15 @@ struct mzt_ui {
     mzt_popup_rect popup_prompt_input_rect;
     mzt_popup_rect popup_prompt_ok_rect;
     mzt_popup_rect popup_prompt_cancel_rect;
+    mzt_popup_rect popup_prompt_back_rect;
+    mzt_popup_rect popup_prompt_close_x_rect;
 
     /* Cached inner text viewport rects for p6_text_input hit/drag/IME area sync */
     gishur_box last_search_text_box;
     gishur_box last_ext_search_text_box;
     gishur_box last_filter_text_box[3];
     gishur_box last_prompt_text_box;
+    gishur_box last_add_pl_search_text_box;
     uint64_t last_caret_blink_phase;
 
     /* Draggable splitters, column resize/reorder & tab drag-reorder state */
@@ -2374,6 +2385,7 @@ void mzt_files_preserve_selection(mzt_ui *ui);
 void mzt_files_restore_selection(mzt_ui *ui);
 void mzt_refresh_files_entries_live(mzt_ui *ui, const mzt_ipc_state *ipc);
 const char *mzt_demo_playlist_name(int index);
+int mzt_demo_playlist_count(int index);
 const char *mzt_demo_extension_title(const mzt_ui *ui, int index);
 
 enum {
@@ -2493,6 +2505,27 @@ bool mzt_ui_ensure_tmp_filtered(mzt_ui *ui, int need);
 bool mzt_ui_ensure_pl_sb_entries(mzt_ui *ui, int need);
 bool mzt_ui_ensure_vis_pl_sb(mzt_ui *ui, int need);
 bool mzt_ui_set_add_pl_paths(mzt_ui *ui, const char *const *paths, int count);
+
+enum {
+    MZT_ADD_PL_ROW_PITCH = 46,
+};
+
+bool mzt_add_pl_use_live(const mzt_ui *ui, const mzt_ipc_state *st);
+int mzt_add_pl_total_count(const mzt_ui *ui, const mzt_ipc_state *st, bool *out_live);
+const char *mzt_add_pl_item_name(const mzt_ipc_state *st, bool live, int idx);
+int mzt_add_pl_item_track_count(const mzt_ipc_state *st, bool live, int idx);
+bool mzt_add_pl_name_matches(const char *name, const char *query);
+int mzt_add_pl_visible_count(const mzt_ui *ui, const mzt_ipc_state *st, bool *out_live);
+int mzt_add_pl_visible_at(const mzt_ui *ui, const mzt_ipc_state *st, int vis_pos);
+int mzt_add_pl_visible_pos(const mzt_ui *ui, const mzt_ipc_state *st, int orig_idx);
+int mzt_add_pl_resolve_selected(mzt_ui *ui, const mzt_ipc_state *st);
+void mzt_add_pl_select_index(mzt_ui *ui, const mzt_ipc_state *st, int idx);
+void mzt_add_pl_reset_state(mzt_ui *ui, const mzt_ipc_state *st);
+bool mzt_add_pl_can_create_new(const mzt_ui *ui, const mzt_ipc_state *st);
+bool mzt_add_pl_has_duplicate_name(const mzt_ipc_state *st, bool live, int idx);
+bool mzt_prompt_is_playlist_action(mzt_prompt_action action);
+bool mzt_prompt_has_trimmed_text(const mzt_ui *ui);
+bool mzt_prompt_matches_existing_playlist(const mzt_ui *ui, const mzt_ipc_state *st);
 
 /* Uncapped multi-selection helpers (ui_core.c) */
 void mzt_sel_clear(mzt_ui *ui);
