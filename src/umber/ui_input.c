@@ -3898,7 +3898,7 @@ static void open_queue_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_visibl
     }
     mzt_ctx_menu_add_check(ui, "Autoplay", ui->autoplay_enabled, CTX_Q_TOGGLE_AUTOPLAY, 0, NULL);
     {
-        char src_lbl[128];
+        char src_lbl[192];
         snprintf(src_lbl, sizeof(src_lbl), "Autoplay source: %s...", autoplay_source_pref_label(st));
         mzt_ctx_menu_add_item(ui, src_lbl, NULL, CTX_Q_OPEN_AUTOPLAY_SOURCES, 0, NULL);
     }
@@ -4932,7 +4932,7 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
     case CTX_Q_SET_AUTOPLAY_SOURCE: {
         const char *src_id = it.arg_str[0] != '\0' ? it.arg_str : "auto";
         if (ipc != NULL) mzt_ipc_queue_set_autoplay_source(ipc, src_id);
-        char notice_buf[160];
+        char notice_buf[320];
         snprintf(notice_buf, sizeof(notice_buf), "Autoplay source: %s", it.label[0] != '\0' ? it.label : src_id);
         mzt_ui_set_notice(ui, notice_buf);
         return true;
