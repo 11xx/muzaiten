@@ -6460,6 +6460,242 @@ done:
     return ok;
 }
 
+static bool smoke_classic_rating_hits_ok(const mzt_ui *ui, const umber_frame *frame) {
+    if (smoke_frame_has_text(frame, 0U, "\xE2\x80\x94") || ui->dlg.hit_count <= 0) {
+        return false;
+    }
+    const gishur_box cr = ui->dlg.card_rect;
+    for (int i = 0; i < ui->dlg.hit_count; ++i) {
+        const gishur_box hr = ui->dlg.hits[i].rect;
+        if (hr.x < cr.x - 1.0f || hr.y < cr.y - 1.0f ||
+            (hr.x + hr.width) > (cr.x + cr.width) + 1.0f ||
+            (hr.y + hr.height) > (cr.y + cr.height) + 1.0f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool smoke_classic_rating_flow(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st,
+                                      mzt_renderer *rnd, int peer, const char **out_step) {
+    const int width = 1280;
+    const int height = 800;
+    char wire[16384];
+    umber_frame frame = {0};
+
+    *out_step = "rating review light and dark comparison cards";
+    mzt_ui_set_theme(ui, MZT_THEME_LIGHT);
+    mzt_dialogs_open_rating_review(ui, NULL, ipc, NULL);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t list_id = smoke_command_id(wire, "rating-review-list");
+    if (list_id == 0U || !smoke_reply(peer, ipc, list_id,
+            "\"ok\":true,\"items\":[{\"title\":\"Blue in Green\","
+            "\"path\":\"/music/Miles Davis/Kind of Blue/03 Blue in Green.flac\","
+            "\"recording\":\"recording_blue\",\"token\":\"tok-blue\","
+            "\"observed_rating\":60,\"intended_rating\":100,"
+            "\"can_apply\":true,\"can_keep_file\":true}],"
+            "\"splits\":[{\"link\":\"split-link-1\",\"left\":\"Take A\",\"right\":\"Take B\",\"split\":false}]")) {
+        return false;
+    }
+    for (int theme_idx = 0; theme_idx < 2; ++theme_idx) {
+        mzt_ui_set_theme(ui, theme_idx == 0 ? MZT_THEME_LIGHT : MZT_THEME_DARK);
+        if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+            !smoke_classic_rating_hits_ok(ui, &frame) ||
+            !smoke_frame_has_text(&frame, 0U, "Review rating change") ||
+            !smoke_frame_has_text(&frame, 0U, "File rating") ||
+            !smoke_frame_has_text(&frame, 0U, "Library rating") ||
+            !smoke_frame_has_text(&frame, 0U, "60 / 100") ||
+            !smoke_frame_has_text(&frame, 0U, "100 / 100") ||
+            !smoke_frame_has_text(&frame, 0U, "Write the library rating (5 stars, 100 / 100)") ||
+            !smoke_frame_has_text(&frame, 0U, "Apply to file") ||
+            !smoke_frame_has_text(&frame, 0U, "Split recording (Take A / Take B)")) {
+            return false;
+        }
+    }
+
+    *out_step = "card selection previews consequence without writing";
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_click_dialog_text(ui, ipc, &frame, "File rating") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0U, "\"03 Blue in Green.flac\" will stay unchanged.")) {
+        return false;
+    }
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (smoke_command_id(wire, "rating-review-resolve") != 0U) {
+        return false;
+    }
+    send_key_ev(ui, ipc, SDLK_RIGHT, SDL_KMOD_NONE);
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0U, "Write the library rating (5 stars, 100 / 100)")) {
+        return false;
+    }
+    send_key_ev(ui, ipc, SDLK_LEFT, SDL_KMOD_NONE);
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_dialog_text(ui, ipc, &frame, "Keep file")) {
+        return false;
+    }
+
+    *out_step = "keep_file command and failure surface";
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    mzt_json *req = smoke_find_command(wire, "rating-review-resolve");
+    const mzt_json *args = mzt_json_get(req, "args");
+    bool keep_ok = strcmp(mzt_json_str(mzt_json_get(args, "action"), ""), "keep_file") == 0 &&
+                   strcmp(mzt_json_str(mzt_json_get(args, "token"), ""), "tok-blue") == 0;
+    mzt_json_free(req);
+    uint64_t resolve_id = smoke_command_id(wire, "rating-review-resolve");
+    if (!keep_ok || resolve_id == 0U ||
+        !smoke_reply(peer, ipc, resolve_id, "\"ok\":false,\"error\":\"The rating review item changed\"")) {
+        return false;
+    }
+    (void)mzt_dialogs_tick(ui, 100.0);
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0U, "The rating review item changed")) {
+        return false;
+    }
+
+    *out_step = "split recording and correction label";
+    ui->dlg.scroll_y = ui->dlg.max_scroll;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_dialog_text(ui, ipc, &frame, "Split recording")) {
+        return false;
+    }
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    req = smoke_find_command(wire, "rating-review-resolve");
+    args = mzt_json_get(req, "args");
+    bool split_ok = strcmp(mzt_json_str(mzt_json_get(args, "action"), ""), "split_recording") == 0 &&
+                    strcmp(mzt_json_str(mzt_json_get(args, "link"), ""), "split-link-1") == 0;
+    mzt_json_free(req);
+    uint64_t split_id = smoke_command_id(wire, "rating-review-resolve");
+    if (!split_ok || split_id == 0U ||
+        !smoke_reply(peer, ipc, split_id, "\"ok\":true,\"split\":\"split-after-1\"")) {
+        return false;
+    }
+    (void)mzt_dialogs_tick(ui, 120.0);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    list_id = smoke_command_id(wire, "rating-review-list");
+    if (list_id == 0U || !smoke_reply(peer, ipc, list_id,
+            "\"ok\":true,\"items\":[{\"title\":\"Blue in Green\",\"path\":\"/music/03 Blue in Green.flac\","
+            "\"token\":\"tok-corr\",\"observed_missing\":true,\"intended_rating\":null,"
+            "\"can_apply\":true,\"can_keep_file\":false}]") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_classic_rating_hits_ok(ui, &frame) ||
+        !smoke_frame_has_text(&frame, 0U, "Apply correction") ||
+        !smoke_frame_has_text(&frame, 0U, "No rating tags") ||
+        !smoke_frame_has_text(&frame, 0U, "Clear rating")) {
+        return false;
+    }
+    mzt_dialogs_close(ui, NULL);
+    return true;
+}
+
+static bool smoke_classic_dup_and_conflict(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st,
+                                           mzt_renderer *rnd, int peer, const char **out_step) {
+    const int width = 1280;
+    const int height = 800;
+    char wire[16384];
+    umber_frame frame = {0};
+
+    *out_step = "duplicate copies metadata, badges, and unpin";
+    mzt_dialogs_open(ui, MZT_DLG_DUPLICATE_COPIES, ipc, NULL);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t dup_id = smoke_command_id(wire, "duplicate-copies-list");
+    if (dup_id == 0U || !smoke_reply(peer, ipc, dup_id,
+            "\"ok\":true,\"groups\":[{\"id\":92,\"copies\":["
+            "{\"title\":\"So What\",\"artist\":\"Miles Davis\",\"album\":\"Kind of Blue\","
+            "\"path\":\"/music/so-what-16.flac\",\"quality\":\"FLAC 16-bit\",\"size_bytes\":28416000,"
+            "\"pinned\":true,\"best\":false},"
+            "{\"title\":\"So What\",\"artist\":\"Miles Davis\",\"album\":\"Kind of Blue\","
+            "\"path\":\"/music/so-what-24.flac\",\"quality\":\"FLAC 24-bit\",\"size_bytes\":56832000,"
+            "\"pinned\":false,\"best\":true}]}]") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_dialog_text(ui, ipc, &frame, "So What") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_classic_rating_hits_ok(ui, &frame) ||
+        !smoke_frame_has_text(&frame, 0U, "Best quality") ||
+        !smoke_frame_has_text(&frame, 0U, "Pinned") ||
+        !smoke_frame_has_text(&frame, 0U, "MB") ||
+        !smoke_click_dialog_text(ui, ipc, &frame, "Unpin group")) {
+        return false;
+    }
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    mzt_json *req = smoke_find_command(wire, "duplicate-copy-pin");
+    const mzt_json *args = mzt_json_get(req, "args");
+    bool unpin_ok = mzt_json_i64(mzt_json_get(args, "group_id"), 0) == 92 &&
+                    strcmp(mzt_json_str(mzt_json_get(args, "path"), "x"), "") == 0;
+    mzt_json_free(req);
+    uint64_t pin_id = smoke_command_id(wire, "duplicate-copy-pin");
+    if (!unpin_ok || pin_id == 0U || !smoke_reply(peer, ipc, pin_id, "\"ok\":true,\"updated\":true")) {
+        return false;
+    }
+    mzt_dialogs_close(ui, NULL);
+
+    *out_step = "annotation conflict side-by-side cards and resolve";
+    mzt_dialogs_open_annotation(ui, "/music/so-what-24.flac", "", ipc, NULL);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t ann_id = smoke_command_id(wire, "personal-annotation-inspect");
+    if (ann_id == 0U || !smoke_reply(peer, ipc, ann_id,
+            "\"ok\":true,\"recording\":\"recording_sowhat\","
+            "\"rating\":{\"heads\":[\"r1\",\"r2\"],\"conflict\":true,\"values\":["
+            "{\"id\":\"r1\",\"origin\":\"desktop\",\"value\":0},"
+            "{\"id\":\"r2\",\"origin\":\"laptop\",\"state\":\"cleared\",\"value\":null}]},"
+            "\"preference\":{\"heads\":[\"p1\",\"p2\"],\"conflict\":true,\"values\":["
+            "{\"id\":\"p1\",\"origin\":\"desktop\",\"value\":\"like\"},"
+            "{\"id\":\"p2\",\"origin\":\"laptop\",\"state\":\"erased\",\"value\":null}]}") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_classic_rating_hits_ok(ui, &frame) ||
+        !smoke_frame_has_text(&frame, 0U, "Keep 0 / 100") ||
+        !smoke_frame_has_text(&frame, 0U, "Keep Cleared") ||
+        !smoke_frame_has_text(&frame, 0U, "Keep Liked") ||
+        !smoke_frame_has_text(&frame, 0U, "Cannot select") ||
+        !smoke_click_dialog_text(ui, ipc, &frame, "Keep Liked")) {
+        return false;
+    }
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    req = smoke_find_command(wire, "personal-annotation-resolve");
+    args = mzt_json_get(req, "args");
+    bool res_ok = strcmp(mzt_json_str(mzt_json_get(args, "recording"), ""), "recording_sowhat") == 0 &&
+                  strcmp(mzt_json_str(mzt_json_get(args, "kind"), ""), "preference") == 0 &&
+                  strcmp(mzt_json_str(mzt_json_get(args, "value"), ""), "like") == 0;
+    mzt_json_free(req);
+    mzt_dialogs_close(ui, NULL);
+    return res_ok;
+}
+
+static bool smoke_classic_rating_review_dialogs(mzt_renderer *rnd) {
+    int pair[2] = {-1, -1};
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    bool ok = false;
+    const char *step = "handshake";
+    char wire[16384];
+    if (ui == NULL || ipc == NULL || socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) != 0 ||
+        !mzt_ipc_attach_smoke_socket(ipc, pair[0])) {
+        goto done;
+    }
+    pair[0] = -1;
+    const int peer = pair[1];
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":true}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"subscribed\":true}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"queue_index\":0,\"queue_size\":0}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"tracks\":[],\"total\":0}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true}")) {
+        goto done;
+    }
+    ok = smoke_classic_rating_flow(ui, ipc, st, rnd, peer, &step) &&
+         smoke_classic_dup_and_conflict(ui, ipc, st, rnd, peer, &step);
+done:
+    if (!ok) {
+        fprintf(stderr, "smoke-layout: classic_rating_review_dialogs failed (%s)\n", step);
+    }
+    if (pair[0] >= 0) close(pair[0]);
+    if (pair[1] >= 0) close(pair[1]);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
 static bool smoke_drop(mzt_ui *ui, mzt_ipc *ipc, SDL_EventType type, const char *path) {
     SDL_Event ev = {.drop = {.type = type, .windowID = 7U, .data = path}};
     return mzt_dialogs_handle_drop(ui, &ev, ipc, NULL, true);
@@ -13302,6 +13538,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     if (!smoke_ext_manager_preferences(rnd)) return false;
     if (!smoke_player_annotations(rnd)) return false;
     if (!smoke_s3e_secondary_workflows(rnd)) return false;
+    if (!smoke_classic_rating_review_dialogs(rnd)) return false;
     if (!smoke_s3c_playlist_resolution_portable(rnd, width, height)) return false;
 
     if (!smoke_s3a_persistence(&ui->paths, ipc, rnd)) return false;
