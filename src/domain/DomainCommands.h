@@ -457,7 +457,8 @@ struct CoreCommand {
         BeginFileScan, UpdateFilePlacements, CompleteFileCapture, DeferFileCapture, ClearPendingFileCaptures, FinishFileScan, ApplyFileBindings, StageFileBindingRestore,
         EditLocalRating, ChangeRatingIntent, ResolveRatingDifference, SplitRatingBinding, PlaylistCommand, QueueCommand, EditRadioAnnotations,
         ProposeListingLink, ReconcileLegacyIdentities, AdmitAdHocLocalFile, AdmitFileChromaprint, AdmitAudioMatch, ResolveAudioMatch,
-        AdmitAuthorityResolution, AdmitAcoustIdCandidates, AdmitArtworkObservation, AdmitArtworkObservations, AdmitListingChromaprint> body;
+        AdmitAuthorityResolution, AdmitAcoustIdCandidates, AdmitArtworkObservation, AdmitArtworkObservations, AdmitListingChromaprint,
+        ConvertExtensionObservations> body;
     std::optional<std::uint64_t> expectedFrontier;
     std::optional<QueueRevision::Fence> queueRevision = {};
 };
@@ -504,6 +505,7 @@ struct CoreCommandOutcome {
     std::vector<std::string> evidenceIds = {};
     std::optional<AudioMatchOutcome> audioMatch = {};
     std::optional<AuthorityResolutionOutcome> authorityResolution = {};
+    std::optional<ConversionReceipt> conversion = {};
     bool playlistChanged = false; // live notification, excluded from receipts
     bool queueSnapshotsChanged = false;
     bool queueChanged = false; // live notification, excluded from receipts

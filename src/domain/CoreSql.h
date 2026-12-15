@@ -9,7 +9,13 @@
 #include <sys/types.h>
 #include <type_traits>
 
-namespace muzaiten::domain { struct AdmitCatalogue; struct ReconcileLegacyIdentities; }
+namespace muzaiten::domain {
+struct AdmitCatalogue;
+struct ConvertExtensionObservations;
+struct ExtensionConversionManifest;
+struct ExtensionConversionReport;
+struct ReconcileLegacyIdentities;
+}
 
 namespace muzaiten::domain::detail {
 
@@ -248,5 +254,28 @@ void upsertChromaprintIndex(const Database &db, RowId fileRid, RowId evidenceRid
     std::uint32_t algorithm, std::uint64_t durationMs, musicdata::ByteView fingerprint);
 void upsertFileSummary(const Database &db, RowId fileRid, RowId version, std::string_view nativePath,
     std::int64_t durationMs, musicdata::ByteView archive, std::int64_t archiveSize);
+ExtensionConversionReport planExtensionObservationConversion(
+    const Database &db,
+    const std::filesystem::path &coreFilePath,
+    const std::vector<ExtensionConversionManifest> &manifests,
+    bool liveInstanceDetected,
+    const std::function<bool()> &cancelled = {});
+CoreCommandOutcome executeExtensionObservationConversion(
+    const Database &db,
+    const std::filesystem::path &coreFilePath,
+    const ConvertExtensionObservations &command,
+    const std::function<bool()> &cancelled,
+    CatalogueCommit &commit);
+std::optional<std::string> lookupActiveV29Observation(
+    const Database &db,
+    const ExtensionCatalogue::ObservationIdentity &key,
+    const char *context,
+    bool hasRetirementTable,
+    std::string_view extension,
+    std::string_view account,
+    std::string_view service,
+    std::string_view item,
+    std::string_view opaqueKey,
+    std::string_view recordKind);
 
 }

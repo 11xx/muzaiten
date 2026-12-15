@@ -38,7 +38,29 @@ inline constexpr int observationCoordinateSchemaVersion = 30;
 inline constexpr int fileSummaryPendingSchemaVersion = 31;
 inline constexpr int draft5HeaderSchemaVersion = 32;
 inline constexpr int artworkIndexSchemaVersion = 33;
-inline constexpr int schemaVersion = artworkIndexSchemaVersion;
+inline constexpr int observationRetirementSchemaVersion = 34;
+inline constexpr int schemaVersion = observationRetirementSchemaVersion;
+
+inline constexpr const char *observationRetirementSchema[] = {
+    R"(CREATE TABLE ops_observation_identity_v29_retired(
+        extension TEXT NOT NULL COLLATE BINARY,
+        account TEXT NOT NULL COLLATE BINARY,
+        service TEXT NOT NULL COLLATE BINARY,
+        item TEXT NOT NULL COLLATE BINARY,
+        opaque_key TEXT NOT NULL COLLATE BINARY,
+        subject_kind INTEGER NOT NULL,
+        record_kind TEXT NOT NULL COLLATE BINARY,
+        PRIMARY KEY(extension,account,service,item,opaque_key,subject_kind,record_kind),
+        FOREIGN KEY(extension,account,service,item,opaque_key,subject_kind,record_kind)
+            REFERENCES ops_observation_identity_v29(extension,account,service,item,opaque_key,subject_kind,record_kind)
+    ) WITHOUT ROWID)",
+    R"(CREATE TABLE ops_observation_identity_conversion(
+        plan_digest TEXT PRIMARY KEY COLLATE BINARY,
+        sentinel_id TEXT NOT NULL UNIQUE COLLATE BINARY,
+        applied_at INTEGER NOT NULL,
+        frontier_after INTEGER NOT NULL
+    ) WITHOUT ROWID)",
+};
 
 inline constexpr const char *artworkIndexSchema[] = {
     R"(CREATE TABLE ops_artwork_index(
