@@ -472,8 +472,11 @@ static const char *dlg_rank_rule_label(mzt_ui *ui, const mzt_rank_rule *rule, bo
         return mzt_arena_printf(ui, "Music field: %s (%s)",
                                 rule->field, rule->descending ? "descending" : "ascending");
     }
-    if (strcmp(rule->kind, "preferredDirectory") == 0 && rule->param[0] != '\0' && !editing_dir) {
-        return mzt_arena_printf(ui, "%s: %s", label, rule->param);
+    if (strcmp(rule->kind, "preferredDirectory") == 0 && !editing_dir) {
+        if (rule->param[0] != '\0') {
+            return mzt_arena_printf(ui, "%s: %s", label, rule->param);
+        }
+        return mzt_arena_printf(ui, "%s (path required)", label);
     }
     return label;
 }

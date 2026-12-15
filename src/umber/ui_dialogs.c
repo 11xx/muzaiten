@@ -708,6 +708,11 @@ void mzt_dialogs_destroy(mzt_ui *ui) {
     ui->dlg.keybind_cap = 0U;
 }
 
+static void dlg_ranking_commit_dir_edit(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, bool collapse_if_valid);
+static bool dlg_ranking_sync_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *st);
+static bool dlg_ranking_validate_draft(const mzt_search_ranking *cfg, const char **out_error);
+static bool dlg_ranking_dir_input_dirty(const mzt_dialog_state *d);
+
 static void dlg_sync_panel_order_draft(mzt_ui *ui) {
     mzt_dialog_state *d = &ui->dlg;
     for (int i = 0; i < 4; ++i) {
@@ -856,6 +861,10 @@ static bool dlg_ti_commit_separator(mzt_ui *ui) {
 
 static void dlg_blur_inputs_raw(mzt_ui *ui) {
     if (ui == NULL) return;
+    if (ui->dlg.active == MZT_DLG_RANKING && ui->dlg.inputs[0].focused &&
+        ui->dlg.rank_selected_idx >= 0) {
+        dlg_ranking_commit_dir_edit(ui, ui->dlg.workflow_ipc, NULL, true);
+    }
     for (int i = 0; i < 3; ++i) {
         p6_text_input_set_focused(&ui->dlg.inputs[i], false, 0ULL);
     }
@@ -873,10 +882,11 @@ void mzt_dialogs_blur_inputs(mzt_ui *ui) {
 }
 
 static void dlg_focus_input(mzt_ui *ui, int idx, SDL_Window *win) {
-    if (ui->dlg.active == MZT_DLG_TRACK_INFO_CFG && ui->dlg.inputs[0].focused && idx != 0) {
-        (void)dlg_ti_commit_separator(ui);
+    if ((ui->dlg.active == MZT_DLG_RANKING || ui->dlg.active == MZT_DLG_TRACK_INFO_CFG) && idx == 0 && ui->dlg.inputs[0].focused) {
+        mzt_sync_text_input_mode(ui, win);
+        return;
     }
-    dlg_blur_inputs_raw(ui);
+    mzt_dialogs_blur_inputs(ui);
     if (idx >= 0 && idx < 3) {
         p6_text_input_set_focused(&ui->dlg.inputs[idx], true, (uint64_t)dlg_now_ms());
     } else {
@@ -1114,17 +1124,8 @@ static void dlg_sync_drafts_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *s
         d->library_shuffle_percent = st->library_shuffle_percent;
         d->radio_shuffle_percent = st->radio_shuffle_percent;
     }
-    if (d->active == MZT_DLG_RANKING && st->ranking_loaded) {
-        if (d->ranking_save_pending && !st->ranking_saving) {
-            d->ranking_save_pending = false;
-            if (st->ranking_rev != d->ranking_draft_rev) d->ranking_draft_dirty = false;
-        }
-        if (!d->ranking_draft_dirty && (!d->ranking_draft_loaded || st->ranking_rev != d->ranking_draft_rev) &&
-            mzt_search_ranking_copy(&d->ranking_draft, &st->ranking)) {
-            d->ranking_draft_loaded = true;
-            d->ranking_draft_rev = st->ranking_rev;
-            d->rank_selected_idx = -1;
-        }
+    if (d->active == MZT_DLG_RANKING) {
+        (void)dlg_ranking_sync_from_ipc(d, st);
     }
     if (d->active == MZT_DLG_CHECKPOINT_RESTORE && st->checkpoints_loaded &&
         d->inputs[0].len == 0U && st->recovery_folder[0] != '\0') {
@@ -1226,6 +1227,14 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     d->ranking_draft_dirty = false;
     d->ranking_draft_loaded = false;
     d->ranking_save_pending = false;
+    d->ranking_save_failed = false;
+    d->ranking_draft_gen = 0U;
+    d->ranking_sent_gen = 0U;
+    d->ranking_sent_search_rev = 0U;
+    d->ranking_sent_notice_rev = 0U;
+    d->ranking_open_notice_rev = 0U;
+    d->ranking_error[0] = '\0';
+    d->rank_edit_orig[0] = '\0';
     d->rank_add_kind = 0;
     d->rank_exclude_any = false;
     d->analysis_power = 0;
@@ -1314,6 +1323,12 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
         if (ipc != NULL) (void)mzt_ipc_taste_profile_status(ipc);
         break;
     case MZT_DLG_RANKING:
+        if (st != NULL) {
+            d->ranking_open_notice_rev = st->dialog_notice_rev;
+            d->ranking_save_pending = st->ranking_saving;
+            d->ranking_sent_search_rev = st->search_ranking_rev;
+            d->ranking_sent_notice_rev = st->dialog_notice_rev;
+        }
         if (ipc != NULL) (void)mzt_ipc_ranking_config_get(ipc);
         break;
     case MZT_DLG_GENRE_CURATION:
@@ -2014,6 +2029,9 @@ bool mzt_dialogs_tick(mzt_ui *ui, double now_ms) {
     if (d->active == MZT_DLG_PLAYBACK_PROFILE && d->audio_error_refresh && d->workflow_ipc != NULL) {
         d->audio_error_refresh = false;
         (void)mzt_ipc_audio_profile_status(d->workflow_ipc);
+    }
+    if (d->active == MZT_DLG_RANKING && st != NULL && dlg_ranking_sync_from_ipc(d, st)) {
+        return true;
     }
     if (d->workflow_serial && st != NULL) {
         const mzt_workflow_reply *reply = &st->workflows[MZT_WORKFLOW_ACTION];
@@ -8262,10 +8280,14 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         break;
     }
     case MZT_DLG_RANKING:
-        dlg_footer_emit_pair_right(ui, &fb, &elem, "Cancel", DLG_BTN_SECONDARY,
-                                   "Save", DLG_BTN_PRIMARY,
-                                   d->ranking_draft_loaded && !d->ranking_save_pending,
-                                   DACT_RANK_APPLY, 0, 0);
+        if (d->ranking_save_failed && !d->ranking_save_pending &&
+            d->ranking_draft_loaded && dlg_ranking_validate_draft(&d->ranking_draft, NULL)) {
+            const dlg_footer_item left[] = {
+                {"Retry", 72.0f, DLG_BTN_PRIMARY, false, true, DACT_RANK_APPLY, 0, 0},
+            };
+            dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, close_reserve);
+        }
+        dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
         break;
     case MZT_DLG_RADIO_CUSTOM: {
         const float pair_res = dlg_footer_measure_w(ui, "Close", 74.0f)
@@ -8418,9 +8440,32 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     if (playlist_dialog && !d->notice[0] && ipc != NULL) {
         f_err = ipc->playlist_notice_error;
     }
-    if (d->active == MZT_DLG_RANKING && !f_notice[0] && (d->ranking_save_pending || d->ranking_draft_dirty)) {
-        f_notice = d->ranking_save_pending ? "Saving..." : "Unsaved changes";
-        f_err = false;
+    if (d->active == MZT_DLG_RANKING) {
+        if (d->ranking_error[0] != '\0') {
+            f_notice = d->ranking_error;
+            f_err = true;
+        } else if (d->notice[0] != '\0' && d->notice_is_error) {
+            f_notice = d->notice;
+            f_err = true;
+        } else if (d->ranking_save_pending) {
+            f_notice = "Saving...";
+            f_err = false;
+        } else if (d->notice[0] != '\0') {
+            f_notice = d->notice;
+            f_err = false;
+        } else if (d->ranking_draft_dirty) {
+            f_notice = dlg_ranking_dir_input_dirty(d)
+                ? "Press Enter or leave field to apply directory."
+                : "Unsaved changes";
+            f_err = false;
+        } else if (ipc != NULL && ipc->dialog_notice[0] != '\0' &&
+                   ipc->dialog_notice_rev != d->ranking_open_notice_rev) {
+            f_notice = ipc->dialog_notice;
+            f_err = ipc->dialog_notice_is_error;
+        } else {
+            f_notice = "";
+            f_err = false;
+        }
     }
     if (f_notice[0] != '\0' && d->active != MZT_DLG_SOURCE_DIRS && d->active != MZT_DLG_GENRE_CURATION &&
         d->active != MZT_DLG_SEMANTIC_SEARCH && d->active != MZT_DLG_KEYBINDINGS &&
@@ -8805,96 +8850,544 @@ static void dlg_submit_scrobble_creds(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win)
     }
 }
 
-static bool dlg_edit_search_ranking(mzt_ui *ui, const mzt_dlg_hit *h, mzt_ipc *ipc, SDL_Window *win) {
-    mzt_dialog_state *d = &ui->dlg;
-    mzt_search_ranking *cfg = &d->ranking_draft;
-    if (!d->ranking_draft_loaded || d->ranking_save_pending) return true;
-    if (d->rank_selected_idx >= 0 && (size_t)d->rank_selected_idx < cfg->rule_count) {
-        mzt_rank_rule *rule = &cfg->rules[d->rank_selected_idx];
-        const char *path = p6_text_input_text(&d->inputs[0]);
-        if (strcmp(rule->param, path) != 0) {
-            cat_copy(rule->param, sizeof(rule->param), path);
-            d->ranking_draft_dirty = true;
+static size_t dlg_rank_trim_copy(const char *src, char *dst, size_t cap) {
+    if (dst == NULL || cap == 0U) {
+        return 0U;
+    }
+    if (src == NULL) {
+        dst[0] = '\0';
+        return 0U;
+    }
+    while (*src == ' ' || *src == '\t' || *src == '\r' || *src == '\n') {
+        src++;
+    }
+    size_t len = strlen(src);
+    while (len > 0U &&
+           (src[len - 1U] == ' ' || src[len - 1U] == '\t' || src[len - 1U] == '\r' || src[len - 1U] == '\n')) {
+        len--;
+    }
+    if (len >= cap) {
+        len = cap - 1U;
+    }
+    if (len > 0U) {
+        memcpy(dst, src, len);
+    }
+    dst[len] = '\0';
+    return len;
+}
+
+static bool dlg_ranking_is_blank(const char *s) {
+    if (s == NULL) {
+        return true;
+    }
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') {
+        s++;
+    }
+    return *s == '\0';
+}
+
+static bool dlg_ranking_validate_draft(const mzt_search_ranking *cfg, const char **out_error) {
+    for (size_t i = 0U; i < cfg->rule_count; ++i) {
+        const mzt_rank_rule *rule = &cfg->rules[i];
+        if (strcmp(rule->kind, "preferredDirectory") == 0 && dlg_ranking_is_blank(rule->param)) {
+            if (out_error != NULL) {
+                *out_error = "Enter a directory path for Preferred directory.";
+            }
+            return false;
         }
     }
-    size_t index = (size_t)h->index;
-    switch (h->action_id) {
-    case DACT_RANK_SELECT:
-        if (index < cfg->rule_count) {
-            d->rank_selected_idx = h->index;
-            (void)p6_text_input_set_text(&d->inputs[0], cfg->rules[index].param);
-            dlg_focus_input(ui, 0, win);
+    for (size_t i = 0U; i < cfg->exclude_count; ++i) {
+        if (dlg_ranking_is_blank(cfg->excludes[i].glob)) {
+            if (out_error != NULL) {
+                *out_error = "Exclusion glob pattern cannot be empty.";
+            }
+            return false;
         }
-        return true;
+    }
+    if (out_error != NULL) {
+        *out_error = NULL;
+    }
+    return true;
+}
+
+static bool dlg_ranking_equal(const mzt_search_ranking *a, const mzt_search_ranking *b) {
+    if (a->rule_count != b->rule_count || a->exclude_count != b->exclude_count) {
+        return false;
+    }
+    for (size_t i = 0U; i < a->rule_count; ++i) {
+        const mzt_rank_rule *ra = &a->rules[i];
+        const mzt_rank_rule *rb = &b->rules[i];
+        if (ra->enabled != rb->enabled || ra->descending != rb->descending ||
+            strcmp(ra->kind, rb->kind) != 0 || strcmp(ra->field, rb->field) != 0 ||
+            strcmp(ra->param, rb->param) != 0) {
+            return false;
+        }
+    }
+    for (size_t i = 0U; i < a->exclude_count; ++i) {
+        const mzt_rank_exclude *ea = &a->excludes[i];
+        const mzt_rank_exclude *eb = &b->excludes[i];
+        if (ea->any_field != eb->any_field || strcmp(ea->glob, eb->glob) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool dlg_ranking_dir_input_dirty(const mzt_dialog_state *d) {
+    if (d->rank_selected_idx < 0 || (size_t)d->rank_selected_idx >= d->ranking_draft.rule_count) {
+        return false;
+    }
+    const mzt_rank_rule *rule = &d->ranking_draft.rules[d->rank_selected_idx];
+    if (strcmp(rule->kind, "preferredDirectory") != 0) {
+        return false;
+    }
+    char trimmed[PATH_MAX];
+    (void)dlg_rank_trim_copy(p6_text_input_text(&d->inputs[0]), trimmed, sizeof(trimmed));
+    return strcmp(rule->param, trimmed) != 0;
+}
+
+static void dlg_ranking_keep_or_clear_selection(mzt_dialog_state *d) {
+    if (d->rank_selected_idx < 0) {
+        return;
+    }
+    if ((size_t)d->rank_selected_idx >= d->ranking_draft.rule_count ||
+        strcmp(d->ranking_draft.rules[d->rank_selected_idx].kind, "preferredDirectory") != 0) {
+        d->rank_selected_idx = -1;
+        d->rank_edit_orig[0] = '\0';
+        p6_text_input_set_focused(&d->inputs[0], false, 0ULL);
+        return;
+    }
+    if (!d->inputs[0].focused) {
+        const char *param = d->ranking_draft.rules[d->rank_selected_idx].param;
+        cat_copy(d->rank_edit_orig, sizeof(d->rank_edit_orig), param);
+        (void)p6_text_input_set_text(&d->inputs[0], param);
+    }
+}
+
+static void dlg_ranking_flush_save(mzt_dialog_state *d, mzt_ipc *ipc, bool force_retry) {
+    if (!d->ranking_draft_loaded) {
+        return;
+    }
+    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+
+    const char *val_err = NULL;
+    if (!dlg_ranking_validate_draft(&d->ranking_draft, &val_err)) {
+        d->ranking_draft_dirty = true;
+        cat_copy(d->ranking_error, sizeof(d->ranking_error), val_err);
+        cat_copy(d->notice, sizeof(d->notice), val_err);
+        d->notice_is_error = true;
+        return;
+    }
+
+    if (d->ranking_save_pending || (st != NULL && st->ranking_saving)) {
+        d->ranking_save_pending = true;
+        d->ranking_draft_dirty = true;
+        d->ranking_save_failed = false;
+        d->ranking_error[0] = '\0';
+        return;
+    }
+
+    if (!force_retry && st != NULL && st->ranking_loaded &&
+        dlg_ranking_equal(&d->ranking_draft, &st->ranking)) {
+        d->ranking_draft_dirty = dlg_ranking_dir_input_dirty(d);
+        d->ranking_save_failed = false;
+        d->ranking_sent_gen = d->ranking_draft_gen;
+        d->ranking_draft_rev = st->ranking_rev;
+        d->ranking_error[0] = '\0';
+        d->notice[0] = '\0';
+        d->notice_is_error = false;
+        return;
+    }
+
+    const uint64_t prev_search_rev = st != NULL ? st->search_ranking_rev : 0U;
+    const uint64_t prev_notice_rev = st != NULL ? st->dialog_notice_rev : 0U;
+    if (ipc == NULL || !mzt_ipc_ranking_config_set(ipc, &d->ranking_draft)) {
+        d->ranking_save_failed = true;
+        d->ranking_draft_dirty = true;
+        cat_copy(d->ranking_error, sizeof(d->ranking_error), "Could not save search ranking.");
+        cat_copy(d->notice, sizeof(d->notice), d->ranking_error);
+        d->notice_is_error = true;
+        return;
+    }
+
+    d->ranking_sent_gen = d->ranking_draft_gen;
+    d->ranking_save_failed = false;
+    d->ranking_error[0] = '\0';
+    d->notice[0] = '\0';
+    d->notice_is_error = false;
+
+    if (st != NULL && st->ranking_saving) {
+        d->ranking_save_pending = true;
+        d->ranking_sent_search_rev = prev_search_rev;
+        d->ranking_sent_notice_rev = prev_notice_rev;
+        d->ranking_draft_dirty = true;
+    } else {
+        d->ranking_save_pending = false;
+        if (st != NULL) {
+            d->ranking_draft_rev = st->ranking_rev;
+        }
+        d->ranking_draft_dirty = dlg_ranking_dir_input_dirty(d);
+        cat_copy(d->notice, sizeof(d->notice), "Ranking settings saved.");
+        d->notice_is_error = false;
+    }
+}
+
+static bool dlg_ranking_sync_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *st) {
+    if (d == NULL || st == NULL || d->active != MZT_DLG_RANKING) {
+        return false;
+    }
+    bool changed = false;
+    mzt_ipc *wipc = (d->workflow_ipc != NULL && mzt_ipc_get_state(d->workflow_ipc) == st)
+        ? d->workflow_ipc : NULL;
+
+    if (d->ranking_save_pending && !st->ranking_saving) {
+        d->ranking_save_pending = false;
+        changed = true;
+        const bool error_reply =
+            st->dialog_notice_rev != d->ranking_sent_notice_rev && st->dialog_notice_is_error;
+        const bool ok_reply =
+            !error_reply && st->search_ranking_rev != d->ranking_sent_search_rev;
+
+        if (ok_reply) {
+            d->ranking_save_failed = false;
+            d->ranking_error[0] = '\0';
+            if (d->ranking_draft_gen != d->ranking_sent_gen) {
+                if (st->ranking_loaded && dlg_ranking_equal(&d->ranking_draft, &st->ranking)) {
+                    d->ranking_sent_gen = d->ranking_draft_gen;
+                    d->ranking_draft_rev = st->ranking_rev;
+                    d->ranking_draft_dirty = dlg_ranking_dir_input_dirty(d);
+                } else {
+                    dlg_ranking_flush_save(d, wipc, false);
+                }
+            } else {
+                d->ranking_draft_dirty = dlg_ranking_dir_input_dirty(d);
+                if (st->ranking_loaded && (!d->ranking_draft_loaded || st->ranking_rev != d->ranking_draft_rev)) {
+                    if ((!d->ranking_draft_loaded || !dlg_ranking_equal(&d->ranking_draft, &st->ranking)) &&
+                        mzt_search_ranking_copy(&d->ranking_draft, &st->ranking)) {
+                        d->ranking_draft_loaded = true;
+                        dlg_ranking_keep_or_clear_selection(d);
+                    }
+                    d->ranking_draft_rev = st->ranking_rev;
+                }
+            }
+        } else {
+            const char *err = (error_reply && st->dialog_notice[0] != '\0')
+                ? st->dialog_notice : "Could not save search ranking.";
+            if (d->ranking_draft_gen != d->ranking_sent_gen &&
+                dlg_ranking_validate_draft(&d->ranking_draft, NULL)) {
+                dlg_ranking_flush_save(d, wipc, true);
+            } else {
+                d->ranking_save_failed = true;
+                d->ranking_draft_dirty = true;
+                cat_copy(d->ranking_error, sizeof(d->ranking_error), err);
+                cat_copy(d->notice, sizeof(d->notice), err);
+                d->notice_is_error = true;
+            }
+        }
+    }
+
+    if (st->ranking_loaded && !d->ranking_save_pending && !d->ranking_save_failed &&
+        !d->ranking_draft_dirty && !dlg_ranking_dir_input_dirty(d) &&
+        (!d->ranking_draft_loaded || st->ranking_rev != d->ranking_draft_rev)) {
+        if (mzt_search_ranking_copy(&d->ranking_draft, &st->ranking)) {
+            d->ranking_draft_loaded = true;
+            d->ranking_draft_rev = st->ranking_rev;
+            dlg_ranking_keep_or_clear_selection(d);
+            changed = true;
+        }
+    }
+
+    return changed;
+}
+
+static bool dlg_ranking_apply_dir_input(mzt_dialog_state *d) {
+    mzt_search_ranking *cfg = &d->ranking_draft;
+    if (d->rank_selected_idx < 0 || (size_t)d->rank_selected_idx >= cfg->rule_count) {
+        return false;
+    }
+    mzt_rank_rule *rule = &cfg->rules[d->rank_selected_idx];
+    if (strcmp(rule->kind, "preferredDirectory") != 0 || d->inputs[0].preedit_len > 0U) {
+        return false;
+    }
+    char trimmed[PATH_MAX];
+    (void)dlg_rank_trim_copy(p6_text_input_text(&d->inputs[0]), trimmed, sizeof(trimmed));
+    if (strcmp(p6_text_input_text(&d->inputs[0]), trimmed) != 0) {
+        (void)p6_text_input_set_text(&d->inputs[0], trimmed);
+    }
+    if (strcmp(rule->param, trimmed) == 0) {
+        return false;
+    }
+    cat_copy(rule->param, sizeof(rule->param), trimmed);
+    d->ranking_draft_gen++;
+    return true;
+}
+
+static void dlg_ranking_commit_dir_edit(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, bool collapse_if_valid) {
+    mzt_dialog_state *d = &ui->dlg;
+    mzt_search_ranking *cfg = &d->ranking_draft;
+    if (!d->ranking_draft_loaded) {
+        return;
+    }
+    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    if (st != NULL) {
+        (void)dlg_ranking_sync_from_ipc(d, st);
+    }
+    bool changed = dlg_ranking_apply_dir_input(d);
+    p6_text_input_set_focused(&d->inputs[0], false, 0ULL);
+    if (win != NULL) {
+        mzt_sync_text_input_mode(ui, win);
+    }
+    if (d->rank_selected_idx >= 0 && (size_t)d->rank_selected_idx < cfg->rule_count) {
+        const mzt_rank_rule *rule = &cfg->rules[d->rank_selected_idx];
+        if (strcmp(rule->kind, "preferredDirectory") == 0 && rule->param[0] != '\0') {
+            cat_copy(d->rank_edit_orig, sizeof(d->rank_edit_orig), rule->param);
+            if (collapse_if_valid) {
+                d->rank_selected_idx = -1;
+                d->rank_edit_orig[0] = '\0';
+            }
+        }
+    }
+    if (changed || !dlg_ranking_validate_draft(cfg, NULL)) {
+        dlg_ranking_flush_save(d, ipc, false);
+    } else if (!d->ranking_save_pending && !d->ranking_save_failed &&
+               st != NULL && st->ranking_loaded && dlg_ranking_equal(cfg, &st->ranking)) {
+        d->ranking_draft_dirty = false;
+        d->ranking_error[0] = '\0';
+    }
+}
+
+static void dlg_ranking_revert_dir_edit(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
+    mzt_dialog_state *d = &ui->dlg;
+    mzt_search_ranking *cfg = &d->ranking_draft;
+    if (d->rank_selected_idx >= 0 && (size_t)d->rank_selected_idx < cfg->rule_count) {
+        mzt_rank_rule *rule = &cfg->rules[d->rank_selected_idx];
+        if (strcmp(rule->kind, "preferredDirectory") == 0) {
+            if (strcmp(rule->param, d->rank_edit_orig) != 0) {
+                cat_copy(rule->param, sizeof(rule->param), d->rank_edit_orig);
+                d->ranking_draft_gen++;
+            }
+            (void)p6_text_input_set_text(&d->inputs[0], rule->param);
+            if (rule->param[0] != '\0') {
+                d->rank_selected_idx = -1;
+                d->rank_edit_orig[0] = '\0';
+            }
+        }
+    }
+    p6_text_input_set_focused(&d->inputs[0], false, 0ULL);
+    mzt_sync_text_input_mode(ui, win);
+
+    if (dlg_ranking_validate_draft(cfg, NULL)) {
+        if (!d->ranking_save_failed) {
+            d->ranking_error[0] = '\0';
+            d->notice[0] = '\0';
+            d->notice_is_error = false;
+        }
+        const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+        if (!d->ranking_save_pending && !d->ranking_save_failed && st != NULL && st->ranking_loaded) {
+            if (dlg_ranking_equal(cfg, &st->ranking)) {
+                d->ranking_draft_dirty = false;
+            } else {
+                dlg_ranking_flush_save(d, ipc, false);
+            }
+        }
+    }
+}
+
+static void dlg_ranking_on_input_changed(mzt_dialog_state *d, int slot) {
+    if (slot == 0) {
+        const mzt_ipc_state *st = d->workflow_ipc != NULL ? mzt_ipc_get_state(d->workflow_ipc) : NULL;
+        bool differs = st != NULL && st->ranking_loaded && !dlg_ranking_equal(&d->ranking_draft, &st->ranking);
+        d->ranking_draft_dirty = d->ranking_save_pending || d->ranking_save_failed ||
+                                 differs || dlg_ranking_dir_input_dirty(d) ||
+                                 !dlg_ranking_validate_draft(&d->ranking_draft, NULL);
+        if (d->notice_is_error && d->ranking_error[0] == '\0') {
+            d->notice[0] = '\0';
+            d->notice_is_error = false;
+        }
+    } else if (slot == 1 && d->notice_is_error && d->ranking_error[0] == '\0') {
+        d->notice[0] = '\0';
+        d->notice_is_error = false;
+    }
+}
+
+static bool dlg_ranking_add_rule(mzt_ui *ui, SDL_Window *win) {
+    mzt_dialog_state *d = &ui->dlg;
+    mzt_search_ranking *cfg = &d->ranking_draft;
+    mzt_rank_rule *next = realloc(cfg->rules, (cfg->rule_count + 1U) * sizeof(*next));
+    if (next == NULL) {
+        return false;
+    }
+    cfg->rules = next;
+    mzt_rank_rule *rule = &next[cfg->rule_count++];
+    *rule = (mzt_rank_rule){.field = "albumArtist", .enabled = true};
+    cat_copy(rule->kind, sizeof(rule->kind), RANK_KINDS[d->rank_add_kind].key);
+    rule->descending = strcmp(rule->kind, "libraryOrder") != 0;
+    if (strcmp(rule->kind, "preferredDirectory") == 0) {
+        d->ranking_draft_gen++;
+        d->rank_selected_idx = (int)cfg->rule_count - 1;
+        d->rank_edit_orig[0] = '\0';
+        p6_text_input_reset(&d->inputs[0]);
+        dlg_focus_input(ui, 0, win);
+        d->ranking_draft_dirty = true;
+        if (!d->ranking_save_pending && d->ranking_error[0] == '\0') {
+            cat_copy(d->notice, sizeof(d->notice), "Enter a directory path for Preferred directory.");
+            d->notice_is_error = false;
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool dlg_ranking_add_exclude(mzt_dialog_state *d, mzt_ipc *ipc, bool dir_changed) {
+    mzt_search_ranking *cfg = &d->ranking_draft;
+    char glob[PATH_MAX];
+    if (dlg_rank_trim_copy(p6_text_input_text(&d->inputs[1]), glob, sizeof(glob)) == 0U) {
+        if (dir_changed) {
+            dlg_ranking_flush_save(d, ipc, false);
+        }
+        cat_copy(d->notice, sizeof(d->notice), "Enter a glob pattern to exclude.");
+        d->notice_is_error = true;
+        return false;
+    }
+    mzt_rank_exclude *next = realloc(cfg->excludes, (cfg->exclude_count + 1U) * sizeof(*next));
+    if (next == NULL) {
+        return false;
+    }
+    cfg->excludes = next;
+    mzt_rank_exclude *ex = &next[cfg->exclude_count++];
+    *ex = (mzt_rank_exclude){.any_field = d->rank_exclude_any};
+    cat_copy(ex->glob, sizeof(ex->glob), glob);
+    (void)p6_text_input_clear(&d->inputs[1]);
+    return true;
+}
+
+static bool dlg_ranking_apply_mutation(mzt_ui *ui, const mzt_dlg_hit *h, mzt_ipc *ipc,
+                                       SDL_Window *win, bool dir_changed) {
+    mzt_dialog_state *d = &ui->dlg;
+    mzt_search_ranking *cfg = &d->ranking_draft;
+    size_t index = (size_t)h->index;
+
+    switch (h->action_id) {
     case DACT_RANK_TOGGLE:
-        if (index >= cfg->rule_count) return true;
+        if (index >= cfg->rule_count) {
+            return false;
+        }
         cfg->rules[index].enabled = !cfg->rules[index].enabled;
-        break;
+        return true;
     case DACT_RANK_MOVE: {
         int dest = h->index + h->aux;
-        if (index >= cfg->rule_count || dest < 0 || (size_t)dest >= cfg->rule_count) return true;
+        if (index >= cfg->rule_count || dest < 0 || (size_t)dest >= cfg->rule_count) {
+            return false;
+        }
         mzt_rank_rule swap = cfg->rules[index];
         cfg->rules[index] = cfg->rules[dest];
         cfg->rules[dest] = swap;
-        if (d->rank_selected_idx == h->index) d->rank_selected_idx = dest;
-        else if (d->rank_selected_idx == dest) d->rank_selected_idx = h->index;
-        break;
+        if (d->rank_selected_idx == h->index) {
+            d->rank_selected_idx = dest;
+        } else if (d->rank_selected_idx == dest) {
+            d->rank_selected_idx = h->index;
+        }
+        return true;
     }
     case DACT_RANK_REMOVE:
-        if (index >= cfg->rule_count) return true;
+        if (index >= cfg->rule_count) {
+            return false;
+        }
         memmove(cfg->rules + index, cfg->rules + index + 1U,
                 (cfg->rule_count - index - 1U) * sizeof(*cfg->rules));
         cfg->rule_count--;
         if (d->rank_selected_idx == h->index) {
             d->rank_selected_idx = -1;
-            mzt_dialogs_blur_inputs(ui);
+            d->rank_edit_orig[0] = '\0';
+            p6_text_input_set_focused(&d->inputs[0], false, 0ULL);
+            mzt_sync_text_input_mode(ui, win);
         } else if (d->rank_selected_idx > h->index) {
             d->rank_selected_idx--;
         }
-        break;
-    case DACT_RANK_ADD: {
-        mzt_rank_rule *next = realloc(cfg->rules, (cfg->rule_count + 1U) * sizeof(*next));
-        if (next == NULL) return true;
-        cfg->rules = next;
-        mzt_rank_rule *rule = &next[cfg->rule_count++];
-        *rule = (mzt_rank_rule){.field = "albumArtist", .enabled = true};
-        cat_copy(rule->kind, sizeof(rule->kind), RANK_KINDS[d->rank_add_kind].key);
-        rule->descending = strcmp(rule->kind, "libraryOrder") != 0;
-        if (strcmp(rule->kind, "preferredDirectory") == 0) {
-            d->rank_selected_idx = (int)cfg->rule_count - 1;
-            p6_text_input_reset(&d->inputs[0]);
-            dlg_focus_input(ui, 0, win);
-        }
-        break;
-    }
-    case DACT_RANK_EXCLUDE_SCOPE:
-        d->rank_exclude_any = !d->rank_exclude_any;
         return true;
-    case DACT_RANK_EXCLUDE_ADD: {
-        const char *glob = p6_text_input_text(&d->inputs[1]);
-        if (glob[strspn(glob, " 	")] == '\0') return true;
-        mzt_rank_exclude *next = realloc(cfg->excludes, (cfg->exclude_count + 1U) * sizeof(*next));
-        if (next == NULL) return true;
-        cfg->excludes = next;
-        mzt_rank_exclude *ex = &next[cfg->exclude_count++];
-        *ex = (mzt_rank_exclude){.any_field = d->rank_exclude_any};
-        cat_copy(ex->glob, sizeof(ex->glob), glob);
-        (void)p6_text_input_clear(&d->inputs[1]);
-        break;
-    }
+    case DACT_RANK_ADD:
+        return dlg_ranking_add_rule(ui, win);
+    case DACT_RANK_EXCLUDE_ADD:
+        return dlg_ranking_add_exclude(d, ipc, dir_changed);
     case DACT_RANK_EXCLUDE_REMOVE:
-        if (index >= cfg->exclude_count) return true;
+        if (index >= cfg->exclude_count) {
+            return false;
+        }
         memmove(cfg->excludes + index, cfg->excludes + index + 1U,
                 (cfg->exclude_count - index - 1U) * sizeof(*cfg->excludes));
         cfg->exclude_count--;
-        break;
-    case DACT_RANK_APPLY:
-        if (mzt_ipc_ranking_config_set(ipc, cfg)) d->ranking_save_pending = true;
         return true;
     default:
+        return false;
+    }
+}
+
+static bool dlg_edit_search_ranking(mzt_ui *ui, const mzt_dlg_hit *h, mzt_ipc *ipc, SDL_Window *win) {
+    mzt_dialog_state *d = &ui->dlg;
+    mzt_search_ranking *cfg = &d->ranking_draft;
+    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    if (st != NULL) {
+        (void)dlg_ranking_sync_from_ipc(d, st);
+    }
+    if (!d->ranking_draft_loaded) {
         return true;
     }
-    d->ranking_draft_dirty = true;
+
+    size_t index = (size_t)h->index;
+    if (h->action_id == DACT_RANK_SELECT) {
+        if (index < cfg->rule_count) {
+            if (d->rank_selected_idx == h->index) {
+                dlg_ranking_commit_dir_edit(ui, ipc, win, true);
+                return true;
+            }
+            if (d->rank_selected_idx >= 0) {
+                dlg_ranking_commit_dir_edit(ui, ipc, win, false);
+            }
+            if (index < cfg->rule_count) {
+                d->rank_selected_idx = h->index;
+                cat_copy(d->rank_edit_orig, sizeof(d->rank_edit_orig), cfg->rules[index].param);
+                (void)p6_text_input_set_text(&d->inputs[0], cfg->rules[index].param);
+                dlg_focus_input(ui, 0, win);
+            }
+        }
+        return true;
+    }
+    if (h->action_id == DACT_RANK_EXCLUDE_SCOPE) {
+        if (d->inputs[0].focused) {
+            dlg_ranking_commit_dir_edit(ui, ipc, win, true);
+        }
+        d->rank_exclude_any = !d->rank_exclude_any;
+        return true;
+    }
+    if (h->action_id == DACT_RANK_APPLY) {
+        if (d->inputs[0].focused) {
+            dlg_ranking_commit_dir_edit(ui, ipc, win, true);
+        } else {
+            dlg_ranking_flush_save(d, ipc, true);
+        }
+        return true;
+    }
+
+    bool dir_changed = false;
+    if (!(h->action_id == DACT_RANK_REMOVE && d->rank_selected_idx == h->index)) {
+        dir_changed = dlg_ranking_apply_dir_input(d);
+        if (d->rank_selected_idx >= 0 && (size_t)d->rank_selected_idx < cfg->rule_count &&
+            strcmp(cfg->rules[d->rank_selected_idx].kind, "preferredDirectory") == 0 &&
+            cfg->rules[d->rank_selected_idx].param[0] != '\0') {
+            cat_copy(d->rank_edit_orig, sizeof(d->rank_edit_orig), cfg->rules[d->rank_selected_idx].param);
+        }
+        if (d->inputs[0].focused) {
+            p6_text_input_set_focused(&d->inputs[0], false, 0ULL);
+            mzt_sync_text_input_mode(ui, win);
+        }
+    }
+
+    if (dlg_ranking_apply_mutation(ui, h, ipc, win, dir_changed)) {
+        d->ranking_draft_gen++;
+        dlg_ranking_flush_save(d, ipc, false);
+    } else if (dir_changed && h->action_id != DACT_RANK_ADD && h->action_id != DACT_RANK_EXCLUDE_ADD) {
+        dlg_ranking_flush_save(d, ipc, false);
+    }
     return true;
 }
 
@@ -11111,7 +11604,8 @@ bool mzt_dialogs_handle_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *ip
             d->notice_is_error = false;
         }
         if (hit.kind == MZT_DHIT_COMBO) {
-            if (d->active == MZT_DLG_PLAYLIST_METADATA || d->active == MZT_DLG_TRACK_INFO_CFG) {
+            if (d->active == MZT_DLG_PLAYLIST_METADATA || d->active == MZT_DLG_TRACK_INFO_CFG ||
+                (d->active == MZT_DLG_RANKING && d->inputs[0].focused)) {
                 dlg_focus_input(ui, -1, win);
             }
             dlg_open_combo(ui, &hit, st);
@@ -11273,7 +11767,7 @@ bool mzt_dialogs_handle_text_input(mzt_ui *ui, const char *utf8, size_t len) {
             float vw_in = d->input_boxes[i].width > 1.0f ? d->input_boxes[i].width : 320.0f;
             bool changed = p6_text_input_insert_utf8(&d->inputs[i], utf8, len, (uint64_t)dlg_now_ms(), vw_in, &geom);
             if (changed && d->active == MZT_DLG_STOP_AFTER) d->stop_after_dirty = true;
-            if (changed && d->active == MZT_DLG_RANKING && i == 0) d->ranking_draft_dirty = true;
+            if (changed && d->active == MZT_DLG_RANKING) dlg_ranking_on_input_changed(d, i);
             return changed;
         }
     }
@@ -11471,6 +11965,28 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
                 d->notice[0] = '\0';
                 d->notice_is_error = false;
                 dlg_blur_inputs_raw(ui);
+                mzt_sync_text_input_mode(ui, win);
+                return true;
+            }
+        }
+        if (d->active == MZT_DLG_RANKING) {
+            if (d->inputs[0].focused) {
+                if (d->inputs[0].preedit_len > 0U) {
+                    p6_text_input_clear_preedit(&d->inputs[0]);
+                    return true;
+                }
+                dlg_ranking_revert_dir_edit(ui, ipc, win);
+                return true;
+            }
+            if (d->inputs[1].focused) {
+                if (d->inputs[1].preedit_len > 0U) {
+                    p6_text_input_clear_preedit(&d->inputs[1]);
+                    return true;
+                }
+                if (d->inputs[1].len > 0U) {
+                    (void)p6_text_input_clear(&d->inputs[1]);
+                }
+                p6_text_input_set_focused(&d->inputs[1], false, 0ULL);
                 mzt_sync_text_input_mode(ui, win);
                 return true;
             }
@@ -11727,9 +12243,15 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
             } else if (d->active == MZT_DLG_CHECKPOINT_RESTORE && d->inputs[0].focused) {
                 const char *p = p6_text_input_text(&d->inputs[0]);
                 if (p[0] != '\0' && ipc != NULL) (void)mzt_ipc_recovery_folder_set(ipc, p);
+            } else if (d->active == MZT_DLG_RANKING && i == 0) {
+                if (d->inputs[0].preedit_len == 0U) {
+                    dlg_ranking_commit_dir_edit(ui, ipc, win, true);
+                }
             } else if (d->active == MZT_DLG_RANKING && i == 1) {
-                const mzt_dlg_hit hit = {.action_id = DACT_RANK_EXCLUDE_ADD};
-                (void)dlg_edit_search_ranking(ui, &hit, ipc, win);
+                if (d->inputs[1].preedit_len == 0U) {
+                    const mzt_dlg_hit hit = {.action_id = DACT_RANK_EXCLUDE_ADD};
+                    (void)dlg_edit_search_ranking(ui, &hit, ipc, win);
+                }
             } else if (d->active == MZT_DLG_LINK_ROOTS) {
                 const char *old_p = p6_text_input_text(&d->inputs[0]);
                 const char *new_p = p6_text_input_text(&d->inputs[1]);
@@ -11745,6 +12267,15 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
                 if (i == 0) dlg_focus_input(ui, 2, win);
                 else if (i == 2 && (dlg_scrobble_is_lastfm(d) || !d->scrob_edit_mode)) dlg_focus_input(ui, 1, win);
                 else dlg_focus_input(ui, dlg_scrobble_is_lastfm(d) ? SCROB_API_SECRET : SCROB_TOKEN, win);
+            } else if (d->active == MZT_DLG_RANKING) {
+                if (i == 0) {
+                    dlg_focus_input(ui, 1, win);
+                } else if (d->rank_selected_idx >= 0) {
+                    dlg_focus_input(ui, 0, win);
+                } else {
+                    mzt_dialogs_blur_inputs(ui);
+                    mzt_sync_text_input_mode(ui, win);
+                }
             } else if (d->active == MZT_DLG_LINK_ROOTS || d->active == MZT_DLG_PLAYLIST_IMPORT ||
                        d->active == MZT_DLG_GENRE_CURATION || d->active == MZT_DLG_CHECKPOINT_RESTORE ||
                        (d->active == MZT_DLG_PLAYLIST_ACTION && (d->pl_action == MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE
@@ -11766,7 +12297,7 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
         bool changed = false;
         (void)p6_text_input_handle_key(&d->inputs[i], key, mod, (uint64_t)dlg_now_ms(), vw_in, &geom, &changed);
         if (changed && d->active == MZT_DLG_STOP_AFTER) d->stop_after_dirty = true;
-        if (changed && d->active == MZT_DLG_RANKING && i == 0) d->ranking_draft_dirty = true;
+        if (changed && d->active == MZT_DLG_RANKING) dlg_ranking_on_input_changed(d, i);
         if (changed && (d->active == MZT_DLG_PLAYLIST_IMPORT || d->active == MZT_DLG_PLAYLIST_ADD))
             mzt_dialogs_playlist_query_changed(ui, ipc);
         mzt_sync_text_input_mode(ui, win);
