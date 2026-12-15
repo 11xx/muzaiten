@@ -6044,10 +6044,189 @@ done:
     return ok;
 }
 
+static bool smoke_boxes_overlap(const gishur_box *a, const gishur_box *b) {
+    return a->x + a->width > b->x + 0.5f && b->x + b->width > a->x + 0.5f &&
+           a->y + a->height > b->y + 0.5f && b->y + b->height > a->y + 0.5f;
+}
+
+static bool smoke_hist_find_hit(const mzt_ui *ui, mzt_hist_hit_kind kind, int row, gishur_box *out_rect) {
+    for (int i = 0; i < ui->hist_hit_count; ++i) {
+        const mzt_hist_hit *h = &ui->hist_hits[i];
+        if (h->kind != kind || (row >= 0 && h->index != row)) continue;
+        if (out_rect != NULL) *out_rect = h->rect;
+        return true;
+    }
+    return false;
+}
+
+static bool smoke_scrobbler_geometry_ok(mzt_ui *ui, const mzt_ipc_state *st, mzt_renderer *rnd) {
+    static const int sizes[][2] = {{1280, 800}, {720, 620}, {500, 600}, {440, 600}};
+    umber_frame frame;
+    for (size_t si = 0U; si < sizeof(sizes) / sizeof(sizes[0]); ++si) {
+        if (!mzt_ui_build_frame(ui, sizes[si][0], sizes[si][1], st, rnd, &frame)) return false;
+        if (!smoke_frame_has_text(&frame, ID_SCROB_ROW_BASE + 2U, "ListenBrainz") ||
+            !smoke_frame_has_text(&frame, ID_SCROB_ROW_BASE + 12U, "Koito") ||
+            !smoke_frame_has_text(&frame, ID_SCROB_ROW_BASE + 13U, "https://koito.invalid/apis/listenbrainz/1") ||
+            !smoke_frame_has_text(&frame, ID_SCROB_ROW_BASE + 22U, "Last.fm") ||
+            smoke_frame_has_text(&frame, 0U, "api.listenbrainz.org") ||
+            smoke_frame_has_text(&frame, 0U, "ws.audioscrobbler.com") ||
+            smoke_frame_has_text(&frame, 0U, "\xE2\x80\x94")) return false;
+        if (smoke_hist_find_hit(ui, MZT_HHIT_SCROB_NAME, 0, NULL) ||
+            smoke_hist_find_hit(ui, MZT_HHIT_SCROB_URL, 0, NULL) ||
+            smoke_hist_find_hit(ui, MZT_HHIT_SCROB_REMOVE, 0, NULL) ||
+            smoke_hist_find_hit(ui, MZT_HHIT_SCROB_NAME, 2, NULL) ||
+            smoke_hist_find_hit(ui, MZT_HHIT_SCROB_URL, 2, NULL) ||
+            smoke_hist_find_hit(ui, MZT_HHIT_SCROB_REMOVE, 2, NULL)) return false;
+        gishur_box b_name = {0}, b_url = {0};
+        if (!smoke_hist_find_hit(ui, MZT_HHIT_SCROB_TOGGLE, 0, NULL) ||
+            !smoke_hist_find_hit(ui, MZT_HHIT_SCROB_CREDS, 0, NULL) ||
+            !smoke_hist_find_hit(ui, MZT_HHIT_SCROB_TEST, 0, NULL) ||
+            !smoke_hist_find_hit(ui, MZT_HHIT_SCROB_TOGGLE, 2, NULL) ||
+            !smoke_hist_find_hit(ui, MZT_HHIT_SCROB_CREDS, 2, NULL) ||
+            !smoke_hist_find_hit(ui, MZT_HHIT_SCROB_TEST, 2, NULL) ||
+            !smoke_hist_find_hit(ui, MZT_HHIT_SCROB_NAME, 1, &b_name) ||
+            !smoke_hist_find_hit(ui, MZT_HHIT_SCROB_URL, 1, &b_url) ||
+            !smoke_hist_find_hit(ui, MZT_HHIT_SCROB_REMOVE, 1, NULL) ||
+            !smoke_hist_find_hit(ui, MZT_HHIT_SCROB_ADD, -1, NULL) ||
+            !smoke_hist_find_hit(ui, MZT_HHIT_SCROB_OFFLINE, -1, NULL) ||
+            !smoke_hist_find_hit(ui, MZT_HHIT_SCROB_LASTFM_API, -1, NULL) ||
+            smoke_boxes_overlap(&b_name, &b_url)) return false;
+        for (int a = 0; a < ui->hist_hit_count; ++a) {
+            const mzt_hist_hit *ha = &ui->hist_hits[a];
+            if (ha->kind == MZT_HHIT_NONE || ha->kind >= MZT_HHIT_BF_SVC) continue;
+            if (ha->rect.width <= 0.0f || ha->rect.height <= 0.0f) return false;
+            for (int b = a + 1; b < ui->hist_hit_count; ++b) {
+                const mzt_hist_hit *hb = &ui->hist_hits[b];
+                if (hb->kind == MZT_HHIT_NONE || hb->kind >= MZT_HHIT_BF_SVC) continue;
+                if (smoke_boxes_overlap(&ha->rect, &hb->rect)) return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool smoke_history_footer_geometry_ok(mzt_ui *ui, const mzt_ipc_state *st, mzt_renderer *rnd) {
+    static const int sizes[][2] = {{1280, 800}, {720, 620}, {500, 600}, {440, 600}};
+    umber_frame frame;
+    for (size_t si = 0U; si < sizeof(sizes) / sizeof(sizes[0]); ++si) {
+        if (!mzt_ui_build_frame(ui, sizes[si][0], sizes[si][1], st, rnd, &frame)) return false;
+        for (int a = 0; a < ui->hist_hit_count; ++a) {
+            const mzt_hist_hit *ha = &ui->hist_hits[a];
+            if (ha->control < MZT_HHIT_BTN_SCROBBLE_SEL || ha->control > MZT_HHIT_BTN_REFRESH) continue;
+            for (int b = a + 1; b < ui->hist_hit_count; ++b) {
+                const mzt_hist_hit *hb = &ui->hist_hits[b];
+                if (hb->control < MZT_HHIT_BTN_SCROBBLE_SEL || hb->control > MZT_HHIT_BTN_REFRESH) continue;
+                if (smoke_boxes_overlap(&ha->rect, &hb->rect)) return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool smoke_scrobbler_panel_layout(mzt_renderer *rnd, bool modal) {
+    static const char lb[] = "{\"id\":\"listenbrainz\",\"reserved\":true,\"name\":\"ListenBrainz\","
+        "\"endpoint\":\"https://api.listenbrainz.org/1\",\"username\":\"listener\",\"health\":\"good\","
+        "\"enabled\":true,\"authenticated\":true,\"pending\":0}";
+    static const char custom[] = "{\"id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"name\":\"Koito\","
+        "\"endpoint\":\"https://koito.invalid/apis/listenbrainz/1\",\"health\":\"good\","
+        "\"enabled\":true,\"authenticated\":true,\"pending\":2}";
+    static const char busy_custom[] = "{\"id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"name\":\"Koito\","
+        "\"endpoint\":\"https://koito.invalid/apis/listenbrainz/1\",\"health\":\"busy\","
+        "\"enabled\":true,\"authenticated\":true,\"pending\":2}";
+    static const char lfm[] = "{\"id\":\"lastfm\",\"reserved\":true,\"name\":\"Last.fm\","
+        "\"endpoint\":\"https://ws.audioscrobbler.com/2.0/\",\"enabled\":false,\"authenticated\":false,\"pending\":0}";
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    int peer = -1;
+    bool ok = false;
+    char wire[8192], reply[2048];
+    umber_frame frame;
+    const char *step = "open";
+    if (!ui || !ipc || !smoke_scrobbler_peer(ipc, &peer)) goto done;
+    mzt_ui_set_view(ui, modal ? MZT_VIEW_LIBRARY : MZT_VIEW_HISTORY);
+    if (modal) (void)mzt_ui_execute_menu_action(ui, MZT_ACT_HIST_SCROBBLERS, ipc, NULL);
+    else ui->history_subtab = 1;
+    mzt_ui_sync_history(ui, ipc, mzt_now_ms());
+    mzt_history_pane *pane = mzt_ui_active_history_pane(ui);
+    (void)smoke_peer_drain(peer, ipc, NULL, 0);
+    if (!pane || !mzt_ipc_fetch_scrobblers(ipc) || !smoke_peer_drain(peer, ipc, wire, sizeof(wire))) goto done;
+    snprintf(reply, sizeof(reply), "\"ok\":true,\"destinations\":[%s,%s,%s]", lb, custom, lfm);
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "scrobblers-status"), reply)) goto done;
+
+    step = "normal and compact scrobblers geometry";
+    if (!smoke_scrobbler_geometry_ok(ui, st, rnd)) goto done;
+
+    step = "compact history footer geometry";
+    if (!smoke_click_history(ui, ipc, MZT_HHIT_TAB_LOG, -1)) goto done;
+    (void)smoke_peer_drain(peer, ipc, NULL, 0);
+    if (!smoke_history_footer_geometry_ok(ui, st, rnd)) goto done;
+    if (!smoke_click_history(ui, ipc, MZT_HHIT_TAB_SCROB, -1) ||
+        !smoke_peer_drain(peer, ipc, wire, sizeof(wire)) ||
+        !smoke_reply(peer, ipc, smoke_command_id(wire, "scrobblers-status"), reply) ||
+        !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame)) goto done;
+
+    step = "utf8 blur commit name only";
+    gishur_box tlog = {0};
+    if (!smoke_hist_find_hit(ui, MZT_HHIT_TAB_LOG, -1, &tlog) ||
+        !smoke_click_history(ui, ipc, MZT_HHIT_SCROB_NAME, 1) ||
+        pane->inline_row != 1 || pane->inline_field != 0 || !pane->inline_input.focused) goto done;
+    (void)p6_text_input_set_text(&pane->inline_input, "  Koito");
+    send_text_ev(ui, ipc, " \xC2\xB7 \xE6\x9D\xB1\xE4\xBA\xAC  ");
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, tlog.x + 12.0f, tlog.y + tlog.height + 16.0f, 1);
+    if (pane->inline_row >= 0 || !smoke_peer_drain(peer, ipc, wire, sizeof(wire)) ||
+        strchr(wire, '\n') != wire + strlen(wire) - 1) goto done;
+    mzt_json *req = smoke_find_command(wire, "scrobbler-credentials-set");
+    const mzt_json *args = mzt_json_get(req, "args");
+    bool exact = mzt_json_len(args) == 2U &&
+                 strcmp(mzt_json_str(mzt_json_get(args, "id"), ""), scrob_id_a) == 0 &&
+                 strcmp(mzt_json_str(mzt_json_get(args, "name"), ""), "Koito \xC2\xB7 \xE6\x9D\xB1\xE4\xBA\xAC") == 0;
+    mzt_json_free(req);
+    if (!exact || !smoke_reply(peer, ipc, smoke_command_id(wire, "scrobbler-credentials-set"),
+                               "\"ok\":false,\"error\":\"Deferred\"")) goto done;
+
+    step = "esc cancels url and switching commits url only";
+    if (!mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+        !smoke_click_history(ui, ipc, MZT_HHIT_SCROB_URL, 1) ||
+        pane->inline_row != 1 || pane->inline_field != 1 || !pane->inline_input.focused) goto done;
+    (void)p6_text_input_set_text(&pane->inline_input, "https://cancelled.invalid/1");
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    if (pane->inline_row >= 0 || smoke_peer_drain(peer, ipc, wire, sizeof(wire))) goto done;
+    if (!smoke_click_history(ui, ipc, MZT_HHIT_SCROB_URL, 1) || pane->inline_field != 1) goto done;
+    (void)p6_text_input_set_text(&pane->inline_input, "  https://koito-new.invalid/1  ");
+    if (!smoke_click_history(ui, ipc, MZT_HHIT_SCROB_NAME, 1) ||
+        pane->inline_row != 1 || pane->inline_field != 0 || !pane->inline_input.focused ||
+        !smoke_peer_drain(peer, ipc, wire, sizeof(wire)) ||
+        strchr(wire, '\n') != wire + strlen(wire) - 1) goto done;
+    req = smoke_find_command(wire, "scrobbler-credentials-set");
+    args = mzt_json_get(req, "args");
+    exact = mzt_json_len(args) == 2U &&
+            strcmp(mzt_json_str(mzt_json_get(args, "id"), ""), scrob_id_a) == 0 &&
+            strcmp(mzt_json_str(mzt_json_get(args, "endpoint"), ""), "https://koito-new.invalid/1") == 0;
+    mzt_json_free(req);
+    if (!exact || !smoke_reply(peer, ipc, smoke_command_id(wire, "scrobbler-credentials-set"),
+                               "\"ok\":false,\"error\":\"Deferred\"")) goto done;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+
+    step = "busy custom server not editable";
+    if (!smoke_scrobbler_status(peer, ipc, lb, busy_custom) ||
+        !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+        smoke_hist_find_hit(ui, MZT_HHIT_SCROB_NAME, 1, NULL) ||
+        smoke_hist_find_hit(ui, MZT_HHIT_SCROB_URL, 1, NULL)) goto done;
+    ok = true;
+done:
+    if (!ok) fprintf(stderr, "scrobbler panel layout (%s) failed at %s\n", modal ? "modal" : "view", step);
+    if (peer >= 0) close(peer);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
 bool mzt_ui_run_smoke_scrobblers(mzt_renderer *rnd) {
     for (int modal = 0; modal < 2; ++modal) {
         if (!smoke_selected_listens(rnd, modal) || !smoke_history_backlog(rnd, modal) ||
-            !smoke_scrobbler_edits(rnd, modal) || !smoke_scrobbler_replies(rnd, modal) ||
+            !smoke_scrobbler_edits(rnd, modal) || !smoke_scrobbler_panel_layout(rnd, modal) ||
+            !smoke_scrobbler_replies(rnd, modal) ||
             !smoke_scrobbler_switches(rnd, modal, false) || !smoke_scrobbler_switches(rnd, modal, true)) return false;
     }
     return true;

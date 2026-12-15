@@ -31,10 +31,10 @@ static const ush_access_node *row(int index) {
     return NULL;
 }
 
-static void build(int height) {
+static void build_sized(int width, int height) {
     umber_frame frame;
-    assert(mzt_ui_build_frame(ui, 1280, height, state, renderer, &frame));
-    tree = mzt_access_build(access_state, ui, state, 1280, height, true);
+    assert(mzt_ui_build_frame(ui, width, height, state, renderer, &frame));
+    tree = mzt_access_build(access_state, ui, state, width, height, true);
     assert(tree && tree->count && tree->revision && tree->at_rest);
     assert(!strcmp(tree->nodes[0].role, "window") && !*tree->nodes[0].parent_id);
     int focus = 0;
@@ -58,6 +58,8 @@ static void build(int height) {
     assert(focus <= 1);
     mzt_ui_post_draw_scrub(ui);
 }
+
+static void build(int height) { build_sized(1280, height); }
 
 static void queue(void) {
     mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
@@ -226,6 +228,52 @@ static void overlays(mzt_ipc *ipc) {
     state->ext_account_count = count;
 }
 
+static void scrobblers_access(mzt_ipc *ipc) {
+    static const int dims[2][2] = {{1280, 800}, {520, 640}};
+    for (int modal = 0; modal < 2; ++modal) {
+        if (modal) {
+            mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+            assert(mzt_ui_execute_menu_action(ui, MZT_ACT_HIST_SCROBBLERS, ipc, NULL));
+        } else {
+            ui->active_modal = MZT_MODAL_NONE;
+            mzt_ui_set_view(ui, MZT_VIEW_HISTORY);
+            ui->history_subtab = 1;
+        }
+        for (size_t d = 0; d < 2; ++d) {
+            build_sized(dims[d][0], dims[d][1]);
+            assert(!find("history/control[11,0]") && !find("history/control[12,0]") && !find("history/control[16,0]"));
+            assert(!find("history/control[11,2]") && !find("history/control[12,2]") && !find("history/control[16,2]"));
+            assert(get("history/control[10,0]") && get("history/control[14,0]") && get("history/control[13,0]"));
+            assert(get("history/control[10,2]") && get("history/control[14,2]") && get("history/control[13,2]"));
+            const ush_access_node *name = get("history/control[11,1]");
+            const ush_access_node *url = get("history/control[12,1]");
+            assert((name->flags & USH_ACCESS_PROTECTED) && (url->flags & USH_ACCESS_PROTECTED));
+            assert(name->y + name->height <= url->y || url->y + url->height <= name->y);
+            assert(get("history/control[14,1]") && get("history/control[13,1]") && get("history/control[16,1]"));
+            assert(get("history/control[17,0]") && get("history/control[18,1]") && get("history/control[19,2]"));
+        }
+        build_sized(1280, 800);
+        const ush_access_node *name = get("history/control[11,1]");
+        SDL_Event click = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_DOWN, .button = SDL_BUTTON_LEFT, .down = true,
+            .clicks = 1, .x = (float)name->x + (float)name->width * 0.5f,
+            .y = (float)name->y + (float)name->height * 0.5f}};
+        assert(mzt_ui_handle_event(ui, &click, ipc, NULL));
+        build_sized(1280, 800);
+        assert((get("history/control[11,1]")->flags & USH_ACCESS_FOCUSED) &&
+               !(get("history/control[12,1]")->flags & USH_ACCESS_FOCUSED));
+        const ush_access_node *url = get("history/control[12,1]");
+        click.button.x = (float)url->x + (float)url->width * 0.5f;
+        click.button.y = (float)url->y + (float)url->height * 0.5f;
+        assert(mzt_ui_handle_event(ui, &click, ipc, NULL));
+        build_sized(1280, 800);
+        assert((get("history/control[12,1]")->flags & USH_ACCESS_FOCUSED) &&
+               !(get("history/control[11,1]")->flags & USH_ACCESS_FOCUSED));
+        mzt_ui_cancel_scrob_inline(ui, NULL);
+    }
+    ui->active_modal = MZT_MODAL_NONE;
+    ui->history_subtab = 0;
+}
+
 int main(void) {
     assert(getenv("MUZAITEN_STATE_ROOT"));
     mzt_paths paths;
@@ -247,6 +295,7 @@ int main(void) {
     queue();
     editors(ipc);
     overlays(ipc);
+    scrobblers_access(ipc);
     for (int i = MZT_VIEW_QUEUE; i <= MZT_VIEW_DIAGNOSTICS; ++i) {
         mzt_ui_set_view(ui, (mzt_view)i);
         build(800);

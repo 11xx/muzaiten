@@ -12477,7 +12477,8 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 return true;
             }
             mzt_text_geom_ctx gctx;
-            p6_text_geom geom = mzt_make_text_geom(&gctx, ui, STYLE_SMALL);
+            p6_text_geom geom = mzt_make_text_geom(&gctx, ui,
+                                                   history->inline_field == 0 ? STYLE_SMALL_BOLD : STYLE_SMALL);
             float vw_in = history->inline_box.width > 1.0f ? history->inline_box.width : 160.0f;
             bool changed = false;
             (void)p6_text_input_handle_key(&history->inline_input, key, mod,

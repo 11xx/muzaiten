@@ -76,6 +76,11 @@ typedef enum mzt_icon_slot {
     MZT_IMG_CHEVRON_LEFT = 52,
     MZT_IMG_CLOSE_X = 53,
     MZT_IMG_AUTOPLAY = 54,
+    MZT_IMG_PENCIL = 55,
+    MZT_IMG_KEY = 56,
+    MZT_IMG_SERVER = 57,
+    MZT_IMG_WAVE = 58,
+    MZT_IMG_PLUS = 59,
 
     /* Cover art LRU pool bounds (64..1463; 1464 reserved for MZT_STUDIO_THUMB_IMAGE_REF) */
     MZT_IMG_COVER_BASE = MZT_RENDERER_COVER_BASE,

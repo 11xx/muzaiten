@@ -2431,6 +2431,8 @@ bool mzt_ui_is_personal_provider_active(const mzt_ipc_state *ipc);
 const mzt_ext_info *mzt_find_attention_extension(const mzt_ipc_state *ipc, char *out_label, size_t cap);
 void mzt_ui_save_keybinds(mzt_ui *ui);
 void mzt_ui_apply_legacy_view_prefs(mzt_ui *ui, const mzt_legacy_view_prefs *prefs);
+bool mzt_scrobbler_is_builtin(const mzt_scrobbler_dest *dest);
+bool mzt_scrobbler_inline_editable(const mzt_scrobbler_dest *dest);
 bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ipc_state *st,
                                mzt_ipc *ipc, SDL_Window *win);
 void mzt_ui_commit_scrob_inline(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win);
