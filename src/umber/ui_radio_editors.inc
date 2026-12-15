@@ -292,11 +292,23 @@ static const char *rdlg_fmt_elapsed(mzt_ui *ui, double secs) {
     return mzt_arena_printf(ui, "%ld s", total);
 }
 
+static const char *rdlg_pref_error(const mzt_dialog_state *d, const mzt_ipc_state *ipc) {
+    if (d->notice[0] != '\0' && d->notice_is_error) {
+        return d->notice;
+    }
+    if (ipc != NULL && ipc->dialog_notice[0] != '\0' && ipc->dialog_notice_is_error &&
+        ipc->dialog_notice_rev != d->pref_open_notice_rev) {
+        return ipc->dialog_notice;
+    }
+    return "";
+}
+
 static float rdlg_emit_artwork_cache(mzt_ui *ui, const mzt_ipc_state *ipc,
                                      float bx, float y, float bw, uint16_t clip, uint32_t *elem) {
     const mzt_dialog_state *d = &ui->dlg;
     const mzt_theme *th = ui->theme;
     const mzt_artwork_cache_info *ac = ipc != NULL ? &ipc->artwork_cache : NULL;
+    const bool ready = ac != NULL && ac->loaded;
     int64_t rec_mib = (ac != NULL && ac->recommended_budget_bytes > 0)
         ? (ac->recommended_budget_bytes / (1024LL * 1024LL)) : 512;
     int album_cnt = (ipc != NULL && ipc->lib_album_total > 0) ? ipc->lib_album_total
@@ -304,7 +316,7 @@ static float rdlg_emit_artwork_cache(mzt_ui *ui, const mzt_ipc_state *ipc,
     int cover_px = ui->layout.albums_art_size > 0 ? ui->layout.albums_art_size : 176;
 
     y = rdlg_emit_section_bar(ui, elem, bx, y, bw, "Cache usage",
-                              ac != NULL && ac->loaded ? (ac->persistent ? "On disk" : "Session cache") : "Loading...",
+                              ready ? (ac->persistent ? "On disk" : "Session cache") : "Loading...",
                               false, clip);
     const char *desc = mzt_arena_printf(
         ui, "Holds every album at %d px plus art for the 64 most recently played albums.", cover_px);
@@ -332,8 +344,7 @@ static float rdlg_emit_artwork_cache(mzt_ui *ui, const mzt_ipc_state *ipc,
     y += c1_h + 12.0f;
 
     y = rdlg_emit_section_bar(ui, elem, bx, y, bw, "Storage budget",
-                              d->art_budget_dirty ? "Unsaved, click OK" : "Saved on OK",
-                              d->art_budget_dirty, clip);
+                              ready ? "Applies immediately" : "Loading...", false, clip);
     gishur_box c2 = rdlg_box(bx, y, bw, 48.0f);
     rdlg_emit_card_bg(ui, elem, &c2, clip);
 
@@ -346,14 +357,14 @@ static float rdlg_emit_artwork_cache(mzt_ui *ui, const mzt_ipc_state *ipc,
     const char *sub = d->art_budget_mib > 0
         ? "Fixed limit (minimum 64 MiB)"
         : "Follows recommendation automatically";
-    rdlg_emit_row_labels(ui, elem, bx + 12.0f, y, lbl_w, 48.0f, "Budget", sub, true, clip);
+    rdlg_emit_row_labels(ui, elem, bx + 12.0f, y, lbl_w, 48.0f, "Budget", sub, ready, clip);
     gishur_box bstp = rdlg_box(bx + bw - 12.0f - auto_w - 8.0f - step_w, y + 10.0f, step_w, 28.0f);
     const char *bval = d->art_budget_mib > 0 ? mzt_arena_printf(ui, "%d MiB", d->art_budget_mib) : "Auto";
     rdlg_emit_stepper(ui, elem, &bstp, "Cache budget", bval,
-                      d->art_budget_mib > 0, d->art_budget_mib < 16384,
+                      ready && d->art_budget_mib > 0, ready && d->art_budget_mib < 16384,
                       clip, DACT_ART_BUDGET_DEC, DACT_ART_BUDGET_INC, 0);
     gishur_box brec = rdlg_box(bx + bw - 12.0f - auto_w, y + 10.0f, auto_w, 28.0f);
-    dlg_emit_btn_ex(ui, (*elem)++, &brec, "Use Auto", false, false, d->art_budget_mib > 0,
+    dlg_emit_btn_ex(ui, (*elem)++, &brec, "Use Auto", false, false, ready && d->art_budget_mib > 0,
                     clip, DACT_ART_BUDGET_RECOMMENDED, 0, 0, true);
     y += 56.0f;
 
@@ -362,6 +373,10 @@ static float rdlg_emit_artwork_cache(mzt_ui *ui, const mzt_ipc_state *ipc,
             ui, elem, bx, y, bw,
             "Below the recommendation. Covers that do not fit regenerate while scrolling.",
             false, true, clip);
+    }
+    const char *err = rdlg_pref_error(d, ipc);
+    if (err[0] != '\0') {
+        y = rdlg_emit_callout(ui, elem, bx, y, bw, err, true, false, clip);
     }
     return y;
 }
@@ -412,17 +427,17 @@ static float rdlg_emit_playback_resume(mzt_ui *ui, const mzt_ipc_state *ipc,
     const mzt_dialog_state *d = &ui->dlg;
     const mzt_theme *th = ui->theme;
     const mzt_playback_resume *pr = ipc != NULL ? &ipc->playback_resume : NULL;
+    const bool ready = pr != NULL && pr->loaded;
 
     y = rdlg_emit_section_bar(ui, elem, bx, y, bw, "Resume",
-                              d->resume_draft_dirty ? "Unsaved, click OK" : "Saved on OK",
-                              d->resume_draft_dirty, clip);
+                              ready ? "Applies immediately" : "Loading...", false, clip);
     gishur_box c1 = rdlg_box(bx, y, bw, 68.0f);
     rdlg_emit_card_bg(ui, elem, &c1, clip);
     rdlg_emit_switch_row(ui, elem, bx, y, bw, 34.0f, "Save current track position", NULL,
-                         d->resume_save_pos, true, clip, DACT_RESUME_TOGGLE_SAVE, 0);
+                         d->resume_save_pos, ready, clip, DACT_RESUME_TOGGLE_SAVE, 0);
     rdlg_emit_divider(ui, elem, bx, y + 34.0f, bw, clip);
     rdlg_emit_switch_row(ui, elem, bx, y + 34.0f, bw, 34.0f, "Restore playback state on startup", NULL,
-                         d->resume_restore_startup, true, clip, DACT_RESUME_TOGGLE_START, 0);
+                         d->resume_restore_startup, ready, clip, DACT_RESUME_TOGGLE_START, 0);
     y += 72.0f;
 
     gishur_box note = rdlg_box(bx + 2.0f, y, bw - 4.0f, 16.0f);
@@ -443,14 +458,15 @@ static float rdlg_emit_playback_resume(mzt_ui *ui, const mzt_ipc_state *ipc,
         }
         const char *ulbl = k == 0 ? "Unlimited saved queues" : "Unlimited saved radio queues";
         rdlg_emit_switch_row(ui, elem, bx, ry, bw, 32.0f, ulbl, NULL,
-                             d->resume_unlimited[k], true, clip, DACT_RESUME_UNLIMITED, k);
+                             d->resume_unlimited[k], ready, clip, DACT_RESUME_UNLIMITED, k);
         ry += 32.0f;
         if (!d->resume_unlimited[k]) {
             rdlg_emit_divider(ui, elem, bx, ry, bw, clip);
             const char *llbl = k == 0 ? "Saved queue limit" : "Saved radio queue limit";
             rdlg_emit_stepper_row(ui, elem, bx, ry, bw, 34.0f, llbl, NULL,
                                   mzt_arena_printf(ui, "%d queues", d->resume_limits[k]),
-                                  136.0f, d->resume_limits[k] > 1, d->resume_limits[k] < 10000,
+                                  136.0f, ready && d->resume_limits[k] > 1,
+                                  ready && d->resume_limits[k] < 10000,
                                   clip, DACT_RESUME_LIMIT, DACT_RESUME_LIMIT, k);
             ry += 34.0f;
         }
@@ -459,6 +475,10 @@ static float rdlg_emit_playback_resume(mzt_ui *ui, const mzt_ipc_state *ipc,
 
     if (pr != NULL && pr->available) {
         y = rdlg_emit_resume_saved_card(ui, pr, bx, y, bw, clip, elem);
+    }
+    const char *err = rdlg_pref_error(d, ipc);
+    if (err[0] != '\0') {
+        y = rdlg_emit_callout(ui, elem, bx, y, bw, err, true, false, clip);
     }
     return y;
 }
@@ -519,11 +539,17 @@ static float rdlg_emit_analysis_overview(mzt_ui *ui, const mzt_analysis_status *
 
 static float rdlg_emit_analysis_semantic(mzt_ui *ui, const mzt_ipc_state *ipc,
                                          float bx, float y, float bw, uint16_t clip, uint32_t *elem) {
+    const mzt_dialog_state *d = &ui->dlg;
     const mzt_json *semantic = workflow_data(ipc, MZT_WORKFLOW_SEMANTIC_CONFIG);
     const mzt_json *provider = workflow_data(ipc, MZT_WORKFLOW_SEMANTIC_PROVIDER);
-    const bool enabled = mzt_json_bool(mzt_json_get(semantic, "enabled"), false);
-    const char *err = workflow_text(provider, "error");
-    const char *notice = err[0] != '\0' ? err : workflow_text(semantic, "model_notice");
+    const bool sem_pending = ipc != NULL && ipc->workflows[MZT_WORKFLOW_SEMANTIC_CONFIG].pending;
+    const bool enabled = d->analysis_semantic_loaded && d->analysis_semantic_enabled;
+    const char *pref_err = rdlg_pref_error(d, ipc);
+    const char *prov_err = workflow_text(provider, "error");
+    const char *sem_err = workflow_text(semantic, "error");
+    const char *err = pref_err[0] != '\0' ? pref_err : (prov_err[0] != '\0' ? prov_err : sem_err);
+    const char *notice = err[0] != '\0' ? err
+        : (workflow_text(semantic, "model_notice")[0] != '\0' ? workflow_text(semantic, "model_notice") : d->notice);
     const mzt_json *model = mzt_json_get(mzt_json_get(provider, "provider"), "model");
     const bool has_model = model != NULL && workflow_text(model, "source")[0] != '\0';
     const bool wide = bw >= 590.0f;
@@ -535,7 +561,7 @@ static float rdlg_emit_analysis_semantic(mzt_ui *ui, const mzt_ipc_state *ipc,
     rdlg_emit_card_bg(ui, elem, &card, clip);
 
     rdlg_emit_switch_row(ui, elem, bx, y, bw, 40.0f, "Generate semantic/audio-similarity features", NULL,
-                         enabled, semantic != NULL, clip, DACT_SEMANTIC_ENABLE, 0);
+                         enabled, d->analysis_semantic_loaded && !sem_pending, clip, DACT_SEMANTIC_ENABLE, 0);
     float cy = y + 40.0f;
     rdlg_emit_divider(ui, elem, bx, cy, bw, clip);
 
@@ -575,11 +601,15 @@ static float rdlg_emit_analysis_semantic(mzt_ui *ui, const mzt_ipc_state *ipc,
         dlg_emit_kv_row(ui, (*elem)++, bx + 12.0f, my, bw - 24.0f, 102.0f,
                         "Cache location", workflow_text(model, "cache_path"), clip);
         my += 24.0f;
-        gishur_box bfull = rdlg_box(bx + 12.0f, my, 212.0f, 26.0f);
+        float avail = bw - 24.0f;
+        float full_w = audio_mb > 0.0 ? (avail >= 384.0f ? 212.0f : floorf((avail - 6.0f) * 0.56f))
+            : fminf(212.0f, avail);
+        gishur_box bfull = rdlg_box(bx + 12.0f, my, full_w, 26.0f);
         dlg_emit_btn_ex(ui, (*elem)++, &bfull, mzt_arena_printf(ui, "Download model (%.0f MB)", size_mb),
                         true, false, !running && workflow_button_ready(ipc), clip, DACT_SEMANTIC_PROVIDER, 2, 0, true);
         if (audio_mb > 0.0) {
-            gishur_box baud = rdlg_box(bx + 230.0f, my, 166.0f, 26.0f);
+            float aud_w = avail >= 384.0f ? 166.0f : (avail - 6.0f - full_w);
+            gishur_box baud = rdlg_box(bx + 12.0f + full_w + 6.0f, my, aud_w, 26.0f);
             dlg_emit_btn_ex(ui, (*elem)++, &baud, mzt_arena_printf(ui, "Audio only (%.0f MB)", audio_mb),
                             false, false, !running && workflow_button_ready(ipc),
                             clip, DACT_SEMANTIC_PROVIDER, 3, 0, true);

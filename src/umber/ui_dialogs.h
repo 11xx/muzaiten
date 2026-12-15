@@ -218,6 +218,12 @@ typedef struct mzt_dialog_state {
 
     bool art_budget_dirty;
     int art_budget_mib;
+    bool art_budget_pending;
+    bool art_budget_refresh_needed;
+    int art_budget_rollback_mib;
+    int64_t art_budget_rejected_bytes;
+    uint64_t art_budget_notice_rev;
+    uint64_t art_budget_conn_gen;
 
     bool radio_draft_dirty;
     int radio_exploration;
@@ -276,7 +282,16 @@ typedef struct mzt_dialog_state {
     bool radio_delete_pending;
     bool resume_unlimited[2];
     int resume_limits[2];
+    uint32_t resume_pending_ops;
+    uint64_t resume_notice_rev;
+    uint64_t resume_conn_gen;
     int analysis_power;
+    bool analysis_semantic_loaded;
+    bool analysis_semantic_enabled;
+    bool analysis_provider_dirty;
+    uint64_t analysis_semantic_seen_serial;
+    char analysis_provider_path[512];
+    uint64_t pref_open_notice_rev;
     uint64_t analysis_seen_rev;
     uint64_t semantic_seen_rev;
     uint64_t mpd_seen_rev;
