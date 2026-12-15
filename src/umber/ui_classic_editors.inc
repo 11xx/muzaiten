@@ -878,9 +878,9 @@ static uint32_t dlg_emit_kb_scope_banner(mzt_ui *ui, uint32_t elem, float bx, fl
     const mzt_theme *th = ui->theme;
 
     if (d->kb_tab == MZT_KB_SCOPE_LIBRARY) {
-        bool explicit_fo = mzt_kb_has_explicit_focus_order(&d->kb_draft);
+        bool explicit_fo = mzt_kb_has_explicit_focus_order(&ui->kb);
         mzt_lib_panel_id eff[MZT_LP_COUNT];
-        int eff_cnt = mzt_kb_effective_focus_order(&d->kb_draft, &ui->layout, eff);
+        int eff_cnt = mzt_kb_effective_focus_order(&ui->kb, &ui->layout, eff);
         char ord_txt[96];
         mzt_kb_format_focus_order_list(eff, eff_cnt, ord_txt, sizeof(ord_txt));
 
@@ -919,10 +919,10 @@ static uint32_t dlg_emit_kb_scope_banner(mzt_ui *ui, uint32_t elem, float bx, fl
         mzt_emit_text(ui, elem++, &lb, "Show keyboard hints in File explorer",
                       STYLE_SMALL_MEDIUM, th->text_primary, false, false, bclip);
         gishur_box sw = dlg_ed_box(bx + bw - 48.0f, *io_y + 10.0f, 36.0f, 20.0f);
-        mzt_emit_adwaita_switch(ui, elem++, &sw, d->kb_draft.explorer_show_hints, false, bclip);
+        mzt_emit_adwaita_switch(ui, elem++, &sw, ui->kb.explorer_show_hints, false, bclip);
         (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &sw, DACT_KB_SHOW_HINTS, 0, 0,
                                     "Show keyboard hints in File explorer",
-                                    d->kb_draft.explorer_show_hints, true);
+                                    ui->kb.explorer_show_hints, true);
         *io_y += banner_h + 8.0f;
     }
     return elem;
@@ -939,7 +939,7 @@ static uint32_t dlg_emit_kb_chip_card(mzt_ui *ui, uint32_t elem, mzt_kb_scope sc
     const mzt_theme *th = ui->theme;
     int sel = d->kb_selected_action;
     const mzt_kb_action_def *sdef = &defs[sel];
-    bool custom = mzt_kb_action_is_customized(&d->kb_draft, sc, sdef->id);
+    bool custom = mzt_kb_action_is_customized(&ui->kb, sc, sdef->id);
     bool active_cap = d->kb_conflict_idx >= 0 || d->kb_capturing;
 
     gishur_box card = dlg_ed_box(bx, chip_y, bw, chip_h);
@@ -988,7 +988,7 @@ static uint32_t dlg_emit_kb_chip_card(mzt_ui *ui, uint32_t elem, mzt_kb_scope sc
     }
 
     mzt_key_seq seqs[MZT_KB_MAX_KEYS_PER_ACTION];
-    int kcnt = mzt_kb_effective_keys(&d->kb_draft, sc, sdef->id, seqs, MZT_KB_MAX_KEYS_PER_ACTION);
+    int kcnt = mzt_kb_effective_keys(&ui->kb, sc, sdef->id, seqs, MZT_KB_MAX_KEYS_PER_ACTION);
     if (kcnt == 0) {
         gishur_box none = dlg_ed_box(inner_x, mid_y + 8.0f, inner_w, 20.0f);
         mzt_emit_text(ui, elem++, &none, "No shortcuts assigned. Use Add key or Add chord below.",
@@ -1037,7 +1037,7 @@ static uint32_t dlg_emit_kb_editable_rows(mzt_ui *ui, uint32_t elem, const gishu
 
     for (int i = 0; i < acnt; ++i) {
         char sc_txt[128];
-        mzt_kb_format_action_keys(&d->kb_draft, sc, defs[i].id, sc_txt, sizeof(sc_txt));
+        mzt_kb_format_action_keys(&ui->kb, sc, defs[i].id, sc_txt, sizeof(sc_txt));
         if (flt[0] != '\0' && !dlg_str_contains_ci(defs[i].label, flt) && !dlg_str_contains_ci(sc_txt, flt)) {
             continue;
         }
@@ -1162,7 +1162,7 @@ static uint32_t dlg_emit_kb_toolbar(mzt_ui *ui, uint32_t elem, bool is_editable,
     if (pcnt > 1) {
         const char *cur_plbl = plabels[0];
         for (int p = 0; p < pcnt; ++p) {
-            if (strcmp(d->kb_draft.scopes[d->kb_tab].profile, pnames[p]) == 0) {
+            if (strcmp(ui->kb.scopes[d->kb_tab].profile, pnames[p]) == 0) {
                 cur_plbl = plabels[p];
                 break;
             }

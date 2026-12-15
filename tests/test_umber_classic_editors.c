@@ -297,38 +297,175 @@ static void test_checkpoint_restore_editor(void) {
     mzt_dialogs_close(ui, NULL);
 }
 
+static void test_keybindings_queue_edits(void) {
+    umber_frame frame;
+    char fmt[128];
+
+    build_and_check(1280, 800, &frame, true);
+    click_hit(MZT_DHIT_TAB, "Queue");
+    build_and_check(1280, 800, &frame, true);
+    click_hit(MZT_DHIT_BTN, "J  x");
+    CHECK(ui->dlg.active == MZT_DLG_KEYBINDINGS);
+    CHECK(mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_QUEUE, "move_down"));
+
+    build_and_check(1280, 800, &frame, true);
+    click_hit(MZT_DHIT_BTN, "Add chord");
+    send_key(SDLK_G, SDL_KMOD_NONE);
+    CHECK(ui->dlg.kb_capturing);
+    send_key(SDLK_H, SDL_KMOD_LCTRL);
+    CHECK(!ui->dlg.kb_capturing && ui->dlg.active == MZT_DLG_KEYBINDINGS);
+    mzt_kb_format_action_keys(&ui->kb, MZT_KB_SCOPE_QUEUE, "move_down", fmt, sizeof(fmt));
+    CHECK(strstr(fmt, "G, Ctrl+H") != NULL);
+
+    build_and_check(1280, 800, &frame, true);
+    click_hit(MZT_DHIT_BTN, "Add key");
+    send_key(SDLK_K, SDL_KMOD_NONE);
+    CHECK(ui->dlg.kb_conflict_idx >= 0);
+    CHECK(!mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_QUEUE, "move_up"));
+    build_and_check(1280, 800, &frame, true);
+    click_hit(MZT_DHIT_BTN, "Keep");
+    CHECK(ui->dlg.kb_conflict_idx < 0);
+    CHECK(!mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_QUEUE, "move_up"));
+
+    build_and_check(1280, 800, &frame, true);
+    click_hit(MZT_DHIT_BTN, "Add key");
+    send_key(SDLK_K, SDL_KMOD_NONE);
+    CHECK(ui->dlg.kb_conflict_idx >= 0);
+    build_and_check(1280, 800, &frame, true);
+    click_hit(MZT_DHIT_BTN, "Reassign");
+    CHECK(ui->dlg.kb_conflict_idx < 0 && ui->dlg.active == MZT_DLG_KEYBINDINGS);
+    CHECK(mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_QUEUE, "move_up"));
+    mzt_kb_format_action_keys(&ui->kb, MZT_KB_SCOPE_QUEUE, "move_down", fmt, sizeof(fmt));
+    CHECK(strcmp(fmt, "N, Down, Ctrl+N, G, Ctrl+H, K") == 0);
+    mzt_kb_format_action_keys(&ui->kb, MZT_KB_SCOPE_QUEUE, "move_up", fmt, sizeof(fmt));
+    CHECK(strcmp(fmt, "P, Up, Ctrl+P") == 0);
+
+    build_and_check(1280, 800, &frame, true);
+    click_hit(MZT_DHIT_BTN, "Reset to preset");
+    CHECK(ui->dlg.active == MZT_DLG_KEYBINDINGS);
+    CHECK(!mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_QUEUE, "move_down"));
+    CHECK(mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_QUEUE, "move_up"));
+
+    build_and_check(1280, 800, &frame, true);
+    click_hit(MZT_DHIT_BTN, "Restore Queue defaults");
+    CHECK(ui->dlg.active == MZT_DLG_KEYBINDINGS);
+    CHECK(!mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_QUEUE, "move_up"));
+    CHECK(mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_NAVIGATION, "open_queue"));
+}
+
+static void test_keybindings_write_failure(void) {
+    umber_frame frame;
+    char saved_path[PATH_MAX];
+    char blocker_path[PATH_MAX];
+    snprintf(saved_path, sizeof(saved_path), "%s", ui->keybinds_path);
+    snprintf(blocker_path, sizeof(blocker_path), "%s/kb-write-blocker", getenv("MUZAITEN_STATE_ROOT"));
+    FILE *bfp = fopen(blocker_path, "wb");
+    CHECK(bfp != NULL);
+    CHECK(fclose(bfp) == 0);
+    snprintf(ui->keybinds_path, sizeof(ui->keybinds_path), "%.3900s/keybindings.dsl", blocker_path);
+
+    bool hints_before_fail = ui->kb.explorer_show_hints;
+    click_hit(MZT_DHIT_TOGGLE, "Show keyboard hints in File explorer");
+    CHECK(ui->dlg.active == MZT_DLG_KEYBINDINGS);
+    CHECK(ui->kb.explorer_show_hints == hints_before_fail);
+    CHECK(ui->dlg.kb_draft.explorer_show_hints == hints_before_fail);
+    CHECK(ui->dlg.notice_is_error && strstr(ui->dlg.notice, "Could not save keybindings.dsl") != NULL);
+    build_and_check(1280, 800, &frame, true);
+    CHECK(frame_has_text(&frame, "Could not save keybindings.dsl"));
+
+    snprintf(ui->keybinds_path, sizeof(ui->keybinds_path), "%s", saved_path);
+    (void)unlink(blocker_path);
+}
+
 static void test_keybindings_editor(void) {
     umber_frame frame;
+    char fmt[128];
+    mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
     mzt_dialogs_open(ui, MZT_DLG_KEYBINDINGS, ipc, NULL);
     build_and_check(1280, 800, &frame, true);
 
-    /* Preserve the smoke contract for the contextual Add key button geometry. */
+    /* Preserve the smoke contract for the contextual Add key button geometry and remove Save/Cancel. */
     const gishur_box br = ui->dlg.body_rect;
     bool found_add_key = false;
+    bool found_close = false;
     for (int i = 0; i < ui->dlg.hit_count; ++i) {
-        if (ui->dlg.hits[i].kind == MZT_DHIT_BTN && strcmp(ui->dlg.hits[i].label, "Add key") == 0) {
-            CHECK(fabsf(ui->dlg.hits[i].rect.width - 74.0f) < 1.0f);
-            CHECK(ui->dlg.hits[i].rect.y >= br.y + br.height - 40.0f);
-            CHECK(ui->dlg.hits[i].rect.y < br.y + br.height);
+        const mzt_dlg_hit *h = &ui->dlg.hits[i];
+        CHECK(strcmp(h->label, "Save") != 0);
+        CHECK(strcmp(h->label, "Cancel") != 0);
+        if (h->kind == MZT_DHIT_CLOSE && h->index == 0 && strcmp(h->label, "Close") == 0) {
+            found_close = true;
+        }
+        if (h->kind == MZT_DHIT_BTN && strcmp(h->label, "Add key") == 0) {
+            CHECK(fabsf(h->rect.width - 74.0f) < 1.0f);
+            CHECK(h->rect.y >= br.y + br.height - 40.0f);
+            CHECK(h->rect.y < br.y + br.height);
             found_add_key = true;
         }
     }
-    CHECK(found_add_key);
+    CHECK(found_add_key && found_close);
 
-    /* Horizontal scope tabs wrap cleanly on narrow viewports with zero overlap. */
+    /* Horizontal scope tabs wrap cleanly on narrow viewports in light and dark themes. */
     build_and_check(640, 520, &frame, true);
+    ui->theme = mzt_theme_get(MZT_THEME_DARK);
+    build_and_check(640, 520, &frame, true);
+    ui->theme = mzt_theme_get(MZT_THEME_LIGHT);
     build_and_check(1280, 800, &frame, true);
 
+    /* Immediate single-key capture persists while editor stays open and never triggers workspace commands. */
+    click_hit(MZT_DHIT_BTN, "Add key");
+    CHECK(ui->dlg.kb_capturing);
+    send_key(SDLK_9, SDL_KMOD_ALT);
+    CHECK(ui->dlg.active == MZT_DLG_KEYBINDINGS);
+    CHECK(!ui->dlg.kb_capturing);
+    CHECK(ui->view == MZT_VIEW_LIBRARY);
+    CHECK(mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_NAVIGATION, "open_queue"));
+    CHECK(!mzt_kb_has_explicit_focus_order(&ui->kb));
+    mzt_kb_format_action_keys(&ui->kb, MZT_KB_SCOPE_NAVIGATION, "open_queue", fmt, sizeof(fmt));
+    CHECK(strcmp(fmt, "1, Alt+9") == 0);
+
+    test_keybindings_queue_edits();
+
+    build_and_check(1280, 800, &frame, true);
     click_hit(MZT_DHIT_TAB, "Library");
     build_and_check(1280, 800, &frame, true);
     CHECK(frame_has_text(&frame, "Automatic (follows View > Panel order)"));
 
     click_hit(MZT_DHIT_TAB, "File explorer");
     build_and_check(1280, 800, &frame, true);
-    bool before_hints = ui->dlg.kb_draft.explorer_show_hints;
+    bool before_hints = ui->kb.explorer_show_hints;
     click_hit(MZT_DHIT_TOGGLE, "Show keyboard hints in File explorer");
-    CHECK(ui->dlg.kb_draft.explorer_show_hints == !before_hints);
+    CHECK(ui->dlg.active == MZT_DLG_KEYBINDINGS);
+    CHECK(ui->kb.explorer_show_hints == !before_hints);
+    CHECK(ui->dlg.kb_draft.explorer_show_hints == ui->kb.explorer_show_hints);
+
     build_and_check(1280, 800, &frame, true);
+    click_hit(MZT_DHIT_COMBO, "Vim-style (j/k/h/l)");
+    CHECK(ui->dlg.combo.open);
+    send_key(SDLK_DOWN, SDL_KMOD_NONE);
+    send_key(SDLK_DOWN, SDL_KMOD_NONE);
+    send_key(SDLK_RETURN, SDL_KMOD_NONE);
+    CHECK(!ui->dlg.combo.open && ui->dlg.active == MZT_DLG_KEYBINDINGS);
+    CHECK(strcmp(ui->kb.scopes[MZT_KB_SCOPE_EXPLORER].profile, "dired_hjkl") == 0);
+
+    /* Close, reload from disk, and reopen to verify durability. */
+    build_and_check(1280, 800, &frame, true);
+    click_hit(MZT_DHIT_CLOSE, "Close");
+    CHECK(ui->dlg.active == MZT_DLG_NONE);
+    mzt_keybinds disk_kb;
+    mzt_keybinds_init_defaults(&disk_kb);
+    CHECK(mzt_keybinds_load_file(&disk_kb, ui->keybinds_path, NULL, 0U));
+    CHECK(mzt_kb_action_is_customized(&disk_kb, MZT_KB_SCOPE_NAVIGATION, "open_queue"));
+    CHECK(strcmp(disk_kb.scopes[MZT_KB_SCOPE_EXPLORER].profile, "dired_hjkl") == 0);
+    CHECK(disk_kb.explorer_show_hints == !before_hints);
+    CHECK(!mzt_kb_has_explicit_focus_order(&disk_kb));
+
+    mzt_dialogs_open(ui, MZT_DLG_KEYBINDINGS, ipc, NULL);
+    build_and_check(1280, 800, &frame, true);
+    click_hit(MZT_DHIT_TAB, "File explorer");
+    build_and_check(1280, 800, &frame, true);
+    CHECK(frame_has_text(&frame, "Dired-style + hjkl arrows"));
+
+    test_keybindings_write_failure();
 
     click_hit(MZT_DHIT_TAB, "Global");
     build_and_check(640, 520, &frame, true);

@@ -195,7 +195,6 @@ enum {
     DACT_KB_RESET_ACTION,
     DACT_KB_RESET_ALL,
     DACT_KB_FOCUS_ORDER_AUTO,
-    DACT_KB_SAVE,
 
     /* 16. Import Playlist */
     DACT_PL_EXACT_TOGGLE,
@@ -832,8 +831,11 @@ void mzt_dialogs_close(mzt_ui *ui, SDL_Window *win) {
     ui->dlg.pb_info_tooltip_open = false;
     ui->dlg.rebinding_idx = -1;
     ui->dlg.kb_capturing = false;
+    ui->dlg.kb_chord = false;
     ui->dlg.kb_find_key_mode = false;
     ui->dlg.kb_conflict_idx = -1;
+    ui->dlg.kb_capture = (mzt_key_seq){0};
+    ui->dlg.kb_reset_pending = false;
     ui->dlg.scroll_y = 0.0;
     ui->dlg.max_scroll = 0.0;
     ui->dlg.notice[0] = '\0';
@@ -1182,7 +1184,9 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
         break;
     case MZT_DLG_KEYBINDINGS:
         d->kb_capturing = false;
+        d->kb_chord = false;
         mzt_kb_cancel_chord(&ui->kb);
+        ui->kb.chord_scope = MZT_KB_SCOPE_NAVIGATION;
         d->kb_draft = ui->kb;
         d->kb_capture = (mzt_key_seq){0};
         d->kb_conflict_idx = -1;
@@ -7837,23 +7841,21 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         static const char *const KB_SCOPES[7] = {
             "Navigation", "Queue", "Library", "File explorer", "Search", "Playlists", "Global"
         };
-        const float pair_res = dlg_footer_measure_w(ui, "Cancel", 74.0f)
-            + dlg_footer_measure_w(ui, "Save", 78.0f) + fb.gap * 2.0f;
         if (d->kb_tab < MZT_KB_SCOPE_COUNT) {
             const char *rst_lbl = mzt_arena_printf(ui, "Restore %s defaults", KB_SCOPES[d->kb_tab % 7]);
             const dlg_footer_item left[] = {
-                {rst_lbl, 152.0f, DLG_BTN_QUIET, false, true, DACT_KB_RESET_ALL, 0, 0},
+                {rst_lbl, 152.0f, DLG_BTN_QUIET, false, !d->kb_capturing && d->kb_conflict_idx < 0,
+                 DACT_KB_RESET_ALL, 0, 0},
             };
-            dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, pair_res);
+            dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, close_reserve);
         }
-        dlg_footer_emit_pair_right(ui, &fb, &elem, "Cancel", DLG_BTN_SECONDARY,
-                                   "Save", DLG_BTN_PRIMARY, !d->kb_capturing && d->kb_conflict_idx < 0,
-                                   DACT_KB_SAVE, 0, 0);
+        dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
         if (d->notice[0] != '\0' && fb.right_x - fb.left_x > 48.0f) {
             const float mw = fb.right_x - fb.left_x;
             gishur_box msg = {fb.left_x, fb.y, mw, fb.h, gishur_attach_idx_invalid(), 0U};
             mzt_emit_text(ui, elem++, &msg, mzt_arena_ellipsize(ui, d->notice, mw, STYLE_CAPTION),
-                          STYLE_CAPTION, pal.err_ink, false, false, fb.clip);
+                          STYLE_CAPTION, d->notice_is_error ? pal.err_ink : pal.secondary_ink,
+                          false, false, fb.clip);
         }
         break;
     }
@@ -8399,7 +8401,7 @@ static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state
             for (int p = 0; p < pcnt; ++p) {
                 cat_copy(d->combo.labels[p], sizeof(d->combo.labels[p]), plabels[p]);
                 d->combo.values[p] = p;
-                if (strcmp(d->kb_draft.scopes[h->aux].profile, pnames[p]) == 0) d->combo.selected_idx = p;
+                if (strcmp(ui->kb.scopes[h->aux].profile, pnames[p]) == 0) d->combo.selected_idx = p;
             }
         }
         break;
@@ -8585,6 +8587,7 @@ static bool scrobbler_target_current(const mzt_dialog_state *d, const mzt_ipc_st
 
 static void dlg_kb_cancel_capture(mzt_dialog_state *d) {
     d->kb_capturing = false;
+    d->kb_chord = false;
     d->rebinding_idx = -1;
     d->kb_conflict_idx = -1;
     d->kb_capture = (mzt_key_seq){0};
@@ -8598,6 +8601,40 @@ static void dlg_kb_error(mzt_dialog_state *d, const char *message) {
     d->notice_is_error = true;
 }
 
+static bool dlg_kb_commit(mzt_ui *ui, const mzt_keybinds *next) {
+    mzt_dialog_state *d = &ui->dlg;
+    mzt_keybinds clean = *next;
+    mzt_kb_cancel_chord(&clean);
+    clean.chord_scope = MZT_KB_SCOPE_NAVIGATION;
+    if (!ui->demo_mode && !mzt_keybinds_save_file(&clean, ui->keybinds_path, NULL, 0U)) {
+        dlg_kb_error(d, "Could not save keybindings.dsl. Check the file and try again.");
+        return false;
+    }
+    ui->kb = clean;
+    d->kb_draft = ui->kb;
+    d->notice[0] = '\0';
+    d->notice_is_error = false;
+    return true;
+}
+
+static bool dlg_kb_scope_is_default(const mzt_keybinds *kb, mzt_kb_scope scope) {
+    if (strcmp(kb->scopes[scope].profile, mzt_kb_scope_default_profile(scope)) != 0) {
+        return false;
+    }
+    for (int i = 0; i < kb->scopes[scope].override_count; ++i) {
+        if (kb->scopes[scope].overrides[i].active) {
+            return false;
+        }
+    }
+    if (scope == MZT_KB_SCOPE_LIBRARY && mzt_kb_has_explicit_focus_order(kb)) {
+        return false;
+    }
+    if (scope == MZT_KB_SCOPE_EXPLORER && kb->explorer_show_hints) {
+        return false;
+    }
+    return true;
+}
+
 /* A shorter binding cannot also be the first stroke of a chord. */
 static bool dlg_kb_prefix(const mzt_key_seq *a, const mzt_key_seq *b) {
     return a->count != b->count && a->key[0] == b->key[0] && a->mod[0] == b->mod[0];
@@ -8605,21 +8642,26 @@ static bool dlg_kb_prefix(const mzt_key_seq *a, const mzt_key_seq *b) {
 
 /* Local views consume the first stroke before Navigation sees it. A chord
  * in one scope can therefore hide an entire chord family in the other. */
-static bool dlg_kb_scope_conflict(mzt_dialog_state *d, mzt_kb_scope scope,
+static bool dlg_kb_scope_conflict(mzt_dialog_state *d, const mzt_keybinds *kb, mzt_kb_scope scope,
                                   const mzt_key_seq *seq, bool preset) {
     for (int index = 0; index < MZT_KB_SCOPE_COUNT; ++index) {
         mzt_kb_scope other = (mzt_kb_scope)index;
-        if ((scope == MZT_KB_SCOPE_NAVIGATION) == (other == MZT_KB_SCOPE_NAVIGATION)) continue;
-        mzt_keybinds *kb = &d->kb_draft;
-        mzt_kb_cancel_chord(kb);
-        mzt_kb_match_result hit = mzt_kb_match(kb, other, seq->key[0], seq->mod[0], 0.0);
-        mzt_kb_cancel_chord(kb);
-        if (!hit.consumed) continue;
+        if ((scope == MZT_KB_SCOPE_NAVIGATION) == (other == MZT_KB_SCOPE_NAVIGATION)) {
+            continue;
+        }
+        mzt_keybinds probe = *kb;
+        mzt_kb_cancel_chord(&probe);
+        mzt_kb_match_result hit = mzt_kb_match(&probe, other, seq->key[0], seq->mod[0], 0.0);
+        if (!hit.consumed) {
+            continue;
+        }
         /* Built-in profiles intentionally share keys such as O. Keep those
          * defaults unless the other owner was explicitly customized. */
-        if (preset && hit.action_id && !mzt_kb_action_is_customized(kb, other, hit.action_id))
+        if (preset && hit.action_id && !mzt_kb_action_is_customized(&probe, other, hit.action_id)) {
             continue;
-        char key[128], message[256];
+        }
+        char key[128];
+        char message[256];
         mzt_kb_format_seq(seq, key, sizeof(key));
         snprintf(message, sizeof(message), "%s is in use in %s.", key, mzt_kb_scope_label(other));
         dlg_kb_error(d, message);
@@ -8629,25 +8671,33 @@ static bool dlg_kb_scope_conflict(mzt_dialog_state *d, mzt_kb_scope scope,
 }
 
 /* A profile can introduce a new preset that shadows a shortcut from a different profile. */
-static void dlg_kb_profile(mzt_dialog_state *d, mzt_kb_scope scope, const char *profile) {
-    mzt_keybinds candidate = d->kb_draft;
+static void dlg_kb_profile(mzt_ui *ui, mzt_kb_scope scope, const char *profile) {
+    mzt_dialog_state *d = &ui->dlg;
+    mzt_keybinds candidate = ui->kb;
     mzt_kb_set_profile(&candidate, scope, profile);
+    if (strcmp(candidate.scopes[scope].profile, ui->kb.scopes[scope].profile) == 0) {
+        return;
+    }
     int count = 0;
     const mzt_kb_action_def *defs = mzt_kb_scope_actions(scope, &count);
     const mzt_kb_scope_state *sc = &candidate.scopes[scope];
     for (int i = 0; i < sc->override_count; ++i) {
         const mzt_kb_override *ov = &sc->overrides[i];
-        if (!ov->active) continue;
+        if (!ov->active) {
+            continue;
+        }
         for (int j = 0; j < count; ++j) {
-            if (mzt_kb_action_is_customized(&candidate, scope, defs[j].id)) continue;
+            if (mzt_kb_action_is_customized(&candidate, scope, defs[j].id)) {
+                continue;
+            }
             mzt_key_seq keys[MZT_KB_MAX_KEYS_PER_ACTION];
             int n = mzt_kb_effective_keys(&candidate, scope, defs[j].id, keys, MZT_KB_MAX_KEYS_PER_ACTION);
             for (int k = 0; k < ov->key_count; ++k) {
                 for (int l = 0; l < n; ++l) {
                     if (mzt_kb_seq_equals(&ov->keys[k], &keys[l]) || dlg_kb_prefix(&ov->keys[k], &keys[l])) {
                         char key[128];
-                        mzt_kb_format_seq(&ov->keys[k], key, sizeof(key));
                         char message[256];
+                        mzt_kb_format_seq(&ov->keys[k], key, sizeof(key));
                         snprintf(message, sizeof(message), "%s conflicts with %s in this preset.", key, defs[j].label);
                         dlg_kb_error(d, message);
                         return;
@@ -8657,33 +8707,50 @@ static void dlg_kb_profile(mzt_dialog_state *d, mzt_kb_scope scope, const char *
         }
     }
     for (int j = 0; j < count; ++j) {
-        if (mzt_kb_action_is_customized(&candidate, scope, defs[j].id)) continue;
-        mzt_key_seq before[MZT_KB_MAX_KEYS_PER_ACTION], after[MZT_KB_MAX_KEYS_PER_ACTION];
-        int old_count = mzt_kb_effective_keys(&d->kb_draft, scope, defs[j].id, before, MZT_KB_MAX_KEYS_PER_ACTION);
+        if (mzt_kb_action_is_customized(&candidate, scope, defs[j].id)) {
+            continue;
+        }
+        mzt_key_seq before[MZT_KB_MAX_KEYS_PER_ACTION];
+        mzt_key_seq after[MZT_KB_MAX_KEYS_PER_ACTION];
+        int old_count = mzt_kb_effective_keys(&ui->kb, scope, defs[j].id, before, MZT_KB_MAX_KEYS_PER_ACTION);
         int new_count = mzt_kb_effective_keys(&candidate, scope, defs[j].id, after, MZT_KB_MAX_KEYS_PER_ACTION);
         for (int k = 0; k < new_count; ++k) {
             bool existing = false;
             for (int l = 0; l < old_count; ++l) {
-                if (mzt_kb_seq_equals(&before[l], &after[k])) existing = true;
+                if (mzt_kb_seq_equals(&before[l], &after[k])) {
+                    existing = true;
+                }
             }
-            if (!existing && dlg_kb_scope_conflict(d, scope, &after[k], true)) return;
+            if (!existing && dlg_kb_scope_conflict(d, &ui->kb, scope, &after[k], true)) {
+                return;
+            }
         }
     }
-    d->kb_draft = candidate;
+    (void)dlg_kb_commit(ui, &candidate);
 }
 
-static void dlg_kb_assign(mzt_dialog_state *d, bool confirmed) {
+static void dlg_kb_assign(mzt_ui *ui, bool confirmed) {
+    mzt_dialog_state *d = &ui->dlg;
+    if (d->kb_tab < 0 || d->kb_tab >= MZT_KB_SCOPE_COUNT) {
+        return;
+    }
     const mzt_kb_scope scope = (mzt_kb_scope)d->kb_tab;
     int count = 0;
     const mzt_kb_action_def *defs = mzt_kb_scope_actions(scope, &count);
     const int target = d->kb_selected_action;
-    if (target < 0 || target >= count) return;
+    if (target < 0 || target >= count) {
+        return;
+    }
     const char *id = defs[target].id;
     mzt_key_seq keys[MZT_KB_MAX_KEYS_PER_ACTION];
-    int n = mzt_kb_effective_keys(&d->kb_draft, scope, id, keys, MZT_KB_MAX_KEYS_PER_ACTION);
+    int n = mzt_kb_effective_keys(&ui->kb, scope, id, keys, MZT_KB_MAX_KEYS_PER_ACTION);
     int first = n;
     if (d->kb_reset_pending) {
-        mzt_keybinds preset = d->kb_draft;
+        if (!mzt_kb_action_is_customized(&ui->kb, scope, id)) {
+            dlg_kb_cancel_capture(d);
+            return;
+        }
+        mzt_keybinds preset = ui->kb;
         mzt_kb_clear_action_override(&preset, scope, id);
         n = mzt_kb_effective_keys(&preset, scope, id, keys, MZT_KB_MAX_KEYS_PER_ACTION);
         first = 0;
@@ -8708,22 +8775,28 @@ static void dlg_kb_assign(mzt_dialog_state *d, bool confirmed) {
         keys[n++] = d->kb_capture;
     }
     for (int k = first; k < n; ++k) {
-        if (dlg_kb_scope_conflict(d, scope, &keys[k], d->kb_reset_pending)) return;
+        if (dlg_kb_scope_conflict(d, &ui->kb, scope, &keys[k], d->kb_reset_pending)) {
+            return;
+        }
     }
 
     /* Inspect every affected owner before the override setter can transfer any key. */
     int owner = -1;
     for (int i = 0; i < count; ++i) {
-        if (d->kb_reset_pending && i == target) continue;
+        if (d->kb_reset_pending && i == target) {
+            continue;
+        }
         mzt_key_seq other[MZT_KB_MAX_KEYS_PER_ACTION];
-        int m = mzt_kb_effective_keys(&d->kb_draft, scope, defs[i].id, other, MZT_KB_MAX_KEYS_PER_ACTION);
+        int m = mzt_kb_effective_keys(&ui->kb, scope, defs[i].id, other, MZT_KB_MAX_KEYS_PER_ACTION);
         for (int j = 0; j < m; ++j) {
             for (int k = first; k < n; ++k) {
                 if (dlg_kb_prefix(&keys[k], &other[j])) {
                     dlg_kb_error(d, "A single key and a chord cannot share the first stroke.");
                     return;
                 }
-                if (!mzt_kb_seq_equals(&keys[k], &other[j])) continue;
+                if (!mzt_kb_seq_equals(&keys[k], &other[j])) {
+                    continue;
+                }
                 if (owner >= 0) {
                     dlg_kb_error(d, "Reassign the occupied preset keys individually before resetting.");
                     return;
@@ -8744,8 +8817,14 @@ static void dlg_kb_assign(mzt_dialog_state *d, bool confirmed) {
         dlg_kb_error(d, "Shortcut ownership changed. Try again.");
         return;
     }
-    mzt_kb_set_action_override(&d->kb_draft, scope, id, keys, n);
-    if (d->kb_reset_pending) mzt_kb_clear_action_override(&d->kb_draft, scope, id);
+    mzt_keybinds candidate = ui->kb;
+    mzt_kb_set_action_override(&candidate, scope, id, keys, n);
+    if (d->kb_reset_pending) {
+        mzt_kb_clear_action_override(&candidate, scope, id);
+    }
+    if (!dlg_kb_commit(ui, &candidate)) {
+        return;
+    }
     dlg_kb_cancel_capture(d);
 }
 
@@ -9902,69 +9981,89 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
     case DACT_KB_PROFILE:
         if (h->aux >= 0 && h->aux < MZT_KB_SCOPE_COUNT) {
-            const char *pnames[8], *plabels[8];
+            const char *pnames[8];
+            const char *plabels[8];
             int pcnt = mzt_kb_scope_profiles((mzt_kb_scope)h->aux, pnames, plabels, 8);
             if (h->index >= 0 && h->index < pcnt) {
-                dlg_kb_profile(d, (mzt_kb_scope)h->aux, pnames[h->index]);
+                dlg_kb_profile(ui, (mzt_kb_scope)h->aux, pnames[h->index]);
             }
         }
         return true;
-    case DACT_KB_SHOW_HINTS:
-        d->kb_draft.explorer_show_hints = !d->kb_draft.explorer_show_hints;
+    case DACT_KB_SHOW_HINTS: {
+        mzt_keybinds candidate = ui->kb;
+        candidate.explorer_show_hints = !candidate.explorer_show_hints;
+        (void)dlg_kb_commit(ui, &candidate);
         return true;
+    }
     case DACT_KB_SELECT_ACTION:
         d->kb_selected_action = h->index;
         return true;
     case DACT_KB_FIND_KEY:
         d->kb_find_key_mode = !d->kb_find_key_mode;
         mzt_dialogs_blur_inputs(ui);
+        mzt_sync_text_input_mode(ui, win);
         return true;
     case DACT_KB_REBIND:
         d->kb_capturing = true;
         d->kb_chord = h->aux != 0;
+        d->kb_capture = (mzt_key_seq){0};
+        d->kb_conflict_idx = -1;
+        d->kb_reset_pending = false;
         d->kb_find_key_mode = false;
         d->rebinding_idx = h->index;
         mzt_dialogs_blur_inputs(ui);
+        mzt_sync_text_input_mode(ui, win);
         return true;
     case DACT_KB_KEEP:
         dlg_kb_cancel_capture(d);
         return true;
     case DACT_KB_REASSIGN:
-        if (d->kb_conflict_idx >= 0) dlg_kb_assign(d, true);
+        if (d->kb_conflict_idx >= 0) {
+            dlg_kb_assign(ui, true);
+        }
         return true;
     case DACT_KB_UNBIND: {
+        if (d->kb_tab < 0 || d->kb_tab >= MZT_KB_SCOPE_COUNT) {
+            return true;
+        }
         int acnt = 0;
         mzt_kb_scope scope = (mzt_kb_scope)d->kb_tab;
         const mzt_kb_action_def *defs = mzt_kb_scope_actions(scope, &acnt);
         if (h->index >= 0 && h->index < acnt && h->index == d->kb_selected_action) {
             const char *id = defs[h->index].id;
             mzt_key_seq keys[MZT_KB_MAX_KEYS_PER_ACTION];
-            int n = mzt_kb_effective_keys(&d->kb_draft, scope, id, keys, MZT_KB_MAX_KEYS_PER_ACTION);
+            int n = mzt_kb_effective_keys(&ui->kb, scope, id, keys, MZT_KB_MAX_KEYS_PER_ACTION);
             if (h->aux >= 0 && h->aux < n) {
-                for (int i = h->aux + 1; i < n; ++i) keys[i - 1] = keys[i];
-                mzt_kb_set_action_override(&d->kb_draft, scope, id, keys, n - 1);
+                for (int i = h->aux + 1; i < n; ++i) {
+                    keys[i - 1] = keys[i];
+                }
+                mzt_keybinds candidate = ui->kb;
+                mzt_kb_set_action_override(&candidate, scope, id, keys, n - 1);
+                (void)dlg_kb_commit(ui, &candidate);
             }
         }
         return true;
     }
     case DACT_KB_RESET_ACTION:
         d->kb_reset_pending = true;
-        dlg_kb_assign(d, false);
+        dlg_kb_assign(ui, false);
         return true;
     case DACT_KB_RESET_ALL:
-        if (d->kb_tab >= 0 && d->kb_tab < MZT_KB_SCOPE_COUNT)
-            mzt_keybinds_reset_scope(&d->kb_draft, (mzt_kb_scope)d->kb_tab);
+        if (d->kb_tab >= 0 && d->kb_tab < MZT_KB_SCOPE_COUNT) {
+            mzt_kb_scope scope = (mzt_kb_scope)d->kb_tab;
+            if (!dlg_kb_scope_is_default(&ui->kb, scope)) {
+                mzt_keybinds candidate = ui->kb;
+                mzt_keybinds_reset_scope(&candidate, scope);
+                (void)dlg_kb_commit(ui, &candidate);
+            }
+        }
         return true;
     case DACT_KB_FOCUS_ORDER_AUTO:
-        mzt_keybinds_reset_focus_order(&d->kb_draft);
-        return true;
-    case DACT_KB_SAVE:
-        if (!ui->demo_mode && !mzt_keybinds_save_file(&d->kb_draft, ui->keybinds_path, NULL, 0U)) {
-            dlg_kb_error(d, "Could not save keybindings.dsl. Check the file and try again.");
-            return true;
+        if (mzt_kb_has_explicit_focus_order(&ui->kb)) {
+            mzt_keybinds candidate = ui->kb;
+            mzt_keybinds_reset_focus_order(&candidate);
+            (void)dlg_kb_commit(ui, &candidate);
         }
-        ui->kb = d->kb_draft;
-        mzt_dialogs_close(ui, win);
         return true;
 
     /* 16. Import Playlist */
@@ -10483,37 +10582,44 @@ bool mzt_dialogs_handle_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *ip
             mzt_dialogs_close(ui, win);
             return true;
         }
+        mzt_dlg_hit hit = *h;
         if (d->active == MZT_DLG_KEYBINDINGS) {
-            if (d->kb_conflict_idx >= 0 && h->action_id != DACT_KB_REASSIGN && h->action_id != DACT_KB_KEEP)
+            if (d->kb_conflict_idx >= 0 && hit.action_id != DACT_KB_REASSIGN && hit.action_id != DACT_KB_KEEP) {
                 return true;
-            if (h->action_id != DACT_KB_REASSIGN) dlg_kb_cancel_capture(d);
-            if (h->action_id != DACT_KB_FIND_KEY) d->kb_find_key_mode = false;
+            }
+            if (hit.action_id != DACT_KB_REASSIGN &&
+                (d->kb_capturing || d->kb_conflict_idx >= 0 || d->kb_reset_pending || d->kb_capture.count > 0U)) {
+                dlg_kb_cancel_capture(d);
+            }
+            if (hit.action_id != DACT_KB_FIND_KEY) {
+                d->kb_find_key_mode = false;
+            }
             d->notice[0] = '\0';
             d->notice_is_error = false;
         }
-        if (h->kind == MZT_DHIT_COMBO) {
+        if (hit.kind == MZT_DHIT_COMBO) {
             if (d->active == MZT_DLG_PLAYLIST_METADATA) dlg_focus_input(ui, -1, win);
-            dlg_open_combo(ui, h, st);
+            dlg_open_combo(ui, &hit, st);
             return true;
         }
-        if (h->kind == MZT_DHIT_TEXT_INPUT && h->index >= 0 && h->index < 3) {
+        if (hit.kind == MZT_DHIT_TEXT_INPUT && hit.index >= 0 && hit.index < 3) {
             if (d->active == MZT_DLG_STOP_AFTER) d->stop_after_dirty = true;
-            dlg_focus_input(ui, h->index, win);
-            gishur_box tb = d->input_boxes[h->index];
+            dlg_focus_input(ui, hit.index, win);
+            gishur_box tb = d->input_boxes[hit.index];
             if (tb.width > 1.0f) {
                 mzt_text_geom_ctx gctx;
                 p6_text_geom geom = mzt_make_text_geom(&gctx, ui, STYLE_SMALL);
                 bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
-                (void)p6_text_input_mouse_down(&d->inputs[h->index], mx - tb.x, tb.width, shift,
+                (void)p6_text_input_mouse_down(&d->inputs[hit.index], mx - tb.x, tb.width, shift,
                                                (uint64_t)dlg_now_ms(), &geom);
             }
             return true;
         }
-        if (h->kind == MZT_DHIT_PW_INPUT) {
-            dlg_focus_input(ui, h->index, win);
+        if (hit.kind == MZT_DHIT_PW_INPUT) {
+            dlg_focus_input(ui, hit.index, win);
             return true;
         }
-        return dlg_execute_action(ui, h, mx, ipc, win);
+        return dlg_execute_action(ui, &hit, mx, ipc, win);
     }
 
     d->pb_info_tooltip_open = false;
@@ -10616,6 +10722,10 @@ bool mzt_dialogs_handle_text_input(mzt_ui *ui, const char *utf8, size_t len) {
     if (ui == NULL || ui->dlg.active == MZT_DLG_NONE || utf8 == NULL || len == 0U) return false;
     mzt_dialog_state *d = &ui->dlg;
     if (d->combo.open) return true;
+    if (d->active == MZT_DLG_KEYBINDINGS &&
+        (d->kb_capturing || d->kb_conflict_idx >= 0 || d->kb_find_key_mode)) {
+        return true;
+    }
     if (dlg_playlist_multiline_focused(d)) {
         const size_t caret = d->pl_text.caret;
         return dlg_playlist_multiline_edit(d, caret, caret, utf8, len);
@@ -10745,11 +10855,15 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
             d->kb_find_key_mode = false;
             return true;
         }
-        if (is_modifier_only_key(key)) return true;
+        if (is_modifier_only_key(key) || key == SDLK_CAPSLOCK || key == SDLK_MODE || key == SDLK_UNKNOWN) {
+            return true;
+        }
         char fmt[64];
         mzt_dialogs_format_shortcut(key, mod, fmt, sizeof(fmt));
         (void)p6_text_input_set_text(&d->inputs[0], fmt);
         d->kb_find_key_mode = false;
+        mzt_dialogs_blur_inputs(ui);
+        mzt_sync_text_input_mode(ui, win);
         return true;
     }
 
@@ -10778,8 +10892,9 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
     }
 
     if (d->active == MZT_DLG_KEYBINDINGS && d->kb_conflict_idx >= 0) {
-        if (key == SDLK_ESCAPE || key == SDLK_RETURN || key == SDLK_KP_ENTER)
+        if (key == SDLK_ESCAPE || key == SDLK_RETURN || key == SDLK_KP_ENTER) {
             dlg_kb_cancel_capture(d);
+        }
         return true;
     }
     if (d->active == MZT_DLG_KEYBINDINGS && d->kb_capturing) {
@@ -10787,8 +10902,9 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
             dlg_kb_cancel_capture(d);
             return true;
         }
-        if (is_modifier_only_key(key) || key == SDLK_CAPSLOCK || key == SDLK_MODE || key == SDLK_UNKNOWN)
+        if (is_modifier_only_key(key) || key == SDLK_CAPSLOCK || key == SDLK_MODE || key == SDLK_UNKNOWN) {
             return true;
+        }
         if (d->kb_capture.count >= 2U) {
             dlg_kb_cancel_capture(d);
             return true;
@@ -10796,7 +10912,11 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
         int i = d->kb_capture.count++;
         d->kb_capture.key[i] = key;
         d->kb_capture.mod[i] = mzt_kb_norm_mod(key, mod);
-        if (!d->kb_chord || i == 1) dlg_kb_assign(d, false);
+        mzt_dialogs_blur_inputs(ui);
+        mzt_sync_text_input_mode(ui, win);
+        if (!d->kb_chord || i == 1) {
+            dlg_kb_assign(ui, false);
+        }
         return true;
     }
 
