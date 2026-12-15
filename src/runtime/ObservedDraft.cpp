@@ -181,15 +181,26 @@ bool advancePrefix(Object &draft, const Object &current)
         || current["local"_L1].toBool() || base["account"_L1].toString().isEmpty()
         || current["account"_L1] != base["account"_L1] || current["extension"_L1] != base["extension"_L1]) return false;
     Array prefix;
+    QSet<QString> prefixIds;
     for (qsizetype i = 0; i < previous.size(); ++i) {
         const auto old = previous[i].toObject(), row = next[i].toObject();
         if (oid(old) != oid(row) && (old["occurrence_key"_L1].toString().isEmpty()
             || old["occurrence_key"_L1] != row["occurrence_key"_L1] || itemKey(old) != itemKey(row))) return false;
         prefix.append(row);
+        prefixIds.insert(oid(row));
     }
     rebind(draft, previous, prefix);
     auto rows = draft.value("items"_L1).toArray();
-    for (auto i = previous.size(); i < next.size(); ++i) rows.append(next[i]);
+    qsizetype insertAt = rows.size();
+    if (!prefixIds.isEmpty()) {
+        for (qsizetype i = rows.size(); i-- > 0;) {
+            if (prefixIds.contains(oid(rows.at(i)))) {
+                insertAt = i + 1;
+                break;
+            }
+        }
+    }
+    for (auto i = previous.size(); i < next.size(); ++i) rows.insert(insertAt++, next[i]);
     draft.insert("items"_L1, rows);
     draft.insert("base"_L1, current);
     draft.remove("undo"_L1);
@@ -379,11 +390,13 @@ QString QueueSession::appendObservedPage(const ObservedPlaylists &store, const Q
     }
     const auto accepted = observation["revision"_L1].toString();
     const auto &queue = m_player.queue();
-    const auto first = queue.size() - addedIds.size();
-    if (observedId() == id && first >= 0 && addedIds.size() == sourceRows.size()
-        && idsOf(std::span(queue).subspan(first)) == Array::fromStringList(addedIds)) {
+    qsizetype first = queue.size();
+    if (!addedIds.isEmpty()) first = m_player.indexOfOccurrence(addedIds.first());
+    if (observedId() == id && first >= 0 && first + addedIds.size() <= queue.size()
+        && addedIds.size() == sourceRows.size()
+        && idsOf(std::span(queue).subspan(first, addedIds.size())) == Array::fromStringList(addedIds)) {
         // Reconcile any pending user edits before extending the projection.
-        syncObservedQueue(addedIds.size());
+        syncObservedQueue(first, addedIds.size());
         const auto current = store.read(id);
         if (advancePrefix(m_observed, current)) {
             const auto items = observation["items"_L1].toArray();
@@ -413,10 +426,20 @@ QString QueueSession::appendObservedPage(const ObservedPlaylists &store, const Q
 
 // Keep non-playing rows in the draft. Only a previously projected occurrence
 // can be removed by a native queue edit.
-void QueueSession::syncObservedQueue(qsizetype appended)
+void QueueSession::syncObservedQueue(qsizetype skipStart, qsizetype skipCount)
 {
     if (!hasObservedLink()) return;
-    const auto queue = std::span(m_player.queue()).first(m_player.queue().size() - appended);
+    const auto &fullQueue = m_player.queue();
+    QVector<Track> filtered;
+    std::span<const Track> queue = fullQueue;
+    if (skipCount > 0) {
+        const qsizetype start = std::clamp(skipStart, qsizetype{0}, fullQueue.size());
+        const qsizetype end = std::clamp(start + skipCount, start, fullQueue.size());
+        filtered.reserve(fullQueue.size() - (end - start));
+        for (qsizetype i = 0; i < start; ++i) filtered.append(fullQueue.at(i));
+        for (qsizetype i = end; i < fullQueue.size(); ++i) filtered.append(fullQueue.at(i));
+        queue = filtered;
+    }
     const auto order = idsOf(queue);
     if (order == m_observed.value("order"_L1).toArray()) return;
 

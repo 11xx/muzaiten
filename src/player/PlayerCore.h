@@ -253,7 +253,7 @@ public:
     void backfillCurrentTrackDuration(qint64 durationMs);
 
     // -- queue mutation ------------------------------------------------------
-    void appendAndPlay(const Track &track, const QString &actorId = {});
+    void appendAndPlay(const Track &track, const QString &actorId = {}, int insertRow = -1);
     void playTracksNext(const QVector<Track> &tracks, const QString &actorId = {});
     void appendTracks(const QVector<Track> &tracks, const QString &actorId = {});
     void restoreEnqueuedTracks(const QVector<std::pair<qsizetype, Track>> &placements);
@@ -265,6 +265,12 @@ public:
     // (see MainWindow::prepareQueueForTrackAddition) -- exactly what a batch of
     // radio picks must NOT do, since they were never part of that playlist.
     void injectTracks(const QVector<Track> &tracks);
+    // Runtime-internal finite continuation splice: inserts accepted tracks at
+    // `destinationRow` without pushing user undo entries, mirroring into a
+    // backing playlist, or marking rows as generated recommendations. Shifts
+    // current and play-next indices strictly so active playback and play-next
+    // priority stay intact.
+    QStringList insertContinuationTracksAt(int destinationRow, const QVector<Track> &tracks);
     void insertTracksAt(int destinationRow, const QVector<Track> &tracks, const QString &actorId = {});
     void moveRows(const QVector<int> &rows, int destinationRow, const QString &actorId = {});
     void removeRows(const QVector<int> &rows, const QString &actorId = {});

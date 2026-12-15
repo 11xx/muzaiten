@@ -1693,7 +1693,16 @@ void QueueSession::finishExtensionEnqueue(const CoreCommandOutcome *outcome, boo
             const bool wasSuppressed = std::exchange(m_suppressPlaylistMirror, true);
             if (!placements.isEmpty()) m_player.restoreEnqueuedTracks(placements);
             else if (playNext && m_player.queueIndex() >= 0) m_player.playTracksNext(tracks);
-            else m_player.appendTracks(tracks);
+            else {
+                const auto &queue = m_player.queue();
+                int row = static_cast<int>(queue.size());
+                while (row > m_player.queueIndex() + 1
+                       && m_generatedIds.contains(queue.at(row - 1).queueOccurrenceId)) {
+                    --row;
+                }
+                if (row == queue.size()) m_player.appendTracks(tracks);
+                else m_player.insertTracksAt(row, tracks);
+            }
             if (playNext && hasObservedLink()) {
                 QStringList detours;
                 for (const auto &row : m_player.queue())
@@ -2336,8 +2345,18 @@ QStringList QueueSession::enqueueEphemeral(QVector<Track> tracks, bool playNext,
         ids.push_back(track.queueOccurrenceId);
     }
     const bool wasSuppressed = std::exchange(m_suppressPlaylistMirror, true);
-    if (playNext) m_player.playTracksNext(tracks, actorId);
-    else m_player.appendTracks(tracks, actorId);
+    if (playNext) {
+        m_player.playTracksNext(tracks, actorId);
+    } else {
+        const auto &queue = m_player.queue();
+        int row = static_cast<int>(queue.size());
+        while (row > m_player.queueIndex() + 1
+               && m_generatedIds.contains(queue.at(row - 1).queueOccurrenceId)) {
+            --row;
+        }
+        if (row == queue.size()) m_player.appendTracks(tracks, actorId);
+        else m_player.insertTracksAt(row, tracks, actorId);
+    }
     m_suppressPlaylistMirror = wasSuppressed;
     ids.removeIf([this](const QString &id) {
         if (m_player.indexOfOccurrence(id) >= 0) return false;

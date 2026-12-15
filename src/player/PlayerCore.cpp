@@ -2947,7 +2947,7 @@ void PlayerCore::setVolume(double volume0To1)
     emit volumeChanged(m_volume);
 }
 
-void PlayerCore::appendAndPlay(const Track &track, const QString &actorId)
+void PlayerCore::appendAndPlay(const Track &track, const QString &actorId, int insertRow)
 {
     if (!acceptTrack(track)) {
         return;
@@ -2972,6 +2972,12 @@ void PlayerCore::appendAndPlay(const Track &track, const QString &actorId)
             }
         }
         playAt(index, true, false, /*explicitJump=*/true);
+        return;
+    }
+
+    if (insertRow >= 0 && insertRow < m_queue.size()) {
+        insertTracksAt(insertRow, {track}, actorId);
+        playAt(insertRow, true, false, /*explicitJump=*/true);
         return;
     }
 
@@ -3206,6 +3212,62 @@ void PlayerCore::injectTracks(const QVector<Track> &tracks)
     prepareNext();
     emit recommendationsAdded(ids);
     emit queueChanged();
+}
+
+QStringList PlayerCore::insertContinuationTracksAt(int destinationRow, const QVector<Track> &tracks)
+{
+    QVector<Track> accepted;
+    accepted.reserve(tracks.size());
+    for (const Track &track : tracks) {
+        if (acceptTrack(track)) accepted.push_back(track);
+    }
+    if (accepted.isEmpty()) {
+        return {};
+    }
+    cancelPendingInjectedServiceStart();
+    const int insertAt = std::clamp(destinationRow, 0, static_cast<int>(m_queue.size()));
+    const bool touchesActiveOrSuccessor = m_preparedOccurrenceId.isEmpty()
+        || m_queueIndex < 0
+        || insertAt <= m_queueIndex + 1
+        || (m_preparedNext.index >= 0 && insertAt <= m_preparedNext.index);
+    if (touchesActiveOrSuccessor) {
+        m_backend->stabilizeGaplessHandoff();
+    } else {
+        m_backend->commitClaimedServiceHandoff();
+    }
+
+    QVector<QString> oldOrder;
+    oldOrder.reserve(m_queue.size());
+    for (const Track &t : m_queue) oldOrder.push_back(t.queueOccurrenceId);
+
+    const int oldQueueIndex = m_queueIndex;
+    const int oldPlayNextInsertIndex = m_playNextInsertIndex;
+    int inserted = 0;
+    QStringList ids;
+    ids.reserve(accepted.size());
+    for (const Track &track : accepted) {
+        const Track occ = queueOccurrence(track, m_queue);
+        m_queue.insert(insertAt + inserted, occ);
+        m_runtimeInjectedOccurrences.insert(occ.queueOccurrenceId);
+        ids.push_back(occ.queueOccurrenceId);
+        ++inserted;
+    }
+    if (oldQueueIndex >= insertAt) {
+        m_queueIndex = oldQueueIndex + inserted;
+    }
+    if (oldPlayNextInsertIndex > oldQueueIndex && oldPlayNextInsertIndex > insertAt) {
+        m_playNextInsertIndex = oldPlayNextInsertIndex + inserted;
+    } else if (oldQueueIndex >= insertAt && oldPlayNextInsertIndex == oldQueueIndex + 1) {
+        m_playNextInsertIndex = m_queueIndex + 1;
+    }
+    collapsePlayNextIfStale();
+    cancelRouteWaitIfRowMovedOrRemoved();
+    remapShuffleStateByOccurrence(oldOrder);
+    m_queueRevision->advance();
+    prepareNext();
+    emit queueChanged();
+    emit playNextRangeChanged();
+    return ids;
 }
 
 void PlayerCore::insertTracksAt(int destinationRow, const QVector<Track> &tracks, const QString &actorId)
