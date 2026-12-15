@@ -111,6 +111,7 @@
 #include <QtConcurrent/QtConcurrentRun>
 
 #include <algorithm>
+#include <ranges>
 #include <cerrno>
 #include <cmath>
 #include <fcntl.h>
@@ -8004,18 +8005,18 @@ AppCore::AutoplayResolution AppCore::resolveQueueAutoplay() const
     const QString tailOcc = (tailIdx >= 0 && tailIdx < queue.size())
         ? queue.at(tailIdx).queueOccurrenceId : QString{};
 
-    QVector<int> scanOrder;
-    scanOrder.reserve(queue.size());
-    int shuffledLast = -1;
-    if (m_player->shuffleMode() != ShuffleMode::Off && !m_player->radioActive()
-        && m_player->queueIndex() >= 0 && m_player->queueIndex() < queue.size()
-        && !m_player->shuffleHasPendingRows()) {
-        shuffledLast = m_player->queueIndex();
-        scanOrder.append(shuffledLast);
-    }
-    for (int i = static_cast<int>(queue.size()) - 1; i >= 0; --i) {
-        if (i != shuffledLast) scanOrder.append(i);
-    }
+    // Polling transport status normally needs just the tail. Iterate lazily
+    // and visit the final shuffled row first without copying the whole queue.
+    const int count = static_cast<int>(queue.size());
+    const int shuffledLast = m_player->shuffleMode() != ShuffleMode::Off && !m_player->radioActive()
+        && m_player->queueIndex() >= 0 && m_player->queueIndex() < count && !m_player->shuffleHasPendingRows()
+        ? m_player->queueIndex() : -1;
+    const auto scanOrder = std::views::iota(0, count) | std::views::transform([count, shuffledLast](int offset) {
+        if (shuffledLast < 0) return count - offset - 1;
+        if (offset == 0) return shuffledLast;
+        const int row = count - offset;
+        return row > shuffledLast ? row : row - 1;
+    });
 
     const auto isPlayableRow = [](const Track &track) {
         return !track.missing && !track.path.isEmpty() && track.extensionListingError.isEmpty();
@@ -8128,7 +8129,7 @@ AppCore::AutoplayResolution AppCore::resolveQueueAutoplay() const
         if (!explicitOrigin.isEmpty() && tailOrigin != explicitOrigin) {
             chosenIdx = explicitIdx;
         }
-    } else if (chosenIdx < 0) {
+    } else if (chosenIdx < 0 || chosenIdx >= queue.size() || !isPlayableRow(queue.at(chosenIdx))) {
         chosenIdx = explicitIdx;
     }
 
@@ -8384,10 +8385,11 @@ bool AppCore::setQueueAutoplaySource(const QString &source, QString *error)
         return false;
     }
     if (m_queueAutoplaySourcePref == *normalized) return true;
-    m_queueAutoplaySourcePref = *normalized;
-    if (m_state) {
-        m_state->setSetting(QStringLiteral("queue.autoplay.source"), m_queueAutoplaySourcePref);
+    if (m_state && !m_state->setSetting(QStringLiteral("queue.autoplay.source"), *normalized)) {
+        if (error) *error = QStringLiteral("Could not save the Autoplay source");
+        return false;
     }
+    m_queueAutoplaySourcePref = *normalized;
     ++m_playbackIntent;
     m_exhaustedTail.clear();
     m_exhaustedSeed.clear();

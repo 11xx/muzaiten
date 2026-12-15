@@ -1701,7 +1701,12 @@ void QueueSession::finishExtensionEnqueue(const CoreCommandOutcome *outcome, boo
                     --row;
                 }
                 if (row == queue.size()) m_player.appendTracks(tracks);
-                else m_player.insertTracksAt(row, tracks);
+                else {
+                    // The writer appended at the physical tail. Persist the
+                    // manual insertion ahead of recommendations as an edit.
+                    m_deferredQueueSave = true;
+                    m_player.insertTracksAt(row, tracks);
+                }
             }
             if (playNext && hasObservedLink()) {
                 QStringList detours;
@@ -1710,7 +1715,7 @@ void QueueSession::finishExtensionEnqueue(const CoreCommandOutcome *outcome, boo
                 markDetours(detours);
             }
             m_suppressPlaylistMirror = wasSuppressed;
-            if (matchesCommittedBase) {
+            if (matchesCommittedBase && !m_deferredQueueSave) {
                 m_savedStructureFingerprint = currentQueueStructureFingerprint();
                 m_coreCursor = std::pair{m_player.queueIndex(), m_player.playNextInsertIndex()};
             }
