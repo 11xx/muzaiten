@@ -9714,11 +9714,398 @@ size_t mzt_ui_node_label(uint64_t id, char *out, size_t cap) {
     case ID_QUEUE_RADIO_TUNER: s = "queue.radio_tuner"; break;
     case ID_RS_QUEUE_LOAD_MORE: s = "right.queue_load_more"; break;
     case ID_FILES_HINT_BAR:  s = "files.hint_bar"; break;
+    case ID_SH_ROOT:         s = "sheet.backdrop"; break;
     case ID_SH_CARD:         s = "sheet.card"; break;
+    case ID_SH_HDR:          s = "sheet.header"; break;
+    case ID_SH_TITLE:        s = "sheet.title"; break;
+    case ID_SH_CLOSE:        s = "sheet.close"; break;
+    case ID_SH_SUBTITLE:     s = "sheet.subtitle"; break;
+    case ID_SH_VOL_FIELD:    s = "settings.volume_field"; break;
+    case ID_SH_VOL_SLIDER:   s = "settings.volume_slider"; break;
+    case ID_SH_SLICE_FIELD:  s = "settings.slice_field"; break;
+    case ID_SH_FOLLOW_SW:    s = "settings.follow_toggle"; break;
+    case ID_SH_BOTTOM_SW:    s = "settings.bottom_bar_toggle"; break;
+    case ID_SH_REP_TRIG:     s = "settings.repeat_select"; break;
+    case ID_SH_SHUF_TRIG:    s = "settings.shuffle_select"; break;
+    case ID_SH_PRESET_CLASSIC: s = "settings.preset_classic"; break;
+    case ID_SH_PRESET_QUEUE:   s = "settings.preset_queue"; break;
+    case ID_SH_PRESET_COMPACT: s = "settings.preset_compact"; break;
+    case ID_SH_THEME_SYSTEM:   s = "settings.theme_system"; break;
+    case ID_SH_THEME_LIGHT:    s = "settings.theme_light"; break;
+    case ID_SH_THEME_DARK:     s = "settings.theme_dark"; break;
+    case ID_SH_SKIN_BTN:       s = "settings.skin_button"; break;
+    case ID_SH_BTN_RESET_LAYOUT: s = "settings.reset_layout"; break;
+    case ID_SH_BTN_SAVE_LAYOUT:  s = "settings.save_layout"; break;
+    case ID_SH_FOOTER:         s = "sheet.footer"; break;
+    case ID_SH_POPOVER:        s = "sheet.popover"; break;
     default:
+        if (id >= ID_SH_POP_OPT_BASE && id < ID_SH_POP_OPT_BASE + P6_SELECT_MAX_OPTIONS) {
+            return (size_t)snprintf(out, cap, "sheet.popover_option[%llu]",
+                                    (unsigned long long)(id - ID_SH_POP_OPT_BASE));
+        }
         return (size_t)snprintf(out, cap, "node#%llu", (unsigned long long)id);
     }
     return (size_t)snprintf(out, cap, "%s", s);
+}
+
+enum {
+    MZT_PIN_DLG_ID_BASE = 20000000,
+    MZT_PIN_DLG_ID_STRIDE = 1000000,
+    MZT_PIN_DLG_PART_BACKDROP = 0,
+    MZT_PIN_DLG_PART_CARD = 1,
+    MZT_PIN_DLG_PART_COMBO = 2,
+    MZT_PIN_DLG_PART_HIT_BASE = 10,
+    MZT_PIN_DLG_PART_HIT_SPAN = 990000,
+
+    MZT_PIN_MODAL_ID_BASE = 60000000,
+    MZT_PIN_MODAL_ID_STRIDE = 1000,
+    MZT_PIN_MODAL_PART_BACKDROP = 0,
+    MZT_PIN_MODAL_PART_CARD = 1,
+};
+
+static const char *pin_dialog_slug(mzt_dialog_id id) {
+    switch (id) {
+    case MZT_DLG_SOURCE_DIRS:         return "source-dirs";
+    case MZT_DLG_PLAYBACK_PROFILE:    return "playback-profile";
+    case MZT_DLG_TRACK_PROPERTIES:    return "track-properties";
+    case MZT_DLG_STOP_AFTER:          return "stop-after";
+    case MZT_DLG_ARTWORK_CACHE:       return "artwork-cache";
+    case MZT_DLG_RADIO_CUSTOM:        return "radio-custom";
+    case MZT_DLG_TASTE_PROFILE:       return "taste-profile";
+    case MZT_DLG_RANKING:             return "ranking";
+    case MZT_DLG_GENRE_CURATION:      return "genre-curation";
+    case MZT_DLG_AUDIO_ANALYSIS:      return "audio-analysis";
+    case MZT_DLG_SEMANTIC_SEARCH:     return "semantic-search";
+    case MZT_DLG_CHECKPOINT_RESTORE:  return "checkpoint-restore";
+    case MZT_DLG_LEGACY_ADOPTION:     return "legacy-adoption";
+    case MZT_DLG_LINK_ROOTS:          return "link-roots";
+    case MZT_DLG_KEYBINDINGS:         return "keybindings";
+    case MZT_DLG_PLAYLIST_IMPORT:     return "playlist-import";
+    case MZT_DLG_PANEL_ORDER:         return "panel-order";
+    case MZT_DLG_COLUMN_OPTIONS:      return "column-options";
+    case MZT_DLG_PLAYBACK_RESUME:     return "playback-resume";
+    case MZT_DLG_SCROBBLE_CREDS:      return "scrobble-creds";
+    case MZT_DLG_TRACK_INFO_CFG:      return "track-info";
+    case MZT_DLG_PLAYLIST_ADD:        return "playlist-add";
+    case MZT_DLG_PLAYLIST_ACTION:     return "playlist-action";
+    case MZT_DLG_RATING_REVIEW:       return "rating-review";
+    case MZT_DLG_DUPLICATE_COPIES:    return "duplicate-copies";
+    case MZT_DLG_SAVED_QUEUE_CHOOSER: return "saved-queue";
+    case MZT_DLG_CONFIRM_ACTION:      return "confirm-action";
+    case MZT_DLG_ANNOTATION_CONFLICT: return "annotation-conflict";
+    case MZT_DLG_MPD_CONFIG:          return "mpd-config";
+    case MZT_DLG_EXTENSION_WORKFLOW:  return "extension-workflow";
+    case MZT_DLG_REMOTE_PUSH:         return "remote-push";
+    case MZT_DLG_ANNOTATION_DETAILS:  return "annotation-details";
+    case MZT_DLG_PLAYLIST_METADATA:   return "playlist-metadata";
+    case MZT_DLG_OBSERVED_EDIT:       return "observed-edit";
+    case MZT_DLG_NONE:
+    case MZT_DLG_COUNT:
+        break;
+    }
+    return "dialog";
+}
+
+static const char *pin_modal_slug(mzt_modal_kind kind) {
+    switch (kind) {
+    case MZT_MODAL_CUSTOMIZE_TABS:        return "customize-tabs";
+    case MZT_MODAL_ART_RES:               return "art-resolution";
+    case MZT_MODAL_ABOUT:                 return "about";
+    case MZT_MODAL_ADD_TO_PLAYLIST:       return "add-to-playlist";
+    case MZT_MODAL_QUEUE_DIFF:            return "queue-diff";
+    case MZT_MODAL_HISTORY_STATS:         return "history-stats";
+    case MZT_MODAL_TEXT_PROMPT:           return "text-prompt";
+    case MZT_MODAL_EXT_CUSTOMIZE_TABS:    return "ext-customize-tabs";
+    case MZT_MODAL_EXT_CUSTOMIZE_SHELVES: return "ext-customize-shelves";
+    case MZT_MODAL_SCROBBLING:            return "scrobbling";
+    case MZT_MODAL_CONFIRM_FORGET:        return "confirm-forget";
+    case MZT_MODAL_SKIN_PICKER:           return "skin-picker";
+    case MZT_MODAL_NONE:
+        break;
+    }
+    return "modal";
+}
+
+static uint32_t pin_fnv1a_u32(uint32_t h, uint32_t v) {
+    for (int i = 0; i < 4; ++i) {
+        h ^= (v >> (i * 8)) & 0xFFU;
+        h *= UINT32_C(16777619);
+    }
+    return h;
+}
+
+static uint64_t pin_dialog_hit_id(mzt_dialog_id dlg_id, const mzt_dlg_hit *hit) {
+    uint32_t h = UINT32_C(2166136261);
+    h = pin_fnv1a_u32(h, (uint32_t)hit->control);
+    h = pin_fnv1a_u32(h, (uint32_t)hit->action_id);
+    h = pin_fnv1a_u32(h, (uint32_t)hit->index);
+    h = pin_fnv1a_u32(h, (uint32_t)hit->aux);
+    for (size_t i = 0U; hit->label[i] != '\0'; ++i) {
+        h ^= (unsigned char)hit->label[i];
+        h *= UINT32_C(16777619);
+    }
+    uint64_t base = (uint64_t)MZT_PIN_DLG_ID_BASE + (uint64_t)dlg_id * (uint64_t)MZT_PIN_DLG_ID_STRIDE;
+    return base + (uint64_t)MZT_PIN_DLG_PART_HIT_BASE + (uint64_t)(h % (uint32_t)MZT_PIN_DLG_PART_HIT_SPAN);
+}
+
+static mzt_modal_kind pin_active_modal(const mzt_ui *ui) {
+    if (ui->active_modal != MZT_MODAL_NONE) {
+        return ui->active_modal;
+    }
+    return ui->diff_modal_open ? MZT_MODAL_QUEUE_DIFF : MZT_MODAL_NONE;
+}
+
+bool mzt_ui_surface_is_sensitive(const mzt_ui *ui) {
+    if (ui == NULL) {
+        return false;
+    }
+    if (ui->active_sheet == MZT_SHEET_AUTH) {
+        return true;
+    }
+    if (ui->dlg.active == MZT_DLG_SCROBBLE_CREDS ||
+        ui->dlg.active == MZT_DLG_MPD_CONFIG ||
+        (ui->dlg.active == MZT_DLG_EXTENSION_WORKFLOW && ui->dlg.extension_workflow == 2)) {
+        return true;
+    }
+    if (ui->text_arena_has_revealed_secret) {
+        return true;
+    }
+    if (ui->auth_password.focused || ui->auth_password.byte_len > 0U ||
+        !mzt_backing_buffer_is_zeroed(ui)) {
+        return true;
+    }
+    if (mzt_dialogs_has_password_focus(ui) || !mzt_dialogs_secret_is_zeroed(ui)) {
+        return true;
+    }
+    return false;
+}
+
+bool mzt_ui_is_capturing_keybind(const mzt_ui *ui) {
+    return ui != NULL && ui->dlg.active == MZT_DLG_KEYBINDINGS && ui->dlg.kb_capturing;
+}
+
+void mzt_ui_sync_text_input(mzt_ui *ui, SDL_Window *win) {
+    mzt_sync_text_input_mode(ui, win);
+}
+
+size_t mzt_ui_pin_surface_name(const mzt_ui *ui, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) {
+        return 0U;
+    }
+    if (ui == NULL) {
+        return (size_t)snprintf(out, cap, "library");
+    }
+    if (ui->active_sheet == MZT_SHEET_SETTINGS) {
+        return (size_t)snprintf(out, cap, "settings");
+    }
+    if (ui->active_sheet == MZT_SHEET_AUTH) {
+        return (size_t)snprintf(out, cap, "auth");
+    }
+    if (ui->dlg.active != MZT_DLG_NONE) {
+        return (size_t)snprintf(out, cap, "dialog.%s", pin_dialog_slug(ui->dlg.active));
+    }
+    mzt_modal_kind mk = pin_active_modal(ui);
+    if (mk != MZT_MODAL_NONE) {
+        return (size_t)snprintf(out, cap, "modal.%s", pin_modal_slug(mk));
+    }
+    return (size_t)snprintf(out, cap, "%s", mzt_view_name(ui->view));
+}
+
+static bool pin_hit_test_dialog(const mzt_ui *ui, float px, float py,
+                                uint64_t *out_id, gishur_rect *out_rect,
+                                char *out_label, size_t label_cap) {
+    const mzt_dialog_state *d = &ui->dlg;
+    const char *slug = pin_dialog_slug(d->active);
+    uint64_t base = (uint64_t)MZT_PIN_DLG_ID_BASE + (uint64_t)d->active * (uint64_t)MZT_PIN_DLG_ID_STRIDE;
+
+    if (d->combo.open && mzt_point_in_box(px, py, &d->combo.rect)) {
+        if (out_id != NULL) *out_id = base + (uint64_t)MZT_PIN_DLG_PART_COMBO;
+        if (out_rect != NULL) {
+            *out_rect = (gishur_rect){
+                .x = d->combo.rect.x, .y = d->combo.rect.y,
+                .width = d->combo.rect.width, .height = d->combo.rect.height,
+            };
+        }
+        if (out_label != NULL && label_cap > 0U) {
+            (void)snprintf(out_label, label_cap, "dialog.%s.combo", slug);
+        }
+        return true;
+    }
+    for (int i = d->hit_count; i-- > 0;) {
+        const mzt_dlg_hit *h = &d->hits[i];
+        if (!mzt_point_in_box(px, py, &h->rect)) {
+            continue;
+        }
+        if (out_id != NULL) *out_id = pin_dialog_hit_id(d->active, h);
+        if (out_rect != NULL) {
+            *out_rect = (gishur_rect){
+                .x = h->rect.x, .y = h->rect.y,
+                .width = h->rect.width, .height = h->rect.height,
+            };
+        }
+        if (out_label != NULL && label_cap > 0U) {
+            const char *ctl = h->label[0] != '\0' ? h->label : "control";
+            (void)snprintf(out_label, label_cap, "dialog.%s.%s", slug, ctl);
+        }
+        return true;
+    }
+    if (d->card_rect.width > 1.0f && d->card_rect.height > 1.0f &&
+        mzt_point_in_box(px, py, &d->card_rect)) {
+        if (out_id != NULL) *out_id = base + (uint64_t)MZT_PIN_DLG_PART_CARD;
+        if (out_rect != NULL) {
+            *out_rect = (gishur_rect){
+                .x = d->card_rect.x, .y = d->card_rect.y,
+                .width = d->card_rect.width, .height = d->card_rect.height,
+            };
+        }
+        if (out_label != NULL && label_cap > 0U) {
+            (void)snprintf(out_label, label_cap, "dialog.%s.card", slug);
+        }
+        return true;
+    }
+    float vw = ui->last_vw > 1.0f ? ui->last_vw : 1280.0f;
+    float vh = ui->last_vh > 1.0f ? ui->last_vh : 720.0f;
+    if (out_id != NULL) *out_id = base + (uint64_t)MZT_PIN_DLG_PART_BACKDROP;
+    if (out_rect != NULL) {
+        *out_rect = (gishur_rect){.x = 0.0f, .y = 0.0f, .width = vw, .height = vh};
+    }
+    if (out_label != NULL && label_cap > 0U) {
+        (void)snprintf(out_label, label_cap, "dialog.%s.backdrop", slug);
+    }
+    return true;
+}
+
+bool mzt_ui_pin_hit_test(const mzt_ui *ui, float px, float py,
+                         uint64_t *out_id, gishur_rect *out_rect,
+                         char *out_label, size_t label_cap) {
+    if (ui == NULL || mzt_ui_surface_is_sensitive(ui)) {
+        return false;
+    }
+    if (ui->active_sheet != MZT_SHEET_NONE) {
+        uint64_t nid = 0ULL;
+        if (!mzt_ui_hit_test_node(ui, px, py, &nid, out_rect)) {
+            return false;
+        }
+        if (out_id != NULL) *out_id = nid;
+        if (out_label != NULL && label_cap > 0U) {
+            (void)mzt_ui_node_label(nid, out_label, label_cap);
+        }
+        return true;
+    }
+    if (ui->dlg.active != MZT_DLG_NONE) {
+        return pin_hit_test_dialog(ui, px, py, out_id, out_rect, out_label, label_cap);
+    }
+    mzt_modal_kind mk = pin_active_modal(ui);
+    if (mk != MZT_MODAL_NONE) {
+        const char *slug = pin_modal_slug(mk);
+        uint64_t base = (uint64_t)MZT_PIN_MODAL_ID_BASE + (uint64_t)mk * (uint64_t)MZT_PIN_MODAL_ID_STRIDE;
+        if (ui->popup_modal_rect.visible && mzt_point_in_popup(px, py, &ui->popup_modal_rect)) {
+            if (out_id != NULL) *out_id = base + (uint64_t)MZT_PIN_MODAL_PART_CARD;
+            if (out_rect != NULL) {
+                *out_rect = (gishur_rect){
+                    .x = ui->popup_modal_rect.x, .y = ui->popup_modal_rect.y,
+                    .width = ui->popup_modal_rect.w, .height = ui->popup_modal_rect.h,
+                };
+            }
+            if (out_label != NULL && label_cap > 0U) {
+                (void)snprintf(out_label, label_cap, "modal.%s.card", slug);
+            }
+            return true;
+        }
+        float vw = ui->last_vw > 1.0f ? ui->last_vw : 1280.0f;
+        float vh = ui->last_vh > 1.0f ? ui->last_vh : 720.0f;
+        if (out_id != NULL) *out_id = base + (uint64_t)MZT_PIN_MODAL_PART_BACKDROP;
+        if (out_rect != NULL) {
+            *out_rect = (gishur_rect){.x = 0.0f, .y = 0.0f, .width = vw, .height = vh};
+        }
+        if (out_label != NULL && label_cap > 0U) {
+            (void)snprintf(out_label, label_cap, "modal.%s.backdrop", slug);
+        }
+        return true;
+    }
+    uint64_t nid = 0ULL;
+    if (!mzt_ui_hit_test_node(ui, px, py, &nid, out_rect)) {
+        return false;
+    }
+    if (out_id != NULL) *out_id = nid;
+    if (out_label != NULL && label_cap > 0U) {
+        (void)mzt_ui_node_label(nid, out_label, label_cap);
+    }
+    return true;
+}
+
+bool mzt_ui_pin_find_box(const mzt_ui *ui, uint64_t id, gishur_box *out_box) {
+    if (ui == NULL || out_box == NULL || id == 0ULL || mzt_ui_surface_is_sensitive(ui)) {
+        return false;
+    }
+    if (ui->active_sheet != MZT_SHEET_NONE) {
+        return ui->has_sheet_gframe && mzt_find_box(&ui->last_sheet_gframe, id, out_box);
+    }
+    if (ui->dlg.active != MZT_DLG_NONE) {
+        const mzt_dialog_state *d = &ui->dlg;
+        uint64_t base = (uint64_t)MZT_PIN_DLG_ID_BASE + (uint64_t)d->active * (uint64_t)MZT_PIN_DLG_ID_STRIDE;
+        if (id < base || id >= base + (uint64_t)MZT_PIN_DLG_ID_STRIDE) {
+            return false;
+        }
+        uint64_t part = id - base;
+        if (part == (uint64_t)MZT_PIN_DLG_PART_BACKDROP) {
+            float vw = ui->last_vw > 1.0f ? ui->last_vw : 1280.0f;
+            float vh = ui->last_vh > 1.0f ? ui->last_vh : 720.0f;
+            *out_box = (gishur_box){
+                .x = 0.0f, .y = 0.0f, .width = vw, .height = vh,
+                .attach = gishur_attach_idx_invalid(), .flags = 0U,
+            };
+            return true;
+        }
+        if (part == (uint64_t)MZT_PIN_DLG_PART_CARD) {
+            if (d->card_rect.width <= 1.0f || d->card_rect.height <= 1.0f) {
+                return false;
+            }
+            *out_box = d->card_rect;
+            return true;
+        }
+        if (part == (uint64_t)MZT_PIN_DLG_PART_COMBO) {
+            if (!d->combo.open || d->combo.rect.width <= 1.0f || d->combo.rect.height <= 1.0f) {
+                return false;
+            }
+            *out_box = d->combo.rect;
+            return true;
+        }
+        for (int i = 0; i < d->hit_count; ++i) {
+            if (pin_dialog_hit_id(d->active, &d->hits[i]) == id) {
+                *out_box = d->hits[i].rect;
+                return true;
+            }
+        }
+        return false;
+    }
+    mzt_modal_kind mk = pin_active_modal(ui);
+    if (mk != MZT_MODAL_NONE) {
+        uint64_t base = (uint64_t)MZT_PIN_MODAL_ID_BASE + (uint64_t)mk * (uint64_t)MZT_PIN_MODAL_ID_STRIDE;
+        if (id == base + (uint64_t)MZT_PIN_MODAL_PART_CARD) {
+            if (!ui->popup_modal_rect.visible ||
+                ui->popup_modal_rect.w <= 1.0f || ui->popup_modal_rect.h <= 1.0f) {
+                return false;
+            }
+            *out_box = (gishur_box){
+                .x = ui->popup_modal_rect.x, .y = ui->popup_modal_rect.y,
+                .width = ui->popup_modal_rect.w, .height = ui->popup_modal_rect.h,
+                .attach = gishur_attach_idx_invalid(), .flags = 0U,
+            };
+            return true;
+        }
+        if (id == base + (uint64_t)MZT_PIN_MODAL_PART_BACKDROP) {
+            float vw = ui->last_vw > 1.0f ? ui->last_vw : 1280.0f;
+            float vh = ui->last_vh > 1.0f ? ui->last_vh : 720.0f;
+            *out_box = (gishur_box){
+                .x = 0.0f, .y = 0.0f, .width = vw, .height = vh,
+                .attach = gishur_attach_idx_invalid(), .flags = 0U,
+            };
+            return true;
+        }
+        return false;
+    }
+    return mzt_ui_find_node_box(ui, id, out_box);
 }
 
 /* ==================== Slice C Dynamic Helpers ==================== */

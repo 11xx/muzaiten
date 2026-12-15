@@ -160,6 +160,16 @@ const gishur_frame *mzt_ui_gishur_frame(const mzt_ui *ui);
 int mzt_ui_node_ancestry(const mzt_ui *ui, uint64_t node_id, uint64_t *out_ids, int max_ids);
 size_t mzt_ui_node_label(uint64_t id, char *out, size_t cap);
 
+/* Studio / spatial-pin surface safety, targeting, and text-input restoration accessors. */
+bool mzt_ui_surface_is_sensitive(const mzt_ui *ui);
+bool mzt_ui_is_capturing_keybind(const mzt_ui *ui);
+void mzt_ui_sync_text_input(mzt_ui *ui, SDL_Window *win);
+size_t mzt_ui_pin_surface_name(const mzt_ui *ui, char *out, size_t cap);
+bool mzt_ui_pin_hit_test(const mzt_ui *ui, float px, float py,
+                         uint64_t *out_id, gishur_rect *out_rect,
+                         char *out_label, size_t label_cap);
+bool mzt_ui_pin_find_box(const mzt_ui *ui, uint64_t id, gishur_box *out_box);
+
 /* Formats the semantic/diagnostic sheet state as single-line JSON into out.
  * Auth token plaintext is NEVER emitted even when reveal == true. */
 size_t mzt_ui_format_sheet_snapshot_json(const mzt_ui *ui, char *out, size_t cap);

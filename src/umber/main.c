@@ -1959,7 +1959,10 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
             map_main_window_pointer_event(&ev, main_win_id, &cur_geom);
 
             bool studio_consumed = false;
-            if (mzt_studio_bridge_handle_event(studio, ui, rnd, &last_uf, &ev,
+            bool allow_studio = (window_visible && mzt_renderer_is_drawable(rnd)) ||
+                                mzt_studio_bridge_is_popout_event(studio, &ev);
+            if (allow_studio &&
+                mzt_studio_bridge_handle_event(studio, ui, rnd, &last_uf, &ev,
                                                vp_wi, vp_hi, win, &studio_consumed)) {
                 dirty = true;
             }
@@ -1970,6 +1973,8 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
             if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
                 win != NULL && ev.window.windowID == main_win_id) {
                 if (hide_to_tray(rnd, win, ui, &window_state, persist_session, &tray)) {
+                    mzt_ui_cancel_interaction(ui, win);
+                    mzt_studio_bridge_on_window_hidden(studio, ui, win);
                     window_visible = false;
                     continue;
                 }
@@ -2174,8 +2179,11 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                     }
                     break;
                 case MZT_TRAY_ACT_HIDE:
-                    if (win && window_visible && hide_to_tray(rnd, win, ui, &window_state, persist_session, &tray))
+                    if (win && window_visible && hide_to_tray(rnd, win, ui, &window_state, persist_session, &tray)) {
+                        mzt_ui_cancel_interaction(ui, win);
+                        mzt_studio_bridge_on_window_hidden(studio, ui, win);
                         window_visible = false;
+                    }
                     break;
                 case MZT_TRAY_ACT_PLAY_PAUSE:
                     (void)mzt_ipc_play_pause(ipc);
@@ -2284,6 +2292,9 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
         if (mzt_ui_tick(ui, now)) {
             dirty = true;
         }
+        if (mzt_studio_bridge_tick(studio, (uint64_t)now)) {
+            dirty = true;
+        }
         if (mzt_ui_take_studio_toggle_request(ui)) {
             mzt_studio_bridge_set_active(studio, !mzt_studio_bridge_active(studio));
             mzt_renderer_sync_studio_recording(rnd);
@@ -2291,8 +2302,9 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
             dirty = true;
         }
         if (mzt_ui_take_pin_arm_request(ui)) {
-            mzt_studio_bridge_toggle_pins(studio, win);
-            dirty = true;
+            if (mzt_studio_bridge_toggle_pins_for_ui(studio, ui, win)) {
+                dirty = true;
+            }
         }
 
         if (st->state_version != last_state_ver) {
@@ -2496,6 +2508,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                 (st->lib_tracks_loading || st->lib_artists_loading || st->lib_albums_loading))) &&
                 idle_wait_ms > 8) idle_wait_ms = 8;
             idle_wait_ms = mzt_marquee_wait_ms(ui, idle_wait_ms);
+            idle_wait_ms = mzt_studio_bridge_wait_ms(studio, (uint64_t)now, idle_wait_ms);
             idle_wait_ms = mzt_access_host_wait_ms(&access_host, idle_wait_ms);
             if (idle_wait_ms > 0) have_waited_event = ush_event_wait_coalesced(&waited_event, idle_wait_ms);
         }
