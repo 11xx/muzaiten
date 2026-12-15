@@ -142,10 +142,13 @@ configuration separate from app-owned runtime state and disposable caches:
   workspace files (and `.json` layout files).
 - `$XDG_CONFIG_HOME/muzaiten/skins/` — user-owned `.skin` visual theme files.
 - `$XDG_CONFIG_HOME/muzaiten/keybindings.dsl`: declarative per-scope keybinding
-  profiles, overrides, and Library `focus-order` (`[navigation]`, `[queue]`,
-  `[library]`, `[explorer]`), seeded once on first live startup from the
+  profiles, overrides, and optional explicit Library `focus-order` (`[navigation]`,
+  `[queue]`, `[library]`, `[explorer]`), seeded once on first live startup from the
   read-only `ui-legacy-settings-export` IPC snapshot of `state.sqlite` when
-  absent. Under `--state-dir` isolated profiles it is stored at
+  absent. `focus-order` is written only when explicitly configured (or migrated
+  from `mainPanel.focusOrder`); when omitted (or set to `focus-order auto`),
+  Library panel traversal follows `layout.panel_order` from the active `.layout`
+  or `workspace.state`. Under `--state-dir` isolated profiles it is stored at
   `<state_dir>/umber/keybindings.dsl`; `--demo-fixture` never writes to disk.
 - `$XDG_STATE_HOME/muzaiten/umber/` — app-owned runtime state split into
   `session.state` (window geometry, active view, selections, sorting, folded

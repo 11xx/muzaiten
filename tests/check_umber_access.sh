@@ -33,7 +33,8 @@ for arg in "${link[@]}"; do
     fi
 done
 for fixture in test_umber_access test_umber_access_actions test_umber_artwork test_umber_queue_paging \
-               test_umber_catalogue_scroll test_umber_catalogue_cache test_umber_observed_drawer test_umber_savedplay; do
+               test_umber_catalogue_scroll test_umber_catalogue_cache test_umber_observed_drawer test_umber_savedplay \
+               test_umber_panel_traversal; do
     cc -std=c11 -D_XOPEN_SOURCE=700 "${features[@]}" -Wall -Wextra -Werror \
         -o "$scratch/$fixture" "../tests/$fixture.c" "${desktop[@]}" "${libs[@]}"
     env -i HOME="$scratch/home" PATH="$PATH" LANG=C.UTF-8 TMPDIR="$scratch" \
