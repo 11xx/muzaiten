@@ -83,11 +83,13 @@ enum {
     DACT_PROPS_FLAG_NEVER_RADIO,
     DACT_PROPS_FLAG_FAVORITE,
     DACT_PROPS_FLAG_NO_LEARN,
+    DACT_PROPS_COPY_PATH,
 
     /* 4. Stop After */
     DACT_STOP_MODE,
     DACT_STOP_VAL_DEC,
     DACT_STOP_VAL_INC,
+    DACT_STOP_PRESET,
     DACT_STOP_OK,
 
     /* 5. Artwork Cache */
@@ -2271,6 +2273,668 @@ static const char *root_overlap_warning(const mzt_ipc_state *ipc, size_t index) 
     return "";
 }
 
+static const int STOP_GRID_MODES[6] = {
+    3, /* Minutes */
+    2, /* Songs */
+    1, /* Current song */
+    4, /* Current album */
+    5, /* End of queue */
+    0, /* Off */
+};
+
+static void dlg_player_emit_cover(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t elem,
+                                  const gishur_box *b, const char *audio_path, const char *art_key,
+                                  const char *explicit_png, const char *display_key,
+                                  float radius, uint16_t clip) {
+    const mzt_theme *th = ui->theme;
+    const bool live = ipc != NULL && ipc->conn == MZT_CONN_CONNECTED;
+    const mzt_art_entry *ae = (live && art_key != NULL && art_key[0] != '\0')
+        ? mzt_ipc_artwork_entry(ipc, art_key) : NULL;
+    const char *png = (explicit_png != NULL && explicit_png[0] != '\0') ? explicit_png : NULL;
+    if (png == NULL && ae != NULL && ae->path[0] != '\0') {
+        png = ae->path;
+    }
+    const char *content_id = (png != NULL && ae != NULL && ae->content_id[0] != '\0')
+        ? ae->content_id : NULL;
+    const uint32_t fallback = th->is_dark
+        ? (uint32_t)MZT_IMG_ALBUM_FALLBACK_DARK
+        : (uint32_t)MZT_IMG_ALBUM_FALLBACK_LIGHT;
+    const float sx = ui->scale_x > 0.0f ? ui->scale_x : 1.0f;
+    const float sy = ui->scale_y > 0.0f ? ui->scale_y : 1.0f;
+    const int phys_px = (int)lroundf(fmaxf(b->width * sx, b->height * sy));
+    const char *ident = (display_key != NULL && display_key[0] != '\0') ? display_key : art_key;
+
+    uint32_t slot = fallback;
+    if (ui->renderer_mut != NULL) {
+        if (live || png != NULL) {
+            slot = mzt_icon_bank_resolve_png_presented_ex(&ui->icon_bank, ui->renderer_mut, th,
+                                                          png, ident, content_id, false,
+                                                          phys_px, NULL, NULL, NULL);
+        }
+        if (slot == fallback && !live && audio_path != NULL && audio_path[0] != '\0') {
+            slot = mzt_icon_bank_resolve_cover_sized(&ui->icon_bank, ui->renderer_mut, th,
+                                                     audio_path, art_key, phys_px, NULL, NULL, NULL);
+        }
+    }
+
+    uint32_t ph_slot = 0U;
+    if (slot == fallback && ui->renderer_mut != NULL && ae != NULL && ae->placeholder_len > 0U) {
+        ph_slot = mzt_icon_bank_resolve_placeholder(&ui->icon_bank, ui->renderer_mut,
+                                                    ae->placeholder_bytes, (size_t)ae->placeholder_len);
+    }
+
+    if (slot != fallback) {
+        mzt_emit_image_xywh(ui, elem, slot, b->x, b->y, b->width, b->height,
+                            radius, MZT_RGBA(255, 255, 255, 255), clip);
+    } else if (ph_slot != 0U) {
+        mzt_emit_image_xywh(ui, elem, ph_slot, b->x, b->y, b->width, b->height,
+                            radius, MZT_RGBA(255, 255, 255, 255), clip);
+    } else {
+        mzt_emit_fill(ui, elem, b, radius, th->placeholder_bg, clip);
+        if (ui->icon_bank.theme_uploaded) {
+            mzt_emit_image_xywh(ui, elem, fallback, b->x, b->y, b->width, b->height,
+                                radius, MZT_RGBA(255, 255, 255, 255), clip);
+        } else {
+            float disc = fminf(b->width, b->height) * 0.56f;
+            float dx = b->x + (b->width - disc) * 0.5f;
+            float dy = b->y + (b->height - disc) * 0.5f;
+            mzt_emit_fill_xywh(ui, elem, dx, dy, disc, disc, disc * 0.5f, th->placeholder_disc, clip);
+        }
+    }
+    uint32_t bd = th->is_dark ? MZT_RGBA(255, 255, 255, 24) : MZT_RGBA(0, 0, 0, 26);
+    mzt_emit_border(ui, elem, b, radius, 1.0f, bd, clip);
+}
+
+static void dlg_stop_emit_mode_icon(mzt_ui *ui, uint32_t elem, int mode,
+                                    float cx, float cy, float sz, uint32_t col, uint16_t clip) {
+    float x = floorf(cx - sz * 0.5f);
+    float y = floorf(cy - sz * 0.5f);
+    switch (mode) {
+    case 3: { /* Minutes: clock ring + hands */
+        float stroke = fmaxf(1.6f, sz * 0.095f);
+        mzt_emit_arc_xywh(ui, elem, x, y, sz, sz, stroke, 0.0f, 1.0f, col, clip);
+        mzt_emit_fill_xywh(ui, elem, cx - stroke * 0.5f, y + sz * 0.24f, stroke, sz * 0.30f,
+                           stroke * 0.5f, col, clip);
+        mzt_emit_fill_xywh(ui, elem, cx - stroke * 0.5f, cy - stroke * 0.5f, sz * 0.25f, stroke,
+                           stroke * 0.5f, col, clip);
+        break;
+    }
+    case 2: /* Songs */
+        mzt_emit_image_xywh(ui, elem, MZT_IMG_MUSIC_NOTE, x, y, sz, sz, 0.0f, col, clip);
+        break;
+    case 1: /* Current song */
+        mzt_emit_image_xywh(ui, elem, MZT_IMG_DISC, x, y, sz, sz, 0.0f, col, clip);
+        break;
+    case 4: /* Current album */
+        mzt_emit_image_xywh(ui, elem, MZT_IMG_NAV_LIBRARY, x, y, sz, sz, 0.0f, col, clip);
+        break;
+    case 5: /* End of queue */
+        mzt_emit_image_xywh(ui, elem, MZT_IMG_NAV_QUEUE, x, y, sz, sz, 0.0f, col, clip);
+        break;
+    case 0: /* Off: circle with diagonal slash */
+    default: {
+        float stroke = fmaxf(1.6f, sz * 0.095f);
+        mzt_emit_arc_xywh(ui, elem, x, y, sz, sz, stroke, 0.0f, 1.0f, col, clip);
+        float span = sz * 0.52f;
+        float x0 = cx - span * 0.5f;
+        float y0 = cy - span * 0.5f;
+        for (int i = 0; i <= 8; ++i) {
+            float t = (float)i / 8.0f;
+            mzt_emit_fill_xywh(ui, elem, x0 + span * t - stroke * 0.5f,
+                               y0 + span * t - stroke * 0.5f,
+                               stroke, stroke, stroke * 0.5f, col, clip);
+        }
+        break;
+    }
+    }
+}
+
+static void dlg_props_emit_copy_icon(mzt_ui *ui, uint32_t elem,
+                                     float cx, float cy, uint32_t col, uint32_t bg, uint16_t clip) {
+    gishur_box back = {floorf(cx - 5.0f), floorf(cy - 6.0f), 9.0f, 10.0f, gishur_attach_idx_invalid(), 0U};
+    gishur_box front = {floorf(cx - 2.0f), floorf(cy - 3.0f), 9.0f, 10.0f, gishur_attach_idx_invalid(), 0U};
+    mzt_emit_border(ui, elem, &back, 2.0f, 1.3f, col, clip);
+    mzt_emit_fill(ui, elem, &front, 2.0f, bg, clip);
+    mzt_emit_border(ui, elem, &front, 2.0f, 1.3f, col, clip);
+}
+
+static const char *dlg_stop_primary_label(mzt_ui *ui, int mode, int value) {
+    if (mode == 0) return "Clear setting";
+    if (mode == 3) {
+        if (value <= 0) return "Set stop timer";
+        return value == 1 ? "Stop after 1 minute" : mzt_arena_printf(ui, "Stop after %d minutes", value);
+    }
+    if (mode == 2) {
+        if (value <= 0) return "Set stop point";
+        return value == 1 ? "Stop after 1 song" : mzt_arena_printf(ui, "Stop after %d songs", value);
+    }
+    return "Set stop point";
+}
+
+static int dlg_stop_cycle_mode(int current, int dir, bool active) {
+    int pos = 0;
+    for (int i = 0; i < 6; ++i) {
+        if (STOP_GRID_MODES[i] == current) {
+            pos = i;
+            break;
+        }
+    }
+    for (int step = 1; step <= 6; ++step) {
+        int idx = (pos + (dir >= 0 ? step : (6 - step))) % 6;
+        int mode = STOP_GRID_MODES[idx];
+        if (mode != 0 || active) return mode;
+    }
+    return current;
+}
+
+static float dlg_stop_emit_songbar(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t *elem,
+                                   float bx, float y, float bw, uint16_t bclip) {
+    const mzt_theme *th = ui->theme;
+    const bool has_track = mzt_ipc_has_active_track(ipc);
+    const float art_sz = 46.0f;
+    gishur_box art = {bx, y, art_sz, art_sz, gishur_attach_idx_invalid(), 0U};
+
+    if (has_track) {
+        char dkey[48];
+        snprintf(dkey, sizeof(dkey), "\x1f" "current:%llu", (unsigned long long)ipc->current_artwork_generation);
+        const char *akey = ipc->conn == MZT_CONN_CONNECTED ? "__current__"
+            : (ipc->current_artwork_key[0] ? ipc->current_artwork_key : ipc->current_album);
+        dlg_player_emit_cover(ui, ipc, (*elem)++, &art, ipc->current_path, akey,
+                              ipc->current_artwork_path, dkey, 5.0f, bclip);
+    } else {
+        dlg_player_emit_cover(ui, ipc, (*elem)++, &art, "", "", NULL, "", 5.0f, bclip);
+    }
+
+    char dur_s[32] = "";
+    float dur_w = 0.0f;
+    if (has_track && ipc->duration_sec > 0.01) {
+        mzt_format_duration(ipc->duration_sec, dur_s);
+        dur_w = mzt_measure_text_w(ui, dur_s, STYLE_SMALL) + 8.0f;
+        gishur_box db = {bx + bw - dur_w, y + 13.0f, dur_w, 20.0f, gishur_attach_idx_invalid(), 0U};
+        mzt_emit_text(ui, (*elem)++, &db, dur_s, STYLE_SMALL, th->text_secondary, false, true, bclip);
+    }
+
+    float tx = bx + art_sz + 12.0f;
+    float tw = bw - art_sz - 12.0f - (dur_w > 0.0f ? dur_w + 6.0f : 0.0f);
+    if (tw < 60.0f) tw = 60.0f;
+    const char *title = has_track
+        ? (ipc->current_title[0] ? ipc->current_title : "Current song")
+        : "No track playing";
+    const char *sub = "";
+    if (has_track) {
+        if (ipc->current_artist[0] && ipc->current_album[0]) {
+            sub = mzt_arena_printf(ui, "%s \xC2\xB7 %s", ipc->current_artist, ipc->current_album);
+        } else {
+            sub = ipc->current_artist[0] ? ipc->current_artist : ipc->current_album;
+        }
+    } else {
+        sub = "Stop condition applies when playback is active";
+    }
+    gishur_box tb = {tx, y + 4.0f, tw, 20.0f, gishur_attach_idx_invalid(), 0U};
+    mzt_emit_text(ui, (*elem)++, &tb, mzt_arena_ellipsize(ui, title, tw, STYLE_TITLE),
+                  STYLE_TITLE, th->text_primary, false, false, bclip);
+    if (sub[0] != '\0') {
+        gishur_box sb = {tx, y + 24.0f, tw, 18.0f, gishur_attach_idx_invalid(), 0U};
+        mzt_emit_text(ui, (*elem)++, &sb, mzt_arena_ellipsize(ui, sub, tw, STYLE_SMALL),
+                      STYLE_SMALL, th->text_secondary, false, false, bclip);
+    }
+    return y + art_sz + 14.0f;
+}
+
+static float dlg_stop_emit_grid(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t *elem,
+                                float bx, float y, float bw, int midx, uint16_t bclip) {
+    const mzt_theme *th = ui->theme;
+    mzt_dialog_state *d = &ui->dlg;
+    const float gap = 8.0f;
+    const float tile_w = floorf((bw - gap * 2.0f) / 3.0f);
+    const float tile_h = 56.0f;
+    const bool active_timer = ipc != NULL && ipc->stop_after_active;
+
+    for (int i = 0; i < 6; ++i) {
+        int col_i = i % 3;
+        int row_i = i / 3;
+        int mode = STOP_GRID_MODES[i];
+        float tx = bx + (float)col_i * (tile_w + gap);
+        float tw = (col_i == 2) ? (bx + bw - tx) : tile_w;
+        float ty = y + (float)row_i * (tile_h + gap);
+        gishur_box tile = {tx, ty, tw, tile_h, gishur_attach_idx_invalid(), 0U};
+        bool enabled = (mode != 0) || active_timer;
+        bool sel = (mode == midx);
+        bool hov = enabled && !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &tile);
+
+        uint32_t bg = !enabled ? (th->is_dark ? th->window_base : MZT_RGBA(243, 242, 241, 255))
+                    : sel ? th->album_card_selected
+                    : (hov ? th->row_alt : th->surface_content);
+        uint32_t bd = !enabled ? th->border_subtle
+                    : (sel || hov) ? th->accent : th->border_subtle;
+        uint32_t fg = !enabled ? th->text_muted
+                    : sel ? th->info_text : th->text_primary;
+        uint32_t icon_col = !enabled ? th->text_muted
+                          : sel ? th->info_text : th->text_primary;
+
+        mzt_emit_fill(ui, *elem, &tile, 7.0f, bg, bclip);
+        mzt_emit_border(ui, *elem, &tile, 7.0f, sel ? 1.5f : 1.0f, bd, bclip);
+        dlg_stop_emit_mode_icon(ui, *elem, mode, tx + tw * 0.5f, ty + 20.0f, 18.0f, icon_col, bclip);
+        gishur_box lbl = {tx + 4.0f, ty + 34.0f, tw - 8.0f, 18.0f, gishur_attach_idx_invalid(), 0U};
+        mzt_emit_text(ui, (*elem)++, &lbl, STOP_COND_LABELS[mode],
+                      sel ? STYLE_SMALL_SEMIBOLD : STYLE_SMALL_MEDIUM, fg, true, false, bclip);
+        (void)dlg_hits_push_clipped(d, MZT_DHIT_BTN, &tile, DACT_STOP_MODE, mode, 0,
+                                    STOP_COND_LABELS[mode], sel, enabled);
+    }
+    return y + tile_h * 2.0f + gap + 14.0f;
+}
+
+static void dlg_stop_emit_numeric_panel(mzt_ui *ui, uint32_t *elem, float rx, float y, float rw,
+                                        int midx, int limit, int value, uint16_t bclip) {
+    const mzt_theme *th = ui->theme;
+    mzt_dialog_state *d = &ui->dlg;
+    const float step_y = y + 14.0f;
+    const float step_h = 30.0f;
+    const float btn_w = rw < 180.0f ? 28.0f : 34.0f;
+    gishur_box dec = {rx, step_y, btn_w, step_h, gishur_attach_idx_invalid(), 0U};
+    gishur_box field = {rx + btn_w + 4.0f, step_y, rw - (btn_w + 4.0f) * 2.0f, step_h,
+                        gishur_attach_idx_invalid(), 0U};
+    gishur_box inc = {rx + rw - btn_w, step_y, btn_w, step_h, gishur_attach_idx_invalid(), 0U};
+
+    const bool dec_en = value > 1;
+    const bool inc_en = value > 0 && value < limit;
+    const bool dec_hov = dec_en && !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &dec);
+    const bool inc_hov = inc_en && !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &inc);
+    mzt_emit_kv_button_ex(ui, (*elem)++, &dec, "-", false, false, dec_en, dec_hov, bclip);
+    (void)dlg_hits_push_clipped(d, MZT_DHIT_BTN, &dec, DACT_STOP_VAL_DEC, 0, -1,
+                                midx == 3 ? "Decrease minutes" : "Decrease songs", false, dec_en);
+
+    dlg_emit_input_field(ui, (*elem)++, &field, 0, midx == 3 ? "Minutes" : "Songs", bclip);
+    if (value == 0) {
+        mzt_emit_border(ui, *elem, &field, 4.0f, 1.5f, th->err_text, bclip);
+    }
+
+    mzt_emit_kv_button_ex(ui, (*elem)++, &inc, "+", false, false, inc_en, inc_hov, bclip);
+    (void)dlg_hits_push_clipped(d, MZT_DHIT_BTN, &inc, DACT_STOP_VAL_INC, 0, 1,
+                                midx == 3 ? "Increase minutes" : "Increase songs", false, inc_en);
+
+    static const int MIN_PRESETS[4] = {15, 30, 60, 120};
+    static const char *const MIN_LABELS[4] = {"15", "30", "1 hr", "2 hr"};
+    static const char *const MIN_ACCESS[4] = {"15 minutes", "30 minutes", "1 hour", "2 hours"};
+    static const int SONG_PRESETS[4] = {1, 3, 5, 10};
+    static const char *const SONG_LABELS[4] = {"1", "3", "5", "10"};
+    static const char *const SONG_ACCESS[4] = {"1 song", "3 songs", "5 songs", "10 songs"};
+    const int *pvals = midx == 3 ? MIN_PRESETS : SONG_PRESETS;
+    const char *const *plbls = midx == 3 ? MIN_LABELS : SONG_LABELS;
+    const char *const *paccs = midx == 3 ? MIN_ACCESS : SONG_ACCESS;
+
+    const float py = step_y + step_h + 8.0f;
+    const float ph = 26.0f;
+    const float pgap = 6.0f;
+    const float pw = floorf((rw - pgap * 3.0f) / 4.0f);
+    for (int p = 0; p < 4; ++p) {
+        float px = rx + (float)p * (pw + pgap);
+        float w_use = (p == 3) ? (rx + rw - px) : pw;
+        gishur_box pb = {px, py, w_use, ph, gishur_attach_idx_invalid(), 0U};
+        bool active = (value == pvals[p]);
+        bool hov = !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &pb);
+        uint32_t pbg = active ? th->tab_active_bg : (hov ? th->btn_hover : th->btn_normal);
+        uint32_t pbd = active ? th->tab_active_border : th->border_subtle;
+        uint32_t pfg = active ? th->info_text : th->text_primary;
+        mzt_emit_fill(ui, *elem, &pb, 5.0f, pbg, bclip);
+        mzt_emit_border(ui, *elem, &pb, 5.0f, 1.0f, pbd, bclip);
+        mzt_emit_text(ui, (*elem)++, &pb, plbls[p],
+                      active ? STYLE_SMALL_BOLD : STYLE_SMALL_MEDIUM, pfg, true, false, bclip);
+        (void)dlg_hits_push_clipped(d, MZT_DHIT_BTN, &pb, DACT_STOP_PRESET, pvals[p], midx,
+                                    paccs[p], active, true);
+    }
+
+    gishur_box hint = {rx, py + ph + 6.0f, rw, 16.0f, gishur_attach_idx_invalid(), 0U};
+    mzt_emit_text(ui, (*elem)++, &hint, mzt_arena_printf(ui, "Whole numbers from 1 to %d", limit),
+                  STYLE_CAPTION, value > 0 ? th->text_muted : th->err_text, false, false, bclip);
+}
+
+static void dlg_stop_emit_summary_panel(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t *elem,
+                                        float rx, float y, float rw, int midx, uint16_t bclip) {
+    const mzt_theme *th = ui->theme;
+    const bool has_track = mzt_ipc_has_active_track(ipc);
+    const char *headline = "Keep playing";
+    const char *desc = "Clear the current stop condition.";
+    if (midx == 1) {
+        headline = (has_track && ipc->current_title[0])
+            ? mzt_arena_printf(ui, "Finish \"%s\"", ipc->current_title)
+            : "Finish current song";
+        if (has_track && ipc->duration_sec > 0.01) {
+            double rem = ipc->duration_sec - ipc->elapsed_sec;
+            if (rem < 0.0) rem = 0.0;
+            char rem_s[32];
+            mzt_format_duration(rem, rem_s);
+            desc = mzt_arena_printf(ui, "%s left in this song", rem_s);
+        } else {
+            desc = "Stop when the current song finishes.";
+        }
+    } else if (midx == 4) {
+        headline = (has_track && ipc->current_album[0])
+            ? mzt_arena_printf(ui, "Finish %s", ipc->current_album)
+            : "Finish current album";
+        desc = "Stop at the album boundary.";
+    } else if (midx == 5) {
+        headline = "Finish the queue";
+        desc = "Stop when the queue finishes.";
+    }
+    gishur_box hb = {rx, y + 34.0f, rw, 22.0f, gishur_attach_idx_invalid(), 0U};
+    mzt_emit_text(ui, (*elem)++, &hb, mzt_arena_ellipsize(ui, headline, rw, STYLE_BODY_BOLD),
+                  STYLE_BODY_BOLD, th->text_primary, false, false, bclip);
+    float used_h = 0.0f;
+    dlg_emit_wrapped_2lines(ui, (*elem)++, rx, y + 57.0f, rw, desc, STYLE_SMALL,
+                            th->text_secondary, 17.0f, bclip, &used_h);
+}
+
+static float dlg_stop_emit_figure(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t *elem,
+                                  float bx, float y, float bw, int midx, uint16_t bclip) {
+    const mzt_theme *th = ui->theme;
+    const int limit = stop_limit(midx);
+    const int value = stop_value(&ui->dlg);
+    const float card_h = 112.0f;
+    gishur_box card = {bx, y, bw, card_h, gishur_attach_idx_invalid(), 0U};
+    mzt_emit_fill(ui, *elem, &card, 9.0f, th->surface_content, bclip);
+    mzt_emit_border(ui, (*elem)++, &card, 9.0f, 1.0f, th->border_subtle, bclip);
+
+    const float ring_sz = 74.0f;
+    const float ring_x = bx + 15.0f;
+    const float ring_y = y + floorf((card_h - ring_sz) * 0.5f);
+    uint32_t track_col = th->is_dark ? th->border_subtle : th->hairline_dark;
+    mzt_emit_arc_xywh(ui, *elem, ring_x, ring_y, ring_sz, ring_sz, 5.0f, 0.0f, 1.0f, track_col, bclip);
+
+    float sweep = 0.0f;
+    if (midx == 3) {
+        sweep = value > 0 ? fminf(1.0f, (float)value / 60.0f) : 0.0f;
+    } else if (midx == 2) {
+        sweep = value > 0 ? fminf(1.0f, (float)value / 10.0f) : 0.0f;
+    } else if (midx == 1) {
+        if (mzt_ipc_has_active_track(ipc) && ipc->duration_sec > 0.01) {
+            double rem = ipc->duration_sec - ipc->elapsed_sec;
+            if (rem < 0.0) rem = 0.0;
+            sweep = (float)fmin(1.0, fmax(0.05, rem / ipc->duration_sec));
+        } else {
+            sweep = 0.35f;
+        }
+    } else if (midx == 4 || midx == 5) {
+        sweep = 1.0f;
+    }
+    if (sweep > 0.001f) {
+        mzt_emit_arc_xywh(ui, *elem, ring_x, ring_y, ring_sz, ring_sz, 5.0f, 0.0f, sweep, th->accent, bclip);
+    }
+
+    if (limit > 0) {
+        const char *num_s = value > 0 ? mzt_arena_printf(ui, "%d", value) : "-";
+        const char *unit_s = midx == 3 ? "min" : (value == 1 ? "song" : "songs");
+        gishur_box nb = {ring_x + 8.0f, ring_y + 18.0f, ring_sz - 16.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+        gishur_box ub = {ring_x + 8.0f, ring_y + 41.0f, ring_sz - 16.0f, 16.0f, gishur_attach_idx_invalid(), 0U};
+        uint32_t num_style = value >= 1000 ? STYLE_TITLE : STYLE_METRIC_VAL;
+        mzt_emit_text(ui, *elem, &nb, num_s, num_style, value > 0 ? th->text_primary : th->err_text,
+                      true, false, bclip);
+        mzt_emit_text(ui, (*elem)++, &ub, unit_s, STYLE_CAPTION, th->text_secondary, true, false, bclip);
+    } else {
+        uint32_t ic = midx == 0 ? th->text_secondary : th->info_text;
+        dlg_stop_emit_mode_icon(ui, (*elem)++, midx, ring_x + ring_sz * 0.5f,
+                                ring_y + ring_sz * 0.5f, 24.0f, ic, bclip);
+    }
+
+    const float rx = ring_x + ring_sz + 16.0f;
+    const float rw = (bx + bw - 14.0f) - rx;
+    if (limit > 0) {
+        dlg_stop_emit_numeric_panel(ui, elem, rx, y, rw, midx, limit, value, bclip);
+    } else {
+        dlg_stop_emit_summary_panel(ui, ipc, elem, rx, y, rw, midx, bclip);
+    }
+    return y + card_h;
+}
+
+static void dlg_props_format_sample_rate(int hz, char out[24]) {
+    if (hz <= 0) {
+        cat_copy(out, 24U, "-");
+        return;
+    }
+    if (hz >= 1000) {
+        if (hz % 1000 == 0) {
+            snprintf(out, 24U, "%d kHz", hz / 1000);
+        } else if (hz % 100 == 0) {
+            snprintf(out, 24U, "%.1f kHz", (double)hz / 1000.0);
+        } else {
+            snprintf(out, 24U, "%.2f kHz", (double)hz / 1000.0);
+        }
+        return;
+    }
+    snprintf(out, 24U, "%d Hz", hz);
+}
+
+static void dlg_props_format_codec(const char *codec, char out[32]) {
+    if (codec == NULL || codec[0] == '\0') {
+        cat_copy(out, 32U, "-");
+        return;
+    }
+    size_t n = strlen(codec);
+    if (n <= 6U) {
+        for (size_t i = 0U; i < n && i < 31U; ++i) {
+            out[i] = (char)toupper((unsigned char)codec[i]);
+        }
+        out[n < 31U ? n : 31U] = '\0';
+        return;
+    }
+    cat_copy(out, 32U, codec);
+}
+
+static float dlg_props_emit_facts_card(mzt_ui *ui, const mzt_track *tr, uint32_t *elem,
+                                       float bx, float y, float bw, uint16_t bclip) {
+    const mzt_theme *th = ui->theme;
+    const float card_h = 54.0f;
+    gishur_box card = {bx, y, bw, card_h, gishur_attach_idx_invalid(), 0U};
+    mzt_emit_fill(ui, *elem, &card, 9.0f, th->surface_content, bclip);
+    mzt_emit_border(ui, (*elem)++, &card, 9.0f, 1.0f, th->border_subtle, bclip);
+
+    char fmt_s[32];
+    char sr_s[24];
+    char dur_s[32] = "-";
+    dlg_props_format_codec(tr->codec, fmt_s);
+    dlg_props_format_sample_rate(tr->sample_rate_hz, sr_s);
+    if (tr->duration_sec > 0.01) {
+        mzt_format_duration(tr->duration_sec, dur_s);
+    }
+    const char *bd_s = tr->bit_depth > 0 ? mzt_arena_printf(ui, "%d bit", tr->bit_depth) : "-";
+
+    const char *labels[4] = {"Format", "Bit depth", "Sample rate", "Length"};
+    const char *values[4] = {fmt_s, bd_s, sr_s, dur_s};
+    const float col_w = bw / 4.0f;
+
+    for (int i = 0; i < 4; ++i) {
+        float cx = bx + (float)i * col_w;
+        float cw = (i == 3) ? (bx + bw - cx) : col_w;
+        if (i > 0) {
+            mzt_emit_fill_xywh(ui, *elem, floorf(cx), y + 10.0f, 1.0f, card_h - 20.0f,
+                               0.0f, th->border_subtle, bclip);
+        }
+        gishur_box lb = {cx + 4.0f, y + 8.0f, cw - 8.0f, 16.0f, gishur_attach_idx_invalid(), 0U};
+        gishur_box vb = {cx + 4.0f, y + 25.0f, cw - 8.0f, 20.0f, gishur_attach_idx_invalid(), 0U};
+        mzt_emit_text(ui, *elem, &lb, labels[i], STYLE_CAPTION, th->text_secondary, true, false, bclip);
+        mzt_emit_text(ui, (*elem)++, &vb, mzt_arena_ellipsize(ui, values[i], cw - 8.0f, STYLE_TITLE),
+                      STYLE_TITLE, th->text_primary, true, false, bclip);
+    }
+    return y + card_h + 14.0f;
+}
+
+static float dlg_props_emit_path_card(mzt_ui *ui, const char *path, uint32_t *elem,
+                                      float bx, float y, float bw, uint16_t bclip) {
+    const mzt_theme *th = ui->theme;
+    mzt_dialog_state *d = &ui->dlg;
+    const float card_h = 38.0f;
+    gishur_box card = {bx, y, bw, card_h, gishur_attach_idx_invalid(), 0U};
+    mzt_emit_fill(ui, *elem, &card, 8.0f, th->surface_content, bclip);
+    mzt_emit_border(ui, (*elem)++, &card, 8.0f, 1.0f, th->border_subtle, bclip);
+
+    mzt_emit_image_xywh(ui, *elem, MZT_IMG_DOCUMENT, bx + 11.0f, y + 11.0f, 16.0f, 16.0f,
+                        0.0f, th->text_secondary, bclip);
+
+    const float btn_sz = 26.0f;
+    gishur_box cbtn = {bx + bw - btn_sz - 6.0f, y + 6.0f, btn_sz, btn_sz, gishur_attach_idx_invalid(), 0U};
+    const bool has_path = path != NULL && path[0] != '\0';
+    const bool hov = has_path && !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &cbtn);
+    uint32_t cbg = hov ? th->btn_hover : th->surface_content;
+    if (hov) {
+        mzt_emit_fill(ui, *elem, &cbtn, 6.0f, cbg, bclip);
+    }
+    dlg_props_emit_copy_icon(ui, *elem, cbtn.x + btn_sz * 0.5f, cbtn.y + btn_sz * 0.5f,
+                             has_path ? (hov ? th->text_primary : th->text_secondary) : th->text_muted,
+                             cbg, bclip);
+    (void)dlg_hits_push_clipped(d, MZT_DHIT_BTN, &cbtn, DACT_PROPS_COPY_PATH, 0, 0,
+                                "Copy file path", false, has_path);
+
+    const float px = bx + 34.0f;
+    const float pw = (cbtn.x - 8.0f) - px;
+    gishur_box pb = {px, y + 9.0f, pw > 40.0f ? pw : 40.0f, 20.0f, gishur_attach_idx_invalid(), 0U};
+    const char *pstr = has_path ? path : "-";
+    mzt_emit_text(ui, (*elem)++, &pb, mzt_arena_ellipsize(ui, pstr, pb.width, STYLE_SMALL),
+                  STYLE_SMALL, th->text_primary, false, false, bclip);
+    return y + card_h + 16.0f;
+}
+
+static float dlg_props_emit_flags_card(mzt_ui *ui, const mzt_ipc_state *ipc, const mzt_track_details *td,
+                                       uint32_t *elem, float bx, float y, float bw, uint16_t bclip) {
+    const mzt_theme *th = ui->theme;
+    const bool show_skip = ipc != NULL && ipc->conn == MZT_CONN_DEMO;
+    const struct {
+        const char *label;
+        bool checked;
+        int action;
+        bool visible;
+    } rows[4] = {
+        {"Skip this track automatically", td->skip, DACT_PROPS_FLAG_SKIP, show_skip},
+        {"Never play on radio", td->never_radio, DACT_PROPS_FLAG_NEVER_RADIO, true},
+        {"Favorite track", td->favorite, DACT_PROPS_FLAG_FAVORITE, true},
+        {"Do not learn from this track", td->no_learn, DACT_PROPS_FLAG_NO_LEARN, true},
+    };
+    int count = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (rows[i].visible) ++count;
+    }
+    const float row_h = 34.0f;
+    const float card_h = (float)count * row_h;
+
+    dlg_emit_section_hdr(ui, (*elem)++, bx, y, bw, "Flags", bclip);
+    y += 22.0f;
+
+    gishur_box card = {bx, y, bw, card_h, gishur_attach_idx_invalid(), 0U};
+    mzt_emit_fill(ui, *elem, &card, 9.0f, th->surface_content, bclip);
+    mzt_emit_border(ui, (*elem)++, &card, 9.0f, 1.0f, th->border_subtle, bclip);
+
+    float ry = y;
+    int drawn = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (!rows[i].visible) continue;
+        if (drawn > 0) {
+            mzt_emit_fill_xywh(ui, *elem, bx + 12.0f, ry, bw - 24.0f, 1.0f, 0.0f, th->border_subtle, bclip);
+        }
+        gishur_box row = {bx + 1.0f, ry, bw - 2.0f, row_h, gishur_attach_idx_invalid(), 0U};
+        gishur_box lb = {bx + 12.0f, ry + 5.0f, bw - 64.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+        gishur_box sw = {bx + bw - 48.0f, ry + 7.0f, 36.0f, 20.0f, gishur_attach_idx_invalid(), 0U};
+        mzt_emit_text(ui, *elem, &lb, rows[i].label, STYLE_SMALL, th->text_primary, false, false, bclip);
+        mzt_emit_adwaita_switch(ui, (*elem)++, &sw, rows[i].checked, false, bclip);
+        (void)dlg_hits_push_clipped(&ui->dlg, MZT_DHIT_TOGGLE, &row, rows[i].action, 0, 0,
+                                    rows[i].label, rows[i].checked, true);
+        ry += row_h;
+        ++drawn;
+    }
+    return y + card_h + 14.0f;
+}
+
+static float dlg_props_emit_hero(mzt_ui *ui, const mzt_ipc_state *ipc, const mzt_track_details *td,
+                                 uint32_t *elem, float bx, float y, float bw, uint16_t bclip) {
+    const mzt_theme *th = ui->theme;
+    mzt_dialog_state *d = &ui->dlg;
+    const mzt_track *tr = &td->track;
+    const float art_sz = 84.0f;
+    gishur_box art = {bx, y, art_sz, art_sz, gishur_attach_idx_invalid(), 0U};
+
+    char artk[384];
+    mzt_format_track_art_key(tr->artwork_key, tr->ext_id, tr->ext_connection_id, tr->ext_artwork_ref,
+                             tr->ext_artwork_sha256, tr->path, tr->listing_id,
+                             tr->recording_id, tr->release_id, artk);
+    const char *path = d->props_path[0] ? d->props_path : td->path;
+    const bool matches_current = mzt_ipc_has_active_track(ipc) &&
+        strcmp(path, ipc->current_path) == 0 &&
+        strcmp(tr->ext_connection_id, ipc->current_ext_connection_id) == 0;
+    char cur_dkey[48] = "";
+    const char *explicit_png = NULL;
+    const char *akey = artk;
+    const char *dkey = artk;
+    if (matches_current) {
+        snprintf(cur_dkey, sizeof(cur_dkey), "\x1f" "current:%llu",
+                 (unsigned long long)ipc->current_artwork_generation);
+        explicit_png = ipc->current_artwork_path;
+        if (ipc->conn == MZT_CONN_CONNECTED) akey = "__current__";
+        dkey = cur_dkey;
+    }
+    dlg_player_emit_cover(ui, ipc, (*elem)++, &art, tr->path[0] ? tr->path : path,
+                          akey, explicit_png, dkey, 6.0f, bclip);
+
+    const float hx = bx + art_sz + 16.0f;
+    const float hw = bw - art_sz - 16.0f;
+    const char *title = tr->title[0] ? tr->title : "Track";
+    const char *sub = (tr->artist[0] && tr->album[0])
+        ? mzt_arena_printf(ui, "%s \xC2\xB7 %s", tr->artist, tr->album)
+        : (tr->artist[0] ? tr->artist : tr->album);
+
+    gishur_box tb = {hx, y + 4.0f, hw, 24.0f, gishur_attach_idx_invalid(), 0U};
+    mzt_emit_text(ui, (*elem)++, &tb, mzt_arena_ellipsize(ui, title, hw, STYLE_MONOGRAM),
+                  STYLE_MONOGRAM, th->text_primary, false, false, bclip);
+    if (sub[0] != '\0') {
+        gishur_box sb_sub = {hx, y + 30.0f, hw, 20.0f, gishur_attach_idx_invalid(), 0U};
+        mzt_emit_text(ui, (*elem)++, &sb_sub, mzt_arena_ellipsize(ui, sub, hw, STYLE_BODY),
+                      STYLE_BODY, th->text_secondary, false, false, bclip);
+    }
+
+    const float star_y = y + 54.0f;
+    gishur_box sb = {hx, star_y, 118.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+    mzt_emit_stars_row(ui, (*elem)++, sb.x + 4.0f, sb.y + 12.0f, td->effective_rating,
+                       22.0f, 17.0f, false, true, bclip);
+    (void)dlg_hits_push_clipped(d, MZT_DHIT_STARS, &sb, DACT_PROPS_STAR_RATE, 0, 0,
+                                "Rating", false, true);
+    float hero_bottom = y + art_sz;
+    gishur_box clb = {sb.x + sb.width + 10.0f, star_y, 88.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+    if (clb.x + clb.width > bx + bw) {
+        clb.x = hx;
+        clb.y = star_y + 28.0f;
+        if (clb.y + clb.height > hero_bottom) hero_bottom = clb.y + clb.height;
+    }
+    dlg_emit_btn(ui, (*elem)++, &clb, "Clear rating", false, false, bclip, DACT_PROPS_STAR_CLEAR, 0, 0, true);
+
+    return hero_bottom + 16.0f;
+}
+
+static float dlg_props_emit_tags_card(mzt_ui *ui, const mzt_track_details *td, uint32_t *elem,
+                                      float bx, float y, float bw, uint16_t bclip) {
+    if (td->tag_count == 0U) return y;
+    const mzt_theme *th = ui->theme;
+    const gishur_box vp = ui->dlg.body_rect;
+    const float row_h = 24.0f;
+    const float card_h = (float)td->tag_count * row_h + 8.0f;
+
+    dlg_emit_section_hdr(ui, (*elem)++, bx, y, bw, "All File Tags", bclip);
+    y += 22.0f;
+
+    gishur_box card = {bx, y, bw, card_h, gishur_attach_idx_invalid(), 0U};
+    mzt_emit_fill(ui, *elem, &card, 9.0f, th->surface_content, bclip);
+    mzt_emit_border(ui, (*elem)++, &card, 9.0f, 1.0f, th->border_subtle, bclip);
+
+    float ry = y + 4.0f;
+    for (size_t i = 0U; i < td->tag_count; ++i) {
+        if (ry + row_h >= vp.y - 2.0f && ry <= vp.y + vp.height + 2.0f) {
+            if (i > 0U) {
+                mzt_emit_fill_xywh(ui, *elem, bx + 12.0f, ry, bw - 24.0f, 1.0f, 0.0f, th->border_subtle, bclip);
+            }
+            dlg_emit_kv_row(ui, (*elem)++, bx + 12.0f, ry + 2.0f, bw - 24.0f, 112.0f,
+                            td->tags[i].key, td->tags[i].value, bclip);
+        }
+        ry += row_h;
+    }
+    return y + card_h + 10.0f;
+}
+
 static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *out_w, float *out_h) {
     const mzt_dialog_state *d = &ui->dlg;
     float w = 600.0f;
@@ -2282,7 +2946,7 @@ static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *
     case MZT_DLG_PLAYBACK_PROFILE:
         w = 844.0f; h = 368.0f; break;
     case MZT_DLG_STOP_AFTER:
-        w = 340.0f; h = 192.0f; break;
+        w = 424.0f; h = 414.0f; break;
     case MZT_DLG_PLAYBACK_RESUME:
         w = 490.0f; h = (ipc != NULL && ipc->playback_resume.available) ? 410.0f : 380.0f; break;
     case MZT_DLG_CONFIRM_ACTION:
@@ -2311,7 +2975,7 @@ static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *
     case MZT_DLG_ANNOTATION_DETAILS:
         w = 680.0f; h = 438.0f; break;
     case MZT_DLG_TRACK_PROPERTIES:
-        w = 540.0f; h = 620.0f; break;
+        w = 500.0f; h = 620.0f; break;
     case MZT_DLG_TRACK_INFO_CFG:
         w = 620.0f; h = 524.0f; break;
     case MZT_DLG_TASTE_PROFILE:
@@ -3541,145 +4205,86 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     case MZT_DLG_TRACK_PROPERTIES: {
         const mzt_track_details *td = ipc != NULL && ipc == mzt_ipc_get_state(d->props_ipc)
             ? &ipc->properties_details : NULL;
+        y += 4.0f;
         if (td == NULL || !td->loaded) {
             const char *status = "Loading track details...";
             if (d->props_path[0] == '\0') status = "No track selected";
             else if (ipc == NULL || (ipc->conn != MZT_CONN_CONNECTED && ipc->conn != MZT_CONN_DEMO))
                 status = "Track details unavailable";
             else if (td != NULL && td->error_message[0] != '\0') status = td->error_message;
-            dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Path", d->props_path, bclip);
-            y += 24.0f;
-            gishur_box loading = {bx, y, bw, 24.0f, gishur_attach_idx_invalid(), 0U};
+            gishur_box st_card = {bx, y, bw, 46.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_fill(ui, elem, &st_card, 9.0f, th->surface_content, bclip);
+            mzt_emit_border(ui, elem++, &st_card, 9.0f, 1.0f, th->border_subtle, bclip);
+            gishur_box loading = {bx + 14.0f, y + 11.0f, bw - 28.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
             mzt_emit_text(ui, elem++, &loading, status, STYLE_BODY, th->text_primary, false, false, bclip);
-            y += 24.0f;
+            y += 58.0f;
+            if (d->props_path[0] != '\0') {
+                y = dlg_props_emit_path_card(ui, d->props_path, &elem, bx, y, bw, bclip);
+            }
             break;
         }
+
         const mzt_track *tr = &td->track;
-        const char *title = tr->title[0] ? tr->title : "Track";
-        const char *artist = tr->artist;
-        const char *album = tr->album;
-        const char *albart = tr->album_artist[0] ? tr->album_artist : artist;
-        const char *path = d->props_path;
-
-        /* Bold Track Title + muted Artist · Album header */
-        gishur_box thdr = {bx, y, bw, 24.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem++, &thdr, title, STYLE_HEADING, th->text_primary, false, false, bclip);
-        y += 24.0f;
-        const char *sub_line = (artist[0] && album[0])
-            ? mzt_arena_printf(ui, "%s · %s", artist, album)
-            : (artist[0] ? artist : album);
-        gishur_box tsub = {bx, y, bw, 18.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem++, &tsub, sub_line, STYLE_SMALL, th->text_secondary, false, false, bclip);
-        y += 26.0f;
-
-        /* Audio Section */
-        dlg_emit_section_hdr(ui, elem++, bx, y, bw, "Audio", bclip);
-        y += 20.0f;
-        char dur_s[32] = "-";
-        if (tr->duration_sec > 0.01) mzt_format_duration(tr->duration_sec, dur_s);
+        const char *albart = tr->album_artist[0] ? tr->album_artist : tr->artist;
+        const char *path = d->props_path[0] ? d->props_path : td->path;
+        const int64_t fsize = td->file_size > 0 ? td->file_size : tr->file_size;
         char sz_s[24] = "-";
-        if (td->file_size > 0) mzt_format_bytes((uint64_t)td->file_size, sz_s);
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Duration", dur_s, bclip); y += 18.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Codec", (tr->codec[0]) ? tr->codec : "-", bclip); y += 18.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Sample rate",
-                        (tr->sample_rate_hz > 0) ? mzt_arena_printf(ui, "%d Hz", tr->sample_rate_hz) : "-", bclip); y += 18.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Bit depth",
-                        (tr->bit_depth > 0) ? mzt_arena_printf(ui, "%d-bit", tr->bit_depth) : "-", bclip); y += 18.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Bitrate",
-                        (tr->bitrate_kbps > 0) ? mzt_arena_printf(ui, "%d kbps", tr->bitrate_kbps) : "-", bclip); y += 18.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Channels",
-                        td->channels > 0 ? mzt_arena_printf(ui, "%d", td->channels) : "-", bclip); y += 22.0f;
+        if (fsize > 0) mzt_format_bytes((uint64_t)fsize, sz_s);
 
-        /* Library Section */
-        dlg_emit_section_hdr(ui, elem++, bx, y, bw, "Library", bclip);
-        y += 20.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Album artist", albart, bclip); y += 18.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Track",
-                        (tr->track_number > 0) ? mzt_arena_printf(ui, "%d", tr->track_number) : "-", bclip); y += 18.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Disc",
-                        (tr->disc_number > 0) ? mzt_arena_printf(ui, "%d", tr->disc_number) : "-", bclip); y += 18.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Date", (tr->date[0]) ? tr->date : "-", bclip); y += 18.0f;
-        int cur_r = td->effective_rating;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Rating",
-                        cur_r >= 0 ? mzt_arena_printf(ui, "%d / 100", cur_r) : "Unrated", bclip); y += 18.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Play count",
-                        mzt_arena_printf(ui, "%d", td->play_count), bclip); y += 22.0f;
+        y = dlg_props_emit_hero(ui, ipc, td, &elem, bx, y, bw, bclip);
+        y = dlg_props_emit_facts_card(ui, tr, &elem, bx, y, bw, bclip);
 
-        /* File Section */
-        dlg_emit_section_hdr(ui, elem++, bx, y, bw, "File", bclip);
-        y += 20.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Path", path, bclip); y += 18.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Size", sz_s, bclip); y += 22.0f;
-
-        /* Rating & Flags Section */
-        dlg_emit_section_hdr(ui, elem++, bx, y, bw, "Rating & Flags", bclip);
-        y += 22.0f;
-        {
-            gishur_box rl = {bx, y, 108.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, elem, &rl, "User rating", STYLE_SMALL, th->text_secondary, false, false, bclip);
-            gishur_box sb = {bx + 116.0f, y, 120.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_stars_row(ui, elem, sb.x + 4.0f, sb.y + 12.0f, cur_r, 22.0f, 18.0f, false, true, bclip);
-            (void)dlg_hits_push_clipped(d, MZT_DHIT_STARS, &sb, DACT_PROPS_STAR_RATE, 0, 0,
-                    "Rating", false, true);
-            gishur_box clb = {bx + 244.0f, y, 88.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_btn(ui, elem++, &clb, "Clear rating", false, false, bclip, DACT_PROPS_STAR_CLEAR, 0, 0, true);
-            y += 26.0f;
+        const char *ch_s = td->channels == 1 ? "1 (Mono)"
+            : td->channels == 2 ? "2 (Stereo)"
+            : td->channels > 0 ? mzt_arena_printf(ui, "%d", td->channels) : "-";
+        const char *meta_rows[][2] = {
+            {"Album artist", albart},
+            {"Release date", tr->date[0] ? tr->date : "-"},
+            {"Track", tr->track_number > 0 ? mzt_arena_printf(ui, "%d", tr->track_number) : "-"},
+            {"Disc", tr->disc_number > 0 ? mzt_arena_printf(ui, "%d", tr->disc_number) : "-"},
+            {"Genre", td->genres[0] ? td->genres : "-"},
+            {"Bitrate", tr->bitrate_kbps > 0 ? mzt_arena_printf(ui, "%d kbps", tr->bitrate_kbps) : "-"},
+            {"Channels", ch_s},
+            {"Rating", td->effective_rating >= 0 ? mzt_arena_printf(ui, "%d / 100", td->effective_rating) : "Unrated"},
+            {"Play count", mzt_arena_printf(ui, "%d", td->play_count)},
+            {"File size", sz_s},
+        };
+        for (size_t i = 0U; i < sizeof(meta_rows) / sizeof(meta_rows[0]); ++i) {
+            dlg_emit_kv_row(ui, elem++, bx + 2.0f, y, bw - 4.0f, 110.0f,
+                            meta_rows[i][0], meta_rows[i][1], bclip);
+            y += 21.0f;
         }
-        if (ipc->conn == MZT_CONN_DEMO) {
-            dlg_emit_switch_row(ui, elem++, bx, y, bw, "Skip this track automatically", td->skip, bclip, DACT_PROPS_FLAG_SKIP, 0);
-            y += 24.0f;
+        if (td->composer[0] != '\0') {
+            dlg_emit_kv_row(ui, elem++, bx + 2.0f, y, bw - 4.0f, 110.0f, "Composer", td->composer, bclip);
+            y += 21.0f;
         }
-        dlg_emit_switch_row(ui, elem++, bx, y, bw, "Never play on radio", td->never_radio, bclip, DACT_PROPS_FLAG_NEVER_RADIO, 0);
-        y += 24.0f;
-        dlg_emit_switch_row(ui, elem++, bx, y, bw, "Favorite track", td->favorite, bclip, DACT_PROPS_FLAG_FAVORITE, 0);
-        y += 24.0f;
-        dlg_emit_switch_row(ui, elem++, bx, y, bw, "Do not learn from this track", td->no_learn, bclip, DACT_PROPS_FLAG_NO_LEARN, 0);
-        y += 24.0f;
+        if (td->provider[0] != '\0') {
+            dlg_emit_kv_row(ui, elem++, bx + 2.0f, y, bw - 4.0f, 110.0f, "Provider", td->provider, bclip);
+            y += 21.0f;
+        }
+        if (td->source_attribution[0] != '\0') {
+            dlg_emit_kv_row(ui, elem++, bx + 2.0f, y, bw - 4.0f, 110.0f, "Source", td->source_attribution, bclip);
+            y += 21.0f;
+        }
+        if (td->comment != NULL && td->comment[0] != '\0') {
+            dlg_emit_kv_row(ui, elem++, bx + 2.0f, y, bw - 4.0f, 110.0f, "Comment", td->comment, bclip);
+            y += 21.0f;
+        }
+        y += 8.0f;
 
-        if (td->tag_count > 0U) {
-            dlg_emit_section_hdr(ui, elem++, bx, y, bw, "All File Tags", bclip);
-            y += 22.0f;
-            for (size_t i = 0U; i < td->tag_count; ++i) {
-                dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, td->tags[i].key, td->tags[i].value, bclip);
-                y += 20.0f;
-            }
-        }
+        y = dlg_props_emit_path_card(ui, path, &elem, bx, y, bw, bclip);
+        y = dlg_props_emit_flags_card(ui, ipc, td, &elem, bx, y, bw, bclip);
+        y = dlg_props_emit_tags_card(ui, td, &elem, bx, y, bw, bclip);
         break;
     }
 
     case MZT_DLG_STOP_AFTER: {
-        allow_body_scroll = false;
-        y += 6.0f;
-        float lw = 82.0f;
-        float ctrl_x = bx + lw + 6.0f;
-        float ctrl_w = bw - lw - 6.0f;
         int midx = d->stop_after_mode_idx;
-        if (midx < 0 || midx >= 6) midx = 0;
-
-        /* Condition combo */
-        gishur_box clbl = {bx, y, lw, 28.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem++, &clbl, "Condition:", STYLE_SMALL, th->text_primary, false, false, bclip);
-        gishur_box ccmb = {ctrl_x, y, ctrl_w, 28.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_combo(ui, elem++, &ccmb, DCOMBO_STOP_COND, STOP_COND_LABELS[midx], true,
-                       bclip, DACT_STOP_MODE, 0, true);
-        y += 38.0f;
-
-        const int limit = stop_limit(midx);
-        if (limit) {
-            const int value = stop_value(d);
-            gishur_box vlbl = {bx, y, lw, 28.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, elem++, &vlbl, "Value:", STYLE_SMALL, th->text_primary, false, false, bclip);
-            gishur_box dec = {ctrl_x, y, 26.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
-            gishur_box field = {ctrl_x + 30.0f, y, ctrl_w - 60.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
-            gishur_box inc = {ctrl_x + ctrl_w - 26.0f, y, 26.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_btn_ex(ui, elem++, &dec, "-", false, false, value > 1, bclip, DACT_STOP_VAL_DEC, 0, -1, true);
-            dlg_emit_input_field(ui, elem++, &field, 0, "", bclip);
-            dlg_emit_btn_ex(ui, elem++, &inc, "+", false, false, value > 0 && value < limit,
-                            bclip, DACT_STOP_VAL_INC, 0, 1, true);
-            gishur_box hint = {ctrl_x, y + 30.0f, ctrl_w, 18.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, elem++, &hint, mzt_arena_printf(ui, "Whole numbers from 1 to %d", limit),
-                          STYLE_CAPTION, value ? th->text_muted : th->err_text, false, false, bclip);
-        }
+        if (midx < 0 || midx >= 6) midx = 3;
+        y += 4.0f;
+        y = dlg_stop_emit_songbar(ui, ipc, &elem, bx, y, bw, bclip);
+        y = dlg_stop_emit_grid(ui, ipc, &elem, bx, y, bw, midx, bclip);
+        y = dlg_stop_emit_figure(ui, ipc, &elem, bx, y, bw, midx, bclip);
         break;
     }
 
@@ -5513,14 +6118,23 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         break;
     }
     case MZT_DLG_STOP_AFTER: {
+        const int midx = (d->stop_after_mode_idx >= 0 && d->stop_after_mode_idx < 6)
+            ? d->stop_after_mode_idx : 3;
+        const int value = stop_value(d);
+        const bool valid = midx == 0 ? (ipc != NULL && ipc->stop_after_active)
+            : !stop_limit(midx) || value > 0;
+        const char *ok_lbl = dlg_stop_primary_label(ui, midx, value);
+        float ok_w = mzt_measure_text_w(ui, ok_lbl, STYLE_SMALL_BOLD) + 28.0f;
+        if (ok_w < 96.0f) ok_w = 96.0f;
+        float max_ok_w = (rx - lx) - 86.0f;
+        if (max_ok_w < 96.0f) max_ok_w = 96.0f;
+        if (ok_w > max_ok_w) ok_w = max_ok_w;
+        gishur_box bok = {rx - ok_w, fy, ok_w, fh, gishur_attach_idx_invalid(), 0U};
+        rx -= ok_w + 8.0f;
         gishur_box bcan = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
         dlg_emit_close_btn(ui, elem++, &bcan, "Cancel");
-        rx -= 84.0f;
-        gishur_box bok = {rx - 74.0f, fy, 74.0f, fh, gishur_attach_idx_invalid(), 0U};
-        const bool valid = d->stop_after_mode_idx == 0 ? ipc && ipc->stop_after_active
-            : !stop_limit(d->stop_after_mode_idx) || stop_value(d) > 0;
-        dlg_emit_btn_ex(ui, elem++, &bok, "OK", true, false, valid, 0U, DACT_STOP_OK, 0, 0, false);
-        rx -= 74.0f;
+        dlg_emit_btn_ex(ui, elem++, &bok, ok_lbl, true, false, valid, 0U, DACT_STOP_OK, 0, 0, false);
+        rx -= 76.0f;
         break;
     }
     case MZT_DLG_PLAYBACK_RESUME: {
@@ -7034,6 +7648,17 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
             mzt_ipc_properties_flag_set(ipc, "no_learn", !td->no_learn);
         return true;
     }
+    case DACT_PROPS_COPY_PATH: {
+        if (d->active != MZT_DLG_TRACK_PROPERTIES || d->props_path[0] == '\0') return true;
+        if (SDL_SetClipboardText(d->props_path)) {
+            cat_copy(d->notice, sizeof(d->notice), "Path copied to clipboard.");
+            d->notice_is_error = false;
+        } else {
+            cat_copy(d->notice, sizeof(d->notice), "Could not copy path.");
+            d->notice_is_error = true;
+        }
+        return true;
+    }
 
     /* 4. Stop After */
     case DACT_STOP_MODE:
@@ -7067,10 +7692,23 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         stop_show_value(d);
         return true;
     }
+    case DACT_STOP_PRESET: {
+        const int limit = stop_limit(d->stop_after_mode_idx);
+        if (!limit || h->index < 1 || h->index > limit) return true;
+        if (d->stop_after_mode_idx == 3) d->stop_after_minutes = h->index;
+        else d->stop_after_count = h->index;
+        d->stop_after_dirty = true;
+        d->notice[0] = '\0';
+        stop_show_value(d);
+        dlg_focus_input(ui, 0, win);
+        p6_text_input_select_all(&d->inputs[0]);
+        return true;
+    }
     case DACT_STOP_OK: {
         const int mode = d->stop_after_mode_idx;
         const int value = stop_value(d);
-        if (mode < 0 || mode >= 6 || (stop_limit(mode) && !value)) return true;
+        if (mode < 0 || mode >= 6 || (mode == 0 && !(st && st->stop_after_active)) ||
+            (stop_limit(mode) && !value)) return true;
         if (!mzt_ipc_stop_after_set_mode(ipc, STOP_COND_MODES[mode], value)) {
             cat_copy(d->notice, sizeof(d->notice), "Update failed");
             d->notice_is_error = true;
@@ -8341,14 +8979,14 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
             const mzt_dlg_hit hit = {.action_id = DACT_STOP_OK};
             return dlg_execute_action(ui, &hit, 0.0f, ipc, win);
         }
-        if (key == SDLK_TAB || (key == SDLK_DOWN && (mod & SDL_KMOD_ALT))) {
-            for (int i = 0; i < d->hit_count; ++i) {
-                if (d->hits[i].kind == MZT_DHIT_COMBO) {
-                    dlg_open_combo(ui, &d->hits[i], mzt_ipc_get_state(ipc));
-                    break;
-                }
-            }
-            return true;
+        if (key == SDLK_TAB || (key == SDLK_DOWN && (mod & SDL_KMOD_ALT)) ||
+            (!d->inputs[0].focused && (key == SDLK_LEFT || key == SDLK_RIGHT))) {
+            const mzt_ipc_state *st_cur = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+            const bool back = (key == SDLK_LEFT) || (key == SDLK_TAB && (mod & SDL_KMOD_SHIFT) != 0);
+            const int next_mode = dlg_stop_cycle_mode(d->stop_after_mode_idx, back ? -1 : 1,
+                                                      st_cur != NULL && st_cur->stop_after_active);
+            const mzt_dlg_hit hit = {.action_id = DACT_STOP_MODE, .index = next_mode};
+            return dlg_execute_action(ui, &hit, 0.0f, ipc, win);
         }
         if (d->inputs[0].focused && (key == SDLK_UP || key == SDLK_DOWN)) {
             const mzt_dlg_hit hit = {.action_id = key == SDLK_UP ? DACT_STOP_VAL_INC : DACT_STOP_VAL_DEC};
