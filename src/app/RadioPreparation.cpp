@@ -1573,6 +1573,153 @@ PoolRadioStart preparePoolRadio(const RadioSources &sources, const PoolRadioRequ
     return start;
 }
 
+namespace {
+
+constexpr qsizetype kArtistCentroidProbeBatch = 32;
+
+struct ArtistRadioPrepared {
+    Track representative;
+    TrackScorer::Candidate seedCandidate;
+    QVector<TrackScorer::Candidate> pool;
+    QHash<QString, double> genreIdf;
+    QHash<QString, TrackScorer::Affinity> affinities;
+    QHash<qint64, QVector<float>> embeddings;
+};
+
+ArtistRadio::AudioCentroid artistAudioCentroidForTracks(
+    const RadioSources &sources,
+    const QVector<Track> &artistTracks,
+    const QHash<QString, TrackScorer::Affinity> &affinities,
+    const QHash<QString, QString> &resolvedSongKeys)
+{
+    const auto *store = sources.features();
+    if (!store) {
+        return {};
+    }
+
+    int expectedDimension = 0;
+    if (store->schemaVersion() >= 5) {
+        const auto generation = store->activeSemanticGeneration();
+        if (!generation.valid()) {
+            return {};
+        }
+        expectedDimension = generation.vectorDimension;
+    }
+
+    const QSet<QString> neverRadioPaths = sources.flaggedPaths(Database::TrackFlag::NeverRadio);
+    const QVector<Track> ranked = ArtistRadio::rankedEligibleTracks(artistTracks, affinities, neverRadioPaths);
+    if (ranked.isEmpty()) {
+        return {};
+    }
+
+    ArtistRadio::AudioCentroidBuilder builder(expectedDimension, ArtistRadio::kArtistSeedAudioGroupCap);
+    QSet<qint64> probedGroups;
+    qint64 legacyReferenceGroup = -1;
+    for (qsizetype start = 0; start < ranked.size() && !builder.isFull(); start += kArtistCentroidProbeBatch) {
+        const qsizetype count = std::min(kArtistCentroidProbeBatch, ranked.size() - start);
+        QStringList batchPaths;
+        batchPaths.reserve(count);
+        for (qsizetype i = 0; i < count; ++i) {
+            batchPaths.push_back(ranked.at(start + i).path);
+        }
+
+        const QHash<QString, qint64> batchGroups = store->contentGroupsForPaths(batchPaths);
+        if (batchGroups.isEmpty()) {
+            continue;
+        }
+
+        QList<qint64> groupIdsToFetch;
+        groupIdsToFetch.reserve(batchGroups.size() + 1);
+        if (store->schemaVersion() < 5 && legacyReferenceGroup >= 0) {
+            groupIdsToFetch.push_back(legacyReferenceGroup);
+        }
+        bool hasNewGroup = false;
+        for (qsizetype i = 0; i < count; ++i) {
+            const qint64 groupId = batchGroups.value(ranked.at(start + i).path, -1);
+            if (groupId < 0 || probedGroups.contains(groupId)) {
+                continue;
+            }
+            probedGroups.insert(groupId);
+            groupIdsToFetch.push_back(groupId);
+            hasNewGroup = true;
+        }
+        if (!hasNewGroup) {
+            continue;
+        }
+
+        const QHash<qint64, QVector<float>> batchEmbeddings = store->embeddingsForGroups(groupIdsToFetch);
+        if (store->schemaVersion() < 5 && legacyReferenceGroup >= 0
+            && !batchEmbeddings.contains(legacyReferenceGroup)) {
+            return {};
+        }
+        if (batchEmbeddings.isEmpty()) {
+            continue;
+        }
+
+        for (qsizetype i = 0; i < count && !builder.isFull(); ++i) {
+            const Track &track = ranked.at(start + i);
+            const qint64 groupId = batchGroups.value(track.path, -1);
+            if (groupId < 0) {
+                continue;
+            }
+            const auto embIt = batchEmbeddings.constFind(groupId);
+            if (embIt == batchEmbeddings.cend()) {
+                continue;
+            }
+            if (builder.addTrack(track, groupId, embIt.value(), resolvedSongKeys.value(track.path))
+                && legacyReferenceGroup < 0) {
+                legacyReferenceGroup = groupId;
+            }
+        }
+    }
+
+    return builder.finish();
+}
+
+ArtistRadioPrepared prepareArtistRadioCore(
+    const RadioSources &sources,
+    const QString &artistName,
+    const QVector<Track> &artistTracks,
+    const QHash<QString, QString> &genreAliases,
+    const QSet<QString> &ignoredRadioGenres,
+    const QHash<QString, QString> &resolvedSongKeys,
+    bool requireRepresentative)
+{
+    ArtistRadioPrepared prepared;
+    const QStringList seedGenresFolded = ArtistRadio::aggregateSeedGenres(
+        sources.genreCountsForArtist(artistName), genreAliases, ignoredRadioGenres);
+    const QStringList informativeGenres = GenreTags::informative(seedGenresFolded);
+
+    prepared.genreIdf = sources.genreIdf(genreAliases, ignoredRadioGenres);
+    prepared.affinities = sources.affinities(resolvedSongKeys);
+    prepared.representative = ArtistRadio::representativeTrack(artistTracks, prepared.affinities);
+    if (requireRepresentative && prepared.representative.path.isEmpty()) {
+        return prepared;
+    }
+
+    const ArtistRadio::AudioCentroid centroid = artistAudioCentroidForTracks(
+        sources, artistTracks, prepared.affinities, resolvedSongKeys);
+    const QString neighborAnchorPath = !centroid.primaryPath.isEmpty()
+        ? centroid.primaryPath
+        : prepared.representative.path;
+    const QStringList neighborAnchorPaths = neighborAnchorPath.isEmpty()
+        ? QStringList{}
+        : QStringList{neighborAnchorPath};
+
+    prepared.pool = sources.candidatePool(
+        informativeGenres, genreAliases, ignoredRadioGenres, resolvedSongKeys, neighborAnchorPaths);
+    const qint64 seedGroupId = centroid.contentGroupIds.size() == 1
+        ? centroid.contentGroupIds.first()
+        : -1;
+    prepared.seedCandidate = ArtistRadio::syntheticSeedCandidate(
+        artistName, seedGenresFolded, ArtistRadio::medianTrackYear(artistTracks),
+        seedGroupId, centroid.vector);
+    prepared.embeddings = sources.embeddingsForSession(prepared.pool, {prepared.seedCandidate});
+    return prepared;
+}
+
+} // namespace
+
 ArtistRadioInputs prepareArtistRadio(const RadioSources &sources, const QString &artistName)
 {
     ArtistRadioInputs inputs;
@@ -1588,24 +1735,19 @@ ArtistRadioInputs prepareArtistRadio(const RadioSources &sources, const QString 
     if (!settings) return {};
     const auto &[genreAliases, ignoredRadioGenres] = *settings;
     const QHash<QString, QString> resolvedSongKeys = sources.resolvedSongKeys();
-    const QStringList seedGenresFolded = ArtistRadio::aggregateSeedGenres(
-        sources.genreCountsForArtist(artistName), genreAliases, ignoredRadioGenres);
-    const QStringList informativeGenres = GenreTags::informative(seedGenresFolded);
 
-    inputs.genreIdf = sources.genreIdf(genreAliases, ignoredRadioGenres);
-    inputs.affinities = sources.affinities(resolvedSongKeys);
-    inputs.representative = ArtistRadio::representativeTrack(artistTracks, inputs.affinities);
+    ArtistRadioPrepared prepared = prepareArtistRadioCore(
+        sources, artistName, artistTracks, genreAliases, ignoredRadioGenres, resolvedSongKeys,
+        /*requireRepresentative=*/true);
+    inputs.genreIdf = std::move(prepared.genreIdf);
+    inputs.affinities = std::move(prepared.affinities);
+    inputs.representative = std::move(prepared.representative);
     if (inputs.representative.path.isEmpty()) {
         return inputs;
     }
-    inputs.pool = sources.candidatePool(informativeGenres, genreAliases, ignoredRadioGenres, resolvedSongKeys,
-                                        {inputs.representative.path});
-    inputs.seedCandidate = ArtistRadio::syntheticSeedCandidate(
-        artistName, seedGenresFolded, ArtistRadio::medianTrackYear(artistTracks));
-    if (sources.features() != nullptr) {
-        inputs.seedCandidate.contentGroupId = sources.features()->contentGroupForPath(inputs.representative.path);
-    }
-    inputs.embeddings = sources.embeddingsForSession(inputs.pool, {inputs.seedCandidate});
+    inputs.pool = std::move(prepared.pool);
+    inputs.seedCandidate = std::move(prepared.seedCandidate);
+    inputs.embeddings = std::move(prepared.embeddings);
     inputs.groupPeers = sources.selectedGroupPeers();
     return inputs;
 }
@@ -1755,13 +1897,12 @@ RestoredRadio prepareRestoredRadio(const RadioSources &sources, const RestoredRa
             restored.discardReason = QStringLiteral("stale artist session; artist is no longer in the library");
             return restored;
         }
-        const QStringList seedGenresFolded = ArtistRadio::aggregateSeedGenres(
-            sources.genreCountsForArtist(artistName), genreAliases, ignoredRadioGenres);
-        QHash<QString, TrackScorer::Affinity> affinities = sources.affinities(resolvedSongKeys);
-        const Track representative = ArtistRadio::representativeTrack(artistTracks, affinities);
-        restored.representativePath = representative.path;
-        if (!representative.path.isEmpty()) {
-            restored.artistWitnessPaths.push_back(representative.path);
+        ArtistRadioPrepared prepared = prepareArtistRadioCore(
+            sources, artistName, artistTracks, genreAliases, ignoredRadioGenres, resolvedSongKeys,
+            /*requireRepresentative=*/false);
+        restored.representativePath = prepared.representative.path;
+        if (!prepared.representative.path.isEmpty()) {
+            restored.artistWitnessPaths.push_back(prepared.representative.path);
         }
         for (const Track &track : artistTracks) {
             if (restored.artistWitnessPaths.size() >= 8) break;
@@ -1769,25 +1910,17 @@ RestoredRadio prepareRestoredRadio(const RadioSources &sources, const RestoredRa
                 restored.artistWitnessPaths.push_back(track.path);
             }
         }
-        QVector<TrackScorer::Candidate> pool = sources.candidatePool(
-            GenreTags::informative(seedGenresFolded), genreAliases, ignoredRadioGenres, resolvedSongKeys,
-            representative.path.isEmpty() ? QStringList{} : QStringList{representative.path});
-        TrackScorer::Candidate seedCandidate = ArtistRadio::syntheticSeedCandidate(
-            artistName, seedGenresFolded, ArtistRadio::medianTrackYear(artistTracks));
-        if (sources.features() != nullptr && !representative.path.isEmpty()) {
-            seedCandidate.contentGroupId = sources.features()->contentGroupForPath(representative.path);
-        }
-        QHash<qint64, QVector<float>> embeddings = sources.embeddingsForSession(pool, {seedCandidate});
         if (anchorMode == QLatin1String("pinned")) {
             session = std::make_shared<RadioSession>(
-                std::move(pool), std::move(affinities), sources.genreIdf(genreAliases, ignoredRadioGenres),
-                seedCandidate, exploration, nowSecs, nullptr, request.weights,
-                std::move(embeddings), request.sessionDecay);
+                std::move(prepared.pool), std::move(prepared.affinities), std::move(prepared.genreIdf),
+                std::move(prepared.seedCandidate), exploration, nowSecs, nullptr, request.weights,
+                std::move(prepared.embeddings), request.sessionDecay);
         } else {
             session = std::make_shared<RadioSession>(
-                std::move(pool), std::move(affinities), sources.genreIdf(genreAliases, ignoredRadioGenres),
-                QVector<TrackScorer::Candidate>{seedCandidate}, RadioSession::ContextMode::MovingContext,
-                exploration, nowSecs, nullptr, request.weights, std::move(embeddings), request.sessionDecay);
+                std::move(prepared.pool), std::move(prepared.affinities), std::move(prepared.genreIdf),
+                QVector<TrackScorer::Candidate>{std::move(prepared.seedCandidate)},
+                RadioSession::ContextMode::MovingContext, exploration, nowSecs, nullptr, request.weights,
+                std::move(prepared.embeddings), request.sessionDecay);
         }
     } else if (kind == QLatin1String("anchorless")) {
         QVector<TrackScorer::Candidate> pool = sources.candidatePool(

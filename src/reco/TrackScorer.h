@@ -29,6 +29,9 @@ struct Candidate {
     double energy = -1.0;           // -1 = unknown, expected unit-ish extractor scale
     int effectiveRating0To100 = -1; // -1 = unrated
     bool hasUserRating = false;
+    // Optional precomputed L2-normalized audio centroid for synthetic seeds
+    // (such as multi-recording Artist Radio). Empty for ordinary tracks.
+    QVector<float> audioCentroid;
 
     // A candidate-side DSP or CLAP input. Its matching context data is
     // checked when scoring.

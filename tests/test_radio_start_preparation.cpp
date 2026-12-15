@@ -12,6 +12,7 @@
 #include "ipc/IpcServer.h"
 #include "playback/PlaybackBackend.h"
 #include "player/PlayerCore.h"
+#include "reco/ArtistRadio.h"
 #include "reco/RadioSession.h"
 #include "reco/TasteProfile.h"
 #include "scrobble/ListenHistoryStore.h"
@@ -29,10 +30,13 @@
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QTemporaryDir>
+#include <QtEndian>
 #include <QtTest>
 
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -1054,6 +1058,257 @@ private slots:
         QVERIFY(pool.size() >= 2);
         QCOMPARE(pool.at(0).path, hop1.path);
         QCOMPARE(pool.at(1).path, hop2.path);
+    }
+
+    // Claim: prepareArtistRadio and prepareRestoredRadio both build the same
+    // L2-normalized multi-recording CLAP centroid from up to 8 distinct eligible
+    // analyzed artist audio groups (honoring NeverRadio and duplicate copies),
+    // shift scoring on a contrasting synthetic example in both pinned and drift
+    // modes, keep synthetic seed identity and artist song eligibility intact,
+    // and fall back cleanly when embeddings are absent or mixed incompatible.
+    void artistRadioPreparationAndRestoreShareMultiRecordingCentroidAndFallbacks()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        Database db(QStringLiteral("artist-centroid-prep-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite"))), qPrintable(db.lastError()));
+
+        const auto encodeFloats = [](std::initializer_list<float> values) {
+            QByteArray blob(static_cast<qsizetype>(values.size() * sizeof(float)), Qt::Uninitialized);
+            auto *dst = reinterpret_cast<uchar *>(blob.data());
+            qsizetype i = 0;
+            for (float v : values) {
+                quint32 bits = 0;
+                std::memcpy(&bits, &v, sizeof(bits));
+                qToLittleEndian(bits, dst + i * static_cast<qsizetype>(sizeof(quint32)));
+                ++i;
+            }
+            return blob;
+        };
+
+        const auto addFileTrack = [&](const QString &name, const QString &artist, const QString &title,
+                                      int rating, bool userRating, const QString &genre = QStringLiteral("Rock"),
+                                      const QString &mbid = {}) -> Track {
+            Track t;
+            t.parentDir = dir.path();
+            t.filename = name;
+            t.path = dir.filePath(name);
+            t.title = title;
+            t.artistName = t.albumArtistName = artist;
+            t.albumTitle = QStringLiteral("Album ") + name;
+            t.date = QStringLiteral("2005");
+            t.musicBrainz.recordingId = mbid;
+            t.codec = QStringLiteral("flac");
+            t.durationMs = 200000;
+            t.rating0To100 = rating;
+            t.effectiveRating0To100 = rating;
+            t.hasUserRating = userRating;
+            MetadataBlob::FullMetadata md;
+            md.tags.insert(QStringLiteral("GENRE"), {genre});
+            const auto enc = MetadataBlob::encode(md);
+            t.fullMetadataBlob = enc.data;
+            t.fullMetadataRawSize = enc.rawSize;
+            QFile f(t.path);
+            if (!f.open(QIODevice::WriteOnly)) return {};
+            f.write(name.toUtf8());
+            if (!db.upsertTrack(t)) return {};
+            if (userRating && rating >= 0) {
+                if (!db.setUserTrackRating(t.path, rating)) return {};
+            }
+            return db.trackForPath(t.path);
+        };
+
+        const QString targetArtist = QStringLiteral("Centroid Band");
+        // Representative (rating 100) is an outlier along [1, 0], duplicated by repDup in the same group.
+        const Track rep = addFileTrack(QStringLiteral("a-rep.flac"), targetArtist, QStringLiteral("Ballad Intro"),
+                                       100, true, QStringLiteral("Rock"), QStringLiteral("mbid-rep"));
+        const Track repDup = addFileTrack(QStringLiteral("a-rep-dup.flac"), targetArtist, QStringLiteral("Ballad Intro"),
+                                          98, true, QStringLiteral("Rock"), QStringLiteral("mbid-rep"));
+        // NeverRadio track (rating 99) points along [1, 0] and must be excluded from the centroid.
+        const Track neverTrack = addFileTrack(QStringLiteral("a-never.flac"), targetArtist, QStringLiteral("Excluded Skit"),
+                                              99, true);
+        QVERIFY(db.setTrackFlag(neverTrack.path, Database::TrackFlag::NeverRadio, true));
+        // Unanalyzed sparse track (rating 97) must not block analyzed lower-rated tracks.
+        const Track sparseTrack = addFileTrack(QStringLiteral("a-sparse.flac"), targetArtist, QStringLiteral("Unanalyzed"),
+                                               97, true);
+        // Three core tracks point along [0, 1].
+        const Track core1 = addFileTrack(QStringLiteral("a-core1.flac"), targetArtist, QStringLiteral("Core 1"), 95, true);
+        const Track core2 = addFileTrack(QStringLiteral("a-core2.flac"), targetArtist, QStringLiteral("Core 2"), 90, true);
+        const Track core3 = addFileTrack(QStringLiteral("a-core3.flac"), targetArtist, QStringLiteral("Core 3"), 85, true);
+
+        // Two contrasting candidate pool tracks with identical metadata/ratings:
+        const Track outlierCandidate = addFileTrack(QStringLiteral("cand-outlier.flac"), QStringLiteral("Other Outlier"),
+                                                    QStringLiteral("Outlier Match"), 70, false);
+        const Track coreCandidate = addFileTrack(QStringLiteral("cand-core.flac"), QStringLiteral("Other Core"),
+                                                 QStringLiteral("Core Match"), 70, false);
+        QVERIFY(!rep.path.isEmpty() && !repDup.path.isEmpty() && !neverTrack.path.isEmpty()
+                && !sparseTrack.path.isEmpty() && !core1.path.isEmpty() && !core2.path.isEmpty()
+                && !core3.path.isEmpty() && !outlierCandidate.path.isEmpty() && !coreCandidate.path.isEmpty());
+
+        const QString featuresPath = dir.filePath(QStringLiteral("features.sqlite"));
+        {
+            const QString conn = QStringLiteral("artist-centroid-feat-%1")
+                .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+            {
+                QSqlDatabase fdb = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+                fdb.setDatabaseName(featuresPath);
+                QVERIFY(fdb.open());
+                QSqlQuery q(fdb);
+                QVERIFY(q.exec(QStringLiteral("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")));
+                QVERIFY(q.exec(QStringLiteral("INSERT INTO meta VALUES('schema_version','5')")));
+                QVERIFY(q.exec(QStringLiteral("CREATE TABLE content_groups(id INTEGER PRIMARY KEY)")));
+                QVERIFY(q.exec(QStringLiteral(
+                    "CREATE TABLE files(path TEXT PRIMARY KEY, mtime INTEGER NOT NULL DEFAULT 0,"
+                    " size INTEGER NOT NULL DEFAULT 0, content_group_id INTEGER,"
+                    " analyzed_at INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'ok')")));
+                QVERIFY(q.exec(QStringLiteral(
+                    "CREATE TABLE features(content_group_id INTEGER PRIMARY KEY, tempo_bpm REAL, loudness_lufs REAL,"
+                    " spectral_centroid_mean_hz REAL, energy REAL, extractor TEXT NOT NULL, version TEXT NOT NULL)")));
+                QVERIFY(q.exec(QStringLiteral(
+                    "CREATE TABLE semantic_generations(id INTEGER PRIMARY KEY, capability TEXT, model TEXT,"
+                    " checkpoint_sha256 TEXT, feature_revision TEXT, vector_dim INTEGER, active INTEGER)")));
+                QVERIFY(q.exec(QStringLiteral(
+                    "CREATE TABLE embeddings(content_group_id INTEGER, generation_id INTEGER, dim INTEGER,"
+                    " vector BLOB, PRIMARY KEY(content_group_id, generation_id))")));
+                QVERIFY(q.exec(QStringLiteral(
+                    "CREATE TABLE track_neighbors(content_group_id INTEGER, neighbor_group_id INTEGER, rank INTEGER,"
+                    " cosine REAL, generation_id INTEGER, algorithm_revision TEXT, top_k INTEGER,"
+                    " PRIMARY KEY(content_group_id, generation_id, rank))")));
+                const QString sha = QString(64, u'a');
+                q.prepare(QStringLiteral(
+                    "INSERT INTO semantic_generations VALUES(1, 'clap', 'fixture-clap', ?, 'rev1', 2, 1)"));
+                q.addBindValue(sha);
+                QVERIFY(q.exec());
+
+                for (int g : {10, 11, 12, 13, 14, 100, 200}) {
+                    QVERIFY(q.exec(QStringLiteral("INSERT INTO content_groups VALUES(%1)").arg(g)));
+                }
+                const QList<QPair<QString, int>> fileGroups{
+                    {rep.path, 10},
+                    {repDup.path, 10},
+                    {neverTrack.path, 11},
+                    {core1.path, 12},
+                    {core2.path, 13},
+                    {core3.path, 14},
+                    {outlierCandidate.path, 100},
+                    {coreCandidate.path, 200},
+                };
+                for (const auto &[p, g] : fileGroups) {
+                    q.prepare(QStringLiteral("INSERT INTO files(path, content_group_id, status) VALUES(?, ?, 'ok')"));
+                    q.addBindValue(p);
+                    q.addBindValue(g);
+                    QVERIFY(q.exec());
+                }
+                const QList<QPair<int, QByteArray>> embRows{
+                    {10, encodeFloats({2.0F, 0.0F})},  // non-unit outlier rep
+                    {11, encodeFloats({1.0F, 0.0F})},  // NeverRadio excluded
+                    {12, encodeFloats({0.0F, 3.0F})},  // non-unit core 1
+                    {13, encodeFloats({0.0F, 1.0F})},  // core 2
+                    {14, encodeFloats({0.0F, 1.0F})},  // core 3
+                    {100, encodeFloats({1.0F, 0.0F})}, // outlier pool match
+                    {200, encodeFloats({0.0F, 1.0F})}, // core pool match
+                };
+                for (const auto &[g, blob] : embRows) {
+                    q.prepare(QStringLiteral("INSERT INTO embeddings VALUES(?, 1, 2, ?)"));
+                    q.addBindValue(g);
+                    q.addBindValue(blob);
+                    QVERIFY(q.exec());
+                }
+                fdb.close();
+            }
+            QSqlDatabase::removeDatabase(conn);
+        }
+
+        const auto audioComponent = [](const QList<TrackScorer::Component> &components) {
+            for (const auto &c : components) {
+                if (c.name == QLatin1String("audio")) return c.value;
+            }
+            return 0.0;
+        };
+        const auto resolve = [&](const QString &path) { return db.trackForPath(path); };
+
+        // 1. Fresh preparation produces the normalized 4-group centroid ([1, 3] / sqrt(10)),
+        //    preserves synthetic seed identity, and scores coreCandidate above outlierCandidate.
+        FeatureStore features(featuresPath);
+        QVERIFY(features.isOpen());
+        const RadioSources sources(&db, &features, static_cast<const ListenHistoryStore *>(nullptr));
+        const ArtistRadioInputs inputs = prepareArtistRadio(sources, targetArtist);
+        QCOMPARE(inputs.representative.path, rep.path);
+        QVERIFY(inputs.seedCandidate.path.isEmpty());
+        QVERIFY(inputs.seedCandidate.songKey.isEmpty());
+        QCOMPARE(inputs.seedCandidate.contentGroupId, qint64(-1));
+        QCOMPARE(inputs.seedCandidate.audioCentroid.size(), 2);
+        const float expectedX = static_cast<float>(1.0 / std::sqrt(10.0));
+        const float expectedY = static_cast<float>(3.0 / std::sqrt(10.0));
+        QVERIFY(std::abs(inputs.seedCandidate.audioCentroid.at(0) - expectedX) < 1e-5F);
+        QVERIFY(std::abs(inputs.seedCandidate.audioCentroid.at(1) - expectedY) < 1e-5F);
+
+        double freshPinnedCoreAudio = 0.0;
+        double freshPinnedOutlierAudio = 0.0;
+        {
+            QRandomGenerator rng(777u);
+            RadioSession session(inputs.pool, inputs.affinities, inputs.genreIdf, inputs.seedCandidate,
+                                 /*exploration=*/0, 1'700'000'000, &rng, TrackScorer::defaultWeights(),
+                                 inputs.embeddings);
+            const QVector<Track> picks = session.nextTracks(2, {}, resolve);
+            QCOMPARE(picks.size(), 2);
+            freshPinnedCoreAudio = audioComponent(session.reasonComponentsFor(coreCandidate.path));
+            freshPinnedOutlierAudio = audioComponent(session.reasonComponentsFor(outlierCandidate.path));
+            QVERIFY(freshPinnedCoreAudio > freshPinnedOutlierAudio + 0.5);
+        }
+
+        // 2. Restored artist sessions (pinned and drift) match the fresh multi-recording centroid scoring.
+        const QJsonObject savedArtistState{
+            {QStringLiteral("active"), true},
+            {QStringLiteral("kind"), QStringLiteral("artist")},
+            {QStringLiteral("artistName"), targetArtist},
+        };
+        for (const QString &anchorMode : {QStringLiteral("pinned"), QStringLiteral("drift")}) {
+            RestoredRadioRequest req;
+            req.state = savedArtistState;
+            req.kind = QStringLiteral("artist");
+            req.anchorMode = anchorMode;
+            req.exploration = 0;
+            req.nowSecs = 1'700'000'000;
+            req.weights = TrackScorer::defaultWeights();
+            req.sessionDecay = TrackScorer::defaultSessionDecay();
+            const RestoredRadio restored = prepareRestoredRadio(sources, req);
+            QVERIFY2(restored.session != nullptr, qPrintable(restored.discardReason));
+            QCOMPARE(restored.representativePath, rep.path);
+            const QVector<Track> picks = restored.session->nextTracks(2, {}, resolve);
+            QCOMPARE(picks.size(), 2);
+            const double restoredCoreAudio = audioComponent(restored.session->reasonComponentsFor(coreCandidate.path));
+            const double restoredOutlierAudio = audioComponent(restored.session->reasonComponentsFor(outlierCandidate.path));
+            QVERIFY(restoredCoreAudio > restoredOutlierAudio + 0.5);
+            QVERIFY(std::abs(restoredCoreAudio - freshPinnedCoreAudio) < 1e-5);
+            QVERIFY(std::abs(restoredOutlierAudio - freshPinnedOutlierAudio) < 1e-5);
+        }
+
+        // 3. Mixed incompatible active generations in v5 fall back cleanly to genre/era scoring.
+        {
+            const QString conn = QStringLiteral("artist-centroid-mixed-%1")
+                .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+            {
+                QSqlDatabase fdb = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+                fdb.setDatabaseName(featuresPath);
+                QVERIFY(fdb.open());
+                QSqlQuery q(fdb);
+                QVERIFY(q.exec(QStringLiteral(
+                    "INSERT INTO semantic_generations VALUES(2, 'clap', 'other-clap', '%1', 'rev2', 2, 1)")
+                    .arg(QString(64, u'b'))));
+                fdb.close();
+            }
+            QSqlDatabase::removeDatabase(conn);
+        }
+        {
+            FeatureStore mixedFeatures(featuresPath);
+            QVERIFY(mixedFeatures.isOpen());
+            const RadioSources mixedSources(&db, &mixedFeatures, static_cast<const ListenHistoryStore *>(nullptr));
+            const ArtistRadioInputs fallbackInputs = prepareArtistRadio(mixedSources, targetArtist);
+            QCOMPARE(fallbackInputs.representative.path, rep.path);
+            QVERIFY(fallbackInputs.seedCandidate.audioCentroid.isEmpty());
+            QCOMPARE(fallbackInputs.seedCandidate.contentGroupId, qint64(-1));
+        }
     }
 
 private:

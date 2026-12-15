@@ -374,19 +374,57 @@ QList<qint64> groupListFromJson(const QJsonValue &value)
     return groups;
 }
 
-bool addEmbedding(QVector<double> &sum, int &count, const QVector<float> &embedding)
+constexpr double kMinimumAudioCentroidNorm = 1e-12;
+
+const QVector<float> *candidateEmbedding(const TrackScorer::Candidate &candidate,
+                                         const QHash<qint64, QVector<float>> &embeddingsByGroup)
+{
+    if (!candidate.audioCentroid.isEmpty()) {
+        return &candidate.audioCentroid;
+    }
+    if (candidate.contentGroupId >= 0) {
+        const auto it = embeddingsByGroup.constFind(candidate.contentGroupId);
+        if (it != embeddingsByGroup.constEnd() && !it.value().isEmpty()) {
+            return &it.value();
+        }
+    }
+    return nullptr;
+}
+
+double validEmbeddingNorm(const QVector<float> &embedding)
 {
     if (embedding.isEmpty()) {
+        return 0.0;
+    }
+    double normSq = 0.0;
+    for (float value : embedding) {
+        if (!std::isfinite(value)) {
+            return 0.0;
+        }
+        const double component = static_cast<double>(value);
+        normSq += component * component;
+    }
+    if (!(normSq > 0.0) || !std::isfinite(normSq)) {
+        return 0.0;
+    }
+    const double norm = std::sqrt(normSq);
+    return (norm > 0.0 && std::isfinite(norm)) ? norm : 0.0;
+}
+
+bool addEmbedding(QVector<double> &sum, int &count, const QVector<float> &embedding)
+{
+    if (embedding.isEmpty() || (!sum.isEmpty() && sum.size() != embedding.size())) {
+        return false;
+    }
+    const double norm = validEmbeddingNorm(embedding);
+    if (!(norm > 0.0)) {
         return false;
     }
     if (sum.isEmpty()) {
-        sum.resize(embedding.size());
-    }
-    if (sum.size() != embedding.size()) {
-        return false;
+        sum.resize(embedding.size(), 0.0);
     }
     for (qsizetype i = 0; i < embedding.size(); ++i) {
-        sum[i] += static_cast<double>(embedding.at(i));
+        sum[i] += static_cast<double>(embedding.at(i)) / norm;
     }
     ++count;
     return true;
@@ -403,14 +441,18 @@ QVector<float> normalizedMean(const QVector<double> &sum, int count)
         norm += mean * mean;
     }
     norm = std::sqrt(norm);
-    if (norm <= 0.0 || !std::isfinite(norm)) {
+    if (!(norm > kMinimumAudioCentroidNorm) || !std::isfinite(norm)) {
         return {};
     }
 
     QVector<float> centroid;
     centroid.reserve(sum.size());
     for (double value : sum) {
-        centroid.push_back(static_cast<float>((value / static_cast<double>(count)) / norm));
+        const float component = static_cast<float>((value / static_cast<double>(count)) / norm);
+        if (!std::isfinite(component)) {
+            return {};
+        }
+        centroid.push_back(component);
     }
     return centroid;
 }
@@ -419,19 +461,18 @@ bool addWeightedEmbedding(QVector<double> &sum, double &weightSum,
                           const QVector<float> &embedding, double weight)
 {
     if (embedding.isEmpty() || weight <= 0.0 || !std::isfinite(weight)
-        || !std::all_of(embedding.cbegin(), embedding.cend(), [](float value) {
-               return std::isfinite(value);
-           })) {
+        || (!sum.isEmpty() && sum.size() != embedding.size())) {
+        return false;
+    }
+    const double norm = validEmbeddingNorm(embedding);
+    if (!(norm > 0.0)) {
         return false;
     }
     if (sum.isEmpty()) {
-        sum.resize(embedding.size());
-    }
-    if (sum.size() != embedding.size()) {
-        return false;
+        sum.resize(embedding.size(), 0.0);
     }
     for (qsizetype i = 0; i < embedding.size(); ++i) {
-        sum[i] += static_cast<double>(embedding.at(i)) * weight;
+        sum[i] += (static_cast<double>(embedding.at(i)) / norm) * weight;
     }
     weightSum += weight;
     return true;
@@ -448,14 +489,18 @@ QVector<float> normalizedWeightedMean(const QVector<double> &sum, double weightS
         norm += mean * mean;
     }
     norm = std::sqrt(norm);
-    if (norm <= 0.0 || !std::isfinite(norm)) {
+    if (!(norm > kMinimumAudioCentroidNorm) || !std::isfinite(norm)) {
         return {};
     }
 
     QVector<float> centroid;
     centroid.reserve(sum.size());
     for (double value : sum) {
-        centroid.push_back(static_cast<float>((value / weightSum) / norm));
+        const float component = static_cast<float>((value / weightSum) / norm);
+        if (!std::isfinite(component)) {
+            return {};
+        }
+        centroid.push_back(component);
     }
     return centroid;
 }
@@ -624,7 +669,9 @@ QVector<float> RadioSession::rollingAudioCentroid() const
 {
     QVector<double> sum;
     int count = 0;
-    addEmbedding(sum, count, m_embeddingsByGroup.value(m_seed.contentGroupId));
+    if (const QVector<float> *seedEmbedding = candidateEmbedding(m_seed, m_embeddingsByGroup)) {
+        addEmbedding(sum, count, *seedEmbedding);
+    }
     for (qint64 groupId : m_playedContentGroups) {
         addEmbedding(sum, count, m_embeddingsByGroup.value(groupId));
     }
@@ -762,11 +809,8 @@ TrackScorer::SeedContext RadioSession::movingContext(const TrackScorer::Candidat
             energySum += weight * candidate.energy;
             energyWeightSum += weight;
         }
-        if (candidate.contentGroupId >= 0) {
-            const auto it = m_embeddingsByGroup.constFind(candidate.contentGroupId);
-            if (it != m_embeddingsByGroup.constEnd()) {
-                addWeightedEmbedding(audioSum, audioWeightSum, it.value(), weight);
-            }
+        if (const QVector<float> *embedding = candidateEmbedding(candidate, m_embeddingsByGroup)) {
+            addWeightedEmbedding(audioSum, audioWeightSum, *embedding, weight);
         }
     };
 
@@ -846,7 +890,9 @@ TrackScorer::SeedContext RadioSession::permanentMultiContext(const TrackScorer::
 
     QVector<double> audioSum;
     int audioCount = 0;
-    addEmbedding(audioSum, audioCount, m_embeddingsByGroup.value(base.contentGroupId));
+    if (const QVector<float> *baseEmbedding = candidateEmbedding(base, m_embeddingsByGroup)) {
+        addEmbedding(audioSum, audioCount, *baseEmbedding);
+    }
     for (qint64 groupId : m_playedContentGroups) {
         addEmbedding(audioSum, audioCount, m_embeddingsByGroup.value(groupId));
     }

@@ -881,12 +881,25 @@ QVector<float> FeatureStore::embeddingForGroup(qint64 groupId) const
         return {};
     }
 
+    if (m_schemaVersion >= 5) {
+        const auto generation = activeSemanticGeneration();
+        if (!generation.valid()) {
+            return {};
+        }
+        SqlUtil::Query query(m_db);
+        query.prepare(QStringLiteral(
+            "SELECT dim, vector FROM embeddings WHERE content_group_id = ? AND generation_id = ? AND dim = ?"));
+        query.addBindValue(groupId);
+        query.addBindValue(generation.id);
+        query.addBindValue(generation.vectorDimension);
+        if (!query.exec() || !query.next()) {
+            return {};
+        }
+        return embeddingFromBlob(query.value(1).toByteArray(), query.value(0).toInt());
+    }
+
     SqlUtil::Query query(m_db);
-    query.prepare(m_schemaVersion >= 5
-        ? QStringLiteral(
-              "SELECT e.dim, e.vector FROM embeddings e JOIN semantic_generations g"
-              " ON g.id = e.generation_id AND g.active <> 0 WHERE e.content_group_id = ?")
-        : QStringLiteral("SELECT dim, vector FROM embeddings WHERE content_group_id = ?"));
+    query.prepare(QStringLiteral("SELECT dim, vector FROM embeddings WHERE content_group_id = ?"));
     query.addBindValue(groupId);
     if (!query.exec() || !query.next()) {
         return {};
@@ -924,9 +937,18 @@ QHash<qint64, QVector<float>> FeatureStore::readEmbeddings(const QList<qint64> &
         return rows;
     }
 
-    const auto generation = m_selected ? activeSemanticGeneration() : SemanticGeneration{};
-    if (m_selected && (m_selected->byGroup.isEmpty() || !generation.valid()
-        || !hasTable(m_db, QStringLiteral("analysis_embedding_sources")))) return rows;
+    const auto generation = m_schemaVersion >= 5 ? activeSemanticGeneration() : SemanticGeneration{};
+    if (m_schemaVersion >= 5 && !generation.valid()) {
+        return rows;
+    }
+    if (m_selected && (m_selected->byGroup.isEmpty()
+        || !hasTable(m_db, QStringLiteral("analysis_embedding_sources")))) {
+        return rows;
+    }
+
+    QString seenLegacyModel;
+    QString seenLegacyVersion;
+    bool hasSeenLegacyMetadata = false;
     for (qsizetype start = 0; start < groupIds.size(); start += kMaxSqlBindings) {
         const qsizetype count = std::min(kMaxSqlBindings, groupIds.size() - start);
         SqlUtil::Query query(m_db);
@@ -937,19 +959,19 @@ QHash<qint64, QVector<float>> FeatureStore::readEmbeddings(const QList<qint64> &
                 " AND original.generation_id = e.generation_id"
                 " WHERE e.generation_id = ? AND e.dim = ? AND e.content_group_id IN (%2)"
                 " AND ((original.path = rep.path AND original.file_version = source.file_version)"
-                " OR original.content_key = source.content_key)")
+                " OR (original.content_key IS NOT NULL AND original.content_key <> ''"
+                " AND original.content_key = source.content_key))")
                 .arg(representativeJoin(QStringLiteral("e.content_group_id")), placeholders(count))
             : m_schemaVersion >= 5
             ? QStringLiteral(
                   "SELECT e.content_group_id, e.dim, e.vector FROM embeddings e"
-                  " JOIN semantic_generations g ON g.id = e.generation_id AND g.active <> 0"
-                  " WHERE e.content_group_id IN (%1)")
+                  " WHERE e.generation_id = ? AND e.dim = ? AND e.content_group_id IN (%1)")
                   .arg(placeholders(count))
             : QStringLiteral(
-                  "SELECT content_group_id, dim, vector FROM embeddings "
+                  "SELECT content_group_id, dim, vector, model, version FROM embeddings "
                   "WHERE content_group_id IN (%1)")
                   .arg(placeholders(count)));
-        if (m_selected) {
+        if (m_schemaVersion >= 5) {
             query.addBindValue(generation.id);
             query.addBindValue(generation.vectorDimension);
         }
@@ -962,6 +984,17 @@ QHash<qint64, QVector<float>> FeatureStore::readEmbeddings(const QList<qint64> &
         while (query.next()) {
             const auto group = query.value(0).toLongLong();
             if (m_selected && pathsInGroup(group).isEmpty()) continue;
+            if (!m_selected && m_schemaVersion < 5) {
+                const QString model = query.value(3).toString();
+                const QString version = query.value(4).toString();
+                if (!hasSeenLegacyMetadata) {
+                    seenLegacyModel = model;
+                    seenLegacyVersion = version;
+                    hasSeenLegacyMetadata = true;
+                } else if (model != seenLegacyModel || version != seenLegacyVersion) {
+                    return {};
+                }
+            }
             QVector<float> embedding = embeddingFromBlob(query.value(2).toByteArray(), query.value(1).toInt());
             if (!embedding.isEmpty()) {
                 rows.insert(group, std::move(embedding));
@@ -1165,9 +1198,12 @@ FeatureStore::SemanticGeneration FeatureStore::activeSemanticGeneration() const
     generation.checkpointSha256 = query.value(3).toString();
     generation.featureRevision = query.value(4).toString();
     generation.vectorDimension = query.value(5).toInt();
+    if (query.next()) {
+        return {};
+    }
     if (m_selected) {
         static const QRegularExpression digest(QStringLiteral("\\A[0-9a-f]{64}\\z"));
-        if (query.next() || generation.capability.isEmpty() || generation.model.isEmpty()
+        if (generation.capability.isEmpty() || generation.model.isEmpty()
             || generation.featureRevision.isEmpty() || generation.featureRevision == QLatin1String("unknown")
             || !digest.match(generation.checkpointSha256).hasMatch()) return {};
     }

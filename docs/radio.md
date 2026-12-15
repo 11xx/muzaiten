@@ -10,7 +10,16 @@ history. There is no cloud, no account, and nothing leaves your machine.
   or `muzaiten start-radio <path>`. The seed's genres, era, and sound set
   the session's initial direction.
 - **Artist radio** from the artist sidebar's context menu or
-  `Radio > Start artist radio`.
+  `Radio > Start artist radio`. Artist radio opens with the artist's
+  highest-rated and highest-affinity track and constructs a synthetic artist
+  seed from the artist's top canonical genres, median release year, and (when
+  compatible CLAP embeddings are available) an L2-normalized centroid averaged
+  over the unit embeddings of up to 8 distinct eligible analyzed audio groups
+  by that artist, favoring rated and high-affinity tracks while excluding
+  `Never play on radio` tracks and duplicate copies. When zero compatible
+  analyzed groups qualify, the artist seed falls back to genre and era scoring.
+  Newly started and restored artist sessions derive the same seed context
+  without excluding the artist's remaining songs from future picks.
 - **Radio shuffle** is the ambient variant: the shuffle button cycles to a
   taste-aware mode that uses the radio engine for library pulls without a
   visible session. It starts its rolling mood from the current library track,
