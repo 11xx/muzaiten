@@ -2661,6 +2661,7 @@ static uint32_t dlg_emit_playlist_action(mzt_ui *ui, const mzt_ipc_state *ipc, u
 }
 
 #include "ui_playlist_edit.inc"
+#include "ui_radio_editors.inc"
 
 void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) {
     if (ui == NULL || ui->dlg.active == MZT_DLG_NONE) return;
@@ -3676,216 +3677,13 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         break;
     }
 
-    case MZT_DLG_ARTWORK_CACHE: {
-        allow_body_scroll = false;
-        const mzt_artwork_cache_info *ac = ipc != NULL ? &ipc->artwork_cache : NULL;
-        int64_t disk_mib = ac != NULL ? (ac->disk_bytes / (1024LL * 1024LL)) : 0;
-        int64_t rec_mib = (ac != NULL && ac->recommended_budget_bytes > 0)
-            ? (ac->recommended_budget_bytes / (1024LL * 1024LL)) : 512;
-        int album_cnt = (ipc != NULL && ipc->lib_album_total > 0) ? ipc->lib_album_total
-                      : (ui->catalog.album_count > 0 ? ui->catalog.album_count : 248);
-
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 128.0f, "In use:",
-                        mzt_arena_printf(ui, "%d covers, %lld MiB on disk",
-                                         ac != NULL ? ac->entry_count : 0, (long long)disk_mib), bclip);
-        y += 22.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 128.0f, "Albums in library:",
-                        mzt_arena_printf(ui, "%d", album_cnt), bclip);
-        y += 22.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 128.0f, "Recommended:",
-                        mzt_arena_printf(ui, "%lld MiB", (long long)rec_mib), bclip);
-        y += 26.0f;
-
-        float desc_h = 0.0f;
-        dlg_emit_wrapped_2lines(
-            ui, elem++, bx, y, bw,
-            mzt_arena_printf(ui, "Holds every album in your library at the album grid's current cover size (%d px), plus art for the 64 albums played most recently.",
-                             ui->layout.albums_art_size > 0 ? ui->layout.albums_art_size : 176),
-            STYLE_SMALL, th->text_primary, 17.0f, bclip, &desc_h);
-        y += desc_h + 10.0f;
-
-        /* Budget stepper (Auto or Fixed >= 64 MiB) + [Use Auto] */
-        gishur_box blbl = {bx, y, 124.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem++, &blbl, "Budget:", STYLE_SMALL, th->text_primary, false, false, bclip);
-        float rec_btn_w = 132.0f;
-        gishur_box bstp = {bx + 128.0f, y, bw - 128.0f - rec_btn_w - 8.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
-        const char *bval = d->art_budget_mib > 0 ? mzt_arena_printf(ui, "%d MiB", d->art_budget_mib) : "Auto";
-        dlg_emit_compact_stepper(ui, elem++, &bstp, bval, true, bclip, DACT_ART_BUDGET_DEC, DACT_ART_BUDGET_INC, 0, true);
-        gishur_box brec = {bx + bw - rec_btn_w, y, rec_btn_w, 28.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn_ex(ui, elem++, &brec, "Use Auto", false, false, d->art_budget_mib > 0,
-                        bclip, DACT_ART_BUDGET_RECOMMENDED, 0, 0, true);
-        y += 34.0f;
-
-        gishur_box fnote = {bx, y, bw, 18.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem++, &fnote,
-                      d->art_budget_mib > 0
-                          ? "Fixed budget (minimum 64 MiB); stays at this size as your library changes."
-                          : "Automatic budget; follows the recommendation as your library changes.",
-                      STYLE_SMALL, th->text_secondary, false, false, bclip);
-        y += 24.0f;
-
-        if (d->art_budget_mib > 0 && d->art_budget_mib < (int)rec_mib) {
-            gishur_box wbadge = {bx, y + 2.0f, 18.0f, 18.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_fill(ui, elem, &wbadge, 3.0f, th->status_warn, bclip);
-            mzt_emit_text(ui, elem++, &wbadge, "!", STYLE_SMALL_BOLD, MZT_RGBA(255, 255, 255, 255), true, false, bclip);
-            float wh = 0.0f;
-            dlg_emit_wrapped_2lines(
-                ui, elem++, bx + 24.0f, y, bw - 24.0f,
-                "This is below the recommendation. Covers that do not fit are regenerated while scrolling.",
-                STYLE_SMALL, th->text_primary, 17.0f, bclip, &wh);
-            y += wh + 4.0f;
-        }
+    case MZT_DLG_ARTWORK_CACHE:
+        y = rdlg_emit_artwork_cache(ui, ipc, bx, y, bw, bclip, &elem);
         break;
-    }
 
-    case MZT_DLG_RADIO_CUSTOM: {
-        /* Top profile combo + Start/Stop */
-        const char *cur_prof = (ipc != NULL && ipc->radio_cfg.active_profile[0]) ? ipc->radio_cfg.active_profile : "Balanced";
-        gishur_box plbl = {bx, y, 54.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem++, &plbl, "Profile:", STYLE_SMALL, th->text_primary, false, false, bclip);
-        gishur_box pcmb = {bx + 58.0f, y, 180.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_combo(ui, elem++, &pcmb, DCOMBO_RADIO_PROFILE, cur_prof,
-                       ipc != NULL && ipc->radio_cfg.profile_count > 0U, bclip, DACT_RADIO_PROF_SEL, 0, true);
-        if (ipc != NULL && ipc->radio_active) {
-            gishur_box bst = {bx + bw - 92.0f, y, 92.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_btn(ui, elem++, &bst, "Stop radio", false, false, bclip, DACT_RADIO_STOP, 0, 0, true);
-            gishur_box brf = {bx + bw - 176.0f, y, 78.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_btn(ui, elem++, &brf, "Refresh", false, false, bclip, DACT_RADIO_REFRESH, 0, 0, true);
-        } else {
-            gishur_box bgo = {bx + bw - 96.0f, y, 96.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_btn(ui, elem++, &bgo, "Start radio", false, false, bclip, DACT_RADIO_START, 0, 0, true);
-        }
-        y += 36.0f;
-
-        const mzt_json *profile_state = workflow_data(ipc, MZT_WORKFLOW_RADIO_PROFILE);
-        const mzt_json *profile = current_radio_workflow_profile(profile_state);
-        const bool profile_ready = profile != NULL && workflow_button_ready(ipc);
-        const gishur_box name = playlist_box(bx, y, bw, 26.0f);
-        dlg_emit_input_field(ui, elem++, &name, 0, "Name for new, duplicate, or renamed profile", bclip);
-        y += 32.0f;
-        const char *const profile_actions[] = {"Create", "Duplicate", "Rename", "Delete...", "Reset weights"};
-        const float button_width = (bw - 24.0f) / 5.0f;
-        for (int i = 0; i < 5; ++i) {
-            gishur_box button = playlist_box(bx + (button_width + 6.0f) * (float)i, y, button_width, 26.0f);
-            dlg_emit_btn_ex(ui, elem++, &button, i == 3 && d->radio_delete_pending ? "Confirm delete" : profile_actions[i],
-                false, false, profile_ready && (i != 3 || mzt_json_len(mzt_json_get(profile_state, "profiles")) > 1U),
-                bclip, DACT_RADIO_PROFILE_ACTION, i, 0, true);
-        }
-        y += 36.0f;
-
-        const gishur_box path = playlist_box(bx, y, bw, 26.0f);
-        dlg_emit_input_field(ui, elem++, &path, 1, "Absolute path to a radio profile JSON file", bclip);
-        y += 32.0f;
-        const char *const file_labels[] = {"Browse import...", "Import", "Choose export...", "Export"};
-        const float file_width = (bw - 18.0f) / 4.0f;
-        for (int i = 0; i < 4; ++i) {
-            gishur_box btn = playlist_box(bx + (file_width + 6.0f) * (float)i, y, file_width, 26.0f);
-            dlg_emit_btn_ex(ui, elem++, &btn, file_labels[i], false, false, profile_ready,
-                bclip, i % 2 == 0 ? DACT_PICK_PATH : DACT_RADIO_PROFILE_ACTION,
-                i % 2 == 0 ? 1 : i == 1 ? 5 : 6,
-                i == 0 ? MZT_PICKER_RADIO_IMPORT : MZT_PICKER_RADIO_EXPORT, true);
-        }
-        y += 36.0f;
-
-        dlg_emit_section_hdr(ui, elem++, bx, y, bw, "Track scoring weights", bclip);
-        y += 24.0f;
-        const mzt_json *specs = mzt_json_get(profile_state, "weight_specs");
-        const mzt_json *weights = mzt_json_get(profile, "weights");
-        for (size_t i = 0; i < mzt_json_len(specs); ++i) {
-            const mzt_json *spec = mzt_json_at(specs, i);
-            const double value = mzt_json_num(mzt_json_get(weights, workflow_text(spec, "key")), 0.0);
-            const gishur_box edit = playlist_box(bx, y, bw - 140.0f, 26.0f);
-            dlg_emit_btn_ex(ui, elem++, &edit, workflow_text(spec, "label"), false, d->workflow_row == (int)i,
-                profile_ready, bclip, DACT_RADIO_WEIGHT_SELECT, (int)i, 0, true);
-            const gishur_box stepper = playlist_box(bx + bw - 132.0f, y, 132.0f, 26.0f);
-            dlg_emit_compact_stepper(ui, elem++, &stepper, mzt_arena_printf(ui, "%.4g", value), profile_ready,
-                bclip, DACT_RADIO_WEIGHT, DACT_RADIO_WEIGHT, (int)i, true);
-            y += 31.0f;
-            if (d->workflow_row == (int)i) {
-                const gishur_box input = playlist_box(bx, y, bw - 110.0f, 26.0f);
-                const gishur_box save = playlist_box(bx + bw - 104.0f, y, 104.0f, 26.0f);
-                dlg_emit_input_field(ui, elem++, &input, 2, "Scoring weight", bclip);
-                dlg_emit_btn_ex(ui, elem++, &save, "Set weight", true, false, profile_ready,
-                    bclip, DACT_RADIO_WEIGHT, (int)i, 0, true);
-                y += 31.0f;
-            }
-        }
-
-        const mzt_json *decay = mzt_json_get(profile, "session_decay");
-        const bool exponential = strcmp(workflow_text(decay, "curve"), "exponential") == 0;
-        dlg_emit_section_hdr(ui, elem++, bx, y, bw, "Session decay", bclip);
-        y += 24.0f;
-        dlg_emit_stepper_row(ui, elem++, bx, y, bw, "Start after track",
-            mzt_arena_printf(ui, "%" PRId64, mzt_json_i64(mzt_json_get(decay, "start_after"), 5)),
-            bclip, DACT_RADIO_DECAY, DACT_RADIO_DECAY, 0);
-        y += 31.0f;
-        gishur_box curve = playlist_box(bx, y, bw, 26.0f);
-        dlg_emit_btn_ex(ui, elem++, &curve, exponential ? "Curve: Exponential" : "Curve: Linear",
-                        false, false, profile_ready, bclip, DACT_RADIO_DECAY, 1, 0, true);
-        y += 31.0f;
-        dlg_emit_stepper_row(ui, elem++, bx, y, bw, "Novelty floor",
-            mzt_arena_printf(ui, "%.2f", mzt_json_num(mzt_json_get(decay, "novelty_floor"), 0.1)),
-            bclip, DACT_RADIO_DECAY, DACT_RADIO_DECAY, 2);
-        y += 31.0f;
-        dlg_emit_stepper_row(ui, elem++, bx, y, bw, "Rating floor",
-            mzt_arena_printf(ui, "%.2f", mzt_json_num(mzt_json_get(decay, "rating_floor"), 0.2)),
-            bclip, DACT_RADIO_DECAY, DACT_RADIO_DECAY, 3);
-        y += 31.0f;
-        /* Bordered Scoring & Session Tuning card */
-        float gcard_h = 224.0f;
-        gishur_box gc = {bx, y, bw, gcard_h, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_fill(ui, elem, &gc, 5.0f, th->surface_content, bclip);
-        mzt_emit_border(ui, elem++, &gc, 5.0f, 1.0f, th->btn_border, bclip);
-
-        float gx = bx + 12.0f;
-        float gw = bw - 24.0f;
-        float gy = y + 10.0f;
-        dlg_emit_section_hdr(ui, elem++, gx, gy, gw, "Scoring weights & Session tuning", bclip);
-        gy += 26.0f;
-
-        dlg_emit_stepper_row(ui, elem++, gx, gy, gw, "Exploration (0 to 100%)",
-                             mzt_arena_printf(ui, "%d%%", d->radio_exploration), bclip,
-                             DACT_RADIO_EXPL_DEC, DACT_RADIO_EXPL_INC, 0);
-        gy += 30.0f;
-        mzt_emit_fill_xywh(ui, elem, gx, gy, gw, 5.0f, 2.5f, th->slider_trough, bclip);
-        mzt_emit_fill_xywh(ui, elem++, gx, gy, gw * ((float)d->radio_exploration / 100.0f), 5.0f, 2.5f, th->accent, bclip);
-        gy += 16.0f;
-
-        dlg_emit_stepper_row(ui, elem++, gx, gy, gw, "Batch size (tracks added per refill)",
-                             mzt_arena_printf(ui, "%d tracks", d->radio_batch_size), bclip,
-                             DACT_RADIO_BATCH_DEC, DACT_RADIO_BATCH_INC, 0);
-        gy += 34.0f;
-
-        dlg_emit_stepper_row(ui, elem++, gx, gy, gw, "Refill threshold (remaining tracks)",
-                             mzt_arena_printf(ui, "%d tracks", d->radio_refill_threshold), bclip,
-                             DACT_RADIO_REFILL_DEC, DACT_RADIO_REFILL_INC, 0);
-        gy += 34.0f;
-
-        gishur_box albl = {gx, gy, gw - 166.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        gishur_box acmb = {gx + gw - 160.0f, gy, 160.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem++, &albl, "Anchor mode", STYLE_SMALL, th->text_primary, false, false, bclip);
-        dlg_emit_combo(ui, elem++, &acmb, DCOMBO_RADIO_ANCHOR, ANCHOR_LABELS[d->radio_anchor_idx % 4],
-                       true, bclip, DACT_RADIO_ANCHOR_SEL, 0, true);
-        gy += 34.0f;
-
-        gishur_box adv_chk = {gx, gy, gw, 24.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_adwaita_checkbox_row(ui, elem++, &adv_chk, "Adventurous picks (prefer deeper catalog cuts)",
-                                      d->radio_adventurous,
-                                      !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &adv_chk), bclip);
-        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &adv_chk, DACT_RADIO_ADVENTUROUS, 0, 0,
-                "Adventurous picks", d->radio_adventurous, true);
-
-        y += gcard_h + 10.0f;
-        dlg_emit_stepper_row(ui, elem++, bx, y, bw, "Library shuffle",
-                             mzt_arena_printf(ui, "%d%%", d->library_shuffle_percent), bclip,
-                             DACT_LIBRARY_SHUFFLE_DEC, DACT_LIBRARY_SHUFFLE_INC, 0);
-        y += 32.0f;
-        dlg_emit_stepper_row(ui, elem++, bx, y, bw, "Radio shuffle",
-                             mzt_arena_printf(ui, "%d%%", d->radio_shuffle_percent), bclip,
-                             DACT_RADIO_SHUFFLE_DEC, DACT_RADIO_SHUFFLE_INC, 0);
-        y += 32.0f;
+    case MZT_DLG_RADIO_CUSTOM:
+        y = rdlg_emit_radio_custom(ui, ipc, bx, y, bw, bclip, &elem);
         break;
-    }
 
     case MZT_DLG_TASTE_PROFILE: {
         const mzt_taste_profile *tp = ipc != NULL ? &ipc->taste_profile : NULL;
@@ -4222,86 +4020,9 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         break;
     }
 
-    case MZT_DLG_AUDIO_ANALYSIS: {
-        const mzt_analysis_status *as = ipc != NULL ? &ipc->analysis_status : NULL;
-        const bool loaded = as != NULL && as->loaded;
-        const char *status = !loaded ? "Loading..." : as->message[0] ? as->message : as->available ? "Ready" : "Unavailable";
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 132.0f, "Status", status, bclip); y += 22.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 132.0f, "Provider",
-                        loaded && as->provider[0] ? as->provider : "-", bclip); y += 22.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 132.0f, "Phase",
-                        loaded && as->phase[0] ? as->phase : (loaded && as->running ? "Running" : "Idle"), bclip); y += 22.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 132.0f, "Elapsed",
-                        loaded ? mzt_arena_printf(ui, "%.0f s", as->elapsed_secs) : "-", bclip); y += 22.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 132.0f, "Progress", loaded ?
-                        mzt_arena_printf(ui, "%d / %d tracks (%d pending, %d failed)",
-                                         as->analyzed, as->total, as->pending, as->failed) : "-", bclip); y += 24.0f;
-        float progress = loaded ? (float)fmin(fmax(as->progress, 0.0), 1.0) : 0.0f;
-        mzt_emit_fill_xywh(ui, elem, bx, y, bw, 8.0f, 4.0f, th->slider_trough, bclip);
-        mzt_emit_fill_xywh(ui, elem++, bx, y, bw * progress, 8.0f, 4.0f, th->accent, bclip);
-        y += 16.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 132.0f, "Embedding model",
-                        loaded && as->embedding_model[0] ? as->embedding_model : "-", bclip); y += 22.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 132.0f, "Embedded groups",
-                        loaded ? mzt_arena_printf(ui, "%d", as->embedded_groups) : "-", bclip); y += 22.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 132.0f, "DSP version", loaded ?
-                        mzt_arena_printf(ui, "%s (expected %s)", as->dsp_version[0] ? as->dsp_version : "-",
-                                         as->expected_dsp_version[0] ? as->expected_dsp_version : "-") : "-", bclip); y += 22.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 132.0f, "Index maintenance",
-                        !loaded ? "-" : as->index_maintenance_running ? "Running" : "Idle", bclip);
-        y += 30.0f;
-        gishur_box label = {bx, y, 132.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        gishur_box power = {bx + 132.0f, y, bw - 132.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem++, &label, "Analysis power", STYLE_SMALL, th->text_primary, false, false, bclip);
-        dlg_emit_combo(ui, elem++, &power, DCOMBO_ANALYSIS_POWER, ANALYSIS_POWERS[d->analysis_power],
-                       true, bclip, DACT_ANALYSIS_POWER, 0, true);
-        y += 28.0f;
-        const mzt_json *semantic = workflow_data(ipc, MZT_WORKFLOW_SEMANTIC_CONFIG);
-        const mzt_json *provider = workflow_data(ipc, MZT_WORKFLOW_SEMANTIC_PROVIDER);
-        const bool enabled = mzt_json_bool(mzt_json_get(semantic, "enabled"), false);
-        const gishur_box toggle = playlist_box(bx, y, bw, 24.0f);
-        mzt_emit_adwaita_checkbox_row(ui, elem++, &toggle, "Generate semantic/audio-similarity features", enabled,
-                                      mzt_point_in_box(ui->mouse_x, ui->mouse_y, &toggle), bclip);
-        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &toggle, DACT_SEMANTIC_ENABLE, 0, 0,
-                "Generate semantic/audio-similarity features", enabled, semantic != NULL);
-        y += 30.0f;
-        const gishur_box path = playlist_box(bx, y, bw - 130.0f, 26.0f);
-        const gishur_box setup = playlist_box(bx + bw - 124.0f, y, 124.0f, 26.0f);
-        dlg_emit_input_field(ui, elem++, &path, 0, "Semantic provider executable path", bclip);
-        dlg_emit_btn(ui, elem++, &setup, "Set provider", false, false, bclip, DACT_SEMANTIC_PROVIDER, 0, 0, true);
-        y += 32.0f;
-        const gishur_box check = playlist_box(bx, y, 136.0f, 26.0f);
-        dlg_emit_btn(ui, elem++, &check, "Check provider", false, false, bclip, DACT_SEMANTIC_PROVIDER, 1, 0, true);
-        y += 32.0f;
-        const char *notice = workflow_text(provider, "error");
-        if (!notice[0]) notice = workflow_text(semantic, "model_notice");
-        if (notice[0]) {
-            float lines = 0.0f;
-            dlg_emit_wrapped_2lines(ui, elem++, bx, y, bw, notice, STYLE_SMALL, th->text_secondary, 18.0f, bclip, &lines);
-            y += lines + 6.0f;
-        }
-        const mzt_json *model = mzt_json_get(mzt_json_get(provider, "provider"), "model");
-        if (model != NULL && workflow_text(model, "source")[0]) {
-            const double size = mzt_json_num(mzt_json_get(model, "approximate_bytes"), 0.0) / 1000000.0;
-            dlg_emit_kv_row(ui, elem++, bx, y, bw, 104.0f, "Model source", workflow_text(model, "source"), bclip); y += 22.0f;
-            dlg_emit_kv_row(ui, elem++, bx, y, bw, 104.0f, "License", workflow_text(model, "license"), bclip); y += 22.0f;
-            dlg_emit_kv_row(ui, elem++, bx, y, bw, 104.0f, "SHA-256", workflow_text(model, "sha256"), bclip); y += 22.0f;
-            dlg_emit_kv_row(ui, elem++, bx, y, bw, 104.0f, "Cache location", workflow_text(model, "cache_path"), bclip); y += 22.0f;
-            gishur_box full = playlist_box(bx, y, 232.0f, 26.0f);
-            gishur_box audio = playlist_box(bx + 238.0f, y, 172.0f, 26.0f);
-            const bool running = mzt_json_bool(mzt_json_get(semantic, "model_running"), false) ||
-                mzt_json_bool(mzt_json_get(provider, "model_running"), false);
-            dlg_emit_btn_ex(ui, elem++, &full, mzt_arena_printf(ui, "Download model (%.0f MB)", size),
-                true, false, !running && workflow_button_ready(ipc), bclip, DACT_SEMANTIC_PROVIDER, 2, 0, true);
-            const double audio_size = mzt_json_num(mzt_json_get(model, "audio_component_approximate_bytes"), 0.0) / 1000000.0;
-            if (audio_size > 0.0) {
-                dlg_emit_btn_ex(ui, elem++, &audio, mzt_arena_printf(ui, "Audio only (%.0f MB)", audio_size),
-                    false, false, !running && workflow_button_ready(ipc), bclip, DACT_SEMANTIC_PROVIDER, 3, 0, true);
-            }
-            y += 32.0f;
-        }
+    case MZT_DLG_AUDIO_ANALYSIS:
+        y = rdlg_emit_audio_analysis(ui, ipc, bx, y, bw, bclip, &elem);
         break;
-    }
 
     case MZT_DLG_SEMANTIC_SEARCH: {
         allow_body_scroll = false;
@@ -4863,186 +4584,9 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         y = hint.y + 20.0f;
         break;
     }
-    case MZT_DLG_TRACK_INFO_CFG: {
-        allow_body_scroll = false;
-        static const char *const TI_FIELD_LABELS[6] = {"Title", "Artist", "Album", "Year", "Format", "File"};
-        int align_idx = 0;
-        for (int i = 0; i < 3; ++i) {
-            if (strcasecmp(d->ti_align_draft, TI_ALIGN_KEYS[i]) == 0) align_idx = i;
-        }
-
-        /* Top compact controls bar: Alignment | Line spacing | Vertical | Overflow */
-        float tx = bx;
-        gishur_box l_al = {tx, y, 60.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem++, &l_al, "Alignment", STYLE_CAPTION, th->text_primary, false, false, bclip);
-        tx += 62.0f;
-        gishur_box c_al = {tx, y, 74.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_combo(ui, elem++, &c_al, DCOMBO_TI_ALIGN, TI_ALIGN_LABELS[align_idx], true, bclip, DACT_TI_ALIGN, 0, true);
-        tx += 80.0f;
-
-        gishur_box l_sp = {tx, y, 72.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem++, &l_sp, "Line spacing", STYLE_CAPTION, th->text_primary, false, false, bclip);
-        tx += 74.0f;
-        gishur_box s_sp = {tx, y, 92.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_compact_stepper(ui, elem++, &s_sp, mzt_arena_printf(ui, "%d px", d->ti_line_spacing_draft),
-                                 !d->ti_line_justify, bclip, DACT_TI_SPACING_DEC, DACT_TI_SPACING_INC, 0, true);
-        tx += 98.0f;
-
-        gishur_box l_vt = {tx, y, 46.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem++, &l_vt, "Vertical", STYLE_CAPTION, th->text_primary, false, false, bclip);
-        tx += 48.0f;
-        gishur_box c_vt = {tx, y, 72.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_combo(ui, elem++, &c_vt, DCOMBO_TI_VERT, TI_VERT_LABELS[d->ti_vert_idx % 3], !d->ti_line_justify, bclip, DACT_TI_VERT_SEL, 0, true);
-        tx += 78.0f;
-
-        gishur_box l_ov = {tx, y, 52.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem++, &l_ov, "Overflow", STYLE_CAPTION, th->text_primary, false, false, bclip);
-        tx += 54.0f;
-        float ov_w = (bx + bw) - tx;
-        if (ov_w < 68.0f) ov_w = 68.0f;
-        gishur_box c_ov = {tx, y, ov_w, 26.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_combo(ui, elem++, &c_ov, DCOMBO_TI_OVERFLOW, TI_OVERFLOW_LABELS[d->ti_overflow_scroll_draft ? 1 : 0],
-                       true, bclip, DACT_TI_OVERFLOW_SEL, 0, true);
-        y += 34.0f;
-
-        /* Table 1: Show | Field | Opacity | Size */
-        float t1_h = 152.0f;
-        gishur_box t1 = {bx, y, bw, t1_h, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_fill(ui, elem, &t1, 4.0f, th->surface_content, bclip);
-        mzt_emit_border(ui, elem++, &t1, 4.0f, 1.0f, th->btn_border, bclip);
-        uint16_t t1c = mzt_push_clip_intersect(ui, &t1, bclip);
-
-        float hdr_th = 22.0f;
-        float w_sh = 48.0f, w_op = 86.0f, w_sz = 72.0f;
-        float w_fld = bw - w_sh - w_op - w_sz;
-        mzt_emit_fill_xywh(ui, elem, bx, y, bw, hdr_th, 0.0f, th->table_header_bg, t1c);
-        mzt_emit_fill_xywh(ui, elem, bx, y + hdr_th - 1.0f, bw, 1.0f, 0.0f, th->hairline_dark, t1c);
-        gishur_box fh0 = {bx, y, w_sh, hdr_th, gishur_attach_idx_invalid(), 0U};
-        gishur_box fh1 = {bx + w_sh + 6.0f, y, w_fld - 12.0f, hdr_th, gishur_attach_idx_invalid(), 0U};
-        gishur_box fh2 = {bx + w_sh + w_fld, y, w_op, hdr_th, gishur_attach_idx_invalid(), 0U};
-        gishur_box fh3 = {bx + w_sh + w_fld + w_op, y, w_sz, hdr_th, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem, &fh0, "Show", STYLE_CAPTION, th->text_primary, true, false, t1c);
-        mzt_emit_text(ui, elem, &fh1, "Field", STYLE_CAPTION, th->text_primary, true, false, t1c);
-        mzt_emit_text(ui, elem, &fh2, "Opacity", STYLE_CAPTION, th->text_primary, true, false, t1c);
-        mzt_emit_text(ui, elem++, &fh3, "Size", STYLE_CAPTION, th->text_primary, true, false, t1c);
-
-        if (d->ti_selected_field < 0 || d->ti_selected_field > 5) d->ti_selected_field = 0;
-        float ry = y + hdr_th;
-        for (int pos = 0; pos < 6; ++pos) {
-            int fid = d->ti_field_order_draft[pos];
-            if (fid < 0 || fid > 5) fid = pos;
-            bool vis = d->ti_field_visible_draft[fid];
-            bool sel = (d->ti_selected_field == pos);
-            float rh = 21.0f;
-            gishur_box rb = {bx + 1.0f, ry, bw - 2.0f, rh, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_fill(ui, elem, &rb, 0.0f, sel ? th->row_selected : ((pos % 2 == 1) ? th->row_alt : th->surface_content), t1c);
-            mzt_emit_fill_xywh(ui, elem, bx, ry + rh - 1.0f, bw, 1.0f, 0.0f, th->border_subtle, t1c);
-            (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &rb, DACT_TI_FIELD_SELECT, pos, 0,
-                    TI_FIELD_LABELS[fid], sel, true);
-
-            gishur_box cb = {bx + 14.0f, ry, 20.0f, rh, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_adwaita_checkbox_row(ui, elem, &cb, "", vis, false, t1c);
-            (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &cb, DACT_TI_FIELD_TOGGLE, fid, 0,
-                    TI_FIELD_LABELS[fid], vis, true);
-
-            gishur_box fl = {bx + w_sh + 6.0f, ry, w_fld - 12.0f, rh, gishur_attach_idx_invalid(), 0U};
-            gishur_box ol = {bx + w_sh + w_fld + 6.0f, ry, w_op - 12.0f, rh, gishur_attach_idx_invalid(), 0U};
-            gishur_box sl = {bx + w_sh + w_fld + w_op + 6.0f, ry, w_sz - 12.0f, rh, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, elem, &fl, TI_FIELD_LABELS[fid], sel ? STYLE_SMALL_BOLD : STYLE_SMALL, vis ? th->text_primary : th->text_muted, false, false, t1c);
-            mzt_emit_text(ui, elem, &ol, mzt_arena_printf(ui, "%d%%", d->ti_field_opacity[fid]), STYLE_SMALL, th->text_secondary, true, false, t1c);
-            mzt_emit_text(ui, elem++, &sl, mzt_arena_printf(ui, "%+d", d->ti_field_size[fid]), STYLE_SMALL, th->text_secondary, true, false, t1c);
-            ry += rh;
-        }
-        y += t1_h + 6.0f;
-
-        int sel_fid = d->ti_field_order_draft[d->ti_selected_field];
-        if (sel_fid < 0 || sel_fid > 5) sel_fid = d->ti_selected_field;
-        gishur_box b_fu = {bx, y, 60.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-        gishur_box b_fd = {bx + 66.0f, y, 60.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn_ex(ui, elem++, &b_fu, "Up", false, false, d->ti_selected_field > 0, bclip, DACT_TI_FIELD_UP, d->ti_selected_field, 0, true);
-        dlg_emit_btn_ex(ui, elem++, &b_fd, "Down", false, false, d->ti_selected_field < 5, bclip, DACT_TI_FIELD_DOWN, d->ti_selected_field, 0, true);
-
-        float rx_ed = bx + 144.0f;
-        gishur_box lop = {rx_ed, y, 48.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem++, &lop, "Opacity", STYLE_CAPTION, th->text_primary, false, false, bclip);
-        gishur_box sop = {rx_ed + 52.0f, y, 92.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_compact_stepper(ui, elem++, &sop, mzt_arena_printf(ui, "%d%%", d->ti_field_opacity[sel_fid]),
-                                 true, bclip, DACT_TI_OPACITY_DEC, DACT_TI_OPACITY_INC, sel_fid, true);
-        gishur_box lsz = {rx_ed + 156.0f, y, 32.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem++, &lsz, "Size", STYLE_CAPTION, th->text_primary, false, false, bclip);
-        gishur_box ssz = {rx_ed + 190.0f, y, 82.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_compact_stepper(ui, elem++, &ssz, mzt_arena_printf(ui, "%+d", d->ti_field_size[sel_fid]),
-                                 true, bclip, DACT_TI_SIZE_DEC, DACT_TI_SIZE_INC, sel_fid, true);
-        y += 32.0f;
-
-        /* Table 2: Show | Metadata | When */
-        float t2_h = 26.0f * (float)(MZT_TI_META_COUNT + 1);
-        gishur_box t2 = {bx, y, bw, t2_h, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_fill(ui, elem, &t2, 4.0f, th->surface_content, bclip);
-        mzt_emit_border(ui, elem++, &t2, 4.0f, 1.0f, th->btn_border, bclip);
-        uint16_t t2c = mzt_push_clip_intersect(ui, &t2, bclip);
-
-        float w_when = 160.0f;
-        float w_meta = bw - w_sh - w_when;
-        mzt_emit_fill_xywh(ui, elem, bx, y, bw, hdr_th, 0.0f, th->table_header_bg, t2c);
-        mzt_emit_fill_xywh(ui, elem, bx, y + hdr_th - 1.0f, bw, 1.0f, 0.0f, th->hairline_dark, t2c);
-        gishur_box mh0 = {bx, y, w_sh, hdr_th, gishur_attach_idx_invalid(), 0U};
-        gishur_box mh1 = {bx + w_sh + 6.0f, y, w_meta - 12.0f, hdr_th, gishur_attach_idx_invalid(), 0U};
-        gishur_box mh2 = {bx + w_sh + w_meta, y, w_when, hdr_th, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem, &mh0, "Show", STYLE_CAPTION, th->text_primary, true, false, t2c);
-        mzt_emit_text(ui, elem, &mh1, "Metadata", STYLE_CAPTION, th->text_primary, true, false, t2c);
-        mzt_emit_text(ui, elem++, &mh2, "When", STYLE_CAPTION, th->text_primary, true, false, t2c);
-
-        ry = y + hdr_th;
-        for (int pos = 0; pos < MZT_TI_META_COUNT; ++pos) {
-            const int mi = d->ti_meta_order[pos];
-            float rh = 26.0f;
-            bool sel = (d->ti_selected_meta == pos);
-            gishur_box rb = {bx + 1.0f, ry, bw - 2.0f, rh, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_fill(ui, elem, &rb, 0.0f, sel ? th->row_selected : ((pos % 2 == 1) ? th->row_alt : th->surface_content), t2c);
-            mzt_emit_fill_xywh(ui, elem, bx, ry + rh - 1.0f, bw, 1.0f, 0.0f, th->border_subtle, t2c);
-            (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &rb, DACT_TI_META_SELECT, pos, 0,
-                    TI_META_LABELS[mi], sel, true);
-
-            gishur_box cb = {bx + 14.0f, ry + 2.0f, 20.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_adwaita_checkbox_row(ui, elem, &cb, "", d->ti_meta_visible[mi], false, t2c);
-            (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &cb, DACT_TI_META_TOGGLE, mi, 0,
-                    TI_META_LABELS[mi], d->ti_meta_visible[mi], true);
-
-            gishur_box ml = {bx + w_sh + 6.0f, ry, w_meta - 12.0f, rh, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, elem, &ml, TI_META_LABELS[mi], STYLE_SMALL, d->ti_meta_visible[mi] ? th->text_primary : th->text_muted, false, false, t2c);
-
-            gishur_box wc = {bx + w_sh + w_meta + 4.0f, ry + 2.0f, w_when - 10.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_combo(ui, elem++, &wc, DCOMBO_TI_META_WHEN_BASE + mi, TI_WHEN_LABELS[d->ti_meta_when[mi] % 3],
-                           d->ti_meta_visible[mi], t2c, DACT_TI_META_WHEN_SEL, mi, true);
-            ry += rh;
-        }
-        y += t2_h + 10.0f;
-
-        gishur_box up = playlist_box(bx, y, 80.0f, 26.0f);
-        gishur_box down = playlist_box(bx + 86.0f, y, 88.0f, 26.0f);
-        gishur_box mode = playlist_box(bx + 184.0f, y, 142.0f, 26.0f);
-        dlg_emit_btn_ex(ui, elem++, &up, "Move up", false, false, d->ti_selected_meta > 0,
-                        bclip, DACT_TI_META_MOVE, 0, -1, true);
-        dlg_emit_btn_ex(ui, elem++, &down, "Move down", false, false, d->ti_selected_meta + 1 < MZT_TI_META_COUNT,
-                        bclip, DACT_TI_META_MOVE, 0, 1, true);
-        dlg_emit_btn(ui, elem++, &mode, d->ti_line_justify ? "Spacing: Justify" : "Spacing: Fixed",
-                     false, false, bclip, DACT_TI_LINE_MODE, 0, 0, true);
-        y += 32.0f;
-
-        /* Bottom Separator & Item spacing row */
-        gishur_box lsep = {bx, y, 64.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem++, &lsep, "Separator", STYLE_SMALL, th->text_primary, false, false, bclip);
-        gishur_box csep = {bx + 68.0f, y, 108.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_input_field(ui, elem++, &csep, 0, "Enter separator", bclip);
-        gishur_box lis = {bx + 190.0f, y, 82.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem++, &lis, "Item spacing", STYLE_SMALL, th->text_primary, false, false, bclip);
-        gishur_box sis = {bx + 276.0f, y, 86.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_compact_stepper(ui, elem++, &sis, mzt_arena_printf(ui, "%d", d->ti_item_spacing),
-                                 true, bclip, DACT_TI_ITEM_SP_DEC, DACT_TI_ITEM_SP_INC, 0, true);
-        y += 32.0f;
+    case MZT_DLG_TRACK_INFO_CFG:
+        y = rdlg_emit_track_info(ui, bx, y, bw, bclip, &elem);
         break;
-    }
 
     case MZT_DLG_PLAYLIST_IMPORT:
         allow_body_scroll = false;
@@ -5255,55 +4799,9 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         break;
     }
 
-    case MZT_DLG_PLAYBACK_RESUME: {
-        allow_body_scroll = false;
-        const mzt_playback_resume *pr = ipc != NULL ? &ipc->playback_resume : NULL;
-        float ih = 0.0f;
-        dlg_emit_wrapped_2lines(
-            ui, elem++, bx, y + 2.0f, bw,
-            "Restore the saved position on restart. Service tracks wait for Play. Local files can resume playing.",
-            STYLE_SMALL, th->text_primary, 18.0f, bclip, &ih);
-        y += ih + 14.0f;
-
-        gishur_box c1 = {bx, y, bw, 24.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_adwaita_checkbox_row(ui, elem++, &c1, "Save current track position", d->resume_save_pos,
-                                      !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &c1), bclip);
-        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &c1, DACT_RESUME_TOGGLE_SAVE, 0, 0,
-                "Save current track position", d->resume_save_pos, true);
-        y += 28.0f;
-
-        gishur_box c2 = {bx, y, bw, 24.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_adwaita_checkbox_row(ui, elem++, &c2, "Restore playback state on startup", d->resume_restore_startup,
-                                      !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &c2), bclip);
-        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &c2, DACT_RESUME_TOGGLE_START, 0, 0,
-                "Restore playback state on startup", d->resume_restore_startup, true);
-        y += 30.0f;
-
-        for (int k = 0; k < 2; ++k) {
-            const gishur_box limit = playlist_box(bx, y, bw, 24.0f);
-            mzt_emit_adwaita_checkbox_row(ui, elem++, &limit, k == 0 ? "Unlimited saved queues" : "Unlimited saved radio queues",
-                                          d->resume_unlimited[k], mzt_point_in_box(ui->mouse_x, ui->mouse_y, &limit), bclip);
-            (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &limit, DACT_RESUME_UNLIMITED, k, 0,
-                    k ? "Unlimited saved radio queues" : "Unlimited saved queues", d->resume_unlimited[k], true);
-            y += 28.0f;
-            if (!d->resume_unlimited[k]) {
-                dlg_emit_stepper_row(ui, elem++, bx, y, bw, k == 0 ? "Saved queue limit" : "Saved radio queue limit",
-                    mzt_arena_printf(ui, "%d", d->resume_limits[k]), bclip, DACT_RESUME_LIMIT, DACT_RESUME_LIMIT, k);
-                y += 30.0f;
-            }
-        }
-
-        if (pr != NULL && pr->available) {
-            char pos_s[32] = "0:00", dur_s[32] = "0:00";
-            mzt_format_duration(pr->position_sec, pos_s);
-            mzt_format_duration(pr->duration_sec, dur_s);
-            gishur_box sb = {bx, y, bw, 20.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, elem++, &sb,
-                          mzt_arena_printf(ui, "Saved: %s (%s / %s)", pr->title, pos_s, dur_s),
-                          STYLE_CAPTION, th->text_secondary, false, false, bclip);
-        }
+    case MZT_DLG_PLAYBACK_RESUME:
+        y = rdlg_emit_playback_resume(ui, ipc, bx, y, bw, bclip, &elem);
         break;
-    }
 
     case MZT_DLG_SCROBBLE_CREDS: {
         bool lastfm = dlg_scrobble_is_lastfm(d);
@@ -5516,18 +5014,9 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         rx -= 74.0f;
         break;
     }
-    case MZT_DLG_PLAYBACK_RESUME: {
-        if (ipc != NULL && ipc->playback_resume.available) {
-            gishur_box bres = {lx, fy, 102.0f, fh, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_btn(ui, elem++, &bres, "Resume now", false, false, 0U, DACT_RESUME_APPLY, 0, 0, false);
-        }
-        gishur_box bcan = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcan, "Cancel");
-        rx -= 84.0f;
-        gishur_box bok = {rx - 74.0f, fy, 74.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &bok, "OK", true, false, 0U, DACT_RESUME_OK, 0, 0, false);
+    case MZT_DLG_PLAYBACK_RESUME:
+        rdlg_emit_resume_footer(ui, ipc, lx, &rx, fy, fh, &elem);
         break;
-    }
     case MZT_DLG_PANEL_ORDER: {
         gishur_box brst = {lx, fy, 72.0f, fh, gishur_attach_idx_invalid(), 0U};
         dlg_emit_btn(ui, elem++, &brst, "Reset", false, false, 0U, DACT_PANEL_RESET, 0, 0, false);
@@ -5545,17 +5034,9 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         dlg_emit_close_btn(ui, elem++, &bcls, "Close");
         break;
     }
-    case MZT_DLG_ARTWORK_CACHE: {
-        bool can_clear_art = (ipc != NULL && (ipc->artwork_cache.entry_count > 0 || ipc->artwork_cache.disk_bytes > 0));
-        gishur_box bclr = {lx, fy, 102.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn_ex(ui, elem++, &bclr, "Clear Cache", false, false, can_clear_art, 0U, DACT_ART_CLEAR, 0, 0, false);
-        gishur_box bcan = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcan, "Cancel");
-        rx -= 84.0f;
-        gishur_box bok = {rx - 74.0f, fy, 74.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &bok, "OK", true, false, 0U, DACT_ART_BUDGET_SAVE, 0, 0, false);
+    case MZT_DLG_ARTWORK_CACHE:
+        rdlg_emit_artwork_footer(ui, ipc, lx, &rx, fy, fh, &elem);
         break;
-    }
     case MZT_DLG_KEYBINDINGS: {
         static const char *const KB_SCOPES[7] = {
             "Navigation", "Queue", "Library", "File explorer", "Search", "Playlists", "Global"
@@ -5660,16 +5141,9 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         dlg_emit_btn(ui, elem++, &ok, "OK", true, false, 0U, DACT_PL_METADATA_OK, 0, 0, false);
         break;
     }
-    case MZT_DLG_TRACK_INFO_CFG: {
-        gishur_box brst = {lx, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &brst, "Reset", false, false, 0U, DACT_TI_RESET, 0, 0, false);
-        gishur_box bcan = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcan, "Cancel");
-        rx -= 84.0f;
-        gishur_box bok = {rx - 74.0f, fy, 74.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &bok, "OK", true, false, 0U, DACT_TI_OK, 0, 0, false);
+    case MZT_DLG_TRACK_INFO_CFG:
+        rdlg_emit_ti_footer(ui, lx, &rx, fy, fh, &elem);
         break;
-    }
     case MZT_DLG_RANKING: {
         gishur_box bcan = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
         dlg_emit_close_btn(ui, elem++, &bcan, "Cancel");
@@ -5680,36 +5154,12 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
                         0U, DACT_RANK_APPLY, 0, 0, false);
         break;
     }
-    case MZT_DLG_RADIO_CUSTOM: {
-        gishur_box brst = {lx, fy, 126.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &brst, "Reset to Default", false, false, 0U, DACT_RADIO_RESET, 0, 0, false);
-        gishur_box undo = {lx + 134.0f, fy, 58.0f, fh, gishur_attach_idx_invalid(), 0U};
-        gishur_box redo = {lx + 200.0f, fy, 58.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn_ex(ui, elem++, &undo, "Undo", false, false, ipc != NULL && ipc->radio_can_undo,
-                        0U, DACT_RADIO_UNDO, 0, 0, false);
-        dlg_emit_btn_ex(ui, elem++, &redo, "Redo", false, false, ipc != NULL && ipc->radio_can_redo,
-                        0U, DACT_RADIO_REDO, 0, 0, false);
-        gishur_box bcls = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcls, "Close");
-        rx -= 84.0f;
-        gishur_box bap = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &bap, "Apply", true, false, 0U, DACT_RADIO_SAVE, 0, 0, false);
+    case MZT_DLG_RADIO_CUSTOM:
+        rdlg_emit_radio_footer(ui, ipc, lx, &rx, fy, fh, &elem);
         break;
-    }
-    case MZT_DLG_AUDIO_ANALYSIS: {
-        if (ipc != NULL && ipc->analysis_status.running) {
-            gishur_box bcan = {lx, fy, 116.0f, fh, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_btn(ui, elem++, &bcan, "Cancel Analysis", false, false, 0U, DACT_ANALYSIS_CANCEL, 0, 0, false);
-        } else {
-            gishur_box bgo = {lx, fy, 112.0f, fh, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_btn(ui, elem++, &bgo, "Start Analysis", true, false, 0U, DACT_ANALYSIS_START, 0, 0, false);
-            gishur_box bfc = {lx + 118.0f, fy, 124.0f, fh, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_btn(ui, elem++, &bfc, "Force Re-analyze", false, false, 0U, DACT_ANALYSIS_FORCE, 0, 0, false);
-        }
-        gishur_box bcls = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcls, "Close");
+    case MZT_DLG_AUDIO_ANALYSIS:
+        rdlg_emit_analysis_footer(ui, ipc, lx, &rx, fy, fh, &elem);
         break;
-    }
     case MZT_DLG_SEMANTIC_SEARCH: {
         bool has_res = (ipc != NULL && ipc->semantic.result_count > 0U);
         gishur_box b1 = {lx, fy, 78.0f, fh, gishur_attach_idx_invalid(), 0U};
@@ -7188,8 +6638,10 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
             const char *key = keys[h->index];
             char value[32];
             if (h->index == 1) {
-                snprintf(value, sizeof(value), "\"%s\"", strcmp(workflow_text(decay, key), "exponential") == 0
-                    ? "linear" : "exponential");
+                const char *curve_val = h->aux == 1 ? "linear"
+                    : (h->aux == 2 ? "exponential"
+                       : (strcmp(workflow_text(decay, key), "exponential") == 0 ? "linear" : "exponential"));
+                snprintf(value, sizeof(value), "\"%s\"", curve_val);
             } else {
                 const double step = h->index == 0 ? 1.0 : 0.05;
                 const double next = mzt_json_num(mzt_json_get(decay, key), h->index == 0 ? 5.0 : 0.1) + step * (double)h->aux;
@@ -7945,7 +7397,13 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         if (h->aux >= 0 && h->aux < MZT_TI_META_COUNT) d->ti_meta_when[h->aux] = h->index % 3;
         return true;
     case DACT_TI_LINE_MODE:
-        d->ti_line_justify = !d->ti_line_justify;
+        if (h->aux == 1) {
+            d->ti_line_justify = false;
+        } else if (h->aux == 2) {
+            d->ti_line_justify = true;
+        } else {
+            d->ti_line_justify = !d->ti_line_justify;
+        }
         return true;
     case DACT_TI_META_MOVE: {
         const int from = d->ti_selected_meta;
@@ -8251,6 +7709,31 @@ static bool is_modifier_only_key(SDL_Keycode key) {
            key == SDLK_LGUI || key == SDLK_RGUI;
 }
 
+static bool rdlg_handle_focused_key(mzt_ui *ui, int slot, SDL_Keycode key, mzt_ipc *ipc, SDL_Window *win) {
+    const mzt_dialog_state *d = &ui->dlg;
+    if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+        if (d->active == MZT_DLG_RADIO_CUSTOM && slot == 2 && d->workflow_row >= 0) {
+            const mzt_dlg_hit hit = {.action_id = DACT_RADIO_WEIGHT, .index = d->workflow_row, .aux = 0};
+            return dlg_execute_action(ui, &hit, 0.0f, ipc, win);
+        }
+        if (d->active == MZT_DLG_AUDIO_ANALYSIS && slot == 0) {
+            const mzt_dlg_hit hit = {.action_id = DACT_SEMANTIC_PROVIDER, .index = 0, .aux = 0};
+            return dlg_execute_action(ui, &hit, 0.0f, ipc, win);
+        }
+        if (d->active == MZT_DLG_TRACK_INFO_CFG && slot == 0) {
+            const mzt_dlg_hit hit = {.action_id = DACT_TI_OK};
+            return dlg_execute_action(ui, &hit, 0.0f, ipc, win);
+        }
+        return false;
+    }
+    if (key == SDLK_TAB && d->active == MZT_DLG_RADIO_CUSTOM) {
+        int slots = d->workflow_row >= 0 ? 3 : 2;
+        dlg_focus_input(ui, (slot + 1) % slots, win);
+        return true;
+    }
+    return false;
+}
+
 bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc *ipc, SDL_Window *win) {
     if (ui == NULL || ui->dlg.active == MZT_DLG_NONE) return false;
     mzt_dialog_state *d = &ui->dlg;
@@ -8462,6 +7945,7 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
     /* Active plain p6_text_input keyboard handling */
     for (int i = 0; i < 3; ++i) {
         if (!d->inputs[i].focused) continue;
+        if (rdlg_handle_focused_key(ui, i, key, ipc, win)) return true;
         if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
             if (d->active == MZT_DLG_SEMANTIC_SEARCH) {
                 const char *q = p6_text_input_text(&d->inputs[0]);
