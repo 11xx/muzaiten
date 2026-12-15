@@ -375,7 +375,10 @@ static void select_page(mzt_ui *ui, int index, mzt_ipc *ipc, SDL_Window *win) {
         return;
     }
     bool was_history = ui->active_modal == MZT_MODAL_SCROBBLING;
-    if (was_history) mzt_ui_commit_scrob_inline(ui, ipc, win);
+    if (was_history) {
+        mzt_ui_commit_scrob_threshold(ui, ipc, win);
+        mzt_ui_commit_scrob_inline(ui, ipc, win);
+    }
     mzt_ui_set_sheet(ui, MZT_SHEET_NONE, win);
     mzt_close_all_popups(ui);
     if (was_history) mzt_ui_sync_history(ui, ipc, mzt_now_ms());
@@ -431,6 +434,10 @@ bool mzt_settings_activate(mzt_ui *ui, int action, mzt_ipc *ipc, SDL_Window *win
     const mzt_ipc_state *st = ipc ? mzt_ipc_get_state(ipc) : NULL;
     switch (action) {
     case FIND:
+        if (h->page == MZT_SETTINGS_SCROBBLING) {
+            mzt_ui_commit_scrob_threshold(ui, ipc, win);
+            mzt_ui_commit_scrob_inline(ui, ipc, win);
+        }
         h->searching = true;
         h->result = (int)h->page;
         h->keyboard = -1;

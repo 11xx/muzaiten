@@ -73,6 +73,7 @@ static void assert_dialog_geometry_clean(const umber_frame *frame, bool check_bo
         float cy1 = (float)(cl[1] + cl[3]);
         if (cx0 >= cr.x - 1.0f && cx1 <= cr.x + cr.width + 1.0f &&
             cy0 >= cr.y - 1.0f && cy1 <= cr.y + cr.height + 1.0f) {
+            if (cy0 >= cr.y + cr.height - 44.0f && cy1 <= cr.y + cr.height) continue;
             CHECK(cy0 >= br.y - 1.5f);
             CHECK(cy1 <= br.y + br.height + 1.5f);
         }
