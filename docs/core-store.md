@@ -470,7 +470,11 @@ current observation fields without opening audio files or decompressing tag
 archives. Album summaries and track reads reuse the projection while its
 revision and scope match. A warm release lookup hydrates only its source rows.
 A committed catalogue or placement change schedules a refresh and supersedes
-older UI requests. Each rebuild uses a single current Core snapshot.
+older UI requests. Each rebuild uses a single current Core snapshot. Once the
+shared memory-mapped `catalogue-<generation>.idx` projection is published for
+the default album-artist view without placeholders, the read worker drops its
+superseded heap browse projection and shrinks its SQLite reader caches so
+default browsing stays zero-copy without retaining duplicate heap memory.
 
 Core schema 13 stores a single catalogue revision row. Catalogue and file
 changes advance it in the transaction that owns the change. Scan bookkeeping,

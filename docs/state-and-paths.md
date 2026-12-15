@@ -115,6 +115,22 @@ receive a cleanup request for their image files. Idle helpers receive it
 when they next start. Clearing keeps saved playlists, valid provider
 locators and durable artwork measurements.
 
+### Runtime memory reclamation
+
+Clean file-backed projections (`catalogue-<generation>.idx`,
+`source-index-*.idx`) stay memory-mapped across idle periods so library browse
+and search remain fast while the OS can reclaim clean pages under pressure.
+After library, search, scan, or artwork activity settles, `muzaiten-runtime`
+runs a single-shot idle pass (default 30 s, overridable via
+`MZT_RUNTIME_IDLE_TRIM_MS` for tests) that releases non-default heap browse
+indexes, shrinks SQLite page caches across reader, coordinator, search, and
+artwork-signing threads, clears transient search narrowing vectors, and returns
+unused allocator pages to the OS before disarming so idle runtimes run no
+repeating timer. With mimalloc 3, the allocator defaults transparent huge
+pages off and uses a 64 KiB minimum purge unit unless overridden by
+`MIMALLOC_*` environment variables, preventing sparse long-lived allocations
+from pinning 2 MiB anonymous pages.
+
 ## Queue state
 
 The saved queue is restored once at process startup, before IPC and desktop
