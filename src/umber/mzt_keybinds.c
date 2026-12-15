@@ -86,6 +86,7 @@ static const mzt_kb_action_def NAV_ACTIONS[] = {
     {"open_search",     "Search (again refreshes)", "Views"},
     {"open_files",      "Files (toggles library and free-roam explorer)", "Views"},
     {"open_history",    "Listening history", "Views"},
+    {"open_now_playing","Now Playing", "Views"},
     {"open_extensions", "Active extension catalogue", "Extensions"},
     {"locate_playing",  "Find playing track at source", "Find elsewhere"},
     {"locate_selected", "Find highlighted track at source", "Find elsewhere"},
@@ -415,6 +416,7 @@ static int preset_keys_for_action(mzt_kb_scope scope, const char *profile,
         else if (strcmp(action_id, "open_search") == 0)    n = add_key(out, n, max_out, make_seq1(SDLK_4, SDL_KMOD_NONE));
         else if (strcmp(action_id, "open_files") == 0)     n = add_key(out, n, max_out, make_seq1(SDLK_5, SDL_KMOD_NONE));
         else if (strcmp(action_id, "open_history") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_6, SDL_KMOD_NONE));
+        else if (strcmp(action_id, "open_now_playing") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_F11, SDL_KMOD_NONE));
         else if (strcmp(action_id, "open_extensions") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_7, SDL_KMOD_NONE));
         else if (strcmp(action_id, "locate_playing") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_O, SDL_KMOD_NONE));
         else if (strcmp(action_id, "locate_selected") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_O, SDL_KMOD_CTRL));
@@ -1094,8 +1096,9 @@ static bool parse_single_stroke(const char *raw, SDL_Keycode *out_key, SDL_Keymo
     else if (strcasecmp(p, "Left") == 0) key = SDLK_LEFT;
     else if (strcasecmp(p, "Right") == 0) key = SDLK_RIGHT;
     else if ((p[0] == 'F' || p[0] == 'f') && isdigit((unsigned char)p[1])) {
-        int fn = atoi(p + 1);
-        if (fn >= 1 && fn <= 12) key = SDLK_F1 + (SDL_Keycode)(fn - 1);
+        char *end = NULL;
+        long fn = strtol(p + 1, &end, 10);
+        if (end != NULL && *end == '\0' && fn >= 1 && fn <= 12) key = SDLK_F1 + (SDL_Keycode)(fn - 1);
     } else {
         SDL_Keycode from_sdl = SDL_GetKeyFromName(p);
         if (from_sdl != SDLK_UNKNOWN) key = from_sdl;
@@ -1152,12 +1155,15 @@ static void format_single_stroke(SDL_Keycode key, SDL_Keymod mod, char *out, siz
     if ((m & SDL_KMOD_GUI) != 0 && pos < cap) pos += (size_t)snprintf(out + pos, cap - pos, "Super+");
 
     const char *kname = NULL;
-    char ch_buf[2] = {0, 0};
+    char ch_buf[8] = {0};
     if (key >= SDLK_A && key <= SDLK_Z) {
         ch_buf[0] = (char)('A' + (key - SDLK_A));
         kname = ch_buf;
     } else if (key >= SDLK_0 && key <= SDLK_9) {
         ch_buf[0] = (char)('0' + (key - SDLK_0));
+        kname = ch_buf;
+    } else if (key >= SDLK_F1 && key <= SDLK_F12) {
+        (void)snprintf(ch_buf, sizeof(ch_buf), "F%d", (int)(key - SDLK_F1) + 1);
         kname = ch_buf;
     } else {
         switch (key) {

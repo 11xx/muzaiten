@@ -824,6 +824,7 @@ typedef enum mzt_menu_action {
     MZT_ACT_VIEW_SAVE_SKIN,
     MZT_ACT_VIEW_RESET_LAYOUT,
     MZT_ACT_VIEW_RESET_ALL,
+    MZT_ACT_VIEW_NOW_PLAYING,
 
     /* Queue */
     MZT_ACT_QUEUE_SHOW,
@@ -1246,6 +1247,14 @@ typedef struct mzt_settings_hub {
     char error[128];
 } mzt_settings_hub;
 
+/* The active window is retained independently of the scrollable Queue page. */
+enum { MZT_NOW_ROWS = 6, MZT_NOW_ART_PX = 512 };
+typedef struct mzt_now_queue {
+    uint64_t connection, incarnation, revision;
+    int total, count;
+    mzt_track rows[MZT_NOW_ROWS];
+} mzt_now_queue;
+
 struct mzt_ui {
     mzt_marquees marquees;
     umber *measure_core;
@@ -1319,6 +1328,7 @@ struct mzt_ui {
     /* Pending cross-bridge requests from menu bar */
     bool request_toggle_studio;
     bool request_arm_pin;
+    bool now_playing_requested;
 
     /* View & interactive state */
     mzt_view view;
@@ -2000,6 +2010,7 @@ struct mzt_ui {
     bool live_art_current_damage_checked;
     uint64_t live_seen_art_inval_rev;
     uint64_t live_seen_ext_ready_gen;
+    mzt_now_queue *now_queue;
 
     /* Desired-set artwork-sync throttle, scroll idle/velocity & calm arrival transitions */
     double art_scroll_last_move_ms;
@@ -2602,6 +2613,7 @@ void mzt_compute_center_split_heights(const mzt_layout_config *cfg, float avail_
                                       float *out_alb_h, float *out_trk_h);
 void mzt_compute_right_split_heights(const mzt_layout_config *cfg, float avail_h, float out_h[3]);
 void mzt_ensure_queue_slice_coverage(mzt_ui *ui, mzt_ipc *ipc);
+const mzt_track *mzt_now_queue_track(const mzt_now_queue *queue, const mzt_ipc_state *st, int slot);
 bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action, mzt_ipc *ipc, SDL_Window *win);
 void mzt_build_active_columns(mzt_ui *ui);
 void mzt_solve_table_columns(mzt_ui *ui, float table_w, float out_w[MAX_ACTIVE_COLS]);

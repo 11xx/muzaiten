@@ -50,7 +50,7 @@ static const char *send_key(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, const cha
         {"Left", SDLK_LEFT}, {"Right", SDLK_RIGHT}, {"Up", SDLK_UP}, {"Down", SDLK_DOWN},
         {"Home", SDLK_HOME}, {"End", SDLK_END}, {"a", SDLK_A}, {"c", SDLK_C},
         {"x", SDLK_X}, {"v", SDLK_V}, {"Menu", SDLK_APPLICATION}, {"F10", SDLK_F10},
-        {"PageUp", SDLK_PAGEUP}, {"PageDown", SDLK_PAGEDOWN}
+        {"F11", SDLK_F11}, {"PageUp", SDLK_PAGEUP}, {"PageDown", SDLK_PAGEDOWN}
     };
     if (!key) return "missing";
     SDL_Keymod mod = SDL_KMOD_NONE;

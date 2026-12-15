@@ -1644,6 +1644,9 @@ add_executable(muzaiten-umber
     src/umber/ui_input.c
     src/umber/ui_access.c
     src/umber/ui_access_actions.c
+    src/umber/now_art.c
+    src/umber/now_access.c
+    src/umber/now_playing.c
     src/umber/access_host.c
     src/umber/ui_smoke.c
     src/umber/main.c
@@ -1677,6 +1680,7 @@ target_compile_options(muzaiten-umber PRIVATE
     $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion>
 )
 target_link_libraries(muzaiten-umber PRIVATE
+    muzaiten_glasswave
     muzaiten_p6
     muzaiten::gishur
     muzaiten::umber

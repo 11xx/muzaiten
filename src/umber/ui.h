@@ -73,9 +73,10 @@ bool mzt_ui_has_focused_text_input(const mzt_ui *ui);
 void mzt_ui_bench_set_scroll(mzt_ui *ui, double main_y, double facet_y, double album_y,
                              double rs_queue_y, double pl_sb_y, double ext_y);
 
-/* Consumes pending menu-bar requests to toggle Umber Studio or arm Pin drop. */
+/* Consumes pending menu-bar requests to toggle Umber Studio, arm Pin drop, or open Now Playing. */
 bool mzt_ui_take_studio_toggle_request(mzt_ui *ui);
 bool mzt_ui_take_pin_arm_request(mzt_ui *ui);
+bool mzt_ui_take_now_playing_request(mzt_ui *ui);
 
 /* Drives lazy/reactive IPC v2 queries for the active view, debounced search, and bounded artwork. */
 void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms);

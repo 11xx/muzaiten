@@ -2,6 +2,7 @@
 #include "ui_access_actions.h"
 #include "ui_internal.h"
 
+#include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -221,6 +222,212 @@ static void scrobbler_threshold(void) {
     CHECK(state->scrobble_min_secs == expected_secs && ui->history_view.tabs[1].y == 0.0);
 }
 
+static void send_sdl_key(SDL_Keycode key, SDL_Keymod mod, bool repeat) {
+    SDL_Event down = {.key = {.type = SDL_EVENT_KEY_DOWN, .key = key, .mod = mod, .down = true, .repeat = repeat}};
+    (void)mzt_ui_handle_event(ui, &down, ipc, NULL);
+    if (!repeat) {
+        SDL_Event up = {.key = {.type = SDL_EVENT_KEY_UP, .key = key, .mod = mod, .down = false}};
+        (void)mzt_ui_handle_event(ui, &up, ipc, NULL);
+    }
+}
+
+static void now_playing_command(void) {
+    mzt_ipc_state *state = (mzt_ipc_state *)mzt_ipc_get_state(ipc);
+    mzt_keybinds saved_kb = ui->kb;
+    char menu_id[64];
+    snprintf(menu_id, sizeof(menu_id), "menu/action[1,%d]", (int)MZT_ACT_VIEW_NOW_PLAYING);
+
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    draw();
+    CHECK(!ui->now_playing_requested && !mzt_ui_take_now_playing_request(ui));
+    CHECK(ui->layout.preset == MZT_PRESET_CLASSIC);
+
+    /* 1. Native View > Now Playing menu item, accessible node, F11 hint, and semantic activation. */
+    const mzt_menu_def *view_menu = mzt_get_menu_def(1);
+    CHECK(view_menu != NULL && view_menu->count > 0);
+    const mzt_menu_entry *np_entry = NULL;
+    for (int i = 0; i < view_menu->count; ++i) {
+        if (!view_menu->entries[i].is_sep && view_menu->entries[i].action_id == MZT_ACT_VIEW_NOW_PLAYING) {
+            np_entry = &view_menu->entries[i];
+            break;
+        }
+    }
+    CHECK(np_entry != NULL && strcmp(np_entry->label, "Now Playing") == 0);
+    const char *hint = mzt_menu_key_hint(ui, state, np_entry);
+    CHECK(hint != NULL && strcmp(hint, "F11") == 0);
+
+    ACT(.op="act.activate", .node="frame/menu[1]");
+    CHECK(ui->open_menu_idx == 1);
+    const ush_access_node *item = find(menu_id);
+    CHECK(strcmp(item->role, "menuitem") == 0 && strcmp(item->name, "Now Playing") == 0);
+    CHECK((item->flags & USH_ACCESS_ENABLED) != 0 && (item->actions & USH_ACCESS_ACTIVATE) != 0);
+
+    /* F11 must not trigger while the menu overlay is open. */
+    send_sdl_key(SDLK_F11, SDL_KMOD_NONE, false);
+    CHECK(!ui->now_playing_requested);
+
+    ACT(.op="act.activate", .node=menu_id);
+    CHECK(ui->open_menu_idx == -1 && ui->view == MZT_VIEW_QUEUE);
+    CHECK(ui->now_playing_requested);
+    CHECK(mzt_ui_take_now_playing_request(ui));
+    CHECK(!ui->now_playing_requested && !mzt_ui_take_now_playing_request(ui));
+
+    /* 2. Default F11 key via semantic act.key, collision-free across scopes, plus auto-repeat suppression. */
+    for (int sc = 0; sc < MZT_KB_SCOPE_COUNT; ++sc) {
+        mzt_keybinds probe = ui->kb;
+        mzt_kb_cancel_chord(&probe);
+        mzt_kb_match_result mr = mzt_kb_match(&probe, (mzt_kb_scope)sc, SDLK_F11, SDL_KMOD_NONE, 0.0);
+        if (sc == MZT_KB_SCOPE_NAVIGATION) {
+            CHECK(mr.consumed && mr.action_id != NULL && strcmp(mr.action_id, "open_now_playing") == 0);
+        } else {
+            CHECK(!mr.consumed && mr.action_id == NULL);
+        }
+    }
+    ACT(.op="act.key", .key="F11");
+    CHECK(mzt_ui_take_now_playing_request(ui));
+    CHECK(!mzt_ui_take_now_playing_request(ui));
+    send_sdl_key(SDLK_F11, SDL_KMOD_NONE, true);
+    CHECK(!ui->now_playing_requested);
+
+    /* 2b. Compact menu and keyboard menu navigation (F10 -> Right -> Enter on View > Now Playing). */
+    ui->menu_compact_menu = true;
+    draw();
+    ACT(.op="act.activate", .node="frame/compact-menu");
+    CHECK(ui->compact_menu_open);
+    char compact_view_id[64];
+    snprintf(compact_view_id, sizeof(compact_view_id), "menu/item[%" PRIu64 ",1]", (uint64_t)MZT_OVERLAY_COMPACT_MENU);
+    ACT(.op="act.activate", .node=compact_view_id);
+    CHECK(ui->open_menu_idx == 1);
+    ACT(.op="act.activate", .node=menu_id);
+    CHECK(!ui->compact_menu_open && ui->open_menu_idx == -1 && mzt_ui_take_now_playing_request(ui));
+    ui->menu_compact_menu = false;
+    draw();
+    ACT(.op="act.key", .key="F10");
+    ACT(.op="act.key", .key="Right");
+    CHECK(ui->open_menu_idx == 1);
+    ACT(.op="act.key", .key="Enter");
+    CHECK(ui->open_menu_idx == -1 && mzt_ui_take_now_playing_request(ui));
+
+    /* 3. Empty queue: both View > Now Playing and F11 remain available. */
+    int saved_q_total = state->queue_total;
+    size_t saved_q_count = state->queue_count;
+    int saved_cur_idx = state->current_index;
+    bool saved_playing = state->is_playing;
+    char saved_title[sizeof(state->current_title)];
+    char saved_artist[sizeof(state->current_artist)];
+    char saved_path[sizeof(state->current_path)];
+    memcpy(saved_title, state->current_title, sizeof(saved_title));
+    memcpy(saved_artist, state->current_artist, sizeof(saved_artist));
+    memcpy(saved_path, state->current_path, sizeof(saved_path));
+
+    state->queue_total = 0;
+    state->queue_count = 0;
+    state->current_index = -1;
+    state->is_playing = false;
+    state->current_title[0] = '\0';
+    state->current_artist[0] = '\0';
+    state->current_path[0] = '\0';
+    draw();
+
+    CHECK(mzt_menu_action_enabled(ui, state, MZT_ACT_VIEW_NOW_PLAYING));
+    ACT(.op="act.activate", .node="frame/menu[1]");
+    ACT(.op="act.activate", .node=menu_id);
+    CHECK(mzt_ui_take_now_playing_request(ui));
+    ACT(.op="act.key", .key="F11");
+    CHECK(mzt_ui_take_now_playing_request(ui));
+
+    state->queue_total = saved_q_total;
+    state->queue_count = saved_q_count;
+    state->current_index = saved_cur_idx;
+    state->is_playing = saved_playing;
+    memcpy(state->current_title, saved_title, sizeof(saved_title));
+    memcpy(state->current_artist, saved_artist, sizeof(saved_artist));
+    memcpy(state->current_path, saved_path, sizeof(saved_path));
+    draw();
+
+    /* 4. Protect focused text inputs, modals, dialogs, and sheets. */
+    send_sdl_key(SDLK_F, SDL_KMOD_LCTRL, false);
+    CHECK(ui->psb_open && ui->psb_input.focused);
+    send_sdl_key(SDLK_F11, SDL_KMOD_NONE, false);
+    CHECK(!ui->now_playing_requested);
+    send_sdl_key(SDLK_ESCAPE, SDL_KMOD_NONE, false);
+    CHECK(!ui->psb_open);
+
+    ACT(.op="act.activate", .node="frame/tab[search]");
+    ACT(.op="act.focus", .node="search/query");
+    CHECK(mzt_menu_key_hint(ui, state, np_entry) == NULL);
+    send_sdl_key(SDLK_F11, SDL_KMOD_NONE, false);
+    CHECK(!ui->now_playing_requested);
+    ACT(.op="act.key", .key="Escape");
+
+    ACT(.op="act.activate", .node="frame/tab[library]");
+    ui->lib_active_filter_panel = 0;
+    p6_text_input_set_focused(&ui->filter_artists_input, true, 0ULL);
+    send_sdl_key(SDLK_F11, SDL_KMOD_NONE, false);
+    CHECK(!ui->now_playing_requested);
+    p6_text_input_set_focused(&ui->filter_artists_input, false, 0ULL);
+    ui->lib_active_filter_panel = -1;
+
+    ui->active_modal = MZT_MODAL_ABOUT;
+    send_sdl_key(SDLK_F11, SDL_KMOD_NONE, false);
+    CHECK(!ui->now_playing_requested);
+    ui->active_modal = MZT_MODAL_NONE;
+
+    mzt_dialogs_open(ui, MZT_DLG_KEYBINDINGS, ipc, NULL);
+    send_sdl_key(SDLK_F11, SDL_KMOD_NONE, false);
+    CHECK(!ui->now_playing_requested);
+    mzt_dialogs_close(ui, NULL);
+
+    mzt_ui_apply_sheet_demo_state(ui, MZT_SHEET_SETTINGS, ipc);
+    send_sdl_key(SDLK_F11, SDL_KMOD_NONE, false);
+    CHECK(!ui->now_playing_requested);
+    mzt_ui_set_sheet(ui, MZT_SHEET_NONE, NULL);
+
+    mzt_ui_apply_sheet_demo_state(ui, MZT_SHEET_AUTH, ipc);
+    send_sdl_key(SDLK_F11, SDL_KMOD_NONE, false);
+    CHECK(!ui->now_playing_requested);
+    mzt_ui_set_sheet(ui, MZT_SHEET_NONE, NULL);
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    draw();
+
+    /* 5. Remap, retired preset suppression, unbind, DSL round-trip, and reset. */
+    mzt_key_seq custom;
+    CHECK(mzt_kb_parse_seq("Ctrl+9", &custom));
+    mzt_kb_set_action_override(&ui->kb, MZT_KB_SCOPE_NAVIGATION, "open_now_playing", &custom, 1);
+    hint = mzt_menu_key_hint(ui, state, np_entry);
+    CHECK(hint != NULL && strcmp(hint, "Ctrl+9") == 0);
+    send_sdl_key(SDLK_F11, SDL_KMOD_NONE, false);
+    CHECK(!ui->now_playing_requested);
+    send_sdl_key(SDLK_9, SDL_KMOD_LCTRL, false);
+    CHECK(mzt_ui_take_now_playing_request(ui));
+
+    char *dsl = NULL;
+    size_t dsl_len = 0;
+    CHECK(mzt_keybinds_format_dsl(&ui->kb, &dsl, &dsl_len) && dsl != NULL);
+    CHECK(strstr(dsl, "bind open_now_playing \"Ctrl+9\"") != NULL);
+    mzt_keybinds roundtrip;
+    mzt_keybinds_init_defaults(&roundtrip);
+    CHECK(mzt_keybinds_parse_dsl(&roundtrip, dsl, dsl_len, NULL, 0));
+    char fmt[64];
+    mzt_kb_format_action_keys(&roundtrip, MZT_KB_SCOPE_NAVIGATION, "open_now_playing", fmt, sizeof(fmt));
+    CHECK(strcmp(fmt, "Ctrl+9") == 0);
+    free(dsl);
+
+    mzt_kb_unbind_action(&ui->kb, MZT_KB_SCOPE_NAVIGATION, "open_now_playing");
+    CHECK(mzt_menu_key_hint(ui, state, np_entry) == NULL);
+    send_sdl_key(SDLK_F11, SDL_KMOD_NONE, false);
+    send_sdl_key(SDLK_9, SDL_KMOD_LCTRL, false);
+    CHECK(!ui->now_playing_requested);
+    CHECK(mzt_ui_execute_menu_action(ui, MZT_ACT_VIEW_NOW_PLAYING, ipc, NULL));
+    CHECK(mzt_ui_take_now_playing_request(ui));
+
+    mzt_kb_clear_action_override(&ui->kb, MZT_KB_SCOPE_NAVIGATION, "open_now_playing");
+    hint = mzt_menu_key_hint(ui, state, np_entry);
+    CHECK(hint != NULL && strcmp(hint, "F11") == 0);
+    ui->kb = saved_kb;
+    draw();
+}
+
 int main(void) {
     mzt_paths paths;
     CHECK(getenv("MUZAITEN_STATE_ROOT") && mzt_paths_resolve(&(mzt_paths_cli){0}, &paths));
@@ -243,6 +450,7 @@ int main(void) {
     playback();
     boundaries();
     scrobbler_threshold();
+    now_playing_command();
     mzt_access_destroy(accessibility);
     mzt_ui_destroy(ui);
     mzt_ipc_destroy(ipc);
