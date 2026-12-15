@@ -7061,7 +7061,9 @@ std::expected<AppCore::ExtensionAdmission, QString> AppCore::prepareExtensionAdm
     if (match.found()) {
         using enum ExtensionCatalogue::ObservationScope;
         if (match.scope == Public) {
-            owner = ExtensionTrackOwnerKey{track.path, Public, ref->extensionId, {}};
+            if (!owner || !owner->valid()) {
+                owner = ExtensionTrackOwnerKey{track.path, Public, ref->extensionId, {}};
+            }
         } else if (!owner || owner->isPublic()) {
             Track accountTrack = track;
             accountTrack.extensionListing.reset();
@@ -7912,7 +7914,9 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
         heldListingId = existing.listingId;
         if (ref) {
             if (existing.scope == ExtensionCatalogue::ObservationScope::Public) {
-                heldOwnerKey = ExtensionTrackOwnerKey{routed.path, ExtensionCatalogue::ObservationScope::Public, ref->extensionId, {}};
+                if (!heldOwnerKey || !heldOwnerKey->valid()) {
+                    heldOwnerKey = ExtensionTrackOwnerKey{routed.path, ExtensionCatalogue::ObservationScope::Public, ref->extensionId, {}};
+                }
             } else if (!heldOwnerKey || heldOwnerKey->isPublic()) {
                 Track acctTrack = routed;
                 acctTrack.extensionListing.reset();
@@ -7963,19 +7967,35 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
         const auto canonHeld = core->canonical(AliasRelation::SameAs, heldRecordingId);
         const std::string heldCanon = (canonHeld && !canonHeld->canonical.empty())
             ? canonHeld->canonical : heldRecordingId;
-        const auto subObs = core->observationIdentity(sel->subjectIdentity());
+        const auto resolveTarget = [&](const ExtensionCatalogue::ObservationIdentity &coord) -> std::optional<std::string> {
+            if (const auto direct = core->observationIdentity(coord); direct && *direct) return *direct;
+            if (coord.scope == ExtensionCatalogue::ObservationScope::Account) {
+                const auto pubCoord = ExtensionCatalogue::ObservationIdentity::publicCoordinate(coord.ref, coord.recordKind);
+                if (pubCoord.valid()) {
+                    if (const auto pub = core->observationIdentity(pubCoord); pub && *pub) return *pub;
+                }
+            }
+            return std::nullopt;
+        };
+        const auto sameCanonical = [&](std::string_view a, std::string_view b) -> bool {
+            if (a == b) return true;
+            const auto ca = core->canonical(AliasRelation::SameAs, a);
+            const auto cb = core->canonical(AliasRelation::SameAs, b);
+            return ca && cb && !ca->canonical.empty() && ca->canonical == cb->canonical;
+        };
+        const auto subObs = resolveTarget(sel->subjectIdentity());
         std::string subCanon;
-        if (subObs && *subObs && !(*subObs)->empty()) {
-            const auto canonSub = core->canonical(AliasRelation::SameAs, **subObs);
-            subCanon = (canonSub && !canonSub->canonical.empty()) ? canonSub->canonical : **subObs;
+        if (subObs && !subObs->empty()) {
+            const auto canonSub = core->canonical(AliasRelation::SameAs, *subObs);
+            subCanon = (canonSub && !canonSub->canonical.empty()) ? canonSub->canonical : *subObs;
         }
         const bool subjectConflictsWithHeld = !subCanon.empty() && subCanon != heldCanon;
         bool allowed = false;
         if (const auto listId = sel->listingIdentity(); listId && !subjectConflictsWithHeld) {
-            const auto listObs = core->observationIdentity(*listId);
-            if (listObs && *listObs && !(*listObs)->empty()
-                && (heldListingId.empty() || **listObs == heldListingId)) {
-                const auto listRec = core->recordingForHeldListing(**listObs);
+            const auto listObs = resolveTarget(*listId);
+            if (listObs && !listObs->empty()
+                && (heldListingId.empty() || sameCanonical(*listObs, heldListingId))) {
+                const auto listRec = core->recordingForHeldListing(*listObs);
                 if (listRec && *listRec && !(*listRec)->empty()
                     && (*listRec == heldRecordingId || *listRec == heldCanon)) {
                     allowed = true;
@@ -7984,9 +8004,9 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
         }
         if (!allowed && !subCanon.empty() && subCanon == heldCanon) {
             if (const auto listId = sel->listingIdentity()) {
-                const auto listObs = core->observationIdentity(*listId);
-                if (listObs && *listObs && !(*listObs)->empty()
-                    && (heldListingId.empty() || **listObs == heldListingId)) {
+                const auto listObs = resolveTarget(*listId);
+                if (listObs && !listObs->empty()
+                    && (heldListingId.empty() || sameCanonical(*listObs, heldListingId))) {
                     allowed = true;
                 }
             } else {

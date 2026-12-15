@@ -388,6 +388,54 @@ ServiceRouteResult ServiceRoutingTable::routeTrack(const Track &track, TrackUse 
         if (!listing.accountScoped) {
             route = routePublicListingImpl(listing.service, listing.key, requirePlayback);
             handledListing = true;
+            if (!track.extensionConnectionId.isEmpty()) {
+                QString pinExt = !route.extensionId.isEmpty() ? route.extensionId
+                    : (ref ? ref->extensionId : QString{});
+                if (ref && !ref->extensionId.isEmpty() && !pinExt.isEmpty() && pinExt != ref->extensionId) {
+                    const auto refExt = extension(ref->extensionId);
+                    if (refExt && refExt->services.contains(listing.service)) {
+                        route = routeToSpecificExtension(ref->extensionId, listing.service, listing.key, {}, requirePlayback);
+                        pinExt = ref->extensionId;
+                    } else {
+                        return {Status::AccountNotSignedIn, ref->extensionId, track.extensionConnectionId, listing.service,
+                                {}, {ref->extensionId},
+                                QStringLiteral("Sign in to the owning account to play this item.")};
+                    }
+                } else if (route.status == Status::Ambiguous && ref && !ref->extensionId.isEmpty()) {
+                    const auto refExt = extension(ref->extensionId);
+                    if (refExt && refExt->services.contains(listing.service)) {
+                        route = routeToSpecificExtension(ref->extensionId, listing.service, listing.key, {}, requirePlayback);
+                        pinExt = ref->extensionId;
+                    }
+                }
+                if (route.status == Status::Routed) {
+                    if (m_connectionStorage == ConnectionStorage::Loading) {
+                        return {Status::ConnectionsLoading, pinExt, {}, route.service, {},
+                                pinExt.isEmpty() ? QStringList{} : QStringList{pinExt},
+                                QStringLiteral("Waiting for accounts to load")};
+                    }
+                    if (m_connectionStorage == ConnectionStorage::Unavailable) {
+                        return {Status::NoProvider, pinExt, {}, route.service, {},
+                                pinExt.isEmpty() ? QStringList{} : QStringList{pinExt},
+                                QStringLiteral("Extension account storage is unavailable.")};
+                    }
+                    const auto ext = extension(pinExt);
+                    if (ext && ext->usesConnections) {
+                        if (const auto active = connectionForAccountPin(pinExt, track.extensionConnectionId)) {
+                            route.connectionId = *active;
+                        } else {
+                            const QString displayName = ext->name.isEmpty() ? ext->id : ext->name;
+                            return {Status::AccountNotSignedIn, pinExt, track.extensionConnectionId, route.service,
+                                    {}, {pinExt},
+                                    QStringLiteral("Sign in to the owning account in %1 to play this item.").arg(displayName)};
+                        }
+                    } else {
+                        return {Status::AccountNotSignedIn, pinExt, track.extensionConnectionId, route.service,
+                                {}, pinExt.isEmpty() ? QStringList{} : QStringList{pinExt},
+                                QStringLiteral("Sign in to the owning account to play this item.")};
+                    }
+                }
+            }
         } else {
             route = routeAccountListingImpl(listing.service, listing.key, listing.ownerExtension,
                                             listing.ownerAccount, listing.instance, requirePlayback,
@@ -685,7 +733,7 @@ std::optional<ExtensionTrackOwnerKey> extensionTrackOwnerKey(
     const QString uri = ref->toUri();
     const QString extId = ref->extensionId;
 
-    if (track.extensionListing && !track.extensionListing->accountScoped) {
+    if (track.extensionListing && !track.extensionListing->accountScoped && track.extensionConnectionId.isEmpty()) {
         return ExtensionTrackOwnerKey{uri, ObservationScope::Public, extId, {}};
     }
 
