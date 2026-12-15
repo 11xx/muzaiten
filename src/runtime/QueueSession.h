@@ -148,7 +148,7 @@ private:
     void restoreEphemeralIds(const QJsonArray &ids, const QJsonArray &generated,
                              const QString &autoplayRun = {}, const QString &autoplayVia = {});
     void saveCoreEphemeralIds();
-    void syncObservedQueue(qsizetype appended = 0);
+    void syncObservedQueue(qsizetype skipStart = 0, qsizetype skipCount = 0);
     void restoreObservedQueue();
     void saveObservedQueue();
     void unlinkObservedQueue();

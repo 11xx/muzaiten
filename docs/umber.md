@@ -418,11 +418,20 @@ It hides when the queue is in sync and Live Mirror is off.
 
 A finite playlist loads further members as you scroll toward the end or
 playback approaches the loaded boundary. This works with Autoplay off and
-with Repeat All. Adding or moving a track in Queue keeps the remaining pages
-available. Those pages follow your edits. Clearing or replacing Queue ends
-the previous collection. An expired page can resume only after the service
-confirms the entries already read in the same order. A failed refresh
-leaves a **Retry** action on the saved view.
+with Repeat All, without eagerly downloading remaining pages. Manual Enqueue
+additions sit after the complete finite selection and never behind unbounded
+recommendations: later pages splice at the virtual boundary before those manual
+rows, leaving manual edits, the playing occurrence, and the upstream playlist
+untouched. Explicit Play can start a new song immediately while keeping its
+queue position after the finite selection, and Play Next keeps priority ahead
+of upcoming finite pages. Removing or moving the loaded tail keeps remaining
+pages available while at least one row from the finite collection stays in
+Queue; clearing or replacing Queue, or removing every row of the collection,
+ends continuation. Live provider cursors are session-scoped and do not resume
+across runtime restarts, though Queue order and any linked playlist draft
+restore intact. An expired page can resume only after the service confirms the
+entries already read in the same order. A failed refresh leaves a **Retry**
+action on the saved view.
 
 When you reopen a service playlist, the header shows how many displayed
 rows the service has confirmed. Rows marked **Saved** show the previous

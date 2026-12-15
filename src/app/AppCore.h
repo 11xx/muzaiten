@@ -777,8 +777,9 @@ private:
     bool automaticAdvanceAllowed() const;
     bool acceptQueueRequest(quint64 request) const;
     void finishQueueRequest(quint64 request);
-    QStringList appendContinuation(QVector<Track> tracks, bool generated);
+    QStringList appendContinuation(QVector<Track> tracks, bool generated, int insertAt = -1);
     static QJsonObject catalogueObservation(const ExtensionCatalogue::Result &result);
+    int intendedAppendRow() const;
     int appendIntendedTracks(const QVector<Track> &tracks, const QString &actor = {});
     void requestCataloguePage(quint64 request);
     void enrichExtensionTrackObservation(const Track &track);
@@ -837,12 +838,15 @@ private:
     };
 
     struct DynamicQueueContinuation {
+        quint64 continuationId = 0;
         QString extensionId;
         ExtensionConnectionRef connection;
         QString destination;
         QString search;
         QString kind;
         QString tail;
+        QSet<QString> finiteOccurrences;
+        QSet<QString> playNextDetours;
         std::optional<ExtensionCatalogue::Reference> detailRef;
         ExtensionCatalogue::SubjectKind detailKind = ExtensionCatalogue::SubjectKind::Playlist;
         ExtensionCatalogue::Cursor nextCursor;
@@ -854,6 +858,9 @@ private:
         QString observedRevision;
         ExtensionCatalogue::Session observedSession;
     };
+    void installDynamicQueueContinuation(DynamicQueueContinuation continuation);
+    int lastFiniteOccurrenceIndex(const DynamicQueueContinuation &continuation) const;
+    int finiteContinuationInsertIndex(const DynamicQueueContinuation &continuation) const;
     struct ServiceRadioContinuation {
         ExtensionCatalogue::Session session;
         QString id;
@@ -872,11 +879,15 @@ private:
         QString path;
         bool automatic;
         quint64 intent;
+        quint64 continuationId = 0;
+        quint64 transportIntent = 0;
     };
     std::optional<ServiceRadioContinuation> m_serviceRadio;
     std::optional<QueueRequest> m_queueRequest;
     quint64 m_queueRequestSerial = 0;
+    quint64 m_dynamicQueueContinuationSerial = 0;
     quint64 m_playbackIntent = 0;
+    quint64 m_transportIntent = 0;
     bool m_appendingContinuation = false;
     QString m_exhaustedTail;
     std::optional<bool> m_radioAutoplay;

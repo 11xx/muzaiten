@@ -341,6 +341,8 @@ private slots:
     void artworkMetadataPreservesOwnerAndVersion();
     void artworkConfidenceChangeDropsOldBytes();
     void artworkCompletionMatchesOnlyProvenAccountAndRequestedRef();
+    void insertContinuationTracksPreservesPlaybackPlayNextAndUndo();
+    void appendAndPlayHonorsExplicitInsertRow();
 
 private:
     // A natural end as the backend reports it: the preloaded row takes over
@@ -5052,6 +5054,87 @@ void PlayerCoreTest::artworkCompletionMatchesOnlyProvenAccountAndRequestedRef()
     QVERIFY(m_core->updateExtensionArtwork(owner, {Heal, u"new"_s, u"new"_s, {}, true}));
     QVERIFY(m_core->currentTrack().extensionArtworkProvisional);
     QVERIFY(m_core->currentTrack().extensionArtworkSha256.isEmpty());
+}
+
+void PlayerCoreTest::insertContinuationTracksPreservesPlaybackPlayNextAndUndo()
+{
+    m_core->resetQueue(makeTracks({"/p1", "/p2", "/x", "/y"}), 0);
+    m_core->playAt(1);
+    m_core->playTracksNext(makeTracks({"/detour"}));
+    QCOMPARE(m_core->queueIndex(), 1);
+    QCOMPARE(m_core->playNextInsertIndex(), 3);
+    const QString playingOcc = m_core->currentOccurrenceId();
+
+    QSignalSpy idxSpy(m_core.get(), &PlayerCore::currentIndexChanged);
+    QSignalSpy trackSpy(m_core.get(), &PlayerCore::currentTrackChanged);
+    QSignalSpy recoSpy(m_core.get(), &PlayerCore::recommendationsAdded);
+    QSignalSpy addSpy(m_core.get(), &PlayerCore::aboutToAddTracks);
+    const int undoBefore = m_core->undoDepthForActor(PlayerCore::defaultActorId());
+
+    // Inserting at playNextInsertIndex places continuation AFTER Play Next without absorbing it.
+    const QStringList page2Ids = m_core->insertContinuationTracksAt(3, makeTracks({"/p3", "/p4"}));
+    QCOMPARE(page2Ids.size(), 2);
+    QCOMPARE(m_core->queue().size(), 7);
+    QCOMPARE(m_core->queue().at(2).path, QStringLiteral("/detour"));
+    QCOMPARE(m_core->queue().at(3).path, QStringLiteral("/p3"));
+    QCOMPARE(m_core->queue().at(4).path, QStringLiteral("/p4"));
+    QCOMPARE(m_core->queue().at(5).path, QStringLiteral("/x"));
+    QCOMPARE(m_core->queue().at(6).path, QStringLiteral("/y"));
+    QCOMPARE(m_core->queue().at(3).queueOccurrenceId, page2Ids.at(0));
+    QCOMPARE(m_core->queue().at(4).queueOccurrenceId, page2Ids.at(1));
+    QCOMPARE(m_core->queueIndex(), 1);
+    QCOMPARE(m_core->currentOccurrenceId(), playingOcc);
+    QCOMPARE(m_core->playNextInsertIndex(), 3);
+    QCOMPARE(idxSpy.count(), 0);
+    QCOMPARE(trackSpy.count(), 0);
+    QCOMPARE(recoSpy.count(), 0);
+    QCOMPARE(addSpy.count(), 0);
+    QCOMPARE(m_core->undoDepthForActor(PlayerCore::defaultActorId()), undoBefore);
+
+    // Undoing the prior manual Play Next removes only /detour, never the continuation rows.
+    QVERIFY(m_core->undoQueueEdit());
+    QCOMPARE(m_core->queue().size(), 6);
+    QCOMPARE(m_core->queue().at(2).path, QStringLiteral("/p3"));
+    QCOMPARE(m_core->queue().at(3).path, QStringLiteral("/p4"));
+    QCOMPARE(m_core->queue().at(4).path, QStringLiteral("/x"));
+
+    // Inserting before the actively playing row shifts both currentIndex and playNextInsertIndex cleanly.
+    m_core->playAt(4); // play /x
+    m_core->playTracksNext(makeTracks({"/after-x"})); // at index 5, playNextInsertIndex = 6
+    const QString xOcc = m_core->currentOccurrenceId();
+    QCOMPARE(m_core->queueIndex(), 4);
+    QCOMPARE(m_core->playNextInsertIndex(), 6);
+    idxSpy.clear();
+    trackSpy.clear();
+    const QStringList page3Ids = m_core->insertContinuationTracksAt(4, makeTracks({"/p5"}));
+    QCOMPARE(page3Ids.size(), 1);
+    QCOMPARE(m_core->queue().at(4).path, QStringLiteral("/p5"));
+    QCOMPARE(m_core->queueIndex(), 5);
+    QCOMPARE(m_core->currentOccurrenceId(), xOcc);
+    QCOMPARE(m_core->playNextInsertIndex(), 7);
+    QCOMPARE(m_core->queue().at(6).path, QStringLiteral("/after-x"));
+    QCOMPARE(idxSpy.count(), 0);
+    QCOMPARE(trackSpy.count(), 0);
+}
+
+void PlayerCoreTest::appendAndPlayHonorsExplicitInsertRow()
+{
+    m_core->resetQueue(makeTracks({"/seed", "/gen1", "/gen2"}), 0);
+    m_core->playAt(0);
+
+    // Explicit insertRow places a new song before trailing generated recommendations and plays it immediately.
+    m_core->appendAndPlay(makeTrack(QStringLiteral("/manual")), PlayerCore::defaultActorId(), 1);
+    QCOMPARE(m_core->queue().size(), 4);
+    QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/manual"));
+    QCOMPARE(m_core->queue().at(2).path, QStringLiteral("/gen1"));
+    QCOMPARE(m_core->queue().at(3).path, QStringLiteral("/gen2"));
+    QCOMPARE(m_core->queueIndex(), 1);
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/manual"));
+
+    // An already-queued track still jumps to the existing row without duplicating.
+    m_core->appendAndPlay(makeTrack(QStringLiteral("/seed")), PlayerCore::defaultActorId(), 1);
+    QCOMPARE(m_core->queue().size(), 4);
+    QCOMPARE(m_core->queueIndex(), 0);
 }
 
 QTEST_GUILESS_MAIN(PlayerCoreTest)
