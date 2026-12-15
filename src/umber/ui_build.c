@@ -1562,6 +1562,250 @@ static void emit_overlay_scrollbar(mzt_ui *ui, mzt_overlay_scrollbar *sb,
                                    const gishur_box *vp, double scroll_y,
                                    double max_scroll, double page_h, uint32_t elem_id);
 
+typedef struct scrob_strip_metrics {
+    const char *msg_txt;
+    bool is_err;
+    int disp_pct;
+    int disp_secs;
+    float lbl_w;
+    float pct_w;
+    float pct_unit_w;
+    float or_w;
+    float secs_w;
+    float secs_unit_w;
+    float thresh_w;
+    float height;
+    bool thresh_on_row2;
+    bool msg_on_row1;
+    bool msg_on_row3;
+} scrob_strip_metrics;
+
+static void compute_scrob_strip_metrics(mzt_ui *ui, const mzt_history_pane *pane,
+                                        const mzt_ipc_state *ipc, const char *bf_svc_lbl,
+                                        float pw, scrob_strip_metrics *out) {
+    *out = (scrob_strip_metrics){0};
+    bool bf_run = (ipc != NULL && ipc->scrobbler_backfill.running);
+    const char *msg_txt = "";
+    bool is_err = false;
+    if (ipc != NULL && ipc->scrobbler_removal_pending) {
+        msg_txt = "Removing scrobbler...";
+    } else if (ipc != NULL && ipc->scrobbler_toggles_pending) {
+        msg_txt = "Waiting for scrobbler settings...";
+    } else if (bf_run && ipc != NULL) {
+        msg_txt = ipc->scrobbler_backfill.message[0]
+            ? ipc->scrobbler_backfill.message
+            : mzt_arena_printf(ui, "Backfilling %s (%d / %d)",
+                               ipc->scrobbler_backfill.service[0] ? ipc->scrobbler_backfill.service : bf_svc_lbl,
+                               ipc->scrobbler_backfill.imported, ipc->scrobbler_backfill.total);
+    } else if (ipc != NULL && ipc->scrobbler_notice[0] != '\0') {
+        msg_txt = ipc->scrobbler_notice;
+        is_err = ipc->scrobbler_notice_is_error;
+    }
+
+    int disp_pct = (pane->thresh_drag_active && pane->thresh_drag_field == MZT_THRESH_PERCENT)
+        ? pane->thresh_drag_preview : mzt_scrob_threshold_percent(ipc);
+    int disp_secs = (pane->thresh_drag_active && pane->thresh_drag_field == MZT_THRESH_SECONDS)
+        ? pane->thresh_drag_preview : mzt_scrob_threshold_seconds(ipc);
+
+    float lbl_w = ceilf(mzt_measure_text_w(ui, "Threshold", STYLE_CAPTION));
+    float pct_unit_w = ceilf(mzt_measure_text_w(ui, "%", STYLE_CAPTION));
+    float pct_num_w = ceilf(mzt_measure_text_w(ui, "100", STYLE_CAPTION)) + 14.0f;
+    float pct_w = pct_num_w + pct_unit_w + 4.0f;
+    float or_w = ceilf(mzt_measure_text_w(ui, "or", STYLE_CAPTION));
+    float secs_unit_w = ceilf(mzt_measure_text_w(ui, " s", STYLE_CAPTION));
+    float secs_num_w = ceilf(mzt_measure_text_w(ui, "3600", STYLE_CAPTION)) + 14.0f;
+    float secs_w = secs_num_w + secs_unit_w + 4.0f;
+    float thresh_w = lbl_w + 6.0f + pct_w + 6.0f + or_w + 6.0f + secs_w;
+
+    bool has_msg = msg_txt[0] != '\0';
+    float row1_avail = pw - 400.0f;
+    bool thresh_on_row2 = has_msg || row1_avail < thresh_w;
+    bool msg_on_row1 = has_msg && row1_avail >= 120.0f;
+    float row2_rem = pw - 20.0f - thresh_w - 12.0f;
+    bool msg_on_row3 = has_msg && !msg_on_row1 && row2_rem < 90.0f;
+
+    *out = (scrob_strip_metrics){
+        .msg_txt = msg_txt,
+        .is_err = is_err,
+        .disp_pct = disp_pct,
+        .disp_secs = disp_secs,
+        .lbl_w = lbl_w,
+        .pct_w = pct_w,
+        .pct_unit_w = pct_unit_w,
+        .or_w = or_w,
+        .secs_w = secs_w,
+        .secs_unit_w = secs_unit_w,
+        .thresh_w = thresh_w,
+        .height = msg_on_row3 ? 88.0f : (thresh_on_row2 ? 64.0f : 36.0f),
+        .thresh_on_row2 = thresh_on_row2,
+        .msg_on_row1 = msg_on_row1,
+        .msg_on_row3 = msg_on_row3,
+    };
+}
+
+static void emit_scrob_thresh_control(mzt_ui *ui, mzt_history_pane *pane,
+                                      const gishur_box *ctrl_b, mzt_scrob_thresh_field field,
+                                      uint32_t elem, int value, int pct_val, int secs_val,
+                                      float unit_w, bool editable, bool allow_hover,
+                                      uint16_t clip) {
+    const mzt_theme *th = ui->theme;
+    const bool is_pct = (field == MZT_THRESH_PERCENT);
+    const mzt_hist_hit_kind hit_kind = is_pct ? MZT_HHIT_SCROB_THRESH_PCT : MZT_HHIT_SCROB_THRESH_SECS;
+    if (is_pct) {
+        pane->thresh_pct_box = *ctrl_b;
+    } else {
+        pane->thresh_secs_box = *ctrl_b;
+    }
+    if (mzt_hist_hits_push(ui, hit_kind, ctrl_b, 0, 0) && !editable) {
+        ui->hist_hits[ui->hist_hit_count - 1].kind = MZT_HHIT_NONE;
+    }
+
+    if (ui->hover_deadline_ms > 0.0 && mzt_hover_hit(ui, ctrl_b, allow_hover)) {
+        ui->hover_text = mzt_arena_printf(
+            ui,
+            is_pct
+                ? "Scrobble after %d%% of track duration or %d s, whichever comes first "
+                  "(unknown duration uses %d s). Click to type, drag horizontally, or scroll."
+                : "Scrobble after %d%% of track duration or %d s, whichever comes first "
+                  "(unknown duration uses %d s). Click to type, scroll, or drag horizontally.",
+            pct_val, secs_val, secs_val);
+    }
+
+    bool editing = (pane->thresh_field == field && pane->thresh_input.focused);
+    bool dragging = (pane->thresh_drag_active && pane->thresh_drag_field == field);
+    if (editing) {
+        pane->thresh_box = *ctrl_b;
+        float edit_w = ctrl_b->width - unit_w - 2.0f;
+        if (edit_w < 18.0f) {
+            edit_w = 18.0f;
+        }
+        gishur_box edit_b = {ctrl_b->x, ctrl_b->y + 1.0f, edit_w, ctrl_b->height - 2.0f,
+                             gishur_attach_idx_invalid(), 0U};
+        mzt_emit_text_input(ui, elem, &edit_b, &pane->thresh_input, "",
+                            STYLE_CAPTION, 5.0f, 4.0f, 3.0f, clip, &pane->thresh_input_box);
+        gishur_box unit_b = {edit_b.x + edit_b.width + 2.0f, ctrl_b->y, unit_w, ctrl_b->height,
+                             gishur_attach_idx_invalid(), 0U};
+        mzt_emit_text(ui, elem, &unit_b, is_pct ? "%" : " s", STYLE_CAPTION,
+                      th->text_secondary, false, false, clip);
+        return;
+    }
+
+    const char *label = is_pct ? mzt_arena_printf(ui, "%d%%", value)
+                               : mzt_arena_printf(ui, "%d s", value);
+    bool hov = editable && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, ctrl_b);
+    if (dragging) {
+        mzt_emit_fill(ui, elem, ctrl_b, 4.0f, th->tab_active_bg, clip);
+        mzt_emit_border(ui, elem, ctrl_b, 4.0f, 1.5f, th->accent, clip);
+    } else if (hov) {
+        mzt_emit_fill(ui, elem, ctrl_b, 4.0f, th->btn_hover, clip);
+        mzt_emit_border(ui, elem, ctrl_b, 4.0f, 1.0f, th->accent, clip);
+    } else {
+        mzt_emit_fill_xywh(ui, elem, ctrl_b->x + 3.0f, ctrl_b->y + ctrl_b->height - 2.0f,
+                           ctrl_b->width - 6.0f, 1.0f, 0.0f,
+                           editable ? th->btn_border : th->hairline_dark, clip);
+    }
+    mzt_emit_text(ui, elem, ctrl_b, label, dragging ? STYLE_CAPTION_BOLD : STYLE_CAPTION,
+                  editable ? th->text_primary : th->text_muted, true, false, clip);
+}
+
+static void emit_scrob_backfill_and_threshold(mzt_ui *ui, mzt_history_pane *pane,
+                                              const mzt_ipc_state *ipc, const scrob_strip_metrics *m,
+                                              const char *bf_svc_lbl, bool scrobblers_ready,
+                                              bool allow_hover, float px, float pw,
+                                              float list_bottom, float content_bottom,
+                                              uint16_t outer_clip) {
+    const mzt_theme *th = ui->theme;
+    float strip_h = content_bottom - list_bottom;
+    if (strip_h < 0.0f) {
+        strip_h = 0.0f;
+    }
+    gishur_box bfb = {px, list_bottom, pw, strip_h, gishur_attach_idx_invalid(), 0U};
+    mzt_emit_fill(ui, ID_SCROB_BACKFILL_BAR, &bfb, 0.0f, th->window_base, outer_clip);
+    mzt_emit_fill_xywh(ui, ID_SCROB_BACKFILL_BAR, px, list_bottom, pw, 1.0f, 0.0f, th->hairline_dark, outer_clip);
+
+    bool bf_run = (ipc != NULL && ipc->scrobbler_backfill.running);
+    bool bf_resume = (ui->scrobbler_backfill_svc_idx == 0 && ipc != NULL && ipc->scrobbler_backfill.can_resume_lb);
+    bool bf_can_start = !bf_run && scrobblers_ready && ipc != NULL && ipc->scrobbler_count > 0U;
+    bool bf_can_cancel = bf_run;
+    bool bf_can_reset = bf_can_start;
+    float bx = px + 10.0f;
+    float row1_y = list_bottom + 6.0f;
+    gishur_box b_svc = {bx, row1_y, 106.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+    mzt_hist_hits_push(ui, MZT_HHIT_BF_SVC, &b_svc, 0, 0);
+    mzt_emit_kv_button(ui, ID_SCROB_BF_SVC, &b_svc, bf_svc_lbl, false, false,
+                       allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b_svc), outer_clip);
+    bx += 114.0f;
+    gishur_box b_go = {bx, row1_y, 114.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+    if (bf_can_start) {
+        mzt_hist_hits_push(ui, MZT_HHIT_BF_START, &b_go, 0, 0);
+    }
+    mzt_emit_kv_button_ex(ui, ID_SCROB_BF_START, &b_go,
+                          bf_run ? "Running..." : (bf_resume ? "Resume Backfill" : "Start Backfill"),
+                          !bf_run, bf_run, bf_can_start,
+                          bf_can_start && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b_go), outer_clip);
+    bx += 122.0f;
+    gishur_box b_can = {bx, row1_y, 64.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+    if (bf_can_cancel) {
+        mzt_hist_hits_push(ui, MZT_HHIT_BF_CANCEL, &b_can, 0, 0);
+    }
+    mzt_emit_kv_button_ex(ui, ID_SCROB_BF_CANCEL, &b_can, "Cancel", false, bf_run, bf_can_cancel,
+                          bf_can_cancel && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b_can),
+                          outer_clip);
+    bx += 72.0f;
+    gishur_box b_rst = {bx, row1_y, 60.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+    if (bf_can_reset) {
+        mzt_hist_hits_push(ui, MZT_HHIT_BF_RESET, &b_rst, 0, 0);
+    }
+    mzt_emit_kv_button_ex(ui, ID_SCROB_BF_RESET, &b_rst, "Reset", false, false, bf_can_reset,
+                          bf_can_reset && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b_rst),
+                          outer_clip);
+
+    pane->thresh_editable = scrobblers_ready;
+    float tx = m->thresh_on_row2 ? (px + 10.0f) : (px + pw - 10.0f - m->thresh_w);
+    float ty = m->thresh_on_row2 ? (list_bottom + 34.0f) : row1_y;
+    gishur_box lbl_b = {tx, ty, m->lbl_w, 24.0f, gishur_attach_idx_invalid(), 0U};
+    mzt_emit_text(ui, ID_SCROB_THRESH_LBL, &lbl_b, "Threshold", STYLE_CAPTION,
+                  th->text_secondary, false, false, outer_clip);
+    tx += m->lbl_w + 6.0f;
+
+    gishur_box pct_b = {tx, ty, m->pct_w, 24.0f, gishur_attach_idx_invalid(), 0U};
+    emit_scrob_thresh_control(ui, pane, &pct_b, MZT_THRESH_PERCENT, ID_SCROB_THRESH_PCT,
+                              m->disp_pct, m->disp_pct, m->disp_secs, m->pct_unit_w,
+                              scrobblers_ready, allow_hover, outer_clip);
+    tx += m->pct_w + 6.0f;
+
+    gishur_box or_b = {tx, ty, m->or_w, 24.0f, gishur_attach_idx_invalid(), 0U};
+    mzt_emit_text(ui, ID_SCROB_THRESH_OR, &or_b, "or", STYLE_CAPTION,
+                  th->text_secondary, false, false, outer_clip);
+    tx += m->or_w + 6.0f;
+
+    gishur_box secs_b = {tx, ty, m->secs_w, 24.0f, gishur_attach_idx_invalid(), 0U};
+    emit_scrob_thresh_control(ui, pane, &secs_b, MZT_THRESH_SECONDS, ID_SCROB_THRESH_SECS,
+                              m->disp_secs, m->disp_pct, m->disp_secs, m->secs_unit_w,
+                              scrobblers_ready, allow_hover, outer_clip);
+    tx += m->secs_w;
+
+    if (m->msg_txt[0] != '\0') {
+        gishur_box b_msg = {0};
+        if (m->msg_on_row1) {
+            b_msg = (gishur_box){px + 390.0f, row1_y, pw - 400.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+        } else if (!m->msg_on_row3) {
+            float msg_x = tx + 12.0f;
+            float msg_w = (px + pw - 10.0f) - msg_x;
+            if (msg_w < 0.0f) {
+                msg_w = 0.0f;
+            }
+            b_msg = (gishur_box){msg_x, ty, msg_w, 24.0f, gishur_attach_idx_invalid(), 0U};
+        } else {
+            b_msg = (gishur_box){px + 10.0f, list_bottom + 60.0f, pw - 20.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
+        }
+        if (b_msg.width > 1.0f) {
+            mzt_emit_text(ui, ID_SCROB_BF_MSG, &b_msg, m->msg_txt, STYLE_CAPTION,
+                          m->is_err ? th->err_red : th->text_secondary, false, false, outer_clip);
+        }
+    }
+}
+
 void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishur_box *panel_box,
                                bool is_modal, uint16_t outer_clip) {
     if (ui == NULL || panel_box == NULL) return;
@@ -1586,6 +1830,10 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
     if (pane->inline_row >= 0 && !(live_v2 && ipc->scrobblers_read == MZT_READ_LOADING)) {
         (void)mzt_ui_sync_scrob_inline(ui, pane, ipc);
     }
+    if ((pane->thresh_field != MZT_THRESH_NONE || pane->thresh_drag_armed) &&
+        !(live_v2 && ipc->scrobblers_read == MZT_READ_LOADING)) {
+        (void)mzt_ui_sync_scrob_threshold(ui, pane, ipc);
+    }
     const bool allow_hover = is_modal ? (!ui->hist_dest_popover_open && ui->dlg.active == MZT_DLG_NONE)
                                       : !mzt_has_any_overlay(ui);
     mzt_hist_hits_clear(ui);
@@ -1603,6 +1851,9 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
     if (content_bottom < y + 40.0f) content_bottom = y + 40.0f;
 
     if (subtab == 0) {
+        pane->thresh_pct_box = (gishur_box){0};
+        pane->thresh_secs_box = (gishur_box){0};
+        pane->thresh_editable = false;
         /* Toolbar (38 px): multi-select Destination selector + summary */
         gishur_box tb = hist_box(px, y, pw, 38.0f);
         mzt_emit_fill(ui, ID_VIEW_TOOLBAR, &tb, 0.0f, th->window_base, outer_clip);
@@ -1854,7 +2105,10 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
                       th->accent, false, false, outer_clip);
         y += hdr_h;
 
-        float bf_h = 36.0f;
+        const char *bf_svc_lbl = (ui->scrobbler_backfill_svc_idx == 1) ? "Last.fm" : "ListenBrainz";
+        scrob_strip_metrics strip = {0};
+        compute_scrob_strip_metrics(ui, pane, ipc, bf_svc_lbl, pw, &strip);
+        float bf_h = strip.height;
         float list_bottom = content_bottom - bf_h;
         if (list_bottom < y + 40.0f) list_bottom = y + 40.0f;
 
@@ -1910,62 +2164,8 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
         mzt_emit_overlay_scrollbar_ex(ui, &scroll->sb, &vp, shown_y, scroll->max,
                                      (double)vp.height, ID_SCROLLBAR_THUMB, outer_clip, allow_hover);
 
-        /* Backfill strip (36 px) */
-        gishur_box bfb = {px, list_bottom, pw, bf_h, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_fill(ui, ID_SCROB_BACKFILL_BAR, &bfb, 0.0f, th->window_base, outer_clip);
-        mzt_emit_fill_xywh(ui, ID_SCROB_BACKFILL_BAR, px, list_bottom, pw, 1.0f, 0.0f, th->hairline_dark, outer_clip);
-        const char *bf_svc_lbl = (ui->scrobbler_backfill_svc_idx == 1) ? "Last.fm" : "ListenBrainz";
-        bool bf_run = (ipc != NULL && ipc->scrobbler_backfill.running);
-        bool bf_resume = (ui->scrobbler_backfill_svc_idx == 0 && ipc != NULL && ipc->scrobbler_backfill.can_resume_lb);
-        bool bf_can_start = !bf_run && scrobblers_ready && ipc != NULL && ipc->scrobbler_count > 0U;
-        bool bf_can_cancel = bf_run;
-        bool bf_can_reset = bf_can_start;
-        float bx = px + 10.0f;
-        gishur_box b_svc = {bx, list_bottom + 6.0f, 106.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_hist_hits_push(ui, MZT_HHIT_BF_SVC, &b_svc, 0, 0);
-        mzt_emit_kv_button(ui, ID_SCROB_BF_SVC, &b_svc, bf_svc_lbl, false, false,
-                           allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b_svc), outer_clip);
-        bx += 114.0f;
-        gishur_box b_go = {bx, list_bottom + 6.0f, 114.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-        if (bf_can_start) mzt_hist_hits_push(ui, MZT_HHIT_BF_START, &b_go, 0, 0);
-        mzt_emit_kv_button_ex(ui, ID_SCROB_BF_START, &b_go,
-                              bf_run ? "Running..." : (bf_resume ? "Resume Backfill" : "Start Backfill"),
-                              !bf_run, bf_run, bf_can_start,
-                              bf_can_start && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b_go), outer_clip);
-        bx += 122.0f;
-        gishur_box b_can = {bx, list_bottom + 6.0f, 64.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-        if (bf_can_cancel) mzt_hist_hits_push(ui, MZT_HHIT_BF_CANCEL, &b_can, 0, 0);
-        mzt_emit_kv_button_ex(ui, ID_SCROB_BF_CANCEL, &b_can, "Cancel", false, bf_run, bf_can_cancel,
-                              bf_can_cancel && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b_can), outer_clip);
-        bx += 72.0f;
-        gishur_box b_rst = {bx, list_bottom + 6.0f, 60.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-        if (bf_can_reset) mzt_hist_hits_push(ui, MZT_HHIT_BF_RESET, &b_rst, 0, 0);
-        mzt_emit_kv_button_ex(ui, ID_SCROB_BF_RESET, &b_rst, "Reset", false, false, bf_can_reset,
-                              bf_can_reset && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b_rst), outer_clip);
-        bx += 68.0f;
-        const char *msg_txt = "";
-        bool is_err = false;
-        if (ipc != NULL && ipc->scrobbler_removal_pending) {
-            msg_txt = "Removing scrobbler...";
-        } else if (ipc != NULL && ipc->scrobbler_toggles_pending) {
-            msg_txt = "Waiting for scrobbler settings...";
-        } else if (bf_run && ipc != NULL) {
-            msg_txt = ipc->scrobbler_backfill.message[0]
-                ? ipc->scrobbler_backfill.message
-                : mzt_arena_printf(ui, "Backfilling %s (%d / %d)",
-                                   ipc->scrobbler_backfill.service[0] ? ipc->scrobbler_backfill.service : bf_svc_lbl,
-                                   ipc->scrobbler_backfill.imported, ipc->scrobbler_backfill.total);
-        } else if (ipc != NULL && ipc->scrobbler_notice[0] != '\0') {
-            msg_txt = ipc->scrobbler_notice;
-            is_err = ipc->scrobbler_notice_is_error;
-        } else if (ipc != NULL) {
-            msg_txt = mzt_arena_printf(ui, "Threshold: %d%% or %ds",
-                                       ipc->scrobble_percent > 0 ? ipc->scrobble_percent : 50,
-                                       ipc->scrobble_min_secs > 0 ? ipc->scrobble_min_secs : 30);
-        }
-        gishur_box b_msg = {bx, list_bottom + 6.0f, px + pw - bx - 10.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, ID_SCROB_BF_MSG, &b_msg, msg_txt, STYLE_CAPTION,
-                      is_err ? th->err_red : th->text_secondary, false, false, outer_clip);
+        emit_scrob_backfill_and_threshold(ui, pane, ipc, &strip, bf_svc_lbl, scrobblers_ready,
+                                          allow_hover, px, pw, list_bottom, content_bottom, outer_clip);
 
         /* Scrobblers Footer (40 px): Offline mode | Last.fm API settings... */
         gishur_box ftr = hist_box(px, content_bottom, pw, footer_h);

@@ -3,6 +3,7 @@
 #include "p6/p6_utf8.h"
 #include "sha256.h"
 
+#include <assert.h>
 #include <inttypes.h>
 #include <math.h>
 #include <stdarg.h>
@@ -139,6 +140,17 @@ static const char *node(mzt_access *a, const char *parent, gishur_box b,
     *n = (ush_access_node){copy(a, id), parent, role, copy(a, name && *name ? name : role), "", copy(a, value),
                             (int32_t)x, (int32_t)y, (int32_t)(r-x), (int32_t)(end-y), flags, actions};
     return n->id;
+}
+
+static const char *node_with_desc(mzt_access *a, const char *parent, gishur_box b,
+                                  const char *id, const char *role, const char *name,
+                                  const char *description, const char *value,
+                                  uint32_t flags, uint32_t actions) {
+    const char *out = node(a, parent, b, id, role, name, value, flags, actions);
+    if (out != NULL && description != NULL && *description != '\0') {
+        a->nodes[a->tree.count - 1].description = copy(a, description);
+    }
+    return out;
 }
 
 static void button(mzt_access *a, const char *parent, gishur_box b, const char *id, const char *name) {
@@ -427,8 +439,10 @@ static void history(mzt_access *a, const char *p) {
         "", "Listening history", "Scrobblers", "Destinations", "Listen", "Scrobble selected",
         "Forget track's listening behavior", "Retry pending", "Clear backlog", "Refresh", "Enabled",
         "Destination name", "Destination URL", "Test", "Credentials", "Manage credentials", "Remove",
-        "Add destination", "Offline", "Last.fm API", "Backfill service", "Start", "Cancel", "Reset"
+        "Add destination", "Offline", "Last.fm API", "Backfill service", "Start", "Cancel", "Reset",
+        "Scrobble threshold percentage", "Scrobble threshold seconds"
     };
+    static_assert(COUNT(names) == MZT_HHIT_SCROB_THRESH_SECS + 1, "history access names");
     if (!pane || tab < 0 || tab > 1) return;
     gishur_box vp = pane->tabs[tab].viewport;
     const char *list = node(a, p, vp, "history/list", "list", names[1 + tab], "", ENABLED, SCROLL);
@@ -454,7 +468,8 @@ static void history(mzt_access *a, const char *p) {
             name = r->track.title;
             role = "row";
             flags = (r->placeholder ? 0 : ENABLED) | SELECTED(ush_selection_contains(pane->selection, (size_t)j));
-            if (!pane->inline_input.focused && !u->player_focus && selection_focus(pane->selection, j)) flags |= FOCUSED;
+            if (!pane->inline_input.focused && !pane->thresh_input.focused && !u->player_focus &&
+                selection_focus(pane->selection, j)) flags |= FOCUSED;
         } else if (h->control == MZT_HHIT_TAB_LOG || h->control == MZT_HHIT_TAB_SCROB) {
             role = "tab";
             flags |= SELECTED(tab == j);
@@ -473,6 +488,26 @@ static void history(mzt_access *a, const char *p) {
         } else if (h->control == MZT_HHIT_SCROB_OFFLINE) {
             role = "checkbox";
             flags |= CHECKED(u->scrobbler_offline_mode);
+        } else if (h->control == MZT_HHIT_SCROB_THRESH_PCT || h->control == MZT_HHIT_SCROB_THRESH_SECS) {
+            bool is_pct = (h->control == MZT_HHIT_SCROB_THRESH_PCT);
+            mzt_scrob_thresh_field field = is_pct ? MZT_THRESH_PERCENT : MZT_THRESH_SECONDS;
+            bool editing = (pane->thresh_field == field && pane->thresh_input.focused);
+            bool dragging = (pane->thresh_drag_active && pane->thresh_drag_field == field);
+            int cur_val = dragging ? pane->thresh_drag_preview
+                : (is_pct ? mzt_scrob_threshold_percent(a->st) : mzt_scrob_threshold_seconds(a->st));
+            const char *val = editing ? p6_text_input_text(&pane->thresh_input)
+                : (is_pct ? format(a, "%d%%", cur_val) : format(a, "%d s", cur_val));
+            const char *desc = is_pct
+                ? "Percentage of track duration before scrobbling, 1 to 100. "
+                  "Whichever comes first with seconds; tracks with unknown duration use seconds."
+                : "Seconds before scrobbling, 1 to 3600. "
+                  "Whichever comes first with percentage; also used when track duration is unknown.";
+            uint32_t tflags = (h->kind == MZT_HHIT_NONE ? 0U : (ENABLED | USH_ACCESS_EDITABLE)) |
+                              (editing ? FOCUSED : 0U);
+            node_with_desc(a, parent, b,
+                           is_pct ? "history/threshold-percent" : "history/threshold-seconds",
+                           "entry", name, desc, val, tflags, ACT | FOCUS | USH_ACCESS_TEXT | SCROLL);
+            continue;
         }
         node(a, parent, b, id, role, name, "", flags, actions);
     }

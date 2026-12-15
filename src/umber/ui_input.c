@@ -3390,6 +3390,7 @@ static bool handle_wheel(mzt_ui *ui, float mx, float my, float wheel_y,
     mzt_history_pane *history = mzt_ui_active_history_pane(ui);
     if (history != NULL &&
         (overlay == MZT_OVERLAY_MODAL_BASE + MZT_MODAL_SCROBBLING || (!ctrl && !mzt_has_any_overlay(ui)))) {
+        if (mzt_ui_handle_scrob_threshold_wheel(ui, ipc, NULL, mx, my, wheel_y)) return true;
         mzt_history_scroll *scroll = &history->tabs[mzt_ui_active_history_subtab(ui)];
         if (mzt_point_in_box(mx, my, &scroll->viewport)) {
             if (scroll->sb.dragging) return true;
@@ -5817,7 +5818,8 @@ static bool hint_editor(const mzt_ui *ui) {
     return ui->player_focus != 0 || ui->overlay_opener_input != NULL || (ui->psb_open && ui->psb_input.focused) ||
            ui->lib_active_filter_panel >= 0 ||
            ui->ext_search_input.focused || (ui->view == MZT_VIEW_SEARCH && ui->search_input.focused) ||
-           (ui->view == MZT_VIEW_HISTORY && ui->history_view.inline_input.focused) ||
+           (ui->view == MZT_VIEW_HISTORY &&
+            (ui->history_view.inline_input.focused || ui->history_view.thresh_input.focused)) ||
            ui->active_sheet != MZT_SHEET_NONE || ui->active_modal != MZT_MODAL_NONE;
 }
 
@@ -6414,6 +6416,7 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
     case MZT_ACT_HIST_LOG:
     case MZT_ACT_HIST_SCROBBLERS:
         mzt_ui_commit_scrob_inline(ui, ipc, win);
+        mzt_ui_commit_scrob_threshold(ui, ipc, win);
         mzt_overlay_remember_focus(ui);
         mzt_close_all_popups(ui);
         ui->history_modal_subtab = action_id == MZT_ACT_HIST_LOG ? 0 : 1;
@@ -6423,9 +6426,12 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
         break;
     case MZT_ACT_HIST_ADD_SCROBBLER:
         mzt_ui_commit_scrob_inline(ui, ipc, win);
+        mzt_ui_commit_scrob_threshold(ui, ipc, win);
         mzt_dialogs_open_scrobble_creds(ui, NULL, ipc, win);
         break;
     case MZT_ACT_HIST_BACKFILL:
+        mzt_ui_commit_scrob_inline(ui, ipc, win);
+        mzt_ui_commit_scrob_threshold(ui, ipc, win);
         mzt_close_all_popups(ui);
         ui->history_modal_subtab = 1;
         ui->active_modal = MZT_MODAL_SCROBBLING;
@@ -6566,6 +6572,8 @@ static bool handle_modal_click(mzt_ui *ui, float mx, float my, mzt_ipc *ipc, SDL
         if (mzt_point_in_popup(mx, my, &ui->popup_modal_close_rect) ||
             !mzt_point_in_popup(mx, my, &ui->popup_modal_rect)) {
             mzt_ui_commit_scrob_inline(ui, ipc, win);
+            mzt_ui_commit_scrob_threshold(ui, ipc, win);
+            mzt_ui_cancel_scrob_threshold_drag(ui, win);
             mzt_popup_scroll_reset(ui, MZT_POPUP_SCROLL_HISTORY_DEST);
             ui->hist_dest_popover_open = false;
             ui->active_modal = MZT_MODAL_NONE;
@@ -6583,6 +6591,10 @@ static bool handle_modal_click(mzt_ui *ui, float mx, float my, mzt_ipc *ipc, SDL
         }
         if (ui->history_modal.inline_row >= 0 && !mzt_point_in_box(mx, my, &ui->history_modal.inline_box)) {
             mzt_ui_commit_scrob_inline(ui, ipc, win);
+        }
+        if (ui->history_modal.thresh_field != MZT_THRESH_NONE &&
+            !mzt_point_in_box(mx, my, &ui->history_modal.thresh_box)) {
+            mzt_ui_commit_scrob_threshold(ui, ipc, win);
         }
         return true;
     }
@@ -10018,6 +10030,8 @@ static bool release_text_drags(mzt_ui *ui) {
     if (p6_text_input_mouse_up(&ui->psb_input)) handled = true;
     if (p6_text_input_mouse_up(&ui->history_view.inline_input)) handled = true;
     if (p6_text_input_mouse_up(&ui->history_modal.inline_input)) handled = true;
+    if (p6_text_input_mouse_up(&ui->history_view.thresh_input)) handled = true;
+    if (p6_text_input_mouse_up(&ui->history_modal.thresh_input)) handled = true;
     if (p6_text_input_mouse_up(&ui->modal_text_input)) handled = true;
     if (mzt_dialogs_handle_mouse_up(ui)) handled = true;
     return handled;
@@ -10069,6 +10083,7 @@ void mzt_ui_cancel_interaction(mzt_ui *ui, SDL_Window *win) {
     (void)release_text_drags(ui);
     (void)release_scrollbar_drags(ui);
     mzt_ui_cancel_modal_sb_drags(ui);
+    mzt_ui_cancel_scrob_threshold_drag(ui, win);
     rs_queue_end_drag(ui);
     ui->seek_dragging = false;
     free(ui->queue_drag);
@@ -10213,6 +10228,9 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                          uint64_t overlay) {
     bool contained = overlay != 0U || mzt_has_any_overlay(ui);
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    if (ev->type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+        mzt_ui_cancel_scrob_threshold_drag(ui, win);
+    }
     if (ui->row_drag_armed && (contained || ev->type == SDL_EVENT_WINDOW_FOCUS_LOST ||
         ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN || ev->type == SDL_EVENT_KEY_DOWN)) {
         ui->row_drag_armed = ui->row_drag_active = false;
@@ -10271,6 +10289,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
 
         mzt_history_pane *history = mzt_ui_active_history_pane(ui);
         if (history != NULL && (overlay == MZT_OVERLAY_MODAL_BASE + MZT_MODAL_SCROBBLING || !contained)) {
+            if (mzt_ui_handle_scrob_threshold_motion(ui, st, win, mx, lmb_held)) return true;
             mzt_history_scroll *scroll = &history->tabs[mzt_ui_active_history_subtab(ui)];
             bool redraw = false;
             if (mzt_overlay_sb_mouse_move(&scroll->sb, &scroll->smooth, &scroll->y, mx, my, lmb_held, &redraw) ||
@@ -10598,6 +10617,10 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         if (ui->active_modal == MZT_MODAL_TEXT_PROMPT &&
             mzt_point_in_popup(mx, my, &ui->popup_prompt_input_rect)) {
             want_cursor = 3;
+        } else if (ui->active_modal == MZT_MODAL_SCROBBLING && history != NULL &&
+                   history->thresh_field != MZT_THRESH_NONE && history->thresh_input.focused &&
+                   mzt_point_in_box(mx, my, &history->thresh_input_box)) {
+            want_cursor = 3;
         } else if (!mzt_has_any_overlay(ui) && ui->has_gframe) {
             mzt_splitter_id hs = hit_splitter_at(ui, mx, my);
             if (hs != MZT_SPLIT_NONE) {
@@ -10634,12 +10657,17 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 }
             }
             if (want_cursor == 0) {
-                uint64_t hover_id = 0ULL;
-                if (mzt_ui_hit_test_node(ui, mx, my, &hover_id, NULL) &&
-                    (hover_id == ID_SEARCH_BOX || hover_id == ID_EXT_SEARCH_BOX ||
-                     hover_id == ID_AS_FILTER_BOX || hover_id == ID_ALBUM_FILTER_BOX ||
-                     hover_id == ID_TRACK_FILTER_BOX)) {
+                if (history != NULL && history->thresh_field != MZT_THRESH_NONE && history->thresh_input.focused &&
+                    mzt_point_in_box(mx, my, &history->thresh_input_box)) {
                     want_cursor = 3;
+                } else {
+                    uint64_t hover_id = 0ULL;
+                    if (mzt_ui_hit_test_node(ui, mx, my, &hover_id, NULL) &&
+                        (hover_id == ID_SEARCH_BOX || hover_id == ID_EXT_SEARCH_BOX ||
+                         hover_id == ID_AS_FILTER_BOX || hover_id == ID_ALBUM_FILTER_BOX ||
+                         hover_id == ID_TRACK_FILTER_BOX)) {
+                        want_cursor = 3;
+                    }
                 }
             }
         }
@@ -10692,6 +10720,11 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
     }
 
     case SDL_EVENT_MOUSE_BUTTON_UP: {
+        if (ev->button.button == SDL_BUTTON_LEFT &&
+            (!contained || overlay == MZT_OVERLAY_MODAL_BASE + MZT_MODAL_SCROBBLING) &&
+            mzt_ui_handle_scrob_threshold_mouse_up(ui, ipc, win)) {
+            return true;
+        }
         if (contained) {
             if (ev->button.button == SDL_BUTTON_LEFT) {
                 (void)release_text_drags(ui);
@@ -10961,6 +10994,10 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             }
             if (ui->history_view.inline_row >= 0 && !mzt_point_in_box(mx, my, &ui->history_view.inline_box)) {
                 mzt_ui_commit_scrob_inline(ui, ipc, win);
+            }
+            if (ui->history_view.thresh_field != MZT_THRESH_NONE &&
+                !mzt_point_in_box(mx, my, &ui->history_view.thresh_box)) {
+                mzt_ui_commit_scrob_threshold(ui, ipc, win);
             }
         }
 
@@ -12485,6 +12522,15 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                                            (uint64_t)mzt_now_ms(), vw_in, &geom, &changed);
             mzt_sync_text_input_mode(ui, win);
             return true;
+        }
+        if ((!contained || ui->active_modal == MZT_MODAL_SCROBBLING) && history != NULL) {
+            if (history->thresh_drag_armed && key == SDLK_ESCAPE) {
+                mzt_ui_cancel_scrob_threshold_drag(ui, win);
+                return true;
+            }
+            if (history->thresh_field != MZT_THRESH_NONE && history->thresh_input.focused) {
+                return mzt_ui_handle_scrob_threshold_key(ui, ipc, win, key, mod);
+            }
         }
 
         if (ui->active_modal == MZT_MODAL_CONFIRM_FORGET) {

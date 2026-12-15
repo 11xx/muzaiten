@@ -151,10 +151,20 @@ static bool password_focused(const mzt_ui *ui) {
     return (ui->active_sheet == MZT_SHEET_AUTH && ui->auth_password.focused) || mzt_dialogs_has_password_focus(ui);
 }
 
-static bool focus_entry(mzt_ui *ui, SDL_Window *win, const char *id, bool set_focus) {
+static bool focus_entry(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, const char *id, bool set_focus) {
     if (!strcmp(id, "settings/find") && mzt_settings_hosted(ui)) {
-        if (set_focus) (void)mzt_settings_activate(ui, MZT_SETTINGS_PAGES, NULL, win);
+        if (set_focus) (void)mzt_settings_activate(ui, MZT_SETTINGS_PAGES, ipc, win);
         return ui->hub.searching;
+    }
+    if (!strcmp(id, "history/threshold-percent") || !strcmp(id, "history/threshold-seconds")) {
+        mzt_scrob_thresh_field field = !strcmp(id, "history/threshold-percent")
+            ? MZT_THRESH_PERCENT : MZT_THRESH_SECONDS;
+        mzt_history_pane *pane = mzt_ui_active_history_pane(ui);
+        if (pane == NULL || mzt_ui_active_history_subtab(ui) != 1) return false;
+        if (set_focus && (pane->thresh_field != field || !pane->thresh_input.focused)) {
+            (void)mzt_ui_begin_scrob_threshold_edit(ui, ipc, win, field);
+        }
+        return pane->thresh_field == field && pane->thresh_input.focused;
     }
     if (ui->active_sheet == MZT_SHEET_SETTINGS) {
         int slot = !strcmp(id, "settings/volume") ? 0 : !strcmp(id, "settings/slice") ? 1 : -1;
@@ -178,7 +188,7 @@ static bool focus_entry(mzt_ui *ui, SDL_Window *win, const char *id, bool set_fo
 static const char *semantic(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, const ush_access_node *node,
                             const ush_access_node *hit, bool activate, float x, float y) {
     if (node->actions & USH_ACCESS_TEXT)
-        return focus_entry(ui, win, node->id, true) ? NULL : "inactive";
+        return focus_entry(ui, ipc, win, node->id, true) ? NULL : "inactive";
     uint64_t player = mzt_access_player_id(node->id);
     if (player) {
         gishur_box box;
@@ -288,7 +298,7 @@ const char *mzt_access_action(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win,
             if (hit != node) return "inactive";
             click(ui, ipc, win, mx, my, SDL_BUTTON_LEFT, 1);
         }
-        if (!focus_entry(ui, win, node->id, !r->physical && r->node) ||
+        if (!focus_entry(ui, ipc, win, node->id, !r->physical && r->node) ||
             password_focused(ui)) return "inactive";
         if (!*r->text) return NULL;
         SDL_Event event = {.text = {.type = SDL_EVENT_TEXT_INPUT, .text = r->text}};

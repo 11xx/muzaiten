@@ -274,6 +274,44 @@ static void scrobblers_access(mzt_ipc *ipc) {
     ui->history_subtab = 0;
 }
 
+static void scrobbler_threshold(void) {
+    int saved_pct = state->scrobble_percent;
+    int saved_secs = state->scrobble_min_secs;
+    mzt_conn_state saved_conn = state->conn;
+    state->scrobble_percent = 50;
+    state->scrobble_min_secs = 240;
+
+    const uint32_t want_flags = USH_ACCESS_ENABLED | USH_ACCESS_EDITABLE | USH_ACCESS_FOCUSABLE;
+    const uint32_t want_acts = USH_ACCESS_ACTIVATE | USH_ACCESS_FOCUS | USH_ACCESS_TEXT | USH_ACCESS_SCROLL;
+    for (int modal = 0; modal < 2; ++modal) {
+        mzt_ui_set_view(ui, modal ? MZT_VIEW_LIBRARY : MZT_VIEW_HISTORY);
+        ui->active_modal = modal ? MZT_MODAL_SCROBBLING : MZT_MODAL_NONE;
+        if (modal) ui->history_modal_subtab = 1;
+        else ui->history_subtab = 1;
+        const int widths[2] = {1280, modal ? 548 : 500};
+        for (int wi = 0; wi < 2; ++wi) {
+            build_sized(widths[wi], 600);
+            const ush_access_node *pct = get("history/threshold-percent");
+            const ush_access_node *secs = get("history/threshold-seconds");
+            assert(!strcmp(pct->role, "entry") && !strcmp(secs->role, "entry"));
+            assert(!strcmp(pct->value, "50%") && !strcmp(secs->value, "240 s"));
+            assert(strstr(pct->description, "unknown duration") && strstr(secs->description, "unknown duration"));
+            assert((pct->flags & want_flags) == want_flags && (secs->flags & want_flags) == want_flags);
+            assert((pct->actions & want_acts) == want_acts && (secs->actions & want_acts) == want_acts);
+        }
+    }
+    state->conn = MZT_CONN_DISCONNECTED;
+    build(800);
+    assert(!(get("history/threshold-percent")->flags & USH_ACCESS_ENABLED));
+    assert(!(get("history/threshold-seconds")->flags & USH_ACCESS_ENABLED));
+    ui->active_modal = MZT_MODAL_NONE;
+    ui->history_subtab = 0;
+    ui->history_modal_subtab = 0;
+    state->conn = saved_conn;
+    state->scrobble_percent = saved_pct;
+    state->scrobble_min_secs = saved_secs;
+}
+
 int main(void) {
     assert(getenv("MUZAITEN_STATE_ROOT"));
     mzt_paths paths;
@@ -296,6 +334,7 @@ int main(void) {
     editors(ipc);
     overlays(ipc);
     scrobblers_access(ipc);
+    scrobbler_threshold();
     for (int i = MZT_VIEW_QUEUE; i <= MZT_VIEW_DIAGNOSTICS; ++i) {
         mzt_ui_set_view(ui, (mzt_view)i);
         build(800);
