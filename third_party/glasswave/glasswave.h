@@ -107,6 +107,10 @@ typedef struct gw_host {
     SDL_GPUDevice *device;
     const struct umber_face *faces;
     size_t face_count;
+    /* Optional editor pass after layout and before composition. The host
+     * may resolve anchors and submit an overlay for this exact frame. */
+    void (*decorate)(void *user, int width, int height);
+    void *user;
 } gw_host;
 gw_view *gw_open_on(SDL_Window *win, gw_style style, bool reduced, const gw_host *host);
 void gw_close(gw_view *v);

@@ -16,22 +16,21 @@ static const double GW_FIXED_DT = 1.0 / 240.0;
 static const double GW_STEP_EPS = 1.0e-12;
 static const double GW_MAX_ACTIVE_DT = 0.25;
 static const double GW_SILENT_FLUSH_DT = 8.0;
-static const double GW_BREATH_HZ = 0.14;
 
-static const double GW_TWO_PI = 6.28318530717958647692;
 static const float GW_WAVE_SPEED = 0.56f;
 static const float GW_VISCOSITY = 0.0038f;
 static const float GW_STIFFNESS = 10.5f;
 static const float GW_DAMPING = 3.8f;
 
-static const float GW_ENV_FAST_ALPHA = 0.10384f;
-static const float GW_ENV_SLOW_ALPHA = 0.01294f;
+static const float GW_ENV_FAST_ALPHA = 0.06932f;
+static const float GW_ENV_SLOW_ALPHA = 0.009425f;
 
-static const float GW_FLUX_DEADZONE = 0.095f;
-static const float GW_FLUX_KNEE = 0.12f;
-static const float GW_GAIN_CONTRAST = 12.0f;
-static const float GW_GAIN_BREATH = 4.4f;
-static const float GW_GAIN_FLUX = 82.0f;
+static const float GW_FLUX_DEADZONE = 0.016f;
+static const float GW_FLUX_KNEE = 0.065f;
+static const float GW_FLUX_NEG_WEIGHT = 0.65f;
+static const float GW_GAIN_CONTRAST = 9.0f;
+static const float GW_GAIN_FLUX = 22.0f;
+static const float GW_FLUX_MEAN_SUB = 0.78f;
 
 static const float GW_IMPULSE_SIGMA = 0.042f;
 static const float GW_IMPULSE_GAIN = 5.2f;
@@ -79,6 +78,11 @@ static float band_weight(size_t idx) {
     return 1.0f - 0.38f * t * (0.45f + 0.55f * t);
 }
 
+static float flux_band_weight(size_t idx) {
+    float t = (float)idx / (float)(GW_VISCOUS_BANDS - 1);
+    return 1.0f - 0.18f * t * (0.45f + 0.55f * t);
+}
+
 static void smooth_bands_5tap(const float in[GW_VISCOUS_BANDS], float out[GW_VISCOUS_BANDS]) {
     for (size_t i = 0; i < GW_VISCOUS_BANDS; ++i) {
         size_t im2 = (i >= 2) ? (i - 2) : 0;
@@ -114,9 +118,10 @@ static float sample_band_curve(const float curve[GW_VISCOUS_BANDS], float u) {
 
 static float update_envelopes(gw_viscous *s, const float raw[GW_VISCOUS_BANDS], float bed_smooth[GW_VISCOUS_BANDS],
                               float flux_smooth[GW_VISCOUS_BANDS]) {
-    float fast_weighted[GW_VISCOUS_BANDS];
-    float slow_weighted[GW_VISCOUS_BANDS];
-    float fast_smooth[GW_VISCOUS_BANDS];
+    float bed_a[GW_VISCOUS_BANDS];
+    float bed_b[GW_VISCOUS_BANDS];
+    float diff_a[GW_VISCOUS_BANDS];
+    float diff_b[GW_VISCOUS_BANDS];
     float max_env = 0.0f;
 
     for (size_t b = 0; b < GW_VISCOUS_BANDS; ++b) {
@@ -133,24 +138,34 @@ static float update_envelopes(gw_viscous *s, const float raw[GW_VISCOUS_BANDS], 
             max_env = s->env_slow[b];
         }
 
-        float w = band_weight(b);
-        fast_weighted[b] = w * s->env_fast[b];
-        slow_weighted[b] = w * s->env_slow[b];
+        bed_a[b] = band_weight(b) * s->env_slow[b];
+        diff_a[b] = flux_band_weight(b) * (s->env_fast[b] - s->env_slow[b]);
     }
 
-    smooth_bands_5tap(fast_weighted, fast_smooth);
-    smooth_bands_5tap(slow_weighted, bed_smooth);
+    smooth_bands_5tap(bed_a, bed_b);
+    smooth_bands_5tap(bed_b, bed_smooth);
+
+    smooth_bands_5tap(diff_a, diff_b);
+    smooth_bands_5tap(diff_b, diff_a);
+    smooth_bands_5tap(diff_a, diff_b);
 
     for (size_t b = 0; b < GW_VISCOUS_BANDS; ++b) {
-        float excess = (fast_smooth[b] - bed_smooth[b]) - GW_FLUX_DEADZONE;
-        flux_smooth[b] = (excess > 0.0f) ? (excess * excess / (excess + GW_FLUX_KNEE)) : 0.0f;
+        float d = diff_b[b];
+        float ad = fabsf(d);
+        if (ad > GW_FLUX_DEADZONE) {
+            float excess = ad - GW_FLUX_DEADZONE;
+            float mag = excess / (excess + GW_FLUX_KNEE);
+            flux_smooth[b] = (d >= 0.0f) ? mag : (-GW_FLUX_NEG_WEIGHT * mag);
+        } else {
+            flux_smooth[b] = 0.0f;
+        }
     }
 
     return max_env;
 }
 
-static void build_force(gw_viscous *s, const float bed_curve[GW_VISCOUS_BANDS],
-                        const float flux_curve[GW_VISCOUS_BANDS], float force[GW_VISCOUS_NODES]) {
+static void build_force(const float bed_curve[GW_VISCOUS_BANDS], const float flux_curve[GW_VISCOUS_BANDS],
+                        float force[GW_VISCOUS_NODES]) {
     float bed_nodes[GW_VISCOUS_NODES];
     float flux_nodes[GW_VISCOUS_NODES];
     float bed_sum = 0.0f;
@@ -163,7 +178,7 @@ static void build_force(gw_viscous *s, const float bed_curve[GW_VISCOUS_BANDS],
         float b = sample_band_curve(bed_curve, u);
         float f = sample_band_curve(flux_curve, u);
         bed_nodes[i] = (b > 0.0f) ? b : 0.0f;
-        flux_nodes[i] = (f > 0.0f) ? f : 0.0f;
+        flux_nodes[i] = f;
         bed_sum += bed_nodes[i];
         flux_sum += flux_nodes[i];
     }
@@ -171,39 +186,11 @@ static void build_force(gw_viscous *s, const float bed_curve[GW_VISCOUS_BANDS],
     float inv_n = 1.0f / (float)GW_VISCOUS_NODES;
     float bed_mean = bed_sum * inv_n;
     float flux_mean = flux_sum * inv_n;
-    if (bed_mean > GW_DENORM_EPS) {
-        s->phase += GW_FIXED_DT * GW_BREATH_HZ;
-        if (s->phase >= 1.0) {
-            s->phase -= 1.0;
-        }
-    }
-
-    const double dtheta = GW_TWO_PI / (double)(GW_VISCOUS_NODES - 1);
-    const double c1_step = cos(dtheta);
-    const double s1_step = sin(dtheta);
-    const double c2_step = cos(2.0 * dtheta);
-    const double s2_step = sin(2.0 * dtheta);
-
-    double c1 = cos(GW_TWO_PI * 2.0 * s->phase);
-    double s1 = sin(GW_TWO_PI * 2.0 * s->phase);
-    double c2 = cos(-GW_TWO_PI * s->phase);
-    double s2 = sin(-GW_TWO_PI * s->phase);
 
     for (size_t i = 0; i < GW_VISCOUS_NODES; ++i) {
-        float breath_wave = (float)(0.65 * s2 + 0.35 * s1);
         float f_contrast = GW_GAIN_CONTRAST * (bed_nodes[i] - bed_mean);
-        float f_breath = GW_GAIN_BREATH * bed_mean * breath_wave;
-        float f_flux = GW_GAIN_FLUX * (flux_nodes[i] - 0.25f * flux_mean);
-        force[i] = f_contrast + f_breath + f_flux;
-
-        double nc1 = c1 * c1_step - s1 * s1_step;
-        double ns1 = s1 * c1_step + c1 * s1_step;
-        double nc2 = c2 * c2_step - s2 * s2_step;
-        double ns2 = s2 * c2_step + c2 * s2_step;
-        c1 = nc1;
-        s1 = ns1;
-        c2 = nc2;
-        s2 = ns2;
+        float f_flux = GW_GAIN_FLUX * (flux_nodes[i] - GW_FLUX_MEAN_SUB * flux_mean);
+        force[i] = f_contrast + f_flux;
     }
 }
 
@@ -281,7 +268,7 @@ static bool step_substep(gw_viscous *s, const float raw[GW_VISCOUS_BANDS], bool 
     float force[GW_VISCOUS_NODES];
     float max_env = update_envelopes(s, raw, bed_smooth, flux_smooth);
 
-    build_force(s, bed_smooth, flux_smooth, force);
+    build_force(bed_smooth, flux_smooth, force);
 
     float max_disp = 0.0f;
     float max_vel = 0.0f;

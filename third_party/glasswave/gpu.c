@@ -706,3 +706,16 @@ bool gw_gpu_draw(gw_gpu *gpu, int w, int h, const gw_uniforms *scene, const uint
                  const uint8_t *art, uint64_t art_revision, uint8_t *out) {
     return gw_gpu_draw_region(gpu, w, h, scene, overlay, overlay_revision, art, art_revision, out, NULL);
 }
+
+bool gw_gpu_capture(gw_gpu *g, int w, int h, const gw_uniforms *u, const uint8_t *labels, const uint8_t *art,
+                    uint8_t *rgba) {
+    /* Replay on the same device without touching the live swapchain, its upload
+     * revisions, or any in-flight overlay. No device teardown on pin capture. */
+    gw_gpu *off = gw_gpu_open_on(NULL, g->device);
+    if (!off) {
+        return false;
+    }
+    bool ok = gw_gpu_draw(off, w, h, u, labels, 1, art, 1, rgba);
+    gw_gpu_close(off);
+    return ok;
+}

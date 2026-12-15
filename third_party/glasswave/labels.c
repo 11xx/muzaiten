@@ -10,7 +10,7 @@ enum { UI, MONO, DISPLAY = 14, MAX_LABELS = 64 };
 static const uint32_t cream = 0xffe6f3ff, dim = 0xffb3bfc7, accent = 0xff8bceff, muted = 0xff716c6a;
 typedef enum align { LEFT, CENTER, RIGHT } align;
 typedef struct signature {
-    int width, height, seconds, duration, style, repeat, count, volume_x;
+    int width, height, seconds, duration, style, repeat, count;
     bool reduced, playing, shuffle, can_move, can_like, liked, volume, can_seek, connected, no_repeat, no_shuffle,
         can_start, queue_pending;
     struct {
@@ -259,9 +259,6 @@ static void words(gw_labels *a, const gw_layout *l, const gw_frame *f, const sig
     bool phone = l->portrait, center = phone;
     const gw_track *t = &f->tracks[0];
     bool present = v->count > 0;
-    if (!phone) {
-        label(a, box(left + 48 * s, 0, 224 * s, 72 * s), "Now Playing", 20 * s, 500, UI, cream, LEFT);
-    }
     char by[464];
     snprintf(by, sizeof by, "%s%s%s", t->artist, t->artist[0] && t->album[0] ? "   ·   " : "", t->album);
     const char *title = present ? (t->title[0] ? t->title : "Untitled")
@@ -331,27 +328,9 @@ static void words(gw_labels *a, const gw_layout *l, const gw_frame *f, const sig
     }
 }
 
-static void volume_mark(pen p, const gw_layout *l, const signature *v) {
-    gw_labels *a = p.a;
-    float s = l->scale;
-    line(a, l->volume.x, p.y, l->volume.x + l->volume.w, p.y, 3 * s, 0xff5b5b5c);
-    line(a, l->volume.x, p.y, v->volume_x, p.y, 3 * s, p.ink);
-    line(a, v->volume_x, p.y, v->volume_x, p.y, 21 * s, 0xff849cba);
-    line(a, v->volume_x, p.y, v->volume_x, p.y, 18 * s, 0xff393533);
-    line(a, v->volume_x - 2 * s, p.y - 6 * s, v->volume_x + 2 * s, p.y - 6 * s, 2 * s, cream);
-    line(a, v->volume_x, p.y + 5 * s, v->volume_x + 4 * s, p.y + 5 * s, 4 * s, accent);
-}
-
 static void icons(gw_labels *a, const gw_layout *l, const gw_frame *f, const signature *v) {
     float s = l->scale, left = l->footer.x, right = l->width - left, foot = l->footer.y,
           header = (l->portrait ? 72 : 50) * s;
-    if (!l->portrait) {
-        pen logo = {a, left + 17 * s, 36 * s, s, accent};
-        for (int i = -3; i <= 3; i++) {
-            float amp = 2 + 10 * powf(cosf(i * .51f), 2);
-            stroke(logo, i * 5, -amp, i * 5, amp, 2.4f);
-        }
-    }
     line(a, left, foot, right, foot, fmaxf(1, s), 0x806e8394);
     line(a, left, foot + header - 4 * s, right, foot + header - 4 * s, fmaxf(1, s), 0x606e8394);
     for (int i = 0; i < l->n; i++) {
@@ -367,7 +346,6 @@ static void icons(gw_labels *a, const gw_layout *l, const gw_frame *f, const sig
             break;
         }
         case GW_VOLUME:
-            volume_mark(p, l, v);
             p.x = l->volume.x - 31 * s;
             stroke(p, -10, -4, -10, 4, 1.8f);
             stroke(p, -10, -4, -5, -4, 1.8f);
@@ -515,25 +493,6 @@ static bool patch_elapsed(gw_labels *a, const gw_layout *l, const signature *v) 
     return true;
 }
 
-static bool patch_volume(gw_labels *a, const gw_layout *l, const signature *v) {
-    if (!l->volume.w || l->scale < .65f) {
-        return false;
-    }
-    float padding = 12 * l->scale + 1;
-    float y = l->volume.y + .5f * l->volume.h;
-    int x0 = (int)floorf(l->volume.x - padding), y0 = (int)floorf(y - padding);
-    SDL_Rect rect = {x0, y0, (int)ceilf(l->volume.x + l->volume.w + padding) - x0, (int)ceilf(y + padding) - y0};
-    if (!inside(a, rect)) {
-        return false;
-    }
-    for (int j = 0; j < rect.h; j++) {
-        memset(row(a, rect, j), 0, (size_t)rect.w * 4);
-    }
-    volume_mark((pen){a, 0, y, l->scale, v->volume ? cream : muted}, l, v);
-    a->dirty = rect;
-    return true;
-}
-
 static int seconds(double d) {
     return (int)fmax(0, fmin(1e8, d));
 }
@@ -548,8 +507,6 @@ bool gw_labels_draw(gw_labels *a, const gw_layout *l, const gw_frame *f, const g
     if (input->held >= 0 && input->held_action == GW_SEEK) {
         v.seconds = seconds(input->preview * f->duration);
     }
-    double volume = input->held_action == GW_VOLUME && input->held >= 0 ? input->preview : f->volume;
-    v.volume_x = (int)round(l->volume.x + l->volume.w * fmax(0, fmin(1, volume)));
     v.style = style;
     v.repeat = f->repeat;
     v.count = f->count;
@@ -578,12 +535,10 @@ bool gw_labels_draw(gw_labels *a, const gw_layout *l, const gw_frame *f, const g
     }
     a->dirty = (SDL_Rect){0};
     bool clock_changed = a->last.seconds != v.seconds;
-    bool volume_changed = a->last.volume_x != v.volume_x;
-    if (a->rev && clock_changed != volume_changed) {
+    if (a->rev && clock_changed) {
         signature before = a->last;
         before.seconds = v.seconds;
-        before.volume_x = v.volume_x;
-        if (!memcmp(&before, &v, sizeof v) && (clock_changed ? patch_elapsed(a, l, &v) : patch_volume(a, l, &v))) {
+        if (!memcmp(&before, &v, sizeof v) && patch_elapsed(a, l, &v)) {
             a->last = v;
             ++a->rev;
             return true;

@@ -1,9 +1,10 @@
-"""Specialize the static fin placement and the envelope of transmitted rays."""
+"""Compile rigid fin orbits, optical folds and the directional pool spectrum."""
 
 import math
 import sys
 
-from math import asin, cos, sin, sqrt
+from math import asin, cos, sin, sqrt, tau, tanh
+from random import Random
 
 FINS = 190
 NODES = 20
@@ -69,7 +70,40 @@ def response(index, u):
     return max(0.,radius), flux, distance, 2*(focus-.99)*u*math.tan(delta)/(NODES-1)
 
 
+
+def modes():
+    rng = Random(844)
+    for band, (scale, energy) in enumerate(
+        (
+            (0.68, 0.013),
+            (0.35, 0.014),
+            (0.165, 0.010),
+            (0.084, 0.007),
+            (0.044, 0.0039),
+            (0.021, 0.0022),
+        )
+    ):
+        for j in range(8):
+            length = scale * 2 ** ((j + rng.random()) / 8 - 0.5)
+            k = tau / length
+            angle = rng.gauss(0.16, 0.29 + 0.047 * band)
+            sign = 1 if j < 5 else -1
+            rate = sign * sqrt((9.81 * k + 0.000073 * k**3) * tanh(k * 0.24))
+            yield (
+                k * sin(angle),
+                k * cos(angle),
+                rate,
+                tau * rng.random(),
+                energy * rng.uniform(0.7, 1.3) / 2,
+            )
+
+
 def emit():
+    print("static const struct gw_mode { double x, y, rate, phase, amplitude; } modes[] = {")
+    # The fragment loop exits once a wavelength falls below the projected pixel.
+    for x, y, rate, phase, energy in sorted(modes(), key=lambda m: math.hypot(m[0], m[1])):
+        print("    {" + ", ".join(v.hex() for v in (x, y, -rate * .094, phase, energy / math.hypot(x, y))) + "},")
+    print("};")
     def row(values):
         print("    {" + ", ".join(float(v).hex()+"f" for v in values) + "},")
     print("static const struct gw_base { float a, b, u, lean, phase; } base[] = {")

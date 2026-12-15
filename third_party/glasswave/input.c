@@ -320,7 +320,8 @@ static bool pointer_event(interaction ui, const SDL_Event *e, float sx, float sy
         return active;
     }
     int hover = hit(ui, x, y);
-    bool changed = in->keyboard || in->hover != hover || (in->held >= 0 && (x != in->x || y != in->y));
+    bool moved = x != in->x || y != in->y;
+    bool changed = in->keyboard || in->hover != hover || (moved && (in->held >= 0 || hover >= 0));
     in->x = x;
     in->y = y;
     in->hover = hover;

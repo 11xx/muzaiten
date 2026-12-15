@@ -24,7 +24,7 @@ static float sq(float x) {
 static float radians(double value) {
     return (float)remainder(value, 2.0 * SDL_PI_D);
 }
-static void spectrum(gw_uniforms *out, const gw_layout *l, double time, const gw_viscous *wave) {
+static void spectrum(gw_uniforms *out, const gw_layout *l, double time, const gw_viscous *wave, float gain) {
     // Each physical oscillator keeps its own phase. Reducing time before
     // applying a fractional frequency introduces a discontinuity at the wrap.
     const float t = radians(time), gust = radians(time * .7), swing = radians(time * .8);
@@ -36,7 +36,7 @@ static void spectrum(gw_uniforms *out, const gw_layout *l, double time, const gw
         struct gw_base b = base[i];
         float u = b.u, a = b.a + .63f * sinf(13 * u + gust);
         float angle = b.b - swing;
-        float energy = gw_viscous_sample(wave, u);
+        float energy = tanhf(gain * gw_viscous_sample(wave, u));
         float amp = b.phase + .08f * cosf(20 * u + t);
         for (int k = 0; k < GW_LAYERS; k++) {
             float layer = (float)k;
@@ -49,8 +49,8 @@ static void spectrum(gw_uniforms *out, const gw_layout *l, double time, const gw
             float extent = (11.f + (91.f - .84f * fabsf(centre)) * (.32f * arc + .68f * sq(arc))) * amp;
             float slope = .085f * sinf(b.lean + 2.1f * layer + t);
             // The response moves and rocks the mount. Rigidity is independent of force.
-            centre += energy * (32.f - 7.f * layer);
-            slope += energy * .16f;
+            centre += energy * (76.f - 16.f * layer);
+            slope += energy * .26f;
             float y = l->line + sy * centre;
             float halfheight = sy * extent;
             y = fmaxf(l->wave.y + halfheight, fminf(l->track.y - 36 * sy - halfheight, y));
@@ -61,6 +61,10 @@ static void spectrum(gw_uniforms *out, const gw_layout *l, double time, const gw
 }
 void gw_uniforms_build(gw_uniforms *u, const gw_layout *l, const gw_frame *f, const gw_input *input, gw_style style,
                        bool reduced, double clock, const gw_viscous *spring) {
+    gw_uniforms_tuned(u, l, f, input, style, reduced, clock, spring, &GW_DEFAULT_MATERIAL);
+}
+void gw_uniforms_tuned(gw_uniforms *u, const gw_layout *l, const gw_frame *f, const gw_input *input, gw_style style,
+                       bool reduced, double clock, const gw_viscous *spring, const gw_material *m) {
     memset(u, 0, sizeof *u);
     double time = reduced ? 0. : clock * .08;
     // Backdrop frequencies are integer multiples of one hundredth.
@@ -115,9 +119,19 @@ void gw_uniforms_build(gw_uniforms *u, const gw_layout *l, const gw_frame *f, co
     vec(p[GW_LENS], l->track.x + l->track.w * progress, l->line, l->radius, seek);
     vec(p[GW_ACCENT], 1, .45f, .14f, 1);
     p[GW_AVAILABLE][0] = f->connected && (f->count || f->can_start);
-    _Static_assert(sizeof optics == (GW_PARAMS - GW_FOLD) * sizeof u->params[0], "optical response table shape");
+    _Static_assert(sizeof optics == (GW_SURFACE - GW_FOLD) * sizeof u->params[0], "optical response table shape");
     memcpy(u->params + GW_FOLD, optics, sizeof optics);
+    vec(p[GW_SURFACE], m->water, m->reflection, m->caustics, m->motion);
+    vec(p[GW_MATERIAL], m->amber, m->edge, m->tint, m->lens);
+    p[GW_CONTACT][3] = 100;
+    p[GW_SLOTS][2] = f->can_volume;
+    _Static_assert(sizeof modes / sizeof modes[0] == GW_PARAMS - GW_MODES, "water spectrum");
     if (style == GW_GLASS) {
-        spectrum(u, l, time, reduced ? NULL : spring);
+        for (int j = 0; j < GW_PARAMS - GW_MODES; ++j) {
+            const struct gw_mode *mode = modes + j;
+            vec(p[GW_MODES + j], (float)mode->x, (float)mode->y,
+                radians(mode->phase + mode->rate * (reduced ? 0. : clock)), (float)mode->amplitude);
+        }
+        spectrum(u, l, time, reduced ? NULL : spring, m->response);
     }
 }

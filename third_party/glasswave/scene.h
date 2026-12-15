@@ -23,7 +23,13 @@ enum gw_param {
     GW_PRESS, /* xywh of active pointer press */
     GW_DROP, /* destination card */
     GW_AVAILABLE, /* can play or resume */
-    GW_FOLD = 24 /* two tables of 20 optical nodes */
+    GW_FOLD = 24, /* two tables of 20 optical nodes */
+    GW_SURFACE = 64, /* water displacement, reflection, caustics, motion rate */
+    GW_MATERIAL, /* amber, bevel, tint, magnification */
+    GW_POINTER, /* x, y, hover and press action */
+    GW_CONTACT, /* hover, press, spring displacement, wake age */
+    GW_SLOTS, /* hover slot, press slot, volume enabled */
+    GW_MODES = 72 /* wave vector xy, phase, amplitude */
 };
 /* All boxes are x,y,w,h in output pixels. Fins are three rows in order, front first.
  * Each contains center y, vertical radius and horizontal radius in physical pixels, and signed dx/dy. */

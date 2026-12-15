@@ -9,7 +9,7 @@
 #define GW_ART_SIDE_PX 512
 #endif
 enum {
-    GW_PARAMS = 64,
+    GW_PARAMS = 120,
     GW_FINS = 190,
     GW_LAYERS = 3,
     GW_ART_SIDE = GW_ART_SIDE_PX,
@@ -39,4 +39,6 @@ bool gw_gpu_draw(gw_gpu *gpu, int w, int h, const gw_uniforms *scene, const uint
 bool gw_gpu_draw_region(gw_gpu *gpu, int w, int h, const gw_uniforms *scene, const uint8_t *overlay,
                         uint64_t overlay_revision, const uint8_t *art, uint64_t art_revision, uint8_t *out,
                         const SDL_Rect *dirty);
+bool gw_gpu_capture(gw_gpu *g, int w, int h, const gw_uniforms *u, const uint8_t *labels, const uint8_t *art,
+                    uint8_t *rgba);
 #endif

@@ -1,4 +1,4 @@
-glasswave git.e940e97a1bf2, ref e940e97a1bf2feb2d67de83ac586f80e384442c1, commit e940e97a1bf2feb2d67de83ac586f80e384442c1, unmodified.
+glasswave git.444c750b5580, ref 444c750b558064eb29feea3abe3b6d62c8776c2b, commit 444c750b558064eb29feea3abe3b6d62c8776c2b, unmodified.
 Exported from ui-stack-research/studies/ushpar/08-glasswave with make export.
 The C11 source, shader inputs, optical compiler and Sleeve V2 header come
 from the pinned source. The shader and profile includes are build products.
