@@ -2145,6 +2145,7 @@ struct mzt_ui {
     int queue_frame_offset;
     size_t queue_frame_count;
     struct mzt_queue_move *queue_drag, *queue_moved;
+    struct mzt_queue_action *queue_action;
 
     uint64_t files_rendered_revision;
     bool files_sort_desc;
@@ -2542,6 +2543,8 @@ static inline int mzt_queue_track_to_visual(int sep_idx, int track_row) {
 }
 int mzt_rs_queue_row_height(const mzt_ui *ui);
 void mzt_queue_frame_sync(mzt_ui *ui, const mzt_ipc_state *st);
+void mzt_queue_step_action(mzt_ui *ui, mzt_ipc *ipc, double now_ms);
+void mzt_queue_cancel_action(mzt_ui *ui);
 void mzt_rs_queue_sync(mzt_ui *ui, const mzt_ipc_state *st);
 void mzt_rs_queue_step_action(mzt_ui *ui, mzt_ipc *ipc, double now_ms);
 void mzt_rs_queue_cancel_action(mzt_ui *ui);

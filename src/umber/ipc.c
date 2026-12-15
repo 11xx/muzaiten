@@ -10874,7 +10874,9 @@ bool mzt_ipc_fetch_queue(mzt_ipc *c, int offset, int limit, bool around_current)
     snprintf(buf, sizeof(buf),
              "{\"command\":\"queue\",\"args\":{\"offset\":%d,\"limit\":%d,\"around_current\":%s}}",
              offset, limit, around_current ? "true" : "false");
-    if (!send_json_line(c, buf, REQ_QUEUE, offset, limit)) return false;
+    if (!send_json_line_full(c, buf, REQ_QUEUE, offset, limit, (int64_t)c->st.queue_revision, NULL, NULL)) {
+        return false;
+    }
     c->queue_slice_inflight = true;
     c->queue_slice_req_offset = offset;
     c->queue_slice_req_limit = limit;
@@ -10930,6 +10932,18 @@ bool mzt_ipc_queue_window(mzt_ipc *c, int first_visible, int vis_count) {
     if (off + limit > total) off = total - limit;
     if (off < 0) off = 0;
     return mzt_ipc_fetch_queue(c, off, limit, false);
+}
+
+bool mzt_ipc_queue_window_inflight(const mzt_ipc *c, int row) {
+    if (c == NULL || row < 0) return false;
+    for (size_t i = 0U; i < c->pending_count; ++i) {
+        const pending_req *pr = &c->pending[i];
+        if (pr->kind == REQ_QUEUE && pr->aux_id == (int64_t)c->st.queue_revision &&
+            pr->req_limit > 0 && row >= pr->req_offset && row < pr->req_offset + pr->req_limit) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool mzt_ipc_fetch_diagnostics(mzt_ipc *c) {
@@ -11588,7 +11602,8 @@ bool mzt_ipc_queue_append_path(mzt_ipc *c, const char *path) {
     return mzt_ipc_queue_append_paths(c, one, 1U);
 }
 
-static bool queue_edit_destination(mzt_jbuf *jb, const mzt_ipc_state *st, int destination) {
+static bool queue_edit_destination_ex(mzt_jbuf *jb, const mzt_ipc_state *st,
+                                      int destination, const char *after_occurrence) {
     if (!st->initial_queue_done || st->queue_revision != st->queue_slice_revision ||
         destination < 0 || destination > st->queue_total) return false;
     jbuf_append_raw(jb, "],\"destination\":");
@@ -11596,18 +11611,30 @@ static bool queue_edit_destination(mzt_jbuf *jb, const mzt_ipc_state *st, int de
     jbuf_append_raw(jb, ",\"expected_queue_revision\":");
     jbuf_append_i64(jb, (int64_t)st->queue_revision);
     if (destination == 0) {
+        if (after_occurrence != NULL && after_occurrence[0] != '\0') return false;
         jbuf_append_raw(jb, ",\"before_start\":true");
     } else {
         const mzt_track *anchor = mzt_ipc_queue_item_at(st, destination - 1);
-        if (!anchor || anchor->index != destination - 1 || !anchor->occurrence_id[0]) return false;
+        const char *occ = NULL;
+        if (after_occurrence != NULL && after_occurrence[0] != '\0') {
+            if (anchor != NULL &&
+                (anchor->index != destination - 1 || strcmp(anchor->occurrence_id, after_occurrence) != 0)) {
+                return false;
+            }
+            occ = after_occurrence;
+        } else {
+            if (!anchor || anchor->index != destination - 1 || !anchor->occurrence_id[0]) return false;
+            occ = anchor->occurrence_id;
+        }
         jbuf_append_raw(jb, ",\"after_occurrence\":");
-        jbuf_append_quoted(jb, anchor->occurrence_id);
+        jbuf_append_quoted(jb, occ);
     }
     jbuf_append_raw(jb, "}");
     return !jb->failed;
 }
 
-bool mzt_ipc_queue_insert_paths(mzt_ipc *c, const char *const *paths, size_t count, int destination) {
+bool mzt_ipc_queue_insert_paths_anchored(mzt_ipc *c, const char *const *paths, size_t count,
+                                         int destination, const char *after_occurrence) {
     if (c == NULL || paths == NULL || count == 0U) return false;
     for (size_t i = 0; i < count; ++i) if (!paths[i] || !paths[i][0]) return false;
     if (destination < 0) destination = (int)c->st.queue_total;
@@ -11660,10 +11687,14 @@ bool mzt_ipc_queue_insert_paths(mzt_ipc *c, const char *const *paths, size_t cou
         jbuf_append_quoted(&jb, paths[i]);
         added++;
     }
-    bool ok = queue_edit_destination(&jb, &c->st, destination) &&
+    bool ok = queue_edit_destination_ex(&jb, &c->st, destination, after_occurrence) &&
               send_dynamic_action(c, "queue-insert", jb.data, REQ_UNDO_REDO);
     jbuf_free(&jb);
     return ok;
+}
+
+bool mzt_ipc_queue_insert_paths(mzt_ipc *c, const char *const *paths, size_t count, int destination) {
+    return mzt_ipc_queue_insert_paths_anchored(c, paths, count, destination, NULL);
 }
 
 bool mzt_ipc_queue_play_next_paths(mzt_ipc *c, const char *const *paths, size_t count) {
@@ -11745,38 +11776,25 @@ bool mzt_ipc_queue_remove_many(mzt_ipc *c, const char *const *occurrences, const
         return true;
     }
 
-    bool use_occ = false;
-    if (occurrences != NULL) {
-        for (size_t i = 0U; i < count; ++i) {
-            if (occurrences[i] != NULL && occurrences[i][0] != '\0') {
-                use_occ = true;
-                break;
-            }
-        }
+    if (c->st.conn != MZT_CONN_CONNECTED || !c->st.initial_queue_done ||
+        c->st.queue_slice_revision != c->st.queue_revision || occurrences == NULL) {
+        return false;
     }
     mzt_jbuf jb;
     memset(&jb, 0, sizeof(jb));
-    size_t added = 0U;
-    if (use_occ) {
-        jbuf_append_raw(&jb, "{\"occurrences\":[");
-        for (size_t i = 0U; i < count; ++i) {
-            if (occurrences[i] == NULL || occurrences[i][0] == '\0') continue;
-            if (added > 0U) jbuf_append_raw(&jb, ",");
-            jbuf_append_quoted(&jb, occurrences[i]);
-            added++;
+    jbuf_append_raw(&jb, "{\"occurrences\":[");
+    for (size_t i = 0U; i < count; ++i) {
+        if (occurrences[i] == NULL || occurrences[i][0] == '\0') {
+            jbuf_free(&jb);
+            return false;
         }
-        jbuf_append_raw(&jb, "]}");
-    } else if (rows != NULL) {
-        jbuf_append_raw(&jb, "{\"rows\":[");
-        for (size_t i = 0U; i < count; ++i) {
-            if (rows[i] < 0) continue;
-            if (added > 0U) jbuf_append_raw(&jb, ",");
-            jbuf_append_i64(&jb, (int64_t)rows[i]);
-            added++;
-        }
-        jbuf_append_raw(&jb, "]}");
+        if (i > 0U) jbuf_append_raw(&jb, ",");
+        jbuf_append_quoted(&jb, occurrences[i]);
     }
-    bool ok = (added > 0U) && !jb.failed && send_dynamic_action(c, "queue-remove", jb.data, REQ_UNDO_REDO);
+    jbuf_append_raw(&jb, "],\"expected_queue_revision\":");
+    jbuf_append_i64(&jb, (int64_t)c->st.queue_revision);
+    jbuf_append_raw(&jb, "}");
+    bool ok = !jb.failed && send_dynamic_action(c, "queue-remove", jb.data, REQ_UNDO_REDO);
     jbuf_free(&jb);
     return ok;
 }
@@ -13562,8 +13580,8 @@ bool mzt_ipc_queue_collapse_play_next(mzt_ipc *c) {
     return send_simple_action(c, "queue-collapse-play-next", "{}", REQ_ACTION);
 }
 
-bool mzt_ipc_queue_move_many(mzt_ipc *c, const char *const *occurrences, const int *rows,
-                             size_t count, int destination) {
+bool mzt_ipc_queue_move_many_anchored(mzt_ipc *c, const char *const *occurrences, const int *rows,
+                                      size_t count, int destination, const char *after_occurrence) {
     if (c == NULL || count == 0U) return false;
     if (destination < 0) destination = 0;
     if (c->st.conn == MZT_CONN_DEMO) {
@@ -13627,17 +13645,24 @@ bool mzt_ipc_queue_move_many(mzt_ipc *c, const char *const *occurrences, const i
     mzt_jbuf jb = {0};
     jbuf_append_raw(&jb, "{\"occurrences\":[");
     for (size_t i = 0U; i < count; ++i) {
-        if (!occurrences[i] || !occurrences[i][0]) {
+        if (!occurrences[i] || !occurrences[i][0] ||
+            (destination > 0 && after_occurrence != NULL && after_occurrence[0] != '\0' &&
+             strcmp(occurrences[i], after_occurrence) == 0)) {
             jbuf_free(&jb);
             return false;
         }
         if (i) jbuf_append_raw(&jb, ",");
         jbuf_append_quoted(&jb, occurrences[i]);
     }
-    bool ok = queue_edit_destination(&jb, &c->st, destination) &&
+    bool ok = queue_edit_destination_ex(&jb, &c->st, destination, after_occurrence) &&
               send_dynamic_action(c, "queue-move", jb.data, REQ_UNDO_REDO);
     jbuf_free(&jb);
     return ok;
+}
+
+bool mzt_ipc_queue_move_many(mzt_ipc *c, const char *const *occurrences, const int *rows,
+                             size_t count, int destination) {
+    return mzt_ipc_queue_move_many_anchored(c, occurrences, rows, count, destination, NULL);
 }
 
 bool mzt_ipc_queue_move(mzt_ipc *c, const char *occurrence_id, int fallback_row, int destination) {

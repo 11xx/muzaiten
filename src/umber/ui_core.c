@@ -2750,6 +2750,7 @@ void mzt_ui_destroy(mzt_ui *ui) {
     free(ui->rs_queue_pending_sel);
     ush_selection_close(ui->row_selection);
     ush_selection_close(ui->rs_queue_sel);
+    mzt_queue_cancel_action(ui);
     mzt_rs_queue_cancel_action(ui);
     free(ui->pl_sb_entries);
     free(ui->vis_pl_sb_indices);
@@ -4068,7 +4069,7 @@ void mzt_queue_detect_separator(mzt_ui *ui, const mzt_ipc_state *st) {
 }
 
 void mzt_ensure_queue_slice_coverage(mzt_ui *ui, mzt_ipc *ipc) {
-    if (ui == NULL || ipc == NULL || ui->rs_queue_action != NULL) return;
+    if (ui == NULL || ipc == NULL || ui->rs_queue_action != NULL || ui->queue_action != NULL) return;
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
     if (st == NULL || st->conn != MZT_CONN_CONNECTED || !st->initial_queue_done || st->queue_total <= 0) {
         return;
@@ -7038,6 +7039,7 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
     mzt_queue_page_sync(ui, ipc);
     if (!mzt_has_any_overlay(ui)) {
+        mzt_queue_step_action(ui, ipc, now_ms);
         mzt_rs_queue_sync(ui, st);
         mzt_rs_queue_step_action(ui, ipc, now_ms);
     }
@@ -8210,6 +8212,7 @@ void mzt_ui_set_view(mzt_ui *ui, mzt_view view) {
     ui->row_drag_armed = ui->row_drag_active = false;
     if (ui->view == MZT_VIEW_QUEUE || view == MZT_VIEW_QUEUE) {
         ui->queue_frame_valid = ui->queue_focus_lost = false;
+        mzt_queue_cancel_action(ui);
         free(ui->queue_drag);
         free(ui->queue_moved);
         ui->queue_drag = ui->queue_moved = NULL;

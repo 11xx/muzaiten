@@ -1651,6 +1651,7 @@ static inline bool mzt_ipc_has_active_job(const mzt_ipc_state *st) {
 bool mzt_ipc_fetch_status(mzt_ipc *c);
 bool mzt_ipc_fetch_queue(mzt_ipc *c, int offset, int limit, bool around_current);
 bool mzt_ipc_queue_window(mzt_ipc *c, int first_visible, int vis_count);
+bool mzt_ipc_queue_window_inflight(const mzt_ipc *c, int row);
 bool mzt_ipc_fetch_diagnostics(mzt_ipc *c);
 bool mzt_ipc_search(mzt_ipc *c, const char *query, int limit);
 bool mzt_ipc_search_v2(mzt_ipc *c, const char *query, bool fuzzy, int offset, int limit);
@@ -1678,10 +1679,14 @@ bool mzt_ipc_queue_collapse_play_next(mzt_ipc *c);
 bool mzt_ipc_queue_move(mzt_ipc *c, const char *occurrence_id, int fallback_row, int destination);
 bool mzt_ipc_queue_move_many(mzt_ipc *c, const char *const *occurrences, const int *rows,
                              size_t count, int destination);
+bool mzt_ipc_queue_move_many_anchored(mzt_ipc *c, const char *const *occurrences, const int *rows,
+                                      size_t count, int destination, const char *after_occurrence);
 bool mzt_ipc_queue_search_paths(mzt_ipc *c, const char *const *paths, size_t count, bool play);
 bool mzt_ipc_queue_append_path(mzt_ipc *c, const char *path);
 bool mzt_ipc_queue_append_paths(mzt_ipc *c, const char *const *paths, size_t count);
 bool mzt_ipc_queue_insert_paths(mzt_ipc *c, const char *const *paths, size_t count, int destination);
+bool mzt_ipc_queue_insert_paths_anchored(mzt_ipc *c, const char *const *paths, size_t count,
+                                         int destination, const char *after_occurrence);
 bool mzt_ipc_queue_play_next_path(mzt_ipc *c, const char *path);
 bool mzt_ipc_queue_play_next_paths(mzt_ipc *c, const char *const *paths, size_t count);
 bool mzt_ipc_queue_remove(mzt_ipc *c, const char *occurrence_id, int fallback_row);

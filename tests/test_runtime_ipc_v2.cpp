@@ -1271,6 +1271,9 @@ void RuntimeIpcV2Test::queueAvailabilityAndPlayNext()
     QCOMPARE(client.request(u"queue-move"_s, {{u"occurrences"_s, QJsonArray{last}},
                                               {u"after_occurrence"_s, anchor}, {u"expected_queue_revision"_s, basis}})
                  .value(u"code"_s).toString(), u"stale-precondition"_s);
+    QCOMPARE(client.request(u"queue-remove"_s, {{u"occurrences"_s, QJsonArray{last}},
+                                                {u"expected_queue_revision"_s, basis}})
+                 .value(u"code"_s).toString(), u"stale-precondition"_s);
     QCOMPARE(player->queueRevision(), revision);
     QVERIFY(client.request(u"queue-undo"_s).value(u"applied"_s).toBool());
     checkSlice(client.request(u"queue-slice"_s, slice));
