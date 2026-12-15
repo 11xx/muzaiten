@@ -669,6 +669,7 @@ void mzt_keybinds_reset_focus_order(mzt_keybinds *kb) {
     kb->focus_order[2] = MZT_LP_TRACKS;
     kb->focus_order[3] = MZT_LP_QUEUE;
     kb->focus_order_count = 4;
+    kb->focus_order_explicit = false;
 }
 
 void mzt_keybinds_reset_scope(mzt_keybinds *kb, mzt_kb_scope scope) {
@@ -833,6 +834,29 @@ void mzt_kb_clear_action_override(mzt_keybinds *kb, mzt_kb_scope scope, const ch
 
 /* ==================== Focus Order Helpers ==================== */
 
+bool mzt_kb_has_explicit_focus_order(const mzt_keybinds *kb) {
+    return kb != NULL && kb->focus_order_explicit && kb->focus_order_count > 0;
+}
+
+void mzt_kb_set_focus_order(mzt_keybinds *kb, const mzt_lib_panel_id *order, int count) {
+    if (kb == NULL || order == NULL || count <= 0) return;
+    mzt_lib_panel_id clean[MZT_LP_COUNT];
+    int n = 0;
+    for (int i = 0; i < count && n < MZT_LP_COUNT; ++i) {
+        mzt_lib_panel_id id = order[i];
+        if ((int)id < 0 || id >= MZT_LP_COUNT) continue;
+        bool dup = false;
+        for (int j = 0; j < n; ++j) {
+            if (clean[j] == id) { dup = true; break; }
+        }
+        if (!dup) clean[n++] = id;
+    }
+    if (n <= 0) return;
+    for (int i = 0; i < n; ++i) kb->focus_order[i] = clean[i];
+    kb->focus_order_count = n;
+    kb->focus_order_explicit = true;
+}
+
 bool mzt_kb_focus_order_contains(const mzt_keybinds *kb, mzt_lib_panel_id id) {
     if (kb == NULL) return false;
     for (int i = 0; i < kb->focus_order_count; ++i) {
@@ -854,8 +878,10 @@ void mzt_kb_focus_order_toggle(mzt_keybinds *kb, mzt_lib_panel_id id) {
             kb->focus_order[i] = kb->focus_order[i + 1];
         }
         kb->focus_order_count--;
+        kb->focus_order_explicit = true;
     } else if (kb->focus_order_count < MZT_LP_COUNT) {
         kb->focus_order[kb->focus_order_count++] = id;
+        kb->focus_order_explicit = true;
     }
 }
 
@@ -871,6 +897,7 @@ void mzt_kb_focus_order_move(mzt_keybinds *kb, mzt_lib_panel_id id, int delta) {
     mzt_lib_panel_id tmp = kb->focus_order[pos];
     kb->focus_order[pos] = kb->focus_order[np];
     kb->focus_order[np] = tmp;
+    kb->focus_order_explicit = true;
 }
 
 mzt_lib_panel_id mzt_kb_focus_order_step(const mzt_keybinds *kb, mzt_lib_panel_id current, int delta) {
@@ -885,6 +912,90 @@ mzt_lib_panel_id mzt_kb_focus_order_step(const mzt_keybinds *kb, mzt_lib_panel_i
     int n = kb->focus_order_count;
     int np = ((pos + delta) % n + n) % n;
     return kb->focus_order[np];
+}
+
+int mzt_kb_effective_focus_order(const mzt_keybinds *kb, const mzt_layout_config *layout,
+                                 mzt_lib_panel_id out[MZT_LP_COUNT]) {
+    if (out == NULL) return 0;
+    if (mzt_kb_has_explicit_focus_order(kb)) {
+        int n = 0;
+        for (int i = 0; i < kb->focus_order_count && n < MZT_LP_COUNT; ++i) {
+            mzt_lib_panel_id id = kb->focus_order[i];
+            if ((int)id < 0 || id >= MZT_LP_COUNT) continue;
+            bool dup = false;
+            for (int j = 0; j < n; ++j) {
+                if (out[j] == id) { dup = true; break; }
+            }
+            if (!dup) out[n++] = id;
+        }
+        if (n > 0) return n;
+    }
+    int n = 0;
+    if (layout != NULL) {
+        for (int i = 0; i < MZT_LP_COUNT; ++i) {
+            int raw = layout->panel_order[i];
+            if (raw < 0 || raw >= MZT_LP_COUNT) continue;
+            mzt_lib_panel_id id = (mzt_lib_panel_id)raw;
+            bool dup = false;
+            for (int j = 0; j < n; ++j) {
+                if (out[j] == id) { dup = true; break; }
+            }
+            if (!dup) out[n++] = id;
+        }
+    }
+    for (int i = 0; i < MZT_LP_COUNT && n < MZT_LP_COUNT; ++i) {
+        mzt_lib_panel_id id = (mzt_lib_panel_id)i;
+        bool dup = false;
+        for (int j = 0; j < n; ++j) {
+            if (out[j] == id) { dup = true; break; }
+        }
+        if (!dup) out[n++] = id;
+    }
+    return n;
+}
+
+mzt_lib_panel_id mzt_kb_effective_focus_order_step(const mzt_keybinds *kb,
+                                                   const mzt_layout_config *layout,
+                                                   const bool visible[MZT_LP_COUNT],
+                                                   mzt_lib_panel_id current, int delta) {
+    mzt_lib_panel_id eff[MZT_LP_COUNT];
+    int n = mzt_kb_effective_focus_order(kb, layout, eff);
+    if (n <= 0) return current;
+    int dir = (delta >= 0) ? +1 : -1;
+    int pos = -1;
+    for (int i = 0; i < n; ++i) {
+        if (eff[i] == current) { pos = i; break; }
+    }
+    if (pos < 0) {
+        for (int step = 0; step < n; ++step) {
+            int idx = (dir > 0) ? step : (n - 1 - step);
+            if (visible == NULL || visible[eff[idx]]) return eff[idx];
+        }
+        return current;
+    }
+    for (int step = 1; step <= n; ++step) {
+        int idx = ((pos + dir * step) % n + n) % n;
+        if (visible == NULL || visible[eff[idx]]) return eff[idx];
+    }
+    return current;
+}
+
+void mzt_kb_format_focus_order_list(const mzt_lib_panel_id *order, int count, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) return;
+    out[0] = '\0';
+    if (order == NULL || count <= 0) return;
+    size_t pos = 0U;
+    int lim = count < MZT_LP_COUNT ? count : MZT_LP_COUNT;
+    for (int i = 0; i < lim; ++i) {
+        const char *lbl = mzt_lib_panel_label(order[i]);
+        int w = snprintf(out + pos, cap - pos, "%s%s", i > 0 ? ", " : "", lbl);
+        if (w <= 0) break;
+        if (pos + (size_t)w >= cap) {
+            out[cap - 1U] = '\0';
+            break;
+        }
+        pos += (size_t)w;
+    }
 }
 
 /* ==================== Key Parsing & Formatting (Qt PortableText + SDL3) ==================== */
@@ -1381,9 +1492,10 @@ bool mzt_keybinds_format_dsl(const mzt_keybinds *kb, char **out_utf8, size_t *ou
         sb_printf(&raw, "[%s]\n", mzt_kb_scope_id(scope));
         sb_printf(&raw, "profile %s\n", prof);
 
-        if (scope == MZT_KB_SCOPE_LIBRARY) {
+        if (scope == MZT_KB_SCOPE_LIBRARY && mzt_kb_has_explicit_focus_order(kb)) {
+            int cnt = kb->focus_order_count;
+            if (cnt > MZT_LP_COUNT) cnt = MZT_LP_COUNT;
             sb_printf(&raw, "focus-order");
-            int cnt = kb->focus_order_count > 0 ? kb->focus_order_count : 0;
             for (int i = 0; i < cnt; ++i) {
                 sb_printf(&raw, " %s", mzt_lib_panel_id_str(kb->focus_order[i]));
             }
@@ -1475,24 +1587,27 @@ bool mzt_keybinds_parse_dsl(mzt_keybinds *kb, const char *src, size_t len, char 
             if (strcmp(kw, "profile") == 0 && ent->token_count >= 2U) {
                 mzt_kb_set_profile(&parsed, scope, ent->tokens[1].text);
             } else if (scope == MZT_KB_SCOPE_LIBRARY && strcmp(kw, "focus-order") == 0 && ent->token_count >= 2U) {
-                mzt_lib_panel_id order[MZT_LP_COUNT];
-                int ocnt = 0;
-                bool valid_order = true;
-                for (size_t ti = 1U; ti < ent->token_count && ocnt < MZT_LP_COUNT; ++ti) {
-                    mzt_lib_panel_id pid = MZT_LP_ARTISTS;
-                    if (!mzt_lib_panel_from_str(ent->tokens[ti].text, &pid)) {
-                        valid_order = false;
-                        break;
+                if (ent->token_count == 2U && strcasecmp(ent->tokens[1].text, "auto") == 0) {
+                    mzt_keybinds_reset_focus_order(&parsed);
+                } else {
+                    mzt_lib_panel_id order[MZT_LP_COUNT];
+                    int ocnt = 0;
+                    bool valid_order = true;
+                    for (size_t ti = 1U; ti < ent->token_count; ++ti) {
+                        mzt_lib_panel_id pid = MZT_LP_ARTISTS;
+                        if (!mzt_lib_panel_from_str(ent->tokens[ti].text, &pid)) {
+                            valid_order = false;
+                            break;
+                        }
+                        bool dup = false;
+                        for (int j = 0; j < ocnt; ++j) {
+                            if (order[j] == pid) { dup = true; break; }
+                        }
+                        if (!dup && ocnt < MZT_LP_COUNT) order[ocnt++] = pid;
                     }
-                    bool dup = false;
-                    for (int j = 0; j < ocnt; ++j) {
-                        if (order[j] == pid) { dup = true; break; }
+                    if (valid_order && ocnt > 0) {
+                        mzt_kb_set_focus_order(&parsed, order, ocnt);
                     }
-                    if (!dup) order[ocnt++] = pid;
-                }
-                if (valid_order && ocnt > 0) {
-                    for (int j = 0; j < ocnt; ++j) parsed.focus_order[j] = order[j];
-                    parsed.focus_order_count = ocnt;
                 }
             } else if (scope == MZT_KB_SCOPE_EXPLORER && strcmp(kw, "show-hints") == 0 && ent->token_count >= 2U) {
                 bool bval = false;
@@ -1650,7 +1765,7 @@ bool mzt_keybinds_migrate_legacy_json(mzt_keybinds *kb, const char *settings_jso
             mzt_lib_panel_id order[MZT_LP_COUNT];
             int ocnt = 0;
             bool ok_ord = true;
-            for (size_t i = 0U; i < fo_arr->u.arr.len && ocnt < MZT_LP_COUNT; ++i) {
+            for (size_t i = 0U; i < fo_arr->u.arr.len; ++i) {
                 mzt_lib_panel_id pid = MZT_LP_ARTISTS;
                 if (!mzt_lib_panel_from_str(mzt_json_str(fo_arr->u.arr.items[i], ""), &pid)) {
                     ok_ord = false;
@@ -1658,11 +1773,10 @@ bool mzt_keybinds_migrate_legacy_json(mzt_keybinds *kb, const char *settings_jso
                 }
                 bool dup = false;
                 for (int j = 0; j < ocnt; ++j) if (order[j] == pid) dup = true;
-                if (!dup) order[ocnt++] = pid;
+                if (!dup && ocnt < MZT_LP_COUNT) order[ocnt++] = pid;
             }
             if (ok_ord && ocnt > 0) {
-                for (int j = 0; j < ocnt; ++j) kb->focus_order[j] = order[j];
-                kb->focus_order_count = ocnt;
+                mzt_kb_set_focus_order(kb, order, ocnt);
                 migrated_any = true;
             }
         }

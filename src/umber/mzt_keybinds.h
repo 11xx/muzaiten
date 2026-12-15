@@ -57,7 +57,10 @@ typedef struct mzt_kb_scope_state {
 typedef struct mzt_keybinds {
     mzt_kb_scope_state scopes[MZT_KB_SCOPE_COUNT];
 
-    /* Library focus-order (non-empty unique subset of MZT_LP_ARTISTS..MZT_LP_QUEUE) */
+    /* Library focus-order (non-empty unique subset of MZT_LP_ARTISTS..MZT_LP_QUEUE).
+     * When focus_order_explicit is false, Library panel traversal follows
+     * layout.panel_order automatically (skipping hidden panes). When true,
+     * focus_order wins even if its order equals the default sequence. */
     mzt_lib_panel_id focus_order[MZT_LP_COUNT];
     int focus_order_count;
 
@@ -66,6 +69,7 @@ typedef struct mzt_keybinds {
 
     /* Pending 2-stroke chord state (e.g. 'g' waiting for second 'g') */
     bool chord_pending;
+    bool focus_order_explicit;
     mzt_kb_scope chord_scope;
     SDL_Keycode chord_key;
     SDL_Keymod chord_mod;
@@ -163,11 +167,20 @@ void mzt_kb_add_action_key(mzt_keybinds *kb, mzt_kb_scope scope,
 void mzt_kb_unbind_action(mzt_keybinds *kb, mzt_kb_scope scope, const char *action_id);
 void mzt_kb_clear_action_override(mzt_keybinds *kb, mzt_kb_scope scope, const char *action_id);
 
-/* Focus order editing helpers */
+/* Focus order editing & precedence helpers */
+bool mzt_kb_has_explicit_focus_order(const mzt_keybinds *kb);
+void mzt_kb_set_focus_order(mzt_keybinds *kb, const mzt_lib_panel_id *order, int count);
 bool mzt_kb_focus_order_contains(const mzt_keybinds *kb, mzt_lib_panel_id id);
 void mzt_kb_focus_order_toggle(mzt_keybinds *kb, mzt_lib_panel_id id);
 void mzt_kb_focus_order_move(mzt_keybinds *kb, mzt_lib_panel_id id, int delta);
 mzt_lib_panel_id mzt_kb_focus_order_step(const mzt_keybinds *kb, mzt_lib_panel_id current, int delta);
+int mzt_kb_effective_focus_order(const mzt_keybinds *kb, const mzt_layout_config *layout,
+                                 mzt_lib_panel_id out[MZT_LP_COUNT]);
+mzt_lib_panel_id mzt_kb_effective_focus_order_step(const mzt_keybinds *kb,
+                                                   const mzt_layout_config *layout,
+                                                   const bool visible[MZT_LP_COUNT],
+                                                   mzt_lib_panel_id current, int delta);
+void mzt_kb_format_focus_order_list(const mzt_lib_panel_id *order, int count, char *out, size_t cap);
 
 /* Runtime key matching with 2-stroke chord support (e.g. 'g, g' in explorer vim profile) */
 void mzt_kb_cancel_chord(mzt_keybinds *kb);
