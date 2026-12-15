@@ -19003,6 +19003,13 @@ for raw in sys.stdin:
         QVERIFY(runtime.shutdown());
     }
 
+    void promotedPublicPairPreservesPinnedOwnerKeyEnrichmentAndQueueBoundTo_data()
+    {
+        QTest::addColumn<bool>("publicFirst");
+        QTest::newRow("public-recording-canonical") << true;
+        QTest::newRow("old-recording-canonical") << false;
+    }
+
     void promotedPublicPairPreservesPinnedOwnerKeyEnrichmentAndQueueBoundTo()
     {
         QTemporaryDir stateRoot;
@@ -19037,9 +19044,16 @@ for raw in sys.stdin:
 
         const std::string keyVid = "R7SibVid001";
         const auto connCore = md::TypeId::mint("connection").format();
-        const std::string recOld = md::TypeId::mint("recording").format();
+        // Equally authoritative recording aliases resolve to the lesser ID.
+        // Neither ordering can change the exact listing or its saved account.
+        QFETCH(bool, publicFirst);
+        const auto firstId = md::TypeId::mint("recording").format();
+        const auto secondId = md::TypeId::mint("recording").format();
+        const auto &[lower, higher] = std::minmax(firstId, secondId);
+        const auto &recOld = publicFirst ? higher : lower;
+        const auto &recPub = publicFirst ? lower : higher;
+        const auto canonicalRecording = QString::fromStdString(lower);
         const std::string lstOld = md::TypeId::mint("listing").format();
-        const std::string recPub = md::TypeId::mint("recording").format();
         const std::string lstPub = md::TypeId::mint("listing").format();
         const auto nowMs = static_cast<std::int64_t>(QDateTime::currentMSecsSinceEpoch());
 
@@ -19175,12 +19189,12 @@ for raw in sys.stdin:
             app.admitExtensionTracks(&app, {pinnedRow}, [&](auto r) { res = std::move(r); });
             QVERIFY(QTest::qWaitFor([&] { return res.has_value(); }));
             QVERIFY(res->items.size() == 1 && res->items.first().track.has_value());
-            QCOMPARE(res->items.first().track->localCatalogue->recording, QString::fromStdString(recPub));
+            QCOMPARE(res->items.first().track->localCatalogue->recording, canonicalRecording);
             QCOMPARE(res->items.first().track->extensionListingId, QString::fromStdString(lstPub));
         }
         // Row 0 (Account(connA)) was patched; Row 1 (Public) stayed completely untouched.
         QVERIFY(player.queue().at(0).localCatalogue.has_value());
-        QCOMPARE(player.queue().at(0).localCatalogue->recording, QString::fromStdString(recPub));
+        QCOMPARE(player.queue().at(0).localCatalogue->recording, canonicalRecording);
         QCOMPARE(player.queue().at(0).extensionListingId, QString::fromStdString(lstPub));
         QVERIFY(!player.queue().at(1).localCatalogue.has_value());
         QVERIFY(player.queue().at(1).extensionListingId.isEmpty());
@@ -19281,7 +19295,7 @@ for raw in sys.stdin:
         enrichRow.localCatalogue = LocalCatalogueIdentity{};
         enrichRow.localCatalogue->recording = QString::fromStdString(recOld);
         enrichRow.localCatalogue->observedRecording = QString::fromStdString(recOld);
-        enrichRow.localCatalogue->canonicalRecording = QString::fromStdString(recPub);
+        enrichRow.localCatalogue->canonicalRecording = canonicalRecording;
         enrichRow.extensionListingId = QString::fromStdString(lstOld);
 
         Track unboundPinned;
@@ -19297,7 +19311,7 @@ for raw in sys.stdin:
         // Public row (row 1) stayed unpatched; pinned row (row 0) received the patched identity.
         QVERIFY(!player.queue().at(1).localCatalogue.has_value());
         QVERIFY(player.queue().at(1).extensionListingId.isEmpty());
-        QCOMPARE(player.queue().at(0).localCatalogue->recording, QString::fromStdString(recPub));
+        QCOMPARE(player.queue().at(0).localCatalogue->recording, canonicalRecording);
         QCOMPARE(player.queue().at(0).extensionListingId, QString::fromStdString(lstPub));
         QCOMPARE(queryCount("SELECT count(*) FROM evidence WHERE kind='private-metadata/1'"), evBefore);
         QCOMPARE(queryCount("SELECT count(*) FROM entity WHERE kind='recording'"), recBefore);
