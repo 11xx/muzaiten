@@ -1998,18 +1998,6 @@ static void dlg_emit_compact_stepper(mzt_ui *ui, uint32_t elem, const gishur_box
     dlg_emit_btn_ex(ui, elem, &bp, "+", false, false, enabled, clip, inc_action, idx, 1, in_body);
 }
 
-static void dlg_emit_switch_row(mzt_ui *ui, uint32_t elem, float x, float y, float w,
-                                const char *label, bool checked, uint16_t clip,
-                                int action_id, int index) {
-    const mzt_theme *th = ui->theme;
-    gishur_box row = {x, y, w, 24.0f, gishur_attach_idx_invalid(), 0U};
-    gishur_box lb = {x, y, w - 46.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-    gishur_box sw = {x + w - 38.0f, y + 2.0f, 36.0f, 20.0f, gishur_attach_idx_invalid(), 0U};
-    mzt_emit_text(ui, elem, &lb, label, STYLE_SMALL, th->text_primary, false, false, clip);
-    mzt_emit_adwaita_switch(ui, elem, &sw, checked, false, clip);
-    (void)dlg_hits_push_clipped(&ui->dlg, MZT_DHIT_TOGGLE, &row, action_id, index, 0,
-            label, checked, true);
-}
 
 static void dlg_emit_stepper_row(mzt_ui *ui, uint32_t elem, float x, float y, float w,
                                  const char *label, const char *val_str, uint16_t clip,
@@ -3780,7 +3768,9 @@ static float dlg_audio_emit_device_banner(mzt_ui *ui, const mzt_audio_profile *a
     dlg_emit_wrapped_2lines(ui, elem++, tx, y + 24.0f, tw, hint, STYLE_CAPTION,
                             th->text_secondary, 14.0f, bclip, &used_h);
 
-    if (show_act) {
+    if (show_act && dev) {
+        cat_copy(ui->dlg.audio_action_device, sizeof(ui->dlg.audio_action_device), dev->id);
+        cat_copy(ui->dlg.audio_action_path, sizeof(ui->dlg.audio_action_path), dev->hw_path);
         gishur_box ab = {
             x + w - pad - btn_w,
             floorf(y + (banner_h - 28.0f) * 0.5f),
@@ -8176,25 +8166,19 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
             d->notice_is_error = true;
             return true;
         }
-        const mzt_audio_device *dev = dlg_audio_find_present_direct(d, ap, NULL);
-        if (h->index == 0 && h->aux >= 0 && (size_t)h->aux < ap->device_count &&
-            ap->devices[h->aux].is_direct && !ap->devices[h->aux].held_by_pipewire) {
-            dev = &ap->devices[h->aux];
-        }
-        if (dev == NULL) {
-            cat_copy(d->notice, sizeof(d->notice), "Selected device is unavailable.");
+        const mzt_audio_device *dev = h->aux >= 0 && (size_t)h->aux < ap->device_count ? &ap->devices[h->aux] : NULL;
+        if (!dev || !dev->is_direct || dev->held_by_pipewire != (h->index != 0) ||
+            (!dev->id[0] && !dev->hw_path[0]) || strcmp(dev->id, d->audio_action_device) ||
+            strcmp(dev->hw_path, d->audio_action_path)) {
+            cat_copy(d->notice, sizeof(d->notice), "Output devices changed. Check the device and try again.");
             d->notice_is_error = true;
             return true;
         }
-        const char *dev_id = dev->id[0] != '\0' ? dev->id : dev->hw_path;
-        if (h->index != 0) {
-            (void)mzt_ipc_audio_device_takeover(ipc, dev_id);
-            cat_copy(d->notice, sizeof(d->notice), "Requesting device takeover from PipeWire...");
-        } else {
-            (void)mzt_ipc_audio_device_release(ipc, dev_id);
-            cat_copy(d->notice, sizeof(d->notice), "Releasing device back to PipeWire...");
-        }
-        d->notice_is_error = false;
+        const char *dev_id = dev->id[0] ? dev->id : dev->hw_path;
+        bool sent = h->index ? mzt_ipc_audio_device_takeover(ipc, dev_id) : mzt_ipc_audio_device_release(ipc, dev_id);
+        cat_copy(d->notice, sizeof(d->notice), !sent ? "Could not send the device request." :
+                 h->index ? "Requesting device takeover from PipeWire..." : "Releasing device back to PipeWire...");
+        d->notice_is_error = !sent;
         return true;
     }
     case DACT_AUDIO_AUTO_RELEASE:

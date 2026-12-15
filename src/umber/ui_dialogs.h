@@ -87,7 +87,7 @@ typedef struct mzt_dlg_combo_popup {
     mzt_smooth_scroller smooth;
     mzt_overlay_scrollbar sb;
     bool needs_initial_scroll;
-    char labels[MZT_DLG_COMBO_MAX][160];
+    char labels[MZT_DLG_COMBO_MAX][288];
     int values[MZT_DLG_COMBO_MAX];
 } mzt_dlg_combo_popup;
 
@@ -196,6 +196,8 @@ typedef struct mzt_dialog_state {
     bool audio_allow_resample;
     bool audio_release_on_pause;
     char audio_direct_device[128];
+    char audio_action_device[128];
+    char audio_action_path[64];
     bool audio_auto_release;
     int audio_auto_release_sec;
     int audio_read_ahead_mb;

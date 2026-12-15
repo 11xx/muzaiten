@@ -190,6 +190,14 @@ static void test_takeover_release_and_cancel(audio_fixture *fx) {
     mzt_dialogs_open(fx->ui, MZT_DLG_PLAYBACK_PROFILE, fx->ipc, NULL);
     draw_frame(fx, 1280, 800);
     CHECK(find_by_name(fx->tree, "Release") != NULL);
+    /* A refreshed device list can put a different card at the rendered index. */
+    mzt_audio_device original = st->audio_profile.devices[2];
+    snprintf(st->audio_profile.devices[2].id, sizeof(original.id), "replacement");
+    activate_node(fx, "Release");
+    CHECK(!st->audio_profile.devices[2].held_by_pipewire);
+    CHECK(fx->ui->dlg.notice_is_error);
+    st->audio_profile.devices[2] = original;
+    draw_frame(fx, 1280, 800);
     activate_node(fx, "Release");
     CHECK(st->audio_profile.devices[2].held_by_pipewire);
     CHECK(find_by_name(fx->tree, "Release") == NULL);
