@@ -509,6 +509,10 @@ static void open_selected_properties(mzt_ui *ui, const mzt_ipc_state *st,
     if (ui->view == MZT_VIEW_EXTENSIONS) {
         char path[512] = "";
         int row = mzt_ext_sel_focus(ui);
+        if (mzt_catalogue_saved_row(st, (size_t)row)) {
+            mzt_ui_set_notice(ui, "Properties are available after confirmation.");
+            return;
+        }
         if (st != NULL && row >= 0 && (size_t)row < st->ext_item_count) {
             const mzt_ext_item *item = &st->ext_items[row];
             if (item->playable)
@@ -1558,7 +1562,7 @@ void mzt_rs_queue_sync(mzt_ui *ui, const mzt_ipc_state *st) {
         mzt_rs_queue_cancel_action(ui);
         if (ui->ctx_menu.rs_queue && ui->ctx_menu.target_row >= 0) mzt_ctx_menu_close(ui);
         if (ui->rs_queue_conn != st->conn || ui->rs_queue_incarnation != st->incarnation || total == 0) {
-            ui->rs_queue_scroll_y = 0.0;
+            if (!ui->rs_queue_scroll_restore) ui->rs_queue_scroll_y = 0.0;
             mzt_smooth_cancel(&ui->rs_queue_smooth);
         }
         ui->rs_queue_conn = st->conn;
@@ -1566,6 +1570,10 @@ void mzt_rs_queue_sync(mzt_ui *ui, const mzt_ipc_state *st) {
         ui->rs_queue_revision = st->queue_revision;
         ui->rs_queue_total = total;
     }
+
+    /* Only the initial queue may inherit a saved offset. */
+    if (st->conn == MZT_CONN_DEMO || (st->conn == MZT_CONN_CONNECTED && st->initial_queue_done))
+        ui->rs_queue_scroll_restore = false;
 
     if (slice_ready) {
         if (ui->rs_queue_pending_sel_active) {
@@ -2521,7 +2529,7 @@ static bool ext_play_loaded_tracks_from_ex(mzt_ui *ui, mzt_ipc *ipc, const mzt_i
         for (int i = 0; i < ui->ext_vis_order_count; ++i) {
             int ri = ui->ext_vis_order[i];
             if (ri < 0 || (size_t)ri >= st->ext_item_count) continue;
-            if (!st->ext_items[ri].playable) continue;
+            if (!st->ext_items[ri].playable || mzt_catalogue_saved_row(st, (size_t)ri)) continue;
             if (ri == clicked_item_idx) {
                 start_idx = (int)count;
                 found_start = true;
@@ -2533,7 +2541,7 @@ static bool ext_play_loaded_tracks_from_ex(mzt_ui *ui, mzt_ipc *ipc, const mzt_i
     }
     if (count == 0U) {
         for (size_t i = 0U; i < st->ext_item_count; ++i) {
-            if (!st->ext_items[i].playable) continue;
+            if (!st->ext_items[i].playable || mzt_catalogue_saved_row(st, i)) continue;
             if ((int)i == clicked_item_idx) {
                 start_idx = (int)count;
                 found_start = true;
@@ -2541,7 +2549,7 @@ static bool ext_play_loaded_tracks_from_ex(mzt_ui *ui, mzt_ipc *ipc, const mzt_i
             rows[count++] = st->ext_items[i].row_index >= 0 ? st->ext_items[i].row_index : (int)i;
         }
     }
-    if (!found_start) start_idx = 0;
+    if (clicked_item_idx >= 0 && !found_start) count = 0;
     bool ok = false;
     if (count > 0U) {
         ok = mzt_ipc_ext_catalogue_direct_action_rows_ex(ipc, "play_now", rows, count,
@@ -2556,6 +2564,20 @@ static bool ext_play_loaded_tracks_from(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_
     return ext_play_loaded_tracks_from_ex(ui, ipc, st, clicked_item_idx, NULL);
 }
 
+static bool ext_check_before_action(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, int row) {
+    if (ui->ext_item_keys_rev != st->ext_items_rev || ui->ext_item_keys_content != st->ext_content_id) {
+        mzt_ui_set_notice(ui, "Catalogue changed. Select the item again.");
+        return true;
+    }
+    if (!mzt_catalogue_saved_row(st, (size_t)row)) return false;
+    if (mzt_ipc_catalogue_check_row(ipc, (size_t)row)) {
+        mzt_ui_set_notice(ui, "Checking saved tracks. Select a confirmed track to play.");
+    } else {
+        mzt_ui_set_notice(ui, "Saved item only. Wait for confirmation or retry the refresh.");
+    }
+    return true;
+}
+
 static void ext_trigger_quick_play_ex(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st,
                                       int item_idx, const char *placement) {
     if (ui == NULL) return;
@@ -2563,6 +2585,7 @@ static void ext_trigger_quick_play_ex(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_st
         mzt_ui_set_notice(ui, "Playing item");
         return;
     }
+    if (ext_check_before_action(ui, ipc, st, item_idx)) return;
     const mzt_ext_item *it = &st->ext_items[item_idx];
     if (it->playable) {
         if (ipc != NULL && st->ext_route_open) {
@@ -3851,6 +3874,7 @@ static void open_ext_hub_overflow_menu(mzt_ui *ui, float mx, float my, const mzt
 static void open_ext_detail_overflow_menu(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st) {
     ui->ext_menu_content = st ? st->ext_content_id : 0;
     ui->ext_menu_cached = st && st->ext_cached;
+    ui->ext_menu_items_rev = st ? st->ext_items_rev : 0;
     mzt_ctx_menu_begin(ui, mx, my);
     if (st == NULL || !st->ext_in_detail) {
         mzt_ctx_menu_add_item(ui, "Refresh", NULL, CTX_EXT_REFRESH_DETAIL, 0, NULL);
@@ -3909,8 +3933,18 @@ static void open_ext_detail_overflow_menu(mzt_ui *ui, float mx, float my, const 
 }
 
 static void open_ext_item_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st, int item_idx) {
+    if (st && (st->ext_cached || st->ext_saved_tail)) {
+        size_t count = 0;
+        const size_t *selected = ush_selection_indices(ui->ext_sel, &count);
+        if (mzt_catalogue_saved_row(st, (size_t)item_idx) ||
+            (count && mzt_catalogue_saved_row(st, selected[count - 1]))) {
+            mzt_ui_set_notice(ui, "Select confirmed items for actions. Double-click a saved track to check it.");
+            return;
+        }
+    }
     ui->ext_menu_content = st ? st->ext_content_id : 0;
     ui->ext_menu_cached = st && st->ext_cached;
+    ui->ext_menu_items_rev = st ? st->ext_items_rev : 0;
     mzt_ctx_menu_begin(ui, mx, my);
     ui->ctx_menu.target_row = item_idx;
     const mzt_ext_item *it = (st != NULL && item_idx >= 0 && (size_t)item_idx < st->ext_item_count)
@@ -4349,7 +4383,8 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
     }
 
     if (it.action_id >= CTX_EXT_PLAY && it.action_id <= CTX_EXT_RATE_DETAIL &&
-        st && (ui->ext_menu_content != st->ext_content_id || ui->ext_menu_cached != st->ext_cached)) {
+        st && (ui->ext_menu_content != st->ext_content_id || ui->ext_menu_cached != st->ext_cached ||
+               ui->ext_menu_items_rev != st->ext_items_rev)) {
         mzt_ui_set_notice(ui, "Catalogue changed. Select the item again.");
         return true;
     }
@@ -5586,6 +5621,10 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
         break;
     case MZT_ACT_VIEW_ART_RES:
         ui->active_modal = MZT_MODAL_ART_RES;
+        break;
+    case MZT_ACT_RETRY_ARTWORK:
+        ui->art_retry_visible = true;
+        ui->art_sync_dirty = true;
         break;
     case MZT_ACT_VIEW_ARTWORK_CACHE:
         mzt_dialogs_open(ui, MZT_DLG_ARTWORK_CACHE, ipc, win);
@@ -8183,8 +8222,8 @@ static void ext_activate_item(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st,
     }
     const mzt_ext_item *it = &st->ext_items[item_idx];
     if (mzt_ext_item_is_browsable(it)) {
-        mzt_ext_visit_detail(ui, ipc, st, it);
-    } else if (it->playable) {
+        if (!ext_check_before_action(ui, ipc, st, item_idx)) mzt_ext_visit_detail(ui, ipc, st, it);
+    } else if (it->playable || mzt_catalogue_saved_row(st, (size_t)item_idx)) {
         ext_trigger_quick_play(ui, ipc, st, item_idx);
     }
 }
@@ -10914,6 +10953,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                     if (half_steps > 10) half_steps = 10;
                     int new_rating = half_steps * 10;
                     if (st != NULL && eh->index >= 0 && (size_t)eh->index < st->ext_item_count) {
+                        if (ext_check_before_action(ui, ipc, st, eh->index)) return true;
                         if (st->ext_items[eh->index].rating == new_rating) new_rating = 0;
                         const mzt_ext_info *aext = mzt_pick_browsable_ext(st);
                         const char *eid = (st->ext_active_id[0] != '\0') ? st->ext_active_id
@@ -11993,7 +12033,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 int frow = mzt_ext_sel_focus(ui);
                 if (frow < 0 && ui->ext_vis_order_count > 0) frow = ui->ext_vis_order[0];
                 if (frow >= 0) {
-                    ext_activate_item(ui, ipc, st, frow);
+                    if (!ev->key.repeat) ext_activate_item(ui, ipc, st, frow);
                     return true;
                 }
             }

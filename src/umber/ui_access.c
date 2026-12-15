@@ -183,10 +183,23 @@ static const char *option(const p6_select *sel) {
     return sel->selected_index < sel->option_count ? sel->options[sel->selected_index].label : "";
 }
 
+/* Describe a miss on inspection of its owner. No live announcement is
+ * emitted for loading, successful delivery or quality changes. */
+static void describe_artwork(mzt_access *a, const char *id, const char *key) {
+    if (!id || !key || !*key || !a->tree.count || a->st->conn != MZT_CONN_CONNECTED) return;
+    const mzt_art_entry *e = mzt_ipc_artwork_entry(a->st, key);
+    if (!e || *e->path) return;
+    const char *reason = e->status == MZT_ART_DEFINITIVE_MISS ? "No artwork found." :
+                         e->status == MZT_ART_TRANSIENT_MISS ? "Artwork temporarily unavailable." : NULL;
+    if (reason) a->nodes[a->tree.count - 1].description = a->st->art_sync_unsupported ? reason :
+        format(a, "%s Choose Retry missing artwork in View.", reason);
+}
+
 static void transport(mzt_access *a, const char *root) {
     mzt_ui *u = a->ui;
     const mzt_ipc_state *s = a->st;
     const char *p = node(a, root, box(a, ID_PLAYER_BAR), "frame/player", "panel", "Playback", "", ENABLED, 0);
+    if (mzt_ipc_has_active_track(s)) describe_artwork(a, p, "__current__");
     for (size_t i = 0; i < COUNT(player); ++i) {
         uint64_t id = player[i].box;
         gishur_box b = box(a, id), usable;
@@ -312,8 +325,9 @@ static void rows(mzt_access *a, const char *parent, bool sidebar) {
         char key[128];
         row_id(u, r, sidebar ? "queue-row" : "row", key);
         bool enabled = *r->title || *r->path || *r->occurrence_id;
-        node(a, p, b, key, "row", *r->title ? r->title : enabled ? "Untitled" : "Loading", "",
+        const char *id = node(a, p, b, key, "row", *r->title ? r->title : enabled ? "Untitled" : "Loading", "",
              (enabled ? ENABLED : 0) | SELECTED(selected) | (focus ? FOCUSED : 0), ACT | FOCUS);
+        if (r->renders_artwork) describe_artwork(a, id, r->artwork_key);
     }
 }
 
@@ -343,9 +357,12 @@ static void library(mzt_access *a, const char *p) {
             ((*u->selected_album_key && *al->selection_key ? !strcmp(key, u->selected_album_key) :
               !strcmp(al->album, u->selected_album)) || mzt_album_is_marked(u, key) ||
              (!*u->selected_album_key && !*u->selected_album && !u->album_marked_count && !i));
-        node(a, list, intersect(box(a, ID_ALBUM_TILE_BASE + (uint64_t)i), vp), keyed(a, "library/album", key),
+        const char *id = node(a, list, intersect(box(a, ID_ALBUM_TILE_BASE + (uint64_t)i), vp), keyed(a, "library/album", key),
              "row", al->album, al->artist, ENABLED | SELECTED(selected) | EXPANDED(selected && u->library_music_explorer) |
              (focus && u->lib_focus_panel == MZT_LP_ALBUMS && idx == u->album_cursor_idx ? FOCUSED : 0), ACT);
+        char art[384];
+        mzt_format_album_art_key(al, art);
+        describe_artwork(a, id, art);
     }
     for (int i = 0; list && i < u->vis_drawer_row_count; ++i) {
         const mzt_visible_row_meta *r = &u->vis_drawer_rows[i];
@@ -353,7 +370,8 @@ static void library(mzt_access *a, const char *p) {
         gishur_box b = {.x=hit.x, .y=hit.y, .width=hit.width, .height=hit.height};
         char id[128];
         row_id(u, r, "drawer-row", id);
-        node(a, list, b, id, "row", r->title, "", ENABLED, ACT);
+        const char *row = node(a, list, b, id, "row", r->title, "", ENABLED, ACT);
+        if (r->renders_artwork) describe_artwork(a, row, r->artwork_key);
     }
     button(a, p, u->last_as_corner_box, "library/group", "Group by");
     button(a, p, u->last_album_corner_box, "library/sort", "Sort albums");
@@ -479,6 +497,9 @@ static void extensions(mzt_access *a, const char *p) {
     button(a, p, box(a, ID_EXT_MORE_BTN), "extensions/more", "More");
     button(a, p, box(a, ID_EXT_ACCT_BTN), "extensions/accounts", "Accounts");
     button(a, p, box(a, ID_EXT_RETRY_BTN), "extensions/retry", "Retry");
+    char progress[96];
+    const char *label = mzt_ext_refresh_label(s, progress, sizeof(progress));
+    if (label) node(a, p, box(a, ID_EXT_TITLE), "extensions/refresh", "status", label, "", ENABLED, 0);
     const char *list = node(a, p, box(a, ID_LIST_VIEWPORT), "extensions/list", "list", "Catalogue", "", ENABLED, SCROLL);
     static const char *const labels[] = {
         "", "Destination", "More destinations", "Back", "Section", "Album", "Play", "Tracks", "Column", "Track",
@@ -488,6 +509,7 @@ static void extensions(mzt_access *a, const char *p) {
     for (int i = 0; i < u->ext_hit_count; ++i) {
         const mzt_ext_hit *h = &u->ext_hits[i];
         int j = h->index;
+        char row_name[sizeof(s->ext_items[0].title) + 64];
         const char *role = "button", *name = (size_t)h->kind < COUNT(labels) ? labels[h->kind] : "Action";
         const char *id = format(a, "extensions/control[%d,%d,%d]", h->kind, j, h->aux);
         const char *parent = h->kind <= MZT_EXT_HIT_BREADCRUMB || !list ? p : list;
@@ -502,7 +524,15 @@ static void extensions(mzt_access *a, const char *p) {
                 const mzt_ext_item *item = &s->ext_items[j];
                 const char *key = *item->occurrence_key ? item->occurrence_key : *item->key ? item->key : item->title;
                 id = keyed(a, format(a, "extensions/item-%d-%d-%d", h->kind, h->aux, j), key);
-                if (h->kind == MZT_EXT_HIT_CARD || h->kind == MZT_EXT_HIT_LIST_ROW) name = item->title;
+                if (h->kind == MZT_EXT_HIT_CARD || h->kind == MZT_EXT_HIT_LIST_ROW) {
+                    name = item->title;
+                    if (s->ext_cached || s->ext_saved_tail) {
+                        bool saved = mzt_catalogue_saved_row(s, (size_t)j);
+                        snprintf(row_name, sizeof(row_name), "%s, %s", name,
+                                 saved ? "Saved, awaiting confirmation" : "Confirmed");
+                        name = row_name;
+                    }
+                }
             }
             if (h->kind == MZT_EXT_HIT_CARD || h->kind == MZT_EXT_HIT_LIST_ROW) {
                 if (s->conn == MZT_CONN_DEMO) name = mzt_demo_extension_title(u, j);
@@ -523,7 +553,12 @@ static void extensions(mzt_access *a, const char *p) {
             else if (j >= 0 && j < u->ext_disc_shelf_count) name = u->ext_disc_shelves[j].title;
             flags |= EXPANDED(!mzt_ext_sec_is_collapsed(u, j));
         }
-        node(a, parent, h->rect, id, role, name, "", flags, actions);
+        const char *control = node(a, parent, h->rect, id, role, name, "", flags, actions);
+        if ((h->kind == MZT_EXT_HIT_CARD || h->kind == MZT_EXT_HIT_LIST_ROW) && (size_t)j < s->ext_item_count) {
+            char art[384];
+            mzt_ext_format_art_key(s, &s->ext_items[j], art);
+            describe_artwork(a, control, art);
+        }
     }
 }
 
@@ -1160,6 +1195,7 @@ static bool finish(mzt_access *a) {
             if (a->failed) { free(seen); return false; }
         }
         h = mix(mix(mix(mix(mix(h, n->id), n->parent_id), n->role), n->name), n->value);
+        h = mix(h, n->description);
         const uint32_t fields[] = {n->flags, n->actions, n->x, n->y, n->width, n->height};
         for (size_t j = 0; j < COUNT(fields); ++j) h = (h ^ fields[j]) * UINT64_C(1099511628211);
     }

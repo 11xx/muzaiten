@@ -576,6 +576,7 @@ struct mzt_renderer {
     bool hidden_by_app;
 
     /* Presentation state for the direct-WSI renderer. */
+    uint64_t direct_window_submissions;
     bool direct_last_presented;
     bool direct_last_busy;
     bool direct_pending_retry;
@@ -1048,8 +1049,9 @@ static void replay_images_to_vk(mzt_renderer *r) {
                    r->cover_rehydrate != NULL) {
             int rw = 0, rh = 0;
             uint8_t *tmp = r->cover_rehydrate(r->cover_rehydrate_ctx, s, &rw, &rh);
-            if (tmp != NULL && rw > 0 && rh > 0) {
-                (void)umber_image_ex(r->vk_core, s, rw, rh, tmp, img->flags);
+            if (!tmp || rw != img->width || rh != img->height ||
+                !umber_image_ex(r->vk_core, s, rw, rh, tmp, img->flags)) {
+                r->images[s].valid = false;
             }
             free(tmp);
         }
@@ -2359,6 +2361,7 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
     if (r == NULL || frame == NULL) return false;
     double t0 = mzt_now_ms();
     bool ok = false;
+    bool blitted = false;
     bool prev_sup = r->suppress_overlay;
     r->suppress_overlay = skip_overlay;
 
@@ -2557,7 +2560,7 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
                     r->captured_width = r->pixel_w;
                     r->captured_height = r->pixel_h;
                     if (r->window != NULL && !r->window_is_vulkan_wsi) {
-                        blit_rgba_to_sdl_window(r->window, r->rgba_buf, r->pixel_w, r->pixel_h);
+                        blitted = blit_rgba_to_sdl_window(r->window, r->rgba_buf, r->pixel_w, r->pixel_h);
                     }
                 }
             }
@@ -2635,13 +2638,17 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
             r->captured_width = r->pixel_w;
             r->captured_height = r->pixel_h;
             if (r->window != NULL && !skip_overlay) {
-                blit_rgba_to_sdl_window(r->window, r->rgba_buf, r->pixel_w, r->pixel_h);
+                blitted = blit_rgba_to_sdl_window(r->window, r->rgba_buf, r->pixel_w, r->pixel_h);
             }
             r->timings.cpu_frames++;
         }
     }
 
     r->suppress_overlay = prev_sup;
+    if (ok && r->host == NULL && !skip_overlay && !capture &&
+        (blitted || (r->vk_target_is_window && r->direct_last_presented && !r->direct_last_busy))) {
+        ++r->direct_window_submissions;
+    }
     bool counted = ok && !skip_overlay &&
                    (r->host != NULL || !r->vk_target_is_window || r->direct_last_presented);
     if (counted) {
@@ -3230,6 +3237,12 @@ bool mzt_renderer_is_wsi_active(const mzt_renderer *r) {
 
 bool mzt_renderer_is_wsi_vsync(const mzt_renderer *r) {
     return r != NULL && r->vk_active && r->vk_target_is_window && r->vk_vsync;
+}
+
+uint64_t mzt_renderer_window_submissions(const mzt_renderer *r) {
+    if (!r || r->offscreen_only || !r->window) return 0;
+    ush_host_stats stats;
+    return mzt_renderer_host_stats(r, &stats) ? stats.submitted_frames : r->direct_window_submissions;
 }
 
 bool mzt_renderer_is_offscreen(const mzt_renderer *r) {

@@ -32,7 +32,7 @@ for arg in "${link[@]}"; do
         desktop+=("$arg")
     fi
 done
-for fixture in test_umber_access test_umber_access_actions test_umber_queue_paging \
+for fixture in test_umber_access test_umber_access_actions test_umber_artwork test_umber_queue_paging \
                test_umber_catalogue_scroll test_umber_catalogue_cache test_umber_observed_drawer test_umber_savedplay; do
     cc -std=c11 -D_XOPEN_SOURCE=700 "${features[@]}" -Wall -Wextra -Werror \
         -o "$scratch/$fixture" "../tests/$fixture.c" "${desktop[@]}" "${libs[@]}"

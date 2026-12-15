@@ -199,6 +199,13 @@ static const char *semantic(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, const ush
      * A covered midpoint must never redirect a semantic action to another control. */
     if (hit != node) return "inactive";
     bool double_click = activate && (strstr(node->id, "/queue-row[") || strstr(node->id, "/drawer-row["));
+    if (activate && ui->view == MZT_VIEW_EXTENSIONS && !strcmp(node->role, "row") &&
+        !strncmp(node->id, "extensions/item-", 16)) {
+        const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+        const mzt_ext_hit *row = mzt_ext_hit_at(ui, x, y);
+        if (!row || !st || ui->ext_item_keys_rev != st->ext_items_rev) return "inactive";
+        double_click = mzt_catalogue_saved_row(st, (size_t)row->index);
+    }
     click(ui, ipc, win, x, y, SDL_BUTTON_LEFT, double_click ? 2 : 1);
     return NULL;
 }

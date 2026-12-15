@@ -236,6 +236,7 @@ static void free_view(mzt_ipc_state *s) {
 void mzt_catalogue_discard(mzt_catalogue_cache *cache) {
     free(cache->saved);
     cache->saved = NULL;
+    cache->check_through = 0;
     if (cache->staged) {
         free_view(cache->staged);
         free(cache->staged);
@@ -270,6 +271,7 @@ static void replace(mzt_ipc_state *s, mzt_ipc_state *view) {
     s->ext_detail_serial = view->ext_detail_serial;
     s->ext_page_session = view->ext_page_session;
     s->ext_cached = view->ext_cached;
+    s->ext_saved_tail = 0;
     s->ext_cached_complete = view->ext_cached_complete;
     s->ext_quiet_refresh = false;
     ++s->ext_items_rev;
@@ -291,6 +293,7 @@ static void clear_view(mzt_ipc_state *s) {
     s->ext_item_count = s->ext_section_count = s->ext_action_count = 0;
     s->ext_in_detail = s->ext_has_detail_root = s->ext_has_more = false;
     s->ext_cached = s->ext_cached_complete = false;
+    s->ext_saved_tail = 0;
     s->ext_quiet_refresh = false;
     s->ext_detail_root = (mzt_ext_item){0};
     s->ext_page_serial = s->ext_detail_serial = 0;
@@ -304,6 +307,7 @@ static void clear_view(mzt_ipc_state *s) {
 void mzt_catalogue_freeze(mzt_ipc_state *s) {
     if (s->ext_cached || (!s->ext_item_count && !s->ext_has_detail_root)) return;
     s->ext_cached_complete = s->ext_cached_complete || complete(s);
+    s->ext_saved_tail = 0;
     for (size_t i = 0; i <= s->ext_item_count; ++i) {
         mzt_ext_item *it = i == s->ext_item_count ? &s->ext_detail_root : &s->ext_items[i];
         display_item d = {0};
@@ -535,6 +539,8 @@ static void show_prefix(mzt_catalogue_cache *cache, mzt_ipc_state *s) {
     s->ext_has_more = true;
     s->ext_detail_load_failed = false;
     s->ext_cached = false;
+    s->ext_saved_tail = s->ext_item_count - count;
+    if (count >= cache->check_through) cache->check_through = 0;
     ++s->ext_items_rev;
 }
 
@@ -605,6 +611,7 @@ void mzt_catalogue_tick(mzt_catalogue_cache *cache, mzt_ipc *ipc, mzt_ipc_state 
     }
     bool returning = visible && !cache->visible;
     cache->visible = visible;
+    if (!visible || (!s->ext_loading && s->ext_detail_load_failed)) cache->check_through = 0;
     if (!visible || s->conn != MZT_CONN_CONNECTED || !s->ext_route_open || s->ext_loading ||
         s->ext_track_link_pending || !cache->key[0]) return;
     if (cache->staged && strcmp(cache->staged->ext_collection_kind, "finite")) return;
@@ -612,7 +619,7 @@ void mzt_catalogue_tick(mzt_catalogue_cache *cache, mzt_ipc *ipc, mzt_ipc_state 
         restart_required(cache, s);
     }
     if (cache->staged) {
-        if (!s->ext_detail_load_failed && now >= cache->next_page &&
+        if (!s->ext_detail_load_failed && (cache->check_through || now >= cache->next_page) &&
             !request(ipc, s, &cache->detail, cache->staged->ext_next_cursor))
             s->ext_detail_load_failed = true;
         return;

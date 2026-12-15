@@ -97,6 +97,10 @@ enum {
     MZT_COVER_FALLBACK_BUCKETS = 1024,
     MZT_COVER_RESIDENT_BUDGET_BYTES = 160U * 1024U * 1024U,
     MZT_ICON_MAX_WORKERS = 4,
+    MZT_DECODE_PENDING_LIMIT = 128,
+    MZT_DECODE_RESULT_LIMIT = 48,
+    MZT_DECODE_RESULT_BYTES = 12U * 1024U * 1024U,
+    MZT_DECODE_CRITICAL_RESERVE = 2,
     MZT_PNG_PRESENTATION_BUCKETS = 256,
     MZT_PNG_PRESENTATION_WAYS = 4,
     MZT_SIDECAR_MISS_CAP = 1024,
@@ -127,10 +131,13 @@ typedef struct mzt_cover_entry {
     int64_t file_mtime_sec;
     int64_t file_mtime_nsec;
     int64_t file_size;
+    uint64_t critical_frame;
+    uint64_t trace_id;
+    double queued_ms;
+    double uploaded_ms;
     bool has_file_stat;
     bool stale;
     bool occupied;
-    bool is_critical;
     bool is_sidecar;
 } mzt_cover_entry;
 
@@ -149,7 +156,8 @@ typedef struct mzt_icon_decode_job {
     int max_dim;
     bool is_sidecar;
     bool is_critical;
-    uint64_t generation;
+    uint64_t trace_id;
+    double queued_ms;
     uint64_t last_requested_frame;
 } mzt_icon_decode_job;
 
@@ -175,7 +183,8 @@ typedef struct mzt_icon_decode_result {
     bool is_opaque;
     bool is_sidecar;
     bool is_critical;
-    uint64_t generation;
+    uint64_t trace_id;
+    double queued_ms;
     uint64_t last_requested_frame;
 } mzt_icon_decode_result;
 
@@ -226,7 +235,8 @@ struct mzt_icon_bank {
     bool worker_started;
     bool worker_stop;
     int worker_count;
-    uint64_t invalidation_gen;
+    uint32_t ready_event;
+    bool trace_enabled;
     uint64_t frame_epoch;
     pthread_t worker_threads[MZT_ICON_MAX_WORKERS];
     mzt_icon_worker_arg worker_args[MZT_ICON_MAX_WORKERS];
@@ -234,20 +244,26 @@ struct mzt_icon_bank {
     pthread_cond_t cv;
     mzt_icon_decode_job *pending;
     size_t pending_count;
-    size_t pending_cap;
+    unsigned critical_dispatches;
+    unsigned critical_uploads;
     char inflight_keys[MZT_ICON_MAX_WORKERS][384];
     uint64_t inflight_requested_frames[MZT_ICON_MAX_WORKERS];
     bool inflight_critical[MZT_ICON_MAX_WORKERS];
     bool has_inflight[MZT_ICON_MAX_WORKERS];
     mzt_icon_decode_result *completed;
     size_t completed_count;
-    size_t completed_cap;
+    /* Reservations include running workers and the result borrowed by the upload pump. */
+    size_t reserved_count;
+    size_t reserved_bytes;
 };
 
 void mzt_icon_bank_init(mzt_icon_bank *bank);
 void mzt_icon_bank_destroy(mzt_icon_bank *bank);
 void mzt_icon_bank_set_sync_decode(mzt_icon_bank *bank, bool sync_decode);
 void mzt_icon_bank_begin_frame(mzt_icon_bank *bank);
+/* Retire work untouched by any resolver in the complete display list. */
+void mzt_icon_bank_end_frame(mzt_icon_bank *bank);
+void mzt_icon_bank_trace_submission(mzt_icon_bank *bank, const umber_frame *frame, int width, int height);
 
 /* Uploads up to max_uploads_per_frame completed background image decodes into R.
  * Returns true if at least one cover texture landed or an evicted file failed with ENOENT. */

@@ -263,6 +263,10 @@ typedef struct mzt_art_entry {
     double next_retry_ms;
     double pending_since_ms;
     uint64_t stamp;
+    uint64_t sync_epoch;       /* Last desired set containing this entry. */
+    uint64_t request_generation;
+    uint64_t catalogue_serial;
+    uint64_t current_generation;
 } mzt_art_entry;
 
 typedef struct mzt_playlist_info {
@@ -1065,6 +1069,9 @@ typedef struct mzt_ipc_state {
     char current_recording_id[128];
     char current_release_id[128];
     char current_listing_id[128];
+    uint64_t current_artwork_generation;
+    char current_artwork_ref[256];
+    char current_artwork_sha256[96];
     char current_artwork_key[96];
     char current_artwork_path[PATH_MAX];
     bool current_artwork_needs_recheck;
@@ -1224,6 +1231,7 @@ typedef struct mzt_ipc_state {
     int32_t *art_cid_hash;
     size_t art_cid_hash_cap;
     uint64_t art_clock;
+    uint64_t art_sync_epoch;
     bool art_sync_unsupported;
 
     /* Live Playlists & Queue Snapshots */
@@ -1413,6 +1421,7 @@ typedef struct mzt_ipc_state {
     uint64_t ext_items_rev;
     bool ext_cached;
     bool ext_cached_complete;
+    size_t ext_saved_tail; /* Display-only rows following a confirmed prefix. */
     bool ext_quiet_refresh;
     char ext_collection_kind[16];
     char ext_ordering[32];
@@ -1917,6 +1926,7 @@ bool mzt_ipc_ext_catalogue_reopen(mzt_ipc *c);
 bool mzt_ipc_ext_catalogue_browse(mzt_ipc *c, const char *destination, const char *cursor);
 bool mzt_ipc_ext_catalogue_search(mzt_ipc *c, const char *query, const char *cursor);
 bool mzt_ipc_ext_catalogue_more(mzt_ipc *c, int section);
+bool mzt_ipc_catalogue_check_row(mzt_ipc *c, size_t row);
 bool mzt_ipc_observed_export(mzt_ipc *c, const char *id, const char *revision, const char *file);
 bool mzt_ipc_ext_catalogue_detail(mzt_ipc *c, const char *service, const char *item_type,
                                   const char *key, const char *kind);

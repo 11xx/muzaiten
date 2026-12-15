@@ -10,6 +10,7 @@
 #include "mzt_workspace_state.h"
 #include "ui.h"
 #include "ui_catalog.h"
+#include "ui_catalogue_cache.h"
 #include "ui_dialogs.h"
 #include "ui_icons.h"
 #include "ui_theme.h"
@@ -852,6 +853,7 @@ typedef enum mzt_menu_action {
     MZT_ACT_VIEW_TRACK_INFO_PANEL,
     MZT_ACT_VIEW_ART_RES,
     MZT_ACT_VIEW_ARTWORK_CACHE,
+    MZT_ACT_RETRY_ARTWORK,
     MZT_ACT_VIEW_RESET_PANEL_ORDER,
     MZT_ACT_VIEW_ART_SEPARATE,
     MZT_ACT_VIEW_ART_INLINE,
@@ -1749,6 +1751,9 @@ struct mzt_ui {
     mzt_session_state session_observed;
     double session_flush_ms;
     bool session_dirty;
+    bool rs_queue_scroll_restore;
+    bool library_scroll_restore;
+    bool album_scroll_restore;
     bool history_scroll_restore;
     bool ext_scroll_restore;
     bool *ext_sec_collapsed;
@@ -1801,7 +1806,7 @@ struct mzt_ui {
     float ext_page_width, ext_page_height;
     double ext_input_ms;
     int ext_input_section;
-    uint64_t ext_menu_content;
+    uint64_t ext_menu_content, ext_menu_items_rev;
     bool ext_menu_cached;
     float ext_last_hero_full_h;
     float ext_last_vp_h;
@@ -1946,6 +1951,9 @@ struct mzt_ui {
     uint64_t art_sync_last_hash;
     double art_sync_last_sent_ms;
     bool art_sync_dirty;
+    bool art_retry_visible;
+    uint64_t art_local_visible[MZT_ART_SYNC_MAX_ITEMS];
+    size_t art_local_count;
     bool art_sync_last_was_moving;
     double frame_now_ms;
     bool art_fade_active;
@@ -2364,21 +2372,12 @@ int mzt_snapshot_group_index(const char *kind);
 const char *mzt_group_mode_label(const char *group_mode);
 const char *mzt_album_sort_label(const char *sort_mode);
 
-/* Canonical artwork lookup key shared between ui_build.c and ui_core.c */
-static inline void mzt_format_track_art_key(const char *artwork_key, const char *ext_id,
-                                            const char *ext_artwork_ref, const char *path,
-                                            char out[384]) {
-    if (artwork_key != NULL && artwork_key[0] != '\0') {
-        cat_copy(out, 384U, artwork_key);
-    } else if (ext_id != NULL && ext_id[0] != '\0' &&
-               ext_artwork_ref != NULL && ext_artwork_ref[0] != '\0') {
-        snprintf(out, 384U, "ext:%s:%s", ext_id, ext_artwork_ref);
-    } else if (path != NULL && path[0] != '\0') {
-        cat_copy(out, 384U, path);
-    } else {
-        out[0] = '\0';
-    }
-}
+/* A tier changes demand for an image, never its owner. */
+void mzt_format_track_art_key(const char *raw, const char *ext, const char *connection,
+                              const char *ref, const char *sha, const char *path,
+                              const char *listing, const char *recording, const char *release,
+                              char out[384]);
+void mzt_format_album_art_key(const mzt_cat_album *album, char out[384]);
 
 /* Context menu helpers (ui_core.c / ui_input.c) */
 void mzt_ctx_menu_close(mzt_ui *ui);
@@ -2516,7 +2515,7 @@ bool mzt_ext_item_is_browsable(const mzt_ext_item *it);
 bool mzt_ext_item_is_playable_collection(const mzt_ext_item *it);
 bool mzt_ext_item_is_track_like(const mzt_ext_item *it);
 void mzt_ext_format_media_uri(const char *ext_id, const char *delivering_key, char *out, size_t cap);
-void mzt_ext_format_art_key(const char *ext_id, const char *art_ref, int size_px, char out[384]);
+void mzt_ext_format_art_key(const mzt_ipc_state *st, const mzt_ext_item *item, char out[384]);
 void mzt_ext_visit_destination(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st,
                                const char *extension, int dest_index, const char *dest, bool resume);
 void mzt_ext_visit_search(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, const char *query);
@@ -2551,6 +2550,7 @@ void mzt_ext_sync_selection(mzt_ui *ui, const mzt_ipc_state *st);
 void mzt_history_apply_pending_selection(mzt_history_pane *pane, const mzt_ipc_state *st);
 void mzt_ush_selection_restore(ush_selection *sel, const size_t *rows, size_t count,
                                size_t total, int anchor, int focus);
+const char *mzt_ext_refresh_label(const mzt_ipc_state *st, char *buf, size_t size);
 const char *mzt_ext_page_label(const mzt_ipc_state *st, const mzt_ext_section *shelf);
 void mzt_ext_cancel_carousel_scrolls(mzt_ui *ui);
 void mzt_ext_carousels_clear(mzt_ui *ui);
@@ -2563,6 +2563,8 @@ typedef struct mzt_art_sync_set {
     size_t count;
     char ext_id_pool[MZT_ART_SYNC_MAX_ITEMS][96];
     size_t ext_id_pool_count;
+    uint64_t local_visible[MZT_ART_SYNC_MAX_ITEMS];
+    size_t local_count;
 } mzt_art_sync_set;
 
 void mzt_art_sync_add(mzt_art_sync_set *set, const mzt_ipc_state *st, const mzt_art_sync_item *cand,

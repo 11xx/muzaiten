@@ -1848,6 +1848,11 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
     atomic_init(&wake_ctx.queued, false);
     if (wake_ctx.event_type != 0U && wake_ctx.event_type != (Uint32)-1) {
         mzt_renderer_set_wake_callback(rnd, handle_renderer_wake, &wake_ctx);
+        if (ui->icon_bank.sync_inited) {
+            pthread_mutex_lock(&ui->icon_bank.mu);
+            ui->icon_bank.ready_event = wake_ctx.event_type;
+            pthread_mutex_unlock(&ui->icon_bank.mu);
+        }
     }
 
     mzt_access_host access_host;
@@ -2349,6 +2354,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                 : vp_h;
             bool draw_busy = false;
             if (mzt_ui_build_frame_viewport(ui, app_w, app_h, st, rnd, &uf)) {
+                mzt_icon_bank_end_frame(&ui->icon_bank);
                 /* Renderer retirement can wake the loop well before the next display frame. */
                 if (ui->marquees.frame) {
                     uint64_t next = ui->marquees.now_ns + (uint64_t)(1e9 / refresh_hz);
@@ -2368,7 +2374,13 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                     fprintf(stderr, "Startup probe requires an interactive presentation host\n");
                     break;
                 }
+                bool trace = ui->icon_bank.trace_enabled && win && !offscreen_only &&
+                             !headless_video_driver(SDL_GetCurrentVideoDriver());
+                uint64_t submissions = trace ? mzt_renderer_window_submissions(rnd) : 0;
                 bool submitted = mzt_renderer_draw_for_geometry(rnd, &uf, &snap, false, meaningful);
+                if (trace && submitted && mzt_renderer_window_submissions(rnd) > submissions) {
+                    mzt_icon_bank_trace_submission(&ui->icon_bank, &uf, snap.pixel_w, snap.pixel_h);
+                }
                 if (opts.startup_probe) {
                     if (!submitted || !probe_presented(host, before.presented_frames)) {
                         fprintf(stderr, "Startup frame was not presented\n");
@@ -2448,7 +2460,8 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
             int idle_wait_ms = 250;
             if (popout_retry || mzt_renderer_has_pending_retry(rnd)) {
                 idle_wait_ms = 4;
-            } else if (mzt_ui_has_pending_async_work(ui)) {
+            } else if (ui->art_sync_dirty ||
+                       (!ui->icon_bank.ready_event && mzt_icon_bank_has_pending(&ui->icon_bank))) {
                 idle_wait_ms = 8;
             } else if (opts.backend == MZT_BACKEND_AUTO && !mzt_renderer_is_vulkan_active(rnd)) {
                 idle_wait_ms = 16;

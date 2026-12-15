@@ -7006,9 +7006,10 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
     case DACT_ART_CLEAR:
         if (ipc != NULL) {
-            (void)mzt_ipc_artwork_cache_clear(ipc);
-            cat_copy(d->notice, sizeof(d->notice), "Artwork cache cleared.");
-            d->notice_is_error = false;
+            bool requested = mzt_ipc_artwork_cache_clear(ipc);
+            cat_copy(d->notice, sizeof(d->notice),
+                     requested ? "Clearing artwork cache..." : "Could not request artwork cleanup.");
+            d->notice_is_error = !requested;
         }
         return true;
 

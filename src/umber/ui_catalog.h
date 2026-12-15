@@ -41,6 +41,7 @@ typedef struct mzt_cat_track {
     char ext_connection_id[128];
     char ext_artwork_ref[256];
     char ext_artwork_sha256[96];
+    char listing_id[128];
     char recording_id[128];
     char release_id[128];
     char preference[16];
@@ -709,6 +710,7 @@ static inline void cat_rebuild_ex(mzt_catalog *cat, const mzt_ipc_state *ipc,
                 cat_copy(dt->ext_connection_id, sizeof(dt->ext_connection_id), st->ext_connection_id);
                 cat_copy(dt->ext_artwork_ref, sizeof(dt->ext_artwork_ref), st->ext_artwork_ref);
                 cat_copy(dt->ext_artwork_sha256, sizeof(dt->ext_artwork_sha256), st->ext_artwork_sha256);
+                cat_copy(dt->listing_id, sizeof(dt->listing_id), st->listing_id);
                 cat_copy(dt->recording_id, sizeof(dt->recording_id), st->recording_id);
                 cat_copy(dt->release_id, sizeof(dt->release_id), st->release_id);
                 cat_copy(dt->preference, sizeof(dt->preference), st->preference);
@@ -744,6 +746,7 @@ static inline void cat_rebuild_ex(mzt_catalog *cat, const mzt_ipc_state *ipc,
                 cat_copy(dst->ext_connection_id, sizeof(dst->ext_connection_id), src->ext_connection_id);
                 cat_copy(dst->ext_artwork_ref, sizeof(dst->ext_artwork_ref), src->ext_artwork_ref);
                 cat_copy(dst->ext_artwork_sha256, sizeof(dst->ext_artwork_sha256), src->ext_artwork_sha256);
+                cat_copy(dst->listing_id, sizeof(dst->listing_id), src->listing_id);
                 cat_copy(dst->recording_id, sizeof(dst->recording_id), src->recording_id);
                 cat_copy(dst->release_id, sizeof(dst->release_id), src->release_id);
                 dst->duration_sec = src->duration_sec;

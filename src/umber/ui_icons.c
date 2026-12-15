@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2043,6 +2044,7 @@ static void cover_hash_insert(mzt_icon_bank *bank, int slot_idx) {
                 bank->cover_hash[idx] = (int16_t)slot_idx;
             }
             bank->cover_hash_live++;
+            cover_fallback_link(bank, slot_idx);
             return;
         }
         idx = (idx + 1U) & mask;
@@ -2086,7 +2088,7 @@ static int cover_pick_lru_slot(const mzt_icon_bank *bank, bool allow_evict_loade
             miss_lru_min = e->last_used;
             miss_lru_idx = i;
         }
-        if (!e->is_critical && e->last_used < noncrit_lru_min) {
+        if (e->critical_frame != bank->frame_epoch && e->last_used < noncrit_lru_min) {
             noncrit_lru_min = e->last_used;
             noncrit_lru_idx = i;
         }
@@ -2120,7 +2122,7 @@ static void cover_enforce_byte_budget(mzt_icon_bank *bank, mzt_renderer *r,
             if (i == exclude_idx) continue;
             const mzt_cover_entry *e = &bank->covers[i];
             if (!e->occupied || e->slot == 0U || e->pixel_bytes == 0U) continue;
-            if (!e->is_critical && e->last_used < noncrit_min) {
+            if (e->critical_frame != bank->frame_epoch && e->last_used < noncrit_min) {
                 noncrit_min = e->last_used;
                 victim_noncrit = i;
             }
@@ -2143,7 +2145,7 @@ static void cover_attach_identity(mzt_icon_bank *bank, int slot_idx,
     bool need_relink = false;
     bool want_cid = (content_id != NULL && content_id[0] != '\0' && strcmp(e->content_id, content_id) != 0);
     bool want_id = (identity_hash != 0ULL && e->identity_hash != identity_hash);
-    if (is_critical) e->is_critical = true;
+    if (is_critical) e->critical_frame = bank->frame_epoch;
     if (!want_cid && !want_id) return;
     need_relink = true;
     if (need_relink) cover_fallback_unlink(bank, slot_idx);
@@ -2158,12 +2160,9 @@ static void cover_attach_identity(mzt_icon_bank *bank, int slot_idx,
 
 static int cover_fallback_score_better(int cand_bucket, int best_bucket, int target_bucket) {
     if (best_bucket <= 0) return 1;
-    bool cand_le = cand_bucket <= target_bucket;
-    bool best_le = best_bucket <= target_bucket;
-    if (cand_le && best_le) return cand_bucket > best_bucket ? 1 : 0;
-    if (cand_le && !best_le) return 1;
-    if (!cand_le && best_le) return 0;
-    return cand_bucket < best_bucket ? 1 : 0;
+    bool adequate = cand_bucket >= target_bucket;
+    if (adequate != (best_bucket >= target_bucket)) return adequate;
+    return adequate ? cand_bucket < best_bucket : cand_bucket > best_bucket;
 }
 
 uint32_t mzt_icon_bank_find_resident_fallback(mzt_icon_bank *bank, const char *content_id,
@@ -2258,11 +2257,19 @@ uint8_t *mzt_icon_bank_rehydrate_cover_rgba(void *ctx, uint32_t slot, int *out_w
     const mzt_cover_entry *e = &bank->covers[idx];
     if (!e->occupied || e->slot != slot) return NULL;
     const char *path = e->file_path[0] != '\0' ? e->file_path : png_path_from_cache_key(e->key);
-    if (path == NULL || path[0] == '\0') return NULL;
+    if (path == NULL || path[0] == '\0' || e->stale) return NULL;
     int max_dim = e->bucket_px > 0U ? (int)e->bucket_px : 256;
     uint8_t *rgba = NULL;
     int w = 0, h = 0;
     if (!load_image_downscaled(path, max_dim, &rgba, &w, &h, NULL, NULL, NULL, NULL, NULL)) {
+        return NULL;
+    }
+    /* A replacement at the same path must pass through normal resolution
+     * before it can inherit a slot, its alpha flags or a display identity. */
+    int64_t sec, nsec, bytes;
+    if (!e->has_file_stat || !stat_png_file(path, &sec, &nsec, &bytes) ||
+        e->file_mtime_sec != sec || e->file_mtime_nsec != nsec || e->file_size != bytes) {
+        free(rgba);
         return NULL;
     }
     if (out_w != NULL) *out_w = w;
@@ -2270,14 +2277,44 @@ uint8_t *mzt_icon_bank_rehydrate_cover_rgba(void *ctx, uint32_t slot, int *out_w
     return rgba;
 }
 
-static bool job_higher_priority(const mzt_icon_decode_job *a, const mzt_icon_decode_job *b) {
-    if (a->is_critical != b->is_critical) return a->is_critical;
-    return a->last_requested_frame > b->last_requested_frame;
+/* Reserve the largest possible downscaled payload (or one missing-file path)
+ * before starting I/O. The same reservation follows a result across a busy upload. */
+static size_t decode_charge(int bucket) {
+    size_t pixels = (size_t)bucket * (size_t)bucket * 4U;
+    return pixels < PATH_MAX ? PATH_MAX : pixels;
 }
 
-static bool result_higher_priority(const mzt_icon_decode_result *a, const mzt_icon_decode_result *b) {
-    if (a->is_critical != b->is_critical) return a->is_critical;
-    return a->last_requested_frame > b->last_requested_frame;
+static void release_decode(mzt_icon_bank *bank, int bucket) {
+    --bank->reserved_count;
+    bank->reserved_bytes -= decode_charge(bucket);
+    if (bank->pending_count != 0U) pthread_cond_signal(&bank->cv);
+}
+
+/* Preserve FIFO within each class. After a burst, let one ordinary visible
+ * request use the next available reservation, even under sustained pressure. */
+static bool prefer_decode(bool critical, uint64_t frame, bool best_critical,
+                          uint64_t best_frame, unsigned burst) {
+    if (frame != best_frame) return frame > best_frame;
+    return critical != best_critical && critical == (burst < 3U);
+}
+
+static size_t next_decode(const mzt_icon_bank *bank) {
+    size_t best = SIZE_MAX;
+    for (size_t i = 0; i < bank->pending_count; ++i) {
+        const mzt_icon_decode_job *j = &bank->pending[i];
+        /* During display-list construction, wait for an actual consumer to
+         * renew previous-frame demand before committing another worker. */
+        if (j->last_requested_frame != bank->frame_epoch) continue;
+        size_t reserve = j->is_critical || bank->critical_dispatches >= 3U
+            ? 0U : MZT_DECODE_CRITICAL_RESERVE;
+        if (bank->reserved_count + reserve >= MZT_DECODE_RESULT_LIMIT ||
+            bank->reserved_bytes + decode_charge(j->max_dim) + reserve * decode_charge(512) >
+                MZT_DECODE_RESULT_BYTES) continue;
+        if (best == SIZE_MAX || prefer_decode(j->is_critical, j->last_requested_frame,
+                bank->pending[best].is_critical, bank->pending[best].last_requested_frame,
+                bank->critical_dispatches)) best = i;
+    }
+    return best;
 }
 
 static void *icon_decode_worker(void *arg) {
@@ -2286,7 +2323,8 @@ static void *icon_decode_worker(void *arg) {
     int widx = warg->worker_idx;
     for (;;) {
         pthread_mutex_lock(&bank->mu);
-        while (bank->pending_count == 0U && !bank->worker_stop) {
+        size_t best_idx;
+        while (!bank->worker_stop && (best_idx = next_decode(bank)) == SIZE_MAX) {
             pthread_cond_wait(&bank->cv, &bank->mu);
         }
         if (bank->worker_stop) {
@@ -2297,12 +2335,6 @@ static void *icon_decode_worker(void *arg) {
             pthread_mutex_unlock(&bank->mu);
             break;
         }
-        size_t best_idx = 0U;
-        for (size_t i = 1U; i < bank->pending_count; ++i) {
-            if (job_higher_priority(&bank->pending[i], &bank->pending[best_idx])) {
-                best_idx = i;
-            }
-        }
         mzt_icon_decode_job job = bank->pending[best_idx];
         if (best_idx + 1U < bank->pending_count) {
             memmove(&bank->pending[best_idx], &bank->pending[best_idx + 1U],
@@ -2310,19 +2342,16 @@ static void *icon_decode_worker(void *arg) {
         }
         bank->pending_count--;
 
-        /* Generation-stamped wanted check: drop invalidated or scrolled-off non-critical jobs before decoding. */
-        if (job.generation != bank->invalidation_gen ||
-            (!job.is_critical && job.last_requested_frame + 2ULL < bank->frame_epoch)) {
-            pthread_mutex_unlock(&bank->mu);
-            continue;
-        }
-
+        bank->reserved_count++;
+        bank->reserved_bytes += decode_charge(job.max_dim);
+        bank->critical_dispatches = job.is_critical ? bank->critical_dispatches + 1U : 0U;
         snprintf(bank->inflight_keys[widx], sizeof(bank->inflight_keys[widx]), "%s", job.cache_key);
         bank->inflight_requested_frames[widx] = job.last_requested_frame;
         bank->inflight_critical[widx] = job.is_critical;
         bank->has_inflight[widx] = true;
         pthread_mutex_unlock(&bank->mu);
 
+        double started = job.trace_id ? mzt_now_ms() : 0.0;
         uint8_t *rgba = NULL;
         int w = 0, h = 0;
         uint8_t ar = 96U, ag = 124U, ab = 158U;
@@ -2351,58 +2380,44 @@ static void *icon_decode_worker(void *arg) {
                                        &is_opaque, &enoent);
         }
 
+        double decoded = job.trace_id ? mzt_now_ms() : 0.0;
         pthread_mutex_lock(&bank->mu);
-        uint64_t final_req_frame = bank->inflight_requested_frames[widx];
-        bool final_critical = bank->inflight_critical[widx];
+        bool cancelled = bank->worker_stop || !bank->inflight_keys[widx][0];
         bank->has_inflight[widx] = false;
         bank->inflight_keys[widx][0] = '\0';
-        bank->inflight_requested_frames[widx] = 0ULL;
-        bank->inflight_critical[widx] = false;
-        if (bank->worker_stop || job.generation != bank->invalidation_gen) {
+        uint32_t wake = 0U;
+        if (cancelled) {
             free(rgba);
+            release_decode(bank, target_dim);
         } else {
-            if (bank->completed_count >= bank->completed_cap) {
-                size_t ncap = bank->completed_cap == 0U ? 32U : bank->completed_cap * 2U;
-                mzt_icon_decode_result *grown = (mzt_icon_decode_result *)realloc(
-                    bank->completed, ncap * sizeof(*grown));
-                if (grown != NULL) {
-                    bank->completed = grown;
-                    bank->completed_cap = ncap;
-                }
-            }
-            if (bank->completed_count < bank->completed_cap) {
-                mzt_icon_decode_result *res = &bank->completed[bank->completed_count++];
-                memset(res, 0, sizeof(*res));
-                snprintf(res->cache_key, sizeof(res->cache_key), "%s", job.cache_key);
-                snprintf(res->file_path, sizeof(res->file_path), "%s", resolved_path);
-                snprintf(res->content_id, sizeof(res->content_id), "%s", job.content_id);
-                res->identity_hash = job.identity_hash;
-                res->rgba = rgba;
-                res->enoent = (!ok && !job.is_sidecar && enoent);
-                if (res->enoent) {
-                    res->enoent_path = icon_dup_str(job.path);
-                }
-                res->width = w;
-                res->height = h;
-                res->bucket_px = target_dim;
-                res->avg_r = ar;
-                res->avg_g = ag;
-                res->avg_b = ab;
-                res->file_mtime_sec = fms;
-                res->file_mtime_nsec = fmn;
-                res->file_size = fsz;
-                res->has_file_stat = has_stat;
-                res->ok = ok;
-                res->is_opaque = is_opaque;
-                res->is_sidecar = job.is_sidecar;
-                res->is_critical = final_critical;
-                res->generation = job.generation;
-                res->last_requested_frame = final_req_frame;
-            } else {
-                free(rgba);
-            }
+            if (!bank->completed_count) wake = bank->ready_event;
+            mzt_icon_decode_result *res = &bank->completed[bank->completed_count++];
+            *res = (mzt_icon_decode_result){
+                .identity_hash = job.identity_hash, .rgba = rgba,
+                .enoent = !ok && !job.is_sidecar && enoent,
+                .width = w, .height = h, .bucket_px = target_dim,
+                .avg_r = ar, .avg_g = ag, .avg_b = ab,
+                .file_mtime_sec = fms, .file_mtime_nsec = fmn, .file_size = fsz,
+                .has_file_stat = has_stat, .ok = ok, .is_opaque = is_opaque,
+                .is_sidecar = job.is_sidecar, .is_critical = bank->inflight_critical[widx],
+                .last_requested_frame = bank->inflight_requested_frames[widx],
+                .trace_id = job.trace_id, .queued_ms = job.queued_ms,
+            };
+            snprintf(res->cache_key, sizeof(res->cache_key), "%s", job.cache_key);
+            snprintf(res->file_path, sizeof(res->file_path), "%s", resolved_path);
+            snprintf(res->content_id, sizeof(res->content_id), "%s", job.content_id);
+            if (res->enoent) res->enoent_path = icon_dup_str(job.path);
         }
         pthread_mutex_unlock(&bank->mu);
+        if (wake) {
+            SDL_Event event = {.type = wake};
+            (void)SDL_PushEvent(&event);
+        }
+        if (job.trace_id) {
+            fprintf(stderr, "art-render id=%llu queue_ms=%.3f decode_ms=%.3f result=%s\n",
+                    (unsigned long long)job.trace_id, started - job.queued_ms, decoded - started,
+                    cancelled ? "obsolete" : ok ? "ready" : enoent ? "missing" : "failed");
+        }
     }
     return NULL;
 }
@@ -2420,16 +2435,19 @@ static void icon_bank_enqueue_async(mzt_icon_bank *bank, const char *cache_key,
     uint64_t req_frame = bank->frame_epoch;
     for (int w = 0; w < bank->worker_count; ++w) {
         if (bank->has_inflight[w] && strcmp(bank->inflight_keys[w], cache_key) == 0) {
-            if (req_frame > bank->inflight_requested_frames[w]) bank->inflight_requested_frames[w] = req_frame;
-            if (is_critical) bank->inflight_critical[w] = true;
+            bank->inflight_critical[w] = is_critical ||
+                (bank->inflight_requested_frames[w] == req_frame && bank->inflight_critical[w]);
+            bank->inflight_requested_frames[w] = req_frame;
             pthread_mutex_unlock(&bank->mu);
             return;
         }
     }
     for (size_t i = 0U; i < bank->pending_count; ++i) {
         if (strcmp(bank->pending[i].cache_key, cache_key) == 0) {
-            if (req_frame > bank->pending[i].last_requested_frame) bank->pending[i].last_requested_frame = req_frame;
-            if (is_critical) bank->pending[i].is_critical = true;
+            bank->pending[i].is_critical = is_critical ||
+                (bank->pending[i].last_requested_frame == req_frame && bank->pending[i].is_critical);
+            if (is_critical || bank->pending[i].last_requested_frame != req_frame) pthread_cond_signal(&bank->cv);
+            bank->pending[i].last_requested_frame = req_frame;
             if (content_id != NULL && content_id[0] != '\0' && bank->pending[i].content_id[0] == '\0') {
                 snprintf(bank->pending[i].content_id, sizeof(bank->pending[i].content_id), "%s", content_id);
             }
@@ -2442,8 +2460,9 @@ static void icon_bank_enqueue_async(mzt_icon_bank *bank, const char *cache_key,
     }
     for (size_t i = 0U; i < bank->completed_count; ++i) {
         if (strcmp(bank->completed[i].cache_key, cache_key) == 0) {
-            if (req_frame > bank->completed[i].last_requested_frame) bank->completed[i].last_requested_frame = req_frame;
-            if (is_critical) bank->completed[i].is_critical = true;
+            bank->completed[i].is_critical = is_critical ||
+                (bank->completed[i].last_requested_frame == req_frame && bank->completed[i].is_critical);
+            bank->completed[i].last_requested_frame = req_frame;
             if (content_id != NULL && content_id[0] != '\0' && bank->completed[i].content_id[0] == '\0') {
                 snprintf(bank->completed[i].content_id, sizeof(bank->completed[i].content_id), "%s", content_id);
             }
@@ -2456,6 +2475,12 @@ static void icon_bank_enqueue_async(mzt_icon_bank *bank, const char *cache_key,
     }
 
     if (!bank->worker_started) {
+        if (!bank->pending) bank->pending = calloc(MZT_DECODE_PENDING_LIMIT, sizeof(*bank->pending));
+        if (!bank->completed) bank->completed = calloc(MZT_DECODE_RESULT_LIMIT, sizeof(*bank->completed));
+        if (!bank->pending || !bank->completed) {
+            pthread_mutex_unlock(&bank->mu);
+            return;
+        }
         long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
         int target_workers = (ncpu > 0L) ? (int)(ncpu / 2L) : 2;
         if (target_workers < 2) target_workers = 2;
@@ -2479,17 +2504,26 @@ static void icon_bank_enqueue_async(mzt_icon_bank *bank, const char *cache_key,
         }
     }
 
-    if (bank->pending_count >= bank->pending_cap) {
-        size_t ncap = bank->pending_cap == 0U ? 32U : bank->pending_cap * 2U;
-        mzt_icon_decode_job *grown = (mzt_icon_decode_job *)realloc(bank->pending, ncap * sizeof(*grown));
-        if (grown == NULL) {
+    size_t idx = bank->pending_count;
+    if (idx == MZT_DECODE_PENDING_LIMIT) {
+        /* A fresh frame can displace old demand. Within a frame only a
+         * critical request can displace an ordinary one, newest first. */
+        for (size_t i = idx; i-- > 0U;) {
+            const mzt_icon_decode_job *p = &bank->pending[i];
+            if (p->last_requested_frame != req_frame) {
+                idx = i;
+                break;
+            }
+            if (idx == bank->pending_count && is_critical && !p->is_critical) idx = i;
+        }
+        if (idx == bank->pending_count) {
             pthread_mutex_unlock(&bank->mu);
             return;
         }
-        bank->pending = grown;
-        bank->pending_cap = ncap;
+    } else {
+        bank->pending_count++;
     }
-    mzt_icon_decode_job *j = &bank->pending[bank->pending_count++];
+    mzt_icon_decode_job *j = &bank->pending[idx];
     memset(j, 0, sizeof(*j));
     snprintf(j->cache_key, sizeof(j->cache_key), "%s", cache_key);
     snprintf(j->path, sizeof(j->path), "%s", path);
@@ -2500,7 +2534,11 @@ static void icon_bank_enqueue_async(mzt_icon_bank *bank, const char *cache_key,
     j->max_dim = max_dim > 0 ? max_dim : 256;
     j->is_sidecar = is_sidecar;
     j->is_critical = is_critical;
-    j->generation = bank->invalidation_gen;
+    if (bank->trace_enabled) {
+        static _Atomic uint64_t serial;
+        j->trace_id = atomic_fetch_add_explicit(&serial, 1U, memory_order_relaxed) + 1U;
+        j->queued_ms = mzt_now_ms();
+    }
     j->last_requested_frame = req_frame;
     pthread_cond_signal(&bank->cv);
     pthread_mutex_unlock(&bank->mu);
@@ -2513,6 +2551,8 @@ void mzt_icon_bank_init(mzt_icon_bank *bank) {
     memset(bank, 0, sizeof(*bank));
     bank->sync_decode = true;
     bank->frame_epoch = 1ULL;
+    const char *trace = getenv("MUZAITEN_ARTWORK_TIMING");
+    bank->trace_enabled = trace != NULL && strcmp(trace, "1") == 0;
     (void)icon_bank_ensure_covers(bank);
     cover_hash_rebuild(bank);
     if (pthread_mutex_init(&bank->mu, NULL) == 0) {
@@ -2570,6 +2610,37 @@ void mzt_icon_bank_begin_frame(mzt_icon_bank *bank) {
     }
 }
 
+static bool visible_image(const umber_frame *frame, const umber_command *cmd, int w, int h) {
+    if (!(cmd->colour >> 24) || !(cmd->w > 0 && cmd->h > 0)) return false;
+    float x = 0, y = 0, right = (float)w, bottom = (float)h;
+    if (cmd->clip) {
+        if (!frame->clips || cmd->clip > frame->clip_count) return false;
+        const int32_t *clip = frame->clips + (size_t)(cmd->clip - 1U) * 4U;
+        x = fmaxf(x, (float)clip[0]);
+        y = fmaxf(y, (float)clip[1]);
+        right = fminf(right, (float)clip[0] + (float)clip[2]);
+        bottom = fminf(bottom, (float)clip[1] + (float)clip[3]);
+    }
+    return right > x && bottom > y && cmd->x < right && cmd->y < bottom &&
+           cmd->x + cmd->w > x && cmd->y + cmd->h > y;
+}
+
+void mzt_icon_bank_trace_submission(mzt_icon_bank *bank, const umber_frame *frame, int width, int height) {
+    if (!bank || !bank->trace_enabled || !bank->covers || !frame || !frame->commands) return;
+    double now = mzt_now_ms();
+    for (uint32_t i = 0; i < frame->count; ++i) {
+        const umber_command *cmd = &frame->commands[i];
+        if (cmd->kind != UMBER_IMAGE || cmd->ref < MZT_IMG_COVER_BASE || cmd->ref > MZT_IMG_COVER_MAX) continue;
+        mzt_cover_entry *e = &bank->covers[cmd->ref - MZT_IMG_COVER_BASE];
+        if (!e->trace_id || e->slot != cmd->ref || !visible_image(frame, cmd, width, height)) continue;
+        if (now - e->uploaded_ms <= 30000.0) {
+            fprintf(stderr, "art-render id=%llu first_submit_ms=%.3f upload_to_submit_ms=%.3f\n",
+                    (unsigned long long)e->trace_id, now - e->queued_ms, now - e->uploaded_ms);
+        }
+        e->trace_id = 0;
+    }
+}
+
 bool mzt_icon_bank_has_pending(mzt_icon_bank *bank) {
     if (bank == NULL || !bank->sync_inited) return false;
     pthread_mutex_lock(&bank->mu);
@@ -2606,12 +2677,17 @@ bool mzt_icon_bank_pump_decoded(mzt_icon_bank *bank, mzt_renderer *r, int max_up
         }
         size_t best_idx = 0U;
         for (size_t i = 1U; i < bank->completed_count; ++i) {
-            if (result_higher_priority(&bank->completed[i], &bank->completed[best_idx])) {
+            if (prefer_decode(bank->completed[i].is_critical, bank->completed[i].last_requested_frame,
+                              bank->completed[best_idx].is_critical, bank->completed[best_idx].last_requested_frame,
+                              bank->critical_uploads)) {
                 best_idx = i;
             }
         }
         mzt_icon_decode_result res = bank->completed[best_idx];
-        uint64_t cur_gen = bank->invalidation_gen;
+        if (uploaded_count && uploaded_bytes + decode_charge(res.bucket_px) > MZT_UPLOAD_BYTE_BUDGET) {
+            pthread_mutex_unlock(&bank->mu);
+            break;
+        }
         bank->completed_count--;
         if (best_idx < bank->completed_count) {
             memmove(&bank->completed[best_idx], &bank->completed[best_idx + 1U],
@@ -2619,10 +2695,9 @@ bool mzt_icon_bank_pump_decoded(mzt_icon_bank *bank, mzt_renderer *r, int max_up
         }
         pthread_mutex_unlock(&bank->mu);
 
-        bool current = res.generation == cur_gen;
         bool decoded = res.ok && res.rgba != NULL && res.width > 0 && res.height > 0;
-        int existing = current ? cover_hash_find(bank, res.cache_key) : -1;
-        int target = decoded && current ? (existing >= 0 ? existing : cover_pick_lru_slot(bank, true)) : -1;
+        int existing = cover_hash_find(bank, res.cache_key);
+        int target = decoded ? (existing >= 0 ? existing : cover_pick_lru_slot(bank, true)) : -1;
         size_t img_bytes = (decoded && (size_t)res.width <= SIZE_MAX / 4U / (size_t)res.height)
             ? ((size_t)res.width * (size_t)res.height * 4U) : 0U;
         if (target >= 0 && img_bytes > 0U) {
@@ -2630,43 +2705,22 @@ bool mzt_icon_bank_pump_decoded(mzt_icon_bank *bank, mzt_renderer *r, int max_up
         }
         uint32_t slot = target >= 0 ? (uint32_t)(MZT_IMG_COVER_BASE + target) : 0U;
         uint64_t next_stamp = bank->lru_clock + 1ULL;
+        double upload_start = res.trace_id ? mzt_now_ms() : 0.0;
         bool uploaded = slot != 0U &&
             mzt_renderer_set_cover_image_ex(r, slot, res.width, res.height, res.rgba,
                                             next_stamp, cover_upload_flags(res.is_opaque));
+        double upload_end = res.trace_id ? mzt_now_ms() : 0.0;
         if (!uploaded && mzt_renderer_image_backpressured(r)) {
             /* Re-queue until the renderer retires an upload. */
             pthread_mutex_lock(&bank->mu);
-            bool keep = !bank->worker_stop && res.generation == bank->invalidation_gen;
-            if (keep && bank->completed_count >= bank->completed_cap) {
-                size_t ncap = bank->completed_cap == 0U ? 32U : bank->completed_cap * 2U;
-                mzt_icon_decode_result *grown = (mzt_icon_decode_result *)realloc(
-                    bank->completed, ncap * sizeof(*grown));
-                if (grown != NULL) {
-                    bank->completed = grown;
-                    bank->completed_cap = ncap;
-                } else {
-                    keep = false;
-                }
-            }
-            if (keep) {
-                bank->completed[bank->completed_count++] = res;
-            } else {
-                free(res.rgba);
-                free(res.enoent_path);
-            }
+            bank->completed[bank->completed_count++] = res;
             pthread_mutex_unlock(&bank->mu);
             break;
         }
-
-        if (!current) {
-            free(res.rgba);
-            free(res.enoent_path);
-            continue;
-        }
+        bank->critical_uploads = res.is_critical ? bank->critical_uploads + 1U : 0U;
         if (decoded) {
             if (uploaded) {
                 mzt_cover_entry *e = &bank->covers[target];
-                uint64_t keep_resident_id = (existing >= 0 && e->slot != 0U) ? e->resident_id : 0ULL;
                 char keep_cid[65];
                 keep_cid[0] = '\0';
                 uint64_t keep_id_hash = 0ULL;
@@ -2687,15 +2741,23 @@ bool mzt_icon_bank_pump_decoded(mzt_icon_bank *bank, mzt_renderer *r, int max_up
                     .avg_g = res.avg_g,
                     .avg_b = res.avg_b,
                     .last_used = stamp,
-                    .resident_id = keep_resident_id != 0ULL ? keep_resident_id : stamp,
+                    .resident_id = stamp,
                     .file_mtime_sec = res.file_mtime_sec,
                     .file_mtime_nsec = res.file_mtime_nsec,
                     .file_size = res.file_size,
                     .has_file_stat = res.has_file_stat,
                     .occupied = true,
-                    .is_critical = res.is_critical,
+                    .critical_frame = res.is_critical ? res.last_requested_frame : 0ULL,
                     .is_sidecar = res.is_sidecar,
                 };
+                if (res.trace_id) {
+                    e->trace_id = res.trace_id;
+                    e->queued_ms = res.queued_ms;
+                    e->uploaded_ms = upload_end;
+                    fprintf(stderr, "art-render id=%llu upload_ms=%.3f queued_to_upload_ms=%.3f bytes=%zu\n",
+                            (unsigned long long)e->trace_id, e->uploaded_ms - upload_start,
+                            e->uploaded_ms - e->queued_ms, img_bytes);
+                }
                 snprintf(e->key, sizeof(e->key), "%s", res.cache_key);
                 snprintf(e->file_path, sizeof(e->file_path), "%s", res.file_path);
                 if (res.content_id[0] != '\0') {
@@ -2705,7 +2767,6 @@ bool mzt_icon_bank_pump_decoded(mzt_icon_bank *bank, mzt_renderer *r, int max_up
                 }
                 bank->resident_bytes += img_bytes;
                 cover_hash_insert(bank, target);
-                cover_fallback_link(bank, target);
                 uploaded_any = true;
                 uploaded_bytes += img_bytes;
                 uploaded_count++;
@@ -2748,6 +2809,9 @@ bool mzt_icon_bank_pump_decoded(mzt_icon_bank *bank, mzt_renderer *r, int max_up
             }
             free(res.enoent_path);
         }
+        pthread_mutex_lock(&bank->mu);
+        release_decode(bank, res.bucket_px);
+        pthread_mutex_unlock(&bank->mu);
     }
     return uploaded_any;
 }
@@ -2937,6 +3001,8 @@ uint32_t mzt_icon_bank_resolve_cover_sized(mzt_icon_bank *bank, mzt_renderer *r,
     int w = 0, h = 0;
     uint8_t ar = def_r, ag = def_g, ab = def_b;
     bool is_opaque = false;
+    int64_t sec = 0, nsec = 0, bytes = 0;
+    bool have_stat = stat_png_file(img_path, &sec, &nsec, &bytes);
     if (!load_image_downscaled(img_path, bucket, &rgba, &w, &h, &ar, &ag, &ab, &is_opaque, NULL)) {
         return fallback;
     }
@@ -2963,6 +3029,10 @@ uint32_t mzt_icon_bank_resolve_cover_sized(mzt_icon_bank *bank, mzt_renderer *r,
         .avg_b = ab,
         .last_used = stamp,
         .resident_id = stamp,
+        .has_file_stat = have_stat,
+        .file_mtime_sec = sec,
+        .file_mtime_nsec = nsec,
+        .file_size = bytes,
         .occupied = true,
         .is_sidecar = true,
     };
@@ -2975,7 +3045,6 @@ uint32_t mzt_icon_bank_resolve_cover_sized(mzt_icon_bank *bank, mzt_renderer *r,
     bank->resident_bytes += img_bytes;
     if (slash != NULL && slash > key) sidecar_miss_clear(bank, bucket, key, dir_len);
     cover_hash_insert(bank, target);
-    cover_fallback_link(bank, target);
     if (out_r != NULL) *out_r = ar;
     if (out_g != NULL) *out_g = ag;
     if (out_b != NULL) *out_b = ab;
@@ -2986,6 +3055,48 @@ uint32_t mzt_icon_bank_resolve_cover(mzt_icon_bank *bank, mzt_renderer *r, const
                                      const char *audio_path, const char *album_key,
                                      uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
     return mzt_icon_bank_resolve_cover_sized(bank, r, th, audio_path, album_key, 0, out_r, out_g, out_b);
+}
+
+/* Only the UI thread invalidates work or borrows completed results.
+ * Clearing a worker's key detaches its stale result immediately, so fresh
+ * demand can enqueue even while the old read is still in progress. */
+static void scrub_decodes(mzt_icon_bank *bank, bool frame_end, const char *path) {
+    if (!bank->sync_inited) return;
+    pthread_mutex_lock(&bank->mu);
+    for (int w = 0; w < bank->worker_count; ++w) {
+        if (frame_end ? bank->inflight_requested_frames[w] != bank->frame_epoch
+                      : png_cache_key_matches(bank->inflight_keys[w], path)) {
+            bank->inflight_keys[w][0] = '\0';
+        }
+    }
+    size_t keep = 0;
+    for (size_t i = 0; i < bank->pending_count; ++i) {
+        mzt_icon_decode_job *p = &bank->pending[i];
+        if (frame_end ? p->last_requested_frame != bank->frame_epoch
+                      : png_cache_key_matches(p->cache_key, path)) continue;
+        if (i != keep) bank->pending[keep] = *p;
+        ++keep;
+    }
+    bank->pending_count = keep;
+    keep = 0;
+    for (size_t i = 0; i < bank->completed_count; ++i) {
+        mzt_icon_decode_result *p = &bank->completed[i];
+        if (frame_end ? p->last_requested_frame != bank->frame_epoch
+                      : png_cache_key_matches(p->cache_key, path)) {
+            free(p->rgba);
+            free(p->enoent_path);
+            release_decode(bank, p->bucket_px);
+            continue;
+        }
+        if (i != keep) bank->completed[keep] = *p;
+        ++keep;
+    }
+    bank->completed_count = keep;
+    pthread_mutex_unlock(&bank->mu);
+}
+
+void mzt_icon_bank_end_frame(mzt_icon_bank *bank) {
+    if (bank && !bank->sync_decode) scrub_decodes(bank, true, NULL);
 }
 
 void mzt_icon_bank_invalidate_png(mzt_icon_bank *bank, const char *png_path) {
@@ -3033,44 +3144,7 @@ void mzt_icon_bank_invalidate_png(mzt_icon_bank *bank, const char *png_path) {
         }
     }
 
-    if (bank->sync_inited && need_worker_scrub) {
-        pthread_mutex_lock(&bank->mu);
-        bool bump_gen = all;
-        if (!bump_gen) {
-            for (int w = 0; w < bank->worker_count; ++w) {
-                if (bank->has_inflight[w] && png_cache_key_matches(bank->inflight_keys[w], match_path)) {
-                    bump_gen = true;
-                    break;
-                }
-            }
-        }
-        if (bump_gen) {
-            bank->invalidation_gen++;
-        }
-        size_t pw = 0U;
-        for (size_t i = 0U; i < bank->pending_count; ++i) {
-            bool drop = png_cache_key_matches(bank->pending[i].cache_key, match_path);
-            if (!drop) {
-                if (bump_gen) bank->pending[i].generation = bank->invalidation_gen;
-                bank->pending[pw++] = bank->pending[i];
-            }
-        }
-        bank->pending_count = pw;
-
-        size_t cw = 0U;
-        for (size_t i = 0U; i < bank->completed_count; ++i) {
-            bool drop = png_cache_key_matches(bank->completed[i].cache_key, match_path);
-            if (drop) {
-                free(bank->completed[i].rgba);
-                free(bank->completed[i].enoent_path);
-            } else {
-                if (bump_gen) bank->completed[i].generation = bank->invalidation_gen;
-                bank->completed[cw++] = bank->completed[i];
-            }
-        }
-        bank->completed_count = cw;
-        pthread_mutex_unlock(&bank->mu);
-    }
+    if (need_worker_scrub) scrub_decodes(bank, false, match_path);
 }
 
 static uint32_t resolve_png_file_internal(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
@@ -3112,7 +3186,8 @@ static uint32_t resolve_png_file_internal(mzt_icon_bank *bank, mzt_renderer *r, 
                 icon_bank_enqueue_async(bank, cache_key, png_path, content_id, identity_hash,
                                         bucket, false, is_critical);
                 if (e->slot != 0U) {
-                    cover_attach_identity(bank, found, content_id, identity_hash, is_critical);
+                    /* The previous pixels still belong to the previous digest. */
+                    if (is_critical) e->critical_frame = bank->frame_epoch;
                     if (out_r != NULL) *out_r = e->avg_r;
                     if (out_g != NULL) *out_g = e->avg_g;
                     if (out_b != NULL) *out_b = e->avg_b;
@@ -3138,6 +3213,8 @@ static uint32_t resolve_png_file_internal(mzt_icon_bank *bank, mzt_renderer *r, 
                     bank->resident_bytes = (bank->resident_bytes >= (size_t)e->pixel_bytes)
                         ? (bank->resident_bytes - (size_t)e->pixel_bytes) : 0U;
                     e->slot = slot;
+                    e->resident_id = ver;
+                    e->trace_id = 0;
                     e->pixel_bytes = (uint32_t)img_bytes;
                     e->bucket_px = (uint16_t)bucket;
                     snprintf(e->file_path, sizeof(e->file_path), "%s", png_path);
@@ -3226,7 +3303,7 @@ static uint32_t resolve_png_file_internal(mzt_icon_bank *bank, mzt_renderer *r, 
         .file_size = fsz,
         .has_file_stat = has_stat,
         .occupied = true,
-        .is_critical = is_critical,
+        .critical_frame = is_critical ? bank->frame_epoch : 0ULL,
     };
     snprintf(e->key, sizeof(e->key), "%s", cache_key);
     snprintf(e->file_path, sizeof(e->file_path), "%s", png_path);
@@ -3235,7 +3312,6 @@ static uint32_t resolve_png_file_internal(mzt_icon_bank *bank, mzt_renderer *r, 
     }
     bank->resident_bytes += img_bytes;
     cover_hash_insert(bank, target);
-    cover_fallback_link(bank, target);
     if (out_r != NULL) *out_r = ar;
     if (out_g != NULL) *out_g = ag;
     if (out_b != NULL) *out_b = ab;

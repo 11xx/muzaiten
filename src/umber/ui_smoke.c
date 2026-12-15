@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <png.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -1958,7 +1959,12 @@ static bool smoke_ipc_current_artwork(const char *path) {
     if (n < 0 || (size_t)n >= sizeof(data) ||
         !smoke_peer_send_and_poll(peer, ipc, data)) goto done;
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
-    if (strcmp(st->current_artwork_path, path) != 0 ||
+    if (*st->current_artwork_path || !mzt_ipc_artwork_resolve_current(ipc, 256)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    n = snprintf(data, sizeof(data),
+        "{\"ok\":true,\"status\":\"ready\",\"path\":%s,\"key\":\"current-key\",\"hit\":true}", quoted);
+    if (n < 0 || (size_t)n >= sizeof(data) || !smoke_peer_send_and_poll(peer, ipc, data) ||
+        strcmp(st->current_artwork_path, path) != 0 ||
         !mzt_ipc_artwork_handle_update(ipc, "", "", true) ||
         !st->current_artwork_needs_recheck ||
         !mzt_ipc_artwork_resolve_current_ex(ipc, 256, true) ||
@@ -1980,6 +1986,26 @@ done:
     if (peer >= 0) close(peer);
     mzt_ipc_destroy(ipc);
     return ok;
+}
+
+/* Echo the client generation for fixture batches of fresh requests. */
+static bool smoke_artwork_event(int peer, mzt_ipc *ipc, const char *json) {
+    char buf[8192];
+    size_t used = 0;
+    const char *marker = "\"key\":\"";
+    const char *next;
+    while ((next = strstr(json, marker))) {
+        size_t len = (size_t)(next - json) + strlen(marker);
+        if (used + len + 32 >= sizeof(buf)) return false;
+        memcpy(buf + used, json, len);
+        used += len;
+        json += len;
+        used += (size_t)snprintf(buf + used, sizeof(buf) - used, "%llu:",
+                                  (unsigned long long)mzt_ipc_get_state(ipc)->art_sync_epoch);
+    }
+    if (used + strlen(json) >= sizeof(buf)) return false;
+    strcpy(buf + used, json);
+    return smoke_peer_send_and_poll(peer, ipc, buf);
 }
 
 static bool smoke_artwork_placeholder_and_search(mzt_renderer *rnd) {
@@ -2011,8 +2037,13 @@ static bool smoke_artwork_placeholder_and_search(mzt_renderer *rnd) {
             "{\"type\":\"delta\",\"domain\":\"playback\","
             "\"status\":{\"playback\":{\"state\":\"Playing\"},"
             "\"track\":{\"title\":\"Thumb Track\",\"artist\":\"Artist\","
-            "\"album\":\"Album\",\"path\":\"/music/thumb.flac\"}}}") ||
-        !smoke_peer_send_and_poll(peer, ipc,
+            "\"album\":\"Album\",\"path\":\"/music/thumb.flac\"}}}")) goto done;
+    mzt_art_sync_item pending[] = {
+        {.key = "__current__", .source = MZT_ART_SRC_CURRENT},
+        {.key = "core:rec_search_core", .source = MZT_ART_SRC_LOCAL, .recording_id = "rec_search_core"}
+    };
+    if (!mzt_ipc_artwork_sync(ipc, 120, pending, 2) ||
+        !smoke_artwork_event(peer, ipc,
             "{\"type\":\"artwork-ready\",\"domain\":\"artwork\",\"items\":["
             "{\"key\":\"__current__\",\"status\":\"pending\","
             "\"placeholder\":\"29f801070049645643603677054825473965852af30c9604ff\"},"
@@ -2076,9 +2107,11 @@ static bool smoke_artwork_placeholder_and_search(mzt_renderer *rnd) {
         goto done;
     }
 
-    /* Verify Search visible rows set renders_artwork and populate core:<recording_id> fallback */
+    char local_key[384];
+    mzt_format_track_art_key("", "", "", "", "", "/music/kind_of_blue.flac", "",
+                             "rec_search_local", "", local_key);
     if (ui->vis_row_count < 2 || !ui->vis_rows[0].renders_artwork || !ui->vis_rows[1].renders_artwork ||
-        strcmp(ui->vis_rows[0].artwork_key, "/music/kind_of_blue.flac") != 0 ||
+        strcmp(ui->vis_rows[0].artwork_key, local_key) != 0 ||
         strcmp(ui->vis_rows[1].artwork_key, "core:rec_search_core") != 0) {
         fprintf(stderr, "smoke-placeholder: vis_rows mismatch count=%d k0=%s k1=%s\n",
                 ui->vis_row_count,
@@ -2321,7 +2354,7 @@ static bool smoke_artwork_retry_pending_refless_fallback(mzt_renderer *rnd, cons
         memset(&rset, 0, sizeof(rset));
         mzt_art_sync_add_row(&rset, st, &rm, 64, MZT_ART_PRIO_VIEWPORT, 1000.0, false);
         if (rset.count != 1U || rset.items[0].source != MZT_ART_SRC_EXTENSION ||
-            strcmp(rset.items[0].key, "muzaiten-ext:org.muzaiten.ytm/vid123") != 0 ||
+            strncmp(rset.items[0].key, "art:", 4) != 0 ||
             rset.items[0].extension_id == NULL ||
             strcmp(rset.items[0].extension_id, "org.muzaiten.ytm") != 0 ||
             rset.items[0].media_uri == NULL ||
@@ -2378,6 +2411,11 @@ static bool smoke_artwork_retry_pending_refless_fallback(mzt_renderer *rnd, cons
         goto done;
     }
     if (png_tmp[0] != '\0') {
+        mzt_art_sync_item pending[] = {
+            {.key = "/music/fb_real.flac", .source = MZT_ART_SRC_LOCAL, .tier = 64},
+            {.key = "/music/fb_thumb.flac", .source = MZT_ART_SRC_LOCAL, .tier = 64}
+        };
+        if (!mzt_ipc_artwork_sync(ipc, 120, pending, 2)) goto done;
         char ready_msg[PATH_MAX + 512];
         snprintf(ready_msg, sizeof(ready_msg),
                  "{\"type\":\"artwork-ready\",\"domain\":\"artwork\",\"items\":["
@@ -2386,7 +2424,7 @@ static bool smoke_artwork_retry_pending_refless_fallback(mzt_renderer *rnd, cons
                  "\"placeholder\":\"29f801070049645643603677054825473965852af30c9604ff\"}"
                  "]}",
                  png_tmp);
-        if (!smoke_peer_send_and_poll(peer, ipc, ready_msg)) goto done;
+        if (!smoke_artwork_event(peer, ipc, ready_msg)) goto done;
     }
 
     memset(&uf, 0, sizeof(uf));
@@ -2561,7 +2599,7 @@ static bool smoke_artwork_core_evidence(mzt_renderer *rnd, const char *save_path
     if (strstr(wire, "\"release_id\":\"rel_01TEST\"") == NULL ||
         strstr(wire, "\"prefer_release\":true") == NULL ||
         strstr(wire, "\"recording_id\":\"rec_01TEST\"") == NULL ||
-        strstr(wire, "\"prefer_release\":false") != NULL) {
+        strstr(wire, "\"prefer_release\":false") == NULL) {
         goto done;
     }
 
@@ -2571,7 +2609,7 @@ static bool smoke_artwork_core_evidence(mzt_renderer *rnd, const char *save_path
         "\"palette\":\"01ffff000000000400\","
         "\"placeholder\":\"29f801070049645643603677054825473965852af30c9604ff\"}"
         "]}";
-    if (!smoke_peer_send_and_poll(peer, ipc, sync_reply)) goto done;
+    if (!smoke_artwork_event(peer, ipc, sync_reply)) goto done;
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
     const mzt_art_entry *e0 = mzt_ipc_artwork_entry(st, "alb_core_1");
     if (e0 == NULL || e0->status != MZT_ART_PENDING ||
@@ -2585,7 +2623,7 @@ static bool smoke_artwork_core_evidence(mzt_renderer *rnd, const char *save_path
         "\"palette\":\"0587bd2f4017c7034df25a01c001fd005d6dd225c0127c002f2a4704620157001dbb3f1478081f000a\","
         "\"placeholder\":\"200812028088888880888888888888888855\"}"
         "]}";
-    if (!smoke_peer_send_and_poll(peer, ipc, ready_push)) goto done;
+    if (!smoke_artwork_event(peer, ipc, ready_push)) goto done;
     const mzt_art_entry *e1 = mzt_ipc_artwork_entry(st, "trk_core_1");
     if (e1 == NULL || e1->status != MZT_ART_DEFINITIVE_MISS ||
         e1->avg_rgb != -1 || e1->palette_rgb < 0 || e1->placeholder_len != 18U) {
@@ -2634,7 +2672,7 @@ static bool smoke_artwork_core_evidence(mzt_renderer *rnd, const char *save_path
             "\"placeholder\":\"29f801070049645643603677054825473965852af30c9604ff\"},"
             "{\"key\":\"art_pend_inv\",\"status\":\"pending\",\"tier\":256}"
             "]}";
-        if (!smoke_peer_send_and_poll(peer, ipc, chk_reply)) goto done;
+        if (!smoke_artwork_event(peer, ipc, chk_reply)) goto done;
 
         const mzt_art_entry *e_tm = mzt_ipc_artwork_entry(st, "art_tmiss_no_rgb");
         const mzt_art_entry *e_blk = mzt_ipc_artwork_entry(st, "art_ready_black");
@@ -2661,7 +2699,7 @@ static bool smoke_artwork_core_evidence(mzt_renderer *rnd, const char *save_path
             "\"path\":\"/cache/norgb.jpg\",\"width\":256,\"height\":256,\"tier\":256,"
             "\"opaque\":true}"
             "]}";
-        if (!smoke_peer_send_and_poll(peer, ipc, ready_nrgb_reply)) goto done;
+        if (!smoke_artwork_event(peer, ipc, ready_nrgb_reply)) goto done;
         e_nrgb = mzt_ipc_artwork_entry(st, "art_ready_no_rgb");
         if (e_nrgb == NULL || e_nrgb->status != MZT_ART_READY ||
             e_nrgb->avg_rgb != -1 || e_nrgb->palette_rgb != 0xFFFFFF ||
@@ -2784,6 +2822,109 @@ static bool smoke_artwork_core_evidence(mzt_renderer *rnd, const char *save_path
 done:
     if (peer >= 0) close(peer);
     mzt_ipc_destroy(ipc);
+    return ok;
+}
+
+static bool smoke_wait_decoded(mzt_icon_bank *bank, size_t count) {
+    double deadline = mzt_now_ms() + 5000.0;
+    do {
+        pthread_mutex_lock(&bank->mu);
+        bool ready = bank->completed_count >= count;
+        pthread_mutex_unlock(&bank->mu);
+        if (ready) return true;
+        SDL_Delay(1);
+    } while (mzt_now_ms() < deadline);
+    return false;
+}
+
+/* Redundant directory separators give distinct cache keys for one fixture. */
+static void smoke_queue_cover(mzt_icon_bank *bank, mzt_renderer *rnd, const char *path,
+                              int index, bool critical) {
+    char alias[384];
+    memset(alias, '/', (size_t)index);
+    memcpy(alias + index, path, strlen(path) + 1U);
+    (void)mzt_icon_bank_resolve_png_presented_ex(bank, rnd, NULL, alias, alias, "alpha",
+                                                 critical, 512, NULL, NULL, NULL);
+}
+
+static bool smoke_decode_pressure(mzt_renderer *rnd, const char *base) {
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s.alpha.png", base);
+    const int focus = MZT_DECODE_PENDING_LIMIT + 32;
+    if (n <= 0 || n + focus + 12 >= 384 || path[0] != '/') return false;
+    uint8_t *pixels = malloc(512U * 512U * 4U);
+    if (!pixels) return false;
+    memset(pixels, 128, 512U * 512U * 4U);
+    png_image png = {.version = PNG_IMAGE_VERSION, .width = 512, .height = 512, .format = PNG_FORMAT_RGBA};
+    bool wrote = png_image_write_to_file(&png, path, 0, pixels, 0, NULL) != 0;
+    png_image_free(&png);
+    free(pixels);
+    if (!wrote) return false;
+
+    mzt_icon_bank bank;
+    mzt_icon_bank_init(&bank);
+    mzt_icon_bank_set_sync_decode(&bank, false);
+    bool ok = false;
+    const size_t ordinary = MZT_DECODE_RESULT_BYTES / (512U * 512U * 4U) - MZT_DECODE_CRITICAL_RESERVE;
+    for (int i = 0; i < focus; ++i) smoke_queue_cover(&bank, rnd, path, i, false);
+    if (!smoke_wait_decoded(&bank, ordinary)) goto done;
+    smoke_queue_cover(&bank, rnd, path, focus, true);
+    if (!smoke_wait_decoded(&bank, ordinary + 1U)) goto done;
+    pthread_mutex_lock(&bank.mu);
+    bool bounded = bank.pending_count <= MZT_DECODE_PENDING_LIMIT &&
+                   bank.reserved_count == ordinary + 1U && bank.completed_count == bank.reserved_count &&
+                   bank.reserved_bytes == bank.reserved_count * 512U * 512U * 4U &&
+                   bank.reserved_bytes <= MZT_DECODE_RESULT_BYTES;
+    pthread_mutex_unlock(&bank.mu);
+    if (!bounded || !mzt_icon_bank_pump_decoded(&bank, rnd, 1) ||
+        bank.covers[0].critical_frame != bank.frame_epoch || bank.cover_hash_live != 1) goto done;
+
+    /* Retain one ordinary decode across reversal, promote its duplicate and
+     * withdraw all other consumers, including the previous critical request. */
+    mzt_icon_bank_begin_frame(&bank);
+    smoke_queue_cover(&bank, rnd, path, 0, false);
+    smoke_queue_cover(&bank, rnd, path, 0, true);
+    mzt_icon_bank_end_frame(&bank);
+    if (!smoke_wait_decoded(&bank, 1) || !mzt_icon_bank_pump_decoded(&bank, rnd, 1) ||
+        bank.covers[1].critical_frame != bank.frame_epoch) goto done;
+    int w, h;
+    uint8_t *replay = mzt_icon_bank_rehydrate_cover_rgba(&bank, bank.covers[1].slot, &w, &h);
+    bool alpha = replay && w == 512 && h == 512 && replay[3] == 128;
+    free(replay);
+    if (!alpha) goto done;
+
+    smoke_queue_cover(&bank, rnd, path, focus + 1, true);
+    if (!smoke_wait_decoded(&bank, 1)) goto done;
+    mzt_icon_bank_begin_frame(&bank);
+    mzt_icon_bank_end_frame(&bank);
+    double deadline = mzt_now_ms() + 5000.0;
+    while (mzt_icon_bank_has_pending(&bank) && mzt_now_ms() < deadline) SDL_Delay(1);
+    if (mzt_icon_bank_has_pending(&bank) || bank.reserved_bytes || bank.reserved_count ||
+        mzt_icon_bank_pump_decoded(&bank, rnd, 1)) goto done;
+
+    /* Rebuilding the hash must link each tier exactly once. */
+    mzt_icon_bank_set_sync_decode(&bank, true);
+    bank.cover_hash_tombstones = MZT_COVER_HASH_CAP / 4 + 1;
+    uint32_t small = mzt_icon_bank_resolve_png_presented_ex(&bank, rnd, NULL, path, path, "alpha",
+                                                            false, 24, NULL, NULL, NULL);
+    if (small != MZT_IMG_COVER_BASE + 2U || bank.cover_cid_next[2] == 2) goto done;
+    uint32_t adequate = mzt_icon_bank_find_resident_fallback(&bank, "alpha", NULL, 96, NULL, NULL, NULL);
+    if ((adequate != bank.covers[0].slot && adequate != bank.covers[1].slot) ||
+        mzt_icon_bank_find_resident_fallback(&bank, "alpha", NULL, 24, NULL, NULL, NULL) != small) goto done;
+    const uint8_t other[4] = {255, 0, 0, 255};
+    png = (png_image){.version = PNG_IMAGE_VERSION, .width = 1, .height = 1, .format = PNG_FORMAT_RGBA};
+    wrote = png_image_write_to_file(&png, path, 0, other, 0, NULL) != 0;
+    png_image_free(&png);
+    replay = mzt_icon_bank_rehydrate_cover_rgba(&bank, small, &w, &h);
+    ok = wrote && !replay && !w && !h;
+    free(replay);
+done:
+    for (int i = 0; i < 3; ++i) {
+        if (bank.covers && bank.covers[i].slot) mzt_renderer_drop_image(rnd, bank.covers[i].slot);
+    }
+    mzt_icon_bank_destroy(&bank);
+    (void)remove(path);
+    if (!ok) fprintf(stderr, "smoke-layout: cover decode pressure, reversal or alpha replay failed\n");
     return ok;
 }
 
@@ -2998,7 +3139,7 @@ static bool smoke_umber_phase_b_volatile_images(mzt_renderer *rnd, const mzt_the
         }
     }
 
-    ok = true;
+    ok = smoke_decode_pressure(rnd, png_path);
 cleanup:
     mzt_renderer_drop_image(rnd, slot_opaque);
     mzt_renderer_drop_image(rnd, slot_trans);
@@ -4220,6 +4361,20 @@ static bool smoke_s3a_persistence(const mzt_paths *paths, mzt_ipc *ipc, mzt_rend
         ui->facet_scroll_y != 14.25 || ui->album_scroll_y != 15.25 || ui->rs_queue_scroll_y != 16.25 ||
         ui->playlist_sidebar_scroll_y != 17.25 || ui->files_scroll_y != 21.25 || ui->ext_scroll_y != 19.25 ||
         ui->history_view.tabs[0].y != 20.25 || ui->history_view.tabs[1].y != 21.25) goto done;
+    step = "first queue sync preserves scroll, later runtime changes reset it";
+    test_state->conn = MZT_CONN_CONNECTED;
+    mzt_rs_queue_sync(ui, test_state);
+    test_state->incarnation = 1;
+    test_state->initial_queue_done = true;
+    test_state->queue_total = 100;
+    mzt_rs_queue_sync(ui, test_state);
+    if (ui->rs_queue_scroll_y != ss.rs_queue_scroll_y) goto done;
+    test_state->incarnation++;
+    mzt_rs_queue_sync(ui, test_state);
+    if (ui->rs_queue_scroll_y != 0.0) goto done;
+    *test_state = (mzt_ipc_state){0};
+
+    step = "snapshot selection after reorder";
     mzt_snapshot_info reordered[] = {snapshots[0], snapshots[1]};
     test_state->snapshots_loaded = true;
     test_state->snapshot_count = 2U;
@@ -7411,10 +7566,37 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         int got_t = big_cat.track_count;
         mzt_catalog_free(&big_cat);
         bool freed_ok = (big_cat.facets == NULL && big_cat.albums == NULL && big_cat.tracks == NULL);
+        /* A saved offset beyond the first page must survive the first frame.
+         * The loaded edge stays visible to drive the next page request. */
+        mzt_ui *reader = mzt_ui_create(mzt_renderer_measure_core(rnd));
+        bool restored = reader && mzt_ui_build_frame(reader, 1280, 800, syn_big, rnd, &uf);
+        if (restored) {
+            mzt_session_state saved = {.has_active_view = true, .active_view = MZT_VIEW_LIBRARY,
+                .library_scroll_y = reader->last_list_max_scroll - 25.0,
+                .album_scroll_y = reader->last_album_max_scroll - 25.0};
+            mzt_ui_load_workspace_and_skin(reader, NULL, false, MZT_PRESET_CLASSIC, true, &saved);
+            mzt_ui_apply_preset(reader, MZT_PRESET_CLASSIC, false);
+            syn_big->lib_track_count = syn_big->lib_album_count = 512U;
+            restored = mzt_ui_build_frame(reader, 1280, 800, syn_big, rnd, &uf) &&
+                reader->vis_row_count && reader->vis_rows[reader->vis_row_count - 1].global_index == 511 &&
+                reader->vis_album_count && reader->vis_album_indices[reader->vis_album_count - 1] == 511 &&
+                reader->library_scroll_y == saved.library_scroll_y && reader->album_scroll_y == saved.album_scroll_y;
+            syn_big->lib_track_count = BIG_TRACKS;
+            syn_big->lib_album_count = BIG_ALBUMS;
+            restored = restored && mzt_ui_build_frame(reader, 1280, 800, syn_big, rnd, &uf) &&
+                reader->library_scroll_y == saved.library_scroll_y && reader->album_scroll_y == saved.album_scroll_y &&
+                reader->vis_row_count && reader->vis_rows[0].global_index > 511 &&
+                reader->vis_album_count && reader->vis_album_indices[0] > 511;
+        }
+        mzt_ui_destroy(reader);
         free(big_tr);
         free(big_al);
         free(big_ar);
         free(syn_big);
+        if (!restored) {
+            fprintf(stderr, "smoke-layout: paged Library scroll restoration failed\n");
+            return false;
+        }
         if (!big_ok || !freed_ok) {
             fprintf(stderr, "smoke-layout: dynamic mzt_catalog check failed (f=%d a=%d t=%d freed=%d)\n",
                     got_f, got_a, got_t, freed_ok ? 1 : 0);

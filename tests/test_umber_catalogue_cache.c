@@ -5,6 +5,7 @@
 #include "ui_internal.h"
 
 #include <dirent.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -134,6 +135,13 @@ static void anchor(void) {
     CHECK(ui->ext_cache_repaint && ui->ext_scroll_y == 37);
     mzt_ext_cache_layout(ui, st);
     CHECK(!ui->ext_cache_repaint && ui->ext_scroll_y == 37);
+    st->ext_saved_tail = 2;
+    mzt_ext_cache_layout(ui, st);
+    st->ext_saved_tail = 0;
+    order[1] = 1;
+    order[2] = 2;
+    mzt_ext_cache_layout(ui, st);
+    CHECK(ui->ext_cache_repaint && ui->ext_scroll_y == 12);
     free(st);
     free(ui);
 }
@@ -247,7 +255,7 @@ static void long_playlist(void) {
     stop();
 }
 
-static void retry_saved_view(void) {
+static mzt_ui *catalogue_ui(mzt_renderer **out) {
     mzt_paths config;
     CHECK(mzt_paths_resolve(&(mzt_paths_cli){0}, &config));
     char why[512] = "";
@@ -259,6 +267,138 @@ static void retry_saved_view(void) {
     mzt_ui_attach_renderer(ui, renderer);
     mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
     mzt_ui_set_view(ui, MZT_VIEW_EXTENSIONS);
+    *out = renderer;
+    return ui;
+}
+
+static bool frame_has(const umber_frame *frame, const char *text) {
+    for (uint32_t i = 0; i < frame->count; ++i) {
+        const umber_command *cmd = &frame->commands[i];
+        if (cmd->text && cmd->length == strlen(text) && !memcmp(cmd->text, text, cmd->length)) return true;
+    }
+    return false;
+}
+
+static void refresh_gestures(void) {
+    start("one", "gestures");
+    reply(command("catalogue-browse", NULL), FULL);
+    CHECK(mzt_ipc_ext_catalogue_detail(client, "svc", "playlist", "list", "playlist"));
+    finite_page(20, 700, "");
+    mzt_renderer *renderer;
+    mzt_ui *ui = catalogue_ui(&renderer);
+    mzt_access *accessibility = mzt_access_create();
+    umber_frame frame;
+    CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &frame));
+    mzt_ui_post_draw_scrub(ui);
+    mzt_ipc_catalogue_tick(client, &paths, 180001, true);
+    finite_page(21, 50, "cursor-50");
+    const int rows[] = {150, 348, 699};
+    unsigned confirmed = 50;
+    double now = 180002;
+    for (int i = 0; i < 3; ++i) {
+        int row = rows[i];
+        ui->ext_scroll_y = fmin(ui->last_ext_max_scroll, ui->ext_vis_order_y[row] - 100);
+        double anchor = ui->ext_scroll_y;
+        CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &frame));
+        char label[80];
+        snprintf(label, sizeof(label), "Refreshing · %u/700 confirmed", confirmed);
+        CHECK(frame_has(&frame, label));
+        CHECK(frame_has(&frame, "Saved"));
+        mzt_ui_post_draw_scrub(ui);
+        const ush_access_tree *tree = mzt_access_build(accessibility, ui, state, 1280, 640, true);
+        CHECK(tree);
+        const ush_access_node *target = NULL;
+        bool progress = false;
+        for (size_t j = 0; j < tree->count; ++j) {
+            const ush_access_node *node = &tree->nodes[j];
+            if (!strcmp(node->id, "extensions/refresh") && !strcmp(node->name, label)) progress = true;
+            if (!strcmp(node->role, "row") && strstr(node->name, state->ext_items[row].title)) target = node;
+        }
+        CHECK(progress && target && strstr(target->name, "Saved"));
+        CHECK(!mzt_ipc_ext_catalogue_direct_action(client, "play_now", row, true));
+        SDL_Event enter = {.key = {.type = SDL_EVENT_KEY_DOWN, .key = SDLK_RETURN, .down = true}};
+        if (i == 0) {
+            mzt_ext_sel_set_single(ui, row, state->ext_item_count);
+            CHECK(mzt_ui_handle_event(ui, &enter, client, NULL));
+        } else if (i == 1) {
+            SDL_Event click = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_DOWN, .button = SDL_BUTTON_LEFT,
+                .down = true, .clicks = 2, .x = target->x + 12, .y = target->y + target->height / 2}};
+            CHECK(mzt_ui_handle_event(ui, &click, client, NULL));
+        } else {
+            CHECK(!mzt_access_action(ui, client, NULL, tree, &(ush_access_request){
+                .op = "act.activate", .node = target->id, .revision = tree->revision}));
+        }
+        CHECK(mzt_ext_sel_focus(ui) == row && strstr(ui->status_notice, "confirm"));
+        if (i == 0) {
+            mzt_ipc_catalogue_tick(client, &paths, ++now, false);
+            mzt_ipc_catalogue_tick(client, &paths, ++now, true);
+            quiet();
+            CHECK(mzt_ui_handle_event(ui, &enter, client, NULL));
+        }
+        while (confirmed <= (unsigned)row) {
+            mzt_ipc_catalogue_tick(client, &paths, ++now, true);
+            CHECK(state->ext_loading);
+            mzt_ipc_catalogue_tick(client, &paths, ++now, true);
+            confirmed += 50;
+            char next[32] = "";
+            if (confirmed < 700) snprintf(next, sizeof(next), "cursor-%u", confirmed);
+            finite_page(20 + confirmed / 50, 50, next);
+            quiet();
+        }
+        CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &frame));
+        CHECK(ui->ext_scroll_y == anchor && state->ext_items[row].item_serial);
+        if (i == 2) CHECK(!frame_has(&frame, "Saved"));
+        if (i == 0) {
+            tree = mzt_access_build(accessibility, ui, state, 1280, 640, true);
+            bool available = false;
+            CHECK(tree);
+            for (size_t j = 0; j < tree->count; ++j) {
+                const ush_access_node *node = &tree->nodes[j];
+                if (strstr(node->name, "Track 24-0, Confirmed")) available = true;
+            }
+            CHECK(available);
+            mzt_ext_sel_set_single(ui, row, state->ext_item_count);
+            CHECK(mzt_ui_handle_event(ui, &enter, client, NULL));
+            reply(command("catalogue-direct-action", "\"start_index\":150,\"with_continuation\":true"),
+                  "\"accepted\":true");
+        }
+        enter.key.repeat = true;
+        (void)mzt_ui_handle_event(ui, &enter, client, NULL);
+        quiet();
+        mzt_ui_post_draw_scrub(ui);
+        mzt_ipc_catalogue_tick(client, &paths, ++now, true);
+        quiet();
+    }
+    stop();
+
+    start("one", "gestures");
+    reply(command("catalogue-browse", NULL), FULL);
+    CHECK(mzt_ipc_ext_catalogue_detail(client, "svc", "playlist", "list", "playlist"));
+    CHECK(state->ext_cached && state->ext_item_count == 700);
+    reject_page("list", "upstream_unavailable");
+    CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &frame));
+    CHECK(frame_has(&frame, "Saved view only") && frame_has(&frame, "Retry"));
+    mzt_ui_post_draw_scrub(ui);
+    mzt_ext_sel_set_single(ui, 699, state->ext_item_count);
+    SDL_Event enter = {.key = {.type = SDL_EVENT_KEY_DOWN, .key = SDLK_RETURN, .down = true}};
+    CHECK(mzt_ui_handle_event(ui, &enter, client, NULL));
+    reply(command("catalogue-detail", "\"refresh\":true"), ROOT SESSION
+          "\"serial\":40,\"total_count\":1,\"items\":[" FIRST "]");
+    CHECK(state->ext_item_count == 1 && !state->ext_cached && !strcmp(state->ext_items[0].title, "First"));
+    CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &frame));
+    CHECK(!frame_has(&frame, "Saved") && !frame_has(&frame, "Retry"));
+    mzt_ui_post_draw_scrub(ui);
+    mzt_ipc_catalogue_tick(client, &paths, 1.0, true);
+    quiet();
+    mzt_access_destroy(accessibility);
+    mzt_ui_destroy(ui);
+    mzt_renderer_destroy(renderer);
+    stop();
+}
+
+static void retry_saved_view(void) {
+    mzt_renderer *renderer;
+    mzt_ui *ui = catalogue_ui(&renderer);
     umber_frame frame;
     CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &frame));
     mzt_ui_post_draw_scrub(ui);
@@ -288,7 +428,8 @@ int main(void) {
     int n = snprintf(dir, sizeof(dir), "%s/cache-test-XXXXXX", root);
     CHECK(n > 0 && (size_t)n < sizeof(dir) && mkdtemp(dir));
     strcpy(paths.cache_dir, dir);
-    strcpy(paths.state_dir, dir);
+    /* Keep the direct-mapped browse and detail slots distinct across runs. */
+    strcpy(paths.state_dir, "catalogue-fixture");
     char storage[PATH_MAX + 64];
     snprintf(storage, sizeof(storage), "%s/umber/catalogue-v1", dir);
     start("one", "brand-secret");
@@ -300,7 +441,7 @@ int main(void) {
     start("one", "brand-secret");
     CHECK(!state->ext_cached && !state->ext_item_count);
     stop();
-    strcpy(paths.state_dir, dir);
+    strcpy(paths.state_dir, "catalogue-fixture");
     start("two", "brand-secret");
     CHECK(!state->ext_cached && !state->ext_item_count);
     stop();
@@ -440,5 +581,6 @@ int main(void) {
     partial_feed(false);
     partial_feed(true);
     long_playlist();
+    refresh_gestures();
     return 0;
 }

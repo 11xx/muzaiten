@@ -208,6 +208,8 @@ bool mzt_renderer_is_vulkan_active(const mzt_renderer *r);
 bool mzt_renderer_is_wsi_active(const mzt_renderer *r);
 bool mzt_renderer_is_wsi_vsync(const mzt_renderer *r);
 bool mzt_renderer_is_offscreen(const mzt_renderer *r);
+/* Accepted window submissions, excluding stale geometry and hidden-host no-ops. */
+uint64_t mzt_renderer_window_submissions(const mzt_renderer *r);
 void mzt_renderer_finish(mzt_renderer *r);
 const mzt_render_timings *mzt_renderer_timings(const mzt_renderer *r);
 void mzt_renderer_mark_ipc_ready(mzt_renderer *r);
