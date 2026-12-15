@@ -2577,7 +2577,7 @@ private slots:
 
     // Read-boundary witness: unbound occurrences route to lst_PUB via recording same-as,
     // while bound_to=lst_OLD public-alias collapse awaits read-boundary listing alias collapse.
-    void readBoundaryBoundOldListingCollapsePendingS13b3()
+    void convertedAliasesPreserveBoundAccountOwnership()
     {
         IsolatedPair pair;
         QVERIFY(pair.init(this));
@@ -2618,7 +2618,7 @@ private slots:
                 return md::encodeRecord(o);
             };
             pl.occurrences.push_back(domain::PlaylistOccurrenceInput{makeOcc(recOld, {})});      // Unbound occurrence routes via lstPub.
-            pl.occurrences.push_back(domain::PlaylistOccurrenceInput{makeOcc(recOld, lstOld)});  // Bound to lstOld awaits read-boundary listing alias collapse.
+            pl.occurrences.push_back(domain::PlaylistOccurrenceInput{makeOcc(recOld, lstOld)});
             domain::CoreResult<domain::CoreCommandOutcome> plOut = std::unexpected(domain::CoreError{});
             if (!IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-rb-pl", domain::PlaylistCommand{pl}, {}}, &plOut)
                 || !plOut || !plOut->playlistId)
@@ -2694,9 +2694,27 @@ private slots:
         QCOMPARE(items[0].trackPath, (MediaRef{u"org.muzaiten.ytm"_s, QString::fromStdString(vid)}.toUri()));
         QCOMPARE(snapRes->value->tracks.value(items[0].occurrenceId).extensionListingId, QString::fromStdString(lstPub));
 
-        // Bound occurrence (bound_to=lstOld) awaits read-boundary listing alias collapse
-        // without adding an interim fallback in LibraryReader or QueueSession.
-        QSKIP("Pending S1-3b-3 read-boundary listing alias collapse: bound_to=lst_OLD routes through canonical public lst_PUB once read-boundary alias collapse lands");
+        // A public alias cannot authorize an occurrence bound to a private listing.
+        QCOMPARE(items[1].boundSourceId, QString::fromStdString(lstOld));
+        QVERIFY(items[1].trackPath.isEmpty());
+        QCOMPARE(items[1].routeIssue.kind, ListingRouteFailure::Kind::AccountNotSignedIn);
+        QVERIFY(!snapRes->value->tracks.contains(items[1].occurrenceId));
+
+        routeEntry.usesConnections = true;
+        routeEntry.activeAccountId = u"conn-1"_s;
+        routeEntry.activeConnectionId = u"conn-1"_s;
+        reader.setServiceRouting(ServiceRoutingTable::build({routeEntry}));
+        snapRes.reset();
+        reader.corePlaylists(&reqCtx, 2, QString::fromStdString(playlistId), true,
+            [&](Async::Result<LibraryReader::PlaylistSnapshot> res) { snapRes = std::move(res); });
+        QVERIFY(QTest::qWaitFor([&] { return snapRes.has_value(); }, 5000));
+        QVERIFY(snapRes->ok() && snapRes->value.has_value());
+        const auto connected = snapRes->value->items.value(snapRes->value->playlists.first().id);
+        QCOMPARE(connected.size(), 2);
+        const auto bound = snapRes->value->tracks.value(connected[1].occurrenceId);
+        QCOMPARE(bound.extensionListingId, QString::fromStdString(lstOld));
+        QCOMPARE(bound.extensionConnectionId, u"conn-1"_s);
+        QCOMPARE(bound.path, (MediaRef{u"org.muzaiten.ytm"_s, QString::fromStdString(vid)}.toUri()));
     }
 
     void v33ToV34MigrationAndFutureSchemaRefusal()
