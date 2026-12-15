@@ -101,6 +101,74 @@ static mzt_ui *create_ui(const mzt_paths *paths) {
     return ui;
 }
 
+static void check_source_navigation(const mzt_paths *paths) {
+    mzt_ipc *ipc = mzt_ipc_create();
+    assert(ipc);
+    mzt_ipc_state *st = (mzt_ipc_state *)mzt_ipc_get_state(ipc);
+    st->conn = MZT_CONN_CONNECTED;
+    st->protocol_version = 2;
+    st->playlists = calloc(1, sizeof(*st->playlists));
+    st->playlist_tracks = calloc(2, sizeof(*st->playlist_tracks));
+    assert(st->playlists && st->playlist_tracks);
+    st->playlists_loaded = true;
+    st->playlist_count = st->playlist_cap = 1;
+    st->playlist_track_count = st->playlist_track_cap = 2;
+    st->playlists[0].id = st->loaded_playlist_id = 1;
+    st->playlists[0].track_count = 2;
+    strcpy(st->playlists[0].name, "Local files");
+    for (int i = 0; i < 2; ++i) {
+        mzt_playlist_track *item = &st->playlist_tracks[i];
+        item->added_rank = item->added_source = i;
+        item->item_id = i + 1;
+        snprintf(item->track.path, sizeof(item->track.path), "%s/%d.ogg", getenv("MUZAITEN_STATE_ROOT"), i);
+        write_file_text(item->track.path, "fixture");
+    }
+    mzt_ui *ui = create_ui(paths);
+    mzt_ui_set_view(ui, MZT_VIEW_PLAYLISTS);
+    mzt_ui_select_playlist(ui, st, 0, NULL);
+    ui->playlist_items_focused = true;
+    ui->playlist_sort = MZT_PL_NEWEST;
+    (void)build_tree(ui, st, NULL);
+    gishur_box row = {0};
+    assert(mzt_ui_find_node_box(ui, ID_ROW_BASE, &row));
+    assert(mzt_ui_open_context_menu_at(ui, row.x + 20.0f, row.y + row.height * 0.5f, st));
+    assert(!strcmp(ui->ctx_menu.target_path, st->playlist_tracks[1].track.path));
+    bool browse = false;
+    for (int i = 0; i < ui->ctx_menu.count; ++i)
+        if (!strcmp(ui->ctx_menu.items[i].label, "Browse in Muzaiten Files")) browse = true;
+    assert(browse);
+    mzt_close_all_popups(ui);
+
+    st->lib_tracks = calloc(2, sizeof(*st->lib_tracks));
+    assert(st->lib_tracks);
+    st->lib_track_total = 2;
+    st->lib_track_count = st->lib_track_cap = 2;
+    st->lib_tracks_loaded = true;
+    st->lib_tracks[0].missing = true;
+    mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+    ui->lib_focus_panel = MZT_LP_TRACKS;
+    ui->locate_connection = st->connection_generation;
+    ui->locate_library_rev = st->library_push_rev;
+    strcpy(ui->selected_album_key, "album");
+    strcpy(ui->locate_source.album, "album");
+    strcpy(ui->locate_source.file, "file");
+    strcpy(ui->locate_source.version, "v1");
+    st->lib_tracks[1].navigation.source = ui->locate_source;
+    for (int pass = 0; pass < 3; ++pass) {
+        mzt_sel_clear(ui);
+        ui->locate_loading = true;
+        st->lib_tracks[1].missing = pass == 1;
+        if (pass == 2) {
+            st->lib_tracks[0].missing = false;
+            st->lib_tracks[0].navigation.source = ui->locate_source;
+        }
+        mzt_sync_track_source(ui, st);
+        assert(!ui->locate_loading && ui->selected_row == (pass == 0 ? 1 : -1));
+    }
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+}
+
 int main(void) {
     assert(getenv("MUZAITEN_STATE_ROOT") != NULL);
     mzt_paths paths;
@@ -111,6 +179,7 @@ int main(void) {
     assert(g_renderer != NULL);
     g_access = mzt_access_create();
     assert(g_access != NULL);
+    check_source_navigation(&paths);
 
     mzt_ipc *ipc = mzt_ipc_create();
     assert(ipc != NULL);
