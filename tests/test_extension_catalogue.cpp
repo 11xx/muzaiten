@@ -18793,6 +18793,44 @@ for raw in sys.stdin:
             QVERIFY(negMatches && negMatches->empty());
         }
 
+        // Two coordinates in one document must not bridge a standing rejection.
+        {
+            const auto left = md::TypeId::mint("recording").format();
+            const auto right = md::TypeId::mint("recording").format();
+            const auto middle = md::TypeId::mint("recording").format();
+            const auto pair = [&](const auto &add, const std::string &recording, const char *key) {
+                const auto listing = md::TypeId::mint("listing").format();
+                add(md::RecordKind::Listing, makeListingBody(listing, "youtube-music", key, "public"));
+                add(md::RecordKind::Link, makeLinkBody(md::TypeId::mint("link").format(), listing,
+                                                       "listing-of", recording, "accepted", mahafOrigin));
+                add(md::RecordKind::Occurrence, makeOccBody(md::TypeId::mint("occurrence").format(),
+                                                            recording, "Shared credit", listing));
+            };
+            const auto initial = writeMzt(u"distinct-pairs.mzt"_s, mahafOrigin,
+                md::TypeId::mint("playlist").format(), "playlist", "Distinct", [&](const auto &add) {
+                    add(md::RecordKind::Recording, makeRecBody(left, "Left"));
+                    add(md::RecordKind::Recording, makeRecBody(right, "Right"));
+                    pair(add, left, "OverlapKeyA");
+                    pair(add, right, "OverlapKeyB");
+                    add(md::RecordKind::Link, makeLinkBody(md::TypeId::mint("link").format(),
+                        std::min(left, right), "same-as", std::max(left, right), "rejected", mahafOrigin));
+                });
+            QVERIFY(importMztSync(initial));
+            const auto overlap = writeMzt(u"overlap-pairs.mzt"_s, mahafOrigin,
+                md::TypeId::mint("playlist").format(), "playlist", "Overlap", [&](const auto &add) {
+                    add(md::RecordKind::Recording, makeRecBody(middle, "Middle"));
+                    pair(add, middle, "OverlapKeyA");
+                    pair(add, middle, "OverlapKeyB");
+                });
+            QVERIFY(importMztSync(overlap));
+            const auto reader = domain::CoreStore::open(*corePath);
+            QVERIFY(reader);
+            const auto group = reader->canonical(domain::AliasRelation::SameAs, middle);
+            QVERIFY(group);
+            QCOMPARE(group->members.size(), std::size_t{2});
+            QVERIFY(std::ranges::find(group->members, left) != group->members.end());
+        }
+
         // =====================================================================
         // 5. REFUSAL & ISOLATION CONTROLS
         // =====================================================================

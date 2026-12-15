@@ -338,6 +338,7 @@ void convergeImportedPublicListings(const Database &db, const std::vector<Pendin
     const auto at = static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch());
 
     std::vector<Bytes> encodedLinks;
+    std::set<std::string> pendingGroups;
     const auto flush = [&] {
         if (encodedLinks.empty()) return;
         std::vector<CatalogueRecord> batch;
@@ -353,6 +354,7 @@ void convergeImportedPublicListings(const Database &db, const std::vector<Pendin
             append(catalogue.invalidation.aliases, std::move(commit.invalidation.aliases));
             append(catalogue.changedListingInstances, std::move(commit.changedListingInstances));
         }
+        pendingGroups.clear();
         encodedLinks.clear();
     };
 
@@ -377,12 +379,27 @@ void convergeImportedPublicListings(const Database &db, const std::vector<Pendin
         checkCancelled(stop);
         if (entry.incomingListingId == entry.held.listingId) continue;
 
-        const auto incoming = inspectHeldPublicListing(db, entry.incomingListingId, entry.service, entry.key, budget);
-        if (incoming.status != PublicPairLookupStatus::Unique || !incoming.pair) continue;
+        const auto inspect = [&](std::string_view id) {
+            return inspectHeldPublicListing(db, id, entry.service, entry.key, budget);
+        };
+        auto incoming = inspect(entry.incomingListingId);
+        auto held = inspect(entry.held.listingId);
+        if (!incoming.pair || !held.pair || held.pair->canonicalRecording != entry.held.canonicalRecording)
+            continue;
 
-        const auto held = inspectHeldPublicListing(db, entry.held.listingId, entry.service, entry.key, budget);
-        if (held.status != PublicPairLookupStatus::Unique || !held.pair) continue;
-        if (held.pair->canonicalRecording != entry.held.canonicalRecording) continue;
+        // A+B and B+C can be individually valid while A+C is rejected.
+        // Materialize overlapping groups inside this transaction before
+        // checking the next pair against the installation's standing heads.
+        const auto overlaps = [&](const PublicListingPair &pair) {
+            return pendingGroups.contains(pair.canonicalListing)
+                || pendingGroups.contains(pair.canonicalRecording);
+        };
+        if (overlaps(*held.pair) || overlaps(*incoming.pair)) {
+            flush();
+            incoming = inspect(entry.incomingListingId);
+            held = inspect(entry.held.listingId);
+            if (!incoming.pair || !held.pair) continue;
+        }
 
         Query allAtCoord(db, R"(SELECT i.public_id FROM ops_portable_listing_key s
             JOIN identity i ON i.rid=s.rid
@@ -422,6 +439,8 @@ void convergeImportedPublicListings(const Database &db, const std::vector<Pendin
 
         const std::size_t needed = (listingsSame ? 0U : 1U) + (recordingsSame ? 0U : 1U);
         if (encodedLinks.size() + needed > CatalogueBatch::maxRecords) flush();
+        pendingGroups.insert({held.pair->canonicalListing, incoming.pair->canonicalListing,
+                              held.pair->canonicalRecording, incoming.pair->canonicalRecording});
         if (!listingsSame)
             encodedLinks.push_back(makeSameAs(held.pair->listingId, incoming.pair->listingId, cites));
         if (!recordingsSame)
