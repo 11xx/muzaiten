@@ -1923,34 +1923,236 @@ bool mzt_dialogs_has_password_focus(const mzt_ui *ui) {
 
 /* ==================== Shared Drawing Primitives Inside Dialogs ==================== */
 
+typedef struct dlg_chrome_palette {
+    uint32_t scrim;
+    uint32_t sheet_bg;
+    uint32_t chrome_bg;
+    uint32_t paper_bg;
+    uint32_t field_bg;
+    uint32_t field_disabled_bg;
+    uint32_t ink;
+    uint32_t secondary_ink;
+    uint32_t muted_ink;
+    uint32_t line;
+    uint32_t faint;
+    uint32_t field_hover_line;
+    uint32_t sheet_border;
+    uint32_t shadow_ambient;
+    uint32_t shadow_contact;
+    uint32_t btn_bg;
+    uint32_t btn_hover;
+    uint32_t btn_disabled_bg;
+    uint32_t btn_disabled_ink;
+    uint32_t row_hover;
+    uint32_t blue;
+    uint32_t accent_ink;
+    uint32_t confirm_bg;
+    uint32_t confirm_hover;
+    uint32_t destruct_bg;
+    uint32_t destruct_hover;
+    uint32_t destruct_tint;
+    uint32_t picked_bg;
+    uint32_t pick_light_bg;
+    uint32_t focus_ring;
+    uint32_t switch_off;
+    uint32_t switch_on;
+    uint32_t switch_knob;
+    uint32_t on_accent;
+    uint32_t err_ink;
+} dlg_chrome_palette;
+
+typedef enum dlg_btn_tone {
+    DLG_BTN_SECONDARY = 0,
+    DLG_BTN_PRIMARY,
+    DLG_BTN_DESTRUCTIVE,
+    DLG_BTN_QUIET,
+    DLG_BTN_DESTRUCTIVE_QUIET,
+} dlg_btn_tone;
+
+static dlg_chrome_palette dlg_palette(const mzt_theme *th) {
+    if (th != NULL && th->is_dark) {
+        return (dlg_chrome_palette){
+            .scrim = MZT_RGBA(10, 12, 16, 138),
+            .sheet_bg = MZT_RGBA(34, 34, 34, 255),
+            .chrome_bg = MZT_RGBA(40, 40, 40, 255),
+            .paper_bg = MZT_RGBA(48, 48, 48, 255),
+            .field_bg = MZT_RGBA(38, 38, 38, 255),
+            .field_disabled_bg = MZT_RGBA(42, 42, 44, 255),
+            .ink = MZT_RGBA(246, 245, 244, 255),
+            .secondary_ink = MZT_RGBA(191, 193, 197, 255),
+            .muted_ink = MZT_RGBA(138, 140, 146, 255),
+            .line = MZT_RGBA(81, 81, 81, 255),
+            .faint = MZT_RGBA(69, 69, 69, 255),
+            .field_hover_line = MZT_RGBA(112, 114, 120, 255),
+            .sheet_border = MZT_RGBA(255, 255, 255, 28),
+            .shadow_ambient = MZT_RGBA(0, 0, 0, 140),
+            .shadow_contact = MZT_RGBA(0, 0, 0, 76),
+            .btn_bg = MZT_RGBA(69, 69, 69, 255),
+            .btn_hover = MZT_RGBA(80, 80, 80, 255),
+            .btn_disabled_bg = MZT_RGBA(50, 50, 52, 255),
+            .btn_disabled_ink = MZT_RGBA(126, 128, 134, 255),
+            .row_hover = MZT_RGBA(255, 255, 255, 14),
+            .blue = MZT_RGBA(121, 175, 246, 255),
+            .accent_ink = MZT_RGBA(158, 201, 255, 255),
+            .confirm_bg = MZT_RGBA(32, 109, 203, 255),
+            .confirm_hover = MZT_RGBA(44, 125, 224, 255),
+            .destruct_bg = MZT_RGBA(195, 44, 59, 255),
+            .destruct_hover = MZT_RGBA(214, 58, 73, 255),
+            .destruct_tint = MZT_RGBA(72, 46, 48, 255),
+            .picked_bg = MZT_RGBA(52, 78, 108, 255),
+            .pick_light_bg = MZT_RGBA(41, 62, 85, 255),
+            .focus_ring = MZT_RGBA(121, 175, 246, 76),
+            .switch_off = MZT_RGBA(92, 93, 98, 255),
+            .switch_on = MZT_RGBA(53, 132, 228, 255),
+            .switch_knob = MZT_RGBA(255, 255, 255, 255),
+            .on_accent = MZT_RGBA(255, 255, 255, 255),
+            .err_ink = MZT_RGBA(252, 133, 142, 255),
+        };
+    }
+    return (dlg_chrome_palette){
+        .scrim = MZT_RGBA(21, 25, 32, 102),
+        .sheet_bg = MZT_RGBA(249, 248, 247, 255),
+        .chrome_bg = MZT_RGBA(246, 245, 244, 255),
+        .paper_bg = MZT_RGBA(255, 255, 255, 255),
+        .field_bg = MZT_RGBA(255, 255, 255, 255),
+        .field_disabled_bg = MZT_RGBA(243, 242, 240, 255),
+        .ink = MZT_RGBA(36, 36, 36, 255),
+        .secondary_ink = MZT_RGBA(98, 100, 107, 255),
+        .muted_ink = MZT_RGBA(134, 136, 142, 255),
+        .line = MZT_RGBA(222, 222, 220, 255),
+        .faint = MZT_RGBA(236, 235, 233, 255),
+        .field_hover_line = MZT_RGBA(186, 186, 184, 255),
+        .sheet_border = MZT_RGBA(34, 31, 35, 36),
+        .shadow_ambient = MZT_RGBA(17, 21, 28, 66),
+        .shadow_contact = MZT_RGBA(23, 32, 50, 34),
+        .btn_bg = MZT_RGBA(238, 237, 235, 255),
+        .btn_hover = MZT_RGBA(230, 229, 227, 255),
+        .btn_disabled_bg = MZT_RGBA(242, 241, 239, 255),
+        .btn_disabled_ink = MZT_RGBA(154, 155, 160, 255),
+        .row_hover = MZT_RGBA(0, 0, 0, 12),
+        .blue = MZT_RGBA(53, 132, 228, 255),
+        .accent_ink = MZT_RGBA(23, 92, 177, 255),
+        .confirm_bg = MZT_RGBA(32, 109, 203, 255),
+        .confirm_hover = MZT_RGBA(21, 93, 181, 255),
+        .destruct_bg = MZT_RGBA(195, 44, 59, 255),
+        .destruct_hover = MZT_RGBA(163, 27, 43, 255),
+        .destruct_tint = MZT_RGBA(255, 241, 239, 255),
+        .picked_bg = MZT_RGBA(218, 229, 242, 255),
+        .pick_light_bg = MZT_RGBA(234, 242, 252, 255),
+        .focus_ring = MZT_RGBA(218, 229, 242, 210),
+        .switch_off = MZT_RGBA(189, 190, 191, 255),
+        .switch_on = MZT_RGBA(53, 132, 228, 255),
+        .switch_knob = MZT_RGBA(255, 255, 255, 255),
+        .on_accent = MZT_RGBA(255, 255, 255, 255),
+        .err_ink = MZT_RGBA(180, 35, 48, 255),
+    };
+}
+
+static void dlg_paint_button(mzt_ui *ui, uint32_t elem, const gishur_box *b, const char *label,
+                             dlg_btn_tone tone, bool active, bool enabled, bool hov, uint16_t clip) {
+    const dlg_chrome_palette p = dlg_palette(ui->theme);
+    float r = 7.0f;
+    if (b->height * 0.5f < r) {
+        r = b->height * 0.5f;
+    }
+    uint32_t bg = 0U;
+    uint32_t bd = 0U;
+    uint32_t fg = p.ink;
+    uint32_t style = STYLE_SMALL_MEDIUM;
+
+    if (!enabled) {
+        bg = tone == DLG_BTN_QUIET ? 0U : p.btn_disabled_bg;
+        fg = p.btn_disabled_ink;
+    } else if (tone == DLG_BTN_PRIMARY) {
+        bg = hov ? p.confirm_hover : p.confirm_bg;
+        fg = p.on_accent;
+        style = STYLE_SMALL_SEMIBOLD;
+    } else if (tone == DLG_BTN_DESTRUCTIVE) {
+        bg = hov ? p.destruct_hover : p.destruct_bg;
+        fg = p.on_accent;
+        style = STYLE_SMALL_SEMIBOLD;
+    } else if (active) {
+        bg = hov ? p.picked_bg : p.pick_light_bg;
+        bd = p.blue;
+        fg = p.accent_ink;
+        style = STYLE_SMALL_SEMIBOLD;
+    } else if (tone == DLG_BTN_DESTRUCTIVE_QUIET) {
+        bg = hov ? p.destruct_tint : p.btn_bg;
+        bd = hov ? p.err_ink : 0U;
+        fg = p.err_ink;
+        style = STYLE_SMALL_MEDIUM;
+    } else if (tone == DLG_BTN_QUIET) {
+        bg = hov ? p.btn_hover : 0U;
+        fg = hov ? p.ink : p.secondary_ink;
+    } else {
+        bg = hov ? p.btn_hover : p.btn_bg;
+        fg = p.ink;
+    }
+
+    if (bg != 0U) {
+        mzt_emit_fill(ui, elem, b, r, bg, clip);
+    }
+    if (bd != 0U) {
+        mzt_emit_border(ui, elem, b, r, 1.0f, bd, clip);
+    }
+    if (label != NULL && label[0] != '\0') {
+        const float max_w = b->width > 12.0f ? (b->width - 10.0f) : b->width;
+        const char *disp = mzt_arena_ellipsize(ui, label, max_w, style);
+        gishur_box tb = {b->x + 5.0f, b->y, max_w, b->height, gishur_attach_idx_invalid(), 0U};
+        if (b->width <= 12.0f) {
+            tb = *b;
+        }
+        mzt_emit_text(ui, elem, &tb, disp, style, fg, true, false, clip);
+    }
+}
+
+static void dlg_compat_kv_button_ex(mzt_ui *ui, uint32_t elem, const gishur_box *b,
+                                    const char *label, bool primary, bool active,
+                                    bool enabled, bool hov, uint16_t clip) {
+    dlg_paint_button(ui, elem, b, label, primary ? DLG_BTN_PRIMARY : DLG_BTN_SECONDARY,
+                     active, enabled, hov, clip);
+}
+
 static void dlg_emit_section_hdr(mzt_ui *ui, uint32_t elem, float x, float y, float w,
                                  const char *title, uint16_t clip) {
-    const mzt_theme *th = ui->theme;
+    const dlg_chrome_palette p = dlg_palette(ui->theme);
     gishur_box lb = {x, y, w, 18.0f, gishur_attach_idx_invalid(), 0U};
-    mzt_emit_text(ui, elem, &lb, title, STYLE_BODY_BOLD, th->text_primary, false, false, clip);
+    mzt_emit_text(ui, elem, &lb, mzt_arena_ellipsize(ui, title != NULL ? title : "", w, STYLE_BODY_BOLD),
+                  STYLE_BODY_BOLD, p.ink, false, false, clip);
 }
 
 static void dlg_emit_kv_row(mzt_ui *ui, uint32_t elem, float x, float y, float w, float kw,
                             const char *key, const char *val, uint16_t clip) {
-    const mzt_theme *th = ui->theme;
+    const dlg_chrome_palette p = dlg_palette(ui->theme);
     gishur_box kb = {x, y, kw, 20.0f, gishur_attach_idx_invalid(), 0U};
     float vw_val = w > kw + 8.0f ? (w - kw - 8.0f) : 40.0f;
     gishur_box vb = {x + kw + 8.0f, y, vw_val, 20.0f, gishur_attach_idx_invalid(), 0U};
-    mzt_emit_text(ui, elem, &kb, key, STYLE_SMALL, th->text_secondary, false, false, clip);
+    mzt_emit_text(ui, elem, &kb, mzt_arena_ellipsize(ui, key != NULL ? key : "", kw, STYLE_SMALL),
+                  STYLE_SMALL, p.secondary_ink, false, false, clip);
     const char *vstr = (val != NULL && val[0] != '\0') ? val : "-";
-    mzt_emit_text(ui, elem, &vb, mzt_arena_ellipsize(ui, vstr, vw_val, STYLE_SMALL),
-                  STYLE_SMALL, th->text_primary, false, false, clip);
+    mzt_emit_text(ui, elem, &vb, mzt_arena_ellipsize(ui, vstr, vw_val, STYLE_SMALL_MEDIUM),
+                  STYLE_SMALL_MEDIUM, p.ink, false, false, clip);
+}
+
+static void dlg_emit_btn_tone(mzt_ui *ui, uint32_t elem, const gishur_box *b, const char *label,
+                              dlg_btn_tone tone, bool active, bool enabled, uint16_t clip,
+                              int action_id, int index, int aux, bool in_body) {
+    bool hov = enabled && !ui->dlg.combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, b);
+    dlg_paint_button(ui, elem, b, label, tone, active, enabled, hov, clip);
+    if (in_body) {
+        (void)dlg_hits_push_clipped(&ui->dlg, MZT_DHIT_BTN, b, action_id, index, aux,
+                                    label, active, enabled);
+    } else {
+        (void)dlg_hits_push(&ui->dlg, MZT_DHIT_BTN, b, action_id, index, aux,
+                            label, active, enabled);
+    }
 }
 
 static void dlg_emit_btn_ex(mzt_ui *ui, uint32_t elem, const gishur_box *b, const char *label,
                             bool primary, bool active, bool enabled, uint16_t clip,
                             int action_id, int index, int aux, bool in_body) {
-    bool hov = enabled && !ui->dlg.combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, b);
-    mzt_emit_kv_button_ex(ui, elem, b, label, primary, active, enabled, hov, clip);
-    if (in_body) (void)dlg_hits_push_clipped(&ui->dlg, MZT_DHIT_BTN, b, action_id, index, aux,
-            label, active, enabled);
-    else (void)dlg_hits_push(&ui->dlg, MZT_DHIT_BTN, b, action_id, index, aux,
-            label, active, enabled);
+    dlg_emit_btn_tone(ui, elem, b, label, primary ? DLG_BTN_PRIMARY : DLG_BTN_SECONDARY,
+                      active, enabled, clip, action_id, index, aux, in_body);
 }
 
 static void dlg_emit_btn(mzt_ui *ui, uint32_t elem, const gishur_box *b, const char *label,
@@ -1959,102 +2161,264 @@ static void dlg_emit_btn(mzt_ui *ui, uint32_t elem, const gishur_box *b, const c
     dlg_emit_btn_ex(ui, elem, b, label, primary, active, true, clip, action_id, index, aux, in_body);
 }
 
-static void dlg_emit_close_btn(mzt_ui *ui, uint32_t elem, const gishur_box *b, const char *label) {
+static void dlg_emit_close_btn_tone(mzt_ui *ui, uint32_t elem, const gishur_box *b,
+                                    const char *label, dlg_btn_tone tone, uint16_t clip) {
     bool hov = !ui->dlg.combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, b);
-    mzt_emit_kv_button_ex(ui, elem, b, label, false, false, true, hov, 0U);
-    (void)dlg_hits_push(&ui->dlg, MZT_DHIT_CLOSE, b, DACT_NONE, 0, 0,
-            label, false, true);
+    dlg_paint_button(ui, elem, b, label, tone, false, true, hov, clip);
+    (void)dlg_hits_push(&ui->dlg, MZT_DHIT_CLOSE, b, DACT_NONE, 0, 0, label, false, true);
+}
+
+static void dlg_emit_header_close_btn(mzt_ui *ui, const gishur_box *b) {
+    const dlg_chrome_palette p = dlg_palette(ui->theme);
+    const bool hov = !ui->dlg.combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, b);
+    const float r = b->height * 0.5f;
+    mzt_emit_fill(ui, ID_DLG_CLOSE, b, r, hov ? p.btn_hover : p.btn_bg, 0U);
+    const float isz = 10.0f;
+    mzt_emit_image_xywh(ui, ID_DLG_CLOSE, MZT_IMG_CLOSE_X,
+                        floorf(b->x + (b->width - isz) * 0.5f),
+                        floorf(b->y + (b->height - isz) * 0.5f),
+                        isz, isz, 0.0f, hov ? p.ink : p.secondary_ink, 0U);
+    /* Index 1 keeps header close distinct from footer Close/Cancel (index 0) in ui_access.c. */
+    (void)dlg_hits_push(&ui->dlg, MZT_DHIT_CLOSE, b, DACT_NONE, 1, 0, "Close", false, true);
 }
 
 static void dlg_emit_combo(mzt_ui *ui, uint32_t elem, const gishur_box *b, int combo_id,
                            const char *cur_label, bool enabled, uint16_t clip,
                            int action_id, int aux, bool in_body) {
     mzt_dialog_state *d = &ui->dlg;
+    const dlg_chrome_palette p = dlg_palette(ui->theme);
     bool open = d->combo.open && d->combo.combo_id == combo_id;
     bool hov = enabled && !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, b);
-    if (open) d->combo.anchor = *b;
-    mzt_emit_combo_box(ui, elem, b, cur_label, open, enabled, hov, clip);
-    if (in_body) (void)dlg_hits_push_clipped(d, MZT_DHIT_COMBO, b, action_id, combo_id, aux,
-            cur_label, open, enabled);
-    else (void)dlg_hits_push(d, MZT_DHIT_COMBO, b, action_id, combo_id, aux,
-            cur_label, open, enabled);
+    if (open) {
+        d->combo.anchor = *b;
+    }
+    const float r = 6.0f;
+    if (enabled && open) {
+        const gishur_box halo = {
+            b->x - 2.0f, b->y - 2.0f, b->width + 4.0f, b->height + 4.0f,
+            gishur_attach_idx_invalid(), 0U,
+        };
+        mzt_emit_fill(ui, elem, &halo, r + 2.0f, p.focus_ring, clip);
+    }
+    const uint32_t bg = enabled ? p.field_bg : p.field_disabled_bg;
+    const uint32_t bd = !enabled ? p.faint : open ? p.blue : hov ? p.field_hover_line : p.line;
+    const uint32_t fg = enabled ? p.ink : p.btn_disabled_ink;
+    const uint32_t chev_fg = !enabled ? p.btn_disabled_ink : open ? p.accent_ink : p.secondary_ink;
+    mzt_emit_fill(ui, elem, b, r, bg, clip);
+    mzt_emit_border(ui, elem, b, r, (enabled && open) ? 1.5f : 1.0f, bd, clip);
+    float lbl_w = b->width > 30.0f ? (b->width - 28.0f) : 4.0f;
+    gishur_box tb = {b->x + 9.0f, b->y, lbl_w, b->height, gishur_attach_idx_invalid(), 0U};
+    const char *disp = mzt_arena_ellipsize(ui, cur_label != NULL ? cur_label : "", lbl_w, STYLE_SMALL_MEDIUM);
+    mzt_emit_text(ui, elem, &tb, disp, STYLE_SMALL_MEDIUM, fg, false, false, clip);
+    mzt_emit_image_xywh(ui, elem, open ? MZT_IMG_CHEVRON_UP : MZT_IMG_CHEVRON_DOWN,
+                        b->x + b->width - 18.0f, floorf(b->y + (b->height - 11.0f) * 0.5f),
+                        11.0f, 11.0f, 0.0f, chev_fg, clip);
+    if (in_body) {
+        (void)dlg_hits_push_clipped(d, MZT_DHIT_COMBO, b, action_id, combo_id, aux,
+                                    cur_label, open, enabled);
+    } else {
+        (void)dlg_hits_push(d, MZT_DHIT_COMBO, b, action_id, combo_id, aux,
+                            cur_label, open, enabled);
+    }
 }
 
 static void dlg_emit_compact_stepper(mzt_ui *ui, uint32_t elem, const gishur_box *b,
                                      const char *val_str, bool enabled, uint16_t clip,
                                      int dec_action, int inc_action, int idx, bool in_body) {
-    const mzt_theme *th = ui->theme;
-    float bw = 24.0f;
-    float vw_in = b->width > (bw * 2.0f + 4.0f) ? (b->width - bw * 2.0f - 4.0f) : 28.0f;
+    const dlg_chrome_palette p = dlg_palette(ui->theme);
+    const float r = 6.0f;
+    float bw = 26.0f;
+    if (bw * 2.0f + 24.0f > b->width) {
+        bw = floorf(b->width * 0.25f);
+        if (bw < 18.0f) {
+            bw = 18.0f;
+        }
+    }
+    const float vw_in = b->width > bw * 2.0f ? (b->width - bw * 2.0f) : 16.0f;
     gishur_box bm = {b->x, b->y, bw, b->height, gishur_attach_idx_invalid(), 0U};
-    gishur_box bv = {b->x + bw + 2.0f, b->y, vw_in, b->height, gishur_attach_idx_invalid(), 0U};
+    gishur_box bv = {b->x + bw, b->y, vw_in, b->height, gishur_attach_idx_invalid(), 0U};
     gishur_box bp = {b->x + b->width - bw, b->y, bw, b->height, gishur_attach_idx_invalid(), 0U};
-    dlg_emit_btn_ex(ui, elem, &bm, "-", false, false, enabled, clip, dec_action, idx, -1, in_body);
-    mzt_emit_fill(ui, elem, &bv, 4.0f, enabled ? th->input_bg : th->window_base, clip);
-    mzt_emit_border(ui, elem, &bv, 4.0f, 1.0f, enabled ? th->btn_border : th->border_subtle, clip);
-    mzt_emit_text(ui, elem, &bv, val_str, STYLE_SMALL, enabled ? th->text_primary : th->text_muted, true, false, clip);
-    dlg_emit_btn_ex(ui, elem, &bp, "+", false, false, enabled, clip, inc_action, idx, 1, in_body);
+    const bool hov_m = enabled && !ui->dlg.combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bm);
+    const bool hov_p = enabled && !ui->dlg.combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bp);
+
+    mzt_emit_fill(ui, elem, b, r, enabled ? p.field_bg : p.field_disabled_bg, clip);
+    if (hov_m) {
+        mzt_emit_fill_xywh(ui, elem, bm.x + 1.0f, bm.y + 1.0f, bm.width - 1.0f, bm.height - 2.0f,
+                           r - 1.0f, p.btn_hover, clip);
+    }
+    if (hov_p) {
+        mzt_emit_fill_xywh(ui, elem, bp.x, bp.y + 1.0f, bp.width - 1.0f, bp.height - 2.0f,
+                           r - 1.0f, p.btn_hover, clip);
+    }
+    mzt_emit_fill_xywh(ui, elem, bv.x, b->y + 1.0f, 1.0f, b->height - 2.0f, 0.0f, p.faint, clip);
+    mzt_emit_fill_xywh(ui, elem, bp.x, b->y + 1.0f, 1.0f, b->height - 2.0f, 0.0f, p.faint, clip);
+    mzt_emit_border(ui, elem, b, r, 1.0f, enabled ? p.line : p.faint, clip);
+
+    const uint32_t fg = enabled ? p.ink : p.btn_disabled_ink;
+    mzt_emit_text(ui, elem, &bm, "-", STYLE_SMALL_SEMIBOLD, fg, true, false, clip);
+    mzt_emit_text(ui, elem, &bv,
+                  mzt_arena_ellipsize(ui, val_str != NULL ? val_str : "", vw_in - 6.0f, STYLE_SMALL_SEMIBOLD),
+                  STYLE_SMALL_SEMIBOLD, fg, true, false, clip);
+    mzt_emit_text(ui, elem, &bp, "+", STYLE_SMALL_SEMIBOLD, fg, true, false, clip);
+
+    if (in_body) {
+        (void)dlg_hits_push_clipped(&ui->dlg, MZT_DHIT_BTN, &bm, dec_action, idx, -1, "-", false, enabled);
+        (void)dlg_hits_push_clipped(&ui->dlg, MZT_DHIT_BTN, &bp, inc_action, idx, 1, "+", false, enabled);
+    } else {
+        (void)dlg_hits_push(&ui->dlg, MZT_DHIT_BTN, &bm, dec_action, idx, -1, "-", false, enabled);
+        (void)dlg_hits_push(&ui->dlg, MZT_DHIT_BTN, &bp, inc_action, idx, 1, "+", false, enabled);
+    }
+}
+
+static void dlg_emit_switch(mzt_ui *ui, uint32_t elem, const gishur_box *b,
+                            bool checked, bool enabled, uint16_t clip) {
+    const dlg_chrome_palette p = dlg_palette(ui->theme);
+    const float r = b->height * 0.5f;
+    const uint32_t trk = !enabled ? p.btn_disabled_bg : (checked ? p.switch_on : p.switch_off);
+    mzt_emit_fill(ui, elem, b, r, trk, clip);
+    float ksz = b->height - 4.0f;
+    if (ksz < 8.0f) {
+        ksz = 8.0f;
+    }
+    const float kx = checked ? (b->x + b->width - ksz - 2.0f) : (b->x + 2.0f);
+    const float ky = b->y + 2.0f;
+    const gishur_box knob = {kx, ky, ksz, ksz, gishur_attach_idx_invalid(), 0U};
+    if (enabled) {
+        mzt_emit_shadow(ui, elem, &knob, ksz * 0.5f, 3.0f, 1.0f, MZT_RGBA(0, 0, 0, 44), clip);
+    }
+    mzt_emit_fill(ui, elem, &knob, ksz * 0.5f, enabled ? p.switch_knob : p.field_disabled_bg, clip);
 }
 
 static void dlg_emit_switch_row(mzt_ui *ui, uint32_t elem, float x, float y, float w,
                                 const char *label, bool checked, uint16_t clip,
                                 int action_id, int index) {
-    const mzt_theme *th = ui->theme;
+    const dlg_chrome_palette p = dlg_palette(ui->theme);
     gishur_box row = {x, y, w, 24.0f, gishur_attach_idx_invalid(), 0U};
-    gishur_box lb = {x, y, w - 46.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+    const bool hov = !ui->dlg.combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &row);
+    if (hov) {
+        mzt_emit_fill(ui, elem, &row, 6.0f, p.row_hover, clip);
+    }
+    const float lw = w > 48.0f ? (w - 46.0f) : 8.0f;
+    gishur_box lb = {x + 2.0f, y, lw, 24.0f, gishur_attach_idx_invalid(), 0U};
     gishur_box sw = {x + w - 38.0f, y + 2.0f, 36.0f, 20.0f, gishur_attach_idx_invalid(), 0U};
-    mzt_emit_text(ui, elem, &lb, label, STYLE_SMALL, th->text_primary, false, false, clip);
-    mzt_emit_adwaita_switch(ui, elem, &sw, checked, false, clip);
+    mzt_emit_text(ui, elem, &lb, mzt_arena_ellipsize(ui, label != NULL ? label : "", lw, STYLE_SMALL_MEDIUM),
+                  STYLE_SMALL_MEDIUM, p.ink, false, false, clip);
+    dlg_emit_switch(ui, elem, &sw, checked, true, clip);
     (void)dlg_hits_push_clipped(&ui->dlg, MZT_DHIT_TOGGLE, &row, action_id, index, 0,
-            label, checked, true);
+                                label, checked, true);
+}
+
+static void dlg_emit_checkbox_row_ex(mzt_ui *ui, uint32_t elem, const gishur_box *b,
+                                     const char *label, bool checked, bool enabled, bool hov, uint16_t clip) {
+    const dlg_chrome_palette p = dlg_palette(ui->theme);
+    const bool has_label = (label != NULL && label[0] != '\0');
+    if (enabled && hov && has_label) {
+        mzt_emit_fill(ui, elem, b, 6.0f, p.row_hover, clip);
+    }
+    const float csz = 15.0f;
+    const float cx = has_label ? (b->x + 3.0f) : floorf(b->x + (b->width - csz) * 0.5f);
+    const float cy = floorf(b->y + (b->height - csz) * 0.5f);
+    const uint32_t box_bg = enabled ? (checked ? p.confirm_bg : p.field_bg)
+                                    : (checked ? p.picked_bg : p.field_disabled_bg);
+    const uint32_t box_bd = enabled ? (checked ? p.confirm_bg : (hov ? p.blue : p.line)) : p.faint;
+    const uint32_t chk_fg = enabled ? p.on_accent : p.btn_disabled_ink;
+    const uint32_t txt_fg = enabled ? p.ink : p.btn_disabled_ink;
+    mzt_emit_fill_xywh(ui, elem, cx, cy, csz, csz, 4.0f, box_bg, clip);
+    mzt_emit_border_xywh(ui, elem, cx, cy, csz, csz, 4.0f, 1.0f, box_bd, clip);
+    if (checked) {
+        mzt_emit_image_xywh(ui, elem, MZT_IMG_CHECK, cx + 2.0f, cy + 2.0f, 11.0f, 11.0f,
+                            0.0f, chk_fg, clip);
+    }
+    if (has_label) {
+        const float tx = cx + csz + 8.0f;
+        const float tw = (b->x + b->width) > (tx + 4.0f) ? ((b->x + b->width) - tx - 2.0f) : 0.0f;
+        if (tw > 4.0f) {
+            gishur_box tb = {tx, b->y, tw, b->height, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text(ui, elem, &tb, mzt_arena_ellipsize(ui, label, tw, STYLE_SMALL_MEDIUM),
+                          STYLE_SMALL_MEDIUM, txt_fg, false, false, clip);
+        }
+    }
+}
+
+static void dlg_emit_checkbox_row(mzt_ui *ui, uint32_t elem, const gishur_box *b,
+                                  const char *label, bool checked, bool hov, uint16_t clip) {
+    dlg_emit_checkbox_row_ex(ui, elem, b, label, checked, true, hov, clip);
 }
 
 static void dlg_emit_stepper_row(mzt_ui *ui, uint32_t elem, float x, float y, float w,
                                  const char *label, const char *val_str, uint16_t clip,
                                  int dec_action, int inc_action, int idx) {
-    const mzt_theme *th = ui->theme;
+    const dlg_chrome_palette p = dlg_palette(ui->theme);
     float st_w = 136.0f;
-    gishur_box lb = {x, y, w - st_w - 8.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+    if (st_w > w * 0.55f) {
+        st_w = floorf(w * 0.55f);
+        if (st_w < 84.0f) {
+            st_w = 84.0f;
+        }
+    }
+    const float lw = w > st_w + 10.0f ? (w - st_w - 10.0f) : 20.0f;
+    gishur_box lb = {x, y, lw, 26.0f, gishur_attach_idx_invalid(), 0U};
     gishur_box sb = {x + w - st_w, y, st_w, 26.0f, gishur_attach_idx_invalid(), 0U};
-    mzt_emit_text(ui, elem, &lb, label, STYLE_SMALL, th->text_primary, false, false, clip);
+    mzt_emit_text(ui, elem, &lb, mzt_arena_ellipsize(ui, label != NULL ? label : "", lw, STYLE_SMALL_MEDIUM),
+                  STYLE_SMALL_MEDIUM, p.ink, false, false, clip);
     dlg_emit_compact_stepper(ui, elem, &sb, val_str, true, clip, dec_action, inc_action, idx, true);
 }
 
 static void dlg_emit_input_field(mzt_ui *ui, uint32_t elem, const gishur_box *b,
                                  int slot, const char *placeholder, uint16_t clip) {
+    const dlg_chrome_palette p = dlg_palette(ui->theme);
+    const bool foc = ui->dlg.inputs[slot].focused;
+    if (foc) {
+        const gishur_box halo = {
+            b->x - 2.0f, b->y - 2.0f, b->width + 4.0f, b->height + 4.0f,
+            gishur_attach_idx_invalid(), 0U,
+        };
+        mzt_emit_fill(ui, elem, &halo, 8.5f, p.focus_ring, clip);
+    }
     mzt_emit_text_input(ui, elem, b, &ui->dlg.inputs[slot], placeholder,
-                        STYLE_SMALL, 8.0f, 8.0f, 4.0f, clip, &ui->dlg.input_boxes[slot]);
+                        STYLE_SMALL, 9.0f, 9.0f, 6.5f, clip, &ui->dlg.input_boxes[slot]);
+    mzt_emit_border(ui, elem, b, 6.5f, foc ? 1.5f : 1.0f, foc ? p.blue : p.line, clip);
     (void)dlg_hits_push_clipped(&ui->dlg, MZT_DHIT_TEXT_INPUT, b, DACT_NONE, slot, 0,
-            placeholder, false, true);
+                                placeholder, false, true);
 }
 
 static void dlg_emit_password_field(mzt_ui *ui, uint32_t elem, const gishur_box *b,
                                     const char *placeholder, int slot, uint16_t clip) {
-    const mzt_theme *th = ui->theme;
+    const dlg_chrome_palette p = dlg_palette(ui->theme);
     mzt_dialog_state *d = &ui->dlg;
     p6_password_field *pw = dlg_password_field(d, slot);
     bool foc = pw->focused;
-    mzt_emit_fill(ui, elem, b, 4.0f, th->input_bg, clip);
-    mzt_emit_border(ui, elem, b, 4.0f, foc ? 1.5f : 1.0f,
-                    foc ? th->accent : th->btn_border, clip);
-    gishur_box tb = {b->x + 8.0f, b->y, b->width - 16.0f, b->height, gishur_attach_idx_invalid(), 0U};
+    if (foc) {
+        const gishur_box halo = {
+            b->x - 2.0f, b->y - 2.0f, b->width + 4.0f, b->height + 4.0f,
+            gishur_attach_idx_invalid(), 0U,
+        };
+        mzt_emit_fill(ui, elem, &halo, 8.5f, p.focus_ring, clip);
+    }
+    mzt_emit_fill(ui, elem, b, 6.5f, p.field_bg, clip);
+    mzt_emit_border(ui, elem, b, 6.5f, foc ? 1.5f : 1.0f, foc ? p.blue : p.line, clip);
+    const float tw = b->width > 18.0f ? (b->width - 18.0f) : 4.0f;
+    gishur_box tb = {b->x + 9.0f, b->y, tw, b->height, gishur_attach_idx_invalid(), 0U};
+    uint16_t tclip = mzt_push_clip_intersect(ui, &tb, clip);
     if (pw->byte_len == 0U) {
-        mzt_emit_text(ui, elem, &tb, placeholder, STYLE_SMALL, th->text_muted, false, false, clip);
+        mzt_emit_text(ui, elem, &tb, placeholder, STYLE_SMALL, p.muted_ink, false, false, tclip);
     } else if (pw->reveal) {
         char tmp[sizeof(d->scrob_token_buf) + 1U];
         size_t n = pw->byte_len;
-        if (n > sizeof(tmp) - 1U) n = sizeof(tmp) - 1U;
+        if (n > sizeof(tmp) - 1U) {
+            n = sizeof(tmp) - 1U;
+        }
         memcpy(tmp, pw->backing_buf, n);
         tmp[n] = '\0';
         const char *arena_copy = mzt_arena_printf(ui, "%s", tmp);
         p6_secure_zero(tmp, sizeof(tmp));
         ui->text_arena_has_revealed_secret = true;
-        mzt_emit_text(ui, elem, &tb, arena_copy, STYLE_MONO, th->text_primary, false, false, clip);
+        mzt_emit_text(ui, elem, &tb, arena_copy, STYLE_MONO, p.ink, false, false, tclip);
     } else {
         char masked[384];
         size_t mlen = 0U;
         if (p6_password_format_masked(pw, masked, sizeof(masked), &mlen) == P6_OK) {
-            mzt_emit_text(ui, elem, &tb, masked, STYLE_BODY, th->text_primary, false, false, clip);
+            mzt_emit_text(ui, elem, &tb, masked, STYLE_BODY, p.ink, false, false, tclip);
         }
     }
     if (foc) {
@@ -2062,19 +2426,23 @@ static void dlg_emit_password_field(mzt_ui *ui, uint32_t elem, const gishur_box 
         if (pw->byte_len > 0U) {
             uint32_t gcnt = p6_password_grapheme_count(pw);
             cx += (float)gcnt * 7.2f;
-            if (cx > tb.x + tb.width - 2.0f) cx = tb.x + tb.width - 2.0f;
+            if (cx > tb.x + tb.width - 2.0f) {
+                cx = tb.x + tb.width - 2.0f;
+            }
         }
-        mzt_emit_fill_xywh(ui, elem, cx, b->y + 5.0f, 1.5f, b->height - 10.0f, 0.0f, th->accent, clip);
+        mzt_emit_fill_xywh(ui, elem, cx, b->y + 5.0f, 1.5f, b->height - 10.0f, 0.0f, p.blue, tclip);
     }
     (void)dlg_hits_push_clipped(&ui->dlg, MZT_DHIT_PW_INPUT, b, DACT_NONE, slot, 0,
-            placeholder, foc, true);
+                                placeholder, foc, true);
 }
 
 static void dlg_emit_wrapped_2lines(mzt_ui *ui, uint32_t elem, float x, float y, float w,
                                     const char *text, uint32_t style_id, uint32_t col,
                                     float line_h, uint16_t clip, float *out_used_h) {
     if (text == NULL || text[0] == '\0') {
-        if (out_used_h != NULL) *out_used_h = 0.0f;
+        if (out_used_h != NULL) {
+            *out_used_h = 0.0f;
+        }
         return;
     }
     size_t len = strlen(text);
@@ -2085,19 +2453,29 @@ static void dlg_emit_wrapped_2lines(mzt_ui *ui, uint32_t elem, float x, float y,
         mzt_emit_text_raw(ui, elem, &b1, text, (uint32_t)l1, style_id, col, clip);
         const char *rem = mzt_arena_ellipsize(ui, text + l2, w, style_id);
         mzt_emit_text(ui, elem, &b2, rem, style_id, col, false, false, clip);
-        if (out_used_h != NULL) *out_used_h = line_h * 2.0f;
+        if (out_used_h != NULL) {
+            *out_used_h = line_h * 2.0f;
+        }
     } else {
         gishur_box b1 = {x, y, w, line_h, gishur_attach_idx_invalid(), 0U};
         mzt_emit_text(ui, elem, &b1, mzt_arena_ellipsize(ui, text, w, style_id), style_id, col, false, false, clip);
-        if (out_used_h != NULL) *out_used_h = line_h;
+        if (out_used_h != NULL) {
+            *out_used_h = line_h;
+        }
     }
 }
 
 static void dlg_combo_ensure_visible(mzt_dlg_combo_popup *c, int idx) {
-    if (c == NULL || c->count <= 0) return;
+    if (c == NULL || c->count <= 0) {
+        return;
+    }
     mzt_smooth_cancel(&c->smooth);
-    if (idx < 0) idx = 0;
-    if (idx >= c->count) idx = c->count - 1;
+    if (idx < 0) {
+        idx = 0;
+    }
+    if (idx >= c->count) {
+        idx = c->count - 1;
+    }
     double inner_h = (double)c->rect.height - 8.0;
     if (inner_h <= 1.0 || c->max_scroll <= 0.5) {
         c->scroll_y = 0.0;
@@ -2110,30 +2488,44 @@ static void dlg_combo_ensure_visible(mzt_dlg_combo_popup *c, int idx) {
     } else if (row_bot > c->scroll_y + inner_h) {
         c->scroll_y = row_bot - inner_h;
     }
-    if (c->scroll_y < 0.0) c->scroll_y = 0.0;
-    if (c->scroll_y > c->max_scroll) c->scroll_y = c->max_scroll;
+    if (c->scroll_y < 0.0) {
+        c->scroll_y = 0.0;
+    }
+    if (c->scroll_y > c->max_scroll) {
+        c->scroll_y = c->max_scroll;
+    }
 }
 
 static void dlg_emit_combo_popup(mzt_ui *ui, float vw, float vh) {
     mzt_dialog_state *d = &ui->dlg;
-    if (!d->combo.open || d->combo.count <= 0) return;
-    const mzt_theme *th = ui->theme;
+    if (!d->combo.open || d->combo.count <= 0) {
+        return;
+    }
+    const dlg_chrome_palette p = dlg_palette(ui->theme);
     const float row_h = 26.0f;
     const float pad_y = 4.0f;
     const float margin = 8.0f;
 
     float pop_w = d->combo.anchor.width;
-    if (pop_w < 132.0f) pop_w = 132.0f;
-    for (int i = 0; i < d->combo.count; ++i) {
-        float lw = mzt_measure_text_w(ui, d->combo.labels[i], STYLE_SMALL) + 38.0f;
-        if (lw > pop_w) pop_w = lw;
+    if (pop_w < 132.0f) {
+        pop_w = 132.0f;
     }
-    if (pop_w > vw - 2.0f * margin) pop_w = vw - 2.0f * margin;
+    for (int i = 0; i < d->combo.count; ++i) {
+        float lw = mzt_measure_text_w(ui, d->combo.labels[i], STYLE_SMALL) + 40.0f;
+        if (lw > pop_w) {
+            pop_w = lw;
+        }
+    }
+    if (pop_w > vw - 2.0f * margin) {
+        pop_w = vw - 2.0f * margin;
+    }
 
     float content_h = (float)d->combo.count * row_h;
     float desired_h = content_h + pad_y * 2.0f;
     float max_vp_h = vh - 2.0f * margin;
-    if (max_vp_h < row_h + pad_y * 2.0f) max_vp_h = row_h + pad_y * 2.0f;
+    if (max_vp_h < row_h + pad_y * 2.0f) {
+        max_vp_h = row_h + pad_y * 2.0f;
+    }
 
     float below_y = d->combo.anchor.y + d->combo.anchor.height + 3.0f;
     float avail_below = (vh - margin) - below_y;
@@ -2157,7 +2549,9 @@ static void dlg_emit_combo_popup(mzt_ui *ui, float vw, float vh) {
         pop_h = fminf(desired_h, max_vp_h);
         py = margin;
     }
-    if (py < margin) py = margin;
+    if (py < margin) {
+        py = margin;
+    }
     if (py + pop_h > vh - margin) {
         if (pop_h > vh - 2.0f * margin) {
             pop_h = vh - 2.0f * margin;
@@ -2168,62 +2562,85 @@ static void dlg_emit_combo_popup(mzt_ui *ui, float vw, float vh) {
     }
 
     float px = d->combo.anchor.x;
-    if (px + pop_w > vw - margin) px = vw - pop_w - margin;
-    if (px < margin) px = margin;
+    if (px + pop_w > vw - margin) {
+        px = vw - pop_w - margin;
+    }
+    if (px < margin) {
+        px = margin;
+    }
 
     float inner_h = pop_h - pad_y * 2.0f;
-    if (inner_h < row_h) inner_h = row_h;
+    if (inner_h < row_h) {
+        inner_h = row_h;
+    }
     double max_sc = (double)content_h > (double)inner_h + 0.5 ? ((double)content_h - (double)inner_h) : 0.0;
     d->combo.rect = (gishur_box){px, py, pop_w, pop_h, gishur_attach_idx_invalid(), 0U};
-    if (max_sc != d->combo.max_scroll) mzt_smooth_cancel(&d->combo.smooth);
+    if (max_sc != d->combo.max_scroll) {
+        mzt_smooth_cancel(&d->combo.smooth);
+    }
     d->combo.max_scroll = max_sc;
 
     if (d->combo.needs_initial_scroll) {
         d->combo.needs_initial_scroll = false;
         if (max_sc > 0.5) {
             double target = (double)d->combo.selected_idx * (double)row_h - (double)inner_h * 0.4;
-            if (target < 0.0) target = 0.0;
-            if (target > max_sc) target = max_sc;
+            if (target < 0.0) {
+                target = 0.0;
+            }
+            if (target > max_sc) {
+                target = max_sc;
+            }
             d->combo.scroll_y = target;
         } else {
             d->combo.scroll_y = 0.0;
         }
     }
-    if (d->combo.scroll_y < 0.0) d->combo.scroll_y = 0.0;
-    if (d->combo.scroll_y > max_sc) d->combo.scroll_y = max_sc;
+    if (d->combo.scroll_y < 0.0) {
+        d->combo.scroll_y = 0.0;
+    }
+    if (d->combo.scroll_y > max_sc) {
+        d->combo.scroll_y = max_sc;
+    }
 
-    mzt_emit_shadow(ui, ID_DLG_COMBO_POPUP, &d->combo.rect, 5.0f, 14.0f, 4.0f, th->shadow_soft, 0U);
-    mzt_emit_fill(ui, ID_DLG_COMBO_POPUP, &d->combo.rect, 5.0f, th->popup_bg, 0U);
-    mzt_emit_border(ui, ID_DLG_COMBO_POPUP, &d->combo.rect, 5.0f, 1.0f, th->accent, 0U);
+    mzt_emit_shadow(ui, ID_DLG_COMBO_POPUP, &d->combo.rect, 8.0f, 18.0f, 6.0f, p.shadow_ambient, 0U);
+    mzt_emit_shadow(ui, ID_DLG_COMBO_POPUP, &d->combo.rect, 8.0f, 6.0f, 2.0f, p.shadow_contact, 0U);
+    mzt_emit_fill(ui, ID_DLG_COMBO_POPUP, &d->combo.rect, 8.0f, p.paper_bg, 0U);
+    mzt_emit_border(ui, ID_DLG_COMBO_POPUP, &d->combo.rect, 8.0f, 1.0f, p.line, 0U);
 
     gishur_box list_vp = {px + 1.0f, py + pad_y, pop_w - 2.0f, inner_h, gishur_attach_idx_invalid(), 0U};
     uint16_t pclip = mzt_push_clip(ui, &list_vp);
     float sb_reserve = (max_sc > 0.5) ? 10.0f : 0.0f;
     float row_w = pop_w - 8.0f - sb_reserve;
-    if (row_w < 40.0f) row_w = 40.0f;
+    if (row_w < 40.0f) {
+        row_w = 40.0f;
+    }
 
     for (int i = 0; i < d->combo.count; ++i) {
         float ry = py + pad_y + (float)i * row_h - (float)d->combo.scroll_y;
-        if (ry + row_h < list_vp.y - 1.0f) continue;
-        if (ry > list_vp.y + list_vp.height + 1.0f) break;
+        if (ry + row_h < list_vp.y - 1.0f) {
+            continue;
+        }
+        if (ry > list_vp.y + list_vp.height + 1.0f) {
+            break;
+        }
         gishur_box rb = {px + 4.0f, ry, row_w, row_h, gishur_attach_idx_invalid(), 0U};
         bool ptr_in = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &list_vp) &&
                       mzt_point_in_box(ui->mouse_x, ui->mouse_y, &rb);
         bool hov = (d->combo.hover_idx == i) || ptr_in;
         bool sel = (d->combo.selected_idx == i);
         if (hov) {
-            mzt_emit_fill(ui, ID_DLG_COMBO_POPUP, &rb, 4.0f, th->accent, pclip);
+            mzt_emit_fill(ui, ID_DLG_COMBO_POPUP, &rb, 5.0f, p.picked_bg, pclip);
         } else if (sel) {
-            mzt_emit_fill(ui, ID_DLG_COMBO_POPUP, &rb, 4.0f, th->row_selected, pclip);
+            mzt_emit_fill(ui, ID_DLG_COMBO_POPUP, &rb, 5.0f, p.pick_light_bg, pclip);
         }
         if (sel) {
-            mzt_emit_fill_xywh(ui, ID_DLG_COMBO_POPUP, rb.x + 7.0f, floorf(rb.y + (row_h - 5.0f) * 0.5f),
-                               5.0f, 5.0f, 2.5f, hov ? th->text_on_accent : th->accent, pclip);
+            mzt_emit_image_xywh(ui, ID_DLG_COMBO_POPUP, MZT_IMG_CHECK,
+                                rb.x + 6.0f, floorf(rb.y + (row_h - 11.0f) * 0.5f),
+                                11.0f, 11.0f, 0.0f, p.accent_ink, pclip);
         }
-        gishur_box tb = {rb.x + 18.0f, rb.y, rb.width - 22.0f, rb.height, gishur_attach_idx_invalid(), 0U};
+        gishur_box tb = {rb.x + 22.0f, rb.y, rb.width - 26.0f, rb.height, gishur_attach_idx_invalid(), 0U};
         mzt_emit_text(ui, ID_DLG_COMBO_POPUP, &tb, mzt_arena_ellipsize(ui, d->combo.labels[i], tb.width, STYLE_SMALL),
-                      sel ? STYLE_SMALL_BOLD : STYLE_SMALL,
-                      hov ? th->text_on_accent : th->text_primary, false, false, pclip);
+                      sel ? STYLE_SMALL_SEMIBOLD : STYLE_SMALL, p.ink, false, false, pclip);
     }
 
     if (max_sc > 0.5) {
@@ -2231,6 +2648,135 @@ static void dlg_emit_combo_popup(mzt_ui *ui, float vw, float vh) {
                                       max_sc, (double)list_vp.height, ID_DLG_COMBO_POPUP, pclip, true);
     }
 }
+
+typedef struct dlg_footer_bar {
+    float left_x;
+    float right_x;
+    float y;
+    float h;
+    float gap;
+    uint16_t clip;
+} dlg_footer_bar;
+
+typedef struct dlg_footer_item {
+    const char *label;
+    float min_w;
+    dlg_btn_tone tone;
+    bool active;
+    bool enabled;
+    int action_id;
+    int index;
+    int aux;
+} dlg_footer_item;
+
+static float dlg_footer_measure_w(mzt_ui *ui, const char *label, float min_w) {
+    float w = mzt_measure_text_w(ui, label != NULL ? label : "", STYLE_SMALL_MEDIUM) + 24.0f;
+    return w > min_w ? ceilf(w) : min_w;
+}
+
+static void dlg_footer_emit_left_items(mzt_ui *ui, dlg_footer_bar *fb, uint32_t *elem,
+                                       const dlg_footer_item *items, size_t count, float right_reserve) {
+    if (count == 0U) {
+        return;
+    }
+    float widths[8] = {0};
+    if (count > 8U) {
+        count = 8U;
+    }
+    float total_w = 0.0f;
+    for (size_t i = 0U; i < count; ++i) {
+        widths[i] = dlg_footer_measure_w(ui, items[i].label, items[i].min_w);
+        total_w += widths[i];
+    }
+    const float limit_x = fb->right_x - right_reserve;
+    const float gaps = (count > 1U) ? (float)(count - 1U) * fb->gap : 0.0f;
+    const float avail = limit_x - fb->left_x - gaps;
+    if (avail <= 24.0f) {
+        return;
+    }
+    if (total_w > avail) {
+        const float scale = avail / total_w;
+        for (size_t i = 0U; i < count; ++i) {
+            widths[i] = floorf(widths[i] * scale);
+            if (widths[i] < 24.0f) {
+                widths[i] = 24.0f;
+            }
+        }
+    }
+    for (size_t i = 0U; i < count; ++i) {
+        float w = widths[i];
+        if (fb->left_x + w > limit_x) {
+            w = limit_x - fb->left_x;
+        }
+        if (w < 16.0f) {
+            break;
+        }
+        gishur_box box = {fb->left_x, fb->y, w, fb->h, gishur_attach_idx_invalid(), 0U};
+        dlg_emit_btn_tone(ui, (*elem)++, &box, items[i].label, items[i].tone, items[i].active,
+                          items[i].enabled, fb->clip, items[i].action_id, items[i].index, items[i].aux, false);
+        fb->left_x += w + fb->gap;
+    }
+}
+
+static void dlg_footer_emit_close_right(mzt_ui *ui, dlg_footer_bar *fb, uint32_t *elem,
+                                        const char *label, dlg_btn_tone tone) {
+    const float avail = fb->right_x - fb->left_x;
+    float w = dlg_footer_measure_w(ui, label, 74.0f);
+    if (w > avail && avail > 16.0f) {
+        w = avail;
+    }
+    gishur_box box = {fb->right_x - w, fb->y, w, fb->h, gishur_attach_idx_invalid(), 0U};
+    dlg_emit_close_btn_tone(ui, (*elem)++, &box, label, tone, fb->clip);
+    fb->right_x = box.x - fb->gap;
+}
+
+static void dlg_footer_emit_btn_right(mzt_ui *ui, dlg_footer_bar *fb, uint32_t *elem,
+                                      const char *label, float min_w, dlg_btn_tone tone,
+                                      bool enabled, int action_id, int index, int aux) {
+    const float avail = fb->right_x - fb->left_x;
+    if (avail < 20.0f) {
+        return;
+    }
+    float w = dlg_footer_measure_w(ui, label, min_w);
+    if (w > avail) {
+        w = avail;
+    }
+    gishur_box box = {fb->right_x - w, fb->y, w, fb->h, gishur_attach_idx_invalid(), 0U};
+    dlg_emit_btn_tone(ui, (*elem)++, &box, label, tone, false, enabled, fb->clip, action_id, index, aux, false);
+    fb->right_x = box.x - fb->gap;
+}
+
+static void dlg_footer_emit_pair_right(mzt_ui *ui, dlg_footer_bar *fb, uint32_t *elem,
+                                       const char *cancel_label, dlg_btn_tone cancel_tone,
+                                       const char *primary_label, dlg_btn_tone primary_tone,
+                                       bool primary_enabled, int action_id, int index, int aux) {
+    float pw = dlg_footer_measure_w(ui, primary_label, 78.0f);
+    float cw = dlg_footer_measure_w(ui, cancel_label, 74.0f);
+    const float avail = fb->right_x - fb->left_x;
+    if (pw + cw + fb->gap > avail && avail > fb->gap + 32.0f) {
+        const float scale = (avail - fb->gap) / (pw + cw);
+        pw = floorf(pw * scale);
+        cw = floorf(cw * scale);
+    }
+    gishur_box pbox = {fb->right_x - pw, fb->y, pw, fb->h, gishur_attach_idx_invalid(), 0U};
+    gishur_box cbox = {pbox.x - fb->gap - cw, fb->y, cw, fb->h, gishur_attach_idx_invalid(), 0U};
+    if (cbox.x < fb->left_x) {
+        const float shift = fb->left_x - cbox.x;
+        cbox.x = fb->left_x;
+        if (cbox.width > shift + 16.0f) {
+            cbox.width -= shift;
+        }
+    }
+    dlg_emit_close_btn_tone(ui, (*elem)++, &cbox, cancel_label, cancel_tone, fb->clip);
+    dlg_emit_btn_tone(ui, (*elem)++, &pbox, primary_label, primary_tone, false, primary_enabled,
+                      fb->clip, action_id, index, aux, false);
+    fb->right_x = cbox.x - fb->gap;
+}
+
+/* Route dialog-body checkbox and button helpers to Classic modal primitives in this TU only. */
+#define mzt_emit_adwaita_checkbox_row_ex dlg_emit_checkbox_row_ex
+#define mzt_emit_adwaita_checkbox_row dlg_emit_checkbox_row
+#define mzt_emit_kv_button_ex dlg_compat_kv_button_ex
 
 static bool dlg_str_contains_ci(const char *hay, const char *needle) {
     if (needle == NULL || needle[0] == '\0') return true;
@@ -2676,9 +3222,12 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         dlg_sync_drafts_from_ipc(d, ipc);
     }
 
+    const dlg_chrome_palette pal = dlg_palette(th);
+    const float card_r = 12.0f;
+
     /* Scrim backdrop */
     gishur_box scrim = {0.0f, 0.0f, vw, vh, gishur_attach_idx_invalid(), 0U};
-    mzt_emit_fill(ui, ID_DLG_SCRIM, &scrim, 0.0f, MZT_RGBA(0, 0, 0, 92), 0U);
+    mzt_emit_fill(ui, ID_DLG_SCRIM, &scrim, 0.0f, pal.scrim, 0U);
 
     /* Content-driven modal dimensions clamped strictly inside viewport */
     float want_w = 600.0f, want_h = 440.0f;
@@ -2687,34 +3236,55 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     float max_h = vh > 48.0f ? (vh - 36.0f) : vh;
     float cw = want_w < max_w ? want_w : max_w;
     float ch = want_h < max_h ? want_h : max_h;
-    if (cw < 300.0f) cw = vw > 300.0f ? 300.0f : vw;
-    if (ch < 168.0f) ch = vh > 168.0f ? 168.0f : vh;
+    if (cw < 300.0f) {
+        cw = vw > 300.0f ? 300.0f : vw;
+    }
+    if (ch < 168.0f) {
+        ch = vh > 168.0f ? 168.0f : vh;
+    }
     float cx = floorf((vw - cw) * 0.5f);
     float cy = floorf((vh - ch) * 0.5f);
-    if (cx < 0.0f) cx = 0.0f;
-    if (cy < 0.0f) cy = 0.0f;
+    if (cx < 0.0f) {
+        cx = 0.0f;
+    }
+    if (cy < 0.0f) {
+        cy = 0.0f;
+    }
 
     d->card_rect = (gishur_box){cx, cy, cw, ch, gishur_attach_idx_invalid(), 0U};
-    mzt_emit_shadow(ui, ID_DLG_CARD, &d->card_rect, 8.0f, 18.0f, 6.0f, MZT_RGBA(0, 0, 0, 88), 0U);
-    mzt_emit_fill(ui, ID_DLG_CARD, &d->card_rect, 8.0f, th->window_base, 0U);
-    mzt_emit_border(ui, ID_DLG_CARD, &d->card_rect, 8.0f, 1.0f, th->hairline_dark, 0U);
+    mzt_emit_shadow(ui, ID_DLG_CARD, &d->card_rect, card_r, 28.0f, 10.0f, pal.shadow_ambient, 0U);
+    mzt_emit_shadow(ui, ID_DLG_CARD, &d->card_rect, card_r, 8.0f, 2.0f, pal.shadow_contact, 0U);
+    mzt_emit_fill(ui, ID_DLG_CARD, &d->card_rect, card_r, pal.sheet_bg, 0U);
 
-    /* Clean header (40px, title only; footer owns consistent OK/Cancel or Close) */
+    /* Clean header (40px, title + circular close affordance; scroll hairline when scrolled) */
     const float hdr_h = 40.0f;
     const float ftr_h = 44.0f;
-    gishur_box hdr_box = {cx, cy, cw, hdr_h, gishur_attach_idx_invalid(), 0U};
-    mzt_emit_fill(ui, ID_DLG_HDR, &hdr_box, 8.0f, th->window_base, 0U);
-    mzt_emit_fill_xywh(ui, ID_DLG_HDR, cx, cy + hdr_h - 1.0f, cw, 1.0f, 0.0f, th->hairline_dark, 0U);
-    gishur_box title_box = {cx + 16.0f, cy + 6.0f, cw - 32.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
+    const float close_sz = 24.0f;
+    gishur_box close_box = {
+        cx + cw - 14.0f - close_sz,
+        cy + floorf((hdr_h - close_sz) * 0.5f),
+        close_sz,
+        close_sz,
+        gishur_attach_idx_invalid(),
+        0U,
+    };
+    dlg_emit_header_close_btn(ui, &close_box);
+    const float title_w = (close_box.x - (cx + 16.0f) - 10.0f) > 24.0f
+        ? (close_box.x - (cx + 16.0f) - 10.0f) : 24.0f;
+    gishur_box title_box = {cx + 16.0f, cy + 6.0f, title_w, 28.0f, gishur_attach_idx_invalid(), 0U};
     const char *dialog_title = d->editor_remote ? mzt_dialog_title(MZT_DLG_REMOTE_PUSH)
         : d->active == MZT_DLG_PLAYLIST_ADD && d->pl_edit_match ? "Edit Match"
         : d->active == MZT_DLG_PLAYLIST_ACTION
             ? dlg_playlist_action_title(d->pl_action, d->pl_item_id > 0 || d->pl_occurrence[0])
             : mzt_dialog_title(d->active);
-    if (d->active == MZT_DLG_CONFIRM_ACTION && d->confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER)
+    if (d->active == MZT_DLG_CONFIRM_ACTION && d->confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER) {
         dialog_title = "Remove scrobbler";
-    mzt_emit_text(ui, ID_DLG_HDR, &title_box, dialog_title,
-                  STYLE_HEADING, th->text_primary, false, false, 0U);
+    }
+    mzt_emit_text(ui, ID_DLG_HDR, &title_box, mzt_arena_ellipsize(ui, dialog_title, title_w, STYLE_HEADING),
+                  STYLE_HEADING, pal.ink, false, false, 0U);
+    if (d->scroll_y > 0.5) {
+        mzt_emit_fill_xywh(ui, ID_DLG_HDR, cx + 1.0f, cy + hdr_h - 1.0f, cw - 2.0f, 1.0f, 0.0f, pal.faint, 0U);
+    }
 
     /* Scrollable clipped body */
     float bx = cx + 14.0f;
@@ -5421,176 +5991,184 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
                                       ID_DLG_BODY, 0U, true);
     }
 
-    /* Consistent Footer Bar */
-    mzt_emit_fill(ui, ID_DLG_FOOTER, &ftr_box, 8.0f, th->window_base, 0U);
-    mzt_emit_fill_xywh(ui, ID_DLG_FOOTER, ftr_box.x, ftr_box.y, ftr_box.width, 1.0f, 0.0f, th->hairline_dark, 0U);
+    /* Consistent Footer Bar (chrome fill, crisp top rule, outer card rim drawn last) */
+    mzt_emit_fill(ui, ID_DLG_FOOTER, &ftr_box, card_r, pal.chrome_bg, 0U);
+    mzt_emit_fill_xywh(ui, ID_DLG_FOOTER, ftr_box.x, ftr_box.y, ftr_box.width, card_r, 0.0f, pal.chrome_bg, 0U);
+    mzt_emit_fill_xywh(ui, ID_DLG_FOOTER, ftr_box.x + 1.0f, ftr_box.y, ftr_box.width - 2.0f, 1.0f, 0.0f, pal.line, 0U);
+    mzt_emit_border(ui, ID_DLG_CARD, &d->card_rect, card_r, 1.0f, pal.sheet_border, 0U);
 
-    float lx = ftr_box.x + 14.0f;
-    float rx = ftr_box.x + ftr_box.width - 14.0f;
-    float fy = ftr_box.y + 8.0f;
-    const float fh = 28.0f;
+    gishur_box ftr_inner = {
+        ftr_box.x + 12.0f,
+        ftr_box.y + 2.0f,
+        ftr_box.width > 24.0f ? (ftr_box.width - 24.0f) : ftr_box.width,
+        ftr_box.height - 4.0f,
+        gishur_attach_idx_invalid(),
+        0U,
+    };
+    dlg_footer_bar fb = {
+        .left_x = ftr_box.x + 14.0f,
+        .right_x = ftr_box.x + ftr_box.width - 14.0f,
+        .y = ftr_box.y + 8.0f,
+        .h = 28.0f,
+        .gap = 8.0f,
+        .clip = mzt_push_clip(ui, &ftr_inner),
+    };
+    const float close_reserve = dlg_footer_measure_w(ui, "Close", 74.0f) + fb.gap;
 
     switch (d->active) {
     case MZT_DLG_MPD_CONFIG: {
         const mzt_json *mpd = workflow_data(ipc, MZT_WORKFLOW_MPD);
-        gishur_box refresh = playlist_box(lx, fy, 80.0f, fh);
-        gishur_box save = playlist_box(lx + 88.0f, fy, 80.0f, fh);
-        gishur_box run = playlist_box(lx + 176.0f, fy, 140.0f, fh);
-        gishur_box close = playlist_box(rx - 76.0f, fy, 76.0f, fh);
-        dlg_emit_btn(ui, elem++, &refresh, "Refresh", false, false, 0U, DACT_MPD_APPLY, 2, 0, false);
-        dlg_emit_btn_ex(ui, elem++, &save, "Save", false, false, mpd != NULL, 0U, DACT_MPD_APPLY, 0, 0, false);
         const bool running = mzt_json_bool(mzt_json_get(mpd, "running"), false);
-        dlg_emit_btn_ex(ui, elem++, &run, running ? "Importing..." : "Import metadata", true, false,
-                        mpd != NULL && !running, 0U, DACT_MPD_APPLY, 1, 0, false);
-        dlg_emit_close_btn(ui, elem++, &close, "Close");
+        const dlg_footer_item left[] = {
+            {"Refresh", 76.0f, DLG_BTN_QUIET, false, true, DACT_MPD_APPLY, 2, 0},
+            {"Save", 74.0f, DLG_BTN_SECONDARY, false, mpd != NULL, DACT_MPD_APPLY, 0, 0},
+            {running ? "Importing..." : "Import metadata", 132.0f, DLG_BTN_PRIMARY, false,
+             mpd != NULL && !running, DACT_MPD_APPLY, 1, 0},
+        };
+        dlg_footer_emit_left_items(ui, &fb, &elem, left, 3U, close_reserve);
+        dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
         break;
     }
     case MZT_DLG_CONFIRM_ACTION: {
-        gishur_box cancel = playlist_box(rx - 178.0f, fy, 82.0f, fh);
-        gishur_box yes = playlist_box(rx - 90.0f, fy, 90.0f, fh);
         if (d->confirm_action == MZT_CONFIRM_REMOVE_SCROBBLER) {
-            mzt_emit_kv_button(ui, elem++, &cancel, "Cancel", !d->confirm_remove_selected, false,
-                               mzt_point_in_box(ui->mouse_x, ui->mouse_y, &cancel), 0U);
-            (void)dlg_hits_push(d, MZT_DHIT_CLOSE, &cancel, DACT_NONE, 0, 0,
-                    "Cancel", false, true);
-            dlg_emit_btn(ui, elem++, &yes, "Remove", d->confirm_remove_selected, false, 0U,
-                         DACT_CONFIRM_ACTION, 0, 0, false);
+            dlg_footer_emit_pair_right(ui, &fb, &elem,
+                                       "Cancel", d->confirm_remove_selected ? DLG_BTN_SECONDARY : DLG_BTN_PRIMARY,
+                                       "Remove", d->confirm_remove_selected ? DLG_BTN_DESTRUCTIVE : DLG_BTN_DESTRUCTIVE_QUIET,
+                                       true, DACT_CONFIRM_ACTION, 0, 0);
         } else {
-            dlg_emit_close_btn(ui, elem++, &cancel, "Cancel");
-            dlg_emit_btn(ui, elem++, &yes, "Confirm", true, false, 0U, DACT_CONFIRM_ACTION, 0, 0, false);
+            dlg_footer_emit_pair_right(ui, &fb, &elem,
+                                       "Cancel", DLG_BTN_SECONDARY,
+                                       "Confirm", DLG_BTN_DESTRUCTIVE,
+                                       true, DACT_CONFIRM_ACTION, 0, 0);
         }
         break;
     }
     case MZT_DLG_SAVED_QUEUE_CHOOSER: {
         const bool selected = d->workflow_key[0] && workflow_button_ready(ipc);
-        gishur_box restore = playlist_box(lx, fy, 78.0f, fh);
-        gishur_box merge = playlist_box(lx + 84.0f, fy, 130.0f, fh);
-        gishur_box remove = playlist_box(lx + 220.0f, fy, 112.0f, fh);
-        gishur_box cancel = playlist_box(rx - 76.0f, fy, 76.0f, fh);
-        dlg_emit_btn_ex(ui, elem++, &restore, "Restore", true, false, selected && !d->snapshot_delete,
-                        0U, DACT_SNAPSHOT_ACTION, 0, 0, false);
-        dlg_emit_btn_ex(ui, elem++, &merge, "Merge (play next)", false, false, selected && !d->snapshot_delete,
-                        0U, DACT_SNAPSHOT_ACTION, 1, 0, false);
-        dlg_emit_btn_ex(ui, elem++, &remove, d->snapshot_delete ? "Confirm delete" : "Delete...",
-                        false, false, selected, 0U, DACT_SNAPSHOT_ACTION, 2, 0, false);
-        dlg_emit_close_btn(ui, elem++, &cancel, "Close");
+        const dlg_footer_item left[] = {
+            {"Restore", 78.0f, DLG_BTN_PRIMARY, false, selected && !d->snapshot_delete, DACT_SNAPSHOT_ACTION, 0, 0},
+            {"Merge (play next)", 128.0f, DLG_BTN_SECONDARY, false, selected && !d->snapshot_delete,
+             DACT_SNAPSHOT_ACTION, 1, 0},
+            {d->snapshot_delete ? "Confirm delete" : "Delete...", 108.0f,
+             d->snapshot_delete ? DLG_BTN_DESTRUCTIVE : DLG_BTN_DESTRUCTIVE_QUIET,
+             false, selected, DACT_SNAPSHOT_ACTION, 2, 0},
+        };
+        dlg_footer_emit_left_items(ui, &fb, &elem, left, 3U, close_reserve);
+        dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
         break;
     }
     case MZT_DLG_RATING_REVIEW:
     case MZT_DLG_DUPLICATE_COPIES: {
         const mzt_json *review = workflow_data(ipc, MZT_WORKFLOW_RATING_REVIEW);
-        gishur_box refresh = playlist_box(lx, fy, 86.0f, fh);
-        gishur_box older = playlist_box(lx + 92.0f, fy, 96.0f, fh);
-        gishur_box recent = playlist_box(lx + 194.0f, fy, 108.0f, fh);
-        gishur_box close = playlist_box(rx - 76.0f, fy, 76.0f, fh);
-        dlg_emit_btn_ex(ui, elem++, &refresh, "Refresh", false, false, workflow_button_ready(ipc),
-                        0U, DACT_WORKFLOW_REFRESH, 0, 0, false);
+        dlg_footer_item left[3] = {
+            {"Refresh", 78.0f, DLG_BTN_QUIET, false, workflow_button_ready(ipc), DACT_WORKFLOW_REFRESH, 0, 0},
+        };
+        size_t lcount = 1U;
         if (d->active == MZT_DLG_RATING_REVIEW) {
             if (mzt_json_len(mzt_json_get(review, "items")) >= 32U &&
                 !d->workflow_path[0] && !d->workflow_recording[0]) {
-                dlg_emit_btn(ui, elem++, &older, "Older items", false, false, 0U, DACT_REVIEW_OLDER, 0, 0, false);
+                left[lcount++] = (dlg_footer_item){
+                    "Older items", 94.0f, DLG_BTN_SECONDARY, false, true, DACT_REVIEW_OLDER, 0, 0,
+                };
             }
             if (d->review_before || d->workflow_path[0] || d->workflow_recording[0]) {
-                dlg_emit_btn(ui, elem++, &recent, "Pending writes", false, false, 0U, DACT_REVIEW_OLDER, 0, 1, false);
+                left[lcount++] = (dlg_footer_item){
+                    "Pending writes", 106.0f, DLG_BTN_SECONDARY, false, true, DACT_REVIEW_OLDER, 0, 1,
+                };
             }
         }
-        dlg_emit_close_btn(ui, elem++, &close, "Close");
+        dlg_footer_emit_left_items(ui, &fb, &elem, left, lcount, close_reserve);
+        dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
         break;
     }
-    case MZT_DLG_PLAYBACK_PROFILE: {
-        gishur_box bcan = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcan, "Cancel");
-        rx -= 84.0f;
-        gishur_box bok = {rx - 74.0f, fy, 74.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &bok, "OK", true, false, 0U, DACT_AUDIO_APPLY, 0, 0, false);
+    case MZT_DLG_PLAYBACK_PROFILE:
+        dlg_footer_emit_pair_right(ui, &fb, &elem, "Cancel", DLG_BTN_SECONDARY,
+                                   "OK", DLG_BTN_PRIMARY, true, DACT_AUDIO_APPLY, 0, 0);
         break;
-    }
     case MZT_DLG_STOP_AFTER: {
-        gishur_box bcan = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcan, "Cancel");
-        rx -= 84.0f;
-        gishur_box bok = {rx - 74.0f, fy, 74.0f, fh, gishur_attach_idx_invalid(), 0U};
-        const bool valid = d->stop_after_mode_idx == 0 ? ipc && ipc->stop_after_active
-            : !stop_limit(d->stop_after_mode_idx) || stop_value(d) > 0;
-        dlg_emit_btn_ex(ui, elem++, &bok, "OK", true, false, valid, 0U, DACT_STOP_OK, 0, 0, false);
-        rx -= 74.0f;
+        const bool valid = d->stop_after_mode_idx == 0 ? (ipc != NULL && ipc->stop_after_active)
+            : (!stop_limit(d->stop_after_mode_idx) || stop_value(d) > 0);
+        dlg_footer_emit_pair_right(ui, &fb, &elem, "Cancel", DLG_BTN_SECONDARY,
+                                   "OK", DLG_BTN_PRIMARY, valid, DACT_STOP_OK, 0, 0);
         break;
     }
     case MZT_DLG_PLAYBACK_RESUME: {
+        const float pair_res = dlg_footer_measure_w(ui, "Cancel", 74.0f)
+            + dlg_footer_measure_w(ui, "OK", 78.0f) + fb.gap * 2.0f;
         if (ipc != NULL && ipc->playback_resume.available) {
-            gishur_box bres = {lx, fy, 102.0f, fh, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_btn(ui, elem++, &bres, "Resume now", false, false, 0U, DACT_RESUME_APPLY, 0, 0, false);
+            const dlg_footer_item left[] = {
+                {"Resume now", 100.0f, DLG_BTN_SECONDARY, false, true, DACT_RESUME_APPLY, 0, 0},
+            };
+            dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, pair_res);
         }
-        gishur_box bcan = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcan, "Cancel");
-        rx -= 84.0f;
-        gishur_box bok = {rx - 74.0f, fy, 74.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &bok, "OK", true, false, 0U, DACT_RESUME_OK, 0, 0, false);
+        dlg_footer_emit_pair_right(ui, &fb, &elem, "Cancel", DLG_BTN_SECONDARY,
+                                   "OK", DLG_BTN_PRIMARY, true, DACT_RESUME_OK, 0, 0);
         break;
     }
     case MZT_DLG_PANEL_ORDER: {
-        gishur_box brst = {lx, fy, 72.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &brst, "Reset", false, false, 0U, DACT_PANEL_RESET, 0, 0, false);
-        gishur_box bcan = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcan, "Cancel");
-        rx -= 84.0f;
-        gishur_box bok = {rx - 74.0f, fy, 74.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &bok, "OK", true, false, 0U, DACT_PANEL_OK, 0, 0, false);
+        const float pair_res = dlg_footer_measure_w(ui, "Cancel", 74.0f)
+            + dlg_footer_measure_w(ui, "OK", 78.0f) + fb.gap * 2.0f;
+        const dlg_footer_item left[] = {
+            {"Reset", 70.0f, DLG_BTN_QUIET, false, true, DACT_PANEL_RESET, 0, 0},
+        };
+        dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, pair_res);
+        dlg_footer_emit_pair_right(ui, &fb, &elem, "Cancel", DLG_BTN_SECONDARY,
+                                   "OK", DLG_BTN_PRIMARY, true, DACT_PANEL_OK, 0, 0);
         break;
     }
     case MZT_DLG_COLUMN_OPTIONS: {
-        gishur_box brst = {lx, fy, 114.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &brst, "Reset defaults", false, false, 0U, DACT_COL_RESET, 0, 0, false);
-        gishur_box bcls = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcls, "Close");
+        const dlg_footer_item left[] = {
+            {"Reset defaults", 112.0f, DLG_BTN_QUIET, false, true, DACT_COL_RESET, 0, 0},
+        };
+        dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, close_reserve);
+        dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
         break;
     }
     case MZT_DLG_ARTWORK_CACHE: {
         bool can_clear_art = (ipc != NULL && (ipc->artwork_cache.entry_count > 0 || ipc->artwork_cache.disk_bytes > 0));
-        gishur_box bclr = {lx, fy, 102.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn_ex(ui, elem++, &bclr, "Clear Cache", false, false, can_clear_art, 0U, DACT_ART_CLEAR, 0, 0, false);
-        gishur_box bcan = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcan, "Cancel");
-        rx -= 84.0f;
-        gishur_box bok = {rx - 74.0f, fy, 74.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &bok, "OK", true, false, 0U, DACT_ART_BUDGET_SAVE, 0, 0, false);
+        const float pair_res = dlg_footer_measure_w(ui, "Cancel", 74.0f)
+            + dlg_footer_measure_w(ui, "OK", 78.0f) + fb.gap * 2.0f;
+        const dlg_footer_item left[] = {
+            {"Clear Cache", 100.0f, DLG_BTN_DESTRUCTIVE_QUIET, false, can_clear_art, DACT_ART_CLEAR, 0, 0},
+        };
+        dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, pair_res);
+        dlg_footer_emit_pair_right(ui, &fb, &elem, "Cancel", DLG_BTN_SECONDARY,
+                                   "OK", DLG_BTN_PRIMARY, true, DACT_ART_BUDGET_SAVE, 0, 0);
         break;
     }
     case MZT_DLG_KEYBINDINGS: {
         static const char *const KB_SCOPES[7] = {
             "Navigation", "Queue", "Library", "File explorer", "Search", "Playlists", "Global"
         };
-        const char *rst_lbl = mzt_arena_printf(ui, "Restore %s defaults", KB_SCOPES[d->kb_tab % 7]);
-        float rw_btn = mzt_measure_text_w(ui, rst_lbl, STYLE_SMALL) + 22.0f;
-        if (rw_btn < 156.0f) rw_btn = 156.0f;
-        gishur_box brst = {lx, fy, rw_btn, fh, gishur_attach_idx_invalid(), 0U};
-        if (d->kb_tab < MZT_KB_SCOPE_COUNT)
-            dlg_emit_btn(ui, elem++, &brst, rst_lbl, false, false, 0U, DACT_KB_RESET_ALL, 0, 0, false);
-        if (d->notice[0]) {
-            gishur_box msg = {lx + rw_btn + 8.0f, fy, rx - lx - rw_btn - 180.0f, fh, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, elem++, &msg, d->notice, STYLE_CAPTION, th->err_text, false, false, 0U);
+        const float pair_res = dlg_footer_measure_w(ui, "Cancel", 74.0f)
+            + dlg_footer_measure_w(ui, "Save", 78.0f) + fb.gap * 2.0f;
+        if (d->kb_tab < MZT_KB_SCOPE_COUNT) {
+            const char *rst_lbl = mzt_arena_printf(ui, "Restore %s defaults", KB_SCOPES[d->kb_tab % 7]);
+            const dlg_footer_item left[] = {
+                {rst_lbl, 152.0f, DLG_BTN_QUIET, false, true, DACT_KB_RESET_ALL, 0, 0},
+            };
+            dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, pair_res);
         }
-
-        gishur_box bcan = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcan, "Cancel");
-        rx -= 84.0f;
-        gishur_box bsav = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn_ex(ui, elem++, &bsav, "Save", true, false, !d->kb_capturing && d->kb_conflict_idx < 0,
-                        0U, DACT_KB_SAVE, 0, 0, false);
+        dlg_footer_emit_pair_right(ui, &fb, &elem, "Cancel", DLG_BTN_SECONDARY,
+                                   "Save", DLG_BTN_PRIMARY, !d->kb_capturing && d->kb_conflict_idx < 0,
+                                   DACT_KB_SAVE, 0, 0);
+        if (d->notice[0] != '\0' && fb.right_x - fb.left_x > 48.0f) {
+            const float mw = fb.right_x - fb.left_x;
+            gishur_box msg = {fb.left_x, fb.y, mw, fb.h, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text(ui, elem++, &msg, mzt_arena_ellipsize(ui, d->notice, mw, STYLE_CAPTION),
+                          STYLE_CAPTION, pal.err_ink, false, false, fb.clip);
+        }
         break;
     }
     case MZT_DLG_SOURCE_DIRS: {
         if (d->src_tab == 1) {
-            gishur_box brst = {lx, fy, 116.0f, fh, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_btn(ui, elem++, &brst, "Reset defaults", false, false, 0U,
-                         DACT_SRC_EXCL_RESET, 0, 0, false);
-            gishur_box bcls = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_close_btn(ui, elem++, &bcls, "Close");
+            const dlg_footer_item left[] = {
+                {"Reset defaults", 112.0f, DLG_BTN_QUIET, false, true, DACT_SRC_EXCL_RESET, 0, 0},
+            };
+            dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, close_reserve);
+            dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
             break;
         }
-        gishur_box badd = {lx, fy, 68.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &badd, "Add...", false, d->src_add_open, 0U, DACT_SRC_TOGGLE_ADD, 0, 0, false);
-        lx += 74.0f;
         bool has_sel_root = (ipc != NULL && !ipc->scan_running && ipc->lib_root_count > 0U &&
                              d->src_selected_idx >= 0 && (size_t)d->src_selected_idx < ipc->lib_root_count);
         bool any_scan_enabled = false;
@@ -5602,215 +6180,217 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
                 }
             }
         }
-        gishur_box brm = {lx, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn_ex(ui, elem++, &brm, "Remove", false, false,
-                        has_sel_root, 0U, DACT_SRC_REMOVE, d->src_selected_idx, 0, false);
-        lx += 82.0f;
-        gishur_box bsc1 = {lx, fy, 108.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn_ex(ui, elem++, &bsc1, "Scan Selected", false, false,
-                        has_sel_root, 0U, DACT_SRC_SCAN, 0, 0, false);
-        lx += 114.0f;
         bool scan_paused = (ipc != NULL && !ipc->scan_running &&
                             ipc->scan_fill_paused && ipc->scan_pending_fill_count > 0);
+        dlg_footer_item left[5] = {
+            {"Add...", 68.0f, DLG_BTN_SECONDARY, d->src_add_open, true, DACT_SRC_TOGGLE_ADD, 0, 0},
+            {"Remove", 74.0f, DLG_BTN_SECONDARY, false, has_sel_root, DACT_SRC_REMOVE, d->src_selected_idx, 0},
+            {"Scan Selected", 106.0f, DLG_BTN_SECONDARY, false, has_sel_root, DACT_SRC_SCAN, 0, 0},
+        };
+        size_t lcount = 3U;
         if (ipc != NULL && ipc->scan_running) {
-            gishur_box bsc2 = {lx, fy, 104.0f, fh, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_btn(ui, elem++, &bsc2, "Cancel Scan", false, false, 0U, DACT_SRC_CANCEL_SCAN, 0, 0, false);
+            left[lcount++] = (dlg_footer_item){
+                "Cancel Scan", 100.0f, DLG_BTN_SECONDARY, false, true, DACT_SRC_CANCEL_SCAN, 0, 0,
+            };
         } else if (scan_paused) {
-            gishur_box bres = {lx, fy, 100.0f, fh, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_btn(ui, elem++, &bres, "Resume Fill", true, false, 0U, DACT_SRC_RESUME_FILL, 0, 0, false);
-            lx += 106.0f;
-            gishur_box bdis = {lx, fy, 124.0f, fh, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_btn(ui, elem++, &bdis, "Discard Pending", false, false, 0U, DACT_SRC_DISCARD_FILL, 0, 0, false);
+            left[lcount++] = (dlg_footer_item){
+                "Resume Fill", 98.0f, DLG_BTN_PRIMARY, false, true, DACT_SRC_RESUME_FILL, 0, 0,
+            };
+            left[lcount++] = (dlg_footer_item){
+                "Discard Pending", 118.0f, DLG_BTN_SECONDARY, false, true, DACT_SRC_DISCARD_FILL, 0, 0,
+            };
         } else {
-            gishur_box bsc2 = {lx, fy, 108.0f, fh, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_btn_ex(ui, elem++, &bsc2, "Scan Enabled", false, false,
-                            ipc != NULL && ipc->lib_root_count > 0U && any_scan_enabled,
-                            0U, DACT_SRC_FORCE_RESCAN, 0, 0, false);
+            left[lcount++] = (dlg_footer_item){
+                "Scan Enabled", 104.0f, DLG_BTN_SECONDARY, false,
+                ipc != NULL && ipc->lib_root_count > 0U && any_scan_enabled, DACT_SRC_FORCE_RESCAN, 0, 0,
+            };
         }
-        gishur_box bcls = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcls, "Close");
+        fb.gap = 6.0f;
+        dlg_footer_emit_left_items(ui, &fb, &elem, left, lcount, close_reserve);
+        dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
         break;
     }
     case MZT_DLG_GENRE_CURATION: {
-        gishur_box note = {lx, fy + 4.0f, 300.0f, 20.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, ID_DLG_FOOTER, &note, "Changes apply to the next radio session.", STYLE_CAPTION, th->text_secondary, false, false, 0U);
-        gishur_box bcls = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcls, "Close");
-        rx -= 84.0f;
-        gishur_box brst = {rx - 74.0f, fy, 74.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &brst, "Reset", false, false, 0U, DACT_GENRE_RESET, 0, 0, false);
+        dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
+        dlg_footer_emit_btn_right(ui, &fb, &elem, "Reset", 72.0f, DLG_BTN_QUIET, true,
+                                  DACT_GENRE_RESET, 0, 0);
         if (d->genre_tab == 2) {
-            gishur_box hidden = {rx - 192.0f, fy, 110.0f, fh, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_btn_ex(ui, elem++, &hidden, "Hide/Show", false, false, d->selected_genre_idx >= 0,
-                            0U, DACT_GENRE_HIDE_TOGGLE, d->selected_genre_idx, 0, false);
+            dlg_footer_emit_btn_right(ui, &fb, &elem, "Hide/Show", 104.0f, DLG_BTN_SECONDARY,
+                                      d->selected_genre_idx >= 0, DACT_GENRE_HIDE_TOGGLE,
+                                      d->selected_genre_idx, 0);
+        }
+        const float note_w = fb.right_x - fb.left_x;
+        if (note_w > 60.0f) {
+            gishur_box note = {fb.left_x, fb.y + 4.0f, note_w, 20.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text(ui, ID_DLG_FOOTER, &note,
+                          mzt_arena_ellipsize(ui, "Changes apply to the next radio session.", note_w, STYLE_CAPTION),
+                          STYLE_CAPTION, pal.secondary_ink, false, false, fb.clip);
         }
         break;
     }
     case MZT_DLG_SCROBBLE_CREDS: {
-        gishur_box bref = {lx, fy, 114.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &bref, "Refresh status", false, false, 0U, DACT_SCROB_REFRESH, 0, 0, false);
-        gishur_box bcls = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcls, "Close");
+        const dlg_footer_item left[] = {
+            {"Refresh status", 110.0f, DLG_BTN_QUIET, false, true, DACT_SCROB_REFRESH, 0, 0},
+        };
+        dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, close_reserve);
+        dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
         break;
     }
-    case MZT_DLG_PLAYLIST_METADATA: {
-        gishur_box cancel = playlist_box(rx - 76.0f, fy, 76.0f, fh);
-        gishur_box ok = playlist_box(rx - 158.0f, fy, 74.0f, fh);
-        dlg_emit_close_btn(ui, elem++, &cancel, "Cancel");
-        dlg_emit_btn(ui, elem++, &ok, "OK", true, false, 0U, DACT_PL_METADATA_OK, 0, 0, false);
+    case MZT_DLG_PLAYLIST_METADATA:
+        dlg_footer_emit_pair_right(ui, &fb, &elem, "Cancel", DLG_BTN_SECONDARY,
+                                   "OK", DLG_BTN_PRIMARY, true, DACT_PL_METADATA_OK, 0, 0);
         break;
-    }
     case MZT_DLG_TRACK_INFO_CFG: {
-        gishur_box brst = {lx, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &brst, "Reset", false, false, 0U, DACT_TI_RESET, 0, 0, false);
-        gishur_box bcan = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcan, "Cancel");
-        rx -= 84.0f;
-        gishur_box bok = {rx - 74.0f, fy, 74.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &bok, "OK", true, false, 0U, DACT_TI_OK, 0, 0, false);
+        const float pair_res = dlg_footer_measure_w(ui, "Cancel", 74.0f)
+            + dlg_footer_measure_w(ui, "OK", 78.0f) + fb.gap * 2.0f;
+        const dlg_footer_item left[] = {
+            {"Reset", 72.0f, DLG_BTN_QUIET, false, true, DACT_TI_RESET, 0, 0},
+        };
+        dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, pair_res);
+        dlg_footer_emit_pair_right(ui, &fb, &elem, "Cancel", DLG_BTN_SECONDARY,
+                                   "OK", DLG_BTN_PRIMARY, true, DACT_TI_OK, 0, 0);
         break;
     }
-    case MZT_DLG_RANKING: {
-        gishur_box bcan = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcan, "Cancel");
-        rx -= 84.0f;
-        gishur_box bok = {rx - 74.0f, fy, 74.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn_ex(ui, elem++, &bok, "Save", true, false,
-                        d->ranking_draft_loaded && !d->ranking_save_pending,
-                        0U, DACT_RANK_APPLY, 0, 0, false);
+    case MZT_DLG_RANKING:
+        dlg_footer_emit_pair_right(ui, &fb, &elem, "Cancel", DLG_BTN_SECONDARY,
+                                   "Save", DLG_BTN_PRIMARY,
+                                   d->ranking_draft_loaded && !d->ranking_save_pending,
+                                   DACT_RANK_APPLY, 0, 0);
         break;
-    }
     case MZT_DLG_RADIO_CUSTOM: {
-        gishur_box brst = {lx, fy, 126.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &brst, "Reset to Default", false, false, 0U, DACT_RADIO_RESET, 0, 0, false);
-        gishur_box undo = {lx + 134.0f, fy, 58.0f, fh, gishur_attach_idx_invalid(), 0U};
-        gishur_box redo = {lx + 200.0f, fy, 58.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn_ex(ui, elem++, &undo, "Undo", false, false, ipc != NULL && ipc->radio_can_undo,
-                        0U, DACT_RADIO_UNDO, 0, 0, false);
-        dlg_emit_btn_ex(ui, elem++, &redo, "Redo", false, false, ipc != NULL && ipc->radio_can_redo,
-                        0U, DACT_RADIO_REDO, 0, 0, false);
-        gishur_box bcls = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcls, "Close");
-        rx -= 84.0f;
-        gishur_box bap = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &bap, "Apply", true, false, 0U, DACT_RADIO_SAVE, 0, 0, false);
+        const float pair_res = dlg_footer_measure_w(ui, "Close", 74.0f)
+            + dlg_footer_measure_w(ui, "Apply", 78.0f) + fb.gap * 2.0f;
+        const dlg_footer_item left[] = {
+            {"Reset to Default", 122.0f, DLG_BTN_QUIET, false, true, DACT_RADIO_RESET, 0, 0},
+            {"Undo", 56.0f, DLG_BTN_SECONDARY, false, ipc != NULL && ipc->radio_can_undo, DACT_RADIO_UNDO, 0, 0},
+            {"Redo", 56.0f, DLG_BTN_SECONDARY, false, ipc != NULL && ipc->radio_can_redo, DACT_RADIO_REDO, 0, 0},
+        };
+        dlg_footer_emit_left_items(ui, &fb, &elem, left, 3U, pair_res);
+        dlg_footer_emit_pair_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY,
+                                   "Apply", DLG_BTN_PRIMARY, true, DACT_RADIO_SAVE, 0, 0);
         break;
     }
     case MZT_DLG_AUDIO_ANALYSIS: {
         if (ipc != NULL && ipc->analysis_status.running) {
-            gishur_box bcan = {lx, fy, 116.0f, fh, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_btn(ui, elem++, &bcan, "Cancel Analysis", false, false, 0U, DACT_ANALYSIS_CANCEL, 0, 0, false);
+            const dlg_footer_item left[] = {
+                {"Cancel Analysis", 114.0f, DLG_BTN_SECONDARY, false, true, DACT_ANALYSIS_CANCEL, 0, 0},
+            };
+            dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, close_reserve);
         } else {
-            gishur_box bgo = {lx, fy, 112.0f, fh, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_btn(ui, elem++, &bgo, "Start Analysis", true, false, 0U, DACT_ANALYSIS_START, 0, 0, false);
-            gishur_box bfc = {lx + 118.0f, fy, 124.0f, fh, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_btn(ui, elem++, &bfc, "Force Re-analyze", false, false, 0U, DACT_ANALYSIS_FORCE, 0, 0, false);
+            const dlg_footer_item left[] = {
+                {"Start Analysis", 110.0f, DLG_BTN_PRIMARY, false, true, DACT_ANALYSIS_START, 0, 0},
+                {"Force Re-analyze", 122.0f, DLG_BTN_SECONDARY, false, true, DACT_ANALYSIS_FORCE, 0, 0},
+            };
+            dlg_footer_emit_left_items(ui, &fb, &elem, left, 2U, close_reserve);
         }
-        gishur_box bcls = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcls, "Close");
+        dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
         break;
     }
     case MZT_DLG_SEMANTIC_SEARCH: {
         bool has_res = (ipc != NULL && ipc->semantic.result_count > 0U);
-        gishur_box b1 = {lx, fy, 78.0f, fh, gishur_attach_idx_invalid(), 0U};
-        gishur_box b2 = {lx + 84.0f, fy, 80.0f, fh, gishur_attach_idx_invalid(), 0U};
-        gishur_box b3 = {lx + 170.0f, fy, 102.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn_ex(ui, elem++, &b1, "Play now", false, false, has_res, 0U, DACT_SEMANTIC_PLAY, d->sem_selected_idx, 0, false);
-        dlg_emit_btn_ex(ui, elem++, &b2, "Play next", false, false, has_res, 0U, DACT_SEMANTIC_PLAY_NEXT, d->sem_selected_idx, 0, false);
-        dlg_emit_btn_ex(ui, elem++, &b3, "Add to queue", false, false, has_res, 0U, DACT_SEMANTIC_ENQUEUE, d->sem_selected_idx, 0, false);
-        gishur_box bcls = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcls, "Close");
+        const dlg_footer_item left[] = {
+            {"Play now", 78.0f, DLG_BTN_PRIMARY, false, has_res, DACT_SEMANTIC_PLAY, d->sem_selected_idx, 0},
+            {"Play next", 80.0f, DLG_BTN_SECONDARY, false, has_res, DACT_SEMANTIC_PLAY_NEXT, d->sem_selected_idx, 0},
+            {"Add to queue", 102.0f, DLG_BTN_SECONDARY, false, has_res, DACT_SEMANTIC_ENQUEUE, d->sem_selected_idx, 0},
+        };
+        fb.gap = 6.0f;
+        dlg_footer_emit_left_items(ui, &fb, &elem, left, 3U, close_reserve);
+        dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
         break;
     }
     case MZT_DLG_CHECKPOINT_RESTORE: {
         bool has_ck = (ipc != NULL && ipc->checkpoint_count > 0U);
-        gishur_box br = {lx, fy, 136.0f, fh, gishur_attach_idx_invalid(), 0U};
         bool has_dest = p6_text_input_text(&d->inputs[1])[0] != '\0';
         bool prefix = has_ck && strcmp(ipc->checkpoints[d->ckpt_selected_idx].kind, "prefix") == 0;
-        dlg_emit_btn_ex(ui, elem++, &br, has_dest ? "Restore selected" : "Verify selected", true, false,
-                        has_ck && (!has_dest || !prefix || d->ckpt_accept_prefix),
-                        0U, DACT_CKPT_RESTORE, d->ckpt_selected_idx, 0, false);
+        dlg_footer_item left[2] = {
+            {has_dest ? "Restore selected" : "Verify selected", 132.0f, DLG_BTN_PRIMARY, false,
+             has_ck && (!has_dest || !prefix || d->ckpt_accept_prefix), DACT_CKPT_RESTORE, d->ckpt_selected_idx, 0},
+        };
+        size_t lcount = 1U;
         if (has_dest) {
-            gishur_box bv = {lx + 142.0f, fy, 98.0f, fh, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_btn_ex(ui, elem++, &bv, "Verify only", false, false,
-                            has_ck, 0U, DACT_CKPT_VERIFY, d->ckpt_selected_idx, 0, false);
+            left[lcount++] = (dlg_footer_item){
+                "Verify only", 96.0f, DLG_BTN_SECONDARY, false, has_ck, DACT_CKPT_VERIFY, d->ckpt_selected_idx, 0,
+            };
         }
-        gishur_box bcls = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcls, "Close");
+        dlg_footer_emit_left_items(ui, &fb, &elem, left, lcount, close_reserve);
+        dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
         break;
     }
     case MZT_DLG_LEGACY_ADOPTION: {
-        gishur_box br = {lx, fy, 118.0f, fh, gishur_attach_idx_invalid(), 0U};
-        if (ipc && ipc->legacy_adoption.loaded && ipc->legacy_adoption.adopted && ipc->legacy_adoption.legacy_bridge)
-            dlg_emit_btn_ex(ui, elem++, &br, "Reconcile", true, false,
-                            !ipc->legacy_adoption.interrupted && ipc->legacy_adoption.reconciliation_idle,
-                            0U, DACT_LEGACY_RUN, 0, 0, false);
-        gishur_box bcls = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcls, "Close");
+        if (ipc != NULL && ipc->legacy_adoption.loaded && ipc->legacy_adoption.adopted &&
+            ipc->legacy_adoption.legacy_bridge) {
+            const dlg_footer_item left[] = {
+                {"Reconcile", 112.0f, DLG_BTN_PRIMARY, false,
+                 !ipc->legacy_adoption.interrupted && ipc->legacy_adoption.reconciliation_idle,
+                 DACT_LEGACY_RUN, 0, 0},
+            };
+            dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, close_reserve);
+        }
+        dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
         break;
     }
     case MZT_DLG_LINK_ROOTS: {
-        gishur_box badd = {lx, fy, 68.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &badd, "Add", false, d->link_add_open, 0U, DACT_LINK_ADD_TOGGLE, 0, 0, false);
-        gishur_box bcls = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcls, "Close");
+        const dlg_footer_item left[] = {
+            {"Add", 68.0f, DLG_BTN_SECONDARY, d->link_add_open, true, DACT_LINK_ADD_TOGGLE, 0, 0},
+        };
+        dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, close_reserve);
+        dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
         break;
     }
     case MZT_DLG_PLAYLIST_IMPORT: {
-        gishur_box bcan = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcan, "Cancel");
-        rx -= 84.0f;
-        gishur_box badd = {rx - 74.0f, fy, 74.0f, fh, gishur_attach_idx_invalid(), 0U};
         const bool enabled = ipc == NULL || (!ipc->playlist_import.pending &&
             (!ipc->playlist_import.has_result || !ipc->playlist_import.ok || ipc->playlist_import.dry_run));
-        dlg_emit_btn_ex(ui, elem++, &badd, "Add", true, false, enabled, 0U, DACT_PL_IMPORT_RUN, 0, 0, false);
+        dlg_footer_emit_pair_right(ui, &fb, &elem, "Cancel", DLG_BTN_SECONDARY,
+                                   "Add", DLG_BTN_PRIMARY, enabled, DACT_PL_IMPORT_RUN, 0, 0);
         break;
     }
     case MZT_DLG_PLAYLIST_ADD:
     case MZT_DLG_PLAYLIST_ACTION: {
-        const gishur_box close = playlist_box(rx - 74.0f, fy, 74.0f, fh);
-        dlg_emit_close_btn(ui, elem++, &close, "Close");
-        rx -= 82.0f;
         const bool picker = d->active == MZT_DLG_PLAYLIST_ADD;
         const bool matches = !picker && d->pl_action == MZT_PLAYLIST_DIALOG_MATCHES;
         const bool comment_edit = !picker && d->pl_action == MZT_PLAYLIST_DIALOG_EDIT_COMMENT;
         const bool truncated_comment = comment_edit && d->comment_truncated;
-        const gishur_box apply = playlist_box(rx - 106.0f, fy, 106.0f, fh);
         const char *verb = picker ? (d->pl_edit_match ? "Replace" : "Add")
             : matches ? (ipc != NULL && d->pl_rows > 0 && ipc->portable_matches[d->pl_selection].withdraw
                 ? "Withdraw" : "Accept")
             : comment_edit ? "Save"
             : d->pl_action == MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE ? "Import" : "Export";
         const bool busy = ipc != NULL && !picker && ipc->portable_pending;
-        if (!(matches && d->pl_rows == 0) && !busy) {
-            dlg_emit_btn_ex(ui, elem++, &apply, verb, true, false, !truncated_comment, 0U,
-                            picker ? DACT_PL_CHOOSE_TRACK : DACT_PL_OPERATION, 0, 0, false);
-            rx -= 114.0f;
-        }
+        const bool show_apply = !(matches && d->pl_rows == 0) && !busy;
+        const float right_res = close_reserve + (show_apply ? (dlg_footer_measure_w(ui, verb, 94.0f) + fb.gap) : 0.0f);
         if (truncated_comment) {
-            const gishur_box clear = playlist_box(lx, fy, 118.0f, fh);
-            dlg_emit_btn(ui, elem++, &clear, "Clear comment", false, false, 0U,
-                         DACT_PL_CLEAR_COMMENT, 0, 0, false);
+            const dlg_footer_item left[] = {
+                {"Clear comment", 114.0f, DLG_BTN_DESTRUCTIVE_QUIET, false, true, DACT_PL_CLEAR_COMMENT, 0, 0},
+            };
+            dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, right_res);
+        } else if (picker && d->pl_edit_match) {
+            const dlg_footer_item left[] = {
+                {"Clear match (mark pending)", 186.0f, DLG_BTN_SECONDARY, false, true, DACT_PL_CLEAR_TRACK, 0, 0},
+            };
+            dlg_footer_emit_left_items(ui, &fb, &elem, left, 1U, right_res);
         }
-        if (picker && d->pl_edit_match) {
-            const gishur_box clear = playlist_box(lx, fy, 190.0f, fh);
-            dlg_emit_btn(ui, elem++, &clear, "Clear match (mark pending)", false, false, 0U, DACT_PL_CLEAR_TRACK, 0, 0, false);
+        if (show_apply) {
+            dlg_footer_emit_pair_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY,
+                                       verb, DLG_BTN_PRIMARY, !truncated_comment,
+                                       picker ? DACT_PL_CHOOSE_TRACK : DACT_PL_OPERATION, 0, 0);
+        } else {
+            dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
         }
         break;
     }
     case MZT_DLG_TRACK_PROPERTIES:
     case MZT_DLG_TASTE_PROFILE:
-    default: {
-        gishur_box bcls = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcls, "Close");
+    default:
+        dlg_footer_emit_close_right(ui, &fb, &elem, "Close", DLG_BTN_SECONDARY);
         break;
     }
-    }
 
-    /* Transient status notice in footer (centered/left if space permits and no overlap) */
+    /* Transient status notice in remaining non-overlapping footer span */
     const char *f_notice = d->notice[0] != '\0' ? d->notice
         : ((ipc != NULL && ipc->dialog_notice[0] != '\0') ? ipc->dialog_notice : "");
-    if (d->active == MZT_DLG_PLAYLIST_METADATA) f_notice = "";
+    if (d->active == MZT_DLG_PLAYLIST_METADATA) {
+        f_notice = "";
+    }
     const bool playlist_dialog = d->active == MZT_DLG_PLAYLIST_ADD || d->active == MZT_DLG_PLAYLIST_ACTION;
     if (playlist_dialog && !d->notice[0] && ipc != NULL) {
         f_notice = ipc->playlist_notice_rev != d->pl_notice_seen ? ipc->playlist_notice
@@ -5818,18 +6398,17 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     }
     bool f_err = d->notice[0] != '\0' ? d->notice_is_error
         : (ipc != NULL && ipc->dialog_notice_is_error);
-    if (playlist_dialog && !d->notice[0] && ipc != NULL) f_err = ipc->playlist_notice_error;
+    if (playlist_dialog && !d->notice[0] && ipc != NULL) {
+        f_err = ipc->playlist_notice_error;
+    }
     if (f_notice[0] != '\0' && d->active != MZT_DLG_SOURCE_DIRS && d->active != MZT_DLG_GENRE_CURATION &&
         d->active != MZT_DLG_SEMANTIC_SEARCH && d->active != MZT_DLG_KEYBINDINGS) {
-        float n_x = (d->active == MZT_DLG_STOP_AFTER ||
-                     d->active == MZT_DLG_PLAYBACK_PROFILE || d->active == MZT_DLG_TRACK_PROPERTIES ||
-                     d->active == MZT_DLG_TASTE_PROFILE || d->active == MZT_DLG_PLAYLIST_IMPORT)
-            ? (ftr_box.x + 14.0f) : (ftr_box.x + 138.0f);
-        float n_w = (rx - 14.0f) - n_x;
-        if (n_w > 90.0f) {
-            gishur_box nb = {n_x, fy + 4.0f, n_w, 20.0f, gishur_attach_idx_invalid(), 0U};
+        const float n_x = fb.left_x;
+        const float n_w = fb.right_x - n_x;
+        if (n_w > 72.0f) {
+            gishur_box nb = {n_x, fb.y + 4.0f, n_w, 20.0f, gishur_attach_idx_invalid(), 0U};
             mzt_emit_text(ui, ID_DLG_FOOTER, &nb, mzt_arena_ellipsize(ui, f_notice, n_w, STYLE_CAPTION),
-                          STYLE_CAPTION, f_err ? th->err_text : th->text_secondary, false, false, 0U);
+                          STYLE_CAPTION, f_err ? pal.err_ink : pal.secondary_ink, false, false, fb.clip);
         }
     }
 
@@ -5839,18 +6418,24 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         float tw = 310.0f, th_tip = 48.0f;
         float tx = d->pb_info_btn_rect.x - 10.0f;
         float ty = d->pb_info_btn_rect.y - th_tip - 6.0f;
-        if (tx + tw > vw - 8.0f) tx = vw - tw - 8.0f;
-        if (tx < 8.0f) tx = 8.0f;
-        if (ty < 8.0f) ty = d->pb_info_btn_rect.y + d->pb_info_btn_rect.height + 6.0f;
+        if (tx + tw > vw - 8.0f) {
+            tx = vw - tw - 8.0f;
+        }
+        if (tx < 8.0f) {
+            tx = 8.0f;
+        }
+        if (ty < 8.0f) {
+            ty = d->pb_info_btn_rect.y + d->pb_info_btn_rect.height + 6.0f;
+        }
         gishur_box tip = {tx, ty, tw, th_tip, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_shadow(ui, ID_DLG_TOOLTIP, &tip, 5.0f, 12.0f, 3.0f, th->shadow_soft, 0U);
-        mzt_emit_fill(ui, ID_DLG_TOOLTIP, &tip, 5.0f, th->popup_bg, 0U);
-        mzt_emit_border(ui, ID_DLG_TOOLTIP, &tip, 5.0f, 1.0f, th->btn_border, 0U);
+        mzt_emit_shadow(ui, ID_DLG_TOOLTIP, &tip, 8.0f, 16.0f, 4.0f, pal.shadow_ambient, 0U);
+        mzt_emit_fill(ui, ID_DLG_TOOLTIP, &tip, 8.0f, pal.paper_bg, 0U);
+        mzt_emit_border(ui, ID_DLG_TOOLTIP, &tip, 8.0f, 1.0f, pal.line, 0U);
         float uh = 0.0f;
         dlg_emit_wrapped_2lines(
             ui, ID_DLG_TOOLTIP, tx + 10.0f, ty + 7.0f, tw - 20.0f,
             "Pre-warms local audio files into the OS page cache to prevent dropouts on spinning disks or NAS shares.",
-            STYLE_CAPTION, th->text_primary, 16.0f, 0U, &uh);
+            STYLE_CAPTION, pal.ink, 16.0f, 0U, &uh);
     }
 
     /* Top-most floating dropdown/combo popover (always rendered LAST on clip 0U) */
