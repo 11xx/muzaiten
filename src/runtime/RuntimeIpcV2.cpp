@@ -5859,7 +5859,7 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
                     item.subjectConnectionId = subjectConnectionId;
                     item.artworkRef = artworkRef;
                     item.version = version;
-                    recoverArtworkOriginal(item, probe.contentId);
+                    recoverArtworkOriginal(item, probe);
                 }
                 return makeReadyFromProbe(probe, corePaletteHex, corePlaceholderHex);
             }
@@ -6025,12 +6025,16 @@ RuntimeIpcV2::Version RuntimeIpcV2::artworkVersion(
     if (extension.isEmpty() || (subject.isEmpty() && ref.isEmpty())) return {};
     // Keep only live requests, including outstanding legacy resolve callbacks.
     auto &weak = m_artworkVersions[{extension, owner, subject, subject.isEmpty() ? ref : QString{}}];
-    if (auto previous = weak.lock()) {
-        if (!force && previous->ref == ref && previous->sha == sha
-            && previous->provisional == provisional) return previous;
-        previous->current = false;
-    }
+    const auto previous = weak.lock();
+    const bool same = previous && previous->ref == ref && previous->sha == sha
+        && previous->provisional == provisional;
+    if (!force && same) return previous;
     auto version = std::make_shared<ArtworkVersion>(ref, sha, provisional);
+    if (previous) {
+        previous->current = false;
+        if (same) version->withdrawn = previous->withdrawn;
+        else version->withdrawn.emplace(previous->ref, previous->sha, previous->provisional);
+    }
     weak = version;
     return version;
 }
@@ -6239,7 +6243,7 @@ void RuntimeIpcV2::ingestExtensionArtworkBytes(PendingExtensionArtworkRequest re
                         guard->ensureArtworkStore()->publishExtension(
                             {accepted.extensionId.toStdString(), accepted.subjectConnectionId.toStdString(),
                              accepted.subjectUri.toStdString(), accepted.artworkRef.toStdString(), {}, accepted.subjectProvisional},
-                            res.contentId, 0, accepted.forceCheck);
+                            res.contentId, std::clamp(accepted.tier, 256, 1200), accepted.forceCheck);
                         if (!accepted.subjectUri.isEmpty() && !accepted.artworkRef.isEmpty()
                             && (accepted.artworkRef != accepted.requestedRef || accepted.subjectProvisional != accepted.requestedProvisional)) {
                             guard->m_core.healExtensionTrackArtworkRef(
@@ -7471,18 +7475,19 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
             item.transport = artworkTransport(item.extensionId);
             const bool refresh = item.forceCheck && (!hadPrev || !prevIt->item.forceCheck
                 || item.generation < 0 || item.generation != prevIt->item.generation);
-            if (!refresh && hadPrev && prevIt->item.version && !prevIt->item.version->current
-                && prevIt->item.generation == item.generation && prevIt->item.artworkRef == item.artworkRef
-                && prevIt->item.sha256 == item.sha256 && prevIt->item.subjectUri == item.subjectUri
-                && prevIt->item.subjectConnectionId == item.subjectConnectionId
-                && prevIt->item.extensionId == item.extensionId && prevIt->item.transport == item.transport
-                && prevIt->item.subjectProvisional == item.subjectProvisional) {
+            // Umber may change both the request key and generation on a
+            // timed retry. Supersession belongs to the scoped subject.
+            const auto live = item.subjectUri.isEmpty() ? Version{} :
+                m_artworkVersions.value({item.extensionId, item.subjectConnectionId, item.subjectUri, QString{}}).lock();
+            if (live && live->withdrawn && live->withdrawn->ref == item.artworkRef
+                && live->withdrawn->sha == item.sha256 && live->withdrawn->provisional == item.subjectProvisional
+                && (refresh || !live->publishedTier)) {
                 // A withdrawn descriptor cannot revoke the newer image. Use
                 // the current scoped subject, or pause while it is in flight.
                 const auto hit = store->probeExtensionSubject(item.extensionId.toStdString(),
                     item.subjectConnectionId.toStdString(), item.subjectUri.toStdString(),
                     item.tier, item.allowNowPlaying1024);
-                auto result = hit.hit && !hit.provisional
+                auto result = live->publishedTier && hit.hit && !hit.provisional
                     ? buildArtworkSyncResultObject(key, QStringLiteral("ready"),
                         QFile::decodeName(QByteArray::fromStdString(hit.path)),
                         QString::fromStdString(hit.contentId), hit.tier, hit.opaque, hit.avgRgb)
@@ -7490,9 +7495,8 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
                         {}, {}, 0, true, std::nullopt);
                 if (item.generation >= 0) result.insert(QStringLiteral("generation"), item.generation);
                 syncResults.append(result);
-                auto entry = *prevIt;
-                entry.flight.reset();
-                entry.admitted = false;
+                DesiredArtworkEntry entry;
+                entry.item = std::move(item);
                 entry.completed = true;
                 newDesired.insert(key, std::move(entry));
                 continue;
@@ -7602,7 +7606,7 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
                                  const QString &reasonCode, bool viaCore = false) {
             if (!viaCore && isExtTouch) {
                 reconcileExtensionArtwork(item.subjectUri, item.subjectConnectionId, probe.contentId);
-                if (!probe.provisional) recoverArtworkOriginal(item, probe.contentId);
+                if (!probe.provisional) recoverArtworkOriginal(item, probe);
             } else if (!viaCore && !item.isCoreFallbackLocal)
                 reconcileLocalArtwork(item.directory, item.filePath, probe.contentId, item.tier);
             emitSyncTelemetry(QStringLiteral("ready"), reasonCode, probe.tier, viaCore);
@@ -8930,9 +8934,10 @@ void RuntimeIpcV2::acceptExtensionArtwork(const PendingExtensionArtworkRequest &
     reconcileExtensionArtwork(req.subjectUri, req.subjectConnectionId, digest);
 }
 
-void RuntimeIpcV2::recoverArtworkOriginal(const ArtworkSyncItem &item, const std::string &digest)
+void RuntimeIpcV2::recoverArtworkOriginal(const ArtworkSyncItem &item, const muzaiten::artwork::ProbeResult &probe)
 {
     using namespace muzaiten::artwork;
+    const auto &digest = probe.contentId;
     // Only a live, foreground catalogue read authorizes reacquisition.
     // Binding, export, prefetch and a bare on-disk alias cannot send requests.
     if (!m_core.m_selectedHistory || !m_core.m_extensions || m_shuttingDown
@@ -8980,7 +8985,8 @@ void RuntimeIpcV2::recoverArtworkOriginal(const ArtworkSyncItem &item, const std
     req.version = item.version;
     req.transport = artworkTransport(item.extensionId);
     req.priority = Priority::Prefetch;
-    req.tier = item.tier;
+    // The provider can serve different bytes for different requested sides.
+    req.tier = probe.representationPx > 0 ? probe.representationPx : item.tier;
     req.evidenceDigest = digest;
     req.reply = [](const QJsonObject &) {};
     m_queuedCatalogueArtwork.push_back(std::move(req));

@@ -124,6 +124,11 @@ private:
         bool provisional = false;
         bool current = true;
         int publishedTier = 0;
+        struct Descriptor {
+            QString ref, sha;
+            bool provisional;
+        };
+        std::optional<Descriptor> withdrawn = {};
     };
 
     struct ArtworkFlight {
@@ -428,7 +433,7 @@ private:
     quint64 retainArtworkOriginal(const PendingExtensionArtworkRequest &req, const std::vector<std::uint8_t> &bytes);
     void acceptExtensionArtwork(const PendingExtensionArtworkRequest &req, const std::string &digest, quint64 original);
     void reconcileExtensionArtwork(const QString &uri, const QString &owner, const std::string &digest);
-    void recoverArtworkOriginal(const ArtworkSyncItem &item, const std::string &digest);
+    void recoverArtworkOriginal(const ArtworkSyncItem &item, const muzaiten::artwork::ProbeResult &probe);
     void reconcileLocalArtwork(const QString &directory, const QString &path, const std::string &digest,
                                int tier, const muzaiten::artwork::ResolveResult *source = nullptr);
     void resetArtworkEvidence();

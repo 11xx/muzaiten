@@ -11961,6 +11961,13 @@ for raw in sys.stdin:
             QVERIFY(seen[u"5"_s][u"path"_s].toString().isEmpty());
             QVERIFY(seen[u"5"_s][u"content_id"_s].toString().isEmpty());
             QVERIFY(!log().contains("ref=batch-32:"));
+            auto retry = item(5, u"retry-new-key"_s);
+            retry.insert(u"force_check"_s, true);
+            retry.insert(u"generation"_s, 3);
+            const auto result = findSyncResultByKey(sync(admin, {retry}), u"retry-new-key"_s);
+            QCOMPARE(result[u"status"_s], u"transient_missing"_s);
+            QCOMPARE(result[u"generation"_s].toInt(), 3);
+            QVERIFY(winner->current);
             peer.close();
             admin.close();
             runtime.shutdown();
@@ -12051,10 +12058,10 @@ for raw in sys.stdin:
     }, 10000));
 
     const QString pubUri = u"muzaiten-ext:"_s + extId + u"/vid-pub-1"_s;
-    const auto resolvePublic = [&](bool force = false) {
+    const auto resolvePublic = [&](bool force = false, int side = 256) {
         return admin.request(u"artwork-resolve"_s, {
             {u"source"_s, u"extension"_s}, {u"route_id"_s, routeId},
-            {u"artwork_handle"_s, pubHandle}, {u"size"_s, 256}, {u"delivery"_s, u"path"_s},
+            {u"artwork_handle"_s, pubHandle}, {u"size"_s, side}, {u"delivery"_s, u"path"_s},
             {u"force_check"_s, force},
         }, 10000);
     };
@@ -12063,7 +12070,7 @@ for raw in sys.stdin:
     const bool late = mode == u"warm"_s || mode == u"resident"_s || mode == u"binding"_s || unavailable;
     if (late) {
         for (int i = 0; i < 3; ++i)
-            QCOMPARE(resolvePublic().value(u"content_id"_s).toString(), jpg256Sha);
+            QCOMPARE(resolvePublic(false, unavailable ? 512 : 256).value(u"content_id"_s).toString(), jpg256Sha);
         QTRY_VERIFY_WITH_TIMEOUT(ipc->m_inFlightArtworkSignKeys.isEmpty(), 5000);
         const auto core = CoreStore::openReusableReader(*fx.corePath);
         QVERIFY(core);
@@ -12141,7 +12148,10 @@ for raw in sys.stdin:
         QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
         return;
     }
-    QVERIFY(readLog().contains(u"fetch:has_ref=True:ref=art-pub-v1:item=vid-pub-1:target_side=256"_s));
+    if (unavailable)
+        QCOMPARE(readLog().count(u"fetch:has_ref=True:ref=art-pub-v1:item=vid-pub-1:target_side=512"_s), 2);
+    else
+        QVERIFY(readLog().contains(u"fetch:has_ref=True:ref=art-pub-v1:item=vid-pub-1:target_side=256"_s));
     QVERIFY(QTest::qWaitFor([&] {
         app->m_runtimeIpcV2->flushSignedArtworkObservationsNow();
         const auto core = CoreStore::openReusableReader(*fx.corePath);

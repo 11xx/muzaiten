@@ -1211,9 +1211,11 @@ bool ArtworkStore::putAliasLocked(AliasKind kind, const ExtensionRequest &reques
             if (next.sourceRef.empty()) next.sourceRef = old->sourceRef;
             if (next.representationPx <= 0) next.representationPx = old->representationPx;
             next.sourceVersion = std::max(next.sourceVersion, old->sourceVersion);
-        } else if (!revalidated && !stronger && next.sourceVersion == old->sourceVersion
+        } else if (!stronger && next.sourceVersion == old->sourceVersion
                    && (next.sourceRef.empty() || old->sourceRef.empty() || next.sourceRef == old->sourceRef)
-                   && maxAvailableTierLocked(old->contentId) > maxAvailableTierLocked(contentId)) {
+                   && ((old->representationPx > 0 && next.representationPx > 0
+                        && old->representationPx > next.representationPx)
+                       || (!revalidated && maxAvailableTierLocked(old->contentId) > maxAvailableTierLocked(contentId)))) {
             // Fill an unknown locator without downgrading the live representation.
             if (!old->sourceRef.empty() || next.sourceRef.empty()) return true;
             next = *old;
