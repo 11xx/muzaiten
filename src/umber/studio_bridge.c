@@ -196,6 +196,8 @@ struct mzt_studio_bridge {
     mzt_paths paths;
     char pins_json_path[PATH_MAX];
     char smoke_pins_dir[UMBER_STUDIO_PIN_PATH_MAX - 32];
+    char pin_refusal[160];
+    uint64_t pin_refusal_until_ms;
     bool pins_visible;
     bool pins_dirty_save;
     bool swallow_app_mouse_up;
@@ -480,6 +482,11 @@ bool mzt_studio_bridge_is_enabled(void) {
     return true;
 }
 
+static const char MZT_PIN_REFUSAL_SENSITIVE[] =
+    "Spatial pins unavailable on sensitive authentication or credential surfaces.";
+static const char MZT_PIN_REFUSAL_CAPTURE[] =
+    "Pin capture refused on sensitive authentication or credential surfaces.";
+
 static bool pins_effective_visible(const mzt_studio_bridge *b) {
     if (b == NULL || b->pins == NULL) return false;
     return b->pins_visible || b->active ||
@@ -487,15 +494,67 @@ static bool pins_effective_visible(const mzt_studio_bridge *b) {
            umber_studio_pins_open_index(b->pins) >= 0;
 }
 
+static bool pin_refusal_active(const mzt_studio_bridge *b, uint64_t now_ms) {
+    return b != NULL && b->pin_refusal[0] != '\0' && b->pin_refusal_until_ms > now_ms;
+}
+
+static void clear_pin_refusal(mzt_studio_bridge *b) {
+    if (b == NULL) return;
+    b->pin_refusal[0] = '\0';
+    b->pin_refusal_until_ms = 0ULL;
+}
+
+static void set_pin_refusal(mzt_studio_bridge *b, const char *msg) {
+    if (b == NULL) return;
+    if (msg == NULL || msg[0] == '\0') {
+        clear_pin_refusal(b);
+        return;
+    }
+    (void)snprintf(b->pin_refusal, sizeof(b->pin_refusal), "%s", msg);
+    b->pin_refusal_until_ms = (uint64_t)mzt_now_ms() + 4000ULL;
+}
+
+static void clear_pending_pin_shot(mzt_studio_bridge *b) {
+    if (b == NULL || b->pins == NULL) return;
+    int pending = umber_studio_pins_pending_shot(b->pins);
+    if (pending >= 0 && pending < umber_studio_pins_count(b->pins)) {
+        umber_studio_pins_complete_shot(b->pins, pending, NULL, NULL, 0, 0);
+    }
+}
+
+static void sync_main_window_text_input(const mzt_studio_bridge *b, mzt_ui *ui, SDL_Window *main_win) {
+    if (main_win == NULL) return;
+    bool pins_vis = pins_effective_visible(b);
+    if (pins_vis && b->pins != NULL && umber_studio_pins_open_index(b->pins) >= 0) {
+        SDL_StartTextInput(main_win);
+        return;
+    }
+    if (pins_vis && b->pins != NULL && umber_studio_pins_armed(b->pins) != 0) {
+        SDL_StopTextInput(main_win);
+        return;
+    }
+    if (b != NULL && b->active && !b->popout_open && b->studio != NULL &&
+        umber_studio_text_focused(b->studio) != 0) {
+        SDL_StartTextInput(main_win);
+        return;
+    }
+    if (ui != NULL) {
+        mzt_ui_sync_text_input(ui, main_win);
+    } else {
+        SDL_StopTextInput(main_win);
+    }
+}
+
 static void open_pins_mode(mzt_studio_bridge *b) {
     if (b == NULL || b->pins == NULL) return;
+    clear_pin_refusal(b);
     b->pins_visible = true;
     umber_studio_pins_set_armed(b->pins, 1);
     umber_studio_pins_set_banner(b->pins,
         "PIN MODE (F9 exit) - Click element to pin - Enter saves - Shift+Enter newline - Esc closes");
 }
 
-static void close_pins_overlay(mzt_studio_bridge *b, SDL_Window *main_win) {
+static void close_pins_overlay_ui(mzt_studio_bridge *b, mzt_ui *ui, SDL_Window *main_win) {
     if (b == NULL) return;
     b->pins_visible = false;
     b->swallow_app_mouse_up = false;
@@ -505,8 +564,26 @@ static void close_pins_overlay(mzt_studio_bridge *b, SDL_Window *main_win) {
         umber_studio_pins_focus_lost(b->pins);
     }
     umber_studio_sdl_apply_cursor(&b->cursors, UMBER_STUDIO_CURSOR_DEFAULT);
-    if (main_win != NULL) SDL_StopTextInput(main_win);
+    sync_main_window_text_input(b, ui, main_win);
     if (b->pins_dirty_save) (void)mzt_studio_bridge_save_pins(b, NULL, NULL, 0U);
+}
+
+static void close_pins_overlay(mzt_studio_bridge *b, SDL_Window *main_win) {
+    close_pins_overlay_ui(b, NULL, main_win);
+}
+
+static void suppress_pins_on_sensitive(mzt_studio_bridge *b, mzt_ui *ui, SDL_Window *main_win) {
+    if (b == NULL) return;
+    clear_pending_pin_shot(b);
+    b->pins_visible = false;
+    b->swallow_app_mouse_up = false;
+    if (b->pins != NULL) {
+        umber_studio_pins_set_armed(b->pins, 0);
+        (void)umber_studio_pins_set_open(b->pins, -1);
+        umber_studio_pins_focus_lost(b->pins);
+    }
+    umber_studio_sdl_apply_cursor(&b->cursors, UMBER_STUDIO_CURSOR_DEFAULT);
+    sync_main_window_text_input(b, ui, main_win);
 }
 
 static bool create_smoke_pins_path(mzt_studio_bridge *b) {
@@ -721,12 +798,50 @@ void mzt_studio_bridge_arm_pin_mode(mzt_studio_bridge *b, bool armed) {
 }
 
 void mzt_studio_bridge_toggle_pins(mzt_studio_bridge *b, SDL_Window *main_win) {
-    if (b == NULL || b->pins == NULL) return;
+    (void)mzt_studio_bridge_toggle_pins_for_ui(b, NULL, main_win);
+}
+
+bool mzt_studio_bridge_toggle_pins_for_ui(mzt_studio_bridge *b, mzt_ui *ui, SDL_Window *main_win) {
+    if (b == NULL || b->pins == NULL) return false;
+    if (ui != NULL && mzt_ui_surface_is_sensitive(ui)) {
+        suppress_pins_on_sensitive(b, ui, main_win);
+        set_pin_refusal(b, MZT_PIN_REFUSAL_SENSITIVE);
+        return true;
+    }
+    clear_pin_refusal(b);
     if (b->pins_visible) {
-        close_pins_overlay(b, main_win);
+        close_pins_overlay_ui(b, ui, main_win);
     } else {
         open_pins_mode(b);
+        sync_main_window_text_input(b, ui, main_win);
     }
+    return true;
+}
+
+bool mzt_studio_bridge_pin_refusal_active(const mzt_studio_bridge *b, uint64_t now_ms) {
+    return pin_refusal_active(b, now_ms);
+}
+
+const char *mzt_studio_bridge_pin_refusal(const mzt_studio_bridge *b) {
+    return pin_refusal_active(b, (uint64_t)mzt_now_ms()) ? b->pin_refusal : "";
+}
+
+bool mzt_studio_bridge_tick(mzt_studio_bridge *b, uint64_t now_ms) {
+    if (b == NULL || b->pin_refusal[0] == '\0') return false;
+    if (now_ms >= b->pin_refusal_until_ms) {
+        clear_pin_refusal(b);
+        return true;
+    }
+    return false;
+}
+
+int mzt_studio_bridge_wait_ms(const mzt_studio_bridge *b, uint64_t now_ms, int max_ms) {
+    if (!pin_refusal_active(b, now_ms) || max_ms <= 1) return max_ms;
+    uint64_t rem = b->pin_refusal_until_ms - now_ms;
+    if (rem < (uint64_t)max_ms) {
+        return rem > 0ULL ? (int)rem : 1;
+    }
+    return max_ms;
 }
 
 bool mzt_studio_bridge_open_pin(mzt_studio_bridge *b, int index) {
@@ -1524,6 +1639,19 @@ void mzt_studio_bridge_sync(mzt_studio_bridge *b, const mzt_ui *ui, const mzt_re
         }
     }
 
+    if (mzt_ui_surface_is_sensitive(ui)) {
+        clear_pending_pin_shot(b);
+        b->pins_visible = false;
+        b->swallow_app_mouse_up = false;
+        if (b->pins != NULL) {
+            umber_studio_pins_set_armed(b->pins, 0);
+            (void)umber_studio_pins_set_open(b->pins, -1);
+            umber_studio_pins_focus_lost(b->pins);
+        }
+        return;
+    }
+    clear_pin_refusal(b);
+
     if (b->pins != NULL &&
         (umber_studio_pins_armed(b->pins) != 0 || umber_studio_pins_open_index(b->pins) >= 0)) {
         b->pins_visible = true;
@@ -1556,6 +1684,13 @@ static mzt_theme_color_slot theme_slot_for_handle(uint64_t handle) {
 
 static void capture_studio_umbf(mzt_studio_bridge *b, const mzt_ui *ui,
                                 mzt_renderer *rnd, const umber_frame *frame) {
+    if (ui != NULL && mzt_ui_surface_is_sensitive(ui)) {
+        if (b != NULL) {
+            snprintf(b->diagnostic, sizeof(b->diagnostic), "UMBF capture refused on sensitive surface");
+            set_pin_refusal(b, MZT_PIN_REFUSAL_CAPTURE);
+        }
+        return;
+    }
     if (b == NULL || rnd == NULL || frame == NULL || frame->commands == NULL || frame->count == 0U) {
         if (b != NULL) snprintf(b->diagnostic, sizeof(b->diagnostic), "UMBF capture unavailable (no frame)");
         return;
@@ -2212,11 +2347,17 @@ const char *mzt_studio_bridge_pins_path(const mzt_studio_bridge *b) {
 
 int mzt_studio_bridge_drop_pin_at(mzt_studio_bridge *b, const mzt_ui *ui, float cx, float cy, int cw, int ch) {
     if (b == NULL || b->pins == NULL || ui == NULL) return -1;
+    if (mzt_ui_surface_is_sensitive(ui)) {
+        set_pin_refusal(b, MZT_PIN_REFUSAL_SENSITIVE);
+        return -1;
+    }
     uint64_t nid = 0ULL;
     gishur_rect nr = {0};
-    if (!mzt_ui_hit_test_node(ui, cx, cy, &nid, &nr)) {
+    char nlabel[UMBER_STUDIO_PIN_LABEL_MAX] = "";
+    if (!mzt_ui_pin_hit_test(ui, cx, cy, &nid, &nr, nlabel, sizeof(nlabel))) {
         nid = 1ULL;
         nr = (gishur_rect){0.0f, 0.0f, (float)cw, (float)ch};
+        (void)mzt_ui_node_label(nid, nlabel, sizeof(nlabel));
     }
 
     float u = nr.width > 0.5f ? (cx - nr.x) / nr.width : 0.5f;
@@ -2236,10 +2377,10 @@ int mzt_studio_bridge_drop_pin_at(mzt_studio_bridge *b, const mzt_ui *ui, float 
     umber_studio_pin desc;
     memset(&desc, 0, sizeof(desc));
     desc.number = next_num;
-    snprintf(desc.view, sizeof(desc.view), "%s", mzt_view_name(mzt_ui_get_view(ui)));
+    (void)mzt_ui_pin_surface_name(ui, desc.view, sizeof(desc.view));
     snprintf(desc.theme, sizeof(desc.theme), "%s", mzt_theme_name(mzt_ui_get_theme(ui)));
     desc.node_id = nid;
-    (void)mzt_ui_node_label(nid, desc.node_label, sizeof(desc.node_label));
+    snprintf(desc.node_label, sizeof(desc.node_label), "%s", nlabel);
     desc.u = u;
     desc.v = v;
     desc.shot_w = cw;
@@ -2265,7 +2406,15 @@ void mzt_studio_bridge_resolve_pins(mzt_studio_bridge *b, const mzt_ui *ui, int 
     int n = umber_studio_pins_count(b->pins);
     if (n <= 0) return;
 
-    const char *cur_view = mzt_view_name(mzt_ui_get_view(ui));
+    if (mzt_ui_surface_is_sensitive(ui)) {
+        for (int i = 0; i < n; ++i) {
+            (void)umber_studio_pins_set_resolved(b->pins, i, 0, 0.0f, 0.0f, (umber_rect){0}, (umber_rect){0});
+        }
+        return;
+    }
+
+    char cur_view[64] = "";
+    (void)mzt_ui_pin_surface_name(ui, cur_view, sizeof(cur_view));
     umber_rect vclip = {0.0f, 0.0f, (float)(cw > 1 ? cw : 1), (float)(ch > 1 ? ch : 1)};
     for (int i = 0; i < n; ++i) {
         const umber_studio_pin *pin = umber_studio_pins_get(b->pins, i);
@@ -2275,7 +2424,7 @@ void mzt_studio_bridge_resolve_pins(mzt_studio_bridge *b, const mzt_ui *ui, int 
             continue;
         }
         gishur_box gb = {0};
-        if (!mzt_ui_find_node_box(ui, pin->node_id, &gb)) {
+        if (!mzt_ui_pin_find_box(ui, pin->node_id, &gb)) {
             (void)umber_studio_pins_set_resolved(b->pins, i, 0, 0.0f, 0.0f, (umber_rect){0}, (umber_rect){0});
             continue;
         }
@@ -2287,15 +2436,18 @@ void mzt_studio_bridge_resolve_pins(mzt_studio_bridge *b, const mzt_ui *ui, int 
 }
 
 static void reanchor_moved_pin(mzt_studio_bridge *b, const mzt_ui *ui, int idx, int cw, int ch) {
+    if (b == NULL || b->pins == NULL || ui == NULL || mzt_ui_surface_is_sensitive(ui)) return;
     const umber_studio_pin *oldp = umber_studio_pins_get(b->pins, idx);
     if (oldp == NULL) return;
     float cx = oldp->resolved_x;
     float cy = oldp->resolved_y;
     uint64_t nid = 0ULL;
     gishur_rect nr = {0};
-    if (!mzt_ui_hit_test_node(ui, cx, cy, &nid, &nr)) {
+    char nlabel[UMBER_STUDIO_PIN_LABEL_MAX] = "";
+    if (!mzt_ui_pin_hit_test(ui, cx, cy, &nid, &nr, nlabel, sizeof(nlabel))) {
         nid = 1ULL;
         nr = (gishur_rect){0.0f, 0.0f, (float)cw, (float)ch};
+        (void)mzt_ui_node_label(nid, nlabel, sizeof(nlabel));
     }
     if (nid == oldp->node_id) {
         b->pins_dirty_save = true;
@@ -2305,8 +2457,9 @@ static void reanchor_moved_pin(mzt_studio_bridge *b, const mzt_ui *ui, int idx, 
 
     umber_studio_pin copy = *oldp;
     int was_open = umber_studio_pins_open_index(b->pins);
+    (void)mzt_ui_pin_surface_name(ui, copy.view, sizeof(copy.view));
     copy.node_id = nid;
-    (void)mzt_ui_node_label(nid, copy.node_label, sizeof(copy.node_label));
+    snprintf(copy.node_label, sizeof(copy.node_label), "%s", nlabel);
     copy.u = nr.width > 0.5f ? (cx - nr.x) / nr.width : 0.5f;
     copy.v = nr.height > 0.5f ? (cy - nr.y) / nr.height : 0.5f;
     if (copy.u < 0.0f) copy.u = 0.0f;
@@ -2334,6 +2487,12 @@ bool mzt_studio_bridge_process_pending_shot(mzt_studio_bridge *b, const mzt_ui *
     int pending = umber_studio_pins_pending_shot(b->pins);
     if (pending < 0 || pending >= umber_studio_pins_count(b->pins)) return false;
 
+    if (ui != NULL && mzt_ui_surface_is_sensitive(ui)) {
+        umber_studio_pins_complete_shot(b->pins, pending, NULL, NULL, 0, 0);
+        set_pin_refusal(b, MZT_PIN_REFUSAL_CAPTURE);
+        return false;
+    }
+
     const umber_studio_pin *pin = umber_studio_pins_get(b->pins, pending);
     if (pin == NULL) return false;
 
@@ -2348,6 +2507,8 @@ bool mzt_studio_bridge_process_pending_shot(mzt_studio_bridge *b, const mzt_ui *
 
     bool ok = false;
     if (mzt_renderer_draw_clean(rnd, frame, true)) {
+        mkdir_parent(png_path);
+        mkdir_parent(umbf_path);
         ok = mzt_renderer_save_image(rnd, png_path, NULL, 0U) &&
              mzt_renderer_save_umbf(rnd, frame, ui, umbf_path, NULL, 0U);
     }
@@ -2358,7 +2519,8 @@ bool mzt_studio_bridge_process_pending_shot(mzt_studio_bridge *b, const mzt_ui *
 
 bool mzt_studio_bridge_update_thumb(mzt_studio_bridge *b, const mzt_ui *ui, mzt_renderer *rnd,
                                     const umber_frame *frame, int win_w, int win_h) {
-    if (b == NULL || !b->active || b->thumb == NULL || ui == NULL || rnd == NULL || frame == NULL) {
+    if (b == NULL || !b->active || b->thumb == NULL || ui == NULL || rnd == NULL || frame == NULL ||
+        mzt_ui_surface_is_sensitive(ui)) {
         return false;
     }
     uint64_t nid = b->selected_node_id != 0ULL ? b->selected_node_id : 1ULL;
@@ -2506,7 +2668,7 @@ static void paste_clipboard_to_pin(mzt_studio_bridge *b) {
     }
 }
 
-static bool dispatch_pin_pointer(mzt_studio_bridge *b, const mzt_ui *ui, int ptr_kind,
+static bool dispatch_pin_pointer(mzt_studio_bridge *b, mzt_ui *ui, int ptr_kind,
                                  float mx, float my, float lx, float ly, int cw, int ch,
                                  SDL_Window *main_win) {
     int pin_idx = -1;
@@ -2516,23 +2678,40 @@ static bool dispatch_pin_pointer(mzt_studio_bridge *b, const mzt_ui *ui, int ptr
     }
     if (pev == UMBER_STUDIO_PIN_EV_DROP_REQUEST) {
         int idx = mzt_studio_bridge_drop_pin_at(b, ui, lx, ly, cw, ch);
+        b->swallow_app_mouse_up = true;
         if (idx >= 0) {
-            b->swallow_app_mouse_up = true;
-            if (main_win != NULL) SDL_StartTextInput(main_win);
+            sync_main_window_text_input(b, ui, main_win);
+        }
+    } else if (pev == UMBER_STUDIO_PIN_EV_RETAKE_REQUEST) {
+        b->swallow_app_mouse_up = true;
+        if (mzt_ui_surface_is_sensitive(ui)) {
+            clear_pending_pin_shot(b);
+            set_pin_refusal(b, MZT_PIN_REFUSAL_CAPTURE);
         }
     } else if (pev == UMBER_STUDIO_PIN_EV_REMOVED) {
-        if (main_win != NULL) SDL_StopTextInput(main_win);
+        b->swallow_app_mouse_up = true;
+        sync_main_window_text_input(b, ui, main_win);
         (void)mzt_studio_bridge_save_pins(b, NULL, NULL, 0U);
     } else if (pev == UMBER_STUDIO_PIN_EV_MOVED && pin_idx >= 0) {
         reanchor_moved_pin(b, ui, pin_idx, cw, ch);
     } else if (pev == UMBER_STUDIO_PIN_EV_OPENED) {
         b->pins_visible = true;
-        if (main_win != NULL) SDL_StartTextInput(main_win);
+        sync_main_window_text_input(b, ui, main_win);
     } else if (pev == UMBER_STUDIO_PIN_EV_CLOSED) {
-        if (main_win != NULL) SDL_StopTextInput(main_win);
+        sync_main_window_text_input(b, ui, main_win);
         if (b->pins_dirty_save) (void)mzt_studio_bridge_save_pins(b, NULL, NULL, 0U);
+    } else if (ptr_kind == UMBER_STUDIO_PTR_DOWN && pev == UMBER_STUDIO_PIN_EV_CONSUMED && pin_idx < 0) {
+        b->swallow_app_mouse_up = true;
     }
     return true;
+}
+
+bool mzt_studio_bridge_is_popout_event(const mzt_studio_bridge *b, const SDL_Event *ev) {
+    if (b == NULL || !b->popout_open || b->popout == NULL || ev == NULL) {
+        return false;
+    }
+    SDL_WindowID pop_id = ush_studio_window_id(b->popout);
+    return pop_id != 0U && sdl_event_window_id(ev) == pop_id;
 }
 
 void mzt_studio_bridge_cancel_interaction(mzt_studio_bridge *b) {
@@ -2541,6 +2720,23 @@ void mzt_studio_bridge_cancel_interaction(mzt_studio_bridge *b) {
     b->isolate_pan_dragging = false;
     umber_studio_focus_lost(b->studio);
     umber_studio_pins_focus_lost(b->pins);
+}
+
+void mzt_studio_bridge_on_window_hidden(mzt_studio_bridge *b, mzt_ui *ui, SDL_Window *main_win) {
+    (void)ui;
+    if (b == NULL) return;
+    mzt_studio_bridge_cancel_interaction(b);
+    clear_pending_pin_shot(b);
+    clear_pin_refusal(b);
+    b->pins_visible = false;
+    if (b->pins != NULL) {
+        umber_studio_pins_set_armed(b->pins, 0);
+        (void)umber_studio_pins_set_open(b->pins, -1);
+    }
+    umber_studio_sdl_apply_cursor(&b->cursors, UMBER_STUDIO_CURSOR_DEFAULT);
+    if (main_win != NULL) {
+        SDL_StopTextInput(main_win);
+    }
 }
 
 bool mzt_studio_bridge_handle_event(mzt_studio_bridge *b, mzt_ui *ui, mzt_renderer *rnd,
@@ -2661,29 +2857,43 @@ bool mzt_studio_bridge_handle_event(mzt_studio_bridge *b, mzt_ui *ui, mzt_render
         return false;
     }
 
+    bool sensitive = mzt_ui_surface_is_sensitive(ui);
+    if (sensitive && b->pins != NULL &&
+        (b->pins_visible || umber_studio_pins_armed(b->pins) != 0 ||
+         umber_studio_pins_open_index(b->pins) >= 0 ||
+         umber_studio_pins_pending_shot(b->pins) >= 0)) {
+        suppress_pins_on_sensitive(b, ui, main_win);
+    }
+
     /* 3. Global Studio & Pin visibility toggle hotkeys (F12 / F9). */
-    if (ev->type == SDL_EVENT_KEY_DOWN && !mzt_ui_overlay_active(ui)) {
-        if (ev->key.key == SDLK_F12) {
+    bool plain_mod = (ev->type == SDL_EVENT_KEY_DOWN || ev->type == SDL_EVENT_KEY_UP) &&
+                     (ev->key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI | SDL_KMOD_SHIFT)) == 0;
+    bool capture_kb = mzt_ui_is_capturing_keybind(ui) && !pins_effective_visible(b);
+    if (ev->type == SDL_EVENT_KEY_DOWN) {
+        if (ev->key.key == SDLK_F12 && !mzt_ui_overlay_active(ui)) {
             mzt_studio_bridge_set_active(b, !b->active);
             if (rnd != NULL) mzt_renderer_sync_studio_recording(rnd);
             mzt_studio_bridge_sync(b, ui, rnd, win_w, win_h);
             if (out_consumed != NULL) *out_consumed = true;
             return true;
         }
-        if (ev->key.key == SDLK_F9) {
+        if (ev->key.key == SDLK_F9 && plain_mod && !capture_kb) {
             if (out_consumed != NULL) *out_consumed = true;
             if (ev->key.repeat) return false;
-            mzt_studio_bridge_toggle_pins(b, main_win);
-            return true;
+            return mzt_studio_bridge_toggle_pins_for_ui(b, ui, main_win);
         }
     } else if (ev->type == SDL_EVENT_KEY_UP) {
-        if (ev->key.key == SDLK_F12 || ev->key.key == SDLK_F9) {
+        if (ev->key.key == SDLK_F12 && !mzt_ui_overlay_active(ui)) {
+            if (out_consumed != NULL) *out_consumed = true;
+            return false;
+        }
+        if (ev->key.key == SDLK_F9 && plain_mod && !capture_kb) {
             if (out_consumed != NULL) *out_consumed = true;
             return false;
         }
     }
 
-    bool pins_vis = pins_effective_visible(b);
+    bool pins_vis = !sensitive && pins_effective_visible(b);
     bool pin_card_open = pins_vis && (umber_studio_pins_open_index(b->pins) >= 0);
     bool pins_armed = pins_vis && (umber_studio_pins_armed(b->pins) != 0);
 
@@ -2715,11 +2925,11 @@ bool mzt_studio_bridge_handle_event(mzt_studio_bridge *b, mzt_ui *ui, mzt_render
                     if (pev == UMBER_STUDIO_PIN_EV_SAVED) {
                         (void)mzt_studio_bridge_save_pins(b, NULL, NULL, 0U);
                         (void)umber_studio_pins_set_open(b->pins, -1);
-                        if (main_win != NULL) SDL_StopTextInput(main_win);
+                        sync_main_window_text_input(b, ui, main_win);
                         redraw = true;
                     } else if (pev == UMBER_STUDIO_PIN_EV_CLOSED) {
                         if (b->pins_dirty_save) (void)mzt_studio_bridge_save_pins(b, NULL, NULL, 0U);
-                        if (main_win != NULL) SDL_StopTextInput(main_win);
+                        sync_main_window_text_input(b, ui, main_win);
                         redraw = true;
                     } else if (pev == UMBER_STUDIO_PIN_EV_CONSUMED) {
                         b->pins_dirty_save = true;
@@ -2741,7 +2951,7 @@ bool mzt_studio_bridge_handle_event(mzt_studio_bridge *b, mzt_ui *ui, mzt_render
         if (ev->type == SDL_EVENT_KEY_DOWN) {
             if (out_consumed != NULL) *out_consumed = true;
             if (ev->key.key == SDLK_ESCAPE) {
-                close_pins_overlay(b, main_win);
+                close_pins_overlay_ui(b, ui, main_win);
                 return true;
             }
             return false;
@@ -2925,7 +3135,7 @@ bool mzt_studio_bridge_handle_event(mzt_studio_bridge *b, mzt_ui *ui, mzt_render
             }
             if (ptr_kind == UMBER_STUDIO_PTR_DOWN) {
                 (void)umber_studio_pins_set_open(b->pins, -1);
-                if (main_win != NULL) SDL_StopTextInput(main_win);
+                sync_main_window_text_input(b, ui, main_win);
                 if (b->pins_dirty_save) (void)mzt_studio_bridge_save_pins(b, NULL, NULL, 0U);
                 b->swallow_app_mouse_up = true;
                 if (out_consumed != NULL) *out_consumed = true;
@@ -3433,9 +3643,44 @@ static umber_studio_canvas_ops make_vk_sink_ops(vk_canvas_sink *state) {
     };
 }
 
+static void draw_pin_refusal_banner(const mzt_studio_bridge *b, const umber_studio_canvas_ops *ops,
+                                    int frame_w, float d) {
+    if (b == NULL || ops == NULL || b->pin_refusal[0] == '\0' || frame_w <= 0) {
+        return;
+    }
+    int text_sz = (int)lroundf(13.0f * d);
+    float adv = umber_studio_mono_advance(b->studio, text_sz, 700);
+    if (!(adv > 0.0f)) {
+        adv = 7.5f * d;
+    }
+    float line = roundf(1.4f * (float)text_sz);
+    float inset = roundf(14.0f * d);
+    float margin = roundf(8.0f * d);
+    int fits = (int)fmaxf(1.0f, ((float)frame_w - 2.0f * margin - 2.0f * inset) / adv);
+    size_t len = umber_studio_over_prefix(b->pin_refusal, fits, 0);
+    if (len == 0U) {
+        return;
+    }
+    float bw = ceilf((float)len * adv) + 2.0f * inset;
+    float bh = line + roundf(10.0f * d);
+    float bx = roundf(((float)frame_w - bw) * 0.5f);
+    if (bx < margin) {
+        bx = margin;
+    }
+    float hair = fmaxf(1.0f, roundf(d));
+    if (ops->shadow != NULL) {
+        ops->shadow(ops->user, bx, margin + 2.0f * d, bw, bh, bh * 0.5f, 12.0f * d, MZT_RGBA(0, 0, 0, 120));
+    }
+    ops->fill(ops->user, bx, margin, bw, bh, bh * 0.5f, MZT_RGBA(168, 36, 44, 245));
+    ops->border(ops->user, bx, margin, bw, bh, hair, bh * 0.5f, MZT_RGBA(255, 200, 200, 230));
+    ops->text_mono(ops->user, bx + inset, margin, bh, (float)text_sz, 700, MZT_RGBA(255, 255, 255, 255),
+                   b->pin_refusal, (uint32_t)len);
+}
+
 bool mzt_studio_bridge_has_overlay(const mzt_studio_bridge *b) {
     if (b == NULL) return false;
     if (b->active || mzt_studio_bridge_inspector_parts(b) != 0U) return true;
+    if (pin_refusal_active(b, (uint64_t)mzt_now_ms())) return true;
     if (!pins_effective_visible(b)) return false;
     return umber_studio_pins_armed(b->pins) != 0 ||
            umber_studio_pins_count(b->pins) > 0 ||
@@ -3449,7 +3694,10 @@ void mzt_studio_bridge_draw_vk_overlay(mzt_studio_bridge *b, const mzt_ui *ui,
     if (b->overlay_target != NULL && view->target != b->overlay_target) return;
     if (!mzt_studio_bridge_has_overlay(b)) return;
 
-    bool pins_vis = pins_effective_visible(b);
+    uint64_t now_ms = (uint64_t)mzt_now_ms();
+    bool sensitive = mzt_ui_surface_is_sensitive(ui);
+    bool pins_vis = !sensitive && pins_effective_visible(b);
+    bool show_refusal = pin_refusal_active(b, now_ms);
     float sx = b->scale_x > 0.0f ? b->scale_x : 1.0f;
     float d = b->scale_y > 0.0f ? b->scale_y : 1.0f;
     int log_w = b->last_win_w > 0 ? b->last_win_w : (int)lroundf((float)view->width / sx);
@@ -3475,7 +3723,7 @@ void mzt_studio_bridge_draw_vk_overlay(mzt_studio_bridge *b, const mzt_ui *ui,
     }
 
     /* Stage 2: Studio workspace + embedded Inspector (or standalone Inspector if Studio closed). */
-    umber_studio_set_clock_and_density(b->studio, (uint64_t)mzt_now_ms(), d);
+    umber_studio_set_clock_and_density(b->studio, now_ms, d);
     if (b->active) {
         umber_studio_draw_overlay(b->studio, view, sink);
     } else if (mzt_studio_bridge_inspector_parts(b) != 0U) {
@@ -3489,6 +3737,9 @@ void mzt_studio_bridge_draw_vk_overlay(mzt_studio_bridge *b, const mzt_ui *ui,
     /* Stage 3: Open pin note card (re-drawing open badge over shadow & under card) + armed banner OVER panel. */
     if (pins_vis && (umber_studio_pins_open_index(b->pins) >= 0 || umber_studio_pins_armed(b->pins))) {
         umber_studio_pins_draw_card(b->pins, b->studio, &ops, canvas, view->width, view->height, d);
+    }
+    if (show_refusal) {
+        draw_pin_refusal_banner(b, &ops, view->width, d);
     }
 }
 
@@ -3738,7 +3989,10 @@ bool mzt_studio_bridge_emit_canvas_overlay(mzt_studio_bridge *b, const mzt_ui *u
                                         char **io_text, size_t *io_text_used, size_t *io_text_cap) {
     if (b == NULL || !mzt_studio_bridge_has_overlay(b)) return false;
 
-    bool pins_vis = pins_effective_visible(b);
+    uint64_t now_ms = (uint64_t)mzt_now_ms();
+    bool sensitive = mzt_ui_surface_is_sensitive(ui);
+    bool pins_vis = !sensitive && pins_effective_visible(b);
+    bool show_refusal = pin_refusal_active(b, now_ms);
     float sx = b->scale_x > 0.0f ? b->scale_x : 1.0f;
     float d = b->scale_y > 0.0f ? b->scale_y : 1.0f;
     int log_w = b->last_win_w > 0 ? b->last_win_w : (int)lroundf((float)vw / sx);
@@ -3782,10 +4036,13 @@ bool mzt_studio_bridge_emit_canvas_overlay(mzt_studio_bridge *b, const mzt_ui *u
         umber_studio_pins_draw_marks(b->pins, b->studio, &ops, canvas, vw, vh, d);
     }
     if (b->active) {
-        umber_studio_draw_canvas(b->studio, &ops, vw, vh, d, (uint64_t)mzt_now_ms());
+        umber_studio_draw_canvas(b->studio, &ops, vw, vh, d, now_ms);
     }
     if (pins_vis && (umber_studio_pins_open_index(b->pins) >= 0 || umber_studio_pins_armed(b->pins))) {
         umber_studio_pins_draw_card(b->pins, b->studio, &ops, canvas, vw, vh, d);
+    }
+    if (show_refusal) {
+        draw_pin_refusal_banner(b, &ops, vw, d);
     }
 
     /* Resolve final text pointers after all text buffer reallocs have settled. */

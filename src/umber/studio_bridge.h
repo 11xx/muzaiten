@@ -66,11 +66,16 @@ bool mzt_studio_bridge_needs_recording(const mzt_studio_bridge *b);
 void mzt_studio_bridge_set_overlay_target(mzt_studio_bridge *b, const umber_target *target);
 void mzt_studio_bridge_set_glass_tier(mzt_studio_bridge *b, mzt_renderer *rnd, umber_glass tier, bool explicit_fallback);
 
-/* Pin visibility, arming, open-card, drag, and flash helpers. */
+/* Pin visibility, arming, refusal, open-card, drag, and flash helpers. */
 void mzt_studio_bridge_set_pins_visible(mzt_studio_bridge *b, bool visible);
 bool mzt_studio_bridge_pins_visible(const mzt_studio_bridge *b);
 void mzt_studio_bridge_arm_pin_mode(mzt_studio_bridge *b, bool armed);
 void mzt_studio_bridge_toggle_pins(mzt_studio_bridge *b, SDL_Window *main_win);
+bool mzt_studio_bridge_toggle_pins_for_ui(mzt_studio_bridge *b, mzt_ui *ui, SDL_Window *main_win);
+bool mzt_studio_bridge_pin_refusal_active(const mzt_studio_bridge *b, uint64_t now_ms);
+const char *mzt_studio_bridge_pin_refusal(const mzt_studio_bridge *b);
+bool mzt_studio_bridge_tick(mzt_studio_bridge *b, uint64_t now_ms);
+int mzt_studio_bridge_wait_ms(const mzt_studio_bridge *b, uint64_t now_ms, int max_ms);
 bool mzt_studio_bridge_open_pin(mzt_studio_bridge *b, int index);
 bool mzt_studio_bridge_is_dragging(const mzt_studio_bridge *b);
 bool mzt_studio_bridge_flash_active(const mzt_studio_bridge *b, uint64_t now_ms);
@@ -110,7 +115,9 @@ bool mzt_studio_bridge_update_thumb(mzt_studio_bridge *b, const mzt_ui *ui, mzt_
 /* Pop-out OS window redraw helper (no-op when pop-out is closed or hidden). */
 void mzt_studio_bridge_draw_popout(mzt_studio_bridge *b);
 bool mzt_studio_bridge_retry_popout(mzt_studio_bridge *b);
+bool mzt_studio_bridge_is_popout_event(const mzt_studio_bridge *b, const SDL_Event *ev);
 void mzt_studio_bridge_cancel_interaction(mzt_studio_bridge *b);
+void mzt_studio_bridge_on_window_hidden(mzt_studio_bridge *b, mzt_ui *ui, SDL_Window *main_win);
 
 /* Native Vulkan overlay callback body (draws marks -> Studio/Inspector -> open pin card). */
 void mzt_studio_bridge_draw_vk_overlay(mzt_studio_bridge *b, const mzt_ui *ui,
@@ -312,6 +319,36 @@ static inline void mzt_studio_bridge_toggle_pins(mzt_studio_bridge *b, SDL_Windo
     (void)main_win;
 }
 
+static inline bool mzt_studio_bridge_toggle_pins_for_ui(mzt_studio_bridge *b, mzt_ui *ui, SDL_Window *main_win) {
+    (void)b;
+    (void)ui;
+    (void)main_win;
+    return false;
+}
+
+static inline bool mzt_studio_bridge_pin_refusal_active(const mzt_studio_bridge *b, uint64_t now_ms) {
+    (void)b;
+    (void)now_ms;
+    return false;
+}
+
+static inline const char *mzt_studio_bridge_pin_refusal(const mzt_studio_bridge *b) {
+    (void)b;
+    return "";
+}
+
+static inline bool mzt_studio_bridge_tick(mzt_studio_bridge *b, uint64_t now_ms) {
+    (void)b;
+    (void)now_ms;
+    return false;
+}
+
+static inline int mzt_studio_bridge_wait_ms(const mzt_studio_bridge *b, uint64_t now_ms, int max_ms) {
+    (void)b;
+    (void)now_ms;
+    return max_ms;
+}
+
 static inline bool mzt_studio_bridge_open_pin(mzt_studio_bridge *b, int index) {
     (void)b;
     (void)index;
@@ -453,8 +490,20 @@ static inline bool mzt_studio_bridge_retry_popout(mzt_studio_bridge *b) {
     return false;
 }
 
+static inline bool mzt_studio_bridge_is_popout_event(const mzt_studio_bridge *b, const SDL_Event *ev) {
+    (void)b;
+    (void)ev;
+    return false;
+}
+
 static inline void mzt_studio_bridge_cancel_interaction(mzt_studio_bridge *b) {
     (void)b;
+}
+
+static inline void mzt_studio_bridge_on_window_hidden(mzt_studio_bridge *b, mzt_ui *ui, SDL_Window *main_win) {
+    (void)b;
+    (void)ui;
+    (void)main_win;
 }
 
 static inline void mzt_studio_bridge_draw_popout(mzt_studio_bridge *b) {
