@@ -3080,6 +3080,15 @@ Bytes fingerprint(const AdmitListingChromaprint &command)
     return body.result(HashedAct::ListingChromaprint);
 }
 
+bool artworkLocatorIsUrl(const std::string &locator)
+{
+    const auto token = QString::fromStdString(locator).trimmed();
+    if (token.startsWith(u"//") || token.contains(u"://")) return true;
+    const auto scheme = QUrl(token).scheme();
+    return scheme == u"http" || scheme == u"https" || scheme == u"file" || scheme == u"data"
+        || scheme == u"blob" || scheme == u"ftp";
+}
+
 std::vector<std::string> admitArtworkObservationsBatch(const Database &db,
     std::span<const AdmitArtworkObservation> observations,
     const std::function<bool()> &cancelled, CatalogueCommit &commit)
@@ -3117,18 +3126,9 @@ std::vector<std::string> admitArtworkObservationsBatch(const Database &db,
         }
     }
 
-    struct BatchCachedArtwork {
-        std::string artworkId;
-        std::string evidenceId;
-        bool hasPdq = false;
-        bool hasPlaceholder = false;
-        bool hasPalette = false;
-        int width = 0;
-        int height = 0;
-        std::array<std::uint8_t, 33> pdq2{};
-    };
-    std::map<std::array<std::uint8_t, 32>, BatchCachedArtwork> batchBySha;
-
+    // Pending observations share an artwork by digest. Reuse of evidence also
+    // requires its class, source, listing attribution and supplied measurements.
+    std::map<std::array<std::uint8_t, 32>, std::vector<Value>> batchBySha;
     std::vector<std::pair<RecordKind, Bytes>> pending;
     std::set<std::tuple<std::string, std::string, std::string>> pendingLinks;
     std::vector<std::string> resultEvidenceIds;
@@ -3184,34 +3184,58 @@ std::vector<std::string> admitArtworkObservationsBatch(const Database &db,
             || (command.hasPdq && command.pdq[32] > 100))
             fail(CoreErrorCode::Rejected, "Invalid artwork observation payload");
 
-        const bool useCatalogue = command.sourceKind == AdmitArtworkObservation::SourceKind::Catalogue
-            && !command.listing.empty();
+        using Source = AdmitArtworkObservation::SourceKind;
+        bool useCatalogue = false;
+        auto attr = object();
+        auto val = object();
+        auto source = object();
         switch (command.sourceKind) {
-        case AdmitArtworkObservation::SourceKind::Account:
-        case AdmitArtworkObservation::SourceKind::Catalogue:
+        case Source::Account:
+        case Source::Catalogue: {
             if (command.service.empty() || command.artworkKey.empty()
-                || command.artworkKey.find("://") != std::string::npos)
+                || artworkLocatorIsUrl(command.service) || artworkLocatorIsUrl(command.artworkKey))
                 fail(CoreErrorCode::Rejected, "Invalid artwork observation service/key payload");
-            if (useCatalogue) {
+            if (!command.listing.empty()) {
                 checkIdentity(command.listing, "listing");
-                if (!identityRow(db, command.listing))
+                Query listing(db, R"(SELECT r.body FROM identity i JOIN record r USING(rid)
+                    WHERE i.public_id=?1 AND r.kind='listing')", command.listing);
+                if (!listing.next())
                     fail(CoreErrorCode::Unheld, "Artwork observation listing is not held");
+                useCatalogue = command.sourceKind == Source::Catalogue
+                    && textMember(decodeRecord(listing.bytes(0), CatalogueBatch::maxRecordBytes), "scope") == "public";
+                setMember(attr, "ref", stringValue(command.listing));
             }
+            auto account = object();
+            auto &coordinates = useCatalogue ? val : account;
+            setMember(coordinates, "service", stringValue(command.service));
+            setMember(coordinates, "key", stringValue(command.artworkKey));
+            if (!useCatalogue) setMember(source, "account", std::move(account));
             break;
-        case AdmitArtworkObservation::SourceKind::Embedded:
+        }
+        case Source::Embedded: {
             checkIdentity(command.embeddedFile, "file");
             if (!identityRow(db, command.embeddedFile))
                 fail(CoreErrorCode::Unheld, "Artwork observation embedded file is not held");
-            break;
-        case AdmitArtworkObservation::SourceKind::Sidecar:
-            if (command.sidecarLocator.empty())
-                fail(CoreErrorCode::Rejected, "Invalid artwork observation sidecar locator");
-            break;
-        case AdmitArtworkObservation::SourceKind::Url:
-            if (command.url.empty())
-                fail(CoreErrorCode::Rejected, "Invalid artwork observation URL");
+            auto embedded = object();
+            setMember(embedded, "file", stringValue(command.embeddedFile));
+            if (command.embeddedPicture)
+                setMember(embedded, "picture", Value{static_cast<std::uint64_t>(*command.embeddedPicture)});
+            setMember(source, "embedded", std::move(embedded));
             break;
         }
+        case Source::Sidecar: {
+            if (command.sidecarLocator.empty() || artworkLocatorIsUrl(command.sidecarLocator))
+                fail(CoreErrorCode::Rejected, "Invalid artwork observation sidecar locator");
+            auto sidecar = object();
+            setMember(sidecar, "locator", stringValue(command.sidecarLocator));
+            setMember(source, "sidecar", std::move(sidecar));
+            break;
+        }
+        case Source::Url:
+            fail(CoreErrorCode::Rejected, "Artwork delivery URLs cannot be stored");
+        }
+        setMember(attr, "scope", stringValue(useCatalogue ? "public" : "private"));
+        if (!useCatalogue) setMember(val, "source", std::move(source));
 
         const auto atMs = command.at > 0
             ? command.at
@@ -3220,75 +3244,72 @@ std::vector<std::string> admitArtworkObservationsBatch(const Database &db,
 
         std::string artworkId;
         std::string evidenceId;
-        bool needNewEvidence = false;
         bool effectiveHasPdq = command.hasPdq;
         int effectiveWidth = static_cast<int>(command.width);
         int effectiveHeight = static_cast<int>(command.height);
         std::array<std::uint8_t, 33> effectivePdq = command.pdq;
 
-        if (const auto cached = batchBySha.find(command.sha256); cached != batchBySha.end()) {
-            artworkId = cached->second.artworkId;
-            const bool addsMissingSig = (command.hasPdq && !cached->second.hasPdq)
-                || (!command.placeholder.empty() && !cached->second.hasPlaceholder)
-                || (!command.palette.empty() && !cached->second.hasPalette);
-            if (!addsMissingSig) {
-                evidenceId = cached->second.evidenceId;
-                if (!effectiveHasPdq && cached->second.hasPdq) {
-                    effectiveHasPdq = true;
-                    effectivePdq = cached->second.pdq2;
-                    effectiveWidth = cached->second.width;
-                    effectiveHeight = cached->second.height;
-                }
-            } else {
-                needNewEvidence = true;
+        const auto attribution = encodeRecord(attr);
+        const auto privateSource = useCatalogue ? Bytes{} : encodeRecord(*member(val, "source"));
+        const auto match = [&](const Value &held) {
+            if (artworkId.empty()) artworkId = textMember(held, "subject");
+            if (textMember(held, "kind") != (useCatalogue ? "catalogue-image/1" : "private-image/1")
+                || textMember(held, "class") != (useCatalogue ? "" : "private")
+                || encodeRecord(*member(held, "attribution")) != attribution)
+                return false;
+            const auto *value = member(held, "value");
+            if (useCatalogue) {
+                if (textMember(*value, "service") != command.service || textMember(*value, "key") != command.artworkKey)
+                    return false;
+            } else if (encodeRecord(*member(value, "source")) != privateSource) {
+                return false;
             }
-        } else {
-            Query existing(db, R"(SELECT ai.public_id,ei.public_id,idx.width,idx.height,idx.pdq2,
-                idx.placeholder IS NOT NULL,idx.palette IS NOT NULL
-                FROM ops_artwork_index idx
-                JOIN identity ai ON ai.rid=idx.artwork_rid
-                JOIN identity ei ON ei.rid=idx.evidence_rid
-                WHERE idx.sha256=?1
-                ORDER BY (idx.pdq2 IS NOT NULL) DESC, (idx.placeholder IS NOT NULL) DESC,
-                         (idx.palette IS NOT NULL) DESC, idx.evidence_rid ASC
-                LIMIT 1)", ByteView(shaBytes));
-            if (existing.next()) {
-                artworkId = std::string(existing.text(0));
-                const bool storedHasPdq = !existing.null(4) && existing.bytes(4).size() == 33;
-                const bool storedHasPlaceholder = existing.integer(5) != 0;
-                const bool storedHasPalette = existing.integer(6) != 0;
-                const bool addsMissingSig = (command.hasPdq && !storedHasPdq)
-                    || (!command.placeholder.empty() && !storedHasPlaceholder)
-                    || (!command.palette.empty() && !storedHasPalette);
-                if (!addsMissingSig) {
-                    evidenceId = std::string(existing.text(1));
-                    if (!effectiveHasPdq && storedHasPdq) {
-                        effectiveHasPdq = true;
-                        std::ranges::copy(existing.bytes(4), effectivePdq.begin());
-                        effectiveWidth = static_cast<int>(existing.integer(2));
-                        effectiveHeight = static_cast<int>(existing.integer(3));
-                    }
-                    BatchCachedArtwork entry{artworkId, evidenceId, storedHasPdq, storedHasPlaceholder,
-                        storedHasPalette, static_cast<int>(existing.integer(2)),
-                        static_cast<int>(existing.integer(3)), effectivePdq};
-                    batchBySha.emplace(command.sha256, std::move(entry));
-                } else {
-                    needNewEvidence = true;
-                }
+            const auto *width = get<std::uint64_t>(member(value, "width"));
+            const auto *height = get<std::uint64_t>(member(value, "height"));
+            const auto *signatures = member(value, "signatures");
+            const auto *pdq = get<Bytes>(member(signatures, "pdq/2"));
+            const auto *placeholder = get<Bytes>(member(signatures, "placeholder/1"));
+            const auto *palette = get<Bytes>(member(signatures, "palette/1"));
+            if ((command.width && (!width || !height || *width != command.width || *height != command.height))
+                || (!command.format.empty() && textMember(*value, "format") != command.format)
+                || (command.hasPdq && (!pdq || !std::ranges::equal(*pdq, command.pdq)))
+                || (!command.placeholder.empty() && (!placeholder || *placeholder != command.placeholder))
+                || (!command.palette.empty() && (!palette || *palette != command.palette)))
+                return false;
+            artworkId = textMember(held, "subject");
+            evidenceId = textMember(held, "id");
+            if (pdq && pdq->size() == effectivePdq.size() && width && height) {
+                effectiveHasPdq = true;
+                std::ranges::copy(*pdq, effectivePdq.begin());
+                effectiveWidth = static_cast<int>(*width);
+                effectiveHeight = static_cast<int>(*height);
+            }
+            return true;
+        };
+
+        auto &batch = batchBySha[command.sha256];
+        for (auto it = batch.rbegin(); it != batch.rend(); ++it)
+            if (match(*it)) break;
+        if (evidenceId.empty()) {
+            Query existing(db, R"(SELECT r.body FROM ops_artwork_index idx
+                JOIN record r ON r.rid=idx.evidence_rid WHERE idx.sha256=?1
+                ORDER BY idx.evidence_rid DESC)", ByteView(shaBytes));
+            while (existing.next()) {
+                checkCancelled(cancelled);
+                if (match(decodeRecord(existing.bytes(0), CatalogueBatch::maxRecordBytes))) break;
             }
         }
 
-        const bool mintedNewArtwork = artworkId.empty();
-        if (mintedNewArtwork) {
+        if (artworkId.empty()) {
             artworkId = mintUnused(db, "artwork");
             auto artBody = object();
             setMember(artBody, "id", stringValue(artworkId));
             checkRecordShape(Artwork, artBody, Carrier::Mlb, ValueProfile::Muzaiten);
             checkSemanticRecord(Artwork, artBody);
             pending.emplace_back(Artwork, encodeRecord(artBody));
-            needNewEvidence = true;
         }
 
+        const bool needNewEvidence = evidenceId.empty();
         if (needNewEvidence) {
             evidenceId = mintUnused(db, "evidence");
 
@@ -3307,54 +3328,11 @@ std::vector<std::string> admitArtworkObservationsBatch(const Database &db,
                 hasAnySig = true;
             }
 
-            auto val = object();
-            if (useCatalogue) {
-                setMember(val, "service", stringValue(command.service));
-                setMember(val, "key", stringValue(command.artworkKey));
-            } else {
-                auto sourceObj = object();
-                switch (command.sourceKind) {
-                case AdmitArtworkObservation::SourceKind::Account:
-                case AdmitArtworkObservation::SourceKind::Catalogue: {
-                    auto accountSrc = object();
-                    setMember(accountSrc, "service", stringValue(command.service));
-                    setMember(accountSrc, "key", stringValue(command.artworkKey));
-                    setMember(sourceObj, "account", std::move(accountSrc));
-                    break;
-                }
-                case AdmitArtworkObservation::SourceKind::Embedded: {
-                    auto embSrc = object();
-                    setMember(embSrc, "file", stringValue(command.embeddedFile));
-                    if (command.embeddedPicture)
-                        setMember(embSrc, "picture", Value{static_cast<std::uint64_t>(*command.embeddedPicture)});
-                    setMember(sourceObj, "embedded", std::move(embSrc));
-                    break;
-                }
-                case AdmitArtworkObservation::SourceKind::Sidecar: {
-                    auto sideSrc = object();
-                    setMember(sideSrc, "locator", stringValue(command.sidecarLocator));
-                    setMember(sourceObj, "sidecar", std::move(sideSrc));
-                    break;
-                }
-                case AdmitArtworkObservation::SourceKind::Url:
-                    setMember(sourceObj, "url", stringValue(command.url));
-                    break;
-                }
-                setMember(val, "source", std::move(sourceObj));
-            }
             setMember(val, "sha256", Value{shaBytes});
             if (!command.format.empty()) setMember(val, "format", stringValue(command.format));
             if (command.width > 0) setMember(val, "width", Value{static_cast<std::uint64_t>(command.width)});
             if (command.height > 0) setMember(val, "height", Value{static_cast<std::uint64_t>(command.height)});
             if (hasAnySig) setMember(val, "signatures", std::move(sigs));
-
-            auto attr = object();
-            if (useCatalogue) {
-                setMember(attr, "scope", stringValue("public"));
-                setMember(attr, "ref", stringValue(command.listing));
-            } else {
-                setMember(attr, "scope", stringValue("private"));
-            }
 
             auto evBody = object();
             setMember(evBody, "id", stringValue(evidenceId));
@@ -3373,11 +3351,7 @@ std::vector<std::string> admitArtworkObservationsBatch(const Database &db,
                 fail(CoreErrorCode::Rejected, std::string("Invalid artwork observation: ") + error.what());
             }
             pending.emplace_back(Evidence, encodeRecord(evBody));
-
-            batchBySha.insert_or_assign(command.sha256, BatchCachedArtwork{
-                artworkId, evidenceId, command.hasPdq, !command.placeholder.empty(),
-                !command.palette.empty(), static_cast<int>(command.width),
-                static_cast<int>(command.height), command.pdq});
+            batch.push_back(std::move(evBody));
         }
 
         const std::string &depictedSubject = !command.release.empty() ? command.release : command.recording;

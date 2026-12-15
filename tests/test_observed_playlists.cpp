@@ -1,9 +1,16 @@
+#include "musicdata/TransformRecords.h"
+#include "domain/DomainStoreFixture.h"
+#include "domain/ProcessCoordinator.h"
+#include "musicdata/TypeId.h"
+#include "runtime/ObservedExport.h"
+#include <QTimer>
 #include "extensions/ExtensionTypes.h"
 #include "musicdata/DocumentReader.h"
 #include "musicdata/ReaderRules.h"
 #include "runtime/ObservedPlaylists.h"
 
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QFile>
 #include <QJsonDocument>
 #include <QTemporaryDir>
@@ -69,6 +76,266 @@ qint64 integer(const md::Value *record, std::string_view key)
     const auto *value = md::get<std::uint64_t>(md::member(record, key));
     return value ? qint64(*value) : -1;
 }
+namespace d = muzaiten::domain;
+
+template<class T, class Start>
+T await(Start start)
+{
+    std::optional<d::CoreResult<T>> result;
+    QEventLoop loop;
+    start([&](d::CoreResult<T> value) { result.emplace(std::move(value)); loop.quit(); });
+    if (!result) {
+        QTimer::singleShot(10000, &loop, &QEventLoop::quit);
+        loop.exec();
+    }
+    if (!result) throw std::runtime_error("Timed out waiting for import");
+    return d::detail::checkedResult(std::move(*result));
+}
+
+void verifyArtwork()
+{
+    using namespace md;
+    using d::detail::checkedResult;
+    const auto check = [](bool ok, const QString &why) {
+        if (!ok) throw std::runtime_error(why.toStdString());
+    };
+    QTemporaryDir root;
+    check(root.isValid(), "Fixture directory");
+    const auto profileFor = [&](QString sub) {
+        AppPaths::Profile profile;
+        profile.root = root.filePath(sub);
+        profile.data = profile.root + "/data";
+        profile.state = profile.root + "/state";
+        profile.config = profile.root + "/config";
+        profile.cache = profile.root + "/cache";
+        return profile;
+    };
+    const auto profile = profileFor("source");
+    const auto generation = d::GenerationId::mint();
+    const auto path = checkedResult(d::CorePath::checked(profile, generation));
+    auto core = checkedResult(d::DomainStoreFixture::open(path, d::CoreOpen::Initialize));
+    const auto origin = checkedResult(core.installation()).writerOrigin;
+    auto pointer = object();
+    setMember(pointer, "generation", stringValue(generation.text()));
+    setMember(pointer, "version", Value{std::uint64_t{1}});
+    const auto raw = encodeRecord(pointer);
+    QFile selected(profile.data + "/generations/selected.cbor");
+    check(selected.open(QIODevice::NewOnly | QIODevice::WriteOnly)
+          && selected.setPermissions(QFile::ReadOwner | QFile::WriteOwner)
+          && selected.write(reinterpret_cast<const char *>(raw.data()), qint64(raw.size())) == qint64(raw.size()),
+          "Could not pin fixture generation");
+    selected.close();
+    const auto mint = [](std::string_view name) { return TypeId::mint(name).format(); };
+    const auto rec = mint("recording"), pub = mint("listing"), priv = mint("listing");
+    const auto seed = [&](RecordKind kind, const Value &body) {
+        const auto bytes = encodeRecord(body);
+        const d::CatalogueRecord record{kind, bytes};
+        checkedResult(d::DomainStoreFixture::accept(core, {{Carrier::Mlb, origin, {}, {}}, {&record, 1}}));
+    };
+    const auto idBody = [](std::string_view id) {
+        auto body = object();
+        setMember(body, "id", stringValue(id));
+        return body;
+    };
+    const auto link = [&](std::string_view from, std::string_view relation, std::string_view to) {
+        auto body = idBody(mint("link"));
+        setMember(body, "origin", stringValue(origin));
+        setMember(body, "relation", stringValue(relation));
+        setMember(body, "from", stringValue(from));
+        setMember(body, "to", stringValue(to));
+        setMember(body, "state", stringValue("accepted"));
+        setMember(body, "at", Value{std::uint64_t{1}});
+        setMember(body, "supersedes", Value{Value::Array{}});
+        seed(RecordKind::Link, body);
+    };
+    seed(RecordKind::Recording, idBody(rec));
+    for (const auto &id : {pub, priv}) {
+        auto body = idBody(id);
+        setMember(body, "scope", stringValue(id == pub ? "public" : "account"));
+        setMember(body, "service", stringValue("music"));
+        setMember(body, "key", stringValue("T"));
+        seed(RecordKind::Listing, body);
+        link(id, "listing-of", rec);
+        d::detail::Database writer(path.filePath().toStdString(), true);
+        d::detail::write(writer, "INSERT INTO ops_observation_identity VALUES(?,?,?,'music','track','T','listing',?)",
+                         id == pub ? 0 : 1, id == pub ? "" : "extension", id == pub ? "" : "one", id);
+    }
+    Bytes thumb(25, 0);
+    thumb[3] = 7;
+    thumb.back() = 255;
+    const Bytes palette{1,0,0,0,0,0,0,4,0}, pdq(33, 0x55);
+    const auto image = [&](const std::string &art, const std::string &listing, std::uint8_t byte, bool measured) {
+        const bool catalogue = listing == pub;
+        auto evidence = idBody(mint("evidence"));
+        const auto id = std::string(textMember(evidence, "id"));
+        setMember(evidence, "subject", stringValue(art));
+        setMember(evidence, "origin", stringValue(origin));
+        setMember(evidence, "at", Value{std::uint64_t{2}});
+        setMember(evidence, "method", stringValue("derived"));
+        setMember(evidence, "kind", stringValue(catalogue ? "catalogue-image/1" : "private-image/1"));
+        auto attribution = object();
+        setMember(attribution, "scope", stringValue(catalogue ? "public" : "private"));
+        setMember(attribution, "ref", stringValue(listing));
+        setMember(evidence, "attribution", std::move(attribution));
+        auto locator = object();
+        setMember(locator, "service", stringValue("music"));
+        setMember(locator, "key", stringValue(catalogue ? "public-image" : "private-image-key"));
+        auto value = object();
+        if (catalogue) value = std::move(locator);
+        else {
+            auto source = object();
+            setMember(source, "account", std::move(locator));
+            setMember(value, "source", std::move(source));
+            setMember(evidence, "class", stringValue("private"));
+        }
+        setMember(value, "sha256", Value{Bytes(32, byte)});
+        if (measured) {
+            auto sigs = object();
+            setMember(sigs, "placeholder/1", Value{thumb});
+            setMember(sigs, "palette/1", Value{palette});
+            setMember(sigs, "pdq/2", Value{pdq});
+            setMember(value, "signatures", std::move(sigs));
+        }
+        setMember(evidence, "value", std::move(value));
+        seed(RecordKind::Evidence, evidence);
+        return id;
+    };
+    const auto art = mint("artwork");
+    seed(RecordKind::Artwork, idBody(art));
+    const auto publicEvidence = image(art, pub, 1, true);
+    const auto privateEvidence = image(art, priv, 1, true);
+    link(rec, "depicted-by", art);
+
+    auto row = [](QString key, QString scope) {
+        auto item = track(key);
+        item["source"] = Object{{"service", "music"}, {"item", "track"}, {"key", "T"}, {"scope", scope}};
+        return item;
+    };
+    auto a = row("first", "public"), b = row("second", "public"), c = row("third", "account");
+    auto unheld = row("hint", "public"), provisional = row("staged", "public");
+    unheld["source"] = Object{{"service", "music"}, {"item", "track"}, {"key", "other"}, {"scope", "public"}};
+    unheld["recording_id"] = QString::fromStdString(rec);
+    provisional["artwork"] = Object{{"provisional", true}, {"ref", "https://example.invalid/secret"}};
+    ObservedPlaylists store(profile);
+    QString error;
+    const auto observed = store.observe(detail({a,b,c,unheld,provisional}, 5), &error);
+    const auto id = observed["id"].toString(), revision = observed["revision"].toString();
+    const auto out = store.exportMzt(id, revision, &error);
+    check(!out.isEmpty(), error);
+    const auto doc = records(out);
+    const auto coverage = out["coverage"].toObject();
+    check(coverage["matched"] == 3 && coverage["unbound"] == 1 && coverage["excluded"] == 1
+        && coverage["pdq"] == 3 && coverage["palette"] == 3 && coverage["placeholder"] == 3,
+        QString::fromUtf8(QJsonDocument(coverage).toJson()));
+    check(nth(doc, "artwork") && !nth(doc, "artwork", 1) && nth(doc, "evidence", 1)
+        && !nth(doc, "evidence", 2) && nth(doc, "link") && !nth(doc, "link", 1), "Wrong artwork closure");
+    for (int i = 0; i < 5; ++i) {
+        const auto *place = nth(doc, "occurrence", i);
+        check(place && textMember(*place, "id") == observed["items"].toArray().at(i).toObject()["occurrence_id"].toString().toStdString()
+              && textMember(*place, "status") == (i < 3 ? "resolved" : "unresolved")
+              && textMember(*place, "bound_to") == (i < 2 ? pub : i == 2 ? priv : ""), "Wrong occurrence linkage");
+    }
+    const auto file = root.filePath("private.mzt");
+    check(ObservedExport::publish(out, file), "Cannot publish private file");
+    check(readMztForImport(file.toStdString()).carrier == Carrier::Mzt, "Native ingress");
+    const auto destination = checkedResult(d::HistoryPath::checked(profileFor("receiver"), d::GenerationId::mint()));
+    muzaiten::test::ProcessCoordinator importer;
+    await<void>([&](auto ready) {
+        importer = muzaiten::test::makeProcessCoordinator(destination, d::DomainOpen::InitializePair, ready);
+    });
+    const auto imported = await<d::PortableImportOutcome>([&](auto reply) {
+        checkedResult(importer->submit(importer.get(), d::ImportPortable{file.toStdString(), {}}, reply));
+    });
+    check(imported.playlists == 1, "Offline playlist import");
+    auto receiver = checkedResult(d::CoreStore::open(destination.corePath()));
+    for (const auto &e : {publicEvidence, privateEvidence}) {
+        const auto held = checkedResult(receiver.find(e));
+        check(held.has_value(), "Missing imported evidence");
+        const auto body = decodeRecord(held->body);
+        const auto *sigs = member(member(body, "value"), "signatures");
+        check(get<Bytes>(member(sigs, "pdq/2")) && *get<Bytes>(member(sigs, "pdq/2")) == pdq
+            && get<Bytes>(member(sigs, "placeholder/1")) && *get<Bytes>(member(sigs, "placeholder/1")) == thumb
+            && get<Bytes>(member(sigs, "palette/1")) && *get<Bytes>(member(sigs, "palette/1")) == palette,
+            "Changed imported signature bytes");
+    }
+
+    const auto shared = store.exportMzt(id, revision, &error, true, true);
+    check(!shared.isEmpty(), error);
+    const auto portable = records(shared);
+    check(nth(portable, "evidence") && !nth(portable, "evidence", 1)
+        && textMember(*nth(portable, "evidence"), "id") == publicEvidence && nth(portable, "link")
+        && !nth(portable, "binding"), "Share leaked private evidence or dropped catalogue image");
+    const auto bytes = QByteArray::fromBase64(shared["mzt_base64"].toString().toLatin1());
+    check(!bytes.contains("private-image-key") && !bytes.contains("secret") && !bytes.contains("artwork_receipt")
+        && !bytes.contains("conn-one"), "Disallowed source");
+    const auto plain = store.exportMzt(id, revision, &error, true);
+    check(!plain.isEmpty() && !nth(records(plain), "artwork"), error);
+    const auto other = store.observe(detail({c}, 1, false, "another"), &error);
+    check(store.exportMzt(other["id"].toString())["coverage"].toObject()["unbound"] == 1, "Cross-account artwork");
+    const auto pending = row("pending", "public");
+    auto pinned = pending;
+    pinned["artwork"] = Object{{"sha256", QString("02").repeated(32)}};
+    const auto later = store.observe(detail({pinned}, 1), &error);
+    const auto pendingRevision = later["revision"].toString();
+    check(store.exportMzt(id, pendingRevision)["coverage"].toObject()["pending"] == 1, "Unpinned replacement");
+    const auto art2 = mint("artwork");
+    seed(RecordKind::Artwork, idBody(art2));
+    image(art2, pub, 2, false);
+    link(rec, "depicted-by", art2);
+    const auto unsignedFile = store.exportMzt(id, pendingRevision, &error);
+    check(unsignedFile["coverage"].toObject()["pending"] == 1 && nth(records(unsignedFile), "artwork"),
+        "Unsigned observation");
+    const auto unsignedSnapshot = store.observe(detail({pinned}, 1), &error);
+    image(art2, pub, 2, true);
+    check(store.exportMzt(id, unsignedSnapshot["revision"].toString())["coverage"].toObject()["pdq"] == 1,
+        "Unsigned snapshot lost the matching measurement");
+    const auto signedFile = store.exportMzt(id, pendingRevision, &error);
+    check(signedFile["coverage"].toObject()["placeholder"] == 1, "Pinned late measurement");
+    const auto ambiguous = store.observe(detail({pending}, 1), &error);
+    check(store.exportMzt(id, ambiguous["revision"].toString())["coverage"].toObject()["ambiguous"] == 1,
+        "Ambiguous edition was guessed");
+    check(ObservedPlaylists(profile).exportMzt(id, revision, &error) == out, "Historical cover drift");
+    const auto copy = store.fork("Recovered copy", store.read(id, revision)["items"].toArray(), &error);
+    check(store.exportMzt(copy["id"].toString())["coverage"] == coverage, "Recovery lost evidence");
+    auto changed = copy["items"].toArray().at(2).toObject();
+    changed["source_account"] = "another";
+    const auto wrongOwner = store.fork("Different owner", {changed}, &error);
+    check(!nth(records(store.exportMzt(wrongOwner["id"].toString())), "artwork"), "Reused foreign receipt");
+    ExtensionPlaylistDetail remote;
+    remote.playlistId = "remote";
+    remote.title = "Recovery";
+    remote.revision = "remote-version";
+    remote.complete = true;
+    remote.collectionKind = "finite";
+    remote.totalCount = 1;
+    remote.items.append(ExtensionPlaylistItem{"T", "recovery", {}, {}});
+    const auto recovery = store.preserveRemote("extension", "one", 3, "music", remote, &error);
+    const auto backup = store.exportMzt(recovery["id"].toString(), recovery["revision"].toString(), &error);
+    check(!backup.isEmpty() && backup["coverage"].toObject()["matched"] == 1
+        && textMember(*nth(records(backup), "occurrence"), "bound_to") == priv, "Recovery binding");
+    check(selected.remove(), "Could not detach fixture generation");
+    check(store.exportMzt(id, revision, &error) == out, "Sealed evidence depends on live Core");
+
+    Array many;
+    for (int i = 0; i < 5000; ++i) {
+        auto item = track(QString::number(i));
+        QString title;
+        for (int block = 0; block < 8; ++block)
+            title += QString::fromLatin1(QCryptographicHash::hash(QByteArray::number(i * 8 + block),
+                QCryptographicHash::Sha256).toHex());
+        item["title"] = title;
+        many.append(item);
+    }
+    const auto large = store.fork("Large", many, &error);
+    const auto largeId = large["id"].toString(), largeRevision = large["revision"].toString();
+    check(!largeId.isEmpty() && store.exportMzt(largeId, largeRevision, &error).isEmpty()
+          && error.contains(".mzt"), "Oversized inline reply accepted");
+    const auto destinationFile = root.filePath("large.mzt");
+    const auto written = store.exportMzt(largeId, largeRevision, &error, false, false, destinationFile);
+    check(written["written"].toBool() && !written.contains("mzt_base64")
+        && QJsonDocument(written).toJson().size() < 1024 && QFileInfo(destinationFile).size() > 768 * 1024
+        && readMztForImport(destinationFile.toStdString()).carrier == Carrier::Mzt, error);
+}
 } // namespace
 
 int main(int argc, char **argv)
@@ -126,7 +393,7 @@ int main(int argc, char **argv)
     conflict.insert("session", Object{{"extension_id", "different"}, {"connection_id", "c"}, {"connection_generation", 1}});
     CHECK(store.observe(conflict).isEmpty());
     const auto exact = store.exportMzt(id, {}, &error);
-    CHECK(!exact.isEmpty() && exact["losses"].toArray().isEmpty());
+    CHECK(!exact.isEmpty() && exact["losses"].toArray().contains("artwork-unbound"_L1));
     CHECK(store.commit(id, complete, rows, &error)["revision"] == complete);
     CHECK(store.history(id).size() == 2 && !store.read(id)["local"].toBool());
     CHECK(store.observe(detail({first, first}, 2)).isEmpty());
@@ -276,7 +543,7 @@ int main(int argc, char **argv)
     const auto pageId = end["revision"].toString();
     CHECK(!pageId.isEmpty() && end["complete"].toBool());
     const auto replay = store.exportMzt(paged, pageId, &error);
-    CHECK(!replay.isEmpty() && replay["losses"].toArray().isEmpty());
+    CHECK(!replay.isEmpty() && replay["coverage"].toObject()["unbound"] == 152);
     CHECK(store.observe(tail, &error, pageStart["revision"].toString()) == end);
     CHECK(store.history(paged).size() == 2 && replay == ObservedPlaylists(profile).exportMzt(paged, pageId));
     const auto pagedDoc = records(replay);
@@ -365,5 +632,14 @@ int main(int argc, char **argv)
     CHECK(store.read(followId, pinnedId)["title"] == "Pinned"_L1);
     CHECK(!store.observe(detail(all, 3, false, "follow"), &error).isEmpty());
     CHECK(store.read(followId)["count"].toInt() == 3);
+    try {
+        verifyArtwork();
+    } catch (const d::detail::Failure &failure) {
+        qCritical() << failure.error.detail;
+        return 1;
+    } catch (const std::exception &failure) {
+        qCritical() << failure.what();
+        return 1;
+    }
     return 0;
 }

@@ -1383,7 +1383,7 @@ void CoreChromaprintEvidenceTest::draft6ArtworkIndexBatchAndResolution()
     //  [1] private-image/1 (Embedded) on fileRecId with sigB
     //  [2] duplicate sha256 of [0] on recB (must reuse [0]'s artwork entity via ops_artwork_index sha256 dedup!)
     //  [3] private-image/1 (Sidecar) on recB with 1600x900 (non-cover-shaped) & sigA.pdq2 -> MUST NOT emit similar-cover!
-    //  [4] private-image/1 (Url) on recB with sigADistant (Hamming 30 > 29) -> MUST NOT emit similar-cover!
+    //  [4] private-image/1 (Account) on recB with sigADistant (Hamming 30 > 29) -> MUST NOT emit similar-cover!
     domain::AdmitArtworkObservations batch;
     {
         domain::AdmitArtworkObservation obs0;
@@ -1440,8 +1440,9 @@ void CoreChromaprintEvidenceTest::draft6ArtworkIndexBatchAndResolution()
 
         domain::AdmitArtworkObservation obs4;
         obs4.recording = recB;
-        obs4.sourceKind = domain::AdmitArtworkObservation::SourceKind::Url;
-        obs4.url = "https://example.invalid/distant.png";
+        obs4.sourceKind = domain::AdmitArtworkObservation::SourceKind::Account;
+        obs4.service = "musicbrainz";
+        obs4.artworkKey = "distant";
         obs4.sha256.fill(0xD4);
         obs4.width = 160;
         obs4.height = 160;
@@ -1472,7 +1473,8 @@ void CoreChromaprintEvidenceTest::draft6ArtworkIndexBatchAndResolution()
     QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE source_kind='catalogue'"), u"1"_s);
     QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE source_kind='embedded'"), u"1"_s);
     QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE source_kind='sidecar'"), u"1"_s);
-    QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE source_kind='url'"), u"3"_s);
+    QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE source_kind='url'"), u"2"_s);
+    QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE source_kind='account'"), u"1"_s);
 
     // Confirm mark-after-distance fix: obs0's artwork MUST have an accepted pdq-close/2 similar-cover link to multiArtId,
     // and neither obs3 (1600x900) nor obs4 (distance 30) may have any similar-cover links!

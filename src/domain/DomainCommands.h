@@ -405,10 +405,10 @@ struct AdmitAcoustIdCandidates {
 struct AdmitArtworkObservation {
     enum class SourceKind {
         Account,    // private-image/1: source = { account: { service, key } }
-        Catalogue,  // catalogue-image/1: { service, key } with listing attribution.ref (falls back to Account if listing is empty)
+        Catalogue,  // Adapter asserts a public image. Requires a public listing, otherwise stored as Account.
         Embedded,   // private-image/1: source = { embedded: { file, picture? } }
         Sidecar,    // private-image/1: source = { sidecar: { locator } }
-        Url,        // private-image/1: source = { url }
+        Url,        // Reserved for receipt compatibility. Delivery URLs are rejected on admission.
     };
 
     // Subject linkage: links depicted-by to `release` when non-empty, falling back to `recording`.
@@ -418,7 +418,7 @@ struct AdmitArtworkObservation {
     SourceKind sourceKind = SourceKind::Account;
     std::string service;
     std::string artworkKey;
-    std::string listing = {};
+    std::string listing = {}; // Held attribution for Account or Catalogue, independent of image scope.
     std::string embeddedFile = {};
     std::optional<std::uint32_t> embeddedPicture = {};
     std::string sidecarLocator = {};

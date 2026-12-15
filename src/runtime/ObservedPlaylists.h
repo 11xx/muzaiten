@@ -10,7 +10,7 @@ struct ExtensionPlaylistDetail;
 // playlist details may be observed. Read records carry evidence, never authority.
 class ObservedPlaylists final {
 public:
-    explicit ObservedPlaylists(const AppPaths::Profile &profile) : m_data(profile.data) {}
+    explicit ObservedPlaylists(const AppPaths::Profile &profile) : m_profile(profile) {}
 
     QJsonArray list(QString *error = nullptr) const;
     QJsonArray history(const QString &id, QString *error = nullptr) const;
@@ -26,8 +26,9 @@ public:
     QJsonObject preserveRemote(const QString &extension, const QString &account, qint64 generation,
                                const QString &service, const ExtensionPlaylistDetail &detail,
                                QString *error = nullptr, const QString &verifiedConnection = {}) const;
-    QJsonObject exportMzt(const QString &id, const QString &revision = {}, QString *error = nullptr) const;
+    QJsonObject exportMzt(const QString &id, const QString &revision = {}, QString *error = nullptr,
+                          bool sharing = false, bool includePersonal = false, const QString &file = {}) const;
 
 private:
-    QString m_data;
+    AppPaths::Profile m_profile;
 };

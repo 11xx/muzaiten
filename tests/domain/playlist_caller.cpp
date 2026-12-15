@@ -10,6 +10,7 @@
 #include <QTemporaryDir>
 #include <QTimer>
 #include <iostream>
+#include <set>
 
 using namespace muzaiten::domain;
 using namespace muzaiten::musicdata;
@@ -181,6 +182,212 @@ void exercise()
     require(!take(retired.playlistHistory(id)).empty(), "Retirement lost playlist history");
 }
 
+void exerciseArtworkExport()
+{
+    using Source = AdmitArtworkObservation::SourceKind;
+    QTemporaryDir scratch;
+    require(scratch.isValid(), "Private artwork test root missing");
+    qputenv("MUZAITEN_STATE_ROOT", scratch.path().toUtf8());
+    const auto pair = take(HistoryPath::checked(AppPaths::resolveProfile(), GenerationId::mint()));
+    muzaiten::test::ProcessCoordinator owner;
+    take(await<void>([&](auto ready) {
+        owner = muzaiten::test::makeProcessCoordinator(pair, DomainOpen::InitializePair, ready);
+    }));
+    const auto recording = TypeId::mint("recording").format();
+    const auto file = TypeId::mint("file").format();
+    const auto listing = TypeId::mint("listing").format();
+    const auto account = TypeId::mint("listing").format();
+    AdmitCatalogue seed;
+    seed.origin = take(take(CoreStore::open(pair.corePath())).installation()).writerOrigin;
+    auto held = object();
+    setMember(held, "id", stringValue(recording));
+    seed.records.push_back({RecordKind::Recording, encodeRecord(held)});
+    auto local = object();
+    setMember(local, "id", stringValue(file));
+    setMember(local, "locator", stringValue("/private/song.flac"));
+    seed.records.push_back({RecordKind::File, encodeRecord(local)});
+    for (const auto &id : {listing, account}) {
+        auto item = object();
+        setMember(item, "id", stringValue(id));
+        setMember(item, "scope", stringValue(id == listing ? "public" : "account"));
+        setMember(item, "service", stringValue("example"));
+        setMember(item, "key", stringValue(id == listing ? "public-item" : "account-item"));
+        seed.records.push_back({RecordKind::Listing, encodeRecord(item)});
+    }
+    take(submit(*owner, {"catalogue", std::move(seed), {}}));
+    const auto created = take(submit(*owner, {"playlist", PlaylistCommand{CreatePlaylist{
+        .name = "Artwork", .description = {}, .occurrences = {
+            occurrence("Repeated", "resolved", recording), occurrence("Repeated", "resolved", recording)}}}, {}}));
+    require(created.playlistId && created.occurrenceIds.size() == 2, "Missing artwork playlist");
+
+    AdmitArtworkObservation image;
+    image.recording = recording;
+    image.sourceKind = Source::Catalogue;
+    image.service = "example";
+    image.artworkKey = "cover";
+    image.listing = listing;
+    image.sha256.fill(0xa1);
+    image.width = image.height = 160;
+    image.pdq.fill(0x55);
+    image.placeholder = Bytes(25, 0);
+    image.placeholder[3] = 7;
+    image.placeholder.back() = 255;
+    image.palette = {1, 0, 0, 0, 0, 0, 0, 4, 0};
+
+    auto embedded = image;
+    embedded.sourceKind = Source::Embedded;
+    embedded.embeddedFile = file;
+    embedded.embeddedPicture = 0;
+    auto secondPicture = embedded;
+    secondPicture.embeddedPicture = 1;
+    auto sidecar = image;
+    sidecar.sourceKind = Source::Sidecar;
+    sidecar.sidecarLocator = "/private/cover.png";
+    auto privateImage = image;
+    privateImage.sourceKind = Source::Account;
+    auto accountListing = image;
+    accountListing.listing = account;
+    auto anotherKey = image;
+    anotherKey.artworkKey = "second-cover";
+    auto unsignedImage = image;
+    unsignedImage.hasPdq = false;
+    unsignedImage.placeholder.clear();
+    unsignedImage.palette.clear();
+
+    // Equal bytes can be observed under different classes and independent locators.
+    const AdmitArtworkObservations batch{{embedded, secondPicture, sidecar, privateImage, accountListing,
+        unsignedImage, image, anotherKey, embedded}};
+    const auto initial = take(submit(*owner, {"images", batch, {}}));
+    const auto &ids = initial.evidenceIds;
+    require(ids.size() == 9 && ids.front() == ids.back()
+        && std::set<std::string>(ids.begin(), ids.end()).size() == 8,
+        "Digest deduplication lost an observation or duplicated its source");
+    const auto replay = take(submit(*owner, {"images", batch, {}}));
+    require(replay.replayed && replay.evidenceIds == ids, "Image batch receipt changed");
+    const auto again = take(submit(*owner, {"repeat", AdmitArtworkObservations{
+        {anotherKey, privateImage, image, embedded, sidecar, accountListing}}, {}}));
+    require(!again.changed && again.evidenceIds == std::vector{ids[7], ids[3], ids[6], ids[0], ids[2], ids[4]},
+        "Stored observations were reused across sources");
+    auto publicFirst = image;
+    publicFirst.sha256.fill(0xb2);
+    auto privateSecond = publicFirst;
+    privateSecond.sourceKind = Source::Account;
+    privateSecond.artworkKey = "private-key";
+    privateSecond.palette[1] = 33;
+    const auto first = take(submit(*owner, {"public", publicFirst, {}}));
+    const auto second = take(submit(*owner, {"private", privateSecond, {}}));
+    require(first.evidenceId && second.evidenceId && first.evidenceId != second.evidenceId,
+        "A private observation reused stored public evidence");
+
+    for (const auto source : {Source::Url, Source::Sidecar, Source::Account, Source::Catalogue}) {
+        auto rejected = image;
+        rejected.sourceKind = source;
+        constexpr auto url = "https://example.invalid/p?token=secret";
+        if (source == Source::Url) rejected.url = url;
+        else if (source == Source::Sidecar) rejected.sidecarLocator = url;
+        else rejected.artworkKey = url;
+        const auto refused = submit(*owner, {TypeId::mint("cmd").format(), rejected, {}});
+        require(!refused && refused.error().code == CoreErrorCode::Rejected, "Artwork delivery URL accepted");
+    }
+
+    const auto inspect = [&](const char *name, bool sharing, bool personal, bool unclassified = false) {
+        const auto path = std::filesystem::path(scratch.path().toStdString()) / name;
+        take(await<PairedCut>([&](auto done) {
+            take(owner->submit(owner.get(), ExportPortable{Carrier::Mzt, path, *created.playlistId,
+                {}, sharing, {}, personal, unclassified}, done));
+        }));
+        TransformContext context(TransformOptions{});
+        CapturedDocument document(context);
+        require(TransformInput(context).read(path, {}, &document).carrier == Carrier::Mzt,
+            "Native reader rejected artwork export");
+        std::vector<std::string> places;
+        std::set<std::string> images;
+        unsigned artworks = 0, direct = 0, files = 0, accountListings = 0;
+        for (const auto &row : document.shared) {
+            const auto [kind, body] = decodeNamed(row.bytes, context);
+            const auto id = textMember(body, "id");
+            if (kind == RecordKind::Occurrence) places.emplace_back(id);
+            if (kind == RecordKind::Artwork) ++artworks;
+            if (kind == RecordKind::File) ++files;
+            if (kind == RecordKind::Listing && id == account) ++accountListings;
+            if (kind == RecordKind::Link && textMember(body, "relation") == "depicted-by") ++direct;
+            if (kind != RecordKind::Evidence || !oneOf(textMember(body, "kind"), "private-image/1|catalogue-image/1"))
+                continue;
+            images.emplace(id);
+            const bool catalogue = id == ids[5] || id == ids[6] || id == ids[7] || id == *first.evidenceId;
+            require(textMember(body, "kind") == (catalogue ? "catalogue-image/1" : "private-image/1")
+                && (!sharing || catalogue), "Wrong artwork evidence class in export");
+            const auto ref = text(member(member(body, "attribution"), "ref"));
+            if (catalogue || id == ids[3] || id == *second.evidenceId)
+                require(ref == listing, "Missing listing attribution");
+            if (id == ids[4]) require(ref == account, "Account listing lost its private attribution");
+            const auto *value = member(body, "value");
+            const auto *digest = get<Bytes>(member(value, "sha256"));
+            const bool other = id == *first.evidenceId || id == *second.evidenceId;
+            require(digest && std::ranges::equal(*digest, other ? publicFirst.sha256 : image.sha256),
+                "Observation changed digest");
+            const auto *source = member(value, "source");
+            if (id == ids[0] || id == ids[1]) {
+                const auto *picture = get<std::uint64_t>(member(member(source, "embedded"), "picture"));
+                require(picture && *picture == (id == ids[0] ? 0u : 1u)
+                    && text(member(member(source, "embedded"), "file")) == file, "Embedded picture changed");
+            }
+            if (id == ids[2]) require(text(member(member(source, "sidecar"), "locator")) == sidecar.sidecarLocator,
+                "Sidecar locator changed");
+            if (catalogue) require(!source && text(member(value, "key")) ==
+                (id == ids[7] ? anotherKey.artworkKey : image.artworkKey), "Catalogue source changed");
+            const auto *sigs = member(value, "signatures");
+            if (id == ids[5]) {
+                require(!sigs, "Unsigned observation acquired another observation's measurements");
+                continue;
+            }
+            const auto *pdq = get<Bytes>(member(sigs, "pdq/2"));
+            const auto *placeholder = get<Bytes>(member(sigs, "placeholder/1"));
+            const auto *palette = get<Bytes>(member(sigs, "palette/1"));
+            require(pdq && std::ranges::equal(*pdq, image.pdq) && placeholder && *placeholder == image.placeholder
+                && palette && *palette == (id == *second.evidenceId ? privateSecond.palette : image.palette),
+                "Compact artwork measurements changed");
+        }
+        require(places == created.occurrenceIds, "Export collapsed duplicate occurrences");
+        require(files == unsigned(!sharing) && accountListings == unsigned(!sharing), "Private source escaped projection");
+        // Origins on links and observations require explicit personal admission.
+        const bool carried = !sharing || personal;
+        require(artworks == (carried ? 2u : 0u) && direct == artworks, "Unexpected depicted artwork count");
+        std::set<std::string> expected;
+        if (carried) expected = {ids[5], ids[6], ids[7], *first.evidenceId};
+        if (!sharing) {
+            expected.insert(ids.begin(), ids.end());
+            expected.insert(*second.evidenceId);
+        }
+        require(images == expected, "Projected observation identities changed");
+        return path;
+    };
+    const auto archive = inspect("archive.mzt", false, false);
+    inspect("public.mzt", true, false);
+    const auto share = inspect("sharing.mzt", true, true);
+    inspect("all-optional.mzt", true, true, true);
+    const auto repeat = inspect("repeat.mzt", false, false);
+    const auto contents = [](const auto &path) {
+        std::ifstream input(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(input), {});
+    };
+    require(contents(archive) == contents(repeat), "Unchanged artwork export is nondeterministic");
+
+    owner.reset();
+    for (const auto &input : {archive, share}) {
+        const auto restored = take(HistoryPath::checked(AppPaths::resolveProfile(), GenerationId::mint()));
+        take(await<void>([&](auto ready) {
+            owner = muzaiten::test::makeProcessCoordinator(restored, DomainOpen::InitializePair, ready);
+        }));
+        const auto imported = take(await<PortableImportOutcome>([&](auto done) {
+            take(owner->submit(owner.get(), ImportPortable{input, {}}, done));
+        }));
+        require(imported.playlists == 1, "Playlist import failed");
+        inspect(input == archive ? "restored.mzt" : "reshared.mzt", input == share, input == share);
+        owner.reset();
+    }
+}
+
 void exerciseQueues()
 {
     // Queue commands own their history and frontier without invalidating
@@ -289,7 +496,10 @@ int main(int argc, char **argv)
     try {
         if (argc == 4 && std::string_view(argv[1]) == "--seed-playlist") seedPlaylist(argv[2], argv[3]);
         else if (argc == 2 && std::string_view(argv[1]) == "--queues") exerciseQueues();
-        else exercise();
+        else {
+            exercise();
+            exerciseArtworkExport();
+        }
     } catch (const CoreError &error) {
         std::cerr << error.detail << '\n';
         return 1;

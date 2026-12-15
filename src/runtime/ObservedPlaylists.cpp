@@ -5,6 +5,8 @@
 #include "musicdata/DocumentReader.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
+#include "runtime/ObservedArtwork.h"
+#include "runtime/ObservedExport.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -272,7 +274,7 @@ Array localItems(const Array &items, const Array &base)
         const auto input = v.toObject();
         auto row = cleanItem(input);
         // Independent copies retain each source account for fresh admission.
-        for (const auto name : {"source_extension"_L1, "source_account"_L1, "source_generation"_L1, "queue_source"_L1})
+        for (const auto name : {"source_extension"_L1, "source_account"_L1, "source_generation"_L1, "queue_source"_L1, "artwork_receipt"_L1})
             if (input.contains(name)) row.insert(name, input[name]);
         require(!row.isEmpty(), "Invalid local playlist row");
         auto id = input["occurrence_id"_L1].toString();
@@ -323,6 +325,7 @@ Array observedItems(const Array &rows, const Object &current, const Object &last
             previous = prefix.at(result.size()).toObject();
             auto retained = previous;
             retained.remove("occurrence_id"_L1);
+            retained.remove("artwork_receipt"_L1);
             if (!row.contains("added_at_ms"_L1)) retained.remove("added_at_ms"_L1);
             require(retained == row, "Changed playlist continuation prefix");
         } else if (!key.isEmpty()) {
@@ -337,9 +340,9 @@ Array observedItems(const Array &rows, const Object &current, const Object &last
     return result;
 }
 
-Object archive(const QString &data, Object record, const Array &rows, QString *error, const QString &appendTo = {})
+Object archive(const AppPaths::Profile &profile, Object record, const Array &rows, QString *error, const QString &appendTo = {})
 {
-    return accessStore(data, true, error, [&](const Db &db) {
+    return accessStore(profile.data, true, error, [&](const Db &db) {
         const auto service = record["service"_L1].toString();
         const auto account = record["account"_L1].toString();
         const auto key = record["key"_L1].toString();
@@ -386,6 +389,7 @@ Object archive(const QString &data, Object record, const Array &rows, QString *e
                     "Invalid playlist continuation");
         }
         auto items = observedItems(rows, current, last, prefix, record);
+        ObservedArtwork::capture(profile, db, rows, items, prefix);
         record.insert("id"_L1, id);
         record.insert("local"_L1, false);
         record.insert("independent"_L1, false);
@@ -458,7 +462,7 @@ Object metadata(const QString &extension, const QString &account, qint64 generat
 
 QJsonArray ObservedPlaylists::list(QString *error) const
 {
-    return accessStore(m_data, false, error, [](const Db &db) {
+    return accessStore(m_profile.data, false, error, [](const Db &db) {
         sql::Query q(db, "SELECT v.summary,p.latest FROM playlists p JOIN versions v ON p.head=v.revision"
                          " ORDER BY p.service,p.account,v.seq DESC");
         Array result;
@@ -469,7 +473,7 @@ QJsonArray ObservedPlaylists::list(QString *error) const
 
 QJsonArray ObservedPlaylists::history(const QString &id, QString *error) const
 {
-    return accessStore(m_data, false, error, [&](const Db &db) {
+    return accessStore(m_profile.data, false, error, [&](const Db &db) {
         sql::Query q(db, "SELECT v.summary,p.latest FROM versions v JOIN playlists p USING(id)"
                          " WHERE id=? ORDER BY v.seq DESC", id.toStdString());
         Array result;
@@ -480,13 +484,13 @@ QJsonArray ObservedPlaylists::history(const QString &id, QString *error) const
 
 QJsonObject ObservedPlaylists::read(const QString &id, const QString &revision, QString *error) const
 {
-    return accessStore(m_data, false, error, [&](const Db &db) { return fetch(db, id, revision); });
+    return accessStore(m_profile.data, false, error, [&](const Db &db) { return fetch(db, id, revision); });
 }
 
 QJsonObject ObservedPlaylists::lookup(const QString &service, const QString &account, const QString &key,
                                       QString *error) const
 {
-    return accessStore(m_data, false, error, [&](const Db &db) {
+    return accessStore(m_profile.data, false, error, [&](const Db &db) {
         return fetch(db, findId(db, service, account, key));
     });
 }
@@ -511,13 +515,13 @@ QJsonObject ObservedPlaylists::observe(const Object &result, QString *error, con
                    session["connection_generation"_L1].toInteger(), root, kind, result["ordering"_L1].toString(),
                    total, complete);
     record.insert("connection_id"_L1, session["connection_id"_L1]);
-    return archive(m_data, record, items, error, appendTo);
+    return archive(m_profile, record, items, error, appendTo);
 }
 
 QJsonObject ObservedPlaylists::commit(const QString &id, const QString &expectedRevision, const Array &items,
                                       QString *error, const QString &title) const
 {
-    return accessStore(m_data, true, error, [&](const Db &db) {
+    return accessStore(m_profile.data, true, error, [&](const Db &db) {
         const auto base = fetch(db, id);
         auto current = base;
         require(!expectedRevision.isEmpty() && current["revision"_L1].toString() == expectedRevision,
@@ -543,7 +547,7 @@ QJsonObject ObservedPlaylists::commit(const QString &id, const QString &expected
 
 QJsonObject ObservedPlaylists::fork(const QString &title, const Array &items, QString *error) const
 {
-    return accessStore(m_data, true, error, [&](const Db &db) {
+    return accessStore(m_profile.data, true, error, [&](const Db &db) {
         require(!title.trimmed().isEmpty(), "Playlist name required");
         const auto id = mint("playlist");
         const Object root{{"kind"_L1, "playlist"_L1}, {"title"_L1, title}, {"source"_L1, Object{}}};
@@ -560,7 +564,7 @@ QJsonObject ObservedPlaylists::fork(const QString &title, const Array &items, QS
 QJsonObject ObservedPlaylists::follow(const QString &id, const QString &head, const QString &observation,
                                       QString *error) const
 {
-    return accessStore(m_data, true, error, [&](const Db &db) {
+    return accessStore(m_profile.data, true, error, [&](const Db &db) {
         const auto current = fetch(db, id);
         require(!head.isEmpty() && !observation.isEmpty() && current["revision"_L1] == head
                 && current["local"_L1].toBool() && !current["independent"_L1].toBool()
@@ -605,10 +609,21 @@ QJsonObject ObservedPlaylists::preserveRemote(const QString &extension, const QS
                     {"title"_L1, track.title}, {"artist"_L1, track.artistName},
                     {"album"_L1, track.albumTitle}, {"duration_ms"_L1, track.durationMs},
                     {"playable"_L1, entry.item.isEmpty() ? "unplayable"_L1 : "unknown"_L1}};
+        if (track.extensionListing && track.extensionListing->service == service
+            && track.extensionListing->key == entry.item && track.isPublicExtensionListing()) {
+            auto ref = item["source"_L1].toObject();
+            ref.insert("scope"_L1, "public"_L1);
+            item.insert("source"_L1, ref);
+        }
+        if (!track.extensionArtworkSha256.isEmpty() || track.extensionArtworkProvisional) {
+            Object art{{"provisional"_L1, track.extensionArtworkProvisional}};
+            if (!track.extensionArtworkSha256.isEmpty()) art.insert("sha256"_L1, track.extensionArtworkSha256);
+            item.insert("artwork"_L1, art);
+        }
         if (entry.addedAtMs) item.insert("added_at_ms"_L1, *entry.addedAtMs);
         items.append(item);
     }
-    return archive(m_data, record, items, error);
+    return archive(m_profile, record, items, error);
 }
 
 namespace {
@@ -643,13 +658,17 @@ md::Value portableSource(const Object &record)
     return source;
 }
 
-md::Value portableOccurrence(const Object &row, qsizetype source)
+md::Value portableOccurrence(const Object &row, qsizetype source, const ObservedArtwork::Passage &art)
 {
     auto occurrence = md::object();
     md::setMember(occurrence, "id", textValue(row["occurrence_id"_L1]));
-    md::setMember(occurrence, "recording", md::Value{});
+    const auto place = row["occurrence_id"_L1].toString();
+    const auto recording = art.recordings.value(place);
+    if (const auto listing = art.listings.value(place); !listing.isEmpty())
+        md::setMember(occurrence, "bound_to", textValue(listing));
+    md::setMember(occurrence, "recording", recording.isEmpty() ? md::Value{} : textValue(recording));
     md::setMember(occurrence, "status", md::stringValue(
-        row["playable"_L1] == "unplayable"_L1 ? "missing" : "unresolved"));
+        !recording.isEmpty() ? "resolved" : row["playable"_L1] == "unplayable"_L1 ? "missing" : "unresolved"));
     auto display = md::object();
     for (auto field : {"title", "artist", "album"}) {
         auto value = row[QLatin1StringView(field)];
@@ -738,7 +757,7 @@ struct History {
     bool binding = false;
 
     bool load(const Db &db, const Object &record, bool historical);
-    void write(md::DocumentWriter &writer, const Object &record);
+    void write(md::DocumentWriter &writer, const Object &record, const ObservedArtwork::Passage &art);
 };
 
 bool History::load(const Db &db, const Object &record, bool historical)
@@ -827,14 +846,14 @@ bool History::load(const Db &db, const Object &record, bool historical)
     return true;
 }
 
-void History::write(md::DocumentWriter &writer, const Object &record)
+void History::write(md::DocumentWriter &writer, const Object &record, const ObservedArtwork::Passage &art)
 {
     using enum md::RecordKind;
     const auto add = [&](md::RecordKind kind, md::Value value) { writer.add(kind, md::encodeNamed(kind, value)); };
     const auto indexes = ranks(places);
     for (qsizetype i = 0; i < places.size(); ++i) {
         const auto &trace = traces.at(places.at(i));
-        add(i < record["count"_L1].toInteger() ? Occurrence : Former, portableOccurrence(trace.row, trace.source));
+        add(i < record["count"_L1].toInteger() ? Occurrence : Former, portableOccurrence(trace.row, trace.source, art));
     }
     for (const auto &event : events) {
         if (event.version < 0) continue;
@@ -914,13 +933,22 @@ void History::write(md::DocumentWriter &writer, const Object &record)
 }
 } // namespace
 
-QJsonObject ObservedPlaylists::exportMzt(const QString &id, const QString &revision, QString *error) const
+QJsonObject ObservedPlaylists::exportMzt(const QString &id, const QString &revision, QString *error, bool sharing,
+                                         bool includePersonal, const QString &file) const
 {
+    if (!file.isEmpty() && revision.isEmpty()) {
+        if (error) *error = u"Choose a saved revision for file export."_s;
+        return {};
+    }
     History history;
+    ObservedArtwork::Passage art;
     bool selected = false;
-    const auto record = accessStore(m_data, false, error, [&](const Db &db) {
+    const auto record = accessStore(m_profile.data, false, error, [&](const Db &db) {
         const auto target = fetch(db, id, revision);
-        if (!target.isEmpty()) selected = history.load(db, target, !revision.isEmpty());
+        if (!target.isEmpty()) {
+            selected = !sharing && history.load(db, target, !revision.isEmpty());
+            art.select(db, m_profile, target["items"_L1].toArray(), sharing, includePersonal);
+        }
         return target;
     });
     if (record.isEmpty()) return {};
@@ -952,25 +980,49 @@ QJsonObject ObservedPlaylists::exportMzt(const QString &id, const QString &revis
         if (portableOrder(ordering))
             md::setMember(header, "ordering", textValue(record["ordering"_L1]));
         else if (!ordering.isEmpty()) losses.append("ordering-omitted"_L1);
+        for (auto field : {"unbound"_L1, "pending"_L1, "ambiguous"_L1, "excluded"_L1})
+            if (art.counts[field].toInteger() > 0) losses.append("artwork-"_L1 + field);
         md::Value::Array names;
         for (const auto &name : std::as_const(losses)) names.push_back(textValue(name));
         md::setMember(header, "losses", md::Value{std::move(names)});
         std::stringstream buffer;
         md::DocumentWriter writer(buffer, md::Carrier::Mzt);
-        writer.add(md::RecordKind::Header, md::encodeNamed(md::RecordKind::Header, header));
-        if (selected) {
-            history.write(writer, record);
-        } else {
+        md::TransformContext context({});
+        md::TransformRecords records(&context.memory);
+        for (const auto &[key, body] : art.records)
+            records.emplace_back(key.first, body, &context.memory);
+        if (!selected) {
             for (const auto &v : record["items"_L1].toArray()) {
-                auto occurrence = portableOccurrence(v.toObject(), record["local"_L1].toBool() ? -1 : 0);
-                writer.add(md::RecordKind::Occurrence, md::encodeNamed(md::RecordKind::Occurrence, occurrence));
+                auto occurrence = portableOccurrence(v.toObject(), record["local"_L1].toBool() ? -1 : 0, art);
+                if (sharing && !includePersonal) md::setMember(occurrence, "display", md::object());
+                records.emplace_back(md::RecordKind::Occurrence,
+                    md::encodeNamed(md::RecordKind::Occurrence, occurrence), &context.memory);
             }
         }
+        if (sharing)
+            md::projectSharingRecords(md::Carrier::Mzt, header, records, {includePersonal}, md::ExportNames(&context.memory), context);
+        writer.add(md::RecordKind::Header, md::encodeNamed(md::RecordKind::Header, header));
+        for (const auto &entry : records) writer.add(entry.kind, entry.bytes);
+        if (selected) history.write(writer, record, art);
         writer.finish();
         (void)md::readDocument(buffer);
         const auto bytes = QByteArray::fromStdString(buffer.str());
-        return {{"mzt_base64"_L1, QString::fromLatin1(bytes.toBase64())},
-                {"losses"_L1, losses}};
+        // Leave room for the IPC envelope and out-of-order replies.
+        if (file.isEmpty() && bytes.size() > 768 * 1024) {
+            if (error) *error = u"Choose a saved revision and a new .mzt file for this large playlist."_s;
+            return {};
+        }
+        Object out{{"mzt_base64"_L1, QString::fromLatin1(bytes.toBase64())},
+                   {"losses"_L1, losses}, {"coverage"_L1, art.counts}};
+        if (!file.isEmpty()) {
+            if (!ObservedExport::publish(out, file)) {
+                if (error) *error = u"Choose a new absolute .mzt path in an existing writable folder."_s;
+                return {};
+            }
+            out.remove("mzt_base64"_L1);
+            out.insert("written"_L1, true);
+        }
+        return out;
     } catch (const md::CodecError &e) {
         if (error) *error = QString::fromUtf8(e.what());
         return {};
