@@ -424,6 +424,13 @@ the previous collection. An expired page can resume only after the service
 confirms the entries already read in the same order. A failed refresh
 leaves a **Retry** action on the saved view.
 
+When you reopen a service playlist, the header shows how many displayed
+rows the service has confirmed. Rows marked **Saved** show the previous
+listing. Double-click a saved track or press Enter on it to speed up the
+check through that position. Leaving the view or switching windows cancels
+the speed-up. The service may have changed the order or removed a track.
+Select the confirmed track and activate it again to play.
+
 The continuation button follows the last Queue row. Press **End** to reveal
 it and **Ctrl+Enter** to activate it with Queue focused. For a generated mix,
 use the button to request another batch, or enable Autoplay to continue
@@ -924,7 +931,30 @@ Clients subscribe to push deltas across 11 domains via `subscribe`:
   as `playlists_revision`. Leave out `paths` and `tracks`. The matching reply
   confirms the playlist and the number of tracks added.
 - **Resident library search:** `search-query` runs against the runtime's resident search index (supporting libraries of 98k+ tracks) and returns paged hits, UTF-8 byte highlight spans (`title`, `artist`, `album`, `path`), narrowing-cache state, and `timing_us` telemetry.
-- **Local and remote-ready artwork resolution:** `artwork-resolve` accepts `delivery` of `path` (default for local clients: atomically materializes content-addressed PNG files in `$XDG_CACHE_HOME/muzaiten/artwork-files/` with `0700` permissions), `base64` (returns `bytes_b64` inline for remote transport without shared storage), or `auto`, reporting `ready`, `definitive_missing`, or `transient_missing` with `force_check` re-probing, size-aware extension thumbnails, `artwork-cache-clear`, and `artwork_updated` push invalidation events.
+- **Artwork delivery** uses `artwork-resolve` for one request and
+  `artwork-sync` for an ordered set of visible and anticipated items.
+  Warm results can arrive in the reply. Later results use client-specific
+  `artwork-ready` events. The runtime prioritizes the playing track and
+  preserves demand order within a priority. The request key identifies the
+  consumer. An optional generation distinguishes successive requests.
+  The local delivery path names a content-addressed JPEG or PNG under
+  `artwork-v2/`. Clients without shared storage can request
+  `delivery=base64` from `artwork-resolve`. A forced check revalidates
+  the source. A temporary failure permits retry.
+- **Cache cleanup** reports local completion through `cleared`.
+  `extension_requests_sent`, `extension_requests_deferred` and
+  `extension_requests_unavailable` count extension cleanup requests.
+  Sending a request does not establish that the extension has finished.
+  See [artwork storage](state-and-paths.md#artwork-cache).
+
+- **Saved playlist artwork** uses the observed revision. The
+  `observed-playlists` export action accepts the default `private` profile or
+  `sharing`. Every share excludes private image evidence. Public assertions
+  requiring personal origin information are omitted unless the sharing
+  request includes `include_personal=true`. The `coverage` counts distinguish
+  matched, unbound, ambiguous, pending and excluded occurrences. Large
+  exports require a new file path and the exact revision. Export reads
+  held evidence without asking a provider to fetch images.
 
 An Umber instance keeps its IPC identity through socket reconnects and allocates
 increasing command IDs when issuing transport and queue actions. Cover artwork
@@ -948,7 +978,7 @@ for the visible items.
 |--------|----------|
 | Library | `library-artists`, `library-albums`, `library-tracks`, `library-track-details`, `library-roots-list`, `library-scan-start`, `library-scan-status`, `library-scan-cancel` |
 | Search | `search-query`, `search`, `search-status`, `search-rebuild` |
-| Artwork | `artwork-resolve`, `artwork-cache-status`, `artwork-cache-set-budget`, `artwork-cache-clear` |
+| Artwork | `artwork-resolve`, `artwork-sync`, `artwork-cache-status`, `artwork-cache-set-budget`, `artwork-cache-clear` |
 | Queue & transport extras | `queue-play-next`, `queue-deduplicate`, `queue-collapse-play-next`, `queue-set-autoplay`, `queue-set-live-mirror`, `queue-load-more`, `queue-playlist-diff`, `queue-playlist-sync`, `stop-after-set`, `shuffle-percent` (alongside v1 transport, `queue`, `queue-slice`, `repeat`, `shuffle`, `undo`/`redo`) |
 | Playlists & queue snapshots | `playlists-list`, `playlist-tracks`, `playlist-create`, `playlist-rename`, `playlist-delete`, `playlist-add-items`, `playlist-remove-items`, `playlist-reorder-items`, `playlist-move-items`, `playlist-insert-items`, `playlist-play`, `playlist-enqueue`, `queue-snapshots-list`, `queue-snapshot-tracks`, `queue-snapshot-restore`, `queue-snapshot-save-as`, `queue-snapshots-remove` |
 | Files | `files-roots`, `files-list`, `files-import-directory` |

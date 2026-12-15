@@ -69,94 +69,40 @@ saved item. See [Extensions](extensions.md).
 
 ## Artwork cache
 
-`artwork.sqlite` caches rendered covers as PNG using native headless decoders
-(PNG, JPEG, BMP, and optional WebP, JPEG XL, TIFF, and GIF) with header-first
-dimension and pixel-byte bounds. Each view requests covers at
-the size it draws them. The album grid and Music Explorer take their tile's
-art size in device pixels, so HiDPI screens get sharp covers, rounded up to a
-fixed ladder of square sizes (128, 192, 256, 384, 512, 768, 1024 px and
-larger) so neighbouring zoom steps share entries; a cover is drawn at most
-1/16 larger than it was rendered. The now-playing art in the right sidebar and
-player bar uses `View > Album art resolution…` (`artwork.size`, 1024 px by
-default). A cover that fills its square opaquely is stored as an RGB PNG;
-letterboxed covers keep transparent bars.
+The runtime stores a disposable index in `artwork-v2.sqlite` and rendered
+covers under `artwork-v2/` in the cache directory. A track identifies
+the subject. A provider reference locates a picture. A digest identifies the
+exact bytes received. Different sources can share pixel storage while
+preserving separate evidence about ownership.
 
-For local IPC v2 clients (such as `muzaiten-umber`), `muzaiten-runtime` also
-materializes content-addressed PNG renditions from `artwork.sqlite` into the
-private (`0700`) `$XDG_CACHE_HOME/muzaiten/artwork-files/` directory using
-atomic file publication, allowing local clients to open cached artwork directly
-from disk without transmitting image bytes over the socket. Remote-style
-callers may request inline base64 PNG payloads instead.
+A local album can use a cover beside the audio files or a picture embedded
+in the track. The runtime checks for changes when resolving a local source.
+Service covers can appear before playback and remain available on a repeat
+visit. A public image can be reused across accounts. An account-specific
+binding stays with its owner. A temporary service thumbnail can fill the
+space until a confirmed image arrives.
 
-Extension catalogue rows, headers and details use small rendered covers in
-the same budget and retention ledger. A rendition can persist when the
-checked descriptor names its content digest and the cache path and SQLite
-files establish private ownership and access. Reuse requires the same
-approved helper fingerprint, local account, bounded resource descriptor and
-rendition size, plus a live catalogue and artwork grant. Digest-free covers
-live in the open navigation. If the disposable cache refuses storage, a
-freshly verified cover can still display from memory. The helper staging
-directory has its own transport requirements.
+Views request 64, 128, 256 or 512 pixels. Now Playing can also request
+1024 pixels. The cache stores opaque covers as JPEG and covers with
+transparency as PNG. Smaller sizes can be generated during the same decode.
+The original image in the library remains untouched.
 
-### Budget
+### Budget and retention
 
-The cache holds PNG data up to a payload budget, set in `View > Artwork
-cache…` and stored as `artwork.cacheBudgetBytes` in `state.sqlite`. While
-it is unset (`Use recommended`), the cache uses a recommended
-budget computed from this library and recomputed whenever the library, the
-grid's request size or the album art resolution changes:
+`View > Artwork cache...` controls a common disk budget for local and
+service renditions. `Use Auto` takes the album count, display size,
+recently used service covers, Now Playing and available space into account.
+A fixed budget starts at 64 MiB and is recorded as
+`artwork.cacheBudgetBytes` in `state.sqlite`. The index, SQLite journal,
+extension caches and graphics memory have separate costs.
 
-- the number of albums in the library, times the mean PNG size of a cover at
-  the grid's current request size, measured from cached local covers once
-  it holds 50 at that size and estimated at 1.5 bytes per pixel before then;
-- plus 25% headroom for superseded source revisions, Music Explorer drawing
-  at a neighbouring ladder size, and covers larger than the mean;
-- plus 64 now-playing covers at the album art resolution, about a week of
-  listening at nine albums a day;
-- at least 64 MiB, and never more than a quarter of the space available to
-  the cache (free space on its volume plus what its covers already use).
-
-The main file may grow to 1.5 times the budget, and the cache holds at most
-one cover per 8 KiB of budget (at least 4,096), which keeps per-cover
-overhead, about 1.3 KiB beyond each PNG, within that margin. Nothing is
-evicted at startup until the library has been read. A lowered budget is
-enforced on the worker's next maintenance turns, 256 covers per turn.
-
-### Retention
-
-Successful reads refresh retention priority; the least recently used entries
-are evicted first, including superseded source revisions and sizes no view
-requests any more. Each request still uses its exact source revision and
-requested size. Evicted covers regenerate from source when requested. A PNG
-larger than the payload budget is displayed without being cached. Images
-already delivered to the UI keep their pixels independently of disk
-retention.
-
-A store from before retention, or one without incremental auto-vacuum, holds
-covers at a single size the views no longer request. The worker deletes it
-and starts an empty store on first open instead of rewriting it, so the first
-start and a quit during it never wait on a rebuild; covers regenerate as they
-are requested. Requests still queued when the app quits are dropped.
-
-The worker keeps the ledger's row and byte totals in memory, so admission
-does not scan the ledger. Hits record their recency in one transaction per
-worker turn, and the WAL is checkpointed once the worker has been idle for a
-second, at once after page reclamation, or when it reaches a quarter of the
-WAL brake. Evicted covers are freed without being overwritten on disk, so
-eviction does not rewrite their payload. Subsequent reclamation runs in
-batches of up to 256 pages on that worker, and main-file allocation is capped
-after reclamation. WAL files are additional storage: an external SQLite
-reader can defer checkpointing and truncation. Disk writes, reclamation
-included, pause while the WAL is at least 64 MiB, and checkpointing retries
-after readers release their snapshots.
-
-A cache write that finds another connection writing `artwork.sqlite` waits
-up to 50 ms, then is retried on a later worker turn; up to 16 such covers
-wait in memory, and opening the store retries every second. Any other failed
-cache write rolls back admission and eviction together, disables persistence
-for that run and reports an optional-storage warning. Source art continues to
-load. A cache schema newer than this application supports is bypassed without
-migration.
+The runtime evicts least recently used renditions under pressure. A view
+can continue showing a cover it already holds. A later visit can regenerate
+missing sizes from the source. Clearing the cache invalidates displayed
+renditions and requests fresh covers for visible rows. Supported extensions
+receive a cleanup request for their image files. Idle helpers receive it
+when they next start. Clearing keeps saved playlists, valid provider
+locators and durable artwork measurements.
 
 ## Queue state
 

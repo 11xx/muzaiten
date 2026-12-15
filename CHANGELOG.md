@@ -4,6 +4,15 @@
 
 ### Added
 
+- Export eligible compact cover measurements with saved service playlists.
+  The private MZT confirmation shows how many tracks have artwork information.
+- Retry missing artwork for the current view and player from the View menu.
+  Extension playlists show refresh progress and distinguish saved rows from
+  rows confirmed by the service.
+
+- Show service playlist refresh progress and mark saved rows until the
+  service confirms them. Activate a saved track to check through that
+  position without starting playback.
 - Continue finite playlists while browsing and playing. Request new
   recommendations separately from the last Queue row or through Autoplay.
 - Reopen observed service playlists, recover earlier versions and review
@@ -113,6 +122,13 @@
   scrolling and system reduced-motion behavior apply across these surfaces.
 
 ### Reliability
+
+- Keep service covers with their account, prefer confirmed covers over
+  temporary thumbnails and refresh changed local artwork. Prioritize the
+  playing track and visible rows when fetching covers.
+- Keep artwork measurements consistent when a recording is linked after
+  its cover loads or an image changes during processing. Explain when
+  extension cache cleanup is deferred until the helper next starts.
 
 - Umber adds complete album editions to new and existing playlists from
   the Albums pane and context menu. Marks keep grid order, even when the

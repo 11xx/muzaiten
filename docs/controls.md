@@ -191,17 +191,16 @@ and are not restored after restart.
   `Drift with what plays` for new seeded and artist sessions.
 - `Radio > Customization…` / `Radio > Genre curation…` — engine tuning
   ([radio.md](radio.md)).
-- `View > Track information panel…` — fields shown in the right-side
-  info pane. `View > Album art resolution…` sets the local now-playing cover
-  size in the right sidebar and player bar. The album grid, Music Explorer
-  and service covers use their own sizes. If catalogue covers occupy both
-  artwork slots, the current track's cover loads when a slot becomes free. `View > Artwork cache…` shows the
-  covers cached and their size on disk, the album count, and the budget
-  recommended for this library (every album at the grid's current cover
-  size plus recent now-playing art), with a budget field in MiB and `Use
-  recommended`. While it follows the recommendation the budget grows with
-  the library; a typed budget stays fixed, and one below the recommendation
-  is flagged because covers that do not fit regenerate while scrolling.
+- `View > Track information panel…` chooses fields shown in the right-side
+  info pane. `View > Album art resolution…` sets the local Now Playing size.
+  Grid and service views request their own sizes. `View > Artwork cache...`
+  shows disk use and the recommended budget. Choose `Use Auto` to follow
+  library growth or set a fixed size in MiB. `Clear Cache` requests fresh
+  covers and asks enabled artwork extensions to clear cached images on
+  their next use. See [cache behavior](state-and-paths.md#artwork-cache).
+- `View > Retry missing artwork` checks the covers missing from the visible
+  rows and the player. It keeps existing covers on screen.
+
 Both scrobbling entries open one window with two tabs, `Scrobblers` and
 `Listening history`; the entry you use decides which tab it opens on.
 
