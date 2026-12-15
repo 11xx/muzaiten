@@ -10264,6 +10264,11 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
         }
         if (rows.isEmpty()) return error(QStringLiteral("Target row list is empty"));
         if (command == QLatin1String("queue-remove")) {
+            const auto revision = args.value(QStringLiteral("expected_queue_revision"));
+            if (!queuePrecondition(args).isEmpty() || (!revision.isUndefined()
+                && revision.toInteger(-1) != static_cast<qint64>(m_player->queueRevision()))) {
+                return error(QStringLiteral("The queue changed before the edit"), QStringLiteral("stale-precondition"));
+            }
             recordUserQueueRemovals(rows);
             m_player->removeRows(rows, effectiveActor);
         } else {

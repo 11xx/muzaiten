@@ -177,6 +177,433 @@ static void wheel(gishur_box vp, float y) {
     CHECK(mzt_ui_handle_wheel(ui, vp.x + 15, vp.y + 15, y, false, true, ipc));
 }
 
+static void push_queue_window(uint64_t req_id, uint64_t rev, int offset, int count, int total, int current_index) {
+    size_t cap = (size_t)count * 128U + 512U;
+    char *buf = (char *)malloc(cap);
+    CHECK(buf != NULL);
+    int n = 0;
+    if (req_id != 0ULL) {
+        n = snprintf(buf, cap,
+                     "{\"request_id\":%llu,\"ok\":true,\"revision\":%llu,\"offset\":%d,\"total\":%d,"
+                     "\"sliced\":true,\"index\":%d,\"tracks\":[",
+                     (unsigned long long)req_id, (unsigned long long)rev, offset, total, current_index);
+    } else {
+        n = snprintf(buf, cap,
+                     "{\"ok\":true,\"revision\":%llu,\"offset\":%d,\"total\":%d,"
+                     "\"sliced\":true,\"index\":%d,\"tracks\":[",
+                     (unsigned long long)rev, offset, total, current_index);
+    }
+    CHECK(n > 0 && (size_t)n < cap);
+    size_t len = (size_t)n;
+    for (int i = 0; i < count; ++i) {
+        int idx = offset + i;
+        int m = snprintf(buf + len, cap - len,
+                         "%s{\"index\":%d,\"occurrence_id\":\"lq-%04d\",\"path\":\"/lib/lq-%04d.flac\","
+                         "\"title\":\"LQ %d\",\"is_generated\":false}",
+                         i ? "," : "", idx, idx, idx, idx);
+        CHECK(m > 0 && len + (size_t)m + 4U < cap);
+        len += (size_t)m;
+    }
+    buf[len++] = ']';
+    buf[len++] = '}';
+    buf[len] = '\0';
+    push_large(buf, len);
+    free(buf);
+}
+
+static uint64_t expect_queue_window_req(const char *wire, int want_row, int *out_offset, int *out_limit) {
+    mzt_json *cmd = find_wire_command(wire, "queue");
+    CHECK(cmd != NULL);
+    uint64_t rid = mzt_json_u64(mzt_json_get(cmd, "request_id"), 0ULL);
+    const mzt_json *args = mzt_json_get(cmd, "args");
+    int off = (int)mzt_json_i64(mzt_json_get(args, "offset"), -1);
+    int lim = (int)mzt_json_i64(mzt_json_get(args, "limit"), -1);
+    CHECK(rid != 0ULL && off >= 0 && lim > 0);
+    if (want_row >= 0) CHECK(want_row >= off && want_row < off + lim);
+    if (out_offset != NULL) *out_offset = off;
+    if (out_limit != NULL) *out_limit = lim;
+    mzt_json_free(cmd);
+    return rid;
+}
+
+static void load_large_queue_slice(uint64_t rev, int total, int current_index) {
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    char delta[256];
+    snprintf(delta, sizeof(delta),
+             "{\"type\":\"delta\",\"domain\":\"queue\",\"queue_size\":%d,\"queue_revision\":%llu,"
+             "\"status\":{\"queue_index\":%d,\"queue_source\":{\"id\":\"lq-sess\"}}}",
+             total, (unsigned long long)rev, current_index);
+    push(delta);
+    char *w = drain_wire_alloc();
+    mzt_json *cmd = find_wire_command(w, "queue");
+    uint64_t qrid = 0ULL;
+    if (cmd != NULL) {
+        qrid = mzt_json_u64(mzt_json_get(cmd, "request_id"), 0ULL);
+        mzt_json_free(cmd);
+    }
+    free(w);
+    if (qrid == 0ULL) {
+        CHECK(mzt_ipc_fetch_queue(ipc, 0, 512, false));
+        w = drain_wire_alloc();
+        qrid = expect_queue_window_req(w, 0, NULL, NULL);
+        free(w);
+    }
+    push_queue_window(qrid, rev, 0, 512, total, current_index);
+    umber_frame f;
+    ui->queue_scroll_y = 0.0;
+    CHECK(mzt_ui_build_frame(ui, 1280, 640, st, renderer, &f));
+    CHECK(st->queue_total == total && st->queue_count == 512U &&
+          st->queue_slice_revision == rev && st->current_index == current_index);
+}
+
+static int find_ctx_label(const char *label) {
+    CHECK(ui->ctx_menu.open);
+    for (int i = 0; i < ui->ctx_menu.count; ++i) {
+        if (!strcmp(ui->ctx_menu.items[i].label, label)) return i;
+    }
+    return -1;
+}
+
+static void test_large_queue_edits(void) {
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    const int total = 620;
+    uint64_t rev = 30ULL;
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    free(drain_wire_alloc());
+
+    /* Load a 620-row queue with only slice [0..511] resident and playing track off-screen at 580. */
+    load_large_queue_slice(rev, total, 580);
+
+    /* Direct IPC guard: mzt_ipc_queue_remove_many rejects NULL occurrence holes and raw-row fallback. */
+    free(drain_wire_alloc());
+    const char *hole_occs[2] = {"lq-0511", NULL};
+    const int raw_rows[2] = {511, 512};
+    CHECK(!mzt_ipc_queue_remove_many(ipc, hole_occs, raw_rows, 2U));
+    CHECK(!mzt_ipc_queue_remove_many(ipc, NULL, raw_rows, 2U));
+    CHECK(!mzt_ipc_queue_remove(ipc, NULL, 512));
+    char *w = drain_wire_alloc();
+    CHECK(find_wire_command(w, "queue-remove") == NULL);
+    free(w);
+
+    /* D1a: Keyboard Delete across 511..512 resolves row 512 before sending a single revision-checked remove. */
+    mzt_sel_set_range(ui, 511, 512);
+    ui->status_notice[0] = '\0';
+    key(SDLK_DELETE, SDL_KMOD_NONE);
+    w = drain_wire_alloc();
+    CHECK(find_wire_command(w, "queue-remove") == NULL);
+    CHECK(ui->selected_row_count == 2 && ui->queue_action != NULL);
+    CHECK(strstr(ui->status_notice, "Removed") == NULL);
+    int off = 0, lim = 0;
+    uint64_t qrid = expect_queue_window_req(w, 512, &off, &lim);
+    free(w);
+    push_queue_window(qrid, rev, off, (off + lim > total) ? (total - off) : lim, total, 580);
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    w = drain_wire_alloc();
+    mzt_json *rm = find_wire_command(w, "queue-remove");
+    CHECK(rm != NULL && ui->queue_action == NULL && ui->selected_row_count == 0);
+    const mzt_json *rm_args = mzt_json_get(rm, "args");
+    const mzt_json *rm_occs = mzt_json_get(rm_args, "occurrences");
+    CHECK(rm_occs != NULL && mzt_json_len(rm_occs) == 2U);
+    CHECK(!strcmp(mzt_json_str(mzt_json_at(rm_occs, 0U), ""), "lq-0511"));
+    CHECK(!strcmp(mzt_json_str(mzt_json_at(rm_occs, 1U), ""), "lq-0512"));
+    CHECK(mzt_json_get(rm_args, "rows") == NULL);
+    CHECK(mzt_json_u64(mzt_json_get(rm_args, "expected_queue_revision"), 0ULL) == rev);
+    mzt_json_free(rm);
+    free(w);
+
+    /* D1b: Off-screen selection (rows 10..12 while [364..620) is loaded) never sends raw rows; fetches 0..255 first. */
+    mzt_sel_set_range(ui, 10, 12);
+    key(SDLK_D, SDL_KMOD_NONE);
+    w = drain_wire_alloc();
+    CHECK(find_wire_command(w, "queue-remove") == NULL);
+    qrid = expect_queue_window_req(w, 10, &off, &lim);
+    free(w);
+    push_queue_window(qrid, rev, off, (off + lim > total) ? (total - off) : lim, total, 580);
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    w = drain_wire_alloc();
+    rm = find_wire_command(w, "queue-remove");
+    CHECK(rm != NULL);
+    rm_args = mzt_json_get(rm, "args");
+    rm_occs = mzt_json_get(rm_args, "occurrences");
+    CHECK(rm_occs != NULL && mzt_json_len(rm_occs) == 3U);
+    CHECK(!strcmp(mzt_json_str(mzt_json_at(rm_occs, 0U), ""), "lq-0010"));
+    CHECK(!strcmp(mzt_json_str(mzt_json_at(rm_occs, 2U), ""), "lq-0012"));
+    CHECK(mzt_json_get(rm_args, "rows") == NULL);
+    CHECK(mzt_json_u64(mzt_json_get(rm_args, "expected_queue_revision"), 0ULL) == rev);
+    mzt_json_free(rm);
+    free(w);
+
+    /* D1c: Context-menu Remove selected with 0 and 512 selected resolves 512 before sending. */
+    rev = 31ULL;
+    load_large_queue_slice(rev, total, 580);
+    mzt_sel_set_single(ui, 0);
+    mzt_sel_toggle(ui, 512);
+    gishur_box row0_box;
+    CHECK(mzt_ui_find_node_box(ui, ID_ROW_BASE, &row0_box));
+    CHECK(mzt_ui_open_context_menu_at(ui, row0_box.x + 16.0f, row0_box.y + row0_box.height * 0.5f, st));
+    int rm_idx = find_ctx_label("Remove selected");
+    CHECK(rm_idx >= 0 && mzt_ui_invoke_ctx_action(ui, rm_idx, ipc, NULL));
+    w = drain_wire_alloc();
+    CHECK(find_wire_command(w, "queue-remove") == NULL);
+    qrid = expect_queue_window_req(w, 512, &off, &lim);
+    free(w);
+    push_queue_window(qrid, rev, off, (off + lim > total) ? (total - off) : lim, total, 580);
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    w = drain_wire_alloc();
+    rm = find_wire_command(w, "queue-remove");
+    CHECK(rm != NULL);
+    rm_args = mzt_json_get(rm, "args");
+    rm_occs = mzt_json_get(rm_args, "occurrences");
+    CHECK(rm_occs != NULL && mzt_json_len(rm_occs) == 2U);
+    CHECK(!strcmp(mzt_json_str(mzt_json_at(rm_occs, 0U), ""), "lq-0000"));
+    CHECK(!strcmp(mzt_json_str(mzt_json_at(rm_occs, 1U), ""), "lq-0512"));
+    CHECK(mzt_json_u64(mzt_json_get(rm_args, "expected_queue_revision"), 0ULL) == rev);
+    mzt_json_free(rm);
+    free(w);
+
+    /* D2a: Move to bottom via keyboard resolves off-slice destination anchor 619. */
+    rev = 32ULL;
+    load_large_queue_slice(rev, total, 580);
+    mzt_sel_set_range(ui, 0, 1);
+    key(SDLK_GREATER, SDL_KMOD_NONE);
+    w = drain_wire_alloc();
+    CHECK(find_wire_command(w, "queue-move") == NULL && ui->queue_action != NULL);
+    qrid = expect_queue_window_req(w, 619, &off, &lim);
+    free(w);
+    push_queue_window(qrid, rev, off, (off + lim > total) ? (total - off) : lim, total, 580);
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    w = drain_wire_alloc();
+    mzt_json *mv = find_wire_command(w, "queue-move");
+    CHECK(mv != NULL && ui->queue_action == NULL);
+    const mzt_json *mv_args = mzt_json_get(mv, "args");
+    const mzt_json *mv_occs = mzt_json_get(mv_args, "occurrences");
+    CHECK(mv_occs != NULL && mzt_json_len(mv_occs) == 2U);
+    CHECK(!strcmp(mzt_json_str(mzt_json_at(mv_occs, 0U), ""), "lq-0000"));
+    CHECK(!strcmp(mzt_json_str(mzt_json_at(mv_occs, 1U), ""), "lq-0001"));
+    CHECK(mzt_json_i64(mzt_json_get(mv_args, "destination"), -1) == 620);
+    CHECK(!strcmp(mzt_json_str(mzt_json_get(mv_args, "after_occurrence"), ""), "lq-0619"));
+    CHECK(mzt_json_u64(mzt_json_get(mv_args, "expected_queue_revision"), 0ULL) == rev);
+    mzt_json_free(mv);
+    free(w);
+
+    /* D2b: Move after playing (off-screen current_index 580) via context menu resolves anchor 580. */
+    rev = 33ULL;
+    load_large_queue_slice(rev, total, 580);
+    mzt_sel_set_single(ui, 0);
+    CHECK(mzt_ui_find_node_box(ui, ID_ROW_BASE, &row0_box));
+    CHECK(mzt_ui_open_context_menu_at(ui, row0_box.x + 16.0f, row0_box.y + row0_box.height * 0.5f, st));
+    int ap_idx = find_ctx_label("Move after playing");
+    CHECK(ap_idx >= 0 && mzt_ui_invoke_ctx_action(ui, ap_idx, ipc, NULL));
+    w = drain_wire_alloc();
+    CHECK(find_wire_command(w, "queue-move") == NULL && ui->queue_action != NULL);
+    qrid = expect_queue_window_req(w, 580, &off, &lim);
+    free(w);
+    push_queue_window(qrid, rev, off, (off + lim > total) ? (total - off) : lim, total, 580);
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    w = drain_wire_alloc();
+    mv = find_wire_command(w, "queue-move");
+    CHECK(mv != NULL);
+    mv_args = mzt_json_get(mv, "args");
+    CHECK(mzt_json_i64(mzt_json_get(mv_args, "destination"), -1) == 581);
+    CHECK(!strcmp(mzt_json_str(mzt_json_get(mv_args, "after_occurrence"), ""), "lq-0580"));
+    CHECK(mzt_json_u64(mzt_json_get(mv_args, "expected_queue_revision"), 0ULL) == rev);
+    mzt_json_free(mv);
+    free(w);
+
+    /* D2c: Multi-row move spanning 511..512 (anchor 509 cached from [0..511], one fetch for 512). */
+    rev = 34ULL;
+    load_large_queue_slice(rev, total, 580);
+    mzt_sel_set_range(ui, 511, 512);
+    key(SDLK_P, SDL_KMOD_SHIFT);
+    w = drain_wire_alloc();
+    CHECK(find_wire_command(w, "queue-move") == NULL && ui->queue_action != NULL);
+    qrid = expect_queue_window_req(w, 512, &off, &lim);
+    free(w);
+    push_queue_window(qrid, rev, off, (off + lim > total) ? (total - off) : lim, total, 580);
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    w = drain_wire_alloc();
+    mv = find_wire_command(w, "queue-move");
+    CHECK(mv != NULL);
+    mv_args = mzt_json_get(mv, "args");
+    mv_occs = mzt_json_get(mv_args, "occurrences");
+    CHECK(mv_occs != NULL && mzt_json_len(mv_occs) == 2U);
+    CHECK(!strcmp(mzt_json_str(mzt_json_at(mv_occs, 0U), ""), "lq-0511"));
+    CHECK(!strcmp(mzt_json_str(mzt_json_at(mv_occs, 1U), ""), "lq-0512"));
+    CHECK(mzt_json_i64(mzt_json_get(mv_args, "destination"), -1) == 510);
+    CHECK(!strcmp(mzt_json_str(mzt_json_get(mv_args, "after_occurrence"), ""), "lq-0509"));
+    CHECK(mzt_json_u64(mzt_json_get(mv_args, "expected_queue_revision"), 0ULL) == rev);
+    mzt_json_free(mv);
+    free(w);
+
+    /* D2d: End-of-queue Paste (cur < 0) resolves off-slice anchor 619. */
+    rev = 35ULL;
+    load_large_queue_slice(rev, total, 580);
+    const char *clip_paths[1] = {"/lib/pasted-track.flac"};
+    mzt_clipboard_set_paths(ui, clip_paths, 1);
+    mzt_sel_clear(ui);
+    ui->queue_focus_lost = false;
+    key(SDLK_Y, SDL_KMOD_NONE);
+    w = drain_wire_alloc();
+    CHECK(find_wire_command(w, "queue-insert") == NULL && ui->queue_action != NULL);
+    qrid = expect_queue_window_req(w, 619, &off, &lim);
+    free(w);
+    push_queue_window(qrid, rev, off, (off + lim > total) ? (total - off) : lim, total, 580);
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    w = drain_wire_alloc();
+    mzt_json *ins = find_wire_command(w, "queue-insert");
+    CHECK(ins != NULL && ui->queue_action == NULL);
+    const mzt_json *ins_args = mzt_json_get(ins, "args");
+    CHECK(mzt_json_i64(mzt_json_get(ins_args, "destination"), -1) == 620);
+    CHECK(!strcmp(mzt_json_str(mzt_json_get(ins_args, "after_occurrence"), ""), "lq-0619"));
+    CHECK(mzt_json_u64(mzt_json_get(ins_args, "expected_queue_revision"), 0ULL) == rev);
+    mzt_json_free(ins);
+    free(w);
+
+    /* D2e: Off-screen focused_row = 512 Paste resolves anchor 512. */
+    rev = 36ULL;
+    load_large_queue_slice(rev, total, 580);
+    mzt_sel_set_single(ui, 512);
+    key(SDLK_Y, SDL_KMOD_NONE);
+    w = drain_wire_alloc();
+    CHECK(find_wire_command(w, "queue-insert") == NULL && ui->queue_action != NULL);
+    qrid = expect_queue_window_req(w, 512, &off, &lim);
+    free(w);
+    push_queue_window(qrid, rev, off, (off + lim > total) ? (total - off) : lim, total, 580);
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    w = drain_wire_alloc();
+    ins = find_wire_command(w, "queue-insert");
+    CHECK(ins != NULL);
+    ins_args = mzt_json_get(ins, "args");
+    CHECK(mzt_json_i64(mzt_json_get(ins_args, "destination"), -1) == 513);
+    CHECK(!strcmp(mzt_json_str(mzt_json_get(ins_args, "after_occurrence"), ""), "lq-0512"));
+    CHECK(mzt_json_u64(mzt_json_get(ins_args, "expected_queue_revision"), 0ULL) == rev);
+    mzt_json_free(ins);
+    free(w);
+
+    /* Stale controls: revision bump, stale view, incarnation change, and failed window reply. */
+    rev = 37ULL;
+    load_large_queue_slice(rev, total, 580);
+
+    /* 1) Revision bump mid-resolve cancels pending remove with zero queue-remove emitted. */
+    mzt_sel_set_range(ui, 511, 512);
+    key(SDLK_DELETE, SDL_KMOD_NONE);
+    w = drain_wire_alloc();
+    qrid = expect_queue_window_req(w, 512, &off, &lim);
+    free(w);
+    push("{\"type\":\"delta\",\"domain\":\"queue\",\"queue_size\":620,\"queue_revision\":38,"
+         "\"status\":{\"queue_index\":580,\"queue_source\":{\"id\":\"lq-sess\"}}}");
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    CHECK(ui->queue_action == NULL && ui->status_notice[0] != '\0');
+    push_queue_window(qrid, 38ULL, off, (off + lim > total) ? (total - off) : lim, total, 580);
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    w = drain_wire_alloc();
+    CHECK(find_wire_command(w, "queue-remove") == NULL);
+    free(w);
+
+    /* 2) Stale view before invoke (delta bumped rev without rebuild) refuses immediately. */
+    rev = 39ULL;
+    push("{\"type\":\"delta\",\"domain\":\"queue\",\"queue_size\":620,\"queue_revision\":39,"
+         "\"status\":{\"queue_index\":580,\"queue_source\":{\"id\":\"lq-sess\"}}}");
+    free(drain_wire_alloc());
+    mzt_sel_set_single(ui, 0);
+    key(SDLK_DELETE, SDL_KMOD_NONE);
+    key(SDLK_Y, SDL_KMOD_NONE);
+    w = drain_wire_alloc();
+    CHECK(find_wire_command(w, "queue-remove") == NULL && find_wire_command(w, "queue-insert") == NULL);
+    CHECK(ui->queue_action == NULL);
+    free(w);
+
+    /* 3) Incarnation change mid-resolve cancels pending Move to bottom without sending queue-move. */
+    rev = 40ULL;
+    load_large_queue_slice(rev, total, 580);
+    mzt_sel_set_single(ui, 0);
+    key(SDLK_GREATER, SDL_KMOD_NONE);
+    w = drain_wire_alloc();
+    qrid = expect_queue_window_req(w, 619, &off, &lim);
+    free(w);
+    ((mzt_ipc_state *)st)->incarnation += 1ULL;
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    CHECK(ui->queue_action == NULL && ui->status_notice[0] != '\0');
+    push_queue_window(qrid, rev, off, (off + lim > total) ? (total - off) : lim, total, 580);
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    w = drain_wire_alloc();
+    CHECK(find_wire_command(w, "queue-move") == NULL);
+    free(w);
+
+    /* 4) Failed window fetch reply immediately aborts pending Paste without retry loop or silent success. */
+    rev = 41ULL;
+    load_large_queue_slice(rev, total, 580);
+    mzt_sel_clear(ui);
+    ui->queue_focus_lost = false;
+    key(SDLK_Y, SDL_KMOD_NONE);
+    w = drain_wire_alloc();
+    qrid = expect_queue_window_req(w, 619, NULL, NULL);
+    free(w);
+    reply(qrid, "\"ok\":false,\"error\":\"slice unavailable\"");
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    CHECK(ui->queue_action == NULL && !strcmp(ui->status_notice, "Queue insertion point or track unavailable"));
+    w = drain_wire_alloc();
+    CHECK(find_wire_command(w, "queue-insert") == NULL);
+    free(w);
+
+    /* 5) Context-menu Move to bottom and Paste on row 0, plus sidebar Delete preservation across 511..512. */
+    mzt_sel_set_single(ui, 0);
+    CHECK(mzt_ui_find_node_box(ui, ID_ROW_BASE, &row0_box));
+    CHECK(mzt_ui_open_context_menu_at(ui, row0_box.x + 16.0f, row0_box.y + row0_box.height * 0.5f, st));
+    int mb_idx = find_ctx_label("Move to bottom");
+    CHECK(mb_idx >= 0 && mzt_ui_invoke_ctx_action(ui, mb_idx, ipc, NULL));
+    w = drain_wire_alloc();
+    qrid = expect_queue_window_req(w, 619, &off, &lim);
+    free(w);
+    push_queue_window(qrid, rev, off, (off + lim > total) ? (total - off) : lim, total, 580);
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    w = drain_wire_alloc();
+    mv = find_wire_command(w, "queue-move");
+    CHECK(mv != NULL && mzt_json_i64(mzt_json_get(mzt_json_get(mv, "args"), "destination"), -1) == 620);
+    mzt_json_free(mv);
+    free(w);
+
+    rev = 42ULL;
+    load_large_queue_slice(rev, total, 580);
+    CHECK(mzt_ui_find_node_box(ui, ID_ROW_BASE, &row0_box));
+    CHECK(mzt_ui_open_context_menu_at(ui, row0_box.x + 16.0f, row0_box.y + row0_box.height * 0.5f, st));
+    int paste_idx = find_ctx_label("Paste");
+    CHECK(paste_idx >= 0 && mzt_ui_invoke_ctx_action(ui, paste_idx, ipc, NULL));
+    w = drain_wire_alloc();
+    ins = find_wire_command(w, "queue-insert");
+    CHECK(ins != NULL && mzt_json_i64(mzt_json_get(mzt_json_get(ins, "args"), "destination"), -1) == 1);
+    CHECK(!strcmp(mzt_json_str(mzt_json_get(mzt_json_get(ins, "args"), "after_occurrence"), ""), "lq-0000"));
+    mzt_json_free(ins);
+    free(w);
+
+    ui->layout.show_right_sidebar = ui->layout.show_right_queue = true;
+    mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+    ui->lib_focus_panel = MZT_LP_QUEUE;
+    umber_frame f;
+    CHECK(mzt_ui_build_frame(ui, 1280, 640, st, renderer, &f));
+    mzt_rs_queue_sync(ui, st);
+    (void)ush_selection_click(ui->rs_queue_sel, 511U, (size_t)total, USH_MOD_NONE);
+    (void)ush_selection_click(ui->rs_queue_sel, 512U, (size_t)total, USH_MOD_SHIFT);
+    key(SDLK_DELETE, SDL_KMOD_NONE);
+    w = drain_wire_alloc();
+    CHECK(find_wire_command(w, "queue-remove") == NULL && ui->rs_queue_action != NULL);
+    qrid = expect_queue_window_req(w, 512, &off, &lim);
+    free(w);
+    push_queue_window(qrid, rev, off, (off + lim > total) ? (total - off) : lim, total, 580);
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    w = drain_wire_alloc();
+    rm = find_wire_command(w, "queue-remove");
+    CHECK(rm != NULL && ui->rs_queue_action == NULL);
+    rm_args = mzt_json_get(rm, "args");
+    rm_occs = mzt_json_get(rm_args, "occurrences");
+    CHECK(rm_occs != NULL && mzt_json_len(rm_occs) == 2U);
+    CHECK(!strcmp(mzt_json_str(mzt_json_at(rm_occs, 0U), ""), "lq-0511"));
+    CHECK(!strcmp(mzt_json_str(mzt_json_at(rm_occs, 1U), ""), "lq-0512"));
+    CHECK(mzt_json_u64(mzt_json_get(rm_args, "expected_queue_revision"), 0ULL) == rev);
+    mzt_json_free(rm);
+    free(w);
+}
+
 int main(void) {
     mzt_paths paths;
     CHECK(getenv("MUZAITEN_STATE_ROOT") && mzt_paths_resolve(&(mzt_paths_cli){0}, &paths));
@@ -841,6 +1268,8 @@ int main(void) {
     (void)mzt_ui_handle_event(ui, &click_dis, ipc, NULL);
     CHECK(drain_cmd_id("library-scan-discard") != 0ULL);
     mzt_dialogs_close(ui, NULL);
+
+    test_large_queue_edits();
 
     mzt_access_destroy(accessibility);
     mzt_ui_destroy(ui);
