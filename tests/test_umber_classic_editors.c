@@ -222,6 +222,203 @@ static void test_source_dirs_editor(void) {
     mzt_dialogs_close(ui, NULL);
 }
 
+static void ranking_click_indexed_hit(mzt_dlg_hit_kind kind, const char *label, int index) {
+    for (int i = ui->dlg.hit_count - 1; i >= 0; --i) {
+        const mzt_dlg_hit *h = &ui->dlg.hits[i];
+        if (h->kind != kind || h->index != index || strcmp(h->label, label) != 0) {
+            continue;
+        }
+        SDL_Event ev = {
+            .button = {
+                .type = SDL_EVENT_MOUSE_BUTTON_DOWN,
+                .button = SDL_BUTTON_LEFT,
+                .clicks = 1,
+                .x = h->rect.x + h->rect.width * 0.5f,
+                .y = h->rect.y + h->rect.height * 0.5f,
+            },
+        };
+        CHECK(mzt_ui_handle_event(ui, &ev, ipc, NULL));
+        return;
+    }
+    fprintf(stderr, "Missing ranking hit %s (%d, idx=%d)\n", label, kind, index);
+    CHECK(0);
+}
+
+static void ranking_send_text(const char *text) {
+    SDL_Event ev = {
+        .text = {
+            .type = SDL_EVENT_TEXT_INPUT,
+            .text = text,
+        },
+    };
+    CHECK(mzt_ui_handle_event(ui, &ev, ipc, NULL));
+}
+
+static void ranking_reply_error(uint64_t req_id, const char *error) {
+    CHECK(req_id != 0U);
+    CHECK(dprintf(peer, "{\"ok\":false,\"request_id\":%llu,\"error\":\"%s\"}\n",
+                  (unsigned long long)req_id, error) > 0);
+    (void)mzt_ipc_poll(ipc, 0);
+}
+
+static void test_ranking_dir_and_validation(void) {
+    umber_frame frame;
+    char wire[8192];
+
+    /* Typed directory edits: no intermediate write, Escape reverts without closing, Enter and blur commit. */
+    click_hit(MZT_DHIT_BTN, "Edit");
+    CHECK(drain_command("ranking-config-set", wire, sizeof(wire)) == 0U);
+    build_and_check(1280, 800, &frame, true);
+    ranking_send_text("/tmp");
+    CHECK(drain_command("ranking-config-set", wire, sizeof(wire)) == 0U);
+    send_key(SDLK_ESCAPE, SDL_KMOD_NONE);
+    CHECK(ui->dlg.active == MZT_DLG_RANKING && ui->dlg.rank_selected_idx == -1);
+    CHECK(strcmp(ui->dlg.ranking_draft.rules[1].param, "/music/preferred") == 0);
+    CHECK(drain_command("ranking-config-set", wire, sizeof(wire)) == 0U);
+
+    build_and_check(1280, 800, &frame, true);
+    click_hit(MZT_DHIT_BTN, "Edit");
+    send_key(SDLK_RETURN, SDL_KMOD_NONE);
+    CHECK(drain_command("ranking-config-set", wire, sizeof(wire)) == 0U);
+
+    build_and_check(1280, 800, &frame, true);
+    click_hit(MZT_DHIT_BTN, "Edit");
+    CHECK(p6_text_input_set_text(&ui->dlg.inputs[0], " /music/flac "));
+    send_key(SDLK_RETURN, SDL_KMOD_NONE);
+    uint64_t set3 = drain_command("ranking-config-set", wire, sizeof(wire));
+    CHECK(set3 != 0U && strstr(wire, "\"param\":\"/music/flac\"") != NULL);
+    reply_id(set3,
+             "\"rules\":["
+             "{\"kind\":\"relevance\",\"enabled\":false,\"dir\":\"desc\"},"
+             "{\"kind\":\"preferredDirectory\",\"param\":\"/music/flac\",\"enabled\":true,\"dir\":\"desc\"}"
+             "],"
+             "\"excludes\":[{\"glob\":\"*/draft/*\",\"scope\":\"path\"}]");
+    build_and_check(1280, 800, &frame, true);
+    CHECK(frame_has_text(&frame, "Preferred directory: /music/flac"));
+
+    click_hit(MZT_DHIT_BTN, "Edit");
+    CHECK(p6_text_input_set_text(&ui->dlg.inputs[0], "/music/vinyl"));
+    build_and_check(1280, 800, &frame, true);
+    click_hit(MZT_DHIT_TEXT_INPUT, "Glob pattern");
+    uint64_t set_blur = drain_command("ranking-config-set", wire, sizeof(wire));
+    CHECK(set_blur != 0U && strstr(wire, "\"param\":\"/music/vinyl\"") != NULL);
+    reply_id(set_blur,
+             "\"rules\":["
+             "{\"kind\":\"relevance\",\"enabled\":false,\"dir\":\"desc\"},"
+             "{\"kind\":\"preferredDirectory\",\"param\":\"/music/vinyl\",\"enabled\":true,\"dir\":\"desc\"}"
+             "],"
+             "\"excludes\":[{\"glob\":\"*/draft/*\",\"scope\":\"path\"}]");
+    build_and_check(1280, 800, &frame, true);
+    CHECK(frame_has_text(&frame, "Preferred directory: /music/vinyl"));
+
+    /* Whole-draft validation blocks sending while any preferredDirectory path is empty. */
+    click_hit(MZT_DHIT_COMBO, "Relevance");
+    send_key(SDLK_DOWN, SDL_KMOD_NONE);
+    send_key(SDLK_DOWN, SDL_KMOD_NONE);
+    send_key(SDLK_DOWN, SDL_KMOD_NONE);
+    send_key(SDLK_RETURN, SDL_KMOD_NONE);
+    build_and_check(1280, 800, &frame, true);
+    click_hit(MZT_DHIT_BTN, "Add criterion");
+    CHECK(ui->dlg.ranking_draft.rule_count == 3U);
+    CHECK(drain_command("ranking-config-set", wire, sizeof(wire)) == 0U);
+    build_and_check(1280, 800, &frame, true);
+    click_hit(MZT_DHIT_TOGGLE, "Relevance");
+    CHECK(ui->dlg.ranking_draft.rules[0].enabled);
+    CHECK(drain_command("ranking-config-set", wire, sizeof(wire)) == 0U);
+    build_and_check(1280, 800, &frame, true);
+    CHECK(frame_has_text(&frame, "Enter a directory path for Preferred directory."));
+
+    ranking_click_indexed_hit(MZT_DHIT_BTN, "Remove", 2);
+    CHECK(ui->dlg.ranking_draft.rule_count == 2U);
+    uint64_t set4 = drain_command("ranking-config-set", wire, sizeof(wire));
+    CHECK(set4 != 0U && strstr(wire, "\"enabled\":true") != NULL);
+    reply_id(set4,
+             "\"rules\":["
+             "{\"kind\":\"relevance\",\"enabled\":true,\"dir\":\"desc\"},"
+             "{\"kind\":\"preferredDirectory\",\"param\":\"/music/vinyl\",\"enabled\":true,\"dir\":\"desc\"}"
+             "],"
+             "\"excludes\":[{\"glob\":\"*/draft/*\",\"scope\":\"path\"}]");
+    build_and_check(1280, 800, &frame, true);
+}
+
+static void test_ranking_excludes_and_recovery(void) {
+    umber_frame frame;
+    char wire[8192];
+
+    /* Explicit Add/Remove for typed exclusion patterns; Escape reverts text, blank input rejected without IPC. */
+    click_hit(MZT_DHIT_TEXT_INPUT, "Glob pattern");
+    ranking_send_text("*temp*");
+    send_key(SDLK_ESCAPE, SDL_KMOD_NONE);
+    CHECK(ui->dlg.active == MZT_DLG_RANKING && !ui->dlg.inputs[1].focused && ui->dlg.inputs[1].len == 0U);
+    CHECK(drain_command("ranking-config-set", wire, sizeof(wire)) == 0U);
+
+    click_hit(MZT_DHIT_TEXT_INPUT, "Glob pattern");
+    ranking_send_text("*bootleg*");
+    click_hit(MZT_DHIT_BTN, "Path");
+    CHECK(drain_command("ranking-config-set", wire, sizeof(wire)) == 0U);
+    send_key(SDLK_RETURN, SDL_KMOD_NONE);
+    CHECK(ui->dlg.ranking_draft.exclude_count == 2U);
+    uint64_t set5 = drain_command("ranking-config-set", wire, sizeof(wire));
+    CHECK(set5 != 0U && strstr(wire, "\"weights\"") == NULL);
+    CHECK(strstr(wire, "\"glob\":\"*bootleg*\",\"scope\":\"any\"") != NULL);
+    reply_id(set5,
+             "\"rules\":["
+             "{\"kind\":\"relevance\",\"enabled\":true,\"dir\":\"desc\"},"
+             "{\"kind\":\"preferredDirectory\",\"param\":\"/music/vinyl\",\"enabled\":true,\"dir\":\"desc\"}"
+             "],"
+             "\"excludes\":["
+             "{\"glob\":\"*/draft/*\",\"scope\":\"path\"},"
+             "{\"glob\":\"*bootleg*\",\"scope\":\"any\"}"
+             "]");
+    build_and_check(1280, 800, &frame, true);
+    CHECK(frame_has_text(&frame, "Any field: *bootleg*"));
+
+    click_hit(MZT_DHIT_BTN, "Add exclusion");
+    CHECK(drain_command("ranking-config-set", wire, sizeof(wire)) == 0U);
+    build_and_check(1280, 800, &frame, true);
+    CHECK(frame_has_text(&frame, "Enter a glob pattern to exclude."));
+
+    click_hit(MZT_DHIT_BTN, "Remove");
+    CHECK(ui->dlg.ranking_draft.exclude_count == 1U);
+    uint64_t set6 = drain_command("ranking-config-set", wire, sizeof(wire));
+    CHECK(set6 != 0U && strstr(wire, "*bootleg*") == NULL);
+    reply_id(set6,
+             "\"rules\":["
+             "{\"kind\":\"relevance\",\"enabled\":true,\"dir\":\"desc\"},"
+             "{\"kind\":\"preferredDirectory\",\"param\":\"/music/vinyl\",\"enabled\":true,\"dir\":\"desc\"}"
+             "],"
+             "\"excludes\":[{\"glob\":\"*/draft/*\",\"scope\":\"path\"}]");
+    build_and_check(1280, 800, &frame, true);
+
+    /* Failure visibility preserves draft and exposes Retry without clobbering. */
+    click_hit(MZT_DHIT_TOGGLE, "Relevance");
+    uint64_t set7 = drain_command("ranking-config-set", wire, sizeof(wire));
+    ranking_reply_error(set7, "Disk full");
+    build_and_check(1280, 800, &frame, true);
+    CHECK(ui->dlg.ranking_save_failed && ui->dlg.ranking_draft_dirty);
+    CHECK(!ui->dlg.ranking_draft.rules[0].enabled);
+    CHECK(frame_has_text(&frame, "Disk full"));
+    CHECK(frame_has_text(&frame, "Retry"));
+    build_and_check(640, 520, &frame, true);
+    ui->theme = mzt_theme_get(MZT_THEME_DARK);
+    build_and_check(640, 520, &frame, true);
+    ui->theme = mzt_theme_get(MZT_THEME_LIGHT);
+
+    build_and_check(1280, 800, &frame, true);
+    click_hit(MZT_DHIT_BTN, "Retry");
+    uint64_t set8 = drain_command("ranking-config-set", wire, sizeof(wire));
+    CHECK(set8 != 0U && strstr(wire, "\"enabled\":false") != NULL);
+    reply_id(set8,
+             "\"rules\":["
+             "{\"kind\":\"relevance\",\"enabled\":false,\"dir\":\"desc\"},"
+             "{\"kind\":\"preferredDirectory\",\"param\":\"/music/vinyl\",\"enabled\":true,\"dir\":\"desc\"}"
+             "],"
+             "\"excludes\":[{\"glob\":\"*/draft/*\",\"scope\":\"path\"}]");
+    build_and_check(1280, 800, &frame, true);
+    CHECK(!ui->dlg.ranking_save_failed && !ui->dlg.ranking_draft_dirty);
+    CHECK(!frame_has_text(&frame, "Retry"));
+}
+
 static void test_ranking_editor(void) {
     umber_frame frame;
     char wire[8192];
@@ -237,22 +434,63 @@ static void test_ranking_editor(void) {
     CHECK(frame_has_text(&frame, "Ranking order"));
     CHECK(frame_has_text(&frame, "Preferred directory: /music/preferred"));
     CHECK(frame_has_text(&frame, "Path: */draft/*"));
+    CHECK(frame_has_text(&frame, "Close"));
+    CHECK(!frame_has_text(&frame, "Save"));
     build_and_check(640, 520, &frame, true);
+    ui->theme = mzt_theme_get(MZT_THEME_DARK);
+    build_and_check(640, 520, &frame, true);
+    ui->theme = mzt_theme_get(MZT_THEME_LIGHT);
 
+    /* Immediate live reorder persists without Save or closing; rapid edit coalesces behind writer delay. */
     build_and_check(1280, 800, &frame, true);
     click_hit(MZT_DHIT_BTN, "Down");
+    CHECK(ui->dlg.active == MZT_DLG_RANKING);
     CHECK(strcmp(ui->dlg.ranking_draft.rules[1].kind, "preferredDirectory") == 0);
+    uint64_t set1 = drain_command("ranking-config-set", wire, sizeof(wire));
+    CHECK(set1 != 0U && strstr(wire, "\"weights\"") == NULL);
     build_and_check(1280, 800, &frame, true);
-    CHECK(frame_has_text(&frame, "Unsaved changes"));
+    CHECK(frame_has_text(&frame, "Saving..."));
 
-    click_hit(MZT_DHIT_TEXT_INPUT, "Glob pattern");
-    CHECK(p6_text_input_set_text(&ui->dlg.inputs[1], "*bootleg*"));
-    click_hit(MZT_DHIT_BTN, "Path");
-    send_key(SDLK_RETURN, SDL_KMOD_NONE);
-    CHECK(ui->dlg.ranking_draft.exclude_count == 2U);
-    click_hit(MZT_DHIT_BTN, "Save");
-    CHECK(drain_command("ranking-config-set", wire, sizeof(wire)) != 0U);
-    CHECK(strstr(wire, "\"glob\":\"*bootleg*\",\"scope\":\"any\"") != NULL);
+    click_hit(MZT_DHIT_TOGGLE, "Relevance");
+    CHECK(!ui->dlg.ranking_draft.rules[0].enabled);
+    CHECK(drain_command("ranking-config-set", wire, sizeof(wire)) == 0U);
+    reply_id(set1,
+             "\"rules\":["
+             "{\"kind\":\"relevance\",\"enabled\":true,\"dir\":\"desc\"},"
+             "{\"kind\":\"preferredDirectory\",\"param\":\"/music/preferred\",\"enabled\":true,\"dir\":\"desc\"}"
+             "],"
+             "\"excludes\":[{\"glob\":\"*/draft/*\",\"scope\":\"path\"}]");
+    build_and_check(1280, 800, &frame, true);
+    CHECK(!ui->dlg.ranking_draft.rules[0].enabled);
+    uint64_t set2 = drain_command("ranking-config-set", wire, sizeof(wire));
+    CHECK(set2 != 0U && strstr(wire, "\"enabled\":false") != NULL);
+    CHECK(frame_has_text(&frame, "Saving..."));
+    reply_id(set2,
+             "\"rules\":["
+             "{\"kind\":\"relevance\",\"enabled\":false,\"dir\":\"desc\"},"
+             "{\"kind\":\"preferredDirectory\",\"param\":\"/music/preferred\",\"enabled\":true,\"dir\":\"desc\"}"
+             "],"
+             "\"excludes\":[{\"glob\":\"*/draft/*\",\"scope\":\"path\"}]");
+    build_and_check(1280, 800, &frame, true);
+    CHECK(!ui->dlg.ranking_save_pending && !ui->dlg.ranking_draft_dirty);
+    CHECK(frame_has_text(&frame, "Ranking settings saved."));
+
+    test_ranking_dir_and_validation();
+    test_ranking_excludes_and_recovery();
+
+    /* Close and reopen reflects persisted state cleanly. */
+    mzt_dialogs_close(ui, NULL);
+    mzt_dialogs_open(ui, MZT_DLG_RANKING, ipc, NULL);
+    uint64_t get2 = drain_command("ranking-config-get", NULL, 0U);
+    reply_id(get2,
+             "\"rules\":["
+             "{\"kind\":\"relevance\",\"enabled\":false,\"dir\":\"desc\"},"
+             "{\"kind\":\"preferredDirectory\",\"param\":\"/music/vinyl\",\"enabled\":true,\"dir\":\"desc\"}"
+             "],"
+             "\"excludes\":[{\"glob\":\"*/draft/*\",\"scope\":\"path\"}]");
+    build_and_check(1280, 800, &frame, true);
+    CHECK(frame_has_text(&frame, "Preferred directory: /music/vinyl"));
+    CHECK(!ui->dlg.ranking_draft.rules[0].enabled && ui->dlg.ranking_draft.exclude_count == 1U);
     mzt_dialogs_close(ui, NULL);
 }
 

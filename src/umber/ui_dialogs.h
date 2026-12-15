@@ -227,9 +227,17 @@ typedef struct mzt_dialog_state {
 
     mzt_search_ranking ranking_draft;
     uint64_t ranking_draft_rev;
+    uint64_t ranking_draft_gen;
+    uint64_t ranking_sent_gen;
+    uint64_t ranking_sent_search_rev;
+    uint64_t ranking_sent_notice_rev;
+    uint64_t ranking_open_notice_rev;
     bool ranking_draft_loaded;
     bool ranking_draft_dirty;
     bool ranking_save_pending;
+    bool ranking_save_failed;
+    char ranking_error[256];
+    char rank_edit_orig[PATH_MAX];
     int rank_add_kind;
     bool rank_exclude_any;
     mzt_ipc *workflow_ipc;
