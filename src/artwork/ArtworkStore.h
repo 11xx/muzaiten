@@ -3,6 +3,7 @@
 #include "artwork/ArtworkEncoder.h"
 #include "scanner/ArtworkSizing.h"
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -68,6 +69,31 @@ struct ProbeResult {
     RenditionFormat format = RenditionFormat::Jpeg;
     bool opaque = true;
     std::uint32_t avgRgb = 0; // 0x00RRGGBB
+    std::string sourceRef;
+    bool provisional = false;
+    std::uint64_t sourceVersion = 0;
+    int representationPx = 0;
+};
+
+// connectionId denotes the declared image owner. Only proven public images use
+// the empty owner, independently of the connection used to transport the bytes.
+struct ExtensionRequest {
+    std::string extensionId;
+    std::string connectionId;
+    std::string subjectUri;
+    std::string artworkRef;
+    std::string sha256Hex;
+    bool provisional = false;
+    int digestPx = 0; // original representation, zero if unknown
+    std::uint64_t sourceVersion = 0; // monotonic provider revision, zero if unknown
+};
+
+struct ExtensionSelection {
+    ProbeResult probe;
+    bool fromSubject = false;
+    bool needsValidation = false;
+    bool needsUpgrade = false;
+    bool canBackfill = false;
 };
 
 using JobId = std::uint64_t;
@@ -97,16 +123,21 @@ struct StoreStatus {
 struct StoreStats {
     std::uint64_t decodeCount = 0;
     std::uint64_t encodeCount = 0;
+    std::uint64_t localValidationCount = 0;
     std::uint64_t folderProbeCount = 0;
     std::uint64_t folderProbeCacheHits = 0;
     std::uint64_t evictionCount = 0;
     std::uint64_t orphanFilesRemoved = 0;
     std::uint64_t staleRowsPurged = 0;
+    std::uint64_t staleAliasesPurged = 0;
+    std::uint64_t sweepBatches = 0;
     bool legacyCleanupDone = false;
     bool startupSweepDone = false;
 };
 
 struct StoreConfig {
+    // A non-blocking wake only. May run on a worker under the validation lock.
+    std::function<void()> onLocalChange;
     std::string cacheDir;
     int workerThreads = 0; // 0 = min(4, max(2, hw_concurrency / 2))
     std::int64_t fixedBudgetBytes = 0; // 0 = auto mode
@@ -130,6 +161,12 @@ public:
 
     ArtworkStore(const ArtworkStore &) = delete;
     ArtworkStore &operator=(const ArtworkStore &) = delete;
+
+    // A negative cache entry is reusable only while the same local observation is current.
+    [[nodiscard]] int localChangeDescriptor() const;
+    void drainLocalChanges();
+    std::unordered_set<std::string> takeChangedDirectories();
+    [[nodiscard]] bool localMissCurrent(std::string_view directory, std::string_view filePath) const;
 
     // Async local resolution (folder art -> embedded TagLib PICTURE -> miss).
     // Returns a JobId usable with cancelJob() if not yet started.
@@ -157,7 +194,8 @@ public:
     // Async ingestion of raw verified original extension image bytes (JPEG/PNG).
     // Decodes once on a worker thread, emits requested tier + all smaller missing
     // canonical tiers, records ext_ref_alias, optional ext_subject_alias, and
-    // renditions, and replies with Ready.
+    // renditions, and replies with Ready. An omitted subject owner inherits
+    // connectionId. An explicit empty string declares a public image.
     JobId ingestExtensionBytesAsync(std::string extensionId,
                                     std::string connectionId,
                                     std::string artworkRef,
@@ -170,7 +208,7 @@ public:
                                     ResolveCallback callback,
                                     std::string subjectUri = {},
                                     bool subjectProvisional = false,
-                                    std::string subjectConnectionId = {});
+                                    std::optional<std::string> subjectConnectionId = std::nullopt);
 
     // Fast warm-only index probes (SQLite index + local cache file check).
     // Never performs decode, encode, directory scanning, TagLib I/O, or network work.
@@ -178,6 +216,18 @@ public:
                                          std::string_view filePath,
                                          int requestedPx,
                                          bool allowNowPlaying1024 = false) const;
+    [[nodiscard]] ExtensionSelection selectExtension(const ExtensionRequest &request,
+                                                     int requestedPx,
+                                                     bool allowNowPlaying1024 = false,
+                                                     bool allowLowerTierFallback = false) const;
+    void backfillExtension(const ExtensionRequest &request, const ExtensionSelection &selection);
+
+    // Stage bytes with an empty extensionId, then publish only after validating
+    // the consumer generation and owner. representationPx is the original side.
+    void publishExtension(const ExtensionRequest &request, const std::string &contentId,
+                          int representationPx = 0);
+    void invalidateExtension(const ExtensionRequest &request, const std::string &expectedContentId);
+
     [[nodiscard]] ProbeResult probeExtension(std::string_view extensionId,
                                              std::string_view connectionId,
                                              std::string_view artworkRef,
@@ -296,6 +346,7 @@ private:
         std::vector<Waiter> waiters;
 
         struct ExtAliasRequest {
+            JobId waiterId = 0;
             std::string extensionId;
             std::string connectionId;
             std::string artworkRef;
@@ -311,7 +362,11 @@ private:
     JobId enqueueJob(Job job);
     void scheduleMaintenanceJob(JobKind kind);
 
+    struct LocalValidation;
+    std::unique_ptr<LocalValidation> localValidation_;
     void executeLocalResolve(const Job &job, ResolveResult &out);
+    void readLocalSource(const Job &job, const std::string &dir, ResolveResult &out,
+                         const std::function<void(const std::string &)> &watch);
     void executeExtensionLookup(const Job &job, ResolveResult &out);
     void executeExtensionIngest(const Job &job, ResolveResult &out);
     void executeTrimBudget();
@@ -350,11 +405,13 @@ private:
     struct SourceAliasRow {
         std::int64_t mtimeNs = 0;
         std::int64_t fileSize = 0;
+        std::string identity;
         std::string contentId;
     };
     std::optional<SourceAliasRow> lookupSourceAliasLocked(const std::string &sourceKey) const;
     void upsertSourceAliasLocked(const std::string &sourceKey, std::int64_t mtimeNs,
-                                 std::int64_t fileSize, const std::string &contentId, std::int64_t nowSec);
+                                 std::int64_t fileSize, const std::string &identity,
+                                 const std::string &contentId, std::int64_t nowSec);
 
     struct FolderProbeRow {
         std::int64_t dirMtimeNs = 0;
@@ -366,38 +423,31 @@ private:
                                  const std::string &subdirsDigest, const std::string &resolvedPath,
                                  std::int64_t nowSec);
 
-    std::optional<std::string> lookupExtRefAliasLocked(const std::string &extensionId,
-                                                       const std::string &connectionId,
-                                                       const std::string &artworkRef,
-                                                       bool allowConnectionFallback = true) const;
-    void upsertExtRefAliasLocked(const std::string &extensionId,
-                                 const std::string &connectionId,
-                                 const std::string &artworkRef,
-                                 const std::string &contentId,
-                                 std::int64_t nowSec);
-
-    struct ExtSubjectAliasRow {
+    enum class AliasKind { Ref, Subject };
+    struct AliasRow {
         std::string contentId;
         std::string sourceRef;
         bool provisional = false;
+        std::uint64_t sourceVersion = 0;
+        int representationPx = 0;
     };
-    std::optional<ExtSubjectAliasRow> lookupExtSubjectAliasExactLocked(
-        const std::string &extensionId,
-        const std::string &connectionId,
-        const std::string &subjectUri) const;
-    void upsertExtSubjectAliasLocked(const std::string &extensionId,
-                                     const std::string &connectionId,
-                                     const std::string &subjectUri,
-                                     const std::string &contentId,
-                                     const std::string &sourceRef,
-                                     bool provisional,
-                                     std::int64_t nowSec);
+    std::optional<AliasRow> lookupAliasLocked(AliasKind kind, const ExtensionRequest &request) const;
+    bool putAliasLocked(AliasKind kind, const ExtensionRequest &request, const std::string &contentId,
+                        int representationPx);
+    ExtensionSelection selectExtensionLocked(const ExtensionRequest &request, int tier,
+                                             bool allowLowerTierFallback) const;
+    struct PruneCursor {
+        std::int64_t after = 0;
+        std::int64_t through = 0;
+    };
+    bool pruneAliasesLocked(std::array<PruneCursor, 4> &cursors);
     [[nodiscard]] ProbeResult probeContentIdLocked(const std::string &lowerSha,
                                                    int tier,
                                                    bool allowLowerTierFallback) const;
 
     // Pure filesystem / decode helpers (run WITHOUT dbMutex_!)
-    std::string resolveFolderArtPath(const std::string &dirPath, bool forceCheck);
+    std::string resolveFolderArtPath(const std::string &dirPath, bool forceCheck,
+                                     const std::function<void(const std::string &)> &watch);
     bool writeRenditionAtomic(const std::string &contentId, const EncodedRendition &rendition,
                               std::string &relPathOut, std::string &absPathOut);
     ResolveResult materializeOrHitContent(const std::string &contentId,
@@ -423,6 +473,8 @@ private:
     std::int64_t localAlbumCount_ = 0;
     int gridTier_ = 256;
     std::unordered_map<std::string, std::int64_t> lastTouchSec_;
+    std::array<PruneCursor, 4> pruneCursors_{};
+    std::unordered_map<std::string, unsigned> publishing_;
 
     mutable std::mutex queueMutex_;
     std::condition_variable queueCv_;

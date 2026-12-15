@@ -338,6 +338,9 @@ private slots:
     void serviceDeferralCancellationAndNoEarlyMutation();
     void publicListingDuplicateMetadataAndArtworkPreservation();
     void mediaResolveProvisionalArtworkNeverOverwritesRealCover();
+    void artworkMetadataPreservesOwnerAndVersion();
+    void artworkConfidenceChangeDropsOldBytes();
+    void artworkCompletionMatchesOnlyProvenAccountAndRequestedRef();
 
 private:
     // A natural end as the backend reports it: the preloaded row takes over
@@ -4907,6 +4910,148 @@ void PlayerCoreTest::mediaResolveProvisionalArtworkNeverOverwritesRealCover()
     QCOMPARE(m_core->currentTrack().extensionArtworkProvisional, true);
     QCOMPARE(m_core->queue().at(3).extensionArtworkRef, QStringLiteral("art-hqdefault-empty"));
     QCOMPARE(m_core->queue().at(3).extensionArtworkProvisional, true);
+}
+
+void PlayerCoreTest::artworkMetadataPreservesOwnerAndVersion()
+{
+    using namespace Qt::StringLiterals;
+    Track account;
+    account.path = MediaRef{u"ext.test"_s, u"song"_s}.toUri();
+    account.extensionConnectionId = u"a"_s;
+    account.extensionArtworkRef = u"shared"_s;
+    account.extensionArtworkWidth = 1200;
+    account.extensionAlbumKey = u"edition-a"_s;
+    Track other = account;
+    other.extensionConnectionId = u"b"_s;
+    other.extensionArtworkRef.clear();
+    Track pub;
+    pub.path = account.path;
+    pub.extensionListing = TrackListingIdentity{u"test"_s, u"song"_s, {}, {}, {}, false};
+    pub.extensionArtworkRef = account.extensionArtworkRef;
+    pub.extensionArtworkSha256 = QString(64, u'd');
+    pub.extensionArtworkWidth = 256;
+    m_core->resetQueue({account, other, pub});
+    QVERIFY(m_core->mergeExtensionTrackMetadata({pub}));
+    QVERIFY(m_core->queue().at(0).extensionArtworkSha256.isEmpty());
+    QCOMPARE(m_core->queue().at(0).extensionArtworkWidth, 1200);
+    QCOMPARE(m_core->queue().at(1).extensionArtworkSha256, pub.extensionArtworkSha256);
+
+    Track changed = account;
+    changed.extensionArtworkSha256 = QString(64, u'a');
+    QVERIFY(m_core->mergeExtensionTrackMetadata({changed}));
+    changed.extensionArtworkSha256 = QString(64, u'b');
+    QVERIFY(m_core->mergeExtensionTrackMetadata({changed}));
+    QCOMPARE(m_core->queue().at(0).extensionArtworkSha256, changed.extensionArtworkSha256);
+    changed.extensionArtworkWidth = 256;
+    changed.extensionArtworkSha256 = QString(64, u'c');
+    QVERIFY(!m_core->mergeExtensionTrackMetadata({changed}));
+    QCOMPARE(m_core->queue().at(0).extensionArtworkSha256, QString(64, u'b'));
+    changed.extensionArtworkRef = u"other-release"_s;
+    changed.extensionAlbumKey = u"edition-b"_s;
+    QVERIFY(!m_core->mergeExtensionTrackMetadata({changed}));
+    QCOMPARE(m_core->queue().at(0).extensionArtworkRef, account.extensionArtworkRef);
+
+    pub.extensionArtworkRefDead = true;
+    QVERIFY(m_core->mergeExtensionTrackMetadata({pub}));
+    QVERIFY(!m_core->queue().at(0).extensionArtworkRefDead);
+    QVERIFY(m_core->queue().at(1).extensionArtworkRefDead);
+    QVERIFY(m_core->queue().at(2).extensionArtworkRefDead);
+    QVERIFY(m_core->queue().at(2).extensionArtworkSha256.isEmpty());
+}
+
+void PlayerCoreTest::artworkConfidenceChangeDropsOldBytes()
+{
+    using namespace Qt::StringLiterals;
+    Track t;
+    t.path = MediaRef{u"ext.test"_s, u"song"_s}.toUri();
+    t.extensionConnectionId = u"a"_s;
+    t.extensionArtworkRef = u"reused"_s;
+    t.extensionArtworkSha256 = QString(64, u'a');
+    t.extensionArtworkWidth = 320;
+    t.extensionArtworkProvisional = true;
+    m_core->resetQueue({t});
+    t.extensionArtworkProvisional = false;
+    t.extensionArtworkWidth = 0;
+    t.extensionArtworkSha256.clear();
+    QVERIFY(m_core->mergeExtensionTrackMetadata({t}));
+    const auto &row = m_core->queue().first();
+    QVERIFY(!row.extensionArtworkProvisional);
+    QVERIFY(row.extensionArtworkSha256.isEmpty());
+    QCOMPARE(row.extensionArtworkWidth, 0);
+}
+
+void PlayerCoreTest::artworkCompletionMatchesOnlyProvenAccountAndRequestedRef()
+{
+    using namespace Qt::StringLiterals;
+    using enum ExtensionArtworkUpdate::Kind;
+    struct Resolver final : MediaResolver {
+        std::shared_ptr<const ServiceRoutingTable> table;
+        std::shared_ptr<const ServiceRoutingTable> serviceRouting() const override { return table; }
+        Async::RequestId resolve(const Track &, ResolvePurpose, Done) override { return 0; }
+        void cancel(Async::RequestId) override {}
+    } resolver;
+    ExtensionRouteEntry ext;
+    ext.id = u"ext.test"_s;
+    ext.valid = ext.enabled = ext.usesConnections = true;
+    ext.services = {u"service"_s};
+    ext.activeConnectionId = u"new-a"_s;
+    ext.activeAccountId = u"account-a"_s;
+    ext.activeAccountConnectionIds = {u"old-a"_s, ext.activeConnectionId};
+    ext.accountPinsByConnection = {{u"old-a"_s, ext.activeAccountId}, {u"b"_s, u"account-b"_s}};
+    resolver.table = ServiceRoutingTable::build({ext});
+    m_core->setMediaResolver(&resolver);
+    const QScopeGuard clearResolver([this] { m_core->setMediaResolver(nullptr); });
+
+    Track old;
+    old.path = MediaRef{ext.id, u"song"_s}.toUri();
+    old.extensionConnectionId = u"old-a"_s;
+    old.extensionArtworkRef = u"shared"_s;
+    old.extensionAlbumKey = u"release"_s;
+    Track active = old;
+    active.extensionConnectionId = ext.activeConnectionId;
+    Track other = old;
+    other.extensionConnectionId = u"b"_s;
+    Track unpinned = old;
+    unpinned.extensionConnectionId.clear();
+    Track pub = old;
+    pub.extensionListing = TrackListingIdentity{u"service"_s, u"song"_s, {}, {}, {}, false};
+    Track sibling = old;
+    sibling.path = MediaRef{ext.id, u"different-track"_s}.toUri();
+    Track rotated = old;
+    rotated.extensionArtworkRef = u"already-newer"_s;
+    Track edition = old;
+    edition.extensionAlbumKey = u"other-release"_s;
+    m_core->resetQueue({old, active, other, unpinned, pub, sibling, rotated, edition}, 0);
+    m_core->presentTrack(old);
+    const ExtensionTrackOwnerKey owner{old.path, ExtensionCatalogue::ObservationScope::Account,
+                                        ext.id, ext.activeConnectionId};
+    const QString digest(64, u'a');
+    QSignalSpy rows(m_core.get(), &PlayerCore::queueTracksChanged);
+    QVERIFY(m_core->updateExtensionArtwork(owner, {Digest, old.extensionArtworkRef, {}, digest, false, old.extensionAlbumKey}));
+    QVERIFY(m_core->queue().at(7).extensionArtworkSha256.isEmpty());
+    QCOMPARE(rows.count(), 1);
+    QCOMPARE(m_core->currentTrack().extensionArtworkSha256, digest);
+    for (int i = 0; i < 7; ++i)
+        QCOMPARE(m_core->queue().at(i).extensionArtworkSha256, i < 2 ? digest : QString{});
+    QVERIFY(!m_core->updateExtensionArtwork(owner, {Digest, old.extensionArtworkRef, {}, QString(64, u'b'), false, old.extensionAlbumKey}));
+    QVERIFY(!m_core->updateExtensionArtwork(owner, {Heal, old.extensionArtworkRef, u"temporary"_s, {}, true}));
+    QVERIFY(m_core->updateExtensionArtwork(owner, {Heal, old.extensionArtworkRef, u"new"_s, {}, false, old.extensionAlbumKey}));
+    QCOMPARE(m_core->queue().at(7).extensionArtworkRef, old.extensionArtworkRef);
+    QVERIFY(!m_core->updateExtensionArtwork(owner, {Dead, old.extensionArtworkRef, {}, {}, false, old.extensionAlbumKey}));
+    QVERIFY(!m_core->updateExtensionArtwork(owner, {Heal, old.extensionArtworkRef, u"late"_s, {}, false, old.extensionAlbumKey}));
+    QCOMPARE(m_core->currentTrack().extensionArtworkRef, u"new"_s);
+    QCOMPARE(m_core->queue().first().extensionConnectionId, old.extensionConnectionId);
+    QCOMPARE(m_core->queue().at(6).extensionArtworkRef, rotated.extensionArtworkRef);
+    for (int i = 2; i <= 5; ++i) QCOMPARE(m_core->queue().at(i).extensionArtworkRef, old.extensionArtworkRef);
+
+    const ExtensionTrackOwnerKey publicOwner{old.path, ExtensionCatalogue::ObservationScope::Public, ext.id, {}};
+    QVERIFY(m_core->updateExtensionArtwork(publicOwner, {Dead, old.extensionArtworkRef, {}, {}, false, old.extensionAlbumKey}));
+    for (int i = 0; i < 7; ++i) QCOMPARE(m_core->queue().at(i).extensionArtworkRefDead, i == 4);
+    QVERIFY(m_core->updateExtensionArtwork(owner, {Dead, u"new"_s, {}, {}}));
+    QVERIFY(!m_core->updateExtensionArtwork(owner, {Digest, u"new"_s, {}, digest}));
+    QVERIFY(m_core->updateExtensionArtwork(owner, {Heal, u"new"_s, u"new"_s, {}, true}));
+    QVERIFY(m_core->currentTrack().extensionArtworkProvisional);
+    QVERIFY(m_core->currentTrack().extensionArtworkSha256.isEmpty());
 }
 
 QTEST_GUILESS_MAIN(PlayerCoreTest)

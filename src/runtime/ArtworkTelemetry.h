@@ -36,6 +36,10 @@ struct ArtworkTelemetryEvent {
     int batchCount = 0;
     qint64 bytes = 0;
     qint64 clientId = 0;
+    // Negative durations are absent. A measured zero is meaningful.
+    qint64 waitUs = -1;
+    qint64 dispatchUs = -1;
+    qint64 readyUs = -1;
 };
 
 struct ArtworkTelemetryStatus {

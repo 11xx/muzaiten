@@ -241,6 +241,10 @@ QByteArray ArtworkTelemetry::serializeRecord(const QueuedRecord &rec) const
     if (e.bytes > 0) fields.insert(QStringLiteral("bytes"), e.bytes);
     if (e.clientId > 0) fields.insert(QStringLiteral("client_id"), e.clientId);
 
+    if (e.waitUs >= 0) fields.insert(QStringLiteral("wait_us"), e.waitUs);
+    if (e.dispatchUs >= 0) fields.insert(QStringLiteral("dispatch_us"), e.dispatchUs);
+    if (e.readyUs >= 0) fields.insert(QStringLiteral("ready_us"), e.readyUs);
+
     QJsonObject root{
         {QStringLiteral("proc"), QStringLiteral("runtime")},
         {QStringLiteral("subsystem"), e.subsystem.isEmpty() ? QStringLiteral("artwork") : e.subsystem},
@@ -249,7 +253,7 @@ QByteArray ArtworkTelemetry::serializeRecord(const QueuedRecord &rec) const
         {QStringLiteral("ts_wall_ms"), rec.tsWallMs},
         {QStringLiteral("session_id"), m_sessionId},
         {QStringLiteral("req_id"), e.reqId},
-        {QStringLiteral("subject_key"), e.subjectKey},
+        {QStringLiteral("subject_key"), hashAccountId(e.subjectKey)},
         {QStringLiteral("verdict"), e.verdict},
         {QStringLiteral("reason_code"), e.reasonCode},
         {QStringLiteral("fields"), fields},

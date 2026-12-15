@@ -392,6 +392,9 @@ public:
         QString releaseId;
         bool isPublic = false;
         bool provisional = false;
+        int width = 0;
+        int height = 0;
+        QString albumKey;
     };
 
     struct CachedCoreIds {
@@ -412,7 +415,8 @@ public:
         bool *blockedByPinOut = nullptr) const;
     std::optional<CachedCoreIds> lookupCachedExtensionCoreIds(
         const QString &mediaUri, const QString &connectionId) const;
-    void rememberExtensionArtworkSha256(const QString &extensionId, const QString &artworkRef,
+    void rememberExtensionArtworkSha256(const QString &subjectUri, const QString &extensionId,
+                                        const QString &connectionId, const QString &artworkRef,
                                         const QString &sha256Hex);
     void markExtensionTrackArtworkRefDead(const QString &subjectUri,
                                           const QString &extensionId,
@@ -424,8 +428,8 @@ public:
                                       const QString &newRef,
                                       const QString &newSha256Hex,
                                       bool newProvisional,
-                                      const QString &replacedDeadRef = {},
-                                      bool publicScope = false);
+                                      const QString &requestedRef,
+                                      bool publicScope);
     void clearExtensionArtworkCacheHints();
     void scheduleExtensionQueueBackfill(int delayMs = 250);
     void propagatePreferenceToExtension(const Track &track, const QString &recordingSubject,
@@ -781,6 +785,8 @@ private:
     void syncExtensionPreferenceOnPlayback(const Track &track,
                                            const muzaiten::domain::CoreStore *openedCore = nullptr,
                                            std::string_view knownRecordingId = {});
+    void updateExtensionArtwork(const QString &subjectUri, const QString &extensionId,
+                                const QString &connectionId, ExtensionArtworkUpdate update);
     void loadExtensionMetadataCache();
     void saveExtensionMetadataCache(bool force = false);
     void pumpExtensionQueueBackfill();

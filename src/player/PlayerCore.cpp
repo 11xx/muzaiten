@@ -2225,15 +2225,15 @@ PlayerCore::ResolvedMetadataUpdate PlayerCore::applySourceMetadata(Track &track,
         if (!pinEligibleListing && source.metadata.likeStatus.isEmpty()) track.extensionLikeStatus.clear();
     }
     if (!source.sourceAttribution.isEmpty()) track.sourceAttribution = source.sourceAttribution;
-    if (!source.artwork.ref.isEmpty()) {
-        applyExtensionArtworkReplacement(
-            track.extensionArtworkRef, track.extensionArtworkSha256,
-            track.extensionArtworkWidth, track.extensionArtworkHeight,
-            track.extensionArtworkProvisional, track.extensionArtworkRefDead,
-            source.artwork.ref, source.artwork.sha256,
-            source.artwork.width, source.artwork.height,
-            /*incomingProvisional=*/source.artwork.provisional, /*incomingDead=*/false,
-            /*incomingIsFresherLive=*/false);
+    if (const auto replyOwner = sourceReplyOwnerKey(source, track);
+        !source.artwork.ref.isEmpty() && replyOwner && replyOwner == playerTrackOwnerKey(track, m_mediaResolver)
+        && (source.metadata.albumKey.isEmpty() || track.extensionAlbumKey.isEmpty()
+            || source.metadata.albumKey == track.extensionAlbumKey)
+        && mergeExtensionArtwork(track, source.artwork.ref, source.artwork.sha256,
+                                 source.artwork.width, source.artwork.height, source.artwork.provisional,
+                                 false, false, /*fresherLive=*/false)) {
+        result.rowChanged = true;
+        result.metadataBackfilled = true;
     }
     const auto &meta = source.metadata;
     if (!meta.isEmpty()) {
@@ -4525,65 +4525,48 @@ void PlayerCore::patchTracksFromMetadata(const QVector<Track> &tracks)
     }
 }
 
-bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates)
+bool PlayerCore::updateExtensionArtwork(const ExtensionTrackOwnerKey &owner, const ExtensionArtworkUpdate &update)
 {
-    if (updates.isEmpty() || (m_queue.isEmpty() && m_currentTrack.path.isEmpty())) {
-        return false;
-    }
+    if (!owner.valid()) return false;
+    return patchExtensionRows([&](Track &row) {
+        if (row.path != owner.uri || (!update.albumKey.isEmpty() && !row.extensionAlbumKey.isEmpty()
+                                      && update.albumKey != row.extensionAlbumKey)) return false;
+        const auto key = playerTrackOwnerKey(row, m_mediaResolver);
+        if (!key || key->extension != owner.extension || key->uri != owner.uri) return false;
+        const bool fallback = owner.isPublic() && !key->isPublic();
+        if (!owner.isPublic() && (*key != owner || !hasExplicitAccountPin(row))) return false;
+        if (fallback != row.extensionArtworkPublicFallback) {
+            if (update.kind != ExtensionArtworkUpdate::Kind::Heal) return false;
+            return mergeExtensionArtwork(row, update.resolvedRef, update.sha256, 0, 0,
+                                         update.provisional, false, fallback, true);
+        }
+        return update.apply(row.extensionArtworkRef, row.extensionArtworkSha256, row.extensionArtworkWidth,
+                            row.extensionArtworkHeight, row.extensionArtworkProvisional, row.extensionArtworkRefDead);
+    });
+}
+
+bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates, bool fresherLive)
+{
+    if (updates.isEmpty() || (m_queue.isEmpty() && m_currentTrack.path.isEmpty())) return false;
 
     QHash<ExtensionTrackOwnerKey, const Track *> byOwner;
     byOwner.reserve(updates.size());
-    QHash<QPair<QString, QString>, const Track *> publicByExtUri;
     for (const Track &update : updates) {
-        if (!update.hasServiceSource()) continue;
-        if (const auto key = playerTrackOwnerKey(update, m_mediaResolver); key && key->valid()) {
+        if (const auto key = playerTrackOwnerKey(update, m_mediaResolver); key && key->valid())
             byOwner.insert(*key, &update);
-            if (key->isPublic()) {
-                publicByExtUri.insert({key->extension, key->uri}, &update);
-            }
-        } else if (update.extensionListing && !update.extensionListing->accountScoped
-                   && update.extensionConnectionId.isEmpty() && !update.extensionArtworkRef.isEmpty()) {
-            if (const auto ref = MediaRef::fromUri(update.path); ref && !ref->extensionId.isEmpty() && !ref->item.isEmpty()) {
-                publicByExtUri.insert({ref->extensionId, ref->toUri()}, &update);
-            }
-        }
     }
-    if (byOwner.isEmpty() && publicByExtUri.isEmpty()) {
-        return false;
-    }
+    if (byOwner.isEmpty()) return false;
 
-    const auto updateFor = [&](const Track &track) -> const Track * {
-        if (!track.hasServiceSource()) return nullptr;
-        const auto key = playerTrackOwnerKey(track, m_mediaResolver);
-        if (!key || !key->valid()) return nullptr;
-        return byOwner.value(*key, nullptr);
+    const auto mergeArt = [fresherLive](Track &dst, const Track &src, bool fallback) {
+        if (dst.path != src.path || (!dst.extensionAlbumKey.isEmpty() && !src.extensionAlbumKey.isEmpty()
+                                    && dst.extensionAlbumKey != src.extensionAlbumKey)) return false;
+        return mergeExtensionArtwork(dst, src.extensionArtworkRef, src.extensionArtworkSha256,
+            src.extensionArtworkWidth, src.extensionArtworkHeight, src.extensionArtworkProvisional,
+            src.extensionArtworkRefDead, fallback || src.extensionArtworkPublicFallback, fresherLive);
     };
-    const auto publicUpdateFor = [&](const Track &track) -> const Track * {
-        if (!track.hasServiceSource() || publicByExtUri.isEmpty()) return nullptr;
-        if (const auto key = playerTrackOwnerKey(track, m_mediaResolver); key && key->valid()) {
-            return publicByExtUri.value({key->extension, key->uri}, nullptr);
-        }
-        if (const auto ref = MediaRef::fromUri(track.path); ref && !ref->extensionId.isEmpty() && !ref->item.isEmpty()) {
-            return publicByExtUri.value({ref->extensionId, ref->toUri()}, nullptr);
-        }
-        return nullptr;
-    };
-    const auto mergePublicArtworkOnly = [](Track &dst, const Track &pubSrc) -> bool {
-        return applyExtensionArtworkReplacement(
-            dst.extensionArtworkRef, dst.extensionArtworkSha256,
-            dst.extensionArtworkWidth, dst.extensionArtworkHeight,
-            dst.extensionArtworkProvisional, dst.extensionArtworkRefDead,
-            pubSrc.extensionArtworkRef, pubSrc.extensionArtworkSha256,
-            pubSrc.extensionArtworkWidth, pubSrc.extensionArtworkHeight,
-            pubSrc.extensionArtworkProvisional, pubSrc.extensionArtworkRefDead,
-            /*incomingIsFresherLive=*/true);
-    };
-    const auto mergeOne = [this](Track &dst, const Track &rawSrc) -> bool {
-        const auto dstOwner = playerTrackOwnerKey(dst, m_mediaResolver);
-        const auto srcOwner = playerTrackOwnerKey(rawSrc, m_mediaResolver);
-        if (!dstOwner || !srcOwner || *dstOwner != *srcOwner) return false;
-        if (!dstOwner->isPublic() && hasExplicitAccountPin(dst) != hasExplicitAccountPin(rawSrc)) return false;
-        const auto srcDisplay = dstOwner->isPublic()
+    const auto mergeOne = [&](Track &dst, const Track &rawSrc, const ExtensionTrackOwnerKey &dstOwner) -> bool {
+        if (!dstOwner.isPublic() && hasExplicitAccountPin(dst) != hasExplicitAccountPin(rawSrc)) return false;
+        const auto srcDisplay = dstOwner.isPublic()
             ? (m_mediaResolver ? m_mediaResolver->sharedExtensionDisplay(rawSrc) : std::nullopt)
                 .value_or(rawSrc.persistedDisplayFields(Track::Destination::Shared))
             : rawSrc.persistedDisplayFields(Track::Destination::Private);
@@ -4647,16 +4630,7 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates)
             dst.extensionListingId = src.extensionListingId;
             changed = true;
         }
-        if (applyExtensionArtworkReplacement(
-                dst.extensionArtworkRef, dst.extensionArtworkSha256,
-                dst.extensionArtworkWidth, dst.extensionArtworkHeight,
-                dst.extensionArtworkProvisional, dst.extensionArtworkRefDead,
-                src.extensionArtworkRef, src.extensionArtworkSha256,
-                src.extensionArtworkWidth, src.extensionArtworkHeight,
-                src.extensionArtworkProvisional, src.extensionArtworkRefDead,
-                /*incomingIsFresherLive=*/true)) {
-            changed = true;
-        }
+        if (dst.path == dstOwner.uri && mergeArt(dst, src, false)) changed = true;
         if (!dst.localCatalogue && src.localCatalogue) {
             dst.localCatalogue = src.localCatalogue;
             changed = true;
@@ -4669,17 +4643,21 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates)
         return changed;
     };
 
-    const auto mergeRow = [&](Track &dst) -> bool {
+    return patchExtensionRows([&](Track &dst) {
+        const auto key = playerTrackOwnerKey(dst, m_mediaResolver);
+        if (!key || !key->valid()) return false;
         bool changed = false;
-        if (const auto *update = updateFor(dst)) {
-            changed = mergeOne(dst, *update) || changed;
-        }
-        if (const auto *pubUpdate = publicUpdateFor(dst)) {
-            changed = mergePublicArtworkOnly(dst, *pubUpdate) || changed;
+        if (const auto *update = byOwner.value(*key)) changed = mergeOne(dst, *update, *key);
+        if (!key->isPublic() && dst.path == key->uri) {
+            const ExtensionTrackOwnerKey pub{key->uri, ExtensionCatalogue::ObservationScope::Public, key->extension, {}};
+            if (const auto *update = byOwner.value(pub)) changed = mergeArt(dst, *update, true) || changed;
         }
         return changed;
-    };
+    });
+}
 
+bool PlayerCore::patchExtensionRows(const std::function<bool(Track &)> &mergeRow)
+{
     QVector<int> changedRows;
     for (int row = 0; row < m_queue.size(); ++row) {
         if (mergeRow(m_queue[row])) {

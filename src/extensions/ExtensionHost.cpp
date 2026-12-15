@@ -438,7 +438,7 @@ public:
     };
     QVector<PendingTrackThumb> pendingTrackThumbs;
     QHash<QString, QVector<TrackThumbCallback>> activeTrackThumbCallbacks;
-    QHash<QString, QVector<RawArtworkWaiter>> activeRawArtworkCallbacks;
+    QHash<QString, std::shared_ptr<QVector<RawArtworkWaiter>>> activeRawArtworkCallbacks;
 
     enum class ArtworkKind { Catalogue, Playback, TrackThumbnail };
     struct ArtworkPending {
@@ -462,6 +462,7 @@ public:
         QString mediaItem;
         QString replyResolvedRef;
         bool replyProvisional = false;
+        bool awaitingFetch = true;
     };
     ExtensionHost *q;
     Paths paths;
@@ -2472,6 +2473,29 @@ public:
             && entry.manifest.status.state != ExtensionStatus::State::Refused
             && entry.retryAt <= now();
     }
+    static QString artworkClearKey(const QString &id) { return u"extensions/artwork-clear/"_s + id; }
+
+    bool dispatchArtworkClear(Entry &entry)
+    {
+        if (shuttingDown || !entry.enabled || entry.blocked || entry.removing || entry.idleStopping
+            || !entry.process || !entry.process->ready()
+            || !entry.manifest.status.granted.contains(ExtensionArtwork::capability))
+            return false;
+        const auto key = artworkClearKey(entry.manifest.status.id);
+        const auto token = settings.setting(key);
+        if (token.isEmpty()) return false;
+        entry.process->request(++nextRequest, u"resource.clear_cache"_s, {}, ExtensionArtwork::deadlineMs,
+            [this, key, token](Async::Result<QJsonObject> reply) {
+                // A late receipt may only retire its own request. Unsupported helpers
+                // have no blob-clear contract. Transient failures retry on next launch.
+                if ((reply.error.code == u"unknown_method"_s
+                     || (reply.ok() && reply.value && reply.value->value(u"cleared"_s).toBool()))
+                    && settings.setting(key) == token)
+                    settings.removeSetting(key);
+            });
+        return true;
+    }
+
     bool start(Entry &entry, std::optional<ExtensionConnectionRef> reopenOnly = {})
     {
         if (!eligible(entry)) return false;
@@ -2557,6 +2581,7 @@ public:
             current->manifest.status.state = ExtensionStatus::State::Ready;
             current->manifest.status.message.clear();
             current->idleSince = now();
+            dispatchArtworkClear(*current);
             mediaResolver.notifySourceReadinessChanged(id, {}, true, {}, {});
             emit q->extensionsChanged();
             scheduleWakes();
@@ -4002,7 +4027,7 @@ public:
             PendingTrackThumb job = pendingTrackThumbs.takeAt(idx);
             if (job.rawBytesMode) {
                 if (activeRawArtworkCallbacks.contains(job.key)) {
-                    auto &waiters = activeRawArtworkCallbacks[job.key];
+                    auto &waiters = *activeRawArtworkCallbacks[job.key];
                     for (auto &cb : job.rawCallbacks) waiters.append(std::move(cb));
                     continue;
                 }
@@ -4012,13 +4037,17 @@ public:
                     if (decoded.size() == 32) shaOpt = decoded;
                 }
                 ExtensionCatalogue::Artwork descriptor{job.artworkRef, shaOpt, std::nullopt, std::nullopt, QUuid::createUuid()};
-                activeRawArtworkCallbacks.insert(job.key, std::move(job.rawCallbacks));
+                auto waiters = std::make_shared<QVector<RawArtworkWaiter>>(std::move(job.rawCallbacks));
+                activeRawArtworkCallbacks.insert(job.key, waiters);
                 const auto req = ++nextRequest;
                 const int targetSide = std::clamp(job.targetTier > 0 ? job.targetTier : 256, 256, 1200);
                 const QString rawKey = job.key;
                 fetchArtwork(req, *q, ArtworkKind::TrackThumbnail, {}, session, descriptor,
-                    [this, rawKey, session, descriptor](auto reply) mutable {
-                        auto callbacks = activeRawArtworkCallbacks.take(rawKey);
+                    [this, rawKey, waiters](auto reply) mutable {
+                        // A withdrawn group may have been replaced under the same locator.
+                        if (activeRawArtworkCallbacks.value(rawKey) != waiters) return;
+                        activeRawArtworkCallbacks.remove(rawKey);
+                        auto callbacks = std::move(*waiters);
                         ExtensionArtwork::VerifiedBytes out;
                         QString errCode;
                         if (reply.ok() && reply.value && !reply.value->image.encoded.isEmpty()) {
@@ -4029,11 +4058,6 @@ public:
                             out.height = reply.value->image.height;
                             out.resolvedRef = std::move(reply.value->image.resolvedRef);
                             out.provisional = reply.value->image.provisional;
-                            const QString verifiedRef = !out.resolvedRef.isEmpty() ? out.resolvedRef : descriptor.ref;
-                            if (out.sha256.size() == 32 && !verifiedRef.isEmpty()) {
-                                emit q->trackThumbnailVerified(session.extension, verifiedRef,
-                                                               QString::fromLatin1(out.sha256.toHex()));
-                            }
                         } else if (!reply.ok()) {
                             errCode = reply.error.code.isEmpty() ? QStringLiteral("fetch_failed") : reply.error.code;
                         } else {
@@ -4113,7 +4137,12 @@ public:
     }
     void releaseArtworkSlot(QHash<Async::RequestId, ArtworkPending>::iterator it)
     {
+        const bool awaiting = it->awaitingFetch;
+        const auto session = it->session;
         artwork.erase(it);
+        if (awaiting && !shuttingDown) {
+            QTimer::singleShot(0, q, [this, session] { dispatchPinnedArtwork(session); });
+        }
         if (!waitingPlaybackCover.isNull()) {
             QTimer::singleShot(0, q, [this] {
                 if (!shuttingDown && !waitingPlaybackCover.isNull())
@@ -4199,9 +4228,32 @@ public:
                 });
             });
     }
-    void sendArtworkFetch(Async::RequestId id, ArtworkPending &job, std::shared_ptr<const ExtensionArtwork::Root> root)
+    // Root checks run concurrently. Only initial dispatch is ordered, never
+    // provider replies, verification or delivery. Playback bypasses this queue.
+    void dispatchPinnedArtwork(ExtensionCatalogue::Session session)
+    {
+        if (shuttingDown) return;
+        auto ids = artwork.keys();
+        std::sort(ids.begin(), ids.end());
+        for (const auto id : ids) {
+            auto it = artwork.find(id);
+            if (it == artwork.end() || !it->awaitingFetch || !it->done || it->permit->canceled
+                || it->kind == ArtworkKind::Playback || it->session != session) continue;
+            if (!it->root) break;
+            const auto reason = artworkAdmission(*it);
+            if (!reason.isEmpty()) abandonArtwork(id, reason, false);
+            else sendArtworkFetch(id, *it);
+        }
+    }
+    void artworkRootReady(Async::RequestId id, ArtworkPending &job, std::shared_ptr<const ExtensionArtwork::Root> root)
     {
         job.root = std::move(root);
+        if (job.kind == ArtworkKind::Playback) sendArtworkFetch(id, job);
+        else dispatchPinnedArtwork(job.session);
+    }
+    void sendArtworkFetch(Async::RequestId id, ArtworkPending &job)
+    {
+        job.awaitingFetch = false;
         auto params = job.session.connection.toJson();
         params.insert(u"ticket"_s, job.ticket);
         if (!job.descriptor.ref.isEmpty()) {
@@ -4343,7 +4395,7 @@ public:
         const QString cachePath = QDir(paths.cacheRoot).filePath(session.extension);
         if (entry->artworkRoot && entry->artworkRootGeneration == entry->generation
             && ExtensionArtwork::rootMatchesPath(*entry->artworkRoot, cachePath)) {
-            sendArtworkFetch(request, *pending, entry->artworkRoot);
+            artworkRootReady(request, *pending, entry->artworkRoot);
             return;
         }
         entry->artworkRoot.reset();
@@ -4360,7 +4412,7 @@ public:
                     current->artworkRoot = root;
                     current->artworkRootGeneration = current->generation;
                 }
-                sendArtworkFetch(id, job, std::move(root));
+                artworkRootReady(id, job, std::move(root));
             });
     }
     static QString reportReason(const Entry &entry, const ExtensionReportGroup &group)
@@ -6557,30 +6609,21 @@ Async::RequestId ExtensionHost::requestTrackArtworkBytes(
         return fail(QStringLiteral("stale_connection"));
     }
     const int clampedSide = std::clamp(targetTier > 0 ? targetTier : 256, 256, 1200);
-    const QString dedupTarget = !trimmedItem.isEmpty()
-        ? (QStringLiteral("item:") + trimmedItem)
-        : (QStringLiteral("ref:") + artworkRef);
-    const QString key = QStringLiteral("raw|") + extensionId + QLatin1Char('|') + conn.id + QLatin1Char('|')
-        + dedupTarget + QLatin1Char('|') + QString::number(clampedSide);
+    const QString key = QString::fromUtf8(QJsonDocument(QJsonArray{
+        extensionId, conn.id, conn.generation, trimmedItem, artworkRef, sha256Hex, clampedSide,
+    }).toJson(QJsonDocument::Compact));
     if (const auto activeIt = d->activeRawArtworkCallbacks.find(key); activeIt != d->activeRawArtworkCallbacks.end()) {
         const auto id = ++d->nextRequest;
-        activeIt.value().append({id, std::move(done)});
+        activeIt.value()->append({id, std::move(done)});
         return id;
     }
     for (auto &queued : d->pendingTrackThumbs) {
         if (queued.rawBytesMode && queued.key == key) {
-            if (queued.artworkRef.isEmpty() && !artworkRef.isEmpty()) {
-                queued.artworkRef = artworkRef;
-            }
-            if (queued.mediaItem.isEmpty() && !trimmedItem.isEmpty()) {
-                queued.mediaItem = trimmedItem;
-            }
-            if (queued.sha256Hex.isEmpty() && sha256Hex.size() == 64 && queued.artworkRef == artworkRef) {
-                queued.sha256Hex = sha256Hex;
-            }
-            if (highPriority) queued.highPriority = true;
+            const bool promote = highPriority && !queued.highPriority;
+            if (promote) queued.highPriority = true;
             const auto id = ++d->nextRequest;
             queued.rawCallbacks.append({id, std::move(done)});
+            if (promote) d->pumpPendingTrackThumbnails();
             return id;
         }
     }
@@ -6601,7 +6644,10 @@ Async::RequestId ExtensionHost::requestTrackArtworkBytes(
     job.highPriority = highPriority;
     job.rawCallbacks.append({id, std::move(done)});
     if (highPriority) {
-        d->pendingTrackThumbs.prepend(std::move(job));
+        const auto firstBulk = std::ranges::find_if(d->pendingTrackThumbs, [](const auto &pending) {
+            return !pending.highPriority;
+        });
+        d->pendingTrackThumbs.insert(firstBulk, std::move(job));
     } else {
         d->pendingTrackThumbs.append(std::move(job));
     }
@@ -6643,23 +6689,22 @@ bool ExtensionHost::canFetchTrackArtwork(const QString &extensionId, const QStri
     return true;
 }
 
-void ExtensionHost::clearArtworkBlobCaches()
+ExtensionHost::ArtworkClearRequests ExtensionHost::clearArtworkBlobCaches()
 {
-    if (d->shuttingDown) return;
-    for (auto &[extId, entry] : d->entries) {
-        Q_UNUSED(extId);
-        if (!entry.enabled || entry.blocked || entry.removing) continue;
-        if (!entry.manifest.status.granted.contains(ExtensionArtwork::capability)) continue;
-        if (!entry.process || !entry.process->running()) continue;
-        entry.process->request(
-            ++d->nextRequest,
-            QStringLiteral("resource.clear_cache"),
-            QJsonObject{},
-            ExtensionArtwork::deadlineMs,
-            [](Async::Result<QJsonObject> /*reply*/) {
-                // Extensions without resource.clear_cache reply with unknown_method or error; ignore gracefully.
-            });
+    ArtworkClearRequests result;
+    if (d->shuttingDown) return result;
+    for (auto &[id, entry] : d->entries) {
+        if (!entry.enabled || entry.removing
+            || !entry.manifest.status.granted.contains(ExtensionArtwork::capability)) continue;
+        if (!d->settings.setSetting(Impl::artworkClearKey(id), QUuid::createUuid().toString(QUuid::WithoutBraces))) {
+            ++result.unavailable;
+        } else if (d->dispatchArtworkClear(entry)) {
+            ++result.sent;
+        } else {
+            ++result.deferred;
+        }
     }
+    return result;
 }
 
 bool ExtensionHost::cancelQueuedTrackArtworkBytes(Async::RequestId requestId)
@@ -6683,6 +6728,19 @@ bool ExtensionHost::cancelQueuedTrackArtworkBytes(Async::RequestId requestId)
             }
             return true;
         }
+    }
+    // Detach only this waiter. The provider may still finish the underlying request.
+    for (auto it = d->activeRawArtworkCallbacks.begin(); it != d->activeRawArtworkCallbacks.end(); ++it) {
+        auto &group = *it.value();
+        const auto found = std::ranges::find(group, requestId, &Impl::RawArtworkWaiter::id);
+        if (found == group.end()) continue;
+        auto cb = std::move(found->callback);
+        group.erase(found);
+        if (group.isEmpty()) d->activeRawArtworkCallbacks.erase(it);
+        if (cb) QTimer::singleShot(0, this, [cb = std::move(cb)]() mutable {
+            cb({}, QStringLiteral("superseded"));
+        });
+        return true;
     }
     return false;
 }

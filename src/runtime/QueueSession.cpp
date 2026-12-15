@@ -280,10 +280,13 @@ QJsonObject trackToJson(const Track &track)
     const auto &savedPin = track.extensionConnectionId;
     if (!savedPin.isEmpty() && (!track.extensionListing || track.extensionListing->accountScoped))
         root.insert(QStringLiteral("extensionConnectionId"), savedPin);
-    if (!track.extensionArtworkRef.isEmpty()) root.insert(QStringLiteral("extensionArtworkRef"), track.extensionArtworkRef);
-    if (!track.extensionArtworkSha256.isEmpty()) root.insert(QStringLiteral("extensionArtworkSha256"), track.extensionArtworkSha256);
-    if (track.extensionArtworkWidth > 0) root.insert(QStringLiteral("extensionArtworkWidth"), track.extensionArtworkWidth);
-    if (track.extensionArtworkHeight > 0) root.insert(QStringLiteral("extensionArtworkHeight"), track.extensionArtworkHeight);
+    if (!track.extensionArtworkRefDead && !track.extensionArtworkPublicFallback) {
+        if (!track.extensionArtworkRef.isEmpty()) root.insert(QStringLiteral("extensionArtworkRef"), track.extensionArtworkRef);
+        if (!track.extensionArtworkSha256.isEmpty()) root.insert(QStringLiteral("extensionArtworkSha256"), track.extensionArtworkSha256);
+        if (track.extensionArtworkWidth > 0) root.insert(QStringLiteral("extensionArtworkWidth"), track.extensionArtworkWidth);
+        if (track.extensionArtworkHeight > 0) root.insert(QStringLiteral("extensionArtworkHeight"), track.extensionArtworkHeight);
+        if (track.extensionArtworkProvisional) root.insert(QStringLiteral("extensionArtworkProvisional"), true);
+    }
     if (!track.extensionAlbumKey.isEmpty()) root.insert(QStringLiteral("extensionAlbumKey"), track.extensionAlbumKey);
     if (!track.extensionArtistKey.isEmpty()) root.insert(QStringLiteral("extensionArtistKey"), track.extensionArtistKey);
     if (track.extensionEntities)
@@ -327,6 +330,7 @@ Track trackFromJson(const QJsonObject &root)
     track.extensionListingId = root.value(QStringLiteral("extensionListingId")).toString();
     track.extensionConnectionId = root.value(QStringLiteral("extensionConnectionId")).toString();
     track.extensionArtworkRef = root.value(QStringLiteral("extensionArtworkRef")).toString();
+    track.extensionArtworkProvisional = root.value(QStringLiteral("extensionArtworkProvisional")).toBool();
     track.extensionArtworkSha256 = root.value(QStringLiteral("extensionArtworkSha256")).toString();
     track.extensionArtworkWidth = root.value(QStringLiteral("extensionArtworkWidth")).toInt();
     track.extensionArtworkHeight = root.value(QStringLiteral("extensionArtworkHeight")).toInt();
@@ -532,14 +536,18 @@ std::pair<Value, Value> queueOccurrenceParts(const Track &track)
             setMember(privateHints, "extension_connection", stringValue(savedPin.toStdString()));
         if (!track.extensionListingId.isEmpty())
             setMember(privateHints, "extension_listing", stringValue(track.extensionListingId.toStdString()));
-        if (!track.extensionArtworkRef.isEmpty())
-            setMember(privateHints, "artwork_ref", stringValue(track.extensionArtworkRef.toStdString()));
-        if (!track.extensionArtworkSha256.isEmpty())
-            setMember(privateHints, "artwork_sha256", stringValue(track.extensionArtworkSha256.toStdString()));
-        if (track.extensionArtworkWidth > 0)
-            setMember(privateHints, "artwork_width", Value{static_cast<std::uint64_t>(track.extensionArtworkWidth)});
-        if (track.extensionArtworkHeight > 0)
-            setMember(privateHints, "artwork_height", Value{static_cast<std::uint64_t>(track.extensionArtworkHeight)});
+        if (!track.extensionArtworkRefDead && !track.extensionArtworkPublicFallback) {
+            if (!track.extensionArtworkRef.isEmpty())
+                setMember(privateHints, "artwork_ref", stringValue(track.extensionArtworkRef.toStdString()));
+            if (!track.extensionArtworkSha256.isEmpty())
+                setMember(privateHints, "artwork_sha256", stringValue(track.extensionArtworkSha256.toStdString()));
+            if (track.extensionArtworkWidth > 0)
+                setMember(privateHints, "artwork_width", Value{static_cast<std::uint64_t>(track.extensionArtworkWidth)});
+            if (track.extensionArtworkHeight > 0)
+                setMember(privateHints, "artwork_height", Value{static_cast<std::uint64_t>(track.extensionArtworkHeight)});
+            if (track.extensionArtworkProvisional)
+                setMember(privateHints, "artwork_provisional", Value{std::uint64_t{1}});
+        }
         if (!track.extensionAlbumKey.isEmpty())
             setMember(privateHints, "album_key", stringValue(track.extensionAlbumKey.toStdString()));
         if (!track.extensionArtistKey.isEmpty())
@@ -695,8 +703,10 @@ Track queueOccurrenceTrack(const Value &body, const Value &privateHints = {})
         const auto conn = coreText(&body, "connection");
         track.extensionConnectionId = !conn.isEmpty() ? conn : hintText("extension_connection");
     }
-    if (track.extensionArtworkRef.isEmpty())
+    if (track.extensionArtworkRef.isEmpty()) {
         track.extensionArtworkRef = hintText("artwork_ref");
+        track.extensionArtworkProvisional = hintUint("artwork_provisional") == 1;
+    }
     if (track.extensionArtworkSha256.isEmpty())
         track.extensionArtworkSha256 = hintText("artwork_sha256");
     if (track.extensionArtworkWidth <= 0)

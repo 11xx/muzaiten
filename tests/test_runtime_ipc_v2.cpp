@@ -924,6 +924,7 @@ private slots:
     void draft5EntryProvenanceMarksAnd64KiBComment();
     void catalogueSilentEvictionEmitsEventAndRetainsTombstone();
     void artworkSyncDwellAdmissionAndCoalescedReadyPush();
+    void localArtworkChangesWakeVisibleConsumers();
     void artworkCoreCrossServiceResolutionPrecedence();
     void artworkPostDeliverySigningAndScanHoldback();
     void artworkColdLocalBeatsWarmCoreAndBatchHardening();
@@ -937,6 +938,7 @@ private slots:
     void batchedDetailHydrationPatchesLiveQueueAndEmitsListingId();
     void debugTelemetryExplainAndJsonlPrivacy();
     void artworkAvgRgbOmitWhenUnknownAndTelemetryExplainDefaults();
+    void extensionArtworkItemFetchSelfHealCatalogueSubjectAndCacheClear_data();
     void extensionArtworkItemFetchSelfHealCatalogueSubjectAndCacheClear();
     void artworkCacheClearToleratesUnknownMethod();
 };
@@ -8073,6 +8075,67 @@ for line in sys.stdin:
     QVERIFY(shutdownRep.value(u"clean"_s).toBool());
 }
 
+void RuntimeIpcV2Test::localArtworkChangesWakeVisibleConsumers()
+{
+    using namespace Qt::StringLiterals;
+    RuntimeFixture fx;
+    QVERIFY(fx.seed());
+    QVERIFY(fx.start());
+    JsonIpcClient client;
+    QVERIFY(client.connectTo(fx.socketPath));
+    QVERIFY(client.request(u"hello"_s, {{u"client_id"_s, u"local-cover-view"_s}})[u"ok"_s].toBool());
+
+    const auto folder = QDir(fx.mediaDir).filePath(u"Watched"_s);
+    QVERIFY(QDir().mkpath(folder));
+    const auto file = QDir(folder).filePath(u"01.wav"_s);
+    QVERIFY(writeTaggedWav(file, "Track", "Artist", "Artist", "Album", "2024", "1", 500, 32));
+    const auto sidecar = QDir(folder).filePath(u"cover.png"_s);
+    QVERIFY(writeSolidPng(sidecar, 192, 192, 77, 83, 127));
+    const auto key = u"visible-cover"_s;
+    const auto request = [&](bool resident, const QString &digest = {}) {
+        QJsonObject item{{u"key"_s, key}, {u"source"_s, u"local"_s}, {u"priority"_s, u"viewport"_s},
+            {u"file_path"_s, file}, {u"tier"_s, 128}, {u"resident"_s, resident}};
+        if (resident) item.insert(u"content_id"_s, digest);
+        return client.request(u"artwork-sync"_s, {{u"items"_s, QJsonArray{item}}, {u"idle_ms"_s, 150}});
+    };
+    const auto nextResult = [&] {
+        client.clearEvents();
+        const auto reply = request(false);
+        QJsonObject result;
+        const auto pick = [&](const QJsonArray &items) {
+            for (const auto &v : items) {
+                const auto r = v.toObject();
+                if (r[u"key"_s] == key && r[u"status"_s] != u"pending"_s) result = r;
+            }
+            return !result.isEmpty();
+        };
+        if (!pick(reply[u"results"_s].toArray()))
+            client.waitForEvent([&](const QJsonObject &ev) {
+                return ev[u"type"_s] == u"artwork-ready"_s && pick(ev[u"items"_s].toArray());
+            }, 5000);
+        return result;
+    };
+    const auto changed = [&](const QJsonObject &ev) {
+        return ev[u"type"_s] == u"artwork-sources-changed"_s && ev[u"keys"_s].toArray().contains(key);
+    };
+    const auto first = nextResult()[u"content_id"_s].toString();
+    QCOMPARE(first.size(), 64);
+    QVERIFY(request(true, first)[u"ok"_s].toBool());
+    client.clearEvents();
+    QVERIFY(writeSolidPng(sidecar, 224, 224, 43, 164, 82));
+    QVERIFY(client.waitForEvent(changed, 5000));
+    const auto second = nextResult()[u"content_id"_s].toString();
+    QCOMPARE(second.size(), 64);
+    QVERIFY(second != first);
+    QVERIFY(QFile::remove(sidecar));
+    QVERIFY(client.waitForEvent(changed, 5000));
+    QCOMPARE(nextResult()[u"status"_s].toString(), u"definitive_missing"_s);
+    QVERIFY(client.request(u"artwork-sync"_s, {{u"items"_s, QJsonArray{}}})[u"ok"_s].toBool());
+    QVERIFY(writeSolidPng(sidecar, 192, 192, 77, 83, 127));
+    QVERIFY(client.waitForEvent(changed, 5000));
+    QCOMPARE(nextResult()[u"content_id"_s].toString(), first);
+}
+
 void RuntimeIpcV2Test::artworkSyncDwellAdmissionAndCoalescedReadyPush()
 {
     using namespace Qt::StringLiterals;
@@ -9059,6 +9122,56 @@ void RuntimeIpcV2Test::artworkPostDeliverySigningAndScanHoldback()
     job.expectedSha256Hex = coverSha.toStdString();
     job.localSourcePath = QFile::encodeName(coverPath).toStdString();
     job.recordingId = heldRec;
+    // The job identifies the bytes delivered to the client, even if the same path is reused.
+    for (const bool remove : {false, true}) {
+        if (remove) QVERIFY(QFile::remove(coverPath));
+        else QVERIFY(writeGradientCoverPng(coverPath, 160, 160, 91));
+        ipc->enqueuePostDeliveryArtworkSigning(job);
+        QVERIFY(!ipc->m_inFlightArtworkSignKeys.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(ipc->m_inFlightArtworkSignKeys.isEmpty(), 5000);
+        QVERIFY(ipc->m_pendingArtworkObservations.empty());
+        QVERIFY(ipc->m_submittedArtworkSignKeys.isEmpty());
+        ipc->m_deferredArtworkSigns.clear();
+    }
+    const auto restoreCover = [&] {
+        QFile file(coverPath);
+        return file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(coverBytes) == coverBytes.size();
+    };
+    QVERIFY(restoreCover());
+    {
+        std::scoped_lock lock(ipc->m_artworkSignMutex);
+        ipc->m_artworkSignerBinOverride = "/usr/bin/false";
+    }
+    ipc->enqueuePostDeliveryArtworkSigning(job);
+    QTRY_VERIFY_WITH_TIMEOUT(ipc->m_inFlightArtworkSignKeys.isEmpty(), 5000);
+    QVERIFY(ipc->m_pendingArtworkObservations.empty());
+    QVERIFY(!ipc->m_deferredArtworkSigns.isEmpty());
+    {
+        std::scoped_lock lock(ipc->m_artworkSignMutex);
+        ipc->m_artworkSignerBinOverride.clear();
+    }
+    QTRY_VERIFY_WITH_TIMEOUT(([&] {
+        ipc->enqueuePostDeliveryArtworkSigning(job);
+        return ipc->m_pendingArtworkObservations.size() == 1;
+    })(), 5000);
+    ipc->onCoreCatalogueBound();
+    ipc->m_artworkScanHoldbackOverride = false;
+    ipc->flushSignedArtworkObservationsNow();
+    QVERIFY(ipc->m_pendingArtworkObservations.empty());
+    QVERIFY(ipc->m_inFlightArtworkSignKeys.isEmpty());
+    QVERIFY(ipc->m_submittedArtworkSignKeys.isEmpty());
+    ipc->m_artworkScanHoldbackOverride = true;
+    ipc->enqueuePostDeliveryArtworkSigning(job);
+    QTRY_COMPARE_WITH_TIMEOUT(ipc->m_pendingArtworkObservations.size(), std::size_t{1}, 5000);
+    QVERIFY(QFile::remove(coverPath));
+    ipc->m_artworkScanHoldbackOverride = false;
+    ipc->flushSignedArtworkObservationsNow();
+    QVERIFY(ipc->m_pendingArtworkObservations.empty());
+    QVERIFY(ipc->m_inFlightArtworkSignKeys.isEmpty());
+    QVERIFY(ipc->m_submittedArtworkSignKeys.isEmpty());
+    ipc->m_deferredArtworkSigns.clear();
+    ipc->m_artworkScanHoldbackOverride = true;
+    QVERIFY(restoreCover());
     ipc->enqueuePostDeliveryArtworkSigning(std::move(job));
 
     // Also enqueue an unheld orphan recording: must be skipped cleanly without aborting the batch!
@@ -11460,8 +11573,17 @@ void RuntimeIpcV2Test::artworkAvgRgbOmitWhenUnknownAndTelemetryExplainDefaults()
     QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
 }
 
+void RuntimeIpcV2Test::extensionArtworkItemFetchSelfHealCatalogueSubjectAndCacheClear_data()
+{
+    QTest::addColumn<QString>("mode");
+    for (const char *mode : {"cold", "warm", "resident", "binding", "unavailable", "provisional", "schedule"})
+        QTest::newRow(mode) << QString::fromLatin1(mode);
+}
+
 void RuntimeIpcV2Test::extensionArtworkItemFetchSelfHealCatalogueSubjectAndCacheClear()
 {
+    QFETCH(QString, mode);
+    const bool schedule = mode == QStringLiteral("schedule");
     using namespace Qt::StringLiterals;
     using namespace muzaiten::domain;
     using namespace muzaiten::musicdata;
@@ -11492,7 +11614,15 @@ void RuntimeIpcV2Test::extensionArtworkItemFetchSelfHealCatalogueSubjectAndCache
         QCOMPARE(f.write(jpg256Bytes), jpg256Bytes.size());
     }
 
+    if (schedule) {
+        QFile flag(QDir(fx.tempDir.path()).filePath(u"schedule"_s));
+        QVERIFY(flag.open(QIODevice::WriteOnly));
+    }
     const QString descriptor1200Sha = QString(64, QLatin1Char('d'));
+    if (mode == u"provisional"_s) {
+        QFile flag(QDir(fx.tempDir.path()).filePath(u"provisional"_s));
+        QVERIFY(flag.open(QIODevice::WriteOnly));
+    }
     const QString fetchLogPath = QDir(fx.tempDir.path()).filePath(u"selfheal-fetch.log"_s);
     const QString helperPath = QDir(extDir).filePath(u"selfheal-helper.py"_s);
     const auto pyLit = [](const QString &s) {
@@ -11511,9 +11641,21 @@ seq = 0
 pending = {}
 context = {}
 staged = {}
+import copy, threading, time
+schedule = (JPG_256_PATH.parent / "schedule").exists()
+release = JPG_256_PATH.parent / "release"
+held = []
+output = threading.Lock()
 
 def send(kind, **fields):
-    print(json.dumps(dict(v=1, type=kind, **fields)), flush=True)
+    with output:
+        print(json.dumps(dict(v=1, type=kind, **fields)), flush=True)
+
+def release_group():
+    while not release.exists():
+        time.sleep(.005)
+    for rid, result in held:
+        reply(rid, **result)
 
 def reply(rid, **result):
     send("reply", id=rid, result=result)
@@ -11565,7 +11707,15 @@ for raw in sys.stdin:
                                 "scope": "account", "playable": True},
                 },
             ]
-            reply(msg["id"], **context, items=items, next=None, total_count=2)
+            if schedule:
+                rows = []
+                for i in range(36):
+                    row = copy.deepcopy(items[0])
+                    row["ref"]["key"] = row["listing"]["key"] = f"batch-{i}"
+                    row["artwork"] = {"ref": f"batch-{i}"}
+                    rows.append(row)
+                items = rows
+            reply(msg["id"], **context, items=items, next=None, total_count=len(items))
         elif method == "resource.fetch":
             ticket = params.get("ticket", "")
             ref = params.get("ref", "")
@@ -11587,11 +11737,19 @@ for raw in sys.stdin:
             if ref == "" and item == "vid-heal-1":
                 extra["ref"] = "art-healed-1"
                 extra["provisional"] = False
+            elif ref == "art-pub-v1" and (JPG_256_PATH.parent / "provisional").exists():
+                extra["provisional"] = True
             elif ref == "art-stale-1200" and item == "vid-heal-digest":
                 extra["ref"] = "art-healed-digest"
                 extra["provisional"] = True
-            reply(msg["id"], **context, ticket=ticket, path=rel, mime="image/jpeg",
-                  size=len(data), sha256=actual_sha, **extra)
+            result = dict(context, ticket=ticket, path=rel, mime="image/jpeg",
+                          size=len(data), sha256=actual_sha, **extra)
+            if schedule and not release.exists():
+                held.append((msg["id"], result))
+                if len(held) == 6:
+                    threading.Thread(target=release_group, daemon=True).start()
+            else:
+                reply(msg["id"], **result)
         elif method == "resource.consumed":
             ticket = params.get("ticket", "")
             p = staged.pop(ticket, None)
@@ -11690,6 +11848,139 @@ for raw in sys.stdin:
     QVERIFY(browseRep.value(u"ok"_s).toBool());
     const QString connId = browseRep.value(u"session"_s).toObject().value(u"connection_id"_s).toString();
     const QJsonArray items = browseRep.value(u"items"_s).toArray();
+    if (schedule) {
+        auto *ipc = app->m_runtimeIpcV2;
+        const auto log = [&] {
+            QFile file(fetchLogPath);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray{};
+        };
+        const auto item = [&](int i, const QString &key, bool critical = false) {
+            return QJsonObject{
+                {u"key"_s, key}, {u"source"_s, u"extension"_s}, {u"route_id"_s, routeId},
+                {u"artwork_handle"_s, items.at(i).toObject()[u"artwork"_s].toObject()[u"handle"_s]},
+                {u"tier"_s, 64}, {u"generation"_s, 1},
+                {u"priority"_s, critical ? u"critical"_s : u"viewport"_s},
+            };
+        };
+        QCOMPARE(items.size(), 36);
+        QJsonArray want;
+        for (int i = 0; i < items.size(); ++i) {
+            want.append(item(i, QString::number(i), i == 5 || i == 8));
+        }
+        want.append(item(0, u"duplicate"_s, true));
+        const auto sync = [&](JsonIpcClient &client, const QJsonArray &rows) {
+            return client.request(u"artwork-sync"_s, {{u"items"_s, rows}, {u"idle_ms"_s, 100}});
+        };
+        QVERIFY(admin.request(u"debug-telemetry-set"_s, {{u"enabled"_s, true}})[u"ok"_s].toBool());
+        QCOMPARE(sync(admin, want)[u"pending"_s].toInt(), 37);
+        // The helper withholds replies until the test releases the first group.
+        QTRY_COMPARE_WITH_TIMEOUT(log().count("fetch:"), 6, 5000);
+        const auto dispatched = log().split('\n');
+        const QList<int> expected{5, 8, 0, 1, 2, 3};
+        for (int i = 0; i < expected.size(); ++i) {
+            QVERIFY(dispatched.at(i).contains("ref=batch-" + QByteArray::number(expected.at(i)) + ":"));
+        }
+        QCOMPARE(ipc->m_activeCatalogueArtwork.size(), 6);
+        QVERIFY(ipc->m_queuedCatalogueArtwork.isEmpty());
+        auto promoted = item(35, u"35"_s, true);
+        want[35] = promoted;
+        // The peer's independent demand keeps the physical fetch for item 0 alive.
+        JsonIpcClient peer;
+        QVERIFY(peer.connectTo(fx.socketPath));
+        QVERIFY(peer.request(u"hello"_s, {{u"client_id"_s, u"peer"_s}, {u"access_tier"_s, u"admin"_s}})[u"ok"_s].toBool());
+        QVERIFY(peer.request(u"subscribe"_s)[u"ok"_s].toBool());
+        auto other = item(0, u"peer-copy"_s, true);
+        // Separate catalogue handles can name the same public subject.
+        const auto peerOpen = peer.request(u"extension-catalogue-open"_s, {
+            {u"extension_id"_s, extId}, {u"destination"_s, u"home"_s}});
+        QVERIFY(peerOpen[u"ok"_s].toBool());
+        const auto peerRoute = peerOpen[u"route_id"_s].toString();
+        const auto peerPage = peer.request(u"extension-catalogue-browse"_s, {
+            {u"route_id"_s, peerRoute}, {u"destination"_s, u"home"_s}});
+        QVERIFY(peerPage[u"ok"_s].toBool());
+        QCOMPARE(peerPage[u"items"_s].toArray().size(), 36);
+        other.insert(u"route_id"_s, peerRoute);
+        other.insert(u"artwork_handle"_s, peerPage[u"items"_s].toArray().at(0).toObject()[u"artwork"_s].toObject()[u"handle"_s]);
+        QCOMPARE(sync(peer, {other})[u"pending"_s].toInt(), 1);
+        want.removeLast();
+        want.removeFirst();
+        auto replacement = item(34, u"1"_s);
+        replacement.insert(u"generation"_s, 2);
+        want[0] = replacement;
+        QCOMPARE(sync(admin, want)[u"pending"_s].toInt(), 35);
+        QFile release(QDir(fx.tempDir.path()).filePath(u"release"_s));
+        QVERIFY(release.open(QIODevice::WriteOnly));
+        release.close();
+        QHash<QString, QJsonObject> seen;
+        QVERIFY(admin.waitForEvent([&](const QJsonObject &ev) {
+            if (ev[u"type"_s] != u"artwork-ready"_s) return false;
+            for (const auto &value : ev[u"items"_s].toArray()) {
+                const auto row = value.toObject();
+                if (row[u"status"_s] == u"ready"_s) seen.insert(row[u"key"_s].toString(), row);
+            }
+            return seen.size() >= 35;
+        }, 10000));
+        QCOMPARE(seen[u"1"_s][u"generation"_s].toInt(), 2);
+        QVERIFY(!seen.contains(u"0"_s));
+        QVERIFY(!seen.contains(u"duplicate"_s));
+        QVERIFY(peer.waitForEvent([](const QJsonObject &ev) {
+            if (ev[u"type"_s] != u"artwork-ready"_s) return false;
+            const auto row = ev[u"items"_s].toArray().at(0).toObject();
+            return row[u"key"_s] == u"peer-copy"_s && row[u"status"_s] == u"ready"_s;
+        }, 5000));
+        QCOMPARE(log().count("fetch:"), 36);
+        QVERIFY(log().split('\n').at(6).contains("ref=batch-35:"));
+        QVERIFY(!ipc->ensureArtworkStore()->probeExtensionSubject(
+            extId.toStdString(), "", (u"muzaiten-ext:"_s + extId + u"/batch-1"_s).toStdString(), 64).hit);
+        const auto warm = sync(admin, want);
+        QCOMPARE(warm[u"results"_s].toArray().size(), 35);
+        QCOMPARE(findSyncResultByKey(warm, u"1"_s)[u"generation"_s].toInt(), 2);
+        QCOMPARE(log().count("fetch:"), 36);
+        const auto off = admin.request(u"debug-telemetry-set"_s, {{u"enabled"_s, false}});
+        QFile trace(off[u"trace_path"_s].toString());
+        QVERIFY(trace.open(QIODevice::ReadOnly));
+        const auto records = trace.readAll();
+        QVERIFY(!records.contains("peer-copy"));
+        QVERIFY(!records.contains("batch-35"));
+        int deliveries = 0;
+        for (const auto &line : records.split('\n')) {
+            const auto ev = QJsonDocument::fromJson(line).object();
+            if (ev[u"event"_s] != u"delivery"_s) continue;
+            const auto fields = ev[u"fields"_s].toObject();
+            QVERIFY(fields[u"wait_us"_s].toInteger(-1) >= 0);
+            QVERIFY(fields[u"dispatch_us"_s].toInteger(-1) >= 0);
+            QVERIFY(fields[u"ready_us"_s].toInteger(-1) >= 0);
+            QVERIFY(ev[u"subject_key"_s].toString().isEmpty());
+            ++deliveries;
+        }
+        QCOMPARE(deliveries, 36);
+
+        // A staged result is still revocable until its main-thread callback.
+        const auto lateUri = u"muzaiten-ext:"_s + extId + u"/late"_s;
+        auto prior = ipc->artworkVersion(extId, {}, lateUri, u"old"_s, {}, false, false);
+        RuntimeIpcV2::PendingExtensionArtworkRequest request;
+        request.extensionId = extId;
+        request.subjectUri = lateUri;
+        request.artworkRef = u"old"_s;
+        request.epoch = ipc->m_artworkGeneration;
+        request.version = prior;
+        request.transport = ipc->artworkTransport(extId);
+        QString lateStatus;
+        request.reply = [&](const QJsonObject &result) { lateStatus = result[u"status"_s].toString(); };
+        ipc->ingestExtensionArtworkBytes(std::move(request), jpg256Vec, jpg256Sha);
+        const auto next = ipc->artworkVersion(extId, {}, lateUri, u"new"_s, {}, false, false);
+        QVERIFY(next != prior);
+        QTRY_COMPARE_WITH_TIMEOUT(lateStatus, u"superseded"_s, 5000);
+        QVERIFY(!ipc->ensureArtworkStore()->probeExtensionSubject(
+            extId.toStdString(), "", lateUri.toStdString(), 256).hit);
+        QVERIFY(!ipc->ensureArtworkStore()->probeExtension(
+            extId.toStdString(), "", "old", "", 256).hit);
+        peer.close();
+        admin.close();
+        runtime.shutdown();
+        QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+        return;
+    }
     QCOMPARE(items.size(), 2);
     const QString pubHandle = items.at(0).toObject().value(u"artwork"_s).toObject().value(u"handle"_s).toString();
     const QString privHandle = items.at(1).toObject().value(u"artwork"_s).toObject().value(u"handle"_s).toString();
@@ -11721,6 +12012,32 @@ for raw in sys.stdin:
     }, 10000));
 
     const QString pubUri = u"muzaiten-ext:"_s + extId + u"/vid-pub-1"_s;
+    const auto resolvePublic = [&](bool force = false) {
+        return admin.request(u"artwork-resolve"_s, {
+            {u"source"_s, u"extension"_s}, {u"route_id"_s, routeId},
+            {u"artwork_handle"_s, pubHandle}, {u"size"_s, 256}, {u"delivery"_s, u"path"_s},
+            {u"force_check"_s, force},
+        }, 10000);
+    };
+    auto *ipc = app->runtimeIpcV2();
+    const bool unavailable = mode == u"unavailable"_s;
+    const bool late = mode == u"warm"_s || mode == u"resident"_s || mode == u"binding"_s || unavailable;
+    if (late) {
+        for (int i = 0; i < 3; ++i)
+            QCOMPARE(resolvePublic().value(u"content_id"_s).toString(), jpg256Sha);
+        QTRY_VERIFY_WITH_TIMEOUT(ipc->m_inFlightArtworkSignKeys.isEmpty(), 5000);
+        const auto core = CoreStore::openReusableReader(*fx.corePath);
+        QVERIFY(core);
+        const auto before = core->resolveArtworkForSubject(heldRecId.toStdString(), "", true);
+        QVERIFY(before && before->direct.empty());
+        // Exercise a missed admission at binding and recover through the next ordinary demand.
+        if (unavailable) {
+            ipc->m_artworkOriginals.clear();
+        } else if (mode != u"binding"_s) {
+            std::scoped_lock lock(ipc->m_artworkSignMutex);
+            ipc->m_artworkSignQueuedBytes = RuntimeIpcV2::kMaxArtworkSignBytes;
+        }
+    }
     {
         Track heldLink;
         heldLink.path = pubUri;
@@ -11734,19 +12051,57 @@ for raw in sys.stdin:
         app->rememberExtensionTrackMetadata(heldLink);
     }
 
-    // 1. Catalogue handle fetch for public track populates ext_subject_alias under public scope ""
-    //    AND links held Core recording for automatic post-delivery signing (pdq/2 + placeholder + palette).
-    //    Subsequent artwork-sync with rotated/different ref and empty connection_id hits immediately!
-    const QJsonObject pubCatRep = admin.request(u"artwork-resolve"_s, {
-        {u"source"_s, u"extension"_s},
-        {u"route_id"_s, routeId},
-        {u"artwork_handle"_s, pubHandle},
-        {u"size"_s, 256},
-        {u"delivery"_s, u"path"_s},
-    }, 10000);
-    QVERIFY(pubCatRep.value(u"ok"_s).toBool());
-    QCOMPARE(pubCatRep.value(u"status"_s).toString(), u"ready"_s);
-    QCOMPARE(pubCatRep.value(u"content_id"_s).toString(), jpg256Sha);
+    if (late && !unavailable && mode != u"binding"_s) {
+        ipc->notifyExtensionArtworkBound(pubUri, {});
+        QVERIFY(ipc->m_inFlightArtworkSignKeys.isEmpty());
+        {
+            std::scoped_lock lock(ipc->m_artworkSignMutex);
+            ipc->m_artworkSignQueuedBytes = 0;
+        }
+        ipc->notifyExtensionArtworkBound(pubUri, connId);
+        QVERIFY(ipc->m_inFlightArtworkSignKeys.isEmpty());
+    }
+    if (unavailable) {
+        ipc->notifyExtensionArtworkBound(pubUri, {});
+        QCOMPARE(resolvePublic().value(u"content_id"_s).toString(), jpg256Sha);
+        QVERIFY(ipc->m_inFlightArtworkSignKeys.isEmpty());
+        QVERIFY(ipc->m_submittedArtworkSignKeys.isEmpty());
+        QCOMPARE(readLog().count(u"vid-pub-1"_s), 1);
+        // Only explicit demand may reacquire an evicted original.
+        QCOMPARE(resolvePublic(true).value(u"content_id"_s).toString(), jpg256Sha);
+    } else if (mode == u"binding"_s) {
+        // Binding alone must reconcile the prior delivery without another request.
+        QVERIFY(!ipc->m_inFlightArtworkSignKeys.isEmpty() || !ipc->m_submittedArtworkSignKeys.isEmpty());
+    } else if (mode == u"resident"_s) {
+        const auto reply = admin.request(u"artwork-sync"_s, {
+            {u"items"_s, QJsonArray{QJsonObject{
+                {u"key"_s, u"resident"_s}, {u"source"_s, u"extension"_s},
+                {u"media_uri"_s, pubUri}, {u"extension_id"_s, extId},
+                {u"resident"_s, true}, {u"content_id"_s, jpg256Sha}, {u"tier"_s, 256},
+            }}},
+        });
+        QVERIFY(reply.value(u"ok"_s).toBool());
+        QVERIFY(reply.value(u"results"_s).toArray().isEmpty());
+    } else {
+        const auto pubCatRep = resolvePublic();
+        QVERIFY(pubCatRep.value(u"ok"_s).toBool());
+        QCOMPARE(pubCatRep.value(u"status"_s).toString(), u"ready"_s);
+        QCOMPARE(pubCatRep.value(u"content_id"_s).toString(), jpg256Sha);
+    }
+    QCOMPARE(readLog().count(u"vid-pub-1"_s), unavailable ? 2 : 1);
+    if (mode == u"provisional"_s) {
+        QCOMPARE(resolvePublic().value(u"content_id"_s).toString(), jpg256Sha);
+        ipc->notifyExtensionArtworkBound(pubUri, {});
+        QTRY_VERIFY_WITH_TIMEOUT(ipc->m_inFlightArtworkSignKeys.isEmpty(), 5000);
+        QVERIFY(ipc->m_pendingArtworkObservations.empty());
+        const auto core = CoreStore::openReusableReader(*fx.corePath);
+        QVERIFY(core);
+        const auto result = core->resolveArtworkForSubject(heldRecId.toStdString(), "", true);
+        QVERIFY(result && result->direct.empty());
+        runtime.shutdown();
+        QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+        return;
+    }
     QVERIFY(readLog().contains(u"fetch:has_ref=True:ref=art-pub-v1:item=vid-pub-1:target_side=256"_s));
     QVERIFY(QTest::qWaitFor([&] {
         app->m_runtimeIpcV2->flushSignedArtworkObservationsNow();
@@ -11759,6 +12114,12 @@ for raw in sys.stdin:
             && !res->direct.front().paletteBytes.empty();
     }, 8000));
 
+    if (late) {
+        QCOMPARE(readLog().count(u"vid-pub-1"_s), unavailable ? 2 : 1);
+        runtime.shutdown();
+        QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+        return;
+    }
     const QJsonObject pubSyncRotated = admin.request(u"artwork-sync"_s, {
         {u"idle_ms"_s, 0},
         {u"items"_s, QJsonArray{QJsonObject{
@@ -11796,6 +12157,41 @@ for raw in sys.stdin:
     const auto acctProbePriv = app->m_runtimeIpcV2->ensureArtworkStore()->probeExtensionSubject(
         extId.toStdString(), connId.toStdString(), privUri.toStdString(), 256, false, false);
     QVERIFY(acctProbePriv.hit);
+
+    // A public card with a coincidentally equal reference cannot promote
+    // the private card's content through a secondary alias lookup.
+    auto *store = ipc->ensureArtworkStore();
+    const auto ext = extId.toStdString();
+    const auto publicOther = pubUri + u"-other"_s;
+    const auto syncCover = [&](const QString &uri, const QString &ref, const QString &digest) {
+        const auto response = admin.request(u"artwork-sync"_s, {
+            {u"idle_ms"_s, 0}, {u"items"_s, QJsonArray{QJsonObject{
+                {u"key"_s, uri}, {u"source"_s, u"extension"_s}, {u"media_uri"_s, uri},
+                {u"extension_id"_s, extId}, {u"artwork_ref"_s, ref}, {u"artwork_sha256"_s, digest},
+                {u"tier"_s, 256}, {u"priority"_s, u"viewport"_s}}}}});
+        return findSyncResultByKey(response, uri);
+    };
+    const auto other = syncCover(publicOther, u"art-priv-v1"_s, {});
+    QVERIFY(other[u"status"_s] != u"ready"_s);
+    QVERIFY(!store->probeExtensionSubject(ext, {}, publicOther.toStdString(), 256).hit);
+    QVERIFY(admin.request(u"artwork-sync"_s, {{u"items"_s, QJsonArray{}}})[u"ok"_s].toBool());
+
+    const auto newBytes = makeGradientCoverJpegBytes(256, 256, 49);
+    const auto newSha = QString::fromLatin1(QCryptographicHash::hash(
+        QByteArrayView(reinterpret_cast<const char *>(newBytes.data()), newBytes.size()), QCryptographicHash::Sha256).toHex());
+    QVERIFY(newSha != jpg256Sha);
+    std::atomic_bool staged{false};
+    store->ingestExtensionBytesAsync(ext, {}, "art-real", newBytes, newSha.toStdString(), 256, false,
+        muzaiten::artwork::Priority::Critical, false, [&](auto) { staged.store(true); });
+    QTRY_VERIFY_WITH_TIMEOUT(staged.load(), 5000);
+    for (int arm = 0; arm < 4; ++arm) {
+        const auto uri = pubUri + u"-replacement-"_s + QString::number(arm);
+        store->recordExtensionSubjectAlias(ext, {}, uri.toStdString(), jpg256Sha.toStdString(),
+                                           "art-old", (arm & 1) != 0);
+        const auto cover = syncCover(uri, u"art-real"_s, arm >= 2 ? newSha : QString{});
+        QCOMPARE(cover[u"content_id"_s].toString(), newSha);
+        QCOMPARE(store->probeExtensionSubject(ext, {}, uri.toStdString(), 256).contentId, newSha.toStdString());
+    }
 
     // 3. Empty ref + non-empty item on artwork-resolve / resource.fetch does NOT fail with invalid_ref,
     //    omits "ref", sends "item", and heals track's extensionArtworkRef in metadata cache & live Queue!
@@ -12022,6 +12418,11 @@ for raw in sys.stdin:
         return admin.request(u"extensions-status"_s).value(u"storage_ready"_s).toBool();
     }, 10000));
     QVERIFY(admin.request(u"extensions-enable"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+    const auto deferred = admin.request(u"artwork-cache-clear"_s);
+    QVERIFY(deferred.value(u"ok"_s).toBool());
+    QCOMPARE(deferred.value(u"extension_requests_deferred"_s).toInt(), 1);
+    QCOMPARE(deferred.value(u"extension_requests_sent"_s).toInt(), 0);
+    QVERIFY(!QFile::exists(logPath));
     QVERIFY(admin.request(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
     QVERIFY(QTest::qWaitFor([&] {
         const auto exts = admin.request(u"extensions-status"_s).value(u"extensions"_s).toArray();
@@ -12039,12 +12440,15 @@ for raw in sys.stdin:
         return false;
     }, 10000));
 
+    QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(logPath), 5000);
     const QJsonObject clearRep = admin.request(u"artwork-cache-clear"_s);
     QVERIFY(clearRep.value(u"ok"_s).toBool());
     QCOMPARE(clearRep.value(u"cleared"_s).toBool(), true);
+    QCOMPARE(clearRep.value(u"extension_requests_sent"_s).toInt(), 1);
+    QCOMPARE(clearRep.value(u"extension_requests_deferred"_s).toInt(), 0);
     QTRY_VERIFY_WITH_TIMEOUT([&] {
         QFile f(logPath);
-        return f.open(QIODevice::ReadOnly) && QString::fromUtf8(f.readAll()).contains(u"saw_clear_cache_unknown"_s);
+        return f.open(QIODevice::ReadOnly) && QString::fromUtf8(f.readAll()).count(u"saw_clear_cache_unknown"_s) == 2;
     }(), 5000);
     // Give event loop a tick to confirm unknown_method does not emit any error notice.
     QTest::qWait(150);

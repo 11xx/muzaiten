@@ -287,7 +287,8 @@ public:
     void clearAll(const QString &actorId = {});
     void collapsePlayNext();
     void patchTracksFromMetadata(const QVector<Track> &tracks);
-    bool mergeExtensionTrackMetadata(const QVector<Track> &updates);
+    bool mergeExtensionTrackMetadata(const QVector<Track> &updates, bool fresherLive = true);
+    bool updateExtensionArtwork(const ExtensionTrackOwnerKey &owner, const ExtensionArtworkUpdate &update);
     void markTracksMissing(const QStringList &paths);
     void markTracksPresent(const QStringList &paths);
     void updateTrackRating(const QString &path, int rating0To100, bool hasUserRating,
@@ -380,6 +381,7 @@ signals:
     void stopAfterTriggered();
 
 private:
+    bool patchExtensionRows(const std::function<bool(Track &)> &mergeRow);
     void setTracksMissing(const QStringList &paths, bool missing);
     // A resolved auto-advance target: either an existing queue row (`index`) or
     // a fresh library track to append and play (`injected`). `radioPick` marks

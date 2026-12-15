@@ -152,8 +152,13 @@ public:
         const QString &mediaItem = {});
     // Read-only check of whether extension artwork fetching can be dispatched for (extensionId, connectionId).
     bool canFetchTrackArtwork(const QString &extensionId, const QString &connectionId) const;
-    // Asks running extensions that grant resource.fetch to clear their on-disk image blob caches.
-    void clearArtworkBlobCaches();
+    // Idle helpers accept the request on their next normal launch.
+    struct ArtworkClearRequests {
+        int sent = 0;
+        int deferred = 0;
+        int unavailable = 0;
+    };
+    ArtworkClearRequests clearArtworkBlobCaches();
     // Cancels a queued not-yet-started raw track artwork request by RequestId,
     // invoking its callback with errorCode = "superseded". Never interrupts an
     // already-started fetch. Returns true if found and canceled before starting.

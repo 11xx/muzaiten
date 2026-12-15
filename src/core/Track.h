@@ -130,6 +130,8 @@ struct Track {
     int extensionArtworkHeight = 0;
     bool extensionArtworkProvisional = false;
     bool extensionArtworkRefDead = false;
+    // A public fallback keeps its own scope even on a pinned occurrence.
+    bool extensionArtworkPublicFallback = false;
     QString sourceAttribution;
     // In-memory hint of the service's reported like state ("like", "dislike",
     // "indifferent"), used for zero-cost preference sync at playback time.
@@ -290,14 +292,10 @@ inline bool shouldReplaceExtensionArtworkRef(const QString &storedRef,
     if (incomingProvisional && !storedProvisional) return false;
     if (storedProvisional && !incomingProvisional) return true;
     if (storedRef == incomingRef) {
-        return storedSha256.isEmpty() && !incomingSha256.isEmpty();
+        return !incomingSha256.isEmpty() && storedSha256 != incomingSha256
+            && (storedSha256.isEmpty() || incomingIsFresherLive);
     }
-    if (storedProvisional && incomingProvisional) {
-        return storedSha256.isEmpty() && !incomingSha256.isEmpty();
-    }
-    if (!incomingSha256.isEmpty() && storedSha256 != incomingSha256) return true;
-    if (incomingIsFresherLive) return true;
-    return false;
+    return incomingIsFresherLive;
 }
 
 inline bool applyExtensionArtworkReplacement(QString &dstRef,
@@ -317,6 +315,8 @@ inline bool applyExtensionArtworkReplacement(QString &dstRef,
     if (incomingDead) {
         if (!incomingRef.isEmpty() && dstRef == incomingRef && !dstDead) {
             dstDead = true;
+            dstSha256.clear();
+            dstWidth = dstHeight = 0;
             return true;
         }
         return false;
@@ -326,28 +326,64 @@ inline bool applyExtensionArtworkReplacement(QString &dstRef,
                                           incomingIsFresherLive)) {
         return false;
     }
-    const bool refChanged = (dstRef != incomingRef);
-    const QString prevRef = dstRef;
-    const QString prevSha = dstSha256;
-    const int prevW = dstWidth;
-    const int prevH = dstHeight;
-    const bool prevProv = dstProvisional;
-    const bool prevDead = dstDead;
-
-    dstRef = incomingRef;
-    if (refChanged) {
-        dstSha256 = incomingSha256;
-        dstWidth = incomingWidth > 0 ? incomingWidth : 0;
-        dstHeight = incomingHeight > 0 ? incomingHeight : 0;
-    } else {
-        if (!incomingSha256.isEmpty()) dstSha256 = incomingSha256;
-        if (incomingWidth > 0) dstWidth = incomingWidth;
-        if (incomingHeight > 0) dstHeight = incomingHeight;
+    // A reused locator can refer to a different version or representation.
+    const bool sameVersion = dstRef == incomingRef && !dstDead && dstProvisional == incomingProvisional;
+    if (sameVersion && ((incomingWidth > 0 && incomingWidth < dstWidth)
+                        || (incomingHeight > 0 && incomingHeight < dstHeight))) return false;
+    if (!sameVersion || (!dstSha256.isEmpty() && dstSha256 != incomingSha256)) {
+        dstWidth = dstHeight = 0;
     }
-    dstProvisional = refChanged ? incomingProvisional : (dstProvisional && incomingProvisional);
+    dstRef = incomingRef;
+    dstSha256 = incomingSha256;
+    if (incomingWidth > 0) dstWidth = incomingWidth;
+    if (incomingHeight > 0) dstHeight = incomingHeight;
+    dstProvisional = incomingProvisional;
     dstDead = false;
-    return dstRef != prevRef || dstSha256 != prevSha || dstWidth != prevW
-        || dstHeight != prevH || dstProvisional != prevProv || dstDead != prevDead;
+    return true;
+}
+
+// A completion applies to the requested version of one subject. A digest alone
+// can fill an absent hint but cannot establish freshness or revive a dead ref.
+struct ExtensionArtworkUpdate {
+    enum class Kind { Digest, Dead, Heal };
+    Kind kind;
+    QString requestedRef;
+    QString resolvedRef;
+    QString sha256;
+    bool provisional = false;
+    QString albumKey = {};
+
+    bool apply(QString &ref, QString &sha, int &width, int &height, bool &isProvisional, bool &dead) const
+    {
+        if (kind == Kind::Digest) {
+            if (dead || ref.isEmpty() || ref != requestedRef || !sha.isEmpty() || sha256.isEmpty()) return false;
+            sha = sha256;
+            return true;
+        }
+        if (kind == Kind::Dead) {
+            return applyExtensionArtworkReplacement(ref, sha, width, height, isProvisional, dead,
+                                                     requestedRef, {}, 0, 0, false, true);
+        }
+        if (!ref.isEmpty() && ref != requestedRef && (!requestedRef.isEmpty() || ref != resolvedRef)) return false;
+        return applyExtensionArtworkReplacement(ref, sha, width, height, isProvisional, dead,
+                                                 resolvedRef, sha256, 0, 0, provisional, false, true);
+    }
+};
+
+inline bool mergeExtensionArtwork(Track &dst, const QString &ref, const QString &sha, int width, int height,
+                                  bool provisional, bool dead, bool publicFallback, bool fresherLive)
+{
+    if (ref.isEmpty()) return false;
+    if (publicFallback != dst.extensionArtworkPublicFallback) {
+        if (dead || (!dst.extensionArtworkRef.isEmpty() && !dst.extensionArtworkRefDead
+                     && (publicFallback || (provisional && !dst.extensionArtworkProvisional)))) return false;
+        dst.extensionArtworkRef.clear();
+    }
+    if (!applyExtensionArtworkReplacement(dst.extensionArtworkRef, dst.extensionArtworkSha256,
+            dst.extensionArtworkWidth, dst.extensionArtworkHeight, dst.extensionArtworkProvisional,
+            dst.extensionArtworkRefDead, ref, sha, width, height, provisional, dead, fresherLive)) return false;
+    dst.extensionArtworkPublicFallback = publicFallback;
+    return true;
 }
 
 Q_DECLARE_METATYPE(Track)

@@ -15,6 +15,7 @@
 #include "scrobble/ScrobbleDestination.h"
 #include "search/SearchWorker.h"
 
+#include <QCache>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -38,8 +39,10 @@
 namespace muzaiten::artwork { class ArtworkSignerClient; }
 namespace muzaiten::domain { class CorePath; class CoreStore; }
 
+class ServiceRoutingTable;
 class AppCore;
 class LibraryReader;
+class QSocketNotifier;
 class QThread;
 class QTimer;
 
@@ -75,6 +78,7 @@ public:
                                  int current, int playNextEnd) const;
     void wireSignals();
     void onCoreCatalogueBound();
+    void notifyExtensionArtworkBound(const QString &uri, const QString &owner);
     void beginShutdown(std::function<void()> done);
 
     // Returns std::nullopt when `command` is not handled by the v2 surface.
@@ -112,6 +116,25 @@ private:
         IpcServer::Reply reply;
     };
 
+    // Requests sharing a subject version may deliver different rendition tiers.
+    // A replacement invalidates every outstanding callback for the prior version.
+    struct ArtworkVersion {
+        QString ref;
+        QString sha;
+        bool provisional = false;
+        bool current = true;
+        int publishedTier = 0;
+    };
+
+    struct ArtworkFlight {
+        muzaiten::artwork::JobId storeJobId = 0;
+        Async::RequestId extTrackRequestId = 0;
+        std::string ingestDedupKey;
+        bool wanted = true;
+    };
+    using Flight = std::shared_ptr<ArtworkFlight>;
+    using Version = std::shared_ptr<ArtworkVersion>;
+
     struct PendingExtensionArtworkRequest {
         QString extensionId;
         QString connectionId;
@@ -141,9 +164,18 @@ private:
         QString mediaItem;
         QString subjectConnectionId;
         bool subjectProvisional = false;
+        Flight flight = {};
+        Version version = {};
+        quint64 epoch = 0;
+        QString transport = {};
+        QString requestedRef = {};
+        bool requestedProvisional = false;
     };
 
     struct ArtworkSyncItem {
+        qint64 generation = -1;
+        Version version;
+        QString transport;
         QString key;
         QString source;
         bool isCurrentTrack = false;
@@ -181,9 +213,15 @@ private:
         QString coreContentId;
         QString negativeCacheKey;
         std::string storeDedupKey;
-        std::string ingestDedupKey;
     };
 
+    using ArtworkSubject = QPair<QString, QString>;
+    struct ArtworkEvidenceSource {
+        quint64 original = 0;
+        std::string digest;
+        QString ref;
+        bool declaredPublic = false;
+    };
     struct ArtworkSignJob {
         enum class Origin : std::uint8_t {
             LocalSidecar = 0,
@@ -194,6 +232,13 @@ private:
         std::shared_ptr<const muzaiten::domain::CorePath> corePath;
         std::string expectedSha256Hex;
         std::string dedupKey;
+        quint64 epoch = 0;
+        quint64 generation = 0;
+        ArtworkSubject subject;
+        std::shared_ptr<const ServiceRoutingTable> routing;
+        bool declaredPublic = false;
+        std::optional<ScanReadWitness> sourceWitness;
+        std::optional<ScanReadWitness> audioWitness;
         std::string localSourcePath;
         std::string audioFilePath;
         std::vector<std::uint8_t> rawBytes;
@@ -209,6 +254,7 @@ private:
         muzaiten::domain::AdmitArtworkObservation observation;
         QString dedupKey;
         bool singleRetry = false;
+        std::shared_ptr<const ArtworkSignJob> proof;
     };
 
     struct CoreArtworkLookup {
@@ -226,15 +272,11 @@ private:
         qint64 firstSeenMs = 0;
         bool admitted = false;
         bool completed = false;
-        muzaiten::artwork::JobId storeJobId = 0;
-        Async::RequestId extTrackRequestId = 0;
-    };
-
-    struct DroppedArtworkSyncJob {
-        QString key;
-        muzaiten::artwork::JobId storeJobId = 0;
-        Async::RequestId extTrackRequestId = 0;
-        muzaiten::artwork::Priority priority = muzaiten::artwork::Priority::Viewport;
+        Flight flight;
+        qint64 demandUs = 0;
+        qint64 admissionUs = 0;
+        qint64 dispatchUs = 0;
+        bool sameDemand(const ArtworkSyncItem &next) const;
     };
 
     struct ClientArtworkSyncState {
@@ -242,6 +284,9 @@ private:
         qint64 lastSyncAtMs = 0;
         qint64 reportedIdleMs = 0;
         QHash<QString, DesiredArtworkEntry> desired;
+        QHash<QString, QByteArray> localDirectories;
+        QStringList rank;
+        quint64 lastTurn = 0;
         QVector<QJsonObject> readyQueue;
     };
 
@@ -327,6 +372,7 @@ private:
                                        QString *cacheKeyOut = nullptr,
                                        QString *pathOut = nullptr);
     QJsonObject buildArtworkStatusJson(const muzaiten::artwork::StoreStatus &st) const;
+    bool localArtworkMissCurrent(const QString &key, const QString &directory, const QString &file) const;
     void rememberLocalArtworkMiss(const QString &key);
     void rememberExtensionArtworkMiss(const QString &key);
     void publishArtworkUpdatedEvent(const QString &cacheKey, const QString &path, bool invalidated,
@@ -342,16 +388,21 @@ private:
                                      const QString &verifiedSha256Hex);
     void trackLegacyArtworkDedupKey(const std::string &dedupKey);
     void releaseLegacyArtworkDedupKey(const std::string &dedupKey);
-    void reconcileAllArtworkSyncQueues(quint64 callingClientId,
-                                       const QVector<DroppedArtworkSyncJob> &droppedJobs);
+    Version artworkVersion(const QString &extension, const QString &owner, const QString &subject,
+                           const QString &ref, const QString &sha, bool provisional, bool force);
+    QString artworkTransport(const QString &extension) const;
+    bool artworkConsumerCurrent(quint64 clientId, const ArtworkSyncItem &item) const;
+    bool checkArtworkRequest(PendingExtensionArtworkRequest &req);
+    void reconcileAllArtworkSyncQueues(const QVector<Flight> &droppedJobs);
+    void invalidateArtworkSync();
+    void markArtworkDispatch(const Flight &flight);
     void pumpArtworkSyncAdmissions();
     void admitArtworkSyncEntry(quint64 clientId, DesiredArtworkEntry &entry);
-    void onArtworkSyncJobCompleted(quint64 clientId, const QString &key, const QJsonObject &resultItem);
+    void onArtworkSyncJobCompleted(const Flight &flight, const QJsonObject &resultItem);
     void enqueueArtworkReadyItem(quint64 clientId, QJsonObject item);
     void flushArtworkReadyQueues();
-    bool hasUnadmittedArtworkSyncItems() const;
     bool hasPendingOrActiveHighPriorityArtworkSync() const;
-    void syncArtworkSyncDwellTimer();
+    void syncArtworkSyncDwellTimer(qint64 delayMs);
     void cleanupClientArtworkSync(quint64 clientId);
     muzaiten::domain::CoreStore *ensureArtworkSyncCoreReader();
     void resetArtworkSyncCoreReader();
@@ -373,11 +424,19 @@ private:
                                                     bool allowNowPlaying1024,
                                                     bool allowLowerTierFallback = true) const;
     bool isLibraryScanActive() const;
+    quint64 retainArtworkOriginal(const PendingExtensionArtworkRequest &req, const std::vector<std::uint8_t> &bytes);
+    void acceptExtensionArtwork(const PendingExtensionArtworkRequest &req, const std::string &digest, quint64 original);
+    void reconcileExtensionArtwork(const QString &uri, const QString &owner, const std::string &digest);
+    void reconcileLocalArtwork(const QString &directory, const QString &path, const std::string &digest,
+                               int tier, const muzaiten::artwork::ResolveResult *source = nullptr);
+    void resetArtworkEvidence();
+    bool artworkProofCurrent(const PendingArtworkObservation &pending);
     void enqueuePostDeliveryArtworkSigning(ArtworkSignJob job);
     void artworkSignWorkerLoop(QPointer<RuntimeIpcV2> guard);
     void releaseArtworkSignKey(const QString &dedupKey, bool markAccepted = false);
     void onSignedArtworkObservationReady(muzaiten::domain::AdmitArtworkObservation obs,
-                                         QString dedupKey = {});
+                                         QString dedupKey = {},
+                                         std::shared_ptr<const ArtworkSignJob> proof = {});
     void maybeFlushSignedArtworkObservations();
     void flushSignedArtworkObservationsNow();
     void shutdownArtworkSigning();
@@ -640,9 +699,14 @@ private:
     QVector<PendingSearchRequest> m_pendingSearchQueries;
 
     // Pure Qt-free C++20 ArtworkStore (lazy).
+    void deliverLocalArtworkChanges();
     std::unique_ptr<muzaiten::artwork::ArtworkStore> m_artworkStore;
+    std::unique_ptr<QSocketNotifier> m_localArtworkNotifier;
     quint64 m_artworkGeneration = 1;
     quint64 m_nextArtworkToken = 1;
+    quint64 m_artworkTurn = 0;
+    bool m_pumpingArtwork = false;
+    QHash<QStringList, std::weak_ptr<ArtworkVersion>> m_artworkVersions;
     QHash<quint64, PendingExtensionArtworkRequest> m_activeCatalogueArtwork;
     QVector<PendingExtensionArtworkRequest> m_queuedCatalogueArtwork;
     QString m_currentArtworkTrackIdentity;
@@ -662,6 +726,15 @@ private:
 
     // Bounded low-priority post-delivery artwork signing & batched Core crystallization.
     static constexpr std::size_t kMaxArtworkSignQueue = 256;
+    static constexpr std::size_t kMaxArtworkSignBytes = 32 * 1024 * 1024;
+    std::size_t m_artworkSignQueuedBytes = 0;
+    quint64 m_artworkEvidenceEpoch = 1;
+    quint64 m_nextArtworkOriginal = 0;
+    QCache<quint64, std::vector<std::uint8_t>> m_artworkOriginals{kMaxArtworkSignBytes};
+    QCache<ArtworkSubject, ArtworkEvidenceSource> m_artworkEvidenceSources{1024};
+    QCache<QString, qint64> m_deferredArtworkSigns{1024};
+    QCache<QString, ArtworkSignJob> m_localArtworkSources{1024};
+    QSet<QString> m_localArtworkEvidenceLookups;
     static constexpr int kArtworkObservationFlushDelayMs = 250;
     static constexpr std::size_t kArtworkObservationImmediateThreshold = 32;
     mutable std::mutex m_artworkSignMutex;

@@ -403,6 +403,121 @@ void testMultiTierAndCodecInvariants()
     std::cout << "PASS testMultiTierAndCodecInvariants\n";
 }
 
+void testLocalSourceRevalidation()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 4;
+    const fs::path album = tmp.path / "album";
+    const fs::path sidecar = album / "cover.png";
+    const auto first = makeSolidPngBytes(192, 192, 40, 100, 170);
+    const auto second = makeSolidPngBytes(224, 224, 236, 83, 7);
+    const auto third = makeSolidPngBytes(160, 160, 30, 120, 45);
+    writeFileBytes(sidecar, first);
+    const std::string dir = album.string();
+    const std::string other = (tmp.path / "other").string();
+    writeFileBytes(fs::path(other) / "cover.png", third);
+    ArtworkStore store(cfg);
+    CHECK(resolveLocalSync(store, dir, "", 256).contentId == sha256Hex(first));
+    CHECK(resolveLocalSync(store, other, "", 256).contentId == sha256Hex(third));
+    const auto before = store.stats();
+    for (int n = 0; n < 100; ++n) CHECK(store.probeLocal(dir, "", 256).hit);
+    CHECK(store.stats().localValidationCount == before.localValidationCount);
+    CHECK(store.stats().folderProbeCount == before.folderProbeCount);
+    CHECK(store.stats().folderProbeCacheHits == before.folderProbeCacheHits);
+    CHECK(store.stats().decodeCount == before.decodeCount);
+
+    writeFileBytes(sidecar, second);
+    CHECK(!store.probeLocal(dir, "", 256).hit);
+    CHECK(store.probeLocal(other, "", 256).hit);
+    // Distinct tracks sharing a sidecar can reach separate workers concurrently.
+    std::atomic<int> correct{0};
+    const std::string expected = sha256Hex(second);
+    for (int i = 0; i < 24; ++i) {
+        store.resolveLocalAsync(dir, (album / std::to_string(i)).string(), 256, false,
+                                Priority::Viewport, false, false, [&](ResolveResult r) {
+            if (r.status == ResolveStatus::Ready && r.contentId == expected) ++correct;
+        });
+    }
+    store.waitForIdle();
+    CHECK(correct == 24);
+    CHECK(store.stats().localValidationCount == before.localValidationCount + 1);
+    CHECK(store.stats().decodeCount == before.decodeCount + 1);
+    CHECK(store.probeLocal(dir, "", 256).contentId == expected);
+    CHECK(fs::remove(sidecar));
+    CHECK(!store.probeLocal(dir, "", 256).hit);
+    CHECK(resolveLocalSync(store, dir, "", 256).status == ResolveStatus::DefinitiveMissing);
+    CHECK(!store.probeLocal(dir, "", 256).hit);
+    CHECK(store.localMissCurrent(dir, ""));
+    writeFileBytes(sidecar, third);
+    CHECK(!store.localMissCurrent(dir, ""));
+    CHECK(resolveLocalSync(store, dir, "", 256).contentId == sha256Hex(third));
+    CHECK(store.clear() > 0);
+    CHECK(!store.probeLocal(dir, "", 256).hit);
+    std::cout << "PASS testLocalSourceRevalidation\n";
+}
+
+void testLocalEmbeddedSelectionAcrossRestart()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 2;
+    const fs::path album = tmp.path / "embedded";
+    const fs::path nested = album / "covers" / "front.png";
+    fs::create_directories(nested.parent_path());
+    const auto a = (album / "a.flac").string();
+    const auto b = (album / "b.flac").string();
+    const auto red = makeSolidPngBytes(180, 180, 210, 40, 20);
+    const auto blue = makeSolidPngBytes(180, 180, 20, 40, 210);
+    const auto green = makeSolidPngBytes(220, 220, 30, 160, 10);
+    writeFlacWithPicture(a, red, "image/png");
+    writeFlacWithPicture(b, blue, "image/png");
+    {
+        ArtworkStore store(cfg);
+        CHECK(resolveLocalSync(store, "", a, 128).contentId == sha256Hex(red));
+        CHECK(resolveLocalSync(store, "", b, 128).contentId == sha256Hex(blue));
+        CHECK(store.probeLocal("", a, 128).contentId == sha256Hex(red));
+        CHECK(store.probeLocal("", b, 128).contentId == sha256Hex(blue));
+        const auto nestedTime = fs::last_write_time(nested.parent_path());
+        writeFileBytes(nested, green);
+        fs::last_write_time(nested.parent_path(), nestedTime);
+        CHECK(!store.probeLocal("", a, 128).hit);
+        CHECK(!store.probeLocal("", b, 128).hit);
+        CHECK(resolveLocalSync(store, "", a, 128).contentId == sha256Hex(green));
+        CHECK(store.probeLocal("", b, 128).contentId == sha256Hex(green));
+        CHECK(fs::remove(nested));
+        CHECK(!store.probeLocal("", b, 128).hit);
+        CHECK(resolveLocalSync(store, "", b, 128).contentId == sha256Hex(blue));
+        CHECK(resolveLocalSync(store, "", a, 128).contentId == sha256Hex(red));
+    }
+    const auto originalTime = fs::last_write_time(a);
+    const auto replacement = album / "new.flac";
+    writeFlacWithPicture(replacement, blue, "image/png");
+    CHECK(fs::file_size(replacement) == fs::file_size(a));
+    fs::last_write_time(replacement, originalTime);
+    fs::rename(replacement, a);
+    {
+        ArtworkStore store(cfg);
+        CHECK(!store.probeLocal("", a, 128).hit);
+        CHECK(resolveLocalSync(store, "", a, 128).contentId == sha256Hex(blue));
+        CHECK(store.stats().decodeCount == 0);
+        CHECK(store.probeLocal("", a, 128).contentId == sha256Hex(blue));
+        writeFlacWithPicture(a, green, "image/png");
+        CHECK(!store.probeLocal("", a, 128).hit);
+        CHECK(resolveLocalSync(store, "", a, 128).contentId == sha256Hex(green));
+        CHECK(resolveLocalSync(store, "", b, 128).contentId == sha256Hex(blue));
+    }
+    const auto albumTime = fs::last_write_time(album);
+    writeFileBytes(album / "cover.png", red);
+    fs::last_write_time(album, albumTime);
+    ArtworkStore restarted(cfg);
+    CHECK(!restarted.probeLocal("", a, 128).hit);
+    CHECK(resolveLocalSync(restarted, "", a, 128).contentId == sha256Hex(red));
+    std::cout << "PASS testLocalEmbeddedSelectionAcrossRestart\n";
+}
+
 // 4. Folder-probe negative/positive caching & invalidation (dir mtime, file overwrite, subdir mtime).
 void testFolderProbeCacheAndInvalidation()
 {
@@ -522,6 +637,9 @@ void testExtensionAliasAndReconnectSurvival()
     CHECK(hitReconnect.contentId == expectedSha);
     CHECK(hitReconnect.path == ing.path);
     CHECK(store.stats().decodeCount == 1);
+    // A byte-cache hit cannot manufacture a public alias.
+    CHECK(lookupExtSync(store, "org.test.ytm", "", "other", expectedSha, 256).contentId == expectedSha);
+    CHECK(!store.probeExtension("org.test.ytm", "", "other", "", 256).hit);
     std::cout << "PASS testExtensionAliasAndReconnectSurvival\n";
 }
 
@@ -887,6 +1005,182 @@ void testWarmProbesBatchedTouchAndReconcile()
     std::cout << "PASS testWarmProbesBatchedTouchAndReconcile\n";
 }
 
+void testExtensionOwnershipAndSelection()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = tmp.path.string();
+    cfg.runStartupSweep = false;
+    ArtworkStore store(cfg);
+    const auto a = makeNoisyJpegBytes(512, 512, 11);
+    const auto b = makeNoisyJpegBytes(256, 256, 22);
+    const auto c = makeNoisyJpegBytes(64, 64, 33);
+    const auto high = ingestExtSync(store, "", "", "", a, sha256Hex(a), 512).contentId;
+    const auto mid = ingestExtSync(store, "", "", "", b, sha256Hex(b), 256).contentId;
+    const auto low = ingestExtSync(store, "", "", "", c, sha256Hex(c), 64).contentId;
+    CHECK(!high.empty() && !mid.empty() && !low.empty());
+
+    // With no explicit public declaration, a scoped transport stays scoped.
+    std::promise<ResolveResult> done;
+    store.ingestExtensionBytesAsync("fallback", "A", "private", a, high, 64, false, Priority::Viewport, false,
+                                    [&](ResolveResult r) { done.set_value(std::move(r)); }, "song");
+    CHECK(done.get_future().get().contentId == high);
+    CHECK(store.probeExtensionSubject("fallback", "A", "song", 64).contentId == high);
+    CHECK(!store.probeExtensionSubject("fallback", "", "song", 64).hit);
+    CHECK(!store.probeExtension("fallback", "", "private", "", 64).hit);
+
+    for (const bool publicFirst : {false, true}) {
+        const std::string ext = publicFirst ? "first" : "last";
+        const ExtensionRequest pub{ext, "", "track", "shared", {}};
+        const ExtensionRequest one{ext, "A", "track", "shared", {}};
+        const ExtensionRequest two{ext, "B", "track", "shared", {}};
+        if (publicFirst) store.publishExtension(pub, mid);
+        store.publishExtension(one, high);
+        store.publishExtension(two, low);
+        if (!publicFirst) {
+            CHECK(!store.selectExtension(pub, 64).probe.hit);
+            CHECK(!store.probeExtension(ext, "", "shared", "", 64).hit);
+            store.publishExtension(pub, mid);
+        }
+        CHECK(store.selectExtension(pub, 64).probe.contentId == mid);
+        CHECK(store.selectExtension(one, 64).probe.contentId == high);
+        CHECK(store.selectExtension(two, 64).probe.contentId == low);
+        CHECK(store.probeExtension(ext, "C", "shared", "", 64).contentId == mid);
+        CHECK(lookupExtSync(store, ext, "A", "shared", "", 64).contentId == high);
+        CHECK(lookupExtSync(store, ext, "C", "shared", "", 64).contentId == mid);
+        store.invalidateExtension(one, mid);
+        CHECK(store.selectExtension(one, 64).probe.contentId == high);
+        store.invalidateExtension(pub, mid);
+        CHECK(!store.probeExtension(ext, "C", "shared", "", 64).hit);
+        CHECK(store.selectExtension(two, 64).probe.contentId == low);
+    }
+
+    CHECK(ArtworkStore::extensionLookupJobKey("ext", "a|b", "c", "", 64)
+          != ArtworkStore::extensionLookupJobKey("ext", "a", "b|c", "", 64));
+    const ExtensionRequest direct{"ext", "", "", "new", {}};
+    store.publishExtension(direct, mid, 256);
+    for (const bool provisional : {true, false}) {
+        for (const bool withDigest : {true, false}) {
+            ExtensionRequest request{"ext", "", "song", "new", withDigest ? mid : std::string{}};
+            store.invalidateExtension(request, mid);
+            store.publishExtension(direct, mid, 256);
+            store.recordExtensionSubjectAlias("ext", "", "song", high, "old", provisional);
+            const auto selected = store.selectExtension(request, 256);
+            CHECK(!selected.fromSubject && selected.canBackfill && !selected.needsValidation);
+            CHECK(selected.probe.contentId == mid && !selected.probe.provisional);
+            CHECK(store.probeExtensionSubject("ext", "", "song", 256).contentId == high);
+            store.backfillExtension(request, selected);
+            CHECK(store.probeExtensionSubject("ext", "", "song", 256).contentId == mid);
+        }
+    }
+    ExtensionRequest rotated{"ext", "", "song", "unseen", {}};
+    auto selected = store.selectExtension(rotated, 256);
+    CHECK(selected.fromSubject && selected.probe.contentId == mid && !selected.needsValidation);
+    CHECK(!selected.canBackfill && selected.probe.sourceRef == "new");
+    CHECK(!store.probeExtension("ext", "", "unseen", "", 256).hit);
+    rotated.artworkRef = "new";
+    rotated.sha256Hex = std::string(64, 'a');
+    rotated.digestPx = 1200;
+    CHECK(!store.selectExtension(rotated, 256).needsValidation);
+    rotated.digestPx = 256;
+    selected = store.selectExtension(rotated, 256);
+    CHECK(selected.probe.contentId == mid && selected.needsValidation && !selected.canBackfill);
+    rotated.sha256Hex = high;
+    selected = store.selectExtension(rotated, 256);
+    CHECK(selected.probe.contentId == high && !selected.canBackfill);
+    store.backfillExtension(rotated, selected);
+    CHECK(store.probeExtensionSubject("ext", "", "song", 256).contentId == mid);
+
+    ExtensionRequest versioned{"ext", "A", "versioned", "cover", {}, false, 0, 5};
+    store.publishExtension(versioned, high, 512);
+    versioned.sourceVersion = 6;
+    CHECK(store.selectExtension(versioned, 256).needsValidation);
+    store.publishExtension(versioned, mid, 256);
+    versioned.sourceVersion = 5;
+    store.publishExtension(versioned, high, 512);
+    store.invalidateExtension(versioned, mid);
+    selected = store.selectExtension(versioned, 512, false, true);
+    CHECK(selected.probe.contentId == mid && selected.probe.sourceVersion == 6);
+    CHECK(!selected.needsValidation && selected.needsUpgrade);
+    CHECK(!store.selectExtension(versioned, 512).probe.hit);
+    versioned.sourceVersion = 6;
+    store.publishExtension(versioned, low, 64);
+    CHECK(store.probeExtension("ext", "A", "cover", "", 256).contentId == mid);
+    CHECK(store.selectExtension(versioned, 256).probe.contentId == mid);
+
+    ExtensionRequest poster{"ext", "", "poster", "temp", {}, true};
+    store.publishExtension(poster, high);
+    poster.provisional = false;
+    CHECK(store.selectExtension(poster, 256).needsValidation);
+    poster.artworkRef = "new";
+    selected = store.selectExtension(poster, 512, false, true);
+    CHECK(selected.probe.contentId == mid && selected.needsUpgrade && selected.canBackfill);
+    store.invalidateExtension(direct, mid);
+    store.backfillExtension(poster, selected);
+    CHECK(store.probeExtensionSubject("ext", "", "poster", 256).contentId == high);
+    store.publishExtension(poster, mid);
+    poster.provisional = true;
+    store.publishExtension(poster, high);
+    CHECK(store.probeExtension("ext", "", "new", "", 256).contentId == mid);
+    CHECK(store.probeExtensionSubject("ext", "", "poster", 256).contentId == mid);
+    std::cout << "PASS testExtensionOwnershipAndSelection\n";
+}
+
+void testIndexMaintenance()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = tmp.path.string();
+    const auto a = makeNoisyJpegBytes(256, 256, 41);
+    const auto id = sha256Hex(a);
+    {
+        ArtworkStore store(cfg);
+        store.waitForIdle();
+        CHECK(ingestExtSync(store, "ext", "", "live", a, id, 256, false, "song").contentId == id);
+        sqlite3 *db = nullptr;
+        CHECK(sqlite3_open_v2(store.dbPath().c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+        const std::string seed =
+            "INSERT INTO ext_subject_alias(extension_id,connection_id,subject_uri,content_id,updated_at) "
+            "VALUES ('ext','','unproven','" + id + "',1);"
+            "CREATE TEMP TABLE seq(n INTEGER);"
+            "WITH RECURSIVE c(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM c WHERE n<385) "
+            "INSERT INTO seq SELECT n FROM c;"
+            "INSERT INTO renditions SELECT printf('%064x',n),64,0,'missing/'||n,100,1,0,1,0 FROM seq;"
+            "INSERT INTO ext_ref_alias(extension_id,connection_id,artwork_ref,content_id,updated_at) "
+            "SELECT 'ext','acct','ref'||n,printf('%064x',n),1 FROM seq;"
+            "INSERT INTO ext_subject_alias(extension_id,connection_id,subject_uri,content_id,updated_at) "
+            "SELECT 'ext','acct','song'||n,printf('%064x',n),1 FROM seq;"
+            "INSERT INTO source_alias(source_key,mtime_ns,file_size,content_id,updated_at) "
+            "VALUES ('file:gone',1,1,'gone',1),('embedded:fresh',1,1,'',unixepoch()),('file:ok',1,1,'" + id + "',1);"
+            "INSERT INTO folder_probe VALUES ('gone',1,'','gone',1),('live',1,'','ok',1),('fresh',1,'','',unixepoch());";
+        CHECK(sqlite3_exec(db, seed.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+        CHECK(!store.probeExtensionSubject("ext", "", "unproven", 256).hit);
+        CHECK(!store.probeExtensionSubject("ext", "acct", "unproven", 256).hit);
+        sqlite3_close(db);
+    }
+    ArtworkStore store(cfg);
+    store.waitForIdle();
+    const auto stats = store.stats();
+    CHECK(stats.startupSweepDone && stats.sweepBatches >= 4);
+    CHECK(stats.staleRowsPurged == 385 && stats.staleAliasesPurged == 773);
+    CHECK(store.status().entryCount == 3);
+    CHECK(store.probeExtension("ext", "", "live", "", 256).contentId == id);
+    CHECK(store.probeExtensionSubject("ext", "", "song", 64).contentId == id);
+    sqlite3 *db = nullptr;
+    CHECK(sqlite3_open_v2(store.dbPath().c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
+    sqlite3_stmt *st = nullptr;
+    CHECK(sqlite3_prepare_v2(db, "SELECT (SELECT count(*) FROM ext_ref_alias),"
+                                  "(SELECT count(*) FROM ext_subject_alias),"
+                                  "(SELECT count(*) FROM source_alias),(SELECT count(*) FROM folder_probe)",
+                             -1, &st, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_step(st) == SQLITE_ROW);
+    CHECK(sqlite3_column_int(st, 0) == 1 && sqlite3_column_int(st, 1) == 1);
+    CHECK(sqlite3_column_int(st, 2) == 2 && sqlite3_column_int(st, 3) == 2);
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    std::cout << "PASS testIndexMaintenance\n";
+}
+
 // 10. Extension multi-size ingest never downgrades a higher-tier ext_ref_alias,
 //     and higher-tier ingest upgrades a lower-tier alias cleanly.
 void testExtensionMultiSizeAliasNoDowngrade()
@@ -979,12 +1273,9 @@ void testProbeByContentIdLowerTierFallback()
     CHECK(exactHit.tier == 256);
     CHECK(exactHit.path == ing.path);
 
-    // Public queue probe (empty connection_id) reuses an alias stored under a scoped connection,
-    // while another distinct non-empty connection does NOT inherit conn-fb's private alias.
-    const auto publicProbe = store.probeExtension("org.test.ext", "", "cover-256", "", 64);
-    CHECK(publicProbe.hit);
-    CHECK(publicProbe.contentId == sha);
-    CHECK(publicProbe.tier == 64);
+    // A private locator is invisible to a public or unrelated account request.
+    CHECK(!store.probeExtension("org.test.ext", "", "cover-256", "", 64).hit);
+    CHECK(lookupExtSync(store, "org.test.ext", "", "cover-256", "", 64).status != ResolveStatus::Ready);
     const auto otherConnProbe = store.probeExtension("org.test.ext", "conn-other", "cover-256", "", 64);
     CHECK(!otherConnProbe.hit);
 
@@ -1230,6 +1521,7 @@ void testAdditiveSubjectAliasMigration()
             "INSERT INTO renditions VALUES ('" + cid + "', 256, 0, '" + relPath + "', "
             + std::to_string(coverBytes.size()) + ", 1, 5284080, 1000, 1000);"
             "INSERT INTO ext_ref_alias VALUES ('org.test.mig', 'conn-mig', 'ref-mig', '" + cid + "', 1000);"
+            "INSERT INTO ext_ref_alias VALUES ('org.test.mig', '', 'ambiguous', '" + cid + "', 1000);"
             "INSERT INTO source_alias VALUES ('file:/mig/cover.jpg', 1234, 5678, '" + cid + "', 1000);"
             "INSERT INTO folder_probe VALUES ('/mig', 1234, '', '/mig/cover.jpg', 1000);";
         CHECK(sqlite3_exec(db, insertSql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
@@ -1249,10 +1541,12 @@ void testAdditiveSubjectAliasMigration()
     CHECK(byCid.hit && byCid.contentId == cid && byCid.tier == 256);
     const auto byExt = store.probeExtension("org.test.mig", "conn-mig", "ref-mig", "", 256);
     CHECK(byExt.hit && byExt.contentId == cid && byExt.tier == 256);
+    CHECK(!store.probeExtension("org.test.mig", "", "ambiguous", "", 256).hit);
+    CHECK(!store.probeExtension("org.test.mig", "other", "ambiguous", "", 256).hit);
     const auto byLocal = store.probeLocal("/mig", "", 256);
-    CHECK(byLocal.hit && byLocal.contentId == cid && byLocal.tier == 256);
+    CHECK(!byLocal.hit); // An absent source cannot authorize a cached rendition.
 
-    // Newly added ext_subject_alias works immediately and user_version bumped to 2.
+    // Newly added ext_subject_alias works immediately and user_version bumped to 3.
     store.recordExtensionSubjectAlias("org.test.mig", "", "muzaiten-ext:org.test.mig/migrated",
                                       cid, "ref-mig", false);
     const auto bySubj = store.probeExtensionSubject("org.test.mig", "", "muzaiten-ext:org.test.mig/migrated", 256);
@@ -1264,7 +1558,7 @@ void testAdditiveSubjectAliasMigration()
         sqlite3_stmt *st = nullptr;
         CHECK(sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &st, nullptr) == SQLITE_OK);
         CHECK(sqlite3_step(st) == SQLITE_ROW);
-        CHECK(sqlite3_column_int(st, 0) == 2);
+        CHECK(sqlite3_column_int(st, 0) == 3);
         sqlite3_finalize(st);
         sqlite3_close(db);
     }
@@ -1279,12 +1573,16 @@ int main()
     testCanonicalTiers();
     testSourceByteSha256Dedup();
     testMultiTierAndCodecInvariants();
+    testLocalSourceRevalidation();
+    testLocalEmbeddedSelectionAcrossRestart();
     testFolderProbeCacheAndInvalidation();
     testExtensionAliasAndReconnectSurvival();
     testOneDialBudgetLruAndOrphanSweep();
     testLegacyMigrationCleanup();
     testPriorityOrderingAndCancellation();
     testWarmProbesBatchedTouchAndReconcile();
+    testExtensionOwnershipAndSelection();
+    testIndexMaintenance();
     testExtensionMultiSizeAliasNoDowngrade();
     testProbeByContentIdLowerTierFallback();
     testExtensionSubjectAliasPrivacyAndReplacement();
