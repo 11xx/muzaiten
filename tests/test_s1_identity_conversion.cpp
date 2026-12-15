@@ -3330,6 +3330,24 @@ for raw in sys.stdin:
         QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM entity WHERE kind='recording'"), recCountBefore);
         QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM entity WHERE kind='listing'"), lstCountBefore);
         QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity"), obsCountBefore);
+
+        // The item key alone cannot select a listing on a different service.
+        runSql(dbFile, QStringLiteral(
+            "UPDATE ops_observation_identity SET service='youtube' "
+            "WHERE scope=0 AND service='youtube-music' AND opaque_key='%1' AND record_kind='listing'")
+            .arg(QString::fromStdString(keyAcct)));
+        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=0 "
+            "AND service='youtube' AND opaque_key='AcctReadV02' AND record_kind='listing'"), 1);
+        auto crossService = host.prepareExtensionTrackObservation(acctPlay);
+        QVERIFY(crossService.has_value());
+        domain::CoreResult<domain::CoreCommandOutcome> crossResult;
+        QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+            return IsolatedPair::submitSync(owner, this,
+                domain::CoreCommand{"admit-other-service", std::move(*crossService), {}}, &crossResult);
+        }));
+        QVERIFY(crossResult && crossResult->observation);
+        QVERIFY(crossResult->observation->listing.empty());
+        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM entity WHERE kind='listing'"), lstCountBefore);
     }
 
     void multipleConflictsInOneComponentReportEveryEndpoint()

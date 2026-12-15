@@ -666,33 +666,21 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
                     if (!omitListing && listingKey && listingKey->valid()) {
                         const auto publicLstCoord = ExtensionCatalogue::ObservationIdentity::publicCoordinate(
                             listingKey->ref, RecordKind::Listing);
+                        // Only the delivering service can supply the listing. A
+                        // recording can have the same item key on other services.
                         if (publicLstCoord.valid()) {
-                            if (auto foundPubLst = ObservationCoordinate(publicLstCoord).find(db)) {
-                                reusedListingId = std::move(*foundPubLst);
-                                reuseExistingListing = true;
-                            }
-                        }
-                        if (!reusedListingId) {
-                            Query linkedPub(db, R"(SELECT DISTINCT o.public_id FROM ops_observation_identity o
-                                JOIN identity li ON li.public_id=o.public_id
-                                JOIN link_key lk ON lk.from_rid=li.rid AND lk.relation='listing-of' AND lk.state=3
-                                JOIN identity ri ON ri.rid=lk.to_rid
-                                WHERE o.scope=0 AND o.item=?1 AND o.opaque_key=?2 AND o.record_kind='listing'
-                                  AND ri.public_id=?3)",
-                                listingKey->ref.item.toStdString(), listingKey->ref.key.toStdString(),
-                                *existingSubjectId);
-                            std::optional<std::string> uniquePubLst;
-                            bool ambiguous = false;
-                            while (linkedPub.next()) {
-                                if (uniquePubLst) {
-                                    ambiguous = true;
-                                    break;
+                            const ObservationCoordinate delivery(publicLstCoord);
+                            if (auto listing = delivery.find(db)) {
+                                const auto proof = inspectHeldPublicListing(
+                                    db, *listing, delivery.service, delivery.opaqueKey, budget);
+                                const auto group = readCanonical(db, AliasRelation::SameAs,
+                                    *existingSubjectId, GraphTrust{}, budget);
+                                if (proof.pair && proof.pair->canonicalRecording == group.canonical) {
+                                    reusedListingId = std::move(*listing);
+                                    reuseExistingListing = true;
+                                } else {
+                                    omitListing = true;
                                 }
-                                uniquePubLst = std::string(linkedPub.text(0));
-                            }
-                            if (uniquePubLst && !ambiguous) {
-                                reusedListingId = std::move(*uniquePubLst);
-                                reuseExistingListing = true;
                             }
                         }
                     }

@@ -4750,8 +4750,7 @@ void PlayerCore::serviceRoutingChanged(bool approvalsSettled)
             const auto &row = m_queue.at(i);
             if (row.localFile || !row.extensionListing || row.extensionListing->accountScoped
                 || !row.extensionListingError.isEmpty()) continue;
-            const auto &listing = *row.extensionListing;
-            const auto route = routing->routePublicListing(listing.service, listing.key);
+            const auto route = routing->routeTrack(row);
             if (route.uri.isEmpty() || route.uri == row.path) continue;
             if (row.queueOccurrenceId == m_currentTrack.queueOccurrenceId)
                 applyPublicListingRoute(m_currentTrack, route);
