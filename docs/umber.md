@@ -8,7 +8,12 @@ with Vulkan presentation and CPU rendering support. It talks to the headless
 
 The desktop builds as part of Muzaiten and links no Qt libraries. The source
 tree includes `gishur`, `umber` and `umber-shell` under `third_party/` with
-pinned `SOURCE` provenance and `SHA256SUMS` manifests. In addition to the
+pinned `SOURCE` provenance and `SHA256SUMS` manifests. The native
+[Glasswave component](../third_party/glasswave/SOURCE) includes
+compiled shaders, a light response table and the Sleeve V2 generator.
+Use `scripts/refresh-glasswave UI_STACK_RESEARCH_CHECKOUT FULL_COMMIT`
+to export it from a trusted revision. The export requires Python 3,
+Make and `glslangValidator` with SPIR-V validation support. In addition to the
 [shared build dependencies](../README.md#build), the desktop uses these
 system packages.
 
@@ -355,6 +360,59 @@ splitter grip 6
 scroll friction 10.0
 scroll stop 0.30
 ```
+
+## Fullscreen Now Playing
+
+Open **View > Now Playing** or press **F11** from Classic. A fullscreen
+window opens on the current display. The window manager controls final
+placement. Playback, volume and the queue belong to the same running
+player in both windows. Closing Now Playing leaves the music running.
+The **Now Playing** command in **Views** can be rebound in Keybindings.
+
+**Glasswave** moves three rows of glass fins slowly even in silence.
+Musical changes push the fins along a damped wave. Pausing lets that
+motion settle. The lens shows progress and follows the pointer during a
+seek. **Sleeve** puts the cover first and uses its colors in the background.
+Choose a name at the top or press **V**. The view and motion choice last
+until the desktop exits. Reduced motion follows the system setting until
+the first manual toggle.
+
+| Key | Action |
+| --- | --- |
+| **1**, **2**, **V** | Show Glasswave, show Sleeve, or switch views |
+| **M** | Toggle reduced motion |
+| **Space**, **P**, **N** | Play or pause, go to the previous track, go to the next track |
+| **Left**, **Right** | Seek five seconds |
+| **Down**, **Up** | Adjust volume by five percentage points |
+| **Tab**, **Shift+Tab**, **Enter** | Move focus and activate a control |
+| **Shift+Left**, **Shift+Right** | Move a focused upcoming track one place |
+| **Q** | Return to the Queue in Classic |
+| **Esc** | Cancel a drag, or return to Classic when idle |
+| **F11** | Leave Now Playing |
+
+Click the wave or drag along it to seek. In Sleeve, use the thin time bar.
+The time and volume controls preview a drag locally and commit on release.
+Click a cover below the controls to play that queue entry. Drag it onto
+another entry to reorder the queue. A track can appear more than once.
+Each card identifies one occurrence. If the queue changes during a drag,
+the old gesture is canceled. Up to five upcoming entries fit across the
+window and up to three fit in portrait mode. With shuffle on, **Queue**
+shows the stored order. The next shuffle draw can differ.
+
+**Like** appears when the active recording has an unambiguous editable
+preference. The heart follows the saved result. A stopped queue can be
+started with **Play queue**. With an empty queue, use **Open queue** and
+add music in Classic.
+
+The player requests artwork through Classic's existing artwork cache.
+While a cover is unavailable, Sleeve generates a deterministic illustration
+from the artist and album or track title. It stays local to the presentation
+and never becomes the recording's artwork. If the runtime supports audio
+analysis, a visible, moving Glasswave view requests summaries of the
+playing track. Hidden windows, Sleeve and reduced motion skip this work.
+Unsupported audio formats and runtimes without analysis leave the slow
+ambient motion available. The software renderer simplifies refraction
+and lighting and targets at most 60 frames per second.
 
 ## Interaction and desktop controls
 

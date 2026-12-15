@@ -147,6 +147,32 @@ tools/test-session fixture-build python3 -IB tests/check_ytm_release_activation.
   fixture-build --ytm-repo /path/to/muzaiten-ytm --ytm-bin /path/to/release/muzaiten-ytm
 ```
 
+### Fullscreen playback and artwork
+
+Build the desktop and the audio fixtures with `make build BUILD_TESTING=ON`.
+The following checks use synthetic data and silent playback. The desktop
+test opens the launcher in Xvfb. It requires xauth, xdotool and FFmpeg.
+Add `--backend vulkan` when a Vulkan driver is available in the test session.
+
+```sh
+tools/test-session build ctest --test-dir build --output-on-failure \
+  -R '^(test_playback_analysis|test_gstreamer_playback|test_runtime_ipc_v2)$'
+bash tests/check_umber_access.sh
+tools/test-session build python3 -IBu tests/check_now_playing.py build
+tools/test-session build python3 -IBu tests/check_now_playing.py build --core
+```
+
+The desktop exercise opens Now Playing from the View menu and with F11.
+It checks empty and stopped queues, both layouts, an audio frame matched
+to the active occurrence and play instance, scrubbing, volume, canceled
+and committed moves, keyboard reordering, duplicate titles and restoration
+of Classic. The Core variant reads back the saved Like after navigation.
+For held-drag evidence, create a writable output directory and pass it to
+both `tools/test-session` in place of its first `build` argument and
+`--capture` after the script arguments. Capture requires ImageMagick.
+These checks omit physical audio output, live service accounts and
+compositor-specific presentation timing.
+
 ### Desktop startup
 
 Use a test-enabled build for the launcher, storage, desktop control and startup checks.
