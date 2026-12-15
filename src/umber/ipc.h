@@ -741,6 +741,8 @@ typedef struct mzt_ext_info {
     bool update_available;
     bool auto_update;
     bool auto_update_eligible;
+    bool has_settings;
+    bool has_settings_known;
     char (*granted)[64];
     int granted_count;
     int granted_cap;
@@ -869,6 +871,72 @@ typedef struct mzt_ext_vault_state {
     bool exists;
     char description[256];
 } mzt_ext_vault_state;
+
+enum {
+    MZT_EXT_SETTINGS_MAX_FIELDS = 24,
+    MZT_EXT_SETTINGS_KEY_MAX = 48,
+    MZT_EXT_SETTINGS_LABEL_MAX = 80,
+    MZT_EXT_SETTINGS_DESC_MAX = 240,
+    MZT_EXT_SETTINGS_MAX_OPTIONS = 24,
+    MZT_EXT_SETTINGS_OPT_ID_MAX = 64,
+    MZT_EXT_SETTINGS_TEXT_MAX = 256,
+};
+
+typedef enum mzt_ext_setting_type {
+    MZT_EXT_SETTING_BOOL = 0,
+    MZT_EXT_SETTING_CHOICE,
+    MZT_EXT_SETTING_INT,
+    MZT_EXT_SETTING_TEXT,
+} mzt_ext_setting_type;
+
+typedef struct mzt_ext_setting_option {
+    char id[MZT_EXT_SETTINGS_OPT_ID_MAX + 1];
+    char label[MZT_EXT_SETTINGS_LABEL_MAX + 1];
+} mzt_ext_setting_option;
+
+typedef struct mzt_ext_setting_field {
+    char key[MZT_EXT_SETTINGS_KEY_MAX + 1];
+    mzt_ext_setting_type type;
+    char label[MZT_EXT_SETTINGS_LABEL_MAX + 1];
+    char description[MZT_EXT_SETTINGS_DESC_MAX + 1];
+    bool default_bool;
+    int64_t default_int;
+    char default_str[MZT_EXT_SETTINGS_TEXT_MAX + 1];
+    mzt_ext_setting_option options[MZT_EXT_SETTINGS_MAX_OPTIONS];
+    int option_count;
+    bool has_min;
+    int64_t min_val;
+    bool has_max;
+    int64_t max_val;
+    bool has_step;
+    int64_t step_val;
+    bool has_max_length;
+    int max_length;
+} mzt_ext_setting_field;
+
+typedef struct mzt_ext_setting_value {
+    mzt_ext_setting_type type;
+    bool b;
+    int64_t i;
+    char s[MZT_EXT_SETTINGS_TEXT_MAX + 1];
+} mzt_ext_setting_value;
+
+typedef struct mzt_ext_settings_state {
+    char extension_id[96];
+    uint64_t serial;
+    bool loading;
+    bool saving;
+    bool loaded;
+    bool from_write;
+    bool last_was_reset;
+    bool has_error;
+    bool unsupported;
+    bool restart_required;
+    char error[256];
+    mzt_ext_setting_field fields[MZT_EXT_SETTINGS_MAX_FIELDS];
+    mzt_ext_setting_value values[MZT_EXT_SETTINGS_MAX_FIELDS];
+    int field_count;
+} mzt_ext_settings_state;
 
 typedef struct mzt_diag_client {
     char client_id[96];
@@ -1408,6 +1476,7 @@ typedef struct mzt_ipc_state {
     uint64_t ext_manager_notice_rev;
     mzt_ext_vault_state ext_vault;
     mzt_ext_signin_state ext_signin;
+    mzt_ext_settings_state ext_settings;
 
     char ext_active_id[96];
     char ext_route_id[96];
@@ -1987,6 +2056,20 @@ bool mzt_ipc_ext_vault_status(mzt_ipc *c);
 bool mzt_ipc_ext_vault_select_backend(mzt_ipc *c, const char *backend);
 bool mzt_ipc_ext_vault_open(mzt_ipc *c, bool create, const char *passphrase);
 bool mzt_ipc_ext_vault_lock(mzt_ipc *c);
+
+bool mzt_ipc_ext_settings_get(mzt_ipc *c, const char *extension_id);
+bool mzt_ipc_ext_settings_set(mzt_ipc *c, const char *extension_id,
+                              const char *const *keys,
+                              const mzt_ext_setting_value *values, int count);
+bool mzt_ipc_ext_settings_reset(mzt_ipc *c, const char *extension_id);
+void mzt_ipc_ext_settings_clear(mzt_ipc *c);
+
+bool mzt_ext_settings_key_valid(const char *key);
+int mzt_ext_settings_find_choice(const mzt_ext_setting_field *f, const char *id);
+bool mzt_ext_settings_validate_int_str(const mzt_ext_setting_field *f, const char *raw,
+                                       int64_t *out_val, char *err_buf, size_t err_cap);
+bool mzt_ext_settings_validate_text(const mzt_ext_setting_field *f, const char *raw,
+                                    char *err_buf, size_t err_cap);
 
 /* Looks up a queue track by global queue index from the currently cached slice. */
 const mzt_track *mzt_ipc_queue_item_at(const mzt_ipc_state *st, int global_index);
