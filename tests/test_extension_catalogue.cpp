@@ -18228,6 +18228,9 @@ for raw in sys.stdin:
                 rows.emplace_back(recKind, md::encodeNamed(recKind, body), &transform.memory);
             };
             emitRows(add);
+            // Public pair fixtures assemble each coordinate together. Emit
+            // MZT record classes in wire order while preserving occurrence order.
+            std::ranges::stable_sort(rows, {}, &md::TransformRecord::kind);
             auto header = md::object();
             md::setMember(header, "format", md::stringValue("mzt"));
             md::setMember(header, "version", md::Value{std::uint64_t{1}});
