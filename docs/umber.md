@@ -517,8 +517,12 @@ confirmation. Catalogue pages indicate when the client uses standard details.
 
 In **Extensions Manager > Manage**, choose **Grant capabilities...** to approve
 an available optional capability, **Run action...** to invoke an extension's
-declared action, or **Copy credentials...** to copy an active account's registered
-credentials between storage backends.
+declared action, **Copy credentials...** to copy an active account's registered
+credentials between storage backends, or **Preferences...** (also available as
+the **Preferences** button in the detail action bar for extensions that declare
+preferences) to edit extension-global `bool`, `choice`, `int`, and `text`
+preferences with inline validation, **Save**, **Reset to defaults**, and helper
+restart notices. See [Extension preferences](extensions.md#extension-preferences).
 
 ## Library and queue workflows
 
@@ -985,7 +989,7 @@ for the visible items.
 | History & scrobblers | `history-list`, `history-stats`, `history-scrobble-selected`, `history-forget-behavior`, `scrobblers-status`, `scrobblers-set-offline`, `scrobbler-remove`, `scrobbler-retry-pending`, `scrobbler-clear-backlog` |
 | Legacy settings export | `ui-legacy-settings-export` (read-only snapshot of Qt `state.sqlite` keybind and view settings for one-time client migration) |
 | Ratings & track flags | `rate-album`, `track-flags-get`, `track-flags-set` (alongside `rate` and track preferences) |
-| Extensions catalogue, sign-in & vault | `extension-catalogue-open`, `extension-catalogue-browse`, `extension-catalogue-search`, `extension-catalogue-detail`, `extension-catalogue-close`, `extension-catalogue-action`, `extension-catalogue-direct-action`, `extension-accounts-list`, `extension-account-switch`, `extension-signin-begin`, `extension-signin-view`, `extension-signin-answer`, `extension-signin-launch`, `extension-signin-cancel`, `extension-vault-status`, `extension-vault-select-backend`, `extension-vault-open`, `extension-vault-lock` |
+| Extensions catalogue, sign-in, vault & preferences | `extension-catalogue-open`, `extension-catalogue-browse`, `extension-catalogue-search`, `extension-catalogue-detail`, `extension-catalogue-close`, `extension-catalogue-action`, `extension-catalogue-direct-action`, `extension-accounts-list`, `extension-account-switch`, `extension-signin-begin`, `extension-signin-view`, `extension-signin-answer`, `extension-signin-launch`, `extension-signin-cancel`, `extension-vault-status`, `extension-vault-select-backend`, `extension-vault-open`, `extension-vault-lock`, `extension-settings-get`, `extension-settings-set` |
 | Radio | `extension-radio-start`, `radio-status`, `radio-toggle`, `radio-refresh`, `radio-config-set` |
 
 `history-list` returns each play's `locally_recorded` flag, time, track

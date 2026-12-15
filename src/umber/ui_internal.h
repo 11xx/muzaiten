@@ -412,7 +412,24 @@ typedef enum mzt_ext_mgr_hit_kind {
     MZT_MGR_HIT_REPORT_DISCARD,
     MZT_MGR_HIT_REPORT_CANCEL,
     MZT_MGR_HIT_REPORT_CONFIRM,
+    MZT_MGR_HIT_EXT_PREFS_OPEN,
+    MZT_MGR_HIT_PREF_BACK,
+    MZT_MGR_HIT_PREF_SAVE,
+    MZT_MGR_HIT_PREF_RESET,
+    MZT_MGR_HIT_PREF_BOOL,
+    MZT_MGR_HIT_PREF_CHOICE,
+    MZT_MGR_HIT_PREF_CHOICE_ITEM,
+    MZT_MGR_HIT_PREF_INT_DEC,
+    MZT_MGR_HIT_PREF_INT_INC,
+    MZT_MGR_HIT_PREF_TEXT,
 } mzt_ext_mgr_hit_kind;
+
+typedef struct mzt_ext_pref_draft_val {
+    bool b;
+    int choice_idx;
+    char text[512];
+    char err[160];
+} mzt_ext_pref_draft_val;
 
 typedef struct mzt_ext_mgr_hit {
     char report_target[65];
@@ -1865,6 +1882,29 @@ struct mzt_ui {
     double ext_mgr_detail_max_scroll;
     mzt_smooth_scroller ext_mgr_detail_smooth;
     mzt_overlay_scrollbar ext_mgr_detail_sb;
+    bool ext_mgr_prefs_open;
+    bool ext_mgr_prefs_dirty;
+    char ext_mgr_prefs_ext_id[96];
+    uint64_t ext_mgr_prefs_synced_serial;
+    int ext_mgr_prefs_field_count;
+    mzt_ext_pref_draft_val ext_mgr_prefs_draft[MZT_EXT_SETTINGS_MAX_FIELDS];
+    int ext_mgr_prefs_focus_field;
+    p6_text_input ext_prefs_input;
+    gishur_box last_ext_prefs_text_box;
+    int ext_mgr_prefs_choice_open;
+    gishur_box ext_mgr_prefs_choice_anchor;
+    gishur_box ext_mgr_prefs_choice_rect;
+    double ext_mgr_prefs_choice_scroll_y;
+    double ext_mgr_prefs_choice_max_scroll;
+    char ext_mgr_prefs_notice[256];
+    bool ext_mgr_prefs_notice_is_error;
+    double ext_mgr_prefs_scroll_y;
+    double ext_mgr_prefs_max_scroll;
+    mzt_smooth_scroller ext_mgr_prefs_smooth;
+    mzt_overlay_scrollbar ext_mgr_prefs_sb;
+    char live_ext_settings_id[96];
+    uint64_t live_ext_settings_conn;
+    uint64_t live_seen_ext_settings_rev;
     p6_text_input ext_install_input;
     gishur_box last_ext_install_text_box;
     p6_text_input ext_signin_text_input;
@@ -2543,6 +2583,11 @@ void mzt_popup_scroll_reset(mzt_ui *ui, mzt_popup_scroll_id id);
 const mzt_popup_rect *mzt_popup_scroll_viewport(const mzt_ui *ui, mzt_popup_scroll_id id);
 void mzt_ext_carousel_scroll_by(mzt_ui *ui, int sec_idx, double delta_px, bool immediate, double now_ms);
 void mzt_ext_page_input(mzt_ui *ui, mzt_ipc *ipc, int section, double delta, bool manual);
+bool mzt_ext_mgr_has_declared_prefs(const mzt_ipc_state *st, const mzt_ext_info *sel);
+void mzt_ext_mgr_prefs_reset_ui(mzt_ui *ui);
+void mzt_ext_mgr_prefs_sync_draft(mzt_ui *ui, const mzt_ipc_state *st);
+bool mzt_ext_mgr_prefs_validate_field(mzt_ui *ui, const mzt_ipc_state *st, int idx);
+void mzt_ext_mgr_prefs_recompute_dirty(mzt_ui *ui, const mzt_ipc_state *st);
 void mzt_ext_page_layout(mzt_ui *ui, const mzt_ipc_state *st, const gishur_box *viewport);
 void mzt_ext_page_sync(mzt_ui *ui, mzt_ipc *ipc);
 void mzt_ext_cache_layout(mzt_ui *ui, const mzt_ipc_state *st);

@@ -1220,6 +1220,7 @@ void mzt_blur_all_text_inputs(mzt_ui *ui) {
     p6_text_input_set_focused(&ui->ext_search_input, false, 0ULL);
     p6_text_input_set_focused(&ui->ext_install_input, false, 0ULL);
     p6_text_input_set_focused(&ui->ext_signin_text_input, false, 0ULL);
+    p6_text_input_set_focused(&ui->ext_prefs_input, false, 0ULL);
     p6_text_input_set_focused(&ui->filter_artists_input, false, 0ULL);
     p6_text_input_set_focused(&ui->filter_albums_input, false, 0ULL);
     p6_text_input_set_focused(&ui->filter_tracks_input, false, 0ULL);
@@ -1237,7 +1238,7 @@ void mzt_blur_all_text_inputs(mzt_ui *ui) {
 p6_text_input *mzt_active_text_input(mzt_ui *ui, uint32_t *out_style_id, gishur_box *out_text_box) {
     if (ui == NULL) return NULL;
     if (ui->active_sheet == MZT_SHEET_AUTH) {
-        if (ui->ext_mgr_manage_open || ui->ext_mgr_storage_open) return NULL;
+        if (ui->ext_mgr_manage_open || ui->ext_mgr_storage_open || ui->ext_mgr_prefs_choice_open >= 0) return NULL;
         if (ui->ext_mgr_install_open && ui->ext_install_input.focused) {
             if (out_style_id != NULL) *out_style_id = STYLE_SMALL;
             if (out_text_box != NULL) *out_text_box = ui->last_ext_install_text_box;
@@ -1247,6 +1248,11 @@ p6_text_input *mzt_active_text_input(mzt_ui *ui, uint32_t *out_style_id, gishur_
             if (out_style_id != NULL) *out_style_id = STYLE_SMALL;
             if (out_text_box != NULL) *out_text_box = ui->last_ext_signin_text_box;
             return &ui->ext_signin_text_input;
+        }
+        if (ui->ext_mgr_prefs_open && ui->ext_mgr_prefs_focus_field >= 0 && ui->ext_prefs_input.focused) {
+            if (out_style_id != NULL) *out_style_id = STYLE_SMALL;
+            if (out_text_box != NULL) *out_text_box = ui->last_ext_prefs_text_box;
+            return &ui->ext_prefs_input;
         }
         return NULL;
     }
@@ -2527,6 +2533,9 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
     mzt_smooth_init(&ui->ext_smooth);
     mzt_smooth_init(&ui->ext_mgr_list_smooth);
     mzt_smooth_init(&ui->ext_mgr_detail_smooth);
+    mzt_smooth_init(&ui->ext_mgr_prefs_smooth);
+    ui->ext_mgr_prefs_focus_field = -1;
+    ui->ext_mgr_prefs_choice_open = -1;
     mzt_smooth_init(&ui->add_pl_smooth);
     mzt_smooth_init(&ui->diff_modal_smooth);
     mzt_smooth_init(&ui->files_root_smooth);
@@ -2537,6 +2546,7 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
     p6_text_input_init(&ui->ext_search_input);
     p6_text_input_init(&ui->ext_install_input);
     p6_text_input_init(&ui->ext_signin_text_input);
+    p6_text_input_init(&ui->ext_prefs_input);
     p6_text_input_init(&ui->filter_artists_input);
     p6_text_input_init(&ui->filter_albums_input);
     p6_text_input_init(&ui->filter_tracks_input);
@@ -2675,6 +2685,7 @@ void mzt_ui_destroy(mzt_ui *ui) {
     mzt_smooth_deinit(&ui->ext_smooth);
     mzt_smooth_deinit(&ui->ext_mgr_list_smooth);
     mzt_smooth_deinit(&ui->ext_mgr_detail_smooth);
+    mzt_smooth_deinit(&ui->ext_mgr_prefs_smooth);
     mzt_smooth_deinit(&ui->add_pl_smooth);
     mzt_smooth_deinit(&ui->diff_modal_smooth);
     mzt_smooth_deinit(&ui->files_root_smooth);
@@ -2689,6 +2700,7 @@ void mzt_ui_destroy(mzt_ui *ui) {
     p6_text_input_destroy(&ui->ext_search_input);
     p6_text_input_destroy(&ui->ext_install_input);
     p6_text_input_destroy(&ui->ext_signin_text_input);
+    p6_text_input_destroy(&ui->ext_prefs_input);
     p6_text_input_destroy(&ui->filter_artists_input);
     p6_text_input_destroy(&ui->filter_albums_input);
     p6_text_input_destroy(&ui->filter_tracks_input);
@@ -3603,6 +3615,8 @@ bool mzt_ui_tick(mzt_ui *ui, double now_ms) {
                             ui->ext_mgr_list_max_scroll, now_ms)) dirty = true;
         if (mzt_smooth_tick(&ui->ext_mgr_detail_smooth, &ui->ext_mgr_detail_scroll_y,
                             ui->ext_mgr_detail_max_scroll, now_ms)) dirty = true;
+        if (mzt_smooth_tick(&ui->ext_mgr_prefs_smooth, &ui->ext_mgr_prefs_scroll_y,
+                            ui->ext_mgr_prefs_max_scroll, now_ms)) dirty = true;
     }
     if (ui->active_modal == MZT_MODAL_ADD_TO_PLAYLIST &&
         mzt_smooth_tick(&ui->add_pl_smooth, &ui->add_pl_scroll_y, ui->add_pl_max_scroll, now_ms)) dirty = true;
@@ -3689,7 +3703,8 @@ bool mzt_ui_needs_continuous_frames(const mzt_ui *ui) {
         return true;
     }
     if (ui->active_sheet == MZT_SHEET_AUTH &&
-        (ush_scroll_is_active(ui->ext_mgr_list_smooth.core) || ush_scroll_is_active(ui->ext_mgr_detail_smooth.core))) {
+        (ush_scroll_is_active(ui->ext_mgr_list_smooth.core) || ush_scroll_is_active(ui->ext_mgr_detail_smooth.core) ||
+         ush_scroll_is_active(ui->ext_mgr_prefs_smooth.core))) {
         return true;
     }
     for (int i = 0; i < MZT_POPUP_SCROLL_COUNT; ++i) {
@@ -3703,7 +3718,7 @@ bool mzt_ui_needs_continuous_frames(const mzt_ui *ui) {
         ui->list_sb.dragging || ui->facet_sb.dragging || ui->album_sb.dragging ||
         ui->rs_queue_sb.dragging || ui->pl_sb_sb.dragging || ui->ext_sb.dragging ||
         ui->add_pl_sb.dragging || ui->diff_modal_sb.dragging ||
-        ui->ext_mgr_list_sb.dragging || ui->ext_mgr_detail_sb.dragging ||
+        ui->ext_mgr_list_sb.dragging || ui->ext_mgr_detail_sb.dragging || ui->ext_mgr_prefs_sb.dragging ||
         ui->dlg.sb.dragging || ui->dlg.combo.sb.dragging) {
         return true;
     }
@@ -7595,6 +7610,36 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
             ui->live_ext_signin_poll_ms = now_ms;
             (void)mzt_ipc_ext_signin_view(ipc, st->ext_signin.extension_id, st->ext_signin.owner);
         }
+        if (st->extensions_loaded && st->extension_count > 0U) {
+            int sel_idx = ui->ext_mgr_selected;
+            if (sel_idx < 0 || (size_t)sel_idx >= st->extension_count) sel_idx = 0;
+            const mzt_ext_info *sel = &st->extensions[sel_idx];
+            if (sel->id[0] != '\0') {
+                if (sel->has_settings_known && !sel->has_settings) {
+                    if (st->ext_settings.extension_id[0] != '\0' || ui->live_ext_settings_id[0] != '\0') {
+                        mzt_ipc_ext_settings_clear(ipc);
+                        ui->live_ext_settings_id[0] = '\0';
+                        mzt_ext_mgr_prefs_reset_ui(ui);
+                    }
+                } else {
+                    bool ext_changed = strcmp(ui->live_ext_settings_id, sel->id) != 0;
+                    bool conn_changed = ui->live_ext_settings_conn != st->connection_generation;
+                    bool rev_changed = ui->live_seen_ext_settings_rev != st->extensions_push_rev &&
+                                       (!ui->ext_mgr_prefs_open || !ui->ext_mgr_prefs_dirty);
+                    if (ext_changed || conn_changed || rev_changed) {
+                        cat_copy(ui->live_ext_settings_id, sizeof(ui->live_ext_settings_id), sel->id);
+                        ui->live_ext_settings_conn = st->connection_generation;
+                        ui->live_seen_ext_settings_rev = st->extensions_push_rev;
+                        if (ext_changed) mzt_ext_mgr_prefs_reset_ui(ui);
+                        (void)mzt_ipc_ext_settings_get(ipc, sel->id);
+                    }
+                }
+            }
+        } else if (ui->live_ext_settings_id[0] != '\0') {
+            ui->live_ext_settings_id[0] = '\0';
+            mzt_ipc_ext_settings_clear(ipc);
+            mzt_ext_mgr_prefs_reset_ui(ui);
+        }
     }
     if (ui->view == MZT_VIEW_EXTENSIONS) {
         if (!st->ext_route_open && !st->ext_loading && ui->live_ext_opened_id[0] != '\0') {
@@ -7751,7 +7796,8 @@ static size_t overlay_layers(const mzt_ui *ui, ush_overlay_layer layers[24]) {
     LAYER(ui->active_sheet != MZT_SHEET_NONE, MZT_OVERLAY_SHEET_BASE + ui->active_sheet, USH_OVERLAY_MODAL, sheet)
     LAYER(ui->active_sheet == MZT_SHEET_SETTINGS && (ui->repeat_select.expanded || ui->shuffle_select.expanded),
           MZT_OVERLAY_SETTINGS_COMBO, USH_OVERLAY_POPOVER, sheet_combo)
-    LAYER(ui->active_sheet == MZT_SHEET_AUTH && (ui->ext_mgr_manage_open || ui->ext_mgr_storage_open),
+    LAYER(ui->active_sheet == MZT_SHEET_AUTH &&
+          (ui->ext_mgr_manage_open || ui->ext_mgr_storage_open || ui->ext_mgr_prefs_choice_open >= 0),
           MZT_OVERLAY_EXT_MANAGER_MENU, USH_OVERLAY_MENU, empty)
 #undef LAYER
 
@@ -7866,6 +7912,7 @@ void mzt_ui_cancel_modal_sb_drags(mzt_ui *ui) {
     mzt_smooth_cancel(&ui->diff_modal_smooth);
     mzt_smooth_cancel(&ui->ext_mgr_list_smooth);
     mzt_smooth_cancel(&ui->ext_mgr_detail_smooth);
+    mzt_smooth_cancel(&ui->ext_mgr_prefs_smooth);
     for (int i = 0; i < 2; ++i) mzt_smooth_cancel(&ui->history_modal.tabs[i].smooth);
     mzt_overlay_scrollbar *sbs[] = {
         &ui->add_pl_sb,
@@ -7874,6 +7921,7 @@ void mzt_ui_cancel_modal_sb_drags(mzt_ui *ui) {
         &ui->dlg.combo.sb,
         &ui->ext_mgr_list_sb,
         &ui->ext_mgr_detail_sb,
+        &ui->ext_mgr_prefs_sb,
         &ui->history_modal.tabs[0].sb,
         &ui->history_modal.tabs[1].sb,
     };
@@ -8033,6 +8081,7 @@ void mzt_ui_set_portal_appearance(mzt_ui *ui, const ush_portal_appearance *appea
         mzt_smooth_scroller *scrollers[] = {
             &ui->list_smooth, &ui->facet_smooth, &ui->album_smooth, &ui->rs_queue_smooth,
             &ui->pl_sb_smooth, &ui->ext_smooth, &ui->ext_mgr_list_smooth, &ui->ext_mgr_detail_smooth,
+            &ui->ext_mgr_prefs_smooth,
             &ui->add_pl_smooth, &ui->diff_modal_smooth, &ui->files_root_smooth,
             &ui->dlg.smooth, &ui->dlg.combo.smooth,
             &ui->history_view.tabs[0].smooth, &ui->history_view.tabs[1].smooth,
@@ -8244,7 +8293,7 @@ void mzt_sync_text_input_mode(mzt_ui *ui, SDL_Window *win) {
     uint32_t active_style = STYLE_SMALL;
     p6_text_input *active_ti = NULL;
     if (ui->active_sheet == MZT_SHEET_AUTH && !ui->ext_mgr_manage_open && !ui->ext_mgr_storage_open &&
-        ui->auth_password.focused) {
+        ui->ext_mgr_prefs_choice_open < 0 && ui->auth_password.focused) {
         need_text = true;
     } else if (mzt_dialogs_has_password_focus(ui)) {
         need_text = true;
@@ -8376,6 +8425,8 @@ void mzt_ui_set_sheet(mzt_ui *ui, mzt_sheet sheet, SDL_Window *win) {
         ui->ext_mgr_popup_hover = -1;
         ui->live_ext_vault_requested = false;
         ui->live_ext_list_requested = false;
+        ui->live_ext_settings_id[0] = '\0';
+        mzt_ext_mgr_prefs_reset_ui(ui);
         mzt_sync_text_input_mode(ui, win);
     } else {
         ui->ext_mgr_manage_open = false;
@@ -8384,7 +8435,172 @@ void mzt_ui_set_sheet(mzt_ui *ui, mzt_sheet sheet, SDL_Window *win) {
         p6_text_input_set_focused(&ui->ext_install_input, false, 0ULL);
         p6_text_input_reset(&ui->ext_install_input);
         ui->ext_mgr_vault_expanded = false;
+        ui->live_ext_settings_id[0] = '\0';
+        mzt_ext_mgr_prefs_reset_ui(ui);
         mzt_sync_text_input_mode(ui, win);
+    }
+}
+
+bool mzt_ext_mgr_has_declared_prefs(const mzt_ipc_state *st, const mzt_ext_info *sel) {
+    if (st == NULL || sel == NULL || sel->id[0] == '\0') return false;
+    if (!st->ext_settings.loaded) return false;
+    if (strcmp(st->ext_settings.extension_id, sel->id) != 0) return false;
+    return st->ext_settings.field_count > 0;
+}
+
+void mzt_ext_mgr_prefs_reset_ui(mzt_ui *ui) {
+    if (ui == NULL) return;
+    ui->ext_mgr_prefs_open = false;
+    ui->ext_mgr_prefs_dirty = false;
+    ui->ext_mgr_prefs_ext_id[0] = '\0';
+    ui->ext_mgr_prefs_synced_serial = 0ULL;
+    ui->ext_mgr_prefs_field_count = 0;
+    ui->ext_mgr_prefs_focus_field = -1;
+    ui->ext_mgr_prefs_choice_open = -1;
+    ui->ext_mgr_prefs_choice_scroll_y = 0.0;
+    ui->ext_mgr_prefs_choice_max_scroll = 0.0;
+    ui->ext_mgr_prefs_notice[0] = '\0';
+    ui->ext_mgr_prefs_notice_is_error = false;
+    ui->ext_mgr_prefs_scroll_y = 0.0;
+    ui->ext_mgr_prefs_max_scroll = 0.0;
+    mzt_smooth_cancel(&ui->ext_mgr_prefs_smooth);
+    p6_text_input_set_focused(&ui->ext_prefs_input, false, 0ULL);
+    p6_text_input_reset(&ui->ext_prefs_input);
+}
+
+bool mzt_ext_mgr_prefs_validate_field(mzt_ui *ui, const mzt_ipc_state *st, int idx) {
+    if (ui == NULL || st == NULL || idx < 0 || idx >= st->ext_settings.field_count ||
+        idx >= ui->ext_mgr_prefs_field_count) {
+        return false;
+    }
+    const mzt_ext_setting_field *f = &st->ext_settings.fields[idx];
+    mzt_ext_pref_draft_val *dv = &ui->ext_mgr_prefs_draft[idx];
+    dv->err[0] = '\0';
+    if (f->type == MZT_EXT_SETTING_BOOL) return true;
+    if (f->type == MZT_EXT_SETTING_CHOICE) {
+        if (dv->choice_idx < 0 || dv->choice_idx >= f->option_count) {
+            cat_copy(dv->err, sizeof(dv->err), "Select a valid option.");
+            return false;
+        }
+        return true;
+    }
+    if (f->type == MZT_EXT_SETTING_INT) {
+        return mzt_ext_settings_validate_int_str(f, dv->text, NULL, dv->err, sizeof(dv->err));
+    }
+    if (f->type == MZT_EXT_SETTING_TEXT) {
+        return mzt_ext_settings_validate_text(f, dv->text, dv->err, sizeof(dv->err));
+    }
+    cat_copy(dv->err, sizeof(dv->err), "Unsupported preference type.");
+    return false;
+}
+
+void mzt_ext_mgr_prefs_recompute_dirty(mzt_ui *ui, const mzt_ipc_state *st) {
+    if (ui == NULL || st == NULL || !st->ext_settings.loaded ||
+        strcmp(st->ext_settings.extension_id, ui->ext_mgr_prefs_ext_id) != 0 ||
+        st->ext_settings.field_count != ui->ext_mgr_prefs_field_count) {
+        if (ui != NULL) ui->ext_mgr_prefs_dirty = false;
+        return;
+    }
+    bool dirty = false;
+    for (int i = 0; i < st->ext_settings.field_count; ++i) {
+        const mzt_ext_setting_field *f = &st->ext_settings.fields[i];
+        const mzt_ext_setting_value *sv = &st->ext_settings.values[i];
+        const mzt_ext_pref_draft_val *dv = &ui->ext_mgr_prefs_draft[i];
+        if (f->type == MZT_EXT_SETTING_BOOL) {
+            if (dv->b != sv->b) { dirty = true; break; }
+        } else if (f->type == MZT_EXT_SETTING_CHOICE) {
+            int cur = mzt_ext_settings_find_choice(f, sv->s);
+            if (dv->choice_idx != cur) { dirty = true; break; }
+        } else if (f->type == MZT_EXT_SETTING_INT) {
+            int64_t parsed = 0;
+            if (!mzt_ext_settings_validate_int_str(f, dv->text, &parsed, NULL, 0U) || parsed != sv->i) {
+                dirty = true; break;
+            }
+        } else if (f->type == MZT_EXT_SETTING_TEXT) {
+            if (strcmp(dv->text, sv->s) != 0) { dirty = true; break; }
+        }
+    }
+    ui->ext_mgr_prefs_dirty = dirty;
+}
+
+void mzt_ext_mgr_prefs_sync_draft(mzt_ui *ui, const mzt_ipc_state *st) {
+    if (ui == NULL) return;
+    if (st == NULL || st->extension_count == 0U) {
+        if (ui->ext_mgr_prefs_open || ui->ext_mgr_prefs_field_count > 0) mzt_ext_mgr_prefs_reset_ui(ui);
+        return;
+    }
+    int sel_idx = ui->ext_mgr_selected;
+    if (sel_idx < 0 || (size_t)sel_idx >= st->extension_count) sel_idx = 0;
+    const mzt_ext_info *sel = &st->extensions[sel_idx];
+    const mzt_ext_settings_state *es = &st->ext_settings;
+
+    if (es->loaded && strcmp(es->extension_id, sel->id) == 0) {
+        bool ext_changed = strcmp(ui->ext_mgr_prefs_ext_id, sel->id) != 0;
+        bool serial_changed = ui->ext_mgr_prefs_synced_serial != es->serial;
+        if (ext_changed || (serial_changed && (!ui->ext_mgr_prefs_dirty || es->from_write))) {
+            if (ext_changed) mzt_ext_mgr_prefs_reset_ui(ui);
+            cat_copy(ui->ext_mgr_prefs_ext_id, sizeof(ui->ext_mgr_prefs_ext_id), sel->id);
+            ui->ext_mgr_prefs_synced_serial = es->serial;
+            ui->ext_mgr_prefs_field_count = es->field_count;
+            for (int i = 0; i < es->field_count; ++i) {
+                const mzt_ext_setting_field *f = &es->fields[i];
+                const mzt_ext_setting_value *v = &es->values[i];
+                mzt_ext_pref_draft_val *dv = &ui->ext_mgr_prefs_draft[i];
+                memset(dv, 0, sizeof(*dv));
+                if (f->type == MZT_EXT_SETTING_BOOL) {
+                    dv->b = v->b;
+                } else if (f->type == MZT_EXT_SETTING_CHOICE) {
+                    int ci = mzt_ext_settings_find_choice(f, v->s);
+                    dv->choice_idx = ci >= 0 ? ci : 0;
+                } else if (f->type == MZT_EXT_SETTING_INT) {
+                    snprintf(dv->text, sizeof(dv->text), "%lld", (long long)v->i);
+                } else if (f->type == MZT_EXT_SETTING_TEXT) {
+                    cat_copy(dv->text, sizeof(dv->text), v->s);
+                }
+            }
+            ui->ext_mgr_prefs_dirty = false;
+            if (ui->ext_mgr_prefs_choice_open >= es->field_count) ui->ext_mgr_prefs_choice_open = -1;
+            if (ui->ext_mgr_prefs_focus_field >= 0) {
+                int ff = ui->ext_mgr_prefs_focus_field;
+                if (ff < es->field_count &&
+                    (es->fields[ff].type == MZT_EXT_SETTING_INT || es->fields[ff].type == MZT_EXT_SETTING_TEXT)) {
+                    (void)p6_text_input_set_text(&ui->ext_prefs_input, ui->ext_mgr_prefs_draft[ff].text);
+                } else {
+                    ui->ext_mgr_prefs_focus_field = -1;
+                    p6_text_input_set_focused(&ui->ext_prefs_input, false, 0ULL);
+                    p6_text_input_reset(&ui->ext_prefs_input);
+                }
+            }
+            if (es->field_count == 0) {
+                ui->ext_mgr_prefs_open = false;
+                ui->ext_mgr_prefs_choice_open = -1;
+            }
+            if (!ext_changed && serial_changed && es->from_write) {
+                const char *msg = es->last_was_reset
+                    ? (es->restart_required
+                        ? "Preferences reset to defaults. Restart the extension helper to apply."
+                        : "Preferences reset to defaults.")
+                    : (es->restart_required
+                        ? "Preferences saved. Restart the extension helper to apply."
+                        : "Preferences saved.");
+                cat_copy(ui->ext_mgr_prefs_notice, sizeof(ui->ext_mgr_prefs_notice), msg);
+                ui->ext_mgr_prefs_notice_is_error = false;
+            }
+        }
+    } else if (es->has_error && strcmp(es->extension_id, sel->id) == 0 &&
+               ui->ext_mgr_prefs_synced_serial != es->serial) {
+        ui->ext_mgr_prefs_synced_serial = es->serial;
+        if (es->from_write && ui->ext_mgr_prefs_open) {
+            cat_copy(ui->ext_mgr_prefs_notice, sizeof(ui->ext_mgr_prefs_notice),
+                     es->error[0] ? es->error : "Could not save extension preferences.");
+            ui->ext_mgr_prefs_notice_is_error = true;
+        } else if (!es->loaded) {
+            ui->ext_mgr_prefs_open = false;
+            ui->ext_mgr_prefs_choice_open = -1;
+            ui->ext_mgr_prefs_field_count = 0;
+        }
+    } else if (ui->ext_mgr_prefs_ext_id[0] != '\0' && strcmp(ui->ext_mgr_prefs_ext_id, sel->id) != 0) {
+        mzt_ext_mgr_prefs_reset_ui(ui);
     }
 }
 

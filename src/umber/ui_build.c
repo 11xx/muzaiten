@@ -4692,11 +4692,12 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     ui->vis_drawer_row_count = 0;
     ui->text_arena_has_revealed_secret = false;
     {
-        mzt_overlay_scrollbar *all_sbs[10] = {
+        mzt_overlay_scrollbar *all_sbs[11] = {
             &ui->list_sb, &ui->facet_sb, &ui->album_sb, &ui->rs_queue_sb, &ui->pl_sb_sb,
-            &ui->ext_sb, &ui->add_pl_sb, &ui->diff_modal_sb, &ui->ext_mgr_list_sb, &ui->ext_mgr_detail_sb
+            &ui->ext_sb, &ui->add_pl_sb, &ui->diff_modal_sb, &ui->ext_mgr_list_sb, &ui->ext_mgr_detail_sb,
+            &ui->ext_mgr_prefs_sb
         };
-        for (int sbi = 0; sbi < 10; ++sbi) {
+        for (int sbi = 0; sbi < 11; ++sbi) {
             if (!all_sbs[sbi]->dragging) {
                 all_sbs[sbi]->last_vp = (mzt_sb_rect){0};
                 all_sbs[sbi]->last_max_scroll = 0.0;

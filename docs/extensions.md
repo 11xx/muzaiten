@@ -444,3 +444,36 @@ The vault is private application state. MZT, MHM and MLB exports carry no
 vault data, passphrase or reusable key. A copied profile has its own storage
 association and requires its own credentials. The queue, undelivered reports
 and pending provider work remain available during storage and upstream outages.
+
+## Extension preferences
+
+Extensions may declare extension-global preferences in their manifest schema.
+Muzaiten keeps these preferences separate from host-owned settings (such as
+queue behavior, library scan exclusions, audio output, artwork budgets, and
+scrobblers). Extensions that declare no preferences show no preferences
+controls.
+
+Open **Extensions -> Manage Extensions...** (`Ctrl+Shift+A`) and select an
+extension in the list. When the selected extension declares preferences, choose
+**Preferences** in the detail action bar (or **Manage > Preferences...**) to
+open the generic preferences editor.
+
+- **Supported field types:** boolean switches (`bool`), closed option pickers
+  (`choice`, up to 24 options with IDs up to 64 bytes), bounded whole-number
+  inputs with steppers (`int`, honoring optional `min`, `max`, and `step`), and
+  single-line UTF-8 text fields (`text`, up to `max_length` or 256 UTF-8 bytes).
+  An extension may declare at most 24 fields (keys of 1 to 48 ASCII letters,
+  digits, `_`, or `-`; labels up to 80 bytes; optional descriptions up to 240
+  bytes). Invalid, duplicate, or out-of-bounds values are rejected with inline
+  validation feedback before saving.
+- **Saving and resetting:** choose **Save** to persist edited values via the
+  host, or **Reset to defaults** to restore the extension's declared defaults.
+  Press **Back** or `Esc` to return to the extension overview.
+- **Helper restart:** extension preferences apply when the helper starts a
+  fresh session. When saved changes require a helper restart, the editor and
+  extension overview display a **Restart required** notice; disable and
+  re-enable the extension, or restart Muzaiten, to apply the saved values.
+- **Scope and security:** preferences are extension-global rather than
+  per-account, and never store credentials or secrets. Passwords, tokens, and
+  cookies remain exclusively behind the sign-in flow and **Credential
+  storage**.

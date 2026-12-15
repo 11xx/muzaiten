@@ -705,7 +705,9 @@ static void settings(mzt_access *a, const char *root) {
 static void manager(mzt_access *a, const char *root, bool menu) {
     mzt_ui *u = a->ui;
     const mzt_ipc_state *s = a->st;
-    gishur_box card = menu ? (u->ext_mgr_storage_open ? u->ext_mgr_storage_rect : u->ext_mgr_manage_rect) : box(a, ID_SH_CARD);
+    gishur_box card = menu ? (u->ext_mgr_prefs_choice_open >= 0 ? u->ext_mgr_prefs_choice_rect
+                              : (u->ext_mgr_storage_open ? u->ext_mgr_storage_rect : u->ext_mgr_manage_rect))
+                           : box(a, ID_SH_CARD);
     const char *p = node(a, root, card, menu ? "extensions-manager/menu" : "extensions-manager/sheet",
                          menu ? "menu" : "dialog", "Extensions", "", ENABLED | MODAL, 0);
     const char *list = NULL, *details = NULL;
@@ -743,21 +745,27 @@ static void manager(mzt_access *a, const char *root, bool menu) {
         "Show retired accounts", "Sign-in choice", "Copy code", "Open in browser", "Submit", "Cancel", "Sign-in input",
         "Manage", "Manage extension", "Storage", "Install",
         "Retry on the same destination", "Hide warning and retain reports", "Review discard",
-        "Cancel", "Discard reports and keep listening history"
+        "Cancel", "Discard reports and keep listening history",
+        "Preferences", "Back", "Save", "Reset to defaults",
+        "Preference toggle", "Preference choice", "Preference option",
+        "Decrease", "Increase", "Preference value"
     };
     static const char *const manage[] = {
         "Sign in", "Accounts and retired", "Enable", "Check for updates", "Install from path or URL",
-        "Grant capabilities", "Run action", "Copy credentials"
+        "Grant capabilities", "Run action", "Copy credentials", "Preferences"
     };
     for (int i = 0; i < u->ext_mgr_hit_count; ++i) {
         const mzt_ext_mgr_hit *h = &u->ext_mgr_hits[i];
-        if (menu != (h->kind == MZT_MGR_HIT_MANAGE_ITEM || h->kind == MZT_MGR_HIT_STORAGE_ITEM)) continue;
+        if (menu != (h->kind == MZT_MGR_HIT_MANAGE_ITEM || h->kind == MZT_MGR_HIT_STORAGE_ITEM ||
+                     h->kind == MZT_MGR_HIT_PREF_CHOICE_ITEM)) continue;
         int k = h->aux_index, j = h->ext_index;
         const mzt_ext_info *e = (size_t)j < s->extension_count ? &s->extensions[j] : NULL;
-        const char *name = names[h->kind], *role = menu ? "menuitem" : "button";
+        const char *name = (size_t)h->kind < COUNT(names) ? names[h->kind] : "Control";
+        const char *role = menu ? "menuitem" : "button";
+        const char *value = "";
         const char *id = format(a, "extensions-manager/control[%d,%d,%d]", h->kind, j, k);
         uint32_t flags = ENABLED;
-        if (h->kind >= MZT_MGR_HIT_REPORT_RETRY) {
+        if (h->kind >= MZT_MGR_HIT_REPORT_RETRY && h->kind <= MZT_MGR_HIT_REPORT_CONFIRM) {
             if (!e || (size_t)k >= e->report_count || strcmp(h->report_target, e->reports[k].target)) continue;
             const mzt_report_group *group = &e->reports[k];
             if (u->report_focus_kind == h->kind && !strcmp(u->report_focus, group->target)) flags |= FOCUSED;
@@ -766,6 +774,51 @@ static void manager(mzt_access *a, const char *root, bool menu) {
                           group->connection[0] ? ", connection " : "", group->connection);
             id = format(a, "extensions-manager/reports[%d,%s]", h->kind, group->target);
             node(a, details, intersect(h->rect, card), id, role, name, "", flags, ACT);
+            continue;
+        }
+        if (h->kind == MZT_MGR_HIT_PREF_TEXT) {
+            const mzt_ext_setting_field *pf = (s->ext_settings.loaded && k >= 0 && k < s->ext_settings.field_count)
+                ? &s->ext_settings.fields[k] : NULL;
+            const char *plbl = pf ? pf->label : name;
+            if (u->ext_mgr_prefs_focus_field == k && u->ext_prefs_input.focused) {
+                editor(a, details, intersect(h->rect, card), id, plbl, &u->ext_prefs_input, false);
+            } else {
+                const char *pval = (k >= 0 && k < u->ext_mgr_prefs_field_count) ? u->ext_mgr_prefs_draft[k].text : "";
+                entry(a, details, intersect(h->rect, card), id, plbl, pval, false, false);
+            }
+            continue;
+        }
+        if (h->kind == MZT_MGR_HIT_PREF_BOOL || h->kind == MZT_MGR_HIT_PREF_CHOICE ||
+            h->kind == MZT_MGR_HIT_PREF_INT_DEC || h->kind == MZT_MGR_HIT_PREF_INT_INC) {
+            const mzt_ext_setting_field *pf = (s->ext_settings.loaded && k >= 0 && k < s->ext_settings.field_count)
+                ? &s->ext_settings.fields[k] : NULL;
+            if (pf != NULL) {
+                if (h->kind == MZT_MGR_HIT_PREF_BOOL) {
+                    name = pf->label;
+                    role = "checkbox";
+                    flags |= CHECKED(k < u->ext_mgr_prefs_field_count && u->ext_mgr_prefs_draft[k].b);
+                } else if (h->kind == MZT_MGR_HIT_PREF_CHOICE) {
+                    name = pf->label;
+                    role = "combobox";
+                    int ci = (k < u->ext_mgr_prefs_field_count) ? u->ext_mgr_prefs_draft[k].choice_idx : 0;
+                    if (ci >= 0 && ci < pf->option_count) value = pf->options[ci].label;
+                } else if (h->kind == MZT_MGR_HIT_PREF_INT_DEC) {
+                    name = format(a, "Decrease %s", pf->label);
+                } else {
+                    name = format(a, "Increase %s", pf->label);
+                }
+            }
+            node(a, details, intersect(h->rect, card), id, role, name, value, flags, ACT);
+            continue;
+        }
+        if (h->kind == MZT_MGR_HIT_PREF_CHOICE_ITEM) {
+            const mzt_ext_setting_field *pf = (s->ext_settings.loaded && j >= 0 && j < s->ext_settings.field_count)
+                ? &s->ext_settings.fields[j] : NULL;
+            if (pf != NULL && pf->type == MZT_EXT_SETTING_CHOICE && k >= 0 && k < pf->option_count) {
+                name = pf->options[k].label;
+                flags |= SELECTED(j < u->ext_mgr_prefs_field_count && u->ext_mgr_prefs_draft[j].choice_idx == k);
+            }
+            node(a, p, intersect(h->rect, card), id, "menuitem", name, "", flags, ACT);
             continue;
         }
         if (h->kind == MZT_MGR_HIT_SIGNIN_INPUT) {
@@ -785,7 +838,7 @@ static void manager(mzt_access *a, const char *root, bool menu) {
         if (h->kind == MZT_MGR_HIT_MANAGE_ITEM) {
             name = (size_t)k < COUNT(manage) ? manage[k] : "Remove account";
             if (k == 2 && e) name = mzt_ext_toggle_label(s, e->enabled);
-            if (k >= 7) flags |= PRIVATE;
+            if (k >= 7 && k != 8) flags |= PRIVATE;
         }
         if ((h->kind == MZT_MGR_HIT_EXT_TOGGLE || (h->kind == MZT_MGR_HIT_MANAGE_ITEM && k == 2)) &&
             mzt_ext_storage_waiting(s)) flags &= ~ENABLED;
@@ -797,8 +850,9 @@ static void manager(mzt_access *a, const char *root, bool menu) {
             h->kind == MZT_MGR_HIT_CONN_REMOVE || h->kind == MZT_MGR_HIT_SIGNIN_CHOICE) flags |= PRIVATE;
         const char *parent = h->kind == MZT_MGR_HIT_EXT_ROW ? list :
             ((h->kind >= MZT_MGR_HIT_EXT_TOGGLE && h->kind <= MZT_MGR_HIT_TOGGLE_RETIRED) ||
-             h->kind == MZT_MGR_HIT_MANAGE_BTN) ? details : p;
-        node(a, parent, intersect(h->rect, card), id, role, name, "", flags, ACT);
+             h->kind == MZT_MGR_HIT_MANAGE_BTN ||
+             (h->kind >= MZT_MGR_HIT_EXT_PREFS_OPEN && h->kind <= MZT_MGR_HIT_PREF_RESET)) ? details : p;
+        node(a, parent, intersect(h->rect, card), id, role, name, value, flags, ACT);
     }
 }
 
