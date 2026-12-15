@@ -367,6 +367,8 @@ Open **View > Now Playing** or press **F11** from Classic. A fullscreen
 window opens on the current display. The window manager controls final
 placement. Playback, volume and the queue belong to the same running
 player in both windows. Closing Now Playing leaves the music running.
+If you hide Classic to the tray while Now Playing is open, closing Now
+Playing keeps Classic hidden. **Open queue** explicitly shows it again.
 The **Now Playing** command in **Views** can be rebound in Keybindings.
 
 **Glasswave** moves three rows of glass fins slowly even in silence.

@@ -389,7 +389,9 @@ bool mzt_now_player_update(mzt_now_player *p, double now, bool ready) {
         if (p->open_queue) {
             mzt_ui_set_view(p->host->ui, MZT_VIEW_QUEUE);
         }
-        p->restore = true;
+        /* Leaving the player respects an explicit tray hide. Opening the
+         * queue is a separate navigation request that needs a visible host. */
+        p->restore = p->open_queue || !(SDL_GetWindowFlags(p->host->window) & SDL_WINDOW_HIDDEN);
         mzt_now_player_close(p);
         return true;
     }
