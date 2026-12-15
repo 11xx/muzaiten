@@ -134,7 +134,24 @@ typedef enum mzt_hist_hit_kind {
     MZT_HHIT_BF_START,
     MZT_HHIT_BF_CANCEL,
     MZT_HHIT_BF_RESET,
+    MZT_HHIT_SCROB_THRESH_PCT,
+    MZT_HHIT_SCROB_THRESH_SECS,
 } mzt_hist_hit_kind;
+
+typedef enum mzt_scrob_thresh_field {
+    MZT_THRESH_NONE = 0,
+    MZT_THRESH_PERCENT,
+    MZT_THRESH_SECONDS,
+} mzt_scrob_thresh_field;
+
+enum {
+    MZT_SCROB_THRESH_PCT_MIN = 1,
+    MZT_SCROB_THRESH_PCT_MAX = 100,
+    MZT_SCROB_THRESH_PCT_DEFAULT = 50,
+    MZT_SCROB_THRESH_SECS_MIN = 1,
+    MZT_SCROB_THRESH_SECS_MAX = 3600,
+    MZT_SCROB_THRESH_SECS_DEFAULT = 240,
+};
 
 typedef struct mzt_hist_hit {
     mzt_hist_hit_kind kind, control;
@@ -574,6 +591,10 @@ enum {
     ID_SCROB_BF_CANCEL,
     ID_SCROB_BF_RESET,
     ID_SCROB_BF_MSG,
+    ID_SCROB_THRESH_LBL,
+    ID_SCROB_THRESH_PCT,
+    ID_SCROB_THRESH_OR,
+    ID_SCROB_THRESH_SECS,
 
     /* Table / Content pane */
     ID_TABLE_PANE = 330,
@@ -1219,6 +1240,27 @@ typedef struct mzt_history_pane {
     char inline_original[256];
     p6_text_input inline_input;
     gishur_box inline_box;
+    mzt_scrob_thresh_field thresh_field;
+    uint64_t thresh_connection;
+    uint64_t thresh_revision;
+    uint64_t thresh_push_rev;
+    int thresh_orig_percent;
+    int thresh_orig_seconds;
+    p6_text_input thresh_input;
+    gishur_box thresh_box;
+    gishur_box thresh_input_box;
+    gishur_box thresh_pct_box;
+    gishur_box thresh_secs_box;
+    bool thresh_editable;
+    bool thresh_drag_armed;
+    bool thresh_drag_active;
+    mzt_scrob_thresh_field thresh_drag_field;
+    float thresh_drag_start_x;
+    float thresh_drag_start_y;
+    int thresh_drag_start_val;
+    int thresh_drag_preview;
+    double thresh_wheel_accum;
+    mzt_scrob_thresh_field thresh_wheel_field;
 } mzt_history_pane;
 
 /* Only visibly overflowing, engaged labels retain a run. The bound covers all
@@ -2723,6 +2765,25 @@ bool mzt_hover_hit(mzt_ui *ui, const gishur_box *box, bool enabled);
 bool mzt_hover_clear(mzt_ui *ui);
 int mzt_stop_after_seconds(const mzt_ipc_state *ipc, double now_ms);
 int mzt_dsd_seconds(const mzt_ipc_state *ipc, double now_ms);
+
+/* Supplied by sibling IPC change; identical prototype keeps UI self-contained. */
+bool mzt_ipc_scrobblers_set_threshold(mzt_ipc *c, int percent, int seconds);
+
+int mzt_scrob_threshold_percent(const mzt_ipc_state *st);
+int mzt_scrob_threshold_seconds(const mzt_ipc_state *st);
+bool mzt_ui_sync_scrob_threshold(mzt_ui *ui, mzt_history_pane *pane, const mzt_ipc_state *st);
+bool mzt_ui_begin_scrob_threshold_edit(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win,
+                                       mzt_scrob_thresh_field field);
+void mzt_ui_cancel_scrob_threshold(mzt_ui *ui, SDL_Window *win);
+void mzt_ui_cancel_scrob_threshold_drag(mzt_ui *ui, SDL_Window *win);
+void mzt_ui_commit_scrob_threshold(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win);
+bool mzt_ui_handle_scrob_threshold_key(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win,
+                                       SDL_Keycode key, SDL_Keymod mod);
+bool mzt_ui_handle_scrob_threshold_motion(mzt_ui *ui, const mzt_ipc_state *st,
+                                          SDL_Window *win, float mx, bool lmb_held);
+bool mzt_ui_handle_scrob_threshold_mouse_up(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win);
+bool mzt_ui_handle_scrob_threshold_wheel(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win,
+                                         float mx, float my, float wheel_y);
 
 void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh, umber_frame *out_frame);
 

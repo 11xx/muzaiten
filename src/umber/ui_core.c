@@ -1228,8 +1228,10 @@ void mzt_blur_all_text_inputs(mzt_ui *ui) {
     p6_text_input_set_focused(&ui->psb_input, false, 0ULL);
     if (ui->active_modal == MZT_MODAL_SCROBBLING) {
         p6_text_input_set_focused(&ui->history_modal.inline_input, false, 0ULL);
+        p6_text_input_set_focused(&ui->history_modal.thresh_input, false, 0ULL);
     } else {
         p6_text_input_set_focused(&ui->history_view.inline_input, false, 0ULL);
+        p6_text_input_set_focused(&ui->history_view.thresh_input, false, 0ULL);
     }
     p6_text_input_set_focused(&ui->modal_text_input, false, 0ULL);
     mzt_dialogs_blur_inputs(ui);
@@ -1274,6 +1276,11 @@ p6_text_input *mzt_active_text_input(mzt_ui *ui, uint32_t *out_style_id, gishur_
             if (out_style_id != NULL) *out_style_id = STYLE_SMALL;
             if (out_text_box != NULL) *out_text_box = pane->inline_box;
             return &pane->inline_input;
+        }
+        if (pane != NULL && pane->thresh_field != MZT_THRESH_NONE && pane->thresh_input.focused) {
+            if (out_style_id != NULL) *out_style_id = STYLE_CAPTION;
+            if (out_text_box != NULL) *out_text_box = pane->thresh_input_box;
+            return &pane->thresh_input;
         }
     }
     if (mzt_has_any_overlay(ui)) return NULL;
@@ -2554,6 +2561,8 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
     p6_text_input_init(&ui->psb_input);
     p6_text_input_init(&ui->history_view.inline_input);
     p6_text_input_init(&ui->history_modal.inline_input);
+    p6_text_input_init(&ui->history_view.thresh_input);
+    p6_text_input_init(&ui->history_modal.thresh_input);
     p6_text_input_init(&ui->modal_text_input);
 
     mzt_layout_apply_preset(&ui->layout, MZT_PRESET_CLASSIC);
@@ -2708,6 +2717,8 @@ void mzt_ui_destroy(mzt_ui *ui) {
     p6_text_input_destroy(&ui->psb_input);
     p6_text_input_destroy(&ui->history_view.inline_input);
     p6_text_input_destroy(&ui->history_modal.inline_input);
+    p6_text_input_destroy(&ui->history_view.thresh_input);
+    p6_text_input_destroy(&ui->history_modal.thresh_input);
     p6_text_input_destroy(&ui->modal_text_input);
     free(ui->psb_matches);
     free(ui->album_marked_keys);
@@ -7895,6 +7906,13 @@ void mzt_close_all_popups(mzt_ui *ui) {
     ui->diff_modal_open = false;
     ui->history_modal.inline_row = -1;
     p6_text_input_set_focused(&ui->history_modal.inline_input, false, 0ULL);
+    ui->history_modal.thresh_field = MZT_THRESH_NONE;
+    ui->history_modal.thresh_drag_armed = false;
+    ui->history_modal.thresh_drag_active = false;
+    ui->history_modal.thresh_drag_field = MZT_THRESH_NONE;
+    ui->history_modal.thresh_wheel_accum = 0.0;
+    ui->history_modal.thresh_wheel_field = MZT_THRESH_NONE;
+    p6_text_input_set_focused(&ui->history_modal.thresh_input, false, 0ULL);
     if (ui->active_modal == MZT_MODAL_TEXT_PROMPT) {
         p6_text_input_set_focused(&ui->modal_text_input, false, 0ULL);
         ui->prompt_action = MZT_PROMPT_NONE;
@@ -8208,6 +8226,15 @@ void mzt_ui_set_view(mzt_ui *ui, mzt_view view) {
     ext_page_pause(ui);
     mzt_ext_cancel_carousel_scrolls(ui);
     for (int i = 0; i < 2; ++i) mzt_smooth_cancel(&ui->history_view.tabs[i].smooth);
+    if (ui->view == MZT_VIEW_HISTORY) {
+        ui->history_view.thresh_field = MZT_THRESH_NONE;
+        ui->history_view.thresh_drag_armed = false;
+        ui->history_view.thresh_drag_active = false;
+        ui->history_view.thresh_drag_field = MZT_THRESH_NONE;
+        ui->history_view.thresh_wheel_accum = 0.0;
+        ui->history_view.thresh_wheel_field = MZT_THRESH_NONE;
+        p6_text_input_set_focused(&ui->history_view.thresh_input, false, 0ULL);
+    }
     mzt_kb_cancel_chord(&ui->kb);
     ui->row_drag_armed = ui->row_drag_active = false;
     if (ui->view == MZT_VIEW_QUEUE || view == MZT_VIEW_QUEUE) {
@@ -10430,6 +10457,483 @@ void mzt_ui_commit_scrob_inline(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
     mzt_ui_cancel_scrob_inline(ui, win);
 }
 
+static int thresh_clamp(int val, int lo, int hi) {
+    if (val < lo) {
+        return lo;
+    }
+    if (val > hi) {
+        return hi;
+    }
+    return val;
+}
+
+int mzt_scrob_threshold_percent(const mzt_ipc_state *st) {
+    if (st == NULL || st->scrobble_percent <= 0) {
+        return MZT_SCROB_THRESH_PCT_DEFAULT;
+    }
+    return thresh_clamp(st->scrobble_percent, MZT_SCROB_THRESH_PCT_MIN, MZT_SCROB_THRESH_PCT_MAX);
+}
+
+int mzt_scrob_threshold_seconds(const mzt_ipc_state *st) {
+    if (st == NULL || st->scrobble_min_secs <= 0) {
+        return MZT_SCROB_THRESH_SECS_DEFAULT;
+    }
+    return thresh_clamp(st->scrobble_min_secs, MZT_SCROB_THRESH_SECS_MIN, MZT_SCROB_THRESH_SECS_MAX);
+}
+
+static bool scrob_threshold_editable(const mzt_ipc_state *st) {
+    if (st == NULL) {
+        return false;
+    }
+    if (st->conn == MZT_CONN_DEMO) {
+        return true;
+    }
+    return st->conn == MZT_CONN_CONNECTED && st->protocol_version >= 2 &&
+           st->scrobblers_read == MZT_READ_READY;
+}
+
+static bool scrob_threshold_frame_current(const mzt_ui *ui, const mzt_history_pane *pane,
+                                          const mzt_ipc_state *st) {
+    if (ui == NULL || pane == NULL || !scrob_threshold_editable(st) ||
+        mzt_ui_active_history_subtab(ui) != 1) {
+        return false;
+    }
+    if (pane->drawn_scrobblers_revision != st->scrobblers_revision) {
+        return false;
+    }
+    if (st->conn != MZT_CONN_DEMO && ui->live_seen_scrobble_rev != st->scrobble_push_rev) {
+        return false;
+    }
+    return true;
+}
+
+static void close_scrob_threshold_edit(mzt_history_pane *pane) {
+    pane->thresh_field = MZT_THRESH_NONE;
+    pane->thresh_box = (gishur_box){0};
+    pane->thresh_input_box = (gishur_box){0};
+    p6_text_input_set_focused(&pane->thresh_input, false, 0ULL);
+}
+
+static void close_scrob_threshold_drag(mzt_history_pane *pane) {
+    pane->thresh_drag_armed = false;
+    pane->thresh_drag_active = false;
+    pane->thresh_drag_field = MZT_THRESH_NONE;
+}
+
+static bool parse_scrob_threshold_int(const char *text, int min_val, int max_val, int *out_val) {
+    if (text == NULL || out_val == NULL) {
+        return false;
+    }
+    while (*text == ' ' || *text == '\t' || *text == '\r' || *text == '\n') {
+        ++text;
+    }
+    const char *end = text + strlen(text);
+    while (end > text && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) {
+        --end;
+    }
+    if (text == end) {
+        return false;
+    }
+    int acc = 0;
+    bool overflow = false;
+    for (const char *p = text; p < end; ++p) {
+        if (*p < '0' || *p > '9') {
+            return false;
+        }
+        int digit = *p - '0';
+        if (acc > (max_val - digit) / 10) {
+            overflow = true;
+        } else {
+            acc = acc * 10 + digit;
+        }
+    }
+    if (overflow || acc < min_val || acc > max_val) {
+        return false;
+    }
+    *out_val = acc;
+    return true;
+}
+
+bool mzt_ui_sync_scrob_threshold(mzt_ui *ui, mzt_history_pane *pane, const mzt_ipc_state *st) {
+    if (ui == NULL || pane == NULL) {
+        return false;
+    }
+    if (pane->thresh_field == MZT_THRESH_NONE && !pane->thresh_drag_armed) {
+        return false;
+    }
+    if (!scrob_threshold_editable(st) || mzt_ui_active_history_subtab(ui) != 1 ||
+        st->connection_generation != pane->thresh_connection ||
+        (st->conn != MZT_CONN_DEMO && ui->live_seen_scrobble_rev != st->scrobble_push_rev)) {
+        close_scrob_threshold_edit(pane);
+        close_scrob_threshold_drag(pane);
+        pane->thresh_wheel_accum = 0.0;
+        pane->thresh_wheel_field = MZT_THRESH_NONE;
+        mzt_ui_set_notice_ex(ui, "Threshold edit cancelled. Check scrobbler settings and try again.",
+                             true, false, 5000);
+        return false;
+    }
+    int cur_pct = mzt_scrob_threshold_percent(st);
+    int cur_secs = mzt_scrob_threshold_seconds(st);
+    if (cur_pct != pane->thresh_orig_percent || cur_secs != pane->thresh_orig_seconds) {
+        close_scrob_threshold_edit(pane);
+        close_scrob_threshold_drag(pane);
+        pane->thresh_wheel_accum = 0.0;
+        pane->thresh_wheel_field = MZT_THRESH_NONE;
+        mzt_ui_set_notice_ex(ui, "Threshold changed externally. Review the current values and try again.",
+                             true, false, 5000);
+        return false;
+    }
+    pane->thresh_revision = st->scrobblers_revision;
+    pane->thresh_push_rev = st->scrobble_push_rev;
+    return true;
+}
+
+void mzt_ui_cancel_scrob_threshold(mzt_ui *ui, SDL_Window *win) {
+    mzt_history_pane *pane = ui != NULL ? mzt_ui_active_history_pane(ui) : NULL;
+    if (pane == NULL) {
+        return;
+    }
+    bool had_edit = (pane->thresh_field != MZT_THRESH_NONE || pane->thresh_input.focused);
+    bool had_drag = pane->thresh_drag_armed;
+    if (had_edit) {
+        close_scrob_threshold_edit(pane);
+        if (win != NULL) {
+            mzt_sync_text_input_mode(ui, win);
+        }
+    }
+    if (had_drag) {
+        close_scrob_threshold_drag(pane);
+        if (win != NULL) {
+            (void)SDL_CaptureMouse(false);
+        }
+        mzt_ui_sync_cursor(ui, 0);
+    }
+}
+
+void mzt_ui_cancel_scrob_threshold_drag(mzt_ui *ui, SDL_Window *win) {
+    if (ui == NULL) {
+        return;
+    }
+    bool had_drag = ui->history_view.thresh_drag_armed || ui->history_modal.thresh_drag_armed;
+    close_scrob_threshold_drag(&ui->history_view);
+    close_scrob_threshold_drag(&ui->history_modal);
+    ui->history_view.thresh_wheel_accum = 0.0;
+    ui->history_view.thresh_wheel_field = MZT_THRESH_NONE;
+    ui->history_modal.thresh_wheel_accum = 0.0;
+    ui->history_modal.thresh_wheel_field = MZT_THRESH_NONE;
+    if (had_drag) {
+        if (win != NULL) {
+            (void)SDL_CaptureMouse(false);
+        }
+        mzt_ui_sync_cursor(ui, 0);
+    }
+}
+
+typedef enum scrob_thresh_commit_outcome {
+    THRESH_COMMIT_NONE = 0,
+    THRESH_COMMIT_UNCHANGED,
+    THRESH_COMMIT_SENT_DEMO,
+    THRESH_COMMIT_SENT_LIVE,
+    THRESH_COMMIT_ERROR,
+} scrob_thresh_commit_outcome;
+
+static scrob_thresh_commit_outcome commit_scrob_threshold_internal(mzt_ui *ui, mzt_ipc *ipc,
+                                                                   SDL_Window *win) {
+    mzt_history_pane *pane = ui != NULL ? mzt_ui_active_history_pane(ui) : NULL;
+    if (pane == NULL || pane->thresh_field == MZT_THRESH_NONE) {
+        return THRESH_COMMIT_NONE;
+    }
+    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    if (!mzt_ui_sync_scrob_threshold(ui, pane, st)) {
+        if (win != NULL) {
+            mzt_sync_text_input_mode(ui, win);
+        }
+        return THRESH_COMMIT_ERROR;
+    }
+    bool is_pct = pane->thresh_field == MZT_THRESH_PERCENT;
+    int lo = is_pct ? MZT_SCROB_THRESH_PCT_MIN : MZT_SCROB_THRESH_SECS_MIN;
+    int hi = is_pct ? MZT_SCROB_THRESH_PCT_MAX : MZT_SCROB_THRESH_SECS_MAX;
+    int parsed = 0;
+    const char *raw = p6_text_input_text(&pane->thresh_input);
+    if (!parse_scrob_threshold_int(raw, lo, hi, &parsed)) {
+        mzt_ui_set_notice_ex(ui,
+                             is_pct ? "Enter a whole percentage from 1 to 100."
+                                    : "Enter whole seconds from 1 to 3600.",
+                             true, false, 5000);
+        mzt_ui_cancel_scrob_threshold(ui, win);
+        return THRESH_COMMIT_ERROR;
+    }
+    int next_pct = is_pct ? parsed : pane->thresh_orig_percent;
+    int next_secs = is_pct ? pane->thresh_orig_seconds : parsed;
+    bool changed = (next_pct != pane->thresh_orig_percent || next_secs != pane->thresh_orig_seconds);
+    bool is_demo = (st != NULL && st->conn == MZT_CONN_DEMO);
+    mzt_ui_cancel_scrob_threshold(ui, win);
+    if (!changed) {
+        return THRESH_COMMIT_UNCHANGED;
+    }
+    if (ipc == NULL || !mzt_ipc_scrobblers_set_threshold(ipc, next_pct, next_secs)) {
+        mzt_ui_set_notice_ex(ui, "Could not send the threshold update.", true, false, 5000);
+        return THRESH_COMMIT_ERROR;
+    }
+    return is_demo ? THRESH_COMMIT_SENT_DEMO : THRESH_COMMIT_SENT_LIVE;
+}
+
+void mzt_ui_commit_scrob_threshold(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
+    (void)commit_scrob_threshold_internal(ui, ipc, win);
+}
+
+bool mzt_ui_begin_scrob_threshold_edit(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win,
+                                       mzt_scrob_thresh_field field) {
+    mzt_history_pane *pane = ui != NULL ? mzt_ui_active_history_pane(ui) : NULL;
+    if (pane == NULL || (field != MZT_THRESH_PERCENT && field != MZT_THRESH_SECONDS)) {
+        return false;
+    }
+    if (pane->thresh_field == field && pane->thresh_input.focused) {
+        return true;
+    }
+    if (pane->inline_row >= 0) {
+        mzt_ui_commit_scrob_inline(ui, ipc, win);
+    }
+    if (pane->thresh_field != MZT_THRESH_NONE) {
+        if (commit_scrob_threshold_internal(ui, ipc, win) == THRESH_COMMIT_SENT_LIVE) {
+            return false;
+        }
+    }
+    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    if (!scrob_threshold_frame_current(ui, pane, st)) {
+        mzt_ui_set_notice_ex(ui, "Scrobblers changed. Check the threshold and try again.",
+                             true, false, 5000);
+        return false;
+    }
+    mzt_blur_all_text_inputs(ui);
+    ui->player_focus = 0;
+    pane->thresh_field = field;
+    pane->thresh_connection = st->connection_generation;
+    pane->thresh_revision = st->scrobblers_revision;
+    pane->thresh_push_rev = st->scrobble_push_rev;
+    pane->thresh_orig_percent = mzt_scrob_threshold_percent(st);
+    pane->thresh_orig_seconds = mzt_scrob_threshold_seconds(st);
+    pane->thresh_box = (field == MZT_THRESH_PERCENT) ? pane->thresh_pct_box : pane->thresh_secs_box;
+    char num_buf[16];
+    snprintf(num_buf, sizeof(num_buf), "%d",
+             field == MZT_THRESH_PERCENT ? pane->thresh_orig_percent : pane->thresh_orig_seconds);
+    (void)p6_text_input_set_text(&pane->thresh_input, num_buf);
+    p6_text_input_select_all(&pane->thresh_input);
+    p6_text_input_set_focused(&pane->thresh_input, true, (uint64_t)mzt_now_ms());
+    if (win != NULL) {
+        mzt_sync_text_input_mode(ui, win);
+    }
+    return true;
+}
+
+static void step_scrob_threshold_draft(mzt_history_pane *pane, int delta) {
+    bool is_pct = pane->thresh_field == MZT_THRESH_PERCENT;
+    int lo = is_pct ? MZT_SCROB_THRESH_PCT_MIN : MZT_SCROB_THRESH_SECS_MIN;
+    int hi = is_pct ? MZT_SCROB_THRESH_PCT_MAX : MZT_SCROB_THRESH_SECS_MAX;
+    int cur = is_pct ? pane->thresh_orig_percent : pane->thresh_orig_seconds;
+    (void)parse_scrob_threshold_int(p6_text_input_text(&pane->thresh_input), lo, hi, &cur);
+    int next = thresh_clamp(cur + delta, lo, hi);
+    char num_buf[16];
+    snprintf(num_buf, sizeof(num_buf), "%d", next);
+    (void)p6_text_input_set_text(&pane->thresh_input, num_buf);
+    p6_text_input_select_all(&pane->thresh_input);
+}
+
+bool mzt_ui_handle_scrob_threshold_key(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win,
+                                       SDL_Keycode key, SDL_Keymod mod) {
+    mzt_history_pane *pane = ui != NULL ? mzt_ui_active_history_pane(ui) : NULL;
+    if (pane == NULL || pane->thresh_field == MZT_THRESH_NONE || !pane->thresh_input.focused) {
+        return false;
+    }
+    if (key == SDLK_ESCAPE) {
+        if (pane->thresh_input.preedit_len > 0U) {
+            p6_text_input_clear_preedit(&pane->thresh_input);
+        } else {
+            mzt_ui_cancel_scrob_threshold(ui, win);
+        }
+        return true;
+    }
+    if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+        mzt_ui_commit_scrob_threshold(ui, ipc, win);
+        return true;
+    }
+    if (key == SDLK_TAB) {
+        mzt_scrob_thresh_field prev_field = pane->thresh_field;
+        bool shift = (mod & SDL_KMOD_SHIFT) != 0;
+        scrob_thresh_commit_outcome out = commit_scrob_threshold_internal(ui, ipc, win);
+        if (out == THRESH_COMMIT_UNCHANGED || out == THRESH_COMMIT_SENT_DEMO) {
+            if (!shift && prev_field == MZT_THRESH_PERCENT) {
+                (void)mzt_ui_begin_scrob_threshold_edit(ui, ipc, win, MZT_THRESH_SECONDS);
+            } else if (shift && prev_field == MZT_THRESH_SECONDS) {
+                (void)mzt_ui_begin_scrob_threshold_edit(ui, ipc, win, MZT_THRESH_PERCENT);
+            }
+        }
+        return true;
+    }
+    if (key == SDLK_UP || key == SDLK_DOWN || key == SDLK_PAGEUP || key == SDLK_PAGEDOWN) {
+        int step = (key == SDLK_PAGEUP || key == SDLK_PAGEDOWN || (mod & SDL_KMOD_SHIFT) != 0) ? 10 : 1;
+        int dir = (key == SDLK_UP || key == SDLK_PAGEUP) ? 1 : -1;
+        step_scrob_threshold_draft(pane, dir * step);
+        return true;
+    }
+    mzt_text_geom_ctx gctx;
+    p6_text_geom geom = mzt_make_text_geom(&gctx, ui, STYLE_CAPTION);
+    float vw_in = pane->thresh_input_box.width > 1.0f ? pane->thresh_input_box.width : 48.0f;
+    bool changed = false;
+    (void)p6_text_input_handle_key(&pane->thresh_input, key, mod,
+                                   (uint64_t)mzt_now_ms(), vw_in, &geom, &changed);
+    if (win != NULL) {
+        mzt_sync_text_input_mode(ui, win);
+    }
+    return true;
+}
+
+bool mzt_ui_handle_scrob_threshold_motion(mzt_ui *ui, const mzt_ipc_state *st,
+                                          SDL_Window *win, float mx, bool lmb_held) {
+    mzt_history_pane *pane = ui != NULL ? mzt_ui_active_history_pane(ui) : NULL;
+    if (pane == NULL || !pane->thresh_drag_armed) {
+        return false;
+    }
+    if (!lmb_held) {
+        mzt_ui_cancel_scrob_threshold_drag(ui, win);
+        return false;
+    }
+    if (!mzt_ui_sync_scrob_threshold(ui, pane, st)) {
+        if (win != NULL) {
+            (void)SDL_CaptureMouse(false);
+        }
+        mzt_ui_sync_cursor(ui, 0);
+        return true;
+    }
+    float dx = mx - pane->thresh_drag_start_x;
+    if (!pane->thresh_drag_active && fabsf(dx) >= 4.0f) {
+        pane->thresh_drag_active = true;
+    }
+    if (pane->thresh_drag_active) {
+        bool is_pct = pane->thresh_drag_field == MZT_THRESH_PERCENT;
+        bool fine = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+        float px_per_unit = fine ? 4.0f : 2.0f;
+        float units = dx / px_per_unit;
+        if (units < -4000.0f) {
+            units = -4000.0f;
+        } else if (units > 4000.0f) {
+            units = 4000.0f;
+        }
+        int delta = (int)lroundf(units);
+        int lo = is_pct ? MZT_SCROB_THRESH_PCT_MIN : MZT_SCROB_THRESH_SECS_MIN;
+        int hi = is_pct ? MZT_SCROB_THRESH_PCT_MAX : MZT_SCROB_THRESH_SECS_MAX;
+        pane->thresh_drag_preview = thresh_clamp(pane->thresh_drag_start_val + delta, lo, hi);
+        mzt_ui_sync_cursor(ui, 1);
+    }
+    return true;
+}
+
+bool mzt_ui_handle_scrob_threshold_mouse_up(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
+    mzt_history_pane *pane = ui != NULL ? mzt_ui_active_history_pane(ui) : NULL;
+    if (pane == NULL || !pane->thresh_drag_armed) {
+        return false;
+    }
+    if (win != NULL) {
+        (void)SDL_CaptureMouse(false);
+    }
+    mzt_ui_sync_cursor(ui, 0);
+    bool was_active = pane->thresh_drag_active;
+    mzt_scrob_thresh_field field = pane->thresh_drag_field;
+    int preview = pane->thresh_drag_preview;
+    int start_val = pane->thresh_drag_start_val;
+    int orig_pct = pane->thresh_orig_percent;
+    int orig_secs = pane->thresh_orig_seconds;
+    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    if (!mzt_ui_sync_scrob_threshold(ui, pane, st)) {
+        return true;
+    }
+    close_scrob_threshold_drag(pane);
+    if (!was_active) {
+        (void)mzt_ui_begin_scrob_threshold_edit(ui, ipc, win, field);
+        return true;
+    }
+    if (preview != start_val) {
+        int next_pct = (field == MZT_THRESH_PERCENT) ? preview : orig_pct;
+        int next_secs = (field == MZT_THRESH_SECONDS) ? preview : orig_secs;
+        if (ipc == NULL || !mzt_ipc_scrobblers_set_threshold(ipc, next_pct, next_secs)) {
+            mzt_ui_set_notice_ex(ui, "Could not send the threshold update.", true, false, 5000);
+        }
+    }
+    return true;
+}
+
+bool mzt_ui_handle_scrob_threshold_wheel(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win,
+                                         float mx, float my, float wheel_y) {
+    mzt_history_pane *pane = ui != NULL ? mzt_ui_active_history_pane(ui) : NULL;
+    if (pane == NULL || mzt_ui_active_history_subtab(ui) != 1) {
+        return false;
+    }
+    mzt_scrob_thresh_field field = MZT_THRESH_NONE;
+    if (pane->thresh_pct_box.width > 0.0f && mzt_point_in_box(mx, my, &pane->thresh_pct_box)) {
+        field = MZT_THRESH_PERCENT;
+    } else if (pane->thresh_secs_box.width > 0.0f && mzt_point_in_box(mx, my, &pane->thresh_secs_box)) {
+        field = MZT_THRESH_SECONDS;
+    } else {
+        return false;
+    }
+    if (pane->thresh_drag_armed || !pane->thresh_editable || !isfinite(wheel_y)) {
+        return true;
+    }
+    if (pane->thresh_wheel_field != field) {
+        pane->thresh_wheel_field = field;
+        pane->thresh_wheel_accum = 0.0;
+    }
+    pane->thresh_wheel_accum += (double)wheel_y;
+    double adjusted = pane->thresh_wheel_accum + (pane->thresh_wheel_accum >= 0.0 ? 1e-6 : -1e-6);
+    if (adjusted < -4000.0) {
+        adjusted = -4000.0;
+    } else if (adjusted > 4000.0) {
+        adjusted = 4000.0;
+    }
+    int steps = (int)trunc(adjusted);
+    if (steps == 0) {
+        return true;
+    }
+    pane->thresh_wheel_accum -= (double)steps;
+    if (fabs(pane->thresh_wheel_accum) < 1e-5) {
+        pane->thresh_wheel_accum = 0.0;
+    }
+    if (pane->thresh_field == field && pane->thresh_input.focused) {
+        step_scrob_threshold_draft(pane, steps);
+        return true;
+    }
+    if (pane->thresh_field != MZT_THRESH_NONE) {
+        scrob_thresh_commit_outcome out = commit_scrob_threshold_internal(ui, ipc, win);
+        if (out == THRESH_COMMIT_SENT_LIVE || out == THRESH_COMMIT_ERROR) {
+            return true;
+        }
+    }
+    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    if (!scrob_threshold_frame_current(ui, pane, st)) {
+        pane->thresh_wheel_accum = 0.0;
+        mzt_ui_set_notice_ex(ui, "Scrobblers changed. Check the threshold and try again.",
+                             true, false, 5000);
+        return true;
+    }
+    if (pane->inline_row >= 0) {
+        mzt_ui_commit_scrob_inline(ui, ipc, win);
+    }
+    int cur_pct = mzt_scrob_threshold_percent(st);
+    int cur_secs = mzt_scrob_threshold_seconds(st);
+    int next_pct = (field == MZT_THRESH_PERCENT)
+        ? thresh_clamp(cur_pct + steps, MZT_SCROB_THRESH_PCT_MIN, MZT_SCROB_THRESH_PCT_MAX)
+        : cur_pct;
+    int next_secs = (field == MZT_THRESH_SECONDS)
+        ? thresh_clamp(cur_secs + steps, MZT_SCROB_THRESH_SECS_MIN, MZT_SCROB_THRESH_SECS_MAX)
+        : cur_secs;
+    if (next_pct != cur_pct || next_secs != cur_secs) {
+        if (ipc == NULL || !mzt_ipc_scrobblers_set_threshold(ipc, next_pct, next_secs)) {
+            mzt_ui_set_notice_ex(ui, "Could not send the threshold update.", true, false, 5000);
+        }
+    }
+    return true;
+}
+
 bool mzt_history_rows_current(const mzt_ui *ui, const mzt_history_pane *pane, const mzt_ipc_state *st) {
     return pane != NULL && st != NULL && st->conn == MZT_CONN_CONNECTED && st->history_loaded &&
         !ui->live_history_dirty && mzt_ui_active_history_subtab(ui) == 0 &&
@@ -10575,6 +11079,13 @@ bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ip
     if (hit->kind == MZT_HHIT_SCROB_TEST || hit->kind == MZT_HHIT_SCROB_TOGGLE ||
         hit->kind == MZT_HHIT_SCROB_CREDENTIAL_ACTION || hit->kind == MZT_HHIT_SCROB_OFFLINE) {
         mzt_ui_commit_scrob_inline(ui, ipc, win);
+    }
+    if (hit->kind != MZT_HHIT_SCROB_THRESH_PCT && hit->kind != MZT_HHIT_SCROB_THRESH_SECS) {
+        if (hit->kind == MZT_HHIT_SCROB_REMOVE) {
+            mzt_ui_cancel_scrob_threshold(ui, win);
+        } else if (pane != NULL && pane->thresh_field != MZT_THRESH_NONE) {
+            mzt_ui_commit_scrob_threshold(ui, ipc, win);
+        }
     }
     switch (hit->kind) {
     case MZT_HHIT_TAB_LOG:
@@ -10732,6 +11243,58 @@ bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ip
             (void)mzt_ipc_scrobbler_backfill_reset(ipc, ui->scrobbler_backfill_svc_idx == 0 ? "listenbrainz" : "lastfm");
         }
         return true;
+    case MZT_HHIT_SCROB_THRESH_PCT:
+    case MZT_HHIT_SCROB_THRESH_SECS: {
+        mzt_scrob_thresh_field field = (hit->kind == MZT_HHIT_SCROB_THRESH_PCT)
+            ? MZT_THRESH_PERCENT : MZT_THRESH_SECONDS;
+        if (pane == NULL) {
+            return true;
+        }
+        if (pane->thresh_field == field && pane->thresh_input.focused) {
+            if (pane->thresh_input_box.width > 1.0f) {
+                bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+                mzt_text_geom_ctx gctx;
+                p6_text_geom geom = mzt_make_text_geom(&gctx, ui, STYLE_CAPTION);
+                (void)p6_text_input_mouse_down(&pane->thresh_input, ui->mouse_x - pane->thresh_input_box.x,
+                                               pane->thresh_input_box.width, shift,
+                                               (uint64_t)mzt_now_ms(), &geom);
+            }
+            if (win != NULL) {
+                mzt_sync_text_input_mode(ui, win);
+            }
+            return true;
+        }
+        if (pane->inline_row >= 0) {
+            mzt_ui_commit_scrob_inline(ui, ipc, win);
+        }
+        if (pane->thresh_field != MZT_THRESH_NONE) {
+            if (commit_scrob_threshold_internal(ui, ipc, win) == THRESH_COMMIT_SENT_LIVE) {
+                return true;
+            }
+        }
+        if (!scrob_threshold_frame_current(ui, pane, st)) {
+            mzt_ui_set_notice_ex(ui, "Scrobblers changed. Check the threshold and try again.",
+                                 true, false, 5000);
+            return true;
+        }
+        pane->thresh_connection = st->connection_generation;
+        pane->thresh_revision = st->scrobblers_revision;
+        pane->thresh_push_rev = st->scrobble_push_rev;
+        pane->thresh_orig_percent = mzt_scrob_threshold_percent(st);
+        pane->thresh_orig_seconds = mzt_scrob_threshold_seconds(st);
+        pane->thresh_drag_armed = true;
+        pane->thresh_drag_active = false;
+        pane->thresh_drag_field = field;
+        pane->thresh_drag_start_x = ui->mouse_x;
+        pane->thresh_drag_start_y = ui->mouse_y;
+        pane->thresh_drag_start_val = (field == MZT_THRESH_PERCENT)
+            ? pane->thresh_orig_percent : pane->thresh_orig_seconds;
+        pane->thresh_drag_preview = pane->thresh_drag_start_val;
+        if (win != NULL) {
+            (void)SDL_CaptureMouse(true);
+        }
+        return true;
+    }
     default:
         return false;
     }
