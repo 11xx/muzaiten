@@ -248,7 +248,7 @@ static void test_missing_devices_and_apply(audio_fixture *fx) {
     CHECK(find_by_name(fx->tree, "Release") == NULL);
 
     /* Read-ahead clamps at 0 MB (Off) and disables the decrease button at the floor. */
-    fx->ui->dlg.audio_read_ahead_mb = 16;
+    st->audio_profile.read_ahead_mb = 16;
     draw_frame(fx, 1280, 800);
     activate_node(fx, "Decrease disk read-ahead");
     CHECK(fx->ui->dlg.audio_read_ahead_mb == 0);

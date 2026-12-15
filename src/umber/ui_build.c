@@ -9897,6 +9897,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     }
 
     mzt_ui_build_sheet_overlay(ui, ipc, vw, vh, out_frame);
+    out_frame->clip_count = ui->clip_count;
     emit_hover_tooltip(ui, vw, vh);
     if (ui->drop.collecting || ui->drop_notice) emit_status_notice_toast(ui, ipc, vw, vh);
     out_frame->count = ui->cmd_count;

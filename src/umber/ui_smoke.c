@@ -6481,7 +6481,7 @@ static bool smoke_player_annotations(mzt_renderer *rnd) {
         snprintf(detail, sizeof(detail), "\"ok\":true,\"track\":{\"path\":\"muzaiten-ext:fixture/song\","
             "\"extension_connection_id\":\"account-b\",\"disc_number\":%d},\"audio\":{\"channels\":%d}", i == 1 ? 3 : i, i);
         if (!smoke_reply(peer, ipc, id, detail) || !mzt_ui_build_frame(ui, 1440, 960, st, rnd, &frame) ||
-            !smoke_annotation_field(&frame, "Channels", i == 1 ? "1" : i == 2 ? "2" : "-") ||
+            !smoke_annotation_field(&frame, "Channels", i == 1 ? "1 (Mono)" : i == 2 ? "2 (Stereo)" : "-") ||
             !smoke_annotation_field(&frame, "Disc", i == 1 ? "3" : i == 2 ? "2" : "-")) goto done;
         send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
     }
