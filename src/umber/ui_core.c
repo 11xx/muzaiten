@@ -7939,7 +7939,9 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
                     bool ext_changed = strcmp(ui->live_ext_settings_id, sel->id) != 0;
                     bool conn_changed = ui->live_ext_settings_conn != st->connection_generation;
                     bool rev_changed = ui->live_seen_ext_settings_rev != st->extensions_push_rev &&
-                                       (!ui->ext_mgr_prefs_open || !ui->ext_mgr_prefs_dirty);
+                                       !st->ext_settings.saving &&
+                                       (!ui->ext_mgr_prefs_open ||
+                                        (!ui->ext_mgr_prefs_dirty && ui->ext_mgr_prefs_focus_field < 0));
                     if (ext_changed || conn_changed || rev_changed) {
                         cat_copy(ui->live_ext_settings_id, sizeof(ui->live_ext_settings_id), sel->id);
                         ui->live_ext_settings_conn = st->connection_generation;
@@ -8738,6 +8740,10 @@ void mzt_ext_mgr_prefs_reset_ui(mzt_ui *ui) {
     if (ui == NULL) return;
     ui->ext_mgr_prefs_open = false;
     ui->ext_mgr_prefs_dirty = false;
+    ui->ext_mgr_prefs_focus_edited = false;
+    ui->ext_mgr_prefs_inflight_reset = false;
+    ui->ext_mgr_prefs_inflight_mask = 0U;
+    ui->ext_mgr_prefs_inflight_text_mask = 0U;
     ui->ext_mgr_prefs_ext_id[0] = '\0';
     ui->ext_mgr_prefs_synced_serial = 0ULL;
     ui->ext_mgr_prefs_field_count = 0;
@@ -8809,10 +8815,65 @@ void mzt_ext_mgr_prefs_recompute_dirty(mzt_ui *ui, const mzt_ipc_state *st) {
     ui->ext_mgr_prefs_dirty = dirty;
 }
 
+static void ext_mgr_prefs_load_field_from_value(mzt_ext_pref_draft_val *dv,
+                                                const mzt_ext_setting_field *f,
+                                                const mzt_ext_setting_value *v) {
+    memset(dv, 0, sizeof(*dv));
+    cat_copy(dv->key, sizeof(dv->key), f->key);
+    dv->type = f->type;
+    if (f->type == MZT_EXT_SETTING_BOOL) {
+        dv->b = v->b;
+    } else if (f->type == MZT_EXT_SETTING_CHOICE) {
+        int ci = mzt_ext_settings_find_choice(f, v->s);
+        dv->choice_idx = ci >= 0 ? ci : 0;
+    } else if (f->type == MZT_EXT_SETTING_INT) {
+        snprintf(dv->text, sizeof(dv->text), "%lld", (long long)v->i);
+    } else if (f->type == MZT_EXT_SETTING_TEXT) {
+        cat_copy(dv->text, sizeof(dv->text), v->s);
+    }
+}
+
+static void ext_mgr_prefs_apply_write_error(mzt_ui *ui, const mzt_ipc_state *st, const mzt_ext_info *sel) {
+    const mzt_ext_settings_state *es = &st->ext_settings;
+    const char *fallback = es->last_was_reset
+        ? "Could not reset extension preferences."
+        : "Could not save extension preferences.";
+    cat_copy(ui->ext_mgr_prefs_notice, sizeof(ui->ext_mgr_prefs_notice),
+             es->error[0] != '\0' ? es->error : fallback);
+    ui->ext_mgr_prefs_notice_is_error = true;
+
+    if (!es->last_was_reset && strcmp(ui->ext_mgr_prefs_ext_id, sel->id) == 0) {
+        int fc = es->field_count;
+        if (fc > ui->ext_mgr_prefs_field_count) fc = ui->ext_mgr_prefs_field_count;
+        for (int i = 0; i < fc; ++i) {
+            uint32_t bit = UINT32_C(1) << (unsigned)i;
+            if ((ui->ext_mgr_prefs_inflight_mask & bit) == 0U) continue;
+            mzt_ext_pref_draft_val *dv = &ui->ext_mgr_prefs_draft[i];
+            if ((ui->ext_mgr_prefs_inflight_text_mask & bit) != 0U) {
+                if (dv->err[0] == '\0') {
+                    cat_copy(dv->err, sizeof(dv->err), ui->ext_mgr_prefs_notice);
+                }
+            } else if (!(ui->ext_mgr_prefs_focus_field == i && ui->ext_prefs_input.focused &&
+                         ui->ext_mgr_prefs_focus_edited)) {
+                ext_mgr_prefs_load_field_from_value(dv, &es->fields[i], &es->values[i]);
+                if (ui->ext_mgr_prefs_focus_field == i && ui->ext_prefs_input.focused) {
+                    (void)p6_text_input_set_text(&ui->ext_prefs_input, dv->text);
+                }
+            }
+        }
+    }
+    ui->ext_mgr_prefs_inflight_mask = 0U;
+    ui->ext_mgr_prefs_inflight_text_mask = 0U;
+    ui->ext_mgr_prefs_inflight_reset = false;
+    mzt_ext_mgr_prefs_recompute_dirty(ui, st);
+}
+
 void mzt_ext_mgr_prefs_sync_draft(mzt_ui *ui, const mzt_ipc_state *st) {
     if (ui == NULL) return;
     if (st == NULL || st->extension_count == 0U) {
-        if (ui->ext_mgr_prefs_open || ui->ext_mgr_prefs_field_count > 0) mzt_ext_mgr_prefs_reset_ui(ui);
+        if (ui->ext_mgr_prefs_open || ui->ext_mgr_prefs_field_count > 0 || ui->ext_mgr_prefs_ext_id[0] != '\0') {
+            mzt_ext_mgr_prefs_reset_ui(ui);
+        }
         return;
     }
     int sel_idx = ui->ext_mgr_selected;
@@ -8820,10 +8881,26 @@ void mzt_ext_mgr_prefs_sync_draft(mzt_ui *ui, const mzt_ipc_state *st) {
     const mzt_ext_info *sel = &st->extensions[sel_idx];
     const mzt_ext_settings_state *es = &st->ext_settings;
 
+    if (es->has_error && strcmp(es->extension_id, sel->id) == 0) {
+        if (ui->ext_mgr_prefs_synced_serial != es->serial) {
+            ui->ext_mgr_prefs_synced_serial = es->serial;
+            if (es->from_write && es->loaded) {
+                ext_mgr_prefs_apply_write_error(ui, st, sel);
+            } else if (!es->loaded) {
+                mzt_ext_mgr_prefs_reset_ui(ui);
+                ui->ext_mgr_prefs_synced_serial = es->serial;
+            }
+        }
+        return;
+    }
+
     if (es->loaded && strcmp(es->extension_id, sel->id) == 0) {
         bool ext_changed = strcmp(ui->ext_mgr_prefs_ext_id, sel->id) != 0;
         bool serial_changed = ui->ext_mgr_prefs_synced_serial != es->serial;
         if (ext_changed || (serial_changed && (!ui->ext_mgr_prefs_dirty || es->from_write))) {
+            bool is_reset = !ext_changed && es->from_write && es->last_was_reset;
+            uint32_t inflight_mask = ext_changed ? 0U : ui->ext_mgr_prefs_inflight_mask;
+            int prev_count = ext_changed ? 0 : ui->ext_mgr_prefs_field_count;
             if (ext_changed) mzt_ext_mgr_prefs_reset_ui(ui);
             cat_copy(ui->ext_mgr_prefs_ext_id, sizeof(ui->ext_mgr_prefs_ext_id), sel->id);
             ui->ext_mgr_prefs_synced_serial = es->serial;
@@ -8832,31 +8909,34 @@ void mzt_ext_mgr_prefs_sync_draft(mzt_ui *ui, const mzt_ipc_state *st) {
                 const mzt_ext_setting_field *f = &es->fields[i];
                 const mzt_ext_setting_value *v = &es->values[i];
                 mzt_ext_pref_draft_val *dv = &ui->ext_mgr_prefs_draft[i];
-                memset(dv, 0, sizeof(*dv));
-                if (f->type == MZT_EXT_SETTING_BOOL) {
-                    dv->b = v->b;
-                } else if (f->type == MZT_EXT_SETTING_CHOICE) {
-                    int ci = mzt_ext_settings_find_choice(f, v->s);
-                    dv->choice_idx = ci >= 0 ? ci : 0;
-                } else if (f->type == MZT_EXT_SETTING_INT) {
-                    snprintf(dv->text, sizeof(dv->text), "%lld", (long long)v->i);
-                } else if (f->type == MZT_EXT_SETTING_TEXT) {
-                    cat_copy(dv->text, sizeof(dv->text), v->s);
-                }
+                bool same_slot = (!ext_changed && i < prev_count &&
+                                  strcmp(dv->key, f->key) == 0 && dv->type == f->type);
+                uint32_t bit = UINT32_C(1) << (unsigned)i;
+                bool keep_typing = (same_slot && !is_reset && ui->ext_mgr_prefs_focus_field == i &&
+                                    ui->ext_prefs_input.focused && ui->ext_mgr_prefs_focus_edited);
+                bool keep_err = (same_slot && !is_reset && dv->err[0] != '\0' && (inflight_mask & bit) == 0U);
+                if (keep_typing || keep_err) continue;
+                ext_mgr_prefs_load_field_from_value(dv, f, v);
             }
-            ui->ext_mgr_prefs_dirty = false;
+            if (es->from_write) {
+                ui->ext_mgr_prefs_inflight_mask = 0U;
+                ui->ext_mgr_prefs_inflight_text_mask = 0U;
+                ui->ext_mgr_prefs_inflight_reset = false;
+            }
             if (ui->ext_mgr_prefs_choice_open >= es->field_count) ui->ext_mgr_prefs_choice_open = -1;
             if (ui->ext_mgr_prefs_focus_field >= 0) {
                 int ff = ui->ext_mgr_prefs_focus_field;
-                if (ff < es->field_count &&
-                    (es->fields[ff].type == MZT_EXT_SETTING_INT || es->fields[ff].type == MZT_EXT_SETTING_TEXT)) {
-                    (void)p6_text_input_set_text(&ui->ext_prefs_input, ui->ext_mgr_prefs_draft[ff].text);
-                } else {
+                if (is_reset || ff >= es->field_count ||
+                    (es->fields[ff].type != MZT_EXT_SETTING_INT && es->fields[ff].type != MZT_EXT_SETTING_TEXT)) {
                     ui->ext_mgr_prefs_focus_field = -1;
+                    ui->ext_mgr_prefs_focus_edited = false;
                     p6_text_input_set_focused(&ui->ext_prefs_input, false, 0ULL);
                     p6_text_input_reset(&ui->ext_prefs_input);
+                } else if (!ui->ext_mgr_prefs_focus_edited) {
+                    (void)p6_text_input_set_text(&ui->ext_prefs_input, ui->ext_mgr_prefs_draft[ff].text);
                 }
             }
+            mzt_ext_mgr_prefs_recompute_dirty(ui, st);
             if (es->field_count == 0) {
                 ui->ext_mgr_prefs_open = false;
                 ui->ext_mgr_prefs_choice_open = -1;
@@ -8872,18 +8952,6 @@ void mzt_ext_mgr_prefs_sync_draft(mzt_ui *ui, const mzt_ipc_state *st) {
                 cat_copy(ui->ext_mgr_prefs_notice, sizeof(ui->ext_mgr_prefs_notice), msg);
                 ui->ext_mgr_prefs_notice_is_error = false;
             }
-        }
-    } else if (es->has_error && strcmp(es->extension_id, sel->id) == 0 &&
-               ui->ext_mgr_prefs_synced_serial != es->serial) {
-        ui->ext_mgr_prefs_synced_serial = es->serial;
-        if (es->from_write && ui->ext_mgr_prefs_open) {
-            cat_copy(ui->ext_mgr_prefs_notice, sizeof(ui->ext_mgr_prefs_notice),
-                     es->error[0] ? es->error : "Could not save extension preferences.");
-            ui->ext_mgr_prefs_notice_is_error = true;
-        } else if (!es->loaded) {
-            ui->ext_mgr_prefs_open = false;
-            ui->ext_mgr_prefs_choice_open = -1;
-            ui->ext_mgr_prefs_field_count = 0;
         }
     } else if (ui->ext_mgr_prefs_ext_id[0] != '\0' && strcmp(ui->ext_mgr_prefs_ext_id, sel->id) != 0) {
         mzt_ext_mgr_prefs_reset_ui(ui);

@@ -167,6 +167,18 @@ static bool focus_entry(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, const char *i
         }
         return pane->thresh_field == field && pane->thresh_input.focused;
     }
+    if (ui->active_sheet == MZT_SHEET_AUTH && ui->ext_mgr_prefs_open) {
+        int kind = -1, ext_idx = -1, field_idx = -1;
+        char extra = '\0';
+        if (sscanf(id, "extensions-manager/control[%d,%d,%d]%c", &kind, &ext_idx, &field_idx, &extra) == 3 &&
+            kind == (int)MZT_MGR_HIT_PREF_TEXT && ext_idx == ui->ext_mgr_selected &&
+            field_idx >= 0 && field_idx < ui->ext_mgr_prefs_field_count) {
+            if (set_focus && (ui->ext_mgr_prefs_focus_field != field_idx || !ui->ext_prefs_input.focused)) {
+                (void)mzt_ext_mgr_prefs_focus_field(ui, ipc, win, field_idx);
+            }
+            return ui->ext_mgr_prefs_focus_field == field_idx && ui->ext_prefs_input.focused;
+        }
+    }
     int filter;
     p6_text_input *input = editor(ui, id, &filter);
     if (!input) return false;

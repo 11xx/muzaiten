@@ -431,7 +431,6 @@ typedef enum mzt_ext_mgr_hit_kind {
     MZT_MGR_HIT_REPORT_CONFIRM,
     MZT_MGR_HIT_EXT_PREFS_OPEN,
     MZT_MGR_HIT_PREF_BACK,
-    MZT_MGR_HIT_PREF_SAVE,
     MZT_MGR_HIT_PREF_RESET,
     MZT_MGR_HIT_PREF_BOOL,
     MZT_MGR_HIT_PREF_CHOICE,
@@ -446,6 +445,8 @@ typedef struct mzt_ext_pref_draft_val {
     int choice_idx;
     char text[512];
     char err[160];
+    char key[MZT_EXT_SETTINGS_KEY_MAX + 1];
+    mzt_ext_setting_type type;
 } mzt_ext_pref_draft_val;
 
 typedef struct mzt_ext_mgr_hit {
@@ -1900,6 +1901,10 @@ struct mzt_ui {
     mzt_overlay_scrollbar ext_mgr_detail_sb;
     bool ext_mgr_prefs_open;
     bool ext_mgr_prefs_dirty;
+    bool ext_mgr_prefs_focus_edited;
+    bool ext_mgr_prefs_inflight_reset;
+    uint32_t ext_mgr_prefs_inflight_mask;
+    uint32_t ext_mgr_prefs_inflight_text_mask;
     char ext_mgr_prefs_ext_id[96];
     uint64_t ext_mgr_prefs_synced_serial;
     int ext_mgr_prefs_field_count;
@@ -2669,6 +2674,8 @@ void mzt_ext_mgr_prefs_reset_ui(mzt_ui *ui);
 void mzt_ext_mgr_prefs_sync_draft(mzt_ui *ui, const mzt_ipc_state *st);
 bool mzt_ext_mgr_prefs_validate_field(mzt_ui *ui, const mzt_ipc_state *st, int idx);
 void mzt_ext_mgr_prefs_recompute_dirty(mzt_ui *ui, const mzt_ipc_state *st);
+bool mzt_ext_mgr_prefs_flush_active(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, bool keep_focus_on_error);
+bool mzt_ext_mgr_prefs_focus_field(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, int idx);
 void mzt_ext_page_layout(mzt_ui *ui, const mzt_ipc_state *st, const gishur_box *viewport);
 void mzt_ext_page_sync(mzt_ui *ui, mzt_ipc *ipc);
 void mzt_ext_cache_layout(mzt_ui *ui, const mzt_ipc_state *st);

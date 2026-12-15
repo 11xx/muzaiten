@@ -5083,6 +5083,36 @@ static bool smoke_has_mgr_hit(const mzt_ui *ui, mzt_ext_mgr_hit_kind kind, int a
     return false;
 }
 
+static const char *smoke_ext_cfg_reply(char *buf, size_t cap, bool enable_cache, const char *quality,
+                                       int max_items, const char *region, bool restart_req) {
+    int n = snprintf(buf, cap,
+        "\"ok\":true,\"extension_id\":\"ext.cfg\",\"restart_required\":%s,"
+        "\"settings\":["
+        "{\"key\":\"enable_cache\",\"type\":\"bool\",\"label\":\"Enable local cache\","
+         "\"description\":\"Store responses for faster browsing.\",\"default\":true},"
+        "{\"key\":\"stream_quality\",\"type\":\"choice\",\"label\":\"Preferred quality\","
+         "\"description\":\"Upstream stream preference.\",\"default\":\"std\","
+         "\"options\":[{\"id\":\"std\",\"label\":\"Standard\"},{\"id\":\"hi\",\"label\":\"High Fidelity\"}]},"
+        "{\"key\":\"max_items\",\"type\":\"int\",\"label\":\"Page size\","
+         "\"description\":\"Items requested per page.\",\"default\":20,\"min\":10,\"max\":100,\"step\":10},"
+        "{\"key\":\"region_tag\",\"type\":\"text\",\"label\":\"Region tag\","
+         "\"description\":\"Short region code.\",\"default\":\"en-US\",\"max_length\":8},"
+        "{\"key\":\"extra_1\",\"type\":\"bool\",\"label\":\"Extra toggle 1\",\"default\":false},"
+        "{\"key\":\"extra_2\",\"type\":\"bool\",\"label\":\"Extra toggle 2\",\"default\":false},"
+        "{\"key\":\"extra_3\",\"type\":\"bool\",\"label\":\"Extra toggle 3\",\"default\":false},"
+        "{\"key\":\"extra_4\",\"type\":\"bool\",\"label\":\"Extra toggle 4\",\"default\":false},"
+        "{\"key\":\"extra_5\",\"type\":\"bool\",\"label\":\"Extra toggle 5\",\"default\":false},"
+        "{\"key\":\"extra_6\",\"type\":\"bool\",\"label\":\"Extra toggle 6\",\"default\":false},"
+        "{\"key\":\"extra_7\",\"type\":\"bool\",\"label\":\"Extra toggle 7\",\"default\":false},"
+        "{\"key\":\"extra_8\",\"type\":\"bool\",\"label\":\"Extra toggle 8\",\"default\":false}"
+        "],"
+        "\"values\":{\"enable_cache\":%s,\"stream_quality\":\"%s\",\"max_items\":%d,\"region_tag\":\"%s\","
+        "\"extra_1\":false,\"extra_2\":false,\"extra_3\":false,\"extra_4\":false,"
+        "\"extra_5\":false,\"extra_6\":false,\"extra_7\":false,\"extra_8\":false}",
+        restart_req ? "true" : "false", enable_cache ? "true" : "false", quality, max_items, region);
+    return (n > 0 && (size_t)n < cap) ? buf : "";
+}
+
 static bool smoke_ext_manager_preferences(mzt_renderer *rnd) {
     const int width = 1280, height = 800;
     int pair[2] = {-1, -1};
@@ -5091,6 +5121,7 @@ static bool smoke_ext_manager_preferences(mzt_renderer *rnd) {
     bool ok = false;
     const char *step = "handshake";
     char wire[16384];
+    char reply_buf[8192];
     char big_reply[16384];
     umber_frame frame;
     if (ui == NULL || ipc == NULL || socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) != 0 ||
@@ -5105,19 +5136,18 @@ static bool smoke_ext_manager_preferences(mzt_renderer *rnd) {
         !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"index\":0,\"total_count\":0,\"tracks\":[]}") ||
         !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true}")) goto done;
 
+    static const char ext_status_reply[] =
+        "\"ok\":true,\"storage_ready\":true,\"extensions\":["
+        "{\"id\":\"ext.plain\",\"name\":\"Plain Helper\",\"version\":\"1.0.0\",\"state\":\"ready\",\"enabled\":true},"
+        "{\"id\":\"ext.cfg\",\"name\":\"Configurable Helper\",\"version\":\"2.1.0\",\"state\":\"ready\",\"enabled\":true}]";
+
     step = "extensions status and empty preferences";
     mzt_ui_set_sheet(ui, MZT_SHEET_AUTH, NULL);
     mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     uint64_t ext_status_id = smoke_command_id(wire, "extensions-status");
     uint64_t vault_id = smoke_command_id(wire, "extension-vault-status");
-    if (!ext_status_id ||
-        !smoke_reply(peer, ipc, ext_status_id,
-            "\"ok\":true,\"storage_ready\":true,\"extensions\":["
-            "{\"id\":\"ext.plain\",\"name\":\"Plain Helper\",\"version\":\"1.0.0\",\"state\":\"ready\",\"enabled\":true},"
-            "{\"id\":\"ext.cfg\",\"name\":\"Configurable Helper\",\"version\":\"2.1.0\",\"state\":\"ready\",\"enabled\":true}]")) {
-        goto done;
-    }
+    if (!ext_status_id || !smoke_reply(peer, ipc, ext_status_id, ext_status_reply)) goto done;
     if (vault_id && !smoke_reply(peer, ipc, vault_id, "\"ok\":true,\"backend\":\"keyring\",\"state\":\"ready\"")) {
         goto done;
     }
@@ -5161,41 +5191,23 @@ static bool smoke_ext_manager_preferences(mzt_renderer *rnd) {
             "\"values\":{\"wrong\":true},\"restart_required\":false") ||
         !st->ext_settings.has_error || st->ext_settings.loaded) goto done;
 
-    step = "load valid multi-type scrollable schema";
-    static const char valid_settings[] =
-        "\"ok\":true,\"extension_id\":\"ext.cfg\",\"restart_required\":false,"
-        "\"settings\":["
-        "{\"key\":\"enable_cache\",\"type\":\"bool\",\"label\":\"Enable local cache\",\"description\":\"Store responses for faster browsing.\",\"default\":true},"
-        "{\"key\":\"stream_quality\",\"type\":\"choice\",\"label\":\"Preferred quality\",\"description\":\"Upstream stream preference.\",\"default\":\"std\","
-         "\"options\":[{\"id\":\"std\",\"label\":\"Standard\"},{\"id\":\"hi\",\"label\":\"High Fidelity\"}]},"
-        "{\"key\":\"max_items\",\"type\":\"int\",\"label\":\"Page size\",\"description\":\"Items requested per page.\",\"default\":20,\"min\":10,\"max\":100,\"step\":10},"
-        "{\"key\":\"region_tag\",\"type\":\"text\",\"label\":\"Region tag\",\"description\":\"Short region code.\",\"default\":\"en-US\",\"max_length\":8},"
-        "{\"key\":\"extra_1\",\"type\":\"bool\",\"label\":\"Extra toggle 1\",\"default\":false},"
-        "{\"key\":\"extra_2\",\"type\":\"bool\",\"label\":\"Extra toggle 2\",\"default\":false},"
-        "{\"key\":\"extra_3\",\"type\":\"bool\",\"label\":\"Extra toggle 3\",\"default\":false},"
-        "{\"key\":\"extra_4\",\"type\":\"bool\",\"label\":\"Extra toggle 4\",\"default\":false},"
-        "{\"key\":\"extra_5\",\"type\":\"bool\",\"label\":\"Extra toggle 5\",\"default\":false},"
-        "{\"key\":\"extra_6\",\"type\":\"bool\",\"label\":\"Extra toggle 6\",\"default\":false},"
-        "{\"key\":\"extra_7\",\"type\":\"bool\",\"label\":\"Extra toggle 7\",\"default\":false},"
-        "{\"key\":\"extra_8\",\"type\":\"bool\",\"label\":\"Extra toggle 8\",\"default\":false}"
-        "],"
-        "\"values\":{\"enable_cache\":true,\"stream_quality\":\"std\",\"max_items\":20,\"region_tag\":\"en-US\","
-        "\"extra_1\":false,\"extra_2\":false,\"extra_3\":false,\"extra_4\":false,"
-        "\"extra_5\":false,\"extra_6\":false,\"extra_7\":false,\"extra_8\":false}";
+    step = "load valid multi-type scrollable schema without Save button";
     if (!mzt_ipc_ext_settings_get(ipc, "ext.cfg")) goto done;
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     uint64_t cfg_get_3 = smoke_command_id(wire, "extension-settings-get");
-    if (!cfg_get_3 || !smoke_reply(peer, ipc, cfg_get_3, valid_settings) ||
+    if (!cfg_get_3 ||
+        !smoke_reply(peer, ipc, cfg_get_3,
+            smoke_ext_cfg_reply(reply_buf, sizeof(reply_buf), true, "std", 20, "en-US", false)) ||
         !st->ext_settings.loaded || st->ext_settings.field_count != 12 ||
         !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
         !smoke_has_mgr_hit(ui, MZT_MGR_HIT_EXT_PREFS_OPEN, -1)) goto done;
 
-    step = "open preferences editor, scroll, edit bool/choice/int/text";
     if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_EXT_PREFS_OPEN, -1, -1) ||
         !ui->ext_mgr_prefs_open ||
         !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
         ui->ext_mgr_prefs_max_scroll <= 1.0 ||
         !smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, "Extension-global") ||
+        smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, "Save") ||
         smoke_frame_has_text(&frame, 0U, "\xE2\x80\x94")) goto done;
 
     gishur_box det_box = {0};
@@ -5205,53 +5217,298 @@ static bool smoke_ext_manager_preferences(mzt_renderer *rnd) {
     ui->ext_mgr_prefs_scroll_y = 0.0;
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
 
-    /* Toggle bool field 0 */
+    step = "bool toggle saves immediately, drops stale get, and surfaces restart_required";
     if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_BOOL, -1, 0) ||
-        ui->ext_mgr_prefs_draft[0].b != false || !ui->ext_mgr_prefs_dirty) goto done;
+        ui->ext_mgr_prefs_draft[0].b != false || !st->ext_settings.saving) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t bool_set_id = smoke_command_id(wire, "extension-settings-set");
+    mzt_json *bool_cmd = smoke_find_command(wire, "extension-settings-set");
+    const mzt_json *bool_args = mzt_json_get(bool_cmd, "args");
+    const mzt_json *bool_vals = mzt_json_get(bool_args, "values");
+    bool bool_wire_ok = bool_set_id != 0ULL &&
+        strcmp(mzt_json_str(mzt_json_get(bool_args, "extension_id"), ""), "ext.cfg") == 0 &&
+        mzt_json_bool(mzt_json_get(bool_vals, "enable_cache"), true) == false &&
+        mzt_json_get(bool_vals, "stream_quality") == NULL &&
+        smoke_command_id(wire, "extension-connect") == 0ULL &&
+        smoke_command_id(wire, "extension-set-enabled") == 0ULL;
+    mzt_json_free(bool_cmd);
+    if (!bool_wire_ok) goto done;
 
-    /* Open choice popover for field 1 -> Esc closes popover only -> re-open and select option 1 */
+    /* Older in-flight get reply arriving while a write is in flight must be dropped */
+    if (!smoke_reply(peer, ipc, cfg_get_1,
+            "\"ok\":true,\"extension_id\":\"ext.cfg\",\"restart_required\":false,"
+            "\"settings\":[{\"key\":\"enable_cache\",\"type\":\"bool\",\"label\":\"Enable local cache\",\"default\":true}],"
+            "\"values\":{\"enable_cache\":true}") ||
+        !st->ext_settings.saving) goto done;
+
+    if (!smoke_reply(peer, ipc, bool_set_id,
+            smoke_ext_cfg_reply(reply_buf, sizeof(reply_buf), false, "std", 20, "en-US", true)) ||
+        !st->ext_settings.restart_required ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !ui->ext_mgr_prefs_open || ui->ext_mgr_prefs_dirty ||
+        !smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, "Restart required") ||
+        smoke_frame_has_text(&frame, 0U, "\xE2\x80\x94")) goto done;
+
+    step = "choice saves immediately and skips unchanged selection";
     if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_CHOICE, -1, 1) ||
         ui->ext_mgr_prefs_choice_open != 1 ||
         !mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
     send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
     if (ui->ext_mgr_prefs_choice_open >= 0 || !ui->ext_mgr_prefs_open) goto done;
+    /* Selecting the current option must not send a write */
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_CHOICE, -1, 1) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_CHOICE_ITEM, 1, 0) ||
+        smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) goto done;
+    /* Selecting a new option writes immediately */
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
         !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_CHOICE, -1, 1) ||
         !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
         !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_CHOICE_ITEM, 1, 1) ||
         ui->ext_mgr_prefs_draft[1].choice_idx != 1 ||
         ui->ext_mgr_prefs_choice_open >= 0) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t ch_set_id = smoke_command_id(wire, "extension-settings-set");
+    mzt_json *ch_cmd = smoke_find_command(wire, "extension-settings-set");
+    bool ch_wire_ok = ch_set_id != 0ULL &&
+        strcmp(mzt_json_str(mzt_json_get(mzt_json_get(mzt_json_get(ch_cmd, "args"), "values"), "stream_quality"), ""),
+               "hi") == 0;
+    mzt_json_free(ch_cmd);
+    if (!ch_wire_ok ||
+        !smoke_reply(peer, ipc, ch_set_id,
+            smoke_ext_cfg_reply(reply_buf, sizeof(reply_buf), false, "hi", 20, "en-US", true)) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        ui->ext_mgr_prefs_dirty) goto done;
 
-    /* Step int field 2 by +10 (20 -> 30) */
-    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
-        !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_INT_INC, -1, 2) ||
+    step = "stepper saves immediately and rejected bool update reverts visibly";
+    if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_INT_INC, -1, 2) ||
         strcmp(ui->ext_mgr_prefs_draft[2].text, "30") != 0) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t step_set_id = smoke_command_id(wire, "extension-settings-set");
+    mzt_json *step_cmd = smoke_find_command(wire, "extension-settings-set");
+    bool step_wire_ok = step_set_id != 0ULL &&
+        mzt_json_i64(mzt_json_get(mzt_json_get(mzt_json_get(step_cmd, "args"), "values"), "max_items"), 0) == 30;
+    mzt_json_free(step_cmd);
+    if (!step_wire_ok ||
+        !smoke_reply(peer, ipc, step_set_id,
+            smoke_ext_cfg_reply(reply_buf, sizeof(reply_buf), false, "hi", 30, "en-US", true)) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        ui->ext_mgr_prefs_dirty) goto done;
 
-    step = "client-side validation rejects out-of-bounds int and UTF-8 byte overflow text";
+    /* Rejected toggle reverts to authoritative value and surfaces error notice */
+    if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_BOOL, -1, 0)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t rej_bool_id = smoke_command_id(wire, "extension-settings-set");
+    if (!rej_bool_id ||
+        !smoke_reply(peer, ipc, rej_bool_id, "\"ok\":false,\"error\":\"Storage is read-only\"") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !ui->ext_mgr_prefs_open || !ui->ext_mgr_prefs_notice_is_error ||
+        strstr(ui->ext_mgr_prefs_notice, "Storage is read-only") == NULL ||
+        ui->ext_mgr_prefs_draft[0].b != false) goto done;
+
+    step = "typed int validation, Escape revert, Enter commit, and unchanged Enter no-op";
+    if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_TEXT, -1, 2) ||
+        ui->ext_mgr_prefs_focus_field != 2) goto done;
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
+    send_text_ev(ui, ipc, "999");
+    if (smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U ||
+        ui->ext_mgr_prefs_draft[2].err[0] == '\0') goto done;
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    if (smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U ||
+        !ui->ext_mgr_prefs_notice_is_error || ui->ext_mgr_prefs_draft[2].err[0] == '\0' ||
+        ui->ext_mgr_prefs_focus_field != 2) goto done;
+    /* Escape reverts in-progress text and stays inside Preferences */
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    if (smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U ||
+        !ui->ext_mgr_prefs_open || ui->ext_mgr_prefs_focus_field >= 0 ||
+        strcmp(ui->ext_mgr_prefs_draft[2].text, "30") != 0 ||
+        ui->ext_mgr_prefs_draft[2].err[0] != '\0') goto done;
+
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
         !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_TEXT, -1, 2) ||
         ui->ext_mgr_prefs_focus_field != 2) goto done;
     send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
-    send_text_ev(ui, ipc, "999");
-    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
-        !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_SAVE, -1, -1) ||
-        !ui->ext_mgr_prefs_notice_is_error || ui->ext_mgr_prefs_draft[2].err[0] == '\0' ||
-        smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) goto done;
-    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
     send_text_ev(ui, ipc, "50");
+    if (smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) goto done;
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t int_set_id = smoke_command_id(wire, "extension-settings-set");
+    mzt_json *int_cmd = smoke_find_command(wire, "extension-settings-set");
+    bool int_wire_ok = int_set_id != 0ULL && ui->ext_mgr_prefs_focus_field < 0 &&
+        mzt_json_i64(mzt_json_get(mzt_json_get(mzt_json_get(int_cmd, "args"), "values"), "max_items"), 0) == 50;
+    mzt_json_free(int_cmd);
+    if (!int_wire_ok ||
+        !smoke_reply(peer, ipc, int_set_id,
+            smoke_ext_cfg_reply(reply_buf, sizeof(reply_buf), false, "hi", 50, "en-US", true)) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        strcmp(ui->ext_mgr_prefs_draft[2].text, "50") != 0 || ui->ext_mgr_prefs_dirty) goto done;
+    /* Focusing and pressing Enter with an unchanged value must not write */
+    if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_TEXT, -1, 2)) goto done;
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    if (smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U ||
+        ui->ext_mgr_prefs_focus_field >= 0) goto done;
 
-    /* Text field 3 max_length=8: 5x 2-byte UTF-8 char = 10 bytes must be rejected */
+    step = "invalid text cue preserved across unrelated bool save and rejected text kept";
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
         !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_TEXT, -1, 3) ||
         ui->ext_mgr_prefs_focus_field != 3) goto done;
     send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
     send_text_ev(ui, ipc, "\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9");
+    if (smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U ||
+        ui->ext_mgr_prefs_draft[3].err[0] == '\0') goto done;
+    /* Toggling bool 0 saves bool 0 without sending invalid text 3, and preserves text 3 cue */
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
-        !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_SAVE, -1, -1) ||
-        !ui->ext_mgr_prefs_notice_is_error || ui->ext_mgr_prefs_draft[3].err[0] == '\0' ||
-        smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) goto done;
+        !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_BOOL, -1, 0)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t bool2_id = smoke_command_id(wire, "extension-settings-set");
+    mzt_json *bool2_cmd = smoke_find_command(wire, "extension-settings-set");
+    const mzt_json *bool2_vals = mzt_json_get(mzt_json_get(bool2_cmd, "args"), "values");
+    bool bool2_ok = bool2_id != 0ULL &&
+        mzt_json_bool(mzt_json_get(bool2_vals, "enable_cache"), false) == true &&
+        mzt_json_get(bool2_vals, "region_tag") == NULL;
+    mzt_json_free(bool2_cmd);
+    if (!bool2_ok ||
+        !smoke_reply(peer, ipc, bool2_id,
+            smoke_ext_cfg_reply(reply_buf, sizeof(reply_buf), true, "hi", 50, "en-US", true)) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        ui->ext_mgr_prefs_draft[0].b != true ||
+        ui->ext_mgr_prefs_draft[3].err[0] == '\0') goto done;
+
+    /* Rejected text commit must preserve typed value and show error, allowing retry */
+    if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_TEXT, -1, 3) ||
+        ui->ext_mgr_prefs_focus_field != 3) goto done;
     send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
     send_text_ev(ui, ipc, "pt-BR");
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t rej_txt_id = smoke_command_id(wire, "extension-settings-set");
+    if (!rej_txt_id ||
+        !smoke_reply(peer, ipc, rej_txt_id, "\"ok\":false,\"error\":\"Disk full\"") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        strcmp(ui->ext_mgr_prefs_draft[3].text, "pt-BR") != 0 ||
+        !ui->ext_mgr_prefs_notice_is_error || ui->ext_mgr_prefs_draft[3].err[0] == '\0') goto done;
+    if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_TEXT, -1, 3)) goto done;
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t retry_txt_id = smoke_command_id(wire, "extension-settings-set");
+    if (!retry_txt_id ||
+        !smoke_reply(peer, ipc, retry_txt_id,
+            smoke_ext_cfg_reply(reply_buf, sizeof(reply_buf), true, "hi", 50, "pt-BR", true)) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        strcmp(ui->ext_mgr_prefs_draft[3].text, "pt-BR") != 0 ||
+        ui->ext_mgr_prefs_draft[3].err[0] != '\0' || ui->ext_mgr_prefs_dirty) goto done;
+
+    step = "blur commits on Back, sheet close/reopen, and helper switch";
+    if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_TEXT, -1, 3)) goto done;
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
+    send_text_ev(ui, ipc, "de-DE");
+    if (smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) goto done;
+    if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_BACK, -1, -1) ||
+        ui->ext_mgr_prefs_open) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t back_set_id = smoke_command_id(wire, "extension-settings-set");
+    mzt_json *back_cmd = smoke_find_command(wire, "extension-settings-set");
+    bool back_ok = back_set_id != 0ULL &&
+        strcmp(mzt_json_str(mzt_json_get(mzt_json_get(mzt_json_get(back_cmd, "args"), "values"), "region_tag"), ""),
+               "de-DE") == 0;
+    mzt_json_free(back_cmd);
+    if (!back_ok ||
+        !smoke_reply(peer, ipc, back_set_id,
+            smoke_ext_cfg_reply(reply_buf, sizeof(reply_buf), true, "hi", 50, "de-DE", true)) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, "Restart required") ||
+        !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_EXT_PREFS_OPEN, -1, -1) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        strcmp(ui->ext_mgr_prefs_draft[3].text, "de-DE") != 0) goto done;
+
+    /* Commit valid text on sheet close, then reopen and verify persisted state */
+    if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_TEXT, -1, 3)) goto done;
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
+    send_text_ev(ui, ipc, "ja-JP");
+    if (smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) goto done;
+    gishur_box close_box = {0};
+    if (!mzt_find_box(&ui->last_sheet_gframe, ID_SH_CLOSE, &close_box)) goto done;
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT,
+                      close_box.x + close_box.width * 0.5f,
+                      close_box.y + close_box.height * 0.5f, 1U);
+    send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT,
+                      close_box.x + close_box.width * 0.5f,
+                      close_box.y + close_box.height * 0.5f, 1U);
+    if (ui->active_sheet != MZT_SHEET_NONE) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t close_set_id = smoke_command_id(wire, "extension-settings-set");
+    mzt_json *close_cmd = smoke_find_command(wire, "extension-settings-set");
+    bool close_ok = close_set_id != 0ULL &&
+        strcmp(mzt_json_str(mzt_json_get(mzt_json_get(mzt_json_get(close_cmd, "args"), "values"), "region_tag"), ""),
+               "ja-JP") == 0;
+    mzt_json_free(close_cmd);
+    if (!close_ok ||
+        !smoke_reply(peer, ipc, close_set_id,
+            smoke_ext_cfg_reply(reply_buf, sizeof(reply_buf), true, "hi", 50, "ja-JP", true))) goto done;
+
+    mzt_ui_set_sheet(ui, MZT_SHEET_AUTH, NULL);
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t reopen_status_id = smoke_command_id(wire, "extensions-status");
+    uint64_t reopen_vault_id = smoke_command_id(wire, "extension-vault-status");
+    uint64_t reopen_get_id = smoke_command_id(wire, "extension-settings-get");
+    mzt_json *reopen_get_cmd = smoke_find_command(wire, "extension-settings-get");
+    bool reopen_get_ext_ok = reopen_get_id != 0ULL &&
+        strcmp(mzt_json_str(mzt_json_get(mzt_json_get(reopen_get_cmd, "args"), "extension_id"), ""), "ext.cfg") == 0;
+    mzt_json_free(reopen_get_cmd);
+    if (!reopen_status_id || !smoke_reply(peer, ipc, reopen_status_id, ext_status_reply)) goto done;
+    if (reopen_vault_id &&
+        !smoke_reply(peer, ipc, reopen_vault_id, "\"ok\":true,\"backend\":\"keyring\",\"state\":\"ready\"")) goto done;
+    if (!reopen_get_id) {
+        mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+        (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+        reopen_get_id = smoke_command_id(wire, "extension-settings-get");
+        reopen_get_cmd = smoke_find_command(wire, "extension-settings-get");
+        reopen_get_ext_ok = reopen_get_id != 0ULL &&
+            strcmp(mzt_json_str(mzt_json_get(mzt_json_get(reopen_get_cmd, "args"), "extension_id"), ""), "ext.cfg") == 0;
+        mzt_json_free(reopen_get_cmd);
+    }
+    if (!reopen_get_ext_ok ||
+        !smoke_reply(peer, ipc, reopen_get_id,
+            smoke_ext_cfg_reply(reply_buf, sizeof(reply_buf), true, "hi", 50, "ja-JP", true)) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_EXT_PREFS_OPEN, -1, -1) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        strcmp(ui->ext_mgr_prefs_draft[3].text, "ja-JP") != 0 ||
+        !smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, "Restart required")) goto done;
+
+    /* Helper switch commits active valid text for ext.cfg and drops its late reply */
+    if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_TEXT, -1, 3)) goto done;
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
+    send_text_ev(ui, ipc, "fr-FR");
+    if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_EXT_ROW, 0, -1)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t sw_set_id = smoke_command_id(wire, "extension-settings-set");
+    uint64_t sw_get_id = smoke_command_id(wire, "extension-settings-get");
+    mzt_json *sw_cmd = smoke_find_command(wire, "extension-settings-set");
+    bool sw_ok = sw_set_id != 0ULL && sw_get_id != 0ULL &&
+        strcmp(mzt_json_str(mzt_json_get(mzt_json_get(sw_cmd, "args"), "extension_id"), ""), "ext.cfg") == 0 &&
+        strcmp(mzt_json_str(mzt_json_get(mzt_json_get(mzt_json_get(sw_cmd, "args"), "values"), "region_tag"), ""),
+               "fr-FR") == 0;
+    mzt_json_free(sw_cmd);
+    if (!sw_ok ||
+        !smoke_reply(peer, ipc, sw_set_id,
+            smoke_ext_cfg_reply(reply_buf, sizeof(reply_buf), true, "hi", 50, "fr-FR", true)) ||
+        strcmp(st->ext_settings.extension_id, "ext.plain") != 0 || st->ext_settings.loaded ||
+        !smoke_reply(peer, ipc, sw_get_id,
+            "\"ok\":true,\"extension_id\":\"ext.plain\",\"settings\":[],\"values\":{},\"restart_required\":false") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_EXT_ROW, 1, -1)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t back_cfg_get_id = smoke_command_id(wire, "extension-settings-get");
+    if (!back_cfg_get_id ||
+        !smoke_reply(peer, ipc, back_cfg_get_id,
+            smoke_ext_cfg_reply(reply_buf, sizeof(reply_buf), true, "hi", 50, "fr-FR", true)) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_EXT_PREFS_OPEN, -1, -1) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        strcmp(ui->ext_mgr_prefs_draft[3].text, "fr-FR") != 0) goto done;
 
     step = "IPC direct duplicate and type/bounds rejection";
     {
@@ -5269,48 +5526,7 @@ static bool smoke_ext_manager_preferences(mzt_renderer *rnd) {
             smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) goto done;
     }
 
-    step = "save sends extension-settings-set and surfaces restart_required";
-    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
-        !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_SAVE, -1, -1)) goto done;
-    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
-    uint64_t set_id = smoke_command_id(wire, "extension-settings-set");
-    mzt_json *set_cmd = smoke_find_command(wire, "extension-settings-set");
-    const mzt_json *set_args = mzt_json_get(set_cmd, "args");
-    const mzt_json *set_vals = mzt_json_get(set_args, "values");
-    bool set_wire_ok = set_id != 0ULL &&
-        strcmp(mzt_json_str(mzt_json_get(set_args, "extension_id"), ""), "ext.cfg") == 0 &&
-        mzt_json_bool(mzt_json_get(set_vals, "enable_cache"), true) == false &&
-        strcmp(mzt_json_str(mzt_json_get(set_vals, "stream_quality"), ""), "hi") == 0 &&
-        mzt_json_i64(mzt_json_get(set_vals, "max_items"), 0) == 50 &&
-        strcmp(mzt_json_str(mzt_json_get(set_vals, "region_tag"), ""), "pt-BR") == 0;
-    mzt_json_free(set_cmd);
-    if (!set_wire_ok) goto done;
-
-    /* Simulate an older in-flight get reply arriving after Save was sent: must be dropped */
-    if (!smoke_reply(peer, ipc, cfg_get_1,
-            "\"ok\":true,\"extension_id\":\"ext.cfg\",\"restart_required\":false,"
-            "\"settings\":[{\"key\":\"enable_cache\",\"type\":\"bool\",\"label\":\"Enable local cache\",\"default\":true}],"
-            "\"values\":{\"enable_cache\":true}") ||
-        !st->ext_settings.saving) goto done;
-
-    /* Reply with updated values + restart_required: true */
-    if (!smoke_reply(peer, ipc, set_id,
-            "\"ok\":true,\"extension_id\":\"ext.cfg\",\"restart_required\":true,"
-            "\"settings\":["
-            "{\"key\":\"enable_cache\",\"type\":\"bool\",\"label\":\"Enable local cache\",\"default\":true},"
-            "{\"key\":\"stream_quality\",\"type\":\"choice\",\"label\":\"Preferred quality\",\"default\":\"std\","
-             "\"options\":[{\"id\":\"std\",\"label\":\"Standard\"},{\"id\":\"hi\",\"label\":\"High Fidelity\"}]},"
-            "{\"key\":\"max_items\",\"type\":\"int\",\"label\":\"Page size\",\"default\":20,\"min\":10,\"max\":100,\"step\":10},"
-            "{\"key\":\"region_tag\",\"type\":\"text\",\"label\":\"Region tag\",\"default\":\"en-US\",\"max_length\":8}"
-            "],"
-            "\"values\":{\"enable_cache\":false,\"stream_quality\":\"hi\",\"max_items\":50,\"region_tag\":\"pt-BR\"}") ||
-        !st->ext_settings.restart_required ||
-        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
-        ui->ext_mgr_prefs_dirty ||
-        !smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, "Restart required") ||
-        smoke_frame_has_text(&frame, 0U, "\xE2\x80\x94")) goto done;
-
-    step = "reset sends reset:true and restores defaults";
+    step = "reset sends reset:true, restores defaults, and clamped stepper avoids no-op write";
     if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_RESET, -1, -1)) goto done;
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     uint64_t reset_id = smoke_command_id(wire, "extension-settings-set");
@@ -5319,24 +5535,31 @@ static bool smoke_ext_manager_preferences(mzt_renderer *rnd) {
     bool rst_wire_ok = reset_id != 0ULL &&
         strcmp(mzt_json_str(mzt_json_get(rst_args, "extension_id"), ""), "ext.cfg") == 0 &&
         mzt_json_bool(mzt_json_get(rst_args, "reset"), false) == true &&
-        mzt_json_get(rst_args, "values") == NULL;
+        mzt_json_get(rst_args, "values") == NULL &&
+        smoke_command_id(wire, "extension-connect") == 0ULL &&
+        smoke_command_id(wire, "extension-set-enabled") == 0ULL;
     mzt_json_free(rst_cmd);
     if (!rst_wire_ok ||
         !smoke_reply(peer, ipc, reset_id,
-            "\"ok\":true,\"extension_id\":\"ext.cfg\",\"restart_required\":true,"
-            "\"settings\":["
-            "{\"key\":\"enable_cache\",\"type\":\"bool\",\"label\":\"Enable local cache\",\"default\":true},"
-            "{\"key\":\"stream_quality\",\"type\":\"choice\",\"label\":\"Preferred quality\",\"default\":\"std\","
-             "\"options\":[{\"id\":\"std\",\"label\":\"Standard\"},{\"id\":\"hi\",\"label\":\"High Fidelity\"}]},"
-            "{\"key\":\"max_items\",\"type\":\"int\",\"label\":\"Page size\",\"default\":20,\"min\":10,\"max\":100,\"step\":10},"
-            "{\"key\":\"region_tag\",\"type\":\"text\",\"label\":\"Region tag\",\"default\":\"en-US\",\"max_length\":8}"
-            "],"
-            "\"values\":{\"enable_cache\":true,\"stream_quality\":\"std\",\"max_items\":20,\"region_tag\":\"en-US\"}") ||
+            smoke_ext_cfg_reply(reply_buf, sizeof(reply_buf), true, "std", 20, "en-US", true)) ||
         !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
         ui->ext_mgr_prefs_draft[0].b != true ||
         ui->ext_mgr_prefs_draft[1].choice_idx != 0 ||
         strcmp(ui->ext_mgr_prefs_draft[2].text, "20") != 0 ||
-        strcmp(ui->ext_mgr_prefs_draft[3].text, "en-US") != 0) goto done;
+        strcmp(ui->ext_mgr_prefs_draft[3].text, "en-US") != 0 ||
+        !smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, "Restart required")) goto done;
+
+    /* Decrement to min=10, then decrement again at min must not send a redundant write */
+    if (!smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_INT_DEC, -1, 2)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t dec_id = smoke_command_id(wire, "extension-settings-set");
+    if (!dec_id ||
+        !smoke_reply(peer, ipc, dec_id,
+            smoke_ext_cfg_reply(reply_buf, sizeof(reply_buf), true, "std", 10, "en-US", true)) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        strcmp(ui->ext_mgr_prefs_draft[2].text, "10") != 0 ||
+        !smoke_click_mgr_hit(ui, ipc, MZT_MGR_HIT_PREF_INT_DEC, -1, 2) ||
+        smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) goto done;
 
     step = "reject malformed schemas (duplicates, invalid key, >24 fields, unknown type, out of bounds)";
     {
