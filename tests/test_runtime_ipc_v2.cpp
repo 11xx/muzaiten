@@ -2604,9 +2604,7 @@ void RuntimeIpcV2Test::multiplexedUncappedTrackAdvanceAndArtworkStatus()
         QCOMPARE(defExt.value(QStringLiteral("hit")).toBool(), false);
         QCOMPARE(defExt.value(QStringLiteral("status")).toString(), QStringLiteral("definitive_missing"));
 
-        // Add cover.png to album2Dir: cached miss without force_check, then force_check: true discovers it!
-        QVERIFY(writeSolidPng(QDir(fx.album2Dir).filePath(QStringLiteral("cover.png")), 160, 160, 200, 60, 40));
-
+        // A negative is reusable while the directory is unchanged.
         const QJsonObject cachedMiss = client.requestWithId(QStringLiteral("artwork-resolve"), qint64{34}, {
             {QStringLiteral("source"), QStringLiteral("local")},
             {QStringLiteral("directory"), fx.album2Dir},
@@ -2616,6 +2614,18 @@ void RuntimeIpcV2Test::multiplexedUncappedTrackAdvanceAndArtworkStatus()
         QVERIFY(cachedMiss.value(QStringLiteral("ok")).toBool());
         QCOMPARE(cachedMiss.value(QStringLiteral("hit")).toBool(), false);
         QCOMPARE(cachedMiss.value(QStringLiteral("status")).toString(), QStringLiteral("definitive_missing"));
+
+        // Creating the sidecar must invalidate that negative without a forced
+        // check, an unrelated library notification or an explicit cache clear.
+        QVERIFY(writeSolidPng(QDir(fx.album2Dir).filePath(QStringLiteral("cover.png")), 160, 160, 200, 60, 40));
+        const auto discovered = client.request(QStringLiteral("artwork-resolve"), {
+            {QStringLiteral("source"), QStringLiteral("local")},
+            {QStringLiteral("directory"), fx.album2Dir},
+            {QStringLiteral("size"), 200},
+        });
+        QVERIFY(discovered.value(QStringLiteral("ok")).toBool());
+        QVERIFY(discovered.value(QStringLiteral("hit")).toBool());
+        QCOMPARE(discovered.value(QStringLiteral("status")).toString(), QStringLiteral("ready"));
 
         const QString extraRoot = QDir(fx.tempDir.path()).filePath(QStringLiteral("extra-root"));
         QVERIFY(QDir().mkpath(extraRoot));
@@ -2642,6 +2652,7 @@ void RuntimeIpcV2Test::multiplexedUncappedTrackAdvanceAndArtworkStatus()
         QCOMPARE(forcedHit.value(QStringLiteral("status")).toString(), QStringLiteral("ready"));
         const QString forcedKey = forcedHit.value(QStringLiteral("cache_key")).toString();
         const QString forcedPath = forcedHit.value(QStringLiteral("path")).toString();
+        QCOMPARE(forcedKey, discovered.value(QStringLiteral("cache_key")).toString());
         QVERIFY(!forcedKey.isEmpty());
         QVERIFY(QFileInfo::exists(forcedPath));
         const auto originalStat = QFileInfo(forcedPath).lastModified();
@@ -10944,6 +10955,7 @@ void RuntimeIpcV2Test::artworkMetaCacheProjectionAndPinIsolation()
     QVERIFY(hPubToAcctB.has_value());
     QCOMPARE(hPubToAcctB->artworkRef, u"pub-ref"_s);
     QVERIFY(hPubToAcctB->isPublic);
+    QVERIFY(hPubToAcctB->connectionId.isEmpty());
 
     const auto hPrivToAcctA = coreApp->lookupCachedExtensionArtwork(privUri, u"acct-A"_s, &blocked);
     QVERIFY(hPrivToAcctA.has_value());
@@ -11576,14 +11588,15 @@ void RuntimeIpcV2Test::artworkAvgRgbOmitWhenUnknownAndTelemetryExplainDefaults()
 void RuntimeIpcV2Test::extensionArtworkItemFetchSelfHealCatalogueSubjectAndCacheClear_data()
 {
     QTest::addColumn<QString>("mode");
-    for (const char *mode : {"cold", "warm", "resident", "binding", "unavailable", "provisional", "schedule"})
+    for (const char *mode : {"cold", "warm", "resident", "binding", "unavailable", "provisional", "schedule", "conflict"})
         QTest::newRow(mode) << QString::fromLatin1(mode);
 }
 
 void RuntimeIpcV2Test::extensionArtworkItemFetchSelfHealCatalogueSubjectAndCacheClear()
 {
     QFETCH(QString, mode);
-    const bool schedule = mode == QStringLiteral("schedule");
+    const bool conflict = mode == QStringLiteral("conflict");
+    const bool schedule = mode == QStringLiteral("schedule") || conflict;
     using namespace Qt::StringLiterals;
     using namespace muzaiten::domain;
     using namespace muzaiten::musicdata;
@@ -11908,6 +11921,17 @@ for raw in sys.stdin:
         replacement.insert(u"generation"_s, 2);
         want[0] = replacement;
         QCOMPARE(sync(admin, want)[u"pending"_s].toInt(), 35);
+        RuntimeIpcV2::Version winner;
+        if (conflict) {
+            // One admitted request and one still awaiting a slot change descriptors.
+            const auto uri = u"muzaiten-ext:"_s + extId + u"/batch-"_s;
+            winner = ipc->artworkVersion(extId, {}, uri + u"5"_s, u"better"_s, {}, false, false);
+            const auto waiting = ipc->artworkVersion(extId, {}, uri + u"32"_s, u"better"_s, {}, false, false);
+            QVERIFY(winner && waiting);
+        } else {
+            // A Core evidence commit changes the library while service replies are in flight.
+            ipc->notifyLibraryChanged();
+        }
         QFile release(QDir(fx.tempDir.path()).filePath(u"release"_s));
         QVERIFY(release.open(QIODevice::WriteOnly));
         release.close();
@@ -11916,7 +11940,10 @@ for raw in sys.stdin:
             if (ev[u"type"_s] != u"artwork-ready"_s) return false;
             for (const auto &value : ev[u"items"_s].toArray()) {
                 const auto row = value.toObject();
-                if (row[u"status"_s] == u"ready"_s) seen.insert(row[u"key"_s].toString(), row);
+                const auto key = row[u"key"_s].toString();
+                const bool stale = conflict && (key == u"5"_s || key == u"32"_s);
+                if (row[u"status"_s] == (stale ? u"superseded"_s : u"ready"_s))
+                    seen.insert(key, row);
             }
             return seen.size() >= 35;
         }, 10000));
@@ -11928,6 +11955,18 @@ for raw in sys.stdin:
             const auto row = ev[u"items"_s].toArray().at(0).toObject();
             return row[u"key"_s] == u"peer-copy"_s && row[u"status"_s] == u"ready"_s;
         }, 5000));
+        if (conflict) {
+            QCOMPARE(seen[u"5"_s][u"generation"_s].toInt(), 1);
+            QCOMPARE(seen[u"32"_s][u"generation"_s].toInt(), 1);
+            QVERIFY(seen[u"5"_s][u"path"_s].toString().isEmpty());
+            QVERIFY(seen[u"5"_s][u"content_id"_s].toString().isEmpty());
+            QVERIFY(!log().contains("ref=batch-32:"));
+            peer.close();
+            admin.close();
+            runtime.shutdown();
+            QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+            return;
+        }
         QCOMPARE(log().count("fetch:"), 36);
         QVERIFY(log().split('\n').at(6).contains("ref=batch-35:"));
         QVERIFY(!ipc->ensureArtworkStore()->probeExtensionSubject(
@@ -11962,7 +12001,7 @@ for raw in sys.stdin:
         request.extensionId = extId;
         request.subjectUri = lateUri;
         request.artworkRef = u"old"_s;
-        request.epoch = ipc->m_artworkGeneration;
+        request.epoch = ipc->m_artworkEvidenceEpoch;
         request.version = prior;
         request.transport = ipc->artworkTransport(extId);
         QString lateStatus;
@@ -12032,7 +12071,9 @@ for raw in sys.stdin:
         QVERIFY(before && before->direct.empty());
         // Exercise a missed admission at binding and recover through the next ordinary demand.
         if (unavailable) {
-            ipc->m_artworkOriginals.clear();
+            // Model a process restart with only the rendition and its
+            // persistent aliases available to the foreground catalogue.
+            ipc->resetArtworkEvidence();
         } else if (mode != u"binding"_s) {
             std::scoped_lock lock(ipc->m_artworkSignMutex);
             ipc->m_artworkSignQueuedBytes = RuntimeIpcV2::kMaxArtworkSignBytes;
@@ -12063,12 +12104,10 @@ for raw in sys.stdin:
     }
     if (unavailable) {
         ipc->notifyExtensionArtworkBound(pubUri, {});
-        QCOMPARE(resolvePublic().value(u"content_id"_s).toString(), jpg256Sha);
-        QVERIFY(ipc->m_inFlightArtworkSignKeys.isEmpty());
-        QVERIFY(ipc->m_submittedArtworkSignKeys.isEmpty());
         QCOMPARE(readLog().count(u"vid-pub-1"_s), 1);
-        // Only explicit demand may reacquire an evicted original.
-        QCOMPARE(resolvePublic(true).value(u"content_id"_s).toString(), jpg256Sha);
+        for (int i = 0; i < 3; ++i)
+            QCOMPARE(resolvePublic().value(u"content_id"_s).toString(), jpg256Sha);
+        QTRY_COMPARE_WITH_TIMEOUT(readLog().count(u"vid-pub-1"_s), 2, 4000);
     } else if (mode == u"binding"_s) {
         // Binding alone must reconcile the prior delivery without another request.
         QVERIFY(!ipc->m_inFlightArtworkSignKeys.isEmpty() || !ipc->m_submittedArtworkSignKeys.isEmpty());
@@ -12115,6 +12154,11 @@ for raw in sys.stdin:
     }, 8000));
 
     if (late) {
+        if (unavailable) {
+            ipc->resetArtworkEvidence();
+            QCOMPARE(resolvePublic().value(u"content_id"_s).toString(), jpg256Sha);
+            QVERIFY(ipc->m_activeCatalogueArtwork.isEmpty());
+        }
         QCOMPARE(readLog().count(u"vid-pub-1"_s), unavailable ? 2 : 1);
         runtime.shutdown();
         QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);

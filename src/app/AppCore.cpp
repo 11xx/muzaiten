@@ -8223,7 +8223,7 @@ std::optional<AppCore::CachedArtworkHint> AppCore::lookupCachedExtensionArtwork(
                 if (art.artworkRefDead || art.artworkRef.isEmpty()) return;
                 if (best && (best->provisional == art.artworkProvisional
                               ? art.updatedMs <= newest : art.artworkProvisional)) return;
-                best = CachedArtworkHint{art.artworkRef, art.artworkSha256, extId, keys.first().account,
+                best = CachedArtworkHint{art.artworkRef, art.artworkSha256, extId, owner.account,
                     it->listingId, it->recordingId, it->releaseId, owner.isPublic(),
                     art.artworkProvisional, art.artworkWidth, art.artworkHeight, it->albumKey};
                 newest = art.updatedMs;

@@ -1194,7 +1194,7 @@ std::optional<ArtworkStore::AliasRow> ArtworkStore::lookupAliasLocked(
 }
 
 bool ArtworkStore::putAliasLocked(AliasKind kind, const ExtensionRequest &request,
-                                  const std::string &contentId, int representationPx)
+                                  const std::string &contentId, int representationPx, bool revalidated)
 {
     const bool subject = kind == AliasKind::Subject;
     const auto &key = subject ? request.subjectUri : request.artworkRef;
@@ -1211,7 +1211,7 @@ bool ArtworkStore::putAliasLocked(AliasKind kind, const ExtensionRequest &reques
             if (next.sourceRef.empty()) next.sourceRef = old->sourceRef;
             if (next.representationPx <= 0) next.representationPx = old->representationPx;
             next.sourceVersion = std::max(next.sourceVersion, old->sourceVersion);
-        } else if (!stronger && next.sourceVersion == old->sourceVersion
+        } else if (!revalidated && !stronger && next.sourceVersion == old->sourceVersion
                    && (next.sourceRef.empty() || old->sourceRef.empty() || next.sourceRef == old->sourceRef)
                    && maxAvailableTierLocked(old->contentId) > maxAvailableTierLocked(contentId)) {
             // Fill an unknown locator without downgrading the live representation.
@@ -1251,14 +1251,14 @@ bool ArtworkStore::putAliasLocked(AliasKind kind, const ExtensionRequest &reques
 }
 
 void ArtworkStore::publishExtension(const ExtensionRequest &request, const std::string &contentId,
-                                    int representationPx)
+                                    int representationPx, bool revalidated)
 {
     const auto id = toLowerAscii(contentId);
     std::scoped_lock lock(dbMutex_);
     if (!isValidSha256Hex(id) || !maxAvailableTierLocked(id)) return;
     if (sqlite3_exec(db_, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK) return;
-    if (!putAliasLocked(AliasKind::Ref, request, id, representationPx)
-        || !putAliasLocked(AliasKind::Subject, request, id, representationPx)
+    if (!putAliasLocked(AliasKind::Ref, request, id, representationPx, revalidated)
+        || !putAliasLocked(AliasKind::Subject, request, id, representationPx, revalidated)
         || sqlite3_exec(db_, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK) {
         sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
     }

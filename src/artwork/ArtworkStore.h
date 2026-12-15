@@ -225,7 +225,7 @@ public:
     // Stage bytes with an empty extensionId, then publish only after validating
     // the consumer generation and owner. representationPx is the original side.
     void publishExtension(const ExtensionRequest &request, const std::string &contentId,
-                          int representationPx = 0);
+                          int representationPx = 0, bool revalidated = false);
     void invalidateExtension(const ExtensionRequest &request, const std::string &expectedContentId);
 
     [[nodiscard]] ProbeResult probeExtension(std::string_view extensionId,
@@ -433,7 +433,7 @@ private:
     };
     std::optional<AliasRow> lookupAliasLocked(AliasKind kind, const ExtensionRequest &request) const;
     bool putAliasLocked(AliasKind kind, const ExtensionRequest &request, const std::string &contentId,
-                        int representationPx);
+                        int representationPx, bool revalidated = false);
     ExtensionSelection selectExtensionLocked(const ExtensionRequest &request, int tier,
                                              bool allowLowerTierFallback) const;
     struct PruneCursor {

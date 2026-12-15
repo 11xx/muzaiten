@@ -82,6 +82,14 @@ visit. A public image can be reused across accounts. An account-specific
 binding stays with its owner. A temporary service thumbnail can fill the
 space until a confirmed image arrives.
 
+The runtime keeps a bounded set of original service images in memory for
+measurement. After a restart or eviction, opening a live catalogue view
+can request an original again if a linked recording lacks measurements.
+The cached cover remains available during the check. Only bytes matching
+the displayed image qualify. A changed image needs its own observation.
+Export uses the evidence already held for the selected revision and
+cannot initiate a download.
+
 Views request 64, 128, 256 or 512 pixels. Now Playing can also request
 1024 pixels. The cache stores opaque covers as JPEG and covers with
 transparency as PNG. Smaller sizes can be generated during the same decode.

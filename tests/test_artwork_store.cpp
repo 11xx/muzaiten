@@ -1108,6 +1108,15 @@ void testExtensionOwnershipAndSelection()
     CHECK(store.probeExtension("ext", "A", "cover", "", 256).contentId == mid);
     CHECK(store.selectExtension(versioned, 256).probe.contentId == mid);
 
+    // A successful forced refresh supersedes a larger stale image at the
+    // same locator. Ordinary warm admissions cannot downgrade a known tier.
+    store.publishExtension(versioned, low, 64, true);
+    CHECK(store.probeExtension("ext", "A", "cover", "", 64).contentId == low);
+    CHECK(store.probeExtensionSubject("ext", "A", "versioned", 64).contentId == low);
+    versioned.provisional = true;
+    store.publishExtension(versioned, high, 512, true);
+    CHECK(store.selectExtension(versioned, 64).probe.contentId == low);
+
     ExtensionRequest poster{"ext", "", "poster", "temp", {}, true};
     store.publishExtension(poster, high);
     poster.provisional = false;

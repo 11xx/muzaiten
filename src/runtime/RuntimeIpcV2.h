@@ -170,6 +170,7 @@ private:
         QString transport = {};
         QString requestedRef = {};
         bool requestedProvisional = false;
+        std::string evidenceDigest = {};
     };
 
     struct ArtworkSyncItem {
@@ -427,6 +428,7 @@ private:
     quint64 retainArtworkOriginal(const PendingExtensionArtworkRequest &req, const std::vector<std::uint8_t> &bytes);
     void acceptExtensionArtwork(const PendingExtensionArtworkRequest &req, const std::string &digest, quint64 original);
     void reconcileExtensionArtwork(const QString &uri, const QString &owner, const std::string &digest);
+    void recoverArtworkOriginal(const ArtworkSyncItem &item, const std::string &digest);
     void reconcileLocalArtwork(const QString &directory, const QString &path, const std::string &digest,
                                int tier, const muzaiten::artwork::ResolveResult *source = nullptr);
     void resetArtworkEvidence();
@@ -732,6 +734,7 @@ private:
     quint64 m_nextArtworkOriginal = 0;
     QCache<quint64, std::vector<std::uint8_t>> m_artworkOriginals{kMaxArtworkSignBytes};
     QCache<ArtworkSubject, ArtworkEvidenceSource> m_artworkEvidenceSources{1024};
+    QCache<ArtworkSubject, std::string> m_originalRecoveryAttempts{512};
     QCache<QString, qint64> m_deferredArtworkSigns{1024};
     QCache<QString, ArtworkSignJob> m_localArtworkSources{1024};
     QSet<QString> m_localArtworkEvidenceLookups;
