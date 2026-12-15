@@ -201,6 +201,7 @@ struct mzt_studio_bridge {
     bool pins_visible;
     bool pins_dirty_save;
     bool swallow_app_mouse_up;
+    bool pin_key_down;
 };
 
 static const umber_studio_tab MZT_STUDIO_TABS[4] = {
@@ -2877,7 +2878,8 @@ bool mzt_studio_bridge_handle_event(mzt_studio_bridge *b, mzt_ui *ui, mzt_render
             if (out_consumed != NULL) *out_consumed = true;
             return true;
         }
-        if (ev->key.key == SDLK_F9 && plain_mod && !capture_kb) {
+        if (ev->key.key == SDLK_F9 && !ev->key.repeat) b->pin_key_down = plain_mod && !capture_kb;
+        if (ev->key.key == SDLK_F9 && b->pin_key_down) {
             if (out_consumed != NULL) *out_consumed = true;
             if (ev->key.repeat) return false;
             return mzt_studio_bridge_toggle_pins_for_ui(b, ui, main_win);
@@ -2887,7 +2889,8 @@ bool mzt_studio_bridge_handle_event(mzt_studio_bridge *b, mzt_ui *ui, mzt_render
             if (out_consumed != NULL) *out_consumed = true;
             return false;
         }
-        if (ev->key.key == SDLK_F9 && plain_mod && !capture_kb) {
+        if (ev->key.key == SDLK_F9 && b->pin_key_down) {
+            b->pin_key_down = false;
             if (out_consumed != NULL) *out_consumed = true;
             return false;
         }

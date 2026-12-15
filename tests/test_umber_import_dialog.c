@@ -286,6 +286,7 @@ static void test_picker_and_recording_matches(void) {
     mzt_dialogs_close(ui, NULL);
 
     /* Recording matches dialog renders Accept / Withdraw pills and submits selected match. */
+    snprintf(state->store_generation, sizeof(state->store_generation), "generation_fixture");
     mzt_dialogs_open_playlist_action(ui, MZT_PLAYLIST_DIALOG_MATCHES, &pl, &item, NULL, ipc, NULL);
     req = read_command("portable-matches");
     send_reply(req,

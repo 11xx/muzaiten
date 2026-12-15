@@ -141,6 +141,10 @@ static void check_footer_pair_alignment(mzt_dialog_id id, const char *cancel_lbl
             primary_box = h->rect;
         }
     }
+    if (!found_cancel || !found_primary) {
+        for (int i = 0; i < g_ui->dlg.hit_count; ++i)
+            if (g_ui->dlg.hits[i].rect.y > ftr_top) fprintf(stderr, "footer %s\n", g_ui->dlg.hits[i].label);
+    }
     CHECK(found_cancel && found_primary);
     CHECK(cancel_box.x + cancel_box.width <= primary_box.x - 1.0f);
     CHECK(fabsf(cancel_box.y - primary_box.y) < 1.0f);
@@ -172,7 +176,7 @@ static void check_scrobbler_confirm_safety(void) {
 }
 
 static void check_combo_and_escape(void) {
-    mzt_dialogs_open(g_ui, MZT_DLG_STOP_AFTER, g_ipc, NULL);
+    mzt_dialogs_open(g_ui, MZT_DLG_PLAYBACK_PROFILE, g_ipc, NULL);
     (void)build_and_verify_access(1280, 800, NULL);
 
     gishur_box combo = {0};
@@ -196,7 +200,7 @@ static void check_combo_and_escape(void) {
 
     /* First Escape dismisses combo only; second Escape dismisses dialog. */
     CHECK(mzt_dialogs_handle_key(g_ui, SDLK_ESCAPE, SDL_KMOD_NONE, g_ipc, NULL));
-    CHECK(!g_ui->dlg.combo.open && g_ui->dlg.active == MZT_DLG_STOP_AFTER);
+    CHECK(!g_ui->dlg.combo.open && g_ui->dlg.active == MZT_DLG_PLAYBACK_PROFILE);
     CHECK(mzt_dialogs_handle_key(g_ui, SDLK_ESCAPE, SDL_KMOD_NONE, g_ipc, NULL));
     CHECK(g_ui->dlg.active == MZT_DLG_NONE);
 }
@@ -269,8 +273,8 @@ int main(void) {
             check_dialog_frame_invariants((mzt_dialog_id)id, 1280, 800);
             check_dialog_frame_invariants((mzt_dialog_id)id, 420, 340);
         }
-        check_footer_pair_alignment(MZT_DLG_PLAYBACK_PROFILE, "Cancel", "OK");
-        check_footer_pair_alignment(MZT_DLG_STOP_AFTER, "Cancel", "OK");
+        check_footer_pair_alignment(MZT_DLG_PLAYBACK_PROFILE, "Cancel", "Apply");
+        check_footer_pair_alignment(MZT_DLG_STOP_AFTER, "Cancel", "Stop after 60 minutes");
         check_footer_pair_alignment(MZT_DLG_PANEL_ORDER, "Cancel", "OK");
         check_footer_pair_alignment(MZT_DLG_ARTWORK_CACHE, "Cancel", "OK");
         check_footer_pair_alignment(MZT_DLG_KEYBINDINGS, "Cancel", "Save");
@@ -278,7 +282,7 @@ int main(void) {
         check_footer_pair_alignment(MZT_DLG_TRACK_INFO_CFG, "Cancel", "OK");
         check_footer_pair_alignment(MZT_DLG_RANKING, "Cancel", "Save");
         check_footer_pair_alignment(MZT_DLG_RADIO_CUSTOM, "Close", "Apply");
-        check_footer_pair_alignment(MZT_DLG_PLAYLIST_IMPORT, "Cancel", "Add");
+        check_footer_pair_alignment(MZT_DLG_PLAYLIST_IMPORT, "Cancel", "Import");
         check_scrobbler_confirm_safety();
         check_combo_and_escape();
         check_text_prompt_chrome(1280, 800);

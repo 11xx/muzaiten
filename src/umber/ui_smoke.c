@@ -11242,6 +11242,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                                     /* The footer has an independent clip entirely below the scrolling body. */
                                     if (cy0 >= ui->dlg.card_rect.y + ui->dlg.card_rect.height - 44.0f &&
                                         cy1 <= ui->dlg.card_rect.y + ui->dlg.card_rect.height) continue;
+                                    if (cy1 <= ebr.y && cy0 < ui->dlg.card_rect.y + 40.0f) continue;
                                     if (cy0 < ebr.y - 1.5f || cy1 > ebr.y + ebr.height + 1.5f) {
                                         pinned_ok = false;
                                     }

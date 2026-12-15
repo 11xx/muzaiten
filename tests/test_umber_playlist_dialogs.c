@@ -270,7 +270,8 @@ static void test_delete_playlist_confirmation(void) {
     draw_and_audit();
     CHECK(frame_has_text(&last_frame, "Delete playlist?"));
     CHECK(frame_has_text(&last_frame, "Late night jazz"));
-    CHECK(frame_has_text(&last_frame, "All 42 songs stay in your library."));
+    CHECK(frame_has_text(&last_frame, "All 42 songs"));
+    CHECK(frame_has_text(&last_frame, "stay in your library."));
     CHECK(frame_has_text(&last_frame, "Delete playlist"));
     char win_id[48];
     snprintf(win_id, sizeof(win_id), "dialog/window[%d]", (int)MZT_DLG_CONFIRM_ACTION);

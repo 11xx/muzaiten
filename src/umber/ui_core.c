@@ -8740,6 +8740,7 @@ void mzt_ui_set_sheet(mzt_ui *ui, mzt_sheet sheet, SDL_Window *win) {
     }
     if (ui->active_sheet != sheet) mzt_ui_cancel_modal_sb_drags(ui);
     if (ui->active_sheet == MZT_SHEET_AUTH && sheet != MZT_SHEET_AUTH) {
+        p6_password_set_focused(&ui->auth_password, false);
         mzt_scrub_auth_sheet_secret(ui, true);
     }
     if (ui->active_sheet == MZT_SHEET_SETTINGS && sheet != MZT_SHEET_SETTINGS) {

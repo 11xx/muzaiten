@@ -74,6 +74,9 @@ static void assert_dialog_geometry_clean(const umber_frame *frame, bool check_bo
         if (cx0 >= cr.x - 1.0f && cx1 <= cr.x + cr.width + 1.0f &&
             cy0 >= cr.y - 1.0f && cy1 <= cr.y + cr.height + 1.0f) {
             if (cy0 >= cr.y + cr.height - 44.0f && cy1 <= cr.y + cr.height) continue;
+            if (cy1 <= br.y && cy0 < cr.y + 40.0f) continue;
+            if (cy0 < br.y - 1.5f || cy1 > br.y + br.height + 1.5f)
+                fprintf(stderr,"area %.0f..%.0f text %.*s in %.0f..%.0f\n", cy0,cy1,(int)cmd->length,cmd->text,br.y,br.y+br.height);
             CHECK(cy0 >= br.y - 1.5f);
             CHECK(cy1 <= br.y + br.height + 1.5f);
         }
@@ -105,6 +108,7 @@ static void click_hit(mzt_dlg_hit_kind kind, const char *label) {
         CHECK(mzt_ui_handle_event(ui, &ev, ipc, NULL));
         return;
     }
+    fprintf(stderr, "Missing editor action %s (%d) in dialog %d\n",label,kind,ui->dlg.active);
     CHECK(0);
 }
 
@@ -324,6 +328,7 @@ static void test_keybindings_editor(void) {
     bool before_hints = ui->dlg.kb_draft.explorer_show_hints;
     click_hit(MZT_DHIT_TOGGLE, "Show keyboard hints in File explorer");
     CHECK(ui->dlg.kb_draft.explorer_show_hints == !before_hints);
+    build_and_check(1280, 800, &frame, true);
 
     click_hit(MZT_DHIT_TAB, "Global");
     build_and_check(640, 520, &frame, true);

@@ -8105,6 +8105,10 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     if (playlist_dialog && !d->notice[0] && ipc != NULL) {
         f_err = ipc->playlist_notice_error;
     }
+    if (d->active == MZT_DLG_RANKING && !f_notice[0] && (d->ranking_save_pending || d->ranking_draft_dirty)) {
+        f_notice = d->ranking_save_pending ? "Saving..." : "Unsaved changes";
+        f_err = false;
+    }
     if (f_notice[0] != '\0' && d->active != MZT_DLG_SOURCE_DIRS && d->active != MZT_DLG_GENRE_CURATION &&
         d->active != MZT_DLG_SEMANTIC_SEARCH && d->active != MZT_DLG_KEYBINDINGS &&
         d->active != MZT_DLG_RATING_REVIEW && d->active != MZT_DLG_DUPLICATE_COPIES) {
