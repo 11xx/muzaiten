@@ -4267,7 +4267,7 @@ void RadioTest::artistAudioCentroidAveragesUpToEightRatedAndAffinityGroupsDeterm
     addTrack(QStringLiteral("/artist/t03.flac"), QStringLiteral("T3"), 80, false, makeAffinity(5, 5, 0, 0, 5, 0), 103,
              {2.0F, 0.0F, 0.0F});
     addTrack(QStringLiteral("/artist/t04.flac"), QStringLiteral("T4"), 60, false, {}, 104, {1.0F, 0.0F, 0.0F});
-    addTrack(QStringLiteral("/artist/t05.flac"), QStringLiteral("T5"), -1, false, makeAffinity(0, 0, 0, 0, 0, 20), 105,
+    addTrack(QStringLiteral("/artist/t05.flac"), QStringLiteral("T5"), -1, false, makeAffinity(0, 0, 0, 0, 1, std::numeric_limits<int>::max()), 105,
              {0.0F, 5.0F, 0.0F});
     addTrack(QStringLiteral("/artist/t06.flac"), QStringLiteral("T6"), -1, false, makeAffinity(4, 4, 0, 0, 4, 0), 106,
              {0.0F, 2.0F, 0.0F});

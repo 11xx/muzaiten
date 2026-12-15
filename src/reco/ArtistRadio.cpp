@@ -22,10 +22,10 @@ int trackYear(const Track &track)
     return ok ? year : 0;
 }
 
-int trackAffinityScore(const Track &track, const QHash<QString, TrackScorer::Affinity> &affinities)
+qint64 trackAffinityScore(const Track &track, const QHash<QString, TrackScorer::Affinity> &affinities)
 {
     const TrackScorer::Affinity affinity = affinities.value(track.path);
-    return affinity.finished + affinity.listenCount + affinity.playEvents
+    return qint64{affinity.finished} + affinity.listenCount + affinity.playEvents
         + affinity.baselineMax - affinity.skipped;
 }
 
@@ -38,8 +38,8 @@ bool morePreferredTrack(const Track &left, const Track &right,
     if (left.effectiveRating0To100 >= 0 && left.hasUserRating != right.hasUserRating) {
         return left.hasUserRating;
     }
-    const int leftAffinity = trackAffinityScore(left, affinities);
-    const int rightAffinity = trackAffinityScore(right, affinities);
+    const auto leftAffinity = trackAffinityScore(left, affinities);
+    const auto rightAffinity = trackAffinityScore(right, affinities);
     if (leftAffinity != rightAffinity) {
         return leftAffinity > rightAffinity;
     }
