@@ -18776,7 +18776,7 @@ for raw in sys.stdin:
                     add(md::RecordKind::Listing, makeListingBody(lstMNeg, "youtube-music", "MahafNegK01", "public"));
                     add(md::RecordKind::Link, makeLinkBody(
                         md::TypeId::mint("link").format(), std::min(lstHNeg, lstMNeg), "same-as", std::max(lstHNeg, lstMNeg), "rejected", mahafOrigin));
-                    add(md::RecordKind::Occurrence, makeOccBody(md::TypeId::mint("occurrence").format(), recMNeg, "Mahaf Negative"));
+                    add(md::RecordKind::Occurrence, makeOccBody(md::TypeId::mint("occurrence").format(), recMNeg, "Mahaf Negative", lstMNeg));
                 });
             QVERIFY(importMztSync(mztNegSeed).has_value());
 
