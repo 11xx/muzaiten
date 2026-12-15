@@ -824,10 +824,11 @@ static void manager(mzt_access *a, const char *root, bool menu) {
         "Manage", "Manage extension", "Storage", "Install",
         "Retry on the same destination", "Hide warning and retain reports", "Review discard",
         "Cancel", "Discard reports and keep listening history",
-        "Preferences", "Back", "Save", "Reset to defaults",
+        "Preferences", "Back", "Reset to defaults",
         "Preference toggle", "Preference choice", "Preference option",
         "Decrease", "Increase", "Preference value"
     };
+    static_assert(COUNT(names) == (size_t)MZT_MGR_HIT_PREF_TEXT + 1U, "ext manager hit names");
     static const char *const manage[] = {
         "Sign in", "Accounts and retired", "Enable", "Check for updates", "Install from path or URL",
         "Grant capabilities", "Run action", "Copy credentials", "Preferences"

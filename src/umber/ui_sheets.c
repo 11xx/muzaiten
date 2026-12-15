@@ -166,7 +166,7 @@ static void ext_mgr_render_prefs_editor(mzt_ui *ui, const mzt_ipc_state *ipc, co
                                         bool popup_blocks_hover) {
     const mzt_theme *th = ui->theme;
     const mzt_ext_settings_state *es = &ipc->ext_settings;
-    bool busy = es->loading || es->saving;
+    bool busy = es->loading || (es->saving && ui->ext_mgr_prefs_inflight_reset);
 
     /* Sub-header: title + scope/restart note */
     gishur_box sh_l = {card->x + 14.0f, dy, 96.0f, 18.0f, gishur_attach_idx_invalid(), 0U};
@@ -425,7 +425,7 @@ static void ext_mgr_render_prefs_editor(mzt_ui *ui, const mzt_ipc_state *ipc, co
                                   (double)prefs_box.height,
                                   ID_SH_EXT_DETAIL_VP, pclip, true);
 
-    /* Bottom pinned action bar: [Back] [Reset to defaults] ... [Save] */
+    /* Bottom pinned action bar: [Back] [Reset to defaults] */
     float ay = card->y + card->height - 34.0f;
     gishur_box bback = {card->x + 12.0f, ay, 62.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
     mzt_emit_kv_button(ui, ID_SH_EXT_DETAIL_VP, &bback, "Back", false, false,
@@ -439,14 +439,15 @@ static void ext_mgr_render_prefs_editor(mzt_ui *ui, const mzt_ipc_state *ipc, co
         ext_mgr_push_clipped(ui, MZT_MGR_HIT_PREF_RESET, &breset, card, ui->ext_mgr_selected, 0);
     }
 
-    float save_w = 78.0f;
-    gishur_box bsave = {card->x + card->width - 12.0f - save_w, ay, save_w, 26.0f,
-                        gishur_attach_idx_invalid(), 0U};
-    mzt_emit_kv_button_ex(ui, ID_SH_EXT_DETAIL_VP, &bsave, es->saving ? "Saving..." : "Save",
-                          true, false, !busy,
-                          !popup_blocks_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bsave), dclip);
-    if (!busy) {
-        ext_mgr_push_clipped(ui, MZT_MGR_HIT_PREF_SAVE, &bsave, card, ui->ext_mgr_selected, 0);
+    if (es->saving) {
+        float sx = breset.x + breset.width + 8.0f;
+        float sw = (card->x + card->width - 12.0f) - sx;
+        if (sw >= 48.0f) {
+            gishur_box sbox = {sx, ay, sw, 26.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &sbox,
+                          mzt_arena_ellipsize(ui, "Saving...", sbox.width, STYLE_CAPTION),
+                          STYLE_CAPTION, th->text_muted, false, true, dclip);
+        }
     }
     (void)sel;
 }
@@ -1912,15 +1913,15 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                     gishur_box plbl = {info_box.x + 8.0f, iy, lbl_col_w, 20.0f, gishur_attach_idx_invalid(), 0U};
                     mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &plbl, "Preferences", STYLE_SMALL,
                                   th->text_secondary, false, false, iclip);
-                    const char *pval_txt = has_declared_prefs
-                        ? (ipc->ext_settings.restart_required
+                    const char *pval_txt = has_pref_err
+                        ? ipc->ext_settings.error
+                        : (ipc->ext_settings.restart_required
                             ? mzt_arena_printf(ui, "%d setting%s · Restart required",
                                                ipc->ext_settings.field_count,
                                                ipc->ext_settings.field_count == 1 ? "" : "s")
                             : mzt_arena_printf(ui, "%d setting%s · Extension-global",
                                                ipc->ext_settings.field_count,
-                                               ipc->ext_settings.field_count == 1 ? "" : "s"))
-                        : ipc->ext_settings.error;
+                                               ipc->ext_settings.field_count == 1 ? "" : "s"));
                     uint32_t pval_fg = has_pref_err ? th->err_text
                         : (ipc->ext_settings.restart_required ? th->status_warn : th->text_primary);
                     gishur_box pval = {val_x, iy, val_w, 20.0f, gishur_attach_idx_invalid(), 0U};

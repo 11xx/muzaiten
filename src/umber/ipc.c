@@ -1352,6 +1352,7 @@ static void interrupt_pending_actions(mzt_ipc *c) {
         c->st.ext_settings.saving = false;
         ++c->ext_settings_seq;
         if (was_saving) {
+            c->st.ext_settings.from_write = true;
             c->st.ext_settings.has_error = true;
             c->st.ext_settings.unsupported = false;
             copy_str(c->st.ext_settings.error, sizeof(c->st.ext_settings.error),
@@ -7110,6 +7111,8 @@ static void apply_ext_settings_reply(mzt_ipc *c, const pending_req *pr, const mz
                                          &parsed_count, &restart_req)) {
         es->loading = false;
         es->saving = false;
+        es->from_write = from_write;
+        es->last_was_reset = was_reset;
         es->has_error = true;
         es->unsupported = false;
         if (!from_write) {
