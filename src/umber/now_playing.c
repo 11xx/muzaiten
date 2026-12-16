@@ -273,6 +273,9 @@ static bool send_event(void *data, const SDL_Event *e) {
     if (!p->view || !p->visible || p->closing || editing(p)) {
         return false;
     }
+    if (e->type == SDL_EVENT_KEY_DOWN && e->key.key == SDLK_F10) {
+        return tool_event(p, e);
+    }
     gw_intent intent = {0};
     if (!gw_event(p->view, &p->shown, e, &intent)) {
         return false;

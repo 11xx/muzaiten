@@ -721,6 +721,10 @@ static bool split_view(mzt_now_studio *s, bool show) {
     return true;
 }
 
+static bool valid_history(const usp_program *candidate, void *context, usp_error *error) {
+    return gw_preflight(context, candidate, error);
+}
+
 static void activate(mzt_now_studio *s, SDL_Keycode key) {
     usp_error error = {0};
     if (s->input.open) {
@@ -776,7 +780,8 @@ static void activate(mzt_now_studio *s, SDL_Keycode key) {
         if (s->before) {
             break;
         }
-        if (key == SDLK_Z ? usp_editor_undo(s->editor, &error) : usp_editor_redo(s->editor, &error)) {
+        if (usp_editor_restore(s->editor, key == SDLK_Z ? USP_HISTORY_UNDO : USP_HISTORY_REDO, valid_history,
+                               s->view, &error)) {
             publish(s, true);
         } else {
             report(s, error);
@@ -865,7 +870,9 @@ static void keyboard(mzt_now_studio *s, const SDL_KeyboardEvent *e) {
     } else if (s->focus >= 0 && (key == SDLK_LEFT || key == SDLK_RIGHT)) {
         if (s->tiles) {
             move_focus(s, key == SDLK_RIGHT ? 1 : -1);
-        } else {
+        } else if (!e->repeat) {
+            /* A repeat can extend a held nudge above. Only a fresh press
+             * can start an edit after cancellation or a change of owner. */
             nudge(s, key, shift);
         }
     } else if (key == SDLK_HOME || key == SDLK_END) {

@@ -23,6 +23,7 @@ typedef struct design {
 typedef struct catalog {
     design entries[GW_STYLES + USP_CATALOG_MAX];
     size_t count;
+    bool omitted;
 } catalog;
 
 struct mzt_now_library {
@@ -32,7 +33,7 @@ struct mzt_now_library {
     size_t current;
     char root[PATH_MAX], packages[PATH_MAX], exported[PATH_MAX];
     char error[256];
-    bool selection_unsaved;
+    bool selection_unsaved, fallback;
 };
 
 static bool fail(mzt_now_library *lib, const char *reason) {
@@ -161,6 +162,8 @@ static bool discover(mzt_now_library *lib, catalog *list) {
             const usp_manifest *m = &item->manifest;
             if (item->status == USP_PACKAGE_OK && !strcmp(m->surface, "player") && lookup(list, m->id) == list->count) {
                 list->entries[list->count++].entry = describe(m, false);
+            } else {
+                list->omitted = true;
             }
         }
     }
@@ -410,6 +413,7 @@ static bool choose(mzt_now_library *lib, size_t index, bool persist) {
     }
     lib->current = index;
     if (persist) {
+        lib->fallback = false;
         remember(lib);
     }
     if (item->migrated) {
@@ -433,16 +437,21 @@ mzt_now_library *mzt_now_library_create(gw_view *view, const mzt_paths *paths) {
     size_t fallback = (size_t)gw_current_style(view);
     join(lib->root, paths->config_dir, "now-playing", "");
     join(lib->packages, lib->root, "packages", "");
-    discover(lib, &lib->designs);
+    if (!discover(lib, &lib->designs)) {
+        lib->designs.omitted = true;
+    }
     char path[PATH_MAX];
     char *id = NULL;
-    if (directory(lib->root, false) && join(path, lib->root, "selected", "") && read_text(path, USP_NAME - 1, &id) &&
-        id) {
+    bool readable = directory(lib->root, false) && join(path, lib->root, "selected", "") &&
+                    read_text(path, USP_NAME - 1, &id);
+    lib->fallback = !readable;
+    if (readable && id) {
         size_t index = lookup(&lib->designs, id);
         free(id);
         if (choose(lib, index, false)) {
             return lib;
         }
+        lib->fallback = true;
     }
     if (choose(lib, fallback, false)) {
         return lib;
@@ -455,6 +464,7 @@ mzt_now_library *mzt_now_library_create(gw_view *view, const mzt_paths *paths) {
         return NULL;
     }
     lib->current = fallback;
+    lib->fallback = true;
     return lib;
 }
 
@@ -634,6 +644,13 @@ const char *mzt_now_library_error(const mzt_now_library *lib) {
     return lib->error;
 }
 
+const char *mzt_now_library_notice(const mzt_now_library *lib) {
+    if (lib->fallback) {
+        return "Saved design unavailable. Select a design to replace the saved choice.";
+    }
+    return lib->designs.omitted ? "Some packages were skipped. Check their format and IDs, then reload." : "";
+}
+
 const char *mzt_now_library_status(const mzt_now_library *lib) {
     const design *item = &lib->designs.entries[lib->current];
     if (usp_editor_pending(item->editor)) {
@@ -740,6 +757,20 @@ bool mzt_now_library_export(mzt_now_library *lib, const char *path) {
         return fail(lib, "Export path too long");
     }
     usp_package_status status = usp_package_export(path, package, NULL, validate_package, lib);
+    /* The default path derives from the design. Reuse the same bytes without
+       overwriting a changed file or relaxing explicit create-only exports. */
+    if (status == USP_PACKAGE_CONFLICT && path == destination) {
+        usp_package *prior = NULL;
+        if (usp_package_open(path, &prior) == USP_PACKAGE_OK) {
+            size_t old_size, new_size;
+            const unsigned char *a = usp_package_bytes(prior, &old_size);
+            const unsigned char *b = usp_package_bytes(package, &new_size);
+            if (old_size == new_size && !memcmp(a, b, new_size)) {
+                status = USP_PACKAGE_OK;
+            }
+            usp_package_close(prior);
+        }
+    }
     usp_package_close(package);
     if (!package_result(lib, status)) {
         return false;
@@ -768,7 +799,7 @@ static bool install(mzt_now_library *lib, const usp_package *package) {
         return fail(lib, "Design directory unavailable");
     }
     if (!lstat(path, &info) || errno != ENOENT) {
-        return fail(lib, "An existing .ush file blocks this import");
+        return fail(lib, "Saved edits exist for this ID. Preserve them before importing");
     }
 
     design fresh = {.entry = describe(&view->manifest, false)};

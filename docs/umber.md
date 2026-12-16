@@ -437,7 +437,11 @@ source, the capabilities and the scene against the current viewport when
 available. A player package carries source only. Duplicate IDs, extra
 images and unsupported designs are refused. **Export variant** writes a
 copy with its own identity. Use **Copy path** to find it or import it to
-make the variant available in the chooser. **Reload** rereads changes
+make the variant available in the chooser. Repeating the export of an
+unchanged design reuses the identical package. A changed file at that
+path is protected. The chooser reports skipped packages and unavailable
+saved designs. Selecting another design saves the new choice.
+**Reload** rereads changes
 made by another editor. An invalid edit or a pending local change can
 prevent reload. Preserve local work with **Export variant** first.
 

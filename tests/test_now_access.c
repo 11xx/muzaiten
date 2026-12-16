@@ -325,6 +325,9 @@ static void picker_pages(fixture *t, mzt_now_picker *picker, mzt_now_library *li
     draw_picker(t, picker);
     const char *path = mzt_now_library_export_path(library);
     assert(*path && find(t, "now/copy") && !strstr(t->tree->nodes[0].description, path));
+    assert(!request(t, "act.activate", "now/export", NULL, t->tree->revision));
+    draw_picker(t, picker);
+    assert(find(t, "now/copy") && !strcmp(path, mzt_now_library_export_path(library)));
     assert(!request(t, "act.activate", "now/import", NULL, t->tree->revision));
     draw_picker(t, picker);
     SDL_Event e = {.text = {.type = SDL_EVENT_TEXT_INPUT, .text = path}};

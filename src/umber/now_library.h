@@ -51,12 +51,13 @@ const usp_editor *mzt_now_library_defaults_editor(const mzt_now_library *lib);
 bool mzt_now_library_publish(mzt_now_library *lib, bool persist);
 
 /* Export creates a distinct variant. NULL chooses a path in the profile's
-   export directory. Import validates, installs and selects. Both refuse
-   collisions. The last successful export path is empty before first use. */
+   export directory and accepts a byte-identical prior export there. Explicit
+   destinations must be new. Import validates, installs and selects. */
 bool mzt_now_library_export(mzt_now_library *lib, const char *path);
 const char *mzt_now_library_export_path(const mzt_now_library *lib);
 bool mzt_now_library_import(mzt_now_library *lib, const char *path);
 const char *mzt_now_library_error(const mzt_now_library *lib);
+const char *mzt_now_library_notice(const mzt_now_library *lib);
 const char *mzt_now_library_status(const mzt_now_library *lib);
 
 #ifdef __cplusplus

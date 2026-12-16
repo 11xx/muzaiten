@@ -180,15 +180,20 @@ static void tiny_seek(void) {
     CHECK(s->seek_generation == before + 1);
     const char *anchor =
         "{\"type\":\"delta\",\"domain\":\"playback\",\"changed_keys\":[\"timebase\"],\"status\":{\"timebase\":"
-        "{\"position_ms\":2001,\"rate\":1,\"state\":\"playing\"}}}";
+        "{\"position_ms\":2001,\"monotonic_at_ms\":1000,\"rate\":1,\"state\":\"playing\"}}}";
     CHECK(mzt_ipc_ingest_json_line(ipc, anchor));
     CHECK(s->seek_generation == before + 2);
     CHECK(mzt_ipc_ingest_json_line(ipc, anchor));
     CHECK(s->seek_generation == before + 2);
+    /* Returning to the same millisecond later changes the trajectory. */
     CHECK(mzt_ipc_ingest_json_line(ipc, "{\"type\":\"delta\",\"domain\":\"playback\","
                                         "\"changed_keys\":[\"timebase\"],\"status\":{\"timebase\":"
-                                        "{\"position_ms\":2012,\"rate\":0,\"state\":\"paused\"}}}"));
-    CHECK(s->seek_generation == before + 2);
+                                        "{\"position_ms\":2001,\"monotonic_at_ms\":1300,\"rate\":1,\"state\":\"playing\"}}}"));
+    CHECK(s->seek_generation == before + 3);
+    CHECK(mzt_ipc_ingest_json_line(ipc, "{\"type\":\"delta\",\"domain\":\"playback\","
+                                        "\"changed_keys\":[\"timebase\"],\"status\":{\"timebase\":"
+                                        "{\"position_ms\":2012,\"monotonic_at_ms\":1311,\"rate\":0,\"state\":\"paused\"}}}"));
+    CHECK(s->seek_generation == before + 3);
     close(peer);
     mzt_ipc_destroy(ipc);
 }

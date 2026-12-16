@@ -128,6 +128,10 @@ def picker(tree, design_id, *, focus=None, quality=None):
 
 def exercise_picker(window, tree, request, stale, point):
     previous, _ = tree("now-playing")
+    request("act.key", key="F10")
+    picker(tree, "glasswave")
+    request("act.key", key="F10")
+    tree("now-playing")
     request("act.activate", node="now/switch")
     glass = "now/design[glasswave]"
     sleeve = "now/design[sleeve]"

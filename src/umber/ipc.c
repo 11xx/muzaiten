@@ -10108,13 +10108,14 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
     const bool seek = json_array_has_str(keys, "seek");
     const bool anchor = json_array_has_str(keys, "timebase");
     const int64_t before = c->st.tb_position_ms;
+    const int64_t before_at = c->st.tb_monotonic_at_ms;
     const double rate = c->st.tb_rate;
     const bool anchored = c->st.has_timebase;
     bool changed = handle_control_message(c, msg, raw_line, raw_len);
     /* Runtime seeks can be shorter than a frame. Preserve the waveform across
      * pause and resume, whose rate changes also publish a timebase. */
-    if (changed && (seek || (anchor && anchored && c->st.has_timebase && rate == c->st.tb_rate &&
-                             before != c->st.tb_position_ms))) {
+    bool repositioned = before != c->st.tb_position_ms || before_at != c->st.tb_monotonic_at_ms;
+    if (changed && (seek || (anchor && anchored && c->st.has_timebase && rate == c->st.tb_rate && repositioned))) {
         ++c->st.seek_generation;
     }
     if (c->visualizer.occurrence[0] && (!visualizer_matches(c) || seek || anchor)) {

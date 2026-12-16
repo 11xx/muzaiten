@@ -72,9 +72,9 @@ static source copy_source(const char *bytes, size_t length) {
     return (source){.bytes = copy, .length = length};
 }
 
-static bool accepted(const usp_editor *editor, const document *doc, usp_error *error) {
+static bool validated(const document *doc, usp_edit_validate validate, void *context, usp_error *error) {
     usp_error reason = {0};
-    if (!editor->validate || editor->validate(&doc->program, editor->context, &reason)) {
+    if (!validate || validate(&doc->program, context, &reason)) {
         return true;
     }
     if (!reason.message[0]) {
@@ -84,6 +84,10 @@ static bool accepted(const usp_editor *editor, const document *doc, usp_error *e
         *error = reason;
     }
     return false;
+}
+
+static bool accepted(const usp_editor *editor, const document *doc, usp_error *error) {
+    return validated(doc, editor->validate, editor->context, error);
 }
 
 static document *compile(source text, const usp_signal *signals, size_t count, usp_error *error) {
@@ -217,7 +221,8 @@ static bool same_schema(const usp_program *a, const usp_program *b) {
         }
     }
     for (size_t i = 0; i < a->signal_count; ++i) {
-        if (strcmp(a->signal_specs[i].name, b->signal_specs[i].name) || a->signal_specs[i].type != b->signal_specs[i].type) {
+        if (strcmp(a->signal_specs[i].name, b->signal_specs[i].name) ||
+            a->signal_specs[i].type != b->signal_specs[i].type) {
             return false;
         }
     }
@@ -533,14 +538,23 @@ bool usp_editor_apply(usp_editor *editor, uint64_t revision, const usp_edit *edi
     return true;
 }
 
-static bool restore(usp_editor *editor, history *from, history *to, usp_error *error) {
+bool usp_editor_restore(usp_editor *editor, usp_history_direction direction, usp_edit_validate check, void *context,
+                        usp_error *error) {
+    if (!ready(editor, error)) {
+        return false;
+    }
+    if (direction != USP_HISTORY_UNDO && direction != USP_HISTORY_REDO) {
+        return fail(error, "Invalid history direction");
+    }
+    history *from = direction == USP_HISTORY_UNDO ? &editor->undo : &editor->redo;
+    history *to = direction == USP_HISTORY_UNDO ? &editor->redo : &editor->undo;
     if (!from->count) {
         return fail(error, "History is empty");
     }
     const usp_program *program = &editor->current->program;
     source text = from->entries[from->count - 1];
     document *next = compile(text, program->signal_specs, program->signal_count, error);
-    if (!next || !accepted(editor, next, error)) {
+    if (!next || !accepted(editor, next, error) || !validated(next, check, context, error)) {
         free(next);
         return false;
     }
@@ -552,11 +566,11 @@ static bool restore(usp_editor *editor, history *from, history *to, usp_error *e
 }
 
 bool usp_editor_undo(usp_editor *editor, usp_error *error) {
-    return ready(editor, error) && restore(editor, &editor->undo, &editor->redo, error);
+    return usp_editor_restore(editor, USP_HISTORY_UNDO, NULL, NULL, error);
 }
 
 bool usp_editor_redo(usp_editor *editor, usp_error *error) {
-    return ready(editor, error) && restore(editor, &editor->redo, &editor->undo, error);
+    return usp_editor_restore(editor, USP_HISTORY_REDO, NULL, NULL, error);
 }
 
 static bool matches_file(int fd, source expected) {

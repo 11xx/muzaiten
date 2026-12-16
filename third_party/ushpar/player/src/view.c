@@ -3,6 +3,7 @@
 #include "platter.h"
 #include "timeline.h"
 #include "carousel.h"
+#include "input.h"
 #include "gw_snapshot.h"
 #include <ushpar/quality.h>
 #include <string.h>
@@ -497,14 +498,19 @@ bool gw_event(gw_view *v, const gw_frame *f, const SDL_Event *e, gw_intent *out)
         capture(v);
         return true;
     }
-    if (v->valid && v->layout.carousel && !v->frozen && v->input.held < 0 && !gw_platter_captured(&v->platter) &&
-        gw_carousel_wheel(&v->carousel, &v->layout, f, e, sx, sy)) {
-        *out = (gw_intent){0};
-        v->input.keyboard = false;
-        v->input.hover = -1;
-        return true;
+    const float *state = v->last.params[GW_STATE];
+    gw_slider_positions sliders = {.progress = state[0], .volume = state[1]};
+    if (e->type == SDL_EVENT_MOUSE_WHEEL && v->valid && v->layout.carousel && !v->frozen && v->input.held < 0 &&
+        !gw_platter_captured(&v->platter)) {
+        int index = gw_input_pick(&v->layout, sliders, e->wheel.mouse_x * sx, e->wheel.mouse_y * sy);
+        if ((index < 0 || v->layout.control[index].action != GW_ADJUST) &&
+            gw_carousel_wheel(&v->carousel, &v->layout, f, e, sx, sy)) {
+            v->input.keyboard = false;
+            v->input.hover = -1;
+            return true;
+        }
     }
-    bool changed = gw_input_event(&v->input, &v->layout, f, e, sx, sy, out);
+    bool changed = gw_input_event_at(&v->input, &v->layout, f, sliders, e, sx, sy, out);
     if (out && out->action == GW_ADJUST) {
         if ((unsigned)out->slot < v->program->site_count) {
             gw_adjust(v, v->program->sites[out->slot].name, out->value);
@@ -798,7 +804,8 @@ static uint64_t custom_id(const char *name) {
 }
 static bool custom_target(const gw_view *v, uint64_t id, float x, float y, gw_target *out) {
     const gw_uniforms *u = &v->last;
-    for (int type = 1; type >= 0; type--) {
+    /* Knob coordinates are resolved by the same picker as pointer input. */
+    for (int type = id ? 1 : 0; type >= 0; type--) {
         for (int i = (int)u->params[140][type] - 1; i >= 0; i--) {
             int row = (type ? 149 : 141) + 2 * i;
             const float *q = u->params[row];
@@ -824,6 +831,21 @@ static bool locate(const gw_view *v, uint64_t id, float x, float y, gw_target *o
         return false;
     }
     const gw_layout *l = &v->layout;
+    if (!id) {
+        const float *state = v->last.params[GW_STATE];
+        gw_slider_positions sliders = {.progress = state[0], .volume = state[1]};
+        int index = gw_input_pick(l, sliders, x, y);
+        if (index >= 0) {
+            const gw_control *c = &l->control[index];
+            if (c->action == GW_ADJUST) {
+                id = custom_id(l->adjustment_ids[c->slot]);
+            } else if (c->action == GW_PLAY) {
+                id = v->cards[c->slot - 1];
+            } else {
+                id = c->action;
+            }
+        }
+    }
     if (custom_target(v, id, x, y, out)) {
         return true;
     }
@@ -1056,7 +1078,7 @@ bool gw_draw(gw_view *v, const gw_frame *f, int w, int h, double now, uint8_t *o
             ? v->material.motion
             : gw_scalar((gw_evaluation){p, v->runtime.program == p && v->runtime.ready ? &v->runtime.values : NULL},
                         "scene", "motion", 1);
-    if (!v->frozen || (!v->initialized && !v->history)) {
+    if (!v->frozen) {
         v->clock = prev_clock + (v->initialized ? dt : now) * fmin(2, fmax(0, speed));
     }
     step = motion_step(v, f, step);

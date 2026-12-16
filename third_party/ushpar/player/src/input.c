@@ -1,4 +1,4 @@
-#include "glasswave.h"
+#include "input.h"
 
 #include <math.h>
 #include <string.h>
@@ -7,6 +7,7 @@ typedef struct interaction {
     gw_input *input;
     const gw_layout *layout;
     const gw_frame *frame;
+    gw_slider_positions sliders;
 } interaction;
 
 void gw_input_reset(gw_input *input) {
@@ -115,22 +116,108 @@ static bool enabled(interaction ui, int index) {
     return c->enabled && available(ui, c->action, c->slot) && (!slider(c->action) || rail(ui.layout, c->action).w > 0);
 }
 
-static int pick(interaction ui, float x, float y) {
-    /* Knobs are composited over the controls in declaration order. */
-    int first = -1;
-    for (int i = ui.layout->n - 1; i >= 0; --i) {
-        gw_box r = ui.layout->control[i].rect;
-        if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) {
-            if (ui.layout->control[i].action == GW_ADJUST) {
-                if (hypotf(x - r.x - r.w / 2, y - r.y - r.h / 2) <= fminf(r.w, r.h) / 2) {
-                    return i;
-                }
-            } else {
-                first = i;
+static bool inside(gw_box b, float x, float y) {
+    return x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h;
+}
+
+static bool disc(gw_box b, float x, float y) {
+    return hypotf(x - (b.x + b.w / 2), y - (b.y + b.h / 2)) <= fminf(b.w, b.h) / 2;
+}
+
+static bool card_face(const gw_layout *l, const gw_control *c, float x, float y) {
+    if (c->slot < 1 || c->slot > GW_NEXT) {
+        return false;
+    }
+    gw_box cover = l->covers[c->slot - 1];
+    if (inside(cover, x, y)) {
+        return true;
+    }
+    if (l->carousel) {
+        return y >= c->rect.y + c->rect.h - 30 * l->scale;
+    }
+    return l->portrait ? y >= cover.y + cover.h : x >= cover.x + cover.w;
+}
+
+int gw_input_pick(const gw_layout *l, gw_slider_positions sliders, float x, float y) {
+    /* The rail, Play face, queue sleeves and icons paint over authored knobs.
+     * Extra touch padding applies only when no physical control occupies the point. */
+    int knob = -1, track = -1, play = -1;
+    for (int i = 0; i < l->n; ++i) {
+        const gw_control *c = &l->control[i];
+        if (!inside(c->rect, x, y)) {
+            continue;
+        }
+        switch (c->action) {
+        case GW_ADJUST:
+            if (disc(c->rect, x, y)) {
+                knob = i;
             }
+            break;
+        case GW_TOGGLE:
+            if (disc(c->rect, x, y)) {
+                play = i;
+            }
+            break;
+        case GW_PLAY:
+            if (card_face(l, c, x, y)) {
+                return i;
+            }
+            break;
+        case GW_VOLUME:
+        case GW_SEEK: {
+            gw_box b = rail(l, c->action);
+            bool level = c->action == GW_VOLUME;
+            float cx = b.x + (level ? sliders.volume : sliders.progress) * b.w;
+            float radius = (level ? 11.f : 8.f) * l->scale;
+            if (inside(b, x, y) || hypotf(x - cx, y - (b.y + b.h / 2)) <= radius) {
+                track = i;
+            }
+            break;
+        }
+        case GW_SWITCH:
+        case GW_QUEUE:
+            return i;
+        case GW_EXIT:
+        case GW_MOTION:
+        case GW_LIKE:
+        case GW_SHUFFLE:
+        case GW_PREVIOUS:
+        case GW_FORWARD:
+        case GW_REPEAT: {
+            gw_box b = c->rect;
+            float extent = c->action == GW_EXIT || c->action == GW_MOTION || c->action == GW_LIKE ? 13 : 18;
+            if (fmaxf(fabsf(x - b.x - b.w / 2), fabsf(y - b.y - b.h / 2)) <= extent * l->scale) {
+                return i;
+            }
+            break;
+        }
+        case GW_NONE:
+        case GW_MOVE:
+            break;
         }
     }
-    return first;
+    return play >= 0 ? play : track >= 0 ? track : knob;
+}
+
+static gw_slider_positions positions(const gw_frame *f) {
+    return (gw_slider_positions){
+        .progress = f->duration > 0 ? (float)fraction(f->elapsed / f->duration) : 0,
+        .volume = (float)fraction(f->volume),
+    };
+}
+
+static int pick(interaction ui, float x, float y) {
+    int index = gw_input_pick(ui.layout, ui.sliders, x, y);
+    if (index >= 0) {
+        return index;
+    }
+    for (int i = 0; i < ui.layout->n; ++i) {
+        const gw_control *c = &ui.layout->control[i];
+        if (c->action != GW_ADJUST && inside(c->rect, x, y)) {
+            return i;
+        }
+    }
+    return -1;
 }
 
 static int hit(interaction ui, float x, float y) {
@@ -233,12 +320,12 @@ static bool valid_layout(const gw_layout *layout) {
     return layout->n >= 0 && layout->n <= GW_MAX_CONTROLS && layout->visible >= 0 && layout->visible <= GW_NEXT;
 }
 
-bool gw_input_validate(gw_input *input, const gw_layout *layout, const gw_frame *frame) {
-    interaction ui = {.input = input, .layout = layout, .frame = frame};
+static bool validate(interaction ui) {
+    gw_input *input = ui.input;
     int held = input->held;
     int hover = input->hover;
     int index = input->focus;
-    if (!valid_layout(layout)) {
+    if (!valid_layout(ui.layout)) {
         gw_input_reset(input);
     } else {
         if (held >= 0 && !current_press(ui)) {
@@ -255,6 +342,10 @@ bool gw_input_validate(gw_input *input, const gw_layout *layout, const gw_frame 
         }
     }
     return held != input->held || hover != input->hover || index != input->focus;
+}
+
+bool gw_input_validate(gw_input *input, const gw_layout *layout, const gw_frame *frame) {
+    return validate((interaction){.input = input, .layout = layout, .frame = frame, .sliders = positions(frame)});
 }
 
 static void press(interaction ui, SDL_MouseID pointer) {
@@ -606,11 +697,16 @@ static bool key_event(interaction ui, const SDL_KeyboardEvent *e, gw_intent *out
 
 bool gw_input_event(gw_input *input, const gw_layout *layout, const gw_frame *frame, const SDL_Event *e, float sx,
                     float sy, gw_intent *out) {
+    return gw_input_event_at(input, layout, frame, positions(frame), e, sx, sy, out);
+}
+
+bool gw_input_event_at(gw_input *input, const gw_layout *layout, const gw_frame *frame, gw_slider_positions sliders,
+                       const SDL_Event *e, float sx, float sy, gw_intent *out) {
     *out = (gw_intent){0};
-    interaction ui = {.input = input, .layout = layout, .frame = frame};
+    interaction ui = {.input = input, .layout = layout, .frame = frame, .sliders = sliders};
     bool held = input->held >= 0;
     bool adjusting = input->focus_action == GW_ADJUST;
-    bool changed = gw_input_validate(input, layout, frame);
+    bool changed = validate(ui);
     if (!valid_layout(layout)) {
         return changed;
     }

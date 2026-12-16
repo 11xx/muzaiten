@@ -600,7 +600,8 @@ void mzt_now_picker_open(mzt_now_picker *p) {
     if (p && !p->active) {
         gw_cancel_input(p->view);
         p->active = true;
-        message(p, "Drop a .ushpack here or choose Import.", false);
+        const char *notice = mzt_now_library_notice(p->lib);
+        message(p, *notice ? notice : "Drop a .ushpack here or choose Import.", *notice != 0);
         show_current(p);
     }
 }
@@ -719,7 +720,12 @@ static void activate(mzt_now_picker *p, int item) {
     }
     case RELOAD: {
         bool ok = mzt_now_library_reload(p->lib);
-        result(p, ok, "Reloaded from disk.", "Could not reload. The current design is still active.");
+        const char *notice = mzt_now_library_notice(p->lib);
+        if (ok && *notice) {
+            message(p, notice, true);
+        } else {
+            result(p, ok, "Reloaded from disk.", "Could not reload. The current design is still active.");
+        }
         if (ok) {
             reset_gallery(p);
             show_current(p);

@@ -11,6 +11,7 @@
 
 #include "mzt_paths.h"
 #include "now_library.h"
+#include "now_picker.h"
 #include "now_studio.h"
 
 static void check(bool ok, const char *what, int line) {
@@ -119,6 +120,44 @@ static void modal_repeat(fixture *f) {
     gw_intent i = key(f, SDLK_RIGHT, true, false);
     CHECK(i.action == GW_NONE);
     key(f, SDLK_RIGHT, false, true);
+}
+
+/* Only the owner of the original arrow press can extend an adjustment. */
+static void repeat_ownership(fixture *f) {
+    key(f, SDLK_F12, false, false);
+    update(f);
+    usp_editor *editor = mzt_now_library_editor(f->library);
+    uint64_t revision = usp_editor_revision(editor);
+    double initial = usp_editor_program(editor)->params[0].value;
+    for (int i = 0; i < 3; ++i) {
+        if (i == 2) {
+            key(f, SDLK_F12, false, false);
+            update(f);
+            CHECK(key(f, SDLK_RIGHT, false, false).action == GW_SEEK);
+            key(f, SDLK_F12, false, false);
+        } else {
+            key(f, SDLK_RIGHT, false, false);
+            CHECK(usp_editor_pending(editor));
+            double once = usp_editor_program(editor)->params[0].value;
+            key(f, SDLK_RIGHT, true, false);
+            CHECK(once > initial && usp_editor_program(editor)->params[0].value > once);
+            if (i == 0) {
+                key(f, SDLK_ESCAPE, false, false);
+            } else {
+                event(f, (SDL_Event){.type = SDL_EVENT_WINDOW_FOCUS_LOST});
+                event(f, (SDL_Event){.type = SDL_EVENT_WINDOW_FOCUS_GAINED});
+            }
+        }
+        update(f);
+        CHECK(mzt_now_studio_active(f->studio) && !usp_editor_pending(editor));
+        key(f, SDLK_RIGHT, true, false);
+        CHECK(!usp_editor_pending(editor));
+        key(f, SDLK_RIGHT, false, true);
+        CHECK(usp_editor_revision(editor) == revision);
+        CHECK(usp_editor_program(editor)->params[0].value == initial);
+    }
+    key(f, SDLK_F12, false, false);
+    update(f);
 }
 
 static void contact(fixture *f, SDL_EventType kind, double rev, double now) {
@@ -238,15 +277,7 @@ static void overlap(fixture *f) {
     update(f);
 }
 
-static void batched_edit(fixture *f, bool redraw) {
-    wheel(f);
-    if (redraw) {
-        update(f);
-    }
-    key(f, SDLK_F12, false, false);
-    const usp_editor *editor = mzt_now_library_editor(f->library);
-    const gw_program *p = usp_editor_program(editor);
-    uint64_t revision = usp_editor_revision(editor);
+static void viewport_expression(fixture *f, const usp_editor *editor, const gw_program *p) {
     for (int i = 0; i < p->param_count; i++) {
         if (p->params[i].site == 0) {
             key(f, SDLK_DOWN, false, false);
@@ -257,6 +288,48 @@ static void batched_edit(fixture *f, bool redraw) {
     event(f, (SDL_Event){.text = {.type = SDL_EVENT_TEXT_INPUT, .text = "100 / (width - 640)"}});
     CHECK(usp_editor_pending(editor));
     key(f, SDLK_RETURN, false, false);
+}
+
+static void history(fixture *f, SDL_Keycode keycode) {
+    event(f, (SDL_Event){.key = {.type = SDL_EVENT_KEY_DOWN, .key = keycode, .mod = SDL_KMOD_CTRL}});
+}
+
+static void resized_history(fixture *f) {
+    draw(f, 620, 360, f->now + .016);
+    key(f, SDLK_F12, false, false);
+    const usp_editor *editor = mzt_now_library_editor(f->library);
+    uint64_t original = usp_editor_revision(editor);
+    viewport_expression(f, editor, usp_editor_program(editor));
+    draw(f, 620, 360, f->now + .016);
+    uint64_t edited = usp_editor_revision(editor);
+    CHECK(edited != original && !gw_fault(f->view) && !usp_editor_dirty(editor));
+    history(f, SDLK_Z);
+    CHECK(usp_editor_revision(editor) == original);
+    event(f, (SDL_Event){.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED});
+    update(f);
+    history(f, SDLK_Y);
+    update(f);
+    CHECK(usp_editor_revision(editor) == original && !gw_fault(f->view) && !usp_editor_dirty(editor));
+    CHECK(!strcmp(gw_controls(f->view)->design, "Loupe"));
+    draw(f, 620, 360, f->now + .016);
+    history(f, SDLK_Y);
+    CHECK(usp_editor_revision(editor) == edited && !usp_editor_dirty(editor));
+    history(f, SDLK_Z);
+    CHECK(usp_editor_revision(editor) == original);
+    key(f, SDLK_F12, false, false);
+    update(f);
+}
+
+static void batched_edit(fixture *f, bool redraw) {
+    wheel(f);
+    if (redraw) {
+        update(f);
+    }
+    key(f, SDLK_F12, false, false);
+    const usp_editor *editor = mzt_now_library_editor(f->library);
+    const gw_program *p = usp_editor_program(editor);
+    uint64_t revision = usp_editor_revision(editor);
+    viewport_expression(f, editor, p);
     update(f);
     CHECK(usp_editor_revision(editor) == revision);
     CHECK(!gw_fault(f->view));
@@ -308,6 +381,44 @@ static void fixtures(const char *root) {
     write_package("double.ushpack", variant);
 }
 
+static void recover(fixture *f, const mzt_paths *paths) {
+    char path[PATH_MAX];
+    CHECK(snprintf(path, sizeof path, "%s/now-playing/selected", paths->config_dir) < (int)sizeof path);
+    FILE *file = fopen(path, "wb");
+    CHECK(file && fputs("missing", file) >= 0 && !fclose(file));
+    mzt_now_library *lib = mzt_now_library_create(f->view, paths);
+    CHECK(lib && !strcmp(mzt_now_library_id(lib), "groove"));
+    mzt_now_picker *picker = mzt_now_picker_create(f->dummy, f->view, lib);
+    CHECK(picker);
+    mzt_now_picker_open(picker);
+    CHECK(strstr(mzt_now_picker_status(picker), "unavailable"));
+    mzt_now_picker_cancel(picker);
+    file = fopen(path, "rb");
+    char selected[16] = {0};
+    CHECK(file && fread(selected, 1, sizeof selected, file) == 7 && !fclose(file) && !strcmp(selected, "missing"));
+
+    CHECK(mzt_now_library_select_id(lib, "loupe"));
+    CHECK(snprintf(path, sizeof path, "%s/now-playing/packages/invalid.ushpack", paths->config_dir) < (int)sizeof path);
+    file = fopen(path, "wbx");
+    CHECK(file && fputs("truncated", file) >= 0 && !fclose(file));
+    CHECK(mzt_now_library_reload(lib));
+    mzt_now_picker_open(picker);
+    CHECK(strstr(mzt_now_picker_status(picker), "skipped"));
+    CHECK(!strcmp(mzt_now_library_id(lib), "loupe"));
+    CHECK(mzt_now_library_export(lib, NULL));
+    const char *saved = mzt_now_library_export_path(lib);
+    CHECK(*saved && mzt_now_library_export(lib, NULL));
+    CHECK(!mzt_now_library_export(lib, saved));
+    file = fopen(saved, "wb");
+    CHECK(file && fputs("different", file) >= 0 && !fclose(file));
+    CHECK(!mzt_now_library_export(lib, NULL));
+    char recovered[16] = {0};
+    file = fopen(saved, "rb");
+    CHECK(file && fread(recovered, 1, sizeof recovered, file) == 9 && !fclose(file) && !strcmp(recovered, "different"));
+    mzt_now_picker_destroy(picker);
+    mzt_now_library_destroy(lib);
+}
+
 int main(void) {
     CHECK(SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "dummy", SDL_HINT_OVERRIDE));
     CHECK(SDL_Init(SDL_INIT_VIDEO));
@@ -342,6 +453,7 @@ int main(void) {
     knob(&f, true);
     knob(&f, false);
     modal_repeat(&f);
+    repeat_ownership(&f);
     coast(&f, false, false);
     coast(&f, false, true);
     coast(&f, true, true);
@@ -352,8 +464,10 @@ int main(void) {
     overlap(&f);
     batched_edit(&f, true);
     batched_edit(&f, false);
+    resized_history(&f);
     mzt_now_studio_destroy(f.studio);
     mzt_now_library_destroy(f.library);
+    recover(&f, &paths);
     gw_close(f.view);
     SDL_DestroyWindow(f.dummy);
     SDL_Quit();

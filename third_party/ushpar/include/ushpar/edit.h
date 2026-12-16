@@ -63,6 +63,11 @@ void usp_editor_cancel(usp_editor *editor);
 /* Apply, undo, redo and save require no pending preview. */
 bool usp_editor_apply(usp_editor *editor, uint64_t revision, const usp_edit *edits, size_t count,
                       const usp_editor *base, usp_error *error);
+/* Validate a history entry against a live host snapshot before moving it
+   between stacks. A rejected candidate leaves both stacks intact. */
+typedef enum usp_history_direction { USP_HISTORY_UNDO, USP_HISTORY_REDO } usp_history_direction;
+bool usp_editor_restore(usp_editor *editor, usp_history_direction direction, usp_edit_validate check, void *context,
+                        usp_error *error);
 bool usp_editor_undo(usp_editor *editor, usp_error *error);
 bool usp_editor_redo(usp_editor *editor, usp_error *error);
 
