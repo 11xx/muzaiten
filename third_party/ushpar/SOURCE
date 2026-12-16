@@ -1,0 +1,5 @@
+ushpar git.3dbb1b978d8f, ref 3dbb1b978d8ff1ce604302e3ad5ec3290598a73d, commit 3dbb1b978d8ff1ce604302e3ad5ec3290598a73d, unmodified.
+Ushpar C11 engine and player, editable designs and shader inputs.
+generated/ contains compiled plans, embedded source, Vulkan modules and the optical profile.
+player/vendor/SLEEVE-UNLICENSE covers sleeve_v2.h. SHA256SUMS covers every file except itself.
+Refresh with scripts/refresh-ushpar USHPAR_CHECKOUT FULL_COMMIT.

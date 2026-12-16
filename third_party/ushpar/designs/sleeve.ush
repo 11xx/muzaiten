@@ -1,0 +1,65 @@
+ushpar 1 player sleeve
+title Sleeve
+version 1
+require transport
+require covers
+prefer spectrum
+prefer vulkan
+
+site cover print
+  param edge 1 0 2
+  param tint 1 0 2
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+  param turn 0 -180 180
+
+// The release compiler keeps these color expressions tied to the live print.
+site scene sleeve
+  param motion 1 0 2
+  param yaw 0 -180 180
+  param elevation 38 2 88
+  param intensity 1 0 2
+  param saturation 1 0 2
+  param roughness 1 0 2
+  param depth 1 0 2
+  param quality 0 0 3
+  bind key = warm
+  bind fill = cool
+
+site backdrop haze
+
+site play disc
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+
+site volume bead
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+  param edge 1 0 2
+  param tint 1 0 2
+
+site title text
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+
+site byline text
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+
+site timeline ruler
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+
+site transport controls
+  param spread 1 0.86 1.1
+
+site queue strip
+  param mode 0 0 1
+  param edge 1 0 2
+  param tint 1 0 2

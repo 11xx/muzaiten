@@ -1,0 +1,80 @@
+ushpar 1 player glasswave
+title Glasswave
+version 1
+require transport
+require covers
+prefer spectrum
+prefer vulkan
+
+site water pool
+  param water 1 0 2
+  param reflection 1 0 2
+  param caustics 1 0 2
+
+site cover print
+  param edge 1 0 2
+  param tint 1 0 2
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+  param turn 0 -180 180
+
+// The release compiler keeps these color expressions tied to the live print.
+site scene glasswave
+  param motion 1 0 2
+  param response 1 0 2
+  param yaw 0 -180 180
+  param elevation 38 2 88
+  param intensity 1 0 2
+  param saturation 1 0 2
+  param roughness 1 0 2
+  param depth 1 0 2
+  param quality 0 0 3
+  bind key = mix(#ff7e36, warm, 0.22)
+  bind fill = mix(#35c6e6, cool, 0.18)
+
+site backdrop haze
+
+site wave fins
+  param bend 1 0 2
+  param glow 1 0 2
+
+site lens crystal
+  param lens 1 0 2
+
+site play sphere
+  param amber 1 0 2
+  param material 0 0 3
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+
+site volume bead
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+  param edge 1 0 2
+  param tint 1 0 2
+
+site title text
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+
+site byline text
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+
+site timeline ruler
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+
+site transport controls
+  param spread 1 0.86 1.1
+
+site queue strip
+  param mode 0 0 1
+  param edge 1 0 2
+  param tint 1 0 2

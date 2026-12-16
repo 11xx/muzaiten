@@ -1,0 +1,111 @@
+ushpar 1 player loupe
+title Loupe
+version 1
+require transport
+require covers
+prefer spectrum
+prefer vulkan
+require knobs
+require crystal
+
+site cover platter
+  param edge 1 0 2
+  param tint 1 0 2
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+  param turn 0 -180 180
+  param brush 1 0 2
+  param grooves 1 0 2
+  param lamp 1 0 2
+  param wear 1 0 2
+  param rpm 33.333 8 78
+  param gearing 5 1 30
+  param friction 7 3 18
+  bind cx = portrait ? width * 0.5 : width * 0.275
+
+// The release compiler keeps these color expressions tied to the live print.
+site scene groove
+  param motion 1 0 2
+  param response 1 0 2
+  param yaw 0 -180 180
+  param elevation 38 2 88
+  param intensity 1 0 2
+  param saturation 1 0 2
+  param roughness 1 0 2
+  param depth 1 0 2
+  param quality 0 0 3
+  bind key = mix(#ffae53, warm, 0.36)
+  bind fill = mix(#82ccff, cool, 0.4)
+
+site backdrop studio
+
+site play sphere
+  param amber 1 0 2
+  param material 2 0 3
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+
+site volume bead
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+  param edge 1 0 2
+  param tint 1 0 2
+
+site title text
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+
+site byline text
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+
+site timeline ruler
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+
+site transport controls
+  param spread 1 0.86 1.1
+
+site queue strip
+  param mode 1 0 1
+  param edge 1 0 2
+  param tint 1 0 2
+
+// One local control steers the large lens across the record.
+site focus knob
+  param angle 0.42 0 1
+  param brush 1.2 0 2
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+  bind cx = portrait ? width * .13 : width * .896
+  bind cy = portrait ? height * .3 : height * .218
+  bind size = dp * 98
+
+site lens crystal
+  param lens 1.6 0 2
+  param rim 1 0 2
+  param dispersion 1.1 0 2
+  param tint .9 0 2
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+  bind cx = width * (portrait ? mix(.235,.765,focus.angle) : mix(.142,.412,focus.angle))
+  bind cy = height * (portrait ? .338 : .46)
+  bind size = dp * 169
+
+site stylus crystal
+  param lens 1.25 0 2
+  param tint .72 0 2
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+  bind cx = width * (portrait ? .771 : .389)
+  bind cy = height * (portrait ? .182 : .225)
+  bind size = dp * 97

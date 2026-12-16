@@ -1,0 +1,91 @@
+ushpar 1 player groove
+title Groove
+version 1
+require transport
+require covers
+require knobs
+prefer spectrum
+prefer vulkan
+
+site cover platter
+  param edge 1 0 2
+  param tint 1 0 2
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+  param turn 0 -180 180
+  param brush 1 0 2
+  param grooves 1 0 2
+  param lamp 1 0 2
+  param wear 1 0 2
+  param rpm 33.333 8 78
+  param gearing 5 1 30
+  param friction 7 3 18
+  bind cx = portrait ? width * 0.5 : width * 0.275
+
+// The release compiler keeps these color expressions tied to the live print.
+site scene groove
+  param motion 1 0 2
+  param response 1 0 2
+  bind yaw = (studio_light.angle - .5) * 300
+  param elevation 38 2 88
+  param intensity 1 0 2
+  param saturation 1 0 2
+  param roughness 1 0 2
+  param depth 1 0 2
+  param quality 0 0 3
+  bind key = mix(#ffae53, warm, 0.36)
+  bind fill = mix(#82ccff, cool, 0.4)
+
+site backdrop studio
+
+site play sphere
+  param amber 1 0 2
+  param material 1 0 3
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+
+site volume bead
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+  param edge 1 0 2
+  param tint 1 0 2
+
+site title text
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+
+site byline text
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+
+site timeline ruler
+  param x 0 -320 320
+  param y 0 -220 220
+  param scale 1 0.65 1.45
+
+site transport controls
+  param spread 1 0.86 1.1
+
+site queue strip
+  param mode 1 0 1
+  param spacing 1 0.7 1.35
+  param focus 1 0 2
+  param edge 1 0 2
+  param tint 1 0 2
+
+// The dial sits in the lower left well and follows the deck when it turns.
+site studio_light knob
+  param angle .5 0 1
+  param brush 1 0 2
+  param scale 1 .85 1.18
+  param x 0 -120 120
+  param y 0 -120 120
+  bind mount = 1
+  bind cx = .106
+  bind cy = .894
+  bind size = .114

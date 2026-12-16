@@ -9,7 +9,7 @@ import unittest
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent
 
 COMPONENTS = (
-    ("glasswave", r"git\.[0-9a-f]{12}"),
+    ("ushpar", r"git\.[0-9a-f]{12}"),
     ("gishur", r"\d+\.\d+\.\d+"),
     ("umber", r"\d+\.\d+\.\d+\.\d+"),
     ("umber-shell", r"\d+\.\d+\.\d+"),
@@ -42,10 +42,15 @@ class VendoredStackIntegrityTest(unittest.TestCase):
 
                 source_lines = source_path.read_text(encoding="utf-8").splitlines()
                 self.assertGreaterEqual(len(source_lines), 2, f"Malformed SOURCE in {comp_dir}")
-                self.assertRegex(
+                source = re.fullmatch(
+                    rf"{re.escape(name)} {re.escape(version)}, ref (\S+), commit ([0-9a-f]{{40}}), unmodified\.",
                     source_lines[0],
-                    rf"^{re.escape(name)} {re.escape(version)}, ref \S+, commit [0-9a-f]{{40}}, unmodified\.$",
                 )
+                self.assertIsNotNone(source, f"Malformed SOURCE in {comp_dir}: {source_lines[0]}")
+                if name == "ushpar":
+                    ref, commit = source.groups()
+                    self.assertEqual(ref, commit)
+                    self.assertEqual(version, f"git.{commit[:12]}")
 
                 recorded = {}
                 for lineno, line in enumerate(sums_path.read_text(encoding="utf-8").splitlines(), 1):
