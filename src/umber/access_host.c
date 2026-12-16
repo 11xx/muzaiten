@@ -66,8 +66,16 @@ static const char *dispatch(void *data, const ush_access_request *request) {
     mzt_access_host *host = data;
     if (!host->tree || host->accepted) return "unavailable";
     if (host->showing_now) {
+        if (request->revision != host->tree->revision) {
+            return "unavailable";
+        }
+        /* Translate the shared transport revision into the player's sequence. */
+        ush_access_request local = *request;
+        ush_access_tree source = *host->tree;
+        local.revision = host->source_revision;
+        source.revision = host->source_revision;
         bool redraw = false;
-        const char *error = mzt_now_access_action(host->now, host->tree, request, &redraw);
+        const char *error = mzt_now_access_action(host->now, &source, &local, &redraw);
         host->accepted = redraw;
         return error;
     }
@@ -102,6 +110,9 @@ void mzt_access_host_close(mzt_access_host *host) {
 
 void mzt_access_host_withdraw(mzt_access_host *host) {
     if (host->tree && host->atspi) (void)ush_atspi_publish(host->atspi, NULL);
+    if (host->showing_now) {
+        mzt_now_access_withdraw(host->now);
+    }
     host->tree = NULL;
     host->showing_now = false;
     host->native_current = false;
@@ -123,6 +134,9 @@ static void publish(mzt_access_host *host, const ush_access_tree *source, bool n
     if (!source) {
         mzt_access_host_withdraw(host);
         return;
+    }
+    if (host->showing_now && !now) {
+        mzt_now_access_withdraw(host->now);
     }
     bool changed = !host->tree || now != host->showing_now || source->revision != host->source_revision;
     uint64_t revision = host->published.revision + (changed ? 1U : 0U);
@@ -158,9 +172,23 @@ void mzt_access_host_publish_now(mzt_access_host *host, SDL_Window *window, cons
     publish(host, tree, true, window, 0, 0);
 }
 
+void mzt_access_host_publish_picker(mzt_access_host *host, SDL_Window *window, mzt_now_picker *picker) {
+    if (!listening(host)) {
+        return;
+    }
+    if (!host->now) {
+        host->now = mzt_now_access_create();
+    }
+    publish(host, mzt_now_access_build_picker(host->now, picker), true, window, 0, 0);
+}
+
 bool mzt_access_host_pump(mzt_access_host *host) {
     /* A dispatch invalidates both views until the next completed frame. */
     if (host->accepted) return true;
+    if (host->showing_now && mzt_now_access_picker_stale(host->now)) {
+        mzt_access_host_withdraw(host);
+        return true;
+    }
     bool again = host->atspi && ush_atspi_pump(host->atspi);
     if (again) host->native_current = false;
     if (host->atspi) sync_watch(host);

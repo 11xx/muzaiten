@@ -5,34 +5,62 @@
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
-#if MUZAITEN_UMBER_DEV_TOOLS
 #include "now_canvas.h"
+#include "now_library.h"
+#include "now_picker.h"
+#include <gw_program.h>
+#if MUZAITEN_UMBER_DEV_TOOLS
 #include "now_pins.h"
 #include "now_studio.h"
+#endif
+
+static bool inspecting(const mzt_now_player *p) {
+#if MUZAITEN_UMBER_DEV_TOOLS
+    return mzt_now_pins_active(p->pins) || mzt_now_studio_active(p->studio);
+#else
+    (void)p;
+    return false;
+#endif
+}
 
 static bool editing(const mzt_now_player *p) {
-    return mzt_now_pins_active(p->pins) || mzt_now_studio_active(p->studio);
+    return inspecting(p) || mzt_now_picker_active(p->picker);
 }
 
 static bool tool_event(mzt_now_player *p, const SDL_Event *e) {
     bool was = editing(p);
+    bool used = false;
+#if MUZAITEN_UMBER_DEV_TOOLS
     if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat &&
         !(e->key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI | SDL_KMOD_ALT | SDL_KMOD_SHIFT))) {
         if (e->key.key == SDLK_F9 && p->pins) {
             mzt_now_studio_cancel(p->studio);
+            mzt_now_picker_cancel(p->picker);
         } else if (e->key.key == SDLK_F12 && p->studio) {
+            mzt_now_pins_cancel(p->pins);
+            mzt_now_picker_cancel(p->picker);
+        } else if (e->key.key == SDLK_F10) {
+            mzt_now_studio_cancel(p->studio);
             mzt_now_pins_cancel(p->pins);
         }
     }
-    bool used = mzt_now_pins_event(p->pins, e) || mzt_now_studio_event(p->studio, e);
-    if (was != editing(p)) {
-        mzt_access_host_withdraw(p->host);
+    if (!mzt_now_picker_active(p->picker)) {
+        used = mzt_now_pins_event(p->pins, e) || mzt_now_studio_event(p->studio, e);
+    }
+#endif
+    if (!used && !inspecting(p)) {
+        used = mzt_now_picker_event(p->picker, e);
     }
     if (used || was || editing(p)) {
+        if (p->host->showing_now && (was != editing(p) || inspecting(p))) {
+            mzt_access_host_withdraw(p->host);
+        }
         p->redraw = true;
+        p->style = gw_current_style(p->view);
         return true;
     }
     return false;
@@ -40,32 +68,34 @@ static bool tool_event(mzt_now_player *p, const SDL_Event *e) {
 
 static void decorate(void *data, int w, int h) {
     mzt_now_player *p = data;
+    p->overlay_failed = false;
     if (!editing(p)) {
         return;
     }
     const umber_studio_canvas_ops *ops = mzt_now_canvas_begin(p->canvas, w, h);
     if (!ops) {
+        p->overlay_failed = true;
         return;
     }
-    if (mzt_now_pins_active(p->pins)) {
+    if (mzt_now_picker_active(p->picker)) {
+        mzt_now_picker_draw(p->picker, ops);
+    }
+#if MUZAITEN_UMBER_DEV_TOOLS
+    else if (mzt_now_pins_active(p->pins)) {
         mzt_now_pins_draw(p->pins, ops);
     } else {
         mzt_now_studio_draw(p->studio, ops);
     }
+#endif
     const uint8_t *rgba = mzt_now_canvas_finish(p->canvas);
+    p->overlay_failed = !rgba;
     gw_overlay(p->view, rgba, w, h, mzt_now_canvas_revision(p->canvas));
 }
-#else
-static bool editing(const mzt_now_player *p) {
-    (void)p;
-    return false;
-}
-#endif
 
 _Static_assert((int)MZT_VISUALIZER_BAND_COUNT == (int)GW_BANDS, "spectrum projection size");
 
-/* The epoch gates track-scoped gestures. A new playback of the same occurrence
- * and an authoritative runtime reconnection both start a new epoch. */
+/* Starting playback, seeking or reconnecting invalidates a captured
+ * timeline even when the occurrence and interpolated position match. */
 static uint64_t mix_bytes(uint64_t h, const char *s) {
     for (; *s; ++s) {
         h = (h ^ (uint8_t)*s) * UINT64_C(1099511628211);
@@ -76,7 +106,7 @@ static uint64_t mix_bytes(uint64_t h, const char *s) {
 static uint64_t epoch(const mzt_ipc_state *s) {
     uint64_t h = mix_bytes(s->connection_generation, s->store_generation);
     h = mix_bytes(h ^ s->incarnation, s->play_instance_id);
-    return mix_bytes(h, s->current_occurrence_id);
+    return mix_bytes(h ^ s->seek_generation, s->current_occurrence_id);
 }
 
 static void track(gw_track *t, const char *id, const char *title, const char *artist, const char *album) {
@@ -177,10 +207,19 @@ static bool commit(mzt_now_player *p, gw_intent intent) {
         p->closing = true;
         p->open_queue = intent.action == GW_QUEUE;
         return true;
-    case GW_SWITCH:
-        p->style = intent.value == GW_STYLES ? (gw_style)((p->style + 1) % GW_STYLES) : (gw_style)intent.value;
-        gw_select(p->view, p->style, p->reduced);
-        return true;
+    case GW_SWITCH: {
+        if (intent.value < 0) {
+            mzt_now_picker_open(p->picker);
+            return true;
+        }
+        bool selected = intent.value == GW_STYLES ? mzt_now_library_next(p->library)
+                                                  : mzt_now_library_select_builtin(p->library, (gw_style)intent.value);
+        p->style = gw_current_style(p->view);
+        if (!selected) {
+            mzt_now_picker_open(p->picker);
+        }
+        return selected;
+    }
     case GW_MOTION:
         p->follow_system = false;
         p->reduced = !p->reduced;
@@ -247,17 +286,58 @@ static double display_rate(SDL_Window *win) {
     return mode && mode->refresh_rate > 1.f ? (double)mode->refresh_rate : 60.;
 }
 
+static void note_input(mzt_now_timings *t, const SDL_Event *e) {
+    switch (e->type) {
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_MOUSE_MOTION:
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_WHEEL:
+    case SDL_EVENT_FINGER_UP:
+    case SDL_EVENT_FINGER_DOWN:
+    case SDL_EVENT_FINGER_MOTION:
+        t->input_ns = e->common.timestamp;
+        break;
+    default:
+        break;
+    }
+}
+
+static void note_submission(mzt_now_timings *t, Uint64 begin) {
+    Uint64 end = SDL_GetTicksNS();
+    t->draw_ms[t->draws++ % MZT_NOW_SAMPLE_CAP] = (double)(end - begin) * 1e-6;
+    if (t->input_ns && end >= t->input_ns) {
+        t->input_ms[t->inputs++ % MZT_NOW_SAMPLE_CAP] = (double)(end - t->input_ns) * 1e-6;
+    }
+    t->input_ns = 0;
+}
+
+static int compare_ms(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+static void report_ms(const char *name, double *samples, Uint64 total) {
+    if (!total) {
+        return;
+    }
+    size_t n = total > MZT_NOW_SAMPLE_CAP ? MZT_NOW_SAMPLE_CAP : (size_t)total;
+    qsort(samples, n, sizeof *samples, compare_ms);
+    fprintf(stderr, "Now Playing timing: %s samples=%zu p50_ms=%.3f p95_ms=%.3f max_ms=%.3f\n", name, n, samples[n / 2],
+            samples[n * 95 / 100], samples[n - 1]);
+}
+
 bool mzt_now_player_event(mzt_now_player *p, const SDL_Event *e) {
     if (e->type == SDL_EVENT_MOUSE_REMOVED && p->window) {
-#if MUZAITEN_UMBER_DEV_TOOLS
         if (p->canvas) {
             (void)tool_event(p, e);
         }
-#endif
         (void)send_event(p, e);
     }
     if (!p->window || SDL_GetWindowFromEvent(e) != p->window) {
         return false;
+    }
+    if (p->verbose && p->visible) {
+        note_input(&p->timing, e);
     }
     if (e->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
         p->closing = true;
@@ -268,11 +348,9 @@ bool mzt_now_player_event(mzt_now_player *p, const SDL_Event *e) {
             p->refresh = display_rate(p->window);
         }
     }
-#if MUZAITEN_UMBER_DEV_TOOLS
     if (p->canvas && tool_event(p, e)) {
         return true;
     }
-#endif
     (void)send_event(p, e);
     return true;
 }
@@ -287,17 +365,25 @@ void mzt_now_player_close(mzt_now_player *p) {
     mzt_ipc_visualizer_tick(p->host->ipc, mzt_now_ms(), false);
     mzt_ipc_now_preference(p->host->ipc, false, NULL);
     if (p->verbose) {
+        report_ms("input_to_submit", p->timing.input_ms, p->timing.inputs);
+        report_ms("draw_to_submit", p->timing.draw_ms, p->timing.draws);
+        fprintf(stderr, "Now Playing timing: scale=%.2f skipped=%llu\n",
+                p->view ? (double)gw_current_scale(p->view) : 1., (unsigned long long)p->timing.skipped);
         fprintf(stderr, "Now Playing closed: frames=%llu signal_frames=%llu first_draw_ms=%.1f\n",
                 (unsigned long long)p->frames, (unsigned long long)p->signals, p->first_ms);
     }
 #if MUZAITEN_UMBER_DEV_TOOLS
     mzt_now_pins_destroy(p->pins);
     mzt_now_studio_destroy(p->studio);
-    mzt_now_canvas_destroy(p->canvas);
     p->pins = NULL;
     p->studio = NULL;
-    p->canvas = NULL;
 #endif
+    mzt_now_picker_destroy(p->picker);
+    mzt_now_canvas_destroy(p->canvas);
+    mzt_now_library_destroy(p->library);
+    p->picker = NULL;
+    p->library = NULL;
+    p->canvas = NULL;
     mzt_now_art_destroy(p->art);
     gw_close(p->view);
     SDL_DestroyWindow(p->window);
@@ -313,6 +399,8 @@ void mzt_now_player_close(mzt_now_player *p) {
 
 void mzt_now_player_shutdown(mzt_now_player *p) {
     if (p->device) {
+        gw_gpu_pool_close(p->pool);
+        p->pool = NULL;
         SDL_DestroyGPUDevice(p->device);
         p->device = NULL;
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
@@ -320,6 +408,7 @@ void mzt_now_player_shutdown(mzt_now_player *p) {
 }
 
 static bool start(mzt_now_player *p) {
+    p->timing = (mzt_now_timings){0};
     p->frames = 0;
     p->signals = 0;
     p->last_signal = 0;
@@ -354,22 +443,39 @@ static bool start(mzt_now_player *p) {
             SDL_QuitSubSystem(SDL_INIT_VIDEO);
         }
     }
-    gw_host context = {.device = p->device};
-#if MUZAITEN_UMBER_DEV_TOOLS
-    context.decorate = decorate;
-    context.user = p;
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+    /* Software Vulkan drivers can defer expensive code generation until the
+       first submit. Prefer the direct CPU renderer on these adapters. */
+    if (p->device && p->auto_backend) {
+        const char *name =
+            SDL_GetStringProperty(SDL_GetGPUDeviceProperties(p->device), SDL_PROP_GPU_DEVICE_NAME_STRING, "");
+        p->cpu =
+            SDL_strcasestr(name, "llvmpipe") || SDL_strcasestr(name, "lavapipe") || SDL_strcasestr(name, "swiftshader");
+    }
 #endif
+    if (!p->cpu && p->device && !p->pool) {
+        p->pool = gw_gpu_pool_open(p->device);
+    }
+    p->native_ready = false;
+    gw_host context = {.device = p->cpu ? NULL : p->device, .pool = p->pool, .decorate = decorate, .user = p};
     context.faces = mzt_renderer_faces(p->renderer, &context.face_count);
     p->view = gw_open_on(p->window, p->style, p->reduced, &context);
     if (!p->view || !p->art) {
         return false;
     }
-#if MUZAITEN_UMBER_DEV_TOOLS
+    p->library = mzt_now_library_create(p->view, p->paths);
     p->canvas = mzt_now_canvas_create(context.faces, context.face_count);
-    if (p->canvas) {
-        p->pins = mzt_now_pins_create(p->bridge, p->window, p->view, p->paths);
-        p->studio = mzt_now_studio_create(p->window, p->view, p->paths);
+    if (!p->library || !p->canvas) {
+        return SDL_SetError("Could not initialize the design library");
     }
+    p->picker = mzt_now_picker_create(p->window, p->view, p->library);
+    if (!p->picker) {
+        return SDL_SetError("Could not initialize the design chooser");
+    }
+    p->style = gw_current_style(p->view);
+#if MUZAITEN_UMBER_DEV_TOOLS
+    p->pins = mzt_now_pins_create(p->bridge, p->window, p->view, p->paths, p->library);
+    p->studio = mzt_now_studio_create(p->window, p->view, p->library);
 #endif
     (void)SDL_SetWindowFullscreen(p->window, true);
     if (!SDL_ShowWindow(p->window)) {
@@ -403,8 +509,8 @@ static bool present(mzt_now_player *p, double now, bool active) {
     gw_frame fresh;
     project(p, s, now, &fresh);
     bool changed = mzt_now_art_update(p->art, p->host->ui, p->host->ipc, &fresh);
-    if (!editing(p) && !p->redraw && !changed && p->reduced && !fresh.playing && !gw_art_waiting(p->view) && !p->host->accepted &&
-        p->frames) {
+    if (!editing(p) && !p->redraw && !changed && p->reduced && !fresh.playing && !gw_art_waiting(p->view) &&
+        !p->host->accepted && p->frames) {
         gw_frame state = fresh;
         for (int i = 0; i < GW_TRACKS; i++) {
             state.tracks[i].rgba = NULL;
@@ -424,11 +530,44 @@ static bool present(mzt_now_player *p, double now, bool active) {
         mzt_now_studio_sync(p->studio);
     }
 #endif
+    gw_timing(p->view, p->refresh, active && !editing(p));
+    if (!editing(p)) {
+        gw_intent coast;
+        if (gw_advance(p->view, &fresh, &coast)) {
+            (void)commit(p, coast);
+        }
+    }
+    Uint64 begin = p->verbose ? SDL_GetTicksNS() : 0;
     if (!gw_draw(p->view, &fresh, w, h, (now - p->origin_ms) * .001, NULL)) {
         return false;
     }
+    if (p->overlay_failed) {
+        mzt_access_host_withdraw(p->host);
+        mzt_now_picker_cancel(p->picker);
+#if MUZAITEN_UMBER_DEV_TOOLS
+        mzt_now_pins_cancel(p->pins);
+        mzt_now_studio_cancel(p->studio);
+#endif
+        mzt_ui_set_notice(p->host->ui, "Could not display the Now Playing tools");
+    }
+    if (!gw_submitted(p->view)) {
+        p->timing.skipped++;
+        mzt_access_host_withdraw(p->host);
+        p->redraw = false;
+        p->next_ms = now + 1000. / fmax(30., p->refresh);
+        return true;
+    }
+    if (p->verbose) {
+        note_submission(&p->timing, begin);
+    }
     if (!p->frames) {
         p->first_ms = mzt_now_ms() - p->origin_ms;
+    }
+    if (!p->native_ready && !strcmp(gw_driver(p->view), "vulkan")) {
+        p->native_ready = true;
+        if (p->verbose) {
+            fprintf(stderr, "Now Playing: vulkan ready after %.1f ms\n", mzt_now_ms() - p->origin_ms);
+        }
     }
     p->frames++;
     if (s->visualizer_available && p->last_signal != s->visualizer_sequence) {
@@ -439,14 +578,18 @@ static bool present(mzt_now_player *p, double now, bool active) {
     for (int i = 0; i < GW_TRACKS; i++) {
         p->shown.tracks[i].rgba = NULL;
     }
-    if (active && !editing(p)) {
+    if (active && mzt_now_picker_active(p->picker)) {
+        mzt_access_host_publish_picker(p->host, p->window, p->picker);
+    } else if (active && !editing(p)) {
         mzt_access_host_publish_now(p->host, p->window, gw_controls(p->view), gw_selection(p->view), &p->shown,
                                     send_event, p);
     }
     p->redraw = false;
     bool software = strcmp(gw_driver(p->view), "cpu") == 0;
     double rate = fmin(software ? 60. : 240., p->refresh);
-    if (p->reduced && !gw_art_waiting(p->view)) {
+    if (mzt_now_picker_active(p->picker)) {
+        rate = fmin(rate, 15.);
+    } else if (p->reduced && !gw_art_waiting(p->view) && !gw_animating(p->view)) {
         rate = fresh.playing ? 15. : 5.;
     }
     double interval = 1000. / rate;
@@ -496,17 +639,27 @@ bool mzt_now_player_update(mzt_now_player *p, double now, bool ready) {
     if (visible != p->visible) {
         p->visible = visible;
         mzt_now_art_set_visible(p->art, p->host->ui, visible);
+#if MUZAITEN_UMBER_DEV_TOOLS
+        if (p->studio && !gw_motion_history(p->view, visible) && p->verbose) {
+            fprintf(stderr, "Now Playing: insufficient memory for motion history\n");
+        }
+#endif
         if (!visible) {
+            p->timing.input_ns = 0;
+            gw_cancel_input(p->view);
+            gw_timing(p->view, p->refresh, false);
             mzt_ipc_now_preference(p->host->ipc, false, NULL);
         }
         p->redraw = true;
     }
+    p->style = gw_current_style(p->view);
     if (p->follow_system && p->reduced != p->host->ui->system_reduced_motion) {
         p->reduced = p->host->ui->system_reduced_motion;
         gw_select(p->view, p->style, p->reduced);
         p->redraw = true;
     }
-    bool spectrum = visible && p->style == GW_GLASS && !p->reduced && ready;
+    bool spectrum = visible && p->style != GW_SLEEVE && !p->reduced && ready && !gw_frozen(p->view) &&
+                    !mzt_now_picker_active(p->picker);
     mzt_ipc_visualizer_tick(p->host->ipc, now, spectrum);
     if (!visible) {
         return transition;

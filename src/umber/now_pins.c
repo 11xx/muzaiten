@@ -1,37 +1,57 @@
 #include "now_pins.h"
 
 #if MUZAITEN_UMBER_DEV_TOOLS
-#include <umber/autopsy.h>
-#include <umber/studio_sdl.h>
-
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include <replay.h>
+#include <umber/autopsy.h>
+#include <umber/studio_sdl.h>
+
+#include "json.h"
 
 struct mzt_now_pins {
     SDL_Window *window;
     gw_view *view;
+    mzt_now_library *library;
     umber_studio_ctx *studio;
     umber_studio_pins *pins;
     char stem[PATH_MAX], json[PATH_MAX];
     gw_style style;
+    char id[USP_NAME], scope[2 * USP_NAME], view_name[64];
+    struct stat saved;
+    bool exists;
     SDL_MouseID pointer;
     bool active, loaded, dirty, pressed;
 };
 
 static const char pin_help[] = "F9 exit - Click to pin - Enter saves - Shift+Enter newline - Esc closes";
 
-static const char *style_name(gw_style style) {
-    return style == GW_SLEEVE ? "sleeve" : "glasswave";
+static bool in_scope(const mzt_now_pins *p) {
+    return p->style == gw_current_style(p->view) && !strcmp(p->id, mzt_now_library_id(p->library));
 }
 
-mzt_now_pins *mzt_now_pins_create(mzt_studio_bridge *bridge, SDL_Window *win, gw_view *v, const mzt_paths *paths) {
+static void select_scope(mzt_now_pins *p) {
+    p->style = gw_current_style(p->view);
+    const char *style = gw_style_id(p->style);
+    SDL_strlcpy(p->id, mzt_now_library_id(p->library), sizeof p->id);
+    bool builtin = !strcmp(style, p->id);
+    snprintf(p->scope, sizeof p->scope, "%s%s%s", style, builtin ? "" : "-", builtin ? "" : p->id);
+    snprintf(p->view_name, sizeof p->view_name, "now-playing%s%s", builtin ? "" : "/", builtin ? "" : p->id);
+}
+
+mzt_now_pins *mzt_now_pins_create(mzt_studio_bridge *bridge, SDL_Window *win, gw_view *v, const mzt_paths *paths,
+                                  mzt_now_library *library) {
     umber_studio_ctx *studio = mzt_studio_bridge_ctx(bridge);
-    if (!studio || !v) {
+    if (!studio || !v || !library) {
         return NULL;
     }
     mzt_now_pins *p = calloc(1, sizeof *p);
@@ -41,6 +61,7 @@ mzt_now_pins *mzt_now_pins_create(mzt_studio_bridge *bridge, SDL_Window *win, gw
     p->studio = studio;
     p->window = win;
     p->view = v;
+    p->library = library;
     p->pins = umber_studio_pins_open();
     if (!p->pins) {
         free(p);
@@ -48,7 +69,10 @@ mzt_now_pins *mzt_now_pins_create(mzt_studio_bridge *bridge, SDL_Window *win, gw
     }
     const char *classic = mzt_studio_bridge_pins_path(bridge);
     if (classic && *classic) {
-        SDL_strlcpy(p->stem, classic, sizeof p->stem);
+        if (SDL_strlcpy(p->stem, classic, sizeof p->stem) >= sizeof p->stem) {
+            mzt_now_pins_destroy(p);
+            return NULL;
+        }
     } else {
         mzt_paths_pins_file(paths, p->stem, sizeof p->stem);
     }
@@ -57,6 +81,13 @@ mzt_now_pins *mzt_now_pins_create(mzt_studio_bridge *bridge, SDL_Window *win, gw
         p->stem[len - 5] = '\0';
     }
     return p;
+}
+
+static bool unchanged(const mzt_now_pins *p) {
+    struct stat st;
+    return !lstat(p->json, &st) && S_ISREG(st.st_mode) && st.st_dev == p->saved.st_dev &&
+           st.st_ino == p->saved.st_ino && st.st_size == p->saved.st_size &&
+           st.st_mtim.tv_sec == p->saved.st_mtim.tv_sec && st.st_mtim.tv_nsec == p->saved.st_mtim.tv_nsec;
 }
 
 static bool save(mzt_now_pins *p) {
@@ -69,16 +100,83 @@ static bool save(mzt_now_pins *p) {
     int fd = n > 0 && (size_t)n < sizeof tmp ? mkstemp(tmp) : -1;
     if (fd >= 0) {
         close(fd);
-        if (umber_studio_pins_save_json(p->pins, tmp, UMBER_STUDIO_PINS_FMT_UMBER, NULL, 0) &&
-            rename(tmp, p->json) == 0) {
+        struct stat st;
+        if (umber_studio_pins_save_json(p->pins, tmp, UMBER_STUDIO_PINS_FMT_UMBER, NULL, 0) && !lstat(tmp, &st) &&
+            S_ISREG(st.st_mode) && st.st_size > 0 &&
+            (p->exists ? unchanged(p) && !rename(tmp, p->json) : !link(tmp, p->json))) {
+            if (!p->exists) {
+                unlink(tmp);
+            }
+            p->exists = true;
+            p->saved = st;
             p->dirty = false;
             return true;
         }
         unlink(tmp);
     }
     fprintf(stderr, "Could not save Now Playing pins to %s\n", p->json);
-    umber_studio_pins_set_banner(p->pins, "Could not save pins. Check the state directory and retry.");
+    umber_studio_pins_set_banner(p->pins, "Could not save pins. Check for external edits or a full state directory.");
     return false;
+}
+
+static bool string_field(const mzt_json *row, const char *key, size_t capacity) {
+    const mzt_json *field = mzt_json_get(row, key);
+    const char *text = mzt_json_str(field, NULL);
+    return text && mzt_json_len(field) < capacity && strlen(text) == mzt_json_len(field);
+}
+
+static bool valid_row(const mzt_json *row) {
+    double number = mzt_json_num(mzt_json_get(row, "number"), -1);
+    double width = mzt_json_num(mzt_json_get(row, "shot_w"), -1);
+    double height = mzt_json_num(mzt_json_get(row, "shot_h"), -1);
+    double u = mzt_json_num(mzt_json_get(row, "u"), -1), v = mzt_json_num(mzt_json_get(row, "v"), -1);
+    return mzt_json_len(row) == 12 && number >= 1 && number <= INT_MAX - UMBER_STUDIO_MAX_PINS &&
+           number == trunc(number) && width >= 0 && width <= 16384 && height >= 0 && height <= 16384 && u >= 0 &&
+           u <= 1 && v >= 0 && v <= 1 && mzt_json_num(mzt_json_get(row, "node_id"), 0) > 0 &&
+           string_field(row, "node_label", UMBER_STUDIO_PIN_LABEL_MAX) &&
+           string_field(row, "text", UMBER_STUDIO_PIN_TEXT_MAX) &&
+           string_field(row, "shot_png", UMBER_STUDIO_PIN_PATH_MAX) &&
+           string_field(row, "shot_umbf", UMBER_STUDIO_PIN_PATH_MAX);
+}
+
+/* The Umber reader also accepts fragments and files without a format key.
+   Only a complete pin collection is eligible for replacement. */
+static bool load_collection(mzt_now_pins *p) {
+    if (!S_ISREG(p->saved.st_mode) || p->saved.st_size <= 0 || p->saved.st_size > 2 * 1024 * 1024) {
+        return false;
+    }
+    size_t n = (size_t)p->saved.st_size;
+    char *bytes = malloc(n);
+    FILE *file = bytes ? fopen(p->json, "rb") : NULL;
+    mzt_json *root = file && fread(bytes, 1, n, file) == n ? mzt_json_parse(bytes, n) : NULL;
+    if (file) {
+        fclose(file);
+    }
+    free(bytes);
+    const char *format = mzt_json_str(mzt_json_get(root, "format"), "");
+    const mzt_json *rows = mzt_json_get(root, "pins");
+    size_t count = mzt_json_len(rows);
+    bool ok = mzt_json_len(root) == 2 && (!strcmp(format, "umber-pins/1") || !strcmp(format, "muzaiten-pins/1")) &&
+              rows && rows->type == MZT_JSON_ARRAY && count <= UMBER_STUDIO_MAX_PINS;
+    for (size_t i = 0; ok && i < count; i++) {
+        const mzt_json *row = mzt_json_at(rows, i);
+        ok = valid_row(row) && !strcmp(mzt_json_str(mzt_json_get(row, "view"), ""), p->view_name) &&
+             !strcmp(mzt_json_str(mzt_json_get(row, "theme"), ""), gw_style_id(p->style));
+    }
+    ok = ok && umber_studio_pins_load_json(p->pins, p->json, NULL, 0) && unchanged(p) &&
+         (size_t)umber_studio_pins_count(p->pins) == count;
+    for (int i = 0; ok && i < (int)count; i++) {
+        const umber_studio_pin *pin = umber_studio_pins_get(p->pins, i);
+        const mzt_json *row = mzt_json_at(rows, (size_t)i);
+        /* Umber reads exact uint64 occurrence IDs. The UTF-8 reader also
+           preserves escaped Unicode written by external note editors. */
+        ok = pin->node_id && !strcmp(pin->view, p->view_name) && !strcmp(pin->theme, gw_style_id(p->style)) &&
+             umber_studio_pins_set_text(p->pins, i, mzt_json_str(mzt_json_get(row, "text"), ""));
+        umber_studio_pins_complete_shot(p->pins, i, mzt_json_str(mzt_json_get(row, "shot_png"), ""),
+                                        mzt_json_str(mzt_json_get(row, "shot_umbf"), ""), 0, 0);
+    }
+    mzt_json_free(root);
+    return ok;
 }
 
 static bool load(mzt_now_pins *p) {
@@ -91,24 +189,15 @@ static bool load(mzt_now_pins *p) {
             return false;
         }
     }
-    int n = snprintf(p->json, sizeof p->json, "%s-%s.json", p->stem, style_name(p->style));
+    int n = snprintf(p->json, sizeof p->json, "%s-%s.json", p->stem, p->scope);
     if (n <= 0 || (size_t)n >= sizeof p->json) {
         return false;
     }
-    struct stat st;
-    if (lstat(p->json, &st) != 0) {
+    p->exists = !lstat(p->json, &p->saved);
+    if (!p->exists) {
         return errno == ENOENT;
     }
-    if (!S_ISREG(st.st_mode) || !umber_studio_pins_load_json(p->pins, p->json, NULL, 0)) {
-        return false;
-    }
-    for (int i = 0; i < umber_studio_pins_count(p->pins); i++) {
-        const umber_studio_pin *pin = umber_studio_pins_get(p->pins, i);
-        if (strcmp(pin->view, "now-playing") || strcmp(pin->theme, style_name(p->style))) {
-            return false;
-        }
-    }
-    return true;
+    return load_collection(p);
 }
 
 static void activate(mzt_now_pins *p) {
@@ -117,7 +206,7 @@ static void activate(mzt_now_pins *p) {
     if (!save(p)) {
         return;
     }
-    p->style = gw_current_style(p->view);
+    select_scope(p);
     umber_studio_pins_reset(p->pins);
     p->loaded = load(p);
     if (!p->loaded) {
@@ -193,19 +282,20 @@ static bool reserve(const char *path) {
     return true;
 }
 
-/* Keep the previous pair intact until both encoders succeed. Never write to
- * capture paths read from JSON, even on an explicit retake. */
+/* Retakes publish only a complete set under a fresh name. Paths loaded
+   from notes are references and never write destinations. */
 static bool capture(mzt_now_pins *p, int index) {
     const umber_studio_pin *pin = umber_studio_pins_get(p->pins, index);
     const gw_layout *layout = gw_controls(p->view);
-    int w = (int)layout->width;
-    int h = (int)layout->height;
-    if (!pin || w < 1 || h < 1 || (size_t)w > SIZE_MAX / 4U / (size_t)h) {
+    int w = (int)lroundf(layout->width);
+    int h = (int)lroundf(layout->height);
+    gw_target target;
+    if (!pin || w < 1 || h < 1 || w > GW_REPLAY_MAX_PIXELS / h || !gw_resolve(p->view, pin->node_id, &target)) {
         return false;
     }
     char jxl[UMBER_STUDIO_PIN_PATH_MAX], umbf[UMBER_STUDIO_PIN_PATH_MAX];
     char base[UMBER_STUDIO_PIN_PATH_MAX - sizeof ".umbf" + 1];
-    int n = snprintf(base, sizeof base, "%s-%s-%02d-%llu", p->stem, style_name(p->style), pin->number,
+    int n = snprintf(base, sizeof base, "%s-%s-%02d-%llu", p->stem, p->scope, pin->number,
                      (unsigned long long)SDL_GetTicksNS());
     if (n <= 0 || (size_t)n >= sizeof base) {
         return false;
@@ -220,15 +310,25 @@ static bool capture(mzt_now_pins *p, int index) {
         return false;
     }
     uint8_t *rgba = malloc((size_t)w * (size_t)h * 4U);
-    bool ok = rgba && gw_capture(p->view, rgba, w, h) && mzt_renderer_save_rgba_jxl(rgba, w, h, jxl, NULL, 0) &&
-              save_frame(umbf, rgba, w, h);
+    bool ok = rgba && gw_capture(p->view, rgba, w, h) && save_frame(umbf, rgba, w, h);
+    bool have_jxl = ok && mzt_renderer_save_rgba_jxl(rgba, w, h, jxl, NULL, 0);
     free(rgba);
+    if (ok) {
+        usp_error error = {0};
+        ok = gw_replay_save(base, p->view, mzt_now_library_editor(p->library), &target, pin->u, pin->v, &error);
+        if (!ok) {
+            fprintf(stderr, "Could not save Now Playing replay. %s\n", error.message);
+        }
+    }
     if (!ok) {
         unlink(umbf);
         unlink(jxl);
         return false;
     }
-    umber_studio_pins_complete_shot(p->pins, index, jxl, umbf, w, h);
+    if (!have_jxl) {
+        unlink(jxl);
+    }
+    umber_studio_pins_complete_shot(p->pins, index, have_jxl ? jxl : "", umbf, w, h);
     return true;
 }
 
@@ -237,8 +337,8 @@ static bool anchor(mzt_now_pins *p, umber_studio_pin *pin, float x, float y) {
     if (!gw_pick(p->view, x, y, &t) || t.box.w <= 0 || t.box.h <= 0) {
         return false;
     }
-    SDL_strlcpy(pin->view, "now-playing", sizeof pin->view);
-    SDL_strlcpy(pin->theme, style_name(p->style), sizeof pin->theme);
+    SDL_strlcpy(pin->view, p->view_name, sizeof pin->view);
+    SDL_strlcpy(pin->theme, gw_style_id(p->style), sizeof pin->theme);
     pin->node_id = t.id;
     SDL_utf8strlcpy(pin->node_label, t.label, sizeof pin->node_label);
     pin->u = SDL_clamp((x - t.box.x) / t.box.w, 0.0f, 1.0f);
@@ -272,7 +372,7 @@ void mzt_now_pins_draw(mzt_now_pins *p, const umber_studio_canvas_ops *ops) {
     if (!mzt_now_pins_active(p) || !ops) {
         return;
     }
-    if (gw_current_style(p->view) != p->style) {
+    if (!in_scope(p)) {
         mzt_now_pins_cancel(p);
         if (p->dirty) {
             return;
@@ -354,10 +454,12 @@ static void pointer(mzt_now_pins *p, const SDL_Event *e) {
     case UMBER_STUDIO_PIN_EV_DROP_REQUEST:
     case UMBER_STUDIO_PIN_EV_RETAKE_REQUEST:
         if (capture(p, index)) {
-            umber_studio_pins_set_banner(p->pins, pin_help);
+            const umber_studio_pin *pin = umber_studio_pins_get(p->pins, index);
+            umber_studio_pins_set_banner(p->pins,
+                                         *pin->shot_png ? pin_help : "Saved UMBF and replay. JPEG XL unavailable.");
         } else {
             umber_studio_pins_complete_shot(p->pins, index, NULL, NULL, 0, 0);
-            umber_studio_pins_set_banner(p->pins, "Screenshot failed. Use Retake on the note card to retry.");
+            umber_studio_pins_set_banner(p->pins, "Capture failed. Use Retake on the note card to retry.");
         }
         p->dirty = true;
         break;
@@ -438,7 +540,7 @@ bool mzt_now_pins_event(mzt_now_pins *p, const SDL_Event *e) {
     case SDL_EVENT_MOUSE_MOTION:
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
-        if (p->loaded && p->style == gw_current_style(p->view)) {
+        if (p->loaded && in_scope(p)) {
             pointer(p, e);
         }
         break;

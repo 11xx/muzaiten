@@ -7,14 +7,16 @@ with Vulkan presentation and CPU rendering support. It talks to the headless
 ## Build and installation
 
 The desktop builds as part of Muzaiten and links no Qt libraries. The source
-tree includes `gishur`, `umber` and `umber-shell` under `third_party/` with
-pinned `SOURCE` provenance and `SHA256SUMS` manifests. The native
-[Glasswave component](../third_party/glasswave/SOURCE) includes
-compiled shaders, a light response table and the Sleeve V2 generator.
-Use `scripts/refresh-glasswave UI_STACK_RESEARCH_CHECKOUT FULL_COMMIT`
-to export it from a trusted revision. The export requires Python 3,
-Make and `glslangValidator` with SPIR-V validation support. In addition to the
-[shared build dependencies](../README.md#build), the desktop uses these
+tree pins Gishur, Umber, Umber Shell and [Ushpar](../third_party/ushpar/SOURCE)
+under `third_party/`. Each component has a `SOURCE` record and a
+`SHA256SUMS` manifest. Ushpar includes the player documents, source
+compiler, compiled scene tables, Vulkan shaders, CPU painter and Sleeve
+V2 artwork generator. A normal desktop build uses the bundled files.
+
+To update the player from a clean, trusted checkout, use
+`scripts/refresh-ushpar USHPAR_CHECKOUT FULL_COMMIT`. Refresh requires a
+C11 compiler, Python 3, Make and `glslangValidator` with SPIR-V validation.
+In addition to the [shared build dependencies](../README.md#build), the desktop uses these
 system packages.
 
 - `sdl3`
@@ -371,28 +373,40 @@ If you hide Classic to the tray while Now Playing is open, closing Now
 Playing keeps Classic hidden. **Open queue** explicitly shows it again.
 The **Now Playing** command in **Views** can be rebound in Keybindings.
 
-**Glasswave** moves three rows of glass fins slowly even in silence.
-Musical changes push the fins along a damped wave. Pausing lets that
-motion settle. The lens shows progress and follows the pointer during a
-seek. **Sleeve** puts the cover first and uses its colors in the background.
-Choose a name at the top or press **V**. The view and motion choice last
-until the desktop exits. Reduced motion follows the system setting until
-the first manual toggle.
+Click the design name or press **F10** to open the chooser. It previews
+the built-in and installed designs without interrupting playback. Arrow
+keys move the focus, **Enter** applies the selection and **Esc** or
+**Done** closes the chooser. Press **V** outside the chooser to cycle
+through the catalog. Muzaiten remembers the last selected design. Motion
+follows the system preference until a manual change in the desktop session.
+
+| Shortcut | Design | What to try |
+| --- | --- | --- |
+| **1** | Glasswave | Drag the magnifying sphere through the fins to seek. The wave responds to the music and settles on pause. |
+| **2** | Sleeve | Follow the current artwork and its colors with fewer moving parts. |
+| **3** | Groove | Turn the record to scrub, drag the small Studio light dial or use the wheel over the upcoming covers. |
+| **4** | Aurora | Change tracks to see the new print light the flowing sheets. |
+
+In Groove, a tap on the vinyl toggles playback. The default platter moves
+five seconds per turn. Move outward or hold **Shift** for finer control.
+A flick can coast briefly before it commits a single seek. Catch the
+moving record to refine the position. Reduced motion commits on release.
+The small dial changes the scene lighting independently of playback.
+A wheel over the carousel changes its focus without starting a track.
 
 | Key | Action |
 | --- | --- |
-| **1**, **2**, **V** | Show Glasswave, show Sleeve, or switch views |
 | **M** | Toggle reduced motion |
 | **Space**, **P**, **N** | Play or pause, go to the previous track, go to the next track |
 | **Left**, **Right** | Seek five seconds |
 | **Down**, **Up** | Adjust volume by five percentage points |
 | **Tab**, **Shift+Tab**, **Enter** | Move focus and activate a control |
+| Arrows on a focused dial | Adjust the dial. Hold **Shift** for fine steps or use **Home** and **End** for its limits |
 | **Shift+Left**, **Shift+Right** | Move a focused upcoming track one place |
 | **Q** | Return to the Queue in Classic |
-| **Esc** | Cancel a drag, or return to Classic when idle |
+| **Esc** | Cancel a drag or close the active tool. Return to Classic when idle |
 | **F11** | Leave Now Playing |
 
-Click the wave or drag along it to seek. In Sleeve, use the thin time bar.
 The time and volume controls preview a drag locally and commit on release.
 Click a cover below the controls to play that queue entry. Drag it onto
 another entry to reorder the queue. A track can appear more than once.
@@ -410,45 +424,101 @@ The player requests artwork through Classic's existing artwork cache.
 While a cover is unavailable, Sleeve generates a deterministic illustration
 from the artist and album or track title. It stays local to the presentation
 and never becomes the recording's artwork. If the runtime supports audio
-analysis, a visible, moving Glasswave view requests summaries of the
-playing track. Hidden windows, Sleeve and reduced motion skip this work.
-Unsupported audio formats and runtimes without analysis leave the slow
-ambient motion available. The software renderer simplifies refraction
-and lighting and targets at most 60 frames per second.
+analysis, Glasswave, Groove and Aurora can request 32 frequency bands
+during playback. Hidden windows, Sleeve, the chooser, frozen scenes and
+reduced motion suspend those requests. Unsupported analysis leaves the
+ambient motion available. No audio is recorded with a design.
+
+### Designs and rendering
+
+The chooser's **Import** accepts a local `.ushpack` path. You can also
+drop one onto Now Playing. The desktop checks the package, the editable
+source, the capabilities and the scene against the current viewport when
+available. A player package carries source only. Duplicate IDs, extra
+images and unsupported designs are refused. **Export variant** writes a
+copy with its own identity. Use **Copy path** to find it or import it to
+make the variant available in the chooser. **Reload** rereads changes
+made by another editor. An invalid edit or a pending local change can
+prevent reload. Preserve local work with **Export variant** first.
+
+**Auto** follows the design's optical quality policy and frame budget.
+**Full**, **75%** and **50%** override that choice for the current
+window. Scaling applies to the Vulkan backdrop. Text, artwork, control
+surfaces and hit targets retain native coordinates. The CPU painter
+simplifies refraction and lighting and targets at most 60 frames per
+second. The player can show an initial CPU frame while the graphics
+driver builds its pipelines.
+
+With `--verbose`, closing the window reports the most recent 512 samples
+of each timing distribution. Draw time covers preparation through renderer
+submission. Input time runs from the latest SDL input in a batch through
+submission. Neither measures display scanout. A skipped swapchain image
+triggers a retry and cannot publish new targets or a capture.
 
 ### Now Playing Studio
 
-In a desktop build with Umber developer tools, **F12** opens the material
-editor in the fullscreen window. Select a surface to filter the controls
-or press **A** for all materials. A setting applies to the material across
-the view. For example, selecting a queue sleeve reveals the frame and
-artwork controls shared by the covers. **D** moves the panel to the other
-side. **Esc** cancels a drag or closes the panel.
+With desktop developer tools enabled, **F12** opens or closes Studio.
+Pick a surface to edit it. **A** shows all controls, **S** opens the site
+picker and **D** moves the panel to the opposite edge. Use the wheel,
+drag the scroll bar or drag a row label to scroll. **Esc** cancels a
+gesture or text edit first, then closes Studio.
 
-Glasswave separates **Ambient speed** from **Audio response**. Set speed
-to zero to watch only the sound-driven movement. The indicator beside
-Audio response shows whether the player is receiving live spectrum data.
-**M** outside Studio toggles reduced motion, which also suspends the
-spectrum request. The playhead and transport continue to follow playback.
+**Tab**, **Shift+Tab** and **Up/Down** move between controls.
+**Home/End** select the first or last. **Left/Right** adjust the focused
+value. Hold **Shift** for finer steps. Named choices such as play
+material, render quality and queue layout move one option at a time.
+Click a number or expression, or press **Enter**, to edit it.
+**Ctrl+A** selects the field, **Ctrl+C** copies the selection and
+**Ctrl+V** pastes. **Enter** applies. Numeric calculations save their
+result. Expression fields keep the formula and show its evaluated result
+and inputs. The footer identifies the source line and property.
 
-Use **Tab** or **Up/Down** to choose a slider, **Left/Right** to adjust
-it, and **Shift** with the arrows for finer steps. **F** freezes material
-motion for inspection. **B** compares against the values at panel open.
-**Ctrl+Z** and **Ctrl+Y** undo and redo, and **R** restores defaults.
-The desktop saves changes on release or keyboard adjustment in
-`now-playing/glasswave.material` and `now-playing/sleeve.material` under
-the configuration directory. Values are integer percentages from 0 to 200.
-An unreadable profile disables saving to protect its contents.
+Drag an element to move it, its square handle to resize it or its ring to
+rotate it. The available handles depend on the editable parameters in
+the design. Formula-driven geometry remains editable through its expression.
 
-**F9** opens spatial pins for the current view. Click a point to attach
-a note, type and press **Enter** to save. Click a marker to edit the note,
-drag to re-anchor it or use the camera to retake its capture. **F9**
-returns to the player. Editing consumes player input. A queue annotation
-follows the occurrence while it is visible. The default files are
-`pins-glasswave.json` and `pins-sleeve.json` beside Classic's pins. The
-paired JPEG XL and UMBF files show the scene without editor overlays,
-including visible track titles and cover art. The UMBF holds a single
-rendered image. Treat captures as private listening data.
+**F** freezes or resumes scene motion. While frozen, drag the scene-time
+slider or use **[** and **]** to step by 0.1 seconds. Hold **Shift** for
+0.01 seconds. Recent motion history holds roughly ten seconds of wave
+and spectrum samples in memory while visible. The nearest preceding pose
+applies within that range. Beyond either end the pose holds. A seek or
+track change clears the history. Scrubbing leaves playback alone.
+
+**B** toggles a read-only view of the design as it looked when Studio
+opened. **Shift+B** toggles a split comparison. The left scene shows
+the opening design. Changes made in the panel update the right scene.
+Return to one scene for direct dragging or scene-time controls.
+
+**Ctrl+Z** undoes and **Ctrl+Y** or **Ctrl+Shift+Z** redoes. **R**
+resets matching controls and expressions to the original design in one
+undo step. Studio saves each completed edit under
+`now-playing/<design-id>.ush` in the configuration directory. A drag
+or held arrow key saves once on release. A save conflict keeps the edit
+in memory and protects the changed file. **F10** opens the design
+picker, where **Export variant** can preserve the working copy.
+
+Use **Motion** to change the ambient rate and **Response** to change
+audio sensitivity. Dragging a viewer dial changes a live value. Editing
+its Angle in Studio changes its authored default. For saved files,
+see [Now Playing designs](state-and-paths.md#now-playing-designs).
+
+### Spatial pins
+
+With developer tools enabled, **F9** opens pins for the current design.
+Click a point, type a note and press **Enter** to save it. Click a
+marker to edit, drag to re-anchor or use **Retake** for another frame.
+**F9** returns to the player. Editing consumes player input. A queue
+annotation follows one occurrence while it is visible.
+
+A capture contains a clean Umber frame, a JPEG XL image when available,
+the exact editable source, a `.replay.json` metadata file and a
+`.replay` snapshot for the Ushpar player. Use
+`ushpar-player --replay NAME.replay --shot scene.png` with the matching
+engine. Add `--cpu` to inspect on a host without Vulkan. Reproducing
+exact pixels requires the same renderer, shaders and driver.
+**Treat captures as private listening data.** Covers, visible labels,
+instantaneous levels, playback position and authored comments can all
+appear in the files. A design export excludes these captures.
 
 ## Interaction and desktop controls
 

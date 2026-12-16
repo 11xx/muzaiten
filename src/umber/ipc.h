@@ -1107,6 +1107,7 @@ typedef struct mzt_ipc_state {
     float visualizer_level;
     float visualizer_peak;
     uint64_t visualizer_sequence;
+    uint64_t seek_generation; /* Playback discontinuity, independent of spectrum polling. */
     double elapsed_sec;
     double duration_sec;
     bool has_timebase;

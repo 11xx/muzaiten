@@ -10104,12 +10104,21 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         handle_visualizer_reply(c, id, msg);
         return false;
     }
+    const mzt_json *keys = mzt_json_get(msg, "changed_keys");
+    const bool seek = json_array_has_str(keys, "seek");
+    const bool anchor = json_array_has_str(keys, "timebase");
+    const int64_t before = c->st.tb_position_ms;
+    const double rate = c->st.tb_rate;
+    const bool anchored = c->st.has_timebase;
     bool changed = handle_control_message(c, msg, raw_line, raw_len);
-    if (c->visualizer.occurrence[0]) {
-        const mzt_json *keys = mzt_json_get(msg, "changed_keys");
-        if (!visualizer_matches(c) || json_array_has_str(keys, "seek") || json_array_has_str(keys, "timebase")) {
-            invalidate_visualizer(c);
-        }
+    /* Runtime seeks can be shorter than a frame. Preserve the waveform across
+     * pause and resume, whose rate changes also publish a timebase. */
+    if (changed && (seek || (anchor && anchored && c->st.has_timebase && rate == c->st.tb_rate &&
+                             before != c->st.tb_position_ms))) {
+        ++c->st.seek_generation;
+    }
+    if (c->visualizer.occurrence[0] && (!visualizer_matches(c) || seek || anchor)) {
+        invalidate_visualizer(c);
     }
     return changed;
 }
@@ -11892,6 +11901,7 @@ bool mzt_ipc_seek_ms(mzt_ipc *c, int64_t ms) {
         double sec = (double)ms / 1000.0;
         if (sec > c->st.duration_sec) sec = c->st.duration_sec;
         c->st.elapsed_sec = sec;
+        c->st.seek_generation++;
         c->st.effect_watermark++;
         c->st.state_version++;
         return true;

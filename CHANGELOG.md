@@ -5,15 +5,17 @@
 ### Added
 
 - Open **View > Now Playing** or press **F11** for a fullscreen player.
-  Choose Glasswave for a glass wave that responds to the music, or Sleeve
-  for a large album cover. Both views control the current playback and
-  queue. Glasswave reflects the moving fins in water and responds to
-  presses on the amber play control. Reduce motion with **M** and return
-  to Classic with **Esc**.
-- In development builds, use **F9** for fullscreen notes with clean scene
-  captures and **F12** to adjust and compare materials. Glasswave and
-  Sleeve keep separate settings. Check the live audio indicator and tune
-  the strength of the music response independently of ambient motion.
+  Press **F10** to choose Glasswave, Sleeve, Groove or Aurora, tune
+  rendering quality, import editable designs and export variants. The
+  player remembers the selection. **Esc** returns to Classic.
+- Scrub with Groove’s turntable, move its studio light and browse a
+  spring-loaded cover carousel. Aurora derives the colors of its
+  luminous sheets from the current artwork. Glasswave reflects the fins
+  and the selected button material in water. **M** reduces motion.
+- In development builds, use **F12** to edit scene properties, geometry
+  and expressions, freeze the scene, undo and compare changes side by side.
+  **F9** attaches notes to named elements and saves the editable design
+  and replay inputs alongside the clean capture.
 - Find Classic settings with `Ctrl+,`, preview appearance changes, and
   adjust playback, queue and audio options alongside the existing menus.
 - Edit the scrobbling percentage and seconds in place by dragging, turning

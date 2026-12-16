@@ -10,8 +10,8 @@ TagLib and GStreamer. In active
 development — see [CHANGELOG.md](CHANGELOG.md) for the detailed record.
 
 Press **F11** for [fullscreen Now Playing](docs/umber.md#fullscreen-now-playing).
-Use **V** to switch between the audio-responsive Glasswave view and the
-album artwork in Sleeve. **Esc** returns to Classic.
+Use **F10** to choose Glasswave, Sleeve, Groove, Aurora or an imported
+design. **V** cycles through the collection. **Esc** returns to Classic.
 
 ## Historical screenshots
 

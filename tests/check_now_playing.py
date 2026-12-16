@@ -2,9 +2,10 @@
 
     tools/test-session build python3 -IBu tests/check_now_playing.py build [--core] [--studio]
 
-The default checks legacy storage. --core stages the synthetic paired stores
-and verifies saved likes. --studio exercises fullscreen pins and material
-editing on a developer build instead of the transport checks. Requires Xvfb, xauth, xdotool and FFmpeg.
+The default checks design selection and transport on legacy storage.
+--core stages the synthetic paired stores and verifies saved likes.
+--studio exercises pins, editable designs and package exchange on a
+developer build instead of transport. Requires Xvfb, xauth, xdotool and FFmpeg.
 For screenshots, pass a writable directory as the first argument to
 tools/test-session and after --capture. Only screenshot collection requires
 ImageMagick.
@@ -25,8 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_umber_ipc import UnixJsonClient, is_valid_jxl, write_minimal_png
 
 
-def until(description, read, ready):
-    deadline = time.monotonic() + 10
+def until(description, read, ready, timeout=10):
+    deadline = time.monotonic() + timeout
     while True:
         value = read()
         if ready(value):
@@ -77,6 +78,25 @@ def capture(name, window):
                timeout=10, check=True)
 
 
+def pixels(window, x, y, w, h):
+    return sp.check_output([
+        "ffmpeg", "-v", "error", "-nostdin", "-f", "x11grab", "-probesize", "32", "-draw_mouse", "0",
+        "-window_id", window, "-video_size", f"{w}x{h}", "-i", f"{os.environ['DISPLAY']}+{x},{y}",
+        "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"], timeout=5)
+
+
+def previews(window, nodes):
+    # The placeholder is a muted gradient with a caption. A rendered
+    # miniature contains detailed artwork within the card's inner region.
+    for key, node in nodes.items():
+        if not key.startswith("now/design["):
+            continue
+        x, y, w, h = node["box"]
+        crop = (x + w // 10, y + h // 10, w * 8 // 10, h * 6 // 10)
+        until(f"rendered preview for {key}",
+              lambda: len(set(struct.iter_unpack("BBB", pixels(window, *crop)))), lambda colors: colors > 512)
+
+
 def ctl(*args):
     result = sp.run([cli, "--json", *args], stdout=sp.PIPE, timeout=22)
     assert result.returncode == 0, (args, result.stdout)
@@ -85,19 +105,171 @@ def ctl(*args):
     return reply
 
 
-def exercise_studio(classic, visible, tree, stale, paused):
+def design(tree, title):
+    return tree("now-playing", lambda n: n["now/switch"]["label"] == f"Choose design, {title}")[1]
+
+
+def picker(tree, design_id, *, focus=None, quality=None):
+    def matches(nodes):
+        selected = {k for k, n in nodes.items() if "Selected" in n["flags"]}
+        return (f"now/design[{design_id}]" in selected
+                and (quality is None or f"now/quality[{quality}]" in selected)
+                and (focus is None or "Focused" in nodes.get(focus, {}).get("flags", ())))
+
+    revision, nodes = tree("now-picker", matches)
+    root = nodes["now/picker"]
+    assert root["kind"] == "Dialog" and root["label"] == "Choose design" and "Modal" in root["flags"]
+    assert "now/toggle" not in nodes and "now/seek" not in nodes
+    assert sum("Focused" in n["flags"] for n in nodes.values()) == 1
+    for prefix in ("now/design[", "now/quality["):
+        assert sum("Selected" in n["flags"] for k, n in nodes.items() if k.startswith(prefix)) == 1
+    return revision, nodes
+
+
+def exercise_picker(window, tree, request, stale, point):
+    previous, _ = tree("now-playing")
+    request("act.activate", node="now/switch")
+    glass = "now/design[glasswave]"
+    sleeve = "now/design[sleeve]"
+    revision, nodes = picker(tree, "glasswave", focus=glass, quality="auto")
+    stale(previous)
+    choices = {key: n["label"] for key, n in nodes.items() if key.startswith("now/design[")}
+    assert choices == {f"now/design[{s.lower()}]": s for s in ("Glasswave", "Sleeve", "Groove", "Aurora")}
+    assert {"now/import", "now/export", "now/reload", "now/done"} <= nodes.keys()
+    previews(window, nodes)
+    capture("designs", window)
+    request("act.key", key="Right")
+    picker(tree, "glasswave", focus=sleeve)
+    stale(revision)
+    xdo("key", "Return")
+    picker(tree, "sleeve", focus=sleeve)
+    for quality in ("50", "75", "full", "auto"):
+        key = f"now/quality[{quality}]"
+        request("act.activate", node=key)
+        revision, _ = picker(tree, "sleeve", focus=key, quality=quality)
+    request("act.activate", node="now/done")
+    controls = design(tree, "Sleeve")
+    stale(revision)
+
+    xdo("mousemove", "--window", window, *point(controls["now/switch"]), "click", 1)
+    _, nodes = picker(tree, "sleeve", focus=sleeve)
+    xdo("mousemove", "--window", window, *point(nodes["now/design[groove]"]), "click", 1)
+    picker(tree, "groove")
+    xdo("key", "Escape")
+    grove = design(tree, "Groove")
+    dial = "now/adjust[studio_light]"
+    assert grove[dial]["value"] == "50%"
+    request("act.activate", node=dial)
+    _, updated = tree("now-playing", lambda n: n.get(dial, {}).get("value") == "55%")
+    xdo("mousemove", "--window", window, *point(updated[dial]), "click", 5)
+    tree("now-playing", lambda n: n.get(dial, {}).get("value") == "50%")
+    xdo("mousemove", "--window", window, 2, 2)
+    capture("groove", window)
+    for key, title in (("v", "Aurora"), ("1", "Glasswave"), ("3", "Groove"), ("4", "Aurora"), ("2", "Sleeve")):
+        xdo("key", key)
+        controls = design(tree, title)
+        if key == "v":
+            capture("aurora", window)
+    xdo("key", "F10")
+    picker(tree, "sleeve", focus=sleeve)
+    request("act.focus", node=glass)
+    picker(tree, "sleeve", focus=glass)
+    xdo("key", "F10")
+    print("Design picker reported focus and selection separately. Mouse, keyboard and quality controls worked")
+    return design(tree, "Sleeve")
+
+
+def design_directory():
+    return Path(os.environ["MUZAITEN_STATE_ROOT"]) / "config/now-playing"
+
+
+def install_variant(window, tree, stale, activate, base):
+    designs = design_directory()
+    xdo("key", "F10")
+    picker(tree, base.lower())
+    activate("now/export")
+    tree("now-picker", lambda n: "now/copy" in n)
+    exported, = (designs / "exports").glob("*.ushpack")
+    variant = exported.stem
+    installed = designs / "packages" / exported.name
+    package = exported.read_bytes()
+    assert package and not installed.exists()
+    activate("now/import")
+    revision, entry = tree("now-picker", lambda n: "now/path" in n)
+    assert set(entry) == {"now/picker", "now/path", "now/install", "now/cancel"}
+    assert entry["now/picker"]["label"] == "Import a design"
+    assert entry["now/path"]["kind"] == "Field" and "Focused" in entry["now/path"]["flags"]
+    broken = Path.home() / "damaged.ushpack"
+    broken.write_bytes(package[:20])
+    xdo("type", "--delay", 12, str(broken))
+    xdo("key", "Return")
+    _, error = tree("now-picker", lambda n: "Import failed" in n["now/picker"]["note"])
+    assert str(broken) not in str(error) and not installed.exists()
+    stale(revision)
+    xdo("type", "--delay", 12, str(exported))
+    xdo("key", "Return")
+    _, variants = picker(tree, variant)
+    assert installed.read_bytes() == package and (designs / "selected").read_text() == variant
+    assert "now/design[glasswave]" not in variants
+    title = variants[f"now/design[{variant}]"]["label"]
+    assert title and title != base
+    previews(window, variants)
+    capture("installed-variant", window)
+    activate("now/design-previous")
+    tree("now-picker", lambda n: "now/design[glasswave]" in n)
+    xdo("key", "Page_Down")
+    picker(tree, variant)
+    activate("now/import")
+    tree("now-picker", lambda n: "now/path" in n)
+    xdo("type", "--delay", 12, str(exported))
+    xdo("key", "Return")
+    tree("now-picker", lambda n: "Import failed" in n["now/picker"]["note"])
+    assert installed.read_bytes() == package
+    xdo("key", "Escape")
+    picker(tree, variant)
+    activate("now/done")
+    design(tree, title)
+    print("Installed a variant from its typed path and rejected damaged and duplicate packages")
+    return variant, title, package
+
+
+def check_replay(frame, pin, source, paused, package):
+    meta = json.loads(frame.with_suffix(".replay.json").read_text())
+    assert meta["format"] == "ushpar-replay/1" and meta["package"] == package
+    assert meta["renderer"] == options.backend, meta["renderer"]
+    assert meta["site"] == "play" and meta["style"] == pin["theme"]
+    assert int(meta["node_id"]) == pin["node_id"]
+    assert (meta["width"], meta["height"]) == (pin["shot_w"], pin["shot_h"])
+    signals = meta["signals"]
+    assert not signals["playing"] and abs(signals["volume"] * 100 - paused["playback"]["volume"]) < .01
+    assert abs(signals["elapsed"] - paused["playback"]["elapsed"]) < .5
+    bindings = {v["bind"]: v for v in meta["scene_properties"] if "bind" in v}
+    assert bindings["key"]["inputs"]["warm"] == signals["warm"]
+    assert any(v.get("param") == "amber" for v in meta["properties"])
+    for prop in meta["properties"] + meta["scene_properties"]:
+        start = prop["offset"]
+        assert source[start:start + prop["length"]] == prop["source"].encode()
+    data = gzip.decompress(frame.with_suffix(".replay").read_bytes())
+    header = struct.Struct("=8s8IQd")
+    magic, _, _, length, count, w, h, quarters, vk, digest, clock = header.unpack_from(data)
+    assert magic == b"USHPIN1\0" and data[header.size:header.size + length] == source
+    assert (count, w, h, quarters, bool(vk)) == (len(signals), meta["width"], meta["height"],
+                                                 meta["scale"] * 4, meta["renderer"] == "vulkan")
+    assert clock == meta["clock"] and f"{digest:016x}" == meta["source_hash"]
+    assert len(data) > w * h * 4 + header.size + length
+
+
+def exercise_studio(classic, visible, tree, stale, paused, activate):
     profile = Path(os.environ["MUZAITEN_STATE_ROOT"])
     pins = profile / "state/umber/pins-glasswave.json"
-    materials = profile / "config/now-playing"
-    glass = materials / "glasswave.material"
-    sleeve = materials / "sleeve.material"
-    rows = "water reflection caustics amber edge tint lens response motion".split()
-    defaults = dict.fromkeys(rows, 100)
+    designs = design_directory()
+    glass = designs / "glasswave.ush"
+    sleeve = designs / "sleeve.ush"
 
-    def open_player():
+    def open_player(title="Glasswave"):
         xdo("windowfocus", "--sync", classic, "key", "F11")
         _, nodes = tree("now-playing", lambda n: n["now/toggle"]["label"] == "Play")
-        assert nodes["now/switch"]["label"] == "Switch to Sleeve"
+        assert nodes["now/switch"]["label"] == f"Choose design, {title}"
         window, = set(visible()) - {classic}
         xdo("windowfocus", "--sync", window)
         x, y, w, h = nodes["now/toggle"]["box"]
@@ -111,18 +283,12 @@ def exercise_studio(classic, visible, tree, stale, paused):
             assert current["playback"][field] == paused["playback"][field], current
         assert abs(current["playback"]["elapsed"] - paused["playback"]["elapsed"]) < .5, current
 
-    def pixels(x, y, w, h):
-        return sp.check_output([
-            "ffmpeg", "-v", "error", "-nostdin", "-f", "x11grab", "-probesize", "32", "-draw_mouse", "0",
-            "-window_id", window, "-video_size", f"{w}x{h}", "-i", f"{os.environ['DISPLAY']}+{x},{y}",
-            "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"], timeout=5)
-
     def banner():
         # Wait for the pin banner so the reopened marks are laid out before hit testing.
-        strip = pixels(width // 2 - 48, 12, 96, 10)
+        strip = pixels(window, width // 2 - 48, 12, 96, 10)
         return sum(r > 185 and g < 90 and b > 90 for r, g, b in struct.iter_unpack("BBB", strip)) > 100
 
-    def annotate(text, expected):
+    def annotate(text, expected, capture_name):
         revision, _ = tree("now-playing")
         xdo("key", "F9")
         until("pin banner", banner, bool)
@@ -131,7 +297,7 @@ def exercise_studio(classic, visible, tree, stale, paused):
         until("pin capture", pins.exists, bool)
         unchanged()
         xdo("type", "--delay", 35, text)
-        capture("pin-card" if text == expected else "pin-reopened", window)
+        capture(capture_name, window)
         xdo("key", "Return")
         data = until("saved pin", lambda: json.loads(pins.read_text()),
                      lambda d: len(d["pins"]) == 1 and d["pins"][0]["text"] == expected)
@@ -142,23 +308,15 @@ def exercise_studio(classic, visible, tree, stale, paused):
         return data["pins"][0]
 
     def saved(path, expected):
-        def read():
-            if not path.exists():
-                return None
-            settings = {}
-            for line in path.read_text().splitlines():
-                if line and not line.startswith("#"):
-                    key, value = line.split("=", 1)
-                    settings[key] = int(value)
-            return settings
-        until(f"{path.name} {expected}", read, lambda actual: actual == expected)
+        until(f"saved {path.name}", lambda: path.read_text() if path.exists() else None,
+              lambda actual: actual == expected)
 
     def water():
         # Only sample the scene, excluding the editor on the right.
-        return hashlib.sha256(pixels(0, height // 3, width // 2, height // 4)).hexdigest()
+        return hashlib.sha256(pixels(window, 0, height // 3, width // 2, height // 4)).hexdigest()
 
     window, orb, (width, height) = open_player()
-    pin = annotate("play pin", "play pin")
+    pin = annotate("play pin", "play pin", "pin-card")
     assert (pin["view"], pin["theme"], pin["node_label"]) == ("now-playing", "glasswave", "Play orb"), pin
     assert pin["node_id"] and abs(pin["u"] - .5) < .02 and abs(pin["v"] - .5) < .02, pin
     assert (pin["shot_w"], pin["shot_h"]) == (width, height), pin
@@ -169,14 +327,25 @@ def exercise_studio(classic, visible, tree, stale, paused):
     with frame.open("rb") as stream:
         magic, _, _, w, h, _, images, _, frames = struct.unpack("<4s8I", stream.read(36))
     assert (magic, w, h, images, frames) == (b"UMBF", width, height, 1, 1)
-    print("Pinned the Play orb with a note, JPEG XL and a fullscreen Umber frame")
+    source = frame.with_suffix(".ush").read_bytes()
+    check_replay(frame, pin, source, paused, "glasswave")
+    defaults = source.decode()
+    rows = []
+    for line in defaults.splitlines():
+        parts = line.split()
+        if parts[:1] == ["site"]:
+            site = parts[1]
+        elif parts[:1] in (["param"], ["bind"]):
+            rows.append(f"{site}.{parts[1]}")
+    print("Pinned Play with a note, JPEG XL, Umber frame, editable source and matching replay inputs")
 
     revision, _ = tree("now-playing")
     xdo("key", "F12")
     initial = water()
     until("moving water", water, lambda digest: digest != initial)
     xdo("key", "f", "Right")
-    edited = dict(defaults, water=105)
+    edited = defaults.replace("param water 1 ", "param water 1.05 ")
+    assert edited != defaults
     saved(glass, edited)
     stale(revision)
     frozen = until("frozen water", water, lambda digest: water() == digest)
@@ -192,39 +361,139 @@ def exercise_studio(classic, visible, tree, stale, paused):
     xdo("key", "ctrl+y")
     saved(glass, edited)
     until("redo on screen", water, lambda digest: digest == frozen)
-    xdo("key", *(["Down", "Right"] * (len(rows) - 1)))
-    saved(glass, dict.fromkeys(rows, 105))
+    # Follow the authored row order, including any intervening bindings.
+    sliders = {"water.reflection", "water.caustics", "play.amber", "cover.edge", "cover.tint",
+               "lens.lens", "scene.response", "scene.motion"}
+    changed = edited
+    keys = []
+    for row in rows[1:]:
+        keys.append("Down")
+        if row in sliders:
+            keys.append("Right")
+            name = row.split(".")[1]
+            changed = changed.replace(f"param {name} 1 ", f"param {name} 1.05 ", 1)
+            sliders.remove(row)
+        if not sliders:
+            break
+    assert not sliders, sliders
+    xdo("key", *keys)
+    saved(glass, changed)
     xdo("key", "r")
     saved(glass, defaults)
     xdo("mousemove", "--window", window, *orb, "click", 1, "key", "Right")
-    saved(glass, dict(defaults, amber=105))
+    amber = defaults.replace("param amber 1 ", "param amber 1.05 ")
+    saved(glass, amber)
+
+    def orb_pixels():
+        return hashlib.sha256(pixels(window, orb[0] - 45, orb[1] - 45, 90, 90)).digest()
+
+    origin = until("selected orb", orb_pixels, lambda digest: orb_pixels() == digest)
+    xdo("mousemove", "--window", window, *orb, "mousedown", 1)
+    try:
+        xdo("mousemove", "--window", window, orb[0] + 80, orb[1] - 30)
+        until("held layout preview", orb_pixels, lambda digest: digest != origin)
+        assert glass.read_text() == amber
+        capture("held-orb", window)
+    finally:
+        xdo("mouseup", 1)
+    moved = until("committed orb position", glass.read_text, lambda text: text != amber)
+    play = moved.split("site play ", 1)[1].split("site ", 1)[0]
+    assert "param x 0 " not in play and "param y -" in play
+    xdo("key", "ctrl+z")
+    saved(glass, amber)
     unchanged()
     xdo("key", "r", "a", "Right")
     saved(glass, edited)
-    print("All Glasswave sliders saved. Freeze, Before, Undo and Redo matched rendered water. Reset restored defaults")
+    xdo("key", "Home", *(["Down"] * rows.index("scene.key")), "Return")
+    xdo("type", "--delay", 20, "mix(")
+    xdo("key", "Return", "ctrl+a")
+    assert glass.read_text() == edited
+    expression = "mix(warm, cool, 0.5)"
+    xdo("type", "--delay", 20, expression)
+    xdo("key", "Return")
+    old = next(line for line in edited.splitlines() if line.strip().startswith("bind key = "))
+    bound = edited.replace(old, old.split("=")[0] + "= " + expression)
+    saved(glass, bound)
+    xdo("key", "ctrl+z")
+    saved(glass, edited)
+    xdo("key", "ctrl+y")
+    saved(glass, bound)
+    print("Checked sliders, invalid and valid expressions, Reset, Undo, Redo and frozen pixels")
 
     xdo("key", "Escape", "2")
-    tree("now-playing", lambda n: n["now/switch"]["label"] == "Switch to Glasswave")
+    design(tree, "Sleeve")
     xdo("key", "F12", "Left")
-    saved(sleeve, dict(edge=95, tint=100, motion=100))
-    saved(glass, edited)
+    sleeve_edit = until("Sleeve edge", lambda: sleeve.read_text() if sleeve.exists() else "",
+                        lambda text: "param edge 0.95 " in text)
+    assert sleeve_edit.startswith("ushpar 1 player sleeve\n") and "param tint 1 " in sleeve_edit
+    saved(glass, bound)
     capture("studio-sleeve", window)
     unchanged()
     xdo("key", "Escape", "1")
-    tree("now-playing", lambda n: n["now/switch"]["label"] == "Switch to Sleeve")
+    design(tree, "Glasswave")
     xdo("key", "Escape")
     tree("queue")
 
     window, orb, (width, height) = open_player()
-    reopened = annotate(" saved", "play pin saved")
+    reopened = annotate(" saved", "play pin saved", "pin-reopened")
     assert reopened == dict(pin, text="play pin saved"), reopened
+    assert frame.with_suffix(".ush").read_bytes() == source
     xdo("key", "F12", "Right")
-    saved(glass, dict(defaults, water=110))
-    saved(sleeve, dict(edge=95, tint=100, motion=100))
+    final = bound.replace("param water 1.05 ", "param water 1.1 ")
+    saved(glass, final)
+    saved(sleeve, sleeve_edit)
+    xdo("key", "Escape")
+    design(tree, "Glasswave")
+    unchanged()
+    print("Reopened the same pin and persisted source. Sleeve stayed separate and transport stayed paused")
+
+    variant, title, package = install_variant(window, tree, stale, activate, "Glasswave")
+    xdo("key", "Escape")
+    tree("queue")
+    window, orb, (width, height) = open_player(title)
+    pins = pins.with_name(f"pins-glasswave-{variant}.json")
+    variant_pin = annotate("variant", "variant", "pin-variant")
+    assert variant_pin["view"] == f"now-playing/{variant}"
+    variant_frame = Path(variant_pin["shot_umbf"])
+    variant_source = variant_frame.with_suffix(".ush").read_bytes()
+    check_replay(variant_frame, variant_pin, variant_source, paused, variant)
+    assert variant_source.decode().splitlines()[2:] == final.splitlines()[2:]
+    unchanged()
+    print("Reopened the edited variant with separate pins and its own replay")
+
+    override = designs / f"{variant}.ush"
+    xdo("key", "F12", "Right")
+    expected = until("variant edit", lambda: override.read_text() if override.exists() else "",
+                     lambda text: "param water 1.15" in text)
+    external = "// Edited outside Studio\n" + expected
+    override.write_text(external)
+    xdo("key", "Right", "Escape")
+    design(tree, title)
+    assert override.read_text() == external
+    xdo("key", "F10")
+    picker(tree, variant)
+    activate("now/reload")
+    tree("now-picker", lambda n: "Could not reload" in n["now/picker"]["note"])
+    activate("now/done")
+    design(tree, title)
+    xdo("key", "F12", "ctrl+z", "Escape")
+    design(tree, title)
+    xdo("key", "F10")
+    picker(tree, variant)
+    activate("now/reload")
+    tree("now-picker", lambda n: "Reloaded from disk" in n["now/picker"]["note"])
+    activate("now/done")
+    design(tree, title)
+    xdo("key", "F12", "Right")
+    until("external edit retained", override.read_text,
+          lambda text: text.startswith("// Edited outside Studio\n") and "param water 1.2" in text)
+    assert (designs / "packages" / f"{variant}.ushpack").read_bytes() == package
+    assert (designs / "exports" / f"{variant}.ushpack").read_bytes() == package
+    saved(glass, final)
     xdo("key", "Escape", "Escape")
     tree("queue")
     unchanged()
-    print("Reopened the same pin and persisted material. Sleeve stayed separate and transport stayed paused")
+    print("A stale edit could not overwrite the file. Undo and Reload adopted the external source")
 
 
 def exercise(host, desktop, runtime, files):
@@ -233,8 +502,13 @@ def exercise(host, desktop, runtime, files):
         assert reply["ok"], reply
         return reply
 
+    # Software Vulkan can compile on the first submit after the window reopens.
+    # That submit can fall between inspection and activation.
+    inspection_timeout = 25 if options.backend == "vulkan" else 10
+
     def request(op, **args):
-        reply = desktop.request(dict(id=1, op=op, **args))
+        can_compile = op == "inspect.tree" or (op == "act.activate" and options.backend == "vulkan")
+        reply = desktop.request(dict(id=1, op=op, **args), timeout=inspection_timeout if can_compile else 8)
         assert reply["id"] == 1, reply
         if op == "inspect.tree" and reply.get("error", {}).get("name") == "unavailable":
             return {}
@@ -246,7 +520,7 @@ def exercise(host, desktop, runtime, files):
             frame = request("inspect.tree")
             nodes = {n["id"]: n["described"] for n in frame.get("nodes", ())}
             return frame.get("screen"), frame.get("revision"), nodes
-        _, revision, nodes = until(screen, inspect, lambda v: v[0] == screen and ready(v[2]))
+        _, revision, nodes = until(screen, inspect, lambda v: v[0] == screen and ready(v[2]), inspection_timeout)
         return revision, nodes
 
     def activate(node):
@@ -333,7 +607,7 @@ def exercise(host, desktop, runtime, files):
     classic_window, = visible()
     if options.studio:
         ctl("pause")
-        exercise_studio(classic_window, visible, tree, stale, status(state="paused"))
+        exercise_studio(classic_window, visible, tree, stale, status(state="paused"), activate)
         assert queue() == original
         return
     revision, classic = tree("queue", lambda n: "frame/menu[1]" in n)
@@ -347,7 +621,7 @@ def exercise(host, desktop, runtime, files):
     assert entering > revision and controls["now/title"]["label"] == files[0].stem
     assert "Gossamer" in controls["now/byline"]["label"]
     assert controls["now/volume"]["value"] == "44%"
-    assert controls["now/switch"]["label"] == "Switch to Sleeve"
+    assert controls["now/switch"]["label"] == "Choose design, Glasswave"
     assert active["portable_annotations"] is options.core
     if not options.core:
         assert "now/like" not in controls or "Disabled" in controls["now/like"]["flags"]
@@ -368,8 +642,8 @@ def exercise(host, desktop, runtime, files):
     assert len(second["bands"]) == 32 and max(second["bands"]) > 0 and second["level"] > 0
     print("Live playback with matching spectrum frames", first["sequence"], second["sequence"])
     capture("glasswave", window)
-    activate("now/switch")
-    _, sleeve = tree(now, lambda n: n["now/switch"]["label"] == "Switch to Glasswave")
+    sleeve = exercise_picker(window, tree, request, stale, point)
+    assert status(state="playing")["play_instance_id"] == active["play_instance_id"] and queue() == original
     assert sleeve["now/title"]["box"] != controls["now/title"]["box"]
     xdo("mousemove", "--window", window, 8, 2)
     capture("sleeve", window)
@@ -377,6 +651,16 @@ def exercise(host, desktop, runtime, files):
     paused = status(state="paused")["playback"]
     tree(now, lambda n: n["now/toggle"]["label"] == "Play")
     assert not sample()["available"]
+    if not options.core:
+        _, title, _ = install_variant(window, tree, stale, activate, "Sleeve")
+        activate("now/motion")
+        _, reduced = tree(now, lambda n: n["now/motion"]["label"] == "Resume motion")
+        assert reduced["now/switch"]["label"] == f"Choose design, {title}"
+        activate("now/motion")
+        tree(now, lambda n: n["now/motion"]["label"] == "Reduce motion")
+        xdo("key", "2")
+        design(tree, "Sleeve")
+        assert status(state="paused")["play_instance_id"] == active["play_instance_id"]
     activate("now/volume")
     status(volume=49)
     tree(now, lambda n: n["now/volume"]["value"] == "49%")
@@ -458,7 +742,11 @@ def exercise(host, desktop, runtime, files):
             heart(index == 4)
     if options.core:
         activate("now/switch")
-        tree(now, lambda n: n["now/switch"]["label"] == "Switch to Sleeve")
+        picker(tree, "sleeve")
+        activate("now/design[glasswave]")
+        picker(tree, "glasswave")
+        activate("now/done")
+        design(tree, "Glasswave")
         heart(True)
         activate("now/like")
         cleared = until("cleared like", lambda: preference(4), lambda v: v.get("state") == "cleared")
@@ -466,7 +754,11 @@ def exercise(host, desktop, runtime, files):
         assert not preference(1) and not preference(5)
         heart(False)
         activate("now/switch")
-        tree(now, lambda n: n["now/switch"]["label"] == "Switch to Glasswave")
+        picker(tree, "glasswave")
+        activate("now/design[sleeve]")
+        picker(tree, "sleeve")
+        activate("now/done")
+        design(tree, "Sleeve")
         heart(False)
         print("Like survived navigation, stayed scoped to one recording and cleared in both presentations")
     activate("now/exit")

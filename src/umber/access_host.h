@@ -31,9 +31,10 @@ void mzt_access_host_close(mzt_access_host *host);
 void mzt_access_host_publish(mzt_access_host *host, const mzt_ipc_state *state,
                              int width, int height, int offset_x, int offset_y, bool at_rest);
 /* Publish only the focused surface. Withdraw before disposing of its borrowed
- * frame and key receiver, then publish the next complete Classic frame. */
+ * picker, frame or key receiver. Publish the modal alone while it is open. */
 void mzt_access_host_publish_now(mzt_access_host *host, SDL_Window *window, const gw_layout *layout,
                                  const gw_input *input, const gw_frame *frame, mzt_now_send_key send, void *context);
+void mzt_access_host_publish_picker(mzt_access_host *host, SDL_Window *window, mzt_now_picker *picker);
 void mzt_access_host_withdraw(mzt_access_host *host);
 bool mzt_access_host_pump(mzt_access_host *host);
 int mzt_access_host_wait_ms(const mzt_access_host *host, int wait_ms);

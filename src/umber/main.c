@@ -1863,7 +1863,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
     bool access_ok = mzt_access_host_open(&access_host, ui, ipc, win, opts.protocol_path);
     mzt_now_player now_player = {.host = &access_host, .renderer = rnd, .bridge = studio, .paths = &paths,
                                 .follow_system = true, .verbose = opts.verbose,
-                                 .cpu = opts.backend == MZT_BACKEND_CPU};
+                                 .cpu = opts.backend == MZT_BACKEND_CPU, .auto_backend = opts.backend == MZT_BACKEND_AUTO};
     if (!access_ok) {
         running = false;
         stop_runtime_on_quit = mzt_ipc_owns_runtime(ipc);

@@ -27,7 +27,16 @@ and edited in `Settings > Keybindings...`. By default Library `h`/`l` (and
 remapped panel focus keys) traverse visible panels in `View > Panel order...`
 order, skipping hidden panes. An explicit `[library] focus-order` overrides that
 layout order until returned to automatic via **Follow Panel Order** in
-`Settings > Keybindings...`. Development builds with Umber Studio support these shortcuts.
+`Settings > Keybindings...`.
+
+**F11** opens [fullscreen Now Playing](umber.md#fullscreen-now-playing).
+Inside it, **F10** opens the design chooser. **1** through **4** select
+Glasswave, Sleeve, Groove and Aurora. **V** cycles through designs,
+**M** toggles reduced motion and **Q** opens the Classic queue.
+Development builds also provide [Now Playing Studio](umber.md#now-playing-studio)
+on **F12** and spatial pins on **F9**.
+
+In Classic, development builds with Umber Studio support these shortcuts.
 
 - `F12`: toggle the live Umber Studio panel (`Element`, `Theme`, `Layout`, and
   `Inspector` tabs)

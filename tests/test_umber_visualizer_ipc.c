@@ -169,6 +169,30 @@ static void retry_like(void) {
     mzt_ipc_destroy(ipc);
 }
 
+static void tiny_seek(void) {
+    mzt_ipc *ipc = mzt_ipc_create();
+    int peer = start(ipc, false);
+    const mzt_ipc_state *s = mzt_ipc_get_state(ipc);
+    uint64_t before = s->seek_generation;
+    CHECK(mzt_ipc_ingest_json_line(ipc, "{\"type\":\"delta\",\"domain\":\"playback\","
+                                        "\"changed_keys\":[\"seek\"],\"status\":{\"timebase\":"
+                                        "{\"position_ms\":2000,\"rate\":1,\"state\":\"playing\"}}}"));
+    CHECK(s->seek_generation == before + 1);
+    const char *anchor =
+        "{\"type\":\"delta\",\"domain\":\"playback\",\"changed_keys\":[\"timebase\"],\"status\":{\"timebase\":"
+        "{\"position_ms\":2001,\"rate\":1,\"state\":\"playing\"}}}";
+    CHECK(mzt_ipc_ingest_json_line(ipc, anchor));
+    CHECK(s->seek_generation == before + 2);
+    CHECK(mzt_ipc_ingest_json_line(ipc, anchor));
+    CHECK(s->seek_generation == before + 2);
+    CHECK(mzt_ipc_ingest_json_line(ipc, "{\"type\":\"delta\",\"domain\":\"playback\","
+                                        "\"changed_keys\":[\"timebase\"],\"status\":{\"timebase\":"
+                                        "{\"position_ms\":2012,\"rate\":0,\"state\":\"paused\"}}}"));
+    CHECK(s->seek_generation == before + 2);
+    close(peer);
+    mzt_ipc_destroy(ipc);
+}
+
 int main(void) {
     struct timespec stamp;
     CHECK(clock_gettime(CLOCK_MONOTONIC, &stamp) == 0);
@@ -286,6 +310,7 @@ int main(void) {
     CHECK(s->visualizer_available && s->visualizer_sequence == 1 && s->visualizer_bands[0] == 0.35f);
     close(peer);
     mzt_ipc_destroy(ipc);
+    tiny_seek();
     retry_like();
     return 0;
 }

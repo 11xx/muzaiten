@@ -1,5 +1,6 @@
 #include "now_access.h"
 
+#include <assert.h>
 #include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
@@ -15,7 +16,15 @@ typedef struct control_text {
     char value[64];
 } control_text;
 
+static_assert((int)MZT_NOW_PICKER_MAX <= (int)GW_MAX_CONTROLS, "Picker controls must fit the player snapshot");
+static_assert(sizeof(((mzt_now_picker_control *)0)->id) <= sizeof(((control_text *)0)->id), "Picker ID capacity");
+static_assert(sizeof(((mzt_now_picker_control *)0)->name) <= sizeof(((control_text *)0)->name),
+              "Picker label capacity");
+
 struct mzt_now_access {
+    mzt_now_picker *picker;
+    uint64_t picker_revision;
+    char status[MZT_NOW_PICKER_STATUS];
     const gw_layout *layout;
     const gw_input *input;
     const gw_frame *frame;
@@ -38,6 +47,12 @@ mzt_now_access *mzt_now_access_create(void) {
 
 void mzt_now_access_destroy(mzt_now_access *access) {
     free(access);
+}
+
+void mzt_now_access_withdraw(mzt_now_access *a) {
+    if (a) {
+        *a = (mzt_now_access){.tree.revision = a->tree.revision};
+    }
 }
 
 static bool same_box(gw_box a, gw_box b) {
@@ -77,6 +92,11 @@ static bool current(const mzt_now_access *a) {
             strncmp(c->name, d->name, sizeof c->name)) {
             return false;
         }
+        if (c->action == GW_ADJUST &&
+            (l->adjustments[c->slot] != old->adjustments[c->slot] ||
+             strncmp(l->adjustment_ids[c->slot], old->adjustment_ids[c->slot], sizeof l->adjustment_ids[c->slot]))) {
+            return false;
+        }
     }
     for (int i = 0; i < f->count; ++i) {
         const gw_track *t = &f->tracks[i];
@@ -112,7 +132,7 @@ static void add(mzt_now_access *a, gw_box rect, int index, ush_access_node node)
     node.y = (int32_t)y;
     node.width = (int32_t)(right - x);
     node.height = (int32_t)(bottom - y);
-    node.parent_id = a->tree.count ? "now/window" : "";
+    node.parent_id = a->tree.count ? a->nodes[0].id : "";
     if (!node.value) {
         node.value = "";
     }
@@ -167,10 +187,20 @@ static void occurrence(control_text *text, const gw_frame *f, int slot, bool ena
     clean(text->description);
 }
 
-static void slider(control_text *text, gw_action action, const gw_frame *f, bool enabled) {
+static void slider(control_text *text, const gw_control *c, const mzt_now_access *a, bool enabled) {
+    const gw_frame *f = &a->state;
     const char *hint;
     char value[sizeof text->value];
-    if (action == GW_SEEK) {
+    if (c->action == GW_ADJUST) {
+        int tenths = (int)lround(1000. * a->drawn.adjustments[c->slot]);
+        if (tenths % 10) {
+            snprintf(value, sizeof value, "%d.%d%%", tenths / 10, tenths % 10);
+        } else {
+            snprintf(value, sizeof value, "%d%%", tenths / 10);
+        }
+        hint =
+            "Activate to increase. Use arrows to adjust, Shift for fine steps, Home for minimum and End for maximum.";
+    } else if (c->action == GW_SEEK) {
         int pos = seconds(f->elapsed), duration = seconds(f->duration);
         snprintf(value, sizeof value, "%d:%02d of %d:%02d", pos / 60, pos % 60, duration / 60, duration % 60);
         hint = "Activate to advance five seconds. Left and Right seek.";
@@ -219,15 +249,21 @@ static bool add_control(mzt_now_access *a, int index, bool enabled) {
         occurrence(text, f, c->slot, enabled);
         node.id = text->id;
         node.role = "row";
+    } else if (c->action == GW_ADJUST) {
+        int n = snprintf(text->id, sizeof text->id, "now/adjust[%s]", a->drawn.adjustment_ids[c->slot]);
+        if (n < 0 || (size_t)n >= sizeof text->id) {
+            return false;
+        }
+        node.id = text->id;
     } else if ((unsigned)c->action <= GW_MOVE && ids[c->action]) {
         node.id = ids[c->action];
     } else {
         return false;
     }
-    if (c->action == GW_SEEK || c->action == GW_VOLUME) {
+    if (c->action == GW_SEEK || c->action == GW_VOLUME || c->action == GW_ADJUST) {
         node.role = "slider";
-        if (valid_value && f->connected) {
-            slider(text, c->action, f, enabled);
+        if (valid_value && (c->action == GW_ADJUST || f->connected)) {
+            slider(text, c, a, enabled);
         } else {
             node.description = "Unavailable.";
         }
@@ -257,6 +293,24 @@ static SDL_Event key_down(SDL_Keycode key, bool shift) {
                        }};
 }
 
+static bool valid_adjustments(const gw_layout *layout) {
+    for (int i = 0; i < layout->n; ++i) {
+        const gw_control *c = &layout->control[i];
+        if (c->action != GW_ADJUST) {
+            continue;
+        }
+        if (c->slot < 0 || (size_t)c->slot >= SDL_arraysize(layout->adjustments)) {
+            return false;
+        }
+        const char *id = layout->adjustment_ids[c->slot];
+        float value = layout->adjustments[c->slot];
+        if (!*id || !memchr(id, 0, sizeof layout->adjustment_ids[c->slot]) || !(value >= 0 && value <= 1)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Ask the real keyboard traversal which controls are reachable. It owns
  * connection checks, queue occurrence uniqueness and slider availability. */
 static void reachable(const gw_layout *layout, const gw_frame *frame, bool enabled[GW_MAX_CONTROLS]) {
@@ -280,9 +334,13 @@ const ush_access_tree *mzt_now_access_build(mzt_now_access *a, const gw_layout *
     if (!layout || !input || !frame || !send || layout->n <= 0 || layout->n > GW_MAX_CONTROLS || layout->visible < 0 ||
         layout->visible > GW_NEXT || frame->count < 0 || frame->count > GW_TRACKS ||
         !(layout->width >= 1 && layout->height >= 1 && (double)layout->width <= INT32_MAX &&
-          (double)layout->height <= INT32_MAX)) {
-        a->tree.count = 0;
+          (double)layout->height <= INT32_MAX) ||
+        !valid_adjustments(layout)) {
+        mzt_now_access_withdraw(a);
         return NULL;
+    }
+    if (a->picker) {
+        mzt_now_access_withdraw(a);
     }
     a->layout = layout;
     a->frame = frame;
@@ -332,13 +390,120 @@ const ush_access_tree *mzt_now_access_build(mzt_now_access *a, const gw_layout *
     return &a->tree;
 }
 
+bool mzt_now_access_picker_stale(const mzt_now_access *a) {
+    if (!a || !a->picker) {
+        return false;
+    }
+    int width, height;
+    bool held;
+    uint64_t revision = mzt_now_picker_view(a->picker, &width, &height, &held);
+    return !revision || revision != a->picker_revision || width != a->tree.width || height != a->tree.height ||
+           held == a->tree.at_rest;
+}
+
+static bool add_picker_control(mzt_now_access *a, const mzt_now_picker_control *c, int index) {
+    if (!*c->id || !*c->name || !memchr(c->id, 0, sizeof c->id) || !memchr(c->name, 0, sizeof c->name) ||
+        !isfinite(c->rect.x) || !isfinite(c->rect.y) || !isfinite(c->rect.w) || !isfinite(c->rect.h)) {
+        return false;
+    }
+    for (size_t i = 0; i < a->tree.count; ++i) {
+        if (!strcmp(c->id, a->nodes[i].id) || (c->focused && (a->nodes[i].flags & USH_ACCESS_FOCUSED))) {
+            return false;
+        }
+    }
+    control_text *text = &a->text[index];
+    SDL_strlcpy(text->id, c->id, sizeof text->id);
+    SDL_strlcpy(text->name, c->name, sizeof text->name);
+    clean(text->name);
+    ush_access_node node = {
+        .id = text->id,
+        .name = text->name,
+        .role = c->entry ? "entry" : "button",
+        .actions = USH_ACCESS_ACTIVATE | USH_ACCESS_FOCUS,
+        .flags = USH_ACCESS_ENABLED | USH_ACCESS_FOCUSABLE,
+    };
+    if (c->entry) {
+        node.flags |= USH_ACCESS_EDITABLE;
+        a->nodes[0].name = "Import a design";
+    }
+    if (c->selectable) {
+        node.flags |= USH_ACCESS_SELECTABLE;
+        if (c->selected) {
+            node.flags |= USH_ACCESS_SELECTED;
+        }
+    }
+    if (c->focused) {
+        node.flags |= USH_ACCESS_FOCUSED;
+    }
+    size_t before = a->tree.count;
+    add(a, c->rect, index, node);
+    return before != a->tree.count;
+}
+
+const ush_access_tree *mzt_now_access_build_picker(mzt_now_access *a, mzt_now_picker *picker) {
+    if (!a) {
+        return NULL;
+    }
+    int width, height;
+    bool held;
+    uint64_t revision = picker ? mzt_now_picker_view(picker, &width, &height, &held) : 0;
+    if (!revision || width <= 0 || height <= 0) {
+        mzt_now_access_withdraw(a);
+        return NULL;
+    }
+    if (a->picker == picker && revision == a->picker_revision) {
+        return &a->tree;
+    }
+    const mzt_now_picker_control *controls = NULL;
+    size_t count = mzt_now_picker_controls(picker, &controls);
+    if (!controls || !count || count > MZT_NOW_PICKER_MAX) {
+        mzt_now_access_withdraw(a);
+        return NULL;
+    }
+    if (!a->picker) {
+        mzt_now_access_withdraw(a);
+    }
+    a->picker = picker;
+    a->picker_revision = revision;
+    a->tree = (ush_access_tree){
+        .nodes = a->nodes,
+        .revision = a->tree.revision + 1,
+        .width = width,
+        .height = height,
+        .application = "Muzaiten",
+        .screen = "now-picker",
+        .at_rest = !held,
+    };
+    const char *status = mzt_now_picker_status(picker);
+    SDL_strlcpy(a->status, status ? status : "", sizeof a->status);
+    clean(a->status);
+    add(a, (gw_box){.w = (float)width, .h = (float)height}, -1,
+        (ush_access_node){
+            .id = "now/picker",
+            .role = "dialog",
+            .name = "Choose design",
+            .description = a->status,
+            .flags = USH_ACCESS_ENABLED | USH_ACCESS_MODAL,
+        });
+    for (size_t i = 0; i < count; ++i) {
+        if (!add_picker_control(a, &controls[i], (int)i)) {
+            mzt_now_access_withdraw(a);
+            return NULL;
+        }
+    }
+    return &a->tree;
+}
+
 static const char *send_key(mzt_now_access *a, const char *name, bool *redraw) {
     static const struct {
         const char *name;
         SDL_Keycode key;
     } keys[] = {
-        {"Escape", SDLK_ESCAPE}, {"Tab", SDLK_TAB}, {"Enter", SDLK_RETURN}, {"Space", SDLK_SPACE}, {"Left", SDLK_LEFT},
-        {"Right", SDLK_RIGHT},   {"Up", SDLK_UP},   {"Down", SDLK_DOWN},    {"F11", SDLK_F11},     {"v", SDLK_V},
+        {"Escape", SDLK_ESCAPE}, {"Tab", SDLK_TAB},       {"Enter", SDLK_RETURN},
+        {"Space", SDLK_SPACE},   {"Left", SDLK_LEFT},     {"Right", SDLK_RIGHT},
+        {"Up", SDLK_UP},         {"Down", SDLK_DOWN},     {"F11", SDLK_F11},
+        {"v", SDLK_V},           {"F10", SDLK_F10},       {"Home", SDLK_HOME},
+        {"End", SDLK_END},       {"PageUp", SDLK_PAGEUP}, {"PageDown", SDLK_PAGEDOWN},
     };
     if (!name) {
         return "missing";
@@ -349,8 +514,11 @@ static const char *send_key(mzt_now_access *a, const char *name, bool *redraw) {
     }
     for (size_t i = 0; i < sizeof keys / sizeof *keys; ++i) {
         if (!strcmp(name, keys[i].name)) {
+            if (a->picker && (keys[i].key == SDLK_V || keys[i].key == SDLK_F11)) {
+                return "bad-argument";
+            }
             SDL_Event event = key_down(keys[i].key, shift);
-            *redraw = a->send(a->context, &event);
+            *redraw = a->picker ? mzt_now_picker_event(a->picker, &event) : a->send(a->context, &event);
             return *redraw ? NULL : "inactive";
         }
     }
@@ -362,6 +530,10 @@ static bool focused(const mzt_now_access *a, int index) {
     const gw_control *c = &a->drawn.control[index];
     if (!input->keyboard || input->focus != index || input->focus_action != c->action) {
         return false;
+    }
+    if (c->action == GW_ADJUST) {
+        return input->focus_slot == c->slot &&
+               !strncmp(input->focus_id, a->drawn.adjustment_ids[c->slot], sizeof a->drawn.adjustment_ids[c->slot]);
     }
     return c->action != GW_PLAY || (input->focus_epoch == a->state.epoch &&
                                     !strncmp(input->focus_id, a->state.tracks[c->slot].id, sizeof input->focus_id));
@@ -385,8 +557,21 @@ static const char *target(mzt_now_access *a, int index, bool activate, bool *red
     if (!activate) {
         return NULL;
     }
-    SDL_Event enter = key_down(SDLK_RETURN, false);
-    return a->send(a->context, &enter) ? NULL : "inactive";
+    SDL_Event event = key_down(a->drawn.control[index].action == GW_ADJUST ? SDLK_RIGHT : SDLK_RETURN, false);
+    return a->send(a->context, &event) ? NULL : "inactive";
+}
+
+/* The native hit test resolves circular knobs above the transport underneath. */
+static int point_control(const mzt_now_access *a, double x, double y) {
+    if (!(x >= 0 && y >= 0 && x < a->tree.width && y < a->tree.height)) {
+        return -1;
+    }
+    gw_input probe;
+    gw_input_reset(&probe);
+    SDL_Event motion = {.motion = {.type = SDL_EVENT_MOUSE_MOTION, .x = (float)x, .y = (float)y}};
+    gw_intent ignored;
+    gw_input_event(&probe, &a->drawn, &a->state, &motion, 1, 1, &ignored);
+    return probe.hover;
 }
 
 const char *mzt_now_access_action(mzt_now_access *a, const ush_access_tree *published, const ush_access_request *r,
@@ -395,8 +580,21 @@ const char *mzt_now_access_action(mzt_now_access *a, const ush_access_tree *publ
     if (!r || !r->op) {
         return "malformed";
     }
-    if (!a || !published || published->nodes != a->nodes || r->revision != published->revision || !current(a) ||
-        a->focus != a->input->focus || a->held != a->input->held) {
+    if (!a || !a->tree.count || !published || published->nodes != a->nodes || r->revision != published->revision ||
+        published->revision != a->tree.revision) {
+        return "unavailable";
+    }
+    if (a->picker) {
+        if (mzt_now_access_picker_stale(a)) {
+            return "unavailable";
+        }
+        if (r->physical) {
+            return "unsupported";
+        }
+        if (!a->tree.at_rest && (strcmp(r->op, "act.key") || !r->key || strcmp(r->key, "Escape"))) {
+            return "inactive";
+        }
+    } else if (!current(a) || a->focus != a->input->focus || a->held != a->input->held) {
         return "unavailable";
     }
     if (!strcmp(r->op, "act.key")) {
@@ -409,15 +607,23 @@ const char *mzt_now_access_action(mzt_now_access *a, const ush_access_tree *publ
     if (!r->node && !r->has_point) {
         return "missing";
     }
+    int point = !r->node && !a->picker ? point_control(a, r->x, r->y) : -1;
     for (size_t i = 0; i < a->tree.count; ++i) {
         const ush_access_node *n = &a->nodes[i];
+        bool hit = r->has_point && r->x >= n->x && r->y >= n->y && r->x < n->x + n->width && r->y < n->y + n->height;
         if (r->node ? strcmp(r->node, n->id) != 0
-                    : a->controls[i] < 0 ||
-                          !(r->x >= n->x && r->y >= n->y && r->x < n->x + n->width && r->y < n->y + n->height)) {
+                    : a->controls[i] < 0 || !hit || (!a->picker && a->controls[i] != point)) {
             continue;
+        }
+        if (r->has_point && !hit) {
+            return "unavailable";
         }
         if (!(n->actions & (activate ? USH_ACCESS_ACTIVATE : USH_ACCESS_FOCUS))) {
             return "inactive";
+        }
+        if (a->picker) {
+            *redraw = mzt_now_picker_target(a->picker, n->id, activate);
+            return *redraw ? NULL : "inactive";
         }
         return target(a, a->controls[i], activate, redraw);
     }

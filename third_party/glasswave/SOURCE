@@ -1,7 +1,0 @@
-glasswave git.444c750b5580, ref 444c750b558064eb29feea3abe3b6d62c8776c2b, commit 444c750b558064eb29feea3abe3b6d62c8776c2b, unmodified.
-Exported from ui-stack-research/studies/ushpar/08-glasswave with make export.
-The C11 source, shader inputs, optical compiler and Sleeve V2 header come
-from the pinned source. The shader and profile includes are build products.
-The consumer requires neither a shader compiler nor Blender. SLEEVE-UNLICENSE
-applies to sleeve_v2.h. SHA256SUMS covers every file except itself.
-Refresh with scripts/refresh-glasswave UI_STACK_RESEARCH_CHECKOUT FULL_COMMIT.
