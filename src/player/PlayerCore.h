@@ -355,6 +355,9 @@ signals:
     void playNextRangeChanged();
     // A track became current for playback (presentation + optional scrobble).
     void currentTrackChanged(const Track &track, bool notifyScrobbler);
+    // An in-place output-switch or service-recovery start opened and positioned
+    // the current occurrence without replacing its session.
+    void outputSwitchResumed(const Track &track, qint64 positionMs, bool playing);
     void serviceArtworkSourceChanged();
     // The current track object changed in place (metadata/rating refresh);
     // update displays without resetting playback position or scrobble state.

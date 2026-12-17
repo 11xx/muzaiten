@@ -1311,6 +1311,8 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
             guard->m_pausedAtMs = shouldPlay ? 0 : guard->nowMs();
             if (admitResume) guard->resumeActiveSource();
             guard->prepareNext();
+            if (guard && generation == guard->m_startGeneration)
+                emit guard->outputSwitchResumed(guard->m_currentTrack, position, shouldPlay);
         }, attempt);
     if (!*completed) m_resolveRequest = req;
 }
@@ -1448,6 +1450,7 @@ void PlayerCore::resumeCurrentAfterOutputSwitch(int index, qint64 positionMs, bo
             recoverServiceSource(std::max<qint64>(0, positionMs), playing);
             return;
         }
+        const quint64 generation = m_startGeneration;
         m_inOutputSwitch = true;
         const auto clearOutputSwitch = qScopeGuard([this] { m_inOutputSwitch = false; });
         m_sessionTracker->beginOutputSwitch(positionMs);
@@ -1470,6 +1473,8 @@ void PlayerCore::resumeCurrentAfterOutputSwitch(int index, qint64 positionMs, bo
             transitionPlayInstanceState(muzaiten::PlayInstanceState::Paused);
         }
         prepareNext();
+        if (generation == m_startGeneration && currentOccurrenceId() == track.queueOccurrenceId)
+            emit outputSwitchResumed(m_currentTrack, std::max<qint64>(0, positionMs), playing);
         return;
     }
     const QString playbackPath = resolvePath(track);
@@ -1484,6 +1489,7 @@ void PlayerCore::resumeCurrentAfterOutputSwitch(int index, qint64 positionMs, bo
                 false, false, ResolvePurpose::Play);
         return;
     }
+    const quint64 generation = m_startGeneration;
     m_inOutputSwitch = true;
     const auto clearOutputSwitch = qScopeGuard([this] { m_inOutputSwitch = false; });
     m_sessionTracker->beginOutputSwitch(positionMs);
@@ -1509,6 +1515,8 @@ void PlayerCore::resumeCurrentAfterOutputSwitch(int index, qint64 positionMs, bo
         transitionPlayInstanceState(muzaiten::PlayInstanceState::Paused);
     }
     prepareNext();
+    if (generation == m_startGeneration && currentOccurrenceId() == track.queueOccurrenceId)
+        emit outputSwitchResumed(m_currentTrack, std::max<qint64>(0, positionMs), playing);
 }
 
 void PlayerCore::cancelMediaResolution()

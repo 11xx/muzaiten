@@ -109,9 +109,92 @@ OutputController::OutputController(PlayerCore *player, PlaybackBackend *backend,
     m_releaseTimer.setSingleShot(true);
     connect(&m_releaseTimer, &QTimer::timeout, this, &OutputController::releaseHeldOutputDevice);
     connect(player, &PlayerCore::dsdTakeoverRequested, this, &OutputController::showDsdTakeoverPrompt);
+    connect(player, &PlayerCore::queueChanged, this, [this]() {
+        if (m_issuingResume || !m_resume) return;
+        if (resumeOccurrenceStillActive()) {
+            m_resume->index = m_player->queueIndex();
+        } else {
+            invalidatePendingResume();
+        }
+    });
+    connect(player, &PlayerCore::queueReset, this, &OutputController::invalidatePendingResume);
+    connect(player, &PlayerCore::playbackCleared, this, &OutputController::invalidatePendingResume);
+    connect(player, &PlayerCore::currentIndexChanged, this, [this]() {
+        if (m_issuingResume || !m_resume) return;
+        if (resumeOccurrenceStillActive()) {
+            m_resume->index = m_player->queueIndex();
+        } else {
+            invalidatePendingResume();
+        }
+    });
+    connect(player, &PlayerCore::trackStartBlocked, this, &OutputController::invalidatePendingResume);
+    connect(player, &PlayerCore::trackStartSkipped, this, [this](const Track &track) {
+        if (m_resume && (m_resume->occurrenceId.isEmpty() ? m_resume->path == track.path
+                                                          : m_resume->occurrenceId == track.queueOccurrenceId)) {
+            invalidatePendingResume();
+        }
+    });
+    connect(player, &PlayerCore::trackUnresolvable, this, [this](const Track &track) {
+        if (m_resume && (m_resume->occurrenceId.isEmpty() ? m_resume->path == track.path
+                                                          : m_resume->occurrenceId == track.queueOccurrenceId)) {
+            invalidatePendingResume();
+        }
+    });
+    connect(player, &PlayerCore::outputSwitchResumed, this,
+            [this](const Track &track, qint64 positionMs, bool playing) {
+        if (!m_resume || m_resume->phase != ResumePhase::PendingStart)
+            return;
+        if (m_shuttingDown
+            || m_resume->transportGeneration != m_transportGeneration
+            || m_resume->transition != m_transition
+            || m_resume->path != track.path
+            || m_resume->index != m_player->queueIndex()
+            || m_player->currentTrack().path != track.path
+            || m_player->currentTrack().queueOccurrenceId != m_resume->occurrenceId) {
+            return;
+        }
+        m_resume->phase = ResumePhase::Settling;
+        m_resume->alreadySeeked = true;
+        m_resume->positionMs = std::max<qint64>(0, positionMs);
+        m_resume->playing = playing;
+        settleResume(*m_resume);
+    });
     connect(player, &PlayerCore::currentTrackChanged, this, [this](const Track &track, bool) {
         closeDsdPrompt();
         releaseDsdDeviceForPcmTrack(track);
+        if (!m_resume) return;
+        if (m_resume->phase != ResumePhase::PendingStart) {
+            if (!resumeOccurrenceStillActive()) invalidatePendingResume();
+            return;
+        }
+        if (m_shuttingDown
+            || m_resume->transportGeneration != m_transportGeneration
+            || m_resume->transition != m_transition
+            || m_resume->path != track.path
+            || m_resume->index != m_player->queueIndex()
+            || m_player->currentTrack().path != track.path
+            || m_player->currentTrack().queueOccurrenceId != m_resume->occurrenceId
+            || m_player->pendingDsdTakeoverRequest()
+            || m_player->hasPendingServiceResolution()) {
+            return;
+        }
+        m_resume->phase = ResumePhase::Settling;
+        m_resume->alreadySeeked = false;
+        const quint64 generation = m_resume->resumeGeneration;
+        // Queue settlement past the synchronous backend play/loadPaused call so
+        // settleResume captures the started source's transport request count.
+        QMetaObject::invokeMethod(this, [this, generation]() {
+            if (!m_resume || m_resume->resumeGeneration != generation)
+                return;
+            if (m_shuttingDown
+                || m_resume->transportGeneration != m_transportGeneration
+                || m_resume->transition != m_transition
+                || !resumeOccurrenceStillActive()) {
+                invalidatePendingResume();
+                return;
+            }
+            settleResume(*m_resume);
+        }, Qt::QueuedConnection);
     });
     connect(player, &PlayerCore::stopAfterTriggered, this, &OutputController::invalidatePendingTransport);
     connect(backend, &PlaybackBackend::positionChanged, this, [this](qint64) { rememberHealthyPosition(); });
@@ -303,6 +386,7 @@ void OutputController::applyOutputProfile(const PlaybackProfile &profile, const 
     if (!releasedHw.isEmpty() && applied.mode == QStringLiteral("shared"))
         applied.device = releasedHw;
     const quint64 transition = ++m_transition;
+    invalidatePendingResume();
     const quint64 transport = m_transportGeneration;
     const quint64 requests = m_backend->transportRequests();
     const QString path = m_player->currentTrack().path;
@@ -413,6 +497,7 @@ void OutputController::attemptDeviceTakeover()
 {
     assertOwner(this);
     ++m_transition;
+    invalidatePendingResume();
     const auto dev = AudioDeviceControl::findSelected(m_profile.deviceId, m_profile.device);
     if (!dev) {
         m_takeoverAvailable = false;
@@ -557,6 +642,13 @@ muzaiten::PromptReplyResult OutputController::resolveDsdTakeover(
         return acceptedReply;
     }
     const quint64 transition = ++m_transition;
+    if (m_resume && m_resume->phase == ResumePhase::PendingStart
+        && m_player->pendingDsdTakeoverRequest()
+        && m_player->pendingDsdTakeoverRequest()->track.queueOccurrenceId == m_resume->occurrenceId) {
+        m_resume->transition = transition;
+    } else {
+        invalidatePendingResume();
+    }
     const quint64 transport = m_transportGeneration;
     bool tookOver = false;
     if (dev->heldByPipeWire()) {
@@ -660,6 +752,7 @@ void OutputController::releaseDsdDeviceForPcmTrack(const Track &track)
     if (!releaseTakenOverDsdDevice())
         return;
     ++m_transition;
+    invalidatePendingResume();
     const quint64 transport = m_transportGeneration;
     emit notice(QStringLiteral("Returning the device for shared playback…"), 10000);
     waitForDeviceOwnership(hw, id, true, -1, [this, index, path, position, playing, transport]() {
@@ -668,37 +761,83 @@ void OutputController::releaseDsdDeviceForPcmTrack(const Track &track)
     });
 }
 
+void OutputController::invalidatePendingResume()
+{
+    ++m_resumeGeneration;
+    m_resume.reset();
+}
+
+bool OutputController::resumeOccurrenceStillActive() const
+{
+    if (!m_resume) return false;
+    const int current = m_player->queueIndex();
+    if (current < 0 || current >= m_player->queue().size()) return false;
+    const Track &row = m_player->queue().at(current);
+    if (row.path != m_resume->path || row.queueOccurrenceId != m_resume->occurrenceId)
+        return false;
+    if (m_resume->phase == ResumePhase::PendingStart)
+        return m_player->pendingDsdTakeoverRequest().has_value() || m_player->hasPendingServiceResolution();
+    return m_player->currentTrack().path == m_resume->path
+        && m_player->currentTrack().queueOccurrenceId == m_resume->occurrenceId;
+}
+
+void OutputController::settleResume(const ResumeIntent &intent)
+{
+    const quint64 requests = m_backend->transportRequests();
+    const quint64 generation = intent.resumeGeneration;
+    QTimer::singleShot(std::max(0, intent.settleDelayMs), this, [this, generation, requests]() {
+        if (!m_resume || m_resume->resumeGeneration != generation || generation != m_resumeGeneration)
+            return;
+        if (m_shuttingDown
+            || m_resume->transportGeneration != m_transportGeneration
+            || m_resume->transition != m_transition
+            || requests != m_backend->transportRequests()
+            || !resumeOccurrenceStillActive()) {
+            invalidatePendingResume();
+            return;
+        }
+        const ResumeIntent settled = *m_resume;
+        m_resume.reset();
+        if (!settled.alreadySeeked && settled.positionMs > 0) {
+            if (!m_player->setPendingDsdResumePosition(settled.positionMs))
+                m_backend->seek(settled.positionMs);
+        }
+        const Track current = m_player->currentTrack();
+        const bool actuallyPlaying = settled.playing && m_backend->state() == PlaybackBackend::State::Playing;
+        emit playbackResumed(current, std::max<qint64>(0, settled.positionMs), actuallyPlaying);
+        if (m_profileResumePending && current.path == m_profileTrackPath
+            && (actuallyPlaying || (!settled.playing && m_backend->state() == PlaybackBackend::State::Paused))) {
+            m_profileResumePending = false;
+        }
+    });
+}
+
 void OutputController::resumePlaybackAt(int index, qint64 position, bool playing, int settleDelayMs)
 {
-    if (index < 0 || index >= m_player->queue().size())
+    if (m_shuttingDown || index < 0 || index >= m_player->queue().size())
         return;
-    const quint64 transport = m_transportGeneration;
-    const quint64 transition = m_transition;
+    const quint64 generation = ++m_resumeGeneration;
+    const Track &row = m_player->queue().at(index);
+    m_resume = ResumeIntent{index, row.path, row.queueOccurrenceId, std::max<qint64>(0, position),
+                            playing, std::max(0, settleDelayMs), m_transportGeneration,
+                            m_transition, generation, false, ResumePhase::PendingStart};
     const bool sameCurrent = index == m_player->queueIndex()
         && !m_player->currentTrack().queueOccurrenceId.isEmpty()
-        && m_player->queue().at(index).queueOccurrenceId == m_player->currentTrack().queueOccurrenceId;
+        && row.queueOccurrenceId == m_player->currentTrack().queueOccurrenceId;
+    m_issuingResume = true;
     if (sameCurrent) {
         m_player->resumeCurrentAfterOutputSwitch(index, position, playing);
     } else {
         m_player->playAt(index, false, !playing, false, false);
     }
-    const quint64 requests = m_backend->transportRequests();
-    const QString path = m_player->currentTrack().path;
-    QTimer::singleShot(settleDelayMs, this, [this, index, position, playing, transport, transition, requests, path]() {
-        if (m_shuttingDown || transport != m_transportGeneration || transition != m_transition
-            || requests != m_backend->transportRequests() || index != m_player->queueIndex()
-            || path != m_player->currentTrack().path)
-            return;
-        if (position > 0) {
-            if (!m_player->setPendingDsdResumePosition(position))
-                m_backend->seek(position);
-        }
-        const bool actuallyPlaying = playing && m_backend->state() == PlaybackBackend::State::Playing;
-        emit playbackResumed(m_player->currentTrack(), std::max<qint64>(0, position), actuallyPlaying);
-        if (m_profileResumePending && path == m_profileTrackPath
-            && (actuallyPlaying || (!playing && m_backend->state() == PlaybackBackend::State::Paused)))
-            m_profileResumePending = false;
-    });
+    if (m_player->pendingDsdTakeoverRequest()) {
+        m_player->setPendingDsdResumePosition(position, /*seekOnResolve=*/false);
+    }
+    m_issuingResume = false;
+    if (m_resume && m_resume->resumeGeneration == generation
+        && m_resume->phase == ResumePhase::PendingStart && !resumeOccurrenceStillActive()) {
+        invalidatePendingResume();
+    }
 }
 
 void OutputController::rememberHealthyPosition()
@@ -766,6 +905,7 @@ void OutputController::invalidatePendingTransport()
 {
     assertOwner(this);
     ++m_transportGeneration;
+    invalidatePendingResume();
     m_profileResumePending = false;
 }
 
@@ -775,6 +915,7 @@ void OutputController::shutdown()
     m_shuttingDown = true;
     ++m_transition;
     ++m_transportGeneration;
+    invalidatePendingResume();
     closeDsdPrompt();
     m_releaseTimer.stop();
     // The runtime owns this operation; the frontend never waits for hardware.

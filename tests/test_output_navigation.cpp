@@ -133,6 +133,7 @@ public:
     qint64 position() const override { return m_position; }
     qint64 duration() const override { return 180000; }
     DsdSupport dsdSupport() const override { return {true, true}; }
+    void advancePosition(qint64 position) { m_position = position; emit positionChanged(position); }
     QVector<qint64> seeks;
 private:
     void setState(State state) { m_state = state; emit stateChanged(state); }
@@ -140,6 +141,79 @@ private:
     QUrl m_source;
     State m_state = State::Stopped;
     qint64 m_position = 0;
+};
+
+class DelayedExtensionResolver final : public MediaResolver {
+public:
+    struct Pending {
+        Async::RequestId id = 0;
+        Track track;
+        ResolvePurpose purpose = ResolvePurpose::Play;
+        Done done;
+    };
+
+    Async::RequestId resolve(const Track &track, ResolvePurpose purpose, Done done) override
+    {
+        const Async::RequestId id = ++m_nextId;
+        if (holdResolve) {
+            pending.push_back({id, track, purpose, std::move(done)});
+            return id;
+        }
+        deliver(track, purpose, std::move(done));
+        return id;
+    }
+
+    void cancel(Async::RequestId request) override
+    {
+        pending.removeIf([request](const Pending &p) { return p.id == request; });
+    }
+
+    bool requiresPlaybackAdmission(const Track &track) const override { return track.hasServiceSource(); }
+
+    void admitPlayback(const PlaybackSessionEvent &, AdmissionDone done) override
+    {
+        QTimer::singleShot(0, [done = std::move(done)]() { done(true, {}); });
+    }
+
+    bool sourceIsCurrent(const PlayableSource &source) const override
+    {
+        return source.lease.leaseId == currentLeaseId;
+    }
+
+    void completeNext()
+    {
+        Q_ASSERT(!pending.isEmpty());
+        auto req = std::move(pending.front());
+        pending.removeFirst();
+        deliver(req.track, req.purpose, std::move(req.done));
+    }
+
+    bool holdResolve = false;
+    QString currentLeaseId = QStringLiteral("lease-1");
+    int generation = 0;
+    QVector<Pending> pending;
+
+private:
+    void deliver(const Track &track, ResolvePurpose, Done done)
+    {
+        ++generation;
+        currentLeaseId = QStringLiteral("lease-%1").arg(generation);
+        PlayableSource src;
+        src.local = false;
+        src.url = QUrl(QStringLiteral("http://127.0.0.1:9/stream/%1").arg(generation));
+        src.extensionId = QStringLiteral("example.svc");
+        src.connectionId = QStringLiteral("conn-1");
+        src.mediaPath = track.path;
+        src.queueOccurrenceId = track.queueOccurrenceId;
+        src.lease = MediaLease{src.extensionId, currentLeaseId, track.queueOccurrenceId,
+                               src.connectionId, 1, 1, 0, false};
+        Async::Result<PlayableSource> result;
+        result.status = Async::Status::Ok;
+        result.value = std::move(src);
+        done(std::move(result));
+    }
+
+    Async::RequestId m_nextId = 0;
 };
 
 QList<QTimer *> ownershipTimers(OutputController &output, const QList<QTimer *> &before)
@@ -1442,6 +1516,157 @@ private slots:
         stop->trigger();
         QVERIFY(runtime.drain());
         QCOMPARE(core.player()->stopAfterStatus().mode, PlayerCore::StopAfterMode::None);
+    }
+
+    void extensionOutputSwitchSettlesAfterAsyncResolve()
+    {
+        FakeAudioGraph graph;
+        graph.cards = {{42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A"), true, true}};
+
+        DsdPlayback *backend = nullptr;
+        NavigationFixture runtime([&backend] {
+            backend = new DsdPlayback;
+            return backend;
+        });
+        QVERIFY(runtime.start());
+        QVERIFY(backend != nullptr);
+        auto &core = runtime.core();
+        auto *player = core.player();
+        auto *output = core.outputController();
+
+        DelayedExtensionResolver resolver;
+        player->setMediaResolver(&resolver);
+        const auto detachResolver = qScopeGuard([player] { player->setMediaResolver(nullptr); });
+
+        QVector<PlaybackSessionEvent> sessionEvents;
+        QObject sessionListener;
+        connect(player, &PlayerCore::playbackSessionEvent, &sessionListener,
+                [&sessionEvents](const PlaybackSessionEvent &ev) {
+            sessionEvents.append(ev);
+        });
+        QSignalSpy resumed(output, &OutputController::playbackResumed);
+
+        Track ext;
+        ext.path = QStringLiteral("muzaiten-ext:example.svc/track-1");
+        ext.title = QStringLiteral("Service Track");
+        ext.extensionConnectionId = QStringLiteral("conn-1");
+        ext.durationMs = 180000;
+
+        player->resetQueue({ext}, 0);
+        player->playAt(0);
+        QTRY_COMPARE_WITH_TIMEOUT(backend->state(), PlaybackBackend::State::Playing, 3000);
+        const QString sessionId = player->currentPlaybackSessionId();
+        QVERIFY(!sessionId.isEmpty());
+
+        // Advance playback to a known position before switching output profiles.
+        backend->advancePosition(41960);
+        QTest::qWait(40);
+        backend->advancePosition(41980);
+        QTest::qWait(40);
+        backend->advancePosition(42000);
+        QVERIFY(backend->seeks.isEmpty());
+
+        // Force async revalidation whose resolve completes past the 600 ms settle delay.
+        resolver.currentLeaseId = QStringLiteral("expired-lease");
+        resolver.holdResolve = true;
+        output->applyProfile(directProfile(QStringLiteral("alsa_card.a"), QStringLiteral("hw:3")));
+        QVERIFY(output->m_profileResumePending);
+        QCOMPARE(resolver.pending.size(), 1);
+        QCOMPARE(resolver.pending.first().purpose, ResolvePurpose::Revalidate);
+
+        // Waiting past the 600 ms settle delay while resolve is still in flight
+        // must not prematurely seek, emit playbackResumed, or drop the pending resume.
+        QTest::qWait(750);
+        QCOMPARE(resumed.count(), 0);
+        QVERIFY(backend->seeks.isEmpty());
+        QVERIFY(output->m_profileResumePending);
+
+        // Complete the async revalidation and advance slightly during the settle window
+        // so any redundant second seek outside m_outputSwitch would trigger a spurious seeked.
+        resolver.completeNext();
+        QCOMPARE(backend->seeks, QVector<qint64>({42000}));
+        QCOMPARE(backend->position(), qint64{42000});
+        QTest::qWait(40);
+        backend->advancePosition(42020);
+        QTest::qWait(40);
+        backend->advancePosition(42050);
+
+        QTRY_COMPARE_WITH_TIMEOUT(resumed.count(), 1, 3000);
+        QCOMPARE(resumed.first().at(0).value<Track>().path, ext.path);
+        QCOMPARE(resumed.first().at(1).toLongLong(), qint64{42000});
+        QCOMPARE(resumed.first().at(2).toBool(), true);
+        QCOMPARE(output->m_profileResumePending, false);
+        QCOMPARE(backend->seeks, QVector<qint64>({42000}));
+        QVERIFY(backend->position() >= 42000);
+
+        // Confirm no late second seek or duplicate playbackResumed arrives.
+        QTest::qWait(700);
+        QCOMPARE(resumed.count(), 1);
+        QCOMPARE(backend->seeks, QVector<qint64>({42000}));
+        QCOMPARE(player->currentPlaybackSessionId(), sessionId);
+
+        int startedCount = 0;
+        int seekedCount = 0;
+        int endedCount = 0;
+        for (const auto &ev : sessionEvents) {
+            if (ev.kind == PlaybackSessionEvent::Kind::Started) ++startedCount;
+            if (ev.kind == PlaybackSessionEvent::Kind::Seeked) ++seekedCount;
+            if (ev.kind == PlaybackSessionEvent::Kind::Ended) ++endedCount;
+        }
+        QCOMPARE(startedCount, 1);
+        QCOMPARE(seekedCount, 0);
+        QCOMPARE(endedCount, 0);
+
+        // Synchronous same-occurrence switch (valid handle) must also seek only once
+        // and emit no spurious seeked event.
+        QTest::qWait(40);
+        backend->advancePosition(42070);
+        resolver.holdResolve = false;
+        output->applyProfile(PlaybackProfile{});
+        QTRY_COMPARE_WITH_TIMEOUT(backend->seeks.size(), 2, 3000);
+        QCOMPARE(backend->seeks.last(), qint64{42070});
+        QTest::qWait(40);
+        backend->advancePosition(42090);
+        QTest::qWait(40);
+        backend->advancePosition(42110);
+
+        QTRY_COMPARE_WITH_TIMEOUT(resumed.count(), 2, 3000);
+        QCOMPARE(backend->seeks, QVector<qint64>({42000, 42070}));
+        QCOMPARE(player->currentPlaybackSessionId(), sessionId);
+        for (const auto &ev : sessionEvents) {
+            QVERIFY(ev.kind != PlaybackSessionEvent::Kind::Seeked);
+            QVERIFY(ev.kind != PlaybackSessionEvent::Kind::Ended);
+        }
+
+        // Non-same-occurrence resume whose extension resolve completes past the
+        // settle delay must still land at the saved position with a single seek.
+        player->stop();
+        backend->seeks.clear();
+        sessionEvents.clear();
+        resumed.clear();
+
+        Track freshExt = ext;
+        freshExt.queueOccurrenceId.clear();
+        player->resetQueue({freshExt}, 0);
+        resolver.holdResolve = true;
+        output->resumePlaybackAt(0, 33000, true, 150);
+        QCOMPARE(resolver.pending.size(), 1);
+        QCOMPARE(resolver.pending.first().purpose, ResolvePurpose::Play);
+
+        QTest::qWait(250);
+        QCOMPARE(resumed.count(), 0);
+        QVERIFY(backend->seeks.isEmpty());
+
+        resolver.completeNext();
+        QTRY_COMPARE_WITH_TIMEOUT(resumed.count(), 1, 3000);
+        QCOMPARE(backend->seeks, QVector<qint64>({33000}));
+        QCOMPARE(backend->position(), qint64{33000});
+        QCOMPARE(resumed.first().at(1).toLongLong(), qint64{33000});
+        QCOMPARE(resumed.first().at(2).toBool(), true);
+        for (const auto &ev : sessionEvents) {
+            QVERIFY(ev.kind != PlaybackSessionEvent::Kind::Seeked);
+        }
+        player->stop();
     }
 
 private:

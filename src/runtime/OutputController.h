@@ -71,6 +71,21 @@ signals:
     void playbackResumed(Track track, qint64 positionMs, bool playing);
 
 private:
+    enum class ResumePhase { PendingStart, Settling };
+    struct ResumeIntent {
+        int index = -1;
+        QString path;
+        QString occurrenceId;
+        qint64 positionMs = 0;
+        bool playing = false;
+        int settleDelayMs = 250;
+        quint64 transportGeneration = 0;
+        quint64 transition = 0;
+        quint64 resumeGeneration = 0;
+        bool alreadySeeked = false;
+        ResumePhase phase = ResumePhase::PendingStart;
+    };
+
     qint64 monotonicNowMs() const;
     QString promptNoticeText() const;
     void saveProfile();
@@ -89,6 +104,9 @@ private:
     void waitForDeviceOwnership(const QString &hw, const QString &stableId, bool wantHeld,
                                 int previousSinkNodeId, std::function<void()> done);
     void resumePlaybackAt(int queueIndex, qint64 positionMs, bool playing, int settleDelayMs);
+    void invalidatePendingResume();
+    bool resumeOccurrenceStillActive() const;
+    void settleResume(const ResumeIntent &intent);
     bool releaseTakenOverDsdDevice();
     void releaseDsdDeviceForPcmTrack(const Track &track);
 
@@ -107,6 +125,9 @@ private:
     bool m_takeoverAvailable = false;
     quint64 m_transition = 0;
     quint64 m_transportGeneration = 0;
+    quint64 m_resumeGeneration = 0;
+    std::optional<ResumeIntent> m_resume;
+    bool m_issuingResume = false;
     quint64 m_nextPromptId = 0;
     quint64 m_promptId = 0;
     QString m_promptDevice;
