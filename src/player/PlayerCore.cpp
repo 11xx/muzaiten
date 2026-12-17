@@ -1868,13 +1868,21 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
         && sourceMatchesOccurrence(m_preparedSource, track);
     releasePreparedLease(!checked.url.isEmpty(), keepPreparedCache);
     if (superseded()) return;
+    const auto stopPausedFailure = [&] {
+        stop();
+        if (currentOccurrenceId() == track.queueOccurrenceId
+            && m_currentTrack.queueOccurrenceId != track.queueOccurrenceId) {
+            presentTrack(m_queue.at(m_queueIndex));
+        }
+    };
+    const bool keepPausedOnFailure = start.restoredPositionMs >= 0 || start.startPaused || start.stagedStart;
     if (track.hasServiceSource()) {
         if (!m_mediaResolver) {
             transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused,
                                         QStringLiteral("unresolvable"),
                                         QStringLiteral("No media resolver available"));
             emit trackUnresolvable(track);
-            if (start.restoredPositionMs >= 0) stop();
+            if (keepPausedOnFailure) stopPausedFailure();
             else skipCurrentTrack();
             return;
         }
@@ -1885,13 +1893,17 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
             if (m_failureStreakAnchorOccurrenceId.isEmpty()) {
                 m_failureStreakAnchorOccurrenceId = track.queueOccurrenceId;
             }
-            if (hasReachableHealthyTrackFrom(m_queueIndex)) {
+            if (!keepPausedOnFailure && hasReachableHealthyTrackFrom(m_queueIndex)) {
                 m_pendingTrippedSourceKey = preResolveSourceKey;
                 m_pendingTrippedTrack = track;
                 skipCurrentTrack();
                 return;
             }
-            stopForTrippedSource(*preResolveSourceKey, track);
+            stopForTrippedSource(*preResolveSourceKey, track, {}, {}, {}, /*preserveExactTrack=*/keepPausedOnFailure);
+            if (keepPausedOnFailure && currentOccurrenceId() == track.queueOccurrenceId
+                && m_currentTrack.queueOccurrenceId != track.queueOccurrenceId) {
+                presentTrack(m_queue.at(m_queueIndex));
+            }
             return;
         }
         const bool halfOpenProbe = sourceOpenBeforeResolve && m_startUserInitiated;
@@ -1952,9 +1964,20 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
                     PlaybackTiming::mark(timingAttempt, "handle-accepted", false);
                     if (result.ok() && result.value->lease.valid() && resolver)
                         resolver->releaseLease(result.value->lease);
+                    const bool effectiveStartPaused = guard->m_pendingServiceStart
+                        ? guard->m_pendingServiceStart->startPaused
+                        : start.startPaused;
+                    const auto presentFailedIfNeeded = [&] {
+                        if (guard->currentOccurrenceId() == occurrenceId
+                            && guard->m_currentTrack.queueOccurrenceId != occurrenceId) {
+                            guard->presentTrack(guard->m_queue.at(guard->m_queueIndex));
+                        }
+                    };
                     guard->m_pendingServiceStart.reset();
                     const auto &selected = guard->m_queue.at(guard->m_queueIndex);
-                    if (guard->blockServiceStart(selected, start, purpose,
+                    ServiceStart retryStart = start;
+                    retryStart.startPaused = effectiveStartPaused;
+                    if (guard->blockServiceStart(selected, retryStart, purpose,
                                                  false, guard->m_startUserInitiated,
                                                  start.stagedStart ? RouteWait::Kind::StagedAutoNext
                                                              : RouteWait::Kind::PlayCurrent))
@@ -1974,6 +1997,7 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
                         guard->m_failureStreakAnchorOccurrenceId.clear();
                         guard->transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused, code, message);
                         guard->stop();
+                        if (effectiveStartPaused) presentFailedIfNeeded();
                         emit guard->trackStartSkipped(track, result.error.message.isEmpty()
                             ? QStringLiteral("Extension report storage is unavailable") : result.error.message);
                         return;
@@ -1990,6 +2014,7 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
                         guard->m_failureStreakAnchorOccurrenceId.clear();
                         guard->transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused, code, message);
                         guard->stop();
+                        if (effectiveStartPaused) presentFailedIfNeeded();
                         guard->m_playbackError = {track.queueOccurrenceId, code, message};
                         emit guard->playbackStallChanged();
                         emit guard->trackStartBlocked(message);
@@ -1999,6 +2024,7 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
                         guard->m_failureStreakAnchorOccurrenceId.clear();
                         guard->transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused, code, message);
                         guard->stop();
+                        presentFailedIfNeeded();
                         emit guard->trackStartSkipped(track, result.error.message.isEmpty()
                             ? QStringLiteral("Could not restore the service track") : result.error.message);
                         return;
@@ -2017,10 +2043,11 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
                             if (halfOpenProbe) {
                                 guard->stopForTrippedSource(
                                     resolvedSourceKey, track, code, reason, message, /*preserveExactTrack=*/true);
+                                if (effectiveStartPaused) presentFailedIfNeeded();
                                 return;
                             }
                             if (outcome.trippedNow || outcome.open) {
-                                if (guard->hasReachableHealthyTrackFrom(guard->m_queueIndex)) {
+                                if (!effectiveStartPaused && guard->hasReachableHealthyTrackFrom(guard->m_queueIndex)) {
                                     guard->transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused, code, message);
                                     emit guard->trackStartSkipped(track, message, code);
                                     guard->m_pendingTrippedSourceKey = resolvedSourceKey;
@@ -2029,13 +2056,21 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
                                     return;
                                 }
                                 guard->stopForTrippedSource(
-                                    resolvedSourceKey, track, code, reason, message, /*preserveExactTrack=*/false);
+                                    resolvedSourceKey, track, code, reason, message,
+                                    /*preserveExactTrack=*/effectiveStartPaused);
+                                if (effectiveStartPaused) presentFailedIfNeeded();
                                 return;
                             }
                         }
                     }
                     guard->transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused, code, message);
                     emit guard->trackStartSkipped(track, message, result.error.code);
+                    if (effectiveStartPaused) {
+                        guard->m_failureStreakAnchorOccurrenceId.clear();
+                        guard->stop();
+                        presentFailedIfNeeded();
+                        return;
+                    }
                     if (++guard->m_resolutionFailures >= guard->m_queue.size()) {
                         guard->m_failureStreakAnchorOccurrenceId.clear();
                         guard->stop();
@@ -2048,6 +2083,10 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
                 ServiceStart effectiveStart = start;
                 if (guard->m_pendingServiceStart) {
                     effectiveStart.startPaused = guard->m_pendingServiceStart->startPaused;
+                    if (!effectiveStart.startPaused && effectiveStart.stagedStart) {
+                        effectiveStart.stagedStart = false;
+                        effectiveStart.notifyScrobbler = true;
+                    }
                 }
                 guard->admitResolvedTrack(guard->m_queue.at(guard->m_queueIndex), std::move(*result.value),
                                           effectiveStart, generation);
@@ -2064,7 +2103,8 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
                                     QStringLiteral("unresolvable"),
                                     QStringLiteral("Track path could not be resolved"));
         emit trackUnresolvable(track);
-        skipCurrentTrack();
+        if (keepPausedOnFailure) stopPausedFailure();
+        else skipCurrentTrack();
         return;
     }
 
@@ -2073,7 +2113,8 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
                                     QStringLiteral("dsd-takeover-declined"),
                                     QStringLiteral("DSD device takeover was declined for this queue block"));
         emit trackStartSkipped(track, QStringLiteral("DSD device takeover was declined for this queue block"));
-        skipCurrentTrack();
+        if (keepPausedOnFailure) stopPausedFailure();
+        else skipCurrentTrack();
         return;
     }
 
@@ -2083,7 +2124,8 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
         transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused,
                                     QStringLiteral("start-skipped"), plan.reason);
         emit trackStartSkipped(track, plan.reason);
-        skipCurrentTrack();
+        if (keepPausedOnFailure) stopPausedFailure();
+        else skipCurrentTrack();
         return;
     }
     if (plan.action == PlaybackStartPlan::Action::DeferForDsdTakeover) {
@@ -2115,7 +2157,9 @@ void PlayerCore::admitResolvedTrack(Track track, PlayableSource source, ServiceS
                                     bool resume)
 {
     if (!resume) recordAcceptedHandle(source);
-    if (start.restoredPositionMs >= 0 || !m_mediaResolver->requiresPlaybackAdmission(track)) {
+    // Defer durable start until the first audible play for any paused or staged load.
+    const bool deferAdmission = !resume && start.startPaused;
+    if (deferAdmission || !m_mediaResolver->requiresPlaybackAdmission(track)) {
         m_pendingServiceStart.reset();
         startResolvedTrack(std::move(track), std::move(source), start.notifyScrobbler, start.startPaused, {},
                            start.stagedStart, nullptr, start.restoredPositionMs);
@@ -2170,7 +2214,8 @@ void PlayerCore::admitResolvedTrack(Track track, PlayableSource source, ServiceS
             : start.startPaused;
         guard->m_pendingServiceStart.reset();
         guard->startResolvedTrack(guard->m_queue.at(guard->m_queueIndex), source,
-                                  start.notifyScrobbler, effectiveStartPaused, {}, start.stagedStart, &event);
+                                  start.notifyScrobbler, effectiveStartPaused, {}, start.stagedStart, &event,
+                                  start.restoredPositionMs);
     });
 }
 
@@ -2391,10 +2436,10 @@ void PlayerCore::startResolvedTrack(Track track, PlayableSource source, bool not
     m_startInProgress = true;
     if (startPaused) {
         m_backend->loadPaused(m_activeSource.url);
-        if (restoredPositionMs > 0 && startGeneration == m_startGeneration) seekTo(restoredPositionMs);
     } else {
         m_backend->play(m_activeSource.url);
     }
+    if (restoredPositionMs > 0 && startGeneration == m_startGeneration) seekTo(restoredPositionMs);
     m_startInProgress = false;
     if (startGeneration == m_startGeneration && !m_withdrawnServicePosition) prepareNext();
 }

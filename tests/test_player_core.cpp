@@ -343,6 +343,10 @@ private slots:
     void artworkCompletionMatchesOnlyProvenAccountAndRequestedRef();
     void insertContinuationTracksPreservesPlaybackPlayNextAndUndo();
     void appendAndPlayHonorsExplicitInsertRow();
+    void stopAfterStageDefersDurableStartUntilPlay();
+    void pausedRowRemovalDefersDurableStartUntilPlay();
+    void pausedAndStagedResolveFailureStopsWithoutAudibleSkip();
+    void audibleUserStartResolveFailureStillSkipsForward();
 
 private:
     // A natural end as the backend reports it: the preloaded row takes over
@@ -5135,6 +5139,336 @@ void PlayerCoreTest::appendAndPlayHonorsExplicitInsertRow()
     m_core->appendAndPlay(makeTrack(QStringLiteral("/seed")), PlayerCore::defaultActorId(), 1);
     QCOMPARE(m_core->queue().size(), 4);
     QCOMPARE(m_core->queueIndex(), 0);
+}
+
+void PlayerCoreTest::stopAfterStageDefersDurableStartUntilPlay()
+{
+    class ReportingResolver final : public MediaResolver {
+    public:
+        QVector<PlaybackSessionEvent> admittedEvents;
+
+        Async::RequestId resolve(const Track &track, ResolvePurpose, Done done) override
+        {
+            Async::Result<PlayableSource> res;
+            res.status = Async::Status::Ok;
+            PlayableSource src;
+            src.url = QUrl(QStringLiteral("https://example.invalid/staged-stream"));
+            src.local = false;
+            src.extensionId = QStringLiteral("ext.report");
+            src.mediaPath = track.path;
+            src.queueOccurrenceId = track.queueOccurrenceId;
+            res.value = std::move(src);
+            done(std::move(res));
+            return ++m_nextId;
+        }
+        void cancel(Async::RequestId) override {}
+        bool requiresPlaybackAdmission(const Track &) const override { return true; }
+        void admitPlayback(const PlaybackSessionEvent &event, AdmissionDone done) override
+        {
+            admittedEvents.push_back(event);
+            done(true, {});
+        }
+
+    private:
+        Async::RequestId m_nextId = 0;
+    };
+
+    ReportingResolver resolver;
+    m_core->setMediaResolver(&resolver);
+    const QScopeGuard clearResolver([this] { m_core->setMediaResolver(nullptr); });
+
+    QVector<PlaybackSessionEvent> sessionEvents;
+    connect(m_core.get(), &PlayerCore::playbackSessionEvent, this, [&](const PlaybackSessionEvent &ev) {
+        sessionEvents.push_back(ev);
+    });
+    const auto startedCount = [&] {
+        return std::ranges::count_if(sessionEvents, [](const PlaybackSessionEvent &ev) {
+            return ev.kind == PlaybackSessionEvent::Kind::Started;
+        });
+    };
+
+    const QString extUri = MediaRef{QStringLiteral("ext.report"), QStringLiteral("staged-next")}.toUri();
+
+    // Staging onto an extension row on stop-after defers durable start until Play.
+    m_core->resetQueue({makeTrack(QStringLiteral("/a")), makeTrack(extUri)});
+    m_core->playAt(0);
+    sessionEvents.clear();
+    resolver.admittedEvents.clear();
+
+    m_core->armStopAfterCompletions(1);
+    emit m_backend->finished();
+
+    QCOMPARE(m_core->currentTrack().path, extUri);
+    QCOMPARE(m_backend->state(), PlaybackBackend::State::Paused);
+    QCOMPARE(resolver.admittedEvents.size(), 0);
+    QCOMPARE(startedCount(), 0);
+    QVERIFY(m_core->currentPlaybackSessionId().isEmpty());
+
+    // Pressing Play commits exactly one durable started event and resumes playback.
+    m_core->play();
+    QCOMPARE(resolver.admittedEvents.size(), 1);
+    QCOMPARE(resolver.admittedEvents.first().kind, PlaybackSessionEvent::Kind::Started);
+    QCOMPARE(startedCount(), 1);
+    QVERIFY(!m_core->currentPlaybackSessionId().isEmpty());
+    QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
+
+    // A staged row that is stopped without ever playing yields no started and no session.
+    m_core->stop();
+    sessionEvents.clear();
+    resolver.admittedEvents.clear();
+    m_core->resetQueue({makeTrack(QStringLiteral("/a")), makeTrack(extUri)});
+    m_core->playAt(0);
+    m_core->armStopAfterCompletions(1);
+    emit m_backend->finished();
+    m_core->stop();
+
+    QCOMPARE(resolver.admittedEvents.size(), 0);
+    QCOMPARE(sessionEvents.size(), 0);
+    QVERIFY(m_core->currentPlaybackSessionId().isEmpty());
+}
+
+void PlayerCoreTest::pausedRowRemovalDefersDurableStartUntilPlay()
+{
+    class ReportingResolver final : public MediaResolver {
+    public:
+        QVector<PlaybackSessionEvent> admittedEvents;
+
+        Async::RequestId resolve(const Track &track, ResolvePurpose, Done done) override
+        {
+            Async::Result<PlayableSource> res;
+            res.status = Async::Status::Ok;
+            PlayableSource src;
+            src.url = QUrl(QStringLiteral("https://example.invalid/paused-replacement"));
+            src.local = false;
+            src.extensionId = QStringLiteral("ext.report");
+            src.mediaPath = track.path;
+            src.queueOccurrenceId = track.queueOccurrenceId;
+            res.value = std::move(src);
+            done(std::move(res));
+            return ++m_nextId;
+        }
+        void cancel(Async::RequestId) override {}
+        bool requiresPlaybackAdmission(const Track &) const override { return true; }
+        void admitPlayback(const PlaybackSessionEvent &event, AdmissionDone done) override
+        {
+            admittedEvents.push_back(event);
+            done(true, {});
+        }
+
+    private:
+        Async::RequestId m_nextId = 0;
+    };
+
+    ReportingResolver resolver;
+    m_core->setMediaResolver(&resolver);
+    const QScopeGuard clearResolver([this] { m_core->setMediaResolver(nullptr); });
+
+    QVector<PlaybackSessionEvent> sessionEvents;
+    connect(m_core.get(), &PlayerCore::playbackSessionEvent, this, [&](const PlaybackSessionEvent &ev) {
+        sessionEvents.push_back(ev);
+    });
+    const auto startedCount = [&] {
+        return std::ranges::count_if(sessionEvents, [](const PlaybackSessionEvent &ev) {
+            return ev.kind == PlaybackSessionEvent::Kind::Started;
+        });
+    };
+
+    const QString extUri = MediaRef{QStringLiteral("ext.report"), QStringLiteral("paused-next")}.toUri();
+
+    // Removing the paused current row loads the extension successor paused without committing started.
+    m_core->resetQueue({makeTrack(QStringLiteral("/a")), makeTrack(extUri)});
+    m_core->playAt(0);
+    m_core->pause();
+    QCOMPARE(m_backend->state(), PlaybackBackend::State::Paused);
+    sessionEvents.clear();
+    resolver.admittedEvents.clear();
+
+    m_core->removeRows({0});
+
+    QCOMPARE(m_core->queueIndex(), 0);
+    QCOMPARE(m_core->currentTrack().path, extUri);
+    QCOMPARE(m_backend->state(), PlaybackBackend::State::Paused);
+    QCOMPARE(resolver.admittedEvents.size(), 0);
+    QCOMPARE(startedCount(), 0);
+    QVERIFY(m_core->currentPlaybackSessionId().isEmpty());
+
+    // Pressing Play commits exactly one durable started event and resumes playback.
+    m_core->play();
+    QCOMPARE(resolver.admittedEvents.size(), 1);
+    QCOMPARE(resolver.admittedEvents.first().kind, PlaybackSessionEvent::Kind::Started);
+    QCOMPARE(startedCount(), 1);
+    QVERIFY(!m_core->currentPlaybackSessionId().isEmpty());
+    QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
+
+    // Stopping before Play yields no started event and no session.
+    m_core->stop();
+    sessionEvents.clear();
+    resolver.admittedEvents.clear();
+    m_core->resetQueue({makeTrack(QStringLiteral("/a")), makeTrack(extUri)});
+    m_core->playAt(0);
+    m_core->pause();
+    m_core->removeRows({0});
+    m_core->stop();
+
+    QCOMPARE(resolver.admittedEvents.size(), 0);
+    QCOMPARE(sessionEvents.size(), 0);
+    QVERIFY(m_core->currentPlaybackSessionId().isEmpty());
+}
+
+void PlayerCoreTest::pausedAndStagedResolveFailureStopsWithoutAudibleSkip()
+{
+    class FailingResolver final : public MediaResolver {
+    public:
+        QString errorCode = QStringLiteral("upstream_unavailable");
+        QString errorMessage = QStringLiteral("network offline");
+        std::optional<qint64> retryAfterMs;
+
+        Async::RequestId resolve(const Track &, ResolvePurpose, Done done) override
+        {
+            Async::Result<PlayableSource> res;
+            res.status = Async::Status::Failed;
+            res.error.code = errorCode;
+            res.error.message = errorMessage;
+            res.error.retryAfterMs = retryAfterMs;
+            done(std::move(res));
+            return ++m_nextId;
+        }
+        void cancel(Async::RequestId) override {}
+        bool requiresPlaybackAdmission(const Track &) const override { return true; }
+
+    private:
+        Async::RequestId m_nextId = 0;
+    };
+
+    const QString extFail = MediaRef{QStringLiteral("ext.offline"), QStringLiteral("bad-1")}.toUri();
+    const QUrl localFollowing = QUrl::fromLocalFile(QStringLiteral("/c"));
+
+    // (1) Stop-after stage onto a failing extension row stops and presents it without playing /c.
+    {
+        FailingResolver resolver;
+        m_core->setMediaResolver(&resolver);
+        const QScopeGuard clearResolver([this] { m_core->setMediaResolver(nullptr); });
+
+        m_core->resetQueue({makeTrack(QStringLiteral("/a")), makeTrack(extFail), makeTrack(QStringLiteral("/c"))});
+        m_core->playAt(0);
+        m_backend->playedUrls.clear();
+
+        m_core->armStopAfterCompletions(1);
+        emit m_backend->finished();
+
+        QCOMPARE(m_backend->state(), PlaybackBackend::State::Stopped);
+        QCOMPARE(m_core->queueIndex(), 1);
+        QCOMPARE(m_core->currentTrack().path, extFail);
+        QVERIFY(!m_backend->playedUrls.contains(localFollowing));
+    }
+
+    // (2) Current-row removal while paused onto a failing extension row stops and presents it without playing /c.
+    {
+        m_backend = new FakeBackend;
+        m_core = std::make_unique<PlayerCore>(m_backend);
+        FailingResolver resolver;
+        m_core->setMediaResolver(&resolver);
+        const QScopeGuard clearResolver([this] { m_core->setMediaResolver(nullptr); });
+
+        m_core->resetQueue({makeTrack(QStringLiteral("/a")), makeTrack(extFail), makeTrack(QStringLiteral("/c"))});
+        m_core->playAt(0);
+        m_core->pause();
+        m_backend->playedUrls.clear();
+
+        m_core->removeRows({0});
+
+        QCOMPARE(m_backend->state(), PlaybackBackend::State::Stopped);
+        QCOMPARE(m_core->queueIndex(), 0);
+        QCOMPARE(m_core->currentTrack().path, extFail);
+        QVERIFY(!m_backend->playedUrls.contains(localFollowing));
+    }
+
+    // (3) Tripped-breaker failure during a stop-after stage with a healthy successor still stops without playing /c.
+    {
+        m_backend = new FakeBackend;
+        m_core = std::make_unique<PlayerCore>(m_backend);
+        FailingResolver resolver;
+        resolver.errorCode = QStringLiteral("upstream_unavailable");
+        resolver.retryAfterMs = 15000;
+        m_core->setMediaResolver(&resolver);
+        const QScopeGuard clearResolver([this] { m_core->setMediaResolver(nullptr); });
+
+        m_core->resetQueue({makeTrack(QStringLiteral("/a")), makeTrack(extFail), makeTrack(QStringLiteral("/c"))});
+        m_core->playAt(0);
+        m_backend->playedUrls.clear();
+
+        m_core->armStopAfterCompletions(1);
+        emit m_backend->finished();
+
+        QCOMPARE(m_backend->state(), PlaybackBackend::State::Stopped);
+        QCOMPARE(m_core->queueIndex(), 1);
+        QCOMPARE(m_core->currentTrack().path, extFail);
+        QVERIFY(!m_backend->playedUrls.contains(localFollowing));
+        QVERIFY(m_core->isSourceBreakerOpen(QStringLiteral("ext.offline")));
+
+        // A second stop-after stage while the breaker is already open before resolve also stops without playing /c.
+        m_core->playAt(0);
+        m_backend->playedUrls.clear();
+        m_core->armStopAfterCompletions(1);
+        emit m_backend->finished();
+
+        QCOMPARE(m_backend->state(), PlaybackBackend::State::Stopped);
+        QCOMPARE(m_core->queueIndex(), 1);
+        QCOMPARE(m_core->currentTrack().path, extFail);
+        QVERIFY(!m_backend->playedUrls.contains(localFollowing));
+    }
+
+    // (4) Explicit paused start onto a failing extension row stops and presents it without playing /c.
+    {
+        m_backend = new FakeBackend;
+        m_core = std::make_unique<PlayerCore>(m_backend);
+        FailingResolver resolver;
+        m_core->setMediaResolver(&resolver);
+        const QScopeGuard clearResolver([this] { m_core->setMediaResolver(nullptr); });
+
+        m_core->resetQueue({makeTrack(QStringLiteral("/a")), makeTrack(extFail), makeTrack(QStringLiteral("/c"))});
+        m_core->playAt(1, /*notifyScrobbler=*/false, /*startPaused=*/true);
+
+        QCOMPARE(m_backend->state(), PlaybackBackend::State::Stopped);
+        QCOMPARE(m_core->queueIndex(), 1);
+        QCOMPARE(m_core->currentTrack().path, extFail);
+        QVERIFY(!m_backend->playedUrls.contains(localFollowing));
+    }
+}
+
+void PlayerCoreTest::audibleUserStartResolveFailureStillSkipsForward()
+{
+    class FailingResolver final : public MediaResolver {
+    public:
+        Async::RequestId resolve(const Track &, ResolvePurpose, Done done) override
+        {
+            Async::Result<PlayableSource> res;
+            res.status = Async::Status::Failed;
+            res.error.code = QStringLiteral("upstream_unavailable");
+            res.error.message = QStringLiteral("network offline");
+            done(std::move(res));
+            return ++m_nextId;
+        }
+        void cancel(Async::RequestId) override {}
+        bool requiresPlaybackAdmission(const Track &) const override { return true; }
+
+    private:
+        Async::RequestId m_nextId = 0;
+    };
+
+    FailingResolver resolver;
+    m_core->setMediaResolver(&resolver);
+    const QScopeGuard clearResolver([this] { m_core->setMediaResolver(nullptr); });
+
+    const QString extFail = MediaRef{QStringLiteral("ext.offline"), QStringLiteral("audible-fail")}.toUri();
+    m_core->resetQueue({makeTrack(extFail), makeTrack(QStringLiteral("/next"))});
+
+    m_core->playAt(0);
+
+    QCOMPARE(m_core->queueIndex(), 1);
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/next"));
+    QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
+    QCOMPARE(m_backend->playedUrls.last(), QUrl::fromLocalFile(QStringLiteral("/next")));
 }
 
 QTEST_GUILESS_MAIN(PlayerCoreTest)
