@@ -318,7 +318,50 @@
         "stream_id": "opaque-1"
       },
       "session": "sess-1"
-    }
+    },
+    "prospective_events": [
+      {
+        "accounting_method": "estimated-rendered-progress",
+        "at_ms": 2000000175000,
+        "audible_ms": 0,
+        "event_seq": 1,
+        "gapless_from": "sess-1",
+        "item": "trk-2",
+        "kind": "started",
+        "occurrence": "occ-2",
+        "position_ms": 0,
+        "prospective": true,
+        "recovered": false,
+        "rendition": {
+          "actual": {
+            "bit_depth": 16,
+            "channels": 2,
+            "codec": "flac",
+            "sample_rate_hz": 48000
+          }
+        },
+        "report_context": {
+          "stream_id": "opaque-2"
+        },
+        "session": "sess-2"
+      },
+      {
+        "accounting_method": "estimated-rendered-progress",
+        "at_ms": 2000000176000,
+        "audible_ms": 0,
+        "event_seq": 2,
+        "item": "trk-2",
+        "kind": "ended",
+        "occurrence": "occ-2",
+        "position_ms": 0,
+        "reason": "replaced",
+        "recovered": false,
+        "report_context": {
+          "stream_id": "opaque-2"
+        },
+        "session": "sess-2"
+      }
+    ]
   },
   "playlists": {
     "playlist_id": "pl-1",

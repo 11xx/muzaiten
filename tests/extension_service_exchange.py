@@ -222,6 +222,23 @@ class ServiceExchange(unittest.TestCase):
             self.assertEqual((state["connection"], state["generation"]), ("first-account", 3))
             self.assertEqual((state["active"], state["pending"], state["unknown"]), (0, 1, 1))
 
+    def test_prospective_gapless_start_and_replaced_settlement_are_accepted_verbatim(self):
+        started = {"type": "event", "seq": 12, "name": "playback.session",
+                   "data": {**CONTEXT, "session": "s-next", "event_seq": 1, "occurrence": "occ-b",
+                            "kind": "started", "item": "2", "gapless_from": "s-prev",
+                            "prospective": True, "audible_ms": 0, "position_ms": 0,
+                            "at_ms": 2000000175000}}
+        cancelled = {"type": "event", "seq": 13, "name": "playback.session",
+                     "data": {**CONTEXT, "session": "s-next", "event_seq": 2, "occurrence": "occ-b",
+                              "kind": "ended", "item": "2", "reason": "replaced",
+                              "audible_ms": 0, "position_ms": 0, "at_ms": 2000000176000}}
+        with tempfile.TemporaryDirectory() as temp:
+            acks = exchange_at(temp, [started, cancelled], ["playback.report"])
+            self.assertEqual([(m["type"], m["seq"]) for m in acks], [("ack", 12), ("ack", 13)])
+            with closing(sqlite3.connect(Path(temp) / "state/accepted.sqlite")) as db:
+                rows = db.execute("SELECT payload FROM accepted ORDER BY event_seq").fetchall()
+                self.assertEqual([json.loads(row[0]) for row in rows], [started["data"], cancelled["data"]])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -73,6 +73,7 @@ QJsonObject PlaybackSessionEvent::toJson() const
     if (kind == Kind::Started) {
         result.insert(QStringLiteral("user_initiated"), userInitiated);
         if (!gaplessFrom.isEmpty()) result.insert(QStringLiteral("gapless_from"), gaplessFrom);
+        if (prospectiveStart) result.insert(QStringLiteral("prospective"), true);
     }
     if (kind == Kind::Seeked) result.insert(QStringLiteral("from_ms"), seekFromMs);
     if (kind == Kind::Ended) result.insert(QStringLiteral("reason"), reasonName(endReason));

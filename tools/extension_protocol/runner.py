@@ -506,6 +506,12 @@ class ConformanceRunner:
                     ev_data = self._scope_params(host, dict(pb_cfg["event"]))
                     seq = host.send_playback_event(ev_data, seq=1)
                     host.wait_ack(seq)
+                    next_seq = 2
+                    for extra_ev in pb_cfg.get("prospective_events", []):
+                        extra_data = self._scope_params(host, dict(extra_ev))
+                        seq = host.send_playback_event(extra_data, seq=next_seq)
+                        host.wait_ack(seq)
+                        next_seq += 1
                 host.shutdown()
             finally:
                 host.cleanup()
@@ -520,6 +526,12 @@ class ConformanceRunner:
                     ev_data = self._scope_params(host2, dict(pb_cfg["event"]))
                     seq = host2.send_playback_event(ev_data, seq=1)
                     host2.wait_ack(seq)
+                    next_seq = 2
+                    for extra_ev in pb_cfg.get("prospective_events", []):
+                        extra_data = self._scope_params(host2, dict(extra_ev))
+                        seq = host2.send_playback_event(extra_data, seq=next_seq)
+                        host2.wait_ack(seq)
+                        next_seq += 1
                     host2.shutdown()
                 finally:
                     host2.cleanup()

@@ -219,6 +219,7 @@ public:
             data.insert(QStringLiteral("recovered"), true);
             data.insert(QStringLiteral("at_ms"), QDateTime::currentMSecsSinceEpoch());
             data.remove(QStringLiteral("error"));
+            data.remove(QStringLiteral("prospective"));
             recovered.append({sessions.value(0).toString(), std::move(data)});
         }
         if (sessions.lastError().isValid()) { db.rollback(); return false; }

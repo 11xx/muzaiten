@@ -993,6 +993,19 @@ Kinds are `started`, `paused`,
 `reason: "disabled"` when playback ends due to extension disablement).
 A failed resolve retains the queued occurrence's recorded connection. Its
 report includes a generation only when that generation is known.
+
+When the host arms a gapless handoff to a service successor before the current
+track finishes, it commits and delivers the successor's `started` event at arm
+time with `gapless_from` naming the predecessor session ID and
+`"prospective": true`. Non-prospective `started` events and all non-`started`
+events omit `prospective`. A prospective start carries commit time in `at_ms`,
+not audible start time, and zero rendered progress (`audible_ms: 0`,
+`position_ms: 0`). It becomes a real playback session when the predecessor
+session ends with `reason: "natural"` matching the successor's `gapless_from`
+link. If the armed handoff is disarmed before transition, the host cancels the
+prospective session by delivering an `ended` event with `reason: "replaced"`
+and zero audible time (`audible_ms: 0`, `position_ms: 0`).
+
 The accounting method labels position advances clipped by elapsed time while
 Playing. `audible_ms` is a compatibility field for estimated rendered progress;
 it excludes seek jumps and spurious gapless transition position resets, and is

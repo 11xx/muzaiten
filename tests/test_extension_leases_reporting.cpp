@@ -117,6 +117,44 @@ public:
     {
         m_prepared = url;
     }
+    void setServiceStreamInfo(const QUrl &, const ServiceStreamInfo &info) override
+    {
+        if (allowServiceHandoff && info.readFinished) info.readFinished();
+    }
+    bool canArmServiceHandoff() const override { return allowServiceHandoff; }
+    bool armServiceHandoff(quint64 generation, quint64 attempt) override
+    {
+        if (!allowServiceHandoff) return false;
+        m_handoffArmed = true;
+        m_armedGeneration = generation;
+        m_armedAttempt = attempt;
+        return true;
+    }
+    void withdrawServiceHandoff() override
+    {
+        m_handoffArmed = false;
+        m_armedGeneration = 0;
+        m_armedAttempt = 0;
+    }
+    void prepareServiceOpening(const QUrl &url, const ServiceStreamInfo &info, bool) override
+    {
+        if (allowServiceHandoff) {
+            m_preparedOpeningUrl = url;
+            m_preparedOpeningKey = info.openingKey;
+            if (info.readFinished) info.readFinished();
+            if (!info.openingKey.isEmpty()) emit serviceOpeningReady(info.openingKey);
+        }
+    }
+    bool preparedServiceOpeningUsable(const QUrl &url, const QString &openingKey) const override
+    {
+        return allowServiceHandoff && url == m_preparedOpeningUrl
+            && (openingKey.isEmpty() || openingKey == m_preparedOpeningKey);
+    }
+    void discardPreparedServiceOpening() override
+    {
+        m_preparedOpeningUrl.clear();
+        m_preparedOpeningKey.clear();
+    }
     void pause() override
     {
         if (m_hasSource) setState(State::Paused);
@@ -156,18 +194,31 @@ public:
     void triggerFirstAudio() { emit firstAudioRendered(std::exchange(m_timingAttempt, 0)); }
     void triggerGaplessAdvance()
     {
-        m_current = m_prepared;
-        m_prepared.clear();
+        if (allowServiceHandoff && m_prepared.isEmpty() && !m_preparedOpeningUrl.isEmpty()) {
+            m_current = m_preparedOpeningUrl;
+            m_preparedOpeningUrl.clear();
+            m_preparedOpeningKey.clear();
+            m_handoffArmed = false;
+        } else {
+            m_current = m_prepared;
+            m_prepared.clear();
+        }
         emit preparedTrackStarted();
     }
     void triggerNaturalEnd() { emit finished(); }
 
     QUrl m_current;
     QUrl m_prepared;
+    QUrl m_preparedOpeningUrl;
+    QString m_preparedOpeningKey;
     QVector<QUrl> playUrls;
     QVector<qint64> seeks;
     State m_state = State::Stopped;
     bool m_hasSource = false;
+    bool allowServiceHandoff = false;
+    bool m_handoffArmed = false;
+    quint64 m_armedGeneration = 0;
+    quint64 m_armedAttempt = 0;
     qint64 m_position = 0;
     quint64 m_timingAttempt = 0;
 
@@ -523,6 +574,7 @@ private slots:
     void coldStartScopedWaitsForSecrets();
     void coldStartQueuedRequestsKeepDeadlines();
     void mediaResolveParsesProvisionalArtworkFlag();
+    void prospectiveGaplessStartWireMarkerAndSettlement();
 };
 
 void ExtensionLeasesReportingTest::initTestCase()
@@ -4551,6 +4603,174 @@ void ExtensionLeasesReportingTest::mediaResolveParsesProvisionalArtworkFlag()
     result = resolveOnce();
     QVERIFY(!result.ok());
     QCOMPARE(result.error.code, u"invalid_media_handle"_s);
+}
+
+// Claim: an armed gapless successor delivers a durable `started` event marked
+// `prospective: true` with `gapless_from`, persists that marker in the outbox,
+// omits `prospective` on non-prospective starts and `ended` events (including
+// crash-recovered `ended`), and settles a disarmed successor with
+// `ended(replaced)` at zero audible time.
+void ExtensionLeasesReportingTest::prospectiveGaplessStartWireMarkerAndSettlement()
+{
+    const QString id = u"example.prospective"_s;
+    const QJsonObject capacity{
+        {u"peak_live_leases"_s, 3},
+        {u"concurrent_reads"_s, 2},
+        {u"min_speculative_resolve_interval_ms"_s, 0},
+        {u"max_prefetch_depth"_s, 1},
+    };
+    HostFixture fx;
+    QVERIFY(fx.dir.isValid());
+    QVERIFY(fx.addE1b(id, {}, {u"actions"_s, u"media.resolve"_s, u"playback.report"_s},
+                      {u"connections"_s, u"lease"_s}, u"acct-1"_s, capacity));
+    QVERIFY(fx.start());
+    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
+
+    const QString eventsPath = QDir(fx.stateDir(id)).filePath(u"events.jsonl"_s);
+    const auto deliveredData = [&]() -> QVector<QJsonObject> {
+        QVector<QJsonObject> out;
+        for (const auto &row : readJsonl(eventsPath))
+            out.append(row.value(u"data"_s).toObject());
+        return out;
+    };
+    const auto findEvent = [](const QVector<QJsonObject> &events, const QString &item, const QString &kind) -> std::optional<QJsonObject> {
+        for (const auto &ev : events) {
+            if (ev.value(u"item"_s).toString() == item && ev.value(u"kind"_s).toString() == kind)
+                return ev;
+        }
+        return std::nullopt;
+    };
+
+    auto *backend = new FakeBackend();
+    backend->allowServiceHandoff = true;
+    PlayerCore player(backend);
+    player.setMediaResolver(&fx.host->resolver());
+    const auto clearResolver = qScopeGuard([&] { player.setMediaResolver(nullptr); });
+    QObject::connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
+
+    player.resetQueue({
+        makeExtTrack(id, u"item-1"_s, u"Track 1"_s),
+        makeExtTrack(id, u"item-2"_s, u"Track 2"_s),
+        makeExtTrack(id, u"item-3"_s, u"Track 3"_s),
+    });
+    player.playAt(0);
+    QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
+    backend->triggerFirstAudio();
+
+    // 1. Ordinary non-prospective start delivers `started` without `prospective`.
+    QVERIFY(QTest::qWaitFor([&] { return findEvent(deliveredData(), u"item-1"_s, u"started"_s).has_value(); }, 5000));
+    const QJsonObject start1 = *findEvent(deliveredData(), u"item-1"_s, u"started"_s);
+    const QString session1 = start1.value(u"session"_s).toString();
+    QVERIFY(!session1.isEmpty());
+    QVERIFY2(!start1.contains(u"prospective"_s), "Non-prospective started event must omit prospective");
+    QVERIFY(!start1.contains(u"gapless_from"_s));
+
+    // 2. Advancing near end of Track 1 arms Track 2 and commits + delivers a prospective start.
+    QVERIFY(QTest::qWaitFor([&] { return !backend->m_preparedOpeningKey.isEmpty(); }, 5000));
+    backend->advancePosition(175000);
+    QVERIFY(QTest::qWaitFor([&] {
+        return backend->m_handoffArmed && findEvent(deliveredData(), u"item-2"_s, u"started"_s).has_value();
+    }, 5000));
+
+    const QJsonObject start2 = *findEvent(deliveredData(), u"item-2"_s, u"started"_s);
+    const QString session2 = start2.value(u"session"_s).toString();
+    QVERIFY(!session2.isEmpty());
+    QVERIFY(session2 != session1);
+    QCOMPARE(start2.value(u"gapless_from"_s).toString(), session1);
+    QVERIFY2(start2.value(u"prospective"_s).isBool() && start2.value(u"prospective"_s).toBool(),
+             "Armed gapless successor started event must carry prospective: true");
+    QCOMPARE(start2.value(u"audible_ms"_s).toInteger(), qint64(0));
+    QCOMPARE(start2.value(u"position_ms"_s).toInteger(), qint64(0));
+
+    // Verify persisted outbox payload retains prospective: true across storage.
+    const auto persisted = fx.outboxEvents(id);
+    const auto persistedStart2 = findEvent(persisted, u"item-2"_s, u"started"_s);
+    QVERIFY(persistedStart2.has_value());
+    QVERIFY(persistedStart2->value(u"prospective"_s).isBool() && persistedStart2->value(u"prospective"_s).toBool());
+
+    // 3. Disarming the armed successor settles it with ended(replaced) and zero audible time.
+    player.removeRows({1});
+    QVERIFY(!backend->m_handoffArmed);
+    QVERIFY(QTest::qWaitFor([&] {
+        return findEvent(deliveredData(), u"item-2"_s, u"ended"_s).has_value();
+    }, 5000));
+    const QJsonObject end2 = *findEvent(deliveredData(), u"item-2"_s, u"ended"_s);
+    QCOMPARE(end2.value(u"session"_s).toString(), session2);
+    QCOMPARE(end2.value(u"reason"_s).toString(), u"replaced"_s);
+    QCOMPARE(end2.value(u"audible_ms"_s).toInteger(), qint64(0));
+    QCOMPARE(end2.value(u"position_ms"_s).toInteger(), qint64(0));
+    QVERIFY2(!end2.contains(u"prospective"_s), "ended(replaced) must omit prospective");
+
+    // 4. Arming Track 3 and completing the natural gapless handoff ends Track 1 naturally
+    //    and confirms Track 3 without emitting a duplicate started event.
+    QVERIFY(QTest::qWaitFor([&] { return !backend->m_preparedOpeningKey.isEmpty(); }, 5000));
+    backend->advancePosition(176000);
+    QVERIFY(QTest::qWaitFor([&] {
+        return backend->m_handoffArmed && findEvent(deliveredData(), u"item-3"_s, u"started"_s).has_value();
+    }, 5000));
+    const QJsonObject start3 = *findEvent(deliveredData(), u"item-3"_s, u"started"_s);
+    const QString session3 = start3.value(u"session"_s).toString();
+    QCOMPARE(start3.value(u"gapless_from"_s).toString(), session1);
+    QVERIFY(start3.value(u"prospective"_s).isBool() && start3.value(u"prospective"_s).toBool());
+
+    backend->triggerGaplessAdvance();
+    QVERIFY(QTest::qWaitFor([&] { return findEvent(deliveredData(), u"item-1"_s, u"ended"_s).has_value(); }, 5000));
+    const QJsonObject end1 = *findEvent(deliveredData(), u"item-1"_s, u"ended"_s);
+    QCOMPARE(end1.value(u"session"_s).toString(), session1);
+    QCOMPARE(end1.value(u"reason"_s).toString(), u"natural"_s);
+    QVERIFY(!end1.contains(u"prospective"_s));
+    QCOMPARE(player.currentPlaybackSessionId(), session3);
+
+    player.stop();
+    QVERIFY(QTest::qWaitFor([&] { return findEvent(deliveredData(), u"item-3"_s, u"ended"_s).has_value(); }, 5000));
+    const QJsonObject end3 = *findEvent(deliveredData(), u"item-3"_s, u"ended"_s);
+    QCOMPARE(end3.value(u"session"_s).toString(), session3);
+    QVERIFY(!end3.contains(u"prospective"_s));
+    player.setMediaResolver(nullptr);
+    QVERIFY(fx.close());
+
+    // 5. Restart recovery on an un-ended prospective start preserves prospective: true on the
+    //    persisted started row and omits prospective from the synthesized ended(interrupted) row.
+    {
+        QTemporaryDir boxDir;
+        QVERIFY(boxDir.isValid());
+        const QString dbPath = boxDir.filePath(u"outbox.sqlite"_s);
+        {
+            ExtensionOutbox box(dbPath);
+            auto initDone = std::make_shared<std::optional<bool>>();
+            box.initialize([initDone](bool ok, QString) { *initDone = ok; });
+            QVERIFY(QTest::qWaitFor([initDone] { return initDone->has_value() && **initDone; }, 5000));
+            auto appDone = std::make_shared<std::optional<bool>>();
+            box.append(id, start2, [appDone](bool ok, QString) { *appDone = ok; });
+            QVERIFY(QTest::qWaitFor([appDone] { return appDone->has_value() && **appDone; }, 5000));
+            auto shutDone = std::make_shared<bool>(false);
+            box.shutdown([shutDone] { *shutDone = true; });
+            QVERIFY(QTest::qWaitFor([shutDone] { return *shutDone; }, 5000));
+        }
+        {
+            ExtensionOutbox reopened(dbPath);
+            auto initDone = std::make_shared<std::optional<bool>>();
+            reopened.initialize([initDone](bool ok, QString) { *initDone = ok; });
+            QVERIFY(QTest::qWaitFor([initDone] { return initDone->has_value() && **initDone; }, 5000));
+            auto pending = std::make_shared<std::optional<QVector<ExtensionOutboxEvent>>>();
+            reopened.pending(id, 0, 16, [pending](QVector<ExtensionOutboxEvent> rows, QString err) {
+                if (err.isEmpty()) *pending = std::move(rows);
+            });
+            QVERIFY(QTest::qWaitFor([pending] { return pending->has_value(); }, 5000));
+            QCOMPARE(pending->value().size(), 2);
+            const QJsonObject persistedStarted = pending->value().at(0).data;
+            const QJsonObject recoveredEnded = pending->value().at(1).data;
+            QCOMPARE(persistedStarted.value(u"kind"_s).toString(), u"started"_s);
+            QVERIFY(persistedStarted.value(u"prospective"_s).isBool() && persistedStarted.value(u"prospective"_s).toBool());
+            QCOMPARE(recoveredEnded.value(u"kind"_s).toString(), u"ended"_s);
+            QCOMPARE(recoveredEnded.value(u"reason"_s).toString(), u"interrupted"_s);
+            QVERIFY(recoveredEnded.value(u"recovered"_s).toBool());
+            QVERIFY2(!recoveredEnded.contains(u"prospective"_s), "Recovered ended event must omit prospective");
+            auto shutDone = std::make_shared<bool>(false);
+            reopened.shutdown([shutDone] { *shutDone = true; });
+            QVERIFY(QTest::qWaitFor([shutDone] { return *shutDone; }, 5000));
+        }
+    }
 }
 
 QTEST_MAIN(ExtensionLeasesReportingTest)

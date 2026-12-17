@@ -1669,6 +1669,12 @@ class WireSession:
                 raise WireViolation("WIRE_BAD_SCOPE_ECHO", "event requires scope when connections is granted")
             if "connections" not in self.granted and scope is not None:
                 raise WireViolation("WIRE_BAD_SCOPE_ECHO", "event forbids scope without connections grant")
+        if name == "playback.session" and "prospective" in data:
+            prospective = data["prospective"]
+            if not isinstance(prospective, bool):
+                raise WireViolation("WIRE_BAD_EVENT_OR_ACK", "playback.session prospective must be a bool")
+            if prospective and data.get("kind") != "started":
+                raise WireViolation("WIRE_BAD_EVENT_OR_ACK", "playback.session prospective:true is only valid on started events")
         self.delivered_event_seqs.append(seq)
 
     def _handle_ack(self, direction: str, msg: dict[str, Any]) -> None:
