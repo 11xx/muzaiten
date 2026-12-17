@@ -1276,8 +1276,10 @@ manifest points its executable to that file and declares the sample capabilities
 and an action. Its `--id` and `--version` arguments must match the manifest.
 Its `--fault` argument supports `hello-timeout`, `bad-version`, `bad-json`,
 `bad-utf8`, `oversize-line`, `unknown-reply-id`, `duplicate-reply`, `never-reply`,
-`slow-cancel`, `crash-on-resolve`, `secret-url`, `no-ack`, `ack-ahead`,
-`crash-before-ack` and `hang-on-shutdown`. Fault selection is a manifest argument;
+`late-cancel`, `slow-cancel`, `crash-on-resolve`, `secret-url`, `no-ack`,
+`ack-ahead`, `foreign-ack-on-action`, `crash-before-ack`, `inbox-read-only`,
+`unknown-upstream` and `hang-on-shutdown`, plus `hold-first-page` and
+`expire-before-handoff` when service capabilities are granted. Fault selection is a manifest argument;
 arbitrary fixture environment variables are not passed through the host.
 The fixture durably accepts reports in its own SQLite store before sending ack.
 

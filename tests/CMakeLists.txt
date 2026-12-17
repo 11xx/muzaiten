@@ -61,6 +61,15 @@ foreach(extension_test protocol outbox host)
     set_tests_properties(${extension_target} PROPERTIES
         ENVIRONMENT "MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py")
 endforeach()
+add_executable(test_extension_fault_modes test_extension_fault_modes.cpp)
+target_include_directories(test_extension_fault_modes PRIVATE ../src)
+target_link_libraries(test_extension_fault_modes PRIVATE testlib::runtime Qt6::Core Qt6::Sql Qt6::Network Qt6::Test)
+target_compile_features(test_extension_fault_modes PRIVATE cxx_std_26)
+add_dependencies(test_extension_fault_modes muzaiten muzaiten-runtime)
+add_test(NAME test_extension_fault_modes COMMAND test_extension_fault_modes)
+set_tests_properties(test_extension_fault_modes PROPERTIES
+    TIMEOUT 90
+    ENVIRONMENT "MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py;MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>;MUZAITEN_RUNTIME_BINARY=${PROJECT_BINARY_DIR}/muzaiten-runtime")
 add_executable(test_extension_activation_check test_extension_activation_check.cpp)
 target_include_directories(test_extension_activation_check PRIVATE ../src)
 target_link_libraries(test_extension_activation_check PRIVATE testlib::runtime Qt6::Core Qt6::Sql Qt6::Network Qt6::Test)
