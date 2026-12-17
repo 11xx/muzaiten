@@ -289,6 +289,23 @@ public:
         QUuid reportScope = QUuid::createUuid();
         qint64 retryAt = 0, idleSince = 0, lastSent = 0, lastAck = 0, ackWanted = 0;
         int pendingWrites = 0, workWrites = 0;
+        struct PendingReportAppend {
+            QJsonObject data;
+        };
+        QVector<PendingReportAppend> pendingReportAppends;
+        bool reportAppendInFlight = false;
+        bool reportAppendRetrying = false;
+        bool shutdownReportAppendFailed = false;
+        int reportAppendFailures = 0;
+        qint64 nextReportAppendRetryMs = 0;
+        int totalPendingWrites() const
+        {
+            return pendingWrites + static_cast<int>(pendingReportAppends.size());
+        }
+        bool hasDrainableReportAppends() const
+        {
+            return !pendingReportAppends.isEmpty() && !shutdownReportAppendFailed;
+        }
         quint64 generation = 0, deliveryEpoch = 0;
         QVector<qint64> crashes;
         QHash<qint64, QString> delivered;
@@ -1485,6 +1502,16 @@ public:
             if (done) done(false, std::move(problem));
             return;
         }
+        if (!done) {
+            entry->pendingReportAppends.append({std::move(data)});
+            if (!shuttingDown) entry->shutdownReportAppendFailed = false;
+            syncMaintenanceTimer();
+            if (!entry->reportAppendInFlight
+                && (!entry->reportAppendRetrying || monotonicNow() >= entry->nextReportAppendRetryMs)) {
+                dispatchNextReportAppend(ref->extensionId);
+            }
+            return;
+        }
         ++entry->pendingWrites;
         // A failed prospective start has no played event to preserve. The ordinary
         // end-of-stream start still needs its own successful outbox commit.
@@ -1506,7 +1533,7 @@ public:
                 } else if (!prospective) {
                     storageFailure(appendError);
                 }
-                if (shutdownDraining) checkShutdown();
+                if (shuttingDown) checkShutdown();
                 if (done) {
                     if (ok && (!storageHealthy || shuttingDown)) {
                         // The start committed but the admission was superseded.
@@ -1517,6 +1544,93 @@ public:
                     }
                 }
             });
+    }
+    void dispatchNextReportAppend(const QString &id)
+    {
+        auto *entry = find(id);
+        if (!entry || !initialized || outboxClosing || outboxClosed
+            || entry->reportAppendInFlight || entry->pendingReportAppends.isEmpty())
+            return;
+        if (shuttingDown && entry->shutdownReportAppendFailed)
+            return;
+        entry->reportAppendInFlight = true;
+        const QJsonObject data = entry->pendingReportAppends.front().data;
+        outbox.append(id, data, [this, id](bool ok, QString appendError) mutable {
+            auto *current = find(id);
+            if (!current) {
+                if (shuttingDown) checkShutdown();
+                return;
+            }
+            current->reportAppendInFlight = false;
+            if (ok) {
+                if (!current->pendingReportAppends.isEmpty())
+                    current->pendingReportAppends.removeFirst();
+                const bool wasRetrying = current->reportAppendRetrying;
+                current->reportAppendFailures = 0;
+                current->nextReportAppendRetryMs = 0;
+                ++current->manifest.status.outboxBacklog;
+                if (current->manifest.status.oldestUnackedMs == 0)
+                    current->manifest.status.oldestUnackedMs = now();
+                if (!current->pendingReportAppends.isEmpty()) {
+                    dispatchNextReportAppend(id);
+                    if (!shuttingDown && storageHealthy) {
+                        refresh();
+                        deliver(id);
+                    }
+                } else {
+                    current->reportAppendRetrying = false;
+                    if (wasRetrying && !storageHealthy) {
+                        recoverStorageHealth();
+                    } else {
+                        if (!shuttingDown) refresh();
+                        if (shutdownDraining || !shuttingDown) deliver(id);
+                    }
+                }
+                syncMaintenanceTimer();
+            } else {
+                const bool firstFailure = !current->reportAppendRetrying;
+                current->reportAppendRetrying = true;
+                ++current->reportAppendFailures;
+                const qint64 baseMs = std::max<qint64>(1, timing.maintenanceMs);
+                const int shift = std::min(current->reportAppendFailures - 1, 4);
+                const qint64 delayMs = std::min<qint64>(baseMs << shift, std::max<qint64>(baseMs, 15000));
+                current->nextReportAppendRetryMs = monotonicNow() + delayMs;
+                if (shuttingDown) {
+                    current->shutdownReportAppendFailed = true;
+                    shutdownStorageClean = false;
+                }
+                if (storageHealthy || firstFailure || storageError != appendError)
+                    storageFailure(appendError);
+                syncMaintenanceTimer();
+            }
+            if (shuttingDown) checkShutdown();
+        });
+    }
+    void recoverStorageHealth()
+    {
+        if (!initialized || outboxClosing || outboxClosed || storageHealthy) return;
+        if (shuttingDown && !shutdownDraining) return;
+        if (std::ranges::any_of(entries, [](const auto &kv) { return kv.second.reportAppendRetrying; })) return;
+        const QString previousError = std::exchange(storageError, {});
+        if (error == previousError) error.clear();
+        for (auto &[id, entry] : entries) {
+            if (entry.manifest.status.lastError == previousError)
+                entry.manifest.status.lastError.clear();
+        }
+        storageHealthy = true;
+        if (!shuttingDown) {
+            emit q->extensionsChanged();
+            refresh();
+            scheduleCredentialCleanup();
+        }
+        for (auto &[id, entry] : entries) {
+            if (entry.ackWanted > entry.lastAck && !entry.ackWriting
+                && entry.process && entry.process->ready()) {
+                writeAck(id, entry.generation);
+            } else if (shutdownDraining || !shuttingDown) {
+                deliver(id);
+            }
+        }
     }
     bool registerLease(const MediaLease &lease)
     {
@@ -4615,6 +4729,7 @@ public:
         if (shuttingDown) return false;
         for (const auto &[id, entry] : entries) {
             if (!entry.pendingScoped.isEmpty()) return true;
+            if (!entry.pendingReportAppends.isEmpty()) return true;
             if (reportWork(entry) || (entry.process && (entry.process->running()
                 || entry.manifest.status.state == ExtensionStatus::State::Starting))) return true;
         }
@@ -4662,6 +4777,11 @@ public:
                 entry.backlogNotice = true;
                 emit q->notice(QStringLiteral("An extension has reports pending for more than 24 hours"), 12000);
             }
+            if (initialized && !outboxClosing && !outboxClosed
+                && !entry.pendingReportAppends.isEmpty() && !entry.reportAppendInFlight
+                && scopedNowMs >= entry.nextReportAppendRetryMs) {
+                dispatchNextReportAppend(id);
+            }
             const bool work = reportWork(entry);
             if (work && eligible(entry) && !entry.managingReports) {
                 const auto *row = currentConnection(entry);
@@ -4670,7 +4790,7 @@ public:
             }
             if (entry.process && entry.process->ready() && entry.process->idle() && !work
                 && !entry.opening && !entry.managingReports
-                && entry.pendingWrites == 0 && entry.delivered.isEmpty() && entry.leases.isEmpty()
+                && entry.totalPendingWrites() == 0 && entry.delivered.isEmpty() && entry.leases.isEmpty()
                 && entry.pendingScoped.isEmpty() && !entry.libraryRead
                 && (!entry.signIn || !entry.signIn->active())
                 && std::ranges::none_of(catalogueRoutes, [&](const auto &route) {
@@ -4715,7 +4835,9 @@ public:
         if (shutdownDraining) {
             bool drainBusy = false;
             for (const auto &[id, entry] : entries) {
-                if (entry.pendingWrites > 0 || entry.ackWriting || entry.fetching) drainBusy = true;
+                if (entry.pendingWrites > 0 || entry.reportAppendInFlight
+                    || entry.hasDrainableReportAppends()
+                    || entry.ackWriting || entry.fetching) drainBusy = true;
                 if (entry.process && entry.process->running()) {
                     if (!entry.delivered.isEmpty() || !entry.process->idle()) drainBusy = true;
                     if (reportWork(entry)
@@ -4731,7 +4853,11 @@ public:
                 return;
             }
         }
-        if (!outboxClosing && (correlationsDrained || now() >= shutdownDeadline)) {
+        const bool reportWritesDrained = std::ranges::none_of(entries, [](const auto &kv) {
+            const auto &entry = kv.second;
+            return entry.pendingWrites > 0 || entry.reportAppendInFlight || entry.hasDrainableReportAppends();
+        });
+        if (!outboxClosing && ((correlationsDrained && reportWritesDrained) || now() >= shutdownDeadline)) {
             outboxClosing = true;
             outbox.shutdown([this] { outboxClosed = true; storageHealthy = false; checkShutdown(); });
         }
@@ -4839,7 +4965,7 @@ QVector<ExtensionStatus> ExtensionHost::extensionStatuses(const QString &filter,
             if (!entry.accountErrors.isEmpty()) status.lastError = entry.accountErrors.first();
         }
         status.cleanupError = entry.cleanupError;
-        status.outboxBacklog += entry.pendingWrites;
+        status.outboxBacklog += entry.totalPendingWrites();
         status.diagnosticCount = static_cast<int>(entry.diagnostics->entries().size());
         status.signInAvailable = hasSignInSlot && d->signInAvailable(entry) && (!entry.signIn || !entry.signIn->active());
         status.currentFingerprint = entry.manifest.fingerprint;
@@ -5143,7 +5269,7 @@ bool ExtensionHost::setEnabledForFingerprint(const QString &id, bool enabled, bo
     if (!entry || d->shuttingDown) { d->error = QStringLiteral("Extension is unavailable"); return false; }
     if (!d->initialized || !d->backlogsLoaded) { d->error = QStringLiteral("Extension report storage is not ready"); return false; }
     if (entry->updating || entry->checkingLaunch) { d->error = QStringLiteral("An extension update is in progress"); return false; }
-    if (!enabled && (entry->manifest.status.outboxBacklog > 0 || entry->pendingWrites > 0 || !entry->delivered.isEmpty()) && !acknowledgeBacklog) {
+    if (!enabled && (entry->manifest.status.outboxBacklog > 0 || entry->totalPendingWrites() > 0 || !entry->delivered.isEmpty()) && !acknowledgeBacklog) {
         d->error = QStringLiteral("Disabling retains pending reports; acknowledge the backlog explicitly"); return false;
     }
     if (enabled) {
@@ -5266,7 +5392,7 @@ bool ExtensionHost::setEnabledForFingerprint(const QString &id, bool enabled, bo
                 entry->process->stop();
             }
         }
-        if (entry->manifest.status.outboxBacklog > 0 || entry->pendingWrites > 0)
+        if (entry->manifest.status.outboxBacklog > 0 || entry->totalPendingWrites() > 0)
             emit notice(QStringLiteral("Extension disabled; pending reports are retained"), 12000);
         emit extensionsChanged();
         d->tick();
@@ -5277,7 +5403,7 @@ bool ExtensionHost::setEnabledForFingerprint(const QString &id, bool enabled, bo
     entry->manifest.status.state = enabled ? ExtensionStatus::State::Stopped : ExtensionStatus::State::Disabled;
     if (!enabled && entry->process) entry->process->stop();
     if (entry->updating) { d->error = QStringLiteral("An extension update is in progress"); return false; }
-    if (!enabled && (entry->manifest.status.outboxBacklog > 0 || entry->pendingWrites > 0))
+    if (!enabled && (entry->manifest.status.outboxBacklog > 0 || entry->totalPendingWrites() > 0))
         emit notice(QStringLiteral("Extension disabled; pending reports are retained"), 12000);
     emit extensionsChanged();
     if (!deferStart) {
@@ -7815,10 +7941,23 @@ void ExtensionHost::shutdown(std::chrono::milliseconds budget, std::function<voi
             }
             if (entry.manifest.status.granted.contains(QStringLiteral("playback.report"))
                 && (Impl::reportWork(entry) || entry.pendingWrites > 0
+                    || entry.hasDrainableReportAppends()
                     || !entry.delivered.isEmpty() || entry.ackWriting)) {
                 hasPermittedDrain = true;
             }
         }
+    }
+
+    if (budgetMs > 0) {
+        for (auto &[id, entry] : d->entries) {
+            if (entry.hasDrainableReportAppends() && !entry.reportAppendInFlight) {
+                d->dispatchNextReportAppend(id);
+            }
+        }
+    } else if (std::ranges::any_of(d->entries, [](const auto &kv) {
+                   return !kv.second.pendingReportAppends.isEmpty();
+               })) {
+        d->shutdownStorageClean = false;
     }
 
     if (hasPermittedDrain) {
@@ -7859,7 +7998,7 @@ void ExtensionHost::manageReports(const QJsonObject &args, std::function<void(QJ
     const auto invalid = u"Reports changed or are unavailable. Review the reports again."_s;
     auto *entry = d->find(id);
     if (!entry || target.isEmpty() || !isStorageHealthy() || d->shuttingDown || entry->managingReports
-        || entry->opening || entry->removing || entry->updating || entry->pendingWrites)
+        || entry->opening || entry->removing || entry->updating || entry->totalPendingWrites())
         return done(failure(invalid));
     const auto match = std::ranges::find_if(entry->reports, [&](const auto &group) {
         return target == Impl::reportTarget(*entry, group);

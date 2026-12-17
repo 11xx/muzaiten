@@ -1,14 +1,26 @@
+#include "core/MediaRef.h"
+#include "db/SettingsMirror.h"
+#include "db/SettingsStore.h"
+#include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionOutbox.h"
+#include "player/MediaResolver.h"
+#include "player/PlaybackSessionEvent.h"
 
+#include <QCoreApplication>
 #include <QDateTime>
+#include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QUuid>
+#include <chrono>
 #include <memory>
+#include <optional>
 
 namespace {
 void awaitCallback(auto ready)
@@ -116,6 +128,165 @@ struct Connection {
     explicit Connection(const QString &path) { db.setDatabaseName(path); }
     ~Connection() { db.close(); db = {}; QSqlDatabase::removeDatabase(name); }
 };
+QString fixturePath()
+{
+    const QString override = qEnvironmentVariable("MUZAITEN_EXTENSION_FIXTURE");
+    return override.isEmpty()
+        ? QFileInfo(QDir(QCoreApplication::applicationDirPath())
+                        .filePath(QStringLiteral("../../tests/fixtures/extension_fixture.py"))).canonicalFilePath()
+        : override;
+}
+class HostFixture {
+public:
+    QTemporaryDir directory;
+    ExtensionHost::Paths paths;
+    ExtensionHost::Timing timing;
+    std::unique_ptr<SettingsStore> settings;
+    std::unique_ptr<ExtensionHost> host;
+    HostFixture()
+    {
+        timing.maintenanceMs = 25;
+        paths.manifestDirs = {directory.filePath(QStringLiteral("manifests"))};
+        paths.dataRoot = directory.filePath(QStringLiteral("data"));
+        paths.stateRoot = directory.filePath(QStringLiteral("state"));
+        paths.cacheRoot = directory.filePath(QStringLiteral("cache"));
+        paths.outboxPath = directory.filePath(QStringLiteral("extensions.sqlite"));
+        QDir().mkpath(paths.manifestDirs.first());
+        QDir().mkpath(directory.filePath(QStringLiteral("bin")));
+    }
+    ~HostFixture()
+    {
+        close();
+        if (settings && settings->mirror()) {
+            auto mirror = settings->mirror();
+            auto flushed = std::make_shared<std::optional<bool>>();
+            mirror->flush(QCoreApplication::instance(), [flushed](bool ok) { *flushed = ok; });
+            const bool flushedOk = QTest::qWaitFor([flushed] { return flushed->has_value(); }, 5000);
+            Q_UNUSED(flushedOk);
+            auto stopped = std::make_shared<bool>(false);
+            QObject::connect(mirror.get(), &SettingsMirror::stopped, QCoreApplication::instance(),
+                             [stopped] { *stopped = true; });
+            mirror->stop();
+            const bool stoppedOk = QTest::qWaitFor([stopped] { return *stopped; }, 5000);
+            Q_UNUSED(stoppedOk);
+        }
+        settings.reset();
+    }
+    QString executable(const QString &id) const
+    {
+        return directory.filePath(QStringLiteral("bin/") + id + QStringLiteral(".py"));
+    }
+    QString extensionState(const QString &id) const { return QDir(paths.stateRoot).filePath(id); }
+    bool add(const QString &id)
+    {
+        const QString source = fixturePath();
+        if (!QFileInfo(source).isExecutable()) return false;
+        if (!QFile::copy(source, executable(id))) return false;
+        if (!QFile::setPermissions(executable(id), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner))
+            return false;
+        const QJsonObject manifest{
+            {QStringLiteral("manifest_version"), 1},
+            {QStringLiteral("id"), id},
+            {QStringLiteral("name"), QStringLiteral("Offline fixture")},
+            {QStringLiteral("version"), QStringLiteral("1.0")},
+            {QStringLiteral("executable"), executable(id)},
+            {QStringLiteral("args"), QJsonArray{QStringLiteral("--id"), id}},
+            {QStringLiteral("protocol_versions"), QJsonArray{1}},
+            {QStringLiteral("requires_features"), QJsonArray{QStringLiteral("stream-transport")}},
+            {QStringLiteral("capabilities"), QJsonArray{QStringLiteral("actions"), QStringLiteral("media.resolve"),
+                                                        QStringLiteral("playback.report")}},
+            {QStringLiteral("actions"), QJsonArray{QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("fixture")},
+                {QStringLiteral("label"), QStringLiteral("Fixture")},
+                {QStringLiteral("placement"), QStringLiteral("extensions-menu")},
+                {QStringLiteral("input"), QStringLiteral("none")}}}}};
+        QFile file(QDir(paths.manifestDirs.first()).filePath(id + QStringLiteral(".extension.json")));
+        if (!file.open(QIODevice::WriteOnly)) return false;
+        const auto bytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
+        return file.write(bytes) == bytes.size();
+    }
+    bool start()
+    {
+        if (!settings) settings = std::make_unique<SettingsStore>(directory.filePath(QStringLiteral("settings.sqlite")));
+        if (!settings->isOpen()) return false;
+        host = std::make_unique<ExtensionHost>(paths, *settings, timing);
+        return QTest::qWaitFor([this] { return host->isStorageHealthy(); }, 5000);
+    }
+    std::optional<bool> close(std::chrono::milliseconds budget = std::chrono::milliseconds(2000))
+    {
+        if (!host) return true;
+        auto clean = std::make_shared<std::optional<bool>>();
+        host->shutdown(budget, [clean](bool ok) { *clean = ok; });
+        if (!QTest::qWaitFor([clean] { return clean->has_value(); }, 5000)) return std::nullopt;
+        host.reset();
+        return *clean;
+    }
+    QVector<QJsonObject> acceptedEvents(const QString &id) const
+    {
+        QVector<QJsonObject> out;
+        const QString path = QDir(extensionState(id)).filePath(QStringLiteral("accepted.sqlite"));
+        if (!QFileInfo::exists(path)) return out;
+        Connection conn(path);
+        conn.db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=100"));
+        if (!conn.db.open()) return out;
+        QSqlQuery query(conn.db);
+        if (!query.exec(QStringLiteral("SELECT payload FROM accepted ORDER BY session, event_seq"))) return out;
+        while (query.next()) out.append(QJsonDocument::fromJson(query.value(0).toByteArray()).object());
+        return out;
+    }
+    QVector<qint64> receiptSequences(const QString &id) const
+    {
+        QVector<qint64> out;
+        const QString path = QDir(extensionState(id)).filePath(QStringLiteral("accepted.sqlite"));
+        if (!QFileInfo::exists(path)) return out;
+        Connection conn(path);
+        conn.db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=100"));
+        if (!conn.db.open()) return out;
+        QSqlQuery query(conn.db);
+        if (!query.exec(QStringLiteral("SELECT seq FROM receipts ORDER BY rowid"))) return out;
+        while (query.next()) out.append(query.value(0).toLongLong());
+        return out;
+    }
+    QVector<QPair<qint64, QJsonObject>> outboxEvents(const QString &id) const
+    {
+        QVector<QPair<qint64, QJsonObject>> out;
+        Connection conn(paths.outboxPath);
+        conn.db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=100"));
+        if (!conn.db.open()) return out;
+        QSqlQuery query(conn.db);
+        query.prepare(QStringLiteral("SELECT seq, payload FROM events WHERE extension_id=? ORDER BY seq"));
+        query.addBindValue(id);
+        if (!query.exec()) return out;
+        while (query.next())
+            out.append({query.value(0).toLongLong(), QJsonDocument::fromJson(query.value(1).toByteArray()).object()});
+        return out;
+    }
+    bool execOutbox(const QString &sql) const
+    {
+        Connection conn(paths.outboxPath);
+        conn.db.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=2000"));
+        if (!conn.db.open()) return false;
+        QSqlQuery query(conn.db);
+        return query.exec(sql);
+    }
+};
+PlaybackSessionEvent makePlaybackEvent(const QString &extensionId, const QString &sessionId, quint32 seq,
+                                       PlaybackSessionEvent::Kind kind, qint64 atMs,
+                                       qint64 positionMs, qint64 audibleMs,
+                                       PlaybackSessionEvent::EndReason reason = PlaybackSessionEvent::EndReason::None)
+{
+    PlaybackSessionEvent event;
+    event.sessionId = sessionId;
+    event.eventSeq = seq;
+    event.kind = kind;
+    event.trackPath = MediaRef{extensionId, QStringLiteral("fixture")}.toUri();
+    event.atMs = atMs;
+    event.positionMs = positionMs;
+    event.audibleMs = audibleMs;
+    event.endReason = reason;
+    event.reportContext = {{QStringLiteral("stream_id"), QStringLiteral("retry-correlation")}};
+    return event;
+}
 }
 
 class ExtensionOutboxTest final : public QObject {
@@ -134,6 +305,8 @@ private slots:
     void migrateFingerprintPreservesConnectionIdAndBumpsGeneration();
     void newerStoreIsRefusedWithoutChangingItsJournalMode();
     void reportDecisionsAreAtomicScopedAndDurable();
+    void failedNonStartAppendsAreRetriedInOrderAndRecover();
+    void unrecoveredEndedAppendKeepsSessionOpenForRestartRecovery();
 };
 
 void ExtensionOutboxTest::reportDecisionsAreAtomicScopedAndDurable()
@@ -775,6 +948,188 @@ void ExtensionOutboxTest::newerStoreIsRefusedWithoutChangingItsJournalMode()
     QSqlQuery sql(inspect.db);
     QVERIFY(sql.exec(QStringLiteral("PRAGMA journal_mode")) && sql.next());
     QCOMPARE(sql.value(0).toString(), QStringLiteral("delete"));
+}
+
+// Claim: a failed non-start outbox append (paused or ended) is retained in
+// order, retried before later events for the session, and delivered with its
+// real reason and audible_ms once storage recovers, without synthesizing a
+// recovered ended event on restart.
+void ExtensionOutboxTest::failedNonStartAppendsAreRetriedInOrderAndRecover()
+{
+    const QString id = QStringLiteral("example.retry");
+    const QString sessionId = QStringLiteral("retry-session-1");
+    HostFixture fx;
+    QVERIFY(fx.directory.isValid());
+    QVERIFY(fx.add(id));
+    QVERIFY(fx.start());
+    QVERIFY(fx.host->setEnabled(id, true));
+
+    const qint64 baseMs = QDateTime::currentMSecsSinceEpoch();
+    auto admitted = std::make_shared<std::optional<bool>>();
+    fx.host->resolver().admitPlayback(
+        makePlaybackEvent(id, sessionId, 1, PlaybackSessionEvent::Kind::Started, baseMs, 0, 0),
+        [admitted](bool ok, QString) { *admitted = ok; });
+    QVERIFY(QTest::qWaitFor([admitted] { return admitted->has_value(); }, 5000));
+    QVERIFY(admitted->value());
+    QVERIFY(QTest::qWaitFor([&] { return fx.acceptedEvents(id).size() == 1; }, 5000));
+    QVERIFY(QTest::qWaitFor([&] {
+        for (const auto &status : fx.host->extensions())
+            if (status.id == id) return status.outboxBacklog == 0;
+        return false;
+    }, 5000));
+
+    // Inject an append failure on paused events. Later events for the same
+    // session must queue behind paused and never commit ahead of it.
+    QVERIFY(fx.execOutbox(QStringLiteral(
+        "CREATE TRIGGER fail_paused BEFORE INSERT ON events "
+        "WHEN json_extract(NEW.payload,'$.kind')='paused' "
+        "BEGIN SELECT RAISE(ABORT,'injected paused fault'); END")));
+
+    fx.host->recordSessionEvent(
+        makePlaybackEvent(id, sessionId, 2, PlaybackSessionEvent::Kind::Paused, baseMs + 1000, 5000, 5000));
+    QVERIFY(QTest::qWaitFor([&] { return !fx.host->isStorageHealthy(); }, 5000));
+    QVERIFY(!fx.host->canAdmitReportablePlayback(id));
+
+    fx.host->recordSessionEvent(
+        makePlaybackEvent(id, sessionId, 3, PlaybackSessionEvent::Kind::Resumed, baseMs + 2000, 5000, 5000));
+    fx.host->recordSessionEvent(
+        makePlaybackEvent(id, sessionId, 4, PlaybackSessionEvent::Kind::Progress, baseMs + 6000, 9000, 9000));
+    QTest::qWait(80);
+    QCOMPARE(fx.outboxEvents(id).size(), 1);
+    QVERIFY(!fx.host->isStorageHealthy());
+
+    // Recover paused writes while injecting a failure on ended writes.
+    QVERIFY(fx.execOutbox(QStringLiteral("DROP TRIGGER fail_paused")));
+    QVERIFY(fx.execOutbox(QStringLiteral(
+        "CREATE TRIGGER fail_ended BEFORE INSERT ON events "
+        "WHEN json_extract(NEW.payload,'$.kind')='ended' "
+        "BEGIN SELECT RAISE(ABORT,'injected ended fault'); END")));
+
+    fx.host->recordSessionEvent(makePlaybackEvent(
+        id, sessionId, 5, PlaybackSessionEvent::Kind::Ended, baseMs + 10000, 15000, 14321,
+        PlaybackSessionEvent::EndReason::Natural));
+
+    QVERIFY(QTest::qWaitFor([&] { return fx.outboxEvents(id).size() == 4; }, 5000));
+    QTest::qWait(80);
+    QCOMPARE(fx.outboxEvents(id).size(), 4);
+    QVERIFY(!fx.host->isStorageHealthy());
+    {
+        Connection inspect(fx.paths.outboxPath);
+        QVERIFY(inspect.db.open());
+        QSqlQuery query(inspect.db);
+        QVERIFY(query.exec(QStringLiteral("SELECT event_seq, ended FROM sessions WHERE session='retry-session-1'"))
+                && query.next());
+        QCOMPARE(query.value(0).toInt(), 4);
+        QCOMPARE(query.value(1).toInt(), 0);
+    }
+
+    // Recover storage completely; the retained ended event must commit and
+    // every event must deliver to the helper in exact order.
+    QVERIFY(fx.execOutbox(QStringLiteral("DROP TRIGGER fail_ended")));
+    QVERIFY(QTest::qWaitFor([&] { return fx.host->isStorageHealthy(); }, 5000));
+    QVERIFY(fx.host->canAdmitReportablePlayback(id));
+    QVERIFY(QTest::qWaitFor([&] { return fx.acceptedEvents(id).size() == 5; }, 5000));
+    QVERIFY(QTest::qWaitFor([&] {
+        for (const auto &status : fx.host->extensions())
+            if (status.id == id) return status.outboxBacklog == 0;
+        return false;
+    }, 5000));
+
+    const auto stored = fx.outboxEvents(id);
+    QCOMPARE(stored.size(), 5);
+    const QStringList expectedKinds{
+        QStringLiteral("started"), QStringLiteral("paused"), QStringLiteral("resumed"),
+        QStringLiteral("progress"), QStringLiteral("ended")};
+    QVector<qint64> expectedSeqs;
+    for (int i = 0; i < 5; ++i) {
+        expectedSeqs.append(stored[i].first);
+        QCOMPARE(stored[i].second.value(QStringLiteral("event_seq")).toInt(), i + 1);
+        QCOMPARE(stored[i].second.value(QStringLiteral("kind")).toString(), expectedKinds[i]);
+    }
+    const auto accepted = fx.acceptedEvents(id);
+    QCOMPARE(accepted.size(), 5);
+    for (int i = 0; i < 5; ++i) {
+        QCOMPARE(accepted[i].value(QStringLiteral("event_seq")).toInt(), i + 1);
+        QCOMPARE(accepted[i].value(QStringLiteral("kind")).toString(), expectedKinds[i]);
+    }
+    QCOMPARE(fx.receiptSequences(id), expectedSeqs);
+    const auto &terminal = accepted.last();
+    QCOMPARE(terminal.value(QStringLiteral("reason")).toString(), QStringLiteral("natural"));
+    QCOMPARE(terminal.value(QStringLiteral("audible_ms")).toInteger(), qint64(14321));
+    QCOMPARE(terminal.value(QStringLiteral("position_ms")).toInteger(), qint64(15000));
+    QVERIFY(!terminal.value(QStringLiteral("recovered")).toBool());
+
+    const auto clean = fx.close();
+    QVERIFY(clean.has_value() && *clean);
+
+    // Reopening the outbox must not synthesize a recovered ended event because
+    // the real terminal event committed and closed the session row.
+    Box reopened(fx.paths.outboxPath);
+    QVERIFY(reopened.initialize()->ok);
+    QVERIFY(reopened.pending(id)->events.isEmpty());
+    QCOMPARE(fx.outboxEvents(id).size(), 5);
+}
+
+// Claim: when storage stays failed through shutdown and a terminal ended event
+// cannot be committed, the session remains open so restart recovery reports
+// the last durably checkpointed state.
+void ExtensionOutboxTest::unrecoveredEndedAppendKeepsSessionOpenForRestartRecovery()
+{
+    const QString id = QStringLiteral("example.unrecovered");
+    const QString sessionId = QStringLiteral("unrecovered-session-1");
+    HostFixture fx;
+    QVERIFY(fx.directory.isValid());
+    QVERIFY(fx.add(id));
+    QVERIFY(fx.start());
+    QVERIFY(fx.host->setEnabled(id, true));
+
+    const qint64 baseMs = QDateTime::currentMSecsSinceEpoch();
+    auto admitted = std::make_shared<std::optional<bool>>();
+    fx.host->resolver().admitPlayback(
+        makePlaybackEvent(id, sessionId, 1, PlaybackSessionEvent::Kind::Started, baseMs, 0, 0),
+        [admitted](bool ok, QString) { *admitted = ok; });
+    QVERIFY(QTest::qWaitFor([admitted] { return admitted->has_value() && admitted->value(); }, 5000));
+    fx.host->recordSessionEvent(
+        makePlaybackEvent(id, sessionId, 2, PlaybackSessionEvent::Kind::Progress, baseMs + 5000, 7777, 7777));
+    QVERIFY(QTest::qWaitFor([&] { return fx.acceptedEvents(id).size() == 2; }, 5000));
+
+    QVERIFY(fx.execOutbox(QStringLiteral(
+        "CREATE TRIGGER fail_ended BEFORE INSERT ON events "
+        "WHEN json_extract(NEW.payload,'$.kind')='ended' "
+        "BEGIN SELECT RAISE(ABORT,'persistent ended fault'); END")));
+
+    fx.host->recordSessionEvent(makePlaybackEvent(
+        id, sessionId, 3, PlaybackSessionEvent::Kind::Ended, baseMs + 10000, 12000, 12000,
+        PlaybackSessionEvent::EndReason::Natural));
+    QVERIFY(QTest::qWaitFor([&] { return !fx.host->isStorageHealthy(); }, 5000));
+    QVERIFY(!fx.host->canAdmitReportablePlayback(id));
+
+    const auto clean = fx.close(std::chrono::milliseconds(1000));
+    QVERIFY(clean.has_value());
+    QVERIFY(!*clean);
+
+    QVERIFY(fx.execOutbox(QStringLiteral("DROP TRIGGER fail_ended")));
+    {
+        Connection inspect(fx.paths.outboxPath);
+        QVERIFY(inspect.db.open());
+        QSqlQuery query(inspect.db);
+        QVERIFY(query.exec(QStringLiteral("SELECT event_seq, ended FROM sessions WHERE session='unrecovered-session-1'"))
+                && query.next());
+        QCOMPARE(query.value(0).toInt(), 2);
+        QCOMPARE(query.value(1).toInt(), 0);
+    }
+
+    Box recovered(fx.paths.outboxPath);
+    QVERIFY(recovered.initialize()->ok);
+    const auto pending = recovered.pending(id);
+    QVERIFY(pending->error.isEmpty());
+    QCOMPARE(pending->events.size(), 1);
+    const auto &terminal = pending->events.first().data;
+    QCOMPARE(terminal.value(QStringLiteral("event_seq")).toInt(), 3);
+    QCOMPARE(terminal.value(QStringLiteral("kind")).toString(), QStringLiteral("ended"));
+    QCOMPARE(terminal.value(QStringLiteral("reason")).toString(), QStringLiteral("interrupted"));
+    QVERIFY(terminal.value(QStringLiteral("recovered")).toBool());
+    QCOMPARE(terminal.value(QStringLiteral("audible_ms")).toInteger(), qint64(7777));
 }
 
 QTEST_GUILESS_MAIN(ExtensionOutboxTest)
