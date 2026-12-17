@@ -3708,7 +3708,7 @@ void GStreamerPlaybackBackend::queueGaplessAdvanceFromSink()
     }, Qt::QueuedConnection);
 }
 
-void GStreamerPlaybackBackend::commitGaplessAdvance(quint64 generation)
+void GStreamerPlaybackBackend::commitGaplessAdvance(quint64 generation, qint64 initialPositionMs)
 {
     {
         QMutexLocker locker(&m_mutex);
@@ -3721,13 +3721,23 @@ void GStreamerPlaybackBackend::commitGaplessAdvance(quint64 generation)
     }
     m_serviceSource = false;
     m_serviceProgress.invalidate();
-    ++m_sourceRevision;
+    const quint64 revision = ++m_sourceRevision;
 
-    // Publish a clean per-track timeline before PlayerCore presents the new row.
-    // The next poll refines the position from the sink clock, normally within
-    // 100 ms, without ever inheriting the outgoing track's tail.
-    resetTimeline(0, m_durationMs);
+    // Reset m_positionMs before announcing the successor so synchronous
+    // observers of preparedTrackStarted() see position 0, then emit
+    // positionChanged() afterwards so the outgoing session never observes the
+    // successor's timeline as a backward seek.
+    const qint64 previousPosition = std::exchange(m_positionMs, 0);
     emit preparedTrackStarted();
+    if (revision != m_sourceRevision) {
+        return;
+    }
+    if (initialPositionMs > 0 && m_positionMs == 0 && !m_seekInFlight && m_pendingSeekMs < 0 && !m_softPaused) {
+        m_positionMs = initialPositionMs;
+    }
+    if (previousPosition != m_positionMs) {
+        emit positionChanged(m_positionMs);
+    }
 
     // Duration was held while the handoff was pending. Publish the successor's
     // length in the same event-loop turn as the queue advance.
@@ -3742,7 +3752,7 @@ void GStreamerPlaybackBackend::commitGaplessAdvance(quint64 generation)
     }
 }
 
-void GStreamerPlaybackBackend::commitSinkStartedGaplessAdvanceIfNeeded()
+bool GStreamerPlaybackBackend::commitSinkStartedGaplessAdvanceIfNeeded()
 {
     quint64 generation = 0;
     {
@@ -3753,7 +3763,9 @@ void GStreamerPlaybackBackend::commitSinkStartedGaplessAdvanceIfNeeded()
     }
     if (generation != 0) {
         commitGaplessAdvance(generation);
+        return true;
     }
+    return false;
 }
 
 void GStreamerPlaybackBackend::invalidateGaplessAdvanceLocked()
@@ -3811,6 +3823,10 @@ void GStreamerPlaybackBackend::pollPosition()
         if (route && route->session == m_hostSession && !route->atSink.load()) return;
     }
 
+    if (commitSinkStartedGaplessAdvanceIfNeeded()) {
+        return;
+    }
+
     // Between about-to-finish and the audible switch the pipeline can already
     // answer duration queries with the queued next track's length while
     // position still reads the outgoing track's tail — publishing that mix
@@ -3834,13 +3850,36 @@ void GStreamerPlaybackBackend::pollPosition()
     gint64 position = GST_CLOCK_TIME_NONE;
     gint64 duration = GST_CLOCK_TIME_NONE;
     const qint64 previousPositionMs = m_positionMs;
-    GstElement *const positionTarget = (serviceClaimed && m_audioSink != nullptr) ? m_audioSink : m_playbin;
-    if (gst_element_query_position(positionTarget, GST_FORMAT_TIME, &position)) {
-        const qint64 positionMs = clockTimeToMs(position);
-        if (positionMs != m_positionMs && (!serviceClaimed || positionMs > m_positionMs)) {
-            m_positionMs = positionMs;
-            emit positionChanged(m_positionMs);
+    GstElement *const positionTarget = (handoffPending && m_audioSink != nullptr) ? m_audioSink : m_playbin;
+    std::optional<qint64> queriedPositionMs;
+    if (gst_element_query_position(positionTarget, GST_FORMAT_TIME, &position)
+        || (!serviceClaimed && positionTarget != m_playbin
+            && gst_element_query_position(m_playbin, GST_FORMAT_TIME, &position))) {
+        queriedPositionMs = clockTimeToMs(position);
+    }
+
+    quint64 fallbackGeneration = 0;
+    if (queriedPositionMs.has_value() && m_audioSinkProbeId == 0 && handoffPending && m_state == State::Playing) {
+        const bool positionReset = (*queriedPositionMs + 1000 < previousPositionMs)
+            || (*queriedPositionMs <= 2000 && previousPositionMs > *queriedPositionMs + 250);
+        if (positionReset) {
+            QMutexLocker locker(&m_mutex);
+            if (m_gaplessAdvancePending) {
+                fallbackGeneration = m_gaplessGeneration;
+            }
         }
+    }
+    if (fallbackGeneration != 0) {
+        commitGaplessAdvance(fallbackGeneration, *queriedPositionMs);
+        pumpReadAhead(m_positionMs);
+        return;
+    }
+
+    if (queriedPositionMs.has_value()
+        && *queriedPositionMs != m_positionMs
+        && (!handoffPending || *queriedPositionMs > m_positionMs)) {
+        m_positionMs = *queriedPositionMs;
+        emit positionChanged(m_positionMs);
     }
     if (!handoffPending && gst_element_query_duration(m_playbin, GST_FORMAT_TIME, &duration)) {
         const qint64 durationMs = clockTimeToMs(duration);
@@ -3863,20 +3902,6 @@ void GStreamerPlaybackBackend::pollPosition()
                 session->observeDecoderProgress(m_positionMs);
             }
         }
-    }
-
-    quint64 fallbackGeneration = 0;
-    if (m_audioSinkProbeId == 0 && handoffPending && m_state == State::Playing) {
-        const bool positionReset = m_positionMs + 1000 < previousPositionMs;
-        if (m_positionMs <= 2000 || positionReset) {
-            QMutexLocker locker(&m_mutex);
-            if (m_gaplessAdvancePending) {
-                fallbackGeneration = m_gaplessGeneration;
-            }
-        }
-    }
-    if (fallbackGeneration != 0) {
-        commitGaplessAdvance(fallbackGeneration);
     }
 
     // Slide the read-ahead window forward to track the playhead.

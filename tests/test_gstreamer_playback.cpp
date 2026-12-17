@@ -2286,6 +2286,232 @@ private slots:
             }
         }
     }
+
+    void nonServiceGaplessBoundaryNeverEmitsSpuriousSeek()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+
+        const QString extWavPath = dir.filePath(QStringLiteral("ext-first.wav"));
+        const QString localFirstPath = dir.filePath(QStringLiteral("local-first.wav"));
+        const QString localSecondPath = dir.filePath(QStringLiteral("local-second.wav"));
+        const QString seekFirstPath = dir.filePath(QStringLiteral("seek-first.wav"));
+        const QString seekSecondPath = dir.filePath(QStringLiteral("seek-second.wav"));
+        QVERIFY(writeToneWav(extWavPath, 440.0, 2600));
+        QVERIFY(writeToneWav(localFirstPath, 440.0, 2600));
+        QVERIFY(writeToneWav(localSecondPath, 660.0, 1500));
+        QVERIFY(writeToneWav(seekFirstPath, 440.0, 3200));
+        QVERIFY(writeToneWav(seekSecondPath, 660.0, 2600));
+
+        QFile extWavFile(extWavPath);
+        QVERIFY(extWavFile.open(QIODevice::ReadOnly));
+        const QByteArray extWav = extWavFile.readAll();
+
+        const auto eventsFor = [](const QVector<PlaybackSessionEvent> &all, const QString &trackPath) {
+            QVector<PlaybackSessionEvent> filtered;
+            for (const auto &ev : all) {
+                if (ev.trackPath == trackPath) filtered.push_back(ev);
+            }
+            return filtered;
+        };
+        const auto countKind = [](const QVector<PlaybackSessionEvent> &evs, PlaybackSessionEvent::Kind kind) {
+            int count = 0;
+            for (const auto &ev : evs) {
+                if (ev.kind == kind) ++count;
+            }
+            return count;
+        };
+
+        // 1. Extension-to-local gapless pair through the sink-pad probe path:
+        //    outgoing sees started, zero seeked, then ended(natural) at its real tail.
+        {
+            QTcpServer server;
+            QVERIFY(server.listen(QHostAddress::LocalHost));
+            connect(&server, &QTcpServer::newConnection, &server, [&] {
+                auto *socket = server.nextPendingConnection();
+                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+                connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                    if (!socket->peek(4096).contains("\r\n\r\n")) return;
+                    socket->readAll();
+                    socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
+                                  + QByteArray::number(extWav.size()) + "\r\nConnection: close\r\n\r\n" + extWav);
+                    socket->disconnectFromHost();
+                });
+            });
+
+            struct LoopbackResolver final : MediaResolver {
+                quint16 port = 0;
+                int resolutions = 0;
+                Async::RequestId resolve(const Track &track, ResolvePurpose, Done done) override
+                {
+                    const auto id = static_cast<Async::RequestId>(++resolutions);
+                    PlayableSource source;
+                    source.url = QUrl(QStringLiteral("http://127.0.0.1:%1/ext-first").arg(port));
+                    source.deliveryKind = QStringLiteral("loopback-gateway");
+                    source.extensionId = QStringLiteral("example.gapless");
+                    source.expiresAtMs = QDateTime::currentMSecsSinceEpoch() + 60000;
+                    source.representation.mode = StreamRepresentation::Mode::Sequential;
+                    source.lease = {source.extensionId, QStringLiteral("lease-%1").arg(id),
+                                    track.queueOccurrenceId, {}, 0, 1, source.expiresAtMs};
+                    done({id, 0, Async::Status::Ok, source, {}});
+                    return id;
+                }
+                void cancel(Async::RequestId) override {}
+            } resolver;
+            resolver.port = server.serverPort();
+
+            auto *backend = new GStreamerPlaybackBackend;
+            PlayerCore player(backend);
+            player.setMediaResolver(&resolver);
+            QVector<PlaybackSessionEvent> events;
+            connect(&player, &PlayerCore::playbackSessionEvent, this,
+                    [&](const PlaybackSessionEvent &ev) { events.push_back(ev); });
+            QSignalSpy advanced(backend, &PlaybackBackend::preparedTrackStarted);
+            QSignalSpy errors(backend, &PlaybackBackend::errorOccurred);
+            qint64 positionAtAdvance = -1;
+            connect(backend, &PlaybackBackend::preparedTrackStarted, this,
+                    [&]() { positionAtAdvance = backend->position(); });
+
+            Track first;
+            first.path = MediaRef{QStringLiteral("example.gapless"), QStringLiteral("first")}.toUri();
+            first.title = QStringLiteral("ext-first");
+            Track second;
+            second.path = localSecondPath;
+            second.title = QStringLiteral("local-second");
+            player.resetQueue({first, second});
+            player.playAt(0);
+
+            QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing
+                                         && backend->position() >= 200,
+                                     5000);
+            QVERIFY(backend->m_audioSinkProbeId != 0);
+            QTRY_COMPARE_WITH_TIMEOUT(advanced.count(), 1, 6000);
+            QTRY_COMPARE_WITH_TIMEOUT(backend->state(), PlaybackBackend::State::Stopped, 5000);
+            QCOMPARE(errors.count(), 0);
+            QCOMPARE(positionAtAdvance, 0);
+
+            const auto outgoing = eventsFor(events, first.path);
+            QVERIFY2(outgoing.size() >= 2, "outgoing extension session must emit started and ended");
+            QCOMPARE(outgoing.first().kind, PlaybackSessionEvent::Kind::Started);
+            QCOMPARE(countKind(outgoing, PlaybackSessionEvent::Kind::Seeked), 0);
+            QCOMPARE(outgoing.last().kind, PlaybackSessionEvent::Kind::Ended);
+            QCOMPARE(outgoing.last().endReason, PlaybackSessionEvent::EndReason::Natural);
+            QVERIFY2(outgoing.last().positionMs > 0, "outgoing ended(natural) must keep its tail position");
+
+            const auto successor = eventsFor(events, second.path);
+            QVERIFY2(successor.size() >= 2, "successor local session must emit started and ended");
+            QCOMPARE(successor.first().kind, PlaybackSessionEvent::Kind::Started);
+            QCOMPARE(successor.first().gaplessFrom, outgoing.first().sessionId);
+            QCOMPARE(countKind(successor, PlaybackSessionEvent::Kind::Seeked), 0);
+            QCOMPARE(successor.last().kind, PlaybackSessionEvent::Kind::Ended);
+            QCOMPARE(successor.last().endReason, PlaybackSessionEvent::EndReason::Natural);
+        }
+
+        // 2. Local-to-local gapless pair through the no-sink-probe fallback path
+        //    (m_audioSinkProbeId == 0): pollPosition detects the boundary without
+        //    emitting a spurious seeked to either session.
+        {
+            auto *backend = new GStreamerPlaybackBackend;
+            PlayerCore player(backend);
+            QVector<PlaybackSessionEvent> events;
+            connect(&player, &PlayerCore::playbackSessionEvent, this,
+                    [&](const PlaybackSessionEvent &ev) { events.push_back(ev); });
+            QSignalSpy advanced(backend, &PlaybackBackend::preparedTrackStarted);
+            QSignalSpy errors(backend, &PlaybackBackend::errorOccurred);
+            qint64 positionAtAdvance = -1;
+            connect(backend, &PlaybackBackend::preparedTrackStarted, this,
+                    [&]() { positionAtAdvance = backend->position(); });
+
+            Track first;
+            first.path = localFirstPath;
+            first.title = QStringLiteral("local-first");
+            Track second;
+            second.path = localSecondPath;
+            second.title = QStringLiteral("local-second");
+            player.resetQueue({first, second});
+            player.playAt(0);
+
+            QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing
+                                         && backend->position() >= 200,
+                                     5000);
+            backend->removeAudioSinkProbe();
+            QCOMPARE(backend->m_audioSinkProbeId, 0UL);
+            QVERIFY(!backend->m_gaplessStartQueued);
+
+            QTRY_COMPARE_WITH_TIMEOUT(advanced.count(), 1, 6000);
+            QTRY_COMPARE_WITH_TIMEOUT(backend->state(), PlaybackBackend::State::Stopped, 5000);
+            QCOMPARE(errors.count(), 0);
+            QCOMPARE(positionAtAdvance, 0);
+
+            const auto outgoing = eventsFor(events, first.path);
+            QVERIFY2(outgoing.size() >= 2, "outgoing fallback session must emit started and ended");
+            QCOMPARE(outgoing.first().kind, PlaybackSessionEvent::Kind::Started);
+            QCOMPARE(countKind(outgoing, PlaybackSessionEvent::Kind::Seeked), 0);
+            QCOMPARE(outgoing.last().kind, PlaybackSessionEvent::Kind::Ended);
+            QCOMPARE(outgoing.last().endReason, PlaybackSessionEvent::EndReason::Natural);
+            QVERIFY2(outgoing.last().positionMs > 0, "outgoing ended(natural) must keep its tail position");
+
+            const auto successor = eventsFor(events, second.path);
+            QVERIFY2(successor.size() >= 2, "successor fallback session must emit started and ended");
+            QCOMPARE(successor.first().kind, PlaybackSessionEvent::Kind::Started);
+            QCOMPARE(successor.first().gaplessFrom, outgoing.first().sessionId);
+            QCOMPARE(countKind(successor, PlaybackSessionEvent::Kind::Seeked), 0);
+            QCOMPARE(successor.last().kind, PlaybackSessionEvent::Kind::Ended);
+            QCOMPARE(successor.last().endReason, PlaybackSessionEvent::EndReason::Natural);
+        }
+
+        // 3. Genuine user seeks within 2 s of a gapless boundary (before the
+        //    boundary while the handoff is armed, and on the successor right
+        //    after the boundary) still report seeked without extra spurious seeks.
+        {
+            auto *backend = new GStreamerPlaybackBackend;
+            PlayerCore player(backend);
+            QVector<PlaybackSessionEvent> events;
+            connect(&player, &PlayerCore::playbackSessionEvent, this,
+                    [&](const PlaybackSessionEvent &ev) { events.push_back(ev); });
+            QSignalSpy needNext(backend, &PlaybackBackend::aboutToNeedNext);
+            QSignalSpy advanced(backend, &PlaybackBackend::preparedTrackStarted);
+            QSignalSpy errors(backend, &PlaybackBackend::errorOccurred);
+
+            Track first;
+            first.path = seekFirstPath;
+            first.title = QStringLiteral("seek-first");
+            Track second;
+            second.path = seekSecondPath;
+            second.title = QStringLiteral("seek-second");
+            player.resetQueue({first, second});
+            player.playAt(0);
+
+            // Wait until about-to-finish has armed the handoff and we are within
+            // 2 s of the 3200 ms boundary, then seek backward on the outgoing track.
+            QTRY_VERIFY_WITH_TIMEOUT(needNext.count() >= 1 && backend->position() >= 1400, 5000);
+            player.seekTo(1000);
+
+            QTRY_COMPARE_WITH_TIMEOUT(advanced.count(), 1, 7000);
+
+            // Within 2 s after the boundary, perform a real user seek on the successor.
+            QTRY_VERIFY_WITH_TIMEOUT(backend->position() >= 200 && backend->position() < 1800, 3000);
+            player.seekTo(1800);
+
+            QTRY_COMPARE_WITH_TIMEOUT(backend->state(), PlaybackBackend::State::Stopped, 5000);
+            QCOMPARE(errors.count(), 0);
+
+            const auto outgoing = eventsFor(events, first.path);
+            QVERIFY(outgoing.size() >= 3);
+            QCOMPARE(outgoing.first().kind, PlaybackSessionEvent::Kind::Started);
+            QCOMPARE(countKind(outgoing, PlaybackSessionEvent::Kind::Seeked), 1);
+            QCOMPARE(outgoing.last().kind, PlaybackSessionEvent::Kind::Ended);
+            QCOMPARE(outgoing.last().endReason, PlaybackSessionEvent::EndReason::Natural);
+
+            const auto successor = eventsFor(events, second.path);
+            QVERIFY(successor.size() >= 3);
+            QCOMPARE(successor.first().kind, PlaybackSessionEvent::Kind::Started);
+            QCOMPARE(successor.first().gaplessFrom, outgoing.first().sessionId);
+            QCOMPARE(countKind(successor, PlaybackSessionEvent::Kind::Seeked), 1);
+            QCOMPARE(successor.last().kind, PlaybackSessionEvent::Kind::Ended);
+            QCOMPARE(successor.last().endReason, PlaybackSessionEvent::EndReason::Natural);
+        }
+    }
 };
 
 QTEST_GUILESS_MAIN(GStreamerPlaybackTest)

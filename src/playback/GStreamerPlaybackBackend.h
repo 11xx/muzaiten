@@ -192,8 +192,8 @@ private:
     // upstream discovery messages, this event sits directly in front of the
     // first audible buffer.
     void queueGaplessAdvanceFromSink();
-    void commitGaplessAdvance(quint64 generation);
-    void commitSinkStartedGaplessAdvanceIfNeeded();
+    void commitGaplessAdvance(quint64 generation, qint64 initialPositionMs = 0);
+    bool commitSinkStartedGaplessAdvanceIfNeeded();
     void invalidateGaplessAdvanceLocked();
     void removeAudioSinkProbe();
     bool loadUri(const QString &uri, State targetState, qint64 positionMs = -1);
