@@ -401,6 +401,14 @@ void PlaybackSessionTracker::sample(qint64 positionMs)
             && m_gaplessPrevPositionMs > 2000 && positionMs >= m_gaplessPrevPositionMs - 1500) {
             return;
         }
+        // Keep the baseline window open across a synthetic 0 ms timeline reset
+        // emitted right after gapless(), until the successor's clock produces
+        // its first non-zero position sample.
+        if (positionMs == 0) {
+            m_lastPosition = 0;
+            m_event.positionMs = 0;
+            return;
+        }
         m_awaitingGaplessBaseline = false;
         m_lastPosition = positionMs;
         m_event.positionMs = positionMs;
