@@ -575,6 +575,7 @@ private slots:
     void coldStartQueuedRequestsKeepDeadlines();
     void mediaResolveParsesProvisionalArtworkFlag();
     void prospectiveGaplessStartWireMarkerAndSettlement();
+    void armedPreparedHandleRefreshesBeforeExpiryKeepsGapless();
 };
 
 void ExtensionLeasesReportingTest::initTestCase()
@@ -4770,6 +4771,496 @@ void ExtensionLeasesReportingTest::prospectiveGaplessStartWireMarkerAndSettlemen
             reopened.shutdown([shutDone] { *shutDone = true; });
             QVERIFY(QTest::qWaitFor([shutDone] { return *shutDone; }, 5000));
         }
+    }
+}
+
+void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeepsGapless()
+{
+    class HandoffBackend final : public PlaybackBackend {
+    public:
+        explicit HandoffBackend(QObject *parent = nullptr) : PlaybackBackend(parent) {}
+        void setProfile(const PlaybackProfile &) override {}
+        void setTimingAttempt(quint64 attempt) override { m_timingAttempt = attempt; }
+        void play(const QUrl &url) override
+        {
+            noteTransportRequest();
+            m_current = url;
+            m_hasSource = !url.isEmpty();
+            m_position = 0;
+            playUrls.append(url);
+            setState(State::Playing);
+            emit positionChanged(0);
+        }
+        void loadPaused(const QUrl &url) override
+        {
+            noteTransportRequest();
+            m_current = url;
+            m_hasSource = !url.isEmpty();
+            m_position = 0;
+            playUrls.append(url);
+            setState(State::Paused);
+        }
+        void prepareNext(const QUrl &url) override { m_prepared = url; }
+        void pause() override { if (m_hasSource) setState(State::Paused); }
+        void resume() override { if (m_hasSource) setState(State::Playing); }
+        void stop() override
+        {
+            noteTransportRequest();
+            m_hasSource = false;
+            m_current.clear();
+            m_prepared.clear();
+            m_position = 0;
+            m_armedGen = 0;
+            if (auto cb = std::exchange(m_activeReadFinished, {})) cb();
+            discardPreparedServiceOpening();
+            setState(State::Stopped);
+        }
+        void seek(qint64 positionMs) override
+        {
+            noteTransportRequest();
+            m_position = std::max<qint64>(0, positionMs);
+            emit positionChanged(m_position);
+        }
+        void setVolume(double) override {}
+        State state() const override { return m_state; }
+        bool hasSource() const override { return m_hasSource; }
+        qint64 position() const override { return m_position; }
+        qint64 duration() const override { return m_duration; }
+
+        bool canArmServiceHandoff() const override { return m_state == State::Playing && !m_boundaryClosed; }
+        bool armServiceHandoff(quint64 generation, quint64) override
+        {
+            if (m_armedGen != 0 || !canArmServiceHandoff() || m_preparedOpeningUrl.isEmpty()) return false;
+            m_armedGen = generation;
+            ++armCalls;
+            return true;
+        }
+        void withdrawServiceHandoff() override
+        {
+            if (m_armedGen != 0) {
+                m_armedGen = 0;
+                ++withdrawCalls;
+            }
+        }
+        void prepareServiceOpening(const QUrl &url, const ServiceStreamInfo &info, bool) override
+        {
+            discardPreparedServiceOpening();
+            m_preparedOpeningUrl = url;
+            m_preparedOpeningKey = info.openingKey;
+            m_preparedReadFinished = info.readFinished;
+            emit serviceOpeningReady(info.openingKey);
+        }
+        bool preparedServiceOpeningUsable(const QUrl &url, const QString &openingKey = {}) const override
+        {
+            return !m_preparedOpeningUrl.isEmpty() && url == m_preparedOpeningUrl
+                && (openingKey.isEmpty() || openingKey == m_preparedOpeningKey);
+        }
+        void discardPreparedServiceOpening() override
+        {
+            m_preparedOpeningUrl.clear();
+            m_preparedOpeningKey.clear();
+            if (auto cb = std::exchange(m_preparedReadFinished, {})) cb();
+        }
+        void purgeServiceOpenings(const QString &, const QString &, const QString &) override
+        {
+            discardPreparedServiceOpening();
+        }
+
+        void advancePosition(qint64 posMs)
+        {
+            m_position = posMs;
+            emit positionChanged(posMs);
+        }
+        void triggerFirstAudio() { emit firstAudioRendered(std::exchange(m_timingAttempt, 0)); }
+        void triggerServiceHandoff()
+        {
+            QVERIFY(m_armedGen != 0);
+            m_armedGen = 0;
+            m_current = m_preparedOpeningUrl;
+            m_preparedOpeningUrl.clear();
+            m_preparedOpeningKey.clear();
+            if (auto cb = std::exchange(m_activeReadFinished, {})) cb();
+            m_activeReadFinished = std::exchange(m_preparedReadFinished, {});
+            m_position = 0;
+            emit preparedTrackStarted();
+        }
+        void triggerNaturalEnd()
+        {
+            m_boundaryClosed = true;
+            if (auto cb = std::exchange(m_activeReadFinished, {})) cb();
+            emit finished();
+            m_boundaryClosed = false;
+        }
+
+        QVector<QUrl> playUrls;
+        QUrl m_current;
+        QUrl m_prepared;
+        QUrl m_preparedOpeningUrl;
+        QString m_preparedOpeningKey;
+        std::function<void()> m_preparedReadFinished;
+        std::function<void()> m_activeReadFinished;
+        State m_state = State::Stopped;
+        bool m_hasSource = false;
+        bool m_boundaryClosed = false;
+        qint64 m_position = 0;
+        qint64 m_duration = 180000;
+        quint64 m_timingAttempt = 0;
+        quint64 m_armedGen = 0;
+        int armCalls = 0;
+        int withdrawCalls = 0;
+
+    private:
+        void setState(State next)
+        {
+            if (m_state == next) return;
+            m_state = next;
+            emit stateChanged(next);
+        }
+    };
+
+    class CapacityGuardResolver final : public MediaResolver {
+    public:
+        struct PendingResolve {
+            Async::RequestId id = 0;
+            Track track;
+            ResolvePurpose purpose = ResolvePurpose::Play;
+            Done done;
+        };
+
+        Async::RequestId resolve(const Track &track, ResolvePurpose purpose, Done done) override
+        {
+            return resolve(track, purpose, QualityPolicy{}, std::move(done));
+        }
+        Async::RequestId resolve(const Track &track, ResolvePurpose purpose, const QualityPolicy &, Done done,
+                                 quint64 = 0) override
+        {
+            const Async::RequestId id = ++nextReqId;
+            const int projected = liveLeases.size() + pending.size() + 1;
+            maxProjectedLeases = std::max(maxProjectedLeases, projected);
+            resolvePurposes.append({track.queueOccurrenceId, purpose});
+            pending.push_back({id, track, purpose, std::move(done)});
+            return id;
+        }
+        void cancel(Async::RequestId request) override
+        {
+            pending.erase(std::remove_if(pending.begin(), pending.end(),
+                                         [request](const PendingResolve &p) { return p.id == request; }),
+                          pending.end());
+        }
+        bool requiresPlaybackAdmission(const Track &) const override { return true; }
+        void admitPlayback(const PlaybackSessionEvent &event, AdmissionDone done) override
+        {
+            admittedEvents.append(event);
+            done(true, {});
+        }
+        bool sourceIsCurrent(const PlayableSource &source) const override
+        {
+            return !source.lease.valid() || liveLeases.contains(source.lease.leaseId);
+        }
+        bool promoteSource(PlayableSource &source) override
+        {
+            if (!sourceIsCurrent(source)) return false;
+            source.lease.speculative = false;
+            if (source.lease.valid()) {
+                liveLeases[source.lease.leaseId].speculative = false;
+            }
+            for (auto it = liveReads.begin(); it != liveReads.end(); ++it) {
+                if (it->leaseId == source.lease.leaseId) it->speculative = false;
+            }
+            return true;
+        }
+        void releaseLease(const MediaLease &lease) override
+        {
+            if (!lease.valid()) return;
+            releasedLeases.append(lease.leaseId);
+            liveLeases.remove(lease.leaseId);
+        }
+        std::optional<quint64> beginRead(const PlayableSource &source, bool speculative) override
+        {
+            if (speculative) {
+                if (liveReads.size() >= concurrentReads) return std::nullopt;
+                const int specCount = std::ranges::count_if(liveReads, [](const ReadEntry &r) { return r.speculative; });
+                if (specCount >= concurrentReads - 1) return std::nullopt;
+            }
+            const quint64 token = ++nextReadToken;
+            liveReads.insert(token, {source.lease.leaseId, speculative});
+            maxConcurrentReads = std::max<int>(maxConcurrentReads, liveReads.size());
+            return token;
+        }
+        void endRead(const QString &, quint64 reservation) override
+        {
+            liveReads.remove(reservation);
+        }
+
+        QString completeNext(const QUrl &url, qint64 expiresAtMs, const QString &streamTag = {})
+        {
+            Q_ASSERT(!pending.isEmpty());
+            auto req = std::move(pending.front());
+            pending.removeFirst();
+            const QString leaseId = u"lease-"_s + QString::number(++nextLeaseNum);
+            PlayableSource src;
+            src.url = url;
+            src.expiresAtMs = expiresAtMs;
+            src.local = false;
+            src.extensionId = u"example.refresh"_s;
+            src.connectionId = u"conn-1"_s;
+            src.connectionGeneration = 1;
+            src.processGeneration = 1;
+            src.deliveryKind = u"loopback-gateway"_s;
+            src.mediaPath = req.track.path;
+            src.queueOccurrenceId = req.track.queueOccurrenceId;
+            src.reportContext = QJsonObject{{u"stream_id"_s, streamTag.isEmpty() ? leaseId : streamTag}};
+            src.lease = {src.extensionId, leaseId, req.track.queueOccurrenceId, src.connectionId, 1, 1, expiresAtMs,
+                         req.purpose != ResolvePurpose::Play && req.purpose != ResolvePurpose::Revalidate};
+            liveLeases.insert(leaseId, src.lease);
+            maxConcurrentLeases = std::max<int>(maxConcurrentLeases, liveLeases.size());
+            req.done({req.id, 0, Async::Status::Ok, std::move(src), {}});
+            return leaseId;
+        }
+
+        void failNext(const QString &code = u"source_unavailable"_s)
+        {
+            Q_ASSERT(!pending.isEmpty());
+            auto req = std::move(pending.front());
+            pending.removeFirst();
+            req.done({req.id, 0, Async::Status::Failed, {}, {code, u"Refresh failed"_s}});
+        }
+
+        struct ReadEntry {
+            QString leaseId;
+            bool speculative = false;
+        };
+
+        int peakLiveLeases = 2;
+        int concurrentReads = 2;
+        int maxConcurrentLeases = 0;
+        int maxProjectedLeases = 0;
+        int maxConcurrentReads = 0;
+        Async::RequestId nextReqId = 0;
+        quint64 nextReadToken = 0;
+        int nextLeaseNum = 0;
+        QVector<PendingResolve> pending;
+        QVector<std::pair<QString, ResolvePurpose>> resolvePurposes;
+        QVector<PlaybackSessionEvent> admittedEvents;
+        QHash<QString, MediaLease> liveLeases;
+        QHash<quint64, ReadEntry> liveReads;
+        QStringList releasedLeases;
+    };
+
+    // Part 1: Already-armed successor nears expiry before boundary -> refreshes via Revalidate,
+    // keeps gapless service handoff (not a fresh start), emits no duplicate prospective started,
+    // and never leaks or double-holds a lease beyond peak_live_leases = 2.
+    {
+        auto *backend = new HandoffBackend();
+        PlayerCore player(backend);
+        CapacityGuardResolver resolver;
+        qint64 fakeClock = 1'700'000'000'000LL;
+        player.setClock([&] { return fakeClock; });
+        player.setSessionClock([&] { return fakeClock; }, [&] { return fakeClock; });
+        player.setMediaResolver(&resolver);
+        QVector<PlaybackSessionEvent> sessionEvents;
+        QObject::connect(&player, &PlayerCore::playbackSessionEvent, &player,
+                         [&](const PlaybackSessionEvent &ev) { sessionEvents.append(ev); });
+        const auto detach = qScopeGuard([&] { player.setMediaResolver(nullptr); });
+
+        player.resetQueue({
+            makeExtTrack(u"example.refresh"_s, u"track-a"_s, u"Track A"_s),
+            makeExtTrack(u"example.refresh"_s, u"track-b"_s, u"Track B"_s),
+        });
+        const QString occB = player.queue().at(1).queueOccurrenceId;
+        player.playAt(0);
+        QCOMPARE(resolver.pending.size(), 1);
+        const QString leaseA = resolver.completeNext(QUrl(u"http://127.0.0.1/a"_s), fakeClock + 3'600'000);
+        QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
+        QCOMPARE(backend->playUrls.size(), 1);
+        const QString sessionA = player.currentPlaybackSessionId();
+        QVERIFY(!sessionA.isEmpty());
+
+        backend->triggerFirstAudio();
+        QCOMPARE(resolver.pending.size(), 1);
+        QCOMPARE(resolver.pending.front().purpose, ResolvePurpose::PrepareNext);
+        const qint64 initialBExpiry = fakeClock + 225'000;
+        const QString leaseB1 = resolver.completeNext(QUrl(u"http://127.0.0.1/b-v1"_s), initialBExpiry, u"b-v1"_s);
+        QVERIFY(!player.hasArmedServiceHandoff());
+
+        // Enter the 8s arming window with enough margin above requiredUntil (210s < 225s) to arm.
+        fakeClock += 172'000;
+        backend->advancePosition(172'000);
+        QVERIFY(player.hasArmedServiceHandoff());
+        QCOMPARE(backend->armCalls, 1);
+        QCOMPARE(resolver.admittedEvents.size(), 2); // Track A + prospective Track B
+        const QString sessionB = resolver.admittedEvents.last().sessionId;
+        QCOMPARE(resolver.admittedEvents.last().gaplessFrom, sessionA);
+
+        // Time advances while armed so initialBExpiry is within the refresh lead window of requiredUntil.
+        fakeClock += 12'000;
+        backend->advancePosition(172'500);
+        QCOMPARE(resolver.pending.size(), 1);
+        QCOMPARE(resolver.pending.front().purpose, ResolvePurpose::Revalidate);
+        QCOMPARE(resolver.pending.front().track.queueOccurrenceId, occB);
+        QVERIFY(resolver.releasedLeases.contains(leaseB1));
+        QVERIFY(!resolver.liveLeases.contains(leaseB1));
+        QVERIFY(resolver.maxProjectedLeases <= resolver.peakLiveLeases);
+        QVERIFY(resolver.maxConcurrentLeases <= resolver.peakLiveLeases);
+
+        const QUrl refreshedUrl(u"http://127.0.0.1/b-v2"_s);
+        const QString leaseB2 = resolver.completeNext(refreshedUrl, fakeClock + 3'600'000, u"b-v2"_s);
+        QVERIFY(player.hasArmedServiceHandoff());
+        QCOMPARE(backend->armCalls, 2);
+        QCOMPARE(backend->m_preparedOpeningUrl, refreshedUrl);
+        // Re-arming after refresh must NOT commit a second prospective started or settle the first one.
+        QCOMPARE(resolver.admittedEvents.size(), 2);
+        QVERIFY(std::ranges::none_of(sessionEvents, [&](const PlaybackSessionEvent &ev) {
+            return ev.sessionId == sessionB && ev.kind == PlaybackSessionEvent::Kind::Ended;
+        }));
+
+        // Advance past the old handle's expiry and cross the boundary via gapless service handoff.
+        fakeClock = initialBExpiry + 5'000;
+        backend->triggerServiceHandoff();
+        QCOMPARE(backend->playUrls.size(), 1); // Service handoff, not a fresh play().
+        QCOMPARE(player.currentOccurrenceId(), occB);
+        QCOMPARE(player.activeSource().url, refreshedUrl);
+        QCOMPARE(player.activeSource().lease.leaseId, leaseB2);
+        QCOMPARE(player.currentPlaybackSessionId(), sessionB);
+        QCOMPARE(resolver.admittedEvents.size(), 2);
+        const int startedForB = std::ranges::count_if(sessionEvents, [&](const PlaybackSessionEvent &ev) {
+            return ev.occurrenceId == occB && ev.kind == PlaybackSessionEvent::Kind::Started;
+        });
+        QCOMPARE(startedForB, 1);
+        QVERIFY(std::ranges::any_of(sessionEvents, [&](const PlaybackSessionEvent &ev) {
+            return ev.sessionId == sessionA
+                && ev.kind == PlaybackSessionEvent::Kind::Ended
+                && ev.endReason == PlaybackSessionEvent::EndReason::Natural;
+        }));
+
+        player.stop();
+        QCoreApplication::processEvents();
+        QVERIFY(resolver.releasedLeases.contains(leaseA));
+        QVERIFY(resolver.releasedLeases.contains(leaseB1));
+        QVERIFY(resolver.releasedLeases.contains(leaseB2));
+        QVERIFY(resolver.liveLeases.isEmpty());
+        QVERIFY(resolver.liveReads.isEmpty());
+        QVERIFY(resolver.maxProjectedLeases <= resolver.peakLiveLeases);
+        QVERIFY(resolver.maxConcurrentReads <= resolver.concurrentReads);
+    }
+
+    // Part 2: Unarmed prepared successor whose handle expires before the arming window
+    // is refreshed ahead of the boundary and still completes as a gapless service handoff.
+    {
+        auto *backend = new HandoffBackend();
+        PlayerCore player(backend);
+        CapacityGuardResolver resolver;
+        qint64 fakeClock = 1'700'000'000'000LL;
+        player.setClock([&] { return fakeClock; });
+        player.setSessionClock([&] { return fakeClock; }, [&] { return fakeClock; });
+        player.setMediaResolver(&resolver);
+        const auto detach = qScopeGuard([&] { player.setMediaResolver(nullptr); });
+
+        player.resetQueue({
+            makeExtTrack(u"example.refresh"_s, u"long-a"_s, u"Long A"_s),
+            makeExtTrack(u"example.refresh"_s, u"short-b"_s, u"Short B"_s),
+        });
+        const QString occB = player.queue().at(1).queueOccurrenceId;
+        player.playAt(0);
+        const QString leaseA = resolver.completeNext(QUrl(u"http://127.0.0.1/long-a"_s), fakeClock + 3'600'000);
+        backend->triggerFirstAudio();
+        const QString leaseB1 = resolver.completeNext(QUrl(u"http://127.0.0.1/short-b-v1"_s), fakeClock + 60'000);
+
+        // Approaching the boundary well after leaseB1 expired: proactively refreshes before arming.
+        fakeClock += 165'000;
+        backend->advancePosition(165'000);
+        QCOMPARE(resolver.pending.size(), 1);
+        QCOMPARE(resolver.pending.front().purpose, ResolvePurpose::Revalidate);
+        QVERIFY(resolver.releasedLeases.contains(leaseB1));
+        QVERIFY(resolver.maxProjectedLeases <= resolver.peakLiveLeases);
+
+        const QUrl refreshedUrl(u"http://127.0.0.1/short-b-v2"_s);
+        const QString leaseB2 = resolver.completeNext(refreshedUrl, fakeClock + 3'600'000);
+
+        fakeClock += 8'000;
+        backend->advancePosition(173'000);
+        QVERIFY(player.hasArmedServiceHandoff());
+        QCOMPARE(resolver.admittedEvents.size(), 2);
+
+        backend->triggerServiceHandoff();
+        QCOMPARE(backend->playUrls.size(), 1);
+        QCOMPARE(player.currentOccurrenceId(), occB);
+        QCOMPARE(player.activeSource().url, refreshedUrl);
+        QCOMPARE(player.activeSource().lease.leaseId, leaseB2);
+
+        player.stop();
+        QCoreApplication::processEvents();
+        QVERIFY(resolver.releasedLeases.contains(leaseA));
+        QVERIFY(resolver.releasedLeases.contains(leaseB1));
+        QVERIFY(resolver.releasedLeases.contains(leaseB2));
+        QVERIFY(resolver.liveLeases.isEmpty());
+        QVERIFY(resolver.liveReads.isEmpty());
+    }
+
+    // Part 3: Failed pre-expiry refresh settles the unused prospective started cleanly
+    // and leaves today's fresh boundary Revalidate fallback intact.
+    {
+        auto *backend = new HandoffBackend();
+        PlayerCore player(backend);
+        CapacityGuardResolver resolver;
+        qint64 fakeClock = 1'700'000'000'000LL;
+        player.setClock([&] { return fakeClock; });
+        player.setSessionClock([&] { return fakeClock; }, [&] { return fakeClock; });
+        player.setMediaResolver(&resolver);
+        QVector<PlaybackSessionEvent> sessionEvents;
+        QObject::connect(&player, &PlayerCore::playbackSessionEvent, &player,
+                         [&](const PlaybackSessionEvent &ev) { sessionEvents.append(ev); });
+        const auto detach = qScopeGuard([&] { player.setMediaResolver(nullptr); });
+
+        player.resetQueue({
+            makeExtTrack(u"example.refresh"_s, u"fail-a"_s, u"Fail A"_s),
+            makeExtTrack(u"example.refresh"_s, u"fail-b"_s, u"Fail B"_s),
+        });
+        const QString occB = player.queue().at(1).queueOccurrenceId;
+        player.playAt(0);
+        const QString leaseA = resolver.completeNext(QUrl(u"http://127.0.0.1/fail-a"_s), fakeClock + 3'600'000);
+        backend->triggerFirstAudio();
+        const QString leaseB1 = resolver.completeNext(QUrl(u"http://127.0.0.1/fail-b-v1"_s), fakeClock + 225'000);
+
+        fakeClock += 172'000;
+        backend->advancePosition(172'000);
+        QVERIFY(player.hasArmedServiceHandoff());
+        const QString abandonedSessionB = resolver.admittedEvents.last().sessionId;
+
+        fakeClock += 12'000;
+        backend->advancePosition(172'500);
+        QCOMPARE(resolver.pending.size(), 1);
+        QCOMPARE(resolver.pending.front().purpose, ResolvePurpose::Revalidate);
+        resolver.failNext(u"source_unavailable"_s);
+        QVERIFY(!player.hasArmedServiceHandoff());
+        QVERIFY(std::ranges::any_of(sessionEvents, [&](const PlaybackSessionEvent &ev) {
+            return ev.sessionId == abandonedSessionB
+                && ev.kind == PlaybackSessionEvent::Kind::Ended
+                && ev.endReason == PlaybackSessionEvent::EndReason::Replaced
+                && ev.audibleMs == 0 && ev.positionMs == 0;
+        }));
+
+        // Subsequent position updates must not spin-retry a failed refresh.
+        backend->advancePosition(173'000);
+        QVERIFY(resolver.pending.isEmpty());
+
+        // At natural end, today's fallback resolves Track B fresh with ResolvePurpose::Revalidate.
+        backend->triggerNaturalEnd();
+        QCOMPARE(resolver.pending.size(), 1);
+        QCOMPARE(resolver.pending.front().purpose, ResolvePurpose::Revalidate);
+        QCOMPARE(resolver.pending.front().track.queueOccurrenceId, occB);
+        const QString leaseB2 = resolver.completeNext(QUrl(u"http://127.0.0.1/fail-b-fallback"_s), fakeClock + 3'600'000);
+        QCOMPARE(backend->playUrls.size(), 2);
+        QCOMPARE(player.currentOccurrenceId(), occB);
+        QCOMPARE(player.activeSource().lease.leaseId, leaseB2);
+
+        player.stop();
+        QCoreApplication::processEvents();
+        QVERIFY(resolver.releasedLeases.contains(leaseA));
+        QVERIFY(resolver.releasedLeases.contains(leaseB1));
+        QVERIFY(resolver.releasedLeases.contains(leaseB2));
+        QVERIFY(resolver.liveLeases.isEmpty());
+        QVERIFY(resolver.liveReads.isEmpty());
     }
 }
 

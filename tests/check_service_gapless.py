@@ -200,18 +200,17 @@ def check_boundary(mode, env, root, state, tracks):
             row["stage"] == "first-audio-rendered" and row["ok"] for row in plays[-1]["rows"]) else None
     play = until(successor, "natural successor render", 21)
     rows = {r["stage"]: r for r in play["rows"]}
-    if mode in {"commit", "lease"}:
+    if mode == "commit":
         assert "backend-open" in rows and "gapless-armed" not in rows, rows
         history = ctl(env, "playback-timing")["plays"][3:]
         assert not any(r["stage"] == "gapless-armed" for p in history for r in p["rows"])
-        if mode == "commit":
-            assert any(r["stage"] == "durable-start-committed" and not r["ok"]
-                       for p in history for r in p["rows"]), history
-        else:
-            resolves = [json.loads(line) for line in (state / "resolves.jsonl").read_text().splitlines()]
-            purposes = [r["purpose"] for r in resolves if r["item"] == "boundary-second"]
-            assert "prepare-next" in purposes and purposes[-1] != "prepare-next", purposes
+        assert any(r["stage"] == "durable-start-committed" and not r["ok"]
+                   for p in history for r in p["rows"]), history
         return
+    if mode == "lease":
+        resolves = [json.loads(line) for line in (state / "resolves.jsonl").read_text().splitlines()]
+        purposes = [r["purpose"] for r in resolves if r["item"] == "boundary-second"]
+        assert "prepare-next" in purposes and purposes[-1] == "revalidate", purposes
     assert "gapless-disarmed" not in rows and "gapless-handoff" in rows, f"successor used a fresh open: {list(rows)}"
     gap = rows["gapless-handoff"]["gap_ns"]
     assert abs(gap) < 1000000, gap

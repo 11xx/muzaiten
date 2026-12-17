@@ -20,10 +20,16 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <utility>
 
 namespace {
+constexpr qint64 kSourceExpiryMarginMs = 30000;
+constexpr qint64 kServiceHandoffArmWindowMs = 8000;
+constexpr qint64 kPreparedRefreshWindowMs = 16000;
+constexpr qint64 kArmedRefreshLeadMs = 5000;
+constexpr int kMaxPreparedRefreshes = 3;
 Track queueOccurrence(Track track, const QVector<Track> &queue)
 {
     if (track.queueOccurrenceId.isEmpty() || std::ranges::any_of(queue, [&](const Track &row) {
@@ -374,6 +380,8 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
         publishTimebaseSnapshot(m_playInstancePositionMs, 0.0);
         if (generation == m_startGeneration) emit playbackStallChanged();
     });
+    m_preparedRefreshTimer.setSingleShot(true);
+    connect(&m_preparedRefreshTimer, &QTimer::timeout, this, &PlayerCore::maybeArmServiceHandoff);
     connect(m_backend, &PlaybackBackend::serviceHandoffInterrupted, this, &PlayerCore::disarmServiceHandoff);
     connect(m_backend, &PlaybackBackend::positionChanged, this, &PlayerCore::maybeArmServiceHandoff);
     connect(m_backend, &PlaybackBackend::durationChanged, this, &PlayerCore::maybeArmServiceHandoff);
@@ -657,12 +665,17 @@ void PlayerCore::onSourceReadinessChanged(const QString &extensionId, const QStr
         if (targetExt != extensionId) return false;
         return connectionId.isEmpty() || targetConn.isEmpty() || targetConn == connectionId;
     };
-    if (m_prepareResolveRequest && matchesTarget(m_preparedResolveExtensionId, m_preparedResolveConnectionId)) {
+    if ((m_prepareResolveRequest || m_preparedRefreshRequest)
+        && matchesTarget(m_preparedResolveExtensionId, m_preparedResolveConnectionId)) {
         const auto pending = std::exchange(m_prepareResolveRequest, 0);
+        const auto refresh = std::exchange(m_preparedRefreshRequest, 0);
         m_preparedResolveExtensionId.clear();
         m_preparedResolveConnectionId.clear();
         ++m_prepareNextGeneration;
         if (m_mediaResolver && pending) m_mediaResolver->cancel(pending);
+        if (m_mediaResolver && refresh) m_mediaResolver->cancel(refresh);
+        m_preparedRefreshTimer.stop();
+        if (m_serviceHandoff && m_serviceHandoff->refreshing) disarmServiceHandoff("unavailable");
     }
     if (m_bootResolveRequest && m_queueIndex >= 0 && m_queueIndex < m_queue.size()) {
         if (const auto key = serviceSourceKey(m_queue.at(m_queueIndex));
@@ -773,6 +786,7 @@ void PlayerCore::clearServiceArtworkSource()
 
 void PlayerCore::releaseReadReservations()
 {
+    m_preparedReadReservation = 0;
     if (m_activeReadReservations.isEmpty()) return;
     const auto reservations = std::exchange(m_activeReadReservations, {});
     if (!m_mediaResolver) return;
@@ -783,6 +797,7 @@ void PlayerCore::releaseReadReservations()
 
 void PlayerCore::endReadReservation(quint64 token)
 {
+    if (m_preparedReadReservation == token) m_preparedReadReservation = 0;
     const auto it = m_activeReadReservations.find(token);
     if (it == m_activeReadReservations.end()) return;
     const QString extId = it.value();
@@ -804,9 +819,12 @@ void PlayerCore::releaseActiveLease()
 
 void PlayerCore::releasePreparedLease(bool preserveOpening, bool keepCachedOpening)
 {
+    m_preparedRefreshTimer.stop();
     disarmServiceHandoff("preparation-changed");
     m_handoffRefused = false;
     cancelDeeperPrefetch();
+    const auto refresh = std::exchange(m_preparedRefreshRequest, 0);
+    if (m_mediaResolver && refresh) m_mediaResolver->cancel(refresh);
     if (!preserveOpening && !m_preparedOpeningKey.isEmpty()) {
         if (keepCachedOpening) {
             m_backend->discardPreparedServiceOpening();
@@ -818,6 +836,11 @@ void PlayerCore::releasePreparedLease(bool preserveOpening, bool keepCachedOpeni
             m_backend->discardPreparedServiceOpening();
         }
     }
+    if (preserveOpening) {
+        m_preparedReadReservation = 0;
+    } else if (const auto reservation = std::exchange(m_preparedReadReservation, 0)) {
+        endReadReservation(reservation);
+    }
     m_preparedOpeningKey.clear();
     const auto check = std::exchange(m_preparedCheckRequest, 0);
     if (m_mediaResolver && check) m_mediaResolver->cancel(check);
@@ -826,6 +849,8 @@ void PlayerCore::releasePreparedLease(bool preserveOpening, bool keepCachedOpeni
     m_preparedSource = {};
     m_preparedLeaseInvalidated = false;
     m_preparedLeaseChecked = false;
+    m_preparedRefreshFailed = false;
+    m_preparedRefreshCount = 0;
 }
 
 void PlayerCore::cancelDeeperPrefetch()
@@ -978,6 +1003,212 @@ void PlayerCore::maybeBootPrefetch()
     if (!*completed) m_bootResolveRequest = request;
 }
 
+qint64 PlayerCore::preparedSourceExpiryMs() const
+{
+    qint64 expiry = m_preparedSource.expiresAtMs > 0 ? m_preparedSource.expiresAtMs : 0;
+    if (m_preparedSource.lease.expiresAtMs > 0) {
+        expiry = expiry > 0
+            ? std::min(expiry, m_preparedSource.lease.expiresAtMs)
+            : m_preparedSource.lease.expiresAtMs;
+    }
+    return expiry;
+}
+
+bool PlayerCore::preparedSourceNeedsRefresh(bool armed) const
+{
+    const int row = m_preparedNext.index;
+    if (m_preparedRefreshFailed || m_preparedRefreshCount >= kMaxPreparedRefreshes
+        || m_preparedRefreshRequest || m_prepareResolveRequest
+        || !m_currentFirstAudioRendered || !m_mediaResolver
+        || m_preparedOpeningKey.isEmpty() || m_preparedSource.url.isEmpty()
+        || m_stopAfterMode != StopAfterMode::None || m_repeatMode == RepeatMode::One
+        || row < 0 || row >= m_queue.size() || m_preparedNext.radioPick || !m_preparedNext.injected.path.isEmpty()
+        || m_preparedSourceGeneration != m_prepareNextGeneration || m_preparedLeaseInvalidated
+        || !m_preparedContext || *m_preparedContext != decisionContext()) {
+        return false;
+    }
+    const qint64 expiry = preparedSourceExpiryMs();
+    if (expiry <= 0) return false;
+    const Track &candidate = m_queue.at(row);
+    if (!candidate.hasServiceSource() || candidate.queueOccurrenceId != m_preparedOccurrenceId
+        || isDsdTrack(candidate) || isDsdTrack(m_currentTrack)
+        || isDsdCodec(m_preparedSource.actualRendition.codec) || isDsdCodec(m_activeSource.actualRendition.codec)
+        || m_preparedSource.requestedRendition != m_qualityPolicy.requested
+        || !m_mediaResolver->sourceIsCurrent(m_preparedSource)
+        || !sourceMatchesOccurrence(m_preparedSource, candidate)
+        || !m_backend->canArmServiceHandoff()) {
+        return false;
+    }
+    if (const auto key = serviceSourceKey(candidate); key && m_sourceBreaker.isOpen(*key, monotonicNowMs())) {
+        return false;
+    }
+    const qint64 duration = m_backend->duration() > 0 ? m_backend->duration() : m_currentTrack.durationMs;
+    if (duration <= 0) return false;
+    const qint64 remaining = std::max<qint64>(0, duration - m_backend->position());
+    if (!armed && remaining > kPreparedRefreshWindowMs) return false;
+    const qint64 requiredUntil = nowMs() + remaining + kSourceExpiryMarginMs;
+    return expiry <= requiredUntil + kArmedRefreshLeadMs;
+}
+
+void PlayerCore::schedulePreparedRefreshTimer()
+{
+    m_preparedRefreshTimer.stop();
+    if (!m_serviceHandoff || m_serviceHandoff->admitting || m_serviceHandoff->refreshing
+        || m_preparedRefreshFailed || m_preparedRefreshCount >= kMaxPreparedRefreshes) {
+        return;
+    }
+    const qint64 expiry = preparedSourceExpiryMs();
+    if (expiry <= 0) return;
+    const qint64 duration = m_backend->duration() > 0 ? m_backend->duration() : m_currentTrack.durationMs;
+    if (duration <= 0) return;
+    const qint64 remaining = std::max<qint64>(0, duration - m_backend->position());
+    const qint64 refreshAt = expiry - remaining - kSourceExpiryMarginMs - kArmedRefreshLeadMs;
+    const qint64 delayMs = std::clamp<qint64>(refreshAt - nowMs(), 0, std::numeric_limits<int>::max());
+    m_preparedRefreshTimer.start(static_cast<int>(delayMs));
+}
+
+void PlayerCore::refreshPreparedSource(bool keepAdmittedHandoff)
+{
+    const int row = m_preparedNext.index;
+    if (!m_mediaResolver || m_preparedRefreshRequest || m_prepareResolveRequest
+        || row < 0 || row >= m_queue.size()) {
+        return;
+    }
+    const Track candidate = m_queue.at(row);
+    if (!candidate.hasServiceSource() || candidate.queueOccurrenceId != m_preparedOccurrenceId) {
+        return;
+    }
+    if (keepAdmittedHandoff) {
+        if (!m_serviceHandoff) return;
+        const auto handoffGen = m_serviceHandoff->generation;
+        m_backend->withdrawServiceHandoff();
+        if (!m_serviceHandoff || m_serviceHandoff->generation != handoffGen) {
+            return;
+        }
+        m_serviceHandoff->refreshing = true;
+    }
+    m_preparedRefreshTimer.stop();
+    cancelDeeperPrefetch();
+    const auto check = std::exchange(m_preparedCheckRequest, 0);
+    if (check) m_mediaResolver->cancel(check);
+
+    const quint64 generation = m_prepareNextGeneration;
+    if (!m_preparedOpeningKey.isEmpty()) {
+        if (m_preparedSource.lease.valid()) {
+            m_backend->purgeServiceOpenings(m_preparedSource.lease.extensionId,
+                                            m_preparedSource.lease.connectionId,
+                                            m_preparedSource.lease.leaseId);
+        } else {
+            m_backend->discardPreparedServiceOpening();
+        }
+    }
+    m_preparedOpeningKey.clear();
+    if (const auto reservation = std::exchange(m_preparedReadReservation, 0)) {
+        endReadReservation(reservation);
+    }
+    const MediaLease previousLease = m_preparedSource.lease;
+    m_preparedSource = {};
+    m_preparedLeaseChecked = false;
+    ++m_preparedRefreshCount;
+    if (previousLease.valid()) {
+        m_mediaResolver->releaseLease(previousLease);
+    }
+    if (generation != m_prepareNextGeneration || candidate.queueOccurrenceId != m_preparedOccurrenceId
+        || m_preparedLeaseInvalidated) {
+        if (m_serviceHandoff && m_serviceHandoff->refreshing) {
+            disarmServiceHandoff("unavailable");
+        }
+        return;
+    }
+
+    m_preparedResolveExtensionId.clear();
+    m_preparedResolveConnectionId.clear();
+    if (const auto route = m_mediaResolver->trackRoute(candidate)) {
+        if (route->status != ServiceRouteResult::Status::Routed
+            || !m_mediaResolver->playbackWaitReason(candidate, *route).isEmpty()) {
+            m_preparedRefreshFailed = true;
+            if (m_serviceHandoff && m_serviceHandoff->refreshing) {
+                disarmServiceHandoff("unavailable");
+            }
+            return;
+        }
+        m_preparedResolveExtensionId = route->extensionId;
+        m_preparedResolveConnectionId = m_mediaResolver->routedConnection(*route);
+    } else if (const auto ref = MediaRef::fromUri(candidate.path)) {
+        m_preparedResolveExtensionId = ref->extensionId;
+        m_preparedResolveConnectionId = candidate.extensionConnectionId;
+    }
+
+    QPointer<PlayerCore> guard(this);
+    MediaResolver *resolver = m_mediaResolver;
+    const auto completed = std::make_shared<bool>(false);
+    const auto request = m_mediaResolver->resolve(candidate, ResolvePurpose::Revalidate, m_qualityPolicy,
+        [guard, resolver, completed, generation, candidate](Async::Result<PlayableSource> result) {
+            *completed = true;
+            if (!guard || generation != guard->m_prepareNextGeneration
+                || candidate.queueOccurrenceId != guard->m_preparedOccurrenceId
+                || guard->m_preparedLeaseInvalidated) {
+                if (result.ok() && result.value->lease.valid() && resolver)
+                    resolver->releaseLease(result.value->lease);
+                return;
+            }
+            guard->m_preparedRefreshRequest = 0;
+            guard->m_preparedResolveExtensionId.clear();
+            guard->m_preparedResolveConnectionId.clear();
+            if (!result.ok() || !guard->sourceUsable(*result.value)
+                || !resolver->sourceIsCurrent(*result.value)
+                || !guard->sourceMatchesOccurrence(*result.value, candidate)
+                || result.value->requestedRendition != guard->m_qualityPolicy.requested) {
+                if (result.ok() && result.value->lease.valid() && resolver)
+                    resolver->releaseLease(result.value->lease);
+                guard->m_preparedRefreshFailed = true;
+                if (guard->m_serviceHandoff && guard->m_serviceHandoff->refreshing) {
+                    guard->disarmServiceHandoff("unavailable");
+                }
+                return;
+            }
+            guard->m_preparedSource = *result.value;
+            guard->m_preparedLeaseInvalidated = false;
+            guard->m_preparedLeaseChecked = true;
+            const qint64 duration = guard->m_backend->duration() > 0
+                ? guard->m_backend->duration() : guard->m_currentTrack.durationMs;
+            const qint64 remaining = std::max<qint64>(0, duration - guard->m_backend->position());
+            const qint64 requiredUntil = guard->nowMs() + remaining + kSourceExpiryMarginMs;
+            const qint64 newExpiry = guard->preparedSourceExpiryMs();
+            if (newExpiry > 0 && newExpiry <= requiredUntil + kArmedRefreshLeadMs) {
+                guard->m_preparedRefreshFailed = true;
+            }
+            if (newExpiry > 0 && newExpiry <= requiredUntil) {
+                if (guard->m_serviceHandoff && guard->m_serviceHandoff->refreshing) {
+                    guard->disarmServiceHandoff("unavailable");
+                }
+                return;
+            }
+            const auto reservation = resolver->beginRead(guard->m_preparedSource, true);
+            if (!reservation) {
+                guard->m_preparedRefreshFailed = true;
+                if (guard->m_serviceHandoff && guard->m_serviceHandoff->refreshing) {
+                    guard->disarmServiceHandoff("unavailable");
+                }
+                return;
+            }
+            auto info = makeServiceStreamInfo(candidate, guard->m_preparedSource, false);
+            guard->m_preparedOpeningKey = info.openingKey;
+            guard->m_preparedReadReservation = *reservation;
+            guard->m_activeReadReservations.insert(*reservation, info.extensionId);
+            QPointer<PlayerCore> owner = guard;
+            info.readFinished = [owner, token = *reservation] {
+                if (!owner) return;
+                QMetaObject::invokeMethod(owner, [owner, token] {
+                    if (owner) owner->endReadReservation(token);
+                }, Qt::QueuedConnection);
+            };
+            guard->m_backend->prepareServiceOpening(guard->m_preparedSource.url, info, false);
+            guard->maybeArmServiceHandoff();
+        });
+    if (!*completed) m_preparedRefreshRequest = request;
+}
+
 bool PlayerCore::serviceHandoffEligible() const
 {
     const int row = m_preparedNext.index;
@@ -989,9 +1220,9 @@ bool PlayerCore::serviceHandoffEligible() const
     const Track &candidate = m_queue.at(row);
     const qint64 duration = m_backend->duration() > 0 ? m_backend->duration() : m_currentTrack.durationMs;
     const qint64 remaining = std::max<qint64>(0, duration - m_backend->position());
-    const auto requiredUntil = nowMs() + remaining + 30000;
+    const auto requiredUntil = nowMs() + remaining + kSourceExpiryMarginMs;
     const auto coversBoundary = [requiredUntil](qint64 expiry) { return !expiry || expiry > requiredUntil; };
-    return duration > 0 && remaining <= 8000 && coversBoundary(m_preparedSource.expiresAtMs)
+    return duration > 0 && remaining <= kServiceHandoffArmWindowMs && coversBoundary(m_preparedSource.expiresAtMs)
         && coversBoundary(m_preparedSource.lease.expiresAtMs)
         && candidate.hasServiceSource() && candidate.queueOccurrenceId == m_preparedOccurrenceId
         && !isDsdTrack(candidate) && !isDsdTrack(m_currentTrack)
@@ -1006,14 +1237,61 @@ bool PlayerCore::serviceHandoffEligible() const
 void PlayerCore::maybeArmServiceHandoff()
 {
     if (m_serviceHandoff) {
-        if (m_backend->canArmServiceHandoff() && !serviceHandoffEligible())
+        if (m_serviceHandoff->admitting) return;
+        if (m_serviceHandoff->refreshing) {
+            if (m_preparedRefreshRequest != 0) {
+                if (!m_backend->canArmServiceHandoff()
+                    || !m_preparedContext || *m_preparedContext != decisionContext()) {
+                    disarmServiceHandoff("unavailable");
+                }
+                return;
+            }
+            if (serviceHandoffEligible()) {
+                const auto generation = ++m_handoffGeneration;
+                const auto attempt = m_serviceHandoff->attempt;
+                m_serviceHandoff->generation = generation;
+                m_preparedSource.timingAttempt = attempt;
+                recordAcceptedHandle(m_preparedSource);
+                if (!m_mediaResolver->promoteSource(m_preparedSource)
+                    || !m_backend->armServiceHandoff(generation, attempt)) {
+                    m_handoffRefused = true;
+                    disarmServiceHandoff("unavailable");
+                    return;
+                }
+                m_serviceHandoff->refreshing = false;
+                schedulePreparedRefreshTimer();
+                PlaybackTiming::record(attempt, PlaybackTiming::attemptToken(attempt),
+                                       "gapless-armed", true, "refreshed");
+                return;
+            }
+            if (!m_preparedOpeningKey.isEmpty() && m_backend->canArmServiceHandoff()
+                && m_stopAfterMode == StopAfterMode::None && m_repeatMode != RepeatMode::One
+                && !m_preparedLeaseInvalidated && m_preparedSourceGeneration == m_prepareNextGeneration
+                && m_preparedContext && *m_preparedContext == decisionContext()
+                && !m_backend->preparedServiceOpeningUsable(m_preparedSource.url, m_preparedOpeningKey)) {
+                return;
+            }
             disarmServiceHandoff("unavailable");
+            return;
+        }
+        if (m_backend->canArmServiceHandoff()) {
+            if (preparedSourceNeedsRefresh(/*armed=*/true)) {
+                refreshPreparedSource(/*keepAdmittedHandoff=*/true);
+                return;
+            }
+            if (!serviceHandoffEligible())
+                disarmServiceHandoff("unavailable");
+        }
+        return;
+    }
+    if (preparedSourceNeedsRefresh(/*armed=*/false)) {
+        refreshPreparedSource(/*keepAdmittedHandoff=*/false);
         return;
     }
     if (m_handoffRefused || !serviceHandoffEligible()) return;
     const auto generation = ++m_handoffGeneration;
     const auto attempt = PlaybackTiming::request();
-    m_serviceHandoff = ServiceHandoff{generation, attempt, {}};
+    m_serviceHandoff = ServiceHandoff{generation, attempt, {}, /*admitting=*/true, /*refreshing=*/false};
     m_preparedSource.timingAttempt = attempt;
     const Track track = m_queue.at(m_preparedNext.index);
     recordAcceptedHandle(m_preparedSource);
@@ -1028,14 +1306,25 @@ void PlayerCore::maybeArmServiceHandoff()
             if (event && ok) guard->m_sessionTracker->settleAdmittedStart(*event, PlaybackSessionEvent::EndReason::Replaced);
             return;
         }
+        guard->m_serviceHandoff->admitting = false;
         if (ok) guard->m_serviceHandoff->admitted = event;
-        if (!ok || !problem.isEmpty() || !guard->serviceHandoffEligible()
+        if (!ok || !problem.isEmpty()) {
+            guard->m_handoffRefused = true;
+            guard->disarmServiceHandoff("admission-failed");
+            return;
+        }
+        if (guard->preparedSourceNeedsRefresh(/*armed=*/true)) {
+            guard->refreshPreparedSource(/*keepAdmittedHandoff=*/true);
+            return;
+        }
+        if (!guard->serviceHandoffEligible()
             || !guard->m_mediaResolver->promoteSource(guard->m_preparedSource)
             || !guard->m_backend->armServiceHandoff(generation, attempt)) {
             guard->m_handoffRefused = true;
-            guard->disarmServiceHandoff(ok ? "unavailable" : "admission-failed");
+            guard->disarmServiceHandoff("unavailable");
             return;
         }
+        guard->schedulePreparedRefreshTimer();
         PlaybackTiming::record(attempt, PlaybackTiming::attemptToken(attempt), "gapless-armed", true, "prepared");
     };
     if (event) {
@@ -1048,6 +1337,7 @@ void PlayerCore::maybeArmServiceHandoff()
 
 void PlayerCore::disarmServiceHandoff(const char *reason)
 {
+    m_preparedRefreshTimer.stop();
     if (!m_serviceHandoff) return;
     const auto generation = m_serviceHandoff->generation;
     m_backend->withdrawServiceHandoff();
@@ -1061,10 +1351,15 @@ void PlayerCore::disarmServiceHandoff(const char *reason)
 
 void PlayerCore::revalidatePreparedLease()
 {
-    if (!m_mediaResolver || m_preparedCheckRequest || m_preparedLeaseInvalidated
+    if ((!m_serviceHandoff || (!m_serviceHandoff->admitting && !m_serviceHandoff->refreshing))
+        && preparedSourceNeedsRefresh(m_serviceHandoff.has_value())) {
+        refreshPreparedSource(m_serviceHandoff.has_value());
+        return;
+    }
+    if (!m_mediaResolver || m_preparedCheckRequest || m_preparedRefreshRequest || m_preparedLeaseInvalidated
         || !m_preparedSource.lease.valid() || !sourceUsable(m_preparedSource)) return;
     const auto remaining = std::max<qint64>(0, m_backend->duration() - m_backend->position());
-    if (m_preparedSource.expiresAtMs && m_preparedSource.expiresAtMs <= nowMs() + remaining + 30000) return;
+    if (m_preparedSource.expiresAtMs && m_preparedSource.expiresAtMs <= nowMs() + remaining + kSourceExpiryMarginMs) return;
     const quint64 generation = m_prepareNextGeneration;
     const auto lease = m_preparedSource.lease;
     QPointer<PlayerCore> guard(this);
@@ -1075,10 +1370,14 @@ void PlayerCore::revalidatePreparedLease()
             if (!guard || generation != guard->m_prepareNextGeneration
                 || lease != guard->m_preparedSource.lease) return;
             guard->m_preparedCheckRequest = 0;
-            guard->m_preparedLeaseChecked = result.ok() && result.value->expiresAtMs > guard->nowMs() + 30000;
+            guard->m_preparedLeaseChecked = result.ok() && result.value->expiresAtMs > guard->nowMs() + kSourceExpiryMarginMs;
             if (guard->m_preparedLeaseChecked) {
                 guard->m_preparedSource.expiresAtMs = result.value->expiresAtMs;
                 guard->m_preparedSource.lease.expiresAtMs = result.value->expiresAtMs;
+            } else if (guard->m_backend->canArmServiceHandoff()
+                       && !guard->m_preparedRefreshFailed
+                       && guard->m_preparedRefreshCount < kMaxPreparedRefreshes) {
+                guard->refreshPreparedSource(guard->m_serviceHandoff.has_value());
             }
         });
     if (!*completed) m_preparedCheckRequest = request;
@@ -1360,23 +1659,32 @@ void PlayerCore::onLeaseInvalidated(const QString &extensionId, const QString &c
     const QString prepExt = sourceExt(m_preparedSource);
     const bool preparedMatchesExt = !prepExt.isEmpty()
         ? matchesTarget(prepExt, sourceConn(m_preparedSource))
-        : (m_prepareResolveRequest != 0
+        : ((m_prepareResolveRequest != 0 || m_preparedRefreshRequest != 0)
            && matchesTarget(m_preparedResolveExtensionId, m_preparedResolveConnectionId));
     const bool preparedMatchesLease = leaseId.isEmpty()
         || (m_preparedSource.lease.valid() && m_preparedSource.lease.leaseId == leaseId);
     if (preparedMatchesExt && preparedMatchesLease) {
+        m_preparedRefreshTimer.stop();
+        disarmServiceHandoff("lease");
         const auto pending = std::exchange(m_prepareResolveRequest, 0);
+        const auto refresh = std::exchange(m_preparedRefreshRequest, 0);
         m_preparedResolveExtensionId.clear();
         m_preparedResolveConnectionId.clear();
         ++m_prepareNextGeneration;
         if (m_mediaResolver && pending) m_mediaResolver->cancel(pending);
+        if (m_mediaResolver && refresh) m_mediaResolver->cancel(refresh);
         const auto check = std::exchange(m_preparedCheckRequest, 0);
         if (m_mediaResolver && check) m_mediaResolver->cancel(check);
+        if (const auto reservation = std::exchange(m_preparedReadReservation, 0)) {
+            endReadReservation(reservation);
+        }
         m_preparedSource.lease = {};
         m_preparedSource.url.clear();
         m_preparedOpeningKey.clear();
         m_preparedLeaseInvalidated = true;
         m_preparedLeaseChecked = false;
+        m_preparedRefreshFailed = false;
+        m_preparedRefreshCount = 0;
         m_backend->prepareNext({});
     }
 
@@ -1542,11 +1850,14 @@ void PlayerCore::cancelMediaResolution()
     }
     const auto start = std::exchange(m_resolveRequest, 0);
     const auto prepared = std::exchange(m_prepareResolveRequest, 0);
+    const auto prepRefresh = std::exchange(m_preparedRefreshRequest, 0);
     const auto check = std::exchange(m_leaseCheckRequest, 0);
     const auto prepCheck = std::exchange(m_preparedCheckRequest, 0);
+    m_preparedRefreshTimer.stop();
     if (m_mediaResolver) {
         if (start) m_mediaResolver->cancel(start);
         if (prepared) m_mediaResolver->cancel(prepared);
+        if (prepRefresh) m_mediaResolver->cancel(prepRefresh);
         if (check) m_mediaResolver->cancel(check);
         if (prepCheck) m_mediaResolver->cancel(prepCheck);
     }
@@ -5383,7 +5694,8 @@ void PlayerCore::prepareNext()
             const Track &candidate = m_queue.at(m_preparedNext.index);
             if (candidate.hasServiceSource()) {
                 if (!m_preparedLeaseInvalidated
-                    && (sourceUsable(m_preparedSource) || m_prepareResolveRequest != 0)) {
+                    && (sourceUsable(m_preparedSource) || m_prepareResolveRequest != 0
+                        || m_preparedRefreshRequest != 0)) {
                     if (m_backendGaplessCleared) {
                         m_backend->setGaplessStopPending(false);
                         m_backendGaplessCleared = false;
@@ -5504,11 +5816,14 @@ void PlayerCore::prepareNext()
                 }
                 guard->m_preparedSource = *result.value;
                 guard->m_preparedLeaseInvalidated = false;
+                guard->m_preparedRefreshFailed = false;
+                guard->m_preparedRefreshCount = 0;
                 const auto reservation = resolver->beginRead(guard->m_preparedSource, true);
                 // The prepared lease can still be checked at advance when no reader is available.
                 if (!reservation) return;
                 auto info = makeServiceStreamInfo(candidate, guard->m_preparedSource, false);
                 guard->m_preparedOpeningKey = info.openingKey;
+                guard->m_preparedReadReservation = *reservation;
                 guard->m_activeReadReservations.insert(*reservation, info.extensionId);
                 QPointer<PlayerCore> owner = guard;
                 info.readFinished = [owner, token = *reservation] {
@@ -5518,6 +5833,7 @@ void PlayerCore::prepareNext()
                     }, Qt::QueuedConnection);
                 };
                 guard->m_backend->prepareServiceOpening(guard->m_preparedSource.url, info, false);
+                guard->maybeArmServiceHandoff();
 
             });
         if (!*completed) m_prepareResolveRequest = request;
@@ -6815,8 +7131,14 @@ void PlayerCore::onPreparedTrackStarted()
     emit currentIndexChanged(m_queueIndex, /*userInitiated=*/false);
     emit playNextRangeChanged();
     m_pendingStagedStartPath.clear();
+    m_preparedRefreshTimer.stop();
+    const auto prepRefresh = std::exchange(m_preparedRefreshRequest, 0);
+    if (m_mediaResolver && prepRefresh) m_mediaResolver->cancel(prepRefresh);
     const auto prepCheck = std::exchange(m_preparedCheckRequest, 0);
     if (m_mediaResolver && prepCheck) m_mediaResolver->cancel(prepCheck);
+    m_preparedReadReservation = 0;
+    m_preparedRefreshFailed = false;
+    m_preparedRefreshCount = 0;
     releaseActiveLease();
     m_currentTrack = m_queue.at(m_queueIndex);
     m_activeSource = std::exchange(m_preparedSource, PlayableSource{});
@@ -6832,6 +7154,9 @@ void PlayerCore::onPreparedTrackStarted()
     m_sessionTracker->gapless(m_currentTrack, m_activeSource,
                               admitted ? admitted->sessionGeneration : ++m_playbackSessionGeneration,
                               admitted ? &*admitted : nullptr);
+    if (admitted) {
+        m_sessionTracker->updateSource(m_activeSource);
+    }
     const auto gaplessState = triggered
         ? muzaiten::PlayInstanceState::Paused
         : muzaiten::PlayInstanceState::Audible;

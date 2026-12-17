@@ -146,7 +146,7 @@ public:
     int indexOfOccurrence(const QString &occurrenceId) const;
     QString preparedOccurrenceId() const { return m_preparedOccurrenceId; }
     const PlayableSource &preparedSource() const { return m_preparedSource; }
-    bool hasArmedServiceHandoff() const { return m_serviceHandoff.has_value(); }
+    bool hasArmedServiceHandoff() const { return m_serviceHandoff.has_value() && !m_serviceHandoff->refreshing; }
     static QString defaultActorId() { return QStringLiteral("default"); }
     QString playbackStallReason() const;
     QString playbackErrorCode() const;
@@ -524,6 +524,10 @@ private:
     void cancelDeeperPrefetch();
     void startDeeperPrefetch(int depth);
     void revalidatePreparedLease();
+    qint64 preparedSourceExpiryMs() const;
+    bool preparedSourceNeedsRefresh(bool armed) const;
+    void schedulePreparedRefreshTimer();
+    void refreshPreparedSource(bool keepAdmittedHandoff);
     bool serviceHandoffEligible() const;
     void maybeArmServiceHandoff();
     void disarmServiceHandoff(const char *reason);
@@ -658,6 +662,11 @@ private:
     Async::RequestId m_prepareResolveRequest = 0;
     Async::RequestId m_leaseCheckRequest = 0;
     Async::RequestId m_preparedCheckRequest = 0;
+    Async::RequestId m_preparedRefreshRequest = 0;
+    QTimer m_preparedRefreshTimer;
+    quint64 m_preparedReadReservation = 0;
+    bool m_preparedRefreshFailed = false;
+    int m_preparedRefreshCount = 0;
     Async::RequestId m_bootResolveRequest = 0;
     Async::RequestId m_deeperResolveRequest = 0;
     quint64 m_deeperGeneration = 0;
@@ -770,6 +779,8 @@ private:
         quint64 generation;
         quint64 attempt;
         std::optional<PlaybackSessionEvent> admitted;
+        bool admitting = false;
+        bool refreshing = false;
     };
     std::optional<ServiceHandoff> m_serviceHandoff;
     quint64 m_handoffGeneration = 0;
