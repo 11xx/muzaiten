@@ -253,7 +253,8 @@ public:
     void backfillCurrentTrackDuration(qint64 durationMs);
 
     // -- queue mutation ------------------------------------------------------
-    void appendAndPlay(const Track &track, const QString &actorId = {}, int insertRow = -1);
+    void appendAndPlay(const Track &track, const QString &actorId = {}, int insertRow = -1,
+                       quint64 timingAttempt = 0);
     void playTracksNext(const QVector<Track> &tracks, const QString &actorId = {});
     void appendTracks(const QVector<Track> &tracks, const QString &actorId = {});
     void restoreEnqueuedTracks(const QVector<std::pair<qsizetype, Track>> &placements);

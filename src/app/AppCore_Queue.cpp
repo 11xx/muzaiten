@@ -2276,13 +2276,15 @@ QJsonObject AppCore::submitQueueTracks(const QVector<Track> &tracks, QueuePlacem
         m_output->invalidatePendingTransport();
         m_playbackStateKeeper->invalidateResume();
     }
+    quint64 attempt = 0;
     if (replace) {
         m_queueSession->snapshotCurrentQueueAsPrevious();
         stopRadio();
         m_queueSession->markQueueAsSpontaneous({}, /*preserveGenerated=*/false);
         m_player->resetQueue(hydrated, startIndex, -1, PlayerCore::QueueResetIntent::IntentionalReplace, actorId, false);
     } else if (placement == QueuePlacement::Play && hydrated.size() == 1) {
-        m_player->appendAndPlay(hydrated.front(), actorId, intendedAppendRow());
+        attempt = PlaybackTiming::request(true);
+        m_player->appendAndPlay(hydrated.front(), actorId, intendedAppendRow(), attempt);
     } else if (next) {
         m_player->playTracksNext(hydrated, actorId);
     } else {
@@ -2292,7 +2294,6 @@ QJsonObject AppCore::submitQueueTracks(const QVector<Track> &tracks, QueuePlacem
             : std::clamp(replaceStartIndex, 0, static_cast<int>(hydrated.size()) - 1);
         startIndex = appendBase + offset;
     }
-    quint64 attempt = 0;
     if (start && !(placement == QueuePlacement::Play && hydrated.size() == 1)) {
         attempt = PlaybackTiming::request(startIndex >= 0 && startIndex < m_player->queue().size());
         m_player->playAt(startIndex, true, false, /*explicitJump=*/true, true, ResolvePurpose::Play, attempt);

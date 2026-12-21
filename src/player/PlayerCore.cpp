@@ -3311,9 +3311,10 @@ void PlayerCore::setVolume(double volume0To1)
     emit volumeChanged(m_volume);
 }
 
-void PlayerCore::appendAndPlay(const Track &track, const QString &actorId, int insertRow)
+void PlayerCore::appendAndPlay(const Track &track, const QString &actorId, int insertRow, quint64 timingAttempt)
 {
     if (!acceptTrack(track)) {
+        if (timingAttempt) PlaybackTiming::mark(timingAttempt, "play-rejected", false);
         return;
     }
     m_routeWait.reset();
@@ -3335,13 +3336,13 @@ void PlayerCore::appendAndPlay(const Track &track, const QString &actorId, int i
                 emit queueTracksChanged({index});
             }
         }
-        playAt(index, true, false, /*explicitJump=*/true);
+        playAt(index, true, false, /*explicitJump=*/true, true, ResolvePurpose::Play, timingAttempt);
         return;
     }
 
     if (insertRow >= 0 && insertRow < m_queue.size()) {
         insertTracksAt(insertRow, {track}, actorId);
-        playAt(insertRow, true, false, /*explicitJump=*/true);
+        playAt(insertRow, true, false, /*explicitJump=*/true, true, ResolvePurpose::Play, timingAttempt);
         return;
     }
 
@@ -3369,7 +3370,7 @@ void PlayerCore::appendAndPlay(const Track &track, const QString &actorId, int i
     }
     m_queueRevision->advance();
     emit queueChanged();
-    playAt(static_cast<int>(m_queue.size() - 1), true, false, /*explicitJump=*/true);
+    playAt(static_cast<int>(m_queue.size() - 1), true, false, /*explicitJump=*/true, true, ResolvePurpose::Play, timingAttempt);
 }
 
 void PlayerCore::playTracksNext(const QVector<Track> &tracks, const QString &actorId)
