@@ -683,9 +683,9 @@ In Files, use the mouse Back and Forward buttons or Alt+Left and Alt+Right to
 revisit directories with their selection and scroll position. Left, Backspace,
 and the Up button open the parent directory and record a visit in the history.
 
-## Extensions, YouTube Music, and Extensions Manager
+## Extensions and Extensions Manager
 
-Umber supports optional provider extensions, including YouTube Music.
+Umber supports optional provider extensions.
 
 - **Lazy activation and uncapped catalogue browsing:** enabled extensions with catalogue capability start on demand when opened, queuing initial browse/search queries until the helper finishes startup. The Extensions workspace renders all advertised destinations, full vertical scrolling, uncapped dynamic sections/cards/rows/actions, cursor pagination, unlimited detail breadcrumb navigation, account switching, and full item context menus.
 - **Browse history:** Back and Forward buttons, mouse Back and Forward, and

@@ -199,13 +199,9 @@ void TrackPropertiesDialog::rebuild()
             : (t.extensionListing && !t.extensionListing->service.isEmpty()
                    ? t.extensionListing->service
                    : (ref ? ref->extensionId : QStringLiteral("Extension")));
-        const QString webUrl = (ref && ref->extensionId == QLatin1String("org.muzaiten.ytm") && !ref->item.isEmpty())
-            ? QStringLiteral("https://music.youtube.com/watch?v=%1").arg(ref->item)
-            : QString();
         html += section(QStringLiteral("Source"), {
             {QStringLiteral("Service"), serviceLabel},
             {QStringLiteral("Item ID"), itemId},
-            {QStringLiteral("Web link"), webUrl},
         }, textColor, labelColor);
     } else {
         html += section(QStringLiteral("File"), {

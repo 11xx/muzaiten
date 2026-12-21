@@ -222,11 +222,11 @@ static void detail(const char *kind) {
         double y = ui->ext_scroll_y;
         reply("{\"ok\":true,\"serial\":11,\"collection_kind\":\"finite\",\"total_count\":null,"
               "\"items\":[{\"title\":\"AAA\",\"occurrence_key\":\"row-150\",\"kind\":\"track\","
-              "\"section_header\":\"Recommended \\u00b7 YouTube Music\"}]}");
+              "\"section_header\":\"Recommended \\u00b7 Example Service\"}]}");
         draw(640);
         CHECK(!drain()[0] && !state->ext_has_more && state->ext_item_count == 151);
         CHECK(state->ext_items[150].row_index == 150 && state->ext_items[0].item_serial == 11);
-        CHECK(!strcmp(state->ext_items[150].section_header, "Recommended \xC2\xB7 YouTube Music"));
+        CHECK(!strcmp(state->ext_items[150].section_header, "Recommended \xC2\xB7 Example Service"));
         CHECK(ui->ext_scroll_y >= y);
         return;
     }

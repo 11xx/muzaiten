@@ -2274,8 +2274,8 @@ static bool smoke_artwork_retry_pending_refless_fallback(mzt_renderer *rnd, cons
         mzt_visible_row_meta rm;
         memset(&rm, 0, sizeof(rm));
         rm.renders_artwork = true;
-        snprintf(rm.path, sizeof(rm.path), "muzaiten-ext:org.muzaiten.ytm/vid123");
-        snprintf(rm.listing_id, sizeof(rm.listing_id), "list_ytm_123");
+        snprintf(rm.path, sizeof(rm.path), "muzaiten-ext:org.example.music/vid123");
+        snprintf(rm.listing_id, sizeof(rm.listing_id), "list_example_123");
 
         mzt_art_sync_set rset;
         memset(&rset, 0, sizeof(rset));
@@ -2283,20 +2283,20 @@ static bool smoke_artwork_retry_pending_refless_fallback(mzt_renderer *rnd, cons
         if (rset.count != 1U || rset.items[0].source != MZT_ART_SRC_EXTENSION ||
             strncmp(rset.items[0].key, "art:", 4) != 0 ||
             rset.items[0].extension_id == NULL ||
-            strcmp(rset.items[0].extension_id, "org.muzaiten.ytm") != 0 ||
+            strcmp(rset.items[0].extension_id, "org.example.music") != 0 ||
             rset.items[0].media_uri == NULL ||
-            strcmp(rset.items[0].media_uri, "muzaiten-ext:org.muzaiten.ytm/vid123") != 0 ||
+            strcmp(rset.items[0].media_uri, "muzaiten-ext:org.example.music/vid123") != 0 ||
             rset.items[0].listing_id == NULL ||
-            strcmp(rset.items[0].listing_id, "list_ytm_123") != 0) {
+            strcmp(rset.items[0].listing_id, "list_example_123") != 0) {
             fprintf(stderr, "smoke-art-v2: ref-less ext row skipped or malformed count=%zu\n", rset.count);
             goto done;
         }
         if (!mzt_ipc_artwork_sync(ipc, 120, rset.items, rset.count)) goto done;
         (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
         if (strstr(wire, "\"source\":\"extension\"") == NULL ||
-            strstr(wire, "\"extension_id\":\"org.muzaiten.ytm\"") == NULL ||
-            strstr(wire, "\"media_uri\":\"muzaiten-ext:org.muzaiten.ytm/vid123\"") == NULL ||
-            strstr(wire, "\"listing_id\":\"list_ytm_123\"") == NULL) {
+            strstr(wire, "\"extension_id\":\"org.example.music\"") == NULL ||
+            strstr(wire, "\"media_uri\":\"muzaiten-ext:org.example.music/vid123\"") == NULL ||
+            strstr(wire, "\"listing_id\":\"list_example_123\"") == NULL) {
             fprintf(stderr, "smoke-art-v2: ref-less ext wire serialization failed: %.300s\n", wire);
             goto done;
         }
@@ -2333,7 +2333,7 @@ static bool smoke_artwork_retry_pending_refless_fallback(mzt_renderer *rnd, cons
             "{\"index\":1,\"title\":\"Thumb Cover\",\"artist\":\"B\",\"album\":\"Alb2\","
             "\"path\":\"/music/fb_thumb.flac\",\"duration_sec\":190.0},"
             "{\"index\":2,\"title\":\"Refless Ext\",\"artist\":\"C\",\"album\":\"Alb3\","
-            "\"path\":\"muzaiten-ext:org.muzaiten.ytm/vid999\",\"listing_id\":\"list_999\",\"duration_sec\":200.0}"
+            "\"path\":\"muzaiten-ext:org.example.music/vid999\",\"listing_id\":\"list_999\",\"duration_sec\":200.0}"
             "]}")) {
         goto done;
     }
@@ -2361,7 +2361,7 @@ static bool smoke_artwork_retry_pending_refless_fallback(mzt_renderer *rnd, cons
         ui->vis_rows[1].fallback_kind != (uint8_t)MZT_FALLBACK_THUMBHASH ||
         ui->vis_rows[2].fallback_kind != (uint8_t)MZT_FALLBACK_VINYL ||
         strcmp(ui->vis_rows[2].listing_id, "list_999") != 0 ||
-        strcmp(ui->vis_rows[2].ext_id, "org.muzaiten.ytm") != 0) {
+        strcmp(ui->vis_rows[2].ext_id, "org.example.music") != 0) {
         fprintf(stderr, "smoke-art-v2: fallback_kind mismatch count=%d fk=(%u,%u,%u) lid=%s eid=%s\n",
                 ui->vis_row_count,
                 ui->vis_row_count > 0 ? (unsigned)ui->vis_rows[0].fallback_kind : 0U,
@@ -2377,7 +2377,7 @@ static bool smoke_artwork_retry_pending_refless_fallback(mzt_renderer *rnd, cons
     mzt_ui_sync_live_ipc(ui, ipc, 3000.0);
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     if (strstr(wire, "\"listing_id\":\"list_999\"") == NULL ||
-        strstr(wire, "\"media_uri\":\"muzaiten-ext:org.muzaiten.ytm/vid999\"") == NULL) {
+        strstr(wire, "\"media_uri\":\"muzaiten-ext:org.example.music/vid999\"") == NULL) {
         fprintf(stderr, "smoke-art-v2: live queue sync missing refless ext fields wire=%.300s\n", wire);
         goto done;
     }
@@ -4415,7 +4415,7 @@ static bool smoke_s3b_fixes_dialogs_ipc(mzt_renderer *rnd, int width, int height
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
         !smoke_frame_has_text(&frame, 0, "Fixture Radio: Stations") ||
         !smoke_frame_has_text(&frame, 0, "Fixture Radio: Refresh stations") ||
-        smoke_frame_has_text(&frame, 0, "YouTube Music: Library") ||
+        smoke_frame_has_text(&frame, 0, "Example Service: Library") ||
         !smoke_click_label(ui, ipc, &frame, "Fixture Radio: Refresh stations")) goto done;
     (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
     if (!strstr(wire, "\"command\":\"extensions-invoke\"") || !strstr(wire, "\"action\":\"refresh\"")) goto done;
@@ -8163,11 +8163,11 @@ static bool smoke_playlist_extension_add(mzt_renderer *rnd) {
         "\"ok\":true,\"revision\":2,\"playlists\":[{\"id\":9,\"core_id\":\"pl-9\",\"name\":\"Local Mix\",\"track_count\":1}]") ||
         !smoke_reply(peer, ipc, smoke_command_id(wire, "observed-playlists"),
         "\"ok\":true,\"playlists\":[{\"id\":\"obs-1\",\"title\":\"Remote Mix\",\"count\":3,"
-        "\"extension\":\"ytm\",\"service\":\"youtube-music\",\"collection_kind\":\"finite\",\"independent\":false}]")) goto done;
+        "\"extension\":\"example.service\",\"service\":\"example-music\",\"collection_kind\":\"finite\",\"independent\":false}]")) goto done;
 
     mzt_playlist_add_item item = {0};
-    cat_copy(item.path, sizeof(item.path), "muzaiten-ext:ytm/vid-42");
-    cat_copy(item.ext_connection_id, sizeof(item.ext_connection_id), "conn-ytm");
+    cat_copy(item.path, sizeof(item.path), "muzaiten-ext:example.service/vid-42");
+    cat_copy(item.ext_connection_id, sizeof(item.ext_connection_id), "conn-example-1");
     cat_copy(item.title, sizeof(item.title), "Ext Song");
     cat_copy(item.artist, sizeof(item.artist), "Ext Artist");
     cat_copy(item.album, sizeof(item.album), "Ext Album");
@@ -8189,9 +8189,9 @@ static bool smoke_playlist_extension_add(mzt_renderer *rnd) {
     if (ui->active_modal != MZT_MODAL_NONE || ui->status_notice[0] != '\0' || st->notice_seq != notice_before) goto done;
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     uint64_t add_id = smoke_command_id(wire, "playlist-add-items");
-    if (!add_id || !strstr(wire, "\"paths\":[\"muzaiten-ext:ytm/vid-42\"]") ||
-        !strstr(wire, "\"items\":[{\"path\":\"muzaiten-ext:ytm/vid-42\"") ||
-        !strstr(wire, "\"extension_connection_id\":\"conn-ytm\"") ||
+    if (!add_id || !strstr(wire, "\"paths\":[\"muzaiten-ext:example.service/vid-42\"]") ||
+        !strstr(wire, "\"items\":[{\"path\":\"muzaiten-ext:example.service/vid-42\"") ||
+        !strstr(wire, "\"extension_connection_id\":\"conn-example-1\"") ||
         !strstr(wire, "\"route_id\":\"11111111-1111-1111-1111-111111111111\"") ||
         !strstr(wire, "\"serial\":7") || !strstr(wire, "\"row\":3")) goto done;
     if (!smoke_reply(peer, ipc, add_id, "\"ok\":false,\"error\":\"Extension account not connected\"")) goto done;
@@ -8225,7 +8225,7 @@ static bool smoke_playlist_extension_add(mzt_renderer *rnd) {
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     uint64_t obs_add_id = smoke_command_id(wire, "observed-diff");
     if (!obs_add_id || !strstr(wire, "\"action\":\"add\"") || !strstr(wire, "\"id\":\"obs-1\"") ||
-        !strstr(wire, "\"path\":\"muzaiten-ext:ytm/vid-42\"")) goto done;
+        !strstr(wire, "\"path\":\"muzaiten-ext:example.service/vid-42\"")) goto done;
     if (!smoke_reply(peer, ipc, obs_add_id, "\"ok\":true,\"id\":\"obs-1\"")) goto done;
     if (st->notice_seq <= notice_before || st->notice_is_error ||
         !strstr(st->notice_text, "draft")) goto done;
@@ -8243,7 +8243,7 @@ static bool smoke_playlist_extension_add(mzt_renderer *rnd) {
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     uint64_t create_id = smoke_command_id(wire, "playlist-create");
     if (!create_id || !strstr(wire, "\"name\":\"Fresh Ext Playlist\"") ||
-        !strstr(wire, "\"items\":[{\"path\":\"muzaiten-ext:ytm/vid-42\"")) goto done;
+        !strstr(wire, "\"items\":[{\"path\":\"muzaiten-ext:example.service/vid-42\"")) goto done;
     if (!smoke_reply(peer, ipc, create_id, "\"ok\":true,\"added\":1,\"core_id\":\"pl-new\"")) goto done;
     if (st->notice_seq <= notice_before || st->notice_is_error ||
         !strstr(st->notice_text, "Created playlist")) goto done;
@@ -9553,13 +9553,13 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         syn_q2->dynamic_queue_has_more = false;
         /* Queue inline Autoplay separator with softer middle dot opacity */
         for (int qi = 5; qi < 60; ++qi) q2_items[qi].is_generated = true;
-        cat_copy(syn_q2->queue_autoplay_source, sizeof(syn_q2->queue_autoplay_source), "YouTube Music");
+        cat_copy(syn_q2->queue_autoplay_source, sizeof(syn_q2->queue_autoplay_source), "Example Service");
         ui->queue_scroll_y = 0.0;
         q_ok = q_ok && mzt_ui_build_frame(ui, width, height, syn_q2, rnd, &uf) &&
                ui->last_table_total_rows == 60 &&
                ui->vis_row_count > 6 && ui->vis_rows[5].is_separator && ui->vis_rows[6].global_index == 5 &&
                smoke_frame_has_text(&uf, 0U, "Autoplay") &&
-               smoke_frame_has_text(&uf, 0U, "YouTube Music");
+               smoke_frame_has_text(&uf, 0U, "Example Service");
         if (q_ok) {
             uint32_t lbl_a = 0U, dot_a = 255U;
             for (uint32_t k = 0U; k < uf.count; ++k) {
@@ -10286,9 +10286,9 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
             exts[0].connected = false;
             exts[0].has_catalogue = true;
 
-            /* Extension 1: lazy-stopped YouTube Music (connected=false, enabled=true, can_invoke_actions=true) */
-            cat_copy(exts[1].id, sizeof(exts[1].id), "youtube-music");
-            cat_copy(exts[1].name, sizeof(exts[1].name), "YouTube Music");
+            /* Extension 1: lazy-stopped Example Service (connected=false, enabled=true, can_invoke_actions=true) */
+            cat_copy(exts[1].id, sizeof(exts[1].id), "example.service");
+            cat_copy(exts[1].name, sizeof(exts[1].name), "Example Service");
             cat_copy(exts[1].version, sizeof(exts[1].version), "0.4.0");
             cat_copy(exts[1].state, sizeof(exts[1].state), "stopped");
             exts[1].enabled = true;
@@ -10319,7 +10319,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
             syn_lazy->ext_loading = true;
             bool frame_ok = mzt_ui_build_frame(ui, width, height, syn_lazy, rnd, &uf) &&
                             validate_frame_geometry(ui, &ui->last_gframe, vw, vh, "ext-lazy-stopped") &&
-                            buf_contains_bytes(ui->text_arena, ui->text_used, "Starting YouTube Music") &&
+                            buf_contains_bytes(ui->text_arena, ui->text_used, "Starting Example Service") &&
                             !buf_contains_bytes(ui->text_arena, ui->text_used, "\xE2\x80\x94");
             mzt_ui_post_draw_scrub(ui);
             lazy_ok = dis_ok && stop_ok && fallback_ok && frame_ok;
@@ -10356,8 +10356,8 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
             syn_u->extension_count = 1U;
             syn_u->extension_cap = 1U;
 
-            cat_copy(exts[0].id, sizeof(exts[0].id), "youtube-music");
-            cat_copy(exts[0].name, sizeof(exts[0].name), "YouTube Music");
+            cat_copy(exts[0].id, sizeof(exts[0].id), "example.service");
+            cat_copy(exts[0].name, sizeof(exts[0].name), "Example Service");
             cat_copy(exts[0].state, sizeof(exts[0].state), "ready");
             exts[0].enabled = true;
             exts[0].can_invoke_actions = true;
@@ -10398,7 +10398,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
             syn_u->ext_action_cap = 2U;
 
             syn_u->ext_route_open = true;
-            cat_copy(syn_u->ext_active_id, sizeof(syn_u->ext_active_id), "youtube-music");
+            cat_copy(syn_u->ext_active_id, sizeof(syn_u->ext_active_id), "example.service");
             cat_copy(syn_u->ext_destination, sizeof(syn_u->ext_destination), "home");
             syn_u->ext_has_more = true;
             cat_copy(syn_u->ext_next_cursor, sizeof(syn_u->ext_next_cursor), "cursor_page_2");
@@ -10424,7 +10424,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     secs[s].row_indices[r] = item_pos;
                     mzt_ext_item *it = &items[item_pos];
                     it->row_index = item_pos;
-                    cat_copy(it->service, sizeof(it->service), "ytm");
+                    cat_copy(it->service, sizeof(it->service), "example.service");
                     if (k_sec_list[s]) {
                         cat_copy(it->kind, sizeof(it->kind), "track");
                         cat_copy(it->item_type, sizeof(it->item_type), "track");
@@ -10575,15 +10575,15 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 mst->ext_vault.unlocked && mst->ext_vault.exists &&
                 mzt_ipc_ext_vault_lock(mgr_ipc) && !mst->ext_vault.unlocked &&
                 mzt_ipc_ext_vault_select_backend(mgr_ipc, "memory") && !mst->ext_vault.persistent &&
-                mzt_ipc_ext_signin_begin(mgr_ipc, "youtube-music", "default", 1, NULL) &&
+                mzt_ipc_ext_signin_begin(mgr_ipc, "example.service", "default", 1, NULL) &&
                 mst->ext_signin.active &&
                 strcmp(mst->ext_signin.stage, "device_code") == 0 &&
                 mst->ext_signin.user_code[0] != '\0' &&
-                mzt_ipc_ext_signin_launch(mgr_ipc, "youtube-music", mst->ext_signin.owner, mst->ext_signin.ticket);
+                mzt_ipc_ext_signin_launch(mgr_ipc, "example.service", mst->ext_signin.owner, mst->ext_signin.ticket);
             char launch_url[256] = "";
             mzt_ipc_ext_signin_take_launch_url(mgr_ipc, launch_url, sizeof(launch_url));
             demo_ipc_ok = demo_ipc_ok && (launch_url[0] != '\0') &&
-                          mzt_ipc_ext_signin_cancel(mgr_ipc, "youtube-music", mst->ext_signin.owner) &&
+                          mzt_ipc_ext_signin_cancel(mgr_ipc, "example.service", mst->ext_signin.owner) &&
                           !mst->ext_signin.active &&
                           mzt_ipc_ext_set_online_checks(mgr_ipc, false) && !mst->ext_online_checks &&
                           mzt_ipc_ext_set_online_checks(mgr_ipc, true) && mst->ext_online_checks;
@@ -10597,8 +10597,8 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
             syn_mgr->extension_count = 2U;
             syn_mgr->extension_cap = 2U;
 
-            cat_copy(exts[0].id, sizeof(exts[0].id), "youtube-music");
-            cat_copy(exts[0].name, sizeof(exts[0].name), "YouTube Music");
+            cat_copy(exts[0].id, sizeof(exts[0].id), "example.service");
+            cat_copy(exts[0].name, sizeof(exts[0].name), "Example Service");
             cat_copy(exts[0].version, sizeof(exts[0].version), "0.4.0");
             cat_copy(exts[0].latest_version, sizeof(exts[0].latest_version), "0.4.1");
             cat_copy(exts[0].state, sizeof(exts[0].state), "needs-sign-in");
@@ -10616,8 +10616,8 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
             exts[0].connection_count = 1;
             exts[0].connection_cap = 1;
 
-            cat_copy(exts[1].id, sizeof(exts[1].id), "bandcamp");
-            cat_copy(exts[1].name, sizeof(exts[1].name), "Bandcamp");
+            cat_copy(exts[1].id, sizeof(exts[1].id), "example.alt");
+            cat_copy(exts[1].name, sizeof(exts[1].name), "Example Alt");
             cat_copy(exts[1].version, sizeof(exts[1].version), "0.1.0");
             cat_copy(exts[1].state, sizeof(exts[1].state), "disabled");
             exts[1].enabled = false;
@@ -10633,9 +10633,9 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
 
             syn_mgr->ext_signin.active = true;
             syn_mgr->ext_signin.can_launch = true;
-            cat_copy(syn_mgr->ext_signin.extension_id, sizeof(syn_mgr->ext_signin.extension_id), "youtube-music");
+            cat_copy(syn_mgr->ext_signin.extension_id, sizeof(syn_mgr->ext_signin.extension_id), "example.service");
             cat_copy(syn_mgr->ext_signin.stage, sizeof(syn_mgr->ext_signin.stage), "device_code");
-            cat_copy(syn_mgr->ext_signin.title, sizeof(syn_mgr->ext_signin.title), "Sign in to YouTube Music");
+            cat_copy(syn_mgr->ext_signin.title, sizeof(syn_mgr->ext_signin.title), "Sign in to Example Service");
             cat_copy(syn_mgr->ext_signin.message, sizeof(syn_mgr->ext_signin.message), "Enter this code in your browser.");
             cat_copy(syn_mgr->ext_signin.user_code, sizeof(syn_mgr->ext_signin.user_code), "WXYZ-1234");
             cat_copy(syn_mgr->ext_signin.verification_uri, sizeof(syn_mgr->ext_signin.verification_uri),
@@ -13426,8 +13426,8 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     syn_p->stop_after_remaining_tracks = 2;
                     syn_p->extensions = ex;
                     syn_p->extension_count = 1U;
-                    cat_copy(ex[0].id, sizeof(ex[0].id), "ytmusic");
-                    cat_copy(ex[0].name, sizeof(ex[0].name), "YT Music");
+                    cat_copy(ex[0].id, sizeof(ex[0].id), "example.service");
+                    cat_copy(ex[0].name, sizeof(ex[0].name), "Example Service");
                     ex[0].enabled = true;
                     ex[0].connected = false;
                     ex[0].sign_in_available = true;
@@ -13947,8 +13947,8 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 rsyn->extensions_loaded = true;
                 rsyn->extensions = rexts;
                 rsyn->extension_count = 1U;
-                snprintf(rexts[0].id, sizeof(rexts[0].id), "%s", "ytmusic");
-                snprintf(rexts[0].name, sizeof(rexts[0].name), "%s", "YouTube Music");
+                snprintf(rexts[0].id, sizeof(rexts[0].id), "%s", "example.service");
+                snprintf(rexts[0].name, sizeof(rexts[0].name), "%s", "Example Service");
                 snprintf(rexts[0].version, sizeof(rexts[0].version), "%s", "0.2.3");
                 snprintf(rexts[0].state, sizeof(rexts[0].state), "%s", "ready");
                 rexts[0].enabled = true;

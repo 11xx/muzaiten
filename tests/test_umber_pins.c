@@ -466,7 +466,7 @@ static void test_sensitive_surfaces_refused(void) {
     mzt_dialogs_close(fx.ui, fx.win);
 
     /* 4. MZT_DLG_EXTENSION_WORKFLOW copy credentials (workflow == 2) */
-    mzt_dialogs_open_extension_workflow(fx.ui, "qobuz", 2, fx.ipc, fx.win);
+    mzt_dialogs_open_extension_workflow(fx.ui, "example.service", 2, fx.ipc, fx.win);
     assert_sensitive_refusal(&fx, NULL, false);
     mzt_dialogs_close(fx.ui, fx.win);
 

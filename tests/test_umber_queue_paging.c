@@ -755,8 +755,8 @@ int main(void) {
 
     /* Generic Queue Autoplay separator: O(1) mapping, non-playable, keyboard skip, muted middle dot. */
     push("{\"type\":\"delta\",\"domain\":\"queue\",\"queue_size\":4,\"queue_revision\":9,"
-         "\"queue_autoplay_source\":\"YouTube Music\",\"queue_can_generate\":true,"
-         "\"status\":{\"queue\":{\"queue_autoplay_source\":\"YouTube Music\"}}}");
+         "\"queue_autoplay_source\":\"Example Service\",\"queue_can_generate\":true,"
+         "\"status\":{\"queue\":{\"queue_autoplay_source\":\"Example Service\"}}}");
     push("{\"ok\":true,\"revision\":9,\"offset\":0,\"total\":4,\"tracks\":["
          "{\"index\":0,\"occurrence_id\":\"m0\",\"title\":\"Manual 1\",\"is_generated\":false},"
          "{\"index\":1,\"occurrence_id\":\"m1\",\"title\":\"Manual 2\",\"is_generated\":false},"
@@ -778,7 +778,7 @@ int main(void) {
         if (cmd->kind != UMBER_TEXT || !cmd->text) continue;
         if (cmd->length == 8U && memcmp(cmd->text, "Autoplay", 8U) == 0) ap_alpha = (cmd->colour >> 24) & 0xFFU;
         if (cmd->length == 4U && memcmp(cmd->text, " \xC2\xB7 ", 4U) == 0) dot_alpha = (cmd->colour >> 24) & 0xFFU;
-        if (cmd->length == 13U && memcmp(cmd->text, "YouTube Music", 13U) == 0) src_alpha = (cmd->colour >> 24) & 0xFFU;
+        if (cmd->length == 15U && memcmp(cmd->text, "Example Service", 15U) == 0) src_alpha = (cmd->colour >> 24) & 0xFFU;
     }
     CHECK(ap_alpha > 0U && src_alpha == ap_alpha && dot_alpha > 0U && dot_alpha < ap_alpha);
     /* Accessibility exposes non-interactive separator node. */
@@ -787,7 +787,7 @@ int main(void) {
     bool found_sep = false;
     for (size_t i = 0; i < tree->count; ++i) {
         if (!strcmp(tree->nodes[i].role, "separator") &&
-            !strcmp(tree->nodes[i].name, "Autoplay \xC2\xB7 YouTube Music")) {
+            !strcmp(tree->nodes[i].name, "Autoplay \xC2\xB7 Example Service")) {
             CHECK(tree->nodes[i].actions == 0U);
             found_sep = true;
         }

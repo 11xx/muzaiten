@@ -2034,9 +2034,6 @@ void AppCore::pumpExtensionQueueBackfill()
 
     const auto routing = m_extensions->serviceRouting();
     const auto &queue = m_player->queue();
-    QStringList ytmBatchIds;
-    QStringList ytmBatchAttemptKeys;
-    qsizetype ytmBatchBytes = 6; // "batch:"
     std::optional<PendingBackfillJob> chosen;
     for (const Track &t : queue) {
         if (!t.hasServiceSource()) continue;
@@ -2056,22 +2053,6 @@ void AppCore::pumpExtensionQueueBackfill()
         const auto ownerKey = extensionTrackOwnerKey(t, routing.get(), &route);
         if (!ownerKey || !ownerKey->valid()) continue;
 
-        if (ref->extensionId == QLatin1String("org.muzaiten.ytm")) {
-            const QString attemptKey = QStringLiteral("rec|") + ownerKey->cacheKey();
-            if (m_extensionBackfillAttempted.contains(attemptKey)
-                || m_extensionBackfillInFlightKeys.contains(attemptKey)) {
-                continue;
-            }
-            const qsizetype itemBytes = ref->item.toUtf8().size() + (ytmBatchIds.isEmpty() ? 0 : 1);
-            if (!ytmBatchIds.contains(ref->item) && ytmBatchIds.size() < 38
-                && ytmBatchBytes + itemBytes <= 480) {
-                ytmBatchIds.append(ref->item);
-                ytmBatchAttemptKeys.append(attemptKey);
-                ytmBatchBytes += itemBytes;
-            }
-            continue;
-        }
-
         const QString primary = routing ? routing->primaryService(ref->extensionId) : QString{};
         const QString service = primary.isEmpty() ? ref->extensionId : primary;
         if (!t.extensionAlbumKey.isEmpty()) {
@@ -2090,23 +2071,11 @@ void AppCore::pumpExtensionQueueBackfill()
             }
         }
     }
-    QStringList attemptKeys;
-    if (!ytmBatchIds.isEmpty()) {
-        attemptKeys = ytmBatchAttemptKeys;
-        const QString ytmId = QStringLiteral("org.muzaiten.ytm");
-        const QString ytmPrimary = routing ? routing->primaryService(ytmId) : QString{};
-        chosen = PendingBackfillJob{
-            ytmId,
-            readyConnections.value(ytmId).id,
-            ytmPrimary.isEmpty() ? QStringLiteral("ytm") : ytmPrimary,
-            {},
-            QStringLiteral("batch:") + ytmBatchIds.join(QLatin1Char(',')),
-            {},
-            {}
-        };
-    } else if (!chosen) {
+    if (!chosen) {
         return;
-    } else if (!chosen->attemptKey.isEmpty()) {
+    }
+    QStringList attemptKeys;
+    if (!chosen->attemptKey.isEmpty()) {
         attemptKeys.append(chosen->attemptKey);
     }
 
@@ -2120,7 +2089,6 @@ void AppCore::pumpExtensionQueueBackfill()
     ++m_extensionBackfillRequestsThisRev;
 
     const bool isRelease = !chosen->albumKey.isEmpty();
-    const bool isBatch = !isRelease && chosen->itemKey.startsWith(QLatin1String("batch:"));
     Reference queryRef;
     SubjectKind queryKind = SubjectKind::Recording;
     if (isRelease) {
@@ -2143,7 +2111,7 @@ void AppCore::pumpExtensionQueueBackfill()
     const QPointer<AppCore> guard(this);
 
     m_extensions->requestCatalogue(m_extensionBackfillOwner, extId, connIt.value(),
-        Detail{queryRef, queryKind, {}, isRelease ? 200 : (isBatch ? 50 : 1)},
+        Detail{queryRef, queryKind, {}, isRelease ? 200 : 1},
         [guard, extId, connId, attemptKeys, queryRef, isRelease](Async::Result<ExtensionCatalogue::Result> reply) {
             if (!guard || guard->m_shutdownStarted) return;
             guard->m_extensionBackfillInFlight = false;

@@ -120,13 +120,13 @@ are validated at discovery and covered by the approved manifest fingerprint.
 Manifests that omit them remain valid.
 
 ```json
-"services": ["youtube-music", "youtube"],
+"services": ["example.music", "example.media"],
 "service_items": {
-  "recording": {"service": "youtube", "item": "video"},
-  "release":   {"service": "youtube-music", "item": "album"},
-  "artist":    {"service": "youtube", "item": "channel"},
-  "playlist":  {"service": "youtube-music", "item": "playlist"},
-  "genre":     {"service": "youtube-music", "item": "genre"}
+  "recording": {"service": "example.media", "item": "video"},
+  "release":   {"service": "example.music", "item": "album"},
+  "artist":    {"service": "example.media", "item": "channel"},
+  "playlist":  {"service": "example.music", "item": "playlist"},
+  "genre":     {"service": "example.music", "item": "genre"}
 },
 "streaming_capacity": {
   "peak_live_leases": 2,

@@ -6391,7 +6391,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
 
     const mzt_ext_info *active_ext = live_ext ? mzt_pick_browsable_ext(ipc) : NULL;
     const char *active_ext_name_cur = (active_ext != NULL && active_ext->name[0] != '\0')
-        ? active_ext->name : "YouTube Music";
+        ? active_ext->name : "Extensions";
     char nav_attn_lbl_cur[160] = "";
     if (cfg->show_nav_bar) {
         (void)mzt_find_attention_extension(ipc, nav_attn_lbl_cur, sizeof(nav_attn_lbl_cur));
@@ -6573,7 +6573,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         push_player_bar_nodes(ui, ipc, n_root);
     }
 
-    /* 3. NavigationBar (skin nav_height, default 34 px, 30 px tab pills, 16 px divider before YouTube Music v) */
+    /* 3. NavigationBar (skin nav_height, default 34 px, 30 px tab pills, 16 px divider before Extensions v) */
     if (cfg->show_nav_bar) {
         float nav_h = mzt_ui_nav_height(ui);
         gishur_decl nb = gishur_decl_default(gishur_id_make(ID_NAV_BAR), n_root);
@@ -6595,7 +6595,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 mzt_push_node(ui->gctx, &dv);
             }
             const char *lbl = (tv == MZT_VIEW_EXTENSIONS)
-                ? ((active_ext != NULL && active_ext->name[0] != '\0') ? active_ext->name : "YouTube Music")
+                ? ((active_ext != NULL && active_ext->name[0] != '\0') ? active_ext->name : "Extensions")
                 : mzt_view_label(tv);
             float extra = (tv == MZT_VIEW_EXTENSIONS) ? 52.0f : 36.0f;
             float tw = mzt_measure_text_w(ui, lbl, STYLE_SMALL_BOLD) + extra;
@@ -6978,7 +6978,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
 
         bool in_crumbs = (ui->ext_nav_count > 0 || (live_ext && ipc->ext_in_detail));
         const char *hdr_ext_name = (active_ext != NULL && active_ext->name[0] != '\0')
-            ? active_ext->name : (live_ext ? "Extensions" : "YouTube Music");
+            ? active_ext->name : "Extensions";
         float title_w = in_crumbs ? 240.0f : (mzt_measure_text_w(ui, hdr_ext_name, STYLE_BODY_BOLD) + 12.0f);
         if (title_w < 96.0f) title_w = 96.0f;
         if (!in_crumbs && title_w > 170.0f) title_w = 170.0f;
@@ -7551,7 +7551,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                 b.x + 10.0f, floorf(b.y + (b.height - 14.0f) * 0.5f),
                                 14.0f, 14.0f, 0.0f, ic, 0U);
             const char *lbl = (tv == MZT_VIEW_EXTENSIONS)
-                ? ((active_ext != NULL && active_ext->name[0] != '\0') ? active_ext->name : "YouTube Music")
+                ? ((active_ext != NULL && active_ext->name[0] != '\0') ? active_ext->name : "Extensions")
                 : mzt_view_label(tv);
             float right_pad = (tv == MZT_VIEW_EXTENSIONS) ? 48.0f : 30.0f;
             gishur_box lbl_b = {b.x + 28.0f, b.y, b.width - right_pad, b.height, gishur_attach_idx_invalid(), 0U};
@@ -8240,7 +8240,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         const char *ext_q = p6_text_input_text(&ui->ext_search_input);
         const char *ext_name = (active_ext != NULL && active_ext->name[0] != '\0')
             ? active_ext->name
-            : (live_ext ? "Extensions" : "YouTube Music");
+            : "Extensions";
         const char *ext_id_key = (active_ext != NULL && active_ext->id[0] != '\0') ? active_ext->id : "demo";
         const char *cur_dest_key = ui->ext_active_dest[0] != '\0'
             ? ui->ext_active_dest : (live_ext && ipc->ext_destination[0] != '\0' ? ipc->ext_destination : "home");

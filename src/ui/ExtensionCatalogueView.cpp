@@ -915,7 +915,6 @@ QString serviceNameForItem(const Item &item, const QString &fallbackExt,
             return primary;
     }
     if (!item.source.ref.service.isEmpty()) return item.source.ref.service;
-    if (fallbackExt == u"org.muzaiten.ytm"_s) return u"ytm"_s;
     return fallbackExt;
 }
 
@@ -1775,7 +1774,7 @@ ExtensionCatalogue::Reference ExtensionCatalogueView::detailReferenceForItem(
         if (service.isEmpty() && routing) service = routing->primaryService(extension.id);
         hasDeclaredService = !service.isEmpty();
         if (service.isEmpty())
-            service = extension.id == u"org.muzaiten.ytm"_s ? u"ytm"_s : extension.id;
+            service = extension.id;
         itemType = u"playlist"_s;
         switch (kind) {
         case SubjectKind::Release: itemType = u"release"_s; break;

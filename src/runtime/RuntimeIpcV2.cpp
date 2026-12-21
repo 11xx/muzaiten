@@ -110,7 +110,6 @@ bool isPlaybackNoticeMessage(const QString &message)
         QStringLiteral("alsa"),     QStringLiteral("pipewire"), QStringLiteral("pulse"),
         QStringLiteral("stall"),    QStringLiteral("buffer"),   QStringLiteral("track"),
         QStringLiteral("mpv"),      QStringLiteral("ffmpeg"),   QStringLiteral("gstreamer"),
-        QStringLiteral("tidal"),    QStringLiteral("qobuz"),    QStringLiteral("bandcamp"),
         QStringLiteral("subsonic"),
     };
     for (const QString &term : kPlaybackTerms) {

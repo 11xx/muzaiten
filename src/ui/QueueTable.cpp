@@ -1820,22 +1820,10 @@ void QueueTable::showQueueMenu(const QPoint &pos)
         callbacks.findInLibrary = [this, track]() { emit trackLibraryRequested(track); };
         callbacks.openContainingDirectory = [this, track]() { emit findFileRequested(track); };
     }
-    callbacks.copyPath = [actionTracks, routing = m_serviceRouting]() {
+    callbacks.copyPath = [actionTracks]() {
         QStringList lines;
         lines.reserve(actionTracks.size());
         for (const Track &t : actionTracks) {
-            std::optional<MediaRef> ref;
-            if (routing && t.hasServiceSource()) {
-                const auto route = routing->routeTrack(t, ServiceRoutingTable::TrackUse::ExtensionAction);
-                if (route.status == ServiceRouteResult::Status::Routed) ref = MediaRef::fromUri(route.uri);
-            }
-            if (!ref) ref = MediaRef::fromUri(t.path);
-            if (ref) {
-                if (ref->extensionId == QLatin1String("org.muzaiten.ytm") && !ref->item.isEmpty()) {
-                    lines.append(QStringLiteral("https://music.youtube.com/watch?v=%1").arg(ref->item));
-                    continue;
-                }
-            }
             if (!t.path.isEmpty()) lines.append(t.path);
         }
         QGuiApplication::clipboard()->setText(lines.join(QLatin1Char('\n')));

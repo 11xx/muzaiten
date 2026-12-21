@@ -92,61 +92,6 @@ production protocol transport and GStreamer. It checks disabled output,
 private stderr filtering, request and lease joins, sink render, a refused
 redirect, and headers followed by a held response body.
 
-For a cross-project check, supply an explicitly built YTM helper and its
-matching manifest. The caller serves generated Opus audio, synthetic
-InnerTube responses and a PO token on private loopback. It approves the
-helper in the test profile with the optional `secrets` grant. A launcher
-fixture answers the helper's read of its `session` slot with a synthetic
-cookie and relays every other message unchanged, so the helper plays signed
-in without a real account or network access. The extension secrets checks
-cover the host's credential storage. The caller queues the synthetic row,
-starts it through IPC, and replays it through MPRIS. Both attempts must reach
-the sink in stage order, with the host stream fetcher's stages around the
-source stages. A helper that needs sign-in, lacks credential storage or
-refuses the play stops the check at once with its state, error and capability
-readiness.
-
-```sh
-tools/test-session build python3 -IB tests/check_ytm_playback_timing.py \
-  build /path/to/built/muzaiten-ytm /path/to/org.muzaiten.ytm.extension.json
-```
-
-### Managed YouTube Music release activation
-
-The `tests/check_ytm_release_activation.py` witness drives real staged
-`org.muzaiten.ytm` release archives built through `muzaiten-ytm`'s
-`tools/package-release.py` and Muzaiten's `tools/extension-release` with
-ephemeral OpenPGP keys. Against a build configured with
-`-DMUZAITEN_RELEASE_FIXTURES=ON` and a release `muzaiten-ytm` binary supporting
-`self-check` plus `/usr/bin/deno`, it verifies:
-
-- `--adopt-local` cutover from a local `org.muzaiten.ytm` install, refusing
-  adoption while the local manifest remains on disk and migrating the active
-  connection once removed.
-- Stage 1 offline pre-activation checks (`--allow-offline-activation` after a
-  deferred Phase 2 check, `--offline-only` with zero network requests, and
-  rejection of a broken `muzaiten-ytm-po-minter.js` even with
-  `--allow-offline-activation`), executing the real helper and Deno solver under
-  the runner's scrubbed environment.
-- Stage 1 loopback Phase 2 checks against a mock YouTube player server over the
-  online release feed: HTTP 200 valid player activates, HTTP 503 defers with
-  exit 75 without blacklisting the candidate version, and an unsupported player
-  script exits 1 and refuses activation without leaking untrusted response
-  bodies (even when `--allow-offline-activation` is passed).
-- Stage 2 post-activation probation rollback to the prior managed version on a
-  protocol `hello` mismatch.
-- Managed sibling file integrity rejection on a one-byte edit or symlink
-  replacement of `muzaiten-ytm-po-minter.js`.
-
-When invoked without `--ytm-repo`, `--ytm-bin`, or `--require`, the script
-auto-discovers a sibling `muzaiten-ytm` checkout and skips cleanly when the
-checkout, compatible release binary, or `/usr/bin/deno` is absent.
-
-```sh
-tools/test-session fixture-build python3 -IB tests/check_ytm_release_activation.py \
-  fixture-build --ytm-repo /path/to/muzaiten-ytm --ytm-bin /path/to/release/muzaiten-ytm
-```
-
 ### Fullscreen playback and artwork
 
 Build the desktop and the audio fixtures with `make build BUILD_TESTING=ON`.

@@ -620,7 +620,7 @@ static void workspace(mzt_access *a, const char *root) {
         const char *label = mzt_view_label(v);
         if (v == MZT_VIEW_EXTENSIONS) {
             const mzt_ext_info *ext = mzt_pick_browsable_ext(a->st);
-            label = ext && *ext->name ? ext->name : "YouTube Music";
+            label = ext && *ext->name ? ext->name : "Extensions";
         }
         node(a, nav, b, format(a, "frame/tab[%s]", mzt_view_name(v)),
              "tab", label, "", ENABLED | SELECTED(v == u->view), ACT);

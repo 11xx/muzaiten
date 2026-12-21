@@ -26,7 +26,7 @@ approve the changed manifest through the update flow. An unavailable optional
 feature leaves the helper usable. Compatibility depends on the protocol and
 required features.
 
-The YouTube Music manifest uses `protocol_versions: [1]`. Its
+A streaming extension manifest uses `protocol_versions: [1]`. Its
 `requires_features` should include `stream-transport` and `services` for
 stream handles and service routing. Its `optional_features` should include
 `streaming-capacity` and `prefetch` when ordinary playback works with default
@@ -193,7 +193,10 @@ execute permission.
 The first-party public key slot is `FIRST_PARTY_KEY` (base64 binary
 certificate) and `FIRST_PARTY_FINGERPRINT` in
 `src/extensions/release_worker.py`, embedded in the runtime. Both must
-be set for first-party installs. To rotate a publisher key, the current key
+be set for first-party installs. `FIRST_PARTY_KEY` is reserved for clean
+open-protocol or explicitly authorized extensions. Independent third-party
+extensions use pinned publisher keys (`--confirm-key`) or local installs with
+full feature parity. To rotate a publisher key, the current key
 signs the exact binary export of its successor. Pass that detached signature
 to the packager with `--rotation-signature FILE` along with the new certificate
 and fingerprint. The new key signs the metadata. A manual install requires
@@ -386,7 +389,7 @@ committed entries across a failed acknowledgement and preserves native edits
 on retry.
 
 Provider clients own their credentials and service-specific behavior and can
-be distributed independently. Muzaiten includes no Qobuz client. Separating
+be distributed independently. Muzaiten includes no proprietary streaming-service clients. Separating
 the packages does not determine a service's permission to use its API.
 
 See [state and paths](state-and-paths.md) for discovery and storage locations,

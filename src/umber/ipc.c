@@ -10993,8 +10993,8 @@ void mzt_ipc_load_bench_fixture(mzt_ipc *c) {
     if (s->extensions != NULL) {
         s->extension_cap = 1U;
         s->extension_count = 1U;
-        copy_str(s->extensions[0].id, sizeof(s->extensions[0].id), "ytmusic");
-        copy_str(s->extensions[0].name, sizeof(s->extensions[0].name), "YouTube Music");
+        copy_str(s->extensions[0].id, sizeof(s->extensions[0].id), "example.service");
+        copy_str(s->extensions[0].name, sizeof(s->extensions[0].name), "Example Service");
         copy_str(s->extensions[0].state, sizeof(s->extensions[0].state), "ready");
         s->extensions[0].enabled = true;
         s->extensions[0].connected = true;
@@ -11041,7 +11041,7 @@ void mzt_ipc_load_bench_fixture(mzt_ipc *c) {
             }
         }
     }
-    copy_str(s->ext_active_id, sizeof(s->ext_active_id), "ytmusic");
+    copy_str(s->ext_active_id, sizeof(s->ext_active_id), "example.service");
     s->extensions_loaded = true;
     clear_active_details(c);
     s->ext_route_open = true;
@@ -14689,9 +14689,9 @@ bool mzt_ipc_fetch_extensions_status(mzt_ipc *c) {
         if (c->st.extension_count == 0U) {
             mzt_ext_info *exts = (mzt_ext_info *)calloc(2U, sizeof(*exts));
             if (exts != NULL) {
-                /* 0: YouTube Music (Ready) */
-                copy_str(exts[0].id, sizeof(exts[0].id), "ytmusic");
-                copy_str(exts[0].name, sizeof(exts[0].name), "YouTube Music");
+                /* 0: Example Service (Ready) */
+                copy_str(exts[0].id, sizeof(exts[0].id), "example.service");
+                copy_str(exts[0].name, sizeof(exts[0].name), "Example Service");
                 copy_str(exts[0].version, sizeof(exts[0].version), "1.4.2");
                 copy_str(exts[0].publisher, sizeof(exts[0].publisher), "Signed · Managed");
                 copy_str(exts[0].state, sizeof(exts[0].state), "ready");
@@ -14716,7 +14716,7 @@ bool mzt_ipc_fetch_extensions_status(mzt_ipc *c) {
                 if (exts[0].connections != NULL) {
                     exts[0].connection_cap = 1;
                     exts[0].connection_count = 1;
-                    copy_str(exts[0].connections[0].connection, sizeof(exts[0].connections[0].connection), "conn-ytm-1");
+                    copy_str(exts[0].connections[0].connection, sizeof(exts[0].connections[0].connection), "conn-example-1");
                     exts[0].connections[0].generation = 1;
                     exts[0].connections[0].connected = true;
                     copy_str(exts[0].connections[0].account_label, sizeof(exts[0].connections[0].account_label), "Studio Listener");

@@ -278,16 +278,16 @@ static void test_add_to_playlist_observed_and_extension(void) {
     mzt_json_free(state->workflows[MZT_WORKFLOW_OBS_LIST].data);
     const char *obs_json =
         "{\"ok\":true,\"playlists\":["
-        "{\"id\":\"obs-ytm-1\",\"title\":\"YTM Favorites\",\"count\":14,"
-        "\"extension\":\"ytm\",\"service\":\"youtube-music\",\"collection_kind\":\"finite\",\"independent\":false},"
+        "{\"id\":\"obs-ext-1\",\"title\":\"Example Favorites\",\"count\":14,"
+        "\"extension\":\"example.service\",\"service\":\"example-music\",\"collection_kind\":\"finite\",\"independent\":false},"
         "{\"id\":\"obs-gen-1\",\"title\":\"Auto Mix\",\"count\":25,"
-        "\"extension\":\"ytm\",\"service\":\"youtube-music\",\"collection_kind\":\"generated\",\"independent\":false}"
+        "\"extension\":\"example.service\",\"service\":\"example-music\",\"collection_kind\":\"generated\",\"independent\":false}"
         "]}";
     state->workflows[MZT_WORKFLOW_OBS_LIST].data = mzt_json_parse(obs_json, strlen(obs_json));
     CHECK(state->workflows[MZT_WORKFLOW_OBS_LIST].data != NULL);
 
     mzt_playlist_add_item ext_item = {0};
-    snprintf(ext_item.path, sizeof(ext_item.path), "muzaiten-ext:ytm/vid-77");
+    snprintf(ext_item.path, sizeof(ext_item.path), "muzaiten-ext:example.service/vid-77");
     snprintf(ext_item.ext_connection_id, sizeof(ext_item.ext_connection_id), "conn-1");
     snprintf(ext_item.title, sizeof(ext_item.title), "Midnight Stream");
     snprintf(ext_item.artist, sizeof(ext_item.artist), "Stream Artist");
@@ -309,19 +309,19 @@ static void test_add_to_playlist_observed_and_extension(void) {
     CHECK(frame_has_text(&last_frame, "Stream Artist"));
     CHECK(frame_has_text(&last_frame, "3:32"));
     CHECK(mzt_add_pl_total_count(ui, state, NULL) == 5);
-    CHECK(find_node("modal/observed[obs-ytm-1]") != NULL);
+    CHECK(find_node("modal/observed[obs-ext-1]") != NULL);
     CHECK(find_node("modal/observed[obs-gen-1]") == NULL);
-    CHECK(frame_has_text(&last_frame, "YTM Favorites"));
-    CHECK(frame_has_text(&last_frame, "youtube-music (draft)"));
+    CHECK(frame_has_text(&last_frame, "Example Favorites"));
+    CHECK(frame_has_text(&last_frame, "example-music (draft)"));
 
     /* Filtering for observed playlist selects it and tracks observed_id cleanly. */
-    act_expect((ush_access_request){.op = "act.text", .node = "modal/playlist-search", .text = "ytm"}, NULL);
+    act_expect((ush_access_request){.op = "act.text", .node = "modal/playlist-search", .text = "example"}, NULL);
     CHECK(mzt_add_pl_visible_count(ui, state, NULL) == 1);
-    CHECK(strcmp(ui->add_pl_selected_observed_id, "obs-ytm-1") == 0);
+    CHECK(strcmp(ui->add_pl_selected_observed_id, "obs-ext-1") == 0);
     const char *obs_id = NULL;
     char origin[128] = "";
     CHECK(mzt_add_pl_is_observed(ui, state, ui->add_pl_selected_idx, &obs_id, origin, sizeof(origin)));
-    CHECK(obs_id != NULL && strcmp(obs_id, "obs-ytm-1") == 0);
+    CHECK(obs_id != NULL && strcmp(obs_id, "obs-ext-1") == 0);
 
     send_key(SDLK_ESCAPE, SDL_KMOD_NONE);
     send_key(SDLK_ESCAPE, SDL_KMOD_NONE);

@@ -280,7 +280,7 @@ bool isPublicCatalogueListing(const QStringList &declaredServices, const Item &i
         return false;
     if (!isRegisteredService(listing.source.ref.service.toStdString()))
         return false;
-    // Directly registered playable tuple stated on the listing (for example qobuz/track).
+    // Directly registered playable tuple stated on the listing matching the subject reference.
     if (listing.source.ref == item.source.ref)
         return true;
     // Shared-key-space listing must explicitly state its owning-service listing identifier.
