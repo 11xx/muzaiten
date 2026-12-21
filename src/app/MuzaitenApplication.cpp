@@ -152,7 +152,7 @@ MuzaitenApplication::RuntimeProbeResult MuzaitenApplication::probeRunningRuntime
     const QString &socketPath, const QString &expectedGeneration, bool enforceGeneration)
 {
     RuntimeProbeResult result;
-    if (socketPath.trimmed().isEmpty()) {
+    if (!IpcSocket::validateSocketPath(socketPath)) {
         return result;
     }
     QLocalSocket socket;
@@ -345,6 +345,10 @@ int MuzaitenApplication::run() try
     if (explicitAttachRuntime) {
         const QString profileSocket = IpcSocket::serverPath(stateDir);
         const QString targetSocket = explicitRuntimeSocket.isEmpty() ? profileSocket : explicitRuntimeSocket;
+        QString socketError;
+        if (!IpcSocket::validateSocketPath(targetSocket, &socketError)) {
+            return failStartup(socketError);
+        }
         const bool enforceGen = (targetSocket == profileSocket)
             || qEnvironmentVariableIsSet("MUZAITEN_STORE_GENERATION");
 

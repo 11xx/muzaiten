@@ -32,8 +32,26 @@ typedef struct mzt_paths {
  * dev-state > [paths] in muzaiten.conf > XDG defaults). Does not create dirs. */
 bool mzt_paths_resolve(const mzt_paths_cli *cli, mzt_paths *out);
 
-/* Computes IpcSocket::serverPath(state_dir): $XDG_RUNTIME_DIR/muzaiten-<sha1[0..8]>.sock. */
+/* Linux sockaddr_un::sun_path holds 107 path bytes plus NUL. Auto-derived
+ * socket paths stay under 107 bytes, falling back to a private /tmp directory
+ * computed identically to IpcSocket in C++. */
+#define MZT_MAX_UNIX_SOCKET_PATH_BYTES 107U
+#define MZT_MAX_AUTO_SOCKET_PATH_BYTES 106U
+
+/* Computes IpcSocket::serverPath(state_dir): natural $XDG_RUNTIME_DIR path when
+ * <= 106 bytes, otherwise /tmp/mzt-<uid>-<sha256(state_dir)[0..16]>/r.sock. */
 bool mzt_paths_socket_for_state_dir(const char *state_dir, char *out, size_t out_cap);
+
+/* Computes IpcSocket::controlPath(state_dir): natural $XDG_RUNTIME_DIR path when
+ * <= 106 bytes, otherwise /tmp/mzt-<uid>-<sha256(state_dir)[0..16]>/c.sock. */
+bool mzt_paths_control_socket_for_state_dir(const char *state_dir, char *out, size_t out_cap);
+
+/* Validates that socket_path fits in sockaddr_un::sun_path (<= 107 bytes). */
+bool mzt_paths_validate_socket_path(const char *socket_path, char *err, size_t err_cap);
+
+/* Validates socket_path and creates/verifies the private 0700 fallback directory
+ * (owned by geteuid(), rejecting symlinks) when socket_path uses it. */
+bool mzt_paths_ensure_socket_dir(const char *socket_path, char *err, size_t err_cap);
 
 /* Creates path and missing parent directories (mode applies to created dirs). */
 bool mzt_paths_mkdir_p(const char *path, mode_t mode);

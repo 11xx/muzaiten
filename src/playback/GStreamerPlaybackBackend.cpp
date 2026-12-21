@@ -301,6 +301,9 @@ struct GStreamerPlaybackBackend::GraphCallbacks {
     static constexpr quint64 closed = std::numeric_limits<quint64>::max();
     std::atomic<quint64> boundary{0};
     std::atomic<bool> localPrepared{false};
+    std::atomic<bool> holdLocalPrepared{false};
+    std::atomic<bool> deferredLocalAboutToFinish{false};
+    std::atomic<bool> expectInitialStreamStart{false};
     std::atomic<std::shared_ptr<ServiceHandoff>> route;
     // Audio-pad skip fallback for unindexed or non-seekable streams: drops decoded
     // buffers before skipTargetNs and adjusts the sink segment so playback starts
@@ -870,7 +873,8 @@ bool GStreamerPlaybackBackend::authorizeSourceOpen(const QString &uri, State tar
     return false;
 }
 
-bool GStreamerPlaybackBackend::loadUri(const QString &uri, State targetState, qint64 positionMs)
+bool GStreamerPlaybackBackend::loadUri(const QString &uri, State targetState, qint64 positionMs,
+                                       const QString &preparedNextUri)
 {
     m_serviceProgress.invalidate();
     clearNativePositionRestore();
@@ -898,7 +902,12 @@ bool GStreamerPlaybackBackend::loadUri(const QString &uri, State targetState, qi
         QMutexLocker locker(&m_mutex);
         m_currentUri = uri;
         m_playingUri = uri;
-        m_preparedUri.clear();
+        m_preparedUri = preparedNextUri;
+        if (m_callbacks) {
+            m_callbacks->localPrepared.store(!preparedNextUri.isEmpty(), std::memory_order_release);
+            m_callbacks->holdLocalPrepared.store(false, std::memory_order_release);
+            m_callbacks->deferredLocalAboutToFinish.store(false, std::memory_order_release);
+        }
         invalidateGaplessAdvanceLocked();
     }
     const QByteArray gstUri = useHost ? nextHostAppsrcUri() : uri.toUtf8();
@@ -951,6 +960,10 @@ bool GStreamerPlaybackBackend::loadUri(const QString &uri, State targetState, qi
         beginTargetTransition(targetState);
         m_transitionTimer.stop();
         resetServiceProgress();
+        if (m_callbacks) {
+            m_callbacks->expectInitialStreamStart.store(true, std::memory_order_release);
+            m_callbacks->holdLocalPrepared.store(false, std::memory_order_release);
+        }
         gst_element_set_state(m_playbin, targetState == State::Playing ? GST_STATE_PLAYING : GST_STATE_PAUSED);
         m_pollTimer.start();
         return true;
@@ -960,6 +973,10 @@ bool GStreamerPlaybackBackend::loadUri(const QString &uri, State targetState, qi
     if (positionMs > 0) {
         queuePositionRestore(positionMs);
     } else {
+        if (m_callbacks) {
+            m_callbacks->expectInitialStreamStart.store(true, std::memory_order_release);
+            m_callbacks->holdLocalPrepared.store(false, std::memory_order_release);
+        }
         gst_element_set_state(m_playbin, targetState == State::Playing ? GST_STATE_PLAYING : GST_STATE_PAUSED);
     }
     m_pollTimer.start();
@@ -1845,8 +1862,11 @@ void GStreamerPlaybackBackend::pauseInternal(bool release)
                 audibleUri = m_playingUri.isEmpty() ? m_currentUri : m_playingUri;
                 nextUri = m_currentUri;
                 m_currentUri = audibleUri;
-                m_preparedUri = nextUri;
-                if (m_callbacks) m_callbacks->localPrepared.store(!nextUri.isEmpty());
+                m_preparedUri.clear();
+                if (m_callbacks) {
+                    m_callbacks->localPrepared.store(false, std::memory_order_release);
+                    m_callbacks->holdLocalPrepared.store(false, std::memory_order_release);
+                }
                 invalidateGaplessAdvanceLocked();
             }
             if (audibleUri.isEmpty()) return;
@@ -1857,6 +1877,11 @@ void GStreamerPlaybackBackend::pauseInternal(bool release)
             m_serviceProgress.invalidate();
             gst_element_set_state(m_playbin, GST_STATE_READY);
             g_object_set(G_OBJECT(m_playbin), "uri", audibleUri.toUtf8().constData(), nullptr);
+            {
+                QMutexLocker locker(&m_mutex);
+                m_preparedUri = nextUri;
+                if (m_callbacks) m_callbacks->localPrepared.store(!nextUri.isEmpty(), std::memory_order_release);
+            }
             m_pendingSeekMs = -1;
             clearSeekInFlight();
             clearNativePositionRestore();
@@ -1894,6 +1919,7 @@ void GStreamerPlaybackBackend::pauseInternal(bool release)
         // PLAYING→PAUSED→READY transitions are suppressed in handleMessage
         // while m_softPaused is true.
         gst_element_set_state(m_playbin, GST_STATE_READY);
+        if (m_callbacks) m_callbacks->holdLocalPrepared.store(false, std::memory_order_release);
         m_pendingSeekMs = -1;
         clearSeekInFlight();
         clearNativePositionRestore();
@@ -2322,6 +2348,9 @@ void GStreamerPlaybackBackend::seek(qint64 positionMs)
     // apply m_pendingSeekMs, so just retarget it.
     if (m_pendingSeekMs >= 0) {
         m_pendingSeekMs = positionMs;
+        if (m_callbacks && positionMs > 0) {
+            m_callbacks->holdLocalPrepared.store(true, std::memory_order_release);
+        }
         return;
     }
 
@@ -2390,6 +2419,14 @@ void GStreamerPlaybackBackend::queuePositionRestore(qint64 positionMs)
     m_nativeRestoreRelease = false;
     m_nativePositionRestore = !m_dsdActive
         && m_sinkFactory == QStringLiteral("pipewiresink") && m_pendingSeekMs > 0;
+    if (m_callbacks) {
+        // Hold back local gapless handoff while a flushing restore seek is
+        // still pending so an early about-to-finish on short files cannot
+        // consume the prepared successor before the seek runs.
+        m_callbacks->holdLocalPrepared.store(m_pendingSeekMs > 0, std::memory_order_release);
+        m_callbacks->deferredLocalAboutToFinish.store(false, std::memory_order_release);
+        m_callbacks->expectInitialStreamStart.store(true, std::memory_order_release);
+    }
     if (m_nativePositionRestore) {
         g_object_set(G_OBJECT(m_playbin), "mute", TRUE, nullptr);
         if (m_positionMs != m_pendingSeekMs) {
@@ -2403,6 +2440,10 @@ void GStreamerPlaybackBackend::queuePositionRestore(qint64 positionMs)
 void GStreamerPlaybackBackend::clearNativePositionRestore()
 {
     m_nativeRestoreRelease = false;
+    if (m_callbacks) {
+        m_callbacks->holdLocalPrepared.store(false, std::memory_order_release);
+        m_callbacks->deferredLocalAboutToFinish.store(false, std::memory_order_release);
+    }
     if (std::exchange(m_nativePositionRestore, false) && m_playbin != nullptr && !m_dsdActive) {
         g_object_set(G_OBJECT(m_playbin), "mute", FALSE, nullptr);
     }
@@ -2606,13 +2647,7 @@ bool GStreamerPlaybackBackend::reloadCurrentAtPosition(qint64 positionMs, State 
     // playbin picks up a fresh URI from READY, while host appsrc sessions go
     // through NULL so uridecodebin creates a new appsrc and emits source-setup.
     gst_element_set_state(m_playbin, useHostFetcherFor(uri) ? GST_STATE_NULL : GST_STATE_READY);
-    if (!loadUri(uri, targetState, positionMs)) return false;
-    {
-        QMutexLocker locker(&m_mutex);
-        m_preparedUri = nextUri;
-        if (m_callbacks) m_callbacks->localPrepared.store(!nextUri.isEmpty());
-    }
-    return true;
+    return loadUri(uri, targetState, positionMs, nextUri);
 }
 
 void GStreamerPlaybackBackend::setVolume(double volume0To1)
@@ -2715,6 +2750,10 @@ void GStreamerPlaybackBackend::aboutToFinishCallback(GstElement *playbin, void *
         const auto handoff = graph->route.load();
         if (handoff && handoff->generation == generation)
             g_object_set(playbin, "uri", handoff->uri.constData(), nullptr);
+        return;
+    }
+    if (graph->holdLocalPrepared.load(std::memory_order_acquire)) {
+        graph->deferredLocalAboutToFinish.store(true, std::memory_order_release);
         return;
     }
     QString preparedUri;
@@ -3057,7 +3096,9 @@ bool GStreamerPlaybackBackend::configureSink()
                         live->owner->retireFetcher(std::move(live->owner->m_drainingServiceFetcher));
                     }, Qt::QueuedConnection);
                 }
-                self->queueGaplessAdvanceFromSink();
+                if (!graph->expectInitialStreamStart.exchange(false, std::memory_order_acq_rel)) {
+                    self->queueGaplessAdvanceFromSink();
+                }
             } else if (GST_EVENT_TYPE(event) == GST_EVENT_CAPS) {
                 self->handleSinkCapsForFingerprint(event);
                 if (GstElement *element = gst_pad_get_parent_element(pad)) {
@@ -4185,7 +4226,23 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
                 break;
             }
             const qint64 seekTo = m_pendingSeekMs;
-            if (seekTo > 0) {
+            const bool needDeferredZeroSeek = (seekTo == 0 && m_callbacks
+                && m_callbacks->deferredLocalAboutToFinish.exchange(false, std::memory_order_acq_rel));
+            if (seekTo > 0 || needDeferredZeroSeek) {
+                bool handoffPending = false;
+                {
+                    QMutexLocker locker(&m_mutex);
+                    handoffPending = m_gaplessAdvancePending;
+                }
+                if (handoffPending && !m_dsdActive) {
+                    m_pendingSeekMs = -1;
+                    reloadCurrentAtPosition(seekTo, m_targetState);
+                    break;
+                }
+                if (m_callbacks) {
+                    m_callbacks->holdLocalPrepared.store(false, std::memory_order_release);
+                    m_callbacks->deferredLocalAboutToFinish.store(false, std::memory_order_release);
+                }
                 const quint64 rev = m_sourceRevision;
                 const bool sought = m_serviceSource ? issueSeek(seekTo) : seekPipeline(m_playbin, seekTo);
                 if (rev != m_sourceRevision || m_audioSkipInFlight) {
@@ -4197,6 +4254,8 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
                     failPositionRestore(QStringLiteral("Could not restore playback position"));
                     break;
                 }
+            } else if (m_callbacks) {
+                m_callbacks->holdLocalPrepared.store(false, std::memory_order_release);
             }
             m_pendingSeekMs = -1; // cleared once accepted so the seek's own ASYNC_DONE cannot reissue it
             if (m_targetState == State::Paused) publishObservedState(State::Paused);
@@ -4284,6 +4343,17 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
             Q_UNUSED(pending)
             if (m_nativePositionRestore && m_pendingSeekMs >= 0 && newState == GST_STATE_PLAYING) {
                 const qint64 seekTo = std::exchange(m_pendingSeekMs, -1);
+                bool handoffPending = false;
+                {
+                    QMutexLocker locker(&m_mutex);
+                    handoffPending = m_gaplessAdvancePending;
+                }
+                if (handoffPending && !m_dsdActive) {
+                    clearNativePositionRestore();
+                    reloadCurrentAtPosition(seekTo, m_targetState);
+                    break;
+                }
+                if (m_callbacks) m_callbacks->holdLocalPrepared.store(false, std::memory_order_release);
                 const quint64 rev = m_sourceRevision;
                 issueSeek(seekTo);
                 if (rev != m_sourceRevision) break;

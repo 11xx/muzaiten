@@ -196,7 +196,8 @@ private:
     bool commitSinkStartedGaplessAdvanceIfNeeded();
     void invalidateGaplessAdvanceLocked();
     void removeAudioSinkProbe();
-    bool loadUri(const QString &uri, State targetState, qint64 positionMs = -1);
+    bool loadUri(const QString &uri, State targetState, qint64 positionMs = -1,
+                 const QString &preparedNextUri = {});
     bool authorizeSourceOpen(const QString &uri, State targetState, qint64 positionMs);
     // Issue a flushing seek and arm the in-flight bookkeeping (watchdog +
     // coalescing). Callers must have ruled out the soft-pause/handoff cases.

@@ -214,14 +214,16 @@ static bool raise_owner(const mzt_paths *paths, const char *profile) {
 
 mzt_desktop_result mzt_desktop_acquire(const mzt_paths *paths) {
     char host[256];
+    char ctl_path[PATH_MAX];
+    char socket_err[256] = "";
     mzt_sha256_hex((const uint8_t *)paths->state_dir, strlen(paths->state_dir), profile_id);
-    const char *dir = getenv("XDG_RUNTIME_DIR");
-    if (!dir || !*dir) dir = getenv("TMPDIR");
-    if (!dir || !*dir) dir = "/tmp";
-    int n = snprintf(address.sun_path, sizeof(address.sun_path), "%s/mzt-ctl-%.24s", dir, profile_id);
     int len = snprintf(lock_path, sizeof(lock_path), "%s/desktop.lock", paths->state_dir);
-    if (n > 0 && (size_t)n < sizeof(address.sun_path) && len > 0 && (size_t)len < sizeof(lock_path) &&
+    if (mzt_paths_control_socket_for_state_dir(paths->state_dir, ctl_path, sizeof(ctl_path)) &&
+        mzt_paths_ensure_socket_dir(ctl_path, socket_err, sizeof(socket_err)) &&
+        strlen(ctl_path) < sizeof(address.sun_path) &&
+        len > 0 && (size_t)len < sizeof(lock_path) &&
         mzt_paths_mkdir_p(paths->state_dir, 0700) && gethostname(host, sizeof(host)) == 0) {
+        memcpy(address.sun_path, ctl_path, strlen(ctl_path) + 1U);
         const int flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC;
         lease = open(lock_path, flags, 0600);
         if (lease < 0 && errno == EEXIST) {
@@ -239,7 +241,11 @@ mzt_desktop_result mzt_desktop_acquire(const mzt_paths *paths) {
             return MZT_DESKTOP_REFUSED;
         }
     }
-    fprintf(stderr, "muzaiten-umber: cannot acquire this profile's desktop control socket.\n");
+    if (socket_err[0] != '\0') {
+        fprintf(stderr, "muzaiten-umber: %s\n", socket_err);
+    } else {
+        fprintf(stderr, "muzaiten-umber: cannot acquire this profile's desktop control socket.\n");
+    }
     return MZT_DESKTOP_REFUSED;
 }
 

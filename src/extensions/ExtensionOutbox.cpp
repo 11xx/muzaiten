@@ -220,6 +220,9 @@ public:
             data.insert(QStringLiteral("at_ms"), QDateTime::currentMSecsSinceEpoch());
             data.remove(QStringLiteral("error"));
             data.remove(QStringLiteral("prospective"));
+            data.remove(QStringLiteral("user_initiated"));
+            data.remove(QStringLiteral("gapless_from"));
+            data.remove(QStringLiteral("from_ms"));
             recovered.append({sessions.value(0).toString(), std::move(data)});
         }
         if (sessions.lastError().isValid()) { db.rollback(); return false; }

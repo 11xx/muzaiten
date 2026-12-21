@@ -295,6 +295,7 @@ private slots:
     void cumulativeAckIsScopedAndDurable();
     void duplicateKeysCannotDuplicateOrRewriteFacts();
     void recoveryEndsOpenSessionOnceWithCheckpointedProgress();
+    void recoveryStripsStartedAndSeekedOnlyFields();
     void deliveryLimitNeverTruncatesUnacknowledgedRetention();
     void failedAckDoesNotClaimDurabilityOrClearBacklog();
     void callsAfterShutdownFailWithoutTheWorker();
@@ -468,6 +469,89 @@ void ExtensionOutboxTest::recoveryEndsOpenSessionOnceWithCheckpointedProgress()
     QCOMPARE(stable->events.size(), 3);
     QCOMPARE(stable->events.last().sequence, after->events.last().sequence);
     QCOMPARE(stable->events.last().data, terminal);
+}
+
+void ExtensionOutboxTest::recoveryStripsStartedAndSeekedOnlyFields()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = directory.filePath(QStringLiteral("extensions.sqlite"));
+    const QString extId = QStringLiteral("example.recovery");
+    const qint64 baseMs = QDateTime::currentMSecsSinceEpoch();
+
+    {
+        Box first(path);
+        QVERIFY(first.initialize()->ok);
+
+        PlaybackSessionEvent started = makePlaybackEvent(
+            extId, QStringLiteral("after-started"), 1, PlaybackSessionEvent::Kind::Started,
+            baseMs, 0, 0);
+        started.userInitiated = true;
+        started.gaplessFrom = QStringLiteral("prev-session-1");
+        started.prospectiveStart = true;
+        started.error = QStringLiteral("transient-error");
+        started.listenId = QStringLiteral("listen-started");
+        const QJsonObject startedJson = started.toJson();
+        QVERIFY(startedJson.contains(QStringLiteral("user_initiated")));
+        QVERIFY(startedJson.contains(QStringLiteral("gapless_from")));
+        QVERIFY(startedJson.contains(QStringLiteral("prospective")));
+        QVERIFY(startedJson.contains(QStringLiteral("error")));
+        QVERIFY(first.append(extId, startedJson)->ok);
+
+        PlaybackSessionEvent seekStart = makePlaybackEvent(
+            extId, QStringLiteral("after-seeked"), 1, PlaybackSessionEvent::Kind::Started,
+            baseMs + 100, 0, 0);
+        seekStart.userInitiated = true;
+        QVERIFY(first.append(extId, seekStart.toJson())->ok);
+
+        PlaybackSessionEvent seeked = makePlaybackEvent(
+            extId, QStringLiteral("after-seeked"), 2, PlaybackSessionEvent::Kind::Seeked,
+            baseMs + 200, 45000, 3200);
+        seeked.seekFromMs = 3200;
+        seeked.listenId = QStringLiteral("listen-seeked");
+        const QJsonObject seekedJson = seeked.toJson();
+        QVERIFY(seekedJson.contains(QStringLiteral("from_ms")));
+        QVERIFY(first.append(extId, seekedJson)->ok);
+        QVERIFY(first.close());
+    }
+
+    Box recovered(path);
+    QVERIFY(recovered.initialize()->ok);
+    const auto after = recovered.pending(extId);
+    QVERIFY(after->done && after->error.isEmpty());
+
+    QJsonObject endedAfterStarted;
+    QJsonObject endedAfterSeeked;
+    for (const auto &ev : after->events) {
+        if (ev.data.value(QStringLiteral("kind")).toString() != QStringLiteral("ended")) continue;
+        const QString sess = ev.data.value(QStringLiteral("session")).toString();
+        if (sess == QStringLiteral("after-started")) endedAfterStarted = ev.data;
+        if (sess == QStringLiteral("after-seeked")) endedAfterSeeked = ev.data;
+    }
+
+    QVERIFY(!endedAfterStarted.isEmpty());
+    QCOMPARE(endedAfterStarted.value(QStringLiteral("event_seq")).toInteger(), qint64(2));
+    QCOMPARE(endedAfterStarted.value(QStringLiteral("reason")).toString(), QStringLiteral("interrupted"));
+    QVERIFY(endedAfterStarted.value(QStringLiteral("recovered")).toBool());
+    QCOMPARE(endedAfterStarted.value(QStringLiteral("listen_id")).toString(), QStringLiteral("listen-started"));
+    QVERIFY(!endedAfterStarted.contains(QStringLiteral("user_initiated")));
+    QVERIFY(!endedAfterStarted.contains(QStringLiteral("gapless_from")));
+    QVERIFY(!endedAfterStarted.contains(QStringLiteral("prospective")));
+    QVERIFY(!endedAfterStarted.contains(QStringLiteral("error")));
+    QVERIFY(!endedAfterStarted.contains(QStringLiteral("from_ms")));
+
+    QVERIFY(!endedAfterSeeked.isEmpty());
+    QCOMPARE(endedAfterSeeked.value(QStringLiteral("event_seq")).toInteger(), qint64(3));
+    QCOMPARE(endedAfterSeeked.value(QStringLiteral("reason")).toString(), QStringLiteral("interrupted"));
+    QVERIFY(endedAfterSeeked.value(QStringLiteral("recovered")).toBool());
+    QCOMPARE(endedAfterSeeked.value(QStringLiteral("position_ms")).toInteger(), qint64(45000));
+    QCOMPARE(endedAfterSeeked.value(QStringLiteral("audible_ms")).toInteger(), qint64(3200));
+    QCOMPARE(endedAfterSeeked.value(QStringLiteral("listen_id")).toString(), QStringLiteral("listen-seeked"));
+    QVERIFY(!endedAfterSeeked.contains(QStringLiteral("from_ms")));
+    QVERIFY(!endedAfterSeeked.contains(QStringLiteral("user_initiated")));
+    QVERIFY(!endedAfterSeeked.contains(QStringLiteral("gapless_from")));
+    QVERIFY(!endedAfterSeeked.contains(QStringLiteral("prospective")));
+    QVERIFY(!endedAfterSeeked.contains(QStringLiteral("error")));
 }
 
 // Claim: the 256-event bound limits a delivery page, never durable retention.

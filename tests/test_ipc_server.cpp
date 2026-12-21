@@ -1,7 +1,10 @@
 #include "ipc/IpcServer.h"
 #include "ipc/IpcSocket.h"
+#include "ipc/RuntimeIpcClient.h"
 
+#include <QCryptographicHash>
 #include <QDateTime>
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
@@ -10,6 +13,7 @@
 #include <QLocalSocket>
 #include <QProcess>
 #include <QScopeGuard>
+#include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
 
@@ -74,6 +78,7 @@ private slots:
     void bulkArtworkDeferCapReservesInteractiveSlots();
     void profileLockCoordinatesWithRuntimeListener();
     void desktopRemoteLockCoexistsWithProfileLockAndBlocksSecondDesktop();
+    void socketPathsHandleShortLongAndOverlongCleanly();
 
 private:
     QJsonObject roundTrip(const QByteArray &line);
@@ -747,6 +752,134 @@ void IpcServerTest::desktopRemoteLockCoexistsWithProfileLockAndBlocksSecondDeskt
         QVERIFY(!remoteContender.listenForDesktopRemote(stateDir));
         IpcServer::ProfileLock runtimeContender;
         QVERIFY(!runtimeContender.acquire(stateDir));
+    }
+}
+
+void IpcServerTest::socketPathsHandleShortLongAndOverlongCleanly()
+{
+    const QString prevRuntime = qEnvironmentVariable("XDG_RUNTIME_DIR");
+    const auto restoreEnv = qScopeGuard([&] {
+        if (prevRuntime.isEmpty()) qunsetenv("XDG_RUNTIME_DIR");
+        else qputenv("XDG_RUNTIME_DIR", prevRuntime.toUtf8());
+    });
+
+    // (a) Short paths stay byte-for-byte unchanged.
+    {
+        QTemporaryDir shortRoot;
+        QVERIFY(shortRoot.isValid());
+        const QString shortRun = shortRoot.filePath(QStringLiteral("r"));
+        QVERIFY(QDir().mkpath(shortRun));
+        qputenv("XDG_RUNTIME_DIR", shortRun.toUtf8());
+
+        const QString stateDir = shortRoot.filePath(QStringLiteral("state"));
+        const QString sha1Hex = QString::fromLatin1(
+            QCryptographicHash::hash(stateDir.toUtf8(), QCryptographicHash::Sha1).toHex().left(8));
+        const QString expectedServer = QDir(shortRun).filePath(QStringLiteral("muzaiten-%1.sock").arg(sha1Hex));
+        const QString expectedControl = QDir(shortRun).filePath(
+            QStringLiteral("mzt-ctl-") + IpcSocket::profileId(stateDir).left(24));
+        QVERIFY(QFile::encodeName(expectedServer).size() <= IpcSocket::kMaxAutoSocketPathBytes);
+        QVERIFY(QFile::encodeName(expectedControl).size() <= IpcSocket::kMaxAutoSocketPathBytes);
+        QCOMPARE(IpcSocket::serverPath(stateDir), expectedServer);
+        QCOMPARE(IpcSocket::controlPath(stateDir), expectedControl);
+    }
+
+    // (b) Long profile/runtime root whose natural socket paths exceed 115 bytes
+    //     uses the deterministic private fallback directory and serves cleanly.
+    {
+        QTemporaryDir base;
+        QVERIFY(base.isValid());
+        const QString longSegment = QStringLiteral("very-long-profile-runtime-segment-0123456789abcdef");
+        const QString longRun = QDir(base.path()).filePath(longSegment + QLatin1Char('/') + longSegment);
+        const QString longState = QDir(base.path()).filePath(longSegment + QStringLiteral("/profile/state"));
+        QVERIFY(QDir().mkpath(longRun));
+        QVERIFY(QDir().mkpath(longState));
+        qputenv("XDG_RUNTIME_DIR", longRun.toUtf8());
+
+        const QString naturalServer = QDir(longRun).filePath(QStringLiteral("muzaiten-01234567.sock"));
+        QVERIFY(QFile::encodeName(naturalServer).size() >= 115);
+
+        const QString expectedPrefix = QStringLiteral("/tmp/mzt-%1-%2")
+            .arg(QString::number(static_cast<qulonglong>(::geteuid())),
+                 IpcSocket::profileId(longState).left(16));
+        const QString runtimeSock = IpcSocket::serverPath(longState);
+        const QString controlSock = IpcSocket::controlPath(longState);
+        QCOMPARE(runtimeSock, expectedPrefix + QStringLiteral("/r.sock"));
+        QCOMPARE(controlSock, expectedPrefix + QStringLiteral("/c.sock"));
+        QVERIFY(QFile::encodeName(runtimeSock).size() <= IpcSocket::kMaxAutoSocketPathBytes);
+        QVERIFY(QFile::encodeName(controlSock).size() <= IpcSocket::kMaxAutoSocketPathBytes);
+
+        const auto cleanupFallbackDir = qScopeGuard([&] {
+            QFile::remove(runtimeSock);
+            QFile::remove(controlSock);
+            QDir().rmdir(expectedPrefix);
+        });
+
+        IpcServer runtimeServer;
+        runtimeServer.setHandler([](const QString &cmd, const QJsonObject &) -> QJsonObject {
+            return {{QStringLiteral("cmd"), cmd}};
+        });
+        QVERIFY2(runtimeServer.listenForRuntime(longState), qPrintable(runtimeServer.lastError()));
+        QCOMPARE(runtimeServer.serverPath(), runtimeSock);
+
+        struct stat st {};
+        QCOMPARE(::lstat(QFile::encodeName(expectedPrefix).constData(), &st), 0);
+        QVERIFY(S_ISDIR(st.st_mode));
+        QCOMPARE(st.st_uid, ::geteuid());
+        QCOMPARE(st.st_mode & 0777, mode_t{0700});
+
+        IpcServer desktopServer;
+        QVERIFY2(desktopServer.listenForDesktopRemote(longState), qPrintable(desktopServer.lastError()));
+        QCOMPARE(desktopServer.serverPath(), controlSock);
+
+        QLocalSocket client;
+        client.connectToServer(runtimeSock);
+        QVERIFY2(QTest::qWaitFor([&] { return client.state() == QLocalSocket::ConnectedState; }, 2000),
+                 qPrintable(client.errorString()));
+        client.write("{\"command\":\"ping\"}\n");
+        client.flush();
+        QVERIFY(QTest::qWaitFor([&] { return client.canReadLine(); }, 2000));
+        const QJsonObject reply = QJsonDocument::fromJson(client.readLine()).object();
+        QVERIFY(reply.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(reply.value(QStringLiteral("cmd")).toString(), QStringLiteral("ping"));
+        client.disconnectFromServer();
+    }
+
+    // (b2) Symlink at the private fallback directory is refused cleanly.
+    {
+        QTemporaryDir base;
+        QVERIFY(base.isValid());
+        const QString fakeState = base.filePath(QStringLiteral("symlink-target-state"));
+        const QString fallbackDir = QStringLiteral("/tmp/mzt-%1-%2")
+            .arg(QString::number(static_cast<qulonglong>(::geteuid())),
+                 IpcSocket::profileId(fakeState).left(16));
+        QFile::remove(fallbackDir);
+        QCOMPARE(::symlink(QFile::encodeName(base.path()).constData(),
+                           QFile::encodeName(fallbackDir).constData()), 0);
+        const auto unlinkGuard = qScopeGuard([&] { ::unlink(QFile::encodeName(fallbackDir).constData()); });
+
+        QString err;
+        QVERIFY(!IpcSocket::ensureSocketDirectory(fallbackDir + QStringLiteral("/r.sock"), &err));
+        QVERIFY(!err.isEmpty());
+    }
+
+    // (c) Overlong explicit socket override returns an actionable error without aborting.
+    {
+        const QString overlong = QStringLiteral("/tmp/") + QString(120, QLatin1Char('x')) + QStringLiteral(".sock");
+        QVERIFY(QFile::encodeName(overlong).size() > IpcSocket::kMaxUnixSocketPathBytes);
+
+        QString err;
+        QVERIFY(!IpcSocket::validateSocketPath(overlong, &err));
+        QVERIFY(err.contains(QStringLiteral("107")));
+
+        IpcServer srv;
+        QVERIFY(!srv.listen(overlong));
+        QVERIFY(srv.lastError().contains(QStringLiteral("107")));
+
+        RuntimeIpcClient client;
+        QSignalSpy errorSpy(&client, &RuntimeIpcClient::transportError);
+        client.connectToSocket(overlong);
+        QCOMPARE(errorSpy.count(), 1);
+        QVERIFY(errorSpy.first().first().toString().contains(QStringLiteral("107")));
     }
 }
 

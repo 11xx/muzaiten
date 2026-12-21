@@ -230,8 +230,9 @@ void RuntimeIpcClient::connectToSocket(const QString &socketPath)
     }
 
     m_socketPath = trimmedPath;
-    if (m_socketPath.isEmpty()) {
-        emit transportError(QStringLiteral("IPC socket path is empty"));
+    QString socketError;
+    if (!IpcSocket::validateSocketPath(m_socketPath, &socketError)) {
+        emit transportError(socketError);
         return;
     }
 

@@ -124,12 +124,15 @@ std::optional<int> exitStatus(int process, QFile &stat)
 QString connectToDesktopOwner(QLocalSocket &socket, const QString &stateDir, const QDeadlineTimer &deadline, bool wait)
 {
     const auto path = IpcSocket::controlPath(stateDir);
+    QString socketError;
+    if (!IpcSocket::validateSocketPath(path, &socketError)) return socketError;
     QFileSystemWatcher watcher;
     QEventLoop changes;
     QTimer timer;
     timer.setTimerType(Qt::PreciseTimer);
     timer.setSingleShot(true);
     if (wait) {
+        if (!IpcSocket::ensureSocketDirectory(path, &socketError)) return socketError;
         watcher.addPath(QFileInfo(path).absolutePath());
         QObject::connect(&watcher, &QFileSystemWatcher::directoryChanged, &changes, &QEventLoop::quit);
         QObject::connect(&timer, &QTimer::timeout, &changes, &QEventLoop::quit);

@@ -1,12 +1,15 @@
 #include "mzt_paths.h"
 #include "sha1.h"
+#include "sha256.h"
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #ifndef MUZAITEN_INSTALL_LIBEXECDIR
@@ -224,20 +227,161 @@ static void read_ini_paths(const char *conf_path,
     fclose(fp);
 }
 
+static void runtime_socket_base(char *out, size_t cap) {
+    if (!copy_trimmed(getenv("XDG_RUNTIME_DIR"), out, cap)) {
+        if (!copy_trimmed(getenv("TMPDIR"), out, cap)) {
+            copy_str(out, cap, "/tmp");
+        }
+    }
+    char cleaned[PATH_MAX];
+    if (normalize_abs_path(out, cleaned, sizeof(cleaned))) {
+        copy_str(out, cap, cleaned);
+    } else {
+        size_t rlen = strlen(out);
+        while (rlen > 1U && out[rlen - 1U] == '/') out[--rlen] = '\0';
+    }
+}
+
+static bool fallback_socket_path(const char *state_dir, const char *leaf, char *out, size_t out_cap) {
+    char sha256_hex[65];
+    mzt_sha256_hex((const uint8_t *)state_dir, strlen(state_dir), sha256_hex);
+    int n = snprintf(out, out_cap, "/tmp/mzt-%llu-%.16s/%s",
+                     (unsigned long long)geteuid(), sha256_hex, leaf);
+    return n > 0 && (size_t)n < out_cap && (size_t)n <= MZT_MAX_UNIX_SOCKET_PATH_BYTES;
+}
+
+static bool is_private_fallback_dir(const char *parent_dir) {
+    static const char prefix[] = "/tmp/mzt-";
+    const size_t prefix_len = sizeof(prefix) - 1U;
+    if (strncmp(parent_dir, prefix, prefix_len) != 0) return false;
+    if (parent_dir[prefix_len] == '\0') return false;
+    return strchr(parent_dir + prefix_len, '/') == NULL;
+}
+
 bool mzt_paths_socket_for_state_dir(const char *state_dir, char *out, size_t out_cap) {
     if (state_dir == NULL || state_dir[0] == '\0' || out == NULL || out_cap == 0U) return false;
 
     char runtime[PATH_MAX];
-    if (!copy_trimmed(getenv("XDG_RUNTIME_DIR"), runtime, sizeof(runtime))) {
-        copy_str(runtime, sizeof(runtime), "/tmp");
-    }
-    size_t rlen = strlen(runtime);
-    while (rlen > 1U && runtime[rlen - 1U] == '/') runtime[--rlen] = '\0';
+    runtime_socket_base(runtime, sizeof(runtime));
 
     char hex[41];
     mzt_sha1_hex((const uint8_t *)state_dir, strlen(state_dir), hex);
-    int n = snprintf(out, out_cap, "%s/muzaiten-%.8s.sock", runtime, hex);
-    return n > 0 && (size_t)n < out_cap;
+    char natural[PATH_MAX];
+    int n = (strcmp(runtime, "/") == 0)
+        ? snprintf(natural, sizeof(natural), "/muzaiten-%.8s.sock", hex)
+        : snprintf(natural, sizeof(natural), "%s/muzaiten-%.8s.sock", runtime, hex);
+    if (n > 0 && (size_t)n < sizeof(natural) && (size_t)n <= MZT_MAX_AUTO_SOCKET_PATH_BYTES) {
+        if ((size_t)n >= out_cap) return false;
+        memcpy(out, natural, (size_t)n + 1U);
+        return true;
+    }
+    return fallback_socket_path(state_dir, "r.sock", out, out_cap);
+}
+
+bool mzt_paths_control_socket_for_state_dir(const char *state_dir, char *out, size_t out_cap) {
+    if (state_dir == NULL || state_dir[0] == '\0' || out == NULL || out_cap == 0U) return false;
+
+    char runtime[PATH_MAX];
+    runtime_socket_base(runtime, sizeof(runtime));
+
+    char hex[65];
+    mzt_sha256_hex((const uint8_t *)state_dir, strlen(state_dir), hex);
+    char natural[PATH_MAX];
+    int n = (strcmp(runtime, "/") == 0)
+        ? snprintf(natural, sizeof(natural), "/mzt-ctl-%.24s", hex)
+        : snprintf(natural, sizeof(natural), "%s/mzt-ctl-%.24s", runtime, hex);
+    if (n > 0 && (size_t)n < sizeof(natural) && (size_t)n <= MZT_MAX_AUTO_SOCKET_PATH_BYTES) {
+        if ((size_t)n >= out_cap) return false;
+        memcpy(out, natural, (size_t)n + 1U);
+        return true;
+    }
+    return fallback_socket_path(state_dir, "c.sock", out, out_cap);
+}
+
+bool mzt_paths_validate_socket_path(const char *socket_path, char *err, size_t err_cap) {
+    if (err != NULL && err_cap > 0U) err[0] = '\0';
+    if (socket_path == NULL || socket_path[0] == '\0') {
+        if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "IPC socket path is empty");
+        return false;
+    }
+    size_t len = strlen(socket_path);
+    size_t max_len = sizeof(((struct sockaddr_un *)0)->sun_path) - 1U;
+    if (len > max_len) {
+        if (err != NULL && err_cap > 0U) {
+            snprintf(err, err_cap,
+                     "IPC socket path exceeds the %zu-byte Unix socket limit (%zu bytes): %s",
+                     max_len, len, socket_path);
+        }
+        return false;
+    }
+    return true;
+}
+
+bool mzt_paths_ensure_socket_dir(const char *socket_path, char *err, size_t err_cap) {
+    if (!mzt_paths_validate_socket_path(socket_path, err, err_cap)) {
+        return false;
+    }
+    const char *slash = strrchr(socket_path, '/');
+    if (slash == NULL || slash == socket_path) {
+        return true;
+    }
+    size_t dir_len = (size_t)(slash - socket_path);
+    char parent_dir[PATH_MAX];
+    if (dir_len >= sizeof(parent_dir)) {
+        if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "Socket parent directory path too long");
+        return false;
+    }
+    memcpy(parent_dir, socket_path, dir_len);
+    parent_dir[dir_len] = '\0';
+    if (!is_private_fallback_dir(parent_dir)) {
+        return true;
+    }
+
+    if (mkdir(parent_dir, 0700) != 0 && errno != EEXIST) {
+        if (err != NULL && err_cap > 0U) {
+            snprintf(err, err_cap, "Could not create private socket directory %s: %s",
+                     parent_dir, strerror(errno));
+        }
+        return false;
+    }
+    int fd = open(parent_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        if (err != NULL && err_cap > 0U) {
+            snprintf(err, err_cap, "Refusing unsafe or unavailable private socket directory %s: %s",
+                     parent_dir, strerror(errno));
+        }
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int saved = errno;
+        close(fd);
+        if (err != NULL && err_cap > 0U) {
+            snprintf(err, err_cap, "Could not inspect private socket directory %s: %s",
+                     parent_dir, strerror(saved));
+        }
+        return false;
+    }
+    if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
+        close(fd);
+        if (err != NULL && err_cap > 0U) {
+            snprintf(err, err_cap, "Refusing private socket directory not owned by current user: %s",
+                     parent_dir);
+        }
+        return false;
+    }
+    if ((st.st_mode & 0777) != 0700) {
+        if (fchmod(fd, 0700) != 0 || fstat(fd, &st) != 0 || (st.st_mode & 0077) != 0) {
+            close(fd);
+            if (err != NULL && err_cap > 0U) {
+                snprintf(err, err_cap, "Refusing private socket directory with non-private permissions: %s",
+                         parent_dir);
+            }
+            return false;
+        }
+    }
+    close(fd);
+    return true;
 }
 
 bool mzt_paths_resolve(const mzt_paths_cli *cli, mzt_paths *out) {

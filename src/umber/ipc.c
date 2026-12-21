@@ -339,6 +339,7 @@ struct mzt_ipc {
     atomic_bool cancel_start, start_done;
     const mzt_paths *paths;
 
+    bool shutting_down;
     bool shutdown_reply_done;
     bool shutdown_reply_clean;
     bool verbose;
@@ -1169,6 +1170,7 @@ bool mzt_ipc_shutdown_runtime(mzt_ipc *c, int timeout_ms) {
     if (timeout_ms <= 0) timeout_ms = 3000;
     if (c->starting) return false;
 
+    c->shutting_down = true;
     c->shutdown_reply_done = false;
     c->shutdown_reply_clean = false;
     bool sent = false;
@@ -1861,7 +1863,7 @@ bool mzt_ipc_retry_read(mzt_ipc *c, mzt_read_scope scope) {
 }
 
 static void send_ack_if_needed(mzt_ipc *c, uint64_t wm) {
-    if (c->fd < 0 || !c->st.subscribed || wm <= c->st.acked_watermark) return;
+    if (c->fd < 0 || !c->st.subscribed || c->shutting_down || wm <= c->st.acked_watermark) return;
     c->st.acked_watermark = wm;
     char buf[160];
     snprintf(buf, sizeof(buf), "{\"command\":\"ack\",\"args\":{\"revision\":%llu}}",
@@ -8820,6 +8822,7 @@ static bool handle_control_message(mzt_ipc *c, const mzt_json *msg, const char *
         c->shutdown_reply_done = true;
         c->shutdown_reply_clean = ok && mzt_json_bool(mzt_json_get(msg, "drained"), false) &&
                                   mzt_json_bool(mzt_json_get(msg, "clean"), false);
+        if (!ok) c->shutting_down = false;
     }
     if (pr.kind == REQ_WORKFLOW) {
         if (pr.req_offset >= 0 && pr.req_offset < MZT_WORKFLOW_COUNT) {
@@ -8882,6 +8885,14 @@ static bool handle_control_message(mzt_ipc *c, const mzt_json *msg, const char *
         const char *err = mzt_json_str(mzt_json_get(msg, "error"), "IPC request rejected");
         if (pr.kind == REQ_EXT_ACCOUNTS) mzt_catalogue_accounts(&c->catalogue, s, NULL);
         const char *code = mzt_json_str(mzt_json_get(msg, "code"), "");
+        if (pr.kind == REQ_ACK && strcmp(cmd_label, "ack") == 0 &&
+            c->shutting_down && strcmp(code, "shutting-down") == 0) {
+            if (c->verbose) {
+                ipc_vlog(c, "ignoring expected late ack refusal during shutdown req=%llu",
+                         (unsigned long long)req_id);
+            }
+            return true;
+        }
         if (c->verbose) {
             ipc_vlog(c, "reply err req=%llu cmd=%s code=%s (%.2f ms): %s",
                      (unsigned long long)req_id, cmd_label, code[0] != '\0' ? code : "-",
@@ -10293,6 +10304,7 @@ bool mzt_ipc_connect(mzt_ipc *c, const char *socket_path) {
         close(c->fd);
         c->fd = -1;
     }
+    c->shutting_down = false;
     invalidate_visualizer(c);
     clear_detail_owners(c);
     c->st.is_playing = false;
@@ -10311,7 +10323,9 @@ bool mzt_ipc_connect(mzt_ipc *c, const char *socket_path) {
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     if (strlen(socket_path) >= sizeof(addr.sun_path)) {
-        snprintf(c->st.last_error, sizeof(c->st.last_error), "IPC socket path too long");
+        snprintf(c->st.last_error, sizeof(c->st.last_error),
+                 "IPC socket path exceeds the %zu-byte Unix socket limit (%zu bytes)",
+                 sizeof(addr.sun_path) - 1U, strlen(socket_path));
         close(fd);
         c->st.conn = MZT_CONN_ERROR;
         return false;
@@ -10337,6 +10351,7 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
         close(c->fd);
         c->fd = -1;
     }
+    c->shutting_down = false;
     invalidate_visualizer(c);
     clear_detail_owners(c);
     c->st.current_navigation = (mzt_track_navigation){0};

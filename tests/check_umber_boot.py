@@ -140,6 +140,41 @@ with tempfile.TemporaryDirectory(prefix="umber-boot-") as directory:
         assert report("--json", "runtime", "status")["pid"] == owner["pid"]
         stopped = report("--json", "runtime", "stop", "--wait", "--timeout", "10000")
         assert stopped["clean"] and stopped["drained"] and stopped["pid"] == owner["pid"], stopped
+
+        # Overlong explicit socket override must fail cleanly with an actionable error (no SIGABRT).
+        overlong_sock = "/tmp/" + ("x" * 120) + ".sock"
+        bad_sock = run("--startup-probe", "--runtime-socket", overlong_sock, "--backend", "cpu",
+                       binary=desktop, success=False, timeout=10)
+        assert bad_sock.returncode == 1 and "107" in bad_sock.stderr, bad_sock
+
+        # Long XDG_RUNTIME_DIR (>= 115-byte natural socket path): C++ runtime/CLI and C Umber
+        # compute the same private fallback socket and start, attach, and shut down cleanly.
+        long_seg = "very-long-profile-runtime-segment-0123456789abcdef"
+        long_run = work / long_seg / long_seg
+        long_profile = work / long_seg / "deep-profile"
+        long_run.mkdir(parents=True, exist_ok=True)
+        long_run.chmod(0o700)
+        long_env = dict(env, XDG_RUNTIME_DIR=str(long_run), MUZAITEN_STATE_ROOT=str(long_profile))
+        try:
+            long_probe = subprocess.run([cli, *probe, "--attach-runtime", "--start-runtime"],
+                                        capture_output=True, env=long_env, text=True, timeout=45)
+            assert long_probe.returncode == 0, long_probe
+            long_body = json.loads(long_probe.stdout)
+            phases(long_body["samples"][0], remote=True, with_input=False)
+            long_status = subprocess.run([cli, "--json", "runtime", "status"],
+                                         capture_output=True, env=long_env, text=True, timeout=15)
+            assert long_status.returncode == 0, long_status
+            long_owner = json.loads(long_status.stdout)
+            assert len(long_owner["runtime_socket"].encode("utf-8")) <= 106, long_owner
+            long_stop = subprocess.run([cli, "--json", "runtime", "stop", "--wait", "--timeout", "10000"],
+                                       capture_output=True, env=long_env, text=True, timeout=15)
+            assert long_stop.returncode == 0, long_stop
+            long_stopped = json.loads(long_stop.stdout)
+            assert long_stopped["clean"] and long_stopped["drained"], long_stopped
+        except BaseException:
+            subprocess.run([cli, "--json", "runtime", "stop", "--wait", "--timeout", "10000"],
+                           env=long_env, capture_output=True, timeout=15)
+            raise
     except BaseException:
         subprocess.run([cli, "--json", "runtime", "stop", "--wait", "--timeout", "10000"],
                        env=env, capture_output=True, timeout=15)

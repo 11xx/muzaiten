@@ -1409,6 +1409,13 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
         }
     }
 
+    if (opts.socket_path != NULL && opts.socket_path[0] != '\0') {
+        char sock_err[256] = "";
+        if (!mzt_paths_validate_socket_path(opts.socket_path, sock_err, sizeof(sock_err))) {
+            fprintf(stderr, "muzaiten-umber: %s\n", sock_err);
+            return 1;
+        }
+    }
     bool persist_session = !offscreen_only && !opts.demo_fixture && !headless_video_driver(video_hint);
     if (opts.startup_probe && setenv("MUZAITEN_REFUSE_SECOND_INSTANCE", "1", 1) != 0) return 1;
     if (opts.startup_probe || (persist_session && !opts.socket_path)) {

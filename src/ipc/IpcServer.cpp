@@ -903,6 +903,11 @@ void IpcServer::answer(QLocalSocket *socket, quint64 request, quint64 fifoSeq, c
 
 bool IpcServer::listen(QString path, QString lockPath)
 {
+    QString socketError;
+    if (!IpcSocket::ensureSocketDirectory(path, &socketError)) {
+        m_lastError = socketError;
+        return false;
+    }
     if (lockPath.isEmpty()) lockPath = path + QStringLiteral(".lock");
     auto lock = std::make_unique<QLockFile>(lockPath);
     // Keep QLockFile's default stale lock time so dead-PID locks on this host
