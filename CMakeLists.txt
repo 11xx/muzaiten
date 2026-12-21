@@ -327,6 +327,9 @@ configure_file(
 set(MUZAITEN_SOURCES
     src/app/main.cpp
     src/app/AppCore.cpp
+    src/app/AppCore_Extensions.cpp
+    src/app/AppCore_Ipc.cpp
+    src/app/AppCore_Queue.cpp
     src/app/SelectedHistory.cpp
     src/app/RadioPreparation.cpp
     src/app/StartupStorage.cpp
@@ -336,6 +339,11 @@ set(MUZAITEN_SOURCES
     src/app/MuzaitenApplication.cpp
     src/app/ShutdownSignalGuard.cpp
     src/runtime/RuntimeIpcV2.cpp
+    src/runtime/RuntimeIpcV2_Artwork.cpp
+    src/runtime/RuntimeIpcV2_Extensions.cpp
+    src/runtime/RuntimeIpcV2_Playlists.cpp
+    src/runtime/RuntimeIpcV2_Queue.cpp
+    src/runtime/RuntimeIpcV2_Scrobble.cpp
     src/core/AsyncResult.cpp
     src/core/GenreTags.cpp
     src/core/HumanQuantity.cpp
@@ -1047,6 +1055,9 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/app/PortableIpc.cpp
     src/app/RecoveryFolder.cpp
     src/app/AppCore.cpp
+    src/app/AppCore_Extensions.cpp
+    src/app/AppCore_Ipc.cpp
+    src/app/AppCore_Queue.cpp
     src/app/SelectedHistory.cpp
     src/app/RadioPreparation.cpp
     src/app/StartupStorage.cpp
@@ -1070,12 +1081,19 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/runtime/CoreRatingWorker.cpp
     src/runtime/RuntimeHost.cpp
     src/runtime/RuntimeIpcV2.cpp
+    src/runtime/RuntimeIpcV2_Artwork.cpp
+    src/runtime/RuntimeIpcV2_Extensions.cpp
+    src/runtime/RuntimeIpcV2_Playlists.cpp
+    src/runtime/RuntimeIpcV2_Queue.cpp
+    src/runtime/RuntimeIpcV2_Scrobble.cpp
     src/runtime/ScanService.cpp
     src/runtime/SnapshotPublisher.cpp
     src/extensions/ExtensionAuth.cpp
     src/extensions/ExtensionActivationCheck.cpp
     src/extensions/ExtensionArtworkWorker.cpp
     src/extensions/ExtensionHost.cpp
+    src/extensions/ExtensionHost_Catalogue.cpp
+    src/extensions/ExtensionHost_Playlists.cpp
     src/extensions/ExtensionReleaseStore.cpp
     src/extensions/ExtensionCatalogueWire.cpp
     src/extensions/ExtensionLibrary.cpp

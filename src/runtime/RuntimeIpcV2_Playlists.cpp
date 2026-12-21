@@ -1,0 +1,3200 @@
+#include "runtime/RuntimeIpcV2Internal.h"
+
+namespace {
+
+using muzaiten::runtime_ipc_detail::computeCollectionSlice;
+using muzaiten::runtime_ipc_detail::kDefaultListLimit;
+using muzaiten::runtime_ipc_detail::kMaxCollectionLimit;
+using muzaiten::runtime_ipc_detail::makeError;
+using muzaiten::runtime_ipc_detail::parseClampedInt;
+
+QString resolvePlaylistEntryPath(const QString &rawPath, const QDir &baseDir)
+{
+    QString p = rawPath.trimmed();
+    if (p.isEmpty()) return {};
+    if (p.startsWith(QLatin1String("file://"), Qt::CaseInsensitive)) {
+        const QUrl url(p);
+        if (url.isLocalFile()) {
+            p = url.toLocalFile();
+        }
+    }
+    if (p.contains(QLatin1String("://"))) {
+        return p;
+    }
+    const QFileInfo fi(p);
+    if (fi.isAbsolute()) {
+        return QDir::cleanPath(p);
+    }
+    return QDir::cleanPath(baseDir.filePath(p));
+}
+
+QVector<PlaylistImport::ImportEntry> parsePlsFile(const QString &filePath, QString *errorOut)
+{
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        if (errorOut) *errorOut = QStringLiteral("Could not open playlist file: %1").arg(file.errorString());
+        return {};
+    }
+    QMap<int, QString> files;
+    QMap<int, QString> titles;
+    QMap<int, qint64> lengths;
+    static const QRegularExpression keyRe(QStringLiteral("^(File|Title|Length)(\\d+)=(.*)$"),
+                                          QRegularExpression::CaseInsensitiveOption);
+    while (!file.atEnd()) {
+        const QString line = QString::fromUtf8(file.readLine()).trimmed();
+        const auto m = keyRe.match(line);
+        if (!m.hasMatch()) continue;
+        const QString kind = m.captured(1).toLower();
+        const int idx = m.captured(2).toInt();
+        const QString val = m.captured(3).trimmed();
+        if (idx <= 0) continue;
+        if (kind == QLatin1String("file")) files.insert(idx, val);
+        else if (kind == QLatin1String("title")) titles.insert(idx, val);
+        else if (kind == QLatin1String("length")) lengths.insert(idx, val.toLongLong());
+    }
+    QVector<PlaylistImport::ImportEntry> entries;
+    for (auto it = files.cbegin(); it != files.cend(); ++it) {
+        const int idx = it.key();
+        const QString titleText = titles.value(idx);
+        PlaylistImport::ImportEntry entry = !titleText.isEmpty()
+            ? PlaylistImport::parseLine(titleText)
+            : PlaylistImport::parseLine(QFileInfo(it.value()).completeBaseName());
+        entry.directPath = it.value();
+        if (entry.rawLine.isEmpty()) entry.rawLine = it.value();
+        const qint64 secs = lengths.value(idx, 0);
+        if (secs > 0) entry.durationMs = secs * 1000;
+        entries.push_back(std::move(entry));
+    }
+    return entries;
+}
+
+QVector<PlaylistImport::ImportEntry> parseXspfFile(const QString &filePath, QString *playlistTitleOut,
+                                                   QString *errorOut)
+{
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        if (errorOut) *errorOut = QStringLiteral("Could not open playlist file: %1").arg(file.errorString());
+        return {};
+    }
+    QXmlStreamReader xml(&file);
+    QVector<PlaylistImport::ImportEntry> entries;
+    bool inTrackList = false;
+    bool inTrack = false;
+    PlaylistImport::ImportEntry current;
+    while (!xml.atEnd()) {
+        const auto token = xml.readNext();
+        if (token == QXmlStreamReader::StartElement) {
+            const QString name = xml.name().toString().toLower();
+            if (name == QLatin1String("tracklist")) {
+                inTrackList = true;
+            } else if (inTrackList && name == QLatin1String("track")) {
+                inTrack = true;
+                current = {};
+            } else if (!inTrackList && !inTrack && name == QLatin1String("title")) {
+                const QString title = xml.readElementText().trimmed();
+                if (playlistTitleOut && playlistTitleOut->isEmpty()) *playlistTitleOut = title;
+            } else if (inTrack) {
+                if (name == QLatin1String("location")) current.directPath = xml.readElementText().trimmed();
+                else if (name == QLatin1String("title")) current.title = xml.readElementText().trimmed();
+                else if (name == QLatin1String("creator")) current.artist = xml.readElementText().trimmed();
+                else if (name == QLatin1String("album")) current.album = xml.readElementText().trimmed();
+                else if (name == QLatin1String("annotation")) current.comment = xml.readElementText().trimmed();
+                else if (name == QLatin1String("duration")) {
+                    const qint64 ms = xml.readElementText().trimmed().toLongLong();
+                    if (ms > 0) current.durationMs = ms;
+                }
+            }
+        } else if (token == QXmlStreamReader::EndElement) {
+            const QString name = xml.name().toString().toLower();
+            if (name == QLatin1String("track") && inTrack) {
+                inTrack = false;
+                if (!current.directPath.isEmpty() || !current.title.isEmpty()) {
+                    if (current.title.isEmpty() && !current.directPath.isEmpty()) {
+                        const auto guessed = PlaylistImport::parseLine(QFileInfo(current.directPath).completeBaseName());
+                        current.title = guessed.title;
+                        if (current.artist.isEmpty()) current.artist = guessed.artist;
+                    }
+                    if (current.rawLine.isEmpty()) {
+                        current.rawLine = !current.directPath.isEmpty() ? current.directPath : current.title;
+                    }
+                    entries.push_back(std::move(current));
+                }
+            } else if (name == QLatin1String("tracklist")) {
+                inTrackList = false;
+            }
+        }
+    }
+    if (xml.hasError() && errorOut) {
+        *errorOut = QStringLiteral("Invalid XSPF playlist XML: %1").arg(xml.errorString());
+        return {};
+    }
+    return entries;
+}
+
+QString playlistItemStatusName(PlaylistItemStatus status)
+{
+    switch (status) {
+    case PlaylistItemStatus::Matched: return QStringLiteral("matched");
+    case PlaylistItemStatus::Missing: return QStringLiteral("missing");
+    case PlaylistItemStatus::Pending: return QStringLiteral("pending");
+    case PlaylistItemStatus::MultiMatch: return QStringLiteral("multi_match");
+    case PlaylistItemStatus::Approximate: return QStringLiteral("approximate");
+    }
+    return QStringLiteral("matched");
+}
+
+QJsonObject playlistSummaryToJson(const Playlist &pl, qint64 totalDurationMs, bool isCore)
+{
+    QJsonObject obj{
+        {QStringLiteral("id"), pl.id},
+        {QStringLiteral("name"), pl.name},
+        {QStringLiteral("comment"), pl.comment},
+        {QStringLiteral("track_count"), pl.itemCount},
+        {QStringLiteral("total_duration_ms"), totalDurationMs},
+        {QStringLiteral("created_at"), pl.createdAt},
+        {QStringLiteral("updated_at"), pl.updatedAt},
+        {QStringLiteral("is_core"), isCore},
+    };
+    if (!pl.coreId.isEmpty()) obj.insert(QStringLiteral("core_id"), pl.coreId);
+    return obj;
+}
+
+PlaylistItem playlistItemFromTrack(const Track &track)
+{
+    PlaylistItem item;
+    item.trackPath = track.path;
+    item.titleSnapshot = track.title.isEmpty() ? track.filename : track.title;
+    item.artistSnapshot = track.artistName;
+    item.albumSnapshot = track.albumTitle;
+    item.durationMs = track.durationMs;
+    item.status = PlaylistItemStatus::Matched;
+    item.localFile = track.localFile;
+    item.localCatalogue = track.localCatalogue;
+    item.extensionListing = track.extensionListing;
+    if (track.localCatalogue) {
+        item.recordingId = track.localCatalogue->recording;
+    }
+    if (track.localFile) {
+        item.boundSourceId = track.localFile->id;
+    } else if (!track.extensionListingId.isEmpty()) {
+        item.boundSourceId = track.extensionListingId;
+    }
+    return item;
+}
+
+QJsonArray playlistCandidates(const QStringList &paths, const QHash<QString, Search::SearchRecord> &records = {})
+{
+    QJsonArray candidates;
+    for (const QString &path : paths) {
+        QJsonObject candidate{{QStringLiteral("path"), path}};
+        if (const auto it = records.constFind(path); it != records.cend()) {
+            candidate.insert(QStringLiteral("title"), it->title);
+            candidate.insert(QStringLiteral("artist"), it->artistName);
+            candidate.insert(QStringLiteral("album"), it->albumTitle);
+            candidate.insert(QStringLiteral("label"), it->artistName.isEmpty()
+                ? it->title : QStringLiteral("%1 - %2").arg(it->artistName, it->title));
+        } else {
+            candidate.insert(QStringLiteral("label"), QFileInfo(path).fileName());
+        }
+        candidates.append(candidate);
+    }
+    return candidates;
+}
+
+QJsonObject playlistTrackJson(const PlaylistItem &item, const QJsonObject &track)
+{
+    QString kind;
+    switch (item.routeIssue.kind) {
+    case ListingRouteFailure::Kind::None: break;
+    case ListingRouteFailure::Kind::Ambiguous: kind = QStringLiteral("ambiguous"); break;
+    case ListingRouteFailure::Kind::ExtensionDisabled: kind = QStringLiteral("extension_disabled"); break;
+    case ListingRouteFailure::Kind::AccountNotSignedIn: kind = QStringLiteral("account_not_signed_in"); break;
+    case ListingRouteFailure::Kind::ChooseAccount: kind = QStringLiteral("choose_account"); break;
+    case ListingRouteFailure::Kind::NoProvider: kind = QStringLiteral("no_provider"); break;
+    }
+    QJsonObject route;
+    if (!kind.isEmpty())
+        route = {{QStringLiteral("kind"), kind}, {QStringLiteral("message"), item.routeIssue.message}};
+    QJsonObject trackObj = track;
+    if (!item.recordingId.isEmpty() && trackObj.value(QStringLiteral("recording_id")).toString().isEmpty()) {
+        trackObj.insert(QStringLiteral("recording_id"), item.recordingId);
+    }
+    const QString releaseId = item.localCatalogue ? item.localCatalogue->release : QString{};
+    if (!releaseId.isEmpty() && trackObj.value(QStringLiteral("release_id")).toString().isEmpty()) {
+        trackObj.insert(QStringLiteral("release_id"), releaseId);
+    }
+    QJsonObject out{
+        {QStringLiteral("item_id"), item.id},
+        {QStringLiteral("occurrence_id"), item.occurrenceId},
+        {QStringLiteral("ordinal"), item.ordinal},
+        {QStringLiteral("added_at"), item.addedAt},
+        {QStringLiteral("status"), playlistItemStatusName(item.status)},
+        {QStringLiteral("source_text"), item.sourceText},
+        {QStringLiteral("comment"), item.comment},
+        {QStringLiteral("recording_id"), item.recordingId},
+        {QStringLiteral("candidates"), playlistCandidates(item.candidatePaths)},
+        {QStringLiteral("route_issue"), route},
+        {QStringLiteral("track"), trackObj},
+    };
+    if (!releaseId.isEmpty()) out.insert(QStringLiteral("release_id"), releaseId);
+    return out;
+}
+
+muzaiten::domain::PlaylistOccurrenceInput reviewedPlaylistInput(const PlaylistItem &item, bool replace = false)
+{
+    auto input = LocalCatalogue::playlistInput(item, replace, false);
+    auto &meta = *input.privateMetadata;
+    meta.reviewStatus = playlistItemStatusName(item.status).toStdString();
+    meta.candidatePaths.emplace();
+    for (const auto &path : item.candidatePaths)
+        meta.candidatePaths->push_back(path.toStdString());
+    return input;
+}
+
+void assignPlaylistMatch(PlaylistItem &item, const Track &track, PlaylistItemStatus status)
+{
+    const auto match = playlistItemFromTrack(track);
+    item.trackPath = match.trackPath;
+    if (!track.path.isEmpty()) {
+        item.titleSnapshot = match.titleSnapshot;
+        item.artistSnapshot = match.artistSnapshot;
+        item.albumSnapshot = match.albumSnapshot;
+        item.durationMs = match.durationMs;
+    }
+    item.recordingId = match.recordingId;
+    item.boundSourceId = match.boundSourceId;
+    item.localFile = match.localFile;
+    item.localCatalogue = match.localCatalogue;
+    item.extensionListing = match.extensionListing;
+    item.status = status;
+}
+
+// Core owns distinct occurrences in the queue and playlist. Pair them before
+// player admission so filtering an unavailable row cannot shift later links.
+QueueSession::PlaylistLinks projectPlaylistRows(QVector<Track> &tracks,
+                                                const QueueSession::PlaylistLinks &links = {},
+                                                const QVector<Track> &live = {})
+{
+    QHash<QString, QString> queueByPlaylist;
+    for (auto it = links.cbegin(); it != links.cend(); ++it)
+        queueByPlaylist.insert(it.value(), it.key());
+    QHash<QString, const Track *> byId;
+    for (const auto &row : live) byId.insert(row.queueOccurrenceId, &row);
+
+    QueueSession::PlaylistLinks projected;
+    for (Track &row : tracks) {
+        const auto playlistId = row.queueOccurrenceId;
+        QString queueId = queueByPlaylist.take(playlistId);
+        const auto *prior = byId.value(queueId);
+        if (queueId.isEmpty() || (prior && (prior->path != row.path
+                || queuePlaylistCanonicalKey(*prior) != queuePlaylistCanonicalKey(row)
+                || prior->localFile != row.localFile || prior->extensionConnectionId != row.extensionConnectionId))) {
+            queueId = QString::fromStdString(muzaiten::musicdata::TypeId::mint("occurrence").format());
+        }
+        row.queueOccurrenceId = queueId;
+        if (!playlistId.isEmpty()) projected.insert(queueId, playlistId);
+    }
+    return projected;
+}
+
+QJsonObject diffTrackSummaryJson(const Track &track, const QString &op = {})
+{
+    const QString path = TrackJson::publicPath(track.path);
+    const QString title = track.title.isEmpty() && !path.isEmpty()
+        ? (track.filename.isEmpty() ? QFileInfo(path).completeBaseName() : track.filename)
+        : track.title;
+    const QString artist = track.artistName.isEmpty() ? track.albumArtistName : track.artistName;
+    QJsonObject obj{
+        {QStringLiteral("title"), title},
+        {QStringLiteral("artist"), artist},
+        {QStringLiteral("album"), track.albumTitle},
+        {QStringLiteral("path"), path},
+    };
+    if (!op.isEmpty()) {
+        obj.insert(QStringLiteral("op"), op);
+    }
+    return obj;
+}
+
+QJsonObject buildQueuePlaylistDiffReply(qint64 playlistId, const QString &coreId, const QString &playlistName,
+                                        const QVector<Track> &liveQueue,
+                                        const QueuePlaylistDiffResult &diff)
+{
+    const auto &liveToBase = diff.liveToBase;
+
+    QHash<int, const QueuePlaylistDiffHunk *> removedByBase;
+    QHash<int, const QueuePlaylistDiffHunk *> movedByLive;
+    QHash<int, const QueuePlaylistDiffHunk *> addedByLive;
+    QVector<int> removedBases;
+    QJsonArray addedArr;
+    QJsonArray removedArr;
+
+    for (const QueuePlaylistDiffHunk &hunk : diff.hunks) {
+        switch (hunk.kind) {
+        case QueuePlaylistDiffHunk::Kind::Removed:
+            removedByBase.insert(hunk.baseIndex, &hunk);
+            removedBases.push_back(hunk.baseIndex);
+            removedArr.append(diffTrackSummaryJson(hunk.track));
+            break;
+        case QueuePlaylistDiffHunk::Kind::Moved:
+            movedByLive.insert(hunk.liveIndex, &hunk);
+            break;
+        case QueuePlaylistDiffHunk::Kind::Added:
+            addedByLive.insert(hunk.liveIndex, &hunk);
+            addedArr.append(diffTrackSummaryJson(hunk.track));
+            break;
+        }
+    }
+    std::sort(removedBases.begin(), removedBases.end());
+
+    const auto entryFor = [](const QueuePlaylistDiffHunk &hunk, const QString &kind) {
+        auto json = diffTrackSummaryJson(hunk.track, kind);
+        json.insert(QStringLiteral("hunk_id"), hunk.id);
+        json.insert(QStringLiteral("old_index"), hunk.baseIndex);
+        json.insert(QStringLiteral("new_index"), hunk.liveIndex);
+        json.insert(QStringLiteral("ephemeral"), hunk.ephemeralDetour);
+        return json;
+    };
+    QJsonArray entriesArr;
+    int nextRemovedPos = 0;
+    for (int j = 0; j < static_cast<int>(liveQueue.size()); ++j) {
+        if (const auto *added = addedByLive.value(j, nullptr)) {
+            entriesArr.append(entryFor(*added, QStringLiteral("add")));
+        } else if (const auto *moved = movedByLive.value(j, nullptr)) {
+            entriesArr.append(entryFor(*moved, QStringLiteral("move")));
+        } else if (liveToBase.at(j) >= 0) {
+            const int baseIdx = liveToBase.at(j);
+            while (nextRemovedPos < removedBases.size() && removedBases.at(nextRemovedPos) < baseIdx) {
+                const int remBase = removedBases.at(nextRemovedPos++);
+                if (const auto *rem = removedByBase.value(remBase, nullptr)) {
+                    entriesArr.append(entryFor(*rem, QStringLiteral("remove")));
+                }
+            }
+            entriesArr.append(diffTrackSummaryJson(liveQueue.at(j), QStringLiteral("keep")));
+        }
+    }
+    while (nextRemovedPos < removedBases.size()) {
+        const int remBase = removedBases.at(nextRemovedPos++);
+        if (const auto *rem = removedByBase.value(remBase, nullptr)) {
+            entriesArr.append(entryFor(*rem, QStringLiteral("remove")));
+        }
+    }
+
+    const bool hasDiff = diff.hasSubstantiveChanges();
+    const QString summary = hasDiff ? diff.compactSummary() : QStringLiteral("In sync");
+
+    QJsonObject out{
+        {QStringLiteral("playlist_id"), playlistId},
+        {QStringLiteral("playlist_name"), playlistName},
+        {QStringLiteral("has_diff"), hasDiff},
+        {QStringLiteral("added_count"), diff.addedCount},
+        {QStringLiteral("removed_count"), diff.removedCount},
+        {QStringLiteral("moved_count"), diff.movedCount},
+        {QStringLiteral("ephemeral_count"), diff.ephemeralCount},
+        {QStringLiteral("reordered"), diff.movedCount > 0},
+        {QStringLiteral("summary"), summary},
+        {QStringLiteral("added"), addedArr},
+        {QStringLiteral("removed"), removedArr},
+        {QStringLiteral("entries"), entriesArr},
+    };
+    if (!coreId.isEmpty()) {
+        out.insert(QStringLiteral("core_id"), coreId);
+    }
+    return out;
+}
+
+using namespace Qt::StringLiterals;
+
+struct PlaylistAccount {
+    QString extension, service, account;
+    ExtensionConnectionRef connection;
+    QByteArray fingerprint;
+    bool operator==(const PlaylistAccount &) const = default;
+};
+
+std::optional<PlaylistAccount> playlistAccount(const ExtensionStatus &status, const ServiceRoutingTable &routing)
+{
+    const auto route = ObservedPlayback::activeProvider(routing, status.id);
+    if (!route || !extensionCanInvokeActions(status.state) || !status.granted.contains(u"playlists.write"_s)
+        || status.currentFingerprint.isEmpty() || status.currentFingerprint != status.approvedFingerprint)
+        return {};
+    const auto playlist = status.serviceItemFor(u"playlist");
+    for (const auto &readiness : status.readiness) {
+        if (readiness.capability == u"playlists.write" && readiness.state != ExtensionReadiness::State::Ready
+            && (!readiness.connection || readiness.connection->id == route->activeConnectionId)) return {};
+    }
+    const auto service = playlist ? playlist->service : status.primaryService();
+    if (service.isEmpty()) return {};
+    std::optional<PlaylistAccount> result;
+    for (const auto &conn : status.connections) {
+        if (conn.ref.id != route->activeConnectionId || conn.retired) continue;
+        if (conn.ref.generation <= 0 || result) return {};
+        result = PlaylistAccount{status.id, service, route->activeAccountId, conn.ref, status.currentFingerprint};
+    }
+    return result;
+}
+
+std::optional<PlaylistAccount> playlistAccount(ExtensionHost *host, const QString &extension)
+{
+    const auto routing = host->serviceRouting();
+    for (const auto &status : host->extensions())
+        if (status.id == extension) return playlistAccount(status, *routing);
+    return {};
+}
+
+QJsonObject playlistDestination(const PlaylistAccount &account, const ExtensionStatus &status)
+{
+    QString label = status.name;
+    for (const auto &conn : status.connections) {
+        if (conn.ref == account.connection && !conn.accountLabel.isEmpty())
+            label += u" (%1)"_s.arg(conn.accountLabel);
+    }
+    return {{u"extension"_s, account.extension}, {u"connection"_s, account.connection.id}, {u"label"_s, label}};
+}
+
+struct PlaylistRead : std::enable_shared_from_this<PlaylistRead> {
+    QPointer<ExtensionHost> host;
+    PlaylistAccount account;
+    QString playlist;
+    ExtensionPlaylistDetail full;
+    QSet<QString> cursors;
+    std::function<void(ExtensionPlaylistDetail, Async::Error)> done;
+
+    void next(const QString &cursor)
+    {
+        if (!host || playlistAccount(host, account.extension) != account || cursors.contains(cursor)
+            || cursors.size() >= 500) {
+            return done({}, {u"stale-precondition"_s, u"The account or page sequence changed."_s});
+        }
+        cursors.insert(cursor);
+        host->readExtensionPlaylist(account.extension, playlist, cursor,
+            [self = shared_from_this()](Async::Result<ExtensionPlaylistDetail> reply) {
+                if (!reply.ok() || !reply.value) return self->done({}, reply.error);
+                self->accept(std::move(*reply.value));
+            }, account.connection.id);
+    }
+
+    void accept(ExtensionPlaylistDetail page)
+    {
+        if (page.playlistId != playlist || page.collectionKind != u"finite"
+            || (!page.nextCursor.isEmpty() && (page.items.isEmpty() || page.complete))
+            || (!full.playlistId.isEmpty() && (page.revision != full.revision || page.title != full.title
+                || page.editable != full.editable || page.ordering != full.ordering
+                || page.availableOrderings != full.availableOrderings
+                || (page.totalCount >= 0 && full.totalCount >= 0 && page.totalCount != full.totalCount)))) {
+            return done({}, {u"stale-precondition"_s, u"Inconsistent playlist pages. Read the playlist again."_s});
+        }
+        if (full.playlistId.isEmpty()) full = std::move(page);
+        else {
+            full.items.append(std::move(page.items));
+            full.nextCursor = page.nextCursor;
+            full.complete = page.complete;
+            if (page.totalCount >= 0) full.totalCount = page.totalCount;
+        }
+        if (full.items.size() > 50000 || (full.totalCount >= 0 && full.items.size() > full.totalCount))
+            return done({}, {u"invalid_playlist_detail"_s, u"Playlist exceeds the review limit or reported size."_s});
+        if (!full.nextCursor.isEmpty()) return next(full.nextCursor);
+        if (!RemotePlaylist::complete(full))
+            return done({}, {u"incomplete-playlist"_s, u"A complete playlist with exact entry keys is required."_s});
+        done(std::move(full), {});
+    }
+};
+
+void readRemotePlaylist(ExtensionHost *host, const PlaylistAccount &account, const QString &playlist,
+                        std::function<void(ExtensionPlaylistDetail, Async::Error)> done)
+{
+    auto read = std::make_shared<PlaylistRead>();
+    read->host = host;
+    read->account = account;
+    read->playlist = playlist;
+    read->done = std::move(done);
+    read->next({});
+}
+
+
+constexpr qsizetype kPlaylistReplyEnvelopeMargin = 4096;
+
+qsizetype playlistReplyByteBudget(qsizetype hardCap) noexcept
+{
+    const qsizetype safeHardCap = std::max<qsizetype>(1024, hardCap);
+    const qsizetype halfCap = safeHardCap / 2;
+    if (halfCap > kPlaylistReplyEnvelopeMargin + 1024) {
+        return halfCap - kPlaylistReplyEnvelopeMargin;
+    }
+    return std::max<qsizetype>(1024, safeHardCap - std::min<qsizetype>(kPlaylistReplyEnvelopeMargin, safeHardCap / 4));
+}
+
+struct PlaylistPageEnvelope {
+    qsizetype byteBudget = 0;
+    bool hasRequestId = false;
+    QJsonValue requestId;
+};
+
+PlaylistPageEnvelope capturePlaylistPageEnvelope(const IpcServer *ipc)
+{
+    const IpcServer::ClientLimits limits = ipc != nullptr ? ipc->limits() : IpcServer::ClientLimits{};
+    const qsizetype hardCap = std::min(limits.maxOutboundBytes, limits.maxReadyReplyBytes);
+    PlaylistPageEnvelope env;
+    env.byteBudget = playlistReplyByteBudget(hardCap);
+    if (ipc != nullptr) {
+        if (const IpcServer::RequestContext *req = ipc->currentRequest(); req != nullptr) {
+            env.hasRequestId = req->hasRequestId;
+            env.requestId = req->requestId;
+        }
+    }
+    return env;
+}
+
+qsizetype playlistBaseReplyEncodedBytes(QJsonObject baseReply, const PlaylistPageEnvelope &env)
+{
+    baseReply.insert(QStringLiteral("ok"), true);
+    if (env.hasRequestId) {
+        baseReply.insert(QStringLiteral("request_id"), env.requestId);
+    }
+    return QJsonDocument(baseReply).toJson(QJsonDocument::Compact).size() + 1;
+}
+
+template <typename BuildFn>
+void fillBoundedPlaylistReplyArray(QJsonObject &baseReply, const QString &arrayKey,
+                                   int total, int start, int maxEnd,
+                                   const PlaylistPageEnvelope &env, BuildFn &&buildElement)
+{
+    // Measure exact compact UTF-8 JSON bytes (including JSON escapes and framing)
+    // against the active IPC cap while always admitting one entry for progress.
+    baseReply.insert(QStringLiteral("has_more"), false);
+    baseReply.insert(arrayKey, QJsonArray{});
+    qsizetype usedBytes = playlistBaseReplyEncodedBytes(baseReply, env);
+
+    QJsonArray arr;
+    for (int i = start; i < maxEnd; ++i) {
+        QJsonObject elem = buildElement(i);
+        const qsizetype elemBytes = QJsonDocument(elem).toJson(QJsonDocument::Compact).size();
+        const qsizetype delta = elemBytes + (arr.isEmpty() ? 0 : 1);
+        if (!arr.isEmpty() && usedBytes + delta > env.byteBudget) {
+            break;
+        }
+        arr.append(std::move(elem));
+        usedBytes += delta;
+    }
+
+    const int actualEnd = start + static_cast<int>(arr.size());
+    baseReply.insert(QStringLiteral("has_more"), actualEnd < total);
+    baseReply.insert(arrayKey, std::move(arr));
+}
+
+
+} // namespace
+
+QJsonObject RuntimeIpcV2::handleObservedDiff(const QJsonObject &args, const QString &actor)
+{
+    if (!m_core.m_queueSession) return makeError(QStringLiteral("Queue is unavailable"));
+    return m_core.m_queueSession->observedDiff(ObservedPlaylists(m_core.m_stores.profile()), args, actor);
+}
+
+QJsonObject RuntimeIpcV2::handleQueuePlaylistDiff(const QJsonObject &args, const QString &actor, bool edit)
+{
+    qint64 playlistId = args.value(QStringLiteral("playlist_id")).toInteger(0);
+    QString coreId = args.value(QStringLiteral("core_id")).toString().trimmed();
+    const bool includeEphemeral = args.value(QStringLiteral("include_ephemeral")).toBool(false);
+
+    const bool hasLinked = m_core.m_queueSession != nullptr
+        && m_core.m_queueSession->sourceKind() == QLatin1String("playlist");
+    if (playlistId <= 0 && coreId.isEmpty() && hasLinked) {
+        playlistId = m_core.m_queueSession->sourcePlaylistId();
+        coreId = m_core.m_queueSession->sourcePlaylistCoreId();
+    }
+    if (playlistId <= 0 && coreId.isEmpty()) {
+        return {
+            {QStringLiteral("error"), QStringLiteral("no-linked-playlist")},
+            {QStringLiteral("code"), QStringLiteral("no-linked-playlist")},
+            {QStringLiteral("message"),
+             QStringLiteral("Queue is not linked to a playlist and no playlist_id was provided")},
+        };
+    }
+
+    const QVector<Track> liveQueue = m_core.m_player != nullptr ? m_core.m_player->queue() : QVector<Track>{};
+    const bool isLinkedTarget = hasLinked
+        && ((!coreId.isEmpty() && coreId == m_core.m_queueSession->sourcePlaylistCoreId())
+            || (playlistId > 0 && playlistId == m_core.m_queueSession->sourcePlaylistId()));
+    const QSet<QString> ephemeralIds = isLinkedTarget
+        ? m_core.m_queueSession->ephemeralOccurrenceIds()
+        : QSet<QString>{};
+    const int playNextBegin = (isLinkedTarget && m_core.m_player != nullptr && m_core.m_player->queueIndex() >= 0)
+        ? m_core.m_player->queueIndex() + 1
+        : -1;
+    const int playNextEnd = (isLinkedTarget && m_core.m_player != nullptr)
+        ? m_core.m_player->playNextInsertIndex()
+        : -1;
+
+    const quint64 queueRevision = m_core.m_player ? m_core.m_player->queueRevision() : 0;
+    const Async::Revision playlistRevision = hasLinked ? m_core.m_queueSession->playlistRevision() : 0;
+    const auto action = args.value(QStringLiteral("action")).toString();
+    const auto token = args.value(QStringLiteral("diff_token")).toString();
+    const auto selected = args.value(QStringLiteral("hunk_ids")).toArray();
+    const auto name = args.value(QStringLiteral("name")).toString().trimmed();
+    if (edit && (!isLinkedTarget || token.isEmpty()
+        || (action != QLatin1String("apply") && action != QLatin1String("revert") && action != QLatin1String("fork")
+            && action != QLatin1String("reset"))
+        || ((action == QLatin1String("apply") || action == QLatin1String("revert")) && selected.isEmpty())
+        || (action == QLatin1String("fork") && name.isEmpty()))) {
+        return makeError(QStringLiteral("Choose a linked playlist diff and a valid action"), QStringLiteral("invalid-request"));
+    }
+    const bool argsRemote = args.value(QStringLiteral("remote_options")).toBool();
+    const auto complete = [this, liveQueue, ephemeralIds, playNextBegin, playNextEnd, includeEphemeral, argsRemote,
+                           queueRevision, playlistRevision, isLinkedTarget, edit, action, token, selected, name, actor]
+        (const Playlist &pl, QVector<Track> baseTracks) -> QJsonObject {
+        QJsonArray basis{pl.id, pl.coreId, static_cast<qint64>(queueRevision), static_cast<qint64>(playlistRevision),
+                         includeEphemeral, playNextBegin, playNextEnd};
+        for (const auto &track : baseTracks) {
+            basis.append(QJsonArray{track.queueOccurrenceId, queuePlaylistCanonicalKey(track)});
+        }
+        const auto diffToken = QString::fromLatin1(QCryptographicHash::hash(
+            QJsonDocument(basis).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex());
+        auto *session = m_core.m_queueSession;
+        const bool linked = isLinkedTarget && session && pl.coreId == session->sourcePlaylistCoreId()
+            && (!pl.coreId.isEmpty() || !session->playlistLinks().isEmpty());
+        QueueSession::PlaylistLinks links;
+        if (linked) links = projectPlaylistRows(baseTracks, session->playlistLinks(), liveQueue);
+        const auto diff = computeQueuePlaylistDiff(baseTracks, liveQueue, ephemeralIds, playNextBegin,
+                                                  playNextEnd, includeEphemeral, linked);
+        if (!edit) {
+            auto out = buildQueuePlaylistDiffReply(pl.id, pl.coreId, pl.name, liveQueue, diff);
+            if (isLinkedTarget) {
+                out.insert(QStringLiteral("diff_token"), diffToken);
+                if (argsRemote) out.insert(QStringLiteral("can_push_remote"), !queueRemoteDestinations(liveQueue).isEmpty());
+            }
+            return out;
+        }
+        auto *player = m_core.m_player;
+        if (!session || !player || session->sourceKind() != QLatin1String("playlist")
+            || (pl.coreId.isEmpty() ? session->sourcePlaylistId() != pl.id : session->sourcePlaylistCoreId() != pl.coreId)
+            || token != diffToken || queueRevision != player->queueRevision()
+            || playlistRevision != session->playlistRevision()) {
+            return makeError(QStringLiteral("The queue or backing playlist changed. Reopen the diff."),
+                             QStringLiteral("stale-precondition"));
+        }
+        if (action == QLatin1String("fork")) {
+            if (!session->forkQueueAsNewPlaylist(name, liveQueue)) {
+                return makeError(QStringLiteral("Could not fork the queue"), QStringLiteral("playlist-error"));
+            }
+            return {{QStringLiteral("accepted"), true}};
+        }
+        QSet<int> hunks, valid;
+        for (const auto &hunk : diff.hunks) {
+            if (includeEphemeral || !hunk.ephemeralDetour) valid.insert(hunk.id);
+        }
+        for (const auto &id : selected) {
+            if (!id.isDouble() || !valid.contains(id.toInt(-1))) {
+                return makeError(QStringLiteral("A selected change is no longer in the diff"),
+                                 QStringLiteral("stale-precondition"));
+            }
+            hunks.insert(id.toInt());
+        }
+        if (linked && session->playlistLinks().isEmpty() && !baseTracks.isEmpty() && !liveQueue.isEmpty())
+            return makeError(QStringLiteral("Reopen the playlist to identify its queue rows"), QStringLiteral("stale-precondition"));
+        if (action == QLatin1String("apply")) {
+            const auto priorLinks = session->playlistLinks();
+            if (linked) session->setPlaylistLinks(std::move(links));
+            const auto target = applySelectedDiffHunks(baseTracks, liveQueue, diff, hunks);
+            if (session->applyTracksToBackingPlaylistFenced(target, {queueRevision, playlistRevision})
+                != QueueSession::PreconditionStatus::Ok) {
+                if (linked) session->setPlaylistLinks(priorLinks);
+                return makeError(QStringLiteral("Could not apply the selected queue changes"), QStringLiteral("playlist-error"));
+            }
+        } else {
+            if (linked) session->setPlaylistLinks(std::move(links));
+            auto target = action == QLatin1String("reset") ? baseTracks : revertSelectedDiffHunks(baseTracks, liveQueue, diff, hunks);
+            const auto current = player->currentOccurrenceId();
+            int index = -1;
+            if (!current.isEmpty()) {
+                for (int row = 0; row < target.size(); ++row) {
+                    if (target.at(row).queueOccurrenceId == current) { index = row; break; }
+                }
+            }
+            player->resetQueue(target, index, -1, PlayerCore::QueueResetIntent::DerivedEdit, actor, /*recordUndo=*/true);
+            player->prepareNext();
+            session->scheduleQueueStateSave();
+        }
+        return {{QStringLiteral("applied"), true}, {QStringLiteral("status"), m_core.ipcStatus()}};
+    };
+
+    if (m_core.m_selectedHistory) {
+        auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+        if (!reply) {
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+            return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+        }
+        const std::optional<QString> targetCore = coreId.isEmpty() ? std::nullopt : std::optional<QString>(coreId);
+        auto *ctx = new QObject(this);
+        ensureLibraryReader()->corePlaylists(
+            ctx, 1, targetCore, /*includeItems=*/true,
+            [ctx, playlistId, coreId, complete, reply = std::move(reply)](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
+                ctx->deleteLater();
+                if (!res.ok() || !res.value) {
+                    reply(makeError(res.error.message.isEmpty() ? QStringLiteral("Playlist read failed") : res.error.message));
+                    return;
+                }
+                const Playlist *found = nullptr;
+                for (const Playlist &pl : res.value->playlists) {
+                    if ((!coreId.isEmpty() && pl.coreId == coreId) || (playlistId > 0 && pl.id == playlistId)) {
+                        found = &pl;
+                        break;
+                    }
+                }
+                if (!found) {
+                    reply(makeError(QStringLiteral("Playlist not found"), QStringLiteral("not-found")));
+                    return;
+                }
+                QVector<Track> baseTracks;
+                const auto items = res.value->items.value(found->id);
+                baseTracks.reserve(items.size());
+                for (const PlaylistItem &it : items) {
+                    Track track = res.value->tracks.value(it.occurrenceId);
+                    if (track.path.isEmpty()) {
+                        track.path = it.trackPath;
+                        track.title = it.titleSnapshot;
+                        track.artistName = it.artistSnapshot;
+                        track.albumTitle = it.albumSnapshot;
+                        track.durationMs = it.durationMs;
+                    }
+                    track.queueOccurrenceId = it.occurrenceId;
+                    baseTracks.push_back(std::move(track));
+                }
+                reply(complete(*found, baseTracks));
+            });
+        return {};
+    }
+
+    if (m_core.m_playlistDb == nullptr) {
+        return makeError(QStringLiteral("Playlist store is unavailable"));
+    }
+    const Playlist pl = m_core.m_playlistDb->playlist(playlistId);
+    if (pl.id == 0) {
+        return makeError(QStringLiteral("Playlist not found"), QStringLiteral("not-found"));
+    }
+    const QVector<PlaylistItem> items = m_core.m_playlistDb->items(playlistId);
+    QStringList paths;
+    paths.reserve(items.size());
+    for (const PlaylistItem &it : items) {
+        paths.push_back(it.trackPath);
+    }
+    const QVector<Track> resolved = m_core.m_database != nullptr ? m_core.m_database->tracksForPaths(paths) : QVector<Track>{};
+    QVector<Track> baseTracks;
+    baseTracks.reserve(items.size());
+    for (qsizetype i = 0; i < items.size(); ++i) {
+        const PlaylistItem &it = items.at(i);
+        Track track = (i < resolved.size() && !resolved.at(i).path.isEmpty()) ? resolved.at(i) : Track{};
+        if (track.path.isEmpty()) {
+            track.path = it.trackPath;
+            track.title = it.titleSnapshot;
+            track.artistName = it.artistSnapshot;
+            track.albumTitle = it.albumSnapshot;
+            track.durationMs = it.durationMs;
+        }
+        track.queueOccurrenceId = QString::number(it.id);
+        baseTracks.push_back(std::move(track));
+    }
+    return complete(pl, baseTracks);
+}
+
+
+struct RuntimeIpcV2::RemoteReview {
+    QString id, queue, playlist, mode;
+    quint64 revision = 0, playlistRevision = 0;
+    PlaylistAccount account;
+    bool includeRecommendations = false;
+    QJsonObject preview;
+    QJsonObject basis, projection;
+    QVector<RemotePlaylist::Row> rows;
+    int skipped = 0;
+    ExtensionPlaylistDetail before;
+    RemotePlaylist::Plan plan;
+};
+
+QJsonArray RuntimeIpcV2::queueRemoteDestinations(const QVector<Track> &tracks) const
+{
+    QJsonArray result;
+    if (!m_core.m_extensions) return result;
+    const auto routing = m_core.m_extensions->serviceRouting();
+    QSet<QString> eligible;
+    for (const auto &track : tracks) {
+        if (!track.hasServiceSource()) continue;
+        const auto route = routing->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
+        if (route.status == ServiceRouteResult::Status::Routed) eligible.insert(route.extensionId);
+    }
+    for (const auto &status : m_core.m_extensions->extensions()) {
+        if (!eligible.contains(status.id)) continue;
+        if (const auto account = playlistAccount(status, *routing)) result.append(playlistDestination(*account, status));
+    }
+    return result;
+}
+
+QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
+{
+    using namespace Qt::StringLiterals;
+    auto *host = m_core.m_extensions;
+    auto *session = m_core.m_queueSession;
+    auto *player = m_core.m_player;
+    if (!host || !session || !player) return makeError(u"Queue is unavailable."_s, u"not-found"_s);
+    const auto action = args.value(u"action"_s).toString(u"destinations"_s);
+    const bool commit = action == u"commit";
+    const auto stale = makeError(u"The queue, playlist or account changed. Review again."_s, u"stale-precondition"_s);
+    const auto invalid = makeError(u"Choose and confirm an editable remote playlist."_s, u"invalid-request"_s);
+    if (action != u"destinations" && action != u"list" && action != u"review" && !commit) return invalid;
+    if (!m_remoteRequest.expired()) return makeError(u"A playlist request is in progress."_s, u"busy"_s);
+
+    const auto revision = player->queueRevision();
+    const auto store = ObservedPlaylists(m_core.m_stores.profile());
+    const auto observedId = args.value(u"observed_id"_s).toString();
+    if (observedId.isEmpty() && (args.contains(u"observed_id"_s) || args.contains(u"diff_token"_s)
+        || args.contains(u"hunk_ids"_s))) return invalid;
+    QJsonArray destinations;
+    QString only;
+    if (!commit && !observedId.isEmpty()) {
+        const auto source = store.read(observedId);
+        only = source.value(u"key"_s).toString();
+        if (source.isEmpty() || only.isEmpty() || source.value(u"collection_kind"_s) != u"finite"_s) return stale;
+        const auto routing = host->serviceRouting();
+        for (const auto &status : host->extensions()) {
+            if (source.value(u"extension"_s) != status.id) continue;
+            const auto account = playlistAccount(status, *routing);
+            if (account && source.value(u"account"_s) == account->account
+                && source.value(u"service"_s) == account->service)
+                destinations.append(playlistDestination(*account, status));
+        }
+    } else if (!commit) {
+        destinations = queueRemoteDestinations(player->queue());
+    }
+    if (action == u"destinations")
+        return {{u"destinations"_s, destinations}, {u"queue_revision"_s, static_cast<qint64>(revision)}};
+
+    auto review = std::make_shared<RemoteReview>();
+    if (commit) {
+        if (!m_remoteReview || args.value(u"review_id"_s) != m_remoteReview->id) return stale;
+        if (!m_remoteReview->plan.confirmed(args)) return invalid;
+        review = std::exchange(m_remoteReview, {});
+    } else {
+        const auto extension = args.value(u"extension"_s).toString();
+        const auto account = playlistAccount(host, extension);
+        if (!account || args.value(u"connection"_s) != account->connection.id
+            || args.value(u"expected_queue_revision"_s).toInteger(-1) != static_cast<qint64>(revision)
+            || !std::ranges::any_of(destinations, [&](const QJsonValue &row) {
+                return row.toObject().value(u"extension"_s) == extension;
+            })) return stale;
+        review->account = *account;
+        review->queue = session->queueId();
+        review->revision = revision;
+        review->playlistRevision = session->playlistRevision();
+        review->mode = args.value(u"mode"_s).toString(u"add"_s);
+        review->playlist = args.value(u"remote_playlist"_s).toString();
+        review->includeRecommendations = args.value(u"include_ephemeral"_s).toBool();
+        if (action == u"review") {
+            if (review->mode == u"selected" && (observedId.isEmpty() || review->includeRecommendations
+                || args.value(u"hunk_ids"_s).toArray().isEmpty())) return invalid;
+            if (review->playlist.trimmed().isEmpty() || review->playlist.contains(QChar::Null)
+                || review->playlist.toUtf8().size() > 512 || (!only.isEmpty() && only != review->playlist)) return invalid;
+            if (!observedId.isEmpty()) {
+                if (!args.value(u"hunk_ids"_s).isArray() || args.value(u"diff_token"_s).toString().isEmpty()) return invalid;
+                review->preview = {{u"action"_s, u"preview"_s}, {u"id"_s, observedId},
+                    {u"diff_token"_s, args.value(u"diff_token"_s)}, {u"hunk_ids"_s, args.value(u"hunk_ids"_s)}};
+            }
+            m_remoteReview.reset();
+        }
+    }
+
+    const QPointer<RuntimeIpcV2> self(this);
+    const auto bound = [self, host, review] {
+        return self && self->m_core.m_extensions == host && playlistAccount(host, review->account.extension) == review->account;
+    };
+    const auto current = [bound, self, session, player, review, store](bool capture) {
+        if (!bound() || self->m_core.m_queueSession != session || self->m_core.m_player != player
+            || session->queueId() != review->queue || player->queueRevision() != review->revision
+            || session->playlistRevision() != review->playlistRevision) return false;
+        QVector<RemotePlaylist::Row> rows;
+        int skipped = 0;
+        const auto &account = review->account;
+        if (!review->preview.isEmpty()) {
+            const auto sameSource = [&](const QJsonObject &source) {
+                return source.value(u"complete"_s).toBool() && source.value(u"id"_s) == review->preview.value(u"id"_s)
+                    && source.value(u"extension"_s) == account.extension && source.value(u"account"_s) == account.account
+                    && source.value(u"service"_s) == account.service && source.value(u"key"_s) == review->playlist;
+            };
+            auto projection = self->handleObservedDiff(review->preview);
+            if (projection.contains(u"error"_s) || projection.value(u"stale"_s).toBool() || !sameSource(projection))
+                return false;
+            if (review->mode == u"selected") {
+                const auto id = review->preview.value(u"id"_s).toString();
+                const auto basis = store.read(id);
+                if (basis.isEmpty() || projection.value(u"diff_token"_s) != review->preview.value(u"diff_token"_s))
+                    return false;
+                // A partial refresh cannot revoke an intact saved basis. The
+                // full independent service read must match every occurrence.
+                projection.remove(u"latest_observation"_s);
+                if (capture) {
+                    if (!sameSource(basis) || basis.value(u"collection_kind"_s) != u"finite"_s
+                        || basis.value(u"latest_observation"_s).toString().isEmpty()) return false;
+                    review->basis = basis;
+                    review->projection = projection;
+                }
+                return basis == review->basis && projection == review->projection;
+            }
+            for (const auto &value : projection.value(u"items"_s).toArray()) {
+                const auto row = value.toObject();
+                const auto listing = row.value(u"listing"_s).toObject();
+                const auto source = listing.isEmpty() ? row.value(u"source"_s).toObject() : listing;
+                if (source.value(u"service"_s) != account.service) {
+                    if (!row.value(u"occurrence_key"_s).toString().isEmpty()) return false;
+                    ++skipped;
+                    continue;
+                }
+                rows.append({source.value(u"key"_s).toString(), row.value(u"occurrence_key"_s).toString(),
+                             row.value(u"title"_s).toString(), {}});
+            }
+        } else {
+            const auto routing = self->m_core.m_extensions->serviceRouting();
+            const auto &queue = player->queue();
+            for (qsizetype i = 0; i < queue.size(); ++i) {
+                const auto &track = queue[i];
+                const bool generated = session->generatedOccurrenceIds().contains(track.queueOccurrenceId);
+                const bool temporary = session->ephemeralOccurrenceIds().contains(track.queueOccurrenceId)
+                    || (i > player->queueIndex() && i < player->playNextInsertIndex());
+                if (!track.hasServiceSource() || (generated ? !review->includeRecommendations : temporary)) {
+                    ++skipped;
+                    continue;
+                }
+                const auto route = routing->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
+                const auto ref = MediaRef::fromUri(route.uri);
+                if (route.status != ServiceRouteResult::Status::Routed || !ref || ref->extensionId != account.extension
+                    || route.extensionId != account.extension || route.service != account.service
+                    || (!route.connectionId.isEmpty() && route.connectionId != account.connection.id)) {
+                    ++skipped;
+                    continue;
+                }
+                rows.append({ref->item, {}, track.title, {}});
+            }
+        }
+        if (capture) {
+            review->rows = rows;
+            review->skipped = skipped;
+        }
+        return rows == review->rows && skipped == review->skipped;
+    };
+    if (action != u"list" && !current(!commit)) return stale;
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(u"Deferred IPC reply is unavailable."_s);
+    }
+    auto send = std::make_shared<IpcServer::Reply>(std::move(reply));
+    m_remoteRequest = send;
+    const auto &account = review->account;
+    if (action == u"list") {
+        const auto cursor = args.value(u"cursor"_s).toString();
+        host->listExtensionPlaylists(account.extension, cursor, [send, bound, only, cursor, stale, review, self]
+            (Async::Result<ExtensionPlaylistList> result) {
+                if (!bound() || !self->m_core.m_player || self->m_core.m_player->queueRevision() != review->revision)
+                    return (*send)(stale);
+                if (!result.ok() || !result.value) return (*send)(makeError(result.error.message, result.error.code));
+                if (!cursor.isEmpty() && result.value->nextCursor == cursor) return (*send)(stale);
+                (*send)({{u"playlists"_s, RemotePlaylist::editableTargets(*result.value, only)},
+                         {u"next_cursor"_s, result.value->nextCursor}});
+            }, account.connection.id);
+        return {};
+    }
+
+    readRemotePlaylist(host, account, review->playlist,
+        [self, host, review, current, bound, send, stale, commit, store](ExtensionPlaylistDetail full, Async::Error error) {
+            if (!current(false)) return (*send)(stale);
+            if (!error.isEmpty()) return (*send)(makeError(error.message, error.code));
+            if (!commit) {
+                review->plan = review->mode == u"selected"
+                    ? RemotePlaylist::planSelected(full, review->basis, review->projection,
+                                                   review->preview.value(u"hunk_ids"_s).toArray())
+                    : RemotePlaylist::plan(full, review->rows, review->mode);
+                if (!review->plan.error.isEmpty()) return (*send)(makeError(review->plan.error, u"unsafe-playlist-edit"_s));
+                if (!review->preview.isEmpty() && (review->mode == u"manual" || review->mode == u"readd")
+                    && review->rows.size() != review->plan.expected.size())
+                    return (*send)(makeError(u"Some upstream entries are outside the selection. Review the full membership before reordering."_s,
+                                             u"unsafe-playlist-edit"_s));
+                auto out = review->plan.preview(full);
+                if (!review->plan.ops.isEmpty()) {
+                    review->id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                    review->before = std::move(full);
+                    self->m_remoteReview = review;
+                }
+                out.insert(u"review_id"_s, review->id);
+                out.insert(u"queue_revision"_s, static_cast<qint64>(review->revision));
+                out.insert(u"skipped"_s, review->skipped);
+                return (*send)(out);
+            }
+            if (!RemotePlaylist::sameSnapshot(review->before, full)) return (*send)(stale);
+            const auto &target = review->account;
+            // Pass only dates supplied by this read. The archive distinguishes
+            // new date evidence from dates retained on earlier occurrences.
+            const auto saved = store.preserveRemote(target.extension, target.account, target.connection.generation,
+                                                    target.service, full);
+            const auto recoveryId = saved.value(u"id"_s).toString();
+            const auto recoveryRevision = saved.value(u"revision"_s).toString();
+            if (recoveryId.isEmpty() || recoveryRevision.isEmpty() || !saved.value(u"complete"_s).toBool()
+                || (review->mode == u"selected" && recoveryId != review->basis.value(u"id"_s).toString()))
+                return (*send)(makeError(u"Could not save a full recovery copy. No changes sent."_s, u"recovery-failed"_s));
+            if (review->mode == u"selected") review->basis.insert(u"latest_observation"_s, recoveryRevision);
+            if (!current(false) || host->activeConnectionId(target.extension) != target.connection.id) return (*send)(stale);
+            host->applyExtensionPlaylistDiff(target.extension, review->playlist, full.revision, review->plan.ops,
+                [self, host, review, current, store, bound, send, recoveryId, recoveryRevision](Async::Result<ExtensionPlaylistApplyResult> applied) {
+                    auto uncertain = makeError(u"Could not verify the remote edit. Check the playlist and local recovery copy before reviewing again."_s,
+                                               u"playlist_edit_uncertain"_s);
+                    uncertain.insert(u"recovery_id"_s, recoveryId);
+                    uncertain.insert(u"recovery_revision"_s, recoveryRevision);
+                    if (!bound()) return (*send)(uncertain);
+                    readRemotePlaylist(host, review->account, review->playlist,
+                        [self, review, current, store, bound, send, applied = std::move(applied), uncertain, recoveryId, recoveryRevision]
+                        (ExtensionPlaylistDetail after, Async::Error failure) {
+                            if (!bound() || !failure.isEmpty()) return (*send)(uncertain);
+                            const auto &plan = review->plan;
+                            if (!applied.ok() || !applied.value
+                                || !RemotePlaylist::verified(review->before, plan, *applied.value, after)) {
+                                if (applied.error.code == u"revision_conflict")
+                                    return (*send)(makeError(u"Playlist revision changed. Review again."_s, applied.error.code));
+                                auto outcome = uncertain;
+                                outcome.insert(u"revision"_s, after.revision);
+                                if (RemotePlaylist::matchesEffects(review->before, plan, after))
+                                    outcome.insert(u"error"_s, u"The service now shows the requested changes, but acknowledgement failed. Do not resend."_s);
+                                else if (RemotePlaylist::sameSnapshot(review->before, after))
+                                    outcome.insert(u"error"_s, u"The playlist still looks unchanged. Check the service before reviewing again."_s);
+                                else
+                                    outcome.insert(u"error"_s, u"The playlist changed, but differs from the plan. Check the service and local recovery copy."_s);
+                                return (*send)(outcome);
+                            }
+                            // The service write has succeeded. A subsequent local failure
+                            // must never invite a second submission of the same operations.
+                            const bool selected = plan.mode == u"selected";
+                            bool reconciled = false;
+                            if (selected && current(false)) {
+                                auto local = review->preview;
+                                local.insert(u"action"_s, u"apply"_s);
+                                const auto savedDraft = self->handleObservedDiff(local);
+                                reconciled = !savedDraft.contains(u"error"_s) && savedDraft.contains(u"diff_token"_s);
+                            }
+                            const auto &owner = review->account;
+                            const auto verified = store.preserveRemote(owner.extension, owner.account,
+                                owner.connection.generation, owner.service, after, nullptr, owner.connection.id);
+                            if (!verified.isEmpty()) self->notifyPlaylistsChanged();
+                            const auto summary = verified.isEmpty()
+                                ? u"Verified on the service. Reload to save the service version. Do not resend."_s
+                                : selected && !reconciled
+                                ? u"Verified on the service. The local draft needs review. Do not resend."_s
+                                : plan.switchOnly() ? u"Verified Manual order. Review again to plan moves."_s
+                                : selected ? u"Verified and saved the selected changes locally."_s
+                                : u"Verified the updated playlist on the service."_s;
+                            (*send)({{u"verified"_s, true}, {u"revision"_s, after.revision}, {u"ordering"_s, after.ordering},
+                                {u"remote_playlist"_s, review->playlist}, {u"remote_revision"_s, review->before.revision},
+                                {u"queue_revision"_s, static_cast<qint64>(review->revision)}, {u"review_id"_s, review->id},
+                                {u"extension"_s, review->account.extension}, {u"connection"_s, review->account.connection.id},
+                                {u"generation"_s, review->account.connection.generation}, {u"service"_s, review->account.service},
+                                {u"complete"_s, true}, {u"count"_s, after.items.size()},
+                                {u"added"_s, plan.added}, {u"moved"_s, plan.moved}, {u"readded"_s, plan.readded},
+                                {u"removed"_s, plan.removed}, {u"title"_s, after.title},
+                                {u"recovery_id"_s, recoveryId}, {u"recovery_revision"_s, recoveryRevision},
+                                {u"replan_required"_s, plan.switchOnly()},
+                                {u"verified_observation"_s, verified.value(u"revision"_s)},
+                                {u"draft_reconciled"_s, reconciled}, {u"summary"_s, summary}});
+                        });
+                }, target.connection.id, review->plan.readded > 0);
+        });
+    return {};
+}
+
+QJsonObject RuntimeIpcV2::handleQueuePlaylistSync(const QJsonObject &args, const QString &effectiveActor)
+{
+    const QString direction = args.value(QStringLiteral("direction")).toString().trimmed().toLower();
+    if (direction != QLatin1String("queue_to_playlist") && direction != QLatin1String("playlist_to_queue")) {
+        return makeError(
+            QStringLiteral("queue-playlist-sync \"direction\" must be queue_to_playlist or playlist_to_queue"),
+            QStringLiteral("invalid-request"));
+    }
+
+    qint64 playlistId = args.value(QStringLiteral("playlist_id")).toInteger(0);
+    QString coreId = args.value(QStringLiteral("core_id")).toString().trimmed();
+    const bool hasLinked = m_core.m_queueSession != nullptr
+        && m_core.m_queueSession->sourceKind() == QLatin1String("playlist");
+    if (playlistId <= 0 && coreId.isEmpty() && hasLinked) {
+        playlistId = m_core.m_queueSession->sourcePlaylistId();
+        coreId = m_core.m_queueSession->sourcePlaylistCoreId();
+    }
+    if (playlistId <= 0 && coreId.isEmpty()) {
+        return {
+            {QStringLiteral("error"), QStringLiteral("no-linked-playlist")},
+            {QStringLiteral("code"), QStringLiteral("no-linked-playlist")},
+            {QStringLiteral("message"),
+             QStringLiteral("Queue is not linked to a playlist and no playlist_id was provided")},
+        };
+    }
+
+    const auto queueRevision = m_core.m_player ? m_core.m_player->queueRevision() : 0;
+    const auto playlistRevision = m_core.m_queueSession ? m_core.m_queueSession->playlistRevision() : 0;
+    const auto stale = [this, queueRevision, playlistRevision, revision = m_playlistsRevision] {
+        return !m_core.m_player || !m_core.m_queueSession || revision != m_playlistsRevision
+            || m_core.m_player->queueRevision() != queueRevision
+            || m_core.m_queueSession->playlistRevision() != playlistRevision;
+    };
+    if (args.contains(QStringLiteral("expected_playlist_revision"))
+        && args.value(QStringLiteral("expected_playlist_revision")).toInteger(-1) != static_cast<qint64>(m_playlistsRevision))
+        return makeError(QStringLiteral("The playlist changed"), QStringLiteral("stale-precondition"));
+    if (args.contains(QStringLiteral("expected_queue_revision"))
+        && args.value(QStringLiteral("expected_queue_revision")).toInteger(-1) != static_cast<qint64>(queueRevision))
+        return makeError(QStringLiteral("The queue changed"), QStringLiteral("stale-precondition"));
+
+    auto applyPlaylistToQueue = [this, effectiveActor, stale](const Playlist &pl, QVector<Track> tracks,
+                                                       bool deferred) -> QJsonObject {
+        if (m_core.m_queueSession == nullptr || m_core.m_player == nullptr) {
+            return makeError(QStringLiteral("Queue session is unavailable"));
+        }
+        if (pl.itemCount > 0 && tracks.isEmpty()) {
+            return makeError(QStringLiteral("No playlist tracks are available. Queue unchanged."),
+                             QStringLiteral("unplayable-playlist"));
+        }
+        m_core.hydrateExtensionTracks(tracks);
+        if (stale()) return makeError(QStringLiteral("The queue or playlist changed"), QStringLiteral("stale-precondition"));
+        const bool alreadyLinked = m_core.m_queueSession->sourceKind() == QLatin1String("playlist")
+            && (pl.coreId.isEmpty() ? m_core.m_queueSession->sourcePlaylistId() == pl.id
+                                    : m_core.m_queueSession->sourcePlaylistCoreId() == pl.coreId);
+        if (!alreadyLinked) {
+            m_core.m_queueSession->setQueueIdentity(
+                QUuid::createUuid().toString(QUuid::WithoutBraces),
+                QStringLiteral("playlist"), pl.id, pl.name, pl.coreId);
+        }
+        if (alreadyLinked && !pl.coreId.isEmpty() && m_core.m_queueSession->playlistLinks().isEmpty()
+            && !tracks.isEmpty() && !m_core.m_player->queue().isEmpty())
+            return makeError(QStringLiteral("Reopen the playlist to identify its queue rows"), QStringLiteral("stale-precondition"));
+        m_core.m_queueSession->setPlaylistLinks(projectPlaylistRows(
+            tracks, m_core.m_queueSession->playlistLinks(), m_core.m_player->queue()));
+        m_core.m_queueSession->setBasePlaylistTracks(tracks);
+        const quint64 revBefore = m_core.m_player->queueRevision();
+        m_core.m_queueSession->resetQueueToBasePlaylistFenced({}, effectiveActor);
+        if (!tracks.isEmpty()) {
+            m_core.m_queueSession->setBasePlaylistTracks(m_core.m_player->queue());
+        }
+        if (deferred && !m_core.m_inIpcCommand && m_core.m_player->queueRevision() == revBefore) {
+            ++m_core.m_ipcEffectWatermark;
+            m_core.publishIpcCoveringDelta(
+                QStringLiteral("queue"),
+                {QStringLiteral("queue-playlist-sync"), QStringLiteral("queue")},
+                effectiveActor);
+        }
+        QJsonObject out{
+            {QStringLiteral("playlist_id"), pl.id},
+            {QStringLiteral("direction"), QStringLiteral("playlist_to_queue")},
+            {QStringLiteral("track_count"), static_cast<int>(tracks.size())},
+            {QStringLiteral("status"), m_core.ipcStatus()},
+        };
+        if (!pl.coreId.isEmpty()) out.insert(QStringLiteral("core_id"), pl.coreId);
+        return out;
+    };
+
+    if (m_core.m_selectedHistory && m_core.m_catalogueOwner) {
+        auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+        if (!reply) {
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+            return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+        }
+        auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+        const std::optional<QString> targetCore = coreId.isEmpty() ? std::nullopt : std::optional<QString>(coreId);
+        auto *ctx = new QObject(this);
+        ensureLibraryReader()->corePlaylists(
+            ctx, 1, targetCore, /*includeItems=*/true,
+            [this, ctx, playlistId, coreId, direction, stale, applyPlaylistToQueue = std::move(applyPlaylistToQueue),
+             sharedReply](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
+                ctx->deleteLater();
+                if (!*sharedReply) return;
+                if (!res.ok() || !res.value) {
+                    (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Playlist read failed") : res.error.message));
+                    return;
+                }
+                const Playlist *found = nullptr;
+                for (const Playlist &pl : res.value->playlists) {
+                    if ((!coreId.isEmpty() && pl.coreId == coreId) || (playlistId > 0 && pl.id == playlistId)) {
+                        found = &pl;
+                        break;
+                    }
+                }
+                if (!found) {
+                    (*sharedReply)(makeError(QStringLiteral("Playlist not found"), QStringLiteral("not-found")));
+                    return;
+                }
+                const Playlist targetPlaylist = *found;
+                const QVector<PlaylistItem> existingItems = res.value->items.value(found->id);
+
+                if (direction == QLatin1String("playlist_to_queue")) {
+                    QVector<Track> tracks;
+                    tracks.reserve(existingItems.size());
+                    for (const PlaylistItem &it : existingItems) {
+                        Track track = res.value->tracks.value(it.occurrenceId);
+                        if (track.path.isEmpty()) {
+                            track.path = it.trackPath;
+                            track.title = it.titleSnapshot;
+                            track.artistName = it.artistSnapshot;
+                            track.albumTitle = it.albumSnapshot;
+                            track.durationMs = it.durationMs;
+                        }
+                        if (!track.path.isEmpty()) {
+                            track.queueOccurrenceId = it.occurrenceId;
+                            tracks.push_back(std::move(track));
+                        }
+                    }
+                    (*sharedReply)(applyPlaylistToQueue(targetPlaylist, std::move(tracks), /*deferred=*/true));
+                    return;
+                }
+
+                // queue_to_playlist on Core store.
+                QVector<Track> liveQueue = m_core.m_player != nullptr ? m_core.m_player->queue() : QVector<Track>{};
+                auto runCoreSync = [this, targetPlaylist, existingItems, sharedReply, stale](QVector<Track> tracks) mutable {
+                    if (stale()) {
+                        (*sharedReply)(makeError(QStringLiteral("The queue or playlist changed"), QStringLiteral("stale-precondition")));
+                        return;
+                    }
+                    using namespace muzaiten::domain;
+                    const bool linked = m_core.m_queueSession->sourcePlaylistCoreId() == targetPlaylist.coreId;
+                    if (linked && !existingItems.isEmpty() && m_core.m_queueSession->playlistLinks().isEmpty()) {
+                        (*sharedReply)(makeError(QStringLiteral("Reopen the playlist to identify its queue rows"), QStringLiteral("stale-precondition")));
+                        return;
+                    }
+                    const std::string playlistCore = targetPlaylist.coreId.toStdString();
+
+                    QHash<QString, std::string> existingByOcc;
+                    QHash<QString, QVector<std::string>> existingByRec;
+                    QHash<QString, QVector<std::string>> existingByBound;
+                    QHash<QString, QVector<std::string>> existingByPath;
+                    std::vector<std::string> allExistingOrder;
+                    allExistingOrder.reserve(static_cast<std::size_t>(existingItems.size()));
+                    for (const PlaylistItem &it : existingItems) {
+                        if (it.occurrenceId.isEmpty()) continue;
+                        const std::string occ = it.occurrenceId.toStdString();
+                        allExistingOrder.push_back(occ);
+                        existingByOcc.insert(it.occurrenceId, occ);
+                        if (!it.recordingId.isEmpty()) existingByRec[it.recordingId].push_back(occ);
+                        if (!it.boundSourceId.isEmpty()) existingByBound[it.boundSourceId].push_back(occ);
+                        if (!it.trackPath.isEmpty()) existingByPath[it.trackPath].push_back(occ);
+                    }
+
+                    struct SyncState {
+                        Playlist targetPlaylist;
+                        QVector<Track> liveTracks;
+                        std::vector<std::string> toRemove;
+                        std::vector<PlaylistOccurrenceInput> newInputs;
+                        QVector<int> newTrackIndices;
+                        QVector<std::string> resolvedOrder;
+                        std::vector<std::string> initialOrder;
+                        std::shared_ptr<IpcServer::Reply> reply;
+                    };
+                    auto state = std::make_shared<SyncState>();
+                    state->targetPlaylist = targetPlaylist;
+                    state->liveTracks = tracks;
+                    state->initialOrder = std::move(allExistingOrder);
+                    state->resolvedOrder.reserve(tracks.size());
+                    state->reply = sharedReply;
+
+                    QSet<QString> usedOccs;
+                    const auto takeUnused = [&](const QHash<QString, QVector<std::string>> &table, const QString &key) -> std::string {
+                        if (key.isEmpty()) return {};
+                        const auto it = table.constFind(key);
+                        if (it == table.cend()) return {};
+                        for (const std::string &cand : it.value()) {
+                            const QString qCand = QString::fromStdString(cand);
+                            if (!usedOccs.contains(qCand)) return cand;
+                        }
+                        return {};
+                    };
+
+                    for (int i = 0; i < static_cast<int>(tracks.size()); ++i) {
+                        const Track &t = tracks.at(i);
+                        std::string matched;
+                        const auto id = linked ? m_core.m_queueSession->playlistLinks().value(t.queueOccurrenceId)
+                                               : t.queueOccurrenceId;
+                        if (existingByOcc.contains(id) && !usedOccs.contains(id)) matched = existingByOcc.value(id);
+                        if (!linked && matched.empty() && t.localCatalogue && !t.localCatalogue->recording.isEmpty()) {
+                            matched = takeUnused(existingByRec, t.localCatalogue->recording);
+                        }
+                        if (!linked && matched.empty()) {
+                            const QString boundKey = t.localFile ? t.localFile->id : t.extensionListingId;
+                            matched = takeUnused(existingByBound, boundKey);
+                        }
+                        if (!linked && matched.empty() && !t.path.isEmpty()) {
+                            matched = takeUnused(existingByPath, t.path);
+                        }
+                        if (!matched.empty()) {
+                            usedOccs.insert(QString::fromStdString(matched));
+                            state->resolvedOrder.push_back(std::move(matched));
+                        } else {
+                            state->newTrackIndices.push_back(static_cast<int>(state->resolvedOrder.size()));
+                            state->resolvedOrder.push_back({});
+                            state->newInputs.push_back(LocalCatalogue::playlistInput(playlistItemFromTrack(t)));
+                        }
+                    }
+
+                    for (const std::string &existingId : state->initialOrder) {
+                        if (!usedOccs.contains(QString::fromStdString(existingId))) {
+                            state->toRemove.push_back(existingId);
+                        }
+                    }
+
+                    // Committing playlist commands advances the playlist revision.
+                    auto finish = [this, state, queue = m_core.m_queueSession->queueId()]() {
+                        if (m_core.m_queueSession && m_core.m_queueSession->queueId() == queue
+                            && m_core.m_queueSession->sourceKind() == QLatin1String("playlist")
+                            && m_core.m_queueSession->sourcePlaylistCoreId() == state->targetPlaylist.coreId) {
+                            QueueSession::PlaylistLinks links;
+                            for (qsizetype i = 0; i < state->liveTracks.size(); ++i)
+                                links.insert(state->liveTracks.at(i).queueOccurrenceId, QString::fromStdString(state->resolvedOrder.at(i)));
+                            m_core.m_queueSession->setPlaylistLinks(std::move(links));
+                            m_core.m_queueSession->setBasePlaylistTracks(state->liveTracks);
+                            m_core.m_queueSession->bumpPlaylistRevision();
+                        }
+                        notifyPlaylistsChanged();
+                        if (*state->reply) {
+                            (*state->reply)({
+                                {QStringLiteral("playlist_id"), state->targetPlaylist.id},
+                                {QStringLiteral("core_id"), state->targetPlaylist.coreId},
+                                {QStringLiteral("direction"), QStringLiteral("queue_to_playlist")},
+                                {QStringLiteral("track_count"), static_cast<int>(state->liveTracks.size())},
+                                {QStringLiteral("status"), m_core.ipcStatus()},
+                            });
+                        }
+                    };
+
+                    auto runReorder = [this, state, playlistCore, finish]() mutable {
+                        std::vector<std::string> finalOrder;
+                        finalOrder.reserve(static_cast<std::size_t>(state->resolvedOrder.size()));
+                        for (const std::string &id : state->resolvedOrder) {
+                            if (!id.empty()) finalOrder.push_back(id);
+                        }
+                        if (finalOrder.empty() || finalOrder == state->initialOrder) {
+                            finish();
+                            return;
+                        }
+                        const auto cmdId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+                        const auto sent = m_core.m_catalogueOwner->submit(
+                            this, CoreCommand{cmdId, PlaylistCommand{ReorderPlaylistOccurrences{playlistCore, std::move(finalOrder)}}, {}},
+                            [state, finish](CoreResult<CoreCommandOutcome> out) mutable {
+                                if (!out) {
+                                    if (*state->reply) (*state->reply)(makeError(QString::fromStdString(out.error().detail)));
+                                    return;
+                                }
+                                finish();
+                            });
+                        if (!sent && *state->reply) {
+                            (*state->reply)(makeError(QString::fromStdString(sent.error().detail)));
+                        }
+                    };
+
+                    auto runAppend = [this, state, playlistCore, runReorder]() mutable {
+                        if (state->newInputs.empty()) {
+                            runReorder();
+                            return;
+                        }
+                        AppendPlaylistOccurrences cmd;
+                        cmd.playlist = playlistCore;
+                        cmd.occurrences = std::move(state->newInputs);
+                        const auto cmdId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+                        const auto sent = m_core.m_catalogueOwner->submit(
+                            this, CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, {}},
+                            [state, runReorder](CoreResult<CoreCommandOutcome> out) mutable {
+                                if (!out) {
+                                    if (*state->reply) (*state->reply)(makeError(QString::fromStdString(out.error().detail)));
+                                    return;
+                                }
+                                std::size_t cursor = 0;
+                                for (const int slot : state->newTrackIndices) {
+                                    if (cursor < out->occurrenceIds.size() && slot >= 0 && slot < state->resolvedOrder.size()) {
+                                        state->resolvedOrder[slot] = out->occurrenceIds[cursor++];
+                                    }
+                                }
+                                runReorder();
+                            });
+                        if (!sent && *state->reply) {
+                            (*state->reply)(makeError(QString::fromStdString(sent.error().detail)));
+                        }
+                    };
+
+                    if (!state->toRemove.empty()) {
+                        RemovePlaylistOccurrences cmd{playlistCore, std::move(state->toRemove)};
+                        const auto cmdId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+                        const auto sent = m_core.m_catalogueOwner->submit(
+                            this, CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, {}},
+                            [state, runAppend](CoreResult<CoreCommandOutcome> out) mutable {
+                                if (!out) {
+                                    if (*state->reply) (*state->reply)(makeError(QString::fromStdString(out.error().detail)));
+                                    return;
+                                }
+                                runAppend();
+                            });
+                        if (!sent && *state->reply) {
+                            (*state->reply)(makeError(QString::fromStdString(sent.error().detail)));
+                        }
+                    } else {
+                        runAppend();
+                    }
+                };
+
+                QStringList missingLocalPaths;
+                QVector<int> missingLocalIndices;
+                for (int i = 0; i < static_cast<int>(liveQueue.size()); ++i) {
+                    const Track &t = liveQueue.at(i);
+                    if (!t.hasServiceSource() && !isExtensionMedia(t.path) && !t.path.isEmpty()
+                        && (!t.localFile || !t.localCatalogue)) {
+                        missingLocalPaths.push_back(t.path);
+                        missingLocalIndices.push_back(i);
+                    }
+                }
+                if (missingLocalPaths.isEmpty()) {
+                    runCoreSync(std::move(liveQueue));
+                } else {
+                    auto *candCtx = new QObject(this);
+                    ensureLibraryReader()->localPlaylistCandidates(
+                        candCtx, 1, missingLocalPaths,
+                        [candCtx, liveQueue = std::move(liveQueue), missingLocalIndices = std::move(missingLocalIndices),
+                         runCoreSync = std::move(runCoreSync)](Async::Result<QVector<Track>> candRes) mutable {
+                            candCtx->deleteLater();
+                            if (candRes.ok() && candRes.value) {
+                                QHash<QString, Track> byPath;
+                                for (const Track &t : *candRes.value) {
+                                    if (!t.path.isEmpty()) byPath.insert(t.path, t);
+                                }
+                                for (const int idx : missingLocalIndices) {
+                                    auto it = byPath.constFind(liveQueue.at(idx).path);
+                                    if (it != byPath.cend()) {
+                                        if (!liveQueue[idx].localFile) liveQueue[idx].localFile = it->localFile;
+                                        if (!liveQueue[idx].localCatalogue) liveQueue[idx].localCatalogue = it->localCatalogue;
+                                    }
+                                }
+                            }
+                            runCoreSync(std::move(liveQueue));
+                        });
+                }
+            });
+        return {};
+    }
+
+    if (m_core.m_playlistDb == nullptr) {
+        return makeError(QStringLiteral("Playlist store is unavailable"));
+    }
+    const Playlist pl = m_core.m_playlistDb->playlist(playlistId);
+    if (pl.id == 0) {
+        return makeError(QStringLiteral("Playlist not found"), QStringLiteral("not-found"));
+    }
+
+    if (direction == QLatin1String("playlist_to_queue")) {
+        const QVector<PlaylistItem> items = m_core.m_playlistDb->items(playlistId);
+        QStringList paths;
+        paths.reserve(items.size());
+        for (const PlaylistItem &it : items) {
+            if (!it.trackPath.isEmpty()) paths.push_back(it.trackPath);
+        }
+        const QVector<Track> resolved = m_core.m_database != nullptr
+            ? m_core.m_database->tracksForPaths(paths)
+            : QVector<Track>{};
+        QVector<Track> tracks;
+        tracks.reserve(items.size());
+        for (qsizetype i = 0; i < items.size(); ++i) {
+            const PlaylistItem &it = items.at(i);
+            Track t = (i < resolved.size() && !resolved.at(i).path.isEmpty()) ? resolved.at(i) : Track{};
+            if (t.path.isEmpty()) {
+                t.path = it.trackPath;
+                t.title = it.titleSnapshot;
+                t.artistName = it.artistSnapshot;
+                t.albumTitle = it.albumSnapshot;
+                t.durationMs = it.durationMs;
+            }
+            t.queueOccurrenceId = QString::number(it.id);
+            if (!t.path.isEmpty()) tracks.push_back(std::move(t));
+        }
+        return applyPlaylistToQueue(pl, std::move(tracks), /*deferred=*/false);
+    }
+
+    // queue_to_playlist on Legacy store.
+    const QVector<Track> liveQueue = m_core.m_player != nullptr ? m_core.m_player->queue() : QVector<Track>{};
+    const bool isLinkedTarget = hasLinked && m_core.m_queueSession->sourcePlaylistId() == playlistId;
+    if (isLinkedTarget) {
+        if (!m_core.m_queueSession->applyTracksToBackingPlaylist(liveQueue, QStringLiteral("IPC sync"))) {
+            return makeError(QStringLiteral("Failed to update playlist from queue"));
+        }
+    } else {
+        const QVector<PlaylistItem> currentItems = m_core.m_playlistDb->items(playlistId);
+        QHash<QString, QVector<qint64>> idsByPath;
+        QSet<qint64> allCurrentIds;
+        for (const PlaylistItem &item : currentItems) {
+            allCurrentIds.insert(item.id);
+            idsByPath[item.trackPath].push_back(item.id);
+        }
+        QHash<QString, int> cursorByPath;
+        QSet<qint64> keptIds;
+        QVector<qint64> desiredIds;
+        desiredIds.reserve(liveQueue.size());
+        for (const Track &t : liveQueue) {
+            if (t.path.isEmpty()) continue;
+            qint64 itemId = 0;
+            const auto it = idsByPath.constFind(t.path);
+            if (it != idsByPath.cend()) {
+                int &cursor = cursorByPath[t.path];
+                if (cursor < it.value().size()) {
+                    itemId = it.value().at(cursor++);
+                }
+            }
+            if (itemId <= 0) {
+                itemId = m_core.m_playlistDb->addItem(playlistId, playlistItemFromTrack(t));
+                if (itemId <= 0) {
+                    return makeError(m_core.m_playlistDb->lastError());
+                }
+            }
+            keptIds.insert(itemId);
+            desiredIds.push_back(itemId);
+        }
+        for (const qint64 existingId : allCurrentIds) {
+            if (!keptIds.contains(existingId)) {
+                if (!m_core.m_playlistDb->removeItem(existingId)) {
+                    return makeError(m_core.m_playlistDb->lastError());
+                }
+            }
+        }
+        if (!desiredIds.isEmpty() && !m_core.m_playlistDb->reorderItems(playlistId, desiredIds)) {
+            return makeError(m_core.m_playlistDb->lastError());
+        }
+        notifyPlaylistsChanged();
+    }
+    return {
+        {QStringLiteral("playlist_id"), pl.id},
+        {QStringLiteral("direction"), QStringLiteral("queue_to_playlist")},
+        {QStringLiteral("track_count"), static_cast<int>(liveQueue.size())},
+        {QStringLiteral("status"), m_core.ipcStatus()},
+    };
+}
+
+
+QJsonObject RuntimeIpcV2::handleObservedPlaylists(const QJsonObject &args, const QString &actor)
+{
+    using namespace Qt::StringLiterals;
+    const ObservedPlaylists store(m_core.m_stores.profile());
+    const auto withConnection = [routing = m_core.serviceRouting()](QJsonObject record) {
+        const auto provider = ObservedPlayback::activeProvider(*routing, record.value("extension"_L1).toString());
+        if (provider && record.value("account"_L1) == provider->activeAccountId
+            && provider->services.contains(record.value("service"_L1).toString()))
+            record.insert("live_connection"_L1, provider->activeConnectionId);
+        return record;
+    };
+    const auto action = args.value(QStringLiteral("action")).toString();
+    const auto id = args.value(QStringLiteral("id")).toString();
+    const auto revision = args.value(QStringLiteral("revision")).toString();
+    QString error;
+    QJsonObject result;
+    if (action == QLatin1String("list")) {
+        QJsonArray playlists;
+        for (const auto &entry : store.list(&error)) playlists.append(withConnection(entry.toObject()));
+        result.insert(QStringLiteral("playlists"), playlists);
+    } else if (action == QLatin1String("history") && !id.isEmpty()) {
+        result.insert(QStringLiteral("playlists"), store.history(id, &error));
+    } else if (action == QLatin1String("read")) {
+        if (!id.isEmpty()) result = store.read(id, revision, &error);
+        else if (revision.isEmpty()) {
+            result = store.lookup(args.value(QStringLiteral("service")).toString(),
+                                  args.value(QStringLiteral("account")).toString(),
+                                  args.value(QStringLiteral("key")).toString(), &error);
+        }
+        result = withConnection(result);
+    } else if (action == QLatin1String("recover") && !id.isEmpty() && !revision.isEmpty()) {
+        const auto selected = store.read(id, revision, &error);
+        if (!selected.isEmpty()) {
+            result = store.fork(args.value(QStringLiteral("title")).toString(),
+                                selected.value(QStringLiteral("items")).toArray(), &error);
+            if (!result.isEmpty()) notifyPlaylistsChanged();
+        }
+    } else if (action == QLatin1String("export") && !id.isEmpty()) {
+        const auto file = args["file"_L1].toString();
+        if (args.contains("file"_L1) && (file.isEmpty() || revision.isEmpty()))
+            return makeError(u"Choose a new .mzt file and a saved revision."_s);
+        const auto profile = args.value("profile"_L1).toString();
+        if (args.contains("profile"_L1) && profile != "private"_L1 && profile != "sharing"_L1)
+            return makeError(u"Choose a private or sharing profile."_s);
+        if (args.contains("include_personal"_L1) && (!args.value("include_personal"_L1).isBool()
+            || profile != "sharing"_L1)) return makeError(u"Personal inclusion requires the sharing profile."_s);
+        result = store.exportMzt(id, revision, &error, profile == "sharing"_L1,
+                                 args.value("include_personal"_L1).toBool(), file);
+    } else if (action == "play"_L1 && !id.isEmpty() && !revision.isEmpty()) {
+        const auto occurrence = args["occurrence_id"_L1].toString();
+        if (args.contains("occurrence_id"_L1) && occurrence.isEmpty()) return makeError(u"Invalid saved track."_s);
+        if (m_core.m_shutdownStarted || !m_core.m_extensions || !m_core.m_queueSession || !m_core.m_player)
+            return makeError(u"Playback is unavailable."_s);
+        const auto current = store.read(id, {}, &error);
+        if (current["revision"_L1] != revision)
+            return makeError(u"Saved playlist changed. Reload it and try again."_s, u"stale-precondition"_s);
+        const auto draft = handleObservedDiff({{"id"_L1, id}, {"action"_L1, "read"_L1}}, actor);
+        if (draft["stale"_L1].toBool(true) || draft["revision"_L1] != revision)
+            return makeError(u"Review the existing playlist draft before playing."_s, u"stale-precondition"_s);
+        const auto selection = ObservedPlayback::select(draft, revision, occurrence, *m_core.serviceRouting(),
+            [this](const Track &track) {
+                return m_core.m_extensions->readyTrackSession(track, u"media.resolve"_s);
+            });
+        if (!selection)
+            return makeError(u"Track or account unavailable. Open the matching provider and refresh the playlist."_s,
+                             u"unplayable-playlist-item"_s);
+        // Unavailable source rows can stay outside the projection. Never
+        // silently skip a draft addition without an admitted playback route.
+        const QSet<qsizetype> playable(selection->rows.cbegin(), selection->rows.cend());
+        for (const auto &value : draft["hunks"_L1].toArray()) {
+            const auto change = value.toObject();
+            if (change["kind"_L1] == "add"_L1 && !playable.contains(change["to"_L1].toInt(-1)))
+                return makeError(u"Review unavailable additions before playing this draft."_s,
+                                 u"unplayable-playlist-item"_s);
+        }
+        if (!m_core.m_queueSession->detachObservedQueue())
+            return makeError(u"Could not save the playlist draft."_s, u"playlist-error"_s);
+        auto receipt = m_core.submitQueueTracks(selection->tracks, AppCore::QueuePlacement::Replace,
+                                                true, selection->start, actor);
+        if (!receipt.contains("error"_L1)) {
+            m_core.m_queueSession->linkObserved(current, selection->occurrences, selection->rows, true);
+            receipt.insert("status"_L1, m_core.ipcStatus());
+        }
+        return receipt;
+    } else {
+        return makeError(QStringLiteral("Invalid observed playlist request"), QStringLiteral("invalid-request"));
+    }
+    if (!error.isEmpty()) return makeError(error, QStringLiteral("playlist-archive"));
+    if (result.isEmpty()) return makeError(QStringLiteral("Playlist revision unavailable"), QStringLiteral("not-found"));
+    return result;
+}
+
+
+QJsonObject RuntimeIpcV2::handlePlaylistsList(const QJsonObject &args)
+{
+    const int offset = parseClampedInt(args, QStringLiteral("offset"), 0, 0, kMaxCollectionLimit);
+    const int limit = parseClampedInt(args, QStringLiteral("limit"), 0, 0, kMaxCollectionLimit);
+    const PlaylistPageEnvelope pageEnv = capturePlaylistPageEnvelope(m_core.m_ipc);
+
+    if (m_core.m_selectedHistory) {
+        auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+        if (!reply) {
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+            return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+        }
+        auto *ctx = new QObject(this);
+        ensureLibraryReader()->corePlaylists(
+            ctx, 1, std::nullopt, /*includeItems=*/false,
+            [revision = m_playlistsRevision, offset, limit, pageEnv, ctx,
+             reply = std::move(reply)](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
+                ctx->deleteLater();
+                if (!res.ok() || !res.value) {
+                    reply(makeError(res.error.message.isEmpty() ? QStringLiteral("Playlists read failed") : res.error.message));
+                    return;
+                }
+                const auto &playlists = res.value->playlists;
+                const int total = static_cast<int>(playlists.size());
+                const auto [start, maxEnd] = computeCollectionSlice(total, offset, limit);
+                QJsonObject out{
+                    {QStringLiteral("revision"), static_cast<qint64>(revision)},
+                    {QStringLiteral("total_count"), total},
+                    {QStringLiteral("offset"), start},
+                    {QStringLiteral("limit"), limit},
+                };
+                fillBoundedPlaylistReplyArray(out, QStringLiteral("playlists"), total, start, maxEnd, pageEnv,
+                                              [&playlists](int i) {
+                                                  return playlistSummaryToJson(playlists.at(i), 0, /*isCore=*/true);
+                                              });
+                reply(std::move(out));
+            });
+        return {};
+    }
+
+    QVector<Playlist> pls;
+    if (m_core.m_playlistDb != nullptr) {
+        pls = m_core.m_playlistDb->playlists();
+    }
+    const int total = static_cast<int>(pls.size());
+    const auto [start, maxEnd] = computeCollectionSlice(total, offset, limit);
+    QHash<qint64, QVector<PlaylistItem>> itemsMap;
+    if (m_core.m_playlistDb != nullptr && start < maxEnd) {
+        QVector<qint64> ids;
+        ids.reserve(maxEnd - start);
+        for (int i = start; i < maxEnd; ++i) ids.push_back(pls.at(i).id);
+        itemsMap = m_core.m_playlistDb->itemsForPlaylists(ids);
+    }
+    QJsonObject out{
+        {QStringLiteral("revision"), static_cast<qint64>(m_playlistsRevision)},
+        {QStringLiteral("total_count"), total},
+        {QStringLiteral("offset"), start},
+        {QStringLiteral("limit"), limit},
+    };
+    fillBoundedPlaylistReplyArray(out, QStringLiteral("playlists"), total, start, maxEnd, pageEnv,
+                                  [&pls, &itemsMap](int i) {
+                                      const Playlist &pl = pls.at(i);
+                                      qint64 totalMs = 0;
+                                      for (const PlaylistItem &item : itemsMap.value(pl.id)) {
+                                          totalMs += std::max<qint64>(0, item.durationMs);
+                                      }
+                                      return playlistSummaryToJson(pl, totalMs, /*isCore=*/false);
+                                  });
+    return out;
+}
+
+// A collection revision alone cannot distinguish two orders returned across an
+// asynchronous read. Bind the displayed playlist and its complete ordered IDs.
+static QString playlistBasis(const Playlist &playlist, const QVector<PlaylistItem> &items)
+{
+    QJsonArray order{playlist.id, playlist.coreId};
+    for (const auto &item : items)
+        order.append(playlist.coreId.isEmpty() ? QJsonValue(item.id) : QJsonValue(item.occurrenceId));
+    return QString::fromLatin1(QCryptographicHash::hash(
+        QJsonDocument(order).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex());
+}
+
+QJsonObject RuntimeIpcV2::handlePlaylistTracks(const QJsonObject &args)
+{
+    const qint64 id = args.value(QStringLiteral("id")).toInteger(0);
+    const QString coreId = args.value(QStringLiteral("core_id")).toString();
+    if (id <= 0 && coreId.isEmpty()) {
+        return makeError(QStringLiteral("playlist-tracks requires \"id\" or \"core_id\""), QStringLiteral("invalid-request"));
+    }
+    const int offset = parseClampedInt(args, QStringLiteral("offset"), 0, 0, kMaxCollectionLimit);
+    const int limit = parseClampedInt(args, QStringLiteral("limit"), kDefaultListLimit, 0, kMaxCollectionLimit);
+    const PlaylistPageEnvelope pageEnv = capturePlaylistPageEnvelope(m_core.m_ipc);
+
+    if (m_core.m_selectedHistory) {
+        auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+        if (!reply) {
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+            return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+        }
+        const std::optional<QString> targetCore = coreId.isEmpty() ? std::nullopt : std::optional<QString>(coreId);
+        auto *ctx = new QObject(this);
+        ensureLibraryReader()->corePlaylists(
+            ctx, 1, targetCore, /*includeItems=*/true,
+            [this, ctx, id, coreId, offset, limit, pageEnv, revision = m_playlistsRevision,
+             reply = std::move(reply)](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
+                ctx->deleteLater();
+                if (!res.ok() || !res.value) {
+                    reply(makeError(res.error.message.isEmpty() ? QStringLiteral("Playlist read failed") : res.error.message));
+                    return;
+                }
+                const Playlist *found = nullptr;
+                for (const Playlist &pl : res.value->playlists) {
+                    if ((!coreId.isEmpty() && pl.coreId == coreId) || (id > 0 && pl.id == id)) {
+                        found = &pl;
+                        break;
+                    }
+                }
+                if (!found) {
+                    reply(makeError(QStringLiteral("Playlist not found"), QStringLiteral("not-found")));
+                    return;
+                }
+                const auto items = res.value->items.value(found->id);
+                qint64 totalMs = 0;
+                for (const PlaylistItem &it : items) totalMs += std::max<qint64>(0, it.durationMs);
+                const int total = static_cast<int>(items.size());
+                const auto [start, maxEnd] = computeCollectionSlice(total, offset, limit);
+                QJsonObject out{
+                    {QStringLiteral("revision"), static_cast<qint64>(revision)},
+                    {QStringLiteral("playlist_basis"), playlistBasis(*found, items)},
+                    {QStringLiteral("playlist"), playlistSummaryToJson(*found, totalMs, /*isCore=*/true)},
+                    {QStringLiteral("total_count"), total},
+                    {QStringLiteral("offset"), start},
+                    {QStringLiteral("limit"), limit},
+                };
+                fillBoundedPlaylistReplyArray(out, QStringLiteral("items"), total, start, maxEnd, pageEnv,
+                                              [this, &items, &res](int i) {
+                                                  const PlaylistItem &it = items.at(i);
+                                                  Track track = res.value->tracks.value(it.occurrenceId);
+                                                  if (track.path.isEmpty()) {
+                                                      track.path = it.trackPath;
+                                                      track.title = it.titleSnapshot;
+                                                      track.artistName = it.artistSnapshot;
+                                                      track.albumTitle = it.albumSnapshot;
+                                                      track.durationMs = it.durationMs;
+                                                      track.rating0To100 = it.fileRating0To100;
+                                                      track.effectiveRating0To100 = it.effectiveRating0To100;
+                                                  }
+                                                  return playlistTrackJson(it, serializeTrack(track));
+                                              });
+                reply(std::move(out));
+            });
+        return {};
+    }
+
+    if (m_core.m_playlistDb == nullptr) {
+        return makeError(QStringLiteral("Playlist store is unavailable"));
+    }
+    const Playlist pl = m_core.m_playlistDb->playlist(id);
+    if (pl.id == 0) {
+        return makeError(QStringLiteral("Playlist not found"), QStringLiteral("not-found"));
+    }
+    const QVector<PlaylistItem> items = m_core.m_playlistDb->items(id);
+    qint64 totalMs = 0;
+    QStringList paths;
+    paths.reserve(items.size());
+    for (const PlaylistItem &it : items) {
+        totalMs += std::max<qint64>(0, it.durationMs);
+        paths.push_back(it.trackPath);
+    }
+    const QVector<Track> resolved = m_core.m_database ? m_core.m_database->tracksForPaths(paths) : QVector<Track>{};
+    const int total = static_cast<int>(items.size());
+    const auto [start, maxEnd] = computeCollectionSlice(total, offset, limit);
+    Playlist summary = pl;
+    summary.itemCount = total;
+    QJsonObject out{
+        {QStringLiteral("revision"), static_cast<qint64>(m_playlistsRevision)},
+        {QStringLiteral("playlist_basis"), playlistBasis(pl, items)},
+        {QStringLiteral("playlist"), playlistSummaryToJson(summary, totalMs, /*isCore=*/false)},
+        {QStringLiteral("total_count"), total},
+        {QStringLiteral("offset"), start},
+        {QStringLiteral("limit"), limit},
+    };
+    fillBoundedPlaylistReplyArray(out, QStringLiteral("items"), total, start, maxEnd, pageEnv,
+                                  [this, &items, &resolved](int i) {
+                                      const PlaylistItem &it = items.at(i);
+                                      Track track = (i < resolved.size() && !resolved.at(i).path.isEmpty()) ? resolved.at(i) : Track{};
+                                      if (track.path.isEmpty()) {
+                                          track.path = it.trackPath;
+                                          track.title = it.titleSnapshot;
+                                          track.artistName = it.artistSnapshot;
+                                          track.albumTitle = it.albumSnapshot;
+                                          track.durationMs = it.durationMs;
+                                          track.rating0To100 = it.fileRating0To100;
+                                          track.effectiveRating0To100 = it.effectiveRating0To100;
+                                      }
+                                      return playlistTrackJson(it, serializeTrack(track));
+                                  });
+    return out;
+}
+
+void RuntimeIpcV2::readPlaylistAlbums(const QJsonObject &args, bool create,
+    std::function<void(const QVector<Track> &, std::optional<std::uint64_t>)> apply, IpcServer::Reply reject)
+{
+    using namespace Qt::StringLiterals;
+    const auto current = [this, args, create] {
+        return args.value(u"store_generation"_s) == QJsonValue(m_core.ipcStoreGeneration())
+            && args.value(u"library_revision"_s).toInteger(-1) == static_cast<qint64>(m_libraryRevision)
+            && (create || args.value(u"playlists_revision"_s).toInteger(-1) == static_cast<qint64>(m_playlistsRevision));
+    };
+    const auto keys = args.value(u"albums"_s).toArray();
+    const auto artists = args.value(u"album_artists"_s).toArray();
+    if (keys.isEmpty() || keys.size() != artists.size() || args.contains(u"paths"_s) || args.contains(u"tracks"_s)) {
+        reject(makeError(u"Supply complete album selections"_s, u"invalid-request"_s));
+        return;
+    }
+    const bool core = bool(m_core.m_selectedHistory);
+    QStringList albums;
+    QSet<QPair<QString, QString>> seen;
+    for (qsizetype i = 0; i < keys.size(); ++i) {
+        const auto key = keys.at(i).toString();
+        const auto artist = artists.at(i).toString();
+        const auto identity = qMakePair(key, core ? QString{} : artist);
+        if (key.isEmpty() || key.contains(QChar::Null) || !artists.at(i).isString() || artist.contains(QChar::Null)
+            || seen.contains(identity)) {
+            reject(makeError(u"Invalid or duplicate album selection"_s, u"invalid-request"_s));
+            return;
+        }
+        seen.insert(identity);
+        albums.append(key);
+    }
+    if (!current()) {
+        reject(makeError(u"Library or playlist changed. Select again."_s, u"stale-selection"_s));
+        return;
+    }
+    auto *ctx = new QObject(this);
+    auto finish = [ctx, current, apply, reject](Async::Result<LibraryReader::CatalogueRows> result) {
+        ctx->deleteLater();
+        if (!result.ok() || !result.value || result.value->tracks.isEmpty() || !current()) {
+            reject(makeError(u"Album selection is incomplete or changed. Select again."_s, u"stale-selection"_s));
+            return;
+        }
+        apply(result.value->tracks, result.value->frontier);
+    };
+    auto *reader = ensureLibraryReader();
+    if (core) {
+        LibraryReader::CatalogueQuery query;
+        query.page = LibraryReader::CatalogueQuery::Page::PlaylistEditions;
+        query.albums = albums;
+        query.oneFilePerSlot = true;
+        query.showPlaceholders = m_core.m_state->setting(u"scan.guessedPlaceholders"_s, u"0"_s) == u"1"_s;
+        reader->localCatalogue(ctx, 1, std::move(query), std::move(finish));
+        return;
+    }
+    reader->read(ctx, 1, [albums, artists](LibraryReader::Stores &stores) {
+        LibraryReader::CatalogueRows rows;
+        QHash<QPair<QString, QString>, QVector<Track>> groups;
+        for (const auto &track : stores.library.allTracks(albums)) {
+            if (track.path.isEmpty()) return LibraryReader::CatalogueRows{};
+            groups[{track.albumTitle, track.albumArtistName}].append(track);
+        }
+        for (qsizetype i = 0; i < albums.size(); ++i) {
+            const auto group = groups.constFind({albums.at(i), artists.at(i).toString()});
+            if (group == groups.cend()) return LibraryReader::CatalogueRows{};
+            rows.tracks += *group;
+        }
+        return rows;
+    }, std::move(finish));
+}
+
+static bool corePlaylistPaths(const QJsonObject &args, QStringList &paths)
+{
+    const auto input = args.value(QStringLiteral("paths"));
+    if (args.contains(QStringLiteral("tracks")) || (!input.isUndefined() && !input.isArray())) return false;
+    for (const auto &value : input.toArray()) {
+        const auto path = value.toString();
+        if (path.isEmpty() || path.contains(QChar::Null)) return false;
+        paths.push_back(path);
+    }
+    return true;
+}
+
+QJsonObject RuntimeIpcV2::handlePlaylistCreate(const QJsonObject &args)
+{
+    const QString name = args.value(QStringLiteral("name")).toString().trimmed();
+    if (name.isEmpty()) {
+        return makeError(QStringLiteral("playlist-create needs a non-empty \"name\""), QStringLiteral("invalid-request"));
+    }
+    const QString comment = args.value(QStringLiteral("comment")).toString();
+    const bool editions = args.contains(QStringLiteral("albums")) || args.contains(QStringLiteral("album_artists"));
+    if (editions && !m_core.m_selectedHistory) {
+        if (!m_core.m_playlistDb) return makeError(QStringLiteral("Playlist store is unavailable"));
+        auto permit = std::make_shared<bool>(true);
+        auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply([permit] { *permit = false; }) : IpcServer::Reply{};
+        if (!reply) {
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+            return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+        }
+        readPlaylistAlbums(args, true, [this, permit, name, comment, reply](const QVector<Track> &tracks, auto) {
+            if (!*permit) return;
+            auto &db = *m_core.m_playlistDb;
+            QVector<PlaylistItem> items;
+            for (const auto &track : tracks) items.append(playlistItemFromTrack(track));
+            if (!db.beginBatch()) {
+                reply(makeError(db.lastError()));
+                return;
+            }
+            const auto id = db.createPlaylist(name, comment);
+            if (!id || db.appendItems(id, items).size() != items.size() || !db.commitBatch()) {
+                const auto error = db.lastError();
+                db.rollbackBatch();
+                reply(makeError(error));
+                return;
+            }
+            notifyPlaylistsChanged();
+            reply({{QStringLiteral("id"), id}, {QStringLiteral("name"), name}, {QStringLiteral("comment"), comment},
+                   {QStringLiteral("added"), tracks.size()}, {QStringLiteral("is_core"), false}});
+        }, reply);
+        return {};
+    }
+    if (m_core.m_selectedHistory) {
+        if (!m_core.m_catalogueOwner) return makeError(QStringLiteral("Playlist store is unavailable"));
+        QStringList paths;
+        if (!corePlaylistPaths(args, paths))
+            return makeError(QStringLiteral("Invalid playlist paths"), QStringLiteral("invalid-request"));
+        auto permit = std::make_shared<bool>(true);
+        auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply([permit] { *permit = false; }) : IpcServer::Reply{};
+        if (!reply) {
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+            return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+        }
+        auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+        auto submitCreate = [this, name, comment, sharedReply, permit](const QVector<Track> &tracks, std::optional<std::uint64_t> frontier) mutable {
+            using namespace muzaiten::domain;
+            if (!*permit) return;
+            CreatePlaylist cmd;
+            cmd.name = name.toStdString();
+            cmd.description = comment.toStdString();
+            for (const Track &t : tracks) {
+                cmd.occurrences.push_back(LocalCatalogue::playlistInput(playlistItemFromTrack(t)));
+            }
+            const auto cmdId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+            const auto sent = m_core.m_catalogueOwner->submit(
+                this, CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, frontier},
+                [this, name, comment, sharedReply](CoreResult<CoreCommandOutcome> out) mutable {
+                    if (!*sharedReply) return;
+                    if (!out) {
+                        (*sharedReply)(makeError(QString::fromStdString(out.error().detail)));
+                        return;
+                    }
+                    notifyPlaylistsChanged();
+                    (*sharedReply)({
+                        {QStringLiteral("core_id"), QString::fromStdString(out->playlistId.value_or(""))},
+                        {QStringLiteral("name"), name},
+                        {QStringLiteral("comment"), comment},
+                        {QStringLiteral("added"), static_cast<int>(out->occurrenceIds.size())},
+                        {QStringLiteral("is_core"), true},
+                    });
+                });
+            if (!sent && *sharedReply) (*sharedReply)(makeError(QString::fromStdString(sent.error().detail)));
+        };
+        if (editions) {
+            readPlaylistAlbums(args, true, std::move(submitCreate), *sharedReply);
+        } else if (paths.isEmpty()) {
+            submitCreate({}, std::nullopt);
+        } else {
+            auto *ctx = new QObject(this);
+            ensureLibraryReader()->localPlaylistFiles(
+                ctx, 1, paths, LibraryReader::PlaylistLookup::Occurrences,
+                [ctx, sharedReply, submitCreate = std::move(submitCreate)](auto res, auto frontier) mutable {
+                    ctx->deleteLater();
+                    if (!res.ok() || !res.value) (*sharedReply)(makeError(res.error.message));
+                    else submitCreate(*res.value, frontier);
+                });
+        }
+        return {};
+    }
+
+    QStringList paths;
+    if (args.contains(QStringLiteral("paths")) && args.value(QStringLiteral("paths")).isArray()) {
+        for (const auto &v : args.value(QStringLiteral("paths")).toArray()) {
+            if (v.isString() && !v.toString().isEmpty()) paths.append(v.toString());
+        }
+    }
+
+    if (m_core.m_playlistDb == nullptr) {
+        return makeError(QStringLiteral("Playlist store is unavailable"));
+    }
+    const qint64 id = m_core.m_playlistDb->createPlaylist(name, comment);
+    if (id == 0) {
+        return makeError(m_core.m_playlistDb->lastError());
+    }
+    int added = 0;
+    if (!paths.isEmpty()) {
+        const QVector<Track> resolved = m_core.m_database ? m_core.m_database->tracksForPaths(paths) : QVector<Track>{};
+        QVector<PlaylistItem> items;
+        items.reserve(paths.size());
+        for (qsizetype i = 0; i < paths.size(); ++i) {
+            Track t = (i < resolved.size() && !resolved.at(i).path.isEmpty()) ? resolved.at(i) : Track{};
+            if (t.path.isEmpty()) {
+                t.path = QFileInfo(paths.at(i)).absoluteFilePath();
+                t.title = QFileInfo(t.path).completeBaseName();
+            }
+            items.push_back(playlistItemFromTrack(t));
+        }
+        added = static_cast<int>(m_core.m_playlistDb->appendItems(id, items).size());
+    }
+    notifyPlaylistsChanged();
+    return {
+        {QStringLiteral("id"), id},
+        {QStringLiteral("name"), name},
+        {QStringLiteral("comment"), comment},
+        {QStringLiteral("added"), added},
+        {QStringLiteral("is_core"), false},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handlePlaylistRename(const QJsonObject &args)
+{
+    const qint64 id = args.value(QStringLiteral("id")).toInteger(0);
+    const QString coreId = args.value(QStringLiteral("core_id")).toString();
+    const QString name = args.value(QStringLiteral("name")).toString().trimmed();
+    if (name.isEmpty()) {
+        return makeError(QStringLiteral("playlist-rename needs a non-empty \"name\""), QStringLiteral("invalid-request"));
+    }
+    if (args.contains(QStringLiteral("comment")) && args.value(QStringLiteral("truncated")).toBool(false)) {
+        return makeError(QStringLiteral("Refusing to overwrite a comment from a truncated copy"),
+                         QStringLiteral("truncated-comment"));
+    }
+
+    if (m_core.m_selectedHistory && m_core.m_catalogueOwner) {
+        if (coreId.isEmpty()) {
+            return makeError(QStringLiteral("playlist-rename in Core mode requires \"core_id\""),
+                             QStringLiteral("invalid-request"));
+        }
+        auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+        if (!reply) {
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+            return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+        }
+        using namespace muzaiten::domain;
+        UpdatePlaylist cmd;
+        cmd.playlist = coreId.toStdString();
+        cmd.name = name.toStdString();
+        if (args.contains(QStringLiteral("comment"))) {
+            cmd.description = args.value(QStringLiteral("comment")).toString().toStdString();
+        }
+        const auto cmdId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+        auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+        const auto sent = m_core.m_catalogueOwner->submit(
+            this, CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, {}},
+            [this, coreId, name, sharedReply](CoreResult<CoreCommandOutcome> out) mutable {
+                if (!*sharedReply) return;
+                if (!out) {
+                    (*sharedReply)(makeError(QString::fromStdString(out.error().detail)));
+                    return;
+                }
+                notifyPlaylistsChanged();
+                (*sharedReply)({
+                    {QStringLiteral("core_id"), coreId},
+                    {QStringLiteral("name"), name},
+                    {QStringLiteral("renamed"), true},
+                });
+            });
+        if (!sent && *sharedReply) (*sharedReply)(makeError(QString::fromStdString(sent.error().detail)));
+        return {};
+    }
+
+    if (m_core.m_playlistDb == nullptr || id <= 0) {
+        return makeError(QStringLiteral("playlist-rename requires a valid \"id\""), QStringLiteral("invalid-request"));
+    }
+    if (!m_core.m_playlistDb->renamePlaylist(id, name)) {
+        return makeError(m_core.m_playlistDb->lastError());
+    }
+    if (args.contains(QStringLiteral("comment"))) {
+        m_core.m_playlistDb->setPlaylistComment(id, args.value(QStringLiteral("comment")).toString());
+    }
+    notifyPlaylistsChanged();
+    return {
+        {QStringLiteral("id"), id},
+        {QStringLiteral("name"), name},
+        {QStringLiteral("renamed"), true},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handlePlaylistDelete(const QJsonObject &args)
+{
+    const qint64 id = args.value(QStringLiteral("id")).toInteger(0);
+    const QString coreId = args.value(QStringLiteral("core_id")).toString();
+
+    if (m_core.m_selectedHistory && m_core.m_catalogueOwner) {
+        if (coreId.isEmpty()) {
+            return makeError(QStringLiteral("playlist-delete in Core mode requires \"core_id\""),
+                             QStringLiteral("invalid-request"));
+        }
+        auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+        if (!reply) {
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+            return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+        }
+        using namespace muzaiten::domain;
+        UpdatePlaylist cmd;
+        cmd.playlist = coreId.toStdString();
+        cmd.retire = true;
+        const auto cmdId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+        auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+        const auto sent = m_core.m_catalogueOwner->submit(
+            this, CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, {}},
+            [this, coreId, sharedReply](CoreResult<CoreCommandOutcome> out) mutable {
+                if (!*sharedReply) return;
+                if (!out) {
+                    (*sharedReply)(makeError(QString::fromStdString(out.error().detail)));
+                    return;
+                }
+                notifyPlaylistsChanged();
+                (*sharedReply)({
+                    {QStringLiteral("core_id"), coreId},
+                    {QStringLiteral("deleted"), true},
+                });
+            });
+        if (!sent && *sharedReply) (*sharedReply)(makeError(QString::fromStdString(sent.error().detail)));
+        return {};
+    }
+
+    if (m_core.m_playlistDb == nullptr || id <= 0) {
+        return makeError(QStringLiteral("playlist-delete requires a valid \"id\""), QStringLiteral("invalid-request"));
+    }
+    if (!m_core.m_playlistDb->deletePlaylist(id)) {
+        return makeError(m_core.m_playlistDb->lastError());
+    }
+    notifyPlaylistsChanged();
+    return {
+        {QStringLiteral("id"), id},
+        {QStringLiteral("deleted"), true},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJsonObject &args, const QString &actor)
+{
+    using namespace muzaiten::domain;
+    enum class Action { Add, Remove, Reorder, Match, Comment, Resolve, Missing, Dedupe, Undo, Redo, Export };
+    static const QHash<QString, Action> actions{
+        {QStringLiteral("playlist-add-items"), Action::Add},
+        {QStringLiteral("playlist-remove-items"), Action::Remove},
+        {QStringLiteral("playlist-reorder-items"), Action::Reorder},
+        {QStringLiteral("playlist-move-items"), Action::Reorder},
+        {QStringLiteral("playlist-insert-items"), Action::Add},
+        {QStringLiteral("playlist-edit-match"), Action::Match},
+        {QStringLiteral("playlist-edit-comment"), Action::Comment},
+        {QStringLiteral("playlist-resolve-multi-matches"), Action::Resolve},
+        {QStringLiteral("playlist-remove-missing"), Action::Missing},
+        {QStringLiteral("playlist-remove-duplicates"), Action::Dedupe},
+        {QStringLiteral("playlist-undo"), Action::Undo},
+        {QStringLiteral("playlist-redo"), Action::Redo},
+        {QStringLiteral("playlist-export"), Action::Export},
+    };
+    const auto action = actions.value(command);
+    const auto id = args.value(QStringLiteral("id")).toInteger();
+    const auto coreId = args.value(QStringLiteral("core_id")).toString();
+    const bool core = bool(m_core.m_selectedHistory);
+    if ((core && !m_core.m_catalogueOwner) || (!core && !m_core.m_playlistDb))
+        return makeError(QStringLiteral("Playlist store is unavailable"));
+    if (id <= 0 && (!core || coreId.isEmpty()))
+        return makeError(QStringLiteral("A playlist id is required"), QStringLiteral("invalid-request"));
+
+    const auto itemId = args.value(QStringLiteral("item_id")).toInteger(-1);
+    const auto occurrence = args.value(QStringLiteral("occurrence_id")).toString();
+    const auto index = args.value(QStringLiteral("index")).toInteger(-1);
+    const auto path = args.value(QStringLiteral("path")).toString();
+    const bool clear = args.value(QStringLiteral("clear")).toBool();
+    const auto comment = args.value(QStringLiteral("comment"));
+    const bool hasItem = args.contains(QStringLiteral("item_id")) || args.contains(QStringLiteral("occurrence_id"))
+        || args.contains(QStringLiteral("index"));
+    if ((action == Action::Match && (!hasItem || clear == !path.isEmpty()))
+        || (action == Action::Comment && !comment.isString()))
+        return makeError(QStringLiteral("Supply an item and a replacement or clear flag, or a comment to edit"), QStringLiteral("invalid-request"));
+    if (action == Action::Comment && args.value(QStringLiteral("truncated")).toBool(false))
+        return makeError(QStringLiteral("Refusing to overwrite a comment from a truncated copy"),
+                         QStringLiteral("truncated-comment"));
+
+    const bool editions = action == Action::Add
+        && (args.contains(QStringLiteral("albums")) || args.contains(QStringLiteral("album_artists")));
+    using namespace Qt::StringLiterals;
+    const bool insert = command == u"playlist-insert-items"_s;
+    const bool guarded = insert || command == u"playlist-move-items"_s;
+    const auto anchorKey = core ? u"after_occurrence_id"_s : u"after_item_id"_s;
+    const auto otherAnchor = core ? u"after_item_id"_s : u"after_occurrence_id"_s;
+    if (args.contains(otherAnchor) || args.contains(anchorKey) != insert ||
+        (guarded && (editions || hasItem || core != !coreId.isEmpty() ||
+                     args.contains(core ? u"item_ids"_s : u"occurrence_ids"_s))))
+        return makeError(u"Invalid playlist edit target"_s, u"invalid-request"_s);
+    const auto current = [this, args, guarded] {
+        const auto revision = static_cast<qint64>(m_playlistsRevision);
+        return ((!guarded && !args.contains(u"expected_playlist_revision"_s)) ||
+                args.value(u"expected_playlist_revision"_s).toInteger(-1) == revision)
+            && (!args.contains(u"revision"_s) || args.value(u"revision"_s).toInteger(-1) == revision)
+            && ((!guarded && !args.contains(u"store_generation"_s)) ||
+                args.value(u"store_generation"_s) == QJsonValue(m_core.ipcStoreGeneration()));
+    };
+    if (editions && (id <= 0 || core != !coreId.isEmpty()))
+        return makeError(QStringLiteral("Invalid playlist selection"), QStringLiteral("invalid-request"));
+    auto permit = std::make_shared<bool>(true);
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply([permit] { *permit = false; }) : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+    auto edit = [=, this](PlaylistUndoState before, std::optional<std::uint64_t> frontier) mutable {
+        const auto &playlist = before.playlist;
+        if (!*permit || !current() || ((editions || (guarded && args.contains(u"id"_s))) && playlist.id != id)
+            || ((guarded || args.contains(u"playlist_basis"_s))
+                && args.value(u"playlist_basis"_s).toString() != playlistBasis(playlist, before.items))) {
+            reply(makeError(QStringLiteral("Playlist changed"), QStringLiteral("stale-playlist")));
+            return;
+        }
+        const QString key = core ? playlist.coreId : QString::number(playlist.id);
+        if (action == Action::Export) {
+            auto format = args.value(QStringLiteral("format")).toString().toLower();
+            if (format.isEmpty()) format = QFileInfo(path).suffix().toLower();
+            if (!QDir::isAbsolutePath(path) || path.contains(QChar::Null)
+                || (format != QLatin1String("csv") && format != QLatin1String("m3u8"))) {
+                reply(makeError(QStringLiteral("Choose an absolute path and CSV or M3U8"), QStringLiteral("invalid-request")));
+                return;
+            }
+            const auto encoding = format == QLatin1String("csv") ? PlaylistExport::Format::Csv : PlaylistExport::Format::M3u8;
+            auto *watcher = new QFutureWatcher<QString>(this);
+            connect(watcher, &QFutureWatcher<QString>::finished, this, [watcher, reply] {
+                const auto error = watcher->result();
+                watcher->deleteLater();
+                reply(error.isEmpty() ? QJsonObject{{QStringLiteral("written"), true}} : makeError(error));
+            });
+            watcher->setFuture(QtConcurrent::run([path, items = std::move(before.items), encoding] {
+                return PlaylistExport::write(path, items, encoding);
+            }));
+            return;
+        }
+
+        if (m_playlistEditsPending.contains(key)) {
+            reply(makeError(QStringLiteral("Another edit to this playlist is in progress"), QStringLiteral("busy")));
+            return;
+        }
+        const auto target = std::ranges::find_if(before.items, [&](const auto &item) {
+            if (!occurrence.isEmpty()) return occurrence == item.occurrenceId;
+            if (itemId > 0) return itemId == item.id;
+            return index == item.ordinal;
+        });
+        if (hasItem && target == before.items.end()) {
+            reply(makeError(QStringLiteral("Playlist item not found"), QStringLiteral("not-found")));
+            return;
+        }
+        const auto targetIndex = target - before.items.begin();
+        qsizetype insertion = before.items.size();
+        if (insert) {
+            const auto anchor = args.value(anchorKey);
+            if (before.items.isEmpty()) {
+                if (!anchor.isNull()) {
+                    reply(makeError(u"Playlist anchor is unavailable"_s, u"stale-playlist"_s));
+                    return;
+                }
+            } else {
+                qsizetype matches = 0;
+                for (qsizetype i = 0; i < before.items.size(); ++i) {
+                    const auto &item = before.items.at(i);
+                    if (core ? (!item.occurrenceId.isEmpty() && anchor == QJsonValue(item.occurrenceId))
+                             : (item.id > 0 && anchor == QJsonValue(item.id))) {
+                        insertion = i + 1;
+                        ++matches;
+                    }
+                }
+                if (matches != 1) {
+                    reply(makeError(u"Playlist anchor is unavailable"_s, u"stale-playlist"_s));
+                    return;
+                }
+            }
+        }
+        QStringList paths;
+        QVector<Track> legacyAdd;
+        if (action == Action::Add && !editions) {
+            if (core) {
+                if (!corePlaylistPaths(args, paths)) {
+                    reply(makeError(QStringLiteral("Invalid playlist paths"), QStringLiteral("invalid-request")));
+                    return;
+                }
+            } else {
+                QString error;
+                if (insert) {
+                    QStringList requested;
+                    if (!corePlaylistPaths(args, requested) || requested.isEmpty() ||
+                        !parseTracksOrPathsArg(args, legacyAdd, error) || legacyAdd.size() != requested.size()) {
+                        reply(makeError(u"Playlist tracks are unavailable"_s, u"not-found"_s));
+                        return;
+                    }
+                    for (qsizetype i = 0; i < requested.size(); ++i) {
+                        const QFileInfo file(requested.at(i));
+                        if (!file.isAbsolute() || !file.isFile() || !file.isReadable() ||
+                            legacyAdd.at(i).path != requested.at(i)) {
+                            reply(makeError(u"Playlist track is unavailable"_s, u"not-found"_s));
+                            return;
+                        }
+                    }
+                } else if (!parseTracksOrPathsArg(args, legacyAdd, error)) {
+                    reply(makeError(error));
+                    return;
+                }
+            }
+            if (paths.isEmpty() && legacyAdd.isEmpty()) {
+                reply(makeError(QStringLiteral("No playlist tracks supplied"), QStringLiteral("invalid-request")));
+                return;
+            }
+        } else if (action == Action::Match && !clear) {
+            paths.push_back(path);
+        } else if (action == Action::Resolve) {
+            for (const auto &item : before.items)
+                if (item.status == PlaylistItemStatus::MultiMatch && !item.candidatePaths.isEmpty())
+                    paths.push_back(item.candidatePaths.first());
+        }
+
+        m_playlistEditsPending.insert(key);
+        auto finish = [this, key, reply](const QJsonObject &response) {
+            m_playlistEditsPending.remove(key);
+            reply(response);
+        };
+        auto apply = [=, this, before = std::move(before)](const QVector<Track> &tracks) mutable {
+            if (!*permit || !current()) {
+                finish(makeError(u"Playlist changed"_s, u"stale-playlist"_s));
+                return;
+            }
+            const auto &pl = before.playlist;
+            const auto nativeId = pl.coreId.toStdString();
+            const auto legacyId = pl.id;
+            QHash<QString, Track> found;
+            if (action == Action::Match || action == Action::Resolve) {
+                for (const auto &track : tracks)
+                    if (!track.path.isEmpty()) found.insert(track.path, track);
+            }
+            PlaylistUndoState after = before;
+            QJsonObject response = core ? QJsonObject{{QStringLiteral("core_id"), pl.coreId}}
+                                        : QJsonObject{{QStringLiteral("id"), legacyId}};
+            const bool undo = action == Action::Undo;
+            const bool redo = action == Action::Redo;
+            const auto order = [](const PlaylistUndoState &state) {
+                std::vector<std::string> ids;
+                for (const auto &item : state.items) ids.push_back(item.occurrenceId.toStdString());
+                return ids;
+            };
+            const auto sameMatch = [](const PlaylistItem &a, const PlaylistItem &b) {
+                return a.trackPath == b.trackPath && a.recordingId == b.recordingId && a.boundSourceId == b.boundSourceId
+                    && a.status == b.status && a.candidatePaths == b.candidatePaths && a.titleSnapshot == b.titleSnapshot
+                    && a.artistSnapshot == b.artistSnapshot && a.albumSnapshot == b.albumSnapshot
+                    && a.durationMs == b.durationMs;
+            };
+            const auto sameItems = [&](const PlaylistUndoState &a, const PlaylistUndoState &b) {
+                if (a.items.size() != b.items.size() || a.playlist.comment != b.playlist.comment) return false;
+                for (qsizetype i = 0; i < a.items.size(); ++i) {
+                    const auto &x = a.items.at(i);
+                    const auto &y = b.items.at(i);
+                    if (x.id != y.id || x.occurrenceId != y.occurrenceId || x.comment != y.comment || !sameMatch(x, y))
+                        return false;
+                }
+                return true;
+            };
+            std::optional<PlaylistCommand> operation;
+            if (undo || redo) {
+                const auto history = m_playlistHistory.constFind({key, actor});
+                if (history == m_playlistHistory.cend() || (undo ? history->undo : history->redo).isEmpty()) {
+                    finish(makeError(undo ? QStringLiteral("Nothing to undo") : QStringLiteral("Nothing to redo"), QStringLiteral("empty-history")));
+                    return;
+                }
+                const auto &entry = (undo ? history->undo : history->redo).last();
+                const auto &expected = undo ? entry.after : entry.before;
+                const auto &desired = undo ? entry.before : entry.after;
+                const bool coreStructural = core && order(entry.before) != order(entry.after);
+                if (coreStructural ? order(before) != order(expected) : !sameItems(before, expected)) {
+                    finish(makeError(QStringLiteral("Playlist changed since this edit"), QStringLiteral("stale-playlist")));
+                    return;
+                }
+                after = desired;
+                if (coreStructural) operation = PlaylistCommand{RestorePlaylistOccurrences{nativeId, order(after)}};
+            } else if (action == Action::Add) {
+                AppendPlaylistOccurrences append{nativeId, {}};
+                const auto &added = tracks;
+                if (added.isEmpty()) {
+                    finish(makeError(QStringLiteral("No valid library tracks found for supplied paths")));
+                    return;
+                }
+                if (core && insert) append.afterOccurrence = args.value(anchorKey).toString().toStdString();
+                after.items.reserve(before.items.size() + added.size());
+                for (const auto &track : added) {
+                    auto item = playlistItemFromTrack(track);
+                    if (core) append.occurrences.push_back(LocalCatalogue::playlistInput(item));
+                    after.items.push_back(std::move(item));
+                }
+                if (insertion < before.items.size())
+                    std::rotate(after.items.begin() + insertion, after.items.begin() + before.items.size(), after.items.end());
+                if (core) operation = PlaylistCommand{std::move(append)};
+                response.insert(QStringLiteral("added"), added.size());
+            } else if (action == Action::Match) {
+                if (!clear && !found.contains(path)) {
+                    finish(makeError(QStringLiteral("Replacement track is unavailable"), QStringLiteral("not-found")));
+                    return;
+                }
+                assignPlaylistMatch(after.items[targetIndex], found.value(path),
+                    clear ? PlaylistItemStatus::Pending : PlaylistItemStatus::Matched);
+                response.insert(QStringLiteral("updated"), 1);
+            } else if (action == Action::Comment) {
+                if (hasItem) after.items[targetIndex].comment = comment.toString();
+                else after.playlist.comment = comment.toString();
+                response.insert(QStringLiteral("updated"), 1);
+            } else if (action == Action::Resolve) {
+                int resolved = 0;
+                for (auto &item : after.items) {
+                    const auto chosen = found.constFind(item.candidatePaths.value(0));
+                    if (item.status == PlaylistItemStatus::MultiMatch && chosen != found.cend()) {
+                        assignPlaylistMatch(item, *chosen, PlaylistItemStatus::Approximate);
+                        ++resolved;
+                    }
+                }
+                response.insert(QStringLiteral("resolved"), resolved);
+            } else {
+                const auto requested = args.value(core ? QStringLiteral("occurrence_ids") : QStringLiteral("item_ids")).toArray();
+                const auto identity = [&](const PlaylistItem &item) {
+                    return core ? item.occurrenceId : QString::number(item.id);
+                };
+                QHash<QString, PlaylistItem> byId;
+                for (const auto &item : before.items) byId.insert(identity(item), item);
+                QSet<QString> selected;
+                QVector<PlaylistItem> reordered;
+                if (action == Action::Reorder || action == Action::Remove) {
+                    for (const auto &value : requested) {
+                        const auto itemKey = core ? value.toString() : QString::number(value.toInteger());
+                        if (selected.contains(itemKey) || !byId.contains(itemKey)) {
+                            finish(makeError(QStringLiteral("Invalid playlist item order or selection"), QStringLiteral("invalid-request")));
+                            return;
+                        }
+                        selected.insert(itemKey);
+                        if (action == Action::Reorder) reordered.push_back(byId.value(itemKey));
+                    }
+                    if (selected.isEmpty() || (action == Action::Reorder && selected.size() != before.items.size())) {
+                        finish(makeError(QStringLiteral("Supply a valid playlist item selection or full order"), QStringLiteral("invalid-request")));
+                        return;
+                    }
+                }
+                if (action == Action::Reorder) {
+                    after.items = std::move(reordered);
+                    if (core) operation = PlaylistCommand{ReorderPlaylistOccurrences{nativeId, order(after)}};
+                    response.insert(QStringLiteral("reordered"), true);
+                } else {
+                    QSet<QString> seen;
+                    std::vector<std::string> removed;
+                    after.items.removeIf([&](const auto &item) {
+                        bool remove = false;
+                        if (action == Action::Remove) {
+                            remove = selected.contains(identity(item));
+                        } else if (action == Action::Missing) {
+                            remove = item.status == PlaylistItemStatus::Missing;
+                        } else {
+                            const auto duplicateKey = !item.recordingId.isEmpty()
+                                ? QStringLiteral("rec:") + item.recordingId
+                                : !item.trackPath.isEmpty() ? QStringLiteral("path:") + item.trackPath
+                                  : QStringLiteral("meta:") + item.titleSnapshot + QLatin1Char('|') + item.artistSnapshot;
+                            remove = seen.contains(duplicateKey);
+                            seen.insert(duplicateKey);
+                        }
+                        if (remove) removed.push_back(item.occurrenceId.toStdString());
+                        return remove;
+                    });
+                    response.insert(QStringLiteral("removed"), static_cast<qint64>(removed.size()));
+                    if (core && !removed.empty()) operation = PlaylistCommand{RemovePlaylistOccurrences{nativeId, std::move(removed)}};
+                }
+            }
+            if (sameItems(before, after)) {
+                finish(response);
+                return;
+            }
+
+            auto record = [this, key, actor, undo, redo](PlaylistUndoState oldState, PlaylistUndoState newState) {
+                auto &history = m_playlistHistory[{key, actor}];
+                if (undo) history.redo.push_back(history.undo.takeLast());
+                else if (redo) history.undo.push_back(history.redo.takeLast());
+                else {
+                    history.redo.clear();
+                    history.undo.push_back({std::move(oldState), std::move(newState)});
+                }
+                constexpr int historyLimit = 50;
+                if (history.undo.size() > historyLimit) history.undo.removeFirst();
+                if (history.redo.size() > historyLimit) history.redo.removeFirst();
+            };
+            if (undo || redo) response.insert(undo ? QStringLiteral("undone") : QStringLiteral("redone"), true);
+            if (core) {
+                if (!operation && before.playlist.comment != after.playlist.comment) {
+                    operation = PlaylistCommand{UpdatePlaylist{nativeId, {}, after.playlist.comment.toStdString(), false}};
+                }
+                if (!operation) {
+                    UpdatePlaylistOccurrences updates{nativeId, {}};
+                    for (qsizetype i = 0; i < before.items.size(); ++i) {
+                        const auto &old = before.items.at(i);
+                        auto &item = after.items[i];
+                        const bool replace = !sameMatch(old, item);
+                        if (!replace && old.comment == item.comment) continue;
+                        auto input = replace ? reviewedPlaylistInput(item, !undo && !redo)
+                                             : LocalCatalogue::playlistInput(item);
+                        if (replace && (undo || redo)) input.privateMetadata->clearExtensionOrigin = true;
+                        if (replace) item.coreBody = QByteArray(reinterpret_cast<const char *>(input.body.data()),
+                                                               static_cast<qsizetype>(input.body.size()));
+                        updates.updates.push_back({nativeId, item.occurrenceId.toStdString(), std::move(input)});
+                    }
+                    operation = PlaylistCommand{std::move(updates)};
+                }
+                const auto sent = m_core.m_catalogueOwner->submit(
+                    this, CoreCommand{QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+                        std::move(*operation), frontier},
+                    [=, this, before = std::move(before), after = std::move(after)](CoreResult<CoreCommandOutcome> outcome) mutable {
+                        if (!outcome) {
+                            finish(makeError(QString::fromStdString(outcome.error().detail)));
+                            return;
+                        }
+                        if (action == Action::Add) {
+                            QJsonArray ids;
+                            qsizetype row = insertion;
+                            for (const auto &value : outcome->occurrenceIds) {
+                                if (row < after.items.size()) after.items[row++].occurrenceId = QString::fromStdString(value);
+                                ids.append(QString::fromStdString(value));
+                            }
+                            response.insert(QStringLiteral("occurrence_ids"), ids);
+                        }
+                        record(std::move(before), std::move(after));
+                        notifyPlaylistsChanged();
+                        finish(response);
+                    });
+                if (!sent) finish(makeError(QString::fromStdString(sent.error().detail)));
+                return;
+            }
+
+            auto &db = *m_core.m_playlistDb;
+            if (!db.beginBatch()) {
+                finish(makeError(db.lastError()));
+                return;
+            }
+            if (!sameItems(before, {db.playlist(legacyId), db.items(legacyId)})) {
+                db.rollbackBatch();
+                finish(makeError(QStringLiteral("Playlist changed during the edit"), QStringLiteral("stale-playlist")));
+                return;
+            }
+            QHash<qint64, PlaylistItem> oldItems;
+            for (const auto &item : before.items) oldItems.insert(item.id, item);
+            bool ok = true;
+            QVector<qint64> desired;
+            QJsonArray added;
+            for (auto &item : after.items) {
+                const auto old = oldItems.constFind(item.id);
+                if (old == oldItems.cend()) {
+                    const auto rows = db.appendItemsWithRows(legacyId, {item}, item.id > 0);
+                    if (rows.isEmpty()) { ok = false; break; }
+                    item = rows.first();
+                    added.append(item.id);
+                } else {
+                    if ((!sameMatch(item, *old) || item.comment != old->comment) && !db.updateItem(item)) {
+                        ok = false;
+                        break;
+                    }
+                    oldItems.remove(item.id);
+                }
+                desired.push_back(item.id);
+            }
+            for (const auto &old : std::as_const(oldItems))
+                if (ok) ok = db.removeItem(old.id);
+            if (ok && before.playlist.comment != after.playlist.comment)
+                ok = db.setPlaylistComment(legacyId, after.playlist.comment);
+            if (ok) ok = db.reorderItems(legacyId, desired) && db.commitBatch();
+            if (!ok) {
+                const auto error = db.lastError();
+                db.rollbackBatch();
+                finish(makeError(error.isEmpty() ? QStringLiteral("Playlist edit failed") : error));
+                return;
+            }
+            if (action == Action::Add) response.insert(QStringLiteral("item_ids"), added);
+            record(std::move(before), std::move(after));
+            notifyPlaylistsChanged();
+            finish(response);
+        };
+
+        if (editions) {
+            readPlaylistAlbums(args, false, [apply = std::move(apply), finish, permit, frontier]
+                (const QVector<Track> &tracks, auto readFrontier) mutable {
+                if (!*permit || frontier != readFrontier) {
+                    finish(makeError(QStringLiteral("Playlist changed"), QStringLiteral("stale-playlist")));
+                    return;
+                }
+                apply(tracks);
+            }, finish);
+        } else if (core && !paths.isEmpty()) {
+            auto *ctx = new QObject(this);
+            const auto lookup = action == Action::Add ? LibraryReader::PlaylistLookup::Occurrences
+                                                      : LibraryReader::PlaylistLookup::Candidates;
+            ensureLibraryReader()->localPlaylistFiles(ctx, 1, paths, lookup,
+                [ctx, finish, apply = std::move(apply)](auto result, auto) mutable {
+                    ctx->deleteLater();
+                    if (!result.ok() || !result.value) finish(makeError(result.error.message));
+                    else apply(*result.value);
+                });
+        } else {
+            if (!paths.isEmpty() && m_core.m_database) legacyAdd = m_core.m_database->tracksForPaths(paths);
+            apply(legacyAdd);
+        }
+    };
+
+    if (core) {
+        auto *ctx = new QObject(this);
+        ensureLibraryReader()->corePlaylists(ctx, 1, coreId.isEmpty() ? std::nullopt : std::optional(coreId), true,
+            [ctx, coreId, id, reply, edit = std::move(edit)](Async::Result<LibraryReader::PlaylistSnapshot> result) mutable {
+                ctx->deleteLater();
+                if (!result.ok() || !result.value) {
+                    reply(makeError(result.error.message));
+                    return;
+                }
+                const auto &playlists = result.value->playlists;
+                const auto found = std::ranges::find_if(playlists, [&](const Playlist &item) {
+                    return coreId.isEmpty() ? item.id == id : item.coreId == coreId;
+                });
+                if (found == playlists.end()) {
+                    reply(makeError(QStringLiteral("Playlist not found"), QStringLiteral("not-found")));
+                    return;
+                }
+                edit({*found, result.value->items.value(found->id)}, result.value->frontier);
+            });
+    } else {
+        const auto playlist = m_core.m_playlistDb->playlist(id);
+        if (playlist.id <= 0) reply(makeError(QStringLiteral("Playlist not found"), QStringLiteral("not-found")));
+        else edit({playlist, m_core.m_playlistDb->items(id)}, std::nullopt);
+    }
+    return {};
+}
+
+QJsonObject RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const QJsonObject &args, bool play, const QString &effectiveActor)
+{
+    const qint64 id = args.value(QStringLiteral("id")).toInteger(0);
+    const QString coreId = args.value(QStringLiteral("core_id")).toString();
+    const bool activateRow = play && args.contains(QStringLiteral("index"));
+    const int ordinal = args.value(QStringLiteral("index")).toInt(-1);
+    if (activateRow && ordinal < 0) {
+        return makeError(QStringLiteral("Invalid playlist row"), QStringLiteral("invalid-request"));
+    }
+    const bool playNext = args.value(QStringLiteral("play_next")).toBool(false);
+    AppCore::PlayIntent playIntent = AppCore::PlayIntent::Default;
+    if (args.contains(QStringLiteral("placement"))) {
+        if (!args.value(QStringLiteral("placement")).isString()) {
+            return makeError(QStringLiteral("placement must be \"default\", \"append\", or \"replace\""),
+                             QStringLiteral("invalid-request"));
+        }
+        const auto parsed = AppCore::parsePlayIntent(args.value(QStringLiteral("placement")).toString());
+        if (!parsed) {
+            return makeError(QStringLiteral("placement must be \"default\", \"append\", or \"replace\""),
+                             QStringLiteral("invalid-request"));
+        }
+        playIntent = *parsed;
+    }
+    if (id <= 0 && coreId.isEmpty()) {
+        return makeError(QStringLiteral("Playlist command requires \"id\" or \"core_id\""), QStringLiteral("invalid-request"));
+    }
+
+    auto applyTracks = [this, play, activateRow, playNext, playIntent, effectiveActor](
+                           const Playlist &pl, QVector<Track> tracks, int startIndex) -> QJsonObject {
+        if (activateRow && startIndex < 0) {
+            return makeError(QStringLiteral("This playlist item is missing or unresolved"),
+                             QStringLiteral("unplayable-playlist-item"));
+        }
+        if (tracks.isEmpty()) {
+            return makeError(QStringLiteral("Playlist has no playable tracks"), QStringLiteral("empty-playlist"));
+        }
+        m_core.hydrateExtensionTracks(tracks);
+        if (play) {
+            const auto placement = m_core.resolvePlayPlacement(
+                AppCore::PlayItemClass::Collection, playIntent, /*singleTrack=*/false);
+            if (placement == AppCore::QueuePlacement::Replace) {
+                const auto links = projectPlaylistRows(tracks);
+                QJsonObject receipt = m_core.submitQueueTracks(
+                    tracks, AppCore::QueuePlacement::Replace, true, activateRow ? startIndex : 0, effectiveActor);
+                if (!receipt.contains(QStringLiteral("error")) && m_core.m_queueSession != nullptr) {
+                    m_core.m_queueSession->setQueueIdentity(
+                        QUuid::createUuid().toString(QUuid::WithoutBraces),
+                        QStringLiteral("playlist"), pl.id, pl.name, pl.coreId);
+                    m_core.m_queueSession->setPlaylistLinks(links);
+                    m_core.m_queueSession->setBasePlaylistTracks(
+                        m_core.m_player != nullptr ? m_core.m_player->queue() : tracks);
+                    receipt.insert(QStringLiteral("status"), m_core.ipcStatus());
+                }
+                return receipt;
+            }
+            for (Track &track : tracks) {
+                track.queueOccurrenceId.clear();
+            }
+            if (m_core.m_queueSession != nullptr) {
+                if (!m_core.m_queueSession->hasObservedLink()) m_core.m_queueSession->markQueueAsSpontaneous();
+                m_core.m_queueSession->setPlaylistMirrorSuppressed(true);
+            }
+            QJsonObject receipt = m_core.submitQueueTracks(
+                tracks, placement, true, activateRow ? startIndex : 0, effectiveActor);
+            if (m_core.m_queueSession != nullptr) {
+                m_core.m_queueSession->setPlaylistMirrorSuppressed(false);
+            }
+            return receipt;
+        }
+        return m_core.submitQueueTracks(
+            tracks, playNext ? AppCore::QueuePlacement::Next : AppCore::QueuePlacement::Append,
+            false, 0, effectiveActor);
+    };
+
+    auto appendPlayable = [ordinal, play](const PlaylistItem &item, Track track, QVector<Track> &tracks, int &startIndex) {
+        if (track.path.isEmpty()
+            || (item.status != PlaylistItemStatus::Matched && item.status != PlaylistItemStatus::Approximate)) return;
+        if (item.ordinal == ordinal) startIndex = static_cast<int>(tracks.size());
+        if (play) track.queueOccurrenceId = item.occurrenceId.isEmpty() ? QString::number(item.id) : item.occurrenceId;
+        tracks.push_back(std::move(track));
+    };
+
+    if (m_core.m_selectedHistory) {
+        auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+        if (!reply) {
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+            return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+        }
+        const std::optional<QString> targetCore = coreId.isEmpty() ? std::nullopt : std::optional<QString>(coreId);
+        auto *ctx = new QObject(this);
+        ensureLibraryReader()->corePlaylists(
+            ctx, 1, targetCore, /*includeItems=*/true,
+            [ctx, id, coreId, appendPlayable, applyTracks = std::move(applyTracks), reply = std::move(reply)](
+                Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
+                ctx->deleteLater();
+                if (!res.ok() || !res.value) {
+                    reply(makeError(res.error.message.isEmpty() ? QStringLiteral("Playlist read failed") : res.error.message));
+                    return;
+                }
+                const Playlist *found = nullptr;
+                for (const Playlist &pl : res.value->playlists) {
+                    if ((!coreId.isEmpty() && pl.coreId == coreId) || (id > 0 && pl.id == id)) {
+                        found = &pl;
+                        break;
+                    }
+                }
+                if (!found) {
+                    reply(makeError(QStringLiteral("Playlist not found"), QStringLiteral("not-found")));
+                    return;
+                }
+                QVector<Track> tracks;
+                int startIndex = -1;
+                for (const PlaylistItem &it : res.value->items.value(found->id)) {
+                    appendPlayable(it, res.value->tracks.value(it.occurrenceId), tracks, startIndex);
+                }
+                reply(applyTracks(*found, std::move(tracks), startIndex));
+            });
+        return {};
+    }
+
+    if (m_core.m_playlistDb == nullptr) return makeError(QStringLiteral("Playlist store is unavailable"));
+    const Playlist pl = m_core.m_playlistDb->playlist(id);
+    if (pl.id == 0) return makeError(QStringLiteral("Playlist not found"), QStringLiteral("not-found"));
+    const QVector<PlaylistItem> items = m_core.m_playlistDb->items(id);
+    QStringList paths;
+    paths.reserve(items.size());
+    for (const PlaylistItem &it : items) {
+        paths.push_back(it.trackPath);
+    }
+    const QVector<Track> resolved = m_core.m_database ? m_core.m_database->tracksForPaths(paths) : QVector<Track>{};
+    QVector<Track> playable;
+    int startIndex = -1;
+    for (qsizetype i = 0; i < items.size(); ++i) {
+        Track t = (i < resolved.size() && !resolved.at(i).path.isEmpty()) ? resolved.at(i) : Track{};
+        if (t.path.isEmpty() && QFileInfo::exists(paths.at(i))) {
+            t.path = paths.at(i);
+            t.title = QFileInfo(t.path).completeBaseName();
+        }
+        appendPlayable(items.at(i), std::move(t), playable, startIndex);
+    }
+    return applyTracks(pl, std::move(playable), startIndex);
+}
+
+QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
+{
+    const QString path = args.value(QStringLiteral("path")).toString().trimmed();
+    const QString text = args.value(QStringLiteral("text")).toString();
+    const QString url = args.value(QStringLiteral("url")).toString().trimmed();
+    const QString name = args.value(QStringLiteral("name")).toString().trimmed();
+    const QString token = args.value(QStringLiteral("preview_token")).toString();
+    const bool dryRun = args.value(QStringLiteral("dry_run")).toBool();
+    const bool exactOnly = args.value(QStringLiteral("exact_only")).toBool();
+    const auto overridesValue = args.value(QStringLiteral("overrides"));
+    if (args.contains(QStringLiteral("overrides")) && (!overridesValue.isArray() || dryRun))
+        return makeError(QStringLiteral("Overrides require an import commit"), QStringLiteral("invalid-request"));
+    const QJsonArray overrides = overridesValue.toArray();
+    if (token.isEmpty()
+        && (int(!path.isEmpty()) + int(!text.trimmed().isEmpty()) + int(!url.isEmpty())) != 1)
+        return makeError(QStringLiteral("Supply one playlist file, pasted tracklist, or URL"), QStringLiteral("invalid-request"));
+    const QFileInfo input(path);
+    if (token.isEmpty() && !path.isEmpty() && !input.isFile())
+        return makeError(QStringLiteral("Playlist file does not exist"), QStringLiteral("not-found"));
+    constexpr qint64 maxInputBytes = 8 * 1024 * 1024;
+    if (text.size() > maxInputBytes || (!path.isEmpty() && input.size() > maxInputBytes))
+        return makeError(QStringLiteral("Playlist input is too large"), QStringLiteral("invalid-request"));
+    if (!url.isEmpty() && !YouTubePlaylistFetcher::looksLikePlaylistUrl(url))
+        return makeError(QStringLiteral("Enter a YouTube or YouTube Music playlist URL"), QStringLiteral("invalid-request"));
+
+    auto *requester = m_core.m_ipc ? m_core.m_ipc->requester() : nullptr;
+    auto reply = requester ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+    if (!token.isEmpty()) {
+        auto found = m_playlistImportPreviews.find(requester);
+        if (dryRun || found == m_playlistImportPreviews.end() || found->token != token) {
+            reply(makeError(QStringLiteral("Preview expired. Preview the playlist again."), QStringLiteral("stale-preview")));
+        } else {
+            auto preview = std::move(*found);
+            m_playlistImportPreviews.remove(requester);
+            commitPlaylistImport(std::move(preview), overrides, std::move(reply));
+        }
+        return {};
+    }
+
+    struct WorkResult {
+        PlaylistImportPreview preview;
+        QString error;
+    };
+    const QString filePath = path.isEmpty() ? QString{} : input.absoluteFilePath();
+    const QPointer<QObject> owner(requester);
+    auto start = [this, owner, reply, filePath, text, name, exactOnly, dryRun, overrides](
+                     QVector<PlaylistImport::ImportEntry> fetched, QString fetchedName) {
+        if (!owner) return;
+        auto *ctx = new QObject(this);
+        connect(owner, &QObject::destroyed, ctx, &QObject::deleteLater);
+        ensureLibraryReader()->read(
+            ctx, 1,
+            [filePath, text, name, exactOnly, fetched = std::move(fetched), fetchedName](
+                LibraryReader::Stores &stores) mutable -> WorkResult {
+                WorkResult result;
+                auto &out = result.preview;
+                out.exactOnly = exactOnly;
+                PlaylistImport::ImportHeader header;
+                QString sourceName = fetchedName;
+                auto entries = std::move(fetched);
+                const QString ext = QFileInfo(filePath).suffix().toLower();
+                if (!text.trimmed().isEmpty()) {
+                    entries = PlaylistImport::parse(text, PlaylistImport::Format::Auto, &header);
+                } else if (ext == QLatin1String("pls")) {
+                    entries = parsePlsFile(filePath, &result.error);
+                } else if (ext == QLatin1String("xspf")) {
+                    entries = parseXspfFile(filePath, &sourceName, &result.error);
+                } else if (!filePath.isEmpty()) {
+                    entries = PlaylistImport::parseFile(filePath, &result.error, &header);
+                }
+                if (!result.error.isEmpty()) return result;
+                if (entries.isEmpty()) {
+                    result.error = QStringLiteral("No playlist entries found");
+                    return result;
+                }
+                if (entries.size() > 10000) {
+                    result.error = QStringLiteral("Too many playlist entries");
+                    return result;
+                }
+
+                out.name = name.isEmpty() ? header.name.trimmed() : name;
+                if (out.name.isEmpty()) out.name = sourceName;
+                if (out.name.isEmpty()) out.name = QFileInfo(filePath).completeBaseName();
+                if (out.name.isEmpty()) out.name = QStringLiteral("Imported Playlist");
+                out.comment = header.comment;
+
+                Search::SearchIndex index;
+                if (stores.selectedCatalogue) {
+                    Search::SelectedSearchSource source(stores.library, *stores.selectedCatalogue);
+                    auto records = source.read([] { return false; });
+                    const auto rank = Search::RankConfig::fromJsonString(
+                        stores.library.setting(QStringLiteral("search.ranking")));
+                    const auto excludes = Search::compileExcludes(rank.excludes);
+                    records.removeIf([&](const auto &record) {
+                        return std::ranges::any_of(excludes, [&](const auto &exclude) { return exclude.matches(record); });
+                    });
+                    index.build(std::move(records));
+                } else {
+                    index = PlaylistImport::buildMatchIndex(stores.library);
+                }
+
+                QHash<QString, Search::SearchRecord> byPath;
+                for (const auto &record : index.records()) {
+                    if (record.path.isEmpty()) continue;
+                    byPath.insert(record.path, record);
+                    const auto canonical = QFileInfo(record.path).canonicalFilePath();
+                    if (!canonical.isEmpty()) byPath.insert(canonical, record);
+                }
+                const QDir base = filePath.isEmpty() ? QDir{} : QFileInfo(filePath).dir();
+                for (auto &entry : entries) {
+                    if (!entry.directPath.isEmpty() && (!filePath.isEmpty() || QDir::isAbsolutePath(entry.directPath)))
+                        entry.directPath = resolvePlaylistEntryPath(entry.directPath, base);
+                    auto outcome = PlaylistMatcher::match(index, entry, exactOnly);
+                    if (outcome.decision != PlaylistMatcher::Decision::Matched
+                        && outcome.decision != PlaylistMatcher::Decision::Approximate && !entry.directPath.isEmpty()) {
+                        auto it = byPath.constFind(QDir::cleanPath(entry.directPath));
+                        if (it == byPath.cend()) it = byPath.constFind(QFileInfo(entry.directPath).canonicalFilePath());
+                        if (it != byPath.cend())
+                            outcome = {PlaylistMatcher::Decision::Matched, *it, {}, outcome.queryUsed, 100};
+                    }
+
+                    PlaylistItem item;
+                    item.candidatePaths = outcome.candidatePaths;
+                    item.query = outcome.queryUsed;
+                    item.externalId = entry.externalId;
+                    item.addedAt = entry.addedAt;
+                    item.sourceText = entry.artist.isEmpty() ? entry.title
+                        : QStringLiteral("%1 - %2").arg(entry.artist, entry.title);
+                    if (item.sourceText.isEmpty()) item.sourceText = entry.rawLine;
+                    if (!entry.album.isEmpty()) item.sourceText += QStringLiteral(" / %1").arg(entry.album);
+                    item.comment = entry.comment;
+                    item.titleSnapshot = entry.title.isEmpty() ? QFileInfo(entry.directPath).completeBaseName() : entry.title;
+                    item.artistSnapshot = entry.artist;
+                    item.albumSnapshot = entry.album;
+                    item.durationMs = entry.durationMs;
+                    const QString originalTitle = item.titleSnapshot;
+                    const QString originalArtist = item.artistSnapshot;
+                    QString resolved;
+                    if (outcome.decision == PlaylistMatcher::Decision::Matched
+                        || outcome.decision == PlaylistMatcher::Decision::Approximate) {
+                        const auto &best = outcome.best;
+                        item.status = outcome.decision == PlaylistMatcher::Decision::Matched
+                            ? PlaylistItemStatus::Matched : PlaylistItemStatus::Approximate;
+                        item.trackPath = best.path;
+                        item.titleSnapshot = best.title;
+                        item.artistSnapshot = best.artistName;
+                        item.albumSnapshot = best.albumTitle;
+                        item.durationMs = best.durationMs;
+                        if (item.status == PlaylistItemStatus::Approximate) {
+                            if (!item.candidatePaths.contains(best.path)) item.candidatePaths.prepend(best.path);
+                            if (item.comment.isEmpty()) item.comment = entry.rawLine;
+                        }
+                        resolved = best.artistName.isEmpty() ? best.title
+                            : QStringLiteral("%1 - %2").arg(best.artistName, best.title);
+                        if (resolved.isEmpty()) resolved = best.path;
+                    } else {
+                        item.status = outcome.decision == PlaylistMatcher::Decision::MultiMatch
+                            ? PlaylistItemStatus::MultiMatch : PlaylistItemStatus::Pending;
+                        if (item.comment.isEmpty()) item.comment = entry.rawLine;
+                    }
+                    out.rows.append(QJsonObject{
+                        {QStringLiteral("status"), playlistItemStatusName(item.status)},
+                        {QStringLiteral("title"), originalTitle.isEmpty() ? item.titleSnapshot : originalTitle},
+                        {QStringLiteral("artist"), originalArtist.isEmpty() ? item.artistSnapshot : originalArtist},
+                        {QStringLiteral("album"), entry.album},
+                        {QStringLiteral("duration_ms"), entry.durationMs},
+                        {QStringLiteral("resolved"), resolved},
+                        {QStringLiteral("score"), outcome.confidence0To100},
+                        {QStringLiteral("candidates"), playlistCandidates(item.candidatePaths, byPath)},
+                    });
+                    out.items.push_back(std::move(item));
+                }
+                return result;
+            },
+            [this, ctx, owner, reply, dryRun, overrides](Async::Result<WorkResult> result) mutable {
+                ctx->deleteLater();
+                if (!owner) return;
+                if (!result.ok() || !result.value || !result.value->error.isEmpty()) {
+                    const auto error = result.value ? result.value->error : result.error.message;
+                    reply(makeError(error.isEmpty() ? QStringLiteral("Playlist import failed") : error));
+                    return;
+                }
+                auto preview = std::move(result.value->preview);
+                if (!dryRun) {
+                    commitPlaylistImport(std::move(preview), overrides, std::move(reply));
+                    return;
+                }
+                const auto matched = std::ranges::count_if(preview.items, [](const auto &item) { return !item.trackPath.isEmpty(); });
+                preview.token = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                if (!m_playlistImportPreviews.contains(owner))
+                    connect(owner, &QObject::destroyed, this, [this](QObject *socket) { m_playlistImportPreviews.remove(socket); });
+                const QJsonObject response{
+                    {QStringLiteral("dry_run"), true},
+                    {QStringLiteral("exact_only"), preview.exactOnly},
+                    {QStringLiteral("preview_token"), preview.token},
+                    {QStringLiteral("name"), preview.name},
+                    {QStringLiteral("matched_count"), matched},
+                    {QStringLiteral("imported_count"), matched},
+                    {QStringLiteral("unmatched_count"), preview.items.size() - matched},
+                    {QStringLiteral("total_entries"), preview.items.size()},
+                    {QStringLiteral("entries"), preview.rows},
+                    {QStringLiteral("message"), QStringLiteral("Matched %1 of %2 tracks. All entries can be imported.")
+                        .arg(matched).arg(preview.items.size())},
+                };
+                m_playlistImportPreviews.insert(owner, std::move(preview));
+                reply(response);
+            });
+    };
+    if (url.isEmpty()) {
+        start({}, {});
+    } else {
+        auto *fetcher = new YouTubePlaylistFetcher(this);
+        connect(requester, &QObject::destroyed, fetcher, &QObject::deleteLater);
+        connect(fetcher, &YouTubePlaylistFetcher::finished, this,
+            [fetcher, start = std::move(start)](auto entries, auto title) {
+                fetcher->deleteLater();
+                start(std::move(entries), std::move(title));
+            });
+        connect(fetcher, &YouTubePlaylistFetcher::error, this, [fetcher, reply](const QString &message) {
+            fetcher->deleteLater();
+            reply(makeError(message));
+        });
+        fetcher->fetch(url);
+    }
+    return {};
+}
+
+void RuntimeIpcV2::commitPlaylistImport(PlaylistImportPreview preview, const QJsonArray &overrides, IpcServer::Reply reply)
+{
+    QSet<qsizetype> overridden;
+    for (const auto &value : overrides) {
+        const auto spec = value.toObject();
+        const auto index = spec.value(QStringLiteral("index")).toInteger(-1);
+        const auto action = spec.value(QStringLiteral("action")).toString();
+        const auto path = spec.value(QStringLiteral("path")).toString();
+        if (index < 0 || index >= preview.items.size() || overridden.contains(index)
+            || (action != QLatin1String("keep") && action != QLatin1String("clear") && action != QLatin1String("select"))
+            || (action == QLatin1String("select") && path.isEmpty())) {
+            reply(makeError(QStringLiteral("Invalid candidate override"), QStringLiteral("invalid-request")));
+            return;
+        }
+        overridden.insert(index);
+        auto &item = preview.items[index];
+        if (action != QLatin1String("keep") && item.comment.isEmpty()) item.comment = item.sourceText;
+        if (action == QLatin1String("select")) {
+            item.trackPath = path;
+            item.status = PlaylistItemStatus::Matched;
+        } else if (action == QLatin1String("clear")) {
+            const auto row = preview.rows.at(index).toObject();
+            item.trackPath.clear();
+            item.titleSnapshot = row.value(QStringLiteral("title")).toString();
+            item.artistSnapshot = row.value(QStringLiteral("artist")).toString();
+            item.albumSnapshot = row.value(QStringLiteral("album")).toString();
+            item.durationMs = row.value(QStringLiteral("duration_ms")).toInteger();
+            item.status = PlaylistItemStatus::Pending;
+        }
+    }
+
+    QStringList paths;
+    QSet<QString> externalIds;
+    auto &items = preview.items;
+    items.removeIf([&](const PlaylistItem &item) {
+        if (!item.externalId.isEmpty() && externalIds.contains(item.externalId)) return true;
+        if (!item.externalId.isEmpty()) externalIds.insert(item.externalId);
+        if (!item.trackPath.isEmpty()) paths.push_back(item.trackPath);
+        return false;
+    });
+
+    const bool selected = bool(m_core.m_selectedHistory);
+    auto finish = [this, preview = std::move(preview), paths, selected, reply](const QVector<Track> &tracks) mutable {
+        QHash<QString, Track> byPath;
+        for (const auto &track : tracks)
+            if (!track.path.isEmpty()) byPath.insert(track.path, track);
+        for (auto &item : preview.items) {
+            if (item.trackPath.isEmpty()) continue;
+            if (const auto track = byPath.constFind(item.trackPath); track != byPath.cend()) {
+                assignPlaylistMatch(item, *track, item.status);
+            } else {
+                reply(makeError(QStringLiteral("A playlist match changed. Preview the playlist again."), QStringLiteral("stale-preview")));
+                return;
+            }
+        }
+
+        QJsonObject response{
+            {QStringLiteral("dry_run"), false},
+            {QStringLiteral("exact_only"), preview.exactOnly},
+            {QStringLiteral("name"), preview.name},
+            {QStringLiteral("is_core"), selected},
+            {QStringLiteral("matched_count"), paths.size()},
+            {QStringLiteral("imported_count"), preview.items.size()},
+            {QStringLiteral("unmatched_count"), preview.items.size() - paths.size()},
+            {QStringLiteral("total_entries"), preview.rows.size()},
+            {QStringLiteral("entries"), preview.rows},
+            {QStringLiteral("message"), QStringLiteral("Imported %1 tracks into \"%2\" (%3 unresolved).")
+                 .arg(preview.items.size()).arg(preview.name).arg(preview.items.size() - paths.size())},
+        };
+        if (selected) {
+            using namespace muzaiten::domain;
+            if (!m_core.m_catalogueOwner) {
+                reply(makeError(QStringLiteral("Core playlist store is unavailable")));
+                return;
+            }
+            CreatePlaylist command;
+            command.name = preview.name.toStdString();
+            command.description = preview.comment.toStdString();
+            for (const auto &item : preview.items)
+                command.occurrences.push_back(reviewedPlaylistInput(item));
+            const auto sent = m_core.m_catalogueOwner->submit(
+                this, CoreCommand{QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+                    PlaylistCommand{std::move(command)}, {}},
+                [this, response, reply](CoreResult<CoreCommandOutcome> outcome) mutable {
+                    if (!outcome) {
+                        reply(makeError(QString::fromStdString(outcome.error().detail)));
+                        return;
+                    }
+                    response.insert(QStringLiteral("playlist_id"), 0);
+                    response.insert(QStringLiteral("core_id"), QString::fromStdString(outcome->playlistId.value_or("")));
+                    notifyPlaylistsChanged();
+                    reply(response);
+                });
+            if (!sent) reply(makeError(QString::fromStdString(sent.error().detail)));
+            return;
+        }
+
+        auto *db = m_core.m_playlistDb.get();
+        if (!db || !db->beginBatch()) {
+            reply(makeError(db ? db->lastError() : QStringLiteral("Playlist store is unavailable")));
+            return;
+        }
+        const qint64 id = db->createPlaylist(preview.name, preview.comment);
+        if (id <= 0 || db->appendItems(id, preview.items).size() != preview.items.size() || !db->commitBatch()) {
+            const QString error = db->lastError();
+            db->rollbackBatch();
+            reply(makeError(error));
+            return;
+        }
+        response.insert(QStringLiteral("playlist_id"), id);
+        notifyPlaylistsChanged();
+        reply(response);
+    };
+    if (selected && !paths.isEmpty()) {
+        auto *ctx = new QObject(this);
+        ensureLibraryReader()->localPlaylistCandidates(ctx, 1, paths,
+            [ctx, finish = std::move(finish), reply](Async::Result<QVector<Track>> result) mutable {
+                ctx->deleteLater();
+                if (!result.ok() || !result.value) {
+                    reply(makeError(result.error.message));
+                    return;
+                }
+                finish(*result.value);
+            });
+    } else {
+        finish(m_core.m_database && !paths.isEmpty() ? m_core.m_database->tracksForPaths(paths) : QVector<Track>{});
+    }
+}
+
