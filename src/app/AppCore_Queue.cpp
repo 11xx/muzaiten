@@ -3696,6 +3696,9 @@ void AppCore::editPortableAnnotation(const Track &track, QString recording, cons
          QString id, QString error) {
         if (!error.isEmpty()) return reject(error);
         if (!isRating) {
+            if (m_player != nullptr) {
+                m_player->updateTrackPreference(target.path, preference, subject, owner);
+            }
             propagatePreferenceToExtension(target, subject, preference, /*playbackCheckOnly=*/false);
         } else {
             if (m_player != nullptr && !target.path.isEmpty()) {

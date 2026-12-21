@@ -1,4 +1,5 @@
 #include "runtime/RuntimeIpcV2Internal.h"
+#include "runtime/LocalFileError.h"
 
 namespace {
 
@@ -189,8 +190,18 @@ bool RuntimeIpcV2::parseTracksOrPathsArg(const QJsonObject &args, QVector<Track>
         for (const auto &item : args.value(QStringLiteral("paths")).toArray()) {
             const QString p = item.toString();
             if (p.isEmpty()) continue;
+            if (isExtensionMedia(p)) {
+                if (!MediaRef::fromUri(p)) {
+                    errOut = QStringLiteral("A requested queue file is unavailable");
+                    return false;
+                }
+                Track t;
+                t.path = p;
+                out.push_back(std::move(t));
+                continue;
+            }
             Track t = m_core.ipcPathTrack(sources, p);
-            if (t.path.isEmpty() && QFileInfo::exists(p)) {
+            if (t.path.isEmpty() && !m_core.m_selectedHistory && QFileInfo::exists(p)) {
                 t.path = QFileInfo(p).absoluteFilePath();
                 t.title = QFileInfo(t.path).completeBaseName();
             }
@@ -208,36 +219,220 @@ QJsonObject RuntimeIpcV2::handleQueuePlayNext(const QJsonObject &args, const QSt
     if (!ephemeralArg.isUndefined() && !ephemeralArg.isBool()) {
         return makeError(QStringLiteral("ephemeral must be a boolean"), QStringLiteral("invalid-request"));
     }
-    QVector<Track> tracks;
-    QString err;
-    if (!parseTracksOrPathsArg(args, tracks, err)) return makeError(err);
-    if (tracks.isEmpty()) return makeError(QStringLiteral("No tracks supplied"));
-    m_core.hydrateExtensionTracks(tracks);
-    const int insertPos = std::clamp(
-        m_core.m_player->playNextInsertIndex() >= 0
-            ? m_core.m_player->playNextInsertIndex()
-            : (m_core.m_player->queueIndex() >= 0 ? m_core.m_player->queueIndex() + 1
-                                                  : static_cast<int>(m_core.m_player->queue().size())),
-        0, static_cast<int>(m_core.m_player->queue().size()));
-    QJsonArray addedIds;
-    if (ephemeralArg.toBool() && m_core.m_queueSession) {
-        addedIds = QJsonArray::fromStringList(m_core.m_queueSession->enqueueEphemeral(tracks, true, effectiveActor));
-    } else {
-        m_core.m_player->playTracksNext(tracks, effectiveActor);
-        const auto &q = m_core.m_player->queue();
-        for (int i = insertPos; i < std::min<int>(insertPos + static_cast<int>(tracks.size()), static_cast<int>(q.size())); ++i) {
-            addedIds.append(q.at(i).queueOccurrenceId);
+    const bool ephemeral = ephemeralArg.toBool();
+    const auto commitPlayNext = [this, ephemeral, effectiveActor](QVector<Track> tracks) -> QJsonObject {
+        m_core.hydrateExtensionTracks(tracks);
+        if (m_core.m_selectedHistory && !std::ranges::all_of(tracks, &AppCore::isAdmittedCoreTrack)) {
+            return makeError(QStringLiteral("A requested track cannot be queued"), QStringLiteral("invalid-request"));
         }
-    }
-    m_core.scheduleExtensionQueueBackfill();
-    return {
-        {QStringLiteral("status"), m_core.ipcStatus()},
-        {QStringLiteral("revision"), static_cast<qint64>(m_core.m_player->queueRevision())},
-        {QStringLiteral("added"), static_cast<int>(ephemeralArg.toBool() ? addedIds.size() : tracks.size())},
-        {QStringLiteral("occurrence_ids"), addedIds},
-        {QStringLiteral("play_next_insert_index"), m_core.m_player->playNextInsertIndex()},
-        {QStringLiteral("undo_depth"), m_core.m_player->undoDepthForActor(effectiveActor)},
+        const int beforeSize = static_cast<int>(m_core.m_player->queue().size());
+        const int queueIdx = m_core.m_player->queueIndex();
+        const int playNextIdx = m_core.m_player->playNextInsertIndex();
+        const int insertPos = (queueIdx < 0 || beforeSize == 0)
+            ? beforeSize
+            : std::clamp(playNextIdx > queueIdx && playNextIdx <= beforeSize ? playNextIdx : queueIdx + 1,
+                         0, beforeSize);
+        QJsonArray addedIds;
+        if (ephemeral && m_core.m_queueSession) {
+            addedIds = QJsonArray::fromStringList(m_core.m_queueSession->enqueueEphemeral(tracks, true, effectiveActor));
+        } else {
+            m_core.m_player->playTracksNext(tracks, effectiveActor);
+            const auto &q = m_core.m_player->queue();
+            const int actuallyAdded = std::max(0, static_cast<int>(q.size()) - beforeSize);
+            for (int i = insertPos; i < std::min<int>(insertPos + actuallyAdded, static_cast<int>(q.size())); ++i) {
+                addedIds.append(q.at(i).queueOccurrenceId);
+            }
+        }
+        m_core.scheduleExtensionQueueBackfill();
+        return {
+            {QStringLiteral("status"), m_core.ipcStatus()},
+            {QStringLiteral("revision"), static_cast<qint64>(m_core.m_player->queueRevision())},
+            {QStringLiteral("added"), static_cast<int>(addedIds.size())},
+            {QStringLiteral("occurrence_ids"), addedIds},
+            {QStringLiteral("play_next_insert_index"), m_core.m_player->playNextInsertIndex()},
+            {QStringLiteral("undo_depth"), m_core.m_player->undoDepthForActor(effectiveActor)},
+        };
     };
+
+    if (!m_core.m_selectedHistory) {
+        QVector<Track> tracks;
+        QString err;
+        if (!parseTracksOrPathsArg(args, tracks, err)) return makeError(err);
+        if (tracks.isEmpty()) return makeError(QStringLiteral("No tracks supplied"));
+        return commitPlayNext(std::move(tracks));
+    }
+
+    if (args.contains(QStringLiteral("tracks")) && args.contains(QStringLiteral("paths"))) {
+        return makeError(QStringLiteral("Supply either tracks or paths"));
+    }
+
+    struct RawTrackOverrides {
+        QString title;
+        QString artist;
+        QString album;
+        std::optional<qint64> durationMs;
+        QString occurrenceId;
+        QString extensionConnectionId;
+    };
+    const auto applyTrackOverrides = [](Track base, const RawTrackOverrides &ov) {
+        if (!ov.title.isEmpty()) base.title = ov.title;
+        if (!ov.artist.isEmpty()) base.artistName = ov.artist;
+        if (!ov.album.isEmpty()) base.albumTitle = ov.album;
+        if (ov.durationMs) base.durationMs = *ov.durationMs;
+        if (!ov.occurrenceId.isEmpty()) base.queueOccurrenceId = ov.occurrenceId;
+        if (!ov.extensionConnectionId.isEmpty()) base.extensionConnectionId = ov.extensionConnectionId;
+        return base;
+    };
+
+    const auto sources = m_core.radioSources();
+    QVector<std::optional<Track>> resolved;
+    QHash<qsizetype, RawTrackOverrides> overridesBySlot;
+    QStringList unmanagedPaths;
+    QHash<QString, QVector<qsizetype>> unmanagedSlots;
+
+    if (args.contains(QStringLiteral("tracks")) && args.value(QStringLiteral("tracks")).isArray()) {
+        for (const auto &item : args.value(QStringLiteral("tracks")).toArray()) {
+            if (!item.isObject()) return makeError(QStringLiteral("Each track entry must be an object"));
+            const QJsonObject tObj = item.toObject();
+            const QString path = tObj.value(QStringLiteral("path")).toString();
+            if (path.isEmpty()) return makeError(QStringLiteral("Track entry requires a non-empty \"path\""));
+            RawTrackOverrides ov;
+            ov.title = tObj.value(QStringLiteral("title")).toString();
+            ov.artist = tObj.value(QStringLiteral("artist")).toString();
+            ov.album = tObj.value(QStringLiteral("album")).toString();
+            if (tObj.contains(QStringLiteral("duration_ms"))) {
+                ov.durationMs = static_cast<qint64>(tObj.value(QStringLiteral("duration_ms")).toDouble(0));
+            }
+            ov.occurrenceId = tObj.value(QStringLiteral("occurrence_id")).toString();
+            ov.extensionConnectionId = tObj.value(QStringLiteral("extension_connection_id")).toString();
+
+            if (isExtensionMedia(path)) {
+                if (!MediaRef::fromUri(path)) {
+                    return makeError(QStringLiteral("A requested queue file is unavailable"));
+                }
+                Track t;
+                t.path = path;
+                t.title = ov.title.isEmpty() ? QFileInfo(path).completeBaseName() : ov.title;
+                t.artistName = ov.artist;
+                t.albumTitle = ov.album;
+                t.durationMs = ov.durationMs.value_or(0);
+                t.queueOccurrenceId = ov.occurrenceId;
+                t.extensionConnectionId = ov.extensionConnectionId;
+                resolved.push_back(std::move(t));
+                continue;
+            }
+            if (path.contains(QChar::Null) || TrackJson::publicPath(path) != path
+                || !QFileInfo(path).isFile() || !QFileInfo(path).isReadable()) {
+                return makeError(QStringLiteral("A requested queue file is unavailable"));
+            }
+            Track known = m_core.ipcPathTrack(sources, path);
+            if (!known.path.isEmpty()) {
+                resolved.push_back(applyTrackOverrides(std::move(known), ov));
+            } else {
+                const qsizetype slot = resolved.size();
+                resolved.push_back(std::nullopt);
+                overridesBySlot.insert(slot, std::move(ov));
+                auto &slotIndices = unmanagedSlots[path];
+                if (slotIndices.isEmpty()) unmanagedPaths.push_back(path);
+                slotIndices.push_back(slot);
+            }
+        }
+    } else if (args.contains(QStringLiteral("paths")) && args.value(QStringLiteral("paths")).isArray()) {
+        for (const auto &item : args.value(QStringLiteral("paths")).toArray()) {
+            const QString p = item.toString();
+            if (p.isEmpty() || p.contains(QChar::Null)) {
+                return makeError(QStringLiteral("A requested queue file is unavailable"));
+            }
+            if (isExtensionMedia(p)) {
+                if (!MediaRef::fromUri(p)) {
+                    return makeError(QStringLiteral("A requested queue file is unavailable"));
+                }
+                Track t;
+                t.path = p;
+                resolved.push_back(std::move(t));
+                continue;
+            }
+            if (TrackJson::publicPath(p) != p || !QFileInfo(p).isFile() || !QFileInfo(p).isReadable()) {
+                return makeError(QStringLiteral("A requested queue file is unavailable"));
+            }
+            Track known = m_core.ipcPathTrack(sources, p);
+            if (!known.path.isEmpty()) {
+                resolved.push_back(std::move(known));
+            } else {
+                const qsizetype slot = resolved.size();
+                resolved.push_back(std::nullopt);
+                auto &slotIndices = unmanagedSlots[p];
+                if (slotIndices.isEmpty()) unmanagedPaths.push_back(p);
+                slotIndices.push_back(slot);
+            }
+        }
+    } else {
+        return makeError(QStringLiteral("Expected \"tracks\" or \"paths\" array"));
+    }
+
+    if (resolved.isEmpty()) return makeError(QStringLiteral("No tracks supplied"));
+
+    if (!unmanagedPaths.isEmpty()) {
+        if (!m_core.m_ipc) return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+        auto ipcCancel = std::make_shared<std::atomic_bool>(false);
+        auto deferred = m_core.m_ipc->deferReply([ipcCancel] {
+            ipcCancel->store(true, std::memory_order_release);
+        });
+        if (!deferred) {
+            if (m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+            return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+        }
+        const QStringList requestedUnmanaged = unmanagedPaths;
+        m_core.admitLocalFiles(this, std::move(unmanagedPaths),
+            [this, ipcCancel, deferred = std::move(deferred), commitPlayNext, applyTrackOverrides,
+             resolved = std::move(resolved), overridesBySlot = std::move(overridesBySlot),
+             requestedUnmanaged, unmanagedSlots = std::move(unmanagedSlots)](AppCore::LocalFileAdmissionResult admitted) mutable {
+                if (ipcCancel->load(std::memory_order_acquire)) return;
+                if (m_core.m_shutdownStarted) {
+                    deferred(makeError(QStringLiteral("Runtime is shutting down")));
+                    return;
+                }
+                QString firstError = admitted.error;
+                for (qsizetype k = 0; k < requestedUnmanaged.size(); ++k) {
+                    const bool ok = k < admitted.items.size() && admitted.items[k].track.has_value()
+                        && !admitted.items[k].track->path.isEmpty();
+                    if (!ok) {
+                        if (firstError.isEmpty() && k < admitted.items.size() && !admitted.items[k].error.isEmpty()) {
+                            firstError = admitted.items[k].error;
+                        }
+                        deferred(makeError(LocalFileError::formatPlaybackError(resolved.size(), firstError)));
+                        return;
+                    }
+                    const Track &admittedTrack = *admitted.items[k].track;
+                    for (const qsizetype slot : unmanagedSlots.value(requestedUnmanaged.at(k))) {
+                        if (const auto ovIt = overridesBySlot.constFind(slot); ovIt != overridesBySlot.cend()) {
+                            resolved[slot] = applyTrackOverrides(admittedTrack, ovIt.value());
+                        } else {
+                            resolved[slot] = admittedTrack;
+                        }
+                    }
+                }
+                QVector<Track> merged;
+                merged.reserve(resolved.size());
+                for (auto &slot : resolved) {
+                    if (!slot || slot->path.isEmpty()) {
+                        deferred(makeError(QStringLiteral("A requested queue file is unavailable")));
+                        return;
+                    }
+                    merged.push_back(std::move(*slot));
+                }
+                deferred(commitPlayNext(std::move(merged)));
+            },
+            [ipcCancel] { return ipcCancel->load(std::memory_order_acquire); });
+        return {};
+    }
+
+    QVector<Track> tracks;
+    tracks.reserve(resolved.size());
+    for (auto &slot : resolved) {
+        if (slot && !slot->path.isEmpty()) tracks.push_back(std::move(*slot));
+    }
+    return commitPlayNext(std::move(tracks));
 }
 
 QJsonObject RuntimeIpcV2::handleQueueDeduplicate(const QString &effectiveActor)
@@ -2091,11 +2286,15 @@ QJsonObject RuntimeIpcV2::handlePersonalAnnotation(const QJsonObject &args, bool
     }
     auto send = std::make_shared<IpcServer::Reply>(std::move(reply));
     if (resolve) {
+        const QString resolvedPref = preference ? value.toString(QStringLiteral("clear")) : QString{};
         m_core.m_ratingSyncService->editPersonalAnnotation(recording,
-            preference ? value.toString(QStringLiteral("clear")) : QString{}, value.toInt(-1), std::move(expected),
-            [this, send, recording](QString id, QString error) {
+            resolvedPref, value.toInt(-1), std::move(expected),
+            [this, send, recording, preference, resolvedPref](QString id, QString error) {
                 if (!*send) return;
                 if (!error.isEmpty()) return (*send)(makeError(error, QStringLiteral("annotation-error")));
+                if (preference && m_core.m_player != nullptr) {
+                    m_core.m_player->updateTrackPreference({}, resolvedPref, recording);
+                }
                 publishDomainEvent(QStringLiteral("library"), {QStringLiteral("annotations")});
                 (*send)({{QStringLiteral("recording"), recording}, {QStringLiteral("edit"), id}});
             });

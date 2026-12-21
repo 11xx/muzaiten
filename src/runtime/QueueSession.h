@@ -110,7 +110,7 @@ public:
     std::uint64_t coreSnapshotRefreshCount() const { return m_coreSnapshotRefreshCount; }
     void flushCoreQueue(std::function<void(bool)> done);
     std::function<void(const muzaiten::domain::CoreCommandOutcome *)> beginExtensionEnqueue(bool playNext);
-    void scheduleQueueStateSave(bool immediate = false);
+    void scheduleQueueStateSave(bool immediate = false, int delayMs = 500);
     QJsonObject queueSnapshotObject(const QString &, const QString & = {}) const;
     QJsonObject loadQueueSnapshotsRoot() const;
     void saveQueueSnapshotsRoot(const QJsonObject &);
@@ -190,6 +190,7 @@ private:
     std::uint64_t m_coreSnapshotRefreshCount = 0;
     std::optional<std::vector<std::string>> m_coreSourceRoots;
     std::optional<std::pair<int, int>> m_coreCursor;
+    std::uint64_t m_coreSaveSeq = 0;
     bool m_coreSaveFailed = false;
     QSet<QString> m_knownCoreOccurrences;
     int m_pendingExtensionEnqueues = 0;

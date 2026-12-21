@@ -1152,6 +1152,23 @@ void applyActiveRating(Track &track, const ActiveRating &rating)
     track.effectiveRating0To100 = rating.score ? static_cast<int>(*rating.score) : Rating::unset;
 }
 
+void applyActivePreference(Track &track, const ActivePreference &preference)
+{
+    if (preference.state == PersonalState::Unobserved) {
+        track.hasCorePreference = false;
+        track.corePreference.clear();
+        return;
+    }
+    track.hasCorePreference = true;
+    if (preference.state == PersonalState::Set && preference.value) {
+        track.corePreference = *preference.value == Preference::Like
+            ? QStringLiteral("like")
+            : QStringLiteral("dislike");
+    } else {
+        track.corePreference.clear();
+    }
+}
+
 void applyLocalRating(const CoreStore &core, Track &track, const QString &recording, const std::function<bool()> &cancelled)
 {
     if (recording.isEmpty()) return;

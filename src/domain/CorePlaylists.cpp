@@ -4300,11 +4300,27 @@ void queueCursor(std::int64_t index, std::int64_t next, std::int64_t size)
         fail(CoreErrorCode::Rejected, "Invalid queue cursor");
 }
 
-void checkQueueMedia(const Value &value)
+enum class QueueMediaContext {
+    OccurrenceBody,
+    PrivateHints,
+};
+
+bool isSecretQueueKey(std::string_view field)
+{
+    return field == "token" || field == "access_token" || field == "refresh_token"
+        || field == "credentials" || field == "authorization" || field == "password";
+}
+
+bool containsHttpScheme(std::string_view text)
+{
+    const auto lower = QString::fromUtf8(text.data(), static_cast<qsizetype>(text.size())).toLower();
+    return lower.contains(QStringLiteral("http://")) || lower.contains(QStringLiteral("https://"));
+}
+
+void checkQueueMediaStrict(const Value &value)
 {
     if (const auto *text = get<std::string>(&value)) {
-        const auto lower = QString::fromStdString(*text).toLower();
-        if (lower.contains(QStringLiteral("http://")) || lower.contains(QStringLiteral("https://")))
+        if (containsHttpScheme(*text))
             fail(CoreErrorCode::Rejected, "Stream URLs cannot be saved in queues");
     } else if (const auto *bytes = get<Bytes>(&value)) {
         const QByteArrayView data(reinterpret_cast<const char *>(bytes->data()), static_cast<qsizetype>(bytes->size()));
@@ -4312,18 +4328,114 @@ void checkQueueMedia(const Value &value)
         if (lower.contains("http://") || lower.contains("https://"))
             fail(CoreErrorCode::Rejected, "Stream URLs cannot be saved in queues");
     } else if (const auto *tag = get<Tag>(&value)) {
-        if (tag->item) checkQueueMedia(*tag->item);
+        if (tag->item) checkQueueMediaStrict(*tag->item);
     } else if (const auto *map = get<Value::Map>(&value)) {
         for (const auto &[key, entry] : *map) {
-            checkQueueMedia(key);
-            const auto field = asText(key);
-            if (field == "token" || field == "access_token" || field == "refresh_token"
-                || field == "credentials" || field == "authorization" || field == "password")
+            checkQueueMediaStrict(key);
+            if (isSecretQueueKey(asText(key)))
                 fail(CoreErrorCode::Rejected, "Credentials cannot be saved in queues");
-            checkQueueMedia(entry);
+            checkQueueMediaStrict(entry);
         }
     } else if (const auto *array = get<Value::Array>(&value)) {
-        for (const auto &entry : *array) checkQueueMedia(entry);
+        for (const auto &entry : *array) checkQueueMediaStrict(entry);
+    }
+}
+
+void checkQueueDisplayTextField(const Value &entry)
+{
+    if (get<std::string>(&entry)) return;
+    checkQueueMediaStrict(entry);
+}
+
+void checkQueueLocalPathField(const Value &entry)
+{
+    if (const auto *text = get<std::string>(&entry)) {
+        if (!text->empty() && text->front() == '/') return;
+    }
+    checkQueueMediaStrict(entry);
+}
+
+void checkQueueMedia(const Value &value, QueueMediaContext context)
+{
+    const auto *map = get<Value::Map>(&value);
+    if (!map) {
+        checkQueueMediaStrict(value);
+        return;
+    }
+    for (const auto &[key, entry] : *map) {
+        checkQueueMediaStrict(key);
+        const auto field = asText(key);
+        if (isSecretQueueKey(field))
+            fail(CoreErrorCode::Rejected, "Credentials cannot be saved in queues");
+
+        if (context == QueueMediaContext::OccurrenceBody) {
+            if (field == "display") {
+                if (const auto *displayMap = get<Value::Map>(&entry)) {
+                    for (const auto &[dKey, dEntry] : *displayMap) {
+                        checkQueueMediaStrict(dKey);
+                        const auto dField = asText(dKey);
+                        if (isSecretQueueKey(dField))
+                            fail(CoreErrorCode::Rejected, "Credentials cannot be saved in queues");
+                        if (dField == "title" || dField == "artist" || dField == "album"
+                            || dField == "source_attribution") {
+                            checkQueueDisplayTextField(dEntry);
+                        } else {
+                            checkQueueMediaStrict(dEntry);
+                        }
+                    }
+                    continue;
+                }
+            } else if (field == "extensions") {
+                if (const auto *extMap = get<Value::Map>(&entry)) {
+                    for (const auto &[eKey, eEntry] : *extMap) {
+                        checkQueueMediaStrict(eKey);
+                        const auto eField = asText(eKey);
+                        if (isSecretQueueKey(eField))
+                            fail(CoreErrorCode::Rejected, "Credentials cannot be saved in queues");
+                        if (eField == "org.muzaiten") {
+                            if (const auto *mztMap = get<Value::Map>(&eEntry)) {
+                                for (const auto &[mKey, mEntry] : *mztMap) {
+                                    checkQueueMediaStrict(mKey);
+                                    const auto mField = asText(mKey);
+                                    if (isSecretQueueKey(mField))
+                                        fail(CoreErrorCode::Rejected, "Credentials cannot be saved in queues");
+                                    if (mField == "queue") {
+                                        if (const auto *qMap = get<Value::Map>(&mEntry)) {
+                                            for (const auto &[qKey, qEntry] : *qMap) {
+                                                checkQueueMediaStrict(qKey);
+                                                const auto qField = asText(qKey);
+                                                if (isSecretQueueKey(qField))
+                                                    fail(CoreErrorCode::Rejected, "Credentials cannot be saved in queues");
+                                                if (qField == "albumArtistName") {
+                                                    checkQueueDisplayTextField(qEntry);
+                                                } else {
+                                                    checkQueueMediaStrict(qEntry);
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                    checkQueueMediaStrict(mEntry);
+                                }
+                                continue;
+                            }
+                        }
+                        checkQueueMediaStrict(eEntry);
+                    }
+                    continue;
+                }
+            }
+            checkQueueMediaStrict(entry);
+        } else {
+            if (field == "source_attribution" || field == "supplied_title"
+                || field == "supplied_artist" || field == "supplied_album") {
+                checkQueueDisplayTextField(entry);
+            } else if (field == "local_hint" || field == "parentDir") {
+                checkQueueLocalPathField(entry);
+            } else {
+                checkQueueMediaStrict(entry);
+            }
+        }
     }
 }
 
@@ -4336,7 +4448,7 @@ Bytes saveQueueHints(const Database &db, RowId occurrenceRid, ByteView hints)
     const auto decoded = decodeRecord(hints);
     if (!get<Value::Map>(&decoded))
         fail(CoreErrorCode::Rejected, "Invalid queue occurrence hints");
-    checkQueueMedia(decoded);
+    checkQueueMedia(decoded, QueueMediaContext::PrivateHints);
     auto encoded = encodeRecord(decoded);
     if (encoded.size() > 64 * 1024)
         fail(CoreErrorCode::ResourceRefused, "Queue occurrence hints exceed the record limit");
@@ -4423,7 +4535,7 @@ void storeQueue(const Database &db, std::string_view role, const QueueMetadata &
             occurrence = TypeId::mint("occurrence").format();
         }
         const auto value = checkedOccurrence(input.value, occurrence);
-        checkQueueMedia(value);
+        checkQueueMedia(value, QueueMediaContext::OccurrenceBody);
         const auto occRid = holdIdentity(db, occurrence);
         saveOccurrence(db, row, occRid, value);
         (void)saveQueueHints(db, occRid, input.privateHints);
@@ -4537,7 +4649,7 @@ void appendCurrentQueue(const Database &db, const AppendQueueOccurrences &edit, 
         if (occurrence.empty() || seen.contains(occurrence) || all.contains(occurrence) || identityRow(db, occurrence))
             occurrence = TypeId::mint("occurrence").format();
         auto value = checkedOccurrence(input.value, occurrence);
-        checkQueueMedia(value);
+        checkQueueMedia(value, QueueMediaContext::OccurrenceBody);
         bool boundPublicListing = false;
         if (const auto bound = textMember(value, "bound_to"); !bound.empty() && prefix(bound) == "listing") {
             if (!listingOwnedBy(db, edit.extension, edit.connection, bound, edit.allowedServices))

@@ -480,16 +480,69 @@ QJsonObject AppCore::ipcRuntimeInfo() const
     };
 }
 
+QHash<QString, QString> AppCore::corePreferencesForTracks(const QVector<Track> &tracks, int offset, int end) const
+{
+    using namespace muzaiten::domain;
+    QHash<QString, QString> out;
+    if (!m_selectedHistory || tracks.isEmpty()) return out;
+    const int beginIdx = std::clamp(offset, 0, static_cast<int>(tracks.size()));
+    const int endIdx = end < 0
+        ? static_cast<int>(tracks.size())
+        : std::clamp(end, beginIdx, static_cast<int>(tracks.size()));
+    if (beginIdx >= endIdx) return out;
+
+    std::vector<std::string> subjects;
+    QHash<QString, QStringList> subjectPaths;
+    for (int i = beginIdx; i < endIdx; ++i) {
+        const Track &track = tracks.at(i);
+        if (track.hasCorePreference || track.path.isEmpty() || !track.localCatalogue) continue;
+        const QString subj = !track.localCatalogue->canonicalRecording.isEmpty()
+            ? track.localCatalogue->canonicalRecording
+            : track.localCatalogue->recording;
+        if (subj.isEmpty()) continue;
+        auto &paths = subjectPaths[subj];
+        if (paths.isEmpty()) subjects.push_back(subj.toStdString());
+        paths.push_back(track.path);
+    }
+    if (subjects.empty()) return out;
+
+    const auto core = CoreStore::open(m_selectedHistory->corePath());
+    if (!core) return out;
+    const auto install = core->installation();
+    if (!install || install->listener.empty()) return out;
+    const auto prefs = core->activePreferences(install->listener, subjects);
+    if (!prefs || prefs->size() != subjects.size()) return out;
+
+    for (std::size_t s = 0; s < subjects.size(); ++s) {
+        const auto &pref = prefs->at(s);
+        if (pref.state == PersonalState::Unobserved) continue;
+        QString value = QStringLiteral("clear");
+        if (pref.state == PersonalState::Set && pref.value) {
+            value = *pref.value == Preference::Like
+                ? QStringLiteral("like")
+                : QStringLiteral("dislike");
+        }
+        const QString key = QString::fromStdString(subjects[s]);
+        for (const QString &path : subjectPaths.value(key)) {
+            out.insert(path, value);
+        }
+    }
+    return out;
+}
+
 QJsonArray AppCore::ipcQueueArray() const
 {
     QJsonArray tracks;
     if (!m_player) return tracks;
+    const auto &queue = m_player->queue();
+    const QHash<QString, QString> prefs = corePreferencesForTracks(queue);
     RuntimeIpcV2::TrackJsonContext ctx;
     ctx.radioPickPaths = &m_radioPickPaths;
+    ctx.preferences = prefs.isEmpty() ? nullptr : &prefs;
     ctx.generatedOccurrenceIds = m_queueSession ? &m_queueSession->generatedOccurrenceIds() : nullptr;
     ctx.core = this;
-    for (int i = 0; i < m_player->queue().size(); ++i) {
-        const auto &track = m_player->queue().at(i);
+    for (int i = 0; i < queue.size(); ++i) {
+        const auto &track = queue.at(i);
         auto json = trackJson(track, i, &ctx);
         if (m_runtimeIpcV2) {
             m_runtimeIpcV2->addTrackNavigation(json, track);
@@ -548,8 +601,10 @@ QJsonArray AppCore::ipcQueueSlice(const QJsonObject &args, bool defaultSliced, Q
         return tracks;
     }
     const auto &queue = m_player->queue();
+    const QHash<QString, QString> prefs = corePreferencesForTracks(queue, offset, end);
     RuntimeIpcV2::TrackJsonContext ctx;
     ctx.radioPickPaths = &m_radioPickPaths;
+    ctx.preferences = prefs.isEmpty() ? nullptr : &prefs;
     ctx.generatedOccurrenceIds = m_queueSession ? &m_queueSession->generatedOccurrenceIds() : nullptr;
     ctx.core = this;
     for (int i = offset; i < end; ++i) {
@@ -910,9 +965,45 @@ QJsonObject AppCore::ipcStatus() const
                 setNonEmpty(trackObj, QStringLiteral("recording_id"), recId);
                 setNonEmpty(trackObj, QStringLiteral("release_id"), cur.localCatalogue->release);
             }
-            if (cur.extensionLikeStatus == QLatin1String("like")
-                || cur.extensionLikeStatus == QLatin1String("dislike")) {
-                trackObj.insert(QStringLiteral("preference"), cur.extensionLikeStatus);
+            QString curPreference;
+            if (cur.hasCorePreference) {
+                if (cur.corePreference == QLatin1String("like")
+                    || cur.corePreference == QLatin1String("dislike")) {
+                    curPreference = cur.corePreference;
+                }
+            } else {
+                bool coreResolved = false;
+                if (m_selectedHistory && cur.localCatalogue) {
+                    const QString subj = !cur.localCatalogue->canonicalRecording.isEmpty()
+                        ? cur.localCatalogue->canonicalRecording
+                        : cur.localCatalogue->recording;
+                    if (!subj.isEmpty()) {
+                        if (const auto core = muzaiten::domain::CoreStore::open(m_selectedHistory->corePath())) {
+                            if (const auto install = core->installation(); install && !install->listener.empty()) {
+                                if (const auto pref = core->preferenceView(install->listener, subj.toStdString())) {
+                                    if (pref->state != muzaiten::domain::PersonalState::Unobserved) {
+                                        coreResolved = true;
+                                        if (pref->state == muzaiten::domain::PersonalState::Set && pref->value) {
+                                            curPreference = *pref->value == muzaiten::domain::Preference::Like
+                                                ? QStringLiteral("like")
+                                                : QStringLiteral("dislike");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!coreResolved
+                    && (cur.extensionLikeStatus == QLatin1String("like")
+                        || cur.extensionLikeStatus == QLatin1String("dislike"))) {
+                    curPreference = cur.extensionLikeStatus;
+                }
+            }
+            if (!curPreference.isEmpty()) {
+                trackObj.insert(QStringLiteral("preference"), curPreference);
+            } else {
+                trackObj.remove(QStringLiteral("preference"));
             }
             if (m_runtimeIpcV2) m_runtimeIpcV2->addTrackNavigation(trackObj, cur);
             status.insert(QStringLiteral("track"), trackObj);
@@ -1915,36 +2006,258 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
             return error(QStringLiteral("ephemeral must be a boolean"), QStringLiteral("invalid-request"));
         }
         const bool ephemeral = command == QLatin1String("queue-append") && ephemeralArg.toBool();
-        QVector<Track> tracks;
-        if (const QString err = parseTracksArg(args, tracks, true); !err.isEmpty()) return error(err);
-        if (tracks.isEmpty()) return error(QStringLiteral("No tracks supplied"));
-        hydrateExtensionTracks(tracks);
-        const int beforeSize = static_cast<int>(m_player->queue().size());
-        int dest = beforeSize;
-        QStringList ephemeralIds;
-        if (ephemeral && m_queueSession) {
-            ephemeralIds = m_queueSession->enqueueEphemeral(tracks, false, effectiveActor);
-        } else if (command == QLatin1String("queue-insert")) {
-            if (const auto refusal = queueDestination(dest, {}); !refusal.isEmpty()) return refusal;
-            m_player->insertTracksAt(dest, tracks, effectiveActor);
+        if (command == QLatin1String("queue-insert")) {
+            int precheckDest = static_cast<int>(m_player->queue().size());
+            if (const auto refusal = queueDestination(precheckDest, {}); !refusal.isEmpty()) return refusal;
         } else {
-            dest = appendIntendedTracks(tracks, effectiveActor);
-        }
-        scheduleExtensionQueueBackfill();
-        QJsonArray addedIds = QJsonArray::fromStringList(ephemeralIds);
-        const auto &q = m_player->queue();
-        if (!ephemeral) {
-            for (int i = dest; i < std::min<int>(dest + static_cast<int>(tracks.size()), static_cast<int>(q.size())); ++i) {
-                addedIds.append(q.at(i).queueOccurrenceId);
+            const auto revision = args.value(QStringLiteral("expected_queue_revision"));
+            if (!queuePrecondition(args).isEmpty()
+                || (!revision.isUndefined()
+                    && revision.toInteger(-1) != static_cast<qint64>(m_player->queueRevision()))) {
+                return error(QStringLiteral("The queue changed before the edit"), QStringLiteral("stale-precondition"));
             }
         }
-        return {
-            {QStringLiteral("status"), ipcStatus()},
-            {QStringLiteral("revision"), static_cast<qint64>(m_player->queueRevision())},
-            {QStringLiteral("added"), static_cast<int>(ephemeral ? addedIds.size() : tracks.size())},
-            {QStringLiteral("occurrence_ids"), addedIds},
-            {QStringLiteral("undo_depth"), m_player->undoDepthForActor(effectiveActor)},
+        if (args.contains(QStringLiteral("tracks")) && args.contains(QStringLiteral("paths"))) {
+            return error(QStringLiteral("Supply either tracks or paths"));
+        }
+
+        struct RawTrackOverrides {
+            QString title;
+            QString artist;
+            QString album;
+            std::optional<qint64> durationMs;
+            QString occurrenceId;
+            QString extensionConnectionId;
         };
+        const auto applyTrackOverrides = [](Track base, const RawTrackOverrides &ov) {
+            if (!ov.title.isEmpty()) base.title = ov.title;
+            if (!ov.artist.isEmpty()) base.artistName = ov.artist;
+            if (!ov.album.isEmpty()) base.albumTitle = ov.album;
+            if (ov.durationMs) base.durationMs = *ov.durationMs;
+            if (!ov.occurrenceId.isEmpty()) base.queueOccurrenceId = ov.occurrenceId;
+            if (!ov.extensionConnectionId.isEmpty()) base.extensionConnectionId = ov.extensionConnectionId;
+            return base;
+        };
+
+        QVector<std::optional<Track>> resolved;
+        QHash<qsizetype, RawTrackOverrides> overridesBySlot;
+        QStringList unmanagedPaths;
+        QHash<QString, QVector<qsizetype>> unmanagedSlots;
+
+        if (args.contains(QStringLiteral("tracks")) && args.value(QStringLiteral("tracks")).isArray()) {
+            const auto sources = m_selectedHistory ? std::optional<RadioSources>(radioSources()) : std::nullopt;
+            for (const auto &item : args.value(QStringLiteral("tracks")).toArray()) {
+                if (!item.isObject()) return error(QStringLiteral("Each track entry must be an object"));
+                const QJsonObject tObj = item.toObject();
+                const QString path = tObj.value(QStringLiteral("path")).toString();
+                if (path.isEmpty()) return error(QStringLiteral("Track entry requires a non-empty \"path\""));
+                RawTrackOverrides ov;
+                ov.title = tObj.value(QStringLiteral("title")).toString();
+                ov.artist = tObj.value(QStringLiteral("artist")).toString();
+                ov.album = tObj.value(QStringLiteral("album")).toString();
+                if (tObj.contains(QStringLiteral("duration_ms"))) {
+                    ov.durationMs = static_cast<qint64>(tObj.value(QStringLiteral("duration_ms")).toDouble(180000));
+                }
+                ov.occurrenceId = tObj.value(QStringLiteral("occurrence_id")).toString();
+                ov.extensionConnectionId = tObj.value(QStringLiteral("extension_connection_id")).toString();
+
+                if (m_selectedHistory && !isExtensionMedia(path)) {
+                    if (path.contains(QChar::Null) || TrackJson::publicPath(path) != path
+                        || !QFileInfo(path).isFile() || !QFileInfo(path).isReadable()) {
+                        return error(QStringLiteral("A requested queue file is unavailable"));
+                    }
+                    Track known = ipcPathTrack(*sources, path);
+                    if (!known.path.isEmpty()) {
+                        resolved.push_back(applyTrackOverrides(std::move(known), ov));
+                    } else {
+                        const qsizetype slot = resolved.size();
+                        resolved.push_back(std::nullopt);
+                        overridesBySlot.insert(slot, std::move(ov));
+                        auto &slotIndices = unmanagedSlots[path];
+                        if (slotIndices.isEmpty()) unmanagedPaths.push_back(path);
+                        slotIndices.push_back(slot);
+                    }
+                } else {
+                    if (isExtensionMedia(path) && !MediaRef::fromUri(path)) {
+                        return error(QStringLiteral("A requested queue file is unavailable"));
+                    }
+                    Track t;
+                    t.path = path;
+                    t.title = ov.title.isEmpty() ? QFileInfo(path).completeBaseName() : ov.title;
+                    t.artistName = ov.artist;
+                    t.albumTitle = ov.album;
+                    t.durationMs = ov.durationMs.value_or(180000);
+                    t.queueOccurrenceId = ov.occurrenceId;
+                    t.extensionConnectionId = ov.extensionConnectionId;
+                    resolved.push_back(std::move(t));
+                }
+            }
+        } else if (args.contains(QStringLiteral("paths")) && args.value(QStringLiteral("paths")).isArray()) {
+            const auto sources = radioSources();
+            for (const auto &item : args.value(QStringLiteral("paths")).toArray()) {
+                const QString p = item.toString();
+                if (p.isEmpty() || p.contains(QChar::Null)) {
+                    return error(QStringLiteral("A requested queue file is unavailable"));
+                }
+                if (isExtensionMedia(p)) {
+                    if (!MediaRef::fromUri(p)) {
+                        return error(QStringLiteral("A requested queue file is unavailable"));
+                    }
+                    Track t;
+                    t.path = p;
+                    resolved.push_back(std::move(t));
+                    continue;
+                }
+                if (TrackJson::publicPath(p) != p || !QFileInfo(p).isFile() || !QFileInfo(p).isReadable()) {
+                    return error(QStringLiteral("A requested queue file is unavailable"));
+                }
+                Track t = ipcPathTrack(sources, p);
+                if (!t.path.isEmpty()) {
+                    resolved.push_back(std::move(t));
+                } else if (m_selectedHistory) {
+                    const qsizetype slot = resolved.size();
+                    resolved.push_back(std::nullopt);
+                    auto &slotIndices = unmanagedSlots[p];
+                    if (slotIndices.isEmpty()) unmanagedPaths.push_back(p);
+                    slotIndices.push_back(slot);
+                } else {
+                    return error(QStringLiteral("A requested queue file is unavailable"));
+                }
+            }
+        } else {
+            return error(QStringLiteral("Expected \"tracks\" or \"paths\" array"));
+        }
+
+        if (resolved.isEmpty()) return error(QStringLiteral("No tracks supplied"));
+
+        const auto commitQueueAdd = [this, command, args, ephemeral, effectiveActor, error](QVector<Track> tracks) -> QJsonObject {
+            hydrateExtensionTracks(tracks);
+            if (m_selectedHistory && !std::ranges::all_of(tracks, admittedCoreTrack)) {
+                return error(QStringLiteral("A requested track cannot be queued"), QStringLiteral("invalid-request"));
+            }
+            const int beforeSize = static_cast<int>(m_player->queue().size());
+            int dest = beforeSize;
+            QStringList ephemeralIds;
+            if (ephemeral && m_queueSession) {
+                ephemeralIds = m_queueSession->enqueueEphemeral(tracks, false, effectiveActor);
+            } else if (command == QLatin1String("queue-insert")) {
+                const auto revision = args.value(QStringLiteral("expected_queue_revision"));
+                if (!queuePrecondition(args).isEmpty()
+                    || (!revision.isUndefined()
+                        && revision.toInteger(-1) != static_cast<qint64>(m_player->queueRevision()))) {
+                    return error(QStringLiteral("The queue changed before the edit"), QStringLiteral("stale-precondition"));
+                }
+                const auto position = args.value(QStringLiteral("destination"));
+                const auto start = args.value(QStringLiteral("before_start"));
+                const auto after = args.value(QStringLiteral("after_occurrence"));
+                if ((!start.isUndefined() && !start.isBool()) || (start.toBool() && !after.isUndefined())) {
+                    return error(QStringLiteral("Invalid queue anchor"), QStringLiteral("invalid-request"));
+                }
+                if (start.toBool()) {
+                    dest = 0;
+                } else if (!after.isUndefined()) {
+                    const int index = m_player->indexOfOccurrence(after.toString());
+                    if (index < 0) {
+                        return error(QStringLiteral("Queue anchor occurrence was not found"), QStringLiteral("anchor-missing"));
+                    }
+                    dest = index + 1;
+                } else {
+                    dest = position.toInt(position.isUndefined() ? dest : -1);
+                }
+                if (dest < 0 || dest > m_player->queue().size()
+                    || (!position.isUndefined() && position.toInt(-1) != dest)) {
+                    return error(QStringLiteral("Queue destination is invalid or changed"), QStringLiteral("invalid_destination"));
+                }
+                m_player->insertTracksAt(dest, tracks, effectiveActor);
+            } else {
+                const auto revision = args.value(QStringLiteral("expected_queue_revision"));
+                if (!queuePrecondition(args).isEmpty()
+                    || (!revision.isUndefined()
+                        && revision.toInteger(-1) != static_cast<qint64>(m_player->queueRevision()))) {
+                    return error(QStringLiteral("The queue changed before the edit"), QStringLiteral("stale-precondition"));
+                }
+                dest = appendIntendedTracks(tracks, effectiveActor);
+            }
+            scheduleExtensionQueueBackfill();
+            QJsonArray addedIds = QJsonArray::fromStringList(ephemeralIds);
+            const auto &q = m_player->queue();
+            if (!ephemeral) {
+                const int actuallyAdded = std::max(0, static_cast<int>(q.size()) - beforeSize);
+                for (int i = dest; i < std::min<int>(dest + actuallyAdded, static_cast<int>(q.size())); ++i) {
+                    addedIds.append(q.at(i).queueOccurrenceId);
+                }
+            }
+            return {
+                {QStringLiteral("status"), ipcStatus()},
+                {QStringLiteral("revision"), static_cast<qint64>(m_player->queueRevision())},
+                {QStringLiteral("added"), static_cast<int>(addedIds.size())},
+                {QStringLiteral("occurrence_ids"), addedIds},
+                {QStringLiteral("undo_depth"), m_player->undoDepthForActor(effectiveActor)},
+            };
+        };
+
+        if (!unmanagedPaths.isEmpty()) {
+            if (!m_ipc) return error(QStringLiteral("Deferred IPC reply is unavailable"));
+            auto ipcCancel = std::make_shared<std::atomic_bool>(false);
+            auto deferred = m_ipc->deferReply([ipcCancel] {
+                ipcCancel->store(true, std::memory_order_release);
+            });
+            if (!deferred) {
+                if (m_ipc->isCurrentCallDeferralRefused()) return {};
+                return error(QStringLiteral("Deferred IPC reply is unavailable"));
+            }
+            const QStringList requestedUnmanaged = unmanagedPaths;
+            admitLocalFiles(this, std::move(unmanagedPaths),
+                [this, ipcCancel, deferred = std::move(deferred), error, commitQueueAdd,
+                 applyTrackOverrides, resolved = std::move(resolved),
+                 overridesBySlot = std::move(overridesBySlot),
+                 requestedUnmanaged, unmanagedSlots = std::move(unmanagedSlots)](LocalFileAdmissionResult admitted) mutable {
+                    if (ipcCancel->load(std::memory_order_acquire)) return;
+                    if (m_shutdownStarted) {
+                        deferred(error(QStringLiteral("Runtime is shutting down")));
+                        return;
+                    }
+                    QString firstError = admitted.error;
+                    for (qsizetype k = 0; k < requestedUnmanaged.size(); ++k) {
+                        const bool ok = k < admitted.items.size() && admitted.items[k].track.has_value()
+                            && !admitted.items[k].track->path.isEmpty();
+                        if (!ok) {
+                            if (firstError.isEmpty() && k < admitted.items.size() && !admitted.items[k].error.isEmpty()) {
+                                firstError = admitted.items[k].error;
+                            }
+                            deferred(error(LocalFileError::formatPlaybackError(resolved.size(), firstError)));
+                            return;
+                        }
+                        const Track &admittedTrack = *admitted.items[k].track;
+                        for (const qsizetype slot : unmanagedSlots.value(requestedUnmanaged.at(k))) {
+                            if (const auto ovIt = overridesBySlot.constFind(slot); ovIt != overridesBySlot.cend()) {
+                                resolved[slot] = applyTrackOverrides(admittedTrack, ovIt.value());
+                            } else {
+                                resolved[slot] = admittedTrack;
+                            }
+                        }
+                    }
+                    QVector<Track> merged;
+                    merged.reserve(resolved.size());
+                    for (auto &slot : resolved) {
+                        if (!slot || slot->path.isEmpty()) {
+                            deferred(error(QStringLiteral("A requested queue file is unavailable")));
+                            return;
+                        }
+                        merged.push_back(std::move(*slot));
+                    }
+                    deferred(commitQueueAdd(std::move(merged)));
+                },
+                [ipcCancel] { return ipcCancel->load(std::memory_order_acquire); });
+            return {};
+        }
+
+        QVector<Track> tracks;
+        tracks.reserve(resolved.size());
+        for (auto &slot : resolved) {
+            if (slot && !slot->path.isEmpty()) tracks.push_back(std::move(*slot));
+        }
+        return commitQueueAdd(std::move(tracks));
     }
     if (command == QLatin1String("queue-move") || command == QLatin1String("queue-remove")) {
         QVector<int> rows;

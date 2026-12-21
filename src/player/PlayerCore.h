@@ -294,12 +294,16 @@ public:
     void collapsePlayNext();
     void patchTracksFromMetadata(const QVector<Track> &tracks);
     bool mergeExtensionTrackMetadata(const QVector<Track> &updates, bool fresherLive = true);
+    bool patchHydratedExtensionQueueRows(const QVector<Track> &hydrated);
     bool updateExtensionArtwork(const ExtensionTrackOwnerKey &owner, const ExtensionArtworkUpdate &update);
     void markTracksMissing(const QStringList &paths);
     void markTracksPresent(const QStringList &paths);
     void updateTrackRating(const QString &path, int rating0To100, bool hasUserRating,
                            bool useFileFallback = true, const QString &recordingSubject = {},
                            const std::optional<ExtensionTrackOwnerKey> &ownerKey = std::nullopt);
+    void updateTrackPreference(const QString &path, const QString &preference,
+                               const QString &recordingSubject = {},
+                               const std::optional<ExtensionTrackOwnerKey> &ownerKey = std::nullopt);
     // After a tag write the file rating equals the user rating; patch all three
     // rating fields. Returns true when the current track was affected.
     bool applyRatingSync(const QString &path, int effectiveRating0To100);

@@ -1162,6 +1162,22 @@ QVector<Track> hydrateQueueTracks(CoreStore &core, LegacySource::PlaybackWitness
                     if (rating && !rating->empty()) applyRating(subject, rating->front());
                 }
             }
+            const auto applyPreference = [&](const std::string &subject, const ActivePreference &pref) {
+                const auto indices = subjectTracks.value(QString::fromStdString(subject));
+                for (const qsizetype idx : indices) {
+                    LocalCatalogue::applyActivePreference(tracks[idx], pref);
+                }
+            };
+            const auto prefs = core.activePreferences(installation->listener, subjects);
+            if (prefs && prefs->size() == subjects.size()) {
+                for (std::size_t i = 0; i < subjects.size(); ++i) applyPreference(subjects[i], (*prefs)[i]);
+            } else {
+                for (const auto &subject : subjects) {
+                    const std::array single{subject};
+                    const auto pref = core.activePreferences(installation->listener, single);
+                    if (pref && !pref->empty()) applyPreference(subject, pref->front());
+                }
+            }
         }
     }
     if (timing) StartupTiming::mark("queue_ratings_read");
@@ -1774,18 +1790,26 @@ bool QueueSession::submitCore(muzaiten::domain::CoreCommand command, bool curren
 {
     const auto *queue = std::get_if<QueueCommand>(&command.body);
     const bool replacesCurrent = current && queue && std::holds_alternative<ReplaceCurrentQueue>(queue->body);
-    const auto report = [this, current](const CoreError &error) {
+    const std::uint64_t seq = current ? ++m_coreSaveSeq : 0;
+    const auto report = [this, current, seq](const CoreError &error) {
         if (current) {
-            m_savedStructureFingerprint.clear();
-            m_coreSaveFailed = true;
+            qWarning("QueueSession: Core queue save failed (code=%d): %s",
+                     static_cast<int>(error.code), error.detail.c_str());
+            if (seq == m_coreSaveSeq) {
+                m_savedStructureFingerprint.clear();
+                m_coreCursor.reset();
+                m_coreSaveFailed = true;
+            }
         }
         emit failed(QString::fromStdString(error.detail));
-        if (current && error.code == CoreErrorCode::Busy) scheduleQueueStateSave();
+        if (current && error.code == CoreErrorCode::Busy && seq == m_coreSaveSeq) scheduleQueueStateSave();
     };
-    const auto admitted = m_core->submit(this, std::move(command), [this, report, current, replacesCurrent](auto result) {
+    const auto admitted = m_core->submit(this, std::move(command), [this, report, current, replacesCurrent, seq](auto result) {
         if (!result) report(result.error());
         else if (current) {
-            m_coreSaveFailed = false;
+            if (seq == m_coreSaveSeq) {
+                m_coreSaveFailed = false;
+            }
             if (replacesCurrent) {
                 m_knownCoreOccurrences.clear();
                 for (const auto &id : result->occurrenceIds) m_knownCoreOccurrences.insert(QString::fromStdString(id));
@@ -2056,7 +2080,7 @@ void QueueSession::saveCoreQueueState()
     const int index = m_player.queueIndex();
     const int next = index < 0 ? -1 : m_player.playNextInsertIndex();
     const auto cursor = std::pair{index, next};
-    if (fingerprint == m_savedStructureFingerprint) {
+    if (!m_coreSaveFailed && fingerprint == m_savedStructureFingerprint) {
         if (m_coreCursor == cursor) return;
         command.body = UpdateQueueCursor{m_queueId.toStdString(), index, next};
     } else {
@@ -2200,6 +2224,8 @@ QByteArray QueueSession::currentQueueStructureFingerprint() const
             addString(track.extensionListingId);
             addString(track.extensionConnectionId);
             addString(track.localCatalogue ? track.localCatalogue->recording : QString{});
+            addString(track.localFile ? track.localFile->id : QString{});
+            addString(track.path);
             continue;
         }
         addString(track.path);
@@ -2356,7 +2382,7 @@ void QueueSession::saveQueueState()
             m_deferredQueueSave = true;
             return;
         }
-        if (!m_coreCursor && m_player.queue().isEmpty()) return;
+        if (!m_coreCursor && !m_coreSaveFailed && m_player.queue().isEmpty()) return;
         ensureCurrentQueueIdentity();
         saveCoreQueueState();
         saveCoreEphemeralIds();
@@ -2405,14 +2431,17 @@ void QueueSession::saveQueueState()
     m_state.setSetting(QStringLiteral("queue.cursor"), QString::fromUtf8(QJsonDocument(cursor).toJson(QJsonDocument::Compact)));
 }
 
-void QueueSession::scheduleQueueStateSave(bool immediate)
+void QueueSession::scheduleQueueStateSave(bool immediate, int delayMs)
 {
-    if (m_refreshStopped) return;
     if (immediate) {
         saveQueueState();
         return;
     }
-    m_saveTimer->start();
+    if (m_refreshStopped) return;
+    const int targetMs = std::max(0, delayMs);
+    if (!m_saveTimer->isActive() || m_saveTimer->remainingTime() > targetMs) {
+        m_saveTimer->start(targetMs);
+    }
 }
 
 QJsonObject QueueSession::queueSnapshotObject(const QString &name, const QString &source) const

@@ -621,6 +621,8 @@ public:
     CoreResult<std::vector<ActiveRating>> activeRatings(std::string_view listener,
         std::span<const std::string> subjects, const ActiveRatingPolicy &selection = {},
         const CoreViewOptions &options = {}) const;
+    CoreResult<std::vector<ActivePreference>> activePreferences(std::string_view listener,
+        std::span<const std::string> subjects, const CoreViewOptions &options = {}) const;
     CoreResult<std::map<std::string, ActiveRating, std::less<>>> allActiveRatings(std::string_view listener,
         const ActiveRatingPolicy &selection = {}, const CoreViewOptions &options = {}) const;
     struct ActiveRadioFlags {

@@ -5791,6 +5791,26 @@ ActiveRating decodeSingleRatingHead(musicdata::ByteView bodyBytes)
     return ActiveRating{state, score, std::string(musicdata::textMember(body, "id")), RatingReason::Causal};
 }
 
+ActivePreference decodeSinglePreferenceHead(musicdata::ByteView bodyBytes)
+{
+    auto body = musicdata::decodeRecord(bodyBytes, CatalogueBatch::maxRecordBytes);
+    const auto stateText = musicdata::textMember(body, "state");
+    const auto *value = musicdata::member(body, "value");
+    PersonalState state = PersonalState::Cleared;
+    if (stateText == "set") {
+        state = musicdata::marked(value) ? PersonalState::Withheld : PersonalState::Set;
+    } else if (stateText == "erased") {
+        state = PersonalState::Erased;
+    }
+    std::optional<Preference> pref;
+    if (state == PersonalState::Set && value) {
+        const auto text = musicdata::asText(*value);
+        if (text == "like") pref = Preference::Like;
+        else if (text == "dislike") pref = Preference::Dislike;
+    }
+    return ActivePreference{state, pref};
+}
+
 } // namespace
 
 CoreResult<std::vector<ActiveRating>> CoreStore::activeRatings(std::string_view listener,
@@ -5909,6 +5929,134 @@ CoreResult<std::vector<ActiveRating>> CoreStore::activeRatings(std::string_view 
                 }
             } else {
                 resolved = ensureView().activeRating(listener, subjects[i], selection);
+            }
+
+            byCanonRid.emplace(canonRid, resolved);
+            bySubject.emplace(subjects[i], resolved);
+            results[i] = std::move(resolved);
+        }
+        return results;
+    });
+}
+
+CoreResult<std::vector<ActivePreference>> CoreStore::activePreferences(std::string_view listener,
+    std::span<const std::string> subjects, const CoreViewOptions &options) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < viewSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Core grouped views require a schema upgrade");
+        checkTrust(options.trust);
+        checkIdentity(listener, "listener");
+        for (const auto &subject : subjects) checkCoreViewSubject(subject);
+
+        std::vector<ActivePreference> results(subjects.size());
+        if (subjects.empty()) return results;
+        if (options.trust.scope == AssertionTrust::Scope::Selected && options.trust.origins.empty())
+            return results;
+
+        DirectoryReadCancellation cancel(db->sql, options.cancelled);
+        cancel.check();
+        std::optional<Transaction> snapshot;
+        if (db->writable) {
+            snapshot.emplace(db->sql, false);
+            readInstallation(db->sql);
+        }
+
+        std::optional<CoreView> fallbackView;
+        const auto ensureView = [&]() -> CoreView & {
+            if (!fallbackView) fallbackView.emplace(db->sql, options);
+            return *fallbackView;
+        };
+
+        if (options.trust.scope != AssertionTrust::Scope::Installation) {
+            std::map<std::string_view, ActivePreference> cache;
+            for (std::size_t i = 0; i < subjects.size(); ++i) {
+                cancel.check();
+                if (const auto it = cache.find(subjects[i]); it != cache.end()) {
+                    results[i] = it->second;
+                    continue;
+                }
+                const auto view = ensureView().preference(listener, subjects[i]);
+                ActivePreference pref{view.state, view.value};
+                cache.emplace(subjects[i], pref);
+                results[i] = std::move(pref);
+            }
+            return results;
+        }
+
+        GraphBudget aliasBudget(options.cancelled, options.maxRows, options.maxBytes);
+        const auto people = readCanonical(db->sql, AliasRelation::SameListener, listener, GraphTrust{}, aliasBudget);
+        std::vector<RowId> peopleRids;
+        peopleRids.reserve(people.members.size());
+        for (const auto &member : people.members) {
+            if (const auto rid = identityRow(db->sql, member)) peopleRids.push_back(*rid);
+        }
+        if (peopleRids.empty()) return results;
+
+        Query lookupSubject(db->sql, R"(SELECT i.rid,a.canon_rid
+            FROM identity i
+            LEFT JOIN alias a ON a.relation='same-as' AND a.member_rid=i.rid
+            WHERE i.public_id=?1)");
+        std::optional<Query> singleHeadQuery;
+        if (peopleRids.size() == 1) {
+            singleHeadQuery.emplace(db->sql, R"(SELECT h.rid,r.body
+                FROM annotation_key k
+                JOIN annotation_head h ON h.k=k.k
+                JOIN record r ON r.rid=h.rid
+                WHERE k.listener_rid=?1 AND k.subject_rid=?2 AND k.kind='preference/1')");
+        }
+
+        std::map<std::string_view, ActivePreference> bySubject;
+        std::map<RowId, ActivePreference> byCanonRid;
+        for (std::size_t i = 0; i < subjects.size(); ++i) {
+            cancel.check();
+            if (const auto cached = bySubject.find(subjects[i]); cached != bySubject.end()) {
+                results[i] = cached->second;
+                continue;
+            }
+            lookupSubject.bindText(1, subjects[i]);
+            if (!lookupSubject.next()) {
+                lookupSubject.reset();
+                bySubject.emplace(subjects[i], ActivePreference{});
+                continue;
+            }
+            const RowId subjectRid = lookupSubject.integer(0);
+            const bool aliased = !lookupSubject.null(1);
+            const RowId canonRid = aliased ? lookupSubject.integer(1) : subjectRid;
+            lookupSubject.reset();
+
+            if (const auto cached = byCanonRid.find(canonRid); cached != byCanonRid.end()) {
+                bySubject.emplace(subjects[i], cached->second);
+                results[i] = cached->second;
+                continue;
+            }
+
+            ActivePreference resolved;
+            if (!aliased && singleHeadQuery) {
+                singleHeadQuery->bindInteger(1, peopleRids.front());
+                singleHeadQuery->bindInteger(2, subjectRid);
+                int headCount = 0;
+                musicdata::Bytes firstBody;
+                while (singleHeadQuery->next()) {
+                    ++headCount;
+                    if (headCount == 1) {
+                        const auto raw = singleHeadQuery->bytes(1);
+                        firstBody.assign(raw.begin(), raw.end());
+                    } else {
+                        break;
+                    }
+                }
+                singleHeadQuery->reset();
+                if (headCount == 1) {
+                    resolved = decodeSinglePreferenceHead(firstBody);
+                } else if (headCount > 1) {
+                    const auto view = ensureView().preference(listener, subjects[i]);
+                    resolved = ActivePreference{view.state, view.value};
+                }
+            } else {
+                const auto view = ensureView().preference(listener, subjects[i]);
+                resolved = ActivePreference{view.state, view.value};
             }
 
             byCanonRid.emplace(canonRid, resolved);

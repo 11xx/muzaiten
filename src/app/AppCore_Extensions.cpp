@@ -886,10 +886,12 @@ void AppCore::admitLocalFiles(QObject *requester, QStringList paths, LocalFileAd
         const auto &rating = views->front().active;
         if (rating.state == PersonalState::Unobserved) {
             track.hasUserRating = false;
-            return;
+        } else {
+            track.hasUserRating = rating.state == PersonalState::Set || rating.state == PersonalState::Cleared;
+            track.effectiveRating0To100 = rating.score ? static_cast<int>(*rating.score) : Rating::unset;
         }
-        track.hasUserRating = rating.state == PersonalState::Set || rating.state == PersonalState::Cleared;
-        track.effectiveRating0To100 = rating.score ? static_cast<int>(*rating.score) : Rating::unset;
+        const auto &pref = views->front().preference;
+        LocalCatalogue::applyActivePreference(track, ActivePreference{pref.state, pref.value});
     };
 
     (void)QtConcurrent::run([this, life = QPointer(this), corePath, enabledRoots, prepared,
@@ -1790,7 +1792,8 @@ void AppCore::clearExtensionArtworkCacheHints()
     }
 }
 
-void AppCore::hydrateExtensionTracks(QVector<Track> &tracks, bool fresherLive)
+void AppCore::hydrateExtensionTracks(QVector<Track> &tracks, bool fresherLive, bool patchLiveQueue,
+                                     std::shared_ptr<const ServiceRoutingTable> routingOverride)
 {
     using namespace muzaiten::domain;
     using namespace muzaiten::musicdata;
@@ -1800,7 +1803,7 @@ void AppCore::hydrateExtensionTracks(QVector<Track> &tracks, bool fresherLive)
     });
     if (!hasAnyExtension) return;
 
-    const auto routing = serviceRouting();
+    const auto routing = routingOverride ? std::move(routingOverride) : serviceRouting();
     std::optional<CoreStore> core;
     if (m_selectedHistory) {
         if (auto opened = CoreStore::open(m_selectedHistory->corePath())) core.emplace(std::move(*opened));
@@ -1854,8 +1857,8 @@ void AppCore::hydrateExtensionTracks(QVector<Track> &tracks, bool fresherLive)
                                   hint->provisional, false, hint->isPublic && !ownerKey->isPublic(), !fresherLive);
         }
     }
-    const auto patchLiveQueueOnce = qScopeGuard([this, &tracks, fresherLive]() {
-        if (m_player && !tracks.isEmpty()) {
+    const auto patchLiveQueueOnce = qScopeGuard([this, &tracks, fresherLive, patchLiveQueue]() {
+        if (patchLiveQueue && m_player && !tracks.isEmpty()) {
             if (m_player->mergeExtensionTrackMetadata(tracks, fresherLive) && m_queueSession) {
                 m_queueSession->scheduleQueueStateSave();
             }
@@ -1940,17 +1943,53 @@ void AppCore::hydrateExtensionTracks(QVector<Track> &tracks, bool fresherLive)
     if (subjects.empty()) return;
 
     const auto ratings = core->activeRatings(install->listener, subjects);
-    if (!ratings || ratings->size() != subjects.size()) return;
-    for (std::size_t s = 0; s < subjects.size(); ++s) {
-        const auto &rating = ratings->at(s);
-        const QVector<qsizetype> rows = subjectRows.value(QString::fromStdString(subjects[s]));
-        for (const qsizetype row : rows) {
-            if (rating.state == PersonalState::Unobserved) {
-                tracks[row].hasUserRating = false;
-            } else {
-                LocalCatalogue::applyActiveRating(tracks[row], rating);
+    if (ratings && ratings->size() == subjects.size()) {
+        for (std::size_t s = 0; s < subjects.size(); ++s) {
+            const auto &rating = ratings->at(s);
+            const QVector<qsizetype> rows = subjectRows.value(QString::fromStdString(subjects[s]));
+            for (const qsizetype row : rows) {
+                if (rating.state == PersonalState::Unobserved) {
+                    tracks[row].hasUserRating = false;
+                } else {
+                    LocalCatalogue::applyActiveRating(tracks[row], rating);
+                }
             }
         }
+    }
+    const auto prefs = core->activePreferences(install->listener, subjects);
+    if (prefs && prefs->size() == subjects.size()) {
+        for (std::size_t s = 0; s < subjects.size(); ++s) {
+            const auto &pref = prefs->at(s);
+            const QVector<qsizetype> rows = subjectRows.value(QString::fromStdString(subjects[s]));
+            for (const qsizetype row : rows) {
+                LocalCatalogue::applyActivePreference(tracks[row], pref);
+            }
+        }
+    }
+}
+
+void AppCore::rehydrateLiveQueueExtensionTracks(std::shared_ptr<const ServiceRoutingTable> routingOverride)
+{
+    if (m_shutdownStarted || !m_player) return;
+    QVector<Track> extTracks;
+    QSet<QString> seenOccurrences;
+    const auto &queue = m_player->queue();
+    extTracks.reserve(queue.size());
+    for (const Track &track : queue) {
+        if (!track.hasServiceSource() && track.extensionListingId.isEmpty()) continue;
+        extTracks.push_back(track);
+        if (!track.queueOccurrenceId.isEmpty()) seenOccurrences.insert(track.queueOccurrenceId);
+    }
+    const Track &current = m_player->currentTrack();
+    if ((current.hasServiceSource() || !current.extensionListingId.isEmpty())
+        && !current.queueOccurrenceId.isEmpty()
+        && !seenOccurrences.contains(current.queueOccurrenceId)) {
+        extTracks.push_back(current);
+    }
+    if (extTracks.isEmpty()) return;
+    hydrateExtensionTracks(extTracks, /*fresherLive=*/false, /*patchLiveQueue=*/false, std::move(routingOverride));
+    if (m_player->patchHydratedExtensionQueueRows(extTracks) && m_queueSession) {
+        m_queueSession->scheduleQueueStateSave();
     }
 }
 

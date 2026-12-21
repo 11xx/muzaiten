@@ -11,6 +11,11 @@ bool admittedCoreTrack(const Track &track)
 
 } // namespace muzaiten::app_core_detail
 
+bool AppCore::isAdmittedCoreTrack(const Track &track)
+{
+    return muzaiten::app_core_detail::admittedCoreTrack(track);
+}
+
 namespace {
 
 using muzaiten::app_core_detail::admittedCoreTrack;
@@ -361,6 +366,9 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
             lastRouting = next;
             if (m_queueSession) m_queueSession->serviceRoutingChanged();
             m_player->serviceRoutingChanged(wasChecking && !next->checkingFingerprints());
+            if (next->observationOwnersReady()) {
+                rehydrateLiveQueueExtensionTracks(next);
+            }
             if (!m_player->queue().isEmpty()
                 || m_queueAutoplaySourcePref.startsWith(QLatin1String("extension:"))) {
                 emit dynamicQueueStateChanged();
@@ -841,34 +849,38 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
         if (--drain->pending != 0) return;
         // Every producer is stopped before the store barriers are posted.
         const auto flushStores = [this, drain] {
-            const auto pending = std::make_shared<int>(m_operationalScrobbles ? 4 : 3);
-            const auto stored = [this, drain, pending](bool ok) {
-                drain->clean = drain->clean && ok;
-                if (--*pending != 0) return;
-                const auto workers = std::make_shared<int>(2 + int(bool(m_historyWriter)) + int(bool(m_operationalScrobbles)));
-                const auto retired = [this, drain, workers] {
-                    if (--*workers != 0) return;
-                    QTimer::singleShot(0, this, [drain] { if (drain->done) drain->done(drain->clean); });
+            // Flush Core queue before settings mirrors so any final queue.ephemeral
+            // or queue.observed writes performed by flushCoreQueue land in state.sqlite too.
+            m_queueSession->flushCoreQueue([this, drain](bool coreOk) {
+                drain->clean = drain->clean && coreOk;
+                const auto pending = std::make_shared<int>(m_operationalScrobbles ? 3 : 2);
+                const auto stored = [this, drain, pending](bool ok) {
+                    drain->clean = drain->clean && ok;
+                    if (--*pending != 0) return;
+                    const auto workers = std::make_shared<int>(2 + int(bool(m_historyWriter)) + int(bool(m_operationalScrobbles)));
+                    const auto retired = [this, drain, workers] {
+                        if (--*workers != 0) return;
+                        QTimer::singleShot(0, this, [drain] { if (drain->done) drain->done(drain->clean); });
+                    };
+                    drain->clean = drain->clean && !m_historyStorageFailed;
+                    if (m_historyWriter) {
+                        connect(m_historyWriter, &HistoryWriter::stopped, this, retired, Qt::SingleShotConnection);
+                        m_historyWriter->stop();
+                    }
+                    connect(m_state->mirror().get(), &SettingsMirror::stopped, this, retired, Qt::SingleShotConnection);
+                    connect(m_database->settingsMirror().get(), &SettingsMirror::stopped, this, retired, Qt::SingleShotConnection);
+                    if (m_operationalScrobbles) {
+                        const auto mirror = m_operationalScrobbles->settingsMirror();
+                        connect(mirror.get(), &SettingsMirror::stopped, this, retired, Qt::SingleShotConnection);
+                        mirror->stop();
+                    }
+                    m_state->mirror()->stop();
+                    m_database->settingsMirror()->stop();
                 };
-                drain->clean = drain->clean && !m_historyStorageFailed;
-                if (m_historyWriter) {
-                    connect(m_historyWriter, &HistoryWriter::stopped, this, retired, Qt::SingleShotConnection);
-                    m_historyWriter->stop();
-                }
-                connect(m_state->mirror().get(), &SettingsMirror::stopped, this, retired, Qt::SingleShotConnection);
-                connect(m_database->settingsMirror().get(), &SettingsMirror::stopped, this, retired, Qt::SingleShotConnection);
-                if (m_operationalScrobbles) {
-                    const auto mirror = m_operationalScrobbles->settingsMirror();
-                    connect(mirror.get(), &SettingsMirror::stopped, this, retired, Qt::SingleShotConnection);
-                    mirror->stop();
-                }
-                m_state->mirror()->stop();
-                m_database->settingsMirror()->stop();
-            };
-            m_state->mirror()->flush(this, stored);
-            m_database->settingsMirror()->flush(this, stored);
-            if (m_operationalScrobbles) m_operationalScrobbles->settingsMirror()->flush(this, stored);
-            m_queueSession->flushCoreQueue(stored);
+                m_state->mirror()->flush(this, stored);
+                m_database->settingsMirror()->flush(this, stored);
+                if (m_operationalScrobbles) m_operationalScrobbles->settingsMirror()->flush(this, stored);
+            });
         };
         if (m_ratingContextInFlight || !m_pendingRatingContextRecords.empty()) {
             m_ratingContextDrained = flushStores;
@@ -2175,6 +2187,23 @@ void AppCore::setupMprisWiring()
                                     effectiveTrack.effectiveRating0To100,
                                     effectiveTrack.hasUserRating,
                                     /*useFileFallback=*/!effectiveTrack.hasUserRating,
+                                    QString::fromStdString(subject),
+                                    ownerKey);
+                            }
+                        }
+                        if (const auto prefs = core->activePreferences(install->listener, subjects);
+                            prefs && !prefs->empty()) {
+                            LocalCatalogue::applyActivePreference(effectiveTrack, prefs->front());
+                            if (effectiveTrack.hasCorePreference != track.hasCorePreference
+                                || effectiveTrack.corePreference != track.corePreference) {
+                                const auto ownerKey = track.hasServiceSource()
+                                    ? extensionTrackOwnerKey(track, routing.get())
+                                    : std::nullopt;
+                                m_player->updateTrackPreference(
+                                    track.path,
+                                    effectiveTrack.corePreference.isEmpty()
+                                        ? QStringLiteral("clear")
+                                        : effectiveTrack.corePreference,
                                     QString::fromStdString(subject),
                                     ownerKey);
                             }

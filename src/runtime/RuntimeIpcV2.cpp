@@ -560,14 +560,25 @@ QJsonObject RuntimeIpcV2::trackToJson(const Track &track, int index, const Track
     }
 
     QJsonValue preference = QJsonValue::Null;
-    if (ctx && ctx->preferences) {
+    bool corePreferenceKnown = false;
+    if (track.hasCorePreference) {
+        corePreferenceKnown = true;
+        if (track.corePreference == QLatin1String("like")
+            || track.corePreference == QLatin1String("dislike")) {
+            preference = track.corePreference;
+        }
+    } else if (ctx && ctx->preferences) {
         const auto it = ctx->preferences->constFind(track.path);
-        if (it != ctx->preferences->cend()
-            && (*it == QLatin1String("like") || *it == QLatin1String("dislike"))) {
-            preference = *it;
+        if (it != ctx->preferences->cend()) {
+            if (*it == QLatin1String("like") || *it == QLatin1String("dislike")) {
+                preference = *it;
+                corePreferenceKnown = true;
+            } else if (*it == QLatin1String("clear")) {
+                corePreferenceKnown = true;
+            }
         }
     }
-    if (preference.isNull()
+    if (!corePreferenceKnown
         && (track.extensionLikeStatus == QLatin1String("like")
             || track.extensionLikeStatus == QLatin1String("dislike"))) {
         preference = track.extensionLikeStatus;
@@ -734,8 +745,10 @@ void RuntimeIpcV2::addTrackNavigation(QJsonObject &json, const Track &track) con
 
 QJsonObject RuntimeIpcV2::serializeTrack(const Track &track, int index) const
 {
+    const QHash<QString, QString> prefs = m_core.corePreferencesForTracks({track});
     TrackJsonContext ctx;
     ctx.radioPickPaths = &m_core.m_radioPickPaths;
+    ctx.preferences = prefs.isEmpty() ? nullptr : &prefs;
     ctx.generatedOccurrenceIds = m_core.m_queueSession ? &m_core.m_queueSession->generatedOccurrenceIds() : nullptr;
     ctx.core = &m_core;
     return trackToJson(track, index, &ctx);
@@ -2441,10 +2454,12 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
         QSet<QString> noLearnSet;
         if (bundle.neverRadio) neverSet.insert(bundle.track.path);
         if (bundle.noLearn) noLearnSet.insert(bundle.track.path);
+        const QHash<QString, QString> prefs = m_core.corePreferencesForTracks({bundle.track});
         TrackJsonContext ctx;
         ctx.radioPickPaths = &m_core.m_radioPickPaths;
         ctx.neverRadioPaths = &neverSet;
         ctx.noLearnPaths = &noLearnSet;
+        ctx.preferences = prefs.isEmpty() ? nullptr : &prefs;
 
         QJsonObject tagsObj;
         for (auto it = bundle.fullMeta.tags.cbegin(); it != bundle.fullMeta.tags.cend(); ++it) {

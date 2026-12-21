@@ -439,6 +439,64 @@ void exerciseQueues()
             QueueMetadata{.key = "queue:rejected"}, {{{}, {encodeRecord(bad)}}}}}, {}});
         require(!rejected && rejected.error().code == CoreErrorCode::Rejected
             && rejected.error().detail == "Stream URLs cannot be saved in queues", "Queue persisted a stream URL");
+
+        // Non-display private hints (media_uri, url, non-path local_hint) must also reject stream URLs.
+        auto badHint = object();
+        setMember(badHint, "media_uri", stringValue(std::string(scheme) + "://example.invalid/stream.mp3"));
+        const auto rejectedHint = submit(*owner, {std::string("hint-") + scheme, QueueCommand{ReplaceCurrentQueue{
+            QueueMetadata{.key = "queue:rejected-hint"},
+            {{{}, inputs.front().value, encodeRecord(badHint)}}}}, {}});
+        require(!rejectedHint && rejectedHint.error().code == CoreErrorCode::Rejected
+            && rejectedHint.error().detail == "Stream URLs cannot be saved in queues",
+            "Queue persisted a stream URL in privateHints.media_uri");
+
+        auto badLocalHint = object();
+        setMember(badLocalHint, "local_hint", stringValue(std::string(scheme) + "://example.invalid/stream.mp3"));
+        const auto rejectedLocalHint = submit(*owner, {std::string("local-hint-") + scheme, QueueCommand{ReplaceCurrentQueue{
+            QueueMetadata{.key = "queue:rejected-local-hint"},
+            {{{}, inputs.front().value, encodeRecord(badLocalHint)}}}}, {}});
+        require(!rejectedLocalHint && rejectedLocalHint.error().code == CoreErrorCode::Rejected
+            && rejectedLocalHint.error().detail == "Stream URLs cannot be saved in queues",
+            "Queue persisted a stream URL in privateHints.local_hint");
+    }
+
+    // Secret keys must remain strictly rejected everywhere, including inside display and private hints.
+    {
+        auto secretHint = object();
+        setMember(secretHint, "access_token", stringValue("secret-value"));
+        const auto rejectedSecret = submit(*owner, {"secret-hint", QueueCommand{ReplaceCurrentQueue{
+            QueueMetadata{.key = "queue:rejected-secret"},
+            {{{}, inputs.front().value, encodeRecord(secretHint)}}}}, {}});
+        require(!rejectedSecret && rejectedSecret.error().code == CoreErrorCode::Rejected
+            && rejectedSecret.error().detail == "Credentials cannot be saved in queues",
+            "Queue persisted a credential key in privateHints");
+    }
+
+    // Display metadata and absolute local filesystem paths containing http:// or https:// must save cleanly.
+    {
+        auto displayUrlBody = decodeRecord(inputs.front().value.body);
+        auto *disp = editMember(displayUrlBody, "display");
+        setMember(*disp, "title", stringValue("Live https://example.invalid/watch?v=123"));
+        setMember(*disp, "artist", stringValue("Artist http://example.invalid/artist"));
+        setMember(*disp, "album", stringValue("Album https://example.invalid/album"));
+        auto displayHints = object();
+        setMember(displayHints, "source_attribution", stringValue("Via https://example.invalid/source"));
+        setMember(displayHints, "supplied_title", stringValue("Live https://example.invalid/watch?v=123"));
+        setMember(displayHints, "local_hint", stringValue("/music/https://example.invalid/track.flac"));
+        const auto acceptedDisplay = submit(*owner, {"display-url-ok", QueueCommand{SaveNamedQueue{
+            QueueMetadata{.key = "queue:display-url", .name = "Display URL"},
+            {{{}, {encodeRecord(displayUrlBody)}, encodeRecord(displayHints)}}}}, {}});
+        require(acceptedDisplay.has_value(), "Queue rejected display metadata containing a URL");
+        const auto checkReader = take(CoreStore::open(path));
+        const auto savedDisplay = take(checkReader.queueDocument("queue:display-url"));
+        require(savedDisplay && savedDisplay->occurrences.size() == 1, "Saved display URL queue missing");
+        const auto *savedDisp = member(savedDisplay->occurrences.front().body, "display");
+        require(textMember(*savedDisp, "title") == "Live https://example.invalid/watch?v=123",
+            "Display title containing URL was altered");
+        require(textMember(savedDisplay->occurrences.front().privateHints, "local_hint")
+            == "/music/https://example.invalid/track.flac",
+            "Absolute local_hint containing URL was altered");
+        take(submit(*owner, {"remove-display-url", QueueCommand{RemoveQueueSnapshots{{*acceptedDisplay->playlistId}}}, {}}));
     }
 
     {

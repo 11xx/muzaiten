@@ -410,7 +410,10 @@ public:
         bool empty() const { return listingId.isEmpty() && recordingId.isEmpty() && releaseId.isEmpty(); }
     };
 
-    void hydrateExtensionTracks(QVector<Track> &tracks, bool fresherLive = false);
+    void hydrateExtensionTracks(QVector<Track> &tracks, bool fresherLive = false, bool patchLiveQueue = true,
+                                std::shared_ptr<const ServiceRoutingTable> routingOverride = {});
+    void rehydrateLiveQueueExtensionTracks(std::shared_ptr<const ServiceRoutingTable> routingOverride = {});
+    static bool isAdmittedCoreTrack(const Track &track);
     void rememberExtensionTrackMetadata(const Track &track, bool fresherLive = true);
     void rememberExtensionTrackMetadata(const QVector<Track> &tracks,
                                         muzaiten::domain::CoreStore *openedCore = nullptr,
@@ -597,6 +600,7 @@ private:
     QJsonObject ipcPromptJson() const;
     QJsonArray ipcQueueArray() const;
     QJsonArray ipcQueueSlice(const QJsonObject &args, bool defaultSliced, QueueSliceSpec &spec) const;
+    QHash<QString, QString> corePreferencesForTracks(const QVector<Track> &tracks, int offset = 0, int end = -1) const;
     void publishIpcCoveringDelta(const QString &domain, const QStringList &changedKeys,
                                  const QString &actorId = {}, quint64 commandId = 0);
     void publishIpcMilestone(const QString &stage, quint64 commandId, const QString &actorId,

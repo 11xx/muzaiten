@@ -84,6 +84,11 @@ struct ActiveRating {
 
 enum class Preference { Like, Dislike };
 
+struct ActivePreference {
+    PersonalState state = PersonalState::Unobserved;
+    std::optional<Preference> value;
+};
+
 struct PreferenceView {
     AnnotationView group;
     PersonalState state = PersonalState::Unobserved;

@@ -66,6 +66,7 @@ BrowseIndex makeBrowseIndex(muzaiten::domain::CoreStore &core, muzaiten::domain:
 Track projectBrowseFile(const muzaiten::domain::LocalDirectoryFile &file, const BrowseFile &source,
     const BrowseAlbum &album);
 void applyActiveRating(Track &track, const muzaiten::domain::ActiveRating &rating);
+void applyActivePreference(Track &track, const muzaiten::domain::ActivePreference &preference);
 void applyLocalRating(const muzaiten::domain::CoreStore &core, Track &track, const QString &recording,
     const std::function<bool()> &cancelled);
 

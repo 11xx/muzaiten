@@ -5054,8 +5054,18 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates, bool
             dst.extensionLikeStatus = src.extensionLikeStatus;
             changed = true;
         }
+        if (src.hasCorePreference
+            && (!dst.hasCorePreference || dst.corePreference != src.corePreference)) {
+            dst.hasCorePreference = true;
+            dst.corePreference = src.corePreference;
+            changed = true;
+        }
         if (dst.extensionListingId.isEmpty() && !src.extensionListingId.isEmpty()) {
             dst.extensionListingId = src.extensionListingId;
+            changed = true;
+        }
+        if (!dst.extensionListing && src.extensionListing) {
+            dst.extensionListing = src.extensionListing;
             changed = true;
         }
         if (dst.path == dstOwner.uri && mergeArt(dst, src, false)) changed = true;
@@ -5079,6 +5089,98 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates, bool
         if (!key->isPublic() && dst.path == key->uri) {
             const ExtensionTrackOwnerKey pub{key->uri, ExtensionCatalogue::ObservationScope::Public, key->extension, {}};
             if (const auto *update = byOwner.value(pub)) changed = mergeArt(dst, *update, true) || changed;
+        }
+        return changed;
+    });
+}
+
+bool PlayerCore::patchHydratedExtensionQueueRows(const QVector<Track> &hydrated)
+{
+    if (hydrated.isEmpty() || (m_queue.isEmpty() && m_currentTrack.path.isEmpty())) return false;
+
+    QHash<QString, const Track *> byOccurrence;
+    byOccurrence.reserve(hydrated.size());
+    for (const Track &track : hydrated) {
+        if (!track.queueOccurrenceId.isEmpty()) {
+            byOccurrence.insert(track.queueOccurrenceId, &track);
+        }
+    }
+    if (byOccurrence.isEmpty()) return false;
+
+    const auto sameListing = [](const std::optional<TrackListingIdentity> &a,
+                                const std::optional<TrackListingIdentity> &b) -> bool {
+        if (a.has_value() != b.has_value()) return false;
+        if (!a) return true;
+        return a->service == b->service
+            && a->key == b->key
+            && a->ownerExtension == b->ownerExtension
+            && a->ownerAccount == b->ownerAccount
+            && a->instance == b->instance
+            && a->accountScoped == b->accountScoped;
+    };
+
+    return patchExtensionRows([&](Track &dst) {
+        if (dst.queueOccurrenceId.isEmpty()) return false;
+        if (!dst.hasServiceSource() && dst.extensionListingId.isEmpty()) return false;
+        const Track *src = byOccurrence.value(dst.queueOccurrenceId, nullptr);
+        if (!src) return false;
+        bool changed = false;
+        if (src->localCatalogue && dst.localCatalogue != src->localCatalogue) {
+            dst.localCatalogue = src->localCatalogue;
+            changed = true;
+        }
+        if (src->extensionListing && !sameListing(dst.extensionListing, src->extensionListing)) {
+            dst.extensionListing = src->extensionListing;
+            changed = true;
+        }
+        if (dst.extensionListingId.isEmpty() && !src->extensionListingId.isEmpty()) {
+            dst.extensionListingId = src->extensionListingId;
+            changed = true;
+        }
+        if (src->localCatalogue) {
+            if (dst.hasUserRating != src->hasUserRating
+                || dst.effectiveRating0To100 != src->effectiveRating0To100) {
+                dst.hasUserRating = src->hasUserRating;
+                dst.effectiveRating0To100 = src->effectiveRating0To100;
+                changed = true;
+            }
+            if (src->hasCorePreference
+                && (!dst.hasCorePreference || dst.corePreference != src->corePreference)) {
+                dst.hasCorePreference = true;
+                dst.corePreference = src->corePreference;
+                changed = true;
+            }
+        }
+        if (dst.title.isEmpty() && !src->title.isEmpty()) {
+            dst.title = src->title;
+            changed = true;
+        }
+        if (dst.artistName.isEmpty() && !src->artistName.isEmpty()) {
+            dst.artistName = src->artistName;
+            changed = true;
+        }
+        if (dst.albumTitle.isEmpty() && !src->albumTitle.isEmpty()) {
+            dst.albumTitle = src->albumTitle;
+            changed = true;
+        }
+        if (dst.durationMs <= 0 && src->durationMs > 0) {
+            dst.durationMs = src->durationMs;
+            changed = true;
+        }
+        if (dst.extensionAlbumKey.isEmpty() && !src->extensionAlbumKey.isEmpty()) {
+            dst.extensionAlbumKey = src->extensionAlbumKey;
+            changed = true;
+        }
+        if (dst.extensionArtistKey.isEmpty() && !src->extensionArtistKey.isEmpty()) {
+            dst.extensionArtistKey = src->extensionArtistKey;
+            changed = true;
+        }
+        if (dst.path == src->path && !src->extensionArtworkRef.isEmpty()
+            && mergeExtensionArtwork(dst, src->extensionArtworkRef, src->extensionArtworkSha256,
+                                     src->extensionArtworkWidth, src->extensionArtworkHeight,
+                                     src->extensionArtworkProvisional, src->extensionArtworkRefDead,
+                                     src->extensionArtworkPublicFallback, /*fresherLive=*/false)) {
+            changed = true;
         }
         return changed;
     });
@@ -5297,6 +5399,70 @@ void PlayerCore::updateTrackRating(const QString &path, int rating0To100, bool h
     if (matchesTrack(m_currentTrack)) {
         m_currentTrack.hasUserRating = hasUserRating;
         m_currentTrack.effectiveRating0To100 = hasUserRating || !useFileFallback ? rating0To100 : m_currentTrack.rating0To100;
+        currentUpdated = true;
+    }
+    if (!changedRows.isEmpty()) {
+        emit queueTracksChanged(changedRows);
+    }
+    if (currentUpdated) {
+        emit currentTrackUpdated(m_currentTrack);
+    }
+}
+
+void PlayerCore::updateTrackPreference(const QString &path, const QString &preference,
+                                       const QString &recordingSubject,
+                                       const std::optional<ExtensionTrackOwnerKey> &ownerKey)
+{
+    const auto matchesRecording = [&](const Track &track) -> bool {
+        return track.localCatalogue
+            && (track.localCatalogue->recording == recordingSubject
+                || track.localCatalogue->canonicalRecording == recordingSubject
+                || track.localCatalogue->observedRecording == recordingSubject);
+    };
+    const auto matchesTrack = [&](const Track &track) -> bool {
+        if (track.hasServiceSource()) {
+            const bool hasBoundRecording = track.localCatalogue
+                && (!track.localCatalogue->recording.isEmpty()
+                    || !track.localCatalogue->canonicalRecording.isEmpty()
+                    || !track.localCatalogue->observedRecording.isEmpty());
+            if (hasBoundRecording) {
+                if (!recordingSubject.isEmpty()) return matchesRecording(track);
+                if (ownerKey && ownerKey->valid()) {
+                    const auto rowOwner = playerTrackOwnerKey(track, m_mediaResolver);
+                    return rowOwner && *rowOwner == *ownerKey;
+                }
+                return !path.isEmpty() && track.path == path;
+            }
+            if (ownerKey && ownerKey->valid()) {
+                const auto rowOwner = playerTrackOwnerKey(track, m_mediaResolver);
+                return rowOwner && *rowOwner == *ownerKey;
+            }
+            if (!recordingSubject.isEmpty()) return false;
+            return !path.isEmpty() && track.path == path;
+        }
+        if (!path.isEmpty() && track.path == path) return true;
+        return !recordingSubject.isEmpty() && matchesRecording(track);
+    };
+    const QString normalized = (preference == QLatin1String("like") || preference == QLatin1String("dislike"))
+        ? preference
+        : QString{};
+    QVector<int> changedRows;
+    for (int row = 0; row < m_queue.size(); ++row) {
+        Track &queuedTrack = m_queue[row];
+        if (!matchesTrack(queuedTrack)) {
+            continue;
+        }
+        if (!queuedTrack.hasCorePreference || queuedTrack.corePreference != normalized) {
+            queuedTrack.hasCorePreference = true;
+            queuedTrack.corePreference = normalized;
+            changedRows.push_back(row);
+        }
+    }
+    bool currentUpdated = false;
+    if (matchesTrack(m_currentTrack)
+        && (!m_currentTrack.hasCorePreference || m_currentTrack.corePreference != normalized)) {
+        m_currentTrack.hasCorePreference = true;
+        m_currentTrack.corePreference = normalized;
         currentUpdated = true;
     }
     if (!changedRows.isEmpty()) {

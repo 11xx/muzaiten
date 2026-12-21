@@ -21,7 +21,6 @@
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 #include "playback/PlaybackTypes.h"
-#include "player/PlayerCore.h"
 #include "reco/RadioProfile.h"
 #include "reco/SelectedRadioLibrary.h"
 #include "reco/TrackScorer.h"
@@ -39,14 +38,18 @@
 #include <deque>
 
 #define private public
+#include "player/PlayerCore.h"
+#include "runtime/QueueSession.h"
+#include "runtime/RuntimeIpcV2.h"
 #include "app/AppCore.h"
 #undef private
 
+#include "extensions/ExtensionHost.h"
+#include "extensions/ServiceRouting.h"
 #include "runtime/CoreClient.h"
 #include "runtime/LibraryReader.h"
 #include "runtime/LibraryWriter.h"
 #include "runtime/LocalCatalogue.h"
-#include "runtime/QueueSession.h"
 #include "runtime/ScanService.h"
 #include "scanner/ArtworkCache.h"
 #include "scanner/TagReader.h"
@@ -284,6 +287,9 @@ private slots:
     void ipcPlayFileAndEnqueueUnmanagedAndMixed();
     void coreModeRejectsRawLocalTracksInPlayerCore();
     void adHocRetagContinuityAndManagedPromotion();
+    void umberQueueVerbsAdmitUnmanagedLocalFiles();
+    void mixedQueueRatingsPreferencesAndRestartDurability();
+    void queueStructureFingerprintDetectsLocalBindingAndPathChanges();
 };
 
 void TestCoreAdHocFiles::schemaV23ToV24Migration()
@@ -319,6 +325,10 @@ void TestCoreAdHocFiles::schemaV23ToV24Migration()
             "DROP TABLE IF EXISTS ops_binding_content_match_policy;"
             "DROP TABLE IF EXISTS ops_binding_audio_proof;"
             "DROP TABLE IF EXISTS ops_local_credit_artist;"
+            "DROP TABLE IF EXISTS ops_retired_listing_owner;"
+            "DROP TABLE IF EXISTS ops_observation_identity_v29_retired;"
+            "DROP TABLE IF EXISTS ops_observation_identity_conversion;"
+            "DROP TABLE IF EXISTS ops_artwork_index;"
             "DROP TABLE IF EXISTS ops_observation_identity_v29;"
             "DROP TABLE IF EXISTS ops_observation_identity;"
             "DROP TABLE ops_adhoc_file; PRAGMA user_version=23; PRAGMA wal_checkpoint(TRUNCATE);",
@@ -1199,6 +1209,533 @@ void TestCoreAdHocFiles::adHocRetagContinuityAndManagedPromotion()
         const auto views = ro->personalViews(install->listener, subjects);
         QVERIFY(views && !views->empty() && views->front().active.score == 85);
     }
+}
+
+void TestCoreAdHocFiles::umberQueueVerbsAdmitUnmanagedLocalFiles()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString rootDir = temp.filePath(u"profile"_s);
+    const QString managedRoot = temp.filePath(u"managed"_s);
+    const QString unmanagedDir = temp.filePath(u"unmanaged"_s);
+    const QString managedFlac = managedRoot + u"/managed.flac"_s;
+    const QString adHoc1 = unmanagedDir + u"/adhoc1.flac"_s;
+    const QString adHoc2 = unmanagedDir + u"/adhoc2.flac"_s;
+    const QString adHoc3 = unmanagedDir + u"/adhoc3.flac"_s;
+    const QString nonAudio = unmanagedDir + u"/notes.txt"_s;
+
+    QVERIFY(writeTestFlac(managedFlac, u"Managed Song"_s, u"Artist M"_s, u"Album M"_s, 440, 0.25));
+    QVERIFY(writeTestFlac(adHoc1, u"AdHoc One"_s, u"Artist A1"_s, u"Album A1"_s, 520, 0.25));
+    QVERIFY(writeTestFlac(adHoc2, u"AdHoc Two"_s, u"Artist A2"_s, u"Album A2"_s, 600, 0.25));
+    QVERIFY(writeTestFlac(adHoc3, u"AdHoc Three"_s, u"Artist A3"_s, u"Album A3"_s, 680, 0.25));
+    {
+        QFile f(nonAudio);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("not audio");
+    }
+
+    const auto setup = initSelectedProfile(rootDir);
+    QVERIFY(setup.has_value());
+    const auto &gen = setup->generation;
+    const auto &pair = setup->path;
+
+    {
+        bool ready = false, ok = false;
+        domain::DomainCoordinator owner(pair, domain::DomainOpen::ExistingPair, [&](domain::CoreResult<void> res) {
+            ready = true;
+            ok = res.has_value();
+        });
+        QVERIFY(QTest::qWaitFor([&] { return ready; }, 10000) && ok);
+        QVERIFY(scanManagedFile(owner, managedRoot, managedFlac));
+        bool stopped = false;
+        owner.close([&] { stopped = true; });
+        QVERIFY(QTest::qWaitFor([&] { return stopped; }, 10000));
+    }
+
+    NavigationFixture fixture([] { return new RuntimeTest::InertPlayback; }, RuntimeHost::Mode::Inline);
+    QVERIFY2(fixture.start([&](AppCore &core) {
+        ScanRoot root;
+        root.path = managedRoot;
+        root.libraryEnabled = true;
+        QVERIFY(core.database()->saveScanRoot(root));
+    }, 10000, &gen), qPrintable(fixture.startupError()));
+
+    const QString sock = fixture.core().ipc()->serverPath();
+    QVERIFY(!sock.isEmpty());
+
+    // 1. queue-append with managed + unmanaged local paths + extension URI admits unmanaged cleanly.
+    const QString extUri = u"muzaiten-ext:example.ytm/vid-append-1"_s;
+    const QJsonObject appendResp = sendIpc(sock, {
+        {u"command"_s, u"queue-append"_s},
+        {u"args"_s, QJsonObject{{u"paths"_s, QJsonArray{managedFlac, adHoc1, extUri}}}}
+    });
+    QVERIFY2(appendResp.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(appendResp).toJson(QJsonDocument::Compact)));
+    QCOMPARE(appendResp.value(u"added"_s).toInt(), 3);
+    QCOMPARE(appendResp.value(u"occurrence_ids"_s).toArray().size(), 3);
+    QCOMPARE(fixture.core().player()->queue().size(), 3);
+    QCOMPARE(fixture.core().player()->queue().at(0).path, managedFlac);
+    QVERIFY(fixture.core().player()->queue().at(0).localFile && !fixture.core().player()->queue().at(0).localFile->adHoc);
+    QCOMPARE(fixture.core().player()->queue().at(1).path, adHoc1);
+    QVERIFY(fixture.core().player()->queue().at(1).localFile && fixture.core().player()->queue().at(1).localFile->adHoc);
+    QVERIFY(fixture.core().player()->queue().at(1).localCatalogue && fixture.core().player()->queue().at(1).localCatalogue->recording.startsWith(u"recording_"_s));
+    QCOMPARE(fixture.core().player()->queue().at(2).path, extUri);
+
+    // Start row 0 so queue-play-next inserts right after row 0.
+    const QJsonObject jumpResp = sendIpc(sock, {
+        {u"command"_s, u"queue-jump"_s},
+        {u"args"_s, QJsonObject{{u"index"_s, 0}}}
+    });
+    QVERIFY2(jumpResp.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(jumpResp).toJson(QJsonDocument::Compact)));
+
+    // 2. queue-play-next with unmanaged local file (paths array) admits it instead of silently dropping it.
+    const QJsonObject playNextResp = sendIpc(sock, {
+        {u"command"_s, u"queue-play-next"_s},
+        {u"args"_s, QJsonObject{{u"paths"_s, QJsonArray{adHoc2}}}}
+    });
+    QVERIFY2(playNextResp.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(playNextResp).toJson(QJsonDocument::Compact)));
+    QCOMPARE(playNextResp.value(u"added"_s).toInt(), 1);
+    QCOMPARE(playNextResp.value(u"occurrence_ids"_s).toArray().size(), 1);
+    QCOMPARE(fixture.core().player()->queue().size(), 4);
+    QCOMPARE(fixture.core().player()->queue().at(1).path, adHoc2);
+    QVERIFY(fixture.core().player()->queue().at(1).localFile && fixture.core().player()->queue().at(1).localFile->adHoc);
+    QVERIFY(fixture.core().player()->queue().at(1).localCatalogue && fixture.core().player()->queue().at(1).localCatalogue->recording.startsWith(u"recording_"_s));
+
+    // 3. queue-insert with unmanaged local file (tracks array) and after_occurrence anchor admits cleanly.
+    const QString anchorOcc = fixture.core().player()->queue().at(1).queueOccurrenceId;
+    const auto revBeforeInsert = static_cast<qint64>(fixture.core().player()->queueRevision());
+    const QJsonObject insertResp = sendIpc(sock, {
+        {u"command"_s, u"queue-insert"_s},
+        {u"args"_s, QJsonObject{
+            {u"tracks"_s, QJsonArray{QJsonObject{{u"path"_s, adHoc3}, {u"title"_s, u"Custom AdHoc Three"_s}}}},
+            {u"after_occurrence"_s, anchorOcc},
+            {u"expected_queue_revision"_s, revBeforeInsert},
+        }}
+    });
+    QVERIFY2(insertResp.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(insertResp).toJson(QJsonDocument::Compact)));
+    QCOMPARE(insertResp.value(u"added"_s).toInt(), 1);
+    QCOMPARE(insertResp.value(u"occurrence_ids"_s).toArray().size(), 1);
+    QCOMPARE(fixture.core().player()->queue().size(), 5);
+    QCOMPARE(fixture.core().player()->queue().at(2).path, adHoc3);
+    QCOMPARE(fixture.core().player()->queue().at(2).title, u"Custom AdHoc Three"_s);
+    QVERIFY(fixture.core().player()->queue().at(2).localFile && fixture.core().player()->queue().at(2).localFile->adHoc);
+
+    // 4. Unreadable/nonexistent/non-audio paths return clean errors and never mutate queue or misreport added.
+    const int sizeBeforeErrors = static_cast<int>(fixture.core().player()->queue().size());
+    const auto revBeforeErrors = fixture.core().player()->queueRevision();
+    for (const QString &verb : {u"queue-append"_s, u"queue-insert"_s, u"queue-play-next"_s}) {
+        const QJsonObject missingResp = sendIpc(sock, {
+            {u"command"_s, verb},
+            {u"args"_s, QJsonObject{{u"paths"_s, QJsonArray{unmanagedDir + u"/does-not-exist.flac"_s}}}}
+        });
+        QVERIFY2(!missingResp.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(missingResp).toJson(QJsonDocument::Compact)));
+        QVERIFY(!missingResp.value(u"error"_s).toString().isEmpty());
+
+        const QJsonObject nonAudioResp = sendIpc(sock, {
+            {u"command"_s, verb},
+            {u"args"_s, QJsonObject{{u"paths"_s, QJsonArray{nonAudio}}}}
+        });
+        QVERIFY2(!nonAudioResp.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(nonAudioResp).toJson(QJsonDocument::Compact)));
+        QVERIFY(!nonAudioResp.value(u"error"_s).toString().isEmpty());
+    }
+    QCOMPARE(fixture.core().player()->queue().size(), sizeBeforeErrors);
+    QCOMPARE(fixture.core().player()->queueRevision(), revBeforeErrors);
+
+    QVERIFY(fixture.shutdown());
+}
+
+void TestCoreAdHocFiles::mixedQueueRatingsPreferencesAndRestartDurability()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString rootDir = temp.filePath(u"profile"_s);
+    const QString managedRoot = temp.filePath(u"managed"_s);
+    const QString unmanagedDir = temp.filePath(u"unmanaged"_s);
+    const QString managedFlac = managedRoot + u"/managed.flac"_s;
+    const QString adHocFlac = unmanagedDir + u"/adhoc.flac"_s;
+
+    QVERIFY(writeTestFlac(managedFlac, u"Managed Mixed"_s, u"Artist M"_s, u"Album M"_s, 440, 0.25));
+    QVERIFY(writeTestFlac(adHocFlac, u"AdHoc Mixed"_s, u"Artist A"_s, u"Album A"_s, 540, 0.25));
+
+    const auto setup = initSelectedProfile(rootDir);
+    QVERIFY(setup.has_value());
+    const auto &gen = setup->generation;
+    const auto &pair = setup->path;
+
+    const QString extId = u"example.ytm"_s;
+    const QString extItemKey = u"vid-mixed-1"_s;
+    const QString extUri = MediaRef{extId, extItemKey}.toUri();
+    const QString extTitleWithUrl = u"Live Session https://example.invalid/watch?v=mixed1"_s;
+    const QString extArtistWithUrl = u"Band https://example.invalid/artist"_s;
+    const QString extAlbumWithUrl = u"Album https://example.invalid/album"_s;
+
+    QString extRecordingId;
+    QString extListingId;
+
+    {
+        bool ready = false, ok = false;
+        domain::DomainCoordinator owner(pair, domain::DomainOpen::ExistingPair, [&](domain::CoreResult<void> res) {
+            ready = true;
+            ok = res.has_value();
+        });
+        QVERIFY(QTest::qWaitFor([&] { return ready; }, 10000) && ok);
+        QVERIFY(scanManagedFile(owner, managedRoot, managedFlac));
+
+        // Admit a public listing + recording + listing-of link in Core for the extension track.
+        const auto ro = domain::CoreStore::open(pair.corePath());
+        QVERIFY(ro.has_value());
+        const auto inst = ro->installation();
+        QVERIFY(inst.has_value());
+
+        const std::string recId = md::TypeId::mint("recording").format();
+        const std::string lstId = md::TypeId::mint("listing").format();
+        const std::string linkId = md::TypeId::mint("link").format();
+        const std::string evId = md::TypeId::mint("evidence").format();
+        extRecordingId = QString::fromStdString(recId);
+        extListingId = QString::fromStdString(lstId);
+
+        const auto nowMs = static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch());
+        auto recBody = md::object();
+        md::setMember(recBody, "id", md::stringValue(recId));
+
+        auto lstBody = md::object();
+        md::setMember(lstBody, "id", md::stringValue(lstId));
+        md::setMember(lstBody, "scope", md::stringValue("public"));
+        md::setMember(lstBody, "service", md::stringValue("youtube-music"));
+        md::setMember(lstBody, "key", md::stringValue(extItemKey.toStdString()));
+
+        auto evBody = md::object();
+        md::setMember(evBody, "id", md::stringValue(evId));
+        md::setMember(evBody, "subject", md::stringValue(recId));
+        md::setMember(evBody, "method", md::stringValue("observed"));
+        md::setMember(evBody, "origin", md::stringValue(inst->writerOrigin));
+        md::setMember(evBody, "kind", md::stringValue("catalogue-metadata/1"));
+        md::setMember(evBody, "at", md::Value{nowMs});
+        auto evFields = md::object();
+        md::setMember(evFields, "title", md::stringValue(extTitleWithUrl.toStdString()));
+        auto evVal = md::object();
+        md::setMember(evVal, "service", md::stringValue("youtube-music"));
+        md::setMember(evVal, "key", md::stringValue(extItemKey.toStdString()));
+        md::setMember(evVal, "fields", std::move(evFields));
+        md::setMember(evBody, "value", std::move(evVal));
+        auto evAttr = md::object();
+        md::setMember(evAttr, "scope", md::stringValue("public"));
+        md::setMember(evAttr, "key", md::stringValue("youtube-music/video:" + extItemKey.toStdString()));
+        md::setMember(evAttr, "ref", md::stringValue(lstId));
+        md::setMember(evBody, "attribution", std::move(evAttr));
+
+        auto linkBody = md::object();
+        md::setMember(linkBody, "id", md::stringValue(linkId));
+        md::setMember(linkBody, "origin", md::stringValue(inst->writerOrigin));
+        md::setMember(linkBody, "from", md::stringValue(lstId));
+        md::setMember(linkBody, "relation", md::stringValue("listing-of"));
+        md::setMember(linkBody, "to", md::stringValue(recId));
+        md::setMember(linkBody, "state", md::stringValue("accepted"));
+        md::setMember(linkBody, "rule", md::stringValue("org.muzaiten.extension-observation/1"));
+        md::setMember(linkBody, "at", md::Value{nowMs});
+        md::setMember(linkBody, "supersedes", md::Value{md::Value::Array{}});
+        md::Value::Array cites;
+        cites.push_back(md::stringValue(evId));
+        md::setMember(linkBody, "cites", md::Value{std::move(cites)});
+
+        domain::AdmitCatalogue admit;
+        admit.origin = inst->writerOrigin;
+        admit.records.push_back({md::RecordKind::Recording, md::encodeRecord(recBody)});
+        admit.records.push_back({md::RecordKind::Listing, md::encodeRecord(lstBody)});
+        admit.records.push_back({md::RecordKind::Evidence, md::encodeRecord(evBody)});
+        admit.records.push_back({md::RecordKind::Link, md::encodeRecord(linkBody)});
+
+        const auto admRes = waitCoreCommand<domain::CoreCommandOutcome>(owner, domain::CoreCommand{
+            md::TypeId::mint("edit").format(), std::move(admit), std::nullopt});
+        QVERIFY2(admRes && admRes->has_value(),
+                 admRes ? admRes->error().detail.c_str() : "timeout admitting extension listing");
+
+        // Rate (85) and prefer ("like") the extension recording directly in Core.
+        {
+            domain::EditAnnotation rateEdit{inst->listener, recId, QDateTime::currentMSecsSinceEpoch(), domain::RatingEdit{85u}};
+            const auto r = waitCoreCommand<domain::CoreCommandOutcome>(owner, domain::CoreCommand{
+                md::TypeId::mint("edit").format(), std::move(rateEdit), std::nullopt});
+            QVERIFY(r && r->has_value());
+        }
+        {
+            domain::EditAnnotation prefEdit{inst->listener, recId, QDateTime::currentMSecsSinceEpoch(),
+                                            domain::PreferenceEdit{domain::Preference::Like}};
+            const auto p = waitCoreCommand<domain::CoreCommandOutcome>(owner, domain::CoreCommand{
+                md::TypeId::mint("edit").format(), std::move(prefEdit), std::nullopt});
+            QVERIFY(p && p->has_value());
+        }
+
+        bool stopped = false;
+        owner.close([&] { stopped = true; });
+        QVERIFY(QTest::qWaitFor([&] { return stopped; }, 10000));
+    }
+
+    auto makeReadyRouting = [&]() {
+        ExtensionRouteEntry ytm;
+        ytm.id = extId;
+        ytm.name = u"Example YTM"_s;
+        ytm.valid = true;
+        ytm.enabled = true;
+        ytm.declaresMediaResolve = true;
+        ytm.grantedMediaResolve = true;
+        ytm.services = {u"youtube-music"_s};
+        return ServiceRoutingTable::build({ytm}, {}, ServiceRoutingTable::ConnectionStorage::Loaded, false);
+    };
+
+    QString extOccurrenceId;
+    // Session 1: Build mixed queue [managed local, ad-hoc local, extension with URL in display metadata],
+    // write live Core preferences via IPC `prefer`, verify immediate updates on queue + status + serializeTrack,
+    // then shut down cleanly without calling saveQueueState() manually.
+    {
+        NavigationFixture fixture([] { return new RuntimeTest::InertPlayback; }, RuntimeHost::Mode::Inline);
+        QVERIFY2(fixture.start([&](AppCore &core) {
+            ScanRoot root;
+            root.path = managedRoot;
+            root.libraryEnabled = true;
+            QVERIFY(core.database()->saveScanRoot(root));
+        }, 10000, &gen), qPrintable(fixture.startupError()));
+
+        const QString sock = fixture.core().ipc()->serverPath();
+        QVERIFY(!sock.isEmpty());
+
+        // Append managed + unmanaged local files via queue-append.
+        const QJsonObject appLocal = sendIpc(sock, {
+            {u"command"_s, u"queue-append"_s},
+            {u"args"_s, QJsonObject{{u"paths"_s, QJsonArray{managedFlac, adHocFlac}}}}
+        });
+        QVERIFY2(appLocal.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(appLocal).toJson(QJsonDocument::Compact)));
+        QCOMPARE(appLocal.value(u"added"_s).toInt(), 2);
+
+        // Append extension track carrying URLs in display title/artist/album and listing_id (no recording in occurrence body yet,
+        // so restart must resolve observation via serviceRoutingChanged when observationOwnersReady becomes true!).
+        Track extTrack;
+        extTrack.path = extUri;
+        extTrack.title = extTitleWithUrl;
+        extTrack.artistName = extArtistWithUrl;
+        extTrack.albumTitle = extAlbumWithUrl;
+        extTrack.extensionListingId = extListingId;
+        extTrack.durationMs = 185000;
+        fixture.core().player()->appendTracks({extTrack});
+        QCOMPARE(fixture.core().player()->queue().size(), 3);
+        extOccurrenceId = fixture.core().player()->queue().at(2).queueOccurrenceId;
+        QVERIFY(!extOccurrenceId.isEmpty());
+
+        // Jump to row 0 (managed local) and write Core like + rating via IPC.
+        QVERIFY(sendIpc(sock, {{u"command"_s, u"queue-jump"_s}, {u"args"_s, QJsonObject{{u"index"_s, 0}}}}).value(u"ok"_s).toBool());
+        const QJsonObject rateM = sendIpc(sock, {
+            {u"command"_s, u"rate"_s},
+            {u"args"_s, QJsonObject{{u"path"_s, managedFlac}, {u"rating"_s, 75}}}
+        });
+        QVERIFY2(rateM.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(rateM).toJson(QJsonDocument::Compact)));
+        const QJsonObject likeM = sendIpc(sock, {
+            {u"command"_s, u"prefer"_s},
+            {u"args"_s, QJsonObject{{u"path"_s, managedFlac}, {u"preference"_s, u"like"_s}}}
+        });
+        QVERIFY2(likeM.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(likeM).toJson(QJsonDocument::Compact)));
+        QCOMPARE(likeM.value(u"status"_s).toObject().value(u"track"_s).toObject().value(u"preference"_s).toString(), u"like"_s);
+
+        // Verify clear works immediately on live track & ipcStatus, then set back to like.
+        const QJsonObject clearM = sendIpc(sock, {
+            {u"command"_s, u"prefer"_s},
+            {u"args"_s, QJsonObject{{u"path"_s, managedFlac}, {u"preference"_s, u"clear"_s}}}
+        });
+        QVERIFY2(clearM.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(clearM).toJson(QJsonDocument::Compact)));
+        QVERIFY(!clearM.value(u"status"_s).toObject().value(u"track"_s).toObject().contains(u"preference"_s));
+        QVERIFY(sendIpc(sock, {
+            {u"command"_s, u"prefer"_s},
+            {u"args"_s, QJsonObject{{u"path"_s, managedFlac}, {u"preference"_s, u"like"_s}}}
+        }).value(u"ok"_s).toBool());
+
+        // Dislike + rate ad-hoc track (row 1).
+        QVERIFY(sendIpc(sock, {
+            {u"command"_s, u"rate"_s},
+            {u"args"_s, QJsonObject{{u"path"_s, adHocFlac}, {u"rating"_s, 40}}}
+        }).value(u"ok"_s).toBool());
+        const QJsonObject dislikeA = sendIpc(sock, {
+            {u"command"_s, u"prefer"_s},
+            {u"args"_s, QJsonObject{{u"path"_s, adHocFlac}, {u"preference"_s, u"dislike"_s}}}
+        });
+        QVERIFY2(dislikeA.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(dislikeA).toJson(QJsonDocument::Compact)));
+
+        // Verify queue slice and serializeTrack report preferences immediately.
+        const QJsonObject sliceResp = sendIpc(sock, {
+            {u"command"_s, u"queue-slice"_s},
+            {u"args"_s, QJsonObject{{u"offset"_s, 0}, {u"limit"_s, 10}}}
+        });
+        QVERIFY(sliceResp.value(u"ok"_s).toBool());
+        const QJsonArray rows = sliceResp.value(u"tracks"_s).toArray();
+        QCOMPARE(rows.size(), 3);
+        QCOMPARE(rows.at(0).toObject().value(u"preference"_s).toString(), u"like"_s);
+        QCOMPARE(rows.at(1).toObject().value(u"preference"_s).toString(), u"dislike"_s);
+        QCOMPARE(fixture.core().m_runtimeIpcV2->serializeTrack(fixture.core().player()->queue().at(0), 0)
+                     .value(u"preference"_s).toString(), u"like"_s);
+        QCOMPARE(fixture.core().m_runtimeIpcV2->serializeTrack(fixture.core().player()->queue().at(1), 1)
+                     .value(u"preference"_s).toString(), u"dislike"_s);
+
+        // Shut down cleanly (must flush both core.sqlite and state.sqlite without manual saveQueueState).
+        QVERIFY(fixture.shutdown());
+    }
+
+    // Session 2: Fresh restart reproduces startup routing race (observationOwnersReady starts false during loadQueueState,
+    // then becomes true via serviceRoutingChanged).
+    {
+        NavigationFixture fixture([] { return new RuntimeTest::InertPlayback; }, RuntimeHost::Mode::Inline);
+        QVERIFY2(fixture.start([&](AppCore &core) {
+            ScanRoot root;
+            root.path = managedRoot;
+            root.libraryEnabled = true;
+            QVERIFY(core.database()->saveScanRoot(root));
+        }, 10000, &gen), qPrintable(fixture.startupError()));
+
+        auto &core = fixture.core();
+        auto *player = core.player();
+        QTRY_COMPARE_WITH_TIMEOUT(player->queue().size(), 3, 10000);
+
+        // 1. All 3 tracks survived in exact order with playable local bindings and URL display text intact!
+        QCOMPARE(player->queue().at(0).path, managedFlac);
+        QVERIFY(!player->queue().at(0).missing);
+        QVERIFY(player->queue().at(0).localFile && !player->queue().at(0).localFile->adHoc);
+        QCOMPARE(core.queueSession()->corePlaybackPath(player->queue().at(0)), managedFlac);
+
+        QCOMPARE(player->queue().at(1).path, adHocFlac);
+        QVERIFY(!player->queue().at(1).missing);
+        QVERIFY(player->queue().at(1).localFile && player->queue().at(1).localFile->adHoc);
+        QCOMPARE(core.queueSession()->corePlaybackPath(player->queue().at(1)), adHocFlac);
+
+        QCOMPARE(player->queue().at(2).path, extUri);
+        QCOMPARE(player->queue().at(2).title, extTitleWithUrl);
+        QCOMPARE(player->queue().at(2).artistName, extArtistWithUrl);
+        QCOMPARE(player->queue().at(2).albumTitle, extAlbumWithUrl);
+        QCOMPARE(player->queue().at(2).queueOccurrenceId, extOccurrenceId);
+        QCOMPARE(player->queue().at(2).extensionListingId, extListingId);
+
+        // 2. Local tracks and extension track have their Core ratings & like/dislike preferences restored across restart.
+        QCOMPARE(player->queue().at(0).effectiveRating0To100, 75);
+        QVERIFY(player->queue().at(0).hasCorePreference);
+        QCOMPARE(player->queue().at(0).corePreference, u"like"_s);
+        QCOMPARE(player->queue().at(1).effectiveRating0To100, 40);
+        QVERIFY(player->queue().at(1).hasCorePreference);
+        QCOMPARE(player->queue().at(1).corePreference, u"dislike"_s);
+        QCOMPARE(player->queue().at(2).effectiveRating0To100, 85);
+        QVERIFY(player->queue().at(2).hasCorePreference);
+        QCOMPARE(player->queue().at(2).corePreference, u"like"_s);
+
+        const QString sock = core.ipc()->serverPath();
+        const QJsonObject initialSlice = sendIpc(sock, {
+            {u"command"_s, u"queue-slice"_s},
+            {u"args"_s, QJsonObject{{u"offset"_s, 0}, {u"limit"_s, 10}}}
+        });
+        QVERIFY(initialSlice.value(u"ok"_s).toBool());
+        const QJsonArray initialRows = initialSlice.value(u"tracks"_s).toArray();
+        QCOMPARE(initialRows.at(0).toObject().value(u"preference"_s).toString(), u"like"_s);
+        QCOMPARE(initialRows.at(1).toObject().value(u"preference"_s).toString(), u"dislike"_s);
+        QCOMPARE(initialRows.at(2).toObject().value(u"preference"_s).toString(), u"like"_s);
+        QCOMPARE(core.ipcStatus().value(u"track"_s).toObject().value(u"preference"_s).toString(), u"like"_s);
+
+        // 3. Reproduce the startup routing race: run loadQueueState() while observationOwnersReady() is false
+        //    (ExtensionHost still loading connections/fingerprints), then fire serviceRoutingChanged with
+        //    observationOwnersReady() == true and verify live queue + currentTrack re-hydrate cleanly.
+        const auto loadingRouting = ServiceRoutingTable::build(
+            {}, {}, ServiceRoutingTable::ConnectionStorage::Loading, true);
+        QVERIFY(!loadingRouting->observationOwnersReady());
+        auto *session = core.queueSession();
+        session->setServiceRoutingProvider([loadingRouting] { return loadingRouting; });
+        session->setExtensionTrackHydrator(
+            [&core, loadingRouting](QVector<Track> &tracks) {
+                core.hydrateExtensionTracks(tracks, false, true, loadingRouting);
+            },
+            [&core]() { core.scheduleExtensionQueueBackfill(); });
+        session->m_restored = false;
+        QVERIFY(session->loadQueueState());
+
+        // Simulate restored current extension row while observationOwnersReady() is still false.
+        player->m_queueIndex = 2;
+        player->m_playNextInsertIndex = 3;
+        player->m_currentTrack = player->queue().at(2);
+        QCOMPARE(player->currentTrack().queueOccurrenceId, extOccurrenceId);
+        QVERIFY(!player->queue().at(2).localCatalogue.has_value());
+        QCOMPARE(player->queue().at(2).effectiveRating0To100, Rating::unset);
+        QVERIFY(!player->queue().at(2).hasCorePreference);
+
+        // Restore providers and emit serviceRoutingChanged with observationOwnersReady() == true!
+        const auto readyRouting = makeReadyRouting();
+        QVERIFY(readyRouting->observationOwnersReady());
+        session->setServiceRoutingProvider([&core] { return core.serviceRouting(); });
+        session->setExtensionTrackHydrator(
+            [&core](QVector<Track> &tracks) { core.hydrateExtensionTracks(tracks); },
+            [&core]() { core.scheduleExtensionQueueBackfill(); });
+        emit core.extensionHost()->serviceRoutingChanged(readyRouting);
+
+        // Live queue row 2 and currentTrack are re-hydrated without disturbing index or occurrence ID!
+        QCOMPARE(player->queueIndex(), 2);
+        QCOMPARE(player->playNextInsertIndex(), 3);
+        QCOMPARE(player->queue().at(2).queueOccurrenceId, extOccurrenceId);
+        QVERIFY(player->queue().at(2).localCatalogue.has_value());
+        QCOMPARE(player->queue().at(2).localCatalogue->recording, extRecordingId);
+        QVERIFY(player->queue().at(2).hasUserRating);
+        QCOMPARE(player->queue().at(2).effectiveRating0To100, 85);
+        QVERIFY(player->queue().at(2).hasCorePreference);
+        QCOMPARE(player->queue().at(2).corePreference, u"like"_s);
+
+        QCOMPARE(player->currentTrack().queueOccurrenceId, extOccurrenceId);
+        QCOMPARE(player->currentTrack().effectiveRating0To100, 85);
+        QCOMPARE(player->currentTrack().corePreference, u"like"_s);
+
+        // Verify IPC queue slice, serializeTrack, and ipcStatus all expose the re-hydrated rating and preference!
+        const QJsonObject afterSlice = sendIpc(sock, {
+            {u"command"_s, u"queue-slice"_s},
+            {u"args"_s, QJsonObject{{u"offset"_s, 0}, {u"limit"_s, 10}}}
+        });
+        QVERIFY(afterSlice.value(u"ok"_s).toBool());
+        const QJsonObject extRowJson = afterSlice.value(u"tracks"_s).toArray().at(2).toObject();
+        QCOMPARE(extRowJson.value(u"effective_rating"_s).toInt(), 85);
+        QCOMPARE(extRowJson.value(u"preference"_s).toString(), u"like"_s);
+        QCOMPARE(core.m_runtimeIpcV2->serializeTrack(player->queue().at(2), 2).value(u"preference"_s).toString(), u"like"_s);
+        const QJsonObject statusTrack = core.ipcStatus().value(u"track"_s).toObject();
+        QCOMPARE(statusTrack.value(u"effective_rating"_s).toInt(), 85);
+        QCOMPARE(statusTrack.value(u"preference"_s).toString(), u"like"_s);
+
+        QVERIFY(fixture.shutdown());
+    }
+}
+
+void TestCoreAdHocFiles::queueStructureFingerprintDetectsLocalBindingAndPathChanges()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString rootDir = temp.filePath(u"profile"_s);
+    const auto setup = initSelectedProfile(rootDir);
+    QVERIFY(setup.has_value());
+    const auto &gen = setup->generation;
+
+    NavigationFixture fixture([] { return new RuntimeTest::InertPlayback; }, RuntimeHost::Mode::Inline);
+    QVERIFY2(fixture.start({}, 10000, &gen), qPrintable(fixture.startupError()));
+
+    auto *player = fixture.core().player();
+    auto *session = fixture.core().queueSession();
+
+    Track t;
+    t.path = temp.filePath(u"a.flac"_s);
+    t.title = u"Track A"_s;
+    t.localFile = LocalFileIdentity{u"file_01aaaaaaaaaaaaaaaaaaaaaaaa"_s, 1, {}, true};
+    t.localCatalogue = LocalCatalogueIdentity{};
+    t.localCatalogue->recording = u"recording_01aaaaaaaaaaaaaaaaaaaaaaaa"_s;
+    player->resetQueue({t}, 0);
+
+    const QByteArray fpBase = session->currentQueueStructureFingerprint();
+    QVERIFY(!fpBase.isEmpty());
+
+    // Changing localFile->id changes the fingerprint.
+    player->m_queue[0].localFile->id = u"file_01bbbbbbbbbbbbbbbbbbbbbbbb"_s;
+    const QByteArray fpFileIdChanged = session->currentQueueStructureFingerprint();
+    QVERIFY(fpFileIdChanged != fpBase);
+
+    // Changing track.path changes the fingerprint.
+    player->m_queue[0].path = temp.filePath(u"b.flac"_s);
+    const QByteArray fpPathChanged = session->currentQueueStructureFingerprint();
+    QVERIFY(fpPathChanged != fpFileIdChanged);
+    QVERIFY(fpPathChanged != fpBase);
+
+    QVERIFY(fixture.shutdown());
 }
 
 QTEST_MAIN(TestCoreAdHocFiles)

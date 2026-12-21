@@ -136,6 +136,9 @@ struct Track {
     // In-memory hint of the service's reported like state ("like", "dislike",
     // "indifferent"), used for zero-cost preference sync at playback time.
     QString extensionLikeStatus;
+    // Core personal preference annotation ("like", "dislike", or empty when cleared/unset).
+    QString corePreference;
+    bool hasCorePreference = false;
     // Non-secret catalogue item keys for "Go to album" and "Go to artist" navigation.
     QString extensionAlbumKey;
     QString extensionArtistKey;
@@ -238,6 +241,18 @@ struct Track {
     {
         return !localFile && (extensionListing.has_value() || !extensionListingError.isEmpty()
             || isExtensionMedia(path));
+    }
+
+    QString effectivePreference() const
+    {
+        if (hasCorePreference) {
+            return (corePreference == QLatin1String("like") || corePreference == QLatin1String("dislike"))
+                ? corePreference
+                : QString{};
+        }
+        return (extensionLikeStatus == QLatin1String("like") || extensionLikeStatus == QLatin1String("dislike"))
+            ? extensionLikeStatus
+            : QString{};
     }
 
     QString selectionKey() const
