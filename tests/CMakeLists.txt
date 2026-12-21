@@ -35,9 +35,11 @@ add_library(muzaiten_playback_qt STATIC
     ../src/playback/QtPlaybackBackend.cpp
     ../src/playback/QtPlaybackBackend.h
 )
+set_target_properties(muzaiten_playback_qt PROPERTIES AUTOMOC ON)
 target_include_directories(muzaiten_playback_qt PUBLIC ../src)
 target_link_libraries(muzaiten_playback_qt PUBLIC testlib::playback PRIVATE Qt6::Multimedia)
 target_compile_features(muzaiten_playback_qt PUBLIC cxx_std_26)
+muzaiten_use_qt_pch(muzaiten_playback_qt)
 
 add_executable(test_runtime_values test_runtime_values.cpp)
 target_link_libraries(test_runtime_values PRIVATE testlib::player testlib::playback Qt6::Core Qt6::Test)
@@ -276,21 +278,35 @@ function(add_muzaiten_test name source)
 endfunction()
 
 # Every test executable in this directory draws offscreen, however it is
-# declared: the link runs once all of the directory's targets exist.
+# declared: the deferred hook runs once all of the directory's targets exist,
+# and also opts QTest executables into AUTOMOC and .qrc targets into AUTORCC.
 add_library(muzaiten_test_offscreen OBJECT TestOffscreenPlatform.cpp)
 target_link_libraries(muzaiten_test_offscreen PUBLIC Qt6::Core)
 target_compile_features(muzaiten_test_offscreen PRIVATE cxx_std_26)
-function(link_muzaiten_test_offscreen)
+function(configure_muzaiten_test_targets)
     get_property(test_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
     foreach(test_target IN LISTS test_targets)
         get_target_property(test_target_type ${test_target} TYPE)
         get_target_property(test_qt_free ${test_target} MUZAITEN_QT_FREE)
         if(test_target_type STREQUAL "EXECUTABLE" AND NOT test_qt_free)
             target_link_libraries(${test_target} PRIVATE muzaiten_test_offscreen)
+            get_target_property(test_links ${test_target} LINK_LIBRARIES)
+            if(test_target MATCHES "^test_" AND "Qt6::Test" IN_LIST test_links)
+                set_target_properties(${test_target} PROPERTIES AUTOMOC ON)
+            endif()
+        endif()
+        get_target_property(test_sources ${test_target} SOURCES)
+        if(test_sources)
+            foreach(test_src IN LISTS test_sources)
+                if(test_src MATCHES "\\.qrc$")
+                    set_target_properties(${test_target} PROPERTIES AUTORCC ON)
+                    break()
+                endif()
+            endforeach()
         endif()
     endforeach()
 endfunction()
-cmake_language(DEFER CALL link_muzaiten_test_offscreen)
+cmake_language(DEFER CALL configure_muzaiten_test_targets)
 
 add_muzaiten_test(test_rating test_rating.cpp)
 foreach(collection_test observed_playlists observed_draft observed_playback remote_playlist)

@@ -14,9 +14,9 @@ include(GNUInstallDirs)
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_AUTOMOC ON)
-set(CMAKE_AUTOUIC ON)
-set(CMAKE_AUTORCC ON)
+set(CMAKE_AUTOMOC OFF)
+set(CMAKE_AUTOUIC OFF)
+set(CMAKE_AUTORCC OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # No source is a C++ module. Scanning for them costs an extra preprocessor pass
@@ -27,12 +27,43 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 # in __FILE__ alike, so an object does not depend on where its checkout lives
 # and a compiler cache can hand it to every other checkout.
 add_compile_options(
-    $<$<C_COMPILER_ID:GNU,Clang>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=>
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=>
+    $<$<AND:$<COMPILE_LANGUAGE:C>,$<C_COMPILER_ID:GNU,Clang>>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang>>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=>
 )
 
-# Preserve full DWARF for packaged binaries and test helpers. Check the actual
-# linker selected for this configuration, including the Makefile's fast linker.
+# RelWithDebInfo emits compact line-table DWARF (-g1) and compressed debug
+# sections (-gz=zstd) by default so dev objects, archives, and links stay small
+# while preserving clean stack traces. Release does not emit debug info.
+include(CheckCCompilerFlag)
+include(CheckCXXCompilerFlag)
+option(MUZAITEN_FULL_DEBUG_INFO "Emit full DWARF debug info in RelWithDebInfo builds" OFF)
+if(NOT MUZAITEN_FULL_DEBUG_INFO)
+    add_compile_options(
+        $<$<AND:$<CONFIG:RelWithDebInfo>,$<COMPILE_LANGUAGE:C>,$<C_COMPILER_ID:GNU,Clang>>:-g1>
+        $<$<AND:$<CONFIG:RelWithDebInfo>,$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang>>:-g1>
+    )
+endif()
+foreach(codec zstd zlib)
+    check_c_compiler_flag("-gz=${codec}" MUZAITEN_C_DEBUG_GZ_${codec})
+    if(MUZAITEN_C_DEBUG_GZ_${codec})
+        add_compile_options(
+            $<$<AND:$<CONFIG:RelWithDebInfo>,$<COMPILE_LANGUAGE:C>>:-gz=${codec}>
+        )
+        break()
+    endif()
+endforeach()
+foreach(codec zstd zlib)
+    check_cxx_compiler_flag("-gz=${codec}" MUZAITEN_CXX_DEBUG_GZ_${codec})
+    if(MUZAITEN_CXX_DEBUG_GZ_${codec})
+        add_compile_options(
+            $<$<AND:$<CONFIG:RelWithDebInfo>,$<COMPILE_LANGUAGE:CXX>>:-gz=${codec}>
+        )
+        break()
+    endif()
+endforeach()
+
+# Compress DWARF debug sections in linked binaries and test helpers. Check the
+# actual linker selected for this configuration, including the fast linker.
 include(CheckLinkerFlag)
 foreach(codec zstd zlib)
     check_linker_flag(CXX "LINKER:--compress-debug-sections=${codec}" MUZAITEN_LINK_DEBUG_${codec})
@@ -1129,6 +1160,72 @@ function(muzaiten_configure_executable target)
     )
 endfunction()
 
+# Shared precompiled header anchor for Qt6-bearing C++ libraries (-fPIC).
+# Kept as an OBJECT library so it produces no archive and stays out of
+# TestLibraries.cmake. The anchor source is written only when missing so
+# reconfiguring does not bump its timestamp and invalidate the PCH.
+set(MUZAITEN_QT_PCH_ANCHOR "${CMAKE_CURRENT_BINARY_DIR}/generated/qt_pch_anchor.cpp")
+if(NOT EXISTS "${MUZAITEN_QT_PCH_ANCHOR}")
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    file(WRITE "${MUZAITEN_QT_PCH_ANCHOR}"
+        "// Anchor translation unit for the shared Qt6 Core precompiled header.\n")
+endif()
+add_library(muzaiten_qt_pch OBJECT "${MUZAITEN_QT_PCH_ANCHOR}")
+muzaiten_configure_library(muzaiten_qt_pch)
+target_link_libraries(muzaiten_qt_pch PRIVATE Qt6::Core)
+target_compile_options(muzaiten_qt_pch PRIVATE
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang>>:-pthread>
+)
+target_precompile_headers(muzaiten_qt_pch PRIVATE
+    <QByteArray>
+    <QCryptographicHash>
+    <QDateTime>
+    <QDir>
+    <QFile>
+    <QFileInfo>
+    <QHash>
+    <QJsonArray>
+    <QJsonDocument>
+    <QJsonObject>
+    <QJsonValue>
+    <QList>
+    <QMap>
+    <QObject>
+    <QPointer>
+    <QRegularExpression>
+    <QSet>
+    <QString>
+    <QStringList>
+    <QTimer>
+    <QUrl>
+    <QUuid>
+    <QVector>
+    <algorithm>
+    <cstdint>
+    <filesystem>
+    <functional>
+    <memory>
+    <optional>
+    <string>
+    <string_view>
+    <unordered_map>
+    <variant>
+    <vector>
+)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_LAUNCHER MATCHES "ccache")
+    target_compile_options(muzaiten_qt_pch PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fpch-preprocess>)
+endif()
+
+function(muzaiten_use_qt_pch target)
+    target_precompile_headers(${target} REUSE_FROM muzaiten_qt_pch)
+    target_compile_options(${target} PRIVATE
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang>>:-pthread>
+    )
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_LAUNCHER MATCHES "ccache")
+        target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fpch-preprocess>)
+    endif()
+endfunction()
+
 add_library(muzaiten_version STATIC "${CMAKE_CURRENT_BINARY_DIR}/generated/Version.cpp")
 set_target_properties(muzaiten_version PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 target_include_directories(muzaiten_version PRIVATE src)
@@ -1153,8 +1250,8 @@ target_compile_options(muzaiten_lastfm_credentials PRIVATE
 
 add_library(muzaiten_store_paths STATIC
     src/app/AppPaths.cpp src/app/StorePathChecks.cpp src/domain/CorePath.cpp)
-set_target_properties(muzaiten_store_paths PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_library(muzaiten_store_paths)
+muzaiten_use_qt_pch(muzaiten_store_paths)
 target_link_libraries(muzaiten_store_paths PUBLIC Qt6::Core PRIVATE muzaiten_musicdata ${MUZAITEN_SQLITE_TARGET})
 
 add_library(muzaiten_domain STATIC
@@ -1199,8 +1296,8 @@ add_library(muzaiten_domain STATIC
     src/domain/HistoryCounts.cpp
     src/domain/HistoryCountGraph.cpp
 )
-set_target_properties(muzaiten_domain PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_library(muzaiten_domain)
+muzaiten_use_qt_pch(muzaiten_domain)
 target_link_libraries(muzaiten_domain PUBLIC muzaiten_musicdata muzaiten_store_paths
     PRIVATE muzaiten_core Qt6::Sql ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB PkgConfig::TAGLIB PkgConfig::FFMPEG)
 
@@ -1258,7 +1355,9 @@ target_compile_definitions(muzaiten_helper_paths PRIVATE
 muzaiten_require_qt_free(muzaiten_helper_paths "")
 
 add_library(muzaiten_core STATIC ${MUZAITEN_CORE_SOURCES})
+set_target_properties(muzaiten_core PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_core)
+muzaiten_use_qt_pch(muzaiten_core)
 target_link_libraries(muzaiten_core PUBLIC muzaiten_helper_paths muzaiten_store_paths Qt6::Core ${MUZAITEN_ALLOCATOR_TARGET} PRIVATE PkgConfig::ZSTD)
 if(MUZAITEN_ACTIVE_ALLOCATOR STREQUAL "mimalloc")
     target_compile_definitions(muzaiten_core PUBLIC MUZAITEN_HAVE_MIMALLOC=1)
@@ -1287,40 +1386,50 @@ set_source_files_properties(src/search/fold/FoldData.cpp PROPERTIES OBJECT_DEPEN
 
 add_library(muzaiten_search STATIC ${MUZAITEN_SEARCH_SOURCES} ${MUZAITEN_FOLD_GENERATED})
 muzaiten_configure_library(muzaiten_search)
+muzaiten_use_qt_pch(muzaiten_search)
 target_link_libraries(muzaiten_search PUBLIC muzaiten_core Qt6::Core PRIVATE Qt6::Sql)
 
 add_library(muzaiten_sql STATIC ${MUZAITEN_SQL_SOURCES})
 muzaiten_configure_library(muzaiten_sql)
+muzaiten_use_qt_pch(muzaiten_sql)
 target_link_libraries(muzaiten_sql PUBLIC Qt6::Core Qt6::Sql PRIVATE ${MUZAITEN_SQLITE_TARGET})
 
 add_library(muzaiten_db STATIC ${MUZAITEN_DB_SOURCES})
+set_target_properties(muzaiten_db PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_db)
+muzaiten_use_qt_pch(muzaiten_db)
 target_link_libraries(muzaiten_db PUBLIC muzaiten_core muzaiten_search muzaiten_sql Qt6::Core Qt6::Sql)
 
 add_library(muzaiten_features STATIC ${MUZAITEN_FEATURES_SOURCES})
 muzaiten_configure_library(muzaiten_features)
+muzaiten_use_qt_pch(muzaiten_features)
 target_link_libraries(muzaiten_features PUBLIC muzaiten_core Qt6::Core Qt6::Sql PRIVATE muzaiten_sql)
 
 add_library(muzaiten_audio_fingerprint STATIC src/features/AudioFingerprint.cpp)
-set_target_properties(muzaiten_audio_fingerprint PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_library(muzaiten_audio_fingerprint)
+muzaiten_use_qt_pch(muzaiten_audio_fingerprint)
 target_link_libraries(muzaiten_audio_fingerprint PUBLIC Qt6::Core PRIVATE PkgConfig::Chromaprint ${MUZAITEN_SQLITE_TARGET})
 
 add_library(muzaiten_authority STATIC src/authority/AuthorityClient.cpp)
-set_target_properties(muzaiten_authority PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_library(muzaiten_authority)
+muzaiten_use_qt_pch(muzaiten_authority)
 target_link_libraries(muzaiten_authority PUBLIC muzaiten_domain muzaiten_audio_fingerprint Qt6::Core Qt6::Network PRIVATE muzaiten_version PkgConfig::GLIB)
 
 add_library(muzaiten_reco STATIC ${MUZAITEN_RECO_SOURCES})
 muzaiten_configure_library(muzaiten_reco)
+muzaiten_use_qt_pch(muzaiten_reco)
 target_link_libraries(muzaiten_reco PUBLIC muzaiten_core Qt6::Core PRIVATE muzaiten_catalogue_search muzaiten_db muzaiten_domain muzaiten_features Qt6::Sql PkgConfig::GLIB)
 
 add_library(muzaiten_scrobble STATIC ${MUZAITEN_SCROBBLE_SOURCES})
+set_target_properties(muzaiten_scrobble PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_scrobble)
+muzaiten_use_qt_pch(muzaiten_scrobble)
 target_link_libraries(muzaiten_scrobble PUBLIC muzaiten_core muzaiten_sql Qt6::Core Qt6::Network Qt6::Sql PRIVATE muzaiten_version muzaiten_db muzaiten_musicdata)
 
 add_library(muzaiten_playlist STATIC ${MUZAITEN_PLAYLIST_SOURCES})
+set_target_properties(muzaiten_playlist PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_playlist)
+muzaiten_use_qt_pch(muzaiten_playlist)
 target_link_libraries(muzaiten_playlist PUBLIC
     muzaiten_core
     muzaiten_search
@@ -1330,11 +1439,15 @@ target_link_libraries(muzaiten_playlist PUBLIC
 )
 
 add_library(muzaiten_player STATIC ${MUZAITEN_PLAYER_SOURCES})
+set_target_properties(muzaiten_player PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_player)
+muzaiten_use_qt_pch(muzaiten_player)
 target_link_libraries(muzaiten_player PUBLIC muzaiten_core Qt6::Core PRIVATE muzaiten_musicdata PkgConfig::GLIB)
 
 add_library(muzaiten_playback STATIC ${MUZAITEN_PLAYBACK_SOURCES})
+set_target_properties(muzaiten_playback PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_playback)
+muzaiten_use_qt_pch(muzaiten_playback)
 target_link_libraries(muzaiten_playback PUBLIC muzaiten_core Qt6::Core PRIVATE muzaiten_audio_fingerprint Qt6::Network PkgConfig::GSTREAMER)
 if(PIPEWIRE_FOUND)
     target_link_libraries(muzaiten_playback PRIVATE PkgConfig::PIPEWIRE)
@@ -1343,7 +1456,9 @@ endif()
 
 add_library(muzaiten_scanner STATIC ${MUZAITEN_SCANNER_SOURCES}
     src/domain/binding/LocalFileBinding.cpp)
+set_target_properties(muzaiten_scanner PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_scanner)
+muzaiten_use_qt_pch(muzaiten_scanner)
 target_link_libraries(muzaiten_scanner PUBLIC
     muzaiten_core
     muzaiten_db
@@ -1353,15 +1468,21 @@ target_link_libraries(muzaiten_scanner PUBLIC
 )
 
 add_library(muzaiten_ipc STATIC ${MUZAITEN_IPC_SOURCES})
+set_target_properties(muzaiten_ipc PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_ipc)
+muzaiten_use_qt_pch(muzaiten_ipc)
 target_link_libraries(muzaiten_ipc PUBLIC muzaiten_core Qt6::Core Qt6::Network)
 
 add_library(muzaiten_mpd STATIC ${MUZAITEN_MPD_SOURCES})
+set_target_properties(muzaiten_mpd PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_mpd)
+muzaiten_use_qt_pch(muzaiten_mpd)
 target_link_libraries(muzaiten_mpd PUBLIC muzaiten_core Qt6::Core Qt6::Network PRIVATE muzaiten_db)
 
 add_library(muzaiten_mpris STATIC ${MUZAITEN_MPRIS_SOURCES})
+set_target_properties(muzaiten_mpris PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_mpris)
+muzaiten_use_qt_pch(muzaiten_mpris)
 target_link_libraries(muzaiten_mpris PUBLIC muzaiten_core muzaiten_player Qt6::Core Qt6::DBus PRIVATE muzaiten_db)
 
 add_library(muzaiten_catalogue_search STATIC
@@ -1370,7 +1491,9 @@ add_library(muzaiten_catalogue_search STATIC
     src/search/SearchSource.cpp
     src/search/SearchWorker.cpp
 )
+set_target_properties(muzaiten_catalogue_search PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_catalogue_search)
+muzaiten_use_qt_pch(muzaiten_catalogue_search)
 target_link_libraries(muzaiten_catalogue_search
     PUBLIC muzaiten_db muzaiten_domain muzaiten_scanner muzaiten_search
     PRIVATE PkgConfig::GLIB
@@ -1435,7 +1558,9 @@ target_link_libraries(muzaiten-artwork-signer PRIVATE PkgConfig::SODIUM)
 muzaiten_require_qt_free(muzaiten-artwork-signer "")
 
 add_library(muzaiten_artwork STATIC ${MUZAITEN_ARTWORK_SOURCES})
+set_target_properties(muzaiten_artwork PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_artwork)
+muzaiten_use_qt_pch(muzaiten_artwork)
 target_link_libraries(muzaiten_artwork
     PUBLIC muzaiten_core Qt6::Core Qt6::Sql
     PRIVATE PkgConfig::TAGLIB PNG::PNG JPEG::JPEG
@@ -1462,8 +1587,15 @@ if(GIF_FOUND)
 endif()
 muzaiten_require_headless(muzaiten_artwork "")
 
+# ExtensionSecrets.cpp must include <libsecret/secret.h> (GLib/GIO, whose
+# structs use a `signals` field) before Qt's keyword macros are defined.
+set_source_files_properties(src/extensions/ExtensionSecrets.cpp PROPERTIES
+    SKIP_PRECOMPILE_HEADERS ON
+)
 add_library(muzaiten_runtime STATIC ${MUZAITEN_RUNTIME_SOURCES})
+set_target_properties(muzaiten_runtime PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_runtime)
+muzaiten_use_qt_pch(muzaiten_runtime)
 qt_add_resources(muzaiten_runtime extension_release_worker PREFIX "/release"
     BASE src/extensions FILES src/extensions/release_worker.py)
 target_link_libraries(muzaiten_runtime PUBLIC
@@ -1480,6 +1612,7 @@ target_link_libraries(muzaiten_runtime PUBLIC
 
 add_library(muzaiten_ui_data STATIC ${MUZAITEN_UI_DATA_SOURCES})
 muzaiten_configure_library(muzaiten_ui_data)
+muzaiten_use_qt_pch(muzaiten_ui_data)
 target_link_libraries(muzaiten_ui_data PUBLIC
     muzaiten_core
     muzaiten_domain
@@ -1498,6 +1631,7 @@ muzaiten_require_headless(muzaiten_runtime "")
 # needed), so the binary links the DB and search engine alongside the IPC socket.
 add_library(muzaiten_cli STATIC src/cli/SearchCli.cpp)
 muzaiten_configure_library(muzaiten_cli)
+muzaiten_use_qt_pch(muzaiten_cli)
 target_link_libraries(muzaiten_cli PUBLIC muzaiten_catalogue_search Qt6::Core)
 
 add_executable(muzaiten
@@ -1830,6 +1964,7 @@ if(BUILD_TESTING)
     include(tests/qt-reference.cmake)
     include(cmake/TestLibraries.cmake)
     add_executable(test_local_file_errors tests/test_local_file_errors.cpp)
+    set_target_properties(test_local_file_errors PROPERTIES AUTOMOC ON)
     target_include_directories(test_local_file_errors PRIVATE src)
     target_link_libraries(test_local_file_errors PRIVATE testlib::runtime Qt6::Core Qt6::Test)
     target_compile_features(test_local_file_errors PRIVATE cxx_std_26)

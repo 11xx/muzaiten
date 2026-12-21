@@ -145,6 +145,15 @@ foreach(frontend_target
     target_link_libraries(${frontend_target} PUBLIC muzaiten_runtime Qt6::Concurrent)
 endforeach()
 
+foreach(ui_target
+    muzaiten_ui_support muzaiten_ui_search muzaiten_ui_tables
+    muzaiten_ui_library muzaiten_ui_scrobble muzaiten_ui_dialogs
+    muzaiten_ui_app muzaiten_app)
+    set_target_properties(${ui_target} PROPERTIES AUTOMOC ON)
+    muzaiten_use_qt_pch(${ui_target})
+endforeach()
+
 add_executable(muzaiten-qt-fixture src/app/main.cpp resources/resources.qrc)
+set_target_properties(muzaiten-qt-fixture PROPERTIES AUTORCC ON)
 muzaiten_configure_executable(muzaiten-qt-fixture)
 target_link_libraries(muzaiten-qt-fixture PRIVATE muzaiten_app muzaiten_ui_app)

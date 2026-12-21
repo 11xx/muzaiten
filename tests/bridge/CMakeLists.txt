@@ -23,6 +23,7 @@ add_test(NAME test_legacy_preparation
 set_tests_properties(test_legacy_preparation PROPERTIES TIMEOUT 240 LABELS publication)
 
 add_executable(test_legacy_delivery_authority delivery_authority.cpp)
+set_target_properties(test_legacy_delivery_authority PROPERTIES AUTOMOC ON)
 target_include_directories(test_legacy_delivery_authority PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
 target_link_libraries(test_legacy_delivery_authority PRIVATE testlib::app testlib::ui_app testlib::domain Qt6::Test)
 target_compile_features(test_legacy_delivery_authority PRIVATE cxx_std_26)
@@ -35,6 +36,7 @@ set_tests_properties(test_legacy_delivery PROPERTIES TIMEOUT 150 LABELS publicat
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORMTHEME=")
 
 add_executable(test_migrated_playback_caller migrated_playback.cpp)
+set_target_properties(test_migrated_playback_caller PROPERTIES AUTOMOC ON)
 target_include_directories(test_migrated_playback_caller PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
 target_link_libraries(test_migrated_playback_caller PRIVATE testlib::runtime testlib::domain testlib::search testlib::reco Qt6::Test)
 target_compile_features(test_migrated_playback_caller PRIVATE cxx_std_26)

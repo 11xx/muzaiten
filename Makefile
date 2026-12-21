@@ -43,7 +43,10 @@ COMPILER_CACHE             ?= $(shell command -v ccache 2>/dev/null)
 # A seed cache stores file-clonable ccache objects. A fresh configure in each
 # checkout resolves local paths, private headers, flags and generated sources.
 seed_cache = $(abspath $(BUILD_DIR))/.seed-ccache
-cache_options = base_dir=$(CURDIR)$(if $(wildcard $(seed_cache)/.),;cache_dir=$(seed_cache);file_clone=true;hard_link=false)
+cache_options = base_dir=$(CURDIR);sloppiness=pch_defines,time_macros$(if $(wildcard $(seed_cache)/.),;cache_dir=$(seed_cache);file_clone=true;hard_link=false)
+# Default parallelism for prepare-landing: half of available CPUs, clamped to
+# [2, 8], while honoring any caller-supplied CMAKE_BUILD_PARALLEL_LEVEL.
+default_landing_parallel = $(shell n=$$(nproc 2>/dev/null || echo 4); p=$$((n / 2)); [ $$p -lt 2 ] && p=2; [ $$p -gt 8 ] && p=8; echo $$p)
 QT_QPA_PLATFORM            ?= offscreen
 MUZAITEN_LASTFM_API_KEY    ?=
 MUZAITEN_LASTFM_SHARED_SECRET ?=
@@ -153,7 +156,7 @@ prepare-landing: override BUILD_TESTING := ON
 prepare-landing: BUILD_TARGETS := --target landing-inputs
 prepare-landing: override MUZAITEN_LASTFM_API_KEY :=
 prepare-landing: override MUZAITEN_LASTFM_SHARED_SECRET :=
-prepare-landing: export CMAKE_BUILD_PARALLEL_LEVEL := 2
+prepare-landing: export CMAKE_BUILD_PARALLEL_LEVEL ?= $(default_landing_parallel)
 build prepare-landing: configure
 	@if [ -f "$(BUILD_DIR)/toolchain-changed.stamp" ]; then \
 		rm -f "$(BUILD_DIR)/toolchain-changed.stamp"; \

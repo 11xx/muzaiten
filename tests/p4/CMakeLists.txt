@@ -15,6 +15,7 @@ add_library(muzaiten_p4_harness STATIC
     harness/ProcessResourceProbe.h
     harness/ProcessResourceProbe.cpp
 )
+set_target_properties(muzaiten_p4_harness PROPERTIES AUTOMOC ON)
 target_include_directories(muzaiten_p4_harness PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${PROJECT_SOURCE_DIR}/src"
@@ -30,6 +31,7 @@ target_link_libraries(muzaiten_p4_harness PUBLIC
     Qt6::Test
     ${MUZAITEN_SQLITE_TARGET}
 )
+muzaiten_use_qt_pch(muzaiten_p4_harness)
 
 # Pure in-process core, identity, undo, preconditions & prepared-advance stability
 add_executable(test_p4_core_undo test_p4_core_undo.cpp)
@@ -92,6 +94,15 @@ add_test(NAME test_p4_ipc_multiclient
     COMMAND "${Python3_EXECUTABLE}" -IB
         "${CMAKE_CURRENT_SOURCE_DIR}/check_ipc_multiclient.py"
         "${PROJECT_BINARY_DIR}"
+)
+
+set_target_properties(
+    test_p4_core_undo
+    test_p4_projections_and_cuts
+    test_p4_playback_instance
+    test_p4_scale_witness
+    test_p4_ipc_boundary
+    PROPERTIES AUTOMOC ON
 )
 
 set_tests_properties(
