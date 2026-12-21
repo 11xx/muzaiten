@@ -730,9 +730,13 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
         const auto version = artworkVersion(extensionId, subjectConnectionId, subjectUri,
                                             artworkRef, sha256, subjectProvisional, forceCheck);
         const bool hasLiveCatalogueHandle = !matchedRouteId.isNull() && !matchedHandle.isNull() && matchedSerial > 0;
+        // An account-scoped metadata entry blocks reading the private cached
+        // artworkRef, not a public mediaItem fetch when connectionId is empty.
+        const bool allowMediaItemFetch = !mediaItem.isEmpty()
+            && (!metaCacheBlockedByPin || connectionId.isEmpty());
         const bool canFetchByRefOrItem = m_core.m_extensions != nullptr
             && !extensionId.isEmpty()
-            && (!artworkRef.isEmpty() || (!mediaItem.isEmpty() && !metaCacheBlockedByPin))
+            && (!artworkRef.isEmpty() || allowMediaItemFetch)
             && m_core.m_extensions->canFetchTrackArtwork(extensionId, connectionId);
         const bool extFetchable = hasLiveCatalogueHandle || canFetchByRefOrItem;
 
@@ -2691,9 +2695,13 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
                 && item.catalogueSerial > 0
                 && m_catalogueRoutes.contains(item.routeId)
                 && m_core.m_extensions->hasCatalogueRoute(item.routeId);
+            // An account-scoped metadata entry blocks reading the private cached
+            // artworkRef, not a public mediaItem fetch when connectionId is empty.
+            const bool allowMediaItemFetch = !item.mediaItem.isEmpty()
+                && (!item.metaCacheBlockedByPin || item.connectionId.isEmpty());
             const bool canFetchByRefOrItem = !staleCatalogueHandle && m_core.m_extensions != nullptr
                 && !item.extensionId.isEmpty()
-                && (!item.artworkRef.isEmpty() || (!item.mediaItem.isEmpty() && !item.metaCacheBlockedByPin))
+                && (!item.artworkRef.isEmpty() || allowMediaItemFetch)
                 && m_core.m_extensions->canFetchTrackArtwork(item.extensionId, item.connectionId);
             const bool extFetchable = hasLiveCatalogueHandle || canFetchByRefOrItem;
             if (item.forceCheck) {

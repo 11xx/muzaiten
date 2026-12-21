@@ -495,6 +495,61 @@ QJsonObject ObservedPlaylists::lookup(const QString &service, const QString &acc
     });
 }
 
+QVector<ObservedPlaylists::ArtworkReceipt> ObservedPlaylists::readArtworkReceipts(
+    const QJsonArray &items, QString *error) const
+{
+    bool anyToken = false;
+    for (const auto &v : items) {
+        if (!v.toObject().value("artwork_receipt"_L1).toString().isEmpty()) {
+            anyToken = true;
+            break;
+        }
+    }
+    if (!anyToken) return {};
+    return accessStore(m_profile.data, false, error, [&](const Db &db) {
+        QVector<ArtworkReceipt> out(items.size());
+        if (sql::pragma(db, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='observed_artwork'") == 0) {
+            return out;
+        }
+        static const QRegularExpression validSha(u"\\A[0-9a-f]{64}\\z"_s);
+        QHash<QString, Object> parsed;
+        for (qsizetype i = 0; i < items.size(); ++i) {
+            const auto row = items.at(i).toObject();
+            const auto token = row.value("artwork_receipt"_L1).toString();
+            if (token.isEmpty()) continue;
+            if (!parsed.contains(token)) {
+                sql::Query q(db, "SELECT passage FROM observed_artwork WHERE token=?", token.toStdString());
+                Object saved;
+                if (q.next()) {
+                    const auto raw = QByteArray(q.text(0).data(), qsizetype(q.text(0).size()));
+                    if (ObservedArtwork::digest(raw) == token) {
+                        const auto doc = QJsonDocument::fromJson(raw);
+                        if (doc.isObject()) saved = doc.object();
+                    }
+                }
+                parsed.insert(token, saved);
+            }
+            const auto saved = parsed.value(token);
+            if (saved.isEmpty() || saved.value("owner"_L1) != ObservedArtwork::coordinate(row)) continue;
+            const auto state = saved.value("state"_L1).toString();
+            if (state != "matched"_L1 && state != "pending"_L1) continue;
+            ArtworkReceipt receipt;
+            receipt.recordingId = saved.value("recording"_L1).toString();
+            if (saved.contains("listing"_L1)) {
+                try {
+                    const auto listing = ObservedArtwork::unpack(saved.value("listing"_L1));
+                    receipt.listingId = QString::fromUtf8(md::textMember(listing, "id"));
+                } catch (const md::CodecError &) {
+                }
+            }
+            const auto digest = saved.value("digest"_L1).toString().toLower();
+            if (validSha.match(digest).hasMatch()) receipt.sha256 = digest;
+            out[i] = std::move(receipt);
+        }
+        return out;
+    });
+}
+
 QJsonObject ObservedPlaylists::observe(const Object &result, QString *error, const QString &appendTo) const
 {
     const auto root = cleanItem(result["item"_L1].toObject());

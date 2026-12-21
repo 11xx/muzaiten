@@ -10,6 +10,7 @@
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
+#include "domain/CoreSql.h"
 #include "domain/CoreStore.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/HistoryStore.h"
@@ -25,6 +26,7 @@
 #include "playback/PlaybackBackend.h"
 #include "player/PlayerCore.h"
 #include "projections/CatalogueCompiler.h"
+#include "runtime/ObservedPlaylists.h"
 #include "runtime/RuntimeHost.h"
 #include "runtime/RuntimeIpcV2.h"
 #include "scanner/ArtworkCodec.h"
@@ -953,6 +955,8 @@ private slots:
     void scrobbleThresholdIpcAndPersistence();
     void largeCommentPlaylistPagingAndRestartPreservation();
     void idleMemoryTrimDisarmsWhenIdleAndPreservesBrowseAndSearch();
+    void observedPlaylistsReadEnrichesArtworkWithAccountIsolation();
+    void playlistTracksHydratesAndUnpinnedMetaCacheAllowsPublicFetch();
 };
 
 void RuntimeIpcV2Test::umberActorsAcrossDedupExpiry()
@@ -10254,8 +10258,10 @@ for line in sys.stdin:
     QVERIFY(QTest::qWaitFor([&] {
         return admin.request(u"extensions-status"_s).value(u"storage_ready"_s).toBool();
     }, 10000));
-    QVERIFY(admin.request(u"extensions-enable"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
-    QVERIFY(admin.request(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+    const QJsonObject enRep = admin.request(u"extensions-enable"_s, {{u"id"_s, extId}});
+    QVERIFY2(enRep.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(enRep).toJson(QJsonDocument::Compact)));
+    const QJsonObject connRep = admin.request(u"extensions-connect"_s, {{u"id"_s, extId}});
+    QVERIFY2(connRep.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(connRep).toJson(QJsonDocument::Compact)));
     QVERIFY(waitForExtensionCatalogueReady(admin, extId));
 
     const QJsonObject openRep = admin.request(u"extension-catalogue-open"_s, {
@@ -12375,8 +12381,10 @@ for raw in sys.stdin:
     QVERIFY(QTest::qWaitFor([&] {
         return admin.request(u"extensions-status"_s).value(u"storage_ready"_s).toBool();
     }, 10000));
-    QVERIFY(admin.request(u"extensions-enable"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
-    QVERIFY(admin.request(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+    const QJsonObject enRep = admin.request(u"extensions-enable"_s, {{u"id"_s, extId}});
+    QVERIFY2(enRep.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(enRep).toJson(QJsonDocument::Compact)));
+    const QJsonObject connRep = admin.request(u"extensions-connect"_s, {{u"id"_s, extId}});
+    QVERIFY2(connRep.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(connRep).toJson(QJsonDocument::Compact)));
     QVERIFY(waitForExtensionCatalogueReady(admin, extId));
 
     const QJsonObject openRep = admin.request(u"extension-catalogue-open"_s, {
@@ -13923,6 +13931,776 @@ void RuntimeIpcV2Test::scrobbleThresholdIpcAndPersistence()
 
     afterRestart.close();
     fx.stop();
+}
+
+void RuntimeIpcV2Test::observedPlaylistsReadEnrichesArtworkWithAccountIsolation()
+{
+    using namespace Qt::StringLiterals;
+    using namespace muzaiten::domain;
+    using namespace muzaiten::musicdata;
+
+    const QString python = QStandardPaths::findExecutable(u"python3"_s);
+    if (python.isEmpty()) QSKIP("python3 is not available");
+
+    RuntimeFixture fx;
+    QVERIFY2(fx.seedCore(/*publishSelection=*/true), "Failed to seed Core profile");
+    QVERIFY(fx.corePath.has_value());
+    fx.selectEndpoint();
+
+    const QString extId = u"org.example.obsart"_s;
+    const QString extDir = QDir(fx.stateRoot).filePath(u"data/extensions"_s);
+    QVERIFY(QDir().mkpath(extDir));
+    const QString helperPath = QDir(extDir).filePath(u"obsart-helper.py"_s);
+    {
+        QFile py(helperPath);
+        QVERIFY(py.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray script = R"PY(#!/usr/bin/env python3
+import json, sys
+
+seq = 0
+pending = {}
+context = {}
+
+def send(kind, **fields):
+    print(json.dumps(dict(v=1, type=kind, **fields)), flush=True)
+
+def req(tag, method, params):
+    global seq
+    seq += 1
+    pending[seq] = tag
+    send("request", id=seq, method=method, params=params, deadline_ms=4000)
+
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    msg = json.loads(raw)
+    kind = msg["type"]
+    method = msg.get("method")
+    if kind == "hello":
+        send("hello", protocol_version=1,
+             extension={"id": "org.example.obsart", "version": "1.0.0"},
+             capabilities=msg["granted"])
+        req("connect", "connections.open", {"account": "acct-obs", "name": "Obs Fixture"})
+    elif kind == "reply":
+        tag = pending.pop(msg["id"], None)
+        data = msg.get("result", {})
+        if tag == "connect" and "connection" in data:
+            context = {"connection": data["connection"], "generation": data["generation"]}
+            for cap in ("catalogue", "resource.fetch"):
+                send("notify", name="status", data=dict(context, capability=cap, state="ready"))
+    elif kind == "request":
+        if method == "shutdown":
+            send("reply", id=msg["id"], result={})
+            break
+        send("reply", id=msg["id"], error=dict(context, code="unknown_method"))
+)PY";
+        QCOMPARE(py.write(script), script.size());
+        py.close();
+        QVERIFY(QFile::setPermissions(helperPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+    }
+    {
+        const QJsonObject manifest{
+            {u"manifest_version"_s, 1},
+            {u"id"_s, extId},
+            {u"name"_s, u"Fixture Observed Artwork"_s},
+            {u"version"_s, u"1.0.0"_s},
+            {u"executable"_s, helperPath},
+            {u"protocol_versions"_s, QJsonArray{1}},
+            {u"capabilities"_s, QJsonArray{u"connections"_s, u"catalogue"_s, u"resource.fetch"_s}},
+            {u"services"_s, QJsonArray{u"obsvc"_s}},
+            {u"service_items"_s, QJsonObject{
+                {u"track"_s, QJsonObject{
+                    {u"service"_s, u"obsvc"_s},
+                    {u"item"_s, u"track"_s},
+                    {u"playable"_s, true},
+                }},
+            }},
+            {u"destinations"_s, QJsonArray{QJsonObject{
+                {u"id"_s, u"home"_s},
+                {u"label"_s, u"Home"_s},
+            }}},
+        };
+        QFile mf(QDir(extDir).filePath(extId + u".extension.json"_s));
+        QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray bytes = QJsonDocument(manifest).toJson();
+        QCOMPARE(mf.write(bytes), bytes.size());
+    }
+
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto priorGen = qgetenv("MUZAITEN_STORE_GENERATION");
+    const auto restoreEnv = qScopeGuard([&] {
+        if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+        if (priorGen.isNull()) qunsetenv("MUZAITEN_STORE_GENERATION");
+        else qputenv("MUZAITEN_STORE_GENERATION", priorGen);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+    qputenv("MUZAITEN_STORE_GENERATION", "selected");
+
+    const auto parsedGen = GenerationId::parse(fx.coreGeneration.toStdString());
+    QVERIFY(parsedGen.has_value());
+    RuntimeHost runtime(RuntimeHost::Mode::Inline);
+    runtime.start(StoreGeneration::select(), *parsedGen);
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isReady(), 10000);
+    auto *app = runtime.inlineRuntime();
+    QVERIFY(app != nullptr && app->m_catalogueOwner != nullptr);
+
+    JsonIpcClient admin;
+    QVERIFY(admin.connectTo(fx.socketPath));
+    QVERIFY(admin.request(u"hello"_s, {
+        {u"client_id"_s, u"obs-art-admin"_s},
+        {u"access_tier"_s, u"admin"_s},
+    }).value(u"ok"_s).toBool());
+    QVERIFY(QTest::qWaitFor([&] {
+        return admin.request(u"extensions-status"_s).value(u"storage_ready"_s).toBool();
+    }, 10000));
+    const QJsonObject enRep = admin.request(u"extensions-enable"_s, {{u"id"_s, extId}});
+    QVERIFY2(enRep.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(enRep).toJson(QJsonDocument::Compact)));
+    const QJsonObject connRep = admin.request(u"extensions-connect"_s, {{u"id"_s, extId}});
+    QVERIFY2(connRep.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(connRep).toJson(QJsonDocument::Compact)));
+    QVERIFY(waitForExtensionCatalogueReady(admin, extId));
+
+    const auto routeEntry = app->serviceRouting()->extension(extId);
+    QVERIFY(routeEntry.has_value());
+    const QString connId = routeEntry->activeConnectionId;
+    const QString accountPin = routeEntry->activeAccountId;
+    QVERIFY(!connId.isEmpty() && !accountPin.isEmpty());
+
+    // Seed Core recording + listing + ops_observation_identity so ObservedArtwork::capture creates a receipt.
+    const std::string recId = TypeId::mint("recording").format();
+    const std::string listingId = TypeId::mint("listing").format();
+    const std::string linkId = TypeId::mint("link").format();
+    QString origin;
+    {
+        auto core = CoreStore::open(*fx.corePath);
+        QVERIFY(core.has_value());
+        auto install = core->installation();
+        QVERIFY(install.has_value());
+        origin = QString::fromStdString(install->writerOrigin);
+    }
+    const auto submitCore = [&](const QString &cmdId, auto payload) {
+        std::optional<CoreResult<CoreCommandOutcome>> out;
+        const auto req = app->m_catalogueOwner->submit(
+            app, muzaiten::domain::CoreCommand{cmdId.toStdString(), std::move(payload), {}},
+            [&](CoreResult<CoreCommandOutcome> res) { out.emplace(std::move(res)); });
+        QVERIFY2(req.has_value(), req.error().detail.c_str());
+        QVERIFY(QTest::qWaitFor([&] { return out.has_value(); }, 5000));
+        QVERIFY2(out->has_value(), out->error().detail.c_str());
+    };
+    {
+        auto rec = object();
+        setMember(rec, "id", stringValue(recId));
+        auto listing = object();
+        setMember(listing, "id", stringValue(listingId));
+        setMember(listing, "scope", stringValue("account"));
+        setMember(listing, "service", stringValue("obsvc"));
+        setMember(listing, "key", stringValue("trk-receipt"));
+        auto link = object();
+        setMember(link, "id", stringValue(linkId));
+        setMember(link, "origin", stringValue(origin.toStdString()));
+        setMember(link, "relation", stringValue("listing-of"));
+        setMember(link, "from", stringValue(listingId));
+        setMember(link, "to", stringValue(recId));
+        setMember(link, "state", stringValue("accepted"));
+        setMember(link, "at", Value{std::uint64_t{1}});
+        setMember(link, "supersedes", Value{Value::Array{}});
+        AdmitCatalogue batch;
+        batch.carrier = Carrier::Mhm;
+        batch.records = {
+            {RecordKind::Recording, encodeRecord(rec)},
+            {RecordKind::Listing, encodeRecord(listing)},
+            {RecordKind::Link, encodeRecord(link)},
+        };
+        submitCore(u"obs-art-seed"_s, std::move(batch));
+    }
+    {
+        detail::Database writer(fx.corePath->filePath().toStdString(), true);
+        detail::write(writer,
+                      "INSERT INTO ops_observation_identity VALUES(1,?,?,'obsvc','track','trk-receipt','listing',?)",
+                      extId.toStdString(), accountPin.toStdString(), listingId);
+    }
+
+    const QString receiptSha = QString(64, QLatin1Char('a'));
+    const QString privSha = QString(64, QLatin1Char('b'));
+    const QString pubSha = QString(64, QLatin1Char('c'));
+
+    const QString receiptUri = MediaRef{extId, u"trk-receipt"_s}.toUri();
+    const QString cacheUri = MediaRef{extId, u"trk-cache"_s}.toUri();
+    const QString pubUri = MediaRef{extId, u"trk-pub"_s}.toUri();
+
+    AppCore::CachedExtensionTrackMeta privMeta;
+    privMeta.artworkRef = u"priv-obs-ref"_s;
+    privMeta.artworkSha256 = privSha;
+    privMeta.listingId = u"listing_priv_cache"_s;
+    privMeta.recordingId = u"recording_priv_cache"_s;
+    privMeta.releaseId = u"release_priv_cache"_s;
+    app->m_extensionTrackMetaCache.insert(
+        u"ext-owner|1|"_s + extId + QLatin1Char('|') + connId + QLatin1Char('|') + cacheUri, privMeta);
+
+    AppCore::CachedExtensionTrackMeta pubMeta;
+    pubMeta.artworkRef = u"pub-obs-ref"_s;
+    pubMeta.artworkSha256 = pubSha;
+    pubMeta.listingId = u"listing_pub_obs"_s;
+    pubMeta.recordingId = u"recording_pub_obs"_s;
+    pubMeta.releaseId = u"release_pub_obs"_s;
+    app->m_extensionTrackMetaCache.insert(
+        u"ext-owner|0|"_s + extId + u"||"_s + pubUri, pubMeta);
+
+    const QJsonObject observation{
+        {u"kind"_s, u"item"_s},
+        {u"collection_kind"_s, u"finite"_s},
+        {u"ordering"_s, u"saved"_s},
+        {u"account_pin"_s, accountPin},
+        {u"session"_s, QJsonObject{
+            {u"extension_id"_s, extId},
+            {u"connection_id"_s, connId},
+            {u"connection_generation"_s, 1},
+            {u"process_generation"_s, 1},
+        }},
+        {u"item"_s, QJsonObject{
+            {u"kind"_s, u"playlist"_s},
+            {u"title"_s, u"Observed Art List"_s},
+            {u"source"_s, QJsonObject{{u"service"_s, u"obsvc"_s}, {u"item"_s, u"playlist"_s}, {u"key"_s, u"PL1"_s}}},
+        }},
+        {u"total_count"_s, 3},
+        {u"has_more"_s, false},
+        {u"items"_s, QJsonArray{
+            QJsonObject{
+                {u"kind"_s, u"track"_s},
+                {u"title"_s, u"Receipt Row"_s},
+                {u"occurrence_key"_s, u"occ-0"_s},
+                {u"source"_s, QJsonObject{{u"service"_s, u"obsvc"_s}, {u"item"_s, u"track"_s}, {u"key"_s, u"trk-receipt"_s}, {u"scope"_s, u"account"_s}}},
+                {u"listing"_s, QJsonObject{{u"service"_s, u"obsvc"_s}, {u"item"_s, u"track"_s}, {u"key"_s, u"trk-receipt"_s}, {u"scope"_s, u"account"_s}}},
+                {u"artwork"_s, QJsonObject{{u"sha256"_s, receiptSha}}},
+            },
+            QJsonObject{
+                {u"kind"_s, u"track"_s},
+                {u"title"_s, u"Private Cache Row"_s},
+                {u"occurrence_key"_s, u"occ-1"_s},
+                {u"source"_s, QJsonObject{{u"service"_s, u"obsvc"_s}, {u"item"_s, u"track"_s}, {u"key"_s, u"trk-cache"_s}, {u"scope"_s, u"account"_s}}},
+                {u"listing"_s, QJsonObject{{u"service"_s, u"obsvc"_s}, {u"item"_s, u"track"_s}, {u"key"_s, u"trk-cache"_s}, {u"scope"_s, u"account"_s}}},
+            },
+            QJsonObject{
+                {u"kind"_s, u"track"_s},
+                {u"title"_s, u"Public Row"_s},
+                {u"occurrence_key"_s, u"occ-2"_s},
+                {u"source"_s, QJsonObject{{u"service"_s, u"obsvc"_s}, {u"item"_s, u"track"_s}, {u"key"_s, u"trk-pub"_s}, {u"scope"_s, u"public"_s}}},
+                {u"listing"_s, QJsonObject{{u"service"_s, u"obsvc"_s}, {u"item"_s, u"track"_s}, {u"key"_s, u"trk-pub"_s}, {u"scope"_s, u"public"_s}}},
+            },
+        }},
+    };
+    QString obsErr;
+    const ObservedPlaylists obsStore(app->m_stores.profile());
+    const QJsonObject saved = obsStore.observe(observation, &obsErr);
+    QVERIFY2(!saved.isEmpty(), qPrintable(obsErr));
+    const QString obsId = saved.value(u"id"_s).toString();
+    QVERIFY(!obsId.isEmpty());
+
+    // Matching signed-in account: private cache row + receipt row + public row all enrich properly.
+    const QJsonObject readSignedIn = admin.request(u"observed-playlists"_s, {
+        {u"action"_s, u"read"_s},
+        {u"id"_s, obsId},
+    });
+    QVERIFY(readSignedIn.value(u"ok"_s).toBool());
+    const QJsonArray itemsIn = readSignedIn.value(u"items"_s).toArray();
+    QCOMPARE(itemsIn.size(), 3);
+
+    const QJsonObject r0 = itemsIn.at(0).toObject();
+    QCOMPARE(r0.value(u"path"_s).toString(), receiptUri);
+    QCOMPARE(r0.value(u"extension_id"_s).toString(), extId);
+    QCOMPARE(r0.value(u"extension_connection_id"_s).toString(), connId);
+    QCOMPARE(r0.value(u"recording_id"_s).toString(), QString::fromStdString(recId));
+    QCOMPARE(r0.value(u"listing_id"_s).toString(), QString::fromStdString(listingId));
+    QCOMPARE(r0.value(u"extension_artwork_sha256"_s).toString(), receiptSha);
+    QVERIFY(!r0.value(u"artwork_key"_s).toString().isEmpty());
+
+    const QJsonObject r1 = itemsIn.at(1).toObject();
+    Track expectedR1;
+    expectedR1.path = cacheUri;
+    expectedR1.extensionConnectionId = connId;
+    expectedR1.extensionArtworkRef = u"priv-obs-ref"_s;
+    expectedR1.extensionArtworkSha256 = privSha;
+    QCOMPARE(r1.value(u"path"_s).toString(), cacheUri);
+    QCOMPARE(r1.value(u"extension_id"_s).toString(), extId);
+    QCOMPARE(r1.value(u"extension_connection_id"_s).toString(), connId);
+    QCOMPARE(r1.value(u"extension_artwork_ref"_s).toString(), u"priv-obs-ref"_s);
+    QCOMPARE(r1.value(u"extension_artwork_sha256"_s).toString(), privSha);
+    QCOMPARE(r1.value(u"listing_id"_s).toString(), u"listing_priv_cache"_s);
+    QCOMPARE(r1.value(u"recording_id"_s).toString(), u"recording_priv_cache"_s);
+    QCOMPARE(r1.value(u"release_id"_s).toString(), u"release_priv_cache"_s);
+    QCOMPARE(r1.value(u"artwork_key"_s).toString(), RuntimeIpcV2::artworkKeyForTrack(expectedR1));
+
+    const QJsonObject r2 = itemsIn.at(2).toObject();
+    QCOMPARE(r2.value(u"path"_s).toString(), pubUri);
+    QCOMPARE(r2.value(u"extension_id"_s).toString(), extId);
+    QVERIFY(r2.value(u"extension_connection_id"_s).toString().isEmpty());
+    QCOMPARE(r2.value(u"extension_artwork_ref"_s).toString(), u"pub-obs-ref"_s);
+    QCOMPARE(r2.value(u"extension_artwork_sha256"_s).toString(), pubSha);
+    QCOMPARE(r2.value(u"listing_id"_s).toString(), u"listing_pub_obs"_s);
+    QCOMPARE(r2.value(u"recording_id"_s).toString(), u"recording_pub_obs"_s);
+    QCOMPARE(r2.value(u"release_id"_s).toString(), u"release_pub_obs"_s);
+    QVERIFY(!r2.value(u"artwork_key"_s).toString().isEmpty());
+
+    // Signed out / disabled provider: private cache entry must not leak, while Core receipt and public row remain.
+    QVERIFY(admin.request(u"extensions-disable"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+    const QJsonObject readSignedOut = admin.request(u"observed-playlists"_s, {
+        {u"action"_s, u"read"_s},
+        {u"id"_s, obsId},
+    });
+    QVERIFY(readSignedOut.value(u"ok"_s).toBool());
+    const QJsonArray itemsOut = readSignedOut.value(u"items"_s).toArray();
+    QCOMPARE(itemsOut.size(), 3);
+
+    QVERIFY(itemsOut.at(0).toObject().value(u"extension_connection_id"_s).toString().isEmpty());
+    QCOMPARE(itemsOut.at(0).toObject().value(u"recording_id"_s).toString(), QString::fromStdString(recId));
+    QCOMPARE(itemsOut.at(0).toObject().value(u"listing_id"_s).toString(), QString::fromStdString(listingId));
+
+    QVERIFY(itemsOut.at(1).toObject().value(u"extension_connection_id"_s).toString().isEmpty());
+    QVERIFY(itemsOut.at(1).toObject().value(u"extension_artwork_ref"_s).toString().isEmpty());
+    QVERIFY(itemsOut.at(1).toObject().value(u"listing_id"_s).toString().isEmpty());
+
+    QVERIFY(itemsOut.at(2).toObject().value(u"extension_connection_id"_s).toString().isEmpty());
+    QCOMPARE(itemsOut.at(2).toObject().value(u"extension_artwork_ref"_s).toString(), u"pub-obs-ref"_s);
+
+    // Stored SQLite archive rows remain unmutated.
+    const QJsonObject rawRead = obsStore.read(obsId, {}, &obsErr);
+    QVERIFY(!rawRead.isEmpty());
+    for (const auto &v : rawRead.value(u"items"_s).toArray()) {
+        const auto obj = v.toObject();
+        QVERIFY(!obj.contains(u"path"_s));
+        QVERIFY(!obj.contains(u"extension_id"_s));
+        QVERIFY(!obj.contains(u"extension_connection_id"_s));
+        QVERIFY(!obj.contains(u"extension_artwork_ref"_s));
+        QVERIFY(!obj.contains(u"artwork_key"_s));
+    }
+
+    admin.close();
+    runtime.shutdown();
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+}
+
+void RuntimeIpcV2Test::playlistTracksHydratesAndUnpinnedMetaCacheAllowsPublicFetch()
+{
+    using namespace Qt::StringLiterals;
+    using namespace muzaiten::domain;
+
+    const QString python = QStandardPaths::findExecutable(u"python3"_s);
+    if (python.isEmpty()) QSKIP("python3 is not available");
+
+    const auto jpgVec = makeGradientCoverJpegBytes(256, 256, 55);
+    QVERIFY(!jpgVec.empty());
+    const QByteArray jpgBytes(reinterpret_cast<const char *>(jpgVec.data()), static_cast<qsizetype>(jpgVec.size()));
+    const QString jpgSha = QString::fromLatin1(QCryptographicHash::hash(jpgBytes, QCryptographicHash::Sha256).toHex());
+
+    const QString extId = u"org.example.plart"_s;
+    const QString pubUri = MediaRef{extId, u"vid-pub-pl"_s}.toUri();
+    const QString privUri = MediaRef{extId, u"vid-priv-pl"_s}.toUri();
+    const QString privUriMismatched = MediaRef{extId, u"vid-priv-pl-2"_s}.toUri();
+
+    // 1. Core playlist + live extension helper: playlist-tracks hydrates public row without leaking private row,
+    //    and artwork-sync allows unpinned public mediaItem fetch while keeping mismatched non-empty pin blocked.
+    {
+        RuntimeFixture fx;
+        QVERIFY2(fx.seedCore(/*publishSelection=*/true), "Failed to seed Core profile");
+        QVERIFY(fx.corePath.has_value());
+        fx.selectEndpoint();
+
+        const QString extDir = QDir(fx.stateRoot).filePath(u"data/extensions"_s);
+        QVERIFY(QDir().mkpath(extDir));
+        const QString jpgPath = QDir(fx.tempDir.path()).filePath(u"plart-256.jpg"_s);
+        {
+            QFile f(jpgPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            QCOMPARE(f.write(jpgBytes), jpgBytes.size());
+        }
+        const QString logPath = QDir(fx.tempDir.path()).filePath(u"plart-fetch.log"_s);
+        const QString helperPath = QDir(extDir).filePath(u"plart-helper.py"_s);
+        const auto pyLit = [](const QString &s) {
+            return QString::fromUtf8(QJsonDocument(QJsonArray{s}).toJson(QJsonDocument::Compact)).mid(1).chopped(1);
+        };
+        {
+            QFile py(helperPath);
+            QVERIFY(py.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            const QByteArray script = QString::fromUtf8(R"PY(#!/usr/bin/env python3
+import hashlib, json, os, pathlib, sys
+
+LOG_PATH = pathlib.Path(%1)
+JPG_PATH = pathlib.Path(%2)
+seq = 0
+pending = {}
+context = {}
+staged = {}
+
+def send(kind, **fields):
+    print(json.dumps(dict(v=1, type=kind, **fields)), flush=True)
+
+def req(tag, method, params):
+    global seq
+    seq += 1
+    pending[seq] = tag
+    send("request", id=seq, method=method, params=params, deadline_ms=4000)
+
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    msg = json.loads(raw)
+    kind = msg["type"]
+    method = msg.get("method")
+    if kind == "hello":
+        send("hello", protocol_version=1,
+             extension={"id": "org.example.plart", "version": "1.0.0"},
+             capabilities=msg["granted"])
+        req("connect", "connections.open", {"account": "acct-pl", "name": "Playlist Fixture"})
+    elif kind == "reply":
+        tag = pending.pop(msg["id"], None)
+        data = msg.get("result", {})
+        if tag == "connect" and "connection" in data:
+            context = {"connection": data["connection"], "generation": data["generation"]}
+            for cap in ("catalogue", "resource.fetch", "media.resolve"):
+                send("notify", name="status", data=dict(context, capability=cap, state="ready"))
+    elif kind == "request":
+        params = msg.get("params") or {}
+        if method == "resource.fetch":
+            ticket = params.get("ticket", "")
+            ref = params.get("ref", "")
+            item = params.get("item", "")
+            with LOG_PATH.open("a", encoding="utf-8") as fh:
+                fh.write(f"fetch:has_ref={'ref' in params}:ref={ref}:item={item}\n")
+            cache_dir = pathlib.Path(os.environ["MUZAITEN_EXTENSION_CACHE_DIR"])
+            rel = f"staged/{ticket}.jpg"
+            full = cache_dir / rel
+            full.parent.mkdir(parents=True, exist_ok=True)
+            data = JPG_PATH.read_bytes()
+            full.write_bytes(data)
+            staged[ticket] = full
+            send("reply", id=msg["id"], result=dict(
+                context, ticket=ticket, path=rel, mime="image/jpeg",
+                size=len(data), sha256=hashlib.sha256(data).hexdigest(),
+                ref=f"art-from-item-{item}", provisional=False))
+        elif method == "resource.consumed":
+            ticket = params.get("ticket", "")
+            p = staged.pop(ticket, None)
+            if p is not None:
+                p.unlink(missing_ok=True)
+            send("reply", id=msg["id"], result=dict(context, ticket=ticket, released=True))
+        elif method == "shutdown":
+            send("reply", id=msg["id"], result={})
+            break
+        else:
+            send("reply", id=msg["id"], error=dict(context, code="unknown_method"))
+)PY").arg(pyLit(logPath), pyLit(jpgPath)).toUtf8();
+            QCOMPARE(py.write(script), script.size());
+            py.close();
+            QVERIFY(QFile::setPermissions(helperPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        }
+        {
+            const QJsonObject manifest{
+                {u"manifest_version"_s, 1},
+                {u"id"_s, extId},
+                {u"name"_s, u"Fixture Playlist Artwork"_s},
+                {u"version"_s, u"1.0.0"_s},
+                {u"executable"_s, helperPath},
+                {u"protocol_versions"_s, QJsonArray{1}},
+                {u"capabilities"_s, QJsonArray{u"connections"_s, u"catalogue"_s, u"resource.fetch"_s, u"media.resolve"_s}},
+                {u"services"_s, QJsonArray{u"plsvc"_s}},
+                {u"service_items"_s, QJsonObject{
+                    {u"recording"_s, QJsonObject{
+                        {u"service"_s, u"plsvc"_s},
+                        {u"item"_s, u"recording"_s},
+                        {u"playable"_s, true},
+                    }},
+                }},
+                {u"destinations"_s, QJsonArray{QJsonObject{
+                    {u"id"_s, u"home"_s},
+                    {u"label"_s, u"Home"_s},
+                }}},
+            };
+            QFile mf(QDir(extDir).filePath(extId + u".extension.json"_s));
+            QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            const QByteArray bytes = QJsonDocument(manifest).toJson();
+            QCOMPARE(mf.write(bytes), bytes.size());
+        }
+
+        const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+        const auto priorGen = qgetenv("MUZAITEN_STORE_GENERATION");
+        const auto restoreEnv = qScopeGuard([&] {
+            if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+            else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+            if (priorGen.isNull()) qunsetenv("MUZAITEN_STORE_GENERATION");
+            else qputenv("MUZAITEN_STORE_GENERATION", priorGen);
+        });
+        qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+        qputenv("MUZAITEN_STORE_GENERATION", "selected");
+
+        const auto parsedGen = GenerationId::parse(fx.coreGeneration.toStdString());
+        QVERIFY(parsedGen.has_value());
+        RuntimeHost runtime(RuntimeHost::Mode::Inline);
+        runtime.start(StoreGeneration::select(), *parsedGen);
+        QTRY_VERIFY_WITH_TIMEOUT(runtime.isReady(), 10000);
+        auto *app = runtime.inlineRuntime();
+        QVERIFY(app != nullptr && app->m_catalogueOwner != nullptr);
+
+        JsonIpcClient admin;
+        QVERIFY(admin.connectTo(fx.socketPath));
+        QVERIFY(admin.request(u"hello"_s, {
+            {u"client_id"_s, u"pl-art-admin"_s},
+            {u"access_tier"_s, u"admin"_s},
+        }).value(u"ok"_s).toBool());
+        QVERIFY(QTest::qWaitFor([&] {
+            return admin.request(u"extensions-status"_s).value(u"storage_ready"_s).toBool();
+        }, 10000));
+        QVERIFY(admin.request(u"extensions-enable"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+        QVERIFY(admin.request(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+        QVERIFY(waitForExtensionCatalogueReady(admin, extId));
+
+        const auto routeEntry = app->serviceRouting()->extension(extId);
+        QVERIFY(routeEntry.has_value());
+        const QString connId = routeEntry->activeConnectionId;
+        QVERIFY(!connId.isEmpty());
+
+        AppCore::CachedExtensionTrackMeta pubMeta;
+        pubMeta.artworkRef = u"pub-pl-ref"_s;
+        pubMeta.artworkSha256 = jpgSha;
+        pubMeta.listingId = u"listing_pub_pl"_s;
+        app->m_extensionTrackMetaCache.insert(
+            u"ext-owner|0|"_s + extId + u"||"_s + pubUri, pubMeta);
+
+        AppCore::CachedExtensionTrackMeta privMeta;
+        privMeta.artworkRef = u"priv-pl-ref"_s;
+        privMeta.artworkSha256 = jpgSha;
+        privMeta.listingId = u"listing_priv_pl"_s;
+        app->m_extensionTrackMetaCache.insert(
+            u"ext-owner|1|"_s + extId + QLatin1Char('|') + connId + QLatin1Char('|') + privUri, privMeta);
+        app->m_extensionTrackMetaCache.insert(
+            u"ext-owner|1|"_s + extId + u"|other-stale-pin|"_s + privUriMismatched, privMeta);
+
+        // Seed public Core recording + listing records so LibraryReader::corePlaylists routes both rows.
+        using namespace muzaiten::musicdata;
+        const std::string pubRecId = TypeId::mint("recording").format();
+        const std::string pubListId = TypeId::mint("listing").format();
+        const std::string pubLinkId = TypeId::mint("link").format();
+        const std::string privRecId = TypeId::mint("recording").format();
+        const std::string privListId = TypeId::mint("listing").format();
+        const std::string privLinkId = TypeId::mint("link").format();
+        std::string origin;
+        {
+            auto core = CoreStore::open(*fx.corePath);
+            QVERIFY(core.has_value());
+            auto install = core->installation();
+            QVERIFY(install.has_value());
+            origin = install->writerOrigin;
+        }
+        {
+            const auto mkListing = [](const std::string &id, const std::string &key) {
+                auto obj = object();
+                setMember(obj, "id", stringValue(id));
+                setMember(obj, "scope", stringValue("public"));
+                setMember(obj, "service", stringValue("plsvc"));
+                setMember(obj, "key", stringValue(key));
+                return obj;
+            };
+            const auto mkRec = [](const std::string &id) {
+                auto obj = object();
+                setMember(obj, "id", stringValue(id));
+                return obj;
+            };
+            const auto mkLink = [&](const std::string &id, const std::string &from, const std::string &to) {
+                auto obj = object();
+                setMember(obj, "id", stringValue(id));
+                setMember(obj, "origin", stringValue(origin));
+                setMember(obj, "relation", stringValue("listing-of"));
+                setMember(obj, "from", stringValue(from));
+                setMember(obj, "to", stringValue(to));
+                setMember(obj, "state", stringValue("accepted"));
+                setMember(obj, "at", Value{std::uint64_t{1}});
+                setMember(obj, "supersedes", Value{Value::Array{}});
+                return obj;
+            };
+            AdmitCatalogue batch;
+            batch.carrier = Carrier::Mhm;
+            batch.records = {
+                {RecordKind::Recording, encodeRecord(mkRec(pubRecId))},
+                {RecordKind::Listing, encodeRecord(mkListing(pubListId, "vid-pub-pl"))},
+                {RecordKind::Link, encodeRecord(mkLink(pubLinkId, pubListId, pubRecId))},
+                {RecordKind::Recording, encodeRecord(mkRec(privRecId))},
+                {RecordKind::Listing, encodeRecord(mkListing(privListId, "vid-priv-pl"))},
+                {RecordKind::Link, encodeRecord(mkLink(privLinkId, privListId, privRecId))},
+            };
+            std::optional<CoreResult<CoreCommandOutcome>> admitted;
+            const auto admitReq = app->m_catalogueOwner->submit(
+                app, muzaiten::domain::CoreCommand{"pl-art-seed", std::move(batch), {}},
+                [&](CoreResult<CoreCommandOutcome> res) { admitted.emplace(std::move(res)); });
+            QVERIFY2(admitReq.has_value(), admitReq.error().detail.c_str());
+            QVERIFY(QTest::qWaitFor([&] { return admitted.has_value(); }, 5000));
+            QVERIFY2(admitted->has_value(), admitted->error().detail.c_str());
+        }
+
+        CreatePlaylist cmd;
+        cmd.name = "Extension Art Playlist";
+        PlaylistItem pubItem;
+        pubItem.trackPath = pubUri;
+        pubItem.titleSnapshot = u"Pub Track"_s;
+        pubItem.recordingId = QString::fromStdString(pubRecId);
+        pubItem.boundSourceId = QString::fromStdString(pubListId);
+        pubItem.extensionListing = TrackListingIdentity{u"plsvc"_s, u"vid-pub-pl"_s, {}, {}, {}, false};
+        pubItem.status = PlaylistItemStatus::Matched;
+        cmd.occurrences.push_back(LocalCatalogue::playlistInput(pubItem));
+        PlaylistItem privItem;
+        privItem.trackPath = privUri;
+        privItem.titleSnapshot = u"Priv Track"_s;
+        privItem.recordingId = QString::fromStdString(privRecId);
+        privItem.boundSourceId = QString::fromStdString(privListId);
+        privItem.extensionListing = TrackListingIdentity{u"plsvc"_s, u"vid-priv-pl"_s, {}, {}, {}, false};
+        privItem.status = PlaylistItemStatus::Matched;
+        cmd.occurrences.push_back(LocalCatalogue::playlistInput(privItem));
+
+        std::optional<CoreResult<CoreCommandOutcome>> created;
+        const auto createReq = app->m_catalogueOwner->submit(
+            app, muzaiten::domain::CoreCommand{"pl-art-create", PlaylistCommand{std::move(cmd)}, {}},
+            [&](CoreResult<CoreCommandOutcome> res) { created.emplace(std::move(res)); });
+        QVERIFY2(createReq.has_value(), createReq.error().detail.c_str());
+        QVERIFY(QTest::qWaitFor([&] { return created.has_value(); }, 5000));
+        QVERIFY2(created->has_value(), created->error().detail.c_str());
+        const QString corePlId = QString::fromStdString(created->value().playlistId.value_or(""));
+        QVERIFY(!corePlId.isEmpty());
+
+        const QJsonObject plRep = admin.request(u"playlist-tracks"_s, {
+            {u"core_id"_s, corePlId},
+        });
+        QVERIFY(plRep.value(u"ok"_s).toBool());
+        const QJsonArray plItems = plRep.value(u"items"_s).toArray();
+        QCOMPARE(plItems.size(), 2);
+        const QJsonObject tPub = plItems.at(0).toObject().value(u"track"_s).toObject();
+        const QJsonObject tPriv = plItems.at(1).toObject().value(u"track"_s).toObject();
+        QVERIFY2(tPub.value(u"extension_artwork_ref"_s).toString() == u"pub-pl-ref"_s,
+                 qPrintable(QJsonDocument(plRep).toJson(QJsonDocument::Compact)));
+        QCOMPARE(tPub.value(u"listing_id"_s).toString(), QString::fromStdString(pubListId));
+        QVERIFY(!tPub.value(u"artwork_key"_s).toString().isEmpty());
+        QVERIFY(tPriv.value(u"extension_artwork_ref"_s).toString().isEmpty());
+
+        const QJsonObject syncRep = admin.request(u"artwork-sync"_s, {
+            {u"idle_ms"_s, 0},
+            {u"items"_s, QJsonArray{
+                QJsonObject{
+                    {u"key"_s, u"unpinned-priv-cached"_s},
+                    {u"source"_s, u"extension"_s},
+                    {u"media_uri"_s, privUri},
+                    {u"extension_id"_s, extId},
+                    {u"connection_id"_s, QString{}},
+                    {u"artwork_ref"_s, QString{}},
+                    {u"priority"_s, u"viewport"_s},
+                    {u"tier"_s, 256},
+                },
+                QJsonObject{
+                    {u"key"_s, u"mismatched-pin"_s},
+                    {u"source"_s, u"extension"_s},
+                    {u"media_uri"_s, privUriMismatched},
+                    {u"extension_id"_s, extId},
+                    {u"connection_id"_s, connId},
+                    {u"artwork_ref"_s, QString{}},
+                    {u"priority"_s, u"viewport"_s},
+                    {u"tier"_s, 256},
+                },
+            }},
+        });
+        QVERIFY(syncRep.value(u"ok"_s).toBool());
+        QCOMPARE(findSyncResultByKey(syncRep, u"mismatched-pin"_s).value(u"status"_s).toString(),
+                 u"transient_missing"_s);
+
+        QVERIFY(admin.waitForEvent([&](const QJsonObject &ev) {
+            if (ev.value(u"type"_s).toString() != u"artwork-ready"_s) return false;
+            for (const auto &v : ev.value(u"items"_s).toArray()) {
+                const auto row = v.toObject();
+                if (row.value(u"key"_s).toString() == u"unpinned-priv-cached"_s
+                    && row.value(u"status"_s).toString() == u"ready"_s
+                    && row.value(u"content_id"_s).toString() == jpgSha) {
+                    return true;
+                }
+            }
+            return false;
+        }, 10000));
+
+        QFile logFile(logPath);
+        QVERIFY(logFile.open(QIODevice::ReadOnly));
+        const QString logText = QString::fromUtf8(logFile.readAll());
+        QVERIFY2(logText.contains(u"fetch:has_ref=False:ref=:item=vid-priv-pl"_s), qPrintable(logText));
+        QVERIFY2(!logText.contains(u"priv-pl-ref"_s), qPrintable(logText));
+        QVERIFY2(!logText.contains(u"vid-priv-pl-2"_s), qPrintable(logText));
+
+        admin.close();
+        runtime.shutdown();
+        QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+    }
+
+    // 2. Legacy SQLite playlist: playlist-tracks hydrates public row and never leaks private row.
+    {
+        RuntimeFixture fx;
+        QVERIFY(fx.seed());
+        fx.selectEndpoint();
+        const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+        const auto priorGen = qgetenv("MUZAITEN_STORE_GENERATION");
+        const auto restoreEnv = qScopeGuard([&] {
+            if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+            else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+            if (priorGen.isNull()) qunsetenv("MUZAITEN_STORE_GENERATION");
+            else qputenv("MUZAITEN_STORE_GENERATION", priorGen);
+        });
+        qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+        qunsetenv("MUZAITEN_STORE_GENERATION");
+        RuntimeHost runtime(RuntimeHost::Mode::Inline);
+        runtime.start(StoreGeneration::select());
+        QTRY_VERIFY_WITH_TIMEOUT(runtime.isReady(), 10000);
+        auto *app = runtime.inlineRuntime();
+        QVERIFY(app != nullptr && app->m_playlistDb != nullptr);
+
+        JsonIpcClient admin;
+        QVERIFY(admin.connectTo(fx.socketPath));
+        QVERIFY(admin.request(u"hello"_s, {
+            {u"client_id"_s, u"pl-legacy-art"_s},
+            {u"access_tier"_s, u"admin"_s},
+        }).value(u"ok"_s).toBool());
+
+        AppCore::CachedExtensionTrackMeta pubMeta;
+        pubMeta.artworkRef = u"pub-pl-ref"_s;
+        pubMeta.artworkSha256 = jpgSha;
+        pubMeta.listingId = u"listing_pub_pl"_s;
+        app->m_extensionTrackMetaCache.insert(
+            u"ext-owner|0|"_s + extId + u"||"_s + pubUri, pubMeta);
+
+        AppCore::CachedExtensionTrackMeta privMeta;
+        privMeta.artworkRef = u"priv-pl-ref"_s;
+        privMeta.artworkSha256 = jpgSha;
+        privMeta.listingId = u"listing_priv_pl"_s;
+        app->m_extensionTrackMetaCache.insert(
+            u"ext-owner|1|"_s + extId + u"|acct-other|"_s + privUri, privMeta);
+
+        const qint64 plId = app->m_playlistDb->createPlaylist(u"Legacy Ext Art"_s);
+        QVERIFY(plId > 0);
+        PlaylistItem pubItem;
+        pubItem.trackPath = pubUri;
+        pubItem.titleSnapshot = u"Pub Track"_s;
+        pubItem.status = PlaylistItemStatus::Matched;
+        PlaylistItem privItem;
+        privItem.trackPath = privUri;
+        privItem.titleSnapshot = u"Priv Track"_s;
+        privItem.status = PlaylistItemStatus::Matched;
+        QCOMPARE(app->m_playlistDb->appendItems(plId, {pubItem, privItem}).size(), 2);
+
+        const QJsonObject plRep = admin.request(u"playlist-tracks"_s, {{u"id"_s, plId}});
+        QVERIFY(plRep.value(u"ok"_s).toBool());
+        const QJsonArray plItems = plRep.value(u"items"_s).toArray();
+        QCOMPARE(plItems.size(), 2);
+        QCOMPARE(plItems.at(0).toObject().value(u"track"_s).toObject().value(u"extension_artwork_ref"_s).toString(),
+                 u"pub-pl-ref"_s);
+        QCOMPARE(plItems.at(0).toObject().value(u"track"_s).toObject().value(u"listing_id"_s).toString(),
+                 u"listing_pub_pl"_s);
+        QVERIFY(!plItems.at(0).toObject().value(u"track"_s).toObject().value(u"artwork_key"_s).toString().isEmpty());
+        QVERIFY(plItems.at(1).toObject().value(u"track"_s).toObject().value(u"extension_artwork_ref"_s).toString().isEmpty());
+
+        admin.close();
+        runtime.shutdown();
+        QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+    }
 }
 
 QTEST_GUILESS_MAIN(RuntimeIpcV2Test)

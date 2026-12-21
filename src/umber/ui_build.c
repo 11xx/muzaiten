@@ -9794,7 +9794,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 }
             } else if (ui->view == MZT_VIEW_PLAYLISTS) {
                 if (saved_view) {
-                    observed_track(mzt_json_at(saved_items, (size_t)gidx), &saved_track);
+                    mzt_observed_track(mzt_json_at(saved_items, (size_t)gidx), &saved_track);
                     live_tr = &saved_track;
                 } else if (live_playlists) {
                     if (ui->selected_is_snapshot) {

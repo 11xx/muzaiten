@@ -6886,7 +6886,8 @@ static int center_out_idx(int step, int count) {
 }
 
 static void art_sync_prefetch_table_index(art_sync_set *set, mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st,
-                                          int gidx, int row_art_tier, double now_ms, bool ext_ready_changed) {
+                                          int gidx, int row_art_tier, double now_ms, bool ext_ready_changed,
+                                          mzt_track **obs_tracks, size_t *obs_count) {
     if (gidx < 0) return;
     if (ui->view == MZT_VIEW_QUEUE) {
         int local = gidx - st->queue_slice_offset;
@@ -6895,15 +6896,33 @@ static void art_sync_prefetch_table_index(art_sync_set *set, mzt_ui *ui, mzt_ipc
                                    MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed, ui, ipc);
         }
     } else if (ui->view == MZT_VIEW_PLAYLISTS) {
-        if (ui->selected_is_snapshot) {
+        if (ui->observed.id[0]) {
+            const mzt_json *items = mzt_json_get(mzt_observed_record(ui, st), "items");
+            if ((size_t)gidx < mzt_json_len(items) && obs_tracks != NULL && obs_count != NULL &&
+                *obs_count < (size_t)MZT_ART_SYNC_MAX_ITEMS) {
+                if (*obs_tracks == NULL) {
+                    *obs_tracks = calloc((size_t)MZT_ART_SYNC_MAX_ITEMS, sizeof(**obs_tracks));
+                    if (*obs_tracks == NULL) return;
+                }
+                /* Keep parsed track storage alive until mzt_ipc_artwork_sync finishes,
+                 * because art_sync_set retains pointers into its string fields. */
+                mzt_track *saved_track = &(*obs_tracks)[(*obs_count)++];
+                mzt_observed_track(mzt_json_at(items, (size_t)gidx), saved_track);
+                art_sync_add_mzt_track(set, st, saved_track, NULL, row_art_tier,
+                                       MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed, ui, ipc);
+            }
+        } else if (ui->selected_is_snapshot) {
             if ((size_t)gidx < st->snapshot_track_count) {
                 art_sync_add_mzt_track(set, st, &st->snapshot_tracks[gidx], NULL, row_art_tier,
                                        MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed, ui, ipc);
             }
         } else if ((size_t)gidx < st->playlist_track_count) {
-            art_sync_add_mzt_track(set, st, &st->playlist_tracks[gidx].track,
-                                   st->playlist_tracks[gidx].recording_id, row_art_tier,
-                                   MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed, ui, ipc);
+            int src_idx = mzt_playlist_source_row(ui, st, gidx);
+            if (src_idx >= 0 && (size_t)src_idx < st->playlist_track_count) {
+                art_sync_add_mzt_track(set, st, &st->playlist_tracks[src_idx].track,
+                                       st->playlist_tracks[src_idx].recording_id, row_art_tier,
+                                       MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed, ui, ipc);
+            }
         }
     } else if (ui->view == MZT_VIEW_SEARCH) {
         if ((size_t)gidx < st->search_hit_count) {
@@ -6926,6 +6945,8 @@ static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
 
     art_sync_set set;
     memset(&set, 0, sizeof(set));
+    mzt_track *obs_prefetch_tracks = NULL;
+    size_t obs_prefetch_count = 0U;
 
     /* Emit opt-in Tier A fallback transitions (zero cost when telemetry disabled). */
     if (mzt_ipc_telemetry_active(st)) {
@@ -7086,7 +7107,8 @@ static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
                 for (int k = 0; k < span && set.count < (size_t)MZT_ART_SYNC_MAX_ITEMS; ++k) {
                     int gidx = start + dir * k;
                     if (gidx < 0) break;
-                    art_sync_prefetch_table_index(&set, ui, ipc, st, gidx, row_art_tier, now_ms, ext_ready_changed);
+                    art_sync_prefetch_table_index(&set, ui, ipc, st, gidx, row_art_tier, now_ms, ext_ready_changed,
+                                                  &obs_prefetch_tracks, &obs_prefetch_count);
                 }
             }
         }
@@ -7157,6 +7179,7 @@ static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
     if (set.count == 0U && ui->art_sync_last_sent_ms <= 0.0) {
         ui->art_retry_visible = false;
         ui->art_sync_dirty = false;
+        free(obs_prefetch_tracks);
         return;
     }
 
@@ -7228,6 +7251,7 @@ static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
             }
         }
     }
+    free(obs_prefetch_tracks);
 }
 
 static void clear_history_pending_sel(mzt_history_pane *pane) {

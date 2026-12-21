@@ -232,6 +232,160 @@ int main(void) {
     assert(!mzt_observed_record(ui, state));
     mzt_ui_select_playlist(ui, state, -1, NULL);
     assert(!*ui->observed.id && !mzt_observed_frame_current(ui, state));
+
+    /* Verify observed playlist artwork fields, artwork-sync emission, and directional prefetch. */
+    ui->layout.tracks_art_mode = MZT_ART_INLINE;
+    state->conn = MZT_CONN_CONNECTED;
+    state->playlist_track_count = 32U;
+    state->playlist_tracks = calloc(32U, sizeof(*state->playlist_tracks));
+    assert(state->playlist_tracks);
+    for (size_t i = 0U; i < 32U; ++i) {
+        mzt_playlist_track *pt = &state->playlist_tracks[i];
+        pt->item_id = (int64_t)(i + 1U);
+        pt->added_source = (int)(31U - i);
+        pt->added_rank = (int)(31U - i);
+        snprintf(pt->track.path, sizeof(pt->track.path), "/poison/pl_%zu.flac", i);
+        snprintf(pt->track.artwork_key, sizeof(pt->track.artwork_key), "poison_%zu", i);
+        snprintf(pt->track.title, sizeof(pt->track.title), "Poison %zu", i);
+    }
+    char obs_items[20000];
+    size_t pos = 0U;
+    pos += (size_t)snprintf(obs_items + pos, sizeof(obs_items) - pos,
+        "{\"ok\":true,\"id\":\"ART\",\"revision\":\"r1\",\"title\":\"Art List\",\"items\":[");
+    for (int i = 0; i < 30; ++i) {
+        pos += (size_t)snprintf(obs_items + pos, sizeof(obs_items) - pos,
+            "%s{\"title\":\"Obs %d\",\"occurrence_id\":\"o%d\","
+            "\"path\":\"muzaiten-ext:org.example.obs/trk-%d\","
+            "\"extension_id\":\"org.example.obs\","
+            "\"extension_connection_id\":\"conn-1\","
+            "\"extension_artwork_ref\":\"obs-ref-%d\","
+            "\"extension_artwork_sha256\":\"%064d\","
+            "\"recording_id\":\"recording_obs_%d\","
+            "\"release_id\":\"release_obs_%d\","
+            "\"listing_id\":\"listing_obs_%d\","
+            "\"artwork_key\":\"ext:obskey-%d\"}",
+            i == 0 ? "" : ",", i, i, i, i, i, i, i, i, i);
+    }
+    pos += (size_t)snprintf(obs_items + pos, sizeof(obs_items) - pos, "]}");
+    assert(pos < sizeof(obs_items));
+    strcpy(ui->observed.id, "ART");
+    ui->observed.revision[0] = '\0';
+    mzt_ui_set_view(ui, MZT_VIEW_PLAYLISTS);
+    state->workflows[MZT_WORKFLOW_OBS_READ].pending = false;
+    mzt_json_free(state->workflows[MZT_WORKFLOW_OBS_READ].data);
+    state->workflows[MZT_WORKFLOW_OBS_READ].data = mzt_json_parse(obs_items, pos);
+    assert(state->workflows[MZT_WORKFLOW_OBS_READ].data);
+    ui->library_scroll_y = 0.0;
+    ui->art_scroll_dir = 1.0;
+    ui->art_scroll_velocity_vps = 0.0;
+    draw();
+    assert(ui->vis_row_count > 0 && ui->vis_row_count < 30);
+    assert(!strcmp(ui->vis_rows[0].path, "muzaiten-ext:org.example.obs/trk-0"));
+    assert(!strcmp(ui->vis_rows[0].ext_id, "org.example.obs"));
+    assert(!strcmp(ui->vis_rows[0].ext_connection_id, "conn-1"));
+    assert(!strcmp(ui->vis_rows[0].ext_artwork_ref, "obs-ref-0"));
+    assert(!strcmp(ui->vis_rows[0].recording_id, "recording_obs_0"));
+    assert(!strcmp(ui->vis_rows[0].release_id, "release_obs_0"));
+    assert(!strcmp(ui->vis_rows[0].listing_id, "listing_obs_0"));
+    assert(ui->vis_rows[0].artwork_key[0] != '\0');
+    assert(ui->vis_rows[0].renders_artwork);
+
+    /* Drain any prior queued socket writes before triggering artwork-sync. */
+    char drain[65536];
+    while (recv(peer, drain, sizeof(drain), MSG_DONTWAIT) > 0) {}
+    ui->art_sync_last_hash = 0ULL;
+    ui->art_sync_last_sent_ms = 0.0;
+    ui->art_sync_dirty = true;
+    mzt_ui_sync_live_ipc(ui, ipc, 1000.0);
+    char wire[65536];
+    ssize_t wn = recv(peer, wire, sizeof(wire) - 1U, MSG_DONTWAIT);
+    assert(wn > 0);
+    wire[wn] = '\0';
+    bool saw_obs_visible = false;
+    bool saw_obs_prefetch = false;
+    bool saw_poison = false;
+    int offscreen_idx = ui->vis_row_count;
+    char want_offscreen[64];
+    snprintf(want_offscreen, sizeof(want_offscreen), "obs-ref-%d", offscreen_idx);
+    for (char *line = strtok(wire, "\n"); line != NULL; line = strtok(NULL, "\n")) {
+        mzt_json *doc = mzt_json_parse(line, strlen(line));
+        if (!doc) continue;
+        if (!strcmp(mzt_obs_text(doc, "command"), "artwork-sync")) {
+            const mzt_json *arr = mzt_json_get(mzt_json_get(doc, "args"), "items");
+            for (size_t i = 0U; i < mzt_json_len(arr); ++i) {
+                const mzt_json *it = mzt_json_at(arr, i);
+                const char *ref = mzt_obs_text(it, "artwork_ref");
+                const char *path = mzt_obs_text(it, "file_path");
+                if (!strcmp(ref, "obs-ref-0")) saw_obs_visible = true;
+                if (!strcmp(ref, want_offscreen) && !strcmp(mzt_obs_text(it, "priority"), "prefetch"))
+                    saw_obs_prefetch = true;
+                if (strstr(path, "/poison/")) saw_poison = true;
+            }
+        }
+        mzt_json_free(doc);
+    }
+    assert(saw_obs_visible && saw_obs_prefetch && !saw_poison);
+
+    /* Verify regular playlist newest-first directional prefetch maps gidx through mzt_playlist_source_row. */
+    ui->observed.id[0] = '\0';
+    ui->selected_is_snapshot = false;
+    ui->selected_playlist = 0;
+    ui->selected_playlist_id = 42;
+    ui->selected_playlist_core_id[0] = '\0';
+    ui->playlist_sort = MZT_PL_NEWEST;
+    state->playlist_count = 1U;
+    state->playlists = calloc(1U, sizeof(*state->playlists));
+    assert(state->playlists);
+    state->playlists[0].id = 42;
+    state->loaded_playlist_id = 42;
+    state->loaded_playlist_core_id[0] = '\0';
+    state->playlist_tracks_serial = 1ULL;
+    /* With identity added_source, MZT_PL_NEWEST maps display rows 23..31 to sources 8..0,
+     * completely disjoint from unmapped indices 23..31. */
+    for (size_t i = 0U; i < 32U; ++i) {
+        state->playlist_tracks[i].added_source = (int)i;
+        state->playlist_tracks[i].added_rank = (int)i;
+        snprintf(state->playlist_tracks[i].track.path, sizeof(state->playlist_tracks[i].track.path),
+                 "/pl/src_%zu.flac", i);
+        snprintf(state->playlist_tracks[i].track.artwork_key, sizeof(state->playlist_tracks[i].track.artwork_key),
+                 "plkey_%zu", i);
+    }
+    ui->library_scroll_y = 0.0;
+    draw();
+    assert(ui->vis_row_count > 0 && ui->vis_row_count < 32);
+    int pl_off_gidx = ui->vis_row_count;
+    int pl_off_src = mzt_playlist_source_row(ui, state, pl_off_gidx);
+    assert(pl_off_src >= 0 && pl_off_src != pl_off_gidx);
+    char want_pl_path[64], wrong_pl_path[64];
+    snprintf(want_pl_path, sizeof(want_pl_path), "/pl/src_%d.flac", pl_off_src);
+    snprintf(wrong_pl_path, sizeof(wrong_pl_path), "/pl/src_%d.flac", pl_off_gidx);
+    while (recv(peer, drain, sizeof(drain), MSG_DONTWAIT) > 0) {}
+    ui->art_sync_last_hash = 0ULL;
+    ui->art_sync_last_sent_ms = 0.0;
+    ui->art_sync_dirty = true;
+    mzt_ui_sync_live_ipc(ui, ipc, 2000.0);
+    wn = recv(peer, wire, sizeof(wire) - 1U, MSG_DONTWAIT);
+    assert(wn > 0);
+    wire[wn] = '\0';
+    bool saw_mapped_pl_prefetch = false;
+    bool saw_unmapped_pl_prefetch = false;
+    for (char *line = strtok(wire, "\n"); line != NULL; line = strtok(NULL, "\n")) {
+        mzt_json *doc = mzt_json_parse(line, strlen(line));
+        if (!doc) continue;
+        if (!strcmp(mzt_obs_text(doc, "command"), "artwork-sync")) {
+            const mzt_json *arr = mzt_json_get(mzt_json_get(doc, "args"), "items");
+            for (size_t i = 0U; i < mzt_json_len(arr); ++i) {
+                const mzt_json *it = mzt_json_at(arr, i);
+                if (strcmp(mzt_obs_text(it, "priority"), "prefetch") != 0) continue;
+                const char *fp = mzt_obs_text(it, "file_path");
+                if (!strcmp(fp, want_pl_path)) saw_mapped_pl_prefetch = true;
+                if (!strcmp(fp, wrong_pl_path)) saw_unmapped_pl_prefetch = true;
+            }
+        }
+        mzt_json_free(doc);
+    }
+    assert(saw_mapped_pl_prefetch && !saw_unmapped_pl_prefetch);
+
     mzt_access_destroy(accessibility);
     mzt_ipc_destroy(ipc);
     close(peer);

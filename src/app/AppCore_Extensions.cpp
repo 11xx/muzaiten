@@ -1855,6 +1855,9 @@ void AppCore::hydrateExtensionTracks(QVector<Track> &tracks, bool fresherLive, b
                      || track.extensionAlbumKey == hint->albumKey)) {
             mergeExtensionArtwork(track, hint->artworkRef, hint->artworkSha256, hint->width, hint->height,
                                   hint->provisional, false, hint->isPublic && !ownerKey->isPublic(), !fresherLive);
+            if (track.extensionListingId.isEmpty() && !hint->listingId.isEmpty()) {
+                track.extensionListingId = hint->listingId;
+            }
         }
     }
     const auto patchLiveQueueOnce = qScopeGuard([this, &tracks, fresherLive, patchLiveQueue]() {

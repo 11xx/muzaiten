@@ -1570,11 +1570,145 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistSync(const QJsonObject &args, const
 }
 
 
+void enrichObservedReadRecord(QJsonObject &record, const ObservedPlaylists &store,
+                              AppCore &core, const ServiceRoutingTable &routing,
+                              const muzaiten::domain::HistoryPath *selectedHistory)
+{
+    const QJsonArray rawItems = record.value("items"_L1).toArray();
+    if (rawItems.isEmpty()) return;
+
+    const auto receipts = store.readArtworkReceipts(rawItems);
+    const QString topExtension = record.value("extension"_L1).toString();
+    const QString topAccount = record.value("account"_L1).toString();
+    const QString topService = record.value("service"_L1).toString();
+
+    std::optional<muzaiten::domain::CoreStore> coreStore;
+    bool coreOpenAttempted = false;
+    const auto resolveReleaseForRecording = [&](const QString &recordingId) -> QString {
+        if (!recordingId.startsWith(QLatin1String("recording_")) || selectedHistory == nullptr) return {};
+        if (!coreOpenAttempted) {
+            coreOpenAttempted = true;
+            if (auto opened = muzaiten::domain::CoreStore::open(selectedHistory->corePath())) {
+                coreStore.emplace(std::move(*opened));
+            }
+        }
+        if (!coreStore) return {};
+        if (const auto sources = coreStore->recordingSources(recordingId.toStdString())) {
+            for (const auto &src : *sources) {
+                for (const auto &binding : src.bindings) {
+                    if (binding.release && binding.release->starts_with("release_")) {
+                        return QString::fromStdString(*binding.release);
+                    }
+                }
+            }
+        }
+        return {};
+    };
+
+    QJsonArray enriched;
+    for (qsizetype i = 0; i < rawItems.size(); ++i) {
+        QJsonObject row = rawItems.at(i).toObject();
+        const QString kind = row.value("kind"_L1).toString();
+        const bool isTrackKind = kind.isEmpty() || kind == "track"_L1 || kind == "recording"_L1;
+        QString rowExtension = row.value("source_extension"_L1).toString();
+        if (rowExtension.isEmpty()) rowExtension = topExtension;
+        QString rowAccount = row.value("source_account"_L1).toString();
+        if (rowAccount.isEmpty()) rowAccount = topAccount;
+
+        const QJsonObject source = row.value("source"_L1).toObject();
+        const QJsonObject listing = row.value("listing"_L1).toObject();
+        const QJsonObject delivery = listing.isEmpty() ? source : listing;
+        const QString sourceKey = source.value("key"_L1).toString();
+        const QString key = delivery.value("key"_L1).toString();
+        const QString topItem = row.value("item"_L1).toString();
+        const bool deliveryMatches = !listing.isEmpty() || topItem.isEmpty() || topItem == sourceKey;
+        const QString mediaUri = (isTrackKind && deliveryMatches && !rowExtension.isEmpty() && !key.isEmpty()
+                                  && !key.startsWith("batch:"_L1) && !sourceKey.startsWith("batch:"_L1)
+                                  && !key.contains(QChar::Null))
+            ? MediaRef{rowExtension, key}.toUri()
+            : QString{};
+
+        // Expose extension_connection_id only for non-public rows whose account pin matches
+        // the active verified provider session.
+        QString connectionId;
+        const QString scope = delivery.value("scope"_L1).toString();
+        if (scope != "public"_L1 && !rowExtension.isEmpty() && !rowAccount.isEmpty()) {
+            const auto provider = ObservedPlayback::activeProvider(routing, rowExtension);
+            QString service = delivery.value("service"_L1).toString();
+            if (service.isEmpty()) service = topService;
+            if (provider && rowAccount == provider->activeAccountId
+                && !service.isEmpty() && provider->services.contains(service)) {
+                connectionId = provider->activeConnectionId;
+            }
+        }
+
+        QString artworkRef;
+        QString artworkSha256;
+        QString listingId;
+        QString recordingId;
+        QString releaseId;
+        if (!mediaUri.isEmpty()) {
+            if (const auto hint = core.lookupCachedExtensionArtwork(mediaUri, connectionId)) {
+                artworkRef = hint->artworkRef;
+                artworkSha256 = hint->artworkSha256;
+                listingId = hint->listingId;
+                recordingId = hint->recordingId;
+                releaseId = hint->releaseId;
+            }
+            if (listingId.isEmpty() || recordingId.isEmpty() || releaseId.isEmpty()) {
+                if (const auto ids = core.lookupCachedExtensionCoreIds(mediaUri, connectionId)) {
+                    if (listingId.isEmpty()) listingId = ids->listingId;
+                    if (recordingId.isEmpty()) recordingId = ids->recordingId;
+                    if (releaseId.isEmpty()) releaseId = ids->releaseId;
+                }
+            }
+        }
+        if (i < receipts.size()) {
+            const auto &receipt = receipts.at(i);
+            if (recordingId.isEmpty() && !receipt.recordingId.isEmpty()) recordingId = receipt.recordingId;
+            if (listingId.isEmpty() && !receipt.listingId.isEmpty()) listingId = receipt.listingId;
+            if (artworkSha256.isEmpty() && !receipt.sha256.isEmpty()) artworkSha256 = receipt.sha256;
+        }
+        if (!recordingId.isEmpty() && releaseId.isEmpty()) {
+            releaseId = resolveReleaseForRecording(recordingId);
+        }
+
+        Track track;
+        track.path = mediaUri;
+        track.extensionConnectionId = connectionId;
+        track.extensionArtworkRef = artworkRef;
+        track.extensionArtworkSha256 = artworkSha256;
+        track.extensionListingId = listingId;
+        if (!recordingId.isEmpty() || !releaseId.isEmpty()) {
+            LocalCatalogueIdentity cat;
+            cat.recording = recordingId;
+            cat.release = releaseId;
+            track.localCatalogue = std::move(cat);
+        }
+        const QString artworkKey = RuntimeIpcV2::artworkKeyForTrack(track);
+
+        if (!mediaUri.isEmpty()) {
+            row.insert("path"_L1, mediaUri);
+            row.insert("extension_id"_L1, rowExtension);
+        }
+        if (!connectionId.isEmpty()) row.insert("extension_connection_id"_L1, connectionId);
+        if (!artworkRef.isEmpty()) row.insert("extension_artwork_ref"_L1, artworkRef);
+        if (!artworkSha256.isEmpty()) row.insert("extension_artwork_sha256"_L1, artworkSha256);
+        if (!listingId.isEmpty()) row.insert("listing_id"_L1, listingId);
+        if (!recordingId.isEmpty()) row.insert("recording_id"_L1, recordingId);
+        if (!releaseId.isEmpty()) row.insert("release_id"_L1, releaseId);
+        if (!artworkKey.isEmpty()) row.insert("artwork_key"_L1, artworkKey);
+        enriched.append(std::move(row));
+    }
+    record.insert("items"_L1, std::move(enriched));
+}
+
 QJsonObject RuntimeIpcV2::handleObservedPlaylists(const QJsonObject &args, const QString &actor)
 {
     using namespace Qt::StringLiterals;
     const ObservedPlaylists store(m_core.m_stores.profile());
-    const auto withConnection = [routing = m_core.serviceRouting()](QJsonObject record) {
+    const auto routing = m_core.serviceRouting();
+    const auto withConnection = [routing](QJsonObject record) {
         const auto provider = ObservedPlayback::activeProvider(*routing, record.value("extension"_L1).toString());
         if (provider && record.value("account"_L1) == provider->activeAccountId
             && provider->services.contains(record.value("service"_L1).toString()))
@@ -1599,7 +1733,10 @@ QJsonObject RuntimeIpcV2::handleObservedPlaylists(const QJsonObject &args, const
                                   args.value(QStringLiteral("account")).toString(),
                                   args.value(QStringLiteral("key")).toString(), &error);
         }
-        result = withConnection(result);
+        if (error.isEmpty() && !result.isEmpty()) {
+            result = withConnection(result);
+            enrichObservedReadRecord(result, store, m_core, *routing, m_core.m_selectedHistory.get());
+        }
     } else if (action == QLatin1String("recover") && !id.isEmpty() && !revision.isEmpty()) {
         const auto selected = store.read(id, revision, &error);
         if (!selected.isEmpty()) {
@@ -1797,20 +1934,26 @@ QJsonObject RuntimeIpcV2::handlePlaylistTracks(const QJsonObject &args)
                     {QStringLiteral("offset"), start},
                     {QStringLiteral("limit"), limit},
                 };
+                QVector<Track> sliceTracks;
+                sliceTracks.reserve(std::max(0, maxEnd - start));
+                for (int i = start; i < maxEnd; ++i) {
+                    const PlaylistItem &it = items.at(i);
+                    Track track = res.value->tracks.value(it.occurrenceId);
+                    if (track.path.isEmpty()) {
+                        track.path = it.trackPath;
+                        track.title = it.titleSnapshot;
+                        track.artistName = it.artistSnapshot;
+                        track.albumTitle = it.albumSnapshot;
+                        track.durationMs = it.durationMs;
+                        track.rating0To100 = it.fileRating0To100;
+                        track.effectiveRating0To100 = it.effectiveRating0To100;
+                    }
+                    sliceTracks.push_back(std::move(track));
+                }
+                m_core.hydrateExtensionTracks(sliceTracks, /*fresherLive=*/false, /*patchLiveQueue=*/false);
                 fillBoundedPlaylistReplyArray(out, QStringLiteral("items"), total, start, maxEnd, pageEnv,
-                                              [this, &items, &res](int i) {
-                                                  const PlaylistItem &it = items.at(i);
-                                                  Track track = res.value->tracks.value(it.occurrenceId);
-                                                  if (track.path.isEmpty()) {
-                                                      track.path = it.trackPath;
-                                                      track.title = it.titleSnapshot;
-                                                      track.artistName = it.artistSnapshot;
-                                                      track.albumTitle = it.albumSnapshot;
-                                                      track.durationMs = it.durationMs;
-                                                      track.rating0To100 = it.fileRating0To100;
-                                                      track.effectiveRating0To100 = it.effectiveRating0To100;
-                                                  }
-                                                  return playlistTrackJson(it, serializeTrack(track));
+                                              [this, &items, &sliceTracks, start](int i) {
+                                                  return playlistTrackJson(items.at(i), serializeTrack(sliceTracks.at(i - start)));
                                               });
                 reply(std::move(out));
             });
@@ -1845,20 +1988,26 @@ QJsonObject RuntimeIpcV2::handlePlaylistTracks(const QJsonObject &args)
         {QStringLiteral("offset"), start},
         {QStringLiteral("limit"), limit},
     };
+    QVector<Track> sliceTracks;
+    sliceTracks.reserve(std::max(0, maxEnd - start));
+    for (int i = start; i < maxEnd; ++i) {
+        const PlaylistItem &it = items.at(i);
+        Track track = (i < resolved.size() && !resolved.at(i).path.isEmpty()) ? resolved.at(i) : Track{};
+        if (track.path.isEmpty()) {
+            track.path = it.trackPath;
+            track.title = it.titleSnapshot;
+            track.artistName = it.artistSnapshot;
+            track.albumTitle = it.albumSnapshot;
+            track.durationMs = it.durationMs;
+            track.rating0To100 = it.fileRating0To100;
+            track.effectiveRating0To100 = it.effectiveRating0To100;
+        }
+        sliceTracks.push_back(std::move(track));
+    }
+    m_core.hydrateExtensionTracks(sliceTracks, /*fresherLive=*/false, /*patchLiveQueue=*/false);
     fillBoundedPlaylistReplyArray(out, QStringLiteral("items"), total, start, maxEnd, pageEnv,
-                                  [this, &items, &resolved](int i) {
-                                      const PlaylistItem &it = items.at(i);
-                                      Track track = (i < resolved.size() && !resolved.at(i).path.isEmpty()) ? resolved.at(i) : Track{};
-                                      if (track.path.isEmpty()) {
-                                          track.path = it.trackPath;
-                                          track.title = it.titleSnapshot;
-                                          track.artistName = it.artistSnapshot;
-                                          track.albumTitle = it.albumSnapshot;
-                                          track.durationMs = it.durationMs;
-                                          track.rating0To100 = it.fileRating0To100;
-                                          track.effectiveRating0To100 = it.effectiveRating0To100;
-                                      }
-                                      return playlistTrackJson(it, serializeTrack(track));
+                                  [this, &items, &sliceTracks, start](int i) {
+                                      return playlistTrackJson(items.at(i), serializeTrack(sliceTracks.at(i - start)));
                                   });
     return out;
 }

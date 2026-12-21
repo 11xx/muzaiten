@@ -117,23 +117,6 @@ static void observed_toolbar(mzt_ui *ui, const mzt_ipc_state *ipc, gishur_node_i
     }
 }
 
-static void observed_track(const mzt_json *row, mzt_track *tr) {
-    *tr = (mzt_track){.effective_rating = -1};
-    const char *title = mzt_obs_text(row, "title");
-    if (!*title) title = mzt_obs_text(row, "name");
-    const mzt_json *playable = mzt_json_get(row, "playable");
-    bool unavailable = (playable && playable->type == MZT_JSON_BOOL && !playable->u.b) ||
-                       !strcmp(mzt_obs_text(row, "playable"), "unplayable") ||
-                       !strcmp(mzt_obs_text(row, "playable"), "unavailable");
-    snprintf(tr->title, sizeof(tr->title), "%s%s", unavailable ? "[Unavailable] " : "", *title ? title : "Untitled");
-    cat_copy(tr->artist, sizeof(tr->artist), mzt_obs_text(row, "artist"));
-    const char *album = mzt_obs_text(mzt_json_get(row, "release"), "title");
-    cat_copy(tr->album, sizeof(tr->album), *album ? album : mzt_obs_text(row, "album"));
-    cat_copy(tr->date, sizeof(tr->date), mzt_obs_text(row, "released"));
-    cat_copy(tr->occurrence_id, sizeof(tr->occurrence_id), mzt_obs_text(row, "occurrence_id"));
-    tr->duration_sec = mzt_json_num(mzt_json_get(row, "duration_ms"), 0) / 1000.0;
-}
-
 static void observed_edit_button(mzt_ui *ui, const mzt_ipc_state *ipc, gishur_box b,
                                  const gishur_box *vp, uint16_t clip, bool hover) {
     const char *id = mzt_observed_extension_id(ipc);
