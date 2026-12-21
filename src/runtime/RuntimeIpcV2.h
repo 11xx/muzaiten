@@ -529,7 +529,9 @@ private:
     QJsonObject handlePlaybackResumeStatus();
     QJsonObject handlePlaybackResumeApply(const QJsonObject &args);
 
-    void observeCatalogueResult(const QJsonObject &result);
+    bool shouldAutoObservePlaylist(const ExtensionCatalogue::Result &result,
+                                   const QJsonObject &payload) const;
+    QJsonObject observeCatalogueResult(const QJsonObject &result, QString *errorOut = nullptr);
     QJsonObject handleObservedPlaylists(const QJsonObject &args, const QString &actor);
     QJsonObject handlePlaylistsList(const QJsonObject &args);
     QJsonObject handlePlaylistTracks(const QJsonObject &args);

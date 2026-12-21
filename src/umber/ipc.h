@@ -1045,6 +1045,7 @@ typedef enum mzt_workflow {
     MZT_WORKFLOW_OBS_RECOVER,
     MZT_WORKFLOW_OBS_PLAY,
     MZT_WORKFLOW_OBS_EXPORT,
+    MZT_WORKFLOW_OBS_SAVE,
     MZT_WORKFLOW_QUEUE_PLAY_CONFIG,
     MZT_WORKFLOW_NOW_PREFERENCE,
     MZT_WORKFLOW_COUNT,
@@ -2072,6 +2073,7 @@ bool mzt_ipc_ext_catalogue_search(mzt_ipc *c, const char *query, const char *cur
 bool mzt_ipc_ext_catalogue_more(mzt_ipc *c, int section);
 bool mzt_ipc_catalogue_check_row(mzt_ipc *c, size_t row);
 bool mzt_ipc_observed_export(mzt_ipc *c, const char *id, const char *revision, const char *file);
+bool mzt_ipc_observed_save(mzt_ipc *c, const char *route_id, uint64_t serial);
 bool mzt_ipc_ext_catalogue_detail(mzt_ipc *c, const char *service, const char *item_type,
                                   const char *key, const char *kind);
 bool mzt_ipc_ext_catalogue_detail_ex(mzt_ipc *c, const char *service, const char *item_type,

@@ -155,6 +155,11 @@ public:
                 num = static_cast<int>(n);
                 return true;
             })
+            && optional(obj, "editable"_L1, item.editable, [](auto v, bool &b) {
+                if (!v.isBool()) return false;
+                b = v.toBool();
+                return true;
+            })
             && readOptionalLikeStatus(obj, item.likeStatus);
     }
 

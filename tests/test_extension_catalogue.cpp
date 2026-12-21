@@ -2898,6 +2898,26 @@ private slots:
         QCOMPARE(decoded->next, u"offset:50"_s);
         QVERIFY(decoded->detailTotalCount.has_value());
         QCOMPARE(*decoded->detailTotalCount, 166);
+        QVERIFY(!std::get<ExtensionCatalogue::Item>(decoded->content).editable.has_value());
+
+        for (const bool editableValue : {true, false}) {
+            QJsonObject editedPl = plItem;
+            editedPl.insert(u"editable"_s, editableValue);
+            QJsonObject editedResp = response;
+            editedResp.insert(u"item"_s, editedPl);
+            const auto edited = Wire::decode(editedResp, query);
+            QVERIFY(edited.has_value());
+            const auto &root = std::get<ExtensionCatalogue::Item>(edited->content);
+            QVERIFY(root.editable.has_value());
+            QCOMPARE(*root.editable, editableValue);
+        }
+        for (const QJsonValue &badEditable : {QJsonValue(u"true"_s), QJsonValue(1), QJsonValue(QJsonValue::Null)}) {
+            QJsonObject badPl = plItem;
+            badPl.insert(u"editable"_s, badEditable);
+            QJsonObject badResp = response;
+            badResp.insert(u"item"_s, badPl);
+            QVERIFY(!Wire::decode(badResp, query).has_value());
+        }
     }
 
     void cataloguePaginationEvidenceAndLimits()

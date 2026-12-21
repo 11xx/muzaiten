@@ -142,5 +142,6 @@ void wipeQString(QString &text);
 QString vaultBackendRpcName(ExtensionSecretBackend backend);
 std::optional<ExtensionSecretBackend> parseVaultBackend(const QString &name);
 QJsonObject trackSessionJson(const ExtensionCatalogue::Session &session);
+QJsonObject catalogueResultToJson(const QUuid &routeId, quint64 serial, const ExtensionCatalogue::Result &res);
 
 } // namespace muzaiten::runtime_ipc_detail

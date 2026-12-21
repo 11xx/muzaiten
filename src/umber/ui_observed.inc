@@ -147,6 +147,21 @@ static void observed_sync(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st) {
         }
         o->recover_serial = 0;
     }
+    const mzt_workflow_reply *saved_reply = &st->workflows[MZT_WORKFLOW_OBS_SAVE];
+    if (o->save_serial && !saved_reply->pending) {
+        if (o->save_serial == saved_reply->serial) {
+            if (mzt_json_bool(mzt_json_get(saved_reply->data, "ok"), false)) {
+                ++o->refresh;
+                mzt_ui_set_notice(ui, mzt_json_bool(mzt_json_get(saved_reply->data, "independent"), false)
+                                      ? "Saved local copy of playlist"
+                                      : "Saved playlist");
+            } else {
+                const char *err = mzt_obs_text(saved_reply->data, "error");
+                mzt_ui_set_notice(ui, *err ? err : "Could not save playlist copy");
+            }
+        }
+        o->save_serial = 0;
+    }
     const bool saved = ui->view == MZT_VIEW_PLAYLISTS;
     if (o->page_serial && !st->ext_loading) {
         if (saved && live_playlist(st) && st->ext_detail_serial != o->page_serial &&

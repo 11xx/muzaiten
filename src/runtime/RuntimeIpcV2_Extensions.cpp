@@ -41,6 +41,7 @@ std::optional<ExtensionSecretBackend> parseVaultBackend(const QString &name)
 
 namespace {
 
+using muzaiten::runtime_ipc_detail::catalogueResultToJson;
 using muzaiten::runtime_ipc_detail::makeError;
 using muzaiten::runtime_ipc_detail::parseClampedInt;
 using muzaiten::runtime_ipc_detail::parseVaultBackend;
@@ -114,6 +115,7 @@ QJsonObject catalogueItemToJson(const ExtensionCatalogue::Item &item)
 
     if (!item.occurrenceKey.isEmpty()) obj.insert(QStringLiteral("occurrence_key"), item.occurrenceKey);
     if (item.addedAtMs) obj.insert(QStringLiteral("added_at_ms"), *item.addedAtMs);
+    if (item.editable) obj.insert(QStringLiteral("editable"), *item.editable);
     if (const auto *title = factValue(item.fields.title)) obj.insert(QStringLiteral("title"), *title);
     if (const auto *name = factValue(item.fields.name)) obj.insert(QStringLiteral("name"), *name);
     if (const auto *rel = factValue(item.fields.released)) obj.insert(QStringLiteral("released"), *rel);
@@ -255,6 +257,10 @@ QJsonObject componentToJson(const ExtensionCatalogue::Component &c)
     return obj;
 }
 
+} // namespace
+
+namespace muzaiten::runtime_ipc_detail {
+
 QJsonObject catalogueResultToJson(const QUuid &routeId, quint64 serial, const ExtensionCatalogue::Result &res)
 {
     QString modeName = QStringLiteral("flat");
@@ -308,6 +314,10 @@ QJsonObject catalogueResultToJson(const QUuid &routeId, quint64 serial, const Ex
     }
     return out;
 }
+
+} // namespace muzaiten::runtime_ipc_detail
+
+namespace {
 
 QString extensionIdFromArgs(const QJsonObject &args)
 {
@@ -831,18 +841,49 @@ QJsonObject AppCore::catalogueObservation(const ExtensionCatalogue::Result &resu
     return catalogueResultToJson({}, 0, result);
 }
 
-void RuntimeIpcV2::observeCatalogueResult(const QJsonObject &result)
+bool RuntimeIpcV2::shouldAutoObservePlaylist(const ExtensionCatalogue::Result &result,
+                                             const QJsonObject &payload) const
+{
+    const auto *rootItem = std::get_if<ExtensionCatalogue::Item>(&result.content);
+    if (!rootItem || rootItem->kind != ExtensionCatalogue::SubjectKind::Playlist) {
+        return false;
+    }
+    const bool isGenerated = result.detailDynamic
+        || result.collectionKind == QLatin1String("generated");
+    if (rootItem->editable.value_or(false) && !isGenerated) {
+        return true;
+    }
+    auto observation = payload;
+    if (!ObservedPlayback::bindObservation(observation, *m_core.serviceRouting())) {
+        return false;
+    }
+    const auto rootObj = observation.value(QStringLiteral("item")).toObject();
+    const auto src = rootObj.value(QStringLiteral("source")).toObject();
+    const QString service = src.value(QStringLiteral("service")).toString();
+    const QString key = src.value(QStringLiteral("key")).toString();
+    const QString account = observation.value(QStringLiteral("account_pin")).toString();
+    const QString extId = observation.value(QStringLiteral("session")).toObject()
+        .value(QStringLiteral("extension_id")).toString();
+    if (service.isEmpty() || account.isEmpty() || key.isEmpty() || extId.isEmpty()) {
+        return false;
+    }
+    const auto existing = ObservedPlaylists(m_core.m_stores.profile()).lookup(service, account, key);
+    return !existing.isEmpty() && existing.value(QStringLiteral("extension")).toString() == extId;
+}
+
+QJsonObject RuntimeIpcV2::observeCatalogueResult(const QJsonObject &result, QString *errorOut)
 {
     if (result.value(QStringLiteral("item")).toObject().value(QStringLiteral("kind")) != QLatin1String("playlist"))
-        return;
+        return {};
     QString error;
     auto route = m_catalogueRoutes.find(QUuid::fromString(result.value(QStringLiteral("route_id")).toString()));
-    if (route == m_catalogueRoutes.end()) return;
+    if (route == m_catalogueRoutes.end()) return {};
     const auto previous = route->detailQuery.cursor.isNull() ? QString{} : route->observedRevision;
     auto observation = result;
     if (!ObservedPlayback::bindObservation(observation, *m_core.serviceRouting())) {
         route->observedRevision.clear();
-        return;
+        if (errorOut) *errorOut = QStringLiteral("Open the matching provider account and refresh the playlist.");
+        return {};
     }
     const auto services = m_core.serviceRouting()->declaredServices(
         observation.value(QStringLiteral("session")).toObject().value(QStringLiteral("extension_id")).toString());
@@ -860,10 +901,12 @@ void RuntimeIpcV2::observeCatalogueResult(const QJsonObject &result)
     const auto record = ObservedPlaylists(m_core.m_stores.profile()).observe(observation, &error, previous);
     route->observedRevision = record.value(QStringLiteral("revision")).toString();
     if (record.isEmpty()) {
+        if (errorOut) *errorOut = error;
         qWarning() << "Could not save playlist observation:" << error;
-        return;
+        return {};
     }
     notifyPlaylistsChanged();
+    return record;
 }
 
 
@@ -1015,8 +1058,14 @@ void RuntimeIpcV2::onCatalogueUpdated(const ExtensionCatalogue::Update &update)
                 route.lastDetailResult = result;
                 route.rebuildArtworkMeta(/*detail=*/true);
                 route.detailQuery = std::get<ExtensionCatalogue::Detail>(request.query);
-                if (std::get<ExtensionCatalogue::Item>(result.content).kind == ExtensionCatalogue::SubjectKind::Playlist)
-                    observeCatalogueResult(catalogueResultToJson(update.route, update.serial, result));
+                if (std::get<ExtensionCatalogue::Item>(result.content).kind == ExtensionCatalogue::SubjectKind::Playlist) {
+                    const QJsonObject payload = catalogueResultToJson(update.route, update.serial, result);
+                    if (shouldAutoObservePlaylist(result, payload)) {
+                        observeCatalogueResult(payload);
+                    } else {
+                        route.observedRevision.clear();
+                    }
+                }
             } else {
                 route.lastPageSerial = update.serial;
                 route.lastPageRequestId = update.reply.request;

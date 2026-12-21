@@ -94,6 +94,7 @@ struct Item {
     QString likeStatus;
     QString occurrenceKey;
     std::optional<qint64> addedAtMs;
+    std::optional<bool> editable;
 
     [[nodiscard]] bool isTrackLike() const
     {

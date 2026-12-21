@@ -600,7 +600,8 @@ QJsonObject ObservedPlaylists::commit(const QString &id, const QString &expected
     });
 }
 
-QJsonObject ObservedPlaylists::fork(const QString &title, const Array &items, QString *error) const
+QJsonObject ObservedPlaylists::fork(const QString &title, const Array &items, QString *error,
+                                   bool captureArtwork) const
 {
     return accessStore(m_profile.data, true, error, [&](const Db &db) {
         require(!title.trimmed().isEmpty(), "Playlist name required");
@@ -612,7 +613,11 @@ QJsonObject ObservedPlaylists::fork(const QString &title, const Array &items, QS
         record.insert("independent"_L1, true);
         record.insert("latest_observation"_L1, QString{});
         sql::write(db, "INSERT INTO playlists(id) VALUES(?)", id.toStdString());
-        return save(db, record, localItems(items, {}), true, false);
+        auto rows = localItems(items, {});
+        if (captureArtwork) {
+            ObservedArtwork::capture(m_profile, db, items, rows, {});
+        }
+        return save(db, record, rows, true, false);
     });
 }
 

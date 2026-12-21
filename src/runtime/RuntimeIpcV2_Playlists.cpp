@@ -1748,6 +1748,82 @@ QJsonObject RuntimeIpcV2::handleObservedPlaylists(const QJsonObject &args, const
                                 selected.value(QStringLiteral("items")).toArray(), &error);
             if (!result.isEmpty()) notifyPlaylistsChanged();
         }
+    } else if (action == "save"_L1) {
+        const QString routeIdStr = args.value("route_id"_L1).toString().trimmed();
+        const QUuid routeId = QUuid::fromString(routeIdStr);
+        if (routeIdStr.isEmpty() || routeId.isNull())
+            return makeError(u"observed-playlists save requires \"route_id\""_s, u"invalid-request"_s);
+        const auto routeIt = m_catalogueRoutes.find(routeId);
+        if (routeIt == m_catalogueRoutes.end())
+            return closedCatalogueRouteError(routeId);
+        if (!routeIt->lastDetailResult || routeIt->lastDetailSerial == 0)
+            return makeError(u"Active catalogue detail is not a playlist"_s, u"invalid-request"_s);
+        const auto *rootItem = std::get_if<ExtensionCatalogue::Item>(&routeIt->lastDetailResult->content);
+        if (!rootItem || rootItem->kind != ExtensionCatalogue::SubjectKind::Playlist)
+            return makeError(u"Active catalogue detail is not a playlist"_s, u"invalid-request"_s);
+        if (args.contains("serial"_L1)) {
+            const auto serialVal = args.value("serial"_L1);
+            const qint64 serialInt = serialVal.toInteger(-1);
+            if (!serialVal.isDouble() || serialInt <= 0
+                || static_cast<double>(serialInt) != serialVal.toDouble()
+                || static_cast<quint64>(serialInt) != routeIt->lastDetailSerial) {
+                return makeError(u"Playlist view changed. Reload it and try again."_s, u"stale-precondition"_s);
+            }
+        }
+        const bool isGenerated = routeIt->lastDetailResult->detailDynamic
+            || routeIt->lastDetailResult->collectionKind == "generated"_L1;
+        const bool isEditable = rootItem->editable.value_or(false) && !isGenerated;
+        if (args.contains("independent"_L1) && !args.value("independent"_L1).isBool())
+            return makeError(u"\"independent\" must be a boolean"_s, u"invalid-request"_s);
+        const bool independent = args.contains("independent"_L1)
+            ? args.value("independent"_L1).toBool()
+            : !isEditable;
+        const auto payload = muzaiten::runtime_ipc_detail::catalogueResultToJson(
+            routeId, routeIt->lastDetailSerial, *routeIt->lastDetailResult);
+        if (!independent) {
+            result = observeCatalogueResult(payload, &error);
+            if (result.isEmpty()) {
+                return makeError(error.isEmpty() ? u"Could not save playlist"_s : error,
+                                 error.contains(u"matching provider"_s) ? u"stale-precondition"_s : u"playlist-archive"_s);
+            }
+            result = withConnection(result);
+        } else {
+            auto observation = payload;
+            if (!ObservedPlayback::bindObservation(observation, *m_core.serviceRouting()))
+                return makeError(u"Open the matching provider account and refresh the playlist."_s,
+                                 u"stale-precondition"_s);
+            const auto session = observation.value("session"_L1).toObject();
+            const QString extId = session.value("extension_id"_L1).toString();
+            const qint64 generation = session.value("connection_generation"_L1).toInteger();
+            const QString accountPin = observation.value("account_pin"_L1).toString();
+            const auto services = routing->declaredServices(extId);
+            auto items = observation.value("items"_L1).toArray();
+            for (qsizetype i = 0; i < items.size(); ++i) {
+                auto row = items.at(i).toObject();
+                row.insert("source_extension"_L1, extId);
+                row.insert("source_account"_L1, accountPin);
+                row.insert("source_generation"_L1, generation);
+                const auto source = row.value("source"_L1).toObject();
+                const auto listing = row.value("listing"_L1).toObject();
+                if (!services.contains(source.value("service"_L1).toString())
+                    || (!listing.isEmpty() && !services.contains(listing.value("service"_L1).toString()))) {
+                    row.insert("exclude_artwork"_L1, true);
+                }
+                items.replace(i, row);
+            }
+            QString title = args.value("title"_L1).toString().trimmed();
+            if (title.isEmpty()) {
+                const auto rootObj = observation.value("item"_L1).toObject();
+                title = rootObj.value("title"_L1).toString().trimmed();
+                if (title.isEmpty()) title = rootObj.value("name"_L1).toString().trimmed();
+                if (title.isEmpty()) title = rootObj.value("source"_L1).toObject().value("key"_L1).toString().trimmed();
+            }
+            result = store.fork(title, items, &error, /*captureArtwork=*/true);
+            if (!result.isEmpty()) {
+                notifyPlaylistsChanged();
+                result = withConnection(result);
+            }
+        }
     } else if (action == QLatin1String("export") && !id.isEmpty()) {
         const auto file = args["file"_L1].toString();
         if (args.contains("file"_L1) && (file.isEmpty() || revision.isEmpty()))

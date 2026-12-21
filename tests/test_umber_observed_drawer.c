@@ -386,6 +386,151 @@ int main(void) {
     }
     assert(saw_mapped_pl_prefetch && !saw_unmapped_pl_prefetch);
 
+    /* Verify "Save local copy" overflow menu item on unsaved vs saved playlist details. */
+    while (recv(peer, drain, sizeof(drain), MSG_DONTWAIT) > 0) {}
+    state->ext_route_open = state->ext_in_detail = state->ext_has_detail_root = true;
+    state->ext_cached = false;
+    state->ext_loading = false;
+    strcpy(state->ext_route_id, "route-save");
+    strcpy(state->ext_session_route, "route-save");
+    strcpy(state->ext_active_id, "provider");
+    strcpy(state->ext_page_session.extension_id, "provider");
+    strcpy(state->ext_connection_id, "one");
+    strcpy(state->ext_page_session.connection_id, "one");
+    state->ext_detail_serial = 7;
+    state->ext_detail_root = (mzt_ext_item){
+        .kind = "playlist", .service = "svc", .item_type = "playlist",
+        .key = "COMM1", .title = "Community List",
+    };
+    state->ext_item_count = 1U;
+    free(state->ext_items);
+    state->ext_items = calloc(1U, sizeof(*state->ext_items));
+    assert(state->ext_items);
+    state->ext_items[0] = (mzt_ext_item){.kind = "track", .title = "Community Song", .playable = true};
+    ++state->ext_items_rev;
+    mzt_ui_set_view(ui, MZT_VIEW_EXTENSIONS);
+    mzt_ui_sync_live_ipc(ui, ipc, 3000.0);
+    reply(command("observed-playlists", "list", "", ""), LIST(A, B));
+    draw();
+    assert(!ui->observed.edit_id[0]);
+    for (int i = 0; i < ui->ext_hit_count; ++i) {
+        assert(ui->ext_hits[i].kind != MZT_EXT_HIT_EDIT_OBSERVED);
+    }
+    gishur_box ov_rect = {0};
+    bool found_ov = false;
+    for (int i = 0; i < ui->ext_hit_count; ++i) {
+        if (ui->ext_hits[i].kind == MZT_EXT_HIT_DETAIL_OVERFLOW) {
+            ov_rect = ui->ext_hits[i].rect;
+            found_ov = true;
+            break;
+        }
+    }
+    assert(found_ov);
+    SDL_Event click = {0};
+    click.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+    click.button.button = SDL_BUTTON_LEFT;
+    click.button.down = true;
+    click.button.clicks = 1;
+    click.button.x = ov_rect.x + ov_rect.width * 0.5f;
+    click.button.y = ov_rect.y + ov_rect.height * 0.5f;
+    assert(mzt_ui_handle_event(ui, &click, ipc, NULL));
+    assert(ui->ctx_menu.open);
+    int save_idx = -1;
+    for (int i = 0; i < ui->ctx_menu.count; ++i) {
+        if (!strcmp(ui->ctx_menu.items[i].label, "Save local copy")) {
+            save_idx = i;
+            break;
+        }
+    }
+    assert(save_idx >= 0);
+    assert(mzt_ui_invoke_ctx_action(ui, save_idx, ipc, NULL));
+    unsigned long long save_serial = 0;
+    {
+        (void)mzt_ipc_poll(ipc, 0);
+        for (;;) {
+            char line[8192];
+            size_t n = 0;
+            do {
+                assert(n + 1 < sizeof(line) && recv(peer, line + n, 1, MSG_DONTWAIT) == 1);
+            } while (line[n++] != '\n');
+            mzt_json *req = mzt_json_parse(line, n);
+            assert(req);
+            if (strcmp(mzt_obs_text(req, "command"), "observed-playlists") != 0) {
+                mzt_json_free(req);
+                continue;
+            }
+            const mzt_json *args = mzt_json_get(req, "args");
+            assert(!strcmp(mzt_obs_text(args, "action"), "save"));
+            assert(!strcmp(mzt_obs_text(args, "route_id"), "route-save"));
+            assert(mzt_json_u64(mzt_json_get(args, "serial"), 0) == 7);
+            save_serial = mzt_json_u64(mzt_json_get(req, "request_id"), 0);
+            mzt_json_free(req);
+            assert(save_serial);
+            break;
+        }
+    }
+    reply(save_serial, "{\"ok\":true,\"id\":\"C1\",\"revision\":\"c1\",\"independent\":true,\"title\":\"Community List\"}");
+    mzt_ui_sync_live_ipc(ui, ipc, 3001.0);
+    assert(!strcmp(ui->status_notice, "Saved local copy of playlist"));
+    reply(command("observed-playlists", "list", "", ""), LIST(A, B));
+
+    /* Error reply surfaces error toast cleanly. */
+    assert(mzt_ui_handle_event(ui, &click, ipc, NULL));
+    save_idx = -1;
+    for (int i = 0; i < ui->ctx_menu.count; ++i) {
+        if (!strcmp(ui->ctx_menu.items[i].label, "Save local copy")) save_idx = i;
+    }
+    assert(save_idx >= 0);
+    assert(mzt_ui_invoke_ctx_action(ui, save_idx, ipc, NULL));
+    {
+        (void)mzt_ipc_poll(ipc, 0);
+        for (;;) {
+            char line[8192];
+            size_t n = 0;
+            do {
+                assert(n + 1 < sizeof(line) && recv(peer, line + n, 1, MSG_DONTWAIT) == 1);
+            } while (line[n++] != '\n');
+            mzt_json *req = mzt_json_parse(line, n);
+            assert(req);
+            if (strcmp(mzt_obs_text(req, "command"), "observed-playlists") != 0) {
+                mzt_json_free(req);
+                continue;
+            }
+            const mzt_json *args = mzt_json_get(req, "args");
+            assert(!strcmp(mzt_obs_text(args, "action"), "save"));
+            save_serial = mzt_json_u64(mzt_json_get(req, "request_id"), 0);
+            mzt_json_free(req);
+            assert(save_serial);
+            break;
+        }
+    }
+    reply(save_serial, "{\"ok\":false,\"error\":\"Playlist view changed.\"}");
+    mzt_ui_sync_live_ipc(ui, ipc, 3002.0);
+    assert(!strcmp(ui->status_notice, "Playlist view changed."));
+
+    /* Already-saved playlist hides "Save local copy" in overflow menu. */
+    strcpy(state->ext_detail_root.key, "K");
+    ++state->ext_items_rev;
+    draw();
+    assert(!strcmp(mzt_observed_extension_id(state), "A"));
+    assert(!strcmp(ui->observed.edit_id, "A"));
+    found_ov = false;
+    for (int i = 0; i < ui->ext_hit_count; ++i) {
+        if (ui->ext_hits[i].kind == MZT_EXT_HIT_DETAIL_OVERFLOW) {
+            ov_rect = ui->ext_hits[i].rect;
+            found_ov = true;
+            break;
+        }
+    }
+    assert(found_ov);
+    click.button.x = ov_rect.x + ov_rect.width * 0.5f;
+    click.button.y = ov_rect.y + ov_rect.height * 0.5f;
+    assert(mzt_ui_handle_event(ui, &click, ipc, NULL));
+    assert(ui->ctx_menu.open);
+    for (int i = 0; i < ui->ctx_menu.count; ++i) {
+        assert(strcmp(ui->ctx_menu.items[i].label, "Save local copy") != 0);
+    }
+
     mzt_access_destroy(accessibility);
     mzt_ipc_destroy(ipc);
     close(peer);

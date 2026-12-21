@@ -370,8 +370,14 @@ listing identifier matching the subject.
 
 Items may also include `supplier`, `release` (`{title,ref?}`), `track_number`
 (`1..9999`), `disc_number` (`1..999`), `like_status` (`like`, `dislike`,
-`indifferent`), and `artwork` (`ref`, optional lowercase 64-digit `sha256`,
-and optional positive `w` and `h`). Only the defined metadata and source
+`indifferent`), `editable` (optional boolean on `playlist` items), and
+`artwork` (`ref`, optional lowercase 64-digit `sha256`, and optional positive
+`w` and `h`). On `playlist` items, `editable: true` indicates a playlist
+owned or editable by the connected account (auto-observed locally when opened
+as a finite detail), matching `editable` in `playlists.list` and
+`playlists.read`. `editable: false` or omission indicates a community,
+service-editorial, or generated playlist, which remains transient and read-only
+unless explicitly saved by the user. Only the defined metadata and source
 fields enter the typed result. The helper must keep credentials, stream URLs
 and account-only personal details out of those fields. The host omits raw
 provider evidence, extension payloads and unknown optional members.

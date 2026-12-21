@@ -21,12 +21,18 @@ while deliberate reorder, edit, and now-playing actions still take precedence.
 
 ## Playlists from extensions
 
-Opening a playlist saves the entries received for that service, account and
-playlist. Each appearance of a song has its own place. The first page can
+Opening an editable playlist owned by your connected service account saves or
+refreshes its entries locally for that service, account and playlist. Community,
+service-editorial and generated playlists remain transient in the Extensions
+view and are not added to Playlists unless you explicitly choose **Save local
+copy** from the playlist detail overflow menu (which creates an independent
+entry under **Local copies**). Previously saved playlists still refresh when
+reopened. Each appearance of a song has its own place. The first page can
 be a partial observation. Opening a card grid alone saves no playlists.
 Use the service groups in Playlists to revisit a saved list. Cached
 information can be viewed offline. Playing a service track still requires
-an available source. Signing in again with the same provider account keeps
+an available source, and playing a transient playlist works directly without
+saving it first. Signing in again with the same provider account keeps
 its history together. Playback checks the current account before using
 the saved entries.
 

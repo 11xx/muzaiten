@@ -15009,6 +15009,23 @@ bool mzt_ipc_observed_export(mzt_ipc *c, const char *id, const char *revision, c
     return ok;
 }
 
+bool mzt_ipc_observed_save(mzt_ipc *c, const char *route_id, uint64_t serial) {
+    if (!c || c->st.conn != MZT_CONN_CONNECTED || c->st.workflows[MZT_WORKFLOW_OBS_SAVE].pending ||
+        !route_id || !route_id[0] || !serial) {
+        return false;
+    }
+    mzt_jbuf args = {0};
+    jbuf_append_raw(&args, "{\"action\":\"save\"");
+    edit_string(&args, "route_id", route_id);
+    char num[64];
+    snprintf(num, sizeof(num), ",\"serial\":%llu}", (unsigned long long)serial);
+    jbuf_append_raw(&args, num);
+    bool ok = !args.failed &&
+              mzt_ipc_workflow_request(c, MZT_WORKFLOW_OBS_SAVE, "observed-playlists", args.data);
+    jbuf_free(&args);
+    return ok;
+}
+
 /* A saved row can request a faster read up to its position. No action or
  * item identity survives the gesture. The visible tick owns each next page. */
 bool mzt_ipc_catalogue_check_row(mzt_ipc *c, size_t row) {

@@ -161,6 +161,7 @@ typedef enum mzt_ctx_action {
     CTX_EXT_COMP_ACTION,
     CTX_EXT_DETAIL_DIRECT,
     CTX_EXT_REFRESH_DETAIL,
+    CTX_EXT_SAVE_PLAYLIST_COPY,
     CTX_EXT_RATE_DETAIL,
     CTX_EXT_HUB_REFRESH,
     CTX_EXT_HUB_CUSTOMIZE_TABS,
@@ -4836,6 +4837,12 @@ static void open_ext_detail_overflow_menu(mzt_ui *ui, float mx, float my, const 
         mzt_ctx_menu_add_item(ui, "Rate 4 stars", NULL, CTX_EXT_RATE_DETAIL, 80, NULL);
         mzt_ctx_menu_add_item(ui, "Clear rating", NULL, CTX_EXT_RATE_DETAIL, 0, NULL);
     }
+    if (!st->ext_cached && st->ext_route_open && st->ext_detail_serial > 0 &&
+        st->ext_has_detail_root && strcmp(st->ext_detail_root.kind, "playlist") == 0 &&
+        !*mzt_observed_extension_id(st)) {
+        if (ui->ctx_menu.count > 0) mzt_ctx_menu_add_sep(ui);
+        mzt_ctx_menu_add_item(ui, "Save local copy", NULL, CTX_EXT_SAVE_PLAYLIST_COPY, 0, NULL);
+    }
     if (ui->ctx_menu.count > 0) mzt_ctx_menu_add_sep(ui);
     mzt_ctx_menu_add_item(ui, "Refresh", NULL, CTX_EXT_REFRESH_DETAIL, 0, NULL);
 }
@@ -6146,6 +6153,18 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
                 const mzt_ext_nav_entry *top = &ui->ext_nav_stack[ui->ext_nav_count - 1];
                 (void)mzt_ipc_ext_catalogue_detail(ipc, top->service, top->item_type,
                                                    top->key, top->kind);
+            }
+        }
+        return true;
+    case CTX_EXT_SAVE_PLAYLIST_COPY:
+        if (ipc != NULL && st != NULL && st->ext_route_open && !st->ext_cached &&
+            st->ext_in_detail && st->ext_detail_serial > 0) {
+            if (mzt_ipc_observed_save(ipc, st->ext_route_id, st->ext_detail_serial)) {
+                ui->observed.save_serial = st->workflows[MZT_WORKFLOW_OBS_SAVE].serial;
+            } else {
+                mzt_ui_set_notice(ui, st->workflows[MZT_WORKFLOW_OBS_SAVE].pending
+                                      ? "Already saving playlist copy"
+                                      : "Could not save playlist copy");
             }
         }
         return true;

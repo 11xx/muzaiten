@@ -26,6 +26,7 @@
 #include "playback/PlaybackBackend.h"
 #include "player/PlayerCore.h"
 #include "projections/CatalogueCompiler.h"
+#include "runtime/ObservedPlayback.h"
 #include "runtime/ObservedPlaylists.h"
 #include "runtime/RuntimeHost.h"
 #include "runtime/RuntimeIpcV2.h"
@@ -958,6 +959,7 @@ private slots:
     void observedPlaylistsReadEnrichesArtworkWithAccountIsolation();
     void playlistTracksHydratesAndUnpinnedMetaCacheAllowsPublicFetch();
     void playlistExtensionTracksCoreAndLegacy();
+    void transientCommunityPlaylistsStayTransientAndSaveCopy();
 };
 
 void RuntimeIpcV2Test::umberActorsAcrossDedupExpiry()
@@ -14759,6 +14761,7 @@ PL_ITEM = {
     "ref": {"service": "psvc", "item": "playlist", "key": "obs-pl-1"},
     "subject_kind": "playlist",
     "scope": "account",
+    "editable": True,
     "fields": {"title": "Saved Service Mix"},
 }
 
@@ -15108,6 +15111,340 @@ for line in sys.stdin:
         client.close();
         fx.stop();
     }
+}
+
+void RuntimeIpcV2Test::transientCommunityPlaylistsStayTransientAndSaveCopy()
+{
+    using namespace Qt::StringLiterals;
+    RuntimeFixture fx;
+    QVERIFY(fx.seed());
+    fx.selectEndpoint();
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto priorGen = qgetenv("MUZAITEN_STORE_GENERATION");
+    const auto restoreEnv = qScopeGuard([&] {
+        if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+        if (priorGen.isNull()) qunsetenv("MUZAITEN_STORE_GENERATION");
+        else qputenv("MUZAITEN_STORE_GENERATION", priorGen);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+    qunsetenv("MUZAITEN_STORE_GENERATION");
+
+    const QString extId = u"example.transient.playlists"_s;
+    QDir manifestDir(fx.stateRoot + u"/data/extensions"_s);
+    QVERIFY(manifestDir.mkpath(u"."_s));
+    const QString helperPath = fx.stateRoot + u"/transient_pl_helper.py"_s;
+    {
+        QFile py(helperPath);
+        QVERIFY(py.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray script = R"PY(#!/usr/bin/env python3
+import json, sys
+
+context = {}
+next_id = 1
+pending = {}
+
+def send(kind, **fields):
+    msg = {"v": 1, "type": kind, **fields}
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+def req(tag, method, params):
+    global next_id
+    rid = next_id
+    next_id += 1
+    pending[rid] = tag
+    send("request", id=rid, method=method, params=params, deadline_ms=5000)
+
+def reply(rid, **result):
+    send("reply", id=rid, result=result)
+
+def make_track(key, title):
+    return {
+        "ref": {"service": "tsvc", "item": "recording", "key": key},
+        "subject_kind": "recording",
+        "scope": "public",
+        "fields": {"title": title, "duration_ms": 180000},
+        "credits": [{"name": "Artist"}],
+        "listing": {"service": "tsvc", "item": "recording", "key": key, "scope": "public", "playable": True},
+    }
+
+ITEMS = {
+    "pl-community": ({"ref": {"service": "tsvc", "item": "playlist", "key": "pl-community"},
+                      "subject_kind": "playlist", "scope": "public", "editable": False,
+                      "fields": {"title": "Community List"}},
+                     [make_track("c-1", "Community Track 1")], "finite"),
+    "pl-editorial": ({"ref": {"service": "tsvc", "item": "playlist", "key": "pl-editorial"},
+                      "subject_kind": "playlist", "scope": "public",
+                      "fields": {"title": "Editorial List"}},
+                     [make_track("e-1", "Editorial Track 1")], "finite"),
+    "pl-mix": ({"ref": {"service": "tsvc", "item": "playlist", "key": "pl-mix"},
+                "subject_kind": "playlist", "scope": "public",
+                "fields": {"title": "Generated Mix"}},
+               [make_track("m-1", "Mix Track 1")], "generated"),
+    "pl-mix-editable": ({"ref": {"service": "tsvc", "item": "playlist", "key": "pl-mix-editable"},
+                         "subject_kind": "playlist", "scope": "account", "editable": True,
+                         "fields": {"title": "Generated Editable Mix"}},
+                        [make_track("me-1", "Mix Editable Track 1")], "generated"),
+    "pl-owned": ({"ref": {"service": "tsvc", "item": "playlist", "key": "pl-owned"},
+                  "subject_kind": "playlist", "scope": "account", "editable": True,
+                  "fields": {"title": "Owned List"}},
+                 [make_track("o-1", "Owned Track 1")], "finite"),
+    "pl-existing": ({"ref": {"service": "tsvc", "item": "playlist", "key": "pl-existing"},
+                     "subject_kind": "playlist", "scope": "account", "editable": False,
+                     "fields": {"title": "Previously Saved"}},
+                    [make_track("x-1", "Refreshed Track 1"), make_track("x-2", "Refreshed Track 2")], "finite"),
+    "alb-1": ({"ref": {"service": "tsvc", "item": "release", "key": "alb-1"},
+               "subject_kind": "release", "scope": "public",
+               "fields": {"title": "Album One"}},
+              [make_track("a-1", "Album Track 1")], "finite"),
+}
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    kind = msg["type"]
+    method = msg.get("method")
+    if kind == "hello":
+        send("hello", protocol_version=1,
+             extension={"id": "example.transient.playlists", "version": "1.0.0"},
+             capabilities=msg["granted"])
+        req("connect", "connections.open", {"account": "acct-tp", "name": "TP"})
+    elif kind == "reply":
+        tag = pending.pop(msg["id"], None)
+        data = msg.get("result", {})
+        if tag == "connect" and "connection" in data:
+            context = {"connection": data["connection"], "generation": data["generation"]}
+            for cap in ("catalogue", "media.resolve"):
+                send("notify", name="status", data=dict(context, capability=cap, state="ready"))
+    elif kind == "request":
+        params = msg.get("params") or {}
+        if method == "catalogue.page":
+            reply(msg["id"], **context, items=[], next=None, total_count=0)
+        elif method == "catalogue.detail":
+            key = (params.get("ref") or {}).get("key", "")
+            if key in ITEMS:
+                item, rows, ckind = ITEMS[key]
+                reply(msg["id"], **context, item=item, items=rows, next=None,
+                      collection_kind=ckind, total_count=len(rows))
+            else:
+                send("reply", id=msg["id"], error=dict(context, code="unknown_item"))
+        elif method == "shutdown":
+            reply(msg["id"])
+            break
+        else:
+            send("reply", id=msg["id"], error=dict(context, code="unsupported"))
+)PY";
+        QCOMPARE(py.write(script), script.size());
+        py.close();
+        QVERIFY(QFile::setPermissions(helperPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+    }
+    {
+        const QJsonObject manifest{
+            {u"manifest_version"_s, 1},
+            {u"id"_s, extId},
+            {u"name"_s, u"Transient Playlists Fixture"_s},
+            {u"version"_s, u"1.0.0"_s},
+            {u"executable"_s, helperPath},
+            {u"protocol_versions"_s, QJsonArray{1}},
+            {u"capabilities"_s, QJsonArray{u"connections"_s, u"catalogue"_s, u"media.resolve"_s}},
+            {u"services"_s, QJsonArray{u"tsvc"_s}},
+            {u"service_items"_s, QJsonObject{
+                {u"recording"_s, QJsonObject{{u"service"_s, u"tsvc"_s}, {u"item"_s, u"recording"_s}, {u"playable"_s, true}}},
+                {u"release"_s, QJsonObject{{u"service"_s, u"tsvc"_s}, {u"item"_s, u"release"_s}}},
+                {u"playlist"_s, QJsonObject{{u"service"_s, u"tsvc"_s}, {u"item"_s, u"playlist"_s}}},
+            }},
+            {u"destinations"_s, QJsonArray{
+                QJsonObject{{u"id"_s, u"home"_s}, {u"label"_s, u"Home"_s}},
+            }},
+        };
+        QFile mf(manifestDir.filePath(extId + u".extension.json"_s));
+        QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray bytes = QJsonDocument(manifest).toJson();
+        QCOMPARE(mf.write(bytes), bytes.size());
+    }
+
+    RuntimeHost runtime(RuntimeHost::Mode::Inline);
+    runtime.start(StoreGeneration::select());
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isReady(), 10000);
+    auto *app = runtime.inlineRuntime();
+    QVERIFY(app != nullptr);
+
+    JsonIpcClient admin;
+    QVERIFY(admin.connectTo(fx.socketPath));
+    QVERIFY(admin.request(u"hello"_s, {
+        {u"client_id"_s, u"transient-pl-admin"_s},
+        {u"access_tier"_s, u"admin"_s},
+    }).value(u"ok"_s).toBool());
+    QVERIFY(QTest::qWaitFor([&] {
+        return admin.request(u"extensions-status"_s).value(u"storage_ready"_s).toBool();
+    }, 10000));
+    QVERIFY(admin.request(u"extensions-enable"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+    QVERIFY(admin.request(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+    QVERIFY(waitForExtensionCatalogueReady(admin, extId));
+
+    const auto openRep = admin.request(u"extension-catalogue-open"_s, {
+        {u"extension_id"_s, extId},
+        {u"destination"_s, u"home"_s},
+    });
+    QVERIFY(openRep.value(u"ok"_s).toBool());
+    const QString routeId = openRep.value(u"route_id"_s).toString();
+    const auto openDetail = [&](const QString &itemType, const QString &key, const QString &kind) {
+        return admin.request(u"extension-catalogue-detail"_s, {
+            {u"route_id"_s, routeId},
+            {u"service"_s, u"tsvc"_s},
+            {u"item"_s, itemType},
+            {u"key"_s, key},
+            {u"kind"_s, kind},
+        });
+    };
+    const auto listObserved = [&] {
+        const auto rep = admin.request(u"observed-playlists"_s, {{u"action"_s, u"list"_s}});
+        if (!rep.value(u"ok"_s).toBool()) return QJsonArray{rep};
+        return rep.value(u"playlists"_s).toArray();
+    };
+
+    // Seed a previously saved playlist under the bound account pin to test reopen refresh.
+    const auto routing = app->serviceRouting();
+    const auto provider = ObservedPlayback::activeProvider(*routing, extId);
+    QVERIFY(provider.has_value());
+    const ObservedPlaylists obsStore(app->m_stores.profile());
+    QString seedErr;
+    const QJsonObject seeded = obsStore.observe({
+        {u"kind"_s, u"item"_s},
+        {u"collection_kind"_s, u"finite"_s},
+        {u"account_pin"_s, provider->activeAccountId},
+        {u"session"_s, QJsonObject{
+            {u"extension_id"_s, extId},
+            {u"connection_id"_s, provider->activeConnectionId},
+            {u"connection_generation"_s, 1},
+            {u"process_generation"_s, 1},
+        }},
+        {u"item"_s, QJsonObject{
+            {u"kind"_s, u"playlist"_s},
+            {u"title"_s, u"Previously Saved"_s},
+            {u"source"_s, QJsonObject{{u"service"_s, u"tsvc"_s}, {u"item"_s, u"playlist"_s}, {u"key"_s, u"pl-existing"_s}}},
+        }},
+        {u"total_count"_s, 1},
+        {u"has_more"_s, false},
+        {u"items"_s, QJsonArray{QJsonObject{
+            {u"kind"_s, u"recording"_s},
+            {u"title"_s, u"Old Track"_s},
+            {u"source"_s, QJsonObject{{u"service"_s, u"tsvc"_s}, {u"item"_s, u"recording"_s}, {u"key"_s, u"x-0"_s}}},
+            {u"listing"_s, QJsonObject{{u"service"_s, u"tsvc"_s}, {u"item"_s, u"recording"_s}, {u"key"_s, u"x-0"_s}, {u"playable"_s, u"playable"_s}}},
+        }}},
+    }, &seedErr);
+    QVERIFY2(!seeded.isEmpty(), qPrintable(seedErr));
+    const QString existingId = seeded.value(u"id"_s).toString();
+    const QString existingRev = seeded.value(u"revision"_s).toString();
+    QCOMPARE(listObserved().size(), 1);
+
+    // 1. Non-editable, omitted-editable, and generated playlists remain transient.
+    for (const QString &key : {u"pl-community"_s, u"pl-editorial"_s, u"pl-mix"_s, u"pl-mix-editable"_s}) {
+        const auto det = openDetail(u"playlist"_s, key, u"playlist"_s);
+        QVERIFY2(det.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(det).toJson(QJsonDocument::Compact)));
+        QVERIFY2(det.value(u"observed_revision"_s).toString().isEmpty(), qPrintable(key));
+        if (key == u"pl-community"_s) {
+            QVERIFY(det.value(u"item"_s).toObject().contains(u"editable"_s));
+            QCOMPARE(det.value(u"item"_s).toObject().value(u"editable"_s).toBool(), false);
+        } else if (key == u"pl-editorial"_s || key == u"pl-mix"_s) {
+            QVERIFY(!det.value(u"item"_s).toObject().contains(u"editable"_s));
+        } else {
+            QCOMPARE(det.value(u"item"_s).toObject().value(u"editable"_s).toBool(), true);
+        }
+        QCOMPARE(listObserved().size(), 1);
+    }
+
+    // 2. Playing a transient community playlist still works without an observed entry.
+    const auto commDet = openDetail(u"playlist"_s, u"pl-community"_s, u"playlist"_s);
+    QVERIFY(commDet.value(u"ok"_s).toBool());
+    const qint64 commSerial = commDet.value(u"serial"_s).toInteger(0);
+    QVERIFY(commSerial > 0);
+    const auto playComm = admin.request(u"extension-catalogue-direct-action"_s, {
+        {u"route_id"_s, routeId},
+        {u"serial"_s, commSerial},
+        {u"action"_s, u"play_now"_s},
+        {u"detail"_s, true},
+        {u"rows"_s, QJsonArray{0}},
+        {u"with_continuation"_s, false},
+        {u"placement"_s, u"replace"_s},
+    });
+    QVERIFY2(playComm.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(playComm).toJson(QJsonDocument::Compact)));
+    const auto qTracks = admin.request(u"queue"_s).value(u"tracks"_s).toArray();
+    QCOMPARE(qTracks.size(), 1);
+    QCOMPARE(qTracks.at(0).toObject().value(u"path"_s).toString(), u"muzaiten-ext:%1/c-1"_s.arg(extId));
+    QCOMPARE(listObserved().size(), 1);
+
+    // 3. Explicit save validates route, serial, independent type, and playlist kind.
+    QCOMPARE(admin.request(u"observed-playlists"_s, {
+        {u"action"_s, u"save"_s},
+        {u"route_id"_s, routeId},
+        {u"serial"_s, commSerial + 99},
+    }).value(u"code"_s).toString(), u"stale-precondition"_s);
+    QCOMPARE(admin.request(u"observed-playlists"_s, {
+        {u"action"_s, u"save"_s},
+        {u"route_id"_s, routeId},
+        {u"serial"_s, commSerial},
+        {u"independent"_s, u"yes"_s},
+    }).value(u"code"_s).toString(), u"invalid-request"_s);
+    QCOMPARE(admin.request(u"observed-playlists"_s, {
+        {u"action"_s, u"save"_s},
+        {u"route_id"_s, QUuid::createUuid().toString(QUuid::WithoutBraces)},
+    }).value(u"route_closed"_s).toBool(), true);
+
+    const auto albDet = openDetail(u"release"_s, u"alb-1"_s, u"release"_s);
+    QVERIFY(albDet.value(u"ok"_s).toBool());
+    QCOMPARE(admin.request(u"observed-playlists"_s, {
+        {u"action"_s, u"save"_s},
+        {u"route_id"_s, routeId},
+        {u"serial"_s, albDet.value(u"serial"_s)},
+    }).value(u"code"_s).toString(), u"invalid-request"_s);
+
+    // Save community playlist as an independent local copy (default independent: true).
+    const auto commDet2 = openDetail(u"playlist"_s, u"pl-community"_s, u"playlist"_s);
+    QVERIFY(commDet2.value(u"ok"_s).toBool());
+    const qint64 commSerial2 = commDet2.value(u"serial"_s).toInteger(0);
+    const auto savedCopy = admin.request(u"observed-playlists"_s, {
+        {u"action"_s, u"save"_s},
+        {u"route_id"_s, routeId},
+        {u"serial"_s, commSerial2},
+    });
+    QVERIFY2(savedCopy.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(savedCopy).toJson(QJsonDocument::Compact)));
+    QCOMPARE(savedCopy.value(u"independent"_s).toBool(), true);
+    QCOMPARE(savedCopy.value(u"local"_s).toBool(), true);
+    QCOMPARE(savedCopy.value(u"title"_s).toString(), u"Community List"_s);
+    QCOMPARE(savedCopy.value(u"count"_s).toInt(), 1);
+    QCOMPARE(listObserved().size(), 2);
+
+    // Reopening the community playlist stays transient (independent copy does not bind to it).
+    const auto commReopen = openDetail(u"playlist"_s, u"pl-community"_s, u"playlist"_s);
+    QVERIFY(commReopen.value(u"ok"_s).toBool());
+    QVERIFY(commReopen.value(u"observed_revision"_s).toString().isEmpty());
+    QCOMPARE(listObserved().size(), 2);
+
+    // 4. Owned editable finite playlist auto-observes locally and exposes editable: true.
+    const auto ownedDet = openDetail(u"playlist"_s, u"pl-owned"_s, u"playlist"_s);
+    QVERIFY(ownedDet.value(u"ok"_s).toBool());
+    QCOMPARE(ownedDet.value(u"item"_s).toObject().value(u"editable"_s).toBool(), true);
+    QVERIFY(!ownedDet.value(u"observed_revision"_s).toString().isEmpty());
+    QCOMPARE(listObserved().size(), 3);
+
+    // 5. Reopening a previously saved playlist refreshes it even when editable is false.
+    const auto existingDet = openDetail(u"playlist"_s, u"pl-existing"_s, u"playlist"_s);
+    QVERIFY(existingDet.value(u"ok"_s).toBool());
+    const QString refreshedRev = existingDet.value(u"observed_revision"_s).toString();
+    QVERIFY(!refreshedRev.isEmpty());
+    QVERIFY(refreshedRev != existingRev);
+    const auto refreshedRead = admin.request(u"observed-playlists"_s, {
+        {u"action"_s, u"read"_s},
+        {u"id"_s, existingId},
+    });
+    QVERIFY(refreshedRead.value(u"ok"_s).toBool());
+    QCOMPARE(refreshedRead.value(u"count"_s).toInt(), 2);
+    QCOMPARE(listObserved().size(), 3);
+
+    admin.close();
+    runtime.shutdown();
+    QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
 }
 
 QTEST_GUILESS_MAIN(RuntimeIpcV2Test)
