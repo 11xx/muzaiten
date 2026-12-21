@@ -1,6 +1,7 @@
 #include "domain/HistoryStore.h"
 
 #include "app/StorePathChecks.h"
+#include "core/FileIdentity.h"
 #include "domain/LegacyPreparation.h"
 #include "musicdata/Cbor.h"
 #include "musicdata/CodecError.h"
@@ -1329,7 +1330,7 @@ std::string freshOwnerTargetHash(std::string_view target)
 }
 
 CoreResult<void> checkFreshOwnerFile(int parentFd, const std::string &ownerName,
-    const std::string &leaf, bool stageNamed, bool rootExists, const struct stat &rootInfo)
+    const std::string &leaf, bool stageNamed, bool rootExists, const struct stat &rootInfo, std::uint64_t rootFsid)
 {
     const bool scoped = isScopedFreshOwnerName(ownerName);
     const int fd = ::openat(parentFd, ownerName.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
@@ -1464,12 +1465,24 @@ CoreResult<void> checkFreshOwnerFile(int parentFd, const std::string &ownerName,
             reclaiming = true;
         }
 
+        const std::uint64_t *fsid = nullptr;
+        if (const auto *fsidVal = findMember("fsid")) {
+            fsid = std::get_if<std::uint64_t>(&fsidVal->data);
+            if (!fsid || *fsid == 0 || *dev == 0 || *ino == 0) {
+                if (stageNamed)
+                    return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired, "Invalid fresh restore staging ownership file"});
+                return {};
+            }
+        }
+
         Value::Map expected;
         expected.emplace_back(Value{std::string("version")}, Value{std::uint64_t(1)});
         expected.emplace_back(Value{std::string("kind")}, Value{std::string("fresh-profile")});
         expected.emplace_back(Value{std::string("stage")}, Value{*stage});
         expected.emplace_back(Value{std::string("dev")}, Value{*dev});
         expected.emplace_back(Value{std::string("ino")}, Value{*ino});
+        if (fsid)
+            expected.emplace_back(Value{std::string("fsid")}, Value{*fsid});
         expected.emplace_back(Value{std::string("target")}, Value{*target});
         expected.emplace_back(Value{std::string("generation")}, Value{*generation});
         expected.emplace_back(Value{std::string("operation")}, Value{*operation});
@@ -1494,7 +1507,9 @@ CoreResult<void> checkFreshOwnerFile(int parentFd, const std::string &ownerName,
         if (*stage == leaf)
             return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
                 "Profile is an unpublished fresh restore stage"});
-        if (rootExists && *dev != 0 && static_cast<std::uint64_t>(rootInfo.st_dev) == *dev
+        if (rootExists && *dev != 0
+            && muzaiten::fs_identity::stageDeviceMatches(*dev, fsid ? *fsid : 0,
+                static_cast<std::uint64_t>(rootInfo.st_dev), rootFsid)
             && static_cast<std::uint64_t>(rootInfo.st_ino) == *ino && (reclaiming || leaf != *target))
             return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
                 "Profile is an unpublished fresh restore stage"});
@@ -1564,9 +1579,10 @@ CoreResult<void> checkDirectoryNotUnpublishedFreshStage(const fs::path &root)
     if (errno != 0 && stageNamed)
         return std::unexpected(CoreError{CoreErrorCode::Storage, "Cannot scan fresh restore staging parent directory"});
 
+    const auto rootFsid = rootExists ? muzaiten::fs_identity::filesystemIdForPath(root.c_str()) : 0;
     std::ranges::sort(ownerFiles);
     for (const auto &ownerName : ownerFiles) {
-        if (const auto ok = checkFreshOwnerFile(parentFd, ownerName, leaf, stageNamed, rootExists, rootInfo); !ok)
+        if (const auto ok = checkFreshOwnerFile(parentFd, ownerName, leaf, stageNamed, rootExists, rootInfo, rootFsid); !ok)
             return ok;
     }
     return {};
@@ -1988,12 +2004,22 @@ CoreResult<void> HistoryPath::checkNotUnpublishedRestoreStage(
             reclaiming = true;
         }
 
+        const std::uint64_t *fsid = nullptr;
+        if (const auto *fsidVal = findMember("fsid")) {
+            fsid = std::get_if<std::uint64_t>(&fsidVal->data);
+            if (!fsid || *fsid == 0 || *dev == 0 || *ino == 0)
+                return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                    "Invalid activation staging ownership file"});
+        }
+
         Value::Map expected;
         expected.emplace_back(Value{std::string("version")}, Value{std::uint64_t(1)});
         expected.emplace_back(Value{std::string("kind")}, Value{std::string("used-generation")});
         expected.emplace_back(Value{std::string("stage")}, Value{*stage});
         expected.emplace_back(Value{std::string("dev")}, Value{*dev});
         expected.emplace_back(Value{std::string("ino")}, Value{*ino});
+        if (fsid)
+            expected.emplace_back(Value{std::string("fsid")}, Value{*fsid});
         expected.emplace_back(Value{std::string("prior_generation")}, Value{*priorGeneration});
         expected.emplace_back(Value{std::string("operation")}, Value{*operation});
         if (hasCut) {

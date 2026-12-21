@@ -1,5 +1,6 @@
 #include "domain/CheckpointRestore.h"
 #include "app/StoreGeneration.h"
+#include "core/FileIdentity.h"
 #include "domain/LegacyPreparation.h"
 
 #include <QJsonDocument>
@@ -229,7 +230,7 @@ void checkOperationId(std::string_view operation)
 
 struct FreshStageOwner {
     std::string stage, target, generation, operation;
-    std::uint64_t dev = 0, ino = 0;
+    std::uint64_t dev = 0, ino = 0, fsid = 0;
     std::string phase;
     std::optional<StagedStoreCut> stagedCut;
     bool reclaiming = false;
@@ -243,6 +244,8 @@ Value freshStageOwnerValue(const FreshStageOwner &owner)
     setMember(body, "stage", stringValue(owner.stage));
     setMember(body, "dev", Value{owner.dev});
     setMember(body, "ino", Value{owner.ino});
+    if (owner.fsid != 0)
+        setMember(body, "fsid", Value{owner.fsid});
     setMember(body, "target", stringValue(owner.target));
     setMember(body, "generation", stringValue(owner.generation));
     setMember(body, "operation", stringValue(owner.operation));
@@ -283,10 +286,17 @@ FreshStageOwner decodeFreshStageOwner(ByteView raw)
         std::string(textMember(saved, "operation")),
         requiredUnsigned(saved, "dev", "Invalid restore staging owner device"),
         requiredUnsigned(saved, "ino", "Invalid restore staging owner inode"),
+        0,
         {},
         std::nullopt,
         false
     };
+    if (const auto *fsidVal = member(saved, "fsid")) {
+        const auto *fsid = get<std::uint64_t>(fsidVal);
+        if (!fsid || *fsid == 0 || owner.dev == 0 || owner.ino == 0)
+            fail(CoreErrorCode::UnsafePath, "Invalid restore staging owner filesystem ID");
+        owner.fsid = *fsid;
+    }
     const bool hasCut = member(saved, "core_frontier") || member(saved, "history_frontier")
         || member(saved, "core_stamp_serial") || member(saved, "core_stamp_token")
         || member(saved, "history_stamp_serial") || member(saved, "history_stamp_token");
@@ -831,7 +841,10 @@ void removeOwnedFreshStage(int parentFd, const fs::path &parentPath, const Fresh
         }
         return;
     }
-    if (static_cast<std::uint64_t>(info.st_dev) != owner.dev || static_cast<std::uint64_t>(info.st_ino) != owner.ino)
+    const auto liveFsid = muzaiten::fs_identity::filesystemIdForFd(stageFd.fd);
+    if (!muzaiten::fs_identity::stageDeviceMatches(
+            owner.dev, owner.fsid, static_cast<std::uint64_t>(info.st_dev), liveFsid)
+        || static_cast<std::uint64_t>(info.st_ino) != owner.ino)
         fail(CoreErrorCode::UnsafePath, "Restore staging directory does not match its ownership record");
     const auto stagePath = parentPath / owner.stage;
     const auto reclaimGenName = freshReclaimDirName(owner.generation);
@@ -1141,7 +1154,7 @@ public:
         : parentFd(parent),
           slot(selectFreshStageOwnerSlot(parent, target)),
           rootPath(parentPath / (std::string(stagePrefix) + generation.text())),
-          owner{rootPath.filename().string(), target, generation.text(), operation, 0, 0, {}, std::nullopt, false}
+          owner{rootPath.filename().string(), target, generation.text(), operation, 0, 0, 0, {}, std::nullopt, false}
     {
         writeFreshStageOwner(parentFd, slot, owner);
         bool created = false;
@@ -1154,6 +1167,7 @@ public:
             const auto info = privateDirectory(fd.fd);
             owner.dev = static_cast<std::uint64_t>(info.st_dev);
             owner.ino = static_cast<std::uint64_t>(info.st_ino);
+            owner.fsid = muzaiten::fs_identity::filesystemIdForFd(fd.fd);
             owner.phase = "initializing";
             writeFreshStageOwner(parentFd, slot, owner);
         } catch (...) {
@@ -1523,7 +1537,7 @@ ListenerReconciliation parseReconciliation(std::string_view name)
 
 struct UsedStageOwner {
     std::string stage, priorGeneration, operation;
-    std::uint64_t dev = 0, ino = 0;
+    std::uint64_t dev = 0, ino = 0, fsid = 0;
     std::optional<StagedStoreCut> stagedCut;
     bool reclaiming = false;
 };
@@ -1546,6 +1560,8 @@ Value usedStageOwnerValue(const UsedStageOwner &owner)
     setMember(body, "stage", stringValue(owner.stage));
     setMember(body, "dev", Value{owner.dev});
     setMember(body, "ino", Value{owner.ino});
+    if (owner.fsid != 0)
+        setMember(body, "fsid", Value{owner.fsid});
     setMember(body, "prior_generation", stringValue(owner.priorGeneration));
     setMember(body, "operation", stringValue(owner.operation));
     if (owner.stagedCut) {
@@ -1570,9 +1586,16 @@ UsedStageOwner decodeUsedStageOwner(ByteView raw)
         std::string(textMember(saved, "operation")),
         requiredUnsigned(saved, "dev", "Invalid activation staging owner device"),
         requiredUnsigned(saved, "ino", "Invalid activation staging owner inode"),
+        0,
         std::nullopt,
         false
     };
+    if (const auto *fsidVal = member(saved, "fsid")) {
+        const auto *fsid = get<std::uint64_t>(fsidVal);
+        if (!fsid || *fsid == 0 || owner.dev == 0 || owner.ino == 0)
+            fail(CoreErrorCode::UnsafePath, "Invalid activation staging owner filesystem ID");
+        owner.fsid = *fsid;
+    }
     const bool hasCut = member(saved, "core_frontier") || member(saved, "history_frontier")
         || member(saved, "core_stamp_serial") || member(saved, "core_stamp_token")
         || member(saved, "history_stamp_serial") || member(saved, "history_stamp_token");
@@ -1661,10 +1684,13 @@ bool quarantineUsedStageDir(int generationsFd, UsedStageOwner &owner, std::strin
             fail(CoreErrorCode::UnsafePath, "Cannot open interrupted activation staging generation");
         }
         const auto info = privateDirectory(stageFd.fd);
+        const auto liveFsid = muzaiten::fs_identity::filesystemIdForFd(stageFd.fd);
         if (owner.dev == 0 && owner.ino == 0) {
             owner.dev = static_cast<std::uint64_t>(info.st_dev);
             owner.ino = static_cast<std::uint64_t>(info.st_ino);
-        } else if (static_cast<std::uint64_t>(info.st_dev) != owner.dev
+            owner.fsid = liveFsid;
+        } else if (!muzaiten::fs_identity::stageDeviceMatches(
+                owner.dev, owner.fsid, static_cast<std::uint64_t>(info.st_dev), liveFsid)
             || static_cast<std::uint64_t>(info.st_ino) != owner.ino) {
             fail(CoreErrorCode::UnsafePath, "Activation staging directory does not match its ownership record");
         }
@@ -1691,8 +1717,10 @@ void removeQuarantinedUsedStage(int generationsFd, const fs::path &generationsDi
         O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
     if (reclaimFd.fd >= 0) {
         const auto info = privateDirectory(reclaimFd.fd);
+        const auto liveFsid = muzaiten::fs_identity::filesystemIdForFd(reclaimFd.fd);
         if (owner.dev == 0 || owner.ino == 0
-            || static_cast<std::uint64_t>(info.st_dev) != owner.dev
+            || !muzaiten::fs_identity::stageDeviceMatches(
+                owner.dev, owner.fsid, static_cast<std::uint64_t>(info.st_dev), liveFsid)
             || static_cast<std::uint64_t>(info.st_ino) != owner.ino)
             fail(CoreErrorCode::UnsafePath,
                 "Quarantined activation staging directory does not match its ownership record");
@@ -1712,7 +1740,7 @@ public:
         const std::string &operation, ActivationProgress phaseProgress = {})
         : generationsFd(dirFd),
           generationsDir(std::move(dirPath)),
-          owner{generation.text(), priorGeneration, operation, 0, 0, std::nullopt, false},
+          owner{generation.text(), priorGeneration, operation, 0, 0, 0, std::nullopt, false},
           progress(std::move(phaseProgress))
     {
         writeUsedStageOwner(generationsFd, owner);
@@ -1728,6 +1756,7 @@ public:
         const auto info = privateDirectory(fd.fd);
         owner.dev = static_cast<std::uint64_t>(info.st_dev);
         owner.ino = static_cast<std::uint64_t>(info.st_ino);
+        owner.fsid = muzaiten::fs_identity::filesystemIdForFd(fd.fd);
         writeUsedStageOwner(generationsFd, owner);
     }
 
@@ -1944,7 +1973,9 @@ bool isUnpublishedInFlightStage(const AppPaths::Profile &profile, int generation
             O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
         if (stageFd.fd < 0) return false;
         const auto dirInfo = privateDirectory(stageFd.fd);
-        if (static_cast<std::uint64_t>(dirInfo.st_dev) != owner.dev
+        const auto liveFsid = muzaiten::fs_identity::filesystemIdForFd(stageFd.fd);
+        if (!muzaiten::fs_identity::stageDeviceMatches(
+                owner.dev, owner.fsid, static_cast<std::uint64_t>(dirInfo.st_dev), liveFsid)
             || static_cast<std::uint64_t>(dirInfo.st_ino) != owner.ino)
             return false;
 
@@ -2137,6 +2168,7 @@ bool reclaimUsedStage(const AppPaths::Profile &profile, const fs::path &generati
             if (reclaimFd.fd < 0)
                 fail(CoreErrorCode::UnsafePath, "Cannot open quarantined activation staging generation");
             const auto info = privateDirectory(reclaimFd.fd);
+            const auto liveFsid = muzaiten::fs_identity::filesystemIdForFd(reclaimFd.fd);
             if (owner.dev == 0 && owner.ino == 0) {
                 struct stat receiptStat{};
                 if (::fstatat(reclaimFd.fd, activationReceiptName, &receiptStat, AT_SYMLINK_NOFOLLOW) == 0)
@@ -2146,7 +2178,9 @@ bool reclaimUsedStage(const AppPaths::Profile &profile, const fs::path &generati
                     ioFailure("Cannot inspect quarantined activation stage");
                 owner.dev = static_cast<std::uint64_t>(info.st_dev);
                 owner.ino = static_cast<std::uint64_t>(info.st_ino);
-            } else if (static_cast<std::uint64_t>(info.st_dev) != owner.dev
+                owner.fsid = liveFsid;
+            } else if (!muzaiten::fs_identity::stageDeviceMatches(
+                    owner.dev, owner.fsid, static_cast<std::uint64_t>(info.st_dev), liveFsid)
                 || static_cast<std::uint64_t>(info.st_ino) != owner.ino) {
                 fail(CoreErrorCode::RecoveryRequired,
                     "Quarantined activation staging directory does not match its ownership record");
@@ -2190,6 +2224,7 @@ bool reclaimUsedStage(const AppPaths::Profile &profile, const fs::path &generati
         if (stageFd.fd < 0)
             fail(CoreErrorCode::UnsafePath, "Cannot open interrupted activation staging generation");
         const auto info = privateDirectory(stageFd.fd);
+        const auto liveFsid = muzaiten::fs_identity::filesystemIdForFd(stageFd.fd);
         if (publicExists && !owner.stagedCut) {
             // Generations are created inside a private dot-prefixed namespace until
             // stagedCut is durable. A directory already in the GenerationId namespace
@@ -2199,7 +2234,8 @@ bool reclaimUsedStage(const AppPaths::Profile &profile, const fs::path &generati
         }
         if (owner.stagedCut) {
             if (owner.dev == 0 || owner.ino == 0
-                || static_cast<std::uint64_t>(info.st_dev) != owner.dev
+                || !muzaiten::fs_identity::stageDeviceMatches(
+                    owner.dev, owner.fsid, static_cast<std::uint64_t>(info.st_dev), liveFsid)
                 || static_cast<std::uint64_t>(info.st_ino) != owner.ino)
                 fail(CoreErrorCode::RecoveryRequired,
                     "Activation staging directory may already have been published");
@@ -2218,7 +2254,8 @@ bool reclaimUsedStage(const AppPaths::Profile &profile, const fs::path &generati
             // Private pre-cut staging directory (.muzaiten-stage-<gen>) is outside
             // the GenerationId namespace and unreachable by ordinary writers.
             if ((owner.dev != 0 || owner.ino != 0)
-                && (static_cast<std::uint64_t>(info.st_dev) != owner.dev
+                && (!muzaiten::fs_identity::stageDeviceMatches(
+                        owner.dev, owner.fsid, static_cast<std::uint64_t>(info.st_dev), liveFsid)
                     || static_cast<std::uint64_t>(info.st_ino) != owner.ino))
                 fail(CoreErrorCode::UnsafePath,
                     "Activation staging directory does not match its ownership record");
@@ -2318,13 +2355,16 @@ void checkNoReceiptsWithoutSelected(const AppPaths::Profile &profile, const fs::
                     fail(CoreErrorCode::RecoveryRequired,
                         "Cannot inspect quarantined staging directory while selected store generation pointer is missing");
                 const auto info = privateDirectory(reclaimFd.fd);
+                const auto liveFsid = muzaiten::fs_identity::filesystemIdForFd(reclaimFd.fd);
                 if (inFlightStage->dev == 0 || inFlightStage->ino == 0
-                    || static_cast<std::uint64_t>(info.st_dev) != inFlightStage->dev
+                    || !muzaiten::fs_identity::stageDeviceMatches(
+                        inFlightStage->dev, inFlightStage->fsid,
+                        static_cast<std::uint64_t>(info.st_dev), liveFsid)
                     || static_cast<std::uint64_t>(info.st_ino) != inFlightStage->ino)
                     fail(CoreErrorCode::RecoveryRequired,
                         "Selected store generation pointer is missing for a profile with existing restore or activation receipts");
                 exemptDirName = reclaimName;
-                exemptDev = inFlightStage->dev;
+                exemptDev = static_cast<std::uint64_t>(info.st_dev);
                 exemptIno = inFlightStage->ino;
             }
         } else if (reclaimExists) {
@@ -2334,8 +2374,11 @@ void checkNoReceiptsWithoutSelected(const AppPaths::Profile &profile, const fs::
                 fail(CoreErrorCode::RecoveryRequired,
                     "Cannot inspect quarantined staging directory while selected store generation pointer is missing");
             const auto info = privateDirectory(reclaimFd.fd);
+            const auto liveFsid = muzaiten::fs_identity::filesystemIdForFd(reclaimFd.fd);
             if ((inFlightStage->dev != 0 || inFlightStage->ino != 0)
-                && (static_cast<std::uint64_t>(info.st_dev) != inFlightStage->dev
+                && (!muzaiten::fs_identity::stageDeviceMatches(
+                        inFlightStage->dev, inFlightStage->fsid,
+                        static_cast<std::uint64_t>(info.st_dev), liveFsid)
                     || static_cast<std::uint64_t>(info.st_ino) != inFlightStage->ino))
                 fail(CoreErrorCode::RecoveryRequired,
                     "Selected store generation pointer is missing for a profile with existing restore or activation receipts");
@@ -2354,8 +2397,11 @@ void checkNoReceiptsWithoutSelected(const AppPaths::Profile &profile, const fs::
                 fail(CoreErrorCode::RecoveryRequired,
                     "Cannot inspect private activation staging directory while selected store generation pointer is missing");
             const auto info = privateDirectory(privateFd.fd);
+            const auto liveFsid = muzaiten::fs_identity::filesystemIdForFd(privateFd.fd);
             if ((inFlightStage->dev != 0 || inFlightStage->ino != 0)
-                && (static_cast<std::uint64_t>(info.st_dev) != inFlightStage->dev
+                && (!muzaiten::fs_identity::stageDeviceMatches(
+                        inFlightStage->dev, inFlightStage->fsid,
+                        static_cast<std::uint64_t>(info.st_dev), liveFsid)
                     || static_cast<std::uint64_t>(info.st_ino) != inFlightStage->ino))
                 fail(CoreErrorCode::RecoveryRequired,
                     "Selected store generation pointer is missing for a profile with existing restore or activation receipts");
@@ -2364,7 +2410,7 @@ void checkNoReceiptsWithoutSelected(const AppPaths::Profile &profile, const fs::
                     fail(CoreErrorCode::RecoveryRequired,
                         "Selected store generation pointer is missing for a profile with existing restore or activation receipts");
                 exemptDirName = privateName;
-                exemptDev = inFlightStage->dev;
+                exemptDev = static_cast<std::uint64_t>(info.st_dev);
                 exemptIno = inFlightStage->ino;
             }
         } else if (stageExists) {
@@ -2373,7 +2419,7 @@ void checkNoReceiptsWithoutSelected(const AppPaths::Profile &profile, const fs::
                 fail(CoreErrorCode::RecoveryRequired,
                     "Selected store generation pointer is missing for a profile with existing restore or activation receipts");
             exemptDirName = inFlightStage->stage;
-            exemptDev = inFlightStage->dev;
+            exemptDev = static_cast<std::uint64_t>(stageInfo.st_dev);
             exemptIno = inFlightStage->ino;
         } else if (inFlightStage->stagedCut) {
             fail(CoreErrorCode::RecoveryRequired,

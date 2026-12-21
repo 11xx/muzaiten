@@ -1,5 +1,7 @@
 #include "projections/FeaturesProjection.h"
 
+#include "features/AnalysisSource.h"
+
 #include "indexer/DspVersion.h"
 
 #include <QByteArray>
@@ -423,7 +425,7 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
             if (rf.fileVersion.empty()) continue;
             const auto repIt = repByGroup.constFind(rf.groupId);
             if (repIt == repByGroup.cend() || repIt->fileVersion.empty()) continue;
-            const bool sameVer = (rf.fileVersion == repIt->fileVersion);
+            const bool sameVer = AnalysisSource::versionMatchesPersisted(rf.fileVersion, repIt->fileVersion);
             const bool sameKey = (!rf.contentKey.empty() && rf.contentKey == repIt->contentKey);
             if (!sameVer && !sameKey) continue;
         }
@@ -513,7 +515,7 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
                         const auto repIt = repByGroup.constFind(gid);
                         if (repIt == repByGroup.cend()) continue;
                         if (repIt->path == aq.value(1).toString().toStdString()
-                            && repIt->fileVersion == aq.value(2).toString().toStdString()) {
+                            && AnalysisSource::versionMatchesPersisted(repIt->fileVersion, aq.value(2).toString().toStdString())) {
                             storeScalarRow(gid, aq, 3);
                         }
                     }
@@ -566,7 +568,8 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
                     const std::string oPath = eq.value(3).toString().toStdString();
                     const std::string oVer = eq.value(4).toString().toStdString();
                     const std::string oKey = eq.value(5).isNull() ? std::string{} : eq.value(5).toString().toStdString();
-                    const bool matchRep = (oPath == repIt->path && oVer == repIt->fileVersion);
+                    const bool matchRep = (oPath == repIt->path
+                        && AnalysisSource::versionMatchesPersisted(oVer, repIt->fileVersion));
                     const bool matchKey = (!oKey.empty() && !repIt->contentKey.empty() && oKey == repIt->contentKey);
                     if (!matchRep && !matchKey) continue;
                 }

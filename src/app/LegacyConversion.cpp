@@ -278,8 +278,9 @@ QString mediaDigest(const Database &registry, const LegacyPreparation &request, 
         if (request.mediaRoot.empty() || !StorePaths::within(path, request.mediaRoot))
             fail(CoreErrorCode::UnsafePath, "A recorded media observation is outside its reviewed root");
         const auto current = directMediaWitness(path);
-        if (!current || std::to_string(current->device) != witnesses.text(1) ||
-            std::to_string(current->inode) != witnesses.text(2) ||
+        if (!current
+            || !muzaiten::fs_identity::deviceStringsMatchPersisted(witnesses.text(1), std::to_string(current->device))
+            || std::to_string(current->inode) != witnesses.text(2) ||
             current->signature.size != witnesses.integer(3) ||
             current->signature.mtimeSeconds != witnesses.integer(4) ||
             current->signature.mtimeNanoseconds != witnesses.integer(5) ||
@@ -1837,7 +1838,7 @@ bool PlaybackWitnesses::visitOriginal(CoreStore &core, std::string_view recordin
                 {stmt->integer(5), stmt->integer(6), static_cast<int>(stmt->integer(7))});
             if (!witness) return false;
             const auto live = directMediaWitness(path);
-            if (live != witness) return false;
+            if (!scanWitnessMatchesPersisted(*witness, live)) return false;
             const auto duration = stmt->integer(8);
             bool found = false;
             requireRead(core.visitCapturedLocalFile(path, *witness, [&](const LocalDirectoryFile &capture) {
@@ -1889,7 +1890,8 @@ bool changedSinceCapture(CoreStore &core, std::string_view path, const ScanReadW
         const auto root = checkedResult(core.fileRoot(path.substr(0, slash ? slash : 1)));
         if (!root) continue;
         const auto file = checkedResult(core.filePlacement(root->root, path.substr(slash + 1)));
-        if (file && file->present && !file->pending && file->captured && *file->captured != live) return true;
+        if (file && file->present && !file->pending && file->captured
+            && !scanWitnessMatchesPersisted(*file->captured, live)) return true;
     }
     return false;
 }
@@ -2231,7 +2233,7 @@ CoreResult<LegacyIdentityReconciliationPlan> planLegacyIdentityReconciliation(
                 continue;
             }
             const auto live = directMediaWitness(path);
-            if (!live || *live != *witness) {
+            if (!live || !scanWitnessMatchesPersisted(*witness, *live)) {
                 ++plan.counts.skipped;
                 continue;
             }
@@ -2285,7 +2287,8 @@ CoreResult<LegacyIdentityReconciliationPlan> planLegacyIdentityReconciliation(
                 continue;
             }
             const auto current = checkedResult(core.currentFileCapture(matchedCapture->file));
-            if (!current || current->recording != matchedCapture->recording || current->witness != *witness
+            if (!current || current->recording != matchedCapture->recording
+                || !scanWitnessMatchesPersisted(*witness, current->witness)
                 || !current->evidence.starts_with("evidence_")) {
                 plannedPairs.erase({first, second});
                 ++plan.counts.skipped;

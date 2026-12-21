@@ -337,14 +337,14 @@ std::unique_ptr<FeatureStore> FeatureStore::forSelectedFiles(const QList<Selecte
             if (!capturedVersion.empty()) {
                 if (const auto match = proj.findPath(
                         std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())))) {
-                    if (match->fileVersion == capturedVersion) {
+                    if (AnalysisSource::versionMatchesPersisted(match->fileVersion, capturedVersion)) {
                         group = match->groupId;
                     }
                 }
             }
             if (group < 0 && matchMoves) {
                 const auto live = AnalysisSource::observe(file.path);
-                if (!live || *live != file.captured) continue;
+                if (!live || !scanWitnessMatchesPersisted(file.captured, *live)) continue;
                 checkedLive = true;
                 const QString content = AnalysisSource::contentKey(file.path, *live, budget);
                 if (!content.isEmpty()) {
@@ -414,7 +414,7 @@ std::unique_ptr<FeatureStore> FeatureStore::forSelectedFiles(const QList<Selecte
         for (const PendingMember &m : members) {
             const auto repIt = repByGroup.constFind(m.groupId);
             if (repIt == repByGroup.cend() || repIt->fileVersion.isEmpty()) continue;
-            const bool sameVersion = (m.fileVersion == repIt->fileVersion);
+            const bool sameVersion = AnalysisSource::versionMatchesPersisted(m.fileVersion, repIt->fileVersion);
             const bool sameContent = (!m.contentKey.isEmpty() && m.contentKey == repIt->contentKey);
             if (!sameVersion && !sameContent) continue;
             byPathMap.insert(m.path, MemberEntry{m.groupId, m.fileVersion, m.contentKey});
@@ -435,12 +435,12 @@ std::unique_ptr<FeatureStore> FeatureStore::forSelectedFiles(const QList<Selecte
         qint64 group = -1;
         bool checkedLive = false;
         if (const auto it = byPathMap.constFind(file.path);
-            it != byPathMap.cend() && it->fileVersion == capturedVersion) {
+            it != byPathMap.cend() && AnalysisSource::versionMatchesPersisted(it->fileVersion, capturedVersion)) {
             group = it->groupId;
         }
         if (group < 0 && matchMoves) {
             const auto live = AnalysisSource::observe(file.path);
-            if (!live || *live != file.captured) continue;
+            if (!live || !scanWitnessMatchesPersisted(file.captured, *live)) continue;
             checkedLive = true;
             const QString content = AnalysisSource::contentKey(file.path, *live, budget);
             if (!content.isEmpty()) {
@@ -490,7 +490,7 @@ QStringList FeatureStore::selectedGroupPathsForFile(const SelectedFile &file,
         return {};
     }
     const auto live = AnalysisSource::observe(file.path);
-    if (!live || *live != file.captured) {
+    if (!live || !scanWitnessMatchesPersisted(file.captured, *live)) {
         return {};
     }
     const auto qualifiedGroup = [&](SqlUtil::Query &query, const QString &key, const QString &version) {
@@ -500,9 +500,12 @@ QStringList FeatureStore::selectedGroupPathsForFile(const SelectedFile &file,
         while (query.next()) {
             const auto candidate = query.value(0).toLongLong();
             const auto contentKey = query.value(2).toString();
-            const bool sameVersion = query.value(1).toString() == query.value(3).toString();
+            const QString memberVersion = query.value(1).toString();
+            const QString sourceVersion = query.value(3).toString();
+            const bool sameVersion = AnalysisSource::versionMatchesPersisted(memberVersion, sourceVersion);
             const bool sameContent = !contentKey.isEmpty() && contentKey == query.value(4).toString();
-            if ((!version.isEmpty() && query.value(1).toString() != version) || (!sameVersion && !sameContent)) continue;
+            if ((!version.isEmpty() && !AnalysisSource::versionMatchesPersisted(memberVersion, version))
+                || (!sameVersion && !sameContent)) continue;
             if (group >= 0 && candidate != group) return qint64{-1};
             group = candidate;
         }
@@ -525,7 +528,7 @@ QStringList FeatureStore::selectedGroupPathsForFile(const SelectedFile &file,
 
     const auto qualify = [&](const QString &path, const ScanReadWitness &captured) -> qint64 {
         const auto observed = path == file.path ? live : AnalysisSource::observe(path);
-        if (!observed || *observed != captured) return -1;
+        if (!observed || !scanWitnessMatchesPersisted(captured, *observed)) return -1;
         auto group = qualifiedGroup(byPath, path, AnalysisSource::version(*observed));
         if (group < 0 && matchMoves) {
             const auto content = AnalysisSource::contentKey(path, *observed, budget);
@@ -592,7 +595,8 @@ bool FeatureStore::selectedPathCurrent(const QString &path) const
         return cached.value();
     }
     const auto witness = m_selected->witnessed.constFind(path);
-    const bool ok = (witness != m_selected->witnessed.cend() && AnalysisSource::observe(path) == *witness);
+    const bool ok = (witness != m_selected->witnessed.cend()
+        && scanWitnessMatchesPersisted(*witness, AnalysisSource::observe(path)));
     m_selected->liveVerified.insert(path, ok);
     return ok;
 }
@@ -856,15 +860,18 @@ QHash<qint64, FeatureStore::Scalars> FeatureStore::scalarsForGroups(const QList<
         }
         if (hasAdoptions) {
             query.prepare(QStringLiteral(
-                "SELECT f.content_group_id, %1 FROM features f%2"
+                "SELECT f.content_group_id, %1, a.file_version, source.file_version FROM features f%2"
                 " JOIN analysis_scalar_adoptions a ON a.content_group_id = f.content_group_id"
-                " AND a.path = rep.path AND a.file_version = source.file_version"
+                " AND a.path = rep.path"
                 " WHERE f.content_group_id IN (%3) AND f.version = ? AND f.extractor = 'muzaiten-dsp'")
                 .arg(scalarColumnList(m_schemaVersion, false), representativeJoin(QStringLiteral("f.content_group_id")), bindings));
             for (qsizetype i = 0; i < count; ++i) query.addBindValue(groupIds.at(start + i));
             query.addBindValue(QLatin1String(Dsp::kDspVersion));
             if (!query.exec()) continue;
             while (query.next()) {
+                if (!AnalysisSource::versionMatchesPersisted(query.value(5).toString(), query.value(6).toString())) {
+                    continue;
+                }
                 const auto group = query.value(0).toLongLong();
                 if (!pathsInGroup(group).isEmpty()) rows.insert(group, scalarsFromQuery(query, 1));
             }
@@ -954,13 +961,13 @@ QHash<qint64, QVector<float>> FeatureStore::readEmbeddings(const QList<qint64> &
         SqlUtil::Query query(m_db);
         query.prepare(m_selected
             ? QStringLiteral(
-                "SELECT e.content_group_id, e.dim, e.vector FROM embeddings e%1"
+                "SELECT e.content_group_id, e.dim, e.vector,"
+                " original.path, rep.path, original.file_version, source.file_version,"
+                " original.content_key, source.content_key"
+                " FROM embeddings e%1"
                 " JOIN analysis_embedding_sources original ON original.content_group_id = e.content_group_id"
                 " AND original.generation_id = e.generation_id"
-                " WHERE e.generation_id = ? AND e.dim = ? AND e.content_group_id IN (%2)"
-                " AND ((original.path = rep.path AND original.file_version = source.file_version)"
-                " OR (original.content_key IS NOT NULL AND original.content_key <> ''"
-                " AND original.content_key = source.content_key))")
+                " WHERE e.generation_id = ? AND e.dim = ? AND e.content_group_id IN (%2)")
                 .arg(representativeJoin(QStringLiteral("e.content_group_id")), placeholders(count))
             : m_schemaVersion >= 5
             ? QStringLiteral(
@@ -983,7 +990,14 @@ QHash<qint64, QVector<float>> FeatureStore::readEmbeddings(const QList<qint64> &
         }
         while (query.next()) {
             const auto group = query.value(0).toLongLong();
-            if (m_selected && pathsInGroup(group).isEmpty()) continue;
+            if (m_selected) {
+                const bool matchRep = query.value(3).toString() == query.value(4).toString()
+                    && AnalysisSource::versionMatchesPersisted(query.value(5).toString(), query.value(6).toString());
+                const QString origKey = query.value(7).isNull() ? QString() : query.value(7).toString();
+                const QString srcKey = query.value(8).isNull() ? QString() : query.value(8).toString();
+                const bool matchKey = !origKey.isEmpty() && origKey == srcKey;
+                if ((!matchRep && !matchKey) || pathsInGroup(group).isEmpty()) continue;
+            }
             if (!m_selected && m_schemaVersion < 5) {
                 const QString model = query.value(3).toString();
                 const QString version = query.value(4).toString();

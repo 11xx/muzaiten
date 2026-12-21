@@ -12,7 +12,8 @@ void wakeBindingRoot(const Database &db, RowId root);
 void queueBindingFile(const Database &db, std::string_view file);
 void saveBindingContent(const Database &db, RowId file, RowId version, const CompleteFileCapture &command);
 bool verifyAnchoredLocation(std::string_view rootPath, std::string_view relativePath,
-    std::string_view rootDevice, std::string_view rootInode, const ScanReadWitness &witness);
+    std::string_view rootDevice, std::string_view rootInode, const ScanReadWitness &witness,
+    bool allowPersistedAnonymousRoot = false);
 bool provisionalScannerRecording(const Database &db, RowId former, std::string_view recordingId,
     std::optional<std::string_view> captureTrack = {});
 bool provisionalScannerTrack(const Database &db, RowId former, std::string_view trackId,

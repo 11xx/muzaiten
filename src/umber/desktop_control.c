@@ -46,8 +46,9 @@ static void release_desktop(void) {
 }
 
 /* QLockFile uses exclusive creation, an advisory lock and a PID/name/host
- * record. A stale pathname can only be removed while holding its own inode.
- * A partial record may belong to a starter between create and flock. */
+ * record. Probe the advisory lock first on complete records so PID reuse after
+ * a crash or reboot cannot leave an unheld stale lock blocking startup. A fresh
+ * empty or partial record may belong to a starter between create and flock. */
 static bool remove_stale_lock(const char *host) {
     int fd = open(lock_path, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return false;
@@ -59,7 +60,7 @@ static bool remove_stale_lock(const char *host) {
         int pid;
         ssize_t n = read(fd, record, sizeof(record) - 1);
         if (n > 0 && sscanf(record, "%d\n%*[^\n]\n%255[^\n]", &pid, owner_host) == 2 && pid > 0) {
-            stale = !strcmp(host, owner_host) && kill(pid, 0) < 0 && errno == ESRCH;
+            stale = !strcmp(host, owner_host);
         } else if (n >= 0) {
             stale = difftime(time(NULL), st.st_mtime) > 30;
         }

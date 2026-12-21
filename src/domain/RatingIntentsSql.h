@@ -7,6 +7,7 @@
 namespace muzaiten::domain::detail {
 
 musicdata::Bytes encodeRatingWitness(const ScanReadWitness &witness);
+bool ratingWitnessBytesMatchPersisted(musicdata::ByteView stored, musicdata::ByteView live) noexcept;
 std::optional<ScanReadWitness> readNativeCapture(const Query &row, int offset, ScanFileSignature signature);
 
 void checkLocalRatingSelection(const Database &db, const RatingSelection &selected, const AliasGroup &subjects,

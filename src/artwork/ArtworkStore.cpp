@@ -1,5 +1,7 @@
 #include "artwork/ArtworkStore.h"
 
+#include "core/FileIdentity.h"
+
 #include <sqlite3.h>
 #include <taglib/fileref.h>
 #include <taglib/tlist.h>
@@ -283,15 +285,47 @@ std::string bestImageInDir(const std::string &dirPath, std::string_view albumHin
     return bestScore > 0 ? bestPath : std::string{};
 }
 
-std::string sourceIdentity(const struct stat &st)
+std::string sourceIdentitySuffix(const struct stat &st)
 {
-    return std::to_string(st.st_dev) + ":" + std::to_string(st.st_ino) + ":"
+    return ":" + std::to_string(st.st_ino) + ":"
         + std::to_string(st.st_ctim.tv_sec) + ":" + std::to_string(st.st_ctim.tv_nsec);
 }
 
-std::string directoryIdentity(const struct stat &st)
+std::string sourceIdentity(const std::string &path, const struct stat &st)
 {
-    return std::to_string(statMtimeNs(st)) + ":" + sourceIdentity(st);
+    const auto dev = static_cast<std::uint64_t>(st.st_dev);
+    const auto fsid = muzaiten::fs_identity::isAnonymousDevice(dev)
+        ? muzaiten::fs_identity::filesystemIdForPath(path.c_str())
+        : 0;
+    return muzaiten::fs_identity::stableVolumeToken(dev, fsid) + sourceIdentitySuffix(st);
+}
+
+std::string directoryIdentity(const std::string &path, const struct stat &st)
+{
+    return std::to_string(statMtimeNs(st)) + ":" + sourceIdentity(path, st);
+}
+
+bool sourceIdentityMatchesPersisted(std::string_view stored, std::string_view liveIdentity,
+    const struct stat &liveSt)
+{
+    if (stored == liveIdentity) return true;
+    const auto liveDev = static_cast<std::uint64_t>(liveSt.st_dev);
+    if (!muzaiten::fs_identity::isAnonymousDevice(liveDev)) return false;
+    const std::string suffix = sourceIdentitySuffix(liveSt);
+    if (stored.size() <= suffix.size() || !stored.ends_with(suffix)) return false;
+    const std::string_view storedPrefix = stored.substr(0, stored.size() - suffix.size());
+    const auto storedDev = muzaiten::fs_identity::parseDecimalU64(storedPrefix);
+    return storedDev.has_value() && muzaiten::fs_identity::isAnonymousDevice(*storedDev);
+}
+
+bool directoryIdentityMatchesPersisted(std::string_view stored, std::string_view liveIdentity,
+    const struct stat &liveSt)
+{
+    if (stored == liveIdentity) return true;
+    const std::string mtimePrefix = std::to_string(statMtimeNs(liveSt)) + ":";
+    if (!stored.starts_with(mtimePrefix) || !liveIdentity.starts_with(mtimePrefix)) return false;
+    return sourceIdentityMatchesPersisted(
+        stored.substr(mtimePrefix.size()), liveIdentity.substr(mtimePrefix.size()), liveSt);
 }
 
 // Include every candidate art directory, even when it has no images.
@@ -325,7 +359,7 @@ std::pair<std::string, std::string> probeFolderArtOnDisk(
             struct stat st{};
             if (::lstat(subPath.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && ::access(subPath.c_str(), R_OK | X_OK) == 0) {
                 watch(subPath);
-                artSubdirs.emplace_back(name, directoryIdentity(st));
+                artSubdirs.emplace_back(name, directoryIdentity(subPath, st));
             }
         }
     }
@@ -387,7 +421,7 @@ bool verifySubdirsDigestLive(const std::string &dirPath, std::string_view subdir
         struct stat st{};
         watch(subPath);
         if (::lstat(subPath.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
-        if (directoryIdentity(st) != identity) return false;
+        if (!directoryIdentityMatchesPersisted(identity, directoryIdentity(subPath, st), st)) return false;
     }
     return true;
 }
@@ -1298,7 +1332,8 @@ std::string ArtworkStore::resolveFolderArtPath(
     struct stat dirStat{};
     if (::stat(dirPath.c_str(), &dirStat) != 0 || !S_ISDIR(dirStat.st_mode)) return {};
     const std::int64_t dirMtimeNs = statMtimeNs(dirStat);
-    const std::string prefix = sourceIdentity(dirStat) + ";";
+    const std::string liveDirIdentity = sourceIdentity(dirPath, dirStat);
+    const std::string prefix = liveDirIdentity + ";";
 
     if (!forceCheck) {
         std::optional<FolderProbeRow> cached;
@@ -1306,9 +1341,11 @@ std::string ArtworkStore::resolveFolderArtPath(
             std::scoped_lock lock(dbMutex_);
             cached = lookupFolderProbeLocked(dirPath);
         }
-        if (cached && cached->dirMtimeNs == dirMtimeNs
-            && cached->subdirsDigest.starts_with(prefix)
-            && verifySubdirsDigestLive(dirPath, std::string_view(cached->subdirsDigest).substr(prefix.size()), watch)) {
+        const auto sep = cached ? cached->subdirsDigest.find(';') : std::string::npos;
+        if (cached && cached->dirMtimeNs == dirMtimeNs && sep != std::string::npos
+            && sourceIdentityMatchesPersisted(
+                std::string_view(cached->subdirsDigest).substr(0, sep), liveDirIdentity, dirStat)
+            && verifySubdirsDigestLive(dirPath, std::string_view(cached->subdirsDigest).substr(sep + 1), watch)) {
             if (cached->resolvedPath.empty()) {
                 std::scoped_lock slock(statsMutex_);
                 ++stats_.folderProbeCacheHits;
@@ -1566,7 +1603,7 @@ void ArtworkStore::readLocalSource(const Job &job, const std::string &dir, Resol
         }
         const std::int64_t mtimeNs = statMtimeNs(st);
         const std::int64_t fileSize = static_cast<std::int64_t>(st.st_size);
-        const auto identity = sourceIdentity(st);
+        const auto identity = sourceIdentity(fsPath, st);
 
         // Fast path: check source_alias without reading file / invoking TagLib.
         if (!job.forceCheck) {
@@ -1575,7 +1612,8 @@ void ArtworkStore::readLocalSource(const Job &job, const std::string &dir, Resol
                 std::scoped_lock lock(dbMutex_);
                 alias = lookupSourceAliasLocked(sourceKey);
             }
-            if (alias && alias->mtimeNs == mtimeNs && alias->fileSize == fileSize && alias->identity == identity) {
+            if (alias && alias->mtimeNs == mtimeNs && alias->fileSize == fileSize
+                && sourceIdentityMatchesPersisted(alias->identity, identity, st)) {
                 if (alias->contentId.empty()) {
                     // The absence of an embedded image is tied to this source identity.
                     return false;
@@ -1597,7 +1635,9 @@ void ArtworkStore::readLocalSource(const Job &job, const std::string &dir, Resol
             ? extractEmbeddedPictureBytes(fsPath)
             : readRegularFileBytes(fsPath, kMaxEncodedFileBytes);
         struct stat after{};
-        if (::stat(fsPath.c_str(), &after) != 0 || sourceIdentity(after) != identity
+        if (::stat(fsPath.c_str(), &after) != 0
+            || after.st_dev != st.st_dev || after.st_ino != st.st_ino
+            || after.st_ctim.tv_sec != st.st_ctim.tv_sec || after.st_ctim.tv_nsec != st.st_ctim.tv_nsec
             || statMtimeNs(after) != mtimeNs || after.st_size != st.st_size) {
             out.status = ResolveStatus::TransientMissing;
             return true;

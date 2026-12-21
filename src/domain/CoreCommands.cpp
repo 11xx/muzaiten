@@ -1671,7 +1671,10 @@ bool directRootMatches(const std::string &rootPath, std::string_view expectedDev
     if (fd < 0) return false;
     struct stat info{};
     const bool ok = ::fstat(fd, &info) == 0 && S_ISDIR(info.st_mode)
-        && (expectedDevice.empty() || std::to_string(static_cast<std::uint64_t>(info.st_dev)) == expectedDevice)
+        && (expectedDevice.empty()
+            || muzaiten::fs_identity::volumeTokenMatches(
+                expectedDevice, static_cast<std::uint64_t>(info.st_dev),
+                muzaiten::fs_identity::filesystemIdForFd(fd)))
         && (expectedInode.empty() || std::to_string(static_cast<std::uint64_t>(info.st_ino)) == expectedInode);
     ::close(fd);
     return ok;
@@ -1936,7 +1939,7 @@ void verifyOriginalAdoptionWitnessRow(Query &row, const LegacyIdentityLinkProof 
         fail(CoreErrorCode::Rejected, "Original legacy adoption witness row is invalid");
     const auto expectedWitness = readNativeCapture(
         row, 1, {witnessBytes, witnessMtime, static_cast<int>(witnessMtimeNs)});
-    if (!expectedWitness || *expectedWitness != proof.witness)
+    if (!expectedWitness || !scanWitnessMatchesPersisted(*expectedWitness, proof.witness))
         fail(CoreErrorCode::Rejected, "Legacy identity proof witness disagrees with original adoption witness");
     if (proof.witnessDurationMs != witnessDuration)
         fail(CoreErrorCode::Rejected, "Legacy identity proof duration disagrees with original adoption witness");
@@ -1948,7 +1951,7 @@ void verifyLegacyProofLocationAndDisk(Query &rootInfo, const std::vector<std::st
 {
     if (!pathWithinRoots(proof.path, enabledRoots))
         fail(CoreErrorCode::StaleRevision, "Legacy identity file is no longer under an enabled library root");
-    if (directDiskWitness(proof.path) != proof.witness)
+    if (!scanWitnessMatchesPersisted(proof.witness, directDiskWitness(proof.path)))
         fail(CoreErrorCode::StaleRevision, "Legacy identity media witness changed before commit");
     rootInfo.reset();
     rootInfo.bindText(1, proof.scannerFile);
@@ -2048,7 +2051,7 @@ CoreCommandOutcome admitLegacyIdentityReconciliation(const Database &db, const R
             fail(CoreErrorCode::StaleRevision, "Scanner capture no longer matches reconciliation proof");
         const auto capturedWitness = readNativeCapture(capture, 11,
             {capture.integer(6), capture.integer(7), static_cast<int>(capture.integer(8))});
-        if (!capturedWitness || *capturedWitness != proof.witness)
+        if (!capturedWitness || !scanWitnessMatchesPersisted(*capturedWitness, proof.witness))
             fail(CoreErrorCode::StaleRevision, "Scanner capture witness no longer matches disk");
         if (proof.witnessDurationMs > 0) {
             const auto comparable = capture.bytes(9);
@@ -2224,7 +2227,7 @@ CoreCommandOutcome admitAdHocLocalFile(const Database &db, const AdmitAdHocLocal
             || (!managed.null(4) && managed.integer(4) != *command.witness.signature.mtimeNanoseconds))
             continue;
         if (const auto stored = storedFileWitness(managed, 5, command.witness.signature);
-            stored && *stored != command.witness)
+            stored && !scanWitnessMatchesPersisted(*stored, command.witness))
             continue;
         const std::string recording(managed.text(9));
         const auto canonical = readCanonical(db, AliasRelation::SameAs, recording, GraphTrust{}, budget);
@@ -2246,7 +2249,7 @@ CoreCommandOutcome admitAdHocLocalFile(const Database &db, const AdmitAdHocLocal
         if (existing.next()) {
             const ScanFileSignature storedSig{existing.integer(3), existing.integer(4), static_cast<int>(existing.integer(5))};
             const auto storedWitness = storedFileWitness(existing, 6, storedSig);
-            if (storedWitness && *storedWitness == command.witness) {
+            if (storedWitness && scanWitnessMatchesPersisted(*storedWitness, command.witness)) {
                 const std::string recording(existing.text(10));
                 const auto canonical = readCanonical(db, AliasRelation::SameAs, recording, GraphTrust{}, budget);
                 commit.frontier = installation.frontier;

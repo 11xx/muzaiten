@@ -233,15 +233,16 @@ std::string RatingPublicationProof::preservedOriginalPath() const
     const ScopedFd parent(openAnchoredFolder(folder));
     struct stat parentInfo {}, sideInfo {}, originalInfo {};
     if (!parent || fstat(parent, &parentInfo) != 0
-        || parentInfo.st_dev != parentDevice || parentInfo.st_ino != parentInode)
+        || !muzaiten::fs_identity::devicesMatchPersisted(parentDevice, static_cast<std::uint64_t>(parentInfo.st_dev))
+        || parentInfo.st_ino != parentInode)
         return {};
     const ScopedFd side(openat(parent, sideName.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
     if (!side || fstat(side, &sideInfo) != 0 || !S_ISDIR(sideInfo.st_mode)
-        || sideInfo.st_dev != parentDevice || sideInfo.st_ino != sideInode
+        || sideInfo.st_dev != parentInfo.st_dev || sideInfo.st_ino != sideInode
         || sideInfo.st_uid != geteuid() || (sideInfo.st_mode & 0777) != 0700)
         return {};
     if (fstatat(side, "original", &originalInfo, AT_SYMLINK_NOFOLLOW) != 0
-        || !S_ISREG(originalInfo.st_mode) || originalInfo.st_dev != parentDevice)
+        || !S_ISREG(originalInfo.st_mode) || originalInfo.st_dev != parentInfo.st_dev)
         return {};
     return originalBackupPath();
 }
@@ -253,14 +254,15 @@ bool RatingPublicationProof::verifyAnchoredWitness(const ScanReadWitness &expect
     const ScopedFd parent(openAnchoredFolder(folder));
     struct stat beforeParent {}, afterParent {}, fileInfo {};
     if (!parent || fstat(parent, &beforeParent) != 0
-        || beforeParent.st_dev != parentDevice || beforeParent.st_ino != parentInode)
+        || !muzaiten::fs_identity::devicesMatchPersisted(parentDevice, static_cast<std::uint64_t>(beforeParent.st_dev))
+        || beforeParent.st_ino != parentInode)
         return false;
     if (fstatat(parent, name.c_str(), &fileInfo, AT_SYMLINK_NOFOLLOW) != 0
-        || scanReadWitness(fileInfo) != expected)
+        || !scanWitnessMatchesPersisted(expected, scanReadWitness(fileInfo)))
         return false;
     const ScopedFd fresh(openAnchoredFolder(folder));
     return fresh && fstat(fresh, &afterParent) == 0
-        && afterParent.st_dev == parentDevice && afterParent.st_ino == parentInode;
+        && afterParent.st_dev == beforeParent.st_dev && afterParent.st_ino == beforeParent.st_ino;
 }
 
 namespace {
@@ -296,9 +298,9 @@ bool matchesExpectedFileWitness(const struct stat &st, const ScanReadWitness &be
     const auto dev = static_cast<std::uint64_t>(st.st_dev);
     const auto ino = static_cast<std::uint64_t>(st.st_ino);
     const bool matchesBefore = before.device != 0 && before.inode != 0
-        && dev == before.device && ino == before.inode;
+        && muzaiten::fs_identity::devicesMatchPersisted(before.device, dev) && ino == before.inode;
     const bool matchesOutput = output.device != 0 && output.inode != 0
-        && dev == output.device && ino == output.inode;
+        && muzaiten::fs_identity::devicesMatchPersisted(output.device, dev) && ino == output.inode;
     return matchesBefore || matchesOutput;
 }
 
@@ -322,7 +324,8 @@ AnchoredMatch findAnchoredTargetOrParent(int rootFd, std::string_view relPath, s
         ScopedFd parentFd(openRelative(rootFd, std::string(relParent), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         struct stat parentStat {};
         if (parentFd && fstat(parentFd, &parentStat) == 0 && S_ISDIR(parentStat.st_mode)
-            && static_cast<std::uint64_t>(parentStat.st_dev) == expectedParentDevice
+            && muzaiten::fs_identity::devicesMatchPersisted(
+                expectedParentDevice, static_cast<std::uint64_t>(parentStat.st_dev))
             && static_cast<std::uint64_t>(parentStat.st_ino) == expectedParentInode) {
             matchedParentFd = std::move(parentFd);
             return AnchoredMatch::Parent;
@@ -663,7 +666,8 @@ bool leafReachableFromAnchoredParent(int parentFd, std::string_view relPath, std
 
     if (recordedLeaf) {
         if (!S_ISREG(targetStat.st_mode)
-            || target->device != recordedLeaf->device || target->inode != recordedLeaf->inode)
+            || !muzaiten::fs_identity::devicesMatchPersisted(recordedLeaf->device, target->device)
+            || target->inode != recordedLeaf->inode)
             return false;
         if (haveMountIds && !transitioned)
             return false;
@@ -733,7 +737,7 @@ bool hasUnexpectedLiveMount(int rootFd, std::string_view relPath, std::string_vi
                 if (!haveMountIds) {
                     const bool exactParent = relPrefix == relParent
                         && expectedParentDevice != 0 && expectedParentInode != 0
-                        && child->device == expectedParentDevice
+                        && muzaiten::fs_identity::devicesMatchPersisted(expectedParentDevice, child->device)
                         && child->inode == expectedParentInode;
                     if (!exactParent)
                         unverifiedSurvivingDir = true;
@@ -745,7 +749,7 @@ bool hasUnexpectedLiveMount(int rootFd, std::string_view relPath, std::string_vi
             if (nextSlash == std::string_view::npos) {
                 reachedParent = true;
                 if (expectedParentDevice != 0 && expectedParentInode != 0
-                    && child->device == expectedParentDevice
+                    && muzaiten::fs_identity::devicesMatchPersisted(expectedParentDevice, child->device)
                     && child->inode == expectedParentInode) {
                     unverifiedSurvivingDir = false;
                 }
@@ -808,7 +812,8 @@ bool pathVolumesReachable(int rootFd, std::uint64_t rootDevice,
             if (!rootMount)
                 return false;
             if (expectedParentDevice != 0 && expectedParentInode != 0
-                && (rootMount->device != expectedParentDevice || rootMount->inode != expectedParentInode))
+                && (!muzaiten::fs_identity::devicesMatchPersisted(expectedParentDevice, rootMount->device)
+                    || rootMount->inode != expectedParentInode))
                 return false;
             return unobservedTargetSafe(rootFd, *rootMount, fileName, before, output, probe);
         }
@@ -818,7 +823,8 @@ bool pathVolumesReachable(int rootFd, std::uint64_t rootDevice,
             O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         struct stat parentStat {};
         if (!parentFd || fstat(parentFd, &parentStat) != 0 || !S_ISDIR(parentStat.st_mode)
-            || static_cast<std::uint64_t>(parentStat.st_dev) != expectedParentDevice
+            || !muzaiten::fs_identity::devicesMatchPersisted(
+                expectedParentDevice, static_cast<std::uint64_t>(parentStat.st_dev))
             || static_cast<std::uint64_t>(parentStat.st_ino) != expectedParentInode)
             return false;
         const auto parentMount = probe(parentFd);
@@ -892,7 +898,8 @@ bool pathVolumesReachable(int rootFd, std::uint64_t rootDevice,
 
             if (isRecorded) {
                 const auto &boundary = nestedMounts[nextBoundary];
-                if (child->device != boundary.device || child->inode != boundary.inode)
+                if (!muzaiten::fs_identity::devicesMatchPersisted(boundary.device, child->device)
+                    || child->inode != boundary.inode)
                     return false;
                 if (haveMountIds && !transitioned)
                     return false;
@@ -903,7 +910,7 @@ bool pathVolumesReachable(int rootFd, std::uint64_t rootDevice,
                 if (!haveMountIds) {
                     const bool exactParent = relPrefix == relParent
                         && expectedParentDevice != 0 && expectedParentInode != 0
-                        && child->device == expectedParentDevice
+                        && muzaiten::fs_identity::devicesMatchPersisted(expectedParentDevice, child->device)
                         && child->inode == expectedParentInode;
                     if (!exactParent)
                         unverifiedSurvivingDir = true;
@@ -917,7 +924,7 @@ bool pathVolumesReachable(int rootFd, std::uint64_t rootDevice,
             if (nextSlash == std::string_view::npos) {
                 reachedParent = true;
                 if (expectedParentDevice != 0 && expectedParentInode != 0
-                    && child->device == expectedParentDevice
+                    && muzaiten::fs_identity::devicesMatchPersisted(expectedParentDevice, child->device)
                     && child->inode == expectedParentInode) {
                     unverifiedSurvivingDir = false;
                 }
@@ -930,7 +937,8 @@ bool pathVolumesReachable(int rootFd, std::uint64_t rootDevice,
     if (!reachedParent) {
         if (nextBoundary != nestedMounts.size() || unverifiedSurvivingDir)
             return false;
-        return expectedParentDevice == 0 || deepestDirDevice == expectedParentDevice;
+        return expectedParentDevice == 0
+            || muzaiten::fs_identity::devicesMatchPersisted(expectedParentDevice, deepestDirDevice);
     }
     if (unverifiedSurvivingDir)
         return false;
@@ -942,7 +950,8 @@ bool pathVolumesReachable(int rootFd, std::uint64_t rootDevice,
             return false;
         if (nextBoundary != nestedMounts.size())
             return false;
-        return expectedParentDevice == 0 || deepestDirDevice == expectedParentDevice;
+        return expectedParentDevice == 0
+            || muzaiten::fs_identity::devicesMatchPersisted(expectedParentDevice, deepestDirDevice);
     }
 
     struct stat targetStat {};
@@ -963,7 +972,8 @@ bool pathVolumesReachable(int rootFd, std::uint64_t rootDevice,
     if (isRecordedFile) {
         const auto &boundary = nestedMounts[nextBoundary];
         if (!S_ISREG(targetStat.st_mode)
-            || target->device != boundary.device || target->inode != boundary.inode)
+            || !muzaiten::fs_identity::devicesMatchPersisted(boundary.device, target->device)
+            || target->inode != boundary.inode)
             return false;
         if (haveMountIds && !transitioned)
             return false;
@@ -977,7 +987,8 @@ bool pathVolumesReachable(int rootFd, std::uint64_t rootDevice,
 
     if (nextBoundary != nestedMounts.size())
         return false;
-    return expectedParentDevice == 0 || deepestDirDevice == expectedParentDevice;
+    return expectedParentDevice == 0
+        || muzaiten::fs_identity::devicesMatchPersisted(expectedParentDevice, deepestDirDevice);
 }
 
 }
@@ -1318,7 +1329,8 @@ bool RatingPublicationProof::verifyAnchoredParent(
         }
     }
     if (expectedParentDevice != 0 && expectedParentInode != 0
-        && (static_cast<std::uint64_t>(parentStat.st_dev) != expectedParentDevice
+        && (!muzaiten::fs_identity::devicesMatchPersisted(
+                expectedParentDevice, static_cast<std::uint64_t>(parentStat.st_dev))
             || static_cast<std::uint64_t>(parentStat.st_ino) != expectedParentInode))
         return false;
 
@@ -1447,8 +1459,7 @@ std::optional<RatingLiveEntryWitness> observeLiveEntry(int dirFd, const char *na
 
 bool sameObjectWitness(const std::optional<ScanReadWitness> &actual, const ScanReadWitness &expected)
 {
-    return actual && actual->signature == expected.signature
-        && actual->device == expected.device && actual->inode == expected.inode;
+    return scanWitnessSameObjectPersisted(actual, expected);
 }
 
 }
@@ -1575,13 +1586,15 @@ std::optional<RatingConflictWitness> RatingPublicationProof::observeConflictWitn
 
 bool RatingPublicationProof::matchesIntactLayout(const RatingConflictWitness &live) const
 {
-    if (!live.parentPresent || live.parentDevice != parentDevice || live.parentInode != parentInode)
+    if (!live.parentPresent
+        || !muzaiten::fs_identity::devicesMatchPersisted(parentDevice, live.parentDevice)
+        || live.parentInode != parentInode)
         return false;
     if (sideName.empty()) {
         return live.target.kind == RatingLiveEntryWitness::Kind::RegularFile
-            && live.target.file == before;
+            && scanWitnessMatchesPersisted(before, live.target.file);
     }
-    if (!live.sidePresent || live.sideDevice != parentDevice || live.sideInode != sideInode
+    if (!live.sidePresent || live.sideDevice != live.parentDevice || live.sideInode != sideInode
         || live.sideUid != static_cast<std::uint32_t>(geteuid()) || live.sideMode != 0700u)
         return false;
     const bool intactPublished = live.target.kind == RatingLiveEntryWitness::Kind::RegularFile
@@ -1593,7 +1606,7 @@ bool RatingPublicationProof::matchesIntactLayout(const RatingConflictWitness &li
         && sameObjectWitness(live.target.file, before)
         && live.original.kind == RatingLiveEntryWitness::Kind::Absent
         && live.stagedOutput.kind == RatingLiveEntryWitness::Kind::RegularFile
-        && live.stagedOutput.file == output;
+        && scanWitnessMatchesPersisted(output, live.stagedOutput.file);
     return intactPublished || intactUnchanged;
 }
 
@@ -1620,15 +1633,19 @@ bool RatingPublicationProof::scanRootReachable(std::string_view rootPath,
     const bool hasExpectedRoot = !expectedRootDevice.empty() && !expectedRootInode.empty();
     bool rootIdentityMatched = false;
     if (hasExpectedRoot) {
-        rootIdentityMatched = currentDevice == expectedRootDevice
+        rootIdentityMatched = muzaiten::fs_identity::deviceStringsMatchPersisted(expectedRootDevice, currentDevice)
             && currentInode == expectedRootInode;
     } else if (relParent.empty() && !relPath.empty() && parentDevice != 0 && parentInode != 0) {
-        rootIdentityMatched = rootStat.st_dev == parentDevice && rootStat.st_ino == parentInode;
+        rootIdentityMatched = muzaiten::fs_identity::devicesMatchPersisted(
+            parentDevice, static_cast<std::uint64_t>(rootStat.st_dev))
+            && static_cast<std::uint64_t>(rootStat.st_ino) == parentInode;
     }
 
     const bool hasNestedBoundary = !relPath.empty()
         && (!nestedMountsObserved || !nestedMounts.empty()
-            || (!relParent.empty() && parentDevice != 0 && rootStat.st_dev != parentDevice));
+            || (!relParent.empty() && parentDevice != 0
+                && !muzaiten::fs_identity::devicesMatchPersisted(
+                    parentDevice, static_cast<std::uint64_t>(rootStat.st_dev))));
 
     if (rootIdentityMatched) {
         if (!relPath.empty())
@@ -1638,7 +1655,9 @@ bool RatingPublicationProof::scanRootReachable(std::string_view rootPath,
     }
 
     for (const auto &[dev, ino] : confirmedRoots) {
-        if (!dev.empty() && !ino.empty() && dev == currentDevice && ino == currentInode) {
+        if (!dev.empty() && !ino.empty()
+            && muzaiten::fs_identity::deviceStringsMatchPersisted(dev, currentDevice)
+            && ino == currentInode) {
             if (!relPath.empty()) {
                 if (!hasExpectedRoot && hasNestedBoundary)
                     return pathVolumesReachable(rootFd, rootStat.st_dev, relPath, relParent,

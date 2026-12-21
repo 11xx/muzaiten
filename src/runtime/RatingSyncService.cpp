@@ -200,7 +200,8 @@ void RatingSyncService::selectTrackForRating(QString path, std::function<void(Tr
             auto capture = snapshot.core.currentFileCapture(selected.file);
             if (!capture) return std::unexpected(capture.error());
             const auto native = scanPathWitness(path);
-            if (*capture && native && (*capture)->witness == native && (*capture)->version == selected.version) {
+            if (*capture && native && scanWitnessMatchesPersisted((*capture)->witness, native)
+                && (*capture)->version == selected.version) {
                 const auto &current = **capture;
                 const auto metadata = MetadataBlob::decodeChecked(QByteArray::fromRawData(
                     reinterpret_cast<const char *>(current.archive.data()), current.archive.size()), current.archiveSize, 256 * 1024);
@@ -274,10 +275,10 @@ std::shared_ptr<RatingSyncService::PreparedRating> RatingSyncService::prepareLoc
         const bool witnessCurrent = [&] {
             if (!liveWitness) return false;
             if (current.version == attempt.held.placementVersion)
-                return *liveWitness == attempt.held.observed
-                    && (!current.selectedSource || *liveWitness == *current.selectedSource);
+                return scanWitnessMatchesPersisted(attempt.held.observed, *liveWitness)
+                    && (!current.selectedSource || scanWitnessMatchesPersisted(*current.selectedSource, *liveWitness));
             if (current.version < attempt.held.placementVersion) return false;
-            if (!current.selectedSource || *liveWitness != *current.selectedSource) return false;
+            if (!current.selectedSource || !scanWitnessMatchesPersisted(*current.selectedSource, *liveWitness)) return false;
             const auto published = core->isRatingPublicationSuccessor(
                 current.file, attempt.held.observed, *liveWitness);
             return published && *published;
@@ -809,7 +810,8 @@ void RatingSyncService::reviewRecording(Track track, std::string recording, std:
             if (!selected) return std::unexpected(selected.error());
             if (!*selected || (track.localFile && ((*selected)->file != track.localFile->id.toStdString()
                     || (*selected)->version != track.localFile->placementVersion
-                    || (*selected)->selectedSource != track.localFile->observed)))
+                    || !(*selected)->selectedSource
+                    || !scanWitnessMatchesPersisted(*(*selected)->selectedSource, track.localFile->observed))))
                 return std::unexpected(CoreError{CoreErrorCode::StaleRevision, "Choose a current accepted local recording"});
             page->recording = (*selected)->recording;
         }

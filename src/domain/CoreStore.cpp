@@ -1520,7 +1520,8 @@ std::optional<ScanReadWitness> matchingFileWitness(const Query &row, std::string
     const auto live = observedLive ? observedLive : scanPathWitness(std::string(path));
     if (!live || live->signature.size != row.integer(signature) || live->signature.mtimeSeconds != row.integer(signature + 1)
         || (!row.null(signature + 2) && live->signature.mtimeNanoseconds != row.integer(signature + 2))) return {};
-    if (const auto captured = storedFileWitness(row, witness, live->signature); captured && *captured != *live) return {};
+    if (const auto captured = storedFileWitness(row, witness, live->signature);
+        captured && !scanWitnessMatchesPersisted(*captured, *live)) return {};
     return live;
 }
 
@@ -1550,7 +1551,7 @@ bool visitAdHocFileRow(const Query &row, const std::function<void(const LocalDir
     if (!live) return false;
     const ScanFileSignature storedSig{row.integer(3), row.integer(4), static_cast<int>(row.integer(5))};
     const auto stored = storedFileWitness(row, 6, storedSig);
-    if (!stored || *stored != *live) return false;
+    if (!stored || !scanWitnessMatchesPersisted(*stored, *live)) return false;
     visit({path, row.text(1), row.integer(2), storedSig, false, *live,
         row.bytes(10), row.integer(11), row.integer(12), row.text(13), true});
     return true;
@@ -2255,8 +2256,8 @@ CoreResult<void> CoreStore::visitCapturedLocalFile(std::string_view path, const 
             bool found = false;
             if (row.next() && !row.text(14).empty()) {
                 visitDirectoryFile(row, path, [&](const LocalDirectoryFile &file) {
-                    if (expected && file.observed != *expected) return;
-                    if (storedFileWitness(row, 10, file.observed.signature) != file.observed) return;
+                    if (expected && !scanWitnessMatchesPersisted(*expected, file.observed)) return;
+                    if (!scanWitnessMatchesPersisted(storedFileWitness(row, 10, file.observed.signature), file.observed)) return;
                     found = true;
                     visit(file);
                 }, observedLive);
@@ -3664,7 +3665,7 @@ CoreResult<bool> CoreStore::isRatingPublicationSuccessor(std::string_view fileId
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
-        if (heldWitness == liveWitness) return true;
+        if (scanWitnessMatchesPersisted(heldWitness, liveWitness)) return true;
         if (db->version < ratingIntentSchemaVersion) return false;
         checkIdentity(fileId, "file");
         std::optional<Transaction> read;
@@ -3679,10 +3680,10 @@ CoreResult<bool> CoreStore::isRatingPublicationSuccessor(std::string_view fileId
             *fileRid, static_cast<RowId>(RatingIntentState::Published));
         while (rows.next()) {
             const auto delivered = rows.bytes(1);
-            if (!std::ranges::equal(delivered, current)) continue;
+            if (!ratingWitnessBytesMatchPersisted(delivered, current)) continue;
             const auto before = rows.bytes(0);
             current.assign(before.begin(), before.end());
-            if (std::ranges::equal(current, heldBytes)) return true;
+            if (ratingWitnessBytesMatchPersisted(current, heldBytes)) return true;
         }
         return false;
     });
@@ -3726,24 +3727,25 @@ std::vector<std::pair<std::string, std::string>> confirmedAvailableRoots(const D
             FROM ops_binding_root br
             JOIN ops_file_root r ON r.root=br.root AND r.epoch=br.epoch
             WHERE br.root=?1)", root).next()) {
-        Query walk(db, R"(SELECT br.device,br.inode
+        Query walk(db, R"(SELECT DISTINCT br.device,br.inode,w.root_device
             FROM ops_binding_root br
             JOIN ops_file_root r ON r.root=br.root AND r.epoch=br.epoch
             JOIN ops_file_scan_result sr ON sr.root=br.root AND sr.epoch=br.epoch AND sr.succeeded=1
+            JOIN ops_file_placement p ON p.root=r.root AND p.present=1 AND p.pending=0
+            JOIN ops_file_capture c ON c.file_rid=p.file_rid AND c.version=p.version
+                AND c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
+                AND c.mtime_nanoseconds IS p.mtime_nanoseconds
+            JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
+                AND w.root_inode=br.inode
             WHERE br.root=?1
-                AND EXISTS (SELECT 1
-                    FROM ops_file_placement p
-                    JOIN ops_file_capture c ON c.file_rid=p.file_rid AND c.version=p.version
-                    JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version
-                    WHERE p.root=r.root AND p.present=1 AND p.pending=0
-                        AND c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
-                        AND c.mtime_nanoseconds IS p.mtime_nanoseconds
-                        AND NOT EXISTS (SELECT 1 FROM ops_file_failure f
-                            WHERE f.file_rid=p.file_rid AND f.version=p.version)
-                        AND w.root_device=br.device AND w.root_inode=br.inode))", root);
+                AND NOT EXISTS (SELECT 1 FROM ops_file_failure f
+                    WHERE f.file_rid=p.file_rid AND f.version=p.version))", root);
         while (walk.next()) {
-            if (!walk.null(0) && !walk.null(1))
+            if (!walk.null(0) && !walk.null(1) && !walk.null(2)
+                && muzaiten::fs_identity::deviceStringsMatchPersisted(walk.text(2), walk.text(0))) {
                 roots.emplace_back(std::string(walk.text(0)), std::string(walk.text(1)));
+                break;
+            }
         }
         return roots;
     }
@@ -3776,7 +3778,7 @@ std::pair<std::string, std::string> resolveExpectedRoot(
         const std::string_view dev = row.text(walkDevCol);
         const std::string_view ino = row.text(walkInoCol);
         const bool confirmed = std::ranges::any_of(confirmedRoots, [&](const auto &entry) {
-            return entry.first == dev && entry.second == ino;
+            return muzaiten::fs_identity::deviceStringsMatchPersisted(entry.first, dev) && entry.second == ino;
         });
         if (confirmed)
             return {std::string(dev), std::string(ino)};
@@ -4504,7 +4506,7 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
             if (!journal || !proof || !proof->sideName.empty()) return false;
             if (!held.null(7)) {
                 const auto expectedBefore = encodeRatingWitness(proof->before);
-                if (!std::ranges::equal(held.bytes(7), expectedBefore)) return false;
+                if (!ratingWitnessBytesMatchPersisted(held.bytes(7), expectedBefore)) return false;
             }
             return proof->verifyAnchoredWitness(proof->before);
         };
@@ -4513,7 +4515,7 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
             if (proof) {
                 if (proof->sideName.empty() || proof->sourcePath != published->tags.path.toStdString()) return false;
                 if (published->witness.signature != proof->output.signature
-                    || published->witness.device != proof->output.device
+                    || !muzaiten::fs_identity::devicesMatchPersisted(proof->output.device, published->witness.device)
                     || published->witness.inode != proof->output.inode)
                     return false;
                 if (!proof->verifyAnchoredWitness(published->witness)) return false;
@@ -4606,7 +4608,7 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
             if (expectedPath != proof->sourcePath)
                 fail(CoreErrorCode::StaleRevision, "Matching rating file locator changed before acknowledgement");
             const auto capWitness = !current.null(15) ? readNativeCapture(current, 16, capSig) : std::nullopt;
-            if (!capWitness || *capWitness != proof->before)
+            if (!capWitness || !scanWitnessMatchesPersisted(*capWitness, proof->before))
                 fail(CoreErrorCode::StaleRevision, "Matching rating capture no longer matches the file");
             const std::string capEvidence = current.null(11) ? intentEvidence : std::string(current.text(11));
             const auto capWhole = !current.null(20)
@@ -4710,7 +4712,7 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                     const bool capMatchesPrior = !priorCapture
                         || (capRecording == priorCapture->recording && capTrack == priorCapture->track);
                     const bool scannerCapturedSameObject = proof && hasCap && capWitness
-                        && capWitness->device == published->witness.device
+                        && muzaiten::fs_identity::devicesMatchPersisted(capWitness->device, published->witness.device)
                         && capWitness->inode == published->witness.inode
                         && capSig == published->witness.signature
                         && (!capWhole || *capWhole == outputHex);
@@ -4722,7 +4724,7 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                     const bool scannerAdmittedPublished = placementPresent && !placementPending && !hasFailure
                         && hasAuthorizedCapture && capMatchesPrior && cleanCaptureHistory
                         && scannerCapturedSameObject && capVersion == placementVersion
-                        && capWitness == published->witness
+                        && scanWitnessMatchesPersisted(*capWitness, published->witness)
                         && intentTargetsAccepted(db->sql, fileRid, intentTargets, authorizedRecordings, liveRecordings,
                             capEvidence, capWhole, pendingSourceProof);
                     const bool canAdmitNow = hasAuthorizedCapture
@@ -4734,7 +4736,8 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                     if (scannerAdmittedPublished) {
                         const bool needsProof = !capWhole || !capRootDevice || !capRootInode
                             || (published->content
-                                && (*capRootDevice != std::to_string(published->content->root().device)
+                                && (!muzaiten::fs_identity::deviceStringsMatchPersisted(
+                                        *capRootDevice, std::to_string(published->content->root().device))
                                     || *capRootInode != std::to_string(published->content->root().inode)));
                         if (published->content) {
                             if (needsProof) {
@@ -4793,7 +4796,7 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
                             }
                             const auto finalWhole = published->content && published->content->whole()
                                 ? std::optional(published->content->whole()->sha256)
-                                : (hasCap && capWitness && *capWitness == published->witness ? capWhole : std::nullopt);
+                                : (hasCap && capWitness && scanWitnessMatchesPersisted(*capWitness, published->witness) ? capWhole : std::nullopt);
                             if (intentLineageCurrent(db->sql, fileRid, intentTargets, authorizedRecordings, liveRecordings,
                                     admitted.evidence, finalWhole)) {
                                 if (priorCapture) {

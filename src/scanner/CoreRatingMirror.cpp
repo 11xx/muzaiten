@@ -20,7 +20,8 @@ auto refuse(CoreErrorCode code, std::string detail)
 bool sourceStillSelected(const RatingMirrorClaim &claim)
 {
     struct stat info {};
-    return lstat(claim.path.c_str(), &info) == 0 && info.st_nlink == 1 && scanReadWitness(info) == claim.witness;
+    return lstat(claim.path.c_str(), &info) == 0 && info.st_nlink == 1
+        && scanWitnessMatchesPersisted(claim.witness, scanReadWitness(info));
 }
 
 struct Work {
@@ -38,7 +39,7 @@ CoreResult<Work> readWork(const CorePath &path, std::int64_t intent, std::string
     auto capture = reader->currentFileCapture(claim->file);
     if (!capture) return std::unexpected(capture.error());
     if (!*capture || (*capture)->version != claim->version || (*capture)->evidence != claim->evidence
-        || (*capture)->witness != claim->witness)
+        || !scanWitnessMatchesPersisted((*capture)->witness, claim->witness))
         return std::unexpected(CoreError{CoreErrorCode::StaleRevision, "Rating claim lost its capture"});
     auto placement = reader->ratingIntentPlacement(intent);
     if (!placement) return std::unexpected(placement.error());
@@ -59,11 +60,12 @@ std::expected<CoreRatingStage, CoreRatingStageError> prepareCoreRatingMirror(
     auto work = readWork(path, intent, attempt);
     if (!work) return std::unexpected(CoreRatingStageError(std::move(work.error())));
     struct stat selected {};
-    if (lstat(work->claim.path.c_str(), &selected) != 0 || scanReadWitness(selected) != work->claim.witness)
+    const auto liveWitness = lstat(work->claim.path.c_str(), &selected) == 0 ? scanReadWitness(selected) : std::nullopt;
+    if (!liveWitness || !scanWitnessMatchesPersisted(work->claim.witness, *liveWitness))
         return refuse(CoreErrorCode::StaleRevision, "Rating source changed");
     if (selected.st_nlink != 1)
         return refuse(CoreErrorCode::UnsafePath, "Rating source has multiple hard links");
-    auto source = captureRatingMirrorSource(work->claim.path, work->claim.witness, work->archive);
+    auto source = captureRatingMirrorSource(work->claim.path, *liveWitness, work->archive);
     if (!source) return std::unexpected(CoreRatingStageError(std::move(source.error())));
     if (work->claim.capturedContent && source->file().bytes.whole.toHex().toStdString() != work->claim.capturedContent)
         return refuse(CoreErrorCode::StaleRevision, "Rating source differs from its captured content proof");

@@ -830,7 +830,7 @@ bool replacement(const Database &db, RowId file, const Query &old, const Complet
     if (retired)
         return !hasWhole && !(sameAudio && (sameMbid || (!oldTitle.empty() && oldTitle == newTitle)));
     const bool replacedInode = hasPriorProof && !proof.null(4) && !proof.null(5)
-        && (proof.text(4) != std::to_string(command.witness.device)
+        && (!muzaiten::fs_identity::deviceStringsMatchPersisted(proof.text(4), std::to_string(command.witness.device))
             || proof.text(5) != std::to_string(command.witness.inode));
     return replacedInode && !hasWhole && !samePcm && !sameMbid
         && (oldTitle != newTitle || (oldMbid && !newMbid));
@@ -954,7 +954,7 @@ void verifyFileRead(const Database &db, const CompleteFileCapture &command, bool
             WHERE i.public_id=?1 AND p.pending=0 AND w.root_device IS NOT NULL AND w.root_inode IS NOT NULL)",
             command.target.handle.file);
         if (stored.next() && !verifyAnchoredLocation(root.text(0), command.target.relativePath,
-                stored.text(0), stored.text(1), command.witness))
+                stored.text(0), stored.text(1), command.witness, /*allowPersistedAnonymousRoot=*/true))
             fail(CoreErrorCode::StaleRevision, "Media scan root or locator changed after capture");
     }
 }
@@ -1046,7 +1046,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
             } else if (const auto observedProof = binding::readAdHocContentProof(file.path, command.witness)) {
                 currentProof = *observedProof;
             }
-            if (retired->witness == command.witness
+            if (scanWitnessMatchesPersisted(retired->witness, command.witness)
                 || adHocContentMatches(*retired, currentProof, track.durationMs, file.path)) {
                 appendAdHocSameAsLink(db, batch, ids.origin, ids.at, retired->recording, old.text(1),
                     binding::adHocPromotionRule, retired->evidence, old.text(3));
@@ -1178,7 +1178,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         } else if (const auto observedProof = binding::readAdHocContentProof(file.path, command.witness)) {
             currentProof = *observedProof;
         }
-        if (retired->witness == command.witness
+        if (scanWitnessMatchesPersisted(retired->witness, command.witness)
             || adHocContentMatches(*retired, currentProof, track.durationMs, file.path)) {
             appendAdHocSameAsLink(db, *batch, ids.origin, ids.at, retired->recording, ids.recording.subject,
                 binding::adHocPromotionRule, retired->evidence, ids.recording.evidence);

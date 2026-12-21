@@ -1,6 +1,7 @@
 #include "app/LegacySource.h"
 
 #include "app/StoreGeneration.h"
+#include "core/FileIdentity.h"
 #include "domain/LegacyPreparation.h"
 #include "domain/SqliteWalHeader.h"
 #include "ipc/IpcSocket.h"
@@ -172,6 +173,7 @@ public:
 
     qint64 size() const { return m_original.st_size; }
     const struct stat &statInfo() const { return m_original; }
+    std::uint64_t filesystemId() const { return muzaiten::fs_identity::filesystemIdForFd(m_fd.get()); }
     QByteArray identity() const
     {
         struct statfs sfs{};
@@ -398,10 +400,16 @@ private:
 
     QString ownerMarker() const
     {
+        const auto encoded = QFile::encodeName(m_path);
         struct stat info{};
-        if (::lstat(QFile::encodeName(m_path).constData(), &info) != 0 ||
+        if (::lstat(encoded.constData(), &info) != 0 ||
             !S_ISDIR(info.st_mode) || info.st_uid != ::geteuid() || (info.st_mode & 077))
             fail(QStringLiteral("The scratch cut directory is unsafe"));
+        if (const auto fsid = muzaiten::fs_identity::filesystemIdForPath(encoded.constData()); fsid != 0) {
+            return QStringLiteral(".muzaiten-legacy-cut-v2-%1-%2")
+                .arg(qulonglong(fsid), 16, 16, QLatin1Char('0'))
+                .arg(qulonglong(info.st_ino));
+        }
         return QStringLiteral(".muzaiten-legacy-cut-v1-%1-%2")
             .arg(qulonglong(info.st_dev)).arg(qulonglong(info.st_ino));
     }
@@ -414,13 +422,41 @@ private:
         if (cutFd.get() < 0 || ::fstat(cutFd.get(), &dirInfo) != 0 ||
             !S_ISDIR(dirInfo.st_mode) || dirInfo.st_uid != ::geteuid() || (dirInfo.st_mode & 077))
             fail(QStringLiteral("The scratch cut directory is unsafe"));
-        const auto marker = QStringLiteral(".muzaiten-legacy-cut-v1-%1-%2")
+        const auto fsid = muzaiten::fs_identity::filesystemIdForFd(cutFd.get());
+        const auto v2Marker = fsid != 0
+            ? QStringLiteral(".muzaiten-legacy-cut-v2-%1-%2")
+                .arg(qulonglong(fsid), 16, 16, QLatin1Char('0'))
+                .arg(qulonglong(dirInfo.st_ino))
+            : QString();
+        const auto v1Marker = QStringLiteral(".muzaiten-legacy-cut-v1-%1-%2")
             .arg(qulonglong(dirInfo.st_dev)).arg(qulonglong(dirInfo.st_ino));
         auto entries = QDir(m_path).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
         if (entries.isEmpty()) return; // Process exit between mkdir and marker creation, or after final unlink.
+        QString marker;
+        if (!v2Marker.isEmpty() && entries.contains(v2Marker)) {
+            marker = v2Marker;
+        } else if (entries.contains(v1Marker)) {
+            marker = v1Marker;
+        } else if (muzaiten::fs_identity::isAnonymousDevice(static_cast<std::uint64_t>(dirInfo.st_dev))) {
+            const QString prefix = QStringLiteral(".muzaiten-legacy-cut-v1-");
+            const QString suffix = QStringLiteral("-%1").arg(qulonglong(dirInfo.st_ino));
+            QStringList matched;
+            for (const auto &entry : entries) {
+                if (entry.size() <= prefix.size() + suffix.size()
+                    || !entry.startsWith(prefix) || !entry.endsWith(suffix))
+                    continue;
+                const QByteArray devText = entry.mid(prefix.size(), entry.size() - prefix.size() - suffix.size()).toLatin1();
+                const auto devVal = muzaiten::fs_identity::parseDecimalU64(
+                    std::string_view(devText.constData(), static_cast<std::size_t>(devText.size())));
+                if (devVal && muzaiten::fs_identity::isAnonymousDevice(*devVal))
+                    matched.append(entry);
+            }
+            if (matched.size() == 1) marker = matched.front();
+        }
         const auto markerEncoded = QFile::encodeName(marker);
         struct stat info{};
-        if (!entries.removeOne(marker) || ::fstatat(cutFd.get(), markerEncoded.constData(), &info, AT_SYMLINK_NOFOLLOW) != 0 ||
+        if (marker.isEmpty() || !entries.removeOne(marker)
+            || ::fstatat(cutFd.get(), markerEncoded.constData(), &info, AT_SYMLINK_NOFOLLOW) != 0 ||
             !S_ISREG(info.st_mode) || info.st_uid != ::geteuid() || info.st_size != 0 ||
             info.st_nlink != 1 || (info.st_mode & 07777) != 0600)
             fail(QStringLiteral("The existing scratch cut has no valid Muzaiten ownership marker"));
@@ -918,10 +954,14 @@ namespace {
 
 constexpr qsizetype scrobbleCacheMaxBytes = 4 * 1024 * 1024;
 
-QJsonObject statWitnessJson(const struct stat &info)
+QJsonObject statWitnessJson(const SourceFile &file)
 {
+    const auto &info = file.statInfo();
+    const auto dev = static_cast<std::uint64_t>(info.st_dev);
+    const auto fsid = muzaiten::fs_identity::isAnonymousDevice(dev) ? file.filesystemId() : 0;
+    const auto volume = muzaiten::fs_identity::stableVolumeToken(dev, fsid);
     return {
-        {QStringLiteral("dev"), QString::number(static_cast<qulonglong>(info.st_dev))},
+        {QStringLiteral("dev"), QString::fromLatin1(volume.data(), static_cast<qsizetype>(volume.size()))},
         {QStringLiteral("ino"), QString::number(static_cast<qulonglong>(info.st_ino))},
         {QStringLiteral("size"), QString::number(static_cast<qlonglong>(info.st_size))},
         {QStringLiteral("mtime_sec"), QString::number(static_cast<qlonglong>(info.st_mtim.tv_sec))},
@@ -931,14 +971,52 @@ QJsonObject statWitnessJson(const struct stat &info)
     };
 }
 
+bool statWitnessJsonMatches(const QJsonObject &stored, const QJsonObject &expected)
+{
+    if (stored == expected) return true;
+    if (stored.size() != expected.size()) return false;
+    for (const auto *key : {"ino", "size", "mtime_sec", "mtime_nsec", "ctime_sec", "ctime_nsec"}) {
+        const auto qkey = QString::fromLatin1(key);
+        if (!stored.contains(qkey) || stored.value(qkey) != expected.value(qkey)) return false;
+    }
+    const QByteArray storedDev = stored.value(QStringLiteral("dev")).toString().toLatin1();
+    const QByteArray expectedDev = expected.value(QStringLiteral("dev")).toString().toLatin1();
+    const std::string_view storedView(storedDev.constData(), static_cast<std::size_t>(storedDev.size()));
+    const std::string_view expectedView(expectedDev.constData(), static_cast<std::size_t>(expectedDev.size()));
+    if (muzaiten::fs_identity::deviceStringsMatchPersisted(storedView, expectedView)) return true;
+    // Accept pre-upgrade anonymous decimal st_dev cached before fsid tokens were written.
+    if (muzaiten::fs_identity::parseFsidToken(expectedView)) {
+        const auto parsedStored = muzaiten::fs_identity::parseDecimalU64(storedView);
+        return parsedStored.has_value() && muzaiten::fs_identity::isAnonymousDevice(*parsedStored);
+    }
+    return false;
+}
+
+bool scrobbleWitnessMatches(const QJsonObject &stored, const QJsonObject &expected)
+{
+    if (stored == expected) return true;
+    if (stored.size() != expected.size()) return false;
+    if (stored.value(QStringLiteral("library")) != expected.value(QStringLiteral("library"))) return false;
+    if (stored.value(QStringLiteral("wal_present")) != expected.value(QStringLiteral("wal_present"))) return false;
+    if (!statWitnessJsonMatches(stored.value(QStringLiteral("main")).toObject(),
+                                expected.value(QStringLiteral("main")).toObject()))
+        return false;
+    const bool hasWal = expected.contains(QStringLiteral("wal"));
+    if (stored.contains(QStringLiteral("wal")) != hasWal) return false;
+    if (hasWal && !statWitnessJsonMatches(stored.value(QStringLiteral("wal")).toObject(),
+                                          expected.value(QStringLiteral("wal")).toObject()))
+        return false;
+    return true;
+}
+
 QJsonObject scrobbleSourceWitness(const QString &library, const LockedStore &source)
 {
     QJsonObject witness{
         {QStringLiteral("library"), QFileInfo(library).absoluteFilePath()},
-        {QStringLiteral("main"), statWitnessJson(source.main.statInfo())},
+        {QStringLiteral("main"), statWitnessJson(source.main)},
         {QStringLiteral("wal_present"), source.walPresent},
     };
-    if (source.wal) witness.insert(QStringLiteral("wal"), statWitnessJson(source.wal->statInfo()));
+    if (source.wal) witness.insert(QStringLiteral("wal"), statWitnessJson(*source.wal));
     return witness;
 }
 
@@ -967,7 +1045,7 @@ std::optional<QHash<QString, QString>> readScrobbleSettingsCache(const QString &
     if (parseError.error != QJsonParseError::NoError || !doc.isObject()) return std::nullopt;
     const auto root = doc.object();
     if (root.value(QStringLiteral("version")).toInt() != 1) return std::nullopt;
-    if (root.value(QStringLiteral("witness")).toObject() != expectedWitness) return std::nullopt;
+    if (!scrobbleWitnessMatches(root.value(QStringLiteral("witness")).toObject(), expectedWitness)) return std::nullopt;
     const auto settingsVal = root.value(QStringLiteral("settings"));
     if (!settingsVal.isObject()) return std::nullopt;
     const auto settings = settingsVal.toObject();

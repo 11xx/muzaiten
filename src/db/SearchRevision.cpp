@@ -1,5 +1,6 @@
 #include "db/Database.h"
 #include "db/SqlUtil.h"
+#include "core/FileIdentity.h"
 #include "core/ThreadGuard.h"
 #include "scanner/DirectoryExclusion.h"
 
@@ -47,10 +48,16 @@ bool tableHasColumn(QSqlDatabase &db, const QString &table, const QString &colum
 QString fileIdentitySuffix(const QString &path)
 {
     if (path.isEmpty()) return {};
+    const QByteArray encoded = QFile::encodeName(path);
     struct stat st{};
-    if (::stat(QFile::encodeName(path).constData(), &st) != 0) return {};
+    if (::stat(encoded.constData(), &st) != 0) return {};
+    const auto dev = static_cast<std::uint64_t>(st.st_dev);
+    const auto fsid = muzaiten::fs_identity::isAnonymousDevice(dev)
+        ? muzaiten::fs_identity::filesystemIdForPath(encoded.constData())
+        : 0;
+    const auto volume = muzaiten::fs_identity::stableVolumeToken(dev, fsid);
     return QStringLiteral(":%1:%2")
-        .arg(static_cast<quint64>(st.st_dev))
+        .arg(QString::fromLatin1(volume.data(), static_cast<qsizetype>(volume.size())))
         .arg(static_cast<quint64>(st.st_ino));
 }
 

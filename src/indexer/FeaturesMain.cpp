@@ -934,7 +934,7 @@ std::pair<std::vector<Candidate>, int> splitPending(QSqlDatabase &database,
         const auto it = known.constFind(candidate.path);
         if (it != known.constEnd() && it->mtime == candidate.mtime && it->size == candidate.size) {
             const auto current = AnalysisSource::observe(candidate.path);
-            if (!it->ok || (current && it->version == AnalysisSource::version(*current))) {
+            if (!it->ok || (current && AnalysisSource::versionMatchesPersisted(it->version, AnalysisSource::version(*current)))) {
                 ++skipped;
                 continue;
             }

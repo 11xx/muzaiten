@@ -1051,7 +1051,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
     QSet<QString> acceptedKeys;
     const auto matchesSelectedFile = [&](const LocalDirectoryFile &file, const Track &expected) {
         if (file.placementVersion == expected.localFile->placementVersion)
-            return file.observed == expected.localFile->observed;
+            return scanWitnessMatchesPersisted(expected.localFile->observed, file.observed);
         if (file.placementVersion < expected.localFile->placementVersion || file.pending || file.archive.empty())
             return false;
         if (expected.localCatalogue && !expected.localCatalogue->observedRecording.isEmpty()
@@ -2267,13 +2267,13 @@ void readSelectedFile(const CorePath &path, ReadStores &owned, const Track &trac
     bool found = false;
     const auto project = [&](const LocalDirectoryFile &file) {
         if (file.placementVersion == selected.placementVersion) {
-            if (file.observed != selected.observed) return;
+            if (!scanWitnessMatchesPersisted(selected.observed, file.observed)) return;
         } else if (file.placementVersion < selected.placementVersion || file.pending || file.archive.empty()) {
             return;
         } else if (track.localCatalogue && !track.localCatalogue->observedRecording.isEmpty()
             && QString::fromUtf8(file.recording.data(), file.recording.size()) != track.localCatalogue->observedRecording) {
             return;
-        } else if (!acceptCompletedCapture && file.observed != selected.observed) {
+        } else if (!acceptCompletedCapture && !scanWitnessMatchesPersisted(selected.observed, file.observed)) {
             if (!requireRead(core.isRatingPublicationSuccessor(file.id, selected.observed, file.observed))) return;
             const auto live = scanPathWitness(native);
             if (!live || *live != file.observed) return;
@@ -3010,7 +3010,7 @@ void LibraryReader::localPlaylistFiles(QObject *context, Async::Revision revisio
                     identity.recording = identity.observedRecording;
                     if (const auto held = core.ratingSelection(native); held && *held
                         && (*held)->file == file.id && (*held)->version == file.placementVersion
-                        && (!(*held)->selectedSource || *(*held)->selectedSource == file.observed)
+                        && (!(*held)->selectedSource || scanWitnessMatchesPersisted(*(*held)->selectedSource, file.observed))
                         && !(*held)->recording.empty()) {
                         identity.recording = QString::fromStdString((*held)->recording);
                     }
@@ -3158,9 +3158,9 @@ void LibraryReader::personalAnnotations(QObject *context, Async::Revision revisi
                             || !liveWitness)
                             return false;
                         if (held->version == file.localFile->placementVersion)
-                            return *liveWitness == file.localFile->observed
-                                && (!held->selectedSource || *liveWitness == *held->selectedSource);
-                        if (!held->selectedSource || *liveWitness != *held->selectedSource)
+                            return scanWitnessMatchesPersisted(file.localFile->observed, *liveWitness)
+                                && (!held->selectedSource || scanWitnessMatchesPersisted(*held->selectedSource, *liveWitness));
+                        if (!held->selectedSource || !scanWitnessMatchesPersisted(*held->selectedSource, *liveWitness))
                             return false;
                         return requireRead(core.isRatingPublicationSuccessor(
                             held->file, file.localFile->observed, *liveWitness));

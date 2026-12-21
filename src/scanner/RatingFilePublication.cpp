@@ -64,8 +64,10 @@ struct Target {
     {
         const Descriptor fresh(openFolder(folder));
         const auto info = parent.info(), again = fresh.info();
-        return info && again && info->st_dev == device && info->st_ino == inode
-            && again->st_dev == device && again->st_ino == inode;
+        return info && again
+            && muzaiten::fs_identity::devicesMatchPersisted(device, static_cast<std::uint64_t>(info->st_dev))
+            && info->st_ino == inode
+            && again->st_dev == info->st_dev && again->st_ino == info->st_ino;
     }
 
     static int openFolder(const std::string &path)
@@ -81,8 +83,7 @@ struct Target {
 
 bool sameObject(const std::optional<ScanReadWitness> &actual, const ScanReadWitness &expected)
 {
-    return actual && actual->signature == expected.signature
-        && actual->device == expected.device && actual->inode == expected.inode;
+    return scanWitnessSameObjectPersisted(actual, expected);
 }
 
 std::optional<ScanReadWitness> named(int parent, const char *name)
@@ -114,7 +115,9 @@ int syncDescriptor(int fd)
 bool safeSide(const Descriptor &side, std::uint64_t device, std::uint64_t inode)
 {
     const auto info = side.info();
-    return info && S_ISDIR(info->st_mode) && info->st_dev == device && info->st_ino == inode
+    return info && S_ISDIR(info->st_mode)
+        && muzaiten::fs_identity::devicesMatchPersisted(device, static_cast<std::uint64_t>(info->st_dev))
+        && info->st_ino == inode
         && info->st_uid == geteuid() && (info->st_mode & 0777) == 0700;
 }
 
@@ -377,9 +380,9 @@ State RatingFilePublication::settle(std::optional<ScanReadWitness> *published,
     if (!safeSide(side, parentDevice, sideInode)) return State::Conflict;
     const Descriptor original(openat(side, "original", O_RDONLY | sourceFlags));
     const Descriptor visible(openat(target.parent, name, O_RDONLY | sourceFlags));
-    const bool stagedOutput = named(side, "output") == output;
+    const bool stagedOutput = scanWitnessMatchesPersisted(output, named(side, "output"));
     if (absent(side, "original")) {
-        if (named(target.parent, name) == before) {
+        if (scanWitnessMatchesPersisted(before, named(target.parent, name))) {
             if (sync(side) != 0 || sync(target.parent) != 0)
                 return syncFailure();
             if (untouched) *untouched = stagedOutput;
@@ -432,7 +435,7 @@ bool RatingFilePublication::cleanup(State state) const
     // and no preserved original occupies the staging directory.
     if ((state == State::Unchanged || state == State::Conflict) && absent(side, "original")) {
         if (!absent(side, "output")) {
-            if (named(side, "output") != output || unlinkat(side, "output", 0) != 0)
+            if (!scanWitnessMatchesPersisted(output, named(side, "output")) || unlinkat(side, "output", 0) != 0)
                 return false;
         }
         if (fsync(side) != 0 || !target.anchored(parentDevice, parentInode)) return false;

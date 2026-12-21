@@ -535,6 +535,18 @@ target_compile_features(test_feature_store PRIVATE cxx_std_26)
 add_test(NAME test_feature_store COMMAND test_feature_store)
 set_tests_properties(test_feature_store PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
+add_executable(test_reboot_fs_identity
+    test_reboot_fs_identity.cpp
+)
+target_include_directories(test_reboot_fs_identity PRIVATE ../src)
+target_link_libraries(test_reboot_fs_identity PRIVATE testlib::app testlib::domain testlib::features Qt6::Core Qt6::Sql Qt6::Test ${MUZAITEN_SQLITE_TARGET})
+target_compile_features(test_reboot_fs_identity PRIVATE cxx_std_26)
+add_dependencies(test_reboot_fs_identity muzaiten-umber)
+add_test(NAME test_reboot_fs_identity COMMAND test_reboot_fs_identity)
+set_tests_properties(test_reboot_fs_identity PROPERTIES
+    TIMEOUT 60
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_UMBER_BINARY=$<TARGET_FILE:muzaiten-umber>")
+
 add_executable(test_mapped_projection
     test_mapped_projection.cpp
 )

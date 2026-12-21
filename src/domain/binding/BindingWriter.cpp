@@ -213,9 +213,10 @@ bool captureSignature(Query &row, int start, const std::string &path)
         || live->signature.mtimeNanoseconds != row.integer(start + 2)) return false;
     // A populated predecessor can attest its admitted signature. New
     // captures also retain the exact inode and change time of the read.
-    return row.null(start + 3) || (std::to_string(live->device) == row.text(start + 3)
-        && std::to_string(live->inode) == row.text(start + 4)
-        && live->ctimeSeconds == row.integer(start + 5) && live->ctimeNanoseconds == row.integer(start + 6));
+    return row.null(start + 3)
+        || (muzaiten::fs_identity::deviceStringsMatchPersisted(row.text(start + 3), std::to_string(live->device))
+            && std::to_string(live->inode) == row.text(start + 4)
+            && live->ctimeSeconds == row.integer(start + 5) && live->ctimeNanoseconds == row.integer(start + 6));
 }
 
 
@@ -569,9 +570,21 @@ std::string locator(std::string_view root, std::string_view path)
 
 bool currentRoot(std::string_view path, std::string_view device, std::string_view inode)
 {
+    const std::string pathStr(path);
+    struct stat info {};
+    if (lstat(pathStr.c_str(), &info) != 0 || !S_ISDIR(info.st_mode)
+        || std::to_string(info.st_ino) != inode)
+        return false;
+    const auto fsid = muzaiten::fs_identity::filesystemIdForPath(pathStr.c_str());
+    return muzaiten::fs_identity::volumeTokenMatches(device, static_cast<std::uint64_t>(info.st_dev), fsid);
+}
+
+bool currentRootExact(std::string_view path, std::uint64_t device, std::uint64_t inode)
+{
     struct stat info {};
     return lstat(std::string(path).c_str(), &info) == 0 && S_ISDIR(info.st_mode)
-        && std::to_string(info.st_dev) == device && std::to_string(info.st_ino) == inode;
+        && static_cast<std::uint64_t>(info.st_dev) == device
+        && static_cast<std::uint64_t>(info.st_ino) == inode;
 }
 
 bool missing(const std::string &path)
@@ -583,7 +596,8 @@ bool missing(const std::string &path)
 bool unchanged(const std::string &path, std::string_view device, std::string_view inode, RowId ctime, RowId nanos)
 {
     const auto now = scanPathWitness(path);
-    return now && std::to_string(now->device) == device && std::to_string(now->inode) == inode
+    return now && muzaiten::fs_identity::deviceStringsMatchPersisted(device, std::to_string(now->device))
+        && std::to_string(now->inode) == inode
         && now->ctimeSeconds == ctime && now->ctimeNanoseconds == nanos;
 }
 
@@ -605,11 +619,11 @@ bool corroborates(ByteView oldBytes, ByteView newBytes, bool exact)
 
 constexpr std::string_view liveProofs = R"(SELECT w.file_rid,w.first_serial,w.whole,w.description,
     w.duration, r.absolute_path, p.relative_path, c.evidence, i.public_id, w.file_device, w.file_inode,
-    w.ctime_seconds,w.ctime_nanoseconds,walked.root,w.root_device,w.root_inode
+    w.ctime_seconds,w.ctime_nanoseconds,walked.root,w.root_device,w.root_inode,walked.device
     FROM ops_binding_content w JOIN ops_file_capture c ON c.file_rid=w.file_rid AND c.version=w.version
     JOIN ops_file_placement p ON p.file_rid=w.file_rid JOIN ops_file_root r ON r.root=p.root
     LEFT JOIN ops_binding_root walked ON walked.root=r.root AND walked.epoch=r.epoch AND walked.overflow=0
-        AND walked.device=w.root_device AND walked.inode=w.root_inode
+        AND walked.inode=w.root_inode
     JOIN identity i ON i.rid=w.file_rid
     WHERE p.present=1 AND p.pending=0 AND c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
         AND c.mtime_nanoseconds IS p.mtime_nanoseconds AND )";
@@ -762,28 +776,30 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
     Query old(db, hasAudioProof
         ? R"(SELECT p.relative_path, r.absolute_path, l.serial, w.whole, w.pcm,
             w.rate,w.frames,w.description,w.duration,i.public_id,c.recording,c.track,w.root_device,w.root_inode,r.root,
-            ap.audio_basis,ap.audio_digest,ap.rate,ap.frames,ap.channels,ap.bit_depth
+            ap.audio_basis,ap.audio_digest,ap.rate,ap.frames,ap.channels,ap.bit_depth,walked.device
             FROM ops_binding_loss l JOIN ops_file_placement p ON p.file_rid=l.file_rid AND p.version=l.version
             JOIN ops_file_root r ON r.root=p.root AND r.epoch>=l.epoch
             JOIN ops_binding_root walked ON walked.root=r.root AND walked.epoch=r.epoch AND walked.overflow=0
             JOIN ops_binding_content w ON w.file_rid=p.file_rid
-                AND walked.device=w.root_device AND walked.inode=w.root_inode
+                AND walked.inode=w.root_inode
             LEFT JOIN ops_binding_audio_proof ap ON ap.file_rid=w.file_rid AND ap.version=w.version
             JOIN ops_file_capture c ON c.file_rid=p.file_rid AND c.version=w.version
             JOIN identity i ON i.rid=p.file_rid
             WHERE l.file_rid=?1 AND p.present=0 AND r.root=l.root AND (w.whole IS NOT NULL OR ap.file_rid IS NOT NULL))"
         : R"(SELECT p.relative_path, r.absolute_path, l.serial, w.whole, w.pcm,
             w.rate,w.frames,w.description,w.duration,i.public_id,c.recording,c.track,w.root_device,w.root_inode,r.root,
-            NULL,NULL,NULL,NULL,NULL,NULL
+            NULL,NULL,NULL,NULL,NULL,NULL,walked.device
             FROM ops_binding_loss l JOIN ops_file_placement p ON p.file_rid=l.file_rid AND p.version=l.version
             JOIN ops_file_root r ON r.root=p.root AND r.epoch>=l.epoch
             JOIN ops_binding_root walked ON walked.root=r.root AND walked.epoch=r.epoch AND walked.overflow=0
             JOIN ops_binding_content w ON w.file_rid=p.file_rid AND w.whole IS NOT NULL
-                AND walked.device=w.root_device AND walked.inode=w.root_inode
+                AND walked.inode=w.root_inode
             JOIN ops_file_capture c ON c.file_rid=p.file_rid AND c.version=w.version
             JOIN identity i ON i.rid=p.file_rid
             WHERE l.file_rid=?1 AND p.present=0 AND r.root=l.root)", former);
     if (!old.next() || !std::ranges::binary_search(command.roots, old.text(1))
+        || old.null(12) || old.null(21)
+        || !muzaiten::fs_identity::deviceStringsMatchPersisted(old.text(12), old.text(21))
         || !coverage.complete(old.integer(14))
         || !missing(locator(old.text(1), old.text(0)))) return "source-unverified";
 
@@ -808,7 +824,9 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
             const bool sameWhole = !old.null(3) && !candidates.null(2) && old.text(3) == candidates.text(2);
             const bool exact = sameWhole || (matchedByAudioProof && std::ranges::equal(old.bytes(7), candidates.bytes(3)));
             const auto duration = candidates.integer(4);
-            if (candidates.null(13) || !coverage.complete(candidates.integer(13))
+            if (candidates.null(13) || candidates.null(16)
+                || !muzaiten::fs_identity::deviceStringsMatchPersisted(candidates.text(14), candidates.text(16))
+                || !coverage.complete(candidates.integer(13))
                 || !currentRoot(candidates.text(5), candidates.text(14), candidates.text(15)) || candidates.integer(1) < old.integer(2) || !corroborates(old.bytes(7), candidates.bytes(3), exact)
                 || std::max(old.integer(8), duration) - std::min(old.integer(8), duration)
                     > std::max<RowId>(3000, std::min(old.integer(8), duration) / 50)
@@ -854,13 +872,13 @@ std::string_view planMove(const Database &db, RowId former, const ApplyFileBindi
     if (hasAudioProof && !old.null(15) && !old.null(16) && !winner && plausible <= 1) {
         Query sameAudio(db, R"(SELECT w.file_rid,w.first_serial,w.whole,w.description,
             w.duration, r.absolute_path, p.relative_path, c.evidence, i.public_id, w.file_device, w.file_inode,
-            w.ctime_seconds,w.ctime_nanoseconds,walked.root,w.root_device,w.root_inode
+            w.ctime_seconds,w.ctime_nanoseconds,walked.root,w.root_device,w.root_inode,walked.device
             FROM ops_binding_audio_proof ap
             JOIN ops_binding_content w ON w.file_rid=ap.file_rid AND w.version=ap.version
             JOIN ops_file_capture c ON c.file_rid=w.file_rid AND c.version=w.version
             JOIN ops_file_placement p ON p.file_rid=w.file_rid JOIN ops_file_root r ON r.root=p.root
             LEFT JOIN ops_binding_root walked ON walked.root=r.root AND walked.epoch=r.epoch AND walked.overflow=0
-                AND walked.device=w.root_device AND walked.inode=w.root_inode
+                AND walked.inode=w.root_inode
             JOIN identity i ON i.rid=w.file_rid
             WHERE p.present=1 AND p.pending=0 AND c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
                 AND c.mtime_nanoseconds IS p.mtime_nanoseconds
@@ -1046,7 +1064,9 @@ void planRestores(const Database &db, const ApplyFileBindings &command, RootCove
             budget.step();
             if (!std::ranges::binary_search(command.roots, candidates.text(5))) continue;
             ++plausible;
-            if (candidates.null(13) || !coverage.complete(candidates.integer(13)) || candidates.text(5) != root || candidates.text(6) != rows.text(4)
+            if (candidates.null(13) || candidates.null(16)
+                || !muzaiten::fs_identity::deviceStringsMatchPersisted(candidates.text(14), candidates.text(16))
+                || !coverage.complete(candidates.integer(13)) || candidates.text(5) != root || candidates.text(6) != rows.text(4)
                 || !unchanged(locator(root, rows.text(4)), candidates.text(9), candidates.text(10),
                     candidates.integer(11), candidates.integer(12))) continue;
             source = VerifiedSource{candidates.integer(0), former, target, std::string(candidates.text(7)),
@@ -1201,13 +1221,13 @@ WorkOutcome planContentMatches(const Database &db, const ApplyFileBindings &comm
         if (parsedAudio) {
             rows.emplace(db, R"(SELECT w.file_rid,c.recording,c.evidence,w.duration,w.description,
                 r.absolute_path,p.relative_path,w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds,
-                walked.root,w.root_device,w.root_inode,p.root
+                walked.root,w.root_device,w.root_inode,p.root,walked.device
                 FROM ops_binding_audio_proof ap
                 JOIN ops_binding_content w ON w.file_rid=ap.file_rid AND w.version=ap.version
                 JOIN ops_file_capture c ON c.file_rid=w.file_rid AND c.version=w.version
                 JOIN ops_file_placement p ON p.file_rid=w.file_rid JOIN ops_file_root r ON r.root=p.root
                 LEFT JOIN ops_binding_root walked ON walked.root=r.root AND walked.epoch=r.epoch AND walked.overflow=0
-                    AND walked.device=w.root_device AND walked.inode=w.root_inode
+                    AND walked.inode=w.root_inode
                 WHERE p.present=1 AND p.pending=0 AND c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
                     AND c.mtime_nanoseconds IS p.mtime_nanoseconds
                     AND ap.audio_basis=?1 AND ap.audio_digest=?2 AND ap.rate=?3 AND ap.frames=?4
@@ -1218,12 +1238,12 @@ WorkOutcome planContentMatches(const Database &db, const ApplyFileBindings &comm
         } else {
             rows.emplace(db, R"(SELECT w.file_rid,c.recording,c.evidence,w.duration,w.description,
                 r.absolute_path,p.relative_path,w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds,
-                walked.root,w.root_device,w.root_inode,p.root
+                walked.root,w.root_device,w.root_inode,p.root,walked.device
                 FROM ops_binding_content w
                 JOIN ops_file_capture c ON c.file_rid=w.file_rid AND c.version=w.version
                 JOIN ops_file_placement p ON p.file_rid=w.file_rid JOIN ops_file_root r ON r.root=p.root
                 LEFT JOIN ops_binding_root walked ON walked.root=r.root AND walked.epoch=r.epoch AND walked.overflow=0
-                    AND walked.device=w.root_device AND walked.inode=w.root_inode
+                    AND walked.inode=w.root_inode
                 WHERE p.present=1 AND p.pending=0 AND c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
                     AND c.mtime_nanoseconds IS p.mtime_nanoseconds
                     AND w.whole=?1 AND NOT EXISTS (SELECT 1 FROM ops_binding_audio_proof ap
@@ -1246,7 +1266,9 @@ WorkOutcome planContentMatches(const Database &db, const ApplyFileBindings &comm
             const auto rootPath = rows->text(5);
             if (!std::ranges::binary_search(command.roots, rootPath)) continue;
             const auto path = locator(rootPath, rows->text(6));
-            if (rows->null(11) || !coverage.complete(rows->integer(14))
+            if (rows->null(11) || rows->null(15)
+                || !muzaiten::fs_identity::deviceStringsMatchPersisted(rows->text(12), rows->text(15))
+                || !coverage.complete(rows->integer(14))
                 || !currentRoot(rootPath, rows->text(12), rows->text(13))
                 || !unchanged(path, rows->text(7), rows->text(8), rows->integer(9), rows->integer(10))) {
                 incomplete = true;
@@ -1373,17 +1395,21 @@ void setBindingInstallation(const Database &db)
     struct stat info {};
     if (!path || lstat(path, &info) != 0 || !S_ISREG(info.st_mode))
         fail(CoreErrorCode::Storage, "Unable to identify the local binding installation");
+    const auto fsid = muzaiten::fs_identity::filesystemIdForPath(path);
+    const auto volume = muzaiten::fs_identity::stableVolumeToken(static_cast<std::uint64_t>(info.st_dev), fsid);
     write(db, "INSERT INTO ops_binding_installation VALUES(1,?1,?2)",
-        std::to_string(info.st_dev), std::to_string(info.st_ino));
+        volume, std::to_string(info.st_ino));
 }
 
 bool checkBindingInstallation(const Database &db)
 {
     const auto *path = sqlite3_db_filename(db.get(), "main");
     struct stat info {};
-    return path && lstat(path, &info) == 0 && S_ISREG(info.st_mode)
-        && Query(db, "SELECT 1 FROM ops_binding_installation WHERE singleton=1 AND device=?1 AND inode=?2",
-            std::to_string(info.st_dev), std::to_string(info.st_ino)).next();
+    if (!path || lstat(path, &info) != 0 || !S_ISREG(info.st_mode)) return false;
+    Query row(db, "SELECT device,inode FROM ops_binding_installation WHERE singleton=1");
+    if (!row.next() || row.text(1) != std::to_string(info.st_ino)) return false;
+    const auto fsid = muzaiten::fs_identity::filesystemIdForPath(path);
+    return muzaiten::fs_identity::volumeTokenMatches(row.text(0), static_cast<std::uint64_t>(info.st_dev), fsid);
 }
 
 CoreCommandOutcome stageBindingRestore(const Database &db, const StageFileBindingRestore &command)
@@ -1569,7 +1595,8 @@ void saveBindingContent(const Database &db, RowId file, RowId version, const Com
     const auto priorContentKey = currentContentKey(db, file);
     Query current(db, R"(SELECT file_device,file_inode,ctime_seconds,ctime_nanoseconds,whole,root_device,root_inode
         FROM ops_binding_content WHERE file_rid=?1)", file);
-    if (current.next() && current.text(0) == fileDevice && current.text(1) == fileInode
+    if (current.next() && muzaiten::fs_identity::deviceStringsMatchPersisted(current.text(0), fileDevice)
+        && current.text(1) == fileInode
         && current.integer(2) == command.witness.ctimeSeconds
         && current.integer(3) == command.witness.ctimeNanoseconds) {
         const bool hasStoredAudio = hasAudioTable
@@ -1581,21 +1608,25 @@ void saveBindingContent(const Database &db, RowId file, RowId version, const Com
             const bool wholeSatisfied = !proof->whole() || !current.null(4);
             keepExisting = hasStoredProof && audioSatisfied && wholeSatisfied
                 && !current.null(5) && !current.null(6)
-                && current.text(5) == std::to_string(proof->root().device)
+                && muzaiten::fs_identity::deviceStringsMatchPersisted(current.text(5), std::to_string(proof->root().device))
                 && current.text(6) == std::to_string(proof->root().inode);
         } else if (observedRoot) {
             keepExisting = !current.null(5) && !current.null(6)
-                && current.text(5) == std::to_string(observedRoot->device)
+                && muzaiten::fs_identity::deviceStringsMatchPersisted(current.text(5), std::to_string(observedRoot->device))
                 && current.text(6) == std::to_string(observedRoot->inode);
         } else if (!hasStoredProof && current.null(5) && current.null(6)) {
             keepExisting = true;
         } else if (hasStoredProof && !current.null(5) && !current.null(6)) {
             Query root(db, "SELECT absolute_path FROM ops_file_root WHERE root=?1", command.target.scan.root);
             keepExisting = root.next() && verifyAnchoredLocation(root.text(0), command.target.relativePath,
-                current.text(5), current.text(6), command.witness);
+                current.text(5), current.text(6), command.witness, /*allowPersistedAnonymousRoot=*/true);
         }
         if (keepExisting) {
-            write(db, "UPDATE ops_binding_content SET version=?2 WHERE file_rid=?1", file, version);
+            const auto refreshedRootDevice = observedRoot
+                ? std::optional(std::to_string(observedRoot->device))
+                : (current.null(5) ? std::nullopt : std::optional(std::string(current.text(5))));
+            write(db, "UPDATE ops_binding_content SET version=?2,file_device=?3,root_device=?4 WHERE file_rid=?1",
+                file, version, fileDevice, refreshedRootDevice);
             if (hasAudioTable)
                 write(db, "UPDATE ops_binding_audio_proof SET version=?2 WHERE file_rid=?1", file, version);
             return;
@@ -1687,7 +1718,7 @@ void recordBindingWalk(const Database &db, const FinishFileScan &command)
     const auto &walk = *command.walk;
     if (walk.scan() != command.scan || findFileRoot(db, walk.root()) != command.scan)
         fail(CoreErrorCode::StaleRevision, "Completed walk belongs to another scan");
-    if (!currentRoot(walk.root(), std::to_string(walk.identity().device), std::to_string(walk.identity().inode)))
+    if (!currentRootExact(walk.root(), walk.identity().device, walk.identity().inode))
         fail(CoreErrorCode::StaleRevision, "Completed walk scan root changed before acknowledgement");
     for (const auto &change : walk.changes()) {
         const auto placement = readFilePlacement(db, command.scan.root, change.relativePath);
@@ -2256,21 +2287,28 @@ std::optional<binding::RootIdentity> binding::FileContentProof::observeRoot(cons
 }
 
 bool detail::verifyAnchoredLocation(std::string_view rootPath, std::string_view relativePath,
-    std::string_view rootDevice, std::string_view rootInode, const ScanReadWitness &witness)
+    std::string_view rootDevice, std::string_view rootInode, const ScanReadWitness &witness,
+    bool allowPersistedAnonymousRoot)
 {
     if (rootPath.empty() || rootPath.front() != '/' || relativePath.empty() || relativePath.front() == '/')
         return false;
     auto root = openProofRoot(rootPath);
     struct stat rootStat {}, info {}, afterRoot {};
-    if (!root || fstat(root.get(), &rootStat) != 0
-        || std::to_string(rootStat.st_dev) != rootDevice || std::to_string(rootStat.st_ino) != rootInode)
+    if (!root || fstat(root.get(), &rootStat) != 0 || std::to_string(rootStat.st_ino) != rootInode)
+        return false;
+    const bool rootDevMatches = allowPersistedAnonymousRoot
+        ? muzaiten::fs_identity::volumeTokenMatches(
+            rootDevice, static_cast<std::uint64_t>(rootStat.st_dev),
+            muzaiten::fs_identity::filesystemIdForFd(root.get()))
+        : (std::to_string(rootStat.st_dev) == rootDevice);
+    if (!rootDevMatches)
         return false;
     auto current = openProofWithin(std::move(root), relativePath, O_PATH | O_NOFOLLOW | O_CLOEXEC);
     if (!current || fstat(current.get(), &info) != 0 || scanReadWitness(info) != witness)
         return false;
     auto again = openProofRoot(rootPath);
     return again && fstat(again.get(), &afterRoot) == 0
-        && std::to_string(afterRoot.st_dev) == rootDevice && std::to_string(afterRoot.st_ino) == rootInode;
+        && afterRoot.st_dev == rootStat.st_dev && afterRoot.st_ino == rootStat.st_ino;
 }
 
 }

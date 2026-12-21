@@ -12,6 +12,7 @@
 #include "runtime/PlaybackSources.h"
 
 #include "core/Rating.h"
+#include "core/ScanReadWitness.h"
 #include "core/StartupTiming.h"
 #include "core/MediaRef.h"
 #include "db/Database.h"
@@ -1252,7 +1253,7 @@ std::string resolveLocalTrackRecording(CoreStore &core, const Track &track)
             if (held.file == track.localFile->id.toStdString() && !held.recording.empty()) {
                 const bool witnessMatches = [&] {
                     if (held.version == track.localFile->placementVersion)
-                        return !held.selectedSource || *held.selectedSource == track.localFile->observed;
+                        return !held.selectedSource || scanWitnessMatchesPersisted(*held.selectedSource, track.localFile->observed);
                     if (held.version < track.localFile->placementVersion || !held.selectedSource)
                         return false;
                     const auto published = core.isRatingPublicationSuccessor(
@@ -1267,7 +1268,7 @@ std::string resolveLocalTrackRecording(CoreStore &core, const Track &track)
     (void)core.visitLocalFile(nativePath,
         {track.localFile->id.toStdString(), track.localFile->placementVersion},
         [&](const LocalDirectoryFile &file) {
-            if (file.observed == track.localFile->observed && !file.recording.empty())
+            if (scanWitnessMatchesPersisted(track.localFile->observed, file.observed) && !file.recording.empty())
                 recording = std::string(file.recording);
         });
     return recording;
@@ -2128,7 +2129,7 @@ QString QueueSession::corePlaybackPath(const Track &track) const
             [&](const LocalDirectoryFile &file) {
                 const bool matching = [&] {
                     if (file.placementVersion == track.localFile->placementVersion)
-                        return file.observed == track.localFile->observed;
+                        return scanWitnessMatchesPersisted(track.localFile->observed, file.observed);
                     if (file.pending || file.adHoc) return false;
                     const auto published = core->isRatingPublicationSuccessor(
                         file.id, track.localFile->observed, file.observed);

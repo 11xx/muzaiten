@@ -1,6 +1,7 @@
 #include "scanner/ScanPipeline.h"
 
 #include "core/MetadataBlob.h"
+#include "core/ScanReadWitness.h"
 #include "fs/MediaProbe.h"
 #include "scanner/DirectoryWalker.h"
 #include "scanner/PathMetadataGuesser.h"
@@ -433,7 +434,7 @@ qint64 ScanPipeline::deliverFilePlacements(std::string_view root,
                 && observed.signature == item.observed.signature;
             if (!skipFailedUnchanged) {
                 reread = reread || (m_fileReads && (observed.retry
-                    || (observed.captured && *observed.captured != item.observed)));
+                    || (observed.captured && !scanWitnessMatchesPersisted(*observed.captured, item.observed))));
             }
             if (!reread && observed.present && observed.signature == item.observed.signature) {
                 if (incomplete && observed.pending && m_fileReads) foreground.push_back(item.path);
