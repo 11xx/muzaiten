@@ -803,10 +803,19 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistDiff(const QJsonObject &args, const
 
 
 struct RuntimeIpcV2::RemoteReview {
-    QString id, queue, playlist, mode;
+    enum class SourceKind { Queue, Observed, CorePlaylist, Standalone };
+    SourceKind sourceKind = SourceKind::Queue;
+    QString id, reviewToken, queue, playlist, mode;
+    QString observedId, corePlaylistId, sourceTitle, sourceFingerprint;
+    qint64 legacyPlaylistId = 0;
+    bool independent = false;
+    bool sourceComplete = true;
     quint64 revision = 0, playlistRevision = 0;
     PlaylistAccount account;
     bool includeRecommendations = false;
+    QString desiredTitle, desiredDescription;
+    QJsonArray explicitItems;
+    bool hasExplicitItems = false;
     QJsonObject preview;
     QJsonObject basis, projection;
     QVector<RemotePlaylist::Row> rows;
@@ -814,6 +823,17 @@ struct RuntimeIpcV2::RemoteReview {
     ExtensionPlaylistDetail before;
     RemotePlaylist::Plan plan;
 };
+
+QJsonArray RuntimeIpcV2::writableRemoteDestinations() const
+{
+    QJsonArray result;
+    if (!m_core.m_extensions) return result;
+    const auto routing = m_core.m_extensions->serviceRouting();
+    for (const auto &status : m_core.m_extensions->extensions()) {
+        if (const auto account = playlistAccount(status, *routing)) result.append(playlistDestination(*account, status));
+    }
+    return result;
+}
 
 QJsonArray RuntimeIpcV2::queueRemoteDestinations(const QVector<Track> &tracks) const
 {
@@ -836,6 +856,7 @@ QJsonArray RuntimeIpcV2::queueRemoteDestinations(const QVector<Track> &tracks) c
 QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
 {
     using namespace Qt::StringLiterals;
+    using SourceKind = RemoteReview::SourceKind;
     auto *host = m_core.m_extensions;
     auto *session = m_core.m_queueSession;
     auto *player = m_core.m_player;
@@ -850,57 +871,176 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
     const auto revision = player->queueRevision();
     const auto store = ObservedPlaylists(m_core.m_stores.profile());
     const auto observedId = args.value(u"observed_id"_s).toString();
-    if (observedId.isEmpty() && (args.contains(u"observed_id"_s) || args.contains(u"diff_token"_s)
-        || args.contains(u"hunk_ids"_s))) return invalid;
+    const QString corePlaylistId = args.contains(u"core_playlist_id"_s)
+        ? args.value(u"core_playlist_id"_s).toString().trimmed()
+        : args.value(u"core_id"_s).toString().trimmed();
+    const qint64 legacyPlaylistId = args.value(u"playlist_id"_s).toInteger(0);
+    const bool hasCoreParam = args.contains(u"core_playlist_id"_s) || args.contains(u"core_id"_s)
+        || args.contains(u"playlist_id"_s);
+    const bool hasCoreSource = !corePlaylistId.isEmpty() || legacyPlaylistId > 0;
+    const bool hasExplicitItems = args.contains(u"items"_s);
+    const bool standaloneFlag = args.value(u"standalone"_s).toBool();
+    const auto requestedMode = args.value(u"mode"_s).toString(u"add"_s);
+
+    if (!commit) {
+        if (observedId.isEmpty() && (args.contains(u"observed_id"_s) || args.contains(u"diff_token"_s)
+            || args.contains(u"hunk_ids"_s))) return invalid;
+        if (hasCoreParam && !hasCoreSource) return invalid;
+        if (!observedId.isEmpty() && hasCoreSource) return invalid;
+        if (hasExplicitItems && (!args.value(u"items"_s).isArray() || !observedId.isEmpty() || hasCoreSource))
+            return invalid;
+        if (standaloneFlag && (!observedId.isEmpty() || hasCoreSource)) return invalid;
+    }
+
+    const SourceKind sourceKind = !observedId.isEmpty() ? SourceKind::Observed
+        : hasCoreSource ? SourceKind::CorePlaylist
+        : (hasExplicitItems || standaloneFlag) ? SourceKind::Standalone
+        : SourceKind::Queue;
+
     QJsonArray destinations;
     QString only;
-    if (!commit && !observedId.isEmpty()) {
-        const auto source = store.read(observedId);
-        only = source.value(u"key"_s).toString();
-        if (source.isEmpty() || only.isEmpty() || source.value(u"collection_kind"_s) != u"finite"_s) return stale;
-        const auto routing = host->serviceRouting();
-        for (const auto &status : host->extensions()) {
-            if (source.value(u"extension"_s) != status.id) continue;
-            const auto account = playlistAccount(status, *routing);
-            if (account && source.value(u"account"_s) == account->account
-                && source.value(u"service"_s) == account->service)
-                destinations.append(playlistDestination(*account, status));
+    QJsonObject observedSource;
+    bool observedIndependent = false;
+    if (!commit && sourceKind == SourceKind::Observed) {
+        observedSource = store.read(observedId);
+        if (observedSource.isEmpty() || observedSource.value(u"collection_kind"_s) != u"finite"_s) return stale;
+        observedIndependent = observedSource.value(u"independent"_s).toBool();
+        only = observedIndependent ? QString{} : observedSource.value(u"key"_s).toString();
+        if (!observedIndependent && only.isEmpty()) return stale;
+        if (observedIndependent) {
+            destinations = writableRemoteDestinations();
+        } else {
+            const auto routing = host->serviceRouting();
+            for (const auto &status : host->extensions()) {
+                if (observedSource.value(u"extension"_s) != status.id) continue;
+                const auto account = playlistAccount(status, *routing);
+                if (account && observedSource.value(u"account"_s) == account->account
+                    && observedSource.value(u"service"_s) == account->service)
+                    destinations.append(playlistDestination(*account, status));
+            }
         }
+    } else if (!commit && (sourceKind == SourceKind::CorePlaylist || sourceKind == SourceKind::Standalone
+                           || (action == u"destinations" && requestedMode == u"create"))) {
+        destinations = writableRemoteDestinations();
     } else if (!commit) {
         destinations = queueRemoteDestinations(player->queue());
     }
-    if (action == u"destinations")
-        return {{u"destinations"_s, destinations}, {u"queue_revision"_s, static_cast<qint64>(revision)}};
+
+    if (action == u"destinations") {
+        if (sourceKind == SourceKind::CorePlaylist) {
+            if (m_core.m_selectedHistory) {
+                auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+                if (!reply) {
+                    if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+                    return makeError(u"Deferred IPC reply is unavailable."_s);
+                }
+                const std::optional<QString> targetCore = corePlaylistId.isEmpty()
+                    ? std::nullopt : std::optional<QString>(corePlaylistId);
+                auto *ctx = new QObject(this);
+                ensureLibraryReader()->corePlaylists(
+                    ctx, 1, targetCore, /*includeItems=*/false,
+                    [ctx, corePlaylistId, legacyPlaylistId, destinations, revision, reply = std::move(reply)]
+                    (Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
+                        ctx->deleteLater();
+                        if (!res.ok() || !res.value)
+                            return reply(makeError(res.error.message.isEmpty() ? u"Playlist read failed"_s : res.error.message));
+                        const Playlist *found = nullptr;
+                        for (const Playlist &pl : res.value->playlists) {
+                            if ((!corePlaylistId.isEmpty() && pl.coreId == corePlaylistId)
+                                || (legacyPlaylistId > 0 && pl.id == legacyPlaylistId)) {
+                                found = &pl;
+                                break;
+                            }
+                        }
+                        if (!found) return reply(makeError(u"Playlist not found"_s, u"not-found"_s));
+                        reply({{u"destinations"_s, destinations},
+                               {u"queue_revision"_s, static_cast<qint64>(revision)},
+                               {u"queue_bound"_s, false},
+                               {u"source_title"_s, found->name},
+                               {u"source_complete"_s, true}});
+                    });
+                return {};
+            }
+            if (!m_core.m_playlistDb) return makeError(u"Playlist store is unavailable"_s);
+            const Playlist pl = m_core.m_playlistDb->playlist(legacyPlaylistId);
+            if (pl.id <= 0) return makeError(u"Playlist not found"_s, u"not-found"_s);
+            return {{u"destinations"_s, destinations},
+                    {u"queue_revision"_s, static_cast<qint64>(revision)},
+                    {u"queue_bound"_s, false},
+                    {u"source_title"_s, pl.name},
+                    {u"source_complete"_s, true}};
+        }
+        QJsonObject out{{u"destinations"_s, destinations},
+                        {u"queue_revision"_s, static_cast<qint64>(revision)},
+                        {u"queue_bound"_s, sourceKind == SourceKind::Queue && requestedMode != u"create"}};
+        if (sourceKind == SourceKind::Observed) {
+            out.insert(u"source_title"_s, observedSource.value(u"title"_s).toString());
+            out.insert(u"source_complete"_s, observedSource.value(u"complete"_s).toBool());
+            out.insert(u"source_independent"_s, observedIndependent);
+            out.insert(u"source_revision"_s, observedSource.value(u"revision"_s).toString());
+        } else if (sourceKind == SourceKind::Standalone || requestedMode == u"create") {
+            out.insert(u"source_complete"_s, true);
+        }
+        return out;
+    }
 
     auto review = std::make_shared<RemoteReview>();
     if (commit) {
-        if (!m_remoteReview || args.value(u"review_id"_s) != m_remoteReview->id) return stale;
+        if (!m_remoteReview) return stale;
+        const QString reqId = args.value(u"review_id"_s).toString();
+        const QString reqToken = args.value(u"review_token"_s).toString();
+        if (reqId.isEmpty() && reqToken.isEmpty()) return stale;
+        if (!reqId.isEmpty() && reqId != m_remoteReview->id) return stale;
+        if (!reqToken.isEmpty() && reqToken != m_remoteReview->reviewToken) return stale;
         if (!m_remoteReview->plan.confirmed(args)) return invalid;
         review = std::exchange(m_remoteReview, {});
     } else {
         const auto extension = args.value(u"extension"_s).toString();
         const auto account = playlistAccount(host, extension);
+        const bool checkQueueRevision = sourceKind == SourceKind::Queue;
+        const bool isCreate = action == u"review" && requestedMode == u"create";
+        const auto &allowedDests = isCreate ? writableRemoteDestinations() : destinations;
         if (!account || args.value(u"connection"_s) != account->connection.id
-            || args.value(u"expected_queue_revision"_s).toInteger(-1) != static_cast<qint64>(revision)
-            || !std::ranges::any_of(destinations, [&](const QJsonValue &row) {
+            || (checkQueueRevision && args.value(u"expected_queue_revision"_s).toInteger(-1) != static_cast<qint64>(revision))
+            || !std::ranges::any_of(allowedDests, [&](const QJsonValue &row) {
                 return row.toObject().value(u"extension"_s) == extension;
             })) return stale;
+        review->sourceKind = sourceKind;
+        review->observedId = observedId;
+        review->corePlaylistId = corePlaylistId;
+        review->legacyPlaylistId = legacyPlaylistId;
+        review->independent = observedIndependent;
         review->account = *account;
         review->queue = session->queueId();
         review->revision = revision;
         review->playlistRevision = session->playlistRevision();
-        review->mode = args.value(u"mode"_s).toString(u"add"_s);
+        review->mode = requestedMode;
         review->playlist = args.value(u"remote_playlist"_s).toString();
         review->includeRecommendations = args.value(u"include_ephemeral"_s).toBool();
+        review->desiredTitle = args.value(u"title"_s).toString();
+        review->desiredDescription = args.value(u"description"_s).toString();
+        review->hasExplicitItems = hasExplicitItems;
+        if (hasExplicitItems) review->explicitItems = args.value(u"items"_s).toArray();
         if (action == u"review") {
-            if (review->mode == u"selected" && (observedId.isEmpty() || review->includeRecommendations
-                || args.value(u"hunk_ids"_s).toArray().isEmpty())) return invalid;
-            if (review->playlist.trimmed().isEmpty() || review->playlist.contains(QChar::Null)
-                || review->playlist.toUtf8().size() > 512 || (!only.isEmpty() && only != review->playlist)) return invalid;
-            if (!observedId.isEmpty()) {
-                if (!args.value(u"hunk_ids"_s).isArray() || args.value(u"diff_token"_s).toString().isEmpty()) return invalid;
-                review->preview = {{u"action"_s, u"preview"_s}, {u"id"_s, observedId},
-                    {u"diff_token"_s, args.value(u"diff_token"_s)}, {u"hunk_ids"_s, args.value(u"hunk_ids"_s)}};
+            if (review->mode == u"create") {
+                if (!review->playlist.trimmed().isEmpty()) return invalid;
+                if (review->desiredTitle.trimmed().isEmpty() || review->desiredTitle.contains(QChar::Null)
+                    || review->desiredDescription.contains(QChar::Null)) return invalid;
+            } else {
+                if (review->mode == u"selected" && (observedId.isEmpty() || observedIndependent
+                    || review->includeRecommendations || args.value(u"hunk_ids"_s).toArray().isEmpty()
+                    || args.value(u"diff_token"_s).toString().isEmpty())) return invalid;
+                if (review->playlist.trimmed().isEmpty() || review->playlist.contains(QChar::Null)
+                    || review->playlist.toUtf8().size() > 512 || (!only.isEmpty() && only != review->playlist)) return invalid;
+            }
+            if (sourceKind == SourceKind::Observed) {
+                const bool hasToken = !args.value(u"diff_token"_s).toString().isEmpty();
+                const bool hasHunks = args.contains(u"hunk_ids"_s);
+                if (hasToken || hasHunks) {
+                    if (!hasToken || !args.value(u"hunk_ids"_s).isArray()) return invalid;
+                    review->preview = {{u"action"_s, u"preview"_s}, {u"id"_s, observedId},
+                        {u"diff_token"_s, args.value(u"diff_token"_s)}, {u"hunk_ids"_s, args.value(u"hunk_ids"_s)}};
+                }
             }
             m_remoteReview.reset();
         }
@@ -910,53 +1050,108 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
     const auto bound = [self, host, review] {
         return self && self->m_core.m_extensions == host && playlistAccount(host, review->account.extension) == review->account;
     };
-    const auto current = [bound, self, session, player, review, store](bool capture) {
-        if (!bound() || self->m_core.m_queueSession != session || self->m_core.m_player != player
-            || session->queueId() != review->queue || player->queueRevision() != review->revision
-            || session->playlistRevision() != review->playlistRevision) return false;
-        QVector<RemotePlaylist::Row> rows;
-        int skipped = 0;
+
+    const auto computeReviewToken = [](const RemoteReview &r) -> QString {
+        QJsonArray items;
+        for (const auto &row : r.rows) items.append(QJsonArray{row.item, row.key});
+        const QJsonArray basis{
+            r.account.extension, r.account.connection.id, r.account.account, r.account.service,
+            r.mode, r.playlist, r.before.revision, r.desiredTitle, r.desiredDescription,
+            items, r.sourceFingerprint,
+        };
+        return QString::fromLatin1(QCryptographicHash::hash(
+            QJsonDocument(basis).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex());
+    };
+
+    const auto resolveSource = [bound, self, host, session, player, review, store](bool capture, std::function<void(bool)> done) {
+        if (!bound() || self->m_core.m_queueSession != session || self->m_core.m_player != player) {
+            done(false);
+            return;
+        }
         const auto &account = review->account;
-        if (!review->preview.isEmpty()) {
-            const auto sameSource = [&](const QJsonObject &source) {
-                return source.value(u"complete"_s).toBool() && source.value(u"id"_s) == review->preview.value(u"id"_s)
-                    && source.value(u"extension"_s) == account.extension && source.value(u"account"_s) == account.account
-                    && source.value(u"service"_s) == account.service && source.value(u"key"_s) == review->playlist;
-            };
-            auto projection = self->handleObservedDiff(review->preview);
-            if (projection.contains(u"error"_s) || projection.value(u"stale"_s).toBool() || !sameSource(projection))
-                return false;
-            if (review->mode == u"selected") {
-                const auto id = review->preview.value(u"id"_s).toString();
-                const auto basis = store.read(id);
-                if (basis.isEmpty() || projection.value(u"diff_token"_s) != review->preview.value(u"diff_token"_s))
-                    return false;
-                // A partial refresh cannot revoke an intact saved basis. The
-                // full independent service read must match every occurrence.
-                projection.remove(u"latest_observation"_s);
-                if (capture) {
-                    if (!sameSource(basis) || basis.value(u"collection_kind"_s) != u"finite"_s
-                        || basis.value(u"latest_observation"_s).toString().isEmpty()) return false;
-                    review->basis = basis;
-                    review->projection = projection;
-                }
-                return basis == review->basis && projection == review->projection;
+        auto finish = [&](QVector<RemotePlaylist::Row> rows, int skipped, const QString &title,
+                          bool complete, const QString &fingerprint) {
+            if (capture) {
+                review->rows = std::move(rows);
+                review->skipped = skipped;
+                review->sourceTitle = title;
+                review->sourceComplete = complete;
+                review->sourceFingerprint = fingerprint;
+                done(true);
+            } else {
+                done(rows == review->rows && skipped == review->skipped
+                     && title == review->sourceTitle && complete == review->sourceComplete
+                     && fingerprint == review->sourceFingerprint);
             }
-            for (const auto &value : projection.value(u"items"_s).toArray()) {
-                const auto row = value.toObject();
-                const auto listing = row.value(u"listing"_s).toObject();
-                const auto source = listing.isEmpty() ? row.value(u"source"_s).toObject() : listing;
-                if (source.value(u"service"_s) != account.service) {
-                    if (!row.value(u"occurrence_key"_s).toString().isEmpty()) return false;
+        };
+
+        if (review->sourceKind == SourceKind::Standalone) {
+            QVector<RemotePlaylist::Row> rows;
+            int skipped = 0;
+            QJsonArray fpBasis{u"standalone"_s};
+            for (const auto &v : review->explicitItems) {
+                if (v.isString()) {
+                    const QString raw = v.toString().trimmed();
+                    if (isExtensionMedia(raw)) {
+                        const auto ref = MediaRef::fromUri(raw);
+                        if (ref && ref->extensionId == account.extension && !ref->item.isEmpty()) {
+                            rows.append({ref->item, {}, ref->item, {}});
+                            fpBasis.append(ref->item);
+                        } else {
+                            ++skipped;
+                        }
+                    } else if (!raw.isEmpty()) {
+                        rows.append({raw, {}, raw, {}});
+                        fpBasis.append(raw);
+                    } else {
+                        ++skipped;
+                    }
+                } else if (v.isObject()) {
+                    const auto obj = v.toObject();
+                    const QString item = obj.value(u"item"_s).toString().trimmed();
+                    const QString path = obj.value(u"path"_s).toString().trimmed();
+                    const QString title = obj.value(u"title"_s).toString();
+                    if (!item.isEmpty()) {
+                        const QString ext = obj.value(u"extension"_s).toString();
+                        const QString svc = obj.value(u"service"_s).toString();
+                        if ((!ext.isEmpty() && ext != account.extension) || (!svc.isEmpty() && svc != account.service)) {
+                            ++skipped;
+                        } else {
+                            rows.append({item, {}, title.isEmpty() ? item : title, {}});
+                            fpBasis.append(item);
+                        }
+                    } else if (isExtensionMedia(path)) {
+                        const auto ref = MediaRef::fromUri(path);
+                        if (ref && ref->extensionId == account.extension && !ref->item.isEmpty()) {
+                            rows.append({ref->item, {}, title.isEmpty() ? ref->item : title, {}});
+                            fpBasis.append(ref->item);
+                        } else {
+                            ++skipped;
+                        }
+                    } else {
+                        ++skipped;
+                    }
+                } else {
                     ++skipped;
-                    continue;
                 }
-                rows.append({source.value(u"key"_s).toString(), row.value(u"occurrence_key"_s).toString(),
-                             row.value(u"title"_s).toString(), {}});
             }
-        } else {
-            const auto routing = self->m_core.m_extensions->serviceRouting();
+            fpBasis.append(skipped);
+            const QString fp = QString::fromLatin1(QCryptographicHash::hash(
+                QJsonDocument(fpBasis).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex());
+            finish(std::move(rows), skipped, {}, true, fp);
+            return;
+        }
+
+        if (review->sourceKind == SourceKind::Queue) {
+            if (session->queueId() != review->queue || player->queueRevision() != review->revision
+                || session->playlistRevision() != review->playlistRevision) {
+                done(false);
+                return;
+            }
+            const auto routing = host->serviceRouting();
             const auto &queue = player->queue();
+            QVector<RemotePlaylist::Row> rows;
+            int skipped = 0;
             for (qsizetype i = 0; i < queue.size(); ++i) {
                 const auto &track = queue[i];
                 const bool generated = session->generatedOccurrenceIds().contains(track.queueOccurrenceId);
@@ -976,14 +1171,216 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
                 }
                 rows.append({ref->item, {}, track.title, {}});
             }
+            const QString fp = u"queue:%1:%2:%3"_s.arg(review->queue).arg(review->revision).arg(review->playlistRevision);
+            finish(std::move(rows), skipped, {}, true, fp);
+            return;
         }
-        if (capture) {
-            review->rows = rows;
-            review->skipped = skipped;
+
+        if (review->sourceKind == SourceKind::Observed) {
+            auto extractObserved = [&](const QJsonObject &source, const QString &tag) -> bool {
+                const bool indep = source.value(u"independent"_s).toBool();
+                const bool comp = source.value(u"complete"_s).toBool();
+                if (source.value(u"id"_s) != review->observedId || source.value(u"collection_kind"_s) != u"finite"_s)
+                    return false;
+                if (!indep) {
+                    if (source.value(u"extension"_s) != account.extension || source.value(u"account"_s) != account.account
+                        || source.value(u"service"_s) != account.service)
+                        return false;
+                    if (review->mode != u"create" && source.value(u"key"_s) != review->playlist) return false;
+                }
+                QVector<RemotePlaylist::Row> rows;
+                int skipped = 0;
+                QJsonArray fpItems;
+                for (const auto &value : source.value(u"items"_s).toArray()) {
+                    const auto row = value.toObject();
+                    const auto listing = row.value(u"listing"_s).toObject();
+                    const auto ref = listing.isEmpty() ? row.value(u"source"_s).toObject() : listing;
+                    const QString rowExt = row.value(u"source_extension"_s).toString();
+                    const QString rowAcct = row.value(u"source_account"_s).toString();
+                    const QString key = ref.value(u"key"_s).toString();
+                    const bool eligible = ref.value(u"service"_s) == account.service && !key.isEmpty()
+                        && (rowExt.isEmpty() || rowExt == account.extension)
+                        && (rowAcct.isEmpty() || rowAcct == account.account);
+                    if (!eligible) {
+                        if (!indep && !row.value(u"occurrence_key"_s).toString().isEmpty()) return false;
+                        ++skipped;
+                        continue;
+                    }
+                    const QString occKey = (indep || review->mode == u"create")
+                        ? QString{} : row.value(u"occurrence_key"_s).toString();
+                    rows.append({key, occKey, row.value(u"title"_s).toString(), {}});
+                    fpItems.append(QJsonArray{key, occKey});
+                }
+                const QString title = source.value(u"title"_s).toString();
+                const QJsonArray fpBasis{tag, review->observedId, source.value(u"revision"_s),
+                                         source.value(u"diff_token"_s), title, comp, indep, fpItems, skipped};
+                const QString fp = QString::fromLatin1(QCryptographicHash::hash(
+                    QJsonDocument(fpBasis).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex());
+                if (capture) review->independent = indep;
+                finish(std::move(rows), skipped, title, comp, fp);
+                return true;
+            };
+
+            if (!review->preview.isEmpty()) {
+                auto projection = self->handleObservedDiff(review->preview);
+                if (projection.contains(u"error"_s) || projection.value(u"stale"_s).toBool()) {
+                    done(false);
+                    return;
+                }
+                if (review->mode == u"selected") {
+                    const auto sameSource = [&](const QJsonObject &source) {
+                        return source.value(u"complete"_s).toBool() && !source.value(u"independent"_s).toBool()
+                            && source.value(u"id"_s) == review->observedId
+                            && source.value(u"extension"_s) == account.extension && source.value(u"account"_s) == account.account
+                            && source.value(u"service"_s) == account.service && source.value(u"key"_s) == review->playlist;
+                    };
+                    const auto basis = store.read(review->observedId);
+                    if (basis.isEmpty() || !sameSource(projection)
+                        || projection.value(u"diff_token"_s) != review->preview.value(u"diff_token"_s)) {
+                        done(false);
+                        return;
+                    }
+                    projection.remove(u"latest_observation"_s);
+                    if (capture) {
+                        if (!sameSource(basis) || basis.value(u"collection_kind"_s) != u"finite"_s
+                            || basis.value(u"latest_observation"_s).toString().isEmpty()) {
+                            done(false);
+                            return;
+                        }
+                        review->basis = basis;
+                        review->projection = projection;
+                        review->sourceTitle = projection.value(u"title"_s).toString();
+                        review->sourceComplete = true;
+                        review->sourceFingerprint = projection.value(u"diff_token"_s).toString();
+                    }
+                    done(basis == review->basis && projection == review->projection);
+                    return;
+                }
+                if (!extractObserved(projection, u"observed-draft"_s)) done(false);
+                return;
+            }
+            const auto saved = store.read(review->observedId);
+            if (saved.isEmpty() || !extractObserved(saved, u"observed-head"_s)) done(false);
+            return;
         }
-        return rows == review->rows && skipped == review->skipped;
+
+        // SourceKind::CorePlaylist
+        auto finishTracks = [self, host, review, capture, done](const Playlist &pl, QVector<Track> tracks) mutable {
+            if (!self || self->m_core.m_extensions != host || playlistAccount(host, review->account.extension) != review->account) {
+                done(false);
+                return;
+            }
+            self->m_core.hydrateExtensionTracks(tracks);
+            const auto routing = host->serviceRouting();
+            const auto &acct = review->account;
+            QVector<RemotePlaylist::Row> rows;
+            int skipped = 0;
+            QJsonArray fpBasis{pl.id, pl.coreId, pl.name};
+            for (const auto &track : tracks) {
+                fpBasis.append(QJsonArray{track.queueOccurrenceId, track.path, track.title,
+                                          track.extensionConnectionId, track.extensionListingId});
+                if (!track.hasServiceSource()) {
+                    ++skipped;
+                    continue;
+                }
+                const auto route = routing->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
+                const auto ref = MediaRef::fromUri(route.uri);
+                if (route.status != ServiceRouteResult::Status::Routed || !ref || ref->extensionId != acct.extension
+                    || route.extensionId != acct.extension || route.service != acct.service
+                    || (!route.connectionId.isEmpty() && route.connectionId != acct.connection.id)) {
+                    ++skipped;
+                    continue;
+                }
+                rows.append({ref->item, {}, track.title, {}});
+            }
+            const QString fp = QString::fromLatin1(QCryptographicHash::hash(
+                QJsonDocument(fpBasis).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex());
+            if (capture) {
+                review->rows = std::move(rows);
+                review->skipped = skipped;
+                review->sourceTitle = pl.name;
+                review->sourceComplete = true;
+                review->sourceFingerprint = fp;
+                done(true);
+            } else {
+                done(rows == review->rows && skipped == review->skipped
+                     && pl.name == review->sourceTitle && fp == review->sourceFingerprint);
+            }
+        };
+
+        if (self->m_core.m_selectedHistory) {
+            const std::optional<QString> targetCore = review->corePlaylistId.isEmpty()
+                ? std::nullopt : std::optional<QString>(review->corePlaylistId);
+            auto *ctx = new QObject(self.data());
+            self->ensureLibraryReader()->corePlaylists(
+                ctx, 1, targetCore, /*includeItems=*/true,
+                [ctx, review, finishTracks = std::move(finishTracks), done](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
+                    ctx->deleteLater();
+                    if (!res.ok() || !res.value) return done(false);
+                    const Playlist *found = nullptr;
+                    for (const Playlist &pl : res.value->playlists) {
+                        if ((!review->corePlaylistId.isEmpty() && pl.coreId == review->corePlaylistId)
+                            || (review->legacyPlaylistId > 0 && pl.id == review->legacyPlaylistId)) {
+                            found = &pl;
+                            break;
+                        }
+                    }
+                    if (!found) return done(false);
+                    QVector<Track> tracks;
+                    const auto items = res.value->items.value(found->id);
+                    tracks.reserve(items.size());
+                    for (const PlaylistItem &it : items) {
+                        Track track = res.value->tracks.value(it.occurrenceId);
+                        if (track.path.isEmpty()) {
+                            track.path = it.trackPath;
+                            track.title = it.titleSnapshot;
+                            track.artistName = it.artistSnapshot;
+                            track.albumTitle = it.albumSnapshot;
+                            track.durationMs = it.durationMs;
+                            if (it.extensionListing) track.extensionListing = it.extensionListing;
+                            if (!it.connectionId.isEmpty()) track.extensionConnectionId = it.connectionId;
+                        }
+                        track.queueOccurrenceId = it.occurrenceId;
+                        tracks.push_back(std::move(track));
+                    }
+                    finishTracks(*found, std::move(tracks));
+                });
+            return;
+        }
+
+        if (!self->m_core.m_playlistDb) {
+            done(false);
+            return;
+        }
+        const Playlist pl = self->m_core.m_playlistDb->playlist(review->legacyPlaylistId);
+        if (pl.id <= 0) {
+            done(false);
+            return;
+        }
+        const QVector<PlaylistItem> items = self->m_core.m_playlistDb->items(review->legacyPlaylistId);
+        QStringList paths;
+        paths.reserve(items.size());
+        for (const PlaylistItem &it : items) paths.push_back(it.trackPath);
+        const QVector<Track> resolved = self->m_core.m_database
+            ? self->m_core.m_database->tracksForPaths(paths) : QVector<Track>{};
+        QVector<Track> tracks;
+        tracks.reserve(items.size());
+        for (qsizetype i = 0; i < items.size(); ++i) {
+            const PlaylistItem &it = items.at(i);
+            Track track = (i < resolved.size() && !resolved.at(i).path.isEmpty()) ? resolved.at(i) : Track{};
+            if (track.path.isEmpty()) {
+                track.path = it.trackPath;
+                track.title = it.titleSnapshot;
+                track.artistName = it.artistSnapshot;
+                track.albumTitle = it.albumSnapshot;
+                track.durationMs = it.durationMs;
+            }
+            track.queueOccurrenceId = QString::number(it.id);
+            tracks.push_back(std::move(track));
+        }
+        finishTracks(pl, std::move(tracks));
     };
-    if (action != u"list" && !current(!commit)) return stale;
+
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
     if (!reply) {
         if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
@@ -992,120 +1389,252 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
     auto send = std::make_shared<IpcServer::Reply>(std::move(reply));
     m_remoteRequest = send;
     const auto &account = review->account;
+
     if (action == u"list") {
         const auto cursor = args.value(u"cursor"_s).toString();
         host->listExtensionPlaylists(account.extension, cursor, [send, bound, only, cursor, stale, review, self]
             (Async::Result<ExtensionPlaylistList> result) {
-                if (!bound() || !self->m_core.m_player || self->m_core.m_player->queueRevision() != review->revision)
+                if (!bound() || (review->sourceKind == SourceKind::Queue
+                    && (!self->m_core.m_player || self->m_core.m_player->queueRevision() != review->revision)))
                     return (*send)(stale);
                 if (!result.ok() || !result.value) return (*send)(makeError(result.error.message, result.error.code));
                 if (!cursor.isEmpty() && result.value->nextCursor == cursor) return (*send)(stale);
                 (*send)({{u"playlists"_s, RemotePlaylist::editableTargets(*result.value, only)},
-                         {u"next_cursor"_s, result.value->nextCursor}});
+                         {u"next_cursor"_s, result.value->nextCursor},
+                         {u"can_create"_s, true}});
             }, account.connection.id);
         return {};
     }
 
-    readRemotePlaylist(host, account, review->playlist,
-        [self, host, review, current, bound, send, stale, commit, store](ExtensionPlaylistDetail full, Async::Error error) {
-            if (!current(false)) return (*send)(stale);
-            if (!error.isEmpty()) return (*send)(makeError(error.message, error.code));
+    resolveSource(!commit, [self, host, review, resolveSource, computeReviewToken, bound, send, stale, commit, store](bool ok) {
+        if (!ok) return (*send)(stale);
+
+        // Upstream playlist creation (`mode: "create"`).
+        if (review->mode == u"create") {
             if (!commit) {
-                review->plan = review->mode == u"selected"
-                    ? RemotePlaylist::planSelected(full, review->basis, review->projection,
-                                                   review->preview.value(u"hunk_ids"_s).toArray())
-                    : RemotePlaylist::plan(full, review->rows, review->mode);
-                if (!review->plan.error.isEmpty()) return (*send)(makeError(review->plan.error, u"unsafe-playlist-edit"_s));
-                if (!review->preview.isEmpty() && (review->mode == u"manual" || review->mode == u"readd")
-                    && review->rows.size() != review->plan.expected.size())
-                    return (*send)(makeError(u"Some upstream entries are outside the selection. Review the full membership before reordering."_s,
-                                             u"unsafe-playlist-edit"_s));
-                auto out = review->plan.preview(full);
-                if (!review->plan.ops.isEmpty()) {
-                    review->id = QUuid::createUuid().toString(QUuid::WithoutBraces);
-                    review->before = std::move(full);
-                    self->m_remoteReview = review;
-                }
+                review->plan = RemotePlaylist::planCreate(review->desiredTitle, review->desiredDescription, review->rows);
+                if (!review->plan.error.isEmpty())
+                    return (*send)(makeError(review->plan.error, u"unsafe-playlist-edit"_s));
+                review->id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                review->reviewToken = computeReviewToken(*review);
+                self->m_remoteReview = review;
+                auto out = review->plan.createPreview(review->skipped);
                 out.insert(u"review_id"_s, review->id);
+                out.insert(u"review_token"_s, review->reviewToken);
                 out.insert(u"queue_revision"_s, static_cast<qint64>(review->revision));
-                out.insert(u"skipped"_s, review->skipped);
+                out.insert(u"queue_bound"_s, review->sourceKind == SourceKind::Queue);
+                out.insert(u"source_fingerprint"_s, review->sourceFingerprint);
                 return (*send)(out);
             }
-            if (!RemotePlaylist::sameSnapshot(review->before, full)) return (*send)(stale);
             const auto &target = review->account;
-            // Pass only dates supplied by this read. The archive distinguishes
-            // new date evidence from dates retained on earlier occurrences.
-            const auto saved = store.preserveRemote(target.extension, target.account, target.connection.generation,
-                                                    target.service, full);
-            const auto recoveryId = saved.value(u"id"_s).toString();
-            const auto recoveryRevision = saved.value(u"revision"_s).toString();
-            if (recoveryId.isEmpty() || recoveryRevision.isEmpty() || !saved.value(u"complete"_s).toBool()
-                || (review->mode == u"selected" && recoveryId != review->basis.value(u"id"_s).toString()))
-                return (*send)(makeError(u"Could not save a full recovery copy. No changes sent."_s, u"recovery-failed"_s));
-            if (review->mode == u"selected") review->basis.insert(u"latest_observation"_s, recoveryRevision);
-            if (!current(false) || host->activeConnectionId(target.extension) != target.connection.id) return (*send)(stale);
-            host->applyExtensionPlaylistDiff(target.extension, review->playlist, full.revision, review->plan.ops,
-                [self, host, review, current, store, bound, send, recoveryId, recoveryRevision](Async::Result<ExtensionPlaylistApplyResult> applied) {
-                    auto uncertain = makeError(u"Could not verify the remote edit. Check the playlist and local recovery copy before reviewing again."_s,
+            if (!bound() || host->activeConnectionId(target.extension) != target.connection.id)
+                return (*send)(stale);
+            host->applyExtensionPlaylistDiff(target.extension, {}, {}, review->plan.ops,
+                [self, host, review, store, bound, send](Async::Result<ExtensionPlaylistApplyResult> applied) {
+                    auto uncertain = makeError(u"Could not verify the created playlist. Check the service before retrying."_s,
                                                u"playlist_edit_uncertain"_s);
-                    uncertain.insert(u"recovery_id"_s, recoveryId);
-                    uncertain.insert(u"recovery_revision"_s, recoveryRevision);
                     if (!bound()) return (*send)(uncertain);
-                    readRemotePlaylist(host, review->account, review->playlist,
-                        [self, review, current, store, bound, send, applied = std::move(applied), uncertain, recoveryId, recoveryRevision]
+                    if (!applied.ok() || !applied.value) {
+                        if (!applied.error.code.isEmpty() && applied.error.code != u"timeout")
+                            return (*send)(makeError(applied.error.message.isEmpty()
+                                ? u"Could not create the playlist on the service."_s : applied.error.message,
+                                applied.error.code));
+                        return (*send)(uncertain);
+                    }
+                    const QString createdId = applied.value->playlistId;
+                    readRemotePlaylist(host, review->account, createdId,
+                        [self, review, store, bound, send, applied = std::move(applied), uncertain, createdId]
                         (ExtensionPlaylistDetail after, Async::Error failure) {
-                            if (!bound() || !failure.isEmpty()) return (*send)(uncertain);
-                            const auto &plan = review->plan;
-                            if (!applied.ok() || !applied.value
-                                || !RemotePlaylist::verified(review->before, plan, *applied.value, after)) {
-                                if (applied.error.code == u"revision_conflict")
-                                    return (*send)(makeError(u"Playlist revision changed. Review again."_s, applied.error.code));
+                            if (!bound() || !failure.isEmpty()
+                                || !RemotePlaylist::verifiedCreate(review->plan, *applied.value, after)) {
                                 auto outcome = uncertain;
-                                outcome.insert(u"revision"_s, after.revision);
-                                if (RemotePlaylist::matchesEffects(review->before, plan, after))
-                                    outcome.insert(u"error"_s, u"The service now shows the requested changes, but acknowledgement failed. Do not resend."_s);
-                                else if (RemotePlaylist::sameSnapshot(review->before, after))
-                                    outcome.insert(u"error"_s, u"The playlist still looks unchanged. Check the service before reviewing again."_s);
-                                else
-                                    outcome.insert(u"error"_s, u"The playlist changed, but differs from the plan. Check the service and local recovery copy."_s);
+                                outcome.insert(u"remote_playlist"_s, createdId);
                                 return (*send)(outcome);
                             }
-                            // The service write has succeeded. A subsequent local failure
-                            // must never invite a second submission of the same operations.
-                            const bool selected = plan.mode == u"selected";
-                            bool reconciled = false;
-                            if (selected && current(false)) {
-                                auto local = review->preview;
-                                local.insert(u"action"_s, u"apply"_s);
-                                const auto savedDraft = self->handleObservedDiff(local);
-                                reconciled = !savedDraft.contains(u"error"_s) && savedDraft.contains(u"diff_token"_s);
-                            }
                             const auto &owner = review->account;
-                            const auto verified = store.preserveRemote(owner.extension, owner.account,
+                            const auto saved = store.preserveRemote(owner.extension, owner.account,
                                 owner.connection.generation, owner.service, after, nullptr, owner.connection.id);
-                            if (!verified.isEmpty()) self->notifyPlaylistsChanged();
-                            const auto summary = verified.isEmpty()
-                                ? u"Verified on the service. Reload to save the service version. Do not resend."_s
-                                : selected && !reconciled
-                                ? u"Verified on the service. The local draft needs review. Do not resend."_s
-                                : plan.switchOnly() ? u"Verified Manual order. Review again to plan moves."_s
-                                : selected ? u"Verified and saved the selected changes locally."_s
-                                : u"Verified the updated playlist on the service."_s;
-                            (*send)({{u"verified"_s, true}, {u"revision"_s, after.revision}, {u"ordering"_s, after.ordering},
-                                {u"remote_playlist"_s, review->playlist}, {u"remote_revision"_s, review->before.revision},
-                                {u"queue_revision"_s, static_cast<qint64>(review->revision)}, {u"review_id"_s, review->id},
-                                {u"extension"_s, review->account.extension}, {u"connection"_s, review->account.connection.id},
-                                {u"generation"_s, review->account.connection.generation}, {u"service"_s, review->account.service},
+                            if (!saved.isEmpty()) self->notifyPlaylistsChanged();
+                            const auto summary = saved.isEmpty()
+                                ? u"Created and verified on the service. Reload to save the service version."_s
+                                : u"Created playlist on the service and saved it locally."_s;
+                            (*send)({{u"verified"_s, true}, {u"create"_s, true}, {u"created"_s, true},
+                                {u"mode"_s, u"create"_s}, {u"revision"_s, after.revision}, {u"ordering"_s, after.ordering},
+                                {u"remote_playlist"_s, after.playlistId}, {u"playlist_id"_s, after.playlistId},
+                                {u"title"_s, after.title}, {u"description"_s, review->plan.description},
+                                {u"queue_revision"_s, static_cast<qint64>(review->revision)},
+                                {u"review_id"_s, review->id}, {u"review_token"_s, review->reviewToken},
+                                {u"extension"_s, owner.extension}, {u"connection"_s, owner.connection.id},
+                                {u"generation"_s, owner.connection.generation}, {u"service"_s, owner.service},
                                 {u"complete"_s, true}, {u"count"_s, after.items.size()},
-                                {u"added"_s, plan.added}, {u"moved"_s, plan.moved}, {u"readded"_s, plan.readded},
-                                {u"removed"_s, plan.removed}, {u"title"_s, after.title},
-                                {u"recovery_id"_s, recoveryId}, {u"recovery_revision"_s, recoveryRevision},
-                                {u"replan_required"_s, plan.switchOnly()},
-                                {u"verified_observation"_s, verified.value(u"revision"_s)},
-                                {u"draft_reconciled"_s, reconciled}, {u"summary"_s, summary}});
+                                {u"added"_s, review->plan.added}, {u"add_count"_s, review->plan.added},
+                                {u"moved"_s, 0}, {u"readded"_s, 0}, {u"removed"_s, 0},
+                                {u"skipped"_s, review->skipped}, {u"skipped_count"_s, review->skipped},
+                                {u"observed_id"_s, saved.value(u"id"_s)},
+                                {u"verified_observation"_s, saved.value(u"revision"_s)},
+                                {u"summary"_s, summary}});
                         });
-                }, target.connection.id, review->plan.readded > 0);
-        });
+                }, target.connection.id, false);
+            return;
+        }
+
+        readRemotePlaylist(host, review->account, review->playlist,
+            [self, host, review, resolveSource, computeReviewToken, bound, send, stale, commit, store]
+            (ExtensionPlaylistDetail full, Async::Error error) {
+                resolveSource(false, [self, host, review, resolveSource, computeReviewToken, bound, send, stale, commit, store,
+                                      full = std::move(full), error = std::move(error)](bool stillValid) mutable {
+                    if (!stillValid) return (*send)(stale);
+                    if (!error.isEmpty()) return (*send)(makeError(error.message, error.code));
+                    if (!commit) {
+                        if (review->mode == u"selected") {
+                            review->plan = RemotePlaylist::planSelected(full, review->basis, review->projection,
+                                                                        review->preview.value(u"hunk_ids"_s).toArray());
+                        } else if (review->mode == u"sync") {
+                            const QString desiredTitle = !review->desiredTitle.trimmed().isEmpty()
+                                ? review->desiredTitle.trimmed() : review->sourceTitle;
+                            review->plan = RemotePlaylist::planSync(full, review->rows, desiredTitle, review->sourceComplete);
+                        } else {
+                            review->plan = RemotePlaylist::plan(full, review->rows, review->mode);
+                            if (review->mode == u"add" && !review->sourceComplete)
+                                review->plan.partialSource = true;
+                        }
+                        if (!review->plan.error.isEmpty())
+                            return (*send)(makeError(review->plan.error, u"unsafe-playlist-edit"_s));
+                        if (review->sourceKind == SourceKind::Observed
+                            && (review->mode == u"manual" || review->mode == u"readd")
+                            && (!review->sourceComplete || review->rows.size() != review->plan.expected.size()))
+                            return (*send)(makeError(u"Some upstream entries are outside the selection. Review the full membership before reordering."_s,
+                                                     u"unsafe-playlist-edit"_s));
+                        auto out = review->plan.preview(full);
+                        if (!review->plan.ops.isEmpty()) {
+                            review->id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                            review->before = std::move(full);
+                            review->reviewToken = computeReviewToken(*review);
+                            self->m_remoteReview = review;
+                        }
+                        out.insert(u"review_id"_s, review->id);
+                        out.insert(u"review_token"_s, review->reviewToken);
+                        out.insert(u"queue_revision"_s, static_cast<qint64>(review->revision));
+                        out.insert(u"queue_bound"_s, review->sourceKind == SourceKind::Queue);
+                        out.insert(u"source_fingerprint"_s, review->sourceFingerprint);
+                        out.insert(u"skipped"_s, review->skipped);
+                        out.insert(u"skipped_count"_s, review->skipped);
+                        return (*send)(out);
+                    }
+                    if (!RemotePlaylist::sameSnapshot(review->before, full)) return (*send)(stale);
+                    const auto &target = review->account;
+                    const auto saved = store.preserveRemote(target.extension, target.account, target.connection.generation,
+                                                            target.service, full);
+                    const auto recoveryId = saved.value(u"id"_s).toString();
+                    const auto recoveryRevision = saved.value(u"revision"_s).toString();
+                    if (recoveryId.isEmpty() || recoveryRevision.isEmpty() || !saved.value(u"complete"_s).toBool()
+                        || (review->mode == u"selected" && recoveryId != review->basis.value(u"id"_s).toString()))
+                        return (*send)(makeError(u"Could not save a full recovery copy. No changes sent."_s, u"recovery-failed"_s));
+                    if (review->mode == u"selected") review->basis.insert(u"latest_observation"_s, recoveryRevision);
+                    if (!bound() || host->activeConnectionId(target.extension) != target.connection.id)
+                        return (*send)(stale);
+                    host->applyExtensionPlaylistDiff(target.extension, review->playlist, full.revision, review->plan.ops,
+                        [self, host, review, resolveSource, store, bound, send, recoveryId, recoveryRevision]
+                        (Async::Result<ExtensionPlaylistApplyResult> applied) {
+                            auto uncertain = makeError(u"Could not verify the remote edit. Check the playlist and local recovery copy before reviewing again."_s,
+                                                       u"playlist_edit_uncertain"_s);
+                            uncertain.insert(u"recovery_id"_s, recoveryId);
+                            uncertain.insert(u"recovery_revision"_s, recoveryRevision);
+                            if (!bound()) return (*send)(uncertain);
+                            readRemotePlaylist(host, review->account, review->playlist,
+                                [self, review, resolveSource, store, bound, send, applied = std::move(applied),
+                                 uncertain, recoveryId, recoveryRevision]
+                                (ExtensionPlaylistDetail after, Async::Error failure) {
+                                    if (!bound() || !failure.isEmpty()) return (*send)(uncertain);
+                                    const auto &plan = review->plan;
+                                    if (!applied.ok() || !applied.value
+                                        || !RemotePlaylist::verified(review->before, plan, *applied.value, after)) {
+                                        if (applied.error.code == u"revision_conflict")
+                                            return (*send)(makeError(u"Playlist revision changed. Review again."_s, applied.error.code));
+                                        auto outcome = uncertain;
+                                        outcome.insert(u"revision"_s, after.revision);
+                                        if (RemotePlaylist::matchesEffects(review->before, plan, after))
+                                            outcome.insert(u"error"_s, u"The service now shows the requested changes, but acknowledgement failed. Do not resend."_s);
+                                        else if (RemotePlaylist::sameSnapshot(review->before, after))
+                                            outcome.insert(u"error"_s, u"The playlist still looks unchanged. Check the service before reviewing again."_s);
+                                        else
+                                            outcome.insert(u"error"_s, u"The playlist changed, but differs from the plan. Check the service and local recovery copy."_s);
+                                        return (*send)(outcome);
+                                    }
+                                    auto finishReply = [self, review, store, send, after = std::move(after),
+                                                        recoveryId, recoveryRevision](bool canReconcile) mutable {
+                                        const auto &appliedPlan = review->plan;
+                                        const bool selected = appliedPlan.mode == u"selected";
+                                        const bool sync = appliedPlan.mode == u"sync";
+                                        bool reconciled = false;
+                                        if (selected && canReconcile) {
+                                            auto local = review->preview;
+                                            local.insert(u"action"_s, u"apply"_s);
+                                            const auto savedDraft = self->handleObservedDiff(local);
+                                            reconciled = !savedDraft.contains(u"error"_s) && savedDraft.contains(u"diff_token"_s);
+                                        }
+                                        const auto &owner = review->account;
+                                        const auto verified = store.preserveRemote(owner.extension, owner.account,
+                                            owner.connection.generation, owner.service, after, nullptr, owner.connection.id);
+                                        if (sync && canReconcile && review->sourceKind == SourceKind::Observed
+                                            && !review->independent && review->skipped == 0 && review->sourceComplete
+                                            && !verified.isEmpty() && verified.value(u"id"_s).toString() == review->observedId) {
+                                            const auto verifiedRev = verified.value(u"revision"_s).toString();
+                                            if (!review->preview.isEmpty()
+                                                && !review->preview.value(u"hunk_ids"_s).toArray().isEmpty()) {
+                                                auto local = review->preview;
+                                                local.insert(u"action"_s, u"apply"_s);
+                                                (void)self->handleObservedDiff(local);
+                                            }
+                                            if (!verifiedRev.isEmpty()) {
+                                                const auto fresh = self->handleObservedDiff({{u"id"_s, review->observedId}});
+                                                if (!fresh.contains(u"error"_s)
+                                                    && fresh.value(u"follow_observation"_s).toString() == verifiedRev) {
+                                                    const auto followed = self->handleObservedDiff({
+                                                        {u"action"_s, u"follow"_s},
+                                                        {u"id"_s, review->observedId},
+                                                        {u"diff_token"_s, fresh.value(u"diff_token"_s)},
+                                                        {u"observation"_s, verifiedRev},
+                                                    });
+                                                    if (!followed.contains(u"error"_s)) reconciled = true;
+                                                }
+                                            }
+                                        }
+                                        if (!verified.isEmpty()) self->notifyPlaylistsChanged();
+                                        const auto summary = verified.isEmpty()
+                                            ? u"Verified on the service. Reload to save the service version. Do not resend."_s
+                                            : selected && !reconciled
+                                            ? u"Verified on the service. The local draft needs review. Do not resend."_s
+                                            : appliedPlan.switchOnly() ? u"Verified Manual order. Review again to plan moves."_s
+                                            : selected ? u"Verified and saved the selected changes locally."_s
+                                            : sync ? u"Verified and synced playlist changes on the service."_s
+                                            : u"Verified the updated playlist on the service."_s;
+                                        (*send)({{u"verified"_s, true}, {u"revision"_s, after.revision}, {u"ordering"_s, after.ordering},
+                                            {u"remote_playlist"_s, review->playlist}, {u"remote_revision"_s, review->before.revision},
+                                            {u"queue_revision"_s, static_cast<qint64>(review->revision)}, {u"review_id"_s, review->id},
+                                            {u"review_token"_s, review->reviewToken},
+                                            {u"extension"_s, review->account.extension}, {u"connection"_s, review->account.connection.id},
+                                            {u"generation"_s, review->account.connection.generation}, {u"service"_s, review->account.service},
+                                            {u"complete"_s, true}, {u"count"_s, after.items.size()},
+                                            {u"added"_s, appliedPlan.added}, {u"moved"_s, appliedPlan.moved},
+                                            {u"readded"_s, appliedPlan.readded}, {u"removed"_s, appliedPlan.removed},
+                                            {u"title"_s, after.title},
+                                            {u"recovery_id"_s, recoveryId}, {u"recovery_revision"_s, recoveryRevision},
+                                            {u"replan_required"_s, appliedPlan.switchOnly()},
+                                            {u"verified_observation"_s, verified.value(u"revision"_s)},
+                                            {u"draft_reconciled"_s, reconciled}, {u"summary"_s, summary}});
+                                    };
+                                    if (plan.mode == u"selected" || (plan.mode == u"sync"
+                                        && review->sourceKind == SourceKind::Observed && !review->independent)) {
+                                        resolveSource(false, std::move(finishReply));
+                                    } else {
+                                        finishReply(false);
+                                    }
+                                });
+                        }, target.connection.id, review->plan.readded > 0);
+                });
+            });
+    });
     return {};
 }
 

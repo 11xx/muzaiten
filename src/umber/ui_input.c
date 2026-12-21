@@ -101,6 +101,8 @@ typedef enum mzt_ctx_action {
     CTX_PL_PLAY_NEXT,
     CTX_PL_ADD_QUEUE,
     CTX_PL_NEW,
+    CTX_PL_REMOTE_PUSH,
+    CTX_PL_REMOTE_CREATE,
     CTX_PL_RENAME,
     CTX_PL_DELETE,
     CTX_PL_RESTORE_SNAP,
@@ -4643,6 +4645,11 @@ static void open_playlist_ctx_menu(mzt_ui *ui, float mx, float my, bool is_snap,
         playlist_workflow_item(ui, "Remove missing tracks", NULL, MZT_ACT_PL_REMOVE_MISSING);
         playlist_workflow_item(ui, "Remove duplicates", "Ctrl+U", MZT_ACT_PL_DEDUPE);
         mzt_ctx_menu_add_sep(ui);
+        if (mzt_has_writable_playlist_extension(st)) {
+            mzt_ctx_menu_add_item(ui, "Review upstream...", NULL, CTX_PL_REMOTE_PUSH, pl_idx, NULL);
+            mzt_ctx_menu_add_item(ui, "New service playlist...", NULL, CTX_PL_REMOTE_CREATE, 0, NULL);
+            mzt_ctx_menu_add_sep(ui);
+        }
         mzt_ctx_menu_add_item(ui, "New Playlist...", NULL, CTX_PL_NEW, pl_idx, NULL);
         mzt_ctx_menu_add_item(ui, "Rename", "F2", CTX_PL_RENAME, pl_idx, NULL);
         mzt_ctx_menu_add_item(ui, "Delete", "Del", CTX_PL_DELETE, pl_idx, NULL);
@@ -5705,6 +5712,15 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
                                "Playlist name", "Playlist name",
                                "Create", "", false, 0, NULL, win);
         return true;
+    case CTX_PL_REMOTE_PUSH:
+        if (ipc != NULL && st != NULL && t_pl >= 0 && (size_t)t_pl < st->playlist_count) {
+            const mzt_playlist_info *pl = &st->playlists[t_pl];
+            mzt_dialogs_open_remote_push_playlist(ui, pl->id, pl->core_id, pl->name, ipc, win);
+        }
+        return true;
+    case CTX_PL_REMOTE_CREATE:
+        if (ipc != NULL) mzt_dialogs_open_remote_create(ui, ipc, win);
+        return true;
     case CTX_PL_RENAME:
         if (st != NULL && t_pl >= 0 && (size_t)t_pl < st->playlist_count) {
             open_text_prompt_modal(ui, MZT_PROMPT_RENAME_PLAYLIST, "Rename playlist",
@@ -6670,6 +6686,23 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
         open_text_prompt_modal(ui, MZT_PROMPT_NEW_PLAYLIST, "New playlist",
                                "Playlist name", "Playlist name",
                                "Create", "", false, 0, NULL, win);
+        break;
+    case MZT_ACT_PL_REMOTE_CREATE:
+        if (ipc != NULL) mzt_dialogs_open_remote_create(ui, ipc, win);
+        break;
+    case MZT_ACT_PL_REMOTE_PUSH:
+        if (ipc != NULL && st != NULL) {
+            if (ui->view == MZT_VIEW_PLAYLISTS && ui->observed.id[0] != '\0') {
+                mzt_dialogs_open_observed_edit(ui, ui->observed.id, ipc, win);
+            } else {
+                const mzt_playlist_info *pl = active_playlist(ui, st);
+                if (pl != NULL) {
+                    mzt_dialogs_open_remote_push_playlist(ui, pl->id, pl->core_id, pl->name, ipc, win);
+                } else {
+                    mzt_ui_set_notice(ui, "Select a playlist first");
+                }
+            }
+        }
         break;
     case MZT_ACT_PL_IMPORT:
         mzt_dialogs_open(ui, MZT_DLG_PLAYLIST_IMPORT, ipc, win);
@@ -12027,6 +12060,18 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         /* Playlists toolbar actions (strictly guarded by MZT_VIEW_PLAYLISTS) */
         if (ui->view == MZT_VIEW_PLAYLISTS && hit_id >= ID_OBS_PLAY && hit_id <= ID_OBS_RECOVER) {
             mzt_observed_action(ui, ipc, win, hit_id);
+            return true;
+        }
+        if (ui->view == MZT_VIEW_PLAYLISTS && hit_id == ID_PL_REMOTE_REVIEW) {
+            if (ipc != NULL && st != NULL && !ui->selected_is_snapshot &&
+                ui->selected_playlist >= 0 && (size_t)ui->selected_playlist < st->playlist_count) {
+                const mzt_playlist_info *pl = &st->playlists[ui->selected_playlist];
+                mzt_dialogs_open_remote_push_playlist(ui, pl->id, pl->core_id, pl->name, ipc, win);
+            }
+            return true;
+        }
+        if (ui->view == MZT_VIEW_PLAYLISTS && hit_id == ID_PL_REMOTE_CREATE) {
+            if (ipc != NULL) mzt_dialogs_open_remote_create(ui, ipc, win);
             return true;
         }
         if (ui->view == MZT_VIEW_PLAYLISTS && hit_id >= ID_PL_BTN_BASE && hit_id < ID_PL_BTN_BASE + 4U) {

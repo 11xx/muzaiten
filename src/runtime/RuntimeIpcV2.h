@@ -512,6 +512,7 @@ private:
     QJsonObject handleQueuePlaylistDiff(const QJsonObject &args, const QString &actor = {}, bool edit = false);
     QJsonObject handleObservedDiff(const QJsonObject &args, const QString &actor = {});
     QJsonArray queueRemoteDestinations(const QVector<Track> &tracks) const;
+    QJsonArray writableRemoteDestinations() const;
     struct RemoteReview;
     std::shared_ptr<RemoteReview> m_remoteReview;
     std::weak_ptr<void> m_remoteRequest;

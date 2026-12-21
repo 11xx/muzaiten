@@ -7139,8 +7139,11 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     } else {
         /* Queue, Playlists, Files standard full-width table views */
         if (saved_view) observed_toolbar(ui, ipc, n_cp);
+        bool pl_remote_tb = (ui->view == MZT_VIEW_PLAYLISTS && !saved_view &&
+                             mzt_has_writable_playlist_extension(ipc));
         bool show_tb = (ui->view == MZT_VIEW_FILES) ||
-                       (ui->view == MZT_VIEW_QUEUE && ui->queue_synced_banner);
+                       (ui->view == MZT_VIEW_QUEUE && ui->queue_synced_banner) ||
+                       pl_remote_tb;
         if (show_tb) {
             gishur_decl tb = gishur_decl_default(gishur_id_make(ID_VIEW_TOOLBAR), n_cp);
             tb.axis = GISHUR_AXIS_HORIZONTAL;
@@ -7151,7 +7154,24 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             tb.gap = 8.0f;
             gishur_node_idx n_tb = mzt_push_node(ui->gctx, &tb);
 
-            if (ui->view == MZT_VIEW_FILES) {
+            if (pl_remote_tb) {
+                gishur_decl sum = gishur_decl_default(gishur_id_make(ID_TOOLBAR_SUMMARY), n_tb);
+                sum.width = gishur_size_grow(100.0f, 0.0f); sum.height = gishur_size_fixed(22.0f);
+                mzt_push_node(ui->gctx, &sum);
+
+                if (!ui->selected_is_snapshot && ui->selected_playlist >= 0 &&
+                    (size_t)ui->selected_playlist < ipc->playlist_count) {
+                    gishur_decl rev = gishur_decl_default(gishur_id_make(ID_PL_REMOTE_REVIEW), n_tb);
+                    rev.width = gishur_size_fixed(mzt_measure_text_w(ui, "Review upstream...", STYLE_SMALL_BOLD) + 24.0f);
+                    rev.height = gishur_size_fixed(24.0f);
+                    mzt_push_node(ui->gctx, &rev);
+                }
+
+                gishur_decl cr = gishur_decl_default(gishur_id_make(ID_PL_REMOTE_CREATE), n_tb);
+                cr.width = gishur_size_fixed(mzt_measure_text_w(ui, "New service playlist...", STYLE_SMALL_BOLD) + 24.0f);
+                cr.height = gishur_size_fixed(24.0f);
+                mzt_push_node(ui->gctx, &cr);
+            } else if (ui->view == MZT_VIEW_FILES) {
                 /* Qt-HEAD FileExplorerView top bar: [Mode title] [Up] [Path] */
                 gishur_decl mlib = gishur_decl_default(gishur_id_make(ID_FILES_MODE_LIB), n_tb);
                 mlib.width = gishur_size_fixed(142.0f); mlib.height = gishur_size_fixed(24.0f);
@@ -9570,11 +9590,29 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                        allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
             }
         }
-        if ((ui->view == MZT_VIEW_FILES || ui->view == MZT_VIEW_QUEUE) &&
+        if ((ui->view == MZT_VIEW_FILES || ui->view == MZT_VIEW_QUEUE ||
+             (ui->view == MZT_VIEW_PLAYLISTS && !saved_view && mzt_has_writable_playlist_extension(ipc))) &&
             mzt_find_box_ui(ui, &gf, ID_VIEW_TOOLBAR, &b)) {
             mzt_emit_fill(ui, ID_VIEW_TOOLBAR, &b, 0.0f, th->window_base, 0U);
             mzt_emit_fill_xywh(ui, ID_VIEW_TOOLBAR, b.x, b.y + b.height - 1.0f, b.width, 1.0f, 0.0f, th->hairline_dark, 0U);
-            if (ui->view == MZT_VIEW_FILES) {
+            if (ui->view == MZT_VIEW_PLAYLISTS) {
+                if (mzt_find_box_ui(ui, &gf, ID_TOOLBAR_SUMMARY, &b)) {
+                    const char *pl_name = (!ui->selected_is_snapshot && ui->selected_playlist >= 0 &&
+                        (size_t)ui->selected_playlist < ipc->playlist_count &&
+                        ipc->playlists[ui->selected_playlist].name[0] != '\0')
+                        ? ipc->playlists[ui->selected_playlist].name : "Playlists";
+                    mzt_emit_text(ui, ID_TOOLBAR_SUMMARY, &b, pl_name,
+                                  STYLE_SMALL_BOLD, th->text_primary, false, false, 0U);
+                }
+                if (mzt_find_box_ui(ui, &gf, ID_PL_REMOTE_REVIEW, &b)) {
+                    mzt_emit_kv_button(ui, ID_PL_REMOTE_REVIEW, &b, "Review upstream...", false, false,
+                                       allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+                }
+                if (mzt_find_box_ui(ui, &gf, ID_PL_REMOTE_CREATE, &b)) {
+                    mzt_emit_kv_button(ui, ID_PL_REMOTE_CREATE, &b, "New service playlist...", false, false,
+                                       allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+                }
+            } else if (ui->view == MZT_VIEW_FILES) {
                 if (mzt_find_box_ui(ui, &gf, ID_FILES_MODE_LIB, &b)) {
                     bool hov = allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
                     if (hov) mzt_emit_fill(ui, ID_FILES_MODE_LIB, &b, 4.0f, th->btn_hover, 0U);

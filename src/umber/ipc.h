@@ -1840,9 +1840,12 @@ typedef struct mzt_playlist_edit_request {
     const mzt_json *hunks;
     const bool *selected;
     int index, to;
+    int64_t playlist_id;
+    const char *core_playlist_id;
     const char *extension, *connection, *target, *mode, *cursor, *review_id;
+    const char *title, *description;
     uint64_t queue_revision;
-    bool remote, include_ephemeral, confirm_readd;
+    bool remote, include_ephemeral, confirm_readd, standalone;
 } mzt_playlist_edit_request;
 
 bool mzt_ipc_playlist_edit(mzt_ipc *c, const mzt_playlist_edit_request *request);

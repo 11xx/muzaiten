@@ -103,6 +103,8 @@ static const mzt_menu_entry MENU_PLAYLISTS_ITEMS[] = {
     {"Show playlists", NULL, false, false, false, MZT_ACT_PL_SHOW},
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
     {"New playlist...", NULL, false, false, false, MZT_ACT_PL_NEW},
+    {"New service playlist...", NULL, false, false, false, MZT_ACT_PL_REMOTE_CREATE},
+    {"Review upstream...", NULL, false, false, false, MZT_ACT_PL_REMOTE_PUSH},
     {"Add song...", NULL, false, false, false, MZT_ACT_PL_ADD_SONG},
     {"Import playlist...", NULL, false, false, false, MZT_ACT_PL_IMPORT},
     {"Import portable data...", NULL, false, false, false, MZT_ACT_PL_IMPORT_PORTABLE},
@@ -4644,6 +4646,38 @@ void mzt_ensure_queue_slice_coverage(mzt_ui *ui, mzt_ipc *ipc) {
     }
 }
 
+bool mzt_has_writable_playlist_extension(const mzt_ipc_state *st) {
+    if (st == NULL || st->conn != MZT_CONN_CONNECTED) return false;
+    for (size_t i = 0U; i < st->extension_count; ++i) {
+        const mzt_ext_info *ext = &st->extensions[i];
+        if (!ext->enabled || (ext->has_can_invoke_actions && !ext->can_invoke_actions)) continue;
+        bool has_write = false;
+        for (int g = 0; g < ext->granted_count; ++g) {
+            if (strcmp(ext->granted[g], "playlists.write") == 0) { has_write = true; break; }
+        }
+        if (!has_write) continue;
+        const char *active_conn = NULL;
+        for (int c = 0; c < ext->connection_count; ++c) {
+            if (ext->connections[c].connected && !ext->connections[c].retired &&
+                ext->connections[c].generation > 0) {
+                active_conn = ext->connections[c].connection;
+                break;
+            }
+        }
+        if (active_conn == NULL && !ext->connected) continue;
+        bool ready = true;
+        for (size_t r = 0U; r < ext->readiness_count; ++r) {
+            const mzt_ext_readiness *rd = &ext->readiness[r];
+            if (strcmp(rd->capability, "playlists.write") != 0) continue;
+            if (rd->connection[0] != '\0' && active_conn != NULL &&
+                strcmp(rd->connection, active_conn) != 0) continue;
+            if (strcmp(rd->state, "ready") != 0) { ready = false; break; }
+        }
+        if (ready) return true;
+    }
+    return false;
+}
+
 const mzt_ext_info *mzt_pick_browsable_ext(const mzt_ipc_state *st) {
     if (st == NULL || st->extension_count == 0U) return NULL;
     if (st->ext_active_id[0] != '\0') {
@@ -4741,6 +4775,12 @@ bool mzt_menu_action_enabled(const mzt_ui *ui, const mzt_ipc_state *ipc, mzt_men
         const mzt_playlist_info *pl = selected_regular_playlist(ui, ipc);
         return pl != NULL && selected_regular_playlist_track_count(ipc, pl) >= 2;
     }
+    case MZT_ACT_PL_REMOTE_CREATE:
+        return mzt_has_writable_playlist_extension(ipc);
+    case MZT_ACT_PL_REMOTE_PUSH:
+        return mzt_has_writable_playlist_extension(ipc) &&
+               (selected_regular_playlist(ui, ipc) != NULL ||
+                (ui->view == MZT_VIEW_PLAYLISTS && ui->observed.id[0] != '\0'));
     case MZT_ACT_PL_ADD_SONG:
     case MZT_ACT_PL_COMMENT:
     case MZT_ACT_PL_UNDO:
@@ -10301,6 +10341,8 @@ size_t mzt_ui_node_label(uint64_t id, char *out, size_t cap) {
     case ID_FILES_MODE_SYS:  s = "files.mode_system"; break;
     case ID_FILES_ROOT_BTN:  s = "files.root_selector"; break;
     case ID_PL_SB_VIEWPORT:  s = "playlists.sidebar_viewport"; break;
+    case ID_PL_REMOTE_REVIEW: s = "playlists.remote_review"; break;
+    case ID_PL_REMOTE_CREATE: s = "playlists.remote_create"; break;
     case ID_OBS_PLAY: s = "playlists.play"; break;
     case ID_OBS_EXPORT: s = "playlists.export_mzt"; break;
     case ID_OBS_OPEN: s = "playlists.open_online"; break;

@@ -8,14 +8,17 @@ enum edit_operation {
     EDIT_CHECK, EDIT_RECOMMEND, EDIT_SHOW, EDIT_READ, EDIT_APPLY, EDIT_REVERT,
     EDIT_FORK, EDIT_RENAME, EDIT_UNDO, EDIT_RESUME, EDIT_DISCARD, EDIT_UNLINK,
     EDIT_UP, EDIT_DOWN, EDIT_REMOVE, EDIT_ADD, EDIT_REMOTE, EDIT_ACCOUNT, EDIT_TARGET,
-    EDIT_NEXT, EDIT_MODE, EDIT_CONFIRM, EDIT_READD, EDIT_BACK, EDIT_GENERATED, EDIT_SELECTED
+    EDIT_NEXT, EDIT_MODE, EDIT_CONFIRM, EDIT_READD, EDIT_BACK, EDIT_GENERATED, EDIT_SELECTED,
+    EDIT_SYNC, EDIT_CREATE
 };
 
 typedef struct mzt_playlist_editor {
     edit_page page;
-    char *id, *extension, *connection, *account, *target;
+    char *id, *core_playlist_id, *source_title, *extension, *connection, *account, *target;
+    int64_t playlist_id;
     const char *mode, *action;
     bool queue, recommendations, *selected;
+    bool standalone, create_only, queue_bound, source_complete, source_independent, create_prefilled;
     size_t count;
     uint64_t generation, local_serial, remote_serial, shown, queue_revision, slice_revision;
     double resume_scroll;
@@ -27,6 +30,8 @@ static void edit_destroy(mzt_dialog_state *d) {
     mzt_playlist_editor *e = d->editor;
     if (!e) return;
     free(e->id);
+    free(e->core_playlist_id);
+    free(e->source_title);
     free(e->extension);
     free(e->connection);
     free(e->account);
@@ -84,8 +89,12 @@ static void edit_read(mzt_ui *ui) {
 }
 
 static void edit_destinations(mzt_ui *ui) {
+    mzt_playlist_editor *e = ui->dlg.editor;
+    e->create_prefilled = false;
     edit_request(ui, EDIT_ACCOUNTS, (mzt_playlist_edit_request){
-        .remote=true, .action="destinations", .id=ui->dlg.editor->id});
+        .remote=true, .action="destinations", .id=e->id,
+        .playlist_id=e->playlist_id, .core_playlist_id=e->core_playlist_id,
+        .standalone=e->standalone});
 }
 
 static mzt_playlist_editor *edit_open(mzt_ui *ui, mzt_dialog_id kind, mzt_ipc *ipc, SDL_Window *win) {
@@ -95,6 +104,7 @@ static mzt_playlist_editor *edit_open(mzt_ui *ui, mzt_dialog_id kind, mzt_ipc *i
     if (!e) return NULL;
     ui->dlg.editor = e;
     e->generation = mzt_ipc_get_state(ipc)->connection_generation;
+    e->source_complete = true;
     return e;
 }
 
@@ -114,6 +124,30 @@ void mzt_dialogs_open_observed_edit(mzt_ui *ui, const char *id, mzt_ipc *ipc, SD
 void mzt_dialogs_open_remote_push(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
     mzt_playlist_editor *e = edit_open(ui, MZT_DLG_REMOTE_PUSH, ipc, win);
     if (!e) return;
+    e->queue_bound = true;
+    edit_destinations(ui);
+}
+
+void mzt_dialogs_open_remote_push_playlist(mzt_ui *ui, int64_t playlist_id, const char *core_id,
+                                           const char *name, mzt_ipc *ipc, SDL_Window *win) {
+    if (!ipc || (playlist_id <= 0 && (!core_id || !*core_id))) return;
+    mzt_playlist_editor *e = edit_open(ui, MZT_DLG_REMOTE_PUSH, ipc, win);
+    if (!e) return;
+    e->playlist_id = playlist_id;
+    if (core_id && *core_id) e->core_playlist_id = strdup(core_id);
+    if (name && *name) e->source_title = strdup(name);
+    e->source_complete = true;
+    e->queue_bound = false;
+    edit_destinations(ui);
+}
+
+void mzt_dialogs_open_remote_create(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
+    mzt_playlist_editor *e = edit_open(ui, MZT_DLG_REMOTE_PUSH, ipc, win);
+    if (!e) return;
+    e->standalone = true;
+    e->create_only = true;
+    e->source_complete = true;
+    e->queue_bound = false;
     edit_destinations(ui);
 }
 
@@ -135,7 +169,28 @@ static bool edit_prepare(mzt_ui *ui, const mzt_json *data) {
         free(e->selected);
         e->selected = selected;
         e->count = count;
+        e->source_complete = edit_flag(data, "complete");
+        e->source_independent = edit_flag(data, "independent");
+        const char *title = workflow_text(data, "title");
+        if (*title) {
+            free(e->source_title);
+            e->source_title = strdup(title);
+        }
         d->scroll_y = e->resume_scroll;
+    } else if (e->page == EDIT_ACCOUNTS) {
+        if (mzt_json_get(data, "queue_bound")) e->queue_bound = edit_flag(data, "queue_bound");
+        else e->queue_bound = !e->id && !e->core_playlist_id && !e->playlist_id && !e->standalone;
+        if (mzt_json_get(data, "source_complete")) e->source_complete = edit_flag(data, "source_complete");
+        else if (!e->id) e->source_complete = true;
+        if (mzt_json_get(data, "source_independent")) e->source_independent = edit_flag(data, "source_independent");
+        const char *stitle = workflow_text(data, "source_title");
+        if (*stitle && (!e->source_title || !*e->source_title)) {
+            free(e->source_title);
+            e->source_title = strdup(stitle);
+        }
+    } else if (e->page == EDIT_TARGETS && !e->create_prefilled) {
+        (void)p6_text_input_set_text(&d->inputs[0], e->source_title ? e->source_title : "");
+        e->create_prefilled = true;
     }
     e->settled = true;
     return true;
@@ -158,11 +213,24 @@ static bool edit_selected_changes(const mzt_playlist_editor *e, const mzt_json *
 }
 
 static bool edit_review_valid(const mzt_playlist_editor *e, const mzt_json *data) {
-    if (!e->target || !e->mode || !edit_flag(data, "ok") || !edit_flag(data, "can_commit") ||
-        !*workflow_text(data, "review_id") || !*workflow_text(data, "remote_revision") ||
-        strcmp(e->target, workflow_text(data, "remote_playlist")) ||
-        strcmp(e->mode, workflow_text(data, "mode")) ||
+    if (!e->mode || !edit_flag(data, "ok") || !edit_flag(data, "can_commit") ||
+        !*workflow_text(data, "review_id") ||
+        strcmp(e->mode, workflow_text(data, "mode"))) return false;
+    if (e->queue_bound &&
         mzt_json_u64(mzt_json_get(data, "queue_revision"), UINT64_MAX) != e->queue_revision) return false;
+    if (!strcmp(e->mode, "create")) {
+        return edit_flag(data, "create") && *workflow_text(data, "title") && *workflow_text(data, "summary");
+    }
+    if (!e->target || !*workflow_text(data, "remote_revision") ||
+        strcmp(e->target, workflow_text(data, "remote_playlist"))) return false;
+    if (!strcmp(e->mode, "sync")) {
+        int64_t added = mzt_json_i64(mzt_json_get(data, "added"), 0);
+        int64_t removed = mzt_json_i64(mzt_json_get(data, "removed"), 0);
+        int64_t moved = mzt_json_i64(mzt_json_get(data, "moved"), 0);
+        if (edit_is_readd(data) || (!added && !removed && !moved && !*workflow_text(data, "new_title")) ||
+            !*workflow_text(data, "summary")) return false;
+        return true;
+    }
     if (!strcmp(e->mode, "selected")) {
         const mzt_json *rows = mzt_json_get(data, "affected");
         int64_t removed = mzt_json_i64(mzt_json_get(data, "removed"), -1);
@@ -187,27 +255,33 @@ static bool edit_review_valid(const mzt_playlist_editor *e, const mzt_json *data
     return true;
 }
 
-static const char *const edit_modes[] = {"add", "manual", "switch-manual", "readd"};
+static const char *const edit_modes[] = {"add", "sync", "manual", "switch-manual", "readd"};
 
 static void edit_remote_action(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_json *data, const mzt_json *draft) {
-    mzt_playlist_editor *e = ui->dlg.editor;
-    mzt_playlist_edit_request r = {.remote=true, .action="list", .id=e->id};
+    mzt_dialog_state *d = &ui->dlg;
+    mzt_playlist_editor *e = d->editor;
+    mzt_playlist_edit_request r = {
+        .remote=true, .action="list", .id=e->id,
+        .playlist_id=e->playlist_id, .core_playlist_id=e->core_playlist_id,
+        .standalone=e->standalone
+    };
     size_t i = (size_t)h->index;
     switch (h->aux) {
     case EDIT_GENERATED:
-        if (!e->id && e->page == EDIT_ACCOUNTS) e->recommendations = !e->recommendations;
+        if (e->queue_bound && e->page == EDIT_ACCOUNTS) e->recommendations = !e->recommendations;
         return;
     case EDIT_ACCOUNT: {
         if (e->page != EDIT_ACCOUNTS) return;
         const mzt_json *row = mzt_json_at(mzt_json_get(data, "destinations"), i);
-        e->queue_revision = mzt_json_u64(mzt_json_get(data, "queue_revision"), UINT64_MAX);
-        if (!row || e->queue_revision == UINT64_MAX) return;
+        e->queue_revision = mzt_json_u64(mzt_json_get(data, "queue_revision"), e->queue_bound ? UINT64_MAX : 0);
+        if (!row || (e->queue_bound && e->queue_revision == UINT64_MAX)) return;
         free(e->extension);
         free(e->connection);
         free(e->account);
         e->extension = strdup(workflow_text(row, "extension"));
         e->connection = strdup(workflow_text(row, "connection"));
         e->account = strdup(workflow_text(row, "label"));
+        e->create_prefilled = false;
         if (!e->extension || !*e->extension || !e->connection || !*e->connection || !e->account) return;
         break;
     }
@@ -216,14 +290,40 @@ static void edit_remote_action(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_json 
         r.cursor = workflow_text(data, "next_cursor");
         if (!*r.cursor) return;
         break;
+    case EDIT_CREATE: {
+        if (e->page != EDIT_TARGETS) return;
+        const char *title = p6_text_input_text(&d->inputs[0]);
+        while (*title == ' ' || *title == '\t') ++title;
+        if (!*title) {
+            dlg_playlist_error(d, "Enter a playlist title.");
+            return;
+        }
+        free(e->target);
+        e->target = strdup("");
+        if (!e->target) return;
+        r.mode = "create";
+        r.title = title;
+        break;
+    }
     case EDIT_SELECTED:
+    case EDIT_SYNC:
     case EDIT_TARGET: {
         if (e->page != EDIT_TARGETS) return;
         const mzt_json *row = mzt_json_at(mzt_json_get(data, "playlists"), i);
         free(e->target);
         e->target = strdup(workflow_text(row, "id"));
         if (!e->target || !*e->target) return;
-        r.mode = h->aux == EDIT_SELECTED ? "selected" : edit_modes[0];
+        if (h->aux == EDIT_SELECTED) {
+            r.mode = "selected";
+        } else if (h->aux == EDIT_SYNC) {
+            r.mode = "sync";
+        } else if (!e->source_complete) {
+            r.mode = "add";
+        } else if ((e->id && e->count == 0) || e->core_playlist_id || e->playlist_id > 0) {
+            r.mode = "sync";
+        } else {
+            r.mode = "add";
+        }
         break;
     }
     case EDIT_MODE:
@@ -249,17 +349,20 @@ static void edit_remote_action(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_json 
     bool *picks = NULL;
     if (r.mode) {
         r.action = "review";
-        r.target = e->target;
+        r.target = strcmp(r.mode, "create") == 0 ? "" : e->target;
         r.include_ephemeral = e->recommendations;
         if (e->id) {
-            if (!draft || strcmp(workflow_text(draft, "id"), e->id)) return;
-            r.token = workflow_text(draft, "diff_token");
-            r.hunks = mzt_json_get(draft, "hunks");
-            r.selected = e->selected;
-            if (h->aux == EDIT_SELECTED) {
-                picks = calloc(e->count, sizeof(*picks));
-                if (!picks || !edit_selected_changes(e, r.hunks, picks)) { free(picks); return; }
-                r.selected = picks;
+            if (draft && !strcmp(workflow_text(draft, "id"), e->id)) {
+                r.token = workflow_text(draft, "diff_token");
+                r.hunks = mzt_json_get(draft, "hunks");
+                r.selected = e->selected;
+                if (h->aux == EDIT_SELECTED) {
+                    picks = calloc(e->count ? e->count : 1, sizeof(*picks));
+                    if (!picks || !edit_selected_changes(e, r.hunks, picks)) { free(picks); return; }
+                    r.selected = picks;
+                }
+            } else if (h->aux == EDIT_SELECTED) {
+                return;
             }
         }
         e->mode = r.mode;
@@ -277,12 +380,12 @@ static void edit_activate(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state 
     const mzt_json *draft = edit_reply(e, st, false);
     dlg_focus_input(ui, -1, win);
     if (h->aux == EDIT_READ) { edit_read(ui); return; }
-    if (h->aux == EDIT_BACK) { edit_page_show(ui, EDIT_CHANGES); return; }
+    if (h->aux == EDIT_BACK) { e->create_prefilled = false; edit_page_show(ui, EDIT_CHANGES); return; }
     if (h->aux == EDIT_REMOTE) { edit_destinations(ui); return; }
     if (!data || !edit_flag(data, "ok") || !e->settled ||
         e->shown != (remote ? e->remote_serial : e->local_serial)) return;
     if (remote) {
-        if ((e->page == EDIT_REVIEW || e->page == EDIT_LOSS) &&
+        if (e->queue_bound && (e->page == EDIT_REVIEW || e->page == EDIT_LOSS) &&
             st->queue_revision && st->queue_revision != e->queue_revision) return;
         edit_remote_action(ui, h, data, draft);
         return;
@@ -510,8 +613,7 @@ static void edit_local_view(edit_layout *l, const mzt_json *data, const mzt_ipc_
     else edit_pair(l, "Edit tracks", EDIT_SHOW, EDIT_TRACKS, "Reload draft", EDIT_READ, 0);
     if (picked && !stale)
         edit_pair(l, "Commit selected locally", EDIT_APPLY, 0, "Revert selected", EDIT_REVERT, 0);
-    if (!stale && edit_flag(data, "complete") && !edit_flag(data, "independent") &&
-        !strcmp(workflow_text(data, "collection_kind"), "finite"))
+    if (!stale && !strcmp(workflow_text(data, "collection_kind"), "finite"))
         edit_button(l, "Review upstream...", EDIT_REMOTE, 0);
     float rows_y = l->y;
     for (size_t i = 0; i < e->count; ++i) {
@@ -550,7 +652,9 @@ static void edit_remote_view(edit_layout *l, const mzt_json *data, const mzt_jso
     mzt_playlist_editor *e = ui->dlg.editor;
     if (e->page == EDIT_RESULT) {
         bool verified = edit_flag(data, "verified");
-        edit_note(l, verified ? "Upstream changes verified." : "Outcome uncertain. Check the service before retrying.", !verified);
+        bool created = edit_flag(data, "create") || edit_flag(data, "created");
+        edit_note(l, verified ? (created ? "Created playlist verified." : "Upstream changes verified.")
+                              : "Outcome uncertain. Check the service before retrying.", !verified);
         edit_note(l, workflow_text(data, "summary"), false);
         if (edit_flag(data, "replan_required"))
             edit_note(l, "Manual order is now visible. Start a fresh review before moving tracks.", true);
@@ -560,41 +664,85 @@ static void edit_remote_view(edit_layout *l, const mzt_json *data, const mzt_jso
     }
     if (e->page == EDIT_ACCOUNTS || e->page == EDIT_TARGETS) {
         bool account = e->page == EDIT_ACCOUNTS;
-        edit_note(l, e->id ? "Choose a playlist to preview additions. Removals and renames have a separate review."
-            : e->recommendations ? "Review Queue including recommendations. Temporary detours are excluded."
-            : "Review Queue without recommendations or temporary detours.", false);
-        if (!e->id && account)
-            edit_button(l, e->recommendations ? "Exclude recommendations" : "Include recommendations", EDIT_GENERATED, 0);
-        edit_note(l, account ? "Choose an account" : "Choose an editable playlist", false);
-        const mzt_json *rows = mzt_json_get(data, account ? "destinations" : "playlists");
-        bool selected = !account && edit_selected_changes(e, mzt_json_get(draft, "hunks"), NULL);
-        if (!mzt_json_len(rows)) edit_note(l, "No writable destinations on this page.", false);
-        for (size_t i = 0; i < mzt_json_len(rows); ++i) {
-            const mzt_json *row = mzt_json_at(rows, i);
-            edit_button(l, workflow_text(row, account ? "label" : "title"), account ? EDIT_ACCOUNT : EDIT_TARGET, (int)i);
-            if (selected) edit_button(l, "Preview selected removals and rename only", EDIT_SELECTED, (int)i);
+        if (e->create_only) {
+            edit_note(l, "Create a new playlist on a connected service account.", false);
+        } else if (e->core_playlist_id || e->playlist_id > 0) {
+            edit_note(l, mzt_arena_printf(ui, "Review \"%s\" against an editable service playlist or create a new one.",
+                e->source_title && *e->source_title ? e->source_title : "Playlist"), false);
+        } else if (e->id) {
+            edit_note(l, e->source_complete
+                ? "Choose a playlist to sync or add tracks, or create a new playlist on the service."
+                : "Partial local read: additions and new playlist creation are available. Removals require a complete local read.",
+                !e->source_complete);
+        } else {
+            edit_note(l, e->recommendations
+                ? "Review Queue including recommendations. Temporary detours are excluded."
+                : "Review Queue without recommendations or temporary detours.", false);
         }
-        if (!account && *workflow_text(data, "next_cursor")) edit_button(l, "Next page", EDIT_NEXT, 0);
+        if (e->queue_bound && account)
+            edit_button(l, e->recommendations ? "Exclude recommendations" : "Include recommendations", EDIT_GENERATED, 0);
+        if (!account) {
+            edit_note(l, "Create a new service playlist", false);
+            gishur_box title_box = playlist_box(l->x, l->y, l->w, 28);
+            dlg_emit_input_field(ui, l->elem++, &title_box, 0, "New playlist title", l->clip);
+            l->y += 34;
+            edit_button(l, mzt_arena_printf(ui, "Create new playlist on %s...",
+                e->account && *e->account ? e->account : "account"), EDIT_CREATE, 0);
+        }
+        if (account || !e->create_only) {
+            edit_note(l, account ? "Choose an account" : "Choose an editable playlist", false);
+            const mzt_json *rows = mzt_json_get(data, account ? "destinations" : "playlists");
+            bool selected = !account && !e->source_independent &&
+                            edit_selected_changes(e, mzt_json_get(draft, "hunks"), NULL);
+            if (!mzt_json_len(rows)) edit_note(l, account ? "No writable destinations on this page."
+                : "No editable playlists on this page.", false);
+            for (size_t i = 0; i < mzt_json_len(rows); ++i) {
+                const mzt_json *row = mzt_json_at(rows, i);
+                edit_button(l, workflow_text(row, account ? "label" : "title"), account ? EDIT_ACCOUNT : EDIT_TARGET, (int)i);
+                if (!account && e->source_complete && (e->id && e->count > 0))
+                    edit_button(l, "Preview full sync", EDIT_SYNC, (int)i);
+                if (selected) edit_button(l, "Preview selected removals and rename only", EDIT_SELECTED, (int)i);
+            }
+            if (!account && *workflow_text(data, "next_cursor")) edit_button(l, "Next page", EDIT_NEXT, 0);
+        }
         if (!account) edit_button(l, "Change account", EDIT_REMOTE, 0);
         if (e->id) edit_button(l, "Back to local changes", EDIT_BACK, 0);
         return;
     }
     bool loss = e->page == EDIT_LOSS;
+    bool creating = !strcmp(e->mode, "create");
     bool selected = !strcmp(e->mode, "selected");
-    edit_note(l, mzt_arena_printf(ui, "%s   %s", workflow_text(data, "title"), workflow_text(data, "ordering")), false);
+    bool syncing = !strcmp(e->mode, "sync");
+    if (creating) {
+        edit_note(l, mzt_arena_printf(ui, "New playlist: %s", workflow_text(data, "title")), false);
+    } else {
+        edit_note(l, mzt_arena_printf(ui, "%s   %s", workflow_text(data, "title"), workflow_text(data, "ordering")), false);
+    }
     if (edit_visible(l)) {
         gishur_box box = playlist_box(l->x, l->y, l->w, 24);
         dlg_emit_playlist_line(ui, l->elem++, &box, e->account, ui->theme->text_secondary, l->clip);
     }
     l->y += 26;
     edit_note(l, workflow_text(data, "summary"), false);
-    if (!selected) edit_note(l, mzt_arena_printf(ui, "Add %" PRId64 "   Move %" PRId64 "   Re-add %" PRId64 "   Skip %" PRId64,
-        mzt_json_i64(mzt_json_get(data, "added"), 0), mzt_json_i64(mzt_json_get(data, "moved"), 0),
-        mzt_json_i64(mzt_json_get(data, "readded"), 0), mzt_json_i64(mzt_json_get(data, "skipped"), 0)), false);
-    static const char *const labels[] = {"Add missing tracks", "Move tracks in Manual order",
+    if (creating) {
+        edit_note(l, mzt_arena_printf(ui, "Add %" PRId64 "   Skip %" PRId64,
+            mzt_json_i64(mzt_json_get(data, "added"), 0),
+            mzt_json_i64(mzt_json_get(data, "skipped"), 0)), false);
+    } else if (syncing) {
+        edit_note(l, mzt_arena_printf(ui, "Add %" PRId64 "   Remove %" PRId64 "   Move %" PRId64 "   Skip %" PRId64,
+            mzt_json_i64(mzt_json_get(data, "added"), 0), mzt_json_i64(mzt_json_get(data, "removed"), 0),
+            mzt_json_i64(mzt_json_get(data, "moved"), 0), mzt_json_i64(mzt_json_get(data, "skipped"), 0)), false);
+        const char *nt = workflow_text(data, "new_title");
+        if (*nt) edit_note(l, mzt_arena_printf(ui, "Rename playlist to \"%s\".", nt), false);
+    } else if (!selected) {
+        edit_note(l, mzt_arena_printf(ui, "Add %" PRId64 "   Move %" PRId64 "   Re-add %" PRId64 "   Skip %" PRId64,
+            mzt_json_i64(mzt_json_get(data, "added"), 0), mzt_json_i64(mzt_json_get(data, "moved"), 0),
+            mzt_json_i64(mzt_json_get(data, "readded"), 0), mzt_json_i64(mzt_json_get(data, "skipped"), 0)), false);
+    }
+    static const char *const labels[] = {"Add missing tracks", "Sync all changes", "Move tracks in Manual order",
                                          "Switch to Manual", "Rebuild newest tracks"};
-    static const char *const capabilities[] = {NULL, "can_manual", "can_switch_manual", "can_readd"};
-    if (!loss && !selected) {
+    static const char *const capabilities[] = {NULL, "can_sync", "can_manual", "can_switch_manual", "can_readd"};
+    if (!loss && !selected && !creating) {
         for (size_t i = 0; i < sizeof(edit_modes)/sizeof(*edit_modes); ++i) {
             if (strcmp(e->mode, edit_modes[i]) && (!i || edit_flag(data, capabilities[i])))
                 edit_button(l, mzt_arena_printf(ui, "Preview: %s", labels[i]), EDIT_MODE, (int)i);
@@ -602,13 +750,36 @@ static void edit_remote_view(edit_layout *l, const mzt_json *data, const mzt_jso
     }
     edit_note(l, workflow_text(data, "warning"), true);
     bool conversion = !strcmp(e->mode, "switch-manual");
-    if (selected) edit_note(l, "All other entries keep their positions relative to one another. Additions and moves stay local.", false);
-    else if (conversion) edit_note(l, "Switching to Manual changes the service sort and can reveal a different order. Review that order separately.", true);
-    else if (edit_is_readd(data)) {
+    if (creating) {
+        const mzt_json *items = mzt_json_get(data, "items");
+        size_t n = mzt_json_len(items);
+        if (!n) edit_note(l, "Creates an empty playlist on the service.", false);
+        for (size_t i = 0; i < n; ++i) {
+            const mzt_json *row = mzt_json_at(items, i);
+            const char *title = workflow_text(row, "title");
+            if (edit_visible(l)) {
+                gishur_box box = playlist_box(l->x, l->y, l->w, 24);
+                const char *line = mzt_arena_printf(ui, "%zu   %s", i + 1, *title ? title : workflow_text(row, "item"));
+                dlg_emit_playlist_line(ui, l->elem++, &box, line, ui->theme->text_primary, l->clip);
+                (void)dlg_hits_push_clipped(&ui->dlg, MZT_DHIT_INFO, &box, DACT_REMOTE_PUSH, (int)i, -3, line, false, false);
+            }
+            l->y += 24;
+        }
+    } else if (selected) {
+        edit_note(l, "All other entries keep their positions relative to one another. Additions and moves stay local.", false);
+    } else if (syncing) {
+        edit_note(l, edit_flag(data, "partial_source")
+            ? "Partial local read: additions and renames are included; removals require a complete local read."
+            : "Applies additions, removals, moves, and rename in one verified service update.", false);
+    } else if (conversion) {
+        edit_note(l, "Switching to Manual changes the service sort and can reveal a different order. Review that order separately.", true);
+    } else if (edit_is_readd(data)) {
         if (!*workflow_text(data, "warning"))
             edit_note(l, "Re-adding replaces upstream dates and may lose item metadata. Local recovery cannot restore service dates or metadata.", true);
-    } else edit_note(l, !strcmp(e->mode, "manual") ? "Move existing tracks only. Add missing tracks separately."
-        : "Add missing tracks only. Keep existing membership and sort.", false);
+    } else {
+        edit_note(l, !strcmp(e->mode, "manual") ? "Move existing tracks only. Add missing tracks separately."
+            : "Add missing tracks only. Keep existing membership and sort.", false);
+    }
     const mzt_json *affected = mzt_json_get(data, "affected");
     for (size_t i = 0; i < mzt_json_len(affected); ++i) {
         const mzt_json *row = mzt_json_at(affected, i);
@@ -620,7 +791,7 @@ static void edit_remote_view(edit_layout *l, const mzt_json *data, const mzt_jso
         if (ms > 0 && gmtime_r(&seconds, &utc)) strftime(date, sizeof(date), "%Y-%m-%d %H:%M UTC", &utc);
         if (edit_visible(l)) {
             gishur_box box = playlist_box(l->x, l->y, l->w, 24);
-            const char *line = selected ? mzt_arena_printf(ui, "Remove #%" PRId64 "   %s",
+            const char *line = (selected || syncing) ? mzt_arena_printf(ui, "Remove #%" PRId64 "   %s",
                 mzt_json_i64(mzt_json_get(row, "position"), 0), *title ? title : workflow_text(row, "item"))
                 : mzt_arena_printf(ui, "%zu   %s", i + 1, *title ? title : workflow_text(row, "item"));
             dlg_emit_playlist_line(ui, l->elem++, &box, line, ui->theme->text_primary, l->clip);
@@ -634,11 +805,15 @@ static void edit_remote_view(edit_layout *l, const mzt_json *data, const mzt_jso
         if (loss) {
             edit_note(l, "Confirm permanent loss of the original dates for these tracks.", true);
             edit_button(l, "Re-add and lose original dates", EDIT_READD, 0);
+        } else if (creating) {
+            edit_button(l, "Confirm create playlist", EDIT_CONFIRM, 0);
         } else if (selected) {
             edit_note(l, "Verified changes also update this local playlist if the draft is unchanged.", false);
             edit_button(l, !mzt_json_len(affected) ? "Confirm service rename"
                 : *workflow_text(data, "new_title") ? "Confirm service removals and rename"
                 : "Confirm service removals", EDIT_CONFIRM, 0);
+        } else if (syncing) {
+            edit_button(l, "Confirm upstream sync", EDIT_CONFIRM, 0);
         } else edit_button(l, edit_is_readd(data) ? "Continue to date loss confirmation..."
             : conversion ? "Confirm switch to Manual" : "Confirm upstream changes", EDIT_CONFIRM, 0);
     } else edit_note(l, "No changes ready to apply.", false);
@@ -671,7 +846,7 @@ static float edit_emit(mzt_ui *ui, const mzt_ipc_state *st, float y, uint32_t *e
         } else {
             e->shown = serial;
             l.y = d->body_rect.y - (float)d->scroll_y;
-            if ((e->page == EDIT_REVIEW || e->page == EDIT_LOSS) &&
+            if (e->queue_bound && (e->page == EDIT_REVIEW || e->page == EDIT_LOSS) &&
                 st->queue_revision && st->queue_revision != e->queue_revision) {
                 edit_note(&l, "Queue changed. Read the current version before reviewing again.", true);
                 edit_button(&l, e->id ? "Reload local draft" : "Start a fresh review", e->id ? EDIT_READ : EDIT_REMOTE, 0);

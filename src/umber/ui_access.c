@@ -402,6 +402,13 @@ static void playlists(mzt_access *a, const char *p) {
             const char *label = mzt_observed_label(u, a->st, action);
             if (label) button(a, p, box(a, action), ids[action - ID_OBS_PLAY], label);
         }
+    } else if (mzt_has_writable_playlist_extension(a->st)) {
+        gishur_box rev = box(a, ID_PL_REMOTE_REVIEW);
+        if (rev.width > 0.0f && rev.height > 0.0f)
+            button(a, p, rev, "playlists/remote-review", "Review upstream...");
+        gishur_box cr = box(a, ID_PL_REMOTE_CREATE);
+        if (cr.width > 0.0f && cr.height > 0.0f)
+            button(a, p, cr, "playlists/remote-create", "New service playlist...");
     }
     gishur_box vp = box(a, ID_PL_SB_VIEWPORT);
     const char *list = node(a, p, vp, "playlists/sidebar", "list", "Playlists and saved queues", "", ENABLED, SCROLL);

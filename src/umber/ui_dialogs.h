@@ -405,6 +405,9 @@ void mzt_dialogs_confirm_playlist_selection(mzt_ui *ui, mzt_confirm_playlist *it
 void mzt_dialogs_open_rating_review(mzt_ui *ui, const char *path, mzt_ipc *ipc, SDL_Window *win);
 void mzt_dialogs_open_observed_edit(mzt_ui *ui, const char *id, mzt_ipc *ipc, SDL_Window *win);
 void mzt_dialogs_open_remote_push(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win);
+void mzt_dialogs_open_remote_push_playlist(mzt_ui *ui, int64_t playlist_id, const char *core_id,
+                                           const char *name, mzt_ipc *ipc, SDL_Window *win);
+void mzt_dialogs_open_remote_create(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win);
 void mzt_dialogs_open_extension_workflow(mzt_ui *ui, const char *id, int workflow, mzt_ipc *ipc, SDL_Window *win);
 void mzt_dialogs_open_annotation(mzt_ui *ui, const char *path, const char *connection,
                                  mzt_ipc *ipc, SDL_Window *win);

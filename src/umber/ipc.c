@@ -11730,6 +11730,18 @@ bool mzt_ipc_playlist_edit(mzt_ipc *c, const mzt_playlist_edit_request *r) {
         if (r->confirm_readd) jbuf_append_raw(&buf, ",\"confirm_readd\":true");
     } else if (r->remote) {
         edit_string(&buf, "observed_id", r->id);
+        edit_string(&buf, "core_playlist_id", r->core_playlist_id);
+        if (r->playlist_id > 0 && (!r->core_playlist_id || !*r->core_playlist_id)) {
+            jbuf_append_raw(&buf, ",\"playlist_id\":");
+            jbuf_append_i64(&buf, r->playlist_id);
+        }
+        if (r->standalone) {
+            jbuf_append_raw(&buf, ",\"standalone\":true");
+            if (r->mode && strcmp(r->mode, "create") == 0)
+                jbuf_append_raw(&buf, ",\"items\":[]");
+        }
+        edit_string(&buf, "title", r->title);
+        edit_string(&buf, "description", r->description);
         if (r->extension) {
             edit_string(&buf, "extension", r->extension);
             edit_string(&buf, "connection", r->connection);

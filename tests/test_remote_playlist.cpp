@@ -168,9 +168,114 @@ static int selectedEdits()
     return 0;
 }
 
+static int createAndSyncPlans()
+{
+    // 1. mode: "create" planning, preview, and verification.
+    CHECK(!planCreate(u"   "_s, {}, {}).error.isEmpty());
+    CHECK(!planCreate(QString::fromLatin1("Bad\0Name", 8), {}, {}).error.isEmpty());
+    CHECK(!planCreate(u"Ok"_s, QString::fromLatin1("Bad\0Desc", 8), {}).error.isEmpty());
+    CHECK(!planCreate(u"Ok"_s, {}, {{u" "_s, {}, {}, {}}}).error.isEmpty());
+
+    const auto emptyCreate = planCreate(u"  Fresh Empty  "_s, u"Notes"_s, {});
+    CHECK(emptyCreate.error.isEmpty() && emptyCreate.isCreate() && emptyCreate.newTitle == u"Fresh Empty");
+    CHECK(emptyCreate.added == 0 && emptyCreate.ops.size() == 1 && emptyCreate.ops[0].op == u"create");
+    CHECK(emptyCreate.ops[0].title == u"Fresh Empty" && emptyCreate.ops[0].description == u"Notes"
+          && emptyCreate.ops[0].items.isEmpty());
+    CHECK(!emptyCreate.confirmed({}) && emptyCreate.confirmed({{u"confirmed"_s, true}}));
+    const auto emptyPreview = emptyCreate.createPreview(2);
+    CHECK(emptyPreview.value(u"create"_s).toBool() && emptyPreview.value(u"add_count"_s).toInt() == 0
+          && emptyPreview.value(u"skipped_count"_s).toInt() == 2 && emptyPreview.value(u"can_commit"_s).toBool());
+    auto createdEmpty = snapshot(u""_s, u"manual"_s);
+    createdEmpty.playlistId = u"new-1"_s;
+    createdEmpty.title = u"Fresh Empty"_s;
+    createdEmpty.revision = u"r-1"_s;
+    CHECK(verifiedCreate(emptyCreate, receipt(createdEmpty), createdEmpty));
+
+    const auto filledCreate = planCreate(u"Road Trip"_s, {}, desired(u"xyz"_s));
+    CHECK(filledCreate.error.isEmpty() && filledCreate.added == 3 && filledCreate.ops.size() == 1);
+    CHECK(filledCreate.ops[0].items == QStringList({u"x"_s, u"y"_s, u"z"_s}));
+    const auto filledPreview = filledCreate.createPreview(1);
+    CHECK(filledPreview.value(u"items"_s).toArray().size() == 3 && filledPreview.value(u"skipped"_s).toInt() == 1);
+    auto createdFilled = snapshot(u"xyz"_s, u"manual"_s);
+    createdFilled.playlistId = u"new-2"_s;
+    createdFilled.title = u"Road Trip"_s;
+    createdFilled.revision = u"r-2"_s;
+    CHECK(verifiedCreate(filledCreate, receipt(createdFilled), createdFilled));
+    auto wrongTitle = createdFilled;
+    wrongTitle.title = u"Other"_s;
+    CHECK(!verifiedCreate(filledCreate, receipt(wrongTitle), wrongTitle));
+    auto wrongOrder = createdFilled;
+    wrongOrder.items.swapItemsAt(0, 1);
+    CHECK(!verifiedCreate(filledCreate, receipt(wrongOrder), wrongOrder));
+
+    // 2. Unified mode: "sync" in manual ordering: remove + move + add + rename in one plan.
+    auto live = snapshot(u"abcd"_s, u"manual"_s);
+    live.items[1].addedAtMs = 555;
+    QVector<Row> target{
+        {u"c"_s, u"set-c"_s, u"Song c"_s, {}},
+        {u"a"_s, u"set-a"_s, u"Song a"_s, {}},
+        {u"d"_s, u"set-d"_s, u"Song d"_s, {}},
+        {u"x"_s, {}, u"Song x"_s, {}},
+    };
+    const auto synced = planSync(live, target, u"Renamed Mix"_s, /*sourceComplete=*/true);
+    CHECK(synced.error.isEmpty() && synced.mode == u"sync");
+    CHECK(synced.removed == 1 && synced.moved == 1 && synced.added == 1 && synced.newTitle == u"Renamed Mix");
+    CHECK(synced.ops.size() == 4);
+    CHECK(synced.ops[0].op == u"remove" && synced.ops[0].occurrenceKey == u"set-b");
+    CHECK(synced.ops[1].op == u"move_before" && synced.ops[1].occurrenceKey == u"set-c"
+          && synced.ops[1].beforeOccurrenceKey == u"set-a");
+    CHECK(synced.ops[2].op == u"add" && synced.ops[2].item == u"x");
+    CHECK(synced.ops[3].op == u"rename" && synced.ops[3].title == u"Renamed Mix");
+    CHECK(synced.affected.size() == 1 && synced.affected[0].toObject().value(u"position"_s).toInt() == 2
+          && synced.affected[0].toObject().value(u"added_at_ms"_s).toInteger() == 555);
+    const auto syncPreview = synced.preview(live);
+    CHECK(syncPreview.value(u"can_commit"_s).toBool() && !syncPreview.value(u"partial_source"_s).toBool());
+    CHECK(syncPreview.value(u"new_title"_s).toString() == u"Renamed Mix"
+          && !syncPreview.value(u"warning"_s).toString().isEmpty());
+    auto afterSync = snapshot(u"cadx"_s, u"manual"_s);
+    afterSync.title = u"Renamed Mix"_s;
+    afterSync.revision = u"read-2"_s;
+    afterSync.items[3].occurrenceKey = u"set-x-new"_s;
+    CHECK(verified(live, synced, receipt(afterSync), afterSync));
+
+    // Duplicate-safe removal by occurrence_key in sync mode.
+    auto dupLive = snapshot(u"abc"_s, u"manual"_s);
+    dupLive.items[1].item = u"a"_s; // [a(set-a), a(set-b), c(set-c)]
+    const auto dupSync = planSync(dupLive, {{u"a"_s, u"set-b"_s, {}, {}}, {u"c"_s, u"set-c"_s, {}, {}}},
+                                  dupLive.title, true);
+    CHECK(dupSync.error.isEmpty() && dupSync.removed == 1 && dupSync.ops.size() == 1);
+    CHECK(dupSync.ops[0].op == u"remove" && dupSync.ops[0].occurrenceKey == u"set-a");
+
+    // Newest-first sync removes deleted tracks, adds new tracks at head, and renames without re-add.
+    auto newest = snapshot(u"abc"_s, u"newest-first"_s);
+    const auto newestSync = planSync(newest, desired(u"xac"_s), u"Updated"_s, true);
+    CHECK(newestSync.error.isEmpty() && newestSync.removed == 1 && newestSync.added == 1
+          && newestSync.readded == 0 && newestSync.newTitle == u"Updated");
+    auto afterNewest = snapshot(u"xac"_s, u"newest-first"_s);
+    afterNewest.title = u"Updated"_s;
+    afterNewest.revision = u"read-3"_s;
+    afterNewest.items[0].occurrenceKey = u"set-x-new"_s;
+    CHECK(verified(newest, newestSync, receipt(afterNewest), afterNewest));
+
+    // Partial-source safety: NEVER generate removals when sourceComplete is false!
+    const auto partialSync = planSync(live, desired(u"ax"_s), live.title, /*sourceComplete=*/false);
+    CHECK(partialSync.error.isEmpty() && partialSync.partialSource);
+    CHECK(partialSync.removed == 0 && partialSync.added == 1);
+    CHECK(partialSync.expected.size() == 5);
+    CHECK(partialSync.preview(live).value(u"partial_source"_s).toBool());
+    CHECK(!partialSync.preview(live).value(u"warning"_s).toString().isEmpty());
+
+    // Already in sync produces empty ops and can_commit == false.
+    const auto noopSync = planSync(live, desired(u"abcd"_s), live.title, true);
+    CHECK(noopSync.error.isEmpty() && noopSync.ops.isEmpty() && !noopSync.preview(live).value(u"can_commit"_s).toBool());
+
+    return 0;
+}
+
 int main()
 {
     CHECK(selectedEdits() == 0);
+    CHECK(createAndSyncPlans() == 0);
     ExtensionPlaylistList list;
     list.playlists.append({u"id"_s, u"Editable"_s, {}, -1, true});
     list.playlists.append({u"locked"_s, u"Locked"_s, u"r1"_s, 4, false});

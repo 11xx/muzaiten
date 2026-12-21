@@ -666,6 +666,8 @@ enum {
 
     /* Playlists toolbar buttons (Play, New, Rename, Delete / Restore) */
     ID_PL_BTN_BASE = 700, /* 700..703 */
+    ID_PL_REMOTE_REVIEW = 704,
+    ID_PL_REMOTE_CREATE = 705,
     ID_OBS_PLAY = 711,
     ID_OBS_OPEN,
     ID_OBS_EXPORT,
@@ -837,6 +839,8 @@ typedef enum mzt_menu_action {
     /* Playlists */
     MZT_ACT_PL_SHOW,
     MZT_ACT_PL_NEW,
+    MZT_ACT_PL_REMOTE_CREATE,
+    MZT_ACT_PL_REMOTE_PUSH,
     MZT_ACT_PL_IMPORT,
     MZT_ACT_PL_ADD_SONG,
     MZT_ACT_PL_IMPORT_PORTABLE,
@@ -2656,6 +2660,7 @@ const char *mzt_str_or_empty(const char *s);
 
 /* Dynamic Extensions catalogue & manager helpers (ui_core.c) */
 const mzt_ext_info *mzt_pick_browsable_ext(const mzt_ipc_state *st);
+bool mzt_has_writable_playlist_extension(const mzt_ipc_state *st);
 int mzt_ext_find_dest_index(const mzt_ext_info *ext, const char *dest_id);
 bool mzt_ext_has_catalogue_action(const mzt_ext_info *ext, const char *action_id);
 bool mzt_ext_item_is_browsable(const mzt_ext_item *it);

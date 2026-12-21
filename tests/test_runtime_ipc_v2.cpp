@@ -960,6 +960,7 @@ private slots:
     void playlistTracksHydratesAndUnpinnedMetaCacheAllowsPublicFetch();
     void playlistExtensionTracksCoreAndLegacy();
     void transientCommunityPlaylistsStayTransientAndSaveCopy();
+    void remotePlaylistCreateSyncCoreIndependentAndQueueDecoupling();
 };
 
 void RuntimeIpcV2Test::umberActorsAcrossDedupExpiry()
@@ -15445,6 +15446,511 @@ for line in sys.stdin:
     admin.close();
     runtime.shutdown();
     QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+}
+
+void RuntimeIpcV2Test::remotePlaylistCreateSyncCoreIndependentAndQueueDecoupling()
+{
+    using namespace Qt::StringLiterals;
+    const auto ok = [](const QJsonObject &r) { return r.value(u"ok"_s).toBool(); };
+
+    RuntimeFixture fx;
+    QVERIFY2(fx.seedCore(), "Failed to seed Core profile");
+
+    const QString extId = u"fixture.ipc.plwrite"_s;
+    const QDir manifestDir(QDir(fx.stateRoot).filePath(u"data/extensions"_s));
+    QVERIFY(QDir().mkpath(manifestDir.path()));
+    const QString helperPath = QDir(fx.tempDir.path()).filePath(u"ipc_plwrite_helper.py"_s);
+    {
+        QFile py(helperPath);
+        QVERIFY(py.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray script = R"PY(#!/usr/bin/python3
+import json, sys
+
+def send(kind, **body):
+    print(json.dumps(dict(v=1, type=kind, **body)), flush=True)
+
+context = {}
+next_id = 0
+pending = {}
+
+def req(tag, method, params):
+    global next_id
+    next_id += 1
+    pending[next_id] = tag
+    send("request", id=next_id, method=method, params=params, deadline_ms=4000)
+
+def reply(rid, **result):
+    send("reply", id=rid, result=result)
+
+occ_seq = 10
+rev_seq = 1
+playlists = {
+    "remote-1": {
+        "title": "Remote Mix",
+        "editable": True,
+        "revision": "rev-1",
+        "ordering": "manual",
+        "items": [
+            {"item": "trk-a", "occurrence_key": "occ-1", "title": "Song A", "artist": "Art A", "duration_ms": 180000},
+            {"item": "trk-b", "occurrence_key": "occ-2", "title": "Song B", "artist": "Art B", "duration_ms": 190000},
+            {"item": "trk-c", "occurrence_key": "occ-3", "title": "Song C", "artist": "Art C", "duration_ms": 200000},
+        ],
+    }
+}
+
+def cat_track(key, title, occ=None):
+    row = {
+        "ref": {"service": "wsvc", "item": "recording", "key": key},
+        "subject_kind": "recording",
+        "scope": "account",
+        "fields": {"title": title, "credits": [{"name": "Artist"}], "duration_ms": 180000},
+        "listing": {"service": "wsvc", "item": "recording", "key": key, "scope": "account", "playable": True},
+    }
+    if occ:
+        row["occurrence_key"] = occ
+    return row
+
+PL_ROOT = {
+    "ref": {"service": "wsvc", "item": "playlist", "key": "remote-1"},
+    "subject_kind": "playlist",
+    "scope": "account",
+    "editable": True,
+    "fields": {"title": "Remote Mix"},
+}
+
+PARTIAL_ROOT = {
+    "ref": {"service": "wsvc", "item": "playlist", "key": "remote-partial"},
+    "subject_kind": "playlist",
+    "scope": "account",
+    "editable": True,
+    "fields": {"title": "Partial List"},
+}
+
+playlists["remote-partial"] = {
+    "title": "Partial List",
+    "editable": True,
+    "revision": "prev-1",
+    "ordering": "manual",
+    "items": [
+        {"item": "trk-a", "occurrence_key": "pocc-1", "title": "Song A", "artist": "Art A", "duration_ms": 180000},
+        {"item": "trk-b", "occurrence_key": "pocc-2", "title": "Song B", "artist": "Art B", "duration_ms": 190000},
+    ],
+}
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    kind = msg["type"]
+    method = msg.get("method")
+    if kind == "hello":
+        send("hello", protocol_version=1,
+             extension={"id": "fixture.ipc.plwrite", "version": "1.0.0"},
+             capabilities=msg["granted"])
+        req("connect", "connections.open", {"account": "acct-writer", "name": "Writer Account"})
+    elif kind == "reply":
+        tag = pending.pop(msg["id"], None)
+        data = msg.get("result", {})
+        if tag == "connect" and "connection" in data:
+            context = {"connection": data["connection"], "generation": data["generation"]}
+            for cap in ("catalogue", "media.resolve", "actions", "playlists.write"):
+                send("notify", name="status", data=dict(context, capability=cap, state="ready"))
+    elif kind == "request":
+        params = msg.get("params") or {}
+        if method == "catalogue.page":
+            reply(msg["id"], **context, items=[PL_ROOT, PARTIAL_ROOT, cat_track("trk-d", "Song D")], next=None, total_count=3)
+        elif method == "catalogue.detail":
+            ref = params.get("ref") or {}
+            if ref.get("key") == "remote-1":
+                pl = playlists["remote-1"]
+                items = [cat_track(it["item"], it["title"], it["occurrence_key"]) for it in pl["items"]]
+                reply(msg["id"], **context, item=PL_ROOT, items=items, next=None,
+                      collection_kind="finite", ordering=pl["ordering"], total_count=len(items))
+            elif ref.get("key") == "remote-partial":
+                reply(msg["id"], **context, item=PARTIAL_ROOT,
+                      items=[cat_track("trk-a", "Song A", "pocc-1")],
+                      next="page-2", collection_kind="finite", ordering="manual", total_count=2)
+            else:
+                send("reply", id=msg["id"], error=dict(context, code="not_found"))
+        elif method == "playlists.list":
+            rows = [{"id": pid, "title": pl["title"], "item_count": len(pl["items"]),
+                     "editable": pl["editable"], "revision": pl["revision"]}
+                    for pid, pl in playlists.items()]
+            reply(msg["id"], **context, playlists=rows, next=None)
+        elif method == "playlists.read":
+            pid = params.get("playlist_id", "")
+            pl = playlists.get(pid)
+            if not pl:
+                send("reply", id=msg["id"], error=dict(context, code="playlist_not_found"))
+            else:
+                reply(msg["id"], **context, playlist_id=pid, title=pl["title"], revision=pl["revision"],
+                      editable=pl["editable"], complete=True, collection_kind="finite",
+                      ordering=pl["ordering"], available_orderings=["manual"],
+                      total_count=len(pl["items"]), items=pl["items"], next=None)
+        elif method == "playlists.apply_diff":
+            ops = params.get("ops") or []
+            pid = params.get("playlist_id", "")
+            expected_rev = params.get("expected_revision", "")
+            if ops and ops[0].get("op") == "create":
+                rev_seq += 1
+                new_pid = f"created-{rev_seq}"
+                items = []
+                for raw in ops[0].get("items") or []:
+                    occ_seq += 1
+                    items.append({"item": raw, "occurrence_key": f"occ-{occ_seq}",
+                                  "title": f"Song {raw}", "artist": "Art", "duration_ms": 180000})
+                rev = f"rev-{rev_seq}"
+                playlists[new_pid] = {
+                    "title": ops[0].get("title", "Untitled"),
+                    "description": ops[0].get("description", ""),
+                    "editable": True,
+                    "revision": rev,
+                    "ordering": "manual",
+                    "items": items,
+                }
+                reply(msg["id"], **context, playlist_id=new_pid, revision=rev,
+                      occurrence_keys=[{"item": it["item"], "occurrence_key": it["occurrence_key"]} for it in items])
+                continue
+            pl = playlists.get(pid)
+            if not pl:
+                send("reply", id=msg["id"], error=dict(context, code="playlist_not_found"))
+                continue
+            if expected_rev and expected_rev != pl["revision"]:
+                send("reply", id=msg["id"], error=dict(context, code="revision_conflict"))
+                continue
+            items = list(pl["items"])
+            for op in ops:
+                op_kind = op.get("op")
+                if op_kind == "rename":
+                    pl["title"] = op.get("title", pl["title"])
+                elif op_kind == "remove":
+                    occ = op.get("occurrence_key", "")
+                    items = [it for it in items if it["occurrence_key"] != occ]
+                elif op_kind == "add":
+                    occ_seq += 1
+                    it_id = op["item"]
+                    items.append({"item": it_id, "occurrence_key": f"occ-{occ_seq}",
+                                  "title": f"Song {it_id}", "artist": "Art", "duration_ms": 180000})
+                elif op_kind == "move_before":
+                    occ = op.get("occurrence_key", "")
+                    before = op.get("before_occurrence_key", "")
+                    moving = [it for it in items if it["occurrence_key"] == occ]
+                    rest = [it for it in items if it["occurrence_key"] != occ]
+                    if moving:
+                        idx = next((i for i, it in enumerate(rest) if it["occurrence_key"] == before), len(rest)) if before else len(rest)
+                        rest[idx:idx] = moving
+                        items = rest
+                elif op_kind == "set_ordering":
+                    pl["ordering"] = op.get("ordering", pl["ordering"])
+            rev_seq += 1
+            pl["items"] = items
+            pl["revision"] = f"rev-{rev_seq}"
+            reply(msg["id"], **context, playlist_id=pid, revision=pl["revision"],
+                  occurrence_keys=[{"item": it["item"], "occurrence_key": it["occurrence_key"]} for it in items])
+        elif method == "shutdown":
+            reply(msg["id"])
+            break
+        else:
+            send("reply", id=msg["id"], error=dict(context, code="unsupported"))
+)PY";
+        QCOMPARE(py.write(script), script.size());
+        py.close();
+        QVERIFY(QFile::setPermissions(helperPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+    }
+    {
+        const QJsonObject manifest{
+            {u"manifest_version"_s, 1},
+            {u"id"_s, extId},
+            {u"name"_s, u"Fixture Writer Ext"_s},
+            {u"version"_s, u"1.0.0"_s},
+            {u"executable"_s, helperPath},
+            {u"protocol_versions"_s, QJsonArray{1}},
+            {u"capabilities"_s, QJsonArray{u"connections"_s, u"catalogue"_s, u"media.resolve"_s, u"actions"_s, u"playlists.write"_s}},
+            {u"services"_s, QJsonArray{u"wsvc"_s}},
+            {u"service_items"_s, QJsonObject{
+                {u"recording"_s, QJsonObject{{u"service"_s, u"wsvc"_s}, {u"item"_s, u"recording"_s}, {u"playable"_s, true}}},
+                {u"playlist"_s, QJsonObject{{u"service"_s, u"wsvc"_s}, {u"item"_s, u"playlist"_s}}},
+            }},
+            {u"destinations"_s, QJsonArray{QJsonObject{{u"id"_s, u"home"_s}, {u"label"_s, u"Home"_s}}}},
+        };
+        QFile mf(manifestDir.filePath(extId + u".extension.json"_s));
+        QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray bytes = QJsonDocument(manifest).toJson();
+        QCOMPARE(mf.write(bytes), bytes.size());
+    }
+
+    QVERIFY2(fx.start(), "Failed to start Core runtime");
+    JsonIpcClient admin;
+    QVERIFY(admin.connectTo(fx.socketPath));
+    QVERIFY(ok(admin.request(u"hello"_s, {{u"client_id"_s, u"plwrite-test"_s}, {u"access_tier"_s, u"admin"_s}})));
+    QVERIFY(ok(admin.request(u"library-scan-start"_s)));
+    QVERIFY(QTest::qWaitFor([&] {
+        const auto st = admin.request(u"library-scan-status"_s);
+        return ok(st) && !st.value(u"running"_s).toBool() && st.value(u"last_outcome"_s).isObject();
+    }, 15000));
+    QVERIFY(QTest::qWaitFor([&] {
+        return admin.request(u"extensions-status"_s).value(u"storage_ready"_s).toBool();
+    }, 10000));
+    QVERIFY(ok(admin.request(u"extensions-enable"_s, {{u"id"_s, extId}})));
+    QVERIFY(ok(admin.request(u"extensions-connect"_s, {{u"id"_s, extId}})));
+    QVERIFY2(waitForExtensionCatalogueReady(admin, extId), "Writer extension not ready");
+
+    // Open catalogue and observe both remote-1 (complete) and remote-partial (incomplete).
+    const QJsonObject openRep = admin.request(u"extension-catalogue-open"_s, {
+        {u"extension_id"_s, extId}, {u"destination"_s, u"home"_s},
+    });
+    QVERIFY(ok(openRep));
+    const QString routeId = openRep.value(u"route_id"_s).toString();
+    const QJsonObject pageRep = admin.request(u"extension-catalogue-browse"_s, {
+        {u"route_id"_s, routeId}, {u"destination"_s, u"home"_s},
+    });
+    QVERIFY(ok(pageRep));
+    const QString connId = pageRep.value(u"session"_s).toObject().value(u"connection_id"_s).toString();
+    QVERIFY(!connId.isEmpty());
+
+    QVERIFY(ok(admin.request(u"extension-catalogue-detail"_s, {
+        {u"route_id"_s, routeId}, {u"kind"_s, u"playlist"_s},
+        {u"service"_s, u"wsvc"_s}, {u"item"_s, u"playlist"_s}, {u"key"_s, u"remote-1"_s},
+    })));
+    QVERIFY(ok(admin.request(u"extension-catalogue-detail"_s, {
+        {u"route_id"_s, routeId}, {u"kind"_s, u"playlist"_s},
+        {u"service"_s, u"wsvc"_s}, {u"item"_s, u"playlist"_s}, {u"key"_s, u"remote-partial"_s},
+    })));
+
+    QString obsCompleteId, obsPartialId;
+    for (const auto &v : admin.request(u"observed-playlists"_s, {{u"action"_s, u"list"_s}}).value(u"playlists"_s).toArray()) {
+        const auto obj = v.toObject();
+        if (obj.value(u"key"_s).toString() == u"remote-1") obsCompleteId = obj.value(u"id"_s).toString();
+        if (obj.value(u"key"_s).toString() == u"remote-partial") obsPartialId = obj.value(u"id"_s).toString();
+    }
+    QVERIFY(!obsCompleteId.isEmpty() && !obsPartialId.isEmpty());
+
+    // 1. Standalone upstream playlist creation (empty and explicit items) with review -> commit -> observed readback.
+    const QJsonObject standDest = admin.request(u"queue-playlist-remote"_s, {
+        {u"action"_s, u"destinations"_s}, {u"standalone"_s, true},
+    });
+    QVERIFY2(ok(standDest), qPrintable(QJsonDocument(standDest).toJson(QJsonDocument::Compact)));
+    QCOMPARE(standDest.value(u"destinations"_s).toArray().size(), 1);
+    QCOMPARE(standDest.value(u"queue_bound"_s).toBool(), false);
+
+    const QJsonObject createRev = admin.request(u"queue-playlist-remote"_s, {
+        {u"action"_s, u"review"_s}, {u"extension"_s, extId}, {u"connection"_s, connId},
+        {u"mode"_s, u"create"_s}, {u"remote_playlist"_s, QString{}},
+        {u"title"_s, u"Brand New Upstream"_s}, {u"description"_s, u"Created via review"_s},
+        {u"items"_s, QJsonArray{
+            u"trk-a"_s,
+            QJsonObject{{u"path"_s, fx.track1Path}}, // local file -> skipped transparently
+            u"muzaiten-ext:%1/trk-d"_s.arg(extId),
+        }},
+    });
+    QVERIFY2(ok(createRev), qPrintable(QJsonDocument(createRev).toJson(QJsonDocument::Compact)));
+    QCOMPARE(createRev.value(u"create"_s).toBool(), true);
+    QCOMPARE(createRev.value(u"title"_s).toString(), u"Brand New Upstream"_s);
+    QCOMPARE(createRev.value(u"description"_s).toString(), u"Created via review"_s);
+    QCOMPARE(createRev.value(u"add_count"_s).toInt(), 2);
+    QCOMPARE(createRev.value(u"skipped_count"_s).toInt(), 1);
+    QCOMPARE(createRev.value(u"items"_s).toArray().size(), 2);
+    QVERIFY(!createRev.value(u"review_token"_s).toString().isEmpty());
+
+    // Unconfirmed commit must be refused; confirmed commit creates and observes locally!
+    QVERIFY(!ok(admin.request(u"queue-playlist-remote"_s, {
+        {u"action"_s, u"commit"_s}, {u"review_token"_s, createRev.value(u"review_token"_s)},
+    })));
+    const QJsonObject createCommit = admin.request(u"queue-playlist-remote"_s, {
+        {u"action"_s, u"commit"_s}, {u"review_token"_s, createRev.value(u"review_token"_s)}, {u"confirmed"_s, true},
+    });
+    QVERIFY2(ok(createCommit), qPrintable(QJsonDocument(createCommit).toJson(QJsonDocument::Compact)));
+    QCOMPARE(createCommit.value(u"verified"_s).toBool(), true);
+    QCOMPARE(createCommit.value(u"create"_s).toBool(), true);
+    QCOMPARE(createCommit.value(u"count"_s).toInt(), 2);
+    const QString createdObsId = createCommit.value(u"observed_id"_s).toString();
+    QVERIFY(!createdObsId.isEmpty());
+    const QJsonObject createdObs = admin.request(u"observed-playlists"_s, {
+        {u"action"_s, u"read"_s}, {u"id"_s, createdObsId},
+    });
+    QVERIFY(ok(createdObs));
+    QCOMPARE(createdObs.value(u"title"_s).toString(), u"Brand New Upstream"_s);
+    QCOMPARE(createdObs.value(u"complete"_s).toBool(), true);
+    QCOMPARE(createdObs.value(u"items"_s).toArray().size(), 2);
+
+    // 2. Post-local-commit unified sync: edit observed playlist -> commit locally (hunks become empty!)
+    //    -> bump live Queue revision (must NOT cause stale-precondition!) -> sync review + commit!
+    auto d = admin.request(u"observed-diff"_s, {{u"id"_s, obsCompleteId}});
+    QVERIFY(ok(d));
+    // Remove Song B (index 1) and rename to "Synced Mix".
+    d = admin.request(u"observed-diff"_s, {
+        {u"action"_s, u"remove"_s}, {u"id"_s, obsCompleteId}, {u"diff_token"_s, d.value(u"diff_token"_s)}, {u"index"_s, 1},
+    });
+    QVERIFY(ok(d));
+    d = admin.request(u"observed-diff"_s, {
+        {u"action"_s, u"rename"_s}, {u"id"_s, obsCompleteId}, {u"diff_token"_s, d.value(u"diff_token"_s)}, {u"name"_s, u"Synced Mix"_s},
+    });
+    QVERIFY(ok(d));
+    d = admin.request(u"observed-diff"_s, {
+        {u"action"_s, u"add"_s}, {u"id"_s, obsCompleteId},
+        {u"items"_s, QJsonArray{QJsonObject{
+            {u"path"_s, u"muzaiten-ext:%1/trk-d"_s.arg(extId)},
+            {u"extension_connection_id"_s, connId},
+            {u"title"_s, u"Song D"_s},
+        }}},
+    });
+    QVERIFY(ok(d));
+    QJsonArray allHunks;
+    for (const auto &v : d.value(u"hunks"_s).toArray()) allHunks.append(v.toObject().value(u"id"_s));
+    QCOMPARE(allHunks.size(), 3);
+    // Commit locally! Afterwards hunks is EMPTY.
+    d = admin.request(u"observed-diff"_s, {
+        {u"action"_s, u"apply"_s}, {u"id"_s, obsCompleteId},
+        {u"diff_token"_s, d.value(u"diff_token"_s)}, {u"hunk_ids"_s, allHunks},
+    });
+    QVERIFY2(ok(d), qPrintable(QJsonDocument(d).toJson(QJsonDocument::Compact)));
+    QVERIFY(d.value(u"hunks"_s).toArray().isEmpty());
+
+    // Start sync review with empty hunk_ids after local commit.
+    const QJsonObject syncReview = admin.request(u"queue-playlist-remote"_s, {
+        {u"action"_s, u"review"_s}, {u"observed_id"_s, obsCompleteId},
+        {u"extension"_s, extId}, {u"connection"_s, connId},
+        {u"remote_playlist"_s, u"remote-1"_s}, {u"mode"_s, u"sync"_s},
+        {u"diff_token"_s, d.value(u"diff_token"_s)}, {u"hunk_ids"_s, QJsonArray{}},
+    });
+    QVERIFY2(ok(syncReview), qPrintable(QJsonDocument(syncReview).toJson(QJsonDocument::Compact)));
+    QCOMPARE(syncReview.value(u"mode"_s).toString(), u"sync"_s);
+    QCOMPARE(syncReview.value(u"removed"_s).toInt(), 1);
+    QCOMPARE(syncReview.value(u"added"_s).toInt(), 1);
+    QCOMPARE(syncReview.value(u"new_title"_s).toString(), u"Synced Mix"_s);
+    QCOMPARE(syncReview.value(u"queue_bound"_s).toBool(), false);
+    QCOMPARE(syncReview.value(u"can_commit"_s).toBool(), true);
+
+    // Mutate the live Queue (bumping queueRevision!) while standalone observed review is open!
+    QVERIFY(ok(admin.request(u"queue-append"_s, {{u"paths"_s, QJsonArray{fx.track1Path}}})));
+    QVERIFY(ok(admin.request(u"queue-append"_s, {{u"paths"_s, QJsonArray{fx.track2Path}}})));
+
+    // Commit MUST succeed without stale-precondition!
+    const QJsonObject syncCommit = admin.request(u"queue-playlist-remote"_s, {
+        {u"action"_s, u"commit"_s}, {u"review_id"_s, syncReview.value(u"review_id"_s)}, {u"confirmed"_s, true},
+    });
+    QVERIFY2(ok(syncCommit), qPrintable(QJsonDocument(syncCommit).toJson(QJsonDocument::Compact)));
+    QCOMPARE(syncCommit.value(u"verified"_s).toBool(), true);
+    QCOMPARE(syncCommit.value(u"title"_s).toString(), u"Synced Mix"_s);
+    QCOMPARE(syncCommit.value(u"removed"_s).toInt(), 1);
+    QCOMPARE(syncCommit.value(u"added"_s).toInt(), 1);
+    QCOMPARE(syncCommit.value(u"count"_s).toInt(), 3);
+    QCOMPARE(syncCommit.value(u"draft_reconciled"_s).toBool(), true);
+
+    // 3. Partial observed playlist: allowed in destinations and review, NEVER generates removals!
+    const QJsonObject partialDest = admin.request(u"queue-playlist-remote"_s, {
+        {u"action"_s, u"destinations"_s}, {u"observed_id"_s, obsPartialId},
+    });
+    QVERIFY2(ok(partialDest), qPrintable(QJsonDocument(partialDest).toJson(QJsonDocument::Compact)));
+    QCOMPARE(partialDest.value(u"destinations"_s).toArray().size(), 1);
+    QCOMPARE(partialDest.value(u"source_complete"_s).toBool(), false);
+    const QJsonObject partialSyncRev = admin.request(u"queue-playlist-remote"_s, {
+        {u"action"_s, u"review"_s}, {u"observed_id"_s, obsPartialId},
+        {u"extension"_s, extId}, {u"connection"_s, connId},
+        {u"remote_playlist"_s, u"remote-partial"_s}, {u"mode"_s, u"sync"_s},
+    });
+    QVERIFY2(ok(partialSyncRev), qPrintable(QJsonDocument(partialSyncRev).toJson(QJsonDocument::Compact)));
+    QCOMPARE(partialSyncRev.value(u"removed"_s).toInt(), 0);
+    QCOMPARE(partialSyncRev.value(u"partial_source"_s).toBool(), true);
+
+    // 4. Independent observed copy (`independent: true`) unlocked for destinations, list, and create/push!
+    const auto baseForFork = admin.request(u"observed-diff"_s, {{u"id"_s, obsCompleteId}});
+    const auto forked = admin.request(u"observed-diff"_s, {
+        {u"action"_s, u"fork"_s}, {u"id"_s, obsCompleteId},
+        {u"diff_token"_s, baseForFork.value(u"diff_token"_s)}, {u"name"_s, u"Independent Copy"_s},
+    });
+    QVERIFY2(ok(forked), qPrintable(QJsonDocument(forked).toJson(QJsonDocument::Compact)));
+    const QString indepId = forked.value(u"id"_s).toString();
+    QVERIFY(!indepId.isEmpty() && forked.value(u"independent"_s).toBool());
+
+    const QJsonObject indepDest = admin.request(u"queue-playlist-remote"_s, {
+        {u"action"_s, u"destinations"_s}, {u"observed_id"_s, indepId},
+    });
+    QVERIFY2(ok(indepDest), qPrintable(QJsonDocument(indepDest).toJson(QJsonDocument::Compact)));
+    QCOMPARE(indepDest.value(u"destinations"_s).toArray().size(), 1);
+    QCOMPARE(indepDest.value(u"source_independent"_s).toBool(), true);
+
+    const QJsonObject indepList = admin.request(u"queue-playlist-remote"_s, {
+        {u"action"_s, u"list"_s}, {u"observed_id"_s, indepId},
+        {u"extension"_s, extId}, {u"connection"_s, connId},
+    });
+    QVERIFY2(ok(indepList), qPrintable(QJsonDocument(indepList).toJson(QJsonDocument::Compact)));
+    // Not pinned to a single remote playlist!
+    QVERIFY(indepList.value(u"playlists"_s).toArray().size() >= 3);
+
+    const QJsonObject indepCreateRev = admin.request(u"queue-playlist-remote"_s, {
+        {u"action"_s, u"review"_s}, {u"observed_id"_s, indepId},
+        {u"extension"_s, extId}, {u"connection"_s, connId},
+        {u"mode"_s, u"create"_s}, {u"title"_s, u"From Independent Copy"_s},
+    });
+    QVERIFY2(ok(indepCreateRev), qPrintable(QJsonDocument(indepCreateRev).toJson(QJsonDocument::Compact)));
+    QCOMPARE(indepCreateRev.value(u"add_count"_s).toInt(), 3);
+    const QJsonObject indepCreateCommit = admin.request(u"queue-playlist-remote"_s, {
+        {u"action"_s, u"commit"_s}, {u"review_id"_s, indepCreateRev.value(u"review_id"_s)}, {u"confirmed"_s, true},
+    });
+    QVERIFY2(ok(indepCreateCommit), qPrintable(QJsonDocument(indepCreateCommit).toJson(QJsonDocument::Compact)));
+    QCOMPARE(indepCreateCommit.value(u"verified"_s).toBool(), true);
+    QCOMPARE(indepCreateCommit.value(u"count"_s).toInt(), 3);
+
+    // 5. Core playlist (`core_playlist_id`) with mixed local + extension tracks pushed to a new remote playlist
+    //    AND synced to an existing remote playlist, surviving unrelated live Queue edits!
+    const QJsonObject coreCreated = admin.request(u"playlist-create"_s, {
+        {u"name"_s, u"Core Mixed List"_s},
+        {u"items"_s, QJsonArray{
+            QJsonObject{{u"path"_s, fx.track1Path}},
+            QJsonObject{{u"path"_s, u"muzaiten-ext:%1/trk-a"_s.arg(extId)}, {u"extension_connection_id"_s, connId}, {u"title"_s, u"Song A"_s}},
+            QJsonObject{{u"path"_s, u"muzaiten-ext:%1/trk-d"_s.arg(extId)}, {u"extension_connection_id"_s, connId}, {u"title"_s, u"Song D"_s}},
+        }},
+    });
+    QVERIFY2(ok(coreCreated), qPrintable(QJsonDocument(coreCreated).toJson(QJsonDocument::Compact)));
+    const QString corePlId = coreCreated.value(u"core_id"_s).toString();
+    QVERIFY(!corePlId.isEmpty());
+
+    const QJsonObject coreDest = admin.request(u"queue-playlist-remote"_s, {
+        {u"action"_s, u"destinations"_s}, {u"core_playlist_id"_s, corePlId},
+    });
+    QVERIFY2(ok(coreDest), qPrintable(QJsonDocument(coreDest).toJson(QJsonDocument::Compact)));
+    QCOMPARE(coreDest.value(u"destinations"_s).toArray().size(), 1);
+    QCOMPARE(coreDest.value(u"source_title"_s).toString(), u"Core Mixed List"_s);
+    QCOMPARE(coreDest.value(u"queue_bound"_s).toBool(), false);
+
+    const QJsonObject coreCreateRev = admin.request(u"queue-playlist-remote"_s, {
+        {u"action"_s, u"review"_s}, {u"core_playlist_id"_s, corePlId},
+        {u"extension"_s, extId}, {u"connection"_s, connId},
+        {u"mode"_s, u"create"_s}, {u"title"_s, u"Core Exported Upstream"_s},
+    });
+    QVERIFY2(ok(coreCreateRev), qPrintable(QJsonDocument(coreCreateRev).toJson(QJsonDocument::Compact)));
+    QCOMPARE(coreCreateRev.value(u"add_count"_s).toInt(), 2);
+    QCOMPARE(coreCreateRev.value(u"skipped_count"_s).toInt(), 1);
+
+    // Bump live Queue revision again before committing Core playlist create!
+    QVERIFY(ok(admin.request(u"queue-clear"_s)));
+    const QJsonObject coreCreateCommit = admin.request(u"queue-playlist-remote"_s, {
+        {u"action"_s, u"commit"_s}, {u"review_id"_s, coreCreateRev.value(u"review_id"_s)}, {u"confirmed"_s, true},
+    });
+    QVERIFY2(ok(coreCreateCommit), qPrintable(QJsonDocument(coreCreateCommit).toJson(QJsonDocument::Compact)));
+    QCOMPARE(coreCreateCommit.value(u"verified"_s).toBool(), true);
+    QCOMPARE(coreCreateCommit.value(u"count"_s).toInt(), 2);
+
+    // Also sync Core playlist into an existing remote playlist (`remote-partial`).
+    const QJsonObject coreSyncRev = admin.request(u"queue-playlist-remote"_s, {
+        {u"action"_s, u"review"_s}, {u"core_playlist_id"_s, corePlId},
+        {u"extension"_s, extId}, {u"connection"_s, connId},
+        {u"remote_playlist"_s, u"remote-partial"_s}, {u"mode"_s, u"sync"_s},
+    });
+    QVERIFY2(ok(coreSyncRev), qPrintable(QJsonDocument(coreSyncRev).toJson(QJsonDocument::Compact)));
+    QCOMPARE(coreSyncRev.value(u"added"_s).toInt(), 1);
+    QCOMPARE(coreSyncRev.value(u"removed"_s).toInt(), 1);
+    QCOMPARE(coreSyncRev.value(u"skipped"_s).toInt(), 1);
+    QCOMPARE(coreSyncRev.value(u"new_title"_s).toString(), u"Core Mixed List"_s);
+    const QJsonObject coreSyncCommit = admin.request(u"queue-playlist-remote"_s, {
+        {u"action"_s, u"commit"_s}, {u"review_id"_s, coreSyncRev.value(u"review_id"_s)}, {u"confirmed"_s, true},
+    });
+    QVERIFY2(ok(coreSyncCommit), qPrintable(QJsonDocument(coreSyncCommit).toJson(QJsonDocument::Compact)));
+    QCOMPARE(coreSyncCommit.value(u"verified"_s).toBool(), true);
+    QCOMPARE(coreSyncCommit.value(u"title"_s).toString(), u"Core Mixed List"_s);
+    QCOMPARE(coreSyncCommit.value(u"count"_s).toInt(), 2);
+
+    admin.close();
+    fx.stop();
 }
 
 QTEST_GUILESS_MAIN(RuntimeIpcV2Test)

@@ -671,8 +671,10 @@ QJsonObject QueueSession::observedDiff(const ObservedPlaylists &store, const Obj
         hunks.append(Object{{"id"_L1, rename}, {"kind"_L1, "rename"_L1}, {"title"_L1, title},
                             {"from"_L1, -1}, {"to"_L1, -1}, {"selected"_L1, true}, {"recommendation"_L1, false}});
     }
-    const Array basis{target, base["revision"_L1], current["revision"_L1], title, linked, m_queueId,
-                      QString::number(m_player.queueRevision()), idsOf(m_player.queue()), rows, before, hunks};
+    const Array basis = linked
+        ? Array{target, base["revision"_L1], current["revision"_L1], title, linked, m_queueId,
+                QString::number(m_player.queueRevision()), idsOf(m_player.queue()), rows, before, hunks}
+        : Array{target, base["revision"_L1], current["revision"_L1], title, linked, rows, before, hunks};
     const auto token = QString::fromLatin1(QCryptographicHash::hash(
         QJsonDocument(basis).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex());
     auto out = base;
@@ -736,11 +738,13 @@ QJsonObject QueueSession::observedDiff(const ObservedPlaylists &store, const Obj
         auto result = materialize(applySelectedDiffHunks(baseline, live, diff, selected), before, rows);
         const auto resultTitle = selected.contains(rename) ? title : base["title"_L1].toString();
         if (action == "preview"_L1) {
-            for (const auto &v : std::as_const(result)) {
-                const auto row = v.toObject();
-                if (row.contains("source_account"_L1) && (row["source_account"_L1] != base["account"_L1]
-                    || row["source_extension"_L1] != base["extension"_L1]))
-                    return error(u"A selected row belongs to another account"_s, u"account-mismatch"_s);
+            if (!base["independent"_L1].toBool()) {
+                for (const auto &v : std::as_const(result)) {
+                    const auto row = v.toObject();
+                    if (row.contains("source_account"_L1) && (row["source_account"_L1] != base["account"_L1]
+                        || row["source_extension"_L1] != base["extension"_L1]))
+                        return error(u"A selected row belongs to another account"_s, u"account-mismatch"_s);
+                }
             }
             out.insert("items"_L1, result);
             out.insert("count"_L1, result.size());

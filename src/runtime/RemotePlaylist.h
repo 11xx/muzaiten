@@ -23,20 +23,29 @@ struct Plan {
     int readded = 0;
     int removed = 0;
     QString newTitle;
+    QString description;
+    bool partialSource = false;
 
     bool switchOnly() const;
+    bool isCreate() const;
     bool confirmed(const QJsonObject &args) const;
     QJsonObject preview(const ExtensionPlaylistDetail &before) const;
+    QJsonObject createPreview(int skipped = 0) const;
 };
 
 QJsonArray editableTargets(const ExtensionPlaylistList &list, const QString &only = {});
 bool complete(const ExtensionPlaylistDetail &detail);
 bool sameSnapshot(const ExtensionPlaylistDetail &before, const ExtensionPlaylistDetail &fresh);
 Plan plan(const ExtensionPlaylistDetail &before, const QVector<Row> &desired, const QString &mode);
+Plan planSync(const ExtensionPlaylistDetail &before, const QVector<Row> &desired,
+              const QString &desiredTitle, bool sourceComplete);
+Plan planCreate(const QString &title, const QString &description, const QVector<Row> &desired);
 Plan planSelected(const ExtensionPlaylistDetail &before, const QJsonObject &basis,
                   const QJsonObject &projection, const QJsonArray &hunkIds);
 bool matchesEffects(const ExtensionPlaylistDetail &before, const Plan &plan, const ExtensionPlaylistDetail &after);
 bool verified(const ExtensionPlaylistDetail &before, const Plan &plan,
               const ExtensionPlaylistApplyResult &receipt, const ExtensionPlaylistDetail &after);
+bool verifiedCreate(const Plan &plan, const ExtensionPlaylistApplyResult &receipt,
+                    const ExtensionPlaylistDetail &after);
 
 } // namespace RemotePlaylist

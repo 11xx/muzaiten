@@ -48,6 +48,8 @@ bool sameSnapshot(const ExtensionPlaylistDetail &before, const ExtensionPlaylist
 
 bool Plan::switchOnly() const { return mode == u"switch-manual"; }
 
+bool Plan::isCreate() const { return mode == u"create"; }
+
 bool Plan::confirmed(const QJsonObject &args) const
 {
     return error.isEmpty() && !ops.isEmpty() && args.value(u"confirmed"_s).toBool()
@@ -59,8 +61,33 @@ static bool offersManual(const ExtensionPlaylistDetail &before)
     return before.ordering != u"manual" && before.availableOrderings.contains(u"manual"_s);
 }
 
+QJsonObject Plan::createPreview(int skipped) const
+{
+    QString summary;
+    if (added == 0) summary = u"Create an empty playlist \"%1\" on the service."_s.arg(newTitle);
+    else if (added == 1) summary = u"Create playlist \"%1\" with 1 track on the service."_s.arg(newTitle);
+    else summary = u"Create playlist \"%1\" with %2 tracks on the service."_s.arg(newTitle).arg(added);
+    QString warning;
+    if (skipped == 1) warning = u"1 track is local or from another account and will be skipped."_s;
+    else if (skipped > 1) warning = u"%1 tracks are local or from another account and will be skipped."_s.arg(skipped);
+    QJsonArray items;
+    for (const auto &row : expected) {
+        items.append(QJsonObject{{u"item"_s, row.item}, {u"title"_s, row.title.isEmpty() ? row.item : row.title}});
+    }
+    return {{u"create"_s, true}, {u"remote_playlist"_s, QString{}}, {u"title"_s, newTitle},
+            {u"new_title"_s, newTitle}, {u"description"_s, description},
+            {u"remote_revision"_s, QString{}}, {u"ordering"_s, QString{}}, {u"mode"_s, u"create"_s},
+            {u"added"_s, added}, {u"add_count"_s, added}, {u"moved"_s, 0}, {u"readded"_s, 0},
+            {u"removed"_s, 0}, {u"skipped"_s, skipped}, {u"skipped_count"_s, skipped},
+            {u"items"_s, items}, {u"can_commit"_s, !ops.isEmpty() && error.isEmpty()},
+            {u"can_sync"_s, false}, {u"can_readd"_s, false}, {u"can_switch_manual"_s, false},
+            {u"can_manual"_s, false}, {u"summary"_s, summary}, {u"warning"_s, warning},
+            {u"affected"_s, QJsonArray{}}, {u"confirmation_required"_s, false}};
+}
+
 QJsonObject Plan::preview(const ExtensionPlaylistDetail &before) const
 {
+    if (isCreate()) return createPreview();
     QString summary;
     QString warning;
     if (mode == u"selected") {
@@ -68,10 +95,34 @@ QJsonObject Plan::preview(const ExtensionPlaylistDetail &before) const
         else if (removed) summary = u"Remove %1 selected entries from the service."_s.arg(removed);
         if (!newTitle.isEmpty()) {
             if (!summary.isEmpty()) summary += u' ';
-            summary += u"Rename the playlist to “%1”."_s.arg(newTitle);
+            summary += u"Rename the playlist to \"%1\"."_s.arg(newTitle);
         }
         if (removed)
             warning = u"A local copy preserves the original list. It cannot restore service entry dates or metadata."_s;
+    } else if (mode == u"sync") {
+        QStringList parts;
+        if (added == 1) parts.append(u"add 1 track"_s);
+        else if (added > 1) parts.append(u"add %1 tracks"_s.arg(added));
+        if (removed == 1) parts.append(u"remove 1 track"_s);
+        else if (removed > 1) parts.append(u"remove %1 tracks"_s.arg(removed));
+        if (moved == 1) parts.append(u"move 1 track"_s);
+        else if (moved > 1) parts.append(u"move %1 tracks"_s.arg(moved));
+        if (!newTitle.isEmpty()) parts.append(u"rename to \"%1\""_s.arg(newTitle));
+        if (parts.isEmpty()) {
+            summary = partialSource
+                ? u"No additions or rename to send. Removals require a complete local read."_s
+                : before.ordering == u"top-voted"
+                ? u"Vote order cannot predict the position of additions. Review a separate switch to Manual if available."_s
+                : u"Playlist is already in sync with the service."_s;
+        } else {
+            summary = u"Sync changes: %1."_s.arg(parts.join(u", "_s));
+        }
+        QStringList warnings;
+        if (removed)
+            warnings.append(u"A local copy preserves the original list. It cannot restore service entry dates or metadata."_s);
+        if (partialSource)
+            warnings.append(u"Partial local read: removals are skipped until the full playlist is loaded."_s);
+        warning = warnings.join(u' ');
     } else if (switchOnly()) {
         summary = u"Switch to Manual only. Review the revealed order before making further edits."_s;
     } else if (mode == u"manual") {
@@ -85,12 +136,15 @@ QJsonObject Plan::preview(const ExtensionPlaylistDetail &before) const
                       "A local snapshot preserves the original list but cannot restore service dates, keys or metadata."_s;
     } else {
         summary = u"Add %1 missing tracks only. Keep existing entries and %2 ordering."_s.arg(added).arg(before.ordering);
+        if (partialSource)
+            warning = u"Partial local read: removals require a complete local read."_s;
     }
     return {{u"remote_playlist"_s, before.playlistId}, {u"title"_s, before.title},
             {u"remote_revision"_s, before.revision}, {u"ordering"_s, before.ordering}, {u"mode"_s, mode},
             {u"added"_s, added}, {u"moved"_s, moved}, {u"readded"_s, readded},
-            {u"removed"_s, removed}, {u"new_title"_s, newTitle},
-            {u"can_commit"_s, !ops.isEmpty() && error.isEmpty()}, {u"can_readd"_s, before.ordering == u"newest-first"},
+            {u"removed"_s, removed}, {u"new_title"_s, newTitle}, {u"partial_source"_s, partialSource},
+            {u"can_commit"_s, !ops.isEmpty() && error.isEmpty()}, {u"can_sync"_s, true},
+            {u"can_readd"_s, before.ordering == u"newest-first"},
             {u"can_switch_manual"_s, offersManual(before)}, {u"can_manual"_s, before.ordering == u"manual"},
             {u"summary"_s, summary}, {u"warning"_s, warning}, {u"affected"_s, affected},
             {u"confirmation_required"_s, readded > 0}};
@@ -317,12 +371,158 @@ Plan plan(const ExtensionPlaylistDetail &before, const QVector<Row> &desired, co
     return result;
 }
 
+Plan planCreate(const QString &title, const QString &description, const QVector<Row> &desired)
+{
+    const QString trimmed = title.trimmed();
+    if (trimmed.isEmpty() || trimmed.contains(QChar::Null))
+        return refuse(u"Enter a playlist title."_s);
+    if (description.contains(QChar::Null))
+        return refuse(u"Invalid playlist description."_s);
+    Plan result;
+    result.mode = u"create"_s;
+    result.newTitle = trimmed;
+    result.description = description;
+    ExtensionPlaylistDiffOp op;
+    op.op = u"create"_s;
+    op.title = trimmed;
+    op.description = description;
+    for (const auto &row : desired) {
+        if (row.item.trimmed().isEmpty() || row.item.contains(QChar::Null))
+            return refuse(u"Missing service track identity."_s);
+        op.items.append(row.item);
+        result.expected.append({row.item, {}, row.title, {}});
+        ++result.added;
+    }
+    result.ops.append(std::move(op));
+    return result;
+}
+
+Plan planSync(const ExtensionPlaylistDetail &before, const QVector<Row> &desired,
+              const QString &desiredTitle, bool sourceComplete)
+{
+    if (!editable(before))
+        return refuse(u"Review needs a complete editable playlist with known ordering and exact entry identities."_s);
+    if (desiredTitle.contains(QChar::Null))
+        return refuse(u"Invalid playlist title."_s);
+    for (const auto &row : desired) {
+        if (row.item.trimmed().isEmpty() || row.item.contains(QChar::Null))
+            return refuse(u"Missing service track identity."_s);
+    }
+
+    Plan result;
+    result.mode = u"sync"_s;
+    result.partialSource = !sourceComplete;
+
+    QVector<Row> existing;
+    existing.reserve(before.items.size());
+    QHash<QString, qsizetype> byKey;
+    QHash<QString, QVector<qsizetype>> byItem;
+    for (const auto &entry : before.items) {
+        const qsizetype idx = existing.size();
+        byKey.insert(entry.occurrenceKey, idx);
+        byItem[entry.item].append(idx);
+        existing.append(rowOf(entry));
+    }
+
+    QVector<qsizetype> matched(desired.size(), -1);
+    QVector<bool> used(existing.size(), false);
+    for (qsizetype i = 0; i < desired.size(); ++i) {
+        if (desired[i].key.isEmpty()) continue;
+        const qsizetype idx = byKey.value(desired[i].key, -1);
+        if (idx >= 0 && !used[idx] && existing[idx].item == desired[i].item) {
+            matched[i] = idx;
+            used[idx] = true;
+        }
+    }
+    for (qsizetype i = 0; i < desired.size(); ++i) {
+        if (matched[i] >= 0) continue;
+        const auto it = byItem.constFind(desired[i].item);
+        if (it == byItem.cend()) continue;
+        for (const qsizetype idx : *it) {
+            if (!used[idx]) {
+                matched[i] = idx;
+                used[idx] = true;
+                break;
+            }
+        }
+    }
+
+    // Never generate removals from an incomplete local read.
+    QVector<Row> sim;
+    sim.reserve(existing.size());
+    for (qsizetype j = 0; j < existing.size(); ++j) {
+        if (used[j] || !sourceComplete) {
+            sim.append(existing[j]);
+            continue;
+        }
+        auto &op = result.ops.emplaceBack();
+        op.op = u"remove"_s;
+        op.item = existing[j].item;
+        op.occurrenceKey = existing[j].key;
+        ++result.removed;
+        QJsonObject affected{{u"item"_s, existing[j].item},
+                             {u"title"_s, existing[j].title.isEmpty() ? existing[j].item : existing[j].title},
+                             {u"position"_s, j + 1}, {u"occurrence_key"_s, existing[j].key}};
+        if (existing[j].addedAtMs) affected.insert(u"added_at_ms"_s, *existing[j].addedAtMs);
+        result.affected.append(affected);
+    }
+
+    QVector<Row> desiredSurvivors;
+    QVector<Row> additions;
+    for (qsizetype i = 0; i < desired.size(); ++i) {
+        if (matched[i] >= 0) desiredSurvivors.append(existing[matched[i]]);
+        else additions.append({desired[i].item, {}, desired[i].title, {}});
+    }
+    if (!sourceComplete) {
+        for (qsizetype j = 0; j < existing.size(); ++j) {
+            if (!used[j]) desiredSurvivors.append(existing[j]);
+        }
+    }
+
+    if (before.ordering == u"manual") {
+        for (qsizetype i = 0; i < desiredSurvivors.size(); ++i) {
+            if (desiredSurvivors[i].key == sim[i].key) continue;
+            const auto found = std::ranges::find(sim, desiredSurvivors[i].key, &Row::key);
+            if (found == sim.end()) continue;
+            ExtensionPlaylistDiffOp op;
+            op.op = u"move_before"_s;
+            op.occurrenceKey = desiredSurvivors[i].key;
+            op.beforeOccurrenceKey = sim[i].key;
+            result.ops.append(std::move(op));
+            sim.move(found - sim.begin(), i);
+            ++result.moved;
+        }
+    }
+
+    if (before.ordering == u"top-voted") {
+        result.expected = sim;
+    } else {
+        for (const auto &row : additions) {
+            ExtensionPlaylistDiffOp op;
+            op.op = u"add"_s;
+            op.item = row.item;
+            result.ops.append(std::move(op));
+            ++result.added;
+        }
+        result.expected = before.ordering == u"newest-first" ? additions + sim : sim + additions;
+    }
+
+    const QString trimmedTitle = desiredTitle.trimmed();
+    if (!trimmedTitle.isEmpty() && trimmedTitle != before.title) {
+        auto &op = result.ops.emplaceBack();
+        op.op = u"rename"_s;
+        op.title = trimmedTitle;
+        result.newTitle = trimmedTitle;
+    }
+    return result;
+}
+
 bool matchesEffects(const ExtensionPlaylistDetail &before, const Plan &plan, const ExtensionPlaylistDetail &after)
 {
     if (!complete(before) || !complete(after) || !plan.error.isEmpty() || plan.ops.isEmpty()
         || after.playlistId != before.playlistId || after.revision == before.revision
         || after.title != (plan.newTitle.isEmpty() ? before.title : plan.newTitle)
-        || (plan.mode == u"selected" && !after.editable)
+        || ((plan.mode == u"selected" || plan.mode == u"sync") && !after.editable)
         || after.ordering != (plan.switchOnly() ? u"manual"_s : before.ordering)) return false;
     QHash<QString, Row> original;
     for (const auto &row : before.items) original.insert(row.occurrenceKey, rowOf(row));
@@ -365,6 +565,25 @@ bool verified(const ExtensionPlaylistDetail &before, const Plan &plan,
             || receipt.occurrenceKeys[index++] != qMakePair(row.item, row.occurrenceKey)) return false;
     }
     return index == receipt.occurrenceKeys.size();
+}
+
+bool verifiedCreate(const Plan &plan, const ExtensionPlaylistApplyResult &receipt,
+                    const ExtensionPlaylistDetail &after)
+{
+    if (!plan.isCreate() || !plan.error.isEmpty() || plan.ops.isEmpty()
+        || !complete(after) || !after.editable || receipt.playlistId.isEmpty()
+        || after.playlistId != receipt.playlistId || after.revision != receipt.revision
+        || after.title != plan.newTitle || after.items.size() != plan.expected.size())
+        return false;
+    for (qsizetype i = 0; i < plan.expected.size(); ++i) {
+        if (after.items[i].item != plan.expected[i].item) return false;
+    }
+    if (receipt.occurrenceKeys.size() != after.items.size()) return false;
+    for (qsizetype i = 0; i < after.items.size(); ++i) {
+        const auto &row = after.items[i];
+        if (receipt.occurrenceKeys[i] != qMakePair(row.item, row.occurrenceKey)) return false;
+    }
+    return true;
 }
 
 } // namespace RemotePlaylist

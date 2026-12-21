@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #define CHECK(expr)                                                                         \
     do {                                                                                    \
@@ -408,6 +410,189 @@ static void test_playlist_prompts(void) {
     mzt_close_all_popups(ui);
 }
 
+static bool dlg_click_label(mzt_ui *u, mzt_ipc *c, const char *label) {
+    umber_frame frame;
+    if (!mzt_ui_build_frame(u, 1280, 800, mzt_ipc_get_state(c), renderer, &frame)) return false;
+    for (int i = 0; i < u->dlg.hit_count; ++i) {
+        const mzt_dlg_hit *h = &u->dlg.hits[i];
+        if (h->kind == MZT_DHIT_NONE || strcmp(h->label, label) != 0) continue;
+        return mzt_dialogs_handle_pointer_down(u, h->rect.x + h->rect.width * 0.5f,
+                                               h->rect.y + h->rect.height * 0.5f, c, NULL);
+    }
+    return false;
+}
+
+static bool dlg_has_label(mzt_ui *u, mzt_ipc *c, const char *label) {
+    umber_frame frame;
+    if (!mzt_ui_build_frame(u, 1280, 800, mzt_ipc_get_state(c), renderer, &frame)) return false;
+    for (int i = 0; i < u->dlg.hit_count; ++i) {
+        const mzt_dlg_hit *h = &u->dlg.hits[i];
+        if (h->kind != MZT_DHIT_NONE && strcmp(h->label, label) == 0) return true;
+    }
+    return false;
+}
+
+static unsigned long long next_cmd(int peer, mzt_ipc *c, const char *want_cmd, char *wire_out, size_t wire_cap) {
+    (void)mzt_ipc_poll(c, 0);
+    for (;;) {
+        char line[16384];
+        size_t n = 0;
+        do {
+            CHECK(n + 1 < sizeof(line) && recv(peer, line + n, 1, MSG_DONTWAIT) == 1);
+        } while (line[n++] != '\n');
+        line[n] = '\0';
+        mzt_json *req = mzt_json_parse(line, n);
+        CHECK(req != NULL);
+        const char *cmd = mzt_obs_text(req, "command");
+        if (strcmp(cmd, want_cmd) == 0) {
+            unsigned long long id = mzt_json_u64(mzt_json_get(req, "request_id"), 0);
+            if (wire_out && wire_cap > 0) snprintf(wire_out, wire_cap, "%s", line);
+            mzt_json_free(req);
+            CHECK(id > 0);
+            return id;
+        }
+        mzt_json_free(req);
+    }
+}
+
+static void send_reply(int peer, mzt_ipc *c, unsigned long long id, const char *body_json) {
+    CHECK(dprintf(peer, "{\"request_id\":%llu,%s\n", id, body_json + 1) > 0);
+    (void)mzt_ipc_poll(c, 0);
+}
+
+static void test_remote_playlist_create_sync_and_unlocks(void) {
+    mzt_ui *u = mzt_ui_create(mzt_renderer_measure_core(renderer));
+    mzt_ipc *c = mzt_ipc_create();
+    CHECK(u != NULL && c != NULL);
+    int pair[2] = {-1, -1};
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    CHECK(mzt_ipc_attach_socket(c, pair[0]));
+    int peer = pair[1];
+    mzt_ipc_state *st = (mzt_ipc_state *)mzt_ipc_get_state(c);
+    st->conn = MZT_CONN_CONNECTED;
+    st->hello_done = st->multiplexed_requests = true;
+    st->protocol_version = 2;
+    st->playlists_loaded = true;
+    st->queue_revision = 5;
+
+    /* Seed a writable playlists.write extension and a Core playlist. */
+    st->extension_count = 1U;
+    st->extensions = calloc(1U, sizeof(*st->extensions));
+    CHECK(st->extensions != NULL);
+    snprintf(st->extensions[0].id, sizeof(st->extensions[0].id), "fixture.writer");
+    snprintf(st->extensions[0].name, sizeof(st->extensions[0].name), "Writer");
+    st->extensions[0].enabled = true;
+    st->extensions[0].connected = true;
+    st->extensions[0].granted_count = 1;
+    st->extensions[0].granted = calloc(1U, sizeof(*st->extensions[0].granted));
+    CHECK(st->extensions[0].granted != NULL);
+    snprintf(st->extensions[0].granted[0], sizeof(st->extensions[0].granted[0]), "playlists.write");
+    st->extensions[0].connection_count = 1;
+    st->extensions[0].connections = calloc(1U, sizeof(*st->extensions[0].connections));
+    CHECK(st->extensions[0].connections != NULL);
+    snprintf(st->extensions[0].connections[0].connection, sizeof(st->extensions[0].connections[0].connection), "conn-1");
+    st->extensions[0].connections[0].generation = 1;
+    st->extensions[0].connections[0].connected = true;
+
+    st->playlist_count = 1U;
+    st->playlists = calloc(1U, sizeof(*st->playlists));
+    CHECK(st->playlists != NULL);
+    st->playlists[0].id = 7;
+    snprintf(st->playlists[0].core_id, sizeof(st->playlists[0].core_id), "pl-core-1");
+    snprintf(st->playlists[0].name, sizeof(st->playlists[0].name), "Roadtrip Core");
+    st->playlists[0].track_count = 3;
+
+    /* 1. Playlists view exposes "Review upstream..." and "New service playlist..." for Core playlists. */
+    mzt_ui_set_view(u, MZT_VIEW_PLAYLISTS);
+    u->selected_is_snapshot = false;
+    u->selected_playlist = 0;
+    u->observed.id[0] = '\0';
+    umber_frame f;
+    CHECK(mzt_ui_build_frame(u, 1280, 800, st, renderer, &f));
+    gishur_box rev_box, cr_box;
+    CHECK(mzt_find_box(&u->last_gframe, ID_PL_REMOTE_REVIEW, &rev_box));
+    CHECK(mzt_find_box(&u->last_gframe, ID_PL_REMOTE_CREATE, &cr_box));
+
+    /* 2. Open Core playlist remote push -> Create new playlist on Account -> confirm create! */
+    mzt_dialogs_open_remote_push_playlist(u, 7, "pl-core-1", "Roadtrip Core", c, NULL);
+    char wire[16384];
+    unsigned long long rid = next_cmd(peer, c, "queue-playlist-remote", wire, sizeof(wire));
+    CHECK(strstr(wire, "\"core_playlist_id\":\"pl-core-1\"") != NULL);
+    send_reply(peer, c, rid,
+        "{\"ok\":true,\"queue_revision\":5,\"queue_bound\":false,\"source_title\":\"Roadtrip Core\","
+        "\"source_complete\":true,\"destinations\":[{\"extension\":\"fixture.writer\",\"connection\":\"conn-1\",\"label\":\"Writer (Owner)\"}]}");
+    CHECK(dlg_click_label(u, c, "Extension account 1"));
+    rid = next_cmd(peer, c, "queue-playlist-remote", wire, sizeof(wire));
+    CHECK(strstr(wire, "\"action\":\"list\"") != NULL && strstr(wire, "\"core_playlist_id\":\"pl-core-1\"") != NULL);
+    send_reply(peer, c, rid, "{\"ok\":true,\"playlists\":[{\"id\":\"rem-1\",\"title\":\"Existing\"}],\"can_create\":true}");
+    CHECK(dlg_has_label(u, c, "Create new playlist on Writer (Owner)..."));
+    CHECK(strcmp(p6_text_input_text(&u->dlg.inputs[0]), "Roadtrip Core") == 0);
+    CHECK(dlg_click_label(u, c, "Create new playlist on Writer (Owner)..."));
+    rid = next_cmd(peer, c, "queue-playlist-remote", wire, sizeof(wire));
+    CHECK(strstr(wire, "\"action\":\"review\"") != NULL && strstr(wire, "\"mode\":\"create\"") != NULL &&
+          strstr(wire, "\"title\":\"Roadtrip Core\"") != NULL);
+    send_reply(peer, c, rid,
+        "{\"ok\":true,\"create\":true,\"mode\":\"create\",\"title\":\"Roadtrip Core\",\"added\":2,\"add_count\":2,"
+        "\"skipped\":1,\"skipped_count\":1,\"can_commit\":true,\"review_id\":\"rev-create-1\","
+        "\"summary\":\"Create playlist \\\"Roadtrip Core\\\" with 2 tracks on the service.\","
+        "\"items\":[{\"item\":\"a\",\"title\":\"Song A\"},{\"item\":\"b\",\"title\":\"Song B\"}]}");
+    /* Bump queue_revision: standalone Core playlist review MUST stay valid! */
+    st->queue_revision = 99;
+    CHECK(dlg_click_label(u, c, "Confirm create playlist"));
+    rid = next_cmd(peer, c, "queue-playlist-remote", wire, sizeof(wire));
+    CHECK(strstr(wire, "\"action\":\"commit\"") != NULL && strstr(wire, "\"review_id\":\"rev-create-1\"") != NULL &&
+          strstr(wire, "\"confirmed\":true") != NULL);
+    send_reply(peer, c, rid, "{\"ok\":true,\"verified\":true,\"create\":true,\"summary\":\"Created playlist on the service and saved it locally.\"}");
+    CHECK(mzt_ui_build_frame(u, 1280, 800, st, renderer, &f));
+    mzt_dialogs_close(u, NULL);
+
+    /* 3. "Review upstream..." visible on independent AND partial observed playlists;
+     *    post-local-commit (0 hunks) dispatches unified mode: "sync"! */
+    mzt_dialogs_open_observed_edit(u, "obs-indep", c, NULL);
+    rid = next_cmd(peer, c, "observed-diff", wire, sizeof(wire));
+    send_reply(peer, c, rid,
+        "{\"ok\":true,\"id\":\"obs-indep\",\"title\":\"Local Fork\",\"diff_token\":\"tok-indep\","
+        "\"complete\":false,\"independent\":true,\"collection_kind\":\"finite\",\"items\":[{\"title\":\"T1\"}],\"hunks\":[]}");
+    CHECK(dlg_has_label(u, c, "Review upstream..."));
+    mzt_dialogs_close(u, NULL);
+
+    /* Complete post-local-commit observed playlist (hunks empty) -> unified sync flow. */
+    mzt_dialogs_open_observed_edit(u, "obs-sync", c, NULL);
+    rid = next_cmd(peer, c, "observed-diff", wire, sizeof(wire));
+    send_reply(peer, c, rid,
+        "{\"ok\":true,\"id\":\"obs-sync\",\"title\":\"Renamed Locally\",\"diff_token\":\"tok-sync\","
+        "\"complete\":true,\"independent\":false,\"collection_kind\":\"finite\",\"items\":[{\"title\":\"T1\"}],\"hunks\":[]}");
+    CHECK(dlg_click_label(u, c, "Review upstream..."));
+    rid = next_cmd(peer, c, "queue-playlist-remote", wire, sizeof(wire));
+    send_reply(peer, c, rid,
+        "{\"ok\":true,\"queue_revision\":99,\"queue_bound\":false,\"source_complete\":true,"
+        "\"destinations\":[{\"extension\":\"fixture.writer\",\"connection\":\"conn-1\",\"label\":\"Writer\"}]}");
+    CHECK(dlg_click_label(u, c, "Extension account 1"));
+    rid = next_cmd(peer, c, "queue-playlist-remote", wire, sizeof(wire));
+    send_reply(peer, c, rid, "{\"ok\":true,\"playlists\":[{\"id\":\"rem-1\",\"title\":\"Old Title\"}],\"can_create\":true}");
+    CHECK(dlg_click_label(u, c, "Remote playlist 1"));
+    rid = next_cmd(peer, c, "queue-playlist-remote", wire, sizeof(wire));
+    CHECK(strstr(wire, "\"action\":\"review\"") != NULL && strstr(wire, "\"mode\":\"sync\"") != NULL);
+    send_reply(peer, c, rid,
+        "{\"ok\":true,\"mode\":\"sync\",\"remote_playlist\":\"rem-1\",\"remote_revision\":\"r1\","
+        "\"title\":\"Old Title\",\"new_title\":\"Renamed Locally\",\"ordering\":\"manual\","
+        "\"added\":0,\"removed\":1,\"moved\":0,\"skipped\":0,\"can_commit\":true,\"can_sync\":true,"
+        "\"review_id\":\"rev-sync-1\",\"summary\":\"Sync changes: remove 1 track, rename to \\\"Renamed Locally\\\".\","
+        "\"affected\":[{\"item\":\"trk-b\",\"title\":\"Song B\",\"position\":2,\"occurrence_key\":\"occ-2\"}]}");
+    st->queue_revision = 150;
+    CHECK(dlg_click_label(u, c, "Confirm upstream sync"));
+    rid = next_cmd(peer, c, "queue-playlist-remote", wire, sizeof(wire));
+    CHECK(strstr(wire, "\"action\":\"commit\"") != NULL && strstr(wire, "\"review_id\":\"rev-sync-1\"") != NULL &&
+          strstr(wire, "\"confirmed\":true") != NULL);
+    send_reply(peer, c, rid, "{\"ok\":true,\"verified\":true,\"summary\":\"Verified and synced playlist changes on the service.\"}");
+    CHECK(mzt_ui_build_frame(u, 1280, 800, st, renderer, &f));
+    mzt_dialogs_close(u, NULL);
+
+    mzt_ui_destroy(u);
+    mzt_ipc_destroy(c);
+    close(peer);
+}
+
 int main(void) {
     CHECK(getenv("MUZAITEN_STATE_ROOT") != NULL);
     mzt_paths paths;
@@ -432,6 +617,7 @@ int main(void) {
     test_add_to_playlist_observed_and_extension();
     test_delete_playlist_confirmation();
     test_playlist_prompts();
+    test_remote_playlist_create_sync_and_unlocks();
 
     mzt_access_destroy(access_state);
     mzt_ipc_destroy(ipc);
