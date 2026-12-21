@@ -6,6 +6,7 @@
 #include "core/Track.h"
 #include "domain/CoreStore.h"
 #include "domain/DomainCommands.h"
+#include "extensions/CatalogueObservation.h"
 #include "extensions/ExtensionArtwork.h"
 #include "extensions/ExtensionCatalogue.h"
 #include "ipc/IpcServer.h"
@@ -340,6 +341,8 @@ private:
         std::optional<ExtensionCatalogue::Session> lastSession;
         quint64 lastPageSerial = 0;
         quint64 lastDetailSerial = 0;
+        Async::RequestId lastPageRequestId = 0;
+        Async::RequestId lastDetailRequestId = 0;
         std::optional<ExtensionCatalogue::Result> lastPageResult;
         std::optional<ExtensionCatalogue::Result> lastDetailResult;
         ExtensionCatalogue::Query pageQuery;
@@ -530,6 +533,35 @@ private:
     QJsonObject handleObservedPlaylists(const QJsonObject &args, const QString &actor);
     QJsonObject handlePlaylistsList(const QJsonObject &args);
     QJsonObject handlePlaylistTracks(const QJsonObject &args);
+    struct PlaylistTrackInput {
+        QString path;
+        QString extensionConnectionId;
+        QString recordingId;
+        QString listingId;
+        QString title;
+        QString artist;
+        QString album;
+        qint64 durationMs = 0;
+        QUuid catalogueRouteId;
+        quint64 catalogueSerial = 0;
+        std::optional<qsizetype> catalogueRow;
+        bool hasCatalogueCoords = false;
+        bool catalogueDetail = false;
+        bool isExtension = false;
+    };
+    struct ResolvedPlaylistExtensionCandidate {
+        Track track;
+        std::optional<ExtensionCatalogue::ObservationSelection> catalogueSelection;
+    };
+    static bool parsePlaylistAddInputs(const QJsonObject &args, QVector<PlaylistTrackInput> &out, QString &errorOut);
+    ResolvedPlaylistExtensionCandidate buildExtensionPlaylistCandidate(const PlaylistTrackInput &input) const;
+    void resolveCorePlaylistInputs(QVector<PlaylistTrackInput> inputs,
+        std::function<void(QVector<Track>, std::optional<std::uint64_t>, bool admittedExtension)> done,
+        std::function<void(QJsonObject)> reject);
+    bool resolveLegacyPlaylistInputs(const QVector<PlaylistTrackInput> &inputs, bool strictLocalFiles,
+        QVector<Track> &out, QString &errorOut) const;
+    QJsonObject enrichObservedAddArgs(const QJsonObject &args) const;
+
     void readPlaylistAlbums(const QJsonObject &args, bool create,
         std::function<void(const QVector<Track> &, std::optional<std::uint64_t>)> apply,
         IpcServer::Reply reject);

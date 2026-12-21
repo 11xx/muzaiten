@@ -3234,6 +3234,16 @@ static void resolve_add_pl_target(const mzt_ui *ui, const mzt_ipc_state *ipc, ad
     }
     out->present = true;
     bool found = lookup_track_target(ui, ipc, p0, out);
+    if (!found && ui->modal_add_pl_item_count > 0 && ui->modal_add_pl_items != NULL) {
+        const mzt_playlist_add_item *it0 = &ui->modal_add_pl_items[0];
+        if (it0->title[0] != '\0') {
+            cat_copy(out->title, sizeof(out->title), it0->title);
+            format_artist_album(it0->artist, it0->album, out->subtitle, sizeof(out->subtitle));
+            format_pl_duration(it0->duration_sec, out->duration, sizeof(out->duration));
+            cat_copy(out->art_path, sizeof(out->art_path), it0->path);
+            found = true;
+        }
+    }
     if (!found) {
         const char *slash = strrchr(p0, '/');
         const char *base = (slash != NULL && slash[1] != '\0') ? slash + 1 : p0;
@@ -3432,8 +3442,18 @@ static void emit_add_pl_rows(mzt_ui *ui, const mzt_ipc_state *ipc, const gishur_
         float name_x = badge.x + badge.width + 10.0f;
         float name_w = fmaxf(40.0f, cb.x - 8.0f - name_x);
         uint32_t style = selected ? STYLE_SMALL_BOLD : STYLE_SMALL_MEDIUM;
+        char obs_origin[128] = "";
+        bool is_obs = use_ipc_pl && mzt_add_pl_is_observed(ui, ipc, idx, NULL, obs_origin, sizeof(obs_origin));
         bool dup = mzt_add_pl_has_duplicate_name(ipc, use_ipc_pl, idx);
-        if (dup && use_ipc_pl && ipc != NULL && (size_t)idx < ipc->playlist_count) {
+        if (is_obs) {
+            gishur_box nb = {name_x, ry + 6.0f, name_w, 18.0f, gishur_attach_idx_invalid(), 0U};
+            gishur_box sb = {name_x, ry + 24.0f, name_w, 16.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text(ui, ID_ROOT, &nb, mzt_arena_ellipsize(ui, pname, name_w, style),
+                          style, th->text_primary, false, false, lclip);
+            const char *origin = obs_origin[0] != '\0' ? obs_origin : "Saved playlist (draft)";
+            mzt_emit_text(ui, ID_ROOT, &sb, mzt_arena_ellipsize(ui, origin, name_w, STYLE_CAPTION),
+                          STYLE_CAPTION, selected ? th->text_on_sel_secondary : th->text_secondary, false, false, lclip);
+        } else if (dup && use_ipc_pl && ipc != NULL && (size_t)idx < ipc->playlist_count) {
             gishur_box nb = {name_x, ry + 6.0f, name_w, 18.0f, gishur_attach_idx_invalid(), 0U};
             gishur_box sb = {name_x, ry + 24.0f, name_w, 16.0f, gishur_attach_idx_invalid(), 0U};
             mzt_emit_text(ui, ID_ROOT, &nb, mzt_arena_ellipsize(ui, pname, name_w, style),

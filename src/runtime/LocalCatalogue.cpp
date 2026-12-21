@@ -10,7 +10,9 @@
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
 #include "db/SqlUtil.h"
+#include "musicdata/CodecError.h"
 #include "musicdata/ReaderRules.h"
+#include "musicdata/TypeId.h"
 #include "runtime/CoreErrorClassify.h"
 #include "scanner/TagRating.h"
 #include "scanner/TagReader.h"
@@ -35,6 +37,18 @@ T requireRead(CoreResult<T> result, const QString &operation = QStringLiteral("l
 {
     if (!result) throw AsyncStoreRejection(Async::errorFromCore(result.error(), operation));
     if constexpr (!std::is_void_v<T>) return std::move(*result);
+}
+
+bool validConnectionTypeId(const QString &value)
+{
+    if (value.isEmpty()) return false;
+    try {
+        const auto raw = value.toStdString();
+        const auto parsed = muzaiten::musicdata::TypeId::parse(raw);
+        return parsed.prefix == "connection" && parsed.format() == raw;
+    } catch (const muzaiten::musicdata::CodecError &) {
+        return false;
+    }
 }
 
 } // namespace
@@ -69,6 +83,11 @@ PlaylistOccurrenceInput playlistInput(const PlaylistItem &item, bool replaceMatc
         if (replaceMatch) {
             eraseMember(value, "connection");
             eraseMember(value, "source");
+        }
+        const bool publicListing = item.extensionListing && !item.extensionListing->accountScoped;
+        if (!item.localFile && !item.boundSourceId.startsWith(QLatin1String("file_"))
+            && !publicListing && validConnectionTypeId(item.connectionId)) {
+            setText(value, "connection", item.connectionId);
         }
     } else {
         auto *existingDisplay = editMember(value, "display");

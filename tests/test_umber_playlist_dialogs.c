@@ -271,6 +271,63 @@ static void test_add_to_playlist_selector(void) {
     CHECK(ui->active_modal == MZT_MODAL_NONE);
 }
 
+static void test_add_to_playlist_observed_and_extension(void) {
+    seed_playlists();
+    mzt_json_free(state->workflows[MZT_WORKFLOW_OBS_LIST].data);
+    const char *obs_json =
+        "{\"ok\":true,\"playlists\":["
+        "{\"id\":\"obs-ytm-1\",\"title\":\"YTM Favorites\",\"count\":14,"
+        "\"extension\":\"ytm\",\"service\":\"youtube-music\",\"collection_kind\":\"finite\",\"independent\":false},"
+        "{\"id\":\"obs-gen-1\",\"title\":\"Auto Mix\",\"count\":25,"
+        "\"extension\":\"ytm\",\"service\":\"youtube-music\",\"collection_kind\":\"generated\",\"independent\":false}"
+        "]}";
+    state->workflows[MZT_WORKFLOW_OBS_LIST].data = mzt_json_parse(obs_json, strlen(obs_json));
+    CHECK(state->workflows[MZT_WORKFLOW_OBS_LIST].data != NULL);
+
+    mzt_playlist_add_item ext_item = {0};
+    snprintf(ext_item.path, sizeof(ext_item.path), "muzaiten-ext:ytm/vid-77");
+    snprintf(ext_item.ext_connection_id, sizeof(ext_item.ext_connection_id), "conn-1");
+    snprintf(ext_item.title, sizeof(ext_item.title), "Midnight Stream");
+    snprintf(ext_item.artist, sizeof(ext_item.artist), "Stream Artist");
+    snprintf(ext_item.album, sizeof(ext_item.album), "Stream Album");
+    ext_item.duration_sec = 212.0;
+    ext_item.catalogue_row = 2;
+    ext_item.has_catalogue_coords = true;
+    snprintf(ext_item.catalogue_route, sizeof(ext_item.catalogue_route), "route-abc");
+    ext_item.catalogue_serial = 9U;
+
+    CHECK(mzt_ui_set_add_pl_items(ui, &ext_item, 1));
+    mzt_add_pl_reset_state(ui, state);
+    ui->active_modal = MZT_MODAL_ADD_TO_PLAYLIST;
+    p6_text_input_set_focused(&ui->add_pl_search_input, true, 1ULL);
+    draw_and_audit();
+
+    /* Extension track metadata renders in song bar and finite observed playlist appears (generated mix excluded). */
+    CHECK(frame_has_text(&last_frame, "Midnight Stream"));
+    CHECK(frame_has_text(&last_frame, "Stream Artist"));
+    CHECK(frame_has_text(&last_frame, "3:32"));
+    CHECK(mzt_add_pl_total_count(ui, state, NULL) == 5);
+    CHECK(find_node("modal/observed[obs-ytm-1]") != NULL);
+    CHECK(find_node("modal/observed[obs-gen-1]") == NULL);
+    CHECK(frame_has_text(&last_frame, "YTM Favorites"));
+    CHECK(frame_has_text(&last_frame, "youtube-music (draft)"));
+
+    /* Filtering for observed playlist selects it and tracks observed_id cleanly. */
+    act_expect((ush_access_request){.op = "act.text", .node = "modal/playlist-search", .text = "ytm"}, NULL);
+    CHECK(mzt_add_pl_visible_count(ui, state, NULL) == 1);
+    CHECK(strcmp(ui->add_pl_selected_observed_id, "obs-ytm-1") == 0);
+    const char *obs_id = NULL;
+    char origin[128] = "";
+    CHECK(mzt_add_pl_is_observed(ui, state, ui->add_pl_selected_idx, &obs_id, origin, sizeof(origin)));
+    CHECK(obs_id != NULL && strcmp(obs_id, "obs-ytm-1") == 0);
+
+    send_key(SDLK_ESCAPE, SDL_KMOD_NONE);
+    send_key(SDLK_ESCAPE, SDL_KMOD_NONE);
+    CHECK(ui->active_modal == MZT_MODAL_NONE);
+    mzt_json_free(state->workflows[MZT_WORKFLOW_OBS_LIST].data);
+    state->workflows[MZT_WORKFLOW_OBS_LIST].data = NULL;
+}
+
 static void test_delete_playlist_confirmation(void) {
     seed_playlists();
     mzt_playlist_info target = state->playlists[0];
@@ -372,6 +429,7 @@ int main(void) {
     mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
 
     test_add_to_playlist_selector();
+    test_add_to_playlist_observed_and_extension();
     test_delete_playlist_confirmation();
     test_playlist_prompts();
 

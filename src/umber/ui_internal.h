@@ -1597,6 +1597,10 @@ struct mzt_ui {
     char (*modal_add_pl_paths)[512];
     int modal_add_pl_path_count;
     int modal_add_pl_path_cap;
+    mzt_playlist_add_item *modal_add_pl_items;
+    int modal_add_pl_item_count;
+    int modal_add_pl_item_cap;
+    mzt_playlist_add_item *track_clipboard_items;
     mzt_smooth_scroller add_pl_smooth;
     mzt_popup_scroll popup_scroll[MZT_POPUP_SCROLL_COUNT];
     mzt_popup_rect popup_modal_scroll_rect;
@@ -1609,6 +1613,7 @@ struct mzt_ui {
     int add_pl_selected_idx;
     int64_t add_pl_selected_id;
     char add_pl_selected_core_id[128];
+    char add_pl_selected_observed_id[128];
     mzt_smooth_scroller diff_modal_smooth;
     double diff_modal_scroll_y;
     double diff_modal_max_scroll;
@@ -2437,6 +2442,7 @@ bool mzt_ui_ensure_tmp_filtered(mzt_ui *ui, int need);
 bool mzt_ui_ensure_pl_sb_entries(mzt_ui *ui, int need);
 bool mzt_ui_ensure_vis_pl_sb(mzt_ui *ui, int need);
 bool mzt_ui_set_add_pl_paths(mzt_ui *ui, const char *const *paths, int count);
+bool mzt_ui_set_add_pl_items(mzt_ui *ui, const mzt_playlist_add_item *items, int count);
 
 enum {
     MZT_ADD_PL_ROW_PITCH = 46,
@@ -2444,6 +2450,8 @@ enum {
 
 bool mzt_add_pl_use_live(const mzt_ui *ui, const mzt_ipc_state *st);
 int mzt_add_pl_total_count(const mzt_ui *ui, const mzt_ipc_state *st, bool *out_live);
+bool mzt_add_pl_is_observed(const mzt_ui *ui, const mzt_ipc_state *st, int idx,
+                            const char **out_obs_id, char *out_origin, size_t origin_cap);
 const char *mzt_add_pl_item_name(const mzt_ipc_state *st, bool live, int idx);
 int mzt_add_pl_item_track_count(const mzt_ipc_state *st, bool live, int idx);
 bool mzt_add_pl_name_matches(const char *name, const char *query);

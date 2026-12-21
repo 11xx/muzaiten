@@ -109,6 +109,22 @@ typedef struct mzt_playlist_album {
     char artist[192];
 } mzt_playlist_album;
 
+typedef struct mzt_playlist_add_item {
+    char path[512];
+    char ext_connection_id[128];
+    char recording_id[128];
+    char listing_id[128];
+    char title[256];
+    char artist[192];
+    char album[192];
+    double duration_sec;
+    char catalogue_route[64];
+    uint64_t catalogue_serial;
+    int catalogue_row;
+    bool has_catalogue_coords;
+    bool catalogue_detail;
+} mzt_playlist_add_item;
+
 typedef struct mzt_lib_album {
     bool invalid_playlist_key;
     int64_t id;
@@ -1849,9 +1865,15 @@ bool mzt_ipc_playlist_albums(mzt_ipc *c, const mzt_playlist_album *albums, size_
                              const mzt_playlist_info *target, const char *name);
 bool mzt_ipc_playlist_create_with_paths(mzt_ipc *c, const char *name, const char *comment,
                                         const char *const *paths, size_t path_count);
+bool mzt_ipc_playlist_create_with_items(mzt_ipc *c, const char *name, const char *comment,
+                                        const mzt_playlist_add_item *items, size_t item_count);
 bool mzt_ipc_playlist_add_item(mzt_ipc *c, int64_t id, const char *core_id, const char *path);
 bool mzt_ipc_playlist_add_items(mzt_ipc *c, int64_t id, const char *core_id,
                                 const char *const *paths, size_t count);
+bool mzt_ipc_playlist_add_track_items(mzt_ipc *c, int64_t id, const char *core_id,
+                                      const mzt_playlist_add_item *items, size_t count);
+bool mzt_ipc_observed_add_items(mzt_ipc *c, const char *observed_id,
+                                const mzt_playlist_add_item *items, size_t count);
 bool mzt_ipc_playlist_remove_items(mzt_ipc *c, int64_t id, const char *core_id,
                                    const int64_t *item_ids, const char *const *occurrence_ids,
                                    size_t count);
@@ -1859,6 +1881,8 @@ bool mzt_ipc_playlist_reorder_items(mzt_ipc *c, const mzt_playlist_info *playlis
                                     const int *order, size_t count);
 bool mzt_ipc_playlist_insert_items(mzt_ipc *c, const mzt_playlist_info *playlist, int after,
                                    char (*paths)[512], size_t count);
+bool mzt_ipc_playlist_insert_track_items(mzt_ipc *c, const mzt_playlist_info *playlist, int after,
+                                         const mzt_playlist_add_item *items, size_t count);
 bool mzt_ipc_playlist_rename(mzt_ipc *c, int64_t id, const char *core_id, const char *new_name);
 bool mzt_ipc_playlist_delete(mzt_ipc *c, int64_t id, const char *core_id);
 bool mzt_ipc_snapshot_restore(mzt_ipc *c, const char *key, int play_index);

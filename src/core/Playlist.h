@@ -49,7 +49,7 @@ struct PlaylistItem {
                                 // shown by the edit modal for a quick pick
     int fileRating0To100 = Rating::unset;      // underlying file tag rating for Unobserved rollback
     int effectiveRating0To100 = Rating::unset; // transient live/library rating for UI display
-    QString occurrenceId, recordingId, boundSourceId;
+    QString occurrenceId, recordingId, boundSourceId, connectionId;
     std::optional<LocalFileIdentity> localFile;
     std::optional<LocalCatalogueIdentity> localCatalogue;
     std::optional<TrackListingIdentity> extensionListing;

@@ -922,10 +922,12 @@ void RuntimeIpcV2::CatalogueRouteState::supersede(bool detailOnly)
     }
     lastDetailResult.reset();
     lastDetailSerial = 0;
+    lastDetailRequestId = 0;
     detailArtworkMeta.clear();
     if (!detailOnly) {
         lastPageResult.reset();
         lastPageSerial = 0;
+        lastPageRequestId = 0;
         pageArtworkMeta.clear();
         initialConsumed = true;
         cachedInitialUpdate.reset();
@@ -1009,6 +1011,7 @@ void RuntimeIpcV2::onCatalogueUpdated(const ExtensionCatalogue::Update &update)
             route.lastSession = result.session;
             if (request.detail()) {
                 route.lastDetailSerial = update.serial;
+                route.lastDetailRequestId = update.reply.request;
                 route.lastDetailResult = result;
                 route.rebuildArtworkMeta(/*detail=*/true);
                 route.detailQuery = std::get<ExtensionCatalogue::Detail>(request.query);
@@ -1016,6 +1019,7 @@ void RuntimeIpcV2::onCatalogueUpdated(const ExtensionCatalogue::Update &update)
                     observeCatalogueResult(catalogueResultToJson(update.route, update.serial, result));
             } else {
                 route.lastPageSerial = update.serial;
+                route.lastPageRequestId = update.reply.request;
                 route.lastPageResult = result;
                 route.rebuildArtworkMeta(/*detail=*/false);
                 route.pageQuery = request.query;

@@ -957,6 +957,7 @@ private slots:
     void idleMemoryTrimDisarmsWhenIdleAndPreservesBrowseAndSearch();
     void observedPlaylistsReadEnrichesArtworkWithAccountIsolation();
     void playlistTracksHydratesAndUnpinnedMetaCacheAllowsPublicFetch();
+    void playlistExtensionTracksCoreAndLegacy();
 };
 
 void RuntimeIpcV2Test::umberActorsAcrossDedupExpiry()
@@ -14700,6 +14701,412 @@ for raw in sys.stdin:
         admin.close();
         runtime.shutdown();
         QTRY_VERIFY_WITH_TIMEOUT(runtime.isDrained(), 5000);
+    }
+}
+
+void RuntimeIpcV2Test::playlistExtensionTracksCoreAndLegacy()
+{
+    using namespace Qt::StringLiterals;
+    const auto ok = [](const QJsonObject &r) { return r.value(u"ok"_s).toBool(); };
+
+    // Part 1: Core mode with already-admitted, freshly browsed (catalogue coords), and unmaterialized extension tracks,
+    // plus mixed local + extension order preservation and observed-diff direct add.
+    {
+        RuntimeFixture fx;
+        QVERIFY2(fx.seedCore(), "Failed to seed Core profile");
+
+        const QString extId = u"fixture.ipc.plext"_s;
+        const QDir manifestDir(QDir(fx.stateRoot).filePath(u"data/extensions"_s));
+        QVERIFY(QDir().mkpath(manifestDir.path()));
+        const QString helperPath = QDir(fx.tempDir.path()).filePath(u"ipc_plext_helper.py"_s);
+        {
+            QFile py(helperPath);
+            QVERIFY(py.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            const QByteArray script = R"PY(#!/usr/bin/python3
+import json, sys
+
+def send(kind, **body):
+    print(json.dumps(dict(v=1, type=kind, **body)), flush=True)
+
+context = {}
+next_id = 0
+pending = {}
+
+def req(tag, method, params):
+    global next_id
+    next_id += 1
+    pending[next_id] = tag
+    send("request", id=next_id, method=method, params=params, deadline_ms=4000)
+
+def reply(rid, **result):
+    send("reply", id=rid, result=result)
+
+def make_track(key, title, artist, album, dur_ms):
+    return {
+        "ref": {"service": "psvc", "item": "recording", "key": key},
+        "subject_kind": "recording",
+        "scope": "account",
+        "fields": {
+            "title": title,
+            "credits": [{"name": artist}],
+            "release": {"title": album},
+            "duration_ms": dur_ms,
+        },
+        "listing": {"service": "psvc", "item": "recording", "key": key, "scope": "account", "playable": True},
+    }
+
+PL_ITEM = {
+    "ref": {"service": "psvc", "item": "playlist", "key": "obs-pl-1"},
+    "subject_kind": "playlist",
+    "scope": "account",
+    "fields": {"title": "Saved Service Mix"},
+}
+
+HOME_ITEMS = [
+    make_track("ext-admitted", "Already Admitted Song", "Ext Artist A", "Ext Album A", 191000),
+    make_track("ext-fresh", "Fresh Browsed Song", "Ext Artist B", "Ext Album B", 205000),
+    PL_ITEM,
+]
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    kind = msg["type"]
+    method = msg.get("method")
+    if kind == "hello":
+        send("hello", protocol_version=1,
+             extension={"id": "fixture.ipc.plext", "version": "1.0.0"},
+             capabilities=msg["granted"])
+        req("connect", "connections.open", {"account": "acct-plext", "name": "Playlist Ext Fixture"})
+    elif kind == "reply":
+        tag = pending.pop(msg["id"], None)
+        data = msg.get("result", {})
+        if tag == "connect" and "connection" in data:
+            context = {"connection": data["connection"], "generation": data["generation"]}
+            for cap in ("catalogue", "media.resolve", "actions"):
+                send("notify", name="status", data=dict(context, capability=cap, state="ready"))
+    elif kind == "request":
+        params = msg.get("params") or {}
+        if method == "catalogue.page":
+            reply(msg["id"], **context, items=HOME_ITEMS, next=None, total_count=len(HOME_ITEMS))
+        elif method == "catalogue.detail":
+            ref = params.get("ref") or {}
+            if ref.get("key") == "obs-pl-1":
+                reply(msg["id"], **context, item=PL_ITEM,
+                      items=[make_track("obs-t1", "Observed Song 1", "Obs Artist", "Obs Album", 180000)],
+                      next=None, collection_kind="finite", ordering="manual", total_count=1)
+            else:
+                send("reply", id=msg["id"], error=dict(context, code="not_found"))
+        elif method == "media.resolve":
+            continue
+        elif method == "shutdown":
+            reply(msg["id"])
+            break
+        else:
+            send("reply", id=msg["id"], error=dict(context, code="unsupported"))
+)PY";
+            QCOMPARE(py.write(script), script.size());
+            py.close();
+            QVERIFY(QFile::setPermissions(helperPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+        }
+        {
+            const QJsonObject manifest{
+                {u"manifest_version"_s, 1},
+                {u"id"_s, extId},
+                {u"name"_s, u"Fixture Playlist Ext"_s},
+                {u"version"_s, u"1.0.0"_s},
+                {u"executable"_s, helperPath},
+                {u"protocol_versions"_s, QJsonArray{1}},
+                {u"capabilities"_s, QJsonArray{u"connections"_s, u"catalogue"_s, u"media.resolve"_s, u"actions"_s}},
+                {u"services"_s, QJsonArray{u"psvc"_s}},
+                {u"service_items"_s, QJsonObject{
+                    {u"recording"_s, QJsonObject{{u"service"_s, u"psvc"_s}, {u"item"_s, u"recording"_s}, {u"playable"_s, true}}},
+                    {u"playlist"_s, QJsonObject{{u"service"_s, u"psvc"_s}, {u"item"_s, u"playlist"_s}}},
+                }},
+                {u"destinations"_s, QJsonArray{
+                    QJsonObject{{u"id"_s, u"home"_s}, {u"label"_s, u"Home"_s}},
+                }},
+            };
+            QFile mf(manifestDir.filePath(extId + u".extension.json"_s));
+            QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            const QByteArray bytes = QJsonDocument(manifest).toJson();
+            QCOMPARE(mf.write(bytes), bytes.size());
+        }
+
+        QVERIFY2(fx.start(), "Failed to start Core runtime");
+        JsonIpcClient admin;
+        QVERIFY(admin.connectTo(fx.socketPath));
+        const QJsonObject hello = admin.request(u"hello"_s, {
+            {u"client_id"_s, u"plext-core"_s},
+            {u"access_tier"_s, u"admin"_s},
+        });
+        QVERIFY(ok(hello));
+
+        QVERIFY(ok(admin.request(u"library-scan-start"_s)));
+        QVERIFY(QTest::qWaitFor([&] {
+            const auto st = admin.request(u"library-scan-status"_s);
+            return ok(st) && !st.value(u"running"_s).toBool() && st.value(u"last_outcome"_s).isObject();
+        }, 15000));
+
+        QVERIFY(QTest::qWaitFor([&] {
+            return admin.request(u"extensions-status"_s).value(u"storage_ready"_s).toBool();
+        }, 10000));
+        QVERIFY(ok(admin.request(u"extensions-enable"_s, {{u"id"_s, extId}})));
+        QVERIFY(ok(admin.request(u"extensions-connect"_s, {{u"id"_s, extId}})));
+        QVERIFY2(waitForExtensionCatalogueReady(admin, extId), "Fixture plext catalogue not ready");
+
+        // Open catalogue and browse home page so ext-admitted & ext-fresh are visible on route.
+        const QJsonObject openRep = admin.request(u"extension-catalogue-open"_s, {
+            {u"extension_id"_s, extId},
+            {u"destination"_s, u"home"_s},
+        });
+        QVERIFY(ok(openRep));
+        const QString routeId = openRep.value(u"route_id"_s).toString();
+        const QJsonObject pageRep = admin.request(u"extension-catalogue-browse"_s, {
+            {u"route_id"_s, routeId},
+            {u"destination"_s, u"home"_s},
+        });
+        QVERIFY(ok(pageRep));
+        const qint64 pageSerial = pageRep.value(u"serial"_s).toInteger(0);
+        const QString connId = pageRep.value(u"session"_s).toObject().value(u"connection_id"_s).toString();
+        QVERIFY(pageSerial > 0 && !connId.isEmpty());
+
+        const QString uriAdmitted = u"muzaiten-ext:%1/ext-admitted"_s.arg(extId);
+        const QString uriFresh = u"muzaiten-ext:%1/ext-fresh"_s.arg(extId);
+        const QString uriUnseen = u"muzaiten-ext:%1/ext-unseen"_s.arg(extId);
+
+        // Pre-admit ext-admitted by rating it first so case (a) is already materialized in Core.
+        const QJsonObject rateRep = admin.request(u"rate"_s, {
+            {u"path"_s, uriAdmitted},
+            {u"extension_connection_id"_s, connId},
+            {u"rating"_s, 80},
+        });
+        QVERIFY2(ok(rateRep), qPrintable(QJsonDocument(rateRep).toJson(QJsonDocument::Compact)));
+
+        // (b) + (c): playlist-create with mixed local + freshly browsed extension track (via catalogue coords) + local.
+        const QJsonObject created = admin.request(u"playlist-create"_s, {
+            {u"name"_s, u"Mixed Core Playlist"_s},
+            {u"paths"_s, QJsonArray{fx.track1Path, uriFresh, fx.track2Path}},
+            {u"items"_s, QJsonArray{
+                QJsonObject{{u"path"_s, fx.track1Path}},
+                QJsonObject{
+                    {u"path"_s, uriFresh},
+                    {u"extension_connection_id"_s, connId},
+                    {u"title"_s, u"Fresh Browsed Song"_s},
+                    {u"artist"_s, u"Ext Artist B"_s},
+                    {u"album"_s, u"Ext Album B"_s},
+                    {u"duration_ms"_s, 205000},
+                    {u"route_id"_s, routeId},
+                    {u"serial"_s, pageSerial},
+                    {u"detail"_s, false},
+                    {u"row"_s, 1},
+                },
+                QJsonObject{{u"path"_s, fx.track2Path}},
+            }},
+        });
+        QVERIFY2(ok(created), qPrintable(QJsonDocument(created).toJson(QJsonDocument::Compact)));
+        QCOMPARE(created.value(u"added"_s).toInt(), 3);
+        const QString corePlId = created.value(u"core_id"_s).toString();
+        QVERIFY(!corePlId.isEmpty());
+
+        auto readPl = [&] {
+            return admin.request(u"playlist-tracks"_s, {{u"core_id"_s, corePlId}});
+        };
+        const QJsonObject afterCreate = readPl();
+        QVERIFY(ok(afterCreate));
+        const QJsonArray createdItems = afterCreate.value(u"items"_s).toArray();
+        QCOMPARE(createdItems.size(), 3);
+        QCOMPARE(createdItems.at(0).toObject().value(u"track"_s).toObject().value(u"path"_s).toString(), fx.track1Path);
+        const QJsonObject freshRow = createdItems.at(1).toObject();
+        const QJsonObject freshTrack = freshRow.value(u"track"_s).toObject();
+        QCOMPARE(freshRow.value(u"status"_s).toString(), u"matched"_s);
+        QCOMPARE(freshTrack.value(u"path"_s).toString(), uriFresh);
+        QVERIFY(freshRow.value(u"recording_id"_s).toString().startsWith(u"recording_"_s));
+        QVERIFY(freshTrack.value(u"recording_id"_s).toString().startsWith(u"recording_"_s));
+        QVERIFY(freshTrack.value(u"listing_id"_s).toString().startsWith(u"listing_"_s));
+        QCOMPARE(freshTrack.value(u"extension_connection_id"_s).toString(), connId);
+        QCOMPARE(createdItems.at(2).toObject().value(u"track"_s).toObject().value(u"path"_s).toString(), fx.track2Path);
+
+        // (a) + unmaterialized bare extension item + local via playlist-add-items preserving exact order.
+        const QJsonObject addedRep = admin.request(u"playlist-add-items"_s, {
+            {u"core_id"_s, corePlId},
+            {u"items"_s, QJsonArray{
+                QJsonObject{{u"path"_s, uriAdmitted}, {u"extension_connection_id"_s, connId}},
+                QJsonObject{{u"path"_s, fx.track1Path}},
+                QJsonObject{
+                    {u"path"_s, uriUnseen},
+                    {u"extension_connection_id"_s, connId},
+                    {u"title"_s, u"Unseen Extension Track"_s},
+                    {u"artist"_s, u"Unseen Artist"_s},
+                    {u"album"_s, u"Unseen Album"_s},
+                    {u"duration_ms"_s, 144000},
+                },
+            }},
+        });
+        QVERIFY2(ok(addedRep), qPrintable(QJsonDocument(addedRep).toJson(QJsonDocument::Compact)));
+        QCOMPARE(addedRep.value(u"added"_s).toInt(), 3);
+
+        const QJsonObject afterAdd = readPl();
+        QVERIFY(ok(afterAdd));
+        const QJsonArray addedItems = afterAdd.value(u"items"_s).toArray();
+        QCOMPARE(addedItems.size(), 6);
+        QCOMPARE(addedItems.at(3).toObject().value(u"track"_s).toObject().value(u"path"_s).toString(), uriAdmitted);
+        QVERIFY(addedItems.at(3).toObject().value(u"track"_s).toObject().value(u"listing_id"_s).toString().startsWith(u"listing_"_s));
+        QCOMPARE(addedItems.at(3).toObject().value(u"track"_s).toObject().value(u"extension_connection_id"_s).toString(), connId);
+        QCOMPARE(addedItems.at(4).toObject().value(u"track"_s).toObject().value(u"path"_s).toString(), fx.track1Path);
+        const QJsonObject unseenTrack = addedItems.at(5).toObject().value(u"track"_s).toObject();
+        QCOMPARE(unseenTrack.value(u"path"_s).toString(), uriUnseen);
+        QVERIFY(unseenTrack.value(u"recording_id"_s).toString().startsWith(u"recording_"_s));
+        QVERIFY(unseenTrack.value(u"listing_id"_s).toString().startsWith(u"listing_"_s));
+        QCOMPARE(unseenTrack.value(u"extension_connection_id"_s).toString(), connId);
+
+        // playlist-insert-items with mixed extension + local after occurrence 0.
+        const QString firstOcc = addedItems.at(0).toObject().value(u"occurrence_id"_s).toString();
+        const QJsonObject insertedRep = admin.request(u"playlist-insert-items"_s, {
+            {u"core_id"_s, corePlId},
+            {u"expected_playlist_revision"_s, afterAdd.value(u"revision"_s)},
+            {u"playlist_basis"_s, afterAdd.value(u"playlist_basis"_s)},
+            {u"store_generation"_s, hello.value(u"generation"_s).toString()},
+            {u"after_occurrence_id"_s, firstOcc},
+            {u"paths"_s, QJsonArray{uriFresh, fx.track2Path}},
+            {u"items"_s, QJsonArray{
+                QJsonObject{{u"path"_s, uriFresh}, {u"extension_connection_id"_s, connId}},
+                QJsonObject{{u"path"_s, fx.track2Path}},
+            }},
+        });
+        QVERIFY2(ok(insertedRep), qPrintable(QJsonDocument(insertedRep).toJson(QJsonDocument::Compact)));
+        const QJsonArray afterInsert = readPl().value(u"items"_s).toArray();
+        QCOMPARE(afterInsert.size(), 8);
+        QCOMPARE(afterInsert.at(0).toObject().value(u"track"_s).toObject().value(u"path"_s).toString(), fx.track1Path);
+        QCOMPARE(afterInsert.at(1).toObject().value(u"track"_s).toObject().value(u"path"_s).toString(), uriFresh);
+        QCOMPARE(afterInsert.at(2).toObject().value(u"track"_s).toObject().value(u"path"_s).toString(), fx.track2Path);
+        QCOMPARE(afterInsert.at(3).toObject().value(u"track"_s).toObject().value(u"path"_s).toString(), uriFresh);
+
+        // Observe the remote playlist via catalogue detail, then add an extension track to its draft via observed-diff
+        // without the track ever being in the Queue.
+        const QJsonObject detailRep = admin.request(u"extension-catalogue-detail"_s, {
+            {u"route_id"_s, routeId},
+            {u"kind"_s, u"playlist"_s},
+            {u"service"_s, u"psvc"_s},
+            {u"item"_s, u"playlist"_s},
+            {u"key"_s, u"obs-pl-1"_s},
+        });
+        QVERIFY2(ok(detailRep), qPrintable(QJsonDocument(detailRep).toJson(QJsonDocument::Compact)));
+        const QJsonObject obsList = admin.request(u"observed-playlists"_s, {{u"action"_s, u"list"_s}});
+        QVERIFY(ok(obsList));
+        QCOMPARE(obsList.value(u"playlists"_s).toArray().size(), 1);
+        const QString obsId = obsList.value(u"playlists"_s).toArray().at(0).toObject().value(u"id"_s).toString();
+        QVERIFY(!obsId.isEmpty());
+        QVERIFY(admin.request(u"queue"_s).value(u"tracks"_s).toArray().isEmpty());
+
+        const QJsonObject obsAdded = admin.request(u"observed-diff"_s, {
+            {u"action"_s, u"add"_s},
+            {u"id"_s, obsId},
+            {u"items"_s, QJsonArray{
+                QJsonObject{
+                    {u"path"_s, uriUnseen},
+                    {u"extension_connection_id"_s, connId},
+                    {u"title"_s, u"Unseen Extension Track"_s},
+                    {u"artist"_s, u"Unseen Artist"_s},
+                },
+            }},
+        });
+        QVERIFY2(ok(obsAdded), qPrintable(QJsonDocument(obsAdded).toJson(QJsonDocument::Compact)));
+        QCOMPARE(obsAdded.value(u"items"_s).toArray().size(), 2);
+        QCOMPARE(obsAdded.value(u"hunks"_s).toArray().size(), 1);
+        QCOMPARE(obsAdded.value(u"hunks"_s).toArray().at(0).toObject().value(u"kind"_s).toString(), u"add"_s);
+        // Upstream observed archive remains untouched (local draft only).
+        const QJsonObject obsSaved = admin.request(u"observed-playlists"_s, {
+            {u"action"_s, u"read"_s},
+            {u"id"_s, obsId},
+        });
+        QVERIFY(ok(obsSaved));
+        QCOMPARE(obsSaved.value(u"items"_s).toArray().size(), 1);
+
+        admin.close();
+        fx.stop();
+    }
+
+    // Part 2: Legacy mode playlist-create, playlist-add-items, and playlist-insert-items with extension tracks.
+    {
+        RuntimeFixture fx;
+        QVERIFY2(fx.seed(), "Failed to seed legacy profile");
+        QVERIFY2(fx.start(), "Failed to start legacy runtime");
+        JsonIpcClient client;
+        QVERIFY(client.connectTo(fx.socketPath));
+        const QJsonObject hello = client.request(u"hello"_s, {
+            {u"client_id"_s, u"plext-legacy"_s},
+            {u"access_tier"_s, u"admin"_s},
+        });
+        QVERIFY(ok(hello));
+
+        const QString extUri1 = u"muzaiten-ext:ytm/vid-legacy-1"_s;
+        const QString extUri2 = u"muzaiten-ext:ytm/vid-legacy-2"_s;
+
+        const QJsonObject created = client.request(u"playlist-create"_s, {
+            {u"name"_s, u"Legacy Mixed"_s},
+            {u"paths"_s, QJsonArray{fx.track1Path, extUri1}},
+            {u"items"_s, QJsonArray{
+                QJsonObject{{u"path"_s, fx.track1Path}},
+                QJsonObject{
+                    {u"path"_s, extUri1},
+                    {u"title"_s, u"Legacy Ext Song 1"_s},
+                    {u"artist"_s, u"Legacy Ext Artist"_s},
+                    {u"album"_s, u"Legacy Ext Album"_s},
+                    {u"duration_ms"_s, 210000},
+                },
+            }},
+        });
+        QVERIFY2(ok(created), qPrintable(QJsonDocument(created).toJson(QJsonDocument::Compact)));
+        const qint64 plId = created.value(u"id"_s).toInteger(0);
+        QVERIFY(plId > 0);
+        QCOMPARE(created.value(u"added"_s).toInt(), 2);
+
+        const QJsonObject added = client.request(u"playlist-add-items"_s, {
+            {u"id"_s, plId},
+            {u"paths"_s, QJsonArray{extUri2}},
+            {u"items"_s, QJsonArray{
+                QJsonObject{
+                    {u"path"_s, extUri2},
+                    {u"title"_s, u"Legacy Ext Song 2"_s},
+                    {u"artist"_s, u"Legacy Ext Artist 2"_s},
+                    {u"duration_ms"_s, 185000},
+                },
+            }},
+        });
+        QVERIFY2(ok(added), qPrintable(QJsonDocument(added).toJson(QJsonDocument::Compact)));
+        QCOMPARE(added.value(u"added"_s).toInt(), 1);
+
+        const QJsonObject page = client.request(u"playlist-tracks"_s, {{u"id"_s, plId}});
+        QVERIFY(ok(page));
+        const QJsonArray items = page.value(u"items"_s).toArray();
+        QCOMPARE(items.size(), 3);
+        QCOMPARE(items.at(0).toObject().value(u"track"_s).toObject().value(u"path"_s).toString(), fx.track1Path);
+        const QJsonObject extRow1 = items.at(1).toObject().value(u"track"_s).toObject();
+        QCOMPARE(extRow1.value(u"path"_s).toString(), extUri1);
+        QCOMPARE(extRow1.value(u"title"_s).toString(), u"Legacy Ext Song 1"_s);
+        QCOMPARE(extRow1.value(u"artist"_s).toString(), u"Legacy Ext Artist"_s);
+        const QJsonObject extRow2 = items.at(2).toObject().value(u"track"_s).toObject();
+        QCOMPARE(extRow2.value(u"path"_s).toString(), extUri2);
+        QCOMPARE(extRow2.value(u"title"_s).toString(), u"Legacy Ext Song 2"_s);
+
+        // Guarded playlist-insert-items with extension track in legacy mode.
+        const qint64 firstItemId = items.at(0).toObject().value(u"item_id"_s).toInteger(0);
+        const QJsonObject ins = client.request(u"playlist-insert-items"_s, {
+            {u"id"_s, plId},
+            {u"expected_playlist_revision"_s, page.value(u"revision"_s)},
+            {u"playlist_basis"_s, page.value(u"playlist_basis"_s)},
+            {u"store_generation"_s, hello.value(u"generation"_s).toString()},
+            {u"after_item_id"_s, firstItemId},
+            {u"paths"_s, QJsonArray{extUri2}},
+            {u"items"_s, QJsonArray{QJsonObject{{u"path"_s, extUri2}, {u"title"_s, u"Inserted Ext"_s}}}},
+        });
+        QVERIFY2(ok(ins), qPrintable(QJsonDocument(ins).toJson(QJsonDocument::Compact)));
+        const QJsonArray afterIns = client.request(u"playlist-tracks"_s, {{u"id"_s, plId}}).value(u"items"_s).toArray();
+        QCOMPARE(afterIns.size(), 4);
+        QCOMPARE(afterIns.at(1).toObject().value(u"track"_s).toObject().value(u"path"_s).toString(), extUri2);
+
+        client.close();
+        fx.stop();
     }
 }
 

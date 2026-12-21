@@ -1104,12 +1104,19 @@ static void modal(mzt_access *a, const char *root) {
             const char *pname = mzt_add_pl_item_name(a->st, live, idx);
             if (pname == NULL || pname[0] == '\0') pname = "Untitled playlist";
             int cnt = mzt_add_pl_item_track_count(a->st, live, idx);
-            const char *rid = (live && (size_t)idx < a->st->playlist_count && a->st->playlists[idx].core_id[0])
+            const char *obs_id = NULL;
+            char origin[128] = "";
+            bool is_obs = live && mzt_add_pl_is_observed(u, a->st, idx, &obs_id, origin, sizeof(origin));
+            const char *rid = is_obs
+                ? format(a, "modal/observed[%s]", obs_id)
+                : (live && (size_t)idx < a->st->playlist_count && a->st->playlists[idx].core_id[0])
                 ? format(a, "modal/playlist[%s]", a->st->playlists[idx].core_id)
                 : format(a, "modal/playlist[%" PRId64 "]",
                          (live && (size_t)idx < a->st->playlist_count && a->st->playlists[idx].id > 0)
                              ? a->st->playlists[idx].id : (int64_t)idx);
-            const char *desc = format(a, "%d %s", cnt, cnt == 1 ? "song" : "songs");
+            const char *desc = is_obs && origin[0] != '\0'
+                ? format(a, "%d %s, %s", cnt, cnt == 1 ? "song" : "songs", origin)
+                : format(a, "%d %s", cnt, cnt == 1 ? "song" : "songs");
             node(a, list, line(vp, y, pitch - 2.0f), rid, "button", pname, desc,
                  ENABLED | SELECTED(idx == sel_idx), ACT);
         }

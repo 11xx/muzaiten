@@ -9,6 +9,7 @@
 #include "runtime/ObservedPlayback.h"
 
 #include <QCryptographicHash>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <algorithm>
 #include <span>
@@ -73,9 +74,13 @@ Object fromTrack(const Track &track, const QString &id, const ServiceRoutingTabl
     const auto subject = ref && routing ? routing->derivePlaybackRefs(ref->extensionId, ref->item).subjectRef
                                        : EntityReference{ref ? ref->extensionId : u"local"_s, u"track"_s, trackKey(track)};
     const auto service = track.extensionListing ? track.extensionListing->service : subject.service;
+    QString title = display.title.isEmpty() ? track.filename : display.title;
+    if (title.isEmpty()) {
+        title = ref ? ref->item : QFileInfo(track.path).completeBaseName();
+    }
     Object row{{"occurrence_id"_L1, id}, {"kind"_L1, "track"_L1},
             {"source"_L1, Object{{"service"_L1, service}, {"item"_L1, subject.item}, {"key"_L1, trackKey(track)}}},
-            {"title"_L1, display.title.isEmpty() ? track.filename : display.title},
+            {"title"_L1, title},
             {"artist"_L1, display.artistName}, {"album"_L1, display.albumTitle},
             {"duration_ms"_L1, display.durationMs}};
     if (track.hasServiceSource()) {
@@ -694,7 +699,11 @@ QJsonObject QueueSession::observedDiff(const ObservedPlaylists &store, const Obj
         }
         return out;
     }
-    if (token != args["diff_token"_L1].toString()) return stale();
+    const bool directAddSupplied = action == "add"_L1
+        && (args.contains("items"_L1) || args.contains("tracks"_L1) || args.contains("paths"_L1)
+            || args.contains("track"_L1) || args.contains("path"_L1));
+    if ((!directAddSupplied || args.contains("diff_token"_L1)) && token != args["diff_token"_L1].toString())
+        return stale();
     if (action == "follow"_L1) {
         if (!canFollow || args["observation"_L1] != latest) return stale();
         const auto saved = store.follow(target, current["revision"_L1].toString(), latest, &reason);
@@ -772,8 +781,8 @@ QJsonObject QueueSession::observedDiff(const ObservedPlaylists &store, const Obj
             const auto row = rows.takeAt(index);
             rows.insert(to, row);
         } else if (action == "add"_L1) {
-            const auto rowId = mint();
             if (args.contains("queue_index"_L1)) {
+                const auto rowId = mint();
                 const int q = args["queue_index"_L1].toInt(-1);
                 if (q < 0 || q >= m_player.queue().size()) return error(u"Invalid queue row"_s);
                 auto track = m_player.queue().at(q);
@@ -787,7 +796,86 @@ QJsonObject QueueSession::observedDiff(const ObservedPlaylists &store, const Obj
                     draft.insert("tracks"_L1, tracks);
                     draft.insert("links"_L1, links);
                 }
+            } else if (directAddSupplied) {
+                QVector<Track> supplied;
+                const auto appendEntry = [&](const QJsonValue &val) -> bool {
+                    Track t;
+                    if (val.isString()) {
+                        t.path = val.toString();
+                    } else if (val.isObject()) {
+                        const auto obj = val.toObject();
+                        t.path = obj.value("path"_L1).toString();
+                        t.title = obj.value("title"_L1).toString();
+                        t.artistName = obj.value("artist"_L1).toString();
+                        t.albumTitle = obj.value("album"_L1).toString();
+                        if (obj.contains("duration_ms"_L1)) {
+                            t.durationMs = obj.value("duration_ms"_L1).toInteger(0);
+                        } else if (obj.contains("duration_sec"_L1)) {
+                            t.durationMs = static_cast<qint64>(obj.value("duration_sec"_L1).toDouble(0.0) * 1000.0);
+                        }
+                        t.extensionConnectionId = obj.value("extension_connection_id"_L1).toString();
+                        if (t.extensionConnectionId.isEmpty())
+                            t.extensionConnectionId = obj.value("connection_id"_L1).toString();
+                        const QString recId = obj.value("recording_id"_L1).toString();
+                        if (!recId.isEmpty()) {
+                            t.localCatalogue.emplace();
+                            t.localCatalogue->recording = recId;
+                        }
+                        t.extensionListingId = obj.value("listing_id"_L1).toString();
+                        const QString svc = obj.value("extension_service"_L1).toString();
+                        const QString key = obj.value("extension_key"_L1).toString();
+                        if (!svc.isEmpty() && !key.isEmpty()) {
+                            TrackListingIdentity lst;
+                            lst.service = svc;
+                            lst.key = key;
+                            lst.ownerExtension = obj.value("extension_owner"_L1).toString();
+                            lst.accountScoped = obj.value("extension_account_scoped"_L1).toBool(false);
+                            t.extensionListing = std::move(lst);
+                        }
+                    } else {
+                        return false;
+                    }
+                    if (t.path.isEmpty() || t.path.contains(QChar::Null)) return false;
+                    if (isExtensionMedia(t.path) && !MediaRef::fromUri(t.path)) return false;
+                    supplied.push_back(std::move(t));
+                    return true;
+                };
+                if (args.contains("items"_L1) || args.contains("tracks"_L1)) {
+                    const auto keyName = args.contains("items"_L1) ? "items"_L1 : "tracks"_L1;
+                    if (!args[keyName].isArray()) return error(u"Invalid track list"_s);
+                    for (const auto &v : args[keyName].toArray()) {
+                        if (!appendEntry(v)) return error(u"Invalid track entry"_s);
+                    }
+                } else if (args.contains("paths"_L1)) {
+                    if (!args["paths"_L1].isArray()) return error(u"Invalid path list"_s);
+                    for (const auto &v : args["paths"_L1].toArray()) {
+                        if (!appendEntry(v)) return error(u"Invalid track path"_s);
+                    }
+                } else if (args.contains("track"_L1)) {
+                    if (!appendEntry(args["track"_L1])) return error(u"Invalid track entry"_s);
+                } else if (args.contains("path"_L1)) {
+                    if (!appendEntry(args["path"_L1])) return error(u"Invalid track path"_s);
+                }
+                if (supplied.isEmpty()) return error(u"No tracks supplied"_s);
+                const auto routing = m_serviceRouting ? m_serviceRouting() : std::shared_ptr<const ServiceRoutingTable>{};
+                auto tracks = draft.value("tracks"_L1).toObject();
+                auto links = draft.value("links"_L1).toObject();
+                for (Track &track : supplied) {
+                    const auto rowId = mint();
+                    rows.append(fromTrack(track, rowId, routing.get()));
+                    if (linked) {
+                        track.queueOccurrenceId = mint();
+                        track.queueOccurrenceBody.clear();
+                        tracks.insert(rowId, snapshotTrackToJson(track, true, true));
+                        links.insert(track.queueOccurrenceId, rowId);
+                    }
+                }
+                if (linked) {
+                    draft.insert("tracks"_L1, tracks);
+                    draft.insert("links"_L1, links);
+                }
             } else {
+                const auto rowId = mint();
                 const auto source = store.read(args["source_id"_L1].toString());
                 const auto from = source["items"_L1].toArray();
                 if (index < 0 || index >= from.size()) return error(u"Invalid playlist row"_s);

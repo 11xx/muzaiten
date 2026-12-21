@@ -443,6 +443,50 @@ int main(int argc, char **argv)
         CHECK(!restoredDiff["stale"].toBool() && hunks(restoredDiff, "add").size() == 2);
         CHECK(hunks(restoredDiff, "move").isEmpty() && hunks(restoredDiff, "remove").isEmpty());
         CHECK(restoredSession.generatedOccurrenceIds().isEmpty());
+
+        // Direct supplied-track add to an unlinked observed playlist draft (no queue row required).
+        PlayerCore unlinkedPlayer(new SilentBackend());
+        QueueSession unlinkedSession(unlinkedPlayer, db, playlists, state, nullptr);
+        unlinkedSession.setServiceRoutingProvider([&] { return routing("c-fin", "stable-finite"); });
+        CHECK(unlinkedPlayer.queue().isEmpty());
+        Object directPage = detail({row("base1", "ok1")}, false);
+        Object directItem = directPage["item"].toObject();
+        Object directSrc = directItem["source"].toObject();
+        directSrc.insert("key", "PL-DIRECT");
+        directItem.insert("source", directSrc);
+        directPage.insert("item", directItem);
+        directPage.insert("total_count", 1);
+        const auto directObs = store.observe(directPage);
+        const QString directId = directObs["id"].toString();
+        CHECK(!directId.isEmpty());
+        const auto addedNoToken = unlinkedSession.observedDiff(store, {
+            {"id", directId},
+            {"action", "add"},
+            {"items", Array{
+                Object{
+                    {"path", MediaRef{"music", "ext-direct-1"}.toUri()},
+                    {"title", "Direct Extension Song"},
+                    {"artist", "Direct Artist"},
+                    {"album", "Direct Album"},
+                    {"duration_ms", 198000},
+                    {"extension_connection_id", "c-fin"},
+                },
+            }},
+        });
+        CHECK(!addedNoToken.contains("error"));
+        CHECK(addedNoToken["items"].toArray().size() == 2);
+        CHECK(addedNoToken["items"].toArray().at(1).toObject()["title"] == "Direct Extension Song");
+        CHECK(hunks(addedNoToken, "add").size() == 1);
+        // Upstream observed archive stays unmodified (no automatic upstream sync).
+        CHECK(store.read(directId)["items"].toArray().size() == 1);
+        // Stale explicit diff_token is still rejected even for direct add.
+        const auto badTok = unlinkedSession.observedDiff(store, {
+            {"id", directId},
+            {"action", "add"},
+            {"diff_token", "wrong-token"},
+            {"paths", Array{MediaRef{"music", "ext-direct-2"}.toUri()}},
+        });
+        CHECK(badTok["code"] == "stale-precondition");
     }
     return 0;
 }

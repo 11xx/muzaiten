@@ -179,6 +179,9 @@ PlaylistItem playlistItemFromTrack(const Track &track)
     } else if (!track.extensionListingId.isEmpty()) {
         item.boundSourceId = track.extensionListingId;
     }
+    if (!track.localFile && !track.isPublicExtensionListing() && !track.extensionConnectionId.isEmpty()) {
+        item.connectionId = track.extensionConnectionId;
+    }
     return item;
 }
 
@@ -588,7 +591,8 @@ void fillBoundedPlaylistReplyArray(QJsonObject &baseReply, const QString &arrayK
 QJsonObject RuntimeIpcV2::handleObservedDiff(const QJsonObject &args, const QString &actor)
 {
     if (!m_core.m_queueSession) return makeError(QStringLiteral("Queue is unavailable"));
-    return m_core.m_queueSession->observedDiff(ObservedPlaylists(m_core.m_stores.profile()), args, actor);
+    const QJsonObject effective = enrichObservedAddArgs(args);
+    return m_core.m_queueSession->observedDiff(ObservedPlaylists(m_core.m_stores.profile()), effective, actor);
 }
 
 QJsonObject RuntimeIpcV2::handleQueuePlaylistDiff(const QJsonObject &args, const QString &actor, bool edit)
@@ -2023,7 +2027,8 @@ void RuntimeIpcV2::readPlaylistAlbums(const QJsonObject &args, bool create,
     };
     const auto keys = args.value(u"albums"_s).toArray();
     const auto artists = args.value(u"album_artists"_s).toArray();
-    if (keys.isEmpty() || keys.size() != artists.size() || args.contains(u"paths"_s) || args.contains(u"tracks"_s)) {
+    if (keys.isEmpty() || keys.size() != artists.size() || args.contains(u"paths"_s) || args.contains(u"tracks"_s)
+        || args.contains(u"items"_s)) {
         reject(makeError(u"Supply complete album selections"_s, u"invalid-request"_s));
         return;
     }
@@ -2081,16 +2086,645 @@ void RuntimeIpcV2::readPlaylistAlbums(const QJsonObject &args, bool create,
     }, std::move(finish));
 }
 
-static bool corePlaylistPaths(const QJsonObject &args, QStringList &paths)
+bool RuntimeIpcV2::parsePlaylistAddInputs(const QJsonObject &args, QVector<PlaylistTrackInput> &out, QString &errorOut)
 {
-    const auto input = args.value(QStringLiteral("paths"));
-    if (args.contains(QStringLiteral("tracks")) || (!input.isUndefined() && !input.isArray())) return false;
-    for (const auto &value : input.toArray()) {
-        const auto path = value.toString();
-        if (path.isEmpty() || path.contains(QChar::Null)) return false;
-        paths.push_back(path);
+    using namespace Qt::StringLiterals;
+    out.clear();
+    const bool hasPaths = args.contains(u"paths"_s);
+    const bool hasItems = args.contains(u"items"_s);
+    const bool hasTracks = args.contains(u"tracks"_s);
+    if (hasPaths && !args.value(u"paths"_s).isArray()) {
+        errorOut = u"Invalid playlist paths"_s;
+        return false;
+    }
+    if (hasItems && !args.value(u"items"_s).isArray()) {
+        errorOut = u"Invalid playlist items"_s;
+        return false;
+    }
+    if (hasTracks && !args.value(u"tracks"_s).isArray()) {
+        errorOut = u"Invalid playlist tracks"_s;
+        return false;
+    }
+    if (hasItems && hasTracks) {
+        errorOut = u"Supply either items or tracks, not both"_s;
+        return false;
+    }
+
+    const auto parseStructuredArray = [&](const QJsonArray &arr) -> bool {
+        out.reserve(arr.size());
+        for (const auto &value : arr) {
+            if (!value.isObject()) {
+                errorOut = u"Each playlist item must be an object"_s;
+                return false;
+            }
+            const QJsonObject obj = value.toObject();
+            const QJsonValue pathVal = obj.value(u"path"_s);
+            if (!pathVal.isString()) {
+                errorOut = u"Invalid playlist path"_s;
+                return false;
+            }
+            PlaylistTrackInput entry;
+            entry.path = pathVal.toString();
+            if (entry.path.isEmpty() || entry.path.contains(QChar::Null)) {
+                errorOut = u"Invalid playlist path"_s;
+                return false;
+            }
+            entry.isExtension = isExtensionMedia(entry.path);
+            if (entry.isExtension && !MediaRef::fromUri(entry.path)) {
+                errorOut = u"Invalid extension media URI"_s;
+                return false;
+            }
+            entry.extensionConnectionId = obj.value(u"extension_connection_id"_s).toString();
+            if (entry.extensionConnectionId.isEmpty())
+                entry.extensionConnectionId = obj.value(u"connection_id"_s).toString();
+            entry.recordingId = obj.value(u"recording_id"_s).toString();
+            entry.listingId = obj.value(u"listing_id"_s).toString();
+            entry.title = obj.value(u"title"_s).toString();
+            entry.artist = obj.value(u"artist"_s).toString();
+            entry.album = obj.value(u"album"_s).toString();
+            if (obj.contains(u"duration_ms"_s)) {
+                entry.durationMs = std::max<qint64>(0, obj.value(u"duration_ms"_s).toInteger(0));
+            } else if (obj.contains(u"duration_sec"_s)) {
+                entry.durationMs = std::max<qint64>(0, static_cast<qint64>(obj.value(u"duration_sec"_s).toDouble(0.0) * 1000.0));
+            }
+            const QJsonObject catObj = obj.value(u"catalogue"_s).isObject() ? obj.value(u"catalogue"_s).toObject() : obj;
+            const QString routeText = catObj.contains(u"route_id"_s)
+                ? catObj.value(u"route_id"_s).toString()
+                : catObj.value(u"catalogue_route"_s).toString();
+            const qint64 serialVal = catObj.contains(u"serial"_s)
+                ? catObj.value(u"serial"_s).toInteger(0)
+                : catObj.value(u"catalogue_serial"_s).toInteger(0);
+            if (!routeText.isEmpty() && serialVal > 0) {
+                const QUuid parsedRoute = QUuid::fromString(routeText);
+                if (!parsedRoute.isNull()) {
+                    entry.catalogueRouteId = parsedRoute;
+                    entry.catalogueSerial = static_cast<quint64>(serialVal);
+                    entry.hasCatalogueCoords = true;
+                    entry.catalogueDetail = catObj.contains(u"detail"_s)
+                        ? catObj.value(u"detail"_s).toBool(false)
+                        : catObj.value(u"catalogue_detail"_s).toBool(false);
+                    const QJsonValue rowVal = catObj.contains(u"row"_s)
+                        ? catObj.value(u"row"_s)
+                        : catObj.value(u"catalogue_row"_s);
+                    if (rowVal.isDouble()) {
+                        const qint64 rowIdx = rowVal.toInteger(-1);
+                        if (rowIdx >= 0) entry.catalogueRow = static_cast<qsizetype>(rowIdx);
+                    }
+                }
+            }
+            out.push_back(std::move(entry));
+        }
+        return true;
+    };
+
+    if (hasItems || hasTracks) {
+        const QJsonArray structured = args.value(hasItems ? u"items"_s : u"tracks"_s).toArray();
+        if (!parseStructuredArray(structured)) return false;
+        if (hasPaths) {
+            const QJsonArray pathsArr = args.value(u"paths"_s).toArray();
+            if (pathsArr.size() != out.size()) {
+                errorOut = u"Playlist paths and items count mismatch"_s;
+                return false;
+            }
+            for (qsizetype i = 0; i < pathsArr.size(); ++i) {
+                if (!pathsArr.at(i).isString() || pathsArr.at(i).toString() != out.at(i).path) {
+                    errorOut = u"Playlist paths and items mismatch"_s;
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    if (hasPaths) {
+        const QJsonArray pathsArr = args.value(u"paths"_s).toArray();
+        out.reserve(pathsArr.size());
+        for (const auto &value : pathsArr) {
+            if (!value.isString()) {
+                errorOut = u"Invalid playlist paths"_s;
+                return false;
+            }
+            const QString path = value.toString();
+            if (path.isEmpty() || path.contains(QChar::Null)) {
+                errorOut = u"Invalid playlist paths"_s;
+                return false;
+            }
+            PlaylistTrackInput entry;
+            entry.path = path;
+            entry.isExtension = isExtensionMedia(path);
+            if (entry.isExtension && !MediaRef::fromUri(path)) {
+                errorOut = u"Invalid extension media URI"_s;
+                return false;
+            }
+            out.push_back(std::move(entry));
+        }
+        return true;
     }
     return true;
+}
+
+RuntimeIpcV2::ResolvedPlaylistExtensionCandidate
+RuntimeIpcV2::buildExtensionPlaylistCandidate(const PlaylistTrackInput &input) const
+{
+    ResolvedPlaylistExtensionCandidate out;
+    const auto targetRef = MediaRef::fromUri(input.path);
+    const auto routing = m_core.serviceRouting();
+
+    auto matchesTarget = [&](const QString &candidatePath) {
+        if (candidatePath == input.path) return true;
+        if (!targetRef) return false;
+        const auto candRef = MediaRef::fromUri(candidatePath);
+        return candRef && candRef->extensionId == targetRef->extensionId && candRef->item == targetRef->item;
+    };
+
+    if (input.hasCatalogueCoords) {
+        const auto routeIt = m_catalogueRoutes.constFind(input.catalogueRouteId);
+        if (routeIt != m_catalogueRoutes.cend()) {
+            const CatalogueRouteState &route = routeIt.value();
+            const auto tryResult = [&](const std::optional<ExtensionCatalogue::Result> &resOpt, quint64 resSerial,
+                                       Async::RequestId resRequestId, bool isDetail) -> bool {
+                if (!resOpt || resSerial != input.catalogueSerial) return false;
+                const ExtensionCatalogue::Result &res = *resOpt;
+                const ExtensionCatalogue::Item *catItem = nullptr;
+                if (isDetail && input.catalogueRow) {
+                    if (*input.catalogueRow >= 0 && *input.catalogueRow < res.detailItems.size())
+                        catItem = &res.detailItems.at(*input.catalogueRow);
+                } else if (const auto *page = std::get_if<ExtensionCatalogue::Page>(&res.content);
+                           page && input.catalogueRow) {
+                    if (*input.catalogueRow >= 0 && *input.catalogueRow < page->items.size())
+                        catItem = &page->items.at(*input.catalogueRow);
+                } else if (!input.catalogueRow) {
+                    catItem = std::get_if<ExtensionCatalogue::Item>(&res.content);
+                }
+                if (!catItem) return false;
+                auto projected = ExtensionCatalogue::projectTrackFromItem(
+                    res.session.extension, res.session.connection.id, routing.get(), *catItem,
+                    /*requireDeliverable=*/false);
+                if (!projected || !matchesTarget(projected->path)) return false;
+                out.track = std::move(*projected);
+                if (resRequestId > 0) {
+                    out.catalogueSelection = ExtensionCatalogue::ObservationSelection{
+                        input.catalogueRouteId,
+                        input.catalogueSerial,
+                        resRequestId,
+                        input.catalogueRow,
+                        ExtensionCatalogue::Detail{catItem->source.ref, catItem->kind},
+                    };
+                }
+                return true;
+            };
+            bool matched = false;
+            if (input.catalogueDetail) {
+                matched = tryResult(route.lastDetailResult, route.lastDetailSerial, route.lastDetailRequestId, true)
+                    || tryResult(route.lastPageResult, route.lastPageSerial, route.lastPageRequestId, false);
+            } else {
+                matched = tryResult(route.lastPageResult, route.lastPageSerial, route.lastPageRequestId, false)
+                    || tryResult(route.lastDetailResult, route.lastDetailSerial, route.lastDetailRequestId, true);
+            }
+            (void)matched;
+        }
+    }
+
+    if (out.track.path.isEmpty()) {
+        if (auto cached = findCachedExtensionTrack(input.path, input.extensionConnectionId)) {
+            out.track = std::move(*cached);
+        }
+    }
+
+    if (out.track.path.isEmpty() && m_core.m_player != nullptr) {
+        for (const Track &queued : m_core.m_player->queue()) {
+            if (!matchesTarget(queued.path)) continue;
+            if (!input.extensionConnectionId.isEmpty() && !queued.extensionConnectionId.isEmpty()
+                && queued.extensionConnectionId != input.extensionConnectionId)
+                continue;
+            out.track = queued;
+            break;
+        }
+    }
+
+    if (out.track.path.isEmpty()) {
+        out.track.path = input.path;
+    }
+    if (!input.extensionConnectionId.isEmpty() && out.track.extensionConnectionId.isEmpty()
+        && !out.track.isPublicExtensionListing()) {
+        out.track.extensionConnectionId = input.extensionConnectionId;
+    }
+    if (out.track.title.isEmpty() && !input.title.isEmpty()) out.track.title = input.title;
+    if (out.track.artistName.isEmpty() && !input.artist.isEmpty()) out.track.artistName = input.artist;
+    if (out.track.albumTitle.isEmpty() && !input.album.isEmpty()) out.track.albumTitle = input.album;
+    if (out.track.durationMs <= 0 && input.durationMs > 0) out.track.durationMs = input.durationMs;
+    if (out.track.title.isEmpty() && targetRef) out.track.title = targetRef->item;
+    if (!input.recordingId.isEmpty() && (!out.track.localCatalogue || out.track.localCatalogue->recording.isEmpty())) {
+        if (!out.track.localCatalogue) out.track.localCatalogue.emplace();
+        out.track.localCatalogue->recording = input.recordingId;
+    }
+    if (!input.listingId.isEmpty() && out.track.extensionListingId.isEmpty()) {
+        out.track.extensionListingId = input.listingId;
+    }
+    return out;
+}
+
+void RuntimeIpcV2::resolveCorePlaylistInputs(
+    QVector<PlaylistTrackInput> inputs,
+    std::function<void(QVector<Track>, std::optional<std::uint64_t>, bool admittedExtension)> done,
+    std::function<void(QJsonObject)> reject)
+{
+    if (inputs.isEmpty()) {
+        done({}, std::nullopt, false);
+        return;
+    }
+    struct ResolveState {
+        QVector<PlaylistTrackInput> inputs;
+        QVector<qsizetype> localIndices;
+        QStringList localPaths;
+        QVector<qsizetype> extIndices;
+        QVector<Track> resolved;
+        std::optional<std::uint64_t> frontier;
+        bool admittedAnyExtension = false;
+        std::function<void(QVector<Track>, std::optional<std::uint64_t>, bool)> done;
+        std::function<void(QJsonObject)> reject;
+    };
+    auto state = std::make_shared<ResolveState>();
+    state->inputs = std::move(inputs);
+    state->resolved.resize(state->inputs.size());
+    state->done = std::move(done);
+    state->reject = std::move(reject);
+
+    for (qsizetype i = 0; i < state->inputs.size(); ++i) {
+        if (state->inputs.at(i).isExtension) {
+            state->extIndices.push_back(i);
+        } else {
+            state->localIndices.push_back(i);
+            state->localPaths.push_back(state->inputs.at(i).path);
+        }
+    }
+
+    auto resolveExtensions = [this, state]() mutable {
+        if (state->extIndices.isEmpty()) {
+            state->done(std::move(state->resolved), state->frontier, state->admittedAnyExtension);
+            return;
+        }
+        if (!m_core.m_selectedHistory) {
+            state->reject(makeError(QStringLiteral("Core store is unavailable")));
+            return;
+        }
+
+        struct ExtEntry {
+            qsizetype outputIndex = 0;
+            Track track;
+            std::optional<ExtensionCatalogue::ObservationSelection> catalogueSelection;
+            bool ready = false;
+        };
+        auto extEntries = std::make_shared<QVector<ExtEntry>>();
+        extEntries->reserve(state->extIndices.size());
+        QVector<Track> hydrateBatch;
+        hydrateBatch.reserve(state->extIndices.size());
+        for (const qsizetype outIdx : state->extIndices) {
+            auto cand = buildExtensionPlaylistCandidate(state->inputs.at(outIdx));
+            hydrateBatch.push_back(cand.track);
+            extEntries->push_back({outIdx, std::move(cand.track), std::move(cand.catalogueSelection), false});
+        }
+        m_core.hydrateExtensionTracks(hydrateBatch, /*fresherLive=*/false, /*patchLiveQueue=*/false);
+        for (qsizetype k = 0; k < extEntries->size(); ++k) {
+            (*extEntries)[k].track = std::move(hydrateBatch[k]);
+        }
+
+        const auto core = muzaiten::domain::CoreStore::open(m_core.m_selectedHistory->corePath());
+        if (!core) {
+            state->reject(makeError(QStringLiteral("Core store is unavailable")));
+            return;
+        }
+        const auto isMaterialized = [&](Track &t) -> bool {
+            if (!t.localCatalogue || t.localCatalogue->recording.isEmpty()) return false;
+            if (!t.extensionListingId.startsWith(QLatin1String("listing_"))) return false;
+            const auto rec = core->find(t.localCatalogue->recording.toStdString());
+            const auto lst = core->find(t.extensionListingId.toStdString());
+            return rec && *rec && (*rec)->kind == "recording"
+                && lst && *lst && (*lst)->kind == "listing";
+        };
+
+        QVector<qsizetype> catAdmitQueue;
+        for (qsizetype k = 0; k < extEntries->size(); ++k) {
+            auto &entry = (*extEntries)[k];
+            if (isMaterialized(entry.track)) {
+                entry.ready = true;
+            } else if (entry.catalogueSelection && m_core.m_extensions != nullptr) {
+                catAdmitQueue.push_back(k);
+            }
+        }
+
+        auto finishFallbackAdmit = [this, state, extEntries]() mutable {
+            QVector<qsizetype> fallbackIndices;
+            QVector<Track> fallbackTracks;
+            for (qsizetype k = 0; k < extEntries->size(); ++k) {
+                if ((*extEntries)[k].ready) continue;
+                Track t = (*extEntries)[k].track;
+                // Clear incomplete recording identity so prepareExtensionAdmission
+                // creates or resolves both recording and listing IDs.
+                if (!t.extensionListingId.startsWith(QLatin1String("listing_"))) {
+                    t.localCatalogue.reset();
+                    t.extensionListingId.clear();
+                }
+                fallbackIndices.push_back(k);
+                fallbackTracks.push_back(std::move(t));
+            }
+
+            auto finalizeAll = [state, extEntries]() {
+                for (qsizetype k = 0; k < extEntries->size(); ++k) {
+                    const auto &entry = extEntries->at(k);
+                    if (!entry.ready || !entry.track.localCatalogue
+                        || entry.track.localCatalogue->recording.isEmpty()
+                        || !entry.track.extensionListingId.startsWith(QLatin1String("listing_"))) {
+                        state->reject(makeError(QStringLiteral("Extension track could not be admitted to Core")));
+                        return;
+                    }
+                    state->resolved[entry.outputIndex] = entry.track;
+                }
+                state->done(std::move(state->resolved),
+                            state->admittedAnyExtension ? std::nullopt : state->frontier,
+                            state->admittedAnyExtension);
+            };
+
+            if (fallbackTracks.isEmpty()) {
+                finalizeAll();
+                return;
+            }
+
+            state->admittedAnyExtension = true;
+            m_core.admitExtensionTracks(
+                this, std::move(fallbackTracks),
+                [this, state, extEntries, fallbackIndices = std::move(fallbackIndices),
+                 finalizeAll = std::move(finalizeAll)](AppCore::LocalFileAdmissionResult admitted) mutable {
+                    if (!admitted.error.isEmpty()) {
+                        state->reject(makeError(admitted.error));
+                        return;
+                    }
+                    if (admitted.items.size() != fallbackIndices.size()) {
+                        state->reject(makeError(QStringLiteral("Could not admit extension tracks for playlist")));
+                        return;
+                    }
+                    QVector<Track> rehydrate;
+                    rehydrate.reserve(fallbackIndices.size());
+                    for (qsizetype i = 0; i < admitted.items.size(); ++i) {
+                        const auto &resItem = admitted.items.at(i);
+                        if (!resItem.track || !resItem.track->localCatalogue
+                            || resItem.track->localCatalogue->recording.isEmpty()
+                            || !resItem.track->extensionListingId.startsWith(QLatin1String("listing_"))) {
+                            state->reject(makeError(resItem.error.isEmpty()
+                                ? QStringLiteral("Could not admit extension track for playlist")
+                                : resItem.error));
+                            return;
+                        }
+                        Track merged = (*extEntries)[fallbackIndices.at(i)].track;
+                        merged.localCatalogue = resItem.track->localCatalogue;
+                        merged.extensionListingId = resItem.track->extensionListingId;
+                        if (resItem.track->extensionListing) merged.extensionListing = resItem.track->extensionListing;
+                        if (merged.extensionConnectionId.isEmpty() && !resItem.track->extensionConnectionId.isEmpty()) {
+                            merged.extensionConnectionId = resItem.track->extensionConnectionId;
+                        }
+                        rehydrate.push_back(std::move(merged));
+                    }
+                    m_core.hydrateExtensionTracks(rehydrate, /*fresherLive=*/false, /*patchLiveQueue=*/false);
+                    for (qsizetype i = 0; i < fallbackIndices.size(); ++i) {
+                        auto &dst = (*extEntries)[fallbackIndices.at(i)];
+                        dst.track = std::move(rehydrate[i]);
+                        dst.ready = dst.track.localCatalogue
+                            && !dst.track.localCatalogue->recording.isEmpty()
+                            && dst.track.extensionListingId.startsWith(QLatin1String("listing_"));
+                    }
+                    finalizeAll();
+                });
+        };
+
+        if (catAdmitQueue.isEmpty()) {
+            finishFallbackAdmit();
+            return;
+        }
+
+        auto queuePtr = std::make_shared<QVector<qsizetype>>(std::move(catAdmitQueue));
+        auto cursor = std::make_shared<qsizetype>(0);
+        auto stepCat = std::make_shared<std::function<void()>>();
+        *stepCat = [this, state, extEntries, queuePtr, cursor, stepCat,
+                    finishFallbackAdmit = std::move(finishFallbackAdmit)]() mutable {
+            if (*cursor >= queuePtr->size()) {
+                *stepCat = nullptr;
+                finishFallbackAdmit();
+                return;
+            }
+            const qsizetype entryIdx = queuePtr->at((*cursor)++);
+            auto &entry = (*extEntries)[entryIdx];
+            if (entry.ready || !entry.catalogueSelection || !m_core.m_extensions) {
+                (*stepCat)();
+                return;
+            }
+            ExtensionCatalogue::AdmissionRequest req{*entry.catalogueSelection, QUuid::createUuid()};
+            m_core.m_extensions->admitCatalogue(
+                std::move(req),
+                [this, state, extEntries, entryIdx, stepCat](ExtensionCatalogue::AdmissionResult outcome) mutable {
+                    if (outcome && outcome->observation
+                        && !outcome->observation->subject.empty()
+                        && !outcome->observation->listing.empty()) {
+                        state->admittedAnyExtension = true;
+                        auto &dst = (*extEntries)[entryIdx];
+                        if (!dst.track.localCatalogue) dst.track.localCatalogue.emplace();
+                        dst.track.localCatalogue->recording = QString::fromStdString(outcome->observation->subject);
+                        dst.track.localCatalogue->observedRecording = dst.track.localCatalogue->recording;
+                        dst.track.extensionListingId = QString::fromStdString(outcome->observation->listing);
+                        QVector<Track> one{dst.track};
+                        m_core.hydrateExtensionTracks(one, /*fresherLive=*/false, /*patchLiveQueue=*/false);
+                        dst.track = std::move(one.front());
+                        dst.ready = dst.track.localCatalogue
+                            && !dst.track.localCatalogue->recording.isEmpty()
+                            && dst.track.extensionListingId.startsWith(QLatin1String("listing_"));
+                    }
+                    if (*stepCat) (*stepCat)();
+                });
+        };
+        (*stepCat)();
+    };
+
+    if (state->localPaths.isEmpty()) {
+        resolveExtensions();
+        return;
+    }
+
+    auto *ctx = new QObject(this);
+    ensureLibraryReader()->localPlaylistFiles(
+        ctx, 1, state->localPaths, LibraryReader::PlaylistLookup::Occurrences,
+        [ctx, state, resolveExtensions = std::move(resolveExtensions)](
+            Async::Result<QVector<Track>> res, std::uint64_t frontier) mutable {
+            ctx->deleteLater();
+            if (!res.ok() || !res.value || res.value->size() != state->localIndices.size()) {
+                state->reject(makeError(res.error.message.isEmpty()
+                    ? QStringLiteral("Invalid playlist paths") : res.error.message));
+                return;
+            }
+            for (qsizetype i = 0; i < state->localIndices.size(); ++i) {
+                state->resolved[state->localIndices.at(i)] = std::move((*res.value)[i]);
+            }
+            state->frontier = frontier;
+            resolveExtensions();
+        });
+}
+
+bool RuntimeIpcV2::resolveLegacyPlaylistInputs(const QVector<PlaylistTrackInput> &inputs, bool strictLocalFiles,
+                                               QVector<Track> &out, QString &errorOut) const
+{
+    out.clear();
+    out.resize(inputs.size());
+    QVector<qsizetype> localIndices;
+    QStringList localPaths;
+    QVector<qsizetype> extIndices;
+    for (qsizetype i = 0; i < inputs.size(); ++i) {
+        if (inputs.at(i).isExtension) {
+            extIndices.push_back(i);
+        } else {
+            localIndices.push_back(i);
+            localPaths.push_back(inputs.at(i).path);
+        }
+    }
+
+    if (!localPaths.isEmpty()) {
+        const auto sources = m_core.radioSources();
+        const QVector<Track> dbTracks = m_core.m_database ? m_core.m_database->tracksForPaths(localPaths) : QVector<Track>{};
+        for (qsizetype i = 0; i < localIndices.size(); ++i) {
+            const qsizetype outIdx = localIndices.at(i);
+            const auto &in = inputs.at(outIdx);
+            if (strictLocalFiles) {
+                const QFileInfo fi(in.path);
+                if (!fi.isAbsolute() || !fi.isFile() || !fi.isReadable()) {
+                    errorOut = QStringLiteral("Playlist track is unavailable");
+                    return false;
+                }
+                Track t = m_core.ipcPathTrack(sources, in.path);
+                if (t.path != in.path) {
+                    errorOut = QStringLiteral("Playlist track is unavailable");
+                    return false;
+                }
+                out[outIdx] = std::move(t);
+            } else {
+                Track t = (i < dbTracks.size() && !dbTracks.at(i).path.isEmpty()) ? dbTracks.at(i) : Track{};
+                if (t.path.isEmpty()) {
+                    t.path = QFileInfo(in.path).absoluteFilePath();
+                    t.title = in.title.isEmpty() ? QFileInfo(t.path).completeBaseName() : in.title;
+                    t.artistName = in.artist;
+                    t.albumTitle = in.album;
+                    t.durationMs = in.durationMs;
+                }
+                out[outIdx] = std::move(t);
+            }
+        }
+    }
+
+    if (!extIndices.isEmpty()) {
+        QVector<Track> extTracks;
+        extTracks.reserve(extIndices.size());
+        for (const qsizetype outIdx : extIndices) {
+            extTracks.push_back(buildExtensionPlaylistCandidate(inputs.at(outIdx)).track);
+        }
+        m_core.hydrateExtensionTracks(extTracks, /*fresherLive=*/false, /*patchLiveQueue=*/false);
+        for (qsizetype i = 0; i < extIndices.size(); ++i) {
+            out[extIndices.at(i)] = std::move(extTracks[i]);
+        }
+    }
+    return true;
+}
+
+QJsonObject RuntimeIpcV2::enrichObservedAddArgs(const QJsonObject &args) const
+{
+    using namespace Qt::StringLiterals;
+    if (args.value(u"action"_s).toString() != u"add"_s
+        || args.contains(u"queue_index"_s) || args.contains(u"source_id"_s)) {
+        return args;
+    }
+    const bool hasDirect = args.contains(u"items"_s) || args.contains(u"tracks"_s)
+        || args.contains(u"paths"_s) || args.contains(u"track"_s) || args.contains(u"path"_s);
+    if (!hasDirect) return args;
+
+    QJsonObject normalized = args;
+    if (args.contains(u"track"_s) && !args.contains(u"items"_s) && !args.contains(u"tracks"_s)) {
+        normalized.insert(u"items"_s, QJsonArray{args.value(u"track"_s)});
+        normalized.remove(u"track"_s);
+    } else if (args.contains(u"path"_s) && !args.contains(u"paths"_s)
+               && !args.contains(u"items"_s) && !args.contains(u"tracks"_s)) {
+        normalized.insert(u"paths"_s, QJsonArray{args.value(u"path"_s)});
+        normalized.remove(u"path"_s);
+    }
+
+    QVector<PlaylistTrackInput> inputs;
+    QString err;
+    if (!parsePlaylistAddInputs(normalized, inputs, err) || inputs.isEmpty()) {
+        return args;
+    }
+
+    QVector<Track> resolved(inputs.size());
+    QVector<qsizetype> extIndices;
+    QVector<qsizetype> localIndices;
+    QStringList localPaths;
+    for (qsizetype i = 0; i < inputs.size(); ++i) {
+        if (inputs.at(i).isExtension) {
+            extIndices.push_back(i);
+        } else {
+            localIndices.push_back(i);
+            localPaths.push_back(inputs.at(i).path);
+        }
+    }
+    if (!extIndices.isEmpty()) {
+        QVector<Track> batch;
+        batch.reserve(extIndices.size());
+        for (const qsizetype idx : extIndices) {
+            batch.push_back(buildExtensionPlaylistCandidate(inputs.at(idx)).track);
+        }
+        m_core.hydrateExtensionTracks(batch, /*fresherLive=*/false, /*patchLiveQueue=*/false);
+        for (qsizetype k = 0; k < extIndices.size(); ++k) {
+            resolved[extIndices.at(k)] = std::move(batch[k]);
+        }
+    }
+    if (!localPaths.isEmpty()) {
+        const auto sources = m_core.radioSources();
+        for (qsizetype k = 0; k < localIndices.size(); ++k) {
+            const qsizetype idx = localIndices.at(k);
+            const auto &in = inputs.at(idx);
+            Track t = m_core.ipcPathTrack(sources, in.path);
+            if (t.path.isEmpty()) {
+                t.path = in.path;
+                t.title = in.title.isEmpty() ? QFileInfo(in.path).completeBaseName() : in.title;
+                t.artistName = in.artist;
+                t.albumTitle = in.album;
+                t.durationMs = in.durationMs;
+            }
+            resolved[idx] = std::move(t);
+        }
+    }
+
+    QJsonArray enriched;
+    for (const Track &t : resolved) {
+        QJsonObject obj{
+            {u"path"_s, t.path},
+            {u"title"_s, t.title},
+            {u"artist"_s, t.artistName},
+            {u"album"_s, t.albumTitle},
+            {u"duration_ms"_s, t.durationMs},
+        };
+        if (!t.extensionConnectionId.isEmpty()) obj.insert(u"extension_connection_id"_s, t.extensionConnectionId);
+        if (t.localCatalogue && !t.localCatalogue->recording.isEmpty())
+            obj.insert(u"recording_id"_s, t.localCatalogue->recording);
+        if (!t.extensionListingId.isEmpty()) obj.insert(u"listing_id"_s, t.extensionListingId);
+        if (t.extensionListing) {
+            obj.insert(u"extension_service"_s, t.extensionListing->service);
+            obj.insert(u"extension_key"_s, t.extensionListing->key);
+            obj.insert(u"extension_owner"_s, t.extensionListing->ownerExtension);
+            obj.insert(u"extension_account_scoped"_s, t.extensionListing->accountScoped);
+        }
+        enriched.append(std::move(obj));
+    }
+    QJsonObject out = args;
+    out.remove(u"tracks"_s);
+    out.remove(u"paths"_s);
+    out.remove(u"track"_s);
+    out.remove(u"path"_s);
+    out.insert(u"items"_s, std::move(enriched));
+    return out;
 }
 
 QJsonObject RuntimeIpcV2::handlePlaylistCreate(const QJsonObject &args)
@@ -2133,9 +2767,11 @@ QJsonObject RuntimeIpcV2::handlePlaylistCreate(const QJsonObject &args)
     }
     if (m_core.m_selectedHistory) {
         if (!m_core.m_catalogueOwner) return makeError(QStringLiteral("Playlist store is unavailable"));
-        QStringList paths;
-        if (!corePlaylistPaths(args, paths))
-            return makeError(QStringLiteral("Invalid playlist paths"), QStringLiteral("invalid-request"));
+        QVector<PlaylistTrackInput> inputs;
+        QString parseErr;
+        if (!editions && !parsePlaylistAddInputs(args, inputs, parseErr))
+            return makeError(parseErr.isEmpty() ? QStringLiteral("Invalid playlist paths") : parseErr,
+                             QStringLiteral("invalid-request"));
         auto permit = std::make_shared<bool>(true);
         auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply([permit] { *permit = false; }) : IpcServer::Reply{};
         if (!reply) {
@@ -2174,46 +2810,44 @@ QJsonObject RuntimeIpcV2::handlePlaylistCreate(const QJsonObject &args)
         };
         if (editions) {
             readPlaylistAlbums(args, true, std::move(submitCreate), *sharedReply);
-        } else if (paths.isEmpty()) {
+        } else if (inputs.isEmpty()) {
             submitCreate({}, std::nullopt);
         } else {
-            auto *ctx = new QObject(this);
-            ensureLibraryReader()->localPlaylistFiles(
-                ctx, 1, paths, LibraryReader::PlaylistLookup::Occurrences,
-                [ctx, sharedReply, submitCreate = std::move(submitCreate)](auto res, auto frontier) mutable {
-                    ctx->deleteLater();
-                    if (!res.ok() || !res.value) (*sharedReply)(makeError(res.error.message));
-                    else submitCreate(*res.value, frontier);
+            resolveCorePlaylistInputs(
+                std::move(inputs),
+                [submitCreate = std::move(submitCreate)](QVector<Track> tracks, std::optional<std::uint64_t> frontier, bool) mutable {
+                    submitCreate(tracks, frontier);
+                },
+                [sharedReply](QJsonObject err) mutable {
+                    if (*sharedReply) (*sharedReply)(std::move(err));
                 });
         }
         return {};
     }
 
-    QStringList paths;
-    if (args.contains(QStringLiteral("paths")) && args.value(QStringLiteral("paths")).isArray()) {
-        for (const auto &v : args.value(QStringLiteral("paths")).toArray()) {
-            if (v.isString() && !v.toString().isEmpty()) paths.append(v.toString());
-        }
+    QVector<PlaylistTrackInput> inputs;
+    QString parseErr;
+    if (!parsePlaylistAddInputs(args, inputs, parseErr)) {
+        return makeError(parseErr.isEmpty() ? QStringLiteral("Invalid playlist paths") : parseErr,
+                         QStringLiteral("invalid-request"));
     }
 
     if (m_core.m_playlistDb == nullptr) {
         return makeError(QStringLiteral("Playlist store is unavailable"));
+    }
+    QVector<Track> resolvedTracks;
+    if (!inputs.isEmpty() && !resolveLegacyPlaylistInputs(inputs, /*strictLocalFiles=*/false, resolvedTracks, parseErr)) {
+        return makeError(parseErr.isEmpty() ? QStringLiteral("Invalid playlist tracks") : parseErr);
     }
     const qint64 id = m_core.m_playlistDb->createPlaylist(name, comment);
     if (id == 0) {
         return makeError(m_core.m_playlistDb->lastError());
     }
     int added = 0;
-    if (!paths.isEmpty()) {
-        const QVector<Track> resolved = m_core.m_database ? m_core.m_database->tracksForPaths(paths) : QVector<Track>{};
+    if (!resolvedTracks.isEmpty()) {
         QVector<PlaylistItem> items;
-        items.reserve(paths.size());
-        for (qsizetype i = 0; i < paths.size(); ++i) {
-            Track t = (i < resolved.size() && !resolved.at(i).path.isEmpty()) ? resolved.at(i) : Track{};
-            if (t.path.isEmpty()) {
-                t.path = QFileInfo(paths.at(i)).absoluteFilePath();
-                t.title = QFileInfo(t.path).completeBaseName();
-            }
+        items.reserve(resolvedTracks.size());
+        for (const Track &t : resolvedTracks) {
             items.push_back(playlistItemFromTrack(t));
         }
         added = static_cast<int>(m_core.m_playlistDb->appendItems(id, items).size());
@@ -2487,38 +3121,25 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
             }
         }
         QStringList paths;
+        QVector<PlaylistTrackInput> addInputs;
         QVector<Track> legacyAdd;
         if (action == Action::Add && !editions) {
-            if (core) {
-                if (!corePlaylistPaths(args, paths)) {
-                    reply(makeError(QStringLiteral("Invalid playlist paths"), QStringLiteral("invalid-request")));
-                    return;
-                }
-            } else {
-                QString error;
-                if (insert) {
-                    QStringList requested;
-                    if (!corePlaylistPaths(args, requested) || requested.isEmpty() ||
-                        !parseTracksOrPathsArg(args, legacyAdd, error) || legacyAdd.size() != requested.size()) {
-                        reply(makeError(u"Playlist tracks are unavailable"_s, u"not-found"_s));
-                        return;
-                    }
-                    for (qsizetype i = 0; i < requested.size(); ++i) {
-                        const QFileInfo file(requested.at(i));
-                        if (!file.isAbsolute() || !file.isFile() || !file.isReadable() ||
-                            legacyAdd.at(i).path != requested.at(i)) {
-                            reply(makeError(u"Playlist track is unavailable"_s, u"not-found"_s));
-                            return;
-                        }
-                    }
-                } else if (!parseTracksOrPathsArg(args, legacyAdd, error)) {
-                    reply(makeError(error));
-                    return;
-                }
+            QString error;
+            if (!parsePlaylistAddInputs(args, addInputs, error)) {
+                reply(makeError(error.isEmpty() ? QStringLiteral("Invalid playlist paths") : error,
+                                QStringLiteral("invalid-request")));
+                return;
             }
-            if (paths.isEmpty() && legacyAdd.isEmpty()) {
+            if (addInputs.isEmpty()) {
                 reply(makeError(QStringLiteral("No playlist tracks supplied"), QStringLiteral("invalid-request")));
                 return;
+            }
+            if (!core) {
+                if (!resolveLegacyPlaylistInputs(addInputs, /*strictLocalFiles=*/insert, legacyAdd, error)) {
+                    reply(makeError(error.isEmpty() ? u"Playlist tracks are unavailable"_s : error,
+                                    insert ? u"not-found"_s : QString{}));
+                    return;
+                }
             }
         } else if (action == Action::Match && !clear) {
             paths.push_back(path);
@@ -2533,7 +3154,9 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
             m_playlistEditsPending.remove(key);
             reply(response);
         };
-        auto apply = [=, this, before = std::move(before)](const QVector<Track> &tracks) mutable {
+        auto apply = [=, this, before = std::move(before)](const QVector<Track> &tracks,
+                                                           std::optional<std::uint64_t> effectiveFrontier) mutable {
+            frontier = effectiveFrontier;
             if (!*permit || !current()) {
                 finish(makeError(u"Playlist changed"_s, u"stale-playlist"_s));
                 return;
@@ -2799,21 +3422,28 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
                     finish(makeError(QStringLiteral("Playlist changed"), QStringLiteral("stale-playlist")));
                     return;
                 }
-                apply(tracks);
+                apply(tracks, frontier);
             }, finish);
+        } else if (core && action == Action::Add && !addInputs.isEmpty()) {
+            resolveCorePlaylistInputs(
+                std::move(addInputs),
+                [apply = std::move(apply), frontier](QVector<Track> tracks, std::optional<std::uint64_t>, bool admittedExtension) mutable {
+                    apply(tracks, admittedExtension ? std::nullopt : frontier);
+                },
+                finish);
         } else if (core && !paths.isEmpty()) {
             auto *ctx = new QObject(this);
             const auto lookup = action == Action::Add ? LibraryReader::PlaylistLookup::Occurrences
                                                       : LibraryReader::PlaylistLookup::Candidates;
             ensureLibraryReader()->localPlaylistFiles(ctx, 1, paths, lookup,
-                [ctx, finish, apply = std::move(apply)](auto result, auto) mutable {
+                [ctx, finish, frontier, apply = std::move(apply)](auto result, auto) mutable {
                     ctx->deleteLater();
                     if (!result.ok() || !result.value) finish(makeError(result.error.message));
-                    else apply(*result.value);
+                    else apply(*result.value, frontier);
                 });
         } else {
             if (!paths.isEmpty() && m_core.m_database) legacyAdd = m_core.m_database->tracksForPaths(paths);
-            apply(legacyAdd);
+            apply(legacyAdd, frontier);
         }
     };
 
@@ -2978,7 +3608,13 @@ QJsonObject RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const QJsonObject &args, b
     int startIndex = -1;
     for (qsizetype i = 0; i < items.size(); ++i) {
         Track t = (i < resolved.size() && !resolved.at(i).path.isEmpty()) ? resolved.at(i) : Track{};
-        if (t.path.isEmpty() && QFileInfo::exists(paths.at(i))) {
+        if (t.path.isEmpty() && isExtensionMedia(paths.at(i))) {
+            t.path = items.at(i).trackPath;
+            t.title = items.at(i).titleSnapshot;
+            t.artistName = items.at(i).artistSnapshot;
+            t.albumTitle = items.at(i).albumSnapshot;
+            t.durationMs = items.at(i).durationMs;
+        } else if (t.path.isEmpty() && QFileInfo::exists(paths.at(i))) {
             t.path = paths.at(i);
             t.title = QFileInfo(t.path).completeBaseName();
         }

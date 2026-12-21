@@ -8140,11 +8140,130 @@ static bool smoke_text_optics(mzt_renderer *rnd, bool dark) {
     return true;
 }
 
+static bool smoke_playlist_extension_add(mzt_renderer *rnd) {
+    int sockets[2] = {-1, -1};
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    bool ok = false;
+    const char *step = "setup";
+    char wire[8192];
+    if (!ui || !ipc || socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) ||
+        !mzt_ipc_attach_smoke_socket(ipc, sockets[0])) goto done;
+    sockets[0] = -1;
+    const int peer = sockets[1];
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    (void)smoke_peer_drain(peer, ipc, NULL, 0);
+    if (!smoke_peer_send_and_poll(peer, ipc,
+        "{\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":true,\"generation\":\"ext-add\"}")) goto done;
+    (void)smoke_peer_drain_and_ack(peer, ipc, NULL, 0);
+    if (!mzt_ipc_fetch_playlists(ipc) ||
+        !mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_OBS_LIST, "observed-playlists", "{\"action\":\"list\"}")) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "playlists-list"),
+        "\"ok\":true,\"revision\":2,\"playlists\":[{\"id\":9,\"core_id\":\"pl-9\",\"name\":\"Local Mix\",\"track_count\":1}]") ||
+        !smoke_reply(peer, ipc, smoke_command_id(wire, "observed-playlists"),
+        "\"ok\":true,\"playlists\":[{\"id\":\"obs-1\",\"title\":\"Remote Mix\",\"count\":3,"
+        "\"extension\":\"ytm\",\"service\":\"youtube-music\",\"collection_kind\":\"finite\",\"independent\":false}]")) goto done;
+
+    mzt_playlist_add_item item = {0};
+    cat_copy(item.path, sizeof(item.path), "muzaiten-ext:ytm/vid-42");
+    cat_copy(item.ext_connection_id, sizeof(item.ext_connection_id), "conn-ytm");
+    cat_copy(item.title, sizeof(item.title), "Ext Song");
+    cat_copy(item.artist, sizeof(item.artist), "Ext Artist");
+    cat_copy(item.album, sizeof(item.album), "Ext Album");
+    item.duration_sec = 195.0;
+    cat_copy(item.catalogue_route, sizeof(item.catalogue_route), "11111111-1111-1111-1111-111111111111");
+    item.catalogue_serial = 7U;
+    item.catalogue_row = 3;
+    item.has_catalogue_coords = true;
+    item.catalogue_detail = false;
+
+    /* 1. Adding to local playlist sends structured items alongside paths, no premature toast, error toast on failure. */
+    step = "local add error toast";
+    if (!mzt_ui_set_add_pl_items(ui, &item, 1)) goto done;
+    mzt_add_pl_reset_state(ui, st);
+    ui->active_modal = MZT_MODAL_ADD_TO_PLAYLIST;
+    ui->status_notice[0] = '\0';
+    uint64_t notice_before = st->notice_seq;
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    if (ui->active_modal != MZT_MODAL_NONE || ui->status_notice[0] != '\0' || st->notice_seq != notice_before) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t add_id = smoke_command_id(wire, "playlist-add-items");
+    if (!add_id || !strstr(wire, "\"paths\":[\"muzaiten-ext:ytm/vid-42\"]") ||
+        !strstr(wire, "\"items\":[{\"path\":\"muzaiten-ext:ytm/vid-42\"") ||
+        !strstr(wire, "\"extension_connection_id\":\"conn-ytm\"") ||
+        !strstr(wire, "\"route_id\":\"11111111-1111-1111-1111-111111111111\"") ||
+        !strstr(wire, "\"serial\":7") || !strstr(wire, "\"row\":3")) goto done;
+    if (!smoke_reply(peer, ipc, add_id, "\"ok\":false,\"error\":\"Extension account not connected\"")) goto done;
+    if (st->notice_seq <= notice_before || !st->notice_is_error ||
+        !strstr(st->notice_text, "Extension account not connected")) goto done;
+
+    /* 2. Success reply emits non-error confirmation notice. */
+    step = "local add ok toast";
+    notice_before = st->notice_seq;
+    if (!mzt_ui_set_add_pl_items(ui, &item, 1)) goto done;
+    mzt_add_pl_reset_state(ui, st);
+    ui->active_modal = MZT_MODAL_ADD_TO_PLAYLIST;
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    add_id = smoke_command_id(wire, "playlist-add-items");
+    if (!add_id || !smoke_reply(peer, ipc, add_id, "\"ok\":true,\"added\":1")) goto done;
+    if (st->notice_seq <= notice_before || st->notice_is_error ||
+        !strstr(st->notice_text, "Added track to playlist")) goto done;
+
+    /* 3. Selecting observed playlist sends observed-diff add without premature toast. */
+    step = "observed add";
+    notice_before = st->notice_seq;
+    if (!mzt_ui_set_add_pl_items(ui, &item, 1)) goto done;
+    mzt_add_pl_reset_state(ui, st);
+    ui->active_modal = MZT_MODAL_ADD_TO_PLAYLIST;
+    ui->status_notice[0] = '\0';
+    send_key_ev(ui, ipc, SDLK_DOWN, SDL_KMOD_NONE);
+    if (strcmp(ui->add_pl_selected_observed_id, "obs-1") != 0) goto done;
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    if (ui->active_modal != MZT_MODAL_NONE || ui->status_notice[0] != '\0' || st->notice_seq != notice_before) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t obs_add_id = smoke_command_id(wire, "observed-diff");
+    if (!obs_add_id || !strstr(wire, "\"action\":\"add\"") || !strstr(wire, "\"id\":\"obs-1\"") ||
+        !strstr(wire, "\"path\":\"muzaiten-ext:ytm/vid-42\"")) goto done;
+    if (!smoke_reply(peer, ipc, obs_add_id, "\"ok\":true,\"id\":\"obs-1\"")) goto done;
+    if (st->notice_seq <= notice_before || st->notice_is_error ||
+        !strstr(st->notice_text, "draft")) goto done;
+
+    /* 4. Create new playlist with extension items defers toast until reply. */
+    step = "create with ext items";
+    notice_before = st->notice_seq;
+    if (!mzt_ui_set_add_pl_items(ui, &item, 1)) goto done;
+    ui->active_modal = MZT_MODAL_TEXT_PROMPT;
+    ui->prompt_action = MZT_PROMPT_NEW_PLAYLIST_WITH_PATHS;
+    (void)p6_text_input_set_text(&ui->modal_text_input, "Fresh Ext Playlist");
+    ui->status_notice[0] = '\0';
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    if (ui->active_modal != MZT_MODAL_NONE || ui->status_notice[0] != '\0' || st->notice_seq != notice_before) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t create_id = smoke_command_id(wire, "playlist-create");
+    if (!create_id || !strstr(wire, "\"name\":\"Fresh Ext Playlist\"") ||
+        !strstr(wire, "\"items\":[{\"path\":\"muzaiten-ext:ytm/vid-42\"")) goto done;
+    if (!smoke_reply(peer, ipc, create_id, "\"ok\":true,\"added\":1,\"core_id\":\"pl-new\"")) goto done;
+    if (st->notice_seq <= notice_before || st->notice_is_error ||
+        !strstr(st->notice_text, "Created playlist")) goto done;
+
+    ok = true;
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: playlist extension add failed at %s\n", step);
+    if (sockets[0] >= 0) close(sockets[0]);
+    if (sockets[1] >= 0) close(sockets[1]);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
 bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                              int width, int height, const char *layout_roundtrip_path) {
     if (ui == NULL || ipc == NULL || rnd == NULL) return false;
     if (!smoke_playlist_order(rnd)) return false;
     if (!smoke_playlist_albums(rnd)) return false;
+    if (!smoke_playlist_extension_add(rnd)) return false;
     if (!smoke_keyboard_menus(rnd)) return false;
     if (!smoke_wheel_surfaces(rnd, ipc)) return false;
     if (!smoke_ipc_instance_ids()) {
