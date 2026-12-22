@@ -14,6 +14,7 @@
 #include "reco/ReasonText.h"
 #include "reco/TrackScorer.h"
 #include "reco/WeightLearner.h"
+#include "reco/WeightLearnerData.h"
 #include "scrobble/ListenHistoryStore.h"
 
 #include <QRandomGenerator>
@@ -224,6 +225,7 @@ private slots:
     void weightLearnerLearnsDirectionalMultipliers();
     void weightLearnerStrengthensVindicatedPenalties();
     void weightLearnerWeakensUselessPenalties();
+    void weightLearnerDataPreservesPenaltyGradientSign();
     void weightLearnerIsDeterministic();
     void weightLearnerClampsExtremeSuggestions();
     void weightLearnerRefusesSparseData();
@@ -985,6 +987,130 @@ void RadioTest::weightLearnerWeakensUselessPenalties()
     QVERIFY(result.suggestedWeights.skipPenalty
             > TrackScorer::defaultWeights().skipPenalty);
     QVERIFY(result.suggestedWeights.skipPenalty <= 0.0);
+}
+
+void RadioTest::weightLearnerDataPreservesPenaltyGradientSign()
+{
+    const TrackScorer::Weights defaults = TrackScorer::defaultWeights();
+    const QByteArray weightsJson = TrackScorer::weightsToJson(defaults);
+
+    const auto runScenario = [&](bool penalizedSkipped) {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
+        {
+            ListenHistoryStore store(historyPath);
+            QVERIFY(store.isOpen());
+            QVERIFY(store.beginBatch());
+            for (int i = 0; i < 60; ++i) {
+                Track track;
+                track.path = QStringLiteral("/music/penalized-%1.flac").arg(i);
+                track.title = QStringLiteral("Penalized %1").arg(i);
+                track.artistName = QStringLiteral("Artist");
+                track.durationMs = 240000;
+                const qint64 pickAt = 10000 + i * 100;
+                ListenHistoryStore::RadioPickEvent pick;
+                pick.occurredAtSecs = pickAt;
+                pick.sessionKind = QStringLiteral("track");
+                pick.track = track;
+                pick.score = -3.0;
+                pick.weightsJson = weightsJson;
+                pick.components = {
+                    {QStringLiteral("recency"), defaults.recencyPenalty * 0.8},
+                    {QStringLiteral("skips"), defaults.skipPenalty * 0.6},
+                    {QStringLiteral("same-artist"), defaults.sameArtistPenalty},
+                };
+                QVERIFY(store.recordRadioPick(pick) > 0);
+
+                ListenHistoryStore::PlayEvent play;
+                play.startedAtSecs = pickAt + 10;
+                play.endedAtSecs = pickAt + (penalizedSkipped ? 20 : 250);
+                play.playedMs = penalizedSkipped ? 10000 : 240000;
+                play.durationMs = 240000;
+                play.outcome = penalizedSkipped ? QStringLiteral("skipped") : QStringLiteral("finished");
+                play.source = QStringLiteral("radio");
+                play.sessionId = QStringLiteral("sess-1");
+                play.track = track;
+                QVERIFY(store.recordPlayEvent(play) > 0);
+            }
+            for (int i = 0; i < 180; ++i) {
+                Track track;
+                track.path = QStringLiteral("/music/clean-%1.flac").arg(i);
+                track.title = QStringLiteral("Clean %1").arg(i);
+                track.artistName = QStringLiteral("Other");
+                track.durationMs = 240000;
+                const qint64 pickAt = 50000 + i * 100;
+                ListenHistoryStore::RadioPickEvent pick;
+                pick.occurredAtSecs = pickAt;
+                pick.sessionKind = QStringLiteral("track");
+                pick.track = track;
+                pick.score = 1.0;
+                pick.weightsJson = weightsJson;
+                pick.components = {
+                    {QStringLiteral("genre"), defaults.genreWeight * 0.5},
+                };
+                QVERIFY(store.recordRadioPick(pick) > 0);
+
+                const bool cleanSkipped = !penalizedSkipped && (i < 40);
+                ListenHistoryStore::PlayEvent play;
+                play.startedAtSecs = pickAt + 10;
+                play.endedAtSecs = pickAt + (cleanSkipped ? 20 : 250);
+                play.playedMs = cleanSkipped ? 10000 : 240000;
+                play.durationMs = 240000;
+                play.outcome = cleanSkipped ? QStringLiteral("skipped") : QStringLiteral("finished");
+                play.source = QStringLiteral("radio");
+                play.sessionId = QStringLiteral("sess-1");
+                play.track = track;
+                QVERIFY(store.recordPlayEvent(play) > 0);
+            }
+            QVERIFY(store.commitBatch());
+        }
+
+        const QString conn = QStringLiteral("wl-sign-test-%1")
+            .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+        WeightLearnerData::LoadResult loaded;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), conn);
+            db.setDatabaseName(historyPath);
+            QVERIFY(db.open());
+            loaded = WeightLearnerData::loadSamples(db);
+            db.close();
+        }
+        QSqlDatabase::removeDatabase(conn);
+        QVERIFY2(loaded.error.isEmpty(), qPrintable(loaded.error));
+        QCOMPARE(loaded.samples.size(), qsizetype(240));
+
+        // Penalty features extracted from negative TrackScorer contributions
+        // must remain negative so logistic regression updates penalties in the
+        // mathematically correct direction.
+        QVERIFY(loaded.samples.first().features.value(QStringLiteral("recency")) < 0.0);
+        QVERIFY(loaded.samples.first().features.value(QStringLiteral("skips")) < 0.0);
+        QVERIFY(loaded.samples.first().features.value(QStringLiteral("same-artist")) < 0.0);
+
+        const WeightLearner::Result learned = WeightLearner::learn(loaded.samples);
+        QVERIFY2(learned.ok, qPrintable(learned.error));
+        if (penalizedSkipped) {
+            QVERIFY(learnedMultiplier(learned, QStringLiteral("recency")) > 1.0);
+            QVERIFY(learnedMultiplier(learned, QStringLiteral("skips")) > 1.0);
+            QVERIFY(learnedMultiplier(learned, QStringLiteral("same-artist")) > 1.0);
+            QVERIFY(learned.suggestedWeights.recencyPenalty < defaults.recencyPenalty);
+            QVERIFY(learned.suggestedWeights.skipPenalty < defaults.skipPenalty);
+            QVERIFY(learned.suggestedWeights.sameArtistPenalty < defaults.sameArtistPenalty);
+        } else {
+            QVERIFY(learnedMultiplier(learned, QStringLiteral("recency")) < 1.0);
+            QVERIFY(learnedMultiplier(learned, QStringLiteral("skips")) < 1.0);
+            QVERIFY(learnedMultiplier(learned, QStringLiteral("same-artist")) < 1.0);
+            QVERIFY(learned.suggestedWeights.recencyPenalty > defaults.recencyPenalty);
+            QVERIFY(learned.suggestedWeights.skipPenalty > defaults.skipPenalty);
+            QVERIFY(learned.suggestedWeights.sameArtistPenalty > defaults.sameArtistPenalty);
+            QVERIFY(learned.suggestedWeights.recencyPenalty <= 0.0);
+            QVERIFY(learned.suggestedWeights.skipPenalty <= 0.0);
+            QVERIFY(learned.suggestedWeights.sameArtistPenalty <= 0.0);
+        }
+    };
+
+    runScenario(/*penalizedSkipped=*/true);
+    runScenario(/*penalizedSkipped=*/false);
 }
 
 void RadioTest::weightLearnerIsDeterministic()

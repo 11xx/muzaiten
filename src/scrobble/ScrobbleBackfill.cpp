@@ -135,6 +135,7 @@ bool ScrobbleBackfill::beginJob(Job job, const StoreFile &history)
     m_processed = 0;
     m_inserted = 0;
     m_pageRetries = 0;
+    m_rateLimitRetries = 0;
     m_lbTotalListens = 0;
     if (!m_deliveryPath.isEmpty()) m_delivery = std::make_unique<ScrobbleDeliveryStore>(m_deliveryPath);
     else m_history = history.isEmpty() ? nullptr : std::make_unique<ListenHistoryStore>(history.path());
@@ -196,10 +197,12 @@ int ScrobbleBackfill::rateLimitDelayMs(QNetworkReply *reply) const
         bool haveRemaining = false;
         const int remaining = reply->rawHeader("X-RateLimit-Remaining").toInt(&haveRemaining);
         bool haveReset = false;
-        const int resetIn = reply->rawHeader("X-RateLimit-Reset-In").toInt(&haveReset);
-        // Out of budget for this window: wait the full reset interval.
+        const qint64 resetIn = reply->rawHeader("X-RateLimit-Reset-In").toLongLong(&haveReset);
+        // Out of budget for this window: wait the clamped reset interval.
         if (haveRemaining && remaining <= 0 && haveReset && resetIn > 0) {
-            delay = std::max(delay, (resetIn + 1) * 1000);
+            constexpr qint64 kMaxResetSecs = 86400;
+            const qint64 clampedSecs = std::min(resetIn, kMaxResetSecs);
+            delay = std::max(delay, static_cast<int>((clampedSecs + 1) * 1000));
         }
     }
     return delay;
@@ -380,12 +383,20 @@ void ScrobbleBackfill::handleListenBrainzPage()
                                                            : BackfillParse::ListenBrainzPage();
     if (!networkOk || !page.ok) {
         // Being rate-limited is the service pacing us, not an outage: wait out
-        // the advertised reset window without spending the retry budget.
+        // the advertised reset window up to a bounded retry cap.
         if (httpStatus == 429) {
-            const int delay = std::max(nextDelay, 15 * 1000);
-            qCWarning(scrobbleBackfillLog)
-                << "ListenBrainz rate-limited the import (HTTP 429); waiting" << delay / 1000 << "s";
-            m_timer->start(delay);
+            constexpr int kMaxRateLimitRetries = 10;
+            if (m_rateLimitRetries < kMaxRateLimitRetries) {
+                ++m_rateLimitRetries;
+                const int delay = std::max(nextDelay, 15 * 1000);
+                qCWarning(scrobbleBackfillLog)
+                    << "ListenBrainz rate-limited the import (HTTP 429); waiting" << delay / 1000 << "s";
+                m_timer->start(delay);
+                return;
+            }
+            setMetaValue(OldestTsMetaKey, QString::number(m_lbCursor));
+            finishFailed(QStringLiteral("ListenBrainz import rate-limited after %1 retries (HTTP 429)")
+                             .arg(kMaxRateLimitRetries));
             return;
         }
         // Persist the cursor so the next run resumes; retry with backoff first.
@@ -403,6 +414,7 @@ void ScrobbleBackfill::handleListenBrainzPage()
         return;
     }
     m_pageRetries = 0;
+    m_rateLimitRetries = 0;
 
     if (page.received == 0) {
         finishListenBrainzImport(false);
@@ -541,6 +553,7 @@ void ScrobbleBackfill::requestLastFmPage()
     QNetworkRequest request(url);
     request.setTransferTimeout(30000);
     request.setRawHeader("Accept", "application/json");
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
 
     m_reply = m_network->get(request);
     connect(m_reply, &QNetworkReply::finished, this, &ScrobbleBackfill::handleLastFmPage);
@@ -551,10 +564,13 @@ void ScrobbleBackfill::handleLastFmPage()
     QNetworkReply *reply = m_reply;
     m_reply = nullptr;
     const bool networkOk = reply->error() == QNetworkReply::NoError;
-    // See handleListenBrainzPage: never readAll() an errored reply's socket.
-    const QByteArray body = (networkOk && reply->isOpen()) ? reply->readAll() : QByteArray();
     const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    const QString errorText = reply->errorString();
+    // Read body on healthy replies and HTTP error responses (Last.fm sends JSON
+    // error envelopes on HTTP 4xx); avoid reading closed sockets on transport aborts.
+    const QByteArray body = ((networkOk || httpStatus >= 400) && reply->isOpen()) ? reply->readAll() : QByteArray();
+    // Never log or surface reply->errorString(): Qt embeds the full request URL
+    // containing the Last.fm api_key query parameter.
+    const QString errorText = QStringLiteral("network error %1").arg(static_cast<int>(reply->error()));
     reply->deleteLater();
 
     if (m_aborting) {
@@ -562,13 +578,17 @@ void ScrobbleBackfill::handleLastFmPage()
         return;
     }
 
-    const BackfillParse::LastFmTopTracksPage page = networkOk
+    const BackfillParse::LastFmTopTracksPage page = !body.isEmpty()
         ? BackfillParse::parseLastFmTopTracks(body)
         : BackfillParse::LastFmTopTracksPage();
     if (!networkOk || !page.ok) {
         if (page.errorCode != 0) {
             // A service-level error (bad key, no such user) is terminal.
-            finishFailed(QStringLiteral("Last.fm error %1: %2").arg(page.errorCode).arg(page.errorMessage));
+            QString safeMessage = page.errorMessage;
+            if (!m_apiKey.isEmpty()) {
+                safeMessage.replace(m_apiKey, QStringLiteral("[redacted]"));
+            }
+            finishFailed(QStringLiteral("Last.fm error %1: %2").arg(page.errorCode).arg(safeMessage));
             return;
         }
         if (m_pageRetries < kMaxPageRetries) {
@@ -604,8 +624,17 @@ void ScrobbleBackfill::handleLastFmPage()
         publishPage(std::move(rows), [this, processed, now](int inserted) { finishLastFmPage(processed, inserted, now); });
     } else {
         int inserted = 0;
-        for (const auto &baseline : rows)
-            if (m_history->upsertPlaycountBaseline(baseline)) ++inserted;
+        if (!rows.isEmpty() && m_history) {
+            const bool batched = m_history->beginBatch();
+            for (const auto &baseline : rows) {
+                if (m_history->upsertPlaycountBaseline(baseline)) ++inserted;
+            }
+            if (batched && !m_history->commitBatch()) {
+                m_history->rollbackBatch();
+                finishFailed(m_history->lastError());
+                return;
+            }
+        }
         finishLastFmPage(processed, inserted, now);
     }
 }

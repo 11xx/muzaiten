@@ -106,7 +106,7 @@ public:
         const std::byte *const end = p + data.size();
         m_totalLen += data.size();
 
-        if (m_bufLen + data.size() < 32) {
+        if (m_bufLen < 32 && data.size() < 32 - m_bufLen) {
             if (!data.empty()) {
                 std::memcpy(m_buf + m_bufLen, p, data.size());
                 m_bufLen += data.size();
@@ -766,6 +766,18 @@ std::string sqliteFileStamp(const QString &dbPath)
                 if (preadExact(walFd, tail, tailLen, wst.st_size - static_cast<off_t>(tailLen))) {
                     wh.update(std::span(tail, tailLen));
                 }
+            }
+            // Mix SQLite's -shm WAL-index header (mxFrame, iChange, checksums) so
+            // in-place commits reusing an untruncated WAL within one mtime tick
+            // produce a distinct stamp.
+            const QByteArray shmEncoded = QFile::encodeName(dbPath + QStringLiteral("-shm"));
+            const int shmFd = ::open(shmEncoded.constData(), O_RDONLY | O_CLOEXEC);
+            if (shmFd >= 0) {
+                std::byte shmHdr[136]{};
+                if (preadExact(shmFd, shmHdr, sizeof(shmHdr), 0)) {
+                    wh.update(std::span(shmHdr, sizeof(shmHdr)));
+                }
+                ::close(shmFd);
             }
             walFingerprint = wh.digest();
         }

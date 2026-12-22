@@ -343,6 +343,20 @@ void HistoryAffinityDelta::clear()
     m_version.fetch_add(1, std::memory_order_release);
 }
 
+bool HistoryAffinityDelta::clearIfVersion(std::uint64_t expectedVersion)
+{
+    std::unique_lock lock(m_mutex);
+    if (m_version.load(std::memory_order_acquire) != expectedVersion) {
+        return false;
+    }
+    m_events.clear();
+    m_pathCutoffs.clear();
+    m_recordingCutoffs.clear();
+    m_empty.store(true, std::memory_order_release);
+    m_version.fetch_add(1, std::memory_order_release);
+    return true;
+}
+
 HistoryAffinityDelta::SnapshotCopy HistoryAffinityDelta::snapshot() const
 {
     std::shared_lock lock(m_mutex);
@@ -657,6 +671,60 @@ QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForCatalog
     // 4. Optional live session delta (tiny: only events recorded in-session before next rebuild).
     if (hasDelta) {
         const auto snap = delta->snapshot();
+        // Scrub pre-existing snapshot rows suppressed by live forget-behavior
+        // cutoffs on matching path or recording keys, matching applyLiveDelta.
+        if (!snap.pathCutoffs.empty() || !snap.recordingCutoffs.empty()) {
+            const auto lookupRecCut = [&](std::string_view key, HistoryAffinityDelta::LiveCutoff &acc, bool &matched) {
+                if (key.empty()) return;
+                const std::string k(key);
+                if (const auto it = snap.recordingCutoffs.find(k); it != snap.recordingCutoffs.end()) {
+                    matched = true;
+                    acc.play = std::max(acc.play, it->second.play);
+                    acc.imported = std::max(acc.imported, it->second.imported);
+                }
+                if (sameAsAliases) {
+                    if (const auto aliasIt = sameAsAliases->find(key); aliasIt != sameAsAliases->end()) {
+                        if (const auto it = snap.recordingCutoffs.find(aliasIt->second);
+                            it != snap.recordingCutoffs.end()) {
+                            matched = true;
+                            acc.play = std::max(acc.play, it->second.play);
+                            acc.imported = std::max(acc.imported, it->second.imported);
+                        }
+                    }
+                }
+            };
+            for (std::size_t i = 0; i < tracks.size(); ++i) {
+                const PackedTrack &tr = tracks[i];
+                if (!isRadioLocal(tr)) continue;
+                const QString path = catalogue.qstring(tr.path);
+                auto it = result.find(path);
+                if (it == result.end()) continue;
+                bool forgot = false;
+                HistoryAffinityDelta::LiveCutoff cut{};
+                const std::string pUtf8(catalogue.string(tr.path));
+                if (const auto pit = snap.pathCutoffs.find(pUtf8); pit != snap.pathCutoffs.end()) {
+                    forgot = true;
+                    cut.play = std::max(cut.play, pit->second.play);
+                    cut.imported = std::max(cut.imported, pit->second.imported);
+                }
+                lookupRecCut(catalogue.string(tr.canonicalRecording), cut, forgot);
+                lookupRecCut(catalogue.string(tr.observedRecording), cut, forgot);
+                lookupRecCut(catalogue.string(tr.recording), cut, forgot);
+                if (!forgot) continue;
+                if (it->lastPlayedAtSecs <= cut.play) {
+                    it->playEvents = 0;
+                    it->finished = 0;
+                    it->skipped = 0;
+                    if (cut.imported >= cut.play && it->lastPlayedAtSecs <= cut.imported) {
+                        it->listenCount = 0;
+                        it->lastPlayedAtSecs = 0;
+                    }
+                }
+                if (it->playEvents == 0 && it->listenCount == 0 && it->baselineMax == 0) {
+                    result.erase(it);
+                }
+            }
+        }
         // Map any referenced fileIds to paths in one pass only if needed.
         std::unordered_map<std::string, QString> deltaFileToPath;
         for (const auto &ev : snap.events) {
@@ -791,7 +859,8 @@ std::shared_ptr<const HistoryAffinitySnapshot> HistoryAffinityRegistry::openCach
 }
 
 void HistoryAffinityRegistry::publishCached(const QString &cachePath,
-                                            std::shared_ptr<const HistoryAffinitySnapshot> snapshot)
+                                            std::shared_ptr<const HistoryAffinitySnapshot> snapshot,
+                                            std::optional<std::uint64_t> clearDeltaIfVersion)
 {
     if (cachePath.isEmpty()) return;
     const std::string key = toUtf8(cachePath);
@@ -800,6 +869,7 @@ void HistoryAffinityRegistry::publishCached(const QString &cachePath,
     auto &entry = st.entries[key];
     entry.snapshot = std::move(snapshot);
     if (!entry.delta) entry.delta = std::make_shared<HistoryAffinityDelta>();
+    else if (clearDeltaIfVersion) entry.delta->clearIfVersion(*clearDeltaIfVersion);
     else entry.delta->clear();
 }
 
@@ -836,6 +906,8 @@ HistoryAffinityCompileResult compileHistoryAffinityProjection(
 {
     const auto isCancelled = [&cancelled] { return cancelled && cancelled(); };
     HistoryAffinityCompileResult out;
+    const QString destPath = historyAffinityProjectionPath(historyPath);
+    const std::uint64_t deltaVersionBefore = HistoryAffinityRegistry::deltaFor(destPath)->version();
 
     const auto aliasMapRes = core.allRecordingAliases(cancelled);
     if (!aliasMapRes) {
@@ -1043,7 +1115,6 @@ HistoryAffinityCompileResult compileHistoryAffinityProjection(
     // Close history.sqlite promptly before packing & writing mmap projection.
     historyOpt.reset();
 
-    const QString destPath = historyAffinityProjectionPath(historyPath);
     if (writeProjectionFile && !out.stamp.empty() && isPathMmapSafe(destPath)) {
         HistStringPool strings;
         const auto packMap = [&](const std::unordered_map<std::string, AffinityAccum> &src,
@@ -1109,7 +1180,7 @@ HistoryAffinityCompileResult compileHistoryAffinityProjection(
                                       out.stamp, sections)) {
                 auto mapped = HistoryAffinitySnapshot::open(destPath, out.stamp);
                 if (mapped) {
-                    HistoryAffinityRegistry::publishCached(destPath, mapped);
+                    HistoryAffinityRegistry::publishCached(destPath, mapped, deltaVersionBefore);
                     out.snapshot = std::move(mapped);
                     out.ok = true;
                     AllocatorTuning::reclaimUnusedMemory();

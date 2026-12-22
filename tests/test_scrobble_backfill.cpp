@@ -1,4 +1,5 @@
 #include "RuntimeFixture.h"
+#include "StoreFixtureFile.h"
 #include "runtime/AnalysisService.h"
 #include "db/Database.h"
 #include "domain/DomainCoordinator.h"
@@ -57,6 +58,7 @@ private slots:
     void failedDisconnectResumesInterruptedListenBrainzBackfill();
     void lastFmCancelDoesNotPoisonListenBrainzAndResetClearsAllMarkers();
     void analysisServiceWaitingAndModelCancel();
+    void lastFmErrorRedactsApiKeyAndParses4xxJson();
     void playcountBaselineUpsert();
     void metaCursorRoundTrip();
     void metaCanceledFlagRoundTrip();
@@ -999,6 +1001,134 @@ void TestScrobbleBackfill::analysisServiceWaitingAndModelCancel()
     QCOMPARE(modelFinishedSpy.first().first().toString(), QStringLiteral("Semantic model download canceled"));
     QTRY_VERIFY_WITH_TIMEOUT(service->idle(), 5000);
     QVERIFY(runtime.shutdown());
+}
+
+void TestScrobbleBackfill::lastFmErrorRedactsApiKeyAndParses4xxJson()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString historyPath = temp.filePath(QStringLiteral("history.sqlite"));
+    {
+        ListenHistoryStore init(historyPath);
+        QVERIFY(init.isOpen());
+    }
+
+    const QString secretApiKey = QStringLiteral("SUPER_SECRET_LASTFM_KEY_98765");
+    static QStringList capturedLogs;
+    capturedLogs.clear();
+    const QtMessageHandler previousHandler = qInstallMessageHandler(
+        [](QtMsgType, const QMessageLogContext &, const QString &msg) {
+            capturedLogs.push_back(msg);
+        });
+    const auto restoreLogs = qScopeGuard([&] { qInstallMessageHandler(previousHandler); });
+
+    // 1. HTTP 403 with Last.fm JSON error envelope must fail terminally on the
+    //    first request with parsed error code/message and never leak api_key.
+    {
+        int requestCount = 0;
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        connect(&server, &QTcpServer::newConnection, &server, [&] {
+            auto *socket = server.nextPendingConnection();
+            auto input = std::make_shared<QByteArray>();
+            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            connect(socket, &QTcpSocket::readyRead, socket, [&, socket, input] {
+                input->append(socket->readAll());
+                if (!input->contains("\r\n\r\n")) return;
+                ++requestCount;
+                const QByteArray body = R"({"error":10,"message":"Invalid API key"})";
+                socket->write("HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                              "Content-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+                socket->disconnectFromHost();
+            });
+        });
+
+        ScrobbleBackfill backfill;
+        const QString endpoint = QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort());
+        backfill.setEndpoints(endpoint, endpoint);
+        QSignalSpy failedSpy(&backfill, &ScrobbleBackfill::failed);
+        backfill.startLastFmCountSync(secretApiKey, QStringLiteral("testuser"),
+                                      StoreFixtureFile::at(historyPath), LibraryIndex{});
+        QTRY_COMPARE_WITH_TIMEOUT(failedSpy.count(), 1, 5000);
+        QCOMPARE(requestCount, 1);
+        const QString errMsg = failedSpy.first().at(1).toString();
+        QVERIFY2(errMsg.contains(QStringLiteral("Last.fm error 10")), qPrintable(errMsg));
+        QVERIFY2(!errMsg.contains(secretApiKey), qPrintable(errMsg));
+        for (const QString &line : capturedLogs) {
+            QVERIFY2(!line.contains(secretApiKey), qPrintable(line));
+        }
+    }
+
+    // 2. HTTP 500 without JSON envelope triggers retry logging that must never
+    //    leak api_key into Qt warning logs or UI errors.
+    {
+        capturedLogs.clear();
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        connect(&server, &QTcpServer::newConnection, &server, [&] {
+            auto *socket = server.nextPendingConnection();
+            auto input = std::make_shared<QByteArray>();
+            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            connect(socket, &QTcpSocket::readyRead, socket, [socket, input] {
+                input->append(socket->readAll());
+                if (!input->contains("\r\n\r\n")) return;
+                socket->write("HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                socket->disconnectFromHost();
+            });
+        });
+
+        ScrobbleBackfill backfill;
+        const QString endpoint = QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort());
+        backfill.setEndpoints(endpoint, endpoint);
+        QSignalSpy failedSpy(&backfill, &ScrobbleBackfill::failed);
+        backfill.startLastFmCountSync(secretApiKey, QStringLiteral("testuser"),
+                                      StoreFixtureFile::at(historyPath), LibraryIndex{});
+        QTRY_VERIFY_WITH_TIMEOUT(!capturedLogs.isEmpty(), 5000);
+        backfill.abort();
+        QTRY_COMPARE_WITH_TIMEOUT(failedSpy.count(), 1, 5000);
+        for (const QString &line : capturedLogs) {
+            QVERIFY2(!line.contains(secretApiKey), qPrintable(line));
+            QVERIFY2(!line.contains(QStringLiteral("api_key=")), qPrintable(line));
+        }
+    }
+
+    // 3. Healthy Last.fm page persists baselines in legacy mode inside one batch.
+    {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        connect(&server, &QTcpServer::newConnection, &server, [&] {
+            auto *socket = server.nextPendingConnection();
+            auto input = std::make_shared<QByteArray>();
+            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            connect(socket, &QTcpSocket::readyRead, socket, [socket, input] {
+                input->append(socket->readAll());
+                if (!input->contains("\r\n\r\n")) return;
+                const QByteArray body = R"({
+                    "toptracks": {
+                        "@attr": {"page": "1", "totalPages": "1"},
+                        "track": [
+                            {"name": "Track A", "playcount": "12", "artist": {"name": "Artist A"}},
+                            {"name": "Track B", "playcount": "5", "artist": {"name": "Artist B"}}
+                        ]
+                    }
+                })";
+                socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                              "Content-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+                socket->disconnectFromHost();
+            });
+        });
+
+        ScrobbleBackfill backfill;
+        const QString endpoint = QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort());
+        backfill.setEndpoints(endpoint, endpoint);
+        QSignalSpy finishedSpy(&backfill, &ScrobbleBackfill::finished);
+        backfill.startLastFmCountSync(secretApiKey, QStringLiteral("testuser"),
+                                      StoreFixtureFile::at(historyPath), LibraryIndex{});
+        QTRY_COMPARE_WITH_TIMEOUT(finishedSpy.count(), 1, 5000);
+        ListenHistoryStore verify(historyPath, ListenHistoryStore::Access::ReadOnly);
+        QVERIFY(verify.isOpen());
+        QCOMPARE(verify.playcountBaselines(ListenHistoryStore::LastFm).size(), 2);
+    }
 }
 
 QTEST_GUILESS_MAIN(TestScrobbleBackfill)

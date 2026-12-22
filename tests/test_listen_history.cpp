@@ -75,6 +75,7 @@ private slots:
     void bridgedVerifiedMarkOwedRecoversExplicitSubsetAndRejectsTampering();
     void bridgedLegacyIntentsRefuseUnappliedAdoptedStateWithoutOverwriting();
     void bridgedOldFormatSparseMarkOwedIsolatesDestinationAndUnblocksUnrelatedQueues();
+    void largePathForgetAndHistoryRowsChunkSafely();
 
 private:
     // A history database as an earlier build left it: fixed owed_*/sent_*
@@ -1497,8 +1498,7 @@ void TestListenHistory::bridgedMarkOwedRestoresClearedBridgedAndNativeAndPreserv
 void TestListenHistory::bridgedClearForgetAndReconcileSyncHistoryWalBeforeIntentRetirement()
 {
     auto mainSyncLevel = [](const ListenHistoryStore &store) {
-        const QString connName = QStringLiteral("muzaiten-history-%1").arg(reinterpret_cast<quintptr>(&store));
-        QSqlDatabase db = QSqlDatabase::database(connName, false);
+        QSqlDatabase db = QSqlDatabase::database(store.connectionName(), false);
         if (!db.isValid() || !db.isOpen()) return -1;
         QSqlQuery q(db);
         if (!q.exec(QStringLiteral("PRAGMA main.synchronous")) || !q.next()) return -1;
@@ -3438,6 +3438,47 @@ void TestListenHistory::bridgedOldFormatSparseMarkOwedIsolatesDestinationAndUnbl
             "SELECT COUNT(*) FROM listen_deliveries WHERE destination_id='%1' AND listen_id=%2")
             .arg(dstBlocked).arg(id1OtherOnly)), 0);
     }
+}
+
+void TestListenHistory::largePathForgetAndHistoryRowsChunkSafely()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
+    ListenHistoryStore store(historyPath);
+    QVERIFY(store.isOpen());
+
+    constexpr int kCount = 1050;
+    QStringList paths;
+    paths.reserve(kCount);
+    QVERIFY(store.beginBatch());
+    for (int i = 0; i < kCount; ++i) {
+        Track t = makeTrack(QStringLiteral("Track %1").arg(i));
+        t.path = QStringLiteral("/music/chunk/%1.flac").arg(i);
+        paths.push_back(t.path);
+        QVERIFY(store.recordListen(t, 10000 + i, {ListenHistoryStore::ListenBrainz}) > 0);
+        ListenHistoryStore::PlayEvent ev;
+        ev.startedAtSecs = 10000 + i;
+        ev.endedAtSecs = 10050 + i;
+        ev.playedMs = 50000;
+        ev.durationMs = 200000;
+        ev.outcome = QStringLiteral("skipped");
+        ev.source = QStringLiteral("radio");
+        ev.sessionId = QStringLiteral("chunk-sess");
+        ev.track = t;
+        QVERIFY(store.recordPlayEvent(ev) > 0);
+    }
+    QVERIFY(store.commitBatch());
+
+    const auto rows = store.historyRows(kCount, 0);
+    QCOMPARE(rows.size(), qsizetype(kCount));
+    for (const auto &row : rows) {
+        QCOMPARE(row.deliveries.size(), qsizetype(1));
+        QCOMPARE(row.deliveries.first().destinationId, ListenHistoryStore::ListenBrainz);
+    }
+
+    const int forgotten = store.forgetTrackBehavior(paths, /*includeImportedListens=*/true);
+    QCOMPARE(forgotten, kCount);
 }
 
 QTEST_GUILESS_MAIN(TestListenHistory)

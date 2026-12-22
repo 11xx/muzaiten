@@ -10,6 +10,7 @@
 #include "search/SearchRecord.h"
 #include "search/SearchSource.h"
 
+#include <QFile>
 #include <QFileInfo>
 #include <QMutexLocker>
 #include <QPointer>
@@ -18,6 +19,7 @@
 #include <QTimer>
 #include <QUuid>
 #include <chrono>
+#include <cstdio>
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
@@ -711,16 +713,24 @@ void SearchWorker::startCacheWrite()
         auto mapped = m_index.mappedSnapshot();
         auto overrides = m_index.mappedRatingOverrides();
         const QString catPath = m_core ? muzaiten::projections::catalogueProjectionPath(*m_core) : QString{};
+        const QString stagedCatPath = catPath.isEmpty()
+            ? QString{}
+            : catPath + QStringLiteral(".ratings-staged-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
         auto updatedMapped = std::make_shared<std::shared_ptr<const muzaiten::projections::CatalogueSnapshot>>();
         m_cacheThread = QThread::create(
-            [path = scopedCachePath(m_core.get()), catPath, signature, mapped = std::move(mapped),
+            [path = scopedCachePath(m_core.get()), stagedCatPath, signature, mapped = std::move(mapped),
              overrides = std::move(overrides), cancelled, prepared, updatedMapped, this, epoch]() mutable {
                 const auto isCancelled = [cancelled, this, epoch] {
                     return cancelled->load() || m_scopeEpoch.load() != epoch;
                 };
-                if (!overrides.isEmpty() && !catPath.isEmpty() && !isCancelled()) {
-                    if (mapped->writeUpdatedRatings(catPath, overrides, isCancelled)) {
-                        *updatedMapped = muzaiten::projections::CatalogueSnapshot::open(catPath, mapped->stamp());
+                if (!overrides.isEmpty() && !stagedCatPath.isEmpty() && !isCancelled()) {
+                    if (mapped->writeUpdatedRatings(stagedCatPath, overrides, isCancelled)) {
+                        *updatedMapped = muzaiten::projections::CatalogueSnapshot::open(stagedCatPath, mapped->stamp());
+                        if (!*updatedMapped) {
+                            QFile::remove(stagedCatPath);
+                        }
+                    } else {
+                        QFile::remove(stagedCatPath);
                     }
                 }
                 if (!isCancelled()) {
@@ -739,12 +749,13 @@ void SearchWorker::startCacheWrite()
                 trimMallocHeap();
             });
         connect(m_cacheThread, &QThread::finished, this,
-                [this, generation, signature, cancelled, prepared, updatedMapped, catPath, epoch] {
+                [this, generation, signature, cancelled, prepared, updatedMapped, catPath, stagedCatPath, epoch] {
             m_cacheThread->wait();
             delete m_cacheThread;
             m_cacheThread = nullptr;
             m_cacheCancelled.reset();
             bool published = false;
+            bool catPromoted = false;
             if (!cancelled->load() && generation == m_buildGeneration && epoch == m_scopeEpoch.load()
                 && !QThread::currentThread()->isInterruptionRequested()) {
                 const auto live = currentLiveSignature();
@@ -752,18 +763,26 @@ void SearchWorker::startCacheWrite()
                     emitBuildError(Async::classifyStorageMessage(
                         QStringLiteral("Search content revision is unavailable"), QStringLiteral("search_index")));
                 } else if (live == signature) {
-                    if (*updatedMapped && !catPath.isEmpty()) {
-                        muzaiten::projections::CatalogueRegistry::publishCached(catPath, *updatedMapped);
-                        if (m_index.isMapped() && m_installedSignature == signature) {
-                            // Keep any newer rating edits made while the write ran.
-                            const auto pendingOverrides = m_index.mappedRatingOverrides();
-                            m_index.attachMapped(*updatedMapped);
-                            for (auto it = pendingOverrides.cbegin(); it != pendingOverrides.cend(); ++it) {
-                                const auto idx = static_cast<std::uint32_t>(it.key());
-                                if (idx < (*updatedMapped)->trackCount()
-                                    && (*updatedMapped)->tracks()[idx].effectiveRating != it.value()) {
-                                    const auto p = (*updatedMapped)->qstring((*updatedMapped)->tracks()[idx].path);
-                                    m_index.updateTrackRating(p, it.value());
+                    if (*updatedMapped && !catPath.isEmpty() && !stagedCatPath.isEmpty()) {
+                        const QByteArray srcEnc = QFile::encodeName(stagedCatPath);
+                        const QByteArray dstEnc = QFile::encodeName(catPath);
+                        if (::rename(srcEnc.constData(), dstEnc.constData()) == 0) {
+                            catPromoted = true;
+                            // Preserve CatalogueDelta live radio flags: rating-only
+                            // rewrites do not persist flag edits.
+                            muzaiten::projections::CatalogueRegistry::publishCached(
+                                catPath, *updatedMapped, std::nullopt, /*clearDelta=*/false);
+                            if (m_index.isMapped() && m_installedSignature == signature) {
+                                // Keep any newer rating edits made while the write ran.
+                                const auto pendingOverrides = m_index.mappedRatingOverrides();
+                                m_index.attachMapped(*updatedMapped);
+                                for (auto it = pendingOverrides.cbegin(); it != pendingOverrides.cend(); ++it) {
+                                    const auto idx = static_cast<std::uint32_t>(it.key());
+                                    if (idx < (*updatedMapped)->trackCount()
+                                        && (*updatedMapped)->tracks()[idx].effectiveRating != it.value()) {
+                                        const auto p = (*updatedMapped)->qstring((*updatedMapped)->tracks()[idx].path);
+                                        m_index.updateTrackRating(p, it.value());
+                                    }
                                 }
                             }
                         }
@@ -772,6 +791,9 @@ void SearchWorker::startCacheWrite()
                 } else if (!m_cursor && !m_selectedBuildThread) {
                     scheduleRefresh(generation);
                 }
+            }
+            if (!catPromoted && !stagedCatPath.isEmpty()) {
+                QFile::remove(stagedCatPath);
             }
             updatedMapped->reset();
             prepared->reset();

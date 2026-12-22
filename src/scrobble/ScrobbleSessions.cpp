@@ -457,29 +457,32 @@ void ScrobbleSessions::completeLegacyDisconnectCleanup(const QString &id, bool c
     }
     const QString key = legacyKey(id);
     if (m_settings.removeSetting(key)) {
+        auto verifyAndFinish = [this, id, key, done = std::move(done)](bool flushOk) mutable {
+            if (!flushOk) {
+                done(Result::Unavailable);
+                return;
+            }
+            // Verify directly against SQLite that the plaintext legacy
+            // credential row is durably absent before retiring the pending
+            // disconnect intent or publishing a replacement route.
+            QSqlQuery verify(m_database);
+            if (!verify.prepare(QStringLiteral("SELECT COUNT(*) FROM app_settings WHERE key = ?"))) {
+                done(Result::Unavailable);
+                return;
+            }
+            verify.addBindValue(key);
+            if (!verify.exec() || !verify.next() || verify.value(0).toInt() != 0) {
+                done(Result::Unavailable);
+                return;
+            }
+            done(clearPendingDisconnect(id) ? Result::Ok : Result::Unavailable);
+        };
         if (auto mirror = m_settings.settingsMirror()) {
-            mirror->flush(this, [this, id, key, done = std::move(done)](bool ok) {
-                if (!ok) {
-                    done(Result::Unavailable);
-                    return;
-                }
-                // Verify directly against SQLite that the plaintext legacy
-                // credential row is durably absent before retiring the pending
-                // disconnect intent or publishing a replacement route.
-                QSqlQuery verify(m_database);
-                if (!verify.prepare(QStringLiteral("SELECT COUNT(*) FROM app_settings WHERE key = ?"))) {
-                    done(Result::Unavailable);
-                    return;
-                }
-                verify.addBindValue(key);
-                if (!verify.exec() || !verify.next() || verify.value(0).toInt() != 0) {
-                    done(Result::Unavailable);
-                    return;
-                }
-                done(clearPendingDisconnect(id) ? Result::Ok : Result::Unavailable);
-            });
+            mirror->flush(this, std::move(verifyAndFinish));
             return;
         }
+        verifyAndFinish(true);
+        return;
     }
     done(Result::Unavailable);
 }

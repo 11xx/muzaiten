@@ -946,15 +946,25 @@ std::pair<std::vector<Candidate>, int> splitPending(QSqlDatabase &database,
     return {pending, skipped};
 }
 
-QString compactProcessError(QProcess &process)
+QString compactProcessErrorText(const QByteArray &stderrBytes)
 {
-    QString value = QString::fromUtf8(process.readAllStandardError()).trimmed();
+    QString value = QString::fromUtf8(stderrBytes).trimmed();
     value.replace(QLatin1Char('\n'), QLatin1Char(' '));
     value.replace(QLatin1Char('\r'), QLatin1Char(' '));
     if (value.size() > 500) {
         value = value.left(500).trimmed() + QStringLiteral("...");
     }
     return value;
+}
+
+void appendBoundedProcessStderr(QByteArray &target, const QByteArray &chunk)
+{
+    constexpr qsizetype kMaxStderrBytes = 64 * 1024;
+    if (chunk.isEmpty() || target.size() >= kMaxStderrBytes) {
+        return;
+    }
+    const qsizetype room = kMaxStderrBytes - target.size();
+    target.append(chunk.constData(), std::min(room, chunk.size()));
 }
 
 // Bytes of canonical f32 PCM for `durationMs` of audio.
@@ -1132,10 +1142,12 @@ DecodedAudio decodeCanonical(const QString &path, bool hashPcm, DecodeAllowance 
 
     DecodedAudio decoded;
     decoded.pcm.reserve(static_cast<std::size_t>(allowance.pcmBytes()));
+    QByteArray stderrBuf;
     QCryptographicHash hash(QCryptographicHash::Sha256);
     // Summed unrounded: each chunk hashes in well under a millisecond.
     std::chrono::steady_clock::duration hashTime{};
     const auto drain = [&]() {
+        appendBoundedProcessStderr(stderrBuf, process.readAllStandardError());
         for (qint64 available = process.bytesAvailable(); available > 0; available = process.bytesAvailable()) {
             allowance.require(static_cast<qint64>(decoded.pcm.sizeBytes()) + available);
             decoded.pcm.reserve(static_cast<std::size_t>(allowance.pcmBytes()));
@@ -1150,6 +1162,7 @@ DecodedAudio decodeCanonical(const QString &path, bool hashPcm, DecodeAllowance 
                 hashTime += std::chrono::steady_clock::now() - hashStarted;
             }
             decoded.pcm.commit(static_cast<std::size_t>(read));
+            appendBoundedProcessStderr(stderrBuf, process.readAllStandardError());
         }
     };
     const QDeadlineTimer deadline(kProcessTimeoutMs);
@@ -1173,7 +1186,7 @@ DecodedAudio decodeCanonical(const QString &path, bool hashPcm, DecodeAllowance 
         throw;
     }
     if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
-        const QString detail = compactProcessError(process);
+        const QString detail = compactProcessErrorText(stderrBuf);
         fail(QStringLiteral("ffmpeg failed for %1%2").arg(path, detail.isEmpty() ? QString() : QStringLiteral(": ") + detail));
     }
 
@@ -2603,36 +2616,72 @@ FeatureFillResult ensureFeatureRows(QSqlDatabase &database,
                               " extractor = excluded.extractor,"
                               " version = excluded.version"));
     // Copy path first: stale groups whose representative already has fresh
-    // per-file scalars become pure SQL upserts — no decode, no workers. The
-    // variants pass through exactly as the file row stores them; version is
-    // the expected one by construction of the materializing join.
-    for (const StaleRepCopy &copy : stale.copies) {
-        if (stopRequested()) {
-            break;
-        }
-        int bindIndex = 0;
-        upsert.bindValue(bindIndex++, copy.groupId);
-        for (const QVariant &value : copy.scalarRow) {
-            upsert.bindValue(bindIndex++, value);
-        }
-        upsert.bindValue(bindIndex, QString::fromLatin1(Dsp::kDspVersion));
-        execPrepared(upsert);
-        ++result.processed;
-        ++result.written;
-        maybeEmit(result.processed == result.total);
+    // per-file scalars become pure SQL upserts (no decode, no workers). Batch
+    // writes into transactions to avoid one WAL sync per row.
+    {
+        std::optional<SqlTransaction> tx;
+        int uncommitted = 0;
+        auto lastCommit = std::chrono::steady_clock::now();
+        const auto flushCopyTx = [&](bool force) {
+            if (!tx.has_value() || uncommitted == 0) return;
+            const auto now = std::chrono::steady_clock::now();
+            if (!force && uncommitted < 25
+                && std::chrono::duration_cast<std::chrono::seconds>(now - lastCommit).count() < 5) {
+                return;
+            }
+            tx->commit();
+            tx.reset();
+            uncommitted = 0;
+            lastCommit = now;
+        };
+        for (const StaleRepCopy &copy : stale.copies) {
+            if (stopRequested()) {
+                break;
+            }
+            if (!tx.has_value()) {
+                tx.emplace(database, QStringLiteral("feature copy batch"));
+            }
+            int bindIndex = 0;
+            upsert.bindValue(bindIndex++, copy.groupId);
+            for (const QVariant &value : copy.scalarRow) {
+                upsert.bindValue(bindIndex++, value);
+            }
+            upsert.bindValue(bindIndex, QString::fromLatin1(Dsp::kDspVersion));
+            execPrepared(upsert);
+            ++result.processed;
+            ++result.written;
+            ++uncommitted;
+            flushCopyTx(false);
+            maybeEmit(result.processed == result.total);
 #ifdef MUZAITEN_FEATURES_TEST_CHECKPOINTS
-        featuresTestCheckpoint("feature-copy", result.written);
+            featuresTestCheckpoint("feature-copy", result.written);
 #endif
+        }
+        flushCopyTx(true);
     }
     const int copiesDone = result.processed;
 
-    // Decode fallback for representatives without a fresh per-file row —
-    // and the backfill: every decoded representative gets its file_features
-    // row written here, so the next version bump's refresh copies instead.
+    // Decode fallback for representatives without a fresh per-file row, and
+    // backfill of file_features so future version bumps copy instead.
     QSqlQuery fileUpsert(database), sourceUpsert(database);
     prepareFileFeaturesUpsert(fileUpsert);
     prepareOrFail(sourceUpsert, QStringLiteral(
         "UPDATE analysis_file_sources SET scalar_version = ? WHERE path = ? AND file_version = ?"));
+    std::optional<SqlTransaction> decodeTx;
+    int decodeUncommitted = 0;
+    auto lastDecodeCommit = std::chrono::steady_clock::now();
+    const auto flushDecodeTx = [&](bool force) {
+        if (!decodeTx.has_value() || decodeUncommitted == 0) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (!force && decodeUncommitted < 25
+            && std::chrono::duration_cast<std::chrono::seconds>(now - lastDecodeCommit).count() < 5) {
+            return;
+        }
+        decodeTx->commit();
+        decodeTx.reset();
+        decodeUncommitted = 0;
+        lastDecodeCommit = now;
+    };
     const auto completion = [&](FeatureAnalysis &&analysis, int processed, int) {
         result.processed = copiesDone + processed;
         result.timings.add(analysis.timings);
@@ -2645,6 +2694,9 @@ FeatureFillResult ensureFeatureRows(QSqlDatabase &database,
                 ++result.oversized;
             }
         } else {
+            if (!decodeTx.has_value()) {
+                decodeTx.emplace(database, QStringLiteral("feature decode batch"));
+            }
             bindScalarRow(upsert, analysis.representative.groupId, analysis.scalars);
             execPrepared(upsert);
             upsertFileFeatures(fileUpsert, analysis.representative.path, analysis.scalars);
@@ -2655,6 +2707,8 @@ FeatureFillResult ensureFeatureRows(QSqlDatabase &database,
                 execPrepared(sourceUpsert);
             }
             ++result.written;
+            ++decodeUncommitted;
+            flushDecodeTx(false);
         }
         maybeEmit(result.processed == result.total);
     };
@@ -2665,6 +2719,7 @@ FeatureFillResult ensureFeatureRows(QSqlDatabase &database,
         analyzeFeatureRepresentatives(stale.decodes, extracted, jobs, gate, limits, completion);
         result.admission = gate.admissionStats();
     }
+    flushDecodeTx(true);
     result.canceled = stopRequested();
 
     if (progress && (result.canceled || lastProgress != result.processed)) {
@@ -3430,13 +3485,17 @@ int runRefresh(const RefreshOptions &options)
     if (options.semanticDecodeWorkers.has_value()) {
         scanParameters.insert(QStringLiteral("decode_workers"), *options.semanticDecodeWorkers);
     }
+    constexpr int kSemanticScanTimeoutMs = 4 * 60 * 60 * 1000;
+    constexpr int kSemanticNeighborTimeoutMs = 30 * 60 * 1000;
+    constexpr int kSemanticIdleTimeoutMs = 15 * 60 * 1000;
     const FeatureProvider::Invocation scan = FeatureProvider::invoke(
         provider->path,
         QStringLiteral("scan"),
         scanParameters,
         options.progress,
         stopRequested,
-        0);
+        kSemanticScanTimeoutMs,
+        kSemanticIdleTimeoutMs);
     if (providerFailureCode(scan) == 130 || stopRequested()) {
         result.insert(QStringLiteral("canceled"), true);
         QJsonObject semantic{
@@ -3473,7 +3532,8 @@ int runRefresh(const RefreshOptions &options)
             QJsonObject{{QStringLiteral("features"), options.featuresPath}},
             options.progress,
             stopRequested,
-            0);
+            kSemanticNeighborTimeoutMs,
+            kSemanticIdleTimeoutMs);
         if (providerFailureCode(neighbor) == 130 || stopRequested()) {
             result.insert(QStringLiteral("canceled"), true);
             semantic.insert(QStringLiteral("state"), QStringLiteral("canceled"));

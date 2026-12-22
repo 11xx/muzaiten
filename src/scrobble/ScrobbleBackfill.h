@@ -151,6 +151,7 @@ private:
     int m_processed = 0;
     int m_inserted = 0;
     int m_pageRetries = 0;
+    int m_rateLimitRetries = 0;
 
     qint64 m_lbCursor = 0;                    // current max_ts (0 = from now)
     bool m_lbEarlyStopAllowed = false;        // re-run after completion may stop early

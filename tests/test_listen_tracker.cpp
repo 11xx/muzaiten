@@ -220,6 +220,27 @@ private slots:
             QCOMPARE(tracker.currentRequiredListenMs(), qint64{50'000});
         }
     }
+
+    void pausedPlaybackStopsProgressTimer()
+    {
+        ListenTracker tracker;
+        auto *timer = tracker.findChild<QTimer *>();
+        QVERIFY(timer != nullptr);
+        QVERIFY(!timer->isActive());
+
+        const Track track = makeTrack(u"/music/pause-timer.flac"_s, 120'000, u"occ-pause"_s);
+        tracker.trackStarted(track);
+        QVERIFY(timer->isActive());
+
+        tracker.playbackStateChanged(false);
+        QVERIFY(!timer->isActive());
+
+        tracker.playbackStateChanged(true);
+        QVERIFY(timer->isActive());
+
+        tracker.playbackStateChanged(false);
+        QVERIFY(!timer->isActive());
+    }
 };
 
 QTEST_GUILESS_MAIN(ListenTrackerTest)

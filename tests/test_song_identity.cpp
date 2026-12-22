@@ -13,6 +13,7 @@ private slots:
     void closedFeatureStoreShapeMatchesOldKeys();
     void narrowTraversalMatchesFullResolution();
     void canonicalRecordingUnifiesDistinctTitlesAndContentGroups();
+    void untaggedTracksStayDistinct();
 };
 
 void SongIdentityTest::contentGroupBeatsMbidInequality()
@@ -134,6 +135,21 @@ void SongIdentityTest::canonicalRecordingUnifiesDistinctTitlesAndContentGroups()
              QStringList({QStringLiteral("/orig.flac"), QStringLiteral("/remaster.flac")}));
     QCOMPARE(SongIdentity::pathsConnectedToTrack(tracks, QStringLiteral("/live-b.flac")),
              QStringList({QStringLiteral("/live-a.flac"), QStringLiteral("/live-b.flac")}));
+}
+
+void SongIdentityTest::untaggedTracksStayDistinct()
+{
+    const QList<SongIdentity::TrackIdentity> tracks{
+        {QStringLiteral("/untagged-1.flac"), {}, {}, {}, -1},
+        {QStringLiteral("/untagged-2.flac"), QStringLiteral("   "), QStringLiteral("\t"), {}, -1},
+        {QStringLiteral("/tagged.flac"), QStringLiteral("Artist"), QStringLiteral("Title"), {}, -1},
+    };
+    const QHash<QString, QString> keys = SongIdentity::resolvedSongKeys(tracks);
+    QVERIFY(keys.value(QStringLiteral("/untagged-1.flac")) != keys.value(QStringLiteral("/untagged-2.flac")));
+    QCOMPARE(SongIdentity::pathsConnectedToTrack(tracks, QStringLiteral("/untagged-1.flac")),
+             QStringList({QStringLiteral("/untagged-1.flac")}));
+    QCOMPARE(SongIdentity::pathsConnectedToTrack(tracks, QStringLiteral("/untagged-2.flac")),
+             QStringList({QStringLiteral("/untagged-2.flac")}));
 }
 
 QTEST_MAIN(SongIdentityTest)

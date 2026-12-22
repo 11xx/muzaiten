@@ -526,7 +526,8 @@ Loudness gatedLoudness(std::span<const float> samples, double sampleRate)
     std::size_t writePos = 0;         // == i % blockLen, carried
     std::size_t untilBlockEnd = blockLen; // samples left before a block completes
     for (std::size_t i = 0; i < samples.size(); ++i) {
-        const double weighted = highPassState.step(highPass, shelfState.step(shelf, samples[i]));
+        const double sample = std::isfinite(samples[i]) ? static_cast<double>(samples[i]) : 0.0;
+        const double weighted = highPassState.step(highPass, shelfState.step(shelf, sample));
         ring[writePos] = weighted;
         if (++writePos == blockLen) {
             writePos = 0;
@@ -770,7 +771,7 @@ std::optional<ScalarFeatures> analyze(std::span<const float> samples, unsigned s
         for (double p : powerFrame) {
             total += p;
         }
-        if (!(total < kSilentFramePower)) {
+        if (std::isfinite(total) && total >= kSilentFramePower) {
             double weightedFreq = 0.0;
             double logSum = 0.0;
             for (std::size_t k = 0; k < powerFrame.size(); ++k) {
@@ -788,13 +789,16 @@ std::optional<ScalarFeatures> analyze(std::span<const float> samples, unsigned s
         double *melFrame = melPowers.data() + frame * kNMels;
         melBank.applyInto(powerFrame, melFrame);
         for (std::size_t m = 0; m < kNMels; ++m) {
-            maxPower = std::max(maxPower, melFrame[m]);
+            if (std::isfinite(melFrame[m])) {
+                maxPower = std::max(maxPower, melFrame[m]);
+            }
         }
     }
 
     const double floorDb = 10.0 * std::log10(maxPower) - kTopDb;
     for (double &p : melPowers) {
-        p = std::max(10.0 * std::log10(std::max(p, kAmin)), floorDb);
+        const double finiteP = std::isfinite(p) ? p : kAmin;
+        p = std::max(10.0 * std::log10(std::max(finiteP, kAmin)), floorDb);
     }
     std::vector<double> envelope{0.0};
     envelope.reserve(melFrames);

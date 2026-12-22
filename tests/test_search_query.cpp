@@ -352,6 +352,19 @@ private slots:
         QCOMPARE(q.terms[0].kind, TermKind::ArtistText);
         QCOMPARE(q.terms[0].text, QStringLiteral("suni clay"));
     }
+
+    void bareDurationDefaultsToGeAndRejectsOverflow()
+    {
+        const SearchQuery bare = SearchQuery::parse(QStringLiteral("dur:3:30"));
+        QCOMPARE(bare.terms.size(), 1);
+        QCOMPARE(bare.terms[0].kind, TermKind::DurationMs);
+        QCOMPARE(bare.terms[0].op, CompareOp::Ge);
+        QCOMPARE(bare.terms[0].numericValue, 210000LL);
+
+        QVERIFY(SearchQuery::parse(QStringLiteral("dur:-5")).terms.isEmpty());
+        QVERIFY(SearchQuery::parse(QStringLiteral("dur:9999999999999999:00")).terms.isEmpty());
+        QVERIFY(SearchQuery::parse(QStringLiteral("khz:99999999999999999")).terms.isEmpty());
+    }
 };
 
 QTEST_MAIN(TestSearchQuery)

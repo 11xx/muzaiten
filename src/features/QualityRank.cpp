@@ -14,11 +14,12 @@ int codecBase(const QString &codec)
     }
     if (c == QStringLiteral("flac") || c == QStringLiteral("alac") || c == QStringLiteral("wav")
         || c == QStringLiteral("aiff") || c == QStringLiteral("aif") || c == QStringLiteral("ape")
-        || c == QStringLiteral("wv")) {
+        || c == QStringLiteral("wv") || c == QStringLiteral("tak") || c == QStringLiteral("tta")
+        || c == QStringLiteral("shn")) {
         return 60000;
     }
     if (c == QStringLiteral("opus") || c == QStringLiteral("aac") || c == QStringLiteral("m4a")
-        || c == QStringLiteral("ogg")) {
+        || c == QStringLiteral("ogg") || c == QStringLiteral("vorbis")) {
         return 30000;
     }
     if (c == QStringLiteral("mp3")) {
@@ -47,9 +48,6 @@ int score(const Copy &copy)
     value += std::max(0, copy.bitDepth) * 1000;
     value += std::max(0, copy.sampleRateHz) / 100;
     value += std::max(0, copy.bitrateKbps);
-    if (isDsdCodec(copy.codec)) {
-        value += 50000;
-    }
     if (isVinylTagged(copy.mediaTags)) {
         value -= 50000;
     }

@@ -328,6 +328,7 @@ public:
     void setFlagBySubject(std::string_view subjectUtf8, std::optional<bool> neverRadio,
                           std::optional<bool> noLearn, std::optional<bool> contentPin);
     void clear();
+    bool clearIfVersion(std::uint64_t expectedVersion);
 
     Snapshot snapshot() const noexcept;
     bool isEmpty() const noexcept { return snapshot().isEmpty(); }

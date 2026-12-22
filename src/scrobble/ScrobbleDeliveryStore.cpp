@@ -16,7 +16,9 @@
 #include <QUuid>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <cstdint>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -121,29 +123,17 @@ QByteArray submissionSnapshot(const Track &track)
     return QJsonDocument(ListenHistoryStore::trackSnapshot(clean)).toJson(QJsonDocument::Compact);
 }
 
-struct SharedDeliveryConnection {
-    QString connectionName;
-    QSqlDatabase db;
-    int refCount = 0;
-};
-
-QHash<QString, SharedDeliveryConnection> &threadDeliveryPool()
+QString nextDeliveryConnectionName()
 {
-    thread_local QHash<QString, SharedDeliveryConnection> pool;
-    return pool;
-}
-
-QString canonicalDeliveryKey(const QString &path)
-{
-    const QFileInfo info(path);
-    const QString canonical = info.canonicalFilePath();
-    return canonical.isEmpty() ? info.absoluteFilePath() : canonical;
+    static std::atomic<std::uint64_t> counter{0};
+    return QStringLiteral("scrobble-delivery-%1")
+        .arg(counter.fetch_add(1, std::memory_order_relaxed) + 1);
 }
 
 }
 
 ScrobbleDeliveryStore::ScrobbleDeliveryStore(const ScrobbleDeliveryPath &path)
-    : m_connection(QStringLiteral("scrobble-delivery-%1").arg(reinterpret_cast<quintptr>(this))),
+    : m_connection(nextDeliveryConnectionName()),
       m_generation(path.generation), m_sessionListenRun(QUuid::createUuid().toString(QUuid::WithoutBraces)),
       m_legacyBridge(path.legacyBridge)
 {
@@ -154,16 +144,6 @@ ScrobbleDeliveryStore::ScrobbleDeliveryStore(const ScrobbleDeliveryPath &path)
     if (created >= 0) ::close(created);
     else if (errno != EEXIST) {
         m_error = QStringLiteral("Cannot create private scrobble delivery store");
-        return;
-    }
-    const QString key = canonicalDeliveryKey(path.file.path());
-    auto &pool = threadDeliveryPool();
-    if (const auto existing = pool.find(key); existing != pool.end() && existing->db.isOpen()) {
-        m_poolKey = key;
-        m_connection = existing->connectionName;
-        m_db = existing->db;
-        ++existing->refCount;
-        m_ready = true;
         return;
     }
     m_db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_connection);
@@ -198,29 +178,11 @@ ScrobbleDeliveryStore::ScrobbleDeliveryStore(const ScrobbleDeliveryPath &path)
         }
     }
     if (!m_ready && m_error.isEmpty()) m_error = QStringLiteral("Cannot enable scrobble delivery WAL mode");
-    if (m_ready) {
-        m_poolKey = key;
-        pool.insert(key, SharedDeliveryConnection{m_connection, m_db, 1});
-    }
 }
 
 ScrobbleDeliveryStore::~ScrobbleDeliveryStore()
 {
     if (!m_db.isValid()) return;
-    if (!m_poolKey.isEmpty()) {
-        auto &pool = threadDeliveryPool();
-        const auto it = pool.find(m_poolKey);
-        m_db = {};
-        if (it != pool.end()) {
-            if (--it->refCount > 0) return;
-            const QString conn = it->connectionName;
-            it->db.close();
-            it->db = {};
-            pool.erase(it);
-            QSqlDatabase::removeDatabase(conn);
-            return;
-        }
-    }
     m_db.close();
     m_db = {};
     QSqlDatabase::removeDatabase(m_connection);

@@ -125,6 +125,7 @@ public:
                       std::span<const std::string> canonicalRecordingsUtf8,
                       std::int64_t occurredAtSecs, bool includeImported);
     void clear();
+    bool clearIfVersion(std::uint64_t expectedVersion);
 
     bool isEmpty() const noexcept { return m_empty.load(std::memory_order_acquire); }
     std::uint64_t version() const noexcept { return m_version.load(std::memory_order_acquire); }
@@ -215,7 +216,8 @@ public:
                                                                      OpenOptions options = {},
                                                                      OpenFailure *failureOut = nullptr);
     static void publishCached(const QString &cachePath,
-                              std::shared_ptr<const HistoryAffinitySnapshot> snapshot);
+                              std::shared_ptr<const HistoryAffinitySnapshot> snapshot,
+                              std::optional<std::uint64_t> clearDeltaIfVersion = std::nullopt);
     static void invalidate(const QString &cachePath);
     static std::shared_ptr<HistoryAffinityDelta> deltaFor(const QString &cachePath);
 };

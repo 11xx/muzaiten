@@ -18,6 +18,8 @@
 #include <QUuid>
 #include <QVariant>
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <optional>
 #include <utility>
 
@@ -469,22 +471,39 @@ QVector<ListenHistoryStore::RadioPickComponent> componentsFromJson(const QByteAr
     return components;
 }
 
-int deleteByPaths(QSqlDatabase database, const QString &table, const QString &column, const QStringList &paths)
+std::uint64_t nextHistoryConnectionId()
+{
+    static std::atomic<std::uint64_t> counter{0};
+    return counter.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+int deleteByPaths(QSqlDatabase database, const QString &table, const QString &column, const QStringList &paths,
+                  QString *errorOut = nullptr)
 {
     if (paths.isEmpty()) {
         return 0;
     }
 
-    SqlUtil::Query query(database);
-    query.prepare(QStringLiteral("DELETE FROM %1 WHERE %2 IN (%3)")
-                      .arg(table, column, placeholders(paths.size())));
-    for (const QString &path : paths) {
-        query.addBindValue(path);
+    constexpr qsizetype kChunkSize = 400;
+    int removed = 0;
+    for (qsizetype offset = 0; offset < paths.size(); offset += kChunkSize) {
+        const qsizetype count = std::min(kChunkSize, paths.size() - offset);
+        SqlUtil::Query query(database);
+        if (!query.prepare(QStringLiteral("DELETE FROM %1 WHERE %2 IN (%3)")
+                               .arg(table, column, placeholders(count)))) {
+            if (errorOut) *errorOut = query.lastError().text();
+            return -1;
+        }
+        for (qsizetype i = 0; i < count; ++i) {
+            query.addBindValue(paths.at(offset + i));
+        }
+        if (!query.exec()) {
+            if (errorOut) *errorOut = query.lastError().text();
+            return -1;
+        }
+        removed += query.numRowsAffected();
     }
-    if (!query.exec()) {
-        return 0;
-    }
-    return query.numRowsAffected();
+    return removed;
 }
 
 } // namespace
@@ -496,8 +515,8 @@ QJsonObject ListenHistoryStore::trackSnapshot(const Track &track) { return track
 Track ListenHistoryStore::trackFromSnapshot(const QJsonObject &snapshot) { return trackFromJson(snapshot); }
 
 ListenHistoryStore::ListenHistoryStore(const QString &path, Access access)
-    : m_connectionName(QStringLiteral("muzaiten-history-%1").arg(reinterpret_cast<quintptr>(this)))
-    , m_adoptedConnectionName(QStringLiteral("muzaiten-history-adopted-%1").arg(reinterpret_cast<quintptr>(this)))
+    : m_connectionName(QStringLiteral("muzaiten-history-%1").arg(nextHistoryConnectionId()))
+    , m_adoptedConnectionName(QStringLiteral("muzaiten-history-adopted-%1").arg(nextHistoryConnectionId()))
     , m_readOnly(access == Access::ReadOnly)
 {
     MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::ListenHistoryStore");
@@ -749,7 +768,6 @@ ListenHistoryStore::ListenHistoryStore(const QString &path, Access access)
     // session's first write would pay the fresh WAL's syncs.
     if (!SqlUtil::writeWalFrame(m_db, &m_lastError)) return;
     m_ready = m_db.commit();
-    if (!m_ready) m_lastError = m_db.lastError().text();
     if (!m_ready) m_lastError = m_db.lastError().text();
 }
 
@@ -3597,60 +3615,66 @@ QList<ListenHistoryStore::HistoryRow> ListenHistoryStore::historyRows(int limit,
         return rows;
     }
 
-    // Deliveries for exactly the page just read, in one pass, so the cost stays
-    // proportional to the page rather than to the whole history.
-    SqlUtil::Query deliveries(m_db);
-    const QString marks = placeholders(rows.size());
+    // Deliveries for the page just read, chunked below SQLite's parameter limit
+    // even when the bridged UNION binds each chunk twice.
     const bool includePendingMarkOwed = m_bridgedDeliveries && m_hasBridgedPendingOpsTable
         && m_hasBridgedPendingListensTable && m_hasBridgedPendingOpVerifiedCols;
-    QString projection;
-    if (includePendingMarkOwed) {
-        projection = QStringLiteral(
-            "SELECT d.listen_id,d.destination_id,COALESCE(a.sent,d.sent) FROM listen_deliveries d "
-            "LEFT JOIN adopted.scrobble_delivery a ON a.generation_id='legacy-installation'"
-            " AND a.listen_id='legacy:'||d.listen_id AND a.destination_id=d.destination_id"
-            " WHERE COALESCE(a.ready,1)=1%1 AND d.listen_id IN (%2)"
-            " UNION "
-            "SELECT pl.listen_id,pl.destination_id,COALESCE(a.sent,0) "
-            "FROM adopted.scrobble_bridge_pending_op p "
-            "JOIN adopted.scrobble_bridge_pending_listen pl ON pl.op_id=p.op_id "
-            "LEFT JOIN adopted.scrobble_delivery a ON a.generation_id='legacy-installation'"
-            " AND a.listen_id='legacy:'||pl.listen_id AND a.destination_id=pl.destination_id"
-            " WHERE p.kind='mark_owed' AND p.adopted_applied=1 AND COALESCE(a.ready,1)=1 AND pl.listen_id IN (%2)"
-            " AND NOT EXISTS(SELECT 1 FROM listen_deliveries d2"
-            "  WHERE d2.listen_id=pl.listen_id AND d2.destination_id=pl.destination_id)"
-            " ORDER BY 2")
-            .arg(bridgedPendingOpFilter(QStringLiteral("d"), true, QStringLiteral("a")), marks);
-    } else if (m_bridgedDeliveries) {
-        projection = QStringLiteral(
-            "SELECT d.listen_id,d.destination_id,COALESCE(a.sent,d.sent) FROM listen_deliveries d "
-            "LEFT JOIN adopted.scrobble_delivery a ON a.generation_id='legacy-installation'"
-            " AND a.listen_id='legacy:'||d.listen_id AND a.destination_id=d.destination_id"
-            " WHERE COALESCE(a.ready,1)=1%1 AND d.listen_id IN (%2) ORDER BY d.destination_id")
-            .arg(bridgedPendingOpFilter(QStringLiteral("d"), true, QStringLiteral("a")), marks);
-    } else {
-        projection = QStringLiteral("SELECT listen_id,destination_id,sent FROM listen_deliveries WHERE listen_id IN (%1)"
-            " ORDER BY destination_id").arg(marks);
-    }
-    deliveries.prepare(projection);
-    for (const HistoryRow &row : rows) {
-        deliveries.addBindValue(row.id);
-    }
-    if (includePendingMarkOwed) {
-        for (const HistoryRow &row : rows) {
-            deliveries.addBindValue(row.id);
+    constexpr qsizetype kHistoryDeliveryChunkSize = 200;
+    for (qsizetype chunkStart = 0; chunkStart < rows.size(); chunkStart += kHistoryDeliveryChunkSize) {
+        const qsizetype count = std::min(kHistoryDeliveryChunkSize, rows.size() - chunkStart);
+        SqlUtil::Query deliveries(m_db);
+        const QString marks = placeholders(count);
+        QString projection;
+        if (includePendingMarkOwed) {
+            projection = QStringLiteral(
+                "SELECT d.listen_id,d.destination_id,COALESCE(a.sent,d.sent) FROM listen_deliveries d "
+                "LEFT JOIN adopted.scrobble_delivery a ON a.generation_id='legacy-installation'"
+                " AND a.listen_id='legacy:'||d.listen_id AND a.destination_id=d.destination_id"
+                " WHERE COALESCE(a.ready,1)=1%1 AND d.listen_id IN (%2)"
+                " UNION "
+                "SELECT pl.listen_id,pl.destination_id,COALESCE(a.sent,0) "
+                "FROM adopted.scrobble_bridge_pending_op p "
+                "JOIN adopted.scrobble_bridge_pending_listen pl ON pl.op_id=p.op_id "
+                "LEFT JOIN adopted.scrobble_delivery a ON a.generation_id='legacy-installation'"
+                " AND a.listen_id='legacy:'||pl.listen_id AND a.destination_id=pl.destination_id"
+                " WHERE p.kind='mark_owed' AND p.adopted_applied=1 AND COALESCE(a.ready,1)=1 AND pl.listen_id IN (%2)"
+                " AND NOT EXISTS(SELECT 1 FROM listen_deliveries d2"
+                "  WHERE d2.listen_id=pl.listen_id AND d2.destination_id=pl.destination_id)"
+                " ORDER BY 2")
+                .arg(bridgedPendingOpFilter(QStringLiteral("d"), true, QStringLiteral("a")), marks);
+        } else if (m_bridgedDeliveries) {
+            projection = QStringLiteral(
+                "SELECT d.listen_id,d.destination_id,COALESCE(a.sent,d.sent) FROM listen_deliveries d "
+                "LEFT JOIN adopted.scrobble_delivery a ON a.generation_id='legacy-installation'"
+                " AND a.listen_id='legacy:'||d.listen_id AND a.destination_id=d.destination_id"
+                " WHERE COALESCE(a.ready,1)=1%1 AND d.listen_id IN (%2) ORDER BY d.destination_id")
+                .arg(bridgedPendingOpFilter(QStringLiteral("d"), true, QStringLiteral("a")), marks);
+        } else {
+            projection = QStringLiteral("SELECT listen_id,destination_id,sent FROM listen_deliveries WHERE listen_id IN (%1)"
+                " ORDER BY destination_id").arg(marks);
         }
-    }
-    if (deliveries.exec()) {
-        while (deliveries.next()) {
-            const auto position = rowByListenId.constFind(deliveries.value(0).toLongLong());
-            if (position == rowByListenId.constEnd()) {
-                continue;
+        if (!deliveries.prepare(projection)) {
+            continue;
+        }
+        for (qsizetype i = 0; i < count; ++i) {
+            deliveries.addBindValue(rows.at(chunkStart + i).id);
+        }
+        if (includePendingMarkOwed) {
+            for (qsizetype i = 0; i < count; ++i) {
+                deliveries.addBindValue(rows.at(chunkStart + i).id);
             }
-            Delivery delivery;
-            delivery.destinationId = deliveries.value(1).toString();
-            delivery.sent = deliveries.value(2).toInt() != 0;
-            rows[*position].deliveries.push_back(delivery);
+        }
+        if (deliveries.exec()) {
+            while (deliveries.next()) {
+                const auto position = rowByListenId.constFind(deliveries.value(0).toLongLong());
+                if (position == rowByListenId.constEnd()) {
+                    continue;
+                }
+                Delivery delivery;
+                delivery.destinationId = deliveries.value(1).toString();
+                delivery.sent = deliveries.value(2).toInt() != 0;
+                rows[*position].deliveries.push_back(delivery);
+            }
         }
     }
     return rows;
@@ -3992,9 +4016,15 @@ int ListenHistoryStore::forgetTrackBehavior(const QStringList &paths, bool inclu
 
     SqlUtil::Savepoint transaction(m_db, &m_lastError);
     if (!transaction.active()) return 0;
-    int removed = deleteByPaths(m_db, QStringLiteral("play_events"), QStringLiteral("track_path"), uniquePaths);
+    const int removedPlays = deleteByPaths(m_db, QStringLiteral("play_events"), QStringLiteral("track_path"),
+                                           uniquePaths, &m_lastError);
+    if (removedPlays < 0) return 0;
+    int removed = removedPlays;
     if (includeImportedListens) {
-        removed += deleteByPaths(m_db, QStringLiteral("imported_listens"), QStringLiteral("matched_track_path"), uniquePaths);
+        const int removedImported = deleteByPaths(m_db, QStringLiteral("imported_listens"),
+                                                  QStringLiteral("matched_track_path"), uniquePaths, &m_lastError);
+        if (removedImported < 0) return 0;
+        removed += removedImported;
     }
     if (!transaction.commit()) return 0;
     if (m_inBatch) {

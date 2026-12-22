@@ -34,6 +34,7 @@ Invocation invoke(const QString &path,
                   const QJsonObject &parameters,
                   bool relayJsonl,
                   const std::function<bool()> &canceled,
-                  int operationTimeoutMs = 5'000);
+                  int operationTimeoutMs = 5'000,
+                  int idleTimeoutMs = 0);
 
 } // namespace FeatureProvider

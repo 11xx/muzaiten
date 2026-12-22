@@ -1035,7 +1035,7 @@ QVector<FeatureStore::SemanticRankMatch> FeatureStore::rankSemantic(
         if (m_selected) {
             qsizetype matchedCount = 0;
             const auto accept = [&](qint64 gid) -> bool {
-                if (!m_selected->byGroup.contains(gid)) return false;
+                if (!m_selected->byGroup.contains(gid) || pathsInGroup(gid).isEmpty()) return false;
                 ++matchedCount;
                 return true;
             };
@@ -1050,7 +1050,9 @@ QVector<FeatureStore::SemanticRankMatch> FeatureStore::rankSemantic(
             } else {
                 for (auto it = m_selected->byGroup.cbegin(); it != m_selected->byGroup.cend(); ++it) {
                     const auto gIdx = proj.groupIndex(it.key());
-                    if (gIdx && proj.hasEmbeddingForGroupIdx(*gIdx)) ++matchedCount;
+                    if (gIdx && proj.hasEmbeddingForGroupIdx(*gIdx) && !pathsInGroup(it.key()).isEmpty()) {
+                        ++matchedCount;
+                    }
                 }
             }
             if (embeddingCountOut != nullptr) *embeddingCountOut = matchedCount;

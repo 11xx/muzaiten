@@ -26,6 +26,12 @@ double sampleWeight(const WeightLearner::Sample &sample)
     return std::isfinite(sample.weight) ? std::max(0.0, sample.weight) : 0.0;
 }
 
+double finiteFeature(const WeightLearner::Sample &sample, const QString &componentName)
+{
+    const double value = sample.features.value(componentName, 0.0);
+    return std::isfinite(value) ? value : 0.0;
+}
+
 double clampedMultiplier(double coefficient, double defaultWeight)
 {
     if (defaultWeight == 0.0) {
@@ -35,7 +41,7 @@ double clampedMultiplier(double coefficient, double defaultWeight)
     // means the component's recorded contribution raised skip probability.
     // For a reward that discredits the component (shrink). For a penalty the
     // coefficient is driven by NEGATIVE feature values, so predicting skips
-    // shows up as a negative coefficient — the penalty warned and was
+    // shows up as a negative coefficient: the penalty warned and was
     // ignored, so it grows in magnitude; a positive coefficient means the
     // un-penalized tracks were the ones skipped and the penalty shrinks.
     return std::clamp(clampedExp(-coefficient), 0.25, 4.0);
@@ -182,14 +188,14 @@ Result learn(const QVector<Sample> &samples, Options options)
         for (const Sample &sample : samples) {
             double z = intercept;
             for (qsizetype i = 0; i < specs.size(); ++i) {
-                z += coefficients[i] * sample.features.value(specs[i].componentName, 0.0);
+                z += coefficients[i] * finiteFeature(sample, specs[i].componentName);
             }
 
             const double prediction = sigmoid(z);
             const double error = sampleWeight(sample) * (prediction - (sample.earlySkip ? 1.0 : 0.0));
             interceptGradient += error;
             for (qsizetype i = 0; i < specs.size(); ++i) {
-                gradients[i] += error * sample.features.value(specs[i].componentName, 0.0);
+                gradients[i] += error * finiteFeature(sample, specs[i].componentName);
             }
         }
 
@@ -204,7 +210,7 @@ Result learn(const QVector<Sample> &samples, Options options)
     result.components.reserve(specs.size());
     for (qsizetype i = 0; i < specs.size(); ++i) {
         for (const Sample &sample : samples) {
-            if (sample.features.value(specs[i].componentName, 0.0) != 0.0) {
+            if (finiteFeature(sample, specs[i].componentName) != 0.0) {
                 ++nonZeroSamples[i];
             }
         }

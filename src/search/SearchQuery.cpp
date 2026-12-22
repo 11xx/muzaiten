@@ -2,9 +2,10 @@
 
 #include "search/fold/Fold.h"
 
-#include <QRegularExpression>
 #include <QString>
 #include <QStringList>
+
+#include <limits>
 
 namespace Search {
 
@@ -40,27 +41,37 @@ bool parseNumericToken(const QString &valueStr, CompareOp &op, qint64 &value)
 }
 
 // Parse duration "m:ss" or "h:mm:ss" or bare seconds into milliseconds.
-// Returns -1 on failure.
+// Returns -1 on failure or overflow.
 qint64 parseDurationMs(const QString &s)
 {
-    // Try m:ss or h:mm:ss
+    constexpr qint64 kMaxSeconds = std::numeric_limits<qint64>::max() / 1000;
     const QStringList parts = s.split(QLatin1Char(':'));
     if (parts.size() == 2) {
-        bool ok1, ok2;
+        bool ok1 = false, ok2 = false;
         const qint64 m = parts[0].toLongLong(&ok1);
         const qint64 sec = parts[1].toLongLong(&ok2);
-        if (ok1 && ok2) return (m * 60 + sec) * 1000;
+        if (!ok1 || !ok2 || m < 0 || sec < 0) return -1;
+        if (m > kMaxSeconds / 60) return -1;
+        const qint64 mSecs = m * 60;
+        if (sec > kMaxSeconds - mSecs) return -1;
+        return (mSecs + sec) * 1000;
     } else if (parts.size() == 3) {
-        bool ok1, ok2, ok3;
-        const qint64 h   = parts[0].toLongLong(&ok1);
-        const qint64 m   = parts[1].toLongLong(&ok2);
+        bool ok1 = false, ok2 = false, ok3 = false;
+        const qint64 h = parts[0].toLongLong(&ok1);
+        const qint64 m = parts[1].toLongLong(&ok2);
         const qint64 sec = parts[2].toLongLong(&ok3);
-        if (ok1 && ok2 && ok3) return (h * 3600 + m * 60 + sec) * 1000;
+        if (!ok1 || !ok2 || !ok3 || h < 0 || m < 0 || sec < 0) return -1;
+        if (h > kMaxSeconds / 3600) return -1;
+        const qint64 hSecs = h * 3600;
+        if (m > (kMaxSeconds - hSecs) / 60) return -1;
+        const qint64 hmSecs = hSecs + m * 60;
+        if (sec > kMaxSeconds - hmSecs) return -1;
+        return (hmSecs + sec) * 1000;
     }
-    // Bare seconds
-    bool ok;
+    bool ok = false;
     const qint64 secs = s.toLongLong(&ok);
-    return ok ? secs * 1000 : -1;
+    if (!ok || secs < 0 || secs > kMaxSeconds) return -1;
+    return secs * 1000;
 }
 
 // Split a query into tokens, honoring "double-quoted" spans so a field value can
@@ -244,8 +255,9 @@ Term parseSingleToken(const QString &raw)
         }
         if (field == QStringLiteral("dur") || field == QStringLiteral("duration")) {
             term.kind = TermKind::DurationMs;
-            // Strip operator prefix before parsing duration
-            QString opStr, durStr = value;
+            // Bare dur: defaults to >=, matching parseNumericToken.
+            term.op = CompareOp::Ge;
+            QString durStr = value;
             if (durStr.startsWith(QStringLiteral(">="))) { term.op = CompareOp::Ge; durStr = durStr.mid(2); }
             else if (durStr.startsWith(QStringLiteral("<="))) { term.op = CompareOp::Le; durStr = durStr.mid(2); }
             else if (durStr.startsWith(QLatin1Char('>'))) { term.op = CompareOp::Gt; durStr = durStr.mid(1); }
@@ -257,10 +269,11 @@ Term parseSingleToken(const QString &raw)
             return term;
         }
         if (field == QStringLiteral("khz") || field == QStringLiteral("sr")) {
-            // khz:>=96 → compare sampleRateHz >= 96000
+            // khz:>=96 compares sampleRateHz >= 96000.
             term.kind = TermKind::SampleRateHz;
             CompareOp op; qint64 val;
-            if (parseNumericToken(value, op, val)) {
+            constexpr qint64 kMaxKhz = std::numeric_limits<qint64>::max() / 1000;
+            if (parseNumericToken(value, op, val) && val >= 0 && val <= kMaxKhz) {
                 term.op = op;
                 term.numericValue = val * 1000; // khz to hz
             } else return {};

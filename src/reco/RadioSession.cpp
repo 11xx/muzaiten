@@ -1352,16 +1352,19 @@ QByteArray RadioSession::tasteProfileBytes() const
 void RadioSession::setExploration(int exploration0To100)
 {
     m_exploration = std::clamp(exploration0To100, 0, 100);
+    ++m_mutationGeneration;
 }
 
 void RadioSession::setWeights(TrackScorer::Weights weights)
 {
     m_weights = std::move(weights);
+    ++m_mutationGeneration;
 }
 
 void RadioSession::setSessionDecay(TrackScorer::RadioSessionDecay decay)
 {
     m_sessionDecay = std::move(decay);
+    ++m_mutationGeneration;
 }
 
 bool RadioSession::isEarlySkip(qint64 playedMs, qint64 durationMs)
@@ -1376,6 +1379,7 @@ void RadioSession::notePlayed(const Track &track)
     if (track.path.isEmpty()) {
         return;
     }
+    ++m_mutationGeneration;
     if (m_contextMode == ContextMode::MovingContext) {
         m_pendingPaths.removeAll(track.path);
     }
@@ -1838,4 +1842,5 @@ void RadioSession::restoreConstraintState(const QJsonObject &state)
     }
     m_pickReasons.clear();
     m_pickReasonOrder.clear();
+    ++m_mutationGeneration;
 }

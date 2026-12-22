@@ -98,6 +98,7 @@ private slots:
     {
         QVector<ScoredResult> results = {
             sr(makeRec("Outside", "flac", 96000, 0, QStringLiteral("/gak/other/a.flac")), 100),
+            sr(makeRec("SiblingPrefix", "flac", 96000, 0, QStringLiteral("/gak/fav-extra/c.flac")), 100),
             sr(makeRec("Inside",  "mp3",  44100, 128, QStringLiteral("/gak/fav/b.mp3")), 100),
         };
         RankConfig cfg;
@@ -105,6 +106,8 @@ private slots:
                           MusicSort::SortField::AlbumArtist, QStringLiteral("/gak/fav"))};
         ResultRanker(cfg).sort(results);
         QCOMPARE(results[0].rec.title, QStringLiteral("Inside"));
+        QCOMPARE(results[1].rec.title, QStringLiteral("Outside"));
+        QCOMPARE(results[2].rec.title, QStringLiteral("SiblingPrefix"));
     }
 
     void musicFieldArtistSort()

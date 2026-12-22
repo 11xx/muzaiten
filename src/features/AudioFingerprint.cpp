@@ -33,10 +33,20 @@ struct ChromaprintDeleter {
 
 using ChromaprintPtr = std::unique_ptr<ChromaprintContext, ChromaprintDeleter>;
 
-QString compactProcessStderr(QProcess &process)
+QString compactProcessStderr(const QByteArray &stderrBytes)
 {
-    const QString raw = QString::fromUtf8(process.readAllStandardError()).simplified();
+    const QString raw = QString::fromUtf8(stderrBytes).simplified();
     return raw.size() > 240 ? raw.left(240) : raw;
+}
+
+void appendBoundedStderr(QByteArray &target, const QByteArray &chunk)
+{
+    constexpr qsizetype kMaxStderrBytes = 64 * 1024;
+    if (chunk.isEmpty() || target.size() >= kMaxStderrBytes) {
+        return;
+    }
+    const qsizetype room = kMaxStderrBytes - target.size();
+    target.append(chunk.constData(), std::min(room, chunk.size()));
 }
 
 } // namespace
@@ -182,6 +192,22 @@ std::expected<ChromaprintResult, QString> decodeAndFingerprintFile(
         * static_cast<qint64>(sizeof(std::int16_t)) + (1 << 20);
     QByteArray rawPcm;
     rawPcm.reserve(static_cast<qsizetype>(std::min<qint64>(maxBytes, 6 * 1024 * 1024)));
+    QByteArray stderrBuf;
+
+    const auto drainPipes = [&]() {
+        appendBoundedStderr(stderrBuf, process.readAllStandardError());
+        if (process.bytesAvailable() > 0) {
+            const QByteArray chunk = process.readAllStandardOutput();
+            if (rawPcm.size() + chunk.size() <= maxBytes) {
+                rawPcm.append(chunk);
+            } else {
+                const qint64 room = maxBytes - rawPcm.size();
+                if (room > 0) {
+                    rawPcm.append(chunk.constData(), static_cast<qsizetype>(room));
+                }
+            }
+        }
+    };
 
     const QDeadlineTimer deadline(kDecodeTimeoutMs);
     while (process.state() != QProcess::NotRunning) {
@@ -195,29 +221,14 @@ std::expected<ChromaprintResult, QString> decodeAndFingerprintFile(
             process.waitForFinished(1000);
             return std::unexpected(QStringLiteral("ffmpeg timed out decoding %1").arg(path));
         }
-        if (process.bytesAvailable() > 0) {
-            const QByteArray chunk = process.readAllStandardOutput();
-            if (rawPcm.size() + chunk.size() <= maxBytes) {
-                rawPcm.append(chunk);
-            } else {
-                const qint64 room = maxBytes - rawPcm.size();
-                if (room > 0) {
-                    rawPcm.append(chunk.constData(), static_cast<qsizetype>(room));
-                }
-            }
-        } else {
+        drainPipes();
+        if (process.bytesAvailable() <= 0) {
             process.waitForReadyRead(static_cast<int>(std::min<qint64>(deadline.remainingTime(), 100)));
         }
     }
-    if (process.bytesAvailable() > 0) {
-        const QByteArray tail = process.readAllStandardOutput();
-        const qint64 room = maxBytes - rawPcm.size();
-        if (room > 0) {
-            rawPcm.append(tail.constData(), static_cast<qsizetype>(std::min<qint64>(room, tail.size())));
-        }
-    }
+    drainPipes();
     if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
-        const QString detail = compactProcessStderr(process);
+        const QString detail = compactProcessStderr(stderrBuf);
         return std::unexpected(QStringLiteral("ffmpeg decode failed for %1%2")
             .arg(path, detail.isEmpty() ? QString() : QStringLiteral(": ") + detail));
     }

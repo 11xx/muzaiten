@@ -94,7 +94,7 @@ private:
     bool execute(QSqlQuery &query, const QString &sql, const QVariantList &values = {}) const;
     int erase(const QString &condition, const QString &id);
 
-    QString m_connection, m_poolKey, m_generation, m_sessionListenRun;
+    QString m_connection, m_generation, m_sessionListenRun;
     QSqlDatabase m_db;
     bool m_legacyBridge;
     bool m_ready = false;

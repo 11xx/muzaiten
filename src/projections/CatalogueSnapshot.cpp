@@ -220,6 +220,20 @@ void CatalogueDelta::clear()
     m_state.store(std::move(next), std::memory_order_release);
 }
 
+bool CatalogueDelta::clearIfVersion(std::uint64_t expectedVersion)
+{
+    std::scoped_lock lock(m_writeMutex);
+    const auto prev = m_state.load(std::memory_order_relaxed);
+    if (prev->version != expectedVersion) {
+        return false;
+    }
+    auto next = std::make_shared<State>();
+    next->version = prev->version + 1;
+    next->empty = true;
+    m_state.store(std::move(next), std::memory_order_release);
+    return true;
+}
+
 std::optional<CatalogueDelta::RatingEdit> CatalogueDelta::Snapshot::ratingFor(
     std::string_view pathUtf8,
     std::string_view recordingUtf8,
@@ -257,8 +271,12 @@ CatalogueDelta::FlagEdit CatalogueDelta::Snapshot::flagsFor(
     for (const std::string_view rec : {observedRecordingUtf8, recordingUtf8, canonicalRecordingUtf8}) {
         if (rec.empty()) continue;
         if (const auto it = m_state->flagsBySubject.find(rec); it != m_state->flagsBySubject.end()) {
-            if (it->second.neverRadio && !out.neverRadio) out.neverRadio = it->second.neverRadio;
-            if (it->second.noLearn && !out.noLearn) out.noLearn = it->second.noLearn;
+            if (it->second.neverRadio) {
+                if (!out.neverRadio || *it->second.neverRadio) out.neverRadio = it->second.neverRadio;
+            }
+            if (it->second.noLearn) {
+                if (!out.noLearn || *it->second.noLearn) out.noLearn = it->second.noLearn;
+            }
         }
     }
     return out;
@@ -331,6 +349,26 @@ std::shared_ptr<const CatalogueSnapshot> CatalogueSnapshot::open(const QString &
     if ((*pathOffsets)[0] != 0 || (*pathOffsets)[n] != pathSegments->size()) {
         if (failureOut) *failureOut = OpenFailure::CorruptSectionTable;
         return nullptr;
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        if ((*pathOffsets)[i] > (*pathOffsets)[i + 1]) {
+            if (failureOut) *failureOut = OpenFailure::CorruptSectionTable;
+            return nullptr;
+        }
+    }
+    for (std::size_t f = 0; f < folders->size(); ++f) {
+        const std::int32_t parent = (*folders)[f].parent;
+        if (parent < -1 || (parent >= 0 && static_cast<std::size_t>(parent) >= f)) {
+            if (failureOut) *failureOut = OpenFailure::CorruptSectionTable;
+            return nullptr;
+        }
+    }
+    for (const PackedPathSegment &seg : *pathSegments) {
+        if (seg.leaf < -1 || (seg.leaf >= 0 && static_cast<std::size_t>(seg.leaf) >= folders->size())
+            || seg.filenameStart > seg.filenameEnd) {
+            if (failureOut) *failureOut = OpenFailure::CorruptSectionTable;
+            return nullptr;
+        }
     }
 
     const PackedCatalogueMeta &meta = (*metaSpan)[0];

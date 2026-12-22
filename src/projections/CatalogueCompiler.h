@@ -47,7 +47,9 @@ public:
                                                                OpenOptions options = {},
                                                                OpenFailure *failureOut = nullptr);
     static void publishCached(const QString &cachePath,
-                              std::shared_ptr<const CatalogueSnapshot> snapshot);
+                              std::shared_ptr<const CatalogueSnapshot> snapshot,
+                              std::optional<std::uint64_t> clearDeltaIfVersion = std::nullopt,
+                              bool clearDelta = true);
     static void invalidate(const QString &cachePath);
     static std::shared_ptr<CatalogueDelta> deltaFor(const QString &cachePath);
 };

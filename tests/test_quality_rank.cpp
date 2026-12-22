@@ -9,6 +9,7 @@ private slots:
     void ranksLosslessOverLossyAndHiResOverCd();
     void vinylPenaltyDropsHiResBelowCleanCd();
     void dsdBonusWins();
+    void vorbisAndRareLosslessCodecsRankProperly();
     void pinOverridesScore();
 };
 
@@ -37,6 +38,19 @@ void QualityRankTest::dsdBonusWins()
     const QualityRank::Copy dsd{QStringLiteral("/dsd"), QStringLiteral("dsf"), 1, 2822400, 0, {}};
     QVERIFY(QualityRank::score(dsd) > QualityRank::score(hires));
     QCOMPARE(QualityRank::bestPath({hires, dsd}), QStringLiteral("/dsd"));
+}
+
+void QualityRankTest::vorbisAndRareLosslessCodecsRankProperly()
+{
+    const QualityRank::Copy mp3{QStringLiteral("/mp3"), QStringLiteral("mp3"), 0, 44100, 320, {}};
+    const QualityRank::Copy vorbis{QStringLiteral("/vorbis"), QStringLiteral("vorbis"), 0, 44100, 256, {}};
+    const QualityRank::Copy tak{QStringLiteral("/tak"), QStringLiteral("tak"), 16, 44100, 0, {}};
+    const QualityRank::Copy tta{QStringLiteral("/tta"), QStringLiteral("tta"), 16, 44100, 0, {}};
+    const QualityRank::Copy shn{QStringLiteral("/shn"), QStringLiteral("shn"), 16, 44100, 0, {}};
+    QVERIFY(QualityRank::score(vorbis) > QualityRank::score(mp3));
+    QVERIFY(QualityRank::score(tak) > QualityRank::score(vorbis));
+    QVERIFY(QualityRank::score(tta) > QualityRank::score(vorbis));
+    QVERIFY(QualityRank::score(shn) > QualityRank::score(vorbis));
 }
 
 void QualityRankTest::pinOverridesScore()

@@ -84,13 +84,15 @@ Invocation invoke(const QString &path,
                   const QJsonObject &parameters,
                   bool relayJsonl,
                   const std::function<bool()> &canceled,
-                  int operationTimeoutMs)
+                  int operationTimeoutMs,
+                  int idleTimeoutMs)
 {
     Invocation invocation;
     QProcess process;
     process.setProgram(path);
     process.start();
-    if (!process.waitForStarted(operationTimeoutMs)) {
+    const int startTimeoutMs = operationTimeoutMs > 0 ? std::min(operationTimeoutMs, 10'000) : 10'000;
+    if (!process.waitForStarted(startTimeoutMs)) {
         invocation.exitCode = 3;
         invocation.errorCode = QStringLiteral("component_missing");
         invocation.errorMessage = process.errorString();
@@ -108,12 +110,29 @@ Invocation invoke(const QString &path,
     process.closeWriteChannel();
 
     QByteArray buffered;
+    QByteArray stderrBuf;
+    constexpr qsizetype kMaxStderrBytes = 64 * 1024;
+    const auto drainStderr = [&]() {
+        const QByteArray errChunk = process.readAllStandardError();
+        if (!errChunk.isEmpty() && stderrBuf.size() < kMaxStderrBytes) {
+            const qsizetype room = kMaxStderrBytes - stderrBuf.size();
+            stderrBuf.append(errChunk.constData(), std::min(room, errChunk.size()));
+        }
+    };
+
     bool terminationRequested = false;
     QElapsedTimer elapsed;
     elapsed.start();
+    QElapsedTimer idleElapsed;
+    idleElapsed.start();
     while (process.state() != QProcess::NotRunning) {
         process.waitForReadyRead(100);
-        buffered += process.readAllStandardOutput();
+        drainStderr();
+        const QByteArray outChunk = process.readAllStandardOutput();
+        if (!outChunk.isEmpty()) {
+            buffered += outChunk;
+            idleElapsed.restart();
+        }
         for (qsizetype newline = buffered.indexOf('\n'); newline >= 0;
              newline = buffered.indexOf('\n')) {
             const QByteArray line = buffered.left(newline).trimmed();
@@ -150,7 +169,7 @@ Invocation invoke(const QString &path,
                 invocation.errorMessage = event.value(QStringLiteral("message")).toString();
             }
         }
-        if (!terminationRequested && canceled()) {
+        if (!terminationRequested && canceled && canceled()) {
             terminationRequested = true;
             process.terminate();
         }
@@ -161,10 +180,18 @@ Invocation invoke(const QString &path,
             process.waitForFinished(1'000);
             return invocation;
         }
+        if (!terminationRequested && idleTimeoutMs > 0 && idleElapsed.elapsed() > idleTimeoutMs) {
+            invocation.errorCode = QStringLiteral("timeout");
+            invocation.errorMessage = QStringLiteral("provider operation stalled without progress");
+            process.kill();
+            process.waitForFinished(1'000);
+            return invocation;
+        }
         if (terminationRequested && !process.waitForFinished(3'000)) {
             process.kill();
         }
     }
+    drainStderr();
     buffered += process.readAllStandardOutput();
     if (!buffered.trimmed().isEmpty()) {
         const QList<QByteArray> lines = buffered.split('\n');

@@ -104,20 +104,25 @@ QHash<QString, QString> resolvedSongKeys(const QList<TrackIdentity> &tracks)
                 unions.unite(*it, index);
             }
         } else {
-            QString fallback = FoldKey::songKey({}, track.artist, track.title);
-            const auto it = firstByFallback.constFind(fallback);
-            if (it == firstByFallback.constEnd()) {
-                firstByFallback.insert(fallback, index);
-            } else {
-                unions.unite(*it, index);
+            const bool hasFallbackText = !FoldKey::fold(track.artist).isEmpty()
+                || !FoldKey::fold(track.title).isEmpty();
+            if (hasFallbackText) {
+                QString fallback = FoldKey::songKey({}, track.artist, track.title);
+                const auto it = firstByFallback.constFind(fallback);
+                if (it == firstByFallback.constEnd()) {
+                    firstByFallback.insert(fallback, index);
+                } else {
+                    unions.unite(*it, index);
+                }
+                fallbacks[i] = std::move(fallback);
             }
-            fallbacks[i] = std::move(fallback);
         }
     }
 
     struct Representative {
         qint64 groupId = std::numeric_limits<qint64>::max();
         QString mbRecordingId;
+        QString canonicalRecording;
         QString fallbackKey;
     };
     QHash<int, Representative> representatives;
@@ -132,9 +137,15 @@ QHash<QString, QString> resolvedSongKeys(const QList<TrackIdentity> &tracks)
             && (representative.mbRecordingId.isEmpty() || track.mbRecordingId < representative.mbRecordingId)) {
             representative.mbRecordingId = track.mbRecordingId;
         }
+        if (!track.canonicalRecording.isEmpty()
+            && (representative.canonicalRecording.isEmpty()
+                || track.canonicalRecording < representative.canonicalRecording)) {
+            representative.canonicalRecording = track.canonicalRecording;
+        }
         if (track.mbRecordingId.isEmpty()) {
             const QString &fallback = fallbacks.at(i);
-            if (representative.fallbackKey.isEmpty() || fallback < representative.fallbackKey) {
+            if (!fallback.isEmpty()
+                && (representative.fallbackKey.isEmpty() || fallback < representative.fallbackKey)) {
                 representative.fallbackKey = fallback;
             }
         }
@@ -151,8 +162,12 @@ QHash<QString, QString> resolvedSongKeys(const QList<TrackIdentity> &tracks)
             result.insert(track.path, contentGroupKey(representative.groupId));
         } else if (!representative.mbRecordingId.isEmpty()) {
             result.insert(track.path, QStringLiteral("mbid:") + representative.mbRecordingId);
-        } else {
+        } else if (!representative.fallbackKey.isEmpty()) {
             result.insert(track.path, representative.fallbackKey);
+        } else if (!representative.canonicalRecording.isEmpty()) {
+            result.insert(track.path, QStringLiteral("rec:") + representative.canonicalRecording);
+        } else {
+            result.insert(track.path, QStringLiteral("path:") + track.path);
         }
     }
     return result;
@@ -184,7 +199,7 @@ QStringList pathsConnectedToTrack(const QList<TrackIdentity> &tracks, const QStr
         }
         if (!track.mbRecordingId.isEmpty()) {
             indicesByMbid[track.mbRecordingId].push_back(index);
-        } else {
+        } else if (!FoldKey::fold(track.artist).isEmpty() || !FoldKey::fold(track.title).isEmpty()) {
             indicesByFallback[FoldKey::songKey({}, track.artist, track.title)].push_back(index);
         }
     }
@@ -224,7 +239,7 @@ QStringList pathsConnectedToTrack(const QList<TrackIdentity> &tracks, const QStr
                 expandedMbids.insert(track.mbRecordingId);
                 enqueue(indicesByMbid.value(track.mbRecordingId));
             }
-        } else {
+        } else if (!FoldKey::fold(track.artist).isEmpty() || !FoldKey::fold(track.title).isEmpty()) {
             const QString fallback = FoldKey::songKey({}, track.artist, track.title);
             if (!expandedFallbacks.contains(fallback)) {
                 expandedFallbacks.insert(fallback);

@@ -186,6 +186,8 @@ void ListenTracker::playbackStateChanged(bool playing)
     m_playing = playing;
     if (m_playing && !m_listenReached) {
         m_progressTimer->start();
+    } else {
+        m_progressTimer->stop();
     }
 }
 

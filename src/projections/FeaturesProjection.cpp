@@ -331,9 +331,11 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
             activeGen.checkpointSha256 = gq.value(3).toString();
             activeGen.featureRevision = gq.value(4).toString();
             activeGen.vectorDimension = gq.value(5).toInt();
-            if (qualifiedMode) {
+            if (gq.next()) {
+                activeGen = {};
+            } else if (qualifiedMode) {
                 static const QRegularExpression kHex64(QStringLiteral("\\A[0-9a-f]{64}\\z"));
-                if (gq.next() || activeGen.capability.isEmpty() || activeGen.model.isEmpty()
+                if (activeGen.capability.isEmpty() || activeGen.model.isEmpty()
                     || activeGen.featureRevision.isEmpty() || activeGen.featureRevision == QLatin1String("unknown")
                     || !kHex64.match(activeGen.checkpointSha256).hasMatch()) {
                     activeGen = {};
@@ -552,16 +554,24 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
             eq.addBindValue(activeGen.vectorDimension);
         } else {
             eq.prepare(QStringLiteral(
-                "SELECT content_group_id, dim, vector FROM embeddings"
+                "SELECT content_group_id, dim, vector, model, version FROM embeddings"
                 " WHERE dim = ? ORDER BY content_group_id"));
             eq.addBindValue(activeGen.vectorDimension);
         }
         if (eq.exec()) {
+            bool legacyMismatch = false;
             while (eq.next()) {
                 const qint64 gid = eq.value(0).toLongLong();
                 const auto gIt = groupIdToIdx.constFind(gid);
                 if (gIt == groupIdToIdx.cend()) continue;
                 const std::uint32_t gIdx = gIt.value();
+                if (!qualifiedMode && schemaVersion < 5) {
+                    if (eq.value(3).toString() != activeGen.model
+                        || eq.value(4).toString() != activeGen.featureRevision) {
+                        legacyMismatch = true;
+                        break;
+                    }
+                }
                 if (qualifiedMode) {
                     const auto repIt = repByGroup.constFind(gid);
                     if (repIt == repByGroup.cend() || repIt->fileVersion.empty()) continue;
@@ -579,6 +589,11 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
                 const auto embRow = static_cast<std::int32_t>(embRowToGroupIdx.size());
                 groupToEmbRow[gIdx] = embRow;
                 embRowToGroupIdx.push_back(gIdx);
+            }
+            if (legacyMismatch) {
+                std::fill(groupToEmbRow.begin(), groupToEmbRow.end(), -1);
+                embRowToGroupIdx.clear();
+                embeddingsF16.clear();
             }
         }
     }

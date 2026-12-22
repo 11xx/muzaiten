@@ -521,6 +521,54 @@ private slots:
         QVERIFY(!obsNoLearn);
         QVERIFY(canonNever);
         QVERIFY(!canonNoLearn);
+
+        // Canonical OR union semantics in CatalogueDelta::Snapshot::flagsFor:
+        // clearing observed neverRadio must not mask canonical neverRadio = true.
+        CatalogueDelta delta;
+        delta.setFlagBySubject("recording_b", false, std::nullopt, std::nullopt);
+        delta.setFlagBySubject("recording_canon", true, std::nullopt, std::nullopt);
+        const auto merged = delta.flagsFor("", "recording_b", "recording_canon", "recording_b");
+        QCOMPARE(merged.neverRadio, std::optional<bool>(true));
+    }
+
+    void rejectsCorruptFolderAndOffsetSections()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString idxPath = dir.filePath(QStringLiteral("corrupt-cat.idx"));
+
+        CatalogueBuildInput input;
+        input.catalogueRevision = 1;
+        input.tracks.push_back(makeTrack(
+            QStringLiteral("/music/sub/one.flac"), QStringLiteral("One"), QStringLiteral("A"),
+            QStringLiteral("A"), QStringLiteral("Alb"), QStringLiteral("2021"), QStringLiteral("flac"),
+            60, 100000, 44100, 900, 2));
+        QVERIFY(writeCatalogueProjection(idxPath, "corrupt-stamp", input));
+        auto baseline = CatalogueSnapshot::open(idxPath, "corrupt-stamp");
+        QVERIFY(baseline != nullptr);
+        QVERIFY(baseline->folderNodes().size() >= 2);
+
+        // Corrupt folder[0].parent to create a self-cycle (parent == 0) in CatSecFolderNodes.
+        QFile file(idxPath);
+        QVERIFY(file.open(QIODevice::ReadWrite));
+        QByteArray bytes = file.readAll();
+        const auto *origFolders = baseline->folderNodes().data();
+        const std::size_t folderBytesLen = baseline->folderNodes().size_bytes();
+        const QByteArray folderNeedle(reinterpret_cast<const char *>(origFolders),
+                                      static_cast<qsizetype>(folderBytesLen));
+        const qsizetype offset = bytes.indexOf(folderNeedle);
+        QVERIFY(offset > 0);
+        std::vector<PackedFolderNode> badFolders(baseline->folderNodes().begin(), baseline->folderNodes().end());
+        badFolders[0].parent = 0; // invalid self-cycle
+        std::memcpy(bytes.data() + offset, badFolders.data(), folderBytesLen);
+        baseline.reset();
+        QVERIFY(file.seek(0));
+        QCOMPARE(file.write(bytes), bytes.size());
+        file.close();
+
+        OpenFailure failure = OpenFailure::None;
+        QVERIFY(CatalogueSnapshot::open(idxPath, "corrupt-stamp", {}, &failure) == nullptr);
+        QCOMPARE(failure, OpenFailure::CorruptSectionTable);
     }
 };
 

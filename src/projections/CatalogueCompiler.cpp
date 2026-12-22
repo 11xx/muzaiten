@@ -185,7 +185,9 @@ std::shared_ptr<const CatalogueSnapshot> CatalogueRegistry::openCached(const QSt
 }
 
 void CatalogueRegistry::publishCached(const QString &cachePath,
-                                      std::shared_ptr<const CatalogueSnapshot> snapshot)
+                                      std::shared_ptr<const CatalogueSnapshot> snapshot,
+                                      std::optional<std::uint64_t> clearDeltaIfVersion,
+                                      bool clearDelta)
 {
     if (cachePath.isEmpty()) return;
     const std::string key = pathKey(cachePath);
@@ -194,7 +196,10 @@ void CatalogueRegistry::publishCached(const QString &cachePath,
     auto &entry = st.entries[key];
     entry.snapshot = std::move(snapshot);
     if (!entry.delta) entry.delta = std::make_shared<CatalogueDelta>();
-    else entry.delta->clear();
+    else if (clearDelta) {
+        if (clearDeltaIfVersion) entry.delta->clearIfVersion(*clearDeltaIfVersion);
+        else entry.delta->clear();
+    }
 }
 
 void CatalogueRegistry::invalidate(const QString &cachePath)
@@ -243,6 +248,8 @@ CatalogueCompileResult compileCatalogueProjection(
 {
     const std::function<bool()> isCancelled = [&cancelled] { return cancelled && cancelled(); };
     CatalogueCompileResult out;
+    const QString destPath = catalogueProjectionPath(path);
+    const std::uint64_t deltaVersionBefore = CatalogueRegistry::deltaFor(destPath)->version();
 
     const auto excluded = profile.effectiveExcludedDirectories();
     const std::string excludedKey = muzaiten::scanner::DirectoryExclusionMatcher::canonicalKey(excluded);
@@ -674,12 +681,11 @@ CatalogueCompileResult compileCatalogueProjection(
     if (isCancelled()) return out;
     flushBatch();
 
-    const QString destPath = catalogueProjectionPath(path);
     if (writeProjectionFile && !out.stamp.empty() && isPathMmapSafe(destPath)) {
         if (writeCatalogueProjection(destPath, out.stamp, buildInput, cancelled)) {
             auto mapped = CatalogueSnapshot::open(destPath, out.stamp);
             if (mapped) {
-                CatalogueRegistry::publishCached(destPath, mapped);
+                CatalogueRegistry::publishCached(destPath, mapped, deltaVersionBefore);
                 out.snapshot = std::move(mapped);
                 out.ok = true;
                 buildInput = {};

@@ -145,10 +145,25 @@ Result viaFeatures(const QString &text, const StoreFile &settings, const QString
         result.error = QStringLiteral("semantic search could not start muzaiten features");
         return result;
     }
+    QByteArray output;
+    QByteArray stderrBuf;
+    constexpr qsizetype kMaxStderrBytes = 64 * 1024;
+    const auto drainPipes = [&]() {
+        const QByteArray outChunk = process.readAllStandardOutput();
+        if (!outChunk.isEmpty()) {
+            output.append(outChunk);
+        }
+        const QByteArray errChunk = process.readAllStandardError();
+        if (!errChunk.isEmpty() && stderrBuf.size() < kMaxStderrBytes) {
+            const qsizetype room = kMaxStderrBytes - stderrBuf.size();
+            stderrBuf.append(errChunk.constData(), std::min(room, errChunk.size()));
+        }
+    };
     QElapsedTimer elapsed;
     elapsed.start();
     while (process.state() != QProcess::NotRunning) {
-        process.waitForFinished(100);
+        process.waitForReadyRead(100);
+        drainPipes();
         const bool cancelRequested = canceled && canceled();
         if (cancelRequested || (timeoutMs >= 0 && elapsed.elapsed() >= timeoutMs)) {
             process.terminate();
@@ -161,8 +176,9 @@ Result viaFeatures(const QString &text, const StoreFile &settings, const QString
             return result;
         }
     }
+    drainPipes();
     if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
-        QString detail = QString::fromUtf8(process.readAllStandardError()).trimmed();
+        QString detail = QString::fromUtf8(stderrBuf).trimmed();
         if (detail.isEmpty()) {
             detail = QStringLiteral("query failed");
         }
@@ -172,7 +188,6 @@ Result viaFeatures(const QString &text, const StoreFile &settings, const QString
     }
 
     QString parseError;
-    const QByteArray output = process.readAllStandardOutput();
     const QJsonDocument document = QJsonDocument::fromJson(output);
     if (document.isObject()) {
         result.metadata = document.object();

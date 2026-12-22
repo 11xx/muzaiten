@@ -2,6 +2,7 @@
 
 #include "core/MusicSort.h"
 #include "core/Track.h"
+#include "search/fold/Fold.h"
 
 #include <QSet>
 
@@ -90,7 +91,25 @@ void ResultRanker::sort(QVector<ScoredResult> &results) const
         for (int i = 0; i < n; ++i) quality[i] = audioQualityScore(results[i].rec);
     }
 
-    auto ruleCmp = [&](const RankRule &rule, int a, int b) -> int {
+    QVector<QString> foldedPrefixes(rules.size());
+    for (qsizetype i = 0; i < rules.size(); ++i) {
+        if (rules[i].kind == RankKind::PreferredDirectory && !rules[i].param.isEmpty()) {
+            QString prefix = Fold::foldSegments(rules[i].param);
+            while (prefix.size() > 1 && prefix.endsWith(QLatin1Char('/'))) {
+                prefix.chop(1);
+            }
+            foldedPrefixes[i] = std::move(prefix);
+        }
+    }
+
+    const auto matchesDirectory = [](const QString &normPath, const QString &prefix) -> bool {
+        if (prefix.isEmpty() || !normPath.startsWith(prefix)) return false;
+        if (prefix == QLatin1String("/")) return true;
+        return normPath.size() == prefix.size() || normPath.at(prefix.size()) == QLatin1Char('/');
+    };
+
+    auto ruleCmp = [&](qsizetype ruleIdx, int a, int b) -> int {
+        const RankRule &rule = rules[ruleIdx];
         const bool desc = rule.dir == MusicSort::SortDirection::Descending;
         switch (rule.kind) {
         case RankKind::Relevance: {
@@ -102,9 +121,9 @@ void ResultRanker::sort(QVector<ScoredResult> &results) const
             return desc ? -raw : raw;
         }
         case RankKind::PreferredDirectory: {
-            const QString p = rule.param.toLower();
-            const int ha = (!p.isEmpty() && results[a].rec.normPath.startsWith(p)) ? 1 : 0;
-            const int hb = (!p.isEmpty() && results[b].rec.normPath.startsWith(p)) ? 1 : 0;
+            const QString &p = foldedPrefixes[ruleIdx];
+            const int ha = matchesDirectory(results[a].rec.normPath, p) ? 1 : 0;
+            const int hb = matchesDirectory(results[b].rec.normPath, p) ? 1 : 0;
             int raw = cmpInt(ha, hb);
             return desc ? -raw : raw; // desc => preferred (hit) first
         }
@@ -129,8 +148,8 @@ void ResultRanker::sort(QVector<ScoredResult> &results) const
     QVector<int> order(n);
     std::iota(order.begin(), order.end(), 0);
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-        for (const RankRule &rule : rules) {
-            const int c = ruleCmp(rule, a, b);
+        for (qsizetype i = 0; i < rules.size(); ++i) {
+            const int c = ruleCmp(i, a, b);
             if (c != 0) return c < 0;
         }
         return false; // full tie: stable_sort preserves engine (relevance) order

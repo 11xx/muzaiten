@@ -94,9 +94,9 @@ constexpr const char *kRemovalJoinSql =
     "ORDER BY rp.occurred_at ASC, rp.id ASC";
 
 // Turns a pick's recorded weights and components into the learner's feature
-// vector: each component's contribution divided by the weight that produced
-// it. Returns false, counting the reason in `result`, when the row cannot
-// feed the fit.
+// vector: each component's contribution divided by the magnitude of the weight
+// that produced it, preserving negative signs on penalty components. Returns
+// false, counting the reason in `result`, when the row cannot feed the fit.
 bool appendSample(const QString &weightsJson,
                   const QString &componentsJson,
                   bool earlySkip,
@@ -120,7 +120,7 @@ bool appendSample(const QString &weightsJson,
             || componentWeight == 0.0) {
             continue;
         }
-        const double signal = component.value / componentWeight;
+        const double signal = component.value / std::abs(componentWeight);
         if (std::isfinite(signal)) {
             sample.features.insert(component.name, signal);
         }

@@ -412,6 +412,31 @@ private slots:
             QCOMPARE(catAff.value(QStringLiteral("/music/imported.flac")).listenCount, 1);
             QCOMPARE(catAff.value(QStringLiteral("/music/imported.flac")).lastPlayedAtSecs, qint64(1700009999));
             QCOMPARE(catAff.value(QStringLiteral("/music/forgot.flac")).listenCount, 1);
+
+            // Live forget cutoff must scrub pre-existing snapshot rows in resolveForCatalogue
+            // (matching resolveForLibrary) for both path-scoped and recording-scoped cutoffs.
+            HistoryAffinityDelta pathForgetDelta;
+            const std::vector<std::string> forgetPath{"/music/a.flac"};
+            pathForgetDelta.recordForget(forgetPath, {}, aAff.lastPlayedAtSecs + 10, /*includeImported=*/true);
+            const auto catPathForgot = warm.snapshot->resolveForCatalogue(
+                *catSnap, songKeys, noLearn, &*aliases, &pathForgetDelta);
+            const auto libPathForgot = warm.snapshot->resolveForLibrary(library, noLearn, &pathForgetDelta);
+            QCOMPARE(catPathForgot.value(QStringLiteral("/music/a.flac")).playEvents, 0);
+            QCOMPARE(catPathForgot.value(QStringLiteral("/music/a.flac")).finished, 0);
+            QCOMPARE(catPathForgot.value(QStringLiteral("/music/a.flac")).skipped, 0);
+            QCOMPARE(catPathForgot.value(QStringLiteral("/music/a.flac")).listenCount, 0);
+            QCOMPARE(catPathForgot.value(QStringLiteral("/music/a.flac")).lastPlayedAtSecs, qint64(0));
+            QCOMPARE(catPathForgot.value(QStringLiteral("/music/a.flac")).baselineMax,
+                     libPathForgot.value(QStringLiteral("/music/a.flac")).baselineMax);
+
+            HistoryAffinityDelta recForgetDelta;
+            const std::vector<std::string> forgetRec{canonA.toStdString()};
+            recForgetDelta.recordForget({}, forgetRec, aAff.lastPlayedAtSecs + 10, /*includeImported=*/true);
+            const auto catRecForgot = warm.snapshot->resolveForCatalogue(
+                *catSnap, songKeys, noLearn, &*aliases, &recForgetDelta);
+            QCOMPARE(catRecForgot.value(QStringLiteral("/music/a.flac")).playEvents, 0);
+            QCOMPARE(catRecForgot.value(QStringLiteral("/music/a.flac")).listenCount, 0);
+            QCOMPARE(catRecForgot.value(QStringLiteral("/music/a.flac")).lastPlayedAtSecs, qint64(0));
         }
 
         // Fallback mode (mmap disabled): exact same resolved affinities.

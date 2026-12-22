@@ -227,6 +227,7 @@ public:
     ListenHistoryStore &operator=(const ListenHistoryStore &) = delete;
 
     bool isOpen() const;
+    QString connectionName() const { return m_connectionName; }
     bool beginBatch();
     bool commitBatch();
     void rollbackBatch();

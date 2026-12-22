@@ -18,8 +18,11 @@ namespace AnalysisSource {
 
 QString version(const ScanReadWitness &witness)
 {
+    if (!witness.signature.mtimeNanoseconds.has_value()) {
+        return {};
+    }
     return QStringList{QString::number(witness.signature.size), QString::number(witness.signature.mtimeSeconds),
-        QString::number(witness.signature.mtimeNanoseconds.value()), QString::number(witness.device),
+        QString::number(*witness.signature.mtimeNanoseconds), QString::number(witness.device),
         QString::number(witness.inode), QString::number(witness.ctimeSeconds), QString::number(witness.ctimeNanoseconds)}
         .join(u':');
 }
