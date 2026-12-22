@@ -8,7 +8,7 @@
 
 // Fast parallel directory enumeration inspired by fd: a bounded pool of threads
 // pulls directories off a shared queue and classifies entries via dirent.d_type,
-// avoiding a stat() per entry (the dominant cost of QDirIterator + QFileInfo).
+// avoiding a stat() per entry (the dominant cost of recursive directory iteration).
 // Each supported audio file carries the native identity and timestamps from
 // its lstat so an incremental scan can compare it with the last capture.
 class DirectoryWalker {

@@ -874,7 +874,7 @@ add_library(muzaiten_db STATIC ${MUZAITEN_DB_SOURCES})
 set_target_properties(muzaiten_db PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_db)
 muzaiten_use_qt_pch(muzaiten_db)
-target_link_libraries(muzaiten_db PUBLIC muzaiten_core muzaiten_search muzaiten_sql Qt6::Core)
+target_link_libraries(muzaiten_db PUBLIC muzaiten_core muzaiten_native muzaiten_search muzaiten_sql Qt6::Core)
 
 add_library(muzaiten_features STATIC ${MUZAITEN_FEATURES_SOURCES})
 muzaiten_configure_library(muzaiten_features)
@@ -912,6 +912,7 @@ muzaiten_configure_library(muzaiten_playlist)
 muzaiten_use_qt_pch(muzaiten_playlist)
 target_link_libraries(muzaiten_playlist PUBLIC
     muzaiten_core
+    muzaiten_native
     muzaiten_search
     muzaiten_db
     Qt6::Core
@@ -941,8 +942,9 @@ muzaiten_use_qt_pch(muzaiten_scanner)
 target_link_libraries(muzaiten_scanner PUBLIC
     muzaiten_core
     muzaiten_db
+    muzaiten_native
     Qt6::Core
-    PRIVATE PkgConfig::TAGLIB PkgConfig::GLIB muzaiten_domain muzaiten_musicdata muzaiten_native
+    PRIVATE PkgConfig::TAGLIB PkgConfig::GLIB PkgConfig::SODIUM muzaiten_domain muzaiten_musicdata
 )
 
 add_library(muzaiten_ipc STATIC ${MUZAITEN_IPC_SOURCES})

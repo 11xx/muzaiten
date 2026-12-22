@@ -7,10 +7,8 @@
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 
-#include <QDate>
-#include <QDir>
-#include <QRegularExpression>
 #include <algorithm>
+#include <chrono>
 #include <set>
 
 namespace muzaiten::scanner {
@@ -119,16 +117,108 @@ void putList(Value &fields, std::string_view name, TagProjection &source, QLatin
     setMember(fields, name, Value{std::move(result)});
 }
 
+bool isAsciiDigit(QChar c) noexcept
+{
+    return c.unicode() >= '0' && c.unicode() <= '9';
+}
+
+bool isLowerHex(QChar c) noexcept
+{
+    return (c.unicode() >= '0' && c.unicode() <= '9') || (c.unicode() >= 'a' && c.unicode() <= 'f');
+}
+
+bool isDateShape(const QString &text) noexcept
+{
+    const qsizetype n = text.size();
+    if (n != 4 && n != 7 && n != 10) {
+        return false;
+    }
+    for (qsizetype i = 0; i < n; ++i) {
+        if (i == 4 || i == 7) {
+            if (text.at(i) != QLatin1Char('-')) {
+                return false;
+            }
+        } else if (!isAsciiDigit(text.at(i))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isDecimalString(const QString &text) noexcept
+{
+    const qsizetype n = text.size();
+    qsizetype i = 0;
+    if (i < n && text.at(i) == QLatin1Char('-')) {
+        ++i;
+    }
+    if (i >= n) {
+        return false;
+    }
+    if (text.at(i) == QLatin1Char('0')) {
+        ++i;
+    } else if (text.at(i).unicode() >= '1' && text.at(i).unicode() <= '9') {
+        ++i;
+        while (i < n && isAsciiDigit(text.at(i))) {
+            ++i;
+        }
+    } else {
+        return false;
+    }
+    if (i < n && text.at(i) == QLatin1Char('.')) {
+        ++i;
+        const qsizetype fracStart = i;
+        while (i < n && isAsciiDigit(text.at(i))) {
+            ++i;
+        }
+        if (i == fracStart) {
+            return false;
+        }
+    }
+    if (i < n && (text.at(i) == QLatin1Char('e') || text.at(i) == QLatin1Char('E'))) {
+        ++i;
+        if (i < n && (text.at(i) == QLatin1Char('+') || text.at(i) == QLatin1Char('-'))) {
+            ++i;
+        }
+        const qsizetype expStart = i;
+        while (i < n && isAsciiDigit(text.at(i))) {
+            ++i;
+        }
+        if (i == expStart) {
+            return false;
+        }
+    }
+    return i == n;
+}
+
+bool isLowerUuid(const QString &text) noexcept
+{
+    if (text.size() != 36) {
+        return false;
+    }
+    for (qsizetype i = 0; i < 36; ++i) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (text.at(i) != QLatin1Char('-')) {
+                return false;
+            }
+        } else if (!isLowerHex(text.at(i))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void putDate(Value &fields, std::string_view name, TagProjection &source, QLatin1StringView key)
 {
-    static const QRegularExpression shape(u"\\A[0-9]{4}(?:-[0-9]{2}(?:-[0-9]{2})?)?\\z"_s);
     const auto text = single(source.tags, {key}).trimmed();
-    if (!shape.match(text).hasMatch())
+    if (!isDateShape(text))
         return;
     const int year = text.first(4).toInt();
-    const int month = text.size() >= 7 ? text.sliced(5, 2).toInt() : 1;
-    const int day = text.size() == 10 ? text.sliced(8, 2).toInt() : 1;
-    if (year > 0 && QDate::isValid(year, month, day)) {
+    const unsigned month = text.size() >= 7 ? static_cast<unsigned>(text.sliced(5, 2).toInt()) : 1u;
+    const unsigned day = text.size() == 10 ? static_cast<unsigned>(text.sliced(8, 2).toInt()) : 1u;
+    const std::chrono::year_month_day ymd{
+        std::chrono::year{year}, std::chrono::month{month}, std::chrono::day{day}};
+    if (year > 0 && ymd.ok()) {
         putText(fields, name, text);
         source.cover(key);
     }
@@ -150,7 +240,6 @@ void putCode(Value &fields, std::string_view name, TagProjection &source, QLatin
 
 void putReplayGain(Value &fields, TagProjection &source, QLatin1StringView gainKey, QLatin1StringView peakKey)
 {
-    static const QRegularExpression decimal(u"\\A-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][-+]?[0-9]+)?\\z"_s);
     auto gain = single(source.tags, {gainKey}).trimmed();
     if (gain.endsWith(u"dB", Qt::CaseInsensitive))
         gain.chop(2);
@@ -158,7 +247,7 @@ void putReplayGain(Value &fields, TagProjection &source, QLatin1StringView gainK
     if (gain.startsWith(u'+'))
         gain.remove(0, 1);
     const auto peak = single(source.tags, {peakKey}).trimmed();
-    if (!decimal.match(gain).hasMatch() || !decimal.match(peak).hasMatch() || peak.startsWith(u'-'))
+    if (!isDecimalString(gain) || !isDecimalString(peak) || peak.startsWith(u'-'))
         return;
     auto pair = object();
     putText(pair, "gain_db", gain);
@@ -237,7 +326,6 @@ ObservedCodes codes(const Tags &tags, TagKeys keys, std::string_view scheme)
 
 ObservedCodes acoustIdCodes(const Tags &tags)
 {
-    static const QRegularExpression uuidShape(u"\\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\\z"_s);
     ObservedCodes result;
     const auto &frame = values(tags, "ACOUSTID_ID"_L1);
     if (frame.empty())
@@ -246,7 +334,7 @@ ObservedCodes acoustIdCodes(const Tags &tags)
     ordered.reserve(static_cast<std::size_t>(frame.size()));
     for (const auto &tag : frame) {
         const auto lower = tag.trimmed().toLower();
-        if (uuidShape.match(lower).hasMatch() && lower != u"00000000-0000-0000-0000-000000000000"_s) {
+        if (isLowerUuid(lower) && lower != u"00000000-0000-0000-0000-000000000000"_s) {
             auto canonical = "acoustid/track:" + lower.toStdString();
             result.values.insert(canonical);
             ordered.push_back(std::move(canonical));
@@ -484,7 +572,7 @@ std::expected<PreparedFileObservation, FileObservationError> prepareFileObservat
 {
     using E = FileObservationError;
     if (!track.scanError.isEmpty() || track.missing || track.path.isEmpty() || isExtensionMedia(track.path)
-        || !QDir::isAbsolutePath(track.path) || track.fileSize < 0 || (track.sampleRateHz <= 0 && track.channels <= 0))
+        || !track.path.startsWith(QLatin1Char('/')) || track.fileSize < 0 || (track.sampleRateHz <= 0 && track.channels <= 0))
         return std::unexpected(E{E::NotCompleted});
     if (track.path.size() > maxLocatorLength || track.codec.size() > maxLocatorLength)
         return std::unexpected(E{E::TooLarge, "file"});

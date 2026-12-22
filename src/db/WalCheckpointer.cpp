@@ -3,18 +3,24 @@
 #include "core/ThreadGuard.h"
 #include "native/SqliteDb.h"
 
-#include <QFileInfo>
-#include <QFileSystemWatcher>
 #include <QHash>
 #include <QMetaObject>
 #include <QObject>
 #include <QPointer>
+#include <QSocketNotifier>
 #include <QTimer>
 
 #include <algorithm>
+#include <cerrno>
 #include <condition_variable>
+#include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <optional>
+#include <string>
+#include <sys/inotify.h>
+#include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -63,9 +69,14 @@ void invokeAfterCheckpointHook(const QString &canonicalPath, bool fromPoll)
 
 QString canonicalDbPath(const QString &path)
 {
-    const QFileInfo info(path);
-    const QString canonical = info.canonicalFilePath();
-    return canonical.isEmpty() ? info.absoluteFilePath() : canonical;
+    const std::filesystem::path raw = SqlUtil::fsPath(path);
+    std::error_code ec;
+    std::filesystem::path resolved = std::filesystem::canonical(raw, ec);
+    if (ec) {
+        ec.clear();
+        resolved = std::filesystem::absolute(raw, ec).lexically_normal();
+    }
+    return SqlUtil::fromUtf8((ec ? raw : resolved).string());
 }
 
 void registerWatchSlot(const QString &canonicalPath, const std::shared_ptr<WatchSlot> &slot)
@@ -106,6 +117,11 @@ public:
         : m_pollInterval(pollInterval),
           m_idleTimerActive(std::move(idleTimerActive))
     {
+    }
+
+    ~WalCheckpointWorker() override
+    {
+        closeInotify();
     }
 
     bool watch(const QString &path)
@@ -157,21 +173,22 @@ public:
             return false;
         }
         watched.canonicalPath = canonicalDbPath(path);
-        watched.walPath = path + QStringLiteral("-wal");
+        watched.walPath = std::filesystem::path(SqlUtil::toUtf8(path) + "-wal");
         watched.dataVersion = *version;
         watched.slot = std::make_shared<WatchSlot>();
         watched.slot->worker = this;
         watched.slot->workerThread = QThread::currentThread();
         registerWatchSlot(watched.canonicalPath, watched.slot);
-        const QString walPath = watched.walPath;
-        const QString parentDir = QFileInfo(walPath).absolutePath();
+        const std::filesystem::path walPath = watched.walPath;
+        std::error_code ec;
+        const std::filesystem::path parentDir = std::filesystem::absolute(walPath, ec).parent_path();
         m_watched.push_back(std::move(watched));
         ensureWatcher();
-        if (!parentDir.isEmpty() && !m_fsWatcher->directories().contains(parentDir)) {
-            m_fsWatcher->addPath(parentDir);
+        if (!parentDir.empty()) {
+            addDirWatch(parentDir);
         }
-        if (QFileInfo::exists(walPath) && !m_fsWatcher->files().contains(walPath)) {
-            m_fsWatcher->addPath(walPath);
+        if (std::filesystem::exists(walPath, ec) && !ec) {
+            addFileWatch(walPath);
         }
         if (m_timer == nullptr) {
             m_timer = new QTimer(this);
@@ -211,8 +228,7 @@ public:
 
     void shutdown()
     {
-        delete m_fsWatcher;
-        m_fsWatcher = nullptr;
+        closeInotify();
         delete m_timer;
         m_timer = nullptr;
         if (m_idleTimerActive) m_idleTimerActive->store(false, std::memory_order_release);
@@ -244,7 +260,7 @@ private:
     struct Watched {
         muzaiten::native::SqliteDb db;
         QString canonicalPath;
-        QString walPath;
+        std::filesystem::path walPath;
         qint64 frameBytes = 0;
         qint64 dataVersion = 0;
         std::shared_ptr<WatchSlot> slot;
@@ -358,28 +374,94 @@ private:
 
     static qint64 walFrames(const Watched &watched)
     {
-        return std::max<qint64>(0, QFileInfo(watched.walPath).size() - 32) / watched.frameBytes;
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(watched.walPath, ec);
+        const qint64 walBytes = ec ? 0 : static_cast<qint64>(sz);
+        return std::max<qint64>(0, walBytes - 32) / watched.frameBytes;
+    }
+
+    void closeInotify()
+    {
+        delete m_inotifyNotifier;
+        m_inotifyNotifier = nullptr;
+        if (m_inotifyFd >= 0) {
+            ::close(m_inotifyFd);
+            m_inotifyFd = -1;
+        }
+        m_dirWatches.clear();
+        m_fileWatches.clear();
     }
 
     void ensureWatcher()
     {
-        if (m_fsWatcher != nullptr) return;
-        m_fsWatcher = new QFileSystemWatcher(this);
-        connect(m_fsWatcher, &QFileSystemWatcher::fileChanged, this, [this](const QString &) {
-            onFilesystemActivity();
+        if (m_inotifyFd >= 0) return;
+        m_inotifyFd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (m_inotifyFd < 0) return;
+        m_inotifyNotifier = new QSocketNotifier(m_inotifyFd, QSocketNotifier::Read, this);
+        connect(m_inotifyNotifier, &QSocketNotifier::activated, this, [this] {
+            handleInotifyReadable();
         });
-        connect(m_fsWatcher, &QFileSystemWatcher::directoryChanged, this, [this](const QString &) {
-            onFilesystemActivity();
-        });
+    }
+
+    void addDirWatch(const std::filesystem::path &dir)
+    {
+        if (m_inotifyFd < 0) return;
+        const std::string key = dir.string();
+        if (key.empty() || m_dirWatches.contains(key)) return;
+        constexpr uint32_t kDirMask =
+            IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO
+            | IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF;
+        const int wd = ::inotify_add_watch(m_inotifyFd, key.c_str(), kDirMask);
+        if (wd >= 0) {
+            m_dirWatches.emplace(key, wd);
+        }
+    }
+
+    void addFileWatch(const std::filesystem::path &file)
+    {
+        if (m_inotifyFd < 0) return;
+        const std::string key = file.string();
+        if (key.empty() || m_fileWatches.contains(key)) return;
+        constexpr uint32_t kFileMask =
+            IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF;
+        const int wd = ::inotify_add_watch(m_inotifyFd, key.c_str(), kFileMask);
+        if (wd >= 0) {
+            m_fileWatches.emplace(key, wd);
+        }
+    }
+
+    void handleInotifyReadable()
+    {
+        if (m_inotifyFd < 0) return;
+        alignas(struct inotify_event) char buffer[4096];
+        for (;;) {
+            const ssize_t n = ::read(m_inotifyFd, buffer, sizeof(buffer));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            std::size_t offset = 0;
+            while (offset + sizeof(struct inotify_event) <= static_cast<std::size_t>(n)) {
+                struct inotify_event ev{};
+                std::memcpy(&ev, buffer + offset, sizeof(ev));
+                if ((ev.mask & IN_IGNORED) != 0) {
+                    std::erase_if(m_fileWatches, [&](const auto &entry) { return entry.second == ev.wd; });
+                    std::erase_if(m_dirWatches, [&](const auto &entry) { return entry.second == ev.wd; });
+                }
+                offset += sizeof(struct inotify_event) + ev.len;
+            }
+        }
+        onFilesystemActivity();
     }
 
     void onFilesystemActivity()
     {
-        if (m_fsWatcher != nullptr) {
-            const QStringList tracked = m_fsWatcher->files();
+        if (m_inotifyFd >= 0) {
             for (const Watched &watched : m_watched) {
-                if (QFileInfo::exists(watched.walPath) && !tracked.contains(watched.walPath)) {
-                    m_fsWatcher->addPath(watched.walPath);
+                std::error_code ec;
+                if (std::filesystem::exists(watched.walPath, ec) && !ec) {
+                    addFileWatch(watched.walPath);
                 }
             }
         }
@@ -469,7 +551,10 @@ private:
     std::chrono::milliseconds m_pollInterval;
     std::shared_ptr<std::atomic<bool>> m_idleTimerActive;
     std::vector<Watched> m_watched;
-    QFileSystemWatcher *m_fsWatcher = nullptr;
+    int m_inotifyFd = -1;
+    QSocketNotifier *m_inotifyNotifier = nullptr;
+    std::unordered_map<std::string, int> m_dirWatches;
+    std::unordered_map<std::string, int> m_fileWatches;
     QTimer *m_timer = nullptr;
     QTimer *m_retryTimer = nullptr;
 };

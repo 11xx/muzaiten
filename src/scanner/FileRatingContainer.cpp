@@ -1,17 +1,143 @@
 #include "scanner/FileRatingContainer.h"
 
-#include <QCryptographicHash>
-#include <QFile>
 #include <QStringDecoder>
 #include <QtEndian>
 
+#include <sodium/crypto_hash_sha256.h>
+
 #include <algorithm>
 #include <array>
-#include <vector>
+#include <cerrno>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 namespace muzaiten::scanner::detail {
+
+static_assert(sizeof(std::array<std::uint8_t, 128>) >= sizeof(crypto_hash_sha256_state));
+static_assert(alignof(std::uint64_t) >= alignof(crypto_hash_sha256_state));
+
+RawFdReader::RawFdReader(int fd)
+    : m_fd(fd)
+{
+    if (m_fd >= 0) {
+        struct stat st{};
+        if (::fstat(m_fd, &st) == 0 && st.st_size >= 0) {
+            m_size = static_cast<qint64>(st.st_size);
+        } else {
+            m_fd = -1;
+        }
+    }
+}
+
+bool RawFdReader::seek(qint64 pos) noexcept
+{
+    if (m_fd < 0 || pos < 0 || pos > m_size) {
+        return false;
+    }
+    m_pos = pos;
+    return true;
+}
+
+qint64 RawFdReader::readInto(char *buffer, qint64 maxBytes)
+{
+    if (m_fd < 0 || maxBytes <= 0 || m_pos >= m_size) {
+        return 0;
+    }
+    const qint64 want = std::min(maxBytes, m_size - m_pos);
+    qint64 total = 0;
+    while (total < want) {
+        const ssize_t n = ::pread(m_fd, buffer + total, static_cast<std::size_t>(want - total),
+                                  static_cast<off_t>(m_pos + total));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) break;
+        total += static_cast<qint64>(n);
+    }
+    m_pos += total;
+    return total;
+}
+
+QByteArray RawFdReader::read(qint64 maxBytes)
+{
+    if (m_fd < 0 || maxBytes <= 0 || m_pos >= m_size) {
+        return {};
+    }
+    const qint64 want = std::min(maxBytes, m_size - m_pos);
+    QByteArray out(static_cast<qsizetype>(want), Qt::Uninitialized);
+    const qint64 got = readInto(out.data(), want);
+    if (got <= 0) {
+        return {};
+    }
+    out.truncate(static_cast<qsizetype>(got));
+    return out;
+}
+
+QByteArray RawFdReader::peek(qint64 maxBytes) const
+{
+    if (m_fd < 0 || maxBytes <= 0 || m_pos >= m_size) {
+        return {};
+    }
+    const qint64 want = std::min(maxBytes, m_size - m_pos);
+    QByteArray out(static_cast<qsizetype>(want), Qt::Uninitialized);
+    qint64 total = 0;
+    while (total < want) {
+        const ssize_t n = ::pread(m_fd, out.data() + total, static_cast<std::size_t>(want - total),
+                                  static_cast<off_t>(m_pos + total));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return {};
+        }
+        if (n == 0) break;
+        total += static_cast<qint64>(n);
+    }
+    out.truncate(static_cast<qsizetype>(total));
+    return out;
+}
+
+Sha256Stream::Sha256Stream()
+{
+    ::crypto_hash_sha256_init(reinterpret_cast<crypto_hash_sha256_state *>(m_state.data()));
+}
+
+void Sha256Stream::addData(QByteArrayView data)
+{
+    if (data.empty()) {
+        return;
+    }
+    ::crypto_hash_sha256_update(
+        reinterpret_cast<crypto_hash_sha256_state *>(m_state.data()),
+        reinterpret_cast<const unsigned char *>(data.data()),
+        static_cast<unsigned long long>(data.size()));
+}
+
+QByteArray Sha256Stream::result()
+{
+    QByteArray out(crypto_hash_sha256_BYTES, Qt::Uninitialized);
+    crypto_hash_sha256_state copy = *reinterpret_cast<const crypto_hash_sha256_state *>(m_state.data());
+    ::crypto_hash_sha256_final(&copy, reinterpret_cast<unsigned char *>(out.data()));
+    return out;
+}
+
 namespace {
+
+bool writeAllFd(int fd, QByteArrayView bytes)
+{
+    qsizetype offset = 0;
+    while (offset < bytes.size()) {
+        const ssize_t n = ::write(fd, bytes.data() + offset,
+                                  static_cast<std::size_t>(bytes.size() - offset));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        offset += static_cast<qsizetype>(n);
+    }
+    return true;
+}
 
 using Error = RatingLayoutError;
 using namespace Qt::StringLiterals;
@@ -150,7 +276,7 @@ std::optional<quint32> syncsafe(QByteArrayView field)
     return result;
 }
 
-std::expected<RatingContainerHeader, Error> flac(QFile &file, bool rawWitness, const FileRatingFields *desired)
+std::expected<RatingContainerHeader, Error> flac(RawFdReader &file, bool rawWitness, const FileRatingFields *desired)
 {
     const auto magic = file.read(4);
     if (magic.size() != 4) return std::unexpected(Error::Unsupported);
@@ -314,7 +440,7 @@ bool offsetIndependentFrame(QByteArrayView id)
         || id == "COMM" || id == "USLT" || id == "POPM";
 }
 
-std::expected<RatingContainerHeader, Error> mp3(QFile &file, bool rawWitness, const FileRatingFields *desired)
+std::expected<RatingContainerHeader, Error> mp3(RawFdReader &file, bool rawWitness, const FileRatingFields *desired)
 {
     RatingContainerHeader result;
     QByteArray header = file.peek(10);
@@ -427,7 +553,7 @@ struct OggPage {
     QByteArrayView body() const { return QByteArrayView(bytes).sliced(27 + segments); }
 };
 
-std::expected<OggPage, Error> readPage(QFile &file)
+std::expected<OggPage, Error> readPage(RawFdReader &file)
 {
     auto bytes = file.read(27);
     if (bytes.size() != 27 || !bytes.startsWith("OggS") || bytes[4] != 0)
@@ -464,7 +590,7 @@ QByteArray renderTagPage(const OggPage &original, QByteArrayView payload, bool f
     return page;
 }
 
-std::expected<RatingContainerHeader, Error> opus(QFile &file, bool rawWitness, const FileRatingFields *desired)
+std::expected<RatingContainerHeader, Error> opus(RawFdReader &file, bool rawWitness, const FileRatingFields *desired)
 {
     const auto head = readPage(file);
     if (!head) return std::unexpected(head.error());
@@ -520,7 +646,7 @@ std::expected<RatingContainerHeader, Error> opus(QFile &file, bool rawWitness, c
 
 }
 
-std::expected<RatingContainerHeader, RatingLayoutError> readRatingContainer(QFile &file, QStringView extension,
+std::expected<RatingContainerHeader, RatingLayoutError> readRatingContainer(RawFdReader &file, QStringView extension,
     bool rawWitness, const FileRatingFields *replacement)
 {
     if (extension == u"flac") return flac(file, rawWitness, replacement);
@@ -529,7 +655,7 @@ std::expected<RatingContainerHeader, RatingLayoutError> readRatingContainer(QFil
     return std::unexpected(Error::Unsupported);
 }
 
-bool coversOggFile(const QFile &file, const RatingContainerHeader::OggTail &tail)
+bool coversOggFile(const RawFdReader &file, const RatingContainerHeader::OggTail &tail)
 {
     constexpr unsigned maxPages = 8192;
     constexpr unsigned fixedHeader = 27;
@@ -561,13 +687,13 @@ bool coversOggFile(const QFile &file, const RatingContainerHeader::OggTail &tail
     return false;
 }
 
-std::expected<void, RatingLayoutError> streamRatingTail(QFile &file, const RatingContainerHeader &header,
-    QCryptographicHash &whole, QCryptographicHash &preserved, QFile *output)
+std::expected<void, RatingLayoutError> streamRatingTail(RawFdReader &file, const RatingContainerHeader &header,
+    Sha256Stream &whole, Sha256Stream &preserved, int outputFd)
 {
     const auto consume = [&](QByteArrayView bytes) {
         whole.addData(bytes);
         preserved.addData(bytes);
-        return !output || output->write(bytes.data(), bytes.size()) == bytes.size();
+        return outputFd < 0 || writeAllFd(outputFd, bytes);
     };
     if (header.ogg) {
         auto pageNumber = header.ogg->nextPage;
@@ -588,8 +714,9 @@ std::expected<void, RatingLayoutError> streamRatingTail(QFile &file, const Ratin
     std::array<char, 65536> chunk;
     if (file.atEnd()) return std::unexpected(Error::Malformed);
     while (!file.atEnd()) {
-        const auto count = file.read(chunk.data(), chunk.size());
-        if (count <= 0 || !consume(QByteArrayView(chunk.data(), count))) return std::unexpected(Error::Io);
+        const auto count = file.readInto(chunk.data(), static_cast<qint64>(chunk.size()));
+        if (count <= 0 || !consume(QByteArrayView(chunk.data(), static_cast<qsizetype>(count))))
+            return std::unexpected(Error::Io);
     }
     return {};
 }

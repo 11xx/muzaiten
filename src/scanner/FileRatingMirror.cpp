@@ -1,14 +1,14 @@
 #include "scanner/FileRatingMirror.h"
 
 #include "core/ScanReadWitness.h"
+#include "native/Crypto.h"
 #include "scanner/FileRatingContainer.h"
 #include "scanner/TagReader.h"
 
-#include <QCryptographicHash>
-#include <QFile>
-#include <QFileInfo>
-
+#include <cerrno>
 #include <fcntl.h>
+#include <filesystem>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace muzaiten::scanner {
@@ -17,6 +17,8 @@ namespace {
 using Code = FileRatingMirrorFailure::Code;
 using detail::RatingLayoutError;
 using detail::RatingContainerHeader;
+using detail::RawFdReader;
+using detail::Sha256Stream;
 
 auto refuse(Code code, std::optional<FileRatingFields> realized = {})
 {
@@ -41,71 +43,121 @@ bool absolutePath(const std::string &path)
 
 QString extension(const std::string &path)
 {
-    return QFileInfo(QString::fromStdString(path)).suffix().toLower();
+    const std::string name = std::filesystem::path(path).filename().string();
+    const std::size_t dot = name.rfind('.');
+    if (dot == std::string::npos) {
+        return {};
+    }
+    return QString::fromUtf8(name.data() + dot + 1, static_cast<qsizetype>(name.size() - dot - 1)).toLower();
 }
 
-bool adopt(QFile &file, int fd, QIODevice::OpenMode mode)
-{
-    if (fd < 0) return false;
-    if (file.open(fd, mode, QFileDevice::AutoCloseHandle)) return true;
-    close(fd);
-    return false;
-}
+struct OwnedFd {
+    int fd = -1;
 
-std::optional<ScanReadWitness> openedWitness(const QFile &file)
+    OwnedFd() = default;
+    explicit OwnedFd(int descriptor) : fd(descriptor) {}
+    ~OwnedFd() { closeFd(); }
+
+    OwnedFd(const OwnedFd &) = delete;
+    OwnedFd &operator=(const OwnedFd &) = delete;
+
+    void reset(int descriptor = -1)
+    {
+        closeFd();
+        fd = descriptor;
+    }
+
+    void closeFd()
+    {
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+    }
+
+    bool isOpen() const noexcept { return fd >= 0; }
+};
+
+std::optional<ScanReadWitness> openedWitness(int fd)
 {
+    if (fd < 0) return std::nullopt;
     struct stat info {};
-    return fstat(file.handle(), &info) == 0 ? scanReadWitness(info) : std::nullopt;
+    return ::fstat(fd, &info) == 0 ? scanReadWitness(info) : std::nullopt;
 }
 
-bool stillSelected(const QFile &file, const std::string &path, const ScanReadWitness &witness)
+bool stillSelected(int fd, const std::string &path, const ScanReadWitness &witness)
 {
-    return openedWitness(file) == witness && scanPathWitness(path) == witness;
+    return openedWitness(fd) == witness && scanPathWitness(path) == witness;
 }
 
-bool openSelected(QFile &file, const std::string &path, const ScanReadWitness &witness)
+bool openSelected(OwnedFd &file, const std::string &path, const ScanReadWitness &witness)
 {
-    return absolutePath(path) && scanPathWitness(path) == witness
-        && adopt(file, open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK), QIODevice::ReadOnly)
-        && stillSelected(file, path, witness);
+    if (!absolutePath(path) || scanPathWitness(path) != witness) {
+        return false;
+    }
+    file.reset(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+    return file.isOpen() && stillSelected(file.fd, path, witness);
+}
+
+bool writeAllFd(int fd, QByteArrayView bytes)
+{
+    qsizetype offset = 0;
+    while (offset < bytes.size()) {
+        const ssize_t n = ::write(fd, bytes.data() + offset,
+                                  static_cast<std::size_t>(bytes.size() - offset));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        offset += static_cast<qsizetype>(n);
+    }
+    return true;
 }
 
 struct StagingFile {
     explicit StagingFile(const std::string &name) : path(name) {}
 
     const std::string &path;
-    QFile file;
+    OwnedFd file;
     bool keep = false;
 
     ~StagingFile()
     {
         if (keep || !file.isOpen()) return;
-        const auto opened = openedWitness(file);
+        const auto opened = openedWitness(file.fd);
         const auto named = scanPathWitness(path);
         if (opened && named && opened->device == named->device && opened->inode == named->inode)
-            unlink(path.c_str());
+            ::unlink(path.c_str());
     }
 
     bool create()
     {
-        const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd < 0) return false;
-        if (adopt(file, fd, QIODevice::WriteOnly | QIODevice::Unbuffered)) return true;
-        unlink(path.c_str());
-        return false;
+        file.reset(fd);
+        return true;
     }
 };
 
-std::expected<RatingFileBytes, RatingLayoutError> hashFile(QFile &file, const RatingContainerHeader &header,
-    QFile *output = nullptr)
+QByteArray sha256OneShot(QByteArrayView data)
 {
-    QCryptographicHash whole(QCryptographicHash::Sha256), tail(QCryptographicHash::Sha256);
+    const auto digest = muzaiten::native::sha256Bytes(
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(data.data()),
+                                 static_cast<std::size_t>(data.size())));
+    return QByteArray(reinterpret_cast<const char *>(digest.data()), static_cast<qsizetype>(digest.size()));
+}
+
+std::expected<RatingFileBytes, RatingLayoutError> hashFile(RawFdReader &file, const RatingContainerHeader &header,
+    int outputFd = -1)
+{
+    Sha256Stream whole, tail;
     whole.addData(header.original);
-    if (output && output->write(header.replacement) != header.replacement.size())
+    if (outputFd >= 0 && !writeAllFd(outputFd, header.replacement))
         return std::unexpected(RatingLayoutError::Io);
-    const auto streamed = detail::streamRatingTail(file, header, whole, tail, output);
+    const auto streamed = detail::streamRatingTail(file, header, whole, tail, outputFd);
     if (!streamed) return std::unexpected(streamed.error());
-    return RatingFileBytes{whole.result(), QCryptographicHash::hash(header.preserved, QCryptographicHash::Sha256), tail.result()};
+    return RatingFileBytes{whole.result(), sha256OneShot(header.preserved), tail.result()};
 }
 
 }
@@ -137,9 +189,10 @@ std::expected<FileRatingFields, FileRatingMirrorFailure> projectFileRating(const
 std::expected<RatingMirrorSource, FileRatingMirrorFailure> captureRatingMirrorSource(const std::string &nativePath,
     const ScanReadWitness &witness, const MetadataBlob::FullMetadata &capture)
 {
-    QFile selected;
+    OwnedFd selected;
     if (!openSelected(selected, nativePath, witness)) return refuse(Code::StaleSource);
-    const auto header = detail::readRatingContainer(selected, extension(nativePath), true);
+    RawFdReader reader(selected.fd);
+    const auto header = detail::readRatingContainer(reader, extension(nativePath), true);
     if (!header) return refuse(header.error());
 
     if (!capture.rawRatingFields) return refuse(Code::UnsupportedLayout, header->fields);
@@ -149,9 +202,9 @@ std::expected<RatingMirrorSource, FileRatingMirrorFailure> captureRatingMirrorSo
         || checked != capture || observeFileRating(capture).fields != header->fields)
         return refuse(Code::StaleSource, header->fields);
 
-    auto hashes = hashFile(selected, *header);
+    auto hashes = hashFile(reader, *header);
     if (!hashes) return refuse(hashes.error());
-    if (!stillSelected(selected, nativePath, witness)) return refuse(Code::StaleSource);
+    if (!stillSelected(selected.fd, nativePath, witness)) return refuse(Code::StaleSource);
     return RatingMirrorSource({nativePath, witness, header->fields, std::move(*hashes)});
 }
 
@@ -162,10 +215,11 @@ std::expected<VerifiedRatingFile, FileRatingMirrorFailure> verifyRatingMirrorOut
     const auto intended = projectFileRating(before.fields, edit);
     if (!intended) return std::unexpected(intended.error());
     const auto suffix = extension(outputPath);
-    QFile output;
+    OwnedFd output;
     if (suffix != extension(before.nativePath) || !openSelected(output, outputPath, outputWitness))
         return refuse(Code::WrongOutput);
-    const auto header = detail::readRatingContainer(output, suffix, true);
+    RawFdReader reader(output.fd);
+    const auto header = detail::readRatingContainer(reader, suffix, true);
     if (!header) return refuse(header.error());
     if (header->fields != *intended) return refuse(Code::RatingMismatch, header->fields);
 
@@ -176,9 +230,9 @@ std::expected<VerifiedRatingFile, FileRatingMirrorFailure> verifyRatingMirrorOut
     if (!observed.rawRatingFields || observeFileRating(observed).fields != *intended)
         return refuse(Code::RatingMismatch, header->fields);
 
-    auto hashes = hashFile(output, *header);
+    auto hashes = hashFile(reader, *header);
     if (!hashes) return refuse(hashes.error());
-    if (!stillSelected(output, outputPath, outputWitness)) return refuse(Code::WrongOutput);
+    if (!stillSelected(output.fd, outputPath, outputWitness)) return refuse(Code::WrongOutput);
     if (hashes->nonRatingHeader != before.bytes.nonRatingHeader || hashes->tail != before.bytes.tail)
         return refuse(Code::PreservationMismatch, header->fields);
     return VerifiedRatingFile{outputPath, outputWitness, header->fields, std::move(*hashes)};
@@ -190,29 +244,30 @@ std::expected<PreparedRatingMirror, FileRatingMirrorFailure> prepareRatingMirror
     const auto &before = source.file();
     const auto intended = projectFileRating(before.fields, edit);
     if (!intended) return std::unexpected(intended.error());
-    QFile selected;
+    OwnedFd selected;
     if (!openSelected(selected, before.nativePath, before.witness)) return refuse(Code::StaleSource);
     if (*intended == before.fields)
         return PreparedRatingMirror{PreparedRatingMirror::Status::AlreadyMatching, before, *intended};
 
     const auto suffix = extension(before.nativePath);
     if (!absolutePath(stagePath) || extension(stagePath) != suffix) return refuse(Code::StageUnavailable);
-    const auto header = detail::readRatingContainer(selected, suffix, true, &*intended);
+    RawFdReader reader(selected.fd);
+    const auto header = detail::readRatingContainer(reader, suffix, true, &*intended);
     if (!header) return refuse(header.error());
     if (header->fields != before.fields) return refuse(Code::StaleSource, header->fields);
 
     StagingFile stage(stagePath);
     if (!stage.create()) return refuse(Code::StageUnavailable);
-    const auto hashes = hashFile(selected, *header, &stage.file);
-    if (!hashes || !stage.file.flush()) return hashes ? refuse(Code::Io) : refuse(hashes.error());
-    if (hashes->whole != before.bytes.whole || !stillSelected(selected, before.nativePath, before.witness))
+    const auto hashes = hashFile(reader, *header, stage.file.fd);
+    if (!hashes) return refuse(hashes.error());
+    if (hashes->whole != before.bytes.whole || !stillSelected(selected.fd, before.nativePath, before.witness))
         return refuse(Code::StaleSource);
 
-    const auto witness = openedWitness(stage.file);
+    const auto witness = openedWitness(stage.file.fd);
     if (!witness) return refuse(Code::WrongOutput);
     auto verified = verifyRatingMirrorOutput(source, edit, stagePath, *witness);
     if (!verified) return std::unexpected(verified.error());
-    if (!stillSelected(selected, before.nativePath, before.witness)) return refuse(Code::StaleSource);
+    if (!stillSelected(selected.fd, before.nativePath, before.witness)) return refuse(Code::StaleSource);
     stage.keep = true;
     return PreparedRatingMirror{PreparedRatingMirror::Status::VerifiedStage, std::move(*verified), *intended};
 }

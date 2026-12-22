@@ -2,9 +2,10 @@
 
 #include "core/ScanReadWitness.h"
 
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace muzaiten::scanner {
@@ -69,15 +70,25 @@ std::expected<CoreRatingStage, CoreRatingStageError> prepareCoreRatingMirror(
     if (!source) return std::unexpected(CoreRatingStageError(std::move(source.error())));
     if (work->claim.capturedContent && source->file().bytes.whole.toHex().toStdString() != work->claim.capturedContent)
         return refuse(CoreErrorCode::StaleRevision, "Rating source differs from its captured content proof");
-    const auto root = QFile::encodeName(privateStageRoot);
+    const QByteArray root = privateStageRoot.toUtf8();
     struct stat info {};
-    if (!QDir::isAbsolutePath(privateStageRoot) || root.contains('\0') || lstat(root.constData(), &info) != 0
+    if (!privateStageRoot.startsWith(QLatin1Char('/')) || root.contains('\0') || ::lstat(root.constData(), &info) != 0
         || !S_ISDIR(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 0077))
         return refuse(CoreErrorCode::UnsafePath, "Rating stages require an owned private directory");
-    auto directory = std::make_unique<QTemporaryDir>(QDir(privateStageRoot).filePath(QStringLiteral("rating-XXXXXX")));
-    if (!directory->isValid()) return refuse(CoreErrorCode::Storage, "Cannot create a rating stage directory");
-    const auto suffix = QFileInfo(QString::fromStdString(work->claim.path)).suffix();
-    const auto output = directory->filePath(QStringLiteral("audio.") + suffix).toUtf8().toStdString();
+    std::string stagePattern(root.constData(), static_cast<std::size_t>(root.size()));
+    if (!stagePattern.ends_with('/')) {
+        stagePattern.push_back('/');
+    }
+    stagePattern += "rating-XXXXXX";
+    if (::mkdtemp(stagePattern.data()) == nullptr) {
+        return refuse(CoreErrorCode::Storage, "Cannot create a rating stage directory");
+    }
+    auto directory = std::make_unique<CoreRatingStage::StagingDirectory>(
+        std::filesystem::path(stagePattern));
+    const std::string claimFileName = std::filesystem::path(work->claim.path).filename().string();
+    const std::size_t dot = claimFileName.rfind('.');
+    const std::string suffix = (dot != std::string::npos) ? claimFileName.substr(dot + 1) : std::string{};
+    const std::string output = (directory->path / ("audio." + suffix)).string();
     FileRatingEdit edit = ClearFileRating{};
     if (work->claim.correction) edit = RestoreFileRating{*work->claim.correction};
     else if (work->claim.score) edit = SetFileRating{static_cast<int>(*work->claim.score)};

@@ -2,15 +2,15 @@
 #include "db/SqlUtil.h"
 #include "core/FileIdentity.h"
 #include "core/ThreadGuard.h"
+#include "native/Crypto.h"
 #include "scanner/DirectoryExclusion.h"
 
-#include <QCryptographicHash>
-#include <QFile>
-#include <QFileInfo>
 #include <QHash>
 #include <QUuid>
 
+#include <filesystem>
 #include <limits>
+#include <string>
 #include <sys/stat.h>
 
 namespace {
@@ -36,12 +36,12 @@ bool validRevisionToken(const QString &token)
 QString fileIdentitySuffix(const QString &path)
 {
     if (path.isEmpty()) return {};
-    const QByteArray encoded = QFile::encodeName(path);
+    const std::string encoded = SqlUtil::toUtf8(path);
     struct stat st{};
-    if (::stat(encoded.constData(), &st) != 0) return {};
+    if (::stat(encoded.c_str(), &st) != 0) return {};
     const auto dev = static_cast<std::uint64_t>(st.st_dev);
     const auto fsid = muzaiten::fs_identity::isAnonymousDevice(dev)
-        ? muzaiten::fs_identity::filesystemIdForPath(encoded.constData())
+        ? muzaiten::fs_identity::filesystemIdForPath(encoded.c_str())
         : 0;
     const auto volume = muzaiten::fs_identity::stableVolumeToken(dev, fsid);
     return QStringLiteral(":%1:%2")
@@ -225,15 +225,19 @@ Database::SearchContentState Database::searchContentState(bool mpdOnly) const
     if (!mpdOnly) {
         const std::string excludedKey =
             muzaiten::scanner::DirectoryExclusionMatcher::canonicalKey(effectiveExcludedDirectories());
-        QByteArray tokenInput = state.revisionToken.toUtf8();
-        tokenInput.append('|');
-        tokenInput.append(excludedKey.data(), static_cast<qsizetype>(excludedKey.size()));
-        state.revisionToken = QString::fromLatin1(
-            QCryptographicHash::hash(tokenInput, QCryptographicHash::Sha256).toHex().left(32));
+        std::string tokenInput = SqlUtil::toUtf8(state.revisionToken);
+        tokenInput.push_back('|');
+        tokenInput.append(excludedKey);
+        const std::string digestHex = muzaiten::native::sha256Hex(tokenInput);
+        state.revisionToken = QString::fromLatin1(digestHex.data(), 32);
     }
-    const QFileInfo file(SqlUtil::fromUtf8(m_db.path().string()));
-    state.databasePath = file.canonicalFilePath();
-    if (state.databasePath.isEmpty()) state.databasePath = file.absoluteFilePath();
+    std::error_code ec;
+    std::filesystem::path resolved = std::filesystem::canonical(m_db.path(), ec);
+    if (ec) {
+        ec.clear();
+        resolved = std::filesystem::absolute(m_db.path(), ec).lexically_normal();
+    }
+    state.databasePath = SqlUtil::fromUtf8((ec ? m_db.path() : resolved).string());
     state.databaseId = SqlUtil::columnString(*stmt, 0) + fileIdentitySuffix(state.databasePath);
     return state;
 }

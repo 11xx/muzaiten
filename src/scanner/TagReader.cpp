@@ -10,8 +10,6 @@
 #include "scanner/TagRating.h"
 #include "scanner/FileRatingContainer.h"
 
-#include <QFile>
-#include <QFileInfo>
 #include <QStringList>
 
 #include <algorithm>
@@ -19,7 +17,10 @@
 #include <cerrno>
 #include <cstdint>
 #include <fcntl.h>
+#include <filesystem>
 #include <limits>
+#include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -149,7 +150,8 @@ void applyProperties(Track &track, const TagLib::PropertyMap &properties)
     track.musicBrainz.workId = firstProperty(properties, {QStringLiteral("MUSICBRAINZ_WORKID")});
 
     if (track.title.isEmpty()) {
-        track.title = QFileInfo(track.filename).completeBaseName();
+        const qsizetype dot = track.filename.lastIndexOf(QLatin1Char('.'));
+        track.title = dot >= 0 ? track.filename.left(dot) : track.filename;
     }
     if (track.albumTitle.isEmpty()) {
         track.albumTitle = QStringLiteral("[unknown album]");
@@ -448,7 +450,13 @@ std::optional<ScanReadWitness> TagReader::readObserved(const std::string &native
     }
     if (before != selected) return {};
 
-    const QString suffix = QFileInfo(path).suffix().toLower();
+    const std::string pathFileName = std::filesystem::path(nativePath).filename().string();
+    const std::size_t suffixDot = pathFileName.rfind('.');
+    const QString suffix = (suffixDot != std::string::npos)
+        ? QString::fromUtf8(pathFileName.data() + suffixDot + 1,
+                            static_cast<qsizetype>(pathFileName.size() - suffixDot - 1))
+              .toLower()
+        : QString();
     if (suffix == QLatin1String("flac")) {
         int probeIoErr = 0;
         if (!hasBoundedFlacMarker(fd, before->signature.size, probeIoErr)) {
@@ -486,7 +494,7 @@ std::optional<ScanReadWitness> TagReader::readObserved(const std::string &native
     if (!track.scanError.isEmpty()) return {};
     using ProbeResult = muzaiten::domain::RatingPublicationProof::AudioFrameProbeResult;
     const auto probe = muzaiten::domain::RatingPublicationProof::probeDecodableAudioFrame(
-        fd, QFileInfo(path).fileName().toUtf8().constData());
+        fd, pathFileName.c_str());
     if (probe != ProbeResult::Decodable) {
         if (probe == ProbeResult::Inconclusive) {
             if (inconclusive) *inconclusive = true;
@@ -497,9 +505,10 @@ std::optional<ScanReadWitness> TagReader::readObserved(const std::string &native
         return {};
     }
 
+    using muzaiten::scanner::detail::RawFdReader;
     using muzaiten::scanner::detail::readRatingContainer;
-    QFile media;
-    if (media.open(fd, QIODevice::ReadOnly, QFileDevice::DontCloseHandle) && media.seek(0)) {
+    RawFdReader media(fd);
+    if (media.isValid() && media.seek(0)) {
         if (const auto header = readRatingContainer(media, suffix, false)) {
             const auto compatible = [&](const QString &key, const std::optional<QStringList> &raw) {
                 const auto mapped = metadata.tags.value(key);
@@ -535,21 +544,42 @@ std::optional<ScanReadWitness> TagReader::readObserved(const std::string &native
 Track TagReader::readStream(const QString &path, TagLib::IOStream &stream, MetadataBlob::FullMetadata *fullMetadata,
     const ScanFileSignature *signature) const
 {
-    QFileInfo info(path);
+    const QByteArray pathUtf8 = path.toUtf8();
+    const std::filesystem::path rawPath(
+        std::string(pathUtf8.constData(), static_cast<std::size_t>(pathUtf8.size())));
+    std::error_code absEc;
+    const std::filesystem::path absPath = std::filesystem::absolute(rawPath, absEc);
+    const std::filesystem::path &effectivePath = absEc ? rawPath : absPath;
+    const std::string absStr = effectivePath.string();
+    const std::string parentStr = effectivePath.parent_path().string();
+    const std::string fileNameStr = effectivePath.filename().string();
 
     Track track;
-    track.path = info.absoluteFilePath();
-    track.parentDir = info.absolutePath();
-    track.filename = info.fileName();
-    track.fileSize = signature ? signature->size : info.size();
-    track.fileMtime = signature ? signature->mtimeSeconds : info.lastModified().toSecsSinceEpoch();
+    track.path = QString::fromUtf8(absStr.data(), static_cast<qsizetype>(absStr.size()));
+    track.parentDir = QString::fromUtf8(parentStr.data(), static_cast<qsizetype>(parentStr.size()));
+    track.filename = QString::fromUtf8(fileNameStr.data(), static_cast<qsizetype>(fileNameStr.size()));
+    if (signature) {
+        track.fileSize = signature->size;
+        track.fileMtime = signature->mtimeSeconds;
+    } else {
+        struct stat st{};
+        if (::stat(absStr.c_str(), &st) == 0) {
+            track.fileSize = static_cast<qint64>(st.st_size);
+            track.fileMtime = static_cast<qint64>(st.st_mtim.tv_sec);
+        }
+    }
     TagLib::FileRef file(&stream, /*readAudioProperties=*/true);
     if (file.isNull()) {
         track.scanError = QStringLiteral("TagLib could not open file");
         return track;
     }
 
-    const QString suffix = info.suffix().toLower();
+    const std::size_t dot = fileNameStr.rfind('.');
+    const QString suffix = (dot != std::string::npos)
+        ? QString::fromUtf8(fileNameStr.data() + dot + 1,
+                            static_cast<qsizetype>(fileNameStr.size() - dot - 1))
+              .toLower()
+        : QString();
     const TagLib::AudioProperties *audio = file.audioProperties();
     const TagLib::Tag *tagSource = file.tag();
     TagLib::File *propertySource = file.file();

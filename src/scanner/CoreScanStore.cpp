@@ -6,7 +6,6 @@
 #include "scanner/ScanPipeline.h"
 #include "domain/binding/FileContentProof.h"
 
-#include <QDir>
 #include <QTimer>
 #include <QUuid>
 

@@ -2,15 +2,20 @@
 #include "db/SettingsMirror.h"
 #include "core/ThreadGuard.h"
 #include "db/SqlUtil.h"
+#include "native/Fs.h"
 
-#include <QDir>
-#include <QFileInfo>
 #include <QHash>
+
+#include <filesystem>
 
 SettingsStore::SettingsStore(const QString &path)
 {
     MUZAITEN_ASSERT_NOT_GUI("SettingsStore::open");
-    QDir().mkpath(QFileInfo(path).absolutePath());
+    std::error_code ec;
+    const std::filesystem::path parent = std::filesystem::absolute(SqlUtil::fsPath(path), ec).parent_path();
+    if (!parent.empty()) {
+        (void)muzaiten::native::ensureDir(parent);
+    }
 
     muzaiten::native::SqliteOpenOptions opts;
     opts.readOnly = false;

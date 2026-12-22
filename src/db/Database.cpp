@@ -13,8 +13,8 @@
 #include "search/SearchRecord.h"
 #include "search/fold/Fold.h"
 
-#include <QDir>
-#include <QFileInfo>
+#include "native/Fs.h"
+
 #include <QHash>
 #include <QScopeGuard>
 #include <QStringList>
@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
 #include <unordered_map>
 
 namespace {
@@ -119,13 +120,45 @@ QString trackFlagColumn(Database::TrackFlag flag)
     return {};
 }
 
+QString normalizeCleanPath(const std::filesystem::path &path)
+{
+    std::string normalized = path.lexically_normal().string();
+    while (normalized.size() > 2 && normalized.ends_with("/.")) {
+        normalized.resize(normalized.size() - 2);
+    }
+    if (normalized == "/.") {
+        normalized = "/";
+    }
+    while (normalized.size() > 1 && normalized.ends_with('/')) {
+        normalized.pop_back();
+    }
+    return SqlUtil::fromUtf8(normalized);
+}
+
+QString cleanPathString(const QString &path)
+{
+    if (path.isEmpty()) {
+        return {};
+    }
+    return normalizeCleanPath(SqlUtil::fsPath(path));
+}
+
+QString absoluteParentDir(const QString &path)
+{
+    std::error_code ec;
+    const std::filesystem::path abs = std::filesystem::absolute(SqlUtil::fsPath(path), ec);
+    const std::filesystem::path parent = (ec ? SqlUtil::fsPath(path) : abs).parent_path();
+    return normalizeCleanPath(parent);
+}
+
 QString cleanRootPath(const QString &path)
 {
-    const QString cleaned = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
-    if (cleaned.size() > 1 && cleaned.endsWith(QLatin1Char('/'))) {
-        return cleaned.left(cleaned.size() - 1);
+    if (path.isEmpty()) {
+        return {};
     }
-    return cleaned;
+    std::error_code ec;
+    const std::filesystem::path abs = std::filesystem::absolute(SqlUtil::fsPath(path), ec);
+    return normalizeCleanPath(ec ? SqlUtil::fsPath(path) : abs);
 }
 
 bool hasScanRoots(const SqliteDb &database)
@@ -406,8 +439,12 @@ Database::~Database()
 bool Database::open(const QString &path)
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::open");
-    QFileInfo info(path);
-    QDir().mkpath(info.absolutePath());
+    const std::filesystem::path dbFsPath = SqlUtil::fsPath(path);
+    std::error_code ec;
+    const std::filesystem::path parent = std::filesystem::absolute(dbFsPath, ec).parent_path();
+    if (!parent.empty()) {
+        (void)muzaiten::native::ensureDir(parent);
+    }
 
     m_db.close();
     SqliteOpenOptions opts;
@@ -455,7 +492,8 @@ bool Database::open(const QString &path)
 bool Database::openReadOnly(const QString &path)
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::openReadOnly");
-    if (!QFileInfo(path).isFile()) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(SqlUtil::fsPath(path), ec) || ec) {
         m_lastError = QStringLiteral("Library database not found");
         return false;
     }
@@ -1135,7 +1173,9 @@ Database::WalCheckpoint Database::checkpointWalPassive()
     result.frameBytes = pageSize + 24;
     if (result.logFrames < 0) {
         // The WAL file holds a 32-byte header and then whole frames.
-        const qint64 walBytes = QFileInfo(SqlUtil::fromUtf8(m_db.path().string()) + QStringLiteral("-wal")).size();
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(std::filesystem::path(m_db.path().string() + "-wal"), ec);
+        const qint64 walBytes = ec ? 0 : static_cast<qint64>(sz);
         result.logFrames = std::max<qint64>(0, walBytes - 32) / result.frameBytes;
         result.checkpointedFrames = 0;
     }
@@ -2858,13 +2898,17 @@ bool Database::saveScanRoot(const ScanRoot &root)
         return false;
     }
 
-    const QFileInfo info(path);
-    if (!info.exists() || !info.isDir() || info.isSymLink()) {
+    const std::filesystem::path rootFsPath = SqlUtil::fsPath(path);
+    std::error_code ec;
+    const std::filesystem::file_status st = std::filesystem::symlink_status(rootFsPath, ec);
+    if (ec || !std::filesystem::exists(st) || !std::filesystem::is_directory(st)
+        || std::filesystem::is_symlink(st)) {
         m_lastError = QStringLiteral("Source directory must be an existing non-symlink directory");
         return false;
     }
 
-    const QString fallbackName = info.fileName().isEmpty() ? path : info.fileName();
+    const QString leafName = SqlUtil::fromUtf8(rootFsPath.filename().string());
+    const QString fallbackName = leafName.isEmpty() ? path : leafName;
     const QString name = root.name.trimmed().isEmpty() ? fallbackName : root.name.trimmed();
     if (root.id > 0) {
         auto query = SqlUtil::prepare(
@@ -3460,17 +3504,19 @@ QVector<Album> Database::mpdAlbumsForArtist(const QString &albumArtist, const QS
         album.effectiveRating0To100 = Rating::unset;
         const QString repUri = SqlUtil::columnString(*query, 3);
         if (!repUri.isEmpty() && !musicDirectory.trimmed().isEmpty()) {
-            const QString cleanMusicDir = QDir::cleanPath(musicDirectory);
-            const QString resolvedPath = QDir::isAbsolutePath(repUri)
-                ? QDir::cleanPath(repUri)
-                : QDir::cleanPath(QDir(cleanMusicDir).filePath(repUri));
-            const bool withinMusicDir = QDir::isAbsolutePath(repUri)
+            const QString cleanMusicDir = cleanPathString(musicDirectory);
+            const std::filesystem::path repFsPath = SqlUtil::fsPath(repUri);
+            const bool repIsAbs = repFsPath.is_absolute();
+            const QString resolvedPath = repIsAbs
+                ? normalizeCleanPath(repFsPath)
+                : normalizeCleanPath(SqlUtil::fsPath(cleanMusicDir) / repFsPath);
+            const bool withinMusicDir = repIsAbs
                 || resolvedPath == cleanMusicDir
                 || (cleanMusicDir == QLatin1String("/")
                         ? resolvedPath.startsWith(QLatin1Char('/'))
                         : resolvedPath.startsWith(cleanMusicDir + QLatin1Char('/')));
             if (withinMusicDir) {
-                album.representativeDir = QFileInfo(resolvedPath).absolutePath();
+                album.representativeDir = absoluteParentDir(resolvedPath);
             }
         }
         albums.push_back(album);
@@ -3693,11 +3739,12 @@ QVector<Track> Database::mpdTracksForArtist(const QString &albumArtist, const QS
     while (SqlUtil::step(*query)) {
         Track track;
         const QString uri = SqlUtil::columnString(*query, 0);
-        if (QDir::isAbsolutePath(uri)) {
-            track.path = QDir::cleanPath(uri);
+        const std::filesystem::path uriFsPath = SqlUtil::fsPath(uri);
+        if (uriFsPath.is_absolute()) {
+            track.path = normalizeCleanPath(uriFsPath);
         } else {
-            const QString cleanMusicDir = QDir::cleanPath(musicDirectory);
-            const QString resolved = QDir::cleanPath(QDir(cleanMusicDir).filePath(uri));
+            const QString cleanMusicDir = cleanPathString(musicDirectory);
+            const QString resolved = normalizeCleanPath(SqlUtil::fsPath(cleanMusicDir) / uriFsPath);
             const bool withinMusicDir = !cleanMusicDir.isEmpty()
                 && (resolved == cleanMusicDir
                     || (cleanMusicDir == QLatin1String("/")
@@ -3708,8 +3755,8 @@ QVector<Track> Database::mpdTracksForArtist(const QString &albumArtist, const QS
             }
             track.path = resolved;
         }
-        track.parentDir = QFileInfo(track.path).absolutePath();
-        track.filename = QFileInfo(track.path).fileName();
+        track.parentDir = absoluteParentDir(track.path);
+        track.filename = SqlUtil::fromUtf8(SqlUtil::fsPath(track.path).filename().string());
         track.title = SqlUtil::columnString(*query, 1);
         track.artistName = SqlUtil::columnString(*query, 2);
         track.albumArtistName = SqlUtil::columnString(*query, 3);

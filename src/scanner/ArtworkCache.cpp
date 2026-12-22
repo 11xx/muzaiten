@@ -2,20 +2,15 @@
 
 #include "db/SqlUtil.h"
 #include "extensions/ExtensionArtwork.h"
+#include "native/Crypto.h"
+#include "native/Fs.h"
 #include "scanner/ArtworkCodec.h"
 #include "scanner/ArtworkSizing.h"
 
 #include <QByteArrayView>
-#include <QCryptographicHash>
-#include <QDateTime>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
 #include <QMetaType>
-#include <QRegularExpression>
 #include <QSet>
 #include <QSize>
-#include <QStorageInfo>
 #include <QThread>
 #include <QTimer>
 
@@ -25,11 +20,16 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <fcntl.h>
+#include <filesystem>
 #include <limits>
+#include <string>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -55,31 +55,59 @@ FileIdentity identity(const struct stat &file)
     return {quint64(file.st_dev), quint64(file.st_ino)};
 }
 
+std::string cleanNativePath(const std::filesystem::path &path)
+{
+    std::string normalized = path.lexically_normal().string();
+    while (normalized.size() > 2 && normalized.ends_with("/.")) {
+        normalized.resize(normalized.size() - 2);
+    }
+    if (normalized == "/.") {
+        normalized = "/";
+    }
+    while (normalized.size() > 1 && normalized.ends_with('/')) {
+        normalized.pop_back();
+    }
+    return normalized;
+}
+
+qint64 fileSizeOrZero(const std::filesystem::path &path)
+{
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(path, ec);
+    return ec ? 0 : static_cast<qint64>(sz);
+}
+
 std::optional<FileIdentity> cacheFileIdentity(const QString &path)
 {
     struct stat file{};
-    if (::lstat(QFile::encodeName(path).constData(), &file) == 0 && S_ISREG(file.st_mode)) return identity(file);
+    if (::lstat(SqlUtil::toUtf8(path).c_str(), &file) == 0 && S_ISREG(file.st_mode)) return identity(file);
     return {};
 }
 
 bool privateCache(const QString &path, const std::optional<FileIdentity> &openedFile)
 {
-    if (!openedFile || !QDir::isAbsolutePath(path) || QDir::cleanPath(path) != path) return false;
-    const QFileInfo file(path);
-    const QDir directory = file.absoluteDir();
-    if (directory.canonicalPath() != directory.absolutePath()) return false;
+    if (!openedFile) return false;
+    const std::string raw = SqlUtil::toUtf8(path);
+    const std::filesystem::path fsPath(raw);
+    if (!fsPath.is_absolute() || cleanNativePath(fsPath) != raw) return false;
+    const std::filesystem::path directory = fsPath.parent_path();
+    std::error_code ec;
+    const std::filesystem::path canonicalDir = std::filesystem::canonical(directory, ec);
+    if (ec || cleanNativePath(canonicalDir) != cleanNativePath(directory)) return false;
     struct stat info{};
-    if (::lstat(QFile::encodeName(directory.absolutePath()).constData(), &info) != 0
+    const std::string dirStr = directory.string();
+    if (::lstat(dirStr.c_str(), &info) != 0
         || !S_ISDIR(info.st_mode) || info.st_uid != ::geteuid() || (info.st_mode & 0022)) return false;
     const bool privateDirectory = !(info.st_mode & 0077);
-    for (const auto &suffix : {QString(), QStringLiteral("-wal"), QStringLiteral("-shm"), QStringLiteral("-journal")}) {
-        if (::lstat(QFile::encodeName(path + suffix).constData(), &info) != 0) {
-            if (!suffix.isEmpty() && errno == ENOENT) continue;
+    for (const char *suffix : {"", "-wal", "-shm", "-journal"}) {
+        const std::string candidate = raw + suffix;
+        if (::lstat(candidate.c_str(), &info) != 0) {
+            if (*suffix != '\0' && errno == ENOENT) continue;
             return false;
         }
         if (!S_ISREG(info.st_mode) || info.st_uid != ::geteuid() || info.st_nlink != 1
             || (info.st_mode & (privateDirectory ? 0022 : 0077))) return false;
-        if (suffix.isEmpty() && identity(info) != *openedFile) return false;
+        if (*suffix == '\0' && identity(info) != *openedFile) return false;
     }
     return true;
 }
@@ -104,24 +132,79 @@ QStringList folderArtCandidates()
 
 QString normalizedArtName(QString text)
 {
-    text = QFileInfo(text).completeBaseName().toLower();
-    static const QRegularExpression bracketed(QStringLiteral("[\\[(][^\\])]*[\\])]"));
-    text.remove(bracketed);
-    static const QRegularExpression separators(QStringLiteral("[^\\p{L}\\p{N}]+"));
-    text.replace(separators, QStringLiteral(" "));
-    static const QRegularExpression whitespace(QStringLiteral("\\s{2,}"));
-    text.replace(whitespace, QStringLiteral(" "));
-    return text.trimmed();
+    const qsizetype slash = text.lastIndexOf(QLatin1Char('/'));
+    if (slash >= 0) {
+        text = text.mid(slash + 1);
+    }
+    const qsizetype dot = text.lastIndexOf(QLatin1Char('.'));
+    if (dot >= 0) {
+        text.truncate(dot);
+    }
+    text = text.toLower();
+
+    // Strip bracketed/parenthesized segments: [\[ (][^\])]*[\])]
+    qsizetype offset = 0;
+    while (offset < text.size()) {
+        qsizetype open = -1;
+        for (qsizetype i = offset; i < text.size(); ++i) {
+            const QChar c = text.at(i);
+            if (c == QLatin1Char('[') || c == QLatin1Char('(')) {
+                open = i;
+                break;
+            }
+        }
+        if (open < 0) break;
+        qsizetype close = -1;
+        for (qsizetype i = open + 1; i < text.size(); ++i) {
+            const QChar c = text.at(i);
+            if (c == QLatin1Char(']') || c == QLatin1Char(')')) {
+                close = i;
+                break;
+            }
+        }
+        if (close < 0) break;
+        text.remove(open, close - open + 1);
+        offset = open;
+    }
+
+    // Replace non-alphanumeric runs with a single space and trim.
+    QString out;
+    out.reserve(text.size());
+    bool lastWasSpace = true;
+    for (const QChar c : text) {
+        if (c.isLetterOrNumber()) {
+            out.append(c);
+            lastWasSpace = false;
+        } else if (!lastWasSpace) {
+            out.append(QLatin1Char(' '));
+            lastWasSpace = true;
+        }
+    }
+    return out.trimmed();
 }
 
-bool isSupportedImageFile(const QFileInfo &info)
+bool isSupportedImageFile(const std::filesystem::path &path)
 {
-    return info.isFile() && info.isReadable() && ArtworkCodec::supportedImageExtensions().contains(info.suffix().toLower());
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec) {
+        return false;
+    }
+    if (::access(path.c_str(), R_OK) != 0) {
+        return false;
+    }
+    const std::string name = path.filename().string();
+    const std::size_t dot = name.rfind('.');
+    if (dot == std::string::npos) {
+        return false;
+    }
+    const QString ext = QString::fromUtf8(
+        name.data() + dot + 1, static_cast<qsizetype>(name.size() - dot - 1)).toLower();
+    return ArtworkCodec::supportedImageExtensions().contains(ext);
 }
 
-int artCandidateScore(const QFileInfo &info, const QString &albumHint)
+int artCandidateScore(const QString &fileName, const QString &albumHint)
 {
-    const QString name = normalizedArtName(info.fileName());
+    const QString name = normalizedArtName(fileName);
     if (name.isEmpty()) {
         return 0;
     }
@@ -147,30 +230,52 @@ int artCandidateScore(const QFileInfo &info, const QString &albumHint)
     return score;
 }
 
-QString bestImageInDirectory(const QDir &dir, const QString &albumHint)
+QString bestImageInDirectory(const std::filesystem::path &dir, const QString &albumHint)
 {
-    QFileInfo best;
+    std::error_code ec;
+    std::vector<std::filesystem::path> entries;
+    for (std::filesystem::directory_iterator it(dir, std::filesystem::directory_options::skip_permission_denied, ec),
+         end;
+         !ec && it != end; it.increment(ec)) {
+        entries.push_back(it->path());
+    }
+    std::sort(entries.begin(), entries.end(), [](const auto &a, const auto &b) {
+        return a.filename().string() < b.filename().string();
+    });
+
+    std::filesystem::path bestPath;
+    QString bestFileName;
     int bestScore = 0;
-    const QFileInfoList entries = dir.entryInfoList(QDir::Files | QDir::Readable | QDir::NoDotAndDotDot, QDir::Name);
-    for (const QFileInfo &entry : entries) {
+    for (const auto &entry : entries) {
         if (!isSupportedImageFile(entry)) {
             continue;
         }
-        const int score = artCandidateScore(entry, albumHint);
-        if (score > bestScore || (score == bestScore && best.isFile() && entry.fileName() < best.fileName())) {
-            best = entry;
+        const QString fileName = SqlUtil::fromUtf8(entry.filename().string());
+        const int score = artCandidateScore(fileName, albumHint);
+        if (score > bestScore || (score == bestScore && !bestPath.empty() && fileName < bestFileName)) {
+            bestPath = entry;
+            bestFileName = fileName;
             bestScore = score;
         }
     }
-    return bestScore > 0 ? best.absoluteFilePath() : QString();
+    if (bestScore <= 0) {
+        return {};
+    }
+    const std::filesystem::path abs = std::filesystem::absolute(bestPath, ec);
+    return SqlUtil::fromUtf8((ec ? bestPath : abs).string());
 }
 
-bool isLikelyArtDirectory(const QFileInfo &info)
+bool isLikelyArtDirectory(const std::filesystem::path &path)
 {
-    if (!info.isDir() || !info.isReadable() || info.isSymLink()) {
+    std::error_code ec;
+    const std::filesystem::file_status st = std::filesystem::symlink_status(path, ec);
+    if (ec || std::filesystem::is_symlink(st) || !std::filesystem::is_directory(st)) {
         return false;
     }
-    const QString name = normalizedArtName(info.fileName());
+    if (::access(path.c_str(), R_OK) != 0) {
+        return false;
+    }
+    const QString name = normalizedArtName(SqlUtil::fromUtf8(path.filename().string()));
     return name == QStringLiteral("cover") || name == QStringLiteral("covers")
         || name == QStringLiteral("art") || name == QStringLiteral("artwork")
         || name == QStringLiteral("scan") || name == QStringLiteral("scans")
@@ -184,24 +289,36 @@ QString folderArtPath(const QString &directory)
     if (directory.isEmpty()) {
         return {};
     }
-    const QDir dir(directory);
+    const std::filesystem::path dirFs(SqlUtil::toUtf8(directory));
+    std::error_code ec;
     for (const QString &name : folderArtCandidates()) {
-        const QFileInfo candidate(dir.filePath(name));
-        if (candidate.isFile() && candidate.isReadable()) {
-            return candidate.absoluteFilePath();
+        const std::filesystem::path candidate = dirFs / SqlUtil::toUtf8(name);
+        if (std::filesystem::is_regular_file(candidate, ec) && !ec
+            && ::access(candidate.c_str(), R_OK) == 0) {
+            const std::filesystem::path abs = std::filesystem::absolute(candidate, ec);
+            return SqlUtil::fromUtf8((ec ? candidate : abs).string());
         }
     }
-    const QString albumHint = normalizedArtName(dir.dirName());
-    const QString direct = bestImageInDirectory(dir, albumHint);
+    const std::filesystem::path cleanDir(cleanNativePath(dirFs));
+    const QString albumHint = normalizedArtName(SqlUtil::fromUtf8(cleanDir.filename().string()));
+    const QString direct = bestImageInDirectory(dirFs, albumHint);
     if (!direct.isEmpty()) {
         return direct;
     }
-    const QFileInfoList subdirs = dir.entryInfoList(QDir::Dirs | QDir::Readable | QDir::NoDotAndDotDot, QDir::Name);
-    for (const QFileInfo &subdir : subdirs) {
+    std::vector<std::filesystem::path> subdirs;
+    for (std::filesystem::directory_iterator it(dirFs, std::filesystem::directory_options::skip_permission_denied, ec),
+         end;
+         !ec && it != end; it.increment(ec)) {
+        subdirs.push_back(it->path());
+    }
+    std::sort(subdirs.begin(), subdirs.end(), [](const auto &a, const auto &b) {
+        return a.filename().string() < b.filename().string();
+    });
+    for (const auto &subdir : subdirs) {
         if (!isLikelyArtDirectory(subdir)) {
             continue;
         }
-        const QString nested = bestImageInDirectory(QDir(subdir.absoluteFilePath()), albumHint);
+        const QString nested = bestImageInDirectory(subdir, albumHint);
         if (!nested.isEmpty()) {
             return nested;
         }
@@ -211,14 +328,26 @@ QString folderArtPath(const QString &directory)
 
 QString cacheKeyFor(const QString &path, char kind, int artSize)
 {
-    const QFileInfo info(path);
-    QCryptographicHash hash(QCryptographicHash::Sha256);
-    hash.addData(info.absoluteFilePath().toUtf8());
-    hash.addData(QByteArray::number(info.lastModified().toSecsSinceEpoch()));
-    hash.addData(QByteArray::number(info.size()));
-    hash.addData(QByteArray(1, kind));
-    hash.addData(QByteArray::number(artSize)); // size is part of the identity
-    return QString::fromLatin1(hash.result().toHex());
+    const std::filesystem::path raw(SqlUtil::toUtf8(path));
+    std::error_code ec;
+    const std::filesystem::path abs = std::filesystem::absolute(raw, ec);
+    const std::string absStr = (ec ? raw : abs).lexically_normal().string();
+    struct stat st{};
+    qint64 mtimeSecs = 0;
+    qint64 fileSize = 0;
+    if (::stat(absStr.c_str(), &st) == 0) {
+        mtimeSecs = static_cast<qint64>(st.st_mtim.tv_sec);
+        fileSize = static_cast<qint64>(st.st_size);
+    }
+    std::string input;
+    input.reserve(absStr.size() + 48);
+    input.append(absStr);
+    input.append(std::to_string(mtimeSecs));
+    input.append(std::to_string(fileSize));
+    input.push_back(kind);
+    input.append(std::to_string(artSize)); // size is part of the identity
+    const std::string hex = muzaiten::native::sha256Hex(input);
+    return QString::fromLatin1(hex.data(), static_cast<qsizetype>(hex.size()));
 }
 
 ArtworkImage embeddedArt(const QString &filePath, int maxDim)
@@ -471,15 +600,19 @@ void ArtworkCacheWorker::initialize()
 {
     if (m_stopping.load()) return;
     if (m_dbPath.isEmpty()) return;
-    QFileInfo info(m_dbPath);
-    QDir().mkpath(info.absolutePath());
+    const std::filesystem::path dbFsPath = SqlUtil::fsPath(m_dbPath);
+    std::error_code dirEc;
+    const std::filesystem::path parentDir = std::filesystem::absolute(dbFsPath, dirEc).parent_path();
+    if (!parentDir.empty()) {
+        (void)muzaiten::native::ensureDir(parentDir);
+    }
 
     QString openError;
     const auto openCache = [&] {
         m_dataVersion.reset();
         m_db.close();
         // SQLite creates its sidecars with the main file's permissions.
-        const int created = ::open(QFile::encodeName(m_dbPath).constData(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        const int created = ::open(dbFsPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         if (created >= 0) ::close(created);
         const auto beforeOpen = cacheFileIdentity(m_dbPath);
         muzaiten::native::SqliteOpenOptions opts;
@@ -544,10 +677,12 @@ void ArtworkCacheWorker::initialize()
     if (pageCount > 0 && (version == 0 || vacuumMode != 2)) {
         m_db.close();
         m_dataVersion.reset();
-        for (const QString &suffix : {QString(), QStringLiteral("-wal"), QStringLiteral("-shm"), QStringLiteral("-journal")}) {
-            QFile::remove(m_dbPath + suffix);
+        for (const char *suffix : {"", "-wal", "-shm", "-journal"}) {
+            std::error_code rmEc;
+            std::filesystem::remove(std::filesystem::path(dbFsPath.string() + suffix), rmEc);
         }
-        if (QFileInfo::exists(m_dbPath) || !openCache()) {
+        std::error_code existsEc;
+        if (std::filesystem::exists(dbFsPath, existsEc) || !openCache()) {
             disablePersistence(QStringLiteral("Cannot replace legacy artwork cache"));
             return;
         }
@@ -657,10 +792,18 @@ void ArtworkCacheWorker::applyBudget()
 {
     if (!m_inputsKnown) return;
     constexpr qint64 kFreeSpaceRefreshMs = 10000;
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const qint64 now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
     if (m_freeBytes < 0 || now - m_freeBytesCheckedMs >= kFreeSpaceRefreshMs) {
-        const QStorageInfo volume(QFileInfo(m_dbPath).absolutePath());
-        m_freeBytes = volume.isValid() ? volume.bytesAvailable() : -1;
+        std::error_code ec;
+        const std::filesystem::path dirPath = std::filesystem::absolute(SqlUtil::fsPath(m_dbPath), ec).parent_path();
+        struct statvfs vfs{};
+        if (!dirPath.empty() && ::statvfs(dirPath.c_str(), &vfs) == 0) {
+            m_freeBytes = static_cast<qint64>(vfs.f_bavail) * static_cast<qint64>(vfs.f_frsize);
+        } else {
+            m_freeBytes = -1;
+        }
         m_freeBytesCheckedMs = now;
     }
     const ArtworkSizing::BudgetInputs budget{
@@ -728,11 +871,12 @@ bool ArtworkCacheWorker::trimBatch()
 
 ArtworkCacheUsage ArtworkCacheWorker::usage() const
 {
+    const std::string dbStr = SqlUtil::toUtf8(m_dbPath);
     return {
         .persistent = m_persistent,
         .covers = m_rows,
         .payloadBytes = m_payloadBytes,
-        .diskBytes = QFileInfo(m_dbPath).size() + QFileInfo(m_dbPath + QStringLiteral("-wal")).size(),
+        .diskBytes = fileSizeOrZero(dbStr) + fileSizeOrZero(dbStr + "-wal"),
         .budgetBytes = m_budgetKnown && m_inputsKnown ? m_limits.payloadBytes : 0,
         .inputs = m_inputs,
         .recommendation = m_recommendation,
@@ -1038,12 +1182,12 @@ void ArtworkCacheWorker::storeExtensionRenditionRgba(const ExtensionArtwork::Cac
 
 bool ArtworkCacheWorker::canWrite() const
 {
-    return m_persistent && m_db.isOpen() && QFileInfo(m_dbPath).size() <= m_limits.fileBytes && !walOverBrake();
+    return m_persistent && m_db.isOpen() && fileSizeOrZero(SqlUtil::fsPath(m_dbPath)) <= m_limits.fileBytes && !walOverBrake();
 }
 
 bool ArtworkCacheWorker::walOverBrake() const
 {
-    return QFileInfo(m_dbPath + QStringLiteral("-wal")).size() >= m_limits.walBytes;
+    return fileSizeOrZero(std::filesystem::path(SqlUtil::toUtf8(m_dbPath) + "-wal")) >= m_limits.walBytes;
 }
 
 bool ArtworkCacheWorker::beginWrite(SqlError *error)
@@ -1452,7 +1596,7 @@ void ArtworkCacheWorker::maintainStorage()
     }
     // Hits and admissions leave their WAL to an idle checkpoint; reclamation,
     // pending free pages and a large WAL are checkpointed at once.
-    const bool walLarge = QFileInfo(m_dbPath + QStringLiteral("-wal")).size() >= m_limits.walBytes / 4;
+    const bool walLarge = fileSizeOrZero(std::filesystem::path(SqlUtil::toUtf8(m_dbPath) + "-wal")) >= m_limits.walBytes / 4;
     if (!reclaim && batch == 0 && !walLarge) {
         if (m_walDirty && m_persistent && m_db.isOpen() && m_checkpointTimer != nullptr) {
             m_checkpointTimer->start(kIdleCheckpointMs);

@@ -3,7 +3,6 @@
 #include "native/SqliteDb.h"
 
 #include <QCoreApplication>
-#include <QFileInfo>
 #include <QMetaObject>
 #include <QMutex>
 #include <QMutexLocker>
@@ -12,6 +11,7 @@
 #include <QThread>
 #include <QTimer>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <utility>
 
@@ -288,9 +288,14 @@ public:
 std::shared_ptr<SettingsMirror> SettingsMirror::acquire(const QString &path, Table table,
                                                        QHash<QString, QString> initialValues)
 {
-    const QFileInfo file(path);
-    const QString canonical = file.canonicalFilePath();
-    const QString absolute = canonical.isEmpty() ? file.absoluteFilePath() : canonical;
+    const std::filesystem::path rawPath = SqlUtil::fsPath(path);
+    std::error_code ec;
+    std::filesystem::path resolved = std::filesystem::canonical(rawPath, ec);
+    if (ec) {
+        ec.clear();
+        resolved = std::filesystem::absolute(rawPath, ec).lexically_normal();
+    }
+    const QString absolute = SqlUtil::fromUtf8((ec ? rawPath : resolved).string());
     const QString key = absolute + (table == Table::State ? QStringLiteral(":state") : QStringLiteral(":library"));
     QMutexLocker guard(&registryLock);
     if (auto existing = registry.value(key).lock()) {

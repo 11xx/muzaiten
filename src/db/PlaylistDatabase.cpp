@@ -1,16 +1,13 @@
 #include "db/PlaylistDatabase.h"
 #include "core/ThreadGuard.h"
 #include "db/SqlUtil.h"
-
-#include <QDateTime>
-#include <QDir>
-#include <QFileInfo>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonValue>
-#include <QUrl>
+#include "native/Fs.h"
+#include "native/Json.h"
 
 #include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <string>
 #include <utility>
 
 namespace {
@@ -38,7 +35,34 @@ PlaylistItemStatus statusFromString(const QString &value)
 
 qint64 nowSecs()
 {
-    return QDateTime::currentSecsSinceEpoch();
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+std::string sqliteFileUri(const QString &path, std::string_view query)
+{
+    std::error_code ec;
+    std::filesystem::path abs = std::filesystem::absolute(SqlUtil::fsPath(path), ec);
+    const std::string raw = (ec ? SqlUtil::fsPath(path) : abs).lexically_normal().string();
+    std::string encoded = "file://";
+    encoded.reserve(raw.size() + 16 + query.size());
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    for (unsigned char ch : raw) {
+        const bool unreserved = (ch >= 'A' && ch <= 'Z')
+            || (ch >= 'a' && ch <= 'z')
+            || (ch >= '0' && ch <= '9')
+            || ch == '-' || ch == '.' || ch == '_' || ch == '~' || ch == '/';
+        if (unreserved) {
+            encoded.push_back(static_cast<char>(ch));
+        } else {
+            encoded.push_back('%');
+            encoded.push_back(kHex[(ch >> 4) & 0x0F]);
+            encoded.push_back(kHex[ch & 0x0F]);
+        }
+    }
+    encoded.append(query);
+    return encoded;
 }
 
 // candidates column <-> QStringList. Stored as a JSON array of paths.
@@ -47,8 +71,11 @@ QString candidatesToJson(const QStringList &paths)
     if (paths.isEmpty()) {
         return QString();
     }
-    return QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(paths))
-                                 .toJson(QJsonDocument::Compact));
+    muzaiten::native::Json array = muzaiten::native::Json::array();
+    for (const QString &path : paths) {
+        array.push_back(SqlUtil::toUtf8(path));
+    }
+    return SqlUtil::fromUtf8(muzaiten::native::dumpJson(array));
 }
 
 QStringList candidatesFromJson(const QString &json)
@@ -56,12 +83,17 @@ QStringList candidatesFromJson(const QString &json)
     if (json.isEmpty()) {
         return {};
     }
+    const auto parsed = muzaiten::native::parseJson(SqlUtil::toUtf8(json));
+    if (!parsed || !parsed->is_array()) {
+        return {};
+    }
     QStringList paths;
-    const QJsonArray array = QJsonDocument::fromJson(json.toUtf8()).array();
-    for (const QJsonValue &value : array) {
-        const QString path = value.toString();
-        if (!path.isEmpty()) {
-            paths.append(path);
+    for (const auto &value : *parsed) {
+        if (value.is_string()) {
+            const QString path = SqlUtil::fromUtf8(value.get_ref<const std::string &>());
+            if (!path.isEmpty()) {
+                paths.append(path);
+            }
         }
     }
     return paths;
@@ -82,8 +114,11 @@ PlaylistDatabase::~PlaylistDatabase()
 bool PlaylistDatabase::open(const QString &path)
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::open");
-    QFileInfo info(path);
-    QDir().mkpath(info.absolutePath());
+    std::error_code ec;
+    const std::filesystem::path parent = std::filesystem::absolute(SqlUtil::fsPath(path), ec).parent_path();
+    if (!parent.empty()) {
+        (void)muzaiten::native::ensureDir(parent);
+    }
 
     m_db.close();
     muzaiten::native::SqliteOpenOptions opts;
@@ -106,7 +141,11 @@ bool PlaylistDatabase::open(const QString &path)
 bool PlaylistDatabase::openReadOnly(const QString &path)
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::openReadOnly");
-    if (!QFileInfo(path).isFile()) { m_lastError = QStringLiteral("Playlist database not found"); return false; }
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(SqlUtil::fsPath(path), ec) || ec) {
+        m_lastError = QStringLiteral("Playlist database not found");
+        return false;
+    }
     m_db.close();
     muzaiten::native::SqliteOpenOptions opts;
     opts.readOnly = true;
@@ -143,8 +182,8 @@ bool PlaylistDatabase::openForScan(const QString &path, const QString &libraryPa
     opts.synchronousNormal = false;
     opts.openUri = true;
     opts.busyTimeoutMs = 5000;
-    const QString uri = QUrl::fromLocalFile(path).toString(QUrl::FullyEncoded) + QStringLiteral("?mode=rw");
-    auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(uri), opts);
+    const std::string uri = sqliteFileUri(path, "?mode=rw");
+    auto opened = muzaiten::native::SqliteDb::open(std::filesystem::path(uri), opts);
     if (!opened) {
         m_lastError = SqlUtil::fromUtf8(opened.error());
         return false;
@@ -155,8 +194,8 @@ bool PlaylistDatabase::openForScan(const QString &path, const QString &libraryPa
     }
     auto attach = SqlUtil::prepare(m_db, "ATTACH DATABASE ? AS scan_library;", &m_lastError);
     if (!attach) return false;
-    const QString libUri = QUrl::fromLocalFile(libraryPath).toString(QUrl::FullyEncoded) + QStringLiteral("?mode=ro");
-    SqlUtil::bindText(*attach, 1, libUri);
+    const std::string libUri = sqliteFileUri(libraryPath, "?mode=ro");
+    attach->bind(1, libUri);
     return SqlUtil::execStmt(*attach, &m_lastError);
 }
 

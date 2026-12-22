@@ -1,10 +1,13 @@
 #include "scanner/ArtworkCodec.h"
 
-#include <QFile>
-#include <QFileInfo>
+#include "native/Fs.h"
+
 #include <QLoggingCategory>
 #include <QScopeGuard>
 #include <QtEndian>
+
+#include <filesystem>
+#include <string>
 
 #include <algorithm>
 #include <bit>
@@ -1449,23 +1452,16 @@ ArtworkImage decodeFile(const QString &path, int maxDim)
     if (path.isEmpty()) {
         return {};
     }
-    const QFileInfo info(path);
-    if (!info.isFile() || !info.isReadable()) {
+    const QByteArray pathBytes = path.toUtf8();
+    const std::filesystem::path fsPath(
+        std::string(pathBytes.constData(), static_cast<std::size_t>(pathBytes.size())));
+    const auto bytes = muzaiten::native::readFile(fsPath, static_cast<std::size_t>(kMaxEncodedFileBytes));
+    if (!bytes || bytes->empty()) {
         return {};
     }
-    const qint64 size = info.size();
-    if (size <= 0 || size > kMaxEncodedFileBytes) {
-        return {};
-    }
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) {
-        return {};
-    }
-    const QByteArray bytes = file.read(kMaxEncodedFileBytes + 1);
-    if (bytes.isEmpty() || bytes.size() > kMaxEncodedFileBytes) {
-        return {};
-    }
-    return decodeBytes(bytes, maxDim);
+    return decodeBytes(
+        QByteArrayView(reinterpret_cast<const char *>(bytes->data()), static_cast<qsizetype>(bytes->size())),
+        maxDim);
 }
 
 ArtworkImage squareArt(const ArtworkImage &source, int artSize)

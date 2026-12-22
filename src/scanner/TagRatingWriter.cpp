@@ -4,15 +4,13 @@
 #include "scanner/TagRating.h"
 #include "scanner/TagReader.h"
 
-#include <QFile>
-#include <QFileInfo>
-
 #include <taglib/fileref.h>
 
 #include <array>
 #include <cerrno>
 #include <cstdlib>
 #include <fcntl.h>
+#include <filesystem>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -82,7 +80,7 @@ TagRatingWriteResult TagRatingWriter::writeRating(const QString &path, int ratin
         return result;
     }
 
-    const QByteArray nativeBytes = QFile::encodeName(path);
+    const QByteArray nativeBytes = path.toUtf8();
     const std::string nativePath(nativeBytes.constData(), static_cast<std::size_t>(nativeBytes.size()));
     const int srcFd = ::open(nativePath.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (srcFd < 0) {
@@ -96,15 +94,16 @@ TagRatingWriteResult TagRatingWriter::writeRating(const QString &path, int ratin
         return result;
     }
 
-    const QFileInfo info(path);
-    const QByteArray dirBytes = QFile::encodeName(info.absolutePath());
-    const std::string dirPath(dirBytes.constData(), static_cast<std::size_t>(dirBytes.size()));
-    const QString suffix = info.suffix();
-    const QByteArray extBytes = suffix.isEmpty() ? QByteArray{} : QFile::encodeName(QStringLiteral(".") + suffix);
-    std::string tmpPattern = dirPath + "/.muzaiten-tag-XXXXXX";
-    tmpPattern.append(extBytes.constData(), static_cast<std::size_t>(extBytes.size()));
+    const std::filesystem::path rawFsPath(nativePath);
+    std::error_code absEc;
+    const std::filesystem::path absFsPath = std::filesystem::absolute(rawFsPath, absEc);
+    const std::string dirPath = (absEc ? rawFsPath : absFsPath).parent_path().string();
+    const std::string fileName = rawFsPath.filename().string();
+    const std::size_t dot = fileName.rfind('.');
+    const std::string extStr = (dot != std::string::npos) ? fileName.substr(dot) : std::string{};
+    std::string tmpPattern = dirPath + "/.muzaiten-tag-XXXXXX" + extStr;
 
-    const int tmpFd = ::mkostemps(tmpPattern.data(), static_cast<int>(extBytes.size()), O_CLOEXEC);
+    const int tmpFd = ::mkostemps(tmpPattern.data(), static_cast<int>(extStr.size()), O_CLOEXEC);
     if (tmpFd < 0) {
         ::close(srcFd);
         result.error = QStringLiteral("Could not stage temporary file for rating write");

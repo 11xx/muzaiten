@@ -1,7 +1,13 @@
 #include "playlist/PlaylistParseWorker.h"
 
-#include <QFile>
 #include "core/PlainText.h"
+
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 
@@ -43,34 +49,60 @@ void PlaylistParseWorker::readFile(quint64 generation, const QString &path,
     if (cancelled->load(std::memory_order_relaxed)) {
         return;
     }
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        emit fileRead(generation, {}, {}, file.errorString());
+    const QByteArray pathBytes = path.toUtf8();
+    const std::string pathStr(pathBytes.constData(), static_cast<std::size_t>(pathBytes.size()));
+    const int fd = ::open(pathStr.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        emit fileRead(generation, {}, {}, QString::fromUtf8(std::strerror(errno)));
         return;
     }
-    if (file.size() > maximumBytes) {
+    struct FdGuard {
+        int fd;
+        ~FdGuard() { if (fd >= 0) ::close(fd); }
+    } guard{fd};
+
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        emit fileRead(generation, {}, {}, QString::fromUtf8(std::strerror(errno)));
+        return;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        emit fileRead(generation, {}, {}, QString::fromUtf8(std::strerror(EISDIR)));
+        return;
+    }
+    if (S_ISREG(st.st_mode) && st.st_size > maximumBytes) {
         emit fileRead(generation, {}, {}, limitError());
         return;
     }
+
     QByteArray bytes;
-    while (!file.atEnd()) {
+    char buf[64 * 1024];
+    for (;;) {
         if (cancelled->load(std::memory_order_relaxed)) {
             return;
         }
-        const QByteArray chunk = file.read(64 * 1024);
-        if (file.error() != QFileDevice::NoError) {
-            emit fileRead(generation, {}, {}, file.errorString());
+        const ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            emit fileRead(generation, {}, {}, QString::fromUtf8(std::strerror(errno)));
             return;
         }
-        bytes += chunk;
+        if (n == 0) {
+            break;
+        }
+        bytes.append(buf, static_cast<qsizetype>(n));
         if (bytes.size() > maximumBytes) {
             emit fileRead(generation, {}, {}, limitError());
             return;
         }
     }
     if (!cancelled->load(std::memory_order_relaxed)) {
-        const QString text = QString::fromUtf8(bytes);
+        // Match text-mode CRLF normalization before handing text to the UI and parser.
+        QString text = QString::fromUtf8(bytes);
         bytes.clear();
+        text.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
         if (exceedsTextLimit(text)) {
             emit fileRead(generation, {}, {}, limitError());
             return;

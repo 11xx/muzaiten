@@ -8,9 +8,6 @@
 #include "scanner/ScanDelivery.h"
 #include "scanner/TagReader.h"
 
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
 #include <QLoggingCategory>
 #include <QThread>
 
@@ -19,9 +16,13 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <fcntl.h>
+#include <filesystem>
 #include <mutex>
+#include <string>
 #include <system_error>
 #include <thread>
+#include <unistd.h>
 #include <utility>
 
 #include <sys/resource.h>
@@ -95,8 +96,11 @@ void ScanPipeline::run()
     if (testHoldMs > 0 && m_mode == Mode::Scan) {
         const QByteArray markerPath = qgetenv("MUZAITEN_TEST_SCAN_MARKER");
         if (!markerPath.isEmpty()) {
-            QFile marker(QString::fromLocal8Bit(markerPath));
-            if (marker.open(QIODevice::WriteOnly)) marker.write("held\n");
+            const int fd = ::open(markerPath.constData(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (fd >= 0) {
+                (void)::write(fd, "held\n", 5);
+                ::close(fd);
+            }
         }
         const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(testHoldMs);
         while (!m_cancel && std::chrono::steady_clock::now() < until) QThread::msleep(1);
@@ -184,9 +188,23 @@ void ScanPipeline::runScan()
         return;
     }
 
-    const auto rootPath = QFile::encodeName(QFileInfo(m_rootPath).absoluteFilePath());
+    const QByteArray rawRootUtf8 = m_rootPath.toUtf8();
+    const std::filesystem::path rawRootFs(
+        std::string(rawRootUtf8.constData(), static_cast<std::size_t>(rawRootUtf8.size())));
+    std::error_code rootAbsEc;
+    std::filesystem::path absRootFs = std::filesystem::absolute(rawRootFs, rootAbsEc);
+    std::string walkRoot = (rootAbsEc ? rawRootFs : absRootFs).lexically_normal().string();
+    while (walkRoot.size() > 2 && walkRoot.ends_with("/.")) {
+        walkRoot.resize(walkRoot.size() - 2);
+    }
+    if (walkRoot == "/.") {
+        walkRoot = "/";
+    }
+    while (walkRoot.size() > 1 && walkRoot.ends_with('/')) {
+        walkRoot.pop_back();
+    }
     struct stat rootBefore {};
-    const int initialStatus = lstat(rootPath.constData(), &rootBefore);
+    const int initialStatus = lstat(walkRoot.c_str(), &rootBefore);
     if (initialStatus != 0 || !S_ISDIR(rootBefore.st_mode)) {
         const bool unavailable = initialStatus == 0 || errno == ENOENT || errno == ENOTDIR;
         emit enumerationIncomplete(QStringLiteral("Source directory is unavailable. Missing-file detection was skipped"),
@@ -207,7 +225,6 @@ void ScanPipeline::runScan()
         DirectoryWalker::ReadIssue issue;
         DirectoryWalker walker({threads.walkers, m_options.lowPriority, &m_cancel, &issue,
                                 m_options.excludedDirectories});
-        const auto walkRoot = rootPath.toStdString();
         std::vector<DirectoryWalker::Found> found = walker.enumerate(walkRoot);
         enumerated = static_cast<qint64>(found.size());
 
@@ -217,7 +234,7 @@ void ScanPipeline::runScan()
         }
 
         struct stat rootAfter {};
-        const int finalStatus = lstat(rootPath.constData(), &rootAfter);
+        const int finalStatus = lstat(walkRoot.c_str(), &rootAfter);
         if (finalStatus != 0 || rootBefore.st_dev != rootAfter.st_dev || rootBefore.st_ino != rootAfter.st_ino) {
             const bool unavailable = finalStatus == 0 ? !S_ISDIR(rootAfter.st_mode) : errno == ENOENT || errno == ENOTDIR;
             emit enumerationIncomplete(QStringLiteral("Source directory changed during enumeration. Missing-file detection was skipped"),
@@ -230,7 +247,9 @@ void ScanPipeline::runScan()
             const auto reason = std::error_code(issue.error, std::generic_category()).message();
             emit enumerationIncomplete(QStringLiteral("%1 could not be read (%2). Scan errors: %3. "
                 "Readable files will be indexed. Unseen library entries were kept.")
-                .arg(QFile::decodeName(issue.path.c_str()), QString::fromStdString(reason)).arg(issue.count));
+                .arg(QString::fromUtf8(issue.path.data(), static_cast<qsizetype>(issue.path.size())),
+                     QString::fromStdString(reason))
+                .arg(issue.count));
         }
         if (found.empty() && (!m_fingerprints.isEmpty() || !placements.empty()) && !incomplete) {
             emit enumerationIncomplete(QStringLiteral("Source directory is unavailable (no audio files found). Missing-file detection was skipped"),
@@ -301,15 +320,19 @@ void ScanPipeline::runScan()
             if (m_cancel) {
                 break;
             }
-            const QString path = QFile::decodeName(item.path.c_str());
+            const QString path = QString::fromUtf8(item.path.data(), static_cast<qsizetype>(item.path.size()));
             const auto it = unseen.find(path);
             if (it == unseen.end()) {
-                const QFileInfo info(path);
+                const std::filesystem::path itemFs(item.path);
+                const std::string parentUtf8 = itemFs.parent_path().string();
+                const std::string fileNameUtf8 = itemFs.filename().string();
+                const QString fileName = QString::fromUtf8(fileNameUtf8.data(), static_cast<qsizetype>(fileNameUtf8.size()));
+                const qsizetype dot = fileName.lastIndexOf(QLatin1Char('.'));
                 Track placeholder;
                 placeholder.path = path;
-                placeholder.parentDir = info.absolutePath();
-                placeholder.filename = info.fileName();
-                placeholder.title = info.completeBaseName();
+                placeholder.parentDir = QString::fromUtf8(parentUtf8.data(), static_cast<qsizetype>(parentUtf8.size()));
+                placeholder.filename = fileName;
+                placeholder.title = dot >= 0 ? fileName.left(dot) : fileName;
                 placeholder.fileSize = item.observed.signature.size;
                 placeholder.fileMtime = item.observed.signature.mtimeSeconds;
                 if (m_options.guessPlaceholders) {
@@ -374,7 +397,7 @@ void ScanPipeline::runScan()
                 if (it->missing) continue;
                 if (!excludedMatcher.empty()
                     && excludedMatcher.matchesAbsolutePath(
-                        QFile::encodeName(it.key()).toStdString(), rootVec, /*isFile=*/true)) {
+                        it.key().toUtf8().toStdString(), rootVec, /*isFile=*/true)) {
                     continue;
                 }
                 missing.append(it.key());

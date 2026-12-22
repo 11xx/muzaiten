@@ -1,9 +1,11 @@
 #include "mpd/MpdConfig.h"
 
-#include <QDir>
-#include <QFile>
-#include <QStandardPaths>
-#include <QTextStream>
+#include "native/Fs.h"
+
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <string_view>
 
 namespace {
 
@@ -67,13 +69,24 @@ MpdConfig MpdConfigParser::parseText(const QString &text, const QString &path)
     MpdConfig config;
     config.path = path;
 
-    QTextStream stream(const_cast<QString *>(&text), QIODevice::ReadOnly);
-    while (!stream.atEnd()) {
+    qsizetype pos = 0;
+    const qsizetype len = text.size();
+    while (pos <= len) {
+        const qsizetype nl = text.indexOf(QLatin1Char('\n'), pos);
+        const qsizetype end = (nl < 0) ? len : nl;
+        qsizetype lineLen = end - pos;
+        if (lineLen > 0 && text.at(pos + lineLen - 1) == QLatin1Char('\r')) {
+            --lineLen;
+        }
         QString key;
         QString value;
-        if (parseLine(stream.readLine(), &key, &value)) {
+        if (parseLine(text.mid(pos, lineLen), &key, &value)) {
             applyValue(&config, key, value);
         }
+        if (nl < 0) {
+            break;
+        }
+        pos = nl + 1;
     }
 
     return config;
@@ -81,28 +94,36 @@ MpdConfig MpdConfigParser::parseText(const QString &text, const QString &path)
 
 MpdConfig MpdConfigParser::parseFile(const QString &path, QString *error)
 {
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+    const QByteArray pathBytes = path.toUtf8();
+    const std::filesystem::path fsPath(
+        std::string(pathBytes.constData(), static_cast<std::size_t>(pathBytes.size())));
+    const auto contents = muzaiten::native::readFileText(fsPath);
+    if (!contents) {
         if (error != nullptr) {
-            *error = file.errorString();
+            *error = QString::fromUtf8(contents.error().data(),
+                                       static_cast<qsizetype>(contents.error().size()));
         }
         MpdConfig config;
         config.path = path;
         return config;
     }
 
-    const QString text = QString::fromUtf8(file.readAll());
+    const QString text = QString::fromUtf8(contents->data(), static_cast<qsizetype>(contents->size()));
     return parseText(text, path);
 }
 
 QStringList MpdConfigParser::defaultConfigCandidates()
 {
     QStringList candidates;
-    const QString xdgConfig = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation);
-    if (!xdgConfig.isEmpty()) {
-        candidates.push_back(QDir(xdgConfig).filePath(QStringLiteral("mpd/mpd.conf")));
+    const std::filesystem::path xdgConfig = muzaiten::native::xdgConfigHome();
+    if (!xdgConfig.empty()) {
+        const std::string p = (xdgConfig / "mpd" / "mpd.conf").string();
+        candidates.push_back(QString::fromUtf8(p.data(), static_cast<qsizetype>(p.size())));
     }
-    candidates.push_back(QDir::home().filePath(QStringLiteral(".config/mpd/mpd.conf")));
+    if (const char *home = std::getenv("HOME"); home != nullptr && *home != '\0') {
+        const std::string p = (std::filesystem::path(home) / ".config" / "mpd" / "mpd.conf").string();
+        candidates.push_back(QString::fromUtf8(p.data(), static_cast<qsizetype>(p.size())));
+    }
     candidates.push_back(QStringLiteral("/etc/mpd.conf"));
     candidates.removeDuplicates();
     return candidates;

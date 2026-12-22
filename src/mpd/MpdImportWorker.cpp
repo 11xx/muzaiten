@@ -2,11 +2,64 @@
 
 #include "db/Database.h"
 #include "mpd/MpdClient.h"
+#include "native/Fs.h"
 
-#include <QLockFile>
 #include <QUuid>
 
+#include <cerrno>
+#include <fcntl.h>
+#include <filesystem>
 #include <limits>
+#include <string>
+#include <sys/file.h>
+#include <unistd.h>
+
+namespace {
+
+class AdvisoryFileLock final {
+public:
+    AdvisoryFileLock() = default;
+    ~AdvisoryFileLock() { unlock(); }
+
+    AdvisoryFileLock(const AdvisoryFileLock &) = delete;
+    AdvisoryFileLock &operator=(const AdvisoryFileLock &) = delete;
+
+    bool tryLock(const std::filesystem::path &path)
+    {
+        unlock();
+        if (const auto parent = path.parent_path(); !parent.empty()) {
+            (void)muzaiten::native::ensureDir(parent);
+        }
+        const int fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            return false;
+        }
+        int rc = 0;
+        do {
+            rc = ::flock(fd, LOCK_EX | LOCK_NB);
+        } while (rc != 0 && errno == EINTR);
+        if (rc != 0) {
+            ::close(fd);
+            return false;
+        }
+        m_fd = fd;
+        return true;
+    }
+
+    void unlock()
+    {
+        if (m_fd >= 0) {
+            (void)::flock(m_fd, LOCK_UN);
+            ::close(m_fd);
+            m_fd = -1;
+        }
+    }
+
+private:
+    int m_fd = -1;
+};
+
+} // namespace
 
 MpdImportWorker::MpdImportWorker(StoreFile databasePath,
                                  QString configPath,
@@ -42,12 +95,13 @@ void MpdImportWorker::run()
     }
 
     Database database(QStringLiteral("mpd-import-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    std::unique_ptr<QLockFile> importLock;
+    AdvisoryFileLock importLock;
     auto writer = m_writer;
     if (!writer) {
-        importLock = std::make_unique<QLockFile>(m_databasePath.path() + QStringLiteral(".mpd-import.lock"));
-        importLock->setStaleLockTime(0);
-        if (!importLock->tryLock()) {
+        const QByteArray lockPathBytes = (m_databasePath.path() + QStringLiteral(".mpd-import.lock")).toUtf8();
+        const std::filesystem::path lockPath(
+            std::string(lockPathBytes.constData(), static_cast<std::size_t>(lockPathBytes.size())));
+        if (!importLock.tryLock(lockPath)) {
             error = QStringLiteral("Could not reserve the MPD import for this library");
             fail();
             return;

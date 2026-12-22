@@ -3,11 +3,12 @@
 #include "search/SearchQuery.h"
 #include "search/fold/Fold.h"
 
-#include <QFileInfo>
 #include <QSet>
 #include <QStringList>
 
 #include <algorithm>
+#include <filesystem>
+#include <string>
 
 namespace PlaylistMatcher {
 
@@ -377,7 +378,13 @@ Outcome match(const SearchIndex &index, const ImportEntry &entry, bool exactOnly
         if (hits.size() == 1) {
             return single(hits.first(), entry, kConfidencePath, true, QString(), hits);
         }
-        const QString basename = QFileInfo(entry.directPath).fileName();
+        const QByteArray directBytes = entry.directPath.toUtf8();
+        const std::string baseUtf8 = std::filesystem::path(
+                                         std::string(directBytes.constData(),
+                                                     static_cast<std::size_t>(directBytes.size())))
+                                         .filename()
+                                         .string();
+        const QString basename = QString::fromUtf8(baseUtf8.data(), static_cast<qsizetype>(baseUtf8.size()));
         hits = matchByPath(index, basename, true);
         if (hits.size() == 1) {
             return single(hits.first(), entry, kConfidencePath, true, QString(), hits);

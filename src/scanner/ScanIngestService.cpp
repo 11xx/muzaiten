@@ -4,11 +4,12 @@
 #include "db/PlaylistDatabase.h"
 #include "scanner/ScanDelivery.h"
 
-#include <QFileInfo>
 #include <QLoggingCategory>
 #include <QThread>
 #include <QUuid>
 
+#include <filesystem>
+#include <string>
 #include <thread>
 
 Q_LOGGING_CATEGORY(scanIngestLog, "muzaiten.scan.ingest")
@@ -332,7 +333,12 @@ private:
 
     void holdForWalBrake(const ScanDelivery &delivery)
     {
-        if (QFileInfo(m_databasePath.path() + QStringLiteral("-wal")).size() <= m_options.walBrakeBytes) {
+        const QByteArray walBytes = (m_databasePath.path() + QStringLiteral("-wal")).toUtf8();
+        const std::filesystem::path walPath(
+            std::string(walBytes.constData(), static_cast<std::size_t>(walBytes.size())));
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(walPath, ec);
+        if ((ec ? 0 : static_cast<qint64>(sz)) <= m_options.walBrakeBytes) {
             return;
         }
         for (;;) {

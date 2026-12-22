@@ -1,11 +1,13 @@
 #include "scanner/RatingFilePublication.h"
 
 #include "core/ScanReadWitness.h"
+#include "native/Crypto.h"
 
 #include <QIODevice>
-#include <QCryptographicHash>
 #include <QDataStream>
 #include <QScopeGuard>
+
+#include <sodium/crypto_hash_sha256.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -134,7 +136,10 @@ struct Attributes {
         stream << owner << group << mode;
         for (const auto &[key, value] : extended) stream << key << value;
         if (flags & FS_NOCOMP_FL) stream << qint32(FS_NOCOMP_FL);
-        return QCryptographicHash::hash(encoded, QCryptographicHash::Sha256);
+        const auto hash = muzaiten::native::sha256Bytes(
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(encoded.constData()),
+                                     static_cast<std::size_t>(encoded.size())));
+        return QByteArray(reinterpret_cast<const char *>(hash.data()), static_cast<qsizetype>(hash.size()));
     }
 };
 
@@ -181,14 +186,20 @@ bool setMetadata(const Descriptor &file, const Attributes &source)
 
 QByteArray digest(const Descriptor &source, int destination = -1)
 {
-    QCryptographicHash hash(QCryptographicHash::Sha256);
+    crypto_hash_sha256_state state{};
+    ::crypto_hash_sha256_init(&state);
     QByteArray buffer(256 * 1024, Qt::Uninitialized);
     for (;;) {
         const auto read = ::read(source, buffer.data(), buffer.size());
         if (read < 0 && errno == EINTR) continue;
         if (read < 0) return {};
-        if (read == 0) return hash.result();
-        hash.addData(QByteArrayView(buffer.constData(), read));
+        if (read == 0) {
+            QByteArray out(crypto_hash_sha256_BYTES, Qt::Uninitialized);
+            ::crypto_hash_sha256_final(&state, reinterpret_cast<unsigned char *>(out.data()));
+            return out;
+        }
+        ::crypto_hash_sha256_update(&state, reinterpret_cast<const unsigned char *>(buffer.constData()),
+                                    static_cast<unsigned long long>(read));
         if (destination < 0) continue;
         for (ssize_t offset = 0; offset < read;) {
             const auto written = ::write(destination, buffer.constData() + offset, read - offset);

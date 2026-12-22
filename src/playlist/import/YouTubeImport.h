@@ -16,8 +16,8 @@
 #include <QString>
 #include <QVector>
 
-class QProcess;
-class QTimer;
+#include <memory>
+#include <string>
 
 class YouTubePlaylistFetcher final : public QObject {
     Q_OBJECT
@@ -39,7 +39,7 @@ public:
     // finished() or error().
     void fetch(const QString &url);
     void cancel();
-    bool isFetching() const { return m_process != nullptr; }
+    bool isFetching() const { return m_activeFetch != nullptr; }
 
 signals:
     void progress(int count);
@@ -47,12 +47,14 @@ signals:
     void error(QString message);
 
 private:
-    // Drain whatever complete JSON lines yt-dlp has emitted into m_entries.
-    void readLines();
+    struct ActiveFetch;
+
+    void handleStdoutChunk(const QByteArray &chunk);
+    void handleProcessFinished(int exitCode, int termSignal, const std::string &stderrData);
+    void handleStartError(const QString &message);
     void teardownProcess(bool waitForExit);
 
-    QProcess *m_process = nullptr;
-    QTimer *m_idleTimer = nullptr;
+    std::shared_ptr<ActiveFetch> m_activeFetch;
     QByteArray m_stdoutBuffer;
     QVector<PlaylistImport::ImportEntry> m_entries;
     QString m_playlistTitle;

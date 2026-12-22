@@ -3,7 +3,8 @@
 #include "domain/CoreStore.h"
 #include "scanner/FileRatingMirror.h"
 
-#include <QTemporaryDir>
+#include <filesystem>
+#include <memory>
 
 namespace muzaiten::scanner {
 
@@ -11,6 +12,20 @@ using CoreRatingStageError = std::variant<domain::CoreError, FileRatingMirrorFai
 
 class CoreRatingStage {
 public:
+    struct StagingDirectory {
+        std::filesystem::path path;
+        explicit StagingDirectory(std::filesystem::path p) : path(std::move(p)) {}
+        StagingDirectory(const StagingDirectory &) = delete;
+        StagingDirectory &operator=(const StagingDirectory &) = delete;
+        ~StagingDirectory()
+        {
+            if (!path.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(path, ec);
+            }
+        }
+    };
+
     const domain::RatingMirrorClaim &claim() const { return authorization; }
     const VerifiedRatingFile &before() const { return original; }
     const PreparedRatingMirror &prepared() const { return staged; }
@@ -18,14 +33,14 @@ public:
 
 private:
     CoreRatingStage(domain::RatingMirrorClaim claim, VerifiedRatingFile before, PreparedRatingMirror prepared,
-        std::unique_ptr<QTemporaryDir> directory, std::string root)
+        std::unique_ptr<StagingDirectory> directory, std::string root)
         : authorization(std::move(claim)), original(std::move(before)), staged(std::move(prepared)),
           stagingDirectory(std::move(directory)), scanRoot(std::move(root)) {}
 
     domain::RatingMirrorClaim authorization;
     VerifiedRatingFile original;
     PreparedRatingMirror staged;
-    std::unique_ptr<QTemporaryDir> stagingDirectory;
+    std::unique_ptr<StagingDirectory> stagingDirectory;
     std::string scanRoot;
 
     friend std::expected<CoreRatingStage, CoreRatingStageError> prepareCoreRatingMirror(

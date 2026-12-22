@@ -4,11 +4,29 @@
 #include "playlist/PlaylistImportWorker.h"
 #include "playlist/PlaylistMatchIndex.h"
 #include "playlist/PlaylistParseWorker.h"
-#include <QFileInfo>
 #include <QUuid>
+#include <filesystem>
+#include <string>
 #include <utility>
 
 namespace {
+
+QString fileNameFromPath(const QString &path)
+{
+    const QByteArray bytes = path.toUtf8();
+    const std::string name = std::filesystem::path(
+                                 std::string(bytes.constData(), static_cast<std::size_t>(bytes.size())))
+                                 .filename()
+                                 .string();
+    return QString::fromUtf8(name.data(), static_cast<qsizetype>(name.size()));
+}
+
+QString completeBaseNameFromPath(const QString &path)
+{
+    const QString name = fileNameFromPath(path);
+    const qsizetype dot = name.lastIndexOf(QLatin1Char('.'));
+    return dot >= 0 ? name.left(dot) : name;
+}
 PlaylistItem itemFromMatch(const PlaylistImportMatch &match)
 {
     PlaylistItem item;
@@ -109,10 +127,12 @@ void PlaylistDropImportWorker::runFiles(QStringList paths)
         if (m_stop->load(std::memory_order_relaxed)) { emit finished(true); return; }
         if (!failure.isEmpty()) { emit error(failure); continue; }
         if (parsed.entries.isEmpty()) {
-            emit error(QStringLiteral("No playlist entries in %1").arg(QFileInfo(path).fileName()));
+            emit error(QStringLiteral("No playlist entries in %1").arg(fileNameFromPath(path)));
             continue;
         }
-        QString base = parsed.header.present && !parsed.header.name.trimmed().isEmpty() ? parsed.header.name.trimmed() : QFileInfo(path).completeBaseName();
+        QString base = parsed.header.present && !parsed.header.name.trimmed().isEmpty()
+            ? parsed.header.name.trimmed()
+            : completeBaseNameFromPath(path);
         if (base.isEmpty()) base = QStringLiteral("Imported playlist");
         QString name = base;
         for (int suffix = 2; names.contains(name); ++suffix) name = QStringLiteral("%1 (%2)").arg(base).arg(suffix);
