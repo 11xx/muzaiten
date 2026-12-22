@@ -1616,7 +1616,7 @@ void mzt_emit_stars_row(mzt_ui *ui, uint32_t elem, float x, float cy,
     if (rating0to100 <= 0 && !show_when_unrated) return;
     const mzt_theme *th = ui->theme;
     uint32_t fill_col = on_accent_sel ? th->text_on_accent : th->star_filled;
-    uint32_t empty_col = on_accent_sel ? MZT_RGBA(255, 255, 255, 96) : th->star_empty;
+    uint32_t empty_col = on_accent_sel ? MZT_RGBA(255, 255, 255, 64) : th->star_empty;
     uint32_t half_slot = on_accent_sel ? MZT_IMG_STAR_HALF_SEL : MZT_IMG_STAR_HALF;
     float top_y = cy - star_draw_sz * 0.5f;
     float pad_x = (star_step > star_draw_sz) ? (star_step - star_draw_sz) * 0.5f : 0.0f;

@@ -565,6 +565,56 @@ static void emit_ext_detail_labels(mzt_ui *ui, const mzt_ipc_state *ipc, float x
                ui->theme->text_secondary, false, false, clip);
 }
 
+static const char *tooltip_append(mzt_ui *ui, const char *base, const char *line) {
+    if (line == NULL || line[0] == '\0') return base;
+    if (base == NULL || base[0] == '\0') return line;
+    return mzt_arena_printf(ui, "%s\n%s", base, line);
+}
+
+static void hover_append_if_truncated(mzt_ui *ui, const gishur_box *cell, bool enabled,
+                                      const char *text, uint32_t style_id) {
+    if (ui == NULL || cell == NULL || text == NULL || text[0] == '\0' || cell->width <= 1.0f) return;
+    if (mzt_measure_text_w(ui, text, style_id) <= cell->width + 0.5f) return;
+    if (mzt_hover_hit(ui, cell, enabled)) {
+        ui->hover_text = tooltip_append(ui, ui->hover_text, text);
+    }
+}
+
+static void emit_playing_eq_glyph(mzt_ui *ui, uint32_t elem, const mzt_ipc_state *ipc,
+                                  float x, float y, float sz, uint32_t col, uint16_t clip) {
+    bool playing = (ipc != NULL && ipc->is_playing);
+    bool animate = (playing && !ui->system_reduced_motion);
+    float bar_w = 2.0f;
+    float gap = (sz >= 11.5f) ? 2.0f : 1.5f;
+    float total_w = 3.0f * bar_w + 2.0f * gap;
+    float bx0 = x + (sz - total_w) * 0.5f;
+    float bottom = y + sz;
+
+    float hfrac[3];
+    if (animate) {
+        double t = (ui->frame_now_ms > 0.0 ? ui->frame_now_ms : mzt_now_ms()) * 0.001;
+        static const double freq[3] = {4.2, 5.7, 3.3};
+        static const double phase[3] = {0.0, 2.1, 4.3};
+        for (int i = 0; i < 3; ++i) {
+            double s = 0.5 + 0.5 * sin(t * freq[i] + phase[i]);
+            hfrac[i] = (float)(0.25 + 0.70 * s);
+        }
+    } else if (playing) {
+        hfrac[0] = 0.48f;
+        hfrac[1] = 0.90f;
+        hfrac[2] = 0.36f;
+    } else {
+        hfrac[0] = 0.32f;
+        hfrac[1] = 0.46f;
+        hfrac[2] = 0.32f;
+    }
+    for (int i = 0; i < 3; ++i) {
+        float bh = fmaxf(bar_w, sz * hfrac[i]);
+        mzt_emit_fill_xywh(ui, elem, bx0 + (float)i * (bar_w + gap), bottom - bh,
+                           bar_w, bh, bar_w * 0.5f, col, clip);
+    }
+}
+
 static void emit_ext_track_table_row(mzt_ui *ui, const mzt_ipc_state *ipc, const gishur_box *vp,
                                      float content_x, float ry, float content_w, float row_h,
                                      int sec_idx, int ridx, int display_pos, int visual_idx,
@@ -579,14 +629,14 @@ static void emit_ext_track_table_row(mzt_ui *ui, const mzt_ipc_state *ipc, const
     bool hov = mouse_in_vp && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &rb);
     bool saved = mzt_catalogue_saved_row(ipc, (size_t)ridx);
     bool playing = !saved && ext_item_is_currently_playing(ipc, it);
+    bool unavailable = !saved && !it->playable;
+    if (unavailable && mzt_hover_hit(ui, &rb, hov)) {
+        ui->hover_text = "Track unavailable";
+    }
     uint32_t rbg = sel ? th->row_selected
                  : (playing ? th->row_playing
                     : (hov ? th->row_hover : ((visual_idx % 2 == 1) ? th->row_alt : th->surface_content)));
     mzt_emit_fill(ui, ID_LIST_VIEWPORT, &rb, 0.0f, rbg, clip);
-    if (playing) {
-        mzt_emit_fill_xywh(ui, ID_LIST_VIEWPORT, rb.x, rb.y + 1.0f, 4.0f, rb.height - 2.0f,
-                           1.5f, th->ok_green, clip);
-    }
     if (focused && !sel) {
         mzt_emit_border(ui, ID_LIST_VIEWPORT, &rb, 2.0f, 1.0f, th->accent, clip);
     }
@@ -606,10 +656,10 @@ static void emit_ext_track_table_row(mzt_ui *ui, const mzt_ipc_state *ipc, const
         case MZT_CK_TRACK:
             if (playing) {
                 float isz = 12.0f;
-                mzt_emit_image_xywh(ui, ID_LIST_VIEWPORT, MZT_IMG_PLAY,
-                                    cb.x + cb.width - isz - 2.0f,
-                                    floorf(cb.y + (cb.height - isz) * 0.5f),
-                                    isz, isz, 0.0f, th->ok_green, clip);
+                emit_playing_eq_glyph(ui, ID_LIST_VIEWPORT, ipc,
+                                      cb.x + cb.width - isz - 2.0f,
+                                      floorf(cb.y + (cb.height - isz) * 0.5f),
+                                      isz, th->ok_green, clip);
             } else {
                 int num = it->track_number > 0 ? it->track_number : display_pos;
                 mzt_emit_text(ui, ID_LIST_VIEWPORT, &cb, mzt_arena_printf(ui, "%d", num),
@@ -628,22 +678,26 @@ static void emit_ext_track_table_row(mzt_ui *ui, const mzt_ipc_state *ipc, const
             emit_ext_cover_art(ui, ipc, ID_LIST_VIEWPORT, &thb, ridx, it, row_req, is_detail, 2.0f, clip);
             break;
         }
-        case MZT_CK_TITLE:
+        case MZT_CK_TITLE: {
             if (saved) {
                 float width = mzt_measure_text_w(ui, "Saved", STYLE_CAPTION_BOLD) + 8.0f;
                 mzt_emit_text(ui, ID_LIST_VIEWPORT, &cb, "Saved", STYLE_CAPTION_BOLD, col_sec, false, false, clip);
                 cb.x += width;
                 cb.width = fmaxf(0, cb.width - width);
             }
-            emit_label(ui, label, ID_LIST_VIEWPORT, &cb, it->title,
-                          playing ? STYLE_SMALL_BOLD : STYLE_SMALL_MEDIUM,
-                          col_pri, false, false, clip);
+            uint32_t tst = playing ? STYLE_SMALL_BOLD : STYLE_SMALL_MEDIUM;
+            hover_append_if_truncated(ui, &cb, hov, it->title, tst);
+            emit_label(ui, label, ID_LIST_VIEWPORT, &cb, it->title, tst,
+                       col_pri, false, false, clip);
             break;
+        }
         case MZT_CK_ARTIST:
+            hover_append_if_truncated(ui, &cb, hov, it->artist, STYLE_SMALL);
             emit_label(ui, label, ID_LIST_VIEWPORT, &cb, it->artist, STYLE_SMALL,
                           col_sec, false, false, clip);
             break;
         case MZT_CK_ALBUM:
+            hover_append_if_truncated(ui, &cb, hov, it->album, STYLE_SMALL);
             emit_label(ui, label, ID_LIST_VIEWPORT, &cb, it->album, STYLE_SMALL,
                           col_sec, false, false, clip);
             break;
@@ -783,28 +837,43 @@ static const char *hover_rating(mzt_ui *ui, int rating) {
 }
 
 static const char *hover_track(mzt_ui *ui, const mzt_ipc_state *ipc, const mzt_track *track,
-                               const char *path, const mzt_playlist_track *playlist) {
-    const char *tooltip = path;
+                               const mzt_playlist_track *playlist, int priority) {
+    const char *tooltip = NULL;
     if (playlist != NULL) {
-        const char *match = playlist->status[0] ? playlist->status : "unknown";
-        const char *source = playlist->track.ext_id;
-        tooltip = mzt_arena_printf(ui, "%s\nMatch: %s\nPlaylist position: %d%s%s",
-                                   tooltip, match, playlist->ordinal + 1,
-                                   source[0] ? "\nExtension: " : "", source);
+        const char *match = playlist->status;
+        if (match[0] != '\0' && strcasecmp(match, "matched") != 0) {
+            tooltip = tooltip_append(ui, tooltip, mzt_arena_printf(ui, "Match: %s", match));
+        }
+        if (playlist->route_kind[0] != '\0') {
+            tooltip = tooltip_append(ui, tooltip,
+                playlist->route_message[0] ? playlist->route_message : "Playback route unavailable");
+        }
     }
     if (track == NULL) return tooltip;
+    if (priority > 0) {
+        tooltip = tooltip_append(ui, tooltip, mzt_arena_printf(ui, "Play Next #%d", priority));
+    }
     const char *stall = track_stall(ipc, track);
-    if (stall[0]) tooltip = mzt_arena_printf(ui, "%s\nPlayback stalled: %s", tooltip, stall);
-    if (track->missing) tooltip = mzt_arena_printf(ui, "%s\nMissing local file", tooltip);
-    if (track->route_issue_kind[0]) {
-        tooltip = mzt_arena_printf(ui, "%s\n%s", tooltip,
+    if (stall[0] != '\0') {
+        tooltip = tooltip_append(ui, tooltip, mzt_arena_printf(ui, "Playback stalled: %s", stall));
+    }
+    if (track->missing) {
+        tooltip = tooltip_append(ui, tooltip, "File unavailable");
+    }
+    if (track->route_issue_kind[0] != '\0') {
+        tooltip = tooltip_append(ui, tooltip,
             track->route_issue_message[0] ? track->route_issue_message : "Playback route unavailable");
     }
     if (track->is_radio_pick) {
         const mzt_radio_reason *reason = track_radio_reason(ipc, track);
-        tooltip = reason != NULL
-            ? mzt_arena_printf(ui, "%s\nRadio pick: %s\n%s", tooltip, reason->sentence, reason->breakdown)
-            : mzt_arena_printf(ui, "%s\nRadio pick", tooltip);
+        if (reason != NULL) {
+            const char *rline = reason->breakdown[0] != '\0'
+                ? mzt_arena_printf(ui, "Radio pick: %s\n%s", reason->sentence, reason->breakdown)
+                : mzt_arena_printf(ui, "Radio pick: %s", reason->sentence);
+            tooltip = tooltip_append(ui, tooltip, rline);
+        } else {
+            tooltip = tooltip_append(ui, tooltip, "Radio pick");
+        }
     }
     return tooltip;
 }
@@ -838,7 +907,8 @@ static bool emit_queue_number_indicator(mzt_ui *ui, uint32_t id, const gishur_bo
 }
 
 static void emit_queue_title(mzt_ui *ui, mzt_label label, uint32_t id, gishur_box box, const mzt_track *track,
-                             int priority, const char *title, uint32_t style, uint32_t fg, uint16_t clip) {
+                             int priority, const char *title, uint32_t style, uint32_t fg,
+                             bool allow_hover, uint16_t clip) {
     const mzt_theme *th = ui->theme;
     if (track != NULL) {
         if (track->is_radio_pick && box.width > 20.0f) {
@@ -856,6 +926,7 @@ static void emit_queue_title(mzt_ui *ui, mzt_label label, uint32_t id, gishur_bo
             box.width -= 28.0f;
         }
     }
+    hover_append_if_truncated(ui, &box, allow_hover, title, style);
     emit_label(ui, label, id, &box, title, style, fg, false, false, clip);
 }
 
@@ -5834,8 +5905,14 @@ static void emit_queue_more(mzt_ui *ui, const mzt_ipc_state *st, const gishur_fr
     ui->queue_button_incarnation = st->incarnation;
     char lbl_buf[128];
     const char *lbl = mzt_queue_more_label_buf(ui, st, lbl_buf, sizeof(lbl_buf));
-    mzt_emit_kv_button(ui, id, &b, lbl, false, false,
-                       hover && !mzt_queue_busy(st) && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &hit), clip);
+    bool busy = mzt_queue_busy(st);
+    bool btn_hov = hover && !busy && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &hit);
+    const mzt_theme *th = ui->theme;
+    if (btn_hov) {
+        mzt_emit_fill(ui, id, &b, 6.0f, th->btn_hover, clip);
+    }
+    uint32_t fg = busy ? th->text_secondary : th->text_primary;
+    mzt_emit_text(ui, id, &b, lbl, STYLE_SMALL_MEDIUM, fg, true, false, clip);
 }
 
 bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
@@ -5875,6 +5952,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     ui->text_used = 0U;
     ui->hover_text = NULL;
     ui->hover_target = false;
+    ui->hover_album_play_idx = -1;
     ui->frame_now_ms = mzt_now_ms();
     ui->art_fade_active = false;
     ui->hover_due = ui->hover_deadline_ms > 0.0 && ui->frame_now_ms >= ui->hover_deadline_ms;
@@ -7832,6 +7910,15 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 mzt_emit_text(ui, (uint32_t)tid, &bdg, al->edition_badge, STYLE_CAPTION,
                               MZT_RGBA(255, 255, 255, 240), true, false, aclip);
             }
+            if (hov) {
+                gishur_box pbtn = {cov.x + cov.width - 48.0f, cov.y + cov.height - 48.0f,
+                                   44.0f, 44.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_image_xywh(ui, (uint32_t)tid, MZT_IMG_PLAY_OVERLAY,
+                                    pbtn.x, pbtn.y, pbtn.width, pbtn.height,
+                                    0.0f, MZT_RGBA(255, 255, 255, 255), aclip);
+                ui->hover_album_play_idx = aidx;
+                ui->hover_album_play_box = pbtn;
+            }
 
             mzt_label caption = {ID_ALBUM_GRID, 0, al_key,
                 .focused = alb_match && ui->lib_focus_panel == MZT_LP_ALBUMS, .target = &b};
@@ -7937,13 +8024,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                          : tr->occurrence_id[0] != '\0' &&
                            strcmp(tr->occurrence_id, ipc->current_occurrence_id) == 0);
                     bool hov = mouse_in_alb && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &rb);
-                    if (mzt_hover_hit(ui, &rb, mouse_in_alb)) ui->hover_text = tr->path;
                     uint32_t rbg = is_cur ? th->row_playing
                                  : (hov ? th->row_hover : ((dt % 2 == 1) ? th->row_alt : th->surface_content));
                     mzt_emit_fill(ui, drid, &rb, 0.0f, rbg, aclip);
-                    if (is_cur) {
-                        mzt_emit_fill_xywh(ui, drid, rb.x, rb.y, 4.0f, rb.height, 0.0f, th->ok_green, aclip);
-                    }
 
                     float cx = rb.x + 8.0f;
                     char ds[32];
@@ -7975,10 +8058,10 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                             if (ck == COL_KIND_INDEX) {
                                 if (is_cur) {
                                     float isz = 11.0f;
-                                    mzt_emit_image_xywh(ui, drid, MZT_IMG_PLAY,
-                                                        cb.x + cb.width - isz - 2.0f,
-                                                        floorf(cb.y + (cb.height - isz) * 0.5f),
-                                                        isz, isz, 0.0f, th->ok_green, aclip);
+                                    emit_playing_eq_glyph(ui, drid, ipc,
+                                                          cb.x + cb.width - isz - 2.0f,
+                                                          floorf(cb.y + (cb.height - isz) * 0.5f),
+                                                          isz, th->ok_green, aclip);
                                     cx += dcw[c] + 6.0f;
                                     continue;
                                 }
@@ -7990,6 +8073,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                             else if (ck == COL_KIND_DURATION) { txt = ds; st_id = STYLE_MONO; }
                             else if (ck == COL_KIND_YEAR) { txt = tr->year; st_id = STYLE_MONO; col = th->text_muted; }
                             else if (ck == COL_KIND_DATE) { txt = tr->release_date; st_id = STYLE_MONO; col = th->text_muted; }
+                            if (ck == COL_KIND_TITLE || ck == COL_KIND_ALBUM || ck == COL_KIND_ARTIST) {
+                                hover_append_if_truncated(ui, &cb, hov, txt, st_id);
+                            }
                             mzt_label label = {ID_EXPLORER_HDR, (uint32_t)ck, tr->path, .focused = false};
                             emit_label(ui, label, drid, &cb, txt, st_id, col, false, ui->active_cols[c].right_align, aclip);
                         }
@@ -8144,8 +8230,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             }
             bool is_sel = mzt_sel_contains(ui, (int)gidx) || (ui->selected_row < 0 && ui->selected_row_count == 0 && slot == 0U);
             bool hov = mouse_in_search_vp && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
-            if (mzt_hover_hit(ui, &b, mouse_in_search_vp)) {
-                ui->hover_text = hover_track(ui, ipc, live_tr, t_path, NULL);
+            const char *search_tip = hover_track(ui, ipc, live_tr, NULL, 0);
+            if (search_tip != NULL && mzt_hover_hit(ui, &b, mouse_in_search_vp)) {
+                ui->hover_text = search_tip;
             }
             uint32_t bg = is_sel ? th->row_selected
                         : (hov ? th->row_hover : ((gidx % 2ULL == 1ULL) ? th->row_alt : th->surface_content));
@@ -8195,12 +8282,14 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             emit_label(ui, label, (uint32_t)rid, &tech_b, tech, STYLE_CAPTION, c_mut, false, true, list_clip);
 
             gishur_box l0 = {text_x, y0, title_w, line_h, gishur_attach_idx_invalid(), 0U};
+            hover_append_if_truncated(ui, &l0, hov, t_title, STYLE_SMALL);
             label.field = 0;
             emit_search_line(ui, label, (uint32_t)rid, &l0, t_title, search_q,
                              live_hit ? live_hit->title_spans : NULL, live_hit ? live_hit->title_span_count : 0,
                              STYLE_SMALL, c_pri, list_clip);
 
             gishur_box l1 = {text_x, y0 + line_h, body_w, line_h, gishur_attach_idx_invalid(), 0U};
+            hover_append_if_truncated(ui, &l1, hov, t_artist, STYLE_SMALL);
             label.field = 1;
             emit_search_line(ui, label, (uint32_t)rid, &l1, t_artist, search_q,
                              live_hit ? live_hit->artist_spans : NULL, live_hit ? live_hit->artist_span_count : 0,
@@ -8208,6 +8297,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
 
             const char *alb_line = t_date[0] != '\0' ? mzt_arena_printf(ui, "%s  (%s)", t_album, t_date) : t_album;
             gishur_box l2 = {text_x, y0 + line_h * 2.0f, body_w, line_h, gishur_attach_idx_invalid(), 0U};
+            hover_append_if_truncated(ui, &l2, hov, alb_line, STYLE_SMALL);
             label.field = 2;
             emit_search_line(ui, label, (uint32_t)rid, &l2, alb_line, search_q,
                              live_hit ? live_hit->album_spans : NULL, live_hit ? live_hit->album_span_count : 0,
@@ -9024,8 +9114,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                             } else if (multi_section) {
                                 /* Horizontal Single-Row Scrollable Carousel (Qt ExtensionCatalogueView.cpp:2993-3006) */
                                 float total_w = (float)sec->row_count * (card_w + card_gap) - card_gap;
-                                double max_sx = (double)total_w - (double)content_w;
-                                if (max_sx < 0.0) max_sx = 0.0;
+                                const float end_pad = 44.0f;
+                                double max_sx = (total_w > content_w)
+                                    ? ((double)(total_w + end_pad) - (double)content_w) : 0.0;
                                 double car_sx = mzt_ext_sec_get_scroll_x(ui, (int)si);
                                 mzt_ext_sec_set_scroll_x(ui, (int)si, car_sx, max_sx);
                                 if ((int)si < ui->ext_sec_scroll_cap) {
@@ -9093,14 +9184,14 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                             bool card_playable = it->playable ||
                                                 (can_play_coll && mzt_ext_item_is_playable_collection(it));
                                             if (card_playable && !mzt_catalogue_saved_row(ipc, (size_t)ridx)) {
-                                                gishur_box pbtn = {cov.x + cov.width - 36.0f, cov.y + cov.height - 36.0f,
-                                                                   32.0f, 32.0f, gishur_attach_idx_invalid(), 0U};
+                                                gishur_box pbtn = {cov.x + cov.width - 48.0f, cov.y + cov.height - 48.0f,
+                                                                   44.0f, 44.0f, gishur_attach_idx_invalid(), 0U};
                                                 if (sel || hov) {
                                                     mzt_emit_image_xywh(ui, ID_LIST_VIEWPORT, MZT_IMG_PLAY_OVERLAY,
                                                                         pbtn.x, pbtn.y, pbtn.width, pbtn.height,
                                                                         0.0f, MZT_RGBA(255, 255, 255, 255), car_clip);
+                                                    (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_CARD_PLAY, &pbtn, &cclip_rect, ridx, (int)si);
                                                 }
-                                                (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_CARD_PLAY, &pbtn, &cclip_rect, ridx, (int)si);
                                             }
 
                                             emit_ext_card_caption(ui, &cb, &cov, ridx, car_clip,
@@ -9119,12 +9210,12 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                             }
 
                                             if (car_hov && car_sx > 1.0) {
-                                                gishur_box lbtn = {content_x + 4.0f, floorf(cy + card_h * 0.35f),
-                                                                   28.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
+                                                gishur_box lbtn = {content_x + 4.0f, floorf(cy + card_h * 0.35f) - 4.0f,
+                                                                   36.0f, 36.0f, gishur_attach_idx_invalid(), 0U};
                                                 bool lhov = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &lbtn);
-                                                mzt_emit_fill(ui, ID_LIST_VIEWPORT, &lbtn, 14.0f,
+                                                mzt_emit_fill(ui, ID_LIST_VIEWPORT, &lbtn, 18.0f,
                                                               lhov ? th->accent : th->popup_bg, car_clip);
-                                                mzt_emit_border(ui, ID_LIST_VIEWPORT, &lbtn, 14.0f, 1.0f, th->border_subtle, car_clip);
+                                                mzt_emit_border(ui, ID_LIST_VIEWPORT, &lbtn, 18.0f, 1.0f, th->border_subtle, car_clip);
                                                 mzt_emit_image_xywh(ui, ID_LIST_VIEWPORT, MZT_IMG_CHEVRON_LEFT,
                                                                     floorf(lbtn.x + (lbtn.width - 12.0f) * 0.5f),
                                                                     floorf(lbtn.y + (lbtn.height - 12.0f) * 0.5f),
@@ -9133,12 +9224,12 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                                 (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_CAROUSEL_PREV, &lbtn, &cclip_rect, (int)si, 0);
                                             }
                                             if (car_hov && car_sx < max_sx - 1.0) {
-                                                gishur_box rbtn = {content_x + content_w - 32.0f, floorf(cy + card_h * 0.35f),
-                                                                   28.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
+                                                gishur_box rbtn = {content_x + content_w - 40.0f, floorf(cy + card_h * 0.35f) - 4.0f,
+                                                                   36.0f, 36.0f, gishur_attach_idx_invalid(), 0U};
                                                 bool rhov = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &rbtn);
-                                                mzt_emit_fill(ui, ID_LIST_VIEWPORT, &rbtn, 14.0f,
+                                                mzt_emit_fill(ui, ID_LIST_VIEWPORT, &rbtn, 18.0f,
                                                               rhov ? th->accent : th->popup_bg, car_clip);
-                                                mzt_emit_border(ui, ID_LIST_VIEWPORT, &rbtn, 14.0f, 1.0f, th->border_subtle, car_clip);
+                                                mzt_emit_border(ui, ID_LIST_VIEWPORT, &rbtn, 18.0f, 1.0f, th->border_subtle, car_clip);
                                                 mzt_emit_image_xywh(ui, ID_LIST_VIEWPORT, MZT_IMG_CHEVRON_RIGHT,
                                                                     floorf(rbtn.x + (rbtn.width - 12.0f) * 0.5f),
                                                                     floorf(rbtn.y + (rbtn.height - 12.0f) * 0.5f),
@@ -9191,14 +9282,14 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                         bool card_playable = it->playable ||
                                             (can_play_coll && mzt_ext_item_is_playable_collection(it));
                                         if (card_playable && !mzt_catalogue_saved_row(ipc, (size_t)ridx)) {
-                                            gishur_box pbtn = {cov.x + cov.width - 36.0f, cov.y + cov.height - 36.0f,
-                                                               32.0f, 32.0f, gishur_attach_idx_invalid(), 0U};
+                                            gishur_box pbtn = {cov.x + cov.width - 48.0f, cov.y + cov.height - 48.0f,
+                                                               44.0f, 44.0f, gishur_attach_idx_invalid(), 0U};
                                             if (sel || hov) {
                                                 mzt_emit_image_xywh(ui, ID_LIST_VIEWPORT, MZT_IMG_PLAY_OVERLAY,
                                                                     pbtn.x, pbtn.y, pbtn.width, pbtn.height,
                                                                     0.0f, MZT_RGBA(255, 255, 255, 255), eclip);
+                                                (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_CARD_PLAY, &pbtn, &vp, ridx, (int)si);
                                             }
-                                            (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_CARD_PLAY, &pbtn, &vp, ridx, (int)si);
                                         }
 
                                         emit_ext_card_caption(ui, &cb, &cov, ridx, eclip,
@@ -9358,8 +9449,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                 cy += (float)sec_counts[s] * ext_row_h + 6.0f;
                             } else if (multi_demo) {
                                 float total_w = (float)sec_counts[s] * (card_w + card_gap) - card_gap;
-                                double max_sx = (double)total_w - (double)content_w;
-                                if (max_sx < 0.0) max_sx = 0.0;
+                                const float end_pad = 44.0f;
+                                double max_sx = (total_w > content_w)
+                                    ? ((double)(total_w + end_pad) - (double)content_w) : 0.0;
                                 double car_sx = mzt_ext_sec_get_scroll_x(ui, s);
                                 mzt_ext_sec_set_scroll_x(ui, s, car_sx, max_sx);
                                 car_sx = mzt_ext_sec_get_scroll_x(ui, s);
@@ -9394,14 +9486,14 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                         gishur_box cov = {cb.x + 6.0f, cb.y + 6.0f, cs, cs, gishur_attach_idx_invalid(), 0U};
                                         emit_cover_art(ui, ID_LIST_VIEWPORT, &cov, "", ctitle, 4.0f, false, car_clip, NULL, NULL, NULL);
                                         (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_CARD, &cb, &car_box, ridx, s);
-                                        gishur_box pbtn = {cov.x + cov.width - 36.0f, cov.y + cov.height - 36.0f,
-                                                           32.0f, 32.0f, gishur_attach_idx_invalid(), 0U};
+                                        gishur_box pbtn = {cov.x + cov.width - 48.0f, cov.y + cov.height - 48.0f,
+                                                           44.0f, 44.0f, gishur_attach_idx_invalid(), 0U};
                                         if (sel || hov) {
                                             mzt_emit_image_xywh(ui, ID_LIST_VIEWPORT, MZT_IMG_PLAY_OVERLAY,
                                                                 pbtn.x, pbtn.y, pbtn.width, pbtn.height,
                                                                 0.0f, MZT_RGBA(255, 255, 255, 255), car_clip);
+                                            (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_CARD_PLAY, &pbtn, &car_box, ridx, s);
                                         }
-                                        (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_CARD_PLAY, &pbtn, &car_box, ridx, s);
                                         emit_ext_card_caption(ui, &cb, &cov, ridx, car_clip,
                                                               NULL, ctitle, csub);
                                     }
@@ -9414,25 +9506,31 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                                 !mzt_has_any_overlay(ui) && mouse_in_ext_vp);
                                         }
                                         if (car_hov && car_sx > 1.0) {
-                                            gishur_box lbtn = {content_x + 4.0f, floorf(cy + card_h * 0.35f),
-                                                               28.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
-                                            mzt_emit_fill(ui, ID_LIST_VIEWPORT, &lbtn, 14.0f, th->popup_bg, car_clip);
-                                            mzt_emit_border(ui, ID_LIST_VIEWPORT, &lbtn, 14.0f, 1.0f, th->border_subtle, car_clip);
+                                            gishur_box lbtn = {content_x + 4.0f, floorf(cy + card_h * 0.35f) - 4.0f,
+                                                               36.0f, 36.0f, gishur_attach_idx_invalid(), 0U};
+                                            bool lhov = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &lbtn);
+                                            mzt_emit_fill(ui, ID_LIST_VIEWPORT, &lbtn, 18.0f,
+                                                          lhov ? th->accent : th->popup_bg, car_clip);
+                                            mzt_emit_border(ui, ID_LIST_VIEWPORT, &lbtn, 18.0f, 1.0f, th->border_subtle, car_clip);
                                             mzt_emit_image_xywh(ui, ID_LIST_VIEWPORT, MZT_IMG_CHEVRON_LEFT,
                                                                 floorf(lbtn.x + (lbtn.width - 12.0f) * 0.5f),
                                                                 floorf(lbtn.y + (lbtn.height - 12.0f) * 0.5f),
-                                                                12.0f, 12.0f, 0.0f, th->text_primary, car_clip);
+                                                                12.0f, 12.0f, 0.0f,
+                                                                lhov ? th->text_on_accent : th->text_primary, car_clip);
                                             (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_CAROUSEL_PREV, &lbtn, &car_box, s, 0);
                                         }
                                         if (car_hov && car_sx < max_sx - 1.0) {
-                                            gishur_box rbtn = {content_x + content_w - 32.0f, floorf(cy + card_h * 0.35f),
-                                                               28.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
-                                            mzt_emit_fill(ui, ID_LIST_VIEWPORT, &rbtn, 14.0f, th->popup_bg, car_clip);
-                                            mzt_emit_border(ui, ID_LIST_VIEWPORT, &rbtn, 14.0f, 1.0f, th->border_subtle, car_clip);
+                                            gishur_box rbtn = {content_x + content_w - 40.0f, floorf(cy + card_h * 0.35f) - 4.0f,
+                                                               36.0f, 36.0f, gishur_attach_idx_invalid(), 0U};
+                                            bool rhov = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &rbtn);
+                                            mzt_emit_fill(ui, ID_LIST_VIEWPORT, &rbtn, 18.0f,
+                                                          rhov ? th->accent : th->popup_bg, car_clip);
+                                            mzt_emit_border(ui, ID_LIST_VIEWPORT, &rbtn, 18.0f, 1.0f, th->border_subtle, car_clip);
                                             mzt_emit_image_xywh(ui, ID_LIST_VIEWPORT, MZT_IMG_CHEVRON_RIGHT,
                                                                 floorf(rbtn.x + (rbtn.width - 12.0f) * 0.5f),
                                                                 floorf(rbtn.y + (rbtn.height - 12.0f) * 0.5f),
-                                                                12.0f, 12.0f, 0.0f, th->text_primary, car_clip);
+                                                                12.0f, 12.0f, 0.0f,
+                                                                rhov ? th->text_on_accent : th->text_primary, car_clip);
                                             (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_CAROUSEL_NEXT, &rbtn, &car_box, s, 0);
                                         }
                                     }
@@ -9461,6 +9559,14 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                         gishur_box cov = {cb.x + 6.0f, cb.y + 6.0f, cs, cs, gishur_attach_idx_invalid(), 0U};
                                         emit_cover_art(ui, ID_LIST_VIEWPORT, &cov, "", ctitle, 4.0f, false, eclip, NULL, NULL, NULL);
                                         (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_CARD, &cb, &vp, ridx, s);
+                                        if (sel || hov) {
+                                            gishur_box pbtn = {cov.x + cov.width - 48.0f, cov.y + cov.height - 48.0f,
+                                                               44.0f, 44.0f, gishur_attach_idx_invalid(), 0U};
+                                            mzt_emit_image_xywh(ui, ID_LIST_VIEWPORT, MZT_IMG_PLAY_OVERLAY,
+                                                                pbtn.x, pbtn.y, pbtn.width, pbtn.height,
+                                                                0.0f, MZT_RGBA(255, 255, 255, 255), eclip);
+                                            (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_CARD_PLAY, &pbtn, &vp, ridx, s);
+                                        }
                                         emit_ext_card_caption(ui, &cb, &cov, ridx, eclip,
                                                               NULL, ctitle, csub);
                                     }
@@ -9991,13 +10097,15 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
 
             bool row_hov = false;
             bool mouse_in_table_vp = allow_hover && has_table_vp && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &table_vp);
+            int priority = queue_priority(ipc, queue_track, ui->view == MZT_VIEW_QUEUE);
             if (mzt_find_box_ui(ui, &gf, rid, &b)) {
                 if (has_table_vp && (b.y >= table_vp.y + table_vp.height - 0.5f || b.y + b.height <= table_vp.y + 0.5f)) {
                     continue;
                 }
                 row_hov = mouse_in_table_vp && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
-                if (mzt_hover_hit(ui, &b, mouse_in_table_vp)) {
-                    ui->hover_text = hover_track(ui, ipc, live_tr, t_path, pl_row);
+                const char *row_tip = hover_track(ui, ipc, live_tr, pl_row, priority);
+                if (row_tip != NULL && mzt_hover_hit(ui, &b, mouse_in_table_vp)) {
+                    ui->hover_text = row_tip;
                 }
                 uint32_t row_bg = full_accent_sel ? th->accent
                     : (is_sel ? th->row_selected
@@ -10007,9 +10115,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 if (full_accent_sel || row_bg != th->surface_content) {
                     mzt_emit_fill(ui, (uint32_t)rid, &b, full_accent_sel ? 3.0f : 0.0f, row_bg, list_clip);
                 }
-                if (is_cur && !full_accent_sel) {
-                    mzt_emit_fill_xywh(ui, (uint32_t)rid, b.x, b.y, 4.0f, b.height, 0.0f, th->ok_green, list_clip);
-                } else if (pl_match_kind > 0 && !full_accent_sel) {
+                if (pl_match_kind > 0 && !full_accent_sel) {
                     mzt_emit_fill_xywh(ui, (uint32_t)rid, b.x, b.y, 3.0f, b.height, 0.0f, pl_status_bar, list_clip);
                 }
             }
@@ -10023,7 +10129,6 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 : t_title;
             if (pl_route_blocked) disp_title = mzt_arena_printf(ui, "⊘ %s", disp_title);
             disp_title = queue_indicator_title(ui, ipc, queue_track, disp_title);
-            int priority = queue_priority(ipc, queue_track, ui->view == MZT_VIEW_QUEUE);
             mzt_label cell = {
                 .surface = ID_TABLE_HEADER + (uint32_t)ui->view,
                 .occurrence = pl_row && pl_row->occurrence_id[0] ? pl_row->occurrence_id : t_occ[0] ? t_occ : t_path,
@@ -10077,6 +10182,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                         b.x + 2.0f, floorf(b.y + (b.height - 15.0f) * 0.5f),
                                         15.0f, 15.0f, 0.0f, ic, list_clip);
                     gishur_box tb = {b.x + 22.0f, b.y, b.width - 22.0f, b.height, gishur_attach_idx_invalid(), 0U};
+                    hover_append_if_truncated(ui, &tb, row_hov, t_title, STYLE_SMALL);
                     emit_label(ui, cell, (uint32_t)(rid + UINT64_C(1) + (uint64_t)c), &tb, t_title, STYLE_SMALL, fg_pri, false, false, list_clip);
                 } else if (ck == COL_KIND_TITLE &&
                            (ui->view == MZT_VIEW_LIBRARY || ui->view == MZT_VIEW_QUEUE || ui->view == MZT_VIEW_PLAYLISTS) &&
@@ -10094,7 +10200,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                     gishur_box tb = {b.x + pad, b.y, b.width > pad ? b.width - pad : 0.0f, b.height,
                                      gishur_attach_idx_invalid(), 0U};
                     emit_queue_title(ui, cell, (uint32_t)(rid + UINT64_C(1) + (uint64_t)c), tb, queue_track,
-                                     priority, disp_title, is_cur ? STYLE_SMALL_BOLD : STYLE_SMALL_MEDIUM, fg_pri, list_clip);
+                                     priority, disp_title, is_cur ? STYLE_SMALL_BOLD : STYLE_SMALL_MEDIUM, fg_pri,
+                                     row_hov, list_clip);
                 } else {
                     const char *txt = "";
                     uint32_t st_id = STYLE_SMALL;
@@ -10104,10 +10211,10 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                                         &b, queue_track, priority, list_clip)) continue;
                         if (is_cur) {
                             float isz = 11.0f;
-                            mzt_emit_image_xywh(ui, (uint32_t)(rid + UINT64_C(1) + (uint64_t)c), MZT_IMG_PLAY,
-                                                b.x + b.width - isz - 2.0f,
-                                                floorf(b.y + (b.height - isz) * 0.5f),
-                                                isz, isz, 0.0f, th->ok_green, list_clip);
+                            emit_playing_eq_glyph(ui, (uint32_t)(rid + UINT64_C(1) + (uint64_t)c), ipc,
+                                                  b.x + b.width - isz - 2.0f,
+                                                  floorf(b.y + (b.height - isz) * 0.5f),
+                                                  isz, th->ok_green, list_clip);
                             continue;
                         }
                         if (pl_match_kind == 4) {
@@ -10123,7 +10230,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                         col = fg_mut;
                     } else if (ck == COL_KIND_TITLE) {
                         emit_queue_title(ui, cell, (uint32_t)(rid + UINT64_C(1) + (uint64_t)c), b, queue_track,
-                                         priority, disp_title, is_cur ? STYLE_SMALL_BOLD : STYLE_SMALL_MEDIUM, fg_pri, list_clip);
+                                         priority, disp_title, is_cur ? STYLE_SMALL_BOLD : STYLE_SMALL_MEDIUM, fg_pri,
+                                         row_hov, list_clip);
                         continue;
                     } else if (ck == COL_KIND_ARTIST) {
                         txt = t_artist;
@@ -10174,6 +10282,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                             txt = sent ? "Scrobbled" : "Pending";
                             col = sent ? th->ok_green : th->text_muted;
                         }
+                    }
+                    if (ck == COL_KIND_ARTIST || ck == COL_KIND_ALBUM) {
+                        hover_append_if_truncated(ui, &b, row_hov, txt, st_id);
                     }
                     emit_label(ui, cell, (uint32_t)(rid + UINT64_C(1) + (uint64_t)c), &b, txt,
                                   st_id, col, false, ui->active_cols[c].right_align, list_clip);
@@ -10360,18 +10471,23 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 bool is_cur = ipc->current_occurrence_id[0] != '\0'
                     ? strcmp(ipc->current_occurrence_id, occ) == 0 : ipc->current_index == qi;
                 bool hov = mouse_in_rq && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
-                if (mzt_hover_hit(ui, &b, mouse_in_rq)) {
-                    ui->hover_text = ui->mouse_x >= b.x + b.width - 48.0f && qt != NULL
-                        ? hover_rating(ui, qt->effective_rating) : hover_track(ui, ipc, qt, path, NULL);
+                int priority = queue_priority(ipc, qt, true);
+                bool on_rating = (ui->mouse_x >= b.x + b.width - 48.0f && qt != NULL);
+                if (on_rating) {
+                    if (mzt_hover_hit(ui, &b, mouse_in_rq)) {
+                        ui->hover_text = hover_rating(ui, qt->effective_rating);
+                    }
+                } else {
+                    const char *rq_tip = hover_track(ui, ipc, qt, NULL, priority);
+                    if (rq_tip != NULL && mzt_hover_hit(ui, &b, mouse_in_rq)) {
+                        ui->hover_text = rq_tip;
+                    }
                 }
                 bool selected = ush_selection_contains(ui->rs_queue_sel, (size_t)qi);
                 uint32_t rbg = selected ? th->row_selected : is_cur ? th->row_playing
                     : hov ? th->row_hover : (qi % 2 == 1 ? th->row_alt : th->surface_content);
                 if (rbg != th->surface_content) {
                     mzt_emit_fill_xywh(ui, (uint32_t)rrid, b.x + 1.0f, b.y, b.width - 1.0f, b.height, 0.0f, rbg, rq_clip);
-                }
-                if (is_cur) {
-                    mzt_emit_fill_xywh(ui, (uint32_t)rrid, b.x + 1.0f, b.y, 3.5f, b.height, 0.0f, th->ok_green, rq_clip);
                 }
                 if (!ui->player_focus && queue_focused && focus_row == (size_t)qi) {
                     gishur_box focus_box = b;
@@ -10382,14 +10498,13 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
 
                 gishur_box nb = {b.x + 4.0f, b.y, 24.0f, b.height, gishur_attach_idx_invalid(), 0U};
                 uint32_t detail_fg = mzt_row_detail(th, selected, is_cur, th->text_muted);
-                int priority = queue_priority(ipc, qt, true);
                 bool has_number_badge = emit_queue_number_indicator(ui, (uint32_t)rrid, &nb, qt, priority, rq_clip);
                 if (is_cur && !has_number_badge) {
                     float isz = 11.0f;
-                    mzt_emit_image_xywh(ui, (uint32_t)rrid, MZT_IMG_PLAY,
-                                        nb.x + nb.width - isz - 1.0f,
-                                        floorf(nb.y + (nb.height - isz) * 0.5f),
-                                        isz, isz, 0.0f, th->ok_green, rq_clip);
+                    emit_playing_eq_glyph(ui, (uint32_t)rrid, ipc,
+                                          nb.x + nb.width - isz - 1.0f,
+                                          floorf(nb.y + (nb.height - isz) * 0.5f),
+                                          isz, th->ok_green, rq_clip);
                 } else if (!has_number_badge) {
                     const char *nstr = mzt_arena_printf(ui, "%d", qi + 1);
                     mzt_emit_text(ui, (uint32_t)rrid, &nb, nstr, STYLE_CAPTION, detail_fg, false, true, rq_clip);
@@ -10422,7 +10537,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 mzt_label label = {ID_RS_QUEUE_LIST, COL_KIND_TITLE, occ[0] ? occ : path,
                                    .focused = queue_focused && focus_row == (size_t)qi};
                 emit_queue_title(ui, label, (uint32_t)rrid, tb, qt, priority, queue_indicator_title(ui, ipc, qt, title),
-                                 is_cur ? STYLE_SMALL_BOLD : STYLE_SMALL_MEDIUM, title_fg, rq_clip);
+                                 is_cur ? STYLE_SMALL_BOLD : STYLE_SMALL_MEDIUM, title_fg,
+                                 hov && !on_rating, rq_clip);
             }
             mzt_sort_list_cmds_by_layer(ui, rq_cmd_start);
             if (has_rq_vp) {

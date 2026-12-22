@@ -1576,7 +1576,7 @@ static void raster_view_icons(mzt_renderer *r, int sz) {
     free(buf);
 }
 
-/* Circular Adwaita blue play overlay with subtle drop shadow & white play triangle (32x32 logical). */
+/* Circular Adwaita blue play overlay with subtle drop shadow & white play triangle (44x44 logical). */
 static void raster_play_overlay(mzt_renderer *r, uint32_t slot, int sz, uint32_t accent_col) {
     if (sz <= 0) return;
     uint8_t *rgba = (uint8_t *)calloc((size_t)sz * (size_t)sz, 4U);
@@ -1585,18 +1585,18 @@ static void raster_play_overlay(mzt_renderer *r, uint32_t slot, int sz, uint32_t
     unpack_u32(accent_col, ac);
     float s = (float)sz / 64.0f;
     float inv_s = 1.0f / s;
-    static const float tx[3] = {26.0f, 43.0f, 26.0f};
-    static const float ty[3] = {20.5f, 31.0f, 41.5f};
+    static const float tx[3] = {25.5f, 43.5f, 25.5f};
+    static const float ty[3] = {20.0f, 31.0f, 42.0f};
 
     for (int y = 0; y < sz; ++y) {
         float py = ((float)y + 0.5f) * inv_s;
         for (int x = 0; x < sz; ++x) {
             float px = ((float)x + 0.5f) * inv_s;
             float pix[4] = {ac[0], ac[1], ac[2], 0.0f};
-            float sd_sh = sd_circle(px, py, 32.0f, 33.5f, 24.5f);
-            float sh_a = 0.28f * clampf(1.0f - maxf(sd_sh, 0.0f) / 6.5f, 0.0f, 1.0f);
+            float sd_sh = sd_circle(px, py, 32.0f, 33.0f, 25.0f);
+            float sh_a = 0.28f * clampf(1.0f - maxf(sd_sh, 0.0f) / 6.0f, 0.0f, 1.0f);
             if (sh_a > 0.0f) over_straight(pix, 0.0f, 0.0f, 0.0f, sh_a);
-            float dc = sd_circle(px, py, 32.0f, 31.0f, 24.0f);
+            float dc = sd_circle(px, py, 32.0f, 31.0f, 24.75f);
             float cc = clampf(0.5f - dc * s, 0.0f, 1.0f);
             if (cc > 0.0f) over_straight(pix, ac[0], ac[1], ac[2], cc);
             float dt = sd_polygon(px, py, tx, ty, 3);
@@ -2962,7 +2962,7 @@ void mzt_icon_bank_sync(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *t
 
     bool scale_changed = (!bank->static_uploaded || bank->uploaded_scale_key != scale_key);
     int star_sz = mzt_icon_phys_px(16.0f, scale);
-    int play_ov_sz = mzt_icon_phys_px(32.0f, scale);
+    int play_ov_sz = mzt_icon_phys_px(44.0f, scale);
 
     if (scale_changed) {
         int heart_sz = mzt_icon_phys_px(18.0f, scale);
@@ -2977,7 +2977,7 @@ void mzt_icon_bank_sync(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *t
         raster_star_mask(r, MZT_IMG_STAR_FULL, star_sz);
         raster_star_mask(r, MZT_IMG_STAR_EMPTY, star_sz);
         raster_star_half_colored(r, MZT_IMG_STAR_HALF_SEL, star_sz,
-                                 MZT_RGBA(255, 255, 255, 255), MZT_RGBA(255, 255, 255, 96));
+                                 MZT_RGBA(255, 255, 255, 255), MZT_RGBA(255, 255, 255, 64));
         raster_heart(r, MZT_IMG_HEART_OUTLINE, heart_sz, false);
         raster_heart(r, MZT_IMG_HEART_FILLED, heart_sz, true);
         raster_dislike(r, MZT_IMG_DISLIKE, heart_sz);

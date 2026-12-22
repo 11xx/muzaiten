@@ -12420,18 +12420,21 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     }
                 }
 
-                /* 35c. Pin #6 card play overlay hit target (ONLY on playable item 0 & playable collection 1, NOT artist 2!) */
+                /* 35c. Pin #6 / #25 card play overlay hit target (44x44, ONLY when hovered/selected and playable) */
                 if (sb_ok) {
+                    float prev_mx = ui->mouse_x, prev_my = ui->mouse_y;
+                    ui->mouse_x = 0.0f;
+                    ui->mouse_y = 0.0f;
+                    mzt_ext_sel_clear(ui);
                     (void)mzt_ui_build_frame(ui, width, height, sbst, rnd, &uf);
                     gishur_box play0 = {0}, play1 = {0}, card0 = {0}, card1 = {0}, card2 = {0}, card4 = {0};
+                    bool any_play_idle = false;
                     bool has_p0 = false, has_p1 = false, has_p2 = false;
                     bool has_c0 = false, has_c1 = false, has_c2 = false, has_c4 = false;
                     for (int hi = 0; hi < ui->ext_hit_count; ++hi) {
                         const mzt_ext_hit *h = &ui->ext_hits[hi];
                         if (h->kind == MZT_EXT_HIT_CARD_PLAY) {
-                            if (h->index == 0) { has_p0 = true; play0 = h->rect; }
-                            if (h->index == 1) { has_p1 = true; play1 = h->rect; }
-                            if (h->index == 2) { has_p2 = true; }
+                            any_play_idle = true;
                         } else if (h->kind == MZT_EXT_HIT_CARD) {
                             if (h->index == 0) { has_c0 = true; card0 = h->rect; }
                             if (h->index == 1) { has_c1 = true; card1 = h->rect; }
@@ -12439,15 +12442,50 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                             if (h->index == 4) { has_c4 = true; card4 = h->rect; }
                         }
                     }
-                    bool overlay_ok = has_p0 && has_p1 && !has_p2 && has_c0 && has_c1 && has_c2 && has_c4;
+                    if (has_c0) {
+                        ui->mouse_x = card0.x + 12.0f;
+                        ui->mouse_y = card0.y + 12.0f;
+                        (void)mzt_ui_build_frame(ui, width, height, sbst, rnd, &uf);
+                        for (int hi = 0; hi < ui->ext_hit_count; ++hi) {
+                            const mzt_ext_hit *h = &ui->ext_hits[hi];
+                            if (h->kind == MZT_EXT_HIT_CARD_PLAY && h->index == 0) { has_p0 = true; play0 = h->rect; }
+                        }
+                    }
+                    if (has_c1) {
+                        ui->mouse_x = card1.x + 12.0f;
+                        ui->mouse_y = card1.y + 12.0f;
+                        (void)mzt_ui_build_frame(ui, width, height, sbst, rnd, &uf);
+                        for (int hi = 0; hi < ui->ext_hit_count; ++hi) {
+                            const mzt_ext_hit *h = &ui->ext_hits[hi];
+                            if (h->kind == MZT_EXT_HIT_CARD_PLAY && h->index == 1) { has_p1 = true; play1 = h->rect; }
+                        }
+                    }
+                    if (has_c2) {
+                        ui->mouse_x = card2.x + 12.0f;
+                        ui->mouse_y = card2.y + 12.0f;
+                        (void)mzt_ui_build_frame(ui, width, height, sbst, rnd, &uf);
+                        for (int hi = 0; hi < ui->ext_hit_count; ++hi) {
+                            const mzt_ext_hit *h = &ui->ext_hits[hi];
+                            if (h->kind == MZT_EXT_HIT_CARD_PLAY && h->index == 2) { has_p2 = true; }
+                        }
+                    }
+                    ui->mouse_x = prev_mx;
+                    ui->mouse_y = prev_my;
+                    bool overlay_ok = !any_play_idle && has_p0 && has_p1 && !has_p2 &&
+                                      fabsf(play0.width - 44.0f) < 0.5f && fabsf(play0.height - 44.0f) < 0.5f &&
+                                      fabsf(play1.width - 44.0f) < 0.5f && fabsf(play1.height - 44.0f) < 0.5f &&
+                                      has_c0 && has_c1 && has_c2 && has_c4;
                     if (!overlay_ok) {
-                        fprintf(stderr, "smoke-layout: slice-b card play overlay presence failed (p0=%d p1=%d p2=%d)\n",
-                                has_p0, has_p1, has_p2);
+                        fprintf(stderr, "smoke-layout: slice-b card play overlay presence failed (idle=%d p0=%d(%.0fx%.0f) p1=%d(%.0fx%.0f) p2=%d)\n",
+                                any_play_idle, has_p0, play0.width, play0.height, has_p1, play1.width, play1.height, has_p2);
                         sb_ok = false;
                     }
 
                     /* Click play overlay on item 0 -> sends play_now, does NOT navigate into detail */
                     if (sb_ok) {
+                        ui->mouse_x = card0.x + 12.0f;
+                        ui->mouse_y = card0.y + 12.0f;
+                        (void)mzt_ui_build_frame(ui, width, height, sbst, rnd, &uf);
                         (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
                         send_mouse_btn_ev(ui, sb_ipc, true, SDL_BUTTON_LEFT,
                                           play0.x + play0.width * 0.5f, play0.y + play0.height * 0.5f, 1U);
@@ -12457,12 +12495,17 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                                       (strstr(wire_buf, "\"extension-catalogue-detail\"") == NULL) &&
                                       (ui->ext_nav_count == 0);
                         /* Click play overlay on collection item 1 -> sends play-collection, does NOT open detail */
+                        ui->mouse_x = card1.x + 12.0f;
+                        ui->mouse_y = card1.y + 12.0f;
+                        (void)mzt_ui_build_frame(ui, width, height, sbst, rnd, &uf);
                         send_mouse_btn_ev(ui, sb_ipc, true, SDL_BUTTON_LEFT,
                                           play1.x + play1.width * 0.5f, play1.y + play1.height * 0.5f, 1U);
                         (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
                         bool qp1_ok = (strstr(wire_buf, "\"extension-catalogue-direct-action\"") != NULL) &&
                                       (strstr(wire_buf, "\"action\":\"play-collection\"") != NULL) &&
                                       (ui->ext_nav_count == 0);
+                        ui->mouse_x = prev_mx;
+                        ui->mouse_y = prev_my;
                         if (!qp0_ok || !qp1_ok) {
                             fprintf(stderr, "smoke-layout: slice-b card play overlay click failed (qp0=%d qp1=%d wire=%s)\n",
                                     qp0_ok, qp1_ok, wire_buf);

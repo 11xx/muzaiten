@@ -373,6 +373,202 @@ int main(void) {
     liked();
     shelves();
     album_scrollbar();
+
+    /* Pin #24 + #25: carousel end padding, 36x36 arrows, and hover-only 44x44 play overlay */
+    {
+        CHECK(mzt_ipc_ext_catalogue_browse(client, "home", NULL));
+        sent("\"destination\":\"home\"");
+        reply("{\"ok\":true,\"serial\":30,\"items\":["
+              "{\"title\":\"C0\",\"playable\":true},"
+              "{\"title\":\"C1\",\"playable\":true},"
+              "{\"title\":\"C2\",\"playable\":true},"
+              "{\"title\":\"C3\",\"playable\":true},"
+              "{\"title\":\"C4\",\"playable\":true},"
+              "{\"title\":\"C5\",\"playable\":true},"
+              "{\"title\":\"C6\",\"playable\":true},"
+              "{\"title\":\"C7\",\"playable\":true},"
+              "{\"title\":\"C8\",\"playable\":true},"
+              "{\"title\":\"C9\",\"playable\":true},"
+              "{\"title\":\"Other\",\"kind\":\"artist\"}"
+              "],\"presentation\":{\"components\":["
+              "{\"kind\":\"grid\",\"title\":\"Deck\",\"rows\":[0,1,2,3,4,5,6,7,8,9]},"
+              "{\"kind\":\"grid\",\"title\":\"Artists\",\"rows\":[10]}]}}");
+        mzt_ext_sel_clear(ui);
+        ui->mouse_x = 0.0f;
+        ui->mouse_y = 0.0f;
+        draw(640);
+        CHECK(ui->ext_carousel_count >= 1);
+        gishur_box car = ui->ext_carousels[0].rect;
+        gishur_box c0 = {0};
+        bool found_c0 = false;
+        for (int i = 0; i < ui->ext_hit_count; ++i) {
+            CHECK(ui->ext_hits[i].kind != MZT_EXT_HIT_CARD_PLAY);
+            if (ui->ext_hits[i].kind == MZT_EXT_HIT_CARD && ui->ext_hits[i].index == 0) {
+                found_c0 = true;
+                c0 = ui->ext_hits[i].rect;
+            }
+        }
+        CHECK(found_c0);
+        /* Hover card 0 -> 44x44 play overlay appears and 36x36 next arrow appears */
+        ui->mouse_x = c0.x + 12.0f;
+        ui->mouse_y = c0.y + 12.0f;
+        draw(640);
+        bool found_p0 = false, found_nxt = false;
+        gishur_box p0 = {0}, nxt = {0};
+        for (int i = 0; i < ui->ext_hit_count; ++i) {
+            if (ui->ext_hits[i].kind == MZT_EXT_HIT_CARD_PLAY && ui->ext_hits[i].index == 0) {
+                found_p0 = true;
+                p0 = ui->ext_hits[i].rect;
+            }
+            if (ui->ext_hits[i].kind == MZT_EXT_HIT_CAROUSEL_NEXT && ui->ext_hits[i].index == 0) {
+                found_nxt = true;
+                nxt = ui->ext_hits[i].rect;
+            }
+        }
+        CHECK(found_p0 && p0.width == 44.0f && p0.height == 44.0f);
+        CHECK(found_nxt && nxt.width == 36.0f && nxt.height == 36.0f);
+        /* Scroll to end -> last card stops cleanly to the left of the right arrow footprint */
+        double max_sx = ui->ext_sec_scroll[0].sb.last_max_scroll;
+        CHECK(max_sx > 44.0);
+        mzt_ext_sec_set_scroll_x(ui, 0, max_sx, max_sx);
+        ui->mouse_x = car.x + 16.0f;
+        ui->mouse_y = car.y + 16.0f;
+        draw(640);
+        bool found_last = false;
+        gishur_box last_card = {0};
+        for (int i = 0; i < ui->ext_hit_count; ++i) {
+            if (ui->ext_hits[i].kind == MZT_EXT_HIT_CARD && ui->ext_hits[i].index == 9) {
+                found_last = true;
+                last_card = ui->ext_hits[i].rect;
+            }
+        }
+        CHECK(found_last && last_card.x + last_card.width <= nxt.x - 3.5f);
+    }
+
+    /* Pin #12, #14, #15, #16: row visual polish and tooltip hygiene in Queue view */
+    {
+        const mzt_theme *dark = mzt_theme_get(MZT_THEME_DARK);
+        const mzt_theme *light = mzt_theme_get(MZT_THEME_LIGHT);
+        CHECK(((dark->star_empty >> 24) & 0xFFU) <= 48U);
+        CHECK(((light->star_empty >> 24) & 0xFFU) <= 48U);
+        CHECK((dark->star_filled & 0xFFU) >= 220U);
+
+        mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+        mzt_track qitems[3];
+        memset(qitems, 0, sizeof(qitems));
+        qitems[0].index = 0;
+        snprintf(qitems[0].occurrence_id, sizeof(qitems[0].occurrence_id), "occ-0");
+        snprintf(qitems[0].title, sizeof(qitems[0].title), "Short");
+        snprintf(qitems[0].artist, sizeof(qitems[0].artist), "Art");
+        snprintf(qitems[0].album, sizeof(qitems[0].album), "Alb");
+        snprintf(qitems[0].path, sizeof(qitems[0].path), "muzaiten-ext:fixture/opaque-id");
+        qitems[1].index = 1;
+        snprintf(qitems[1].occurrence_id, sizeof(qitems[1].occurrence_id), "occ-1");
+        snprintf(qitems[1].title, sizeof(qitems[1].title), "Gone");
+        snprintf(qitems[1].artist, sizeof(qitems[1].artist), "Art");
+        snprintf(qitems[1].album, sizeof(qitems[1].album), "Alb");
+        snprintf(qitems[1].path, sizeof(qitems[1].path), "/music/gone.flac");
+        qitems[1].missing = true;
+        qitems[2].index = 2;
+        snprintf(qitems[2].occurrence_id, sizeof(qitems[2].occurrence_id), "occ-2");
+        snprintf(qitems[2].title, sizeof(qitems[2].title),
+                 "An Extraordinarily Long Track Title That Will Definitely Overflow The Queue Title Column "
+                 "Even On A Wide Desktop Viewport With Very Generous Column Proportions");
+        snprintf(qitems[2].artist, sizeof(qitems[2].artist), "Art");
+        snprintf(qitems[2].album, sizeof(qitems[2].album), "Alb");
+        snprintf(qitems[2].path, sizeof(qitems[2].path), "/music/long.flac");
+
+        mzt_ipc_state syn = *state;
+        syn.queue_items = qitems;
+        syn.queue_count = 3U;
+        syn.queue_total = 3;
+        syn.queue_slice_offset = 0;
+        syn.queue_revision = 40U;
+        syn.queue_slice_revision = 40U;
+        syn.initial_queue_done = true;
+        syn.is_playing = true;
+        syn.current_index = 0;
+        snprintf(syn.current_occurrence_id, sizeof(syn.current_occurrence_id), "occ-0");
+        syn.queue_can_generate = true;
+        mzt_queue_frame_sync(ui, &syn);
+
+        umber_frame f;
+        ui->mouse_x = 0.0f;
+        ui->mouse_y = 0.0f;
+        CHECK(mzt_ui_build_frame(ui, 1280, 640, &syn, renderer, &f));
+
+        /* Pin #12: no green left border bar on playing row; Pin #15: 3 ok_green EQ bars in # column */
+        int idx_col = -1, title_col = -1;
+        for (int c = 0; c < ui->active_col_count; ++c) {
+            if (ui->active_cols[c].col_kind == COL_KIND_INDEX) idx_col = c;
+            if (ui->active_cols[c].col_kind == COL_KIND_TITLE) title_col = c;
+        }
+        CHECK(idx_col >= 0 && title_col >= 0);
+        int eq_bars = 0;
+        for (uint32_t i = 0U; i < f.count; ++i) {
+            const umber_command *cmd = &f.commands[i];
+            if (cmd->kind == UMBER_FILL && cmd->element == (uint32_t)ID_ROW_BASE) {
+                CHECK(!(cmd->colour == ui->theme->ok_green && cmd->w <= 5.0f));
+            }
+            if (cmd->kind == UMBER_FILL && cmd->element == (uint32_t)(ID_ROW_BASE + 1U + (uint32_t)idx_col) &&
+                cmd->colour == ui->theme->ok_green) {
+                eq_bars++;
+            }
+            /* Pin #13: load more button is ghost style without border at rest */
+            if (cmd->element == (uint32_t)ID_BTN_LOAD_MORE) {
+                CHECK(cmd->kind != UMBER_BORDER);
+                CHECK(cmd->kind != UMBER_FILL);
+            }
+        }
+        CHECK(eq_bars == 3);
+
+        /* Pin #14: short ext row shows NO raw URI tooltip; missing row shows File unavailable; truncated title shows full title */
+        gishur_box r0 = {0}, r1 = {0}, t2 = {0};
+        CHECK(mzt_find_box(&ui->last_gframe, ID_ROW_BASE, &r0));
+        CHECK(mzt_find_box(&ui->last_gframe, ID_ROW_BASE + 16U, &r1));
+        CHECK(mzt_find_box(&ui->last_gframe, ID_ROW_BASE + 32U + 1U + (uint64_t)title_col, &t2));
+
+        ui->mouse_x = r0.x + 80.0f;
+        ui->mouse_y = r0.y + r0.height * 0.5f;
+        ui->hover_deadline_ms = mzt_now_ms() - 1.0;
+        CHECK(mzt_ui_build_frame(ui, 1280, 640, &syn, renderer, &f));
+        CHECK(!ui->hover_visible && ui->hover_text == NULL);
+
+        ui->mouse_x = r1.x + 80.0f;
+        ui->mouse_y = r1.y + r1.height * 0.5f;
+        ui->hover_deadline_ms = mzt_now_ms() - 1.0;
+        CHECK(mzt_ui_build_frame(ui, 1280, 640, &syn, renderer, &f));
+        CHECK(ui->hover_visible && ui->hover_text != NULL &&
+              strstr(ui->hover_text, "File unavailable") != NULL &&
+              strstr(ui->hover_text, "/music/") == NULL);
+
+        ui->mouse_x = t2.x + 12.0f;
+        ui->mouse_y = t2.y + t2.height * 0.5f;
+        ui->hover_deadline_ms = mzt_now_ms() - 1.0;
+        CHECK(mzt_ui_build_frame(ui, 1280, 640, &syn, renderer, &f));
+        CHECK(ui->hover_visible && ui->hover_text != NULL &&
+              strstr(ui->hover_text, "Extraordinarily Long Track Title") != NULL &&
+              strstr(ui->hover_text, "/music/") == NULL);
+
+        /* Pin #13 hover: ghost button shows rounded btn_hover fill */
+        gishur_box lmb = {0};
+        CHECK(mzt_find_box(&ui->last_gframe, ID_BTN_LOAD_MORE, &lmb));
+        ui->mouse_x = lmb.x + lmb.width * 0.5f;
+        ui->mouse_y = lmb.y + lmb.height * 0.5f;
+        CHECK(mzt_ui_build_frame(ui, 1280, 640, &syn, renderer, &f));
+        bool found_hov_fill = false;
+        for (uint32_t i = 0U; i < f.count; ++i) {
+            const umber_command *cmd = &f.commands[i];
+            if (cmd->element == (uint32_t)ID_BTN_LOAD_MORE) {
+                CHECK(cmd->kind != UMBER_BORDER);
+                if (cmd->kind == UMBER_FILL && cmd->colour == ui->theme->btn_hover) {
+                    found_hov_fill = true;
+                }
+            }
+        }
+        CHECK(found_hov_fill);
+    }
+
     close(peer);
     mzt_ui_destroy(ui);
     mzt_ipc_destroy(client);

@@ -1568,6 +1568,8 @@ struct mzt_ui {
     bool hover_visible;
     const char *hover_text;
     gishur_box hover_box;
+    int hover_album_play_idx;
+    gishur_box hover_album_play_box;
 
     /* Menu bar, anchored context menus, modals & floating popovers */
     int open_menu_idx; /* -1 or 0..9 */

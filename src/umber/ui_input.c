@@ -12198,6 +12198,12 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                         return true;
                     }
                 }
+                if (ui->hover_album_play_idx == aidx &&
+                    mzt_point_in_box(mx, my, &ui->hover_album_play_box)) {
+                    (void)queue_library_selection_ex(ui, ipc, st, MZT_LIBRARY_QUEUE_PLAY,
+                                                     "", "", al, 1U, NULL);
+                    return true;
+                }
                 const char *alb = al->album;
                 const char *akey = al->selection_key[0] ? al->selection_key : al->album;
                 SDL_Keymod amods = SDL_GetModState();

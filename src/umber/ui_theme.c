@@ -54,7 +54,7 @@ static const mzt_theme THEME_LIGHT = {
     .scroll_hover        = MZT_RGBA(0, 0, 0, 96),
 
     .star_filled         = MZT_RGBA(51, 51, 51, 255),    /* #333333 */
-    .star_empty          = MZT_RGBA(36, 36, 36, 110),    /* #242424 @ alpha 110 */
+    .star_empty          = MZT_RGBA(36, 36, 36, 48),     /* #242424 @ alpha 48 */
     .folder_blue         = MZT_RGBA(53, 132, 228, 255),  /* #3584e4 */
 
     .ok_green            = MZT_RGBA(63, 160, 95, 255),   /* #3fa05f status_good */
@@ -126,8 +126,8 @@ static const mzt_theme THEME_DARK = {
     .scroll_thumb        = MZT_RGBA(255, 255, 255, 56),
     .scroll_hover        = MZT_RGBA(255, 255, 255, 97),
 
-    .star_filled         = MZT_RGBA(204, 204, 204, 255), /* #cccccc */
-    .star_empty          = MZT_RGBA(235, 235, 235, 110), /* #ebebeb @ alpha 110 */
+    .star_filled         = MZT_RGBA(235, 235, 235, 255), /* #ebebeb */
+    .star_empty          = MZT_RGBA(255, 255, 255, 42),  /* #ffffff @ alpha 42 */
     .folder_blue         = MZT_RGBA(98, 160, 234, 255),
 
     .ok_green            = MZT_RGBA(63, 160, 95, 255),   /* #3fa05f */
