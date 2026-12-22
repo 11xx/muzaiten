@@ -6449,17 +6449,20 @@ def send(kind, **body):
 def ref(service, item, key):
     return dict(service=service, item=item, key=key)
 def track(key, typed):
-    credit = {"name": "Artist Alpha"}
+    credits = [{"name": "Artist Alpha"}]
     release = {"title": "Album One"}
     if typed:
-        credit["artist"] = ref(artist_service, artist_item, "artist-42")
+        credits = [
+            {"name": "Artist Alpha", "join": " & ", "artist": ref(artist_service, artist_item, "artist-42")},
+            {"name": "Artist Beta", "artist": ref(artist_service, artist_item, "artist-99")},
+        ]
         release["ref"] = ref(service, release_item, "edition-13")
     elif key == "radio-error":
-        credit["artist"] = ref(artist_service, "undeclared-performer", "artist-42")
+        credits[0]["artist"] = ref(artist_service, "undeclared-performer", "artist-42")
         release["ref"] = ref(service, "undeclared-edition", "edition-13")
     return {
         "ref": ref(service, "recording", key), "subject_kind": "recording", "scope": "account",
-        "fields": {"title": key, "duration_ms": 10000, "credits": [credit]},
+        "fields": {"title": key, "duration_ms": 10000, "credits": credits},
         "release": release,
         "listing": dict(ref(service, "recording", key), scope="account", playable=True),
     }
@@ -6489,7 +6492,9 @@ for line in sys.stdin:
             if subject["key"] == "go-unready":
                 send("notify", name="status", data=dict(context, capability="catalogue", state="unavailable"))
                 send("reply", id=rid, error=dict(context, code="unavailable"))
-            elif subject in (ref(artist_service, artist_item, "artist-42"), ref(service, release_item, "edition-13")):
+            elif subject in (ref(artist_service, artist_item, "artist-42"),
+                             ref(artist_service, artist_item, "artist-99"),
+                             ref(service, release_item, "edition-13")):
                 kind = "artist" if subject["item"] == artist_item else "release"
                 send("reply", id=rid, result=dict(context, item=dict(
                     ref=subject, subject_kind=kind, scope="account",
@@ -6594,6 +6599,24 @@ for line in sys.stdin:
         QCOMPARE(result.value(u"extension_id"_s).toString(), id);
         QVERIFY(result.value(u"route_id"_s) != route);
         QVERIFY(ok(client.request(u"extension-catalogue-close"_s, {{u"route_id"_s, result.value(u"route_id"_s)}})));
+    }
+
+    const auto artistLinks = links.value(u"artists"_s).toArray();
+    QCOMPARE(artistLinks.size(), 2);
+    QCOMPARE(artistLinks.at(0).toObject().value(u"name"_s).toString(), u"Artist Alpha"_s);
+    QCOMPARE(artistLinks.at(0).toObject().value(u"key"_s).toString(), u"artist-42"_s);
+    QCOMPARE(artistLinks.at(1).toObject().value(u"name"_s).toString(), u"Artist Beta"_s);
+    QCOMPARE(artistLinks.at(1).toObject().value(u"key"_s).toString(), u"artist-99"_s);
+    {
+        const auto secondWithName = artistLinks.at(1).toObject();
+        const auto res1 = navigate(linked.value(u"occurrence_id"_s), u"artist"_s, secondWithName);
+        QVERIFY2(ok(res1), qPrintable(QJsonDocument(res1).toJson(QJsonDocument::Compact)));
+        QVERIFY(ok(client.request(u"extension-catalogue-close"_s, {{u"route_id"_s, res1.value(u"route_id"_s)}})));
+        auto secondNoName = secondWithName;
+        secondNoName.remove(u"name"_s);
+        const auto res2 = navigate(linked.value(u"occurrence_id"_s), u"artist"_s, secondNoName);
+        QVERIFY2(ok(res2), qPrintable(QJsonDocument(res2).toJson(QJsonDocument::Compact)));
+        QVERIFY(ok(client.request(u"extension-catalogue-close"_s, {{u"route_id"_s, res2.value(u"route_id"_s)}})));
     }
 
     const auto artist = links.value(u"artist"_s).toObject();

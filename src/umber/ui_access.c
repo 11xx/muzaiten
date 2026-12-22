@@ -534,8 +534,8 @@ static void extensions(mzt_access *a, const char *p) {
     node(a, p, box(a, ID_EXT_FORWARD), "extensions/forward", "button", "Forward", "",
          history_state && history_state->cursor + 1 < history_state->count ? ENABLED : 0, ACT);
     editor(a, p, box(a, ID_EXT_SEARCH_BOX), "extensions/query", "Search catalogue", &u->ext_search_input, false);
-    button(a, p, box(a, ID_EXT_SEARCH_CLEAR), "extensions/clear", "Clear search");
-    button(a, p, box(a, ID_EXT_SEARCH_BTN), "extensions/search", "Search");
+    if (p6_text_input_text(&u->ext_search_input)[0] != '\0' && u->ext_search_anim_t > 0.35f)
+        button(a, p, box(a, ID_EXT_SEARCH_CLEAR), "extensions/clear", "Clear search");
     button(a, p, box(a, ID_EXT_MORE_BTN), "extensions/more", "More");
     button(a, p, box(a, ID_EXT_ACCT_BTN), "extensions/accounts", "Accounts");
     button(a, p, box(a, ID_EXT_RETRY_BTN), "extensions/retry", "Retry");
@@ -546,7 +546,8 @@ static void extensions(mzt_access *a, const char *p) {
     static const char *const labels[] = {
         "", "Destination", "More destinations", "Back", "Section", "Album", "Play", "Tracks", "Column", "Track",
         "Rating", "Play", "More actions", "Previous", "Next", "Load more", "Load more", "Restore shelves",
-        [MZT_EXT_HIT_EDIT_OBSERVED] = "Edit playlist"
+        [MZT_EXT_HIT_EDIT_OBSERVED] = "Edit playlist",
+        [MZT_EXT_HIT_DETAIL_CREDIT] = "Artist"
     };
     for (int i = 0; i < u->ext_hit_count; ++i) {
         const mzt_ext_hit *h = &u->ext_hits[i];
@@ -590,6 +591,18 @@ static void extensions(mzt_access *a, const char *p) {
                                           ? &s->ext_sections[j] : NULL);
         } else if (h->kind == MZT_EXT_HIT_COMP_ACTION && (size_t)j < s->ext_action_count) {
             name = s->ext_actions[j].label;
+        } else if (h->kind == MZT_EXT_HIT_DETAIL_CREDIT) {
+            role = "link";
+            if (s->ext_has_detail_root) {
+                if (j >= 0 && j < s->ext_detail_root.credit_count) {
+                    const mzt_ext_credit *cr = &s->ext_detail_root.credits[j];
+                    name = cr->name[0] ? cr->name : (cr->artist_key[0] ? cr->artist_key : "Artist");
+                } else if (j == -1) {
+                    name = s->ext_detail_root.artist_name[0]
+                        ? s->ext_detail_root.artist_name
+                        : (s->ext_detail_root.artist[0] ? s->ext_detail_root.artist : "Artist");
+                }
+            }
         } else if (h->kind == MZT_EXT_HIT_SEC_HDR) {
             if ((size_t)j < s->ext_section_count) name = s->ext_sections[j].title;
             else if (j >= 0 && j < u->ext_disc_shelf_count) name = u->ext_disc_shelves[j].title;

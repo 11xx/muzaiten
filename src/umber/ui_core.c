@@ -1224,6 +1224,7 @@ void mzt_blur_all_text_inputs(mzt_ui *ui) {
     if (ui == NULL) return;
     p6_text_input_set_focused(&ui->search_input, false, 0ULL);
     p6_text_input_set_focused(&ui->ext_search_input, false, 0ULL);
+    mzt_ext_search_sync_target(ui, p6_text_input_text(&ui->ext_search_input)[0] != '\0', mzt_now_ms());
     p6_text_input_set_focused(&ui->ext_install_input, false, 0ULL);
     p6_text_input_set_focused(&ui->ext_signin_text_input, false, 0ULL);
     p6_text_input_set_focused(&ui->ext_prefs_input, false, 0ULL);
@@ -4137,6 +4138,26 @@ bool mzt_ui_tick(mzt_ui *ui, double now_ms) {
         dirty = true;
     }
 
+    bool ext_search_want = ui->ext_search_input.focused || p6_text_input_text(&ui->ext_search_input)[0] != '\0';
+    mzt_ext_search_sync_target(ui, ext_search_want, now_ms);
+    if (ui->ext_search_anim_active) {
+        double elapsed = now_ms - ui->ext_search_anim_start_ms;
+        const double dur_ms = 180.0;
+        if (elapsed <= 0.0) {
+            ui->ext_search_anim_t = ui->ext_search_anim_from;
+        } else if (elapsed >= dur_ms) {
+            ui->ext_search_anim_t = ui->ext_search_anim_target;
+            ui->ext_search_anim_active = false;
+        } else {
+            double u = elapsed / dur_ms;
+            double inv = 1.0 - u;
+            double eased = 1.0 - inv * inv * inv;
+            ui->ext_search_anim_t = ui->ext_search_anim_from +
+                (ui->ext_search_anim_target - ui->ext_search_anim_from) * (float)eased;
+        }
+        dirty = true;
+    }
+
     if (ui->status_notice[0] != '\0' && ui->status_notice_until_ms > 0.0 && now_ms >= ui->status_notice_until_ms) {
         ui->status_notice[0] = '\0';
         ui->status_notice_until_ms = 0.0;
@@ -4170,6 +4191,7 @@ bool mzt_ui_is_animating(const mzt_ui *ui) {
 bool mzt_ui_needs_continuous_frames(const mzt_ui *ui) {
     if (ui == NULL) return false;
     if (ui->art_fade_active) return true;
+    if (ui->view == MZT_VIEW_EXTENSIONS && ui->ext_search_anim_active) return true;
     if (ui->view == MZT_VIEW_EXTENSIONS && ui->ext_cache_repaint) return true;
     bool has_overlay = mzt_has_any_overlay(ui);
     int surface = history_surface(ui);
@@ -5090,6 +5112,7 @@ static void ext_show_visit(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, bo
     ui->ext_subtab = visit->destination_index;
     cat_copy(ui->ext_active_dest, sizeof(ui->ext_active_dest), visit->entry.destination);
     (void)p6_text_input_set_text(&ui->ext_search_input, visit->entry.query);
+    mzt_ext_search_sync_target(ui, ui->ext_search_input.focused || visit->entry.query[0] != '\0', mzt_now_ms());
     ui->ext_scroll_y = visit->scroll_y;
     mzt_smooth_cancel(&ui->ext_smooth);
     mzt_ext_cancel_carousel_scrolls(ui);
@@ -5544,21 +5567,53 @@ static bool ext_is_tier_a_browse(const mzt_ipc_state *st) {
            strcasecmp(st->ext_destination, "explore") == 0;
 }
 
+void mzt_ext_search_sync_target(mzt_ui *ui, bool open, double now_ms) {
+    if (ui == NULL) return;
+    float tgt = open ? 1.0f : 0.0f;
+    if (ui->system_reduced_motion) {
+        ui->ext_search_anim_t = tgt;
+        ui->ext_search_anim_from = tgt;
+        ui->ext_search_anim_target = tgt;
+        ui->ext_search_anim_start_ms = now_ms;
+        ui->ext_search_anim_active = false;
+        return;
+    }
+    if (ui->ext_search_anim_active && fabsf(ui->ext_search_anim_target - tgt) < 0.001f) {
+        return;
+    }
+    if (!ui->ext_search_anim_active && fabsf(ui->ext_search_anim_t - tgt) < 0.001f) {
+        ui->ext_search_anim_target = tgt;
+        return;
+    }
+    ui->ext_search_anim_from = ui->ext_search_anim_t;
+    ui->ext_search_anim_target = tgt;
+    ui->ext_search_anim_start_ms = now_ms;
+    ui->ext_search_anim_active = true;
+}
+
+float mzt_ext_search_pill_width(const mzt_ui *ui) {
+    const float collapsed_w = 28.0f;
+    const float expanded_w = 220.0f;
+    if (ui == NULL) return collapsed_w;
+    float t = ui->ext_search_anim_t;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    return floorf(collapsed_w + (expanded_w - collapsed_w) * t + 0.5f);
+}
+
 const char *mzt_ext_refresh_label(const mzt_ipc_state *st, char *buf, size_t size) {
+    (void)buf;
+    (void)size;
     if (!st->ext_cached && !st->ext_saved_tail) return NULL;
+    bool failed = st->ext_detail_load_failed && !st->ext_loading;
     if (!mzt_ext_is_finite_detail(st)) {
-        if (st->ext_saved_tail) {
-            snprintf(buf, size, "%zu confirmed", st->ext_item_count - st->ext_saved_tail);
-            return buf;
-        }
+        if (st->ext_saved_tail) return st->ext_loading ? "Refreshing..." : "Saved view";
         if (st->ext_loading) return "Refreshing saved view...";
         return st->ext_cached_complete ? "Saved view" : "Partial saved view";
     }
-    bool failed = st->ext_detail_load_failed && !st->ext_loading;
     if (failed && st->ext_cached) return "Saved view only";
-    size_t confirmed = st->ext_cached ? 0 : st->ext_item_count - st->ext_saved_tail;
-    snprintf(buf, size, "%s%zu/%zu confirmed", failed ? "" : "Refreshing · ", confirmed, st->ext_item_count);
-    return buf;
+    if (failed) return "Refresh failed";
+    return "Refreshing...";
 }
 
 const char *mzt_ext_page_label(const mzt_ipc_state *st, const mzt_ext_section *shelf) {

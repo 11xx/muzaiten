@@ -25,6 +25,8 @@ typedef struct mzt_extension_session {
     uint64_t process_generation;
 } mzt_extension_session;
 
+enum { MZT_TRACK_MAX_NAV_ARTISTS = 8 };
+
 typedef struct mzt_entity_link {
     mzt_extension_session session;
     char destination[128];
@@ -32,7 +34,16 @@ typedef struct mzt_entity_link {
     char item[65];
     char key[513];
     char kind[32];
+    char name[128];
 } mzt_entity_link;
+
+typedef struct mzt_nav_artist {
+    char name[128];
+    char destination[128];
+    char service[65];
+    char item[65];
+    char key[513];
+} mzt_nav_artist;
 
 typedef struct mzt_local_source {
     char file[128];
@@ -47,6 +58,8 @@ typedef struct mzt_track_navigation {
     mzt_entity_link artist;
     mzt_entity_link album;
     mzt_extension_session radio;
+    mzt_nav_artist nav_artists[MZT_TRACK_MAX_NAV_ARTISTS];
+    int nav_artist_count;
 } mzt_track_navigation;
 
 typedef struct mzt_track {
@@ -799,6 +812,17 @@ typedef struct mzt_ext_account {
     bool is_brand;
 } mzt_ext_account;
 
+enum { MZT_EXT_MAX_CREDITS = 12 };
+
+typedef struct mzt_ext_credit {
+    char name[128];
+    char join[32];
+    bool has_artist;
+    char artist_service[48];
+    char artist_item[48];
+    char artist_key[128];
+} mzt_ext_credit;
+
 typedef struct mzt_ext_item {
     char display_identity[65];
     char occurrence_key[513];
@@ -825,6 +849,8 @@ typedef struct mzt_ext_item {
     char artist_item[48];
     char artist_key[128];
     char artist_name[128];
+    mzt_ext_credit credits[MZT_EXT_MAX_CREDITS];
+    int credit_count;
     char section_header[96];
     double duration_sec;
     int track_number;

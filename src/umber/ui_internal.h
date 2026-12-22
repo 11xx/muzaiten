@@ -293,6 +293,7 @@ typedef enum mzt_ext_hit_kind {
     MZT_EXT_HIT_PAGE_LOAD_MORE,
     MZT_EXT_HIT_EMPTY_RESTORE_SHELVES,
     MZT_EXT_HIT_EDIT_OBSERVED,
+    MZT_EXT_HIT_DETAIL_CREDIT,
 } mzt_ext_hit_kind;
 
 typedef struct mzt_ext_hit {
@@ -1871,6 +1872,12 @@ struct mzt_ui {
     int ext_cache_ordinal;
     bool ext_cache_repaint;
     p6_text_input ext_search_input;
+    float ext_search_anim_t;
+    float ext_search_anim_from;
+    float ext_search_anim_target;
+    double ext_search_anim_start_ms;
+    bool ext_search_anim_active;
+    gishur_box ext_dest_overflow_btn_box;
     double ext_scroll_y;
     double last_ext_max_scroll;
     mzt_smooth_scroller ext_smooth;
@@ -2718,6 +2725,8 @@ void mzt_history_apply_pending_selection(mzt_history_pane *pane, const mzt_ipc_s
 void mzt_ush_selection_restore(ush_selection *sel, const size_t *rows, size_t count,
                                size_t total, int anchor, int focus);
 const char *mzt_ext_refresh_label(const mzt_ipc_state *st, char *buf, size_t size);
+void mzt_ext_search_sync_target(mzt_ui *ui, bool open, double now_ms);
+float mzt_ext_search_pill_width(const mzt_ui *ui);
 const char *mzt_ext_page_label(const mzt_ipc_state *st, const mzt_ext_section *shelf);
 void mzt_ext_cancel_carousel_scrolls(mzt_ui *ui);
 void mzt_ext_carousels_clear(mzt_ui *ui);

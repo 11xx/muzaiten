@@ -2995,12 +2995,14 @@ static void set_search_focus(mzt_ui *ui, bool focus, SDL_Window *win) {
 
 static void set_ext_search_focus(mzt_ui *ui, bool focus, SDL_Window *win) {
     if (ui == NULL) return;
+    double now = mzt_now_ms();
     if (focus) {
         mzt_blur_all_text_inputs(ui);
-        p6_text_input_set_focused(&ui->ext_search_input, true, (uint64_t)mzt_now_ms());
+        p6_text_input_set_focused(&ui->ext_search_input, true, (uint64_t)now);
     } else {
         p6_text_input_set_focused(&ui->ext_search_input, false, 0ULL);
     }
+    mzt_ext_search_sync_target(ui, focus || p6_text_input_text(&ui->ext_search_input)[0] != '\0', now);
     mzt_sync_text_input_mode(ui, win);
 }
 
@@ -11685,18 +11687,22 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             return true;
         }
         if (hit_id == ID_EXT_SEARCH_BOX) {
+            bool was_collapsed = (ui->ext_search_anim_t < 0.08f && !ui->ext_search_input.focused &&
+                                  p6_text_input_text(&ui->ext_search_input)[0] == '\0');
             set_ext_search_focus(ui, true, win);
-            gishur_box tb = ui->last_ext_search_text_box;
-            if (tb.width <= 1.0f) {
-                tb = (gishur_box){hit_rect.x + 8.0f, hit_rect.y, hit_rect.width - 16.0f, hit_rect.height,
-                                  gishur_attach_idx_invalid(), 0U};
+            if (!was_collapsed) {
+                gishur_box tb = ui->last_ext_search_text_box;
+                if (tb.width <= 1.0f) {
+                    tb = (gishur_box){hit_rect.x + 26.0f, hit_rect.y, fmaxf(4.0f, hit_rect.width - 36.0f),
+                                      hit_rect.height, gishur_attach_idx_invalid(), 0U};
+                }
+                bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+                mzt_text_geom_ctx gctx;
+                p6_text_geom geom = mzt_make_text_geom(&gctx, ui, STYLE_SMALL);
+                (void)p6_text_input_mouse_down(&ui->ext_search_input, mx - tb.x, tb.width, shift,
+                                               (uint64_t)mzt_now_ms(), &geom);
+                mzt_sync_text_input_mode(ui, win);
             }
-            bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
-            mzt_text_geom_ctx gctx;
-            p6_text_geom geom = mzt_make_text_geom(&gctx, ui, STYLE_SMALL);
-            (void)p6_text_input_mouse_down(&ui->ext_search_input, mx - tb.x, tb.width, shift,
-                                           (uint64_t)mzt_now_ms(), &geom);
-            mzt_sync_text_input_mode(ui, win);
             return true;
         }
         if (hit_id == ID_AS_FILTER_CLEAR) {
@@ -11926,10 +11932,6 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 set_ext_search_focus(ui, true, win);
                 return true;
             }
-            if (hit_id == ID_EXT_SEARCH_BTN) {
-                mzt_ext_visit_search(ui, ipc, st, p6_text_input_text(&ui->ext_search_input));
-                return true;
-            }
             if (hit_id == ID_EXT_ACCT_BTN) {
                 bool was_open = ui->ext_acct_popover_open;
                 mzt_close_all_popups(ui);
@@ -11998,6 +12000,31 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                     return true;
                 case MZT_EXT_HIT_DETAIL_OVERFLOW:
                     open_ext_detail_overflow_menu(ui, eh->rect.x, eh->rect.y + eh->rect.height + 2.0f, st);
+                    return true;
+                case MZT_EXT_HIT_DETAIL_CREDIT:
+                    if (st != NULL && st->ext_has_detail_root) {
+                        mzt_ext_item nav_it;
+                        memset(&nav_it, 0, sizeof(nav_it));
+                        if (eh->index >= 0 && eh->index < st->ext_detail_root.credit_count) {
+                            const mzt_ext_credit *cr = &st->ext_detail_root.credits[eh->index];
+                            if (cr->has_artist && cr->artist_key[0] != '\0') {
+                                cat_copy(nav_it.service, sizeof(nav_it.service), cr->artist_service);
+                                cat_copy(nav_it.item_type, sizeof(nav_it.item_type), cr->artist_item);
+                                cat_copy(nav_it.key, sizeof(nav_it.key), cr->artist_key);
+                                cat_copy(nav_it.kind, sizeof(nav_it.kind), "artist");
+                                cat_copy(nav_it.title, sizeof(nav_it.title), cr->name[0] ? cr->name : "Artist");
+                                mzt_ext_visit_detail(ui, ipc, st, &nav_it);
+                            }
+                        } else if (eh->index == -1 && st->ext_detail_root.artist_key[0] != '\0') {
+                            cat_copy(nav_it.service, sizeof(nav_it.service), st->ext_detail_root.artist_service);
+                            cat_copy(nav_it.item_type, sizeof(nav_it.item_type), st->ext_detail_root.artist_item);
+                            cat_copy(nav_it.key, sizeof(nav_it.key), st->ext_detail_root.artist_key);
+                            cat_copy(nav_it.kind, sizeof(nav_it.kind), "artist");
+                            cat_copy(nav_it.title, sizeof(nav_it.title),
+                                     st->ext_detail_root.artist_name[0] ? st->ext_detail_root.artist_name : "Artist");
+                            mzt_ext_visit_detail(ui, ipc, st, &nav_it);
+                        }
+                    }
                     return true;
                 case MZT_EXT_HIT_EDIT_OBSERVED:
                     if (ui->observed.edit_id[0] &&
@@ -13012,6 +13039,9 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 if (ui->ext_search_input.preedit_len > 0U) {
                     p6_text_input_clear_preedit(&ui->ext_search_input);
                 } else {
+                    if (ui->ext_search_input.len > 0U) {
+                        (void)p6_text_input_clear(&ui->ext_search_input);
+                    }
                     set_ext_search_focus(ui, false, win);
                 }
                 return true;
@@ -13230,6 +13260,11 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         }
 
         if (key == SDLK_F && mzt_kb_norm_mod(key, mod) == SDL_KMOD_CTRL) {
+            if (ui->view == MZT_VIEW_EXTENSIONS) {
+                set_ext_search_focus(ui, true, win);
+                p6_text_input_select_all(&ui->ext_search_input);
+                return true;
+            }
             mzt_psb_target pt = panel_search_target_for_view(ui);
             if (pt != MZT_PSB_NONE) {
                 mzt_psb_open(ui, pt, win);
@@ -13241,6 +13276,10 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             return true;
         }
         if (key == SDLK_SLASH && !ctrl && !shift && !(mod & (SDL_KMOD_ALT | SDL_KMOD_GUI))) {
+            if (ui->view == MZT_VIEW_EXTENSIONS) {
+                set_ext_search_focus(ui, true, win);
+                return true;
+            }
             mzt_psb_target pt = panel_search_target_for_view(ui);
             if (pt != MZT_PSB_NONE) {
                 mzt_psb_open(ui, pt, win);

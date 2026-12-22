@@ -473,6 +473,31 @@ static void playerbar_and_files_search(mzt_ipc *ipc) {
     free(mock_files);
 }
 
+static void extensions_chrome_access(void) {
+    mzt_ui_set_view(ui, MZT_VIEW_EXTENSIONS);
+    ui->ext_search_input.focused = false;
+    (void)p6_text_input_clear(&ui->ext_search_input);
+    ui->ext_search_anim_t = 0.0f;
+    ui->ext_search_anim_target = 0.0f;
+    ui->ext_search_anim_active = false;
+    build(800);
+    assert(!strcmp(get("extensions/back")->name, "Back"));
+    assert(!strcmp(get("extensions/forward")->name, "Forward"));
+    assert(get("extensions/query") != NULL);
+    assert(find("extensions/search") == NULL);
+    assert(find("extensions/clear") == NULL);
+
+    /* Non-empty query expands the pill and exposes clear button */
+    assert(p6_text_input_set_text(&ui->ext_search_input, "jazz"));
+    ui->system_reduced_motion = true;
+    build(800);
+    assert(get("extensions/clear") != NULL);
+    assert(find("extensions/search") == NULL);
+    (void)p6_text_input_clear(&ui->ext_search_input);
+    ui->ext_search_input.focused = false;
+    ui->system_reduced_motion = false;
+}
+
 int main(void) {
     assert(getenv("MUZAITEN_STATE_ROOT"));
     mzt_paths paths;
@@ -497,6 +522,7 @@ int main(void) {
     scrobblers_access(ipc);
     scrobbler_threshold();
     playerbar_and_files_search(ipc);
+    extensions_chrome_access();
     for (int i = MZT_VIEW_QUEUE; i <= MZT_VIEW_DIAGNOSTICS; ++i) {
         mzt_ui_set_view(ui, (mzt_view)i);
         build(800);

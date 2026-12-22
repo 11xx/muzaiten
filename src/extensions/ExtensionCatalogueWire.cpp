@@ -900,7 +900,7 @@ std::optional<Track> projectTrackFromItem(
         if (const auto *name = std::get_if<QString>(&item.fields.name))
             track.title = *name;
     }
-    TrackEntityReferences entities{extensionId, {}, {}};
+    TrackEntityReferences entities{extensionId, {}, {}, {}};
     if (const auto *credits = std::get_if<QVector<Credit>>(&item.fields.credits)) {
         for (const auto &credit : *credits) {
             track.artistName += credit.name + credit.join.value_or(QString());
@@ -909,6 +909,7 @@ std::optional<Track> projectTrackFromItem(
                     && isEffectivePublicCatalogueSource(*routing, extensionId, *credit.artist)
                     && isPublicCatalogueArtist(declaredServices, *credit.artist)))) {
                 entities.artists.append(credit.artist->ref);
+                entities.artistNames.append(credit.name);
                 if (track.extensionArtistKey.isEmpty() && !credit.artist->ref.key.startsWith("name-"_L1))
                     track.extensionArtistKey = credit.artist->ref.key;
             }

@@ -569,6 +569,299 @@ int main(void) {
         CHECK(found_hov_fill);
     }
 
+    /* Pins #3, #4, #5, #8, #10, #11, #23 Part 1: Extensions subheader chrome and multi-artist credits */
+    {
+        /* Pin #10: mzt_ext_refresh_label never emits internal confirmed counts or middle dots */
+        {
+            char lbuf[96];
+            mzt_ipc_state rs;
+            memset(&rs, 0, sizeof(rs));
+            rs.ext_cached = true;
+            rs.ext_in_detail = true;
+            strcpy(rs.ext_collection_kind, "finite");
+            rs.ext_item_count = 109U;
+            rs.ext_total_count = 109;
+            rs.ext_loading = true;
+            const char *lbl = mzt_ext_refresh_label(&rs, lbuf, sizeof(lbuf));
+            CHECK(lbl != NULL && !strstr(lbl, "confirmed") && !strstr(lbl, "\xC2\xB7"));
+            rs.ext_cached = false;
+            rs.ext_saved_tail = 50U;
+            lbl = mzt_ext_refresh_label(&rs, lbuf, sizeof(lbuf));
+            CHECK(lbl != NULL && !strstr(lbl, "confirmed") && !strstr(lbl, "\xC2\xB7"));
+            rs.ext_loading = false;
+            rs.ext_detail_load_failed = true;
+            lbl = mzt_ext_refresh_label(&rs, lbuf, sizeof(lbuf));
+            CHECK(lbl != NULL && !strcmp(lbl, "Refresh failed") && !strstr(lbl, "confirmed"));
+            rs.ext_cached = true;
+            rs.ext_saved_tail = 0U;
+            lbl = mzt_ext_refresh_label(&rs, lbuf, sizeof(lbuf));
+            CHECK(lbl != NULL && !strcmp(lbl, "Saved view only"));
+            rs.ext_collection_kind[0] = '\0';
+            rs.ext_detail_load_failed = false;
+            rs.ext_total_count = 0;
+            lbl = mzt_ext_refresh_label(&rs, lbuf, sizeof(lbuf));
+            CHECK(lbl != NULL && !strstr(lbl, "confirmed") && !strstr(lbl, "\xC2\xB7"));
+        }
+
+        /* Open live extension with 3 destinations and verify Pins #3, #5, #8, #11 */
+        mzt_ui_set_view(ui, MZT_VIEW_EXTENSIONS);
+        mzt_ui_set_demo_mode(ui, false);
+        ui->ext_search_input.focused = false;
+        (void)p6_text_input_clear(&ui->ext_search_input);
+        ui->ext_search_anim_t = 0.0f;
+        ui->ext_search_anim_target = 0.0f;
+        ui->ext_search_anim_active = false;
+        ui->system_reduced_motion = false;
+        mzt_ext_nav_clear(ui);
+
+        /* Ensure clean browse state on a live extension with destinations */
+        (void)drain();
+        CHECK(mzt_ipc_fetch_extensions_status(client));
+        sent("extensions-status");
+        reply("{\"ok\":true,\"extensions\":[{\"id\":\"example\",\"name\":\"Example Service\","
+              "\"enabled\":true,\"connected\":true,\"has_catalogue\":true,\"state\":\"ready\","
+              "\"granted\":[\"catalogue\"],"
+              "\"destinations\":[{\"id\":\"home\",\"label\":\"Home\"},"
+              "{\"id\":\"explore\",\"label\":\"Explore\"},{\"id\":\"library\",\"label\":\"Library\"}]}]}");
+        CHECK(mzt_ipc_ext_catalogue_browse(client, "home", NULL));
+        sent("extension-catalogue-browse");
+        reply("{\"ok\":true,\"serial\":99,\"items\":[{\"title\":\"Home Item\",\"artist\":\"A\","
+              "\"source\":{\"service\":\"svc\",\"item\":\"album\",\"key\":\"alb-1\"}}]}");
+        ui->ext_history = NULL;
+        mzt_ext_visit_destination(ui, client, state, "example", 0, "home", false);
+        (void)drain();
+        reply("{\"ok\":true,\"serial\":100,\"items\":[{\"title\":\"Home Item\",\"artist\":\"A\","
+              "\"source\":{\"service\":\"svc\",\"item\":\"album\",\"key\":\"alb-1\"}}]}");
+
+        umber_frame f;
+        ui->mouse_x = 0.0f;
+        ui->mouse_y = 0.0f;
+        CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &f));
+
+        /* Pin #3: Back and Forward are 26x26 icon-only buttons using chevron glyphs */
+        gishur_box b_sh = {0}, b_bk = {0}, b_fw = {0}, b_ti = {0}, b_db = {0}, b_sb = {0}, b_sbtn = {0};
+        CHECK(mzt_find_box(&ui->last_gframe, ID_EXT_SUBHDR, &b_sh));
+        CHECK(mzt_find_box(&ui->last_gframe, ID_EXT_BACK, &b_bk));
+        CHECK(mzt_find_box(&ui->last_gframe, ID_EXT_FORWARD, &b_fw));
+        CHECK(b_bk.width == 26.0f && b_fw.width == 26.0f);
+        bool bk_icon = false, fw_icon = false;
+        for (uint32_t i = 0U; i < f.count; ++i) {
+            const umber_command *cmd = &f.commands[i];
+            if (cmd->element == ID_EXT_BACK) {
+                CHECK(cmd->kind != UMBER_TEXT);
+                if (cmd->kind == UMBER_IMAGE && cmd->ref == MZT_IMG_CHEVRON_LEFT) bk_icon = true;
+            }
+            if (cmd->element == ID_EXT_FORWARD) {
+                CHECK(cmd->kind != UMBER_TEXT);
+                if (cmd->kind == UMBER_IMAGE && cmd->ref == MZT_IMG_CHEVRON_RIGHT) fw_icon = true;
+            }
+        }
+        CHECK(bk_icon && fw_icon);
+
+        /* Pin #3 tooltips */
+        ui->mouse_x = b_bk.x + 12.0f;
+        ui->mouse_y = b_bk.y + 12.0f;
+        ui->hover_deadline_ms = mzt_now_ms() - 1.0;
+        CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &f));
+        CHECK(ui->hover_text != NULL && !strcmp(ui->hover_text, "Back"));
+        ui->mouse_x = b_fw.x + 12.0f;
+        ui->mouse_y = b_fw.y + 12.0f;
+        ui->hover_deadline_ms = mzt_now_ms() - 1.0;
+        CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &f));
+        CHECK(ui->hover_text != NULL && !strcmp(ui->hover_text, "Forward"));
+
+        /* Pin #11: redundant extension service name omitted on plain browse root */
+        CHECK(!mzt_find_box(&ui->last_gframe, ID_EXT_TITLE, &b_ti));
+
+        /* Pin #5: destination pills centered relative to ID_EXT_SUBHDR at 1280px */
+        CHECK(mzt_find_box(&ui->last_gframe, ID_EXT_DEST_BAR, &b_db));
+        float min_px = 1e9f, max_px = -1e9f;
+        int pill_n = 0;
+        for (int hi = 0; hi < ui->ext_hit_count; ++hi) {
+            if (ui->ext_hits[hi].kind == MZT_EXT_HIT_DEST_PILL) {
+                if (ui->ext_hits[hi].rect.x < min_px) min_px = ui->ext_hits[hi].rect.x;
+                float rx = ui->ext_hits[hi].rect.x + ui->ext_hits[hi].rect.width;
+                if (rx > max_px) max_px = rx;
+                pill_n++;
+            }
+        }
+        CHECK(pill_n >= 2);
+        float pills_cx = (min_px + max_px) * 0.5f;
+        float bar_cx = b_sh.x + b_sh.width * 0.5f;
+        CHECK(fabsf(pills_cx - bar_cx) <= 2.0f);
+
+        /* Narrow window clamps pills cleanly inside ID_EXT_DEST_BAR without overlapping controls */
+        CHECK(mzt_ui_build_frame(ui, 720, 640, state, renderer, &f));
+        CHECK(mzt_find_box(&ui->last_gframe, ID_EXT_DEST_BAR, &b_db));
+        for (int hi = 0; hi < ui->ext_hit_count; ++hi) {
+            if (ui->ext_hits[hi].kind == MZT_EXT_HIT_DEST_PILL) {
+                CHECK(ui->ext_hits[hi].rect.x >= b_db.x - 0.5f);
+                CHECK(ui->ext_hits[hi].rect.x + ui->ext_hits[hi].rect.width <= b_db.x + b_db.width + 0.5f);
+            }
+        }
+
+        /* Pin #8: merged animated search pill */
+        CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &f));
+        CHECK(mzt_find_box(&ui->last_gframe, ID_EXT_SEARCH_BOX, &b_sb));
+        CHECK(!mzt_find_box(&ui->last_gframe, ID_EXT_SEARCH_BTN, &b_sbtn));
+        CHECK(b_sb.width == 28.0f);
+        CHECK(!mzt_ui_needs_continuous_frames(ui));
+        bool has_search_icon = false;
+        for (uint32_t i = 0U; i < f.count; ++i) {
+            if (f.commands[i].element == ID_EXT_SEARCH_BOX &&
+                f.commands[i].kind == UMBER_IMAGE &&
+                f.commands[i].ref == MZT_IMG_NAV_SEARCH) {
+                has_search_icon = true;
+            }
+        }
+        CHECK(has_search_icon);
+
+        /* Ctrl+F opens and focuses pill inside Extensions view */
+        key(SDLK_F, SDL_KMOD_CTRL);
+        CHECK(ui->view == MZT_VIEW_EXTENSIONS && ui->ext_search_input.focused);
+        double t0 = ui->ext_search_anim_start_ms;
+        CHECK(ui->ext_search_anim_active && mzt_ui_needs_continuous_frames(ui));
+        CHECK(mzt_ui_tick(ui, t0 + 90.0));
+        CHECK(ui->ext_search_anim_t > 0.2f && ui->ext_search_anim_t < 0.99f);
+        CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &f));
+        CHECK(mzt_find_box(&ui->last_gframe, ID_EXT_SEARCH_BOX, &b_sb));
+        CHECK(b_sb.width > 50.0f && b_sb.width < 220.0f);
+        CHECK(mzt_ui_tick(ui, t0 + 250.0));
+        CHECK(!ui->ext_search_anim_active && !mzt_ui_needs_continuous_frames(ui));
+        CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &f));
+        CHECK(mzt_find_box(&ui->last_gframe, ID_EXT_SEARCH_BOX, &b_sb));
+        CHECK(b_sb.width == 220.0f);
+
+        /* Type query -> inline clear appears; Enter submits and ID_EXT_TITLE shows Search: <q> */
+        CHECK(p6_text_input_set_text(&ui->ext_search_input, "duo"));
+        CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &f));
+        gishur_box b_clr = {0};
+        CHECK(mzt_find_box(&ui->last_gframe, ID_EXT_SEARCH_CLEAR, &b_clr));
+        key(SDLK_RETURN, SDL_KMOD_NONE);
+        sent("\"query\":\"duo\"");
+        reply("{\"ok\":true,\"serial\":101,\"items\":[]}");
+        CHECK(!ui->ext_search_input.focused);
+        CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &f));
+        CHECK(mzt_find_box(&ui->last_gframe, ID_EXT_TITLE, &b_ti));
+
+        /* '/' opens pill; Escape clears non-empty text, blurs, and collapses under reduced motion */
+        ui->system_reduced_motion = true;
+        key(SDLK_SLASH, SDL_KMOD_NONE);
+        CHECK(ui->view == MZT_VIEW_EXTENSIONS && ui->ext_search_input.focused);
+        CHECK(!ui->ext_search_anim_active && ui->ext_search_anim_t == 1.0f);
+        key(SDLK_ESCAPE, SDL_KMOD_NONE);
+        CHECK(!ui->ext_search_input.focused && p6_text_input_text(&ui->ext_search_input)[0] == '\0');
+        CHECK(!ui->ext_search_anim_active && ui->ext_search_anim_t == 0.0f);
+        CHECK(!mzt_ui_needs_continuous_frames(ui));
+        CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &f));
+        CHECK(mzt_find_box(&ui->last_gframe, ID_EXT_SEARCH_BOX, &b_sb));
+        CHECK(b_sb.width == 28.0f);
+        ui->system_reduced_motion = false;
+
+        /* Pin #4 + Pin #23 Part 1: multi-artist credits[], breadcrumb Home glyph, and clickable artist spans */
+        mzt_ext_item det_req = {0};
+        snprintf(det_req.service, sizeof(det_req.service), "svc");
+        snprintf(det_req.item_type, sizeof(det_req.item_type), "album");
+        snprintf(det_req.key, sizeof(det_req.key), "alb-multi");
+        snprintf(det_req.kind, sizeof(det_req.kind), "release");
+        snprintf(det_req.title, sizeof(det_req.title), "Collab LP");
+        mzt_ext_visit_detail(ui, client, state, &det_req);
+        sent("extension-catalogue-detail");
+        reply("{\"ok\":true,\"route_id\":\"R\",\"serial\":102,\"total_count\":1,"
+              "\"item\":{\"kind\":\"release\",\"title\":\"Collab LP\",\"released\":\"2026\","
+              "\"source\":{\"service\":\"svc\",\"item\":\"album\",\"key\":\"alb-multi\"},"
+              "\"credits\":["
+              "{\"name\":\"Alice\",\"join\":\" & \",\"artist\":{\"service\":\"svc\",\"item\":\"artist\",\"key\":\"art-alice\"}},"
+              "{\"name\":\"Bob\",\"join\":\" feat. \",\"artist\":{\"service\":\"svc\",\"item\":\"artist\",\"key\":\"art-bob\"}},"
+              "{\"name\":\"Unlinked Guest\"}"
+              "]},"
+              "\"items\":[{\"kind\":\"track\",\"title\":\"Track 1\",\"artist\":\"Alice & Bob\","
+              "\"source\":{\"service\":\"svc\",\"item\":\"track\",\"key\":\"trk-1\"}}]}");
+        CHECK(state->ext_has_detail_root);
+        CHECK(state->ext_detail_root.credit_count == 3);
+        CHECK(state->ext_detail_root.credits[0].has_artist &&
+              !strcmp(state->ext_detail_root.credits[0].artist_key, "art-alice") &&
+              !strcmp(state->ext_detail_root.credits[0].join, " & "));
+        CHECK(state->ext_detail_root.credits[1].has_artist &&
+              !strcmp(state->ext_detail_root.credits[1].artist_key, "art-bob") &&
+              !strcmp(state->ext_detail_root.credits[1].join, " feat. "));
+        CHECK(!state->ext_detail_root.credits[2].has_artist &&
+              !strcmp(state->ext_detail_root.credits[2].name, "Unlinked Guest"));
+        CHECK(!strcmp(state->ext_detail_root.artist_key, "art-alice"));
+
+        CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &f));
+        /* Pin #4: Home glyph present in breadcrumbs on Home > Collab LP */
+        bool has_home_glyph = false;
+        for (uint32_t i = 0U; i < f.count; ++i) {
+            if (f.commands[i].element == ID_EXT_BREADCRUMBS &&
+                f.commands[i].kind == UMBER_IMAGE &&
+                f.commands[i].ref == MZT_IMG_HOME) {
+                has_home_glyph = true;
+            }
+        }
+        CHECK(has_home_glyph);
+
+        /* Distinct clickable hit rects for Alice and Bob, with non-clickable " & " gap between them */
+        int credit_hits = 0;
+        gishur_box alice_b = {0}, bob_b = {0};
+        for (int hi = 0; hi < ui->ext_hit_count; ++hi) {
+            if (ui->ext_hits[hi].kind == MZT_EXT_HIT_DETAIL_CREDIT) {
+                credit_hits++;
+                if (ui->ext_hits[hi].index == 0) alice_b = ui->ext_hits[hi].rect;
+                if (ui->ext_hits[hi].index == 1) bob_b = ui->ext_hits[hi].rect;
+            }
+        }
+        CHECK(credit_hits == 2);
+        CHECK(alice_b.width > 10.0f && bob_b.width > 10.0f);
+        CHECK(bob_b.x > alice_b.x + alice_b.width + 2.0f);
+        float sep_x = (alice_b.x + alice_b.width + bob_b.x) * 0.5f;
+        float sep_y = alice_b.y + alice_b.height * 0.5f;
+        const mzt_ext_hit *sep_hit = mzt_ext_hit_at(ui, sep_x, sep_y);
+        CHECK(sep_hit == NULL || sep_hit->kind != MZT_EXT_HIT_DETAIL_CREDIT);
+
+        /* Clicking Bob navigates specifically to art-bob */
+        SDL_Event click_bob = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_DOWN, .button = SDL_BUTTON_LEFT,
+            .down = true, .clicks = 1, .x = bob_b.x + bob_b.width * 0.5f, .y = bob_b.y + bob_b.height * 0.5f}};
+        CHECK(mzt_ui_handle_event(ui, &click_bob, client, NULL));
+        sent("\"key\":\"art-bob\"");
+        reply("{\"ok\":true,\"route_id\":\"R\",\"serial\":103,\"item\":{\"kind\":\"artist\",\"title\":\"Bob\"},\"items\":[]}");
+
+        /* Umber mzt_track parses entity_links.artists array into nav_artists[] */
+        CHECK(mzt_ipc_fetch_queue(client, 0, 50, false));
+        sent("\"command\":\"queue\"");
+        reply("{\"ok\":true,\"tracks\":["
+              "{\"index\":0,\"title\":\"Multi\",\"artist\":\"Alice & Bob\",\"path\":\"muzaiten-ext:example/m1\","
+              "\"occurrence_id\":\"occ-m1\",\"entity_links\":{"
+              "\"artist\":{\"extension_id\":\"example\",\"connection_id\":\"c1\",\"connection_generation\":1,\"process_generation\":1,"
+              "\"type\":\"catalogue-detail\",\"destination\":\"home\",\"service\":\"svc\",\"item\":\"artist\",\"key\":\"art-alice\",\"kind\":\"artist\"},"
+              "\"artists\":["
+              "{\"extension_id\":\"example\",\"connection_id\":\"c1\",\"connection_generation\":1,\"process_generation\":1,"
+              "\"type\":\"catalogue-detail\",\"destination\":\"home\",\"service\":\"svc\",\"item\":\"artist\",\"key\":\"art-alice\",\"kind\":\"artist\",\"name\":\"Alice\"},"
+              "{\"extension_id\":\"example\",\"connection_id\":\"c1\",\"connection_generation\":1,\"process_generation\":1,"
+              "\"type\":\"catalogue-detail\",\"destination\":\"home\",\"service\":\"svc\",\"item\":\"artist\",\"key\":\"art-bob\",\"kind\":\"artist\",\"name\":\"Bob\"}"
+              "]}}]}");
+        CHECK(state->queue_count == 1U);
+        CHECK(state->queue_items[0].navigation.nav_artist_count == 2);
+        CHECK(!strcmp(state->queue_items[0].navigation.nav_artists[0].name, "Alice"));
+        CHECK(!strcmp(state->queue_items[0].navigation.nav_artists[0].key, "art-alice"));
+        CHECK(!strcmp(state->queue_items[0].navigation.nav_artists[1].name, "Bob"));
+        CHECK(!strcmp(state->queue_items[0].navigation.nav_artists[1].key, "art-bob"));
+
+        /* Legacy single entity_links.artist falls back into nav_artists[0] */
+        CHECK(mzt_ipc_fetch_queue(client, 0, 50, false));
+        sent("\"command\":\"queue\"");
+        reply("{\"ok\":true,\"tracks\":["
+              "{\"index\":0,\"title\":\"Solo\",\"artist\":\"Solo Act\",\"path\":\"muzaiten-ext:example/s1\","
+              "\"occurrence_id\":\"occ-s1\",\"entity_links\":{"
+              "\"artist\":{\"extension_id\":\"example\",\"connection_id\":\"c1\",\"connection_generation\":1,\"process_generation\":1,"
+              "\"type\":\"catalogue-detail\",\"destination\":\"home\",\"service\":\"svc\",\"item\":\"artist\",\"key\":\"art-solo\",\"kind\":\"artist\"}"
+              "}}]}");
+        CHECK(state->queue_count == 1U);
+        CHECK(state->queue_items[0].navigation.nav_artist_count == 1);
+        CHECK(!strcmp(state->queue_items[0].navigation.nav_artists[0].name, "Solo Act"));
+        CHECK(!strcmp(state->queue_items[0].navigation.nav_artists[0].key, "art-solo"));
+    }
+
     close(peer);
     mzt_ui_destroy(ui);
     mzt_ipc_destroy(client);

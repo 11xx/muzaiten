@@ -2200,6 +2200,7 @@ static void parse_entity_link(const mzt_json *obj, const char *kind, mzt_entity_
         return;
     }
     copy_str(out->kind, sizeof(out->kind), kind);
+    copy_str(out->name, sizeof(out->name), mzt_json_str(mzt_json_get(obj, "name"), ""));
 }
 
 bool mzt_ipc_local_source(const mzt_json *obj, mzt_local_source *source) {
@@ -2227,6 +2228,34 @@ static void parse_track_navigation(const mzt_json *obj, mzt_track_navigation *ou
     (void)mzt_ipc_local_source(obj, &out->source);
     const mzt_json *links = mzt_json_get(obj, "entity_links");
     parse_entity_link(mzt_json_get(links, "artist"), "artist", &out->artist);
+    const mzt_json *artists = mzt_json_get(links, "artists");
+    if (artists != NULL && artists->type == MZT_JSON_ARRAY) {
+        size_t na = mzt_json_len(artists);
+        for (size_t i = 0U; i < na && out->nav_artist_count < MZT_TRACK_MAX_NAV_ARTISTS; ++i) {
+            mzt_entity_link entry = {0};
+            parse_entity_link(mzt_json_at(artists, i), "artist", &entry);
+            if (entry.key[0] == '\0') continue;
+            if (out->artist.key[0] == '\0') out->artist = entry;
+            mzt_nav_artist *na_dst = &out->nav_artists[out->nav_artist_count++];
+            memset(na_dst, 0, sizeof(*na_dst));
+            copy_str(na_dst->name, sizeof(na_dst->name), entry.name);
+            copy_str(na_dst->destination, sizeof(na_dst->destination), entry.destination);
+            copy_str(na_dst->service, sizeof(na_dst->service), entry.service);
+            copy_str(na_dst->item, sizeof(na_dst->item), entry.item);
+            copy_str(na_dst->key, sizeof(na_dst->key), entry.key);
+        }
+    }
+    if (out->nav_artist_count == 0 && out->artist.key[0] != '\0') {
+        mzt_nav_artist *na_dst = &out->nav_artists[out->nav_artist_count++];
+        memset(na_dst, 0, sizeof(*na_dst));
+        const char *fallback_name = out->artist.name[0] != '\0'
+            ? out->artist.name : mzt_json_str(mzt_json_get(obj, "artist"), "");
+        copy_str(na_dst->name, sizeof(na_dst->name), fallback_name);
+        copy_str(na_dst->destination, sizeof(na_dst->destination), out->artist.destination);
+        copy_str(na_dst->service, sizeof(na_dst->service), out->artist.service);
+        copy_str(na_dst->item, sizeof(na_dst->item), out->artist.item);
+        copy_str(na_dst->key, sizeof(na_dst->key), out->artist.key);
+    }
     parse_entity_link(mzt_json_get(links, "album"), "release", &out->album);
     if (!parse_navigation_session(mzt_json_get(obj, "extension_radio"), &out->radio))
         out->radio = (mzt_extension_session){0};
@@ -7803,17 +7832,60 @@ static void parse_ext_item(const mzt_json *it, int row_index, uint64_t serial, m
         for (size_t ci = 0U; ci < ncr; ++ci) {
             const mzt_json *cr = mzt_json_at(credits, ci);
             if (cr == NULL || cr->type != MZT_JSON_OBJECT) continue;
+            const char *cname = mzt_json_str(mzt_json_get(cr, "name"), "");
+            const char *cjoin = mzt_json_str(mzt_json_get(cr, "join"), "");
+            bool has_artist = false;
+            const char *asvc = "";
+            const char *aitem = "";
+            const char *akey = "";
             const mzt_json *ca = mzt_json_get(cr, "artist");
             if (ca != NULL && ca->type == MZT_JSON_OBJECT) {
-                const char *akey = mzt_json_str(mzt_json_get(ca, "key"), "");
-                if (akey[0] != '\0' && strncmp(akey, "name-", 5U) != 0) {
-                    copy_str(dst->artist_service, sizeof(dst->artist_service), mzt_json_str(mzt_json_get(ca, "service"), ""));
-                    copy_str(dst->artist_item, sizeof(dst->artist_item), mzt_json_str(mzt_json_get(ca, "item"), ""));
-                    copy_str(dst->artist_key, sizeof(dst->artist_key), akey);
-                    copy_str(dst->artist_name, sizeof(dst->artist_name), mzt_json_str(mzt_json_get(cr, "name"), ""));
-                    break;
+                const char *cand_key = mzt_json_str(mzt_json_get(ca, "key"), "");
+                if (cand_key[0] != '\0' && strncmp(cand_key, "name-", 5U) != 0) {
+                    has_artist = true;
+                    asvc = mzt_json_str(mzt_json_get(ca, "service"), "");
+                    aitem = mzt_json_str(mzt_json_get(ca, "item"), "");
+                    akey = cand_key;
                 }
             }
+            if (has_artist && dst->artist_key[0] == '\0') {
+                copy_str(dst->artist_service, sizeof(dst->artist_service), asvc);
+                copy_str(dst->artist_item, sizeof(dst->artist_item), aitem);
+                copy_str(dst->artist_key, sizeof(dst->artist_key), akey);
+                copy_str(dst->artist_name, sizeof(dst->artist_name), cname);
+            }
+            if ((cname[0] != '\0' || has_artist) && dst->credit_count < MZT_EXT_MAX_CREDITS) {
+                mzt_ext_credit *cd = &dst->credits[dst->credit_count++];
+                memset(cd, 0, sizeof(*cd));
+                copy_str(cd->name, sizeof(cd->name), cname);
+                copy_str(cd->join, sizeof(cd->join), cjoin);
+                cd->has_artist = has_artist;
+                if (has_artist) {
+                    copy_str(cd->artist_service, sizeof(cd->artist_service), asvc);
+                    copy_str(cd->artist_item, sizeof(cd->artist_item), aitem);
+                    copy_str(cd->artist_key, sizeof(cd->artist_key), akey);
+                }
+            }
+        }
+        if (dst->artist[0] == '\0' && dst->credit_count > 0) {
+            size_t pos = 0U;
+            for (int ci = 0; ci < dst->credit_count && pos + 1U < sizeof(dst->artist); ++ci) {
+                const char *cname = dst->credits[ci].name;
+                size_t cl = strlen(cname);
+                if (cl > 0U) {
+                    size_t take = cl < sizeof(dst->artist) - 1U - pos ? cl : sizeof(dst->artist) - 1U - pos;
+                    memcpy(dst->artist + pos, cname, take);
+                    pos += take;
+                }
+                const char *cjoin = dst->credits[ci].join;
+                size_t jl = strlen(cjoin);
+                if (jl > 0U && pos + 1U < sizeof(dst->artist)) {
+                    size_t take = jl < sizeof(dst->artist) - 1U - pos ? jl : sizeof(dst->artist) - 1U - pos;
+                    memcpy(dst->artist + pos, cjoin, take);
+                    pos += take;
+                }
+            }
+            dst->artist[pos] = '\0';
         }
     }
     copy_str(dst->released, sizeof(dst->released), mzt_json_str(mzt_json_get(it, "released"), ""));

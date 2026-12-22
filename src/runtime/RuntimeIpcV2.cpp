@@ -725,12 +725,41 @@ void RuntimeIpcV2::addTrackNavigation(QJsonObject &json, const Track &track) con
                 return target;
             };
             QJsonObject links;
-            for (const auto &artist : track.extensionEntities->artists) {
-                const auto target = targetFor(artist, Artist);
-                if (target.isEmpty()) continue;
-                links.insert(QStringLiteral("artist"), target);
-                break;
+            QJsonArray artistLinks;
+            const qsizetype artistCount = track.extensionEntities->artists.size();
+            QStringList fallbackNames;
+            if (track.extensionEntities->artistNames.isEmpty() && artistCount > 1 && !track.artistName.isEmpty()) {
+                static const QStringList kSeps = {
+                    QStringLiteral(" & "),
+                    QStringLiteral(", "),
+                    QStringLiteral(" feat. "),
+                    QStringLiteral(" ft. "),
+                };
+                for (const auto &sep : kSeps) {
+                    const QStringList parts = track.artistName.split(sep, Qt::SkipEmptyParts);
+                    if (parts.size() == artistCount) {
+                        for (const auto &part : parts) fallbackNames.append(part.trimmed());
+                        break;
+                    }
+                }
             }
+            for (qsizetype i = 0; i < artistCount; ++i) {
+                auto target = targetFor(track.extensionEntities->artists[i], Artist);
+                if (target.isEmpty()) continue;
+                if (!links.contains(QStringLiteral("artist")))
+                    links.insert(QStringLiteral("artist"), target);
+                QString name;
+                if (i < track.extensionEntities->artistNames.size())
+                    name = track.extensionEntities->artistNames[i].trimmed();
+                else if (i < fallbackNames.size())
+                    name = fallbackNames[i];
+                else if (artistCount == 1)
+                    name = track.artistName.trimmed();
+                if (!name.isEmpty())
+                    target.insert(QStringLiteral("name"), name);
+                artistLinks.append(std::move(target));
+            }
+            if (!artistLinks.isEmpty()) links.insert(QStringLiteral("artists"), std::move(artistLinks));
             if (track.extensionEntities->release) {
                 const auto target = targetFor(*track.extensionEntities->release, Release);
                 if (!target.isEmpty()) links.insert(QStringLiteral("album"), target);

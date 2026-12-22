@@ -57,6 +57,7 @@ struct TrackEntityReferences {
     QString extension;
     QVector<EntityReference> artists;
     std::optional<EntityReference> release;
+    QStringList artistNames;
     bool operator==(const TrackEntityReferences &) const = default;
 };
 

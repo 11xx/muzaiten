@@ -1264,8 +1264,25 @@ QJsonObject RuntimeIpcV2::handleTrackEntityDetail(const QJsonObject &args)
     // The visible row's authorization must still match the exact occurrence and live session.
     QJsonObject navigation;
     addTrackNavigation(navigation, *track);
-    const auto current = navigation.value(QStringLiteral("entity_links")).toObject().value(field).toObject();
-    if (current != target)
+    const auto links = navigation.value(QStringLiteral("entity_links")).toObject();
+    bool authorized = links.value(field).toObject() == target;
+    if (!authorized && field == QLatin1String("artist")) {
+        auto withoutName = [](QJsonObject obj) {
+            obj.remove(QStringLiteral("name"));
+            return obj;
+        };
+        const bool targetHasName = target.contains(QStringLiteral("name"));
+        const QJsonObject targetBase = targetHasName ? QJsonObject{} : withoutName(target);
+        const auto artists = links.value(QStringLiteral("artists")).toArray();
+        for (const auto &entry : artists) {
+            const QJsonObject candidate = entry.toObject();
+            if (candidate == target || (!targetHasName && withoutName(candidate) == targetBase)) {
+                authorized = true;
+                break;
+            }
+        }
+    }
+    if (!authorized)
         return makeError(QStringLiteral("Track entity link is no longer available"), QStringLiteral("stale_navigation"));
     const auto session = m_core.m_extensions->readyTrackSession(*track, ExtensionCatalogue::capability);
     const auto kind = parseSubjectKind(target.value(QStringLiteral("kind")).toString());

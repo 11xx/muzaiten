@@ -12371,16 +12371,18 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                         validate_frame_geometry(ui, &ui->last_gframe, vw, vh, "slice-b-browse");
 
                 /* 35a. Unified 1-row Hub Header check */
-                gishur_box b_sh = {0}, b_bk = {0}, b_ti = {0}, b_db = {0}, b_sb = {0}, b_sbtn = {0}, b_ac = {0}, b_mo = {0};
+                gishur_box b_sh = {0}, b_bk = {0}, b_fw = {0}, b_ti = {0}, b_db = {0}, b_sb = {0}, b_sbtn = {0}, b_ac = {0}, b_mo = {0};
                 bool hdr_ok = mzt_find_box(&ui->last_gframe, ID_EXT_SUBHDR, &b_sh) &&
                               mzt_find_box(&ui->last_gframe, ID_EXT_BACK, &b_bk) &&
-                              mzt_find_box(&ui->last_gframe, ID_EXT_TITLE, &b_ti) &&
+                              mzt_find_box(&ui->last_gframe, ID_EXT_FORWARD, &b_fw) &&
+                              !mzt_find_box(&ui->last_gframe, ID_EXT_TITLE, &b_ti) &&
                               mzt_find_box(&ui->last_gframe, ID_EXT_DEST_BAR, &b_db) &&
                               mzt_find_box(&ui->last_gframe, ID_EXT_SEARCH_BOX, &b_sb) &&
-                              mzt_find_box(&ui->last_gframe, ID_EXT_SEARCH_BTN, &b_sbtn) &&
+                              !mzt_find_box(&ui->last_gframe, ID_EXT_SEARCH_BTN, &b_sbtn) &&
                               mzt_find_box(&ui->last_gframe, ID_EXT_ACCT_BTN, &b_ac) &&
                               mzt_find_box(&ui->last_gframe, ID_EXT_MORE_BTN, &b_mo) &&
                               b_sh.height <= 42.0f &&
+                              b_bk.width == 26.0f && b_fw.width == 26.0f &&
                               fabsf(b_bk.y - b_mo.y) <= 4.0f &&
                               fabsf(b_db.y - b_sb.y) <= 4.0f &&
                               !smoke_frame_has_text(&uf, 0U, "\xE2\x80\x94");

@@ -301,8 +301,9 @@ static void refresh_gestures(void) {
         double anchor = ui->ext_scroll_y;
         CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &frame));
         char label[80];
-        snprintf(label, sizeof(label), "Refreshing · %u/700 confirmed", confirmed);
+        snprintf(label, sizeof(label), "Refreshing...");
         CHECK(frame_has(&frame, label));
+        CHECK(!frame_has(&frame, "confirmed"));
         CHECK(frame_has(&frame, "Saved"));
         mzt_ui_post_draw_scrub(ui);
         const ush_access_tree *tree = mzt_access_build(accessibility, ui, state, 1280, 640, true);

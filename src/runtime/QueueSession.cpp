@@ -220,7 +220,12 @@ QJsonObject entityReferenceJson(const EntityReference &ref)
 QJsonObject trackEntitiesJson(const TrackEntityReferences &entities)
 {
     QJsonArray artists;
-    for (const auto &artist : entities.artists) artists.append(entityReferenceJson(artist));
+    for (qsizetype i = 0; i < entities.artists.size(); ++i) {
+        QJsonObject obj = entityReferenceJson(entities.artists[i]);
+        if (i < entities.artistNames.size() && !entities.artistNames[i].isEmpty())
+            obj.insert(QStringLiteral("name"), entities.artistNames[i]);
+        artists.append(obj);
+    }
     QJsonObject out{{QStringLiteral("extension"), entities.extension}, {QStringLiteral("artists"), artists}};
     if (entities.release) out.insert(QStringLiteral("release"), entityReferenceJson(*entities.release));
     return out;
@@ -237,13 +242,21 @@ std::optional<TrackEntityReferences> trackEntitiesFromJson(const QJsonObject &js
         return out;
     };
     TrackEntityReferences entities{json.value(QStringLiteral("extension")).toString(), {},
-                                   read(json.value(QStringLiteral("release")))};
+                                   read(json.value(QStringLiteral("release"))), {}};
     if (entities.extension.isEmpty()) return {};
     const auto artists = json.value(QStringLiteral("artists")).toArray();
     if (artists.size() > 64) return {};
+    QStringList names;
+    bool hasAnyName = false;
     for (const auto &artist : artists) {
-        if (const auto ref = read(artist)) entities.artists.append(*ref);
+        if (const auto ref = read(artist)) {
+            entities.artists.append(*ref);
+            const QString name = artist.toObject().value(QStringLiteral("name")).toString();
+            if (!name.isEmpty()) hasAnyName = true;
+            names.append(name);
+        }
     }
+    if (hasAnyName) entities.artistNames = std::move(names);
     if (entities.artists.isEmpty() && !entities.release) return {};
     return entities;
 }

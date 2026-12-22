@@ -835,6 +835,31 @@ static void raster_nav_icons(mzt_renderer *r, int sz) {
     }
     upload_white_mask(r, MZT_IMG_NAV_SEARCH, sz, buf);
 
+    /* Crisp outlined Home glyph (roof chevron + house walls) for breadcrumbs */
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            float cov = 0.0f;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    float lx = ((float)x + off[sx]) / dpr;
+                    float ly = ((float)y + off[sy]) / dpr;
+                    float r1 = sd_segment(lx, ly, 2.2f, 8.2f, 8.0f, 3.0f) - hr;
+                    float r2 = sd_segment(lx, ly, 8.0f, 3.0f, 13.8f, 8.2f) - hr;
+                    float wl = sd_segment(lx, ly, 4.0f, 6.8f, 4.0f, 13.0f) - hr;
+                    float wr = sd_segment(lx, ly, 12.0f, 6.8f, 12.0f, 13.0f) - hr;
+                    float wb = sd_segment(lx, ly, 4.0f, 13.0f, 12.0f, 13.0f) - hr;
+                    float dl = sd_segment(lx, ly, 6.8f, 13.0f, 6.8f, 9.6f) - (hr * 0.85f);
+                    float dr = sd_segment(lx, ly, 9.2f, 13.0f, 9.2f, 9.6f) - (hr * 0.85f);
+                    float dt = sd_segment(lx, ly, 6.8f, 9.6f, 9.2f, 9.6f) - (hr * 0.85f);
+                    float d = minf(minf(minf(r1, r2), minf(wl, wr)), minf(minf(wb, dl), minf(dr, dt)));
+                    cov += sdf_cov(d, dpr);
+                }
+            }
+            buf[y * sz + x] = cov * 0.25f;
+        }
+    }
+    upload_white_mask(r, MZT_IMG_HOME, sz, buf);
+
     /* 5. Files: folder outline with integer-snapped top/bottom/side strokes */
     {
         int sw = (int)floorf((float)sz * (1.35f / 16.0f) + 0.5f);
