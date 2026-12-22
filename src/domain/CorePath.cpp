@@ -6,11 +6,8 @@
 #include "musicdata/Cbor.h"
 #include "musicdata/CodecError.h"
 #include "musicdata/TypeId.h"
-
-#include <QCryptographicHash>
-#include <QFile>
-#include <QUrl>
-#include <QtGlobal>
+#include "native/Crypto.h"
+#include "native/Fs.h"
 
 #include <sqlite3.h>
 
@@ -34,7 +31,8 @@ using musicdata::TypeId;
 
 QString displayPath(const fs::path &path)
 {
-    return QFile::decodeName(path.c_str());
+    const auto &native = path.native();
+    return QString::fromUtf8(native.data(), static_cast<qsizetype>(native.size()));
 }
 
 fs::path checkedDirectory(const QString &name, const fs::path &root)
@@ -466,8 +464,8 @@ bool openDirectImmutableSqlite(const fs::path &file, std::uint32_t expectedAppId
     out.reset();
     if (!checkSqliteApplicationId(file, expectedAppId))
         return false;
-    const auto encoded = QUrl::toPercentEncoding(displayPath(file), "/");
-    const std::string uri = "file:" + encoded.toStdString() + "?mode=ro&immutable=1";
+    const auto encoded = native::percentEncodePath(file.native());
+    const std::string uri = "file:" + encoded + "?mode=ro&immutable=1";
     int flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI;
 #ifdef SQLITE_OPEN_NOFOLLOW
     flags |= SQLITE_OPEN_NOFOLLOW;
@@ -495,8 +493,8 @@ bool openDirectLiveWalSqlite(const fs::path &file, const struct stat &mainInfo,
     out.reset();
     if (!hasSqliteMagicHeader(file, mainInfo))
         return false;
-    const auto encoded = QUrl::toPercentEncoding(displayPath(file), "/");
-    const std::string uri = "file:" + encoded.toStdString() + "?mode=ro&readonly_shm=1";
+    const auto encoded = native::percentEncodePath(file.native());
+    const std::string uri = "file:" + encoded + "?mode=ro&readonly_shm=1";
     int flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI;
 #ifdef SQLITE_OPEN_NOFOLLOW
     flags |= SQLITE_OPEN_NOFOLLOW;
@@ -1326,9 +1324,7 @@ bool isScopedFreshOwnerName(std::string_view name)
 
 std::string freshOwnerTargetHash(std::string_view target)
 {
-    return QCryptographicHash::hash(
-        QByteArrayView(target.data(), static_cast<qsizetype>(target.size())),
-        QCryptographicHash::Sha256).toHex().left(static_cast<qsizetype>(kFreshOwnerHashHexLength)).toStdString();
+    return native::sha256Hex(target).substr(0, kFreshOwnerHashHexLength);
 }
 
 CoreResult<void> checkFreshOwnerFile(int parentFd, const std::string &ownerName,

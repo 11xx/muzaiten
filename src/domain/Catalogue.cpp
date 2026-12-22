@@ -4,9 +4,7 @@
 #include "musicdata/RecordMerge.h"
 #include "musicdata/RecordReferences.h"
 #include "musicdata/TypeId.h"
-
-#include <QFile>
-#include <QUrl>
+#include "native/Fs.h"
 
 #include <algorithm>
 #include <format>
@@ -47,21 +45,14 @@ void indexFileLocator(const Database &db, RowId fileRid, const musicdata::Value 
         write(db, "DELETE FROM ops_file_locator WHERE file_rid=?1", fileRid);
         return;
     }
-    const auto url = QUrl::fromEncoded(QByteArrayView(locator.data(), locator.size()).toByteArray(),
-                                       QUrl::StrictMode);
-    if (!url.isLocalFile() || !url.host().isEmpty()) {
+    const auto native = native::localPathFromFileUrl(locator);
+    if (!native || native->empty()) {
         write(db, "DELETE FROM ops_file_locator WHERE file_rid=?1", fileRid);
         return;
     }
-    const auto local = url.toLocalFile();
-    if (local.isEmpty()) {
-        write(db, "DELETE FROM ops_file_locator WHERE file_rid=?1", fileRid);
-        return;
-    }
-    const std::string native = QFile::encodeName(local).toStdString();
     write(db, R"(INSERT INTO ops_file_locator VALUES(?1,?2)
         ON CONFLICT(file_rid) DO UPDATE SET native_path=excluded.native_path)",
-        fileRid, native);
+        fileRid, *native);
 }
 
 namespace {

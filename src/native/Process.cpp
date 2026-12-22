@@ -375,9 +375,14 @@ ProcessResult runSync(
     const ProcessSpec &spec,
     std::chrono::milliseconds timeout,
     std::string_view stdinData,
-    size_t maxOutputBytes)
+    size_t maxOutputBytes,
+    const std::function<bool()> &cancelled)
 {
     ProcessResult result;
+    if (cancelled && cancelled()) {
+        result.cancelled = true;
+        return result;
+    }
     auto childRes = spawnChild(spec);
     if (!childRes) {
         result.error = std::move(childRes.error());
@@ -427,6 +432,11 @@ ProcessResult runSync(
     };
 
     while (child.stdinFd >= 0 || child.stdoutFd >= 0 || child.stderrFd >= 0) {
+        if (cancelled && cancelled()) {
+            result.cancelled = true;
+            break;
+        }
+
         pollfd fds[3];
         int fdKind[3];
         nfds_t nfds = 0;
@@ -444,7 +454,7 @@ ProcessResult runSync(
             fdKind[nfds++] = 2;
         }
 
-        int pollMs = -1;
+        int pollMs = cancelled ? 100 : -1;
         if (hasTimeout) {
             const auto now = std::chrono::steady_clock::now();
             if (now >= deadline) {
@@ -452,7 +462,8 @@ ProcessResult runSync(
                 break;
             }
             const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-            pollMs = static_cast<int>(std::max<int64_t>(1, rem));
+            const int remMs = static_cast<int>(std::max<int64_t>(1, rem));
+            pollMs = pollMs < 0 ? remMs : std::min(pollMs, remMs);
         }
 
         const int rc = ::poll(fds, nfds, pollMs);
@@ -503,7 +514,7 @@ ProcessResult runSync(
     int status = 0;
     bool reaped = false;
 
-    if (result.timedOut || !result.error.empty()) {
+    if (result.timedOut || result.cancelled || !result.error.empty()) {
         signalTarget(child.pid, spec.newProcessGroup, SIGTERM);
         const auto graceEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
         while (std::chrono::steady_clock::now() < graceEnd) {
@@ -521,8 +532,8 @@ ProcessResult runSync(
         if (!reaped) {
             signalTarget(child.pid, spec.newProcessGroup, SIGKILL);
         }
-    } else if (hasTimeout) {
-        // Pipes closed, wait for exit bounded by remaining timeout.
+    } else if (hasTimeout || cancelled) {
+        // Pipes closed, wait for exit bounded by remaining timeout/cancellation.
         for (;;) {
             const pid_t w = ::waitpid(child.pid, &status, WNOHANG);
             if (w == child.pid) {
@@ -533,7 +544,12 @@ ProcessResult runSync(
                 reaped = true;
                 break;
             }
-            if (std::chrono::steady_clock::now() >= deadline) {
+            if (cancelled && cancelled()) {
+                result.cancelled = true;
+                signalTarget(child.pid, spec.newProcessGroup, SIGKILL);
+                break;
+            }
+            if (hasTimeout && std::chrono::steady_clock::now() >= deadline) {
                 result.timedOut = true;
                 signalTarget(child.pid, spec.newProcessGroup, SIGTERM);
                 ::poll(nullptr, 0, 50);

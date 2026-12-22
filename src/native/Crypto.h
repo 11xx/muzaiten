@@ -16,11 +16,38 @@ namespace muzaiten::native {
 [[nodiscard]] std::string sha256Hex(std::span<const uint8_t> data);
 [[nodiscard]] std::string sha256Hex(std::string_view data);
 
+class Sha256Hasher {
+public:
+    Sha256Hasher();
+    void update(std::span<const uint8_t> data) noexcept;
+    void update(std::string_view data) noexcept;
+    [[nodiscard]] std::array<uint8_t, 32> finalizeBytes() noexcept;
+    [[nodiscard]] std::string finalizeHex();
+
+private:
+    alignas(8) uint8_t state_[128]{};
+};
+
 // RFC 1321 MD5 digest for legacy protocol compatibility (e.g. Last.fm api_sig).
 // Not suitable for cryptographic security.
 [[nodiscard]] std::array<uint8_t, 16> md5Bytes(std::span<const uint8_t> data);
 [[nodiscard]] std::string md5Hex(std::span<const uint8_t> data);
 [[nodiscard]] std::string md5Hex(std::string_view data);
+
+class Md5Hasher {
+public:
+    Md5Hasher() noexcept = default;
+    void update(std::span<const uint8_t> data) noexcept;
+    void update(std::string_view data) noexcept;
+    [[nodiscard]] std::array<uint8_t, 16> finalizeBytes() noexcept;
+    [[nodiscard]] std::string finalizeHex();
+
+private:
+    uint32_t state_[4] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u};
+    uint64_t bitCount_ = 0;
+    uint8_t buffer_[64]{};
+    size_t bufferLen_ = 0;
+};
 
 [[nodiscard]] std::vector<uint8_t> randomBytes(size_t count);
 [[nodiscard]] std::string randomHex(size_t numBytes);

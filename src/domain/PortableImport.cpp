@@ -14,8 +14,8 @@
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 
-#include <QDateTime>
 #include <algorithm>
+#include <chrono>
 #include <map>
 #include <set>
 
@@ -335,7 +335,9 @@ void convergeImportedPublicListings(const Database &db, const std::vector<Pendin
         for (const auto &item : items) array.push_back(stringValue(item));
         return Value{std::move(array)};
     };
-    const auto at = static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch());
+    const auto at = static_cast<std::uint64_t>(std::max<std::int64_t>(0,
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count()));
 
     std::vector<Bytes> encodedLinks;
     std::set<std::string> pendingGroups;

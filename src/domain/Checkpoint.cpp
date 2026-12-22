@@ -7,10 +7,10 @@
 #include "musicdata/TransformIO.h"
 #include "musicdata/TypeId.h"
 
-#include <QDateTime>
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <fcntl.h>
 #include <set>
 #include <sys/file.h>
@@ -287,7 +287,9 @@ ScanReadWitness verifyManifestFile(const fs::path &path, dev_t expectedDev, ino_
 
 std::uint64_t now()
 {
-    return QDateTime::currentMSecsSinceEpoch();
+    return static_cast<std::uint64_t>(std::max<std::int64_t>(0,
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count()));
 }
 
 void setNumber(Value &body, std::string_view key, std::uint64_t value)

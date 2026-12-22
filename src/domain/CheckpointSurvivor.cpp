@@ -14,18 +14,15 @@
 #include "musicdata/RecordMerge.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
-
-#include <QByteArray>
-#include <QDir>
-#include <QFile>
-#include <QJsonDocument>
-#include <QJsonObject>
+#include "native/Crypto.h"
+#include "native/Json.h"
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <charconv>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
@@ -313,31 +310,25 @@ fs::path defaultDiskBackedScratchBase(const fs::path &survivorDir, const fs::pat
         return canonical;
     };
 
-    if (const auto xdgCache = qEnvironmentVariable("XDG_CACHE_HOME"); !xdgCache.isEmpty()) {
-        if (const auto chosen = tryCandidate(fs::path(QFile::encodeName(xdgCache).constData()), true))
+    if (const char *xdgCache = std::getenv("XDG_CACHE_HOME"); xdgCache != nullptr && xdgCache[0] != '\0') {
+        if (const auto chosen = tryCandidate(fs::path(xdgCache), true))
             return *chosen;
     }
-    if (const auto home = qEnvironmentVariable("HOME"); !home.isEmpty()) {
-        if (const auto chosen = tryCandidate(fs::path(QFile::encodeName(home).constData()) / ".cache", true))
+    if (const char *home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
+        if (const auto chosen = tryCandidate(fs::path(home) / ".cache", true))
             return *chosen;
     }
-    const auto fallback = fs::path(QFile::encodeName(QDir::tempPath()).constData());
-    if (const auto chosen = tryCandidate(fallback, false)) return *chosen;
+    std::error_code tmpEc;
+    const auto fallback = fs::temp_directory_path(tmpEc);
+    if (!tmpEc && !fallback.empty()) {
+        if (const auto chosen = tryCandidate(fallback, false)) return *chosen;
+    }
     fail(CoreErrorCode::UnsafePath, "Cannot resolve a private scratch directory; pass --scratch explicitly");
 }
 
 std::string randomHexSuffix()
 {
-    std::array<std::uint8_t, 16> raw {};
-    std::size_t filled = 0;
-    while (filled < raw.size()) {
-        const auto count = ::getrandom(raw.data() + filled, raw.size() - filled, 0);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) ioFailure("Cannot generate private working directory name");
-        filled += static_cast<std::size_t>(count);
-    }
-    return QByteArray(reinterpret_cast<const char *>(raw.data()),
-        static_cast<qsizetype>(raw.size())).toHex().toStdString();
+    return native::randomHex(16);
 }
 
 struct CaptureResult {
@@ -3135,13 +3126,12 @@ void collectHistorySurvivor(const Database &history, int version, ScratchCompare
         while (events.next()) {
             checkStop(cancelled);
             const auto bytes = events.bytes(3);
-            const auto parsed = QJsonDocument::fromJson(QByteArray(
-                reinterpret_cast<const char *>(bytes.data()), static_cast<qsizetype>(bytes.size())));
-            if (!parsed.isObject())
+            const auto parsed = native::parseJson(
+                std::string_view(reinterpret_cast<const char *>(bytes.data()), bytes.size()));
+            if (!parsed || !parsed->is_object())
                 fail(CoreErrorCode::RecoveryRequired, "Surviving History contains malformed runtime JSON");
-            const auto clean = QJsonDocument(checkpointEventBody(parsed.object())).toJson(QJsonDocument::Compact);
-            const ByteView view(reinterpret_cast<const std::uint8_t *>(clean.constData()),
-                static_cast<std::size_t>(clean.size()));
+            const std::string clean = native::dumpJson(checkpointEventBodyJson(*parsed));
+            const ByteView view(reinterpret_cast<const std::uint8_t *>(clean.data()), clean.size());
             write(scratch.db, R"(INSERT INTO runtime_event VALUES(1,?1,?2,?3,?4)
                 ON CONFLICT(side,event_id) DO UPDATE SET seq=excluded.seq,kind=excluded.kind,body=excluded.body)",
                 events.text(1), events.integer(0), events.text(2), view);

@@ -1,14 +1,17 @@
 #include "fs/FilePublish.h"
 
-#include <QFile>
-#include <QFileInfo>
-#include <QRandomGenerator>
-#include <QSaveFile>
+#include "native/Crypto.h"
+#include "native/Fs.h"
 
 #include <cerrno>
-#include <fcntl.h>
-#include <unistd.h>
+#include <filesystem>
+#include <optional>
+#include <string>
 #include <utility>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace FilePublish {
 
@@ -18,23 +21,15 @@ std::function<void()> beforePublishHook;
 int (*linkFunction)(const char *, const char *) = ::link;
 std::function<int(int)> fallbackSync;
 
-// 0666 before the umask. The kernel applies the umask on creation, which keeps
-// the permissions of a new file identical to those of a QSaveFile commit.
-QFileDevice::Permissions creationPermissions()
+bool occupied(const std::string &path) noexcept
 {
-    return QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup
-        | QFileDevice::WriteGroup | QFileDevice::ReadOther | QFileDevice::WriteOther;
-}
-
-bool occupied(const QString &path)
-{
-    const QFileInfo info(path);
-    return info.exists() || info.isSymLink();
+    struct stat st{};
+    return ::lstat(path.c_str(), &st) == 0;
 }
 
 // The errors link(2) reports on filesystems without hard links: vfat and
 // exFAT, and many FUSE and SMB mounts.
-bool lacksHardLinks(int code)
+bool lacksHardLinks(int code) noexcept
 {
     switch (code) {
     case EPERM:
@@ -46,35 +41,81 @@ bool lacksHardLinks(int code)
     }
 }
 
+bool writeAll(int fd, std::span<const std::uint8_t> bytes) noexcept
+{
+    std::size_t offset = 0;
+    while (offset < bytes.size()) {
+        const ssize_t n = ::write(fd, bytes.data() + offset, bytes.size() - offset);
+        if (n > 0) {
+            offset += static_cast<std::size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool fsyncFile(int fd) noexcept
+{
+    for (;;) {
+        if (::fsync(fd) == 0) {
+            return true;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        return false;
+    }
+}
+
 // The sibling name stays in the destination's directory, so the link never
 // crosses a filesystem boundary. The random suffix keeps concurrent exports apart.
-QString temporaryName(const QString &path)
+std::string temporaryName(std::string_view path)
 {
-    static const QString alphabet = QStringLiteral("abcdefghijklmnopqrstuvwxyz0123456789");
-    QString suffix;
-    for (int i = 0; i < 8; ++i) {
-        suffix.append(alphabet.at(QRandomGenerator::global()->bounded(static_cast<int>(alphabet.size()))));
+    static constexpr char kAlphabet[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    constexpr std::size_t kAlphabetLen = sizeof(kAlphabet) - 1;
+    const auto rnd = muzaiten::native::randomBytes(8);
+    std::string suffix;
+    suffix.reserve(8);
+    for (const std::uint8_t b : rnd) {
+        suffix.push_back(kAlphabet[b % kAlphabetLen]);
     }
-    return path + QStringLiteral(".") + suffix + QStringLiteral(".tmp");
+    std::string out(path);
+    out.push_back('.');
+    out.append(suffix);
+    out.append(".tmp");
+    return out;
 }
 
 // Writes a complete, synced sibling of path. Only a colliding name is retried,
 // so a failure never touches the destination.
-bool writeTemporary(const QString &path, const QByteArray &bytes, QString *temporary)
+bool writeTemporary(std::string_view path, std::span<const std::uint8_t> bytes,
+    std::optional<mode_t> explicitMode, std::string *temporary)
 {
     for (int attempt = 0; attempt < 16; ++attempt) {
-        const QString candidate = temporaryName(path);
-        QFile file(candidate);
-        if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly, creationPermissions())) {
-            if (occupied(candidate)) {
+        const std::string candidate = temporaryName(path);
+        const int fd = ::open(candidate.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+        if (fd < 0) {
+            if (errno == EEXIST || occupied(candidate)) {
                 continue;
             }
             return false;
         }
-        const bool synced = file.write(bytes) == bytes.size() && file.flush() && ::fsync(file.handle()) == 0;
-        file.close();
-        if (!synced) {
-            QFile::remove(candidate);
+        bool ok = true;
+        if (explicitMode.has_value()) {
+            ok = (::fchmod(fd, *explicitMode) == 0);
+        }
+        if (ok) {
+            ok = writeAll(fd, bytes) && fsyncFile(fd);
+        }
+        if (::close(fd) != 0) {
+            ok = false;
+        }
+        if (!ok) {
+            (void)::unlink(candidate.c_str());
             return false;
         }
         *temporary = candidate;
@@ -90,76 +131,70 @@ int syncDestination(int fd)
     return fallbackSync ? fallbackSync(fd) : ::fsync(fd);
 }
 
-bool syncParentDirectory(const QString &path)
+bool syncParentDirectory(std::string_view path)
 {
-    const QString parent = QFileInfo(path).absolutePath();
-    const int dirFd = ::open(QFile::encodeName(parent).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dirFd < 0) {
-        return false;
-    }
-    int rc = 0;
-    do {
-        rc = ::fsync(dirFd);
-    } while (rc != 0 && errno == EINTR);
-    const int saved = errno;
-    ::close(dirFd);
-    if (rc != 0 && saved != EINVAL && saved != EROFS) {
-        errno = saved;
-        return false;
-    }
-    return true;
+    std::error_code ec;
+    std::filesystem::path absPath = std::filesystem::absolute(std::filesystem::path(path), ec);
+    const std::filesystem::path parent = ec ? std::filesystem::path(path).parent_path() : absPath.parent_path();
+    return muzaiten::native::fsyncDir(parent).has_value();
 }
 
-// Fallback for filesystems without hard links. NewOnly creation never replaces
+// Fallback for filesystems without hard links. O_EXCL creation never replaces
 // an existing entry, but the destination is visible while it is written. A
 // failure after creation leaves the entry in place: by then another process may
 // own the name, and unlinking it could remove that process's file.
-Outcome createExclusive(const QString &path, const QByteArray &bytes)
+Outcome createExclusive(const std::string &path, std::span<const std::uint8_t> bytes)
 {
-    QFile file(path);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly, creationPermissions())) {
-        return occupied(path) ? Outcome::Exists : Outcome::Failed;
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    if (fd < 0) {
+        return (errno == EEXIST || occupied(path)) ? Outcome::Exists : Outcome::Failed;
     }
-    const bool synced = file.write(bytes) == bytes.size() && file.flush() && syncDestination(file.handle()) == 0;
-    file.close();
-    if (!synced) {
+    const bool synced = writeAll(fd, bytes) && syncDestination(fd) == 0;
+    const bool closed = ::close(fd) == 0;
+    if (!synced || !closed) {
         return Outcome::Failed;
     }
     return syncParentDirectory(path) ? Outcome::Published : Outcome::Failed;
 }
 
-Outcome publishExclusively(const QString &path, const QByteArray &bytes)
+Outcome publishExclusively(const std::string &path, std::span<const std::uint8_t> bytes)
 {
-    QString temporary;
-    if (!writeTemporary(path, bytes, &temporary)) {
+    std::string temporary;
+    if (!writeTemporary(path, bytes, std::nullopt, &temporary)) {
         return Outcome::Failed;
     }
     if (beforePublishHook) {
         beforePublishHook();
     }
     Outcome outcome = Outcome::Failed;
-    if (linkFunction(QFile::encodeName(temporary).constData(), QFile::encodeName(path).constData()) == 0) {
+    if (linkFunction(temporary.c_str(), path.c_str()) == 0) {
         outcome = syncParentDirectory(path) ? Outcome::Published : Outcome::Failed;
     } else if (errno == EEXIST) {
         outcome = Outcome::Exists;
     } else if (lacksHardLinks(errno)) {
         outcome = createExclusive(path, bytes);
     }
-    QFile::remove(temporary);
+    (void)::unlink(temporary.c_str());
     return outcome;
 }
 
-Outcome replaceAtomically(const QString &path, const QByteArray &bytes)
+Outcome replaceAtomically(const std::string &path, std::span<const std::uint8_t> bytes)
 {
-    QSaveFile file(path);
-    file.setDirectWriteFallback(false);
-    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size()) {
+    std::optional<mode_t> preservedMode;
+    struct stat existing{};
+    if (::stat(path.c_str(), &existing) == 0 && S_ISREG(existing.st_mode)) {
+        preservedMode = existing.st_mode & 07777;
+    }
+
+    std::string temporary;
+    if (!writeTemporary(path, bytes, preservedMode, &temporary)) {
         return Outcome::Failed;
     }
     if (beforePublishHook) {
         beforePublishHook();
     }
-    if (!file.commit()) {
+    if (::rename(temporary.c_str(), path.c_str()) != 0) {
+        (void)::unlink(temporary.c_str());
         return Outcome::Failed;
     }
     return syncParentDirectory(path) ? Outcome::Published : Outcome::Failed;
@@ -167,9 +202,22 @@ Outcome replaceAtomically(const QString &path, const QByteArray &bytes)
 
 } // namespace
 
+Outcome publish(std::string_view path, std::span<const std::uint8_t> bytes, bool replace)
+{
+    if (path.empty()) {
+        return Outcome::Failed;
+    }
+    const std::string nativePath(path);
+    return replace ? replaceAtomically(nativePath, bytes) : publishExclusively(nativePath, bytes);
+}
+
 Outcome publish(const QString &path, const QByteArray &bytes, bool replace)
 {
-    return replace ? replaceAtomically(path, bytes) : publishExclusively(path, bytes);
+    const QByteArray utf8 = path.toUtf8();
+    const auto span = std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t *>(bytes.constData()),
+        static_cast<std::size_t>(bytes.size()));
+    return publish(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())), span, replace);
 }
 
 void setBeforePublishHookForTesting(std::function<void()> hook)

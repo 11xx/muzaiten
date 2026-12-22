@@ -9,9 +9,9 @@
 #include "domain/binding/BindingWriter.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
-
-#include <QFile>
-#include <QUuid>
+#include "native/Crypto.h"
+#include "native/Fs.h"
+#include "native/Utf8.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -38,7 +38,7 @@ constexpr std::size_t maxDiagnostic = 240;
 
 std::string token()
 {
-    return QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+    return native::randomUuidV4();
 }
 
 const Value::Array &list(const Value &value, std::string_view name)
@@ -484,11 +484,11 @@ std::string stampToken(const Database &db, RowId serial)
     return std::string(row.text(0));
 }
 
-RowId witnessSerial(const QByteArray &field)
+RowId witnessSerial(std::string_view field)
 {
     RowId serial = -1;
-    const auto end = field.constData() + field.size();
-    const auto parsed = std::from_chars(field.constData(), end, serial);
+    const auto end = field.data() + field.size();
+    const auto parsed = std::from_chars(field.data(), end, serial);
     if (parsed.ec != std::errc{} || parsed.ptr != end || serial < 0)
         recovery("Invalid acknowledged write witness serial");
     return serial;
@@ -513,24 +513,27 @@ WitnessState readWitness(const Database &db, std::string_view origin, bool allow
         return state;
     }
 
-    QFile file(QFile::decodeName(path.c_str()));
-    if (!file.open(QIODevice::ReadOnly)) recovery("Cannot read acknowledged write witness");
-    const auto raw = file.read(maxWitnessBytes);
-    if (!file.atEnd()) recovery("Oversized acknowledged write witness");
-    const auto fields = raw.split('\n');
-    if ((fields.size() != 4 && fields.size() != 5) || fields.front().toStdString() != origin
-        || !fields.back().isEmpty())
+    const auto rawRes = native::readFileText(path, maxWitnessBytes);
+    if (!rawRes) {
+        if (rawRes.error().find("exceeds limit") != std::string::npos) {
+            recovery("Oversized acknowledged write witness");
+        }
+        recovery("Cannot read acknowledged write witness");
+    }
+    const auto fields = native::split(*rawRes, '\n', true);
+    if ((fields.size() != 4 && fields.size() != 5) || fields.front() != origin
+        || !fields.back().empty())
         recovery("Invalid acknowledged write witness");
     state.own.serial = witnessSerial(fields[1]);
-    state.own.token = fields[2].toStdString();
+    state.own.token = std::string(fields[2]);
     if ((!allowAhead && state.own.serial > last)
         || (state.own.serial <= last && state.own.token != stampToken(db, state.own.serial)))
         recovery("Store differs from its acknowledged write witness");
     if (fields.size() == 5) {
-        const auto pin = fields[3].split(' ');
-        if (pin.size() != 3 || pin[0].isEmpty() || pin[2].isEmpty())
+        const auto pin = native::split(fields[3], ' ', true);
+        if (pin.size() != 3 || pin[0].empty() || pin[2].empty())
             recovery("Invalid acknowledged write witness peer pin");
-        state.peer = WriteWitness{pin[0].toStdString(), witnessSerial(pin[1]), pin[2].toStdString()};
+        state.peer = WriteWitness{std::string(pin[0]), witnessSerial(pin[1]), std::string(pin[2])};
     }
     return state;
 }
@@ -878,7 +881,7 @@ PortableImportOutcome PairProtocol::importPortable(CoreStore &core, const Histor
             fail(CoreErrorCode::Busy, "A pinned snapshot is using the selected library");
     };
     std::optional<PortableReadBarrier> readers;
-    if (pairedCommit) readers.emplace(QFile::decodeName(sqlite3_db_filename(db.get(), "main")));
+    if (pairedCommit) readers.emplace(QString::fromUtf8(sqlite3_db_filename(db.get(), "main")));
     bool historyRollback = false, coreRollback = false, attached = false;
     const auto restore = [&](bool preserveOuterException) {
         std::exception_ptr firstError;

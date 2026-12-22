@@ -8,16 +8,14 @@
 #include "domain/binding/LocalFileBinding.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
-
-#include <QDateTime>
-
-#include <QtEndian>
-#include <QCryptographicHash>
+#include "native/Crypto.h"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <charconv>
+#include <chrono>
+#include <cstring>
 #include <map>
 #include <limits>
 
@@ -27,6 +25,24 @@ namespace {
 using namespace musicdata;
 using State = RatingIntentState;
 
+std::uint64_t readU64BE(const std::uint8_t *p) noexcept
+{
+    std::uint64_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    if constexpr (std::endian::native == std::endian::little) {
+        v = std::byteswap(v);
+    }
+    return v;
+}
+
+void writeU64BE(std::uint64_t v, std::uint8_t *p) noexcept
+{
+    if constexpr (std::endian::native == std::endian::little) {
+        v = std::byteswap(v);
+    }
+    std::memcpy(p, &v, sizeof(v));
+}
+
 auto witnessBytes(const ScanReadWitness &witness)
 {
     const auto signedBits = [](std::int64_t n) { return std::bit_cast<std::uint64_t>(n); };
@@ -35,7 +51,7 @@ auto witnessBytes(const ScanReadWitness &witness)
         signedBits(witness.ctimeSeconds), static_cast<std::uint64_t>(witness.ctimeNanoseconds)};
     std::array<std::uint8_t, sizeof values> buffer;
     for (std::size_t i = 0; i < values.size(); ++i)
-        qToBigEndian(values[i], buffer.data() + i * sizeof(std::uint64_t));
+        writeU64BE(values[i], buffer.data() + i * sizeof(std::uint64_t));
     return buffer;
 }
 
@@ -623,8 +639,8 @@ QByteArray differenceBasis(const RatingAuthorization &act, const AliasGroup &lis
     fields.push_back(Value{static_cast<std::uint64_t>(state)});
     if (correction) fields.push_back(stringValue(*correction));
     const auto encoded = encodeRecord(Value{std::move(fields)});
-    return QCryptographicHash::hash(QByteArrayView(reinterpret_cast<const char *>(encoded.data()),
-        static_cast<qsizetype>(encoded.size())), QCryptographicHash::Sha256);
+    const auto digest = native::sha256Bytes(std::span<const std::uint8_t>(encoded.data(), encoded.size()));
+    return QByteArray(reinterpret_cast<const char *>(digest.data()), static_cast<qsizetype>(digest.size()));
 }
 
 QString bindingLabel(const RecordingSource &source)
@@ -643,8 +659,8 @@ QByteArray fileDecisionBasis(const FileContext &capture, ByteView binding)
     basis.push_back(Value{capture.witness()});
     basis.push_back(Value{Bytes(binding.begin(), binding.end())});
     const auto encoded = encodeRecord(Value{std::move(basis)});
-    return QCryptographicHash::hash(QByteArrayView(reinterpret_cast<const char *>(encoded.data()), encoded.size()),
-        QCryptographicHash::Sha256);
+    const auto digest = native::sha256Bytes(std::span<const std::uint8_t>(encoded.data(), encoded.size()));
+    return QByteArray(reinterpret_cast<const char *>(digest.data()), static_cast<qsizetype>(digest.size()));
 }
 
 QString rawRatingLabel(const FileRatingFields &fields)
@@ -903,8 +919,8 @@ bool ratingWitnessBytesMatchPersisted(musicdata::ByteView stored, musicdata::Byt
                 live.subspan(offset, sizeof(std::uint64_t))))
             return false;
     }
-    const auto storedDevice = qFromBigEndian<std::uint64_t>(stored.data() + 3 * sizeof(std::uint64_t));
-    const auto liveDevice = qFromBigEndian<std::uint64_t>(live.data() + 3 * sizeof(std::uint64_t));
+    const auto storedDevice = readU64BE(stored.data() + 3 * sizeof(std::uint64_t));
+    const auto liveDevice = readU64BE(live.data() + 3 * sizeof(std::uint64_t));
     return muzaiten::fs_identity::devicesMatchPersisted(storedDevice, liveDevice);
 }
 
@@ -1156,7 +1172,9 @@ CatalogueCommit splitRatingBinding(const Database &db, std::string_view accepted
              {"from", std::string_view(split->left)}, {"to", std::string_view(split->right)},
              {"relation", std::string_view("same-as")}, {"rule", splitRule}, {"state", std::string_view("retracted")}})
         setMember(body, key, stringValue(value));
-    setMember(body, "at", Value{static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch())});
+    setMember(body, "at", Value{static_cast<std::uint64_t>(std::max<std::int64_t>(0,
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count()))});
     Value::Array supersedes;
     supersedes.push_back(stringValue(accepted));
     setMember(body, "supersedes", Value{std::move(supersedes)});

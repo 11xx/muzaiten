@@ -3,10 +3,6 @@
 #include "core/AudioExtensions.h"
 #include "core/ScanReadWitness.h"
 
-#include <QDataStream>
-#include <QIODevice>
-#include <QScopeGuard>
-
 #include <taglib/audioproperties.h>
 #include <taglib/fileref.h>
 #include <taglib/tfilestream.h>
@@ -22,6 +18,7 @@ extern "C" {
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <cstring>
 #include <deque>
@@ -38,8 +35,201 @@ extern "C" {
 namespace muzaiten::domain {
 namespace {
 
-constexpr quint32 nestedMountExtensionMagic = 0x4d4e5431u;
+constexpr std::uint32_t nestedMountExtensionMagic = 0x4d4e5431u;
 constexpr std::size_t maxNestedMounts = 32;
+
+// Big-endian binary codec for persisted rating publication proof manifests.
+class ManifestWriter {
+public:
+    void writeU16(std::uint16_t v)
+    {
+        if constexpr (std::endian::native == std::endian::little) v = std::byteswap(v);
+        appendRaw(&v, sizeof(v));
+    }
+
+    void writeU32(std::uint32_t v)
+    {
+        if constexpr (std::endian::native == std::endian::little) v = std::byteswap(v);
+        appendRaw(&v, sizeof(v));
+    }
+
+    void writeI32(std::int32_t v) { writeU32(std::bit_cast<std::uint32_t>(v)); }
+
+    void writeU64(std::uint64_t v)
+    {
+        if constexpr (std::endian::native == std::endian::little) v = std::byteswap(v);
+        appendRaw(&v, sizeof(v));
+    }
+
+    void writeI64(std::int64_t v) { writeU64(std::bit_cast<std::uint64_t>(v)); }
+
+    void writeBool(bool v)
+    {
+        const std::uint8_t byte = v ? 1u : 0u;
+        out.append(static_cast<char>(byte));
+    }
+
+    void writeBytes(const QByteArray &ba)
+    {
+        if (ba.isNull()) {
+            writeU32(0xFFFFFFFFu);
+            return;
+        }
+        writeU32(static_cast<std::uint32_t>(ba.size()));
+        if (!ba.isEmpty()) {
+            out.append(ba);
+        }
+    }
+
+    void writeStdStringAsBytes(const std::string &s)
+    {
+        writeU32(static_cast<std::uint32_t>(s.size()));
+        if (!s.empty()) {
+            out.append(s.data(), static_cast<qsizetype>(s.size()));
+        }
+    }
+
+    void writeString(const QString &s)
+    {
+        if (s.isNull()) {
+            writeU32(0xFFFFFFFFu);
+            return;
+        }
+        const auto len = static_cast<std::size_t>(s.size());
+        writeU32(static_cast<std::uint32_t>(len * 2u));
+        const auto *units = s.utf16();
+        for (std::size_t i = 0; i < len; ++i) {
+            writeU16(static_cast<std::uint16_t>(units[i]));
+        }
+    }
+
+    void writeStringList(const QStringList &list)
+    {
+        writeU32(static_cast<std::uint32_t>(list.size()));
+        for (const QString &item : list) {
+            writeString(item);
+        }
+    }
+
+    QByteArray out;
+
+private:
+    void appendRaw(const void *ptr, std::size_t n)
+    {
+        out.append(reinterpret_cast<const char *>(ptr), static_cast<qsizetype>(n));
+    }
+};
+
+class ManifestReader {
+public:
+    explicit ManifestReader(const QByteArray &bytes)
+        : data(reinterpret_cast<const std::uint8_t *>(bytes.constData()),
+               static_cast<std::size_t>(bytes.size()))
+    {
+    }
+
+    bool ok() const noexcept { return valid; }
+    bool atEnd() const noexcept { return pos == data.size(); }
+
+    std::uint16_t readU16()
+    {
+        std::uint16_t v = 0;
+        if (!readRaw(&v, sizeof(v))) return 0;
+        if constexpr (std::endian::native == std::endian::little) v = std::byteswap(v);
+        return v;
+    }
+
+    std::uint32_t readU32()
+    {
+        std::uint32_t v = 0;
+        if (!readRaw(&v, sizeof(v))) return 0;
+        if constexpr (std::endian::native == std::endian::little) v = std::byteswap(v);
+        return v;
+    }
+
+    std::int32_t readI32() { return std::bit_cast<std::int32_t>(readU32()); }
+
+    std::uint64_t readU64()
+    {
+        std::uint64_t v = 0;
+        if (!readRaw(&v, sizeof(v))) return 0;
+        if constexpr (std::endian::native == std::endian::little) v = std::byteswap(v);
+        return v;
+    }
+
+    std::int64_t readI64() { return std::bit_cast<std::int64_t>(readU64()); }
+
+    bool readBool()
+    {
+        std::uint8_t byte = 0;
+        if (!readRaw(&byte, 1)) return false;
+        return byte != 0;
+    }
+
+    QByteArray readBytes()
+    {
+        const std::uint32_t len = readU32();
+        if (!valid) return {};
+        if (len == 0xFFFFFFFFu) return QByteArray();
+        if (len > data.size() - pos) {
+            valid = false;
+            return {};
+        }
+        QByteArray out(reinterpret_cast<const char *>(data.data() + pos), static_cast<qsizetype>(len));
+        pos += len;
+        return out;
+    }
+
+    QString readString()
+    {
+        const std::uint32_t byteLen = readU32();
+        if (!valid) return {};
+        if (byteLen == 0xFFFFFFFFu) return QString();
+        if ((byteLen & 1u) != 0 || byteLen > data.size() - pos) {
+            valid = false;
+            return {};
+        }
+        const std::size_t units = byteLen / 2u;
+        std::u16string buf(units, u'\0');
+        for (std::size_t i = 0; i < units; ++i) {
+            buf[i] = static_cast<char16_t>(readU16());
+        }
+        return QString::fromUtf16(buf.data(), static_cast<qsizetype>(units));
+    }
+
+    QStringList readStringList()
+    {
+        const std::uint32_t count = readU32();
+        if (!valid) return {};
+        if (count > 4096u || static_cast<std::size_t>(count) * 4u > data.size() - pos) {
+            valid = false;
+            return {};
+        }
+        QStringList list;
+        list.reserve(static_cast<qsizetype>(count));
+        for (std::uint32_t i = 0; i < count; ++i) {
+            list.push_back(readString());
+            if (!valid) return {};
+        }
+        return list;
+    }
+
+private:
+    bool readRaw(void *dst, std::size_t n)
+    {
+        if (!valid || n > data.size() - pos) {
+            valid = false;
+            return false;
+        }
+        std::memcpy(dst, data.data() + pos, n);
+        pos += n;
+        return true;
+    }
+
+    std::span<const std::uint8_t> data;
+    std::size_t pos = 0;
+    bool valid = true;
+};
 
 class ScopedFd {
 public:
@@ -94,20 +284,27 @@ std::pair<std::string, std::string> splitLocator(const std::string &path)
     return {path.substr(0, std::max<std::size_t>(1, slash)), path.substr(slash + 1)};
 }
 
-void writeWitness(QDataStream &stream, const ScanReadWitness &value)
+void writeWitness(ManifestWriter &stream, const ScanReadWitness &value)
 {
-    stream << qint64(value.signature.size) << qint64(value.signature.mtimeSeconds)
-        << qint32(value.signature.mtimeNanoseconds.value_or(-1)) << quint64(value.device) << quint64(value.inode)
-        << qint64(value.ctimeSeconds) << qint32(value.ctimeNanoseconds);
+    stream.writeI64(value.signature.size);
+    stream.writeI64(value.signature.mtimeSeconds);
+    stream.writeI32(value.signature.mtimeNanoseconds.value_or(-1));
+    stream.writeU64(value.device);
+    stream.writeU64(value.inode);
+    stream.writeI64(value.ctimeSeconds);
+    stream.writeI32(value.ctimeNanoseconds);
 }
 
-ScanReadWitness readWitness(QDataStream &stream, bool &valid)
+ScanReadWitness readWitness(ManifestReader &stream, bool &valid)
 {
-    qint64 size = 0, modified = 0, changed = 0;
-    qint32 mtimeNS = -1, ctimeNS = -1;
-    quint64 device = 0, inode = 0;
-    stream >> size >> modified >> mtimeNS >> device >> inode >> changed >> ctimeNS;
-    constexpr qint32 kMaxNsec = 999'999'999;
+    const std::int64_t size = stream.readI64();
+    const std::int64_t modified = stream.readI64();
+    const std::int32_t mtimeNS = stream.readI32();
+    const std::uint64_t device = stream.readU64();
+    const std::uint64_t inode = stream.readU64();
+    const std::int64_t changed = stream.readI64();
+    const std::int32_t ctimeNS = stream.readI32();
+    constexpr std::int32_t kMaxNsec = 999'999'999;
     if ((mtimeNS < -1 || mtimeNS > kMaxNsec) || (ctimeNS < 0 || ctimeNS > kMaxNsec)) {
         valid = false;
     }
@@ -115,21 +312,20 @@ ScanReadWitness readWitness(QDataStream &stream, bool &valid)
     return {{size, modified, mtimeOpt}, device, inode, changed, ctimeNS};
 }
 
-void writeFields(QDataStream &stream, const FileRatingFields &fields)
+void writeFields(ManifestWriter &stream, const FileRatingFields &fields)
 {
     for (const auto *field : {&fields.rating, &fields.fmps}) {
-        stream << field->has_value();
-        if (*field) stream << **field;
+        stream.writeBool(field->has_value());
+        if (*field) stream.writeStringList(**field);
     }
 }
 
-FileRatingFields readFields(QDataStream &stream)
+FileRatingFields readFields(ManifestReader &stream)
 {
     FileRatingFields fields;
     for (auto *field : {&fields.rating, &fields.fmps}) {
-        bool present = false;
-        stream >> present;
-        if (present) stream >> field->emplace();
+        const bool present = stream.readBool();
+        if (present) field->emplace(stream.readStringList());
     }
     return fields;
 }
@@ -144,61 +340,74 @@ bool RatingPublicationProof::validName(std::string_view name)
 
 QByteArray RatingPublicationProof::manifest() const
 {
-    QByteArray encoded;
-    QDataStream stream(&encoded, QIODevice::WriteOnly);
-    stream.setVersion(QDataStream::Qt_6_0);
-    stream << quint32(retired ? 2 : 1) << QByteArray::fromStdString(sourcePath) << QByteArray::fromStdString(sideName)
-        << quint64(parentDevice) << quint64(parentInode) << quint64(sideInode);
+    ManifestWriter stream;
+    stream.writeU32(retired ? 2u : 1u);
+    stream.writeStdStringAsBytes(sourcePath);
+    stream.writeStdStringAsBytes(sideName);
+    stream.writeU64(parentDevice);
+    stream.writeU64(parentInode);
+    stream.writeU64(sideInode);
     writeWitness(stream, before);
     writeWitness(stream, output);
-    stream << beforeHash << outputHash << attributes << preservedHeader << preservedTail;
+    stream.writeBytes(beforeHash);
+    stream.writeBytes(outputHash);
+    stream.writeBytes(attributes);
+    stream.writeBytes(preservedHeader);
+    stream.writeBytes(preservedTail);
     writeFields(stream, previousFields);
     writeFields(stream, intendedFields);
     if (nestedMountsObserved) {
-        stream << nestedMountExtensionMagic << quint32(nestedMounts.size());
+        stream.writeU32(nestedMountExtensionMagic);
+        stream.writeU32(static_cast<std::uint32_t>(nestedMounts.size()));
         for (const auto &mount : nestedMounts) {
-            stream << QByteArray::fromStdString(mount.relativePath)
-                << quint64(mount.device) << quint64(mount.inode);
+            stream.writeStdStringAsBytes(mount.relativePath);
+            stream.writeU64(mount.device);
+            stream.writeU64(mount.inode);
         }
     }
-    return encoded;
+    return stream.out;
 }
 
 std::expected<RatingPublicationProof, QString> RatingPublicationProof::restore(const QByteArray &manifest)
 {
     if (manifest.size() > 8192) return std::unexpected(QStringLiteral("Invalid rating journal"));
     RatingPublicationProof pending;
-    QDataStream stream(manifest);
-    stream.setVersion(QDataStream::Qt_6_0);
-    quint32 version = 0;
-    quint64 device = 0, parent = 0, side = 0;
-    QByteArray path, name;
-    stream >> version >> path >> name >> device >> parent >> side;
+    ManifestReader stream(manifest);
+    const std::uint32_t version = stream.readU32();
+    const QByteArray path = stream.readBytes();
+    const QByteArray name = stream.readBytes();
+    const std::uint64_t device = stream.readU64();
+    const std::uint64_t parent = stream.readU64();
+    const std::uint64_t side = stream.readU64();
     bool witnessesValid = true;
     pending.before = readWitness(stream, witnessesValid);
     pending.output = readWitness(stream, witnessesValid);
-    stream >> pending.beforeHash >> pending.outputHash >> pending.attributes >> pending.preservedHeader >> pending.preservedTail;
+    pending.beforeHash = stream.readBytes();
+    pending.outputHash = stream.readBytes();
+    pending.attributes = stream.readBytes();
+    pending.preservedHeader = stream.readBytes();
+    pending.preservedTail = stream.readBytes();
     pending.previousFields = readFields(stream);
     pending.intendedFields = readFields(stream);
-    if (!witnessesValid || (version != 1 && version != 2) || stream.status() != QDataStream::Ok
+    if (!witnessesValid || (version != 1u && version != 2u) || !stream.ok()
         || !path.startsWith('/') || path.contains('\0') || path.endsWith('/')
         || (!name.isEmpty() && !validName(name.toStdString())) || pending.beforeHash.size() != 32
         || pending.outputHash.size() != 32 || pending.attributes.size() != 32
         || pending.preservedHeader.size() != 32 || pending.preservedTail.size() != 32)
         return std::unexpected(QStringLiteral("Invalid rating journal"));
     if (!stream.atEnd()) {
-        quint32 magic = 0, count = 0;
-        stream >> magic >> count;
-        if (stream.status() != QDataStream::Ok || magic != nestedMountExtensionMagic
+        const std::uint32_t magic = stream.readU32();
+        const std::uint32_t count = stream.readU32();
+        if (!stream.ok() || magic != nestedMountExtensionMagic
             || count > maxNestedMounts)
             return std::unexpected(QStringLiteral("Invalid rating journal"));
         pending.nestedMountsObserved = true;
         pending.nestedMounts.reserve(count);
-        for (quint32 i = 0; i < count; ++i) {
-            QByteArray rel;
-            quint64 mntDevice = 0, mntInode = 0;
-            stream >> rel >> mntDevice >> mntInode;
-            if (stream.status() != QDataStream::Ok || !validRelativeMountPath(rel)
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const QByteArray rel = stream.readBytes();
+            const std::uint64_t mntDevice = stream.readU64();
+            const std::uint64_t mntInode = stream.readU64();
+            if (!stream.ok() || !validRelativeMountPath(rel)
                 || mntDevice == 0 || mntInode == 0)
                 return std::unexpected(QStringLiteral("Invalid rating journal"));
             std::string relStr = rel.toStdString();
@@ -211,10 +420,10 @@ std::expected<RatingPublicationProof, QString> RatingPublicationProof::restore(c
             }
             pending.nestedMounts.push_back({std::move(relStr), mntDevice, mntInode});
         }
-        if (stream.status() != QDataStream::Ok || !stream.atEnd())
+        if (!stream.ok() || !stream.atEnd())
             return std::unexpected(QStringLiteral("Invalid rating journal"));
     }
-    pending.retired = version == 2;
+    pending.retired = version == 2u;
     pending.sourcePath = path.toStdString();
     pending.sideName = name.toStdString();
     pending.parentDevice = device;
@@ -1150,17 +1359,25 @@ RatingPublicationProof::AudioFrameProbeResult RatingPublicationProof::probeDecod
     AVCodecContext *codecCtx = nullptr;
     AVPacket *packet = nullptr;
     AVFrame *frame = nullptr;
-    const auto cleanup = qScopeGuard([&] {
-        av_frame_free(&frame);
-        av_packet_free(&packet);
-        avcodec_free_context(&codecCtx);
-        if (fmtCtx)
-            avformat_close_input(&fmtCtx);
-        if (avioCtx) {
-            av_freep(&avioCtx->buffer);
-            avio_context_free(&avioCtx);
+    struct AvCleanup {
+        AVFrame *&frame;
+        AVPacket *&packet;
+        AVCodecContext *&codecCtx;
+        AVFormatContext *&fmtCtx;
+        AVIOContext *&avioCtx;
+        ~AvCleanup()
+        {
+            av_frame_free(&frame);
+            av_packet_free(&packet);
+            avcodec_free_context(&codecCtx);
+            if (fmtCtx)
+                avformat_close_input(&fmtCtx);
+            if (avioCtx) {
+                av_freep(&avioCtx->buffer);
+                avio_context_free(&avioCtx);
+            }
         }
-    });
+    } cleanup{frame, packet, codecCtx, fmtCtx, avioCtx};
     if (!fmtCtx)
         return AudioFrameProbeResult::Inconclusive;
 

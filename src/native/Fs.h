@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -54,5 +55,79 @@ namespace muzaiten::native {
 [[nodiscard]] std::filesystem::path xdgCacheHome();
 [[nodiscard]] std::filesystem::path xdgStateHome();
 [[nodiscard]] std::filesystem::path xdgRuntimeDir();
+
+// Percent-encodes a filesystem path for SQLite URI filenames (preserves
+// RFC 3986 unreserved characters and '/').
+[[nodiscard]] std::string percentEncodePath(std::string_view path);
+
+// Percent-encodes a single URL query or form component (preserves RFC 3986
+// unreserved characters only).
+[[nodiscard]] std::string urlEncodeComponent(std::string_view value);
+
+// Formats a local filesystem path as an RFC 8089 file:// URL matching Qt's
+// QUrl::fromLocalFile(...).toEncoded().
+[[nodiscard]] std::string fileUrlFromLocalPath(std::string_view nativePath);
+
+// Strictly parses an empty-host local file:// URL into its native path.
+// Rejects non-file schemes, non-empty hosts, queries, fragments, invalid
+// percent escapes, raw spaces/delimiters/control bytes, and embedded NULs.
+[[nodiscard]] std::optional<std::string> localPathFromFileUrl(std::string_view url);
+
+// Wire-compatible replacement for QLockFile on Linux (O_CREAT|O_EXCL + flock +
+// PID/app/hostname record). When staleLockTimeMs == 0, time-based expiry is
+// disabled and only a complete same-host record whose PID is dead and whose
+// flock is unheld is treated as stale.
+class LockFile {
+public:
+    explicit LockFile(std::filesystem::path path);
+    ~LockFile();
+
+    LockFile(const LockFile &) = delete;
+    LockFile &operator=(const LockFile &) = delete;
+    LockFile(LockFile &&other) noexcept;
+    LockFile &operator=(LockFile &&other) noexcept;
+
+    void setStaleLockTimeMs(int ms) noexcept { staleLockTimeMs_ = ms; }
+    [[nodiscard]] bool tryLock();
+    void unlock() noexcept;
+    [[nodiscard]] bool isLocked() const noexcept { return fd_ >= 0; }
+
+private:
+    bool tryRemoveStaleLock();
+
+    std::filesystem::path path_;
+    int fd_ = -1;
+    dev_t dev_ = 0;
+    ino_t ino_ = 0;
+    int staleLockTimeMs_ = 30000;
+};
+
+// RAII temporary directory created with mode 0700 via mkdtemp(3) and
+// recursively removed on destruction.
+class ScopedTempDir {
+public:
+    ScopedTempDir() = default;
+    ~ScopedTempDir();
+
+    ScopedTempDir(const ScopedTempDir &) = delete;
+    ScopedTempDir &operator=(const ScopedTempDir &) = delete;
+    ScopedTempDir(ScopedTempDir &&other) noexcept;
+    ScopedTempDir &operator=(ScopedTempDir &&other) noexcept;
+
+    [[nodiscard]] static std::optional<ScopedTempDir> create(
+        const std::filesystem::path &parentDir,
+        std::string_view prefix);
+
+    [[nodiscard]] const std::filesystem::path &path() const noexcept { return path_; }
+    [[nodiscard]] bool isValid() const noexcept { return !path_.empty(); }
+
+private:
+    explicit ScopedTempDir(std::filesystem::path path)
+        : path_(std::move(path))
+    {
+    }
+
+    std::filesystem::path path_;
+};
 
 } // namespace muzaiten::native

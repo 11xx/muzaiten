@@ -38,16 +38,12 @@
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 #include "mpd/MpdCatalogueSql.h"
+#include "native/Fs.h"
 #include "scanner/DirectoryExclusion.h"
-
-#include <QDebug>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
-#include <QUrl>
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <fcntl.h>
 #include <map>
 #include <mutex>
@@ -75,8 +71,8 @@ Database::Database(const std::filesystem::path &file, DatabaseAccess access,
     std::string name = file.native();
     if (access == DatabaseAccess::ReadOnlyWal || access == DatabaseAccess::Immutable) {
         // URI paths need escaping independently of the host path encoding.
-        const auto encoded = QUrl::toPercentEncoding(QFile::decodeName(file.c_str()), "/");
-        name = "file:" + encoded.toStdString()
+        const auto encoded = native::percentEncodePath(file.native());
+        name = "file:" + encoded
             + (access == DatabaseAccess::Immutable ? "?immutable=1" : "?readonly_shm=1");
         flags |= SQLITE_OPEN_URI;
     }
@@ -219,7 +215,7 @@ void upsertFileSummary(const Database &db, RowId fileRid, RowId version, std::st
     if (!decoded) return;
     const auto slash = nativePath.rfind('/');
     const auto base = slash == std::string_view::npos ? nativePath : nativePath.substr(slash + 1);
-    const QString filename = QFile::decodeName(QByteArray(base.data(), static_cast<qsizetype>(base.size())));
+    const QString filename = QString::fromUtf8(base.data(), static_cast<qsizetype>(base.size()));
     const auto summary = MetadataBlob::summarizeCaptured(*decoded, filename);
     const auto utf8 = [](const QString &value) { return value.toUtf8().toStdString(); };
     Query stmt(db, R"(INSERT INTO ops_file_summary(
@@ -2173,7 +2169,7 @@ CoreResult<std::size_t> CoreStore::backfillFileSummaries(unsigned limit, const s
             const auto slash = entry.path.rfind('/');
             const auto base = slash == std::string::npos ? std::string_view(entry.path)
                                                          : std::string_view(entry.path).substr(slash + 1);
-            const QString filename = QFile::decodeName(QByteArray(base.data(), static_cast<qsizetype>(base.size())));
+            const QString filename = QString::fromUtf8(base.data(), static_cast<qsizetype>(base.size()));
             const auto summary = MetadataBlob::summarizeCaptured(*decoded, filename);
             const auto bindQString = [&](int col, const QString &value) {
                 const QByteArray bytes = value.toUtf8();
@@ -2952,8 +2948,8 @@ CoreResult<void> CoreStore::visitBridgedLocalFile(std::string_view file, std::st
         if (db->version < assertionSchemaVersion) return;
         const auto heldLocator = checkedResult(fileLocator(file));
         if (!heldLocator) return;
-        const auto url = QUrl::fromEncoded(QByteArray::fromStdString(*heldLocator), QUrl::StrictMode);
-        if (!url.isLocalFile() || !url.host().isEmpty() || QFile::encodeName(url.toLocalFile()).toStdString() != nativePath) return;
+        const auto decoded = native::localPathFromFileUrl(*heldLocator);
+        if (!decoded || *decoded != nativePath) return;
         if (db->version >= placementSchemaVersion && Query(db->sql, R"(SELECT 1 FROM identity i
             JOIN ops_file_placement p ON p.file_rid=i.rid WHERE i.public_id=?1)", file).next()) return;
         if (db->version >= adHocFileSchemaVersion && Query(db->sql, R"(SELECT 1 FROM identity i
@@ -3017,10 +3013,8 @@ CoreResult<void> CoreStore::visitBridgedLocalFileByPath(std::string_view nativeP
             const auto body = musicdata::decodeRecord(files.bytes(1));
             const auto locator = musicdata::textMember(body, "locator");
             if (locator.empty()) continue;
-            const auto url = QUrl::fromEncoded(QByteArrayView(locator.data(), locator.size()).toByteArray(),
-                                               QUrl::StrictMode);
-            if (!url.isLocalFile() || !url.host().isEmpty()
-                || QFile::encodeName(url.toLocalFile()).toStdString() != nativePath) {
+            const auto decoded = native::localPathFromFileUrl(locator);
+            if (!decoded || *decoded != nativePath) {
                 continue;
             }
             visitMatchedFile(files.text(0));
@@ -4973,12 +4967,16 @@ std::uint64_t detail::recordObservationCollisionRefusal(std::string_view context
     const ExtensionCatalogue::ObservationIdentity &key)
 {
     const auto count = g_observationCollisionRefusals.fetch_add(1, std::memory_order_relaxed) + 1;
-    qWarning() << "Refusing durable observation on colliding v29 coordinate"
-               << QByteArrayView(context.data(), static_cast<qsizetype>(context.size()))
-               << "ext=" << key.extension << "account=" << key.account
-               << "service=" << key.ref.service << "item=" << key.ref.item << "key=" << key.ref.key
-               << "record_kind=" << musicdata::recordName(key.recordKind)
-               << "refusals=" << count;
+    std::fprintf(stderr,
+        "Refusing durable observation on colliding v29 coordinate %.*s "
+        "ext=%s account=%s service=%s item=%s key=%s record_kind=%.*s refusals=%llu\n",
+        static_cast<int>(context.size()), context.data(),
+        key.extension.toUtf8().constData(), key.account.toUtf8().constData(),
+        key.ref.service.toUtf8().constData(), key.ref.item.toUtf8().constData(),
+        key.ref.key.toUtf8().constData(),
+        static_cast<int>(musicdata::recordName(key.recordKind).size()),
+        musicdata::recordName(key.recordKind).data(),
+        static_cast<unsigned long long>(count));
     return count;
 }
 
@@ -5291,7 +5289,7 @@ void CoreStore::startSourceIndex(std::shared_ptr<PublishedSources> output, const
         upgrade(db->sql, generation, cancelled);
         db->version = schemaVersion;
     }
-    const QString dbPath = QFile::decodeName(db->file.c_str());
+    const QString dbPath = QString::fromUtf8(db->file.native().data(), static_cast<qsizetype>(db->file.native().size()));
     const QString cacheDir = AppPaths::cacheDir(db->profile, false);
     const QString cachePath = (!cacheDir.isEmpty() && !dbPath.isEmpty())
         ? projections::projectionCachePath(cacheDir, QStringLiteral("source-index"), dbPath)
@@ -5348,12 +5346,16 @@ CoreResult<CoreCommandOutcome> CoreStore::execute(const CoreCommand &command,
             if (anchor.isEmpty())
                 fail(CoreErrorCode::Rejected, "Legacy identity reconciliation requires an adopted generation");
             const auto bridge = StoreGeneration::bridgeRuntimeProfile(db->profile, anchor);
-            const auto witnessPath = StorePaths::absolute(
-                QDir(bridge.state).filePath(QStringLiteral(".legacy-playback.sqlite")));
-            const auto rootsPath = StorePaths::absolute(
-                QDir(bridge.data).filePath(QStringLiteral("library.sqlite")));
-            StorePaths::checkDatabase(QFile::decodeName(witnessPath.c_str()), StorePaths::absolute(bridge.state), true);
-            StorePaths::checkDatabase(QFile::decodeName(rootsPath.c_str()), StorePaths::absolute(bridge.data), true);
+            const auto bridgeState = StorePaths::absolute(bridge.state);
+            const auto bridgeData = StorePaths::absolute(bridge.data);
+            const auto witnessPath = bridgeState / ".legacy-playback.sqlite";
+            const auto rootsPath = bridgeData / "library.sqlite";
+            StorePaths::checkDatabase(
+                QString::fromUtf8(witnessPath.native().data(), static_cast<qsizetype>(witnessPath.native().size())),
+                bridgeState, true);
+            StorePaths::checkDatabase(
+                QString::fromUtf8(rootsPath.native().data(), static_cast<qsizetype>(rootsPath.native().size())),
+                bridgeData, true);
             reconcileContext = detail::LegacyReconciliationContext{witnessPath, rootsPath};
             beforeCommit = [&] {
                 rootsLock = detail::verifyLegacyIdentityProofs(db->sql, *reconcile, *reconcileContext, cancelled);
@@ -5475,7 +5477,22 @@ QString mpdText(const Query &row, int column)
 
 QString mpdPath(const QString &uri, const QString &directory)
 {
-    return QDir::isAbsolutePath(uri) ? uri : QDir::cleanPath(QDir(directory).filePath(uri));
+    const std::string uriUtf8 = uri.toUtf8().toStdString();
+    if (!uriUtf8.empty() && uriUtf8.front() == '/') return uri;
+    const std::filesystem::path joined = std::filesystem::path(directory.toUtf8().toStdString()) / uriUtf8;
+    std::string clean = joined.lexically_normal().string();
+    while (clean.size() > 1 && clean.back() == '/') clean.pop_back();
+    return QString::fromUtf8(clean.data(), static_cast<qsizetype>(clean.size()));
+}
+
+QString mpdParentDir(const QString &path)
+{
+    std::error_code ec;
+    const std::filesystem::path abs = std::filesystem::absolute(
+        std::filesystem::path(path.toUtf8().toStdString()), ec);
+    const std::filesystem::path parent = (ec ? std::filesystem::path(path.toUtf8().toStdString()) : abs).parent_path();
+    const std::string s = parent.string();
+    return QString::fromUtf8(s.data(), static_cast<qsizetype>(s.size()));
 }
 
 constexpr std::string_view mpdTrackSelect = R"(SELECT uri, music_directory, title, artist_name,
@@ -5487,9 +5504,9 @@ Track mpdTrack(const Query &row)
 {
     Track track;
     track.path = mpdPath(mpdText(row, 0), mpdText(row, 1));
-    const QFileInfo file(track.path);
-    track.parentDir = file.absolutePath();
-    track.filename = file.fileName();
+    track.parentDir = mpdParentDir(track.path);
+    const std::string fn = std::filesystem::path(track.path.toUtf8().toStdString()).filename().string();
+    track.filename = QString::fromUtf8(fn.data(), static_cast<qsizetype>(fn.size()));
     track.title = mpdText(row, 2);
     track.artistName = mpdText(row, 3);
     track.albumArtistName = mpdText(row, 4);
@@ -5616,7 +5633,7 @@ CoreResult<QVector<Album>> CoreStore::mpdAlbumsForArtist(const QString &artist) 
             album.albumArtistName = artist;
             album.date = mpdText(rows, 1);
             album.trackCount = static_cast<int>(rows.integer(2));
-            album.representativeDir = QFileInfo(mpdPath(mpdText(rows, 3), mpdText(rows, 4))).absolutePath();
+            album.representativeDir = mpdParentDir(mpdPath(mpdText(rows, 3), mpdText(rows, 4)));
             albums.push_back(std::move(album));
         }
         return albums;

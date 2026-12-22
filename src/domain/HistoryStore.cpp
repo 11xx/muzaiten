@@ -13,11 +13,7 @@
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
-
-#include <QDir>
-#include <QFile>
-#include <QScopeGuard>
-#include <QTemporaryDir>
+#include "native/Fs.h"
 
 #include <algorithm>
 #include <array>
@@ -86,19 +82,22 @@ unsigned inspectWalHeader(const fs::path &file, const struct stat &expected)
 {
     const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) fail(CoreErrorCode::Storage, "Cannot open History WAL header");
-    const auto close = qScopeGuard([&] { ::close(fd); });
+    struct FdGuard {
+        int fd;
+        ~FdGuard() { if (fd >= 0) ::close(fd); }
+    } closeFd{fd};
     struct stat opened{};
     if (::fstat(fd, &opened) != 0 || !StorePaths::statUnchanged(expected, opened) || !sameChangeTime(expected, opened))
         fail(CoreErrorCode::Busy, "History WAL changed during startup inspection");
 
-    std::array<char, SqliteWalHeader::size> header;
+    std::array<std::uint8_t, SqliteWalHeader::size> header;
     ssize_t count;
     do {
         count = ::pread(fd, header.data(), header.size(), 0);
     } while (count < 0 && errno == EINTR);
-    if (count != SqliteWalHeader::size) fail(CoreErrorCode::Storage, "Cannot read complete History WAL header");
+    if (count != static_cast<ssize_t>(SqliteWalHeader::size)) fail(CoreErrorCode::Storage, "Cannot read complete History WAL header");
 
-    const auto parsed = SqliteWalHeader::parse(QByteArrayView(header.data(), header.size()));
+    const auto parsed = SqliteWalHeader::parse(header);
     if (!parsed) fail(CoreErrorCode::RecoveryRequired, "Invalid History WAL header");
     return parsed->pageSize;
 }
@@ -470,18 +469,21 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
                     files->recheck(path.file);
                     return;
                 }
-                if (bytes > 0 && bytes < SqliteWalHeader::size)
+                const auto walHeaderSize = static_cast<off_t>(SqliteWalHeader::size);
+                if (bytes > 0 && bytes < walHeaderSize)
                     fail(CoreErrorCode::RecoveryRequired, "Incomplete History WAL header");
-                const auto pageSize = bytes == SqliteWalHeader::size
+                const auto pageSize = bytes == walHeaderSize
                     ? inspectWalHeader(path.file.native() + "-wal", *files->wal) : 0;
                 checkedResult(path.recheck());
                 files->recheck(path.file);
-                if (bytes > SqliteWalHeader::size && !files->shm) {
+                if (bytes > walHeaderSize && !files->shm) {
                     // SQLite builds the missing index beside the private copy during its first read.
                     const auto cache = AppPaths::cacheDir(path.core.profile, true);
-                    QTemporaryDir scratch(QDir(cache).filePath(QStringLiteral("history-inspection-XXXXXX")));
-                    if (!scratch.isValid()) fail(CoreErrorCode::Storage, "Cannot create private History inspection directory");
-                    const auto snapshot = StorePaths::absolute(scratch.filePath(QStringLiteral("history.sqlite")));
+                    const auto scratch = native::ScopedTempDir::create(
+                        StorePaths::absolute(cache), "history-inspection-");
+                    if (!scratch || !scratch->isValid())
+                        fail(CoreErrorCode::Storage, "Cannot create private History inspection directory");
+                    const auto snapshot = scratch->path() / "history.sqlite";
                     files->copyWalSnapshot(path.file, snapshot);
                     StartupTiming::mark("history_wal_snapshot_copied");
                     const Database inspection(snapshot, DatabaseAccess::ReadOnly);

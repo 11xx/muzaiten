@@ -4,12 +4,9 @@
 #include "core/ScanReadWitness.h"
 #include "core/StereoWave.h"
 #include "musicdata/Cbor.h"
+#include "native/Crypto.h"
+#include "native/Fs.h"
 #include "scanner/TagReader.h"
-
-#include <QCryptographicHash>
-#include <QFile>
-#include <QUrl>
-#include <QScopeGuard>
 
 #include <algorithm>
 #include <cerrno>
@@ -193,18 +190,18 @@ std::optional<std::string> sha256(int fd, std::uint64_t offset, std::uint64_t si
     FlacHeaderCapture *flacCapture = nullptr)
 {
     budget.require(size);
-    QCryptographicHash hash(QCryptographicHash::Sha256);
+    native::Sha256Hasher hash;
     std::array<char, 64 * 1024> buffer;
     while (size > 0) {
         const auto length = std::min<std::uint64_t>(buffer.size(), size);
         const auto chunk = std::span(buffer).first(static_cast<std::size_t>(length));
         if (!budget.read(fd, offset, chunk)) return {};
         if (flacCapture) flacCapture->observe(offset, chunk);
-        hash.addData(QByteArrayView(chunk.data(), static_cast<qsizetype>(chunk.size())));
+        hash.update(std::string_view(chunk.data(), chunk.size()));
         offset += length;
         size -= length;
     }
-    return hash.result().toHex().toStdString();
+    return hash.finalizeHex();
 }
 
 std::optional<ContentMatch> wavePcm(int fd, std::uint64_t size, ReadBudget &budget)
@@ -456,9 +453,15 @@ std::shared_ptr<const FileContentProof> FileContentProof::read(const PendingFile
         }
     } while (!bytesRead.compare_exchange_weak(charged, charged + reserved));
     std::uint64_t consumed = 0;
-    const auto release = qScopeGuard([&] {
-        if (reserved > 0) bytesRead.fetch_sub(reserved > consumed ? reserved - consumed : 0);
-    });
+    struct BudgetRelease {
+        std::atomic<std::uint64_t> &bytesRead;
+        std::uint64_t reserved;
+        std::uint64_t &consumed;
+        ~BudgetRelease()
+        {
+            if (reserved > 0) bytesRead.fetch_sub(reserved > consumed ? reserved - consumed : 0);
+        }
+    } release{bytesRead, reserved, consumed};
 
     auto root = openRoot(rootPath);
     struct stat rootStat {}, beforeRoot {}, info {};
@@ -761,8 +764,8 @@ CoreResult<LocalBindingPreview> LocalBindingReader::restore(const CorePath &path
         }
         const auto body = musicdata::decodeRecord(record->body);
         const auto locator = musicdata::textMember(body, "locator");
-        const auto url = QUrl::fromEncoded(QByteArrayView(locator.data(), static_cast<qsizetype>(locator.size())).toByteArray(), QUrl::StrictMode);
-        if (!url.isLocalFile() || !url.host().isEmpty() || url.hasQuery() || url.hasFragment()) {
+        const auto localPath = native::localPathFromFileUrl(locator);
+        if (!localPath) {
             result.status = Status::SourceUnverified;
             return result;
         }
@@ -772,12 +775,11 @@ CoreResult<LocalBindingPreview> LocalBindingReader::restore(const CorePath &path
             return result;
         }
         result.sourceHeads = carried.heads.ids;
-        const auto localPath = url.toLocalFile();
-        if (QUrl::fromLocalFile(localPath).toEncoded() != QByteArrayView(locator.data(), static_cast<qsizetype>(locator.size()))) {
+        if (native::fileUrlFromLocalPath(*localPath) != locator) {
             result.status = Status::SourceUnverified;
             return result;
         }
-        const auto absolute = QFile::encodeName(localPath).toStdString();
+        const auto &absolute = *localPath;
         for (const auto &walk : cut.walks) {
             const auto prefix = walk.root() == "/" ? walk.root() : walk.root() + '/';
             if (!absolute.starts_with(prefix) || absolute.size() <= prefix.size()) continue;

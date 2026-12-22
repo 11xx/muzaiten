@@ -1,15 +1,20 @@
 #include "fs/MediaProbe.h"
 
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
-#include <QSet>
+#include "native/Fs.h"
+#include "native/Utf8.h"
 
 #include <cstdint>
-#include <fcntl.h>
-#include <linux/btrfs.h>
+#include <cstdio>
+#include <filesystem>
 #include <mutex>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <vector>
+
+#include <fcntl.h>
+#include <linux/btrfs.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -28,52 +33,70 @@ std::mutex testHooksMutex;
 std::optional<ProbeHooksForTesting> testHooks;
 
 struct ProbeContext {
-    QString sysfsRoot = QStringLiteral("/sys");
-    QString mountInfoPath = QStringLiteral("/proc/self/mountinfo");
-    std::function<bool(const QString &, struct stat *)> statFn;
-    std::function<bool(const QString &, unsigned long *)> fsTypeFn;
-    std::function<QString(const QString &)> btrfsUuidFn;
+    std::string sysfsRoot = "/sys";
+    std::string mountInfoPath = "/proc/self/mountinfo";
+    std::function<bool(const std::string &, struct stat *)> statFn;
+    std::function<bool(const std::string &, unsigned long *)> fsTypeFn;
+    std::function<std::string(const std::string &)> btrfsUuidFn;
 };
 
-bool defaultStat(const QString &path, struct stat *out)
+std::string cleanPosixPath(std::string_view raw)
 {
-    return ::stat(QFile::encodeName(path).constData(), out) == 0;
+    if (raw.empty()) {
+        return {};
+    }
+    std::filesystem::path p(raw);
+    std::string normalized = p.lexically_normal().string();
+    while (normalized.size() > 1 && normalized.back() == '/') {
+        normalized.pop_back();
+    }
+    return normalized;
 }
 
-bool defaultFsType(const QString &path, unsigned long *out)
+std::string absoluteCleanPath(std::string_view raw)
+{
+    if (raw.empty()) {
+        return {};
+    }
+    std::error_code ec;
+    std::filesystem::path abs = std::filesystem::absolute(std::filesystem::path(raw), ec);
+    if (ec) {
+        return cleanPosixPath(raw);
+    }
+    return cleanPosixPath(abs.string());
+}
+
+bool defaultStat(const std::string &path, struct stat *out)
+{
+    return ::stat(path.c_str(), out) == 0;
+}
+
+bool defaultFsType(const std::string &path, unsigned long *out)
 {
     struct statfs fs {};
-    if (::statfs(QFile::encodeName(path).constData(), &fs) != 0) {
+    if (::statfs(path.c_str(), &fs) != 0) {
         return false;
     }
     *out = static_cast<unsigned long>(fs.f_type);
     return true;
 }
 
-QString formatUuid(const std::uint8_t (&id)[16])
+std::string formatUuid(const std::uint8_t (&id)[16])
 {
-    return QStringLiteral("%1%2%3%4-%5%6-%7%8-%9%10-%11%12%13%14%15%16")
-        .arg(id[0], 2, 16, QLatin1Char('0'))
-        .arg(id[1], 2, 16, QLatin1Char('0'))
-        .arg(id[2], 2, 16, QLatin1Char('0'))
-        .arg(id[3], 2, 16, QLatin1Char('0'))
-        .arg(id[4], 2, 16, QLatin1Char('0'))
-        .arg(id[5], 2, 16, QLatin1Char('0'))
-        .arg(id[6], 2, 16, QLatin1Char('0'))
-        .arg(id[7], 2, 16, QLatin1Char('0'))
-        .arg(id[8], 2, 16, QLatin1Char('0'))
-        .arg(id[9], 2, 16, QLatin1Char('0'))
-        .arg(id[10], 2, 16, QLatin1Char('0'))
-        .arg(id[11], 2, 16, QLatin1Char('0'))
-        .arg(id[12], 2, 16, QLatin1Char('0'))
-        .arg(id[13], 2, 16, QLatin1Char('0'))
-        .arg(id[14], 2, 16, QLatin1Char('0'))
-        .arg(id[15], 2, 16, QLatin1Char('0'));
+    char buf[37]{};
+    std::snprintf(buf, sizeof(buf),
+        "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+        id[0], id[1], id[2], id[3],
+        id[4], id[5],
+        id[6], id[7],
+        id[8], id[9],
+        id[10], id[11], id[12], id[13], id[14], id[15]);
+    return std::string(buf);
 }
 
-QString defaultBtrfsUuid(const QString &path)
+std::string defaultBtrfsUuid(const std::string &path)
 {
-    const int fd = ::open(QFile::encodeName(path).constData(), O_RDONLY | O_CLOEXEC);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         return {};
     }
@@ -96,14 +119,29 @@ ProbeContext currentContext()
     std::lock_guard lock(testHooksMutex);
     if (testHooks) {
         if (!testHooks->sysfsRoot.isEmpty()) {
-            ctx.sysfsRoot = testHooks->sysfsRoot;
+            ctx.sysfsRoot = testHooks->sysfsRoot.toUtf8().toStdString();
         }
         if (!testHooks->mountInfoPath.isEmpty()) {
-            ctx.mountInfoPath = testHooks->mountInfoPath;
+            ctx.mountInfoPath = testHooks->mountInfoPath.toUtf8().toStdString();
         }
-        ctx.statFn = testHooks->statFn;
-        ctx.fsTypeFn = testHooks->fsTypeFn;
-        ctx.btrfsUuidFn = testHooks->btrfsUuidFn;
+        if (testHooks->statFn) {
+            auto fn = testHooks->statFn;
+            ctx.statFn = [fn](const std::string &p, struct stat *out) {
+                return fn(QString::fromUtf8(p.data(), static_cast<qsizetype>(p.size())), out);
+            };
+        }
+        if (testHooks->fsTypeFn) {
+            auto fn = testHooks->fsTypeFn;
+            ctx.fsTypeFn = [fn](const std::string &p, unsigned long *out) {
+                return fn(QString::fromUtf8(p.data(), static_cast<qsizetype>(p.size())), out);
+            };
+        }
+        if (testHooks->btrfsUuidFn) {
+            auto fn = testHooks->btrfsUuidFn;
+            ctx.btrfsUuidFn = [fn](const std::string &p) {
+                return fn(QString::fromUtf8(p.data(), static_cast<qsizetype>(p.size()))).toUtf8().toStdString();
+            };
+        }
     }
     if (!ctx.statFn) {
         ctx.statFn = defaultStat;
@@ -117,7 +155,7 @@ ProbeContext currentContext()
     return ctx;
 }
 
-bool isNetworkFsType(unsigned long fType)
+bool isNetworkFsType(unsigned long fType) noexcept
 {
     // f_type magics from statfs(2). FUSE counts as network: the dominant
     // FUSE mounts for music libraries (sshfs, rclone, davfs) are remote,
@@ -141,16 +179,16 @@ bool isNetworkFsType(unsigned long fType)
     }
 }
 
-bool isMemoryFsType(unsigned long fType)
+bool isMemoryFsType(unsigned long fType) noexcept
 {
     return fType == kTmpfsMagic || fType == kRamfsMagic || fType == kHugetlbfsMagic;
 }
 
-QByteArray unescapeMountInfoField(const QByteArray &raw)
+std::string unescapeMountInfoField(std::string_view raw)
 {
-    QByteArray out;
+    std::string out;
     out.reserve(raw.size());
-    for (qsizetype i = 0; i < raw.size(); ++i) {
+    for (std::size_t i = 0; i < raw.size(); ++i) {
         if (raw[i] == '\\' && i + 3 < raw.size()
             && raw[i + 1] >= '0' && raw[i + 1] <= '7'
             && raw[i + 2] >= '0' && raw[i + 2] <= '7'
@@ -158,58 +196,60 @@ QByteArray unescapeMountInfoField(const QByteArray &raw)
             const int value = ((raw[i + 1] - '0') << 6)
                 | ((raw[i + 2] - '0') << 3)
                 | (raw[i + 3] - '0');
-            out.append(static_cast<char>(value));
+            out.push_back(static_cast<char>(value));
             i += 3;
         } else {
-            out.append(raw[i]);
+            out.push_back(raw[i]);
         }
     }
     return out;
 }
 
 struct MountInfoEntry {
-    QString mountPoint;
-    QString fsType;
-    QString source;
-    QString superOptions;
+    std::string mountPoint;
+    std::string fsType;
+    std::string source;
+    std::string superOptions;
 };
 
-bool pathMatchesMountPoint(const QString &path, const QString &mountPoint)
+bool pathMatchesMountPoint(std::string_view path, std::string_view mountPoint) noexcept
 {
-    if (mountPoint.isEmpty()) {
+    if (mountPoint.empty()) {
         return false;
     }
-    if (mountPoint == QLatin1String("/")) {
-        return path.startsWith(QLatin1Char('/'));
+    if (mountPoint == "/") {
+        return !path.empty() && path.front() == '/';
     }
-    return path == mountPoint || path.startsWith(mountPoint + QLatin1Char('/'));
+    return path == mountPoint
+        || (path.size() > mountPoint.size() && path.starts_with(mountPoint) && path[mountPoint.size()] == '/');
 }
 
 std::optional<MountInfoEntry> findMountInfoForDevice(
-    const QString &mountInfoPath, unsigned int devMajor, unsigned int devMinor, const QString &path)
+    const std::string &mountInfoPath, unsigned int devMajor, unsigned int devMinor, const std::string &path)
 {
-    QFile file(mountInfoPath);
-    if (!file.open(QIODevice::ReadOnly)) {
+    const auto content = muzaiten::native::readFileText(mountInfoPath, 8 * 1024 * 1024);
+    if (!content) {
         return std::nullopt;
     }
-    const QByteArray wantedDev = QByteArray::number(devMajor) + ':' + QByteArray::number(devMinor);
-    const QString cleanPath = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
+    const std::string wantedDev = std::to_string(devMajor) + ":" + std::to_string(devMinor);
+    const std::string cleanPath = absoluteCleanPath(path);
 
     std::optional<MountInfoEntry> bestMatch;
-    qsizetype bestPrefixLen = -1;
+    std::size_t bestPrefixLen = 0;
+    bool haveBest = false;
     std::optional<MountInfoEntry> firstMatch;
 
-    while (!file.atEnd()) {
-        const QByteArray line = file.readLine().trimmed();
-        if (line.isEmpty()) {
+    for (const std::string_view rawLine : muzaiten::native::split(*content, '\n', false)) {
+        const std::string_view line = muzaiten::native::trim(rawLine);
+        if (line.empty()) {
             continue;
         }
-        const qsizetype sep = line.indexOf(" - ");
-        if (sep < 0) {
+        const std::size_t sep = line.find(" - ");
+        if (sep == std::string_view::npos) {
             continue;
         }
-        const QList<QByteArray> pre = line.left(sep).split(' ');
-        const QList<QByteArray> post = line.mid(sep + 3).split(' ');
+        const auto pre = muzaiten::native::split(line.substr(0, sep), ' ', true);
+        const auto post = muzaiten::native::split(line.substr(sep + 3), ' ', true);
         if (pre.size() < 5 || post.size() < 3) {
             continue;
         }
@@ -217,44 +257,44 @@ std::optional<MountInfoEntry> findMountInfoForDevice(
             continue;
         }
         MountInfoEntry entry;
-        entry.mountPoint = QFile::decodeName(unescapeMountInfoField(pre[4]));
-        entry.fsType = QString::fromUtf8(post[0]);
-        entry.source = QFile::decodeName(unescapeMountInfoField(post[1]));
-        entry.superOptions = QFile::decodeName(unescapeMountInfoField(post[2]));
+        entry.mountPoint = unescapeMountInfoField(pre[4]);
+        entry.fsType = std::string(post[0]);
+        entry.source = unescapeMountInfoField(post[1]);
+        entry.superOptions = unescapeMountInfoField(post[2]);
         if (!firstMatch) {
             firstMatch = entry;
         }
-        const QString cleanMount = QDir::cleanPath(entry.mountPoint);
-        if (pathMatchesMountPoint(cleanPath, cleanMount) && cleanMount.size() > bestPrefixLen) {
+        const std::string cleanMount = cleanPosixPath(entry.mountPoint);
+        if (pathMatchesMountPoint(cleanPath, cleanMount) && (!haveBest || cleanMount.size() > bestPrefixLen)) {
             bestPrefixLen = cleanMount.size();
+            haveBest = true;
             bestMatch = std::move(entry);
         }
     }
     return bestMatch ? bestMatch : firstMatch;
 }
 
-std::optional<bool> probeSysfsBlockDir(const QString &path, QSet<QString> &visited, int depth)
+std::optional<bool> probeSysfsBlockDir(const std::string &path, std::unordered_set<std::string> &visited, int depth)
 {
-    if (depth > 8 || path.isEmpty()) {
+    if (depth > 8 || path.empty()) {
         return std::nullopt;
     }
-    QString devDir = QFileInfo(path).canonicalFilePath();
-    if (devDir.isEmpty()) {
+    std::error_code ec;
+    const std::filesystem::path canonical = std::filesystem::canonical(std::filesystem::path(path), ec);
+    if (ec || canonical.empty()) {
         return std::nullopt;
     }
-    if (visited.contains(devDir)) {
+    std::string devDir = canonical.string();
+    if (!visited.insert(devDir).second) {
         return std::nullopt;
     }
-    visited.insert(devDir);
 
-    for (int level = 0; level < 2 && !devDir.isEmpty(); ++level) {
+    for (int level = 0; level < 2 && !devDir.empty(); ++level) {
         bool sawNonRotationalSlave = false;
-        const QDir slavesDir(devDir + QStringLiteral("/slaves"));
-        if (slavesDir.exists()) {
-            const QFileInfoList slaves = slavesDir.entryInfoList(
-                QDir::NoDotAndDotDot | QDir::AllEntries | QDir::System);
-            for (const QFileInfo &slave : slaves) {
-                const auto slaveRotational = probeSysfsBlockDir(slave.filePath(), visited, depth + 1);
+        const std::filesystem::path slavesDir = std::filesystem::path(devDir) / "slaves";
+        if (std::filesystem::is_directory(slavesDir, ec)) {
+            for (const auto &slave : std::filesystem::directory_iterator(slavesDir, ec)) {
+                const auto slaveRotational = probeSysfsBlockDir(slave.path().string(), visited, depth + 1);
                 if (slaveRotational.has_value()) {
                     if (*slaveRotational) {
                         return true;
@@ -264,9 +304,9 @@ std::optional<bool> probeSysfsBlockDir(const QString &path, QSet<QString> &visit
             }
         }
 
-        QFile flag(devDir + QStringLiteral("/queue/rotational"));
-        if (flag.exists() && flag.open(QIODevice::ReadOnly)) {
-            const QByteArray text = flag.readAll().trimmed();
+        const std::filesystem::path flagPath = std::filesystem::path(devDir) / "queue" / "rotational";
+        if (const auto rawFlag = muzaiten::native::readFileText(flagPath, 64)) {
+            const std::string_view text = muzaiten::native::trim(*rawFlag);
             if (text == "1") {
                 return true;
             }
@@ -277,56 +317,57 @@ std::optional<bool> probeSysfsBlockDir(const QString &path, QSet<QString> &visit
         if (sawNonRotationalSlave) {
             return false;
         }
-        devDir = QFileInfo(devDir).path(); // partition -> parent disk
+        const std::filesystem::path parent = std::filesystem::path(devDir).parent_path();
+        if (parent.string() == devDir) {
+            break;
+        }
+        devDir = parent.string(); // partition -> parent disk
     }
     return std::nullopt;
 }
 
 std::optional<bool> probeBlockDev(unsigned int devMajor, unsigned int devMinor,
-                                  const ProbeContext &ctx, QSet<QString> &visited)
+                                  const ProbeContext &ctx, std::unordered_set<std::string> &visited)
 {
-    const QString devLink = QStringLiteral("%1/dev/block/%2:%3")
-                                .arg(ctx.sysfsRoot)
-                                .arg(devMajor)
-                                .arg(devMinor);
+    const std::string devLink = ctx.sysfsRoot + "/dev/block/"
+        + std::to_string(devMajor) + ":" + std::to_string(devMinor);
     return probeSysfsBlockDir(devLink, visited, 0);
 }
 
-QStringList overlayBackingDirs(const QString &superOptions)
+std::vector<std::string> overlayBackingDirs(std::string_view superOptions)
 {
-    QStringList dirs;
-    const QStringList options = superOptions.split(QLatin1Char(','), Qt::SkipEmptyParts);
-    for (const QString &opt : options) {
-        if (opt.startsWith(QLatin1String("upperdir="))) {
-            const QString dir = opt.mid(9);
-            if (!dir.isEmpty()) {
-                dirs.push_back(dir);
+    std::vector<std::string> dirs;
+    for (const std::string_view opt : muzaiten::native::split(superOptions, ',', false)) {
+        if (opt.starts_with("upperdir=")) {
+            const std::string_view dir = opt.substr(9);
+            if (!dir.empty()) {
+                dirs.emplace_back(dir);
             }
-        } else if (opt.startsWith(QLatin1String("lowerdir="))) {
-            const QString raw = opt.mid(9);
-            QString current;
-            for (qsizetype i = 0; i < raw.size(); ++i) {
-                if (raw[i] == QLatin1Char('\\') && i + 1 < raw.size() && raw[i + 1] == QLatin1Char(':')) {
-                    current.append(QLatin1Char(':'));
+        } else if (opt.starts_with("lowerdir=")) {
+            const std::string_view raw = opt.substr(9);
+            std::string current;
+            for (std::size_t i = 0; i < raw.size(); ++i) {
+                if (raw[i] == '\\' && i + 1 < raw.size() && raw[i + 1] == ':') {
+                    current.push_back(':');
                     ++i;
-                } else if (raw[i] == QLatin1Char(':')) {
-                    if (!current.isEmpty()) {
-                        dirs.push_back(current);
+                } else if (raw[i] == ':') {
+                    if (!current.empty()) {
+                        dirs.push_back(std::move(current));
                         current.clear();
                     }
                 } else {
-                    current.append(raw[i]);
+                    current.push_back(raw[i]);
                 }
             }
-            if (!current.isEmpty()) {
-                dirs.push_back(current);
+            if (!current.empty()) {
+                dirs.push_back(std::move(current));
             }
         }
     }
     return dirs;
 }
 
-Class classifyWithContext(const QString &path, const ProbeContext &ctx, int depth)
+Class classifyWithContext(const std::string &path, const ProbeContext &ctx, int depth)
 {
     unsigned long fType = 0;
     const bool haveFsType = ctx.fsTypeFn(path, &fType);
@@ -341,7 +382,7 @@ Class classifyWithContext(const QString &path, const ProbeContext &ctx, int dept
 
     const unsigned int devMajor = major(st.st_dev);
     const unsigned int devMinor = minor(st.st_dev);
-    QSet<QString> visited;
+    std::unordered_set<std::string> visited;
 
     if (devMajor != 0) {
         const auto rotational = probeBlockDev(devMajor, devMinor, ctx, visited);
@@ -356,15 +397,15 @@ Class classifyWithContext(const QString &path, const ProbeContext &ctx, int dept
     }
 
     if (haveFsType && fType == kBtrfsMagic) {
-        const QString uuid = ctx.btrfsUuidFn(path);
-        if (!uuid.isEmpty()) {
-            const QDir devicesDir(QStringLiteral("%1/fs/btrfs/%2/devices").arg(ctx.sysfsRoot, uuid));
-            if (devicesDir.exists()) {
+        const std::string uuid = ctx.btrfsUuidFn(path);
+        if (!uuid.empty()) {
+            const std::filesystem::path devicesDir = std::filesystem::path(ctx.sysfsRoot)
+                / "fs" / "btrfs" / uuid / "devices";
+            std::error_code ec;
+            if (std::filesystem::is_directory(devicesDir, ec)) {
                 bool sawNonRotational = false;
-                const QFileInfoList devs = devicesDir.entryInfoList(
-                    QDir::NoDotAndDotDot | QDir::AllEntries | QDir::System);
-                for (const QFileInfo &dev : devs) {
-                    const auto rotational = probeSysfsBlockDir(dev.filePath(), visited, 0);
+                for (const auto &dev : std::filesystem::directory_iterator(devicesDir, ec)) {
+                    const auto rotational = probeSysfsBlockDir(dev.path().string(), visited, 0);
                     if (rotational.has_value()) {
                         if (*rotational) {
                             return Class::Rotational;
@@ -380,9 +421,9 @@ Class classifyWithContext(const QString &path, const ProbeContext &ctx, int dept
     }
 
     if (const auto mount = findMountInfoForDevice(ctx.mountInfoPath, devMajor, devMinor, path)) {
-        if (mount->fsType == QLatin1String("overlay") && depth < 4) {
+        if (mount->fsType == "overlay" && depth < 4) {
             bool sawFast = false;
-            for (const QString &backing : overlayBackingDirs(mount->superOptions)) {
+            for (const std::string &backing : overlayBackingDirs(mount->superOptions)) {
                 const Class sub = classifyWithContext(backing, ctx, depth + 1);
                 if (sub == Class::Network) {
                     return Class::Network;
@@ -395,7 +436,7 @@ Class classifyWithContext(const QString &path, const ProbeContext &ctx, int dept
             if (sawFast) {
                 return Class::Fast;
             }
-        } else if (mount->source.startsWith(QLatin1String("/dev/"))) {
+        } else if (mount->source.starts_with("/dev/")) {
             struct stat devSt {};
             if (ctx.statFn(mount->source, &devSt) && S_ISBLK(devSt.st_mode)) {
                 const auto rotational = probeBlockDev(major(devSt.st_rdev), minor(devSt.st_rdev), ctx, visited);
@@ -414,9 +455,14 @@ Class classifyWithContext(const QString &path, const ProbeContext &ctx, int dept
 
 } // namespace
 
+Class classify(std::string_view path)
+{
+    return classifyWithContext(std::string(path), currentContext(), 0);
+}
+
 Class classify(const QString &path)
 {
-    return classifyWithContext(path, currentContext(), 0);
+    return classifyWithContext(path.toUtf8().toStdString(), currentContext(), 0);
 }
 
 bool seekSensitive(Class value)
@@ -424,17 +470,23 @@ bool seekSensitive(Class value)
     return value == Class::Rotational || value == Class::Network;
 }
 
-QString name(Class value)
+std::string_view nameView(Class value)
 {
     switch (value) {
     case Class::Fast:
-        return QStringLiteral("fast");
+        return "fast";
     case Class::Rotational:
-        return QStringLiteral("rotational");
+        return "rotational";
     case Class::Network:
-        return QStringLiteral("network");
+        return "network";
     }
-    return QStringLiteral("fast");
+    return "fast";
+}
+
+QString name(Class value)
+{
+    const std::string_view view = nameView(value);
+    return QString::fromLatin1(view.data(), static_cast<qsizetype>(view.size()));
 }
 
 void setProbeHooksForTesting(std::optional<ProbeHooksForTesting> hooks)

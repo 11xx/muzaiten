@@ -19,20 +19,19 @@
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
+#include "native/Crypto.h"
+#include "native/Fs.h"
+#include "native/Json.h"
+#include "native/Utf8.h"
 #include "scanner/FileTagObservation.h"
-
-#include <QCryptographicHash>
-#include <QDateTime>
-#include <QFile>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QUrl>
-#include <QtEndian>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
+#include <chrono>
+#include <cstring>
 #include <fcntl.h>
 #include <limits>
 #include <linux/openat2.h>
@@ -372,33 +371,55 @@ enum class HashedAct : std::uint8_t { Observation = 1, FileScan = 2, FilePlaceme
     ArtworkObservation = 30, ListingChromaprint = 31, ObservationAnnotation = 32, ClearPendingCaptures = 33,
     ArtworkObservations = 34, ConvertExtensionObservations = 35 };
 
+std::int64_t nowEpochMilliseconds()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
 class CommandFingerprint {
 public:
     void add(std::uint64_t n)
     {
-        char bytes[sizeof n];
-        qToBigEndian(n, bytes);
-        hash.addData(QByteArrayView(bytes, sizeof bytes));
+        if constexpr (std::endian::native == std::endian::little) {
+            n = std::byteswap(n);
+        }
+        std::uint8_t bytes[sizeof n];
+        std::memcpy(bytes, &n, sizeof bytes);
+        hash.update(std::span<const std::uint8_t>(bytes, sizeof bytes));
     }
 
-    void add(QByteArrayView bytes)
+    void add(std::string_view text)
+    {
+        add(static_cast<std::uint64_t>(text.size()));
+        hash.update(text);
+    }
+
+    void add(std::span<const std::uint8_t> bytes)
     {
         add(static_cast<std::uint64_t>(bytes.size()));
-        hash.addData(bytes);
+        hash.update(bytes);
+    }
+
+    template <std::same_as<QByteArray> T>
+    void add(const T &bytes)
+    {
+        add(std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())));
     }
 
     Bytes result(std::optional<HashedAct> act = {}) const
     {
-        const auto digest = hash.resultView();
+        auto copy = hash;
+        const auto digest = copy.finalizeBytes();
         Bytes body;
-        body.reserve(static_cast<std::size_t>(digest.size()) + act.has_value());
+        body.reserve(digest.size() + act.has_value());
         if (act) body.push_back(static_cast<std::uint8_t>(*act));
         body.insert(body.end(), digest.begin(), digest.end());
         return body;
     }
 
 private:
-    QCryptographicHash hash{QCryptographicHash::Sha256};
+    native::Sha256Hasher hash;
 };
 
 Bytes fingerprint(const AdmitCatalogue &batch, const std::function<bool()> &cancelled)
@@ -416,16 +437,14 @@ Bytes fingerprint(const AdmitCatalogue &batch, const std::function<bool()> &canc
     default: fail(CoreErrorCode::Rejected, "Unknown catalogue value profile");
     }
     for (const auto *part : {&batch.origin, &batch.exportGeneration, &batch.playlist})
-        body.add(QByteArrayView(*part));
+        body.add(std::string_view(*part));
     body.add(batch.records.size());
     for (const auto &record : batch.records) {
         checkCancelled(cancelled);
         if (static_cast<unsigned>(record.kind) >= static_cast<unsigned>(RecordKind::Count))
             fail(CoreErrorCode::Rejected, "Unknown catalogue record kind");
-        const auto name = recordName(record.kind);
-        body.add(QByteArrayView(name.data(), static_cast<qsizetype>(name.size())));
-        body.add(QByteArrayView(reinterpret_cast<const char *>(record.body.data()),
-            static_cast<qsizetype>(record.body.size())));
+        body.add(recordName(record.kind));
+        body.add(std::span<const std::uint8_t>(record.body));
     }
     return body.result();
 }
@@ -434,7 +453,7 @@ Bytes fingerprint(const ExtensionCatalogue::PreparedObservation &observation)
 {
     const auto act = observation.encodeAct();
     CommandFingerprint hash;
-    hash.add(QByteArrayView(reinterpret_cast<const char *>(act.data()), static_cast<qsizetype>(act.size())));
+    hash.add(std::span<const std::uint8_t>(act));
     return hash.result(HashedAct::Observation);
 }
 
@@ -815,7 +834,7 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
     }
 
     const auto evidence = mintDistinct("evidence");
-    const auto at = QDateTime::currentMSecsSinceEpoch();
+    const auto at = nowEpochMilliseconds();
     const auto installation = readInstallation(db);
     ExtensionCatalogue::ObservationFact fact{
         evidence, installation.writerOrigin, at,
@@ -860,7 +879,7 @@ void addScan(CommandFingerprint &body, const FileScanToken &scan)
 {
     body.add(scan.root);
     body.add(scan.epoch);
-    body.add(QByteArrayView(scan.generation));
+    body.add(std::string_view(scan.generation));
 }
 
 void addSignature(CommandFingerprint &body, const ScanFileSignature &signature)
@@ -874,8 +893,8 @@ void addSignature(CommandFingerprint &body, const ScanFileSignature &signature)
 void addTarget(CommandFingerprint &body, const FileCaptureTarget &target)
 {
     addScan(body, target.scan);
-    body.add(QByteArrayView(target.relativePath));
-    body.add(QByteArrayView(target.handle.file));
+    body.add(std::string_view(target.relativePath));
+    body.add(std::string_view(target.handle.file));
     body.add(target.handle.version);
     addSignature(body, target.signature);
 }
@@ -905,24 +924,24 @@ Bytes fingerprint(const CompleteFileCapture &command)
         body.add(proof->root().device);
         body.add(proof->root().inode);
         body.add(proof->whole().has_value());
-        if (const auto &whole = proof->whole()) body.add(QByteArrayView(whole->sha256));
+        if (const auto &whole = proof->whole()) body.add(std::string_view(whole->sha256));
         body.add(proof->pcm().has_value());
         if (const auto &pcm = proof->pcm()) {
-            body.add(QByteArrayView(pcm->sha256));
+            body.add(std::string_view(pcm->sha256));
             body.add(pcm->sampleRate);
             body.add(pcm->frames);
         }
         body.add(proof->audio().has_value());
         if (const auto &audio = proof->audio()) {
-            body.add(QByteArrayView(binding::audioBasisName(audio->basis)));
-            body.add(QByteArrayView(audio->sha256));
+            body.add(binding::audioBasisName(audio->basis));
+            body.add(std::string_view(audio->sha256));
             body.add(audio->sampleRate);
             body.add(audio->frames);
             body.add(audio->channels);
             body.add(audio->bitDepth);
         }
         body.add(proof->duration());
-        for (const auto &field : proof->description()) body.add(QByteArrayView(field));
+        for (const auto &field : proof->description()) body.add(std::string_view(field));
         return body.result(HashedAct::FileContent);
     }
     if (const auto &root = command.rootIdentity) {
@@ -936,7 +955,7 @@ Bytes fingerprint(const CompleteFileCapture &command)
 Bytes fingerprint(const AdmitAdHocLocalFile &command)
 {
     CommandFingerprint body;
-    body.add(QByteArrayView(command.nativePath));
+    body.add(std::string_view(command.nativePath));
     addSignature(body, command.witness.signature);
     body.add(command.witness.device);
     body.add(command.witness.inode);
@@ -957,16 +976,16 @@ Bytes fingerprint(const AdmitAdHocLocalFile &command)
     body.add(command.enabledRoots.has_value());
     if (command.enabledRoots) {
         body.add(command.enabledRoots->size());
-        for (const auto &root : *command.enabledRoots) body.add(QByteArrayView(root));
+        for (const auto &root : *command.enabledRoots) body.add(std::string_view(root));
     }
     body.add(command.content.has_value());
     if (const auto &proof = command.content) {
         body.add(proof->whole.has_value());
-        if (proof->whole) body.add(QByteArrayView(*proof->whole));
+        if (proof->whole) body.add(std::string_view(*proof->whole));
         body.add(proof->audio.has_value());
         if (proof->audio) {
-            body.add(QByteArrayView(binding::audioBasisName(proof->audio->basis)));
-            body.add(QByteArrayView(proof->audio->sha256));
+            body.add(binding::audioBasisName(proof->audio->basis));
+            body.add(std::string_view(proof->audio->sha256));
             body.add(proof->audio->sampleRate);
             body.add(proof->audio->frames);
             body.add(proof->audio->channels);
@@ -979,7 +998,7 @@ Bytes fingerprint(const AdmitAdHocLocalFile &command)
 Bytes fingerprint(const AdmitFileChromaprint &command)
 {
     CommandFingerprint body;
-    body.add(QByteArrayView(command.file));
+    body.add(std::string_view(command.file));
     addSignature(body, command.witness.signature);
     body.add(command.witness.device);
     body.add(command.witness.inode);
@@ -987,8 +1006,7 @@ Bytes fingerprint(const AdmitFileChromaprint &command)
     body.add(static_cast<std::uint64_t>(command.witness.ctimeNanoseconds));
     body.add(static_cast<std::uint64_t>(command.algorithm));
     body.add(command.durationMs);
-    body.add(QByteArrayView(reinterpret_cast<const char *>(command.fingerprint.data()),
-        static_cast<qsizetype>(command.fingerprint.size())));
+    body.add(std::span<const std::uint8_t>(command.fingerprint));
     body.add(static_cast<std::uint64_t>(command.at));
     return body.result(HashedAct::FileChromaprint);
 }
@@ -996,11 +1014,11 @@ Bytes fingerprint(const AdmitFileChromaprint &command)
 Bytes fingerprint(const AdmitAudioMatch &command)
 {
     CommandFingerprint body;
-    body.add(QByteArrayView(command.subjectFile));
-    body.add(QByteArrayView(command.otherFile));
-    body.add(QByteArrayView(command.subjectFingerprintEvidence));
-    body.add(QByteArrayView(command.otherFingerprintEvidence));
-    body.add(QByteArrayView(command.method));
+    body.add(std::string_view(command.subjectFile));
+    body.add(std::string_view(command.otherFile));
+    body.add(std::string_view(command.subjectFingerprintEvidence));
+    body.add(std::string_view(command.otherFingerprintEvidence));
+    body.add(std::string_view(command.method));
     body.add(static_cast<std::uint64_t>(command.score));
     body.add(command.overlapMs);
     body.add(static_cast<std::uint64_t>(command.offsetMs));
@@ -1012,8 +1030,8 @@ Bytes fingerprint(const AdmitAudioMatch &command)
 Bytes fingerprint(const ResolveAudioMatch &command)
 {
     CommandFingerprint body;
-    body.add(QByteArrayView(command.recordingA));
-    body.add(QByteArrayView(command.recordingB));
+    body.add(std::string_view(command.recordingA));
+    body.add(std::string_view(command.recordingB));
     body.add(static_cast<std::uint64_t>(command.decision));
     body.add(static_cast<std::uint64_t>(command.at));
     return body.result(HashedAct::ResolveAudioMatch);
@@ -1022,18 +1040,18 @@ Bytes fingerprint(const ResolveAudioMatch &command)
 Bytes fingerprint(const AdmitAuthorityResolution &command)
 {
     CommandFingerprint body;
-    body.add(QByteArrayView(command.requested));
-    body.add(QByteArrayView(command.outcome));
+    body.add(std::string_view(command.requested));
+    body.add(std::string_view(command.outcome));
     body.add(command.resolved.has_value());
-    if (command.resolved) body.add(QByteArrayView(*command.resolved));
+    if (command.resolved) body.add(std::string_view(*command.resolved));
     body.add(command.metadata.has_value());
     if (const auto &meta = command.metadata) {
         body.add(meta->title.has_value());
-        if (meta->title) body.add(QByteArrayView(*meta->title));
+        if (meta->title) body.add(std::string_view(*meta->title));
         body.add(meta->durationMs.has_value());
         if (meta->durationMs) body.add(*meta->durationMs);
         body.add(meta->isrcs.size());
-        for (const auto &isrc : meta->isrcs) body.add(QByteArrayView(isrc));
+        for (const auto &isrc : meta->isrcs) body.add(std::string_view(isrc));
     }
     body.add(static_cast<std::uint64_t>(command.at));
     return body.result(HashedAct::AuthorityResolution);
@@ -1042,11 +1060,11 @@ Bytes fingerprint(const AdmitAuthorityResolution &command)
 Bytes fingerprint(const AdmitAcoustIdCandidates &command)
 {
     CommandFingerprint body;
-    body.add(QByteArrayView(command.file));
+    body.add(std::string_view(command.file));
     body.add(command.acoustIdTracks.size());
-    for (const auto &id : command.acoustIdTracks) body.add(QByteArrayView(id));
+    for (const auto &id : command.acoustIdTracks) body.add(std::string_view(id));
     body.add(command.recordingMbids.size());
-    for (const auto &mbid : command.recordingMbids) body.add(QByteArrayView(mbid));
+    for (const auto &mbid : command.recordingMbids) body.add(std::string_view(mbid));
     body.add(static_cast<std::uint64_t>(command.at));
     return body.result(HashedAct::AcoustIdCandidates);
 }
@@ -1054,23 +1072,23 @@ Bytes fingerprint(const AdmitAcoustIdCandidates &command)
 Bytes fingerprint(const ConvertExtensionObservations &command)
 {
     CommandFingerprint body;
-    body.add(QByteArrayView(command.confirmDigest));
+    body.add(std::string_view(command.confirmDigest));
     auto manifests = command.manifests;
     std::ranges::sort(manifests, {}, &ExtensionConversionManifest::id);
     body.add(manifests.size());
     for (const auto &m : manifests) {
-        body.add(QByteArrayView(m.id));
+        body.add(std::string_view(m.id));
         body.add(m.services.size());
-        for (const auto &svc : m.services) body.add(QByteArrayView(svc));
+        for (const auto &svc : m.services) body.add(std::string_view(svc));
         auto items = m.serviceItems;
         std::ranges::sort(items, [](const auto &a, const auto &b) {
             return std::tie(a.subjectKind, a.service, a.item) < std::tie(b.subjectKind, b.service, b.item);
         });
         body.add(items.size());
         for (const auto &si : items) {
-            body.add(QByteArrayView(si.subjectKind));
-            body.add(QByteArrayView(si.service));
-            body.add(QByteArrayView(si.item));
+            body.add(std::string_view(si.subjectKind));
+            body.add(std::string_view(si.service));
+            body.add(std::string_view(si.item));
             body.add(si.playable.has_value());
             if (si.playable) body.add(*si.playable);
         }
@@ -1089,7 +1107,7 @@ Bytes fingerprint(const UpdateFilePlacements &command)
     const bool rereads = std::ranges::any_of(command.files, &ScanFileChange::reread);
     body.add(command.files.size());
     for (const auto &file : command.files) {
-        body.add(QByteArrayView(file.relativePath));
+        body.add(std::string_view(file.relativePath));
         body.add(file.expectedVersion.has_value());
         if (file.expectedVersion) body.add(*file.expectedVersion);
         body.add(file.signature.has_value());
@@ -1139,9 +1157,7 @@ struct EncodedOutcome {
 
 std::string sha256HexString(std::string_view text)
 {
-    return QCryptographicHash::hash(
-        QByteArrayView(text.data(), static_cast<qsizetype>(text.size())),
-        QCryptographicHash::Sha256).toHex().toStdString();
+    return native::sha256Hex(text);
 }
 
 void requireWithinReceiptBudget(ByteView encoded)
@@ -1159,22 +1175,23 @@ void requireValidConversionReportJson(std::string_view jsonText, std::string_vie
 {
     if (jsonText.empty() || jsonText.size() > conversionReceiptMaxTotalReportBytes)
         fail(CoreErrorCode::Storage, "Invalid Core identity conversion receipt payload size");
-    QJsonParseError err{};
-    const auto parsed = QJsonDocument::fromJson(
-        QByteArray::fromRawData(jsonText.data(), static_cast<qsizetype>(jsonText.size())), &err);
-    if (err.error != QJsonParseError::NoError || !parsed.isObject())
+    const auto parsed = native::parseJson(jsonText, conversionReceiptMaxTotalReportBytes);
+    if (!parsed || !parsed->is_object())
         fail(CoreErrorCode::Storage, "Malformed JSON in Core identity conversion receipt");
-    const auto report = parsed.object();
-    const auto matches = [&](const char *field, std::uint64_t expected) {
-        const qint64 n = report.value(QLatin1String(field)).toInteger(-1);
-        return n >= 0 && static_cast<std::uint64_t>(n) == expected;
+    const auto &report = *parsed;
+    const auto matches = [&](std::string_view field, std::uint64_t expected) {
+        const auto *val = native::findField(report, field);
+        if (!val) return false;
+        const auto n = native::getInt64(*val);
+        return n.has_value() && *n >= 0 && static_cast<std::uint64_t>(*n) == expected;
     };
-    if (report.value(QStringLiteral("schema")).toString().toStdString() != identityConversionSchema
-        || report.value(QStringLiteral("mode")).toString() != QLatin1String("apply")
-        || report.value(QStringLiteral("plan_digest")).toString().toStdString() != digest
-        || report.value(QStringLiteral("changed")) != QJsonValue(changed)
+    const auto *changedField = native::findField(report, "changed");
+    if (native::getString(report, "schema") != identityConversionSchema
+        || native::getString(report, "mode") != "apply"
+        || native::getString(report, "plan_digest") != digest
+        || !changedField || !changedField->is_boolean() || changedField->get<bool>() != changed
         || !matches("frontier_before", before) || !matches("frontier_after", after)
-        || !matches("planned_actions", actions) || !report.value(QStringLiteral("counts")).isObject())
+        || !matches("planned_actions", actions) || native::getObject(report, "counts") == nullptr)
         fail(CoreErrorCode::Storage, "Mismatched identity conversion report");
 }
 
@@ -1616,7 +1633,7 @@ CoreCommandOutcome proposeListingLink(const Database &db, const ProposeListingLi
     const auto installation = readInstallation(db);
     const auto evidenceId = mintUnused(db, "evidence");
     const auto linkId = mintUnused(db, "link");
-    const auto nowMs = static_cast<std::uint64_t>(std::max<qint64>(0, QDateTime::currentMSecsSinceEpoch()));
+    const auto nowMs = static_cast<std::uint64_t>(std::max<std::int64_t>(0, nowEpochMilliseconds()));
 
     auto attribution = object();
     setMember(attribution, "scope", stringValue("private"));
@@ -1689,8 +1706,7 @@ bool pathWithinRoots(std::string_view path, const std::vector<std::string> &root
 
 std::string localFileLocator(std::string_view path)
 {
-    return QUrl::fromLocalFile(QString::fromUtf8(path.data(), static_cast<qsizetype>(path.size())))
-        .toEncoded().toStdString();
+    return native::fileUrlFromLocalPath(path);
 }
 
 std::vector<std::string> readLiveEnabledRoots(const std::filesystem::path &path)
@@ -1717,10 +1733,10 @@ std::vector<std::string> readLiveEnabledRoots(const std::filesystem::path &path)
         const auto before = directDiskWitness(rootsDatabasePath);
         if (!before)
             fail(CoreErrorCode::StaleRevision, "Enabled library roots database is unavailable");
-        const auto uri = QUrl::fromLocalFile(QFile::decodeName(rootsDatabasePath.c_str())).toEncoded() + "?immutable=1";
+        const std::string uri = native::fileUrlFromLocalPath(rootsDatabasePath) + "?immutable=1";
         sqlite3 *raw = nullptr;
         const int opened = sqlite3_open_v2(
-            uri.constData(), &raw, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOFOLLOW, nullptr);
+            uri.c_str(), &raw, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOFOLLOW, nullptr);
         const std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> config(raw, sqlite3_close_v2);
         if (opened != SQLITE_OK
             || sqlite3_db_config(config.get(), SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr) != SQLITE_OK
@@ -2286,7 +2302,7 @@ CoreCommandOutcome admitAdHocLocalFile(const Database &db, const AdmitAdHocLocal
     scanner::FileObservationIds ids;
     ids.file = mintUnused(db, "file");
     ids.origin = installation.writerOrigin;
-    ids.at = std::max<std::int64_t>(0, QDateTime::currentMSecsSinceEpoch());
+    ids.at = std::max<std::int64_t>(0, nowEpochMilliseconds());
     ids.recording = mintSubject("recording");
     if (prepared->releaseFields()) ids.release = mintSubject("release");
     if (prepared->trackFields()) ids.releaseTrack = mintSubject("track");
@@ -2474,7 +2490,7 @@ CoreCommandOutcome admitFileChromaprint(const Database &db, const AdmitFileChrom
     const auto evidenceId = mintUnused(db, "evidence");
     const auto atMs = command.at > 0
         ? command.at
-        : std::max<std::int64_t>(0, QDateTime::currentMSecsSinceEpoch());
+        : std::max<std::int64_t>(0, nowEpochMilliseconds());
     auto value = object();
     setMember(value, "algorithm", Value{static_cast<std::uint64_t>(command.algorithm)});
     setMember(value, "duration_ms", Value{command.durationMs});
@@ -2678,7 +2694,7 @@ CoreCommandOutcome admitAudioMatch(const Database &db, const AdmitAudioMatch &co
     const auto installation = readInstallation(db);
     const auto atMs = command.at > 0
         ? command.at
-        : std::max<std::int64_t>(0, QDateTime::currentMSecsSinceEpoch());
+        : std::max<std::int64_t>(0, nowEpochMilliseconds());
 
     std::string evidenceId;
     bool needEvidence = true;
@@ -2899,7 +2915,7 @@ CoreCommandOutcome resolveAudioMatch(const Database &db, const ResolveAudioMatch
     const auto linkId = mintUnused(db, "link");
     const auto atMs = command.at > 0
         ? command.at
-        : std::max<std::int64_t>(0, QDateTime::currentMSecsSinceEpoch());
+        : std::max<std::int64_t>(0, nowEpochMilliseconds());
     auto link = object();
     setMember(link, "id", stringValue(linkId));
     setMember(link, "origin", stringValue(installation.writerOrigin));
@@ -2965,7 +2981,7 @@ CoreCommandOutcome admitAuthorityResolution(const Database &db, const AdmitAutho
     const auto installation = readInstallation(db);
     const auto atMs = command.at > 0
         ? command.at
-        : std::max<std::int64_t>(0, QDateTime::currentMSecsSinceEpoch());
+        : std::max<std::int64_t>(0, nowEpochMilliseconds());
     const std::string requestedEntity = TypeId::forAuthorityRecord(command.requested).format();
     std::optional<std::string> resolvedEntity;
     if (isRedirect) {
@@ -3260,7 +3276,7 @@ CoreCommandOutcome admitAcoustIdCandidates(const Database &db, const AdmitAcoust
     const auto installation = readInstallation(db);
     const auto atMs = command.at > 0
         ? command.at
-        : std::max<std::int64_t>(0, QDateTime::currentMSecsSinceEpoch());
+        : std::max<std::int64_t>(0, nowEpochMilliseconds());
     GraphBudget budget(cancelled);
     std::vector<Bytes> encodedLinks;
     std::vector<std::string> mintedIds;
@@ -3301,27 +3317,25 @@ CoreCommandOutcome admitAcoustIdCandidates(const Database &db, const AdmitAcoust
 
 void addArtworkObservationFingerprint(CommandFingerprint &body, const AdmitArtworkObservation &command)
 {
-    body.add(QByteArrayView(command.recording));
-    body.add(QByteArrayView(command.release));
+    body.add(std::string_view(command.recording));
+    body.add(std::string_view(command.release));
     body.add(static_cast<std::uint64_t>(command.sourceKind));
-    body.add(QByteArrayView(command.service));
-    body.add(QByteArrayView(command.artworkKey));
-    body.add(QByteArrayView(command.listing));
-    body.add(QByteArrayView(command.embeddedFile));
+    body.add(std::string_view(command.service));
+    body.add(std::string_view(command.artworkKey));
+    body.add(std::string_view(command.listing));
+    body.add(std::string_view(command.embeddedFile));
     body.add(static_cast<std::uint64_t>(command.embeddedPicture ? 1U : 0U));
     body.add(static_cast<std::uint64_t>(command.embeddedPicture.value_or(0U)));
-    body.add(QByteArrayView(command.sidecarLocator));
-    body.add(QByteArrayView(command.url));
-    body.add(QByteArrayView(reinterpret_cast<const char *>(command.sha256.data()), 32));
+    body.add(std::string_view(command.sidecarLocator));
+    body.add(std::string_view(command.url));
+    body.add(std::span<const std::uint8_t>(command.sha256));
     body.add(static_cast<std::uint64_t>(command.width));
     body.add(static_cast<std::uint64_t>(command.height));
-    body.add(QByteArrayView(command.format));
+    body.add(std::string_view(command.format));
     body.add(static_cast<std::uint64_t>(command.hasPdq ? 1U : 0U));
-    body.add(QByteArrayView(reinterpret_cast<const char *>(command.pdq.data()), 33));
-    body.add(QByteArrayView(reinterpret_cast<const char *>(command.placeholder.data()),
-        static_cast<qsizetype>(command.placeholder.size())));
-    body.add(QByteArrayView(reinterpret_cast<const char *>(command.palette.data()),
-        static_cast<qsizetype>(command.palette.size())));
+    body.add(std::span<const std::uint8_t>(command.pdq));
+    body.add(std::span<const std::uint8_t>(command.placeholder));
+    body.add(std::span<const std::uint8_t>(command.palette));
     body.add(static_cast<std::uint64_t>(command.at));
 }
 
@@ -3346,23 +3360,24 @@ Bytes fingerprint(const AdmitArtworkObservations &command)
 Bytes fingerprint(const AdmitListingChromaprint &command)
 {
     CommandFingerprint body;
-    body.add(QByteArrayView(command.listing));
-    body.add(QByteArrayView(command.recording));
+    body.add(std::string_view(command.listing));
+    body.add(std::string_view(command.recording));
     body.add(static_cast<std::uint64_t>(command.algorithm));
     body.add(command.durationMs);
-    body.add(QByteArrayView(reinterpret_cast<const char *>(command.fingerprint.data()),
-        static_cast<qsizetype>(command.fingerprint.size())));
+    body.add(std::span<const std::uint8_t>(command.fingerprint));
     body.add(static_cast<std::uint64_t>(command.at));
     return body.result(HashedAct::ListingChromaprint);
 }
 
 bool artworkLocatorIsUrl(const std::string &locator)
 {
-    const auto token = QString::fromStdString(locator).trimmed();
-    if (token.startsWith(u"//") || token.contains(u"://")) return true;
-    const auto scheme = QUrl(token).scheme();
-    return scheme == u"http" || scheme == u"https" || scheme == u"file" || scheme == u"data"
-        || scheme == u"blob" || scheme == u"ftp";
+    const std::string_view token = native::trim(locator);
+    if (token.starts_with("//") || token.find("://") != std::string_view::npos) return true;
+    const auto colon = token.find(':');
+    if (colon == std::string_view::npos || colon == 0) return false;
+    const std::string scheme = native::toLowerAscii(token.substr(0, colon));
+    return scheme == "http" || scheme == "https" || scheme == "file" || scheme == "data"
+        || scheme == "blob" || scheme == "ftp";
 }
 
 std::vector<std::string> admitArtworkObservationsBatch(const Database &db,
@@ -3515,7 +3530,7 @@ std::vector<std::string> admitArtworkObservationsBatch(const Database &db,
 
         const auto atMs = command.at > 0
             ? command.at
-            : std::max<std::int64_t>(0, QDateTime::currentMSecsSinceEpoch());
+            : std::max<std::int64_t>(0, nowEpochMilliseconds());
         const Bytes shaBytes(command.sha256.begin(), command.sha256.end());
 
         std::string artworkId;
@@ -3733,7 +3748,7 @@ CoreCommandOutcome admitListingChromaprint(const Database &db, const AdmitListin
     const auto evidenceId = mintUnused(db, "evidence");
     const auto atMs = command.at > 0
         ? command.at
-        : std::max<std::int64_t>(0, QDateTime::currentMSecsSinceEpoch());
+        : std::max<std::int64_t>(0, nowEpochMilliseconds());
     auto value = object();
     setMember(value, "algorithm", Value{static_cast<std::uint64_t>(command.algorithm)});
     setMember(value, "duration_ms", Value{command.durationMs});
@@ -4050,10 +4065,10 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         if (key.empty() || radio->values.empty() || radio->values.size() > CatalogueBatch::maxRecords)
             fail(CoreErrorCode::Rejected, "Invalid radio annotations");
         CommandFingerprint hash;
-        hash.add(QByteArrayView(key.data(), key.size()));
+        hash.add(key);
         hash.add(radio->at);
         for (const auto &[subject, value] : radio->values) {
-            hash.add(QByteArrayView(subject));
+            hash.add(std::string_view(subject));
             hash.add(value);
         }
         body = hash.result(HashedAct::RadioAnnotation);
@@ -4061,7 +4076,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         const auto input = queue ? queueFingerprint(*queue, command.expectedFrontier)
                                  : playlistFingerprint(*playlist, command.expectedFrontier);
         CommandFingerprint hash;
-        hash.add(QByteArrayView(reinterpret_cast<const char *>(input.data()), static_cast<qsizetype>(input.size())));
+        hash.add(std::span<const std::uint8_t>(input));
         body = hash.result(queue ? HashedAct::Queue : HashedAct::Playlist);
     } else if (edit) {
         checkIdentity(command.id, "edit");
@@ -4083,17 +4098,17 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             checkIdentity(edit->subject, "recording");
             if (local->expectedSubject) checkIdentity(*local->expectedSubject, "recording");
             CommandFingerprint hash;
-            hash.add(QByteArrayView(reinterpret_cast<const char *>(body.data()), static_cast<qsizetype>(body.size())));
+            hash.add(std::span<const std::uint8_t>(body));
             for (const auto *id : {&edit->listener, &edit->subject, &local->selected.file})
-                hash.add(QByteArrayView(*id));
+                hash.add(std::string_view(*id));
             hash.add(local->selected.version);
             if (local->selected.selectedSource) {
                 const auto native = encodeRatingWitness(*local->selected.selectedSource);
-                hash.add(QByteArrayView(reinterpret_cast<const char *>(native.data()), static_cast<qsizetype>(native.size())));
+                hash.add(std::span<const std::uint8_t>(native));
             }
             if (local->expectedSubject) {
                 hash.add("expected-subject");
-                hash.add(QByteArrayView(*local->expectedSubject));
+                hash.add(std::string_view(*local->expectedSubject));
             }
             body = hash.result(HashedAct::LocalRating);
         }
@@ -4110,16 +4125,16 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         hash.add(intent->previousAttempt.has_value());
         if (intent->previousAttempt) {
             if (intent->previousAttempt->empty()) fail(CoreErrorCode::Rejected, "Empty rating attempt");
-            hash.add(QByteArrayView(*intent->previousAttempt));
+            hash.add(std::string_view(*intent->previousAttempt));
         }
         if (intent->observedVersion) hash.add(*intent->observedVersion);
-        if (!intent->observedBasis.isEmpty()) hash.add(QByteArrayView(intent->observedBasis));
+        if (!intent->observedBasis.isEmpty()) hash.add(intent->observedBasis);
         body = hash.result(HashedAct::RatingIntent);
     } else if (split) {
         checkIdentity(command.id, "link");
         checkIdentity(split->acceptedLink, "link");
         CommandFingerprint hash;
-        hash.add(QByteArrayView(split->acceptedLink));
+        hash.add(std::string_view(split->acceptedLink));
         body = hash.result(HashedAct::RatingSplit);
     } else if (difference) {
         checkIdentity(command.id, "edit");
@@ -4128,13 +4143,13 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         if (difference->selection.basis.size() != 32)
             fail(CoreErrorCode::Rejected, "Invalid rating decision witness");
         CommandFingerprint hash;
-        hash.add(QByteArrayView(difference->selection.recording));
-        hash.add(QByteArrayView(difference->selection.file));
+        hash.add(std::string_view(difference->selection.recording));
+        hash.add(std::string_view(difference->selection.file));
         if (difference->selection.split) {
             checkIdentity(*difference->selection.split, "link");
-            hash.add(QByteArrayView(*difference->selection.split));
+            hash.add(std::string_view(*difference->selection.split));
         }
-        hash.add(QByteArrayView(difference->selection.basis));
+        hash.add(difference->selection.basis);
         hash.add(difference->apply);
         body = hash.result(HashedAct::RatingDifference);
     } else if (batch) {
@@ -4153,13 +4168,13 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             act = annotationAct(pending, installation.writerOrigin);
             const auto bytes = encodeRecord(act);
             CommandFingerprint hash;
-            hash.add(QByteArrayView(reinterpret_cast<const char *>(body.data()), static_cast<qsizetype>(body.size())));
-            hash.add(QByteArrayView(reinterpret_cast<const char *>(bytes.data()), static_cast<qsizetype>(bytes.size())));
+            hash.add(std::span<const std::uint8_t>(body));
+            hash.add(std::span<const std::uint8_t>(bytes));
             body = hash.result(HashedAct::ObservationAnnotation);
         }
     } else if (scan) {
         CommandFingerprint root;
-        root.add(QByteArrayView(scan->absoluteRoot));
+        root.add(std::string_view(scan->absoluteRoot));
         body = root.result(HashedAct::FileScan);
     } else if (placements) {
         body = fingerprint(*placements);
@@ -4182,13 +4197,13 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             hash.add(static_cast<std::uint64_t>(finish->availability));
         if (const auto &walk = finish->walk) {
             addScan(hash, walk->scan());
-            hash.add(QByteArrayView(walk->root()));
+            hash.add(std::string_view(walk->root()));
             hash.add(walk->identity().device);
             hash.add(walk->identity().inode);
             hash.add(walk->overLimit());
             hash.add(walk->changes().size());
             for (const auto &change : walk->changes()) {
-                hash.add(QByteArrayView(change.relativePath));
+                hash.add(std::string_view(change.relativePath));
                 hash.add(change.expectedVersion.value_or(0));
                 hash.add(change.signature.has_value());
                 if (change.signature) addSignature(hash, *change.signature);
@@ -4198,8 +4213,8 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         body = hash.result(finish->walk ? HashedAct::CompleteBindingWalk : HashedAct::FinishScan);
     } else if (bindings) {
         CommandFingerprint hash;
-        hash.add(QByteArrayView(bindings->generation));
-        hash.add(QByteArrayView(bindings->stamp));
+        hash.add(std::string_view(bindings->generation));
+        hash.add(std::string_view(bindings->stamp));
         hash.add(command.expectedFrontier.has_value());
         if (command.expectedFrontier) hash.add(*command.expectedFrontier);
         hash.add(bindings->scanRun);
@@ -4210,11 +4225,11 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         hash.add(bindings->localContentMatch);
         hash.add(bindings->changeLimit);
         hash.add(bindings->roots.size());
-        for (const auto &root : bindings->roots) hash.add(QByteArrayView(root));
+        for (const auto &root : bindings->roots) hash.add(std::string_view(root));
         if (const auto &selection = bindings->selection) {
             for (const auto &subjects : {&selection->fileClaims, &selection->recordingKeys}) {
                 hash.add(subjects->size());
-                for (const auto &subject : *subjects) hash.add(QByteArrayView(subject));
+                for (const auto &subject : *subjects) hash.add(std::string_view(subject));
             }
         }
         body = hash.result(HashedAct::FileBindings);
@@ -4223,26 +4238,25 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         CommandFingerprint hash;
         const auto &proof = *restore->proof;
         for (const auto *part : {&proof.destination(), &proof.generation(), &proof.origin(), &proof.stamp(), &proof.bundleDigest()})
-            hash.add(QByteArrayView(*part));
+            hash.add(std::string_view(*part));
         hash.add(proof.sources().size());
         for (const auto &source : proof.sources()) {
             for (const auto *part : {&source.file, &source.target, &source.recording, &source.evidence, &source.root,
                      &source.relative, &source.rootDevice, &source.rootInode, &source.digest})
-                hash.add(QByteArrayView(*part));
+                hash.add(std::string_view(*part));
             hash.add(source.heads.size());
-            for (const auto &head : source.heads) hash.add(QByteArrayView(head));
+            for (const auto &head : source.heads) hash.add(std::string_view(head));
             hash.add(source.playHeads.size());
-            for (const auto &head : source.playHeads) hash.add(QByteArrayView(head));
+            for (const auto &head : source.playHeads) hash.add(std::string_view(head));
         }
         body = hash.result(HashedAct::BindingRestore);
     } else if (proposeLink) {
         CommandFingerprint hash;
-        hash.add(QByteArrayView(proposeLink->extension));
-        hash.add(QByteArrayView(proposeLink->connection));
-        hash.add(QByteArrayView(proposeLink->listing));
-        hash.add(QByteArrayView(proposeLink->recording));
-        hash.add(QByteArrayView(reinterpret_cast<const char *>(proposeLink->evidence.data()),
-            static_cast<qsizetype>(proposeLink->evidence.size())));
+        hash.add(std::string_view(proposeLink->extension));
+        hash.add(std::string_view(proposeLink->connection));
+        hash.add(std::string_view(proposeLink->listing));
+        hash.add(std::string_view(proposeLink->recording));
+        hash.add(std::span<const std::uint8_t>(proposeLink->evidence));
         hash.add(command.expectedFrontier.has_value());
         if (command.expectedFrontier) hash.add(*command.expectedFrontier);
         body = hash.result(HashedAct::ProposeListingLink);
@@ -4252,12 +4266,12 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         if (command.expectedFrontier) hash.add(*command.expectedFrontier);
         hash.add(static_cast<std::uint64_t>(reconcile->at));
         hash.add(reconcile->enabledRoots.size());
-        for (const auto &root : reconcile->enabledRoots) hash.add(QByteArrayView(root));
+        for (const auto &root : reconcile->enabledRoots) hash.add(std::string_view(root));
         hash.add(reconcile->links.size());
         for (const auto &proof : reconcile->links) {
             for (const auto *part : {&proof.legacyFile, &proof.legacyRecording, &proof.scannerFile,
                      &proof.scannerRecording, &proof.captureEvidence, &proof.path})
-                hash.add(QByteArrayView(*part));
+                hash.add(std::string_view(*part));
             addSignature(hash, proof.witness.signature);
             hash.add(proof.witness.device);
             hash.add(proof.witness.inode);

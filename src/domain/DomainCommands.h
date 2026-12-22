@@ -2,6 +2,7 @@
 
 #include "core/QueueRevision.h"
 #include "core/ScanRoot.h"
+#include "domain/AuthorityTypes.h"
 #include "domain/HistoryStore.h"
 #include "domain/binding/FileContentProof.h"
 #include "domain/binding/PlacementWalk.h"
@@ -363,16 +364,6 @@ struct ResolveAudioMatch {
     std::string recordingB;
     Decision decision = Decision::Accept;
     std::int64_t at = 0;
-};
-
-inline constexpr std::string_view authorityResolverRule = "org.muzaiten.authority-resolver/1";
-inline constexpr std::string_view authorityRedirectRule = "org.muzaiten.authority-redirect/1";
-inline constexpr std::string_view acoustIdLookupRule = "org.muzaiten.acoustid-lookup/1";
-
-struct AuthorityRecordingMetadata {
-    std::optional<std::string> title = {};
-    std::optional<std::uint64_t> durationMs = {};
-    std::vector<std::string> isrcs = {};
 };
 
 struct AdmitAuthorityResolution {

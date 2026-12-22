@@ -1,56 +1,89 @@
 #include "fs/LinkRoot.h"
 
-#include <QDir>
-#include <QFileInfo>
+#include "native/Utf8.h"
 
 #include <algorithm>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 
-QString normalizedPath(QString path)
+std::string normalizedPosixPath(std::string_view raw)
 {
-    if (path.isEmpty()) {
+    if (raw.empty()) {
         return {};
     }
-    return QDir::cleanPath(std::move(path));
+    std::string out = std::filesystem::path(raw).lexically_normal().string();
+    while (out.size() > 1 && out.back() == '/') {
+        out.pop_back();
+    }
+    return out;
 }
 
-bool prefixMatches(const QString &path, const QString &prefix)
+bool prefixMatches(std::string_view path, std::string_view prefix) noexcept
 {
-    if (prefix.isEmpty()) {
+    if (prefix.empty()) {
         return false;
     }
     if (path == prefix) {
         return true;
     }
-    if (prefix == QLatin1String("/")) {
-        return path.startsWith(QLatin1Char('/'));
+    if (prefix == "/") {
+        return !path.empty() && path.front() == '/';
     }
-    return path.startsWith(prefix + QLatin1Char('/'));
+    return path.size() > prefix.size() && path.starts_with(prefix) && path[prefix.size()] == '/';
 }
 
-QString replacePrefix(const QString &path, const QString &sourcePrefix, const QString &targetPrefix)
+std::string replacePrefix(std::string_view path, std::string_view sourcePrefix, std::string_view targetPrefix)
 {
     if (path == sourcePrefix) {
-        return targetPrefix;
+        return std::string(targetPrefix);
     }
 
-    const QString suffix = path.mid(sourcePrefix.size());
-    if (sourcePrefix == QLatin1String("/")) {
-        return normalizedPath(targetPrefix + QLatin1Char('/') + suffix);
+    const std::string_view suffix = path.substr(sourcePrefix.size());
+    std::string combined(targetPrefix);
+    if (sourcePrefix == "/") {
+        combined.push_back('/');
     }
-    return normalizedPath(targetPrefix + suffix);
+    combined.append(suffix);
+    return normalizedPosixPath(combined);
 }
 
-bool isUsableFor(const QFileInfo &info, PathUse use)
+struct FileAccessInfo {
+    bool isRegularFile = false;
+    bool readable = false;
+    bool writable = false;
+};
+
+FileAccessInfo probeFile(const std::string &path) noexcept
 {
-    if (!info.exists() || !info.isFile()) {
+    FileAccessInfo info;
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        return info;
+    }
+    info.isRegularFile = true;
+    info.readable = (::access(path.c_str(), R_OK) == 0);
+    info.writable = (::access(path.c_str(), W_OK) == 0);
+    return info;
+}
+
+bool isUsableFor(const FileAccessInfo &info, PathUse use) noexcept
+{
+    if (!info.isRegularFile) {
         return false;
     }
-    if (use == PathUse::Read) {
-        return info.isReadable();
-    }
-    return info.isWritable();
+    return use == PathUse::Read ? info.readable : info.writable;
+}
+
+QString toQString(std::string_view text)
+{
+    return QString::fromUtf8(text.data(), static_cast<qsizetype>(text.size()));
 }
 
 } // namespace
@@ -73,37 +106,40 @@ void PathResolver::setLinkRoots(QVector<LinkRoot> linkRoots)
 
 PathResolution PathResolver::resolveLocalPath(const QString &path, PathUse use) const
 {
-    const QString cleanPath = normalizedPath(path);
+    const QString cleanPath = toQString(normalizedPosixPath(path.toUtf8().toStdString()));
     return resolveSourcePath(cleanPath, cleanPath, use);
 }
 
 PathResolution PathResolver::resolveMpdUri(const QString &uri, const QString &musicDirectory, PathUse use) const
 {
-    if (uri.isEmpty()) {
+    const std::string uriUtf8 = uri.toUtf8().toStdString();
+    if (uriUtf8.empty()) {
         PathResolution resolution;
         resolution.sourceUri = uri;
         resolution.failureReason = QStringLiteral("MPD URI is empty");
         return resolution;
     }
-    if (QDir::isAbsolutePath(uri)) {
-        return resolveSourcePath(uri, normalizedPath(uri), use);
+    if (uriUtf8.front() == '/') {
+        return resolveSourcePath(uri, toQString(normalizedPosixPath(uriUtf8)), use);
     }
-    if (musicDirectory.trimmed().isEmpty()) {
+    const std::string musicDirUtf8 = musicDirectory.toUtf8().toStdString();
+    if (muzaiten::native::trim(musicDirUtf8).empty()) {
         PathResolution resolution;
         resolution.sourceUri = uri;
         resolution.failureReason = QStringLiteral("MPD music_directory is unknown");
         return resolution;
     }
 
-    const QString cleanMusicDir = normalizedPath(musicDirectory);
-    const QString sourcePath = normalizedPath(QDir(cleanMusicDir).filePath(uri));
+    const std::string cleanMusicDir = normalizedPosixPath(musicDirUtf8);
+    const std::string joined = cleanMusicDir == "/" ? ("/" + uriUtf8) : (cleanMusicDir + "/" + uriUtf8);
+    const std::string sourcePath = normalizedPosixPath(joined);
     if (!prefixMatches(sourcePath, cleanMusicDir)) {
         PathResolution resolution;
         resolution.sourceUri = uri;
         resolution.failureReason = QStringLiteral("MPD URI escapes music_directory");
         return resolution;
     }
-    return resolveSourcePath(uri, sourcePath, use);
+    return resolveSourcePath(uri, toQString(sourcePath), use);
 }
 
 PathResolution PathResolver::resolveSourcePath(const QString &sourceUri, const QString &sourcePath, PathUse use) const
@@ -113,15 +149,15 @@ PathResolution PathResolver::resolveSourcePath(const QString &sourceUri, const Q
     resolution.candidates = candidatesForSourcePath(sourcePath, use);
 
     for (const QString &candidate : resolution.candidates) {
-        const QFileInfo info(candidate);
+        const FileAccessInfo info = probeFile(candidate.toUtf8().toStdString());
         if (!isUsableFor(info, use)) {
             continue;
         }
 
         resolution.preferredPath = candidate;
         resolution.exists = true;
-        resolution.readable = info.isReadable();
-        resolution.writable = info.isWritable();
+        resolution.readable = info.readable;
+        resolution.writable = info.writable;
         return resolution;
     }
 
@@ -133,11 +169,13 @@ PathResolution PathResolver::resolveSourcePath(const QString &sourceUri, const Q
 
 QStringList PathResolver::candidatesForSourcePath(const QString &sourcePath, PathUse use) const
 {
-    QStringList candidates;
-    auto addCandidate = [&candidates](const QString &path) {
-        const QString cleanPath = normalizedPath(path);
-        if (!cleanPath.isEmpty() && !candidates.contains(cleanPath)) {
-            candidates.push_back(cleanPath);
+    const std::string sourcePathUtf8 = sourcePath.toUtf8().toStdString();
+    std::vector<std::string> nativeCandidates;
+    auto addCandidate = [&nativeCandidates](std::string_view path) {
+        const std::string cleanPath = normalizedPosixPath(path);
+        if (!cleanPath.empty()
+            && std::find(nativeCandidates.begin(), nativeCandidates.end(), cleanPath) == nativeCandidates.end()) {
+            nativeCandidates.push_back(cleanPath);
         }
     };
 
@@ -151,14 +189,20 @@ QStringList PathResolver::candidatesForSourcePath(const QString &sourcePath, Pat
         if (use == PathUse::Write && !root.writable) {
             continue;
         }
-        const QString sourcePrefix = normalizedPath(root.sourcePrefix);
-        const QString targetPrefix = normalizedPath(root.targetPrefix);
-        if (!prefixMatches(sourcePath, sourcePrefix)) {
+        const std::string sourcePrefix = normalizedPosixPath(root.sourcePrefix.toUtf8().toStdString());
+        const std::string targetPrefix = normalizedPosixPath(root.targetPrefix.toUtf8().toStdString());
+        if (!prefixMatches(sourcePathUtf8, sourcePrefix)) {
             continue;
         }
-        addCandidate(replacePrefix(sourcePath, sourcePrefix, targetPrefix));
+        addCandidate(replacePrefix(sourcePathUtf8, sourcePrefix, targetPrefix));
     }
 
-    addCandidate(sourcePath);
+    addCandidate(sourcePathUtf8);
+
+    QStringList candidates;
+    candidates.reserve(static_cast<qsizetype>(nativeCandidates.size()));
+    for (const std::string &candidate : nativeCandidates) {
+        candidates.push_back(toQString(candidate));
+    }
     return candidates;
 }

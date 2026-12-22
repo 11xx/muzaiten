@@ -1251,7 +1251,7 @@ QByteArray chromaprintFingerprint(std::span<const float> samples, int sampleRate
 {
     const auto result = muzaiten::features::fingerprintFromFloatPcm(samples, sampleRate, kFingerprintSeconds);
     if (!result) {
-        fail(result.error());
+        fail(QString::fromStdString(result.error()));
     }
     return QByteArray(reinterpret_cast<const char *>(result->rawFingerprint.data()),
                       static_cast<qsizetype>(result->rawFingerprint.size()));

@@ -11,12 +11,12 @@
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
-
-#include <QCryptographicHash>
-#include <QDateTime>
+#include "native/Crypto.h"
+#include "native/Utf8.h"
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <fcntl.h>
 #include <linux/openat2.h>
@@ -134,7 +134,9 @@ std::vector<std::string> emitActions(const Database &db, std::string_view comman
     if (actions.empty()) return {};
     std::vector<Bytes> bodies;
     std::vector<std::string> revisions;
-    const auto at = static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch());
+    const auto at = static_cast<std::uint64_t>(std::max<std::int64_t>(0,
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count()));
     for (const auto &item : actions) {
         auto body = object();
         revisions.push_back(TypeId::mint("link").format());
@@ -254,7 +256,7 @@ std::set<std::string> checkedFileTagIdentifiers(const Value &body, GraphBudget &
         if (const auto *frame = member(tags, name)) {
             for (const auto &code : items(frame)) {
                 budget.step();
-                const auto trimmed = QString::fromUtf8(QByteArrayView(asText(code))).trimmed().toStdString();
+                const std::string trimmed(native::trim(asText(code)));
                 if (auto normalized = normalizeIdentifier(std::string(recordingNamespace) + ':' + trimmed, true))
                     recording.insert(std::move(*normalized));
                 else
@@ -2084,16 +2086,16 @@ std::optional<binding::AdHocContentProof> binding::readAdHocContentProof(std::st
         return true;
     };
     const auto sha256Range = [&](std::uint64_t offset, std::uint64_t length) -> std::optional<std::string> {
-        QCryptographicHash hash(QCryptographicHash::Sha256);
+        native::Sha256Hasher hash;
         std::array<char, 65536> buf{};
         while (length > 0) {
             const auto chunk = static_cast<std::size_t>(std::min<std::uint64_t>(buf.size(), length));
             if (!readAt(offset, std::span(buf).first(chunk))) return {};
-            hash.addData(QByteArrayView(buf.data(), static_cast<qsizetype>(chunk)));
+            hash.update(std::string_view(buf.data(), chunk));
             offset += chunk;
             length -= chunk;
         }
-        return hash.result().toHex().toStdString();
+        return hash.finalizeHex();
     };
 
     AdHocContentProof proof;
@@ -2179,15 +2181,15 @@ bool binding::FileContentProof::isZeroMd5(std::string_view hex, std::uint64_t by
     if (hex.size() != 32) return false;
     if (byteCount == 0) return true;
     if (byteCount > 64ull * 1024 * 1024) return false;
-    static constexpr std::array<char, 65536> zeros{};
-    QCryptographicHash hash(QCryptographicHash::Md5);
+    static constexpr std::array<std::uint8_t, 65536> zeros{};
+    native::Md5Hasher hash;
     std::uint64_t remaining = byteCount;
     while (remaining > 0) {
-        const auto chunk = static_cast<qsizetype>(std::min<std::uint64_t>(zeros.size(), remaining));
-        hash.addData(QByteArrayView(zeros.data(), chunk));
-        remaining -= static_cast<std::uint64_t>(chunk);
+        const auto chunk = static_cast<std::size_t>(std::min<std::uint64_t>(zeros.size(), remaining));
+        hash.update(std::span<const std::uint8_t>(zeros.data(), chunk));
+        remaining -= chunk;
     }
-    return hash.result().toHex().toStdString() == hex;
+    return hash.finalizeHex() == hex;
 }
 
 bool binding::FileContentProof::isSilentWaveFile(std::string_view path)

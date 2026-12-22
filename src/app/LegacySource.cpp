@@ -264,7 +264,10 @@ void validateWal(const SourceFile &wal, const SourceFile &source, int pageSize, 
 {
     using muzaiten::domain::detail::SqliteWalHeader;
     const QByteArray header = wal.header(SqliteWalHeader::size);
-    const auto parsed = SqliteWalHeader::parse(header);
+    const auto headerBytes = std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t *>(header.constData()),
+        static_cast<std::size_t>(header.size()));
+    const auto parsed = SqliteWalHeader::parse(headerBytes);
     if (!parsed || parsed->pageSize != static_cast<quint32>(pageSize))
         source.fail(QStringLiteral("Invalid SQLite WAL header"));
     auto checksum = parsed->checksum;
@@ -277,8 +280,11 @@ void validateWal(const SourceFile &wal, const SourceFile &source, int pageSize, 
         checkCancel(options);
         wal.readAt(frame.data(), frame.size(), offset);
         if (QByteArrayView(frame.constData() + 8, 8) != salt) break;
-        checksum.add(QByteArrayView(frame).first(8));
-        checksum.add(QByteArrayView(frame).sliced(24));
+        const auto frameBytes = std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t *>(frame.constData()),
+            static_cast<std::size_t>(frame.size()));
+        checksum.add(frameBytes.first(8));
+        checksum.add(frameBytes.subspan(24));
         if (!qFromBigEndian<quint32>(frame.constData()) || !checksum.matches(frame.constData() + 16))
             source.fail(QStringLiteral("Invalid frame in the current SQLite WAL"));
     }

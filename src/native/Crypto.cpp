@@ -207,6 +207,85 @@ std::string sha256Hex(std::string_view data)
     return toHexLower(digest);
 }
 
+static_assert(sizeof(crypto_hash_sha256_state) <= 128, "Sha256Hasher state buffer too small");
+static_assert(alignof(crypto_hash_sha256_state) <= 8, "Sha256Hasher state alignment too small");
+
+Sha256Hasher::Sha256Hasher()
+{
+    ensureSodiumInit();
+    auto *st = reinterpret_cast<crypto_hash_sha256_state *>(state_);
+    ::crypto_hash_sha256_init(st);
+}
+
+void Sha256Hasher::update(std::span<const uint8_t> data) noexcept
+{
+    if (data.empty()) {
+        return;
+    }
+    auto *st = reinterpret_cast<crypto_hash_sha256_state *>(state_);
+    ::crypto_hash_sha256_update(st, data.data(), static_cast<unsigned long long>(data.size()));
+}
+
+void Sha256Hasher::update(std::string_view data) noexcept
+{
+    update(std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t *>(data.data()),
+        data.size()));
+}
+
+std::array<uint8_t, 32> Sha256Hasher::finalizeBytes() noexcept
+{
+    auto *st = reinterpret_cast<crypto_hash_sha256_state *>(state_);
+    crypto_hash_sha256_state copy = *st;
+    std::array<uint8_t, 32> out{};
+    ::crypto_hash_sha256_final(&copy, out.data());
+    return out;
+}
+
+std::string Sha256Hasher::finalizeHex()
+{
+    return toHexLower(finalizeBytes());
+}
+
+void Md5Hasher::update(std::span<const uint8_t> data) noexcept
+{
+    if (data.empty()) {
+        return;
+    }
+    Md5State ctx;
+    std::memcpy(ctx.state, state_, sizeof(state_));
+    ctx.bitCount = bitCount_;
+    std::memcpy(ctx.buffer, buffer_, sizeof(buffer_));
+    ctx.bufferLen = bufferLen_;
+    ctx.update(data);
+    std::memcpy(state_, ctx.state, sizeof(state_));
+    bitCount_ = ctx.bitCount;
+    std::memcpy(buffer_, ctx.buffer, sizeof(buffer_));
+    bufferLen_ = ctx.bufferLen;
+}
+
+void Md5Hasher::update(std::string_view data) noexcept
+{
+    update(std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t *>(data.data()),
+        data.size()));
+}
+
+std::array<uint8_t, 16> Md5Hasher::finalizeBytes() noexcept
+{
+    Md5State ctx;
+    std::memcpy(ctx.state, state_, sizeof(state_));
+    ctx.bitCount = bitCount_;
+    std::memcpy(ctx.buffer, buffer_, sizeof(buffer_));
+    ctx.bufferLen = bufferLen_;
+    return ctx.finalize();
+}
+
+std::string Md5Hasher::finalizeHex()
+{
+    return toHexLower(finalizeBytes());
+}
+
 std::array<uint8_t, 16> md5Bytes(std::span<const uint8_t> data)
 {
     Md5State ctx;

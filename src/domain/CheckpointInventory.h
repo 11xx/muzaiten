@@ -4,6 +4,7 @@
 #include "domain/CorePlaylists.h"
 #include "domain/CoreSql.h"
 #include "musicdata/TransformRecords.h"
+#include "native/Json.h"
 
 #include <map>
 #include <memory>
@@ -13,6 +14,7 @@ class QJsonObject;
 
 namespace muzaiten::domain::detail {
 
+native::Json checkpointEventBodyJson(const native::Json &source);
 QJsonObject checkpointEventBody(const QJsonObject &source);
 
 inline constexpr auto checkpointListenerMember = "org.muzaiten.recovery-listener.v1";

@@ -12,13 +12,10 @@
 #include "musicdata/RecordMerge.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
-
-#include <QByteArray>
-#include <QDateTime>
-#include <QJsonDocument>
-#include <QJsonObject>
+#include "native/Json.h"
 
 #include <algorithm>
+#include <chrono>
 #include <map>
 #include <set>
 
@@ -1334,19 +1331,28 @@ void restoreEvent(const Database &db, const Value &ext, const Value &payload)
 {
     const auto id = requiredText(payload, "id");
     const auto hashed = valueDigest(stringValue(id));
-    const auto expected = std::string(eventPrefix) + QByteArray(reinterpret_cast<const char *>(hashed.data()), hashed.size()).toHex().toStdString() + "/1";
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string hashedHex;
+    hashedHex.reserve(hashed.size() * 2);
+    for (const auto byte : hashed) {
+        hashedHex.push_back(kHex[(byte >> 4u) & 0x0Fu]);
+        hashedHex.push_back(kHex[byte & 0x0Fu]);
+    }
+    const auto expected = std::string(eventPrefix) + hashedHex + "/1";
     const auto kind = requiredText(payload, "kind");
     const auto sequence = integer(payload, "sequence");
     const auto *raw = get<Bytes>(member(payload, "json"));
     if (!raw || sequence <= 0 || id.empty() || id.size() > 1024 || textMember(ext, "kind") != expected
         || !oneOf(kind, "play-event/1|org.muzaiten.queue-removal/1|org.muzaiten.radio-pick/1|org.muzaiten.forget-behavior/1"))
         fail(CoreErrorCode::Rejected, "Invalid recovery observation event");
-    const auto json = QJsonDocument::fromJson(QByteArray(reinterpret_cast<const char *>(raw->data()), raw->size()));
-    if (!json.isObject()) fail(CoreErrorCode::Rejected, "Invalid recovery observation body");
-    const auto clean = QJsonDocument(checkpointEventBody(json.object())).toJson(QJsonDocument::Compact);
-    write(db, "INSERT OR IGNORE INTO history_runtime VALUES(?1,?2,?3,?4)", sequence, id, kind, view(clean));
+    const auto json = native::parseJson(
+        std::string_view(reinterpret_cast<const char *>(raw->data()), raw->size()));
+    if (!json || !json->is_object()) fail(CoreErrorCode::Rejected, "Invalid recovery observation body");
+    const std::string clean = native::dumpJson(checkpointEventBodyJson(*json));
+    const ByteView cleanView(reinterpret_cast<const std::uint8_t *>(clean.data()), clean.size());
+    write(db, "INSERT OR IGNORE INTO history_runtime VALUES(?1,?2,?3,?4)", sequence, id, kind, cleanView);
     Query existing(db, "SELECT event_id,kind,body FROM history_runtime WHERE sequence=?1", sequence);
-    if (!existing.next() || existing.text(0) != id || existing.text(1) != kind || !std::ranges::equal(existing.bytes(2), view(clean)))
+    if (!existing.next() || existing.text(0) != id || existing.text(1) != kind || !std::ranges::equal(existing.bytes(2), cleanView))
         fail(CoreErrorCode::WrongOwner, "Contradictory recovery observation event");
 }
 
@@ -3275,7 +3281,9 @@ void admitAcceptedSameListenerLink(const Database &db, std::string_view a, std::
 
     auto body = object();
     setMember(body, "id", stringValue(TypeId::mint("link").format()));
-    setMember(body, "at", Value{static_cast<std::uint64_t>(std::max<qint64>(1, QDateTime::currentMSecsSinceEpoch()))});
+    setMember(body, "at", Value{static_cast<std::uint64_t>(std::max<std::int64_t>(1,
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count()))});
     setMember(body, "origin", stringValue(readInstallation(db).writerOrigin));
     setMember(body, "relation", stringValue("same-listener"));
     setMember(body, "from", stringValue(first));

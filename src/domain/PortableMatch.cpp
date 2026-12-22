@@ -8,8 +8,8 @@
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 
-#include <QDateTime>
 #include <algorithm>
+#include <chrono>
 #include <map>
 #include <set>
 
@@ -368,7 +368,9 @@ CoreResult<CoreCommand> portableMatchCommand(const CorePath &path, const Portabl
         });
         if (choice == choices.end()) fail(CoreErrorCode::StaleRevision, "Recording match evidence changed");
         const auto installation = readInstallation(db);
-        const auto at = static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch());
+        const auto at = static_cast<std::uint64_t>(std::max<std::int64_t>(0,
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count()));
         const auto id = TypeId::mint("link").format();
         const auto first = std::min(match.recording, match.other), second = std::max(match.recording, match.other);
         const auto ownManagedParents = [&](const std::string &a, const std::string &b) {

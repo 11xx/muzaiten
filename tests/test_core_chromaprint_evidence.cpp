@@ -386,8 +386,8 @@ void CoreChromaprintEvidenceTest::admitChromaprintIdempotentStaleAndFeaturesImpo
     QVERIFY(witnessBefore.has_value());
 
     // Decode and verify raw chromaprint + AcoustID base64 encoding + self-alignment.
-    const auto decoded = features::decodeAndFingerprintFile(flac, 8000);
-    QVERIFY2(decoded.has_value(), decoded.has_value() ? "" : qPrintable(decoded.error()));
+    const auto decoded = features::decodeAndFingerprintFile(QFile::encodeName(flac).toStdString(), 8000);
+    QVERIFY2(decoded.has_value(), decoded.has_value() ? "" : decoded.error().c_str());
     QCOMPARE(decoded->algorithm, features::kChromaprintAlgorithm);
     QCOMPARE(decoded->durationMs, std::uint64_t(8000));
     QVERIFY(decoded->rawFingerprint.size() >= 16);
@@ -395,8 +395,8 @@ void CoreChromaprintEvidenceTest::admitChromaprintIdempotentStaleAndFeaturesImpo
     QVERIFY(!decoded->fromFeaturesStore);
 
     const auto encodedAcoust = features::encodeForAcoustId(decoded->rawFingerprint, decoded->algorithm);
-    QVERIFY2(encodedAcoust.has_value(), encodedAcoust.has_value() ? "" : qPrintable(encodedAcoust.error()));
-    QVERIFY(!encodedAcoust->isEmpty());
+    QVERIFY2(encodedAcoust.has_value(), encodedAcoust.has_value() ? "" : encodedAcoust.error().c_str());
+    QVERIFY(!encodedAcoust->empty());
 
     const auto frames = features::unpackRawFingerprint(decoded->rawFingerprint);
     const auto selfAlign = features::alignFingerprints(frames, frames);
@@ -408,15 +408,17 @@ void CoreChromaprintEvidenceTest::admitChromaprintIdempotentStaleAndFeaturesImpo
     const QString featuresDb = state.filePath(u"synthetic-features.sqlite"_s);
     QVERIFY(createSyntheticFeaturesDb(featuresDb, flac,
         witnessBefore->signature.mtimeSeconds, witnessBefore->signature.size, 8000, decoded->rawFingerprint));
+    const std::string featuresDbNative = QFile::encodeName(featuresDb).toStdString();
+    const std::string flacNative = QFile::encodeName(flac).toStdString();
     const auto imported = features::readFromFeaturesStore(
-        featuresDb, flac, witnessBefore->signature.mtimeSeconds, witnessBefore->signature.size);
+        featuresDbNative, flacNative, witnessBefore->signature.mtimeSeconds, witnessBefore->signature.size);
     QVERIFY(imported.has_value());
     QVERIFY(imported->fromFeaturesStore);
     QCOMPARE(imported->rawFingerprint, decoded->rawFingerprint);
     QVERIFY(!features::readFromFeaturesStore(
-        featuresDb, flac, witnessBefore->signature.mtimeSeconds + 1, witnessBefore->signature.size).has_value());
+        featuresDbNative, flacNative, witnessBefore->signature.mtimeSeconds + 1, witnessBefore->signature.size).has_value());
     QVERIFY(!features::readFromFeaturesStore(
-        featuresDb, flac, witnessBefore->signature.mtimeSeconds, witnessBefore->signature.size + 1).has_value());
+        featuresDbNative, flacNative, witnessBefore->signature.mtimeSeconds, witnessBefore->signature.size + 1).has_value());
 
     RuntimeFixture fixture;
     QVERIFY(fixture.start({}, 10000, &generation));
@@ -639,7 +641,7 @@ void CoreChromaprintEvidenceTest::artworkPdqListingChromaprintAndCatalogueTable(
         streamer.feedMonoInt16(chunk);
     }
     const auto streamFp = streamer.finish(16000);
-    QVERIFY2(streamFp.has_value(), streamFp.has_value() ? "" : qPrintable(streamFp.error()));
+    QVERIFY2(streamFp.has_value(), streamFp.has_value() ? "" : streamFp.error().c_str());
     QVERIFY(!streamFp->rawFingerprint.empty());
     QCOMPARE(streamFp->rawFingerprint.size() % 4U, 0U);
 
@@ -685,7 +687,7 @@ void CoreChromaprintEvidenceTest::artworkPdqListingChromaprintAndCatalogueTable(
 
     const auto witness = scanPathWitness(QFile::encodeName(flacPath).toStdString());
     QVERIFY(witness.has_value());
-    const auto localFp = features::decodeAndFingerprintFile(flacPath, 8000);
+    const auto localFp = features::decodeAndFingerprintFile(QFile::encodeName(flacPath).toStdString(), 8000);
     QVERIFY(localFp.has_value());
     domain::AdmitFileChromaprint admitLocalFp;
     admitLocalFp.file = fileId;

@@ -11,9 +11,8 @@
 #include "musicdata/TypeId.h"
 #include "scanner/FileTagObservation.h"
 
-#include <QDateTime>
-
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <map>
 #include <set>
@@ -1017,7 +1016,8 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     setMember(comparable, "stream", std::move(stream));
     const auto comparison = encodeRecord(comparable);
     const auto installation = readInstallation(db);
-    std::int64_t at = QDateTime::currentMSecsSinceEpoch();
+    std::int64_t at = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
     if (held) at = std::max(at, static_cast<std::int64_t>(old.integer(7)) + 1);
     scanner::FileObservationIds ids;
     ids.file = target.handle.file;
@@ -1252,7 +1252,10 @@ std::optional<RowId> finishFileScan(const Database &db, const FinishFileScan &co
     recordBindingWalk(db, command);
     write(db, R"(INSERT INTO ops_file_scan_result VALUES(?1,?2,?3,?4)
         ON CONFLICT(root) DO UPDATE SET epoch=excluded.epoch,at=excluded.at,succeeded=excluded.succeeded)",
-        command.scan.root, command.scan.epoch, QDateTime::currentMSecsSinceEpoch(), RowId(command.succeeded));
+        command.scan.root, command.scan.epoch,
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count(),
+        RowId(command.succeeded));
     switch (command.availability) {
     case ScanRootAvailability::Unobserved:
         return {};

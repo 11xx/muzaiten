@@ -8,9 +8,9 @@
 #include "musicdata/RecordMerge.h"
 #include "musicdata/RecordReferences.h"
 #include "musicdata/TypeId.h"
+#include "native/Json.h"
 
 #include <QJsonArray>
-#include <QJsonDocument>
 #include <QJsonObject>
 
 #include <algorithm>
@@ -1550,18 +1550,75 @@ void CheckpointInventory::collectSections(const Database &core, const Check &che
     }
 }
 
-QJsonObject checkpointEventBody(const QJsonObject &source)
+namespace {
+
+native::Json qJsonValueToNative(const QJsonValue &val)
 {
-    const auto safePath = [](const QJsonValue &entry) {
-        const auto path = entry.toString();
-        return path.startsWith(u'/') || path.startsWith(QLatin1String("file:///"));
+    if (val.isUndefined() || val.isNull()) return nullptr;
+    if (val.isBool()) return val.toBool();
+    if (val.isDouble()) {
+        const double d = val.toDouble();
+        const qint64 i = val.toInteger();
+        if (static_cast<double>(i) == d) return static_cast<std::int64_t>(i);
+        return d;
+    }
+    if (val.isString()) return val.toString().toStdString();
+    if (val.isArray()) {
+        native::Json arr = native::Json::array();
+        for (const auto &el : val.toArray()) arr.push_back(qJsonValueToNative(el));
+        return arr;
+    }
+    if (val.isObject()) {
+        native::Json obj = native::Json::object();
+        const QJsonObject qobj = val.toObject();
+        for (auto it = qobj.constBegin(); it != qobj.constEnd(); ++it) {
+            obj[it.key().toStdString()] = qJsonValueToNative(it.value());
+        }
+        return obj;
+    }
+    return nullptr;
+}
+
+QJsonValue nativeToQJsonValue(const native::Json &val)
+{
+    if (val.is_null()) return QJsonValue::Null;
+    if (val.is_boolean()) return QJsonValue(val.get<bool>());
+    if (val.is_number_integer()) return QJsonValue(static_cast<qint64>(val.get<std::int64_t>()));
+    if (val.is_number_unsigned()) return QJsonValue(static_cast<qint64>(val.get<std::uint64_t>()));
+    if (val.is_number_float()) return QJsonValue(val.get<double>());
+    if (val.is_string()) return QJsonValue(QString::fromStdString(val.get<std::string>()));
+    if (val.is_array()) {
+        QJsonArray arr;
+        for (const auto &el : val) arr.append(nativeToQJsonValue(el));
+        return arr;
+    }
+    if (val.is_object()) {
+        QJsonObject obj;
+        for (auto it = val.begin(); it != val.end(); ++it) {
+            obj.insert(QString::fromStdString(it.key()), nativeToQJsonValue(it.value()));
+        }
+        return obj;
+    }
+    return QJsonValue::Null;
+}
+
+} // namespace
+
+native::Json checkpointEventBodyJson(const native::Json &source)
+{
+    const auto safePath = [](const native::Json &entry) {
+        if (!entry.is_string()) return false;
+        const auto &path = entry.get_ref<const std::string &>();
+        return path.starts_with('/') || path.starts_with("file:///");
     };
-    const auto select = [](const QJsonObject &object, std::initializer_list<const char *> keys) {
-        QJsonObject fields;
+    const auto select = [](const native::Json &object, std::initializer_list<const char *> keys) {
+        native::Json fields = native::Json::object();
+        if (!object.is_object()) return fields;
         for (const auto *name : keys) {
-            const auto key = QString::fromLatin1(name);
-            const auto value = object.value(key);
-            if (!value.isUndefined() && !value.isObject() && !value.isArray()) fields.insert(key, value);
+            const auto it = object.find(name);
+            if (it != object.end() && !it->is_object() && !it->is_array()) {
+                fields[name] = *it;
+            }
         }
         return fields;
     };
@@ -1569,38 +1626,47 @@ QJsonObject checkpointEventBody(const QJsonObject &source)
         "user_initiated", "source", "shuffle_mode", "previous_recording", "session_id", "occurred_at",
         "recording", "observed_recording", "occurrence", "was_radio_pick", "was_unheard", "radio_active",
         "session_kind", "exploration", "score", "include_imported"});
-    const auto previous = source.value(QStringLiteral("previous"));
-    if (safePath(previous)) body.insert(QStringLiteral("previous"), previous);
-    if (const auto paths = source.value(QStringLiteral("paths")); paths.isArray()) {
-        QJsonArray kept;
-        for (const auto &path : paths.toArray()) if (safePath(path)) kept.append(path);
-        body.insert(QStringLiteral("paths"), kept);
+    if (const auto *previous = native::findField(source, "previous"); previous && safePath(*previous)) {
+        body["previous"] = *previous;
     }
-    if (const auto entry = source.value(QStringLiteral("track")); entry.isObject()) {
-        const auto track = entry.toObject();
-        auto fields = select(track, {"title", "artist", "albumArtist", "album", "date", "originalDate",
+    if (const auto *paths = native::getArray(source, "paths")) {
+        native::Json kept = native::Json::array();
+        for (const auto &path : *paths) {
+            if (safePath(path)) kept.push_back(path);
+        }
+        body["paths"] = std::move(kept);
+    }
+    if (const auto *track = native::getObject(source, "track")) {
+        auto fields = select(*track, {"title", "artist", "albumArtist", "album", "date", "originalDate",
             "filename", "trackNumber", "trackTotal", "discNumber", "discTotal", "durationMs",
             "mbArtistId", "mbAlbumArtistId", "mbReleaseId", "mbReleaseGroupId", "mbRecordingId",
             "mbTrackId", "mbWorkId", "codec", "sampleRateHz", "bitrateKbps", "channels", "bitDepth",
             "recording", "file"});
-        const auto path = track.value(QStringLiteral("path"));
-        if (safePath(path)) fields.insert(QStringLiteral("path"), path);
-        body.insert(QStringLiteral("track"), fields);
+        if (const auto *path = native::findField(*track, "path"); path && safePath(*path)) {
+            fields["path"] = *path;
+        }
+        body["track"] = std::move(fields);
     }
-    if (const auto weights = source.value(QStringLiteral("weights")); weights.isObject()) {
-        QJsonObject kept;
-        const auto entries = weights.toObject();
-        for (auto it = entries.constBegin(); it != entries.constEnd(); ++it)
-            if (it.value().isDouble()) kept.insert(it.key(), it.value());
-        body.insert(QStringLiteral("weights"), kept);
+    if (const auto *weights = native::getObject(source, "weights")) {
+        native::Json kept = native::Json::object();
+        for (auto it = weights->begin(); it != weights->end(); ++it) {
+            if (it.value().is_number()) kept[it.key()] = it.value();
+        }
+        body["weights"] = std::move(kept);
     }
-    if (const auto components = source.value(QStringLiteral("components")); components.isArray()) {
-        QJsonArray kept;
-        for (const auto &entry : components.toArray())
-            if (entry.isObject()) kept.append(select(entry.toObject(), {"name", "value"}));
-        body.insert(QStringLiteral("components"), kept);
+    if (const auto *components = native::getArray(source, "components")) {
+        native::Json kept = native::Json::array();
+        for (const auto &entry : *components) {
+            if (entry.is_object()) kept.push_back(select(entry, {"name", "value"}));
+        }
+        body["components"] = std::move(kept);
     }
     return body;
+}
+
+QJsonObject checkpointEventBody(const QJsonObject &source)
+{
+    return nativeToQJsonValue(checkpointEventBodyJson(qJsonValueToNative(source))).toObject();
 }
 
 void CheckpointInventory::collectRuntime(const Database &history, const Check &check)
@@ -1613,10 +1679,11 @@ void CheckpointInventory::collectRuntime(const Database &history, const Check &c
         const auto bytes = rows.bytes(3);
         if (bytes.size() > CatalogueBatch::maxRecordBytes)
             fail(CoreErrorCode::ResourceRefused, "Checkpoint personal event exceeds its record budget");
-        const auto original = QJsonDocument::fromJson(QByteArray(reinterpret_cast<const char *>(bytes.data()), bytes.size()));
-        if (!original.isObject()) fail(CoreErrorCode::Rejected, "Invalid personal History event");
-        const auto source = original.object();
-        const auto json = QJsonDocument(checkpointEventBody(source)).toJson(QJsonDocument::Compact);
+        const auto original = native::parseJson(
+            std::string_view(reinterpret_cast<const char *>(bytes.data()), bytes.size()),
+            CatalogueBatch::maxRecordBytes);
+        if (!original || !original->is_object()) fail(CoreErrorCode::Rejected, "Invalid personal History event");
+        const std::string json = native::dumpJson(checkpointEventBodyJson(*original));
         const auto eventId = stringValue(rows.text(1));
         auto value = object();
         setMember(value, "sequence", number(rows.integer(0)));

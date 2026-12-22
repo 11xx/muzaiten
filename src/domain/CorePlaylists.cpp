@@ -7,10 +7,10 @@
 #include "musicdata/RecordReferences.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
-
-#include <QDateTime>
+#include "native/Utf8.h"
 
 #include <algorithm>
+#include <chrono>
 #include <deque>
 #include <map>
 #include <memory_resource>
@@ -21,6 +21,18 @@ namespace {
 
 using namespace musicdata;
 using Order = std::vector<std::string>;
+
+std::int64_t nowEpochSeconds()
+{
+    return std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+std::int64_t nowEpochMilliseconds()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
 
 std::uint64_t uintValue(const Value &value)
 {
@@ -192,7 +204,7 @@ void saveFullOrderChange(const Database &db, RowId row, Value &header, const Ord
     if (!revisionCount)
         fail(CoreErrorCode::Storage, "Invalid saved playlist history sequence");
 
-    const auto now = static_cast<std::uint64_t>(QDateTime::currentSecsSinceEpoch());
+    const auto now = static_cast<std::uint64_t>(nowEpochSeconds());
     const auto revision = TypeId::mint("revision").format();
     auto body = object();
     setMember(body, "id", stringValue(revision));
@@ -235,7 +247,7 @@ void saveRevision(const Database &db, RowId row, Value &header, Order order, con
     const auto checkCancellation = [&] {
         if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Playlist command cancelled");
     };
-    const auto now = static_cast<std::uint64_t>(QDateTime::currentSecsSinceEpoch());
+    const auto now = static_cast<std::uint64_t>(nowEpochSeconds());
     const auto revision = TypeId::mint("revision").format();
     std::vector<SavedRevision> revisions;
     Query rows(db, "SELECT seq,kind,body FROM playlist_history WHERE playlist_rid=?1 ORDER BY seq", row);
@@ -302,7 +314,7 @@ Value newPlaylistHeader(std::string_view id, std::string_view kind, const Create
     setMember(header, "visibility", stringValue(create.visibility));
     setMember(header, "collaborative", Value{create.collaborative});
     setMember(header, "voting", Value{create.voting});
-    setMember(header, "created_at", number(QDateTime::currentSecsSinceEpoch()));
+    setMember(header, "created_at", number(nowEpochSeconds()));
     setMember(header, "history", stringValue("orders"));
     setMember(header, "extensions", object());
     return header;
@@ -4017,7 +4029,7 @@ void savePlaylistOccurrenceSidecars(const Database &db, std::string_view occurre
     if (input.comment && input.commentTruncated)
         fail(CoreErrorCode::Rejected, "Refusing to supersede a comment from a truncated copy");
     const auto installation = readInstallation(db);
-    const auto nowMs = static_cast<std::uint64_t>(std::max<qint64>(1, QDateTime::currentMSecsSinceEpoch()));
+    const auto nowMs = static_cast<std::uint64_t>(std::max<std::int64_t>(1, nowEpochMilliseconds()));
     std::vector<CatalogueItem> ownedRecords;
 
     if (input.comment) {
@@ -4313,8 +4325,8 @@ bool isSecretQueueKey(std::string_view field)
 
 bool containsHttpScheme(std::string_view text)
 {
-    const auto lower = QString::fromUtf8(text.data(), static_cast<qsizetype>(text.size())).toLower();
-    return lower.contains(QStringLiteral("http://")) || lower.contains(QStringLiteral("https://"));
+    const auto lower = native::toLowerAscii(text);
+    return lower.find("http://") != std::string::npos || lower.find("https://") != std::string::npos;
 }
 
 void checkQueueMediaStrict(const Value &value)
@@ -4323,9 +4335,8 @@ void checkQueueMediaStrict(const Value &value)
         if (containsHttpScheme(*text))
             fail(CoreErrorCode::Rejected, "Stream URLs cannot be saved in queues");
     } else if (const auto *bytes = get<Bytes>(&value)) {
-        const QByteArrayView data(reinterpret_cast<const char *>(bytes->data()), static_cast<qsizetype>(bytes->size()));
-        const auto lower = data.toByteArray().toLower();
-        if (lower.contains("http://") || lower.contains("https://"))
+        const std::string_view data(reinterpret_cast<const char *>(bytes->data()), bytes->size());
+        if (containsHttpScheme(data))
             fail(CoreErrorCode::Rejected, "Stream URLs cannot be saved in queues");
     } else if (const auto *tag = get<Tag>(&value)) {
         if (tag->item) checkQueueMediaStrict(*tag->item);
@@ -4542,7 +4553,7 @@ void storeQueue(const Database &db, std::string_view role, const QueueMetadata &
         if (input.value.entryProvenance && !input.value.entryProvenance->act.empty()) {
             if (!writerOrigin) {
                 writerOrigin = readInstallation(db).writerOrigin;
-                nowMs = static_cast<std::uint64_t>(std::max<qint64>(1, QDateTime::currentMSecsSinceEpoch()));
+                nowMs = static_cast<std::uint64_t>(std::max<std::int64_t>(1, nowEpochMilliseconds()));
             }
             appendEntryProvenanceRecord(db, *writerOrigin, nowMs,
                 occurrence, occRid, *input.value.entryProvenance, entryRecords);
@@ -4624,7 +4635,7 @@ void appendCurrentQueue(const Database &db, const AppendQueueOccurrences &edit, 
         metadata.currentIndex = -1;
         metadata.playNextIndex = -1;
         metadata.sourceKind = "queue";
-        metadata.savedAt = QDateTime::currentSecsSinceEpoch();
+        metadata.savedAt = nowEpochSeconds();
     }
 
     Order oldPlaces, order;

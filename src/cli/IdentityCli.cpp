@@ -176,19 +176,22 @@ int runFingerprint(QStringList arguments, bool json)
 
         const QString qtPath = QFile::decodeName(candidate.nativePath.c_str());
         std::optional<ChromaprintResult> fp = readFromFeaturesStore(
-            featuresPath, qtPath, witness->signature.mtimeSeconds, witness->signature.size);
+            QFile::encodeName(featuresPath).toStdString(),
+            candidate.nativePath,
+            witness->signature.mtimeSeconds,
+            witness->signature.size);
         if (!fp) {
             const std::optional<std::uint64_t> knownDuration = candidate.durationMs > 0
                 ? std::optional<std::uint64_t>(static_cast<std::uint64_t>(candidate.durationMs))
                 : std::nullopt;
-            auto computed = decodeAndFingerprintFile(qtPath, knownDuration);
+            auto computed = decodeAndFingerprintFile(candidate.nativePath, knownDuration);
             if (!computed) {
                 ++failed;
                 itemResults.append(QJsonObject{
                     {QStringLiteral("file"), QString::fromStdString(candidate.fileId)},
                     {QStringLiteral("path"), qtPath},
                     {QStringLiteral("status"), QStringLiteral("failed")},
-                    {QStringLiteral("error"), computed.error()},
+                    {QStringLiteral("error"), QString::fromStdString(computed.error())},
                 });
                 continue;
             }

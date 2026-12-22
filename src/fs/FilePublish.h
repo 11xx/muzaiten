@@ -3,7 +3,10 @@
 #include <QByteArray>
 #include <QString>
 
+#include <cstdint>
 #include <functional>
+#include <span>
+#include <string_view>
 
 namespace FilePublish {
 
@@ -26,9 +29,11 @@ enum class Outcome {
 // reports Failed and leaves the entry in place, because the name may have been
 // taken over by another process; the destination is never unlinked.
 //
-// With replacement, the destination is swapped atomically (QSaveFile), and an
-// existing file keeps its permissions. A new file gets the same permissions
-// as in the exclusive path: 0666 before the umask.
+// With replacement, the destination is swapped atomically via a synced sibling
+// temporary file and rename(2), and an existing file keeps its permissions.
+// A new file gets the same permissions as in the exclusive path: 0666 before
+// the umask.
+Outcome publish(std::string_view path, std::span<const std::uint8_t> bytes, bool replace);
 Outcome publish(const QString &path, const QByteArray &bytes, bool replace);
 
 // Test seams that production code never installs. The hook runs once the

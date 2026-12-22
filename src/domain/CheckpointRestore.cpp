@@ -3,9 +3,7 @@
 #include "core/FileIdentity.h"
 #include "domain/LegacyPreparation.h"
 
-#include <QJsonDocument>
 #include <QJsonArray>
-#include <QCryptographicHash>
 
 #include "domain/CheckpointRestoreRecords.h"
 #include "domain/CoreGraph.h"
@@ -15,11 +13,9 @@
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/Twin.h"
-
-#include <QDir>
-#include <QFile>
-#include <QLockFile>
-#include <QUrl>
+#include "native/Crypto.h"
+#include "native/Fs.h"
+#include "native/Json.h"
 
 #include <sqlite3.h>
 
@@ -79,9 +75,65 @@ void ioFailure(std::string message)
         std::move(message));
 }
 
+QString decodeNativePath(const fs::path &path)
+{
+    const auto &native = path.native();
+    return QString::fromUtf8(native.data(), static_cast<qsizetype>(native.size()));
+}
+
+native::Json qJsonValueToNative(const QJsonValue &val)
+{
+    if (val.isUndefined() || val.isNull()) return nullptr;
+    if (val.isBool()) return val.toBool();
+    if (val.isDouble()) {
+        const double d = val.toDouble();
+        const qint64 i = val.toInteger();
+        if (static_cast<double>(i) == d) return static_cast<std::int64_t>(i);
+        return d;
+    }
+    if (val.isString()) return val.toString().toStdString();
+    if (val.isArray()) {
+        native::Json arr = native::Json::array();
+        for (const auto &el : val.toArray()) arr.push_back(qJsonValueToNative(el));
+        return arr;
+    }
+    if (val.isObject()) {
+        native::Json obj = native::Json::object();
+        const QJsonObject qobj = val.toObject();
+        for (auto it = qobj.constBegin(); it != qobj.constEnd(); ++it) {
+            obj[it.key().toStdString()] = qJsonValueToNative(it.value());
+        }
+        return obj;
+    }
+    return nullptr;
+}
+
+QJsonValue nativeToQJsonValue(const native::Json &val)
+{
+    if (val.is_null()) return QJsonValue::Null;
+    if (val.is_boolean()) return QJsonValue(val.get<bool>());
+    if (val.is_number_integer()) return QJsonValue(static_cast<qint64>(val.get<std::int64_t>()));
+    if (val.is_number_unsigned()) return QJsonValue(static_cast<qint64>(val.get<std::uint64_t>()));
+    if (val.is_number_float()) return QJsonValue(val.get<double>());
+    if (val.is_string()) return QJsonValue(QString::fromStdString(val.get<std::string>()));
+    if (val.is_array()) {
+        QJsonArray arr;
+        for (const auto &el : val) arr.append(nativeToQJsonValue(el));
+        return arr;
+    }
+    if (val.is_object()) {
+        QJsonObject obj;
+        for (auto it = val.begin(); it != val.end(); ++it) {
+            obj.insert(QString::fromStdString(it.key()), nativeToQJsonValue(it.value()));
+        }
+        return obj;
+    }
+    return QJsonValue::Null;
+}
+
 AppPaths::Profile profileAt(const fs::path &path)
 {
-    const auto root = QFile::decodeName(path.c_str());
+    const auto root = decodeNativePath(path);
     return {root, root + "/data", root + "/state", root + "/cache", root + "/config"};
 }
 
@@ -354,9 +406,7 @@ FreshStageOwnerSlot primaryFreshStageOwnerSlot()
 
 FreshStageOwnerSlot scopedFreshStageOwnerSlot(std::string_view target)
 {
-    const auto digest = QCryptographicHash::hash(
-        QByteArrayView(target.data(), static_cast<qsizetype>(target.size())),
-        QCryptographicHash::Sha256).toHex().left(32).toStdString();
+    const auto digest = native::sha256Hex(target).substr(0, 32);
     auto owner = std::string(stageOwnerName) + "." + digest;
     auto temp = owner + ".tmp";
     return {std::move(owner), std::move(temp)};
@@ -1238,7 +1288,7 @@ void writeSelectedGenerationAt(int generationsFd, std::string_view generation, s
 void checkIsolatedDestinationOnly(const fs::path &target, bool allowMatchingIsolatedRoot)
 {
     using namespace StorePaths;
-    const auto name = QFile::decodeName(target.c_str());
+    const auto name = decodeNativePath(target);
     if (!target.is_absolute() || !target.has_filename() || target != isolatedRoot(profileAt(target))
         || target.native() != resolvedPath(name).native())
         fail(CoreErrorCode::UnsafePath, "Restore destination must use an absolute, canonical path");
@@ -1255,14 +1305,14 @@ void checkIsolatedDestinationOnly(const fs::path &target, bool allowMatchingIsol
 
 void checkCheckpointSourceNotOverlapping(const fs::path &sourcePath, const fs::path &target)
 {
-    const auto source = StorePaths::resolvedPath(QFile::decodeName(sourcePath.c_str()));
+    const auto source = StorePaths::resolvedPath(decodeNativePath(sourcePath));
     if (overlaps(target, source))
         fail(CoreErrorCode::UnsafePath, "Restore destination overlaps the checkpoint source");
 }
 
 void checkCheckpointSourceNotOverlapping(const fs::path &sourcePath, const AppPaths::Profile &profile)
 {
-    const auto source = StorePaths::resolvedPath(QFile::decodeName(sourcePath.c_str()));
+    const auto source = StorePaths::resolvedPath(decodeNativePath(sourcePath));
     for (const auto &path : {profile.root, profile.data, profile.state, profile.cache, profile.config}) {
         if (!path.isEmpty() && overlaps(StorePaths::resolvedPath(path), source))
             fail(CoreErrorCode::UnsafePath, "Restore destination overlaps the checkpoint source");
@@ -2036,13 +2086,16 @@ struct LegacyAdoptionRoot {
 
 LegacyAdoptionRoot decodeLegacyAdoptionRoot(ByteView raw)
 {
-    const auto receipt = QJsonDocument::fromJson(QByteArrayView(
-        reinterpret_cast<const char *>(raw.data()), static_cast<qsizetype>(raw.size())).toByteArray()).object();
-    const auto input = receipt.value(QStringLiteral("input")).toObject();
-    const auto anchor = receipt.value(QStringLiteral("generation")).toString().toStdString();
-    const auto operation = input.value(QStringLiteral("operation")).toString().toStdString();
-    if (receipt.value(QStringLiteral("schema")) != QStringLiteral("muzaiten-legacy-preparation/2")
-        || receipt.value(QStringLiteral("prior_selector")) != QStringLiteral("legacy")
+    const auto parsed = native::parseJson(
+        std::string_view(reinterpret_cast<const char *>(raw.data()), raw.size()));
+    if (!parsed || !parsed->is_object())
+        fail(CoreErrorCode::RecoveryRequired, "Invalid legacy adoption receipt");
+    const auto &receipt = *parsed;
+    const auto *input = native::getObject(receipt, "input");
+    const auto anchor = native::getString(receipt, "generation");
+    const auto operation = input ? native::getString(*input, "operation") : std::string{};
+    if (native::getString(receipt, "schema") != "muzaiten-legacy-preparation/2"
+        || native::getString(receipt, "prior_selector") != "legacy"
         || !GenerationId::parse(anchor))
         fail(CoreErrorCode::RecoveryRequired, "Invalid legacy adoption receipt");
     checkOperationId(operation);
@@ -2721,7 +2774,7 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
     // without creating directories before validation succeeds.
     const auto stateDir = StorePaths::absolute(profile.state);
     const auto lockPath = stateDir / "muzaiten.lock";
-    std::unique_ptr<QLockFile> runtimeLock;
+    std::unique_ptr<native::LockFile> runtimeLock;
     Descriptor stateLease(-1);
     const auto acquireStateLocks = [&] {
         const bool needStateLease = ordinary || !command.legacyAdoption.empty();
@@ -2734,9 +2787,9 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
             struct stat lockStat{};
             if (::lstat(lockPath.c_str(), &lockStat) == 0 && !S_ISREG(lockStat.st_mode))
                 fail(CoreErrorCode::UnsafePath, "Destination runtime lock is not a regular file");
-            auto lock = std::make_unique<QLockFile>(QFile::decodeName(lockPath.c_str()));
-            lock->setStaleLockTime(0);
-            if (!lock->tryLock(0))
+            auto lock = std::make_unique<native::LockFile>(lockPath);
+            lock->setStaleLockTimeMs(0);
+            if (!lock->tryLock())
                 fail(CoreErrorCode::Busy, "An active muzaiten instance holds the destination profile");
             runtimeLock = std::move(lock);
         }
@@ -2992,13 +3045,16 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
     writeActivationReceipt(stageDir, receiptRecord, progress);
     if (managed) {
         const Descriptor directory(::open(stageDir.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
-        const QJsonObject successor{{"schema", QStringLiteral("muzaiten-legacy-successor/1")},
-            {"anchor", QString::fromStdString(command.legacyAdoption)}, {"home", profile.installationPath()},
-            {"generation", QString::fromStdString(newGen.text())},
-            {"generation_identity", directoryIdentity(directory.fd, privateDirectory(directory.fd))}};
-        const auto raw = QJsonDocument(successor).toJson(QJsonDocument::Compact);
+        const native::Json successor{
+            {"schema", "muzaiten-legacy-successor/1"},
+            {"anchor", command.legacyAdoption},
+            {"home", profile.installationPath().toStdString()},
+            {"generation", newGen.text()},
+            {"generation_identity", directoryIdentity(directory.fd, privateDirectory(directory.fd)).toStdString()},
+        };
+        const std::string raw = native::dumpJson(successor);
         writePrivateFileAt(directory.fd, legacySuccessorName,
-            {reinterpret_cast<const std::uint8_t *>(raw.constData()), static_cast<std::size_t>(raw.size())},
+            {reinterpret_cast<const std::uint8_t *>(raw.data()), raw.size()},
             "Cannot record the local checkpoint successor");
     }
     syncTree(stageDir, stop);
@@ -3028,14 +3084,14 @@ QJsonObject legacyInput(const LegacyPreparation &command, int workspaceFd, const
 
 QByteArray legacyJson(const QJsonObject &body)
 {
-    return QJsonDocument(body).toJson(QJsonDocument::Compact);
+    const std::string dumped = native::dumpJson(qJsonValueToNative(body));
+    return QByteArray(dumped.data(), static_cast<qsizetype>(dumped.size()));
 }
 
 QString legacyDigest(ByteView raw)
 {
-    return QString::fromLatin1(QCryptographicHash::hash(QByteArrayView(
-        reinterpret_cast<const char *>(raw.data()), static_cast<qsizetype>(raw.size())),
-        QCryptographicHash::Sha256).toHex());
+    const std::string hex = native::sha256Hex(std::span<const std::uint8_t>(raw.data(), raw.size()));
+    return QString::fromLatin1(hex.data(), static_cast<qsizetype>(hex.size()));
 }
 
 ByteView bytesOf(const QByteArray &raw)
@@ -3045,8 +3101,10 @@ ByteView bytesOf(const QByteArray &raw)
 
 QJsonObject legacyReceipt(ByteView raw)
 {
-    return QJsonDocument::fromJson(QByteArrayView(reinterpret_cast<const char *>(raw.data()),
-        static_cast<qsizetype>(raw.size())).toByteArray()).object();
+    const auto parsed = native::parseJson(
+        std::string_view(reinterpret_cast<const char *>(raw.data()), raw.size()));
+    if (!parsed || !parsed->is_object()) return {};
+    return nativeToQJsonValue(*parsed).toObject();
 }
 
 void publishLegacyFile(int fd, int scratch, const char *name, ByteView raw, const PortableStop &stop)
@@ -3141,9 +3199,9 @@ void copyDeliveryFileToScratch(const fs::path &source, const struct stat &expect
 void validateLegacyDeliveryLedger(const AppPaths::Profile &checkedRuntime, const fs::path &publicationScratch,
     std::string_view expectedSourceIdentity, bool requireLedger, const PortableStop &stop)
 {
-    const auto deliveryPath = QDir(checkedRuntime.state).filePath(QStringLiteral("scrobble-delivery.sqlite"));
-    StorePaths::checkDatabase(deliveryPath, StorePaths::absolute(checkedRuntime.root), true);
     const auto stateDir = StorePaths::absolute(checkedRuntime.state);
+    const auto deliveryPath = decodeNativePath(stateDir / "scrobble-delivery.sqlite");
+    StorePaths::checkDatabase(deliveryPath, StorePaths::absolute(checkedRuntime.root), true);
     struct stat stateInfo{};
     if (::lstat(stateDir.c_str(), &stateInfo) != 0) {
         if (errno == ENOENT) {
@@ -3164,9 +3222,9 @@ void validateLegacyDeliveryLedger(const AppPaths::Profile &checkedRuntime, const
     StorePaths::privateFile(lockFile);
     const auto checkDeliveryLockAvailability = [&] {
         StorePaths::privateFile(lockFile);
-        QLockFile deliveryLock(QFile::decodeName(lockFile.c_str()));
-        deliveryLock.setStaleLockTime(0);
-        if (!deliveryLock.tryLock(0))
+        native::LockFile deliveryLock(lockFile);
+        deliveryLock.setStaleLockTimeMs(0);
+        if (!deliveryLock.tryLock())
             fail(CoreErrorCode::Busy, "Another runtime owns the installation's legacy delivery ledger");
         deliveryLock.unlock();
     };
@@ -4065,7 +4123,7 @@ CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
                 reviews.append(row);
             }
             result.insert("rating_sample", reviews);
-            result.insert("output", QFile::decodeName(destination.c_str()));
+            result.insert("output", decodeNativePath(destination));
             result.insert("ok", true);
             return result;
         };
@@ -4078,8 +4136,7 @@ CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
             const auto raw = readPrivateFileAt(existing.fd, legacyReceiptName, 1024 * 1024,
                 CoreErrorCode::WrongOwner, "Invalid legacy preparation receipt");
             if (!raw) fail(CoreErrorCode::WrongOwner, "Legacy preparation destination is occupied");
-            auto saved = QJsonDocument::fromJson(QByteArray(reinterpret_cast<const char *>(raw->data()),
-                static_cast<qsizetype>(raw->size()))).object();
+            auto saved = legacyReceipt(*raw);
             if (saved["schema"].toString() != QStringLiteral("muzaiten-legacy-preparation/2") ||
                 saved["input"].toObject() != input)
                 fail(CoreErrorCode::WrongOwner, "Legacy preparation destination belongs to another cut or operation");
@@ -4360,7 +4417,10 @@ CoreResult<QJsonObject> readLegacyFacts(const HistoryPath &path, std::string_vie
             if (facts.size() == 100) break;
             next = QString::fromStdString(std::string(rows.text(0)));
             const auto twin = dumpTwinRecord(rows.bytes(1));
-            const auto fact = QJsonDocument::fromJson(QByteArray::fromStdString(twin)).object();
+            const auto parsedFact = native::parseJson(twin);
+            const auto fact = (parsedFact && parsedFact->is_object())
+                ? nativeToQJsonValue(*parsedFact).toObject()
+                : QJsonObject{};
             if (fact["kind"] == QString::fromLatin1(legacyAlbumRatingKind)) {
                 const auto key = fact["value"].toObject();
                 albumKeys.emplace(key["album_artist"].toString(), key["album"].toString());

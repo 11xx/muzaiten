@@ -1,16 +1,14 @@
 #include "features/AudioFingerprint.h"
 
-#include <QByteArray>
-#include <QDeadlineTimer>
-#include <QFile>
-#include <QFileInfo>
-#include <QProcess>
-#include <QtEndian>
+#include "native/Process.h"
 
 #include <algorithm>
 #include <bit>
+#include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <memory>
 
@@ -33,20 +31,49 @@ struct ChromaprintDeleter {
 
 using ChromaprintPtr = std::unique_ptr<ChromaprintContext, ChromaprintDeleter>;
 
-QString compactProcessStderr(const QByteArray &stderrBytes)
+template <typename T>
+T readLittleEndian(const std::uint8_t *src) noexcept
 {
-    const QString raw = QString::fromUtf8(stderrBytes).simplified();
-    return raw.size() > 240 ? raw.left(240) : raw;
+    T val{};
+    std::memcpy(&val, src, sizeof(T));
+    if constexpr (std::endian::native == std::endian::big) {
+        val = std::byteswap(val);
+    }
+    return val;
 }
 
-void appendBoundedStderr(QByteArray &target, const QByteArray &chunk)
+template <typename T>
+void writeLittleEndian(T val, std::uint8_t *dst) noexcept
 {
-    constexpr qsizetype kMaxStderrBytes = 64 * 1024;
-    if (chunk.isEmpty() || target.size() >= kMaxStderrBytes) {
-        return;
+    if constexpr (std::endian::native == std::endian::big) {
+        val = std::byteswap(val);
     }
-    const qsizetype room = kMaxStderrBytes - target.size();
-    target.append(chunk.constData(), std::min(room, chunk.size()));
+    std::memcpy(dst, &val, sizeof(T));
+}
+
+std::string compactProcessStderr(std::string_view stderrBytes)
+{
+    std::string out;
+    out.reserve(std::min<std::size_t>(stderrBytes.size(), 240));
+    bool prevSpace = true;
+    for (const char ch : stderrBytes) {
+        const bool isSpace = std::isspace(static_cast<unsigned char>(ch)) != 0;
+        if (isSpace) {
+            if (!prevSpace) {
+                if (out.size() >= 240) break;
+                out.push_back(' ');
+                prevSpace = true;
+            }
+        } else {
+            if (out.size() >= 240) break;
+            out.push_back(ch);
+            prevSpace = false;
+        }
+    }
+    while (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    return out;
 }
 
 } // namespace
@@ -55,7 +82,7 @@ std::vector<std::uint8_t> packRawFingerprint(std::span<const std::uint32_t> fram
 {
     std::vector<std::uint8_t> out(frames.size() * sizeof(std::uint32_t));
     for (std::size_t i = 0; i < frames.size(); ++i) {
-        qToLittleEndian<quint32>(frames[i], out.data() + i * sizeof(std::uint32_t));
+        writeLittleEndian<std::uint32_t>(frames[i], out.data() + i * sizeof(std::uint32_t));
     }
     return out;
 }
@@ -68,22 +95,22 @@ std::vector<std::uint32_t> unpackRawFingerprint(std::span<const std::uint8_t> ra
     const std::size_t count = raw.size() / sizeof(std::uint32_t);
     std::vector<std::uint32_t> frames(count);
     for (std::size_t i = 0; i < count; ++i) {
-        frames[i] = qFromLittleEndian<quint32>(raw.data() + i * sizeof(std::uint32_t));
+        frames[i] = readLittleEndian<std::uint32_t>(raw.data() + i * sizeof(std::uint32_t));
     }
     return frames;
 }
 
-std::expected<ChromaprintResult, QString> fingerprintFromInt16Pcm(
+std::expected<ChromaprintResult, std::string> fingerprintFromInt16Pcm(
     std::span<const std::int16_t> samples,
     int sampleRate,
     std::uint64_t fullDurationMs,
     int maxSeconds)
 {
     if (sampleRate <= 0 || maxSeconds <= 0) {
-        return std::unexpected(QStringLiteral("Invalid chromaprint sample rate or window"));
+        return std::unexpected(std::string("Invalid chromaprint sample rate or window"));
     }
     if (samples.empty()) {
-        return std::unexpected(QStringLiteral("Empty PCM input for chromaprint"));
+        return std::unexpected(std::string("Empty PCM input for chromaprint"));
     }
     const std::size_t capped = std::min<std::size_t>(
         samples.size(),
@@ -91,20 +118,20 @@ std::expected<ChromaprintResult, QString> fingerprintFromInt16Pcm(
 
     ChromaprintPtr ctx(chromaprint_new(CHROMAPRINT_ALGORITHM_DEFAULT));
     if (!ctx) {
-        return std::unexpected(QStringLiteral("Failed to create chromaprint context"));
+        return std::unexpected(std::string("Failed to create chromaprint context"));
     }
     if (!chromaprint_start(ctx.get(), sampleRate, 1)) {
-        return std::unexpected(QStringLiteral("Failed to start chromaprint context"));
+        return std::unexpected(std::string("Failed to start chromaprint context"));
     }
     constexpr std::size_t kFeedChunk = 1 << 16;
     for (std::size_t offset = 0; offset < capped; offset += kFeedChunk) {
         const std::size_t count = std::min(kFeedChunk, capped - offset);
         if (!chromaprint_feed(ctx.get(), samples.data() + offset, static_cast<int>(count))) {
-            return std::unexpected(QStringLiteral("Failed to feed PCM to chromaprint"));
+            return std::unexpected(std::string("Failed to feed PCM to chromaprint"));
         }
     }
     if (!chromaprint_finish(ctx.get())) {
-        return std::unexpected(QStringLiteral("Failed to finalize chromaprint"));
+        return std::unexpected(std::string("Failed to finalize chromaprint"));
     }
 
     uint32_t *raw = nullptr;
@@ -113,12 +140,12 @@ std::expected<ChromaprintResult, QString> fingerprintFromInt16Pcm(
         if (raw != nullptr) {
             chromaprint_dealloc(raw);
         }
-        return std::unexpected(QStringLiteral("Chromaprint returned an empty fingerprint"));
+        return std::unexpected(std::string("Chromaprint returned an empty fingerprint"));
     }
     const auto packed = packRawFingerprint(std::span<const std::uint32_t>(raw, static_cast<std::size_t>(size)));
     chromaprint_dealloc(raw);
     if (packed.size() > kMaxChromaprintBytes) {
-        return std::unexpected(QStringLiteral("Chromaprint fingerprint exceeds size limit"));
+        return std::unexpected(std::string("Chromaprint fingerprint exceeds size limit"));
     }
 
     const auto decodedDurationMs = static_cast<std::uint64_t>(
@@ -131,13 +158,13 @@ std::expected<ChromaprintResult, QString> fingerprintFromInt16Pcm(
     return result;
 }
 
-std::expected<ChromaprintResult, QString> fingerprintFromFloatPcm(
+std::expected<ChromaprintResult, std::string> fingerprintFromFloatPcm(
     std::span<const float> samples,
     int sampleRate,
     int maxSeconds)
 {
     if (sampleRate <= 0 || maxSeconds <= 0) {
-        return std::unexpected(QStringLiteral("Invalid chromaprint sample rate or window"));
+        return std::unexpected(std::string("Invalid chromaprint sample rate or window"));
     }
     const std::size_t capped = std::min<std::size_t>(
         samples.size(),
@@ -153,94 +180,72 @@ std::expected<ChromaprintResult, QString> fingerprintFromFloatPcm(
     return fingerprintFromInt16Pcm(pcm, sampleRate, fullDurationMs, maxSeconds);
 }
 
-std::expected<ChromaprintResult, QString> decodeAndFingerprintFile(
-    const QString &path,
+std::expected<ChromaprintResult, std::string> decodeAndFingerprintFile(
+    std::string_view path,
     std::optional<std::uint64_t> knownDurationMs,
     int maxSeconds,
     const std::function<bool()> &cancelled)
 {
-    if (path.isEmpty() || !QFileInfo::exists(path)) {
-        return std::unexpected(QStringLiteral("Audio file does not exist: %1").arg(path));
+    std::error_code ec;
+    if (path.empty() || !std::filesystem::exists(std::filesystem::path(path), ec)) {
+        return std::unexpected("Audio file does not exist: " + std::string(path));
     }
     if (maxSeconds <= 0) {
-        return std::unexpected(QStringLiteral("Invalid chromaprint window"));
-    }
-    QProcess process;
-    process.setReadChannel(QProcess::StandardOutput);
-    process.start(QStringLiteral("ffmpeg"), {
-        QStringLiteral("-hide_banner"),
-        QStringLiteral("-loglevel"),
-        QStringLiteral("error"),
-        QStringLiteral("-i"),
-        path,
-        QStringLiteral("-vn"),
-        QStringLiteral("-t"),
-        QString::number(maxSeconds),
-        QStringLiteral("-f"),
-        QStringLiteral("s16le"),
-        QStringLiteral("-ac"),
-        QStringLiteral("1"),
-        QStringLiteral("-ar"),
-        QString::number(kChromaprintDecodeSampleRateHz),
-        QStringLiteral("-"),
-    });
-    if (!process.waitForStarted(5000)) {
-        return std::unexpected(QStringLiteral("Failed to spawn ffmpeg for %1").arg(path));
+        return std::unexpected(std::string("Invalid chromaprint window"));
     }
 
-    const qint64 maxBytes = static_cast<qint64>(maxSeconds) * kChromaprintDecodeSampleRateHz
-        * static_cast<qint64>(sizeof(std::int16_t)) + (1 << 20);
-    QByteArray rawPcm;
-    rawPcm.reserve(static_cast<qsizetype>(std::min<qint64>(maxBytes, 6 * 1024 * 1024)));
-    QByteArray stderrBuf;
-
-    const auto drainPipes = [&]() {
-        appendBoundedStderr(stderrBuf, process.readAllStandardError());
-        if (process.bytesAvailable() > 0) {
-            const QByteArray chunk = process.readAllStandardOutput();
-            if (rawPcm.size() + chunk.size() <= maxBytes) {
-                rawPcm.append(chunk);
-            } else {
-                const qint64 room = maxBytes - rawPcm.size();
-                if (room > 0) {
-                    rawPcm.append(chunk.constData(), static_cast<qsizetype>(room));
-                }
-            }
-        }
+    native::ProcessSpec spec;
+    spec.executable = "ffmpeg";
+    spec.args = {
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        std::string(path),
+        "-vn",
+        "-t",
+        std::to_string(maxSeconds),
+        "-f",
+        "s16le",
+        "-ac",
+        "1",
+        "-ar",
+        std::to_string(kChromaprintDecodeSampleRateHz),
+        "-",
     };
 
-    const QDeadlineTimer deadline(kDecodeTimeoutMs);
-    while (process.state() != QProcess::NotRunning) {
-        if (cancelled && cancelled()) {
-            process.kill();
-            process.waitForFinished(1000);
-            return std::unexpected(QStringLiteral("Fingerprinting cancelled"));
-        }
-        if (deadline.hasExpired()) {
-            process.kill();
-            process.waitForFinished(1000);
-            return std::unexpected(QStringLiteral("ffmpeg timed out decoding %1").arg(path));
-        }
-        drainPipes();
-        if (process.bytesAvailable() <= 0) {
-            process.waitForReadyRead(static_cast<int>(std::min<qint64>(deadline.remainingTime(), 100)));
-        }
+    const std::size_t maxBytes = static_cast<std::size_t>(maxSeconds) * kChromaprintDecodeSampleRateHz
+        * sizeof(std::int16_t) + (1u << 20);
+    const native::ProcessResult proc = native::runSync(
+        spec,
+        std::chrono::milliseconds(kDecodeTimeoutMs),
+        {},
+        maxBytes,
+        cancelled);
+
+    if (proc.cancelled) {
+        return std::unexpected(std::string("Fingerprinting cancelled"));
     }
-    drainPipes();
-    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
-        const QString detail = compactProcessStderr(stderrBuf);
-        return std::unexpected(QStringLiteral("ffmpeg decode failed for %1%2")
-            .arg(path, detail.isEmpty() ? QString() : QStringLiteral(": ") + detail));
+    if (!proc.error.empty()) {
+        return std::unexpected("Failed to spawn ffmpeg for " + std::string(path) + ": " + proc.error);
+    }
+    if (proc.timedOut) {
+        return std::unexpected("ffmpeg timed out decoding " + std::string(path));
+    }
+    if (proc.termSignal != 0 || proc.exitCode != 0) {
+        const std::string detail = compactProcessStderr(proc.stderrData);
+        return std::unexpected("ffmpeg decode failed for " + std::string(path)
+            + (detail.empty() ? std::string() : ": " + detail));
     }
 
-    const std::size_t sampleCount = static_cast<std::size_t>(rawPcm.size()) / sizeof(std::int16_t);
+    const std::size_t sampleCount = proc.stdoutData.size() / sizeof(std::int16_t);
     if (sampleCount == 0) {
-        return std::unexpected(QStringLiteral("ffmpeg produced empty PCM for %1").arg(path));
+        return std::unexpected("ffmpeg produced empty PCM for " + std::string(path));
     }
     std::vector<std::int16_t> samples(sampleCount);
-    const auto *src = reinterpret_cast<const uchar *>(rawPcm.constData());
+    const auto *src = reinterpret_cast<const std::uint8_t *>(proc.stdoutData.data());
     for (std::size_t i = 0; i < sampleCount; ++i) {
-        samples[i] = static_cast<std::int16_t>(qFromLittleEndian<qint16>(src + i * sizeof(std::int16_t)));
+        samples[i] = readLittleEndian<std::int16_t>(src + i * sizeof(std::int16_t));
     }
 
     const std::uint64_t durationHint = knownDurationMs && *knownDurationMs > 0 ? *knownDurationMs : 0;
@@ -248,17 +253,19 @@ std::expected<ChromaprintResult, QString> decodeAndFingerprintFile(
 }
 
 std::optional<ChromaprintResult> readFromFeaturesStore(
-    const QString &featuresDbPath,
-    const QString &nativePath,
-    qint64 mtimeSeconds,
-    qint64 fileSize)
+    std::string_view featuresDbPath,
+    std::string_view nativePath,
+    std::int64_t mtimeSeconds,
+    std::int64_t fileSize)
 {
-    if (featuresDbPath.isEmpty() || nativePath.isEmpty() || fileSize <= 0 || !QFileInfo::exists(featuresDbPath)) {
+    std::error_code ec;
+    if (featuresDbPath.empty() || nativePath.empty() || fileSize <= 0
+        || !std::filesystem::exists(std::filesystem::path(featuresDbPath), ec)) {
         return std::nullopt;
     }
     sqlite3 *rawDb = nullptr;
-    const QByteArray encodedDb = QFile::encodeName(featuresDbPath);
-    if (sqlite3_open_v2(encodedDb.constData(), &rawDb,
+    const std::string dbPathStr(featuresDbPath);
+    if (sqlite3_open_v2(dbPathStr.c_str(), &rawDb,
             SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, nullptr) != SQLITE_OK) {
         if (rawDb != nullptr) {
             sqlite3_close(rawDb);
@@ -277,8 +284,7 @@ std::optional<ChromaprintResult> readFromFeaturesStore(
         return std::nullopt;
     }
     const std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> stmt(rawStmt, sqlite3_finalize);
-    const QByteArray pathUtf8 = nativePath.toUtf8();
-    sqlite3_bind_text(stmt.get(), 1, pathUtf8.constData(), static_cast<int>(pathUtf8.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt.get(), 1, nativePath.data(), static_cast<int>(nativePath.size()), SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt.get(), 2, mtimeSeconds);
     sqlite3_bind_int64(stmt.get(), 3, fileSize);
     if (sqlite3_step(stmt.get()) != SQLITE_ROW) {
@@ -304,16 +310,16 @@ std::optional<ChromaprintResult> readFromFeaturesStore(
     return result;
 }
 
-std::expected<QString, QString> encodeForAcoustId(
+std::expected<std::string, std::string> encodeForAcoustId(
     std::span<const std::uint8_t> raw,
     std::uint32_t algorithm)
 {
     const auto frames = unpackRawFingerprint(raw);
     if (frames.empty()) {
-        return std::unexpected(QStringLiteral("Invalid raw chromaprint fingerprint bytes"));
+        return std::unexpected(std::string("Invalid raw chromaprint fingerprint bytes"));
     }
     if (algorithm < 1 || algorithm > 5) {
-        return std::unexpected(QStringLiteral("Unsupported chromaprint algorithm: %1").arg(algorithm));
+        return std::unexpected("Unsupported chromaprint algorithm: " + std::to_string(algorithm));
     }
     const int cAlgorithm = static_cast<int>(algorithm) - 1;
     char *encoded = nullptr;
@@ -323,9 +329,9 @@ std::expected<QString, QString> encodeForAcoustId(
         if (encoded != nullptr) {
             chromaprint_dealloc(encoded);
         }
-        return std::unexpected(QStringLiteral("Failed to encode chromaprint fingerprint for AcoustID"));
+        return std::unexpected(std::string("Failed to encode chromaprint fingerprint for AcoustID"));
     }
-    const QString result = QString::fromLatin1(encoded, encodedSize);
+    std::string result(encoded, static_cast<std::size_t>(encodedSize));
     chromaprint_dealloc(encoded);
     return result;
 }
@@ -456,11 +462,11 @@ double StreamingChromaprint::capturedSeconds() const noexcept
     return static_cast<double>(m_impl->fedSamples) / static_cast<double>(m_impl->sampleRate);
 }
 
-std::expected<ChromaprintResult, QString> StreamingChromaprint::finish(std::uint64_t fullDurationMs)
+std::expected<ChromaprintResult, std::string> StreamingChromaprint::finish(std::uint64_t fullDurationMs)
 {
     if (!m_impl || !m_impl->ctx || m_impl->failed || m_impl->fedSamples == 0 || m_impl->sampleRate <= 0) {
         reset();
-        return std::unexpected(QStringLiteral("Streaming chromaprint is not active"));
+        return std::unexpected(std::string("Streaming chromaprint is not active"));
     }
     auto ctx = std::move(m_impl->ctx);
     const int rate = m_impl->sampleRate;
@@ -468,18 +474,18 @@ std::expected<ChromaprintResult, QString> StreamingChromaprint::finish(std::uint
     reset();
 
     if (!chromaprint_finish(ctx.get())) {
-        return std::unexpected(QStringLiteral("Failed to finalize streaming chromaprint"));
+        return std::unexpected(std::string("Failed to finalize streaming chromaprint"));
     }
     uint32_t *raw = nullptr;
     int size = 0;
     if (!chromaprint_get_raw_fingerprint(ctx.get(), &raw, &size) || raw == nullptr || size <= 0) {
         if (raw != nullptr) chromaprint_dealloc(raw);
-        return std::unexpected(QStringLiteral("Streaming chromaprint returned an empty fingerprint"));
+        return std::unexpected(std::string("Streaming chromaprint returned an empty fingerprint"));
     }
     const auto packed = packRawFingerprint(std::span<const std::uint32_t>(raw, static_cast<std::size_t>(size)));
     chromaprint_dealloc(raw);
     if (packed.size() > kMaxChromaprintBytes) {
-        return std::unexpected(QStringLiteral("Streaming chromaprint exceeds size limit"));
+        return std::unexpected(std::string("Streaming chromaprint exceeds size limit"));
     }
     const auto decodedDurationMs = static_cast<std::uint64_t>(
         std::llround(static_cast<double>(fed) * 1000.0 / static_cast<double>(rate)));

@@ -35,6 +35,7 @@ struct ProcessResult {
     int exitCode = -1;
     int termSignal = 0;
     bool timedOut = false;
+    bool cancelled = false;
     bool stdoutTruncated = false;
     bool stderrTruncated = false;
     std::string stdoutData;
@@ -43,7 +44,7 @@ struct ProcessResult {
 
     [[nodiscard]] bool ok() const noexcept
     {
-        return error.empty() && !timedOut && termSignal == 0 && exitCode == 0;
+        return error.empty() && !timedOut && !cancelled && termSignal == 0 && exitCode == 0;
     }
 };
 
@@ -54,7 +55,8 @@ struct ProcessResult {
     const ProcessSpec &spec,
     std::chrono::milliseconds timeout = std::chrono::milliseconds{0},
     std::string_view stdinData = {},
-    size_t maxOutputBytes = 16 * 1024 * 1024);
+    size_t maxOutputBytes = 16 * 1024 * 1024,
+    const std::function<bool()> &cancelled = {});
 
 // Asynchronous subprocess integrated with EventLoop.
 // Uses pidfd_open on Linux for instant exit notification (with timer fallback)

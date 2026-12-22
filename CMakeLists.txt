@@ -701,7 +701,7 @@ add_library(muzaiten_store_paths STATIC
     src/app/AppPaths.cpp src/app/StorePathChecks.cpp src/domain/CorePath.cpp)
 muzaiten_configure_library(muzaiten_store_paths)
 muzaiten_use_qt_pch(muzaiten_store_paths)
-target_link_libraries(muzaiten_store_paths PUBLIC Qt6::Core PRIVATE muzaiten_musicdata ${MUZAITEN_SQLITE_TARGET})
+target_link_libraries(muzaiten_store_paths PUBLIC Qt6::Core PRIVATE muzaiten_musicdata muzaiten_native ${MUZAITEN_SQLITE_TARGET})
 
 add_library(muzaiten_domain STATIC
     src/domain/CoreStore.cpp
@@ -748,7 +748,7 @@ add_library(muzaiten_domain STATIC
 muzaiten_configure_library(muzaiten_domain)
 muzaiten_use_qt_pch(muzaiten_domain)
 target_link_libraries(muzaiten_domain PUBLIC muzaiten_musicdata muzaiten_store_paths
-    PRIVATE muzaiten_core ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB PkgConfig::TAGLIB PkgConfig::FFMPEG)
+    PRIVATE muzaiten_core muzaiten_native ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB PkgConfig::TAGLIB PkgConfig::FFMPEG)
 
 function(muzaiten_require_headless target visited)
     if(target IN_LIST visited)
@@ -834,7 +834,7 @@ add_library(muzaiten_core STATIC ${MUZAITEN_CORE_SOURCES})
 set_target_properties(muzaiten_core PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_core)
 muzaiten_use_qt_pch(muzaiten_core)
-target_link_libraries(muzaiten_core PUBLIC muzaiten_helper_paths muzaiten_store_paths Qt6::Core ${MUZAITEN_ALLOCATOR_TARGET} PRIVATE PkgConfig::ZSTD)
+target_link_libraries(muzaiten_core PUBLIC muzaiten_helper_paths muzaiten_store_paths Qt6::Core ${MUZAITEN_ALLOCATOR_TARGET} PRIVATE muzaiten_native PkgConfig::ZSTD)
 if(MUZAITEN_ACTIVE_ALLOCATOR STREQUAL "mimalloc")
     target_compile_definitions(muzaiten_core PUBLIC MUZAITEN_HAVE_MIMALLOC=1)
 elseif(MUZAITEN_ACTIVE_ALLOCATOR STREQUAL "jemalloc")
@@ -882,14 +882,16 @@ muzaiten_use_qt_pch(muzaiten_features)
 target_link_libraries(muzaiten_features PUBLIC muzaiten_core muzaiten_native Qt6::Core PRIVATE muzaiten_sql)
 
 add_library(muzaiten_audio_fingerprint STATIC src/features/AudioFingerprint.cpp)
+set_target_properties(muzaiten_audio_fingerprint PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_library(muzaiten_audio_fingerprint)
-muzaiten_use_qt_pch(muzaiten_audio_fingerprint)
-target_link_libraries(muzaiten_audio_fingerprint PUBLIC Qt6::Core PRIVATE PkgConfig::Chromaprint ${MUZAITEN_SQLITE_TARGET})
+target_link_libraries(muzaiten_audio_fingerprint PRIVATE muzaiten_native PkgConfig::Chromaprint ${MUZAITEN_SQLITE_TARGET})
+muzaiten_require_qt_free(muzaiten_audio_fingerprint "")
 
 add_library(muzaiten_authority STATIC src/authority/AuthorityClient.cpp)
+set_target_properties(muzaiten_authority PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_library(muzaiten_authority)
-muzaiten_use_qt_pch(muzaiten_authority)
-target_link_libraries(muzaiten_authority PUBLIC muzaiten_domain muzaiten_audio_fingerprint Qt6::Core PRIVATE muzaiten_native muzaiten_version PkgConfig::GLIB)
+target_link_libraries(muzaiten_authority PUBLIC muzaiten_audio_fingerprint muzaiten_musicdata PRIVATE muzaiten_native muzaiten_version PkgConfig::GLIB)
+muzaiten_require_qt_free(muzaiten_authority "")
 
 add_library(muzaiten_reco STATIC ${MUZAITEN_RECO_SOURCES})
 muzaiten_configure_library(muzaiten_reco)
@@ -940,7 +942,7 @@ target_link_libraries(muzaiten_scanner PUBLIC
     muzaiten_core
     muzaiten_db
     Qt6::Core
-    PRIVATE PkgConfig::TAGLIB PkgConfig::GLIB muzaiten_domain muzaiten_musicdata
+    PRIVATE PkgConfig::TAGLIB PkgConfig::GLIB muzaiten_domain muzaiten_musicdata muzaiten_native
 )
 
 add_library(muzaiten_ipc STATIC ${MUZAITEN_IPC_SOURCES})

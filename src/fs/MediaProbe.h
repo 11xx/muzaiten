@@ -4,6 +4,7 @@
 
 #include <functional>
 #include <optional>
+#include <string_view>
 #include <sys/stat.h>
 
 // Storage-class probe shared by the library scanner and the analysis
@@ -19,8 +20,10 @@ enum class Class {
     Network,     // NFS/SMB/CIFS/FUSE-backed remote
 };
 
+Class classify(std::string_view path);
 Class classify(const QString &path);
 bool seekSensitive(Class value);
+std::string_view nameView(Class value);
 QString name(Class value);
 
 // Test seams that production code never installs. Allows unit tests to

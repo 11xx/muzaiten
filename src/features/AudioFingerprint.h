@@ -1,13 +1,13 @@
 #pragma once
 
-#include <QString>
-
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <functional>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace muzaiten::features {
@@ -39,30 +39,30 @@ struct AudioAlignment {
 std::vector<std::uint8_t> packRawFingerprint(std::span<const std::uint32_t> frames);
 std::vector<std::uint32_t> unpackRawFingerprint(std::span<const std::uint8_t> raw);
 
-std::expected<ChromaprintResult, QString> fingerprintFromInt16Pcm(
+std::expected<ChromaprintResult, std::string> fingerprintFromInt16Pcm(
     std::span<const std::int16_t> samples,
     int sampleRate,
     std::uint64_t fullDurationMs = 0,
     int maxSeconds = kDefaultMaxFingerprintSeconds);
 
-std::expected<ChromaprintResult, QString> fingerprintFromFloatPcm(
+std::expected<ChromaprintResult, std::string> fingerprintFromFloatPcm(
     std::span<const float> samples,
     int sampleRate,
     int maxSeconds = kDefaultMaxFingerprintSeconds);
 
-std::expected<ChromaprintResult, QString> decodeAndFingerprintFile(
-    const QString &path,
+std::expected<ChromaprintResult, std::string> decodeAndFingerprintFile(
+    std::string_view path,
     std::optional<std::uint64_t> knownDurationMs = std::nullopt,
     int maxSeconds = kDefaultMaxFingerprintSeconds,
     const std::function<bool()> &cancelled = {});
 
 std::optional<ChromaprintResult> readFromFeaturesStore(
-    const QString &featuresDbPath,
-    const QString &nativePath,
-    qint64 mtimeSeconds,
-    qint64 fileSize);
+    std::string_view featuresDbPath,
+    std::string_view nativePath,
+    std::int64_t mtimeSeconds,
+    std::int64_t fileSize);
 
-std::expected<QString, QString> encodeForAcoustId(
+std::expected<std::string, std::string> encodeForAcoustId(
     std::span<const std::uint8_t> raw,
     std::uint32_t algorithm = kChromaprintAlgorithm);
 
@@ -87,7 +87,7 @@ public:
     bool active() const noexcept;
     bool exhausted() const noexcept;
     double capturedSeconds() const noexcept;
-    std::expected<ChromaprintResult, QString> finish(std::uint64_t fullDurationMs = 0);
+    std::expected<ChromaprintResult, std::string> finish(std::uint64_t fullDurationMs = 0);
 
 private:
     struct Impl;

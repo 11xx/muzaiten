@@ -1,8 +1,6 @@
 #pragma once
 
-#include "domain/DomainCommands.h"
-
-#include <QString>
+#include "domain/AuthorityTypes.h"
 
 #include <chrono>
 #include <cstdint>
@@ -10,14 +8,15 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace muzaiten::authority {
 
 struct MusicBrainzConfig {
-    QString baseUrl = QStringLiteral("https://musicbrainz.org/ws/2");
-    QString userAgent;
-    QString cacheDir;
+    std::string baseUrl = "https://musicbrainz.org/ws/2";
+    std::string userAgent;
+    std::string cacheDir;
     int minIntervalMs = 1100;
     int timeoutMs = 15000;
     int maxRetries = 3;
@@ -31,13 +30,13 @@ struct MusicBrainzResolution {
     bool fromCache = false;
     int httpStatus = 0;
     int retries = 0;
-    QString detail;
+    std::string detail;
 };
 
 struct AcoustIdConfig {
-    QString baseUrl = QStringLiteral("https://api.acoustid.org/v2/lookup");
-    QString apiKey;
-    QString userAgent;
+    std::string baseUrl = "https://api.acoustid.org/v2/lookup";
+    std::string apiKey;
+    std::string userAgent;
     int minIntervalMs = 350;
     int timeoutMs = 15000;
     double minScore = 0.85;
@@ -59,7 +58,7 @@ public:
         std::string_view canonicalOrUuid,
         const MusicBrainzConfig &config);
 
-    std::expected<AcoustIdLookupResult, QString> lookupAcoustId(
+    std::expected<AcoustIdLookupResult, std::string> lookupAcoustId(
         std::span<const std::uint8_t> rawFingerprint,
         std::uint64_t durationMs,
         std::uint32_t algorithm,

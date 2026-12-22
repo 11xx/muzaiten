@@ -3,11 +3,17 @@
 #include "native/Crypto.h"
 
 #include <cerrno>
+#include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <limits.h>
+#include <utility>
 
 #include <fcntl.h>
 #include <pwd.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -342,6 +348,370 @@ std::filesystem::path xdgStateHome()
 std::filesystem::path xdgRuntimeDir()
 {
     return resolveXdgDir("XDG_RUNTIME_DIR", nullptr);
+}
+
+namespace {
+
+constexpr bool isUnreservedByte(unsigned char c) noexcept
+{
+    return (c >= 'A' && c <= 'Z')
+        || (c >= 'a' && c <= 'z')
+        || (c >= '0' && c <= '9')
+        || c == '-' || c == '.' || c == '_' || c == '~';
+}
+
+constexpr bool isFileUrlPathSafeByte(unsigned char c) noexcept
+{
+    if (isUnreservedByte(c)) {
+        return true;
+    }
+    switch (c) {
+    case '/':
+    case ':':
+    case '@':
+    case '!':
+    case '$':
+    case '&':
+    case '\'':
+    case '(':
+    case ')':
+    case '*':
+    case '+':
+    case ',':
+    case ';':
+    case '=':
+        return true;
+    default:
+        return false;
+    }
+}
+
+void appendPercentEncoded(std::string &out, unsigned char byte)
+{
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    out.push_back('%');
+    out.push_back(kHex[(byte >> 4u) & 0x0Fu]);
+    out.push_back(kHex[byte & 0x0Fu]);
+}
+
+int hexNibble(char c) noexcept
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+std::string currentHostName()
+{
+    char buf[256]{};
+    if (::gethostname(buf, sizeof(buf) - 1) == 0) {
+        buf[sizeof(buf) - 1] = '\0';
+        return std::string(buf);
+    }
+    return {};
+}
+
+std::string currentAppName()
+{
+    char exe[PATH_MAX]{};
+    const ssize_t n = ::readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n > 0) {
+        exe[n] = '\0';
+        const char *slash = std::strrchr(exe, '/');
+        return slash != nullptr ? std::string(slash + 1) : std::string(exe);
+    }
+    return "muzaiten";
+}
+
+bool sameFileNode(const std::filesystem::path &path, const struct stat &expected) noexcept
+{
+    struct stat current{};
+    return ::lstat(path.c_str(), &current) == 0
+        && current.st_dev == expected.st_dev
+        && current.st_ino == expected.st_ino;
+}
+
+} // namespace
+
+std::string percentEncodePath(std::string_view path)
+{
+    std::string out;
+    out.reserve(path.size());
+    for (const char ch : path) {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (isUnreservedByte(byte) || byte == '/') {
+            out.push_back(ch);
+        } else {
+            appendPercentEncoded(out, byte);
+        }
+    }
+    return out;
+}
+
+std::string urlEncodeComponent(std::string_view value)
+{
+    std::string out;
+    out.reserve(value.size());
+    for (const char ch : value) {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (isUnreservedByte(byte)) {
+            out.push_back(ch);
+        } else {
+            appendPercentEncoded(out, byte);
+        }
+    }
+    return out;
+}
+
+std::string fileUrlFromLocalPath(std::string_view nativePath)
+{
+    std::string out;
+    out.reserve(nativePath.size() + 16);
+    if (!nativePath.empty() && nativePath.front() == '/') {
+        out.append("file://");
+    } else {
+        out.append("file:");
+    }
+    for (const char ch : nativePath) {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (isFileUrlPathSafeByte(byte)) {
+            out.push_back(ch);
+        } else {
+            appendPercentEncoded(out, byte);
+        }
+    }
+    return out;
+}
+
+std::optional<std::string> localPathFromFileUrl(std::string_view url)
+{
+    // Strict RFC 8089 local file URL with empty host: "file:///..."
+    if (url.size() < 8) {
+        return std::nullopt;
+    }
+    const auto lowerChar = [](char c) noexcept -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    if (lowerChar(url[0]) != 'f' || lowerChar(url[1]) != 'i'
+        || lowerChar(url[2]) != 'l' || lowerChar(url[3]) != 'e'
+        || url[4] != ':' || url[5] != '/' || url[6] != '/' || url[7] != '/') {
+        return std::nullopt;
+    }
+
+    const std::string_view encodedPath = url.substr(7); // starts with '/'
+    std::string decoded;
+    decoded.reserve(encodedPath.size());
+    for (size_t i = 0; i < encodedPath.size(); ++i) {
+        const char ch = encodedPath[i];
+        const auto byte = static_cast<unsigned char>(ch);
+        if (ch == '?' || ch == '#') {
+            return std::nullopt;
+        }
+        if (ch == '%') {
+            if (i + 2 >= encodedPath.size()) {
+                return std::nullopt;
+            }
+            const int hi = hexNibble(encodedPath[i + 1]);
+            const int lo = hexNibble(encodedPath[i + 2]);
+            if (hi < 0 || lo < 0) {
+                return std::nullopt;
+            }
+            const auto value = static_cast<unsigned char>((hi << 4) | lo);
+            if (value == 0) {
+                return std::nullopt;
+            }
+            decoded.push_back(static_cast<char>(value));
+            i += 2;
+            continue;
+        }
+        // Reject characters disallowed unencoded in strict URL mode.
+        if (byte <= 0x20 || byte >= 0x7F
+            || ch == '<' || ch == '>' || ch == '"' || ch == '{' || ch == '}'
+            || ch == '|' || ch == '\\' || ch == '^' || ch == '`'
+            || ch == '[' || ch == ']') {
+            return std::nullopt;
+        }
+        decoded.push_back(ch);
+    }
+    if (decoded.empty()) {
+        return std::nullopt;
+    }
+    return decoded;
+}
+
+// ---------------------------------------------------------------------------
+// LockFile
+// ---------------------------------------------------------------------------
+
+LockFile::LockFile(std::filesystem::path path)
+    : path_(std::move(path))
+{
+}
+
+LockFile::~LockFile()
+{
+    unlock();
+}
+
+LockFile::LockFile(LockFile &&other) noexcept
+    : path_(std::move(other.path_))
+    , fd_(std::exchange(other.fd_, -1))
+    , dev_(std::exchange(other.dev_, 0))
+    , ino_(std::exchange(other.ino_, 0))
+    , staleLockTimeMs_(other.staleLockTimeMs_)
+{
+}
+
+LockFile &LockFile::operator=(LockFile &&other) noexcept
+{
+    if (this != &other) {
+        unlock();
+        path_ = std::move(other.path_);
+        fd_ = std::exchange(other.fd_, -1);
+        dev_ = std::exchange(other.dev_, 0);
+        ino_ = std::exchange(other.ino_, 0);
+        staleLockTimeMs_ = other.staleLockTimeMs_;
+    }
+    return *this;
+}
+
+bool LockFile::tryRemoveStaleLock()
+{
+    const int fd = ::open(path_.c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st{};
+    bool removed = false;
+    if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == ::geteuid() && st.st_nlink == 1) {
+        char record[1024]{};
+        const ssize_t n = ::read(fd, record, sizeof(record) - 1);
+        bool stale = false;
+        if (n > 0) {
+            long ownerPid = 0;
+            char ownerHost[256]{};
+            if (std::sscanf(record, "%ld\n%*[^\n]\n%255[^\n]", &ownerPid, ownerHost) == 2 && ownerPid > 0) {
+                const std::string localHost = currentHostName();
+                if (!localHost.empty() && localHost == ownerHost) {
+                    if (::kill(static_cast<pid_t>(ownerPid), 0) != 0 && errno == ESRCH) {
+                        stale = true;
+                    }
+                }
+            }
+        }
+        if (!stale && staleLockTimeMs_ > 0) {
+            const double ageSec = std::difftime(std::time(nullptr), st.st_mtime);
+            if (ageSec * 1000.0 > static_cast<double>(staleLockTimeMs_)) {
+                stale = true;
+            }
+        }
+        if (stale && ::flock(fd, LOCK_EX | LOCK_NB) == 0 && sameFileNode(path_, st) && ::unlink(path_.c_str()) == 0) {
+            removed = true;
+        }
+    }
+    ::close(fd);
+    return removed;
+}
+
+bool LockFile::tryLock()
+{
+    if (fd_ >= 0 || path_.empty()) {
+        return fd_ >= 0;
+    }
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const int fd = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            if (errno == EEXIST && attempt == 0 && tryRemoveStaleLock()) {
+                continue;
+            }
+            return false;
+        }
+        if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            ::close(fd);
+            return false;
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0) {
+            ::close(fd);
+            return false;
+        }
+        const std::string host = currentHostName();
+        const std::string app = currentAppName();
+        const std::string payload = std::to_string(static_cast<long>(::getpid()))
+            + "\n" + app + "\n" + host + "\n";
+        if (!writeAllFd(fd, std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t *>(payload.data()), payload.size()))) {
+            if (sameFileNode(path_, st)) {
+                (void)::unlink(path_.c_str());
+            }
+            ::close(fd);
+            return false;
+        }
+        fd_ = fd;
+        dev_ = st.st_dev;
+        ino_ = st.st_ino;
+        return true;
+    }
+    return false;
+}
+
+void LockFile::unlock() noexcept
+{
+    if (fd_ < 0) {
+        return;
+    }
+    struct stat expected{};
+    expected.st_dev = dev_;
+    expected.st_ino = ino_;
+    if (sameFileNode(path_, expected)) {
+        (void)::unlink(path_.c_str());
+    }
+    ::close(fd_);
+    fd_ = -1;
+    dev_ = 0;
+    ino_ = 0;
+}
+
+// ---------------------------------------------------------------------------
+// ScopedTempDir
+// ---------------------------------------------------------------------------
+
+ScopedTempDir::~ScopedTempDir()
+{
+    if (!path_.empty()) {
+        std::error_code ec;
+        std::filesystem::remove_all(path_, ec);
+    }
+}
+
+ScopedTempDir::ScopedTempDir(ScopedTempDir &&other) noexcept
+    : path_(std::exchange(other.path_, {}))
+{
+}
+
+ScopedTempDir &ScopedTempDir::operator=(ScopedTempDir &&other) noexcept
+{
+    if (this != &other) {
+        if (!path_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path_, ec);
+        }
+        path_ = std::exchange(other.path_, {});
+    }
+    return *this;
+}
+
+std::optional<ScopedTempDir> ScopedTempDir::create(
+    const std::filesystem::path &parentDir,
+    std::string_view prefix)
+{
+    std::filesystem::path tmpl = parentDir / (std::string(prefix) + "XXXXXX");
+    std::string buf = tmpl.string();
+    if (::mkdtemp(buf.data()) == nullptr) {
+        return std::nullopt;
+    }
+    return ScopedTempDir(std::filesystem::path(buf));
 }
 
 } // namespace muzaiten::native

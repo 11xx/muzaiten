@@ -11,6 +11,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QEventLoop>
+#include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -109,12 +110,12 @@ int runResolve(QStringList arguments, bool json)
             if (i + 1 >= arguments.size()) {
                 return printError(QStringLiteral("--base-url requires a URL"), json);
             }
-            config.baseUrl = arguments[++i];
+            config.baseUrl = arguments[++i].toStdString();
         } else if (arg == QLatin1String("--cache-dir")) {
             if (i + 1 >= arguments.size()) {
                 return printError(QStringLiteral("--cache-dir requires a directory path"), json);
             }
-            config.cacheDir = arguments[++i];
+            config.cacheDir = QFile::encodeName(arguments[++i]).toStdString();
         } else if (arg == QLatin1String("--min-interval-ms")) {
             if (i + 1 >= arguments.size()) {
                 return printError(QStringLiteral("--min-interval-ms requires a non-negative integer"), json);
@@ -150,8 +151,9 @@ int runResolve(QStringList arguments, bool json)
         return printError(QStringLiteral("Select an isolated Core library to resolve authority records"), json);
     }
 
-    if (config.cacheDir.isEmpty()) {
-        config.cacheDir = QDir(AppPaths::cacheDir(generation.profile(), true)).filePath(QStringLiteral("authority"));
+    if (config.cacheDir.empty()) {
+        config.cacheDir = QFile::encodeName(
+            QDir(AppPaths::cacheDir(generation.profile(), true)).filePath(QStringLiteral("authority"))).toStdString();
     }
 
     std::vector<std::string> targets = explicitKeys;
@@ -377,7 +379,7 @@ int runLookupAcoustId(QStringList arguments, bool json)
     bool pending = false;
     unsigned limit = 100;
     AcoustIdConfig config;
-    config.apiKey = QString::fromUtf8(qgetenv("MUZAITEN_ACOUSTID_API_KEY")).trimmed();
+    config.apiKey = QString::fromUtf8(qgetenv("MUZAITEN_ACOUSTID_API_KEY")).trimmed().toStdString();
 
     for (qsizetype i = 0; i < arguments.size(); ++i) {
         const QString &arg = arguments[i];
@@ -392,12 +394,12 @@ int runLookupAcoustId(QStringList arguments, bool json)
             if (i + 1 >= arguments.size()) {
                 return printError(QStringLiteral("--api-key requires an AcoustID client key"), json);
             }
-            config.apiKey = arguments[++i].trimmed();
+            config.apiKey = arguments[++i].trimmed().toStdString();
         } else if (arg == QLatin1String("--base-url")) {
             if (i + 1 >= arguments.size()) {
                 return printError(QStringLiteral("--base-url requires a URL"), json);
             }
-            config.baseUrl = arguments[++i];
+            config.baseUrl = arguments[++i].toStdString();
         } else if (arg == QLatin1String("--min-interval-ms")) {
             if (i + 1 >= arguments.size()) {
                 return printError(QStringLiteral("--min-interval-ms requires a non-negative integer"), json);
@@ -423,7 +425,7 @@ int runLookupAcoustId(QStringList arguments, bool json)
         }
     }
 
-    if (config.apiKey.isEmpty()) {
+    if (config.apiKey.empty()) {
         return printError(
             QStringLiteral("AcoustID lookup is opt-in and requires --api-key or MUZAITEN_ACOUSTID_API_KEY"), json);
     }
@@ -471,7 +473,7 @@ int runLookupAcoustId(QStringList arguments, bool json)
             itemArray.append(QJsonObject{
                 {QStringLiteral("file"), QString::fromStdString(entry.fileId)},
                 {QStringLiteral("status"), QStringLiteral("failed")},
-                {QStringLiteral("error"), looked.error()},
+                {QStringLiteral("error"), QString::fromStdString(looked.error())},
             });
             continue;
         }

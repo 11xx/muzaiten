@@ -9,15 +9,15 @@
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
+#include "native/Json.h"
 
-#include <QDateTime>
 #include <QJsonArray>
-#include <QJsonDocument>
 #include <QJsonObject>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <limits>
 #include <map>
@@ -2873,206 +2873,227 @@ void dedupInvalidation(CoreInvalidation &inv)
     inv.holdings.erase(std::ranges::unique(inv.holdings).begin(), inv.holdings.end());
 }
 
-QJsonArray toJsonArray(const std::vector<std::string> &values)
+native::Json toNativeJson(const ExtensionConversionReport &report)
 {
-    QJsonArray arr;
-    for (const auto &v : values) arr.append(QString::fromStdString(v));
-    return arr;
+    native::Json manifestsArr = native::Json::array();
+    for (const auto &m : report.manifestsLoaded) {
+        manifestsArr.push_back(native::Json{
+            {"id", m.id},
+            {"services", m.services},
+        });
+    }
+
+    const auto &c = report.counts;
+    native::Json countsObj{
+        {"recordings_preserved", static_cast<std::int64_t>(c.recordingsPreserved)},
+        {"recordings_merged_same_as", static_cast<std::int64_t>(c.recordingsMergedSameAs)},
+        {"observation_pair_conflict", static_cast<std::int64_t>(c.observationPairConflict)},
+        {"collision_groups_resolved", static_cast<std::int64_t>(c.collisionGroupsResolved)},
+        {"extension_owner_rows_promoted", static_cast<std::int64_t>(c.extensionOwnerRowsPromoted)},
+        {"unproved_account_rows", static_cast<std::int64_t>(c.unprovedAccountRows)},
+        {"listings_kept_public", static_cast<std::int64_t>(c.listingsKeptPublic)},
+        {"listings_minted_public", static_cast<std::int64_t>(c.listingsMintedPublic)},
+        {"listings_linked_same_as", static_cast<std::int64_t>(c.listingsLinkedSameAs)},
+        {"mahaf_account_listings_linked", static_cast<std::int64_t>(c.mahafAccountListingsLinked)},
+        {"releases_remapped", static_cast<std::int64_t>(c.releasesRemapped)},
+        {"releases_quarantined_olak", static_cast<std::int64_t>(c.releasesQuarantinedOlak)},
+        {"artists_remapped_public", static_cast<std::int64_t>(c.artistsRemappedPublic)},
+        {"artists_retired_fabricated", static_cast<std::int64_t>(c.artistsRetiredFabricated)},
+        {"artists_minted_local_credit", static_cast<std::int64_t>(c.artistsMintedLocalCredit)},
+        {"catalogue_metadata_emitted", static_cast<std::int64_t>(c.catalogueMetadataEmitted)},
+        {"listing_of_links_emitted", static_cast<std::int64_t>(c.listingOfLinksEmitted)},
+        {"identified_by_links_emitted", static_cast<std::int64_t>(c.identifiedByLinksEmitted)},
+        {"chromaprints_copied", static_cast<std::int64_t>(c.chromaprintsCopied)},
+        {"legacy_private_metadata_retained", static_cast<std::int64_t>(c.legacyPrivateMetadataRetained)},
+        {"legacy_private_images_flagged", static_cast<std::int64_t>(c.legacyPrivateImagesFlagged)},
+        {"queue_uris_checked_unchanged", static_cast<std::int64_t>(c.queueUrisCheckedUnchanged)},
+        {"playlist_occurrences_routable", static_cast<std::int64_t>(c.playlistOccurrencesRoutable)},
+        {"skipped_unmapped", static_cast<std::int64_t>(c.skippedUnmapped)},
+        {"skipped_invalid_key", static_cast<std::int64_t>(c.skippedInvalidKey)},
+        {"anomalies", static_cast<std::int64_t>(c.anomalies)},
+    };
+
+    native::Json mergedArr = native::Json::array();
+    for (const auto &m : report.mergedRecordings) {
+        mergedArr.push_back(native::Json{
+            {"kept", m.kept},
+            {"aliased", m.aliased},
+            {"key", m.key},
+        });
+    }
+    native::Json conflictsArr = native::Json::array();
+    for (const auto &pc : report.pairConflicts) {
+        conflictsArr.push_back(native::Json{
+            {"key", pc.key},
+            {"kept", pc.kept},
+            {"conflicting", pc.conflicting},
+            {"annotations", pc.annotations},
+        });
+    }
+    native::Json collisionsArr = native::Json::array();
+    for (const auto &rc : report.resolvedCollisions) {
+        native::Json assignsArr = native::Json::array();
+        for (const auto &sa : rc.sourceAssignments) {
+            native::Json entry{
+                {"public_id", sa.publicId},
+            };
+            if (sa.subjectKind.has_value()) {
+                entry["subject_kind"] = static_cast<std::int64_t>(*sa.subjectKind);
+            }
+            assignsArr.push_back(std::move(entry));
+        }
+        collisionsArr.push_back(native::Json{
+            {"extension", rc.extension},
+            {"account", rc.account},
+            {"service", rc.service},
+            {"item", rc.item},
+            {"opaque_key", rc.opaqueKey},
+            {"record_kind", rc.recordKind},
+            {"winner", rc.winner},
+            {"retired_ids", rc.retiredIds},
+            {"source_assignments", std::move(assignsArr)},
+        });
+    }
+    native::Json retiredV29Arr = native::Json::array();
+    for (const auto &r : report.retiredV29Mappings) {
+        retiredV29Arr.push_back(native::Json{
+            {"extension", r.extension},
+            {"account", r.account},
+            {"service", r.service},
+            {"item", r.item},
+            {"opaque_key", r.opaqueKey},
+            {"subject_kind", static_cast<std::int64_t>(r.subjectKind)},
+            {"record_kind", r.recordKind},
+            {"public_id", r.publicId},
+        });
+    }
+    native::Json retiredCoordsArr = native::Json::array();
+    for (const auto &r : report.retiredCoordMappings) {
+        retiredCoordsArr.push_back(native::Json{
+            {"scope", r.scope},
+            {"extension", r.extension},
+            {"account", r.account},
+            {"service", r.service},
+            {"item", r.item},
+            {"opaque_key", r.opaqueKey},
+            {"record_kind", r.recordKind},
+            {"public_id", r.publicId},
+        });
+    }
+    native::Json quarantinedArr = native::Json::array();
+    for (const auto &qr : report.quarantinedReleases) {
+        quarantinedArr.push_back(native::Json{
+            {"id", qr.id},
+            {"extension", qr.extension},
+            {"account", qr.account},
+            {"opaque_key", qr.opaqueKey},
+            {"reason", qr.reason},
+        });
+    }
+    native::Json retiredArtistsArr = native::Json::array();
+    for (const auto &ra : report.retiredArtistLookups) {
+        retiredArtistsArr.push_back(native::Json{
+            {"extension", ra.extension},
+            {"account", ra.account},
+            {"service", ra.service},
+            {"item", ra.item},
+            {"opaque_key", ra.opaqueKey},
+            {"artist_id", ra.artistId},
+            {"reason", ra.reason},
+        });
+    }
+    native::Json unprovedArr = native::Json::array();
+    for (const auto &ur : report.unprovedRows) {
+        unprovedArr.push_back(native::Json{
+            {"id", ur.id},
+            {"extension", ur.extension},
+            {"account", ur.account},
+            {"service", ur.service},
+            {"item", ur.item},
+            {"opaque_key", ur.opaqueKey},
+            {"record_kind", ur.recordKind},
+            {"reason", ur.reason},
+        });
+    }
+    native::Json skippedArr = native::Json::array();
+    for (const auto &sk : report.skipped) {
+        skippedArr.push_back(native::Json{
+            {"extension", sk.extension},
+            {"service", sk.service},
+            {"item", sk.item},
+            {"opaque_key", sk.opaqueKey},
+            {"record_kind", sk.recordKind},
+            {"reason", sk.reason},
+        });
+    }
+    native::Json anomaliesArr = native::Json::array();
+    for (const auto &an : report.anomalies) {
+        anomaliesArr.push_back(native::Json{
+            {"code", an.code},
+            {"detail", an.detail},
+            {"ids", an.ids},
+        });
+    }
+
+    return native::Json{
+        {"ok", true},
+        {"schema", report.schema},
+        {"mode", report.mode},
+        {"core_path", report.corePath},
+        {"schema_version", report.schemaVersion},
+        {"frontier_before", static_cast<std::int64_t>(report.frontierBefore)},
+        {"frontier_after", static_cast<std::int64_t>(report.frontierAfter)},
+        {"plan_digest", report.planDigest},
+        {"planned_actions", static_cast<std::int64_t>(report.plannedActions)},
+        {"already_converted", report.alreadyConverted},
+        {"changed", report.changed},
+        {"replayed", report.replayed},
+        {"live_instance_detected", report.liveInstanceDetected},
+        {"report_truncated", report.reportTruncated},
+        {"applied_sentinels", report.appliedSentinels},
+        {"manifests_loaded", std::move(manifestsArr)},
+        {"counts", std::move(countsObj)},
+        {"merged_recordings", std::move(mergedArr)},
+        {"pair_conflicts", std::move(conflictsArr)},
+        {"resolved_collisions", std::move(collisionsArr)},
+        {"retired_v29_mappings", std::move(retiredV29Arr)},
+        {"retired_coord_mappings", std::move(retiredCoordsArr)},
+        {"quarantined_releases", std::move(quarantinedArr)},
+        {"retired_artist_lookups", std::move(retiredArtistsArr)},
+        {"unproved_rows", std::move(unprovedArr)},
+        {"skipped", std::move(skippedArr)},
+        {"anomalies", std::move(anomaliesArr)},
+    };
+}
+
+QJsonValue nativeToQJsonValue(const native::Json &val)
+{
+    if (val.is_null()) return QJsonValue::Null;
+    if (val.is_boolean()) return QJsonValue(val.get<bool>());
+    if (val.is_number_integer()) return QJsonValue(static_cast<qint64>(val.get<std::int64_t>()));
+    if (val.is_number_unsigned()) return QJsonValue(static_cast<qint64>(val.get<std::uint64_t>()));
+    if (val.is_number_float()) return QJsonValue(val.get<double>());
+    if (val.is_string()) return QJsonValue(QString::fromStdString(val.get<std::string>()));
+    if (val.is_array()) {
+        QJsonArray arr;
+        for (const auto &el : val) arr.append(nativeToQJsonValue(el));
+        return arr;
+    }
+    if (val.is_object()) {
+        QJsonObject obj;
+        for (auto it = val.begin(); it != val.end(); ++it) {
+            obj.insert(QString::fromStdString(it.key()), nativeToQJsonValue(it.value()));
+        }
+        return obj;
+    }
+    return QJsonValue::Null;
 }
 
 } // namespace
 
 QJsonObject extensionConversionReportJson(const ExtensionConversionReport &report)
 {
-    QJsonArray manifestsArr;
-    for (const auto &m : report.manifestsLoaded) {
-        manifestsArr.append(QJsonObject{
-            {QStringLiteral("id"), QString::fromStdString(m.id)},
-            {QStringLiteral("services"), toJsonArray(m.services)},
-        });
-    }
-
-    const auto &c = report.counts;
-    const QJsonObject countsObj{
-        {QStringLiteral("recordings_preserved"), static_cast<qint64>(c.recordingsPreserved)},
-        {QStringLiteral("recordings_merged_same_as"), static_cast<qint64>(c.recordingsMergedSameAs)},
-        {QStringLiteral("observation_pair_conflict"), static_cast<qint64>(c.observationPairConflict)},
-        {QStringLiteral("collision_groups_resolved"), static_cast<qint64>(c.collisionGroupsResolved)},
-        {QStringLiteral("extension_owner_rows_promoted"), static_cast<qint64>(c.extensionOwnerRowsPromoted)},
-        {QStringLiteral("unproved_account_rows"), static_cast<qint64>(c.unprovedAccountRows)},
-        {QStringLiteral("listings_kept_public"), static_cast<qint64>(c.listingsKeptPublic)},
-        {QStringLiteral("listings_minted_public"), static_cast<qint64>(c.listingsMintedPublic)},
-        {QStringLiteral("listings_linked_same_as"), static_cast<qint64>(c.listingsLinkedSameAs)},
-        {QStringLiteral("mahaf_account_listings_linked"), static_cast<qint64>(c.mahafAccountListingsLinked)},
-        {QStringLiteral("releases_remapped"), static_cast<qint64>(c.releasesRemapped)},
-        {QStringLiteral("releases_quarantined_olak"), static_cast<qint64>(c.releasesQuarantinedOlak)},
-        {QStringLiteral("artists_remapped_public"), static_cast<qint64>(c.artistsRemappedPublic)},
-        {QStringLiteral("artists_retired_fabricated"), static_cast<qint64>(c.artistsRetiredFabricated)},
-        {QStringLiteral("artists_minted_local_credit"), static_cast<qint64>(c.artistsMintedLocalCredit)},
-        {QStringLiteral("catalogue_metadata_emitted"), static_cast<qint64>(c.catalogueMetadataEmitted)},
-        {QStringLiteral("listing_of_links_emitted"), static_cast<qint64>(c.listingOfLinksEmitted)},
-        {QStringLiteral("identified_by_links_emitted"), static_cast<qint64>(c.identifiedByLinksEmitted)},
-        {QStringLiteral("chromaprints_copied"), static_cast<qint64>(c.chromaprintsCopied)},
-        {QStringLiteral("legacy_private_metadata_retained"), static_cast<qint64>(c.legacyPrivateMetadataRetained)},
-        {QStringLiteral("legacy_private_images_flagged"), static_cast<qint64>(c.legacyPrivateImagesFlagged)},
-        {QStringLiteral("queue_uris_checked_unchanged"), static_cast<qint64>(c.queueUrisCheckedUnchanged)},
-        {QStringLiteral("playlist_occurrences_routable"), static_cast<qint64>(c.playlistOccurrencesRoutable)},
-        {QStringLiteral("skipped_unmapped"), static_cast<qint64>(c.skippedUnmapped)},
-        {QStringLiteral("skipped_invalid_key"), static_cast<qint64>(c.skippedInvalidKey)},
-        {QStringLiteral("anomalies"), static_cast<qint64>(c.anomalies)},
-    };
-
-    QJsonArray mergedArr;
-    for (const auto &m : report.mergedRecordings) {
-        mergedArr.append(QJsonObject{
-            {QStringLiteral("kept"), QString::fromStdString(m.kept)},
-            {QStringLiteral("aliased"), QString::fromStdString(m.aliased)},
-            {QStringLiteral("key"), QString::fromStdString(m.key)},
-        });
-    }
-    QJsonArray conflictsArr;
-    for (const auto &pc : report.pairConflicts) {
-        conflictsArr.append(QJsonObject{
-            {QStringLiteral("key"), QString::fromStdString(pc.key)},
-            {QStringLiteral("kept"), QString::fromStdString(pc.kept)},
-            {QStringLiteral("conflicting"), toJsonArray(pc.conflicting)},
-            {QStringLiteral("annotations"), toJsonArray(pc.annotations)},
-        });
-    }
-    QJsonArray collisionsArr;
-    for (const auto &rc : report.resolvedCollisions) {
-        QJsonArray assignsArr;
-        for (const auto &sa : rc.sourceAssignments) {
-            QJsonObject entry{
-                {QStringLiteral("public_id"), QString::fromStdString(sa.publicId)},
-            };
-            if (sa.subjectKind.has_value()) {
-                entry.insert(QStringLiteral("subject_kind"), static_cast<qint64>(*sa.subjectKind));
-            }
-            assignsArr.append(std::move(entry));
-        }
-        collisionsArr.append(QJsonObject{
-            {QStringLiteral("extension"), QString::fromStdString(rc.extension)},
-            {QStringLiteral("account"), QString::fromStdString(rc.account)},
-            {QStringLiteral("service"), QString::fromStdString(rc.service)},
-            {QStringLiteral("item"), QString::fromStdString(rc.item)},
-            {QStringLiteral("opaque_key"), QString::fromStdString(rc.opaqueKey)},
-            {QStringLiteral("record_kind"), QString::fromStdString(rc.recordKind)},
-            {QStringLiteral("winner"), QString::fromStdString(rc.winner)},
-            {QStringLiteral("retired_ids"), toJsonArray(rc.retiredIds)},
-            {QStringLiteral("source_assignments"), assignsArr},
-        });
-    }
-    QJsonArray retiredV29Arr;
-    for (const auto &r : report.retiredV29Mappings) {
-        retiredV29Arr.append(QJsonObject{
-            {QStringLiteral("extension"), QString::fromStdString(r.extension)},
-            {QStringLiteral("account"), QString::fromStdString(r.account)},
-            {QStringLiteral("service"), QString::fromStdString(r.service)},
-            {QStringLiteral("item"), QString::fromStdString(r.item)},
-            {QStringLiteral("opaque_key"), QString::fromStdString(r.opaqueKey)},
-            {QStringLiteral("subject_kind"), static_cast<qint64>(r.subjectKind)},
-            {QStringLiteral("record_kind"), QString::fromStdString(r.recordKind)},
-            {QStringLiteral("public_id"), QString::fromStdString(r.publicId)},
-        });
-    }
-    QJsonArray retiredCoordsArr;
-    for (const auto &r : report.retiredCoordMappings) {
-        retiredCoordsArr.append(QJsonObject{
-            {QStringLiteral("scope"), r.scope},
-            {QStringLiteral("extension"), QString::fromStdString(r.extension)},
-            {QStringLiteral("account"), QString::fromStdString(r.account)},
-            {QStringLiteral("service"), QString::fromStdString(r.service)},
-            {QStringLiteral("item"), QString::fromStdString(r.item)},
-            {QStringLiteral("opaque_key"), QString::fromStdString(r.opaqueKey)},
-            {QStringLiteral("record_kind"), QString::fromStdString(r.recordKind)},
-            {QStringLiteral("public_id"), QString::fromStdString(r.publicId)},
-        });
-    }
-    QJsonArray quarantinedArr;
-    for (const auto &qr : report.quarantinedReleases) {
-        quarantinedArr.append(QJsonObject{
-            {QStringLiteral("id"), QString::fromStdString(qr.id)},
-            {QStringLiteral("extension"), QString::fromStdString(qr.extension)},
-            {QStringLiteral("account"), QString::fromStdString(qr.account)},
-            {QStringLiteral("opaque_key"), QString::fromStdString(qr.opaqueKey)},
-            {QStringLiteral("reason"), QString::fromStdString(qr.reason)},
-        });
-    }
-    QJsonArray retiredArtistsArr;
-    for (const auto &ra : report.retiredArtistLookups) {
-        retiredArtistsArr.append(QJsonObject{
-            {QStringLiteral("extension"), QString::fromStdString(ra.extension)},
-            {QStringLiteral("account"), QString::fromStdString(ra.account)},
-            {QStringLiteral("service"), QString::fromStdString(ra.service)},
-            {QStringLiteral("item"), QString::fromStdString(ra.item)},
-            {QStringLiteral("opaque_key"), QString::fromStdString(ra.opaqueKey)},
-            {QStringLiteral("artist_id"), QString::fromStdString(ra.artistId)},
-            {QStringLiteral("reason"), QString::fromStdString(ra.reason)},
-        });
-    }
-    QJsonArray unprovedArr;
-    for (const auto &ur : report.unprovedRows) {
-        unprovedArr.append(QJsonObject{
-            {QStringLiteral("id"), QString::fromStdString(ur.id)},
-            {QStringLiteral("extension"), QString::fromStdString(ur.extension)},
-            {QStringLiteral("account"), QString::fromStdString(ur.account)},
-            {QStringLiteral("service"), QString::fromStdString(ur.service)},
-            {QStringLiteral("item"), QString::fromStdString(ur.item)},
-            {QStringLiteral("opaque_key"), QString::fromStdString(ur.opaqueKey)},
-            {QStringLiteral("record_kind"), QString::fromStdString(ur.recordKind)},
-            {QStringLiteral("reason"), QString::fromStdString(ur.reason)},
-        });
-    }
-    QJsonArray skippedArr;
-    for (const auto &sk : report.skipped) {
-        skippedArr.append(QJsonObject{
-            {QStringLiteral("extension"), QString::fromStdString(sk.extension)},
-            {QStringLiteral("service"), QString::fromStdString(sk.service)},
-            {QStringLiteral("item"), QString::fromStdString(sk.item)},
-            {QStringLiteral("opaque_key"), QString::fromStdString(sk.opaqueKey)},
-            {QStringLiteral("record_kind"), QString::fromStdString(sk.recordKind)},
-            {QStringLiteral("reason"), QString::fromStdString(sk.reason)},
-        });
-    }
-    QJsonArray anomaliesArr;
-    for (const auto &an : report.anomalies) {
-        anomaliesArr.append(QJsonObject{
-            {QStringLiteral("code"), QString::fromStdString(an.code)},
-            {QStringLiteral("detail"), QString::fromStdString(an.detail)},
-            {QStringLiteral("ids"), toJsonArray(an.ids)},
-        });
-    }
-
-    return QJsonObject{
-        {QStringLiteral("ok"), true},
-        {QStringLiteral("schema"), QString::fromStdString(report.schema)},
-        {QStringLiteral("mode"), QString::fromStdString(report.mode)},
-        {QStringLiteral("core_path"), QString::fromStdString(report.corePath)},
-        {QStringLiteral("schema_version"), report.schemaVersion},
-        {QStringLiteral("frontier_before"), static_cast<qint64>(report.frontierBefore)},
-        {QStringLiteral("frontier_after"), static_cast<qint64>(report.frontierAfter)},
-        {QStringLiteral("plan_digest"), QString::fromStdString(report.planDigest)},
-        {QStringLiteral("planned_actions"), static_cast<qint64>(report.plannedActions)},
-        {QStringLiteral("already_converted"), report.alreadyConverted},
-        {QStringLiteral("changed"), report.changed},
-        {QStringLiteral("replayed"), report.replayed},
-        {QStringLiteral("live_instance_detected"), report.liveInstanceDetected},
-        {QStringLiteral("report_truncated"), report.reportTruncated},
-        {QStringLiteral("applied_sentinels"), toJsonArray(report.appliedSentinels)},
-        {QStringLiteral("manifests_loaded"), manifestsArr},
-        {QStringLiteral("counts"), countsObj},
-        {QStringLiteral("merged_recordings"), mergedArr},
-        {QStringLiteral("pair_conflicts"), conflictsArr},
-        {QStringLiteral("resolved_collisions"), collisionsArr},
-        {QStringLiteral("retired_v29_mappings"), retiredV29Arr},
-        {QStringLiteral("retired_coord_mappings"), retiredCoordsArr},
-        {QStringLiteral("quarantined_releases"), quarantinedArr},
-        {QStringLiteral("retired_artist_lookups"), retiredArtistsArr},
-        {QStringLiteral("unproved_rows"), unprovedArr},
-        {QStringLiteral("skipped"), skippedArr},
-        {QStringLiteral("anomalies"), anomaliesArr},
-    };
+    return nativeToQJsonValue(toNativeJson(report)).toObject();
 }
 
 std::string formatExtensionConversionTable(const ExtensionConversionReport &report)
@@ -3127,9 +3148,7 @@ std::string formatExtensionConversionTable(const ExtensionConversionReport &repo
 std::string serializeBoundedConversionReportJson(const ExtensionConversionReport &report, std::size_t maxBytes)
 {
     const auto encode = [](const ExtensionConversionReport &candidate) -> std::string {
-        return QJsonDocument(extensionConversionReportJson(candidate))
-            .toJson(QJsonDocument::Compact)
-            .toStdString();
+        return native::dumpJson(toNativeJson(candidate));
     };
     std::string full = encode(report);
     if (full.size() <= maxBytes) return full;
@@ -3227,7 +3246,8 @@ CoreCommandOutcome executeExtensionObservationConversion(
     const auto installation = readInstallation(db);
     const std::int64_t atMs = command.at > 0
         ? command.at
-        : std::max<std::int64_t>(0, QDateTime::currentMSecsSinceEpoch());
+        : std::max<std::int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
 
     // Resolve symbolic minted listing targets to fresh unused TypeIDs.
     std::set<std::string> mintedInRun;
