@@ -150,6 +150,8 @@ public:
         std::shared_ptr<std::atomic_bool> secretBinding;
         bool removing = false, allowAfterRemoval = false, waking = false, wakeFailed = false, updating = false;
         QString accountLabel, accountHandle;
+        std::optional<ExtensionArtworkDescriptor> accountAvatar;
+        QHash<QString, ExtensionArtworkDescriptor> listedAccountAvatars;
         QMap<QString, QString> accountErrors;
         QString cleanupError;
         QString errorConnection;
@@ -324,6 +326,7 @@ public:
         qint64 deadlineMs = 0;
         QVector<TrackThumbCallback> callbacks;
         bool rawBytesMode = false;
+        bool accountAvatarMode = false;
         int targetTier = 0;
         bool highPriority = false;
         QVector<RawArtworkWaiter> rawCallbacks;
@@ -332,7 +335,7 @@ public:
     QHash<QString, QVector<TrackThumbCallback>> activeTrackThumbCallbacks;
     QHash<QString, std::shared_ptr<QVector<RawArtworkWaiter>>> activeRawArtworkCallbacks;
 
-    enum class ArtworkKind { Catalogue, Playback, TrackThumbnail };
+    enum class ArtworkKind { Catalogue, Playback, TrackThumbnail, AccountAvatar };
     struct ArtworkPending {
         QObject *key;
         QPointer<QObject> owner;
@@ -563,6 +566,8 @@ public:
     void abandonArtwork(Async::RequestId request, const QString &code, bool cancelWire = true);
     void failTrackThumbJob(PendingTrackThumb &job, const QString &code);
     void failPendingTrackThumbs(const QString &extensionId);
+    std::optional<ExtensionArtworkDescriptor> authorizedAccountAvatar(const Entry &entry, const QString &artworkRef) const;
+    void retireUnauthorizedAccountAvatars(const Entry &entry, const QString &code = QStringLiteral("stale_connection"));
     void pumpPendingTrackThumbnails();
     void releaseArtworkSlot(QHash<Async::RequestId, ArtworkPending>::iterator it);
     void finishArtworkFailure(QHash<Async::RequestId, ArtworkPending>::iterator it, QString code);

@@ -1150,6 +1150,44 @@ void ExtensionHost::Impl::failPendingTrackThumbs(const QString &extensionId)
     pendingTrackThumbs = std::move(remaining);
 }
 
+std::optional<ExtensionArtworkDescriptor> ExtensionHost::Impl::authorizedAccountAvatar(
+    const Entry &entry, const QString &artworkRef) const
+{
+    if (artworkRef.isEmpty() || !entry.binding) return std::nullopt;
+    if (entry.accountAvatar && entry.accountAvatar->ref == artworkRef) return entry.accountAvatar;
+    if (const auto it = entry.listedAccountAvatars.constFind(artworkRef); it != entry.listedAccountAvatars.cend()) {
+        return *it;
+    }
+    return std::nullopt;
+}
+
+void ExtensionHost::Impl::retireUnauthorizedAccountAvatars(const Entry &entry, const QString &code)
+{
+    const QString extId = entry.manifest.status.id;
+    for (const auto request : artwork.keys()) {
+        const auto it = artwork.constFind(request);
+        if (it == artwork.cend() || it->kind != ArtworkKind::AccountAvatar
+            || it->session.extension != extId) continue;
+        if (!entry.binding || *entry.binding != it->session.connection
+            || !authorizedAccountAvatar(entry, it->descriptor.ref)) {
+            abandonArtwork(request, code);
+        }
+    }
+    if (pendingTrackThumbs.isEmpty()) return;
+    QVector<PendingTrackThumb> remaining;
+    remaining.reserve(pendingTrackThumbs.size());
+    for (auto &job : pendingTrackThumbs) {
+        if (job.accountAvatarMode && job.extensionId == extId
+            && (!entry.binding || entry.binding->id != job.connectionId
+                || !authorizedAccountAvatar(entry, job.artworkRef))) {
+            failTrackThumbJob(job, code);
+        } else {
+            remaining.append(std::move(job));
+        }
+    }
+    pendingTrackThumbs = std::move(remaining);
+}
+
 void ExtensionHost::Impl::pumpPendingTrackThumbnails()
 {
     using namespace ExtensionArtwork;
@@ -1202,6 +1240,14 @@ void ExtensionHost::Impl::pumpPendingTrackThumbnails()
         }
         PendingTrackThumb job = pendingTrackThumbs.takeAt(idx);
         if (job.rawBytesMode) {
+            std::optional<ExtensionArtworkDescriptor> authorizedAvatar;
+            if (job.accountAvatarMode) {
+                authorizedAvatar = authorizedAccountAvatar(*entry, job.artworkRef);
+                if (!authorizedAvatar) {
+                    failTrackThumbJob(job, QStringLiteral("stale_connection"));
+                    continue;
+                }
+            }
             if (activeRawArtworkCallbacks.contains(job.key)) {
                 auto &waiters = *activeRawArtworkCallbacks[job.key];
                 for (auto &cb : job.rawCallbacks) waiters.append(std::move(cb));
@@ -1212,13 +1258,25 @@ void ExtensionHost::Impl::pumpPendingTrackThumbnails()
                 const QByteArray decoded = QByteArray::fromHex(job.sha256Hex.toLatin1());
                 if (decoded.size() == 32) shaOpt = decoded;
             }
-            ExtensionCatalogue::Artwork descriptor{job.artworkRef, shaOpt, std::nullopt, std::nullopt, QUuid::createUuid()};
+            if (!shaOpt && authorizedAvatar && authorizedAvatar->sha256) {
+                shaOpt = authorizedAvatar->sha256;
+            }
+            ExtensionCatalogue::Artwork descriptor{
+                job.artworkRef, shaOpt,
+                authorizedAvatar ? authorizedAvatar->width : std::nullopt,
+                authorizedAvatar ? authorizedAvatar->height : std::nullopt,
+                QUuid::createUuid(),
+                authorizedAvatar ? authorizedAvatar->provisional : false,
+            };
             auto waiters = std::make_shared<QVector<RawArtworkWaiter>>(std::move(job.rawCallbacks));
             activeRawArtworkCallbacks.insert(job.key, waiters);
             const auto req = ++nextRequest;
-            const int targetSide = std::clamp(job.targetTier > 0 ? job.targetTier : 256, 256, 1200);
+            const int targetSide = job.accountAvatarMode
+                ? std::clamp(job.targetTier > 0 ? job.targetTier : 128, 64, 512)
+                : std::clamp(job.targetTier > 0 ? job.targetTier : 256, 256, 1200);
             const QString rawKey = job.key;
-            fetchArtwork(req, *q, ArtworkKind::TrackThumbnail, {}, session, descriptor,
+            const ArtworkKind kind = job.accountAvatarMode ? ArtworkKind::AccountAvatar : ArtworkKind::TrackThumbnail;
+            fetchArtwork(req, *q, kind, {}, session, descriptor,
                 [this, rawKey, waiters](auto reply) mutable {
                     // A withdrawn group may have been replaced under the same locator.
                     if (activeRawArtworkCallbacks.value(rawKey) != waiters) return;
@@ -1370,6 +1428,13 @@ QString ExtensionHost::Impl::artworkAdmission(const ArtworkPending &pending)
             return u"stale_connection"_s;
         break;
     }
+    case ArtworkKind::AccountAvatar: {
+        auto *entry = find(pending.session.extension);
+        if (!entry || !entry->binding || *entry->binding != pending.session.connection
+            || !authorizedAccountAvatar(*entry, pending.descriptor.ref))
+            return u"stale_connection"_s;
+        break;
+    }
     }
     if (pending.permit->deadline.hasExpired()) return u"timeout"_s;
     return artworkSessionAdmission(pending.session);
@@ -1425,7 +1490,9 @@ void ExtensionHost::Impl::sendArtworkFetch(Async::RequestId id, ArtworkPending &
     }
     int requestedTargetSide = 0;
     if (job.targetSide > 0) {
-        requestedTargetSide = std::clamp(job.targetSide, 256, 1200);
+        requestedTargetSide = (job.kind == ArtworkKind::AccountAvatar)
+            ? std::clamp(job.targetSide, 64, 512)
+            : std::clamp(job.targetSide, 256, 1200);
     } else if (job.rendition) {
         requestedTargetSide = std::clamp(static_cast<int>(*job.rendition), 256, 1200);
     }
@@ -1873,6 +1940,137 @@ bool ExtensionHost::canFetchTrackArtwork(const QString &extensionId, const QStri
         return false;
     }
     return true;
+}
+
+std::optional<ExtensionArtworkDescriptor> ExtensionHost::activeAccountAvatar(const QString &extensionId) const
+{
+    if (d->shuttingDown || extensionId.isEmpty()) return std::nullopt;
+    const auto it = d->entries.find(extensionId);
+    if (it == d->entries.end() || !it->second.binding) return std::nullopt;
+    return it->second.accountAvatar;
+}
+
+bool ExtensionHost::canFetchAccountAvatar(const QString &extensionId, const QString &connectionId,
+                                          const QString &artworkRef) const
+{
+    if (d->shuttingDown || extensionId.isEmpty() || artworkRef.isEmpty()) return false;
+    const auto it = d->entries.find(extensionId);
+    if (it == d->entries.end()) return false;
+    const auto &entry = it->second;
+    if (!entry.enabled || entry.blocked || entry.removing
+        || !entry.manifest.status.granted.contains(ExtensionArtwork::capability)) {
+        return false;
+    }
+    if (!entry.binding || !entry.process || !entry.process->running()) return false;
+    if (!connectionId.isEmpty() && entry.binding->id != connectionId) return false;
+    if (!d->authorizedAccountAvatar(entry, artworkRef)) return false;
+    ExtensionCatalogue::Session session{extensionId, entry.approval.fingerprint, entry.generation, *entry.binding};
+    const QString admissionErr = d->artworkSessionAdmission(session);
+    const bool hasArtworkReadiness = std::ranges::any_of(entry.manifest.status.readiness,
+        [&](const ExtensionReadiness &r) {
+            return r.capability == ExtensionArtwork::capability
+                && (!r.connection || *r.connection == *entry.binding);
+        });
+    return admissionErr.isEmpty()
+        || admissionErr == u"extension_unavailable"_s
+        || (admissionErr == u"unavailable"_s && !hasArtworkReadiness);
+}
+
+Async::RequestId ExtensionHost::requestAccountAvatarBytes(
+    const QString &extensionId, const QString &connectionId, const QString &artworkRef,
+    std::function<void(ExtensionArtwork::VerifiedBytes, QString)> done,
+    const QString &sha256Hex, int targetTier, bool highPriority)
+{
+    using namespace ExtensionArtwork;
+    const auto fail = [this, &done](QString code) -> Async::RequestId {
+        if (done) {
+            QTimer::singleShot(0, this, [done = std::move(done), code = std::move(code)]() mutable {
+                done({}, std::move(code));
+            });
+        }
+        return 0;
+    };
+    if (!done) return 0;
+    if (extensionId.isEmpty() || artworkRef.isEmpty()) {
+        return fail(QStringLiteral("invalid_ref"));
+    }
+    if (d->shuttingDown) {
+        return fail(QStringLiteral("extension_unavailable"));
+    }
+    auto *entry = d->find(extensionId);
+    if (!entry || !entry->enabled || entry->blocked || entry->removing
+        || !entry->manifest.status.granted.contains(ExtensionArtwork::capability)) {
+        return fail(QStringLiteral("extension_unavailable"));
+    }
+    if (!entry->binding || !entry->process || !entry->process->running()) {
+        return fail(QStringLiteral("stale_connection"));
+    }
+    const ExtensionConnectionRef conn = *entry->binding;
+    if (!connectionId.isEmpty() && conn.id != connectionId) {
+        return fail(QStringLiteral("stale_connection"));
+    }
+    const auto authorized = d->authorizedAccountAvatar(*entry, artworkRef);
+    if (!authorized) {
+        return fail(QStringLiteral("stale_connection"));
+    }
+    ExtensionCatalogue::Session session{extensionId, entry->approval.fingerprint, entry->generation, conn};
+    const QString admissionErr = d->artworkSessionAdmission(session);
+    const bool hasArtworkReadiness = std::ranges::any_of(entry->manifest.status.readiness,
+        [&](const ExtensionReadiness &r) {
+            return r.capability == ExtensionArtwork::capability
+                && (!r.connection || *r.connection == conn);
+        });
+    if (!admissionErr.isEmpty() && admissionErr != u"extension_unavailable"_s
+        && !(admissionErr == u"unavailable"_s && !hasArtworkReadiness)) {
+        return fail(admissionErr);
+    }
+    const QString effectiveSha = !sha256Hex.isEmpty() ? sha256Hex : authorized->sha256Hex();
+    const int clampedSide = std::clamp(targetTier > 0 ? targetTier : 128, 64, 512);
+    const QString key = QString::fromUtf8(QJsonDocument(QJsonArray{
+        QStringLiteral("account_avatar"), extensionId, conn.id, conn.generation, artworkRef, effectiveSha, clampedSide,
+    }).toJson(QJsonDocument::Compact));
+    if (const auto activeIt = d->activeRawArtworkCallbacks.find(key); activeIt != d->activeRawArtworkCallbacks.end()) {
+        const auto id = ++d->nextRequest;
+        activeIt.value()->append({id, std::move(done)});
+        return id;
+    }
+    for (auto &queued : d->pendingTrackThumbs) {
+        if (queued.rawBytesMode && queued.accountAvatarMode && queued.key == key) {
+            const bool promote = highPriority && !queued.highPriority;
+            if (promote) queued.highPriority = true;
+            const auto id = ++d->nextRequest;
+            queued.rawCallbacks.append({id, std::move(done)});
+            if (promote) d->pumpPendingTrackThumbnails();
+            return id;
+        }
+    }
+    if (d->pendingTrackThumbs.size() >= 256) {
+        return fail(QStringLiteral("resource_busy"));
+    }
+    const auto id = ++d->nextRequest;
+    Impl::PendingTrackThumb job;
+    job.key = key;
+    job.extensionId = extensionId;
+    job.connectionId = conn.id;
+    job.artworkRef = artworkRef;
+    job.sha256Hex = effectiveSha;
+    job.deadlineMs = now() + 20000;
+    job.rawBytesMode = true;
+    job.accountAvatarMode = true;
+    job.targetTier = clampedSide;
+    job.highPriority = highPriority;
+    job.rawCallbacks.append({id, std::move(done)});
+    if (highPriority) {
+        const auto firstBulk = std::ranges::find_if(d->pendingTrackThumbs, [](const auto &pending) {
+            return !pending.highPriority;
+        });
+        d->pendingTrackThumbs.insert(firstBulk, std::move(job));
+    } else {
+        d->pendingTrackThumbs.append(std::move(job));
+    }
+    d->syncMaintenanceTimer();
+    d->pumpPendingTrackThumbnails();
+    return id;
 }
 
 ExtensionHost::ArtworkClearRequests ExtensionHost::clearArtworkBlobCaches()

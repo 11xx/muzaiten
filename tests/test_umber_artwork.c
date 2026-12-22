@@ -373,6 +373,173 @@ static void pin7_menu_and_prefetch(void) {
     mzt_renderer_destroy(r);
 }
 
+static void drain_wire_commands(int *out_art_sync_count, int *out_acct_list_count,
+                                bool *out_saw_active_av, bool *out_saw_listed_av2,
+                                bool *out_all_acct_avatar_flag) {
+    char wire[65536];
+    (void)mzt_ipc_poll(ipc, 0);
+    ssize_t n = recv(peer, wire, sizeof(wire) - 1, MSG_DONTWAIT);
+    if (n <= 0) return;
+    wire[n] = 0;
+    for (char *line = strtok(wire, "\n"); line; line = strtok(NULL, "\n")) {
+        mzt_json *doc = mzt_json_parse(line, strlen(line));
+        CHECK(doc);
+        const char *cmd = mzt_json_str(mzt_json_get(doc, "command"), "");
+        if (!strcmp(cmd, "artwork-sync")) {
+            if (out_art_sync_count) (*out_art_sync_count)++;
+            const mzt_json *items = mzt_json_get(mzt_json_get(doc, "args"), "items");
+            for (size_t i = 0U; i < mzt_json_len(items); ++i) {
+                const mzt_json *it = mzt_json_at(items, i);
+                const char *ref = mzt_json_str(mzt_json_get(it, "artwork_ref"), "");
+                bool is_av = mzt_json_bool(mzt_json_get(it, "account_avatar"), false);
+                if (!strcmp(ref, "av-active")) {
+                    if (out_saw_active_av) *out_saw_active_av = true;
+                    if (!is_av && out_all_acct_avatar_flag) *out_all_acct_avatar_flag = false;
+                }
+                if (!strcmp(ref, "av-other")) {
+                    if (out_saw_listed_av2) *out_saw_listed_av2 = true;
+                    if (!is_av && out_all_acct_avatar_flag) *out_all_acct_avatar_flag = false;
+                }
+            }
+        } else if (!strcmp(cmd, "extension-accounts-list")) {
+            if (out_acct_list_count) (*out_acct_list_count)++;
+        }
+        mzt_json_free(doc);
+    }
+}
+
+static void account_avatar_sync_and_oneshot_probe(void) {
+    /* 1. Avatar key identity scopes by extension, connection, ref, and sha256. */
+    char k1[384], k2[384], k3[384];
+    mzt_ext_format_avatar_key("ext.a", "conn-1", "av-1", "sha-a", k1);
+    mzt_ext_format_avatar_key("ext.a", "conn-2", "av-1", "sha-a", k2);
+    mzt_ext_format_avatar_key("ext.a", "conn-1", "av-1", "sha-b", k3);
+    CHECK(k1[0] != '\0' && strcmp(k1, k2) != 0 && strcmp(k1, k3) != 0);
+
+    mzt_paths paths = {0};
+    char err[256] = "";
+    mzt_renderer *r = mzt_renderer_create(MZT_BACKEND_CPU, 1280, 720, true, false, NULL, &paths, 0, err, sizeof(err));
+    CHECK(r != NULL);
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(r));
+    CHECK(ui != NULL);
+    mzt_ui_attach_renderer(ui, r);
+    mzt_ui_set_demo_mode(ui, false);
+    mzt_ui_set_view(ui, MZT_VIEW_EXTENSIONS);
+
+    /* Drain any prior wire traffic. */
+    drain_wire_commands(NULL, NULL, NULL, NULL, NULL);
+
+    mzt_ipc_state *mut = (mzt_ipc_state *)st;
+    mzt_ext_info *saved_exts = mut->extensions;
+    size_t saved_ext_count = mut->extension_count;
+    bool saved_ext_loaded = mut->extensions_loaded;
+    mzt_ext_account *saved_accts = mut->ext_accounts;
+    size_t saved_acct_count = mut->ext_account_count;
+    bool saved_route_open = mut->ext_route_open;
+    char saved_active_id[96];
+    memcpy(saved_active_id, mut->ext_active_id, sizeof(saved_active_id));
+
+    char granted[2][64] = {"catalogue", "connections"};
+    mzt_ext_conn conn = {.connection = "conn-av-1", .generation = 1, .connected = true, .retired = false,
+                         .account_label = "Alice"};
+    mzt_ext_info ext = {0};
+    strcpy(ext.id, "ext.av");
+    strcpy(ext.name, "Avatar Service");
+    strcpy(ext.state, "ready");
+    strcpy(ext.account_label, "Alice");
+    ext.enabled = true;
+    ext.connected = true;
+    ext.has_catalogue = true;
+    ext.granted = granted;
+    ext.granted_count = 2;
+    ext.connections = &conn;
+    ext.connection_count = 1;
+
+    mut->extensions = &ext;
+    mut->extension_count = 1U;
+    mut->extensions_loaded = true;
+    mut->ext_route_open = true;
+    strcpy(mut->ext_active_id, "ext.av");
+    strcpy(mut->ext_connection_id, "conn-av-1");
+    mut->ext_accounts = NULL;
+    mut->ext_account_count = 0U;
+    mut->ext_accounts_ext_id[0] = '\0';
+    mut->ext_active_avatar_ref[0] = '\0';
+    mut->ext_active_avatar_sha256[0] = '\0';
+
+    ui->live_ext_list_requested = true;
+    ui->live_seen_ext_rev = st->extensions_push_rev;
+    ui->live_seen_ext_ready_gen = st->ext_ready_gen;
+    strcpy(ui->live_ext_opened_id, "ext.av");
+    strcpy(ui->live_ext_dest_sent, "home");
+    strcpy(ui->ext_active_dest, "home");
+
+    /* 2. Authenticated extension with no account_avatar triggers AT MOST ONE extension-accounts-list per generation. */
+    int acct_reqs = 0;
+    mzt_ui_sync_live_ipc(ui, ipc, 300000.0);
+    drain_wire_commands(NULL, &acct_reqs, NULL, NULL, NULL);
+    CHECK(acct_reqs == 1);
+    mzt_ui_sync_live_ipc(ui, ipc, 300500.0);
+    mzt_ui_sync_live_ipc(ui, ipc, 301000.0);
+    drain_wire_commands(NULL, &acct_reqs, NULL, NULL, NULL);
+    CHECK(acct_reqs == 1);
+
+    /* Generation bump triggers at most one new probe. */
+    conn.generation = 2;
+    mzt_ui_sync_live_ipc(ui, ipc, 301500.0);
+    drain_wire_commands(NULL, &acct_reqs, NULL, NULL, NULL);
+    CHECK(acct_reqs == 2);
+    mzt_ui_sync_live_ipc(ui, ipc, 302000.0);
+    drain_wire_commands(NULL, &acct_reqs, NULL, NULL, NULL);
+    CHECK(acct_reqs == 2);
+
+    /* 3. Active avatar is requested in artwork-sync; opening popover requests listed accounts without idle spam. */
+    strcpy(conn.account_avatar_ref, "av-active");
+    strcpy(ext.account_avatar_ref, "av-active");
+    mzt_ext_account accts[2] = {
+        {.id = "a1", .label = "Alice", .handle = "@alice", .avatar_ref = "av-active", .active = true},
+        {.id = "a2", .label = "Bob", .handle = "@bob", .avatar_ref = "av-other", .active = false},
+    };
+    mut->ext_accounts = accts;
+    mut->ext_account_count = 2U;
+    strcpy(mut->ext_accounts_ext_id, "ext.av");
+
+    int syncs = 0;
+    bool saw_active = false, saw_other = false, all_av_flag = true;
+    ui->art_sync_last_sent_ms = 0.0;
+    mzt_ui_sync_live_ipc(ui, ipc, 303000.0);
+    drain_wire_commands(&syncs, NULL, &saw_active, &saw_other, &all_av_flag);
+    CHECK(syncs == 1 && saw_active && !saw_other && all_av_flag);
+
+    /* Opening popover sends ONE sync including av-other, then idle frames emit zero spam. */
+    ui->ext_acct_popover_open = true;
+    syncs = 0;
+    saw_active = false;
+    saw_other = false;
+    all_av_flag = true;
+    mzt_ui_sync_live_ipc(ui, ipc, 303200.0);
+    drain_wire_commands(&syncs, NULL, &saw_active, &saw_other, &all_av_flag);
+    CHECK(syncs == 1 && saw_active && saw_other && all_av_flag);
+
+    syncs = 0;
+    mzt_ui_sync_live_ipc(ui, ipc, 303400.0);
+    mzt_ui_sync_live_ipc(ui, ipc, 303600.0);
+    drain_wire_commands(&syncs, NULL, NULL, NULL, NULL);
+    CHECK(syncs == 0);
+    ui->ext_acct_popover_open = false;
+
+    mut->extensions = saved_exts;
+    mut->extension_count = saved_ext_count;
+    mut->extensions_loaded = saved_ext_loaded;
+    mut->ext_accounts = saved_accts;
+    mut->ext_account_count = saved_acct_count;
+    mut->ext_route_open = saved_route_open;
+    memcpy(mut->ext_active_id, saved_active_id, sizeof(saved_active_id));
+
+    mzt_ui_destroy(ui);
+    mzt_renderer_destroy(r);
+}
+
 int main(void) {
     int pair[2];
     ipc = mzt_ipc_create();
@@ -389,6 +556,7 @@ int main(void) {
     viewport();
     generations();
     pin7_menu_and_prefetch();
+    account_avatar_sync_and_oneshot_probe();
     close(peer);
     mzt_ipc_destroy(ipc);
     puts("Umber artwork passed");

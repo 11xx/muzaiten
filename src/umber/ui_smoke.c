@@ -12282,6 +12282,10 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 "{\"ok\":true,\"extensions\":[{\"id\":\"mock-ext\",\"name\":\"Mock Stream\",\"version\":\"1.0\","
                 "\"state\":\"running\",\"enabled\":true,\"connected\":true,\"has_catalogue\":true,"
                 "\"can_invoke_actions\":true,"
+                "\"granted\":[\"catalogue\",\"connections\"],"
+                "\"account_label\":\"Mock Listener\",\"account_handle\":\"@mock\","
+                "\"connections\":[{\"connection\":\"conn-1\",\"generation\":1,\"connected\":true,\"retired\":false,"
+                "\"account_label\":\"Mock Listener\",\"account_handle\":\"@mock\"}],"
                 "\"destinations\":["
                 "{\"id\":\"home\",\"label\":\"Home\",\"kind\":\"home\",\"searchable\":true},"
                 "{\"id\":\"mixes\",\"label\":\"Mixes\",\"kind\":\"feed\",\"searchable\":false},"
@@ -12383,6 +12387,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                               mzt_find_box(&ui->last_gframe, ID_EXT_MORE_BTN, &b_mo) &&
                               b_sh.height <= 42.0f &&
                               b_bk.width == 26.0f && b_fw.width == 26.0f &&
+                              b_ac.width == 28.0f && b_ac.height == 28.0f &&
                               fabsf(b_bk.y - b_mo.y) <= 4.0f &&
                               fabsf(b_db.y - b_sb.y) <= 4.0f &&
                               !smoke_frame_has_text(&uf, 0U, "\xE2\x80\x94");

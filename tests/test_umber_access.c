@@ -989,6 +989,264 @@ static void submenus_and_context_menus(mzt_ipc *ipc) {
     }
 }
 
+static void account_avatars_and_go_to_artist_submenus(mzt_ipc *ipc) {
+    /* 1. Initials helper and account avatar button states (hidden, sign-in CTA, circular monogram). */
+    char init[4];
+    mzt_account_initials("Alice Smith", "@alice", init);
+    assert(strcmp(init, "AS") == 0);
+    mzt_account_initials("", "@lobo", init);
+    assert(strcmp(init, "L") == 0);
+    mzt_account_initials("...", "", init);
+    assert(init[0] == '\0');
+
+    mzt_conn_state saved_conn = state->conn;
+    mzt_ext_info *saved_exts = state->extensions;
+    size_t saved_ext_count = state->extension_count;
+    bool saved_ext_loaded = state->extensions_loaded;
+    mzt_ext_account *saved_accts = state->ext_accounts;
+    size_t saved_acct_count = state->ext_account_count;
+    char saved_accts_ext[96];
+    memcpy(saved_accts_ext, state->ext_accounts_ext_id, sizeof(saved_accts_ext));
+    bool saved_demo = ui->demo_mode;
+
+    state->conn = MZT_CONN_CONNECTED;
+    state->extensions_loaded = true;
+    mzt_ui_set_demo_mode(ui, false);
+    mzt_ui_set_view(ui, MZT_VIEW_EXTENSIONS);
+
+    /* 1a. Accountless extension hides ID_EXT_ACCT_BTN completely and omits Account submenu. */
+    char no_acct_grants[1][64] = {"catalogue"};
+    mzt_ext_info no_acct = {0};
+    strcpy(no_acct.id, "ext.public");
+    strcpy(no_acct.name, "Public Catalogue");
+    strcpy(no_acct.state, "ready");
+    no_acct.enabled = true;
+    no_acct.connected = true;
+    no_acct.has_catalogue = true;
+    no_acct.granted = no_acct_grants;
+    no_acct.granted_count = 1;
+    state->extensions = &no_acct;
+    state->extension_count = 1U;
+    state->ext_accounts = NULL;
+    state->ext_account_count = 0U;
+    strcpy(state->ext_accounts_ext_id, "ext.public");
+    build_sized(1280, 800);
+    gishur_box ab = {0};
+    assert(!mzt_ui_find_node_box(ui, ID_EXT_ACCT_BTN, &ab));
+    assert(!find("extensions/accounts"));
+    mzt_open_ext_hub_overflow_menu(ui, ipc, 200.0f, 80.0f, state);
+    assert(ctx_find_label("Account") < 0);
+    mzt_ctx_menu_close(ui);
+
+    /* 1b. Needs-sign-in extension renders Sign-in CTA instead of avatar. */
+    char acct_grants[2][64] = {"catalogue", "connections"};
+    mzt_ext_info signin_ext = {0};
+    strcpy(signin_ext.id, "ext.auth");
+    strcpy(signin_ext.name, "Auth Service");
+    strcpy(signin_ext.state, "needs-sign-in");
+    signin_ext.enabled = true;
+    signin_ext.has_catalogue = true;
+    signin_ext.sign_in_available = true;
+    signin_ext.granted = acct_grants;
+    signin_ext.granted_count = 2;
+    state->extensions = &signin_ext;
+    state->extension_count = 1U;
+    build_sized(1280, 800);
+    assert(mzt_ui_find_node_box(ui, ID_EXT_ACCT_BTN, &ab));
+    assert(ab.width > 50.0f);
+    assert(find("extensions/accounts") != NULL && !strcmp(find("extensions/accounts")->name, "Sign in"));
+
+    /* 1c. Authenticated account-capable extension renders 28x28 circular avatar button,
+     * Account Picker popover with Manage accounts + Sign out, and Account > submenu in ... menu. */
+    mzt_ext_conn live_conn = {.connection = "c-1", .generation = 1, .connected = true, .retired = false,
+                              .account_label = "Alice Smith", .account_handle = "@alice"};
+    mzt_ext_info auth_ext = {0};
+    strcpy(auth_ext.id, "ext.auth");
+    strcpy(auth_ext.name, "Auth Service");
+    strcpy(auth_ext.state, "ready");
+    strcpy(auth_ext.account_label, "Alice Smith");
+    strcpy(auth_ext.account_handle, "@alice");
+    auth_ext.enabled = true;
+    auth_ext.connected = true;
+    auth_ext.has_catalogue = true;
+    auth_ext.granted = acct_grants;
+    auth_ext.granted_count = 2;
+    auth_ext.connections = &live_conn;
+    auth_ext.connection_count = 1;
+    mzt_ext_account accts[2] = {
+        {.id = "acct-1", .label = "Alice Smith", .handle = "@alice", .active = true},
+        {.id = "acct-2", .label = "Studio Channel", .handle = "@studio", .active = false, .is_brand = true},
+    };
+    state->extensions = &auth_ext;
+    state->extension_count = 1U;
+    state->ext_accounts = accts;
+    state->ext_account_count = 2U;
+    strcpy(state->ext_accounts_ext_id, "ext.auth");
+
+    build_sized(1280, 800);
+    assert(mzt_ui_find_node_box(ui, ID_EXT_ACCT_BTN, &ab));
+    assert(ab.width == 28.0f && ab.height == 28.0f);
+    assert(find("extensions/accounts") != NULL && !strcmp(find("extensions/accounts")->name, "Account"));
+
+    /* Open account picker popover via click on circular avatar button */
+    SDL_Event click_av = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_DOWN, .button = SDL_BUTTON_LEFT,
+        .down = true, .clicks = 1, .x = ab.x + ab.width * 0.5f, .y = ab.y + ab.height * 0.5f}};
+    assert(mzt_ui_handle_event(ui, &click_av, ipc, NULL));
+    assert(ui->ext_acct_popover_open);
+    build_sized(1280, 800);
+    bool has_manage = false, has_signout = false;
+    for (size_t i = 0; i < tree->count; ++i) {
+        if (!strcmp(tree->nodes[i].name, "Manage accounts")) has_manage = true;
+        if (!strcmp(tree->nodes[i].name, "Sign out")) has_signout = true;
+    }
+    assert(has_manage && has_signout);
+    ui->ext_acct_popover_open = false;
+
+    /* Extensions ... menu exposes cascading Account > submenu with accounts + Manage accounts */
+    mzt_open_ext_hub_overflow_menu(ui, ipc, 200.0f, 80.0f, state);
+    int acct_idx = ctx_find_label("Account");
+    assert(acct_idx >= 0 && ui->ctx_menu.items[acct_idx].has_submenu);
+    int asub = ui->ctx_menu.items[acct_idx].submenu_idx;
+    assert(asub >= 0 && asub < ui->ctx_menu.submenu_count);
+    assert(ui->ctx_menu.submenus[asub].count == 4);
+    assert(ui->ctx_menu.submenus[asub].items[0].is_check && ui->ctx_menu.submenus[asub].items[0].checked);
+    assert(ui->ctx_menu.submenus[asub].items[1].is_check && !ui->ctx_menu.submenus[asub].items[1].checked);
+    assert(ui->ctx_menu.submenus[asub].items[2].is_sep);
+    assert(!strcmp(ui->ctx_menu.submenus[asub].items[3].label, "Manage accounts"));
+    ui->ctx_menu.open_submenu_parent = acct_idx;
+    build_sized(1280, 800);
+    assert(find("menu/context-sub[0]") != NULL);
+    bool found_sub_manage = false;
+    for (size_t i = 0; i < tree->count; ++i) {
+        if (!strcmp(tree->nodes[i].role, "menuitem") && !strcmp(tree->nodes[i].name, "Manage accounts")) {
+            found_sub_manage = true;
+        }
+    }
+    assert(found_sub_manage);
+    mzt_ctx_menu_close(ui);
+
+    /* 2. Pin #23 Part 2: "Go to artist" leaf (1 artist) vs cascading submenu (2+ distinct artists, deduped). */
+    mzt_ext_item *saved_items = state->ext_items;
+    size_t saved_item_count = state->ext_item_count;
+    bool saved_in_det = state->ext_in_detail;
+    bool saved_has_root = state->ext_has_detail_root;
+    mzt_ext_item saved_root = state->ext_detail_root;
+
+    mzt_ext_item ext_items[2];
+    memset(ext_items, 0, sizeof(ext_items));
+    strcpy(ext_items[0].kind, "track");
+    strcpy(ext_items[0].title, "Solo Track");
+    ext_items[0].credit_count = 1;
+    strcpy(ext_items[0].credits[0].name, "Solo Artist");
+    ext_items[0].credits[0].has_artist = true;
+    strcpy(ext_items[0].credits[0].artist_service, "svc");
+    strcpy(ext_items[0].credits[0].artist_item, "artist");
+    strcpy(ext_items[0].credits[0].artist_key, "art-solo");
+
+    strcpy(ext_items[1].kind, "track");
+    strcpy(ext_items[1].title, "Collab Track");
+    ext_items[1].credit_count = 4;
+    strcpy(ext_items[1].credits[0].name, "Alice");
+    ext_items[1].credits[0].has_artist = true;
+    strcpy(ext_items[1].credits[0].artist_service, "svc");
+    strcpy(ext_items[1].credits[0].artist_item, "artist");
+    strcpy(ext_items[1].credits[0].artist_key, "art-alice");
+    /* Duplicate key should be deduplicated */
+    strcpy(ext_items[1].credits[1].name, "Alice Dup");
+    ext_items[1].credits[1].has_artist = true;
+    strcpy(ext_items[1].credits[1].artist_service, "svc");
+    strcpy(ext_items[1].credits[1].artist_item, "artist");
+    strcpy(ext_items[1].credits[1].artist_key, "art-alice");
+    /* Empty name falls back to "Artist 2" */
+    ext_items[1].credits[2].name[0] = '\0';
+    ext_items[1].credits[2].has_artist = true;
+    strcpy(ext_items[1].credits[2].artist_service, "svc");
+    strcpy(ext_items[1].credits[2].artist_item, "artist");
+    strcpy(ext_items[1].credits[2].artist_key, "art-bob");
+    /* Unlinked credit is ignored */
+    strcpy(ext_items[1].credits[3].name, "Unlinked");
+    ext_items[1].credits[3].has_artist = false;
+
+    state->ext_items = ext_items;
+    state->ext_item_count = 2U;
+
+    /* 2a. Extensions item menu: 1 artist -> leaf, 2+ artists -> submenu */
+    mzt_open_ext_item_ctx_menu(ui, 120.0f, 120.0f, state, 0);
+    int g0 = ctx_find_label("Go to artist");
+    assert(g0 >= 0 && !ui->ctx_menu.items[g0].has_submenu);
+    mzt_ctx_menu_close(ui);
+
+    mzt_open_ext_item_ctx_menu(ui, 120.0f, 120.0f, state, 1);
+    int g1 = ctx_find_label("Go to artist");
+    assert(g1 >= 0 && ui->ctx_menu.items[g1].has_submenu);
+    int gsub = ui->ctx_menu.items[g1].submenu_idx;
+    assert(gsub >= 0 && ui->ctx_menu.submenus[gsub].count == 2);
+    assert(!strcmp(ui->ctx_menu.submenus[gsub].items[0].label, "Alice"));
+    assert(!strcmp(ui->ctx_menu.submenus[gsub].items[1].label, "Artist 2"));
+    mzt_ctx_menu_close(ui);
+
+    /* 2b. Extensions detail overflow menu: 1 artist -> leaf, 2+ artists -> submenu */
+    state->ext_in_detail = true;
+    state->ext_has_detail_root = true;
+    state->ext_detail_root = ext_items[0];
+    mzt_open_ext_detail_overflow_menu(ui, 120.0f, 120.0f, state);
+    g0 = ctx_find_label("Go to artist");
+    assert(g0 >= 0 && !ui->ctx_menu.items[g0].has_submenu);
+    mzt_ctx_menu_close(ui);
+
+    state->ext_detail_root = ext_items[1];
+    strcpy(state->ext_detail_root.credits[2].name, "Bob");
+    mzt_open_ext_detail_overflow_menu(ui, 120.0f, 120.0f, state);
+    g1 = ctx_find_label("Go to artist");
+    assert(g1 >= 0 && ui->ctx_menu.items[g1].has_submenu);
+    gsub = ui->ctx_menu.items[g1].submenu_idx;
+    assert(gsub >= 0 && ui->ctx_menu.submenus[gsub].count == 2);
+    assert(!strcmp(ui->ctx_menu.submenus[gsub].items[0].label, "Alice"));
+    assert(!strcmp(ui->ctx_menu.submenus[gsub].items[1].label, "Bob"));
+    mzt_ctx_menu_close(ui);
+
+    /* 2c. PlayerBar info menu: 1 artist -> leaf, 2+ artists -> submenu */
+    mzt_track_navigation saved_cur_nav = state->current_navigation;
+    memset(&state->current_navigation, 0, sizeof(state->current_navigation));
+    state->current_navigation.nav_artist_count = 1;
+    strcpy(state->current_navigation.nav_artists[0].name, "Solo Act");
+    strcpy(state->current_navigation.nav_artists[0].key, "art-solo");
+    mzt_open_playerbar_info_ctx_menu(ui, 120.0f, 700.0f, state);
+    g0 = ctx_find_label("Go to artist");
+    assert(g0 >= 0 && !ui->ctx_menu.items[g0].has_submenu);
+    mzt_ctx_menu_close(ui);
+
+    state->current_navigation.nav_artist_count = 2;
+    strcpy(state->current_navigation.nav_artists[0].name, "Artist One");
+    strcpy(state->current_navigation.nav_artists[0].key, "art-1");
+    strcpy(state->current_navigation.nav_artists[1].name, "Artist Two");
+    strcpy(state->current_navigation.nav_artists[1].key, "art-2");
+    mzt_open_playerbar_info_ctx_menu(ui, 120.0f, 700.0f, state);
+    g1 = ctx_find_label("Go to artist");
+    assert(g1 >= 0 && ui->ctx_menu.items[g1].has_submenu);
+    gsub = ui->ctx_menu.items[g1].submenu_idx;
+    assert(gsub >= 0 && ui->ctx_menu.submenus[gsub].count == 2);
+    assert(!strcmp(ui->ctx_menu.submenus[gsub].items[0].label, "Artist One"));
+    assert(!strcmp(ui->ctx_menu.submenus[gsub].items[1].label, "Artist Two"));
+    mzt_ctx_menu_close(ui);
+    state->current_navigation = saved_cur_nav;
+
+    /* Restore state cleanly */
+    state->ext_items = saved_items;
+    state->ext_item_count = saved_item_count;
+    state->ext_in_detail = saved_in_det;
+    state->ext_has_detail_root = saved_has_root;
+    state->ext_detail_root = saved_root;
+    state->conn = saved_conn;
+    state->extensions = saved_exts;
+    state->extension_count = saved_ext_count;
+    state->extensions_loaded = saved_ext_loaded;
+    state->ext_accounts = saved_accts;
+    state->ext_account_count = saved_acct_count;
+    memcpy(state->ext_accounts_ext_id, saved_accts_ext, sizeof(saved_accts_ext));
+    mzt_ui_set_demo_mode(ui, saved_demo);
+}
+
 int main(void) {
     assert(getenv("MUZAITEN_STATE_ROOT"));
     mzt_paths paths;
@@ -1015,6 +1273,7 @@ int main(void) {
     playerbar_and_files_search(ipc);
     extensions_chrome_access();
     submenus_and_context_menus(ipc);
+    account_avatars_and_go_to_artist_submenus(ipc);
     for (int i = MZT_VIEW_QUEUE; i <= MZT_VIEW_DIAGNOSTICS; ++i) {
         mzt_ui_set_view(ui, (mzt_view)i);
         build(800);

@@ -263,6 +263,7 @@ typedef struct mzt_art_sync_item {
     const char *media_uri;
     bool prefer_release;
     bool detail;
+    bool account_avatar;
     uint64_t serial;
 } mzt_art_sync_item;
 
@@ -723,6 +724,8 @@ typedef struct mzt_ext_conn {
     bool retired;
     char account_label[128];
     char account_handle[128];
+    char account_avatar_ref[256];
+    char account_avatar_sha256[96];
     int work_active;
     int work_pending;
     int work_unknown;
@@ -761,6 +764,8 @@ typedef struct mzt_ext_info {
     char last_error[192];
     char account_label[96];
     char account_handle[96];
+    char account_avatar_ref[256];
+    char account_avatar_sha256[96];
     char release_source[32];
     bool enabled;
     bool can_invoke_actions;
@@ -808,6 +813,8 @@ typedef struct mzt_ext_account {
     char id[128];
     char label[128];
     char handle[128];
+    char avatar_ref[256];
+    char avatar_sha256[96];
     bool active;
     bool is_brand;
 } mzt_ext_account;
@@ -1581,6 +1588,10 @@ typedef struct mzt_ipc_state {
     mzt_ext_account *ext_accounts;
     size_t ext_account_count;
     size_t ext_account_cap;
+    char ext_accounts_ext_id[96];
+    char ext_active_avatar_ref[256];
+    char ext_active_avatar_sha256[96];
+    uint64_t ext_accounts_rev;
     mzt_ext_item *ext_items;
     size_t ext_item_count;
     size_t ext_item_cap;

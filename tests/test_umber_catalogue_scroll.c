@@ -862,6 +862,265 @@ int main(void) {
         CHECK(!strcmp(state->queue_items[0].navigation.nav_artists[0].key, "art-solo"));
     }
 
+    /* Wave 2 (Pins #6, #9, #23 Part 2): Account avatars, Account > submenu, and multi-artist Go to artist submenus */
+    {
+        /* 1. Extensions status + accounts list with avatars + cached circular avatar image rendering */
+        CHECK(mzt_ipc_fetch_extensions_status(client));
+        sent("extensions-status");
+        reply("{\"ok\":true,\"extensions\":[{\"id\":\"example\",\"name\":\"Example Service\","
+              "\"enabled\":true,\"connected\":true,\"has_catalogue\":true,\"state\":\"ready\","
+              "\"granted\":[\"catalogue\",\"connections\"],"
+              "\"account_label\":\"Alice Smith\",\"account_handle\":\"@alice\","
+              "\"account_avatar\":{\"ref\":\"av-alice\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},"
+              "\"connections\":[{\"connection\":\"c1\",\"generation\":1,\"connected\":true,\"retired\":false,"
+              "\"account_label\":\"Alice Smith\",\"account_handle\":\"@alice\","
+              "\"account_avatar\":{\"ref\":\"av-alice\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}],"
+              "\"destinations\":[{\"id\":\"home\",\"label\":\"Home\"}]}]}");
+        if (strstr(drain(), "\"command\":\"queue\"") != NULL) {
+            reply("{\"ok\":true,\"tracks\":[]}");
+        }
+        CHECK(mzt_ipc_ext_accounts_list(client, "example"));
+        sent("extension-accounts-list");
+        reply("{\"ok\":true,\"extension_id\":\"example\","
+              "\"active_avatar\":{\"ref\":\"av-alice\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},"
+              "\"accounts\":["
+              "{\"id\":\"acct-1\",\"label\":\"Alice Smith\",\"handle\":\"@alice\",\"active\":true,"
+              "\"avatar\":{\"ref\":\"av-alice\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}},"
+              "{\"id\":\"acct-2\",\"label\":\"Brand Studio\",\"handle\":\"@brand\",\"active\":false,\"is_brand\":true,"
+              "\"avatar\":{\"ref\":\"av-brand\",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}}"
+              "]}");
+        CHECK(state->ext_account_count == 2U);
+        CHECK(!strcmp(state->ext_accounts[0].avatar_ref, "av-alice"));
+        CHECK(!strcmp(state->ext_accounts[1].avatar_ref, "av-brand"));
+        CHECK(!strcmp(state->ext_active_avatar_ref, "av-alice"));
+        if (strstr(drain(), "\"command\":\"extension-catalogue-browse\"") != NULL) {
+            reply("{\"ok\":true,\"route_id\":\"R\",\"serial\":104,\"items\":[]}");
+        }
+
+        /* Write a valid 1x1 PNG to cache root and seed art_cache for av-alice to verify circular UMBER_IMAGE rendering. */
+        char av_png_path[512];
+        const char *sr = getenv("MUZAITEN_STATE_ROOT");
+        CHECK(sr != NULL);
+        snprintf(av_png_path, sizeof(av_png_path), "%.460s/test-avatar.png", sr);
+        static const unsigned char tiny_png[] = {
+            0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A,0x00,0x00,0x00,0x0D,0x49,0x48,0x44,0x52,
+            0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01,0x08,0x06,0x00,0x00,0x00,0x1F,0x15,0xC4,
+            0x89,0x00,0x00,0x00,0x0D,0x49,0x44,0x41,0x54,0x78,0x9C,0x63,0xD0,0xA8,0xB8,0xF4,
+            0x1F,0x00,0x04,0xB0,0x02,0x72,0xA3,0x2D,0x09,0x49,0x00,0x00,0x00,0x00,0x49,0x45,
+            0x4E,0x44,0xAE,0x42,0x60,0x82
+        };
+        FILE *afp = fopen(av_png_path, "wb");
+        CHECK(afp != NULL && fwrite(tiny_png, 1U, sizeof(tiny_png), afp) == sizeof(tiny_png));
+        fclose(afp);
+
+        mzt_ui_set_view(ui, MZT_VIEW_EXTENSIONS);
+        umber_frame f;
+        /* Before avatar is cached -> monogram "AS" renders inside 28x28 circular button */
+        CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &f));
+        gishur_box b_ac = {0};
+        CHECK(mzt_find_box(&ui->last_gframe, ID_EXT_ACCT_BTN, &b_ac));
+        CHECK(b_ac.width == 28.0f && b_ac.height == 28.0f);
+        bool saw_monogram = false;
+        for (uint32_t i = 0U; i < f.count; ++i) {
+            if (f.commands[i].element == ID_EXT_ACCT_BTN && f.commands[i].kind == UMBER_TEXT &&
+                f.commands[i].text != NULL && strcmp(f.commands[i].text, "AS") == 0) {
+                saw_monogram = true;
+            }
+        }
+        CHECK(saw_monogram);
+
+        /* Hover circular avatar button -> tooltip shows "Account: Alice Smith" */
+        ui->mouse_x = b_ac.x + b_ac.width * 0.5f;
+        ui->mouse_y = b_ac.y + b_ac.height * 0.5f;
+        ui->hover_deadline_ms = mzt_now_ms() - 1.0;
+        CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &f));
+        CHECK(ui->hover_text != NULL && strcmp(ui->hover_text, "Account: Alice Smith") == 0);
+
+        /* Once avatar PNG is cached in art_cache -> circular UMBER_IMAGE with radius 14.0f renders */
+        char av_key[384];
+        mzt_ext_format_avatar_key("example", "c1", "av-alice",
+                                  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", av_key);
+        CHECK(mzt_ipc_artwork_apply_result(client, av_key, "av-alice", "ready", true, av_png_path, 64, 64, 1));
+        CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &f));
+        bool saw_circular_img = false;
+        for (uint32_t i = 0U; i < f.count; ++i) {
+            if (f.commands[i].element == ID_EXT_ACCT_BTN && f.commands[i].kind == UMBER_IMAGE &&
+                f.commands[i].radii[0] >= 13.5f) {
+                saw_circular_img = true;
+            }
+        }
+        CHECK(saw_circular_img);
+
+        /* 2. Clicking second account inside Extensions ... -> Account > submenu invokes extension-account-switch! */
+        mzt_open_ext_hub_overflow_menu(ui, client, 100.0f, 60.0f, state);
+        int acct_sub_parent = -1;
+        for (int ci = 0; ci < ui->ctx_menu.count; ++ci) {
+            if (strcmp(ui->ctx_menu.items[ci].label, "Account") == 0 && ui->ctx_menu.items[ci].has_submenu) {
+                acct_sub_parent = ci;
+                break;
+            }
+        }
+        CHECK(acct_sub_parent >= 0);
+        int asub = ui->ctx_menu.items[acct_sub_parent].submenu_idx;
+        CHECK(asub >= 0 && ui->ctx_menu.submenus[asub].count >= 4);
+        CHECK(mzt_ui_invoke_ctx_sub_action(ui, asub, 1, client, NULL));
+        sent("\"command\":\"extension-account-switch\"");
+        reply("{\"ok\":true,\"extension_id\":\"example\",\"account_id\":\"acct-2\","
+              "\"account_avatar\":{\"ref\":\"av-brand\",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}}");
+        CHECK(!strcmp(state->ext_active_avatar_ref, "av-brand"));
+        /* Account switch triggers follow-up extension-accounts-list and extension-catalogue-browse. */
+        {
+            char *follow = drain();
+            CHECK(strstr(follow, "\"command\":\"extension-accounts-list\"") != NULL);
+            CHECK(strstr(follow, "\"command\":\"extension-catalogue-browse\"") != NULL);
+        }
+        reply("{\"ok\":true,\"extension_id\":\"example\","
+              "\"active_avatar\":{\"ref\":\"av-brand\",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},"
+              "\"accounts\":["
+              "{\"id\":\"acct-1\",\"label\":\"Alice Smith\",\"handle\":\"@alice\",\"active\":false},"
+              "{\"id\":\"acct-2\",\"label\":\"Brand Studio\",\"handle\":\"@brand\",\"active\":true,"
+              "\"avatar\":{\"ref\":\"av-brand\",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}}"
+              "]}");
+        reply("{\"ok\":true,\"route_id\":\"R\",\"serial\":109,\"items\":[]}");
+        if (strstr(drain(), "\"command\":\"extension-catalogue-browse\"") != NULL) {
+            reply("{\"ok\":true,\"route_id\":\"R\",\"serial\":109,\"items\":[]}");
+        }
+        (void)drain();
+
+        /* 3. Clicking Artist #2 in Go to artist > submenu across all 4 surfaces navigates to Artist #2! */
+        /* 3a. Extensions item context menu + 3b. Extensions detail overflow menu */
+        mzt_ext_item det_req = {0};
+        strcpy(det_req.service, "svc");
+        strcpy(det_req.item_type, "album");
+        strcpy(det_req.key, "alb-w2");
+        strcpy(det_req.kind, "release");
+        strcpy(det_req.title, "Wave 2 LP");
+        mzt_ext_visit_detail(ui, client, state, &det_req);
+        sent("extension-catalogue-detail");
+        reply("{\"ok\":true,\"route_id\":\"R\",\"serial\":110,\"total_count\":1,"
+              "\"item\":{\"kind\":\"release\",\"title\":\"Wave 2 LP\","
+              "\"source\":{\"service\":\"svc\",\"item\":\"album\",\"key\":\"alb-w2\"},"
+              "\"credits\":["
+              "{\"name\":\"Alice\",\"join\":\" & \",\"artist\":{\"service\":\"svc\",\"item\":\"artist\",\"key\":\"art-alice\"}},"
+              "{\"name\":\"Bob\",\"artist\":{\"service\":\"svc\",\"item\":\"artist\",\"key\":\"art-bob\"}}]},"
+              "\"items\":[{\"kind\":\"track\",\"title\":\"Duet\",\"artist\":\"Alice & Bob\","
+              "\"source\":{\"service\":\"svc\",\"item\":\"track\",\"key\":\"trk-duet\"},"
+              "\"credits\":["
+              "{\"name\":\"Alice\",\"join\":\" & \",\"artist\":{\"service\":\"svc\",\"item\":\"artist\",\"key\":\"art-alice\"}},"
+              "{\"name\":\"Bob\",\"artist\":{\"service\":\"svc\",\"item\":\"artist\",\"key\":\"art-bob\"}}]}]}");
+
+        /* 3a. Extensions item ctx menu -> Go to artist > Bob -> navigates to art-bob */
+        mzt_open_ext_item_ctx_menu(ui, 120.0f, 120.0f, state, 0);
+        int ga_idx = -1;
+        for (int ci = 0; ci < ui->ctx_menu.count; ++ci) {
+            if (!strcmp(ui->ctx_menu.items[ci].label, "Go to artist") && ui->ctx_menu.items[ci].has_submenu) {
+                ga_idx = ci;
+                break;
+            }
+        }
+        CHECK(ga_idx >= 0);
+        int gasub = ui->ctx_menu.items[ga_idx].submenu_idx;
+        CHECK(gasub >= 0 && ui->ctx_menu.submenus[gasub].count == 2);
+        CHECK(!strcmp(ui->ctx_menu.submenus[gasub].items[0].label, "Alice"));
+        CHECK(!strcmp(ui->ctx_menu.submenus[gasub].items[1].label, "Bob"));
+        CHECK(mzt_ui_invoke_ctx_sub_action(ui, gasub, 1, client, NULL));
+        sent("\"key\":\"art-bob\"");
+        reply("{\"ok\":true,\"route_id\":\"R\",\"serial\":111,\"item\":{\"kind\":\"artist\",\"title\":\"Bob\"},\"items\":[]}");
+
+        /* Re-enter detail root to test 3b. Extensions detail overflow menu -> Go to artist > Bob */
+        mzt_ext_visit_detail(ui, client, state, &det_req);
+        sent("extension-catalogue-detail");
+        reply("{\"ok\":true,\"route_id\":\"R\",\"serial\":112,\"total_count\":1,"
+              "\"item\":{\"kind\":\"release\",\"title\":\"Wave 2 LP\","
+              "\"source\":{\"service\":\"svc\",\"item\":\"album\",\"key\":\"alb-w2\"},"
+              "\"credits\":["
+              "{\"name\":\"Alice\",\"join\":\" & \",\"artist\":{\"service\":\"svc\",\"item\":\"artist\",\"key\":\"art-alice\"}},"
+              "{\"name\":\"Bob\",\"artist\":{\"service\":\"svc\",\"item\":\"artist\",\"key\":\"art-bob\"}}]},"
+              "\"items\":[]}");
+        mzt_open_ext_detail_overflow_menu(ui, 120.0f, 120.0f, state);
+        ga_idx = -1;
+        for (int ci = 0; ci < ui->ctx_menu.count; ++ci) {
+            if (!strcmp(ui->ctx_menu.items[ci].label, "Go to artist") && ui->ctx_menu.items[ci].has_submenu) {
+                ga_idx = ci;
+                break;
+            }
+        }
+        CHECK(ga_idx >= 0);
+        gasub = ui->ctx_menu.items[ga_idx].submenu_idx;
+        CHECK(gasub >= 0 && ui->ctx_menu.submenus[gasub].count == 2);
+        CHECK(mzt_ui_invoke_ctx_sub_action(ui, gasub, 1, client, NULL));
+        sent("\"key\":\"art-bob\"");
+        reply("{\"ok\":true,\"route_id\":\"R\",\"serial\":113,\"item\":{\"kind\":\"artist\",\"title\":\"Bob\"},\"items\":[]}");
+
+        /* 3c. Queue context menu (Main Queue) -> Go to artist > Bob -> sends track-entity-detail for art-bob! */
+        CHECK(mzt_ipc_fetch_queue(client, 0, 50, false));
+        sent("\"command\":\"queue\"");
+        reply("{\"ok\":true,\"tracks\":["
+              "{\"index\":0,\"title\":\"Multi Queue\",\"artist\":\"Alice & Bob\",\"path\":\"muzaiten-ext:example/m2\","
+              "\"occurrence_id\":\"occ-m2\",\"entity_links\":{"
+              "\"artist\":{\"extension_id\":\"example\",\"connection_id\":\"c1\",\"connection_generation\":1,\"process_generation\":1,"
+              "\"type\":\"catalogue-detail\",\"destination\":\"home\",\"service\":\"svc\",\"item\":\"artist\",\"key\":\"art-alice\",\"kind\":\"artist\"},"
+              "\"artists\":["
+              "{\"extension_id\":\"example\",\"connection_id\":\"c1\",\"connection_generation\":1,\"process_generation\":1,"
+              "\"type\":\"catalogue-detail\",\"destination\":\"home\",\"service\":\"svc\",\"item\":\"artist\",\"key\":\"art-alice\",\"kind\":\"artist\",\"name\":\"Alice\"},"
+              "{\"extension_id\":\"example\",\"connection_id\":\"c1\",\"connection_generation\":1,\"process_generation\":1,"
+              "\"type\":\"catalogue-detail\",\"destination\":\"home\",\"service\":\"svc\",\"item\":\"artist\",\"key\":\"art-bob\",\"kind\":\"artist\",\"name\":\"Bob\"}"
+              "]}}]}");
+        mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+        CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &f));
+        CHECK(ui->vis_row_count > 0);
+        gishur_box qrow_box = {0};
+        CHECK(mzt_find_box(&ui->last_gframe, (uint64_t)ID_ROW_BASE, &qrow_box));
+        CHECK(mzt_ui_open_context_menu_at(ui, qrow_box.x + 24.0f,
+                                          qrow_box.y + qrow_box.height * 0.5f, state));
+        ga_idx = -1;
+        for (int ci = 0; ci < ui->ctx_menu.count; ++ci) {
+            if (!strcmp(ui->ctx_menu.items[ci].label, "Go to artist") && ui->ctx_menu.items[ci].has_submenu) {
+                ga_idx = ci;
+                break;
+            }
+        }
+        CHECK(ga_idx >= 0);
+        gasub = ui->ctx_menu.items[ga_idx].submenu_idx;
+        CHECK(gasub >= 0 && ui->ctx_menu.submenus[gasub].count == 2);
+        CHECK(!strcmp(ui->ctx_menu.submenus[gasub].items[0].label, "Alice"));
+        CHECK(!strcmp(ui->ctx_menu.submenus[gasub].items[1].label, "Bob"));
+        CHECK(mzt_ui_invoke_ctx_sub_action(ui, gasub, 1, client, NULL));
+        sent("\"key\":\"art-bob\"");
+        reply("{\"ok\":true}");
+
+        /* 3d. PlayerBar info menu -> Go to artist > Bob -> sends track-entity-detail for art-bob! */
+        CHECK(mzt_ipc_fetch_status(client));
+        sent("\"command\":\"status\"");
+        reply("{\"ok\":true,\"state\":\"Playing\",\"track\":{\"title\":\"Multi Queue\",\"artist\":\"Alice & Bob\","
+              "\"path\":\"muzaiten-ext:example/m2\",\"occurrence_id\":\"occ-m2\","
+              "\"entity_links\":{"
+              "\"artist\":{\"extension_id\":\"example\",\"connection_id\":\"c1\",\"connection_generation\":1,\"process_generation\":1,"
+              "\"type\":\"catalogue-detail\",\"destination\":\"home\",\"service\":\"svc\",\"item\":\"artist\",\"key\":\"art-alice\",\"kind\":\"artist\"},"
+              "\"artists\":["
+              "{\"extension_id\":\"example\",\"connection_id\":\"c1\",\"connection_generation\":1,\"process_generation\":1,"
+              "\"type\":\"catalogue-detail\",\"destination\":\"home\",\"service\":\"svc\",\"item\":\"artist\",\"key\":\"art-alice\",\"kind\":\"artist\",\"name\":\"Alice\"},"
+              "{\"extension_id\":\"example\",\"connection_id\":\"c1\",\"connection_generation\":1,\"process_generation\":1,"
+              "\"type\":\"catalogue-detail\",\"destination\":\"home\",\"service\":\"svc\",\"item\":\"artist\",\"key\":\"art-bob\",\"kind\":\"artist\",\"name\":\"Bob\"}"
+              "]}}}");
+        mzt_open_playerbar_info_ctx_menu(ui, 200.0f, 600.0f, state);
+        ga_idx = -1;
+        for (int ci = 0; ci < ui->ctx_menu.count; ++ci) {
+            if (!strcmp(ui->ctx_menu.items[ci].label, "Go to artist") && ui->ctx_menu.items[ci].has_submenu) {
+                ga_idx = ci;
+                break;
+            }
+        }
+        CHECK(ga_idx >= 0);
+        gasub = ui->ctx_menu.items[ga_idx].submenu_idx;
+        CHECK(gasub >= 0 && ui->ctx_menu.submenus[gasub].count == 2);
+        CHECK(mzt_ui_invoke_ctx_sub_action(ui, gasub, 1, client, NULL));
+        sent("\"key\":\"art-bob\"");
+        reply("{\"ok\":true}");
+
+        remove(av_png_path);
+    }
+
     close(peer);
     mzt_ui_destroy(ui);
     mzt_ipc_destroy(client);

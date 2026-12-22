@@ -5197,6 +5197,157 @@ void mzt_format_album_art_key(const mzt_cat_album *album, char out[384]) {
     artwork_identity(out, fields, sizeof(fields) / sizeof(*fields));
 }
 
+void mzt_ext_format_avatar_key(const char *ext_id, const char *conn_id,
+                               const char *ref, const char *sha256, char out[384]) {
+    out[0] = '\0';
+    if (!ext_id || !*ext_id || !ref || !*ref) return;
+    const char *fields[] = {"avatar", ext_id, conn_id ? conn_id : "", ref, sha256 ? sha256 : ""};
+    artwork_identity(out, fields, sizeof(fields) / sizeof(*fields));
+}
+
+bool mzt_ext_supports_accounts(const mzt_ext_info *ext, const mzt_ipc_state *st) {
+    if (ext == NULL) return false;
+    if (ext->sign_in_available || ext->connection_count > 0 ||
+        ext->account_label[0] != '\0' || ext->account_handle[0] != '\0' ||
+        ext->account_avatar_ref[0] != '\0') {
+        return true;
+    }
+    for (int i = 0; i < ext->granted_count; ++i) {
+        if (strcmp(ext->granted[i], "connections") == 0 ||
+            strcmp(ext->granted[i], "accounts") == 0) {
+            return true;
+        }
+    }
+    if (st != NULL && st->ext_account_count > 0U &&
+        (st->ext_accounts_ext_id[0] == '\0' || strcmp(st->ext_accounts_ext_id, ext->id) == 0)) {
+        return true;
+    }
+    return false;
+}
+
+mzt_ext_acct_btn_mode mzt_ext_acct_button_mode(const mzt_ui *ui, const mzt_ipc_state *st, const mzt_ext_info *ext) {
+    (void)ui;
+    if (ext == NULL || !mzt_ext_supports_accounts(ext, st)) return MZT_EXT_ACCT_BTN_HIDDEN;
+    bool needs_signin = (strcasecmp(ext->state, "needs-sign-in") == 0 ||
+                         strcasecmp(ext->state, "needs_sign_in") == 0);
+    if (needs_signin) return MZT_EXT_ACCT_BTN_SIGN_IN;
+    bool has_live_conn = false;
+    for (int i = 0; i < ext->connection_count; ++i) {
+        if (ext->connections[i].connected && !ext->connections[i].retired) {
+            has_live_conn = true;
+            break;
+        }
+    }
+    bool has_accounts = (st != NULL && st->ext_account_count > 0U &&
+                         (st->ext_accounts_ext_id[0] == '\0' || strcmp(st->ext_accounts_ext_id, ext->id) == 0));
+    if (has_live_conn || has_accounts || ext->account_label[0] != '\0' ||
+        ext->account_handle[0] != '\0' || ext->account_avatar_ref[0] != '\0') {
+        return MZT_EXT_ACCT_BTN_AVATAR;
+    }
+    if (ext->sign_in_available) return MZT_EXT_ACCT_BTN_SIGN_IN;
+    return MZT_EXT_ACCT_BTN_HIDDEN;
+}
+
+bool mzt_ext_active_account_info(const mzt_ipc_state *st, const mzt_ext_info *ext,
+                                 char *conn_out, size_t conn_sz, int64_t *gen_out,
+                                 char *label_out, size_t label_sz,
+                                 char *handle_out, size_t handle_sz,
+                                 char *ref_out, size_t ref_sz,
+                                 char *sha_out, size_t sha_sz) {
+    if (conn_out && conn_sz > 0U) conn_out[0] = '\0';
+    if (gen_out) *gen_out = 0;
+    if (label_out && label_sz > 0U) label_out[0] = '\0';
+    if (handle_out && handle_sz > 0U) handle_out[0] = '\0';
+    if (ref_out && ref_sz > 0U) ref_out[0] = '\0';
+    if (sha_out && sha_sz > 0U) sha_out[0] = '\0';
+    if (ext == NULL) return false;
+
+    const char *cid = "";
+    int64_t cgen = 0;
+    const char *lbl = ext->account_label;
+    const char *hdl = ext->account_handle;
+    const char *ref = ext->account_avatar_ref;
+    const char *sha = ext->account_avatar_sha256;
+
+    for (int i = 0; i < ext->connection_count; ++i) {
+        if (ext->connections[i].connected && !ext->connections[i].retired) {
+            cid = ext->connections[i].connection;
+            cgen = ext->connections[i].generation;
+            if (ext->connections[i].account_label[0] != '\0') lbl = ext->connections[i].account_label;
+            if (ext->connections[i].account_handle[0] != '\0') hdl = ext->connections[i].account_handle;
+            if (ext->connections[i].account_avatar_ref[0] != '\0') {
+                ref = ext->connections[i].account_avatar_ref;
+                sha = ext->connections[i].account_avatar_sha256;
+            }
+            break;
+        }
+    }
+    if (st != NULL) {
+        if (cid[0] == '\0' && strcmp(st->ext_active_id, ext->id) == 0 && st->ext_connection_id[0] != '\0') {
+            cid = st->ext_connection_id;
+            cgen = (int64_t)st->ext_page_session.connection_generation;
+        }
+        bool accts_match = (st->ext_accounts_ext_id[0] == '\0' || strcmp(st->ext_accounts_ext_id, ext->id) == 0);
+        if (accts_match) {
+            for (size_t i = 0U; i < st->ext_account_count; ++i) {
+                if (!st->ext_accounts[i].active) continue;
+                if (st->ext_accounts[i].label[0] != '\0') lbl = st->ext_accounts[i].label;
+                if (st->ext_accounts[i].handle[0] != '\0') hdl = st->ext_accounts[i].handle;
+                if (ref[0] == '\0' && st->ext_accounts[i].avatar_ref[0] != '\0') {
+                    ref = st->ext_accounts[i].avatar_ref;
+                    sha = st->ext_accounts[i].avatar_sha256;
+                }
+                break;
+            }
+        }
+        if (ref[0] == '\0' && st->ext_active_avatar_ref[0] != '\0' &&
+            (st->ext_active_id[0] == '\0' || strcmp(st->ext_active_id, ext->id) == 0)) {
+            ref = st->ext_active_avatar_ref;
+            sha = st->ext_active_avatar_sha256;
+        }
+    }
+
+    if (conn_out && conn_sz > 0U) cat_copy(conn_out, conn_sz, cid);
+    if (gen_out) *gen_out = cgen;
+    if (label_out && label_sz > 0U) cat_copy(label_out, label_sz, lbl ? lbl : "");
+    if (handle_out && handle_sz > 0U) cat_copy(handle_out, handle_sz, hdl ? hdl : "");
+    if (ref_out && ref_sz > 0U) cat_copy(ref_out, ref_sz, ref ? ref : "");
+    if (sha_out && sha_sz > 0U) cat_copy(sha_out, sha_sz, sha ? sha : "");
+    return (cid[0] != '\0' || (lbl && lbl[0] != '\0') || (hdl && hdl[0] != '\0') || (ref && ref[0] != '\0'));
+}
+
+void mzt_account_initials(const char *label, const char *handle, char out[4]) {
+    out[0] = '\0';
+    const char *src = (label != NULL && label[0] != '\0') ? label : ((handle != NULL && handle[0] != '\0') ? handle : "");
+    if (src[0] == '\0') return;
+    while (*src == '@' || *src == ' ' || *src == '\t') ++src;
+    char first = '\0';
+    char second = '\0';
+    bool in_word = false;
+    for (const unsigned char *p = (const unsigned char *)src; *p != '\0'; ++p) {
+        bool alnum = ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9'));
+        if (alnum) {
+            if (!in_word) {
+                char up = (*p >= 'a' && *p <= 'z') ? (char)(*p - 'a' + 'A') : (char)*p;
+                if (first == '\0') first = up;
+                else second = up;
+                in_word = true;
+            }
+        } else if (*p == ' ' || *p == '\t' || *p == '-' || *p == '_' || *p == '.') {
+            in_word = false;
+        }
+    }
+    if (first != '\0') {
+        out[0] = first;
+        if (second != '\0') {
+            out[1] = second;
+            out[2] = '\0';
+        } else {
+            out[1] = '\0';
+        }
+    }
+}
+
 void mzt_ext_nav_clear(mzt_ui *ui) {
     if (ui == NULL) return;
     ui->ext_nav_count = 0;
@@ -7101,6 +7252,7 @@ static void art_sync_add_internal(mzt_art_sync_set *set, const mzt_ipc_state *st
             art_sync_fill_str(&dst->artwork_handle, cand->artwork_handle);
             if (cand->prefer_release) dst->prefer_release = true;
             if (cand->detail) dst->detail = true;
+            if (cand->account_avatar) dst->account_avatar = true;
             if (dst->serial == 0ULL && cand->serial > 0ULL) dst->serial = cand->serial;
 
             const mzt_art_entry *e = mzt_ipc_artwork_entry(st, dst->key);
@@ -7435,6 +7587,29 @@ static void art_sync_prefetch_table_index(art_sync_set *set, mzt_ui *ui, mzt_ipc
     }
 }
 
+static void art_sync_add_ext_avatar(art_sync_set *set, const mzt_ipc_state *st,
+                                    const char *rk, const char *ext_id, const char *conn_id,
+                                    const char *art_ref, const char *sha256, int tier,
+                                    double now_ms, bool ext_ready_changed,
+                                    mzt_ui *tel_ui, mzt_ipc *tel_ipc) {
+    if (rk == NULL || rk[0] == '\0' || ext_id == NULL || ext_id[0] == '\0' ||
+        art_ref == NULL || art_ref[0] == '\0') {
+        return;
+    }
+    mzt_art_sync_item it;
+    memset(&it, 0, sizeof(it));
+    cat_copy(it.key, sizeof(it.key), rk);
+    it.source = MZT_ART_SRC_EXTENSION;
+    it.priority = MZT_ART_PRIO_VIEWPORT;
+    it.tier = tier;
+    it.extension_id = ext_id;
+    it.connection_id = (conn_id != NULL && conn_id[0] != '\0') ? conn_id : NULL;
+    it.artwork_ref = art_ref;
+    it.artwork_sha256 = (sha256 != NULL && sha256[0] != '\0') ? sha256 : NULL;
+    it.account_avatar = true;
+    art_sync_add(set, st, &it, now_ms, ext_ready_changed, tel_ui, tel_ipc);
+}
+
 static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st,
                                      int current_art_tier, int album_art_tier, int row_art_tier,
                                      double now_ms, bool ext_ready_changed, bool enoent_popped) {
@@ -7445,6 +7620,9 @@ static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
     memset(&set, 0, sizeof(set));
     mzt_track *obs_prefetch_tracks = NULL;
     size_t obs_prefetch_count = 0U;
+    char active_av_conn[96] = "";
+    char active_av_ref[256] = "";
+    char active_av_sha[96] = "";
 
     /* Emit opt-in Tier A fallback transitions (zero cost when telemetry disabled). */
     if (mzt_ipc_telemetry_active(st)) {
@@ -7523,6 +7701,37 @@ static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
         if (ui->vis_rs_rows[pos].renders_artwork) rs_renders_art = true;
         art_sync_add_row_internal(&set, st, &ui->vis_rs_rows[pos], rs_row_art_tier,
                                   MZT_ART_PRIO_VIEWPORT, now_ms, ext_ready_changed, ui, ipc);
+    }
+
+    /* P1 (viewport): Active Extension account avatar and open account-picker avatars */
+    if (ui->view == MZT_VIEW_EXTENSIONS && st->conn == MZT_CONN_CONNECTED) {
+        const mzt_ext_info *aext = mzt_pick_browsable_ext(st);
+        if (aext != NULL && mzt_ext_acct_button_mode(ui, st, aext) == MZT_EXT_ACCT_BTN_AVATAR) {
+            (void)mzt_ext_active_account_info(st, aext,
+                                              active_av_conn, sizeof(active_av_conn), NULL,
+                                              NULL, 0U, NULL, 0U,
+                                              active_av_ref, sizeof(active_av_ref),
+                                              active_av_sha, sizeof(active_av_sha));
+            if (active_av_ref[0] != '\0' && set.count < (size_t)MZT_ART_SYNC_MAX_ITEMS) {
+                char rk[384];
+                mzt_ext_format_avatar_key(aext->id, active_av_conn, active_av_ref, active_av_sha, rk);
+                art_sync_add_ext_avatar(&set, st, rk, aext->id, active_av_conn,
+                                        active_av_ref, active_av_sha, 128,
+                                        now_ms, ext_ready_changed, ui, ipc);
+            }
+            if (ui->ext_acct_popover_open &&
+                (st->ext_accounts_ext_id[0] == '\0' || strcmp(st->ext_accounts_ext_id, aext->id) == 0)) {
+                for (size_t ai = 0U; ai < st->ext_account_count && set.count < (size_t)MZT_ART_SYNC_MAX_ITEMS; ++ai) {
+                    const mzt_ext_account *acc = &st->ext_accounts[ai];
+                    if (acc->avatar_ref[0] == '\0') continue;
+                    char rk[384];
+                    mzt_ext_format_avatar_key(aext->id, active_av_conn, acc->avatar_ref, acc->avatar_sha256, rk);
+                    art_sync_add_ext_avatar(&set, st, rk, aext->id, active_av_conn,
+                                            acc->avatar_ref, acc->avatar_sha256, 128,
+                                            now_ms, ext_ready_changed, ui, ipc);
+                }
+            }
+        }
     }
 
     /* P1 (viewport, center-out): Visible Extension catalogue hero & cards/rows */
@@ -8613,6 +8822,16 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
                 if (!ui->ext_scroll_restore) ui->ext_scroll_y = 0.0;
                 mzt_ext_nav_clear(ui);
                 (void)mzt_ipc_ext_catalogue_open(ipc, pick->id, dst);
+                {
+                    char pconn[96] = "";
+                    int64_t pgen = 0;
+                    (void)mzt_ext_active_account_info(st, pick, pconn, sizeof(pconn), &pgen,
+                                                      NULL, 0U, NULL, 0U, NULL, 0U, NULL, 0U);
+                    cat_copy(ui->live_ext_avatar_probe_ext, sizeof(ui->live_ext_avatar_probe_ext), pick->id);
+                    cat_copy(ui->live_ext_avatar_probe_conn, sizeof(ui->live_ext_avatar_probe_conn), pconn);
+                    ui->live_ext_avatar_probe_gen = pgen;
+                    ui->live_ext_avatar_probe_ipc_gen = st->connection_generation;
+                }
                 (void)mzt_ipc_ext_accounts_list(ipc, pick->id);
             }
         } else if (st->ext_route_open && !st->ext_loading && pick != NULL) {
@@ -8631,6 +8850,29 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
                 ui->ext_scroll_y = 0.0;
                 mzt_ext_nav_clear(ui);
                 (void)mzt_ipc_ext_catalogue_browse(ipc, dst, NULL);
+            }
+        }
+
+        /* One-shot accounts.list fetch per connection generation when authenticated extension lacks account_avatar. */
+        if (st->extensions_loaded && pick != NULL &&
+            mzt_ext_acct_button_mode(ui, st, pick) == MZT_EXT_ACCT_BTN_AVATAR) {
+            char pconn[96] = "";
+            char pref[256] = "";
+            int64_t pgen = 0;
+            (void)mzt_ext_active_account_info(st, pick, pconn, sizeof(pconn), &pgen,
+                                              NULL, 0U, NULL, 0U, pref, sizeof(pref), NULL, 0U);
+            if (pref[0] == '\0') {
+                bool probed = (strcmp(ui->live_ext_avatar_probe_ext, pick->id) == 0 &&
+                               strcmp(ui->live_ext_avatar_probe_conn, pconn) == 0 &&
+                               ui->live_ext_avatar_probe_gen == pgen &&
+                               ui->live_ext_avatar_probe_ipc_gen == st->connection_generation);
+                if (!probed) {
+                    cat_copy(ui->live_ext_avatar_probe_ext, sizeof(ui->live_ext_avatar_probe_ext), pick->id);
+                    cat_copy(ui->live_ext_avatar_probe_conn, sizeof(ui->live_ext_avatar_probe_conn), pconn);
+                    ui->live_ext_avatar_probe_gen = pgen;
+                    ui->live_ext_avatar_probe_ipc_gen = st->connection_generation;
+                    (void)mzt_ipc_ext_accounts_list(ipc, pick->id);
+                }
             }
         }
 
@@ -8669,6 +8911,13 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
 
     /* 8. Unified desired-set artwork-sync dispatch (P0 current, P1 center-out viewport, P2 directional prefetch). */
     if (!st->art_sync_unsupported) {
+        bool acct_popover_changed = (ui->ext_acct_popover_open != ui->prev_ext_acct_popover_open);
+        ui->prev_ext_acct_popover_open = ui->ext_acct_popover_open;
+        bool acct_list_changed = (ui->ext_acct_popover_open && ui->seen_ext_accounts_rev != st->ext_accounts_rev);
+        if (ui->ext_acct_popover_open) ui->seen_ext_accounts_rev = st->ext_accounts_rev;
+        if ((acct_popover_changed && ui->ext_acct_popover_open) || acct_list_changed) {
+            ui->art_sync_dirty = true;
+        }
         bool transient_menu_open = (ui->open_menu_idx >= 0 || ui->compact_menu_open ||
                                     ui->ctx_menu.open || ui->ext_dropdown_open ||
                                     ui->ext_acct_popover_open || ui->ext_dest_overflow_open ||

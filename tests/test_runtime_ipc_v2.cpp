@@ -961,6 +961,7 @@ private slots:
     void playlistExtensionTracksCoreAndLegacy();
     void transientCommunityPlaylistsStayTransientAndSaveCopy();
     void remotePlaylistCreateSyncCoreIndependentAndQueueDecoupling();
+    void accountAvatarProtocolCachingAndRetirement();
 };
 
 void RuntimeIpcV2Test::umberActorsAcrossDedupExpiry()
@@ -15991,6 +15992,431 @@ for line in sys.stdin:
     QCOMPARE(coreSyncCommit.value(u"verified"_s).toBool(), true);
     QCOMPARE(coreSyncCommit.value(u"title"_s).toString(), u"Core Mixed List"_s);
     QCOMPARE(coreSyncCommit.value(u"count"_s).toInt(), 2);
+
+    admin.close();
+    fx.stop();
+}
+
+void RuntimeIpcV2Test::accountAvatarProtocolCachingAndRetirement()
+{
+    RuntimeFixture fx;
+    QVERIFY2(fx.seed(), "Failed to seed isolated synthetic profile");
+    const QDir manifestDir(QDir(fx.stateRoot).filePath(QStringLiteral("data/extensions")));
+    QVERIFY(QDir().mkpath(manifestDir.path()));
+
+    const QString extId = QStringLiteral("fixture.ipc.acctavatar");
+    const QString noAcctExtId = QStringLiteral("fixture.ipc.noacct");
+    const QString helperPath = QDir(fx.tempDir.path()).filePath(QStringLiteral("ipc_acct_avatar_helper.py"));
+    const QString noAcctHelperPath = QDir(fx.tempDir.path()).filePath(QStringLiteral("ipc_noacct_helper.py"));
+    const QString fetchLogPath = QDir(fx.tempDir.path()).filePath(QStringLiteral("avatar_fetch.log"));
+
+    {
+        QFile py(helperPath);
+        QVERIFY(py.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QString script = QStringLiteral(R"PY(#!/usr/bin/python3
+import hashlib, json, os, pathlib, struct, sys, zlib
+
+LOG_PATH = pathlib.Path(%1)
+
+def make_png(w, h, r, g, b):
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    rows = b"".join(b"\x00" + bytes([r, g, b, 255]) * w for _ in range(h))
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+AVATARS = {
+    "av-status-1": make_png(64, 64, 40, 120, 210),
+    "av-1": make_png(64, 64, 200, 80, 60),
+    "av-2": make_png(64, 64, 60, 180, 90),
+}
+
+def desc(ref):
+    raw = AVATARS[ref]
+    return {"ref": ref, "sha256": hashlib.sha256(raw).hexdigest(), "width": 64, "height": 64}
+
+def send(kind, **body):
+    print(json.dumps(dict(v=1, type=kind, **body)), flush=True)
+
+context = {}
+next_id = 0
+pending = {}
+staged = {}
+
+def req(tag, method, params):
+    global next_id
+    next_id += 1
+    pending[next_id] = tag
+    send("request", id=next_id, method=method, params=params, deadline_ms=4000)
+
+def reply(rid, **result):
+    send("reply", id=rid, result=result)
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    kind = msg["type"]
+    method = msg.get("method")
+    if kind == "hello":
+        send("hello", protocol_version=1,
+             extension={"id": "fixture.ipc.acctavatar", "version": "1.0.0"},
+             capabilities=msg["granted"])
+        req("connect", "connections.open", {"account": "acct-main", "name": "Avatar Fixture"})
+    elif kind == "reply":
+        tag = pending.pop(msg["id"], None)
+        data = msg.get("result", {})
+        if tag == "connect" and "connection" in data:
+            context = {"connection": data["connection"], "generation": data["generation"]}
+            send("notify", name="status", data=dict(
+                context, capability="catalogue", state="ready",
+                account_label="Alice Status", account_handle="@alice",
+                account_avatar=desc("av-status-1")))
+            send("notify", name="status", data=dict(context, capability="resource.fetch", state="ready"))
+    elif kind == "request":
+        params = msg.get("params") or {}
+        if method == "accounts.list":
+            reply(msg["id"], **context,
+                  active_avatar=desc("av-1"),
+                  accounts=[
+                      {"id": "acct-1", "label": "Alice One", "handle": "@alice1", "active": True, "avatar": desc("av-1")},
+                      {"id": "acct-2", "label": "Brand Studio", "handle": "@brand", "active": False, "is_brand": True, "avatar": desc("av-2")},
+                      {"id": "acct-3", "label": "No Avatar", "handle": "@plain", "active": False},
+                  ])
+        elif method == "accounts.switch":
+            aid = params.get("account_id", "")
+            if aid == "acct-2":
+                reply(msg["id"], **context, account_label="Brand Studio", account_handle="@brand",
+                      account_avatar=desc("av-2"))
+            elif aid == "acct-3":
+                reply(msg["id"], **context, account_label="No Avatar", account_handle="@plain")
+            else:
+                reply(msg["id"], **context, account_label="Alice One", account_handle="@alice1",
+                      account_avatar=desc("av-1"))
+        elif method == "resource.fetch":
+            ticket = params.get("ticket", "")
+            ref = params.get("ref", "")
+            if ref not in AVATARS:
+                send("reply", id=msg["id"], error=dict(context, code="not_found", message="Unknown avatar"))
+                continue
+            png = AVATARS[ref]
+            cache_dir = pathlib.Path(os.environ["MUZAITEN_EXTENSION_CACHE_DIR"])
+            rel = f"staged/{ticket}.png"
+            full = cache_dir / rel
+            full.parent.mkdir(parents=True, exist_ok=True)
+            full.write_bytes(png)
+            staged[ticket] = full
+            with LOG_PATH.open("a", encoding="utf-8") as fh:
+                fh.write(f"fetch:{ref}:target_side={params.get('target_side')}\n")
+            reply(msg["id"], **context, ticket=ticket, path=rel, mime="image/png",
+                  size=len(png), sha256=hashlib.sha256(png).hexdigest())
+        elif method == "resource.consumed":
+            ticket = params.get("ticket", "")
+            p = staged.pop(ticket, None)
+            if p is not None:
+                p.unlink(missing_ok=True)
+            reply(msg["id"], **context, ticket=ticket, released=True)
+        elif method == "shutdown":
+            reply(msg["id"])
+            break
+        else:
+            send("reply", id=msg["id"], error=dict(context, code="unknown_method"))
+)PY").arg(QString::fromUtf8(QJsonDocument(QJsonArray{fetchLogPath}).toJson(QJsonDocument::Compact)).mid(1).chopped(1));
+        QCOMPARE(py.write(script.toUtf8()), script.toUtf8().size());
+        py.close();
+        QVERIFY(QFile::setPermissions(helperPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+    }
+    {
+        QFile py(noAcctHelperPath);
+        QVERIFY(py.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray script = R"PY(#!/usr/bin/python3
+import json, sys
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg["type"] == "hello":
+        print(json.dumps({"v": 1, "type": "hello", "protocol_version": 1,
+                          "extension": {"id": "fixture.ipc.noacct", "version": "1.0.0"},
+                          "capabilities": msg["granted"]}), flush=True)
+    elif msg["type"] == "request" and msg.get("method") == "shutdown":
+        print(json.dumps({"v": 1, "type": "reply", "id": msg["id"], "result": {}}), flush=True)
+        break
+)PY";
+        QCOMPARE(py.write(script), script.size());
+        py.close();
+        QVERIFY(QFile::setPermissions(noAcctHelperPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+    }
+    {
+        const QJsonObject manifest{
+            {QStringLiteral("manifest_version"), 1},
+            {QStringLiteral("id"), extId},
+            {QStringLiteral("name"), QStringLiteral("Avatar Fixture")},
+            {QStringLiteral("version"), QStringLiteral("1.0.0")},
+            {QStringLiteral("executable"), helperPath},
+            {QStringLiteral("protocol_versions"), QJsonArray{1}},
+            {QStringLiteral("capabilities"), QJsonArray{
+                QStringLiteral("connections"),
+                QStringLiteral("catalogue"),
+                QStringLiteral("resource.fetch"),
+            }},
+            {QStringLiteral("destinations"), QJsonArray{QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("home")},
+                {QStringLiteral("label"), QStringLiteral("Home")},
+            }}},
+        };
+        QFile mf(manifestDir.filePath(extId + QStringLiteral(".extension.json")));
+        QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray bytes = QJsonDocument(manifest).toJson();
+        QCOMPARE(mf.write(bytes), bytes.size());
+    }
+    {
+        const QJsonObject manifest{
+            {QStringLiteral("manifest_version"), 1},
+            {QStringLiteral("id"), noAcctExtId},
+            {QStringLiteral("name"), QStringLiteral("No Accounts Fixture")},
+            {QStringLiteral("version"), QStringLiteral("1.0.0")},
+            {QStringLiteral("executable"), noAcctHelperPath},
+            {QStringLiteral("protocol_versions"), QJsonArray{1}},
+            {QStringLiteral("capabilities"), QJsonArray{QStringLiteral("catalogue")}},
+            {QStringLiteral("destinations"), QJsonArray{QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("home")},
+                {QStringLiteral("label"), QStringLiteral("Home")},
+            }}},
+        };
+        QFile mf(manifestDir.filePath(noAcctExtId + QStringLiteral(".extension.json")));
+        QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray bytes = QJsonDocument(manifest).toJson();
+        QCOMPARE(mf.write(bytes), bytes.size());
+    }
+
+    QVERIFY2(fx.start(), "Failed to start isolated muzaiten-runtime");
+
+    JsonIpcClient admin;
+    QVERIFY(admin.connectTo(fx.socketPath));
+    QVERIFY(admin.request(QStringLiteral("hello"), {
+        {QStringLiteral("client_id"), QStringLiteral("avatar-admin")},
+        {QStringLiteral("access_tier"), QStringLiteral("admin")},
+    }).value(QStringLiteral("ok")).toBool());
+
+    QVERIFY(QTest::qWaitFor([&] {
+        return admin.request(QStringLiteral("extensions-status")).value(QStringLiteral("storage_ready")).toBool();
+    }, 10000));
+    QVERIFY(admin.request(QStringLiteral("extensions-enable"), {{QStringLiteral("id"), extId}}).value(QStringLiteral("ok")).toBool());
+    QVERIFY(admin.request(QStringLiteral("extensions-enable"), {{QStringLiteral("id"), noAcctExtId}}).value(QStringLiteral("ok")).toBool());
+    QVERIFY(admin.request(QStringLiteral("extensions-connect"), {{QStringLiteral("id"), extId}}).value(QStringLiteral("ok")).toBool());
+    QVERIFY2(waitForExtensionCatalogueReady(admin, extId), "Avatar fixture did not become ready");
+
+    auto findExtStatus = [&](const QString &id) -> QJsonObject {
+        const QJsonObject st = admin.request(QStringLiteral("extensions-status"), {{QStringLiteral("id"), id}});
+        const QJsonArray arr = st.value(QStringLiteral("extensions")).toArray();
+        return arr.isEmpty() ? QJsonObject{} : arr.at(0).toObject();
+    };
+
+    // 1. Accountless extension omits account_avatar cleanly.
+    const QJsonObject noAcctSt = findExtStatus(noAcctExtId);
+    QVERIFY(!noAcctSt.isEmpty());
+    QVERIFY(!noAcctSt.contains(QStringLiteral("account_avatar")));
+    QVERIFY(noAcctSt.value(QStringLiteral("connections")).toArray().isEmpty());
+
+    // 2. Status notification populates account_avatar on both extension status and connected connection.
+    QJsonObject extSt;
+    QVERIFY(QTest::qWaitFor([&] {
+        extSt = findExtStatus(extId);
+        return extSt.value(QStringLiteral("account_avatar")).toObject().value(QStringLiteral("ref")).toString()
+            == QStringLiteral("av-status-1");
+    }, 5000));
+    QCOMPARE(extSt.value(QStringLiteral("account_label")).toString(), QStringLiteral("Alice Status"));
+    const QJsonArray conns = extSt.value(QStringLiteral("connections")).toArray();
+    QCOMPARE(conns.size(), 1);
+    const QJsonObject connObj = conns.at(0).toObject();
+    const QString connId = connObj.value(QStringLiteral("connection")).toString();
+    const qint64 connGen = connObj.value(QStringLiteral("generation")).toInteger(0);
+    QVERIFY(!connId.isEmpty() && connGen > 0);
+    QCOMPARE(connObj.value(QStringLiteral("account_avatar")).toObject().value(QStringLiteral("ref")).toString(),
+             QStringLiteral("av-status-1"));
+
+    // 3. Unauthorized avatar ref is rejected without calling resource.fetch.
+    const QJsonObject unauthRep = admin.request(QStringLiteral("artwork-resolve"), {
+        {QStringLiteral("source"), QStringLiteral("extension")},
+        {QStringLiteral("extension_id"), extId},
+        {QStringLiteral("connection_id"), connId},
+        {QStringLiteral("artwork_ref"), QStringLiteral("av-1")},
+        {QStringLiteral("account_avatar"), true},
+        {QStringLiteral("size"), 128},
+        {QStringLiteral("delivery"), QStringLiteral("path")},
+    }, 5000);
+    QVERIFY(unauthRep.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(unauthRep.value(QStringLiteral("status")).toString(), QStringLiteral("transient_missing"));
+    QVERIFY(!QFile::exists(fetchLogPath));
+
+    // 4. Authorized status avatar fetches via resource.fetch (target_side=128) and caches in ArtworkStore.
+    const QJsonObject statusAvRep = admin.request(QStringLiteral("artwork-resolve"), {
+        {QStringLiteral("source"), QStringLiteral("extension")},
+        {QStringLiteral("extension_id"), extId},
+        {QStringLiteral("connection_id"), connId},
+        {QStringLiteral("artwork_ref"), QStringLiteral("av-status-1")},
+        {QStringLiteral("account_avatar"), true},
+        {QStringLiteral("size"), 128},
+        {QStringLiteral("delivery"), QStringLiteral("path")},
+    }, 10000);
+    QVERIFY2(statusAvRep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(statusAvRep).toJson(QJsonDocument::Compact)));
+    QCOMPARE(statusAvRep.value(QStringLiteral("status")).toString(), QStringLiteral("ready"));
+    QVERIFY(QFile::exists(statusAvRep.value(QStringLiteral("path")).toString()));
+
+    auto readFetchLog = [&]() -> QStringList {
+        QFile f(fetchLogPath);
+        if (!f.open(QIODevice::ReadOnly)) return {};
+        return QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    };
+    const QStringList log1 = readFetchLog();
+    QCOMPARE(log1.size(), 1);
+    QCOMPARE(log1.at(0), QStringLiteral("fetch:av-status-1:target_side=128"));
+
+    // Second resolve for same authorized avatar hits ArtworkStore cache without another resource.fetch.
+    const QJsonObject statusAvWarm = admin.request(QStringLiteral("artwork-resolve"), {
+        {QStringLiteral("source"), QStringLiteral("extension")},
+        {QStringLiteral("extension_id"), extId},
+        {QStringLiteral("connection_id"), connId},
+        {QStringLiteral("artwork_ref"), QStringLiteral("av-status-1")},
+        {QStringLiteral("account_avatar"), true},
+        {QStringLiteral("size"), 128},
+        {QStringLiteral("delivery"), QStringLiteral("path")},
+    }, 5000);
+    QCOMPARE(statusAvWarm.value(QStringLiteral("status")).toString(), QStringLiteral("ready"));
+    QCOMPARE(readFetchLog().size(), 1);
+
+    // 5. extension-accounts-list returns per-account avatar + top-level active_avatar, updates active status,
+    // retires av-status-1, and authorizes both av-1 and av-2.
+    const QJsonObject listRep = admin.request(QStringLiteral("extension-accounts-list"), {
+        {QStringLiteral("extension_id"), extId},
+    }, 10000);
+    QVERIFY2(listRep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(listRep).toJson(QJsonDocument::Compact)));
+    QCOMPARE(listRep.value(QStringLiteral("active_avatar")).toObject().value(QStringLiteral("ref")).toString(),
+             QStringLiteral("av-1"));
+    const QJsonArray accounts = listRep.value(QStringLiteral("accounts")).toArray();
+    QCOMPARE(accounts.size(), 3);
+    QCOMPARE(accounts.at(0).toObject().value(QStringLiteral("avatar")).toObject().value(QStringLiteral("ref")).toString(),
+             QStringLiteral("av-1"));
+    QCOMPARE(accounts.at(1).toObject().value(QStringLiteral("avatar")).toObject().value(QStringLiteral("ref")).toString(),
+             QStringLiteral("av-2"));
+    QVERIFY(!accounts.at(2).toObject().contains(QStringLiteral("avatar")));
+
+    extSt = findExtStatus(extId);
+    QCOMPARE(extSt.value(QStringLiteral("account_avatar")).toObject().value(QStringLiteral("ref")).toString(),
+             QStringLiteral("av-1"));
+
+    // av-status-1 is now retired (not even warm cache reuse allowed).
+    const QJsonObject retiredRep = admin.request(QStringLiteral("artwork-resolve"), {
+        {QStringLiteral("source"), QStringLiteral("extension")},
+        {QStringLiteral("extension_id"), extId},
+        {QStringLiteral("connection_id"), connId},
+        {QStringLiteral("artwork_ref"), QStringLiteral("av-status-1")},
+        {QStringLiteral("account_avatar"), true},
+        {QStringLiteral("size"), 128},
+        {QStringLiteral("delivery"), QStringLiteral("path")},
+    }, 5000);
+    QCOMPARE(retiredRep.value(QStringLiteral("status")).toString(), QStringLiteral("transient_missing"));
+
+    // av-2 (listed non-active account) is authorized via artwork-sync too!
+    const QJsonObject syncAv2Rep = admin.request(QStringLiteral("artwork-sync"), {
+        {QStringLiteral("idle_ms"), 500},
+        {QStringLiteral("items"), QJsonArray{QJsonObject{
+            {QStringLiteral("key"), QStringLiteral("1:avatar-sync-av2")},
+            {QStringLiteral("source"), QStringLiteral("extension")},
+            {QStringLiteral("priority"), QStringLiteral("viewport")},
+            {QStringLiteral("tier"), 128},
+            {QStringLiteral("resident"), false},
+            {QStringLiteral("extension_id"), extId},
+            {QStringLiteral("connection_id"), connId},
+            {QStringLiteral("artwork_ref"), QStringLiteral("av-2")},
+            {QStringLiteral("account_avatar"), true},
+        }}},
+    }, 10000);
+    QVERIFY2(syncAv2Rep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(syncAv2Rep).toJson(QJsonDocument::Compact)));
+    QVERIFY(QTest::qWaitFor([&] {
+        const QJsonObject check = admin.request(QStringLiteral("artwork-sync"), {
+            {QStringLiteral("idle_ms"), 500},
+            {QStringLiteral("items"), QJsonArray{QJsonObject{
+                {QStringLiteral("key"), QStringLiteral("1:avatar-sync-av2")},
+                {QStringLiteral("source"), QStringLiteral("extension")},
+                {QStringLiteral("priority"), QStringLiteral("viewport")},
+                {QStringLiteral("tier"), 128},
+                {QStringLiteral("resident"), false},
+                {QStringLiteral("extension_id"), extId},
+                {QStringLiteral("connection_id"), connId},
+                {QStringLiteral("artwork_ref"), QStringLiteral("av-2")},
+                {QStringLiteral("account_avatar"), true},
+            }}},
+        }, 5000);
+        const QJsonArray results = check.value(QStringLiteral("results")).toArray();
+        return !results.isEmpty()
+            && results.at(0).toObject().value(QStringLiteral("status")).toString() == QStringLiteral("ready")
+            && QFile::exists(results.at(0).toObject().value(QStringLiteral("path")).toString());
+    }, 10000));
+
+    // Retired av-status-1 via artwork-sync also returns transient_missing immediately without resource.fetch.
+    const QJsonObject syncRetiredRep = admin.request(QStringLiteral("artwork-sync"), {
+        {QStringLiteral("idle_ms"), 500},
+        {QStringLiteral("items"), QJsonArray{QJsonObject{
+            {QStringLiteral("key"), QStringLiteral("2:avatar-sync-retired")},
+            {QStringLiteral("source"), QStringLiteral("extension")},
+            {QStringLiteral("priority"), QStringLiteral("viewport")},
+            {QStringLiteral("tier"), 128},
+            {QStringLiteral("resident"), false},
+            {QStringLiteral("extension_id"), extId},
+            {QStringLiteral("connection_id"), connId},
+            {QStringLiteral("artwork_ref"), QStringLiteral("av-status-1")},
+            {QStringLiteral("account_avatar"), true},
+        }}},
+    }, 5000);
+    QVERIFY(syncRetiredRep.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(syncRetiredRep.value(QStringLiteral("results")).toArray().at(0).toObject()
+                 .value(QStringLiteral("status")).toString(),
+             QStringLiteral("transient_missing"));
+
+    // 6. accounts.switch updates account_avatar, and switching to avatarless account clears it.
+    const QJsonObject sw2Rep = admin.request(QStringLiteral("extension-account-switch"), {
+        {QStringLiteral("extension_id"), extId},
+        {QStringLiteral("account_id"), QStringLiteral("acct-2")},
+    }, 10000);
+    QVERIFY(sw2Rep.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(sw2Rep.value(QStringLiteral("account_avatar")).toObject().value(QStringLiteral("ref")).toString(),
+             QStringLiteral("av-2"));
+    QCOMPARE(findExtStatus(extId).value(QStringLiteral("account_avatar")).toObject().value(QStringLiteral("ref")).toString(),
+             QStringLiteral("av-2"));
+
+    const QJsonObject sw3Rep = admin.request(QStringLiteral("extension-account-switch"), {
+        {QStringLiteral("extension_id"), extId},
+        {QStringLiteral("account_id"), QStringLiteral("acct-3")},
+    }, 10000);
+    QVERIFY(sw3Rep.value(QStringLiteral("ok")).toBool());
+    QVERIFY(!sw3Rep.contains(QStringLiteral("account_avatar")));
+    QVERIFY(!findExtStatus(extId).contains(QStringLiteral("account_avatar")));
+
+    // 7. Removing connection (disconnect/sign-out) retires all account avatar descriptors.
+    QVERIFY(admin.request(QStringLiteral("extensions-remove-connection"), {
+        {QStringLiteral("id"), extId},
+        {QStringLiteral("connection"), connId},
+        {QStringLiteral("generation"), connGen},
+    }, 10000).value(QStringLiteral("ok")).toBool());
+    QVERIFY(QTest::qWaitFor([&] {
+        const QJsonObject st = findExtStatus(extId);
+        return !st.contains(QStringLiteral("account_avatar"));
+    }, 5000));
+    const QJsonObject afterRemoveRep = admin.request(QStringLiteral("artwork-resolve"), {
+        {QStringLiteral("source"), QStringLiteral("extension")},
+        {QStringLiteral("extension_id"), extId},
+        {QStringLiteral("connection_id"), connId},
+        {QStringLiteral("artwork_ref"), QStringLiteral("av-2")},
+        {QStringLiteral("account_avatar"), true},
+        {QStringLiteral("size"), 128},
+        {QStringLiteral("delivery"), QStringLiteral("path")},
+    }, 5000);
+    QCOMPARE(afterRemoveRep.value(QStringLiteral("status")).toString(), QStringLiteral("transient_missing"));
 
     admin.close();
     fx.stop();

@@ -167,6 +167,17 @@ public:
         const QString &mediaItem = {});
     // Read-only check of whether extension artwork fetching can be dispatched for (extensionId, connectionId).
     bool canFetchTrackArtwork(const QString &extensionId, const QString &connectionId) const;
+    // Current active account avatar descriptor for an extension's live binding, if any.
+    std::optional<ExtensionArtworkDescriptor> activeAccountAvatar(const QString &extensionId) const;
+    // Connection-scoped account avatar authorization and verified byte fetch for ArtworkStore ingestion.
+    bool canFetchAccountAvatar(const QString &extensionId, const QString &connectionId, const QString &artworkRef) const;
+    Async::RequestId requestAccountAvatarBytes(
+        const QString &extensionId, const QString &connectionId,
+        const QString &artworkRef,
+        std::function<void(ExtensionArtwork::VerifiedBytes, QString)> done,
+        const QString &sha256Hex = {},
+        int targetTier = 128,
+        bool highPriority = false);
     // Idle helpers accept the request on their next normal launch.
     struct ArtworkClearRequests {
         int sent = 0;

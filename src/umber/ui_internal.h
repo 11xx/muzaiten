@@ -254,6 +254,12 @@ typedef struct mzt_files_visit {
     bool freeroam;
 } mzt_files_visit;
 
+typedef enum mzt_ext_acct_btn_mode {
+    MZT_EXT_ACCT_BTN_HIDDEN = 0,
+    MZT_EXT_ACCT_BTN_SIGN_IN,
+    MZT_EXT_ACCT_BTN_AVATAR,
+} mzt_ext_acct_btn_mode;
+
 typedef struct mzt_ext_nav_entry {
     bool is_detail;
     char observed_account[128];
@@ -1597,6 +1603,12 @@ struct mzt_ui {
     bool compact_menu_open;
     bool ext_dropdown_open;
     bool ext_acct_popover_open;
+    bool prev_ext_acct_popover_open;
+    uint64_t seen_ext_accounts_rev;
+    char live_ext_avatar_probe_ext[96];
+    char live_ext_avatar_probe_conn[96];
+    int64_t live_ext_avatar_probe_gen;
+    uint64_t live_ext_avatar_probe_ipc_gen;
     bool ext_dest_overflow_open;
     bool volume_popover_open;
     bool heart_menu_open;
@@ -2548,6 +2560,20 @@ void mzt_ctx_sub_close(mzt_ui *ui);
 mzt_ctx_submenu *mzt_ctx_active_submenu(mzt_ui *ui, int *out_sub_idx);
 const mzt_ctx_submenu *mzt_ctx_active_submenu_const(const mzt_ui *ui, int *out_sub_idx);
 void mzt_open_ext_item_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st, int item_idx);
+void mzt_open_ext_hub_overflow_menu(mzt_ui *ui, mzt_ipc *ipc, float mx, float my, const mzt_ipc_state *st);
+void mzt_open_ext_detail_overflow_menu(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st);
+void mzt_open_playerbar_info_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st);
+bool mzt_ext_supports_accounts(const mzt_ext_info *ext, const mzt_ipc_state *st);
+mzt_ext_acct_btn_mode mzt_ext_acct_button_mode(const mzt_ui *ui, const mzt_ipc_state *st, const mzt_ext_info *ext);
+bool mzt_ext_active_account_info(const mzt_ipc_state *st, const mzt_ext_info *ext,
+                                 char *conn_out, size_t conn_sz, int64_t *gen_out,
+                                 char *label_out, size_t label_sz,
+                                 char *handle_out, size_t handle_sz,
+                                 char *ref_out, size_t ref_sz,
+                                 char *sha_out, size_t sha_sz);
+void mzt_ext_format_avatar_key(const char *ext_id, const char *conn_id,
+                               const char *ref, const char *sha256, char out[384]);
+void mzt_account_initials(const char *label, const char *handle, char out[4]);
 void mzt_ctx_menu_update_hover(mzt_ui *ui, float mx, float my);
 const char *mzt_menu_key_hint(mzt_ui *ui, const mzt_ipc_state *st, const mzt_menu_entry *e);
 const char *mzt_context_key_hint(mzt_ui *ui, const mzt_ipc_state *st, const mzt_ctx_item *it);

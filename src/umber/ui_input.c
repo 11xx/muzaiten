@@ -172,6 +172,7 @@ typedef enum mzt_ctx_action {
     CTX_EXT_HUB_CUSTOMIZE_TABS,
     CTX_EXT_HUB_CUSTOMIZE_SHELVES,
     CTX_EXT_HUB_EXT_ACTION,
+    CTX_EXT_HUB_SWITCH_ACCOUNT,
     CTX_EXT_HUB_MANAGE,
     CTX_EXT_SEC_TOGGLE,
     CTX_EXT_SEC_HIDE,
@@ -4365,6 +4366,142 @@ static void add_ephemeral_queue_actions(mzt_ui *ui, const char *path) {
     }
 }
 
+static int collect_track_nav_artists(const mzt_track_navigation *nav, int out_indices[MZT_TRACK_MAX_NAV_ARTISTS]) {
+    if (nav == NULL) return 0;
+    int count = 0;
+    int limit = nav->nav_artist_count;
+    if (limit > MZT_TRACK_MAX_NAV_ARTISTS) limit = MZT_TRACK_MAX_NAV_ARTISTS;
+    for (int i = 0; i < limit; ++i) {
+        const mzt_nav_artist *na = &nav->nav_artists[i];
+        if (na->key[0] == '\0') continue;
+        bool dup = false;
+        for (int j = 0; j < count; ++j) {
+            const mzt_nav_artist *prev = &nav->nav_artists[out_indices[j]];
+            if (strcmp(prev->key, na->key) == 0 &&
+                strcmp(prev->service, na->service) == 0 &&
+                strcmp(prev->item, na->item) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) out_indices[count++] = i;
+    }
+    return count;
+}
+
+static bool add_track_nav_go_to_artist_menu(mzt_ui *ui, const mzt_track_navigation *nav,
+                                            bool allow_local_fallback, mzt_ctx_action action_id) {
+    int idxs[MZT_TRACK_MAX_NAV_ARTISTS];
+    int count = collect_track_nav_artists(nav, idxs);
+    if (count == 0 && nav != NULL && nav->artist.key[0] != '\0') {
+        mzt_ctx_menu_add_item(ui, "Go to artist", NULL, action_id, -1, NULL);
+        return true;
+    }
+    if (count == 0) {
+        if (!allow_local_fallback) return false;
+        mzt_ctx_menu_add_item(ui, "Go to artist", NULL, action_id, -1, NULL);
+        return true;
+    }
+    if (count == 1) {
+        mzt_ctx_menu_add_item(ui, "Go to artist", NULL, action_id, idxs[0], NULL);
+        return true;
+    }
+    int sub = mzt_ctx_add_submenu(ui, "Go to artist");
+    if (sub < 0) {
+        mzt_ctx_menu_add_item(ui, "Go to artist", NULL, action_id, idxs[0], NULL);
+        return true;
+    }
+    for (int k = 0; k < count; ++k) {
+        const mzt_nav_artist *na = &nav->nav_artists[idxs[k]];
+        char fallback[32];
+        const char *lbl = na->name[0] != '\0' ? na->name : (snprintf(fallback, sizeof(fallback), "Artist %d", k + 1), fallback);
+        mzt_ctx_sub_add_item(ui, sub, lbl, NULL, action_id, idxs[k], NULL);
+    }
+    return true;
+}
+
+static bool resolve_track_nav_artist_link(const mzt_track_navigation *nav, int nav_artist_idx,
+                                          mzt_entity_link *out_link) {
+    if (nav == NULL || out_link == NULL) return false;
+    if (nav_artist_idx >= 0 && nav_artist_idx < nav->nav_artist_count &&
+        nav_artist_idx < MZT_TRACK_MAX_NAV_ARTISTS &&
+        nav->nav_artists[nav_artist_idx].key[0] != '\0') {
+        const mzt_nav_artist *na = &nav->nav_artists[nav_artist_idx];
+        *out_link = nav->artist;
+        if (na->destination[0] != '\0') cat_copy(out_link->destination, sizeof(out_link->destination), na->destination);
+        cat_copy(out_link->service, sizeof(out_link->service), na->service);
+        cat_copy(out_link->item, sizeof(out_link->item), na->item);
+        cat_copy(out_link->key, sizeof(out_link->key), na->key);
+        cat_copy(out_link->kind, sizeof(out_link->kind), "artist");
+        cat_copy(out_link->name, sizeof(out_link->name), na->name);
+        return true;
+    }
+    if (nav->artist.key[0] != '\0') {
+        *out_link = nav->artist;
+        return true;
+    }
+    return false;
+}
+
+static int collect_ext_item_artists(const mzt_ext_item *src, int out_indices[MZT_EXT_MAX_CREDITS]) {
+    if (src == NULL) return 0;
+    int count = 0;
+    int limit = src->credit_count;
+    if (limit > MZT_EXT_MAX_CREDITS) limit = MZT_EXT_MAX_CREDITS;
+    for (int i = 0; i < limit; ++i) {
+        const mzt_ext_credit *cr = &src->credits[i];
+        if (!cr->has_artist || cr->artist_key[0] == '\0') continue;
+        bool dup = false;
+        for (int j = 0; j < count; ++j) {
+            const mzt_ext_credit *prev = &src->credits[out_indices[j]];
+            if (strcmp(prev->artist_key, cr->artist_key) == 0 &&
+                strcmp(prev->artist_service, cr->artist_service) == 0 &&
+                strcmp(prev->artist_item, cr->artist_item) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) out_indices[count++] = i;
+    }
+    return count;
+}
+
+static bool ext_item_has_linked_artist(const mzt_ext_item *src) {
+    if (src == NULL) return false;
+    int idxs[MZT_EXT_MAX_CREDITS];
+    if (collect_ext_item_artists(src, idxs) > 0) return true;
+    return src->artist_key[0] != '\0';
+}
+
+static bool add_ext_item_go_to_artist_menu(mzt_ui *ui, const mzt_ext_item *src, int item_idx) {
+    if (src == NULL) return false;
+    int idxs[MZT_EXT_MAX_CREDITS];
+    int count = collect_ext_item_artists(src, idxs);
+    if (count == 0) {
+        if (src->artist_key[0] == '\0') return false;
+        mzt_ctx_menu_add_item(ui, "Go to artist", NULL, CTX_EXT_GO_TO_ARTIST, item_idx, src->artist_key);
+        return true;
+    }
+    if (count == 1) {
+        const mzt_ext_credit *cr = &src->credits[idxs[0]];
+        mzt_ctx_menu_add_item(ui, "Go to artist", NULL, CTX_EXT_GO_TO_ARTIST, item_idx, cr->artist_key);
+        return true;
+    }
+    int sub = mzt_ctx_add_submenu(ui, "Go to artist");
+    if (sub < 0) {
+        const mzt_ext_credit *cr = &src->credits[idxs[0]];
+        mzt_ctx_menu_add_item(ui, "Go to artist", NULL, CTX_EXT_GO_TO_ARTIST, item_idx, cr->artist_key);
+        return true;
+    }
+    for (int k = 0; k < count; ++k) {
+        const mzt_ext_credit *cr = &src->credits[idxs[k]];
+        char fallback[32];
+        const char *lbl = cr->name[0] != '\0' ? cr->name : (snprintf(fallback, sizeof(fallback), "Artist %d", k + 1), fallback);
+        mzt_ctx_sub_add_item(ui, sub, lbl, NULL, CTX_EXT_GO_TO_ARTIST, item_idx, cr->artist_key);
+    }
+    return true;
+}
+
 static void add_rating_submenu(mzt_ui *ui, const mzt_ipc_state *st, const char *path,
                                bool include_review_file_ratings) {
     if (path == NULL || !path[0]) return;
@@ -4543,9 +4680,9 @@ static void open_track_ctx_menu(mzt_ui *ui, float mx, float my,
 
     /* 4. Navigation */
     mzt_ctx_menu_add_sep(ui);
-    if (ui->ctx_menu.target_navigation.artist.key[0] != '\0' || ui->ctx_menu.target_artist[0] != '\0') {
-        mzt_ctx_menu_add_item(ui, "Go to artist", NULL, CTX_TRACK_GO_TO_ARTIST, 0, NULL);
-    }
+    (void)add_track_nav_go_to_artist_menu(ui, &ui->ctx_menu.target_navigation,
+                                          ui->ctx_menu.target_artist[0] != '\0',
+                                          CTX_TRACK_GO_TO_ARTIST);
     if (ui->ctx_menu.target_navigation.album.key[0] != '\0' || ui->ctx_menu.target_album[0] != '\0') {
         mzt_ctx_menu_add_item(ui, "Go to album", NULL, CTX_TRACK_GO_TO_ALBUM, 0, NULL);
     }
@@ -4702,7 +4839,8 @@ static void open_history_ctx_menu(mzt_ui *ui, float mx, float my, int row, const
 
     /* 4. Navigation */
     {
-        bool has_artist = (tr != NULL && tr->navigation.artist.key[0] != '\0') || artist[0] != '\0';
+        bool has_artist = (tr != NULL && (tr->navigation.artist.key[0] != '\0' || tr->navigation.nav_artist_count > 0)) ||
+                          artist[0] != '\0';
         bool has_album = (tr != NULL && tr->navigation.album.key[0] != '\0') || album[0] != '\0';
         char file_id[128] = "";
         bool has_local = has_path && !ext_id[0] && !conn_id[0] &&
@@ -4710,7 +4848,8 @@ static void open_history_ctx_menu(mzt_ui *ui, float mx, float my, int row, const
         if (has_artist || has_album || has_local || has_path) {
             mzt_ctx_menu_add_sep(ui);
             if (has_artist) {
-                mzt_ctx_menu_add_item(ui, "Go to artist", NULL, CTX_TRACK_GO_TO_ARTIST, 0, NULL);
+                (void)add_track_nav_go_to_artist_menu(ui, tr ? &tr->navigation : NULL,
+                                                      artist[0] != '\0', CTX_TRACK_GO_TO_ARTIST);
             }
             if (has_album) {
                 mzt_ctx_menu_add_item(ui, "Go to album", NULL, CTX_TRACK_GO_TO_ALBUM, 0, NULL);
@@ -4850,8 +4989,8 @@ static void open_queue_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_visibl
         /* 4. Navigation */
         if (track_ok) {
             mzt_ctx_menu_add_sep(ui);
-            if ((nav->local_library && track->artist[0] != '\0') || nav->artist.key[0] != '\0')
-                mzt_ctx_menu_add_item(ui, "Go to artist", NULL, CTX_Q_GO_TO_ARTIST, 0, NULL);
+            (void)add_track_nav_go_to_artist_menu(ui, nav, nav->local_library && track->artist[0] != '\0',
+                                                  CTX_Q_GO_TO_ARTIST);
             if ((nav->local_library && track->album[0] != '\0') || nav->album.key[0] != '\0')
                 mzt_ctx_menu_add_item(ui, "Go to album", NULL, CTX_Q_GO_TO_ALBUM, 0, NULL);
             mzt_ctx_menu_add_item(ui, "Find track at source", NULL, CTX_Q_LOCATE_SOURCE, 0, NULL);
@@ -4954,7 +5093,7 @@ static void open_playerbar_info_ctx_menu(mzt_ui *ui, float mx, float my, const m
         cat_copy(ui->ctx_menu.target_occ, sizeof(ui->ctx_menu.target_occ), st->current_occurrence_id);
         ui->ctx_menu.target_navigation = st->current_navigation;
     }
-    mzt_ctx_menu_add_item(ui, "Go to artist", NULL, CTX_PB_GO_TO_ARTIST, 0, NULL);
+    (void)add_track_nav_go_to_artist_menu(ui, st ? &st->current_navigation : NULL, true, CTX_PB_GO_TO_ARTIST);
     mzt_ctx_menu_add_item(ui, "Go to album", NULL, CTX_PB_GO_TO_ALBUM, 0, NULL);
     mzt_ctx_menu_add_item(ui, "Find playing track at source", NULL, CTX_PB_FIND_LIBRARY, 0, NULL);
     const char *file = player_file(st);
@@ -5047,7 +5186,7 @@ static void open_ext_section_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_
     }
 }
 
-static void open_ext_hub_overflow_menu(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st) {
+static void open_ext_hub_overflow_menu(mzt_ui *ui, mzt_ipc *ipc, float mx, float my, const mzt_ipc_state *st) {
     mzt_ctx_menu_begin(ui, mx, my);
     mzt_ctx_menu_add_item(ui, "Refresh", NULL, CTX_EXT_HUB_REFRESH, 0, NULL);
     mzt_ctx_menu_add_item(ui, "Customize extension tabs...", NULL, CTX_EXT_HUB_CUSTOMIZE_TABS, 0, NULL);
@@ -5067,6 +5206,70 @@ static void open_ext_hub_overflow_menu(mzt_ui *ui, float mx, float my, const mzt
                 }
                 mzt_ctx_menu_add_item(ui, ad->label, NULL, CTX_EXT_HUB_EXT_ACTION, ai, ad->id);
             }
+        }
+    }
+    if (aext != NULL && mzt_ext_supports_accounts(aext, st)) {
+        mzt_ctx_menu_add_sep(ui);
+        int asub = mzt_ctx_add_submenu(ui, "Account");
+        if (asub >= 0) {
+            bool accts_match = (st != NULL && (st->ext_accounts_ext_id[0] == '\0' ||
+                                               strcmp(st->ext_accounts_ext_id, aext->id) == 0));
+            size_t acnt = (st != NULL && accts_match) ? st->ext_account_count : 0U;
+            if (acnt > 0U) {
+                size_t max_rows = (size_t)(MZT_CTX_SUB_MAX_ITEMS - 2);
+                for (size_t ai = 0U; ai < acnt && ai < max_rows; ++ai) {
+                    const mzt_ext_account *acc = &st->ext_accounts[ai];
+                    const char *albl = acc->label[0] ? acc->label : (acc->handle[0] ? acc->handle : acc->id);
+                    char disp[264];
+                    if (acc->handle[0] != '\0' && strcmp(acc->handle, albl) != 0) {
+                        snprintf(disp, sizeof(disp), "%s (%s)", albl, acc->handle);
+                    } else {
+                        snprintf(disp, sizeof(disp), "%s", albl);
+                    }
+                    mzt_ctx_sub_add_check(ui, asub, disp, acc->active, CTX_EXT_HUB_SWITCH_ACCOUNT, (int)ai, acc->id);
+                }
+            } else {
+                char acct_lbl[128] = "", acct_hdl[128] = "";
+                (void)mzt_ext_active_account_info(st, aext, NULL, 0U, NULL,
+                                                  acct_lbl, sizeof(acct_lbl),
+                                                  acct_hdl, sizeof(acct_hdl),
+                                                  NULL, 0U, NULL, 0U);
+                bool needs_signin = (strcasecmp(aext->state, "needs-sign-in") == 0 ||
+                                     strcasecmp(aext->state, "needs_sign_in") == 0);
+                if (acct_lbl[0] != '\0' || acct_hdl[0] != '\0') {
+                    const char *cur_lbl = acct_lbl[0] ? acct_lbl : acct_hdl;
+                    mzt_ctx_sub_add_check(ui, asub, cur_lbl, true, CTX_NONE, 0, NULL);
+                    if (ui->ctx_menu.submenus[asub].count > 0) {
+                        ui->ctx_menu.submenus[asub].items[ui->ctx_menu.submenus[asub].count - 1].disabled = true;
+                    }
+                } else {
+                    mzt_ctx_sub_add_item(ui, asub, needs_signin ? "Not signed in" : "Loading accounts...",
+                                         NULL, CTX_NONE, 0, NULL);
+                    if (ui->ctx_menu.submenus[asub].count > 0) {
+                        ui->ctx_menu.submenus[asub].items[ui->ctx_menu.submenus[asub].count - 1].disabled = true;
+                    }
+                }
+                if (ipc != NULL && st != NULL && st->conn == MZT_CONN_CONNECTED &&
+                    !needs_signin && aext->id[0] != '\0') {
+                    char pconn[96] = "";
+                    int64_t pgen = 0;
+                    (void)mzt_ext_active_account_info(st, aext, pconn, sizeof(pconn), &pgen,
+                                                      NULL, 0U, NULL, 0U, NULL, 0U, NULL, 0U);
+                    bool probed = (strcmp(ui->live_ext_avatar_probe_ext, aext->id) == 0 &&
+                                   strcmp(ui->live_ext_avatar_probe_conn, pconn) == 0 &&
+                                   ui->live_ext_avatar_probe_gen == pgen &&
+                                   ui->live_ext_avatar_probe_ipc_gen == st->connection_generation);
+                    if (!probed) {
+                        cat_copy(ui->live_ext_avatar_probe_ext, sizeof(ui->live_ext_avatar_probe_ext), aext->id);
+                        cat_copy(ui->live_ext_avatar_probe_conn, sizeof(ui->live_ext_avatar_probe_conn), pconn);
+                        ui->live_ext_avatar_probe_gen = pgen;
+                        ui->live_ext_avatar_probe_ipc_gen = st->connection_generation;
+                        (void)mzt_ipc_ext_accounts_list(ipc, aext->id);
+                    }
+                }
+            }
+            mzt_ctx_sub_add_sep(ui, asub);
+            mzt_ctx_sub_add_item(ui, asub, "Manage accounts", NULL, CTX_EXT_HUB_MANAGE, 0, NULL);
         }
     }
     mzt_ctx_menu_add_sep(ui);
@@ -5115,11 +5318,9 @@ static void open_ext_detail_overflow_menu(mzt_ui *ui, float mx, float my, const 
             mzt_ctx_menu_add_item(ui, "Start radio", NULL, CTX_EXT_DETAIL_DIRECT, 0, "start-radio");
         }
     }
-    if (st->ext_detail_root.release_key[0] != '\0' || st->ext_detail_root.artist_key[0] != '\0') {
+    if (st->ext_detail_root.release_key[0] != '\0' || ext_item_has_linked_artist(&st->ext_detail_root)) {
         if (ui->ctx_menu.count > 0) mzt_ctx_menu_add_sep(ui);
-        if (st->ext_detail_root.artist_key[0] != '\0') {
-            mzt_ctx_menu_add_item(ui, "Go to artist", NULL, CTX_EXT_GO_TO_ARTIST, -1, NULL);
-        }
+        (void)add_ext_item_go_to_artist_menu(ui, &st->ext_detail_root, -1);
         if (st->ext_detail_root.release_key[0] != '\0') {
             mzt_ctx_menu_add_item(ui, "Go to album", NULL, CTX_EXT_GO_TO_ALBUM, -1, NULL);
         }
@@ -5208,13 +5409,13 @@ static void open_ext_item_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_ipc
 
     /* 4. Navigation */
     {
-        bool has_artist = !multi && it != NULL && it->artist_key[0] != '\0';
+        bool has_artist = !multi && ext_item_has_linked_artist(it);
         bool has_album = !multi && it != NULL && it->release_key[0] != '\0';
         bool has_detail = !multi && (it == NULL || mzt_ext_item_is_browsable(it));
         if (has_artist || has_album || has_detail) {
             mzt_ctx_menu_add_sep(ui);
             if (has_artist) {
-                mzt_ctx_menu_add_item(ui, "Go to artist", NULL, CTX_EXT_GO_TO_ARTIST, item_idx, NULL);
+                (void)add_ext_item_go_to_artist_menu(ui, it, item_idx);
             }
             if (has_album) {
                 mzt_ctx_menu_add_item(ui, "Go to album", NULL, CTX_EXT_GO_TO_ALBUM, item_idx, NULL);
@@ -5279,6 +5480,18 @@ static void open_ext_item_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_ipc
 
 void mzt_open_ext_item_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st, int item_idx) {
     open_ext_item_ctx_menu(ui, mx, my, st, item_idx);
+}
+
+void mzt_open_ext_hub_overflow_menu(mzt_ui *ui, mzt_ipc *ipc, float mx, float my, const mzt_ipc_state *st) {
+    open_ext_hub_overflow_menu(ui, ipc, mx, my, st);
+}
+
+void mzt_open_ext_detail_overflow_menu(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st) {
+    open_ext_detail_overflow_menu(ui, mx, my, st);
+}
+
+void mzt_open_playerbar_info_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st) {
+    open_playerbar_info_ctx_menu(ui, mx, my, st);
 }
 
 bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st) {
@@ -5944,9 +6157,18 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
     case CTX_Q_GO_TO_ARTIST: {
         const bool album = it.action_id == CTX_Q_GO_TO_ALBUM;
         const mzt_track_navigation *nav = &ui->ctx_menu.target_navigation;
-        const mzt_entity_link *link = album ? &nav->album : &nav->artist;
-        if (link->key[0] != '\0') {
-            (void)mzt_ipc_open_track_entity(ipc, t_occ, album, link);
+        mzt_entity_link link;
+        bool has_link = false;
+        if (album) {
+            if (nav->album.key[0] != '\0') {
+                link = nav->album;
+                has_link = true;
+            }
+        } else {
+            has_link = resolve_track_nav_artist_link(nav, it.arg_int, &link);
+        }
+        if (has_link) {
+            (void)mzt_ipc_open_track_entity(ipc, t_occ, album, &link);
         } else if (nav->local_library) {
             const mzt_track *track = st != NULL ? mzt_ipc_queue_item_at(st, t_row) : NULL;
             if (track != NULL && track->navigation.local_library && strcmp(track->occurrence_id, t_occ) == 0) {
@@ -6270,9 +6492,18 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
         bool album = it.action_id == CTX_PB_GO_TO_ALBUM;
         if (st != NULL) {
             const mzt_track_navigation *nav = &st->current_navigation;
-            const mzt_entity_link *link = album ? &nav->album : &nav->artist;
-            if (link->key[0] != '\0') {
-                (void)mzt_ipc_open_track_entity(ipc, st->current_occurrence_id, album, link);
+            mzt_entity_link link;
+            bool has_link = false;
+            if (album) {
+                if (nav->album.key[0] != '\0') {
+                    link = nav->album;
+                    has_link = true;
+                }
+            } else {
+                has_link = resolve_track_nav_artist_link(nav, it.arg_int, &link);
+            }
+            if (has_link) {
+                (void)mzt_ipc_open_track_entity(ipc, st->current_occurrence_id, album, &link);
                 return true;
             }
             if (st->current_ext_id[0] != '\0' && !nav->local_library) {
@@ -6296,9 +6527,18 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
     case CTX_TRACK_GO_TO_ARTIST: {
         const bool album = it.action_id == CTX_TRACK_GO_TO_ALBUM;
         const mzt_track_navigation *nav = &ui->ctx_menu.target_navigation;
-        const mzt_entity_link *link = album ? &nav->album : &nav->artist;
-        if (link->key[0] != '\0') {
-            (void)mzt_ipc_open_track_entity(ipc, t_occ, album, link);
+        mzt_entity_link link;
+        bool has_link = false;
+        if (album) {
+            if (nav->album.key[0] != '\0') {
+                link = nav->album;
+                has_link = true;
+            }
+        } else {
+            has_link = resolve_track_nav_artist_link(nav, it.arg_int, &link);
+        }
+        if (has_link) {
+            (void)mzt_ipc_open_track_entity(ipc, t_occ, album, &link);
         } else if (album && t_album[0] != '\0') {
             navigate_to_album(ui, t_artist, t_album);
         } else if (!album && t_artist[0] != '\0') {
@@ -6505,14 +6745,43 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
                     cat_copy(nav_it.title, sizeof(nav_it.title),
                              src->release_title[0] != '\0' ? src->release_title : "Album");
                     mzt_ext_visit_detail(ui, ipc, st, &nav_it);
-                } else if (it.action_id == CTX_EXT_GO_TO_ARTIST && src->artist_key[0] != '\0') {
-                    cat_copy(nav_it.service, sizeof(nav_it.service), src->artist_service);
-                    cat_copy(nav_it.item_type, sizeof(nav_it.item_type), src->artist_item);
-                    cat_copy(nav_it.key, sizeof(nav_it.key), src->artist_key);
-                    cat_copy(nav_it.kind, sizeof(nav_it.kind), "artist");
-                    cat_copy(nav_it.title, sizeof(nav_it.title),
-                             src->artist_name[0] != '\0' ? src->artist_name : "Artist");
-                    mzt_ext_visit_detail(ui, ipc, st, &nav_it);
+                } else if (it.action_id == CTX_EXT_GO_TO_ARTIST) {
+                    const mzt_ext_credit *chosen = NULL;
+                    int limit = src->credit_count < MZT_EXT_MAX_CREDITS ? src->credit_count : MZT_EXT_MAX_CREDITS;
+                    if (it.arg_str[0] != '\0') {
+                        for (int ci = 0; ci < limit; ++ci) {
+                            if (src->credits[ci].has_artist &&
+                                strcmp(src->credits[ci].artist_key, it.arg_str) == 0) {
+                                chosen = &src->credits[ci];
+                                break;
+                            }
+                        }
+                    }
+                    if (chosen == NULL) {
+                        for (int ci = 0; ci < limit; ++ci) {
+                            if (src->credits[ci].has_artist && src->credits[ci].artist_key[0] != '\0') {
+                                chosen = &src->credits[ci];
+                                break;
+                            }
+                        }
+                    }
+                    if (chosen != NULL) {
+                        cat_copy(nav_it.service, sizeof(nav_it.service), chosen->artist_service);
+                        cat_copy(nav_it.item_type, sizeof(nav_it.item_type), chosen->artist_item);
+                        cat_copy(nav_it.key, sizeof(nav_it.key), chosen->artist_key);
+                        cat_copy(nav_it.kind, sizeof(nav_it.kind), "artist");
+                        cat_copy(nav_it.title, sizeof(nav_it.title),
+                                 chosen->name[0] != '\0' ? chosen->name : "Artist");
+                        mzt_ext_visit_detail(ui, ipc, st, &nav_it);
+                    } else if (src->artist_key[0] != '\0') {
+                        cat_copy(nav_it.service, sizeof(nav_it.service), src->artist_service);
+                        cat_copy(nav_it.item_type, sizeof(nav_it.item_type), src->artist_item);
+                        cat_copy(nav_it.key, sizeof(nav_it.key), src->artist_key);
+                        cat_copy(nav_it.kind, sizeof(nav_it.kind), "artist");
+                        cat_copy(nav_it.title, sizeof(nav_it.title),
+                                 src->artist_name[0] != '\0' ? src->artist_name : "Artist");
+                        mzt_ext_visit_detail(ui, ipc, st, &nav_it);
+                    }
                 }
             }
         }
@@ -6601,6 +6870,16 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
     case CTX_EXT_HUB_EXT_ACTION:
         if (ipc != NULL && st != NULL && st->ext_route_open && it.arg_str[0] != '\0') {
             (void)mzt_ipc_ext_catalogue_direct_action(ipc, it.arg_str, 0, st->ext_in_detail);
+        }
+        return true;
+    case CTX_EXT_HUB_SWITCH_ACCOUNT:
+        if (ipc != NULL && st != NULL && it.arg_int >= 0 && (size_t)it.arg_int < st->ext_account_count) {
+            const mzt_ext_account *acc = &st->ext_accounts[it.arg_int];
+            const mzt_ext_info *aext = mzt_pick_browsable_ext(st);
+            const char *eid = (aext != NULL && aext->id[0] != '\0') ? aext->id : st->ext_active_id;
+            if (eid[0] != '\0' && acc->id[0] != '\0') {
+                (void)mzt_ipc_ext_account_switch(ipc, eid, acc->id, acc->label, acc->handle);
+            }
         }
         return true;
     case CTX_EXT_HUB_MANAGE:
@@ -8218,16 +8497,18 @@ static bool handle_floating_popups_click(mzt_ui *ui, float mx, float my, uint8_t
     if (ui->ext_acct_popover_open && ui->popup_ext_acct_rect.visible) {
         if (mzt_point_in_popup(mx, my, &ui->popup_ext_acct_rect)) {
             const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
-            size_t acnt = st != NULL ? st->ext_account_count : 0U;
+            const mzt_ext_info *aext = mzt_pick_browsable_ext(st);
+            bool accts_match = (st != NULL && (st->ext_accounts_ext_id[0] == '\0' || aext == NULL ||
+                                               strcmp(st->ext_accounts_ext_id, aext->id) == 0));
+            size_t acnt = (st != NULL && accts_match) ? st->ext_account_count : 0U;
             float cy = ui->popup_ext_acct_rect.y + 4.0f - (float)ui->popup_scroll[MZT_POPUP_SCROLL_EXT_ACCOUNT].y;
-            float row_h = 30.0f;
+            float row_h = 38.0f;
             if (acnt == 0U) {
                 cy += row_h;
             } else {
                 for (size_t ai = 0U; ai < acnt; ++ai) {
                     if (my >= cy && my < cy + row_h) {
                         const mzt_ext_account *acc = &st->ext_accounts[ai];
-                        const mzt_ext_info *aext = mzt_pick_browsable_ext(st);
                         const char *eid = (aext != NULL && aext->id[0] != '\0') ? aext->id : st->ext_active_id;
                         if (ipc != NULL && eid[0] != '\0') {
                             (void)mzt_ipc_ext_account_switch(ipc, eid, acc->id, acc->label, acc->handle);
@@ -8244,6 +8525,23 @@ static bool handle_floating_popups_click(mzt_ui *ui, float mx, float my, uint8_t
                 mzt_popup_scroll_reset(ui, MZT_POPUP_SCROLL_EXT_ACCOUNT);
                 ui->ext_acct_popover_open = false;
                 mzt_ui_set_sheet(ui, MZT_SHEET_AUTH, win);
+                return true;
+            }
+            cy += 28.0f;
+            if (st != NULL && st->conn == MZT_CONN_CONNECTED && aext != NULL &&
+                my >= cy && my < cy + 28.0f) {
+                for (int ci = 0; ci < aext->connection_count; ++ci) {
+                    if (aext->connections[ci].connected && !aext->connections[ci].retired) {
+                        if (mzt_ipc_ext_remove_connection(ipc, aext->id,
+                                                          aext->connections[ci].connection,
+                                                          aext->connections[ci].generation)) {
+                            mzt_ui_set_notice(ui, "Signing out...");
+                        }
+                        break;
+                    }
+                }
+                mzt_popup_scroll_reset(ui, MZT_POPUP_SCROLL_EXT_ACCOUNT);
+                ui->ext_acct_popover_open = false;
                 return true;
             }
             mzt_popup_scroll_reset(ui, MZT_POPUP_SCROLL_EXT_ACCOUNT);
@@ -9190,7 +9488,7 @@ static bool open_keyboard_context(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
                 return true;
             }
             if (mzt_ui_find_node_box(ui, ID_EXT_MORE_BTN, &box)) {
-                open_ext_hub_overflow_menu(ui, box.x, box.y + box.height, st);
+                open_ext_hub_overflow_menu(ui, ipc, box.x, box.y + box.height, st);
                 return true;
             }
         }
@@ -12444,13 +12742,22 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 return true;
             }
             if (hit_id == ID_EXT_ACCT_BTN) {
+                const mzt_ext_info *aext = mzt_pick_browsable_ext(st);
+                mzt_ext_acct_btn_mode amode = mzt_ext_acct_button_mode(ui, st, aext);
+                if (amode == MZT_EXT_ACCT_BTN_SIGN_IN) {
+                    mzt_close_all_popups(ui);
+                    mzt_ui_set_sheet(ui, MZT_SHEET_AUTH, win);
+                    return true;
+                }
                 bool was_open = ui->ext_acct_popover_open;
                 mzt_close_all_popups(ui);
                 ui->ext_acct_popover_open = !was_open;
-                if (ui->ext_acct_popover_open && st != NULL && st->conn == MZT_CONN_CONNECTED) {
-                    const mzt_ext_info *aext = mzt_pick_browsable_ext(st);
-                    const char *eid = (aext != NULL && aext->id[0] != '\0') ? aext->id : st->ext_active_id;
-                    if (eid[0] != '\0') (void)mzt_ipc_ext_accounts_list(ipc, eid);
+                if (ui->ext_acct_popover_open) {
+                    ui->art_sync_dirty = true;
+                    if (st != NULL && st->conn == MZT_CONN_CONNECTED) {
+                        const char *eid = (aext != NULL && aext->id[0] != '\0') ? aext->id : st->ext_active_id;
+                        if (eid[0] != '\0') (void)mzt_ipc_ext_accounts_list(ipc, eid);
+                    }
                 }
                 return true;
             }
@@ -12461,9 +12768,9 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             if (hit_id == ID_EXT_MORE_BTN) {
                 gishur_box mb = {0};
                 if (mzt_find_box_ui(ui, &ui->last_gframe, ID_EXT_MORE_BTN, &mb)) {
-                    open_ext_hub_overflow_menu(ui, mb.x, mb.y + mb.height + 2.0f, st);
+                    open_ext_hub_overflow_menu(ui, ipc, mb.x, mb.y + mb.height + 2.0f, st);
                 } else {
-                    open_ext_hub_overflow_menu(ui, mx, my, st);
+                    open_ext_hub_overflow_menu(ui, ipc, mx, my, st);
                 }
                 return true;
             }

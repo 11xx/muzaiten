@@ -501,17 +501,26 @@ item, nesting and retained-byte limits above.
 ### Artwork resources
 
 `resource.fetch` grants temporary artwork delivery for descriptors issued by
-the native catalogue port or accepted in a checked `media.resolve` response
-for the active queue occurrence. It requires a live, approved helper, the
-current connection and `resource.fetch` readiness of `ready`.
+the native catalogue port, accepted in a checked `media.resolve` response
+for the active queue occurrence, or issued for the live connection's accounts
+via `status`, `accounts.list`, or `accounts.switch`. It requires a live,
+approved helper, the current connection and `resource.fetch` readiness of `ready`.
 
 Catalogue requests are scoped to the exact descriptor and session for the
 current navigation. Opening or advancing a navigation releases its previous
 descriptors and outstanding requests. Playback requests are scoped to the
 selected occurrence, its checked source and the owning connection. They
 remain eligible with the catalogue closed. Changing the source or occurrence
-retires the playback request. Closing an owner, retiring its connection,
-disabling the grant, losing readiness or stopping the helper retires
+retires the playback request. Account avatar requests are scoped to the live
+connection and the set of avatar descriptors most recently published for that
+connection by `status` (`account_avatar`), `accounts.list` (per-account
+`avatar` and top-level `active_avatar`), or `accounts.switch` (`account_avatar`).
+Each optional avatar descriptor uses the standard artwork descriptor shape
+(`{"ref": "<opaque-ref>", "sha256"?: "<64-hex>", "width"?: n, "height"?: n, "provisional"?: bool}`).
+Connection retirement, sign-out (`needs-sign-in`), switching to an avatarless
+account, or refreshing `accounts.list` retires any avatar descriptors no longer
+present and cancels outstanding fetches for them. Closing an owner, retiring its
+connection, disabling the grant, losing readiness or stopping the helper retires
 outstanding tickets.
 
 Both operations are host requests. All parameters and success objects include
@@ -1262,7 +1271,9 @@ changes the extension state to `needs-sign-in` and exposes the error code in
 manifest slot list is unknown. Available slot names are checked once. Newly
 discovered names can resolve more opaque historical keys.
 `credential_cleanup_error` gives the latest cleanup failure. The `connections` array contains opaque IDs,
-generations, connected and retired flags, and work snapshots. Status omits
+generations, connected and retired flags, optional `account_label`,
+`account_handle`, and `account_avatar` descriptor (when the live connection has
+an account avatar), and work snapshots. Status omits
 helper account references. Connection and action commands acknowledge
 submission. Status reports the resulting connection state. The runtime applies
 successful action results to the queue and surfaces failures as notices.

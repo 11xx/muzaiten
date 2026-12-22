@@ -55,6 +55,16 @@ struct ExtensionWorkStatus {
     std::optional<int> pending, unknown;
     qint64 nextWakeMs = 0;
 };
+struct ExtensionArtworkDescriptor {
+    QString ref;
+    std::optional<QByteArray> sha256;
+    std::optional<int> width, height;
+    bool provisional = false;
+    bool operator==(const ExtensionArtworkDescriptor &) const = default;
+    QString sha256Hex() const;
+    QJsonObject toJson() const;
+    static std::optional<ExtensionArtworkDescriptor> parse(const QJsonValue &value);
+};
 struct ExtensionConnectionStatus {
     ExtensionConnectionRef ref;
     bool retired = false;
@@ -62,6 +72,7 @@ struct ExtensionConnectionStatus {
     ExtensionWorkStatus work;
     QString accountLabel;
     QString accountHandle;
+    std::optional<ExtensionArtworkDescriptor> accountAvatar;
 };
 struct ExtensionAccountEntry {
     QString id;
@@ -69,6 +80,7 @@ struct ExtensionAccountEntry {
     QString handle;
     bool active = false;
     bool isBrand = false;
+    std::optional<ExtensionArtworkDescriptor> avatar;
     bool operator==(const ExtensionAccountEntry &) const = default;
 };
 struct ExtensionReadiness {
@@ -131,6 +143,7 @@ struct ExtensionStatus {
     bool hasMigratableSession = false;
     QString accountLabel;
     QString accountHandle;
+    std::optional<ExtensionArtworkDescriptor> accountAvatar;
 
     QString primaryService() const { return services.isEmpty() ? QString{} : services.first(); }
     std::optional<ExtensionServiceItem> serviceItemFor(QStringView subjectKind) const;

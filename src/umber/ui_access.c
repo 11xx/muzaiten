@@ -537,7 +537,14 @@ static void extensions(mzt_access *a, const char *p) {
     if (p6_text_input_text(&u->ext_search_input)[0] != '\0' && u->ext_search_anim_t > 0.35f)
         button(a, p, box(a, ID_EXT_SEARCH_CLEAR), "extensions/clear", "Clear search");
     button(a, p, box(a, ID_EXT_MORE_BTN), "extensions/more", "More");
-    button(a, p, box(a, ID_EXT_ACCT_BTN), "extensions/accounts", "Accounts");
+    {
+        const mzt_ext_info *aext = mzt_pick_browsable_ext(s);
+        mzt_ext_acct_btn_mode amode = mzt_ext_acct_button_mode(u, s, aext);
+        if (amode == MZT_EXT_ACCT_BTN_SIGN_IN)
+            button(a, p, box(a, ID_EXT_ACCT_BTN), "extensions/accounts", "Sign in");
+        else if (amode == MZT_EXT_ACCT_BTN_AVATAR)
+            button(a, p, box(a, ID_EXT_ACCT_BTN), "extensions/accounts", "Account");
+    }
     button(a, p, box(a, ID_EXT_RETRY_BTN), "extensions/retry", "Retry");
     char progress[96];
     const char *label = mzt_ext_refresh_label(s, progress, sizeof(progress));
@@ -1238,16 +1245,33 @@ static void menus(mzt_access *a, const char *root, uint64_t owner) {
             height = 26;
             label = e->label;
         } else if (owner == MZT_OVERLAY_EXT_ACCOUNT) {
-            size_t count = s->ext_account_count ? s->ext_account_count : 1;
-            if ((size_t)i > count) return;
+            const mzt_ext_info *aext = mzt_pick_browsable_ext(s);
+            bool has_sign_out = false;
+            if (s->conn == MZT_CONN_CONNECTED && aext != NULL) {
+                for (int ci = 0; ci < aext->connection_count; ++ci) {
+                    if (aext->connections[ci].connected && !aext->connections[ci].retired) {
+                        has_sign_out = true;
+                        break;
+                    }
+                }
+            }
+            bool accts_match = (s->ext_accounts_ext_id[0] == '\0' || aext == NULL ||
+                                strcmp(s->ext_accounts_ext_id, aext->id) == 0);
+            size_t acnt = accts_match ? s->ext_account_count : 0U;
+            size_t count = acnt ? acnt : 1U;
+            size_t total = count + 1U + (has_sign_out ? 1U : 0U);
+            if ((size_t)i >= total) return;
             if ((size_t)i == count) {
                 y += 9;
                 height = 28;
-                label = "Sign in / Manage accounts";
+                label = "Manage accounts";
+            } else if (has_sign_out && (size_t)i == count + 1U) {
+                height = 28;
+                label = "Sign out";
             } else {
-                height = 30;
-                label = s->ext_account_count ? "Account" : "No signed-in accounts";
-                flags = PRIVATE | (s->ext_account_count ? ENABLED | SELECTED(s->ext_accounts[i].active) : 0);
+                height = 38;
+                label = acnt ? "Account" : "No signed-in accounts";
+                flags = PRIVATE | (acnt ? ENABLED | SELECTED(s->ext_accounts[i].active) : 0);
             }
         } else if (owner == MZT_OVERLAY_EXT_DEST) {
             if (i >= u->ext_dest_overflow_count) return;

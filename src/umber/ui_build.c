@@ -260,6 +260,65 @@ static void emit_ext_cover_art(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t el
                            radius, false, clip, NULL, NULL, NULL);
 }
 
+static void emit_circular_avatar(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t elem,
+                                 const gishur_box *b, const char *ext_id, const char *conn_id,
+                                 const char *av_ref, const char *av_sha,
+                                 const char *label, const char *handle,
+                                 bool active_ring, bool on_accent, uint16_t clip) {
+    const mzt_theme *th = ui->theme;
+    float radius = fminf(b->width, b->height) * 0.5f;
+    bool live = (ipc != NULL && ipc->conn == MZT_CONN_CONNECTED);
+    uint32_t fallback = th->is_dark
+        ? (uint32_t)MZT_IMG_ALBUM_FALLBACK_DARK
+        : (uint32_t)MZT_IMG_ALBUM_FALLBACK_LIGHT;
+    uint32_t slot = fallback;
+    if (live && ext_id != NULL && ext_id[0] != '\0' && av_ref != NULL && av_ref[0] != '\0') {
+        char art_key[384];
+        mzt_ext_format_avatar_key(ext_id, conn_id, av_ref, av_sha, art_key);
+        const mzt_art_entry *ae = art_key[0] != '\0' ? mzt_ipc_artwork_entry(ipc, art_key) : NULL;
+        const char *png = (ae != NULL && ae->path[0] != '\0') ? ae->path : NULL;
+        const char *cid = (png != NULL && ae->content_id[0] != '\0') ? ae->content_id : NULL;
+        if (png != NULL) {
+            float sx = (ui->scale_x > 0.0f) ? ui->scale_x : 1.0f;
+            float sy = (ui->scale_y > 0.0f) ? ui->scale_y : 1.0f;
+            int phys_px = (int)lroundf(fmaxf(b->width * sx, b->height * sy));
+            slot = mzt_icon_bank_resolve_png_presented_ex(&ui->icon_bank, ui->renderer_mut, th,
+                                                          png, art_key, cid, false,
+                                                          phys_px, NULL, NULL, NULL);
+        }
+    }
+    if (slot != fallback) {
+        mzt_emit_image_xywh(ui, elem, slot, b->x, b->y, b->width, b->height,
+                            radius, MZT_RGBA(255, 255, 255, 255), clip);
+    } else {
+        uint32_t bg = on_accent ? MZT_RGBA(255, 255, 255, 44)
+                    : (active_ring
+                       ? (th->is_dark ? MZT_RGBA(255, 255, 255, 36) : MZT_RGBA(0, 0, 0, 24))
+                       : (th->is_dark ? MZT_RGBA(255, 255, 255, 24) : MZT_RGBA(0, 0, 0, 16)));
+        mzt_emit_fill(ui, elem, b, radius, bg, clip);
+        char init[4];
+        mzt_account_initials(label, handle, init);
+        uint32_t fg = on_accent ? th->text_on_accent : th->text_primary;
+        if (init[0] != '\0') {
+            int sty = (b->width >= 27.0f) ? STYLE_SMALL_BOLD : STYLE_CAPTION_BOLD;
+            mzt_emit_text(ui, elem, b, init, sty, fg, true, false, clip);
+        } else {
+            float cx = floorf(b->x + b->width * 0.5f);
+            float head_d = floorf(b->height * 0.28f);
+            if (head_d < 6.0f) head_d = 6.0f;
+            float sh_w = floorf(b->width * 0.50f);
+            float sh_h = floorf(b->height * 0.24f);
+            mzt_emit_fill_xywh(ui, elem, cx - head_d * 0.5f, floorf(b->y + b->height * 0.21f),
+                               head_d, head_d, head_d * 0.5f, fg, clip);
+            mzt_emit_fill_xywh(ui, elem, cx - sh_w * 0.5f, floorf(b->y + b->height * 0.55f),
+                               sh_w, sh_h, sh_h * 0.5f, fg, clip);
+        }
+    }
+    uint32_t bd = active_ring ? th->accent
+                : (on_accent ? MZT_RGBA(255, 255, 255, 96) : th->btn_border);
+    mzt_emit_border(ui, elem, b, radius, active_ring ? 1.5f : 1.0f, bd, clip);
+}
+
 static void emit_dots_icon(mzt_ui *ui, uint32_t elem, const gishur_box *b, uint32_t col, uint16_t clip) {
     float cx = floorf(b->x + b->width * 0.5f);
     float cy = floorf(b->y + b->height * 0.5f) - 1.5f;
@@ -4965,10 +5024,26 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
 
     /* 2b. Extensions Account Picker Popover (anchored below ID_EXT_ACCT_BTN) */
     if (ui->ext_acct_popover_open && mzt_find_box_ui(ui, gf, ID_EXT_ACCT_BTN, &anchor)) {
-        size_t acnt = (ipc != NULL) ? ipc->ext_account_count : 0U;
-        float pw = 232.0f;
-        float row_h = 30.0f;
-        float ph = 8.0f + (float)(acnt > 0U ? acnt : 1U) * row_h + 9.0f + 28.0f;
+        const mzt_ext_info *aext = mzt_pick_browsable_ext(ipc);
+        char pop_conn[96] = "";
+        bool has_sign_out = false;
+        if (ipc != NULL && ipc->conn == MZT_CONN_CONNECTED && aext != NULL) {
+            (void)mzt_ext_active_account_info(ipc, aext, pop_conn, sizeof(pop_conn), NULL,
+                                              NULL, 0U, NULL, 0U, NULL, 0U, NULL, 0U);
+            for (int ci = 0; ci < aext->connection_count; ++ci) {
+                if (aext->connections[ci].connected && !aext->connections[ci].retired) {
+                    has_sign_out = true;
+                    break;
+                }
+            }
+        }
+        bool accts_match = (ipc != NULL && (ipc->ext_accounts_ext_id[0] == '\0' || aext == NULL ||
+                                            strcmp(ipc->ext_accounts_ext_id, aext->id) == 0));
+        size_t acnt = (ipc != NULL && accts_match) ? ipc->ext_account_count : 0U;
+        float pw = 256.0f;
+        float row_h = 38.0f;
+        float footer_h = has_sign_out ? 56.0f : 28.0f;
+        float ph = 8.0f + (float)(acnt > 0U ? acnt : 1U) * row_h + 9.0f + footer_h;
         float max_ph = vh - (anchor.y + anchor.height + 16.0f);
         if (max_ph < 120.0f) max_ph = 120.0f;
         float content_h = ph;
@@ -4976,7 +5051,7 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
         float px = anchor.x + anchor.width - pw;
         if (px < 6.0f) px = 6.0f;
         if (px + pw > vw - 6.0f) px = vw - pw - 6.0f;
-        float py = anchor.y + anchor.height + 2.0f;
+        float py = anchor.y + anchor.height + 4.0f;
         ph = fminf(ph, fmaxf(1.0f, vh - 12.0f));
         py = fmaxf(6.0f, fminf(py, vh - 6.0f - ph));
         gishur_box pb = {px, py, pw, ph, gishur_attach_idx_invalid(), 0U};
@@ -4995,6 +5070,7 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
                           false, false, aclip);
             cy += row_h;
         } else {
+            const char *eid = (aext != NULL && aext->id[0] != '\0') ? aext->id : ipc->ext_active_id;
             for (size_t ai = 0U; ai < acnt; ++ai) {
                 if (cy + row_h <= py || cy >= py + ph) {
                     cy += row_h;
@@ -5005,17 +5081,35 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
                 bool hov = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ib);
                 if (hov) mzt_emit_fill(ui, ID_EXT_ACCT_BTN, &ib, 4.0f, th->accent, aclip);
                 else if (acc->active) mzt_emit_fill(ui, ID_EXT_ACCT_BTN, &ib, 4.0f, th->btn_normal, aclip);
-                if (acc->active) {
-                    mzt_emit_fill_xywh(ui, ID_EXT_ACCT_BTN, ib.x + 8.0f, floorf(ib.y + (ib.height - 6.0f) * 0.5f),
-                                       6.0f, 6.0f, 3.0f, hov ? th->text_on_accent : th->accent, aclip);
-                }
+
+                gishur_box avb = {ib.x + 8.0f, floorf(ib.y + (ib.height - 24.0f) * 0.5f),
+                                  24.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+                emit_circular_avatar(ui, ipc, ID_EXT_ACCT_BTN, &avb, eid, pop_conn,
+                                     acc->avatar_ref, acc->avatar_sha256,
+                                     acc->label, acc->handle, acc->active && !hov, hov, aclip);
+
                 const char *albl = acc->label[0] ? acc->label : (acc->handle[0] ? acc->handle : acc->id);
-                const char *disp = (acc->handle[0] && strcmp(acc->handle, albl) != 0)
-                    ? mzt_arena_printf(ui, "%s (%s)", albl, acc->handle)
-                    : albl;
-                gishur_box lb = {ib.x + 20.0f, ib.y, ib.width - 28.0f, ib.height, gishur_attach_idx_invalid(), 0U};
-                mzt_emit_text(ui, ID_EXT_ACCT_BTN, &lb, disp, acc->active ? STYLE_SMALL_BOLD : STYLE_SMALL,
-                              hov ? th->text_on_accent : th->text_primary, false, false, aclip);
+                bool has_sub = (acc->handle[0] != '\0' && strcmp(acc->handle, albl) != 0);
+                float text_x = ib.x + 40.0f;
+                float text_w = ib.width - 40.0f - (acc->active ? 24.0f : 10.0f);
+                if (text_w < 20.0f) text_w = 20.0f;
+                if (has_sub) {
+                    gishur_box lb1 = {text_x, ib.y + 4.0f, text_w, 16.0f, gishur_attach_idx_invalid(), 0U};
+                    gishur_box lb2 = {text_x, ib.y + 19.0f, text_w, 14.0f, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_text(ui, ID_EXT_ACCT_BTN, &lb1, albl, acc->active ? STYLE_SMALL_BOLD : STYLE_SMALL,
+                                  hov ? th->text_on_accent : th->text_primary, false, false, aclip);
+                    mzt_emit_text(ui, ID_EXT_ACCT_BTN, &lb2, acc->handle, STYLE_CAPTION,
+                                  hov ? th->text_on_accent : th->text_muted, false, false, aclip);
+                } else {
+                    gishur_box lb = {text_x, ib.y, text_w, ib.height, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_text(ui, ID_EXT_ACCT_BTN, &lb, albl, acc->active ? STYLE_SMALL_BOLD : STYLE_SMALL,
+                                  hov ? th->text_on_accent : th->text_primary, false, false, aclip);
+                }
+                if (acc->active) {
+                    mzt_emit_image_xywh(ui, ID_EXT_ACCT_BTN, MZT_IMG_CHECK,
+                                        ib.x + ib.width - 20.0f, floorf(ib.y + (ib.height - 12.0f) * 0.5f),
+                                        12.0f, 12.0f, 0.0f, hov ? th->text_on_accent : th->accent, aclip);
+                }
                 cy += row_h;
             }
         }
@@ -5026,8 +5120,17 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
         bool mhov = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &mb);
         if (mhov) mzt_emit_fill(ui, ID_EXT_ACCT_BTN, &mb, 4.0f, th->accent, aclip);
         gishur_box mlb = {mb.x + 12.0f, mb.y, mb.width - 20.0f, mb.height, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, ID_EXT_ACCT_BTN, &mlb, "Sign in / Manage accounts...", STYLE_SMALL,
+        mzt_emit_text(ui, ID_EXT_ACCT_BTN, &mlb, "Manage accounts", STYLE_SMALL,
                       mhov ? th->text_on_accent : th->text_primary, false, false, aclip);
+        cy += 28.0f;
+        if (has_sign_out) {
+            gishur_box sb = {px + 4.0f, cy, pw - 8.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
+            bool shov = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &sb);
+            if (shov) mzt_emit_fill(ui, ID_EXT_ACCT_BTN, &sb, 4.0f, th->accent, aclip);
+            gishur_box slb = {sb.x + 12.0f, sb.y, sb.width - 20.0f, sb.height, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text(ui, ID_EXT_ACCT_BTN, &slb, "Sign out", STYLE_SMALL,
+                          shov ? th->text_on_accent : th->text_primary, false, false, aclip);
+        }
     }
 
     /* 2c. Extensions Destination Strip Overflow Popover */
@@ -7305,9 +7408,17 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             mzt_push_node(ui->gctx, &es_clr);
         }
 
-        gishur_decl eac = gishur_decl_default(gishur_id_make(ID_EXT_ACCT_BTN), n_sh);
-        eac.width = gishur_size_fixed(126.0f); eac.height = gishur_size_fixed(26.0f);
-        mzt_push_node(ui->gctx, &eac);
+        const mzt_ext_info *hdr_ext = mzt_pick_browsable_ext(ipc);
+        mzt_ext_acct_btn_mode acct_mode = mzt_ext_acct_button_mode(ui, ipc, hdr_ext);
+        if (acct_mode == MZT_EXT_ACCT_BTN_AVATAR) {
+            gishur_decl eac = gishur_decl_default(gishur_id_make(ID_EXT_ACCT_BTN), n_sh);
+            eac.width = gishur_size_fixed(28.0f); eac.height = gishur_size_fixed(28.0f);
+            mzt_push_node(ui->gctx, &eac);
+        } else if (acct_mode == MZT_EXT_ACCT_BTN_SIGN_IN) {
+            gishur_decl eac = gishur_decl_default(gishur_id_make(ID_EXT_ACCT_BTN), n_sh);
+            eac.width = gishur_size_fixed(78.0f); eac.height = gishur_size_fixed(26.0f);
+            mzt_push_node(ui->gctx, &eac);
+        }
 
         gishur_decl emore = gishur_decl_default(gishur_id_make(ID_EXT_MORE_BTN), n_sh);
         emore.width = gishur_size_fixed(30.0f); emore.height = gishur_size_fixed(26.0f);
@@ -8804,34 +8915,39 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         }
         if (mzt_find_box_ui(ui, &gf, ID_EXT_ACCT_BTN, &b)) {
             bool hov = allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
-            bool needs_signin = (active_ext != NULL &&
-                                 (strcasecmp(active_ext->state, "needs-sign-in") == 0 ||
-                                  strcasecmp(active_ext->state, "needs_sign_in") == 0));
-            mzt_emit_fill(ui, ID_EXT_ACCT_BTN, &b, 5.0f,
-                          ui->ext_acct_popover_open ? th->btn_pressed : (hov ? th->btn_hover : th->btn_normal), 0U);
-            mzt_emit_border(ui, ID_EXT_ACCT_BTN, &b, 5.0f, 1.0f,
-                            needs_signin ? th->accent : th->btn_border, 0U);
-            const char *acct_lbl = "Account";
-            if (needs_signin) {
-                acct_lbl = "Sign in...";
-            } else if (live_ext) {
-                for (size_t ai = 0U; ai < ipc->ext_account_count; ++ai) {
-                    if (ipc->ext_accounts[ai].active && ipc->ext_accounts[ai].label[0] != '\0') {
-                        acct_lbl = ipc->ext_accounts[ai].label;
-                        break;
-                    }
+            mzt_ext_acct_btn_mode acct_mode = mzt_ext_acct_button_mode(ui, ipc, active_ext);
+            if (acct_mode == MZT_EXT_ACCT_BTN_SIGN_IN) {
+                mzt_emit_fill(ui, ID_EXT_ACCT_BTN, &b, 13.0f,
+                              hov ? th->btn_hover : th->btn_normal, 0U);
+                mzt_emit_border(ui, ID_EXT_ACCT_BTN, &b, 13.0f, 1.0f, th->accent, 0U);
+                mzt_emit_text(ui, ID_EXT_ACCT_BTN, &b, "Sign in...", STYLE_SMALL_BOLD,
+                              th->accent, true, false, 0U);
+                if (mzt_hover_hit(ui, &b, allow_hover)) {
+                    ui->hover_text = (active_ext != NULL && active_ext->name[0] != '\0')
+                        ? mzt_arena_printf(ui, "Sign in to %s", active_ext->name)
+                        : "Sign in";
                 }
-                if (strcmp(acct_lbl, "Account") == 0 && active_ext != NULL && active_ext->account_label[0] != '\0') {
-                    acct_lbl = active_ext->account_label;
+            } else if (acct_mode == MZT_EXT_ACCT_BTN_AVATAR) {
+                char conn_id[96] = "", acct_lbl[128] = "", acct_hdl[128] = "";
+                char av_ref[256] = "", av_sha[96] = "";
+                (void)mzt_ext_active_account_info(ipc, active_ext,
+                                                  conn_id, sizeof(conn_id), NULL,
+                                                  acct_lbl, sizeof(acct_lbl),
+                                                  acct_hdl, sizeof(acct_hdl),
+                                                  av_ref, sizeof(av_ref),
+                                                  av_sha, sizeof(av_sha));
+                const char *eid = (active_ext != NULL && active_ext->id[0] != '\0')
+                    ? active_ext->id : (ipc != NULL ? ipc->ext_active_id : "");
+                emit_circular_avatar(ui, ipc, ID_EXT_ACCT_BTN, &b, eid, conn_id,
+                                     av_ref, av_sha, acct_lbl, acct_hdl,
+                                     hov || ui->ext_acct_popover_open, false, 0U);
+                if (mzt_hover_hit(ui, &b, allow_hover)) {
+                    const char *tip_lbl = acct_lbl[0] ? acct_lbl : acct_hdl;
+                    ui->hover_text = tip_lbl[0]
+                        ? mzt_arena_printf(ui, "Account: %s", tip_lbl)
+                        : "Account";
                 }
-            } else {
-                acct_lbl = "Demo";
             }
-            gishur_box lb = {b.x + 8.0f, b.y, b.width - 24.0f, b.height, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, ID_EXT_ACCT_BTN, &lb, acct_lbl, STYLE_SMALL,
-                          needs_signin ? th->accent : th->text_primary, false, false, 0U);
-            mzt_emit_image_xywh(ui, ID_EXT_ACCT_BTN, MZT_IMG_CHEVRON_DOWN,
-                                b.x + b.width - 16.0f, b.y + 8.0f, 10.0f, 10.0f, 0.0f, th->text_secondary, 0U);
         }
         if (mzt_find_box_ui(ui, &gf, ID_EXT_MORE_BTN, &b)) {
             bool hov = allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);

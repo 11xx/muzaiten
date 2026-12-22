@@ -171,6 +171,7 @@ private:
         QString mediaItem;
         QString subjectConnectionId;
         bool subjectProvisional = false;
+        bool isAccountAvatar = false;
         Flight flight = {};
         Version version = {};
         quint64 epoch = 0;
@@ -205,6 +206,7 @@ private:
         QString mediaItem;
         QString subjectConnectionId;
         bool subjectProvisional = false;
+        bool isAccountAvatar = false;
         bool metaCacheFilled = false;
         bool metaCacheBlockedByPin = false;
         QUuid routeId;

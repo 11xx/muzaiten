@@ -11,6 +11,66 @@ QJsonObject ExtensionConnectionRef::toJson() const
 {
     return {{QStringLiteral("connection"), id}, {QStringLiteral("generation"), generation}};
 }
+QString ExtensionArtworkDescriptor::sha256Hex() const
+{
+    return (sha256 && sha256->size() == 32) ? QString::fromLatin1(sha256->toHex()) : QString{};
+}
+QJsonObject ExtensionArtworkDescriptor::toJson() const
+{
+    QJsonObject obj{{QStringLiteral("ref"), ref}};
+    if (const QString hex = sha256Hex(); !hex.isEmpty()) obj.insert(QStringLiteral("sha256"), hex);
+    if (width && *width > 0) obj.insert(QStringLiteral("width"), *width);
+    if (height && *height > 0) obj.insert(QStringLiteral("height"), *height);
+    if (provisional) obj.insert(QStringLiteral("provisional"), true);
+    return obj;
+}
+std::optional<ExtensionArtworkDescriptor> ExtensionArtworkDescriptor::parse(const QJsonValue &value)
+{
+    if (!value.isObject()) return std::nullopt;
+    const QJsonObject obj = value.toObject();
+    const QJsonValue refVal = obj.value(QStringLiteral("ref"));
+    if (!refVal.isString()) return std::nullopt;
+    const QString ref = refVal.toString();
+    if (ref.isEmpty() || ref.toUtf8().size() > 512 || !ref.isValidUtf16()
+        || ref.contains(QChar::Null) || ref.contains(QStringLiteral("://"))) {
+        return std::nullopt;
+    }
+    for (const QChar c : ref) {
+        if (c.category() == QChar::Other_Control) return std::nullopt;
+    }
+    ExtensionArtworkDescriptor out;
+    out.ref = ref;
+    if (const QJsonValue shaVal = obj.value(QStringLiteral("sha256"));
+        !shaVal.isUndefined() && !shaVal.isNull()) {
+        if (!shaVal.isString()) return std::nullopt;
+        static const QRegularExpression hex64(QStringLiteral("\\A[0-9a-f]{64}\\z"));
+        const QString hex = shaVal.toString();
+        if (!hex64.match(hex).hasMatch()) return std::nullopt;
+        out.sha256 = QByteArray::fromHex(hex.toLatin1());
+    }
+    const auto readDimension = [&](const QString &key, std::optional<int> &target) -> bool {
+        const QJsonValue dimVal = obj.value(key);
+        if (dimVal.isUndefined() || dimVal.isNull()) return true;
+        if (!dimVal.isDouble()) return false;
+        const double raw = dimVal.toDouble(-1.0);
+        const qint64 n = dimVal.toInteger(-1);
+        if (static_cast<double>(n) != raw || n <= 0 || n > 32768) return false;
+        target = static_cast<int>(n);
+        return true;
+    };
+    if (!readDimension(QStringLiteral("w"), out.width)
+        || !readDimension(QStringLiteral("h"), out.height)
+        || !readDimension(QStringLiteral("width"), out.width)
+        || !readDimension(QStringLiteral("height"), out.height)) {
+        return std::nullopt;
+    }
+    if (const QJsonValue provVal = obj.value(QStringLiteral("provisional"));
+        !provVal.isUndefined() && !provVal.isNull()) {
+        if (!provVal.isBool()) return std::nullopt;
+        out.provisional = provVal.toBool();
+    }
+    return out;
+}
 std::optional<ExtensionConnectionRef> ExtensionConnectionRef::read(const QJsonObject &object)
 {
     const QString id = object.value(QStringLiteral("connection")).toString();
@@ -167,6 +227,7 @@ QJsonObject extensionStatusJson(const ExtensionStatus &status)
         row.insert(QStringLiteral("retired"), value.retired);
         if (!value.accountLabel.isEmpty()) row.insert(QStringLiteral("account_label"), value.accountLabel);
         if (!value.accountHandle.isEmpty()) row.insert(QStringLiteral("account_handle"), value.accountHandle);
+        if (value.accountAvatar) row.insert(QStringLiteral("account_avatar"), value.accountAvatar->toJson());
         row.insert(QStringLiteral("work"), QJsonObject{
             {QStringLiteral("active"), value.work.active},
             {QStringLiteral("pending"), value.work.pending ? QJsonValue(*value.work.pending) : QJsonValue()},
@@ -174,7 +235,7 @@ QJsonObject extensionStatusJson(const ExtensionStatus &status)
             {QStringLiteral("next_wake_ms"), value.work.nextWakeMs ? QJsonValue(value.work.nextWakeMs) : QJsonValue()}});
         connections.append(row);
     }
-    return {{"source", status.releaseSource}, {"trust", status.releaseTrust},
+    QJsonObject out{{"source", status.releaseSource}, {"trust", status.releaseTrust},
             {"publisher_fingerprint", status.publisherFingerprint}, {"remote_version", status.remoteVersion},
             {"release_hold", status.releaseHold}, {"auto_update", status.autoUpdate},
             {"auto_update_eligible", status.autoUpdateEligible}, {"auto_update_reason", status.autoUpdateReason},
@@ -210,6 +271,8 @@ QJsonObject extensionStatusJson(const ExtensionStatus &status)
             {QStringLiteral("outbox_backlog"), status.outboxBacklog},
             {QStringLiteral("oldest_unacked_ms"), status.oldestUnackedMs}, {QStringLiteral("last_error"), status.lastError},
             {QStringLiteral("diagnostic_count"), status.diagnosticCount}};
+    if (status.accountAvatar) out.insert(QStringLiteral("account_avatar"), status.accountAvatar->toJson());
+    return out;
 }
 
 QString extensionSecretBackendName(ExtensionSecretBackend backend)

@@ -1546,9 +1546,10 @@ QJsonObject RuntimeIpcV2::handleExtensionAccountsList(const QJsonObject &args)
         if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
         return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
     }
+    const QPointer<RuntimeIpcV2> guard(this);
     m_core.m_extensions->listAccounts(
         extensionId,
-        [extensionId, reply = std::move(reply)](Async::Result<QVector<ExtensionAccountEntry>> res) mutable {
+        [guard, extensionId, reply = std::move(reply)](Async::Result<QVector<ExtensionAccountEntry>> res) mutable {
             if (!res.ok() || !res.value) {
                 reply(makeError(res.error.message.isEmpty() ? QStringLiteral("Failed to list extension accounts")
                                                             : res.error.message,
@@ -1557,18 +1558,28 @@ QJsonObject RuntimeIpcV2::handleExtensionAccountsList(const QJsonObject &args)
             }
             QJsonArray arr;
             for (const auto &acc : *res.value) {
-                arr.append(QJsonObject{
+                QJsonObject obj{
                     {QStringLiteral("id"), acc.id},
                     {QStringLiteral("label"), acc.label},
                     {QStringLiteral("handle"), acc.handle},
                     {QStringLiteral("active"), acc.active},
                     {QStringLiteral("is_brand"), acc.isBrand},
-                });
+                };
+                if (acc.avatar) {
+                    obj.insert(QStringLiteral("avatar"), acc.avatar->toJson());
+                }
+                arr.append(std::move(obj));
             }
-            reply({
+            QJsonObject payload{
                 {QStringLiteral("extension_id"), extensionId},
                 {QStringLiteral("accounts"), arr},
-            });
+            };
+            if (guard && guard->m_core.m_extensions != nullptr) {
+                if (const auto activeAvatar = guard->m_core.m_extensions->activeAccountAvatar(extensionId)) {
+                    payload.insert(QStringLiteral("active_avatar"), activeAvatar->toJson());
+                }
+            }
+            reply(std::move(payload));
         });
     return {};
 }
@@ -1589,20 +1600,27 @@ QJsonObject RuntimeIpcV2::handleExtensionAccountSwitch(const QJsonObject &args)
         if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
         return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
     }
+    const QPointer<RuntimeIpcV2> guard(this);
     m_core.m_extensions->switchAccount(
         extensionId, accountId, label, handle,
-        [extensionId, accountId, reply = std::move(reply)](Async::Result<QJsonObject> res) mutable {
+        [guard, extensionId, accountId, reply = std::move(reply)](Async::Result<QJsonObject> res) mutable {
             if (!res.ok() || !res.value) {
                 reply(makeError(res.error.message.isEmpty() ? QStringLiteral("Failed to switch extension account")
                                                             : res.error.message,
                                 res.error.code));
                 return;
             }
-            reply({
+            QJsonObject payload{
                 {QStringLiteral("extension_id"), extensionId},
                 {QStringLiteral("account_id"), accountId},
                 {QStringLiteral("result"), *res.value},
-            });
+            };
+            if (guard && guard->m_core.m_extensions != nullptr) {
+                if (const auto activeAvatar = guard->m_core.m_extensions->activeAccountAvatar(extensionId)) {
+                    payload.insert(QStringLiteral("account_avatar"), activeAvatar->toJson());
+                }
+            }
+            reply(std::move(payload));
         });
     return {};
 }

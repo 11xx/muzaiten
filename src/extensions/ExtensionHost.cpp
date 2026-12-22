@@ -1325,6 +1325,9 @@ void ExtensionHost::Impl::clearBinding(Entry &entry, const QString &leaseReason)
     entry.binding.reset();
     entry.accountLabel.clear();
     entry.accountHandle.clear();
+    entry.accountAvatar.reset();
+    entry.listedAccountAvatars.clear();
+    retireUnauthorizedAccountAvatars(entry);
     entry.activeWork = 0;
     entry.manifest.status.readiness.erase(
         std::remove_if(entry.manifest.status.readiness.begin(), entry.manifest.status.readiness.end(),
@@ -1592,6 +1595,15 @@ void ExtensionHost::Impl::notified(const QString &id, quint64 generation, const 
             entry->accountLabel = plainText(data.value(QStringLiteral("account_label")).toString()).left(120);
         if (data.contains(QStringLiteral("account_handle")))
             entry->accountHandle = plainText(data.value(QStringLiteral("account_handle")).toString()).left(120);
+        if (data.contains(QStringLiteral("account_avatar"))) {
+            const auto nextAvatar = entry->binding
+                ? ExtensionArtworkDescriptor::parse(data.value(QStringLiteral("account_avatar")))
+                : std::nullopt;
+            if (entry->accountAvatar != nextAvatar) {
+                entry->accountAvatar = nextAvatar;
+                retireUnauthorizedAccountAvatars(*entry);
+            }
+        }
         const auto stateName = data.value(QStringLiteral("state")).toString();
         if (!data.contains(QStringLiteral("capability"))) {
             if (scoped) return;
@@ -1602,6 +1614,13 @@ void ExtensionHost::Impl::notified(const QString &id, quint64 generation, const 
             const auto cap = data.value(QStringLiteral("capability")).toString();
             const auto state = ExtensionReadiness::parseState(stateName);
             if (!state || !status.granted.contains(cap)) return;
+            if (*state == ExtensionReadiness::State::NeedsSignIn) {
+                if (entry->accountAvatar.has_value() || !entry->listedAccountAvatars.isEmpty()) {
+                    entry->accountAvatar.reset();
+                    entry->listedAccountAvatars.clear();
+                    retireUnauthorizedAccountAvatars(*entry);
+                }
+            }
             auto reason = data.value(QStringLiteral("reason")).toString();
             if (reason != QStringLiteral("storage_unavailable")
                 && reason != QStringLiteral("upstream_unavailable")
@@ -2715,6 +2734,7 @@ QVector<ExtensionStatus> ExtensionHost::extensionStatuses(const QString &filter,
         status.approvedVersion = entry.approval.version;
         status.accountLabel = entry.accountLabel;
         status.accountHandle = entry.accountHandle;
+        status.accountAvatar = entry.accountAvatar;
         const auto *connRow = Impl::currentConnection(entry);
         const bool hasStoredFingerprint = !entry.approval.fingerprint.isEmpty()
             || (connRow && !connRow->fingerprint.isEmpty());
@@ -2786,6 +2806,7 @@ QVector<ExtensionStatus> ExtensionHost::extensionStatuses(const QString &filter,
                 connection.work.active = entry.activeWork;
                 connection.accountLabel = entry.accountLabel;
                 connection.accountHandle = entry.accountHandle;
+                connection.accountAvatar = entry.accountAvatar;
             }
             status.connections.append(std::move(connection));
         }
@@ -3778,6 +3799,13 @@ Async::RequestId ExtensionHost::listAccounts(const QString &id,
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
             if (reply.ok()) {
                 QVector<ExtensionAccountEntry> accounts;
+                QHash<QString, ExtensionArtworkDescriptor> listedAvatars;
+                const auto topActiveAvatar = ExtensionArtworkDescriptor::parse(
+                    reply.value->value(QStringLiteral("active_avatar")));
+                if (topActiveAvatar) listedAvatars.insert(topActiveAvatar->ref, *topActiveAvatar);
+                std::optional<ExtensionArtworkDescriptor> activeRowAvatar;
+                QString activeLabel, activeHandle;
+                bool hasActiveRow = false;
                 const auto raw = reply.value->value(QStringLiteral("accounts")).toArray();
                 for (const auto &val : raw) {
                     const auto obj = val.toObject();
@@ -3787,17 +3815,36 @@ Async::RequestId ExtensionHost::listAccounts(const QString &id,
                     entry.handle = plainText(obj.value(QStringLiteral("handle")).toString()).left(120);
                     entry.active = obj.value(QStringLiteral("active")).toBool();
                     entry.isBrand = obj.value(QStringLiteral("is_brand")).toBool();
+                    entry.avatar = ExtensionArtworkDescriptor::parse(obj.value(QStringLiteral("avatar")));
                     if (!entry.label.isEmpty() || !entry.id.isEmpty()) {
+                        if (entry.avatar) listedAvatars.insert(entry.avatar->ref, *entry.avatar);
                         if (entry.active) {
-                            if (auto *e = d->find(id)) {
-                                if (e->accountLabel != entry.label || e->accountHandle != entry.handle) {
-                                    e->accountLabel = entry.label;
-                                    e->accountHandle = entry.handle;
-                                    emit extensionsChanged();
-                                }
-                            }
+                            hasActiveRow = true;
+                            activeLabel = entry.label;
+                            activeHandle = entry.handle;
+                            if (entry.avatar) activeRowAvatar = entry.avatar;
                         }
                         accounts.append(std::move(entry));
+                    }
+                }
+                if (auto *e = d->find(id)) {
+                    const auto echoed = ExtensionConnectionRef::read(*reply.value);
+                    const bool bindingMatches = e->binding && (!echoed || *echoed == *e->binding);
+                    if (bindingMatches) {
+                        const auto nextActiveAvatar = topActiveAvatar ? topActiveAvatar : activeRowAvatar;
+                        bool changed = false;
+                        if (hasActiveRow && (e->accountLabel != activeLabel || e->accountHandle != activeHandle)) {
+                            e->accountLabel = activeLabel;
+                            e->accountHandle = activeHandle;
+                            changed = true;
+                        }
+                        if (e->accountAvatar != nextActiveAvatar) {
+                            e->accountAvatar = nextActiveAvatar;
+                            changed = true;
+                        }
+                        e->listedAccountAvatars = std::move(listedAvatars);
+                        d->retireUnauthorizedAccountAvatars(*e);
+                        if (changed) emit extensionsChanged();
                     }
                 }
                 result.value = std::move(accounts);
@@ -3826,11 +3873,19 @@ Async::RequestId ExtensionHost::switchAccount(const QString &id, const QString &
         [this, id, label, handle, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
             if (reply.ok()) {
                 if (auto *e = d->find(id)) {
-                    const QString nextLabel = plainText(reply.value->value(QStringLiteral("account_label")).toString()).left(120);
-                    const QString nextHandle = plainText(reply.value->value(QStringLiteral("account_handle")).toString()).left(120);
-                    e->accountLabel = nextLabel.isEmpty() ? label : nextLabel;
-                    e->accountHandle = nextHandle.isEmpty() ? handle : nextHandle;
-                    emit extensionsChanged();
+                    const auto echoed = ExtensionConnectionRef::read(*reply.value);
+                    if (!echoed || e->binding == echoed) {
+                        const QString nextLabel = plainText(reply.value->value(QStringLiteral("account_label")).toString()).left(120);
+                        const QString nextHandle = plainText(reply.value->value(QStringLiteral("account_handle")).toString()).left(120);
+                        const auto nextAvatar = e->binding
+                            ? ExtensionArtworkDescriptor::parse(reply.value->value(QStringLiteral("account_avatar")))
+                            : std::nullopt;
+                        e->accountLabel = nextLabel.isEmpty() ? label : nextLabel;
+                        e->accountHandle = nextHandle.isEmpty() ? handle : nextHandle;
+                        e->accountAvatar = nextAvatar;
+                        d->retireUnauthorizedAccountAvatars(*e);
+                        emit extensionsChanged();
+                    }
                 }
             }
             if (done) done(std::move(reply));

@@ -729,16 +729,26 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
         }
         const auto version = artworkVersion(extensionId, subjectConnectionId, subjectUri,
                                             artworkRef, sha256, subjectProvisional, forceCheck);
-        const bool hasLiveCatalogueHandle = !matchedRouteId.isNull() && !matchedHandle.isNull() && matchedSerial > 0;
+        const bool isAccountAvatar = args.value(QStringLiteral("account_avatar")).toBool(false);
+        const bool hasLiveCatalogueHandle = !isAccountAvatar && !matchedRouteId.isNull()
+            && !matchedHandle.isNull() && matchedSerial > 0;
         // An account-scoped metadata entry blocks reading the private cached
         // artworkRef, not a public mediaItem fetch when connectionId is empty.
-        const bool allowMediaItemFetch = !mediaItem.isEmpty()
+        const bool allowMediaItemFetch = !isAccountAvatar && !mediaItem.isEmpty()
             && (!metaCacheBlockedByPin || connectionId.isEmpty());
-        const bool canFetchByRefOrItem = m_core.m_extensions != nullptr
-            && !extensionId.isEmpty()
-            && (!artworkRef.isEmpty() || allowMediaItemFetch)
-            && m_core.m_extensions->canFetchTrackArtwork(extensionId, connectionId);
+        const bool canFetchByRefOrItem = isAccountAvatar
+            ? (m_core.m_extensions != nullptr
+               && !extensionId.isEmpty() && !artworkRef.isEmpty()
+               && m_core.m_extensions->canFetchAccountAvatar(extensionId, connectionId, artworkRef))
+            : (m_core.m_extensions != nullptr
+               && !extensionId.isEmpty()
+               && (!artworkRef.isEmpty() || allowMediaItemFetch)
+               && m_core.m_extensions->canFetchTrackArtwork(extensionId, connectionId));
         const bool extFetchable = hasLiveCatalogueHandle || canFetchByRefOrItem;
+
+        if (isAccountAvatar && !extFetchable) {
+            return buildArtworkMissReply(QStringLiteral("transient_missing"), false, {});
+        }
 
         if (!forceCheck && !extensionId.isEmpty()) {
             const auto request = coverRequest(extensionId, subjectConnectionId, subjectUri,
@@ -822,6 +832,7 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
             0, {}, recordingId, releaseId, listingId, corePaletteHex, corePlaceholderHex,
             subjectUri, mediaItem, subjectConnectionId, subjectProvisional,
         };
+        req.isAccountAvatar = isAccountAvatar;
         req.version = version;
         req.epoch = m_artworkEvidenceEpoch;
         req.transport = artworkTransport(extensionId);
@@ -958,6 +969,11 @@ bool RuntimeIpcV2::artworkConsumerCurrent(quint64 clientId, const ArtworkSyncIte
     if (item.isCurrentTrack && (!m_core.m_player
         || artworkKeyForTrack(m_core.m_player->currentTrack()) != item.currentTrackIdentity)) return false;
     if (item.source != QLatin1String("extension")) return true;
+    if (item.isAccountAvatar
+        && (!m_core.m_extensions
+            || !m_core.m_extensions->canFetchAccountAvatar(item.extensionId, item.connectionId, item.artworkRef))) {
+        return false;
+    }
     if ((item.version && !item.version->current) || item.transport != artworkTransport(item.extensionId)) return false;
     if (item.routeId.isNull()) return true;
     const auto route = m_catalogueRoutes.constFind(item.routeId);
@@ -1295,10 +1311,9 @@ Async::RequestId RuntimeIpcV2::resolveExtensionArtworkViaHelper(PendingExtension
     const QString sha256 = req.sha256;
     const int tier = req.tier;
     const bool highPriority = (req.priority == muzaiten::artwork::Priority::Critical || req.isCurrentTrack);
+    const bool isAccountAvatar = req.isAccountAvatar;
     markArtworkDispatch(req.flight);
-    return m_core.m_extensions->requestTrackArtworkBytes(
-        extId, connId, artRef,
-        [guard, generation, req = std::move(req)](ExtensionArtwork::VerifiedBytes verified, QString errorCode) mutable {
+    auto onVerified = [guard, generation, req = std::move(req)](ExtensionArtwork::VerifiedBytes verified, QString errorCode) mutable {
             if (!guard || guard->m_shuttingDown || !req.reply) return;
             if (!guard->checkArtworkRequest(req)) return;
             if (verified.encoded.isEmpty()) {
@@ -1310,7 +1325,7 @@ Async::RequestId RuntimeIpcV2::resolveExtensionArtworkViaHelper(PendingExtension
                                            || errorCode == QLatin1String("not_found")
                                            || errorCode == QLatin1String("not-found")
                                            || errorCode == QLatin1String("no_artwork"));
-                if (deadRefError && !req.subjectUri.isEmpty() && !req.artworkRef.isEmpty()
+                if (deadRefError && !req.isAccountAvatar && !req.subjectUri.isEmpty() && !req.artworkRef.isEmpty()
                     && generation == guard->m_artworkGeneration) {
                     guard->m_core.markExtensionTrackArtworkRefDead(
                         req.subjectUri, req.extensionId, req.subjectConnectionId, req.artworkRef);
@@ -1339,8 +1354,13 @@ Async::RequestId RuntimeIpcV2::resolveExtensionArtworkViaHelper(PendingExtension
             req.artworkRef = effectiveRef;
             req.subjectProvisional = effectiveProvisional;
             guard->ingestExtensionArtworkBytes(std::move(req), std::move(raw), shaHex);
-        },
-        sha256, tier, highPriority, mediaItem);
+        };
+    if (isAccountAvatar) {
+        return m_core.m_extensions->requestAccountAvatarBytes(
+            extId, connId, artRef, std::move(onVerified), sha256, tier, highPriority);
+    }
+    return m_core.m_extensions->requestTrackArtworkBytes(
+        extId, connId, artRef, std::move(onVerified), sha256, tier, highPriority, mediaItem);
 }
 
 void RuntimeIpcV2::trackLegacyArtworkDedupKey(const std::string &dedupKey)
@@ -1880,6 +1900,7 @@ void RuntimeIpcV2::admitArtworkSyncEntry(quint64 clientId, DesiredArtworkEntry &
             item.recordingId, item.releaseId, item.listingId, item.corePaletteHex, item.corePlaceholderHex,
             item.subjectUri, item.mediaItem, item.subjectConnectionId, item.subjectProvisional,
         };
+        req.isAccountAvatar = item.isAccountAvatar;
         req.flight = flight;
         req.version = item.version;
         req.epoch = m_artworkEvidenceEpoch;
@@ -2099,6 +2120,7 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
         item.extensionId = obj.value(QStringLiteral("extension_id")).toString();
         item.connectionId = obj.value(QStringLiteral("connection_id")).toString();
         item.artworkRef = obj.value(QStringLiteral("artwork_ref")).toString();
+        item.isAccountAvatar = obj.value(QStringLiteral("account_avatar")).toBool(false);
         item.subjectProvisional = obj.value(QStringLiteral("provisional")).toBool()
             || obj.value(QStringLiteral("ext_artwork_provisional")).toBool();
         item.sha256 = obj.value(QStringLiteral("artwork_sha256")).toString();
@@ -2248,6 +2270,7 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
             if (item.generation != existing.item.generation
                 || (item.source == QLatin1String("extension") && existing.item.source == item.source
                     && (item.extensionId != existing.item.extensionId || item.connectionId != existing.item.connectionId
+                        || item.isAccountAvatar != existing.item.isAccountAvatar
                         || item.subjectUri != existing.item.subjectUri
                         || item.subjectConnectionId != existing.item.subjectConnectionId
                         || item.artworkRef != existing.item.artworkRef || item.sha256 != existing.item.sha256))) {
@@ -2690,20 +2713,37 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
                 }
             }
         } else if (item.source == QLatin1String("extension")) {
-            const bool hasLiveCatalogueHandle = !staleCatalogueHandle && m_core.m_extensions != nullptr
+            const bool hasLiveCatalogueHandle = !item.isAccountAvatar && !staleCatalogueHandle
+                && m_core.m_extensions != nullptr
                 && !item.routeId.isNull() && !item.artworkHandle.isNull()
                 && item.catalogueSerial > 0
                 && m_catalogueRoutes.contains(item.routeId)
                 && m_core.m_extensions->hasCatalogueRoute(item.routeId);
             // An account-scoped metadata entry blocks reading the private cached
             // artworkRef, not a public mediaItem fetch when connectionId is empty.
-            const bool allowMediaItemFetch = !item.mediaItem.isEmpty()
+            const bool allowMediaItemFetch = !item.isAccountAvatar && !item.mediaItem.isEmpty()
                 && (!item.metaCacheBlockedByPin || item.connectionId.isEmpty());
-            const bool canFetchByRefOrItem = !staleCatalogueHandle && m_core.m_extensions != nullptr
-                && !item.extensionId.isEmpty()
-                && (!item.artworkRef.isEmpty() || allowMediaItemFetch)
-                && m_core.m_extensions->canFetchTrackArtwork(item.extensionId, item.connectionId);
+            const bool canFetchByRefOrItem = item.isAccountAvatar
+                ? (m_core.m_extensions != nullptr
+                   && !item.extensionId.isEmpty()
+                   && !item.artworkRef.isEmpty()
+                   && m_core.m_extensions->canFetchAccountAvatar(item.extensionId, item.connectionId, item.artworkRef))
+                : (!staleCatalogueHandle && m_core.m_extensions != nullptr
+                   && !item.extensionId.isEmpty()
+                   && (!item.artworkRef.isEmpty() || allowMediaItemFetch)
+                   && m_core.m_extensions->canFetchTrackArtwork(item.extensionId, item.connectionId));
             const bool extFetchable = hasLiveCatalogueHandle || canFetchByRefOrItem;
+            if (item.isAccountAvatar && !extFetchable) {
+                emitSyncTelemetry(QStringLiteral("fallback"), QStringLiteral("miss_account_avatar_unauthorized"));
+                syncResults.append(buildArtworkSyncResultObject(
+                    key, QStringLiteral("transient_missing"), {}, {}, 0, true, std::nullopt));
+                DesiredArtworkEntry entry;
+                entry.item = std::move(item);
+                entry.firstSeenMs = firstSeenMs;
+                entry.completed = true;
+                newDesired.insert(key, std::move(entry));
+                continue;
+            }
             if (item.forceCheck) {
                 m_extensionArtworkMisses.remove(item.negativeCacheKey);
                 if (!extFetchable) {
