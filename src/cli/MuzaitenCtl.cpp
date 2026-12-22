@@ -58,7 +58,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLockFile>
-#include <QLocalSocket>
+#include "native/Sockets.h"
 #include <QMap>
 #include <QProcess>
 #include <QScopeGuard>
@@ -2843,24 +2843,26 @@ std::expected<QString, QString> editGenreSettings(const StoreGeneration &generat
         });
     }
 
-    QLocalSocket socket;
-    socket.connectToServer(IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), false)));
-    if (socket.waitForConnected(connectTimeoutMs)) {
+    const QByteArray encodedSock = QFile::encodeName(IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), false)));
+    muzaiten::native::UnixClientSocket socket;
+    if (socket.connect(std::string_view(encodedSock.constData(), static_cast<size_t>(encodedSock.size())), connectTimeoutMs)) {
         const QJsonObject args{{QStringLiteral("store_generation"), QString::fromStdString(selected->corePath().generationId().text())},
             {QStringLiteral("action"), action}, {QStringLiteral("term"), term}, {QStringLiteral("canonical"), canonical}};
         const QJsonObject request{{QStringLiteral("command"), QStringLiteral("genre-settings-edit")}, {QStringLiteral("args"), args}};
-        socket.write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
-        while (!socket.canReadLine()) {
-            if (!socket.waitForReadyRead(replyTimeoutMs))
-                return std::unexpected(QStringLiteral("No genre settings reply from muzaiten"));
-        }
-        const auto reply = QJsonDocument::fromJson(socket.readLine()).object();
+        const QByteArray encodedReq = QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n';
+        if (!socket.writeAll(std::string_view(encodedReq.constData(), static_cast<size_t>(encodedReq.size())), replyTimeoutMs))
+            return std::unexpected(QStringLiteral("No genre settings reply from muzaiten"));
+        const auto replyLine = socket.readLine(4 * 1024 * 1024, replyTimeoutMs);
+        if (!replyLine.has_value())
+            return std::unexpected(QStringLiteral("No genre settings reply from muzaiten"));
+        const auto reply = QJsonDocument::fromJson(QByteArray(replyLine->data(), static_cast<qsizetype>(replyLine->size()))).object();
         if (!reply.value(QStringLiteral("ok")).toBool())
             return std::unexpected(reply.value(QStringLiteral("error")).toString(QStringLiteral("Invalid genre settings reply")));
         return reply.value(QStringLiteral("term")).toString();
     }
-    if (socket.error() != QLocalSocket::ServerNotFoundError && socket.error() != QLocalSocket::ConnectionRefusedError)
-        return std::unexpected(socket.errorString());
+    if (socket.lastError() != muzaiten::native::SocketError::NotFound
+        && socket.lastError() != muzaiten::native::SocketError::Refused)
+        return std::unexpected(QString::fromStdString(socket.lastErrorString()));
 
     QEventLoop loop;
     CoreResult<QString> result;
@@ -3822,29 +3824,21 @@ int main(int argc, char **argv) try
             const QString serverPath = IpcSocket::serverPath(stateDir);
 
             const auto probeRuntimeInfo = [&](QJsonObject &outInfo, int connectMs, int readMs) -> bool {
-                QLocalSocket probe;
-                probe.connectToServer(serverPath);
-                if (!probe.waitForConnected(connectMs)) {
+                const QByteArray encodedServer = QFile::encodeName(serverPath);
+                muzaiten::native::UnixClientSocket probe;
+                if (!probe.connect(std::string_view(encodedServer.constData(), static_cast<size_t>(encodedServer.size())), connectMs)) {
                     return false;
                 }
                 const QJsonObject req{{QStringLiteral("command"), QStringLiteral("runtime-info")}};
-                probe.write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
-                probe.flush();
-                probe.waitForBytesWritten(readMs);
-                QByteArray line;
-                QDeadlineTimer readDeadline(readMs, Qt::PreciseTimer);
-                while (!line.contains('\n')) {
-                    if (probe.bytesAvailable() > 0) {
-                        line += probe.readAll();
-                        continue;
-                    }
-                    const qint64 rem = readDeadline.remainingTime();
-                    if (rem <= 0 || !probe.waitForReadyRead(static_cast<int>(rem))) {
-                        return false;
-                    }
-                    line += probe.readAll();
+                const QByteArray encodedReq = QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n';
+                if (!probe.writeAll(std::string_view(encodedReq.constData(), static_cast<size_t>(encodedReq.size())), readMs)) {
+                    return false;
                 }
-                outInfo = QJsonDocument::fromJson(line.left(line.indexOf('\n'))).object();
+                const auto line = probe.readLine(4 * 1024 * 1024, readMs);
+                if (!line.has_value()) {
+                    return false;
+                }
+                outInfo = QJsonDocument::fromJson(QByteArray(line->data(), static_cast<qsizetype>(line->size()))).object();
                 return outInfo.value(QStringLiteral("ok")).toBool();
             };
 
@@ -4311,15 +4305,15 @@ int main(int argc, char **argv) try
         args.insert(QStringLiteral("store_generation"), QString::fromStdString(core->generationId().text()));
     const QString stateDir = AppPaths::stateDir(generation.profile(), true);
     const QString serverPath = IpcSocket::serverPath(stateDir);
+    const QByteArray encodedServerPath = QFile::encodeName(serverPath);
+    const std::string_view serverPathView(encodedServerPath.constData(), static_cast<size_t>(encodedServerPath.size()));
     const QDeadlineTimer connectDeadline(connectTimeoutMs, Qt::PreciseTimer);
-    QLocalSocket socket;
-    socket.connectToServer(serverPath);
-    if (!socket.waitForConnected(connectTimeoutMs)) {
-        QLocalSocket owner;
+    muzaiten::native::UnixClientSocket socket;
+    if (!socket.connect(serverPathView, connectTimeoutMs)) {
+        muzaiten::native::UnixClientSocket owner;
         const bool starting = connectToDesktopOwner(owner, stateDir, connectDeadline, true).isEmpty();
-        socket.abort();
-        socket.connectToServer(serverPath);
-        if (!socket.waitForConnected(static_cast<int>(connectDeadline.remainingTime()))) {
+        socket.close();
+        if (!socket.connect(serverPathView, static_cast<int>(connectDeadline.remainingTime()))) {
             if (!starting) return fail(QStringLiteral("cannot connect to %1 (is muzaiten running?)").arg(serverPath));
             const QString message = QStringLiteral("The desktop is starting. Wait for startup --wait runtime_ready.");
             if (!json) return fail(message);
@@ -4341,12 +4335,11 @@ int main(int argc, char **argv) try
         if (runtimePeerPidFd >= 0) ::close(runtimePeerPidFd);
     });
     if (command == QLatin1String("runtime-shutdown") && runtimeStopWait) {
-        runtimePeerPidFd = openPeerPidFd(static_cast<int>(socket.socketDescriptor()));
+        runtimePeerPidFd = openPeerPidFd(socket.fd());
     }
 
     const QJsonObject request{{QStringLiteral("command"), command}, {QStringLiteral("args"), args}};
-    socket.write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
-    socket.flush();
+    const QByteArray encodedRequest = QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n';
 
     const bool releaseRequest = command == QLatin1String("extensions-install") || command == QLatin1String("extensions-install-update")
         || command == QLatin1String("extensions-check-updates");
@@ -4354,22 +4347,17 @@ int main(int argc, char **argv) try
         : (command == QLatin1String("runtime-shutdown") && runtimeStopWait) ? runtimeStopTimeoutMs
         : deferredRadioStart ? radioStartClientTimeoutMs : replyTimeoutMs;
     QDeadlineTimer deadline(waitTimeoutMs);
-    QByteArray reply;
-    while (!reply.contains('\n')) {
-        if (socket.bytesAvailable() > 0) {
-            reply += socket.readAll();
-            continue;
-        }
-        const qint64 remaining = deadline.remainingTime();
-        if (remaining <= 0 || !socket.waitForReadyRead(static_cast<int>(remaining))) {
-            return fail(QStringLiteral("no reply from muzaiten"));
-        }
-        reply += socket.readAll();
+    if (!socket.writeAll(std::string_view(encodedRequest.constData(), static_cast<size_t>(encodedRequest.size())), waitTimeoutMs)) {
+        return fail(QStringLiteral("no reply from muzaiten"));
+    }
+    const auto replyLine = socket.readLine(64 * 1024 * 1024, static_cast<int>(deadline.remainingTime()));
+    if (!replyLine.has_value()) {
+        return fail(QStringLiteral("no reply from muzaiten"));
     }
 
-    QJsonObject response = QJsonDocument::fromJson(reply.left(reply.indexOf('\n'))).object();
+    QJsonObject response = QJsonDocument::fromJson(QByteArray(replyLine->data(), static_cast<qsizetype>(replyLine->size()))).object();
     if (command == QLatin1String("runtime-shutdown") && runtimeStopWait && response.value(QStringLiteral("ok")).toBool()) {
-        socket.disconnectFromServer();
+        socket.close();
         if (runtimePeerPidFd >= 0) {
             if (!waitPidFdExit(runtimePeerPidFd, deadline)) {
                 return fail(QStringLiteral("timed out waiting for runtime process exit"));

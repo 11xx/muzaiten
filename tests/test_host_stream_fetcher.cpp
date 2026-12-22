@@ -24,8 +24,7 @@
 #include <QRegularExpression>
 #include <QScopeGuard>
 #include <QSignalSpy>
-#include <QTcpServer>
-#include <QTcpSocket>
+#include "NativeTestSockets.h"
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QUrl>
@@ -39,6 +38,8 @@
 #include <cstring>
 
 using namespace Qt::StringLiterals;
+using muzaiten::test::NativeTestSocket;
+using muzaiten::test::NativeTestTcpServer;
 
 namespace {
 
@@ -237,8 +238,8 @@ class HostStreamFetcherTest final : public QObject {
 private slots:
     void canceledReaderReleasesCapacityAfterClose()
     {
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
+        NativeTestTcpServer server;
+        QVERIFY(server.listen());
         std::atomic<int> closed{-1};
         std::shared_ptr<HostStreamSession> session;
         HostStreamFetcher fetcher;
@@ -287,14 +288,14 @@ private slots:
     void preparedSequentialReaderIsAdopted()
     {
         const QByteArray wav = makeToneWavBytes(440.0, 20000);
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
+        NativeTestTcpServer server;
+        QVERIFY(server.listen());
         int requests = 0;
-        QTcpSocket *held = nullptr;
-        connect(&server, &QTcpServer::newConnection, &server, [&] {
+        NativeTestSocket *held = nullptr;
+        server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+            socket->onDisconnected([socket] { socket->deleteLater(); });
+            socket->onReadyRead([&, socket] {
                 if (!socket->peek(4096).contains("\r\n\r\n")) return;
                 socket->readAll();
                 ++requests;
@@ -321,7 +322,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(backend.preparedServiceOpeningUsable(url), 3000);
         QTRY_VERIFY_WITH_TIMEOUT(backend.serviceOpeningCacheBytes() > 100000, 3000);
         QCOMPARE(requests, 1);
-        QVERIFY(held && held->state() == QAbstractSocket::ConnectedState);
+        QVERIFY(held && held->isConnected());
 
         QElapsedTimer elapsed;
         elapsed.start();
@@ -337,13 +338,13 @@ private slots:
     void closedSequentialReaderIsNotAdopted()
     {
         const QByteArray wav = makeToneWavBytes(440.0, 20000);
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
+        NativeTestTcpServer server;
+        QVERIFY(server.listen());
         int requests = 0;
-        connect(&server, &QTcpServer::newConnection, &server, [&] {
+        server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+            socket->onDisconnected([socket] { socket->deleteLater(); });
+            socket->onReadyRead([&, socket] {
                 if (!socket->peek(4096).contains("\r\n\r\n")) return;
                 socket->readAll();
                 ++requests;
@@ -376,15 +377,15 @@ private slots:
     {
         for (const bool mismatch : {false, true}) {
             const QByteArray wav = makeToneWavBytes(440.0, 20000);
-            QTcpServer server;
-            QVERIFY(server.listen(QHostAddress::LocalHost));
+            NativeTestTcpServer server;
+            QVERIFY(server.listen());
             int initialRequests = 0;
             int rangeRequests = 0;
             qint64 continuationStart = -1;
-            connect(&server, &QTcpServer::newConnection, &server, [&] {
+            server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
-                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-                connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                socket->onDisconnected([socket] { socket->deleteLater(); });
+                socket->onReadyRead([&, socket] {
                     if (!socket->peek(4096).contains("\r\n\r\n")) return;
                     const QByteArray request = socket->readAll();
                     const QRegularExpression rangeRe(u"Range: bytes=(\\d+)-"_s,
@@ -452,13 +453,13 @@ private slots:
     void nextTrackUsesPreparedOpeningWithoutAnotherResolve()
     {
         const QByteArray wav = makeToneWavBytes(440.0, 20000);
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
+        NativeTestTcpServer server;
+        QVERIFY(server.listen());
         int requests = 0;
-        connect(&server, &QTcpServer::newConnection, &server, [&] {
+        server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+            socket->onDisconnected([socket] { socket->deleteLater(); });
+            socket->onReadyRead([&, socket] {
                 if (!socket->peek(4096).contains("\r\n\r\n")) return;
                 socket->readAll();
                 ++requests;
@@ -515,13 +516,13 @@ private slots:
         QFETCH(bool, sameTrack);
         QFETCH(bool, restorePaused);
         const QByteArray wav = makeToneWavBytes(440.0, 20000);
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
+        NativeTestTcpServer server;
+        QVERIFY(server.listen());
         int requests = 0;
-        connect(&server, &QTcpServer::newConnection, &server, [&] {
+        server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+            socket->onDisconnected([socket] { socket->deleteLater(); });
+            socket->onReadyRead([&, socket] {
                 if (!socket->peek(4096).contains("\r\n\r\n")) return;
                 socket->readAll();
                 ++requests;
@@ -599,12 +600,12 @@ private slots:
     void rangedBootPrefetchCachesWholeTrackWithinBudget()
     {
         const QByteArray wav = makeToneWavBytes(440.0, 40000);
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
-        connect(&server, &QTcpServer::newConnection, &server, [&] {
+        NativeTestTcpServer server;
+        QVERIFY(server.listen());
+        server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+            socket->onDisconnected([socket] { socket->deleteLater(); });
+            socket->onReadyRead([&, socket] {
                 if (!socket->peek(4096).contains("\r\n\r\n")) return;
                 socket->readAll();
                 socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nETag: \"boot\"\r\n"
@@ -634,13 +635,13 @@ private slots:
     void closedBootSequentialReaderReResolves()
     {
         const QByteArray wav = makeToneWavBytes(440.0, 20000);
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
+        NativeTestTcpServer server;
+        QVERIFY(server.listen());
         int requests = 0;
-        connect(&server, &QTcpServer::newConnection, &server, [&] {
+        server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+            socket->onDisconnected([socket] { socket->deleteLater(); });
+            socket->onReadyRead([&, socket] {
                 if (!socket->peek(4096).contains("\r\n\r\n")) return;
                 socket->readAll();
                 ++requests;
@@ -678,13 +679,13 @@ private slots:
     void cachedRangedMismatchReResolvesFreshStream()
     {
         const QByteArray wav = makeToneWavBytes(440.0, 20000);
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
+        NativeTestTcpServer server;
+        QVERIFY(server.listen());
         int oldInitial = 0, oldRanges = 0, freshInitial = 0;
-        connect(&server, &QTcpServer::newConnection, &server, [&] {
+        server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+            socket->onDisconnected([socket] { socket->deleteLater(); });
+            socket->onReadyRead([&, socket] {
                 if (!socket->peek(4096).contains("\r\n\r\n")) return;
                 const QByteArray request = socket->readAll();
                 const bool fresh = request.contains("GET /fresh ");
@@ -850,13 +851,13 @@ private slots:
     {
         // 15 s of 8 kHz 16-bit mono WAV = 16000 bytes/s (~240 KB total).
         const QByteArray wav = makeToneWavBytes(440.0, 15000);
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
+        NativeTestTcpServer server;
+        QVERIFY(server.listen());
 
-        connect(&server, &QTcpServer::newConnection, &server, [&] {
+        server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+            socket->onDisconnected([socket] { socket->deleteLater(); });
+            socket->onReadyRead([&, socket] {
                 if (!socket->peek(4096).contains("\r\n\r\n")) return;
                 socket->readAll();
                 socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
@@ -869,7 +870,7 @@ private slots:
                 auto *timer = new QTimer(socket);
                 timer->setSingleShot(true);
                 connect(timer, &QTimer::timeout, socket, [socket, wav, offset, step, timer]() {
-                    if (socket->state() != QAbstractSocket::ConnectedState || *offset >= wav.size()) {
+                    if (!socket->isConnected() || *offset >= wav.size()) {
                         socket->disconnectFromHost();
                         return;
                     }
@@ -936,15 +937,15 @@ private slots:
         // 20 s WAV (320 KB). Server sends 8.5 seconds (136 KB) immediately — well
         // above low watermark (3.5 s) and below high watermark (10 s) — then holds!
         const QByteArray wav = makeToneWavBytes(520.0, 20000);
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
-        QPointer<QTcpSocket> heldSocket;
+        NativeTestTcpServer server;
+        QVERIFY(server.listen());
+        QPointer<NativeTestSocket> heldSocket;
 
-        connect(&server, &QTcpServer::newConnection, &server, [&] {
+        server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
             heldSocket = socket;
-            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+            socket->onDisconnected([socket] { socket->deleteLater(); });
+            socket->onReadyRead([&, socket] {
                 if (!socket->peek(4096).contains("\r\n\r\n")) return;
                 socket->readAll();
                 socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
@@ -1015,13 +1016,13 @@ private slots:
 
         // A. Byte-exact ranged join with strong ETag after initial connection drops mid-body.
         {
-            QTcpServer server;
-            QVERIFY(server.listen(QHostAddress::LocalHost));
+            NativeTestTcpServer server;
+            QVERIFY(server.listen());
             int rangeRequests = 0;
-            connect(&server, &QTcpServer::newConnection, &server, [&] {
+            server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
-                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-                connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                socket->onDisconnected([socket] { socket->deleteLater(); });
+                socket->onReadyRead([&, socket] {
                     if (!socket->peek(4096).contains("\r\n\r\n")) return;
                     const QString req = QString::fromLatin1(socket->readAll());
                     static const QRegularExpression re(QStringLiteral("^Range: bytes=(\\d+)-"),
@@ -1067,13 +1068,13 @@ private slots:
 
         // B. Byte-exact ranged join with X-Muzaiten-Representation-Id.
         {
-            QTcpServer server;
-            QVERIFY(server.listen(QHostAddress::LocalHost));
+            NativeTestTcpServer server;
+            QVERIFY(server.listen());
             int rangeRequests = 0;
-            connect(&server, &QTcpServer::newConnection, &server, [&] {
+            server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
-                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-                connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                socket->onDisconnected([socket] { socket->deleteLater(); });
+                socket->onReadyRead([&, socket] {
                     if (!socket->peek(4096).contains("\r\n\r\n")) return;
                     const QString req = QString::fromLatin1(socket->readAll());
                     static const QRegularExpression re(QStringLiteral("^Range: bytes=(\\d+)-"),
@@ -1128,12 +1129,12 @@ private slots:
                             + "/" + QByteArray::number(payload.size() + 10)),
                  QByteArray("HTTP/1.1 200 OK\r\nETag: \"exact-v1\""),
              }) {
-            QTcpServer server;
-            QVERIFY(server.listen(QHostAddress::LocalHost));
-            connect(&server, &QTcpServer::newConnection, &server, [&] {
+            NativeTestTcpServer server;
+            QVERIFY(server.listen());
+            server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
-                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-                connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                socket->onDisconnected([socket] { socket->deleteLater(); });
+                socket->onReadyRead([&, socket] {
                     if (!socket->peek(4096).contains("\r\n\r\n")) return;
                     const QByteArray req = socket->readAll();
                     if (req.toLower().contains("\nrange:")) {
@@ -1171,13 +1172,13 @@ private slots:
         // D. Ranged handle naming ETag or representation_id refuses an initial 200 that omits
         // the validator even when a later 206 continuation would echo it.
         for (const bool useEtag : {true, false}) {
-            QTcpServer server;
-            QVERIFY(server.listen(QHostAddress::LocalHost));
+            NativeTestTcpServer server;
+            QVERIFY(server.listen());
             int rangeRequests = 0;
-            connect(&server, &QTcpServer::newConnection, &server, [&] {
+            server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
-                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-                connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                socket->onDisconnected([socket] { socket->deleteLater(); });
+                socket->onReadyRead([&, socket] {
                     if (!socket->peek(4096).contains("\r\n\r\n")) return;
                     const QByteArray req = socket->readAll();
                     if (req.toLower().contains("\nrange:")) {
@@ -1236,12 +1237,12 @@ private slots:
 
         // Stream rapidly in 4 KiB chunks so the fetcher worker continuously pushes to appsrc
         // while the main thread executes concurrent flushing seeks.
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
-        connect(&server, &QTcpServer::newConnection, &server, [&] {
+        NativeTestTcpServer server;
+        QVERIFY(server.listen());
+        server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+            socket->onDisconnected([socket] { socket->deleteLater(); });
+            socket->onReadyRead([&, socket] {
                 if (!socket->peek(4096).contains("\r\n\r\n")) return;
                 socket->readAll();
                 socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: "
@@ -1252,7 +1253,7 @@ private slots:
                 auto *timer = new QTimer(socket);
                 timer->setInterval(1);
                 connect(timer, &QTimer::timeout, socket, [socket, &payload, sent, timer]() {
-                    if (socket->state() != QAbstractSocket::ConnectedState || *sent >= payload.size()) {
+                    if (!socket->isConnected() || *sent >= payload.size()) {
                         timer->stop();
                         socket->disconnectFromHost();
                         return;
@@ -1395,14 +1396,14 @@ private slots:
         // A. Healthy server fills past the 10 s high watermark and fills the 64 KiB
         // worker read buffer: intentional backpressure must NOT be reported as a stall.
         {
-            QTcpServer server;
-            QVERIFY(server.listen(QHostAddress::LocalHost));
-            QPointer<QTcpSocket> openSocket;
-            connect(&server, &QTcpServer::newConnection, &server, [&] {
+            NativeTestTcpServer server;
+            QVERIFY(server.listen());
+            QPointer<NativeTestSocket> openSocket;
+            server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
                 openSocket = socket;
-                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-                connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                socket->onDisconnected([socket] { socket->deleteLater(); });
+                socket->onReadyRead([&, socket] {
                     if (!socket->peek(4096).contains("\r\n\r\n")) return;
                     socket->readAll();
                     // Send 18 s (288 KB): fills the 10 s high watermark (160 KB) plus > 64 KiB
@@ -1437,12 +1438,12 @@ private slots:
         // B. Silent hold right after filling the 10 s high watermark (the 64 KiB worker
         // buffer is not full): stall surfaces promptly while paused at high watermark.
         {
-            QTcpServer server;
-            QVERIFY(server.listen(QHostAddress::LocalHost));
-            connect(&server, &QTcpServer::newConnection, &server, [&] {
+            NativeTestTcpServer server;
+            QVERIFY(server.listen());
+            server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
-                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-                connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                socket->onDisconnected([socket] { socket->deleteLater(); });
+                socket->onReadyRead([&, socket] {
                     if (!socket->peek(4096).contains("\r\n\r\n")) return;
                     socket->readAll();
                     // Send 13.0 s (208 KB): after GStreamer preroll pulls ~2 s, > 10 s remains
@@ -1488,14 +1489,14 @@ private slots:
         // C. Premature socket close while paused at high watermark (even with > 64 KiB
         // sitting unread in the worker buffer): dead continuation surfaces immediately as terminal.
         {
-            QTcpServer server;
-            QVERIFY(server.listen(QHostAddress::LocalHost));
-            QPointer<QTcpSocket> peerSocket;
-            connect(&server, &QTcpServer::newConnection, &server, [&] {
+            NativeTestTcpServer server;
+            QVERIFY(server.listen());
+            QPointer<NativeTestSocket> peerSocket;
+            server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
                 peerSocket = socket;
-                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-                connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                socket->onDisconnected([socket] { socket->deleteLater(); });
+                socket->onReadyRead([&, socket] {
                     if (!socket->peek(4096).contains("\r\n\r\n")) return;
                     socket->readAll();
                     // Send 16 s (256 KB) of a 30 s (480 KB) track to engage backpressure at high watermark.
@@ -1539,13 +1540,13 @@ private slots:
         // A. Truncated Content-Length sequential stream recovers via re-resolve and time seek
         // without Range headers and well under the 10 s decoded-progress watchdog.
         {
-            QTcpServer server;
-            QVERIFY(server.listen(QHostAddress::LocalHost));
+            NativeTestTcpServer server;
+            QVERIFY(server.listen());
             QList<QByteArray> requests;
-            connect(&server, &QTcpServer::newConnection, &server, [&] {
+            server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
-                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-                connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                socket->onDisconnected([socket] { socket->deleteLater(); });
+                socket->onReadyRead([&, socket] {
                     if (!socket->peek(4096).contains("\r\n\r\n")) return;
                     const QByteArray req = socket->readAll();
                     requests.append(req);
@@ -1591,12 +1592,12 @@ private slots:
         // B. Repeatedly truncated sequential stream fails promptly with a clear error instead
         // of looping or hanging until the 10 s decoded-progress watchdog.
         {
-            QTcpServer server;
-            QVERIFY(server.listen(QHostAddress::LocalHost));
-            connect(&server, &QTcpServer::newConnection, &server, [&] {
+            NativeTestTcpServer server;
+            QVERIFY(server.listen());
+            server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
-                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-                connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                socket->onDisconnected([socket] { socket->deleteLater(); });
+                socket->onReadyRead([&, socket] {
                     if (!socket->peek(4096).contains("\r\n\r\n")) return;
                     socket->readAll();
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
@@ -1644,16 +1645,16 @@ private slots:
         // C. Truncated chunked unknown-length sequential stream (no Content-Length, closed
         // without terminating 0-chunk) also triggers immediate recovery without Range headers.
         {
-            QTcpServer server;
-            QVERIFY(server.listen(QHostAddress::LocalHost));
+            NativeTestTcpServer server;
+            QVERIFY(server.listen());
             QList<QByteArray> requests;
-            const auto writeChunk = [](QTcpSocket *s, const QByteArray &data) {
+            const auto writeChunk = [](NativeTestSocket *s, const QByteArray &data) {
                 s->write(QByteArray::number(data.size(), 16) + "\r\n" + data + "\r\n");
             };
-            connect(&server, &QTcpServer::newConnection, &server, [&] {
+            server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
-                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-                connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                socket->onDisconnected([socket] { socket->deleteLater(); });
+                socket->onReadyRead([&, socket] {
                     if (!socket->peek(4096).contains("\r\n\r\n")) return;
                     const QByteArray req = socket->readAll();
                     requests.append(req);
@@ -1702,16 +1703,16 @@ private slots:
     void sequentialSeekWithinAndBeyondBuffer()
     {
         const QByteArray wav = makeToneWavBytes(440.0, 20000);
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
+        NativeTestTcpServer server;
+        QVERIFY(server.listen());
         QList<QByteArray> allRequests;
         int requestsFirst = 0;
         int requestsSecond = 0;
 
-        connect(&server, &QTcpServer::newConnection, &server, [&] {
+        server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+            socket->onDisconnected([socket] { socket->deleteLater(); });
+            socket->onReadyRead([&, socket] {
                 if (!socket->peek(4096).contains("\r\n\r\n")) return;
                 const QByteArray req = socket->readAll();
                 allRequests.append(req);
@@ -1769,17 +1770,17 @@ private slots:
     void leaseReleaseOnEveryExitPath()
     {
         const QByteArray wav = makeToneWavBytes(440.0, 20000);
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
+        NativeTestTcpServer server;
+        QVERIFY(server.listen());
         int disconnectedSockets = 0;
 
-        connect(&server, &QTcpServer::newConnection, &server, [&] {
+        server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            connect(socket, &QTcpSocket::disconnected, socket, [&, socket] {
+            socket->onDisconnected([&, socket] {
                 ++disconnectedSockets;
                 socket->deleteLater();
             });
-            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+            socket->onReadyRead([&, socket] {
                 if (!socket->peek(4096).contains("\r\n\r\n")) return;
                 socket->readAll();
                 socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
@@ -1881,13 +1882,13 @@ private slots:
         });
 
         const QByteArray wav = makeToneWavBytes(440.0, 500);
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
+        NativeTestTcpServer server;
+        QVERIFY(server.listen());
 
-        connect(&server, &QTcpServer::newConnection, &server, [&] {
+        server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+            socket->onDisconnected([socket] { socket->deleteLater(); });
+            socket->onReadyRead([&, socket] {
                 if (!socket->peek(4096).contains("\r\n\r\n")) return;
                 const QByteArray req = socket->readAll();
                 if (req.contains("/ok")) {
@@ -1965,15 +1966,15 @@ private slots:
     void loopbackProxyBypassAndAdaptiveRefusal()
     {
         const QByteArray wav = makeToneWavBytes(440.0, 500);
-        QTcpServer origin, decoyProxy, redirectTarget;
-        QVERIFY(origin.listen(QHostAddress::LocalHost));
-        QVERIFY(decoyProxy.listen(QHostAddress::LocalHost));
-        QVERIFY(redirectTarget.listen(QHostAddress::LocalHost));
+        NativeTestTcpServer origin, decoyProxy, redirectTarget;
+        QVERIFY(origin.listen());
+        QVERIFY(decoyProxy.listen());
+        QVERIFY(redirectTarget.listen());
 
-        connect(&origin, &QTcpServer::newConnection, &origin, [&] {
+        origin.onNewConnection([&] {
             auto *socket = origin.nextPendingConnection();
-            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+            socket->onDisconnected([socket] { socket->deleteLater(); });
+            socket->onReadyRead([&, socket] {
                 if (!socket->peek(4096).contains("\r\n\r\n")) return;
                 const QByteArray req = socket->readAll();
                 if (req.contains("/sniff-hls")) {
@@ -2003,8 +2004,10 @@ private slots:
             else qputenv("http_proxy", oldProxy);
         });
 
-        QSignalSpy proxyHits(&decoyProxy, &QTcpServer::newConnection);
-        QSignalSpy redirectHits(&redirectTarget, &QTcpServer::newConnection);
+        int proxyHits = 0;
+        int redirectHits = 0;
+        decoyProxy.onNewConnection([&] { ++proxyHits; });
+        redirectTarget.onNewConnection([&] { ++redirectHits; });
 
         GStreamerPlaybackBackend backend;
         backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
@@ -2029,8 +2032,8 @@ private slots:
             backend.stop();
         }
 
-        QCOMPARE(proxyHits.size(), 0);
-        QCOMPARE(redirectHits.size(), 0);
+        QCOMPARE(proxyHits, 0);
+        QCOMPARE(redirectHits, 0);
     }
 
     void profileSettingAndEnvSwitch()
@@ -2088,14 +2091,14 @@ private slots:
         QVERIFY2(cuesEnd.size() > 300 * 1024, "Expected synthetic cues-end WebM/Opus bytes");
         QVERIFY2(noCues.size() > 300 * 1024, "Expected synthetic unindexed WebM/Opus bytes");
 
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
+        NativeTestTcpServer server;
+        QVERIFY(server.listen());
         QList<QByteArray> allRequests;
 
-        connect(&server, &QTcpServer::newConnection, &server, [&] {
+        server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+            socket->onDisconnected([socket] { socket->deleteLater(); });
+            socket->onReadyRead([&, socket] {
                 if (!socket->peek(4096).contains("\r\n\r\n")) return;
                 const QByteArray req = socket->readAll();
                 allRequests.append(req);
@@ -2226,14 +2229,14 @@ private slots:
         const QByteArray dash = makeDashMp4Bytes(60);
         QVERIFY2(dash.size() > 1024 * 1024, "Expected fragmented DASH MP4 larger than small test buffer");
 
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
+        NativeTestTcpServer server;
+        QVERIFY(server.listen());
         int rangeRequests = 0;
 
-        connect(&server, &QTcpServer::newConnection, &server, [&] {
+        server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+            socket->onDisconnected([socket] { socket->deleteLater(); });
+            socket->onReadyRead([&, socket] {
                 if (!socket->peek(4096).contains("\r\n\r\n")) return;
                 const QByteArray req = socket->readAll();
                 const QRegularExpression rangeRe(u"Range: bytes=(\\d+)-(\\d*)"_s,
@@ -2302,15 +2305,15 @@ private slots:
     void adoptedPreparedSessionRebindsRuntimeHooks()
     {
         const QByteArray wav = makeToneWavBytes(440.0, 20000);
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
+        NativeTestTcpServer server;
+        QVERIFY(server.listen());
         int requests = 0;
-        QTcpSocket *firstSocket = nullptr;
+        NativeTestSocket *firstSocket = nullptr;
 
-        connect(&server, &QTcpServer::newConnection, &server, [&] {
+        server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+            socket->onDisconnected([socket] { socket->deleteLater(); });
+            socket->onReadyRead([&, socket] {
                 if (!socket->peek(4096).contains("\r\n\r\n")) return;
                 const QByteArray req = socket->readAll();
                 ++requests;
@@ -2382,14 +2385,14 @@ private slots:
     {
         const QByteArray webm = makeWebmOpusBytes(30, /*withCues=*/false);
         QVERIFY(!webm.isEmpty());
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
+        NativeTestTcpServer server;
+        QVERIFY(server.listen());
         int requests = 0;
 
-        connect(&server, &QTcpServer::newConnection, &server, [&] {
+        server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+            socket->onDisconnected([socket] { socket->deleteLater(); });
+            socket->onReadyRead([&, socket] {
                 if (!socket->peek(4096).contains("\r\n\r\n")) return;
                 socket->readAll();
                 ++requests;
@@ -2452,13 +2455,13 @@ private slots:
     {
         const QByteArray webm = makeWebmOpusBytes(60, /*withCues=*/false);
         QVERIFY(webm.size() > 300 * 1024);
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
+        NativeTestTcpServer server;
+        QVERIFY(server.listen());
 
-        connect(&server, &QTcpServer::newConnection, &server, [&] {
+        server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+            socket->onDisconnected([socket] { socket->deleteLater(); });
+            socket->onReadyRead([&, socket] {
                 if (!socket->peek(4096).contains("\r\n\r\n")) return;
                 socket->readAll();
                 socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/webm\r\nAccept-Ranges: bytes\r\nContent-Length: "
@@ -2508,17 +2511,17 @@ private slots:
         // 1. Concurrent backward in-buffer seeks while chunks trickle into a small buffer
         //    must retain spillover bytes and deliver an exact byte-for-byte stream.
         {
-            QTcpServer server;
-            QVERIFY(server.listen(QHostAddress::LocalHost));
-            QPointer<QTcpSocket> activeSocket;
+            NativeTestTcpServer server;
+            QVERIFY(server.listen());
+            QPointer<NativeTestSocket> activeSocket;
             qint64 sent = 0;
             QTimer trickle;
             trickle.setInterval(2);
-            connect(&server, &QTcpServer::newConnection, &server, [&] {
+            server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
                 activeSocket = socket;
-                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-                connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                socket->onDisconnected([socket] { socket->deleteLater(); });
+                socket->onReadyRead([&, socket] {
                     if (!socket->peek(4096).contains("\r\n\r\n")) return;
                     socket->readAll();
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: "
@@ -2587,12 +2590,12 @@ private slots:
         // 2. Forward-skip with a 16 KiB buffer (smaller than 64 KiB reply read chunk)
         //    must land cleanly at the exact target offset without dropping trailing bytes.
         {
-            QTcpServer server;
-            QVERIFY(server.listen(QHostAddress::LocalHost));
-            connect(&server, &QTcpServer::newConnection, &server, [&] {
+            NativeTestTcpServer server;
+            QVERIFY(server.listen());
+            server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
-                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-                connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                socket->onDisconnected([socket] { socket->deleteLater(); });
+                socket->onReadyRead([&, socket] {
                     if (!socket->peek(4096).contains("\r\n\r\n")) return;
                     socket->readAll();
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: "
@@ -2641,15 +2644,15 @@ private slots:
     {
         const QByteArray wav = makeToneWavBytes(440.0, 4000, 44100);
         QVERIFY(wav.size() > 160 * 1024);
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
-        QPointer<QTcpSocket> firstSocket;
+        NativeTestTcpServer server;
+        QVERIFY(server.listen());
+        QPointer<NativeTestSocket> firstSocket;
         int requests = 0;
 
-        connect(&server, &QTcpServer::newConnection, &server, [&] {
+        server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+            socket->onDisconnected([socket] { socket->deleteLater(); });
+            socket->onReadyRead([&, socket] {
                 if (!socket->peek(4096).contains("\r\n\r\n")) return;
                 socket->readAll();
                 ++requests;

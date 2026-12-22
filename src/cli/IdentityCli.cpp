@@ -21,7 +21,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QLocalSocket>
+#include "native/Sockets.h"
 
 #include <cstdio>
 #include <fcntl.h>
@@ -724,10 +724,10 @@ bool detectLiveInstanceReadOnly(const AppPaths::Profile &profile, const CorePath
     if (stateDir.isEmpty()) return false;
     const QString sockPath = IpcSocket::serverPath(stateDir);
     if (sockPath.isEmpty() || !QFileInfo::exists(sockPath)) return false;
-    QLocalSocket probe;
-    probe.connectToServer(sockPath);
-    if (probe.waitForConnected(50)) {
-        probe.disconnectFromServer();
+    const QByteArray encoded = QFile::encodeName(sockPath);
+    muzaiten::native::UnixClientSocket probe;
+    if (probe.connect(std::string_view(encoded.constData(), static_cast<size_t>(encoded.size())), 50)) {
+        probe.close();
         return true;
     }
     return false;

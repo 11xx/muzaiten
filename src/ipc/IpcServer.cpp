@@ -2,25 +2,183 @@
 #include "ipc/IpcSocket.h"
 
 #include <QCryptographicHash>
+#include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
 #include <QLockFile>
-#include <QLocalServer>
-#include <QLocalSocket>
+#include <QMetaObject>
 #include <QPointer>
 #include <QSet>
+#include <QSocketNotifier>
 #include <QUrl>
 #include <QUrlQuery>
 
 #include <algorithm>
+#include <cerrno>
 #include <limits>
 #include <mutex>
 #include <utility>
 
-#ifdef Q_OS_UNIX
 #include <poll.h>
-#endif
+#include <sys/socket.h>
+#include <unistd.h>
+
+class IpcServer::ClientConnection final : public QObject {
+public:
+    ClientConnection(int socketFd, QObject *parent)
+        : QObject(parent)
+        , fd(socketFd)
+        , readNotifier(new QSocketNotifier(socketFd, QSocketNotifier::Read, this))
+        , writeNotifier(new QSocketNotifier(socketFd, QSocketNotifier::Write, this))
+    {
+        writeNotifier->setEnabled(false);
+    }
+
+    ~ClientConnection() override
+    {
+        abortNow();
+    }
+
+    qsizetype bytesToWrite() const noexcept
+    {
+        return outbound.size() - outboundOffset;
+    }
+
+    bool isConnected() const noexcept
+    {
+        return connected && fd >= 0;
+    }
+
+    // Attempts to write queued outbound bytes to the kernel socket buffer.
+    // Returns false if the peer closed or a fatal socket error occurred.
+    bool flushOutbound(bool *wroteAnyOut = nullptr)
+    {
+        if (wroteAnyOut != nullptr) {
+            *wroteAnyOut = false;
+        }
+        if (!isConnected()) {
+            return false;
+        }
+        while (outboundOffset < outbound.size()) {
+            const qsizetype remaining = outbound.size() - outboundOffset;
+            const ssize_t n = ::send(fd, outbound.constData() + outboundOffset,
+                                     static_cast<size_t>(remaining), MSG_NOSIGNAL);
+            if (n > 0) {
+                outboundOffset += static_cast<qsizetype>(n);
+                if (wroteAnyOut != nullptr) {
+                    *wroteAnyOut = true;
+                }
+                continue;
+            }
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                break;
+            }
+            connected = false;
+            disableNotifiers();
+            return false;
+        }
+        if (outboundOffset >= outbound.size()) {
+            outbound.clear();
+            outboundOffset = 0;
+            if (writeNotifier != nullptr) {
+                writeNotifier->setEnabled(false);
+            }
+        } else {
+            if (outboundOffset >= 64 * 1024) {
+                outbound.remove(0, outboundOffset);
+                outboundOffset = 0;
+            }
+            if (writeNotifier != nullptr) {
+                writeNotifier->setEnabled(true);
+            }
+        }
+        return true;
+    }
+
+    bool writeAndFlush(const QByteArray &chunk)
+    {
+        if (!isConnected()) {
+            return false;
+        }
+        if (chunk.isEmpty()) {
+            return true;
+        }
+        if (outbound.isEmpty()) {
+            qsizetype sent = 0;
+            while (sent < chunk.size()) {
+                const ssize_t n = ::send(fd, chunk.constData() + sent,
+                                         static_cast<size_t>(chunk.size() - sent), MSG_NOSIGNAL);
+                if (n > 0) {
+                    sent += static_cast<qsizetype>(n);
+                    continue;
+                }
+                if (n < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    break;
+                }
+                connected = false;
+                disableNotifiers();
+                return false;
+            }
+            if (sent < chunk.size()) {
+                outbound.append(chunk.constData() + sent, chunk.size() - sent);
+                outboundOffset = 0;
+                if (writeNotifier != nullptr) {
+                    writeNotifier->setEnabled(true);
+                }
+            }
+            return true;
+        }
+        outbound.append(chunk);
+        return flushOutbound();
+    }
+
+    void disableNotifiers() noexcept
+    {
+        if (readNotifier != nullptr) {
+            readNotifier->setEnabled(false);
+        }
+        if (writeNotifier != nullptr) {
+            writeNotifier->setEnabled(false);
+        }
+    }
+
+    void abortNow() noexcept
+    {
+        connected = false;
+        if (readNotifier != nullptr) {
+            readNotifier->setEnabled(false);
+            delete readNotifier;
+            readNotifier = nullptr;
+        }
+        if (writeNotifier != nullptr) {
+            writeNotifier->setEnabled(false);
+            delete writeNotifier;
+            writeNotifier = nullptr;
+        }
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+        outbound.clear();
+        outboundOffset = 0;
+    }
+
+    int fd = -1;
+    QSocketNotifier *readNotifier = nullptr;
+    QSocketNotifier *writeNotifier = nullptr;
+    QByteArray outbound;
+    qsizetype outboundOffset = 0;
+    bool connected = true;
+    bool closeAfterWrite = false;
+    bool disconnectScheduled = false;
+};
 
 namespace {
 
@@ -126,17 +284,31 @@ void IpcServer::ProfileLock::release()
 
 IpcServer::IpcServer(QObject *parent)
     : QObject(parent)
-    , m_server(new QLocalServer(this))
     , m_redactor(&muzaiten::SecretRedactor::global())
 {
-    m_server->setSocketOptions(QLocalServer::UserAccessOption);
-    connect(m_server, &QLocalServer::newConnection, this, &IpcServer::onNewConnection);
 }
 
 IpcServer::~IpcServer()
 {
+    if (m_acceptNotifier != nullptr) {
+        m_acceptNotifier->setEnabled(false);
+        delete m_acceptNotifier;
+        m_acceptNotifier = nullptr;
+    }
+    const auto clients = m_clients.keys();
+    m_clients.clear();
+    m_requesterMap.clear();
+    m_buffers.clear();
+    m_replyOrder.clear();
+    for (ClientConnection *client : clients) {
+        if (client != nullptr) {
+            client->abortNow();
+            delete client;
+        }
+    }
+
     const std::lock_guard lock(ownerMutex);
-    m_server->close();
+    m_server.close();
     if (!m_desktopState.isEmpty()) profileOwners.remove(m_desktopState);
     if (!m_desktopRemoteState.isEmpty()) desktopOwners.remove(m_desktopRemoteState);
     if (m_desktopLock) {
@@ -159,11 +331,6 @@ void IpcServer::setLimits(ClientLimits limits)
     }
     limits.maxDeltaBacklog = std::max(1, limits.maxDeltaBacklog);
     m_limits = limits;
-    for (auto it = m_clients.begin(); it != m_clients.end(); ++it) {
-        if (QLocalSocket *socket = it.key()) {
-            socket->setReadBufferSize(m_limits.maxRequestBytes + 1);
-        }
-    }
 }
 
 void IpcServer::setRedactor(const muzaiten::SecretRedactor *redactor)
@@ -320,7 +487,7 @@ IpcServer::Reply IpcServer::deferReply(DeferCategory category, DisconnectHandler
     const bool isMultiplexed = m_handlerCall->context.hasRequestId;
     const QJsonValue requestId = m_handlerCall->context.requestId;
     const quint64 fifoSeq = m_handlerCall->fifoSeq;
-    return [server = QPointer<IpcServer>(this), socket = QPointer<QLocalSocket>(m_handlerCall->socket),
+    return [server = QPointer<IpcServer>(this), socket = QPointer<ClientConnection>(m_handlerCall->socket),
             request = m_handlerCall->request, fifoSeq, isMultiplexed, requestId](const QJsonObject &payload) {
         if (server.isNull() || socket.isNull()) {
             return;
@@ -357,7 +524,7 @@ IpcServer::Reply IpcServer::deferAuthUrlReply(DisconnectHandler onDisconnect)
     const bool isMultiplexed = m_handlerCall->context.hasRequestId;
     const QJsonValue requestId = m_handlerCall->context.requestId;
     const quint64 fifoSeq = m_handlerCall->fifoSeq;
-    return [server = QPointer<IpcServer>(this), socket = QPointer<QLocalSocket>(m_handlerCall->socket),
+    return [server = QPointer<IpcServer>(this), socket = QPointer<ClientConnection>(m_handlerCall->socket),
             request = m_handlerCall->request, fifoSeq, isMultiplexed, requestId](const QJsonObject &payload) {
         if (server.isNull() || socket.isNull()) {
             return;
@@ -393,23 +560,16 @@ quint64 IpcServer::currentIpcClientId() const
 
 bool IpcServer::isRequesterConnected(const QObject *requester) const
 {
-    const auto *socket = qobject_cast<const QLocalSocket *>(requester);
-    if (socket == nullptr || !m_replyOrder.contains(const_cast<QLocalSocket *>(socket))
-        || socket->state() != QLocalSocket::ConnectedState) {
-        return false;
-    }
-#ifdef Q_OS_UNIX
-    const qintptr descriptor = socket->socketDescriptor();
-    if (descriptor < 0) {
+    ClientConnection *socket = m_requesterMap.value(requester, nullptr);
+    if (socket == nullptr || !m_replyOrder.contains(socket) || !socket->isConnected()) {
         return false;
     }
     pollfd pfd{};
-    pfd.fd = static_cast<int>(descriptor);
+    pfd.fd = socket->fd;
     pfd.events = 0;
     if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
         return false;
     }
-#endif
     return true;
 }
 
@@ -560,9 +720,12 @@ void IpcServer::publishEvent(const QString &domain, quint64 revision, const QJso
     }
     const QByteArray frame = encodeEvent(std::move(envelope));
 
-    auto *targetSocket = qobject_cast<QLocalSocket *>(onlySocket);
+    ClientConnection *targetSocket = onlySocket != nullptr ? m_requesterMap.value(onlySocket, nullptr) : nullptr;
+    if (onlySocket != nullptr && targetSocket == nullptr) {
+        return;
+    }
     const auto sockets = m_clients.keys();
-    for (QLocalSocket *socket : sockets) {
+    for (ClientConnection *socket : sockets) {
         if (targetSocket != nullptr && socket != targetSocket) {
             continue;
         }
@@ -578,7 +741,7 @@ void IpcServer::publishEvent(const QString &domain, quint64 revision, const QJso
         if (!client.subscribedDomains.isEmpty() && !client.subscribedDomains.contains(normalizedDomain)) {
             continue;
         }
-        if (socket->state() != QLocalSocket::ConnectedState) {
+        if (!socket->isConnected()) {
             continue;
         }
         if (client.rebaseRequired) {
@@ -587,7 +750,7 @@ void IpcServer::publishEvent(const QString &domain, quint64 revision, const QJso
             client.latestSkippedRevision = std::max(client.latestSkippedRevision, revision);
             continue;
         }
-        const qsizetype currentQueued = static_cast<qsizetype>(socket->bytesToWrite()) + orderIt->readyBytes;
+        const qsizetype currentQueued = socket->bytesToWrite() + orderIt->readyBytes;
         const bool overOutboundBytes = (currentQueued + frame.size()) > m_limits.maxOutboundBytes;
         const bool overDeltaBacklog = client.unackedDeltas >= m_limits.maxDeltaBacklog;
         if (overOutboundBytes || overDeltaBacklog) {
@@ -601,9 +764,11 @@ void IpcServer::publishEvent(const QString &domain, quint64 revision, const QJso
             tryFlushRebaseNotice(socket);
             continue;
         }
-        socket->write(frame);
-        socket->flush();
-        const qsizetype queuedAfter = static_cast<qsizetype>(socket->bytesToWrite()) + orderIt->readyBytes;
+        if (!socket->writeAndFlush(frame)) {
+            scheduleClientDisconnect(socket);
+            continue;
+        }
+        const qsizetype queuedAfter = socket->bytesToWrite() + orderIt->readyBytes;
         client.peakOutboundBytes = std::max(client.peakOutboundBytes, queuedAfter);
         client.lastOfferedRevision = std::max(client.lastOfferedRevision, revision);
         ++client.unackedDeltas;
@@ -615,14 +780,14 @@ bool IpcServer::sendEventToClient(quint64 clientId, const QJsonObject &eventPayl
     if (clientId == 0 || m_clients.isEmpty()) {
         return false;
     }
-    QLocalSocket *targetSocket = nullptr;
+    ClientConnection *targetSocket = nullptr;
     for (auto it = m_clients.cbegin(); it != m_clients.cend(); ++it) {
         if (it.value().connectionId == clientId) {
             targetSocket = it.key();
             break;
         }
     }
-    if (targetSocket == nullptr || targetSocket->state() != QLocalSocket::ConnectedState) {
+    if (targetSocket == nullptr || !targetSocket->isConnected()) {
         return false;
     }
     auto clientIt = m_clients.find(targetSocket);
@@ -631,18 +796,20 @@ bool IpcServer::sendEventToClient(quint64 clientId, const QJsonObject &eventPayl
         return false;
     }
     const QByteArray frame = encodeEvent(eventPayload);
-    const qsizetype currentQueued = static_cast<qsizetype>(targetSocket->bytesToWrite()) + orderIt->readyBytes;
+    const qsizetype currentQueued = targetSocket->bytesToWrite() + orderIt->readyBytes;
     if (currentQueued + frame.size() > m_limits.maxOutboundBytes) {
         return false;
     }
-    targetSocket->write(frame);
-    targetSocket->flush();
-    const qsizetype queuedAfter = static_cast<qsizetype>(targetSocket->bytesToWrite()) + orderIt->readyBytes;
+    if (!targetSocket->writeAndFlush(frame)) {
+        scheduleClientDisconnect(targetSocket);
+        return false;
+    }
+    const qsizetype queuedAfter = targetSocket->bytesToWrite() + orderIt->readyBytes;
     clientIt->peakOutboundBytes = std::max(clientIt->peakOutboundBytes, queuedAfter);
     return true;
 }
 
-void IpcServer::tryFlushRebaseNotice(QLocalSocket *socket)
+void IpcServer::tryFlushRebaseNotice(ClientConnection *socket)
 {
     auto clientIt = m_clients.find(socket);
     auto orderIt = m_replyOrder.find(socket);
@@ -650,7 +817,7 @@ void IpcServer::tryFlushRebaseNotice(QLocalSocket *socket)
         return;
     }
     ClientSession &client = clientIt.value();
-    if (!client.rebaseRequired || !client.rebaseNoticePending || socket->state() != QLocalSocket::ConnectedState) {
+    if (!client.rebaseRequired || !client.rebaseNoticePending || !socket->isConnected()) {
         return;
     }
     const QByteArray notice = encodeEvent({
@@ -659,11 +826,13 @@ void IpcServer::tryFlushRebaseNotice(QLocalSocket *socket)
         {QStringLiteral("current_revision"), static_cast<qint64>(std::max(client.lastOfferedRevision, client.latestSkippedRevision))},
         {QStringLiteral("dropped_deltas"), static_cast<qint64>(client.droppedDeltas)},
     });
-    const qsizetype currentQueued = static_cast<qsizetype>(socket->bytesToWrite()) + orderIt->readyBytes;
+    const qsizetype currentQueued = socket->bytesToWrite() + orderIt->readyBytes;
     if (currentQueued + notice.size() <= m_limits.maxOutboundBytes) {
-        socket->write(notice);
-        socket->flush();
-        const qsizetype queuedAfter = static_cast<qsizetype>(socket->bytesToWrite()) + orderIt->readyBytes;
+        if (!socket->writeAndFlush(notice)) {
+            scheduleClientDisconnect(socket);
+            return;
+        }
+        const qsizetype queuedAfter = socket->bytesToWrite() + orderIt->readyBytes;
         client.peakOutboundBytes = std::max(client.peakOutboundBytes, queuedAfter);
         client.rebaseNoticePending = false;
     }
@@ -695,12 +864,12 @@ QJsonObject IpcServer::diagnosticsJson(quint64 currentRuntimeRevision) const
     quint64 minAckRevision = std::numeric_limits<quint64>::max();
 
     for (auto it = m_clients.constBegin(); it != m_clients.constEnd(); ++it) {
-        QLocalSocket *socket = it.key();
+        ClientConnection *socket = it.key();
         const ClientSession &client = it.value();
         const auto orderIt = m_replyOrder.constFind(socket);
         const qsizetype readyBytes = orderIt != m_replyOrder.cend() ? orderIt->readyBytes : 0;
         const int pendingDeferred = orderIt != m_replyOrder.cend() ? orderIt->pendingDeferred : 0;
-        const qsizetype outboundQueued = static_cast<qsizetype>(socket ? socket->bytesToWrite() : 0) + readyBytes;
+        const qsizetype outboundQueued = (socket ? socket->bytesToWrite() : 0) + readyBytes;
         const bool isSlow = client.rebaseRequired || outboundQueued >= (m_limits.maxOutboundBytes / 2);
         if (isSlow) {
             ++slowClients;
@@ -768,7 +937,7 @@ QJsonObject IpcServer::diagnosticsJson(quint64 currentRuntimeRevision) const
     return m_redactor != nullptr ? m_redactor->redactJson(out) : out;
 }
 
-void IpcServer::evictSlowClient(QLocalSocket *socket, const QString &reason)
+void IpcServer::evictSlowClient(ClientConnection *socket, const QString &reason)
 {
     const auto clientIt = m_clients.find(socket);
     const quint64 connId = clientIt != m_clients.end() ? clientIt->connectionId : 0;
@@ -777,12 +946,12 @@ void IpcServer::evictSlowClient(QLocalSocket *socket, const QString &reason)
     m_stats.lastEvictedClientId = clientId;
     m_stats.lastEvictionReason = reason;
 
+    m_requesterMap.remove(socket);
     m_buffers.remove(socket);
     m_clients.remove(socket);
     const ReplyOrder dropped = m_replyOrder.take(socket);
     if (socket != nullptr) {
-        socket->disconnect(this);
-        socket->abort();
+        socket->abortNow();
         socket->deleteLater();
     }
     for (const DisconnectHandler &onDisconnect : dropped.disconnectHandlers) {
@@ -795,27 +964,43 @@ void IpcServer::evictSlowClient(QLocalSocket *socket, const QString &reason)
     }
 }
 
-bool IpcServer::writeOutboundChunk(QLocalSocket *socket, const QByteArray &chunk)
+void IpcServer::scheduleClientDisconnect(ClientConnection *socket)
 {
-    QPointer<QLocalSocket> guard(socket);
+    if (socket == nullptr || socket->disconnectScheduled) {
+        return;
+    }
+    socket->disconnectScheduled = true;
+    socket->disableNotifiers();
+    QMetaObject::invokeMethod(this, [this, guard = QPointer<ClientConnection>(socket)]() {
+        if (!guard.isNull() && m_clients.contains(guard.data())) {
+            onClientDisconnected(guard.data());
+        }
+    }, Qt::QueuedConnection);
+}
+
+bool IpcServer::writeOutboundChunk(ClientConnection *socket, const QByteArray &chunk)
+{
+    QPointer<ClientConnection> guard(socket);
     // Admit the next reply whenever the outbound socket buffer has no backlog
     // that would push unread queued bytes over the cap; a single legitimate
     // large reply on a healthy empty socket is allowed.
-    const qsizetype priorBytes = static_cast<qsizetype>(socket->bytesToWrite());
+    const qsizetype priorBytes = socket->bytesToWrite();
     if (priorBytes > m_limits.maxOutboundBytes
         || (priorBytes > 0 && priorBytes + chunk.size() > m_limits.maxOutboundBytes)) {
         evictSlowClient(socket, QStringLiteral("outbound-buffer-exceeded"));
         return false;
     }
-    socket->write(chunk);
-    socket->flush();
+    if (!socket->writeAndFlush(chunk)) {
+        scheduleClientDisconnect(socket);
+        return false;
+    }
     if (guard.isNull() || !m_replyOrder.contains(socket)) {
         return false;
     }
     return true;
 }
 
-void IpcServer::answerMultiplexed(QLocalSocket *socket, quint64 request, const QByteArray &reply)
+void IpcServer::answerMultiplexed(ClientConnection *socket, quint64 request, const QByteArray &reply)
 {
     auto order = m_replyOrder.find(socket);
     if (order == m_replyOrder.end() || !order->inFlightMultiplexed.remove(request)) {
@@ -837,12 +1022,12 @@ void IpcServer::answerMultiplexed(QLocalSocket *socket, quint64 request, const Q
         return;
     }
     if (auto clientIt = m_clients.find(socket); clientIt != m_clients.end()) {
-        const qsizetype queuedAfter = static_cast<qsizetype>(socket->bytesToWrite()) + order->readyBytes;
+        const qsizetype queuedAfter = socket->bytesToWrite() + order->readyBytes;
         clientIt->peakOutboundBytes = std::max(clientIt->peakOutboundBytes, queuedAfter);
     }
 }
 
-void IpcServer::answer(QLocalSocket *socket, quint64 request, quint64 fifoSeq, const QByteArray &reply)
+void IpcServer::answer(ClientConnection *socket, quint64 request, quint64 fifoSeq, const QByteArray &reply)
 {
     auto order = m_replyOrder.find(socket);
     if (order == m_replyOrder.end() || fifoSeq < order->nextReply || order->ready.contains(fifoSeq)) {
@@ -894,7 +1079,7 @@ void IpcServer::answer(QLocalSocket *socket, quint64 request, quint64 fifoSeq, c
     }
     if (wrote) {
         if (auto clientIt = m_clients.find(socket); clientIt != m_clients.end()) {
-            const qsizetype queuedAfter = static_cast<qsizetype>(socket->bytesToWrite()) + order->readyBytes;
+            const qsizetype queuedAfter = socket->bytesToWrite() + order->readyBytes;
             clientIt->peakOutboundBytes = std::max(clientIt->peakOutboundBytes, queuedAfter);
         }
     }
@@ -918,15 +1103,28 @@ bool IpcServer::listen(QString path, QString lockPath)
         return false;
     }
 
+    if (m_acceptNotifier != nullptr) {
+        m_acceptNotifier->setEnabled(false);
+        delete m_acceptNotifier;
+        m_acceptNotifier = nullptr;
+    }
+    m_server.close();
+
     // A leftover socket file from an unclean shutdown would make listen() fail
-    // forever. Only unlink it after taking the per-state lock; removeServer()
-    // can unlink a live Unix socket, so it must not race another starter.
-    QLocalServer::removeServer(path);
-    if (!m_server->listen(path)) {
-        m_lastError = m_server->errorString();
+    // forever. Only unlink it after taking the per-state lock; unlinking can
+    // remove a live Unix socket, so it must not race another starter.
+    const QByteArray encodedPath = QFile::encodeName(path);
+    const std::string_view pathView(encodedPath.constData(), static_cast<size_t>(encodedPath.size()));
+    muzaiten::native::UnixServerSocket::removeSocketFile(pathView);
+    if (!m_server.listen(pathView, /*userOnly=*/true)) {
+        m_lastError = QString::fromStdString(m_server.lastErrorString());
         lock->unlock();
         return false;
     }
+
+    m_acceptNotifier = new QSocketNotifier(m_server.fd(), QSocketNotifier::Read, this);
+    connect(m_acceptNotifier, &QSocketNotifier::activated, this, &IpcServer::onNewConnection);
+
     m_lock = std::move(lock);
     m_path = path;
     return true;
@@ -944,8 +1142,13 @@ QString IpcServer::lastError() const
 
 void IpcServer::onNewConnection()
 {
-    while (QLocalSocket *socket = m_server->nextPendingConnection()) {
-        socket->setReadBufferSize(m_limits.maxRequestBytes + 1);
+    for (;;) {
+        const int clientFd = m_server.acceptNonBlocking();
+        if (clientFd < 0) {
+            break;
+        }
+        auto *socket = new ClientConnection(clientFd, this);
+        m_requesterMap.insert(socket, socket);
         m_buffers.insert(socket, {});
         m_replyOrder.insert(socket, {});
         ClientSession session;
@@ -954,29 +1157,56 @@ void IpcServer::onNewConnection()
         session.capabilities = m_defaultCapabilities;
         m_clients.insert(socket, std::move(session));
 
-        connect(socket, &QLocalSocket::readyRead, this, [this, socket]() { onReadyRead(socket); });
-        connect(socket, &QLocalSocket::bytesWritten, this, [this, socket](qint64) { onBytesWritten(socket); });
-        connect(socket, &QLocalSocket::disconnected, this, [this, socket]() { onClientDisconnected(socket); });
+        connect(socket->readNotifier, &QSocketNotifier::activated, this, [this, socket]() {
+            onReadyRead(socket);
+        });
+        connect(socket->writeNotifier, &QSocketNotifier::activated, this, [this, socket]() {
+            onWriteReady(socket);
+        });
     }
 }
 
-void IpcServer::onBytesWritten(QLocalSocket *socket)
+void IpcServer::onWriteReady(ClientConnection *socket)
+{
+    if (!m_clients.contains(socket) || socket == nullptr) {
+        return;
+    }
+    bool wroteAny = false;
+    const bool ok = socket->flushOutbound(&wroteAny);
+    if (!ok) {
+        onClientDisconnected(socket);
+        return;
+    }
+    if (socket->closeAfterWrite && socket->bytesToWrite() == 0) {
+        onClientDisconnected(socket);
+        return;
+    }
+    if (wroteAny) {
+        onBytesWritten(socket);
+    }
+}
+
+void IpcServer::onBytesWritten(ClientConnection *socket)
 {
     tryFlushRebaseNotice(socket);
     const auto clientIt = m_clients.constFind(socket);
-    if (clientIt != m_clients.cend() && socket != nullptr
-        && socket->state() == QLocalSocket::ConnectedState) {
+    if (clientIt != m_clients.cend() && socket != nullptr && socket->isConnected()) {
         emit clientOutboundDrained(clientIt->connectionId);
     }
 }
 
-void IpcServer::onClientDisconnected(QLocalSocket *socket)
+void IpcServer::onClientDisconnected(ClientConnection *socket)
 {
+    if (socket == nullptr || !m_clients.contains(socket)) {
+        return;
+    }
     const auto clientIt = m_clients.constFind(socket);
     const quint64 connId = clientIt != m_clients.cend() ? clientIt->connectionId : 0;
+    m_requesterMap.remove(socket);
     m_buffers.remove(socket);
     m_clients.remove(socket);
     const ReplyOrder dropped = m_replyOrder.take(socket);
+    socket->abortNow();
     socket->deleteLater();
     for (const DisconnectHandler &onDisconnect : dropped.disconnectHandlers) {
         if (onDisconnect) {
@@ -988,23 +1218,55 @@ void IpcServer::onClientDisconnected(QLocalSocket *socket)
     }
 }
 
-void IpcServer::onReadyRead(QLocalSocket *socket)
+void IpcServer::onReadyRead(ClientConnection *socket)
 {
-    if (!m_buffers.contains(socket)) {
+    if (socket == nullptr || !m_buffers.contains(socket) || !socket->isConnected()) {
         return;
     }
-    m_buffers[socket] += socket->readAll();
+
+    bool peerClosed = false;
+    bool readError = false;
+    const qsizetype maxReadBudget = m_limits.maxRequestBytes + 1;
+    char chunk[16384];
+    while (m_buffers.contains(socket) && m_buffers[socket].size() <= maxReadBudget) {
+        const ssize_t n = ::recv(socket->fd, chunk, sizeof(chunk), 0);
+        if (n > 0) {
+            m_buffers[socket].append(chunk, static_cast<qsizetype>(n));
+            continue;
+        }
+        if (n == 0) {
+            peerClosed = true;
+            break;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;
+        }
+        readError = true;
+        break;
+    }
+
     // A handler may pump the event loop (e.g. "raise" builds the window), during
-    // which the client can disconnect — the disconnected slot then removes this
-    // socket from m_buffers and deleteLater()s it. So never hold a reference into
+    // which the client can disconnect; the disconnect path removes this socket
+    // from m_buffers and deleteLater()s it. Never hold a reference into
     // m_buffers across a handler call, and re-validate the socket after each one.
-    QPointer<QLocalSocket> guard(socket);
+    QPointer<ClientConnection> guard(socket);
     qsizetype newline = -1;
-    while (m_buffers.contains(socket) && (newline = m_buffers[socket].indexOf('\n')) >= 0) {
+    while (!guard.isNull() && m_buffers.contains(socket) && (newline = m_buffers[socket].indexOf('\n')) >= 0) {
         if (newline > m_limits.maxRequestBytes) {
-            socket->write(encodeReply(errorPayload(QStringLiteral("request too large"), QStringLiteral("request-too-large"))));
+            const QByteArray errReply = encodeReply(
+                errorPayload(QStringLiteral("request too large"), QStringLiteral("request-too-large")));
             m_buffers.remove(socket);
-            socket->disconnectFromServer();
+            if (!socket->writeAndFlush(errReply) || socket->bytesToWrite() == 0) {
+                onClientDisconnected(socket);
+            } else {
+                socket->closeAfterWrite = true;
+                if (socket->readNotifier != nullptr) {
+                    socket->readNotifier->setEnabled(false);
+                }
+            }
             return;
         }
         const QByteArray line = m_buffers[socket].left(newline).trimmed();
@@ -1029,7 +1291,7 @@ void IpcServer::onReadyRead(QLocalSocket *socket)
         const QByteArray reply = replyFor(socket, line);
         m_handlerCall = outerCall;
         if (guard.isNull() || !m_replyOrder.contains(socket)) {
-            return;  // the client went away or was evicted while the handler ran
+            return; // the client went away or was evicted while the handler ran
         }
         if (call.deferralRefused) {
             const QByteArray backpressure = encodeReply(
@@ -1049,14 +1311,35 @@ void IpcServer::onReadyRead(QLocalSocket *socket)
             }
         }
     }
+
     if (!guard.isNull() && m_buffers.contains(socket) && m_buffers[socket].size() > m_limits.maxRequestBytes) {
-        socket->write(encodeReply(errorPayload(QStringLiteral("request too large"), QStringLiteral("request-too-large"))));
+        const QByteArray errReply = encodeReply(
+            errorPayload(QStringLiteral("request too large"), QStringLiteral("request-too-large")));
         m_buffers.remove(socket);
-        socket->disconnectFromServer();
+        if (!socket->writeAndFlush(errReply) || socket->bytesToWrite() == 0) {
+            onClientDisconnected(socket);
+        } else {
+            socket->closeAfterWrite = true;
+            if (socket->readNotifier != nullptr) {
+                socket->readNotifier->setEnabled(false);
+            }
+        }
+        return;
+    }
+
+    if (!guard.isNull() && m_clients.contains(socket) && (peerClosed || readError)) {
+        if (peerClosed && socket->bytesToWrite() > 0 && socket->isConnected()) {
+            socket->closeAfterWrite = true;
+            if (socket->readNotifier != nullptr) {
+                socket->readNotifier->setEnabled(false);
+            }
+        } else {
+            onClientDisconnected(socket);
+        }
     }
 }
 
-QByteArray IpcServer::replyFor(QLocalSocket *socket, const QByteArray &line)
+QByteArray IpcServer::replyFor(ClientConnection *socket, const QByteArray &line)
 {
     const auto assignOrderSlot = [this, socket]() {
         if (m_handlerCall == nullptr || m_handlerCall->socket != socket) {

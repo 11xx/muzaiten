@@ -83,7 +83,6 @@ target_link_libraries(test_p4_ipc_boundary PRIVATE
     muzaiten_p4_harness
     testlib::ipc
     muzaiten_test_offscreen
-    Qt6::Network
     Qt6::Test
 )
 target_compile_features(test_p4_ipc_boundary PRIVATE cxx_std_26)

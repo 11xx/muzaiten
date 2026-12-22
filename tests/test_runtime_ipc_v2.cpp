@@ -45,7 +45,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QLocalSocket>
+#include "NativeTestSockets.h"
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QScopeGuard>
@@ -53,8 +53,6 @@
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QStandardPaths>
-#include <QTcpServer>
-#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimer>
@@ -200,7 +198,7 @@ public:
     bool connectTo(const QString &socketPath, int timeoutMs = 5000)
     {
         m_socket.connectToServer(socketPath);
-        return QTest::qWaitFor([this] { return m_socket.state() == QLocalSocket::ConnectedState; }, timeoutMs);
+        return QTest::qWaitFor([this] { return m_socket.isConnected(); }, timeoutMs);
     }
 
     void sendAsync(const QString &command, const QJsonObject &args = {})
@@ -295,7 +293,7 @@ public:
     }
 
 private:
-    QLocalSocket m_socket;
+    muzaiten::test::NativeTestSocket m_socket;
     QByteArray m_buf;
     QVector<QJsonObject> m_events;
     qsizetype m_lastReplyBytes = 0;
@@ -7308,13 +7306,13 @@ void RuntimeIpcV2Test::secondaryWorkflowsLegacy()
             QVERIFY(query.exec());
         }
     }
-    QTcpServer mpd;
-    QVERIFY(mpd.listen(QHostAddress::LocalHost));
+    muzaiten::test::NativeTestTcpServer mpd;
+    QVERIFY(mpd.listen());
     QStringList received;
-    connect(&mpd, &QTcpServer::newConnection, &mpd, [&] {
+    mpd.onNewConnection([&] {
         auto *socket = mpd.nextPendingConnection();
         socket->write("OK MPD 0.24.0\n");
-        connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+        socket->onReadyRead([&, socket] {
             while (socket->canReadLine()) {
                 const auto line = socket->readLine().trimmed();
                 received.append(QString::fromUtf8(line));

@@ -12,7 +12,7 @@
 #include <functional>
 #include <optional>
 
-class QLocalSocket;
+class QSocketNotifier;
 
 // Headless async client for Muzaiten's newline-delimited JSON runtime socket.
 //
@@ -125,17 +125,21 @@ private:
 
     void ensurePersistentIdentity();
     void setState(State next);
+    void closeNativeSocket() noexcept;
     void teardownSocket(const QString &failCode, const QString &failMessage, bool emitDisconnectedSignal);
     void failCommands(QQueue<PendingCommand> &queue, const QString &code, const QString &message);
+    bool flushWriteBuffer();
     bool writeCommandImmediate(const QString &command, const QJsonObject &args, ReplyCallback callback, bool internal);
     void flushQueuedCommands();
     void beginHandshake();
     void beginAutoSubscribe();
     void finishReadyTransition();
+    void attachConnectedNotifiers(quint64 epoch);
     void onSocketConnected(quint64 epoch);
     void onSocketReadyRead(quint64 epoch);
+    void onSocketWriteReady(quint64 epoch);
     void onSocketDisconnected(quint64 epoch);
-    void onSocketError(quint64 epoch, int socketError, const QString &errorString);
+    void onSocketError(quint64 epoch, bool isPeerClosed, const QString &errorString);
     void handleMessage(quint64 epoch, const QJsonObject &message);
     void handleReply(quint64 epoch, const QJsonObject &reply);
     void handleEvent(quint64 epoch, const QJsonObject &event);
@@ -148,11 +152,17 @@ private:
     static QJsonObject errorReply(const QString &code, const QString &message);
 
     Options m_options;
-    QLocalSocket *m_socket = nullptr;
+    int m_fd = -1;
+    bool m_connecting = false;
+    bool m_connected = false;
+    QSocketNotifier *m_readNotifier = nullptr;
+    QSocketNotifier *m_writeNotifier = nullptr;
     QString m_socketPath;
     State m_state = State::Disconnected;
     quint64 m_connectionEpoch = 0;
     QByteArray m_readBuffer;
+    QByteArray m_writeBuffer;
+    qsizetype m_writeOffset = 0;
     QQueue<PendingCommand> m_inFlight;
     QQueue<PendingCommand> m_queued;
 

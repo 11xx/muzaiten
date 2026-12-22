@@ -464,7 +464,7 @@ private slots:
                 QTRY_VERIFY(fixture.checks().contains(u"callback-in-flight"_s));
             }
             if (mode == u"reopen"_s || mode == u"replace"_s || mode == u"remove"_s) {
-                driver.launch();
+                driver.answer();
                 QTRY_VERIFY(driver.waitingForCallback());
             }
             if (mode == u"reopen"_s || mode == u"replace"_s || mode == u"exit"_s)

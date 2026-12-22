@@ -16,7 +16,7 @@
 
 #include <QCoreApplication>
 #include <QDateTime>
-#include <QHostAddress>
+#include "native/NetAddr.h"
 #include <QMetaMethod>
 #include <QMutexLocker>
 #include <QPointer>
@@ -66,9 +66,11 @@ void configureNetworkSource(GstElement *, GstElement *source, gpointer)
     const bool http = uri.scheme() == QStringLiteral("http");
     if (!http && uri.scheme() != QStringLiteral("https")) return;
     auto *factory = gst_element_get_factory(source);
+    const QByteArray hostUtf8 = uri.host().toUtf8();
     if (!factory || qstrcmp(GST_OBJECT_NAME(factory), "souphttpsrc") != 0
         || uri.host().isEmpty() || !uri.userInfo().isEmpty()
-        || (http && !QHostAddress(uri.host()).isLoopback())) {
+        || (http && !muzaiten::native::isLoopbackIp(
+                std::string_view(hostUtf8.constData(), static_cast<size_t>(hostUtf8.size()))))) {
         rejectNetworkElement(source);
         return;
     }

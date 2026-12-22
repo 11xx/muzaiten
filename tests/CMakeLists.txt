@@ -34,7 +34,7 @@ foreach(extension_test protocol outbox host)
     set(extension_target "test_extension_${extension_test}")
     add_executable(${extension_target} "${extension_target}.cpp")
     target_include_directories(${extension_target} PRIVATE ../src)
-    target_link_libraries(${extension_target} PRIVATE testlib::runtime Qt6::Core Qt6::Sql Qt6::Network Qt6::Test)
+    target_link_libraries(${extension_target} PRIVATE testlib::runtime Qt6::Core Qt6::Sql Qt6::Test)
     target_compile_features(${extension_target} PRIVATE cxx_std_26)
     add_test(NAME ${extension_target} COMMAND ${extension_target})
     set_tests_properties(${extension_target} PROPERTIES
@@ -42,7 +42,7 @@ foreach(extension_test protocol outbox host)
 endforeach()
 add_executable(test_extension_fault_modes test_extension_fault_modes.cpp)
 target_include_directories(test_extension_fault_modes PRIVATE ../src)
-target_link_libraries(test_extension_fault_modes PRIVATE testlib::runtime Qt6::Core Qt6::Sql Qt6::Network Qt6::Test)
+target_link_libraries(test_extension_fault_modes PRIVATE testlib::runtime Qt6::Core Qt6::Sql Qt6::Test)
 target_compile_features(test_extension_fault_modes PRIVATE cxx_std_26)
 add_dependencies(test_extension_fault_modes muzaiten muzaiten-runtime)
 add_test(NAME test_extension_fault_modes COMMAND test_extension_fault_modes)
@@ -51,14 +51,14 @@ set_tests_properties(test_extension_fault_modes PROPERTIES
     ENVIRONMENT "MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py;MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>;MUZAITEN_RUNTIME_BINARY=${PROJECT_BINARY_DIR}/muzaiten-runtime")
 add_executable(test_extension_activation_check test_extension_activation_check.cpp)
 target_include_directories(test_extension_activation_check PRIVATE ../src)
-target_link_libraries(test_extension_activation_check PRIVATE testlib::runtime Qt6::Core Qt6::Sql Qt6::Network Qt6::Test)
+target_link_libraries(test_extension_activation_check PRIVATE testlib::runtime Qt6::Core Qt6::Sql Qt6::Test)
 target_compile_features(test_extension_activation_check PRIVATE cxx_std_26)
 add_test(NAME test_extension_activation_check COMMAND test_extension_activation_check)
 set_tests_properties(test_extension_activation_check PROPERTIES TIMEOUT 30)
 
 add_executable(test_playback_source_breaker test_playback_source_breaker.cpp)
 target_include_directories(test_playback_source_breaker PRIVATE ../src)
-target_link_libraries(test_playback_source_breaker PRIVATE testlib::runtime testlib::player testlib::playback Qt6::Core Qt6::Sql Qt6::Network Qt6::Test)
+target_link_libraries(test_playback_source_breaker PRIVATE testlib::runtime testlib::player testlib::playback Qt6::Core Qt6::Sql Qt6::Test)
 target_compile_features(test_playback_source_breaker PRIVATE cxx_std_26)
 add_test(NAME test_playback_source_breaker COMMAND test_playback_source_breaker)
 set_tests_properties(test_playback_source_breaker PROPERTIES TIMEOUT 60)
@@ -76,7 +76,7 @@ set_tests_properties(test_extension_settings_host PROPERTIES
 
 add_executable(test_s1_identity_conversion test_s1_identity_conversion.cpp)
 target_include_directories(test_s1_identity_conversion PRIVATE ../src)
-target_link_libraries(test_s1_identity_conversion PRIVATE testlib::runtime testlib::domain testlib::db Qt6::Core Qt6::Sql Qt6::Network Qt6::Test ${MUZAITEN_SQLITE_TARGET})
+target_link_libraries(test_s1_identity_conversion PRIVATE testlib::runtime testlib::domain testlib::db Qt6::Core Qt6::Sql Qt6::Test ${MUZAITEN_SQLITE_TARGET})
 target_compile_features(test_s1_identity_conversion PRIVATE cxx_std_26)
 add_dependencies(test_s1_identity_conversion muzaiten)
 add_test(NAME test_s1_identity_conversion COMMAND test_s1_identity_conversion)
@@ -85,7 +85,7 @@ set_tests_properties(test_s1_identity_conversion PROPERTIES
 
 add_executable(test_extension_leases_reporting test_extension_leases_reporting.cpp)
 target_include_directories(test_extension_leases_reporting PRIVATE ../src)
-target_link_libraries(test_extension_leases_reporting PRIVATE testlib::domain testlib::runtime Qt6::Core Qt6::Sql Qt6::Network Qt6::Test ${MUZAITEN_SQLITE_TARGET})
+target_link_libraries(test_extension_leases_reporting PRIVATE testlib::domain testlib::runtime Qt6::Core Qt6::Sql Qt6::Test ${MUZAITEN_SQLITE_TARGET})
 target_compile_features(test_extension_leases_reporting PRIVATE cxx_std_26)
 add_test(NAME test_extension_leases_reporting COMMAND test_extension_leases_reporting)
 add_test(NAME test_extension_compatibility COMMAND "${Python3_EXECUTABLE}" -IB
@@ -147,7 +147,7 @@ set_tests_properties(test_s6_prospective_gapless_start PROPERTIES
 
 add_executable(test_extension_playlists_radio test_extension_playlists_radio.cpp)
 target_include_directories(test_extension_playlists_radio PRIVATE ../src)
-target_link_libraries(test_extension_playlists_radio PRIVATE testlib::runtime Qt6::Core Qt6::Sql Qt6::Network Qt6::Test)
+target_link_libraries(test_extension_playlists_radio PRIVATE testlib::runtime Qt6::Core Qt6::Sql Qt6::Test)
 target_compile_features(test_extension_playlists_radio PRIVATE cxx_std_26)
 add_test(NAME test_extension_playlists_radio COMMAND test_extension_playlists_radio)
 set_tests_properties(test_extension_playlists_radio PROPERTIES
@@ -155,7 +155,7 @@ set_tests_properties(test_extension_playlists_radio PROPERTIES
 
 add_executable(test_extension_sign_in test_extension_sign_in.cpp)
 target_include_directories(test_extension_sign_in PRIVATE ../src)
-target_link_libraries(test_extension_sign_in PRIVATE testlib::runtime Qt6::Core Qt6::Network Qt6::Test)
+target_link_libraries(test_extension_sign_in PRIVATE testlib::runtime Qt6::Core Qt6::Test)
 target_compile_features(test_extension_sign_in PRIVATE cxx_std_26)
 add_test(NAME test_extension_sign_in COMMAND test_extension_sign_in)
 set_tests_properties(test_extension_sign_in PROPERTIES
@@ -706,7 +706,7 @@ add_executable(test_mpd_client
     test_mpd_client.cpp
 )
 target_include_directories(test_mpd_client PRIVATE ../src)
-target_link_libraries(test_mpd_client PRIVATE testlib::mpd Qt6::Core Qt6::Network Qt6::Test)
+target_link_libraries(test_mpd_client PRIVATE testlib::mpd Qt6::Core Qt6::Test)
 target_compile_features(test_mpd_client PRIVATE cxx_std_26)
 add_test(NAME test_mpd_client COMMAND test_mpd_client)
 
@@ -714,7 +714,7 @@ add_executable(test_mpd_import_worker
     test_mpd_import_worker.cpp
 )
 target_include_directories(test_mpd_import_worker PRIVATE ../src)
-target_link_libraries(test_mpd_import_worker PRIVATE testlib::mpd testlib::db Qt6::Core Qt6::Network Qt6::Sql Qt6::Test)
+target_link_libraries(test_mpd_import_worker PRIVATE testlib::mpd testlib::db Qt6::Core Qt6::Sql Qt6::Test)
 target_compile_features(test_mpd_import_worker PRIVATE cxx_std_26)
 add_test(NAME test_mpd_import_worker COMMAND test_mpd_import_worker)
 
@@ -733,7 +733,7 @@ target_include_directories(test_listenbrainz_multi_destination PRIVATE
     ../src
     ${CMAKE_CURRENT_BINARY_DIR}/../generated
 )
-target_link_libraries(test_listenbrainz_multi_destination PRIVATE testlib::scrobble Qt6::Core Qt6::Network Qt6::Sql Qt6::Test)
+target_link_libraries(test_listenbrainz_multi_destination PRIVATE testlib::scrobble Qt6::Core Qt6::Sql Qt6::Test)
 target_compile_features(test_listenbrainz_multi_destination PRIVATE cxx_std_26)
 add_test(NAME test_listenbrainz_multi_destination COMMAND test_listenbrainz_multi_destination)
 
@@ -757,7 +757,7 @@ add_executable(test_lastfm_api
     test_lastfm_api.cpp
 )
 target_include_directories(test_lastfm_api PRIVATE ../src)
-target_link_libraries(test_lastfm_api PRIVATE testlib::scrobble Qt6::Core Qt6::Network Qt6::Test)
+target_link_libraries(test_lastfm_api PRIVATE testlib::scrobble Qt6::Core Qt6::Test)
 target_compile_features(test_lastfm_api PRIVATE cxx_std_26)
 add_test(NAME test_lastfm_api COMMAND test_lastfm_api)
 
@@ -932,7 +932,7 @@ set_tests_properties(test_s0_fresh_like_state PROPERTIES TIMEOUT 30 ENVIRONMENT 
 
 add_executable(test_playback_analysis test_playback_analysis.cpp)
 target_include_directories(test_playback_analysis PRIVATE ../src)
-target_link_libraries(test_playback_analysis PRIVATE testlib::playback Qt6::Core Qt6::Network Qt6::Test PkgConfig::GSTREAMER)
+target_link_libraries(test_playback_analysis PRIVATE testlib::playback Qt6::Core Qt6::Test PkgConfig::GSTREAMER)
 target_compile_features(test_playback_analysis PRIVATE cxx_std_26)
 add_test(NAME test_playback_analysis COMMAND test_playback_analysis)
 set_tests_properties(test_playback_analysis PROPERTIES ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1")
@@ -941,7 +941,7 @@ add_executable(test_gstreamer_playback
     test_gstreamer_playback.cpp
 )
 target_include_directories(test_gstreamer_playback PRIVATE ../src)
-target_link_libraries(test_gstreamer_playback PRIVATE testlib::player testlib::playback Qt6::Core Qt6::Network Qt6::Test PkgConfig::GSTREAMER)
+target_link_libraries(test_gstreamer_playback PRIVATE testlib::player testlib::playback Qt6::Core Qt6::Test PkgConfig::GSTREAMER)
 target_compile_features(test_gstreamer_playback PRIVATE cxx_std_26)
 add_test(NAME test_gstreamer_playback COMMAND test_gstreamer_playback)
 set_tests_properties(test_gstreamer_playback PROPERTIES ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1")
@@ -950,7 +950,7 @@ add_executable(test_host_stream_fetcher
     test_host_stream_fetcher.cpp
 )
 target_include_directories(test_host_stream_fetcher PRIVATE ../src)
-target_link_libraries(test_host_stream_fetcher PRIVATE testlib::player testlib::playback Qt6::Core Qt6::Network Qt6::Test PkgConfig::GSTREAMER)
+target_link_libraries(test_host_stream_fetcher PRIVATE testlib::player testlib::playback Qt6::Core Qt6::Test PkgConfig::GSTREAMER)
 target_compile_features(test_host_stream_fetcher PRIVATE cxx_std_26)
 add_test(NAME test_host_stream_fetcher COMMAND test_host_stream_fetcher)
 set_tests_properties(test_host_stream_fetcher PROPERTIES ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1")
@@ -984,7 +984,7 @@ add_executable(test_ipc_server
     test_ipc_server.cpp
 )
 target_include_directories(test_ipc_server PRIVATE ../src)
-target_link_libraries(test_ipc_server PRIVATE testlib::ipc Qt6::Core Qt6::Network Qt6::Test)
+target_link_libraries(test_ipc_server PRIVATE testlib::ipc Qt6::Core Qt6::Test)
 target_compile_features(test_ipc_server PRIVATE cxx_std_26)
 add_test(NAME test_ipc_server COMMAND test_ipc_server)
 set_tests_properties(test_ipc_server PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
@@ -1051,7 +1051,7 @@ set_tests_properties(test_headless_runtime_sliced_ipc PROPERTIES
 add_executable(test_runtime_ipc_client test_runtime_ipc_client.cpp)
 add_dependencies(test_runtime_ipc_client muzaiten-runtime)
 target_include_directories(test_runtime_ipc_client PRIVATE ../src)
-target_link_libraries(test_runtime_ipc_client PRIVATE testlib::ipc Qt6::Core Qt6::Network Qt6::Test)
+target_link_libraries(test_runtime_ipc_client PRIVATE testlib::ipc Qt6::Core Qt6::Test)
 target_compile_features(test_runtime_ipc_client PRIVATE cxx_std_26)
 add_test(NAME test_runtime_ipc_client COMMAND test_runtime_ipc_client)
 set_tests_properties(test_runtime_ipc_client PROPERTIES
@@ -1062,7 +1062,7 @@ set_tests_properties(test_runtime_ipc_client PROPERTIES
 add_executable(test_runtime_ipc_v2 test_runtime_ipc_v2.cpp)
 add_dependencies(test_runtime_ipc_v2 muzaiten-runtime muzaiten-artwork-signer)
 target_include_directories(test_runtime_ipc_v2 PRIVATE ../src)
-target_link_libraries(test_runtime_ipc_v2 PRIVATE testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core Qt6::Core Qt6::Network Qt6::Sql Qt6::Test PkgConfig::TAGLIB)
+target_link_libraries(test_runtime_ipc_v2 PRIVATE testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core Qt6::Core Qt6::Sql Qt6::Test PkgConfig::TAGLIB)
 target_compile_features(test_runtime_ipc_v2 PRIVATE cxx_std_26)
 target_compile_options(test_runtime_ipc_v2 PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
@@ -1093,7 +1093,7 @@ set_tests_properties(test_library_compact_restart PROPERTIES TIMEOUT 120
 add_executable(test_startup_stall_regression test_startup_stall_regression.cpp)
 add_dependencies(test_startup_stall_regression muzaiten-runtime)
 target_include_directories(test_startup_stall_regression PRIVATE ../src)
-target_link_libraries(test_startup_stall_regression PRIVATE testlib::runtime testlib::ipc testlib::playback testlib::domain Qt6::Core Qt6::Network Qt6::Test)
+target_link_libraries(test_startup_stall_regression PRIVATE testlib::runtime testlib::ipc testlib::playback testlib::domain Qt6::Core Qt6::Test)
 target_compile_features(test_startup_stall_regression PRIVATE cxx_std_26)
 add_test(NAME test_startup_stall_regression COMMAND test_startup_stall_regression)
 set_tests_properties(test_startup_stall_regression PROPERTIES
@@ -1162,7 +1162,7 @@ set_tests_properties(test_core_local_audio_match PROPERTIES
 
 add_executable(test_core_authority_resolver test_core_authority_resolver.cpp)
 target_include_directories(test_core_authority_resolver PRIVATE ../src)
-target_link_libraries(test_core_authority_resolver PRIVATE testlib::runtime testlib::domain testlib::authority testlib::audio_fingerprint Qt6::Network Qt6::Test PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
+target_link_libraries(test_core_authority_resolver PRIVATE testlib::runtime testlib::domain testlib::authority testlib::audio_fingerprint Qt6::Test PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
 target_compile_features(test_core_authority_resolver PRIVATE cxx_std_26)
 add_dependencies(test_core_authority_resolver muzaiten mdm-conform)
 add_test(NAME test_core_authority_resolver COMMAND test_core_authority_resolver)

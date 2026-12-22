@@ -10,7 +10,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLockFile>
-#include <QLocalSocket>
+#include "NativeTestSockets.h"
 #include <QProcess>
 #include <QScopeGuard>
 #include <QSignalSpy>
@@ -125,9 +125,9 @@ QJsonObject IpcServerTest::roundTrip(const QByteArray &line)
     // Server and client share this thread, so pump the event loop (qWaitFor)
     // instead of using the blocking waitFor* calls, which would starve the
     // server side.
-    QLocalSocket socket;
+    muzaiten::test::NativeTestSocket socket;
     socket.connectToServer(m_path);
-    if (!QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000)) {
+    if (!QTest::qWaitFor([&] { return socket.isConnected(); }, 2000)) {
         return {};
     }
     socket.write(line + '\n');
@@ -172,9 +172,9 @@ void IpcServerTest::rejectsMalformedRequests()
 
 void IpcServerTest::handlesMultipleRequestsPerConnection()
 {
-    QLocalSocket socket;
+    muzaiten::test::NativeTestSocket socket;
     socket.connectToServer(m_path);
-    QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+    QVERIFY(QTest::qWaitFor([&] { return socket.isConnected(); }, 2000));
     // Two requests in one write: framing must split them into two replies.
     socket.write(R"({"command":"echo","args":{"n":1}})" "\n" R"({"command":"echo","args":{"n":2}})" "\n");
     QByteArray data;
@@ -299,9 +299,9 @@ void IpcServerTest::recoversAgedIncompleteLockFile()
 void IpcServerTest::deferredReplyKeepsRequestOrder()
 {
     QVERIFY(!m_server->deferReply());
-    QLocalSocket socket;
+    muzaiten::test::NativeTestSocket socket;
     socket.connectToServer(m_path);
-    QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+    QVERIFY(QTest::qWaitFor([&] { return socket.isConnected(); }, 2000));
     socket.write(R"({"command":"later"})" "\n" R"({"command":"echo","args":{"n":2}})" "\n");
     QVERIFY(QTest::qWaitFor([&] { return static_cast<bool>(m_deferred); }, 2000));
     QByteArray data;
@@ -338,9 +338,9 @@ void IpcServerTest::deferredReplyNotifiesOnClientDisconnect()
     // Disconnect before answering fires onDisconnect and immediately marks the
     // requester disconnected before the event loop processes disconnected().
     {
-        QLocalSocket socket;
+        muzaiten::test::NativeTestSocket socket;
         socket.connectToServer(m_path);
-        QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+        QVERIFY(QTest::qWaitFor([&] { return socket.isConnected(); }, 2000));
         socket.write(R"({"command":"later"})" "\n");
         QVERIFY(QTest::qWaitFor([&] { return static_cast<bool>(deferred); }, 2000));
         QVERIFY(m_server->isRequesterConnected(requester));
@@ -355,9 +355,9 @@ void IpcServerTest::deferredReplyNotifiesOnClientDisconnect()
     deferred = {};
     requester = nullptr;
     {
-        QLocalSocket socket;
+        muzaiten::test::NativeTestSocket socket;
         socket.connectToServer(m_path);
-        QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+        QVERIFY(QTest::qWaitFor([&] { return socket.isConnected(); }, 2000));
         socket.write(R"({"command":"later"})" "\n");
         QVERIFY(QTest::qWaitFor([&] { return static_cast<bool>(deferred); }, 2000));
         QVERIFY(m_server->isRequesterConnected(requester));
@@ -397,9 +397,9 @@ void IpcServerTest::multiplexedRequestsBypassHeadOfLineBlockingAndPreserveFifo()
     // 1. Multiplexed requests with integer and string request_id reply immediately
     //    out-of-order while earlier deferred multiplexed requests remain pending.
     {
-        QLocalSocket socket;
+        muzaiten::test::NativeTestSocket socket;
         socket.connectToServer(m_path);
-        QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+        QVERIFY(QTest::qWaitFor([&] { return socket.isConnected(); }, 2000));
 
         socket.write(
             R"({"command":"hold","request_id":101,"args":{"tag":"m1"}})" "\n"
@@ -458,9 +458,9 @@ void IpcServerTest::multiplexedRequestsBypassHeadOfLineBlockingAndPreserveFifo()
     //    pending FIFO requests while later FIFO requests still obey strict FIFO order.
     held.clear();
     {
-        QLocalSocket socket;
+        muzaiten::test::NativeTestSocket socket;
         socket.connectToServer(m_path);
-        QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+        QVERIFY(QTest::qWaitFor([&] { return socket.isConnected(); }, 2000));
 
         socket.write(
             R"({"command":"hold","args":{"tag":"f0"}})" "\n"
@@ -502,9 +502,9 @@ void IpcServerTest::multiplexedRequestsBypassHeadOfLineBlockingAndPreserveFifo()
     tight.maxPendingDeferredReplies = 1;
     m_server->setLimits(tight);
     {
-        QLocalSocket socket;
+        muzaiten::test::NativeTestSocket socket;
         socket.connectToServer(m_path);
-        QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+        QVERIFY(QTest::qWaitFor([&] { return socket.isConnected(); }, 2000));
 
         socket.write(
             R"({"command":"hold","request_id":201,"args":{"tag":"bp1"}})" "\n"
@@ -553,9 +553,9 @@ void IpcServerTest::headOfLineLargeReplySucceedsWhileOutOfOrderAndBackloggedEvic
     QCOMPARE(m_server->stats().evictedSlowClients, quint64{0});
 
     // Out-of-order large reply held behind a pending deferred request exceeds maxReadyReplyBytes and evicts.
-    QLocalSocket ooSocket;
+    muzaiten::test::NativeTestSocket ooSocket;
     ooSocket.connectToServer(m_path);
-    QVERIFY(QTest::qWaitFor([&] { return ooSocket.state() == QLocalSocket::ConnectedState; }, 2000));
+    QVERIFY(QTest::qWaitFor([&] { return ooSocket.isConnected(); }, 2000));
     ooSocket.write(R"({"command":"hold"})" "\n" R"({"command":"big"})" "\n");
     QVERIFY(QTest::qWaitFor([&] { return m_server->stats().evictedSlowClients == 1; }, 2000));
     QCOMPARE(m_server->stats().lastEvictionReason, QStringLiteral("ready-reply-buffer-exceeded"));
@@ -582,9 +582,9 @@ void IpcServerTest::refusedDeferReplyReturnsEmptyCallable()
         return {};
     });
 
-    QLocalSocket socket;
+    muzaiten::test::NativeTestSocket socket;
     socket.connectToServer(m_path);
-    QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+    QVERIFY(QTest::qWaitFor([&] { return socket.isConnected(); }, 2000));
     socket.write(R"({"command":"defer"})" "\n" R"({"command":"defer"})" "\n" R"({"command":"defer"})" "\n");
     QVERIFY(QTest::qWaitFor([&] { return m_server->stats().refusedDeferredReplies == 1; }, 2000));
     QCOMPARE(sideEffects, 2);
@@ -630,9 +630,9 @@ void IpcServerTest::bulkArtworkDeferCapReservesInteractiveSlots()
         return {};
     });
 
-    QLocalSocket socket;
+    muzaiten::test::NativeTestSocket socket;
     socket.connectToServer(m_path);
-    QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+    QVERIFY(QTest::qWaitFor([&] { return socket.isConnected(); }, 2000));
 
     // Saturate the bulk artwork cap (3) and trigger 1 backpressured artwork refusal,
     // then immediately send 5 interactive deferred requests (fills remaining 5 of 8 slots).
@@ -833,10 +833,10 @@ void IpcServerTest::socketPathsHandleShortLongAndOverlongCleanly()
         QVERIFY2(desktopServer.listenForDesktopRemote(longState), qPrintable(desktopServer.lastError()));
         QCOMPARE(desktopServer.serverPath(), controlSock);
 
-        QLocalSocket client;
+        muzaiten::test::NativeTestSocket client;
         client.connectToServer(runtimeSock);
-        QVERIFY2(QTest::qWaitFor([&] { return client.state() == QLocalSocket::ConnectedState; }, 2000),
-                 qPrintable(client.errorString()));
+        QVERIFY2(QTest::qWaitFor([&] { return client.isConnected(); }, 2000),
+                 "failed to connect to runtime socket");
         client.write("{\"command\":\"ping\"}\n");
         client.flush();
         QVERIFY(QTest::qWaitFor([&] { return client.canReadLine(); }, 2000));

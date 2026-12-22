@@ -4,7 +4,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
-#include <QHostAddress>
+#include "native/NetAddr.h"
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QRegularExpression>
@@ -344,8 +344,9 @@ Async::RequestId ExtensionMediaResolver::resolveWithDepth(const Track &track, Re
 
             if (url.scheme() == QStringLiteral("http") && url.host() == QStringLiteral("localhost"))
                 url.setHost(QStringLiteral("127.0.0.1"));
-            QHostAddress address;
-            const bool loopback = address.setAddress(url.host()) && address.isLoopback();
+            const QByteArray hostUtf8 = url.host().toUtf8();
+            const bool loopback = muzaiten::native::isLoopbackIp(
+                std::string_view(hostUtf8.constData(), static_cast<size_t>(hostUtf8.size())));
             const bool localAllowed = url.isLocalFile() && QDir::isAbsolutePath(url.toLocalFile())
                 && (url.host().isEmpty() || url.host() == QStringLiteral("localhost"))
                 && m_hooks.allowedLocalRoots

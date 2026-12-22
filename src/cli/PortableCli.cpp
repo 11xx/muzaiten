@@ -6,6 +6,7 @@
 #include "ipc/IpcSocket.h"
 #include "ipc/PortableReply.h"
 #include "musicdata/PortableInput.h"
+#include "native/Sockets.h"
 
 #include <QDir>
 #include <QEventLoop>
@@ -13,7 +14,6 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QLocalSocket>
 
 #include <cstdio>
 
@@ -37,27 +37,26 @@ int printResult(QJsonObject result, bool json)
     return ok ? 0 : 1;
 }
 
-QJsonObject request(QLocalSocket &socket, const char *verb, const QJsonObject &args)
+QJsonObject request(muzaiten::native::UnixClientSocket &socket, const char *verb, const QJsonObject &args)
 {
-    constexpr qsizetype kMaxPortableReplyBytes = 4 * 1024 * 1024;
+    constexpr size_t kMaxPortableReplyBytes = 4 * 1024 * 1024;
     const QJsonObject payload{{QStringLiteral("command"), QString::fromLatin1(verb)}, {QStringLiteral("args"), args}};
-    socket.write(QJsonDocument(payload).toJson(QJsonDocument::Compact) + '\n');
-    socket.flush();
-    QByteArray buffer;
-    while (true) {
-        buffer.append(socket.readAll());
-        const qsizetype newline = buffer.indexOf('\n');
-        if (newline >= 0) {
-            auto result = QJsonDocument::fromJson(buffer.left(newline)).object();
-            if (result.isEmpty())
-                return IpcSocket::portableError({CoreErrorCode::Storage, "Invalid portable transfer reply"});
-            return result;
-        }
-        if (buffer.size() > kMaxPortableReplyBytes)
-            return IpcSocket::portableError({CoreErrorCode::Storage, "Portable transfer reply exceeded size limit"});
-        if (!socket.waitForReadyRead(300000))
-            return IpcSocket::portableError({CoreErrorCode::Storage, "No portable transfer reply from muzaiten"});
+    const QByteArray encoded = QJsonDocument(payload).toJson(QJsonDocument::Compact) + '\n';
+    if (!socket.writeAll(std::string_view(encoded.constData(), static_cast<size_t>(encoded.size())), 300000)) {
+        return IpcSocket::portableError({CoreErrorCode::Storage, "No portable transfer reply from muzaiten"});
     }
+    const auto line = socket.readLine(kMaxPortableReplyBytes, 300000);
+    if (!line.has_value()) {
+        if (socket.lastError() == muzaiten::native::SocketError::LineTooLong) {
+            return IpcSocket::portableError({CoreErrorCode::Storage, "Portable transfer reply exceeded size limit"});
+        }
+        return IpcSocket::portableError({CoreErrorCode::Storage, "No portable transfer reply from muzaiten"});
+    }
+    auto result = QJsonDocument::fromJson(QByteArray(line->data(), static_cast<qsizetype>(line->size()))).object();
+    if (result.isEmpty()) {
+        return IpcSocket::portableError({CoreErrorCode::Storage, "Invalid portable transfer reply"});
+    }
+    return result;
 }
 
 QJsonObject offline(const HistoryPath &selected, ImportPortable input)
@@ -86,7 +85,7 @@ QJsonObject offline(const HistoryPath &selected, ImportPortable input)
     return reply;
 }
 
-QJsonObject live(QLocalSocket &socket, const HistoryPath &selected, const ImportPortable &input)
+QJsonObject live(muzaiten::native::UnixClientSocket &socket, const HistoryPath &selected, const ImportPortable &input)
 {
     QJsonObject args{{QStringLiteral("store_generation"), QString::fromStdString(selected.corePath().generationId().text())},
         {QStringLiteral("ancestors"), qint64(input.ancestors.size())}};
@@ -135,11 +134,13 @@ int runPortableImport(QStringList arguments, bool json)
         return printResult(IpcSocket::portableError({CoreErrorCode::Unopened,
             "Select an isolated library to import portable data"}), json);
 
-    QLocalSocket socket;
-    socket.connectToServer(IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true)));
-    if (socket.waitForConnected(2000)) return printResult(live(socket, *selected, input), json);
-    if (socket.error() != QLocalSocket::ServerNotFoundError && socket.error() != QLocalSocket::ConnectionRefusedError)
-        return printResult(IpcSocket::portableError({CoreErrorCode::Storage, socket.errorString().toStdString()}), json);
+    const QByteArray encodedSock = QFile::encodeName(IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true)));
+    muzaiten::native::UnixClientSocket socket;
+    if (socket.connect(std::string_view(encodedSock.constData(), static_cast<size_t>(encodedSock.size())), 2000))
+        return printResult(live(socket, *selected, input), json);
+    if (socket.lastError() != muzaiten::native::SocketError::NotFound
+        && socket.lastError() != muzaiten::native::SocketError::Refused)
+        return printResult(IpcSocket::portableError({CoreErrorCode::Storage, socket.lastErrorString()}), json);
     return printResult(offline(*selected, std::move(input)), json);
 }
 
@@ -187,9 +188,9 @@ int runPortableExport(QStringList arguments, bool json)
     const auto selected = generation.selectedHistory();
     if (!selected) return printResult(IpcSocket::portableError({CoreErrorCode::Unopened,
         "Select an isolated library to export portable data"}), json);
-    QLocalSocket socket;
-    socket.connectToServer(IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true)));
-    if (socket.waitForConnected(2000)) {
+    const QByteArray encodedSock = QFile::encodeName(IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true)));
+    muzaiten::native::UnixClientSocket socket;
+    if (socket.connect(std::string_view(encodedSock.constData(), static_cast<size_t>(encodedSock.size())), 2000)) {
         const QJsonObject args{{QStringLiteral("store_generation"), QString::fromStdString(selected->corePath().generationId().text())},
             {QStringLiteral("format"), playlist ? QStringLiteral("mzt") : history ? QStringLiteral("mhm") : QStringLiteral("mlb")},
             {QStringLiteral("file"), file}, {QStringLiteral("selection"), selection}, {QStringLiteral("histories"), histories},
@@ -198,8 +199,9 @@ int runPortableExport(QStringList arguments, bool json)
             {QStringLiteral("include_unclassified"), includeUnclassified}};
         return printResult(request(socket, "portable-export", args), json);
     }
-    if (socket.error() != QLocalSocket::ServerNotFoundError && socket.error() != QLocalSocket::ConnectionRefusedError)
-        return printResult(IpcSocket::portableError({CoreErrorCode::Storage, socket.errorString().toStdString()}), json);
+    if (socket.lastError() != muzaiten::native::SocketError::NotFound
+        && socket.lastError() != muzaiten::native::SocketError::Refused)
+        return printResult(IpcSocket::portableError({CoreErrorCode::Storage, socket.lastErrorString()}), json);
 
     QEventLoop loop;
     QJsonObject reply;
@@ -241,16 +243,17 @@ int runPortableMatches(QStringList arguments, bool json, bool decision)
             "Usage: muzaiten matches RECORDING or muzaiten match accept|withdraw RECORDING OTHER BASIS"}), json);
 
     const bool withdraw = arguments.front() == QLatin1String("withdraw");
-    QLocalSocket socket;
-    socket.connectToServer(IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true)));
-    if (socket.waitForConnected(2000)) {
+    const QByteArray encodedSock = QFile::encodeName(IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true)));
+    muzaiten::native::UnixClientSocket socket;
+    if (socket.connect(std::string_view(encodedSock.constData(), static_cast<size_t>(encodedSock.size())), 2000)) {
         const QJsonObject args{{QStringLiteral("store_generation"), QString::fromStdString(selected->corePath().generationId().text())},
             {QStringLiteral("recording"), arguments[1]}, {QStringLiteral("other"), arguments[2]},
             {QStringLiteral("basis"), arguments[3]}, {QStringLiteral("withdraw"), withdraw}};
         return printResult(request(socket, "portable-match", args), json);
     }
-    if (socket.error() != QLocalSocket::ServerNotFoundError && socket.error() != QLocalSocket::ConnectionRefusedError)
-        return printResult(IpcSocket::portableError({CoreErrorCode::Storage, socket.errorString().toStdString()}), json);
+    if (socket.lastError() != muzaiten::native::SocketError::NotFound
+        && socket.lastError() != muzaiten::native::SocketError::Refused)
+        return printResult(IpcSocket::portableError({CoreErrorCode::Storage, socket.lastErrorString()}), json);
 
     QEventLoop loop;
     QJsonObject reply;

@@ -15,8 +15,7 @@
 #include <QJsonDocument>
 #include <QProcess>
 #include <QScopeGuard>
-#include <QTcpServer>
-#include <QTcpSocket>
+#include "NativeTestSockets.h"
 #include <QTemporaryDir>
 #include <QUrlQuery>
 
@@ -601,13 +600,13 @@ void TestScrobbleBackfill::nativeBackfill()
     }
 
     ListenPages pages;
-    QTcpServer server;
-    QVERIFY(server.listen(QHostAddress::LocalHost));
-    connect(&server, &QTcpServer::newConnection, &server, [&] {
+    muzaiten::test::NativeTestTcpServer server;
+    QVERIFY(server.listen());
+    server.onNewConnection([&] {
         auto *socket = server.nextPendingConnection();
         auto input = std::make_shared<QByteArray>();
-        connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-        connect(socket, &QTcpSocket::readyRead, socket, [&, socket, input] {
+        socket->onDisconnected([socket] { socket->deleteLater(); });
+        socket->onReadyRead([&, socket, input] {
             input->append(socket->readAll());
             if (!input->contains("\r\n\r\n")) return;
             const auto body = pages.answer(input->left(input->indexOf("\r\n")));
@@ -767,7 +766,7 @@ void TestScrobbleBackfill::failedDisconnectResumesInterruptedListenBrainzBackfil
 
     ListenPages pages;
     bool holdSecondPage = false;
-    QList<QPointer<QTcpSocket>> held;
+    QList<QPointer<muzaiten::test::NativeTestSocket>> held;
     QList<QByteArray> heldBodies;
     auto releaseHeld = [&] {
         holdSecondPage = false;
@@ -782,13 +781,13 @@ void TestScrobbleBackfill::failedDisconnectResumesInterruptedListenBrainzBackfil
         }
     };
 
-    QTcpServer server;
-    QVERIFY(server.listen(QHostAddress::LocalHost));
-    connect(&server, &QTcpServer::newConnection, &server, [&] {
+    muzaiten::test::NativeTestTcpServer server;
+    QVERIFY(server.listen());
+    server.onNewConnection([&] {
         auto *socket = server.nextPendingConnection();
         auto input = std::make_shared<QByteArray>();
-        connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-        connect(socket, &QTcpSocket::readyRead, socket, [&, socket, input] {
+        socket->onDisconnected([socket] { socket->deleteLater(); });
+        socket->onReadyRead([&, socket, input] {
             input->append(socket->readAll());
             if (!input->contains("\r\n\r\n")) return;
             const QByteArray firstLine = input->left(input->indexOf("\r\n"));
@@ -1026,13 +1025,13 @@ void TestScrobbleBackfill::lastFmErrorRedactsApiKeyAndParses4xxJson()
     //    first request with parsed error code/message and never leak api_key.
     {
         int requestCount = 0;
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
-        connect(&server, &QTcpServer::newConnection, &server, [&] {
+        muzaiten::test::NativeTestTcpServer server;
+        QVERIFY(server.listen());
+        server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
             auto input = std::make_shared<QByteArray>();
-            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-            connect(socket, &QTcpSocket::readyRead, socket, [&, socket, input] {
+            socket->onDisconnected([socket] { socket->deleteLater(); });
+            socket->onReadyRead([&, socket, input] {
                 input->append(socket->readAll());
                 if (!input->contains("\r\n\r\n")) return;
                 ++requestCount;
@@ -1063,13 +1062,13 @@ void TestScrobbleBackfill::lastFmErrorRedactsApiKeyAndParses4xxJson()
     //    leak api_key into Qt warning logs or UI errors.
     {
         capturedLogs.clear();
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
-        connect(&server, &QTcpServer::newConnection, &server, [&] {
+        muzaiten::test::NativeTestTcpServer server;
+        QVERIFY(server.listen());
+        server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
             auto input = std::make_shared<QByteArray>();
-            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-            connect(socket, &QTcpSocket::readyRead, socket, [socket, input] {
+            socket->onDisconnected([socket] { socket->deleteLater(); });
+            socket->onReadyRead([socket, input] {
                 input->append(socket->readAll());
                 if (!input->contains("\r\n\r\n")) return;
                 socket->write("HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
@@ -1094,13 +1093,13 @@ void TestScrobbleBackfill::lastFmErrorRedactsApiKeyAndParses4xxJson()
 
     // 3. Healthy Last.fm page persists baselines in legacy mode inside one batch.
     {
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
-        connect(&server, &QTcpServer::newConnection, &server, [&] {
+        muzaiten::test::NativeTestTcpServer server;
+        QVERIFY(server.listen());
+        server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
             auto input = std::make_shared<QByteArray>();
-            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-            connect(socket, &QTcpSocket::readyRead, socket, [socket, input] {
+            socket->onDisconnected([socket] { socket->deleteLater(); });
+            socket->onReadyRead([socket, input] {
                 input->append(socket->readAll());
                 if (!input->contains("\r\n\r\n")) return;
                 const QByteArray body = R"({

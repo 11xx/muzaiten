@@ -24,7 +24,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QLocalSocket>
+#include "../NativeTestSockets.h"
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -43,18 +43,18 @@ public:
     bool connectTo(const QString &path, int timeoutMs = 2000)
     {
         m_socket.connectToServer(path);
-        return QTest::qWaitFor([this] { return m_socket.state() == QLocalSocket::ConnectedState; }, timeoutMs);
+        return QTest::qWaitFor([this] { return m_socket.isConnected(); }, timeoutMs);
     }
 
     void disconnectNow()
     {
         m_socket.disconnectFromServer();
-        (void)QTest::qWaitFor([this] { return m_socket.state() == QLocalSocket::UnconnectedState; }, 1000);
+        (void)QTest::qWaitFor([this] { return m_socket.isUnconnected(); }, 1000);
         m_buffer.clear();
         m_frames.clear();
     }
 
-    bool isConnected() const { return m_socket.state() == QLocalSocket::ConnectedState; }
+    bool isConnected() const { return m_socket.isConnected(); }
 
     void sendRaw(const QJsonObject &request)
     {
@@ -148,10 +148,10 @@ public:
 
     void clearRawLog() { m_rawLines.clear(); }
 
-    QLocalSocket &socket() { return m_socket; }
+    muzaiten::test::NativeTestSocket &socket() { return m_socket; }
 
 private:
-    QLocalSocket m_socket;
+    muzaiten::test::NativeTestSocket m_socket;
     QByteArray m_buffer;
     QVector<QJsonObject> m_frames;
     QVector<QJsonObject> m_events;

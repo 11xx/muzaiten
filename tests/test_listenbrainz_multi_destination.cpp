@@ -15,8 +15,7 @@
 #include <QSignalSpy>
 #include <QSqlDatabase>
 #include <QSqlQuery>
-#include <QTcpServer>
-#include <QTcpSocket>
+#include "NativeTestSockets.h"
 #include <QTemporaryDir>
 #include <QTest>
 #include <QUuid>
@@ -29,13 +28,50 @@ namespace {
 // A minimal stand-in for a ListenBrainz-compatible server. It answers whatever
 // status it is told to, which is the whole point: the tests below are about how
 // one destination's answer affects the others, not about protocol detail.
-class FakeServer final : public QTcpServer {
+class FakeServer final {
 public:
     explicit FakeServer(int status, QObject *parent = nullptr)
-        : QTcpServer(parent)
+        : m_server(parent)
         , m_status(status)
     {
+        m_server.onConnection([this](muzaiten::test::NativeTestSocket *socket) {
+            socket->onReadyRead([this, socket]() {
+                m_buffers[socket] += socket->readAll();
+                const QByteArray &buffer = m_buffers[socket];
+                const int headerEnd = buffer.indexOf("\r\n\r\n");
+                if (headerEnd < 0) {
+                    return;
+                }
+                const QByteArray head = buffer.left(headerEnd);
+                const int lengthAt = head.indexOf("Content-Length:");
+                const int declared = lengthAt < 0
+                    ? 0
+                    : head.mid(lengthAt + 15, head.indexOf('\r', lengthAt) - lengthAt - 15).trimmed().toInt();
+                if (buffer.size() < headerEnd + 4 + declared) {
+                    return;
+                }
+
+                if (head.startsWith("POST")) {
+                    ++m_submitCount;
+                    m_bodies.append(buffer.mid(headerEnd + 4, declared));
+                }
+                const QByteArray body = m_status == 200 ? QByteArray(R"({"status":"ok","valid":true})")
+                                                        : QByteArray(R"({"code":401,"error":"Invalid token"})");
+                socket->write("HTTP/1.1 " + QByteArray::number(m_status) + " X\r\n"
+                              "Content-Type: application/json\r\n"
+                              "Content-Length: " + QByteArray::number(body.size()) + "\r\n"
+                              "Connection: close\r\n\r\n" + body);
+                socket->flush();
+                socket->disconnectFromHost();
+                m_buffers.remove(socket);
+                socket->deleteLater();
+            });
+        });
     }
+
+    bool listen(uint16_t port = 0) { return m_server.listen(port); }
+    void close() { m_server.close(); }
+    quint16 serverPort() const { return m_server.serverPort(); }
 
     QString apiRoot() const
     {
@@ -46,49 +82,12 @@ public:
     QList<QByteArray> submittedBodies() const { return m_bodies; }
     void setStatus(int status) { m_status = status; }
 
-protected:
-    void incomingConnection(qintptr handle) override
-    {
-        auto *socket = new QTcpSocket(this);
-        socket->setSocketDescriptor(handle);
-        connect(socket, &QTcpSocket::readyRead, this, [this, socket]() {
-            m_buffers[socket] += socket->readAll();
-            const QByteArray &buffer = m_buffers[socket];
-            const int headerEnd = buffer.indexOf("\r\n\r\n");
-            if (headerEnd < 0) {
-                return;
-            }
-            const QByteArray head = buffer.left(headerEnd);
-            const int lengthAt = head.indexOf("Content-Length:");
-            const int declared = lengthAt < 0
-                ? 0
-                : head.mid(lengthAt + 15, head.indexOf('\r', lengthAt) - lengthAt - 15).trimmed().toInt();
-            if (buffer.size() < headerEnd + 4 + declared) {
-                return;
-            }
-
-            if (head.startsWith("POST")) {
-                ++m_submitCount;
-                m_bodies.append(buffer.mid(headerEnd + 4, declared));
-            }
-            const QByteArray body = m_status == 200 ? QByteArray(R"({"status":"ok","valid":true})")
-                                                    : QByteArray(R"({"code":401,"error":"Invalid token"})");
-            socket->write("HTTP/1.1 " + QByteArray::number(m_status) + " X\r\n"
-                          "Content-Type: application/json\r\n"
-                          "Content-Length: " + QByteArray::number(body.size()) + "\r\n"
-                          "Connection: close\r\n\r\n" + body);
-            socket->flush();
-            socket->disconnectFromHost();
-            m_buffers.remove(socket);
-            socket->deleteLater();
-        });
-    }
-
 private:
+    muzaiten::test::NativeTestTcpServer m_server;
     int m_status = 200;
     int m_submitCount = 0;
     QList<QByteArray> m_bodies;
-    QHash<QTcpSocket *, QByteArray> m_buffers;
+    QHash<muzaiten::test::NativeTestSocket *, QByteArray> m_buffers;
 };
 
 Track makeTrack(const QString &title)
@@ -146,8 +145,8 @@ void ListenBrainzMultiDestinationTest::aRejectedTokenDisablesOnlyItsOwnDestinati
 
     FakeServer healthy(200);
     FakeServer rejecting(401);
-    QVERIFY(healthy.listen(QHostAddress::LocalHost));
-    QVERIFY(rejecting.listen(QHostAddress::LocalHost));
+    QVERIFY(healthy.listen());
+    QVERIFY(rejecting.listen());
 
     ScrobbleDestinationSet destinations;
     const QString goodId = destinations.addCustom(QStringLiteral("Healthy"), healthy.apiRoot(), true);
@@ -187,12 +186,12 @@ void ListenBrainzMultiDestinationTest::anUnreachableDestinationDoesNotStallTheOt
     const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
 
     FakeServer healthy(200);
-    QVERIFY(healthy.listen(QHostAddress::LocalHost));
+    QVERIFY(healthy.listen());
 
     // A port nothing is listening on: the request fails at connect time rather
     // than returning a status, which is the ordinary "server is down" case.
     FakeServer closed(200);
-    QVERIFY(closed.listen(QHostAddress::LocalHost));
+    QVERIFY(closed.listen());
     const QString closedRoot = closed.apiRoot();
     closed.close();
 
@@ -236,7 +235,7 @@ void ListenBrainzMultiDestinationTest::transientFailuresDoNotDisableADestination
     const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
 
     FakeServer closed(status);
-    QVERIFY(closed.listen(QHostAddress::LocalHost));
+    QVERIFY(closed.listen());
     const QString closedRoot = closed.apiRoot();
     if (status == 0) closed.close();
 
@@ -269,8 +268,8 @@ void ListenBrainzMultiDestinationTest::validationReportsPerDestination()
     QTemporaryDir dir;
     FakeServer accepting(200);
     FakeServer rejecting(401);
-    QVERIFY(accepting.listen(QHostAddress::LocalHost));
-    QVERIFY(rejecting.listen(QHostAddress::LocalHost));
+    QVERIFY(accepting.listen());
+    QVERIFY(rejecting.listen());
 
     ListenBrainzHub hub;
     QSignalSpy validated(&hub, &ListenBrainzHub::tokenValidated);
@@ -302,7 +301,7 @@ void ListenBrainzMultiDestinationTest::validationReportsPerDestination()
 void ListenBrainzMultiDestinationTest::anUnansweredTestIsNotARejection()
 {
     FakeServer down(200);
-    QVERIFY(down.listen(QHostAddress::LocalHost));
+    QVERIFY(down.listen());
     const QString downRoot = down.apiRoot();
     down.close();
 
@@ -322,7 +321,7 @@ void ListenBrainzMultiDestinationTest::enablingMidTrackAnnouncesWhatIsPlaying()
     const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
 
     FakeServer server(200);
-    QVERIFY(server.listen(QHostAddress::LocalHost));
+    QVERIFY(server.listen());
 
     ScrobbleDestinationSet destinations;
     const QString id = destinations.addCustom(QStringLiteral("Server"), server.apiRoot(), false);
@@ -356,7 +355,7 @@ void ListenBrainzMultiDestinationTest::adoptingTheSameTrackTwiceAnnouncesItOnce(
     const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
 
     FakeServer server(200);
-    QVERIFY(server.listen(QHostAddress::LocalHost));
+    QVERIFY(server.listen());
 
     ScrobbleDestinationSet destinations;
     destinations.addCustom(QStringLiteral("Server"), server.apiRoot(), true);
@@ -377,20 +376,68 @@ void ListenBrainzMultiDestinationTest::adoptingTheSameTrackTwiceAnnouncesItOnce(
 
 namespace {
 
-class HoldingHttpServer final : public QTcpServer {
+class HoldingHttpServer final {
 public:
-    explicit HoldingHttpServer(QObject *parent = nullptr) : QTcpServer(parent) {}
+    explicit HoldingHttpServer(QObject *parent = nullptr)
+        : m_server(parent)
+    {
+        m_server.onConnection([this](muzaiten::test::NativeTestSocket *socket) {
+            socket->onReadyRead([this, socket]() {
+                m_buffers[socket] += socket->readAll();
+                const QByteArray &buffer = m_buffers[socket];
+                const int headerEnd = buffer.indexOf("\r\n\r\n");
+                if (headerEnd < 0) return;
+                const QByteArray head = buffer.left(headerEnd);
+                int contentLength = 0;
+                const auto lines = head.split('\n');
+                for (const QByteArray &rawLine : lines) {
+                    const QByteArray line = rawLine.trimmed();
+                    if (line.toLower().startsWith("content-length:")) {
+                        contentLength = line.mid(15).trimmed().toInt();
+                    }
+                }
+                if (buffer.size() < headerEnd + 4 + contentLength) return;
+                const auto firstLine = lines.value(0).trimmed().split(' ');
+                if (firstLine.value(0) == "POST") {
+                    paths.append(QString::fromUtf8(firstLine.value(1)));
+                    bodies.append(buffer.mid(headerEnd + 4, contentLength));
+                } else if (firstLine.value(0) == "GET") {
+                    getPaths.append(QString::fromUtf8(firstLine.value(1)));
+                }
+                m_buffers.remove(socket);
+                if (hold) {
+                    held.append(socket);
+                    return;
+                }
+                const QByteArray okBody = firstLine.value(1).startsWith("/2.0/")
+                    ? QByteArrayLiteral(R"(<lfm status="ok"><scrobbles accepted="1" ignored="0"><scrobble><ignoredMessage code="0"/></scrobble></scrobbles></lfm>)")
+                    : QByteArrayLiteral(R"({"status":"ok"})");
+                const QByteArray ct = firstLine.value(1).startsWith("/2.0/")
+                    ? QByteArrayLiteral("application/xml") : QByteArrayLiteral("application/json");
+                socket->write("HTTP/1.1 200 OK\r\nContent-Type: " + ct
+                              + "\r\nContent-Length: " + QByteArray::number(okBody.size())
+                              + "\r\nConnection: close\r\n\r\n" + okBody);
+                socket->flush();
+                socket->disconnectFromHost();
+                socket->deleteLater();
+            });
+        });
+    }
+
+    bool listen(uint16_t port = 0) { return m_server.listen(port); }
+    void close() { m_server.close(); }
+    quint16 serverPort() const { return m_server.serverPort(); }
 
     QStringList paths;
     QStringList getPaths;
     QByteArrayList bodies;
-    QList<QPointer<QTcpSocket>> held;
+    QList<QPointer<muzaiten::test::NativeTestSocket>> held;
     bool hold = true;
 
     void releaseOne(int status, const QByteArray &contentType, const QByteArray &body)
     {
         if (held.isEmpty()) return;
-        QPointer<QTcpSocket> socket = held.takeFirst();
+        QPointer<muzaiten::test::NativeTestSocket> socket = held.takeFirst();
         if (!socket) return;
         const QByteArray statusLine = status == 200
             ? QByteArrayLiteral("HTTP/1.1 200 OK")
@@ -404,54 +451,9 @@ public:
         socket->deleteLater();
     }
 
-protected:
-    void incomingConnection(qintptr handle) override
-    {
-        auto *socket = new QTcpSocket(this);
-        socket->setSocketDescriptor(handle);
-        connect(socket, &QTcpSocket::readyRead, this, [this, socket]() {
-            m_buffers[socket] += socket->readAll();
-            const QByteArray &buffer = m_buffers[socket];
-            const int headerEnd = buffer.indexOf("\r\n\r\n");
-            if (headerEnd < 0) return;
-            const QByteArray head = buffer.left(headerEnd);
-            int contentLength = 0;
-            const auto lines = head.split('\n');
-            for (const QByteArray &rawLine : lines) {
-                const QByteArray line = rawLine.trimmed();
-                if (line.toLower().startsWith("content-length:")) {
-                    contentLength = line.mid(15).trimmed().toInt();
-                }
-            }
-            if (buffer.size() < headerEnd + 4 + contentLength) return;
-            const auto firstLine = lines.value(0).trimmed().split(' ');
-            if (firstLine.value(0) == "POST") {
-                paths.append(QString::fromUtf8(firstLine.value(1)));
-                bodies.append(buffer.mid(headerEnd + 4, contentLength));
-            } else if (firstLine.value(0) == "GET") {
-                getPaths.append(QString::fromUtf8(firstLine.value(1)));
-            }
-            m_buffers.remove(socket);
-            if (hold) {
-                held.append(socket);
-                return;
-            }
-            const QByteArray okBody = firstLine.value(1).startsWith("/2.0/")
-                ? QByteArrayLiteral(R"(<lfm status="ok"><scrobbles accepted="1" ignored="0"><scrobble><ignoredMessage code="0"/></scrobble></scrobbles></lfm>)")
-                : QByteArrayLiteral(R"({"status":"ok"})");
-            const QByteArray ct = firstLine.value(1).startsWith("/2.0/")
-                ? QByteArrayLiteral("application/xml") : QByteArrayLiteral("application/json");
-            socket->write("HTTP/1.1 200 OK\r\nContent-Type: " + ct
-                          + "\r\nContent-Length: " + QByteArray::number(okBody.size())
-                          + "\r\nConnection: close\r\n\r\n" + okBody);
-            socket->flush();
-            socket->disconnectFromHost();
-            socket->deleteLater();
-        });
-    }
-
 private:
-    QHash<QTcpSocket *, QByteArray> m_buffers;
+    muzaiten::test::NativeTestTcpServer m_server;
+    QHash<muzaiten::test::NativeTestSocket *, QByteArray> m_buffers;
 };
 
 } // namespace
@@ -465,7 +467,7 @@ void ListenBrainzMultiDestinationTest::inFlightListenBrainzDeduplicatesAcrossDis
     const QString destId = QStringLiteral("c144daa3-617d-497d-82c4-f22d915aa354");
 
     HoldingHttpServer server;
-    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    QVERIFY(server.listen(0));
     const QString apiRoot = QStringLiteral("http://127.0.0.1:%1/lb/1").arg(server.serverPort());
     const QString movedRoot = QStringLiteral("http://127.0.0.1:%1/lb-moved/1").arg(server.serverPort());
 
@@ -556,7 +558,7 @@ void ListenBrainzMultiDestinationTest::inFlightLastFmDeduplicatesAcrossDisconnec
     const QString destId = ListenHistoryStore::LastFm;
 
     HoldingHttpServer server;
-    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    QVERIFY(server.listen(0));
     const QUrl endpoint(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort()));
     const QUrl movedEndpoint(QStringLiteral("http://127.0.0.1:%1/2.0/moved").arg(server.serverPort()));
     const QByteArray okXml = QByteArrayLiteral(
@@ -670,7 +672,7 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedAcknowledgesOnceAcrossBoth
         QCOMPARE(writer.clearPending(dst), 2);
 
         HoldingHttpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        QVERIFY(server.listen(0));
         LastFmScrobbler worker;
         worker.setApiEndpoint(QUrl(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort())));
         worker.configure(true, true, QStringLiteral("key"), QStringLiteral("secret"), QStringLiteral("session"),
@@ -722,7 +724,7 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedAcknowledgesOnceAcrossBoth
         QCOMPARE(writer.clearPending(dst), 2);
 
         HoldingHttpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        QVERIFY(server.listen(0));
         const QString apiRoot = ListenBrainzUrl::normalizeBase(
             QStringLiteral("http://127.0.0.1:%1/lb").arg(server.serverPort())).apiRoot;
         ListenBrainzScrobbler worker;
@@ -794,7 +796,7 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
         }
 
         HoldingHttpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        QVERIFY(server.listen(0));
         LastFmScrobbler worker;
         worker.setApiEndpoint(QUrl(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort())));
         QSignalSpy failed(&worker, &LastFmScrobbler::submissionFailed);
@@ -851,7 +853,7 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
         }
 
         HoldingHttpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        QVERIFY(server.listen(0));
         const QString apiRoot = ListenBrainzUrl::normalizeBase(
             QStringLiteral("http://127.0.0.1:%1/lb").arg(server.serverPort())).apiRoot;
         ListenBrainzScrobbler worker;
@@ -926,7 +928,7 @@ void ListenBrainzMultiDestinationTest::credentialPendingAndRetryPreserveInFlight
         QVERIFY(store.recordListen(makeTrack(QStringLiteral("LfmBusy")), 1000, {dst}) > 0);
 
         HoldingHttpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        QVERIFY(server.listen(0));
         LastFmScrobbler worker;
         worker.setApiEndpoint(QUrl(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort())));
 
@@ -987,7 +989,7 @@ void ListenBrainzMultiDestinationTest::credentialPendingAndRetryPreserveInFlight
         QVERIFY(store.recordListen(makeTrack(QStringLiteral("LbBusy")), 1000, {dst}) > 0);
 
         HoldingHttpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        QVERIFY(server.listen(0));
         const QString apiRoot = ListenBrainzUrl::normalizeBase(
             QStringLiteral("http://127.0.0.1:%1/lb").arg(server.serverPort())).apiRoot;
         ListenBrainzScrobbler worker;
@@ -1036,7 +1038,7 @@ void ListenBrainzMultiDestinationTest::clearPendingWhilePostInFlightDoesNotStall
         const QString dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
 
         HoldingHttpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        QVERIFY(server.listen(0));
         const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
 
         LastFmScrobbler fm;
@@ -1097,7 +1099,7 @@ void ListenBrainzMultiDestinationTest::clearPendingWhilePostInFlightDoesNotStall
         QVERIFY(store.bindBridgedDeliveries(ledgerFile.path()));
 
         HoldingHttpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        QVERIFY(server.listen(0));
         const QString apiRoot = ListenBrainzUrl::normalizeBase(
             QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort())).apiRoot;
         ListenBrainzScrobbler lb;
@@ -1165,7 +1167,7 @@ void ListenBrainzMultiDestinationTest::bridgedRaiseIgnoreTriggerRetainsHttp200Wi
             "BEGIN SELECT RAISE(IGNORE); END")));
 
         HoldingHttpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        QVERIFY(server.listen(0));
         const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
 
         LastFmScrobbler fm;
@@ -1233,7 +1235,7 @@ void ListenBrainzMultiDestinationTest::confirmedOfflineDisconnectRetiresInFlight
             QVERIFY(store.recordListen(makeTrack(QStringLiteral("LbOfflineDisconnect")), 1001, {dst}) > 0);
 
             HoldingHttpServer server;
-            QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+            QVERIFY(server.listen(0));
             const QString apiRoot = ListenBrainzUrl::normalizeBase(
                 QStringLiteral("http://127.0.0.1:%1/lb").arg(server.serverPort())).apiRoot;
 
@@ -1297,7 +1299,7 @@ void ListenBrainzMultiDestinationTest::confirmedOfflineDisconnectRetiresInFlight
             QVERIFY(store.recordListen(makeTrack(QStringLiteral("FmOfflineDisconnect")), 1001, {dst}) > 0);
 
             HoldingHttpServer server;
-            QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+            QVERIFY(server.listen(0));
 
             LastFmScrobbler worker;
             worker.setApiEndpoint(QUrl(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort())));
@@ -1407,7 +1409,7 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedReplayRaiseIgnorePreserves
         QCOMPARE(writer.clearPending(dst), 2);
 
         HoldingHttpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        QVERIFY(server.listen(0));
         const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
 
         LastFmScrobbler fm;
@@ -1526,7 +1528,7 @@ void ListenBrainzMultiDestinationTest::mixedBatchRetainsExactDeliveredCountAcros
             "BEGIN SELECT RAISE(IGNORE); END")));
 
         HoldingHttpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        QVERIFY(server.listen(0));
         const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
 
         LastFmScrobbler fm;
@@ -1601,7 +1603,7 @@ void ListenBrainzMultiDestinationTest::singleDestinationDisableAndReenableDoesNo
                 QVERIFY(store.recordListen(makeTrack(QStringLiteral("ToggleSingle")), 1700000901, {dst}) > 0);
 
                 HoldingHttpServer server;
-                QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+                QVERIFY(server.listen(0));
                 const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
                 const QString apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
 
@@ -1736,7 +1738,7 @@ void ListenBrainzMultiDestinationTest::lastFmTracksAcceptedAndIgnoredDisposition
         }
 
         HoldingHttpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        QVERIFY(server.listen(0));
         LastFmScrobbler fm;
         QSignalSpy fmFail(&fm, &LastFmScrobbler::submissionFailed);
         QSignalSpy fmAck(&fm, &LastFmScrobbler::backlogProcessed);
@@ -1808,7 +1810,7 @@ void ListenBrainzMultiDestinationTest::permitRevokedAfterSkipSettlementPreventsP
         }
 
         HoldingHttpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        QVERIFY(server.listen(0));
         const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
         const QString apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
 
@@ -1937,7 +1939,7 @@ void ListenBrainzMultiDestinationTest::restartingWhileOfflineSettlesPersistedHtt
             }
 
             HoldingHttpServer server;
-            QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+            QVERIFY(server.listen(0));
             const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
             const QString apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
             const QString ackKey = QStringLiteral("pending-ack/") + dst;
@@ -2143,8 +2145,8 @@ void ListenBrainzMultiDestinationTest::oldFormatSparseMarkOwedDoesNotBlockUnrela
     HoldingHttpServer lbServer;
     HoldingHttpServer fmServer;
     lbServer.hold = false;
-    QVERIFY(lbServer.listen(QHostAddress::LocalHost, 0));
-    QVERIFY(fmServer.listen(QHostAddress::LocalHost, 0));
+    QVERIFY(lbServer.listen(0));
+    QVERIFY(fmServer.listen(0));
 
     LastFmScrobbler fm;
     fm.setApiEndpoint(QUrl(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(fmServer.serverPort())));
@@ -2234,7 +2236,7 @@ void ListenBrainzMultiDestinationTest::clearPendingWhileOfflineFencesHeldReplyAn
             }
 
             HoldingHttpServer server;
-            QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+            QVERIFY(server.listen(0));
             const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
             const QString apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
 
@@ -2382,7 +2384,7 @@ void ListenBrainzMultiDestinationTest::transientReceiptWriteFailureRetriesThroug
             }
 
             HoldingHttpServer server;
-            QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+            QVERIFY(server.listen(0));
             const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
             const QString apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
 
@@ -2513,7 +2515,7 @@ void ListenBrainzMultiDestinationTest::linearizedPermitRevocationAtDispatchBound
     //    at the HTTP GET dispatch boundary.
     {
         HoldingHttpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        QVERIFY(server.listen(0));
         const QString apiRoot = ListenBrainzUrl::normalizeBase(
             QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort())).apiRoot;
 
@@ -2600,7 +2602,7 @@ void ListenBrainzMultiDestinationTest::bridgedEpochDriftDoesNotRepostFreshNative
             }
 
             HoldingHttpServer server;
-            QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+            QVERIFY(server.listen(0));
             const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
             const QString apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
 
@@ -2677,7 +2679,7 @@ void ListenBrainzMultiDestinationTest::coherentBacklogReadNeverSendsFreshObligat
         }
 
         HoldingHttpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        QVERIFY(server.listen(0));
         const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
         const QString apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
 
@@ -2751,7 +2753,7 @@ void ListenBrainzMultiDestinationTest::listenBrainzSubmissionClientVersionUsesSc
     QVERIFY(store.recordListen(makeTrack(QStringLiteral("SchemaVersionCheck")), 1700001801, {dst}) > 0);
 
     HoldingHttpServer server;
-    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    QVERIFY(server.listen(0));
     const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
     const QString apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
 

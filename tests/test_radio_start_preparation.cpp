@@ -22,7 +22,7 @@
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QLocalSocket>
+#include "NativeTestSockets.h"
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QRandomGenerator>
@@ -692,9 +692,9 @@ private slots:
         // synchronous socket liveness check blocks late queue replacement.
         {
             gate.reset();
-            QLocalSocket socket;
+            muzaiten::test::NativeTestSocket socket;
             socket.connectToServer(serverPath);
-            QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+            QVERIFY(QTest::qWaitFor([&] { return socket.isConnected(); }, 2000));
             const QJsonObject req{
                 {QStringLiteral("command"), QStringLiteral("start-mix")},
                 {QStringLiteral("args"), QJsonObject{{QStringLiteral("mode"), QStringLiteral("rediscovery")}}},
@@ -721,9 +721,9 @@ private slots:
         // definitive timeout error and late completion leaves the queue intact.
         {
             gate.reset();
-            QLocalSocket socket;
+            muzaiten::test::NativeTestSocket socket;
             socket.connectToServer(serverPath);
-            QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+            QVERIFY(QTest::qWaitFor([&] { return socket.isConnected(); }, 2000));
             const QJsonObject req{
                 {QStringLiteral("command"), QStringLiteral("start-artist-radio")},
                 {QStringLiteral("args"), QJsonObject{
@@ -766,9 +766,9 @@ private slots:
             core.m_radioPreparationFinishedHook = []() {
                 QThread::msleep(220);
             };
-            QLocalSocket socket;
+            muzaiten::test::NativeTestSocket socket;
             socket.connectToServer(serverPath);
-            QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+            QVERIFY(QTest::qWaitFor([&] { return socket.isConnected(); }, 2000));
             const QJsonObject req{
                 {QStringLiteral("command"), QStringLiteral("start-artist-radio")},
                 {QStringLiteral("args"), QJsonObject{
@@ -812,9 +812,9 @@ private slots:
                 QJsonValue(9999999),
             };
             for (const QJsonValue &bad : badTimeouts) {
-                QLocalSocket socket;
+                muzaiten::test::NativeTestSocket socket;
                 socket.connectToServer(serverPath);
-                QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+                QVERIFY(QTest::qWaitFor([&] { return socket.isConnected(); }, 2000));
                 const QJsonObject req{
                     {QStringLiteral("command"), QStringLiteral("start-artist-radio")},
                     {QStringLiteral("args"), QJsonObject{
@@ -844,9 +844,9 @@ private slots:
         {
             gate.reset();
             core.m_radioPreparationWorkerHook = [&gate]() { gate.enter(); };
-            QLocalSocket socket;
+            muzaiten::test::NativeTestSocket socket;
             socket.connectToServer(serverPath);
-            QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+            QVERIFY(QTest::qWaitFor([&] { return socket.isConnected(); }, 2000));
             const QJsonObject req{
                 {QStringLiteral("command"), QStringLiteral("start-artist-radio")},
                 {QStringLiteral("args"), QJsonObject{
@@ -889,9 +889,9 @@ private slots:
             core.m_radioPreparationBeforeCommitHook = []() {
                 QThread::msleep(220);
             };
-            QLocalSocket socket;
+            muzaiten::test::NativeTestSocket socket;
             socket.connectToServer(serverPath);
-            QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+            QVERIFY(QTest::qWaitFor([&] { return socket.isConnected(); }, 2000));
             const QJsonObject req{
                 {QStringLiteral("command"), QStringLiteral("start-artist-radio")},
                 {QStringLiteral("args"), QJsonObject{
@@ -940,9 +940,9 @@ private slots:
                 Qt::DirectConnection);
             const auto cleanupConn = qScopeGuard([&] { QObject::disconnect(stallConn); });
 
-            QLocalSocket socket;
+            muzaiten::test::NativeTestSocket socket;
             socket.connectToServer(serverPath);
-            QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+            QVERIFY(QTest::qWaitFor([&] { return socket.isConnected(); }, 2000));
             const QJsonObject req{
                 {QStringLiteral("command"), QStringLiteral("start-artist-radio")},
                 {QStringLiteral("args"), QJsonObject{

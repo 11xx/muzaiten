@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mpd/MpdTrack.h"
+#include "native/Sockets.h"
 
 #include <QString>
 #include <QVector>
@@ -8,8 +9,6 @@
 #include <atomic>
 #include <functional>
 #include <optional>
-
-class QTcpSocket;
 
 class MpdClient final {
 public:
@@ -21,7 +20,11 @@ public:
     // Optional cancellation flag (owned by the caller). When set true, the
     // blocking connect/read waits return promptly instead of running to their
     // full timeout. The pointed-to flag may live on another thread.
-    void setCancelFlag(const std::atomic_bool *cancel) { m_cancelFlag = cancel; }
+    void setCancelFlag(const std::atomic_bool *cancel)
+    {
+        m_cancelFlag = cancel;
+        m_socket.setCancelFlag(cancel);
+    }
 
     bool connectToServer(const QString &host, quint16 port, int timeoutMs, QString *error);
     bool authenticate(const QString &password, int timeoutMs, QString *error);
@@ -32,10 +35,8 @@ public:
 private:
     std::optional<QByteArray> readLine(int timeoutMs, QString *error);
     bool isCancelled() const { return m_cancelFlag != nullptr && m_cancelFlag->load(); }
-    bool waitForConnectedInterruptible(int timeoutMs);
-    bool waitForReadableInterruptible(int timeoutMs);
 
-    QTcpSocket *m_socket = nullptr;
+    muzaiten::native::TcpClientSocket m_socket;
     QStringList m_sentCommands;
     const std::atomic_bool *m_cancelFlag = nullptr;
 };

@@ -1,17 +1,24 @@
 #include "ipc/RuntimeIpcClient.h"
 
 #include "ipc/IpcSocket.h"
+#include "native/Sockets.h"
 
+#include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
-#include <QLocalSocket>
 #include <QMetaObject>
 #include <QPointer>
+#include <QSocketNotifier>
 #include <QUuid>
 
 #include <algorithm>
+#include <cerrno>
+#include <cstring>
 #include <utility>
+
+#include <sys/socket.h>
+#include <unistd.h>
 
 RuntimeIpcClient::RuntimeIpcClient(QObject *parent)
     : RuntimeIpcClient(Options{}, parent)
@@ -28,15 +35,32 @@ RuntimeIpcClient::RuntimeIpcClient(Options options, QObject *parent)
 RuntimeIpcClient::~RuntimeIpcClient()
 {
     ++m_connectionEpoch;
-    if (m_socket != nullptr) {
-        m_socket->disconnect(this);
-        m_socket->abort();
-        delete m_socket;
-        m_socket = nullptr;
-    }
+    closeNativeSocket();
     m_inFlight.clear();
     m_queued.clear();
     m_readBuffer.clear();
+    m_writeBuffer.clear();
+    m_writeOffset = 0;
+}
+
+void RuntimeIpcClient::closeNativeSocket() noexcept
+{
+    m_connecting = false;
+    m_connected = false;
+    if (m_readNotifier != nullptr) {
+        m_readNotifier->setEnabled(false);
+        delete m_readNotifier;
+        m_readNotifier = nullptr;
+    }
+    if (m_writeNotifier != nullptr) {
+        m_writeNotifier->setEnabled(false);
+        delete m_writeNotifier;
+        m_writeNotifier = nullptr;
+    }
+    if (m_fd >= 0) {
+        ::close(m_fd);
+        m_fd = -1;
+    }
 }
 
 void RuntimeIpcClient::ensurePersistentIdentity()
@@ -110,7 +134,7 @@ void RuntimeIpcClient::setRebaseSlice(int offset, int limit, bool aroundCurrent)
 
 bool RuntimeIpcClient::isConnected() const
 {
-    return m_socket != nullptr && m_socket->state() == QLocalSocket::ConnectedState;
+    return m_fd >= 0 && m_connected;
 }
 
 QString RuntimeIpcClient::clientId() const
@@ -176,19 +200,14 @@ void RuntimeIpcClient::failCommands(QQueue<PendingCommand> &queue, const QString
 
 void RuntimeIpcClient::teardownSocket(const QString &failCode, const QString &failMessage, bool emitDisconnectedSignal)
 {
-    const bool wasActive = m_state != State::Disconnected || m_socket != nullptr;
+    const bool wasActive = m_state != State::Disconnected || m_fd >= 0;
     ++m_connectionEpoch;
 
-    if (m_socket != nullptr) {
-        QLocalSocket *oldSocket = std::exchange(m_socket, nullptr);
-        oldSocket->disconnect(this);
-        if (oldSocket->state() != QLocalSocket::UnconnectedState) {
-            oldSocket->abort();
-        }
-        oldSocket->deleteLater();
-    }
+    closeNativeSocket();
 
     m_readBuffer.clear();
+    m_writeBuffer.clear();
+    m_writeOffset = 0;
     m_subscribed = false;
     m_rebaseInFlight = false;
     m_rebasePendingAgain = false;
@@ -219,11 +238,28 @@ void RuntimeIpcClient::connectToRuntime(const QString &stateDir)
     connectToSocket(IpcSocket::serverPath(stateDir));
 }
 
+void RuntimeIpcClient::attachConnectedNotifiers(quint64 epoch)
+{
+    if (m_readNotifier == nullptr) {
+        m_readNotifier = new QSocketNotifier(m_fd, QSocketNotifier::Read, this);
+        connect(m_readNotifier, &QSocketNotifier::activated, this, [this, epoch]() {
+            onSocketReadyRead(epoch);
+        });
+    }
+    if (m_writeNotifier == nullptr) {
+        m_writeNotifier = new QSocketNotifier(m_fd, QSocketNotifier::Write, this);
+        connect(m_writeNotifier, &QSocketNotifier::activated, this, [this, epoch]() {
+            onSocketWriteReady(epoch);
+        });
+    }
+    m_writeNotifier->setEnabled(m_writeOffset < m_writeBuffer.size());
+}
+
 void RuntimeIpcClient::connectToSocket(const QString &socketPath)
 {
     ensurePersistentIdentity();
     const QString trimmedPath = socketPath.trimmed();
-    if (m_socket != nullptr || m_state != State::Disconnected) {
+    if (m_fd >= 0 || m_state != State::Disconnected) {
         teardownSocket(QStringLiteral("reconnecting"),
                        QStringLiteral("IPC connection replaced by a new connection attempt"),
                        /*emitDisconnectedSignal=*/false);
@@ -237,23 +273,34 @@ void RuntimeIpcClient::connectToSocket(const QString &socketPath)
     }
 
     const quint64 epoch = ++m_connectionEpoch;
-    m_socket = new QLocalSocket(this);
-    connect(m_socket, &QLocalSocket::connected, this, [this, epoch]() {
-        onSocketConnected(epoch);
-    });
-    connect(m_socket, &QLocalSocket::readyRead, this, [this, epoch]() {
-        onSocketReadyRead(epoch);
-    });
-    connect(m_socket, &QLocalSocket::disconnected, this, [this, epoch]() {
-        onSocketDisconnected(epoch);
-    });
-    connect(m_socket, &QLocalSocket::errorOccurred, this, [this, epoch](QLocalSocket::LocalSocketError err) {
-        const QString errText = m_socket != nullptr ? m_socket->errorString() : QStringLiteral("IPC socket error");
-        onSocketError(epoch, static_cast<int>(err), errText);
-    });
-
     setState(State::Connecting);
-    m_socket->connectToServer(m_socketPath);
+
+    const QByteArray encoded = QFile::encodeName(m_socketPath);
+    auto res = muzaiten::native::connectUnixNonBlocking(
+        std::string_view(encoded.constData(), static_cast<size_t>(encoded.size())));
+    if (res.fd < 0) {
+        const QString errText = !res.errorString.empty()
+            ? QString::fromStdString(res.errorString)
+            : QStringLiteral("IPC socket error");
+        onSocketError(epoch, /*isPeerClosed=*/false, errText);
+        return;
+    }
+
+    m_fd = res.fd;
+    if (res.inProgress) {
+        m_connecting = true;
+        m_connected = false;
+        m_writeNotifier = new QSocketNotifier(m_fd, QSocketNotifier::Write, this);
+        connect(m_writeNotifier, &QSocketNotifier::activated, this, [this, epoch]() {
+            onSocketWriteReady(epoch);
+        });
+        return;
+    }
+
+    m_connecting = false;
+    m_connected = true;
+    attachConnectedNotifiers(epoch);
+    onSocketConnected(epoch);
 }
 
 bool RuntimeIpcClient::reconnect()
@@ -273,10 +320,49 @@ void RuntimeIpcClient::disconnectFromRuntime()
                    /*emitDisconnectedSignal=*/true);
 }
 
+bool RuntimeIpcClient::flushWriteBuffer()
+{
+    if (!isConnected()) {
+        return false;
+    }
+    while (m_writeOffset < m_writeBuffer.size()) {
+        const qsizetype remaining = m_writeBuffer.size() - m_writeOffset;
+        const ssize_t n = ::send(m_fd, m_writeBuffer.constData() + m_writeOffset,
+                                 static_cast<size_t>(remaining), MSG_NOSIGNAL);
+        if (n > 0) {
+            m_writeOffset += static_cast<qsizetype>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            break;
+        }
+        return false;
+    }
+    if (m_writeOffset >= m_writeBuffer.size()) {
+        m_writeBuffer.clear();
+        m_writeOffset = 0;
+        if (m_writeNotifier != nullptr) {
+            m_writeNotifier->setEnabled(false);
+        }
+    } else {
+        if (m_writeOffset >= 64 * 1024) {
+            m_writeBuffer.remove(0, m_writeOffset);
+            m_writeOffset = 0;
+        }
+        if (m_writeNotifier != nullptr) {
+            m_writeNotifier->setEnabled(true);
+        }
+    }
+    return true;
+}
+
 bool RuntimeIpcClient::writeCommandImmediate(const QString &command, const QJsonObject &args,
                                              ReplyCallback callback, bool internal)
 {
-    if (m_socket == nullptr || m_socket->state() != QLocalSocket::ConnectedState) {
+    if (!isConnected()) {
         if (callback) {
             QMetaObject::invokeMethod(this, [cb = std::move(callback)]() {
                 cb(errorReply(QStringLiteral("not-connected"),
@@ -296,18 +382,20 @@ bool RuntimeIpcClient::writeCommandImmediate(const QString &command, const QJson
 
     const QByteArray frame = QJsonDocument(envelope).toJson(QJsonDocument::Compact) + '\n';
     m_inFlight.enqueue(PendingCommand{command, args, std::move(callback), internal});
-    const qint64 written = m_socket->write(frame);
-    if (written < 0) {
+    const qsizetype priorSize = m_writeBuffer.size();
+    m_writeBuffer.append(frame);
+    if (!flushWriteBuffer()) {
+        const int err = errno;
+        m_writeBuffer.truncate(priorSize);
         PendingCommand failed = m_inFlight.takeLast();
-        const QString err = m_socket->errorString();
+        const QString errText = QString::fromLocal8Bit(std::strerror(err));
         if (failed.callback) {
-            QMetaObject::invokeMethod(this, [cb = std::move(failed.callback), err]() {
-                cb(errorReply(QStringLiteral("write-failed"), err));
+            QMetaObject::invokeMethod(this, [cb = std::move(failed.callback), errText]() {
+                cb(errorReply(QStringLiteral("write-failed"), errText));
             }, Qt::QueuedConnection);
         }
         return false;
     }
-    m_socket->flush();
     return true;
 }
 
@@ -456,6 +544,37 @@ void RuntimeIpcClient::onSocketConnected(quint64 epoch)
     beginHandshake();
 }
 
+void RuntimeIpcClient::onSocketWriteReady(quint64 epoch)
+{
+    if (epoch != m_connectionEpoch || m_fd < 0) {
+        return;
+    }
+    if (m_connecting) {
+        auto [soErr, soMsg] = muzaiten::native::finishNonBlockingConnect(m_fd);
+        m_connecting = false;
+        if (soErr != muzaiten::native::SocketError::None) {
+            const QString errText = !soMsg.empty()
+                ? QString::fromStdString(soMsg)
+                : QStringLiteral("IPC socket connect error");
+            onSocketError(epoch, /*isPeerClosed=*/false, errText);
+            return;
+        }
+        m_connected = true;
+        attachConnectedNotifiers(epoch);
+        onSocketConnected(epoch);
+        return;
+    }
+
+    if (!flushWriteBuffer()) {
+        const int err = errno;
+        if (err == EPIPE || err == ECONNRESET) {
+            onSocketDisconnected(epoch);
+        } else {
+            onSocketError(epoch, /*isPeerClosed=*/false, QString::fromLocal8Bit(std::strerror(err)));
+        }
+    }
+}
+
 void RuntimeIpcClient::beginHandshake()
 {
     ensurePersistentIdentity();
@@ -557,10 +676,32 @@ void RuntimeIpcClient::finishReadyTransition()
 
 void RuntimeIpcClient::onSocketReadyRead(quint64 epoch)
 {
-    if (epoch != m_connectionEpoch || m_socket == nullptr) {
+    if (epoch != m_connectionEpoch || m_fd < 0) {
         return;
     }
-    m_readBuffer += m_socket->readAll();
+
+    bool peerClosed = false;
+    int readErr = 0;
+    char chunk[16384];
+    for (;;) {
+        const ssize_t n = ::recv(m_fd, chunk, sizeof(chunk), 0);
+        if (n > 0) {
+            m_readBuffer.append(chunk, static_cast<qsizetype>(n));
+            continue;
+        }
+        if (n == 0) {
+            peerClosed = true;
+            break;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;
+        }
+        readErr = errno;
+        break;
+    }
 
     QPointer<RuntimeIpcClient> guard(this);
     qsizetype newline = -1;
@@ -598,6 +739,20 @@ void RuntimeIpcClient::onSocketReadyRead(quint64 epoch)
             emit protocolError(msg);
             emit disconnected();
         }
+        return;
+    }
+
+    if (!guard.isNull() && epoch == m_connectionEpoch) {
+        if (peerClosed) {
+            onSocketDisconnected(epoch);
+        } else if (readErr != 0) {
+            const bool isPeerClosed = (readErr == ECONNRESET || readErr == EPIPE);
+            if (isPeerClosed) {
+                onSocketDisconnected(epoch);
+            } else {
+                onSocketError(epoch, /*isPeerClosed=*/false, QString::fromLocal8Bit(std::strerror(readErr)));
+            }
+        }
     }
 }
 
@@ -611,13 +766,12 @@ void RuntimeIpcClient::onSocketDisconnected(quint64 epoch)
                    /*emitDisconnectedSignal=*/true);
 }
 
-void RuntimeIpcClient::onSocketError(quint64 epoch, int socketError, const QString &errorString)
+void RuntimeIpcClient::onSocketError(quint64 epoch, bool isPeerClosed, const QString &errorString)
 {
     if (epoch != m_connectionEpoch) {
         return;
     }
-    if (socketError == static_cast<int>(QLocalSocket::PeerClosedError)) {
-        // PeerClosedError is followed by QLocalSocket::disconnected.
+    if (isPeerClosed) {
         return;
     }
     QPointer<RuntimeIpcClient> guard(this);
@@ -625,7 +779,7 @@ void RuntimeIpcClient::onSocketError(quint64 epoch, int socketError, const QStri
     if (guard.isNull() || epoch != m_connectionEpoch) {
         return;
     }
-    if (m_socket == nullptr || m_socket->state() != QLocalSocket::ConnectedState) {
+    if (!isConnected()) {
         teardownSocket(QStringLiteral("transport-error"), errorString, /*emitDisconnectedSignal=*/true);
     }
 }

@@ -22,7 +22,7 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QLocalSocket>
+#include "../NativeTestSockets.h"
 #include <QScopeGuard>
 #include <QUuid>
 #include <algorithm>
@@ -62,7 +62,7 @@ private:
 
 QJsonObject request(const AppPaths::Profile &profile, const QString &command, const QJsonObject &args = {})
 {
-    QLocalSocket socket;
+    muzaiten::test::NativeTestSocket socket;
     socket.connectToServer(IpcSocket::serverPath(AppPaths::stateDir(profile, false)));
     if (!socket.waitForConnected(1000)) return {};
     socket.write(QJsonDocument(QJsonObject{{u"command"_s, command}, {u"args"_s, args}}).toJson(QJsonDocument::Compact) + '\n');

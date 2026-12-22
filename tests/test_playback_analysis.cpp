@@ -7,8 +7,7 @@
 #include <QFile>
 #include <QScopeGuard>
 #include <QSignalSpy>
-#include <QTcpServer>
-#include <QTcpSocket>
+#include "NativeTestSockets.h"
 #include <QTemporaryDir>
 #include <QtTest/QtTest>
 
@@ -241,11 +240,11 @@ private slots:
     {
         QFETCH(bool, host);
         const auto data = wav({1000, 1000, 1000}, 16000);
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
-        connect(&server, &QTcpServer::newConnection, this, [&] {
+        muzaiten::test::NativeTestTcpServer server;
+        QVERIFY(server.listen());
+        server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+            socket->onReadyRead([&, socket] {
                 if (!socket->peek(socket->bytesAvailable()).contains("\r\n\r\n")) return;
                 socket->readAll();
                 socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "

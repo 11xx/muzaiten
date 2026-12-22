@@ -1,9 +1,5 @@
 #include "mpd/MpdClient.h"
 
-#include <QElapsedTimer>
-#include <QTcpSocket>
-
-#include <algorithm>
 #include <utility>
 
 namespace {
@@ -54,16 +50,9 @@ void applyField(MpdTrack *track, const QString &key, const QString &value)
 
 } // namespace
 
-MpdClient::MpdClient()
-    : m_socket(new QTcpSocket)
-{
-    m_socket->setReadBufferSize(1024 * 1024);
-}
+MpdClient::MpdClient() = default;
 
-MpdClient::~MpdClient()
-{
-    delete m_socket;
-}
+MpdClient::~MpdClient() = default;
 
 bool MpdClient::isReadOnlyCommand(const QString &command)
 {
@@ -78,50 +67,13 @@ bool MpdClient::isReadOnlyCommand(const QString &command)
     return allowed.contains(command.toLower());
 }
 
-bool MpdClient::waitForConnectedInterruptible(int timeoutMs)
-{
-    QElapsedTimer timer;
-    timer.start();
-    while (!isCancelled()) {
-        const int remaining = timeoutMs - static_cast<int>(timer.elapsed());
-        if (remaining <= 0) {
-            return false;
-        }
-        if (m_socket->waitForConnected(std::min(remaining, 100))) {
-            return true;
-        }
-        if (m_socket->state() == QAbstractSocket::UnconnectedState) {
-            return false; // connection failed outright (not just still pending)
-        }
-    }
-    return false;
-}
-
-bool MpdClient::waitForReadableInterruptible(int timeoutMs)
-{
-    QElapsedTimer timer;
-    timer.start();
-    while (!isCancelled()) {
-        const int remaining = timeoutMs - static_cast<int>(timer.elapsed());
-        if (remaining <= 0) {
-            return false;
-        }
-        if (m_socket->waitForReadyRead(std::min(remaining, 100))) {
-            return true;
-        }
-        if (m_socket->state() != QAbstractSocket::ConnectedState) {
-            return false; // peer closed or socket error
-        }
-    }
-    return false;
-}
-
 bool MpdClient::connectToServer(const QString &host, quint16 port, int timeoutMs, QString *error)
 {
-    m_socket->connectToHost(host, port);
-    if (!waitForConnectedInterruptible(timeoutMs)) {
+    const QByteArray hostUtf8 = host.toUtf8();
+    if (!m_socket.connect(std::string_view(hostUtf8.constData(), static_cast<size_t>(hostUtf8.size())),
+                          port, timeoutMs)) {
         if (error != nullptr) {
-            *error = m_socket->errorString();
+            *error = QString::fromStdString(m_socket.lastErrorString());
         }
         return false;
     }
@@ -152,7 +104,9 @@ bool MpdClient::authenticate(const QString &password, int timeoutMs, QString *er
     escaped.replace("\\", "\\\\").replace("\"", "\\\"");
     const auto request = "password \"" + escaped + "\"\n";
     m_sentCommands.push_back(QStringLiteral("password"));
-    if (m_socket->write(request) != request.size() || !m_socket->waitForBytesWritten(timeoutMs)) return fail();
+    if (!m_socket.writeAll(std::string_view(request.constData(), static_cast<size_t>(request.size())), timeoutMs)) {
+        return fail();
+    }
     const auto response = readLine(timeoutMs, nullptr);
     return response && *response == "OK" ? true : fail();
 }
@@ -171,8 +125,8 @@ QVector<MpdTrack> MpdClient::listAllInfo(QString *error)
 bool MpdClient::streamListAllInfo(const std::function<bool(MpdTrack)> &receive, QString *error)
 {
     m_sentCommands.push_back(QStringLiteral("listallinfo"));
-    if (m_socket->write("listallinfo\n") < 0 || !m_socket->waitForBytesWritten(3000)) {
-        if (error) *error = m_socket->errorString();
+    if (!m_socket.writeAll("listallinfo\n", 3000)) {
+        if (error) *error = QString::fromStdString(m_socket.lastErrorString());
         return false;
     }
 
@@ -205,26 +159,19 @@ QStringList MpdClient::sentCommands() const
 
 std::optional<QByteArray> MpdClient::readLine(int timeoutMs, QString *error)
 {
-    constexpr qint64 maxLine = 128 * 1024;
-    while (!isCancelled()) {
-        if (m_socket->canReadLine()) {
-            auto line = m_socket->readLine(maxLine + 1);
-            if (line.endsWith('\n')) {
-                line.chop(1);
-                if (line.endsWith('\r')) line.chop(1);
-                return line;
-            }
-            break;
-        }
-        if (m_socket->bytesAvailable() >= maxLine) break;
-        if (!waitForReadableInterruptible(timeoutMs)) {
-            if (error) *error = m_socket->errorString();
-            return {};
-        }
+    constexpr size_t maxLine = 128 * 1024;
+    const auto line = m_socket.readLine(maxLine, timeoutMs);
+    if (line.has_value()) {
+        return QByteArray(line->data(), static_cast<qsizetype>(line->size()));
     }
-    if (error) {
-        *error = isCancelled() ? QStringLiteral("MPD import cancelled")
-                               : QStringLiteral("MPD response line exceeds the size limit");
+    if (error != nullptr) {
+        if (m_socket.lastError() == muzaiten::native::SocketError::Cancelled || isCancelled()) {
+            *error = QStringLiteral("MPD import cancelled");
+        } else if (m_socket.lastError() == muzaiten::native::SocketError::LineTooLong) {
+            *error = QStringLiteral("MPD response line exceeds the size limit");
+        } else {
+            *error = QString::fromStdString(m_socket.lastErrorString());
+        }
     }
     return {};
 }

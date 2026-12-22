@@ -1,16 +1,19 @@
 #include "extensions/ExtensionAuth.h"
 #include "extensions/ExtensionSecrets.h"
+#include "native/Sockets.h"
 #include <sodium.h>
 
-#include <QHostAddress>
 #include <QJsonArray>
-#include <QNetworkProxy>
-#include <algorithm>
 #include <QRegularExpression>
-#include <QTcpServer>
-#include <QTcpSocket>
+#include <QSocketNotifier>
 #include <QUuid>
 #include <QUrlQuery>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <sys/socket.h>
+#include <unistd.h>
 
 using namespace ExtensionSignIn;
 
@@ -109,39 +112,38 @@ public:
     Callback(QString path, QDeadlineTimer expiry, std::function<bool(QString, QJsonObject)> terminal)
         : m_path(path.toLatin1()), m_state(token()), m_expiry(expiry), m_terminal(std::move(terminal))
     {
-        m_server.setProxy(QNetworkProxy::NoProxy);
-        m_server.setMaxPendingConnections(4);
-        connect(&m_server, &QTcpServer::newConnection, this, [this] {
-            while (auto *socket = m_server.nextPendingConnection()) {
-                if (m_sockets.size() >= 4) { socket->abort(); socket->deleteLater(); continue; }
-                m_sockets.insert(socket);
-                socket->setReadBufferSize(maxHttpBytes);
-                connect(socket, &QTcpSocket::disconnected, this, [this, socket] {
-                    m_sockets.remove(socket);
-                    socket->deleteLater();
-                });
-                connect(socket, &QTcpSocket::readyRead, this, [this, socket] { read(socket); });
-                QTimer::singleShot(5000, socket, [socket] { socket->abort(); });
-                if (socket->bytesAvailable()) read(socket);
-            }
-        });
     }
 
     ~Callback() override { stop(); }
 
-    bool listen() { return m_server.listen(QHostAddress::LocalHost, 0); }
+    bool listen()
+    {
+        if (!m_server.listen(/*port=*/0, /*backlog=*/4)) {
+            return false;
+        }
+        m_acceptNotifier = new QSocketNotifier(m_server.fd(), QSocketNotifier::Read, this);
+        connect(m_acceptNotifier, &QSocketNotifier::activated, this, &Callback::acceptPending);
+        return true;
+    }
 
     void describe(QJsonObject &reply) const
     {
         reply.insert(QStringLiteral("redirect_uri"),
-            QStringLiteral("http://127.0.0.1:%1%2").arg(m_server.serverPort()).arg(QString::fromLatin1(m_path)));
+            QStringLiteral("http://127.0.0.1:%1%2").arg(m_server.port()).arg(QString::fromLatin1(m_path)));
         reply.insert(QStringLiteral("state"), m_state);
     }
 
     void stop()
     {
+        if (m_acceptNotifier != nullptr) {
+            m_acceptNotifier->setEnabled(false);
+            delete m_acceptNotifier;
+            m_acceptNotifier = nullptr;
+        }
         m_server.close();
-        for (auto *socket : std::exchange(m_sockets, {})) socket->abort();
+        for (auto *conn : std::exchange(m_conns, {})) {
+            closeConn(conn);
+        }
     }
 
     void arm() { m_armed = true; }
@@ -149,38 +151,160 @@ public:
     bool armed() const { return m_armed || (m_launch && m_launch->claimed()); }
 
 private:
-    void reply(QTcpSocket *socket, bool accepted)
-    {
-        socket->disconnect(this);
-        m_sockets.remove(socket);
-        connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-        socket->write(accepted ? "HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
-                               : "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
-        socket->flush();
-        socket->disconnectFromHost();
-    }
+    struct Conn final : public QObject {
+        int fd = -1;
+        QSocketNotifier *readNotifier = nullptr;
+        QByteArray buffer;
 
-    void read(QTcpSocket *socket)
+        Conn(int socketFd, QObject *parent)
+            : QObject(parent)
+            , fd(socketFd)
+            , readNotifier(new QSocketNotifier(socketFd, QSocketNotifier::Read, this))
+        {
+        }
+
+        ~Conn() override
+        {
+            ExtensionSecrets::wipe(buffer);
+            if (readNotifier != nullptr) {
+                readNotifier->setEnabled(false);
+                delete readNotifier;
+                readNotifier = nullptr;
+            }
+            if (fd >= 0) {
+                ::close(fd);
+                fd = -1;
+            }
+        }
+    };
+
+    static void closeConn(Conn *conn)
     {
-        QByteArray bytes = socket->peek(maxHttpBytes);
-        const auto end = bytes.indexOf("\r\n\r\n");
-        if (end < 0 && bytes.size() < maxHttpBytes) {
-            ExtensionSecrets::wipe(bytes);
+        if (conn == nullptr) {
             return;
         }
-        socket->read(bytes.size());
+        if (conn->readNotifier != nullptr) {
+            conn->readNotifier->setEnabled(false);
+        }
+        if (conn->fd >= 0) {
+            ::close(conn->fd);
+            conn->fd = -1;
+        }
+        ExtensionSecrets::wipe(conn->buffer);
+        conn->deleteLater();
+    }
+
+    void acceptPending()
+    {
+        for (;;) {
+            const int clientFd = m_server.acceptNonBlocking();
+            if (clientFd < 0) {
+                break;
+            }
+            if (m_conns.size() >= 4) {
+                ::close(clientFd);
+                continue;
+            }
+            auto *conn = new Conn(clientFd, this);
+            m_conns.insert(conn);
+            connect(conn->readNotifier, &QSocketNotifier::activated, this, [this, conn]() {
+                read(conn);
+            });
+            QTimer::singleShot(5000, conn, [this, conn]() {
+                if (m_conns.remove(conn)) {
+                    closeConn(conn);
+                }
+            });
+            read(conn);
+        }
+    }
+
+    static void replyAndClose(Conn *conn, bool accepted)
+    {
+        if (conn == nullptr) {
+            return;
+        }
+        if (conn->readNotifier != nullptr) {
+            conn->readNotifier->setEnabled(false);
+        }
+        const char *response = accepted
+            ? "HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
+            : "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        if (conn->fd >= 0) {
+            const size_t total = std::strlen(response);
+            size_t sent = 0;
+            while (sent < total) {
+                const ssize_t n = ::send(conn->fd, response + sent, total - sent, MSG_NOSIGNAL);
+                if (n > 0) {
+                    sent += static_cast<size_t>(n);
+                    continue;
+                }
+                if (n < 0 && errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            ::shutdown(conn->fd, SHUT_WR);
+            ::close(conn->fd);
+            conn->fd = -1;
+        }
+        ExtensionSecrets::wipe(conn->buffer);
+        conn->deleteLater();
+    }
+
+    void read(Conn *conn)
+    {
+        if (conn == nullptr || !m_conns.contains(conn) || conn->fd < 0) {
+            return;
+        }
+        bool peerClosed = false;
+        while (conn->buffer.size() < maxHttpBytes) {
+            char chunk[2048];
+            const size_t space = static_cast<size_t>(maxHttpBytes - conn->buffer.size());
+            const ssize_t n = ::recv(conn->fd, chunk, std::min(sizeof(chunk), space), 0);
+            if (n > 0) {
+                conn->buffer.append(chunk, static_cast<qsizetype>(n));
+                continue;
+            }
+            if (n == 0) {
+                peerClosed = true;
+                break;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            m_conns.remove(conn);
+            closeConn(conn);
+            return;
+        }
+
+        const auto end = conn->buffer.indexOf("\r\n\r\n");
+        if (end < 0 && conn->buffer.size() < maxHttpBytes) {
+            if (peerClosed) {
+                m_conns.remove(conn);
+                replyAndClose(conn, false);
+            }
+            return;
+        }
+
+        QByteArray bytes = std::exchange(conn->buffer, {});
         const auto startLine = bytes.left(bytes.indexOf("\r\n")).split(' ');
         if (!armed() || m_expiry.hasExpired() || end < 0 || end + 4 != bytes.size() || startLine.size() != 3 || startLine[0] != "GET"
             || (startLine[2] != "HTTP/1.1" && startLine[2] != "HTTP/1.0")) {
             ExtensionSecrets::wipe(bytes);
-            reply(socket, false);
+            m_conns.remove(conn);
+            replyAndClose(conn, false);
             return;
         }
         const auto target = startLine[1];
         const auto url = QUrl::fromEncoded(target, QUrl::StrictMode);
         if (target.indexOf('?') != m_path.size() || !target.startsWith(m_path) || !url.isValid() || url.hasFragment()) {
             ExtensionSecrets::wipe(bytes);
-            reply(socket, false);
+            m_conns.remove(conn);
+            replyAndClose(conn, false);
             return;
         }
         const QUrlQuery query(url);
@@ -202,18 +326,20 @@ private:
         }
         ExtensionSecrets::wipe(bytes);
         if (!stateMatches || (!denied && !succeeded)) {
-            reply(socket, false);
+            m_conns.remove(conn);
+            replyAndClose(conn, false);
             return;
         }
         // Completing the ticket closes the listener and its other sockets.
-        m_sockets.remove(socket);
+        m_conns.remove(conn);
         const bool accepted = m_terminal(denied ? QStringLiteral("denied") : QStringLiteral("callback"),
             succeeded ? QJsonObject{{QStringLiteral("code"), codes.first()}} : QJsonObject{});
-        reply(socket, accepted);
+        replyAndClose(conn, accepted);
     }
 
-    QTcpServer m_server;
-    QSet<QTcpSocket *> m_sockets;
+    muzaiten::native::LoopbackTcpServer m_server;
+    QSocketNotifier *m_acceptNotifier = nullptr;
+    QSet<Conn *> m_conns;
     const QByteArray m_path;
     const QString m_state;
     const QDeadlineTimer m_expiry;

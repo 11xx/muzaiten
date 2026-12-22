@@ -44,8 +44,7 @@
 #include <QSignalSpy>
 #include <QSqlDatabase>
 #include <QSqlQuery>
-#include <QTcpServer>
-#include <QTcpSocket>
+#include "NativeTestSockets.h"
 #include <QTemporaryDir>
 #include <QThreadPool>
 #include <QTest>
@@ -1492,17 +1491,17 @@ void ExtensionLeasesReportingTest::nativeDelayedServiceSource()
     QStringList grants{u"connections"_s};
     if (grantLease) grants.append(u"lease"_s);
     QVERIFY(fx.enableAndConnect(id, grants));
-    QTcpServer origin;
-    QVERIFY(origin.listen(QHostAddress::LocalHost));
+    muzaiten::test::NativeTestTcpServer origin;
+    QVERIFY(origin.listen());
     const auto wav = readRawFile(QDir(fx.paths.dataRoot).filePath(id + u"/fixture.wav"_s));
     QVERIFY(!wav.isEmpty());
     QVERIFY(touchFile(QDir(fx.stateDir(id)).filePath(u"fixture-http"_s), QByteArray::number(origin.serverPort())));
     QList<QByteArray> opened;
-    QPointer<QTcpSocket> audioRequest;
-    connect(&origin, &QTcpServer::newConnection, this, [&] {
+    QPointer<muzaiten::test::NativeTestSocket> audioRequest;
+    origin.onNewConnection([&] {
         auto *socket = origin.nextPendingConnection();
-        connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-        connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+        socket->onDisconnected([socket] { socket->deleteLater(); });
+        socket->onReadyRead([&, socket] {
             if (!socket->peek(4096).contains("\r\n\r\n")) return;
             const auto path = socket->readAll().split(' ').value(1);
             opened.append(path);
@@ -1702,15 +1701,15 @@ void ExtensionLeasesReportingTest::nativeLoopbackDeliveryRefusesRedirects()
     const auto wav = readRawFile(QDir(fx.paths.dataRoot).filePath(id + u"/fixture.wav"_s));
     QVERIFY(!wav.isEmpty());
 
-    QTcpServer origin, redirected;
-    QVERIFY(origin.listen(QHostAddress::LocalHost));
-    QVERIFY(redirected.listen(QHostAddress::LocalHost));
+    muzaiten::test::NativeTestTcpServer origin, redirected;
+    QVERIFY(origin.listen());
+    QVERIFY(redirected.listen());
     int requests = 0;
     int redirects = 0;
-    connect(&origin, &QTcpServer::newConnection, this, [&] {
+    origin.onNewConnection([&] {
         auto *socket = origin.nextPendingConnection();
-        connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-        connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+        socket->onDisconnected([socket] { socket->deleteLater(); });
+        socket->onReadyRead([&, socket] {
             if (socket->bytesAvailable() < 4 || !socket->peek(4096).contains("\r\n\r\n")) return;
             const auto request = socket->readAll();
             ++requests;
@@ -1732,7 +1731,8 @@ void ExtensionLeasesReportingTest::nativeLoopbackDeliveryRefusesRedirects()
         else qputenv("http_proxy", originalProxy);
     });
     qputenv("http_proxy", "http://127.0.0.1:" + QByteArray::number(redirected.serverPort()));
-    QSignalSpy prohibited(&redirected, &QTcpServer::newConnection);
+    int prohibited = 0;
+    redirected.onNewConnection([&] { ++prohibited; });
     auto *backend = new GStreamerPlaybackBackend;
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
@@ -1748,7 +1748,7 @@ void ExtensionLeasesReportingTest::nativeLoopbackDeliveryRefusesRedirects()
     player.playAt(0);
     QTRY_VERIFY(!errors.isEmpty());
     QVERIFY(redirects >= 1);
-    QCOMPARE(prohibited.size(), 0);
+    QCOMPARE(prohibited, 0);
 }
 
 void ExtensionLeasesReportingTest::activeLoopbackLeaseSurvivesIdleTimeout()
@@ -1793,15 +1793,15 @@ void ExtensionLeasesReportingTest::loopbackGatewayRangeSeeking()
     const auto wav = readRawFile(QDir(fx.paths.dataRoot).filePath(id + u"/fixture.wav"_s));
     QVERIFY(wav.size() > 64);
 
-    QTcpServer origin, decoy;
-    QVERIFY(origin.listen(QHostAddress::LocalHost));
-    QVERIFY(decoy.listen(QHostAddress::LocalHost));
+    muzaiten::test::NativeTestTcpServer origin, decoy;
+    QVERIFY(origin.listen());
+    QVERIFY(decoy.listen());
     int requests = 0;
     int rangeRequests = 0;
-    connect(&origin, &QTcpServer::newConnection, this, [&] {
+    origin.onNewConnection([&] {
         auto *socket = origin.nextPendingConnection();
-        connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-        connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+        socket->onDisconnected([socket] { socket->deleteLater(); });
+        socket->onReadyRead([&, socket] {
             if (socket->bytesAvailable() < 4 || !socket->peek(8192).contains("\r\n\r\n")) return;
             const auto request = socket->readAll();
             ++requests;
@@ -1853,7 +1853,8 @@ void ExtensionLeasesReportingTest::loopbackGatewayRangeSeeking()
         else qputenv("http_proxy", originalProxy);
     });
     qputenv("http_proxy", "http://127.0.0.1:" + QByteArray::number(decoy.serverPort()));
-    QSignalSpy prohibited(&decoy, &QTcpServer::newConnection);
+    int prohibited = 0;
+    decoy.onNewConnection([&] { ++prohibited; });
 
     auto *backend = new GStreamerPlaybackBackend;
     PlayerCore player(backend);
@@ -1869,7 +1870,7 @@ void ExtensionLeasesReportingTest::loopbackGatewayRangeSeeking()
     QTRY_COMPARE(finished.size(), 1);
     QCOMPARE(errors.size(), 0);
     QVERIFY(requests >= 1);
-    QCOMPARE(prohibited.size(), 0);
+    QCOMPARE(prohibited, 0);
 }
 
 void ExtensionLeasesReportingTest::nativeShutdownCorrelatesAcceptedHistory()
@@ -3998,10 +3999,10 @@ void ExtensionLeasesReportingTest::coldStartScopedWaitsForSecrets()
         HostFixture fx;
         QVERIFY(fx.dir.isValid());
 
-        QTcpServer gate;
-        QVERIFY(gate.listen(QHostAddress::LocalHost, 0));
-        QPointer<QTcpSocket> client;
-        QObject::connect(&gate, &QTcpServer::newConnection, &gate, [&] {
+        muzaiten::test::NativeTestTcpServer gate;
+        QVERIFY(gate.listen(0));
+        QPointer<muzaiten::test::NativeTestSocket> client;
+        gate.onNewConnection([&] {
             if (client) client->deleteLater();
             client = gate.nextPendingConnection();
         });
@@ -4161,11 +4162,11 @@ void ExtensionLeasesReportingTest::coldStartQueuedRequestsKeepDeadlines()
 {
     const QString id = u"example.colddeadlines"_s;
 
-    QTcpServer gate;
-    QVERIFY(gate.listen(QHostAddress::LocalHost, 0));
-    QPointer<QTcpSocket> client;
+    muzaiten::test::NativeTestTcpServer gate;
+    QVERIFY(gate.listen(0));
+    QPointer<muzaiten::test::NativeTestSocket> client;
     int gateConnections = 0;
-    QObject::connect(&gate, &QTcpServer::newConnection, &gate, [&] {
+    gate.onNewConnection([&] {
         if (client) client->deleteLater();
         client = gate.nextPendingConnection();
         ++gateConnections;

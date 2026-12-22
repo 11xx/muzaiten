@@ -16,8 +16,7 @@
 #include <QRegularExpression>
 #include <QScopeGuard>
 #include <QSignalSpy>
-#include <QTcpServer>
-#include <QTcpSocket>
+#include "NativeTestSockets.h"
 #include <QTemporaryDir>
 #include <QUrl>
 #include <QtTest/QtTest>
@@ -63,14 +62,14 @@ bool writeToneWav(const QString &path, double frequencyHz, int durationMs)
 
 // The initial response delivers 1.5 seconds of PCM. A flushing seek must
 // request a new byte range before it can preroll at the requested position.
-class RangeAudioServer final : public QTcpServer {
+class RangeAudioServer final {
 public:
     RangeAudioServer(QByteArray wav, int seekDelayMs)
         : m_wav(std::move(wav)), m_seekDelayMs(seekDelayMs)
     {
-        connect(this, &QTcpServer::newConnection, this, [this] {
-            auto *socket = nextPendingConnection();
-            connect(socket, &QTcpSocket::readyRead, socket, [this, socket] {
+        m_server.onNewConnection([this] {
+            auto *socket = m_server.nextPendingConnection();
+            socket->onReadyRead([this, socket] {
                 if (!socket->peek(socket->bytesAvailable()).contains("\r\n\r\n")) return;
                 const auto request = QString::fromLatin1(socket->readAll());
                 static const QRegularExpression range(QStringLiteral("^Range: bytes=(\\d+)-(\\d*)"),
@@ -102,9 +101,13 @@ public:
         });
     }
 
+    bool listen(uint16_t port = 0) { return m_server.listen(port); }
+    quint16 serverPort() const { return m_server.serverPort(); }
+
     QList<qint64> offsets;
 
 private:
+    muzaiten::test::NativeTestTcpServer m_server;
     const QByteArray m_wav;
     const int m_seekDelayMs;
 };
@@ -175,8 +178,8 @@ private slots:
         QFile audio(audioPath);
         QVERIFY(audio.open(QIODevice::ReadOnly));
         const QByteArray bytes = audio.readAll();
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
+        muzaiten::test::NativeTestTcpServer server;
+        QVERIFY(server.listen());
         const QUrl url(QStringLiteral("http://127.0.0.1:%1/drip").arg(server.serverPort()));
         GStreamerPlaybackBackend backend;
         backend.setServiceSourceCheck([](const QUrl &) { return true; });
@@ -216,8 +219,8 @@ private slots:
 
     void stalledHttpOpenPausesUntilExplicitPlay()
     {
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
+        muzaiten::test::NativeTestTcpServer server;
+        QVERIFY(server.listen());
         DelayedServiceResolver resolver;
         resolver.grantLease = true;
         resolver.connectionId = QStringLiteral("fixture-account");
@@ -364,7 +367,7 @@ private slots:
         QVERIFY(wav.open(QIODevice::ReadOnly));
         const QByteArray wavBytes = wav.readAll();
         RangeAudioServer server(wavBytes, seekDelayMs);
-        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QVERIFY(server.listen());
         DelayedServiceResolver resolver;
         resolver.grantLease = true;
         resolver.connectionId = QStringLiteral("fixture-account");
@@ -1978,12 +1981,12 @@ private slots:
 
         // 1. Basic host-fetcher playback and timing stages.
         {
-            QTcpServer server;
-            QVERIFY(server.listen(QHostAddress::LocalHost));
-            connect(&server, &QTcpServer::newConnection, &server, [&] {
+            muzaiten::test::NativeTestTcpServer server;
+            QVERIFY(server.listen());
+            server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
-                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-                connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                socket->onDisconnected([socket] { socket->deleteLater(); });
+                socket->onReadyRead([&, socket] {
                     if (!socket->peek(4096).contains("\r\n\r\n")) return;
                     socket->readAll();
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
@@ -2027,14 +2030,14 @@ private slots:
 
         // 2. Sequential handle: seek beyond buffer never sends Range and re-resolves.
         {
-            QTcpServer server;
-            QVERIFY(server.listen(QHostAddress::LocalHost));
+            muzaiten::test::NativeTestTcpServer server;
+            QVERIFY(server.listen());
             QList<QByteArray> requests;
-            QList<QTcpSocket *> heldSockets;
-            connect(&server, &QTcpServer::newConnection, &server, [&] {
+            QList<muzaiten::test::NativeTestSocket *> heldSockets;
+            server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
-                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-                connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                socket->onDisconnected([socket] { socket->deleteLater(); });
+                socket->onReadyRead([&, socket] {
                     if (!socket->peek(4096).contains("\r\n\r\n")) return;
                     const QByteArray req = socket->readAll();
                     requests.append(req);
@@ -2099,14 +2102,14 @@ private slots:
 
         // 3. Ranged handle: validator mismatch on Range continuation is refused and triggers re-resolve.
         {
-            QTcpServer server;
-            QVERIFY(server.listen(QHostAddress::LocalHost));
+            muzaiten::test::NativeTestTcpServer server;
+            QVERIFY(server.listen());
             int rangeRequestsV1 = 0;
             int rangeRequestsV2 = 0;
-            connect(&server, &QTcpServer::newConnection, &server, [&] {
+            server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
-                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-                connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                socket->onDisconnected([socket] { socket->deleteLater(); });
+                socket->onReadyRead([&, socket] {
                     if (!socket->peek(4096).contains("\r\n\r\n")) return;
                     const QByteArray req = socket->readAll();
                     static const QRegularExpression rangeRe(
@@ -2314,12 +2317,12 @@ private slots:
         // 1. Extension-to-local gapless pair through the sink-pad probe path:
         //    outgoing sees started, zero seeked, then ended(natural) at its real tail.
         {
-            QTcpServer server;
-            QVERIFY(server.listen(QHostAddress::LocalHost));
-            connect(&server, &QTcpServer::newConnection, &server, [&] {
+            muzaiten::test::NativeTestTcpServer server;
+            QVERIFY(server.listen());
+            server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
-                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
-                connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                socket->onDisconnected([socket] { socket->deleteLater(); });
+                socket->onReadyRead([&, socket] {
                     if (!socket->peek(4096).contains("\r\n\r\n")) return;
                     socket->readAll();
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "

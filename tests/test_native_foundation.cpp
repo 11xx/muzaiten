@@ -4,7 +4,9 @@
 #include "native/Fs.h"
 #include "native/HttpClient.h"
 #include "native/Json.h"
+#include "native/NetAddr.h"
 #include "native/Process.h"
+#include "native/Sockets.h"
 #include "native/SqliteDb.h"
 #include "native/ThreadPool.h"
 #include "native/Utf8.h"
@@ -31,6 +33,7 @@
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 using namespace muzaiten::native;
@@ -1411,6 +1414,205 @@ void testFs()
     CHECK(xdgRuntimeDir().empty());
 }
 
+// ---------------------------------------------------------------------------
+// 11. NetAddr tests
+// ---------------------------------------------------------------------------
+
+void testNetAddr()
+{
+    // IPv4 literals & loopback
+    CHECK(isIpLiteral("127.0.0.1"));
+    CHECK(isLoopbackIp("127.0.0.1"));
+    CHECK(isLoopbackIp("127.255.255.254"));
+    CHECK(isPrivateOrNonPublicIp("127.0.0.1"));
+
+    CHECK(isIpLiteral("8.8.8.8"));
+    CHECK(!isLoopbackIp("8.8.8.8"));
+    CHECK(!isPrivateOrNonPublicIp("8.8.8.8"));
+    CHECK(!isPrivateOrNonPublicIp("1.1.1.1"));
+
+    // Private/non-public IPv4 ranges
+    CHECK(isPrivateOrNonPublicIp("0.0.0.0"));
+    CHECK(isPrivateOrNonPublicIp("10.0.0.1"));
+    CHECK(isPrivateOrNonPublicIp("100.64.0.1"));
+    CHECK(isPrivateOrNonPublicIp("169.254.1.2"));
+    CHECK(isPrivateOrNonPublicIp("172.16.0.1"));
+    CHECK(isPrivateOrNonPublicIp("172.31.255.255"));
+    CHECK(!isPrivateOrNonPublicIp("172.32.0.1"));
+    CHECK(isPrivateOrNonPublicIp("192.168.1.1"));
+    CHECK(isPrivateOrNonPublicIp("224.0.0.1"));
+    CHECK(isPrivateOrNonPublicIp("255.255.255.255"));
+
+    // IPv6 literals, brackets, zone IDs, and IPv4-mapped IPv6
+    CHECK(isIpLiteral("::1"));
+    CHECK(isIpLiteral("[::1]"));
+    CHECK(isLoopbackIp("::1"));
+    CHECK(isLoopbackIp("[::1]"));
+    CHECK(isLoopbackIp("::1%lo"));
+    CHECK(isLoopbackIp("[::1%lo]"));
+    CHECK(isLoopbackIp("::ffff:127.0.0.1"));
+    CHECK(isLoopbackIp("[::ffff:127.0.0.1]"));
+    CHECK(isLoopbackIp("::ffff:127.0.1.9"));
+    CHECK(!isLoopbackIp("::ffff:8.8.8.8"));
+    CHECK(!isPrivateOrNonPublicIp("::ffff:8.8.8.8"));
+    CHECK(isPrivateOrNonPublicIp("::ffff:10.0.0.1"));
+    CHECK(isPrivateOrNonPublicIp("::"));
+    CHECK(isPrivateOrNonPublicIp("fc00::1"));
+    CHECK(isPrivateOrNonPublicIp("fd12:3456::1"));
+    CHECK(isPrivateOrNonPublicIp("fe80::1%eth0"));
+    CHECK(isPrivateOrNonPublicIp("ff02::1"));
+    CHECK(isPrivateOrNonPublicIp("2001:db8::1"));
+    CHECK(!isPrivateOrNonPublicIp("2606:4700:4700::1111"));
+
+    // Hostnames and malformed inputs must be rejected
+    CHECK(!isIpLiteral(""));
+    CHECK(!isIpLiteral("localhost"));
+    CHECK(!isLoopbackIp("localhost"));
+    CHECK(!isIpLiteral("example.com"));
+    CHECK(!isIpLiteral("[127.0.0.1]"));
+    CHECK(!isIpLiteral("[::1"));
+    CHECK(!isIpLiteral("::1]"));
+    CHECK(!isIpLiteral("127.0.0.1:8080"));
+    CHECK(!isIpLiteral("fe80::1%"));
+    CHECK(!isIpLiteral(std::string_view("127.0.0.1\0x", 11)));
+}
+
+// ---------------------------------------------------------------------------
+// 12. Sockets tests
+// ---------------------------------------------------------------------------
+
+void testSockets()
+{
+    TempDir tmp;
+    const std::string sockPath = (tmp.path / "test.sock").string();
+
+    // Missing Unix socket -> NotFound
+    {
+        UnixClientSocket client;
+        CHECK(!client.connect(sockPath, 200));
+        CHECK(client.lastError() == SocketError::NotFound);
+    }
+
+    // UnixServerSocket listens with 0600 permissions and handles echo
+    UnixServerSocket unixServer;
+    CHECK_MSG(unixServer.listen(sockPath, /*userOnly=*/true), unixServer.lastErrorString());
+    {
+        struct stat st {};
+        CHECK(::lstat(sockPath.c_str(), &st) == 0);
+        CHECK((st.st_mode & 0777) == mode_t{0600});
+    }
+
+    std::jthread unixEcho([&]() {
+        pollfd pfd{unixServer.fd(), POLLIN, 0};
+        if (::poll(&pfd, 1, 2000) <= 0) {
+            return;
+        }
+        const int cfd = unixServer.acceptNonBlocking();
+        if (cfd < 0) {
+            return;
+        }
+        pollfd cpfd{cfd, POLLIN, 0};
+        std::string buf;
+        while (buf.find('\n') == std::string::npos && ::poll(&cpfd, 1, 2000) > 0) {
+            char chunk[256];
+            const ssize_t n = ::recv(cfd, chunk, sizeof(chunk), 0);
+            if (n <= 0) {
+                break;
+            }
+            buf.append(chunk, static_cast<size_t>(n));
+        }
+        const std::string reply = "echo:" + buf;
+        (void)::send(cfd, reply.data(), reply.size(), MSG_NOSIGNAL);
+        ::close(cfd);
+    });
+
+    {
+        UnixClientSocket client;
+        CHECK_MSG(client.connect(sockPath, 2000), client.lastErrorString());
+        CHECK(client.writeAll("hello-native\n", 2000));
+        const auto line = client.readLine(4096, 2000);
+        CHECK(line.has_value());
+        CHECK(*line == "echo:hello-native");
+        // Next read observes clean EOF
+        const auto eofLine = client.readLine(4096, 2000);
+        CHECK(!eofLine.has_value());
+        CHECK(client.lastError() == SocketError::PeerClosed);
+    }
+    unixEcho.join();
+
+    // Closing the server unlinks the socket; stale non-listening file -> Refused
+    unixServer.close();
+    CHECK(!std::filesystem::exists(sockPath));
+    {
+        const int staleFd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        CHECK(staleFd >= 0);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::memcpy(addr.sun_path, sockPath.c_str(), sockPath.size() + 1);
+        CHECK(::bind(staleFd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) == 0);
+        ::close(staleFd);
+
+        UnixClientSocket probe;
+        CHECK(!probe.connect(sockPath, 200));
+        CHECK(probe.lastError() == SocketError::Refused);
+        UnixServerSocket::removeSocketFile(sockPath);
+        CHECK(!std::filesystem::exists(sockPath));
+    }
+
+    // LoopbackTcpServer + TcpClientSocket (including CRLF stripping & cancel)
+    LoopbackTcpServer tcpServer;
+    CHECK_MSG(tcpServer.listen(0), tcpServer.lastErrorString());
+    CHECK(tcpServer.port() != 0);
+
+    std::jthread tcpPeer([&]() {
+        pollfd pfd{tcpServer.fd(), POLLIN, 0};
+        if (::poll(&pfd, 1, 2000) <= 0) {
+            return;
+        }
+        const int cfd = tcpServer.acceptNonBlocking();
+        if (cfd < 0) {
+            return;
+        }
+        const std::string greeting = "OK MPD 0.23.0\r\n";
+        (void)::send(cfd, greeting.data(), greeting.size(), MSG_NOSIGNAL);
+        pollfd cpfd{cfd, POLLIN, 0};
+        if (::poll(&cpfd, 1, 2000) > 0) {
+            char tmpBuf[128];
+            (void)::recv(cfd, tmpBuf, sizeof(tmpBuf), 0);
+            const std::string ok = "OK\n";
+            (void)::send(cfd, ok.data(), ok.size(), MSG_NOSIGNAL);
+        }
+        // Keep connection open briefly to test cancellation on second read.
+        ::poll(nullptr, 0, 400);
+        ::close(cfd);
+    });
+
+    {
+        std::atomic<bool> cancel{false};
+        TcpClientSocket client;
+        client.setCancelFlag(&cancel);
+        CHECK_MSG(client.connect("127.0.0.1", tcpServer.port(), 2000), client.lastErrorString());
+        const auto greet = client.readLine(1024, 2000);
+        CHECK(greet.has_value());
+        CHECK(*greet == "OK MPD 0.23.0");
+        CHECK(client.writeAll("ping\n", 2000));
+        const auto ok = client.readLine(1024, 2000);
+        CHECK(ok.has_value());
+        CHECK(*ok == "OK");
+
+        // Trigger cancel during a blocking readLine
+        std::jthread canceller([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            cancel.store(true, std::memory_order_release);
+        });
+        const auto cancelled = client.readLine(1024, 5000);
+        CHECK(!cancelled.has_value());
+        CHECK(client.lastError() == SocketError::Cancelled);
+    }
+    tcpPeer.join();
+    tcpServer.close();
+}
+
 } // namespace
 
 int main()
@@ -1431,6 +1633,8 @@ int main()
         {"Utf8", &testUtf8},
         {"Crypto", &testCrypto},
         {"Fs", &testFs},
+        {"NetAddr", &testNetAddr},
+        {"Sockets", &testSockets},
     };
 
     for (const auto &tc : cases) {

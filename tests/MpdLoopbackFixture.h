@@ -1,21 +1,21 @@
 #pragma once
 
+#include "NativeTestSockets.h"
+
 #include <QPointer>
-#include <QTcpServer>
-#include <QTcpSocket>
 
 class MpdLoopbackFixture {
 public:
     bool listen()
     {
-        QObject::connect(&server, &QTcpServer::newConnection, &server, [this] {
+        server.onNewConnection([this] {
             peer = server.nextPendingConnection();
             peer->write("OK MPD 0.23.0\n");
-            QObject::connect(peer, &QTcpSocket::readyRead, &server, [this] {
+            peer->onReadyRead([this] {
                 commands.append(peer->readAll());
             });
         });
-        return server.listen(QHostAddress::LocalHost);
+        return server.listen();
     }
 
     quint16 port() const { return server.serverPort(); }
@@ -40,6 +40,6 @@ public:
 
     QByteArray commands;
 private:
-    QTcpServer server;
-    QPointer<QTcpSocket> peer;
+    muzaiten::test::NativeTestTcpServer server;
+    QPointer<muzaiten::test::NativeTestSocket> peer;
 };

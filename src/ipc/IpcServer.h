@@ -2,6 +2,7 @@
 
 #include "core/SecretRedactor.h"
 #include "ipc/IpcPolicy.h"
+#include "native/Sockets.h"
 
 #include <QByteArray>
 #include <QHash>
@@ -18,17 +19,17 @@
 #include <optional>
 
 class QLockFile;
-class QLocalServer;
-class QLocalSocket;
+class QSocketNotifier;
 
 // Newline-delimited JSON command socket (the muzaiten endpoint).
 //
-// Owns the QLocalServer, framing, parse errors, per-client access-tier session
-// ceilings, universal secret redaction on outbound payloads, and bounded
-// per-client offering (outbound byte cap, pending deferred-reply cap, delta
-// backlog cap with rebase transition or slow-client eviction).
+// Owns the AF_UNIX listening socket, framing, parse errors, per-client
+// access-tier session ceilings, universal secret redaction on outbound
+// payloads, and bounded per-client offering (outbound byte cap, pending
+// deferred-reply cap, delta backlog cap with rebase transition or slow-client
+// eviction).
 //
-// Requests look like {"command": "status", "args": {...}} — one per line — and
+// Requests look like {"command": "status", "args": {...}}, one per line, and
 // may carry envelope fields (request_id, actor_id, client_id, store_generation,
 // incarnation, command_id, not_after_ms, access_tier). Requests bearing a valid
 // top-level request_id are multiplexed: their replies echo request_id and flush
@@ -66,7 +67,7 @@ public:
     };
 
     struct RequestContext {
-        QLocalSocket *socket = nullptr;
+        QObject *socket = nullptr;
         quint64 connectionId = 0;
         quint64 requestSeq = 0;
         QString clientId;
@@ -193,6 +194,8 @@ signals:
     void clientOutboundDrained(quint64 clientId);
 
 private:
+    class ClientConnection;
+
     struct ReplyOrder {
         quint64 nextRequest = 0;
         quint64 nextFifoSeq = 0;
@@ -227,7 +230,7 @@ private:
     };
 
     struct HandlerCall {
-        QLocalSocket *socket = nullptr;
+        ClientConnection *socket = nullptr;
         quint64 request = 0;
         quint64 fifoSeq = 0;
         bool hasFifoSeq = false;
@@ -237,30 +240,34 @@ private:
     };
 
     void onNewConnection();
-    void onReadyRead(QLocalSocket *socket);
-    void onBytesWritten(QLocalSocket *socket);
-    void onClientDisconnected(QLocalSocket *socket);
+    void onReadyRead(ClientConnection *socket);
+    void onWriteReady(ClientConnection *socket);
+    void onBytesWritten(ClientConnection *socket);
+    void onClientDisconnected(ClientConnection *socket);
+    void scheduleClientDisconnect(ClientConnection *socket);
     QByteArray encodeReply(QJsonObject payload, bool hasRequestId = false,
                            const QJsonValue &requestId = QJsonValue::Undefined,
                            bool preserveLastFmAuthUrl = false) const;
     QByteArray encodeEvent(QJsonObject payload) const;
-    QByteArray replyFor(QLocalSocket *socket, const QByteArray &line);
-    bool writeOutboundChunk(QLocalSocket *socket, const QByteArray &chunk);
-    void answer(QLocalSocket *socket, quint64 request, quint64 fifoSeq, const QByteArray &reply);
-    void answerMultiplexed(QLocalSocket *socket, quint64 request, const QByteArray &reply);
-    void evictSlowClient(QLocalSocket *socket, const QString &reason);
-    void tryFlushRebaseNotice(QLocalSocket *socket);
+    QByteArray replyFor(ClientConnection *socket, const QByteArray &line);
+    bool writeOutboundChunk(ClientConnection *socket, const QByteArray &chunk);
+    void answer(ClientConnection *socket, quint64 request, quint64 fifoSeq, const QByteArray &reply);
+    void answerMultiplexed(ClientConnection *socket, quint64 request, const QByteArray &reply);
+    void evictSlowClient(ClientConnection *socket, const QString &reason);
+    void tryFlushRebaseNotice(ClientConnection *socket);
     int effectiveArtworkDeferredLimit() const;
 
-    QLocalServer *m_server = nullptr;
+    muzaiten::native::UnixServerSocket m_server;
+    QSocketNotifier *m_acceptNotifier = nullptr;
     Handler m_handler;
     ClientLimits m_limits;
     const muzaiten::SecretRedactor *m_redactor = nullptr;
     muzaiten::ipc::ClientCapabilities m_defaultCapabilities = muzaiten::ipc::ClientCapabilities::legacyDefault();
     quint64 m_nextConnId = 0;
-    QHash<QLocalSocket *, QByteArray> m_buffers;
-    QHash<QLocalSocket *, ReplyOrder> m_replyOrder;
-    QHash<QLocalSocket *, ClientSession> m_clients;
+    QHash<const QObject *, ClientConnection *> m_requesterMap;
+    QHash<ClientConnection *, QByteArray> m_buffers;
+    QHash<ClientConnection *, ReplyOrder> m_replyOrder;
+    QHash<ClientConnection *, ClientSession> m_clients;
     QHash<QString, ExternalPin> m_externalPins;
     ServerStats m_stats;
     HandlerCall *m_handlerCall = nullptr;

@@ -16,6 +16,7 @@
 #include "runtime/CoreClient.h"
 #include "runtime/ScanService.h"
 
+#include "NativeTestSockets.h"
 #include "RuntimeFixture.h"
 
 #include <QDateTime>
@@ -23,15 +24,12 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
-#include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
 #include <QScopeGuard>
 #include <QStandardPaths>
-#include <QTcpServer>
-#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QUrlQuery>
@@ -71,11 +69,11 @@ public:
         QMetaObject::invokeMethod(
             m_worker,
             [this] {
-                m_server = new QTcpServer(m_worker);
-                QObject::connect(m_server, &QTcpServer::newConnection, m_worker, [this] {
-                    while (QTcpSocket *socket = m_server->nextPendingConnection()) {
+                m_server = new muzaiten::test::NativeTestTcpServer(m_worker);
+                m_server->onNewConnection([this] {
+                    while (auto *socket = m_server->nextPendingConnection()) {
                         auto buffer = std::make_shared<QByteArray>();
-                        QObject::connect(socket, &QTcpSocket::readyRead, socket, [this, socket, buffer] {
+                        socket->onReadyRead([this, socket, buffer] {
                             buffer->append(socket->readAll());
                             const qsizetype headerEnd = buffer->indexOf("\r\n\r\n");
                             if (headerEnd < 0) return;
@@ -94,7 +92,7 @@ public:
                         });
                     }
                 });
-                m_server->listen(QHostAddress::LocalHost, 0);
+                m_server->listen(0);
                 m_port.store(m_server->serverPort());
             },
             Qt::BlockingQueuedConnection);
@@ -125,7 +123,7 @@ public:
     int etagNotModifiedHits() const { return m_etagHits.load(); }
 
 private:
-    void writeResponse(QTcpSocket *socket, int status, const QByteArray &reason,
+    void writeResponse(muzaiten::test::NativeTestSocket *socket, int status, const QByteArray &reason,
         const QByteArray &body, const QList<QPair<QByteArray, QByteArray>> &extraHeaders = {})
     {
         QByteArray out = "HTTP/1.1 " + QByteArray::number(status) + " " + reason + "\r\n";
@@ -141,7 +139,7 @@ private:
         socket->flush();
     }
 
-    void handleRequest(QTcpSocket *socket, const QByteArray &headerBlock, const QByteArray &body)
+    void handleRequest(muzaiten::test::NativeTestSocket *socket, const QByteArray &headerBlock, const QByteArray &body)
     {
         const QList<QByteArray> lines = headerBlock.split('\n');
         if (lines.isEmpty()) {
@@ -224,7 +222,7 @@ private:
 
     QThread m_thread;
     QObject *m_worker = nullptr;
-    QTcpServer *m_server = nullptr;
+    muzaiten::test::NativeTestTcpServer *m_server = nullptr;
     std::atomic<quint16> m_port{0};
     std::atomic<int> m_rateLimitHits{0};
     std::atomic<int> m_etagHits{0};

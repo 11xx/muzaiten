@@ -78,7 +78,7 @@ check_pie_supported()
 
 option(BUILD_TESTING "Build the verification suite" OFF)
 include(CTest)
-find_package(Qt6 6.11 REQUIRED COMPONENTS Core Network Sql)
+find_package(Qt6 6.11 REQUIRED COMPONENTS Core Sql)
 if(BUILD_TESTING)
     find_package(Qt6 6.11 REQUIRED COMPONENTS Test)
 endif()
@@ -809,7 +809,9 @@ add_library(muzaiten_native STATIC
     src/native/EventLoop.cpp
     src/native/Fs.cpp
     src/native/HttpClient.cpp
+    src/native/NetAddr.cpp
     src/native/Process.cpp
+    src/native/Sockets.cpp
     src/native/SqliteDb.cpp
     src/native/ThreadPool.cpp
     src/native/Utf8.cpp
@@ -923,7 +925,7 @@ add_library(muzaiten_playback STATIC ${MUZAITEN_PLAYBACK_SOURCES})
 set_target_properties(muzaiten_playback PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_playback)
 muzaiten_use_qt_pch(muzaiten_playback)
-target_link_libraries(muzaiten_playback PUBLIC muzaiten_core Qt6::Core PRIVATE muzaiten_audio_fingerprint muzaiten_native Qt6::Network PkgConfig::GSTREAMER)
+target_link_libraries(muzaiten_playback PUBLIC muzaiten_core Qt6::Core PRIVATE muzaiten_audio_fingerprint muzaiten_native PkgConfig::GSTREAMER)
 if(PIPEWIRE_FOUND)
     target_link_libraries(muzaiten_playback PRIVATE PkgConfig::PIPEWIRE)
     target_compile_definitions(muzaiten_playback PRIVATE MUZAITEN_HAVE_PIPEWIRE=1)
@@ -946,13 +948,13 @@ add_library(muzaiten_ipc STATIC ${MUZAITEN_IPC_SOURCES})
 set_target_properties(muzaiten_ipc PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_ipc)
 muzaiten_use_qt_pch(muzaiten_ipc)
-target_link_libraries(muzaiten_ipc PUBLIC muzaiten_core Qt6::Core Qt6::Network)
+target_link_libraries(muzaiten_ipc PUBLIC muzaiten_core muzaiten_native Qt6::Core)
 
 add_library(muzaiten_mpd STATIC ${MUZAITEN_MPD_SOURCES})
 set_target_properties(muzaiten_mpd PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_mpd)
 muzaiten_use_qt_pch(muzaiten_mpd)
-target_link_libraries(muzaiten_mpd PUBLIC muzaiten_core Qt6::Core Qt6::Network PRIVATE muzaiten_db)
+target_link_libraries(muzaiten_mpd PUBLIC muzaiten_core muzaiten_native Qt6::Core PRIVATE muzaiten_db)
 
 add_library(muzaiten_mpris STATIC ${MUZAITEN_MPRIS_SOURCES})
 set_target_properties(muzaiten_mpris PROPERTIES AUTOMOC ON)
@@ -1079,7 +1081,7 @@ target_link_libraries(muzaiten_runtime PUBLIC
     muzaiten_core muzaiten_audio_fingerprint muzaiten_catalogue_search muzaiten_db muzaiten_features muzaiten_ipc muzaiten_mpd
     muzaiten_mpris muzaiten_native muzaiten_player muzaiten_playback muzaiten_playlist
     muzaiten_reco muzaiten_scanner muzaiten_scrobble muzaiten_search
-    Qt6::Core Qt6::Network Qt6::Sql
+    Qt6::Core Qt6::Sql
     PkgConfig::GSTREAMER PkgConfig::TAGLIB PkgConfig::ZSTD
     PRIVATE muzaiten_version muzaiten_lastfm_credentials PkgConfig::SECRET PkgConfig::SODIUM PkgConfig::SYSTEMD
             PNG::PNG JPEG::JPEG muzaiten_domain ${MUZAITEN_SQLITE_TARGET}
@@ -1118,11 +1120,11 @@ target_link_libraries(muzaiten PRIVATE
     muzaiten_audio_fingerprint
     muzaiten_authority
     muzaiten_ipc
+    muzaiten_native
     muzaiten_reco
     muzaiten_scrobble
     muzaiten_core
     Qt6::Core
-    Qt6::Network
     Qt6::Sql
     PkgConfig::Chromaprint
 )
