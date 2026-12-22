@@ -11,7 +11,9 @@
 #include <spa/utils/string.h>
 
 #include <cstdlib>
+#include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -51,10 +53,11 @@ struct PipeWireStreamWatch::Impl {
         std::string serial;
     };
     std::unordered_map<uint32_t, Sink> sinks;
+    std::unordered_set<uint32_t> devices;
     uint32_t defaultMetadata = SPA_ID_INVALID;
     pw_metadata *metadata = nullptr;
-    std::unordered_set<uint32_t> streamNodes;
-    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> links;
+    std::set<uint32_t> streamNodes;
+    std::map<uint32_t, std::pair<uint32_t, uint32_t>> links;
 
     mutable std::mutex mutex;
     QString linked;
@@ -90,8 +93,11 @@ struct PipeWireStreamWatch::Impl {
     static void onGlobal(void *data, uint32_t id, uint32_t, const char *type, uint32_t, const spa_dict *props)
     {
         auto *self = static_cast<Impl *>(data);
-        if (spa_streq(type, PW_TYPE_INTERFACE_Device) || spa_streq(type, PW_TYPE_INTERFACE_Node))
+        if (spa_streq(type, PW_TYPE_INTERFACE_Device)) {
+            self->devices.insert(id);
             AudioDeviceControl::invalidateSnapshot();
+            return;
+        }
         if (props == nullptr) {
             return;
         }
@@ -104,6 +110,7 @@ struct PipeWireStreamWatch::Impl {
             if (spa_streq(mediaClass, "Audio/Sink")) {
                 const char *serial = spa_dict_lookup(props, PW_KEY_OBJECT_SERIAL);
                 self->sinks[id] = {name, serial != nullptr ? serial : ""};
+                AudioDeviceControl::invalidateSnapshot();
             }
             if (self->streamName == name) {
                 self->streamNodes.insert(id);
@@ -128,7 +135,6 @@ struct PipeWireStreamWatch::Impl {
 
     static void onGlobalRemove(void *data, uint32_t id)
     {
-        AudioDeviceControl::invalidateSnapshot();
         auto *self = static_cast<Impl *>(data);
         if (id == self->defaultMetadata) {
             self->defaultMetadata = SPA_ID_INVALID;
@@ -137,7 +143,12 @@ struct PipeWireStreamWatch::Impl {
                 self->metadata = nullptr;
             }
         }
-        const bool changed = self->sinks.erase(id) + self->streamNodes.erase(id) + self->links.erase(id) > 0;
+        const bool removedDevice = self->devices.erase(id) > 0;
+        const bool removedSink = self->sinks.erase(id) > 0;
+        if (removedDevice || removedSink) {
+            AudioDeviceControl::invalidateSnapshot();
+        }
+        const bool changed = removedSink || self->streamNodes.erase(id) > 0 || self->links.erase(id) > 0;
         if (changed) {
             self->publish();
         }
@@ -174,10 +185,12 @@ bool PipeWireStreamWatch::start(const QString &nodeName)
     d->core = pw_context_connect(d->context, nullptr, 0);
     if (d->core != nullptr) {
         d->registry = pw_core_get_registry(d->core, PW_VERSION_REGISTRY, 0);
-        pw_registry_add_listener(d->registry, &d->registryListener, &registryEvents, d.get());
+        if (d->registry != nullptr) {
+            pw_registry_add_listener(d->registry, &d->registryListener, &registryEvents, d.get());
+        }
     }
     pw_thread_loop_unlock(d->loop);
-    if (d->core == nullptr) {
+    if (d->core == nullptr || d->registry == nullptr) {
         stop();
         return false;
     }
@@ -243,7 +256,7 @@ bool PipeWireStreamWatch::moveTo(const QString &sinkName)
             break;
         }
     }
-    const uint32_t node = d->streamNodes.empty() ? SPA_ID_INVALID : *d->streamNodes.begin();
+    const uint32_t node = d->streamNodes.empty() ? SPA_ID_INVALID : *d->streamNodes.rbegin();
     if (d->metadata == nullptr && d->defaultMetadata != SPA_ID_INVALID && d->registry != nullptr) {
         d->metadata = static_cast<pw_metadata *>(
             pw_registry_bind(d->registry, d->defaultMetadata, PW_TYPE_INTERFACE_Metadata, PW_VERSION_METADATA, 0));

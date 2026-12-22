@@ -477,7 +477,10 @@ PlayerCore::~PlayerCore()
     releaseReadReservations();
     releasePreparedLease();
     releaseActiveLease();
-    if (m_mediaResolver) m_mediaResolver->setLeaseInvalidatedCallback({});
+    if (m_mediaResolver) {
+        m_mediaResolver->setLeaseInvalidatedCallback({});
+        m_mediaResolver->setSourceReadinessChangedCallback({});
+    }
     m_sessionTracker->end(PlaybackSessionEvent::EndReason::Shutdown);
 }
 
@@ -3653,6 +3656,8 @@ void PlayerCore::insertTracksAt(int destinationRow, const QVector<Track> &tracks
         || (m_preparedNext.index >= 0 && clampedDest <= m_preparedNext.index);
     if (touchesActiveOrSuccessor) {
         m_backend->stabilizeGaplessHandoff();
+    } else {
+        m_backend->commitClaimedServiceHandoff();
     }
     emit aboutToAddTracks(accepted);
 
@@ -3664,6 +3669,8 @@ void PlayerCore::insertTracksAt(int destinationRow, const QVector<Track> &tracks
     const int insertAt = std::clamp(destinationRow, 0, static_cast<int>(m_queue.size()));
     const QString prevAnchor = insertAt > 0 ? m_queue.at(insertAt - 1).queueOccurrenceId : QString{};
     const QString nextAnchor = insertAt < m_queue.size() ? m_queue.at(insertAt).queueOccurrenceId : QString{};
+    const int oldQueueIndex = m_queueIndex;
+    const int oldPlayNextInsertIndex = m_playNextInsertIndex;
     int inserted = 0;
     QVector<Track> insertedTracks;
     QStringList ids;
@@ -3675,11 +3682,13 @@ void PlayerCore::insertTracksAt(int destinationRow, const QVector<Track> &tracks
         ids.push_back(occ.queueOccurrenceId);
         ++inserted;
     }
-    if (m_queueIndex >= insertAt) {
-        m_queueIndex += inserted;
+    if (oldQueueIndex >= insertAt) {
+        m_queueIndex = oldQueueIndex + inserted;
     }
-    if (m_playNextInsertIndex >= insertAt && m_playNextInsertIndex > m_queueIndex) {
-        m_playNextInsertIndex += inserted;
+    if (oldPlayNextInsertIndex > oldQueueIndex && oldPlayNextInsertIndex > insertAt) {
+        m_playNextInsertIndex = oldPlayNextInsertIndex + inserted;
+    } else if (oldQueueIndex >= insertAt && oldPlayNextInsertIndex == oldQueueIndex + 1) {
+        m_playNextInsertIndex = m_queueIndex + 1;
     }
     collapsePlayNextIfStale();
     const quint64 seq = nextQueueOpSeq();
@@ -4397,6 +4406,7 @@ int PlayerCore::redoDepthForActor(const QString &actorId) const
 PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const QString &actorId, QueueUndoOp &op, bool isRedo,
                                                 UndoPolicy policy, QueueUndoOp &inverseOut)
 {
+    m_backend->stabilizeGaplessHandoff();
     const QString key = normalizeActorId(actorId);
     const QString curOccBefore = currentOccurrenceId();
     const int curIdxBefore = m_queueIndex;
@@ -4407,7 +4417,8 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const QString &actorId, QueueUnd
     oldOrder.reserve(m_queue.size());
     for (const Track &t : m_queue) oldOrder.push_back(t.queueOccurrenceId);
 
-    const auto conflict = [](const QString &msg) -> UndoOutcome {
+    const auto conflict = [this](const QString &msg) -> UndoOutcome {
+        prepareNext();
         return {UndoStatus::Conflict, QStringLiteral("undo-conflict"), msg};
     };
 
@@ -4829,6 +4840,10 @@ PlayerCore::UndoOutcome PlayerCore::undoQueueEditForActor(const QString &actorId
         // Conflict preserves the actor's stack intact (never silently pops or skips).
         return outcome;
     }
+    it = m_actorUndoStacks.find(key);
+    if (it == m_actorUndoStacks.end() || it->undoStack.isEmpty()) {
+        return outcome;
+    }
     constexpr int kMaxQueueUndo = 64;
     it->undoStack.removeLast();
     it->redoStack.push_back(std::move(inverse));
@@ -4851,6 +4866,10 @@ PlayerCore::UndoOutcome PlayerCore::redoQueueEditForActor(const QString &actorId
     QueueUndoOp inverse;
     const UndoOutcome outcome = applyUndoOp(key, top, /*isRedo=*/true, policy, inverse);
     if (outcome.status != UndoStatus::Applied) {
+        return outcome;
+    }
+    it = m_actorUndoStacks.find(key);
+    if (it == m_actorUndoStacks.end() || it->redoStack.isEmpty()) {
         return outcome;
     }
     constexpr int kMaxQueueUndo = 64;
@@ -7384,7 +7403,8 @@ void PlayerCore::finishCurrentTrack(std::optional<PreResolvedAutoNext> preResolv
         m_backend->stop();
         return;
     }
-    const bool triggered = consumeNaturalCompletion();
+    const bool triggered = (endReason == PlaybackSessionEvent::EndReason::Natural)
+        && consumeNaturalCompletion();
     if (triggered) {
         AutoNext next = m_preparedNext;
         if (m_repeatMode == RepeatMode::One) {

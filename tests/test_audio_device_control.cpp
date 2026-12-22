@@ -212,6 +212,99 @@ private slots:
         QCOMPARE(resolver.resolve(QStringLiteral("alsa_card.a"), QStringLiteral("hw:3")).hwPath, QStringLiteral("hw:7"));
         QVERIFY(graph.profileSwitches.isEmpty());
     }
+
+    void readSnapshotSupportsNullContext()
+    {
+        FakeAudioGraph graph;
+        graph.cards = {{42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A")}};
+        graph.readDelayMs = 20;
+        std::optional<AudioDeviceControl::Snapshot> answer;
+        AudioDeviceControl::readSnapshot(nullptr, [&answer](const AudioDeviceControl::Snapshot &snap) {
+            answer = snap;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(answer.has_value(), 2000);
+        QVERIFY(AudioDeviceControl::findSelected(*answer, QStringLiteral("alsa_card.a"), QString()).has_value());
+
+        // Cached snapshot path with null context must also deliver.
+        std::optional<AudioDeviceControl::Snapshot> cachedAnswer;
+        AudioDeviceControl::readSnapshot(nullptr, [&cachedAnswer](const AudioDeviceControl::Snapshot &snap) {
+            cachedAnswer = snap;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(cachedAnswer.has_value(), 2000);
+        QVERIFY(AudioDeviceControl::findSelected(*cachedAnswer, QStringLiteral("alsa_card.a"), QString()).has_value());
+    }
+
+    void takeOverAndReleaseUseLiveProfileIndicesAndRejectMissingOffProfile()
+    {
+        QVector<QPair<int, int>> switches;
+        bool includeOff = true;
+        int liveOffIdx = 7;
+        int liveAudioIdx = 9;
+        const auto prev = AudioDeviceControl::setTooling({
+            [] { return true; },
+            [&]() -> std::optional<QByteArray> {
+                QJsonArray profiles;
+                if (includeOff) {
+                    profiles.append(QJsonObject{{QStringLiteral("index"), liveOffIdx},
+                                                {QStringLiteral("name"), QStringLiteral("off")},
+                                                {QStringLiteral("available"), QStringLiteral("yes")},
+                                                {QStringLiteral("priority"), 0}});
+                }
+                profiles.append(QJsonObject{{QStringLiteral("index"), liveAudioIdx},
+                                            {QStringLiteral("name"), QStringLiteral("output:analog-stereo")},
+                                            {QStringLiteral("available"), QStringLiteral("yes")},
+                                            {QStringLiteral("priority"), 100}});
+                const QJsonObject props{
+                    {QStringLiteral("device.api"), QStringLiteral("alsa")},
+                    {QStringLiteral("api.alsa.path"), QStringLiteral("hw:4")},
+                    {QStringLiteral("api.alsa.card"), QStringLiteral("4")},
+                    {QStringLiteral("device.name"), QStringLiteral("alsa_card.live")},
+                    {QStringLiteral("device.description"), QStringLiteral("Live DAC")},
+                };
+                const QJsonObject params{
+                    {QStringLiteral("Profile"),
+                     QJsonArray{QJsonObject{{QStringLiteral("index"), liveAudioIdx},
+                                            {QStringLiteral("name"), QStringLiteral("output:analog-stereo")}}}},
+                    {QStringLiteral("EnumProfile"), profiles},
+                };
+                const QJsonArray arr{QJsonObject{
+                    {QStringLiteral("id"), 55},
+                    {QStringLiteral("type"), QStringLiteral("PipeWire:Interface:Device")},
+                    {QStringLiteral("info"), QJsonObject{{QStringLiteral("props"), props}, {QStringLiteral("params"), params}}},
+                }};
+                return QJsonDocument(arr).toJson(QJsonDocument::Compact);
+            },
+            [&](int pwId, int profileIndex, QString *) {
+                switches.append({pwId, profileIndex});
+                return true;
+            },
+            {},
+        });
+        const auto restore = qScopeGuard([&prev] { AudioDeviceControl::setTooling(prev); });
+
+        // Caller holds stale profile indices (0 and 1); takeOver and release must use live indices (7 and 9).
+        AudioDeviceControl::DeviceState stale;
+        stale.pwId = 55;
+        stale.cardIndex = 4;
+        stale.hwPath = QStringLiteral("hw:4");
+        stale.stableId = QStringLiteral("alsa_card.live");
+        stale.description = QStringLiteral("Live DAC");
+        stale.offProfileIndex = 0;
+        stale.bestAudioProfileIndex = 1;
+
+        QString err;
+        QVERIFY(AudioDeviceControl::takeOver(stale, &err));
+        QVERIFY(AudioDeviceControl::release(stale, -1, &err));
+        const QVector<QPair<int, int>> expected{{55, 7}, {55, 9}};
+        QCOMPARE(switches, expected);
+
+        // When the live device has no "off" profile, takeOver must fail instead of falling back to profile 0.
+        includeOff = false;
+        switches.clear();
+        QVERIFY(!AudioDeviceControl::takeOver(stale, &err));
+        QVERIFY(!err.isEmpty());
+        QVERIFY(switches.isEmpty());
+    }
 };
 
 QTEST_GUILESS_MAIN(AudioDeviceControlTest)

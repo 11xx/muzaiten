@@ -2512,6 +2512,82 @@ private slots:
             QCOMPARE(successor.last().endReason, PlaybackSessionEvent::EndReason::Natural);
         }
     }
+
+    void profileFlagsControlSoftVolumeAndReplayGain()
+    {
+        GStreamerPlaybackBackend backend;
+
+        // Default shared profile has software volume enabled and ReplayGain disabled.
+        PlaybackProfile shared;
+        shared.mode = QStringLiteral("shared");
+        shared.softwareVolume = true;
+        shared.replayGain = false;
+        backend.setProfile(shared);
+        QVERIFY(backend.playbinSoftVolumeEnabled());
+        QVERIFY(!backend.playbinReplayGainActive());
+
+        // Disabling software volume clears GST_PLAY_FLAG_SOFT_VOLUME on playbin.
+        PlaybackProfile noSoftVol = shared;
+        noSoftVol.softwareVolume = false;
+        backend.setProfile(noSoftVol);
+        QVERIFY(!backend.playbinSoftVolumeEnabled());
+        QVERIFY(!backend.playbinReplayGainActive());
+
+        // Enabling ReplayGain in shared mode wires rgvolume when available.
+        PlaybackProfile withRg = shared;
+        withRg.replayGain = true;
+        backend.setProfile(withRg);
+        QVERIFY(backend.playbinSoftVolumeEnabled());
+        GstElementFactory *rgFactory = gst_element_factory_find("rgvolume");
+        const bool hasRgPlugin = (rgFactory != nullptr);
+        if (rgFactory != nullptr) gst_object_unref(rgFactory);
+        QCOMPARE(backend.playbinReplayGainActive(), hasRgPlugin);
+
+        // Bit-perfect mode clears GST_PLAY_FLAG_SOFT_VOLUME and never attaches rgvolume.
+        PlaybackProfile bitPerfect = withRg;
+        bitPerfect.mode = QStringLiteral("bit-perfect");
+        backend.setProfile(bitPerfect);
+        QVERIFY(!backend.playbinSoftVolumeEnabled());
+        QVERIFY(!backend.playbinReplayGainActive());
+    }
+
+    void localRestoreSeekRoutesThroughIssueSeekAndCoalescesScrubs()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString wavPath = dir.filePath(QStringLiteral("restore-scrub.wav"));
+        QVERIFY(writeToneWav(wavPath, 440.0, 5000));
+
+        GStreamerPlaybackBackend backend;
+        PlaybackProfile profile;
+        profile.mode = QStringLiteral("shared");
+        profile.releaseSinkOnPause = true;
+        backend.setProfile(profile);
+
+        QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
+        backend.play(QUrl::fromLocalFile(wavPath));
+        QTRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing
+                                     && backend.position() >= 250,
+                                 5000);
+
+        // Soft-pause releases the sink and remembers the resume position.
+        backend.pause();
+        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Paused, 3000);
+        backend.seek(1200);
+        QCOMPARE(backend.position(), 1200);
+
+        // Resume triggers a local position restore; immediately scrubbing while the
+        // restore seek is pending/in-flight must coalesce cleanly without error.
+        backend.resume();
+        backend.seek(2400);
+        backend.seek(3100);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing
+                                     && backend.position() >= 2900
+                                     && backend.position() <= 4500,
+                                 5000);
+        QCOMPARE(errors.count(), 0);
+        backend.stop();
+    }
 };
 
 QTEST_GUILESS_MAIN(GStreamerPlaybackTest)

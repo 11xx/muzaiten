@@ -347,6 +347,9 @@ private slots:
     void pausedRowRemovalDefersDurableStartUntilPlay();
     void pausedAndStagedResolveFailureStopsWithoutAudibleSkip();
     void audibleUserStartResolveFailureStillSkipsForward();
+    void insertTracksAtPreservesPlayNextAboveCurrentAndAfterBoundary();
+    void undoAndRedoStabilizeGaplessHandoffBeforeMutatingQueue();
+    void seekPastEndDoesNotConsumeStopAfterCompletions();
 
 private:
     // A natural end as the backend reports it: the preloaded row takes over
@@ -5469,6 +5472,96 @@ void PlayerCoreTest::audibleUserStartResolveFailureStillSkipsForward()
     QCOMPARE(m_core->currentTrack().path, QStringLiteral("/next"));
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
     QCOMPARE(m_backend->playedUrls.last(), QUrl::fromLocalFile(QStringLiteral("/next")));
+}
+
+void PlayerCoreTest::insertTracksAtPreservesPlayNextAboveCurrentAndAfterBoundary()
+{
+    // Queue: [/a, /b, /c, /d], playing /c at index 2, play-next /pn at index 3 (playNextInsertIndex = 4).
+    m_core->resetQueue(makeTracks({"/a", "/b", "/c", "/d"}), 0);
+    m_core->playAt(2);
+    m_core->playTracksNext(makeTracks({"/pn"}));
+    QCOMPARE(m_core->queueIndex(), 2);
+    QCOMPARE(m_core->playNextInsertIndex(), 4);
+
+    // 1. Inserting 3 tracks above m_queueIndex (at row 1) shifts both m_queueIndex (2->5)
+    //    and m_playNextInsertIndex (4->7), keeping /pn at row 6 inside [6, 7).
+    m_core->insertTracksAt(1, makeTracks({"/x1", "/x2", "/x3"}));
+    QCOMPARE(m_core->queueIndex(), 5);
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/c"));
+    QCOMPARE(m_core->playNextInsertIndex(), 7);
+    QCOMPARE(m_core->queue().at(6).path, QStringLiteral("/pn"));
+
+    // 2. Inserting a normal track right at playNextInsertIndex (row 7) places it AFTER
+    //    the play-next block without absorbing it into the play-next region.
+    m_core->insertTracksAt(7, makeTracks({"/after-pn"}));
+    QCOMPARE(m_core->queueIndex(), 5);
+    QCOMPARE(m_core->playNextInsertIndex(), 7);
+    QCOMPARE(m_core->queue().at(6).path, QStringLiteral("/pn"));
+    QCOMPARE(m_core->queue().at(7).path, QStringLiteral("/after-pn"));
+
+    // 3. Inserting strictly inside the play-next block (row 6) expands the region end (7->8).
+    m_core->insertTracksAt(6, makeTracks({"/inside-pn"}));
+    QCOMPARE(m_core->queueIndex(), 5);
+    QCOMPARE(m_core->playNextInsertIndex(), 8);
+    QCOMPARE(m_core->queue().at(6).path, QStringLiteral("/inside-pn"));
+    QCOMPARE(m_core->queue().at(7).path, QStringLiteral("/pn"));
+}
+
+void PlayerCoreTest::undoAndRedoStabilizeGaplessHandoffBeforeMutatingQueue()
+{
+    m_core->resetQueue(makeTracks({"/a", "/b", "/c"}), 0);
+    m_core->playAt(0);
+    m_core->insertTracksAt(1, makeTracks({"/inserted"}));
+    QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/inserted"));
+
+    // 1. Undo calls stabilizeGaplessHandoff() before mutating the queue; if a sink-started
+    //    handoff commits onto /inserted during stabilizeGaplessHandoff(), undo must detect
+    //    that /inserted is now actively playing and refuse with UndoStatus::Conflict.
+    const int stabilizesBefore = m_backend->stabilizeCalls;
+    m_backend->commitOnStabilize = true;
+    const auto outcome = m_core->undoQueueEditForActor(PlayerCore::defaultActorId());
+    QCOMPARE(m_backend->stabilizeCalls, stabilizesBefore + 1);
+    QCOMPARE(outcome.status, PlayerCore::UndoStatus::Conflict);
+    QCOMPARE(m_core->queueIndex(), 1);
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/inserted"));
+
+    // 2. Normal undo and redo of a non-conflicting edit each call stabilizeGaplessHandoff().
+    m_core->insertTracksAt(3, makeTracks({"/tail"}));
+    const int beforeUndo = m_backend->stabilizeCalls;
+    QVERIFY(m_core->undoQueueEdit());
+    QCOMPARE(m_backend->stabilizeCalls, beforeUndo + 1);
+    const int beforeRedo = m_backend->stabilizeCalls;
+    QVERIFY(m_core->redoQueueEdit());
+    QCOMPARE(m_backend->stabilizeCalls, beforeRedo + 1);
+}
+
+void PlayerCoreTest::seekPastEndDoesNotConsumeStopAfterCompletions()
+{
+    Track t1 = makeTrack(QStringLiteral("/t1"));
+    t1.durationMs = 10000;
+    Track t2 = makeTrack(QStringLiteral("/t2"));
+    t2.durationMs = 10000;
+    Track t3 = makeTrack(QStringLiteral("/t3"));
+    t3.durationMs = 10000;
+
+    m_core->resetQueue({t1, t2, t3}, 0);
+    m_core->playAt(0);
+    m_backend->durationMs = 10000;
+    m_core->armStopAfterCompletions(1);
+    QCOMPARE(m_core->stopAfterStatus().mode, PlayerCore::StopAfterMode::NaturalCompletions);
+    QCOMPARE(m_core->stopAfterStatus().remainingCompletions, 1);
+
+    // Seeking past the end is a user skip, not a natural completion, so stop-after stays armed.
+    m_core->seekTo(12000);
+    QCOMPARE(m_core->queueIndex(), 1);
+    QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
+    QCOMPARE(m_core->stopAfterStatus().mode, PlayerCore::StopAfterMode::NaturalCompletions);
+    QCOMPARE(m_core->stopAfterStatus().remainingCompletions, 1);
+
+    // A genuine natural completion then consumes the remaining count and triggers stop-after.
+    emit m_backend->finished();
+    QCOMPARE(m_core->stopAfterStatus().mode, PlayerCore::StopAfterMode::None);
+    QCOMPARE(m_backend->state(), PlaybackBackend::State::Paused);
 }
 
 QTEST_GUILESS_MAIN(PlayerCoreTest)

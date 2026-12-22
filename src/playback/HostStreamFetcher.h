@@ -217,6 +217,7 @@ private:
     bool m_seekInFlight = false;
     bool m_sequentialSeekRejected = false;
     qint64 m_forwardSkipTarget = -1;
+    quint64 m_streamEpoch = 0;
     qint64 m_streamWriteOffset = 0;
     qint64 m_expectedStartOffset = 0;
     qint64 m_declaredResponseTotal = -1;

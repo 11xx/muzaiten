@@ -25,12 +25,16 @@ struct GstPlaybackTiming::Observation {
 
     void mark(Stage stage, bool ok = true, const char *reason = nullptr)
     {
-        const std::lock_guard lock(mutex);
-        if (closed || finished[stage] || (stage == Rendered && !playingRequested)) return;
-        finished[stage] = true;
-        if (stage == Rendered) watchSink.store(false, std::memory_order_relaxed);
-        PlaybackTiming::mark(attempt, names[stage], ok, reason);
-        if (stage == Rendered && ok && rendered) rendered(attempt);
+        std::function<void(quint64)> onRendered;
+        {
+            const std::lock_guard lock(mutex);
+            if (closed || finished[stage] || (stage == Rendered && !playingRequested)) return;
+            finished[stage] = true;
+            if (stage == Rendered) watchSink.store(false, std::memory_order_relaxed);
+            PlaybackTiming::mark(attempt, names[stage], ok, reason);
+            if (stage == Rendered && ok && rendered) onRendered = rendered;
+        }
+        if (onRendered) onRendered(attempt);
     }
 
     void close(const char *reason = nullptr)

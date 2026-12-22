@@ -2494,6 +2494,215 @@ private slots:
         QCOMPARE(backend.lastErrorCode(), u"seek_failed"_s);
         backend.stop();
     }
+
+    void backwardSeekDuringReadAndSmallBufferForwardSkipNeverDropBytes()
+    {
+        // Build deterministic 320 KiB payload where every 4-byte word encodes its index.
+        constexpr qint64 kTotalBytes = 320 * 1024;
+        QByteArray payload(static_cast<qsizetype>(kTotalBytes), Qt::Uninitialized);
+        for (qint64 i = 0; i < kTotalBytes / 4; ++i) {
+            const quint32 v = static_cast<quint32>(i);
+            std::memcpy(payload.data() + i * 4, &v, 4);
+        }
+
+        // 1. Concurrent backward in-buffer seeks while chunks trickle into a small buffer
+        //    must retain spillover bytes and deliver an exact byte-for-byte stream.
+        {
+            QTcpServer server;
+            QVERIFY(server.listen(QHostAddress::LocalHost));
+            QPointer<QTcpSocket> activeSocket;
+            qint64 sent = 0;
+            QTimer trickle;
+            trickle.setInterval(2);
+            connect(&server, &QTcpServer::newConnection, &server, [&] {
+                auto *socket = server.nextPendingConnection();
+                activeSocket = socket;
+                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+                connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                    if (!socket->peek(4096).contains("\r\n\r\n")) return;
+                    socket->readAll();
+                    socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: "
+                                  + QByteArray::number(payload.size()) + "\r\nConnection: close\r\n\r\n");
+                    // Send initial 48 KiB immediately, then trickle 16 KiB per tick.
+                    const qint64 first = 48 * 1024;
+                    socket->write(payload.constData(), first);
+                    sent = first;
+                    trickle.start();
+                });
+            });
+            connect(&trickle, &QTimer::timeout, &server, [&] {
+                if (!activeSocket || sent >= payload.size()) {
+                    trickle.stop();
+                    if (activeSocket) activeSocket->disconnectFromHost();
+                    return;
+                }
+                const qint64 chunk = std::min<qint64>(16 * 1024, payload.size() - sent);
+                activeSocket->write(payload.constData() + sent, chunk);
+                sent += chunk;
+            });
+
+            HostStreamFetcher fetcher;
+            NetworkStreamRequest req;
+            req.url = QUrl(QStringLiteral("http://127.0.0.1:%1/spillover").arg(server.serverPort()));
+            req.deliveryKind = u"loopback-gateway"_s;
+            req.representation.mode = StreamRepresentation::Mode::Sequential;
+            req.bufferCapacityBytes = 64 * 1024;
+            req.bitrateKbps = 512;
+
+            auto session = fetcher.open(std::move(req));
+            QTRY_VERIFY_WITH_TIMEOUT(session->stats().windowEnd >= 48 * 1024, 3000);
+
+            // Read forward near the end of the 64 KiB buffer, then seek back to 0 repeatedly
+            // while network chunks are arriving, triggering the TOCTOU spillover path.
+            QByteArray collected;
+            collected.reserve(static_cast<qsizetype>(kTotalBytes));
+            int backwardSeeks = 0;
+            QElapsedTimer guard;
+            guard.start();
+            while (collected.size() < payload.size() && guard.elapsed() < 8000) {
+                if (backwardSeeks < 4) {
+                    const auto st = session->stats();
+                    if (st.readOffset >= 32 * 1024 && st.windowStart == 0 && !st.eof) {
+                        QVERIFY(session->requestSeek(0));
+                        collected.clear();
+                        ++backwardSeeks;
+                    }
+                }
+                qint64 offset = -1;
+                const QByteArray slice = session->readBytes(4096, &offset);
+                if (!slice.isEmpty()) {
+                    QCOMPARE(offset, static_cast<qint64>(collected.size()));
+                    const QByteArray expected = payload.mid(static_cast<qsizetype>(offset), slice.size());
+                    QCOMPARE(slice, expected);
+                    collected.append(slice);
+                } else {
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                }
+            }
+            QCOMPARE(collected.size(), payload.size());
+            QCOMPARE(collected, payload);
+            session->cancel();
+        }
+
+        // 2. Forward-skip with a 16 KiB buffer (smaller than 64 KiB reply read chunk)
+        //    must land cleanly at the exact target offset without dropping trailing bytes.
+        {
+            QTcpServer server;
+            QVERIFY(server.listen(QHostAddress::LocalHost));
+            connect(&server, &QTcpServer::newConnection, &server, [&] {
+                auto *socket = server.nextPendingConnection();
+                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+                connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                    if (!socket->peek(4096).contains("\r\n\r\n")) return;
+                    socket->readAll();
+                    socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: "
+                                  + QByteArray::number(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload);
+                    socket->disconnectFromHost();
+                });
+            });
+
+            HostStreamFetcher fetcher;
+            NetworkStreamRequest req;
+            req.url = QUrl(QStringLiteral("http://127.0.0.1:%1/small-skip").arg(server.serverPort()));
+            req.deliveryKind = u"loopback-gateway"_s;
+            req.representation.mode = StreamRepresentation::Mode::Sequential;
+            req.bufferCapacityBytes = 16 * 1024;
+            req.allowSequentialForwardSkip = true;
+
+            auto session = fetcher.open(std::move(req));
+            QTRY_VERIFY_WITH_TIMEOUT(session->stats().windowEnd >= 16 * 1024, 3000);
+
+            constexpr qint64 kSkipTarget = 100 * 1024;
+            QVERIFY(session->requestSeek(kSkipTarget));
+
+            QByteArray tail;
+            tail.reserve(static_cast<qsizetype>(kTotalBytes - kSkipTarget));
+            QElapsedTimer guard;
+            guard.start();
+            while (tail.size() < (kTotalBytes - kSkipTarget) && guard.elapsed() < 8000) {
+                qint64 offset = -1;
+                const QByteArray slice = session->readBytes(4096, &offset);
+                if (!slice.isEmpty()) {
+                    QCOMPARE(offset, kSkipTarget + static_cast<qint64>(tail.size()));
+                    const QByteArray expected = payload.mid(static_cast<qsizetype>(offset), slice.size());
+                    QCOMPARE(slice, expected);
+                    tail.append(slice);
+                } else {
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                }
+            }
+            QCOMPARE(tail.size(), static_cast<qsizetype>(kTotalBytes - kSkipTarget));
+            QCOMPARE(tail, payload.mid(static_cast<qsizetype>(kSkipTarget)));
+            session->cancel();
+        }
+    }
+
+    void purgeServiceOpeningsRevokesActiveRangeContinuation()
+    {
+        const QByteArray wav = makeToneWavBytes(440.0, 4000, 44100);
+        QVERIFY(wav.size() > 160 * 1024);
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QPointer<QTcpSocket> firstSocket;
+        int requests = 0;
+
+        connect(&server, &QTcpServer::newConnection, &server, [&] {
+            auto *socket = server.nextPendingConnection();
+            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                if (!socket->peek(4096).contains("\r\n\r\n")) return;
+                socket->readAll();
+                ++requests;
+                if (requests == 1) {
+                    firstSocket = socket;
+                    socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\n"
+                                  "ETag: \"rev-1\"\r\nContent-Length: "
+                                  + QByteArray::number(wav.size()) + "\r\nConnection: keep-alive\r\n\r\n"
+                                  + wav.left(128 * 1024));
+                } else {
+                    socket->write("HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\n"
+                                  "ETag: \"rev-1\"\r\nContent-Range: bytes "
+                                  + QByteArray::number(128 * 1024) + "-" + QByteArray::number(wav.size() - 1)
+                                  + "/" + QByteArray::number(wav.size()) + "\r\nContent-Length: "
+                                  + QByteArray::number(wav.size() - 128 * 1024) + "\r\nConnection: close\r\n\r\n"
+                                  + wav.mid(128 * 1024));
+                    socket->disconnectFromHost();
+                }
+            });
+        });
+
+        GStreamerPlaybackBackend backend;
+        backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
+        backend.setServiceSourceCheck([](const QUrl &) { return true; });
+        const QUrl url(QStringLiteral("http://127.0.0.1:%1/revoke-cont").arg(server.serverPort()));
+
+        PlaybackBackend::ServiceStreamInfo info;
+        info.deliveryKind = u"loopback-gateway"_s;
+        info.extensionId = u"example.fetcher"_s;
+        info.connectionId = u"conn-1"_s;
+        info.leaseId = u"lease-1"_s;
+        info.openingKey = u"example.fetcher:revoke-cont"_s;
+        info.durationMs = 4000;
+        info.representation.mode = StreamRepresentation::Mode::Ranged;
+        info.representation.contentLength = wav.size();
+        info.representation.etag = u"\"rev-1\""_s;
+        backend.setSourceIdentity(MediaRef{u"example.fetcher"_s, u"revoke-cont"_s}.toUri(), url);
+        backend.setServiceStreamInfo(url, info);
+        backend.play(url);
+
+        QTRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing && backend.position() >= 100, 3000);
+        QVERIFY(firstSocket != nullptr);
+        QCOMPARE(requests, 1);
+
+        // Revoking the active lease prevents any further HTTP Range continuation after disconnect.
+        backend.purgeServiceOpenings(u"example.fetcher"_s, u"conn-1"_s, u"lease-1"_s);
+        firstSocket->disconnectFromHost();
+
+        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Error, 5000);
+        QCOMPARE(backend.lastErrorCode(), u"continuation_rejected"_s);
+        QCOMPARE(requests, 1);
+        backend.stop();
+    }
 };
 
 QTEST_GUILESS_MAIN(HostStreamFetcherTest)

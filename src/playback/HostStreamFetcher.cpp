@@ -134,7 +134,23 @@ struct HostStreamSession::WorkerContext {
     bool isContinuationRequest = false;
     bool sentRangeHeader = false;
     quint64 replyGeneration = 0;
+    quint64 streamEpoch = 0;
     qint64 lastReplyBytesAvailable = 0;
+    QByteArray pendingBytes;
+    qsizetype pendingOffset = 0;
+
+    qint64 pendingBytesRemaining() const
+    {
+        return pendingOffset < pendingBytes.size()
+            ? static_cast<qint64>(pendingBytes.size() - pendingOffset)
+            : 0;
+    }
+
+    void clearPendingBytes()
+    {
+        pendingBytes.clear();
+        pendingOffset = 0;
+    }
 };
 
 class HostStreamFetcher::Worker final : public QObject {
@@ -224,10 +240,14 @@ public:
         drainReply(session, ctx->replyGeneration);
     }
 
-    void reopenRangeSession(const std::shared_ptr<HostStreamSession> &session, qint64 offset)
+    void reopenRangeSession(const std::shared_ptr<HostStreamSession> &session, qint64 offset, quint64 epoch)
     {
         if (!session || session->isCancelled()) return;
         if (session->m_request.representation.mode != StreamRepresentation::Mode::Ranged) return;
+        {
+            std::lock_guard lock(session->m_mutex);
+            if (epoch != session->m_streamEpoch) return;
+        }
         abortCurrentReply(session);
         if (session->isExpired() || !session->mayContinueNow()) {
             rejectContinuation(session, QStringLiteral("Stream handle expired before continuation"));
@@ -267,6 +287,7 @@ private:
         ctx->replyFinished = false;
         ctx->replyError = QNetworkReply::NoError;
         ctx->lastReplyBytesAvailable = 0;
+        ctx->clearPendingBytes();
     }
 
     void ensureStallTimer(const std::shared_ptr<HostStreamSession> &session)
@@ -328,6 +349,7 @@ private:
 
         {
             std::lock_guard lock(session->m_mutex);
+            ctx->streamEpoch = session->m_streamEpoch;
             session->m_lastNetworkActivityMs = HostStreamSession::monotonicMs();
             session->m_watermarks.noteReadResumed(session->m_lastNetworkActivityMs);
         }
@@ -449,6 +471,7 @@ private:
         ctx->headersValidated = true;
         {
             std::lock_guard lock(session->m_mutex);
+            ctx->streamEpoch = session->m_streamEpoch;
             session->m_lastNetworkActivityMs = HostStreamSession::monotonicMs();
             session->m_watermarks.noteReadResumed(session->m_lastNetworkActivityMs);
         }
@@ -463,11 +486,16 @@ private:
         if (!validateHeadersIfNeeded(session, gen)) return;
 
         while (ctx->reply != nullptr && ctx->replyGeneration == gen && !session->isCancelled()) {
-            const qint64 available = ctx->reply->bytesAvailable();
-            if (available > ctx->lastReplyBytesAvailable) {
-                ctx->lastReplyBytesAvailable = available;
-                std::lock_guard lock(session->m_mutex);
-                session->m_lastNetworkActivityMs = HostStreamSession::monotonicMs();
+            const qint64 pendingAvail = ctx->pendingBytesRemaining();
+            qint64 available = pendingAvail;
+            if (pendingAvail == 0) {
+                ctx->clearPendingBytes();
+                available = ctx->reply->bytesAvailable();
+                if (available > ctx->lastReplyBytesAvailable) {
+                    ctx->lastReplyBytesAvailable = available;
+                    std::lock_guard lock(session->m_mutex);
+                    session->m_lastNetworkActivityMs = HostStreamSession::monotonicMs();
+                }
             }
             if (available <= 0) break;
 
@@ -476,7 +504,7 @@ private:
             std::optional<StreamContinuationState> pausedNotify;
             {
                 std::lock_guard lock(session->m_mutex);
-                if (session->m_fatalError || session->m_rejected) {
+                if (session->m_fatalError || session->m_rejected || ctx->streamEpoch != session->m_streamEpoch) {
                     abortCurrentReply(session);
                     return;
                 }
@@ -513,86 +541,141 @@ private:
             }
             if (maxTake <= 0) break;
 
-            const QByteArray chunk = ctx->reply->read(maxTake);
-            ctx->lastReplyBytesAvailable = ctx->reply ? ctx->reply->bytesAvailable() : 0;
-            if (chunk.isEmpty()) break;
+            bool fromNetwork = false;
+            QByteArray freshChunk;
+            const char *srcData = nullptr;
+            qint64 srcLen = 0;
+            if (pendingAvail == 0) {
+                freshChunk = ctx->reply->read(maxTake);
+                ctx->lastReplyBytesAvailable = ctx->reply ? ctx->reply->bytesAvailable() : 0;
+                if (freshChunk.isEmpty()) break;
+                fromNetwork = true;
+                srcData = freshChunk.constData();
+                srcLen = freshChunk.size();
+            } else {
+                srcData = ctx->pendingBytes.constData() + ctx->pendingOffset;
+                srcLen = pendingAvail;
+            }
 
             bool adaptiveManifestDetected = false;
             bool emitFirstByte = false;
             bool emitLowWatermark = false;
+            bool pausedAfterSpill = false;
+            bool staleEpoch = false;
             std::optional<StreamContinuationState> activeNotify;
 
             {
                 std::lock_guard lock(session->m_mutex);
-                if (session->m_fatalError || session->m_rejected) {
-                    abortCurrentReply(session);
-                    return;
-                }
-
-                // Sniff the initial bytes at offset 0 for adaptive manifests and WAV byteRate.
-                if (!session->m_sniffChecked && session->m_streamWriteOffset < 128) {
-                    const qsizetype need = static_cast<qsizetype>(128 - session->m_sniffPrefix.size());
-                    if (need > 0) {
-                        session->m_sniffPrefix.append(chunk.left(need));
-                    }
-                    if (looksLikeAdaptiveManifest(session->m_sniffPrefix)) {
-                        adaptiveManifestDetected = true;
-                    } else if (session->m_sniffPrefix.size() >= 44) {
-                        session->m_watermarks.observeWavHeader(session->m_sniffPrefix);
-                        session->m_sniffChecked = true;
-                    }
-                }
-
-                if (!adaptiveManifestDetected) {
-                    const qint64 now = HostStreamSession::monotonicMs();
-                    session->m_watermarks.noteNetworkChunk(chunk.size(), now);
-                    session->m_lastNetworkActivityMs = now;
-                    session->m_totalBytesReceived += chunk.size();
-                    session->m_hasReadAnyBodyBytes = true;
-                    session->m_waitingForInitialBytes = false;
-                    session->m_reopeningForSeek = false;
-                    session->m_continuationStallMarkedForCurrentHold = false;
-                    if (session->setContinuationStateLocked(StreamContinuationState::Active)) {
-                        activeNotify = StreamContinuationState::Active;
-                    }
-
-                    if (!session->m_firstByteReceived) {
-                        session->m_firstByteReceived = true;
-                        emitFirstByte = true;
-                    }
-
-                    if (session->m_forwardSkipTarget >= 0) {
-                        const qint64 accepted = session->m_buffer.append(chunk);
-                        session->m_streamWriteOffset = session->m_buffer.windowEnd();
-                        if (session->m_buffer.windowEnd() <= session->m_forwardSkipTarget) {
-                            session->m_buffer.advanceReadToEnd();
-                        } else {
-                            session->m_buffer.seekWithinBuffer(session->m_forwardSkipTarget);
-                            session->m_forwardSkipTarget = -1;
+                if (session->m_fatalError || session->m_rejected || ctx->streamEpoch != session->m_streamEpoch) {
+                    staleEpoch = true;
+                } else {
+                    if (fromNetwork) {
+                        // Sniff the initial bytes at offset 0 for adaptive manifests and WAV byteRate.
+                        if (!session->m_sniffChecked && session->m_streamWriteOffset < 128) {
+                            const qsizetype need = static_cast<qsizetype>(128 - session->m_sniffPrefix.size());
+                            if (need > 0) {
+                                session->m_sniffPrefix.append(freshChunk.left(need));
+                            }
+                            if (looksLikeAdaptiveManifest(session->m_sniffPrefix)) {
+                                adaptiveManifestDetected = true;
+                            } else if (session->m_sniffPrefix.size() >= 44) {
+                                session->m_watermarks.observeWavHeader(session->m_sniffPrefix);
+                                session->m_sniffChecked = true;
+                            }
                         }
-                        Q_UNUSED(accepted);
-                    } else {
-                        const qint64 accepted = session->m_buffer.append(chunk);
-                        session->m_streamWriteOffset = session->m_buffer.windowEnd();
-                        Q_UNUSED(accepted);
                     }
 
-                    if (!session->m_lowWatermarkMarked
-                        && session->m_watermarks.crossedLowWatermark(session->m_buffer.bufferedAheadBytes(), false)) {
-                        session->m_lowWatermarkMarked = true;
-                        emitLowWatermark = true;
-                    }
-                    if (session->m_forwardSkipTarget < 0
-                        && !session->m_buffer.eof()
-                        && session->m_watermarks.shouldPauseReading(session->m_buffer.bufferedAheadBytes())) {
-                        session->m_pausedAtHighWatermark = true;
-                        if (session->setContinuationStateLocked(StreamContinuationState::PausedAtHighWatermark)) {
-                            activeNotify = StreamContinuationState::PausedAtHighWatermark;
+                    if (!adaptiveManifestDetected) {
+                        const qint64 now = HostStreamSession::monotonicMs();
+                        if (fromNetwork) {
+                            session->m_watermarks.noteNetworkChunk(freshChunk.size(), now);
+                            session->m_lastNetworkActivityMs = now;
+                            session->m_totalBytesReceived += freshChunk.size();
+                        }
+                        session->m_hasReadAnyBodyBytes = true;
+                        session->m_waitingForInitialBytes = false;
+                        session->m_reopeningForSeek = false;
+                        session->m_continuationStallMarkedForCurrentHold = false;
+                        if (session->setContinuationStateLocked(StreamContinuationState::Active)) {
+                            activeNotify = StreamContinuationState::Active;
+                        }
+
+                        if (!session->m_firstByteReceived) {
+                            session->m_firstByteReceived = true;
+                            emitFirstByte = true;
+                        }
+
+                        // Append without ever dropping already-read bytes: a concurrent backward
+                        // in-buffer seek or a small buffer during forward-skip can leave less free
+                        // space than srcLen. Retain any unaccepted tail in ctx->pendingBytes.
+                        qint64 consumed = 0;
+                        while (consumed < srcLen) {
+                            const qint64 remaining = srcLen - consumed;
+                            if (session->m_forwardSkipTarget >= 0) {
+                                const qint64 accepted = session->m_buffer.append(srcData + consumed, remaining);
+                                if (accepted > 0) {
+                                    consumed += accepted;
+                                    session->m_streamWriteOffset = session->m_buffer.windowEnd();
+                                    if (session->m_buffer.windowEnd() <= session->m_forwardSkipTarget) {
+                                        session->m_buffer.advanceReadToEnd();
+                                    } else {
+                                        session->m_buffer.seekWithinBuffer(session->m_forwardSkipTarget);
+                                        session->m_forwardSkipTarget = -1;
+                                    }
+                                } else if (session->m_buffer.windowEnd() <= session->m_forwardSkipTarget) {
+                                    session->m_buffer.advanceReadToEnd();
+                                } else {
+                                    break;
+                                }
+                            } else {
+                                const qint64 accepted = session->m_buffer.append(srcData + consumed, remaining);
+                                consumed += accepted;
+                                session->m_streamWriteOffset = session->m_buffer.windowEnd();
+                                if (accepted == 0 || consumed < srcLen) {
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (consumed < srcLen) {
+                            if (fromNetwork) {
+                                ctx->pendingBytes = freshChunk.mid(static_cast<qsizetype>(consumed));
+                                ctx->pendingOffset = 0;
+                            } else {
+                                ctx->pendingOffset += static_cast<qsizetype>(consumed);
+                            }
+                            pausedAfterSpill = true;
+                            session->m_pausedAtHighWatermark = true;
+                            if (session->m_continuationState != StreamContinuationState::Stalled
+                                && session->setContinuationStateLocked(StreamContinuationState::PausedAtHighWatermark)) {
+                                activeNotify = StreamContinuationState::PausedAtHighWatermark;
+                            }
+                        } else if (!fromNetwork) {
+                            ctx->clearPendingBytes();
+                        }
+
+                        if (!session->m_lowWatermarkMarked
+                            && session->m_watermarks.crossedLowWatermark(session->m_buffer.bufferedAheadBytes(), false)) {
+                            session->m_lowWatermarkMarked = true;
+                            emitLowWatermark = true;
+                        }
+                        if (!pausedAfterSpill
+                            && session->m_forwardSkipTarget < 0
+                            && !session->m_buffer.eof()
+                            && session->m_watermarks.shouldPauseReading(session->m_buffer.bufferedAheadBytes())) {
+                            session->m_pausedAtHighWatermark = true;
+                            if (session->setContinuationStateLocked(StreamContinuationState::PausedAtHighWatermark)) {
+                                activeNotify = StreamContinuationState::PausedAtHighWatermark;
+                            }
                         }
                     }
                 }
             }
 
+            if (staleEpoch) {
+                abortCurrentReply(session);
+                return;
+            }
             if (adaptiveManifestDetected) {
                 abortCurrentReply(session);
                 session->failSession(true, QStringLiteral("Media source violates the delivery policy"));
@@ -603,9 +686,11 @@ private:
             if (emitLowWatermark) session->emitTimingStage("fetcher-low-watermark", true);
 
             session->pushToAppsrc();
+            if (pausedAfterSpill) return;
         }
 
         if (ctx->replyGeneration == gen && ctx->replyFinished
+            && ctx->pendingBytesRemaining() == 0
             && (ctx->reply == nullptr || ctx->reply->bytesAvailable() == 0)) {
             completeReply(session, gen);
         }
@@ -624,37 +709,47 @@ private:
         if (!ctx->headersValidated && ctx->reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).isValid()) {
             if (!validateHeadersIfNeeded(session, gen)) return;
         }
-        if (ctx->reply && ctx->reply->bytesAvailable() > 0 && ctx->headersValidated) {
-            const qint64 bufferedInReply = ctx->reply->bytesAvailable();
+        const qint64 bufferedInWorker = ctx->pendingBytesRemaining()
+            + (ctx->reply ? ctx->reply->bytesAvailable() : 0);
+        if (ctx->reply && bufferedInWorker > 0 && ctx->headersValidated) {
             const bool isRanged = session->m_request.representation.mode == StreamRepresentation::Mode::Ranged;
             std::optional<StreamContinuationState> stalledNotify;
             bool emitStall = false;
             bool emitTerminal = false;
+            bool staleEpoch = false;
             {
                 std::lock_guard lock(session->m_mutex);
-                const qint64 expectedTotal = isRanged
-                    ? session->m_request.representation.contentLength
-                    : session->m_declaredResponseTotal;
-                const qint64 finalOffset = session->m_buffer.windowEnd() + bufferedInReply;
-                const bool premature = (ctx->replyError != QNetworkReply::NoError)
-                    || (expectedTotal > 0 && finalOffset < expectedTotal);
-                if (premature && session->m_hasReadAnyBodyBytes) {
-                    const bool canRetryRange = isRanged
-                        && finalOffset < session->m_request.representation.contentLength
-                        && (session->m_lastRetryOffset != finalOffset
-                            || session->m_rangeRetriesAtOffset < kMaxRangeRetriesPerOffset);
-                    const bool terminalNow = !canRetryRange;
-                    if (!session->m_continuationStallMarkedForCurrentHold
-                        || (terminalNow && !session->m_continuationTerminalNotified)) {
-                        session->m_continuationStallMarkedForCurrentHold = true;
-                        if (terminalNow) session->m_continuationTerminalNotified = true;
-                        emitStall = true;
-                        emitTerminal = terminalNow;
-                    }
-                    if (session->setContinuationStateLocked(StreamContinuationState::Stalled)) {
-                        stalledNotify = StreamContinuationState::Stalled;
+                if (ctx->streamEpoch != session->m_streamEpoch) {
+                    staleEpoch = true;
+                } else {
+                    const qint64 expectedTotal = isRanged
+                        ? session->m_request.representation.contentLength
+                        : session->m_declaredResponseTotal;
+                    const qint64 finalOffset = session->m_buffer.windowEnd() + bufferedInWorker;
+                    const bool premature = (ctx->replyError != QNetworkReply::NoError)
+                        || (expectedTotal > 0 && finalOffset < expectedTotal);
+                    if (premature && session->m_hasReadAnyBodyBytes) {
+                        const bool canRetryRange = isRanged
+                            && finalOffset < session->m_request.representation.contentLength
+                            && (session->m_lastRetryOffset != finalOffset
+                                || session->m_rangeRetriesAtOffset < kMaxRangeRetriesPerOffset);
+                        const bool terminalNow = !canRetryRange;
+                        if (!session->m_continuationStallMarkedForCurrentHold
+                            || (terminalNow && !session->m_continuationTerminalNotified)) {
+                            session->m_continuationStallMarkedForCurrentHold = true;
+                            if (terminalNow) session->m_continuationTerminalNotified = true;
+                            emitStall = true;
+                            emitTerminal = terminalNow;
+                        }
+                        if (session->setContinuationStateLocked(StreamContinuationState::Stalled)) {
+                            stalledNotify = StreamContinuationState::Stalled;
+                        }
                     }
                 }
+            }
+            if (staleEpoch) {
+                abortCurrentReply(session);
+                return;
             }
             if (stalledNotify) session->notifyContinuationState(*stalledNotify);
             if (emitStall) {
@@ -674,6 +769,7 @@ private:
 
         const QNetworkReply::NetworkError err = ctx->replyError;
         const bool headersOk = ctx->headersValidated;
+        const quint64 replyEpoch = ctx->streamEpoch;
         abortCurrentReply(session);
 
         const bool isRanged = session->m_request.representation.mode == StreamRepresentation::Mode::Ranged;
@@ -688,7 +784,7 @@ private:
 
         {
             std::lock_guard lock(session->m_mutex);
-            if (session->m_fatalError || session->m_rejected) return;
+            if (session->m_fatalError || session->m_rejected || replyEpoch != session->m_streamEpoch) return;
             windowEnd = session->m_buffer.windowEnd();
             canReopenRange = isRanged && session->m_buffer.windowStart() > 0;
             expectedTotal = isRanged ? session->m_request.representation.contentLength
@@ -725,7 +821,7 @@ private:
         if (notifyState) session->notifyContinuationState(*notifyState);
 
         if (tryRangeRecover) {
-            if (session->isExpired() || (session->m_request.mayContinue && !session->m_request.mayContinue())) {
+            if (session->isExpired() || !session->mayContinueNow()) {
                 rejectContinuation(session, QStringLiteral("Stream handle expired before continuation"));
                 return;
             }
@@ -797,6 +893,7 @@ private:
         // silent upstream stall. Only open receive capacity that remains silent
         // past the threshold counts as a stalled continuation.
         const bool backpressured = ctx->replyFinished
+            || ctx->pendingBytesRemaining() > 0
             || ctx->reply->bytesAvailable() >= kReplyReadBufferBytes;
 
         bool stalledNow = false;
@@ -851,7 +948,7 @@ private:
         session->notifyContinuationStalled(/*terminal=*/false);
 
         if (tryRangeRetry) {
-            if (session->isExpired() || (session->m_request.mayContinue && !session->m_request.mayContinue())) {
+            if (session->isExpired() || !session->mayContinueNow()) {
                 rejectContinuation(session, QStringLiteral("Stream handle expired before continuation"));
                 return;
             }
@@ -909,12 +1006,12 @@ struct HostStreamSession::WorkerBridge {
         }, Qt::QueuedConnection);
     }
 
-    void dispatchReopenRange(const std::shared_ptr<HostStreamSession> &session, qint64 offset)
+    void dispatchReopenRange(const std::shared_ptr<HostStreamSession> &session, qint64 offset, quint64 epoch)
     {
         std::lock_guard lock(mutex);
         if (stopped || worker == nullptr) return;
-        QMetaObject::invokeMethod(worker, [w = worker, session, offset]() {
-            w->reopenRangeSession(session, offset);
+        QMetaObject::invokeMethod(worker, [w = worker, session, offset, epoch]() {
+            w->reopenRangeSession(session, offset, epoch);
         }, Qt::QueuedConnection);
     }
 
@@ -1368,6 +1465,7 @@ bool HostStreamSession::rewindToStartForReattach(const QByteArray &cachedOpening
 {
     bool wakeWorker = false;
     qint64 reopenOffset = -1;
+    quint64 reopenEpoch = 0;
     std::optional<StreamContinuationState> stateNotify;
     {
         std::lock_guard lock(m_mutex);
@@ -1406,6 +1504,7 @@ bool HostStreamSession::rewindToStartForReattach(const QByteArray &cachedOpening
             m_seekGeneration.fetch_add(1, std::memory_order_acq_rel);
             m_eosSeekGeneration.store(0, std::memory_order_release);
             if (!cachedOpening.isEmpty()) {
+                ++m_streamEpoch;
                 const qint64 seeded = m_buffer.seedOpening(cachedOpening);
                 m_streamWriteOffset = seeded;
                 m_expectedStartOffset = seeded;
@@ -1423,8 +1522,10 @@ bool HostStreamSession::rewindToStartForReattach(const QByteArray &cachedOpening
                         stateNotify = StreamContinuationState::Opening;
                     }
                     reopenOffset = seeded;
+                    reopenEpoch = m_streamEpoch;
                 }
             } else {
+                ++m_streamEpoch;
                 m_buffer.resetAtOffset(0);
                 m_streamWriteOffset = 0;
                 m_expectedStartOffset = 0;
@@ -1434,6 +1535,7 @@ bool HostStreamSession::rewindToStartForReattach(const QByteArray &cachedOpening
                     stateNotify = StreamContinuationState::Opening;
                 }
                 reopenOffset = 0;
+                reopenEpoch = m_streamEpoch;
             }
         } else {
             return false;
@@ -1441,7 +1543,7 @@ bool HostStreamSession::rewindToStartForReattach(const QByteArray &cachedOpening
     }
     if (stateNotify) notifyContinuationState(*stateNotify);
     if (reopenOffset >= 0 && m_bridge) {
-        m_bridge->dispatchReopenRange(shared_from_this(), reopenOffset);
+        m_bridge->dispatchReopenRange(shared_from_this(), reopenOffset, reopenEpoch);
     } else if (wakeWorker && m_bridge) {
         m_bridge->dispatchResume(shared_from_this());
     }
@@ -1540,6 +1642,7 @@ bool HostStreamSession::requestSeek(qint64 offset)
     }
     bool wakeWorker = false;
     qint64 reopenOffset = -1;
+    quint64 reopenEpoch = 0;
     std::optional<StreamContinuationState> stateNotify;
     {
         std::lock_guard lock(m_mutex);
@@ -1565,6 +1668,7 @@ bool HostStreamSession::requestSeek(qint64 offset)
         } else if (m_request.representation.mode == StreamRepresentation::Mode::Ranged) {
             if (offset < 0 || offset >= m_request.representation.contentLength) return false;
             ++m_rangeSeeks;
+            ++m_streamEpoch;
             m_buffer.resetAtOffset(offset);
             m_streamWriteOffset = offset;
             m_expectedStartOffset = offset;
@@ -1578,6 +1682,7 @@ bool HostStreamSession::requestSeek(qint64 offset)
                 stateNotify = StreamContinuationState::Opening;
             }
             reopenOffset = offset;
+            reopenEpoch = m_streamEpoch;
         } else {
             if ((m_allowSequentialForwardSkip || m_seekInFlight) && !m_buffer.eof()
                 && offset >= m_buffer.windowEnd()) {
@@ -1609,7 +1714,7 @@ bool HostStreamSession::requestSeek(qint64 offset)
 
     if (stateNotify) notifyContinuationState(*stateNotify);
     if (reopenOffset >= 0 && m_bridge) {
-        m_bridge->dispatchReopenRange(shared_from_this(), reopenOffset);
+        m_bridge->dispatchReopenRange(shared_from_this(), reopenOffset, reopenEpoch);
     } else if (wakeWorker && m_bridge) {
         m_bridge->dispatchResume(shared_from_this());
     }
@@ -1819,6 +1924,7 @@ void HostStreamSession::onAppsrcNeedData(void *, unsigned int, void *userData)
     bool fatalPolicy = false;
     bool reopenStalledRangeForSeek = false;
     qint64 reopenOffset = -1;
+    quint64 reopenEpoch = 0;
     {
         std::lock_guard lock(session->m_mutex);
         session->m_appsrcNeedsData = true;
@@ -1847,6 +1953,7 @@ void HostStreamSession::onAppsrcNeedData(void *, unsigned int, void *userData)
                     session->m_waitingForInitialBytes = true;
                     reopenStalledRangeForSeek = true;
                     reopenOffset = end;
+                    reopenEpoch = session->m_streamEpoch;
                 }
             }
         }
@@ -1857,7 +1964,7 @@ void HostStreamSession::onAppsrcNeedData(void *, unsigned int, void *userData)
         return;
     }
     if (reopenStalledRangeForSeek && session->m_bridge) {
-        session->m_bridge->dispatchReopenRange(session, reopenOffset);
+        session->m_bridge->dispatchReopenRange(session, reopenOffset, reopenEpoch);
     }
     session->pushToAppsrc();
 }

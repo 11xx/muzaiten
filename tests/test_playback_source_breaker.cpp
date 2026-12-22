@@ -544,12 +544,12 @@ void PlaybackSourceBreakerTest::pureExtensionQueueThresholdsAndCursorPreservatio
 {
     // 1. Systemic failure trips on strike 1 (zero further resolves), cursor stays on first failed track.
     {
+        ScriptedMediaResolver resolver;
         auto *backend = new BreakerFakeBackend;
         PlayerCore player(backend);
         qint64 clockMs = 1'000'000;
         player.setClock([&] { return clockMs; });
 
-        ScriptedMediaResolver resolver;
         resolver.handler = [&](const Track &track, ResolvePurpose, int) {
             if (track.title == u"t0"_s) return makeOkSource(track, clockMs);
             return makeFailedResult(u"unavailable"_s, u"challenge_solver_unavailable"_s,
@@ -582,12 +582,12 @@ void PlaybackSourceBreakerTest::pureExtensionQueueThresholdsAndCursorPreservatio
 
     // 2. Transient failure trips on strike 2, restores cursor to first failed track of the streak (index 1).
     {
+        ScriptedMediaResolver resolver;
         auto *backend = new BreakerFakeBackend;
         PlayerCore player(backend);
         qint64 clockMs = 1'000'000;
         player.setClock([&] { return clockMs; });
 
-        ScriptedMediaResolver resolver;
         resolver.handler = [&](const Track &track, ResolvePurpose, int) {
             if (track.title == u"t0"_s) return makeOkSource(track, clockMs);
             return makeFailedResult(u"unavailable"_s, u"upstream_request_failed"_s,
@@ -622,12 +622,12 @@ void PlaybackSourceBreakerTest::pureExtensionQueueThresholdsAndCursorPreservatio
 
     // 3. Per-item refusal trips on strike 4, restores cursor to first failed track of streak (index 1).
     {
+        ScriptedMediaResolver resolver;
         auto *backend = new BreakerFakeBackend;
         PlayerCore player(backend);
         qint64 clockMs = 1'000'000;
         player.setClock([&] { return clockMs; });
 
-        ScriptedMediaResolver resolver;
         resolver.handler = [&](const Track &track, ResolvePurpose, int) {
             if (track.title == u"t0"_s) return makeOkSource(track, clockMs);
             return makeFailedResult(u"unavailable"_s, u"player_declined"_s,
@@ -658,13 +658,13 @@ void PlaybackSourceBreakerTest::pureExtensionQueueThresholdsAndCursorPreservatio
 
 void PlaybackSourceBreakerTest::mixedSourceQueueBypassesTrippedSourceWithZeroResolves()
 {
+    ScriptedMediaResolver resolver;
     auto *backend = new BreakerFakeBackend;
     PlayerCore player(backend);
     qint64 clockMs = 1'000'000;
     player.setClock([&] { return clockMs; });
     player.setPathResolver([](const Track &t) { return t.path; });
 
-    ScriptedMediaResolver resolver;
     resolver.handler = [&](const Track &track, ResolvePurpose, int) {
         const auto ref = MediaRef::fromUri(track.path);
         if (ref && ref->extensionId == u"ext.ytm"_s && track.extensionConnectionId == u"conn-bad"_s
@@ -721,13 +721,13 @@ void PlaybackSourceBreakerTest::mixedSourceQueueBypassesTrippedSourceWithZeroRes
 
 void PlaybackSourceBreakerTest::speculativePrefetchPrepareNextAndRadioRespectOpenBreaker()
 {
+    ScriptedMediaResolver resolver;
     auto *backend = new BreakerFakeBackend;
     PlayerCore player(backend);
     qint64 clockMs = 1'000'000;
     player.setClock([&] { return clockMs; });
     player.setPathResolver([](const Track &t) { return t.path; });
 
-    ScriptedMediaResolver resolver;
     resolver.handler = [&](const Track &track, ResolvePurpose, int) {
         const auto ref = MediaRef::fromUri(track.path);
         if (ref && ref->extensionId == u"ext.ytm"_s) {
@@ -791,6 +791,7 @@ void PlaybackSourceBreakerTest::speculativePrefetchPrepareNextAndRadioRespectOpe
 
 void PlaybackSourceBreakerTest::manualPlayAndNextRunSingleHalfOpenProbe()
 {
+    ScriptedMediaResolver resolver;
     auto *backend = new BreakerFakeBackend;
     PlayerCore player(backend);
     qint64 clockMs = 1'000'000;
@@ -798,7 +799,6 @@ void PlaybackSourceBreakerTest::manualPlayAndNextRunSingleHalfOpenProbe()
     player.setPathResolver([](const Track &t) { return t.path; });
 
     bool extHealthy = false;
-    ScriptedMediaResolver resolver;
     resolver.handler = [&](const Track &track, ResolvePurpose, int) {
         if (!extHealthy) {
             return makeFailedResult(u"unavailable"_s, u"challenge_solver_unavailable"_s,

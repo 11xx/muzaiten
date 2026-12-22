@@ -67,6 +67,8 @@ public:
     void setContinuationStallTimeoutMs(int timeoutMs);
     StreamFetcherMode effectiveStreamFetcherMode() const;
     std::optional<HostStreamStats> activeHostStreamStats() const;
+    bool playbinSoftVolumeEnabled() const;
+    bool playbinReplayGainActive() const;
     void setGaplessStopPending(bool pending) override;
     void pause() override;
     void resume() override;
@@ -163,7 +165,8 @@ private:
     void commitServiceHandoff(std::shared_ptr<ServiceHandoff> handoff);
     void adoptPreparedFetcher();
     HostStreamSession::RuntimeHooks makeHostRuntimeHooks(quint64 revision, quint64 attempt,
-                                                         const QString &openingKey);
+                                                         const QString &openingKey,
+                                                         std::shared_ptr<std::atomic<bool>> continuationAllowed);
     struct GraphCallbacks;
     std::shared_ptr<GraphCallbacks> m_callbacks;
     bool configureSink();
@@ -306,9 +309,11 @@ private:
     ServiceStreamInfo m_activeServiceStreamInfo;
     std::unique_ptr<HostStreamFetcher> m_hostFetcher;
     std::shared_ptr<HostStreamSession> m_hostSession;
+    std::shared_ptr<std::atomic<bool>> m_hostContinuationAllowed;
     ServiceStreamInfo m_hostSessionInfo;
     std::unique_ptr<HostStreamFetcher> m_preparedFetcher;
     std::shared_ptr<HostStreamSession> m_preparedSession;
+    std::shared_ptr<std::atomic<bool>> m_preparedContinuationAllowed;
     ServiceStreamInfo m_preparedSessionInfo;
     QUrl m_preparedSessionUrl;
     bool m_preparedOpeningSignaled = false;
@@ -316,6 +321,7 @@ private:
     std::unique_ptr<HostStreamFetcher> m_specFetcher;
     std::vector<std::unique_ptr<HostStreamFetcher>> m_retiredFetchers;
     std::shared_ptr<HostStreamSession> m_specSession;
+    std::shared_ptr<std::atomic<bool>> m_specContinuationAllowed;
     ServiceStreamInfo m_specSessionInfo;
     SpeculativeDone m_specDone;
     QElapsedTimer m_specElapsed;

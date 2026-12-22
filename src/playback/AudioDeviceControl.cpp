@@ -181,11 +181,12 @@ void dumpWithoutBlocking(QObject *context, std::function<void(std::optional<QByt
     auto *proc = new QProcess;
     auto *timeout = new QTimer(proc);
     timeout->setSingleShot(true);
+    const bool hasContext = (context != nullptr);
     const QPointer<QObject> caller(context);
     auto answer = std::make_shared<std::function<void(std::optional<QByteArray>)>>(std::move(done));
-    const auto finish = [answer, caller](std::optional<QByteArray> out) {
+    const auto finish = [answer, caller, hasContext](std::optional<QByteArray> out) {
         const auto callback = std::exchange(*answer, {});
-        if (callback && caller)
+        if (callback && (!hasContext || caller))
             callback(std::move(out));
     };
     QObject::connect(proc, &QProcess::finished, proc, [proc, finish](int exitCode, QProcess::ExitStatus status) {
@@ -235,10 +236,22 @@ Tooling systemTooling()
     };
 }
 
-Tooling &tooling()
+QMutex &toolingMutex()
+{
+    static QMutex mutex;
+    return mutex;
+}
+
+Tooling &toolingStorage()
 {
     static Tooling current = systemTooling();
     return current;
+}
+
+Tooling currentTooling()
+{
+    const QMutexLocker lock(&toolingMutex());
+    return toolingStorage();
 }
 
 Snapshot parseSnapshot(const std::optional<QByteArray> &out)
@@ -249,9 +262,10 @@ Snapshot parseSnapshot(const std::optional<QByteArray> &out)
     return {doc.isArray() ? doc.array() : QJsonArray()};
 }
 
-bool setProfile(const DeviceState &dev, int profileIndex, QString *error)
+bool setProfile(const DeviceState &dev, const std::function<int(const DeviceState &)> &selectProfile,
+                const QString &missingProfileError, QString *error)
 {
-    if (dev.pwId < 0 || profileIndex < 0) {
+    if (dev.pwId < 0) {
         if (error != nullptr)
             *error = QStringLiteral("Device or profile is unknown");
         return false;
@@ -264,7 +278,13 @@ bool setProfile(const DeviceState &dev, int profileIndex, QString *error)
             *error = QStringLiteral("The selected audio device is no longer available");
         return false;
     }
-    const bool changed = tooling().setProfile(current->pwId, profileIndex, error);
+    const int profileIndex = selectProfile(*current);
+    if (profileIndex < 0) {
+        if (error != nullptr)
+            *error = missingProfileError;
+        return false;
+    }
+    const bool changed = currentTooling().setProfile(current->pwId, profileIndex, error);
     if (changed)
         invalidateSnapshot();
     return changed;
@@ -311,12 +331,13 @@ std::optional<SinkNode> findSinkNode(const Snapshot &graph, const QString &hwPat
 Tooling setTooling(Tooling replacement)
 {
     invalidateSnapshot();
-    return std::exchange(tooling(), std::move(replacement));
+    const QMutexLocker lock(&toolingMutex());
+    return std::exchange(toolingStorage(), std::move(replacement));
 }
 
 bool toolingAvailable()
 {
-    return tooling().available();
+    return currentTooling().available();
 }
 
 void invalidateSnapshot()
@@ -340,7 +361,7 @@ Snapshot snapshot()
     const quint64 revision = snapshotRevision();
     if (const auto graph = cachedSnapshot())
         return *graph;
-    const Snapshot graph = parseSnapshot(tooling().dump());
+    const Snapshot graph = parseSnapshot(currentTooling().dump());
     cacheSnapshot(graph, revision);
     return graph;
 }
@@ -349,19 +370,24 @@ void readSnapshot(QObject *context, std::function<void(const Snapshot &)> done)
 {
     const quint64 revision = snapshotRevision();
     if (const auto graph = cachedSnapshot()) {
-        QTimer::singleShot(0, context, [graph = *graph, done = std::move(done)]() { done(graph); });
+        if (context != nullptr) {
+            QTimer::singleShot(0, context, [graph = *graph, done = std::move(done)]() { done(graph); });
+        } else {
+            QTimer::singleShot(0, [graph = *graph, done = std::move(done)]() { done(graph); });
+        }
         return;
     }
-    const Tooling &current = tooling();
+    const Tooling current = currentTooling();
     if (!current.dumpAsync) {
         done(snapshot());
         return;
     }
+    const bool hasContext = (context != nullptr);
     const QPointer<QObject> guard(context);
-    current.dumpAsync(context, [guard, revision, done = std::move(done)](std::optional<QByteArray> out) {
+    current.dumpAsync(context, [guard, hasContext, revision, done = std::move(done)](std::optional<QByteArray> out) {
         const Snapshot graph = parseSnapshot(out);
         cacheSnapshot(graph, revision);
-        if (guard)
+        if (!hasContext || guard)
             done(graph);
     });
 }
@@ -430,21 +456,22 @@ DirectTarget resolveDirect(const QString &stableId, const QString &savedDevice)
 
 bool takeOver(const DeviceState &dev, QString *error)
 {
-    const int off = dev.offProfileIndex >= 0 ? dev.offProfileIndex : 0;
-    return setProfile(dev, off, error);
+    return setProfile(
+        dev,
+        [](const DeviceState &current) { return current.offProfileIndex; },
+        QStringLiteral("No off profile is available for %1").arg(dev.description),
+        error);
 }
 
 bool release(const DeviceState &dev, int restoreProfileIndex, QString *error)
 {
-    int target = restoreProfileIndex;
-    if (target < 0)
-        target = dev.bestAudioProfileIndex;
-    if (target < 0) {
-        if (error != nullptr)
-            *error = QStringLiteral("No audio profile to restore for %1").arg(dev.description);
-        return false;
-    }
-    return setProfile(dev, target, error);
+    return setProfile(
+        dev,
+        [restoreProfileIndex](const DeviceState &current) {
+            return restoreProfileIndex >= 0 ? restoreProfileIndex : current.bestAudioProfileIndex;
+        },
+        QStringLiteral("No audio profile to restore for %1").arg(dev.description),
+        error);
 }
 
 QString sinkNodeName(const QString &hwPath)
