@@ -1,12 +1,13 @@
 #include "scrobble/ScrobbleDestination.h"
 
+#include "native/Crypto.h"
+#include "native/Json.h"
 #include "scrobble/ListenBrainzUrl.h"
 
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QSet>
-#include <QUuid>
+
+#include <algorithm>
+#include <string>
 
 namespace {
 
@@ -40,7 +41,7 @@ const ScrobbleDestination *ScrobbleDestinationSet::find(const QString &id) const
 QString ScrobbleDestinationSet::addCustom(const QString &name, const QString &apiRoot, bool enabled)
 {
     ScrobbleDestination destination;
-    destination.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    destination.id = QString::fromStdString(muzaiten::native::randomUuidV4());
     destination.type = ScrobbleDestination::Type::ListenBrainzCompatible;
     destination.name = name;
     destination.apiRoot = apiRoot;
@@ -67,8 +68,28 @@ QString listenBrainzId() { return QStringLiteral("listenbrainz"); }
 
 bool isCustomId(const QString &id)
 {
-    const QUuid uuid(id);
-    return !uuid.isNull() && uuid.toString(QUuid::WithoutBraces) == id;
+    if (id.size() != 36) {
+        return false;
+    }
+    bool allZero = true;
+    for (qsizetype i = 0; i < 36; ++i) {
+        const QChar ch = id[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (ch != QLatin1Char('-')) {
+                return false;
+            }
+            continue;
+        }
+        const char16_t u = ch.unicode();
+        const bool isHex = (u >= u'0' && u <= u'9') || (u >= u'a' && u <= u'f');
+        if (!isHex) {
+            return false;
+        }
+        if (u != u'0') {
+            allZero = false;
+        }
+    }
+    return !allZero;
 }
 
 ScrobbleDestinationSet defaults()
@@ -91,22 +112,28 @@ ScrobbleDestinationSet defaults()
 
 ScrobbleDestinationSet fromJson(const QString &json)
 {
-    const QJsonObject root = QJsonDocument::fromJson(json.toUtf8()).object();
-    const QJsonArray array = root.value(QStringLiteral("destinations")).toArray();
-    if (array.isEmpty()) {
+    const std::string utf8 = json.toStdString();
+    const auto parsed = muzaiten::native::parseJson(utf8);
+    if (!parsed || !parsed->is_object()) {
+        return defaults();
+    }
+    const auto *array = muzaiten::native::getArray(*parsed, "destinations");
+    if (array == nullptr || array->empty()) {
         return defaults();
     }
 
     ScrobbleDestinationSet set;
     QSet<QString> seen;
-    for (const QJsonValue &value : array) {
-        const QJsonObject object = value.toObject();
+    for (const auto &value : *array) {
+        if (!value.is_object()) {
+            continue;
+        }
         ScrobbleDestination destination;
-        destination.id = object.value(QStringLiteral("id")).toString();
-        destination.name = object.value(QStringLiteral("name")).toString();
-        destination.apiRoot = object.value(QStringLiteral("apiRoot")).toString();
-        destination.enabled = object.value(QStringLiteral("enabled")).toBool();
-        destination.type = object.value(QStringLiteral("type")).toString() == QLatin1String(kTypeLastFm)
+        destination.id = QString::fromStdString(muzaiten::native::getString(value, "id"));
+        destination.name = QString::fromStdString(muzaiten::native::getString(value, "name"));
+        destination.apiRoot = QString::fromStdString(muzaiten::native::getString(value, "apiRoot"));
+        destination.enabled = muzaiten::native::getBool(value, "enabled", false);
+        destination.type = muzaiten::native::getString(value, "type") == kTypeLastFm
                                ? ScrobbleDestination::Type::LastFm
                                : ScrobbleDestination::Type::ListenBrainzCompatible;
         if (destination.id.isEmpty() || seen.contains(destination.id)) {
@@ -164,21 +191,22 @@ ScrobbleDestinationSet fromJson(const QString &json)
 
 QString toJson(const ScrobbleDestinationSet &destinations)
 {
-    QJsonArray array;
+    using muzaiten::native::Json;
+    Json array = Json::array();
     for (const ScrobbleDestination &item : destinations.items) {
-        QJsonObject object;
-        object.insert(QStringLiteral("id"), item.id);
-        object.insert(QStringLiteral("type"), typeToString(item.type));
-        object.insert(QStringLiteral("name"), item.name);
-        object.insert(QStringLiteral("apiRoot"), item.apiRoot);
-        object.insert(QStringLiteral("enabled"), item.enabled);
-        array.push_back(object);
+        Json object = Json::object();
+        object["id"] = item.id.toStdString();
+        object["type"] = typeToString(item.type).toStdString();
+        object["name"] = item.name.toStdString();
+        object["apiRoot"] = item.apiRoot.toStdString();
+        object["enabled"] = item.enabled;
+        array.push_back(std::move(object));
     }
 
-    QJsonObject root;
-    root.insert(QStringLiteral("version"), kDocumentVersion);
-    root.insert(QStringLiteral("destinations"), array);
-    return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
+    Json root = Json::object();
+    root["version"] = kDocumentVersion;
+    root["destinations"] = std::move(array);
+    return QString::fromStdString(muzaiten::native::dumpJson(root));
 }
 
 QString documentSettingKey() { return QStringLiteral("scrobble.destinations"); }

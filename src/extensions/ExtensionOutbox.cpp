@@ -1,19 +1,17 @@
 #include "extensions/ExtensionOutbox.h"
 
+#include "native/Crypto.h"
+#include "native/Fs.h"
 #include "native/SqliteDb.h"
 
-#include <QDateTime>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QPointer>
 #include <QThread>
-#include <QUuid>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <span>
@@ -28,9 +26,16 @@ using muzaiten::native::SqliteOpenOptions;
 using muzaiten::native::SqliteStmt;
 using muzaiten::native::SqliteTransaction;
 
+qint64 currentWallMs() noexcept
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
 std::filesystem::path toFsPath(const QString &path)
 {
-    const QByteArray encoded = QFile::encodeName(path);
+    const QByteArray encoded = path.toUtf8();
     return std::filesystem::path(std::string(encoded.constData(), static_cast<size_t>(encoded.size())));
 }
 
@@ -218,7 +223,7 @@ public:
     {
         lastError.clear();
         if (ready) return true;
-        if (!QDir().mkpath(QFileInfo(path).absolutePath())) return false;
+        if (const auto parent = toFsPath(path).parent_path(); !parent.empty() && !muzaiten::native::ensureDir(parent)) return false;
         close();
 
         SqliteOpenOptions opts;
@@ -320,7 +325,7 @@ public:
                 data.insert(QStringLiteral("kind"), QStringLiteral("ended"));
                 data.insert(QStringLiteral("reason"), QStringLiteral("interrupted"));
                 data.insert(QStringLiteral("recovered"), true);
-                data.insert(QStringLiteral("at_ms"), QDateTime::currentMSecsSinceEpoch());
+                data.insert(QStringLiteral("at_ms"), currentWallMs());
                 data.remove(QStringLiteral("error"));
                 data.remove(QStringLiteral("prospective"));
                 data.remove(QStringLiteral("user_initiated"));
@@ -342,7 +347,7 @@ public:
 
     bool pruneAcknowledged()
     {
-        const qint64 cutoff = QDateTime::currentMSecsSinceEpoch() - 7LL * 24 * 60 * 60 * 1000;
+        const qint64 cutoff = currentWallMs() - 7LL * 24 * 60 * 60 * 1000;
         {
             auto prune = db.prepare("DELETE FROM events WHERE COALESCE(acked_ms,discarded_ms)<?");
             if (!prune) return false;
@@ -425,7 +430,7 @@ public:
             + "=? WHERE extension_id=? AND connection_id IS ? AND acked_ms IS NULL AND discarded_ms IS NULL AND seq<=?";
         auto upd = db.prepare(sql);
         if (!upd) return false;
-        upd->bind(1, QDateTime::currentMSecsSinceEpoch());
+        upd->bind(1, currentWallMs());
         bindText(*upd, 2, group.extension);
         bindOptionalText(*upd, 3, group.connection);
         upd->bind(4, group.lastSequence);
@@ -535,7 +540,7 @@ public:
             bindOptionalText(*ins, 4, entry.recordingId);
             bindOptionalText(*ins, 5, entry.occurrenceId);
             bindOptionalText(*ins, 6, entry.connectionId);
-            ins->bind(7, entry.createdMs > 0 ? entry.createdMs : QDateTime::currentMSecsSinceEpoch());
+            ins->bind(7, entry.createdMs > 0 ? entry.createdMs : currentWallMs());
             if (!ins->exec()) return false;
         }
         {
@@ -657,7 +662,7 @@ public:
             if (!ins) return QStringLiteral("storage_unavailable");
             bindText(*ins, 1, op.extension);
             ins->bindBlob(2, toSpan(op.fingerprint));
-            bindText(*ins, 3, QUuid::createUuid().toString(QUuid::Id128));
+            bindText(*ins, 3, QString::fromStdString(muzaiten::native::randomHex(16)));
             ins->bindBlob(4, toSpan(op.accountHash));
             if (!ins->exec()) return QStringLiteral("storage_unavailable");
         }
@@ -968,7 +973,7 @@ void ExtensionOutbox::acknowledge(QString extension, QVector<qint64> delivered, 
                     "UPDATE events SET acked_ms=? WHERE extension_id=? AND seq=? AND acked_ms IS NULL AND discarded_ms IS NULL");
                 if (query) {
                     ok = true;
-                    const auto at = QDateTime::currentMSecsSinceEpoch();
+                    const auto at = currentWallMs();
                     for (const auto seq : delivered) {
                         query->resetAndClear();
                         query->bind(1, at);

@@ -2,18 +2,16 @@
 #include "scrobble/ScrobbleDeliveryStore.h"
 #include "core/ThreadGuard.h"
 #include "db/WalCheckpointer.h"
+#include "native/Crypto.h"
+#include "native/Fs.h"
+#include "native/Json.h"
 
-#include <QCryptographicHash>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QScopeGuard>
 #include <QSet>
 #include <QStringList>
-#include <QUuid>
 
 #include <algorithm>
 #include <cstdint>
@@ -22,6 +20,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 #include <utility>
 
 namespace {
@@ -41,7 +40,7 @@ constexpr auto kDeliveryMigrationKey = "deliveriesMigratedFromLegacyFlags";
 
 std::filesystem::path toFsPath(const QString &path)
 {
-    const QByteArray encoded = QFile::encodeName(path);
+    const QByteArray encoded = path.toUtf8();
     return std::filesystem::path(std::string(encoded.constData(), static_cast<size_t>(encoded.size())));
 }
 
@@ -405,13 +404,13 @@ QString placeholders(qsizetype count)
 
 QString computePendingListenChecksum(const QList<qint64> &sortedIds)
 {
-    QByteArray canonical;
-    canonical.reserve(sortedIds.size() * 8);
+    std::string canonical;
+    canonical.reserve(static_cast<size_t>(sortedIds.size()) * 8);
     for (qsizetype i = 0; i < sortedIds.size(); ++i) {
-        if (i > 0) canonical.append(',');
-        canonical.append(QByteArray::number(sortedIds.at(i)));
+        if (i > 0) canonical.push_back(',');
+        canonical.append(std::to_string(sortedIds.at(i)));
     }
-    return QString::fromLatin1(QCryptographicHash::hash(canonical, QCryptographicHash::Sha256).toHex());
+    return QString::fromStdString(muzaiten::native::sha256Hex(canonical));
 }
 
 bool insertAndVerifyPendingOp(SqliteDb &adoptedDb, const QString &opId, const QString &kind,
@@ -594,32 +593,36 @@ bool deletePendingOpsInTx(SqliteDb &adoptedDb, const QStringList &opIds, QString
 
 QString componentsToJson(const QVector<ListenHistoryStore::RadioPickComponent> &components)
 {
-    QJsonArray array;
+    using muzaiten::native::Json;
+    Json array = Json::array();
     for (const ListenHistoryStore::RadioPickComponent &component : components) {
-        QJsonObject object;
-        object.insert(QStringLiteral("name"), component.name);
-        object.insert(QStringLiteral("value"), component.value);
-        array.push_back(object);
+        Json object = Json::object();
+        object["name"] = component.name.toStdString();
+        object["value"] = component.value;
+        array.push_back(std::move(object));
     }
-    return QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact));
+    return QString::fromStdString(muzaiten::native::dumpJson(array));
 }
 
 QVector<ListenHistoryStore::RadioPickComponent> componentsFromJson(const QByteArray &json)
 {
     QVector<ListenHistoryStore::RadioPickComponent> components;
-    const QJsonDocument document = QJsonDocument::fromJson(json);
-    if (!document.isArray()) {
+    const auto parsed = muzaiten::native::parseJson(
+        std::string_view(json.constData(), static_cast<size_t>(json.size())));
+    if (!parsed || !parsed->is_array()) {
         return components;
     }
-    const QJsonArray array = document.array();
-    components.reserve(array.size());
-    for (const QJsonValue &value : array) {
-        const QJsonObject object = value.toObject();
-        const QString name = object.value(QStringLiteral("name")).toString();
-        if (name.isEmpty() || !object.value(QStringLiteral("value")).isDouble()) {
+    components.reserve(static_cast<qsizetype>(parsed->size()));
+    for (const auto &value : *parsed) {
+        if (!value.is_object()) {
             continue;
         }
-        components.push_back({name, object.value(QStringLiteral("value")).toDouble()});
+        const std::string name = muzaiten::native::getString(value, "name");
+        const auto *valField = muzaiten::native::findField(value, "value");
+        if (name.empty() || valField == nullptr || !valField->is_number()) {
+            continue;
+        }
+        components.push_back({QString::fromStdString(name), valField->get<double>()});
     }
     return components;
 }
@@ -670,7 +673,8 @@ ListenHistoryStore::ListenHistoryStore(const QString &path, Access access)
         return;
     }
     if (access == Access::ReadOnly) {
-        if (!QFileInfo(path).isFile()) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(toFsPath(path), ec) || ec) {
             m_lastError = QStringLiteral("Listening history not found");
             return;
         }
@@ -703,7 +707,9 @@ ListenHistoryStore::ListenHistoryStore(const QString &path, Access access)
         return;
     }
 
-    QDir().mkpath(QFileInfo(path).absolutePath());
+    if (const auto parent = toFsPath(path).parent_path(); !parent.empty()) {
+        (void)muzaiten::native::ensureDir(parent);
+    }
 
     SqliteOpenOptions opts;
     opts.readOnly = false;
@@ -1379,8 +1385,10 @@ bool ListenHistoryStore::ensureAdoptedWriteDb()
     if (m_adoptedDb.isOpen()) {
         return true;
     }
-    const QFileInfo info(m_bridgedDeliveriesPath);
-    if (!info.isFile() || !info.isReadable() || !info.isWritable()) {
+    const auto bridgedPath = toFsPath(m_bridgedDeliveriesPath);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(bridgedPath, ec) || ec
+        || ::access(bridgedPath.c_str(), R_OK | W_OK) != 0) {
         m_lastError = QStringLiteral("Could not open the legacy delivery ledger");
         recordErrorMessage(m_lastError);
         return false;
@@ -2203,7 +2211,8 @@ bool ListenHistoryStore::bindBridgedDeliveries(const QString &file, const QStrin
         return false;
     }
     if (!m_bridgedDeliveries) {
-        if (!QFileInfo(file).isFile()) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(toFsPath(file), ec) || ec) {
             m_lastError = QStringLiteral("Legacy delivery ledger not found");
             return false;
         }
@@ -2778,7 +2787,7 @@ int ListenHistoryStore::clearPending(const QStringList &destinationIds)
             }
         }
         if (plan.cutoffListenId > 0) {
-            plan.opId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            plan.opId = QString::fromStdString(muzaiten::native::randomUuidV4());
             anyNativeDeletes = true;
         }
         plans.push_back(std::move(plan));
@@ -3122,7 +3131,7 @@ int ListenHistoryStore::markOwed(const QHash<QString, QList<qint64>> &idsByDesti
             if (!plan.allMainIds.isEmpty()) {
                 std::sort(plan.allMainIds.begin(), plan.allMainIds.end());
                 plan.maxMainListenId = plan.allMainIds.last();
-                plan.opId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                plan.opId = QString::fromStdString(muzaiten::native::randomUuidV4());
             }
             plans.push_back(std::move(plan));
         }
@@ -3417,7 +3426,7 @@ int ListenHistoryStore::forgetDestination(const QString &destinationId)
     }
 
     qint64 cutoffListenId = 0;
-    const QString opId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QString opId = QString::fromStdString(muzaiten::native::randomUuidV4());
     int bridgedRemoved = 0;
     int nativeRemoved = 0;
 

@@ -6,9 +6,7 @@
 #include "core/SecretRedactor.h"
 #include "extensions/ExtensionSecrets.h"
 #include "extensions/ExtensionSecretVault.h"
-#include <QCryptographicHash>
-#include <QDir>
-#include <QFileInfo>
+#include "native/Crypto.h"
 #include <QHash>
 #include <QPointer>
 #include <QQueue>
@@ -19,6 +17,8 @@
 #include <atomic>
 #include <cstring>
 #include <filesystem>
+#include <string>
+#include <string_view>
 
 namespace {
 using Operation = ExtensionSecrets::Operation;
@@ -312,22 +312,29 @@ private:
 QString canonicalPath(const QString &path)
 {
     if (path.isEmpty()) return {};
-    const QFileInfo info(path);
     // Resolve existing ancestors even before the helper creates its data directory.
+    std::error_code absErr;
+    const auto absPath = std::filesystem::absolute(std::filesystem::path(path.toStdString()), absErr);
     std::error_code error;
-    const auto canonical = std::filesystem::weakly_canonical(info.filesystemAbsoluteFilePath(), error);
-    return QDir::cleanPath(error ? info.absoluteFilePath() : QFileInfo(canonical).filePath());
+    const auto canonical = std::filesystem::weakly_canonical(absErr ? std::filesystem::path(path.toStdString()) : absPath, error);
+    std::string chosen = (error ? absPath : canonical).lexically_normal().string();
+    while (chosen.size() > 1 && chosen.back() == '/') {
+        chosen.pop_back();
+    }
+    return QString::fromStdString(chosen);
 }
 
 QByteArray scopeFor(const QStringList &paths)
 {
-    QCryptographicHash hash(QCryptographicHash::Sha256);
-    hash.addData(QByteArrayView("org.11xx.muzaiten.extension.secrets.v1"));
+    muzaiten::native::Sha256Hasher hash;
+    hash.update("org.11xx.muzaiten.extension.secrets.v1");
     for (const auto &path : paths) {
-        hash.addData(QByteArrayView("\0", 1));
-        hash.addData(canonicalPath(path).toUtf8());
+        hash.update(std::string_view("\0", 1));
+        const QByteArray utf8 = canonicalPath(path).toUtf8();
+        hash.update(std::string_view(utf8.constData(), static_cast<size_t>(utf8.size())));
     }
-    return hash.result();
+    const auto digest = hash.finalizeBytes();
+    return QByteArray(reinterpret_cast<const char *>(digest.data()), static_cast<qsizetype>(digest.size()));
 }
 
 using Health = ExtensionSecretHealth;
@@ -464,24 +471,28 @@ public:
     QByteArray slotKey(const QString &extension, const QByteArray &fingerprint, const QString &connection,
                        const QString &slot) const
     {
-        QCryptographicHash hash(QCryptographicHash::Sha256);
-        hash.addData(stores.scope);
+        muzaiten::native::Sha256Hasher hash;
+        hash.update(std::string_view(stores.scope.constData(), static_cast<size_t>(stores.scope.size())));
         for (const auto &field : {extension.toUtf8(), fingerprint, connection.toUtf8(), slot.toUtf8()}) {
-            hash.addData(QByteArrayView("\0", 1));
-            hash.addData(field);
+            hash.update(std::string_view("\0", 1));
+            hash.update(std::string_view(field.constData(), static_cast<size_t>(field.size())));
         }
-        return hash.result().toHex();
+        const std::string hex = hash.finalizeHex();
+        return QByteArray(hex.data(), static_cast<qsizetype>(hex.size()));
     }
 
     QByteArray scrobblerKey(const QString &destination, const QString &incarnation) const
     {
-        QCryptographicHash hash(QCryptographicHash::Sha256);
-        hash.addData(QByteArrayView("org.11xx.muzaiten.host.scrobbler.v1"));
-        hash.addData(stores.scope);
-        hash.addData(destination.toUtf8());
-        hash.addData(QByteArrayView("\0", 1));
-        hash.addData(incarnation.toUtf8());
-        return hash.result().toHex();
+        muzaiten::native::Sha256Hasher hash;
+        hash.update("org.11xx.muzaiten.host.scrobbler.v1");
+        hash.update(std::string_view(stores.scope.constData(), static_cast<size_t>(stores.scope.size())));
+        const QByteArray destUtf8 = destination.toUtf8();
+        hash.update(std::string_view(destUtf8.constData(), static_cast<size_t>(destUtf8.size())));
+        hash.update(std::string_view("\0", 1));
+        const QByteArray incUtf8 = incarnation.toUtf8();
+        hash.update(std::string_view(incUtf8.constData(), static_cast<size_t>(incUtf8.size())));
+        const std::string hex = hash.finalizeHex();
+        return QByteArray(hex.data(), static_cast<qsizetype>(hex.size()));
     }
 
     template<typename Work, typename Done>
@@ -704,7 +715,10 @@ ExtensionSecrets::VaultState ExtensionSecrets::vaultState() const { return d->va
 bool ExtensionSecrets::vaultExists() const
 {
     if (d->stores.vault) return true;
-    return QFileInfo::exists(QDir(d->stores.stateRoot).filePath(QStringLiteral("extension-credentials/vault")));
+    std::error_code ec;
+    const auto vaultPath = std::filesystem::path(d->stores.stateRoot.toStdString())
+        / "extension-credentials" / "vault";
+    return std::filesystem::exists(vaultPath, ec) && !ec;
 }
 bool ExtensionSecrets::idle() const { return !d->running && d->pending.isEmpty(); }
 

@@ -252,15 +252,15 @@ public:
     void endLibraryRootsUpdate(std::optional<QVector<ScanRoot>> updated = std::nullopt);
     void updateLibraryRoots(LibraryWriter &writer, QVector<ScanRoot> existing, QVector<ScanRoot> updated,
         bool fenceCore, QObject *uiContext, std::function<void(Async::Result<bool>)> uiDone = {});
-    void openCatalogue(QUuid route, quint64 serial, QString extension, QString destination);
-    void queryCatalogue(QUuid route, quint64 serial, ExtensionCatalogue::Query query,
+    void openCatalogue(QString route, quint64 serial, QString extension, QString destination);
+    void queryCatalogue(QString route, quint64 serial, ExtensionCatalogue::Query query,
                         const QString &accountPin = {});
     void admitCatalogue(QObject &requester, ExtensionCatalogue::AdmissionRequest request,
                         ExtensionCatalogue::AdmissionReply reply);
     void requestCatalogueArtwork(ExtensionArtwork::RouteRequest request);
-    void requestPlaybackArtwork(QUuid handle, std::optional<ExtensionArtwork::CachedRendition> cached);
-    void closeCatalogueDetail(QUuid route);
-    void closeCatalogue(QUuid route);
+    void requestPlaybackArtwork(QString handle, std::optional<ExtensionArtwork::CachedRendition> cached);
+    void closeCatalogueDetail(QString route);
+    void closeCatalogue(QString route);
     void submitDirectCatalogueAction(QObject *context, ExtensionCatalogue::DirectActionSelection selection,
                                      std::function<void(QJsonObject)> reply);
     void approveExtensionUpdate(QObject *context, QString id, QStringList optionalGrants,
@@ -326,7 +326,7 @@ signals:
     void queueAutoplayChanged(bool enabled);
     void showWindowRequested(); void releaseWindowRequested(quint64 showGeneration); void quitRequested();
 private:
-    void sendCatalogue(QUuid route, quint64 serial, std::function<void(ExtensionHost &)> work);
+    void sendCatalogue(QString route, quint64 serial, std::function<void(ExtensionHost &)> work);
     void acceptSnapshot(PlayerSnapshot snapshot);
     void acceptScrobbleRemoval(const QString &id, ScrobbleRemovalStatus status);
     QPointer<RuntimeHost> m_host;

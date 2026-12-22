@@ -2,10 +2,9 @@
 
 #include "db/Database.h"
 #include "db/SettingsMirror.h"
+#include "native/Crypto.h"
 #include "scrobble/ScrobbleDestination.h"
 
-#include <QFile>
-#include <QUuid>
 #include <atomic>
 #include <filesystem>
 #include <sodium.h>
@@ -23,7 +22,7 @@ using muzaiten::native::SqliteTransaction;
 
 std::filesystem::path toFsPath(const QString &path)
 {
-    const QByteArray encoded = QFile::encodeName(path);
+    const QByteArray encoded = path.toUtf8();
     return std::filesystem::path(std::string(encoded.constData(), static_cast<size_t>(encoded.size())));
 }
 
@@ -38,7 +37,7 @@ bool bindText(SqliteStmt &stmt, int index, const QString &value)
     return stmt.bind(index, std::string_view(utf8.constData(), static_cast<size_t>(utf8.size())));
 }
 
-QString newSlot() { return QUuid::createUuid().toString(QUuid::WithoutBraces); }
+QString newSlot() { return QString::fromStdString(muzaiten::native::randomUuidV4()); }
 
 std::optional<Backend> parseBackend(const QString &name)
 {

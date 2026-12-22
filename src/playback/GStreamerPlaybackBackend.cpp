@@ -15,7 +15,6 @@
 #include "playback/PipeWireStreamWatch.h"
 
 #include <QCoreApplication>
-#include <QDateTime>
 #include "native/NetAddr.h"
 #include <QMetaMethod>
 #include <QMutexLocker>
@@ -1050,7 +1049,11 @@ void GStreamerPlaybackBackend::prepareServiceOpening(const QUrl &url, const Serv
     }
     QUrl checked = url;
     const auto clock = serviceClock();
-    const qint64 nowMs = clock ? clock() : QDateTime::currentMSecsSinceEpoch();
+    const qint64 nowMs = clock
+        ? clock()
+        : std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::system_clock::now().time_since_epoch())
+              .count();
     if (!HostStreamSession::validateUrlPolicy(checked, info.deliveryKind)
         || (info.expiresAtMs > 0 && info.expiresAtMs <= nowMs + 30000)) {
         if (info.readFinished) info.readFinished();

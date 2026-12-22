@@ -1,17 +1,17 @@
 #include "extensions/ExtensionAuth.h"
 #include "extensions/ExtensionSecrets.h"
+#include "native/Crypto.h"
 #include "native/Sockets.h"
 #include <sodium.h>
 
 #include <QJsonArray>
-#include <QRegularExpression>
 #include <QSocketNotifier>
-#include <QUuid>
-#include <QUrlQuery>
 
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <string>
+#include <string_view>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -23,7 +23,89 @@ constexpr int maxFlowMs = 300000;
 constexpr int maxTickets = 16;
 constexpr qsizetype maxHttpBytes = 8192;
 
-QString token() { return QUuid::createUuid().toString(QUuid::Id128); }
+QString token() { return QString::fromStdString(muzaiten::native::randomHex(16)); }
+
+bool isValidLoopbackPath(QStringView path) noexcept
+{
+    if (path.size() < 2 || path[0] != u'/') return false;
+    bool prevSlash = true;
+    for (qsizetype i = 1; i < path.size(); ++i) {
+        const char16_t u = path[i].unicode();
+        if (u == u'/') {
+            if (prevSlash) return false;
+            prevSlash = true;
+            continue;
+        }
+        const bool ok = (u >= u'A' && u <= u'Z') || (u >= u'a' && u <= u'z')
+            || (u >= u'0' && u <= u'9') || u == u'_' || u == u'-';
+        if (!ok) return false;
+        prevSlash = false;
+    }
+    return !prevSlash;
+}
+
+int hexNibble(char c) noexcept
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+bool percentDecodeStrict(std::string_view input, QByteArray &out)
+{
+    out.clear();
+    out.reserve(static_cast<qsizetype>(input.size()));
+    for (size_t i = 0; i < input.size(); ++i) {
+        if (input[i] == '%') {
+            if (i + 2 >= input.size()) return false;
+            const int hi = hexNibble(input[i + 1]);
+            const int lo = hexNibble(input[i + 2]);
+            if (hi < 0 || lo < 0) return false;
+            out.append(static_cast<char>((hi << 4) | lo));
+            i += 2;
+        } else {
+            out.append(input[i]);
+        }
+    }
+    return true;
+}
+
+bool parseCallbackQuery(QByteArrayView rawQuery, QStringList &states, QStringList &codes, QStringList &errors)
+{
+    const std::string_view sv(rawQuery.data(), static_cast<size_t>(rawQuery.size()));
+    for (const char ch : sv) {
+        const auto u = static_cast<unsigned char>(ch);
+        if (u <= 0x20 || u >= 0x7F || ch == '#') return false;
+    }
+    QByteArray keyBuf;
+    QByteArray valBuf;
+    size_t pos = 0;
+    while (pos <= sv.size()) {
+        const size_t amp = sv.find('&', pos);
+        const std::string_view part = (amp == std::string_view::npos) ? sv.substr(pos) : sv.substr(pos, amp - pos);
+        if (!part.empty()) {
+            const size_t eq = part.find('=');
+            const std::string_view rawKey = (eq == std::string_view::npos) ? part : part.substr(0, eq);
+            const std::string_view rawVal = (eq == std::string_view::npos) ? std::string_view{} : part.substr(eq + 1);
+            if (!percentDecodeStrict(rawKey, keyBuf) || !percentDecodeStrict(rawVal, valBuf)) {
+                ExtensionSecrets::wipe(keyBuf);
+                ExtensionSecrets::wipe(valBuf);
+                return false;
+            }
+            const QString key = QString::fromUtf8(keyBuf);
+            const QString val = QString::fromUtf8(valBuf);
+            if (key == QLatin1String("state")) states.append(val);
+            else if (key == QLatin1String("code")) codes.append(val);
+            else if (key == QLatin1String("error")) errors.append(val);
+        }
+        if (amp == std::string_view::npos) break;
+        pos = amp + 1;
+    }
+    ExtensionSecrets::wipe(keyBuf);
+    ExtensionSecrets::wipe(valBuf);
+    return true;
+}
 
 QString bounded(const QJsonObject &object, const QString &key, qsizetype limit)
 {
@@ -67,8 +149,7 @@ std::optional<Form> parseForm(const QJsonObject &params)
     }
     if (kind == QStringLiteral("loopback-wait")) {
         const auto path = bounded(params, QStringLiteral("path"), 128);
-        static const QRegularExpression segment(QStringLiteral("\\A/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*\\z"));
-        if (!segment.match(path).hasMatch()) return {};
+        if (!isValidLoopbackPath(path)) return {};
         return Loopback{path};
     }
     if (kind == QStringLiteral("device-code")) {
@@ -300,17 +381,14 @@ private:
             return;
         }
         const auto target = startLine[1];
-        const auto url = QUrl::fromEncoded(target, QUrl::StrictMode);
-        if (target.indexOf('?') != m_path.size() || !target.startsWith(m_path) || !url.isValid() || url.hasFragment()) {
+        QStringList states, codes, errors;
+        if (target.indexOf('?') != m_path.size() || !target.startsWith(m_path) || target.contains('#')
+            || !parseCallbackQuery(QByteArrayView(target).sliced(m_path.size() + 1), states, codes, errors)) {
             ExtensionSecrets::wipe(bytes);
             m_conns.remove(conn);
             replyAndClose(conn, false);
             return;
         }
-        const QUrlQuery query(url);
-        const auto states = query.allQueryItemValues(QStringLiteral("state"), QUrl::FullyDecoded);
-        const auto codes = query.allQueryItemValues(QStringLiteral("code"), QUrl::FullyDecoded);
-        const auto errors = query.allQueryItemValues(QStringLiteral("error"), QUrl::FullyDecoded);
         const bool denied = codes.isEmpty() && errors.size() == 1 && !errors.first().isEmpty();
         const bool succeeded = errors.isEmpty() && codes.size() == 1
             && !bounded({{QStringLiteral("code"), codes.first()}}, QStringLiteral("code"), 2048).isEmpty();

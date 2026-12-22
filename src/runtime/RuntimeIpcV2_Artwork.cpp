@@ -676,16 +676,18 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
     }
 
     if (source == QLatin1String("extension")) {
-        const QUuid routeId = QUuid::fromString(args.value(QStringLiteral("route_id")).toString());
-        const QUuid artworkHandle = QUuid::fromString(args.value(QStringLiteral("artwork_handle")).toString());
+        const QString routeId = muzaiten::runtime_ipc_detail::parseCanonicalUuid(
+            args.value(QStringLiteral("route_id")).toString());
+        const QString artworkHandle = muzaiten::runtime_ipc_detail::parseCanonicalUuid(
+            args.value(QStringLiteral("artwork_handle")).toString());
         const bool hasExplicitDetail = args.contains(QStringLiteral("detail"));
         const bool explicitDetail = args.value(QStringLiteral("detail")).toBool(false);
         const quint64 explicitSerial = args.contains(QStringLiteral("serial"))
             ? static_cast<quint64>(std::max<qint64>(0, args.value(QStringLiteral("serial")).toInteger(0)))
             : 0;
 
-        QUuid matchedRouteId;
-        QUuid matchedHandle;
+        QString matchedRouteId;
+        QString matchedHandle;
         quint64 matchedSerial = 0;
         bool matchedDetail = false;
 
@@ -730,8 +732,8 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
         const auto version = artworkVersion(extensionId, subjectConnectionId, subjectUri,
                                             artworkRef, sha256, subjectProvisional, forceCheck);
         const bool isAccountAvatar = args.value(QStringLiteral("account_avatar")).toBool(false);
-        const bool hasLiveCatalogueHandle = !isAccountAvatar && !matchedRouteId.isNull()
-            && !matchedHandle.isNull() && matchedSerial > 0;
+        const bool hasLiveCatalogueHandle = !isAccountAvatar && !matchedRouteId.isEmpty()
+            && !matchedHandle.isEmpty() && matchedSerial > 0;
         // An account-scoped metadata entry blocks reading the private cached
         // artworkRef, not a public mediaItem fetch when connectionId is empty.
         const bool allowMediaItemFetch = !isAccountAvatar && !mediaItem.isEmpty()
@@ -846,10 +848,10 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
                      QStringLiteral("invalid-request"));
 }
 
-const ExtensionCatalogue::Item *RuntimeIpcV2::CatalogueRouteState::artworkItem(const QUuid &handle, bool detail) const
+const ExtensionCatalogue::Item *RuntimeIpcV2::CatalogueRouteState::artworkItem(const QString &handle, bool detail) const
 {
     const auto &result = detail ? lastDetailResult : lastPageResult;
-    if (!result || handle.isNull()) return nullptr;
+    if (!result || handle.isEmpty()) return nullptr;
     const auto matches = [&](const ExtensionCatalogue::Item &item) {
         return item.artwork && item.artwork->handle == handle;
     };
@@ -860,7 +862,7 @@ const ExtensionCatalogue::Item *RuntimeIpcV2::CatalogueRouteState::artworkItem(c
     return match == items.cend() ? nullptr : &*match;
 }
 
-const ExtensionCatalogue::Artwork *RuntimeIpcV2::CatalogueRouteState::artwork(const QUuid &handle, bool detail) const
+const ExtensionCatalogue::Artwork *RuntimeIpcV2::CatalogueRouteState::artwork(const QString &handle, bool detail) const
 {
     const auto *item = artworkItem(handle, detail);
     return item && item->artwork ? &*item->artwork : nullptr;
@@ -875,7 +877,7 @@ void RuntimeIpcV2::CatalogueRouteState::rebuildArtworkMeta(bool detail)
     const QString extId = !result->session.extension.isEmpty() ? result->session.extension : extensionId;
     const QString sessionConnId = result->session.connection.id;
     const auto recordItem = [&](const ExtensionCatalogue::Item &item) {
-        if (!item.artwork || item.artwork->handle.isNull()) return;
+        if (!item.artwork || item.artwork->handle.isEmpty()) return;
         CatalogueArtworkMeta meta;
         meta.subjectProvisional = item.artwork->provisional;
         if (item.isTrackLike() && !item.isBatchWrapper()) {
@@ -903,9 +905,9 @@ void RuntimeIpcV2::CatalogueRouteState::rebuildArtworkMeta(bool detail)
 }
 
 RuntimeIpcV2::CatalogueRouteState::CatalogueArtworkMeta
-RuntimeIpcV2::CatalogueRouteState::artworkMeta(const QUuid &handle, bool detail) const
+RuntimeIpcV2::CatalogueRouteState::artworkMeta(const QString &handle, bool detail) const
 {
-    if (handle.isNull()) return {};
+    if (handle.isEmpty()) return {};
     const auto &map = detail ? detailArtworkMeta : pageArtworkMeta;
     if (const auto it = map.constFind(handle); it != map.cend()) {
         return it.value();
@@ -975,7 +977,7 @@ bool RuntimeIpcV2::artworkConsumerCurrent(quint64 clientId, const ArtworkSyncIte
         return false;
     }
     if ((item.version && !item.version->current) || item.transport != artworkTransport(item.extensionId)) return false;
-    if (item.routeId.isNull()) return true;
+    if (item.routeId.isEmpty()) return true;
     const auto route = m_catalogueRoutes.constFind(item.routeId);
     if (route == m_catalogueRoutes.cend() || route->clientId != clientId || !route->lastSession
         || route->extensionId != item.extensionId || route->lastSession->connection.id != item.connectionId
@@ -1014,7 +1016,7 @@ bool RuntimeIpcV2::checkArtworkRequest(PendingExtensionArtworkRequest &req)
 
 bool RuntimeIpcV2::refreshCatalogueArtwork(PendingExtensionArtworkRequest &req)
 {
-    if (req.routeId.isNull()) return true;
+    if (req.routeId.isEmpty()) return true;
     const auto route = m_catalogueRoutes.constFind(req.routeId);
     const auto *art = route == m_catalogueRoutes.cend() ? nullptr
         : route->artwork(req.artworkHandle, req.catalogueDetail);
@@ -1031,7 +1033,7 @@ bool RuntimeIpcV2::refreshCatalogueArtwork(PendingExtensionArtworkRequest &req)
 void RuntimeIpcV2::resolveExtensionArtworkViaCatalogueOrHelper(PendingExtensionArtworkRequest req)
 {
     if (!m_shuttingDown && m_core.m_extensions != nullptr
-        && !req.routeId.isNull() && !req.artworkHandle.isNull()
+        && !req.routeId.isEmpty() && !req.artworkHandle.isEmpty()
         && req.catalogueSerial > 0
         && m_catalogueRoutes.contains(req.routeId)
         && m_core.m_extensions->hasCatalogueRoute(req.routeId)) {
@@ -1076,9 +1078,9 @@ void RuntimeIpcV2::pumpQueuedCatalogueArtwork()
     }
 }
 
-void RuntimeIpcV2::failCatalogueArtworkForRoute(const QUuid &routeId)
+void RuntimeIpcV2::failCatalogueArtworkForRoute(const QString &routeId)
 {
-    if (routeId.isNull()) return;
+    if (routeId.isEmpty()) return;
     // If the dispatching route closes, unaffected peers retry on their own route.
     const auto retire = [&](PendingExtensionArtworkRequest &req) {
         if (req.flight) {
@@ -1961,7 +1963,7 @@ void RuntimeIpcV2::admitArtworkSyncEntry(quint64 clientId, DesiredArtworkEntry &
         req.requestedRef = item.artworkRef;
         req.requestedProvisional = item.subjectProvisional;
         if (!m_shuttingDown && m_core.m_extensions != nullptr
-            && !req.routeId.isNull() && !req.artworkHandle.isNull()
+            && !req.routeId.isEmpty() && !req.artworkHandle.isEmpty()
             && req.catalogueSerial > 0
             && m_catalogueRoutes.contains(req.routeId)
             && m_core.m_extensions->hasCatalogueRoute(req.routeId)) {
@@ -2194,8 +2196,10 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
             }
         }
 
-        const QUuid routeId = QUuid::fromString(obj.value(QStringLiteral("route_id")).toString());
-        const QUuid artworkHandle = QUuid::fromString(obj.value(QStringLiteral("artwork_handle")).toString());
+        const QString routeId = muzaiten::runtime_ipc_detail::parseCanonicalUuid(
+            obj.value(QStringLiteral("route_id")).toString());
+        const QString artworkHandle = muzaiten::runtime_ipc_detail::parseCanonicalUuid(
+            obj.value(QStringLiteral("artwork_handle")).toString());
 
         if (item.source == QLatin1String("current")) {
             item.isCurrentTrack = true;
@@ -2242,7 +2246,7 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
                 item.source = QStringLiteral("core");
             } else {
                 item.source = (!item.extensionId.isEmpty() || !item.artworkRef.isEmpty()
-                               || !artworkHandle.isNull() || isExtensionMedia(item.mediaUri))
+                               || !artworkHandle.isEmpty() || isExtensionMedia(item.mediaUri))
                     ? QStringLiteral("extension")
                     : QStringLiteral("local");
             }
@@ -2272,7 +2276,7 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
         }
 
         // Resolve catalogue handle metadata when provided for extension items.
-        if (item.source == QLatin1String("extension") && !artworkHandle.isNull()) {
+        if (item.source == QLatin1String("extension") && !artworkHandle.isEmpty()) {
             const auto route = m_catalogueRoutes.constFind(routeId);
             const bool hasExplicitDetail = obj.contains(QStringLiteral("detail"));
             const bool explicitDetail = obj.value(QStringLiteral("detail")).toBool(false);
@@ -2768,7 +2772,7 @@ QJsonObject RuntimeIpcV2::handleArtworkSync(const QJsonObject &args)
         } else if (item.source == QLatin1String("extension")) {
             const bool hasLiveCatalogueHandle = !item.isAccountAvatar && !staleCatalogueHandle
                 && m_core.m_extensions != nullptr
-                && !item.routeId.isNull() && !item.artworkHandle.isNull()
+                && !item.routeId.isEmpty() && !item.artworkHandle.isEmpty()
                 && item.catalogueSerial > 0
                 && m_catalogueRoutes.contains(item.routeId)
                 && m_core.m_extensions->hasCatalogueRoute(item.routeId);
@@ -3918,7 +3922,7 @@ void RuntimeIpcV2::acceptExtensionArtwork(const PendingExtensionArtworkRequest &
     const auto ref = MediaRef::fromUri(req.subjectUri);
     if (!ref || ref->extensionId != req.extensionId) return;
     bool declaredPublic = false;
-    if (!req.routeId.isNull()) {
+    if (!req.routeId.isEmpty()) {
         const auto route = m_catalogueRoutes.constFind(req.routeId);
         if (route == m_catalogueRoutes.cend() || route->extensionId != req.extensionId
             || req.catalogueSerial != (req.catalogueDetail ? route->lastDetailSerial : route->lastPageSerial)) return;
@@ -3944,7 +3948,7 @@ void RuntimeIpcV2::recoverArtworkOriginal(const ArtworkSyncItem &item, const muz
     // Only a live, foreground catalogue read authorizes reacquisition.
     // Binding, export, prefetch and a bare on-disk alias cannot send requests.
     if (!m_core.m_selectedHistory || !m_core.m_extensions || m_shuttingDown
-        || item.routeId.isNull() || item.artworkHandle.isNull() || !item.catalogueSerial
+        || item.routeId.isEmpty() || item.artworkHandle.isEmpty() || !item.catalogueSerial
         || item.priority == Priority::Prefetch || item.subjectProvisional || item.subjectUri.isEmpty()
         || item.artworkRef.isEmpty() || !item.version || !item.version->current || digest.empty()) return;
     const ArtworkSubject key{item.subjectUri, item.subjectConnectionId};

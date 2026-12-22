@@ -2308,7 +2308,7 @@ QJsonObject AppCore::submitQueueTracks(const QVector<Track> &tracks, QueuePlacem
 bool AppCore::dynamicQueueHasMore() const
 {
     return (m_serviceRadio.has_value() && resolveQueueAutoplay().continueServiceRadio)
-        || (m_dynamicQueueContinuation && !m_dynamicQueueContinuation->nextCursor.isNull());
+        || (m_dynamicQueueContinuation && !m_dynamicQueueContinuation->nextCursor.isEmpty());
 }
 
 bool AppCore::dynamicQueueLoading() const
@@ -3184,7 +3184,7 @@ void AppCore::requestQueueContinuation(bool automatic)
     const auto resolved = collection ? AutoplayResolution{} : resolveQueueAutoplay();
     if (!collection && !resolved.canGenerate) return;
     if (collection || resolved.continueGeneratedCatalogue) {
-        if (!m_dynamicQueueContinuation || m_dynamicQueueContinuation->nextCursor.isNull()) return;
+        if (!m_dynamicQueueContinuation || m_dynamicQueueContinuation->nextCursor.isEmpty()) return;
         const auto request = ++m_queueRequestSerial;
         m_queueRequest = QueueRequest{request, m_player->queueRevision(), tailTrack.queueOccurrenceId,
                                       tailTrack.queueOccurrenceId, tailTrack.path, automatic,

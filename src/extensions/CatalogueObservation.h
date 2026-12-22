@@ -11,7 +11,7 @@ class ExtensionHost;
 namespace ExtensionCatalogue {
 
 struct ObservationSelection {
-    QUuid route;
+    QString route;
     quint64 serial;
     Async::RequestId request;
     std::optional<qsizetype> row; // Absent for a detail result.
@@ -20,7 +20,7 @@ struct ObservationSelection {
 
 struct AdmissionRequest {
     ObservationSelection selection;
-    QUuid id; // Reused for retries of the same explicit act.
+    QString id; // Reused for retries of the same explicit act.
 };
 using AdmissionResult = muzaiten::domain::CoreResult<muzaiten::domain::CoreCommandOutcome>;
 using AdmissionReply = std::function<void(AdmissionResult)>;

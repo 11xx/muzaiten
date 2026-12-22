@@ -391,50 +391,51 @@ void ExtensionActivationCheckTest::runnerProtocolAndIsolation()
 {
     // Strict v1 JSON + exit-code agreement tests.
     {
+        using ES = ExtensionActivationCheckRunner::ExitStatus;
         const auto ok = ExtensionActivationCheckRunner::parseOutput(
-            0, QProcess::NormalExit, R"({"v":1,"status":"ok","reason":"ok","player_revision":"05692067"})");
+            0, ES::Normal, R"({"v":1,"status":"ok","reason":"ok","player_revision":"05692067"})");
         QCOMPARE(ok.outcome, ExtensionActivationCheckResult::Outcome::Passed);
         QCOMPARE(ok.playerRevision, u"05692067"_s);
 
         const auto badExit0 = ExtensionActivationCheckRunner::parseOutput(
-            0, QProcess::NormalExit, R"({"v":1,"status":"failed","reason":"broken"})");
+            0, ES::Normal, R"({"v":1,"status":"failed","reason":"broken"})");
         QCOMPARE(badExit0.outcome, ExtensionActivationCheckResult::Outcome::Failed);
         QCOMPARE(badExit0.rollbackReason, u"self_check_protocol_error"_s);
 
         const auto deferred = ExtensionActivationCheckRunner::parseOutput(
-            75, QProcess::NormalExit, R"({"v":1,"status":"deferred","reason":"http_timeout"})");
+            75, ES::Normal, R"({"v":1,"status":"deferred","reason":"http_timeout"})");
         QCOMPARE(deferred.outcome, ExtensionActivationCheckResult::Outcome::Deferred);
         QCOMPARE(deferred.reason, u"http_timeout"_s);
 
         const auto badDeferredReason = ExtensionActivationCheckRunner::parseOutput(
-            75, QProcess::NormalExit, R"({"v":1,"status":"deferred","reason":"synthetic_failed"})");
+            75, ES::Normal, R"({"v":1,"status":"deferred","reason":"synthetic_failed"})");
         QCOMPARE(badDeferredReason.outcome, ExtensionActivationCheckResult::Outcome::Failed);
         QCOMPARE(badDeferredReason.rollbackReason, u"self_check_protocol_error"_s);
 
         const auto deferredWrongExit = ExtensionActivationCheckRunner::parseOutput(
-            1, QProcess::NormalExit, R"({"v":1,"status":"deferred","reason":"offline"})");
+            1, ES::Normal, R"({"v":1,"status":"deferred","reason":"offline"})");
         QCOMPARE(deferredWrongExit.outcome, ExtensionActivationCheckResult::Outcome::Failed);
         QCOMPARE(deferredWrongExit.rollbackReason, u"self_check_protocol_error"_s);
 
         const auto failed = ExtensionActivationCheckRunner::parseOutput(
-            1, QProcess::NormalExit, R"({"v":1,"status":"failed","reason":"player_js_unsupported"})");
+            1, ES::Normal, R"({"v":1,"status":"failed","reason":"player_js_unsupported"})");
         QCOMPARE(failed.outcome, ExtensionActivationCheckResult::Outcome::Failed);
         QCOMPARE(failed.rollbackReason, u"self_check_player_js_unsupported"_s);
 
         const auto badVersion = ExtensionActivationCheckRunner::parseOutput(
-            0, QProcess::NormalExit, R"({"v":2,"status":"ok","reason":"ok"})");
+            0, ES::Normal, R"({"v":2,"status":"ok","reason":"ok"})");
         QCOMPARE(badVersion.rollbackReason, u"self_check_protocol_error"_s);
 
         const auto badReasonChars = ExtensionActivationCheckRunner::parseOutput(
-            1, QProcess::NormalExit, R"({"v":1,"status":"failed","reason":"bad/reason"})");
+            1, ES::Normal, R"({"v":1,"status":"failed","reason":"bad/reason"})");
         QCOMPARE(badReasonChars.rollbackReason, u"self_check_protocol_error"_s);
 
         const auto invalidUtf8 = ExtensionActivationCheckRunner::parseOutput(
-            0, QProcess::NormalExit, QByteArray("\xff\xfe", 2));
+            0, ES::Normal, QByteArray("\xff\xfe", 2));
         QCOMPARE(invalidUtf8.rollbackReason, u"self_check_protocol_error"_s);
 
         const auto crashed = ExtensionActivationCheckRunner::parseOutput(
-            11, QProcess::CrashExit, {});
+            11, ES::Crashed, {});
         QCOMPARE(crashed.outcome, ExtensionActivationCheckResult::Outcome::Failed);
         QCOMPARE(crashed.rollbackReason, u"self_check_crashed"_s);
     }

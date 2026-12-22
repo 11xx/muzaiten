@@ -2,29 +2,37 @@
 #include "extensions/ExtensionSecrets.h"
 #include "core/PlaybackTiming.h"
 #include "core/Version.h"
+#include "native/Crypto.h"
+#include "native/EventLoop.h"
+#include "native/Fs.h"
+#include "native/Process.h"
+#include "native/Utf8.h"
 
-#include <QCryptographicHash>
-#include <QDateTime>
-#include <QDir>
-#include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QProcessEnvironment>
+#include <QMetaObject>
 #include <QPointer>
-#include <QStringDecoder>
-#include <QRegularExpression>
 #include <sodium.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
+#include <filesystem>
+#include <future>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
 #include <utility>
 #ifdef Q_OS_UNIX
 #include <csignal>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/stat.h>
 #include <unistd.h>
-#ifdef __linux__
-#include <sys/prctl.h>
 #endif
-#endif
+
+extern char **environ;
 
 namespace {
 constexpr qsizetype defaultLineLimit = 1024 * 1024;
@@ -32,7 +40,172 @@ constexpr qsizetype bulkLineLimit = 16 * 1024 * 1024;
 constexpr int pendingLimit = 16;
 constexpr qint64 lateReplyMs = 120000;
 constexpr int maxLogFramesPerSecond = 256;
+
 qint64 now() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+qint64 wallNowMs() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
+
+class ExtensionProcessLoop final {
+public:
+    static ExtensionProcessLoop &instance()
+    {
+        static ExtensionProcessLoop loop;
+        return loop;
+    }
+
+    void post(std::move_only_function<void(muzaiten::native::EventLoop &)> task)
+    {
+        std::unique_lock lock(m_mutex);
+        ensureStartedLocked(lock);
+        if (m_loop != nullptr && !m_stopped) {
+            auto *loop = m_loop;
+            loop->post([loop, task = std::move(task)]() mutable {
+                task(*loop);
+            });
+        }
+    }
+
+    void runBlocking(std::function<void(muzaiten::native::EventLoop &)> fn)
+    {
+        std::promise<void> done;
+        auto fut = done.get_future();
+        {
+            std::unique_lock lock(m_mutex);
+            ensureStartedLocked(lock);
+            if (m_loop == nullptr || m_stopped) return;
+            if (m_loop->isOnLoopThread()) {
+                auto *loop = m_loop;
+                lock.unlock();
+                fn(*loop);
+                return;
+            }
+            auto *loop = m_loop;
+            loop->post([loop, fn = std::move(fn), done = std::move(done)]() mutable {
+                fn(*loop);
+                done.set_value();
+            });
+        }
+        fut.wait();
+    }
+
+    ~ExtensionProcessLoop()
+    {
+        std::jthread toJoin;
+        {
+            std::lock_guard lock(m_mutex);
+            m_stopped = true;
+            if (m_loop != nullptr) m_loop->quit();
+            m_cv.notify_all();
+            if (m_thread.joinable()) toJoin = std::move(m_thread);
+        }
+        if (toJoin.joinable()) toJoin.join();
+    }
+
+private:
+    ExtensionProcessLoop() = default;
+
+    void ensureStartedLocked(std::unique_lock<std::mutex> &lock)
+    {
+        if (m_stopped) return;
+        if (m_started) {
+            m_cv.wait(lock, [this] { return m_ready || m_stopped; });
+            return;
+        }
+        m_started = true;
+        m_thread = std::jthread([this]() {
+            ::pthread_setname_np(::pthread_self(), "ext-proc-loop");
+            muzaiten::native::EventLoop loop;
+            bool shouldRun = false;
+            {
+                std::lock_guard guard(m_mutex);
+                m_loop = &loop;
+                m_ready = true;
+                shouldRun = !m_stopped;
+                if (!shouldRun) loop.quit();
+            }
+            m_cv.notify_all();
+            if (shouldRun) loop.run();
+            {
+                std::lock_guard guard(m_mutex);
+                m_stopped = true;
+                m_loop = nullptr;
+            }
+        });
+        m_cv.wait(lock, [this] { return m_ready || m_stopped; });
+    }
+
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    muzaiten::native::EventLoop *m_loop = nullptr;
+    std::jthread m_thread;
+    bool m_started = false;
+    bool m_ready = false;
+    bool m_stopped = false;
+};
+
+void killPgidNow(pid_t pgid) noexcept
+{
+#ifdef Q_OS_UNIX
+    if (pgid > 0 && pgid != ::getpid() && pgid != ::getpgrp()) {
+        ::kill(-pgid, SIGTERM);
+        ::kill(-pgid, SIGKILL);
+    }
+#else
+    (void)pgid;
+#endif
+}
+
+bool isValidTimingLine(std::string_view line, std::string_view expectedExtId) noexcept
+{
+    // playback <1..16 digits>.<3 digits> ext:<id> (<1..16 digits>|lease-<16 lower hex>) <stage> [01]
+    constexpr std::string_view kPrefix = "playback ";
+    if (!line.starts_with(kPrefix)) return false;
+    const auto isDigit = [](char c) noexcept { return c >= '0' && c <= '9'; };
+    const auto isHex = [](char c) noexcept { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); };
+    const auto isExtChar = [](char c) noexcept {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '.' || c == '_' || c == '-';
+    };
+
+    std::array<std::string_view, 6> fields{};
+    size_t fieldIdx = 0;
+    size_t pos = 0;
+    while (pos <= line.size()) {
+        const size_t sp = line.find(' ', pos);
+        if (fieldIdx >= fields.size()) return false;
+        fields[fieldIdx++] = (sp == std::string_view::npos) ? line.substr(pos) : line.substr(pos, sp - pos);
+        if (sp == std::string_view::npos) break;
+        pos = sp + 1;
+    }
+    if (fieldIdx != 6 || fields[0] != "playback") return false;
+
+    const std::string_view ts = fields[1];
+    const size_t dot = ts.find('.');
+    if (dot == std::string_view::npos || dot < 1 || dot > 16 || ts.size() - dot - 1 != 3) return false;
+    for (size_t i = 0; i < dot; ++i) if (!isDigit(ts[i])) return false;
+    for (size_t i = dot + 1; i < ts.size(); ++i) if (!isDigit(ts[i])) return false;
+
+    const std::string_view proc = fields[2];
+    if (!proc.starts_with("ext:") || proc.size() <= 4) return false;
+    const std::string_view extId = proc.substr(4);
+    if (extId != expectedExtId) return false;
+    for (const char c : extId) if (!isExtChar(c)) return false;
+
+    const std::string_view corr = fields[3];
+    if (corr.starts_with("lease-")) {
+        if (corr.size() != 6 + 16) return false;
+        for (size_t i = 6; i < corr.size(); ++i) if (!isHex(corr[i])) return false;
+    } else {
+        if (corr.empty() || corr.size() > 16) return false;
+        for (const char c : corr) if (!isDigit(c)) return false;
+    }
+
+    const std::string_view stage = fields[4];
+    const bool validStage = stage == "resolve.received" || stage == "resolve.reply"
+        || stage == "first-audio-rendered" || stage == "gateway.request" || stage == "gateway.first-byte";
+    if (!validStage) return false;
+
+    return fields[5] == "0" || fields[5] == "1";
+}
 void remember(QHash<qint64, qint64> &retired, qint64 id)
 {
     if (retired.size() >= 256) {
@@ -127,6 +300,19 @@ void ExtensionProcess::Incoming::retire()
     if (auto retired = std::exchange(onRetired, {})) retired();
 }
 
+struct ExtensionProcess::RunState {
+    std::unique_ptr<muzaiten::native::AsyncProcess> proc;
+    std::atomic<pid_t> pgid{0};
+    std::atomic<bool> cancelled{false};
+    std::atomic<bool> exited{false};
+    std::atomic<qsizetype> pendingWriteBytes{0};
+    std::mutex stdoutMutex;
+    std::condition_variable stdoutCv;
+    QByteArray stdoutPending;
+
+    ~RunState() { ExtensionSecrets::wipe(stdoutPending); }
+};
+
 ExtensionProcess::ExtensionProcess(ExtensionManifest manifest, QString data, QString state,
                                    QString cache, QObject *parent, std::shared_ptr<ExtensionDiagnostics> diagnostics,
                                    QJsonObject effectiveSettings)
@@ -142,32 +328,50 @@ ExtensionProcess::ExtensionProcess(ExtensionManifest manifest, QString data, QSt
 ExtensionProcess::~ExtensionProcess()
 {
     clearIncoming();
-    killProcessGroup();
-    if (m_process && m_process->state() != QProcess::NotRunning) {
-        auto *process = m_process;
-        process->setParent(nullptr);
-        process->disconnect(this);
-        connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), process, &QObject::deleteLater);
-        process->kill();
+    ++m_runGeneration;
+    m_running = false;
+    if (auto state = std::exchange(m_runState, {})) {
+        state->cancelled.store(true, std::memory_order_release);
+        {
+            std::scoped_lock lk(state->stdoutMutex);
+            ExtensionSecrets::wipe(state->stdoutPending);
+        }
+        state->stdoutCv.notify_all();
+        const pid_t pgid = state->pgid.exchange(0, std::memory_order_acq_rel);
+        killPgidNow(pgid);
+        ExtensionProcessLoop::instance().runBlocking([state](muzaiten::native::EventLoop &) {
+            if (state->proc) {
+                killPgidNow(state->proc->pid());
+                state->proc.reset();
+            }
+        });
+    } else if (m_processGroupId > 0) {
+        killPgidNow(static_cast<pid_t>(m_processGroupId));
     }
+    m_processGroupId = 0;
     ExtensionSecrets::wipe(m_input);
 }
 
 void ExtensionProcess::killProcessGroup()
 {
-#ifdef Q_OS_UNIX
-    qint64 pgid = m_processGroupId;
-    if (pgid <= 0 && m_process) pgid = m_process->processId();
-    if (pgid > 0 && pgid != static_cast<qint64>(::getpid()) && pgid != static_cast<qint64>(::getpgrp())) {
-        ::kill(-static_cast<pid_t>(pgid), SIGTERM);
-        ::kill(-static_cast<pid_t>(pgid), SIGKILL);
+    pid_t pgid = static_cast<pid_t>(m_processGroupId);
+    if (m_runState) {
+        if (const pid_t live = m_runState->pgid.load(std::memory_order_acquire); live > 0) {
+            pgid = live;
+        }
+        m_runState->cancelled.store(true, std::memory_order_release);
     }
-#endif
-    if (m_process && m_process->state() != QProcess::NotRunning) {
-        m_process->kill();
+    killPgidNow(pgid);
+    if (auto state = m_runState) {
+        ExtensionProcessLoop::instance().post([state](muzaiten::native::EventLoop &) {
+            if (state->proc) {
+                state->proc->killGroup(SIGTERM);
+                state->proc->killGroup(SIGKILL);
+            }
+        });
     }
 }
-bool ExtensionProcess::running() const { return m_process && m_process->state() != QProcess::NotRunning; }
+bool ExtensionProcess::running() const { return m_running; }
 bool ExtensionProcess::idle() const { return m_pending.isEmpty() && m_cancelOutstanding.isEmpty() && m_incoming.isEmpty(); }
 bool ExtensionProcess::start()
 {
@@ -180,10 +384,18 @@ bool ExtensionProcess::start()
         }
     }
     for (const auto &directory : {m_data, m_state, m_cache}) {
-        if (!QDir().mkpath(directory)) { fail(QStringLiteral("extension_directory_failed")); return false; }
+        if (!muzaiten::native::ensureDir(std::filesystem::path(directory.toStdString()))) {
+            fail(QStringLiteral("extension_directory_failed"));
+            return false;
+        }
     }
-    if (m_process) m_process->deleteLater();
-    m_process = new QProcess(this);
+    if (auto oldState = std::exchange(m_runState, {})) {
+        oldState->cancelled.store(true, std::memory_order_release);
+        killPgidNow(oldState->pgid.exchange(0, std::memory_order_acq_rel));
+        ExtensionProcessLoop::instance().post([oldState](muzaiten::native::EventLoop &) {
+            oldState->proc.reset();
+        });
+    }
     m_input.clear();
     m_inputOffset = 0;
     m_tombstones.clear();
@@ -199,89 +411,199 @@ bool ExtensionProcess::start()
     m_stderrLine.clear();
     m_dropStderrLine = false;
     m_ready = m_stopping = m_failureReported = false;
-    QProcessEnvironment environment;
-    const auto inherited = QProcessEnvironment::systemEnvironment();
-    for (const auto &key : inherited.keys()) {
-        if (key == QStringLiteral("HOME") || key == QStringLiteral("PATH") || key == QStringLiteral("LANG")
-            || key.startsWith(QStringLiteral("LC_")) || key.startsWith(QStringLiteral("XDG_"))) {
-            environment.insert(key, inherited.value(key));
+    m_readScheduled = false;
+
+    muzaiten::native::ProcessSpec spec;
+    spec.executable = m_manifest.status.executable.toStdString();
+    spec.args.reserve(static_cast<size_t>(m_manifest.arguments.size()));
+    for (const QString &arg : m_manifest.arguments) {
+        spec.args.push_back(arg.toStdString());
+    }
+    spec.workingDirectory = std::filesystem::path(m_data.toStdString());
+    spec.inheritEnvironment = false;
+    spec.newProcessGroup = true;
+    spec.killOnParentDeath = true;
+    if (environ != nullptr) {
+        for (char **entry = environ; *entry != nullptr; ++entry) {
+            const std::string_view sv(*entry);
+            const size_t eq = sv.find('=');
+            if (eq == std::string_view::npos || eq == 0) continue;
+            const std::string_view key = sv.substr(0, eq);
+            if (key == "HOME" || key == "PATH" || key == "LANG"
+                || key.starts_with("LC_") || key.starts_with("XDG_")) {
+                spec.env.emplace_back(std::string(key), std::string(sv.substr(eq + 1)));
+            }
         }
     }
-    environment.insert(QStringLiteral("MUZAITEN_EXTENSION_DATA_DIR"), m_data);
-    environment.insert(QStringLiteral("MUZAITEN_EXTENSION_STATE_DIR"), m_state);
-    environment.insert(QStringLiteral("MUZAITEN_EXTENSION_CACHE_DIR"), m_cache);
+    spec.env.emplace_back("MUZAITEN_EXTENSION_DATA_DIR", m_data.toStdString());
+    spec.env.emplace_back("MUZAITEN_EXTENSION_STATE_DIR", m_state.toStdString());
+    spec.env.emplace_back("MUZAITEN_EXTENSION_CACHE_DIR", m_cache.toStdString());
     static std::atomic<quint64> nextRun{0};
     m_timingRun = ++nextRun;
-    if (PlaybackTiming::collecting || PlaybackTiming::enabled()) environment.insert(QStringLiteral("MUZAITEN_PLAYBACK_TIMING"), QStringLiteral("1"));
-    m_process->setProcessEnvironment(environment);
-    m_process->setWorkingDirectory(m_data);
-    m_process->setProgram(m_manifest.status.executable);
-    m_process->setArguments(m_manifest.arguments);
-#ifdef Q_OS_UNIX
-    const pid_t parentPid = ::getpid();
-    m_process->setChildProcessModifier([parentPid] {
-        ::setpgid(0, 0);
-#ifdef __linux__
-        ::prctl(PR_SET_PDEATHSIG, SIGTERM);
-        if (::getppid() != parentPid) ::_exit(127);
-#endif
-    });
-#endif
-    connect(m_process, &QProcess::started, this, [this] {
-#ifdef Q_OS_UNIX
-        if (m_process && m_process->processId() > 0) m_processGroupId = m_process->processId();
-#endif
-        QJsonObject hello{{QStringLiteral("v"), 1}, {QStringLiteral("type"), QStringLiteral("hello")},
-                          {QStringLiteral("protocol_versions"), ExtensionProtocol::versions},
-                          {QStringLiteral("host_features"), QJsonArray::fromStringList(ExtensionProtocol::features)},
-                          {QStringLiteral("features"), QJsonArray::fromStringList(m_manifest.negotiatedFeatures)},
-                          {QStringLiteral("host"), QJsonObject{{QStringLiteral("name"), QStringLiteral("muzaiten")},
-                                                              {QStringLiteral("version"), QString::fromLatin1(muzaiten::buildVersion)}}},
-                          {QStringLiteral("granted"), QJsonArray::fromStringList(m_manifest.status.granted)}};
-        if (!m_manifest.status.settings.isEmpty()) {
-            hello.insert(QStringLiteral("settings"), m_effectiveSettings);
-        }
-        send(hello);
-    });
-    connect(m_process, &QProcess::readyReadStandardOutput, this, &ExtensionProcess::readOutput);
-    connect(m_process, &QProcess::readyReadStandardError, this, &ExtensionProcess::readTimingOutput);
-    connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart) fail(QStringLiteral("extension_failed_to_start"));
-    });
-    connect(m_process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
-            [this](int, QProcess::ExitStatus) {
-        m_ready = false;
-        m_timer.stop();
-        killProcessGroup();
-        m_processGroupId = 0;
-        clearIncoming();
-        const auto ids = m_pending.keys();
-        for (const auto id : ids) finish(id, Async::Status::Failed, {}, QStringLiteral("extension_exited"));
-        if (!m_failureReported) {
-            m_failureReported = true;
-            if (stopped) stopped(m_stopping ? QString() : QStringLiteral("extension_exited"), !m_stopping);
-        }
-    });
+    if (PlaybackTiming::collecting || PlaybackTiming::enabled()) {
+        spec.env.emplace_back("MUZAITEN_PLAYBACK_TIMING", "1");
+    }
+
+    auto state = std::make_shared<RunState>();
+    m_runState = state;
+    const quint64 gen = ++m_runGeneration;
+    m_running = true;
     m_helloDeadline = now() + 5000;
     m_timer.start();
-    m_process->start();
-#ifdef Q_OS_UNIX
-    if (m_process && m_process->processId() > 0) m_processGroupId = m_process->processId();
-#endif
+
+    QPointer<ExtensionProcess> self(this);
+    ExtensionProcessLoop::instance().post([self, state, gen, spec = std::move(spec)](muzaiten::native::EventLoop &loop) mutable {
+        if (state->cancelled.load(std::memory_order_acquire)) {
+            if (!self) return;
+            QMetaObject::invokeMethod(self, [self, gen]() {
+                if (self && self->m_runGeneration == gen) self->handleProcessExited();
+            }, Qt::QueuedConnection);
+            return;
+        }
+        muzaiten::native::AsyncProcess::Callbacks callbacks;
+        callbacks.onStdout = [self, state, gen](std::span<const uint8_t> data) {
+            if (data.empty()) return;
+            if (state->cancelled.load(std::memory_order_acquire)) return;
+            {
+                std::scoped_lock lk(state->stdoutMutex);
+                if (state->cancelled.load(std::memory_order_acquire)) return;
+                state->stdoutPending.append(reinterpret_cast<const char *>(data.data()),
+                                            static_cast<qsizetype>(data.size()));
+            }
+            state->stdoutCv.notify_all();
+            if (!self) {
+                std::scoped_lock lk(state->stdoutMutex);
+                ExtensionSecrets::wipe(state->stdoutPending);
+                return;
+            }
+            QMetaObject::invokeMethod(self, [self, gen]() {
+                if (self && self->m_runGeneration == gen) {
+                    self->drainPendingStdout();
+                }
+            }, Qt::QueuedConnection);
+        };
+        callbacks.onStderr = [self, state, gen](std::span<const uint8_t> data) {
+            if (data.empty() || state->cancelled.load(std::memory_order_acquire)) return;
+            QByteArray chunk(reinterpret_cast<const char *>(data.data()), static_cast<qsizetype>(data.size()));
+            if (!self) return;
+            QMetaObject::invokeMethod(self, [self, gen, chunk = std::move(chunk)]() {
+                if (!self || self->m_runGeneration != gen) return;
+                self->readTimingOutput(chunk);
+            }, Qt::QueuedConnection);
+        };
+        callbacks.onExit = [self, state, gen](int, int) {
+            const pid_t pgid = state->pgid.exchange(0, std::memory_order_acq_rel);
+            killPgidNow(pgid);
+            state->exited.store(true, std::memory_order_release);
+            state->stdoutCv.notify_all();
+            ExtensionProcessLoop::instance().post([state](muzaiten::native::EventLoop &) {
+                state->proc.reset();
+            });
+            if (!self) return;
+            QMetaObject::invokeMethod(self, [self, gen]() {
+                if (self && self->m_runGeneration == gen) self->handleProcessExited();
+            }, Qt::QueuedConnection);
+        };
+
+        auto started = muzaiten::native::AsyncProcess::start(loop, spec, std::move(callbacks));
+        if (!started) {
+            if (!self) return;
+            QMetaObject::invokeMethod(self, [self, gen]() {
+                if (!self || self->m_runGeneration != gen) return;
+                self->m_running = false;
+                self->fail(QStringLiteral("extension_failed_to_start"));
+            }, Qt::QueuedConnection);
+            return;
+        }
+        const pid_t pid = (*started)->pid();
+        state->pgid.store(pid, std::memory_order_release);
+        state->proc = std::move(*started);
+        if (state->cancelled.load(std::memory_order_acquire)) {
+            killPgidNow(pid);
+            state->proc->killGroup(SIGKILL);
+            return;
+        }
+        if (!self) return;
+        QMetaObject::invokeMethod(self, [self, gen, pid]() {
+            if (!self || self->m_runGeneration != gen || !self->m_running || self->m_stopping || self->m_failureReported) {
+                return;
+            }
+            if (pid > 0) self->m_processGroupId = static_cast<qint64>(pid);
+            QJsonObject hello{{QStringLiteral("v"), 1}, {QStringLiteral("type"), QStringLiteral("hello")},
+                              {QStringLiteral("protocol_versions"), ExtensionProtocol::versions},
+                              {QStringLiteral("host_features"), QJsonArray::fromStringList(ExtensionProtocol::features)},
+                              {QStringLiteral("features"), QJsonArray::fromStringList(self->m_manifest.negotiatedFeatures)},
+                              {QStringLiteral("host"), QJsonObject{{QStringLiteral("name"), QStringLiteral("muzaiten")},
+                                                                  {QStringLiteral("version"), QString::fromLatin1(muzaiten::buildVersion)}}},
+                              {QStringLiteral("granted"), QJsonArray::fromStringList(self->m_manifest.status.granted)}};
+            if (!self->m_manifest.status.settings.isEmpty()) {
+                hello.insert(QStringLiteral("settings"), self->m_effectiveSettings);
+            }
+            self->send(hello);
+        }, Qt::QueuedConnection);
+    });
     return true;
 }
-void ExtensionProcess::readTimingOutput()
+
+void ExtensionProcess::drainPendingStdout()
+{
+    if (!m_runState) return;
+    QByteArray chunk;
+    {
+        std::scoped_lock lk(m_runState->stdoutMutex);
+        if (m_runState->stdoutPending.isEmpty()) return;
+        chunk = std::exchange(m_runState->stdoutPending, {});
+    }
+    handleStdoutChunk(std::move(chunk));
+}
+
+bool ExtensionProcess::waitForReadyRead(int timeoutMs)
+{
+    if (!m_runState || !m_running) return false;
+    auto state = m_runState;
+    bool hasData = false;
+    {
+        std::unique_lock lk(state->stdoutMutex);
+        state->stdoutCv.wait_for(
+            lk, std::chrono::milliseconds(std::max(0, timeoutMs)),
+            [&] {
+                return !state->stdoutPending.isEmpty()
+                    || state->cancelled.load(std::memory_order_acquire)
+                    || state->exited.load(std::memory_order_acquire);
+            });
+        hasData = !state->stdoutPending.isEmpty();
+    }
+    if (!hasData) return false;
+    drainPendingStdout();
+    return true;
+}
+
+void ExtensionProcess::handleProcessExited()
+{
+    m_running = false;
+    m_ready = false;
+    m_timer.stop();
+    killProcessGroup();
+    m_processGroupId = 0;
+    clearIncoming();
+    const auto ids = m_pending.keys();
+    for (const auto id : ids) finish(id, Async::Status::Failed, {}, QStringLiteral("extension_exited"));
+    if (!m_failureReported) {
+        m_failureReported = true;
+        if (stopped) stopped(m_stopping ? QString() : QStringLiteral("extension_exited"), !m_stopping);
+    }
+}
+
+void ExtensionProcess::readTimingOutput(const QByteArray &bytes)
 {
     // Keep partial lines bounded and preserve record boundaries across pipe reads.
-    static const QRegularExpression record(QStringLiteral(
-        R"(^playback [0-9]{1,16}\.[0-9]{3} ext:([a-zA-Z0-9._-]+) (?:[0-9]{1,16}|lease-[a-f0-9]{16}) (?:resolve\.received|resolve\.reply|first-audio-rendered|gateway\.request|gateway\.first-byte) [01]$)"));
-    const auto bytes = m_process->readAllStandardError();
+    const std::string extIdUtf8 = m_manifest.status.id.toStdString();
     for (char c : bytes) {
         if (c == '\n') {
             bool timingRecord = false;
             if (!m_dropStderrLine && m_stderrLine.startsWith("playback ")) {
-                const auto match = record.match(QString::fromLatin1(m_stderrLine));
-                if (match.hasMatch() && match.captured(1) == m_manifest.status.id) {
+                const std::string_view lineView(m_stderrLine.constData(), static_cast<size_t>(m_stderrLine.size()));
+                if (isValidTimingLine(lineView, extIdUtf8)) {
                     timingRecord = true;
                     if (PlaybackTiming::collecting) {
                         const auto fields = m_stderrLine.split(' ');
@@ -322,23 +644,38 @@ bool ExtensionProcess::send(const QJsonObject &message, quint64 timingAttempt, b
                                                  "resolve-dispatch", ok);
         return ok;
     };
-    if (!running()) return dispatched(false);
+    auto state = m_runState;
+    if (!running() || !state) return dispatched(false);
     QByteArray line = QJsonDocument(message).toJson(QJsonDocument::Compact);
     line.append('\n');
     const qsizetype size = line.size();
-    if (size > defaultLineLimit || m_process->bytesToWrite() + size > 4 * defaultLineLimit) {
+    if (size > defaultLineLimit || state->pendingWriteBytes.load(std::memory_order_acquire) + size > 4 * defaultLineLimit) {
         if (sensitive) ExtensionSecrets::wipe(line);
         dispatched(false);
         fail(QStringLiteral("extension_output_limit"));
         return false;
     }
-    const qint64 written = m_process->write(line);
-    if (sensitive) ExtensionSecrets::wipe(line);
-    if (!dispatched(written == size)) {
-        fail(QStringLiteral("extension_write_failed"));
-        return false;
-    }
-    return true;
+    state->pendingWriteBytes.fetch_add(size, std::memory_order_acq_rel);
+    const quint64 gen = m_runGeneration;
+    QPointer<ExtensionProcess> self(this);
+    ExtensionProcessLoop::instance().post(
+        [self, state, gen, line = std::move(line), size, sensitive](muzaiten::native::EventLoop &) mutable {
+            bool ok = false;
+            if (!state->cancelled.load(std::memory_order_acquire) && state->proc) {
+                ok = state->proc->writeStdin(
+                    std::string_view(line.constData(), static_cast<size_t>(line.size())));
+            }
+            if (sensitive) ExtensionSecrets::wipe(line);
+            state->pendingWriteBytes.fetch_sub(size, std::memory_order_acq_rel);
+            if (!ok && !state->cancelled.load(std::memory_order_acquire) && self) {
+                QMetaObject::invokeMethod(self, [self, gen]() {
+                    if (self && self->m_runGeneration == gen && self->m_running && !self->m_stopping) {
+                        self->fail(QStringLiteral("extension_write_failed"));
+                    }
+                }, Qt::QueuedConnection);
+            }
+        });
+    return dispatched(true);
 }
 void ExtensionProcess::request(Async::RequestId id, QString method, QJsonObject params, int timeoutMs, Reply done, quint64 timingAttempt, bool speculativeCleanup)
 {
@@ -409,8 +746,11 @@ void ExtensionProcess::finish(qint64 id, Async::Status status, QJsonObject value
     if (pending.timingAttempt && PlaybackTiming::collecting && status == Async::Status::Ok) {
         const auto lease = extensionLeaseToken(value);
         if (!lease.isEmpty()) {
-            const auto hash = QCryptographicHash::hash(lease.toUtf8(), QCryptographicHash::Sha256);
-            TimingHistory::instance().bind(pending.timingAttempt, m_timingRun, "lease-" + hash.toHex().left(16));
+            const QByteArray leaseUtf8 = lease.toUtf8();
+            const std::string hex = muzaiten::native::sha256Hex(
+                std::string_view(leaseUtf8.constData(), static_cast<size_t>(leaseUtf8.size())));
+            TimingHistory::instance().bind(pending.timingAttempt, m_timingRun,
+                                           "lease-" + QByteArray(hex.data(), 16));
         }
     }
     if (pending.timingAttempt)
@@ -565,12 +905,42 @@ void ExtensionProcess::receiveRequest(const QJsonObject &message)
         if (self && self->m_incoming.value(id) == weak.lock()) self->finishIncoming(id, std::move(data), std::move(code));
     });
 }
+void ExtensionProcess::handleStdoutChunk(QByteArray chunk)
+{
+    if (m_stopping || m_failureReported) {
+        ExtensionSecrets::wipe(chunk);
+        ExtensionSecrets::wipe(m_input);
+        m_inputOffset = 0;
+        return;
+    }
+    const auto activeLineLimit = [&] {
+        for (const auto &p : m_pending) {
+            if (p.sent && (p.method == QStringLiteral("actions.invoke")
+                           || p.method == QStringLiteral("playlists.read"))) {
+                return bulkLineLimit;
+            }
+        }
+        return defaultLineLimit;
+    };
+    const qsizetype currentLimit = activeLineLimit();
+    const qsizetype buffered = m_input.size() - m_inputOffset;
+    if (chunk.size() + buffered > 2 * currentLimit) {
+        ExtensionSecrets::wipe(chunk);
+        ExtensionSecrets::wipe(m_input);
+        m_inputOffset = 0;
+        fail(QStringLiteral("extension_protocol_error"));
+        return;
+    }
+    m_input.append(chunk);
+    ExtensionSecrets::wipe(chunk);
+    readOutput();
+}
+
 void ExtensionProcess::readOutput()
 {
     if (m_stopping || m_failureReported) {
         ExtensionSecrets::wipe(m_input);
         m_inputOffset = 0;
-        m_process->readAllStandardOutput();
         return;
     }
     const auto activeLineLimit = [&] {
@@ -592,64 +962,46 @@ void ExtensionProcess::readOutput()
             m_inputOffset = 0;
         }
     };
-    const qsizetype currentLimit = activeLineLimit();
-    const qsizetype buffered = m_input.size() - m_inputOffset;
-    if (m_process->bytesAvailable() + buffered > 2 * currentLimit) {
-        ExtensionSecrets::wipe(m_input);
-        m_inputOffset = 0;
-        fail(QStringLiteral("extension_protocol_error"));
-        return;
-    }
     qsizetype consumed = 0;
-    while (m_process->bytesAvailable() > 0) {
-        const QByteArray chunk = m_process->read(std::min<qint64>(65536, m_process->bytesAvailable()));
-        m_input += chunk;
-        consumed += chunk.size();
-        qsizetype newline = -1;
-        while ((newline = m_input.indexOf('\n', m_inputOffset)) >= 0) {
-            const qsizetype lineStart = m_inputOffset;
-            const qsizetype lineLen = newline - lineStart;
-            if (lineLen + 1 > activeLineLimit()) {
-                ExtensionSecrets::wipe(m_input);
-                m_inputOffset = 0;
-                fail(QStringLiteral("extension_protocol_error"));
-                return;
-            }
-            const QByteArrayView lineView(m_input.constData() + lineStart, lineLen);
-            QStringDecoder decoder(QStringDecoder::Utf8, QStringConverter::Flag::Stateless);
-            [[maybe_unused]] const QString decoded = decoder.decode(lineView);
-            QJsonParseError error;
-            const auto document = QJsonDocument::fromJson(
-                QByteArray::fromRawData(lineView.data(), lineView.size()), &error);
-            // Advance cursor before receive() so re-entrant reads never re-parse this frame.
-            m_inputOffset = newline + 1;
-            if (decoder.hasError() || error.error != QJsonParseError::NoError || !document.isObject()) {
-                ExtensionSecrets::wipe(m_input);
-                m_inputOffset = 0;
-                fail(QStringLiteral("extension_protocol_error"));
-                return;
-            }
-            const QJsonObject obj = document.object();
-            if (obj.value(QStringLiteral("type")) == QStringLiteral("request")
-                && obj.value(QStringLiteral("method")) == QStringLiteral("secrets.put")
-                && m_input.isDetached() && lineStart + lineLen <= m_input.size()) {
-                sodium_memzero(m_input.data() + lineStart, static_cast<size_t>(lineLen));
-            }
-            receive(obj, lineLen + 1);
-            if (m_failureReported || m_stopping) {
-                ExtensionSecrets::wipe(m_input);
-                m_inputOffset = 0;
-                return;
-            }
-        }
-        compactInput();
-        if (m_input.size() - m_inputOffset >= activeLineLimit()) {
+    qsizetype newline = -1;
+    while ((newline = m_input.indexOf('\n', m_inputOffset)) >= 0) {
+        const qsizetype lineStart = m_inputOffset;
+        const qsizetype lineLen = newline - lineStart;
+        if (lineLen + 1 > activeLineLimit()) {
             ExtensionSecrets::wipe(m_input);
             m_inputOffset = 0;
             fail(QStringLiteral("extension_protocol_error"));
             return;
         }
-        if (consumed >= 256 * 1024) {
+        const std::string_view lineSv(m_input.constData() + lineStart, static_cast<size_t>(lineLen));
+        const bool validUtf8 = muzaiten::native::isValidUtf8(lineSv);
+        QJsonParseError error;
+        const auto document = validUtf8
+            ? QJsonDocument::fromJson(QByteArray::fromRawData(lineSv.data(), lineLen), &error)
+            : QJsonDocument{};
+        // Advance cursor before receive() so re-entrant reads never re-parse this frame.
+        m_inputOffset = newline + 1;
+        consumed += lineLen + 1;
+        if (!validUtf8 || error.error != QJsonParseError::NoError || !document.isObject()) {
+            ExtensionSecrets::wipe(m_input);
+            m_inputOffset = 0;
+            fail(QStringLiteral("extension_protocol_error"));
+            return;
+        }
+        const QJsonObject obj = document.object();
+        if (obj.value(QStringLiteral("type")) == QStringLiteral("request")
+            && obj.value(QStringLiteral("method")) == QStringLiteral("secrets.put")
+            && m_input.isDetached() && lineStart + lineLen <= m_input.size()) {
+            sodium_memzero(m_input.data() + lineStart, static_cast<size_t>(lineLen));
+        }
+        receive(obj, lineLen + 1);
+        if (m_failureReported || m_stopping) {
+            ExtensionSecrets::wipe(m_input);
+            m_inputOffset = 0;
+            return;
+        }
+        if (consumed >= 256 * 1024 && m_input.indexOf('\n', m_inputOffset) >= 0) {
+            compactInput();
             if (!m_readScheduled) {
                 m_readScheduled = true;
                 QTimer::singleShot(0, this, [this] {
@@ -659,6 +1011,13 @@ void ExtensionProcess::readOutput()
             }
             return;
         }
+    }
+    compactInput();
+    if (m_input.size() - m_inputOffset >= activeLineLimit()) {
+        ExtensionSecrets::wipe(m_input);
+        m_inputOffset = 0;
+        fail(QStringLiteral("extension_protocol_error"));
+        return;
     }
 }
 void ExtensionProcess::receive(const QJsonObject &message, qsizetype lineBytes)
@@ -807,18 +1166,39 @@ void ExtensionProcess::fail(const QString &code)
 }
 void ExtensionProcess::diagnostic(const QString &code)
 {
-    QFile file(QDir(m_cache).filePath(QStringLiteral("host.log")));
-    QByteArray bytes;
-    if (file.open(QIODevice::ReadOnly)) {
-        if (file.size() > 64 * 1024) file.seek(file.size() - 64 * 1024);
-        bytes = file.read(64 * 1024);
-        file.close();
+    const auto logPath = std::filesystem::path(m_cache.toStdString()) / "host.log";
+    std::string bytes;
+    if (const int rfd = ::open(logPath.c_str(), O_RDONLY | O_CLOEXEC); rfd >= 0) {
+        struct stat st{};
+        if (::fstat(rfd, &st) == 0 && S_ISREG(st.st_mode)) {
+            if (st.st_size > 64 * 1024) {
+                (void)::lseek(rfd, st.st_size - 64 * 1024, SEEK_SET);
+            }
+            char buf[8192];
+            while (bytes.size() < 64 * 1024) {
+                const ssize_t n = ::read(rfd, buf, std::min(sizeof(buf), static_cast<size_t>(64 * 1024) - bytes.size()));
+                if (n > 0) bytes.append(buf, static_cast<size_t>(n));
+                else if (n < 0 && errno == EINTR) continue;
+                else break;
+            }
+        }
+        ::close(rfd);
     }
-    bytes += QByteArray::number(QDateTime::currentMSecsSinceEpoch()) + ' ' + code.toUtf8() + '\n';
-    if (bytes.size() > 64 * 1024) bytes = bytes.right(64 * 1024);
-    if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        file.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
-        file.write(bytes);
+    bytes += std::to_string(wallNowMs()) + ' ' + code.toStdString() + '\n';
+    if (bytes.size() > 64 * 1024) {
+        bytes.erase(0, bytes.size() - 64 * 1024);
+    }
+    const int wfd = ::open(logPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (wfd >= 0) {
+        (void)::fchmod(wfd, 0600);
+        size_t off = 0;
+        while (off < bytes.size()) {
+            const ssize_t n = ::write(wfd, bytes.data() + off, bytes.size() - off);
+            if (n > 0) off += static_cast<size_t>(n);
+            else if (n < 0 && errno == EINTR) continue;
+            else break;
+        }
+        ::close(wfd);
     }
 }
 void ExtensionProcess::stop()

@@ -4,11 +4,10 @@
 #include "extensions/ServiceRouting.h"
 #include "musicdata/ReaderRules.h"
 
-#include <QDate>
 #include <QJsonArray>
-#include <QRegularExpression>
 #include <QSet>
 #include <algorithm>
+#include <chrono>
 #include <type_traits>
 
 using namespace Qt::StringLiterals;
@@ -30,9 +29,159 @@ bool safeText(const QString &value, qsizetype bytes)
     return bounded(value, bytes) && !value.contains("://"_L1);
 }
 
-const QRegularExpression servicePattern(uR"(\A[a-z0-9]+(?:[.-][a-z0-9]+)*\z)"_s);
-const QRegularExpression itemPattern(uR"(\A[a-z][a-z0-9-]*\z)"_s);
-const QRegularExpression formPattern(uR"(\A[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)+\z)"_s);
+constexpr bool isLowerAlpha(char16_t u) noexcept { return u >= u'a' && u <= u'z'; }
+constexpr bool isUpperAlpha(char16_t u) noexcept { return u >= u'A' && u <= u'Z'; }
+constexpr bool isAsciiAlpha(char16_t u) noexcept { return isLowerAlpha(u) || isUpperAlpha(u); }
+constexpr bool isAsciiDigit(char16_t u) noexcept { return u >= u'0' && u <= u'9'; }
+constexpr bool isLowerAlnum(char16_t u) noexcept { return isLowerAlpha(u) || isAsciiDigit(u); }
+constexpr bool isAlnum(char16_t u) noexcept { return isAsciiAlpha(u) || isAsciiDigit(u); }
+
+// \A[a-z0-9]+(?:[.-][a-z0-9]+)*\z
+bool matchesServicePattern(QStringView s) noexcept
+{
+    if (s.isEmpty() || !isLowerAlnum(s[0].unicode())) return false;
+    bool prevSep = false;
+    for (qsizetype i = 1; i < s.size(); ++i) {
+        const char16_t u = s[i].unicode();
+        if (u == u'.' || u == u'-') {
+            if (prevSep) return false;
+            prevSep = true;
+        } else if (isLowerAlnum(u)) {
+            prevSep = false;
+        } else {
+            return false;
+        }
+    }
+    return !prevSep;
+}
+
+// \A[a-z][a-z0-9-]*\z
+bool matchesItemPattern(QStringView s) noexcept
+{
+    if (s.isEmpty() || !isLowerAlpha(s[0].unicode())) return false;
+    for (qsizetype i = 1; i < s.size(); ++i) {
+        const char16_t u = s[i].unicode();
+        if (!isLowerAlnum(u) && u != u'-') return false;
+    }
+    return true;
+}
+
+// \A[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)+\z
+bool matchesFormPattern(QStringView s) noexcept
+{
+    qsizetype dotCount = 0;
+    qsizetype pos = 0;
+    const qsizetype n = s.size();
+    while (pos < n) {
+        const qsizetype dot = s.indexOf(u'.', pos);
+        const QStringView seg = dot < 0 ? s.sliced(pos) : s.sliced(pos, dot - pos);
+        if (!matchesItemPattern(seg)) return false;
+        if (dot < 0) break;
+        ++dotCount;
+        pos = dot + 1;
+        if (pos == n) return false;
+    }
+    return dotCount >= 1;
+}
+
+// \A[a-z0-9][a-z0-9.-]{0,63}\z
+bool matchesIdPattern(QStringView s) noexcept
+{
+    if (s.isEmpty() || s.size() > 64 || !isLowerAlnum(s[0].unicode())) return false;
+    for (qsizetype i = 1; i < s.size(); ++i) {
+        const char16_t u = s[i].unicode();
+        if (!isLowerAlnum(u) && u != u'.' && u != u'-') return false;
+    }
+    return true;
+}
+
+// \A-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?\z
+bool matchesDecimal(QStringView s) noexcept
+{
+    qsizetype i = 0;
+    const qsizetype n = s.size();
+    if (i < n && s[i] == u'-') ++i;
+    if (i >= n) return false;
+    if (s[i] == u'0') {
+        ++i;
+    } else if (s[i].unicode() >= u'1' && s[i].unicode() <= u'9') {
+        ++i;
+        while (i < n && isAsciiDigit(s[i].unicode())) ++i;
+    } else {
+        return false;
+    }
+    if (i < n && s[i] == u'.') {
+        ++i;
+        if (i >= n || !isAsciiDigit(s[i].unicode())) return false;
+        while (i < n && isAsciiDigit(s[i].unicode())) ++i;
+    }
+    if (i < n && (s[i] == u'e' || s[i] == u'E')) {
+        ++i;
+        if (i < n && (s[i] == u'+' || s[i] == u'-')) ++i;
+        if (i >= n || !isAsciiDigit(s[i].unicode())) return false;
+        while (i < n && isAsciiDigit(s[i].unicode())) ++i;
+    }
+    return i == n;
+}
+
+// \A[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*\z
+bool matchesLocale(QStringView s) noexcept
+{
+    qsizetype i = 0;
+    const qsizetype n = s.size();
+    qsizetype firstLen = 0;
+    while (i < n && isAsciiAlpha(s[i].unicode())) {
+        ++i;
+        ++firstLen;
+    }
+    if (firstLen < 2 || firstLen > 8) return false;
+    while (i < n) {
+        if (s[i] != u'-') return false;
+        ++i;
+        qsizetype segLen = 0;
+        while (i < n && isAlnum(s[i].unicode())) {
+            ++i;
+            ++segLen;
+        }
+        if (segLen < 1 || segLen > 8) return false;
+    }
+    return true;
+}
+
+// \A[0-9a-f]{64}\z
+bool matchesHex64(QStringView s) noexcept
+{
+    if (s.size() != 64) return false;
+    for (const QChar c : s) {
+        const char16_t u = c.unicode();
+        if (!((u >= u'0' && u <= u'9') || (u >= u'a' && u <= u'f'))) return false;
+    }
+    return true;
+}
+
+bool matchesPartialIsoDate(QStringView s) noexcept
+{
+    if (s.size() != 4 && s.size() != 7 && s.size() != 10) return false;
+    for (qsizetype i = 0; i < 4; ++i) {
+        if (!isAsciiDigit(s[i].unicode())) return false;
+    }
+    if (s.size() >= 7) {
+        if (s[4] != u'-' || !isAsciiDigit(s[5].unicode()) || !isAsciiDigit(s[6].unicode())) return false;
+    }
+    if (s.size() == 10) {
+        if (s[7] != u'-' || !isAsciiDigit(s[8].unicode()) || !isAsciiDigit(s[9].unicode())) return false;
+    }
+    const int y = s.first(4).toInt();
+    const int m = s.size() >= 7 ? s.sliced(5, 2).toInt() : 1;
+    const int d = s.size() == 10 ? s.last(2).toInt() : 1;
+    if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+    const std::chrono::year_month_day ymd{
+        std::chrono::year{y},
+        std::chrono::month{static_cast<unsigned>(m)},
+        std::chrono::day{static_cast<unsigned>(d)},
+    };
+    return ymd.ok();
+}
 
 struct Subject {
     QLatin1StringView name;
@@ -71,8 +220,8 @@ bool compatibleListingItem(const Reference &ref)
 
 bool validRef(const Reference &ref)
 {
-    return safeText(ref.service, tokenBytes) && servicePattern.match(ref.service).hasMatch()
-        && safeText(ref.item, tokenBytes) && itemPattern.match(ref.item).hasMatch()
+    return safeText(ref.service, tokenBytes) && matchesServicePattern(ref.service)
+        && safeText(ref.item, tokenBytes) && matchesItemPattern(ref.item)
         && !ref.key.isEmpty() && safeText(ref.key, keyBytes);
 }
 
@@ -256,7 +405,7 @@ private:
             return false;
         if (!fact(obj, "form"_L1, out.form, [this](auto v, auto &formOut) {
                 return text(v, formOut, tokenBytes) && (formOut == "audio-track"_L1 || formOut == "official-video"_L1
-                    || formOut == "user-upload"_L1 || formPattern.match(formOut).hasMatch());
+                    || formOut == "user-upload"_L1 || matchesFormPattern(formOut));
             }))
             return false;
         if (!fact(obj, "quality"_L1, out.quality, [this](auto v, auto &qualityOut) {
@@ -314,15 +463,13 @@ private:
 
     bool replayGain(const QJsonValue &value, ReplayGain &out)
     {
-        static const QRegularExpression decimal(uR"(\A-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?\z)"_s);
         const auto obj = value.toObject();
-        return text(obj.value("gain_db"_L1), out.gainDb, tokenBytes) && decimal.match(out.gainDb).hasMatch()
-            && text(obj.value("peak"_L1), out.peak, tokenBytes) && !out.peak.startsWith(u'-') && decimal.match(out.peak).hasMatch();
+        return text(obj.value("gain_db"_L1), out.gainDb, tokenBytes) && matchesDecimal(out.gainDb)
+            && text(obj.value("peak"_L1), out.peak, tokenBytes) && !out.peak.startsWith(u'-') && matchesDecimal(out.peak);
     }
 
     bool alternate(const QJsonValue &value, Alternate &out)
     {
-        static const QRegularExpression locale(uR"(\A[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*\z)"_s);
         const auto obj = value.toObject();
         const auto kind = obj.value("kind"_L1).toString();
         if (kind == "alias"_L1) out.kind = Alternate::Kind::Alias;
@@ -331,25 +478,28 @@ private:
         else return false;
         return text(obj.value("text"_L1), out.text) && !out.text.isEmpty()
             && optional(obj, "locale"_L1, out.locale, [this](auto v, auto &tag) {
-                return text(v, tag, tokenBytes) && locale.match(tag).hasMatch();
+                return text(v, tag, tokenBytes) && matchesLocale(tag);
             })
             && optional(obj, "script"_L1, out.script, [this](auto v, auto &tag) { return code(v, tag, "script"_L1); });
     }
 
     bool code(const QJsonValue &value, QString &out, QLatin1StringView field)
     {
-        static const QRegularExpression country(uR"(\A[A-Z]{2}\z)"_s), language(uR"(\A[a-z]{3}\z)"_s),
-            script(uR"(\A[A-Z][a-z]{3}\z)"_s);
-        const auto &pattern = field == "country"_L1 ? country : field == "language"_L1 ? language : script;
-        return text(value, out, 4) && pattern.match(out).hasMatch();
+        if (!text(value, out, 4)) return false;
+        if (field == "country"_L1) {
+            return out.size() == 2 && isUpperAlpha(out[0].unicode()) && isUpperAlpha(out[1].unicode());
+        }
+        if (field == "language"_L1) {
+            return out.size() == 3 && isLowerAlpha(out[0].unicode())
+                && isLowerAlpha(out[1].unicode()) && isLowerAlpha(out[2].unicode());
+        }
+        return out.size() == 4 && isUpperAlpha(out[0].unicode())
+            && isLowerAlpha(out[1].unicode()) && isLowerAlpha(out[2].unicode()) && isLowerAlpha(out[3].unicode());
     }
 
     bool date(const QJsonValue &value, QString &out)
     {
-        static const QRegularExpression partialDate(uR"(\A[0-9]{4}(?:-[0-9]{2}(?:-[0-9]{2})?)?\z)"_s);
-        return text(value, out, 10) && partialDate.match(out).hasMatch()
-            && QDate::isValid(out.first(4).toInt(), out.size() >= 7 ? out.sliced(5, 2).toInt() : 1,
-                out.size() == 10 ? out.last(2).toInt() : 1);
+        return text(value, out, 10) && matchesPartialIsoDate(out);
     }
 
     bool identifiers(const QJsonValue &value, QVector<QString> &out)
@@ -427,7 +577,7 @@ private:
         if (!value.isObject()) return false;
         const auto obj = value.toObject();
         return optional(obj, "codec"_L1, out.codec, [this](auto v, auto &codec) {
-                return text(v, codec, tokenBytes) && servicePattern.match(codec).hasMatch();
+                return text(v, codec, tokenBytes) && matchesServicePattern(codec);
             })
             && optional(obj, "bit_depth"_L1, out.bitDepth, number)
             && optional(obj, "sample_rate_hz"_L1, out.sampleRateHz, number)
@@ -437,7 +587,6 @@ private:
 
     bool readArtwork(const QJsonValue &value, Artwork &out)
     {
-        static const QRegularExpression digest(uR"(\A[0-9a-f]{64}\z)"_s);
         const auto obj = value.toObject();
         const auto dimension = [](auto v, int &pixels) {
             quint64 size = 0;
@@ -450,7 +599,7 @@ private:
         return text(obj.value("ref"_L1), out.ref, keyBytes) && !out.ref.isEmpty()
             && optional(obj, "sha256"_L1, out.sha256, [this](auto v, auto &bytes) {
                 const auto hash = v.toString();
-                if (hash.size() != 64 || !digest.match(hash).hasMatch() || !charge(64)) return false;
+                if (!matchesHex64(hash) || !charge(64)) return false;
                 bytes = QByteArray::fromHex(hash.toLatin1());
                 return true;
             })
@@ -550,8 +699,7 @@ private:
         else return true;
         if (out.action == Search) return text(object.value("query"_L1), out.target);
         if (out.action == OpenDestination || out.action == Invoke) {
-            static const QRegularExpression id(uR"(\A[a-z0-9][a-z0-9.-]{0,63}\z)"_s);
-            if (!text(object.value("id"_L1), out.target, tokenBytes) || !id.match(out.target).hasMatch()) return false;
+            if (!text(object.value("id"_L1), out.target, tokenBytes) || !matchesIdPattern(out.target)) return false;
         }
         if (out.action == OpenDestination || (out.action == Invoke && !object.contains("subject"_L1))) return true;
         const auto subject = object.value("subject"_L1).toObject();
@@ -629,13 +777,12 @@ std::optional<CatalogueInvocation> invocation(const QJsonValue &value)
     const auto fields = object.value("fields"_L1);
     if (object.size() != (fields.isUndefined() ? 1 : 2)
         || (!fields.isUndefined() && !fields.isArray()) || fields.toArray().size() > 8) return {};
-    static const QRegularExpression id(uR"(\A[a-z0-9][a-z0-9.-]{0,63}\z)"_s);
     QSet<QString> used;
     for (const auto &entry : fields.toArray()) {
         const auto field = entry.toObject();
         const auto name = field.value("id"_L1).toString();
         const auto label = field.value("label"_L1).toString();
-        if (field.size() != 3 || field.value("kind"_L1) != "text"_L1 || !id.match(name).hasMatch()
+        if (field.size() != 3 || field.value("kind"_L1) != "text"_L1 || !matchesIdPattern(name)
             || used.contains(name) || label.trimmed().isEmpty() || !bounded(label, 160)
             || label.contains(u'\n') || label.contains(u'\r')) return {};
         used.insert(name);
@@ -662,7 +809,7 @@ std::optional<Request> encode(const Query &query, const ExtensionConnectionRef &
             if (!validRef(input.ref) || !compatible(input.ref, input.kind)) return {};
             params.insert("ref"_L1, QJsonObject{{u"service"_s, input.ref.service}, {u"item"_s, input.ref.item}, {u"key"_s, input.ref.key}});
             if (input.limit > 0) params.insert("limit"_L1, std::clamp(input.limit, 1, 200));
-            if (input.refresh && input.cursor.isNull()) params.insert("refresh"_L1, true);
+            if (input.refresh && input.cursor.isEmpty()) params.insert("refresh"_L1, true);
             return Request{u"catalogue.detail"_s, std::move(params)};
         } else if constexpr (std::is_same_v<T, Browse>) {
             if (input.destination.isEmpty() || !safeText(input.destination, keyBytes)) return {};
@@ -694,7 +841,7 @@ std::optional<Decoded> decode(const QJsonObject &response, const Query &query)
     const auto ordering = response.value("ordering"_L1);
     if (!ordering.isUndefined() && !ordering.isNull()) {
         result.ordering = ordering.toString();
-        if (!safeText(result.ordering, tokenBytes) || !itemPattern.match(result.ordering).hasMatch()) return {};
+        if (!safeText(result.ordering, tokenBytes) || !matchesItemPattern(result.ordering)) return {};
     }
     if (const auto *detail = std::get_if<Detail>(&query)) {
         auto &item = result.content.emplace<Item>();

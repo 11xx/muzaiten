@@ -4,8 +4,6 @@
 #include "native/EventLoop.h"
 #include "native/HttpClient.h"
 
-#include <QDateTime>
-
 #include <gst/app/gstappsrc.h>
 #include <gst/gst.h>
 
@@ -1222,7 +1220,8 @@ qint64 HostStreamSession::monotonicMs()
 qint64 HostStreamSession::currentWallMs() const
 {
     if (m_request.clock) return m_request.clock();
-    return QDateTime::currentMSecsSinceEpoch();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
 bool HostStreamSession::isExpired() const

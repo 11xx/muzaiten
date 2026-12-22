@@ -3,7 +3,6 @@
 #include "extensions/ExtensionManifest.h"
 #include <QHash>
 #include <QObject>
-#include <QProcess>
 #include <QSet>
 #include <QTimer>
 #include <functional>
@@ -60,6 +59,7 @@ public:
     void retireConnection(const ExtensionConnectionRef &connection);
     bool sendEvent(qint64 sequence, const QJsonObject &data);
     void stop();
+    bool waitForReadyRead(int timeoutMs);
     std::function<void()> becameReady;
     std::function<void(QString, std::optional<ExtensionConnectionRef>, QString)> accountReply;
     std::function<void(QString, bool)> stopped;
@@ -79,10 +79,13 @@ private:
         Reply done;
         quint64 timingAttempt = 0;
     };
+    struct RunState;
     ExtensionManifest m_manifest;
     QString m_data, m_state, m_cache;
     QJsonObject m_effectiveSettings;
-    QProcess *m_process = nullptr;
+    std::shared_ptr<RunState> m_runState;
+    quint64 m_runGeneration = 0;
+    bool m_running = false;
     QTimer m_timer;
     QByteArray m_input;
     qsizetype m_inputOffset = 0;
@@ -90,7 +93,10 @@ private:
     QByteArray m_stderrLine;
     bool m_dropStderrLine = false;
     std::shared_ptr<ExtensionDiagnostics> m_diagnostics;
-    void readTimingOutput();
+    void readTimingOutput(const QByteArray &bytes);
+    void drainPendingStdout();
+    void handleStdoutChunk(QByteArray chunk);
+    void handleProcessExited();
     QHash<qint64, Pending> m_pending;
     QSet<qint64> m_speculativeWire;
     QHash<qint64, std::shared_ptr<Incoming>> m_incoming;

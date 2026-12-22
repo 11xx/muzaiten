@@ -1,32 +1,30 @@
 #include "extensions/ExtensionReleaseStore.h"
 #include "core/Version.h"
+#include "native/Crypto.h"
+#include "native/Fs.h"
+#include "native/Process.h"
+#include "native/ThreadPool.h"
 
-#include <QCryptographicHash>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QLockFile>
-#include <QProcess>
-#include <QRegularExpression>
-#include <QSaveFile>
+#include <QMetaObject>
+#include <QPointer>
+#include <QResource>
 #include <QSet>
-#include <QTimer>
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
-#include <csignal>
 #include <cstring>
 #include <dirent.h>
+#include <filesystem>
 #include <mutex>
+#include <string>
+#include <string_view>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#ifdef __linux__
-#include <sys/prctl.h>
-#endif
 
 using namespace Qt::StringLiterals;
 
@@ -53,13 +51,74 @@ struct ScopedFd {
     bool valid() const { return fd >= 0; }
 };
 
+constexpr bool isAsciiAlpha(char16_t u) noexcept
+{
+    return (u >= u'A' && u <= u'Z') || (u >= u'a' && u <= u'z');
+}
+
+constexpr bool isAsciiDigit(char16_t u) noexcept
+{
+    return u >= u'0' && u <= u'9';
+}
+
+constexpr bool isLowerAlnum(char16_t u) noexcept
+{
+    return (u >= u'a' && u <= u'z') || isAsciiDigit(u);
+}
+
+constexpr bool isLowerHex(char16_t u) noexcept
+{
+    return isAsciiDigit(u) || (u >= u'a' && u <= u'f');
+}
+
+bool isValidIdentifier(QStringView s) noexcept
+{
+    if (s.isEmpty() || s.size() > 64 || !isLowerAlnum(s[0].unicode())) return false;
+    for (qsizetype i = 1; i < s.size(); ++i) {
+        const char16_t u = s[i].unicode();
+        if (!isLowerAlnum(u) && u != u'.' && u != u'-') return false;
+    }
+    return true;
+}
+
+bool isValidVersionDir(QStringView s) noexcept
+{
+    // \A[0-9.]{1,40}-[0-9a-f]{32}\z
+    const qsizetype dash = s.lastIndexOf(u'-');
+    if (dash < 1 || dash > 40 || s.size() - dash - 1 != 32) return false;
+    for (qsizetype i = 0; i < dash; ++i) {
+        const char16_t u = s[i].unicode();
+        if (!isAsciiDigit(u) && u != u'.') return false;
+    }
+    for (qsizetype i = dash + 1; i < s.size(); ++i) {
+        if (!isLowerHex(s[i].unicode())) return false;
+    }
+    return true;
+}
+
+bool isLowerHex64(QStringView s) noexcept
+{
+    if (s.size() != 64) return false;
+    for (const QChar c : s) {
+        if (!isLowerHex(c.unicode())) return false;
+    }
+    return true;
+}
+
 bool validSafeRelativePath(const QString &path)
 {
     if (path.isEmpty() || path.size() > 220) return false;
-    static const QRegularExpression component(u"\\A[A-Za-z0-9_][A-Za-z0-9._+-]{0,119}\\z"_s);
     const auto parts = path.split(QLatin1Char('/'));
     for (const auto &part : parts) {
-        if (!component.match(part).hasMatch()) return false;
+        if (part.isEmpty() || part.size() > 120) return false;
+        const char16_t first = part[0].unicode();
+        if (!isAsciiAlpha(first) && !isAsciiDigit(first) && first != u'_') return false;
+        for (qsizetype i = 1; i < part.size(); ++i) {
+            const char16_t u = part[i].unicode();
+            if (!isAsciiAlpha(u) && !isAsciiDigit(u) && u != u'.' && u != u'_' && u != u'+' && u != u'-') {
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -134,7 +193,7 @@ bool hashRegularFd(int fd, qint64 maxBytes, QByteArray &hexDigest)
         }
     }
 
-    QCryptographicHash hash(QCryptographicHash::Sha256);
+    muzaiten::native::Sha256Hasher hash;
     std::array<char, 65536> buf{};
     qint64 total = 0;
     for (;;) {
@@ -146,14 +205,15 @@ bool hashRegularFd(int fd, qint64 maxBytes, QByteArray &hexDigest)
         if (n == 0) break;
         total += n;
         if (total > maxBytes) return false;
-        hash.addData(QByteArrayView(buf.data(), static_cast<qsizetype>(n)));
+        hash.update(std::string_view(buf.data(), static_cast<size_t>(n)));
     }
     struct stat after {};
     const bool stable = ::fstat(fd, &after) == 0 && after.st_dev == st.st_dev && after.st_ino == st.st_ino
         && after.st_size == st.st_size && after.st_mtim.tv_sec == st.st_mtim.tv_sec
         && after.st_mtim.tv_nsec == st.st_mtim.tv_nsec && after.st_ctim.tv_sec == st.st_ctim.tv_sec
         && after.st_ctim.tv_nsec == st.st_ctim.tv_nsec;
-    hexDigest = hash.result().toHex();
+    const std::string hex = hash.finalizeHex();
+    hexDigest = QByteArray(hex.data(), static_cast<qsizetype>(hex.size()));
     if (stable) {
         const qint64 nowNs = realtimeNowNs();
         std::scoped_lock lock(cacheMutex);
@@ -189,7 +249,7 @@ bool verifyDirectoryTreeContainsOnlyExpected(int dirFd, const QString &prefix,
         }
         if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
         if (++entryCount > maxEntries) { ok = false; break; }
-        const QString name = QFile::decodeName(ent->d_name);
+        const QString name = QString::fromUtf8(ent->d_name);
         const QString rel = prefix.isEmpty() ? name : (prefix + QLatin1Char('/') + name);
         struct stat st {};
         if (::fstatat(dirFd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) { ok = false; break; }
@@ -221,19 +281,13 @@ bool verifyDirectoryTreeContainsOnlyExpected(int dirFd, const QString &prefix,
     return ok;
 }
 
-void killWorkerProcess(QProcess *process)
+std::string canonicalString(const std::filesystem::path &path)
 {
-    if (!process) return;
-#ifdef Q_OS_UNIX
-    const qint64 pid = process->processId();
-    if (pid > 0 && pid != static_cast<qint64>(::getpid()) && pid != static_cast<qint64>(::getpgrp())) {
-        ::kill(-static_cast<pid_t>(pid), SIGTERM);
-        ::kill(-static_cast<pid_t>(pid), SIGKILL);
-    }
-#endif
-    if (process->state() != QProcess::NotRunning) process->kill();
+    std::error_code ec;
+    const auto canon = std::filesystem::canonical(path, ec);
+    return ec ? std::string{} : canon.string();
 }
-}
+} // namespace
 
 ExtensionReleaseStore::~ExtensionReleaseStore()
 {
@@ -244,13 +298,22 @@ ExtensionReleaseStore::ExtensionReleaseStore(QString root) : m_root(std::move(ro
 {
     static std::once_flag resources;
     std::call_once(resources, [] { Q_INIT_RESOURCE(extension_release_worker); });
-    if (m_root.isEmpty() || !QFileInfo::exists(m_root)) return;
-    const QDir rootDir(m_root);
-    for (const auto &id : rootDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
-        QFile f(rootDir.filePath(id + u"/active.json"_s));
-        if (!f.exists()) continue;
-        if (f.open(QIODevice::ReadOnly) && f.size() <= 256 * 1024) {
-            const auto record = QJsonDocument::fromJson(f.readAll()).object();
+    if (m_root.isEmpty()) return;
+    std::error_code ec;
+    const std::filesystem::path rootFs(m_root.toStdString());
+    if (!std::filesystem::is_directory(rootFs, ec) || ec) return;
+    for (const auto &entry : std::filesystem::directory_iterator(rootFs, ec)) {
+        if (ec) break;
+        std::error_code dirEc;
+        if (!entry.is_directory(dirEc) || dirEc) continue;
+        const QString id = QString::fromStdString(entry.path().filename().string());
+        const auto activePath = entry.path() / "active.json";
+        std::error_code existsEc;
+        if (!std::filesystem::exists(activePath, existsEc) || existsEc) continue;
+        const auto content = muzaiten::native::readFileText(activePath, 256 * 1024);
+        if (content) {
+            const auto record = QJsonDocument::fromJson(
+                QByteArray(content->data(), static_cast<qsizetype>(content->size()))).object();
             if (!manifest(id, record).isEmpty()) {
                 m_records.insert(id, record);
                 continue;
@@ -262,14 +325,14 @@ ExtensionReleaseStore::ExtensionReleaseStore(QString root) : m_root(std::move(ro
 
 QString ExtensionReleaseStore::manifestInRoot(const QString &root, const QString &id, const QJsonObject &record)
 {
-    static const QRegularExpression identifier(u"\\A[a-z0-9][a-z0-9.-]{0,63}\\z"_s);
-    static const QRegularExpression versionDir(u"\\A[0-9.]{1,40}-[0-9a-f]{32}\\z"_s);
     const auto directory = record.value("directory").toString();
-    if (root.isEmpty() || !identifier.match(id).hasMatch() || !versionDir.match(directory).hasMatch())
+    if (root.isEmpty() || !isValidIdentifier(id) || !isValidVersionDir(directory))
         return {};
-    const auto path = QDir(root).filePath(id + '/' + directory + '/' + id + u".extension.json"_s);
-    if (QFileInfo(path).canonicalFilePath() != path) return {};
-    return path;
+    const auto fsPath = std::filesystem::path(root.toStdString())
+        / id.toStdString() / directory.toStdString() / (id.toStdString() + ".extension.json");
+    const std::string expected = fsPath.string();
+    if (canonicalString(fsPath) != expected) return {};
+    return QString::fromStdString(expected);
 }
 
 QString ExtensionReleaseStore::manifest(const QString &id, const QJsonObject &record) const
@@ -287,17 +350,16 @@ bool ExtensionReleaseStore::verifyManagedFilesInRoot(const QString &root, const 
     constexpr qint64 metaLimit = 256LL << 10;
     constexpr qint64 entryLimit = 32LL << 20;
     constexpr int fileLimit = 256;
-    static const QRegularExpression sha256Pattern(u"\\A[a-f0-9]{64}\\z"_s);
 
     const QString manifestPath = manifestInRoot(root, id, record);
     if (manifestPath.isEmpty()) return false;
-    const QString versionDirPath = QFileInfo(manifestPath).absolutePath();
-    if (QFileInfo(versionDirPath).canonicalFilePath() != versionDirPath) return false;
+    const auto versionDirFs = std::filesystem::path(manifestPath.toStdString()).parent_path();
+    if (canonicalString(versionDirFs) != versionDirFs.string()) return false;
 
     const QString expectedMetaDigest = record.value(u"installed_digest"_s).toString();
-    if (!sha256Pattern.match(expectedMetaDigest).hasMatch()) return false;
+    if (!isLowerHex64(expectedMetaDigest)) return false;
 
-    ScopedFd versionDir(::open(QFile::encodeName(versionDirPath).constData(),
+    ScopedFd versionDir(::open(versionDirFs.c_str(),
                                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     if (!versionDir.valid()) return false;
 
@@ -309,7 +371,10 @@ bool ExtensionReleaseStore::verifyManagedFilesInRoot(const QString &root, const 
 
     QByteArray metaBytes;
     if (!readRegularFd(metaFd.fd, metaLimit, false, metaBytes)) return false;
-    if (QCryptographicHash::hash(metaBytes, QCryptographicHash::Sha256).toHex() != expectedMetaDigest.toLatin1())
+    const std::string actualMetaHex = muzaiten::native::sha256Hex(
+        std::string_view(metaBytes.constData(), static_cast<size_t>(metaBytes.size())));
+    if (QByteArray(actualMetaHex.data(), static_cast<qsizetype>(actualMetaHex.size()))
+        != expectedMetaDigest.toLatin1())
         return false;
 
     QJsonParseError parseError;
@@ -333,7 +398,7 @@ bool ExtensionReleaseStore::verifyManagedFilesInRoot(const QString &root, const 
         const QString relPath = it.key();
         if (!validSafeRelativePath(relPath) || !it.value().isString()) return false;
         const QString expectedDigest = it.value().toString();
-        if (!sha256Pattern.match(expectedDigest).hasMatch()) return false;
+        if (!isLowerHex64(expectedDigest)) return false;
         expectedFiles.insert(relPath);
 
         const QStringList parts = relPath.split(QLatin1Char('/'));
@@ -369,7 +434,9 @@ QStringList ExtensionReleaseStore::directories() const
     QStringList result;
     for (auto it = m_records.begin(); it != m_records.end(); ++it) {
         const auto path = manifest(it.key(), it.value().toObject());
-        if (!path.isEmpty()) result.append(QFileInfo(path).absolutePath());
+        if (!path.isEmpty()) {
+            result.append(QString::fromStdString(std::filesystem::path(path.toStdString()).parent_path().string()));
+        }
     }
     return result;
 }
@@ -378,45 +445,54 @@ bool ExtensionReleaseStore::save(const QString &id, const QJsonObject &record)
 {
     if (manifest(id, record).isEmpty()) return false;
     const auto prior = m_records.value(id).toObject();
-    const auto active = QDir(m_root).filePath(id + u"/active.json"_s);
-    QLockFile writer(QDir(m_root).filePath(id + u"/release.lock"_s));
-    writer.setStaleLockTime(0);
-    if (!writer.tryLock(0)) return false;
-    QFile current(active);
-    if (current.exists()) {
-        if (!m_records.contains(id) || !current.open(QIODevice::ReadOnly) || current.size() > 256 * 1024
-            || QJsonDocument::fromJson(current.readAll()).object() != prior) return false;
+    const auto extDir = std::filesystem::path(m_root.toStdString()) / id.toStdString();
+    const auto activeFs = extDir / "active.json";
+    muzaiten::native::LockFile writer(extDir / "release.lock");
+    writer.setStaleLockTimeMs(0);
+    if (!writer.tryLock()) return false;
+    std::error_code existsEc;
+    if (std::filesystem::exists(activeFs, existsEc) && !existsEc) {
+        if (!m_records.contains(id)) return false;
+        const auto existing = muzaiten::native::readFileText(activeFs, 256 * 1024);
+        if (!existing) return false;
+        const auto parsed = QJsonDocument::fromJson(
+            QByteArray(existing->data(), static_cast<qsizetype>(existing->size()))).object();
+        if (parsed != prior) return false;
     } else if (m_records.contains(id)) return false;
     if (prior == record) return true;
-    QSaveFile f(active);
-    const auto data = QJsonDocument(record).toJson(QJsonDocument::Compact);
-    if (!f.open(QIODevice::WriteOnly) || f.write(data) != data.size() || !f.commit()) return false;
-    const int directory = ::open(QFile::encodeName(QFileInfo(f.fileName()).absolutePath()).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    const bool durable = directory >= 0 && ::fsync(directory) == 0;
-    if (directory >= 0) ::close(directory);
+    const QByteArray data = QJsonDocument(record).toJson(QJsonDocument::Compact);
+    const bool durable = muzaiten::native::atomicWriteFile(
+        activeFs,
+        std::string_view(data.constData(), static_cast<size_t>(data.size())),
+        0644).has_value();
+    if (!durable) return false;
     m_records.insert(id, record);
     const auto previous = prior.value("previous").toString();
-    if (durable && !previous.isEmpty() && previous != record.value("previous").toString()
+    if (!previous.isEmpty() && previous != record.value("previous").toString()
         && previous != record.value("directory").toString()) {
         const auto obsolete = manifest(id, {{"directory", previous}});
-        if (!obsolete.isEmpty()) QDir(QFileInfo(obsolete).absolutePath()).removeRecursively();
+        if (!obsolete.isEmpty()) {
+            std::error_code rmEc;
+            std::filesystem::remove_all(std::filesystem::path(obsolete.toStdString()).parent_path(), rmEc);
+        }
     }
-    return durable;
+    return true;
 }
 
 void ExtensionReleaseStore::cancelDownload()
 {
-    const auto workers = std::exchange(m_workers, {});
-    for (const auto &worker : workers) {
-        if (worker) killWorkerProcess(worker.data());
+    const auto cancels = std::exchange(m_workerCancels, {});
+    for (const auto &flag : cancels) {
+        if (flag) flag->store(true, std::memory_order_release);
     }
 }
 
 void ExtensionReleaseStore::prepare(QObject *owner, QString operation, const QJsonObject &choices,
                                     const QStringList &local, std::function<void(QJsonObject)> done)
 {
-    QFile script(u":/release/release_worker.py"_s);
-    if (m_root.isEmpty() || !script.open(QIODevice::ReadOnly)) {
+    const QResource scriptRes(u":/release/release_worker.py"_s);
+    const QByteArray scriptBytes = scriptRes.isValid() ? scriptRes.uncompressedData() : QByteArray{};
+    if (m_root.isEmpty() || scriptBytes.isEmpty()) {
         done({{"error", u"Managed extension installer unavailable"_s}});
         return;
     }
@@ -431,39 +507,67 @@ void ExtensionReleaseStore::prepare(QObject *owner, QString operation, const QJs
                                     {"test_origin", qEnvironmentVariable("MUZAITEN_FIXTURE_RELEASE_ORIGIN")},
                                     {"interrupt_version", qEnvironmentVariable("MUZAITEN_FIXTURE_INTERRUPT_VERSION")}});
 #endif
-    m_workers.removeIf([](const QPointer<QProcess> &p) { return p.isNull(); });
-    auto *process = new QProcess(owner);
-    m_workers.append(process);
-    QProcessEnvironment environment;
-    environment.insert("PATH", "/usr/bin:/bin");
-    environment.insert("LC_ALL", "C.UTF-8");
-    process->setProcessEnvironment(environment);
-#ifdef Q_OS_UNIX
-    const pid_t parentPid = ::getpid();
-    process->setChildProcessModifier([parentPid] {
-        ::setpgid(0, 0);
-#ifdef __linux__
-        ::prctl(PR_SET_PDEATHSIG, SIGTERM);
-        if (::getppid() != parentPid) ::_exit(127);
-#endif
+
+    m_workerCancels.removeIf([](const std::shared_ptr<std::atomic<bool>> &f) {
+        return !f || f->load(std::memory_order_acquire);
     });
-#endif
-    QObject::connect(process, &QProcess::started, owner, [process, data = QJsonDocument(req).toJson()] {
-        process->write(data);
-        process->closeWriteChannel();
-    });
-    QObject::connect(process, &QProcess::errorOccurred, owner, [process, done](QProcess::ProcessError error) {
-        if (error != QProcess::FailedToStart) return;
-        process->deleteLater();
-        done({{"error", u"Cannot start the isolated release verifier"_s}});
-    });
-    QObject::connect(process, &QProcess::finished, owner, [process, done](int code, QProcess::ExitStatus status) {
-        const auto result = QJsonDocument::fromJson(process->readAllStandardOutput()).object();
-        process->deleteLater();
-        if (code || status != QProcess::NormalExit || result.isEmpty())
-            done({{"error", u"The isolated release verifier did not finish"_s}});
-        else done(result);
-    });
-    QTimer::singleShot(60000, process, [process] { killWorkerProcess(process); });
-    process->start(u"/usr/bin/python3"_s, {u"-ISB"_s, u"-c"_s, QString::fromUtf8(script.readAll())});
+    auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    m_workerCancels.append(cancelFlag);
+
+    const bool hasOwner = (owner != nullptr);
+    QPointer<QObject> ownerGuard(owner);
+    QObject *dispatcher = hasOwner ? owner : new QObject();
+    if (hasOwner) {
+        QObject::connect(owner, &QObject::destroyed, [cancelFlag]() {
+            cancelFlag->store(true, std::memory_order_release);
+        });
+    }
+
+    const QByteArray stdinJson = QJsonDocument(req).toJson();
+    std::string stdinStr(stdinJson.constData(), static_cast<size_t>(stdinJson.size()));
+    std::string scriptStr(scriptBytes.constData(), static_cast<size_t>(scriptBytes.size()));
+
+    muzaiten::native::ThreadPool::global().submitDetached(
+        [dispatcher, ownerGuard, hasOwner, cancelFlag, stdinStr = std::move(stdinStr),
+         scriptStr = std::move(scriptStr), done = std::move(done)]() mutable {
+            muzaiten::native::ProcessSpec spec;
+            spec.executable = "/usr/bin/python3";
+            spec.args = {"-ISB", "-c", std::move(scriptStr)};
+            spec.inheritEnvironment = false;
+            spec.env = {{"PATH", "/usr/bin:/bin"}, {"LC_ALL", "C.UTF-8"}};
+            spec.newProcessGroup = true;
+            spec.killOnParentDeath = true;
+
+            const auto res = muzaiten::native::runSync(
+                spec,
+                std::chrono::milliseconds(60000),
+                stdinStr,
+                16 * 1024 * 1024,
+                [cancelFlag]() { return cancelFlag->load(std::memory_order_acquire); });
+
+            QJsonObject reply;
+            if (!res.error.empty()) {
+                reply = QJsonObject{{"error", u"Cannot start the isolated release verifier"_s}};
+            } else {
+                const auto parsed = QJsonDocument::fromJson(
+                    QByteArray(res.stdoutData.data(), static_cast<qsizetype>(res.stdoutData.size()))).object();
+                if (!res.ok() || parsed.isEmpty()) {
+                    reply = QJsonObject{{"error", u"The isolated release verifier did not finish"_s}};
+                } else {
+                    reply = parsed;
+                }
+            }
+
+            if (hasOwner) {
+                if (!ownerGuard) return;
+                QMetaObject::invokeMethod(dispatcher, [ownerGuard, done = std::move(done), reply = std::move(reply)]() mutable {
+                    if (ownerGuard && done) done(std::move(reply));
+                }, Qt::QueuedConnection);
+            } else {
+                QMetaObject::invokeMethod(dispatcher, [dispatcher, done = std::move(done), reply = std::move(reply)]() mutable {
+                    delete dispatcher;
+                    if (done) done(std::move(reply));
+                }, Qt::QueuedConnection);
+            }
+        });
 }

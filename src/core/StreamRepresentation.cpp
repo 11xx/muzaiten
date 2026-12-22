@@ -1,19 +1,53 @@
 #include "core/StreamRepresentation.h"
 
-#include <QRegularExpression>
+#include <charconv>
+#include <string>
+#include <string_view>
 
 namespace {
 
+bool parseUnsignedInt64(std::string_view s, qint64 &out) noexcept
+{
+    if (s.empty()) {
+        return false;
+    }
+    for (const char ch : s) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+    }
+    qint64 value = 0;
+    const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), value);
+    if (ec != std::errc{} || ptr != s.data() + s.size()) {
+        return false;
+    }
+    out = value;
+    return true;
+}
+
 bool parseContentRange(const QString &contentRange, qint64 &first, qint64 &last, qint64 &total)
 {
-    static const QRegularExpression range(QStringLiteral("\\Abytes ([0-9]+)-([0-9]+)/([0-9]+)\\z"));
-    const auto match = range.match(contentRange.trimmed());
-    if (!match.hasMatch()) return false;
-    bool startOk = false, endOk = false, totalOk = false;
-    first = match.captured(1).toLongLong(&startOk);
-    last = match.captured(2).toLongLong(&endOk);
-    total = match.captured(3).toLongLong(&totalOk);
-    return startOk && endOk && totalOk && first >= 0 && last >= first && last < total;
+    const std::string trimmed = contentRange.trimmed().toStdString();
+    std::string_view sv(trimmed);
+    constexpr std::string_view kPrefix = "bytes ";
+    if (!sv.starts_with(kPrefix)) {
+        return false;
+    }
+    sv.remove_prefix(kPrefix.size());
+    const size_t dash = sv.find('-');
+    if (dash == std::string_view::npos) {
+        return false;
+    }
+    const size_t slash = sv.find('/', dash + 1);
+    if (slash == std::string_view::npos) {
+        return false;
+    }
+    if (!parseUnsignedInt64(sv.substr(0, dash), first)
+        || !parseUnsignedInt64(sv.substr(dash + 1, slash - dash - 1), last)
+        || !parseUnsignedInt64(sv.substr(slash + 1), total)) {
+        return false;
+    }
+    return first >= 0 && last >= first && last < total;
 }
 
 } // namespace

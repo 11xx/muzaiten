@@ -508,7 +508,7 @@ void ExtensionHost::Impl::requestLibraryRead(Entry &entry, quint64 generation, c
             response.insert(QStringLiteral("revision"), static_cast<qint64>(result->revision));
             response.insert(QStringLiteral("items"), result->items);
             if (result->hasMore) {
-                const QString cursor = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                const QString cursor = QString::fromStdString(muzaiten::native::randomUuidV4());
                 while (current->libraryCursorOrder.size() >= ExtensionLibrary::maxCursorsPerExtension) {
                     const QString evicted = current->libraryCursorOrder.takeFirst();
                     current->libraryCursors.remove(evicted);

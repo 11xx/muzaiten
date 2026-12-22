@@ -1,20 +1,28 @@
 #include "playback/AudioDeviceControl.h"
 
 #include "core/ThreadGuard.h"
+#include "native/Process.h"
+#include "native/ThreadPool.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QMetaObject>
 #include <QPointer>
-#include <QMutex>
-#include <QMutexLocker>
-#include <QProcess>
-#include <QStandardPaths>
 #include <QTimer>
 
-#include <utility>
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <utility>
+
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace AudioDeviceControl {
 
@@ -24,7 +32,7 @@ constexpr int kProcessTimeoutMs = 3000;
 constexpr auto kGraphLifetime = std::chrono::milliseconds(750);
 
 struct GraphCache {
-    QMutex mutex;
+    std::mutex mutex;
     Snapshot graph;
     bool valid = false;
     quint64 revision = 0;
@@ -40,7 +48,7 @@ GraphCache &graphCache()
 std::optional<Snapshot> cachedSnapshot()
 {
     auto &cache = graphCache();
-    const QMutexLocker lock(&cache.mutex);
+    const std::scoped_lock lock(cache.mutex);
     if (cache.valid && std::chrono::steady_clock::now() < cache.expires)
         return cache.graph;
     return std::nullopt;
@@ -49,12 +57,55 @@ std::optional<Snapshot> cachedSnapshot()
 void cacheSnapshot(const Snapshot &graph, quint64 revision)
 {
     auto &cache = graphCache();
-    const QMutexLocker lock(&cache.mutex);
+    const std::scoped_lock lock(cache.mutex);
     if (cache.revision == revision) {
         cache.graph = graph;
         cache.valid = true;
         cache.expires = std::chrono::steady_clock::now() + kGraphLifetime;
     }
+}
+
+bool hasExecutableInPath(std::string_view executable)
+{
+    if (executable.empty()) {
+        return false;
+    }
+    if (executable.find('/') != std::string_view::npos) {
+        const std::string path(executable);
+        struct stat st{};
+        return ::stat(path.c_str(), &st) == 0 && !S_ISDIR(st.st_mode) && ::access(path.c_str(), X_OK) == 0;
+    }
+    const char *envPath = std::getenv("PATH");
+    const std::string_view pathEnv = (envPath != nullptr && envPath[0] != '\0')
+        ? std::string_view(envPath)
+        : std::string_view("/usr/bin:/bin");
+    size_t start = 0;
+    while (start <= pathEnv.size()) {
+        const size_t colon = pathEnv.find(':', start);
+        const std::string_view dir = (colon == std::string_view::npos)
+            ? pathEnv.substr(start)
+            : pathEnv.substr(start, colon - start);
+        std::string candidate;
+        if (dir.empty()) {
+            candidate = "./";
+            candidate.append(executable);
+        } else {
+            candidate.assign(dir);
+            if (candidate.back() != '/') {
+                candidate.push_back('/');
+            }
+            candidate.append(executable);
+        }
+        struct stat st{};
+        if (::stat(candidate.c_str(), &st) == 0 && !S_ISDIR(st.st_mode) && ::access(candidate.c_str(), X_OK) == 0) {
+            return true;
+        }
+        if (colon == std::string_view::npos) {
+            break;
+        }
+        start = colon + 1;
+    }
+    return false;
 }
 
 // pw-dump stores numeric props as JSON strings ("3"); accept either form.
@@ -75,32 +126,38 @@ int propToInt(const QJsonValue &value, int fallback = -1)
 bool run(const QString &program, const QStringList &args, QByteArray *out, QString *error)
 {
     MUZAITEN_ASSERT_NOT_GUI("AudioDeviceControl::run");
-    if (QStandardPaths::findExecutable(program).isEmpty()) {
+    const std::string progUtf8 = program.toStdString();
+    if (!hasExecutableInPath(progUtf8)) {
         if (error != nullptr)
             *error = QStringLiteral("%1 is not installed").arg(program);
         return false;
     }
 
-    QProcess proc;
-    proc.start(program, args);
-    if (!proc.waitForFinished(kProcessTimeoutMs)) {
-        proc.kill();
-        proc.waitForFinished(500);
+    muzaiten::native::ProcessSpec spec;
+    spec.executable = progUtf8;
+    spec.args.reserve(static_cast<size_t>(args.size()));
+    for (const QString &arg : args) {
+        spec.args.push_back(arg.toStdString());
+    }
+    const auto result = muzaiten::native::runSync(spec, std::chrono::milliseconds(kProcessTimeoutMs));
+    if (result.timedOut) {
         if (error != nullptr)
             *error = QStringLiteral("%1 timed out").arg(program);
         return false;
     }
-    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
+    if (!result.ok()) {
         if (error != nullptr) {
-            const QString stderrText = QString::fromLocal8Bit(proc.readAllStandardError()).trimmed();
+            const QString stderrText = QString::fromUtf8(
+                result.stderrData.data(), static_cast<qsizetype>(result.stderrData.size())).trimmed();
             *error = stderrText.isEmpty()
                 ? QStringLiteral("%1 failed").arg(program)
                 : stderrText;
         }
         return false;
     }
-    if (out != nullptr)
-        *out = proc.readAllStandardOutput();
+    if (out != nullptr) {
+        *out = QByteArray(result.stdoutData.data(), static_cast<qsizetype>(result.stdoutData.size()));
+    }
     return true;
 }
 
@@ -167,59 +224,73 @@ std::optional<DeviceState> parseDevice(const QJsonObject &obj)
 }
 
 // pw-dump without waiting for it: the answer arrives through |done| once the
-// process exits, fails or times out, unless |context| is destroyed first. The
-// process belongs to no caller: destroying a running QProcess waits for it to
-// exit, so a caller that goes away only has it killed, and it is released
-// once it has exited.
+// process exits, fails or times out, unless |context| is destroyed first.
 void dumpWithoutBlocking(QObject *context, std::function<void(std::optional<QByteArray>)> done)
 {
-    const QString program = QStringLiteral("pw-dump");
-    if (QStandardPaths::findExecutable(program).isEmpty()) {
+    if (!hasExecutableInPath("pw-dump")) {
         done(std::nullopt);
         return;
     }
-    auto *proc = new QProcess;
-    auto *timeout = new QTimer(proc);
-    timeout->setSingleShot(true);
     const bool hasContext = (context != nullptr);
     const QPointer<QObject> caller(context);
+    QObject *dispatcher = hasContext ? context : new QObject();
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
     auto answer = std::make_shared<std::function<void(std::optional<QByteArray>)>>(std::move(done));
-    const auto finish = [answer, caller, hasContext](std::optional<QByteArray> out) {
-        const auto callback = std::exchange(*answer, {});
-        if (callback && (!hasContext || caller))
-            callback(std::move(out));
-    };
-    QObject::connect(proc, &QProcess::finished, proc, [proc, finish](int exitCode, QProcess::ExitStatus status) {
-        finish(status == QProcess::NormalExit && exitCode == 0 ? std::optional(proc->readAllStandardOutput())
-                                                                : std::nullopt);
-        proc->deleteLater();
-    });
-    QObject::connect(proc, &QProcess::errorOccurred, proc, [proc, finish](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart) {
-            finish(std::nullopt);
-            proc->deleteLater();
-        }
-    });
-    QObject::connect(timeout, &QTimer::timeout, proc, [proc, finish]() {
-        proc->kill();
-        finish(std::nullopt);
-    });
-    if (context != nullptr) {
-        QObject::connect(context, &QObject::destroyed, proc, [proc, answer]() {
+    if (hasContext) {
+        QObject::connect(context, &QObject::destroyed, [cancelled, answer]() {
+            cancelled->store(true, std::memory_order_release);
             *answer = {};
-            proc->kill();
         });
     }
-    proc->start(program, {});
-    timeout->start(kProcessTimeoutMs);
+
+    muzaiten::native::ThreadPool::global().submitDetached([dispatcher, caller, hasContext, cancelled, answer]() {
+        muzaiten::native::ProcessSpec spec;
+        spec.executable = "pw-dump";
+        const auto res = muzaiten::native::runSync(
+            spec,
+            std::chrono::milliseconds(kProcessTimeoutMs),
+            {},
+            16 * 1024 * 1024,
+            [cancelled]() { return cancelled->load(std::memory_order_acquire); });
+
+        std::optional<QByteArray> payload;
+        if (res.ok() && !cancelled->load(std::memory_order_acquire)) {
+            payload = QByteArray(res.stdoutData.data(), static_cast<qsizetype>(res.stdoutData.size()));
+        }
+
+        if (hasContext) {
+            if (!caller) {
+                return;
+            }
+            QMetaObject::invokeMethod(
+                dispatcher,
+                [answer, caller, payload = std::move(payload)]() mutable {
+                    const auto callback = std::exchange(*answer, {});
+                    if (callback && caller) {
+                        callback(std::move(payload));
+                    }
+                },
+                Qt::QueuedConnection);
+        } else {
+            QMetaObject::invokeMethod(
+                dispatcher,
+                [dispatcher, answer, payload = std::move(payload)]() mutable {
+                    delete dispatcher;
+                    const auto callback = std::exchange(*answer, {});
+                    if (callback) {
+                        callback(std::move(payload));
+                    }
+                },
+                Qt::QueuedConnection);
+        }
+    });
 }
 
 Tooling systemTooling()
 {
     return {
         [] {
-            return !QStandardPaths::findExecutable(QStringLiteral("pw-dump")).isEmpty()
-                && !QStandardPaths::findExecutable(QStringLiteral("wpctl")).isEmpty();
+            return hasExecutableInPath("pw-dump") && hasExecutableInPath("wpctl");
         },
         []() -> std::optional<QByteArray> {
             QByteArray out;
@@ -236,9 +307,9 @@ Tooling systemTooling()
     };
 }
 
-QMutex &toolingMutex()
+std::mutex &toolingMutex()
 {
-    static QMutex mutex;
+    static std::mutex mutex;
     return mutex;
 }
 
@@ -250,7 +321,7 @@ Tooling &toolingStorage()
 
 Tooling currentTooling()
 {
-    const QMutexLocker lock(&toolingMutex());
+    const std::scoped_lock lock(toolingMutex());
     return toolingStorage();
 }
 
@@ -331,7 +402,7 @@ std::optional<SinkNode> findSinkNode(const Snapshot &graph, const QString &hwPat
 Tooling setTooling(Tooling replacement)
 {
     invalidateSnapshot();
-    const QMutexLocker lock(&toolingMutex());
+    const std::scoped_lock lock(toolingMutex());
     return std::exchange(toolingStorage(), std::move(replacement));
 }
 
@@ -343,7 +414,7 @@ bool toolingAvailable()
 void invalidateSnapshot()
 {
     auto &cache = graphCache();
-    const QMutexLocker lock(&cache.mutex);
+    const std::scoped_lock lock(cache.mutex);
     cache.valid = false;
     ++cache.revision;
 }
@@ -351,7 +422,7 @@ void invalidateSnapshot()
 quint64 snapshotRevision()
 {
     auto &cache = graphCache();
-    const QMutexLocker lock(&cache.mutex);
+    const std::scoped_lock lock(cache.mutex);
     return cache.revision;
 }
 

@@ -115,7 +115,7 @@ void ExtensionHost::Impl::clearReadinessInvalidatedRoutes(const QString &extensi
     }
 }
 
-bool ExtensionHost::Impl::sameCatalogueActionContext(const QUuid &routeId, const ExtensionCatalogue::Session &session,
+bool ExtensionHost::Impl::sameCatalogueActionContext(const QString &routeId, const ExtensionCatalogue::Session &session,
                                 quint64 serial, bool detail) const
 {
     if (!serial) return false;
@@ -380,7 +380,7 @@ void ExtensionHost::Impl::deliverCatalogue(QObject *owner, quint64 generation, A
     if (decoded && entry->manifest.status.granted.contains(ExtensionArtwork::capability)) {
         const auto issue = [&](Item &item) {
             if (!item.artwork) return;
-            item.artwork->handle = QUuid::createUuid();
+            item.artwork->handle = QString::fromStdString(muzaiten::native::randomUuidV4());
             it->artwork.append(*item.artwork);
             if (item.isTrackLike() && !item.isBatchWrapper()) {
                 const QString bareItem = (item.listing && !item.listing->source.ref.key.isEmpty())
@@ -405,11 +405,11 @@ void ExtensionHost::Impl::deliverCatalogue(QObject *owner, quint64 generation, A
         it->wireCursor.clear();
     }
     if (decoded && !decoded->next.isEmpty()) {
-        it->cursor = QUuid::createUuid();
+        it->cursor = QString::fromStdString(muzaiten::native::randomUuidV4());
         it->wireCursor = std::move(decoded->next);
         if (auto *page = std::get_if<Page>(&decoded->content)) page->next = it->cursor;
         else detailNext = it->cursor;
-    } else if (it->artwork.isEmpty() && it->cursor.isNull()) {
+    } else if (it->artwork.isEmpty() && it->cursor.isEmpty()) {
         QObject::disconnect(it->destroyed);
         catalogue.erase(it);
     }
@@ -435,7 +435,7 @@ Async::RequestId ExtensionHost::Impl::requestCatalogue(QObject &owner, const QSt
         if constexpr (requires { input.cursor; }) return input.cursor;
         return {};
     }, query);
-    if (cursor.isNull()) abandonCatalogue(&owner, u"stale_navigation"_s);
+    if (cursor.isEmpty()) abandonCatalogue(&owner, u"stale_navigation"_s);
     auto wire = Wire::encode(query, connection);
     if (!wire) return reject(u"invalid_catalogue_request"_s);
     auto *entry = find(id);
@@ -443,7 +443,7 @@ Async::RequestId ExtensionHost::Impl::requestCatalogue(QObject &owner, const QSt
     const Session session{id, entry->approval.fingerprint, entry->generation, connection};
     auto current = catalogue.find(&owner);
     const auto *detail = std::get_if<Detail>(&query);
-    if (!cursor.isNull() && (current == catalogue.end() || current->pending || current->cursor != cursor
+    if (!cursor.isEmpty() && (current == catalogue.end() || current->pending || current->cursor != cursor
             || (detail && current->detailKind != detail->kind)
             || current->session != session || current->method != wire->method || current->params != wire->params))
         return reject(u"stale_cursor"_s);
@@ -466,7 +466,7 @@ Async::RequestId ExtensionHost::Impl::requestCatalogue(QObject &owner, const QSt
     return requestId;
 }
 
-void ExtensionHost::Impl::closeCatalogueRoute(const QUuid &key)
+void ExtensionHost::Impl::closeCatalogueRoute(const QString &key)
 {
     readinessInvalidatedRoutes.remove(key);
     const auto route = catalogueRoutes.take(key);
@@ -479,7 +479,7 @@ void ExtensionHost::Impl::closeCatalogueRoute(const QUuid &key)
     }
 }
 
-void ExtensionHost::Impl::failCatalogueRoute(const QUuid &key, quint64 serial, const QString &code)
+void ExtensionHost::Impl::failCatalogueRoute(const QString &key, quint64 serial, const QString &code)
 {
     closeCatalogueRoute(key);
     emit q->catalogueUpdated({key, serial, catalogueFailure(0, code)});
@@ -497,7 +497,7 @@ std::optional<QString> ExtensionHost::Impl::catalogueReadiness(const Entry &entr
     return serviceReadiness(entry, ExtensionCatalogue::capability);
 }
 
-void ExtensionHost::Impl::advanceCatalogueRoute(const QUuid &key)
+void ExtensionHost::Impl::advanceCatalogueRoute(const QString &key)
 {
     using namespace ExtensionCatalogue;
     const auto route = catalogueRoutes.value(key);
@@ -566,7 +566,7 @@ void ExtensionHost::Impl::advanceCatalogueRoute(const QUuid &key)
     }
 }
 
-void ExtensionHost::Impl::openCatalogueRoute(const QUuid &key, quint64 serial, QString extension, QString destination,
+void ExtensionHost::Impl::openCatalogueRoute(const QString &key, quint64 serial, QString extension, QString destination,
                         std::optional<ExtensionCatalogue::Session> session,
                         std::optional<ExtensionCatalogue::Detail> detail)
 {
@@ -599,7 +599,7 @@ void ExtensionHost::Impl::openCatalogueRoute(const QUuid &key, quint64 serial, Q
     advanceCatalogueRoute(key);
 }
 
-void ExtensionHost::Impl::queryCatalogueRoute(const QUuid &key, quint64 serial, ExtensionCatalogue::Query query,
+void ExtensionHost::Impl::queryCatalogueRoute(const QString &key, quint64 serial, ExtensionCatalogue::Query query,
                          const QString &accountPin)
 {
     const auto route = catalogueRoutes.value(key);
@@ -618,12 +618,12 @@ void ExtensionHost::Impl::queryCatalogueRoute(const QUuid &key, quint64 serial, 
     if (catalogueRoutes.contains(key)) sendCatalogueRoute(key, *route, serial, std::move(query));
 }
 
-void ExtensionHost::Impl::sendCatalogueRoute(const QUuid &key, CatalogueRoute &route, quint64 serial, ExtensionCatalogue::Query query)
+void ExtensionHost::Impl::sendCatalogueRoute(const QString &key, CatalogueRoute &route, quint64 serial, ExtensionCatalogue::Query query)
 {
     using namespace ExtensionCatalogue;
     const bool detail = std::holds_alternative<Detail>(query);
     const auto cursor = std::visit([](const auto &input) { return input.cursor; }, query);
-    const bool append = !cursor.isNull();
+    const bool append = !cursor.isEmpty();
     auto &slot = detail ? route.detail : route.page;
     auto &pending = detail ? route.pendingDetail : route.pendingPage;
     auto &activeSerial = detail ? route.detailSerial : route.pageSerial;
@@ -764,7 +764,7 @@ const ExtensionCatalogue::Artwork *ExtensionHost::Impl::routeArtwork(CatalogueRo
     if (!serviceAdmission(entry, session.connection, ExtensionCatalogue::capability).isEmpty()
         || !artworkSessionAdmission(session).isEmpty()) return nullptr;
     const auto nav = catalogue.constFind(request.detail ? &route.detailOwner : &route.pageOwner);
-    if (nav == catalogue.cend() || nav->session != session || request.handle.isNull()) return nullptr;
+    if (nav == catalogue.cend() || nav->session != session || request.handle.isEmpty()) return nullptr;
     const auto found = std::ranges::find(nav->artwork, request.handle, &ExtensionCatalogue::Artwork::handle);
     return found == nav->artwork.end() ? nullptr : &*found;
 }
@@ -955,7 +955,7 @@ void ExtensionHost::Impl::refreshPlaybackArtwork()
 {
     auto checked = checkedPlaybackArtwork();
     if (checked == playbackCover) return;
-    const bool hadWaitingCover = !waitingPlaybackCover.isNull();
+    const bool hadWaitingCover = !waitingPlaybackCover.isEmpty();
     waitingPlaybackCover = {};
     playbackCoverOfferFresh = false;
     playbackCoverRgba.clear();
@@ -964,20 +964,20 @@ void ExtensionHost::Impl::refreshPlaybackArtwork()
     failPlaybackThumbWaiters(u"canceled"_s);
     playbackCover = std::move(checked);
     playbackOffer = playbackCover
-        ? ExtensionArtwork::PlaybackOffer{QUuid::createUuid(), ExtensionArtwork::cacheKey(
+        ? ExtensionArtwork::PlaybackOffer{QString::fromStdString(muzaiten::native::randomUuidV4()), ExtensionArtwork::cacheKey(
             playbackCover->session, playbackCover->descriptor, ExtensionArtwork::playbackSize)}
         : ExtensionArtwork::PlaybackOffer{};
     if (const auto pending = std::exchange(playbackCoverRequest, 0)) abandonArtwork(pending, u"canceled"_s);
     if (playbackCover) {
         playbackCoverOfferFresh = true;
-        const QUuid offerHandle = playbackOffer.handle;
+        const QString offerHandle = playbackOffer.handle;
         QTimer::singleShot(50, q, [this, offerHandle] {
             if (shuttingDown || playbackOffer.handle != offerHandle || !playbackCoverOfferFresh) return;
             playbackCoverOfferFresh = false;
-            if (playbackCover && playbackCoverRequest == 0 && waitingPlaybackCover.isNull()
+            if (playbackCover && playbackCoverRequest == 0 && waitingPlaybackCover.isEmpty()
                 && playbackCoverRgba.isEmpty() && !playbackCoverThumbWaiters.isEmpty()) {
                 auto waiters = std::exchange(playbackCoverThumbWaiters, {});
-                const qint64 deadlineMs = QDateTime::currentMSecsSinceEpoch() + 15000;
+                const qint64 deadlineMs = now() + 15000;
                 for (auto &w : waiters) {
                     const QString k = playbackCover->session.extension + QLatin1Char('|')
                         + playbackCover->session.connection.id + QLatin1Char('|')
@@ -1004,17 +1004,17 @@ void ExtensionHost::Impl::refreshPlaybackArtwork()
     }
 }
 
-bool ExtensionHost::Impl::ownsPlaybackArtwork(QUuid handle)
+bool ExtensionHost::Impl::ownsPlaybackArtwork(const QString &handle)
 {
     return playbackCover && handle == playbackOffer.handle && checkedPlaybackArtwork() == playbackCover;
 }
 
-void ExtensionHost::Impl::requestPlaybackArtwork(QUuid handle, std::optional<ExtensionArtwork::CachedRendition> cached)
+void ExtensionHost::Impl::requestPlaybackArtwork(const QString &handle, std::optional<ExtensionArtwork::CachedRendition> cached)
 {
     using namespace ExtensionArtwork;
     playbackCoverOfferFresh = false;
     if (!ownsPlaybackArtwork(handle) || playbackCoverRequest) {
-        if (waitingPlaybackCover.isNull() && !pendingTrackThumbs.isEmpty()) {
+        if (waitingPlaybackCover.isEmpty() && !pendingTrackThumbs.isEmpty()) {
             QTimer::singleShot(0, q, [this] { pumpPendingTrackThumbnails(); });
         }
         return;
@@ -1194,7 +1194,7 @@ void ExtensionHost::Impl::retireUnauthorizedAccountAvatars(const Entry &entry, c
 void ExtensionHost::Impl::pumpPendingTrackThumbnails()
 {
     using namespace ExtensionArtwork;
-    if (shuttingDown || !waitingPlaybackCover.isNull()) return;
+    if (shuttingDown || !waitingPlaybackCover.isEmpty()) return;
     constexpr int bulkLimit = std::max(1, ExtensionArtwork::maxPending - ExtensionArtwork::reservedPrioritySlots);
     qsizetype idx = 0;
     while (idx < pendingTrackThumbs.size() && artwork.size() < ExtensionArtwork::maxPending) {
@@ -1268,7 +1268,7 @@ void ExtensionHost::Impl::pumpPendingTrackThumbnails()
                 job.artworkRef, shaOpt,
                 authorizedAvatar ? authorizedAvatar->width : std::nullopt,
                 authorizedAvatar ? authorizedAvatar->height : std::nullopt,
-                QUuid::createUuid(),
+                QString::fromStdString(muzaiten::native::randomUuidV4()),
                 authorizedAvatar ? authorizedAvatar->provisional : false,
             };
             auto waiters = std::make_shared<QVector<RawArtworkWaiter>>(std::move(job.rawCallbacks));
@@ -1322,7 +1322,7 @@ void ExtensionHost::Impl::pumpPendingTrackThumbnails()
                 }
                 continue;
             }
-            if (playbackCoverRequest != 0 || !waitingPlaybackCover.isNull() || playbackCoverOfferFresh) {
+            if (playbackCoverRequest != 0 || !waitingPlaybackCover.isEmpty() || playbackCoverOfferFresh) {
                 playbackCoverThumbWaiters.append({job.size, std::move(job.sha256Hex), std::move(job.callbacks)});
                 continue;
             }
@@ -1337,7 +1337,7 @@ void ExtensionHost::Impl::pumpPendingTrackThumbnails()
             const QByteArray decoded = QByteArray::fromHex(job.sha256Hex.toLatin1());
             if (decoded.size() == 32) shaOpt = decoded;
         }
-        ExtensionCatalogue::Artwork descriptor{job.artworkRef, shaOpt, std::nullopt, std::nullopt, QUuid::createUuid()};
+        ExtensionCatalogue::Artwork descriptor{job.artworkRef, shaOpt, std::nullopt, std::nullopt, QString::fromStdString(muzaiten::native::randomUuidV4())};
         activeTrackThumbCallbacks.insert(job.key, std::move(job.callbacks));
         const auto req = ++nextRequest;
         const Size size = job.size;
@@ -1381,9 +1381,9 @@ void ExtensionHost::Impl::releaseArtworkSlot(QHash<Async::RequestId, ArtworkPend
     if (awaiting && !shuttingDown) {
         QTimer::singleShot(0, q, [this, session] { dispatchPinnedArtwork(session); });
     }
-    if (!waitingPlaybackCover.isNull()) {
+    if (!waitingPlaybackCover.isEmpty()) {
         QTimer::singleShot(0, q, [this] {
-            if (!shuttingDown && !waitingPlaybackCover.isNull())
+            if (!shuttingDown && !waitingPlaybackCover.isEmpty())
                 requestPlaybackArtwork(std::exchange(waitingPlaybackCover, {}), {});
         });
         return;
@@ -1598,7 +1598,7 @@ Async::RequestId ExtensionHost::Impl::requestArtwork(QObject &owner, const Exten
     const auto code = serviceAdmission(find(session.extension), session.connection, ExtensionArtwork::capability);
     if (!code.isEmpty()) return reject(code);
     const auto current = catalogue.constFind(&owner);
-    if (current == catalogue.cend() || current->session != session || descriptor.handle.isNull()
+    if (current == catalogue.cend() || current->session != session || descriptor.handle.isEmpty()
         || !current->artwork.contains(descriptor))
         return reject(u"stale_navigation"_s);
     const QString mediaItem = current->artworkMediaItems.value(descriptor.handle);
@@ -1620,13 +1620,14 @@ void ExtensionHost::Impl::fetchArtwork(Async::RequestId request, QObject &owner,
     timer->setTimerType(Qt::PreciseTimer);
     QObject::connect(timer, &QTimer::timeout, q, [this, request] { abandonArtwork(request, u"timeout"_s); });
     auto pending = artwork.insert(request, {&owner, &owner, kind, navigation, session, descriptor,
-        QUuid::createUuid().toString(QUuid::WithoutBraces), std::move(done),
+        QString::fromStdString(muzaiten::native::randomUuidV4()), std::move(done),
         std::make_shared<ExtensionArtwork::Permit>(), {}, timer, false, rendition, {}, targetSide, 0,
         std::move(mediaItem), {}, false});
     timer->start(ExtensionArtwork::deadlineMs);
     auto *entry = find(session.extension);
     entry->idleSince = now();
-    const QString cachePath = QDir(paths.cacheRoot).filePath(session.extension);
+    const QString cachePath = QString::fromStdString(
+        (std::filesystem::path(paths.cacheRoot.toStdString()) / session.extension.toStdString()).string());
     if (entry->artworkRoot && entry->artworkRootGeneration == entry->generation
         && ExtensionArtwork::rootMatchesPath(*entry->artworkRoot, cachePath)) {
         artworkRootReady(request, *pending, entry->artworkRoot);
@@ -1767,7 +1768,7 @@ Async::RequestId ExtensionHost::requestTrackThumbnailDetailed(
         if (!d->playbackCoverFailureCode.isEmpty()) {
             return fail(d->playbackCoverFailureCode);
         }
-        if (d->playbackCoverRequest != 0 || !d->waitingPlaybackCover.isNull() || d->playbackCoverOfferFresh) {
+        if (d->playbackCoverRequest != 0 || !d->waitingPlaybackCover.isEmpty() || d->playbackCoverOfferFresh) {
             d->playbackCoverThumbWaiters.append({size, sha256Hex, {std::move(done)}});
             return ++d->nextRequest;
         }
@@ -2083,7 +2084,7 @@ ExtensionHost::ArtworkClearRequests ExtensionHost::clearArtworkBlobCaches()
     for (auto &[id, entry] : d->entries) {
         if (!entry.enabled || entry.removing
             || !entry.manifest.status.granted.contains(ExtensionArtwork::capability)) continue;
-        if (!d->settings.setSetting(Impl::artworkClearKey(id), QUuid::createUuid().toString(QUuid::WithoutBraces))) {
+        if (!d->settings.setSetting(Impl::artworkClearKey(id), QString::fromStdString(muzaiten::native::randomUuidV4()))) {
             ++result.unavailable;
         } else if (d->dispatchArtworkClear(entry)) {
             ++result.sent;
@@ -2223,21 +2224,21 @@ QString ExtensionHost::declaredEntityDestination(const ExtensionCatalogue::Sessi
     return entry->manifest.status.destinations.first().id;
 }
 
-void ExtensionHost::openCatalogueDetailRoute(QUuid route, quint64 serial, const ExtensionCatalogue::Session &session,
+void ExtensionHost::openCatalogueDetailRoute(QString route, quint64 serial, const ExtensionCatalogue::Session &session,
                                              QString destination, ExtensionCatalogue::Detail detail)
 {
     d->openCatalogueRoute(route, serial, session.extension, std::move(destination), session, std::move(detail));
 }
 
-void ExtensionHost::openCatalogueRoute(QUuid route, quint64 serial, QString extension, QString destination)
+void ExtensionHost::openCatalogueRoute(QString route, quint64 serial, QString extension, QString destination)
 {
     d->openCatalogueRoute(route, serial, std::move(extension), std::move(destination));
 }
-bool ExtensionHost::hasCatalogueRoute(QUuid route) const
+bool ExtensionHost::hasCatalogueRoute(QString route) const
 {
     return d->catalogueRoutes.contains(route);
 }
-void ExtensionHost::queryCatalogueRoute(QUuid route, quint64 serial, ExtensionCatalogue::Query query,
+void ExtensionHost::queryCatalogueRoute(QString route, quint64 serial, ExtensionCatalogue::Query query,
                                         const QString &accountPin)
 {
     d->queryCatalogueRoute(route, serial, std::move(query), accountPin);
@@ -2509,12 +2510,25 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
 
         const QString date = track.date.trimmed();
         if (!date.isEmpty()) {
-            static const QRegularExpression isoDateRe(QStringLiteral(R"(^\d{4}(?:-\d{2}(?:-\d{2})?)?$)"));
-            if (isoDateRe.match(date).hasMatch()) {
+            const auto isDigit = [](QChar c) noexcept { return c >= u'0' && c <= u'9'; };
+            bool matchesIso = (date.size() == 4 || date.size() == 7 || date.size() == 10);
+            for (qsizetype i = 0; matchesIso && i < 4; ++i) matchesIso = isDigit(date[i]);
+            if (matchesIso && date.size() >= 7) {
+                matchesIso = date[4] == u'-' && isDigit(date[5]) && isDigit(date[6]);
+            }
+            if (matchesIso && date.size() == 10) {
+                matchesIso = date[7] == u'-' && isDigit(date[8]) && isDigit(date[9]);
+            }
+            if (matchesIso) {
                 const int year = date.first(4).toInt();
                 const int month = date.size() >= 7 ? date.sliced(5, 2).toInt() : 1;
                 const int day = date.size() == 10 ? date.last(2).toInt() : 1;
-                if (QDate::isValid(year, month, day))
+                const std::chrono::year_month_day ymd{
+                    std::chrono::year{year},
+                    std::chrono::month{static_cast<unsigned>(month)},
+                    std::chrono::day{static_cast<unsigned>(day)},
+                };
+                if (month >= 1 && month <= 12 && day >= 1 && day <= 31 && ymd.ok())
                     item.fields.released = date;
             }
         }
@@ -2571,7 +2585,7 @@ void ExtensionHost::admitCatalogue(ExtensionCatalogue::AdmissionRequest request,
         reply(std::unexpected(CoreError{CoreErrorCode::Unopened, "Catalogue admission is unavailable"}));
         return;
     }
-    if (request.id.isNull()) {
+    if (request.id.isEmpty()) {
         reply(std::unexpected(CoreError{CoreErrorCode::Rejected, "Missing catalogue admission ID"}));
         return;
     }
@@ -2584,7 +2598,7 @@ void ExtensionHost::admitCatalogue(ExtensionCatalogue::AdmissionRequest request,
         return;
     }
     const auto submitted = d->catalogueOwner->submit(this, CoreCommand{
-        request.id.toString(QUuid::WithoutBraces).toStdString(),
+        request.id.toStdString(),
         AdmitObservation{std::make_shared<PreparedObservation>(std::move(*checked))}, {}}, reply);
     if (!submitted) reply(std::unexpected(submitted.error()));
 }
@@ -2849,7 +2863,7 @@ void ExtensionHost::invokeDirectCatalogueAction(ExtensionCatalogue::DirectAction
         });
 }
 
-void ExtensionHost::closeCatalogueDetail(QUuid route)
+void ExtensionHost::closeCatalogueDetail(QString route)
 {
     if (const auto active = d->catalogueRoutes.value(route)) d->closeCatalogueDetail(*active);
 }
@@ -2857,13 +2871,13 @@ void ExtensionHost::requestCatalogueArtwork(ExtensionArtwork::RouteRequest reque
 {
     d->requestCatalogueArtwork(std::move(request));
 }
-void ExtensionHost::closeCatalogueRoute(QUuid route) { d->closeCatalogueRoute(route); }
-ExtensionCatalogue::Cursor ExtensionHost::forkCatalogueCursor(QObject &newOwner, QUuid fromRoute, bool detail,
+void ExtensionHost::closeCatalogueRoute(QString route) { d->closeCatalogueRoute(route); }
+ExtensionCatalogue::Cursor ExtensionHost::forkCatalogueCursor(QObject &newOwner, QString fromRoute, bool detail,
                                                               ExtensionCatalogue::Cursor cursor)
 {
     using namespace ExtensionCatalogue;
     Q_ASSERT(newOwner.thread() == thread());
-    if (cursor.isNull()) return {};
+    if (cursor.isEmpty()) return {};
     const auto route = d->catalogueRoutes.value(fromRoute);
     if (!route) return {};
     QObject *srcKey = detail ? &route->detailOwner : &route->pageOwner;
@@ -2885,7 +2899,7 @@ ExtensionCatalogue::Cursor ExtensionHost::forkCatalogueCursor(QObject &newOwner,
     const auto detailKind = src->detailKind;
     d->abandonCatalogue(&newOwner, u"stale_navigation"_s);
     if (d->catalogue.size() >= Wire::maxNavigations) return {};
-    const auto forked = QUuid::createUuid();
+    const auto forked = QString::fromStdString(muzaiten::native::randomUuidV4());
     auto destroyed = QObject::connect(&newOwner, &QObject::destroyed, this, [this, key = &newOwner] {
         d->abandonCatalogue(key, u"canceled"_s);
     });
@@ -2907,7 +2921,7 @@ ExtensionCatalogue::Cursor ExtensionHost::seedDetailContinuationCursor(QObject &
     if (!wire) return {};
     d->abandonCatalogue(&newOwner, u"stale_navigation"_s);
     if (d->catalogue.size() >= Wire::maxNavigations) return {};
-    const auto seeded = QUuid::createUuid();
+    const auto seeded = QString::fromStdString(muzaiten::native::randomUuidV4());
     auto destroyed = QObject::connect(&newOwner, &QObject::destroyed, this, [this, key = &newOwner] {
         d->abandonCatalogue(key, u"canceled"_s);
     });
@@ -2945,7 +2959,7 @@ ExtensionArtwork::PlaybackOffer ExtensionHost::playbackArtwork() const
     return d->playbackOffer;
 }
 
-void ExtensionHost::requestPlaybackArtwork(QUuid handle, std::optional<ExtensionArtwork::CachedRendition> cached)
+void ExtensionHost::requestPlaybackArtwork(QString handle, std::optional<ExtensionArtwork::CachedRendition> cached)
 {
     d->requestPlaybackArtwork(handle, std::move(cached));
 }

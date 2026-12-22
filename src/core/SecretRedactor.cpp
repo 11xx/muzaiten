@@ -1,11 +1,15 @@
 #include "core/SecretRedactor.h"
 
-#include <QRegularExpression>
-#include <QSet>
-#include <QUrl>
+#include "native/Fs.h"
 
+#include <QSet>
+
+#include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <regex>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace muzaiten {
@@ -71,53 +75,140 @@ bool isProtectedContentField(const QString &normalized)
         || normalized == QLatin1String("buffer");
 }
 
+bool isPemLabelChar(char ch) noexcept
+{
+    return (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == ' ';
+}
+
+std::string redactPemPrivateKeys(std::string input)
+{
+    constexpr std::string_view kBeginPrefix = "-----BEGIN ";
+    constexpr std::string_view kBeginSuffix = "PRIVATE KEY-----";
+    constexpr std::string_view kEndPrefix = "-----END ";
+    constexpr std::string_view kEndSuffix = "PRIVATE KEY-----";
+
+    std::string out;
+    size_t pos = 0;
+    while (pos < input.size()) {
+        const size_t beginPos = input.find(kBeginPrefix, pos);
+        if (beginPos == std::string::npos) {
+            if (!out.empty()) {
+                out.append(input, pos, std::string::npos);
+            }
+            break;
+        }
+        size_t p = beginPos + kBeginPrefix.size();
+        const size_t beginEnd = input.find(kBeginSuffix, p);
+        bool validBegin = beginEnd != std::string::npos;
+        if (validBegin) {
+            for (size_t i = p; i < beginEnd; ++i) {
+                if (!isPemLabelChar(input[i])) {
+                    validBegin = false;
+                    break;
+                }
+            }
+        }
+        if (!validBegin) {
+            if (!out.empty()) {
+                out.append(input, pos, (beginPos + kBeginPrefix.size()) - pos);
+            }
+            pos = beginPos + kBeginPrefix.size();
+            continue;
+        }
+        const size_t bodyStart = beginEnd + kBeginSuffix.size();
+        size_t searchEnd = bodyStart;
+        size_t matchedEnd = std::string::npos;
+        while (searchEnd < input.size()) {
+            const size_t endPos = input.find(kEndPrefix, searchEnd);
+            if (endPos == std::string::npos) {
+                break;
+            }
+            const size_t endClose = input.find(kEndSuffix, endPos + kEndPrefix.size());
+            bool validEnd = endClose != std::string::npos;
+            if (validEnd) {
+                for (size_t i = endPos + kEndPrefix.size(); i < endClose; ++i) {
+                    if (!isPemLabelChar(input[i])) {
+                        validEnd = false;
+                        break;
+                    }
+                }
+            }
+            if (validEnd) {
+                matchedEnd = endClose + kEndSuffix.size();
+                break;
+            }
+            searchEnd = endPos + kEndPrefix.size();
+        }
+        if (matchedEnd == std::string::npos) {
+            if (!out.empty()) {
+                out.append(input, pos, std::string::npos);
+            }
+            break;
+        }
+        if (out.empty()) {
+            out.reserve(input.size());
+        }
+        out.append(input, pos, beginPos - pos);
+        out.append("[redacted private key]");
+        pos = matchedEnd;
+    }
+    return out.empty() ? input : out;
+}
+
 QString redactPatterns(QString text)
 {
     if (text.isEmpty()) {
         return text;
     }
 
+    std::string utf8 = text.toStdString();
+
     // PEM private key blocks.
-    static const QRegularExpression pemPrivateKey(
-        QStringLiteral("-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"));
-    text.replace(pemPrivateKey, QStringLiteral("[redacted private key]"));
+    utf8 = redactPemPrivateKeys(std::move(utf8));
 
     // Authorization / Proxy-Authorization headers (including scheme + credentials).
-    static const QRegularExpression authHeader(
-        QStringLiteral("(?i)\\b((?:Proxy-)?Authorization)\\s*:\\s*(?:(?:Bearer|Basic|Digest|OAuth|Token)\\s+[^\\s,;\"'\\r\\n]+|[^\\r\\n,;\"']+)"));
-    text.replace(authHeader, QStringLiteral("\\1: [redacted]"));
+    static const std::regex authHeader(
+        R"(\b((?:Proxy-)?Authorization)\s*:\s*(?:(?:Bearer|Basic|Digest|OAuth|Token)\s+[^\s,;"'\r\n]+|[^\r\n,;"']+))",
+        std::regex::ECMAScript | std::regex::icase);
+    utf8 = std::regex_replace(utf8, authHeader, "$1: [redacted]");
 
     // Standalone Bearer / Basic credentials.
-    static const QRegularExpression bearerOrBasic(
-        QStringLiteral("(?i)\\b(Bearer|Basic)\\s+[A-Za-z0-9._~+/=-]{8,}"));
-    text.replace(bearerOrBasic, QStringLiteral("\\1 [redacted]"));
+    static const std::regex bearerOrBasic(
+        R"(\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,})",
+        std::regex::ECMAScript | std::regex::icase);
+    utf8 = std::regex_replace(utf8, bearerOrBasic, "$1 [redacted]");
 
     // Cookie / Set-Cookie headers.
-    static const QRegularExpression cookieHeader(
-        QStringLiteral("(?i)\\b(Set-Cookie|Cookie)\\s*:\\s*[^\\r\\n]+"));
-    text.replace(cookieHeader, QStringLiteral("\\1: [redacted]"));
+    static const std::regex cookieHeader(
+        R"(\b(Set-Cookie|Cookie)\s*:\s*[^\r\n]+)",
+        std::regex::ECMAScript | std::regex::icase);
+    utf8 = std::regex_replace(utf8, cookieHeader, "$1: [redacted]");
 
     // Common browser/service auth cookies embedded in free text.
-    static const QRegularExpression cookieAssignments(
-        QStringLiteral("(?i)\\b(__Secure-3PAPISID|__Secure-3PSID|__Secure-1PSID|SAPISID|APISID|HSID|SSID|SID|sessionid|auth_cookie|csrftoken)\\s*=\\s*[^\\s;,\"'\\r\\n]+"));
-    text.replace(cookieAssignments, QStringLiteral("\\1=[redacted]"));
+    static const std::regex cookieAssignments(
+        R"(\b(__Secure-3PAPISID|__Secure-3PSID|__Secure-1PSID|SAPISID|APISID|HSID|SSID|SID|sessionid|auth_cookie|csrftoken)\s*=\s*[^\s,;\"'\r\n]+)",
+        std::regex::ECMAScript | std::regex::icase);
+    utf8 = std::regex_replace(utf8, cookieAssignments, "$1=[redacted]");
 
     // Well-known OAuth/API token prefixes and JWTs.
-    static const QRegularExpression wellKnownTokens(
-        QStringLiteral("(?:ya29\\.[A-Za-z0-9._-]{8,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9_]{16,}|sk-(?:live_|test_|proj-)?[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{10,}\\.eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,})"));
-    text.replace(wellKnownTokens, QStringLiteral("[redacted]"));
+    static const std::regex wellKnownTokens(
+        R"((?:ya29\.[A-Za-z0-9._-]{8,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9_]{16,}|sk-(?:live_|test_|proj-)?[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}))",
+        std::regex::ECMAScript);
+    utf8 = std::regex_replace(utf8, wellKnownTokens, "[redacted]");
 
     // URL userinfo credentials (`scheme://user:pass@host`).
-    static const QRegularExpression urlUserInfo(
-        QStringLiteral("(?i)\\b((?:https?|wss?|ftp)://)[^/\\s:@]+:[^/\\s@]+@"));
-    text.replace(urlUserInfo, QStringLiteral("\\1[redacted]@"));
+    static const std::regex urlUserInfo(
+        R"(\b((?:https?|wss?|ftp)://)[^/\s:@]+:[^/\s@]+@)",
+        std::regex::ECMAScript | std::regex::icase);
+    utf8 = std::regex_replace(utf8, urlUserInfo, "$1[redacted]@");
 
     // Key/value assignments and URL query parameters carrying secrets.
-    static const QRegularExpression secretAssignments(
-        QStringLiteral("(?i)\\b(access_token|refresh_token|id_token|oauth_token|bearer_token|auth_token|session_token|token|api_key|apikey|x-api-key|x_api_key|client_secret|shared_secret|session_key|session_secret|secret_value|secret|vault_passphrase|passphrase|password|passwd|private_key|signing_key|cookie)\\s*([:=])\\s*(?:\"[^\"]*\"|'[^']*'|[^\\s&,;}\\]\\)\\r\\n]+)"));
-    text.replace(secretAssignments, QStringLiteral("\\1\\2[redacted]"));
+    static const std::regex secretAssignments(
+        R"(\b(access_token|refresh_token|id_token|oauth_token|bearer_token|auth_token|session_token|token|api_key|apikey|x-api-key|x_api_key|client_secret|shared_secret|session_key|session_secret|secret_value|secret|vault_passphrase|passphrase|password|passwd|private_key|signing_key|cookie)\s*([:=])\s*(?:"[^"]*"|'[^']*'|[^\s&,;}\]\)\r\n]+))",
+        std::regex::ECMAScript | std::regex::icase);
+    utf8 = std::regex_replace(utf8, secretAssignments, "$1$2[redacted]");
 
-    return text;
+    return QString::fromStdString(utf8);
 }
 
 } // namespace
@@ -241,9 +332,19 @@ quint64 SecretRedactor::registerProtectedValue(QByteArrayView value)
     entry.raw = value.toByteArray();
     entry.utf8 = QString::fromUtf8(entry.raw);
 
-    QByteArray percentBytes = QUrl::toPercentEncoding(entry.utf8);
-    QString encoded = QString::fromLatin1(percentBytes);
-    wipeBytes(percentBytes);
+    QByteArray utf8ForPercent = entry.utf8.toUtf8();
+    std::string percentStr = muzaiten::native::urlEncodeComponent(
+        std::string_view(utf8ForPercent.constData(), static_cast<size_t>(utf8ForPercent.size())));
+    wipeBytes(utf8ForPercent);
+    QString encoded = QString::fromLatin1(percentStr.data(), static_cast<qsizetype>(percentStr.size()));
+    if (!percentStr.empty()) {
+        volatile char *ptr = percentStr.data();
+        for (size_t i = 0; i < percentStr.size(); ++i) {
+            ptr[i] = 0;
+        }
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        percentStr.clear();
+    }
     if (encoded != entry.utf8 && encoded.size() >= kMinSecretLength) {
         entry.percentEncoded = std::move(encoded);
     } else {

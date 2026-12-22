@@ -2,8 +2,9 @@
 #include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionActivationCheck.h"
 #include "extensions/ExtensionReleaseStore.h"
-#include <QRandomGenerator>
 #include "core/StartupTiming.h"
+#include "native/Crypto.h"
+#include "native/Fs.h"
 
 #include "domain/CoreStore.h"
 #include "domain/DomainCoordinator.h"
@@ -30,26 +31,19 @@
 #include <QScopeGuard>
 
 #include <QCoreApplication>
-#include <QCryptographicHash>
-#include <QDate>
 #include <QDeadlineTimer>
-#include <QDateTime>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QPointer>
-#include <QRegularExpression>
 #include <QSet>
 #include <QThread>
 #include <QTimer>
-#include <QStringDecoder>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <mutex>
 #include <set>
 #include <limits>
@@ -199,7 +193,7 @@ public:
         bool enabled = false, fetching = false, ackWriting = false, blocked = false;
         bool backlogNotice = false, managingReports = false, reportWakeAttempted = false;
         QVector<ExtensionReportGroup> reports;
-        QUuid reportScope = QUuid::createUuid();
+        QString reportScope = QString::fromStdString(muzaiten::native::randomUuidV4());
         qint64 retryAt = 0, idleSince = 0, lastSent = 0, lastAck = 0, ackWanted = 0;
         int pendingWrites = 0, workWrites = 0;
         struct PendingReportAppend {
@@ -304,7 +298,7 @@ public:
         QVector<ExtensionCatalogue::Artwork> artwork;
         ExtensionCatalogue::Wire::Pagination pagination;
         std::optional<ExtensionCatalogue::SubjectKind> detailKind;
-        QHash<QUuid, QString> artworkMediaItems;
+        QHash<QString, QString> artworkMediaItems;
     };
     struct CatalogueRoute {
         std::optional<ExtensionCatalogue::Detail> initialDetail;
@@ -333,7 +327,7 @@ public:
     std::optional<PlaybackArtwork> playbackCover;
     ExtensionArtwork::PlaybackOffer playbackOffer;
     Async::RequestId playbackCoverRequest = 0;
-    QUuid waitingPlaybackCover;
+    QString waitingPlaybackCover;
     bool playbackCoverOfferFresh = false;
     QByteArray playbackCoverRgba;
     std::optional<QByteArray> playbackCoverSha256;
@@ -423,8 +417,8 @@ public:
         quint64 pageSerial = 0;
         quint64 detailSerial = 0;
     };
-    QHash<QUuid, std::shared_ptr<CatalogueRoute>> catalogueRoutes;
-    QHash<QUuid, ReadinessInvalidatedRoute> readinessInvalidatedRoutes;
+    QHash<QString, std::shared_ptr<CatalogueRoute>> catalogueRoutes;
+    QHash<QString, ReadinessInvalidatedRoute> readinessInvalidatedRoutes;
     QHash<Async::RequestId, ArtworkPending> artwork;
     QPointer<muzaiten::domain::DomainCoordinator> catalogueOwner;
     ExtensionQueueBridge queueBridge;
@@ -568,7 +562,7 @@ public:
     void postCatalogueFailure(QPointer<QObject> owner, Async::RequestId id, QString code, ExtensionCatalogue::Reply done);
     void abandonCatalogue(QObject *owner, const QString &code, bool cancelWire = true);
     void clearReadinessInvalidatedRoutes(const QString &extensionId);
-    bool sameCatalogueActionContext(const QUuid &routeId, const ExtensionCatalogue::Session &session,
+    bool sameCatalogueActionContext(const QString &routeId, const ExtensionCatalogue::Session &session,
                                     quint64 serial, bool detail) const;
     void invalidateCatalogue(const Entry &entry, const QString &code, bool cancelWire = true,
                              bool preserveReadinessContext = false);
@@ -577,16 +571,16 @@ public:
     void deliverCatalogue(QObject *owner, quint64 generation, Async::RequestId request);
     Async::RequestId requestCatalogue(QObject &owner, const QString &id, const ExtensionConnectionRef &connection,
                                       ExtensionCatalogue::Query query, ExtensionCatalogue::Reply done);
-    void closeCatalogueRoute(const QUuid &key);
-    void failCatalogueRoute(const QUuid &key, quint64 serial, const QString &code);
+    void closeCatalogueRoute(const QString &key);
+    void failCatalogueRoute(const QString &key, quint64 serial, const QString &code);
     static std::optional<QString> catalogueReadiness(const Entry &entry);
-    void advanceCatalogueRoute(const QUuid &key);
-    void openCatalogueRoute(const QUuid &key, quint64 serial, QString extension, QString destination,
+    void advanceCatalogueRoute(const QString &key);
+    void openCatalogueRoute(const QString &key, quint64 serial, QString extension, QString destination,
                             std::optional<ExtensionCatalogue::Session> session = {},
                             std::optional<ExtensionCatalogue::Detail> detail = {});
-    void queryCatalogueRoute(const QUuid &key, quint64 serial, ExtensionCatalogue::Query query,
+    void queryCatalogueRoute(const QString &key, quint64 serial, ExtensionCatalogue::Query query,
                              const QString &accountPin);
-    void sendCatalogueRoute(const QUuid &key, CatalogueRoute &route, quint64 serial, ExtensionCatalogue::Query query);
+    void sendCatalogueRoute(const QString &key, CatalogueRoute &route, quint64 serial, ExtensionCatalogue::Query query);
     void closeCatalogueDetail(CatalogueRoute &route);
     std::expected<const ExtensionCatalogue::Item *, ExtensionCatalogue::ObservationError>
     selectedCatalogueItem(const CatalogueRoute &route, const ExtensionCatalogue::ObservationSelection &selection);
@@ -601,8 +595,8 @@ public:
     void deliverPlaybackThumbWaiters(const PlaybackArtwork &cover);
     void failPlaybackThumbWaiters(const QString &code);
     void refreshPlaybackArtwork();
-    bool ownsPlaybackArtwork(QUuid handle);
-    void requestPlaybackArtwork(QUuid handle, std::optional<ExtensionArtwork::CachedRendition> cached);
+    bool ownsPlaybackArtwork(const QString &handle);
+    void requestPlaybackArtwork(const QString &handle, std::optional<ExtensionArtwork::CachedRendition> cached);
     static void postArtworkFailure(ExtensionHost *host, QPointer<QObject> owner, Async::RequestId request,
                                    QString code, ExtensionArtwork::Reply done);
     void abandonArtwork(Async::RequestId request, const QString &code, bool cancelWire = true);

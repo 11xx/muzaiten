@@ -2,10 +2,7 @@
 
 #include "core/FileRatingObservation.h"
 #include "core/GenreTags.h"
-
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
+#include "native/Json.h"
 
 #include <zstd.h>
 
@@ -28,60 +25,73 @@ constexpr auto kCodecKey = "codec";
 
 QByteArray toJson(const MetadataBlob::FullMetadata &metadata)
 {
-    QJsonObject tags;
+    using muzaiten::native::Json;
+
+    Json tags = Json::object();
     for (auto it = metadata.tags.constBegin(); it != metadata.tags.constEnd(); ++it) {
-        QJsonArray values;
+        Json values = Json::array();
         for (const QString &value : it.value()) {
-            values.append(value);
+            values.push_back(value.toStdString());
         }
-        tags.insert(it.key(), values);
+        tags[it.key().toStdString()] = std::move(values);
     }
 
-    QJsonObject tech;
-    tech.insert(QString::fromLatin1(kBitrateKey), metadata.bitrateKbps);
-    tech.insert(QString::fromLatin1(kSampleRateKey), metadata.sampleRateHz);
-    tech.insert(QString::fromLatin1(kChannelsKey), metadata.channels);
-    tech.insert(QString::fromLatin1(kBitDepthKey), metadata.bitDepth);
-    tech.insert(QString::fromLatin1(kCodecKey), metadata.codec);
+    Json tech = Json::object();
+    tech[kBitrateKey] = metadata.bitrateKbps;
+    tech[kSampleRateKey] = metadata.sampleRateHz;
+    tech[kChannelsKey] = metadata.channels;
+    tech[kBitDepthKey] = metadata.bitDepth;
+    tech[kCodecKey] = metadata.codec.toStdString();
 
-    QJsonObject root;
-    root.insert(QString::fromLatin1(kTagsKey), tags);
-    root.insert(QString::fromLatin1(kTechKey), tech);
+    Json root = Json::object();
+    root[kTagsKey] = std::move(tags);
+    root[kTechKey] = std::move(tech);
     if (metadata.rawRatingFields)
-        root.insert(QString::fromLatin1(kRawRatingsKey), true);
+        root[kRawRatingsKey] = true;
     if (metadata.ratingStream) {
-        root.insert(QStringLiteral("ratingStream"), static_cast<qint64>(*metadata.ratingStream));
-        root.insert(QStringLiteral("ratingWholeStreamFile"), metadata.ratingWholeStreamFile);
+        root["ratingStream"] = static_cast<int64_t>(*metadata.ratingStream);
+        root["ratingWholeStreamFile"] = metadata.ratingWholeStreamFile;
     }
-    return QJsonDocument(root).toJson(QJsonDocument::Compact);
+    const std::string dumped = muzaiten::native::dumpJson(root);
+    return QByteArray(dumped.data(), static_cast<qsizetype>(dumped.size()));
 }
 
-MetadataBlob::FullMetadata fromJson(const QJsonObject &root)
+MetadataBlob::FullMetadata fromJson(const muzaiten::native::Json &root)
 {
     MetadataBlob::FullMetadata metadata;
-
-    const QJsonObject tags = root.value(QString::fromLatin1(kTagsKey)).toObject();
-    for (auto it = tags.constBegin(); it != tags.constEnd(); ++it) {
-        QStringList values;
-        const QJsonArray array = it.value().toArray();
-        values.reserve(array.size());
-        for (const QJsonValue &value : array) {
-            values.append(value.toString());
-        }
-        metadata.tags.insert(it.key(), values);
+    if (!root.is_object()) {
+        return metadata;
     }
 
-    const QJsonObject tech = root.value(QString::fromLatin1(kTechKey)).toObject();
-    metadata.bitrateKbps = tech.value(QString::fromLatin1(kBitrateKey)).toInt();
-    metadata.sampleRateHz = tech.value(QString::fromLatin1(kSampleRateKey)).toInt();
-    metadata.channels = tech.value(QString::fromLatin1(kChannelsKey)).toInt();
-    metadata.bitDepth = tech.value(QString::fromLatin1(kBitDepthKey)).toInt();
-    metadata.codec = tech.value(QString::fromLatin1(kCodecKey)).toString();
-    metadata.rawRatingFields = root.value(QString::fromLatin1(kRawRatingsKey)).toBool();
-    const auto stream = root.value(QStringLiteral("ratingStream")).toInteger(-1);
-    if (stream >= 0 && stream <= std::numeric_limits<quint32>::max()) {
+    if (const auto *tags = muzaiten::native::getObject(root, kTagsKey)) {
+        for (auto it = tags->begin(); it != tags->end(); ++it) {
+            QStringList values;
+            if (it.value().is_array()) {
+                values.reserve(static_cast<qsizetype>(it.value().size()));
+                for (const auto &value : it.value()) {
+                    if (value.is_string()) {
+                        values.append(QString::fromStdString(value.get<std::string>()));
+                    } else {
+                        values.append(QString{});
+                    }
+                }
+            }
+            metadata.tags.insert(QString::fromStdString(it.key()), std::move(values));
+        }
+    }
+
+    if (const auto *tech = muzaiten::native::getObject(root, kTechKey)) {
+        metadata.bitrateKbps = static_cast<int>(muzaiten::native::getInt64(*tech, kBitrateKey, 0));
+        metadata.sampleRateHz = static_cast<int>(muzaiten::native::getInt64(*tech, kSampleRateKey, 0));
+        metadata.channels = static_cast<int>(muzaiten::native::getInt64(*tech, kChannelsKey, 0));
+        metadata.bitDepth = static_cast<int>(muzaiten::native::getInt64(*tech, kBitDepthKey, 0));
+        metadata.codec = QString::fromStdString(muzaiten::native::getString(*tech, kCodecKey));
+    }
+    metadata.rawRatingFields = muzaiten::native::getBool(root, kRawRatingsKey, false);
+    const int64_t stream = muzaiten::native::getInt64(root, "ratingStream", -1);
+    if (stream >= 0 && stream <= static_cast<int64_t>(std::numeric_limits<quint32>::max())) {
         metadata.ratingStream = static_cast<quint32>(stream);
-        metadata.ratingWholeStreamFile = root.value(QStringLiteral("ratingWholeStreamFile")).toBool();
+        metadata.ratingWholeStreamFile = muzaiten::native::getBool(root, "ratingWholeStreamFile", false);
     }
     return metadata;
 }
@@ -178,7 +188,13 @@ FullMetadata decode(const QByteArray &blob, qint64 rawSize)
 {
     constexpr qint64 maxDecodedBytes = 64 * 1024 * 1024;
     const auto json = decompress(blob, rawSize, maxDecodedBytes);
-    return json ? fromJson(QJsonDocument::fromJson(*json).object()) : FullMetadata{};
+    if (!json) {
+        return FullMetadata{};
+    }
+    const auto parsed = muzaiten::native::parseJson(
+        std::string_view(json->constData(), static_cast<size_t>(json->size())),
+        static_cast<size_t>(maxDecodedBytes));
+    return (parsed && parsed->is_object()) ? fromJson(*parsed) : FullMetadata{};
 }
 
 std::expected<FullMetadata, DecodeError> decodeChecked(const QByteArray &blob, qint64 rawSize,
@@ -197,25 +213,31 @@ std::expected<FullMetadata, DecodeError> decodeChecked(const QByteArray &blob, q
     if (rawSize > 0 && rawSize != json->size())
         return std::unexpected(DecodeError::InvalidArchive);
 
-    const QJsonObject root = QJsonDocument::fromJson(*json).object();
-    const auto rawTags = root.value(QString::fromLatin1(kTagsKey));
-    const auto tags = rawTags.toObject();
-    const auto rawRatings = root.value(QString::fromLatin1(kRawRatingsKey));
-    if (!rawTags.isObject() || (!rawRatings.isUndefined() && !rawRatings.isBool()))
+    const auto parsed = muzaiten::native::parseJson(
+        std::string_view(json->constData(), static_cast<size_t>(json->size())),
+        static_cast<size_t>(maxDecodedBytes));
+    if (!parsed || !parsed->is_object())
         return std::unexpected(DecodeError::InvalidArchive);
-    const auto stream = root.value(QStringLiteral("ratingStream"));
-    const auto whole = root.value(QStringLiteral("ratingWholeStreamFile"));
-    if (!stream.isUndefined() || !whole.isUndefined()) {
-        const auto serial = stream.toInteger(-1);
-        if (!rawRatings.toBool() || serial < 0 || serial > std::numeric_limits<quint32>::max() || !whole.isBool())
+    const auto &root = *parsed;
+    const auto *tags = muzaiten::native::getObject(root, kTagsKey);
+    const auto *rawRatings = muzaiten::native::findField(root, kRawRatingsKey);
+    if (!tags || (rawRatings != nullptr && !rawRatings->is_boolean()))
+        return std::unexpected(DecodeError::InvalidArchive);
+    const auto *stream = muzaiten::native::findField(root, "ratingStream");
+    const auto *whole = muzaiten::native::findField(root, "ratingWholeStreamFile");
+    if (stream != nullptr || whole != nullptr) {
+        const auto serial = stream != nullptr ? muzaiten::native::getInt64(*stream) : std::nullopt;
+        const bool hasRawRatings = rawRatings != nullptr && rawRatings->is_boolean() && rawRatings->get<bool>();
+        if (!hasRawRatings || !serial.has_value() || *serial < 0
+            || *serial > static_cast<int64_t>(std::numeric_limits<quint32>::max())
+            || whole == nullptr || !whole->is_boolean())
             return std::unexpected(DecodeError::InvalidArchive);
     }
-    for (auto it = tags.constBegin(); it != tags.constEnd(); ++it) {
-        const auto values = it.value().toArray();
-        if (it.key().isEmpty() || !it.value().isArray())
+    for (auto it = tags->begin(); it != tags->end(); ++it) {
+        if (it.key().empty() || !it.value().is_array())
             return std::unexpected(DecodeError::InvalidArchive);
-        for (const auto value : values)
-            if (!value.isString())
+        for (const auto &value : it.value())
+            if (!value.is_string())
                 return std::unexpected(DecodeError::InvalidArchive);
     }
     return fromJson(root);

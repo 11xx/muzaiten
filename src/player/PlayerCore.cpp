@@ -6,14 +6,12 @@
 #include "core/MediaRef.h"
 #include "player/PlaybackSessionTracker.h"
 #include "musicdata/TypeId.h"
+#include "native/Crypto.h"
 
-#include <QCryptographicHash>
-#include <QDateTime>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QPointer>
-#include <QRandomGenerator>
 #include <QScopeGuard>
 #include <QSet>
 #include <QUrl>
@@ -52,8 +50,12 @@ void recordAcceptedHandle(const PlayableSource &source)
 {
     if (!source.timingAttempt) return;
     if (source.lease.valid() && source.deliveryKind == QStringLiteral("loopback-gateway")) {
-        const auto digest = QCryptographicHash::hash(source.lease.leaseId.toUtf8(), QCryptographicHash::Sha256);
-        PlaybackTiming::record(source.timingAttempt, PlaybackTiming::attemptToken(source.timingAttempt) + "/lease-" + digest.toHex().left(16),
+        const QByteArray utf8 = source.lease.leaseId.toUtf8();
+        const std::string hex = muzaiten::native::sha256Hex(
+            std::string_view(utf8.constData(), static_cast<size_t>(utf8.size())));
+        PlaybackTiming::record(source.timingAttempt,
+                               PlaybackTiming::attemptToken(source.timingAttempt) + "/lease-"
+                                   + QByteArray(hex.data(), 16),
                                "lease-link", true);
     }
     PlaybackTiming::mark(source.timingAttempt, "handle-accepted");
@@ -135,7 +137,9 @@ bool PlayerCore::sourceMatchesOccurrence(const PlayableSource &source, const Tra
 
 qint64 PlayerCore::nowMs() const
 {
-    return m_clock ? m_clock() : QDateTime::currentMSecsSinceEpoch();
+    if (m_clock) return m_clock();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
 qint64 PlayerCore::monotonicNowMs() const
@@ -6307,7 +6311,8 @@ PlayerCore::AutoNext PlayerCore::decideAutoNext(ShufflePull pull)
     // the whole library instead of advancing within the queue.
     if (pull != ShufflePull::Skip && m_shuffleMode == ShuffleMode::Library && m_randomTracks
         && m_libraryShufflePercent > 0) {
-        if (pull == ShufflePull::ForcePull || m_random.bounded(100) < m_libraryShufflePercent) {
+        if (pull == ShufflePull::ForcePull
+            || std::uniform_int_distribution<int>(0, 99)(m_random) < m_libraryShufflePercent) {
             QSet<QString> exclude = m_transientExcludePaths;
             exclude.reserve(m_queue.size() + m_transientExcludePaths.size());
             for (const Track &track : m_queue) {
@@ -6324,7 +6329,8 @@ PlayerCore::AutoNext PlayerCore::decideAutoNext(ShufflePull pull)
     // handled above by m_radioActive and always takes precedence.
     if (pull != ShufflePull::Skip && m_shuffleMode == ShuffleMode::Radio && m_radioTracks
         && m_radioShufflePercent > 0) {
-        if (pull == ShufflePull::ForcePull || m_random.bounded(100) < m_radioShufflePercent) {
+        if (pull == ShufflePull::ForcePull
+            || std::uniform_int_distribution<int>(0, 99)(m_random) < m_radioShufflePercent) {
             QSet<QString> exclude = m_transientExcludePaths;
             exclude.reserve(m_queue.size() + m_transientExcludePaths.size());
             for (const Track &track : m_queue) {
@@ -6408,7 +6414,8 @@ int PlayerCore::pickShuffleIndex()
             }
         }
     }
-    return candidates.at(m_random.bounded(static_cast<int>(candidates.size())));
+    const int pick = std::uniform_int_distribution<int>(0, static_cast<int>(candidates.size()) - 1)(m_random);
+    return candidates.at(pick);
 }
 
 void PlayerCore::commitInjectedLocalTrack(const Track &track, const QString &playbackPath,

@@ -3,17 +3,17 @@
 #include "scrobble/BackfillParse.h"
 
 #include "core/FoldKey.h"
+#include "native/Fs.h"
 
-#include <QDateTime>
 #include <QLoggingCategory>
 #include <QMetaObject>
 #include <QSet>
 #include <QTimer>
-#include <QUrl>
-#include <QUrlQuery>
 
 #include <algorithm>
 #include <chrono>
+#include <string>
+#include <string_view>
 
 Q_LOGGING_CATEGORY(scrobbleBackfillLog, "muzaiten.backfill")
 
@@ -25,6 +25,20 @@ constexpr int kTopTracksPerPage = 1000;
 constexpr int kMinRequestGapMs = 1100;
 constexpr int kMaxPageRetries = 3;
 const QString listenBrainzAccountKey = QStringLiteral("backfill.listenbrainz.account");
+
+qint64 currentWallSecs() noexcept
+{
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+std::string encodeQueryParam(const QString &value)
+{
+    const QByteArray utf8 = value.toUtf8();
+    return muzaiten::native::urlEncodeComponent(
+        std::string_view(utf8.constData(), static_cast<size_t>(utf8.size())));
+}
 
 } // namespace
 
@@ -287,7 +301,7 @@ void ScrobbleBackfill::validateListenBrainzToken()
 {
     muzaiten::native::HttpRequest request;
     request.method = "GET";
-    request.url = QUrl(m_listenBrainzEndpoint + QStringLiteral("/validate-token")).toEncoded().toStdString();
+    request.url = (m_listenBrainzEndpoint + QStringLiteral("/validate-token")).toStdString();
     request.timeout = std::chrono::milliseconds(30000);
     request.redirectPolicy = muzaiten::native::RedirectPolicy::SameOrigin;
     request.headers.push_back({"Accept", "application/json"});
@@ -337,9 +351,7 @@ void ScrobbleBackfill::requestListenBrainzListenCount()
 {
     muzaiten::native::HttpRequest request;
     request.method = "GET";
-    request.url = QUrl((m_listenBrainzEndpoint + QStringLiteral("/user/%1/listen-count"))
-                           .arg(QString::fromLatin1(QUrl::toPercentEncoding(m_username))))
-                      .toEncoded().toStdString();
+    request.url = m_listenBrainzEndpoint.toStdString() + "/user/" + encodeQueryParam(m_username) + "/listen-count";
     request.timeout = std::chrono::milliseconds(30000);
     request.redirectPolicy = muzaiten::native::RedirectPolicy::SameOrigin;
     request.headers.push_back({"Accept", "application/json"});
@@ -376,17 +388,16 @@ void ScrobbleBackfill::requestListenBrainzPage()
         finishFailed(QStringLiteral("aborted"));
         return;
     }
-    QUrl url((m_listenBrainzEndpoint + QStringLiteral("/user/%1/listens")).arg(QString::fromLatin1(QUrl::toPercentEncoding(m_username))));
-    QUrlQuery query;
-    query.addQueryItem(QStringLiteral("count"), QString::number(kListensPerPage));
+    std::string url = m_listenBrainzEndpoint.toStdString()
+        + "/user/" + encodeQueryParam(m_username)
+        + "/listens?count=" + std::to_string(kListensPerPage);
     if (m_lbCursor > 0) {
-        query.addQueryItem(QStringLiteral("max_ts"), QString::number(m_lbCursor));
+        url += "&max_ts=" + std::to_string(m_lbCursor);
     }
-    url.setQuery(query);
 
     muzaiten::native::HttpRequest request;
     request.method = "GET";
-    request.url = url.toEncoded().toStdString();
+    request.url = std::move(url);
     // Deep max_ts pagination is slow on ListenBrainz's side for old history;
     // a 30 s ceiling produced spurious timeouts partway through large imports.
     request.timeout = std::chrono::milliseconds(60000);
@@ -537,7 +548,7 @@ void ScrobbleBackfill::finishListenBrainzPage(int processed, int insertedThisPag
 
 void ScrobbleBackfill::finishListenBrainzImport(bool reachedKnownHistory)
 {
-    if (!setMetaValue(CompletedMetaKey, QString::number(QDateTime::currentSecsSinceEpoch()))
+    if (!setMetaValue(CompletedMetaKey, QString::number(currentWallSecs()))
         || !setMetaValue(OldestTsMetaKey, {})) {
         finishFailed(m_delivery ? m_delivery->lastError() : m_history->lastError());
         return;
@@ -579,20 +590,19 @@ void ScrobbleBackfill::startLastFmCountSync(const QString &apiKey, const QString
 
 void ScrobbleBackfill::requestLastFmPage()
 {
-    QUrl url(m_lastFmEndpoint);
-    QUrlQuery query;
-    query.addQueryItem(QStringLiteral("method"), QStringLiteral("user.gettoptracks"));
-    query.addQueryItem(QStringLiteral("user"), m_username);
-    query.addQueryItem(QStringLiteral("api_key"), m_apiKey);
-    query.addQueryItem(QStringLiteral("period"), QStringLiteral("overall"));
-    query.addQueryItem(QStringLiteral("limit"), QString::number(kTopTracksPerPage));
-    query.addQueryItem(QStringLiteral("page"), QString::number(m_lfPage));
-    query.addQueryItem(QStringLiteral("format"), QStringLiteral("json"));
-    url.setQuery(query);
+    std::string url = m_lastFmEndpoint.toStdString();
+    url += (url.find('?') == std::string::npos) ? '?' : '&';
+    url += "method=user.gettoptracks"
+           "&user=" + encodeQueryParam(m_username)
+         + "&api_key=" + encodeQueryParam(m_apiKey)
+         + "&period=overall"
+         + "&limit=" + std::to_string(kTopTracksPerPage)
+         + "&page=" + std::to_string(m_lfPage)
+         + "&format=json";
 
     muzaiten::native::HttpRequest request;
     request.method = "GET";
-    request.url = url.toEncoded().toStdString();
+    request.url = std::move(url);
     request.timeout = std::chrono::milliseconds(30000);
     request.redirectPolicy = muzaiten::native::RedirectPolicy::SameOrigin;
     request.headers.push_back({"Accept", "application/json"});
@@ -650,7 +660,7 @@ void ScrobbleBackfill::handleLastFmPage(const muzaiten::native::HttpResponse &re
     m_pageRetries = 0;
     m_lfTotalPages = std::max(m_lfTotalPages, page.totalPages);
 
-    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    const qint64 now = currentWallSecs();
     QList<ListenHistoryStore::PlaycountBaseline> rows;
     for (const BackfillParse::LastFmTrack &track : page.tracks) {
         ListenHistoryStore::PlaycountBaseline baseline;

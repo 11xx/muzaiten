@@ -190,14 +190,14 @@ public:
     // already-started fetch. Returns true if found and canceled before starting.
     bool cancelQueuedTrackArtworkBytes(Async::RequestId requestId);
     void closeCatalogue(QObject &owner);
-    void openCatalogueRoute(QUuid route, quint64 serial, QString extension, QString destination);
-    void openCatalogueDetailRoute(QUuid route, quint64 serial, const ExtensionCatalogue::Session &session,
+    void openCatalogueRoute(QString route, quint64 serial, QString extension, QString destination);
+    void openCatalogueDetailRoute(QString route, quint64 serial, const ExtensionCatalogue::Session &session,
                                   QString destination, ExtensionCatalogue::Detail detail);
     std::optional<ExtensionCatalogue::Session> readyTrackSession(const Track &track, const QString &capability) const;
     bool canStartTrackRadio(const Track &track) const;
     QString declaredEntityDestination(const ExtensionCatalogue::Session &session,
                                       const ExtensionCatalogue::Detail &detail) const;
-    void queryCatalogueRoute(QUuid route, quint64 serial, ExtensionCatalogue::Query query,
+    void queryCatalogueRoute(QString route, quint64 serial, ExtensionCatalogue::Query query,
                              const QString &accountPin = {});
     [[nodiscard]] ExtensionCatalogue::PrepareObservation
     prepareCatalogueObservation(const ExtensionCatalogue::ObservationSelection &selection);
@@ -206,17 +206,17 @@ public:
     void admitCatalogue(ExtensionCatalogue::AdmissionRequest request, ExtensionCatalogue::AdmissionReply reply);
     void requestCatalogueArtwork(ExtensionArtwork::RouteRequest request);
     ExtensionArtwork::PlaybackOffer playbackArtwork() const;
-    void requestPlaybackArtwork(QUuid handle, std::optional<ExtensionArtwork::CachedRendition> cached);
+    void requestPlaybackArtwork(QString handle, std::optional<ExtensionArtwork::CachedRendition> cached);
     std::optional<ExtensionCatalogue::CheckedAction> checkedCatalogueAction(const ExtensionCatalogue::ActionSelection &selection);
     void invokeCatalogueAction(ExtensionCatalogue::ActionSelection selection, QJsonObject input,
                                ExtensionCatalogue::ActionReply reply);
     std::optional<QVector<ExtensionCatalogue::Item>> resolveDirectCatalogueItems(const ExtensionCatalogue::DirectActionSelection &selection);
     void invokeDirectCatalogueAction(ExtensionCatalogue::DirectActionSelection selection,
                                      ExtensionCatalogue::ActionReply reply);
-    void closeCatalogueDetail(QUuid route);
-    void closeCatalogueRoute(QUuid route);
-    bool hasCatalogueRoute(QUuid route) const;
-    ExtensionCatalogue::Cursor forkCatalogueCursor(QObject &newOwner, QUuid fromRoute, bool detail,
+    void closeCatalogueDetail(QString route);
+    void closeCatalogueRoute(QString route);
+    bool hasCatalogueRoute(QString route) const;
+    ExtensionCatalogue::Cursor forkCatalogueCursor(QObject &newOwner, QString fromRoute, bool detail,
                                                    ExtensionCatalogue::Cursor cursor);
     ExtensionCatalogue::Cursor seedDetailContinuationCursor(QObject &newOwner,
                                                             const ExtensionCatalogue::Session &session,

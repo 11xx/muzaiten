@@ -1,6 +1,5 @@
 #include "extensions/ExtensionSecretVault.h"
 
-#include <QFile>
 #include <QMutex>
 #include <QScopeGuard>
 #include <QtEndian>
@@ -154,7 +153,7 @@ public:
         if (!parent) return ioError(errno);
         for (const auto &part : path.split(u'/', Qt::SkipEmptyParts)) {
             if (part == u"." || part == u".." || part.contains(QChar::Null)) return Result::Damaged;
-            const int next = openat(parent.get(), QFile::encodeName(part).constData(), flags);
+            const int next = openat(parent.get(), part.toUtf8().constData(), flags);
             if (next < 0) return errno == ENOENT && !create ? Result::Missing : ioError(errno);
             parent.reset(next);
         }

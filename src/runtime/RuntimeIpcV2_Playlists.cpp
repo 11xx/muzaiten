@@ -2279,8 +2279,8 @@ QJsonObject RuntimeIpcV2::handleObservedPlaylists(const QJsonObject &args, const
         }
     } else if (action == "save"_L1) {
         const QString routeIdStr = args.value("route_id"_L1).toString().trimmed();
-        const QUuid routeId = QUuid::fromString(routeIdStr);
-        if (routeIdStr.isEmpty() || routeId.isNull())
+        const QString routeId = muzaiten::runtime_ipc_detail::parseCanonicalUuid(routeIdStr);
+        if (routeIdStr.isEmpty() || routeId.isEmpty())
             return makeError(u"observed-playlists save requires \"route_id\""_s, u"invalid-request"_s);
         const auto routeIt = m_catalogueRoutes.find(routeId);
         if (routeIt == m_catalogueRoutes.end())
@@ -2760,8 +2760,8 @@ bool RuntimeIpcV2::parsePlaylistAddInputs(const QJsonObject &args, QVector<Playl
                 ? catObj.value(u"serial"_s).toInteger(0)
                 : catObj.value(u"catalogue_serial"_s).toInteger(0);
             if (!routeText.isEmpty() && serialVal > 0) {
-                const QUuid parsedRoute = QUuid::fromString(routeText);
-                if (!parsedRoute.isNull()) {
+                const QString parsedRoute = muzaiten::runtime_ipc_detail::parseCanonicalUuid(routeText);
+                if (!parsedRoute.isEmpty()) {
                     entry.catalogueRouteId = parsedRoute;
                     entry.catalogueSerial = static_cast<quint64>(serialVal);
                     entry.hasCatalogueCoords = true;
@@ -3122,7 +3122,8 @@ void RuntimeIpcV2::resolveCorePlaylistInputs(
                 (*stepCat)();
                 return;
             }
-            ExtensionCatalogue::AdmissionRequest req{*entry.catalogueSelection, QUuid::createUuid()};
+            ExtensionCatalogue::AdmissionRequest req{
+                *entry.catalogueSelection, QUuid::createUuid().toString(QUuid::WithoutBraces)};
             m_core.m_extensions->admitCatalogue(
                 std::move(req),
                 [this, state, extEntries, entryIdx, stepCat](ExtensionCatalogue::AdmissionResult outcome) mutable {

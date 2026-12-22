@@ -141,6 +141,11 @@ void wipeQString(QString &text);
 QString vaultBackendRpcName(ExtensionSecretBackend backend);
 std::optional<ExtensionSecretBackend> parseVaultBackend(const QString &name);
 QJsonObject trackSessionJson(const ExtensionCatalogue::Session &session);
-QJsonObject catalogueResultToJson(const QUuid &routeId, quint64 serial, const ExtensionCatalogue::Result &res);
+QJsonObject catalogueResultToJson(const QString &routeId, quint64 serial, const ExtensionCatalogue::Result &res);
+inline QString parseCanonicalUuid(const QString &raw)
+{
+    const QUuid parsed = QUuid::fromString(raw);
+    return parsed.isNull() ? QString{} : parsed.toString(QUuid::WithoutBraces);
+}
 
 } // namespace muzaiten::runtime_ipc_detail

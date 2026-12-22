@@ -156,9 +156,7 @@ QJsonObject catalogueItemToJson(const ExtensionCatalogue::Item &item)
     if (item.artwork) {
         QJsonObject art{
             {QStringLiteral("ref"), item.artwork->ref},
-            {QStringLiteral("handle"), item.artwork->handle.isNull()
-                ? QString{}
-                : item.artwork->handle.toString(QUuid::WithoutBraces)},
+            {QStringLiteral("handle"), item.artwork->handle},
         };
         if (item.artwork->sha256) art.insert(QStringLiteral("sha256"), QString::fromLatin1(item.artwork->sha256->toHex()));
         if (item.artwork->width) art.insert(QStringLiteral("width"), *item.artwork->width);
@@ -261,7 +259,7 @@ QJsonObject componentToJson(const ExtensionCatalogue::Component &c)
 
 namespace muzaiten::runtime_ipc_detail {
 
-QJsonObject catalogueResultToJson(const QUuid &routeId, quint64 serial, const ExtensionCatalogue::Result &res)
+QJsonObject catalogueResultToJson(const QString &routeId, quint64 serial, const ExtensionCatalogue::Result &res)
 {
     QString modeName = QStringLiteral("flat");
     switch (res.presentation.mode) {
@@ -273,7 +271,7 @@ QJsonObject catalogueResultToJson(const QUuid &routeId, quint64 serial, const Ex
     for (const auto &c : res.presentation.components) comps.append(componentToJson(c));
 
     QJsonObject out{
-        {QStringLiteral("route_id"), routeId.toString(QUuid::WithoutBraces)},
+        {QStringLiteral("route_id"), routeId},
         {QStringLiteral("serial"), static_cast<qint64>(serial)},
         {QStringLiteral("collection_kind"), res.collectionKind},
         {QStringLiteral("ordering"), res.ordering},
@@ -294,9 +292,8 @@ QJsonObject catalogueResultToJson(const QUuid &routeId, quint64 serial, const Ex
         QJsonArray items;
         for (const auto &it : page->items) items.append(catalogueItemToJson(it));
         out.insert(QStringLiteral("items"), items);
-        out.insert(QStringLiteral("next_cursor"),
-                   page->next.isNull() ? QString{} : page->next.toString(QUuid::WithoutBraces));
-        out.insert(QStringLiteral("has_more"), !page->next.isNull());
+        out.insert(QStringLiteral("next_cursor"), page->next);
+        out.insert(QStringLiteral("has_more"), !page->next.isEmpty());
         if (page->totalCount) out.insert(QStringLiteral("total_count"), *page->totalCount);
         else out.insert(QStringLiteral("total_count"), QJsonValue::Null);
     } else if (const auto *rootItem = std::get_if<ExtensionCatalogue::Item>(&res.content)) {
@@ -305,9 +302,8 @@ QJsonObject catalogueResultToJson(const QUuid &routeId, quint64 serial, const Ex
         QJsonArray items;
         for (const auto &it : res.detailItems) items.append(catalogueItemToJson(it));
         out.insert(QStringLiteral("items"), items);
-        out.insert(QStringLiteral("next_cursor"),
-                   res.detailNext.isNull() ? QString{} : res.detailNext.toString(QUuid::WithoutBraces));
-        out.insert(QStringLiteral("has_more"), !res.detailNext.isNull());
+        out.insert(QStringLiteral("next_cursor"), res.detailNext);
+        out.insert(QStringLiteral("has_more"), !res.detailNext.isEmpty());
         if (res.detailTotalCount) out.insert(QStringLiteral("total_count"), *res.detailTotalCount);
         else out.insert(QStringLiteral("total_count"), QJsonValue::Null);
         out.insert(QStringLiteral("detail_dynamic"), res.detailDynamic);
@@ -696,7 +692,7 @@ std::optional<Track> RuntimeIpcV2::findCachedExtensionTrack(const QString &uri, 
     return std::move(matches.front());
 }
 
-QJsonObject RuntimeIpcV2::serializeCatalogueResult(const QUuid &routeId, quint64 serial,
+QJsonObject RuntimeIpcV2::serializeCatalogueResult(const QString &routeId, quint64 serial,
                                                    const ExtensionCatalogue::Result &res) const
 {
     QJsonObject out = catalogueResultToJson(routeId, serial, res);
@@ -876,9 +872,10 @@ QJsonObject RuntimeIpcV2::observeCatalogueResult(const QJsonObject &result, QStr
     if (result.value(QStringLiteral("item")).toObject().value(QStringLiteral("kind")) != QLatin1String("playlist"))
         return {};
     QString error;
-    auto route = m_catalogueRoutes.find(QUuid::fromString(result.value(QStringLiteral("route_id")).toString()));
+    auto route = m_catalogueRoutes.find(muzaiten::runtime_ipc_detail::parseCanonicalUuid(
+        result.value(QStringLiteral("route_id")).toString()));
     if (route == m_catalogueRoutes.end()) return {};
-    const auto previous = route->detailQuery.cursor.isNull() ? QString{} : route->observedRevision;
+    const auto previous = route->detailQuery.cursor.isEmpty() ? QString{} : route->observedRevision;
     auto observation = result;
     if (!ObservedPlayback::bindObservation(observation, *m_core.serviceRouting())) {
         route->observedRevision.clear();
@@ -913,13 +910,13 @@ QJsonObject RuntimeIpcV2::observeCatalogueResult(const QJsonObject &result, QStr
 void RuntimeIpcV2::closeAllCatalogueRoutes()
 {
     const auto routes = m_catalogueRoutes.keys();
-    for (const QUuid &routeId : routes) {
+    for (const QString &routeId : routes) {
         failCatalogueArtworkForRoute(routeId);
     }
     m_catalogueRoutes.clear();
     m_closedCatalogueErrors.clear();
     if (m_core.m_extensions != nullptr) {
-        for (const QUuid &routeId : routes) {
+        for (const QString &routeId : routes) {
             m_core.m_extensions->closeCatalogueRoute(routeId);
         }
     }
@@ -937,11 +934,11 @@ void RuntimeIpcV2::pruneClosedCatalogueErrors(qint64 nowMs)
     }
 }
 
-QJsonObject RuntimeIpcV2::closedCatalogueRouteError(const QUuid &routeId)
+QJsonObject RuntimeIpcV2::closedCatalogueRouteError(const QString &routeId)
 {
     const qint64 nowMs = closedCatalogueNowMs();
     pruneClosedCatalogueErrors(nowMs);
-    if (!routeId.isNull()) {
+    if (!routeId.isEmpty()) {
         if (const auto errIt = m_closedCatalogueErrors.constFind(routeId);
             errIt != m_closedCatalogueErrors.cend()) {
             const Async::Error &err = errIt.value().error;
@@ -1016,7 +1013,7 @@ void RuntimeIpcV2::onCatalogueUpdated(const ExtensionCatalogue::Update &update)
             remembered.code = code;
             m_closedCatalogueErrors.insert(update.route, {std::move(remembered), nowMs});
             publishDomainEvent(QStringLiteral("extensions"), {QStringLiteral("catalogue_route_closed")},
-                               {{QStringLiteral("route_id"), update.route.toString(QUuid::WithoutBraces)},
+                               {{QStringLiteral("route_id"), update.route},
                                 {QStringLiteral("extension_id"), routeExtensionId},
                                 {QStringLiteral("code"), code},
                                 {QStringLiteral("message"), message}});
@@ -1116,7 +1113,7 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueOpen(const QJsonObject &args)
     if (clientRoutes >= kMaxCatalogueRoutesPerClient || m_catalogueRoutes.size() >= kMaxTotalCatalogueRoutes) {
         return makeError(QStringLiteral("Too many open catalogue routes"), QStringLiteral("limit-exceeded"));
     }
-    const QUuid routeId = QUuid::createUuid();
+    const QString routeId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     CatalogueRouteState state;
     state.routeId = routeId;
     state.clientId = clientId;
@@ -1146,7 +1143,7 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueOpen(const QJsonObject &args)
         return makeError(msg, code);
     }
     QJsonObject opened{
-        {QStringLiteral("route_id"), routeId.toString(QUuid::WithoutBraces)},
+        {QStringLiteral("route_id"), routeId},
         {QStringLiteral("serial"), 1},
         {QStringLiteral("extension_id"), extensionId},
         {QStringLiteral("destination"), destination},
@@ -1182,17 +1179,17 @@ QJsonObject RuntimeIpcV2::requestCataloguePage(const QJsonObject &args, Extensio
     using namespace Qt::StringLiterals;
     using namespace ExtensionCatalogue;
     if (!m_core.m_extensions) return makeError(u"Extensions host is unavailable"_s);
-    const auto routeId = QUuid::fromString(args.value("route_id"_L1).toString());
+    const auto routeId = muzaiten::runtime_ipc_detail::parseCanonicalUuid(args.value("route_id"_L1).toString());
     auto it = m_catalogueRoutes.find(routeId);
-    if (routeId.isNull() || it == m_catalogueRoutes.end()) return closedCatalogueRouteError(routeId);
+    if (routeId.isEmpty() || it == m_catalogueRoutes.end()) return closedCatalogueRouteError(routeId);
     auto &route = it.value();
     if (!m_core.m_ipc || route.clientId != m_core.m_ipc->currentIpcClientId())
         return makeError(u"Unknown catalogue route"_s, u"not-found"_s);
     const auto supplied = args.value("cursor"_L1);
-    const auto cursor = QUuid::fromString(supplied.toString());
+    const auto cursor = muzaiten::runtime_ipc_detail::parseCanonicalUuid(supplied.toString());
     const auto stale = [] { return makeError(u"Catalogue continuation is stale"_s, u"stale_cursor"_s); };
     if (!supplied.isUndefined() && !supplied.isNull()
-        && (!supplied.isString() || (!supplied.toString().isEmpty() && cursor.isNull()))) return stale();
+        && (!supplied.isString() || (!supplied.toString().isEmpty() && cursor.isEmpty()))) return stale();
     auto *browse = std::get_if<Browse>(&query);
     auto *detail = std::get_if<Detail>(&query);
     if (browse && !args.contains("destination"_L1)) browse->destination = route.destination;
@@ -1202,7 +1199,7 @@ QJsonObject RuntimeIpcV2::requestCataloguePage(const QJsonObject &args, Extensio
         if (!connection || (route.lastSession && *connection != route.lastSession->connection.id))
             return makeError(u"Catalogue account is unavailable"_s, u"needs_sign_in"_s);
     }
-    if (!cursor.isNull()) {
+    if (!cursor.isEmpty()) {
         if (detail) {
             if (!route.lastDetailResult || cursor != route.lastDetailResult->detailNext || detail->refresh)
                 return stale();
@@ -1217,7 +1214,7 @@ QJsonObject RuntimeIpcV2::requestCataloguePage(const QJsonObject &args, Extensio
         }
         std::visit([&](auto &input) { input.cursor = cursor; }, query);
     }
-    const bool initial = browse && cursor.isNull() && browse->destination == route.destination && !route.initialConsumed;
+    const bool initial = browse && cursor.isEmpty() && browse->destination == route.destination && !route.initialConsumed;
     if (initial && route.cachedInitialUpdate) {
         route.initialConsumed = true;
         const auto update = std::exchange(route.cachedInitialUpdate, std::nullopt);
@@ -1239,7 +1236,7 @@ QJsonObject RuntimeIpcV2::requestCataloguePage(const QJsonObject &args, Extensio
         }
     }
     const bool reopen = browse && browse->destination != route.destination;
-    if (cursor.isNull()) route.supersede(detail != nullptr);
+    if (cursor.isEmpty()) route.supersede(detail != nullptr);
     const quint64 serial = ++route.nextSerial;
     route.pending.push_back({serial, query, pin, {std::move(reply)}, route.opening && !reopen});
     if (reopen) {
@@ -1308,7 +1305,7 @@ QJsonObject RuntimeIpcV2::handleTrackEntityDetail(const QJsonObject &args)
         return makeError(QStringLiteral("Too many open catalogue routes"), QStringLiteral("limit-exceeded"));
     }
 
-    const auto routeId = QUuid::createUuid();
+    const QString routeId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     const QString destination = target.value(QStringLiteral("destination")).toString();
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
     if (!reply) {
@@ -1362,8 +1359,9 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueDetail(const QJsonObject &args
 QJsonObject RuntimeIpcV2::handleExtensionCatalogueClose(const QJsonObject &args)
 {
     if (m_core.m_extensions == nullptr) return makeError(QStringLiteral("Extensions host is unavailable"));
-    const QUuid routeId = QUuid::fromString(args.value(QStringLiteral("route_id")).toString());
-    if (routeId.isNull()) {
+    const QString routeId = muzaiten::runtime_ipc_detail::parseCanonicalUuid(
+        args.value(QStringLiteral("route_id")).toString());
+    if (routeId.isEmpty()) {
         return makeError(QStringLiteral("extension-catalogue-close requires \"route_id\""), QStringLiteral("invalid-request"));
     }
     const bool detailOnly = args.value(QStringLiteral("detail_only")).toBool(false);
@@ -1382,16 +1380,17 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueClose(const QJsonObject &args)
     }
     return {
         {QStringLiteral("closed"), true},
-        {QStringLiteral("route_id"), routeId.toString(QUuid::WithoutBraces)},
+        {QStringLiteral("route_id"), routeId},
         {QStringLiteral("detail_only"), detailOnly},
     };
 }
 
 QJsonObject RuntimeIpcV2::handleExtensionCatalogueAction(const QJsonObject &args)
 {
-    const QUuid routeId = QUuid::fromString(args.value(QStringLiteral("route_id")).toString());
+    const QString routeId = muzaiten::runtime_ipc_detail::parseCanonicalUuid(
+        args.value(QStringLiteral("route_id")).toString());
     auto it = m_catalogueRoutes.find(routeId);
-    if (routeId.isNull() || it == m_catalogueRoutes.end()) {
+    if (routeId.isEmpty() || it == m_catalogueRoutes.end()) {
         return closedCatalogueRouteError(routeId);
     }
     if (!m_core.m_ipc || it->clientId != m_core.m_ipc->currentIpcClientId())
@@ -1442,9 +1441,10 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueAction(const QJsonObject &args
 
 QJsonObject RuntimeIpcV2::handleExtensionCatalogueDirectAction(const QJsonObject &args)
 {
-    const QUuid routeId = QUuid::fromString(args.value(QStringLiteral("route_id")).toString());
+    const QString routeId = muzaiten::runtime_ipc_detail::parseCanonicalUuid(
+        args.value(QStringLiteral("route_id")).toString());
     auto it = m_catalogueRoutes.find(routeId);
-    if (routeId.isNull() || it == m_catalogueRoutes.end()) {
+    if (routeId.isEmpty() || it == m_catalogueRoutes.end()) {
         return closedCatalogueRouteError(routeId);
     }
     if (!m_core.m_ipc || it->clientId != m_core.m_ipc->currentIpcClientId())

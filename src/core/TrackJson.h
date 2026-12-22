@@ -4,9 +4,34 @@
 #include "core/Track.h"
 
 #include <QJsonObject>
-#include <QUrl>
 
 namespace TrackJson {
+
+inline bool hasUriScheme(QStringView path) noexcept
+{
+    if (path.isEmpty()) {
+        return false;
+    }
+    const auto isAlpha = [](char16_t u) noexcept {
+        return (u >= u'A' && u <= u'Z') || (u >= u'a' && u <= u'z');
+    };
+    const auto isSchemeCont = [&](char16_t u) noexcept {
+        return isAlpha(u) || (u >= u'0' && u <= u'9') || u == u'+' || u == u'-' || u == u'.';
+    };
+    if (!isAlpha(path[0].unicode())) {
+        return false;
+    }
+    for (qsizetype i = 1; i < path.size(); ++i) {
+        const char16_t u = path[i].unicode();
+        if (u == u':') {
+            return true;
+        }
+        if (!isSchemeCont(u)) {
+            return false;
+        }
+    }
+    return false;
+}
 
 inline QString publicPath(const QString &path)
 {
@@ -14,7 +39,7 @@ inline QString publicPath(const QString &path)
         if (media->item.contains(QStringLiteral("://")) || media->item.startsWith(QStringLiteral("//"))) return {};
         return path;
     }
-    if (path.startsWith(QStringLiteral("//")) || !QUrl(path).scheme().isEmpty()) return {};
+    if (path.startsWith(QStringLiteral("//")) || hasUriScheme(path)) return {};
     return path;
 }
 

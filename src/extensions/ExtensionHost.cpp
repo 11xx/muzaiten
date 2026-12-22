@@ -13,7 +13,12 @@ ExtensionSecretBackend readSecretBackend(SettingsStore &settings)
     return ExtensionSecretBackend::Keyring;
 }
 
-qint64 now() { return QDateTime::currentMSecsSinceEpoch(); }
+qint64 now()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
 QString approvalKey(const QString &id) { return QStringLiteral("extensions/approval/") + id; }
 
 Approval readApproval(const QString &setting)
@@ -44,10 +49,37 @@ QJsonObject failure(const QString &error) { return {{QStringLiteral("ok"), false
 
 QString plainText(const QString &text)
 {
-    static const QRegularExpression url(QStringLiteral("(?:https?|file)://[^\\s]+"), QRegularExpression::CaseInsensitiveOption);
     QString safe = text.left(4096);
-    safe.replace(url, QStringLiteral("[redacted URL]"));
-    return muzaiten::SecretRedactor::global().redactString(std::move(safe));
+    QString out;
+    qsizetype pos = 0;
+    const qsizetype len = safe.size();
+    while (pos < len) {
+        const qsizetype sep = safe.indexOf(QLatin1StringView("://"), pos);
+        if (sep < 0) {
+            if (!out.isEmpty()) out.append(QStringView(safe).mid(pos));
+            break;
+        }
+        qsizetype start = -1;
+        if (sep >= 5 && QStringView(safe).sliced(sep - 5, 5).compare(QLatin1StringView("https"), Qt::CaseInsensitive) == 0) {
+            start = sep - 5;
+        } else if (sep >= 4 && (QStringView(safe).sliced(sep - 4, 4).compare(QLatin1StringView("http"), Qt::CaseInsensitive) == 0
+                                || QStringView(safe).sliced(sep - 4, 4).compare(QLatin1StringView("file"), Qt::CaseInsensitive) == 0)) {
+            start = sep - 4;
+        }
+        const qsizetype afterSep = sep + 3;
+        if (start >= pos && afterSep < len && !safe[afterSep].isSpace()) {
+            qsizetype end = afterSep;
+            while (end < len && !safe[end].isSpace()) ++end;
+            if (out.isEmpty()) out.reserve(len);
+            out.append(QStringView(safe).mid(pos, start - pos));
+            out.append(QStringLiteral("[redacted URL]"));
+            pos = end;
+        } else {
+            if (!out.isEmpty()) out.append(QStringView(safe).mid(pos, afterSep - pos));
+            pos = afterSep;
+        }
+    }
+    return muzaiten::SecretRedactor::global().redactString(out.isEmpty() ? std::move(safe) : std::move(out));
 }
 
 } // namespace muzaiten::extension_host_detail
@@ -160,13 +192,75 @@ QString deferredSelfCheckReasonText(const QString &reason)
         return u"Deferred: upstream unavailable during activation self-check"_s;
     return u"Deferred: offline during activation self-check"_s;
 }
+QString joinFsPath(const QString &base, const QString &leaf)
+{
+    return QString::fromStdString((std::filesystem::path(base.toStdString()) / leaf.toStdString()).string());
+}
+
+QString absoluteParentDir(const QString &path)
+{
+    std::error_code ec;
+    const auto abs = std::filesystem::absolute(std::filesystem::path(path.toStdString()), ec);
+    const auto parent = (ec ? std::filesystem::path(path.toStdString()) : abs).parent_path();
+    return QString::fromStdString(parent.string());
+}
+
+bool fsPathExists(const QString &path)
+{
+    if (path.isEmpty()) return false;
+    std::error_code ec;
+    return std::filesystem::exists(std::filesystem::path(path.toStdString()), ec) && !ec;
+}
+
+bool isValidServiceToken(QStringView s) noexcept
+{
+    const auto isLowerAlnum = [](char16_t u) noexcept {
+        return (u >= u'a' && u <= u'z') || (u >= u'0' && u <= u'9');
+    };
+    if (s.isEmpty() || !isLowerAlnum(s[0].unicode())) return false;
+    bool prevSep = false;
+    for (qsizetype i = 1; i < s.size(); ++i) {
+        const char16_t u = s[i].unicode();
+        if (u == u'.' || u == u'-') {
+            if (prevSep) return false;
+            prevSep = true;
+        } else if (isLowerAlnum(u)) {
+            prevSep = false;
+        } else {
+            return false;
+        }
+    }
+    return !prevSep;
+}
+
+bool isValidExtensionIdToken(QStringView s) noexcept
+{
+    const auto isLowerAlnum = [](char16_t u) noexcept {
+        return (u >= u'a' && u <= u'z') || (u >= u'0' && u <= u'9');
+    };
+    if (s.isEmpty() || s.size() > 64 || !isLowerAlnum(s[0].unicode())) return false;
+    for (qsizetype i = 1; i < s.size(); ++i) {
+        const char16_t u = s[i].unicode();
+        if (!isLowerAlnum(u) && u != u'.' && u != u'-') return false;
+    }
+    return true;
+}
+
+int randomBoundedInt(int upperExclusive)
+{
+    if (upperExclusive <= 1) return 0;
+    const auto bytes = muzaiten::native::randomBytes(4);
+    uint32_t value = 0;
+    for (uint8_t b : bytes) value = (value << 8u) | b;
+    return static_cast<int>(value % static_cast<uint32_t>(upperExclusive));
+}
 } // namespace
 using namespace Qt::StringLiterals;
 
 ExtensionHost::Impl::Impl(ExtensionHost *owner, Paths p, SettingsStore &store, Timing limits)
     : q(owner), paths(std::move(p)), releases(paths.managedRoot), timing(limits), settings(store), outbox(paths.outboxPath),
-      secrets({paths.profileRoot, paths.configRoot, QFileInfo(paths.outboxPath).absolutePath(),
-               paths.dataRoot}, QFileInfo(paths.outboxPath).absolutePath(), readSecretBackend(settings)),
+      secrets({paths.profileRoot, paths.configRoot, absoluteParentDir(paths.outboxPath),
+               paths.dataRoot}, absoluteParentDir(paths.outboxPath), readSecretBackend(settings)),
       mediaResolver(ExtensionMediaHooks{
           .request = [this](QString id, QString method, QJsonObject params, auto done, quint64 attempt) {
               return request(id, method, params, std::move(done), attempt);
@@ -265,18 +359,18 @@ ExtensionHost::Impl::Impl(ExtensionHost *owner, Paths p, SettingsStore &store, T
           .allowedLocalRoots = [this](const QString &id) -> QStringList {
               if (!find(id)) return {};
               return {
-                  QDir(paths.dataRoot).filePath(id),
-                  QDir(paths.stateRoot).filePath(id),
-                  QDir(paths.cacheRoot).filePath(id),
+                  joinFsPath(paths.dataRoot, id),
+                  joinFsPath(paths.stateRoot, id),
+                  joinFsPath(paths.cacheRoot, id),
               };
           },
       })
 {
     qRegisterMetaType<std::shared_ptr<const ServiceRoutingTable>>("std::shared_ptr<const ServiceRoutingTable>");
     const QString hostStateDir = !paths.outboxPath.isEmpty()
-        ? QFileInfo(paths.outboxPath).absolutePath()
-        : QFileInfo(paths.stateRoot).absolutePath();
-    settingsRoot = QDir(hostStateDir).filePath(QStringLiteral("extension-settings"));
+        ? absoluteParentDir(paths.outboxPath)
+        : absoluteParentDir(paths.stateRoot);
+    settingsRoot = joinFsPath(hostStateDir, QStringLiteral("extension-settings"));
     for (auto manifest : ExtensionManifestReader::discover(paths.manifestDirs + releases.directories())) {
         Entry entry;
         entry.manifest = std::move(manifest);
@@ -289,7 +383,7 @@ ExtensionHost::Impl::Impl(ExtensionHost *owner, Paths p, SettingsStore &store, T
     releaseTimer.setSingleShot(true);
     QObject::connect(&releaseTimer, &QTimer::timeout, q, [this] {
         if (shuttingDown || !q->onlineReleaseChecks()) return;
-        releaseTimer.start((23 * 60 + QRandomGenerator::global()->bounded(121)) * 60000);
+        releaseTimer.start((23 * 60 + randomBoundedInt(121)) * 60000);
         q->releaseCommand(u"check"_s, {}, [](const auto &) {});
     });
     autoDispatch.setSingleShot(true);
@@ -380,17 +474,28 @@ bool ExtensionHost::Impl::hasLocalManifestOnDisk(const QString &id) const
     if (const auto it = entries.find(id); it != entries.end()) {
         const auto record = releases.records().value(id).toObject();
         const bool managed = !record.isEmpty() && it->second.manifest.path == releases.manifest(id, record);
-        if (!managed && !it->second.manifest.path.isEmpty() && QFileInfo::exists(it->second.manifest.path))
+        if (!managed && fsPathExists(it->second.manifest.path))
             return true;
     }
     for (const auto &directory : paths.manifestDirs) {
-        const QDir dir(directory);
-        if (!dir.exists()) continue;
-        if (QFileInfo::exists(dir.filePath(id + u".extension.json"_s))) return true;
-        for (const auto &entry : dir.entryInfoList({u"*.extension.json"_s}, QDir::Files, QDir::Name)) {
-            QFile file(entry.absoluteFilePath());
-            if (!file.open(QIODevice::ReadOnly) || file.size() > 1024 * 1024) continue;
-            const auto obj = QJsonDocument::fromJson(file.readAll()).object();
+        if (directory.isEmpty()) continue;
+        std::error_code ec;
+        const std::filesystem::path dirFs(directory.toStdString());
+        if (!std::filesystem::is_directory(dirFs, ec) || ec) continue;
+        if (std::filesystem::exists(dirFs / (id.toStdString() + ".extension.json"), ec) && !ec) return true;
+        std::vector<std::filesystem::path> files;
+        for (const auto &entry : std::filesystem::directory_iterator(dirFs, ec)) {
+            if (ec) break;
+            if (!entry.path().filename().string().ends_with(".extension.json")) continue;
+            std::error_code regEc;
+            if (entry.is_regular_file(regEc) && !regEc) files.push_back(entry.path());
+        }
+        std::sort(files.begin(), files.end());
+        for (const auto &filePath : files) {
+            const auto content = muzaiten::native::readFileText(filePath, 1024 * 1024);
+            if (!content) continue;
+            const auto obj = QJsonDocument::fromJson(
+                QByteArray(content->data(), static_cast<qsizetype>(content->size()))).object();
             if (obj.value(u"id"_s).toString() == id) return true;
         }
     }
@@ -1561,7 +1666,11 @@ void ExtensionHost::Impl::requested(const QString &id, quint64 generation, const
     operation.extension = id;
     operation.fingerprint = entry->manifest.fingerprint;
     operation.ref = entry->binding.value_or(ExtensionConnectionRef{});
-    operation.accountHash = QCryptographicHash::hash(account.toUtf8(), QCryptographicHash::Sha256);
+    const QByteArray acctUtf8 = account.toUtf8();
+    const auto acctDigest = muzaiten::native::sha256Bytes(
+        std::string_view(acctUtf8.constData(), static_cast<size_t>(acctUtf8.size())));
+    operation.accountHash = QByteArray(reinterpret_cast<const char *>(acctDigest.data()),
+                                       static_cast<qsizetype>(acctDigest.size()));
     operation.allowAfterRemoval = entry->allowAfterRemoval;
     if (entry->reopenOnly) operation.reopenOnly = entry->binding ? entry->binding : entry->reopenOnly;
     operation.stillRequested = [incoming] { return incoming->active(); };
@@ -1986,7 +2095,7 @@ bool ExtensionHost::Impl::start(Entry &entry, std::optional<ExtensionConnectionR
     const auto generation = ++entry.generation;
     const QJsonObject effectiveSettings = effectiveSettingsFor(entry);
     auto *process = new ExtensionProcess(entry.manifest,
-        QDir(paths.dataRoot).filePath(id), QDir(paths.stateRoot).filePath(id), QDir(paths.cacheRoot).filePath(id),
+        joinFsPath(paths.dataRoot, id), joinFsPath(paths.stateRoot, id), joinFsPath(paths.cacheRoot, id),
         q, entry.diagnostics, effectiveSettings);
     entry.process = process;
     entry.deliveredSettings = entry.manifest.status.settings.isEmpty()
@@ -2386,12 +2495,14 @@ bool ExtensionHost::Impl::canRetryReport(const Entry &entry, const ExtensionRepo
 QString ExtensionHost::Impl::reportTarget(const Entry &entry, const ExtensionReportGroup &group)
 {
     const auto *row = currentConnection(entry);
-    const QJsonArray scope{entry.reportScope.toString(), group.extension, group.connection,
+    const QJsonArray scope{entry.reportScope, group.extension, group.connection,
         QString::number(group.lastSequence), group.count, group.visible, group.oldestMs,
         row ? row->status.ref.toJson() : QJsonObject{}, entry.connections.size(),
         QString::number(entry.deliveryEpoch), reportReason(entry, group)};
-    return QString::fromLatin1(QCryptographicHash::hash(
-        QJsonDocument(scope).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex());
+    const QByteArray encoded = QJsonDocument(scope).toJson(QJsonDocument::Compact);
+    const std::string hex = muzaiten::native::sha256Hex(
+        std::string_view(encoded.constData(), static_cast<size_t>(encoded.size())));
+    return QString::fromLatin1(hex.data(), static_cast<qsizetype>(hex.size()));
 }
 
 QJsonArray ExtensionHost::Impl::reportGroups(const Entry &entry)
@@ -2686,18 +2797,18 @@ ExtensionHost::Paths ExtensionHost::defaultPaths(const AppPaths::Profile &profil
     const QString &root = profile.root;
     paths.profileRoot = root;
     paths.configRoot = profile.config;
-    paths.dataRoot = QDir(AppPaths::dataDir(profile, true)).filePath(QStringLiteral("extensions-data"));
-    paths.stateRoot = QDir(AppPaths::stateDir(profile, true)).filePath(QStringLiteral("extensions"));
-    paths.cacheRoot = QDir(AppPaths::cacheDir(profile, true)).filePath(QStringLiteral("extensions"));
-    paths.outboxPath = QDir(AppPaths::stateDir(profile, true)).filePath(QStringLiteral("extensions.sqlite"));
-    paths.manifestDirs.append(root.isEmpty() ? QDir(AppPaths::dataDir(profile, true)).filePath(QStringLiteral("extensions"))
-                                            : QDir(root).filePath(QStringLiteral("data/extensions")));
+    paths.dataRoot = joinFsPath(AppPaths::dataDir(profile, true), QStringLiteral("extensions-data"));
+    paths.stateRoot = joinFsPath(AppPaths::stateDir(profile, true), QStringLiteral("extensions"));
+    paths.cacheRoot = joinFsPath(AppPaths::cacheDir(profile, true), QStringLiteral("extensions"));
+    paths.outboxPath = joinFsPath(AppPaths::stateDir(profile, true), QStringLiteral("extensions.sqlite"));
+    paths.manifestDirs.append(root.isEmpty() ? joinFsPath(AppPaths::dataDir(profile, true), QStringLiteral("extensions"))
+                                            : joinFsPath(root, QStringLiteral("data/extensions")));
     if (root.isEmpty()) {
         const QString system = qEnvironmentVariable("XDG_DATA_DIRS", QStringLiteral("/usr/local/share:/usr/share"));
-        for (const auto &dir : system.split(QDir::listSeparator(), Qt::SkipEmptyParts))
-            paths.manifestDirs.append(QDir(dir).filePath(QStringLiteral("muzaiten/extensions")));
+        for (const auto &dir : system.split(QLatin1Char(':'), Qt::SkipEmptyParts))
+            paths.manifestDirs.append(joinFsPath(dir, QStringLiteral("muzaiten/extensions")));
     }
-    paths.manifestDirs.append(qEnvironmentVariable("MUZAITEN_EXTENSIONS_PATH").split(QDir::listSeparator(), Qt::SkipEmptyParts));
+    paths.manifestDirs.append(qEnvironmentVariable("MUZAITEN_EXTENSIONS_PATH").split(QLatin1Char(':'), Qt::SkipEmptyParts));
     return paths;
 }
 ExtensionHost::ExtensionHost(Paths paths, SettingsStore &settings, QObject *parent)
@@ -2991,11 +3102,9 @@ bool ExtensionHost::setServiceRoute(const QString &service, const QString &exten
         d->error = QStringLiteral("Extension host is shutting down");
         return false;
     }
-    static const QRegularExpression servicePattern(QStringLiteral("\\A[a-z0-9]+(?:[.-][a-z0-9]+)*\\z"));
-    static const QRegularExpression idPattern(QStringLiteral("\\A[a-z0-9][a-z0-9.-]{0,63}\\z"));
     const QString trimmedService = service.trimmed();
     const QString trimmedExt = extensionId.trimmed();
-    if (!servicePattern.match(trimmedService).hasMatch()) {
+    if (!isValidServiceToken(trimmedService)) {
         d->error = QStringLiteral("Invalid service token");
         return false;
     }
@@ -3006,7 +3115,7 @@ bool ExtensionHost::setServiceRoute(const QString &service, const QString &exten
             return false;
         }
     } else {
-        if (!idPattern.match(trimmedExt).hasMatch()) {
+        if (!isValidExtensionIdToken(trimmedExt)) {
             d->error = QStringLiteral("Invalid extension identifier");
             return false;
         }
@@ -3278,7 +3387,7 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
         const bool managed = !record.isEmpty() && (entry.manifest.valid || entry.manifest.status.state == ExtensionStatus::State::NeedsUpdate)
             && entry.manifest.path == d->releases.manifest(id, record);
         if (!managed) {
-            if (!adoptLocal || (!entry.manifest.path.isEmpty() && QFileInfo::exists(entry.manifest.path)))
+            if (!adoptLocal || fsPathExists(entry.manifest.path))
                 local.append(id);
         }
         if (!remote || (!selected.isEmpty() && selected != id)) continue;
@@ -3327,8 +3436,10 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
                     if (path.isEmpty()) return;
                     const auto active = d->releases.records().value(ext).toObject();
                     if (active.value("directory") != staged.value("directory")
-                        && active.value("previous") != staged.value("directory"))
-                        QDir(QFileInfo(path).absolutePath()).removeRecursively();
+                        && active.value("previous") != staged.value("directory")) {
+                        std::error_code rmEc;
+                        std::filesystem::remove_all(std::filesystem::path(path.toStdString()).parent_path(), rmEc);
+                    }
                 };
                 auto discardInactive = qScopeGuard(cleanupStaged);
                 if (d->shuttingDown || (operation != u"install" && !onlineReleaseChecks())

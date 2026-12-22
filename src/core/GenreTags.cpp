@@ -1,6 +1,5 @@
 #include "core/GenreTags.h"
 
-#include <QRegularExpression>
 #include <QSet>
 
 namespace GenreTags {
@@ -26,13 +25,23 @@ QStringList fromMetadata(const MetadataBlob::FullMetadata &metadata)
 
     // Some taggers pack multiple genres into a single tag value separated by
     // ';', ',', '/', '|' or NUL, on top of GENRE itself being a repeatable tag.
-    static const QRegularExpression separator(QStringLiteral("[;,/|\\x00]"));
+    const auto isGenreSep = [](QChar ch) noexcept {
+        return ch == QLatin1Char(';') || ch == QLatin1Char(',')
+            || ch == QLatin1Char('/') || ch == QLatin1Char('|')
+            || ch == QChar(0);
+    };
 
     QSet<QString> seenFolded;
     for (const QString &value : *it) {
-        const QStringList parts = value.split(separator);
-        for (const QString &part : parts) {
-            const QString trimmed = part.simplified();
+        qsizetype start = 0;
+        const qsizetype n = value.size();
+        while (start <= n) {
+            qsizetype end = start;
+            while (end < n && !isGenreSep(value[end])) {
+                ++end;
+            }
+            const QString trimmed = value.mid(start, end - start).simplified();
+            start = end + 1;
             if (trimmed.isEmpty()) {
                 continue;
             }

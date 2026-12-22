@@ -147,8 +147,8 @@ private:
         QString connectionId;
         QString artworkRef;
         QString sha256;
-        QUuid routeId;
-        QUuid artworkHandle;
+        QString routeId;
+        QString artworkHandle;
         quint64 catalogueSerial = 0;
         bool catalogueDetail = false;
         int tier = 256;
@@ -209,8 +209,8 @@ private:
         bool isAccountAvatar = false;
         bool metaCacheFilled = false;
         bool metaCacheBlockedByPin = false;
-        QUuid routeId;
-        QUuid artworkHandle;
+        QString routeId;
+        QString artworkHandle;
         quint64 catalogueSerial = 0;
         bool catalogueDetail = false;
         QString recordingId;
@@ -332,7 +332,7 @@ private:
             }
         };
 
-        QUuid routeId;
+        QString routeId;
         quint64 clientId = 0;
         QString extensionId;
         QString destination;
@@ -358,13 +358,13 @@ private:
             QString subjectConnectionId;
             bool subjectProvisional = false;
         };
-        QHash<QUuid, CatalogueArtworkMeta> pageArtworkMeta;
-        QHash<QUuid, CatalogueArtworkMeta> detailArtworkMeta;
+        QHash<QString, CatalogueArtworkMeta> pageArtworkMeta;
+        QHash<QString, CatalogueArtworkMeta> detailArtworkMeta;
         void rebuildArtworkMeta(bool detail);
         void supersede(bool detailOnly);
-        const ExtensionCatalogue::Artwork *artwork(const QUuid &handle, bool detail) const;
-        const ExtensionCatalogue::Item *artworkItem(const QUuid &handle, bool detail) const;
-        CatalogueArtworkMeta artworkMeta(const QUuid &handle, bool detail) const;
+        const ExtensionCatalogue::Artwork *artwork(const QString &handle, bool detail) const;
+        const ExtensionCatalogue::Item *artworkItem(const QString &handle, bool detail) const;
+        CatalogueArtworkMeta artworkMeta(const QString &handle, bool detail) const;
     };
 
     LibraryReader *ensureLibraryReader();
@@ -394,7 +394,7 @@ private:
     bool refreshCatalogueArtwork(PendingExtensionArtworkRequest &req);
     void pumpQueuedCatalogueArtwork();
     void onCatalogueArtworkUpdated(ExtensionArtwork::RouteImage update);
-    void failCatalogueArtworkForRoute(const QUuid &routeId);
+    void failCatalogueArtworkForRoute(const QString &routeId);
     Async::RequestId resolveExtensionArtworkViaHelper(PendingExtensionArtworkRequest req);
     void ingestExtensionArtworkBytes(PendingExtensionArtworkRequest req,
                                      std::vector<std::uint8_t> encodedBytes,
@@ -457,7 +457,7 @@ private:
 
     void onCatalogueUpdated(const ExtensionCatalogue::Update &update);
     QJsonObject requestCataloguePage(const QJsonObject &args, ExtensionCatalogue::Query query);
-    QJsonObject serializeCatalogueResult(const QUuid &routeId, quint64 serial,
+    QJsonObject serializeCatalogueResult(const QString &routeId, quint64 serial,
                                          const ExtensionCatalogue::Result &res) const;
     void onClientDisconnected(quint64 clientId);
     void onClientOutboundDrained(quint64 clientId);
@@ -466,7 +466,7 @@ private:
     void cancelClientSignIns(quint64 clientId);
     void cancelAllSignIns();
     void pruneClosedCatalogueErrors(qint64 nowMs);
-    QJsonObject closedCatalogueRouteError(const QUuid &routeId);
+    QJsonObject closedCatalogueRouteError(const QString &routeId);
     QJsonObject extensionVaultStatusJson() const;
 
     void publishDomainEvent(const QString &domain, const QStringList &changedKeys,
@@ -550,7 +550,7 @@ private:
         QString artist;
         QString album;
         qint64 durationMs = 0;
-        QUuid catalogueRouteId;
+        QString catalogueRouteId;
         quint64 catalogueSerial = 0;
         std::optional<qsizetype> catalogueRow;
         bool hasCatalogueCoords = false;
@@ -822,10 +822,10 @@ private:
         Async::Error error;
         qint64 closedAtMs = 0;
     };
-    QHash<QUuid, CatalogueRouteState> m_catalogueRoutes;
-    QUuid m_openingCatalogueRoute;
+    QHash<QString, CatalogueRouteState> m_catalogueRoutes;
+    QString m_openingCatalogueRoute;
     std::optional<Async::Error> m_openingCatalogueError;
-    QHash<QUuid, ClosedCatalogueRouteError> m_closedCatalogueErrors;
+    QHash<QString, ClosedCatalogueRouteError> m_closedCatalogueErrors;
 
     // Per-client extension sign-in owners keyed by (clientId, extensionId).
     QHash<QPair<quint64, QString>, QString> m_clientSignInOwners;

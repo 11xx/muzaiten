@@ -1646,8 +1646,6 @@ void ExtensionLeasesReportingTest::lateResolveReservesReleaseAtProcessLimit()
     QVERIFY(process.start());
     QTRY_VERIFY(process.ready());
     QTRY_COMPARE(readJsonl(fx.dir.filePath(u"state/connections.jsonl"_s)).size(), 1);
-    auto *wire = process.findChild<QProcess *>();
-    QVERIFY(wire);
     auto params = scope.toJson();
     params.insert(u"item"_s, u"held"_s);
     params.insert(u"occurrence"_s, u"synthetic-occurrence"_s);
@@ -1660,11 +1658,11 @@ void ExtensionLeasesReportingTest::lateResolveReservesReleaseAtProcessLimit()
     });
     for (int i = 2; i <= 16; ++i)
         process.request(i, u"fixture.fill"_s, {}, 2000, [](auto) {});
-    // Drive the actual QProcess read past the deadline before the Qt timeout
+    // Drive the actual process wire read past the deadline before the Qt timeout
     // event runs, so the late success itself retires the caller.
     QTest::qSleep(150);
     QVERIFY(touchFile(fx.dir.filePath(u"state/complete-resolve"_s)));
-    QVERIFY(wire->waitForReadyRead(1000));
+    QVERIFY(process.waitForReadyRead(1000));
     QCOMPARE(terminal, 1);
     QCOMPARE(timedOut, u"timeout"_s);
     const auto releases = fx.dir.filePath(u"state/lease_releases.jsonl"_s);

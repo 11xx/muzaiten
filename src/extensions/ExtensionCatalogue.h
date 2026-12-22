@@ -1,7 +1,6 @@
 #pragma once
 
 #include "extensions/ExtensionTypes.h"
-#include <QUuid>
 #include <functional>
 #include <variant>
 
@@ -65,7 +64,7 @@ struct Artwork {
     QString ref;
     std::optional<QByteArray> sha256;
     std::optional<int> width, height;
-    QUuid handle;
+    QString handle;
     bool provisional = false;
     bool operator==(const Artwork &) const = default;
 };
@@ -129,7 +128,7 @@ struct Session {
     ExtensionConnectionRef connection;
     bool operator==(const Session &) const = default;
 };
-using Cursor = QUuid;
+using Cursor = QString;
 struct Browse {
     QString destination;
     Cursor cursor;
@@ -221,7 +220,7 @@ struct DirectActionItem {
 };
 
 struct DirectActionSelection {
-    QUuid route;
+    QString route;
     quint64 serial = 0;
     bool detail = false;
     Session session;
@@ -241,7 +240,7 @@ struct DirectActionSelection {
 };
 
 struct ActionSelection {
-    QUuid route;
+    QString route;
     quint64 serial;
     bool detail;
     Session session;
@@ -259,7 +258,7 @@ using ActionReply = std::function<void(QJsonObject)>;
 
 // A serial of zero invalidates the whole route, including results already shown.
 struct Update {
-    QUuid route;
+    QString route;
     quint64 serial = 0;
     Async::Result<Result> reply;
     // The reply contains a page delta. Absolute selections use this checked prefix.

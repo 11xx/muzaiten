@@ -4125,11 +4125,11 @@ void RuntimeIpcV2::onClientDisconnected(quint64 clientId)
         }
     }
     cancelClientSignIns(clientId);
-    QVector<QUuid> toClose;
+    QVector<QString> toClose;
     for (auto it = m_catalogueRoutes.cbegin(); it != m_catalogueRoutes.cend(); ++it) {
         if (it.value().clientId == clientId) toClose.push_back(it.key());
     }
-    for (const QUuid &routeId : toClose) {
+    for (const QString &routeId : toClose) {
         failCatalogueArtworkForRoute(routeId);
         m_catalogueRoutes.remove(routeId);
         m_closedCatalogueErrors.remove(routeId);

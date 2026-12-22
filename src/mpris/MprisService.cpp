@@ -4,20 +4,20 @@
 #include "core/TrackJson.h"
 #include "core/Version.h"
 #include "db/Database.h"
+#include "native/Crypto.h"
+#include "native/Fs.h"
 
 #include <QCoreApplication>
-#include <QCryptographicHash>
-#include <QFileInfo>
 #include <QIODevice>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QUrl>
 
 #include <systemd/sd-bus.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <vector>
 
@@ -39,7 +39,9 @@ QString titleForTrack(const Track &track)
     }
     const auto path = TrackJson::publicPath(track.path);
     if (path.isEmpty() || track.hasServiceSource() || isExtensionMedia(path)) return {};
-    return track.filename.trimmed().isEmpty() ? QFileInfo(path).fileName() : track.filename.trimmed();
+    return track.filename.trimmed().isEmpty()
+        ? QString::fromStdString(std::filesystem::path(path.toStdString()).filename().string())
+        : track.filename.trimmed();
 }
 
 QString artistForTrack(const Track &track)
@@ -547,7 +549,7 @@ struct MprisService::BusState {
         }
         if (const auto path = TrackJson::publicPath(track.path); !path.isEmpty()) {
             const QString url = (track.hasServiceSource() || isExtensionMedia(path))
-                ? path : QUrl::fromLocalFile(path).toString();
+                ? path : QString::fromStdString(muzaiten::native::fileUrlFromLocalPath(path.toStdString()));
             r = appendMetadataEntryString(reply, "xesam:url", url);
             if (r < 0) return r;
         }
@@ -970,7 +972,9 @@ QVariantMap MprisService::buildMetadata(const Track &track) const
     }
     if (const auto path = TrackJson::publicPath(track.path); !path.isEmpty()) {
         map.insert(QStringLiteral("xesam:url"),
-                   (track.hasServiceSource() || isExtensionMedia(path)) ? path : QUrl::fromLocalFile(path).toString());
+                   (track.hasServiceSource() || isExtensionMedia(path))
+                       ? path
+                       : QString::fromStdString(muzaiten::native::fileUrlFromLocalPath(path.toStdString())));
     }
     const QString title = titleForTrack(track);
     if (!title.isEmpty()) {
@@ -1133,7 +1137,8 @@ QString MprisService::currentTrackJson(PlaybackBackend::State state) const
     if (!path.isEmpty()) {
         const bool serviceTrack = track.hasServiceSource() || isExtensionMedia(path);
         insertString(file, QStringLiteral("path"), path);
-        insertString(file, QStringLiteral("url"), serviceTrack ? path : QUrl::fromLocalFile(path).toString());
+        insertString(file, QStringLiteral("url"),
+                     serviceTrack ? path : QString::fromStdString(muzaiten::native::fileUrlFromLocalPath(path.toStdString())));
         if (!serviceTrack) {
             insertString(file, QStringLiteral("parent_dir"), track.parentDir);
             insertString(file, QStringLiteral("name"), track.filename);
@@ -1164,6 +1169,9 @@ QString MprisService::trackObjectPath(const Track &track) const
     if (key.isEmpty() && track.localFile) key = track.localFile->id;
     if (key.isEmpty()) key = TrackJson::publicPath(track.path);
     if (key.isEmpty()) return QStringLiteral("/org/mpris/MediaPlayer2/TrackList/NoTrack");
-    const QByteArray hash = QCryptographicHash::hash(key.toUtf8(), QCryptographicHash::Sha1).toHex();
-    return QStringLiteral("/org/mpris/MediaPlayer2/TrackList/%1").arg(QString::fromLatin1(hash));
+    const QByteArray utf8 = key.toUtf8();
+    const std::string hash = muzaiten::native::sha256Hex(
+        std::string_view(utf8.constData(), static_cast<size_t>(utf8.size())));
+    return QStringLiteral("/org/mpris/MediaPlayer2/TrackList/%1")
+        .arg(QString::fromLatin1(hash.data(), static_cast<qsizetype>(hash.size())));
 }

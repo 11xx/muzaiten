@@ -5,11 +5,10 @@
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
+#include "native/Crypto.h"
 
-#include <QCryptographicHash>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QRegularExpression>
 #include <QSet>
 
 #include <algorithm>
@@ -485,8 +484,11 @@ std::expected<ReadRequest, QString> parseReadRequest(const QJsonObject &params, 
         {u"subjects"_s, QJsonArray::fromStringList(req.subjects)},
         {u"include_file_locators"_s, req.includeFileLocators},
     };
-    req.queryDigest = QCryptographicHash::hash(QJsonDocument(digestObj).toJson(QJsonDocument::Compact),
-                                               QCryptographicHash::Sha256);
+    const QByteArray digestPayload = QJsonDocument(digestObj).toJson(QJsonDocument::Compact);
+    const auto digest = muzaiten::native::sha256Bytes(
+        std::string_view(digestPayload.constData(), static_cast<size_t>(digestPayload.size())));
+    req.queryDigest = QByteArray(reinterpret_cast<const char *>(digest.data()),
+                                 static_cast<qsizetype>(digest.size()));
     return req;
 }
 

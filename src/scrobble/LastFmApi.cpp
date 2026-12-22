@@ -1,10 +1,13 @@
 #include "scrobble/LastFmApi.h"
 
-#include <QCryptographicHash>
-#include <QUrl>
+#include "native/Crypto.h"
+#include "native/Fs.h"
+
 #include <QXmlStreamReader>
 
 #include <algorithm>
+#include <string>
+#include <string_view>
 
 namespace {
 
@@ -63,16 +66,38 @@ QString signature(const Params &params, const QString &secret)
         input += param.second.toUtf8();
     }
     input += secret.toUtf8();
-    return QString::fromLatin1(QCryptographicHash::hash(input, QCryptographicHash::Md5).toHex());
+    const std::string hex = muzaiten::native::md5Hex(
+        std::string_view(input.constData(), static_cast<size_t>(input.size())));
+    return QString::fromLatin1(hex.data(), static_cast<qsizetype>(hex.size()));
 }
 
 QByteArray formBody(const Params &params)
 {
-    // Build application/x-www-form-urlencoded using QUrl::toPercentEncoding so
-    // that '+' is encoded as '%2B'. QUrlQuery::query(FullyEncoded) leaves '+' as
-    // a literal '+', which servers decode as a space — diverging from the raw
-    // UTF-8 bytes that signature() signed, causing error 13 on tracks/artists
-    // whose names contain '+' (e.g. "C++", "Justice + Simian").
+    // Build application/x-www-form-urlencoded with RFC 3986 percent-encoding so
+    // that '+' is encoded as '%2B' (keeping literal '[' and ']' in keys).
+    // Leaving '+' unencoded causes servers to decode it as a space, diverging
+    // from the raw UTF-8 bytes that signature() signed and triggering error 13
+    // on names containing '+' (e.g. "C++", "Justice + Simian").
+    const auto encodeKey = [](const QString &key) {
+        static constexpr char kHex[] = "0123456789ABCDEF";
+        const QByteArray utf8 = key.toUtf8();
+        QByteArray out;
+        out.reserve(utf8.size());
+        for (const char ch : utf8) {
+            const auto b = static_cast<unsigned char>(ch);
+            const bool keep = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+                || b == '-' || b == '.' || b == '_' || b == '~' || b == '[' || b == ']';
+            if (keep) {
+                out.append(ch);
+            } else {
+                out.append('%');
+                out.append(kHex[(b >> 4u) & 0x0Fu]);
+                out.append(kHex[b & 0x0Fu]);
+            }
+        }
+        return out;
+    };
+
     QByteArray body;
     bool first = true;
     for (const auto &param : params) {
@@ -80,9 +105,12 @@ QByteArray formBody(const Params &params)
             body += '&';
         }
         first = false;
-        body += QUrl::toPercentEncoding(param.first, QByteArrayLiteral("[]"));
+        body += encodeKey(param.first);
         body += '=';
-        body += QUrl::toPercentEncoding(param.second);
+        const QByteArray valUtf8 = param.second.toUtf8();
+        const std::string encodedVal = muzaiten::native::urlEncodeComponent(
+            std::string_view(valUtf8.constData(), static_cast<size_t>(valUtf8.size())));
+        body.append(encodedVal.data(), static_cast<qsizetype>(encodedVal.size()));
     }
     return body;
 }

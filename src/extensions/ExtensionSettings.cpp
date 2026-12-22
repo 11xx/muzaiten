@@ -1,22 +1,23 @@
 #include "extensions/ExtensionSettings.h"
 
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
+#include "native/Fs.h"
+#include "native/Utf8.h"
+
 #include <QJsonDocument>
-#include <QRegularExpression>
-#include <QSaveFile>
 #include <QSet>
-#include <QStringDecoder>
 #include <QStringList>
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <limits>
+#include <string>
+#include <string_view>
 #include <utility>
 
 #ifdef Q_OS_UNIX
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -82,10 +83,20 @@ bool isForbiddenSecretKey(const QString &key)
         QStringLiteral("apikey"),
         QStringLiteral("authorization"),
     };
-    static const QRegularExpression separatorRe(QStringLiteral("[_-]+"));
-    const QStringList parts = lower.split(separatorRe, Qt::SkipEmptyParts);
-    for (const QString &part : parts) {
-        if (forbiddenTokens.contains(part)) return true;
+    qsizetype start = 0;
+    const qsizetype len = lower.size();
+    while (start < len) {
+        while (start < len && (lower[start] == QLatin1Char('_') || lower[start] == QLatin1Char('-'))) {
+            ++start;
+        }
+        qsizetype end = start;
+        while (end < len && lower[end] != QLatin1Char('_') && lower[end] != QLatin1Char('-')) {
+            ++end;
+        }
+        if (end > start && forbiddenTokens.contains(lower.mid(start, end - start))) {
+            return true;
+        }
+        start = end;
     }
     QString normalized = lower;
     normalized.replace(QLatin1Char('-'), QLatin1Char('_'));
@@ -116,16 +127,39 @@ bool hasOnlyKeys(const QJsonObject &obj, const QSet<QString> &allowed)
 
 bool fsyncDirectory(const QString &dirPath)
 {
-#ifdef Q_OS_UNIX
-    const int fd = ::open(QFile::encodeName(dirPath).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) return false;
-    const bool ok = ::fsync(fd) == 0;
-    ::close(fd);
-    return ok;
-#else
-    Q_UNUSED(dirPath);
+    return muzaiten::native::fsyncDir(std::filesystem::path(dirPath.toStdString())).has_value();
+}
+
+bool isValidKeyToken(QStringView s) noexcept
+{
+    if (s.isEmpty() || s.size() > 48) return false;
+    for (const QChar c : s) {
+        const char16_t u = c.unicode();
+        const bool ok = (u >= u'A' && u <= u'Z') || (u >= u'a' && u <= u'z')
+            || (u >= u'0' && u <= u'9') || u == u'_' || u == u'-';
+        if (!ok) return false;
+    }
     return true;
-#endif
+}
+
+bool isValidChoiceIdToken(QStringView s) noexcept
+{
+    if (s.isEmpty() || s.size() > 64) return false;
+    const auto isAlnum = [](char16_t u) noexcept {
+        return (u >= u'A' && u <= u'Z') || (u >= u'a' && u <= u'z') || (u >= u'0' && u <= u'9');
+    };
+    if (!isAlnum(s[0].unicode())) return false;
+    for (qsizetype i = 1; i < s.size(); ++i) {
+        const char16_t u = s[i].unicode();
+        if (!isAlnum(u) && u != u'.' && u != u'_' && u != u'-') return false;
+    }
+    return true;
+}
+
+bool isPathSymlink(const std::filesystem::path &p) noexcept
+{
+    struct stat st{};
+    return ::lstat(p.c_str(), &st) == 0 && S_ISLNK(st.st_mode);
 }
 
 } // namespace
@@ -143,8 +177,16 @@ QString typeName(ExtensionSettingType type)
 
 bool isValidExtensionId(const QString &extensionId)
 {
-    static const QRegularExpression idPattern(QStringLiteral("\\A[a-z0-9][a-z0-9.-]{0,63}\\z"));
-    return idPattern.match(extensionId).hasMatch();
+    if (extensionId.isEmpty() || extensionId.size() > 64) return false;
+    const auto isLowerAlnum = [](char16_t u) noexcept {
+        return (u >= u'a' && u <= u'z') || (u >= u'0' && u <= u'9');
+    };
+    if (!isLowerAlnum(extensionId[0].unicode())) return false;
+    for (qsizetype i = 1; i < extensionId.size(); ++i) {
+        const char16_t u = extensionId[i].unicode();
+        if (!isLowerAlnum(u) && u != u'.' && u != u'-') return false;
+    }
+    return true;
 }
 
 std::expected<QVector<ExtensionSettingDefinition>, QString> parseManifestSettings(const QJsonValue &raw)
@@ -159,8 +201,6 @@ std::expected<QVector<ExtensionSettingDefinition>, QString> parseManifestSetting
         return std::unexpected(QStringLiteral("Extension manifest declares more than 24 settings"));
     }
 
-    static const QRegularExpression keyPattern(QStringLiteral("\\A[A-Za-z0-9_-]{1,48}\\z"));
-    static const QRegularExpression choiceIdPattern(QStringLiteral("\\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\\z"));
     static const QSet<QString> boolKeys{
         QStringLiteral("key"), QStringLiteral("type"), QStringLiteral("label"),
         QStringLiteral("description"), QStringLiteral("default"),
@@ -191,7 +231,7 @@ std::expected<QVector<ExtensionSettingDefinition>, QString> parseManifestSetting
             return std::unexpected(QStringLiteral("Extension setting key must be a string"));
         }
         const QString key = keyVal.toString();
-        if (key.size() > kKeyMaxLength || !keyPattern.match(key).hasMatch()) {
+        if (key.size() > kKeyMaxLength || !isValidKeyToken(key)) {
             return std::unexpected(QStringLiteral("Invalid extension setting key"));
         }
         if (seenKeys.contains(key)) {
@@ -268,7 +308,7 @@ std::expected<QVector<ExtensionSettingDefinition>, QString> parseManifestSetting
                 }
                 const QString optId = optIdVal.toString();
                 const QString optLabel = optLabelVal.toString();
-                if (optId.size() > kChoiceIdMaxLength || !choiceIdPattern.match(optId).hasMatch()
+                if (optId.size() > kChoiceIdMaxLength || !isValidChoiceIdToken(optId)
                     || seenOptionIds.contains(optId)
                     || !isValidPlainText(optLabel, kLabelMaxBytes, false)) {
                     return std::unexpected(QStringLiteral("Invalid or duplicate choice option"));
@@ -454,28 +494,26 @@ QJsonArray schemaToJson(const QVector<ExtensionSettingDefinition> &schema)
 QString storeFilePath(const QString &settingsDir, const QString &extensionId)
 {
     if (settingsDir.isEmpty() || !isValidExtensionId(extensionId)) return {};
-    return QDir(settingsDir).filePath(extensionId + QStringLiteral(".json"));
+    const auto p = std::filesystem::path(settingsDir.toStdString()) / (extensionId.toStdString() + ".json");
+    return QString::fromStdString(p.string());
 }
 
 QJsonObject loadStoredValues(const QString &settingsDir, const QString &extensionId)
 {
     const QString path = storeFilePath(settingsDir, extensionId);
     if (path.isEmpty()) return {};
-    const QFileInfo dirInfo(settingsDir);
-    if (dirInfo.isSymLink()) return {};
-    const QFileInfo fileInfo(path);
-    if (!fileInfo.exists() || !fileInfo.isFile() || fileInfo.isSymLink() || fileInfo.size() > kMaxStoreFileBytes) {
+    const std::filesystem::path dirFs(settingsDir.toStdString());
+    if (isPathSymlink(dirFs)) return {};
+    const std::filesystem::path fileFs(path.toStdString());
+    struct stat st{};
+    if (::lstat(fileFs.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > kMaxStoreFileBytes) {
         return {};
     }
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) return {};
-    const QByteArray bytes = file.read(kMaxStoreFileBytes + 1);
-    if (bytes.size() > kMaxStoreFileBytes) return {};
-    QStringDecoder decoder(QStringDecoder::Utf8, QStringConverter::Flag::Stateless);
-    [[maybe_unused]] const QString decoded = decoder.decode(bytes);
-    if (decoder.hasError()) return {};
+    auto content = muzaiten::native::readFileText(fileFs, static_cast<size_t>(kMaxStoreFileBytes));
+    if (!content || !muzaiten::native::isValidUtf8(*content)) return {};
     QJsonParseError parseError;
-    const QJsonDocument doc = QJsonDocument::fromJson(bytes, &parseError);
+    const QJsonDocument doc = QJsonDocument::fromJson(
+        QByteArray(content->data(), static_cast<qsizetype>(content->size())), &parseError);
     if (parseError.error != QJsonParseError::NoError || !doc.isObject()) return {};
     const QJsonObject root = doc.object();
     if (root.value(QStringLiteral("format")).toString() != QLatin1String(kStoreFormat)
@@ -495,14 +533,14 @@ bool saveStoredValues(const QString &settingsDir, const QString &extensionId,
     };
     const QString path = storeFilePath(settingsDir, extensionId);
     if (path.isEmpty()) return fail(QStringLiteral("Invalid extension settings path"));
-    const QFileInfo dirInfo(settingsDir);
-    if (dirInfo.isSymLink()) return fail(QStringLiteral("Refusing symlinked extension settings directory"));
-    if (!QDir().mkpath(settingsDir)) return fail(QStringLiteral("Cannot create extension settings directory"));
-    if (!QFile::setPermissions(settingsDir, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner)) {
-        return fail(QStringLiteral("Cannot make the extension settings directory private"));
+    const std::filesystem::path dirFs(settingsDir.toStdString());
+    if (isPathSymlink(dirFs)) return fail(QStringLiteral("Refusing symlinked extension settings directory"));
+    if (!muzaiten::native::ensurePrivateDir(dirFs)) {
+        return fail(QStringLiteral("Cannot create extension settings directory"));
     }
-    const QFileInfo fileInfo(path);
-    if (fileInfo.isSymLink() || (fileInfo.exists() && !fileInfo.isFile())) {
+    const std::filesystem::path fileFs(path.toStdString());
+    struct stat st{};
+    if (::lstat(fileFs.c_str(), &st) == 0 && !S_ISREG(st.st_mode)) {
         return fail(QStringLiteral("Refusing non-regular extension settings file"));
     }
 
@@ -512,31 +550,11 @@ bool saveStoredValues(const QString &settingsDir, const QString &extensionId,
         {QStringLiteral("values"), values},
     };
     const QByteArray bytes = QJsonDocument(payload).toJson(QJsonDocument::Compact);
-
-    QSaveFile file(path);
-    file.setDirectWriteFallback(false);
-    if (!file.open(QIODevice::WriteOnly)) {
-        return fail(QStringLiteral("Cannot open extension settings file for writing"));
-    }
-    if (!file.setPermissions(QFile::ReadOwner | QFile::WriteOwner)) {
-        file.cancelWriting();
-        return fail(QStringLiteral("Cannot make the extension settings file private"));
-    }
-    if (file.write(bytes) != bytes.size() || !file.flush()) {
-        file.cancelWriting();
-        return fail(QStringLiteral("Cannot write extension settings file"));
-    }
-#ifdef Q_OS_UNIX
-    if (::fsync(file.handle()) != 0) {
-        file.cancelWriting();
-        return fail(QStringLiteral("Cannot sync extension settings file"));
-    }
-#endif
-    if (!file.commit()) {
+    if (!muzaiten::native::atomicWriteFile(
+            fileFs,
+            std::string_view(bytes.constData(), static_cast<size_t>(bytes.size())),
+            0600)) {
         return fail(QStringLiteral("Cannot atomically commit extension settings file"));
-    }
-    if (!fsyncDirectory(settingsDir)) {
-        return fail(QStringLiteral("Cannot sync extension settings directory"));
     }
     return true;
 }
@@ -549,13 +567,17 @@ bool resetStoredValues(const QString &settingsDir, const QString &extensionId, Q
     };
     const QString path = storeFilePath(settingsDir, extensionId);
     if (path.isEmpty()) return fail(QStringLiteral("Invalid extension settings path"));
-    const QFileInfo dirInfo(settingsDir);
-    if (dirInfo.isSymLink()) return fail(QStringLiteral("Refusing symlinked extension settings directory"));
-    const QFileInfo fileInfo(path);
-    if (fileInfo.isSymLink()) return fail(QStringLiteral("Refusing symlinked extension settings file"));
-    if (!fileInfo.exists()) return true;
-    if (!fileInfo.isFile()) return fail(QStringLiteral("Refusing non-regular extension settings file"));
-    if (!QFile::remove(path)) {
+    const std::filesystem::path dirFs(settingsDir.toStdString());
+    if (isPathSymlink(dirFs)) return fail(QStringLiteral("Refusing symlinked extension settings directory"));
+    const std::filesystem::path fileFs(path.toStdString());
+    struct stat st{};
+    if (::lstat(fileFs.c_str(), &st) != 0) {
+        if (errno == ENOENT) return true;
+        return fail(QStringLiteral("Cannot remove extension settings file"));
+    }
+    if (S_ISLNK(st.st_mode)) return fail(QStringLiteral("Refusing symlinked extension settings file"));
+    if (!S_ISREG(st.st_mode)) return fail(QStringLiteral("Refusing non-regular extension settings file"));
+    if (::unlink(fileFs.c_str()) != 0) {
         return fail(QStringLiteral("Cannot remove extension settings file"));
     }
     if (!fsyncDirectory(settingsDir)) {

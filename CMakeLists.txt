@@ -923,7 +923,7 @@ add_library(muzaiten_player STATIC ${MUZAITEN_PLAYER_SOURCES})
 set_target_properties(muzaiten_player PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_player)
 muzaiten_use_qt_pch(muzaiten_player)
-target_link_libraries(muzaiten_player PUBLIC muzaiten_core Qt6::Core PRIVATE muzaiten_musicdata PkgConfig::GLIB)
+target_link_libraries(muzaiten_player PUBLIC muzaiten_core Qt6::Core PRIVATE muzaiten_musicdata muzaiten_native PkgConfig::GLIB)
 
 add_library(muzaiten_playback STATIC ${MUZAITEN_PLAYBACK_SOURCES})
 set_target_properties(muzaiten_playback PROPERTIES AUTOMOC ON)
@@ -964,7 +964,7 @@ add_library(muzaiten_mpris STATIC ${MUZAITEN_MPRIS_SOURCES})
 set_target_properties(muzaiten_mpris PROPERTIES AUTOMOC ON)
 muzaiten_configure_library(muzaiten_mpris)
 muzaiten_use_qt_pch(muzaiten_mpris)
-target_link_libraries(muzaiten_mpris PUBLIC muzaiten_core muzaiten_player Qt6::Core PRIVATE muzaiten_db PkgConfig::SYSTEMD)
+target_link_libraries(muzaiten_mpris PUBLIC muzaiten_core muzaiten_player Qt6::Core PRIVATE muzaiten_db muzaiten_native PkgConfig::SYSTEMD)
 
 add_library(muzaiten_catalogue_search STATIC
     src/projections/CatalogueCompiler.cpp

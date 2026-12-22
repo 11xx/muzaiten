@@ -1,10 +1,8 @@
 #include "core/AsyncResult.h"
 
-#include <QDateTime>
-#include <QMutex>
-#include <QMutexLocker>
-
+#include <chrono>
 #include <deque>
+#include <mutex>
 
 namespace Async {
 namespace {
@@ -12,7 +10,7 @@ namespace {
 constexpr std::size_t kMaxDiagnosticEntries = 200;
 
 struct DiagnosticRing {
-    QMutex mutex;
+    std::mutex mutex;
     std::deque<DiagnosticEntry> entries;
 };
 
@@ -171,7 +169,9 @@ void recordDiagnostic(const QString &surface, const Error &error)
     }
     const ErrorKind kind = error.kind == ErrorKind::None ? ErrorKind::IoFault : error.kind;
     DiagnosticEntry entry;
-    entry.timestampMs = QDateTime::currentMSecsSinceEpoch();
+    entry.timestampMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
     entry.surface = surface;
     entry.kind = kind;
     entry.code = error.code.isEmpty() ? errorKindCode(kind) : error.code;
@@ -182,7 +182,7 @@ void recordDiagnostic(const QString &surface, const Error &error)
     entry.observed = error.observed;
 
     auto &ring = diagnosticRing();
-    QMutexLocker locker(&ring.mutex);
+    std::scoped_lock locker(ring.mutex);
     if (ring.entries.size() >= kMaxDiagnosticEntries) {
         ring.entries.pop_front();
     }
@@ -192,7 +192,7 @@ void recordDiagnostic(const QString &surface, const Error &error)
 QVector<DiagnosticEntry> recentDiagnostics()
 {
     auto &ring = diagnosticRing();
-    QMutexLocker locker(&ring.mutex);
+    std::scoped_lock locker(ring.mutex);
     QVector<DiagnosticEntry> out;
     out.reserve(static_cast<qsizetype>(ring.entries.size()));
     for (const auto &entry : ring.entries) {
@@ -204,7 +204,7 @@ QVector<DiagnosticEntry> recentDiagnostics()
 void clearDiagnostics()
 {
     auto &ring = diagnosticRing();
-    QMutexLocker locker(&ring.mutex);
+    std::scoped_lock locker(ring.mutex);
     ring.entries.clear();
 }
 

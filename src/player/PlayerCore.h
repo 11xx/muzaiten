@@ -11,7 +11,7 @@
 #include <QDeadlineTimer>
 #include <QHash>
 #include <QObject>
-#include <QRandomGenerator>
+#include <random>
 #include <QSet>
 #include <QStringList>
 #include <QTimer>
@@ -798,7 +798,7 @@ private:
     quint64 m_shufflePoolVersion = 1;
     // Counts provider installations or replacements (setRandomTrackProvider / setRadioProvider).
     quint64 m_providerRevision = 1;
-    QRandomGenerator m_random{QRandomGenerator::global()->generate()};
+    std::mt19937 m_random{std::random_device{}()};
     // Queue rows already played in the current shuffle cycle (includes current).
     QSet<int> m_shuffleVisited;
     // Previously-current rows, for retracing under shuffle on Previous (back trail).

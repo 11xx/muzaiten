@@ -1,9 +1,8 @@
 #include "scrobble/ListenBrainzScrobbler.h"
 
+#include "native/Crypto.h"
 #include "scrobble/ListenBrainzUrl.h"
 
-#include <QCryptographicHash>
-#include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLoggingCategory>
@@ -11,6 +10,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <string>
+#include <string_view>
 
 Q_LOGGING_CATEGORY(listenBrainzLog, "muzaiten.listenbrainz")
 
@@ -50,6 +51,13 @@ void addArrayIfPresent(QJsonObject &object, const QString &key, const QString &v
     }
 }
 
+qint64 currentWallSecs() noexcept
+{
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
 } // namespace
 
 ListenBrainzScrobbler::ListenBrainzScrobbler(QObject *parent)
@@ -78,23 +86,28 @@ ListenBrainzScrobbler::~ListenBrainzScrobbler()
 
 QString ListenBrainzScrobbler::RouteKey::digest() const
 {
-    QCryptographicHash hash(QCryptographicHash::Sha256);
-    const auto feed = [&hash](QByteArrayView bytes) {
-        hash.addData(QByteArray::number(bytes.size()));
-        hash.addData(QByteArrayView(":"));
-        hash.addData(bytes);
-        hash.addData(QByteArrayView(";"));
+    muzaiten::native::Sha256Hasher hash;
+    const auto feed = [&hash](std::string_view bytes) {
+        const std::string lenStr = std::to_string(bytes.size());
+        hash.update(lenStr);
+        hash.update(":");
+        hash.update(bytes);
+        hash.update(";");
     };
-    feed(QByteArrayLiteral("muzaiten.scrobble.route.v1"));
-    feed(QByteArrayLiteral("listenbrainz"));
-    feed(destinationId.toUtf8());
-    feed(apiRoot.toUtf8());
-    feed(token.toUtf8());
-    feed(historyPath.toUtf8());
-    feed(deliveryPath.file.path().toUtf8());
-    feed(deliveryPath.generation.toUtf8());
-    feed(deliveryPath.legacyBridge ? QByteArrayLiteral("1") : QByteArrayLiteral("0"));
-    return QString::fromLatin1(hash.result().toHex());
+    const auto feedQ = [&feed](const QString &value) {
+        const QByteArray utf8 = value.toUtf8();
+        feed(std::string_view(utf8.constData(), static_cast<size_t>(utf8.size())));
+    };
+    feed("muzaiten.scrobble.route.v1");
+    feed("listenbrainz");
+    feedQ(destinationId);
+    feedQ(apiRoot);
+    feedQ(token);
+    feedQ(historyPath);
+    feedQ(deliveryPath.file.path());
+    feedQ(deliveryPath.generation);
+    feed(deliveryPath.legacyBridge ? "1" : "0");
+    return QString::fromStdString(hash.finalizeHex());
 }
 
 ListenBrainzScrobbler::RouteKey ListenBrainzScrobbler::currentRoute() const
@@ -456,7 +469,7 @@ void ListenBrainzScrobbler::resendNowPlaying()
     }
     // Rate-limit to avoid flooding ListenBrainz when the user rapidly toggles
     // play/pause or the offline switch.
-    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    const qint64 now = currentWallSecs();
     if (now - m_lastPlayingNowSecs >= kPlayingNowResubmitMinSecs) {
         submitPlayingNow(m_currentTrack);
     }
@@ -633,14 +646,14 @@ void ListenBrainzScrobbler::submitPlayingNow(const Track &track)
     body.insert(QStringLiteral("listen_type"), QStringLiteral("playing_now"));
     body.insert(QStringLiteral("payload"), payload);
     if (submitPayload(body, SubmissionKind::PlayingNow)) {
-        m_lastPlayingNowSecs = QDateTime::currentSecsSinceEpoch();
+        m_lastPlayingNowSecs = currentWallSecs();
         m_announcedPlayingNowPath = track.path;
     }
 }
 
 void ListenBrainzScrobbler::submitPlayingNowForTrackStart(const Track &track)
 {
-    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    const qint64 now = currentWallSecs();
     if (m_lastPlayingNowSecs == 0 || now - m_lastPlayingNowSecs >= kTrackStartPlayingNowMinSecs) {
         m_hasPendingTrackStartPlayingNow = false;
         m_trackStartPlayingNowTimer->stop();

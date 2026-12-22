@@ -25,7 +25,7 @@ public:
     explicit PlayEventRecorder(QObject *parent = nullptr);
 
     // Injects the millisecond wall-clock source. Defaults to
-    // QDateTime::currentMSecsSinceEpoch(); tests supply a mutable fake.
+    // system_clock wall milliseconds; tests supply a mutable fake.
     void setClock(std::function<qint64()> clock);
 
 public slots:

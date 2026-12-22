@@ -16670,9 +16670,9 @@ void RuntimeIpcV2Test::auditHardeningPolicyTierRoutesArtworkBackpressureAndDefer
     const quint64 adminConnId = ipc->m_artworkSyncClients.cbegin().key();
     QVERIFY(adminConnId != 0);
 
-    QVector<QUuid> syntheticRoutes;
+    QVector<QString> syntheticRoutes;
     for (int i = 0; i < 64; ++i) {
-        const QUuid rid = QUuid::createUuid();
+        const QString rid = QUuid::createUuid().toString(QUuid::WithoutBraces);
         RuntimeIpcV2::CatalogueRouteState st;
         st.routeId = rid;
         st.clientId = adminConnId;
@@ -16687,7 +16687,7 @@ void RuntimeIpcV2Test::auditHardeningPolicyTierRoutesArtworkBackpressureAndDefer
     });
     QVERIFY(!openOverCap.value(u"ok"_s).toBool());
     QCOMPARE(openOverCap.value(u"code"_s).toString(), u"limit-exceeded"_s);
-    for (const QUuid &rid : syntheticRoutes) {
+    for (const QString &rid : syntheticRoutes) {
         ipc->m_catalogueRoutes.remove(rid);
     }
 

@@ -1,8 +1,9 @@
 #include "player/PlaybackSessionTracker.h"
 
-#include <QDateTime>
-#include <QUuid>
+#include "native/Crypto.h"
+
 #include <algorithm>
+#include <chrono>
 
 namespace {
 QString kindName(PlaybackSessionEvent::Kind kind)
@@ -97,7 +98,8 @@ qint64 PlaybackSessionTracker::wallNowMs() const
 {
     if (m_wallClock) return m_wallClock();
     if (m_monotonicClock) return m_monotonicClock();
-    return QDateTime::currentMSecsSinceEpoch();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
 void PlaybackSessionTracker::startMonotonicClock()
@@ -148,7 +150,7 @@ void PlaybackSessionTracker::applySource(const PlayableSource &source)
     m_event.connectionId = !source.connectionId.isEmpty() ? source.connectionId : source.lease.connectionId;
     m_event.connectionGeneration = source.connectionGeneration > 0 ? source.connectionGeneration : source.lease.connectionGeneration;
     if (source.lease.valid() && m_event.leaseCorrelation.isEmpty())
-        m_event.leaseCorrelation = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        m_event.leaseCorrelation = QString::fromStdString(muzaiten::native::randomUuidV4());
     if (!source.listingId.isEmpty()) m_event.listingId = source.listingId;
     m_event.requestedRendition = source.requestedRendition;
     m_event.actualRendition = source.actualRendition;
@@ -187,7 +189,7 @@ void PlaybackSessionTracker::stage(const Track &track, const PlayableSource &sou
 void PlaybackSessionTracker::begin(const QString &gaplessFrom)
 {
     if (!m_staged || m_started) return;
-    m_event.sessionId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    m_event.sessionId = QString::fromStdString(muzaiten::native::randomUuidV4());
     m_event.gaplessFrom = gaplessFrom;
     m_started = true;
     emitEvent(PlaybackSessionEvent::Kind::Started);
@@ -199,7 +201,7 @@ PlaybackSessionEvent PlaybackSessionTracker::prepareDurableStart(bool userResume
     if (userResume) m_event.userInitiated = true;
     m_admitting = true;
     m_started = true;
-    m_event.sessionId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    m_event.sessionId = QString::fromStdString(muzaiten::native::randomUuidV4());
     m_event.kind = PlaybackSessionEvent::Kind::Started;
     m_event.atMs = wallNowMs();
     ++m_event.eventSeq;
@@ -317,7 +319,7 @@ void PlaybackSessionTracker::recordResolveFailed(const Track &track, const QStri
                                                  const QString &mediaPath)
 {
     PlaybackSessionEvent terminal;
-    terminal.sessionId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    terminal.sessionId = QString::fromStdString(muzaiten::native::randomUuidV4());
     terminal.eventSeq = 1;
     terminal.kind = PlaybackSessionEvent::Kind::Ended;
     terminal.trackPath = mediaPath.isEmpty() ? track.path : mediaPath;

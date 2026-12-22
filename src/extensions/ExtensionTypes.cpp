@@ -1,6 +1,17 @@
 #include "extensions/ExtensionTypes.h"
 #include <QJsonArray>
-#include <QRegularExpression>
+
+namespace {
+bool isLowerHexOfLength(QStringView s, qsizetype expectedLen) noexcept
+{
+    if (s.size() != expectedLen) return false;
+    for (const QChar c : s) {
+        const char16_t u = c.unicode();
+        if (!((u >= u'0' && u <= u'9') || (u >= u'a' && u <= u'f'))) return false;
+    }
+    return true;
+}
+} // namespace
 
 bool extensionPositiveInteger(const QJsonValue &value, qint64 &out)
 {
@@ -43,9 +54,8 @@ std::optional<ExtensionArtworkDescriptor> ExtensionArtworkDescriptor::parse(cons
     if (const QJsonValue shaVal = obj.value(QStringLiteral("sha256"));
         !shaVal.isUndefined() && !shaVal.isNull()) {
         if (!shaVal.isString()) return std::nullopt;
-        static const QRegularExpression hex64(QStringLiteral("\\A[0-9a-f]{64}\\z"));
         const QString hex = shaVal.toString();
-        if (!hex64.match(hex).hasMatch()) return std::nullopt;
+        if (!isLowerHexOfLength(hex, 64)) return std::nullopt;
         out.sha256 = QByteArray::fromHex(hex.toLatin1());
     }
     const auto readDimension = [&](const QString &key, std::optional<int> &target) -> bool {
@@ -75,8 +85,7 @@ std::optional<ExtensionConnectionRef> ExtensionConnectionRef::read(const QJsonOb
 {
     const QString id = object.value(QStringLiteral("connection")).toString();
     qint64 generation = 0;
-    static const QRegularExpression format(QStringLiteral("\\A[0-9a-f]{32}\\z"));
-    if (id == QLatin1String("@extension") || !format.match(id).hasMatch()
+    if (id == QLatin1String("@extension") || !isLowerHexOfLength(id, 32)
         || !extensionPositiveInteger(object.value(QStringLiteral("generation")), generation)) return {};
     return ExtensionConnectionRef{id, generation};
 }

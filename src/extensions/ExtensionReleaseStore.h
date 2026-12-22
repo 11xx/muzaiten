@@ -1,12 +1,12 @@
 #pragma once
 
 #include <QJsonObject>
+#include <QList>
 #include <QObject>
-#include <QPointer>
 #include <QStringList>
+#include <atomic>
 #include <functional>
-
-class QProcess;
+#include <memory>
 
 class ExtensionReleaseStore {
 public:
@@ -26,5 +26,5 @@ private:
     QString m_root;
     QJsonObject m_records;
     QStringList m_unreadable;
-    QList<QPointer<QProcess>> m_workers;
+    QList<std::shared_ptr<std::atomic<bool>>> m_workerCancels;
 };

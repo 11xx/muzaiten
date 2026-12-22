@@ -517,7 +517,7 @@ Async::RequestId CoreClient::barrier(QObject *context, std::function<void()> don
     return query(context, [](AppCore &) { return QJsonObject{}; },
                  [done = std::move(done)](Async::Result<QJsonObject>) { if (done) done(); });
 }
-void CoreClient::sendCatalogue(QUuid route, quint64 serial, std::function<void(ExtensionHost &)> work)
+void CoreClient::sendCatalogue(QString route, quint64 serial, std::function<void(ExtensionHost &)> work)
 {
     queryValue(this, [work = std::move(work)](AppCore &core) {
         auto *host = core.extensionHost();
@@ -860,13 +860,13 @@ void CoreClient::admitExtensionTracks(QObject *context, QVector<Track> tracks,
     });
 }
 
-void CoreClient::openCatalogue(QUuid route, quint64 serial, QString extension, QString destination)
+void CoreClient::openCatalogue(QString route, quint64 serial, QString extension, QString destination)
 {
     sendCatalogue(route, serial, [route, serial, extension = std::move(extension), destination = std::move(destination)](ExtensionHost &host) {
         host.openCatalogueRoute(route, serial, extension, destination);
     });
 }
-void CoreClient::queryCatalogue(QUuid route, quint64 serial, ExtensionCatalogue::Query request,
+void CoreClient::queryCatalogue(QString route, quint64 serial, ExtensionCatalogue::Query request,
                                 const QString &accountPin)
 {
     sendCatalogue(route, serial, [route, serial, request = std::move(request), accountPin](ExtensionHost &host) mutable {
@@ -897,7 +897,7 @@ void CoreClient::admitCatalogue(QObject &requester, ExtensionCatalogue::Admissio
             finish(std::unexpected(CoreError{CoreErrorCode::Unopened, "Catalogue runtime is unavailable"}));
     });
 }
-void CoreClient::closeCatalogueDetail(QUuid route)
+void CoreClient::closeCatalogueDetail(QString route)
 {
     post([route](AppCore &core) { if (auto *host = core.extensionHost()) host->closeCatalogueDetail(route); });
 }
@@ -913,13 +913,13 @@ void CoreClient::requestCatalogueArtwork(ExtensionArtwork::RouteRequest request)
         if (!result.ok() || !*result.value) emit catalogueArtworkUpdated({route, token, {}, {}});
     });
 }
-void CoreClient::requestPlaybackArtwork(QUuid handle, std::optional<ExtensionArtwork::CachedRendition> cached)
+void CoreClient::requestPlaybackArtwork(QString handle, std::optional<ExtensionArtwork::CachedRendition> cached)
 {
     post([handle, cached = std::move(cached)](AppCore &core) mutable {
         core.extensionHost()->requestPlaybackArtwork(handle, std::move(cached));
     });
 }
-void CoreClient::closeCatalogue(QUuid route)
+void CoreClient::closeCatalogue(QString route)
 {
     post([route](AppCore &core) { if (auto *host = core.extensionHost()) host->closeCatalogueRoute(route); });
 }

@@ -1,23 +1,23 @@
 #include "ipc/IpcServer.h"
 #include "ipc/IpcSocket.h"
+#include "native/Crypto.h"
+#include "native/Fs.h"
 
-#include <QCryptographicHash>
-#include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
-#include <QLockFile>
 #include <QMetaObject>
 #include <QPointer>
 #include <QSet>
 #include <QSocketNotifier>
-#include <QUrl>
-#include <QUrlQuery>
 
 #include <algorithm>
 #include <cerrno>
+#include <filesystem>
 #include <limits>
 #include <mutex>
+#include <string>
+#include <string_view>
 #include <utility>
 
 #include <poll.h>
@@ -231,12 +231,91 @@ QByteArray computeCanonicalPayloadHash(const QString &command, const QJsonObject
     for (const QString &k : envelopeKeys) {
         stripped.remove(k);
     }
-    QCryptographicHash hash(QCryptographicHash::Sha256);
+    muzaiten::native::Sha256Hasher hash;
     const QByteArray cmdUtf8 = command.toUtf8();
-    hash.addData(cmdUtf8);
-    hash.addData(QByteArrayView("\x1f", 1));
-    hash.addData(QJsonDocument(stripped).toJson(QJsonDocument::Compact));
-    return hash.result();
+    hash.update(std::string_view(cmdUtf8.constData(), static_cast<size_t>(cmdUtf8.size())));
+    hash.update(std::string_view("\x1f", 1));
+    const QByteArray body = QJsonDocument(stripped).toJson(QJsonDocument::Compact);
+    hash.update(std::string_view(body.constData(), static_cast<size_t>(body.size())));
+    const auto digest = hash.finalizeBytes();
+    return QByteArray(reinterpret_cast<const char *>(digest.data()), static_cast<qsizetype>(digest.size()));
+}
+
+QString verifyLastFmAuthUrl(const QString &raw)
+{
+    const std::string s = raw.toStdString();
+    constexpr std::string_view kPrefix = "https://www.last.fm/api/auth/?";
+    if (!std::string_view(s).starts_with(kPrefix)) {
+        return {};
+    }
+    const std::string_view rest = std::string_view(s).substr(kPrefix.size());
+    if (rest.empty()) {
+        return {};
+    }
+    for (const char c : rest) {
+        const auto u = static_cast<unsigned char>(c);
+        if (u <= 0x20 || u >= 0x7F || c == '#' || c == '"' || c == '\'' || c == '<' || c == '>') {
+            return {};
+        }
+    }
+    const auto hexDigit = [](char c) noexcept -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    const auto decodePercent = [&](std::string_view sv, std::string &out) -> bool {
+        out.clear();
+        out.reserve(sv.size());
+        for (size_t i = 0; i < sv.size(); ++i) {
+            if (sv[i] == '%') {
+                if (i + 2 >= sv.size()) return false;
+                const int hi = hexDigit(sv[i + 1]);
+                const int lo = hexDigit(sv[i + 2]);
+                if (hi < 0 || lo < 0) return false;
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+            } else {
+                out.push_back(sv[i]);
+            }
+        }
+        return true;
+    };
+    size_t pos = 0;
+    size_t itemCount = 0;
+    std::string decodedKey;
+    std::string decodedVal;
+    std::string rebuilt(kPrefix);
+    while (pos <= rest.size()) {
+        const size_t amp = rest.find('&', pos);
+        const std::string_view part = (amp == std::string_view::npos)
+            ? rest.substr(pos)
+            : rest.substr(pos, amp - pos);
+        if (!part.empty()) {
+            const size_t eq = part.find('=');
+            const std::string_view keyPart = eq == std::string_view::npos ? part : part.substr(0, eq);
+            const std::string_view valPart = eq == std::string_view::npos ? std::string_view{} : part.substr(eq + 1);
+            if (!decodePercent(keyPart, decodedKey) || !decodePercent(valPart, decodedVal)) {
+                return {};
+            }
+            if (decodedKey != "api_key" && decodedKey != "token") {
+                return {};
+            }
+            if (itemCount > 0) rebuilt.push_back('&');
+            rebuilt.append(muzaiten::native::urlEncodeComponent(decodedKey));
+            if (eq != std::string_view::npos) {
+                rebuilt.push_back('=');
+                rebuilt.append(muzaiten::native::urlEncodeComponent(decodedVal));
+            }
+            ++itemCount;
+        }
+        if (amp == std::string_view::npos) break;
+        pos = amp + 1;
+    }
+    if (itemCount == 0) {
+        return {};
+    }
+    return QString::fromStdString(rebuilt);
 }
 
 } // namespace
@@ -257,8 +336,8 @@ bool IpcServer::ProfileLock::acquire(const QString &stateDir)
         m_lastError = QStringLiteral("another muzaiten instance already owns %1").arg(lockPath);
         return false;
     }
-    auto fileLock = std::make_unique<QLockFile>(lockPath);
-    if (!fileLock->tryLock(0)) {
+    auto fileLock = std::make_unique<muzaiten::native::LockFile>(std::filesystem::path(lockPath.toStdString()));
+    if (!fileLock->tryLock()) {
         m_lastError = QStringLiteral("another muzaiten instance already owns %1").arg(lockPath);
         return false;
     }
@@ -354,8 +433,9 @@ bool IpcServer::listenForDesktop(const QString &stateDir)
         m_lastError = QStringLiteral("another muzaiten desktop already owns %1").arg(IpcSocket::desktopLockPath(stateDir));
         return false;
     }
-    auto desktopLock = std::make_unique<QLockFile>(IpcSocket::desktopLockPath(stateDir));
-    if (!desktopLock->tryLock(0)) {
+    auto desktopLock = std::make_unique<muzaiten::native::LockFile>(
+        std::filesystem::path(IpcSocket::desktopLockPath(stateDir).toStdString()));
+    if (!desktopLock->tryLock()) {
         m_lastError = QStringLiteral("another muzaiten desktop already owns %1").arg(IpcSocket::desktopLockPath(stateDir));
         return false;
     }
@@ -403,22 +483,7 @@ QByteArray IpcServer::encodeReply(QJsonObject payload, bool hasRequestId, const 
 {
     QString verifiedLastFmAuthUrl;
     if (preserveLastFmAuthUrl && payload.value(QStringLiteral("url")).isString()) {
-        const QUrl parsed(payload.value(QStringLiteral("url")).toString());
-        if (parsed.isValid() && parsed.scheme() == QLatin1String("https")
-            && parsed.host() == QLatin1String("www.last.fm")
-            && parsed.path() == QLatin1String("/api/auth/")) {
-            const QUrlQuery query(parsed);
-            bool querySafe = !query.isEmpty();
-            for (const auto &item : query.queryItems(QUrl::FullyDecoded)) {
-                if (item.first != QLatin1String("api_key") && item.first != QLatin1String("token")) {
-                    querySafe = false;
-                    break;
-                }
-            }
-            if (querySafe) {
-                verifiedLastFmAuthUrl = parsed.toString(QUrl::FullyEncoded);
-            }
-        }
+        verifiedLastFmAuthUrl = verifyLastFmAuthUrl(payload.value(QStringLiteral("url")).toString());
     }
     if (m_redactor != nullptr) {
         payload = m_redactor->redactJson(payload);
@@ -1093,12 +1158,12 @@ bool IpcServer::listen(QString path, QString lockPath)
         return false;
     }
     if (lockPath.isEmpty()) lockPath = path + QStringLiteral(".lock");
-    auto lock = std::make_unique<QLockFile>(lockPath);
-    // Keep QLockFile's default stale lock time so dead-PID locks on this host
+    auto lock = std::make_unique<muzaiten::native::LockFile>(std::filesystem::path(lockPath.toStdString()));
+    // Keep the default stale lock time so dead-PID locks on this host
     // recover immediately, live owners are refused, and aged incomplete
     // lockfiles (for example a 0-byte file left by a crash before PID write)
     // still recover.
-    if (!lock->tryLock(0)) {
+    if (!lock->tryLock()) {
         m_lastError = QStringLiteral("another muzaiten instance already owns %1").arg(lockPath);
         return false;
     }
@@ -1113,7 +1178,7 @@ bool IpcServer::listen(QString path, QString lockPath)
     // A leftover socket file from an unclean shutdown would make listen() fail
     // forever. Only unlink it after taking the per-state lock; unlinking can
     // remove a live Unix socket, so it must not race another starter.
-    const QByteArray encodedPath = QFile::encodeName(path);
+    const QByteArray encodedPath = path.toUtf8();
     const std::string_view pathView(encodedPath.constData(), static_cast<size_t>(encodedPath.size()));
     muzaiten::native::UnixServerSocket::removeSocketFile(pathView);
     if (!m_server.listen(pathView, /*userOnly=*/true)) {

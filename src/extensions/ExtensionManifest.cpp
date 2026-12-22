@@ -3,24 +3,24 @@
 #include "extensions/ExtensionCatalogueWire.h"
 #include "extensions/ExtensionSecrets.h"
 #include "extensions/ExtensionSettings.h"
+#include "native/Crypto.h"
+#include "native/Fs.h"
+#include "native/Utf8.h"
 
-#include <QCryptographicHash>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QRegularExpression>
 #include <QSet>
-#include <QStringDecoder>
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
 #include <fcntl.h>
+#include <filesystem>
 #include <mutex>
+#include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -57,9 +57,52 @@ bool statMatches(const CachedFileDigest &entry, const struct stat &st)
         && entry.ctim.tv_sec == st.st_ctim.tv_sec && entry.ctim.tv_nsec == st.st_ctim.tv_nsec;
 }
 
+bool isLowerAlnumChar(char16_t u) noexcept
+{
+    return (u >= u'a' && u <= u'z') || (u >= u'0' && u <= u'9');
+}
+
+bool matchesIdPattern(QStringView s) noexcept
+{
+    if (s.isEmpty() || s.size() > 64 || !isLowerAlnumChar(s[0].unicode())) return false;
+    for (qsizetype i = 1; i < s.size(); ++i) {
+        const char16_t u = s[i].unicode();
+        if (!isLowerAlnumChar(u) && u != u'.' && u != u'-') return false;
+    }
+    return true;
+}
+
+bool matchesServicePattern(QStringView s) noexcept
+{
+    if (s.isEmpty() || !isLowerAlnumChar(s[0].unicode())) return false;
+    bool prevSep = false;
+    for (qsizetype i = 1; i < s.size(); ++i) {
+        const char16_t u = s[i].unicode();
+        if (u == u'.' || u == u'-') {
+            if (prevSep) return false;
+            prevSep = true;
+        } else if (isLowerAlnumChar(u)) {
+            prevSep = false;
+        } else {
+            return false;
+        }
+    }
+    return !prevSep;
+}
+
+bool matchesItemPattern(QStringView s) noexcept
+{
+    if (s.isEmpty() || !(s[0].unicode() >= u'a' && s[0].unicode() <= u'z')) return false;
+    for (qsizetype i = 1; i < s.size(); ++i) {
+        const char16_t u = s[i].unicode();
+        if (!isLowerAlnumChar(u) && u != u'-') return false;
+    }
+    return true;
+}
+
 bool cachedFileSha256(const QString &canonicalPath, QByteArray &outDigest, qint64 maxBytes = 256LL << 20)
 {
-    const QByteArray encoded = QFile::encodeName(canonicalPath);
+    const QByteArray encoded = canonicalPath.toUtf8();
     struct stat st{};
     if (::stat(encoded.constData(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > maxBytes)
         return false;
@@ -82,7 +125,7 @@ bool cachedFileSha256(const QString &canonicalPath, QByteArray &outDigest, qint6
         ::close(fd);
         return false;
     }
-    QCryptographicHash hash(QCryptographicHash::Sha256);
+    muzaiten::native::Sha256Hasher hash;
     std::array<char, 65536> buf{};
     qint64 total = 0;
     for (;;) {
@@ -98,14 +141,15 @@ bool cachedFileSha256(const QString &canonicalPath, QByteArray &outDigest, qint6
             ::close(fd);
             return false;
         }
-        hash.addData(QByteArrayView(buf.data(), static_cast<qsizetype>(n)));
+        hash.update(std::string_view(buf.data(), static_cast<size_t>(n)));
     }
     const bool stable = ::fstat(fd, &after) == 0 && before.st_dev == after.st_dev && before.st_ino == after.st_ino
         && before.st_size == after.st_size && before.st_mtim.tv_sec == after.st_mtim.tv_sec
         && before.st_mtim.tv_nsec == after.st_mtim.tv_nsec && before.st_ctim.tv_sec == after.st_ctim.tv_sec
         && before.st_ctim.tv_nsec == after.st_ctim.tv_nsec;
     ::close(fd);
-    outDigest = hash.result();
+    const auto digest = hash.finalizeBytes();
+    outDigest = QByteArray(reinterpret_cast<const char *>(digest.data()), static_cast<qsizetype>(digest.size()));
     if (stable) {
         const qint64 nowNs = realtimeNowNs();
         std::scoped_lock lock(cacheMutex);
@@ -125,8 +169,13 @@ namespace ExtensionManifestReader {
 static ExtensionManifest read(const QString &path, bool verifyExecutable)
 {
     ExtensionManifest result;
-    result.path = QFileInfo(path).absoluteFilePath();
-    result.status.id = QFileInfo(path).fileName().chopped(QStringLiteral(".extension.json").size());
+    std::error_code absEc;
+    const std::filesystem::path rawFsPath(path.toStdString());
+    const std::filesystem::path absFsPath = std::filesystem::absolute(rawFsPath, absEc);
+    const std::filesystem::path manifestFsPath = absEc ? rawFsPath : absFsPath.lexically_normal();
+    result.path = QString::fromStdString(manifestFsPath.string());
+    const QString fileName = QString::fromStdString(manifestFsPath.filename().string());
+    result.status.id = fileName.chopped(QStringLiteral(".extension.json").size());
     result.status.name = result.status.id;
     result.status.state = ExtensionStatus::State::Refused;
     auto fail = [&](const QString &message) {
@@ -134,21 +183,18 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
         result.status.lastError = message;
         return result;
     };
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly) || file.size() > 1024 * 1024)
+    const auto fileContent = muzaiten::native::readFileText(rawFsPath, 1024 * 1024);
+    if (!fileContent)
         return fail(QStringLiteral("Cannot read extension manifest within size limit"));
-    const QByteArray bytes = file.readAll();
-    QStringDecoder decoder(QStringDecoder::Utf8, QStringConverter::Flag::Stateless);
-    [[maybe_unused]] const QString decoded = decoder.decode(bytes);
-    if (decoder.hasError()) return fail(QStringLiteral("Invalid extension manifest UTF-8"));
+    if (!muzaiten::native::isValidUtf8(*fileContent)) return fail(QStringLiteral("Invalid extension manifest UTF-8"));
+    const QByteArray bytes(fileContent->data(), static_cast<qsizetype>(fileContent->size()));
     QJsonParseError parse;
     const auto document = QJsonDocument::fromJson(bytes, &parse);
     if (parse.error != QJsonParseError::NoError || !document.isObject())
         return fail(QStringLiteral("Invalid extension manifest JSON"));
     const auto object = document.object();
     const QString id = object.value(QStringLiteral("id")).toString();
-    static const QRegularExpression idPattern(QStringLiteral("\\A[a-z0-9][a-z0-9.-]{0,63}\\z"));
-    if (!idPattern.match(id).hasMatch()) return fail(QStringLiteral("Invalid extension identifier"));
+    if (!matchesIdPattern(id)) return fail(QStringLiteral("Invalid extension identifier"));
     result.status.id = id;
     if (object.value(QStringLiteral("manifest_version")) != QJsonValue(1))
         return fail(QStringLiteral("Unsupported extension manifest version"));
@@ -173,7 +219,7 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
             return fail(QStringLiteral("Invalid extension host feature list"));
         for (const auto &value : field.toArray()) {
             const QString name = value.toString();
-            if (!idPattern.match(name).hasMatch() || declaredFeatures.contains(name))
+            if (!matchesIdPattern(name) || declaredFeatures.contains(name))
                 return fail(QStringLiteral("Invalid or duplicate extension host feature"));
             declaredFeatures.insert(name);
             if (ExtensionProtocol::features.contains(name))
@@ -228,11 +274,24 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
         result.status.recommendationLabel = trimmedLabel;
     }
     const QString executable = object.value(QStringLiteral("executable")).toString();
-    const QFileInfo executableInfo(QDir(QFileInfo(path).absolutePath()).absoluteFilePath(executable));
-    if (executable.isEmpty() || !executableInfo.isFile() || !executableInfo.isExecutable()
-        || executableInfo.permission(QFile::WriteOther))
+    const std::filesystem::path manifestParentDir = manifestFsPath.parent_path();
+    const std::filesystem::path execCandidate = executable.isEmpty()
+        ? std::filesystem::path{}
+        : (std::filesystem::path(executable.toStdString()).is_absolute()
+               ? std::filesystem::path(executable.toStdString())
+               : (manifestParentDir / executable.toStdString()));
+    struct stat execStat{};
+    std::error_code execCanonEc;
+    const auto canonicalExec = execCandidate.empty()
+        ? std::filesystem::path{}
+        : std::filesystem::canonical(execCandidate, execCanonEc);
+    if (executable.isEmpty() || execCanonEc
+        || ::stat(canonicalExec.c_str(), &execStat) != 0
+        || !S_ISREG(execStat.st_mode)
+        || ::access(canonicalExec.c_str(), X_OK) != 0
+        || (execStat.st_mode & S_IWOTH) != 0)
         return fail(QStringLiteral("Extension executable must be a non-world-writable executable file"));
-    result.status.executable = executableInfo.canonicalFilePath();
+    result.status.executable = QString::fromStdString(canonicalExec.string());
     const auto args = object.value(QStringLiteral("args")).toArray();
     if (args.size() > 64) return fail(QStringLiteral("Too many extension arguments"));
     for (const auto &arg : args) {
@@ -253,7 +312,7 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
         if (list.size() > 64) return fail(QStringLiteral("Too many extension capabilities"));
         for (const auto &capability : list) {
             const QString token = capability.toString();
-            if (!idPattern.match(token).hasMatch() || declared.contains(token))
+            if (!matchesIdPattern(token) || declared.contains(token))
                 return fail(QStringLiteral("Invalid or duplicate extension capability"));
             declared.insert(token);
             if (required) {
@@ -271,10 +330,9 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
         const auto registered = slotsValue.toArray();
         if (!declared.contains(QStringLiteral("connections")) || registered.isEmpty() || registered.size() > 16)
             return fail(QStringLiteral("Extension secrets require connections and one to sixteen registered slots"));
-        static const QRegularExpression slotPattern(QStringLiteral("\\A[a-z0-9][a-z0-9.-]{0,63}\\z"));
         for (const auto &value : registered) {
             const auto slot = value.toString();
-            if (!slotPattern.match(slot).hasMatch() || result.secretSlots.contains(slot))
+            if (!matchesIdPattern(slot) || result.secretSlots.contains(slot))
                 return fail(QStringLiteral("Invalid or duplicate secret slot"));
             result.secretSlots.append(slot);
         }
@@ -291,7 +349,7 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
                           action.value(QStringLiteral("placement")).toString(),
                           action.value(QStringLiteral("input")).toString()};
         if (!declared.contains(QStringLiteral("actions"))
-            || !idPattern.match(a.id).hasMatch() || actionIds.contains(a.id)
+            || !matchesIdPattern(a.id) || actionIds.contains(a.id)
             || a.label.isEmpty() || a.label.size() > 80 || a.label.contains(QLatin1Char('\n'))
             || (a.placement != QStringLiteral("extensions-menu") && a.placement != QStringLiteral("catalogue"))
             || (a.input != QStringLiteral("none") && a.input != QStringLiteral("text")))
@@ -316,7 +374,7 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
             const auto entry = row.toObject();
             const auto destinationId = entry.value(QStringLiteral("id")).toString();
             const auto label = entry.value(QStringLiteral("label")).toString();
-            if (entry.size() != 2 || !idPattern.match(destinationId).hasMatch() || ids.contains(destinationId)
+            if (entry.size() != 2 || !matchesIdPattern(destinationId) || ids.contains(destinationId)
                 || label.trimmed().isEmpty() || label.size() > 80 || !label.isValidUtf16()
                 || std::ranges::any_of(label, [](QChar character) {
                     return character.category() == QChar::Other_Control
@@ -330,8 +388,6 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
     } else if (!destinations.isUndefined()) {
         return fail(QStringLiteral("Catalogue destinations require the catalogue capability"));
     }
-    static const QRegularExpression servicePattern(QStringLiteral("\\A[a-z0-9]+(?:[.-][a-z0-9]+)*\\z"));
-    static const QRegularExpression itemPattern(QStringLiteral("\\A[a-z][a-z0-9-]*\\z"));
     const auto servicesValue = object.value(QStringLiteral("services"));
     if (!servicesValue.isUndefined()) {
         const auto rows = servicesValue.toArray();
@@ -343,7 +399,7 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
                 return fail(QStringLiteral("Invalid or duplicate extension service token"));
             const QString token = row.toString();
             if (token.toUtf8().size() > 64 || token.contains(QChar::Null)
-                || !servicePattern.match(token).hasMatch() || seenServices.contains(token))
+                || !matchesServicePattern(token) || seenServices.contains(token))
                 return fail(QStringLiteral("Invalid or duplicate extension service token"));
             seenServices.insert(token);
             result.status.services.append(token);
@@ -430,7 +486,7 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
                 return fail(QStringLiteral("Invalid item token in extension service_items"));
             const QString itemToken = itemValue.toString();
             if (itemToken.toUtf8().size() > 64 || itemToken.contains(QChar::Null)
-                || !itemPattern.match(itemToken).hasMatch())
+                || !matchesItemPattern(itemToken))
                 return fail(QStringLiteral("Invalid item token in extension service_items"));
             const QString wellKnown = wellKnownSubjectForItem(itemToken);
             if (!wellKnown.isEmpty() && wellKnown != subjectKey)
@@ -518,16 +574,18 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
         QByteArray binaryHash;
         if (!cachedFileSha256(result.status.executable, binaryHash))
             return fail(QStringLiteral("Cannot fingerprint extension executable"));
-        QCryptographicHash hash(QCryptographicHash::Sha256);
-        hash.addData(bytes);
-        hash.addData(QByteArray(1, '\0'));
-        hash.addData(result.status.executable.toUtf8());
-        hash.addData(QByteArray(1, '\0'));
-        hash.addData(binaryHash);
-        const QDir manifestDir(QFileInfo(path).absolutePath());
-        const auto isScriptOrCodeArg = [](const QFileInfo &info) {
-            if (info.isExecutable()) return true;
-            const QString suffix = info.suffix().toLower();
+        muzaiten::native::Sha256Hasher hash;
+        hash.update(std::string_view(bytes.constData(), static_cast<size_t>(bytes.size())));
+        hash.update(std::string_view("\0", 1));
+        const QByteArray execUtf8 = result.status.executable.toUtf8();
+        hash.update(std::string_view(execUtf8.constData(), static_cast<size_t>(execUtf8.size())));
+        hash.update(std::string_view("\0", 1));
+        hash.update(std::string_view(binaryHash.constData(), static_cast<size_t>(binaryHash.size())));
+        const auto isScriptOrCodeArg = [](const std::filesystem::path &canonicalPath) {
+            if (::access(canonicalPath.c_str(), X_OK) == 0) return true;
+            std::string ext = canonicalPath.extension().string();
+            if (!ext.empty() && ext.front() == '.') ext.erase(ext.begin());
+            const QString suffix = QString::fromStdString(ext).toLower();
             static const QSet<QString> codeSuffixes{
                 QStringLiteral("py"), QStringLiteral("pyw"), QStringLiteral("js"), QStringLiteral("mjs"),
                 QStringLiteral("cjs"), QStringLiteral("ts"), QStringLiteral("mts"), QStringLiteral("cts"),
@@ -536,8 +594,12 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
                 QStringLiteral("wasm"),
             };
             if (codeSuffixes.contains(suffix)) return true;
-            QFile probe(info.canonicalFilePath());
-            return probe.open(QIODevice::ReadOnly) && probe.read(2) == "#!";
+            const int fd = ::open(canonicalPath.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0) return false;
+            char hdr[2]{};
+            const ssize_t n = ::read(fd, hdr, 2);
+            ::close(fd);
+            return n == 2 && hdr[0] == '#' && hdr[1] == '!';
         };
         for (qsizetype i = 0; i < result.arguments.size(); ++i) {
             const QString &arg = result.arguments.at(i);
@@ -546,21 +608,27 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
                 && !result.arguments.at(i - 1).contains(QLatin1Char('='))) {
                 continue;
             }
-            const QFileInfo argInfo(manifestDir.absoluteFilePath(arg));
-            if (!argInfo.exists() || !argInfo.isFile() || !isScriptOrCodeArg(argInfo)) continue;
-            const QString canonicalArg = argInfo.canonicalFilePath();
-            if (canonicalArg.isEmpty()) continue;
+            const std::filesystem::path argRaw(arg.toStdString());
+            const std::filesystem::path argFull = argRaw.is_absolute() ? argRaw : (manifestParentDir / argRaw);
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(argFull, ec) || ec) continue;
+            const auto canonicalArgFs = std::filesystem::canonical(argFull, ec);
+            if (ec || canonicalArgFs.empty() || !isScriptOrCodeArg(canonicalArgFs)) continue;
+            const QString canonicalArg = QString::fromStdString(canonicalArgFs.string());
             QByteArray argHash;
             if (!cachedFileSha256(canonicalArg, argHash))
                 return fail(QStringLiteral("Cannot fingerprint extension script argument"));
-            hash.addData(QByteArrayView("\0arg\0", 5));
-            hash.addData(QByteArray::number(i));
-            hash.addData(QByteArray(1, '\0'));
-            hash.addData(canonicalArg.toUtf8());
-            hash.addData(QByteArray(1, '\0'));
-            hash.addData(argHash);
+            hash.update(std::string_view("\0arg\0", 5));
+            const std::string idxStr = std::to_string(i);
+            hash.update(idxStr);
+            hash.update(std::string_view("\0", 1));
+            const QByteArray canonicalArgUtf8 = canonicalArg.toUtf8();
+            hash.update(std::string_view(canonicalArgUtf8.constData(), static_cast<size_t>(canonicalArgUtf8.size())));
+            hash.update(std::string_view("\0", 1));
+            hash.update(std::string_view(argHash.constData(), static_cast<size_t>(argHash.size())));
         }
-        result.fingerprint = hash.result().toHex();
+        const std::string hex = hash.finalizeHex();
+        result.fingerprint = QByteArray(hex.data(), static_cast<qsizetype>(hex.size()));
     }
     result.valid = true;
     result.status.state = ExtensionStatus::State::Disabled;
@@ -578,12 +646,32 @@ QVector<ExtensionManifest> discover(const QStringList &directories)
     QSet<QString> seenPaths;
     QHash<QString, qsizetype> ids;
     for (const auto &directory : directories) {
-        QDir dir(directory);
-        for (const auto &entry : dir.entryInfoList({QStringLiteral("*.extension.json")}, QDir::Files, QDir::Name)) {
-            const QString canonical = entry.canonicalFilePath();
+        if (directory.isEmpty()) continue;
+        std::error_code ec;
+        const std::filesystem::path dirFs(directory.toStdString());
+        if (!std::filesystem::is_directory(dirFs, ec) || ec) continue;
+        std::vector<std::filesystem::path> entries;
+        for (const auto &entry : std::filesystem::directory_iterator(dirFs, ec)) {
+            if (ec) break;
+            const auto fileName = entry.path().filename().string();
+            if (!fileName.ends_with(".extension.json")) continue;
+            std::error_code regEc;
+            if (!entry.is_regular_file(regEc) || regEc) continue;
+            entries.push_back(entry.path());
+        }
+        std::sort(entries.begin(), entries.end(), [](const auto &a, const auto &b) {
+            return a.filename().string() < b.filename().string();
+        });
+        for (const auto &entryPath : entries) {
+            std::error_code canonEc;
+            const auto canonicalFs = std::filesystem::canonical(entryPath, canonEc);
+            const QString canonical = canonEc ? QString{} : QString::fromStdString(canonicalFs.string());
             if (seenPaths.contains(canonical)) continue;
             seenPaths.insert(canonical);
-            auto manifest = read(entry.absoluteFilePath(), false);
+            std::error_code absEc;
+            const auto absFs = std::filesystem::absolute(entryPath, absEc);
+            const QString absPathStr = QString::fromStdString((absEc ? entryPath : absFs).string());
+            auto manifest = read(absPathStr, false);
             const auto previous = ids.constFind(manifest.status.id);
             if (previous != ids.cend()) {
                 auto &other = result[*previous];

@@ -1,15 +1,15 @@
 #include "scrobble/LastFmScrobbler.h"
 
-#include <QCryptographicHash>
-#include <QDateTime>
-#include <QJsonDocument>
-#include <QJsonObject>
+#include "native/Crypto.h"
+#include "native/Fs.h"
+
 #include <QLoggingCategory>
 #include <QMetaObject>
-#include <QUrlQuery>
 
 #include <algorithm>
 #include <chrono>
+#include <string>
+#include <string_view>
 
 Q_LOGGING_CATEGORY(lastFmLog, "muzaiten.lastfm")
 
@@ -118,6 +118,13 @@ void classifyScrobbleDispositions(const QStringList &submittedIds, const LastFmA
     }
 }
 
+qint64 currentWallSecs() noexcept
+{
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
 } // namespace
 
 LastFmScrobbler::LastFmScrobbler(QObject *parent)
@@ -149,24 +156,29 @@ LastFmScrobbler::~LastFmScrobbler()
 
 QString LastFmScrobbler::RouteKey::digest() const
 {
-    QCryptographicHash hash(QCryptographicHash::Sha256);
-    const auto feed = [&hash](QByteArrayView bytes) {
-        hash.addData(QByteArray::number(bytes.size()));
-        hash.addData(QByteArrayView(":"));
-        hash.addData(bytes);
-        hash.addData(QByteArrayView(";"));
+    muzaiten::native::Sha256Hasher hash;
+    const auto feed = [&hash](std::string_view bytes) {
+        const std::string lenStr = std::to_string(bytes.size());
+        hash.update(lenStr);
+        hash.update(":");
+        hash.update(bytes);
+        hash.update(";");
     };
-    feed(QByteArrayLiteral("muzaiten.scrobble.route.v1"));
-    feed(QByteArrayLiteral("lastfm"));
-    feed(apiEndpoint.toString().toUtf8());
-    feed(apiKey.toUtf8());
-    feed(sharedSecret.toUtf8());
-    feed(sessionKey.toUtf8());
-    feed(historyPath.toUtf8());
-    feed(deliveryPath.file.path().toUtf8());
-    feed(deliveryPath.generation.toUtf8());
-    feed(deliveryPath.legacyBridge ? QByteArrayLiteral("1") : QByteArrayLiteral("0"));
-    return QString::fromLatin1(hash.result().toHex());
+    const auto feedQ = [&feed](const QString &value) {
+        const QByteArray utf8 = value.toUtf8();
+        feed(std::string_view(utf8.constData(), static_cast<size_t>(utf8.size())));
+    };
+    feed("muzaiten.scrobble.route.v1");
+    feed("lastfm");
+    feedQ(apiEndpoint.toString());
+    feedQ(apiKey);
+    feedQ(sharedSecret);
+    feedQ(sessionKey);
+    feedQ(historyPath);
+    feedQ(deliveryPath.file.path());
+    feedQ(deliveryPath.generation);
+    feed(deliveryPath.legacyBridge ? "1" : "0");
+    return QString::fromStdString(hash.finalizeHex());
 }
 
 LastFmScrobbler::RouteKey LastFmScrobbler::currentRoute() const
@@ -545,7 +557,7 @@ void LastFmScrobbler::resendNowPlaying()
     }
     // Rate-limit to avoid flooding Last.fm when the user rapidly toggles
     // play/pause or the offline switch.
-    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    const qint64 now = currentWallSecs();
     if (now - m_lastNowPlayingSecs >= kNowPlayingResubmitMinSecs) {
         submitNowPlaying(m_currentTrack);
     }
@@ -718,14 +730,14 @@ void LastFmScrobbler::submitNowPlaying(const Track &track)
     LastFmApi::addParam(params, QStringLiteral("sk"), m_sessionKey);
     addCommonTrackParams(params, LastFmApi::scrobbleFromTrack(track, 0));
     if (postParams(params, RequestKind::NowPlaying)) {
-        m_lastNowPlayingSecs = QDateTime::currentSecsSinceEpoch();
+        m_lastNowPlayingSecs = currentWallSecs();
         m_announcedNowPlayingPath = track.path;
     }
 }
 
 void LastFmScrobbler::submitNowPlayingForTrackStart(const Track &track)
 {
-    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    const qint64 now = currentWallSecs();
     if (m_lastNowPlayingSecs == 0 || now - m_lastNowPlayingSecs >= kTrackStartNowPlayingMinSecs) {
         m_hasPendingTrackStartNowPlaying = false;
         m_trackStartNowPlayingTimer->stop();
@@ -914,12 +926,14 @@ void LastFmScrobbler::handleAuthTokenResponse(const LastFmApi::Response &respons
     }
 
     m_pendingAuthToken = response.token;
-    QUrl url(QString::fromLatin1(authRootUrl));
-    QUrlQuery query;
-    query.addQueryItem(QStringLiteral("api_key"), m_pendingAuthApiKey);
-    query.addQueryItem(QStringLiteral("token"), m_pendingAuthToken);
-    url.setQuery(query);
-    emit authenticationUrlReady(m_authAttempt, url);
+    const QByteArray apiKeyUtf8 = m_pendingAuthApiKey.toUtf8();
+    const QByteArray tokenUtf8 = m_pendingAuthToken.toUtf8();
+    const std::string authUrl = std::string(authRootUrl)
+        + "?api_key=" + muzaiten::native::urlEncodeComponent(
+            std::string_view(apiKeyUtf8.constData(), static_cast<size_t>(apiKeyUtf8.size())))
+        + "&token=" + muzaiten::native::urlEncodeComponent(
+            std::string_view(tokenUtf8.constData(), static_cast<size_t>(tokenUtf8.size())));
+    emit authenticationUrlReady(m_authAttempt, QUrl::fromEncoded(QByteArray::fromStdString(authUrl)));
 
     // Poll auth.getSession until the user authorizes in the browser, so the
     // session is picked up automatically with no further interaction.

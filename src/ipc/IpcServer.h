@@ -2,6 +2,7 @@
 
 #include "core/SecretRedactor.h"
 #include "ipc/IpcPolicy.h"
+#include "native/Fs.h"
 #include "native/Sockets.h"
 
 #include <QByteArray>
@@ -18,7 +19,6 @@
 #include <memory>
 #include <optional>
 
-class QLockFile;
 class QSocketNotifier;
 
 // Newline-delimited JSON command socket (the muzaiten endpoint).
@@ -108,7 +108,7 @@ public:
         QString lastError() const { return m_lastError; }
 
     private:
-        std::unique_ptr<QLockFile> m_lock;
+        std::unique_ptr<muzaiten::native::LockFile> m_lock;
         QString m_stateDir;
         QString m_lastError;
     };
@@ -271,8 +271,8 @@ private:
     QHash<QString, ExternalPin> m_externalPins;
     ServerStats m_stats;
     HandlerCall *m_handlerCall = nullptr;
-    std::unique_ptr<QLockFile> m_lock;
-    std::unique_ptr<QLockFile> m_desktopLock;
+    std::unique_ptr<muzaiten::native::LockFile> m_lock;
+    std::unique_ptr<muzaiten::native::LockFile> m_desktopLock;
     QString m_desktopState;
     QString m_desktopRemoteState;
     QString m_path;

@@ -2,8 +2,8 @@
 
 #include "playback/AudioDeviceControl.h"
 
-#include <QFileSystemWatcher>
 #include <QObject>
+#include <QSocketNotifier>
 #include <QTimer>
 
 // Resolves the direct card right before it is used. Card numbers change only
@@ -15,6 +15,7 @@ class DirectDeviceResolver final : public QObject {
 
 public:
     explicit DirectDeviceResolver(QObject *parent = nullptr);
+    ~DirectDeviceResolver() override;
 
     AudioDeviceControl::DirectTarget resolve(const QString &stableId, const QString &savedDevice);
     // Forget the reused answer.
@@ -26,9 +27,12 @@ signals:
     void cardsChanged();
 
 private:
+    void handleInotifyReadable();
     void handleDeviceNodesChanged();
 
-    QFileSystemWatcher m_watcher;
+    int m_inotifyFd = -1;
+    int m_watchDescriptor = -1;
+    QSocketNotifier *m_notifier = nullptr;
     QTimer m_settle;
     bool m_watching = false;
     QString m_cachedId;

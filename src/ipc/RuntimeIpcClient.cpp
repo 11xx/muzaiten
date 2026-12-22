@@ -1,16 +1,15 @@
 #include "ipc/RuntimeIpcClient.h"
 
 #include "ipc/IpcSocket.h"
+#include "native/Crypto.h"
 #include "native/Sockets.h"
 
-#include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
 #include <QMetaObject>
 #include <QPointer>
 #include <QSocketNotifier>
-#include <QUuid>
 
 #include <algorithm>
 #include <cerrno>
@@ -69,7 +68,7 @@ void RuntimeIpcClient::ensurePersistentIdentity()
     m_options.actorId = m_options.actorId.trimmed();
     if (m_options.clientId.isEmpty()) {
         m_options.clientId = QStringLiteral("ipc-%1")
-            .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+            .arg(QString::fromStdString(muzaiten::native::randomUuidV4()));
     }
     if (m_options.actorId.isEmpty()) {
         m_options.actorId = m_options.clientId;
@@ -275,7 +274,7 @@ void RuntimeIpcClient::connectToSocket(const QString &socketPath)
     const quint64 epoch = ++m_connectionEpoch;
     setState(State::Connecting);
 
-    const QByteArray encoded = QFile::encodeName(m_socketPath);
+    const QByteArray encoded = m_socketPath.toUtf8();
     auto res = muzaiten::native::connectUnixNonBlocking(
         std::string_view(encoded.constData(), static_cast<size_t>(encoded.size())));
     if (res.fd < 0) {

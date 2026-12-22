@@ -1,9 +1,7 @@
 #include "extensions/ExtensionArtworkWorker.h"
+#include "native/Crypto.h"
 
-#include <QCryptographicHash>
 #include <QDataStream>
-#include <QDir>
-#include <QFile>
 #include <QScopeGuard>
 #include <QSize>
 #include <QtEndian>
@@ -17,6 +15,8 @@
 #include <linux/openat2.h>
 #include <mutex>
 #include <png.h>
+#include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -36,7 +36,9 @@ std::optional<CacheKey> cacheKey(const ExtensionCatalogue::Session &session,
     fields << QByteArray("extension-artwork-v1") << session.extension << session.fingerprint << session.connection.id
            << descriptor.ref << *descriptor.sha256 << qint32(descriptor.width.value_or(0))
            << qint32(descriptor.height.value_or(0)) << qint32(size);
-    return CacheKey{QString::fromLatin1(QCryptographicHash::hash(identity, QCryptographicHash::Sha256).toHex()), size};
+    const std::string hex = muzaiten::native::sha256Hex(
+        std::string_view(identity.constData(), static_cast<size_t>(identity.size())));
+    return CacheKey{QString::fromLatin1(hex.data(), static_cast<qsizetype>(hex.size())), size};
 }
 
 namespace {
@@ -349,15 +351,20 @@ struct Root {
 
 QByteArray canonicalRootRelative(const QString &path)
 {
-    const auto cleaned = QDir::cleanPath(QDir(path).absolutePath());
-    if (cleaned.size() < 2 || !cleaned.startsWith(u'/')) return {};
-    const auto encodedLeaf = QFile::encodeName(cleaned);
+    std::error_code absEc;
+    const auto absPath = std::filesystem::absolute(std::filesystem::path(path.toStdString()), absEc);
+    if (absEc) return {};
+    std::string cleaned = absPath.lexically_normal().string();
+    while (cleaned.size() > 1 && cleaned.back() == '/') {
+        cleaned.pop_back();
+    }
+    if (cleaned.size() < 2 || cleaned.front() != '/') return {};
     // Reject a symlink at the extension's own cache directory leaf while allowing
     // symlinked host ancestors such as $HOME or $XDG_CACHE_HOME.
     struct stat leaf{};
-    if (::lstat(encodedLeaf.constData(), &leaf) != 0 || !S_ISDIR(leaf.st_mode)) return {};
+    if (::lstat(cleaned.c_str(), &leaf) != 0 || !S_ISDIR(leaf.st_mode)) return {};
     std::error_code ec;
-    const auto canonical = std::filesystem::canonical(std::filesystem::path(encodedLeaf.constData()), ec);
+    const auto canonical = std::filesystem::canonical(std::filesystem::path(cleaned), ec);
     if (ec) return {};
     const auto native = QByteArray(canonical.c_str());
     if (native.size() < 2 || !native.startsWith('/')) return {};
@@ -423,7 +430,7 @@ CheckedImage verify(const Root &root, const StagedFile &file, const ExtensionCat
     Image image;
     {
         if (!permit.active()) return {{}, u"canceled"_s};
-        const auto path = QFile::encodeName(file.path);
+        const QByteArray path = file.path.toUtf8();
         const auto fd = openBeneath(root.fd.get(), path, O_RDONLY | O_NONBLOCK | O_NOCTTY, true);
         struct stat before{}, after{}, named{}, pinned{}, current{};
         if (::fstat(fd.get(), &before) != 0 || !S_ISREG(before.st_mode) || before.st_nlink != 1)
@@ -450,7 +457,9 @@ CheckedImage verify(const Root &root, const StagedFile &file, const ExtensionCat
             || !sameInode(pinned, current) || !sameSource(before, after) || !sameSource(after, named))
             return {{}, u"invalid_resource_source"_s};
     }
-    image.sha256 = QCryptographicHash::hash(image.encoded, QCryptographicHash::Sha256);
+    const auto sha = muzaiten::native::sha256Bytes(
+        std::string_view(image.encoded.constData(), static_cast<size_t>(image.encoded.size())));
+    image.sha256 = QByteArray(reinterpret_cast<const char *>(sha.data()), static_cast<qsizetype>(sha.size()));
     if (image.sha256 != file.sha256) return {{}, u"resource_digest_mismatch"_s};
     if (descriptor.sha256 && image.sha256 != *descriptor.sha256) return {{}, u"descriptor_mismatch"_s};
     image.mime = file.mime;

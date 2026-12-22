@@ -1064,7 +1064,7 @@ for line in sys.stdin:
                });
     }, 5000));
 
-    const QUuid routeId = QUuid::createUuid();
+    const QString routeId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     bool openedOk = false;
     bool invalidated = false;
     QObject::connect(fixture.host.get(), &ExtensionHost::catalogueUpdated, this,

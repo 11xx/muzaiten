@@ -1,24 +1,30 @@
 #include "scrobble/ListenTracker.h"
 
-#include <QDateTime>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QJsonParseError>
+#include "native/Json.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <string>
 
 namespace {
 
 constexpr int kThresholdDocumentVersion = 1;
 
-bool parseStrictIntegralRange(const QJsonObject &obj, QLatin1String key, int minVal, int maxVal, int &out)
+qint64 currentWallSecs() noexcept
 {
-    const QJsonValue value = obj.value(key);
-    if (!value.isDouble()) {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+bool parseStrictIntegralRange(const muzaiten::native::Json &obj, std::string_view key, int minVal, int maxVal, int &out)
+{
+    const auto *field = muzaiten::native::findField(obj, key);
+    if (field == nullptr || !field->is_number()) {
         return false;
     }
-    const double number = value.toDouble();
+    const double number = field->get<double>();
     if (!std::isfinite(number) || std::floor(number) != number) {
         return false;
     }
@@ -49,20 +55,19 @@ std::optional<ListenTracker::Policy> ListenTracker::policyFromJson(const QString
     if (json.trimmed().isEmpty()) {
         return std::nullopt;
     }
-    QJsonParseError parseError;
-    const QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8(), &parseError);
-    if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
+    const std::string utf8 = json.toStdString();
+    const auto parsed = muzaiten::native::parseJson(utf8);
+    if (!parsed || !parsed->is_object()) {
         return std::nullopt;
     }
-    const QJsonObject obj = doc.object();
-    Policy parsed;
-    if (!parseStrictIntegralRange(obj, QLatin1String("scrobble_percent"),
-                                  Policy::kMinPercent, Policy::kMaxPercent, parsed.percent)
-        || !parseStrictIntegralRange(obj, QLatin1String("scrobble_min_secs"),
-                                     Policy::kMinSeconds, Policy::kMaxSeconds, parsed.minSecs)) {
+    Policy policy;
+    if (!parseStrictIntegralRange(*parsed, "scrobble_percent",
+                                  Policy::kMinPercent, Policy::kMaxPercent, policy.percent)
+        || !parseStrictIntegralRange(*parsed, "scrobble_min_secs",
+                                     Policy::kMinSeconds, Policy::kMaxSeconds, policy.minSecs)) {
         return std::nullopt;
     }
-    return parsed;
+    return policy;
 }
 
 QString ListenTracker::policyToJson(Policy policy)
@@ -70,12 +75,11 @@ QString ListenTracker::policyToJson(Policy policy)
     if (!policy.isValid()) {
         policy = Policy{};
     }
-    const QJsonObject obj{
-        {QStringLiteral("version"), kThresholdDocumentVersion},
-        {QStringLiteral("scrobble_percent"), policy.percent},
-        {QStringLiteral("scrobble_min_secs"), policy.minSecs},
-    };
-    return QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+    muzaiten::native::Json obj = muzaiten::native::Json::object();
+    obj["version"] = kThresholdDocumentVersion;
+    obj["scrobble_percent"] = policy.percent;
+    obj["scrobble_min_secs"] = policy.minSecs;
+    return QString::fromStdString(muzaiten::native::dumpJson(obj));
 }
 
 ListenTracker::Policy ListenTracker::loadPolicy(const QString &json)
@@ -129,7 +133,7 @@ void ListenTracker::trackStarted(const Track &track)
     m_playing = true;
     m_listenReached = false;
     m_activePolicy = m_policy;
-    m_startedAtSecs = QDateTime::currentSecsSinceEpoch();
+    m_startedAtSecs = currentWallSecs();
     m_requiredMs = requiredListenMs(track, m_activePolicy);
     m_accumulatedMs = 0;
     m_segmentTimer.restart();
@@ -158,7 +162,7 @@ void ListenTracker::resumeTrack(const Track &track, qint64 elapsedMs, bool playi
     m_accumulatedMs = std::max<qint64>(0, elapsedMs);
     // Anchor the timestamp to when the track originally began so the listen
     // reports the real start time.
-    m_startedAtSecs = QDateTime::currentSecsSinceEpoch() - m_accumulatedMs / 1000;
+    m_startedAtSecs = currentWallSecs() - m_accumulatedMs / 1000;
     // If we already passed the threshold or the prior session recorded the
     // listen under its frozen policy, do not emit a duplicate listen.
     m_listenReached = wasReached || (m_accumulatedMs >= m_requiredMs);

@@ -1,15 +1,13 @@
 #pragma once
 
 #include "extensions/ExtensionManifest.h"
+#include "native/Fs.h"
 #include <QByteArrayView>
 #include <QObject>
-#include <QPointer>
-#include <QProcess>
 #include <QString>
 #include <functional>
 #include <memory>
 
-class QTemporaryDir;
 class QTimer;
 
 struct ExtensionActivationCheckResult {
@@ -24,10 +22,12 @@ struct ExtensionActivationCheckResult {
 class ExtensionActivationCheckRunner final : public QObject {
     Q_OBJECT
 public:
+    enum class ExitStatus { Normal, Crashed };
+
     explicit ExtensionActivationCheckRunner(QObject *parent = nullptr);
     ~ExtensionActivationCheckRunner() override;
 
-    static ExtensionActivationCheckResult parseOutput(int exitCode, QProcess::ExitStatus exitStatus,
+    static ExtensionActivationCheckResult parseOutput(int exitCode, ExitStatus exitStatus,
                                                       QByteArrayView stdoutBytes);
 
     void start(const QString &executable, const ExtensionActivationCheck &check,
@@ -36,12 +36,15 @@ public:
     bool running() const { return m_running; }
 
 private:
+    struct RunState;
+
     void killProcessGroup();
     void complete(ExtensionActivationCheckResult result);
 
-    QPointer<QProcess> m_process;
+    std::shared_ptr<RunState> m_runState;
+    quint64 m_runGeneration = 0;
     QTimer *m_timer = nullptr;
-    std::unique_ptr<QTemporaryDir> m_tempDir;
+    std::unique_ptr<muzaiten::native::ScopedTempDir> m_tempDir;
     QByteArray m_stdout;
     qint64 m_processGroupId = 0;
     bool m_running = false;

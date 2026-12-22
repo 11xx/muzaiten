@@ -1,13 +1,10 @@
 #include "extensions/ExtensionMediaResolver.h"
 #include "core/MediaRef.h"
-
-#include <QDateTime>
-#include <QDir>
-#include <QFile>
 #include "native/NetAddr.h"
+
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QRegularExpression>
+#include <chrono>
 #include <filesystem>
 #ifdef Q_OS_UNIX
 #include <fcntl.h>
@@ -22,19 +19,53 @@
 namespace {
 constexpr qint64 kLeaseSafetyMarginMs = 30000;
 
+qint64 currentWallMs() noexcept
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+bool isAbsoluteLocalPath(const QString &p) noexcept
+{
+    return !p.isEmpty() && p.startsWith(QLatin1Char('/'));
+}
+
+bool isValidRepresentationIdentity(QStringView s) noexcept
+{
+    if (s.isEmpty() || s.size() > 128) return false;
+    for (const QChar c : s) {
+        const char16_t u = c.unicode();
+        const bool ok = (u >= u'A' && u <= u'Z') || (u >= u'a' && u <= u'z')
+            || (u >= u'0' && u <= u'9') || u == u'.' || u == u'_' || u == u'~' || u == u'-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool isLowerHex64(QStringView s) noexcept
+{
+    if (s.size() != 64) return false;
+    for (const QChar c : s) {
+        const char16_t u = c.unicode();
+        if (!((u >= u'0' && u <= u'9') || (u >= u'a' && u <= u'f'))) return false;
+    }
+    return true;
+}
+
 bool confinedRegularLocalFile(const QString &localPath, const QStringList &allowedRoots)
 {
-    if (localPath.isEmpty() || !QDir::isAbsolutePath(localPath) || allowedRoots.isEmpty())
+    if (localPath.isEmpty() || !isAbsoluteLocalPath(localPath) || allowedRoots.isEmpty())
         return false;
     std::error_code ec;
-    const auto targetPath = std::filesystem::path(QFile::encodeName(localPath).constData());
+    const auto targetPath = std::filesystem::path(localPath.toStdString());
     const auto canonicalTarget = std::filesystem::canonical(targetPath, ec);
     if (ec) return false;
     for (const QString &root : allowedRoots) {
         if (root.isEmpty()) continue;
         std::error_code rootEc;
         const auto canonicalRoot = std::filesystem::canonical(
-            std::filesystem::path(QFile::encodeName(root).constData()), rootEc);
+            std::filesystem::path(root.toStdString()), rootEc);
         if (rootEc) continue;
         const auto rel = canonicalTarget.lexically_relative(canonicalRoot);
         if (rel.empty() || rel.is_absolute()) continue;
@@ -85,8 +116,7 @@ std::optional<StreamRepresentation> parseRepresentation(const QJsonObject &handl
         representation.etag = value;
     } else {
         if (!identity.isString()) return std::nullopt;
-        static const QRegularExpression token(QStringLiteral("\\A[A-Za-z0-9._~-]{1,128}\\z"));
-        if (!token.match(identity.toString()).hasMatch()) return std::nullopt;
+        if (!isValidRepresentationIdentity(identity.toString())) return std::nullopt;
         representation.identity = identity.toString();
     }
     representation.mode = StreamRepresentation::Mode::Ranged;
@@ -141,9 +171,8 @@ bool parseArtwork(const QJsonObject &obj, MediaArtworkRef &out)
     out.ref = obj.value(QStringLiteral("ref")).toString();
     if (!safePlainText(out.ref, 512)) return false;
     if (obj.contains(QStringLiteral("sha256"))) {
-        static const QRegularExpression hex64(QStringLiteral("\\A[0-9a-f]{64}\\z"));
         const QString sha = obj.value(QStringLiteral("sha256")).toString();
-        if (!hex64.match(sha).hasMatch()) return false;
+        if (!isLowerHex64(sha)) return false;
         out.sha256 = sha;
     }
     for (const auto &[key, target] : {std::pair{QStringLiteral("w"), &out.width},
@@ -334,12 +363,12 @@ Async::RequestId ExtensionMediaResolver::resolveWithDepth(const Track &track, Re
                 expiry = leaseObj.value(QStringLiteral("expires_at_ms")).toInteger(0);
                 if (expiry <= 0) {
                     const qint64 ttl = leaseObj.value(QStringLiteral("ttl_ms")).toInteger(0);
-                    if (ttl > 0 && ttl <= 86400000LL) expiry = QDateTime::currentMSecsSinceEpoch() + ttl;
+                    if (ttl > 0 && ttl <= 86400000LL) expiry = currentWallMs() + ttl;
                 }
             }
             if (expiry <= 0) {
                 const qint64 ttl = handle.value(QStringLiteral("ttl_ms")).toInteger(0);
-                if (ttl > 0 && ttl <= 86400000LL) expiry = QDateTime::currentMSecsSinceEpoch() + ttl;
+                if (ttl > 0 && ttl <= 86400000LL) expiry = currentWallMs() + ttl;
             }
 
             if (url.scheme() == QStringLiteral("http") && url.host() == QStringLiteral("localhost"))
@@ -347,7 +376,7 @@ Async::RequestId ExtensionMediaResolver::resolveWithDepth(const Track &track, Re
             const QByteArray hostUtf8 = url.host().toUtf8();
             const bool loopback = muzaiten::native::isLoopbackIp(
                 std::string_view(hostUtf8.constData(), static_cast<size_t>(hostUtf8.size())));
-            const bool localAllowed = url.isLocalFile() && QDir::isAbsolutePath(url.toLocalFile())
+            const bool localAllowed = url.isLocalFile() && isAbsoluteLocalPath(url.toLocalFile())
                 && (url.host().isEmpty() || url.host() == QStringLiteral("localhost"))
                 && m_hooks.allowedLocalRoots
                 && confinedRegularLocalFile(url.toLocalFile(), m_hooks.allowedLocalRoots(extensionId));
@@ -358,7 +387,7 @@ Async::RequestId ExtensionMediaResolver::resolveWithDepth(const Track &track, Re
                 || (deliveryKind == QStringLiteral("loopback-gateway") && loopback
                     && url.scheme() == QStringLiteral("http"));
 
-            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+            const qint64 nowMs = currentWallMs();
             const bool basicValid = url.isValid() && !text.isEmpty() && text.toUtf8().size() <= 16384
                 && allowed && kindOk && url.userInfo().isEmpty()
                 && !((url.scheme() == QStringLiteral("https") || url.scheme() == QStringLiteral("http")) && url.host().isEmpty())

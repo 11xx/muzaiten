@@ -1,15 +1,13 @@
 #include "scrobble/ScrobbleDeliveryStore.h"
 
 #include "musicdata/TypeId.h"
+#include "native/Crypto.h"
+#include "native/Json.h"
 
-#include <QFile>
-#include <QFileInfo>
 #include <QHash>
-#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSet>
-#include <QUuid>
 
 #include <algorithm>
 #include <cerrno>
@@ -36,7 +34,7 @@ const QString queueEpochPrefix = QStringLiteral("queue-epoch/");
 
 std::filesystem::path toFsPath(const QString &path)
 {
-    const QByteArray encoded = QFile::encodeName(path);
+    const QByteArray encoded = path.toUtf8();
     return std::filesystem::path(std::string(encoded.constData(), static_cast<size_t>(encoded.size())));
 }
 
@@ -85,58 +83,66 @@ QString queueEpochKey(const QString &destination)
 
 QString serializePendingAckImpl(const ScrobblePendingAck &ack)
 {
-    QJsonArray accepted;
-    for (const QString &id : ack.acceptedIds) accepted.append(id);
-    QJsonArray skipped;
-    for (const QString &id : ack.skippedIds) skipped.append(id);
-    QJsonObject object;
-    object.insert(QStringLiteral("v"), 2);
-    object.insert(QStringLiteral("route"), ack.routeDigest);
-    object.insert(QStringLiteral("deliveryEpoch"), ack.queueEpoch.deliveryEpoch);
-    object.insert(QStringLiteral("legacyEpoch"), ack.queueEpoch.legacyEpoch);
-    object.insert(QStringLiteral("accepted"), accepted);
-    object.insert(QStringLiteral("skipped"), skipped);
-    object.insert(QStringLiteral("settledAccepted"), ack.settledAcceptedCount);
-    object.insert(QStringLiteral("settledSkipped"), ack.settledSkippedCount);
-    return QString::fromUtf8(QJsonDocument(object).toJson(QJsonDocument::Compact));
+    using muzaiten::native::Json;
+    Json accepted = Json::array();
+    for (const QString &id : ack.acceptedIds) accepted.push_back(id.toStdString());
+    Json skipped = Json::array();
+    for (const QString &id : ack.skippedIds) skipped.push_back(id.toStdString());
+    Json object = Json::object();
+    object["v"] = 2;
+    object["route"] = ack.routeDigest.toStdString();
+    object["deliveryEpoch"] = ack.queueEpoch.deliveryEpoch;
+    object["legacyEpoch"] = ack.queueEpoch.legacyEpoch;
+    object["accepted"] = std::move(accepted);
+    object["skipped"] = std::move(skipped);
+    object["settledAccepted"] = ack.settledAcceptedCount;
+    object["settledSkipped"] = ack.settledSkippedCount;
+    return QString::fromStdString(muzaiten::native::dumpJson(object));
 }
 
 std::expected<ScrobblePendingAck, QString> parsePendingAckImpl(const QString &raw)
 {
-    QJsonParseError parseError;
-    const QJsonDocument doc = QJsonDocument::fromJson(raw.toUtf8(), &parseError);
-    if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
+    using muzaiten::native::Json;
+    const std::string utf8 = raw.toStdString();
+    const auto parsed = muzaiten::native::parseJson(utf8);
+    if (!parsed || !parsed->is_object()) {
         return std::unexpected(QStringLiteral("Invalid persisted scrobble acknowledgement"));
     }
-    const QJsonObject obj = doc.object();
-    const int version = obj.value(QStringLiteral("v")).toInt();
+    const Json &obj = *parsed;
+    const int version = static_cast<int>(muzaiten::native::getInt64(obj, "v", 0));
     if (version != 2) {
         return std::unexpected(QStringLiteral("Unsupported persisted scrobble acknowledgement version"));
     }
-    const QString route = obj.value(QStringLiteral("route")).toString();
-    const QJsonValue deliveryEpochVal = obj.value(QStringLiteral("deliveryEpoch"));
-    const QJsonValue legacyEpochVal = obj.value(QStringLiteral("legacyEpoch"));
-    const QJsonValue acceptedVal = obj.value(QStringLiteral("accepted"));
-    const QJsonValue skippedVal = obj.value(QStringLiteral("skipped"));
-    const QJsonValue settledAcceptedVal = obj.value(QStringLiteral("settledAccepted"));
-    const QJsonValue settledSkippedVal = obj.value(QStringLiteral("settledSkipped"));
-    if (route.isEmpty() || !deliveryEpochVal.isDouble() || !legacyEpochVal.isDouble()
-        || !acceptedVal.isArray() || !skippedVal.isArray()
-        || !settledAcceptedVal.isDouble() || !settledSkippedVal.isDouble()) {
+    const QString route = QString::fromStdString(muzaiten::native::getString(obj, "route"));
+    const Json *deliveryEpochVal = muzaiten::native::findField(obj, "deliveryEpoch");
+    const Json *legacyEpochVal = muzaiten::native::findField(obj, "legacyEpoch");
+    const Json *acceptedVal = muzaiten::native::getArray(obj, "accepted");
+    const Json *skippedVal = muzaiten::native::getArray(obj, "skipped");
+    const Json *settledAcceptedVal = muzaiten::native::findField(obj, "settledAccepted");
+    const Json *settledSkippedVal = muzaiten::native::findField(obj, "settledSkipped");
+    if (route.isEmpty()
+        || deliveryEpochVal == nullptr || !deliveryEpochVal->is_number()
+        || legacyEpochVal == nullptr || !legacyEpochVal->is_number()
+        || acceptedVal == nullptr || skippedVal == nullptr
+        || settledAcceptedVal == nullptr || !settledAcceptedVal->is_number()
+        || settledSkippedVal == nullptr || !settledSkippedVal->is_number()) {
         return std::unexpected(QStringLiteral("Malformed persisted scrobble acknowledgement"));
     }
-    const qint64 deliveryEpoch = deliveryEpochVal.toInteger(-1);
-    const qint64 legacyEpoch = legacyEpochVal.toInteger(-1);
-    const int settledAccepted = settledAcceptedVal.toInt(-1);
-    const int settledSkipped = settledSkippedVal.toInt(-1);
-    if (deliveryEpoch < 0 || legacyEpoch < 0 || settledAccepted < 0 || settledSkipped < 0) {
+    const auto deliveryEpochOpt = muzaiten::native::getInt64(*deliveryEpochVal);
+    const auto legacyEpochOpt = muzaiten::native::getInt64(*legacyEpochVal);
+    const auto settledAcceptedOpt = muzaiten::native::getInt64(*settledAcceptedVal);
+    const auto settledSkippedOpt = muzaiten::native::getInt64(*settledSkippedVal);
+    if (!deliveryEpochOpt || *deliveryEpochOpt < 0
+        || !legacyEpochOpt || *legacyEpochOpt < 0
+        || !settledAcceptedOpt || *settledAcceptedOpt < 0
+        || !settledSkippedOpt || *settledSkippedOpt < 0) {
         return std::unexpected(QStringLiteral("Malformed persisted scrobble acknowledgement counts"));
     }
-    auto parseIds = [](const QJsonArray &array, QStringList &out) -> bool {
-        out.reserve(array.size());
-        for (const QJsonValue &entry : array) {
-            if (!entry.isString()) return false;
-            const QString id = entry.toString();
+    auto parseIds = [](const Json &array, QStringList &out) -> bool {
+        out.reserve(static_cast<qsizetype>(array.size()));
+        for (const Json &entry : array) {
+            if (!entry.is_string()) return false;
+            const QString id = QString::fromStdString(entry.get<std::string>());
             if (id.isEmpty()) return false;
             out.push_back(id);
         }
@@ -144,11 +150,11 @@ std::expected<ScrobblePendingAck, QString> parsePendingAckImpl(const QString &ra
     };
     ScrobblePendingAck ack;
     ack.routeDigest = route;
-    ack.queueEpoch = {deliveryEpoch, legacyEpoch};
-    ack.settledAcceptedCount = settledAccepted;
-    ack.settledSkippedCount = settledSkipped;
-    if (!parseIds(acceptedVal.toArray(), ack.acceptedIds)
-        || !parseIds(skippedVal.toArray(), ack.skippedIds)) {
+    ack.queueEpoch = {*deliveryEpochOpt, *legacyEpochOpt};
+    ack.settledAcceptedCount = static_cast<int>(*settledAcceptedOpt);
+    ack.settledSkippedCount = static_cast<int>(*settledSkippedOpt);
+    if (!parseIds(*acceptedVal, ack.acceptedIds)
+        || !parseIds(*skippedVal, ack.skippedIds)) {
         return std::unexpected(QStringLiteral("Malformed persisted scrobble acknowledgement ids"));
     }
     return ack;
@@ -230,12 +236,12 @@ private:
 
 ScrobbleDeliveryStore::ScrobbleDeliveryStore(const ScrobbleDeliveryPath &path)
     : m_generation(path.generation),
-      m_sessionListenRun(QUuid::createUuid().toString(QUuid::WithoutBraces)),
+      m_sessionListenRun(QString::fromStdString(muzaiten::native::randomUuidV4())),
       m_legacyBridge(path.legacyBridge)
 {
     if (path.isEmpty() || m_generation.isEmpty()) return;
     // Set the file mode before SQLite opens it and derives its sidecar modes.
-    const auto native = QFile::encodeName(path.file.path());
+    const QByteArray native = path.file.path().toUtf8();
     const int created = ::open(native.constData(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (created >= 0) ::close(created);
     else if (errno != EEXIST) {
@@ -478,10 +484,14 @@ QStringList ScrobbleDeliveryStore::staged(int limit) const
 
 bool ScrobbleDeliveryStore::stageSessionListen(const SessionListen &row)
 {
-    const QJsonObject value{{QStringLiteral("extension"), row.extension}, {QStringLiteral("session"), row.session},
-        {QStringLiteral("recording"), row.recording}, {QStringLiteral("occurrence"), row.occurrence},
-        {QStringLiteral("connection"), row.connection}, {QStringLiteral("run"), m_sessionListenRun}};
-    return setMetaValue(sessionListenPrefix + row.listen, QString::fromUtf8(QJsonDocument(value).toJson(QJsonDocument::Compact)));
+    muzaiten::native::Json value = muzaiten::native::Json::object();
+    value["extension"] = row.extension.toStdString();
+    value["session"] = row.session.toStdString();
+    value["recording"] = row.recording.toStdString();
+    value["occurrence"] = row.occurrence.toStdString();
+    value["connection"] = row.connection.toStdString();
+    value["run"] = m_sessionListenRun.toStdString();
+    return setMetaValue(sessionListenPrefix + row.listen, QString::fromStdString(muzaiten::native::dumpJson(value)));
 }
 
 std::expected<std::optional<ScrobbleDeliveryStore::SessionListen>, QString> ScrobbleDeliveryStore::nextSessionListen() const
@@ -500,13 +510,16 @@ std::expected<std::optional<ScrobbleDeliveryStore::SessionListen>, QString> Scro
         }
         if (!*row) break;
         const std::string_view valueView = stmt->columnTextView(1);
-        const auto body = QJsonDocument::fromJson(
-            QByteArray(valueView.data(), static_cast<qsizetype>(valueView.size()))).object();
-        if (body.value(QStringLiteral("run")).toString() == m_sessionListenRun) continue;
+        const auto parsed = muzaiten::native::parseJson(valueView);
+        const muzaiten::native::Json emptyObj = muzaiten::native::Json::object();
+        const muzaiten::native::Json &body = (parsed && parsed->is_object()) ? *parsed : emptyObj;
+        if (QString::fromStdString(muzaiten::native::getString(body, "run")) == m_sessionListenRun) continue;
         SessionListen result{fromUtf8(stmt->columnTextView(0)).sliced(sessionListenPrefix.size()),
-            body.value(QStringLiteral("extension")).toString(), body.value(QStringLiteral("session")).toString(),
-            body.value(QStringLiteral("recording")).toString(), body.value(QStringLiteral("occurrence")).toString(),
-            body.value(QStringLiteral("connection")).toString()};
+            QString::fromStdString(muzaiten::native::getString(body, "extension")),
+            QString::fromStdString(muzaiten::native::getString(body, "session")),
+            QString::fromStdString(muzaiten::native::getString(body, "recording")),
+            QString::fromStdString(muzaiten::native::getString(body, "occurrence")),
+            QString::fromStdString(muzaiten::native::getString(body, "connection"))};
         if (result.listen.isEmpty() || result.extension.isEmpty() || result.session.isEmpty())
             return std::unexpected(QStringLiteral("Invalid staged session and listen association"));
         return result;

@@ -32,7 +32,7 @@ struct Image {
 
 struct Result {
     ExtensionCatalogue::Session session;
-    QUuid artwork;
+    QString artwork;
     Image image;
 };
 using Reply = std::function<void(Async::Result<Result>)>;
@@ -51,7 +51,7 @@ struct CachedRendition {
     QByteArray rgba;
 };
 struct RouteRequest {
-    QUuid route, handle;
+    QString route, handle;
     quint64 serial, token;
     bool detail;
     Size size;
@@ -60,7 +60,7 @@ struct RouteRequest {
 };
 // Token zero revokes all pixels for the route.
 struct RouteImage {
-    QUuid route;
+    QString route;
     quint64 token;
     QByteArray rgba;
     std::optional<CacheKey> admission;
@@ -72,13 +72,13 @@ struct RouteImage {
 inline constexpr Size playbackSize = Size::Detail;
 
 struct PlaybackOffer {
-    QUuid handle;
+    QString handle;
     std::optional<CacheKey> key;
     bool operator==(const PlaybackOffer &) const = default;
 };
 
 struct PlaybackImage {
-    QUuid handle;
+    QString handle;
     QByteArray rgba;
     std::optional<CacheKey> admission;
     QString extensionId;

@@ -1,9 +1,9 @@
 #include "playback/PlaybackProfileJson.h"
 
-#include <QJsonDocument>
-#include <QJsonObject>
+#include "native/Json.h"
 
 #include <algorithm>
+#include <string>
 
 PlaybackProfile playbackProfileFromJson(const QString &json)
 {
@@ -12,90 +12,107 @@ PlaybackProfile playbackProfileFromJson(const QString &json)
         return profile;
     }
 
-    const QJsonObject root = QJsonDocument::fromJson(json.toUtf8()).object();
-    profile.id = root.value(QStringLiteral("id")).toString(profile.id);
-    profile.name = root.value(QStringLiteral("name")).toString(profile.name);
-    profile.backend = root.value(QStringLiteral("backend")).toString(profile.backend);
-    const QString mode = root.value(QStringLiteral("mode")).toString(profile.mode);
+    const std::string utf8 = json.toStdString();
+    const auto parsed = muzaiten::native::parseJson(utf8);
+    if (!parsed || !parsed->is_object()) {
+        return profile;
+    }
+    const auto &root = *parsed;
+
+    const auto getStr = [&](std::string_view key, const QString &fallback) {
+        if (const auto *f = muzaiten::native::findField(root, key); f != nullptr && f->is_string()) {
+            return QString::fromStdString(f->get<std::string>());
+        }
+        return fallback;
+    };
+    const auto getInt = [&](std::string_view key, int fallback) {
+        if (const auto *f = muzaiten::native::findField(root, key); f != nullptr) {
+            if (const auto v = muzaiten::native::getDouble(*f); v.has_value()) {
+                return static_cast<int>(*v);
+            }
+        }
+        return fallback;
+    };
+    const auto getBoolVal = [&](std::string_view key, bool fallback) {
+        return muzaiten::native::getBool(root, key, fallback);
+    };
+
+    profile.id = getStr("id", profile.id);
+    profile.name = getStr("name", profile.name);
+    profile.backend = getStr("backend", profile.backend);
+    const QString mode = getStr("mode", profile.mode);
     profile.mode = mode == QStringLiteral("exclusive") ? QStringLiteral("bit-perfect") : mode;
-    profile.sink = root.value(QStringLiteral("sink")).toString(profile.sink);
-    profile.device = root.value(QStringLiteral("device")).toString(profile.device);
-    profile.softwareVolume = root.value(QStringLiteral("softwareVolume")).toBool(profile.softwareVolume);
-    profile.replayGain = root.value(QStringLiteral("replayGain")).toBool(profile.replayGain);
-    profile.allowResample = root.value(QStringLiteral("allowResample")).toBool(profile.allowResample);
-    profile.releaseSinkOnPause = root.value(QStringLiteral("releaseSinkOnPause")).toBool(profile.releaseSinkOnPause);
-    if (root.contains(QStringLiteral("readAheadMb"))) {
-        profile.readAheadMb = std::clamp(
-            root.value(QStringLiteral("readAheadMb")).toInt(profile.readAheadMb), 0, 1024);
+    profile.sink = getStr("sink", profile.sink);
+    profile.device = getStr("device", profile.device);
+    profile.softwareVolume = getBoolVal("softwareVolume", profile.softwareVolume);
+    profile.replayGain = getBoolVal("replayGain", profile.replayGain);
+    profile.allowResample = getBoolVal("allowResample", profile.allowResample);
+    profile.releaseSinkOnPause = getBoolVal("releaseSinkOnPause", profile.releaseSinkOnPause);
+    if (muzaiten::native::findField(root, "readAheadMb") != nullptr) {
+        profile.readAheadMb = std::clamp(getInt("readAheadMb", profile.readAheadMb), 0, 1024);
     } else {
         // Migrate the legacy "preload into RAM" percentage: any non-zero value
         // meant "whole file in RAM", which maps to read-ahead enabled.
-        const int legacyPreload = root.value(QStringLiteral("preloadPercent")).toInt(0);
+        const int legacyPreload = getInt("preloadPercent", 0);
         profile.readAheadMb = legacyPreload > 0 ? 32 : 0;
     }
-    const QString fetcher = root.value(QStringLiteral("streamFetcher")).toString().trimmed().toLower();
+    const QString fetcher = getStr("streamFetcher", QString()).trimmed().toLower();
     if (fetcher == QLatin1String("host") || fetcher == QLatin1String("gstreamer") || fetcher == QLatin1String("auto")) {
         profile.streamFetcher = fetcher;
     }
-    if (root.contains(QStringLiteral("streamBufferMb"))) {
-        profile.streamBufferMb = std::clamp(
-            root.value(QStringLiteral("streamBufferMb")).toInt(profile.streamBufferMb), 1, 256);
+    if (muzaiten::native::findField(root, "streamBufferMb") != nullptr) {
+        profile.streamBufferMb = std::clamp(getInt("streamBufferMb", profile.streamBufferMb), 1, 256);
     }
-    if (root.contains(QStringLiteral("openingCacheMb"))) {
-        profile.openingCacheMb = std::clamp(
-            root.value(QStringLiteral("openingCacheMb")).toInt(profile.openingCacheMb), 1, 256);
+    if (muzaiten::native::findField(root, "openingCacheMb") != nullptr) {
+        profile.openingCacheMb = std::clamp(getInt("openingCacheMb", profile.openingCacheMb), 1, 256);
     }
 
     // Cross-mode memory. Fall back to the active fields so profiles saved before
     // these were introduced still seed sensible per-mode defaults.
     const bool sharedActive = profile.mode != QStringLiteral("bit-perfect");
-    profile.sharedSink = root.value(QStringLiteral("sharedSink"))
-        .toString(sharedActive ? profile.sink : QString());
-    profile.sharedSoftwareVolume = root.value(QStringLiteral("sharedSoftwareVolume"))
-        .toBool(sharedActive ? profile.softwareVolume : true);
-    profile.sharedAllowResample = root.value(QStringLiteral("sharedAllowResample"))
-        .toBool(sharedActive ? profile.allowResample : false);
-    profile.sharedReleaseSinkOnPause = root.value(QStringLiteral("sharedReleaseSinkOnPause"))
-        .toBool(sharedActive ? profile.releaseSinkOnPause : true);
-    profile.deviceId = root.value(QStringLiteral("deviceId")).toString(profile.deviceId);
-    profile.deviceLabel = root.value(QStringLiteral("deviceLabel")).toString();
-    profile.sharedEndpoint = root.value(QStringLiteral("sharedEndpoint")).toString();
-    profile.sharedEndpointLabel = root.value(QStringLiteral("sharedEndpointLabel")).toString();
-    profile.sharedEndpointFallback = root.value(QStringLiteral("sharedEndpointFallback")).toBool(false);
-    profile.autoReleaseExclusiveDevice = root.value(QStringLiteral("autoReleaseExclusiveDevice"))
-        .toBool(profile.autoReleaseExclusiveDevice);
+    profile.sharedSink = getStr("sharedSink", sharedActive ? profile.sink : QString());
+    profile.sharedSoftwareVolume = getBoolVal("sharedSoftwareVolume", sharedActive ? profile.softwareVolume : true);
+    profile.sharedAllowResample = getBoolVal("sharedAllowResample", sharedActive ? profile.allowResample : false);
+    profile.sharedReleaseSinkOnPause = getBoolVal("sharedReleaseSinkOnPause",
+                                                  sharedActive ? profile.releaseSinkOnPause : true);
+    profile.deviceId = getStr("deviceId", profile.deviceId);
+    profile.deviceLabel = getStr("deviceLabel", QString());
+    profile.sharedEndpoint = getStr("sharedEndpoint", QString());
+    profile.sharedEndpointLabel = getStr("sharedEndpointLabel", QString());
+    profile.sharedEndpointFallback = getBoolVal("sharedEndpointFallback", false);
+    profile.autoReleaseExclusiveDevice = getBoolVal("autoReleaseExclusiveDevice", profile.autoReleaseExclusiveDevice);
     profile.autoReleaseTimeoutSec = std::clamp(
-        root.value(QStringLiteral("autoReleaseTimeoutSec")).toInt(profile.autoReleaseTimeoutSec), 1, 600);
+        getInt("autoReleaseTimeoutSec", profile.autoReleaseTimeoutSec), 1, 600);
     return profile;
 }
 
 QString playbackProfileToJson(const PlaybackProfile &profile)
 {
-    QJsonObject root;
-    root.insert(QStringLiteral("id"), profile.id);
-    root.insert(QStringLiteral("name"), profile.name);
-    root.insert(QStringLiteral("backend"), profile.backend);
-    root.insert(QStringLiteral("mode"), profile.mode);
-    root.insert(QStringLiteral("sink"), profile.sink);
-    root.insert(QStringLiteral("device"), profile.device);
-    root.insert(QStringLiteral("softwareVolume"), profile.softwareVolume);
-    root.insert(QStringLiteral("replayGain"), profile.replayGain);
-    root.insert(QStringLiteral("allowResample"), profile.allowResample);
-    root.insert(QStringLiteral("releaseSinkOnPause"), profile.releaseSinkOnPause);
-    root.insert(QStringLiteral("readAheadMb"), profile.readAheadMb);
-    root.insert(QStringLiteral("streamFetcher"), profile.streamFetcher);
-    root.insert(QStringLiteral("streamBufferMb"), profile.streamBufferMb);
-    root.insert(QStringLiteral("openingCacheMb"), profile.openingCacheMb);
-    root.insert(QStringLiteral("sharedSink"), profile.sharedSink);
-    root.insert(QStringLiteral("sharedSoftwareVolume"), profile.sharedSoftwareVolume);
-    root.insert(QStringLiteral("sharedAllowResample"), profile.sharedAllowResample);
-    root.insert(QStringLiteral("sharedReleaseSinkOnPause"), profile.sharedReleaseSinkOnPause);
-    root.insert(QStringLiteral("deviceId"), profile.deviceId);
-    root.insert(QStringLiteral("deviceLabel"), profile.deviceLabel);
-    root.insert(QStringLiteral("sharedEndpoint"), profile.sharedEndpoint);
-    root.insert(QStringLiteral("sharedEndpointLabel"), profile.sharedEndpointLabel);
-    root.insert(QStringLiteral("sharedEndpointFallback"), profile.sharedEndpointFallback);
-    root.insert(QStringLiteral("autoReleaseExclusiveDevice"), profile.autoReleaseExclusiveDevice);
-    root.insert(QStringLiteral("autoReleaseTimeoutSec"), profile.autoReleaseTimeoutSec);
-    return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
+    muzaiten::native::Json root = muzaiten::native::Json::object();
+    root["id"] = profile.id.toStdString();
+    root["name"] = profile.name.toStdString();
+    root["backend"] = profile.backend.toStdString();
+    root["mode"] = profile.mode.toStdString();
+    root["sink"] = profile.sink.toStdString();
+    root["device"] = profile.device.toStdString();
+    root["softwareVolume"] = profile.softwareVolume;
+    root["replayGain"] = profile.replayGain;
+    root["allowResample"] = profile.allowResample;
+    root["releaseSinkOnPause"] = profile.releaseSinkOnPause;
+    root["readAheadMb"] = profile.readAheadMb;
+    root["streamFetcher"] = profile.streamFetcher.toStdString();
+    root["streamBufferMb"] = profile.streamBufferMb;
+    root["openingCacheMb"] = profile.openingCacheMb;
+    root["sharedSink"] = profile.sharedSink.toStdString();
+    root["sharedSoftwareVolume"] = profile.sharedSoftwareVolume;
+    root["sharedAllowResample"] = profile.sharedAllowResample;
+    root["sharedReleaseSinkOnPause"] = profile.sharedReleaseSinkOnPause;
+    root["deviceId"] = profile.deviceId.toStdString();
+    root["deviceLabel"] = profile.deviceLabel.toStdString();
+    root["sharedEndpoint"] = profile.sharedEndpoint.toStdString();
+    root["sharedEndpointLabel"] = profile.sharedEndpointLabel.toStdString();
+    root["sharedEndpointFallback"] = profile.sharedEndpointFallback;
+    root["autoReleaseExclusiveDevice"] = profile.autoReleaseExclusiveDevice;
+    root["autoReleaseTimeoutSec"] = profile.autoReleaseTimeoutSec;
+    return QString::fromStdString(muzaiten::native::dumpJson(root));
 }

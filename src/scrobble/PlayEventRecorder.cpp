@@ -1,9 +1,9 @@
 #include "scrobble/PlayEventRecorder.h"
 
-#include <QDateTime>
-#include <QUuid>
+#include "native/Crypto.h"
 
 #include <algorithm>
+#include <chrono>
 
 namespace {
 // Playback idle longer than this between spins starts a new listening session.
@@ -11,13 +11,17 @@ constexpr qint64 kSessionIdleGapMs = 30 * 60 * 1000;
 
 QString newSessionId()
 {
-    return QUuid::createUuid().toString(QUuid::WithoutBraces);
+    return QString::fromStdString(muzaiten::native::randomUuidV4());
 }
 } // namespace
 
 PlayEventRecorder::PlayEventRecorder(QObject *parent)
     : QObject(parent)
-    , m_msecsNow([] { return QDateTime::currentMSecsSinceEpoch(); })
+    , m_msecsNow([] {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    })
 {
 }
 
