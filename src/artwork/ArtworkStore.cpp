@@ -892,44 +892,64 @@ void ArtworkStore::evictIfOverBudgetLocked(const std::string &protectedContentId
 
     if (victims.empty()) return;
 
-    // Unlink files on disk first, then delete index rows in a transaction.
-    for (const auto &[cid, tier, rel, bytes] : victims) {
-        (void)cid;
-        (void)tier;
-        (void)bytes;
-        if (!rel.empty()) {
-            ::unlink(joinPath(storeDir_, rel).c_str());
-        }
-    }
-
+    // Delete index rows in a transaction first, then update in-memory totals
+    // and unlink files only after COMMIT succeeds. Startup sweep cleans any
+    // orphan files if the process terminates between COMMIT and unlink.
     char *err = nullptr;
     if (sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, &err) != SQLITE_OK) {
         if (err) sqlite3_free(err);
         return;
     }
-    StmtGuard del;
-    if (sqlite3_prepare_v2(db_, "DELETE FROM renditions WHERE content_id = ?1 AND tier = ?2", -1, &del.stmt, nullptr)
-        == SQLITE_OK) {
-        std::uint64_t evictedNow = 0;
-        for (const auto &[cid, tier, rel, bytes] : victims) {
-            (void)rel;
-            sqlite3_reset(del.stmt);
-            sqlite3_bind_text(del.stmt, 1, cid.c_str(), static_cast<int>(cid.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_int(del.stmt, 2, tier);
-            if (sqlite3_step(del.stmt) == SQLITE_DONE) {
-                poolBytes_ = std::max<std::int64_t>(0, poolBytes_ - bytes);
-                entryCount_ = std::max<std::int64_t>(0, entryCount_ - 1);
-                ++evictedNow;
+
+    std::int64_t evictedBytes = 0;
+    std::int64_t evictedCount = 0;
+    std::vector<std::string> evictedRelPaths;
+    evictedRelPaths.reserve(victims.size());
+
+    bool ok = true;
+    {
+        StmtGuard del;
+        if (sqlite3_prepare_v2(db_, "DELETE FROM renditions WHERE content_id = ?1 AND tier = ?2", -1, &del.stmt, nullptr)
+            != SQLITE_OK) {
+            ok = false;
+        } else {
+            for (const auto &[cid, tier, rel, bytes] : victims) {
+                sqlite3_reset(del.stmt);
+                sqlite3_bind_text(del.stmt, 1, cid.c_str(), static_cast<int>(cid.size()), SQLITE_TRANSIENT);
+                sqlite3_bind_int(del.stmt, 2, tier);
+                const int rc = sqlite3_step(del.stmt);
+                if (rc == SQLITE_DONE) {
+                    if (sqlite3_changes(db_) > 0) {
+                        evictedBytes += bytes;
+                        evictedCount += 1;
+                        if (!rel.empty()) {
+                            evictedRelPaths.push_back(rel);
+                        }
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
             }
         }
-        if (evictedNow > 0) {
-            std::scoped_lock slock(statsMutex_);
-            stats_.evictionCount += evictedNow;
-        }
     }
-    sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, &err);
-    if (err) sqlite3_free(err);
-    if (!pruneAliasesLocked(pruneCursors_)) pruneCursors_ = {};
+
+    if (ok && sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, &err) == SQLITE_OK) {
+        if (err) sqlite3_free(err);
+        poolBytes_ = std::max<std::int64_t>(0, poolBytes_ - evictedBytes);
+        entryCount_ = std::max<std::int64_t>(0, entryCount_ - evictedCount);
+        if (evictedCount > 0) {
+            std::scoped_lock slock(statsMutex_);
+            stats_.evictionCount += static_cast<std::uint64_t>(evictedCount);
+        }
+        for (const std::string &rel : evictedRelPaths) {
+            ::unlink(joinPath(storeDir_, rel).c_str());
+        }
+        if (!pruneAliasesLocked(pruneCursors_)) pruneCursors_ = {};
+    } else {
+        if (err) sqlite3_free(err);
+        sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    }
 }
 
 std::optional<ArtworkStore::RenditionRow> ArtworkStore::findRenditionLocked(
@@ -1040,52 +1060,68 @@ void ArtworkStore::upsertRenditionsLocked(const std::string &contentId,
         return;
     }
 
-    StmtGuard ins;
-    if (sqlite3_prepare_v2(
-            db_,
-            "INSERT INTO renditions "
-            "(content_id, tier, format, rel_path, bytes, opaque, avg_rgb, last_access, last_delivered_ext) "
-            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) "
-            "ON CONFLICT(content_id, tier) DO UPDATE SET "
-            "  format = excluded.format,"
-            "  rel_path = excluded.rel_path,"
-            "  bytes = excluded.bytes,"
-            "  opaque = excluded.opaque,"
-            "  avg_rgb = excluded.avg_rgb,"
-            "  last_access = excluded.last_access,"
-            "  last_delivered_ext = MAX(renditions.last_delivered_ext, excluded.last_delivered_ext)",
-            -1, &ins.stmt, nullptr) == SQLITE_OK) {
-        for (std::size_t i = 0; i < emitted.size(); ++i) {
-            const auto &r = emitted[i];
-            const std::string &rel = relPaths[i];
-            const auto existing = findRenditionLocked(contentId, r.tier);
-            const std::int64_t newBytes = static_cast<std::int64_t>(r.bytes.size());
-            const std::int64_t access = nextAccessLocked();
+    std::int64_t bytesDelta = 0;
+    std::int64_t countDelta = 0;
+    bool ok = true;
+    {
+        StmtGuard ins;
+        if (sqlite3_prepare_v2(
+                db_,
+                "INSERT INTO renditions "
+                "(content_id, tier, format, rel_path, bytes, opaque, avg_rgb, last_access, last_delivered_ext) "
+                "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) "
+                "ON CONFLICT(content_id, tier) DO UPDATE SET "
+                "  format = excluded.format,"
+                "  rel_path = excluded.rel_path,"
+                "  bytes = excluded.bytes,"
+                "  opaque = excluded.opaque,"
+                "  avg_rgb = excluded.avg_rgb,"
+                "  last_access = excluded.last_access,"
+                "  last_delivered_ext = MAX(renditions.last_delivered_ext, excluded.last_delivered_ext)",
+                -1, &ins.stmt, nullptr) != SQLITE_OK) {
+            ok = false;
+        } else {
+            for (std::size_t i = 0; i < emitted.size(); ++i) {
+                const auto &r = emitted[i];
+                const std::string &rel = relPaths[i];
+                const auto existing = findRenditionLocked(contentId, r.tier);
+                const std::int64_t newBytes = static_cast<std::int64_t>(r.bytes.size());
+                const std::int64_t access = nextAccessLocked();
 
-            sqlite3_reset(ins.stmt);
-            sqlite3_bind_text(ins.stmt, 1, contentId.c_str(), static_cast<int>(contentId.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_int(ins.stmt, 2, r.tier);
-            sqlite3_bind_int(ins.stmt, 3, r.format == RenditionFormat::Png ? 1 : 0);
-            sqlite3_bind_text(ins.stmt, 4, rel.c_str(), static_cast<int>(rel.size()), SQLITE_TRANSIENT);
-            sqlite3_bind_int64(ins.stmt, 5, newBytes);
-            sqlite3_bind_int(ins.stmt, 6, r.opaque ? 1 : 0);
-            sqlite3_bind_int64(ins.stmt, 7, static_cast<std::int64_t>(r.avgRgb));
-            sqlite3_bind_int64(ins.stmt, 8, access);
-            sqlite3_bind_int64(ins.stmt, 9, isExtensionDelivery ? nowSec : 0);
+                sqlite3_reset(ins.stmt);
+                sqlite3_bind_text(ins.stmt, 1, contentId.c_str(), static_cast<int>(contentId.size()), SQLITE_TRANSIENT);
+                sqlite3_bind_int(ins.stmt, 2, r.tier);
+                sqlite3_bind_int(ins.stmt, 3, r.format == RenditionFormat::Png ? 1 : 0);
+                sqlite3_bind_text(ins.stmt, 4, rel.c_str(), static_cast<int>(rel.size()), SQLITE_TRANSIENT);
+                sqlite3_bind_int64(ins.stmt, 5, newBytes);
+                sqlite3_bind_int(ins.stmt, 6, r.opaque ? 1 : 0);
+                sqlite3_bind_int64(ins.stmt, 7, static_cast<std::int64_t>(r.avgRgb));
+                sqlite3_bind_int64(ins.stmt, 8, access);
+                sqlite3_bind_int64(ins.stmt, 9, isExtensionDelivery ? nowSec : 0);
 
-            if (sqlite3_step(ins.stmt) == SQLITE_DONE) {
-                if (existing) {
-                    poolBytes_ += (newBytes - existing->bytes);
+                if (sqlite3_step(ins.stmt) == SQLITE_DONE) {
+                    if (existing) {
+                        bytesDelta += (newBytes - existing->bytes);
+                    } else {
+                        bytesDelta += newBytes;
+                        countDelta += 1;
+                    }
                 } else {
-                    poolBytes_ += newBytes;
-                    entryCount_ += 1;
+                    ok = false;
+                    break;
                 }
             }
         }
     }
 
-    sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, &err);
-    if (err) sqlite3_free(err);
+    if (ok && sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, &err) == SQLITE_OK) {
+        if (err) sqlite3_free(err);
+        poolBytes_ = std::max<std::int64_t>(0, poolBytes_ + bytesDelta);
+        entryCount_ = std::max<std::int64_t>(0, entryCount_ + countDelta);
+    } else {
+        if (err) sqlite3_free(err);
+        sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    }
 }
 
 std::optional<ArtworkStore::SourceAliasRow> ArtworkStore::lookupSourceAliasLocked(
@@ -1418,6 +1454,10 @@ ResolveResult ArtworkStore::makeReadyResult(const RenditionRow &row, bool newlyM
     res.newlyMaterialized = newlyMaterialized;
     if (readBytes) {
         res.bytes = readRegularFileBytes(res.path, kMaxEncodedFileBytes);
+        if (res.bytes.empty()) {
+            res.status = ResolveStatus::TransientMissing;
+            res.path.clear();
+        }
     }
     return res;
 }
@@ -1531,6 +1571,15 @@ ResolveResult ArtworkStore::materializeOrHitContent(const std::string &contentId
 
     if (finalRow && fileExistsNonEmpty(joinPath(storeDir_, finalRow->relPath))) {
         const bool newlyMaterialized = !existingRequested.has_value();
+        if (readBytes) {
+            for (EncodedRendition &r : written) {
+                if (r.tier == requestedTier && !r.bytes.empty()) {
+                    ResolveResult res = makeReadyResult(*finalRow, newlyMaterialized, false);
+                    res.bytes = std::move(r.bytes);
+                    return res;
+                }
+            }
+        }
         return makeReadyResult(*finalRow, newlyMaterialized, readBytes);
     }
     return {};
@@ -2530,6 +2579,9 @@ std::size_t ArtworkStore::touchRenditions(std::span<const std::pair<std::string,
 
     const bool committed = (sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, &err) == SQLITE_OK);
     if (err) sqlite3_free(err);
+    if (!committed) {
+        sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    }
     if (committed) {
         if (lastTouchSec_.size() + touchedKeys.size() > kMaxTouchCacheEntries) {
             std::erase_if(lastTouchSec_, [nowSec](const auto &kv) {
@@ -2790,7 +2842,7 @@ int ArtworkStore::clear()
         }
         if (persistent_ && db_ != nullptr) {
             char *err = nullptr;
-            sqlite3_exec(db_,
+            const int rc = sqlite3_exec(db_,
                          "BEGIN IMMEDIATE;"
                          "DELETE FROM renditions;"
                          "DELETE FROM source_alias;"
@@ -2800,9 +2852,17 @@ int ArtworkStore::clear()
                          "COMMIT;",
                          nullptr, nullptr, &err);
             if (err) sqlite3_free(err);
+            if (rc != SQLITE_OK) {
+                sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+                reloadPoolTotalsLocked();
+            } else {
+                poolBytes_ = 0;
+                entryCount_ = 0;
+            }
+        } else {
+            poolBytes_ = 0;
+            entryCount_ = 0;
         }
-        poolBytes_ = 0;
-        entryCount_ = 0;
         lastTouchSec_.clear();
     }
 

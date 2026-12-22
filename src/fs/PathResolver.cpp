@@ -23,6 +23,9 @@ bool prefixMatches(const QString &path, const QString &prefix)
     if (path == prefix) {
         return true;
     }
+    if (prefix == QLatin1String("/")) {
+        return path.startsWith(QLatin1Char('/'));
+    }
     return path.startsWith(prefix + QLatin1Char('/'));
 }
 
@@ -33,6 +36,9 @@ QString replacePrefix(const QString &path, const QString &sourcePrefix, const QS
     }
 
     const QString suffix = path.mid(sourcePrefix.size());
+    if (sourcePrefix == QLatin1String("/")) {
+        return normalizedPath(targetPrefix + QLatin1Char('/') + suffix);
+    }
     return normalizedPath(targetPrefix + suffix);
 }
 
@@ -89,7 +95,14 @@ PathResolution PathResolver::resolveMpdUri(const QString &uri, const QString &mu
         return resolution;
     }
 
-    const QString sourcePath = normalizedPath(QDir(musicDirectory).filePath(uri));
+    const QString cleanMusicDir = normalizedPath(musicDirectory);
+    const QString sourcePath = normalizedPath(QDir(cleanMusicDir).filePath(uri));
+    if (!prefixMatches(sourcePath, cleanMusicDir)) {
+        PathResolution resolution;
+        resolution.sourceUri = uri;
+        resolution.failureReason = QStringLiteral("MPD URI escapes music_directory");
+        return resolution;
+    }
     return resolveSourcePath(uri, sourcePath, use);
 }
 
@@ -97,7 +110,7 @@ PathResolution PathResolver::resolveSourcePath(const QString &sourceUri, const Q
 {
     PathResolution resolution;
     resolution.sourceUri = sourceUri;
-    resolution.candidates = candidatesForSourcePath(sourcePath);
+    resolution.candidates = candidatesForSourcePath(sourcePath, use);
 
     for (const QString &candidate : resolution.candidates) {
         const QFileInfo info(candidate);
@@ -118,7 +131,7 @@ PathResolution PathResolver::resolveSourcePath(const QString &sourceUri, const Q
     return resolution;
 }
 
-QStringList PathResolver::candidatesForSourcePath(const QString &sourcePath) const
+QStringList PathResolver::candidatesForSourcePath(const QString &sourcePath, PathUse use) const
 {
     QStringList candidates;
     auto addCandidate = [&candidates](const QString &path) {
@@ -130,6 +143,12 @@ QStringList PathResolver::candidatesForSourcePath(const QString &sourcePath) con
 
     for (const LinkRoot &root : m_linkRoots) {
         if (!root.enabled) {
+            continue;
+        }
+        if (use == PathUse::Read && !root.readable) {
+            continue;
+        }
+        if (use == PathUse::Write && !root.writable) {
             continue;
         }
         const QString sourcePrefix = normalizedPath(root.sourcePrefix);

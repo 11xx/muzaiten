@@ -56,7 +56,7 @@ std::optional<Search::SearchIndex> buildMatchIndex(Database &db,
         batch = {};
         more = more && !libraryEnded;
     }
-    if (cancelled()) {
+    if (cancelled() || !cursor->lastError().isEmpty()) {
         return std::nullopt;
     }
     return index;
@@ -64,7 +64,8 @@ std::optional<Search::SearchIndex> buildMatchIndex(Database &db,
 
 Search::SearchIndex buildMatchIndex(Database &db)
 {
-    return *buildMatchIndex(db, [] { return false; });
+    auto built = buildMatchIndex(db, [] { return false; });
+    return built ? std::move(*built) : Search::SearchIndex{};
 }
 
 } // namespace PlaylistImport

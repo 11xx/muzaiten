@@ -101,13 +101,18 @@ void writeWitness(QDataStream &stream, const ScanReadWitness &value)
         << qint64(value.ctimeSeconds) << qint32(value.ctimeNanoseconds);
 }
 
-ScanReadWitness readWitness(QDataStream &stream)
+ScanReadWitness readWitness(QDataStream &stream, bool &valid)
 {
     qint64 size = 0, modified = 0, changed = 0;
     qint32 mtimeNS = -1, ctimeNS = -1;
     quint64 device = 0, inode = 0;
     stream >> size >> modified >> mtimeNS >> device >> inode >> changed >> ctimeNS;
-    return {{size, modified, mtimeNS}, device, inode, changed, ctimeNS};
+    constexpr qint32 kMaxNsec = 999'999'999;
+    if ((mtimeNS < -1 || mtimeNS > kMaxNsec) || (ctimeNS < 0 || ctimeNS > kMaxNsec)) {
+        valid = false;
+    }
+    const std::optional<int> mtimeOpt = mtimeNS < 0 ? std::nullopt : std::optional<int>(mtimeNS);
+    return {{size, modified, mtimeOpt}, device, inode, changed, ctimeNS};
 }
 
 void writeFields(QDataStream &stream, const FileRatingFields &fields)
@@ -169,12 +174,13 @@ std::expected<RatingPublicationProof, QString> RatingPublicationProof::restore(c
     quint64 device = 0, parent = 0, side = 0;
     QByteArray path, name;
     stream >> version >> path >> name >> device >> parent >> side;
-    pending.before = readWitness(stream);
-    pending.output = readWitness(stream);
+    bool witnessesValid = true;
+    pending.before = readWitness(stream, witnessesValid);
+    pending.output = readWitness(stream, witnessesValid);
     stream >> pending.beforeHash >> pending.outputHash >> pending.attributes >> pending.preservedHeader >> pending.preservedTail;
     pending.previousFields = readFields(stream);
     pending.intendedFields = readFields(stream);
-    if ((version != 1 && version != 2) || stream.status() != QDataStream::Ok
+    if (!witnessesValid || (version != 1 && version != 2) || stream.status() != QDataStream::Ok
         || !path.startsWith('/') || path.contains('\0') || path.endsWith('/')
         || (!name.isEmpty() && !validName(name.toStdString())) || pending.beforeHash.size() != 32
         || pending.outputHash.size() != 32 || pending.attributes.size() != 32

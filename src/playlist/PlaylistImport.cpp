@@ -208,12 +208,16 @@ QVector<ImportEntry> parseCsv(const QString &text, const std::atomic_bool *cance
 }
 
 // Coerce a JSON value to a duration in milliseconds (accepts a number or a numeric
-// string; negative/invalid → 0).
+// string; negative/invalid becomes 0).
 qint64 jsonDurationMs(const QJsonValue &value)
 {
+    constexpr double kMaxDurationMs = 86400.0 * 365.0 * 1000.0;
     qint64 ms = 0;
     if (value.isDouble()) {
-        ms = static_cast<qint64>(value.toDouble());
+        const double raw = value.toDouble();
+        if (std::isfinite(raw) && raw > 0.0 && raw <= kMaxDurationMs) {
+            ms = static_cast<qint64>(raw);
+        }
     } else if (value.isString()) {
         ms = value.toString().toLongLong();
     }

@@ -1578,6 +1578,96 @@ void testAdditiveSubjectAliasMigration()
     std::cout << "PASS testAdditiveSubjectAliasMigration\n";
 }
 
+// 18. Eviction must not unlink files or decrement accounting when the SQLite
+//     transaction fails (e.g., SQLITE_BUSY), and missing files on disk must
+//     never yield ResolveStatus::Ready with empty bytes.
+void testEvictionRollbackAndPostCommitUnlink()
+{
+    TempDir tmp;
+    const fs::path cacheDir = tmp.path / "cache";
+
+    StoreConfig cfg;
+    cfg.cacheDir = cacheDir.string();
+    cfg.fixedBudgetBytes = 10 * 1024 * 1024;
+    cfg.minFixedBudgetBytes = 4 * 1024;
+    cfg.workerThreads = 1;
+    cfg.runLegacyCleanup = false;
+    cfg.runStartupSweep = false;
+
+    ArtworkStore store(cfg);
+    store.waitForIdle();
+
+    std::vector<std::string> renditionPaths;
+    for (int i = 0; i < 6; ++i) {
+        const auto bytes = makeNoisyJpegBytes(512, 512, 700 + i);
+        const std::string cid = sha256Hex(bytes);
+        const auto res = ingestExtSync(store, "org.test.evict", "acct", "ref-" + std::to_string(i),
+                                       bytes, cid, 512);
+        CHECK(res.status == ResolveStatus::Ready);
+        CHECK(!res.path.empty());
+        CHECK(fs::exists(res.path));
+        renditionPaths.push_back(res.path);
+    }
+
+    const auto beforeStatus = store.status();
+    CHECK(beforeStatus.usedBytes > 4 * 1024);
+    CHECK(beforeStatus.entryCount >= 6);
+
+    // Hold an exclusive write lock on the SQLite DB from a second connection so
+    // evictIfOverBudgetLocked's BEGIN IMMEDIATE fails with SQLITE_BUSY.
+    sqlite3 *locker = nullptr;
+    CHECK(sqlite3_open_v2(store.dbPath().c_str(), &locker, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_exec(locker, "BEGIN EXCLUSIVE;", nullptr, nullptr, nullptr) == SQLITE_OK);
+
+    store.setFixedBudgetBytes(4 * 1024);
+    store.waitForIdle();
+
+    // Every rendition file on disk and all pool counters must remain intact
+    // because the eviction transaction could not commit.
+    for (const std::string &path : renditionPaths) {
+        CHECK(fs::exists(path));
+    }
+    const auto whileLockedStatus = store.status();
+    CHECK(whileLockedStatus.usedBytes == beforeStatus.usedBytes);
+    CHECK(whileLockedStatus.entryCount == beforeStatus.entryCount);
+
+    CHECK(sqlite3_exec(locker, "ROLLBACK;", nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_close(locker);
+
+    // Trigger trim now that the lock is released: rows commit and files unlink.
+    store.setFixedBudgetBytes(4 * 1024);
+    store.waitForIdle();
+    const auto afterTrimStatus = store.status();
+    CHECK(afterTrimStatus.usedBytes < beforeStatus.usedBytes);
+    CHECK(afterTrimStatus.entryCount < beforeStatus.entryCount);
+
+    // Unlink a surviving rendition file on disk and verify resolve with
+    // readBytes=true never reports Ready with empty bytes.
+    std::string survivingPath;
+    for (const std::string &path : renditionPaths) {
+        if (fs::exists(path)) {
+            survivingPath = path;
+            break;
+        }
+    }
+    if (!survivingPath.empty()) {
+        ::unlink(survivingPath.c_str());
+    }
+    for (int i = 0; i < 6; ++i) {
+        std::promise<ResolveResult> prom;
+        auto fut = prom.get_future();
+        store.lookupExtensionAsync(
+            "org.test.evict", "acct", "ref-" + std::to_string(i), "", 512, false,
+            Priority::Viewport, true, [&](ResolveResult r) { prom.set_value(std::move(r)); });
+        const ResolveResult res = fut.get();
+        if (res.status == ResolveStatus::Ready) {
+            CHECK(!res.bytes.empty());
+        }
+    }
+
+    std::cout << "PASS testEvictionRollbackAndPostCommitUnlink\n";
+}
+
 } // namespace
 
 int main()
@@ -1599,6 +1689,7 @@ int main()
     testProbeByContentIdLowerTierFallback();
     testExtensionSubjectAliasPrivacyAndReplacement();
     testAdditiveSubjectAliasMigration();
+    testEvictionRollbackAndPostCommitUnlink();
 
     if (gFailures > 0) {
         std::cerr << gFailures << " check(s) failed\n";

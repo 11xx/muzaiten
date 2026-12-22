@@ -51,7 +51,7 @@ TagRatingReadResult readRating(const TagLib::PropertyMap &properties)
     if (!fmps.isEmpty()) {
         bool ok = false;
         const double parsed = fmps.toDouble(&ok);
-        if (ok) {
+        if (ok && std::isfinite(parsed) && parsed >= -1000.0 && parsed <= 1000.0) {
             result.rating0To100 = Rating::normalized0To100(static_cast<int>(std::lround(parsed * 100.0)));
             result.source = Rating::Source::VorbisRating;
         }

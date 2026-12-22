@@ -6,6 +6,7 @@
 #include <QSaveFile>
 
 #include <cerrno>
+#include <fcntl.h>
 #include <unistd.h>
 #include <utility>
 
@@ -89,6 +90,26 @@ int syncDestination(int fd)
     return fallbackSync ? fallbackSync(fd) : ::fsync(fd);
 }
 
+bool syncParentDirectory(const QString &path)
+{
+    const QString parent = QFileInfo(path).absolutePath();
+    const int dirFd = ::open(QFile::encodeName(parent).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirFd < 0) {
+        return false;
+    }
+    int rc = 0;
+    do {
+        rc = ::fsync(dirFd);
+    } while (rc != 0 && errno == EINTR);
+    const int saved = errno;
+    ::close(dirFd);
+    if (rc != 0 && saved != EINVAL && saved != EROFS) {
+        errno = saved;
+        return false;
+    }
+    return true;
+}
+
 // Fallback for filesystems without hard links. NewOnly creation never replaces
 // an existing entry, but the destination is visible while it is written. A
 // failure after creation leaves the entry in place: by then another process may
@@ -101,7 +122,10 @@ Outcome createExclusive(const QString &path, const QByteArray &bytes)
     }
     const bool synced = file.write(bytes) == bytes.size() && file.flush() && syncDestination(file.handle()) == 0;
     file.close();
-    return synced ? Outcome::Published : Outcome::Failed;
+    if (!synced) {
+        return Outcome::Failed;
+    }
+    return syncParentDirectory(path) ? Outcome::Published : Outcome::Failed;
 }
 
 Outcome publishExclusively(const QString &path, const QByteArray &bytes)
@@ -115,7 +139,7 @@ Outcome publishExclusively(const QString &path, const QByteArray &bytes)
     }
     Outcome outcome = Outcome::Failed;
     if (linkFunction(QFile::encodeName(temporary).constData(), QFile::encodeName(path).constData()) == 0) {
-        outcome = Outcome::Published;
+        outcome = syncParentDirectory(path) ? Outcome::Published : Outcome::Failed;
     } else if (errno == EEXIST) {
         outcome = Outcome::Exists;
     } else if (lacksHardLinks(errno)) {
@@ -135,7 +159,10 @@ Outcome replaceAtomically(const QString &path, const QByteArray &bytes)
     if (beforePublishHook) {
         beforePublishHook();
     }
-    return file.commit() ? Outcome::Published : Outcome::Failed;
+    if (!file.commit()) {
+        return Outcome::Failed;
+    }
+    return syncParentDirectory(path) ? Outcome::Published : Outcome::Failed;
 }
 
 } // namespace

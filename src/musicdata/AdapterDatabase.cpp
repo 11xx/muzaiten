@@ -76,7 +76,8 @@ void AdapterDatabase::check(int status) const
     if (status == SQLITE_OK)
         return;
     checkpoint();
-    if (status == SQLITE_FULL || status == SQLITE_NOMEM || status == SQLITE_TOOBIG)
+    const int primary = status & 0xff;
+    if (primary == SQLITE_FULL || primary == SQLITE_NOMEM || primary == SQLITE_TOOBIG)
         throw CodecError("RESOURCE-REFUSED");
     throw CodecError("ADAPTER-IO");
 }

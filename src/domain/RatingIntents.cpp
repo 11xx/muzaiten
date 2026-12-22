@@ -31,7 +31,7 @@ auto witnessBytes(const ScanReadWitness &witness)
 {
     const auto signedBits = [](std::int64_t n) { return std::bit_cast<std::uint64_t>(n); };
     const std::array values{signedBits(witness.signature.size), signedBits(witness.signature.mtimeSeconds),
-        static_cast<std::uint64_t>(*witness.signature.mtimeNanoseconds), witness.device, witness.inode,
+        static_cast<std::uint64_t>(witness.signature.mtimeNanoseconds.value_or(-1)), witness.device, witness.inode,
         signedBits(witness.ctimeSeconds), static_cast<std::uint64_t>(witness.ctimeNanoseconds)};
     std::array<std::uint8_t, sizeof values> buffer;
     for (std::size_t i = 0; i < values.size(); ++i)

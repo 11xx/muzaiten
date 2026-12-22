@@ -1,4 +1,11 @@
+#include <QFile>
+#include <QFileInfo>
+#include <QScopeGuard>
+#include <QSignalSpy>
+#include <QTemporaryDir>
 #include <QTest>
+
+#include <memory>
 
 #include "playlist/PlaylistImport.h"
 #include "playlist/PlaylistMatcher.h"
@@ -575,6 +582,9 @@ private slots:
     {
         QVERIFY(!YouTubePlaylistFetcher::looksLikePlaylistUrl(QStringLiteral("https://notyoutube.com/playlist?list=abc")));
         QVERIFY(!YouTubePlaylistFetcher::looksLikePlaylistUrl(QStringLiteral("file://youtube.com/playlist?list=abc")));
+        QVERIFY(!YouTubePlaylistFetcher::looksLikePlaylistUrl(QStringLiteral("http://music.youtube.com/playlist?list=PLabc")));
+        QVERIFY(!YouTubePlaylistFetcher::looksLikePlaylistUrl(QStringLiteral("--exec=touch /tmp/should-not-run")));
+        QVERIFY(!YouTubePlaylistFetcher::looksLikePlaylistUrl(QStringLiteral("-f best https://youtube.com/playlist?list=PLabc")));
         QVERIFY(YouTubePlaylistFetcher::looksLikePlaylistUrl(
             QStringLiteral("https://music.youtube.com/playlist?list=PLabc")));
         QVERIFY(YouTubePlaylistFetcher::looksLikePlaylistUrl(
@@ -583,6 +593,84 @@ private slots:
             QStringLiteral("https://www.youtube.com/watch?v=x")));
         QVERIFY(!YouTubePlaylistFetcher::looksLikePlaylistUrl(
             QStringLiteral("https://example.com/playlist?list=PLabc")));
+    }
+
+    void youtube_rejectsFlagInjectionAndPassesDoubleDash()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const QString argsLog = temp.filePath(QStringLiteral("ytdlp-args.txt"));
+        const QString fakeBin = temp.filePath(QStringLiteral("yt-dlp"));
+        {
+            QFile script(fakeBin);
+            QVERIFY(script.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            const QByteArray body =
+                "#!/bin/sh\n"
+                "printf '%s\\n' \"$@\" > \"" + argsLog.toUtf8() + "\"\n"
+                "printf '{\"playlist_title\":\"Fake\",\"id\":\"v1\",\"title\":\"Radiohead - Karma Police\",\"duration\":261}\\n'\n";
+            QCOMPARE(script.write(body), body.size());
+            script.close();
+            QVERIFY(script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        }
+
+        const QByteArray oldPath = qgetenv("PATH");
+        const auto restorePath = qScopeGuard([&] { qputenv("PATH", oldPath); });
+        qputenv("PATH", temp.path().toUtf8() + ":" + oldPath);
+
+        // Leading-hyphen option injection must be rejected before yt-dlp is ever launched.
+        {
+            YouTubePlaylistFetcher fetcher;
+            QSignalSpy errorSpy(&fetcher, &YouTubePlaylistFetcher::error);
+            fetcher.fetch(QStringLiteral("--exec=touch ") + temp.filePath(QStringLiteral("pwned")));
+            QCOMPARE(errorSpy.size(), 1);
+            QVERIFY(!fetcher.isFetching());
+            QVERIFY(!QFileInfo::exists(argsLog));
+            QVERIFY(!QFileInfo::exists(temp.filePath(QStringLiteral("pwned"))));
+        }
+
+        // Plain HTTP URLs must also be rejected before launching yt-dlp.
+        {
+            YouTubePlaylistFetcher fetcher;
+            QSignalSpy errorSpy(&fetcher, &YouTubePlaylistFetcher::error);
+            fetcher.fetch(QStringLiteral("http://music.youtube.com/playlist?list=PLabc"));
+            QCOMPARE(errorSpy.size(), 1);
+            QVERIFY(!fetcher.isFetching());
+            QVERIFY(!QFileInfo::exists(argsLog));
+        }
+
+        // Valid HTTPS playlist URL launches yt-dlp with "--" immediately preceding the URL.
+        {
+            YouTubePlaylistFetcher fetcher;
+            QSignalSpy finishedSpy(&fetcher, &YouTubePlaylistFetcher::finished);
+            QSignalSpy errorSpy(&fetcher, &YouTubePlaylistFetcher::error);
+            const QString url = QStringLiteral("https://music.youtube.com/playlist?list=PLabc");
+            fetcher.fetch(url);
+            QVERIFY(finishedSpy.wait(5000));
+            QCOMPARE(errorSpy.size(), 0);
+            QCOMPARE(finishedSpy.size(), 1);
+
+            QFile logFile(argsLog);
+            QVERIFY(logFile.open(QIODevice::ReadOnly));
+            const QStringList args = QString::fromUtf8(logFile.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+            QVERIFY(args.size() >= 2);
+            QCOMPARE(args.at(args.size() - 2), QStringLiteral("--"));
+            QCOMPARE(args.last(), url);
+        }
+
+        // Destroying fetcher mid-fetch kills and reaps the running process cleanly.
+        {
+            QFile script(fakeBin);
+            QVERIFY(script.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            const QByteArray body = "#!/bin/sh\nsleep 30\n";
+            QCOMPARE(script.write(body), body.size());
+            script.close();
+            QVERIFY(script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+            auto fetcher = std::make_unique<YouTubePlaylistFetcher>();
+            fetcher->fetch(QStringLiteral("https://music.youtube.com/playlist?list=PLsleep"));
+            QVERIFY(fetcher->isFetching());
+            fetcher.reset();
+        }
     }
 
     void match_foreignPathFallsBackToBasename()

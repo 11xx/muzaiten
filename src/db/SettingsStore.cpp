@@ -17,15 +17,19 @@ SettingsStore::SettingsStore(const QString &path)
 
     m_db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_connectionName);
     m_db.setDatabaseName(path);
+    m_db.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=5000"));
     if (!m_db.open()) {
         m_lastError = m_db.lastError().text();
         return;
     }
 
     QSqlQuery pragma(m_db);
-    pragma.exec(QStringLiteral("PRAGMA journal_mode=WAL"));
-    pragma.exec(QStringLiteral("PRAGMA synchronous=NORMAL"));
-    pragma.exec(QStringLiteral("PRAGMA busy_timeout=5000"));
+    if (!pragma.exec(QStringLiteral("PRAGMA busy_timeout=5000"))
+        || !pragma.exec(QStringLiteral("PRAGMA journal_mode=WAL"))
+        || !pragma.exec(QStringLiteral("PRAGMA synchronous=NORMAL"))) {
+        m_lastError = pragma.lastError().text();
+        return;
+    }
 
     if (!SqlUtil::validateSchemaVersion(m_db, QStringLiteral("meta"), QStringLiteral("schemaVersion"), currentSchemaVersion, &m_lastError)) return;
     SqlUtil::Savepoint migration(m_db, &m_lastError);

@@ -93,16 +93,20 @@ bool PlaylistDatabase::open(const QString &path)
 
     m_db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_connectionName);
     m_db.setDatabaseName(path);
+    m_db.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=5000"));
     if (!m_db.open()) {
         m_lastError = m_db.lastError().text();
         return false;
     }
 
     SqlUtil::Query pragma(m_db);
-    pragma.exec(QStringLiteral("PRAGMA journal_mode=WAL"));
-    pragma.exec(QStringLiteral("PRAGMA synchronous=NORMAL"));
-    pragma.exec(QStringLiteral("PRAGMA foreign_keys=ON"));
-    pragma.exec(QStringLiteral("PRAGMA busy_timeout=5000"));
+    if (!pragma.exec(QStringLiteral("PRAGMA busy_timeout=5000"))
+        || !pragma.exec(QStringLiteral("PRAGMA journal_mode=WAL"))
+        || !pragma.exec(QStringLiteral("PRAGMA synchronous=NORMAL"))
+        || !pragma.exec(QStringLiteral("PRAGMA foreign_keys=ON"))) {
+        m_lastError = pragma.lastError().text();
+        return false;
+    }
 
     return migrate();
 }
@@ -305,14 +309,18 @@ bool PlaylistDatabase::migrate()
     return migration.commit();
 }
 
-void PlaylistDatabase::touchPlaylist(qint64 playlistId)
+bool PlaylistDatabase::touchPlaylist(qint64 playlistId)
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::touchPlaylist");
     SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("UPDATE playlists SET updated_at = ? WHERE id = ?"));
     query.addBindValue(nowSecs());
     query.addBindValue(playlistId);
-    query.exec();
+    if (!query.exec()) {
+        m_lastError = query.lastError().text();
+        return false;
+    }
+    return true;
 }
 
 QVector<Playlist> PlaylistDatabase::playlists() const
@@ -596,8 +604,12 @@ bool PlaylistDatabase::updateItem(const PlaylistItem &item)
 bool PlaylistDatabase::removeItem(qint64 itemId)
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::removeItem");
+    SqlUtil::Savepoint transaction(m_db, &m_lastError);
+    if (!transaction.active()) {
+        return false;
+    }
     // Find the owning playlist first so its ordinals can be compacted and its
-    // updated_at bumped.
+    // updated_at bumped atomically within the same savepoint.
     qint64 playlistId = 0;
     int ordinal = 0;
     {
@@ -625,9 +637,14 @@ bool PlaylistDatabase::removeItem(qint64 itemId)
         "UPDATE playlist_items SET ordinal = ordinal - 1 WHERE playlist_id = ? AND ordinal > ?"));
     compact.addBindValue(playlistId);
     compact.addBindValue(ordinal);
-    compact.exec();
-    touchPlaylist(playlistId);
-    return true;
+    if (!compact.exec()) {
+        m_lastError = compact.lastError().text();
+        return false;
+    }
+    if (!touchPlaylist(playlistId)) {
+        return false;
+    }
+    return transaction.commit();
 }
 
 int PlaylistDatabase::markItemsMissing(const QStringList &paths)

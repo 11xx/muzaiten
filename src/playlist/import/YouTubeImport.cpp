@@ -10,6 +10,7 @@
 #include <QUrl>
 #include <QUrlQuery>
 
+#include <cmath>
 #include <optional>
 
 namespace {
@@ -18,6 +19,9 @@ namespace {
 // large but progressing playlist must not be guillotined mid-stream, while a
 // genuinely hung process still dies.
 constexpr int kIdleTimeoutMs = 60000;
+constexpr qsizetype kMaxStdoutBufferBytes = 4 * 1024 * 1024;
+constexpr qsizetype kMaxPlaylistEntries = 10000;
+constexpr double kMaxDurationSecs = 86400.0 * 365.0;
 
 QString ytDlpPath()
 {
@@ -56,7 +60,7 @@ std::optional<PlaylistImport::ImportEntry> entryFromObject(const QJsonObject &ob
     }
 
     const double durationSecs = obj.value(QStringLiteral("duration")).toDouble();
-    if (durationSecs > 0) {
+    if (std::isfinite(durationSecs) && durationSecs > 0.0 && durationSecs <= kMaxDurationSecs) {
         entry.durationMs = static_cast<qint64>(durationSecs * 1000.0);
     }
     entry.externalId = obj.value(QStringLiteral("id")).toString();
@@ -70,6 +74,11 @@ YouTubePlaylistFetcher::YouTubePlaylistFetcher(QObject *parent)
 {
 }
 
+YouTubePlaylistFetcher::~YouTubePlaylistFetcher()
+{
+    teardownProcess(true);
+}
+
 bool YouTubePlaylistFetcher::toolAvailable()
 {
     return !ytDlpPath().isEmpty();
@@ -77,8 +86,17 @@ bool YouTubePlaylistFetcher::toolAvailable()
 
 bool YouTubePlaylistFetcher::looksLikePlaylistUrl(const QString &url)
 {
-    const QUrl parsed(url.trimmed());
-    if (!parsed.isValid() || (parsed.scheme() != QStringLiteral("https") && parsed.scheme() != QStringLiteral("http"))) {
+    const QString trimmed = url.trimmed();
+    if (trimmed.isEmpty() || trimmed.startsWith(QLatin1Char('-'))) {
+        return false;
+    }
+    for (const QChar c : trimmed) {
+        if (c.isSpace() || c.unicode() < 0x20U || c.unicode() == 0x7FU) {
+            return false;
+        }
+    }
+    const QUrl parsed(trimmed, QUrl::StrictMode);
+    if (!parsed.isValid() || parsed.scheme() != QStringLiteral("https") || !parsed.userInfo().isEmpty()) {
         return false;
     }
     const QString host = parsed.host().toLower();
@@ -99,11 +117,43 @@ QVector<PlaylistImport::ImportEntry> YouTubePlaylistFetcher::entriesFromJson(
     }
     const QJsonArray jsonEntries = root.value(QStringLiteral("entries")).toArray();
     for (const QJsonValue &value : jsonEntries) {
+        if (entries.size() >= kMaxPlaylistEntries) {
+            break;
+        }
         if (auto entry = entryFromObject(value.toObject())) {
             entries.append(*entry);
         }
     }
     return entries;
+}
+
+void YouTubePlaylistFetcher::teardownProcess(bool waitForExit)
+{
+    if (m_process == nullptr) {
+        return;
+    }
+    QProcess *process = m_process;
+    m_process = nullptr;
+    if (m_idleTimer != nullptr) {
+        m_idleTimer->stop();
+        m_idleTimer = nullptr;
+    }
+    process->disconnect(this);
+    if (process->state() != QProcess::NotRunning) {
+        process->kill();
+        process->waitForFinished(waitForExit ? 1000 : 250);
+    }
+    if (waitForExit) {
+        delete process;
+    } else {
+        process->deleteLater();
+    }
+}
+
+void YouTubePlaylistFetcher::cancel()
+{
+    teardownProcess(false);
+    m_stdoutBuffer.clear();
 }
 
 void YouTubePlaylistFetcher::readLines()
@@ -114,14 +164,25 @@ void YouTubePlaylistFetcher::readLines()
     if (m_idleTimer != nullptr) {
         m_idleTimer->start();  // restart the inactivity countdown on fresh output
     }
-    m_stdoutBuffer += m_process->readAllStandardOutput();
+    const QByteArray chunk = m_process->readAllStandardOutput();
+    if (chunk.isEmpty()) {
+        return;
+    }
+    if (m_stdoutBuffer.size() + chunk.size() > kMaxStdoutBufferBytes) {
+        teardownProcess(false);
+        m_stdoutBuffer.clear();
+        emit error(QStringLiteral("Playlist output exceeded the size limit."));
+        return;
+    }
+    m_stdoutBuffer += chunk;
 
-    // -j emits one JSON object per line; parse only the complete ones and leave
-    // any partial trailing line in the buffer for the next chunk.
-    qsizetype newline;
-    while ((newline = m_stdoutBuffer.indexOf('\n')) >= 0) {
-        const QByteArray line = m_stdoutBuffer.left(newline);
-        m_stdoutBuffer.remove(0, newline + 1);
+    // -j emits one JSON object per line; parse complete lines with a cursor and
+    // compact the remaining partial trailing line once per chunk.
+    qsizetype offset = 0;
+    qsizetype newline = -1;
+    while ((newline = m_stdoutBuffer.indexOf('\n', offset)) >= 0) {
+        const QByteArray line = m_stdoutBuffer.mid(offset, newline - offset);
+        offset = newline + 1;
         if (line.trimmed().isEmpty()) {
             continue;
         }
@@ -133,8 +194,17 @@ void YouTubePlaylistFetcher::readLines()
             m_playlistTitle = obj.value(QStringLiteral("playlist_title")).toString();
         }
         if (auto entry = entryFromObject(obj)) {
+            if (m_entries.size() >= kMaxPlaylistEntries) {
+                teardownProcess(false);
+                m_stdoutBuffer.clear();
+                emit error(QStringLiteral("Playlist exceeded the maximum of %1 entries.").arg(kMaxPlaylistEntries));
+                return;
+            }
             m_entries.append(*entry);
         }
+    }
+    if (offset > 0) {
+        m_stdoutBuffer.remove(0, offset);
     }
     emit progress(static_cast<int>(m_entries.size()));
 }
@@ -143,6 +213,11 @@ void YouTubePlaylistFetcher::fetch(const QString &url)
 {
     if (m_process != nullptr) {
         emit error(QStringLiteral("A fetch is already running."));
+        return;
+    }
+    const QString trimmed = url.trimmed();
+    if (trimmed.isEmpty() || trimmed.startsWith(QLatin1Char('-')) || !looksLikePlaylistUrl(trimmed)) {
+        emit error(QStringLiteral("Invalid YouTube playlist URL."));
         return;
     }
     const QString tool = ytDlpPath();
@@ -160,13 +235,15 @@ void YouTubePlaylistFetcher::fetch(const QString &url)
     // -j (newline-delimited) + --lazy-playlist stream entries as they are
     // discovered, so the UI can show progress and memory stays flat on large
     // playlists. --ignore-config keeps the fetch deterministic and independent
-    // of the user's personal ~/.config/yt-dlp/config.
+    // of the user's personal ~/.config/yt-dlp/config. "--" terminates options
+    // before the validated URL.
     m_process->setArguments({QStringLiteral("--flat-playlist"),
                              QStringLiteral("--lazy-playlist"),
                              QStringLiteral("--ignore-config"),
                              QStringLiteral("--no-warnings"),
                              QStringLiteral("-j"),
-                             url.trimmed()});
+                             QStringLiteral("--"),
+                             trimmed});
 
     m_idleTimer = new QTimer(m_process);
     m_idleTimer->setSingleShot(true);
@@ -179,9 +256,12 @@ void YouTubePlaylistFetcher::fetch(const QString &url)
     connect(m_process, &QProcess::finished, this,
             [this](int exitCode, QProcess::ExitStatus status) {
                 if (m_process == nullptr) {
-                    return;  // errorOccurred() already cleaned up
+                    return;  // errorOccurred() or cancel() already cleaned up
                 }
                 readLines();  // drain any tail output before tearing down
+                if (m_process == nullptr) {
+                    return;  // readLines() aborted on size/entry cap
+                }
                 QProcess *process = m_process;
                 m_process = nullptr;
                 m_idleTimer = nullptr;  // child of process; deleted with it below

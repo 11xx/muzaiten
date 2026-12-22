@@ -40,7 +40,7 @@ public:
 
 private:
     PathResolution resolveSourcePath(const QString &sourceUri, const QString &sourcePath, PathUse use) const;
-    QStringList candidatesForSourcePath(const QString &sourcePath) const;
+    QStringList candidatesForSourcePath(const QString &sourcePath, PathUse use) const;
 
     QVector<LinkRoot> m_linkRoots;
 };

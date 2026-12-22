@@ -15,14 +15,23 @@
 #include <QTimer>
 #include <QUuid>
 #include <QVariant>
+#include <cstdint>
 #include <optional>
 #include <utility>
 
 namespace {
+struct PendingEdit {
+    std::optional<QString> value;
+    std::uint64_t seq = 0;
+};
+
 struct MirrorState {
     QReadWriteLock lock;
     QHash<QString, QString> values;
-    QHash<QString, std::optional<QString>> pending;
+    QHash<QString, PendingEdit> pending;
+    QHash<QString, std::uint64_t> keyEditSeq;
+    QHash<QString, std::uint64_t> persistedKeySeq;
+    std::uint64_t editSeq = 0;
     Async::Revision revision = 0;
     Async::Revision persisted = 0;
     bool stopping = false;
@@ -91,12 +100,21 @@ public:
     {
         timer->stop();
         if (idleCloseTimer) idleCloseTimer->stop();
-        QHash<QString, std::optional<QString>> edits;
+        QHash<QString, PendingEdit> pendingEdits;
         Async::Revision revision;
         {
             QWriteLocker guard(&state->lock);
-            edits.swap(state->pending);
+            pendingEdits.swap(state->pending);
             revision = state->revision;
+        }
+        QHash<QString, std::optional<QString>> edits;
+        {
+            QReadLocker guard(&state->lock);
+            for (auto it = pendingEdits.cbegin(); it != pendingEdits.cend(); ++it) {
+                if (state->persistedKeySeq.value(it.key(), 0) < it.value().seq) {
+                    edits.insert(it.key(), it.value().value);
+                }
+            }
         }
         QString error;
         bool ok = true;
@@ -104,10 +122,29 @@ public:
             ok = open(error) && persist(edits, error);
             QWriteLocker guard(&state->lock);
             if (ok) {
-                state->persisted = revision;
+                for (auto it = pendingEdits.cbegin(); it != pendingEdits.cend(); ++it) {
+                    if (edits.contains(it.key())) {
+                        auto &persistedSeq = state->persistedKeySeq[it.key()];
+                        if (it.value().seq > persistedSeq) {
+                            persistedSeq = it.value().seq;
+                        }
+                    }
+                }
+                if (state->pending.isEmpty()) {
+                    state->persisted = revision;
+                }
             } else {
-                for (auto it = edits.cbegin(); it != edits.cend(); ++it)
-                    if (!state->pending.contains(it.key())) state->pending.insert(it.key(), it.value());
+                for (auto it = pendingEdits.cbegin(); it != pendingEdits.cend(); ++it) {
+                    if (!state->pending.contains(it.key())
+                        && state->persistedKeySeq.value(it.key(), 0) < it.value().seq) {
+                        state->pending.insert(it.key(), it.value());
+                    }
+                }
+            }
+        } else if (!pendingEdits.isEmpty()) {
+            QWriteLocker guard(&state->lock);
+            if (state->pending.isEmpty()) {
+                state->persisted = revision;
             }
         }
         if (db.isOpen()) {
@@ -306,8 +343,10 @@ bool SettingsMirror::setSetting(const QString &key, const QString &value)
     {
         QWriteLocker guard(&m_impl->state->lock);
         if (m_impl->state->stopping) return false;
+        const std::uint64_t seq = ++m_impl->state->editSeq;
         m_impl->state->values.insert(key, value);
-        m_impl->state->pending.insert(key, value);
+        m_impl->state->pending.insert(key, PendingEdit{value, seq});
+        m_impl->state->keyEditSeq.insert(key, seq);
         ++m_impl->state->revision;
         // Queue while holding the edit lock, so stop/flush cannot overtake an
         // accepted edit's scheduling from a different thread.
@@ -339,30 +378,50 @@ void SettingsMirror::persistSetting(const QString &key, const QString &value,
         }
         return;
     }
+    const std::uint64_t mySeq = ++m_impl->state->editSeq;
+    m_impl->state->keyEditSeq.insert(key, mySeq);
     const auto queuedRevision = m_impl->state->revision;
     QMetaObject::invokeMethod(m_impl->worker,
-        [worker = m_impl->worker, state = m_impl->state, owner, recipient, key, value, queuedRevision,
+        [worker = m_impl->worker, state = m_impl->state, owner, recipient, key, value, mySeq, queuedRevision,
          done = std::move(done)]() mutable {
             QString error;
-            const bool ok = worker->persistSingle(key, value, error);
+            bool alreadySupersededOnDisk = false;
+            {
+                QReadLocker lock(&state->lock);
+                alreadySupersededOnDisk = state->persistedKeySeq.value(key, 0) > mySeq;
+            }
+            const bool ok = alreadySupersededOnDisk ? true : worker->persistSingle(key, value, error);
             Async::Revision committedRevision = queuedRevision;
+            bool appliedToMemory = false;
             if (ok) {
                 QWriteLocker lock(&state->lock);
-                state->values.insert(key, value);
-                if (state->pending.contains(key) && state->revision == queuedRevision) {
-                    state->pending.remove(key);
+                auto &persistedSeq = state->persistedKeySeq[key];
+                if (mySeq > persistedSeq) {
+                    persistedSeq = mySeq;
                 }
-                ++state->revision;
-                committedRevision = state->revision;
+                const auto pendingIt = state->pending.find(key);
+                if (pendingIt != state->pending.end() && pendingIt->seq < mySeq) {
+                    state->pending.erase(pendingIt);
+                }
+                if (state->keyEditSeq.value(key, 0) == mySeq) {
+                    state->values.insert(key, value);
+                    ++state->revision;
+                    committedRevision = state->revision;
+                    appliedToMemory = true;
+                } else {
+                    committedRevision = state->revision;
+                }
                 if (state->pending.isEmpty()) {
                     state->persisted = committedRevision;
                 }
             }
             if (owner) {
-                QMetaObject::invokeMethod(owner, [owner, key, value, committedRevision, ok, error] {
+                QMetaObject::invokeMethod(owner, [owner, key, value, committedRevision, ok, appliedToMemory, error] {
                     if (!owner) return;
                     if (ok) {
-                        emit owner->changed(key, value, false);
+                        if (appliedToMemory) {
+                            emit owner->changed(key, value, false);
+                        }
                         emit owner->persisted(committedRevision);
                     } else {
                         emit owner->writeFailed(committedRevision, error);
@@ -384,8 +443,10 @@ bool SettingsMirror::removeSetting(const QString &key)
     {
         QWriteLocker guard(&m_impl->state->lock);
         if (m_impl->state->stopping) return false;
+        const std::uint64_t seq = ++m_impl->state->editSeq;
         m_impl->state->values.remove(key);
-        m_impl->state->pending.insert(key, std::nullopt);
+        m_impl->state->pending.insert(key, PendingEdit{std::nullopt, seq});
+        m_impl->state->keyEditSeq.insert(key, seq);
         ++m_impl->state->revision;
         QMetaObject::invokeMethod(m_impl->worker, [worker = m_impl->worker] { worker->schedule(); }, Qt::QueuedConnection);
     }

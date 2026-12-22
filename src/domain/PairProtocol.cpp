@@ -880,11 +880,38 @@ PortableImportOutcome PairProtocol::importPortable(CoreStore &core, const Histor
     std::optional<PortableReadBarrier> readers;
     if (pairedCommit) readers.emplace(QFile::decodeName(sqlite3_db_filename(db.get(), "main")));
     bool historyRollback = false, coreRollback = false, attached = false;
-    const auto restore = [&] {
-        if (attached) db.exec("DETACH DATABASE imported_history");
-        if (coreRollback) db.configureWal(true);
-        if (historyRollback)
-            history([](HistoryStore &other) { sql(other).configureWal(true); });
+    const auto restore = [&](bool preserveOuterException) {
+        std::exception_ptr firstError;
+        const auto runStep = [&](auto &&fn) {
+            try {
+                fn();
+            } catch (...) {
+                if (!preserveOuterException && !firstError) {
+                    firstError = std::current_exception();
+                }
+            }
+        };
+        if (attached) {
+            runStep([&] {
+                db.exec("DETACH DATABASE imported_history");
+                attached = false;
+            });
+        }
+        if (coreRollback) {
+            runStep([&] {
+                db.configureWal(true);
+                coreRollback = false;
+            });
+        }
+        if (historyRollback) {
+            runStep([&] {
+                history([](HistoryStore &other) { sql(other).configureWal(true); });
+                historyRollback = false;
+            });
+        }
+        if (firstError) {
+            std::rethrow_exception(firstError);
+        }
     };
     PortableImportOutcome outcome;
     try {
@@ -909,10 +936,10 @@ PortableImportOutcome PairProtocol::importPortable(CoreStore &core, const Histor
         checkCancelled(stop);
         core.commitSources(tx, catalogue, stop);
     } catch (...) {
-        restore();
+        restore(true);
         throw;
     }
-    restore();
+    restore(false);
     recover(core, history);
     return outcome;
 }

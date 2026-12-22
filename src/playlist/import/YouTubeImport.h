@@ -23,10 +23,11 @@ class YouTubePlaylistFetcher final : public QObject {
     Q_OBJECT
 public:
     explicit YouTubePlaylistFetcher(QObject *parent = nullptr);
+    ~YouTubePlaylistFetcher() override;
 
     // True when yt-dlp is on PATH. The UI greys the fetch row out otherwise.
     static bool toolAvailable();
-    // Accepts youtube.com/music.youtube.com playlist or watch?list= URLs.
+    // Accepts HTTPS youtube.com/music.youtube.com/youtu.be playlist or watch?list= URLs.
     static bool looksLikePlaylistUrl(const QString &url);
 
     // Parse a yt-dlp --flat-playlist -J document (single wrapper object).
@@ -37,6 +38,7 @@ public:
     // Async, one fetch at a time; emits progress() as tracks stream in, then
     // finished() or error().
     void fetch(const QString &url);
+    void cancel();
     bool isFetching() const { return m_process != nullptr; }
 
 signals:
@@ -47,6 +49,7 @@ signals:
 private:
     // Drain whatever complete JSON lines yt-dlp has emitted into m_entries.
     void readLines();
+    void teardownProcess(bool waitForExit);
 
     QProcess *m_process = nullptr;
     QTimer *m_idleTimer = nullptr;

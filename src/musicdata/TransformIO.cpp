@@ -42,6 +42,55 @@ void checkOutputIo(bool ok)
     throw CodecError(code == ENOSPC || code == EDQUOT || code == EFBIG ? "RESOURCE-REFUSED" : "TRANSFORM-IO");
 }
 
+bool lacksHardLinks(int code)
+{
+    switch (code) {
+    case EPERM:
+    case EOPNOTSUPP:
+    case EXDEV:
+        return true;
+    default:
+        return code == ENOTSUP;
+    }
+}
+
+bool syncParentDirectory(const std::filesystem::path &target)
+{
+    const auto parent = target.has_parent_path() ? target.parent_path() : std::filesystem::path(".");
+    const int dirFd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirFd < 0)
+        return false;
+    int rc = 0;
+    do {
+        rc = ::fsync(dirFd);
+    } while (rc != 0 && errno == EINTR);
+    const int saved = errno;
+    ::close(dirFd);
+    if (rc != 0 && saved != EINVAL && saved != EROFS) {
+        errno = saved;
+        return false;
+    }
+    return true;
+}
+
+bool writeAllDescriptor(int fd, const char *data, std::size_t size)
+{
+    std::size_t written = 0;
+    while (written < size) {
+        const ssize_t n = ::write(fd, data + written, size - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) {
+            errno = EIO;
+            return false;
+        }
+        written += static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
 }
 
 TransformContext::TransformContext(const TransformOptions &settings)
@@ -255,13 +304,77 @@ void OutputStage::publish(std::ostream *destinationStream)
         }
         destinationStream->flush();
         requireRule(bool(*destinationStream), "TRANSFORM-IO");
-    }
-    const auto closed = std::fclose(std::exchange(file, nullptr));
-    checkOutputIo(closed == 0);
-    if (!destinationStream) {
+        const auto closed = std::fclose(std::exchange(file, nullptr));
+        checkOutputIo(closed == 0);
+    } else {
         context.checkpoint();
-        if (::link(temporary.c_str(), destination.c_str()) != 0)
-            throw CodecError(errno == EEXIST ? "OUTPUT-EXISTS" : "TRANSFORM-IO");
+        if (::link(temporary.c_str(), destination.c_str()) != 0) {
+            const int linkErrno = errno;
+            if (linkErrno == EEXIST) {
+                std::fclose(std::exchange(file, nullptr));
+                throw CodecError("OUTPUT-EXISTS");
+            }
+            if (!lacksHardLinks(linkErrno)) {
+                std::fclose(std::exchange(file, nullptr));
+                errno = linkErrno;
+                checkOutputIo(false);
+            }
+            // Fallback for filesystems without hard links (vfat, exFAT, SMB, FUSE):
+            // create the destination exclusively and stream verified staged bytes.
+            const int dstFd = ::open(destination.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            if (dstFd < 0) {
+                const int openErrno = errno;
+                std::fclose(std::exchange(file, nullptr));
+                if (openErrno == EEXIST)
+                    throw CodecError("OUTPUT-EXISTS");
+                errno = openErrno;
+                checkOutputIo(false);
+            }
+            auto closeDst = [&] {
+                if (dstFd >= 0) ::close(dstFd);
+            };
+            bool copyOk = (std::fseek(file, 0, SEEK_SET) == 0);
+            std::array<char, 16384> chunk;
+            std::uint64_t left = bytes;
+            while (copyOk && left != 0) {
+                const auto want = static_cast<std::size_t>(std::min<std::uint64_t>(left, chunk.size()));
+                if (std::fread(chunk.data(), 1, want, file) != want) {
+                    errno = EIO;
+                    copyOk = false;
+                    break;
+                }
+                if (!writeAllDescriptor(dstFd, chunk.data(), want)) {
+                    copyOk = false;
+                    break;
+                }
+                left -= want;
+            }
+            if (copyOk) {
+                int syncRc = 0;
+                do {
+                    syncRc = ::fsync(dstFd);
+                } while (syncRc != 0 && errno == EINTR);
+                copyOk = (syncRc == 0);
+            }
+            const int copyErrno = errno;
+            const bool dstClosed = (::close(dstFd) == 0);
+            const int closeErrno = errno;
+            (void)closeDst;
+            const auto stagedClosed = std::fclose(std::exchange(file, nullptr));
+            if (!copyOk) {
+                errno = copyErrno;
+                checkOutputIo(false);
+            }
+            if (!dstClosed) {
+                errno = closeErrno;
+                checkOutputIo(false);
+            }
+            checkOutputIo(stagedClosed == 0);
+        } else {
+            const auto closed = std::fclose(std::exchange(file, nullptr));
+            checkOutputIo(closed == 0);
+        }
+        checkOutputIo(syncParentDirectory(destination));
     }
     context.report.emittedBytes = bytes;
 }

@@ -173,8 +173,17 @@ Bytes readFrame(std::istream &input, std::uint8_t firstByte, std::optional<std::
     };
     feedBody(std::span(header).first(headerSize));
 
-    std::array<std::uint8_t, maxBlockBytes> block;
+    Bytes block(maxBlockBytes);
+    // Cap total compressed input bytes and block count per frame so crafted
+    // zero-length raw/RLE block streams cannot spin indefinitely bypassing
+    // decodedBudget.
+    const std::uint64_t maxBlocks = (declared / 16) + 1024;
+    const std::uint64_t maxCompressedBytes = declared + maxBlockBytes + 65536;
+    std::uint64_t blockCount = 0;
+    std::uint64_t compressedBytes = headerSize;
     for (;;) {
+        if (++blockCount > maxBlocks)
+            throw CodecError("FRAME-BLOCK");
         std::array<std::uint8_t, 3> blockHeader;
         readExact(input, blockHeader);
         const auto bits = littleEndian(blockHeader);
@@ -182,8 +191,12 @@ Bytes readFrame(std::istream &input, std::uint8_t firstByte, std::optional<std::
         const auto length = bits >> 3;
         if (kind == 3 || length > maxBlockBytes)
             throw CodecError("FRAME-BLOCK");
+        const auto payloadSize = kind == 1 ? std::size_t{1} : static_cast<std::size_t>(length);
+        compressedBytes += 3 + payloadSize;
+        if (compressedBytes > maxCompressedBytes)
+            throw CodecError("FRAME-OVER-BOUND");
         feedBody(blockHeader);
-        const auto payload = std::span(block).first(kind == 1 ? 1 : static_cast<std::size_t>(length));
+        const auto payload = std::span(block).first(payloadSize);
         if (!payload.empty()) {
             readExact(input, payload);
             feedBody(payload);

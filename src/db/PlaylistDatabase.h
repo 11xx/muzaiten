@@ -66,7 +66,7 @@ private:
     enum class Availability { ScanMissing, ScanPresent, Removed };
     int updateAvailability(const QStringList &paths, Availability change, bool checkLibrary = false);
     bool migrate();
-    void touchPlaylist(qint64 playlistId);
+    bool touchPlaylist(qint64 playlistId);
 
     QString m_connectionName;
     QSqlDatabase m_db;

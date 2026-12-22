@@ -495,11 +495,13 @@ bool openDirectLiveWalSqlite(const fs::path &file, const struct stat &mainInfo,
     out.reset();
     if (!hasSqliteMagicHeader(file, mainInfo))
         return false;
-    int flags = SQLITE_OPEN_READONLY;
+    const auto encoded = QUrl::toPercentEncoding(displayPath(file), "/");
+    const std::string uri = "file:" + encoded.toStdString() + "?mode=ro&readonly_shm=1";
+    int flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI;
 #ifdef SQLITE_OPEN_NOFOLLOW
     flags |= SQLITE_OPEN_NOFOLLOW;
 #endif
-    if (sqlite3_open_v2(file.c_str(), &out.db, flags, nullptr) == SQLITE_OK && out.db
+    if (sqlite3_open_v2(uri.c_str(), &out.db, flags, nullptr) == SQLITE_OK && out.db
         && sqlite3_busy_timeout(out.db, 1500) == SQLITE_OK
         && sqlite3_db_config(out.db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr) == SQLITE_OK
         && sqlite3_db_config(out.db, SQLITE_DBCONFIG_DQS_DML, 0, nullptr) == SQLITE_OK

@@ -14,6 +14,10 @@ private slots:
     void mpdRelativeUriUsesMusicDirectory();
     void writeResolutionPrefersWritableMirror();
     void writeResolutionFailsWithoutWritableCandidate();
+    void writeResolutionHonorsLinkRootWritableFlag();
+    void readResolutionHonorsLinkRootReadableFlag();
+    void rootPrefixMatchesAndReplaces();
+    void mpdUriRejectsParentDirectoryTraversal();
     void disabledLinkRootIsIgnored();
 };
 
@@ -108,6 +112,79 @@ void PathResolverTest::writeResolutionFailsWithoutWritableCandidate()
     const PathResolution resolution = PathResolver(roots).resolveMpdUri(QStringLiteral("Artist/Album/04.flac"), QStringLiteral("/gak/music"), PathUse::Write);
     QVERIFY(resolution.preferredPath.isEmpty());
     QVERIFY(!resolution.failureReason.isEmpty());
+}
+
+void PathResolverTest::writeResolutionHonorsLinkRootWritableFlag()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    // File has OS write permissions, but its LinkRoot marks writable = false.
+    const QString mirrorPath = touchFile(temp.filePath(QStringLiteral("ro-root/Artist/Album/06.flac")));
+    QVERIFY(!mirrorPath.isEmpty());
+    QVERIFY(QFileInfo(mirrorPath).isWritable());
+
+    QVector<LinkRoot> roots;
+    roots.push_back({0, QStringLiteral("ro-root"), QStringLiteral("/gak/music"),
+                     temp.filePath(QStringLiteral("ro-root")), 100, true, false, true});
+
+    const PathResolution resolution = PathResolver(roots).resolveMpdUri(
+        QStringLiteral("Artist/Album/06.flac"), QStringLiteral("/gak/music"), PathUse::Write);
+    QVERIFY(resolution.preferredPath.isEmpty());
+    QVERIFY(!resolution.candidates.contains(QDir::cleanPath(mirrorPath)));
+}
+
+void PathResolverTest::readResolutionHonorsLinkRootReadableFlag()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    // File has OS read permissions, but its LinkRoot marks readable = false.
+    const QString writeOnlyMirror = touchFile(temp.filePath(QStringLiteral("wo-root/Artist/Album/07.flac")));
+    QVERIFY(!writeOnlyMirror.isEmpty());
+    QVERIFY(QFileInfo(writeOnlyMirror).isReadable());
+
+    QVector<LinkRoot> roots;
+    roots.push_back({0, QStringLiteral("wo-root"), QStringLiteral("/gak/music"),
+                     temp.filePath(QStringLiteral("wo-root")), 100, false, true, true});
+
+    const PathResolution readRes = PathResolver(roots).resolveMpdUri(
+        QStringLiteral("Artist/Album/07.flac"), QStringLiteral("/gak/music"), PathUse::Read);
+    QVERIFY(readRes.preferredPath.isEmpty());
+    QVERIFY(!readRes.candidates.contains(QDir::cleanPath(writeOnlyMirror)));
+
+    const PathResolution writeRes = PathResolver(roots).resolveMpdUri(
+        QStringLiteral("Artist/Album/07.flac"), QStringLiteral("/gak/music"), PathUse::Write);
+    QCOMPARE(writeRes.preferredPath, QDir::cleanPath(writeOnlyMirror));
+}
+
+void PathResolverTest::rootPrefixMatchesAndReplaces()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString mirror = touchFile(temp.filePath(QStringLiteral("mirror/music/song.flac")));
+    QVERIFY(!mirror.isEmpty());
+
+    QVector<LinkRoot> roots;
+    roots.push_back({0, QStringLiteral("root"), QStringLiteral("/"),
+                     temp.filePath(QStringLiteral("mirror")), 100, true, false, true});
+
+    const PathResolution res = PathResolver(roots).resolveLocalPath(
+        QStringLiteral("/music/song.flac"), PathUse::Read);
+    QCOMPARE(res.preferredPath, QDir::cleanPath(mirror));
+}
+
+void PathResolverTest::mpdUriRejectsParentDirectoryTraversal()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString secret = touchFile(temp.filePath(QStringLiteral("secret.flac")));
+    QVERIFY(!secret.isEmpty());
+    const QString musicDir = temp.filePath(QStringLiteral("music"));
+    QDir().mkpath(musicDir);
+
+    const PathResolution res = PathResolver().resolveMpdUri(
+        QStringLiteral("../secret.flac"), musicDir, PathUse::Read);
+    QVERIFY(res.preferredPath.isEmpty());
+    QVERIFY(!res.failureReason.isEmpty());
 }
 
 void PathResolverTest::disabledLinkRootIsIgnored()

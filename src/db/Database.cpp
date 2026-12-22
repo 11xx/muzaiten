@@ -396,6 +396,7 @@ bool Database::open(const QString &path)
 
     m_db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_connectionName);
     m_db.setDatabaseName(path);
+    m_db.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=5000"));
     if (!m_db.open()) {
         m_lastError = m_db.lastError().text();
         return false;
@@ -403,10 +404,12 @@ bool Database::open(const QString &path)
     registerExclusionSqlFunction();
 
     SqlUtil::Query pragma(m_db);
-    pragma.exec(QStringLiteral("PRAGMA journal_mode=WAL"));
-    pragma.exec(QStringLiteral("PRAGMA synchronous=NORMAL"));
-    pragma.exec(QStringLiteral("PRAGMA foreign_keys=ON"));
-    pragma.exec(QStringLiteral("PRAGMA busy_timeout=5000"));
+    if (!execSql(pragma, QStringLiteral("PRAGMA busy_timeout=5000"), &m_lastError)
+        || !execSql(pragma, QStringLiteral("PRAGMA journal_mode=WAL"), &m_lastError)
+        || !execSql(pragma, QStringLiteral("PRAGMA synchronous=NORMAL"), &m_lastError)
+        || !execSql(pragma, QStringLiteral("PRAGMA foreign_keys=ON"), &m_lastError)) {
+        return false;
+    }
     // Keep temp B-trees/sorts in RAM, cap mmap and page cache to bounded
     // interactive budgets per connection. All settings are per-connection and
     // safe with WAL.
@@ -3524,10 +3527,18 @@ QVector<Album> Database::mpdAlbumsForArtist(const QString &albumArtist, const QS
         album.effectiveRating0To100 = Rating::unset;
         const QString repUri = query.value(3).toString();
         if (!repUri.isEmpty() && !musicDirectory.trimmed().isEmpty()) {
+            const QString cleanMusicDir = QDir::cleanPath(musicDirectory);
             const QString resolvedPath = QDir::isAbsolutePath(repUri)
-                ? repUri
-                : QDir::cleanPath(QDir(musicDirectory).filePath(repUri));
-            album.representativeDir = QFileInfo(resolvedPath).absolutePath();
+                ? QDir::cleanPath(repUri)
+                : QDir::cleanPath(QDir(cleanMusicDir).filePath(repUri));
+            const bool withinMusicDir = QDir::isAbsolutePath(repUri)
+                || resolvedPath == cleanMusicDir
+                || (cleanMusicDir == QLatin1String("/")
+                        ? resolvedPath.startsWith(QLatin1Char('/'))
+                        : resolvedPath.startsWith(cleanMusicDir + QLatin1Char('/')));
+            if (withinMusicDir) {
+                album.representativeDir = QFileInfo(resolvedPath).absolutePath();
+            }
         }
         albums.push_back(album);
     }
@@ -3757,9 +3768,19 @@ QVector<Track> Database::mpdTracksForArtist(const QString &albumArtist, const QS
         Track track;
         const QString uri = query.value(0).toString();
         if (QDir::isAbsolutePath(uri)) {
-            track.path = uri;
+            track.path = QDir::cleanPath(uri);
         } else {
-            track.path = QDir::cleanPath(QDir(musicDirectory).filePath(uri));
+            const QString cleanMusicDir = QDir::cleanPath(musicDirectory);
+            const QString resolved = QDir::cleanPath(QDir(cleanMusicDir).filePath(uri));
+            const bool withinMusicDir = !cleanMusicDir.isEmpty()
+                && (resolved == cleanMusicDir
+                    || (cleanMusicDir == QLatin1String("/")
+                            ? resolved.startsWith(QLatin1Char('/'))
+                            : resolved.startsWith(cleanMusicDir + QLatin1Char('/'))));
+            if (!withinMusicDir) {
+                continue;
+            }
+            track.path = resolved;
         }
         track.parentDir = QFileInfo(track.path).absolutePath();
         track.filename = QFileInfo(track.path).fileName();

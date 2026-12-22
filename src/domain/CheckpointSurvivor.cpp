@@ -409,12 +409,10 @@ GuardStatus acquireReadGuard(int fd, off_t start, off_t len) noexcept
     } while (rc != 0 && errno == EINTR);
     if (rc == 0) return GuardStatus::Locked;
     if (errno == EAGAIN || errno == EACCES) return GuardStatus::Busy;
-    if (errno != EINVAL) return GuardStatus::IoError;
+    return GuardStatus::IoError;
+#else
+    return GuardStatus::IoError;
 #endif
-    fl.l_type = F_RDLCK;
-    fl.l_pid = 0;
-    if (::fcntl(fd, F_GETLK, &fl) != 0) return GuardStatus::IoError;
-    return fl.l_type != F_UNLCK ? GuardStatus::Busy : GuardStatus::Locked;
 }
 
 bool statStampRaw(const char *path, bool allowDir, uid_t uid, StatStamp &stamp, CaptureResult &out) noexcept

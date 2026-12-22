@@ -810,6 +810,30 @@ target_link_libraries(test_path_resolver PRIVATE testlib::core Qt6::Core Qt6::Te
 target_compile_features(test_path_resolver PRIVATE cxx_std_26)
 add_test(NAME test_path_resolver COMMAND test_path_resolver)
 
+add_executable(test_media_probe
+    test_media_probe.cpp
+)
+target_include_directories(test_media_probe PRIVATE ../src)
+target_link_libraries(test_media_probe PRIVATE testlib::core Qt6::Core Qt6::Test)
+target_compile_features(test_media_probe PRIVATE cxx_std_26)
+add_test(NAME test_media_probe COMMAND test_media_probe)
+
+add_executable(test_settings_mirror
+    test_settings_mirror.cpp
+)
+target_include_directories(test_settings_mirror PRIVATE ../src)
+target_link_libraries(test_settings_mirror PRIVATE testlib::db Qt6::Core Qt6::Sql Qt6::Test)
+target_compile_features(test_settings_mirror PRIVATE cxx_std_26)
+add_test(NAME test_settings_mirror COMMAND test_settings_mirror)
+
+add_executable(test_domain_portable_read_barrier
+    test_domain_portable_read_barrier.cpp
+)
+target_include_directories(test_domain_portable_read_barrier PRIVATE ../src)
+target_link_libraries(test_domain_portable_read_barrier PRIVATE testlib::domain Qt6::Core Qt6::Test)
+target_compile_features(test_domain_portable_read_barrier PRIVATE cxx_std_26)
+add_test(NAME test_domain_portable_read_barrier COMMAND test_domain_portable_read_barrier)
+
 add_executable(test_mpd_config
     test_mpd_config.cpp
 )
