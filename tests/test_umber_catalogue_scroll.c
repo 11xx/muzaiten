@@ -700,11 +700,14 @@ int main(void) {
             }
         }
 
-        /* Pin #8: merged animated search pill */
+        /* Pin #8: floating leftward animated search pill with zero destination bar layout shift */
         CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &f));
+        gishur_box b_db_before = {0};
+        CHECK(mzt_find_box(&ui->last_gframe, ID_EXT_DEST_BAR, &b_db_before));
         CHECK(mzt_find_box(&ui->last_gframe, ID_EXT_SEARCH_BOX, &b_sb));
         CHECK(!mzt_find_box(&ui->last_gframe, ID_EXT_SEARCH_BTN, &b_sbtn));
         CHECK(b_sb.width == 28.0f);
+        CHECK(ui->ext_search_pill_box.width == 28.0f);
         CHECK(!mzt_ui_needs_continuous_frames(ui));
         bool has_search_icon = false;
         for (uint32_t i = 0U; i < f.count; ++i) {
@@ -716,27 +719,31 @@ int main(void) {
         }
         CHECK(has_search_icon);
 
-        /* Ctrl+F opens and focuses pill inside Extensions view */
+        /* Ctrl+F opens and focuses leftward pill without shifting ID_EXT_DEST_BAR */
         key(SDLK_F, SDL_KMOD_CTRL);
-        CHECK(ui->view == MZT_VIEW_EXTENSIONS && ui->ext_search_input.focused);
+        CHECK(ui->view == MZT_VIEW_EXTENSIONS && ui->ext_search_input.focused && ui->ext_search_open);
         double t0 = ui->ext_search_anim_start_ms;
         CHECK(ui->ext_search_anim_active && mzt_ui_needs_continuous_frames(ui));
         CHECK(mzt_ui_tick(ui, t0 + 90.0));
         CHECK(ui->ext_search_anim_t > 0.2f && ui->ext_search_anim_t < 0.99f);
         CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &f));
+        CHECK(mzt_find_box(&ui->last_gframe, ID_EXT_DEST_BAR, &b_db));
+        CHECK(b_db.x == b_db_before.x && b_db.width == b_db_before.width);
         CHECK(mzt_find_box(&ui->last_gframe, ID_EXT_SEARCH_BOX, &b_sb));
-        CHECK(b_sb.width > 50.0f && b_sb.width < 220.0f);
+        CHECK(b_sb.width == 28.0f);
+        CHECK(ui->ext_search_pill_box.width > 50.0f && ui->ext_search_pill_box.width < 220.0f);
         CHECK(mzt_ui_tick(ui, t0 + 250.0));
         CHECK(!ui->ext_search_anim_active && !mzt_ui_needs_continuous_frames(ui));
         CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &f));
-        CHECK(mzt_find_box(&ui->last_gframe, ID_EXT_SEARCH_BOX, &b_sb));
-        CHECK(b_sb.width == 220.0f);
+        CHECK(mzt_find_box(&ui->last_gframe, ID_EXT_DEST_BAR, &b_db));
+        CHECK(b_db.x == b_db_before.x && b_db.width == b_db_before.width);
+        CHECK(ui->ext_search_pill_box.width == 220.0f);
+        CHECK(fabsf((ui->ext_search_pill_box.x + ui->ext_search_pill_box.width) - (b_sb.x + b_sb.width)) < 0.5f);
 
-        /* Type query -> inline clear appears; Enter submits and ID_EXT_TITLE shows Search: <q> */
+        /* Type query -> inline clear appears on floating pill; Enter submits and ID_EXT_TITLE shows Search: <q> */
         CHECK(p6_text_input_set_text(&ui->ext_search_input, "duo"));
         CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &f));
-        gishur_box b_clr = {0};
-        CHECK(mzt_find_box(&ui->last_gframe, ID_EXT_SEARCH_CLEAR, &b_clr));
+        CHECK(ui->ext_search_clear_box.width >= 16.0f);
         key(SDLK_RETURN, SDL_KMOD_NONE);
         sent("\"query\":\"duo\"");
         reply("{\"ok\":true,\"serial\":101,\"items\":[]}");
@@ -747,15 +754,116 @@ int main(void) {
         /* '/' opens pill; Escape clears non-empty text, blurs, and collapses under reduced motion */
         ui->system_reduced_motion = true;
         key(SDLK_SLASH, SDL_KMOD_NONE);
-        CHECK(ui->view == MZT_VIEW_EXTENSIONS && ui->ext_search_input.focused);
+        CHECK(ui->view == MZT_VIEW_EXTENSIONS && ui->ext_search_input.focused && ui->ext_search_open);
         CHECK(!ui->ext_search_anim_active && ui->ext_search_anim_t == 1.0f);
         key(SDLK_ESCAPE, SDL_KMOD_NONE);
-        CHECK(!ui->ext_search_input.focused && p6_text_input_text(&ui->ext_search_input)[0] == '\0');
+        CHECK(!ui->ext_search_input.focused && !ui->ext_search_open &&
+              p6_text_input_text(&ui->ext_search_input)[0] == '\0');
         CHECK(!ui->ext_search_anim_active && ui->ext_search_anim_t == 0.0f);
         CHECK(!mzt_ui_needs_continuous_frames(ui));
         CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &f));
-        CHECK(mzt_find_box(&ui->last_gframe, ID_EXT_SEARCH_BOX, &b_sb));
-        CHECK(b_sb.width == 28.0f);
+        CHECK(ui->ext_search_pill_box.width == 28.0f);
+
+        /* Narrow-window regression: expanding search never shifts ID_EXT_DEST_BAR, clicking 'v' overflow
+         * keeps search open + opens overflow popover, overlapping pill takes hit priority over covered tabs,
+         * widening clears ext_dest_overflow_open, and stale invisible overlay never swallows clicks. */
+        {
+            mzt_ipc_state *mut_st = (mzt_ipc_state *)state;
+            mzt_ext_dest *saved_dests = mut_st->extensions[0].destinations;
+            int saved_dest_n = mut_st->extensions[0].destination_count;
+            mzt_ext_dest many_dests[7] = {
+                {.id = "home", .label = "Home"},
+                {.id = "mixes", .label = "Mixes & Radio"},
+                {.id = "explore", .label = "Explore"},
+                {.id = "library", .label = "Library"},
+                {.id = "playlists", .label = "Playlists"},
+                {.id = "liked", .label = "Liked Songs"},
+                {.id = "history", .label = "History"},
+            };
+            mut_st->extensions[0].destinations = many_dests;
+            mut_st->extensions[0].destination_count = 7;
+
+            /* 1. Narrow viewport (560px) overflows tabs; expanding search must NOT shift ID_EXT_DEST_BAR. */
+            CHECK(mzt_ui_build_frame(ui, 560, 640, state, renderer, &f));
+            gishur_box narrow_db_before = {0};
+            CHECK(mzt_find_box(&ui->last_gframe, ID_EXT_DEST_BAR, &narrow_db_before));
+            int narrow_overflow_before = ui->ext_dest_overflow_count;
+            CHECK(narrow_overflow_before > 0 && ui->ext_dest_overflow_btn_box.width > 0.0f);
+
+            key(SDLK_F, SDL_KMOD_CTRL);
+            CHECK(ui->ext_search_open && ui->ext_search_input.focused);
+            CHECK(mzt_ui_build_frame(ui, 560, 640, state, renderer, &f));
+            gishur_box narrow_db_after = {0};
+            CHECK(mzt_find_box(&ui->last_gframe, ID_EXT_DEST_BAR, &narrow_db_after));
+            CHECK(narrow_db_after.x == narrow_db_before.x && narrow_db_after.width == narrow_db_before.width);
+            CHECK(ui->ext_dest_overflow_count == narrow_overflow_before);
+
+            /* 2. Ultra-narrow overlap check: clicking the leftward overhanging portion of the search pill
+             * focuses search (does NOT trigger a destination tab underneath). */
+            ui->ext_search_input.focused = false;
+            SDL_Event click_pill_left = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_DOWN, .button = SDL_BUTTON_LEFT,
+                .down = true, .clicks = 1, .x = ui->ext_search_pill_box.x + 12.0f,
+                .y = ui->ext_search_pill_box.y + ui->ext_search_pill_box.height * 0.5f}};
+            CHECK(mzt_ui_handle_event(ui, &click_pill_left, client, NULL));
+            CHECK(ui->ext_search_input.focused && ui->ext_search_open);
+
+            /* 3. Clicking a visible destination pill left of the expanded search pill keeps search open. */
+            float first_pill_x = 0.0f, first_pill_y = 0.0f;
+            for (int hi = 0; hi < ui->ext_hit_count; ++hi) {
+                if (ui->ext_hits[hi].kind == MZT_EXT_HIT_DEST_PILL &&
+                    ui->ext_hits[hi].rect.x + ui->ext_hits[hi].rect.width < ui->ext_search_pill_box.x) {
+                    first_pill_x = ui->ext_hits[hi].rect.x + ui->ext_hits[hi].rect.width * 0.5f;
+                    first_pill_y = ui->ext_hits[hi].rect.y + ui->ext_hits[hi].rect.height * 0.5f;
+                    break;
+                }
+            }
+            CHECK(first_pill_x > 0.0f);
+            SDL_Event click_tab = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_DOWN, .button = SDL_BUTTON_LEFT,
+                .down = true, .clicks = 1, .x = first_pill_x, .y = first_pill_y}};
+            CHECK(mzt_ui_handle_event(ui, &click_tab, client, NULL));
+            if (strstr(drain(), "\"command\":\"extension-catalogue-browse\"") != NULL) {
+                reply("{\"ok\":true,\"route_id\":\"R\",\"serial\":101,\"items\":[]}");
+            }
+            CHECK(!ui->ext_search_input.focused && ui->ext_search_open);
+
+            /* 4. Clicking the 'v' overflow chevron (while search is open and mid-expand or collapsed)
+             * keeps search open and opens the overflow popover cleanly without shifting ID_EXT_DEST_BAR. */
+            ui->system_reduced_motion = false;
+            ui->ext_search_open = true;
+            ui->ext_search_anim_t = 0.0f;
+            ui->ext_search_anim_active = false;
+            CHECK(mzt_ui_build_frame(ui, 560, 640, state, renderer, &f));
+            CHECK(ui->ext_dest_overflow_count > 0 && ui->ext_dest_overflow_btn_box.width > 0.0f);
+            CHECK(ui->ext_dest_overflow_btn_box.x + ui->ext_dest_overflow_btn_box.width <= ui->ext_search_pill_box.x);
+            float ox = ui->ext_dest_overflow_btn_box.x + ui->ext_dest_overflow_btn_box.width * 0.5f;
+            float oy = ui->ext_dest_overflow_btn_box.y + ui->ext_dest_overflow_btn_box.height * 0.5f;
+            SDL_Event click_ov = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_DOWN, .button = SDL_BUTTON_LEFT,
+                .down = true, .clicks = 1, .x = ox, .y = oy}};
+            CHECK(mzt_ui_handle_event(ui, &click_ov, client, NULL));
+            CHECK(ui->ext_dest_overflow_open && ui->ext_search_open);
+            CHECK(mzt_ui_build_frame(ui, 560, 640, state, renderer, &f));
+            CHECK(ui->popup_ext_dest_overflow_rect.visible);
+
+            /* 5. Widening window so all tabs fit immediately clears ext_dest_overflow_open. */
+            ui->system_reduced_motion = true;
+            CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &f));
+            CHECK(ui->ext_dest_overflow_count == 0);
+            CHECK(!ui->ext_dest_overflow_open && !ui->popup_ext_dest_overflow_rect.visible);
+
+            /* 6. Defensive check: even if ext_dest_overflow_open is stale with !visible, clicks are NOT swallowed. */
+            ui->ext_dest_overflow_open = true;
+            ui->popup_ext_dest_overflow_rect.visible = false;
+            gishur_box vp_b = {0};
+            CHECK(mzt_find_box(&ui->last_gframe, ID_LIST_VIEWPORT, &vp_b));
+            SDL_Event click_vp = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_DOWN, .button = SDL_BUTTON_LEFT,
+                .down = true, .clicks = 1, .x = vp_b.x + 20.0f, .y = vp_b.y + 20.0f}};
+            (void)mzt_ui_handle_event(ui, &click_vp, client, NULL);
+            CHECK(!ui->ext_dest_overflow_open);
+            CHECK(!ui->ext_search_open);
+
+            mut_st->extensions[0].destinations = saved_dests;
+            mut_st->extensions[0].destination_count = saved_dest_n;
+        }
         ui->system_reduced_motion = false;
 
         /* Pin #4 + Pin #23 Part 1: multi-artist credits[], breadcrumb Home glyph, and clickable artist spans */
@@ -951,18 +1059,21 @@ int main(void) {
         }
         CHECK(saw_circular_img);
 
-        /* 2. Clicking second account inside Extensions ... -> Account > submenu invokes extension-account-switch! */
+        /* 2. Clicking second account inside Extensions Hub Popover -> Switch account > submenu invokes extension-account-switch! */
+        gishur_box b_mo_hidden = {0};
+        CHECK(!mzt_find_box(&ui->last_gframe, ID_EXT_MORE_BTN, &b_mo_hidden));
         mzt_open_ext_hub_overflow_menu(ui, client, 100.0f, 60.0f, state);
+        CHECK(ui->ctx_menu.open && ui->ctx_menu.is_ext_hub && ui->ctx_menu.has_hub_account_card);
         int acct_sub_parent = -1;
         for (int ci = 0; ci < ui->ctx_menu.count; ++ci) {
-            if (strcmp(ui->ctx_menu.items[ci].label, "Account") == 0 && ui->ctx_menu.items[ci].has_submenu) {
+            if (strcmp(ui->ctx_menu.items[ci].label, "Switch account") == 0 && ui->ctx_menu.items[ci].has_submenu) {
                 acct_sub_parent = ci;
                 break;
             }
         }
         CHECK(acct_sub_parent >= 0);
         int asub = ui->ctx_menu.items[acct_sub_parent].submenu_idx;
-        CHECK(asub >= 0 && ui->ctx_menu.submenus[asub].count >= 4);
+        CHECK(asub >= 0 && ui->ctx_menu.submenus[asub].is_account_picker && ui->ctx_menu.submenus[asub].count >= 5);
         CHECK(mzt_ui_invoke_ctx_sub_action(ui, asub, 1, client, NULL));
         sent("\"command\":\"extension-account-switch\"");
         reply("{\"ok\":true,\"extension_id\":\"example\",\"account_id\":\"acct-2\","

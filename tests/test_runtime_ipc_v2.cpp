@@ -962,6 +962,7 @@ private slots:
     void transientCommunityPlaylistsStayTransientAndSaveCopy();
     void remotePlaylistCreateSyncCoreIndependentAndQueueDecoupling();
     void accountAvatarProtocolCachingAndRetirement();
+    void adminReadOnlyCommandsEmitNoDeltaOrWatermark();
 };
 
 void RuntimeIpcV2Test::umberActorsAcrossDedupExpiry()
@@ -16417,6 +16418,120 @@ for line in sys.stdin:
         {QStringLiteral("delivery"), QStringLiteral("path")},
     }, 5000);
     QCOMPARE(afterRemoveRep.value(QStringLiteral("status")).toString(), QStringLiteral("transient_missing"));
+
+    admin.close();
+    fx.stop();
+}
+
+void RuntimeIpcV2Test::adminReadOnlyCommandsEmitNoDeltaOrWatermark()
+{
+    RuntimeFixture fx;
+    QVERIFY2(fx.seed(), "Failed to seed isolated synthetic profile");
+    const QDir manifestDir(QDir(fx.stateRoot).filePath(QStringLiteral("data/extensions")));
+    QVERIFY(QDir().mkpath(manifestDir.path()));
+
+    const QString extId = QStringLiteral("fixture.ipc.readonlyadmin");
+    const QString helperPath = QDir(fx.tempDir.path()).filePath(QStringLiteral("ipc_readonly_admin_helper.py"));
+    {
+        QFile py(helperPath);
+        QVERIFY(py.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        py.write("#!/usr/bin/python3\nimport sys\nfor _ in sys.stdin:\n    pass\n");
+        py.close();
+        QVERIFY(py.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+    }
+    {
+        QFile mf(manifestDir.filePath(extId + QStringLiteral(".extension.json")));
+        QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QJsonObject manifest{
+            {QStringLiteral("manifest_version"), 1},
+            {QStringLiteral("id"), extId},
+            {QStringLiteral("name"), QStringLiteral("Read-Only Admin Fixture")},
+            {QStringLiteral("version"), QStringLiteral("1.0.0")},
+            {QStringLiteral("executable"), helperPath},
+            {QStringLiteral("protocol_versions"), QJsonArray{1}},
+            {QStringLiteral("capabilities"), QJsonArray{QStringLiteral("catalogue")}},
+            {QStringLiteral("destinations"), QJsonArray{QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("home")},
+                {QStringLiteral("label"), QStringLiteral("Home")},
+            }}},
+            {QStringLiteral("settings"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("key"), QStringLiteral("quality")},
+                    {QStringLiteral("type"), QStringLiteral("choice")},
+                    {QStringLiteral("label"), QStringLiteral("Quality")},
+                    {QStringLiteral("default"), QStringLiteral("high")},
+                    {QStringLiteral("options"), QJsonArray{
+                        QJsonObject{{QStringLiteral("id"), QStringLiteral("high")}, {QStringLiteral("label"), QStringLiteral("High")}},
+                        QJsonObject{{QStringLiteral("id"), QStringLiteral("low")}, {QStringLiteral("label"), QStringLiteral("Low")}},
+                    }},
+                },
+            }},
+        };
+        mf.write(QJsonDocument(manifest).toJson(QJsonDocument::Compact));
+        mf.close();
+    }
+
+    QVERIFY2(fx.start(), "Failed to start runtime");
+    JsonIpcClient admin;
+    QVERIFY(admin.connectTo(fx.socketPath));
+    QVERIFY(admin.request(QStringLiteral("hello"), {
+        {QStringLiteral("client_id"), QStringLiteral("readonly-admin")},
+        {QStringLiteral("access_tier"), QStringLiteral("admin")},
+    }).value(QStringLiteral("ok")).toBool());
+    QVERIFY(QTest::qWaitFor([&] {
+        return admin.request(QStringLiteral("extensions-status")).value(QStringLiteral("storage_ready")).toBool();
+    }, 10000));
+    QVERIFY(admin.request(QStringLiteral("subscribe")).value(QStringLiteral("ok")).toBool());
+
+    // Capture baseline watermark after initial startup settles.
+    const QJsonObject baseStatus = admin.request(QStringLiteral("status"));
+    QVERIFY(baseStatus.value(QStringLiteral("ok")).toBool());
+    const qint64 baseWatermark = baseStatus.value(QStringLiteral("effect_watermark")).toInteger(-1);
+    QVERIFY(baseWatermark >= 0);
+
+    // Drain any queued startup notifications before running pure read-only admin getters.
+    (void)admin.waitForEvent([](const QJsonObject &) { return false; }, 120);
+    admin.clearEvents();
+
+    const QJsonObject settingsRep = admin.request(QStringLiteral("extension-settings-get"), {
+        {QStringLiteral("extension_id"), extId},
+    });
+    QVERIFY2(settingsRep.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(settingsRep).toJson(QJsonDocument::Compact)));
+    QCOMPARE(settingsRep.value(QStringLiteral("extension_id")).toString(), extId);
+
+    const QJsonObject mgmtRep = admin.request(QStringLiteral("extension-management-options"), {
+        {QStringLiteral("id"), extId},
+    });
+    QVERIFY2(mgmtRep.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(mgmtRep).toJson(QJsonDocument::Compact)));
+
+    const QJsonObject vaultRep = admin.request(QStringLiteral("extension-vault-status"));
+    QVERIFY2(vaultRep.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(vaultRep).toJson(QJsonDocument::Compact)));
+
+    const QJsonObject extStatusRep = admin.request(QStringLiteral("extensions-status"));
+    QVERIFY2(extStatusRep.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(extStatusRep).toJson(QJsonDocument::Compact)));
+
+    const QJsonObject semRep = admin.request(QStringLiteral("semantic-provider-status"));
+    QVERIFY2(semRep.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(semRep).toJson(QJsonDocument::Compact)));
+
+    const QJsonObject diagTelRep = admin.request(QStringLiteral("debug-telemetry-status"));
+    QVERIFY2(diagTelRep.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(diagTelRep).toJson(QJsonDocument::Compact)));
+
+    // Wait briefly to catch any asynchronous delta or milestone broadcasts.
+    (void)admin.waitForEvent([](const QJsonObject &ev) {
+        const QString t = ev.value(QStringLiteral("type")).toString();
+        return t == QLatin1String("delta") || t == QLatin1String("milestone");
+    }, 250);
+
+    for (const QJsonObject &ev : admin.events()) {
+        const QString t = ev.value(QStringLiteral("type")).toString();
+        QVERIFY2(t != QLatin1String("delta") && t != QLatin1String("milestone"),
+                 qPrintable(QStringLiteral("Unexpected event from read-only admin getters: ")
+                            + QString::fromUtf8(QJsonDocument(ev).toJson(QJsonDocument::Compact))));
+    }
+
+    const QJsonObject afterStatus = admin.request(QStringLiteral("status"));
+    QVERIFY(afterStatus.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(afterStatus.value(QStringLiteral("effect_watermark")).toInteger(-1), baseWatermark);
 
     admin.close();
     fx.stop();

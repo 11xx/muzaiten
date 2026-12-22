@@ -1588,7 +1588,13 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         || command == QLatin1String("scrobbler-lastfm-auth-begin")
         || command == QLatin1String("scrobbler-test");
     const bool isAdminRead = command == QLatin1String("extension-signin-view")
-        || command == QLatin1String("extension-vault-status");
+        || command == QLatin1String("extension-vault-status")
+        || command == QLatin1String("extension-settings-get")
+        || command == QLatin1String("extension-management-options")
+        || command == QLatin1String("semantic-provider-status")
+        || command == QLatin1String("debug-telemetry-status")
+        || command == QLatin1String("debug-telemetry-explain-artwork")
+        || command == QLatin1String("portable-matches");
     const bool isReadOnly = category == muzaiten::ipc::CommandCategory::SessionHandshake
         || category == muzaiten::ipc::CommandCategory::SemanticRead
         || category == muzaiten::ipc::CommandCategory::DiagnosticRead

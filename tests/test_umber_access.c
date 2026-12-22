@@ -1031,14 +1031,17 @@ static void account_avatars_and_go_to_artist_submenus(mzt_ipc *ipc) {
     state->ext_account_count = 0U;
     strcpy(state->ext_accounts_ext_id, "ext.public");
     build_sized(1280, 800);
-    gishur_box ab = {0};
+    gishur_box ab = {0}, mb = {0};
     assert(!mzt_ui_find_node_box(ui, ID_EXT_ACCT_BTN, &ab));
+    assert(mzt_ui_find_node_box(ui, ID_EXT_MORE_BTN, &mb));
     assert(!find("extensions/accounts"));
+    assert(find("extensions/more") != NULL);
     mzt_open_ext_hub_overflow_menu(ui, ipc, 200.0f, 80.0f, state);
-    assert(ctx_find_label("Account") < 0);
+    assert(ui->ctx_menu.is_ext_hub && !ui->ctx_menu.has_hub_account_card);
+    assert(ctx_find_label("Account") < 0 && ctx_find_label("Switch account") < 0);
     mzt_ctx_menu_close(ui);
 
-    /* 1b. Needs-sign-in extension renders Sign-in CTA instead of avatar. */
+    /* 1b. Needs-sign-in extension renders Sign-in CTA alongside More button. */
     char acct_grants[2][64] = {"catalogue", "connections"};
     mzt_ext_info signin_ext = {0};
     strcpy(signin_ext.id, "ext.auth");
@@ -1053,11 +1056,14 @@ static void account_avatars_and_go_to_artist_submenus(mzt_ipc *ipc) {
     state->extension_count = 1U;
     build_sized(1280, 800);
     assert(mzt_ui_find_node_box(ui, ID_EXT_ACCT_BTN, &ab));
+    assert(mzt_ui_find_node_box(ui, ID_EXT_MORE_BTN, &mb));
     assert(ab.width > 50.0f);
     assert(find("extensions/accounts") != NULL && !strcmp(find("extensions/accounts")->name, "Sign in"));
+    assert(find("extensions/more") != NULL);
 
-    /* 1c. Authenticated account-capable extension renders 28x28 circular avatar button,
-     * Account Picker popover with Manage accounts + Sign out, and Account > submenu in ... menu. */
+    /* 1c. Authenticated account-capable extension consolidates into 28x28 circular avatar button
+     * (hiding separate ID_EXT_MORE_BTN), opens the overhauled Extensions Hub Popover with top account
+     * header card and cascading Switch account > Account Picker submenu. */
     mzt_ext_conn live_conn = {.connection = "c-1", .generation = 1, .connected = true, .retired = false,
                               .account_label = "Alice Smith", .account_handle = "@alice"};
     mzt_ext_info auth_ext = {0};
@@ -1085,44 +1091,47 @@ static void account_avatars_and_go_to_artist_submenus(mzt_ipc *ipc) {
 
     build_sized(1280, 800);
     assert(mzt_ui_find_node_box(ui, ID_EXT_ACCT_BTN, &ab));
+    assert(!mzt_ui_find_node_box(ui, ID_EXT_MORE_BTN, &mb));
     assert(ab.width == 28.0f && ab.height == 28.0f);
     assert(find("extensions/accounts") != NULL && !strcmp(find("extensions/accounts")->name, "Account"));
+    assert(!find("extensions/more"));
 
-    /* Open account picker popover via click on circular avatar button */
+    /* Open overhauled Extensions Hub Popover via click on circular avatar button */
     SDL_Event click_av = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_DOWN, .button = SDL_BUTTON_LEFT,
         .down = true, .clicks = 1, .x = ab.x + ab.width * 0.5f, .y = ab.y + ab.height * 0.5f}};
     assert(mzt_ui_handle_event(ui, &click_av, ipc, NULL));
-    assert(ui->ext_acct_popover_open);
-    build_sized(1280, 800);
-    bool has_manage = false, has_signout = false;
-    for (size_t i = 0; i < tree->count; ++i) {
-        if (!strcmp(tree->nodes[i].name, "Manage accounts")) has_manage = true;
-        if (!strcmp(tree->nodes[i].name, "Sign out")) has_signout = true;
-    }
-    assert(has_manage && has_signout);
-    ui->ext_acct_popover_open = false;
-
-    /* Extensions ... menu exposes cascading Account > submenu with accounts + Manage accounts */
-    mzt_open_ext_hub_overflow_menu(ui, ipc, 200.0f, 80.0f, state);
-    int acct_idx = ctx_find_label("Account");
+    assert(ui->ctx_menu.open && ui->ctx_menu.is_ext_hub && ui->ctx_menu.has_hub_account_card);
+    int acct_idx = ctx_find_label("Switch account");
     assert(acct_idx >= 0 && ui->ctx_menu.items[acct_idx].has_submenu);
+    assert(ctx_find_label("Refresh") >= 0);
+    assert(ctx_find_label("Customize extension tabs...") >= 0);
+    assert(ctx_find_label("Manage extensions...") >= 0);
+    assert(ctx_find_label("Sign out") >= 0);
+
     int asub = ui->ctx_menu.items[acct_idx].submenu_idx;
     assert(asub >= 0 && asub < ui->ctx_menu.submenu_count);
-    assert(ui->ctx_menu.submenus[asub].count == 4);
-    assert(ui->ctx_menu.submenus[asub].items[0].is_check && ui->ctx_menu.submenus[asub].items[0].checked);
-    assert(ui->ctx_menu.submenus[asub].items[1].is_check && !ui->ctx_menu.submenus[asub].items[1].checked);
+    assert(ui->ctx_menu.submenus[asub].is_account_picker);
+    assert(ui->ctx_menu.submenus[asub].count == 5);
+    assert(ui->ctx_menu.submenus[asub].items[0].is_account_row && ui->ctx_menu.submenus[asub].items[0].checked);
+    assert(ui->ctx_menu.submenus[asub].items[1].is_account_row && !ui->ctx_menu.submenus[asub].items[1].checked);
     assert(ui->ctx_menu.submenus[asub].items[2].is_sep);
     assert(!strcmp(ui->ctx_menu.submenus[asub].items[3].label, "Manage accounts"));
+    assert(!strcmp(ui->ctx_menu.submenus[asub].items[4].label, "Sign out"));
+
     ui->ctx_menu.open_submenu_parent = acct_idx;
     build_sized(1280, 800);
     assert(find("menu/context-sub[0]") != NULL);
-    bool found_sub_manage = false;
+    bool found_sub_manage = false, found_sub_signout = false, found_protected_acct = false;
     for (size_t i = 0; i < tree->count; ++i) {
-        if (!strcmp(tree->nodes[i].role, "menuitem") && !strcmp(tree->nodes[i].name, "Manage accounts")) {
-            found_sub_manage = true;
+        if (!strcmp(tree->nodes[i].role, "menuitem")) {
+            if (!strcmp(tree->nodes[i].name, "Manage accounts")) found_sub_manage = true;
+            if (!strcmp(tree->nodes[i].name, "Sign out")) found_sub_signout = true;
+            if (!strcmp(tree->nodes[i].name, "Account") && (tree->nodes[i].flags & USH_ACCESS_PROTECTED)) {
+                found_protected_acct = true;
+            }
         }
     }
-    assert(found_sub_manage);
+    assert(found_sub_manage && found_sub_signout && found_protected_acct);
     mzt_ctx_menu_close(ui);
 
     /* 2. Pin #23 Part 2: "Go to artist" leaf (1 artist) vs cascading submenu (2+ distinct artists, deduped). */

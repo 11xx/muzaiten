@@ -533,10 +533,10 @@ static void extensions(mzt_access *a, const char *p) {
          history_state && history_state->cursor ? ENABLED : 0, ACT);
     node(a, p, box(a, ID_EXT_FORWARD), "extensions/forward", "button", "Forward", "",
          history_state && history_state->cursor + 1 < history_state->count ? ENABLED : 0, ACT);
-    editor(a, p, box(a, ID_EXT_SEARCH_BOX), "extensions/query", "Search catalogue", &u->ext_search_input, false);
-    if (p6_text_input_text(&u->ext_search_input)[0] != '\0' && u->ext_search_anim_t > 0.35f)
-        button(a, p, box(a, ID_EXT_SEARCH_CLEAR), "extensions/clear", "Clear search");
-    button(a, p, box(a, ID_EXT_MORE_BTN), "extensions/more", "More");
+    gishur_box qbox = u->ext_search_pill_box.width > 0.0f ? u->ext_search_pill_box : box(a, ID_EXT_SEARCH_BOX);
+    editor(a, p, qbox, "extensions/query", "Search catalogue", &u->ext_search_input, false);
+    if (u->ext_search_clear_box.width > 0.0f)
+        button(a, p, u->ext_search_clear_box, "extensions/clear", "Clear search");
     {
         const mzt_ext_info *aext = mzt_pick_browsable_ext(s);
         mzt_ext_acct_btn_mode amode = mzt_ext_acct_button_mode(u, s, aext);
@@ -544,6 +544,8 @@ static void extensions(mzt_access *a, const char *p) {
             button(a, p, box(a, ID_EXT_ACCT_BTN), "extensions/accounts", "Sign in");
         else if (amode == MZT_EXT_ACCT_BTN_AVATAR)
             button(a, p, box(a, ID_EXT_ACCT_BTN), "extensions/accounts", "Account");
+        if (amode != MZT_EXT_ACCT_BTN_AVATAR)
+            button(a, p, box(a, ID_EXT_MORE_BTN), "extensions/more", "More");
     }
     button(a, p, box(a, ID_EXT_RETRY_BTN), "extensions/retry", "Retry");
     char progress[96];
@@ -1195,7 +1197,7 @@ static void menus(mzt_access *a, const char *root, uint64_t owner) {
     gishur_box vp = popup(*rect);
     const char *p = node(a, root, vp, format(a, "menu/popup[%" PRIu64 ",%d]", owner, u->open_menu_idx),
                          "menu", name, "", ENABLED | MODAL, SCROLL);
-    float y = vp.y + 4;
+    float y = vp.y + (owner == MZT_OVERLAY_CONTEXT ? mzt_ctx_menu_top_offset(&u->ctx_menu) : 4.0f);
     if (scroll != MZT_POPUP_SCROLL_COUNT) y -= (float)u->popup_scroll[scroll].y;
     if (owner == MZT_OVERLAY_FILES_ROOT) y -= (float)u->files_root_scroll_y;
     const mzt_menu_def *md = owner == MZT_OVERLAY_MENU ? mzt_visible_menu_def(u->open_menu_idx, s) : NULL;
@@ -1221,7 +1223,8 @@ static void menus(mzt_access *a, const char *root, uint64_t owner) {
         } else if (owner == MZT_OVERLAY_CONTEXT) {
             if (i >= u->ctx_menu.count) break;
             const mzt_ctx_item *e = &u->ctx_menu.items[i];
-            if (e->is_sep || e->is_header) { y += e->is_sep ? 9 : 20; continue; }
+            height = mzt_ctx_menu_item_height(&u->ctx_menu, e);
+            if (e->is_sep || e->is_header) { y += height; continue; }
             focus = u->context_keyboard && !u->ctx_menu.focus_in_submenu && u->ctx_menu.hover_idx == i;
             id = e->has_submenu ? format(a, "menu/context-sub[%d]", e->submenu_idx)
                                 : format(a, "menu/context[%d,%d]", e->action_id, e->arg_int);
@@ -1352,17 +1355,24 @@ static void menus(mzt_access *a, const char *root, uint64_t owner) {
             gishur_box svp = popup(sub->rect);
             const char *sp = node(a, root, svp, format(a, "menu/popup[%" PRIu64 ",sub,%d]", owner, sub_idx),
                                   "menu", sub_name, "", ENABLED | MODAL, SCROLL);
-            float sy = svp.y + 4.0f - (float)u->popup_scroll[MZT_POPUP_SCROLL_CONTEXT_SUB].y;
+            float sy = svp.y + mzt_ctx_sub_top_offset(sub) - (float)u->popup_scroll[MZT_POPUP_SCROLL_CONTEXT_SUB].y;
             for (int j = 0; sp && j < sub->count && sy < svp.y + svp.height; ++j) {
                 const mzt_ctx_item *ce = &sub->items[j];
-                if (ce->is_sep || ce->is_header) { sy += ce->is_sep ? 9.0f : 20.0f; continue; }
+                float ch = mzt_ctx_sub_item_height(sub, ce);
+                if (ce->is_sep || ce->is_header) { sy += ch; continue; }
                 bool cfocus = u->context_keyboard && u->ctx_menu.focus_in_submenu && sub->hover_idx == j;
                 uint32_t cflags = ce->disabled ? 0U : ENABLED;
+                const char *cname = ce->label;
+                if (sub->is_account_picker && ce->is_account_row) {
+                    cflags |= PRIVATE;
+                    cname = "Account";
+                    if (ce->checked) cflags |= SELECTED(true);
+                }
                 if (ce->is_check) cflags |= CHECKED(ce->checked);
                 const char *cid = format(a, "menu/context[%d,%d]", ce->action_id, ce->arg_int);
-                node(a, sp, line(svp, sy, 24.0f), cid, "menuitem", ce->label, "",
+                node(a, sp, line(svp, sy, ch), cid, "menuitem", cname, "",
                      cflags | (cfocus ? FOCUSED : 0), ACT);
-                sy += 24.0f;
+                sy += ch;
             }
         }
     }

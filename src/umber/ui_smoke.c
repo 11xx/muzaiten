@@ -12384,11 +12384,11 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                               mzt_find_box(&ui->last_gframe, ID_EXT_SEARCH_BOX, &b_sb) &&
                               !mzt_find_box(&ui->last_gframe, ID_EXT_SEARCH_BTN, &b_sbtn) &&
                               mzt_find_box(&ui->last_gframe, ID_EXT_ACCT_BTN, &b_ac) &&
-                              mzt_find_box(&ui->last_gframe, ID_EXT_MORE_BTN, &b_mo) &&
+                              !mzt_find_box(&ui->last_gframe, ID_EXT_MORE_BTN, &b_mo) &&
                               b_sh.height <= 42.0f &&
                               b_bk.width == 26.0f && b_fw.width == 26.0f &&
                               b_ac.width == 28.0f && b_ac.height == 28.0f &&
-                              fabsf(b_bk.y - b_mo.y) <= 4.0f &&
+                              fabsf(b_bk.y - b_ac.y) <= 4.0f &&
                               fabsf(b_db.y - b_sb.y) <= 4.0f &&
                               !smoke_frame_has_text(&uf, 0U, "\xE2\x80\x94");
                 if (!hdr_ok) {
@@ -12396,11 +12396,12 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     sb_ok = false;
                 }
 
-                /* 35b. Hub overflow menu + Customize tabs/shelves persistence round-trip */
+                /* 35b. Hub popover via circular avatar button + Customize tabs/shelves persistence round-trip */
                 if (sb_ok) {
                     send_mouse_btn_ev(ui, sb_ipc, true, SDL_BUTTON_LEFT,
-                                      b_mo.x + b_mo.width * 0.5f, b_mo.y + b_mo.height * 0.5f, 1U);
-                    bool hub_menu_ok = ui->ctx_menu.open && ui->ctx_menu.count >= 4;
+                                      b_ac.x + b_ac.width * 0.5f, b_ac.y + b_ac.height * 0.5f, 1U);
+                    bool hub_menu_ok = ui->ctx_menu.open && ui->ctx_menu.is_ext_hub &&
+                                       ui->ctx_menu.has_hub_account_card && ui->ctx_menu.count >= 4;
                     bool has_cust_tabs = false, has_cust_shelves = false, has_manage = false;
                     for (int ci = 0; ci < ui->ctx_menu.count; ++ci) {
                         if (strcmp(ui->ctx_menu.items[ci].label, "Customize extension tabs...") == 0) has_cust_tabs = true;

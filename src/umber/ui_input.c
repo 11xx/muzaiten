@@ -174,6 +174,7 @@ typedef enum mzt_ctx_action {
     CTX_EXT_HUB_EXT_ACTION,
     CTX_EXT_HUB_SWITCH_ACCOUNT,
     CTX_EXT_HUB_MANAGE,
+    CTX_EXT_HUB_SIGN_OUT,
     CTX_EXT_SEC_TOGGLE,
     CTX_EXT_SEC_HIDE,
     CTX_EXT_COL_TOGGLE,
@@ -3011,12 +3012,14 @@ static void set_ext_search_focus(mzt_ui *ui, bool focus, SDL_Window *win) {
     if (ui == NULL) return;
     double now = mzt_now_ms();
     if (focus) {
+        ui->ext_search_open = true;
         mzt_blur_all_text_inputs(ui);
         p6_text_input_set_focused(&ui->ext_search_input, true, (uint64_t)now);
     } else {
         p6_text_input_set_focused(&ui->ext_search_input, false, 0ULL);
     }
-    mzt_ext_search_sync_target(ui, focus || p6_text_input_text(&ui->ext_search_input)[0] != '\0', now);
+    mzt_ext_search_sync_target(ui, ui->ext_search_open || focus ||
+                               p6_text_input_text(&ui->ext_search_input)[0] != '\0', now);
     mzt_sync_text_input_mode(ui, win);
 }
 
@@ -5186,14 +5189,141 @@ static void open_ext_section_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_
     }
 }
 
+static bool ext_has_live_connection(const mzt_ipc_state *st, const mzt_ext_info *aext) {
+    if (st == NULL || st->conn != MZT_CONN_CONNECTED || aext == NULL) return false;
+    for (int ci = 0; ci < aext->connection_count; ++ci) {
+        if (aext->connections[ci].connected && !aext->connections[ci].retired) return true;
+    }
+    return false;
+}
+
+static void populate_ext_hub_accounts_submenu(mzt_ui *ui, int asub, mzt_ipc *ipc,
+                                              const mzt_ipc_state *st, const mzt_ext_info *aext) {
+    if (ui == NULL || asub < 0 || asub >= ui->ctx_menu.submenu_count || aext == NULL) return;
+    mzt_ctx_submenu *sub = &ui->ctx_menu.submenus[asub];
+    sub->count = 0;
+    sub->hover_idx = -1;
+    sub->is_account_picker = true;
+
+    bool has_sign_out = ext_has_live_connection(st, aext);
+    bool accts_match = (st != NULL && (st->ext_accounts_ext_id[0] == '\0' ||
+                                       strcmp(st->ext_accounts_ext_id, aext->id) == 0));
+    size_t acnt = (st != NULL && accts_match) ? st->ext_account_count : 0U;
+    if (acnt > 0U) {
+        size_t footer_slots = has_sign_out ? 3U : 2U;
+        size_t max_rows = (size_t)MZT_CTX_SUB_MAX_ITEMS - footer_slots;
+        for (size_t ai = 0U; ai < acnt && ai < max_rows; ++ai) {
+            const mzt_ext_account *acc = &st->ext_accounts[ai];
+            const char *albl = acc->label[0] ? acc->label : (acc->handle[0] ? acc->handle : acc->id);
+            mzt_ctx_sub_add_check(ui, asub, albl, acc->active, CTX_EXT_HUB_SWITCH_ACCOUNT, (int)ai, acc->id);
+            if (sub->count > 0) sub->items[sub->count - 1].is_account_row = true;
+        }
+    } else {
+        char acct_lbl[128] = "", acct_hdl[128] = "";
+        (void)mzt_ext_active_account_info(st, aext, NULL, 0U, NULL,
+                                          acct_lbl, sizeof(acct_lbl),
+                                          acct_hdl, sizeof(acct_hdl),
+                                          NULL, 0U, NULL, 0U);
+        bool needs_signin = (strcasecmp(aext->state, "needs-sign-in") == 0 ||
+                             strcasecmp(aext->state, "needs_sign_in") == 0);
+        if (acct_lbl[0] != '\0' || acct_hdl[0] != '\0') {
+            const char *cur_lbl = acct_lbl[0] ? acct_lbl : acct_hdl;
+            mzt_ctx_sub_add_check(ui, asub, cur_lbl, true, CTX_NONE, -1, NULL);
+            if (sub->count > 0) {
+                sub->items[sub->count - 1].is_account_row = true;
+                sub->items[sub->count - 1].disabled = true;
+            }
+        } else {
+            mzt_ctx_sub_add_item(ui, asub, needs_signin ? "Not signed in" : "Loading accounts...",
+                                 NULL, CTX_NONE, -1, NULL);
+            if (sub->count > 0) {
+                sub->items[sub->count - 1].disabled = true;
+            }
+        }
+        if (ipc != NULL && st != NULL && st->conn == MZT_CONN_CONNECTED &&
+            !needs_signin && aext->id[0] != '\0') {
+            char pconn[96] = "";
+            int64_t pgen = 0;
+            (void)mzt_ext_active_account_info(st, aext, pconn, sizeof(pconn), &pgen,
+                                              NULL, 0U, NULL, 0U, NULL, 0U, NULL, 0U);
+            bool probed = (strcmp(ui->live_ext_avatar_probe_ext, aext->id) == 0 &&
+                           strcmp(ui->live_ext_avatar_probe_conn, pconn) == 0 &&
+                           ui->live_ext_avatar_probe_gen == pgen &&
+                           ui->live_ext_avatar_probe_ipc_gen == st->connection_generation);
+            if (!probed) {
+                cat_copy(ui->live_ext_avatar_probe_ext, sizeof(ui->live_ext_avatar_probe_ext), aext->id);
+                cat_copy(ui->live_ext_avatar_probe_conn, sizeof(ui->live_ext_avatar_probe_conn), pconn);
+                ui->live_ext_avatar_probe_gen = pgen;
+                ui->live_ext_avatar_probe_ipc_gen = st->connection_generation;
+                (void)mzt_ipc_ext_accounts_list(ipc, aext->id);
+            }
+        }
+    }
+    mzt_ctx_sub_add_sep(ui, asub);
+    mzt_ctx_sub_add_item(ui, asub, "Manage accounts", NULL, CTX_EXT_HUB_MANAGE, 0, NULL);
+    if (has_sign_out) {
+        mzt_ctx_sub_add_item(ui, asub, "Sign out", NULL, CTX_EXT_HUB_SIGN_OUT, 0, NULL);
+    }
+}
+
+void mzt_ext_hub_sync_accounts_submenu(mzt_ui *ui, const mzt_ipc_state *st) {
+    if (ui == NULL || !ui->ctx_menu.open || !ui->ctx_menu.is_ext_hub || st == NULL) return;
+    const mzt_ext_info *aext = mzt_pick_browsable_ext(st);
+    if (aext == NULL) return;
+    cat_copy(ui->ctx_menu.hub_ext_id, sizeof(ui->ctx_menu.hub_ext_id),
+             aext->id[0] != '\0' ? aext->id : st->ext_active_id);
+    (void)mzt_ext_active_account_info(st, aext,
+                                      ui->ctx_menu.hub_conn_id, sizeof(ui->ctx_menu.hub_conn_id), NULL,
+                                      ui->ctx_menu.hub_acct_label, sizeof(ui->ctx_menu.hub_acct_label),
+                                      ui->ctx_menu.hub_acct_handle, sizeof(ui->ctx_menu.hub_acct_handle),
+                                      ui->ctx_menu.hub_avatar_ref, sizeof(ui->ctx_menu.hub_avatar_ref),
+                                      ui->ctx_menu.hub_avatar_sha, sizeof(ui->ctx_menu.hub_avatar_sha));
+    for (int s = 0; s < ui->ctx_menu.submenu_count; ++s) {
+        if (ui->ctx_menu.submenus[s].is_account_picker) {
+            populate_ext_hub_accounts_submenu(ui, s, NULL, st, aext);
+            break;
+        }
+    }
+    ui->ctx_menu.hub_accounts_rev = st->ext_accounts_rev;
+}
+
 static void open_ext_hub_overflow_menu(mzt_ui *ui, mzt_ipc *ipc, float mx, float my, const mzt_ipc_state *st) {
     mzt_ctx_menu_begin(ui, mx, my);
+    ui->ctx_menu.is_ext_hub = true;
+    ui->ctx_menu.hub_accounts_rev = st != NULL ? st->ext_accounts_rev : 0ULL;
+
+    const mzt_ext_info *aext = mzt_pick_browsable_ext(st);
+    mzt_ext_acct_btn_mode acct_mode = mzt_ext_acct_button_mode(ui, st, aext);
+    bool has_sign_out = ext_has_live_connection(st, aext);
+
+    if (aext != NULL) {
+        cat_copy(ui->ctx_menu.hub_ext_id, sizeof(ui->ctx_menu.hub_ext_id),
+                 aext->id[0] != '\0' ? aext->id : (st != NULL ? st->ext_active_id : ""));
+        (void)mzt_ext_active_account_info(st, aext,
+                                          ui->ctx_menu.hub_conn_id, sizeof(ui->ctx_menu.hub_conn_id), NULL,
+                                          ui->ctx_menu.hub_acct_label, sizeof(ui->ctx_menu.hub_acct_label),
+                                          ui->ctx_menu.hub_acct_handle, sizeof(ui->ctx_menu.hub_acct_handle),
+                                          ui->ctx_menu.hub_avatar_ref, sizeof(ui->ctx_menu.hub_avatar_ref),
+                                          ui->ctx_menu.hub_avatar_sha, sizeof(ui->ctx_menu.hub_avatar_sha));
+        if (acct_mode == MZT_EXT_ACCT_BTN_AVATAR) {
+            ui->ctx_menu.has_hub_account_card = true;
+        }
+    }
+
+    if (aext != NULL && mzt_ext_supports_accounts(aext, st)) {
+        const char *acct_row_lbl = (acct_mode == MZT_EXT_ACCT_BTN_AVATAR) ? "Switch account" : "Account";
+        int asub = mzt_ctx_add_submenu(ui, acct_row_lbl);
+        if (asub >= 0) {
+            populate_ext_hub_accounts_submenu(ui, asub, ipc, st, aext);
+        }
+        mzt_ctx_menu_add_sep(ui);
+    }
+
     mzt_ctx_menu_add_item(ui, "Refresh", NULL, CTX_EXT_HUB_REFRESH, 0, NULL);
     mzt_ctx_menu_add_item(ui, "Customize extension tabs...", NULL, CTX_EXT_HUB_CUSTOMIZE_TABS, 0, NULL);
     if ((st == NULL || !st->ext_in_detail) && ui->ext_disc_shelf_count > 0) {
         mzt_ctx_menu_add_item(ui, "Customize page shelves...", NULL, CTX_EXT_HUB_CUSTOMIZE_SHELVES, 0, NULL);
     }
-    const mzt_ext_info *aext = mzt_pick_browsable_ext(st);
     if (aext != NULL && aext->action_count > 0) {
         bool added_sep = false;
         for (int ai = 0; ai < aext->action_count; ++ai) {
@@ -5208,72 +5338,12 @@ static void open_ext_hub_overflow_menu(mzt_ui *ui, mzt_ipc *ipc, float mx, float
             }
         }
     }
-    if (aext != NULL && mzt_ext_supports_accounts(aext, st)) {
-        mzt_ctx_menu_add_sep(ui);
-        int asub = mzt_ctx_add_submenu(ui, "Account");
-        if (asub >= 0) {
-            bool accts_match = (st != NULL && (st->ext_accounts_ext_id[0] == '\0' ||
-                                               strcmp(st->ext_accounts_ext_id, aext->id) == 0));
-            size_t acnt = (st != NULL && accts_match) ? st->ext_account_count : 0U;
-            if (acnt > 0U) {
-                size_t max_rows = (size_t)(MZT_CTX_SUB_MAX_ITEMS - 2);
-                for (size_t ai = 0U; ai < acnt && ai < max_rows; ++ai) {
-                    const mzt_ext_account *acc = &st->ext_accounts[ai];
-                    const char *albl = acc->label[0] ? acc->label : (acc->handle[0] ? acc->handle : acc->id);
-                    char disp[264];
-                    if (acc->handle[0] != '\0' && strcmp(acc->handle, albl) != 0) {
-                        snprintf(disp, sizeof(disp), "%s (%s)", albl, acc->handle);
-                    } else {
-                        snprintf(disp, sizeof(disp), "%s", albl);
-                    }
-                    mzt_ctx_sub_add_check(ui, asub, disp, acc->active, CTX_EXT_HUB_SWITCH_ACCOUNT, (int)ai, acc->id);
-                }
-            } else {
-                char acct_lbl[128] = "", acct_hdl[128] = "";
-                (void)mzt_ext_active_account_info(st, aext, NULL, 0U, NULL,
-                                                  acct_lbl, sizeof(acct_lbl),
-                                                  acct_hdl, sizeof(acct_hdl),
-                                                  NULL, 0U, NULL, 0U);
-                bool needs_signin = (strcasecmp(aext->state, "needs-sign-in") == 0 ||
-                                     strcasecmp(aext->state, "needs_sign_in") == 0);
-                if (acct_lbl[0] != '\0' || acct_hdl[0] != '\0') {
-                    const char *cur_lbl = acct_lbl[0] ? acct_lbl : acct_hdl;
-                    mzt_ctx_sub_add_check(ui, asub, cur_lbl, true, CTX_NONE, 0, NULL);
-                    if (ui->ctx_menu.submenus[asub].count > 0) {
-                        ui->ctx_menu.submenus[asub].items[ui->ctx_menu.submenus[asub].count - 1].disabled = true;
-                    }
-                } else {
-                    mzt_ctx_sub_add_item(ui, asub, needs_signin ? "Not signed in" : "Loading accounts...",
-                                         NULL, CTX_NONE, 0, NULL);
-                    if (ui->ctx_menu.submenus[asub].count > 0) {
-                        ui->ctx_menu.submenus[asub].items[ui->ctx_menu.submenus[asub].count - 1].disabled = true;
-                    }
-                }
-                if (ipc != NULL && st != NULL && st->conn == MZT_CONN_CONNECTED &&
-                    !needs_signin && aext->id[0] != '\0') {
-                    char pconn[96] = "";
-                    int64_t pgen = 0;
-                    (void)mzt_ext_active_account_info(st, aext, pconn, sizeof(pconn), &pgen,
-                                                      NULL, 0U, NULL, 0U, NULL, 0U, NULL, 0U);
-                    bool probed = (strcmp(ui->live_ext_avatar_probe_ext, aext->id) == 0 &&
-                                   strcmp(ui->live_ext_avatar_probe_conn, pconn) == 0 &&
-                                   ui->live_ext_avatar_probe_gen == pgen &&
-                                   ui->live_ext_avatar_probe_ipc_gen == st->connection_generation);
-                    if (!probed) {
-                        cat_copy(ui->live_ext_avatar_probe_ext, sizeof(ui->live_ext_avatar_probe_ext), aext->id);
-                        cat_copy(ui->live_ext_avatar_probe_conn, sizeof(ui->live_ext_avatar_probe_conn), pconn);
-                        ui->live_ext_avatar_probe_gen = pgen;
-                        ui->live_ext_avatar_probe_ipc_gen = st->connection_generation;
-                        (void)mzt_ipc_ext_accounts_list(ipc, aext->id);
-                    }
-                }
-            }
-            mzt_ctx_sub_add_sep(ui, asub);
-            mzt_ctx_sub_add_item(ui, asub, "Manage accounts", NULL, CTX_EXT_HUB_MANAGE, 0, NULL);
-        }
-    }
     mzt_ctx_menu_add_sep(ui);
     mzt_ctx_menu_add_item(ui, "Manage extensions...", NULL, CTX_EXT_HUB_MANAGE, 0, NULL);
+    if (has_sign_out) {
+        mzt_ctx_menu_add_item(ui, "Sign out", NULL, CTX_EXT_HUB_SIGN_OUT, 0, NULL);
+    }
+    ui->art_sync_dirty = true;
 }
 
 static void open_ext_detail_overflow_menu(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st) {
@@ -6885,6 +6955,23 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
     case CTX_EXT_HUB_MANAGE:
         mzt_ui_set_sheet(ui, MZT_SHEET_AUTH, win);
         return true;
+    case CTX_EXT_HUB_SIGN_OUT:
+        if (ipc != NULL && st != NULL && st->conn == MZT_CONN_CONNECTED) {
+            const mzt_ext_info *aext = mzt_pick_browsable_ext(st);
+            if (aext != NULL) {
+                for (int ci = 0; ci < aext->connection_count; ++ci) {
+                    if (aext->connections[ci].connected && !aext->connections[ci].retired) {
+                        if (mzt_ipc_ext_remove_connection(ipc, aext->id,
+                                                          aext->connections[ci].connection,
+                                                          aext->connections[ci].generation)) {
+                            mzt_ui_set_notice(ui, "Signing out...");
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        return true;
     case CTX_EXT_SEC_TOGGLE:
         mzt_ext_sec_toggle_collapsed(ui, it.arg_int);
         return true;
@@ -8202,37 +8289,44 @@ static bool handle_floating_popups_click(mzt_ui *ui, float mx, float my, uint8_t
     }
 
     /* 0. Anchored right-click context menu (including active cascading submenu) */
-    if (ui->ctx_menu.open && ui->ctx_menu.rect.visible) {
-        int sub_idx = -1;
-        mzt_ctx_submenu *sub = mzt_ctx_active_submenu(ui, &sub_idx);
-        if (sub != NULL && sub->rect.visible && mzt_point_in_popup(mx, my, &sub->rect)) {
-            float cy = sub->rect.y + 4.0f - (float)ui->popup_scroll[MZT_POPUP_SCROLL_CONTEXT_SUB].y;
-            for (int i = 0; i < sub->count; ++i) {
-                const mzt_ctx_item *sit = &sub->items[i];
-                float h = sit->is_sep ? 9.0f : (sit->is_header ? 20.0f : 24.0f);
-                if (!sit->is_sep && !sit->is_header && my >= cy && my < cy + h) {
-                    (void)mzt_ui_invoke_ctx_sub_action(ui, sub_idx, i, ipc, win);
-                    return true;
+    if (ui->ctx_menu.open) {
+        if (!ui->ctx_menu.rect.visible) {
+            mzt_ctx_menu_close(ui);
+            return true;
+        } else {
+            int sub_idx = -1;
+            mzt_ctx_submenu *sub = mzt_ctx_active_submenu(ui, &sub_idx);
+            if (sub != NULL && sub->rect.visible && mzt_point_in_popup(mx, my, &sub->rect)) {
+                float cy = sub->rect.y + mzt_ctx_sub_top_offset(sub) -
+                           (float)ui->popup_scroll[MZT_POPUP_SCROLL_CONTEXT_SUB].y;
+                for (int i = 0; i < sub->count; ++i) {
+                    const mzt_ctx_item *sit = &sub->items[i];
+                    float h = mzt_ctx_sub_item_height(sub, sit);
+                    if (!sit->is_sep && !sit->is_header && my >= cy && my < cy + h) {
+                        (void)mzt_ui_invoke_ctx_sub_action(ui, sub_idx, i, ipc, win);
+                        return true;
+                    }
+                    cy += h;
                 }
-                cy += h;
+                return true;
             }
+            if (mzt_point_in_popup(mx, my, &ui->ctx_menu.rect)) {
+                float cy = ui->ctx_menu.rect.y + mzt_ctx_menu_top_offset(&ui->ctx_menu) -
+                           (float)ui->popup_scroll[MZT_POPUP_SCROLL_CONTEXT].y;
+                for (int i = 0; i < ui->ctx_menu.count; ++i) {
+                    const mzt_ctx_item *it = &ui->ctx_menu.items[i];
+                    float h = mzt_ctx_menu_item_height(&ui->ctx_menu, it);
+                    if (!it->is_sep && !it->is_header && my >= cy && my < cy + h) {
+                        (void)mzt_ui_invoke_ctx_action(ui, i, ipc, win);
+                        return true;
+                    }
+                    cy += h;
+                }
+                return true;
+            }
+            mzt_ctx_menu_close(ui);
             return true;
         }
-        if (mzt_point_in_popup(mx, my, &ui->ctx_menu.rect)) {
-            float cy = ui->ctx_menu.rect.y + 4.0f - (float)ui->popup_scroll[MZT_POPUP_SCROLL_CONTEXT].y;
-            for (int i = 0; i < ui->ctx_menu.count; ++i) {
-                const mzt_ctx_item *it = &ui->ctx_menu.items[i];
-                float h = it->is_sep ? 9.0f : (it->is_header ? 20.0f : 24.0f);
-                if (!it->is_sep && !it->is_header && my >= cy && my < cy + h) {
-                    (void)mzt_ui_invoke_ctx_action(ui, i, ipc, win);
-                    return true;
-                }
-                cy += h;
-            }
-            return true;
-        }
-        mzt_ctx_menu_close(ui);
-        return true;
     }
 
     /* 0a. Multi-select Listening History Destination popover (sticky, drawn over both view & modal) */
@@ -8494,51 +8588,59 @@ static bool handle_floating_popups_click(mzt_ui *ui, float mx, float my, uint8_t
     }
 
     /* 3b. Extensions Account Picker popover */
-    if (ui->ext_acct_popover_open && ui->popup_ext_acct_rect.visible) {
-        if (mzt_point_in_popup(mx, my, &ui->popup_ext_acct_rect)) {
-            const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
-            const mzt_ext_info *aext = mzt_pick_browsable_ext(st);
-            bool accts_match = (st != NULL && (st->ext_accounts_ext_id[0] == '\0' || aext == NULL ||
-                                               strcmp(st->ext_accounts_ext_id, aext->id) == 0));
-            size_t acnt = (st != NULL && accts_match) ? st->ext_account_count : 0U;
-            float cy = ui->popup_ext_acct_rect.y + 4.0f - (float)ui->popup_scroll[MZT_POPUP_SCROLL_EXT_ACCOUNT].y;
-            float row_h = 38.0f;
-            if (acnt == 0U) {
-                cy += row_h;
-            } else {
-                for (size_t ai = 0U; ai < acnt; ++ai) {
-                    if (my >= cy && my < cy + row_h) {
-                        const mzt_ext_account *acc = &st->ext_accounts[ai];
-                        const char *eid = (aext != NULL && aext->id[0] != '\0') ? aext->id : st->ext_active_id;
-                        if (ipc != NULL && eid[0] != '\0') {
-                            (void)mzt_ipc_ext_account_switch(ipc, eid, acc->id, acc->label, acc->handle);
-                        }
-                        mzt_popup_scroll_reset(ui, MZT_POPUP_SCROLL_EXT_ACCOUNT);
-                        ui->ext_acct_popover_open = false;
-                        return true;
-                    }
+    if (ui->ext_acct_popover_open) {
+        if (!ui->popup_ext_acct_rect.visible) {
+            mzt_popup_scroll_reset(ui, MZT_POPUP_SCROLL_EXT_ACCOUNT);
+            ui->ext_acct_popover_open = false;
+        } else {
+            if (mzt_point_in_popup(mx, my, &ui->popup_ext_acct_rect)) {
+                const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+                const mzt_ext_info *aext = mzt_pick_browsable_ext(st);
+                bool accts_match = (st != NULL && (st->ext_accounts_ext_id[0] == '\0' || aext == NULL ||
+                                                   strcmp(st->ext_accounts_ext_id, aext->id) == 0));
+                size_t acnt = (st != NULL && accts_match) ? st->ext_account_count : 0U;
+                float cy = ui->popup_ext_acct_rect.y + 4.0f - (float)ui->popup_scroll[MZT_POPUP_SCROLL_EXT_ACCOUNT].y;
+                float row_h = 38.0f;
+                if (acnt == 0U) {
                     cy += row_h;
-                }
-            }
-            cy += 9.0f;
-            if (my >= cy && my < cy + 28.0f) {
-                mzt_popup_scroll_reset(ui, MZT_POPUP_SCROLL_EXT_ACCOUNT);
-                ui->ext_acct_popover_open = false;
-                mzt_ui_set_sheet(ui, MZT_SHEET_AUTH, win);
-                return true;
-            }
-            cy += 28.0f;
-            if (st != NULL && st->conn == MZT_CONN_CONNECTED && aext != NULL &&
-                my >= cy && my < cy + 28.0f) {
-                for (int ci = 0; ci < aext->connection_count; ++ci) {
-                    if (aext->connections[ci].connected && !aext->connections[ci].retired) {
-                        if (mzt_ipc_ext_remove_connection(ipc, aext->id,
-                                                          aext->connections[ci].connection,
-                                                          aext->connections[ci].generation)) {
-                            mzt_ui_set_notice(ui, "Signing out...");
+                } else {
+                    for (size_t ai = 0U; ai < acnt; ++ai) {
+                        if (my >= cy && my < cy + row_h) {
+                            const mzt_ext_account *acc = &st->ext_accounts[ai];
+                            const char *eid = (aext != NULL && aext->id[0] != '\0') ? aext->id : st->ext_active_id;
+                            if (ipc != NULL && eid[0] != '\0') {
+                                (void)mzt_ipc_ext_account_switch(ipc, eid, acc->id, acc->label, acc->handle);
+                            }
+                            mzt_popup_scroll_reset(ui, MZT_POPUP_SCROLL_EXT_ACCOUNT);
+                            ui->ext_acct_popover_open = false;
+                            return true;
                         }
-                        break;
+                        cy += row_h;
                     }
+                }
+                cy += 9.0f;
+                if (my >= cy && my < cy + 28.0f) {
+                    mzt_popup_scroll_reset(ui, MZT_POPUP_SCROLL_EXT_ACCOUNT);
+                    ui->ext_acct_popover_open = false;
+                    mzt_ui_set_sheet(ui, MZT_SHEET_AUTH, win);
+                    return true;
+                }
+                cy += 28.0f;
+                if (st != NULL && st->conn == MZT_CONN_CONNECTED && aext != NULL &&
+                    my >= cy && my < cy + 28.0f) {
+                    for (int ci = 0; ci < aext->connection_count; ++ci) {
+                        if (aext->connections[ci].connected && !aext->connections[ci].retired) {
+                            if (mzt_ipc_ext_remove_connection(ipc, aext->id,
+                                                              aext->connections[ci].connection,
+                                                              aext->connections[ci].generation)) {
+                                mzt_ui_set_notice(ui, "Signing out...");
+                            }
+                            break;
+                        }
+                    }
+                    mzt_popup_scroll_reset(ui, MZT_POPUP_SCROLL_EXT_ACCOUNT);
+                    ui->ext_acct_popover_open = false;
+                    return true;
                 }
                 mzt_popup_scroll_reset(ui, MZT_POPUP_SCROLL_EXT_ACCOUNT);
                 ui->ext_acct_popover_open = false;
@@ -8548,22 +8650,24 @@ static bool handle_floating_popups_click(mzt_ui *ui, float mx, float my, uint8_t
             ui->ext_acct_popover_open = false;
             return true;
         }
-        mzt_popup_scroll_reset(ui, MZT_POPUP_SCROLL_EXT_ACCOUNT);
-        ui->ext_acct_popover_open = false;
-        return true;
     }
 
     /* 3c. Extensions Destination Overflow popover */
-    if (ui->ext_dest_overflow_open && ui->popup_ext_dest_overflow_rect.visible) {
-        if (mzt_point_in_popup(mx, my, &ui->popup_ext_dest_overflow_rect)) {
-            int row = (int)floorf((my - (ui->popup_ext_dest_overflow_rect.y + 4.0f) +
-                                   (float)ui->popup_scroll[MZT_POPUP_SCROLL_EXT_DEST].y) / 26.0f);
-            choose_overflow(ui, ipc, row);
+    if (ui->ext_dest_overflow_open) {
+        if (!ui->popup_ext_dest_overflow_rect.visible) {
+            mzt_popup_scroll_reset(ui, MZT_POPUP_SCROLL_EXT_DEST);
+            ui->ext_dest_overflow_open = false;
+        } else {
+            if (mzt_point_in_popup(mx, my, &ui->popup_ext_dest_overflow_rect)) {
+                int row = (int)floorf((my - (ui->popup_ext_dest_overflow_rect.y + 4.0f) +
+                                       (float)ui->popup_scroll[MZT_POPUP_SCROLL_EXT_DEST].y) / 26.0f);
+                choose_overflow(ui, ipc, row);
+                return true;
+            }
+            mzt_popup_scroll_reset(ui, MZT_POPUP_SCROLL_EXT_DEST);
+            ui->ext_dest_overflow_open = false;
             return true;
         }
-        mzt_popup_scroll_reset(ui, MZT_POPUP_SCROLL_EXT_DEST);
-        ui->ext_dest_overflow_open = false;
-        return true;
     }
 
     /* 4. Heart preference menu */
@@ -9488,7 +9592,14 @@ static bool open_keyboard_context(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
                 return true;
             }
             if (mzt_ui_find_node_box(ui, ID_EXT_MORE_BTN, &box)) {
-                open_ext_hub_overflow_menu(ui, ipc, box.x, box.y + box.height, st);
+                open_ext_hub_overflow_menu(ui, ipc, box.x + box.width, box.y + box.height + 6.0f, st);
+                ui->ctx_menu.align_right = true;
+                return true;
+            }
+            if (mzt_ui_find_node_box(ui, ID_EXT_ACCT_BTN, &box) &&
+                mzt_ext_acct_button_mode(ui, st, mzt_pick_browsable_ext(st)) == MZT_EXT_ACCT_BTN_AVATAR) {
+                open_ext_hub_overflow_menu(ui, ipc, box.x + box.width, box.y + box.height + 6.0f, st);
+                ui->ctx_menu.align_right = true;
                 return true;
             }
         }
@@ -11835,10 +11946,19 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 if (history != NULL && history->thresh_field != MZT_THRESH_NONE && history->thresh_input.focused &&
                     mzt_point_in_box(mx, my, &history->thresh_input_box)) {
                     want_cursor = 3;
+                } else if (ui->view == MZT_VIEW_EXTENSIONS &&
+                           ui->ext_search_clear_box.width > 0.0f &&
+                           mzt_point_in_box(mx, my, &ui->ext_search_clear_box)) {
+                    want_cursor = 0;
+                } else if (ui->view == MZT_VIEW_EXTENSIONS &&
+                           ui->ext_search_pill_box.width > 34.0f &&
+                           mzt_point_in_box(mx, my, &ui->ext_search_pill_box)) {
+                    want_cursor = 3;
                 } else {
                     uint64_t hover_id = 0ULL;
                     if (mzt_ui_hit_test_node(ui, mx, my, &hover_id, NULL) &&
-                        (hover_id == ID_SEARCH_BOX || hover_id == ID_EXT_SEARCH_BOX ||
+                        (hover_id == ID_SEARCH_BOX ||
+                         (hover_id == ID_EXT_SEARCH_BOX && ui->ext_search_pill_box.width > 34.0f) ||
                          hover_id == ID_AS_FILTER_BOX || hover_id == ID_ALBUM_FILTER_BOX ||
                          hover_id == ID_TRACK_FILTER_BOX)) {
                         want_cursor = 3;
@@ -12102,7 +12222,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             return true;
         }
         if (handle_floating_popups_click(ui, mx, my, ev->button.clicks, ipc, win)) return true;
-        if (contained) return true;
+        if (contained && mzt_has_any_overlay(ui)) return true;
         if (!ui->has_gframe) return false;
 
         /* Library floating corner icon buttons (checked before underlying scrollbars/rows) */
@@ -12449,7 +12569,24 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
 
         uint64_t hit_id = 0ULL;
         gishur_rect hit_rect = {0};
-        if (!mzt_ui_hit_test_node(ui, mx, my, &hit_id, &hit_rect)) {
+        bool have_hit = mzt_ui_hit_test_node(ui, mx, my, &hit_id, &hit_rect);
+        if (ui->view == MZT_VIEW_EXTENSIONS) {
+            if (ui->ext_search_clear_box.width > 0.0f &&
+                mzt_point_in_box(mx, my, &ui->ext_search_clear_box)) {
+                hit_id = ID_EXT_SEARCH_CLEAR;
+                hit_rect = (gishur_rect){ui->ext_search_clear_box.x, ui->ext_search_clear_box.y,
+                                         ui->ext_search_clear_box.width, ui->ext_search_clear_box.height};
+                have_hit = true;
+            } else if (ui->ext_search_pill_box.width > 0.0f &&
+                       mzt_point_in_box(mx, my, &ui->ext_search_pill_box)) {
+                hit_id = ID_EXT_SEARCH_BOX;
+                hit_rect = (gishur_rect){ui->ext_search_pill_box.x, ui->ext_search_pill_box.y,
+                                         ui->ext_search_pill_box.width, ui->ext_search_pill_box.height};
+                have_hit = true;
+            }
+        }
+        if (!have_hit) {
+            if (p6_text_input_text(&ui->ext_search_input)[0] == '\0') ui->ext_search_open = false;
             set_search_focus(ui, false, win);
             set_ext_search_focus(ui, false, win);
             set_lib_filter_focus(ui, -1, win);
@@ -12496,7 +12633,8 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             return true;
         }
         if (hit_id == ID_EXT_SEARCH_BOX) {
-            bool was_collapsed = (ui->ext_search_anim_t < 0.08f && !ui->ext_search_input.focused &&
+            bool was_collapsed = (ui->ext_search_anim_t < 0.08f && !ui->ext_search_open &&
+                                  !ui->ext_search_input.focused &&
                                   p6_text_input_text(&ui->ext_search_input)[0] == '\0');
             set_ext_search_focus(ui, true, win);
             if (!was_collapsed) {
@@ -12585,6 +12723,15 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                                            (uint64_t)mzt_now_ms(), &geom);
             mzt_sync_text_input_mode(ui, win);
             return true;
+        }
+        {
+            gishur_box subhdr_b = {0};
+            bool in_ext_subhdr = (ui->view == MZT_VIEW_EXTENSIONS &&
+                                  mzt_find_box_ui(ui, &ui->last_gframe, ID_EXT_SUBHDR, &subhdr_b) &&
+                                  mzt_point_in_box(mx, my, &subhdr_b));
+            if (!in_ext_subhdr && p6_text_input_text(&ui->ext_search_input)[0] == '\0') {
+                ui->ext_search_open = false;
+            }
         }
         mzt_blur_all_text_inputs(ui);
         mzt_sync_text_input_mode(ui, win);
@@ -12749,15 +12896,16 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                     mzt_ui_set_sheet(ui, MZT_SHEET_AUTH, win);
                     return true;
                 }
-                bool was_open = ui->ext_acct_popover_open;
-                mzt_close_all_popups(ui);
-                ui->ext_acct_popover_open = !was_open;
-                if (ui->ext_acct_popover_open) {
-                    ui->art_sync_dirty = true;
-                    if (st != NULL && st->conn == MZT_CONN_CONNECTED) {
-                        const char *eid = (aext != NULL && aext->id[0] != '\0') ? aext->id : st->ext_active_id;
-                        if (eid[0] != '\0') (void)mzt_ipc_ext_accounts_list(ipc, eid);
-                    }
+                gishur_box ab = {0};
+                if (mzt_find_box_ui(ui, &ui->last_gframe, ID_EXT_ACCT_BTN, &ab)) {
+                    open_ext_hub_overflow_menu(ui, ipc, ab.x + ab.width, ab.y + ab.height + 6.0f, st);
+                    ui->ctx_menu.align_right = true;
+                } else {
+                    open_ext_hub_overflow_menu(ui, ipc, mx, my, st);
+                }
+                if (st != NULL && st->conn == MZT_CONN_CONNECTED) {
+                    const char *eid = (aext != NULL && aext->id[0] != '\0') ? aext->id : st->ext_active_id;
+                    if (eid[0] != '\0') (void)mzt_ipc_ext_accounts_list(ipc, eid);
                 }
                 return true;
             }
@@ -12768,7 +12916,8 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             if (hit_id == ID_EXT_MORE_BTN) {
                 gishur_box mb = {0};
                 if (mzt_find_box_ui(ui, &ui->last_gframe, ID_EXT_MORE_BTN, &mb)) {
-                    open_ext_hub_overflow_menu(ui, ipc, mb.x, mb.y + mb.height + 2.0f, st);
+                    open_ext_hub_overflow_menu(ui, ipc, mb.x + mb.width, mb.y + mb.height + 6.0f, st);
+                    ui->ctx_menu.align_right = true;
                 } else {
                     open_ext_hub_overflow_menu(ui, ipc, mx, my, st);
                 }
@@ -13848,6 +13997,11 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         if (ui->view == MZT_VIEW_EXTENSIONS && key == SDLK_ESCAPE && mzt_kb_norm_mod(key, mod) == SDL_KMOD_NONE) {
             if (ev->key.repeat) return true;
             if (!ui->ext_search_input.focused) {
+                if (ui->ext_search_open && p6_text_input_text(&ui->ext_search_input)[0] == '\0') {
+                    ui->ext_search_open = false;
+                    mzt_ext_search_sync_target(ui, false, mzt_now_ms());
+                    return true;
+                }
                 mzt_ext_visit_step(ui, ipc, st, false);
                 return true;
             }
@@ -13860,12 +14014,15 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                     if (ui->ext_search_input.len > 0U) {
                         (void)p6_text_input_clear(&ui->ext_search_input);
                     }
+                    ui->ext_search_open = false;
                     set_ext_search_focus(ui, false, win);
                 }
                 return true;
             }
             if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
-                mzt_ext_visit_search(ui, ipc, st, p6_text_input_text(&ui->ext_search_input));
+                const char *q = p6_text_input_text(&ui->ext_search_input);
+                mzt_ext_visit_search(ui, ipc, st, q);
+                if (q[0] == '\0') ui->ext_search_open = false;
                 set_ext_search_focus(ui, false, win);
                 return true;
             }

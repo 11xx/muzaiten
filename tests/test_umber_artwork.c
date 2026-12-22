@@ -511,8 +511,9 @@ static void account_avatar_sync_and_oneshot_probe(void) {
     drain_wire_commands(&syncs, NULL, &saw_active, &saw_other, &all_av_flag);
     CHECK(syncs == 1 && saw_active && !saw_other && all_av_flag);
 
-    /* Opening popover sends ONE sync including av-other, then idle frames emit zero spam. */
-    ui->ext_acct_popover_open = true;
+    /* Opening Extensions Hub Popover sends ONE sync including av-other, then idle frames emit zero spam. */
+    mzt_open_ext_hub_overflow_menu(ui, ipc, 1200.0f, 60.0f, st);
+    CHECK(ui->ctx_menu.open && ui->ctx_menu.is_ext_hub);
     syncs = 0;
     saw_active = false;
     saw_other = false;
@@ -526,7 +527,7 @@ static void account_avatar_sync_and_oneshot_probe(void) {
     mzt_ui_sync_live_ipc(ui, ipc, 303600.0);
     drain_wire_commands(&syncs, NULL, NULL, NULL, NULL);
     CHECK(syncs == 0);
-    ui->ext_acct_popover_open = false;
+    mzt_ctx_menu_close(ui);
 
     mut->extensions = saved_exts;
     mut->extension_count = saved_ext_count;

@@ -231,6 +231,7 @@ typedef struct mzt_ctx_item {
     bool checked;
     bool disabled;
     bool has_submenu;
+    bool is_account_row;
     int submenu_idx;
     int action_id;
     int arg_int;
@@ -243,6 +244,7 @@ typedef struct mzt_ctx_submenu {
     mzt_ctx_item items[MZT_CTX_SUB_MAX_ITEMS];
     mzt_popup_rect rect;
     bool flipped_left;
+    bool is_account_picker;
 } mzt_ctx_submenu;
 
 typedef struct mzt_files_visit {
@@ -480,6 +482,9 @@ typedef struct mzt_ext_mgr_hit {
 typedef struct mzt_ctx_menu {
     bool open;
     bool rs_queue;
+    bool is_ext_hub;
+    bool align_right;
+    bool has_hub_account_card;
     float anchor_x;
     float anchor_y;
     int count;
@@ -492,6 +497,13 @@ typedef struct mzt_ctx_menu {
     float sub_grace_origin_y;
     double sub_grace_until_ms;
     mzt_ctx_submenu submenus[MZT_CTX_MAX_SUBMENUS];
+    char hub_ext_id[96];
+    char hub_conn_id[96];
+    char hub_acct_label[128];
+    char hub_acct_handle[128];
+    char hub_avatar_ref[256];
+    char hub_avatar_sha[96];
+    uint64_t hub_accounts_rev;
     char target_path[512];
     char target_conn_id[128];
     char target_title[192];
@@ -1904,11 +1916,14 @@ struct mzt_ui {
     int ext_cache_ordinal;
     bool ext_cache_repaint;
     p6_text_input ext_search_input;
+    bool ext_search_open;
     float ext_search_anim_t;
     float ext_search_anim_from;
     float ext_search_anim_target;
     double ext_search_anim_start_ms;
     bool ext_search_anim_active;
+    gishur_box ext_search_pill_box;
+    gishur_box ext_search_clear_box;
     gishur_box ext_dest_overflow_btn_box;
     double ext_scroll_y;
     double last_ext_max_scroll;
@@ -2559,6 +2574,11 @@ void mzt_ctx_sub_add_sep(mzt_ui *ui, int sub_idx);
 void mzt_ctx_sub_close(mzt_ui *ui);
 mzt_ctx_submenu *mzt_ctx_active_submenu(mzt_ui *ui, int *out_sub_idx);
 const mzt_ctx_submenu *mzt_ctx_active_submenu_const(const mzt_ui *ui, int *out_sub_idx);
+float mzt_ctx_menu_top_offset(const mzt_ctx_menu *ctx);
+float mzt_ctx_menu_item_height(const mzt_ctx_menu *ctx, const mzt_ctx_item *it);
+float mzt_ctx_sub_top_offset(const mzt_ctx_submenu *sub);
+float mzt_ctx_sub_item_height(const mzt_ctx_submenu *sub, const mzt_ctx_item *it);
+void mzt_ext_hub_sync_accounts_submenu(mzt_ui *ui, const mzt_ipc_state *st);
 void mzt_open_ext_item_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st, int item_idx);
 void mzt_open_ext_hub_overflow_menu(mzt_ui *ui, mzt_ipc *ipc, float mx, float my, const mzt_ipc_state *st);
 void mzt_open_ext_detail_overflow_menu(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st);
