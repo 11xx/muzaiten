@@ -9,7 +9,7 @@
 //
 //   bench_queue_state [tracks=5000] [moves=100]
 
-#include <QApplication>
+#include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QTemporaryDir>
 
@@ -80,7 +80,7 @@ int main(int argc, char **argv)
     qputenv("MUZAITEN_STATE_ROOT", stateRoot.path().toUtf8());
     qputenv("MUZAITEN_DEMO_SILENT_AUDIO", "1");
 
-    QApplication app(argc, argv);
+    QCoreApplication app(argc, argv);
     const int trackCount = positiveArg(argc, argv, 1, 5000);
     const int moves = positiveArg(argc, argv, 2, 100);
 

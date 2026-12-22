@@ -105,7 +105,6 @@ def live_fixture(root, env, file, first, last, playlist_id, directory):
             else:
                 raise AssertionError("Desktop IPC did not become ready")
             verify_spool_scope(root, env)
-            assert command(env, "navigate", "playlists", "--wait")["ready"]
             history_file = directory / "history.mhm"
             imported = command(env, "import", history_file)
             assert imported["listens"] == 2 and not imported["replayed"], imported
@@ -113,7 +112,6 @@ def live_fixture(root, env, file, first, last, playlist_id, directory):
             command(env, "export", "history", listener, history_copy)
             assert [r["listen"] for r in raw_records(history_copy) if "listen" in r] == [
                 r["listen"] for r in raw_records(history_file) if "listen" in r]
-            assert command(env, "navigate", "library", "--wait")["ready"]
             result = command(env, "import", file)
             assert result["playlists"] == 1 and not result["replayed"], result
             assert not list((root / "state" / "portable-transfers").glob("portable-transfer-*"))

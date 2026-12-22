@@ -5,11 +5,7 @@
 #include "playback/PlaybackBackend.h"
 #include "player/PlayerCore.h"
 #include "runtime/QueueSession.h"
-#include "ui/QueuePlaylistDiffDialog.h"
 
-#include <QCheckBox>
-#include <QListWidget>
-#include <QPushButton>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QUuid>
@@ -209,34 +205,6 @@ private slots:
         storedTitles.clear();
         for (const PlaylistItem &item : playlists.items(playlistId)) storedTitles << item.titleSnapshot;
         QCOMPARE(storedTitles.join(QString()), QStringLiteral("ABC"));
-    }
-
-    void diffDialogTogglesDetoursAndCherryPicks()
-    {
-        QueuePlaylistDiffDialog::Inputs inputs;
-        inputs.playlistName = QStringLiteral("Favorites");
-        inputs.baseTracks = {makeTrack("A", "o1"), makeTrack("B", "o2"), makeTrack("C", "o3")};
-        inputs.liveTracks = {makeTrack("A", "o1"), makeTrack("X", "add-1"), makeTrack("C", "o3"), makeTrack("R", "rad-1")};
-        inputs.ephemeralOccurrenceIds = {QStringLiteral("rad-1")};
-
-        QueuePlaylistDiffDialog dialog(inputs);
-        auto *list = dialog.findChild<QListWidget *>();
-        QVERIFY(list != nullptr);
-        QCOMPARE(list->count(), 2); // Removed B, Added X (R excluded by default)
-        QCOMPARE(dialog.selectedHunkIds().size(), 2);
-
-        // Toggle include ephemeral detours -> now 3 items, detour starts unchecked.
-        QCheckBox *ephemeralCheck = nullptr;
-        for (auto *cb : dialog.findChildren<QCheckBox *>()) {
-            if (cb->text().contains(QStringLiteral("detour"))) {
-                ephemeralCheck = cb;
-                break;
-            }
-        }
-        QVERIFY(ephemeralCheck != nullptr);
-        ephemeralCheck->setChecked(true);
-        QCOMPARE(list->count(), 3);
-        QCOMPARE(dialog.selectedHunkIds().size(), 2);
     }
 };
 

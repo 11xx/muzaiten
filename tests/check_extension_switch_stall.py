@@ -141,8 +141,13 @@ class Gateway(BaseHTTPRequestHandler):
 
 
 def ctl(env, *args, timeout=3, optional=False):
-    result = subprocess.run([BUILD / "muzaiten", "--json", *args], env=env,
-                            capture_output=True, text=True, timeout=timeout)
+    try:
+        result = subprocess.run([BUILD / "muzaiten", "--json", *args], env=env,
+                                capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if optional:
+            return {}
+        raise
     if optional and result.returncode:
         return {}
     assert result.returncode == 0, (args, result.returncode, result.stdout, result.stderr)
@@ -175,7 +180,7 @@ def latest_render(env, previous):
 
 @contextmanager
 def desktop(env, trace):
-    with trace.open("w") as output, subprocess.Popen([BUILD / "muzaiten-qt-fixture"], env=env,
+    with trace.open("w") as output, subprocess.Popen([BUILD / "muzaiten-runtime"], env=env,
                                                        stderr=output, stdout=subprocess.DEVNULL) as host:
         try:
             yield host
@@ -199,7 +204,8 @@ def started_sessions(state):
 
 def check_restored(env, trace, saved_elapsed, state, received):
     with desktop(env, trace) as restored:
-        ctl(env, "startup", "--wait", "runtime_ready", timeout=7)
+        until(lambda: ctl(env, "runtime", "status", timeout=5, optional=True).get("startup_complete"),
+              "runtime_ready", 15)
 
         def preroll():
             plays = ctl(env, "playback-timing")["plays"]
@@ -230,7 +236,7 @@ def check_restored(env, trace, saved_elapsed, state, received):
         until(lambda: len(started_sessions(state) - received) == 1, "one provider start after Play")
         until(lambda: ctl(env, "status")["playback"]["elapsed"] > elapsed + .5, "resumed position")
         assert len(ctl(env, "playback-timing")["plays"]) == 1
-        ctl(env, "quit", "--wait")
+        ctl(env, "runtime", "stop", "--wait")
         assert restored.wait(5) == 0
         print(f"Restored at {elapsed}s, paused, one attempt and one provider start after Play.")
 
@@ -274,8 +280,8 @@ def main():
         threading.Thread(target=gateway.serve_forever, daemon=True).start()
         try:
             with desktop(desktop_env, trace) as host:
-                until(lambda: ctl(env, "instance", timeout=2, optional=True).get("startup_complete"),
-                      "desktop startup", 15)
+                until(lambda: ctl(env, "runtime", "status", timeout=5, optional=True).get("startup_complete"),
+                      "runtime startup", 15)
                 ctl(env, "extensions", "enable", EXT)
                 ctl(env, "extensions", "connect", EXT)
                 until(lambda: any(c.get("connected") for e in ctl(env, "extensions", "status", EXT)["extensions"]
@@ -301,7 +307,7 @@ def main():
                     if "--boot-mid" not in sys.argv:
                         assert saved_elapsed < 1, saved_elapsed
                     until(lambda: len(started_sessions(state)) == 1, "original provider start")
-                    ctl(env, "quit", "--wait")
+                    ctl(env, "runtime", "stop", "--wait")
                     assert host.wait(5) == 0
                     with closing(sqlite3.connect(state.parents[1] / "state.sqlite")) as db:
                         record, = db.execute("SELECT value FROM settings WHERE key='playback.state'").fetchone()
@@ -323,7 +329,7 @@ def main():
                 assert second != first
                 # A queued IPC request must be served while the previous gateway read is held.
                 started = time.monotonic()
-                assert ctl(env, "instance", timeout=.7)["pid"] == host.pid
+                assert ctl(env, "runtime", "status", timeout=.7)["pid"] == host.pid
                 assert time.monotonic() - started < .7
                 rows = until(lambda: (r if (r := stages(env, second)).get("first-audio-rendered") else None),
                              "second stream rendering", 4)
@@ -335,9 +341,9 @@ def main():
                 if quitting:
                     until(lambda: "RETIRING" in trace.read_text(), "retirement start")
                     assert "RETIRED" not in trace.read_text()
-                    ctl(env, "quit", "--wait", "--timeout", "15000", timeout=18)
+                    ctl(env, "runtime", "stop", "--wait", "--timeout", "15000", timeout=18)
                     assert host.wait(5) == 0
-                    assert "RETIRED" in trace.read_text(), "desktop exited before retiring pipeline released"
+                    assert "RETIRED" in trace.read_text(), "runtime exited before retiring pipeline released"
                     return
 
                 before = ctl(env, "status")
@@ -363,20 +369,20 @@ def main():
                 local.write_bytes(gateway.media)
                 ctl(env, "play-file", str(local))
                 until(lambda: latest_render(env, replay), "local file rendering", 4)
-                until(lambda: ctl(env, "instance")["pid"] == host.pid, "local source IPC")
+                until(lambda: ctl(env, "runtime", "status")["pid"] == host.pid, "local source IPC")
                 fourth = ctl(env, "play-extension", EXT, "native-http")["correlation"]
                 rows = until(lambda: (r if (r := stages(env, fourth)).get("first-audio-rendered") else None),
                              "extension after local file", 4)
                 assert rows["first-audio-rendered"]["ok"], rows
                 ctl(env, "play-file", str(local))
                 until(lambda: latest_render(env, fourth), "local file after extension", 4)
-                assert ctl(env, "instance")["pid"] == host.pid
+                assert ctl(env, "runtime", "status")["pid"] == host.pid
 
                 retired = until(lambda: stages(env, first).get("previous-source-retired"),
                                 "slow source retirement", 2)
                 assert retired["ms"] > stages(env, second)["backend-open"]["ms"] + 8000
                 gateway.release.set()
-                ctl(env, "quit", "--wait", "--timeout", "15000", timeout=18)
+                ctl(env, "runtime", "stop", "--wait", "--timeout", "15000", timeout=18)
                 assert host.wait(5) == 0
                 print(f"held switch {delay:.1f} ms; IPC, replay, local crossings and open watchdog passed")
         except Exception:

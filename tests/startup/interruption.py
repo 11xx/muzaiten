@@ -66,11 +66,11 @@ def shutdown(app, env, state):
     result_tables = {}
     pending_listen = "listen_01jkcm27p4e2as0b8h6qr5w1ya"
     outcomes = {}
-    for phase in ("metadata_pump_posted", "show_done", "settings_open", "core_writer_open", "history_writer_open"):
+    for phase in ("runtime_ready", "runtime_start", "settings_open", "core_writer_open", "history_writer_open"):
         with closing(sqlite3.connect(state)) as db, db:
             db.execute("INSERT OR REPLACE INTO settings VALUES ('playback.state', ?, 1)",
                        (json.dumps(saved, separators=(",", ":"), sort_keys=True),))
-        if phase == "show_done":
+        if phase == "runtime_start":
             payload = json.dumps(dict(session="interrupted", event_seq=1, kind="started")).encode()
             with closing(sqlite3.connect(outbox)) as db, db:
                 db.execute("""INSERT INTO sessions(extension_id,session,event_seq,payload,ended)
@@ -81,7 +81,7 @@ def shutdown(app, env, state):
                            (state.parents[2].name, pending_listen, "lastfm", 1000, b'{}'))
             result_tables[delivery] = ("scrobble_delivery", "scrobble_meta")
         before, rows, ledgers = settings(state), queue(core), ledger_rows(result_tables)
-        control = phase == "metadata_pump_posted"
+        control = phase == "runtime_ready"
         code, phases = until_phase(app, env, phase, signal.SIGTERM, 0.3 if control else 0)
         after = settings(state)
         changes = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
@@ -93,7 +93,7 @@ def shutdown(app, env, state):
         outcomes[phase] = dict(ok=ok, exit=code, position=playback["positionMs"], changed=changes)
         print(phase, outcomes[phase], flush=True)
     assert all(result["ok"] for result in outcomes.values()), outcomes
-    code, _ = until_phase(app, env, "metadata_pump_posted", signal.SIGTERM, 0.3)
+    code, _ = until_phase(app, env, "runtime_ready", signal.SIGTERM, 0.3)
     with closing(sqlite3.connect(outbox)) as db:
         recovered = db.execute("SELECT payload FROM sessions WHERE session='interrupted' AND ended=1").fetchone()
     with closing(sqlite3.connect(delivery)) as db:

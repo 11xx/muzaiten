@@ -1,4 +1,3 @@
-#include "NavigationFixture.h"
 #include "RuntimeFixture.h"
 #include "app/AppPaths.h"
 #include "app/StorePathChecks.h"
@@ -8,24 +7,14 @@
 #include "extensions/ExtensionLibrary.h"
 #include "extensions/ExtensionSecrets.h"
 #include "extensions/ExtensionTypes.h"
+#include "runtime/LibraryWriter.h"
 #include "scrobble/LastFmScrobbler.h"
 #include "scrobble/ListenHistoryStore.h"
 #include "scrobble/ListenTracker.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
-#include "ui/ScrobbleCredentialsDialog.h"
 
-#include <QAction>
-#include <QApplication>
-#include <QComboBox>
-#include <QDesktopServices>
-#include <QDialog>
 #include <QDir>
 #include <QFileInfo>
-#include <QLabel>
-#include <QLineEdit>
-#include <QMessageBox>
-#include <QPointer>
-#include <QPushButton>
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTest>
@@ -272,7 +261,7 @@ private slots:
 
     void bridgedLastFmStorageAfterDisconnect()
     {
-        NavigationFixture runtime([] { return new RuntimeTest::InertPlayback; });
+        RuntimeFixture runtime([] { return new RuntimeTest::InertPlayback; });
         QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
         auto &core = runtime.core();
         const auto lastFm = ScrobbleDestinationConfig::lastFmId();
@@ -301,60 +290,32 @@ private slots:
         QVERIFY(!after.backend.has_value());
         QCOMPARE(after.result, Result::Missing);
 
-        auto window = runtime.makeWindow();
-        QVERIFY(window);
-        QAction *lastFmAction = nullptr;
-        for (auto *candidate : window->findChildren<QAction *>()) {
-            if (candidate->text() == u"Last.fm API settings…"_s) {
-                lastFmAction = candidate;
-                break;
-            }
-        }
-        QVERIFY(lastFmAction != nullptr);
-
-        bool exercised = false;
-        bool storageEnabled = false;
-        QString buttonText;
-        QTimer timer;
-        timer.setSingleShot(true);
-        QObject::connect(&timer, &QTimer::timeout, window.get(), [&] {
-            QPointer<QDialog> dialog(qobject_cast<QDialog *>(QApplication::activeModalWidget()));
-            if (!dialog) return;
-            const auto close = qScopeGuard([dialog] { if (dialog && dialog->isVisible()) dialog->reject(); });
-            auto *actionButton = dialog->findChild<QPushButton *>(u"lastfm.accountAction"_s);
-            auto *storage = dialog->findChild<QComboBox *>(u"scrobbleStorageChoice"_s);
-            if (!actionButton || !storage) return;
-            if (!QTest::qWaitFor([actionButton] {
-                return actionButton->isEnabled() && actionButton->text() == u"Log in to Last.fm"_s;
-            }, 6000)) return;
-            buttonText = actionButton->text();
-            storageEnabled = storage->isEnabled();
-            exercised = true;
-        });
-        timer.start(0);
-        lastFmAction->trigger();
-        QVERIFY(exercised);
-        QCOMPARE(buttonText, u"Log in to Last.fm"_s);
-        QVERIFY2(storageEnabled, "Last.fm storage selector must be enabled after disconnect on bridged profiles");
-
-        window.reset();
         QVERIFY(runtime.shutdown());
     }
 
     void rolledBackRemoveDestination()
     {
         const auto removeId = u"00000000-0000-4000-8000-000000000001"_s;
-        NavigationFixture runtime([] { return new RuntimeTest::InertPlayback; });
+        RuntimeFixture runtime([] { return new RuntimeTest::InertPlayback; });
         QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
         auto &core = runtime.core();
-        auto *client = runtime.client();
-        auto *writer = runtime.writer();
+        auto *client = &runtime.client();
+        const auto &env = client->environment();
+        const LibraryReader::Paths paths{env.libraryPath, env.playlistPath,
+            env.historyPath, env.featuresPath, env.selectedHistory, env.scrobbleDelivery};
+        LibraryWriter writer(paths);
+        bool writerStopped = false;
+        QObject::connect(&writer, &LibraryWriter::stopped, this, [&] { writerStopped = true; });
+        const auto stopWriter = qScopeGuard([&] {
+            writer.stop();
+            (void)QTest::qWaitFor([&] { return writerStopped; }, 8000);
+        });
         QVERIFY(!core.stores().legacyBridge());
         QVERIFY(core.scrobbleDestinations().find(removeId) != nullptr);
         QVERIFY(client->scrobbleDestinations().find(removeId) != nullptr);
 
         QSignalSpy removals(client, &CoreClient::scrobbleRemovalChanged);
-        client->removeScrobbleDestination(removeId, *writer);
+        client->removeScrobbleDestination(removeId, writer);
         QTRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(removals, [&](const QList<QVariant> &entry) {
             return entry.value(0).toString() == removeId
                 && entry.value(1).value<ScrobbleRemovalStatus>().stage == ScrobbleRemovalStatus::Stage::Removed;
@@ -366,7 +327,7 @@ private slots:
 
         // Repeated removal of an already-absent ID must resolve cleanly instead of stalling at Removing.
         removals.clear();
-        client->removeScrobbleDestination(removeId, *writer);
+        client->removeScrobbleDestination(removeId, writer);
         QTRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(removals, [&](const QList<QVariant> &entry) {
             return entry.value(0).toString() == removeId
                 && entry.value(1).value<ScrobbleRemovalStatus>().stage == ScrobbleRemovalStatus::Stage::Removed;
@@ -379,7 +340,7 @@ private slots:
     {
         const auto endpoint = qEnvironmentVariable("MUZAITEN_BRIDGE_LASTFM_ENDPOINT");
         QVERIFY(!endpoint.isEmpty());
-        NavigationFixture runtime([] { return new RuntimeTest::InertPlayback; });
+        RuntimeFixture runtime([] { return new RuntimeTest::InertPlayback; });
         QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
         auto &core = runtime.core();
         QVERIFY(core.stores().legacyBridge());
@@ -403,151 +364,58 @@ private slots:
 
         // Frontend environment and CoreClient must only expose retained Last.fm
         // application settings, never retained user session keys or user tokens.
-        QCOMPARE(runtime.client()->scrobbleApplicationSetting(u"lastfm.apiKey"_s), u"source-explicit-lastfm-key"_s);
-        QCOMPARE(runtime.client()->scrobbleApplicationSetting(u"lastfm.sharedSecret"_s), u"source-explicit-lastfm-secret"_s);
-        QVERIFY(runtime.client()->scrobbleApplicationSetting(u"lastfm.sessionKey"_s).isEmpty());
-        QVERIFY(runtime.client()->scrobbleApplicationSetting(u"listenbrainz.token"_s).isEmpty());
-        QVERIFY(runtime.client()->scrobbleApplicationSetting(ScrobbleDestinationConfig::tokenSettingKey(target)).isEmpty());
-        QCOMPARE(runtime.client()->lastFmApplicationFallback(u"lastfm.apiKey"_s),
+        QCOMPARE(runtime.client().scrobbleApplicationSetting(u"lastfm.apiKey"_s), u"source-explicit-lastfm-key"_s);
+        QCOMPARE(runtime.client().scrobbleApplicationSetting(u"lastfm.sharedSecret"_s), u"source-explicit-lastfm-secret"_s);
+        QVERIFY(runtime.client().scrobbleApplicationSetting(u"lastfm.sessionKey"_s).isEmpty());
+        QVERIFY(runtime.client().scrobbleApplicationSetting(u"listenbrainz.token"_s).isEmpty());
+        QVERIFY(runtime.client().scrobbleApplicationSetting(ScrobbleDestinationConfig::tokenSettingKey(target)).isEmpty());
+        QCOMPARE(runtime.client().lastFmApplicationFallback(u"lastfm.apiKey"_s),
                  CoreClient::LastFmApplicationFallback::RetainedProfile);
-        QCOMPARE(runtime.client()->lastFmApplicationFallback(u"lastfm.sharedSecret"_s),
+        QCOMPARE(runtime.client().lastFmApplicationFallback(u"lastfm.sharedSecret"_s),
                  CoreClient::LastFmApplicationFallback::RetainedProfile);
 
-        auto window = runtime.makeWindow();
-        QVERIFY(window);
-        QAction *lastFmAction = nullptr;
-        for (auto *candidate : window->findChildren<QAction *>()) {
-            if (candidate->text() == u"Last.fm API settings…"_s) {
-                lastFmAction = candidate;
-                break;
-            }
-        }
-        QVERIFY(lastFmAction != nullptr);
-
-        QDesktopServices::setUrlHandler(u"https"_s, this, "ignoreBrowserUrl");
-        const auto unsetHandler = qScopeGuard([] { QDesktopServices::unsetUrlHandler(u"https"_s); });
-        QSignalSpy authUrlReady(runtime.client(), &CoreClient::lastFmAuthenticationUrlReady);
-
-        bool clickedLogin = false;
-        QString keyPlaceholder;
-        QString secretPlaceholder;
-        QTimer timer;
-        timer.setSingleShot(true);
-        QObject::connect(&timer, &QTimer::timeout, window.get(), [&] {
-            QPointer<QDialog> dialog(qobject_cast<QDialog *>(QApplication::activeModalWidget()));
-            if (!dialog) return;
-            const auto close = qScopeGuard([dialog] { if (dialog && dialog->isVisible()) dialog->reject(); });
-            auto *actionButton = dialog->findChild<QPushButton *>(u"lastfm.accountAction"_s);
-            auto *storage = dialog->findChild<QComboBox *>(u"scrobbleStorageChoice"_s);
-            auto *apiKey = dialog->findChild<QLineEdit *>(u"lastfm.apiKey"_s);
-            auto *sharedSecret = dialog->findChild<QLineEdit *>(u"lastfm.sharedSecret"_s);
-            if (!actionButton || !storage || !apiKey || !sharedSecret) return;
-            keyPlaceholder = apiKey->placeholderText();
-            secretPlaceholder = sharedSecret->placeholderText();
-            if (!QTest::qWaitFor([actionButton] {
-                return actionButton->isEnabled() && actionButton->text() == u"Log in to Last.fm"_s;
-            }, 6000)) return;
-            storage->setCurrentIndex(storage->findData(static_cast<int>(Backend::SessionMemory)));
-            actionButton->click();
-            clickedLogin = QTest::qWaitFor([&authUrlReady] { return !authUrlReady.isEmpty(); }, 6000);
+        QSignalSpy authUrlReady(&runtime.client(), &CoreClient::lastFmAuthenticationUrlReady);
+        runtime.client().post([](AppCore &app) {
+            app.startLastFmAuthentication(Backend::SessionMemory);
         });
-        timer.start(0);
-        lastFmAction->trigger();
-        QVERIFY(clickedLogin);
-        QCOMPARE(keyPlaceholder, u"Using retained profile setting (leave blank)"_s);
-        QCOMPARE(secretPlaceholder, u"Using retained profile setting (leave blank)"_s);
-        QVERIFY(!keyPlaceholder.contains(QChar(0x2014)));
-        QVERIFY(!secretPlaceholder.contains(QChar(0x2014)));
-        QVERIFY(!authUrlReady.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(!authUrlReady.isEmpty(), 6000);
         QVERIFY(authUrlReady.first().first().toUrl().toString().contains(u"api_key=source-explicit-lastfm-key"_s));
 
-        window.reset();
         QVERIFY(runtime.shutdown());
     }
 
     void adoptedLastFmCredentialsDialogBeforeAndAfterDisconnect()
     {
-        NavigationFixture runtime([] { return new RuntimeTest::InertPlayback; });
+        RuntimeFixture runtime([] { return new RuntimeTest::InertPlayback; });
         QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
         auto &core = runtime.core();
         QVERIFY(core.stores().legacyBridge());
 
-        auto window = runtime.makeWindow();
-        QVERIFY(window);
-        const auto destinations = runtime.client()->scrobbleDestinations();
-        const auto *lastFm = destinations.find(ScrobbleDestinationConfig::lastFmId());
-        QVERIFY(lastFm != nullptr);
+        const auto lastFm = ScrobbleDestinationConfig::lastFmId();
+        const auto statusOf = [&core, &lastFm]() {
+            const auto observed = std::make_shared<std::optional<ScrobbleSessions::Status>>();
+            core.scrobbleCredentialStatus(lastFm, [observed](auto status) { *observed = status; });
+            if (!QTest::qWaitFor([observed] { return observed->has_value(); }, 6000))
+                return ScrobbleSessions::Status{};
+            return **observed;
+        };
 
-        bool beforeVerified = false;
-        bool afterVerified = false;
-        QString promptText;
+        const auto before = statusOf();
+        QVERIFY(before.legacy);
+        QVERIFY(before.legacyActive);
 
-        QTimer timer;
-        timer.setSingleShot(true);
-        QObject::connect(&timer, &QTimer::timeout, window.get(), [&] {
-            QPointer<QDialog> dialog(qobject_cast<QDialog *>(QApplication::activeModalWidget()));
-            if (!dialog) return;
-            const auto close = qScopeGuard([dialog] { if (dialog && dialog->isVisible()) dialog->reject(); });
-            auto *legacy = dialog->findChild<QLabel *>(u"scrobbleLegacyStatus"_s);
-            auto *disconnectBtn = dialog->findChild<QPushButton *>(u"scrobbleDisconnect"_s);
-            auto *result = dialog->findChild<QLabel *>(u"scrobbleCredentialResult"_s);
-            if (!legacy || !disconnectBtn || !result) return;
-            if (!QTest::qWaitFor([legacy, disconnectBtn] {
-                return legacy->text().contains(u"legacy settings copy is present"_s) && disconnectBtn->isEnabled();
-            }, 6000)) return;
-            beforeVerified = true;
+        const auto disconnected = std::make_shared<std::optional<Result>>();
+        core.disconnectScrobbleCredential(lastFm, [disconnected](Result r) { *disconnected = r; });
+        QTRY_VERIFY(disconnected->has_value());
+        QCOMPARE(**disconnected, Result::Ok);
 
-            // Clicking Disconnect must accurately state that the retained legacy copy is kept.
-            QTimer confirmTimer;
-            confirmTimer.setSingleShot(true);
-            QObject::connect(&confirmTimer, &QTimer::timeout, dialog.data(), [&] {
-                auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
-                if (!box) return;
-                promptText = box->text();
-                if (auto *yes = box->button(QMessageBox::Yes)) yes->click();
-            });
-            confirmTimer.start(0);
-            disconnectBtn->click();
+        const auto after = statusOf();
+        QVERIFY(after.legacy);
+        QVERIFY(!after.legacyActive);
+        QCOMPARE(after.result, Result::Missing);
 
-            afterVerified = QTest::qWaitFor([legacy, disconnectBtn, result] {
-                return result->text() == u"Disconnected."_s
-                    && legacy->text().contains(u"retained and inactive"_s)
-                    && !disconnectBtn->isEnabled();
-            }, 6000);
-        });
-        timer.start(0);
-        showScrobbleCredentials(*runtime.client(), window.get(), *lastFm);
-        QVERIFY(beforeVerified);
-        QVERIFY(afterVerified);
-        QVERIFY2(promptText.contains(u"original settings copy and pending listens are kept"_s), qPrintable(promptText));
-        QVERIFY2(!promptText.contains(u"Remove the active credential and any legacy settings copy"_s), qPrintable(promptText));
-        QVERIFY2(!promptText.contains(QChar(0x2014)), qPrintable(promptText));
-
-        // Reopening the Credentials dialog after disconnect must keep Disconnect disabled.
-        bool reopenedDisabled = false;
-        QTimer reopenTimer;
-        reopenTimer.setSingleShot(true);
-        QObject::connect(&reopenTimer, &QTimer::timeout, window.get(), [&] {
-            QPointer<QDialog> dialog(qobject_cast<QDialog *>(QApplication::activeModalWidget()));
-            if (!dialog) return;
-            const auto close = qScopeGuard([dialog] { if (dialog && dialog->isVisible()) dialog->reject(); });
-            auto *legacy = dialog->findChild<QLabel *>(u"scrobbleLegacyStatus"_s);
-            auto *disconnectBtn = dialog->findChild<QPushButton *>(u"scrobbleDisconnect"_s);
-            if (!legacy || !disconnectBtn) return;
-            reopenedDisabled = QTest::qWaitFor([legacy, disconnectBtn] {
-                return legacy->text().contains(u"retained and inactive"_s) && !disconnectBtn->isEnabled();
-            }, 6000);
-        });
-        reopenTimer.start(0);
-        showScrobbleCredentials(*runtime.client(), window.get(), *lastFm);
-        QVERIFY(reopenedDisabled);
-
-        window.reset();
         QVERIFY(runtime.shutdown());
     }
-
-public slots:
-    void ignoreBrowserUrl(const QUrl &) {}
 };
 
 QTEST_MAIN(LegacyDeliveryAuthority)

@@ -17,7 +17,9 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import legacy_fixture
 
-CTL, APP, CONTRACT = (Path(sys.argv.pop(1)).resolve() for _ in range(3))
+CTL = Path(sys.argv.pop(1)).resolve()
+APP = Path(os.path.abspath(sys.argv.pop(1)))
+CONTRACT = Path(sys.argv.pop(1)).resolve()
 
 
 def connect(path):
@@ -111,9 +113,7 @@ os._exit(0)
         self.assertEqual(partial["stores"], dict(library=20, playlists=4, history=8, state=1))
         self.assertEqual(partial["rows"]["library"]["mpd_published_tracks"], 1)
         self.assertEqual(partial["rows"]["library"]["mpd_unpublished_tracks"], 1)
-        image_dir = self.root.parent / "images"
-        startup = self.run_cmd([APP, "--demo-screens", image_dir, "--demo-size", "640x480",
-                                "--demo-file-explorer-system-path", self.root])
+        startup = self.run_cmd([APP, "--startup-probe"])
         self.assertEqual(startup.returncode, 0, startup.stderr)
         with connect(self.playlists) as db, db:
             db.execute("UPDATE playlist_items SET status='missing', scan_missing=1 WHERE ordinal=0")

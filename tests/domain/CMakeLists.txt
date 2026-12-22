@@ -48,7 +48,7 @@ add_executable(test_domain_source_index source_index_caller.cpp)
 set_target_properties(test_domain_source_index PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_executable(test_domain_source_index)
 target_include_directories(test_domain_source_index PRIVATE ..)
-target_link_libraries(test_domain_source_index PRIVATE testlib::app Qt6::Test ${MUZAITEN_SQLITE_TARGET} PkgConfig::TAGLIB)
+target_link_libraries(test_domain_source_index PRIVATE testlib::runtime testlib::domain Qt6::Test PNG::PNG ${MUZAITEN_SQLITE_TARGET} PkgConfig::TAGLIB)
 add_test(NAME test_domain_source_index COMMAND test_domain_source_index)
 add_test(NAME test_domain_core_scanner COMMAND test_domain_source_index --core-scan)
 add_test(NAME test_domain_rating_intents COMMAND test_domain_source_index --rating-intents)
@@ -107,7 +107,7 @@ target_link_libraries(test_domain_checkpoint_caller PRIVATE testlib::domain PkgC
 add_test(NAME test_domain_checkpoint
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_checkpoint.py"
         "$<TARGET_FILE:test_domain_checkpoint_caller>" "$<TARGET_FILE:test_domain_core_caller>"
-        "$<TARGET_FILE:muzaiten>" "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:muzaiten-qt-fixture>")
+        "$<TARGET_FILE:muzaiten>" "$<TARGET_FILE:mdm-conform>" "${MUZAITEN_RUNTIME_SYMLINK}")
 set_tests_properties(test_domain_checkpoint PROPERTIES TIMEOUT 600)
 
 add_executable(test_domain_survivor_caller survivor_caller.cpp)
@@ -120,7 +120,7 @@ add_test(NAME test_domain_survivor
 
 add_test(NAME test_domain_portable
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_portable.py"
-        "$<TARGET_FILE:muzaiten>" "$<TARGET_FILE:muzaiten-qt-fixture>"
+        "$<TARGET_FILE:muzaiten>" "${MUZAITEN_RUNTIME_SYMLINK}"
         "$<TARGET_FILE:test_domain_paired_caller>" "$<TARGET_FILE:test_domain_core_caller>"
         "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:test_musicdata_codec>"
         "${CMAKE_CURRENT_SOURCE_DIR}/../musicdata/contract.tar.gz")
@@ -135,7 +135,7 @@ set_tests_properties(test_domain_portable_scopes PROPERTIES TIMEOUT 120)
 add_test(NAME test_domain_checkpoint_genre_settings
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_genre_settings.py"
         "$<TARGET_FILE:test_domain_checkpoint_caller>" "$<TARGET_FILE:test_domain_core_caller>"
-        "$<TARGET_FILE:muzaiten>" "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:muzaiten-qt-fixture>")
+        "$<TARGET_FILE:muzaiten>" "$<TARGET_FILE:mdm-conform>" "${MUZAITEN_RUNTIME_SYMLINK}")
 set_tests_properties(test_domain_checkpoint_genre_settings PROPERTIES TIMEOUT 40)
 
 add_test(NAME test_selected_analysis_retention

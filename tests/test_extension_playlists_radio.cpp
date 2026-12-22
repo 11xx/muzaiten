@@ -2,7 +2,6 @@
 #include "db/SettingsStore.h"
 #include "extensions/ExtensionCatalogueWire.h"
 #include "extensions/ExtensionHost.h"
-#include "ui/QueueScreen.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -11,7 +10,6 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QPushButton>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
@@ -200,35 +198,6 @@ private slots:
         QVERIFY(tuneRes->ok());
         QCOMPARE(tuneRes->value->tracks.first().title, QStringLiteral("Tuned discover 1"));
         QVERIFY(tuneRes->value->chips.at(2).active);
-
-        // 4. Verify QueueScreen inline radio tuner chip bar renders & emits chip click
-        QueueScreen screen;
-        screen.setExtensionRadioState(true, tuneRes->value->title, tuneRes->value->chips, true);
-        auto *bar = screen.findChild<QWidget *>(QStringLiteral("QueueExtensionRadioBar"));
-        QVERIFY(bar != nullptr);
-        QVERIFY(!bar->isHidden());
-
-        QSignalSpy chipSpy(&screen, &QueueScreen::extensionRadioChipSelected);
-        QPushButton *familiarBtn = nullptr;
-        for (auto *btn : bar->findChildren<QPushButton *>()) {
-            if (btn->property("radioChipId").toString() == QStringLiteral("familiar")) {
-                familiarBtn = btn;
-                break;
-            }
-        }
-        QVERIFY(familiarBtn != nullptr);
-        familiarBtn->click();
-        QCOMPARE(chipSpy.count(), 1);
-        QCOMPARE(chipSpy.first().first().toString(), QStringLiteral("familiar"));
-
-        // 5. Verify QueueScreen bottom Load More footer button emits loadMoreRequested
-        screen.setLoadMoreState(true, false);
-        QSignalSpy loadMoreSpy(&screen, &QueueScreen::loadMoreRequested);
-        auto *loadBtn = screen.findChild<QPushButton *>(QStringLiteral("QueueLoadMoreButton"));
-        QVERIFY(loadBtn != nullptr);
-        QVERIFY(!loadBtn->isHidden());
-        loadBtn->click();
-        QCOMPARE(loadMoreSpy.count(), 1);
     }
 
     void catalogueWireDecodesReleaseDateTrackNumberLikeStatusAndDynamicDetail()

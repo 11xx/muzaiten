@@ -20,7 +20,7 @@ import time
 caller, core, ctl, codec = map(Path, sys.argv[1:5])
 extra_args = sys.argv[5:]
 landing = "--landing" in extra_args
-app_bin = next((Path(arg) for arg in extra_args if arg != "--landing"), ctl.with_name("muzaiten-qt-fixture"))
+app_bin = next((Path(os.path.abspath(arg)) for arg in extra_args if arg != "--landing"), ctl.with_name("muzaiten-runtime"))
 RECORDING = "recording_00000000000000000000000001"
 PORTABLE_LISTENER = "listener_00000000000000000000000001"
 
@@ -3137,7 +3137,7 @@ def non_legacy_selection_and_portable_listener(root):
         chk = subprocess.run([str(app_bin), "--check-storage"], env=fw_stage_env, capture_output=True, timeout=35)
         assert chk.returncode == 2, (sel_label, chk)
         assert b"unpublished fresh restore stage" in (chk.stdout + chk.stderr), (sel_label, chk)
-        demo = subprocess.run([str(app_bin), "--demo-screens", str(root / f"blocked-fw-demo-{sel_label}")],
+        demo = subprocess.run([str(app_bin), "--startup-probe"],
                               env=fw_stage_env, capture_output=True, timeout=35)
         assert demo.returncode == 2, (sel_label, demo)
         assert b"unpublished fresh restore stage" in (demo.stdout + demo.stderr), (sel_label, demo)

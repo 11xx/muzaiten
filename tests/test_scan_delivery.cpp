@@ -9,10 +9,8 @@
 #include "runtime/ScanService.h"
 #include "scanner/ScanPipeline.h"
 #include "app/AppCore.h"
-#include "ui/MainWindow.h"
-#include "ui/ScanController.h"
 #undef private
-#include "NavigationFixture.h"
+#include "RuntimeFixture.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
@@ -21,12 +19,10 @@
 #include "scanner/ScanPipeline.h"
 #include "scanner/ScanDelivery.h"
 
-#include <QApplication>
 #include <QDataStream>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QMessageBox>
 #include <QRegularExpression>
 #include <QSemaphore>
 #include <QScopeGuard>
@@ -34,7 +30,6 @@
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
-#include <QStatusBar>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QThread>
@@ -70,20 +65,20 @@ private:
     QStringList writeAlbum(const QString &root, int count);
     QStringList writeFiles(const QString &directory, int count);
     int countTracks(const QString &where) const;
-    void startWindow(bool holdFill);
+    void startObserver(bool holdFill);
     QSqlDatabase libraryConnection() const;
     Track knownTrack(const QString &path, qint64 size) const;
     void submitScan(const QString &root);
     void submitRoots(const QVector<ScanRoot> &roots);
 
     std::unique_ptr<QTemporaryDir> m_state;
-    std::unique_ptr<NavigationFixture> m_runtime;
+    std::unique_ptr<RuntimeFixture> m_runtime;
     AppCore *m_core = nullptr;
     ScanService *m_service = nullptr;
-    std::unique_ptr<MainWindow> m_window;
-    QStringList m_messages;
-    QStringList m_dialogs;
-    QTimer m_dismiss;
+    QVector<ScanOutcome> m_outcomes;
+    QStringList m_notices;
+    QMetaObject::Connection m_finishedConn;
+    QMetaObject::Connection m_noticeConn;
     QHash<QByteArray, std::optional<QByteArray>> m_previous;
 };
 
@@ -102,9 +97,9 @@ void ScanDeliveryTest::init()
         environment("MUZAITEN_" + kind + "_DIR", QDir(root).filePath(QString::fromLatin1(kind.toLower())).toUtf8());
     environment("MUZAITEN_EXTENSIONS_PATH", {});
     environment("MUZAITEN_DEMO_SILENT_AUDIO", "1");
-    m_messages.clear();
-    m_dialogs.clear();
-    m_runtime = std::make_unique<NavigationFixture>([] { return new RuntimeTest::InertPlayback; });
+    m_outcomes.clear();
+    m_notices.clear();
+    m_runtime = std::make_unique<RuntimeFixture>([] { return new RuntimeTest::InertPlayback; });
     QVERIFY2(m_runtime->start(), qPrintable(m_runtime->startupError()));
     m_core = &m_runtime->core();
     m_service = m_core->scanService();
@@ -112,9 +107,8 @@ void ScanDeliveryTest::init()
 
 void ScanDeliveryTest::cleanup()
 {
-    m_dismiss.stop();
-    m_dismiss.disconnect();
-    m_window.reset();
+    QObject::disconnect(m_finishedConn);
+    QObject::disconnect(m_noticeConn);
     m_runtime.reset();
     m_core = nullptr;
     m_service = nullptr;
@@ -167,31 +161,33 @@ int ScanDeliveryTest::countTracks(const QString &where) const
     return query.value(0).toInt();
 }
 
-void ScanDeliveryTest::startWindow(bool holdFill)
+void ScanDeliveryTest::startObserver(bool holdFill)
 {
-    m_window = m_runtime->makeWindow();
-    m_runtime->client()->post([holdFill](AppCore &core) { core.scanService()->setLocalSource(!holdFill); });
-    connect(m_window->statusBar(), &QStatusBar::messageChanged, m_window.get(), [this](const QString &message) {
-        if (!message.isEmpty()) m_messages.append(message);
+    m_outcomes.clear();
+    m_notices.clear();
+    QObject::disconnect(m_finishedConn);
+    QObject::disconnect(m_noticeConn);
+    m_finishedConn = connect(&m_runtime->client(), &CoreClient::scanFinished, this, [this](const ScanOutcome &outcome) {
+        m_outcomes.append(outcome);
     });
-    connect(&m_dismiss, &QTimer::timeout, this, [this] {
-        if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
-            m_dialogs.append(box->text());
-            box->reject();
-        }
+    m_noticeConn = connect(&m_runtime->host(), &RuntimeHost::notice, this, [this](const QString &message, int) {
+        if (!message.isEmpty()) m_notices.append(message);
     });
-    m_dismiss.start(10);
+    m_runtime->client().post([holdFill](AppCore &core) {
+        core.scanService()->setLocalSource(!holdFill);
+        if (!holdFill) core.scanService()->pumpMetadataFill();
+    });
     QVERIFY(m_runtime->drain());
 }
 
 void ScanDeliveryTest::submitScan(const QString &root)
 {
-    m_window->startScan(root);
+    m_runtime->client().post([root](AppCore &core) { core.scanService()->startScan(root); });
     QVERIFY(m_runtime->drain());
 }
 void ScanDeliveryTest::submitRoots(const QVector<ScanRoot> &roots)
 {
-    m_window->scanSourceRoots(roots);
+    m_runtime->client().post([roots](AppCore &core) { core.scanService()->scanSourceRoots(roots); });
     QVERIFY(m_runtime->drain());
 }
 
@@ -220,7 +216,7 @@ void ScanDeliveryTest::scanKeepsTheRuntimeSelection()
     const auto paths = writeAlbum(music, 1);
     QCOMPARE(paths.size(), 1);
     QSignalSpy finished(m_service, &ScanService::finished);
-    m_runtime->client()->post([music](AppCore &core) { core.scanService()->startScan(music); });
+    m_runtime->client().post([music](AppCore &core) { core.scanService()->startScan(music); });
     QTRY_VERIFY_WITH_TIMEOUT(!finished.isEmpty() && !m_service->running(), 10000);
     const auto outcome = finished.first().first().value<ScanOutcome>();
     QVERIFY2(outcome.error.isEmpty(), qPrintable(outcome.error));
@@ -276,7 +272,7 @@ void ScanDeliveryTest::tagBatchFailureStopsScanOnce()
     scanRoot.name = QStringLiteral("Music");
     scanRoot.path = root;
     QVERIFY(database->saveScanRoot(scanRoot));
-    startWindow(true);
+    startObserver(true);
 
     // In the file, so the ingestion service's connection meets it too.
     QSqlQuery fault(libraryConnection());
@@ -289,12 +285,9 @@ void ScanDeliveryTest::tagBatchFailureStopsScanOnce()
     QTRY_VERIFY_WITH_TIMEOUT(m_service->m_scanThread == nullptr, 20000);
     QVERIFY(m_runtime->drain());
 
-    QVERIFY2(m_dialogs.isEmpty(), qPrintable(m_dialogs.join(QLatin1Char('\n'))));
-    const QStringList failures = m_messages.filter(QStringLiteral("Scan failed:"));
-    QCOMPARE(failures.size(), 1);
-    QVERIFY(failures.first().contains(QStringLiteral("injected tag batch failure")));
-    QVERIFY2(m_messages.filter(QStringLiteral("complete")).isEmpty(), qPrintable(m_messages.join(QLatin1Char('\n'))));
-    QCOMPARE(database->scanRoots().value(0).lastError, failures.first());
+    QCOMPARE(m_outcomes.size(), 1);
+    QVERIFY(m_outcomes.first().error.contains(QStringLiteral("injected tag batch failure")));
+    QVERIFY(database->scanRoots().value(0).lastError.contains(QStringLiteral("injected tag batch failure")));
     QVERIFY(!database->trackForPath(absent).missing);
     QSqlQuery count(libraryConnection());
     QVERIFY(count.exec(QStringLiteral("SELECT COUNT(*) FROM tracks WHERE file_size = -1")) && count.next());
@@ -333,17 +326,16 @@ void ScanDeliveryTest::fillFailureStopsFillOnce()
     queued.id = 7;
     queued.path = root;
     m_service->m_pendingRoots = {queued};
-    startWindow(false);
+    startObserver(false);
     QTRY_VERIFY_WITH_TIMEOUT(fills == 1 && m_service->m_fillThread == nullptr, 20000);
     QVERIFY(m_runtime->drain());
-    m_runtime->client()->post([](AppCore &core) { core.scanService()->pumpMetadataFill(); });
+    m_runtime->client().post([](AppCore &core) { core.scanService()->pumpMetadataFill(); });
     QVERIFY(m_runtime->drain());
     QCOMPARE(fills, 1);
     QVERIFY(m_service->m_fillThread == nullptr);
-    QVERIFY2(m_dialogs.isEmpty(), qPrintable(m_dialogs.join(QLatin1Char('\n'))));
-    const QStringList failures = m_messages.filter(QStringLiteral("Metadata fill stopped:"));
-    QCOMPARE(failures.size(), 1);
-    QVERIFY(failures.first().contains(QStringLiteral("injected fill failure")));
+    QCOMPARE(m_outcomes.size(), 1);
+    QVERIFY(m_outcomes.first().background);
+    QVERIFY(m_outcomes.first().error.contains(QStringLiteral("injected fill failure")));
     QCOMPARE(database->enumeratedOnlyCount(), 300);
     QVERIFY(!m_service->m_session);
     QCOMPARE(m_service->m_pendingRoots.size(), 1);
@@ -367,16 +359,17 @@ void ScanDeliveryTest::fingerprintsAreReadOffTheWindowConnection()
         QVERIFY2(database->upsertTrack(knownTrack(path, QFileInfo(path).size())), qPrintable(database->lastError()));
     }
     QVERIFY(database->commitTransaction());
-    startWindow(true);
+    startObserver(true);
     const QString fixtureError = FingerprintCursorFixture::install(libraryConnection());
     QVERIFY2(fixtureError.isEmpty(), qPrintable(fixtureError));
 
     submitScan(root);
     QTRY_VERIFY_WITH_TIMEOUT(m_service->m_scanThread == nullptr, 20000);
     QVERIFY(m_runtime->drain());
-    QVERIFY2(m_messages.filter(QStringLiteral("Scan aborted")).isEmpty(), qPrintable(m_messages.join(QLatin1Char('\n'))));
-    QVERIFY2(m_messages.contains(QStringLiteral("Scan complete: 50 files (0 changed, 50 unchanged)")),
-             qPrintable(m_messages.join(QLatin1Char('\n'))));
+    QCOMPARE(m_outcomes.size(), 1);
+    QVERIFY2(m_outcomes.first().error.isEmpty(), qPrintable(m_outcomes.first().error));
+    QCOMPARE(m_outcomes.first().indexed, 0);
+    QCOMPARE(m_outcomes.first().skipped, 50);
 }
 
 // Regression guard: a scan canceled while its fingerprints load enumerates and
@@ -385,7 +378,7 @@ void ScanDeliveryTest::cancelDuringFingerprintReadStartsNothing()
 {
     const QString root = m_state->filePath(QStringLiteral("Music"));
     QCOMPARE(writeAlbum(root, 50).size(), 50);
-    startWindow(true);
+    startObserver(true);
     auto gate = std::make_shared<QSemaphore>();
     auto entered = std::make_shared<std::atomic_bool>(false);
     const auto release = qScopeGuard([gate] { gate->release(); });
@@ -400,18 +393,21 @@ void ScanDeliveryTest::cancelDuringFingerprintReadStartsNothing()
             return load();
         };
     }, Qt::DirectConnection);
-    m_window->startScan(root);
-    m_window->cancelScan();
-    m_window->startScan(root);
+    m_runtime->client().post([root](AppCore &core) {
+        core.scanService()->startScan(root);
+        core.scanService()->cancel();
+        core.scanService()->startScan(root);
+    });
     QVERIFY(m_runtime->drain());
     QTRY_VERIFY(entered->load());
     disconnect(admission);
-    QTRY_VERIFY(m_messages.contains(QStringLiteral("A scan is already running")));
+    QTRY_VERIFY(m_notices.contains(QStringLiteral("A scan is already running")));
     gate->release();
     QTRY_VERIFY_WITH_TIMEOUT(m_service->m_scanThread == nullptr, 20000);
     QVERIFY(m_runtime->drain());
     QCOMPARE(m_core->database()->enumeratedOnlyCount(), 0);
-    QVERIFY(!m_messages.filter(QStringLiteral("Scan canceled")).isEmpty());
+    QCOMPARE(m_outcomes.size(), 1);
+    QVERIFY(m_outcomes.first().canceled);
 
     submitScan(root);
     QTRY_VERIFY_WITH_TIMEOUT(m_service->m_scanThread == nullptr, 20000);
@@ -440,7 +436,7 @@ void ScanDeliveryTest::scanWritesNeverRunOnTheWindowConnection()
     scanRoot.name = QStringLiteral("Music");
     scanRoot.path = root;
     QVERIFY(database->saveScanRoot(scanRoot));
-    startWindow(false);
+    startObserver(false);
 
     QSqlQuery guard(libraryConnection());
     for (const QString &statement : {QStringLiteral("INSERT ON main.tracks"), QStringLiteral("UPDATE ON main.tracks"),
@@ -452,15 +448,17 @@ void ScanDeliveryTest::scanWritesNeverRunOnTheWindowConnection()
 
     submitRoots(database->enabledScanRoots());
     QVERIFY(m_service->m_scanRun > 0);
-    QTRY_VERIFY_WITH_TIMEOUT(m_messages.contains(QStringLiteral("Library metadata complete"))
-                                 || !m_messages.filter(QStringLiteral("failed")).isEmpty()
-                                 || !m_messages.filter(QStringLiteral("stopped")).isEmpty(), 60000);
+    QTRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(m_outcomes, [](const ScanOutcome &o) {
+        return o.drained || !o.error.isEmpty();
+    }), 60000);
     QTRY_VERIFY_WITH_TIMEOUT(m_service->m_scanThread == nullptr && m_service->m_fillThread == nullptr, 20000);
     QVERIFY(m_runtime->drain());
 
-    QVERIFY2(m_messages.filter(QStringLiteral("Scan failed")).isEmpty(), qPrintable(m_messages.join(QLatin1Char('\n'))));
-    QVERIFY2(m_messages.filter(QStringLiteral("Metadata fill stopped")).isEmpty(), qPrintable(m_messages.join(QLatin1Char('\n'))));
-    QVERIFY(m_messages.contains(QStringLiteral("Source scans complete")));
+    for (const auto &outcome : m_outcomes) {
+        QVERIFY2(outcome.error.isEmpty(), qPrintable(outcome.error));
+    }
+    QVERIFY(std::ranges::any_of(m_outcomes, [](const ScanOutcome &o) { return !o.background && o.error.isEmpty(); }));
+    QVERIFY(std::ranges::any_of(m_outcomes, [](const ScanOutcome &o) { return o.background && o.drained; }));
     QCOMPARE(database->enumeratedOnlyCount(), 0);
     QCOMPARE(countTracks(QStringLiteral("metadata_scanned = 1 AND missing = 0")), 603);
     QCOMPARE(countTracks(QStringLiteral("file_size = -1")), 0);
@@ -485,7 +483,7 @@ void ScanDeliveryTest::windowWriteDuringScanIsKeptAndScanCompletes()
     QVERIFY(database->beginTransaction());
     for (const QString &path : known) QVERIFY(database->upsertTrack(knownTrack(path, -1)));
     QVERIFY(database->commitTransaction());
-    startWindow(true);
+    startObserver(true);
 
     QObject observations;
     auto placeholdersSubmitted = std::make_shared<std::atomic_bool>(false);
@@ -508,7 +506,7 @@ void ScanDeliveryTest::windowWriteDuringScanIsKeptAndScanCompletes()
     bool heldForTags = false;
     bool committedForTags = false;
     QStringList lockErrors;
-    connect(m_runtime->client(), &CoreClient::scanProgress, &observations, [&](const ScanProgress &progress) {
+    connect(&m_runtime->client(), &CoreClient::scanProgress, &observations, [&](const ScanProgress &progress) {
         if (heldForTags || progress.phase != QStringLiteral("reading")) return;
         heldForTags = true;
         transactionOpen = database->beginTransaction();
@@ -547,9 +545,11 @@ void ScanDeliveryTest::windowWriteDuringScanIsKeptAndScanCompletes()
     QTRY_VERIFY(heldForTags);
     QVERIFY2(lockErrors.isEmpty(), qPrintable(lockErrors.join(QLatin1Char('\n'))));
     QVERIFY2(rejected.isEmpty(), qPrintable(rejected.join(QLatin1Char('\n'))));
-    QVERIFY2(m_messages.filter(QStringLiteral("Scan failed")).isEmpty(), qPrintable(m_messages.join(QLatin1Char('\n'))));
-    QVERIFY2(!m_messages.filter(QStringLiteral("Scan complete: 1200 files (600 changed, 0 unchanged)")).isEmpty(),
-             qPrintable(m_messages.join(QLatin1Char('\n'))));
+    QCOMPARE(m_outcomes.size(), 1);
+    QVERIFY2(m_outcomes.first().error.isEmpty(), qPrintable(m_outcomes.first().error));
+    QCOMPARE(m_outcomes.first().enumerated, 1200);
+    QCOMPARE(m_outcomes.first().indexed, 600);
+    QCOMPARE(m_outcomes.first().skipped, 0);
     QCOMPARE(countTracks(QStringLiteral("file_size = -1")), 0);
     QCOMPARE(database->enumeratedOnlyCount(), 600);
     QSqlQuery ratings(libraryConnection());
@@ -574,7 +574,7 @@ void ScanDeliveryTest::cancelMarksNothingMissing()
     scanRoot.name = QStringLiteral("Music");
     scanRoot.path = root;
     QVERIFY(database->saveScanRoot(scanRoot));
-    startWindow(true);
+    startObserver(true);
     auto gate = std::make_shared<QSemaphore>();
     auto first = std::make_shared<std::atomic_bool>(true);
     const auto release = qScopeGuard([gate] { gate->release(); });
@@ -587,14 +587,15 @@ void ScanDeliveryTest::cancelMarksNothingMissing()
         }, Qt::DirectConnection);
     }, Qt::DirectConnection);
     connect(m_service->m_store.get(), &ScanStore::placeholdersCommitted, &observations, [this, gate, &observations] {
-        m_window->cancelScan();
-        m_runtime->client()->barrier(&observations, [gate] { gate->release(); });
+        m_runtime->client().post([](AppCore &core) { core.scanService()->cancel(); });
+        m_runtime->client().barrier(&observations, [gate] { gate->release(); });
     });
     submitRoots(database->enabledScanRoots());
     QTRY_VERIFY_WITH_TIMEOUT(m_service->m_scanThread == nullptr, 20000);
     QVERIFY(m_runtime->drain());
-    QVERIFY2(m_messages.filter(QStringLiteral("Scan failed")).isEmpty(), qPrintable(m_messages.join(QLatin1Char('\n'))));
-    QCOMPARE(m_messages.filter(QStringLiteral("Scan canceled")).size(), 1);
+    QCOMPARE(m_outcomes.size(), 1);
+    QVERIFY2(m_outcomes.first().error.isEmpty(), qPrintable(m_outcomes.first().error));
+    QVERIFY(m_outcomes.first().canceled);
     QVERIFY(!database->trackForPath(gone).missing);
     QCOMPARE(countTracks(QStringLiteral("missing <> 0")), 0);
     const int committed = database->enumeratedOnlyCount();
@@ -617,42 +618,44 @@ void ScanDeliveryTest::viewsReceiveCommittedRows()
     QVERIFY(database->beginTransaction());
     for (const QString &path : changed) QVERIFY(database->upsertTrack(knownTrack(path, -1)));
     QVERIFY(database->commitTransaction());
-    startWindow(true);
+    startObserver(true);
     Track queued = database->trackForPath(changed.first());
     queued.title = QStringLiteral("Stale queued title");
-    m_window->m_player->appendTracks({queued});
+    auto *player = m_runtime->client().player();
+    player->appendTracks({queued});
 
     QVERIFY(m_runtime->drain());
-    QTRY_COMPARE(m_window->m_player->queue().size(), 1);
-    QCOMPARE(m_window->m_player->queue().first().title, QStringLiteral("Stale queued title"));
+    QTRY_COMPARE(player->queue().size(), 1);
+    QCOMPARE(player->queue().first().title, QStringLiteral("Stale queued title"));
     ScanStore *store = m_service->m_store.get();
     qsizetype committed = 0;
     QStringList seen;
     QObject observations;
+    int libraryNotifications = 0;
+    connect(&m_runtime->client(), &CoreClient::libraryChanged, &observations, [&] { ++libraryNotifications; });
     connect(store, &ScanStore::placeholdersCommitted, &observations, [&](quint64, qsizetype rows) {
         // Later chunks may already be committed too; this one must be.
         committed += rows;
-        seen.append(QStringLiteral("placeholders %1 visible %2 refresh %3")
-                        .arg(committed).arg(countTracks(QStringLiteral("metadata_scanned = 0")) >= committed)
-                        .arg(m_window->m_scanController->m_refresh->isActive()));
+        seen.append(QStringLiteral("placeholders %1 visible %2")
+                        .arg(committed).arg(countTracks(QStringLiteral("metadata_scanned = 0")) >= committed));
     }, Qt::QueuedConnection);
     connect(store, &ScanStore::tracksCommitted, &observations, [&](quint64, const QVector<Track> &tracks) {
-        seen.append(QStringLiteral("tracks %1 visible %2 refresh %3")
-                        .arg(tracks.size()).arg(countTracks(QStringLiteral("file_size <> -1 AND metadata_scanned = 1")))
-                        .arg(m_window->m_scanController->m_refresh->isActive()));
+        seen.append(QStringLiteral("tracks %1 visible %2")
+                        .arg(tracks.size()).arg(countTracks(QStringLiteral("file_size <> -1 AND metadata_scanned = 1"))));
     }, Qt::QueuedConnection);
     submitScan(root);
     QTRY_VERIFY_WITH_TIMEOUT(m_service->m_scanThread == nullptr, 20000);
     QVERIFY(m_runtime->drain());
 
     QCOMPARE(seen, (QStringList{
-        QStringLiteral("placeholders 512 visible 1 refresh 1"),
-        QStringLiteral("placeholders 1024 visible 1 refresh 1"),
-        QStringLiteral("placeholders 1100 visible 1 refresh 1"),
-        QStringLiteral("tracks 3 visible 3 refresh 1"),
+        QStringLiteral("placeholders 512 visible 1"),
+        QStringLiteral("placeholders 1024 visible 1"),
+        QStringLiteral("placeholders 1100 visible 1"),
+        QStringLiteral("tracks 3 visible 3"),
     }));
-    QTRY_VERIFY(m_window->m_player->queue().first().title != QStringLiteral("Stale queued title"));
-    QCOMPARE(m_window->m_player->queue().first().path, changed.first());
+    QVERIFY(libraryNotifications >= 4);
+    QTRY_VERIFY(player->queue().first().title != QStringLiteral("Stale queued title"));
+    QCOMPARE(player->queue().first().path, changed.first());
 }
 
 // The normal runtime retains file IDs, archived tags and separate playlist
@@ -679,7 +682,7 @@ void ScanDeliveryTest::returnRestoresOnlyScanMarkedOccurrences()
     QSignalSpy finished(m_service, &ScanService::finished);
     const auto scan = [&] {
         const auto previous = finished.size();
-        m_runtime->client()->post([](AppCore &core) { core.scanService()->scanEnabledSourceDirectories(); });
+        m_runtime->client().post([](AppCore &core) { core.scanService()->scanEnabledSourceDirectories(); });
         QTRY_VERIFY_WITH_TIMEOUT(finished.size() > previous && !m_service->running(), 10000);
         QVERIFY(m_runtime->drain());
     };
@@ -704,7 +707,7 @@ void ScanDeliveryTest::returnRestoresOnlyScanMarkedOccurrences()
     Track queued = db.trackForPath(target);
     queued.title = QStringLiteral("Retained queue title");
     m_core->player()->appendTracks({queued, db.trackForPath(other), queued});
-    auto *player = m_runtime->client()->player();
+    auto *player = m_runtime->client().player();
     QTRY_COMPARE(player->queue().size(), 3);
 
     QSqlQuery sql(libraryConnection());
@@ -1161,7 +1164,7 @@ void ScanDeliveryTest::availabilityAndStampRefusalsAreReported()
     QSignalSpy present(m_service, &ScanService::tracksMarkedPresent);
     const auto scan = [&] {
         const auto previous = finished.size();
-        m_runtime->client()->post([](AppCore &core) { core.scanService()->scanEnabledSourceDirectories(); });
+        m_runtime->client().post([](AppCore &core) { core.scanService()->scanEnabledSourceDirectories(); });
         QTRY_VERIFY_WITH_TIMEOUT(finished.size() > previous && !m_service->running(), 10000);
     };
 
@@ -1220,7 +1223,7 @@ void ScanDeliveryTest::repairsPlaylistAvailabilityAfterRefusal()
     const auto scan = [&] {
         finished.clear();
         receipts.clear();
-        m_runtime->client()->post([root](AppCore &core) { core.scanService()->startScan(root); });
+        m_runtime->client().post([root](AppCore &core) { core.scanService()->startScan(root); });
         QTRY_VERIFY_WITH_TIMEOUT(!finished.isEmpty() && !m_service->running(), 10000);
         QVERIFY(m_runtime->drain());
     };
@@ -1230,7 +1233,7 @@ void ScanDeliveryTest::repairsPlaylistAvailabilityAfterRefusal()
     QVERIFY(!stored.path.isEmpty());
     QCOMPARE(outcome().error, QString());
     m_core->player()->appendTracks({stored, db.trackForPath(paths.last()), stored});
-    const auto *player = m_runtime->client()->player();
+    const auto *player = m_runtime->client().player();
     QTRY_COMPARE(player->queue().size(), 3);
     tags.clear();
 

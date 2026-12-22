@@ -13,7 +13,7 @@ import time
 import unittest
 
 CTL = Path(sys.argv[1]).resolve()
-APP = Path(sys.argv[2]).resolve()
+APP = Path(os.path.abspath(sys.argv[2]))
 CONTRACT = Path(sys.argv[3]).resolve()
 CALLER = Path(sys.argv[4]).resolve()
 del sys.argv[1:5]

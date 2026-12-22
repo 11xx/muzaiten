@@ -15,7 +15,7 @@ override MUZAITEN_LASTFM_SHARED_SECRET := $(value MUZAITEN_LASTFM_SHARED_SECRET)
 endif
 -include .env
 
-.PHONY: help configure build seed-build rebuild prepare-landing test test-all test-release smoke run dev demo-screens install uninstall clean distclean
+.PHONY: help configure build seed-build rebuild prepare-landing test test-all test-release smoke run dev install uninstall clean distclean
 
 BUILD_DIR                  ?= build
 CMAKE                      ?= cmake
@@ -51,33 +51,6 @@ QT_QPA_PLATFORM            ?= offscreen
 MUZAITEN_LASTFM_API_KEY    ?=
 MUZAITEN_LASTFM_SHARED_SECRET ?=
 APP := $(BUILD_DIR)/muzaiten
-DEMO_SCREEN_DIR            ?= $(CURDIR)/demo-screens
-DEMO_THEMES                ?= light dark
-DEMO_SIZE                  ?= 1440x900
-DEMO_SEARCH                ?=
-DEMO_SEARCH_VIDEO          ?= 1
-DEMO_SEARCH_DELAY_MS       ?= 120
-DEMO_ARTIST                ?=
-DEMO_ALBUM                 ?=
-DEMO_LIBRARY_ARTIST        ?= $(DEMO_ARTIST)
-DEMO_LIBRARY_ALBUM         ?= $(DEMO_ALBUM)
-DEMO_LIBRARY_TRACK         ?=
-DEMO_QUEUE_TRACK           ?=
-DEMO_PLAYLIST_NAME         ?=
-DEMO_PLAYLIST_TRACK        ?=
-DEMO_FILE_EXPLORER_LIBRARY_PATH  ?=
-DEMO_FILE_EXPLORER_LIBRARY_TRACK ?=
-DEMO_FILE_EXPLORER_SYSTEM_PATH   ?=
-DEMO_FILE_EXPLORER_SYSTEM_TRACK  ?=
-DEMO_NOW_PLAYING           ?=
-DEMO_NOW_PLAYING_STATE     ?= paused
-DEMO_NOW_PLAYING_POSITION  ?= 0.6667
-DEMO_OPTIMIZE_PNG          ?= 1
-DEMO_PNG_LOSSY             ?= 1
-DEMO_PNG_QUANTIZER         ?= pngquant
-DEMO_PNG_QUANTIZER_FLAGS   ?= --force --skip-if-larger --ext .png --strip --speed 1 --quality 0-90
-DEMO_PNG_OPTIMIZER         ?= oxipng
-DEMO_PNG_OPTIMIZER_FLAGS   ?= -o 4 --strip safe
 
 help:
 	@printf '%s\n' \
@@ -91,7 +64,6 @@ help:
 		'  make smoke      Run the existing build offscreen as a startup smoke test' \
 		'  make run        Launch the existing build with --verbose (XDG dirs)' \
 		'  make dev        Build and launch with isolated ./dev-state (MUZAITEN_DEV_STATE)' \
-		'  make demo-screens Capture historical Qt screenshots/video from a temp XDG data copy' \
 		'  make install    Install the existing build (user-space ~/.local by default)' \
 		'  make uninstall  Remove a prior install (reads $(BUILD_DIR)/install_manifest.txt)' \
 		'  make clean      Remove build outputs from $(BUILD_DIR)' \
@@ -102,31 +74,6 @@ help:
 		'  CMAKE_GENERATOR=Ninja' \
 		'  CMAKE_BUILD_TYPE=Release' \
 		'  PREFIX=/usr            (install prefix; default ~/.local, no sudo)' \
-		'  DEMO_SCREEN_DIR=demo-screens' \
-		'  DEMO_THEMES="light dark"  (space- or comma-separated)' \
-		'  DEMO_SIZE=1440x900' \
-		'  DEMO_SEARCH="artist:example"' \
-		'  DEMO_SEARCH_VIDEO=1' \
-		'  DEMO_SEARCH_DELAY_MS=120' \
-		'  DEMO_LIBRARY_ARTIST="Rainbow" (DEMO_ARTIST alias)' \
-		'  DEMO_LIBRARY_ALBUM="Rising" (DEMO_ALBUM alias)' \
-		'  DEMO_LIBRARY_TRACK="rainbow stargazer"' \
-		'  DEMO_QUEUE_TRACK="nightwish greatest show"' \
-		'  DEMO_PLAYLIST_NAME="Favorites"' \
-		'  DEMO_PLAYLIST_TRACK="Stargazer"' \
-		'  DEMO_FILE_EXPLORER_LIBRARY_PATH="/path/to/library/album"' \
-		'  DEMO_FILE_EXPLORER_LIBRARY_TRACK="rainbow stargazer"' \
-		'  DEMO_FILE_EXPLORER_SYSTEM_PATH="/path/to/music"' \
-		'  DEMO_FILE_EXPLORER_SYSTEM_TRACK="rainbow stargazer"' \
-		'  DEMO_NOW_PLAYING="stargazer rainbow"' \
-		'  DEMO_NOW_PLAYING_STATE=paused' \
-		'  DEMO_NOW_PLAYING_POSITION=0.6667' \
-		'  DEMO_OPTIMIZE_PNG=1' \
-		'  DEMO_PNG_LOSSY=1' \
-		'  DEMO_PNG_QUANTIZER=pngquant' \
-		'  DEMO_PNG_QUANTIZER_FLAGS="--force --skip-if-larger --ext .png --strip --speed 1 --quality 0-90"' \
-		'  DEMO_PNG_OPTIMIZER=oxipng' \
-		'  DEMO_PNG_OPTIMIZER_FLAGS="-o 4 --strip safe"' \
 		'  MUZAITEN_LASTFM_API_KEY=...     (set in .env or environment; passed via env, not CMake cache)' \
 		'  MUZAITEN_LASTFM_SHARED_SECRET=...'
 
@@ -201,29 +148,6 @@ run:
 # so data/state/cache are isolated in the repo and shared across every build dir.
 dev: build
 	env -u MUZAITEN_LASTFM_API_KEY -u MUZAITEN_LASTFM_SHARED_SECRET MUZAITEN_DEV_STATE=1 ./$(APP) gui --verbose
-
-# Captures still PNGs plus an animated PNG (02-search.png, an APNG) for the search
-# demo. The runner detects APNG chunks and optimizes only static images, since
-# still-image optimizers can flatten animations to their first frame.
-demo-screens: override BUILD_TESTING := ON
-demo-screens: build
-	@env -u MUZAITEN_LASTFM_API_KEY -u MUZAITEN_LASTFM_SHARED_SECRET \
-		MUZAITEN_DEMO_THEMES="$(DEMO_THEMES)" \
-		DEMO_OPTIMIZE_PNG="$(DEMO_OPTIMIZE_PNG)" DEMO_PNG_LOSSY="$(DEMO_PNG_LOSSY)" \
-		DEMO_PNG_QUANTIZER="$(DEMO_PNG_QUANTIZER)" DEMO_PNG_QUANTIZER_FLAGS="$(DEMO_PNG_QUANTIZER_FLAGS)" \
-		DEMO_PNG_OPTIMIZER="$(DEMO_PNG_OPTIMIZER)" DEMO_PNG_OPTIMIZER_FLAGS="$(DEMO_PNG_OPTIMIZER_FLAGS)" \
-		python3 tools/demo-screens.py --app "$(BUILD_DIR)/muzaiten-qt-fixture" --output "$(DEMO_SCREEN_DIR)" \
-		--demo-size "$(DEMO_SIZE)" --demo-search "$(DEMO_SEARCH)" \
-		$(if $(filter-out 0 false no,$(DEMO_SEARCH_VIDEO)),--demo-search-video) \
-		--demo-search-delay-ms "$(DEMO_SEARCH_DELAY_MS)" \
-		--demo-library-artist "$(DEMO_LIBRARY_ARTIST)" --demo-library-album "$(DEMO_LIBRARY_ALBUM)" \
-		--demo-library-track "$(DEMO_LIBRARY_TRACK)" --demo-queue-track "$(DEMO_QUEUE_TRACK)" \
-		--demo-playlist-name "$(DEMO_PLAYLIST_NAME)" --demo-playlist-track "$(DEMO_PLAYLIST_TRACK)" \
-		--demo-file-explorer-library-path "$(DEMO_FILE_EXPLORER_LIBRARY_PATH)" --demo-file-explorer-library-track "$(DEMO_FILE_EXPLORER_LIBRARY_TRACK)" \
-		--demo-file-explorer-system-path "$(DEMO_FILE_EXPLORER_SYSTEM_PATH)" --demo-file-explorer-system-track "$(DEMO_FILE_EXPLORER_SYSTEM_TRACK)" \
-		--demo-now-playing "$(DEMO_NOW_PLAYING)" \
-		--demo-now-playing-state "$(DEMO_NOW_PLAYING_STATE)" \
-		--demo-now-playing-position "$(DEMO_NOW_PLAYING_POSITION)"
 
 # Installs the existing build. Run `make build` (optionally with
 # CMAKE_BUILD_TYPE=Release) first. Defaults to the user-space ~/.local prefix

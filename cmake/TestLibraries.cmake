@@ -18,35 +18,21 @@ endforeach()
 
 # Short-lived codec and storage callers only load their own dependencies.
 # The build-input test also rebuilds its credential caller in isolation.
-# Historical Qt Widgets UI archives sit in their own shared image so headless
-# tests linking muzaiten_test_core never load Qt Widgets, Gui, or Multimedia.
 set(muzaiten_test_musicdata_members muzaiten_musicdata muzaiten_musicdata_adapter)
 set(muzaiten_test_domain_members muzaiten_helper_paths muzaiten_core muzaiten_store_paths muzaiten_domain)
 set(muzaiten_test_credentials_members muzaiten_lastfm_credentials)
-set(muzaiten_test_ui_members
-    muzaiten_ui_support
-    muzaiten_ui_search
-    muzaiten_ui_tables
-    muzaiten_ui_library
-    muzaiten_ui_scrobble
-    muzaiten_ui_dialogs
-    muzaiten_ui_app
-    muzaiten_app
-)
 set(muzaiten_test_core_members ${test_archives})
 list(REMOVE_ITEM muzaiten_test_core_members
     ${muzaiten_test_musicdata_members}
     ${muzaiten_test_domain_members}
     ${muzaiten_test_credentials_members}
-    ${muzaiten_test_ui_members}
 )
 
 foreach(image IN ITEMS
     muzaiten_test_musicdata
     muzaiten_test_domain
     muzaiten_test_credentials
-    muzaiten_test_core
-    muzaiten_test_ui)
+    muzaiten_test_core)
     add_library(${image} SHARED)
     set_target_properties(${image} PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF
         LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/tests")

@@ -207,7 +207,7 @@ def wait_for_socket(path: Path, host_proc: subprocess.Popen, timeout: float = 15
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if host_proc.poll() is not None:
-            raise RuntimeError(f"muzaiten-qt-fixture exited prematurely with code {host_proc.returncode}")
+            raise RuntimeError(f"muzaiten-runtime exited prematurely with code {host_proc.returncode}")
         if path.exists():
             try:
                 with UnixJsonClient(str(path), timeout=2.0) as probe:
@@ -257,9 +257,9 @@ def main() -> int:
     if len(sys.argv) < 2:
         sys.exit("Usage: check_ipc_multiclient.py <build-dir>")
     build = Path(sys.argv[1]).resolve()
-    desktop_bin = build / "muzaiten-qt-fixture"
-    if not desktop_bin.is_file():
-        sys.exit(f"Missing binary: {desktop_bin}")
+    runtime_bin = build / "muzaiten-runtime"
+    if not runtime_bin.exists():
+        sys.exit(f"Missing binary: {runtime_bin}")
 
     with tempfile.TemporaryDirectory(prefix="muzaiten-p4-ipc-") as tmp:
         root = Path(tmp).resolve()
@@ -311,20 +311,19 @@ def main() -> int:
 
         # Launch inside a private D-Bus session if not already under tools/test-session.
         in_test_session = (os.getenv("HOME") == "/tmp/home" and os.getenv("MUZAITEN_STATE_ROOT") == "/tmp/profile")
-        cmd = [str(desktop_bin), "--no-tray"]
+        cmd = [str(runtime_bin)]
         if not in_test_session and shutil.which("dbus-run-session"):
             cmd = ["dbus-run-session", "--", *cmd]
 
-        log_path = root / "desktop.log"
+        log_path = root / "runtime.log"
         with log_path.open("wb") as log_file:
             host = subprocess.Popen(cmd, env=env, stdout=log_file, stderr=log_file)
             slow_proc: subprocess.Popen | None = None
             flood_proc: subprocess.Popen | None = None
             try:
                 wait_for_socket(runtime_sock, host, timeout=15.0)
-                # Resolve the actual muzaiten-qt-fixture PID via control socket.
-                with UnixJsonClient(str(control_sock), timeout=5.0) as ctl:
-                    inst = ctl.request({"command": "instance"})
+                with UnixJsonClient(str(runtime_sock), timeout=5.0) as probe_cli:
+                    inst = probe_cli.request({"command": "runtime-info"})
                     assert inst.get("ok"), inst
                     server_pid = int(inst["pid"])
 
@@ -630,11 +629,10 @@ def main() -> int:
                         r = agent_1.request(forbidden)
                         assert r.get("ok") is False and r.get("code") == "unauthorized-tier", (forbidden, r)
 
-                # 7. Diagnostic tier read-only enforcement + zero canary secret leakage across runtime & control sockets!
+                # 7. Diagnostic tier read-only enforcement + zero canary secret leakage across runtime sockets!
                 raw_wire_blobs: list[bytes] = []
                 with UnixJsonClient(str(runtime_sock), timeout=5.0) as diag_cli, \
-                     UnixJsonClient(str(runtime_sock), timeout=5.0) as admin_cli, \
-                     UnixJsonClient(str(control_sock), timeout=5.0) as ctl_cli:
+                     UnixJsonClient(str(runtime_sock), timeout=5.0) as admin_cli:
                     assert diag_cli.request({
                         "command": "hello",
                         "args": {"client_id": "diag-2", "tier": "diagnostic"},
@@ -652,6 +650,7 @@ def main() -> int:
                     assert diag_cli.request({"command": "queue"})["ok"]
                     assert diag_cli.request({"command": "diagnostic-status"})["ok"]
                     assert diag_cli.request({"command": "extensions-status"})["ok"]
+                    assert diag_cli.request({"command": "playback-timing"})["ok"]
 
                     # Trigger an error message containing every canary pattern on admin socket -> must be redacted!
                     leak_err = admin_cli.request({
@@ -659,27 +658,15 @@ def main() -> int:
                     })
                     assert leak_err.get("ok") is False, leak_err
 
-                    # Check DesktopControl diagnostic replies too.
-                    assert ctl_cli.request({"command": "hello", "args": {"tier": "diagnostic"}})["ok"]
-                    assert ctl_cli.request({"command": "instance"})["ok"]
-                    assert ctl_cli.request({"command": "ui-state"})["ok"]
-                    assert ctl_cli.request({"command": "startup"})["ok"]
-                    assert ctl_cli.request({"command": "playback-timing"})["ok"]
-                    ctl_quit_refused = ctl_cli.request({"command": "quit"})
-                    assert ctl_quit_refused.get("ok") is False and ctl_quit_refused.get("code") == "unauthorized-tier", ctl_quit_refused
-
                     raw_wire_blobs.extend(diag_cli.raw_lines)
                     raw_wire_blobs.extend(admin_cli.raw_lines)
-                    raw_wire_blobs.extend(ctl_cli.raw_lines)
 
                 combined = b"\n".join(raw_wire_blobs)
                 for canary in canaries:
                     assert canary.encode("utf-8") not in combined, f"Canary secret leaked over IPC: {canary}"
 
-                # Clean shutdown of isolated desktop/runtime instance.
-                with UnixJsonClient(str(control_sock), timeout=10.0) as shutdown_cli:
-                    qrep = shutdown_cli.request({"command": "quit", "args": {"wait": True}}, timeout=10.0)
-                    assert qrep.get("ok") and int(qrep.get("exit_code", -1)) == 0, qrep
+                # Clean shutdown of isolated runtime instance.
+                host.terminate()
                 assert host.wait(timeout=10.0) == 0
 
                 metrics = {

@@ -28,7 +28,7 @@ from check_umber_ipc import UnixJsonClient  # noqa: E402
 
 sys.path.insert(0, str(TESTS / "bridge"))
 _saved_argv = list(sys.argv)
-sys.argv[1:] = [str(BUILD / "muzaiten"), str(BUILD / "muzaiten-qt-fixture"), str(TESTS / "musicdata/contract.tar.gz")]
+sys.argv[1:] = [str(BUILD / "muzaiten"), str(BUILD / "muzaiten-runtime"), str(TESTS / "musicdata/contract.tar.gz")]
 from check_cutover import LegacyCutover  # noqa: E402
 sys.argv = _saved_argv
 
@@ -368,16 +368,22 @@ def play_rows(env, correlation):
 @contextmanager
 def desktop(env, trace_path):
     with trace_path.open("w", encoding="utf-8") as log, subprocess.Popen(
-        [str(BUILD / "muzaiten-qt-fixture")],
+        [str(BUILD / "muzaiten-runtime")],
         env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
     ) as proc:
         try:
-            ctl(env, "startup", "--wait", "runtime_ready", "--timeout", "15000", timeout=20)
+            def ready():
+                assert proc.poll() is None, f"muzaiten-runtime exited early ({proc.returncode})"
+                rc, out, _ = ctl(env, "runtime", "status", timeout=5, allow_fail=True)
+                if rc == 0 and isinstance(out, dict):
+                    return out if out.get("startup_complete") else None
+                return None
+            until(ready, "runtime_ready", timeout=15.0)
             yield proc
         finally:
             if proc.poll() is None:
                 try:
-                    ctl(env, "quit", "--wait", "--timeout", "10000", timeout=15, allow_fail=True)
+                    ctl(env, "runtime", "stop", "--wait", "--timeout", "10000", timeout=15, allow_fail=True)
                 except Exception:
                     pass
                 if proc.poll() is None:
@@ -712,15 +718,7 @@ def main():
                 assert any((not r["ok"]) and r.get("reason") == expected_code for r in rows), (
                     f"{fail_item}: expected reason={expected_code} in timing rows: {rows}"
                 )
-                ui = until(
-                    lambda: (u if any(b.get("code") == expected_code for b in u.get("banners", [])) else None)
-                    if (u := ctl(env_host, "ui", "state")) else None,
-                    f"{fail_item} ui-state banner code={expected_code}",
-                    timeout=8.0,
-                )
-                matching = [b for b in ui["banners"] if b.get("code") == expected_code]
-                assert matching and matching[0].get("message"), f"{fail_item}: banner missing message: {matching}"
-                print(f"PASS: forced failure {fail_item} surfaced code={expected_code} in timing, status, and ui-state")
+                print(f"PASS: forced failure {fail_item} surfaced code={expected_code} in timing and status")
 
         # 2. Boot restore at non-zero position (no-cues sequential WebM) + populated Core chromaprint first-Play latency.
         case = LegacyCutover()
@@ -767,7 +765,7 @@ def main():
                 until(lambda: ctl(env_boot, "status")["playback"]["state"] == "playing"
                       and ctl(env_boot, "status")["playback"]["elapsed"] >= 30.5, "boot seed at 30.5s")
                 saved_elapsed = ctl(env_boot, "status")["playback"]["elapsed"]
-                ctl(env_boot, "quit", "--wait", "--timeout", "10000", timeout=15)
+                ctl(env_boot, "runtime", "stop", "--wait", "--timeout", "10000", timeout=15)
 
             seed_chromaprint_rows(core_db, count=1000)
 

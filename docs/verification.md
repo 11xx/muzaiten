@@ -1,9 +1,7 @@
 # Verifying a change
 
 Production builds use `BUILD_TESTING=OFF` by default. Tests add the Qt 6
-Gui, Multimedia, Widgets and Test components. The historical Widgets host
-is an isolated fixture excluded from installation. Product desktop checks
-exercise Umber through the launcher.
+Test component. Product desktop checks exercise Umber through the launcher.
 
 Run `make test` from the source checkout. It builds the application, both CLIs
 and the native fixtures used by the landing witnesses, then runs the witnesses
@@ -25,7 +23,7 @@ times are recorded in the build directory in `landing-timings.tsv`.
 | --- | --- |
 | Profile selection and compatibility | The app or a CLI opens an escaped store before refusing it, or startup overwrites a future schema. |
 | Scan and library | A returning file restores a manually missing occurrence, a queue loses a repeated entry, or history collapses two plays. |
-| Historical Widgets startup | A 12,000-row queue loses rows, fails to paint or navigate, rescans earlier occurrence IDs, or opens a disabled helper. |
+| Runtime startup | A 12,000-row queue loses rows, rescans earlier occurrence IDs, opens a disabled helper, or exceeds startup readiness bounds. |
 | Playback | GStreamer presents, finishes or orders three tracks differently from the queue, or publishes the outgoing position for the successor. |
 | Extension account | Sign-in accepts a callback for the wrong interaction, or an unsuccessful acknowledgement clears retained reports. |
 | Extension activation | A managed upgrade skips its isolated pre-activation self-check, executes an unapproved fresh install, ignores tampered managed sibling files, or fails to roll back a broken manual upgrade. |
@@ -41,20 +39,8 @@ retained CTest inventory. `make test-release` runs the publication-labelled
 checks, including installed CLI behavior, package notices, the draft corpus,
 synthetic bridge conversion, and the multi-format file-publication matrix.
 
-The `test_large_catalogue_projection` specialist check reads artists and
-albums from over 100,000 synthetic Core placements, checks the full track
-count across the album summaries, and hydrates a two-track release through
-the same reader. It reports cold artist latency and peak process RSS. Its
-SQLite trace checks zero hydrated media rows for summaries and exactly two
-for the warm release read.
-
-The `test_shutdown_races` specialist check launches the historical Widgets
-fixture and quits through the tray action, window close, SIGTERM, and IPC at
-startup, runtime readiness, scan, and extension playback points, and while
-GStreamer is still building an empty plugin registry. That last case replaces
-the plugin scanner with one that cannot finish before the quit. Each process
-must exit successfully with saved playback and queue state intact. Run the
-standalone driver with `--iterations 50` for 50 exits per quit path.
+The `test_local_catalogue_browse_scale` specialist check reads artists and
+albums from synthetic Core placements without audio-file scan setup.
 
 Checks that run in one `tools/test-session` share its private bus, runtime
 directory and default profile, and CTest may run them concurrently. A check
@@ -177,23 +163,20 @@ tools/test-session build env MUZAITEN_BROWSE_BENCH_DIR="$PWD/build/browse-scale"
   build/tests/test_local_catalogue_browse_scale fullScaleBenchmarkIfRequested
 ```
 
-#### Historical Widgets startup tests
+#### Runtime startup tests
 
-Both startup checks launch the test fixture against 1,500 synthetic recordings. A
-Qt test driver observes the main window paint, clicks the visible Queue button,
-checks the loading page and disabled Clear queue action, then verifies the
-selected page contains the exact restored row count. The timed frame must
-precede storage readiness. The landing witness
-restores 12,000 queued rows. A diagnostic launch counts comparisons between
-occurrence IDs throughout the desktop process and allows up to ten per restored
-row. Linux file-open watches require discovery to read the manifest and leave
-the disabled 256 MiB executable unopened.
+Both startup checks launch `muzaiten-runtime --startup-probe` against 1,500
+synthetic recordings. The landing witness restores 12,000 queued rows. A
+diagnostic launch counts comparisons between occurrence IDs throughout the
+runtime process and allows up to ten per restored row. Linux file-open watches
+require discovery to read the manifest and leave the disabled 256 MiB
+executable unopened.
 
 Three fresh processes measure startup after the private registry and stores
-are warm. The landing ceiling is 1,500 ms for median navigation. Each sample
-also records the preceding frame. The helper check verifies approval hashing
-starts after queue restoration. The JSON results include every sample, both
-medians, and whether they met the 400 ms interactive target.
+are warm. The landing ceiling is 1,500 ms for median runtime readiness. Each
+sample also records queue restoration time. The helper check verifies approval
+hashing starts after queue restoration. The JSON results include every sample,
+both medians, and whether they met the 400 ms interactive target.
 
 ```sh
 tools/test-session build ctest --test-dir build -R '^test_startup_(long_queue|idle_helper)$' --output-on-failure
@@ -203,7 +186,7 @@ The standalone benchmark reports the 400 ms target with five samples.
 
 ```sh
 tools/test-session build python3 -IB tests/startup/check.py build \
-  build/tests/startup/libqttestability.so build/tests/libstartup_comparisons.so \
+  build/tests/libstartup_comparisons.so \
   queue --benchmark --samples 5 --result build/startup-benchmark.json
 ```
 

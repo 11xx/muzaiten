@@ -8,7 +8,6 @@
 #include "core/PlaybackTiming.h"
 #include "core/TimingHistory.h"
 #include "playback/OutputEndpointMonitor.h"
-#include "playback/QtPlaybackBackend.h"
 #include "player/PlayerCore.h"
 
 #include <QDataStream>
@@ -1569,16 +1568,6 @@ private slots:
         backend.setProfile(profile);
         QCOMPARE(backend.outputStatus().route, OutputStatus::Route::Unsupported);
         QCOMPARE(backend.outputStatus().preferredLabel, QStringLiteral("Some sink"));
-
-        QtPlaybackBackend qtBackend;
-        QVERIFY(!qtBackend.supportsSharedEndpoint());
-        QSignalSpy info(&qtBackend, &PlaybackBackend::technicalInfoChanged);
-        qtBackend.setProfile(profile);
-        QCOMPARE(qtBackend.outputStatus().route, OutputStatus::Route::Unsupported);
-        QVERIFY(info.last().first().toString().contains(QStringLiteral("cannot choose an output")));
-        profile.sharedEndpoint.clear();
-        qtBackend.setProfile(profile);
-        QCOMPARE(qtBackend.outputStatus().route, OutputStatus::Route::System);
     }
 
     // A direct open asks which card is selected right now and waits while

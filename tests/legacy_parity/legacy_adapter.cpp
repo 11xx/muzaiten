@@ -3,9 +3,9 @@
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "runtime/LibraryReader.h"
-#include "ui/QueueSnapshotStore.h"
+#include "runtime/QueueSession.h"
 
-#include <QApplication>
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
@@ -142,12 +142,13 @@ HistorySeed writeHistory(HistoryWriter &writer, const Track &track)
 
 void writeQueues(CoreClient &client, const Track &a, const Track &b, const Track &other)
 {
-    QueueSnapshotStore queues(client, *client.environment().stateSettings);
     client.player()->resetQueue({a, other, a, b}, 2, 4);
-    queues.saveCurrentQueueAs("Fixture saved queue");
+    client.post([](AppCore &core) { core.queueSession()->saveCurrentQueueAs(QStringLiteral("Fixture saved queue")); });
     client.player()->resetQueue({b, a, other, a}, 1, 3);
-    queues.setQueueIdentity("fixture-current");
-    queues.saveQueueState();
+    client.post([](AppCore &core) {
+        core.queueSession()->setQueueIdentity(QStringLiteral("fixture-current"));
+        core.queueSession()->scheduleQueueStateSave(true);
+    });
 }
 
 QJsonObject observeLibrary(LibraryReader::Stores &stores, const QDir &music)
@@ -210,13 +211,32 @@ QJsonObject observeHistory(LibraryReader::Stores &stores, const QDir &music, con
 
 QJsonObject observeQueues(CoreClient &client, const QDir &music)
 {
-    const QueueSnapshotStore queues(client, *client.environment().stateSettings);
+    const auto queueId = client.snapshot().queue.id;
+    const auto loadSnapshotsRoot = [&]() -> QJsonObject {
+        if (client.environment().localCatalogue) return client.queueSnapshots();
+        return QJsonDocument::fromJson(
+            client.environment().stateSettings->setting(QStringLiteral("queue.snapshots")).toUtf8()).object();
+    };
+    const auto snapshotsRoot = loadSnapshotsRoot();
+    const auto snapshotByKey = [&](const QString &key) -> QJsonObject {
+        const auto matches = [&key](const QJsonObject &value) {
+            return value.value(QStringLiteral("id")).toString() == key
+                || value.value(QStringLiteral("key")).toString() == key
+                || QStringLiteral("%1|%2|%3").arg(value.value(QStringLiteral("id")).toString(),
+                    QString::number(value.value(QStringLiteral("savedAt")).toVariant().toLongLong()),
+                    value.value(QStringLiteral("name")).toString()) == key;
+        };
+        for (const QString &collection : {QStringLiteral("backlog"), QStringLiteral("radioBacklog"), QStringLiteral("saved")})
+            for (const auto &item : snapshotsRoot.value(collection).toArray()) if (matches(item.toObject())) return item.toObject();
+        const auto previous = snapshotsRoot.value(QStringLiteral("previous")).toObject();
+        return matches(previous) ? previous : QJsonObject{};
+    };
     const PlayerClient &player = *client.player();
     QJsonArray current;
     for (const auto &track : player.queue()) current.append(relativePath(music, track.path));
 
     QJsonArray saved;
-    for (const auto &entry : queues.loadQueueSnapshotsRoot().value("saved").toArray()) {
+    for (const auto &entry : snapshotsRoot.value("saved").toArray()) {
         const auto snapshot = entry.toObject();
         const auto id = snapshot.value("id").toString();
         QJsonArray paths;
@@ -225,10 +245,10 @@ QJsonObject observeQueues(CoreClient &client, const QDir &music)
         }
         saved.append(QJsonObject{{"name", snapshot.value("name")}, {"paths", paths},
             {"index", snapshot.value("index")}, {"play_next", snapshot.value("playNextInsertIndex")},
-            {"has_distinct_id", !id.isEmpty() && id != queues.queueId()},
-            {"lookup_matches", !id.isEmpty() && queues.queueSnapshotByKey(id) == snapshot}});
+            {"has_distinct_id", !id.isEmpty() && id != queueId},
+            {"lookup_matches", !id.isEmpty() && snapshotByKey(id) == snapshot}});
     }
-    return {{"current", QJsonObject{{"id", queues.queueId()}, {"paths", current},
+    return {{"current", QJsonObject{{"id", queueId}, {"paths", current},
                 {"index", player.queueIndex()}, {"play_next", player.playNextInsertIndex()}}}, {"saved", saved}};
 }
 
@@ -298,7 +318,7 @@ QJsonObject observe(const QDir &music)
 
 int main(int argc, char **argv)
 {
-    QApplication app(argc, argv);
+    QCoreApplication app(argc, argv);
     const auto arguments = app.arguments();
     try {
         require(arguments.size() == 2 && !qEnvironmentVariableIsEmpty("MUZAITEN_STATE_ROOT")

@@ -1,6 +1,6 @@
 add_executable(legacy_parity_fixture legacy_adapter.cpp)
 target_link_libraries(legacy_parity_fixture PRIVATE
-    testlib::app testlib::ui_app muzaiten_test_offscreen PkgConfig::TAGLIB Qt6::Test)
+    testlib::runtime muzaiten_test_offscreen PkgConfig::TAGLIB Qt6::Test)
 target_compile_features(legacy_parity_fixture PRIVATE cxx_std_26)
 
 add_test(NAME test_legacy_parity

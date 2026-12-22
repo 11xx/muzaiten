@@ -37,29 +37,18 @@ for extra in ((), ("--input",)):
         if extra:
             assert "first_input_handled" in phases, sample
 
-with subprocess.Popen([front.with_name("muzaiten-qt-fixture")], env=env, stdout=subprocess.DEVNULL,
+with subprocess.Popen([front, "gui", "--ui", "umber"], env=env, stdout=subprocess.DEVNULL,
                       stderr=subprocess.DEVNULL) as desktop:
     try:
         owner = command("--json", "instance", "--wait", "--timeout", "15000")
-        assert owner.returncode == 0 and json.loads(owner.stdout)["pid"] == desktop.pid, owner
+        assert owner.returncode == 0, owner
+        owner_pid = json.loads(owner.stdout)["pid"]
         refused = command("gui", "--ui", "umber", "--startup-probe", "--json")
         assert refused.returncode != 0, refused
         again = command("--json", "instance")
-        assert json.loads(again.stdout)["pid"] == desktop.pid, again
+        assert json.loads(again.stdout)["pid"] == owner_pid, again
         stopped = command("--json", "quit", "--wait", "--timeout", "15000")
-        assert stopped.returncode == 0 and desktop.wait(5) == 0, stopped
-    finally:
-        if desktop.poll() is None:
-            desktop.terminate()
-            desktop.wait(5)
-
-with subprocess.Popen([front.with_name("muzaiten-qt-fixture"), "--tray"], env=env, stdout=subprocess.DEVNULL,
-                      stderr=subprocess.DEVNULL) as desktop:
-    try:
-        owner = command("--json", "instance", "--wait", "--timeout", "15000")
-        assert owner.returncode == 0 and json.loads(owner.stdout)["tray_icon"] is True, owner
-        stopped = command("--json", "quit", "--wait", "--timeout", "15000")
-        assert stopped.returncode == 0 and desktop.wait(5) == 0, stopped
+        assert stopped.returncode == 0 and desktop.wait(10) == 0, stopped
     finally:
         if desktop.poll() is None:
             desktop.terminate()

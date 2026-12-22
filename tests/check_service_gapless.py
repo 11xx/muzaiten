@@ -265,8 +265,8 @@ def main():
             if mode == "claimed":
                 observer["BOUNDARY_HOLD_CLAIM"] = "1"
             with desktop(observer, trace):
-                ready = ctl(env, "startup", "--wait", "runtime_ready", "--timeout", "30000", timeout=32)
-                assert ready["ok"], ready
+                until(lambda: ctl(env, "runtime", "status", timeout=5, optional=True).get("startup_complete"),
+                      "runtime_ready", 30)
                 ctl(env, "volume", "100")
                 if mode == "local":
                     local_control(env, root, tracks)
@@ -280,7 +280,7 @@ def main():
                         interrupt_handoff(mode, env, root, state, tracks)
                     else:
                         check_boundary(mode, env, root, state, tracks)
-                ctl(env, "quit", "--wait")
+                ctl(env, "runtime", "stop", "--wait")
         except Exception:
             print(trace.read_text()[-9000:] if trace.exists() else "Desktop trace unavailable", file=sys.stderr)
             raise

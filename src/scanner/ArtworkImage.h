@@ -7,7 +7,7 @@
 
 #include <cstring>
 
-// Tightly packed 8-bit RGB/RGBA image buffer usable without Qt6::Gui.
+// Tightly packed 8-bit RGB/RGBA image buffer usable in headless runtimes.
 // Scanlines carry no padding: byte count is width * bytesPerPixel() * height.
 struct ArtworkImage {
     enum class Format : quint8 {

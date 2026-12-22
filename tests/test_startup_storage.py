@@ -14,7 +14,7 @@ import tempfile
 import time
 import unittest
 
-APP = Path(sys.argv.pop(1)).resolve()
+APP = Path(os.path.abspath(sys.argv.pop(1)))
 CTL = APP.with_name("muzaiten")
 CONTRACT = Path(__file__).resolve().parent / "musicdata/contract.tar.gz"
 STORES = {"library": "data/library.sqlite", "playlists": "data/playlists.sqlite",
@@ -132,13 +132,13 @@ class StartupStorageTest(unittest.TestCase):
             cache.parent.mkdir(parents=True)
             cache.write_bytes(b"unavailable cache")
             env = {k: v for k, v in os.environ.items() if not k.startswith("MUZAITEN_")}
-            env.update(QT_QPA_PLATFORM="offscreen", MUZAITEN_STATE_ROOT=str(root))
-            result = subprocess.run([str(APP), "--demo-screens", str(root / "images"), "--demo-theme", "light",
-                                     "--demo-size", "640x480", "--demo-file-explorer-system-path", str(root)],
+            env.update(QT_QPA_PLATFORM="offscreen", MUZAITEN_STATE_ROOT=str(root), MUZAITEN_DEMO_SILENT_AUDIO="1")
+            result = subprocess.run([str(APP), "--startup-probe"],
                                     env=env, capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("cache", result.stderr.lower())
-            self.assertEqual(len(list((root / "images").rglob("*.png"))), 6)
+            report = json.loads(result.stdout.strip().splitlines()[-1])
+            self.assertTrue(report["ok"], report)
             self.assertEqual(cache.read_bytes(), b"unavailable cache")
 
     def test_readonly_required_file(self):

@@ -1,4 +1,4 @@
-"""Launch the desktop on a selected synthetic profile inside tools/test-session."""
+"""Launch the headless runtime on a selected synthetic profile inside tools/test-session."""
 from contextlib import closing
 import argparse
 import ctypes
@@ -15,11 +15,10 @@ import sys
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("build", type=Path)
-parser.add_argument("driver", type=Path)
 parser.add_argument("counter", type=Path)
 parser.add_argument("scenario", choices=["queue", "helper"])
 parser.add_argument("--benchmark", action="store_true", help="report medians against the interactive target")
-parser.add_argument("--probe", choices=["window", "input", "source", "queue", "shutdown", "middle-wal"])
+parser.add_argument("--probe", choices=["source", "queue", "shutdown", "middle-wal"])
 parser.add_argument("--samples", type=int, default=3)
 parser.add_argument("--result", type=Path, required=True)
 args = parser.parse_args()
@@ -29,9 +28,10 @@ if (os.environ.get("HOME"), os.environ.get("MUZAITEN_STATE_ROOT"), os.environ.ge
         "/tmp/home", "/tmp/profile", "offscreen"):
     sys.exit("run with tools/test-session")
 build = args.build.resolve(strict=True)
+runtime_bin = build / "muzaiten-runtime"
 source = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(source / "tests/bridge"))
-sys.argv[1:] = [str(build / "muzaiten"), str(build / "muzaiten-qt-fixture"), str(source / "tests/musicdata/contract.tar.gz")]
+sys.argv[1:] = [str(build / "muzaiten"), str(runtime_bin), str(source / "tests/musicdata/contract.tar.gz")]
 from check_cutover import LegacyCutover
 import legacy_fixture
 
@@ -113,40 +113,38 @@ def timing_stamps(lines):
         previous = elapsed
         stamps[match[1]] = elapsed
     required = {"exec_origin", "main", "runtime_start", "storage_ready", "recovery_ready", "queue_restored",
-                "gst_init_start", "gst_init_done", "audio_backend_constructed", "core_writer_open",
-                "history_writer_open", "window_constructed", "show_done", "first_frame", "first_input_handled"}
+                "audio_backend_constructed", "core_writer_open", "history_writer_open", "runtime_ready"}
     assert required <= stamps.keys(), required - stamps.keys()
     assert stamps["exec_origin"] == 0 < stamps["main"]
     pair = ("history_writer_open", "pair_start", "pair_receipt_count_start", "pair_receipt_count_done",
             "pair_event_check_start", "pair_event_count_done", "pair_event_check_done", "pair_baseline_done",
             "pair_recovered", "storage_ready", "recovery_ready")
     assert all(stamps[a] <= stamps[b] for a, b in zip(pair, pair[1:])), stamps
-    assert stamps["show_done"] < stamps["runtime_start"] and stamps["first_frame"] < stamps["storage_ready"]
     assert stamps["recovery_ready"] <= stamps["queue_restored"] <= stamps["runtime_ready"]
     return stamps
 
 
 def launch(env, state, *, count_comparisons=False):
-    with closing(sqlite3.connect(state)) as db, db:
-        db.execute("""UPDATE settings SET value=json_set(value,'$.mainView','libraryPanels')
-                      WHERE key='mainWindow.view' AND json_valid(value)""")
-    # The interpreter starts outside the measured exec-to-input interval.
+    # The interpreter starts outside the measured exec-to-ready interval.
     wrapper = ("import os,sys,time; "
                "os.environ.update({'LD_PRELOAD':sys.argv[1]} if sys.argv[1] else {}); "
                "origin=time.monotonic_ns(); os.environ['MUZAITEN_START_NS']=str(origin); "
                "print('boot-origin', origin, os.getpid(), flush=True); os.execv(sys.argv[2],sys.argv[2:])")
     counter = str(args.counter.resolve(strict=True)) if count_comparisons else ""
-    command = [sys.executable, "-Ic", wrapper, counter, str(build / "muzaiten-qt-fixture"), "-testability"]
+    command = [sys.executable, "-Ic", wrapper, counter, str(runtime_bin), "--startup-probe"]
     p = subprocess.run(command, env=env, capture_output=True, text=True, timeout=25)
-    if p.returncode or not re.search(r"^boot-witness restored \d+ 1$", p.stdout, re.M):
-        raise RuntimeError(f"launch or visible queue failed ({p.returncode})\n{p.stdout[-500:]}\n{p.stderr[-4000:]}")
+    if p.returncode:
+        raise RuntimeError(f"runtime startup probe failed ({p.returncode})\n{p.stdout[-500:]}\n{p.stderr[-4000:]}")
     origin, pid = map(int, re.search(r"^boot-origin (\d+) (\d+)$", p.stdout, re.M).groups())
-    result = {name: (int(t) - origin) / 1e6 for name, t in re.findall(r"^boot-witness (frame|navigation) (\d+) 1$", p.stdout, re.M)}
-    assert 0 < result["frame"] <= result["navigation"]
+    report = next(json.loads(line) for line in p.stdout.splitlines() if line.startswith("{"))
+    assert report.get("ok") is True, report
+    phases = {row["phase"]: float(row["ms"]) for row in report["phases"] if row.get("ok")}
+    assert "runtime_ready" in phases and "queue_restored" in phases, phases
+    result = {"queue_restored": phases["queue_restored"], "runtime_ready": phases["runtime_ready"]}
+    assert 0 < result["queue_restored"] <= result["runtime_ready"]
     if env.get("MUZAITEN_STARTUP_TIMING") != "1":
         assert not any(line.startswith("startup ") for line in p.stderr.splitlines())
     count = int(re.search(rf"^boot-comparisons {pid} (\d+)$", p.stdout, re.M)[1]) if counter else None
-    result["storage_guard"] = bool(re.search(r"^boot-witness storage_guard [0-9]+ 1$", p.stdout, re.M))
     if counter:
         sql = re.search(rf"^boot-sql {pid} (\d+) (\d+) (\d+)$", p.stdout, re.M)
         assert sql and int(sql[1]) > 0, "SQLite preparation was not observed"
@@ -180,43 +178,30 @@ def observe_discovery(env, state, executable, manifest):
     return sample, timing, comparisons, opened
 
 
-def validate_timing(sample, lines):
-    stamps = timing_stamps(lines)
-    assert stamps["first_frame"] <= sample["frame"] <= stamps["first_input_handled"] <= sample["navigation"]
-    return stamps
-
-
 def main():
     case = LegacyCutover()
     args.result.unlink(missing_ok=True)
     try:
         env, state = prepare(case)
-        env.update(LD_LIBRARY_PATH=str(args.driver.resolve(strict=True).parent), MUZAITEN_WITNESS_ROWS=str(QUEUE_ROWS))
         if args.probe in ("shutdown", "middle-wal"):
             sys.path.insert(0, str(Path(__file__).resolve().parent))
             import interruption
             if args.probe == "shutdown":
-                evidence = interruption.shutdown(build / "muzaiten-qt-fixture", env, state)
+                evidence = interruption.shutdown(runtime_bin, env, state)
             else:
-                evidence = interruption.middle_wal(build / "muzaiten-qt-fixture", env, state, case.root)
+                evidence = interruption.middle_wal(runtime_bin, env, state, case.root)
             args.result.write_text(json.dumps(evidence, indent=2) + "\n")
             return
         executable = helper(case.root)
         manifest_path = executable.with_name("boot.extension.json")
         env["MUZAITEN_EXTENSIONS_PATH"] = str(executable.parent)
         timed_env = dict(env, MUZAITEN_STARTUP_TIMING="1")
-        # Warm the private registry, fonts and stores outside the measured samples.
+        # Warm the private registry and stores outside the measured samples.
         warmup, timing, comparisons, opens = observe_discovery(timed_env, state, executable, manifest_path)
         manifest_opens, helper_opens = opens[manifest_path], opens[executable]
         if args.probe:
             evidence = dict(warmup)
-            if args.probe == "window":
-                phases = {line.split()[1]: float(line.split()[2]) for line in timing if line.startswith("startup ")}
-                evidence.update(first_frame=phases["first_frame"], storage_ready=phases["storage_ready"])
-                assert phases["first_frame"] < phases["storage_ready"], phases
-            elif args.probe == "input":
-                assert warmup["storage_guard"], "Queue was not navigable with Clear queue disabled during startup"
-            elif args.probe == "queue":
+            if args.probe == "queue":
                 assert 0 < warmup["observation_prepares"] < 100, warmup
             elif args.probe == "source":
                 # Clean launches skip the scan. A changed file stamp requires
@@ -248,22 +233,21 @@ def main():
             print(args.probe, evidence, flush=True)
             return
         samples = [launch(env, state)[0] for _ in range(args.samples)]
-        medians = {key: statistics.median(s[key] for s in samples) for key in ("frame", "navigation")}
+        medians = {key: statistics.median(s[key] for s in samples) for key in ("queue_restored", "runtime_ready")}
         errors = []
         if comparisons is not None and not 0 < comparisons <= COMPARISON_LIMIT:
             errors.append(f"{comparisons} occurrence comparisons outside 1..{COMPARISON_LIMIT}")
         if not manifest_opens or helper_opens:
             errors.append(f"discovery opened manifest {manifest_opens} times and disabled executable {helper_opens} times")
-        if not args.benchmark and medians["navigation"] > MEDIAN_CEILING_MS:
-            errors.append(f"median navigation exceeded {MEDIAN_CEILING_MS} ms")
+        if not args.benchmark and medians["runtime_ready"] > MEDIAN_CEILING_MS:
+            errors.append(f"median runtime_ready exceeded {MEDIAN_CEILING_MS} ms")
         result = dict(scenario=args.scenario, rows=QUEUE_ROWS, recordings=1500, samples=samples, median_ms=medians,
                       median_ceiling_ms=MEDIAN_CEILING_MS, target_ms=INTERACTIVE_TARGET_MS,
-                      met_target=medians["navigation"] <= INTERACTIVE_TARGET_MS, benchmark=args.benchmark,
+                      met_target=medians["runtime_ready"] <= INTERACTIVE_TARGET_MS, benchmark=args.benchmark,
                       occurrence_comparisons=comparisons, comparison_limit=COMPARISON_LIMIT if comparisons is not None else None,
                       helper_opens=helper_opens, manifest_opens=manifest_opens)
         if not errors:
-            assert warmup["storage_guard"], warmup
-            validate_timing(warmup, timing)
+            timing_stamps(timing)
             if args.scenario == "helper":
                 with executable.open("rb") as stream:
                     binary_hash = hashlib.file_digest(stream, "sha256").digest()
@@ -272,8 +256,8 @@ def main():
                 with closing(sqlite3.connect(state)) as db, db:
                     db.execute("INSERT OR REPLACE INTO settings VALUES('extensions/approval/boot.idle',?,?)",
                                (approval, legacy_fixture.UPDATED))
-                approved, timing, _ = launch(timed_env, state)
-                stamps = validate_timing(approved, timing)
+                _, timing, _ = launch(timed_env, state)
+                stamps = timing_stamps(timing)
                 assert stamps["queue_restored"] <= stamps["approval_checks_scheduled"]
         result["passed"] = not errors
         args.result.write_text(json.dumps(result, indent=2) + "\n")

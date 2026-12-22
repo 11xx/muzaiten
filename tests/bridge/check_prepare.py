@@ -184,8 +184,7 @@ os._exit(0)
                            [("active", "Published title"), ("incomplete", "Unpublished replacement")])
             db.execute("INSERT INTO mpd_catalogues(source,batch,music_directory,config_path)"
                        " VALUES('source','active','/synthetic','/synthetic/config')")
-        self.run_cli(APP, "--demo-screens", self.root.parent / "screens", "--demo-size", "640x480",
-                     "--demo-file-explorer-system-path", self.root)
+        self.run_cli(APP, "--startup-probe")
         media = self.data / "media"
         rating_paths = {number: legacy_fixture.track(number) for number in legacy_fixture.RATINGS}
         with connect(self.library) as lib, lib, connect(self.history) as history, history:

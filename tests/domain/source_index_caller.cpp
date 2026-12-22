@@ -15,8 +15,8 @@
 #include "runtime/LibraryReader.h"
 #include "runtime/LibraryWriter.h"
 #include "runtime/QueueSession.h"
+#include "runtime/RatingSyncService.h"
 #include "scanner/ArtworkCache.h"
-#include "ui/MainWindow.h"
 #include "app/AppPaths.h"
 #include "app/RadioPreparation.h"
 #include "features/FeatureStoreLock.h"
@@ -24,25 +24,16 @@
 #include <QLockFile>
 #include <QUrl>
 
-#include <QAction>
-#include <QDialog>
-#include <QInputDialog>
-#include <QLabel>
-#include <QPushButton>
-#include <QPixmap>
-#include <QTableWidget>
 #include "scanner/CoreRatingMirror.h"
 #include "domain/binding/FileContentProof.h"
 #include "domain/binding/LocalBindingRestore.h"
 
-#include <QApplication>
 #include <QBuffer>
+#include <QCoreApplication>
 #include <QEventLoop>
 #include <QElapsedTimer>
 #include <QCryptographicHash>
 #include <QDir>
-#include <QImage>
-#include <QImageWriter>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -52,6 +43,7 @@
 #include <QTemporaryDir>
 #include <QThread>
 #include <QTimer>
+#include <png.h>
 #include <sqlite3.h>
 #include <taglib/fileref.h>
 #include <taglib/flacfile.h>
@@ -3109,93 +3101,119 @@ void useRatingReview(ScanRuntime &runtime, const QString &file, const QString &a
         require(QTest::qWaitFor([&] { return runtime.caller.player()->currentTrack().path == anchor; }, 5000),
             "The isolated player did not hold the selected recording");
     }
-    const auto &environment = runtime.caller.environment();
-    const LibraryReader::Paths paths{environment.libraryPath, environment.playlistPath,
-        environment.historyPath, environment.featuresPath, environment.selectedHistory, environment.scrobbleDelivery};
-    LibraryReader reader(paths, environment.localCatalogue, nullptr);
-    LibraryWriter writer(paths);
-    ArtworkCache artwork(QDir(AppPaths::cacheDir()).filePath(u"artwork.sqlite"_s));
-    bool readerStopped = false, writerStopped = false, artworkStopped = false;
-    QObject::connect(&reader, &LibraryReader::stopped, &runtime.caller, [&] { readerStopped = true; });
-    QObject::connect(&writer, &LibraryWriter::stopped, &runtime.caller, [&] { writerStopped = true; });
-    QObject::connect(&artwork, &ArtworkCache::stopped, &runtime.caller, [&] { artworkStopped = true; });
-    const auto retire = qScopeGuard([&] {
-        reader.stop();
-        writer.stop();
-        artwork.beginShutdown();
-        (void)QTest::qWaitFor([&] { return readerStopped && writerStopped && artworkStopped; }, 8000);
-    });
-    MainWindow window(&runtime.caller, &reader, &writer, environment.stateSettings.get(), environment.librarySettings.get(), &artwork);
-    QAction *entry = nullptr;
-    for (auto *candidate : window.findChildren<QAction *>())
-        if (candidate->text() == u"Pending rating writes"_s) entry = candidate;
-    require(entry != nullptr, "The normal Rating tags menu has no pending writes action");
-    entry->trigger();
-    QDialog *review = nullptr;
-    require(QTest::qWaitFor([&] {
-        for (auto *candidate : window.findChildren<QDialog *>())
-            if (candidate->windowTitle() == u"Pending rating writes"_s) review = candidate;
-        return review != nullptr;
-    }, 5000), "The native rating review dialog did not open");
-    const auto button = [&](const QString &text) -> QPushButton * {
-        for (auto *candidate : review->findChildren<QPushButton *>())
-            if (candidate->text() == text) return candidate;
-        return nullptr;
+
+    const bool recordingReview = !anchor.isEmpty();
+    const Track currentTrack = recordingReview ? runtime.caller.player()->currentTrack() : Track{};
+    std::string recordingId;
+    std::optional<std::string> splitId;
+    std::vector<d::RatingReviewRow> rows;
+    std::vector<d::RatingSplitChoice> splits;
+
+    const auto fetchReview = [&]() -> QString {
+        QString errorOut;
+        bool done = false;
+        if (recordingReview) {
+            runtime.caller.post([&](AppCore &app) {
+                app.ratingSyncService()->reviewRecording(currentTrack, recordingId, splitId,
+                    [&](std::string id, std::vector<d::RatingReviewRow> result,
+                        std::vector<d::RatingSplitChoice> options, QString error) mutable {
+                        QMetaObject::invokeMethod(&runtime.caller, [&, id = std::move(id), result = std::move(result),
+                            options = std::move(options), error = std::move(error)]() mutable {
+                            if (error.isEmpty()) {
+                                recordingId = std::move(id);
+                                splits = std::move(options);
+                                rows = std::move(result);
+                            } else {
+                                rows.clear();
+                                splits.clear();
+                            }
+                            errorOut = error;
+                            done = true;
+                        }, Qt::QueuedConnection);
+                    });
+            });
+        } else {
+            runtime.caller.post([&](AppCore &app) {
+                app.ratingSyncService()->review(std::nullopt,
+                    [&](std::vector<d::RatingReviewRow> result, QString error) mutable {
+                        QMetaObject::invokeMethod(&runtime.caller, [&, result = std::move(result), error = std::move(error)]() mutable {
+                            rows = error.isEmpty() ? std::move(result) : std::vector<d::RatingReviewRow>{};
+                            errorOut = error;
+                            done = true;
+                        }, Qt::QueuedConnection);
+                    });
+            });
+        }
+        require(QTest::qWaitFor([&] { return done; }, 5000), "Rating review query timed out");
+        return errorOut;
     };
-    const auto press = [&](const QString &text) {
-        require(QTest::qWaitFor([&] { return button(text) && button(text)->isEnabled(); }, 5000),
-            "The requested file resolution is unavailable: " + text.toStdString());
-        button(text)->click();
-    };
-    if (!anchor.isEmpty()) {
-        press(u"Current recording copies"_s);
-        require(QTest::qWaitFor([&] { return review->windowTitle() == u"Recording rating differences"_s; }, 5000),
-            "The selected recording differences did not open");
-    }
+
+    const QString initialError = fetchReview();
+    require(initialError.isEmpty(), "Rating review query failed: " + initialError.toStdString());
+
     if (mode == u"split"_s || mode == u"earlier"_s) {
-        const auto text = mode == u"split"_s ? u"Split recording match…"_s : u"Earlier splits…"_s;
-        require(QTest::qWaitFor([&] { return button(text) && button(text)->isEnabled(); }, 5000),
-            "Rating split action was not offered");
-        QTimer accept;
-        QObject::connect(&accept, &QTimer::timeout, review, [&] {
-            if (auto *dialog = review->findChild<QInputDialog *>()) dialog->accept();
-        });
-        accept.start(10);
-        press(text);
-        require(QTest::qWaitFor([&] { return review->windowTitle() == u"Rating corrections"_s; }, 5000),
-            "Native split did not open the correction review");
+        const bool previous = (mode == u"earlier"_s);
+        std::optional<std::string> chosenLink;
+        for (const auto &choice : splits) {
+            if (choice.split == previous) {
+                chosenLink = choice.link;
+                break;
+            }
+        }
+        require(chosenLink.has_value(), "Rating split action was not offered");
+        if (previous) {
+            splitId = *chosenLink;
+        } else {
+            QString splitError;
+            bool splitDone = false;
+            runtime.caller.post([&, link = *chosenLink](AppCore &app) {
+                app.ratingSyncService()->splitRecording(link, [&](std::string id, QString error) mutable {
+                    QMetaObject::invokeMethod(&runtime.caller, [&, id = std::move(id), error = std::move(error)]() mutable {
+                        if (error.isEmpty()) splitId = std::move(id);
+                        splitError = error;
+                        splitDone = true;
+                    }, Qt::QueuedConnection);
+                });
+            });
+            require(QTest::qWaitFor([&] { return splitDone; }, 5000), "Rating split timed out");
+            require(splitError.isEmpty(), "Rating split failed: " + splitError.toStdString());
+        }
+        const QString splitReviewErr = fetchReview();
+        require(splitReviewErr.isEmpty(), "Split review query failed: " + splitReviewErr.toStdString());
     }
-    auto *table = review->findChild<QTableWidget *>();
-    require(table, "The file review table was absent");
+
     if (action == u"No differences"_s) {
-        require(QTest::qWaitFor([&] {
-            for (auto *label : review->findChildren<QLabel *>())
-                if (label->text().startsWith(mode == u"split"_s || mode == u"earlier"_s
-                        ? u"No attributable file corrections"_s : u"No unresolved rating differences"_s)) return true;
-            return false;
-        }, 5000), "A decided or externally changed file appeared as a fresh proposal");
+        require(rows.empty(), "A decided or externally changed file appeared as a fresh proposal");
         return;
     }
-    const bool displayed = QTest::qWaitFor([&] {
-        for (int row = 0; row < table->rowCount(); ++row) {
-            if (table->item(row, 0)->toolTip() != file) continue;
-            if (!anchor.isEmpty() && table->item(row, 5)->text().isEmpty()) continue;
+
+    std::optional<d::RatingReviewRow> matched;
+    const auto findRow = [&]() -> bool {
+        for (const auto &entry : rows) {
+            const auto entryPath = QString::fromStdString(entry.path.empty() ? entry.target.file : entry.path);
+            if (entryPath != file) continue;
+            if (!anchor.isEmpty() && entry.binding.isEmpty()) continue;
             if (mode == u"split"_s || mode == u"earlier"_s) {
-                const auto prior = table->item(row, 2)->text();
-                if (!prior.contains(u"RATING = 85"_s) && !prior.contains(u"FMPS_RATING = 0.8500"_s)) continue;
+                if (!entry.intendedFields.contains(u"RATING = 85"_s)
+                    && !entry.intendedFields.contains(u"FMPS_RATING = 0.8500"_s)) continue;
             }
-            table->selectRow(row);
+            matched = entry;
             return true;
         }
         return false;
-    }, 5000);
-    if (!displayed) {
-        for (const auto *label : review->findChildren<QLabel *>())
-            std::cerr << "Rating review message " << label->text().toStdString() << '\n';
-        for (int row = 0; row < table->rowCount(); ++row)
-            std::cerr << "Rating review row " << table->item(row, 0)->toolTip().toStdString() << " "
-                << table->item(row, 2)->text().toStdString() << '\n';
-        // A stale selection names the placement the player holds and the current one.
+    };
+
+    if (!findRow()) {
+        for (int attempt = 0; attempt < 25 && !matched; ++attempt) {
+            QTest::qWait(50);
+            if (fetchReview().isEmpty() && findRow()) break;
+        }
+    }
+    if (!matched) {
+        for (const auto &entry : rows) {
+            std::cerr << "Rating review row " << (entry.path.empty() ? entry.target.file : entry.path)
+                << " " << entry.intendedFields.toStdString() << '\n';
+        }
         const auto describe = [](const Track &track) {
             if (!track.localFile) return std::string("no local file");
             return track.localFile->id.toStdString() + " version " + std::to_string(track.localFile->placementVersion);
@@ -3215,12 +3233,24 @@ void useRatingReview(ScanRuntime &runtime, const QString &file, const QString &a
         for (const auto &notice : runtime.notices) std::cerr << "Runtime notice " << notice.toStdString() << '\n';
         throw std::runtime_error("The requested file and its captured basis were absent in review");
     }
-    const auto screenshots = qEnvironmentVariable("MZT_TEST_RATING_SHOTS");
-    if (!screenshots.isEmpty()) {
-        const auto fileName = (mode.isEmpty() ? u"pending"_s : mode) + u"-"_s + action + u".png"_s;
-        require(review->grab().save(QDir(screenshots).filePath(fileName)), "Could not save the offscreen rating review");
-    }
+
     if (action == u"Preview"_s) return;
+
+    const auto resolveRow = [&](bool write) -> QString {
+        QString resolveError;
+        bool resolveDone = false;
+        runtime.caller.post([&, row = *matched, write](AppCore &app) {
+            app.ratingSyncService()->resolve(row, write, [&](QString error) {
+                QMetaObject::invokeMethod(&runtime.caller, [&, error = std::move(error)] {
+                    resolveError = error;
+                    resolveDone = true;
+                }, Qt::QueuedConnection);
+            });
+        });
+        require(QTest::qWaitFor([&] { return resolveDone; }, 10000), "Rating resolve timed out");
+        return resolveError;
+    };
+
     if (action == u"Refuse stale correction"_s) {
         auto edited = fileContents(file);
         require(edited.contains("TITLE=Rating fixture"), "The unrelated fixture tag was missing");
@@ -3229,16 +3259,17 @@ void useRatingReview(ScanRuntime &runtime, const QString &file, const QString &a
         require(source.open(QIODevice::WriteOnly | QIODevice::Truncate) && source.write(edited) == edited.size(),
             "Could not edit a disposable rating fixture");
         source.close();
-        press(u"Apply correction"_s);
-        require(QTest::qWaitFor([&] {
-            for (auto *label : review->findChildren<QLabel *>())
-                if (label->text().contains(u"no longer matches"_s)) return true;
-            return false;
-        }, 5000), "An intervening unrelated tag edit was treated as correction authority");
+        const QString err = resolveRow(true);
+        require(err.contains(u"no longer matches"_s),
+            "An intervening unrelated tag edit was treated as correction authority");
         require(fileContents(file) == edited, "A stale correction changed the newer file");
         return;
     }
-    press(action);
+
+    const bool shouldApply = (action == u"Apply"_s || action == u"Apply correction"_s);
+    require(shouldApply || action == u"Keep file"_s, "Unexpected rating review action: " + action.toStdString());
+    const QString resolveErr = resolveRow(shouldApply);
+    require(resolveErr.isEmpty(), "Rating resolve failed: " + resolveErr.toStdString());
     QTest::qWait(50);
 }
 
@@ -9148,15 +9179,34 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     const auto cleanArt = qScopeGuard([&] { QDir(artRoot).removeRecursively(); });
                     require(QDir().mkpath(artAlbum), "Could not create large-artwork regression root");
 
-                    QImage cover(1850, 1850, QImage::Format_RGB888);
-                    cover.fill(QColor(0x2a, 0x5c, 0x8f));
+                    constexpr int coverWidth = 1850;
+                    constexpr int coverHeight = 1850;
                     QByteArray pngBytes;
                     {
-                        QBuffer pngBuffer(&pngBytes);
-                        require(pngBuffer.open(QIODevice::WriteOnly), "Could not open PNG buffer for large artwork");
-                        QImageWriter writer(&pngBuffer, "png");
-                        writer.setCompression(0);
-                        require(writer.write(cover), "Could not encode uncompressed PNG for large artwork");
+                        png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+                        require(png != nullptr, "Could not create libpng write struct");
+                        png_infop info = png_create_info_struct(png);
+                        require(info != nullptr, "Could not create libpng info struct");
+                        const auto freePng = qScopeGuard([&] { png_destroy_write_struct(&png, &info); });
+                        require(setjmp(png_jmpbuf(png)) == 0, "libpng write failed for large artwork");
+                        png_set_write_fn(png, &pngBytes,
+                            [](png_structp p, png_bytep data, png_size_t length) {
+                                static_cast<QByteArray *>(png_get_io_ptr(p))->append(
+                                    reinterpret_cast<const char *>(data), static_cast<qsizetype>(length));
+                            },
+                            [](png_structp) {});
+                        png_set_compression_level(png, 0);
+                        png_set_IHDR(png, info, coverWidth, coverHeight, 8, PNG_COLOR_TYPE_RGB,
+                            PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+                        png_write_info(png, info);
+                        std::vector<png_byte> row(static_cast<std::size_t>(coverWidth) * 3U);
+                        for (int x = 0; x < coverWidth; ++x) {
+                            row[static_cast<std::size_t>(x) * 3U + 0U] = 0x2a;
+                            row[static_cast<std::size_t>(x) * 3U + 1U] = 0x5c;
+                            row[static_cast<std::size_t>(x) * 3U + 2U] = 0x8f;
+                        }
+                        for (int y = 0; y < coverHeight; ++y) png_write_row(png, row.data());
+                        png_write_end(png, nullptr);
                     }
                     require(pngBytes.size() > 9 * 1024 * 1024 + 512 * 1024,
                         "Synthetic embedded PNG artwork must exceed 9.5 MiB");
@@ -9168,8 +9218,8 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         auto *pic = new TagLib::FLAC::Picture();
                         pic->setType(TagLib::FLAC::Picture::FrontCover);
                         pic->setMimeType("image/png");
-                        pic->setWidth(cover.width());
-                        pic->setHeight(cover.height());
+                        pic->setWidth(coverWidth);
+                        pic->setHeight(coverHeight);
                         pic->setColorDepth(24);
                         pic->setData(TagLib::ByteVector(pngBytes.constData(),
                             static_cast<unsigned int>(pngBytes.size())));
@@ -9203,8 +9253,8 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                             auto *pic = new TagLib::FLAC::Picture();
                             pic->setType(TagLib::FLAC::Picture::BackCover);
                             pic->setMimeType("image/png");
-                            pic->setWidth(cover.width());
-                            pic->setHeight(cover.height());
+                            pic->setWidth(coverWidth);
+                            pic->setHeight(coverHeight);
                             pic->setColorDepth(24);
                             pic->setData(TagLib::ByteVector(pngBytes.constData(),
                                 static_cast<unsigned int>(pngBytes.size())));
@@ -12972,7 +13022,7 @@ int nestedMountRegression(const char *scratchPath)
 
 int main(int argc, char **argv)
 {
-    QApplication application(argc, argv);
+    QCoreApplication application(argc, argv);
     sqlite3_auto_extension(reinterpret_cast<void (*)()>(instrument));
     try {
         if (argc == 4 && std::string_view(argv[1]) == "--drop-capture-ack") return dropAck(argv[2], argv[3]);

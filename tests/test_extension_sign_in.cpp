@@ -1,18 +1,16 @@
 #include "RuntimeFixture.h"
+#include "extensions/ExtensionAuth.h"
 #include "extensions/ExtensionHost.h"
-#include "ui/ExtensionsDialog.h"
 
-#include <QComboBox>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QLabel>
-#include <QLineEdit>
-#include <QPushButton>
+#include <QProcess>
 #include <QSignalSpy>
-#include <QTableWidget>
+#include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QUuid>
 #include <atomic>
 
 using namespace Qt::StringLiterals;
@@ -31,6 +29,138 @@ void captureMessages(QtMsgType type, const QMessageLogContext &context, const QS
     if (protectedValue(message)) leaked = true;
     else if (originalHandler) originalHandler(type, context, message);
 }
+
+bool openSignInUrl(const QUrl &url)
+{
+    if (url.isEmpty()) return false;
+    const auto program = QStandardPaths::findExecutable(u"xdg-open"_s);
+    if (program.isEmpty()) return false;
+    QProcess launcher;
+    launcher.setProgram(program);
+    launcher.setArguments({url.toString(QUrl::FullyEncoded)});
+    launcher.setStandardInputFile(QProcess::nullDevice());
+    launcher.setStandardOutputFile(QProcess::nullDevice());
+    launcher.setStandardErrorFile(QProcess::nullDevice());
+    return launcher.startDetached();
+}
+
+// Headless equivalent of a frontend sign-in driver over CoreClient/ExtensionHost.
+class SignInDriver final : public QObject {
+public:
+    explicit SignInDriver(CoreClient &client, ExtensionHost *host) : m_client(client)
+    {
+        connect(&m_client, &CoreClient::extensionsChanged, this, [this] {
+            if (!m_owner.isEmpty()) refresh();
+        });
+        if (host) {
+            connect(host, &ExtensionHost::signInChanged, this, [this](const QString &id) {
+                if (!m_owner.isEmpty() && id == m_extension) refresh();
+            });
+        }
+    }
+
+    bool active() const { return !m_owner.isEmpty(); }
+    const ExtensionSignIn::View &view() const { return m_view; }
+    bool hasPrompt() const
+    {
+        return !m_owner.isEmpty() && m_view.state == ExtensionSignIn::State::Pending && m_view.prompt.has_value();
+    }
+    bool waitingForCallback() const { return hasPrompt() && m_view.prompt->waiting; }
+
+    bool begin(const QString &id, const ExtensionConnectionRef &ref)
+    {
+        m_extension = id;
+        m_owner = QUuid::createUuid().toString(QUuid::Id128);
+        m_view = {};
+        std::optional<bool> started;
+        m_client.queryValue(this, [id, ref, owner = m_owner](AppCore &core) {
+            return core.extensionHost() && core.extensionHost()->beginSignIn(id, ref, owner);
+        }, [this, owner = m_owner, &started](Async::Result<bool> result) {
+            started = result.ok() && *result.value;
+            if (owner != m_owner) return;
+            if (!*started) {
+                m_owner.clear();
+                m_view.state = ExtensionSignIn::State::Unavailable;
+                return;
+            }
+            refresh();
+        });
+        return QTest::qWaitFor([&started] { return started.has_value(); }, 5000) && *started;
+    }
+
+    void cancel()
+    {
+        if (m_owner.isEmpty()) return;
+        const QString id = m_extension;
+        const QString owner = m_owner;
+        m_owner.clear();
+        m_view = {};
+        m_view.state = ExtensionSignIn::State::Cancelled;
+        m_client.post([id, owner](AppCore &core) {
+            if (auto *host = core.extensionHost()) host->cancelSignIn(id, owner);
+        });
+    }
+
+    void answer(const QString &value = {})
+    {
+        QVERIFY(hasPrompt());
+        const QString ticket = m_view.prompt->ticket;
+        const QString id = m_extension;
+        const QString owner = m_owner;
+        m_client.post([id, owner, ticket, value](AppCore &core) {
+            if (auto *host = core.extensionHost()) host->answerSignIn(id, owner, ticket, value);
+        });
+    }
+
+    void launch()
+    {
+        QVERIFY(hasPrompt());
+        const QString ticket = m_view.prompt->ticket;
+        const QString id = m_extension;
+        const QString owner = m_owner;
+        m_client.queryValue(this, [id, owner, ticket](AppCore &core) {
+            auto *host = core.extensionHost();
+            return host ? host->prepareSignInLaunch(id, owner, ticket) : std::shared_ptr<ExtensionSignIn::Launch>{};
+        }, [this, id, owner, ticket](Async::Result<std::shared_ptr<ExtensionSignIn::Launch>> result) {
+            if (owner != m_owner) return;
+            const auto permit = result.ok() ? *result.value : std::shared_ptr<ExtensionSignIn::Launch>{};
+            if (!permit) { refresh(); return; }
+            const QUrl url = permit->claim();
+            const bool opened = openSignInUrl(url);
+            m_client.post([id, owner, ticket, opened](AppCore &core) {
+                if (auto *host = core.extensionHost()) host->signInLaunched(id, owner, ticket, opened);
+            });
+        });
+    }
+
+    void refresh()
+    {
+        if (m_owner.isEmpty()) return;
+        if (m_querying) { m_dirty = true; return; }
+        m_querying = true;
+        m_client.queryValue(this, [id = m_extension, owner = m_owner](AppCore &core) {
+            return core.extensionHost() ? core.extensionHost()->signInView(id, owner) : ExtensionSignIn::View{};
+        }, [this, owner = m_owner](Async::Result<ExtensionSignIn::View> result) {
+            m_querying = false;
+            const bool dirty = std::exchange(m_dirty, false);
+            if (owner == m_owner) {
+                m_view = result.ok() ? *result.value : ExtensionSignIn::View{};
+                if (m_view.state != ExtensionSignIn::State::Pending) {
+                    m_owner.clear();
+                }
+            }
+            if (dirty) refresh();
+        });
+    }
+
+private:
+    CoreClient &m_client;
+    QString m_extension;
+    QString m_owner;
+    ExtensionSignIn::View m_view;
+    bool m_querying = false;
+    bool m_dirty = false;
+};
 
 class SignInFixture {
 public:
@@ -115,26 +245,7 @@ printf '%s\n' synthetic-url-sentinel >&2
         return !leaked;
     }
 };
-
-QPushButton *signIn(ExtensionsDialog &dialog) { return dialog.findChild<QPushButton *>(u"extensionSignIn"_s); }
-QDialog *sheet(ExtensionsDialog &dialog)
-{
-    for (auto *prompt : dialog.findChildren<QDialog *>(u"extensionSignInPrompt"_s)) if (prompt->isVisible()) return prompt;
-    return nullptr;
-}
-QPushButton *accept(ExtensionsDialog &dialog)
-{
-    auto *prompt = sheet(dialog);
-    return prompt ? prompt->findChild<QPushButton *>(u"extensionSignInAccept"_s) : nullptr;
-}
-bool waitingForCallback(ExtensionsDialog &dialog)
-{
-    auto *prompt = sheet(dialog);
-    return prompt && std::ranges::any_of(prompt->findChildren<QLabel *>(), [](const auto *label) {
-        return label->text() == u"Waiting for the browser callback."_s;
-    });
-}
-}
+} // namespace
 
 class ExtensionSignInTest final : public QObject {
     Q_OBJECT
@@ -171,27 +282,25 @@ private slots:
         QTRY_VERIFY(fixture.runtime.client().player()->queue().size() == 1);
         QVERIFY(fixture.approveConnect(id, false));
         QTRY_VERIFY(fixture.checks().contains(u"capability_denied"_s));
-        ExtensionsDialog manager(&fixture.runtime.client());
-        manager.show();
-        QTRY_VERIFY(manager.findChild<QTableWidget *>()->rowCount() == 1);
-        QVERIFY(!signIn(manager)->isEnabled());
+        QVERIFY(!fixture.status(id).signInAvailable);
         QVERIFY(!fixture.host()->handleIpc(u"extensions-sign-in"_s, {{u"id"_s, id}}).value(u"ok"_s).toBool());
         QVERIFY(!fixture.checks().contains(u"begun"_s));
         QVERIFY(fixture.approveConnect(id, true));
         QTRY_VERIFY(fixture.checks().contains(u"interaction_unavailable"_s));
-        QTRY_VERIFY(signIn(manager)->isEnabled());
-        QVERIFY(!sheet(manager));
-        QTest::mouseClick(signIn(manager), Qt::LeftButton);
-        QTRY_VERIFY(accept(manager));
+        QTRY_VERIFY(fixture.status(id).signInAvailable && !fixture.status(id).connections.isEmpty());
+
+        SignInDriver driver(fixture.runtime.client(), fixture.host());
+        QVERIFY(!driver.hasPrompt());
+        QVERIFY(driver.begin(id, fixture.status(id).connections.first().ref));
+        QTRY_VERIFY(driver.hasPrompt());
         QVERIFY(fixture.checks().contains(u"begun"_s));
         QVERIFY(fixture.checks().contains(u"foreign-flow"_s));
         QVERIFY(fixture.checks().contains(u"foreign-generation"_s));
         QVERIFY(fixture.checks().contains(u"unsafe-url"_s));
-        for (const auto *label : sheet(manager)->findChildren<QLabel *>())
-            QCOMPARE(label->textFormat(), Qt::PlainText);
-        QTest::mouseClick(accept(manager), Qt::LeftButton);
+        QVERIFY(std::holds_alternative<ExtensionSignIn::Confirm>(driver.view().prompt->form));
+        driver.answer();
         QTRY_COMPARE(fixture.checks().count(u"confirmed"_s), 1);
-        QTRY_VERIFY(!sheet(manager) && signIn(manager)->isEnabled());
+        QTRY_VERIFY(!driver.active() && fixture.status(id).signInAvailable);
         QVERIFY(fixture.status().readiness.front().state == ExtensionReadiness::State::NeedsSignIn);
         QCOMPARE(fixture.runtime.client().player()->queue().size(), 1);
         QCOMPARE(fixture.runtime.client().player()->queue().front().path, queued.path);
@@ -223,52 +332,60 @@ private slots:
         QVERIFY(fixture.add(id, mode));
         QVERIFY(fixture.start());
         QVERIFY(fixture.approveConnect(id, true));
-        ExtensionsDialog manager(&fixture.runtime.client());
-        manager.show();
-        QTRY_VERIFY(signIn(manager)->isEnabled());
-        QTest::mouseClick(signIn(manager), Qt::LeftButton);
-        QTRY_VERIFY(accept(manager));
+        QTRY_VERIFY(fixture.status(id).signInAvailable && !fixture.status(id).connections.isEmpty());
+
+        SignInDriver driver(fixture.runtime.client(), fixture.host());
+        QVERIFY(driver.begin(id, fixture.status(id).connections.first().ref));
+        QTRY_VERIFY(driver.hasPrompt());
+
+        QString answerValue;
+        bool isLaunch = false;
         if (mode == u"choose"_s) {
-            auto *choices = sheet(manager)->findChild<QComboBox *>();
-            QVERIFY(choices);
-            QCOMPARE(choices->itemText(0), u"<b>One</b>"_s);
-            choices->setCurrentIndex(1);
+            const auto *choices = std::get_if<ExtensionSignIn::Choose>(&driver.view().prompt->form);
+            QVERIFY(choices != nullptr && choices->options.size() >= 2);
+            QCOMPARE(choices->options.at(0).label, u"<b>One</b>"_s);
+            answerValue = choices->options.at(1).id;
         }
         if (mode == u"loopback"_s || mode == u"denied"_s) {
-            QTRY_VERIFY(accept(manager) && accept(manager)->text() == u"Open browser"_s);
+            QTRY_VERIFY(driver.hasPrompt() && std::holds_alternative<ExtensionSignIn::OpenUrl>(driver.view().prompt->form));
             QVERIFY(fixture.checks().contains(u"pre-consent-callback-rejected"_s));
             QVERIFY(fixture.checks().contains(u"foreign-ticket"_s));
+            isLaunch = true;
+        }
+        if (mode == u"open-url"_s || mode == u"device-code"_s) {
+            isLaunch = true;
         }
         if (mode == u"continued"_s) {
-            QTest::mouseClick(accept(manager), Qt::LeftButton);
-            QTRY_VERIFY(sheet(manager) && sheet(manager)->findChild<QLineEdit *>());
+            QVERIFY(std::holds_alternative<ExtensionSignIn::Confirm>(driver.view().prompt->form));
+            driver.answer();
+            QTRY_VERIFY(driver.hasPrompt() && std::holds_alternative<ExtensionSignIn::MaskedInput>(driver.view().prompt->form));
         }
         if (mode == u"masked-input"_s || mode == u"continued"_s) {
-            auto *field = sheet(manager)->findChild<QLineEdit *>();
-            QVERIFY(field);
-            QCOMPARE(field->echoMode(), QLineEdit::Password);
+            QVERIFY(std::holds_alternative<ExtensionSignIn::MaskedInput>(driver.view().prompt->form));
             if (mode == u"masked-input"_s) {
-                field->insert(QString(1025, u'x'));
-                QVERIFY(!accept(manager)->isEnabled());
-                field->setText(QString(513, u'é'));
-                QVERIFY(!accept(manager)->isEnabled());
+                QVERIFY(!ExtensionSignIn::validMaskedValue(QString(1025, u'x')));
+                QVERIFY(!ExtensionSignIn::validMaskedValue(QString(513, u'é')));
                 auto value = u"synthetic-masked-sentinel👩\u200d💻"_s;
                 value += QString(1024 - value.toUtf8().size(), u'x');
-                field->setText(value);
-                QVERIFY(accept(manager)->isEnabled());
+                QVERIFY(ExtensionSignIn::validMaskedValue(value));
+                answerValue = value;
             } else {
-                QTest::keyClicks(field, u"synthetic-masked-sentinel"_s);
+                answerValue = u"synthetic-masked-sentinel"_s;
+                QVERIFY(ExtensionSignIn::validMaskedValue(answerValue));
             }
         }
         if (mode == u"device-code"_s) {
-            const auto labels = sheet(manager)->findChildren<QLabel *>();
-            QVERIFY(std::ranges::any_of(labels, [](const auto *label) { return label->text() == u"synthetic-code-sentinel"_s; }));
+            const auto *device = std::get_if<ExtensionSignIn::DeviceCode>(&driver.view().prompt->form);
+            QVERIFY(device != nullptr);
+            QCOMPARE(device->code, u"synthetic-code-sentinel"_s);
         }
         QVERIFY(fixture.cleanDiagnostics());
         QVERIFY(fixture.launches().isEmpty());
-        QTest::mouseClick(accept(manager), Qt::LeftButton);
+        if (isLaunch) driver.launch();
+        else driver.answer(answerValue);
+
         QTRY_COMPARE(fixture.checks().count(outcome), 1);
-        QTRY_VERIFY(!sheet(manager) && signIn(manager)->isEnabled());
+        QTRY_VERIFY(!driver.active() && fixture.status(id).signInAvailable);
         if (mode == u"loopback"_s || mode == u"denied"_s) {
             QTRY_VERIFY(fixture.checks().contains(u"replay-closed"_s));
             QCOMPARE(fixture.checks().count(u"wrong-callback-rejected"_s), 3);
@@ -288,16 +405,15 @@ private slots:
         QVERIFY(fixture.add(first, u"confirm"_s) && fixture.add(second, u"confirm"_s));
         QVERIFY(fixture.start());
         QVERIFY(fixture.approveConnect(first, true) && fixture.approveConnect(second, true));
-        ExtensionsDialog left(&fixture.runtime.client()), right(&fixture.runtime.client());
-        left.show();
-        right.show();
-        QTRY_VERIFY(signIn(left)->isEnabled() && signIn(right)->isEnabled() && fixture.status(second).signInAvailable);
-        right.findChild<QTableWidget *>()->selectRow(1);
-        QTest::mouseClick(signIn(left), Qt::LeftButton);
-        QTest::mouseClick(signIn(right), Qt::LeftButton);
-        QTRY_VERIFY(accept(left) && accept(right));
-        sheet(left)->reject();
-        QTest::mouseClick(accept(right), Qt::LeftButton);
+        QTRY_VERIFY(fixture.status(first).signInAvailable && fixture.status(second).signInAvailable
+            && !fixture.status(first).connections.isEmpty() && !fixture.status(second).connections.isEmpty());
+
+        SignInDriver left(fixture.runtime.client(), fixture.host()), right(fixture.runtime.client(), fixture.host());
+        QVERIFY(left.begin(first, fixture.status(first).connections.first().ref));
+        QVERIFY(right.begin(second, fixture.status(second).connections.first().ref));
+        QTRY_VERIFY(left.hasPrompt() && right.hasPrompt());
+        left.cancel();
+        right.answer();
         QTRY_COMPARE(fixture.checks(first).count(u"cancelled"_s), 1);
         QTRY_COMPARE(fixture.checks(second).count(u"confirmed"_s), 1);
         QVERIFY(!fixture.checks(first).contains(u"confirmed"_s));
@@ -329,28 +445,27 @@ private slots:
         QVERIFY(fixture.add(id, mode));
         QVERIFY(fixture.start());
         QVERIFY(fixture.approveConnect(id, true));
-        ExtensionsDialog manager(&fixture.runtime.client());
-        manager.show();
-        QTRY_VERIFY(signIn(manager)->isEnabled());
+        QTRY_VERIFY(fixture.status(id).signInAvailable && !fixture.status(id).connections.isEmpty());
         const auto original = fixture.status().connections.first().ref;
         if (mode == u"open-url"_s) QVERIFY(QFile::remove(fixture.opener()));
-        QTest::mouseClick(signIn(manager), Qt::LeftButton);
+
+        SignInDriver driver(fixture.runtime.client(), fixture.host());
+        QVERIFY(driver.begin(id, original));
         if (mode == u"failed"_s || mode == u"forged-reply"_s) {
-            QTRY_VERIFY(fixture.checks().contains(u"begun"_s)
-                && signIn(manager)->text() == u"Sign in…"_s);
-            QVERIFY(!sheet(manager));
+            QTRY_VERIFY(fixture.checks().contains(u"begun"_s) && !driver.active());
+            QVERIFY(!driver.hasPrompt());
         } else {
-            QTRY_VERIFY(accept(manager));
-            if (mode == u"cancel"_s) sheet(manager)->reject();
-            if (mode == u"open-url"_s) QTest::mouseClick(accept(manager), Qt::LeftButton);
+            QTRY_VERIFY(driver.hasPrompt());
+            if (mode == u"cancel"_s) driver.cancel();
+            if (mode == u"open-url"_s) driver.launch();
             if (mode == u"timeout"_s) {
-                QTRY_VERIFY(accept(manager) && accept(manager)->text() == u"Open browser"_s);
-                QTest::mouseClick(accept(manager), Qt::LeftButton);
+                QTRY_VERIFY(driver.hasPrompt() && std::holds_alternative<ExtensionSignIn::OpenUrl>(driver.view().prompt->form));
+                driver.launch();
                 QTRY_VERIFY(fixture.checks().contains(u"callback-in-flight"_s));
             }
             if (mode == u"reopen"_s || mode == u"replace"_s || mode == u"remove"_s) {
-                QTest::mouseClick(accept(manager), Qt::LeftButton);
-                QTRY_VERIFY(waitingForCallback(manager));
+                driver.launch();
+                QTRY_VERIFY(driver.waitingForCallback());
             }
             if (mode == u"reopen"_s || mode == u"replace"_s || mode == u"exit"_s)
                 QVERIFY(fixture.host()->handleIpc(u"extensions-invoke"_s, {{u"id"_s, id}, {u"action"_s, u"change"_s}}).value(u"ok"_s).toBool());
@@ -363,14 +478,14 @@ private slots:
             if (mode == u"reapproval"_s) {
                 QVERIFY(fixture.add(id, u"choose"_s));
                 QVERIFY(!fixture.host()->setEnabled(id, true));
-                QVERIFY(sheet(manager));
+                QVERIFY(driver.hasPrompt());
                 std::optional<bool> approved;
                 fixture.host()->approveUpdate(id, {}, [&](bool ok, QString) { approved = ok; });
                 QTRY_VERIFY(approved.has_value());
                 QVERIFY(*approved);
             }
             if (mode == u"shutdown"_s) QVERIFY(fixture.runtime.shutdown());
-            QTRY_VERIFY(!sheet(manager));
+            QTRY_VERIFY(!driver.active());
         }
         if (mode == u"open-url"_s) QTRY_COMPARE(fixture.checks().count(u"interaction_unavailable"_s), 2);
         if (mode == u"cancel"_s) QTRY_COMPARE(fixture.checks().count(u"cancelled"_s), 1);

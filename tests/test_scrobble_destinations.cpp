@@ -1,6 +1,5 @@
 #include "scrobble/ListenBrainzUrl.h"
 #include "scrobble/ScrobbleDestination.h"
-#include "ui/ScrobbleUploadDispatcher.h"
 
 #include <QHash>
 #include <QTest>
@@ -37,7 +36,6 @@ private slots:
     void orphanTokenKeysExcludeLoadedDestinations();
     void lastFmHasNoTokenKeyOfItsOwn();
     void disablingReservedDestinationUpdatesCentralDocument();
-    void customCompatibleUploadForwardsItsExactId();
     void degradesToDefaultsOnGarbage_data();
     void degradesToDefaultsOnGarbage();
     void tokenKeysArePerDestination();
@@ -300,21 +298,6 @@ void ScrobbleDestinationsTest::disablingReservedDestinationUpdatesCentralDocumen
     QCOMPARE(settings.value(QStringLiteral("lastfm.enabled")), QStringLiteral("false"));
     reloaded = load([&settings](const QString &key) { return settings.value(key); });
     QVERIFY(!reloaded.find(lastFmId())->enabled);
-}
-
-void ScrobbleDestinationsTest::customCompatibleUploadForwardsItsExactId()
-{
-    ScrobbleDestinationSet set = defaults();
-    const QString customId = set.addCustom(QStringLiteral("Koito"), QStringLiteral("https://koito.example/1"), true);
-    QString forwarded;
-    bool lastFmCalled = false;
-
-    ScrobbleUploadDispatcher::dispatch(
-        set, customId, [&lastFmCalled]() { lastFmCalled = true; },
-        [&forwarded](const QString &destinationId) { forwarded = destinationId; });
-
-    QCOMPARE(forwarded, customId);
-    QVERIFY(!lastFmCalled);
 }
 
 void ScrobbleDestinationsTest::degradesToDefaultsOnGarbage_data()

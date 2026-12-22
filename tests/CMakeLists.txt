@@ -3,23 +3,10 @@
 # same in every checkout, and the compiler cache shares it.
 set(QT_SKIP_DEFAULT_TESTCASE_DIRS TRUE)
 
-# Qt's -testability hook drives the normal desktop without linking a test driver into it.
-add_library(startup_navigation MODULE startup/BootNavigation.cpp)
-set_target_properties(startup_navigation PROPERTIES OUTPUT_NAME qttestability
-    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/startup")
-target_link_libraries(startup_navigation PRIVATE Qt6::Widgets Qt6::Test)
 add_library(startup_comparisons MODULE startup/OccurrenceComparisons.cpp)
 target_link_libraries(startup_comparisons PRIVATE Qt6::Core ${CMAKE_DL_LIBS} ${MUZAITEN_SQLITE_TARGET})
-add_library(shutdown_actions MODULE startup/ShutdownActions.cpp)
-set_target_properties(shutdown_actions PROPERTIES OUTPUT_NAME qttestability
-    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/shutdown")
-target_link_libraries(shutdown_actions PRIVATE Qt6::Widgets)
-add_test(NAME test_shutdown_races COMMAND "${Python3_EXECUTABLE}" -IB
-    "${CMAKE_CURRENT_SOURCE_DIR}/check_shutdown_races.py" "${PROJECT_BINARY_DIR}"
-    "$<TARGET_FILE:shutdown_actions>" --result "${PROJECT_BINARY_DIR}/shutdown-races.json")
-set_tests_properties(test_shutdown_races PROPERTIES TIMEOUT 180)
 set(boot_check "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/startup/check.py"
-    "${PROJECT_BINARY_DIR}" "$<TARGET_FILE:startup_navigation>" "$<TARGET_FILE:startup_comparisons>")
+    "${PROJECT_BINARY_DIR}" "$<TARGET_FILE:startup_comparisons>")
 add_test(NAME test_startup_long_queue COMMAND ${boot_check} queue
     --result "${PROJECT_BINARY_DIR}/startup-long-queue.json")
 add_test(NAME test_startup_idle_helper COMMAND ${boot_check} helper
@@ -30,16 +17,6 @@ add_test(NAME test_startup_middle_wal COMMAND ${boot_check} helper --probe middl
     --result "${PROJECT_BINARY_DIR}/startup-middle-wal.json")
 set_tests_properties(test_startup_long_queue test_startup_idle_helper
     test_startup_interrupted test_startup_middle_wal PROPERTIES TIMEOUT 60)
-
-add_library(muzaiten_playback_qt STATIC
-    ../src/playback/QtPlaybackBackend.cpp
-    ../src/playback/QtPlaybackBackend.h
-)
-set_target_properties(muzaiten_playback_qt PROPERTIES AUTOMOC ON)
-target_include_directories(muzaiten_playback_qt PUBLIC ../src)
-target_link_libraries(muzaiten_playback_qt PUBLIC testlib::playback PRIVATE Qt6::Multimedia)
-target_compile_features(muzaiten_playback_qt PUBLIC cxx_std_26)
-muzaiten_use_qt_pch(muzaiten_playback_qt)
 
 add_executable(test_runtime_values test_runtime_values.cpp)
 target_link_libraries(test_runtime_values PRIVATE testlib::player testlib::playback Qt6::Core Qt6::Test)
@@ -97,46 +74,6 @@ set_tests_properties(test_s1_manifest_service_validation PROPERTIES
 set_tests_properties(test_extension_settings_host PROPERTIES
     TIMEOUT 30 ENVIRONMENT "MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py")
 
-add_executable(test_extension_catalogue test_extension_catalogue.cpp)
-target_link_libraries(test_extension_catalogue PRIVATE testlib::app testlib::ui_app testlib::domain Qt6::Test ${MUZAITEN_SQLITE_TARGET})
-target_compile_features(test_extension_catalogue PRIVATE cxx_std_26)
-add_test(NAME test_extension_catalogue COMMAND test_extension_catalogue)
-set_tests_properties(test_extension_catalogue PROPERTIES
-    TIMEOUT 90 ENVIRONMENT "MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
-add_test(NAME test_fenced_extension_annotation COMMAND test_extension_catalogue fencedExtensionAnnotation)
-set_tests_properties(test_fenced_extension_annotation PROPERTIES
-    TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
-add_test(NAME test_s0_liked_songs_finite COMMAND test_extension_catalogue likedSongsFiniteCollectionAndTotalCount)
-set_tests_properties(test_s0_liked_songs_finite PROPERTIES
-    TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
-add_test(NAME test_s0_auth_expired COMMAND test_extension_catalogue authExpiredAllowedAndSurfacedLikeNeedsSignIn)
-set_tests_properties(test_s0_auth_expired PROPERTIES
-    TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
-add_test(NAME test_s0_backfill_connection_isolation COMMAND test_extension_catalogue catalogueBackfillMatchesConnectionAndItem)
-set_tests_properties(test_s0_backfill_connection_isolation PROPERTIES
-    TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
-add_test(NAME test_s0_feedback_connection_isolation COMMAND test_extension_catalogue feedbackNeverWritesToWrongConnection)
-set_tests_properties(test_s0_feedback_connection_isolation PROPERTIES
-    TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
-add_test(NAME test_s1_itemless_catalogue_metadata COMMAND test_extension_catalogue coreCatalogueViewsReadsItemlessCatalogueMetadata)
-set_tests_properties(test_s1_itemless_catalogue_metadata PROPERTIES
-    TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
-add_test(NAME test_s1_mahaf_playlist_routing COMMAND test_extension_catalogue mahafPlaylistRoutingThroughManifestServices)
-set_tests_properties(test_s1_mahaf_playlist_routing PROPERTIES
-    TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
-add_test(NAME test_s1_mahaf_public_convergence COMMAND test_extension_catalogue mahafPublicVideoConvergesBothOrders)
-set_tests_properties(test_s1_mahaf_public_convergence PROPERTIES
-    TIMEOUT 60 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
-add_test(NAME test_s1_routing_failure_states COMMAND test_extension_catalogue serviceRoutingAmbiguousDisabledAndNoProvider)
-set_tests_properties(test_s1_routing_failure_states PROPERTIES
-    TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
-add_test(NAME test_s1_account_connection_pin COMMAND test_extension_catalogue accountListingConnectionPinIsolation)
-set_tests_properties(test_s1_account_connection_pin PROPERTIES
-    TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
-add_test(NAME test_s1_catalogue_detail_service COMMAND test_extension_catalogue catalogueDetailPreservesDeclaredServiceAcrossPageAndResume)
-set_tests_properties(test_s1_catalogue_detail_service PROPERTIES
-    TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
-
 add_executable(test_s1_identity_conversion test_s1_identity_conversion.cpp)
 target_include_directories(test_s1_identity_conversion PRIVATE ../src)
 target_link_libraries(test_s1_identity_conversion PRIVATE testlib::runtime testlib::domain testlib::db Qt6::Core Qt6::Sql Qt6::Network Qt6::Test ${MUZAITEN_SQLITE_TARGET})
@@ -148,7 +85,7 @@ set_tests_properties(test_s1_identity_conversion PROPERTIES
 
 add_executable(test_extension_leases_reporting test_extension_leases_reporting.cpp)
 target_include_directories(test_extension_leases_reporting PRIVATE ../src)
-target_link_libraries(test_extension_leases_reporting PRIVATE testlib::app testlib::domain testlib::runtime Qt6::Core Qt6::Sql Qt6::Network Qt6::Test ${MUZAITEN_SQLITE_TARGET})
+target_link_libraries(test_extension_leases_reporting PRIVATE testlib::domain testlib::runtime Qt6::Core Qt6::Sql Qt6::Network Qt6::Test ${MUZAITEN_SQLITE_TARGET})
 target_compile_features(test_extension_leases_reporting PRIVATE cxx_std_26)
 add_test(NAME test_extension_leases_reporting COMMAND test_extension_leases_reporting)
 add_test(NAME test_extension_compatibility COMMAND "${Python3_EXECUTABLE}" -IB
@@ -175,12 +112,6 @@ set_tests_properties(test_extension_auto_update_policy PROPERTIES WORKING_DIRECT
 add_test(NAME test_extension_update_cli COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_update.py" "${CMAKE_BINARY_DIR}")
 set_tests_properties(test_extension_update_cli PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 60)
-add_test(NAME test_desktop_control COMMAND "${Python3_EXECUTABLE}" -IB
-    "${CMAKE_CURRENT_SOURCE_DIR}/check_desktop_control.py" "${CMAKE_BINARY_DIR}")
-set_tests_properties(test_desktop_control PROPERTIES TIMEOUT 75)
-add_test(NAME test_agent_drive_navigation COMMAND "${Python3_EXECUTABLE}" -IB
-    ${CMAKE_CURRENT_SOURCE_DIR}/check_agent_drive_probe.py ${CMAKE_BINARY_DIR})
-set_tests_properties(test_agent_drive_navigation PROPERTIES TIMEOUT 45)
 # Window ownership requires a display driver with a desktop lease.
 set(umber_display xvfb-run -a -s "-screen 0 1440x900x24 -nolisten tcp -extension GLX")
 add_test(NAME test_startup_probe COMMAND ${umber_display} "${Python3_EXECUTABLE}" -IB
@@ -216,45 +147,19 @@ set_tests_properties(test_s6_prospective_gapless_start PROPERTIES
 
 add_executable(test_extension_playlists_radio test_extension_playlists_radio.cpp)
 target_include_directories(test_extension_playlists_radio PRIVATE ../src)
-target_link_libraries(test_extension_playlists_radio PRIVATE testlib::runtime testlib::ui_tables Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Sql Qt6::Network Qt6::Test)
+target_link_libraries(test_extension_playlists_radio PRIVATE testlib::runtime Qt6::Core Qt6::Sql Qt6::Network Qt6::Test)
 target_compile_features(test_extension_playlists_radio PRIVATE cxx_std_26)
 add_test(NAME test_extension_playlists_radio COMMAND test_extension_playlists_radio)
 set_tests_properties(test_extension_playlists_radio PROPERTIES
     TIMEOUT 60 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_PLAYLISTS_RADIO_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_playlists_radio_fixture.py")
 
-add_executable(test_extension_destination test_extension_destination.cpp ../resources/resources.qrc)
-add_dependencies(test_extension_destination muzaiten)
-target_link_libraries(test_extension_destination PRIVATE testlib::app testlib::ui_app Qt6::Test)
-target_compile_features(test_extension_destination PRIVATE cxx_std_26)
-add_test(NAME test_extension_destination COMMAND test_extension_destination journey guardedReopen catalogueSelectionDuringStartup startupStatus
-    artworkCache artworkJourney artworkOwnership artworkVisibleWindow catalogueTabViewportHeights
-    tabSwitchPreservesActiveExtensionPage nowPlayingQuality)
-set_tests_properties(test_extension_destination PROPERTIES
-    TIMEOUT 50 ENVIRONMENT "MUZAITEN_DESTINATION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_destination_fixture.py")
-add_test(NAME test_now_playing_artwork COMMAND test_extension_destination nowPlayingArtwork playbackArtworkWarmupReused shutdownRetiresPlaybackArtwork)
-set_tests_properties(test_now_playing_artwork PROPERTIES TIMEOUT 50 ENVIRONMENT
-    "MUZAITEN_DESTINATION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_destination_fixture.py;MUZAITEN_DEMO_SILENT_AUDIO=1")
-
 add_executable(test_extension_sign_in test_extension_sign_in.cpp)
-target_link_libraries(test_extension_sign_in PRIVATE testlib::app testlib::ui_app Qt6::Network Qt6::Test)
+target_include_directories(test_extension_sign_in PRIVATE ../src)
+target_link_libraries(test_extension_sign_in PRIVATE testlib::runtime Qt6::Core Qt6::Network Qt6::Test)
 target_compile_features(test_extension_sign_in PRIVATE cxx_std_26)
 add_test(NAME test_extension_sign_in COMMAND test_extension_sign_in)
 set_tests_properties(test_extension_sign_in PROPERTIES
     ENVIRONMENT "MUZAITEN_AUTH_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_auth_fixture.py")
-
-add_executable(test_extension_secrets test_extension_secrets.cpp)
-target_link_libraries(test_extension_secrets PRIVATE testlib::app testlib::ui_app Qt6::Concurrent Qt6::DBus Qt6::Test)
-target_compile_features(test_extension_secrets PRIVATE cxx_std_26)
-add_library(extension_secret_reread_fixture MODULE fixtures/extension_secret_reread.cpp)
-target_link_libraries(extension_secret_reread_fixture PRIVATE PkgConfig::SECRET ${CMAKE_DL_LIBS})
-add_dependencies(test_extension_secrets extension_secret_reread_fixture)
-foreach(secret_test memory daemon fake vault host-vault host-keyring host-removal)
-    add_test(NAME test_extension_secrets_${secret_test}
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_extension_secrets.py
-        $<TARGET_FILE:test_extension_secrets> ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_secrets_fixture.py
-        ${secret_test} $<TARGET_FILE:extension_secret_reread_fixture>)
-    set_tests_properties(test_extension_secrets_${secret_test} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
-endforeach()
 
 function(add_muzaiten_test name source)
     add_executable(${name} ${source})
@@ -264,9 +169,7 @@ function(add_muzaiten_test name source)
     )
     target_link_libraries(${name} PRIVATE
         testlib::core
-        testlib::ui_support
         Qt6::Core
-        Qt6::Gui
         Qt6::Test
     )
     target_compile_features(${name} PRIVATE cxx_std_26)
@@ -318,10 +221,9 @@ endforeach()
 
 add_executable(test_queue_playlist_diff test_queue_playlist_diff.cpp)
 target_include_directories(test_queue_playlist_diff PRIVATE ../src)
-target_link_libraries(test_queue_playlist_diff PRIVATE testlib::runtime testlib::ui_dialogs Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Sql Qt6::Test)
+target_link_libraries(test_queue_playlist_diff PRIVATE testlib::runtime Qt6::Core Qt6::Sql Qt6::Test)
 target_compile_features(test_queue_playlist_diff PRIVATE cxx_std_26)
 add_test(NAME test_queue_playlist_diff COMMAND test_queue_playlist_diff)
-set_tests_properties(test_queue_playlist_diff PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 add_executable(test_index_cache test_index_cache.cpp)
 target_include_directories(test_index_cache PRIVATE ../src)
 target_link_libraries(test_index_cache PRIVATE testlib::search testlib::db Qt6::Core Qt6::Test)
@@ -332,7 +234,7 @@ add_executable(test_artwork_cache
     test_artwork_cache.cpp
 )
 target_include_directories(test_artwork_cache PRIVATE ../src)
-target_link_libraries(test_artwork_cache PRIVATE "$<LINK_ONLY:testlib::artwork>" Qt6::Core Qt6::Gui Qt6::Sql Qt6::Test PkgConfig::TAGLIB PNG::PNG JPEG::JPEG)
+target_link_libraries(test_artwork_cache PRIVATE "$<LINK_ONLY:testlib::artwork>" Qt6::Core Qt6::Sql Qt6::Test PkgConfig::TAGLIB PNG::PNG JPEG::JPEG)
 if(WEBP_FOUND)
     target_link_libraries(test_artwork_cache PRIVATE PkgConfig::WEBP)
     target_compile_definitions(test_artwork_cache PRIVATE MUZAITEN_HAVE_WEBP=1)
@@ -379,28 +281,6 @@ target_include_directories(test_search_worker PRIVATE ../src)
 target_link_libraries(test_search_worker PRIVATE testlib::catalogue_search Qt6::Core Qt6::Test)
 target_compile_features(test_search_worker PRIVATE cxx_std_26)
 add_test(NAME test_search_worker COMMAND test_search_worker)
-set_tests_properties(test_rating PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-
-add_executable(test_track_menu_sections
-    test_track_menu_sections.cpp
-)
-target_include_directories(test_track_menu_sections PRIVATE ../src)
-target_link_libraries(test_track_menu_sections PRIVATE testlib::ui_support Qt6::Core Qt6::Widgets Qt6::Test)
-target_compile_features(test_track_menu_sections PRIVATE cxx_std_26)
-add_test(NAME test_track_menu_sections COMMAND test_track_menu_sections)
-# Exercise widget startup and the menu in the same process.
-set_tests_properties(test_track_menu_sections PROPERTIES
-    ENVIRONMENT "QT_QPA_PLATFORM=muzaiten-no-such-platform"
-    ENVIRONMENT_MODIFICATION "MUZAITEN_TEST_DISPLAY=unset:")
-
-add_executable(test_track_info_settings
-    test_track_info_settings.cpp
-)
-target_include_directories(test_track_info_settings PRIVATE ../src)
-target_link_libraries(test_track_info_settings PRIVATE testlib::core testlib::ui_support Qt6::Core Qt6::Gui Qt6::Test)
-target_compile_features(test_track_info_settings PRIVATE cxx_std_26)
-add_test(NAME test_track_info_settings COMMAND test_track_info_settings)
-set_tests_properties(test_track_info_settings PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 add_executable(test_metadata_blob
     test_metadata_blob.cpp
@@ -481,19 +361,10 @@ set_tests_properties(test_wal_checkpointer PROPERTIES ENVIRONMENT "QT_QPA_PLATFO
 
 add_executable(test_library_wal test_library_wal.cpp)
 target_include_directories(test_library_wal PRIVATE ../src)
-target_link_libraries(test_library_wal PRIVATE testlib::app testlib::ui_app Qt6::Sql Qt6::Test)
+target_link_libraries(test_library_wal PRIVATE testlib::runtime Qt6::Sql Qt6::Test)
 target_compile_features(test_library_wal PRIVATE cxx_std_26)
 add_test(NAME test_library_wal COMMAND test_library_wal)
 set_tests_properties(test_library_wal PROPERTIES TIMEOUT 120)
-
-add_executable(test_semantic_search_data
-    test_semantic_search_data.cpp
-)
-target_include_directories(test_semantic_search_data PRIVATE ../src)
-target_link_libraries(test_semantic_search_data PRIVATE testlib::core testlib::ui_support Qt6::Core Qt6::Gui Qt6::Test)
-target_compile_features(test_semantic_search_data PRIVATE cxx_std_26)
-add_test(NAME test_semantic_search_data COMMAND test_semantic_search_data)
-set_tests_properties(test_semantic_search_data PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 add_executable(test_decode_gate
     test_decode_gate.cpp
@@ -535,7 +406,7 @@ add_executable(test_reboot_fs_identity
     test_reboot_fs_identity.cpp
 )
 target_include_directories(test_reboot_fs_identity PRIVATE ../src)
-target_link_libraries(test_reboot_fs_identity PRIVATE testlib::app testlib::domain testlib::features Qt6::Core Qt6::Sql Qt6::Test ${MUZAITEN_SQLITE_TARGET})
+target_link_libraries(test_reboot_fs_identity PRIVATE testlib::runtime testlib::domain testlib::features Qt6::Core Qt6::Sql Qt6::Test ${MUZAITEN_SQLITE_TARGET})
 target_compile_features(test_reboot_fs_identity PRIVATE cxx_std_26)
 add_dependencies(test_reboot_fs_identity muzaiten-umber)
 add_test(NAME test_reboot_fs_identity COMMAND test_reboot_fs_identity)
@@ -625,15 +496,6 @@ target_link_libraries(bench_fft PRIVATE testlib::dsp)
 target_compile_features(bench_fft PRIVATE cxx_std_26)
 target_compile_options(bench_fft PRIVATE ${MUZAITEN_DSP_ORACLE_FLAGS})
 
-# Radio context/fill benchmark. Built by default but not registered with CTest:
-# its timings are a product-decision artifact, not a hermetic pass/fail test.
-add_executable(bench_radio_context
-    bench_radio_context.cpp
-)
-target_include_directories(bench_radio_context PRIVATE ../src)
-target_link_libraries(bench_radio_context PRIVATE testlib::app testlib::ui_app Qt6::Test)
-target_compile_features(bench_radio_context PRIVATE cxx_std_26)
-
 # Search latency benchmark. Built by default but not registered with CTest:
 # timings need an explicit library copy and an otherwise idle machine.
 add_executable(bench_search bench_search.cpp)
@@ -647,7 +509,7 @@ add_executable(bench_queue_state
     bench_queue_state.cpp
 )
 target_include_directories(bench_queue_state PRIVATE ../src)
-target_link_libraries(bench_queue_state PRIVATE testlib::app testlib::ui_app Qt6::Test)
+target_link_libraries(bench_queue_state PRIVATE testlib::runtime Qt6::Core Qt6::Test)
 target_compile_features(bench_queue_state PRIVATE cxx_std_26)
 
 add_executable(test_features_refresh
@@ -786,13 +648,11 @@ add_test(NAME test_scan_ingest_service COMMAND test_scan_ingest_service)
 
 add_executable(test_scan_delivery
     test_scan_delivery.cpp
-    ../resources/resources.qrc
 )
 target_include_directories(test_scan_delivery PRIVATE ../src)
-target_link_libraries(test_scan_delivery PRIVATE testlib::app testlib::ui_app Qt6::Core Qt6::Gui Qt6::Sql Qt6::Widgets Qt6::Test)
+target_link_libraries(test_scan_delivery PRIVATE testlib::runtime Qt6::Core Qt6::Sql Qt6::Test)
 target_compile_features(test_scan_delivery PRIVATE cxx_std_26)
 add_test(NAME test_scan_delivery COMMAND test_scan_delivery)
-set_tests_properties(test_scan_delivery PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 add_executable(test_tag_rating
     test_tag_rating.cpp
@@ -881,7 +741,7 @@ add_executable(test_scrobble_destinations
     test_scrobble_destinations.cpp
 )
 target_include_directories(test_scrobble_destinations PRIVATE ../src)
-target_link_libraries(test_scrobble_destinations PRIVATE testlib::scrobble testlib::ui_support Qt6::Core Qt6::Test)
+target_link_libraries(test_scrobble_destinations PRIVATE testlib::scrobble Qt6::Core Qt6::Test)
 target_compile_features(test_scrobble_destinations PRIVATE cxx_std_26)
 add_test(NAME test_scrobble_destinations COMMAND test_scrobble_destinations)
 
@@ -892,15 +752,6 @@ target_include_directories(test_scrobble_sessions PRIVATE ../src)
 target_link_libraries(test_scrobble_sessions PRIVATE testlib::runtime Qt6::Core Qt6::Sql Qt6::Test)
 target_compile_features(test_scrobble_sessions PRIVATE cxx_std_26)
 add_test(NAME test_scrobble_sessions COMMAND test_scrobble_sessions)
-
-add_executable(test_scrobblers_panel
-    test_scrobblers_panel.cpp
-)
-target_include_directories(test_scrobblers_panel PRIVATE ../src)
-target_link_libraries(test_scrobblers_panel PRIVATE testlib::ui_scrobble testlib::scrobble Qt6::Core Qt6::Sql Qt6::Widgets Qt6::Test)
-target_compile_features(test_scrobblers_panel PRIVATE cxx_std_26)
-add_test(NAME test_scrobblers_panel COMMAND test_scrobblers_panel)
-set_tests_properties(test_scrobblers_panel PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 add_executable(test_lastfm_api
     test_lastfm_api.cpp
@@ -991,58 +842,6 @@ target_link_libraries(test_result_ranker PRIVATE testlib::search Qt6::Core Qt6::
 target_compile_features(test_result_ranker PRIVATE cxx_std_26)
 add_test(NAME test_result_ranker COMMAND test_result_ranker)
 
-add_executable(test_main_panel_keybindings
-    test_main_panel_keybindings.cpp
-)
-target_include_directories(test_main_panel_keybindings PRIVATE ../src)
-target_link_libraries(test_main_panel_keybindings PRIVATE testlib::ui_support Qt6::Core Qt6::Gui Qt6::Test)
-target_compile_features(test_main_panel_keybindings PRIVATE cxx_std_26)
-add_test(NAME test_main_panel_keybindings COMMAND test_main_panel_keybindings)
-
-add_executable(test_navigation_scroll
-    test_navigation_scroll.cpp
-)
-target_include_directories(test_navigation_scroll PRIVATE ../src)
-target_link_libraries(test_navigation_scroll PRIVATE testlib::ui_support Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
-target_compile_features(test_navigation_scroll PRIVATE cxx_std_26)
-add_test(NAME test_navigation_scroll COMMAND test_navigation_scroll)
-set_tests_properties(test_navigation_scroll PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-
-add_executable(test_panel_border_style
-    test_panel_border_style.cpp
-)
-target_include_directories(test_panel_border_style PRIVATE ../src)
-target_link_libraries(test_panel_border_style PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
-target_compile_features(test_panel_border_style PRIVATE cxx_std_26)
-add_test(NAME test_panel_border_style COMMAND test_panel_border_style)
-
-add_executable(test_queue_table
-    test_queue_table.cpp
-)
-target_include_directories(test_queue_table PRIVATE ../src)
-target_link_libraries(test_queue_table PRIVATE testlib::ui_tables Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
-target_compile_features(test_queue_table PRIVATE cxx_std_26)
-add_test(NAME test_queue_table COMMAND test_queue_table)
-set_tests_properties(test_queue_table PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-
-add_executable(test_playlist_view
-    test_playlist_view.cpp
-)
-target_include_directories(test_playlist_view PRIVATE ../src)
-target_link_libraries(test_playlist_view PRIVATE testlib::ui_tables Qt6::Core Qt6::Sql Qt6::Gui Qt6::Widgets Qt6::Test)
-target_compile_features(test_playlist_view PRIVATE cxx_std_26)
-add_test(NAME test_playlist_view COMMAND test_playlist_view)
-set_tests_properties(test_playlist_view PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-
-add_executable(test_responsive_column_layout
-    test_responsive_column_layout.cpp
-)
-target_include_directories(test_responsive_column_layout PRIVATE ../src)
-target_link_libraries(test_responsive_column_layout PRIVATE testlib::ui_tables Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
-target_compile_features(test_responsive_column_layout PRIVATE cxx_std_26)
-add_test(NAME test_responsive_column_layout COMMAND test_responsive_column_layout)
-set_tests_properties(test_responsive_column_layout PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-
 add_executable(test_playlist_import
     test_playlist_import.cpp
 )
@@ -1050,15 +849,6 @@ target_include_directories(test_playlist_import PRIVATE ../src)
 target_link_libraries(test_playlist_import PRIVATE testlib::playlist Qt6::Core Qt6::Test)
 target_compile_features(test_playlist_import PRIVATE cxx_std_26)
 add_test(NAME test_playlist_import COMMAND test_playlist_import)
-
-add_executable(test_playlist_import_dialog
-    test_playlist_import_dialog.cpp
-)
-target_include_directories(test_playlist_import_dialog PRIVATE ../src)
-target_link_libraries(test_playlist_import_dialog PRIVATE "$<LINK_ONLY:testlib::ui_dialogs>" testlib::playlist Qt6::Widgets Qt6::Test)
-target_compile_features(test_playlist_import_dialog PRIVATE cxx_std_26)
-add_test(NAME test_playlist_import_dialog COMMAND test_playlist_import_dialog)
-set_tests_properties(test_playlist_import_dialog PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(NAME test_extension_service_exchange
@@ -1102,14 +892,11 @@ add_test(NAME test_front_command
     COMMAND ${umber_display} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_front_command.py $<TARGET_FILE:muzaiten>
 )
 add_test(NAME test_startup_storage
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_startup_storage.py $<TARGET_FILE:muzaiten-qt-fixture>
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_startup_storage.py "${MUZAITEN_RUNTIME_SYMLINK}"
 )
 add_test(NAME test_store_generation
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_store_generation.py
-            $<TARGET_FILE:muzaiten-qt-fixture> $<TARGET_FILE:muzaiten> $<TARGET_FILE:muzaiten>
-)
-add_test(NAME test_demo_screens
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_demo_screens.py
+            "${MUZAITEN_RUNTIME_SYMLINK}" $<TARGET_FILE:muzaiten> $<TARGET_FILE:muzaiten>
 )
 add_test(NAME test_playlist_converter
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_playlist_converter.py
@@ -1124,15 +911,6 @@ add_test(NAME test_fold_han_data
 add_test(NAME test_fold_han_rare
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_fold_han_rare.py)
 
-add_executable(test_idle_timers
-    test_idle_timers.cpp
-)
-target_include_directories(test_idle_timers PRIVATE ../src .)
-target_link_libraries(test_idle_timers PRIVATE testlib::runtime testlib::ui_app Qt6::Core Qt6::Widgets Qt6::Test)
-target_compile_features(test_idle_timers PRIVATE cxx_std_26)
-add_test(NAME test_idle_timers COMMAND test_idle_timers)
-set_tests_properties(test_idle_timers PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-
 add_executable(test_allocator_and_lazy_history
     test_allocator_and_lazy_history.cpp
 )
@@ -1140,69 +918,6 @@ target_include_directories(test_allocator_and_lazy_history PRIVATE ../src)
 target_link_libraries(test_allocator_and_lazy_history PRIVATE testlib::core testlib::domain testlib::scrobble Qt6::Core Qt6::Test)
 target_compile_features(test_allocator_and_lazy_history PRIVATE cxx_std_26)
 add_test(NAME test_allocator_and_lazy_history COMMAND test_allocator_and_lazy_history)
-
-add_executable(test_keybindings_dialog
-    test_keybindings_dialog.cpp
-)
-target_include_directories(test_keybindings_dialog PRIVATE ../src)
-target_link_libraries(test_keybindings_dialog PRIVATE testlib::ui_dialogs Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
-target_compile_features(test_keybindings_dialog PRIVATE cxx_std_26)
-add_test(NAME test_keybindings_dialog COMMAND test_keybindings_dialog)
-set_tests_properties(test_keybindings_dialog PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-
-add_executable(test_album_grid
-    test_album_grid.cpp
-    ArtworkCacheStub.cpp
-    ../src/scanner/ArtworkCache.h
-    ../resources/resources.qrc
-)
-target_include_directories(test_album_grid PRIVATE ../src ${CMAKE_CURRENT_BINARY_DIR}/../generated)
-target_link_libraries(test_album_grid PRIVATE testlib::ui_library Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Sql Qt6::Test)
-target_compile_features(test_album_grid PRIVATE cxx_std_26)
-add_test(NAME test_album_grid COMMAND test_album_grid)
-set_tests_properties(test_album_grid PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-
-add_executable(test_music_explorer_view
-    test_music_explorer_view.cpp
-    ArtworkCacheStub.cpp
-    ../src/scanner/ArtworkCache.h
-    ../resources/resources.qrc
-)
-target_include_directories(test_music_explorer_view PRIVATE ../src ${CMAKE_CURRENT_BINARY_DIR}/../generated)
-target_link_libraries(test_music_explorer_view PRIVATE testlib::ui_library Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Sql Qt6::Test)
-target_compile_features(test_music_explorer_view PRIVATE cxx_std_26)
-add_test(NAME test_music_explorer_view COMMAND test_music_explorer_view)
-set_tests_properties(test_music_explorer_view PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-
-add_executable(test_view_artwork_size
-    test_view_artwork_size.cpp
-    ../resources/resources.qrc
-)
-target_include_directories(test_view_artwork_size PRIVATE ../src ${CMAKE_CURRENT_BINARY_DIR}/../generated)
-target_link_libraries(test_view_artwork_size PRIVATE "$<LINK_ONLY:testlib::artwork>" testlib::ui_library Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Sql Qt6::Test PkgConfig::TAGLIB)
-target_compile_features(test_view_artwork_size PRIVATE cxx_std_26)
-add_test(NAME test_view_artwork_size COMMAND test_view_artwork_size)
-set_tests_properties(test_view_artwork_size PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-add_test(NAME test_view_artwork_size_hidpi COMMAND test_view_artwork_size)
-set_tests_properties(test_view_artwork_size_hidpi PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=2")
-
-add_executable(test_panel_search_bar
-    test_panel_search_bar.cpp
-)
-target_include_directories(test_panel_search_bar PRIVATE ../src ${CMAKE_CURRENT_BINARY_DIR}/../generated)
-target_link_libraries(test_panel_search_bar PRIVATE testlib::ui_search Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
-target_compile_features(test_panel_search_bar PRIVATE cxx_std_26)
-add_test(NAME test_panel_search_bar COMMAND test_panel_search_bar)
-set_tests_properties(test_panel_search_bar PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-
-add_executable(test_panel_search
-    test_panel_search.cpp
-)
-target_include_directories(test_panel_search PRIVATE ../src ${CMAKE_CURRENT_BINARY_DIR}/../generated)
-target_link_libraries(test_panel_search PRIVATE testlib::ui_search Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
-target_compile_features(test_panel_search PRIVATE cxx_std_26)
-add_test(NAME test_panel_search COMMAND test_panel_search)
-set_tests_properties(test_panel_search PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 add_executable(test_player_core
     test_player_core.cpp
@@ -1226,7 +941,7 @@ add_executable(test_gstreamer_playback
     test_gstreamer_playback.cpp
 )
 target_include_directories(test_gstreamer_playback PRIVATE ../src)
-target_link_libraries(test_gstreamer_playback PRIVATE testlib::player testlib::playback muzaiten_playback_qt Qt6::Core Qt6::Network Qt6::Test PkgConfig::GSTREAMER)
+target_link_libraries(test_gstreamer_playback PRIVATE testlib::player testlib::playback Qt6::Core Qt6::Network Qt6::Test PkgConfig::GSTREAMER)
 target_compile_features(test_gstreamer_playback PRIVATE cxx_std_26)
 add_test(NAME test_gstreamer_playback COMMAND test_gstreamer_playback)
 set_tests_properties(test_gstreamer_playback PROPERTIES ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1")
@@ -1249,38 +964,9 @@ target_link_libraries(test_audio_device_control PRIVATE testlib::playback Qt6::C
 target_compile_features(test_audio_device_control PRIVATE cxx_std_26)
 add_test(NAME test_audio_device_control COMMAND test_audio_device_control)
 
-add_executable(test_playback_profile_dialog
-    test_playback_profile_dialog.cpp
-)
-target_include_directories(test_playback_profile_dialog PRIVATE ../src)
-target_link_libraries(test_playback_profile_dialog PRIVATE testlib::ui_dialogs testlib::playback Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
-target_compile_features(test_playback_profile_dialog PRIVATE cxx_std_26)
-add_test(NAME test_playback_profile_dialog COMMAND test_playback_profile_dialog)
-
-add_executable(test_artwork_cache_dialog test_artwork_cache_dialog.cpp)
-target_include_directories(test_artwork_cache_dialog PRIVATE ../src)
-target_link_libraries(test_artwork_cache_dialog PRIVATE testlib::ui_dialogs Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Sql Qt6::Test)
-target_compile_features(test_artwork_cache_dialog PRIVATE cxx_std_26)
-add_test(NAME test_artwork_cache_dialog COMMAND test_artwork_cache_dialog)
-set_tests_properties(test_artwork_cache_dialog PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-
-add_executable(test_legacy_adoption_dialog test_legacy_adoption_dialog.cpp)
-target_include_directories(test_legacy_adoption_dialog PRIVATE ../src)
-target_link_libraries(test_legacy_adoption_dialog PRIVATE testlib::ui_app testlib::musicdata Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
-target_compile_features(test_legacy_adoption_dialog PRIVATE cxx_std_26)
-add_test(NAME test_legacy_adoption_dialog COMMAND test_legacy_adoption_dialog)
-set_tests_properties(test_legacy_adoption_dialog PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-
-add_executable(test_checkpoint_restore_dialog test_checkpoint_restore_dialog.cpp)
-target_include_directories(test_checkpoint_restore_dialog PRIVATE ../src domain)
-target_link_libraries(test_checkpoint_restore_dialog PRIVATE testlib::ui_app testlib::domain testlib::runtime Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
-target_compile_features(test_checkpoint_restore_dialog PRIVATE cxx_std_26)
-add_test(NAME test_checkpoint_restore_dialog COMMAND test_checkpoint_restore_dialog)
-set_tests_properties(test_checkpoint_restore_dialog PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
-
 add_test(NAME test_ordinary_checkpoint_successor
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/test_ordinary_checkpoint_successor.py"
-        "$<TARGET_FILE:muzaiten>" "$<TARGET_FILE:muzaiten-qt-fixture>" "${MUZAITEN_MUSICDATA_CONTRACT}"
+        "$<TARGET_FILE:muzaiten>" "${MUZAITEN_RUNTIME_SYMLINK}" "${MUZAITEN_MUSICDATA_CONTRACT}"
         "$<TARGET_FILE:test_domain_checkpoint_caller>")
 set_tests_properties(test_ordinary_checkpoint_successor PROPERTIES TIMEOUT 120 LABELS publication
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORMTHEME=")
@@ -1311,31 +997,6 @@ target_link_libraries(test_shutdown_signal_guard PRIVATE testlib::core Qt6::Core
 target_compile_features(test_shutdown_signal_guard PRIVATE cxx_std_26)
 add_test(NAME test_shutdown_signal_guard COMMAND test_shutdown_signal_guard)
 
-add_executable(test_menu_highlight_style test_menu_highlight_style.cpp)
-target_include_directories(test_menu_highlight_style PRIVATE ../src)
-target_link_libraries(test_menu_highlight_style PRIVATE testlib::ui_support Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
-target_compile_features(test_menu_highlight_style PRIVATE cxx_std_26)
-add_test(NAME test_menu_highlight_style COMMAND test_menu_highlight_style)
-set_tests_properties(test_menu_highlight_style PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-
-add_executable(test_scrobbling_dialog test_scrobbling_dialog.cpp)
-target_include_directories(test_scrobbling_dialog PRIVATE ../src)
-target_link_libraries(test_scrobbling_dialog PRIVATE testlib::ui_scrobble testlib::scrobble Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
-target_compile_features(test_scrobbling_dialog PRIVATE cxx_std_26)
-add_test(NAME test_scrobbling_dialog COMMAND test_scrobbling_dialog)
-set_tests_properties(test_scrobbling_dialog PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-
-add_executable(test_listening_history_panel test_listening_history_panel.cpp)
-target_include_directories(test_listening_history_panel PRIVATE ../src)
-target_link_libraries(test_listening_history_panel PRIVATE testlib::ui_scrobble testlib::scrobble Qt6::Core Qt6::Gui Qt6::Sql Qt6::Widgets Qt6::Test)
-target_compile_features(test_listening_history_panel PRIVATE cxx_std_26)
-add_test(NAME test_listening_history_panel COMMAND test_listening_history_panel)
-set_tests_properties(test_listening_history_panel PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-
-add_executable(test_main_window_navigation
-    test_main_window_navigation.cpp
-    ../resources/resources.qrc
-)
 add_executable(semantic_status_fixture
     semantic_status_fixture.cpp
     ../src/features/ProviderClient.cpp
@@ -1346,7 +1007,6 @@ target_compile_features(semantic_status_fixture PRIVATE cxx_std_26)
 target_compile_options(semantic_status_fixture PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
 )
-add_dependencies(test_main_window_navigation semantic_status_fixture)
 add_executable(test_semantic_status_process test_semantic_status_process.cpp)
 target_include_directories(test_semantic_status_process PRIVATE ../src)
 target_link_libraries(test_semantic_status_process PRIVATE Qt6::Core Qt6::Test)
@@ -1356,122 +1016,12 @@ target_compile_options(test_semantic_status_process PRIVATE
 )
 add_dependencies(test_semantic_status_process semantic_status_fixture)
 add_test(NAME test_semantic_status_process COMMAND test_semantic_status_process)
-target_include_directories(test_main_window_navigation PRIVATE ../src)
-target_link_libraries(test_main_window_navigation PRIVATE testlib::app testlib::ui_app Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
-target_compile_features(test_main_window_navigation PRIVATE cxx_std_26)
-add_test(NAME test_main_window_navigation COMMAND test_main_window_navigation)
-set_tests_properties(test_main_window_navigation PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-add_test(NAME test_s0_sidebar_add_to_playlist COMMAND test_main_window_navigation sidebarQueueForwardsAddToPlaylist)
-set_tests_properties(test_s0_sidebar_add_to_playlist PROPERTIES TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-add_test(NAME test_s0_lazy_queue_screen_hydration COMMAND test_main_window_navigation lazyQueueScreenReceivesRadioAndDiffState)
-set_tests_properties(test_s0_lazy_queue_screen_hydration PROPERTIES TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-add_test(NAME test_s0_extensions_dialog_update_banner COMMAND test_main_window_navigation updateBannerPreservesAccountAndRowsOnRefresh)
-set_tests_properties(test_s0_extensions_dialog_update_banner PROPERTIES TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-
-add_executable(test_local_file_explorer test_local_file_explorer.cpp ../resources/resources.qrc)
-target_link_libraries(test_local_file_explorer PRIVATE testlib::app testlib::ui_app testlib::cli Qt6::Test
-    PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
-target_compile_features(test_local_file_explorer PRIVATE cxx_std_26)
-add_test(NAME test_local_file_explorer COMMAND test_local_file_explorer
-    selectedDesktopJourney pendingExplorerPlaybackRefusalAndSupersession measuredNarrowAndWideReads selectedCataloguePanels freshAlbum selectedSearch personalRatingControls playerBarPersonalEditsSurviveFrontierAdvances optimisticCoalescedRatingUx ratingsAfterTagPublishAvoidRebuildsAndStaleErrors bulkRatingAndFlagPacingAndShutdownFlush coreAlbumRatingsAndSorting unknownAndAlbumlessGrouping multiArtistSplitAndSidebarGrouping fileSummaryBackfillAndActiveRatingsParity)
-add_test(NAME test_large_catalogue_projection COMMAND test_local_file_explorer largeCatalogueProjection)
-set_tests_properties(test_large_catalogue_projection PROPERTIES TIMEOUT 90)
-add_test(NAME test_boot_and_browse_perf COMMAND test_local_file_explorer bootAndBrowsePerformanceRegressions)
-set_tests_properties(test_boot_and_browse_perf PROPERTIES TIMEOUT 90)
-add_test(NAME test_selected_mpd_import COMMAND test_local_file_explorer selectedMpdImport)
-set_tests_properties(test_selected_mpd_import PROPERTIES TIMEOUT 60)
-add_test(NAME test_core_playlist_parity COMMAND test_local_file_explorer corePlaylistParity sharingPrivacyOccurrenceExtensions corePlaylistLazyLoading)
-add_test(NAME test_playlist_match_picker COMMAND test_local_file_explorer playlistPickerActivation playlistOriginalCandidates)
-add_test(NAME test_core_queue_parity COMMAND test_local_file_explorer coreQueueParity)
-add_test(NAME test_core_history_parity COMMAND test_local_file_explorer coreHistoryParity)
-add_test(NAME test_core_flags_parity COMMAND test_local_file_explorer coreFlagsParity)
-add_test(NAME test_portable_track_annotations COMMAND test_local_file_explorer portableTrackAnnotationsRequireAcceptedFile)
-set_tests_properties(test_portable_track_annotations PROPERTIES TIMEOUT 40)
-add_test(NAME test_core_radio_parity COMMAND test_local_file_explorer coreRadioParity)
-add_test(NAME test_core_radio_runtime_point_lookups COMMAND test_local_file_explorer coreRadioRuntimePointLookups)
-set_tests_properties(test_core_radio_runtime_point_lookups PROPERTIES TIMEOUT 60)
-add_library(test_portable_sql_guard SHARED fixtures/portable_sql_guard.cpp)
-set_target_properties(test_portable_sql_guard PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
-target_link_libraries(test_portable_sql_guard PRIVATE ${MUZAITEN_SQLITE_TARGET})
-target_compile_features(test_portable_sql_guard PRIVATE cxx_std_26)
-add_dependencies(test_local_file_explorer test_portable_sql_guard)
-add_test(NAME test_portable_import_desktop COMMAND test_local_file_explorer portableImportDesktop)
-add_test(NAME test_legacy_playlist_ingress COMMAND test_local_file_explorer legacyPlaylistIngress)
-add_test(NAME test_core_portable_controls COMMAND test_local_file_explorer portableControls remoteMetadataRedaction)
-set_tests_properties(test_core_portable_controls PROPERTIES TIMEOUT 60)
-
-add_executable(test_ui_refusals_and_duplicates
-    test_ui_refusals_and_duplicates.cpp
-    ../resources/resources.qrc)
-target_include_directories(test_ui_refusals_and_duplicates PRIVATE ../src)
-target_link_libraries(test_ui_refusals_and_duplicates PRIVATE
-    testlib::app testlib::ui_app testlib::domain Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Sql Qt6::Test
-    ${MUZAITEN_SQLITE_TARGET} PkgConfig::TAGLIB)
-target_compile_features(test_ui_refusals_and_duplicates PRIVATE cxx_std_26)
-add_test(NAME test_ui_refusals_and_duplicates COMMAND test_ui_refusals_and_duplicates)
-set_tests_properties(test_ui_refusals_and_duplicates PROPERTIES TIMEOUT 120)
-
-add_executable(test_core_adhoc_files
-    test_core_adhoc_files.cpp
-    ../resources/resources.qrc)
-target_include_directories(test_core_adhoc_files PRIVATE ../src)
-target_link_libraries(test_core_adhoc_files PRIVATE
-    testlib::app testlib::ui_app testlib::domain Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Sql Qt6::Network Qt6::Test
-    ${MUZAITEN_SQLITE_TARGET} PkgConfig::TAGLIB)
-target_compile_features(test_core_adhoc_files PRIVATE cxx_std_26)
-add_test(NAME test_core_adhoc_files COMMAND test_core_adhoc_files)
-set_tests_properties(test_core_adhoc_files PROPERTIES TIMEOUT 120)
-
-add_test(NAME test_core_history_desktop COMMAND test_local_file_explorer coreHistoryDesktop)
-set_tests_properties(test_core_history_desktop PROPERTIES TIMEOUT 50)
-add_test(NAME test_core_queue_desktop COMMAND test_local_file_explorer coreQueueDesktop)
-set_tests_properties(test_core_queue_desktop PROPERTIES TIMEOUT 50)
-add_test(NAME test_core_queue_ratings COMMAND test_local_file_explorer coreQueueRatingsAndLegacyPaths)
-set_tests_properties(test_core_queue_ratings PROPERTIES TIMEOUT 60)
-add_test(NAME test_checkpoint_queue_listens COMMAND test_local_file_explorer checkpointQueueListens)
-set_tests_properties(test_checkpoint_queue_listens PROPERTIES TIMEOUT 45)
-set_tests_properties(test_local_file_explorer PROPERTIES TIMEOUT 150)
-set_tests_properties(test_core_playlist_parity test_core_queue_parity test_core_history_parity test_core_flags_parity test_core_radio_parity PROPERTIES TIMEOUT 40
-    ENVIRONMENT "MUZAITEN_PARITY_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/legacy_parity/expected.json")
 
 add_executable(test_recovery_directory test_recovery_directory.cpp)
 target_link_libraries(test_recovery_directory PRIVATE testlib::runtime testlib::domain Qt6::Test)
 target_compile_features(test_recovery_directory PRIVATE cxx_std_26)
 add_test(NAME test_recovery_directory COMMAND test_recovery_directory)
 set_tests_properties(test_recovery_directory PROPERTIES TIMEOUT 30)
-
-
-add_executable(test_semantic_status_navigation
-    test_semantic_status_navigation.cpp
-    ../resources/resources.qrc)
-target_include_directories(test_semantic_status_navigation PRIVATE ../src)
-target_link_libraries(test_semantic_status_navigation PRIVATE
-    testlib::app testlib::ui_app Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
-target_compile_features(test_semantic_status_navigation PRIVATE cxx_std_26)
-add_dependencies(test_semantic_status_navigation semantic_status_fixture muzaiten)
-add_test(NAME test_semantic_status_navigation COMMAND test_semantic_status_navigation)
-set_tests_properties(test_semantic_status_navigation PROPERTIES ENVIRONMENT
-    "QT_QPA_PLATFORM=offscreen;MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>")
-
-foreach(navigation_part output scan)
-    set(navigation_target "test_${navigation_part}_navigation")
-    add_executable(${navigation_target} "${navigation_target}.cpp" ../resources/resources.qrc)
-    target_include_directories(${navigation_target} PRIVATE ../src)
-    target_link_libraries(${navigation_target} PRIVATE
-        testlib::app testlib::ui_app Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
-    target_compile_features(${navigation_target} PRIVATE cxx_std_26)
-    add_test(NAME ${navigation_target} COMMAND ${navigation_target})
-    set_tests_properties(${navigation_target} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-endforeach()
-
-add_executable(test_feature_index_maintenance test_feature_index_maintenance.cpp)
-add_dependencies(test_feature_index_maintenance muzaiten)
-target_include_directories(test_feature_index_maintenance PRIVATE ../src)
-target_link_libraries(test_feature_index_maintenance PRIVATE testlib::app testlib::ui_app Qt6::Core Qt6::Gui Qt6::Sql Qt6::Widgets Qt6::Test)
-target_compile_features(test_feature_index_maintenance PRIVATE cxx_std_26)
-add_test(NAME test_feature_index_maintenance COMMAND test_feature_index_maintenance)
-set_tests_properties(test_feature_index_maintenance PROPERTIES ENVIRONMENT
-    "QT_QPA_PLATFORM=offscreen;MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>")
 
 # Offline matcher benchmark tool (dev only; not a registered test). Needs a real
 # library.sqlite copy: ./playlist_match_bench <library.sqlite> <playlist.jsonl ...>
@@ -1494,18 +1044,6 @@ add_test(NAME test_headless_runtime_sliced_ipc
         "$<TARGET_FILE:muzaiten>"
 )
 set_tests_properties(test_headless_runtime_sliced_ipc PROPERTIES
-    TIMEOUT 120
-    ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
-)
-
-add_test(NAME test_desktop_remote_attach
-    COMMAND "${Python3_EXECUTABLE}" -IB
-        "${CMAKE_CURRENT_SOURCE_DIR}/check_desktop_remote_attach.py"
-        "${MUZAITEN_RUNTIME_SYMLINK}"
-        "$<TARGET_FILE:muzaiten-qt-fixture>"
-        "$<TARGET_FILE:muzaiten>"
-)
-set_tests_properties(test_desktop_remote_attach PROPERTIES
     TIMEOUT 120
     ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
@@ -1588,32 +1126,23 @@ target_compile_features(test_taste_profile PRIVATE cxx_std_26)
 add_dependencies(test_taste_profile muzaiten)
 add_test(NAME test_taste_profile COMMAND test_taste_profile)
 
-add_executable(test_taste_profile_dialog
-    test_taste_profile_dialog.cpp
-)
-target_include_directories(test_taste_profile_dialog PRIVATE ../src)
-target_link_libraries(test_taste_profile_dialog PRIVATE "$<LINK_ONLY:testlib::ui_dialogs>" testlib::db testlib::reco Qt6::Concurrent Qt6::Core Qt6::Widgets Qt6::Sql Qt6::Test)
-target_compile_features(test_taste_profile_dialog PRIVATE cxx_std_26)
-add_test(NAME test_taste_profile_dialog COMMAND test_taste_profile_dialog)
-set_tests_properties(test_taste_profile_dialog PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 45)
-
 add_executable(test_taste_radio_appcore test_taste_radio_appcore.cpp)
 target_include_directories(test_taste_radio_appcore PRIVATE ../src)
-target_link_libraries(test_taste_radio_appcore PRIVATE testlib::app testlib::ui_app Qt6::Test)
+target_link_libraries(test_taste_radio_appcore PRIVATE testlib::runtime Qt6::Test)
 target_compile_features(test_taste_radio_appcore PRIVATE cxx_std_26)
 add_test(NAME test_taste_radio_appcore COMMAND test_taste_radio_appcore)
 set_tests_properties(test_taste_radio_appcore PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 45)
 
 add_executable(test_core_exact_content_identity test_core_exact_content_identity.cpp)
 target_include_directories(test_core_exact_content_identity PRIVATE ../src)
-target_link_libraries(test_core_exact_content_identity PRIVATE testlib::app testlib::ui_app Qt6::Test PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
+target_link_libraries(test_core_exact_content_identity PRIVATE testlib::runtime testlib::domain Qt6::Test PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
 target_compile_features(test_core_exact_content_identity PRIVATE cxx_std_26)
 add_test(NAME test_core_exact_content_identity COMMAND test_core_exact_content_identity)
 set_tests_properties(test_core_exact_content_identity PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 90)
 
 add_executable(test_core_chromaprint_evidence test_core_chromaprint_evidence.cpp)
 target_include_directories(test_core_chromaprint_evidence PRIVATE ../src)
-target_link_libraries(test_core_chromaprint_evidence PRIVATE testlib::app testlib::ui_app testlib::audio_fingerprint Qt6::Test PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
+target_link_libraries(test_core_chromaprint_evidence PRIVATE testlib::runtime testlib::domain testlib::audio_fingerprint Qt6::Test PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
 target_compile_features(test_core_chromaprint_evidence PRIVATE cxx_std_26)
 add_dependencies(test_core_chromaprint_evidence muzaiten mdm-conform)
 add_test(NAME test_core_chromaprint_evidence COMMAND test_core_chromaprint_evidence)
@@ -1623,7 +1152,7 @@ set_tests_properties(test_core_chromaprint_evidence PROPERTIES
 
 add_executable(test_core_local_audio_match test_core_local_audio_match.cpp)
 target_include_directories(test_core_local_audio_match PRIVATE ../src)
-target_link_libraries(test_core_local_audio_match PRIVATE testlib::app testlib::ui_app testlib::audio_fingerprint Qt6::Test PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
+target_link_libraries(test_core_local_audio_match PRIVATE testlib::runtime testlib::domain testlib::audio_fingerprint Qt6::Test PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
 target_compile_features(test_core_local_audio_match PRIVATE cxx_std_26)
 add_dependencies(test_core_local_audio_match muzaiten mdm-conform)
 add_test(NAME test_core_local_audio_match COMMAND test_core_local_audio_match)
@@ -1633,7 +1162,7 @@ set_tests_properties(test_core_local_audio_match PROPERTIES
 
 add_executable(test_core_authority_resolver test_core_authority_resolver.cpp)
 target_include_directories(test_core_authority_resolver PRIVATE ../src)
-target_link_libraries(test_core_authority_resolver PRIVATE testlib::app testlib::ui_app testlib::authority testlib::audio_fingerprint Qt6::Network Qt6::Test PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
+target_link_libraries(test_core_authority_resolver PRIVATE testlib::runtime testlib::domain testlib::authority testlib::audio_fingerprint Qt6::Network Qt6::Test PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
 target_compile_features(test_core_authority_resolver PRIVATE cxx_std_26)
 add_dependencies(test_core_authority_resolver muzaiten mdm-conform)
 add_test(NAME test_core_authority_resolver COMMAND test_core_authority_resolver)
@@ -1643,14 +1172,14 @@ set_tests_properties(test_core_authority_resolver PROPERTIES
 
 add_executable(test_radio_jit test_radio_jit.cpp)
 target_include_directories(test_radio_jit PRIVATE ../src)
-target_link_libraries(test_radio_jit PRIVATE testlib::app testlib::ui_app Qt6::Test)
+target_link_libraries(test_radio_jit PRIVATE testlib::runtime Qt6::Test)
 target_compile_features(test_radio_jit PRIVATE cxx_std_26)
 add_test(NAME test_radio_jit COMMAND test_radio_jit)
 set_tests_properties(test_radio_jit PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 45)
 
 add_executable(test_queue_autoplay test_queue_autoplay.cpp)
 target_include_directories(test_queue_autoplay PRIVATE ../src)
-target_link_libraries(test_queue_autoplay PRIVATE testlib::app testlib::ui_app Qt6::Test)
+target_link_libraries(test_queue_autoplay PRIVATE testlib::runtime Qt6::Test)
 target_compile_features(test_queue_autoplay PRIVATE cxx_std_26)
 add_dependencies(test_queue_autoplay muzaiten)
 add_test(NAME test_queue_autoplay COMMAND test_queue_autoplay)
@@ -1658,7 +1187,7 @@ set_tests_properties(test_queue_autoplay PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM
 
 add_executable(test_radio_start_preparation test_radio_start_preparation.cpp)
 target_include_directories(test_radio_start_preparation PRIVATE ../src)
-target_link_libraries(test_radio_start_preparation PRIVATE testlib::app testlib::ui_app Qt6::Test)
+target_link_libraries(test_radio_start_preparation PRIVATE testlib::runtime Qt6::Test)
 target_compile_features(test_radio_start_preparation PRIVATE cxx_std_26)
 add_dependencies(test_radio_start_preparation muzaiten)
 add_test(NAME test_radio_start_preparation COMMAND test_radio_start_preparation)

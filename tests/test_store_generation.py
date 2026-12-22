@@ -11,7 +11,7 @@ import tempfile
 import time
 import unittest
 
-APP, CTL, FEATURES = (Path(name).resolve() for name in sys.argv[1:4])
+APP, CTL, FEATURES = (Path(os.path.abspath(name)) for name in sys.argv[1:4])
 del sys.argv[1:4]
 
 IN_OPEN = 0x20
@@ -48,8 +48,7 @@ class StoreGenerationTest(unittest.TestCase):
                               env=self.env | env, capture_output=True, text=True, timeout=30)
 
     def launch(self, root, **env):
-        result = self.invoke(APP, "--state-root", root, "--demo-screens", self.root / "images",
-                             "--demo-theme", "light", "--demo-file-explorer-system-path", self.root, **env)
+        result = self.invoke(APP, "--state-root", root, "--startup-probe", **env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((root / "state/state.sqlite").is_file())
         self.assertTrue((root / "config/muzaiten.conf").is_file())
@@ -117,7 +116,7 @@ class StoreGenerationTest(unittest.TestCase):
         self.selected.mkdir()
         link = self.selected / "data"
         link.symlink_to(self.sibling / "data", target_is_directory=True)
-        self.refusal(APP, "--demo-screens", self.root / "refused-images",
+        self.refusal(APP, "--startup-probe",
                      message="escapes the isolated state root")
         self.refusal(CTL, "unpin-copy", "7", message="escapes the isolated state root",
                      MUZAITEN_DATA_DIR=str(link / "not-created"))
@@ -408,7 +407,7 @@ class StoreGenerationTest(unittest.TestCase):
                 check = self.invoke(APP, "--check-storage", **sel_env)
                 self.assertEqual(check.returncode, 2, check)
                 self.assertIn("unpublished fresh restore stage", check.stdout + check.stderr)
-                demo = self.invoke(APP, "--demo-screens", self.root / "blocked-images", **sel_env)
+                demo = self.invoke(APP, "--startup-probe", **sel_env)
                 self.assertEqual(demo.returncode, 2, demo)
                 self.assertIn("unpublished fresh restore stage", demo.stdout + demo.stderr)
                 ctl_res = self.invoke(CTL, "search", "--cache-info", **sel_env)
@@ -468,7 +467,7 @@ class StoreGenerationTest(unittest.TestCase):
                 check = self.invoke(APP, "--check-storage", *extra_args, **override_env)
                 self.assertEqual(check.returncode, 2, check)
                 self.assertIn("unpublished fresh restore stage", check.stdout + check.stderr)
-                demo = self.invoke(APP, "--demo-screens", self.root / f"blocked-{label}", *extra_args, **override_env)
+                demo = self.invoke(APP, "--startup-probe", *extra_args, **override_env)
                 self.assertEqual(demo.returncode, 2, demo)
                 self.assertIn("unpublished fresh restore stage", demo.stdout + demo.stderr)
                 if not extra_args:

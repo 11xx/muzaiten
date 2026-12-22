@@ -292,8 +292,7 @@ sys.stdin.read()
         self.assertIn("bridge genre", report)
         self.assertNotIn("failed genre", report)
         self.assertNotIn("placeholder genre", report)
-        self.run_cli(prep.APP, "--demo-screens", self.root.parent / "screens", "--demo-size", "640x480",
-                     "--demo-file-explorer-system-path", self.root, env=self.selected())
+        self.run_cli(prep.APP, "--startup-probe", env=self.selected())
         runtime = self.data / "generations" / digest["generation"] / "bridge-runtime"
         self.assertFalse((self.root / "config/muzaiten.conf").exists())
         self.assertTrue((runtime / "config/muzaiten.conf").is_file())

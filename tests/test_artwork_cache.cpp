@@ -3,7 +3,6 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QImage>
 #include <QObject>
 #include <QScopeGuard>
 #include <QSignalSpy>
@@ -18,7 +17,6 @@
 #include "scanner/ArtworkCache.h"
 #include "scanner/ArtworkCodec.h"
 #include "scanner/ArtworkSizing.h"
-#include "ui/ArtworkImageQt.h"
 
 #include <QtEndian>
 #include <cstring>
@@ -71,28 +69,90 @@ public:
     QSqlDatabase db;
 };
 
-QByteArray pngBytes(const QImage &image)
+using QRgb = quint32;
+constexpr QRgb qRgba(int r, int g, int b, int a) noexcept
 {
-    QByteArray bytes;
-    QBuffer buffer(&bytes);
-    buffer.open(QIODevice::WriteOnly);
-    image.save(&buffer, "PNG");
-    return bytes;
+    return (static_cast<QRgb>(a & 0xff) << 24) | (static_cast<QRgb>(r & 0xff) << 16)
+        | (static_cast<QRgb>(g & 0xff) << 8) | static_cast<QRgb>(b & 0xff);
 }
+constexpr QRgb qRgb(int r, int g, int b) noexcept { return qRgba(r, g, b, 255); }
+constexpr int qRed(QRgb rgb) noexcept { return static_cast<int>((rgb >> 16) & 0xff); }
+constexpr int qGreen(QRgb rgb) noexcept { return static_cast<int>((rgb >> 8) & 0xff); }
+constexpr int qBlue(QRgb rgb) noexcept { return static_cast<int>(rgb & 0xff); }
+constexpr int qAlpha(QRgb rgb) noexcept { return static_cast<int>((rgb >> 24) & 0xff); }
+
+struct TestColor {
+    int r = 0, g = 0, b = 0, a = 255;
+    constexpr TestColor(int red, int green, int blue, int alpha = 255) noexcept
+        : r(red), g(green), b(blue), a(alpha) {}
+    constexpr int red() const noexcept { return r; }
+    constexpr int green() const noexcept { return g; }
+    constexpr int blue() const noexcept { return b; }
+    constexpr int alpha() const noexcept { return a; }
+};
+
+struct TestImage {
+    ArtworkImage img;
+
+    TestImage() = default;
+    explicit TestImage(ArtworkImage value) : img(std::move(value)) {}
+    TestImage(int w, int h, bool alpha = false)
+    {
+        img.width = w;
+        img.height = h;
+        img.format = alpha ? ArtworkImage::Format::Rgba8888 : ArtworkImage::Format::Rgb888;
+        img.pixels.resize(static_cast<qsizetype>(w) * h * img.bytesPerPixel());
+    }
+
+    bool isNull() const { return img.isNull(); }
+    QSize size() const { return img.size(); }
+    bool hasAlphaChannel() const { return img.format == ArtworkImage::Format::Rgba8888; }
+
+    void fill(QRgb color)
+    {
+        const int bpp = img.bytesPerPixel();
+        auto *dst = reinterpret_cast<uchar *>(img.pixels.data());
+        for (int i = 0; i < img.width * img.height; ++i) {
+            dst[i * bpp + 0] = static_cast<uchar>(qRed(color));
+            dst[i * bpp + 1] = static_cast<uchar>(qGreen(color));
+            dst[i * bpp + 2] = static_cast<uchar>(qBlue(color));
+            if (bpp == 4) dst[i * bpp + 3] = static_cast<uchar>(qAlpha(color));
+        }
+    }
+
+    QRgb pixel(int x, int y) const
+    {
+        if (img.isNull() || x < 0 || y < 0 || x >= img.width || y >= img.height) return 0;
+        const int bpp = img.bytesPerPixel();
+        const auto *src = reinterpret_cast<const uchar *>(img.pixels.constData()) + static_cast<qsizetype>(y) * img.stride() + static_cast<qsizetype>(x) * bpp;
+        return bpp == 4 ? qRgba(src[0], src[1], src[2], src[3]) : qRgb(src[0], src[1], src[2]);
+    }
+
+    bool save(const QString &path) const
+    {
+        const QByteArray bytes = ArtworkCodec::encodePng(img);
+        if (bytes.isEmpty()) return false;
+        QFile file(path);
+        return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size();
+    }
+};
 
 QString source(const QTemporaryDir &root, const QString &name, QRgb color, bool noise = false)
 {
     const QString directory = root.filePath(name);
     QDir().mkpath(directory);
-    QImage image(128, 128, QImage::Format_ARGB32);
+    TestImage image(128, 128, /*alpha=*/false);
     image.fill(color);
     if (noise) {
         quint32 value = static_cast<quint32>(color);
-        for (int y = 0; y < image.height(); ++y) {
-            auto *row = reinterpret_cast<QRgb *>(image.scanLine(y));
-            for (int x = 0; x < image.width(); ++x) {
+        auto *dst = reinterpret_cast<uchar *>(image.img.pixels.data());
+        for (int y = 0; y < image.img.height; ++y) {
+            for (int x = 0; x < image.img.width; ++x) {
                 value = value * 1664525U + 1013904223U;
-                row[x] = value | 0xff000000U;
+                const qsizetype off = (static_cast<qsizetype>(y) * image.img.width + x) * 3;
+                dst[off + 0] = static_cast<uchar>((value >> 16) & 0xff);
+                dst[off + 1] = static_cast<uchar>((value >> 8) & 0xff);
+                dst[off + 2] = static_cast<uchar>(value & 0xff);
             }
         }
     }
@@ -133,13 +193,13 @@ CachePtr cache(const QString &path, qint64 bytes = 4 * 1024 * 1024, qint64 rows 
     return cache(path, {.payloadBytes = bytes, .rows = rows, .fileBytes = 8 * 1024 * 1024});
 }
 
-QImage request(ArtworkCache &cache, const QString &directory, quint64 generation = 1, int size = 128)
+TestImage request(ArtworkCache &cache, const QString &directory, quint64 generation = 1, int size = 128)
 {
     QSignalSpy ready(&cache, &ArtworkCache::artworkReady);
     cache.requestArtwork(QStringLiteral("cover"), directory, {}, size, generation);
     if (ready.isEmpty() && !ready.wait(5000)) return {};
     if (ready.first().at(2).toULongLong() != generation) return {};
-    return artworkImageToQImage(ready.first().at(1).value<ArtworkImage>());
+    return TestImage(ready.first().at(1).value<ArtworkImage>());
 }
 
 QByteArray encodeTestPng(int width, int height, int bitDepth, int colorType, int interlace,
@@ -215,7 +275,7 @@ QByteArray encodeTestJpeg(int width, int height, J_COLOR_SPACE colorSpace, int c
 }
 
 QByteArray makeTestBmp(int width, int height, int bitCount, bool topDown,
-                       const QList<QColor> &rowColors)
+                       const QList<TestColor> &rowColors)
 {
     const int bpp = bitCount / 8;
     const quint32 srcStride = static_cast<quint32>((width * bpp + 3) & ~3);
@@ -236,7 +296,7 @@ QByteArray makeTestBmp(int width, int height, int bitCount, bool topDown,
     qToLittleEndian<quint32>(imageBytes, p + 34);
     for (int fileRow = 0; fileRow < height; ++fileRow) {
         const int logicalY = topDown ? fileRow : (height - 1 - fileRow);
-        const QColor c = rowColors.at(logicalY);
+        const TestColor c = rowColors.at(logicalY);
         auto *dst = reinterpret_cast<uchar *>(p + 54 + static_cast<qsizetype>(fileRow) * srcStride);
         for (int x = 0; x < width; ++x) {
             dst[x * bpp + 0] = static_cast<uchar>(c.blue());
@@ -345,7 +405,7 @@ QList<QRgb> colors(Connection &connection)
     QSqlQuery query(connection.db);
     if (!query.exec(QStringLiteral("SELECT data FROM artwork_blobs"))) return {};
     while (query.next()) {
-        const QImage image = QImage::fromData(query.value(0).toByteArray(), "PNG");
+        const TestImage image(ArtworkCodec::decodePng(query.value(0).toByteArray()));
         if (!image.isNull()) result.append(image.pixel(0, 0));
     }
     return result;
@@ -424,7 +484,7 @@ private slots:
             QVERIFY(file.open(QIODevice::ReadWrite));
             QVERIFY(file.setFileTime(QDateTime::fromSecsSinceEpoch(1700000000 + revision), QFileDevice::FileModificationTime));
             file.close();
-            const QImage result = request(*worker, directory);
+            const TestImage result = request(*worker, directory);
             QVERIFY(!result.isNull());
             QVERIFY(db.scalar(QStringLiteral("SELECT coalesce(sum(length(data)), 0) FROM artwork_blobs")) <= 80 * 1024);
             QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 1);
@@ -448,11 +508,11 @@ private slots:
         const QString square = source(root, QStringLiteral("square"), qRgb(20, 40, 60), true);
         const QString wide = root.filePath(QStringLiteral("wide"));
         QDir().mkpath(wide);
-        QImage banner(256, 128, QImage::Format_RGB32);
+        TestImage banner(256, 128, false);
         banner.fill(qRgb(90, 10, 10));
         QVERIFY(banner.save(wide + QStringLiteral("/cover.png")));
         QVERIFY(!request(*worker, square).hasAlphaChannel());
-        const QImage letterboxed = request(*worker, wide);
+        const TestImage letterboxed = request(*worker, wide);
         QCOMPARE(qAlpha(letterboxed.pixel(0, 0)), 0);
         QCOMPARE(qAlpha(letterboxed.pixel(64, 64)), 255);
         Connection db(path);
@@ -617,7 +677,7 @@ private slots:
         QVERIFY(reader.db.transaction());
         QCOMPARE(reader.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 1);
         QString last;
-        QImage lastImage;
+        TestImage lastImage;
         for (int i = 0; i < 6; ++i) {
             last = source(root, QStringLiteral("image-%1").arg(i), qRgb(i + 20, 8, 7), true);
             lastImage = request(*worker, last);
@@ -1024,7 +1084,7 @@ private slots:
 
     void nativeBmpDecodes24And32BitTopDownAndBottomUp()
     {
-        const QList<QColor> rows{QColor(220, 10, 20, 255), QColor(10, 210, 30, 128), QColor(20, 30, 230, 255)};
+        const QList<TestColor> rows{TestColor(220, 10, 20, 255), TestColor(10, 210, 30, 128), TestColor(20, 30, 230, 255)};
 
         for (const bool topDown : {false, true}) {
             const QByteArray bmp24 = makeTestBmp(5, 3, 24, topDown, rows);
@@ -1054,7 +1114,7 @@ private slots:
         }
 
         // Standard 32-bit BI_RGB XRGB (all alpha bytes zero) decodes opaque Rgb888.
-        const QList<QColor> xrgbRows{QColor(11, 22, 33, 0), QColor(44, 55, 66, 0)};
+        const QList<TestColor> xrgbRows{TestColor(11, 22, 33, 0), TestColor(44, 55, 66, 0)};
         const ArtworkImage xrgb = ArtworkCodec::decodeBytes(makeTestBmp(4, 2, 32, false, xrgbRows), 128);
         QVERIFY(!xrgb.isNull());
         QCOMPARE(xrgb.format, ArtworkImage::Format::Rgb888);
@@ -1100,7 +1160,7 @@ private slots:
             QVERIFY(f.open(QIODevice::WriteOnly));
             QCOMPARE(f.write(view.data(), view.size()), view.size());
             f.close();
-            const QImage fetched = request(*worker, webpDir, 1, 128);
+            const TestImage fetched = request(*worker, webpDir, 1, 128);
             QCOMPARE(fetched.size(), QSize(128, 128));
             QCOMPARE(fetched.pixel(64, 64), qRgb(35, 145, 215));
         }
@@ -1132,7 +1192,7 @@ private slots:
             QVERIFY(f.open(QIODevice::WriteOnly));
             QCOMPARE(f.write(jxl), jxl.size());
             f.close();
-            const QImage fetched = request(*worker, jxlDir, 2, 128);
+            const TestImage fetched = request(*worker, jxlDir, 2, 128);
             QCOMPARE(fetched.size(), QSize(128, 128));
             QCOMPARE(fetched.pixel(64, 64), qRgba(180, 70, 240, 255));
         }
