@@ -134,6 +134,9 @@ pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd)
 pkg_check_modules(GLIB REQUIRED IMPORTED_TARGET glib-2.0)
 pkg_check_modules(SECRET REQUIRED IMPORTED_TARGET libsecret-1)
 pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium>=1.0.13)
+pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
+pkg_check_modules(UTF8PROC REQUIRED IMPORTED_TARGET libutf8proc)
+find_package(nlohmann_json REQUIRED)
 pkg_check_modules(Chromaprint REQUIRED IMPORTED_TARGET libchromaprint)
 # Optional: lets the native PipeWire transport follow its stream's links, so
 # a mixer move is kept for the next stream. Without it, Auto prefers the
@@ -268,6 +271,9 @@ string(CONCAT MUZAITEN_TOOLCHAIN_ID
     "-AVUtil${FFMPEG_libavutil_VERSION}"
     "-libsecret${SECRET_VERSION}"
     "-libsodium${SODIUM_VERSION}"
+    "-Curl${CURL_VERSION}"
+    "-Utf8proc${UTF8PROC_VERSION}"
+    "-NlohmannJson${nlohmann_json_VERSION}"
     "-zstd${ZSTD_VERSION}"
     "-Chromaprint${Chromaprint_VERSION}"
     "-GStreamer${GSTREAMER_gstreamer-1.0_VERSION}"
@@ -1366,6 +1372,30 @@ target_compile_definitions(muzaiten_helper_paths PRIVATE
     MUZAITEN_INSTALL_LIBEXEC_REL="${CMAKE_INSTALL_LIBEXECDIR}/muzaiten"
 )
 muzaiten_require_qt_free(muzaiten_helper_paths "")
+
+add_library(muzaiten_native STATIC
+    src/native/Crypto.cpp
+    src/native/EventLoop.cpp
+    src/native/Fs.cpp
+    src/native/HttpClient.cpp
+    src/native/Process.cpp
+    src/native/SqliteDb.cpp
+    src/native/ThreadPool.cpp
+    src/native/Utf8.cpp
+)
+set_target_properties(muzaiten_native PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+muzaiten_configure_library(muzaiten_native)
+target_link_libraries(muzaiten_native
+    PUBLIC
+        nlohmann_json::nlohmann_json
+    PRIVATE
+        ${MUZAITEN_SQLITE_TARGET}
+        PkgConfig::CURL
+        PkgConfig::SODIUM
+        PkgConfig::UTF8PROC
+        pthread
+)
+muzaiten_require_qt_free(muzaiten_native "")
 
 add_library(muzaiten_core STATIC ${MUZAITEN_CORE_SOURCES})
 set_target_properties(muzaiten_core PROPERTIES AUTOMOC ON)

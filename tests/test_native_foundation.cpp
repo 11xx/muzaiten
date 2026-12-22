@@ -1,0 +1,1315 @@
+#include "native/Crypto.h"
+#include "native/EventLoop.h"
+#include "native/Fs.h"
+#include "native/HttpClient.h"
+#include "native/Json.h"
+#include "native/Process.h"
+#include "native/SqliteDb.h"
+#include "native/ThreadPool.h"
+#include "native/Utf8.h"
+
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <mutex>
+#include <regex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+using namespace muzaiten::native;
+
+namespace {
+
+int gFailures = 0;
+
+#define CHECK(cond)                                                                               \
+    do {                                                                                          \
+        if (!(cond)) {                                                                            \
+            std::cerr << "FAIL [" << __FILE__ << ":" << __LINE__ << "]: " #cond << "\n";          \
+            ++gFailures;                                                                          \
+            return;                                                                               \
+        }                                                                                         \
+    } while (false)
+
+#define CHECK_MSG(cond, msg)                                                                      \
+    do {                                                                                          \
+        if (!(cond)) {                                                                            \
+            std::cerr << "FAIL [" << __FILE__ << ":" << __LINE__ << "]: " #cond                   \
+                      << " (" << (msg) << ")\n";                                                  \
+            ++gFailures;                                                                          \
+            return;                                                                               \
+        }                                                                                         \
+    } while (false)
+
+struct TempDir {
+    std::filesystem::path path;
+
+    TempDir()
+    {
+        const auto base = std::filesystem::temp_directory_path();
+        path = base / ("mzt-native-test-" + std::to_string(::getpid()) + "-" + randomHex(6));
+        std::filesystem::create_directories(path);
+    }
+
+    ~TempDir()
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 1. EventLoop tests
+// ---------------------------------------------------------------------------
+
+void testEventLoopTimersAndPost()
+{
+    EventLoop loop;
+    CHECK(loop.isOnLoopThread());
+    CHECK(!loop.isRunning());
+
+    std::vector<int> order;
+    bool cancelledFired = false;
+
+    const auto cancelledId = loop.scheduleAfter(std::chrono::milliseconds(20), [&]() {
+        cancelledFired = true;
+    });
+    CHECK(cancelledId != 0);
+    CHECK(loop.cancelTimer(cancelledId));
+    CHECK(!loop.cancelTimer(cancelledId));
+
+    loop.scheduleAfter(std::chrono::milliseconds(50), [&]() {
+        order.push_back(2);
+    });
+    loop.scheduleAfter(std::chrono::milliseconds(10), [&]() {
+        order.push_back(1);
+    });
+
+    int repeatCount = 0;
+    EventLoop::TimerId repeatId = 0;
+    repeatId = loop.scheduleEvery(std::chrono::milliseconds(15), [&]() {
+        ++repeatCount;
+        if (repeatCount == 3) {
+            CHECK(loop.cancelTimer(repeatId));
+        }
+    });
+
+    // Cross-thread post wakes the loop and quits after timers settle.
+    std::atomic<bool> crossThreadRan{false};
+    std::atomic<bool> sawOnLoopThread{false};
+    std::jthread worker([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(90));
+        CHECK(!loop.isOnLoopThread());
+        loop.post([&]() {
+            crossThreadRan.store(true);
+            sawOnLoopThread.store(loop.isOnLoopThread());
+            loop.quit();
+        });
+    });
+
+    loop.run();
+    worker.join();
+
+    CHECK(!cancelledFired);
+    CHECK(order.size() == 2 && order[0] == 1 && order[1] == 2);
+    CHECK(repeatCount == 3);
+    CHECK(crossThreadRan.load());
+    CHECK(sawOnLoopThread.load());
+    CHECK(!loop.isRunning());
+
+    // Verify loop can be run again cleanly after quit().
+    bool secondRunWorked = false;
+    loop.post([&]() {
+        secondRunWorked = true;
+        loop.quit();
+    });
+    loop.run();
+    CHECK(secondRunWorked);
+}
+
+void testEventLoopFdWatchAndAliveGuard()
+{
+    EventLoop loop;
+
+    // Pipe FD watch with self-removal inside callback.
+    int pipeFds[2] = {-1, -1};
+    CHECK(::pipe2(pipeFds, O_NONBLOCK | O_CLOEXEC) == 0);
+
+    std::string received;
+    bool removedInsideCallback = false;
+    CHECK(loop.addFd(pipeFds[0], EPOLLIN, [&](uint32_t events) {
+        if ((events & EPOLLIN) != 0) {
+            char buf[64];
+            const ssize_t n = ::read(pipeFds[0], buf, sizeof(buf));
+            if (n > 0) {
+                received.append(buf, static_cast<size_t>(n));
+            }
+            removedInsideCallback = loop.removeFd(pipeFds[0]);
+            loop.quit();
+        }
+    }));
+
+    const char msg[] = "hello-epoll";
+    CHECK(::write(pipeFds[1], msg, sizeof(msg) - 1) == static_cast<ssize_t>(sizeof(msg) - 1));
+    loop.run();
+    ::close(pipeFds[0]);
+    ::close(pipeFds[1]);
+
+    CHECK(received == "hello-epoll");
+    CHECK(removedInsideCallback);
+
+    // AliveGuard / AliveToken + postGuarded.
+    int liveCalls = 0;
+    int deadCalls = 0;
+    {
+        AliveGuard guard;
+        const AliveToken tok = guard.token();
+        CHECK(tok.alive());
+        postGuarded(loop, tok, [&]() { ++liveCalls; });
+        loop.runOnce(0);
+        CHECK(liveCalls == 1);
+
+        // Enqueue while alive, then destroy guard before running loop.
+        postGuarded(loop, tok, [&]() { ++deadCalls; });
+    }
+    loop.runOnce(0);
+    CHECK(deadCalls == 0);
+
+    // AliveGuard::reset invalidates old tokens and issues fresh alive token.
+    AliveGuard resetGuard;
+    const AliveToken oldTok = resetGuard.token();
+    resetGuard.reset();
+    const AliveToken newTok = resetGuard.token();
+    CHECK(!oldTok.alive());
+    CHECK(newTok.alive());
+}
+
+// ---------------------------------------------------------------------------
+// 2. ThreadPool tests
+// ---------------------------------------------------------------------------
+
+void testThreadPool()
+{
+    ThreadPool pool(4, "mzt-test");
+    CHECK(pool.workerCount() == 4);
+
+    // Concurrent futures.
+    std::vector<std::future<int>> futures;
+    for (int i = 0; i < 32; ++i) {
+        futures.push_back(pool.submit([i]() {
+            return i * i;
+        }));
+    }
+    for (int i = 0; i < 32; ++i) {
+        CHECK(futures[static_cast<size_t>(i)].get() == i * i);
+    }
+
+    // Void future.
+    std::atomic<int> voidCounter{0};
+    auto voidFut = pool.submit([&]() { voidCounter.fetch_add(1); });
+    voidFut.get();
+    CHECK(voidCounter.load() == 1);
+
+    // submitTo delivering result onto EventLoop thread.
+    EventLoop loop;
+    int deliveredValue = 0;
+    bool deliveredOnLoop = false;
+    bool workOffLoop = false;
+
+    pool.submitTo(
+        loop,
+        [&]() {
+            workOffLoop = !loop.isOnLoopThread();
+            return 4242;
+        },
+        [&](int val) {
+            deliveredValue = val;
+            deliveredOnLoop = loop.isOnLoopThread();
+            loop.quit();
+        });
+    loop.run();
+
+    CHECK(workOffLoop);
+    CHECK(deliveredOnLoop);
+    CHECK(deliveredValue == 4242);
+
+    // Guarded submitTo skips callback after AliveGuard is destroyed.
+    std::atomic<bool> guardedCallbackRan{false};
+    {
+        AliveGuard guard;
+        pool.submitTo(
+            loop,
+            guard.token(),
+            []() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                return 99;
+            },
+            [&](int) {
+                guardedCallbackRan.store(true);
+            });
+    }
+    // Wait long enough for the worker to finish and verify callback never fires.
+    loop.scheduleAfter(std::chrono::milliseconds(80), [&]() { loop.quit(); });
+    loop.run();
+    CHECK(!guardedCallbackRan.load());
+
+    // Explicit shutdown drains cleanly and rejects later submits.
+    pool.shutdown(true);
+    auto rejectedFut = pool.submit([]() { return 1; });
+    bool caught = false;
+    try {
+        (void)rejectedFut.get();
+    } catch (const std::runtime_error &) {
+        caught = true;
+    }
+    CHECK(caught);
+}
+
+// ---------------------------------------------------------------------------
+// 3. SqliteDb tests
+// ---------------------------------------------------------------------------
+
+void testSqliteDb()
+{
+    TempDir tmp;
+    const auto dbPath = tmp.path / "foundation.sqlite";
+
+    SqliteOpenOptions opts;
+    opts.walMode = true;
+    opts.foreignKeys = true;
+    opts.busyTimeoutMs = 4321;
+
+    auto dbRes = SqliteDb::open(dbPath, opts);
+    CHECK_MSG(dbRes.has_value(), dbRes.has_value() ? "" : dbRes.error());
+    SqliteDb db = std::move(*dbRes);
+    CHECK(db.isOpen());
+
+    // Verify PRAGMAs.
+    {
+        auto s = db.prepare("PRAGMA journal_mode;");
+        CHECK(s.has_value());
+        auto row = s->step();
+        CHECK(row.has_value() && *row);
+        CHECK(toLowerAscii(s->columnText(0)) == "wal");
+    }
+    {
+        auto s = db.prepare("PRAGMA foreign_keys;");
+        CHECK(s.has_value());
+        auto row = s->step();
+        CHECK(row.has_value() && *row);
+        CHECK(s->columnInt(0) == 1);
+    }
+    {
+        auto s = db.prepare("PRAGMA busy_timeout;");
+        CHECK(s.has_value());
+        auto row = s->step();
+        CHECK(row.has_value() && *row);
+        CHECK(s->columnInt(0) == 4321);
+    }
+
+    CHECK(db.exec(
+        "CREATE TABLE parents (id INTEGER PRIMARY KEY);"
+        "CREATE TABLE items ("
+        "  id INTEGER PRIMARY KEY,"
+        "  parent_id INTEGER REFERENCES parents(id),"
+        "  label TEXT,"
+        "  score REAL,"
+        "  payload BLOB,"
+        "  optional_note TEXT"
+        ");").has_value());
+
+    CHECK(db.exec("INSERT INTO parents(id) VALUES (1);").has_value());
+
+    // Foreign key violation rejected.
+    CHECK(!db.exec("INSERT INTO items(parent_id, label) VALUES (999, 'bad');").has_value());
+
+    // Typed positional & named binds, blobs, nulls.
+    const std::vector<uint8_t> blobData{0x00, 0xDE, 0xAD, 0xBE, 0xEF, 0x00};
+    {
+        auto ins = db.prepare(
+            "INSERT INTO items(parent_id, label, score, payload, optional_note) "
+            "VALUES (:pid, :label, :score, :payload, :note);");
+        CHECK(ins.has_value());
+        CHECK(ins->bind(":pid", int64_t{1}));
+        CHECK(ins->bind(":label", std::string_view("Track_100%")));
+        CHECK(ins->bind(":score", 9.75));
+        CHECK(ins->bindBlob(":payload", blobData));
+        CHECK(ins->bindNull(":note"));
+        CHECK(ins->exec().has_value());
+        CHECK(db.lastInsertRowId() == 1);
+        CHECK(db.changes() == 1);
+    }
+
+    {
+        auto sel = db.prepare("SELECT id, parent_id, label, score, payload, optional_note FROM items WHERE id = ?1;");
+        CHECK(sel.has_value());
+        CHECK(sel->bind(1, 1));
+        CHECK(sel->columnCount() == 6);
+        auto row = sel->step();
+        CHECK(row.has_value() && *row);
+        CHECK(sel->columnInt64(0) == 1);
+        CHECK(sel->columnInt(1) == 1);
+        CHECK(sel->columnText(2) == "Track_100%");
+        CHECK(sel->columnDouble(3) == 9.75);
+        CHECK(sel->columnBlob(4) == blobData);
+        CHECK(sel->columnIsNull(5));
+        auto done = sel->step();
+        CHECK(done.has_value() && !*done);
+    }
+
+    // SqliteTransaction automatic rollback on scope exit.
+    {
+        auto tx = SqliteTransaction::begin(db, SqliteTransaction::Mode::Immediate);
+        CHECK(tx.has_value() && tx->active());
+        CHECK(db.exec("INSERT INTO parents(id) VALUES (2);").has_value());
+        // Drop without commit -> auto-rollback.
+    }
+    {
+        auto sel = db.prepare("SELECT COUNT(*) FROM parents WHERE id = 2;");
+        CHECK(sel.has_value());
+        auto row = sel->step();
+        CHECK(row.has_value() && *row && sel->columnInt(0) == 0);
+    }
+
+    // SqliteTransaction commit + nested SqliteSavepoint rollback/release.
+    {
+        auto tx = SqliteTransaction::begin(db);
+        CHECK(tx.has_value());
+        CHECK(db.exec("INSERT INTO parents(id) VALUES (3);").has_value());
+
+        {
+            auto sp = SqliteSavepoint::begin(db, "inner_rollback");
+            CHECK(sp.has_value() && sp->active());
+            CHECK(db.exec("INSERT INTO parents(id) VALUES (4);").has_value());
+            CHECK(sp->rollback().has_value());
+            CHECK(!sp->active());
+        }
+        {
+            auto sp = SqliteSavepoint::begin(db);
+            CHECK(sp.has_value() && sp->active());
+            CHECK(db.exec("INSERT INTO parents(id) VALUES (5);").has_value());
+            CHECK(sp->release().has_value());
+        }
+        CHECK(tx->commit().has_value());
+    }
+    {
+        auto sel = db.prepare("SELECT id FROM parents ORDER BY id;");
+        CHECK(sel.has_value());
+        std::vector<int> ids;
+        while (auto row = sel->step()) {
+            if (!*row) {
+                break;
+            }
+            ids.push_back(sel->columnInt(0));
+        }
+        CHECK((ids == std::vector<int>{1, 3, 5}));
+    }
+
+    // WAL checkpoint.
+    auto ck = db.walCheckpoint(WalCheckpointMode::Truncate);
+    CHECK_MSG(ck.has_value(), ck.has_value() ? "" : ck.error());
+
+    // quoteIdent & escapeLike.
+    CHECK(quoteIdent("tracks") == "\"tracks\"");
+    CHECK(quoteIdent("bad\"name") == "\"bad\"\"name\"");
+    CHECK(escapeLike("100%_a\\b") == "100\\%\\_a\\\\b");
+
+    // Verify escaped LIKE query works end-to-end.
+    {
+        auto sel = db.prepare("SELECT COUNT(*) FROM items WHERE label LIKE ?1 ESCAPE '\\';");
+        CHECK(sel.has_value());
+        CHECK(sel->bind(1, escapeLike("Track_100%")));
+        auto row = sel->step();
+        CHECK(row.has_value() && *row && sel->columnInt(0) == 1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. HttpClient tests (real local loopback TCP HTTP server)
+// ---------------------------------------------------------------------------
+
+struct LocalHttpServer {
+    struct IncomingRequest {
+        std::string method;
+        std::string target;
+        std::vector<HttpHeader> headers;
+        std::string body;
+    };
+
+    using Handler = std::function<void(const IncomingRequest &req, int clientFd)>;
+
+    int listenFd = -1;
+    uint16_t port = 0;
+    std::atomic<bool> stopFlag{false};
+    Handler handler;
+    std::thread acceptThread;
+    std::mutex workerMutex;
+    std::vector<std::thread> workers;
+
+    explicit LocalHttpServer(Handler h)
+        : handler(std::move(h))
+    {
+        listenFd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        int one = 1;
+        ::setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        ::bind(listenFd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
+        ::listen(listenFd, 16);
+
+        socklen_t len = sizeof(addr);
+        ::getsockname(listenFd, reinterpret_cast<sockaddr *>(&addr), &len);
+        port = ntohs(addr.sin_port);
+
+        acceptThread = std::thread([this]() { serveLoop(); });
+    }
+
+    ~LocalHttpServer()
+    {
+        stopFlag.store(true);
+        if (listenFd >= 0) {
+            ::shutdown(listenFd, SHUT_RDWR);
+            ::close(listenFd);
+            listenFd = -1;
+        }
+        if (acceptThread.joinable()) {
+            acceptThread.join();
+        }
+        std::vector<std::thread> toJoin;
+        {
+            std::scoped_lock lock(workerMutex);
+            toJoin.swap(workers);
+        }
+        for (auto &t : toJoin) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+    }
+
+    std::string baseUrl() const
+    {
+        return "http://127.0.0.1:" + std::to_string(port);
+    }
+
+    static void sendAll(int fd, std::string_view data)
+    {
+        size_t off = 0;
+        while (off < data.size()) {
+            const ssize_t n = ::send(fd, data.data() + off, data.size() - off, MSG_NOSIGNAL);
+            if (n > 0) {
+                off += static_cast<size_t>(n);
+                continue;
+            }
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            return;
+        }
+    }
+
+    static bool readRequest(int fd, IncomingRequest &out)
+    {
+        std::string raw;
+        char buf[4096];
+        size_t headerEnd = std::string::npos;
+
+        while (headerEnd == std::string::npos) {
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) {
+                return false;
+            }
+            raw.append(buf, static_cast<size_t>(n));
+            headerEnd = raw.find("\r\n\r\n");
+            if (raw.size() > 1024 * 1024) {
+                return false;
+            }
+        }
+
+        const std::string headerBlock = raw.substr(0, headerEnd);
+        size_t bodyStart = headerEnd + 4;
+        std::istringstream iss(headerBlock);
+        std::string requestLine;
+        std::getline(iss, requestLine);
+        if (!requestLine.empty() && requestLine.back() == '\r') {
+            requestLine.pop_back();
+        }
+
+        {
+            std::istringstream ls(requestLine);
+            ls >> out.method >> out.target;
+        }
+
+        size_t contentLength = 0;
+        std::string line;
+        while (std::getline(iss, line)) {
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            const size_t colon = line.find(':');
+            if (colon != std::string::npos) {
+                std::string name(trim(std::string_view(line).substr(0, colon)));
+                std::string val(trim(std::string_view(line).substr(colon + 1)));
+                if (toLowerAscii(name) == "content-length") {
+                    contentLength = static_cast<size_t>(std::stoull(val));
+                }
+                out.headers.push_back(HttpHeader{std::move(name), std::move(val)});
+            }
+        }
+
+        out.body = raw.substr(bodyStart);
+        while (out.body.size() < contentLength) {
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) {
+                break;
+            }
+            out.body.append(buf, static_cast<size_t>(n));
+        }
+        if (out.body.size() > contentLength) {
+            out.body.resize(contentLength);
+        }
+        return true;
+    }
+
+    void serveLoop()
+    {
+        while (!stopFlag.load()) {
+            pollfd pfd{listenFd, POLLIN, 0};
+            const int rc = ::poll(&pfd, 1, 50);
+            if (rc <= 0) {
+                continue;
+            }
+            const int clientFd = ::accept4(listenFd, nullptr, nullptr, SOCK_CLOEXEC);
+            if (clientFd < 0) {
+                continue;
+            }
+            std::scoped_lock lock(workerMutex);
+            workers.emplace_back([this, clientFd]() {
+                IncomingRequest req;
+                if (readRequest(clientFd, req)) {
+                    handler(req, clientFd);
+                }
+                ::shutdown(clientFd, SHUT_WR);
+                ::close(clientFd);
+            });
+        }
+    }
+};
+
+void testHttpClient()
+{
+    // Build a deterministic 256 KiB payload for streaming pause/resume verification.
+    std::string streamPayload(256 * 1024, '\0');
+    for (size_t i = 0; i < streamPayload.size(); ++i) {
+        streamPayload[i] = static_cast<char>('A' + (i % 26));
+    }
+
+    // Secondary server on another port (different origin) for redirect tests.
+    LocalHttpServer otherOriginServer([](const LocalHttpServer::IncomingRequest &req, int fd) {
+        bool sawAuth = false;
+        for (const auto &h : req.headers) {
+            if (toLowerAscii(h.name) == "authorization") {
+                sawAuth = true;
+            }
+        }
+        const std::string body = sawAuth ? "AUTH_LEAKED" : "CROSS_ORIGIN_OK";
+        const std::string resp =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Length: " + std::to_string(body.size()) + "\r\n"
+            "Connection: close\r\n\r\n" + body;
+        LocalHttpServer::sendAll(fd, resp);
+    });
+
+    const std::string otherTargetUrl = otherOriginServer.baseUrl() + "/cross";
+
+    LocalHttpServer server([&](const LocalHttpServer::IncomingRequest &req, int fd) {
+        if (req.target == "/get") {
+            const std::string body = "hello-get";
+            const std::string resp =
+                "HTTP/1.1 200 OK\r\n"
+                "X-Test-Header: value-123\r\n"
+                "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                "Connection: close\r\n\r\n" + body;
+            LocalHttpServer::sendAll(fd, resp);
+        } else if (req.target == "/post") {
+            std::string customHdr;
+            for (const auto &h : req.headers) {
+                if (toLowerAscii(h.name) == "x-client-tag") {
+                    customHdr = h.value;
+                }
+            }
+            const std::string body = req.method + "|" + customHdr + "|" + req.body;
+            const std::string resp =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                "Connection: close\r\n\r\n" + body;
+            LocalHttpServer::sendAll(fd, resp);
+        } else if (req.target == "/redir-same") {
+            const std::string resp =
+                "HTTP/1.1 302 Found\r\n"
+                "Location: /get\r\n"
+                "Content-Length: 4\r\n"
+                "Connection: close\r\n\r\nskip";
+            LocalHttpServer::sendAll(fd, resp);
+        } else if (req.target == "/redir-cross") {
+            const std::string resp =
+                "HTTP/1.1 302 Found\r\n"
+                "Location: " + otherTargetUrl + "\r\n"
+                "Content-Length: 4\r\n"
+                "Connection: close\r\n\r\nskip";
+            LocalHttpServer::sendAll(fd, resp);
+        } else if (req.target == "/redir-file") {
+            const std::string resp =
+                "HTTP/1.1 302 Found\r\n"
+                "Location: file:///etc/passwd\r\n"
+                "Content-Length: 0\r\n"
+                "Connection: close\r\n\r\n";
+            LocalHttpServer::sendAll(fd, resp);
+        } else if (req.target == "/stream") {
+            const std::string hdr =
+                "HTTP/1.1 200 OK\r\n"
+                "X-Stream: yes\r\n"
+                "Content-Length: " + std::to_string(streamPayload.size()) + "\r\n"
+                "Connection: close\r\n\r\n";
+            LocalHttpServer::sendAll(fd, hdr);
+            // Send in 16 KiB chunks.
+            for (size_t off = 0; off < streamPayload.size(); off += 16384) {
+                const size_t n = std::min<size_t>(16384, streamPayload.size() - off);
+                LocalHttpServer::sendAll(fd, std::string_view(streamPayload.data() + off, n));
+            }
+        } else if (req.target == "/slow") {
+            std::this_thread::sleep_for(std::chrono::milliseconds(600));
+            const std::string resp =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Length: 4\r\n"
+                "Connection: close\r\n\r\nlate";
+            LocalHttpServer::sendAll(fd, resp);
+        } else if (req.target == "/drip") {
+            const std::string hdr =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Length: 1000000\r\n"
+                "Connection: close\r\n\r\n";
+            LocalHttpServer::sendAll(fd, hdr);
+            for (int i = 0; i < 40; ++i) {
+                const char block[1024] = {'x'};
+                if (::send(fd, block, sizeof(block), MSG_NOSIGNAL) <= 0) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        } else {
+            const std::string resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            LocalHttpServer::sendAll(fd, resp);
+        }
+    });
+
+    EventLoop loop;
+    HttpClient client(loop);
+
+    auto runOne = [&](HttpRequest req) -> HttpResponse {
+        HttpResponse out;
+        client.send(std::move(req), [&](HttpResponse resp) {
+            out = std::move(resp);
+            loop.quit();
+        });
+        loop.run();
+        return out;
+    };
+
+    // GET test.
+    {
+        HttpRequest req;
+        req.url = server.baseUrl() + "/get";
+        const auto resp = runOne(std::move(req));
+        CHECK_MSG(resp.ok(), resp.error);
+        CHECK(resp.statusCode == 200);
+        CHECK(resp.bodyAsStringView() == "hello-get");
+        CHECK(resp.header("x-test-header").value_or("") == "value-123");
+    }
+
+    // POST test with body and custom header.
+    {
+        HttpRequest req;
+        req.method = "POST";
+        req.url = server.baseUrl() + "/post";
+        req.headers.push_back({"X-Client-Tag", "wave0a"});
+        const std::string payload = "payload-bytes-123";
+        req.body.assign(payload.begin(), payload.end());
+        const auto resp = runOne(std::move(req));
+        CHECK_MSG(resp.ok(), resp.error);
+        CHECK(resp.bodyAsStringView() == "POST|wave0a|payload-bytes-123");
+    }
+
+    // RedirectPolicy::None returns 302 without following.
+    {
+        HttpRequest req;
+        req.url = server.baseUrl() + "/redir-same";
+        req.redirectPolicy = RedirectPolicy::None;
+        const auto resp = runOne(std::move(req));
+        CHECK(resp.transportOk());
+        CHECK(resp.statusCode == 302);
+        CHECK(resp.bodyAsStringView() == "skip");
+    }
+
+    // RedirectPolicy::SameOrigin follows same-origin redirect.
+    {
+        HttpRequest req;
+        req.url = server.baseUrl() + "/redir-same";
+        req.redirectPolicy = RedirectPolicy::SameOrigin;
+        const auto resp = runOne(std::move(req));
+        CHECK_MSG(resp.ok(), resp.error);
+        CHECK(resp.statusCode == 200);
+        CHECK(resp.bodyAsStringView() == "hello-get");
+    }
+
+    // RedirectPolicy::SameOrigin blocks cross-origin redirect.
+    {
+        HttpRequest req;
+        req.url = server.baseUrl() + "/redir-cross";
+        req.redirectPolicy = RedirectPolicy::SameOrigin;
+        const auto resp = runOne(std::move(req));
+        CHECK(!resp.ok());
+        CHECK(!resp.error.empty());
+        CHECK(resp.statusCode == 302);
+    }
+
+    // RedirectPolicy::Safe follows cross-origin redirect and strips Authorization header.
+    {
+        HttpRequest req;
+        req.url = server.baseUrl() + "/redir-cross";
+        req.redirectPolicy = RedirectPolicy::Safe;
+        req.headers.push_back({"Authorization", "Bearer top-secret"});
+        const auto resp = runOne(std::move(req));
+        CHECK_MSG(resp.ok(), resp.error);
+        CHECK(resp.statusCode == 200);
+        CHECK(resp.bodyAsStringView() == "CROSS_ORIGIN_OK");
+    }
+
+    // RedirectPolicy::Safe blocks disallowed scheme (file://).
+    {
+        HttpRequest req;
+        req.url = server.baseUrl() + "/redir-file";
+        req.redirectPolicy = RedirectPolicy::Safe;
+        const auto resp = runOne(std::move(req));
+        CHECK(!resp.ok());
+        CHECK(!resp.error.empty());
+    }
+
+    // maxResponseBytes cap enforced in buffered mode.
+    {
+        HttpRequest req;
+        req.url = server.baseUrl() + "/stream";
+        req.maxResponseBytes = 1024;
+        const auto resp = runOne(std::move(req));
+        CHECK(!resp.ok());
+        CHECK(!resp.error.empty());
+    }
+
+    // Streaming pause / resume test: pause after first chunk, confirm zero
+    // chunks arrive during pause window, resume, and verify exact byte integrity.
+    {
+        HttpRequest req;
+        req.url = server.baseUrl() + "/stream";
+        std::string collected;
+        collected.reserve(streamPayload.size());
+        bool headersSeen = false;
+        bool pausedOnce = false;
+        bool pausedWindowActive = false;
+        bool chunkArrivedWhilePaused = false;
+        HttpResponse finalResp;
+        HttpClient::RequestId reqId = 0;
+
+        reqId = client.sendStream(
+            std::move(req),
+            [&](int code, const std::vector<HttpHeader> &hdrs) {
+                headersSeen = (code == 200);
+                for (const auto &h : hdrs) {
+                    if (toLowerAscii(h.name) == "x-stream" && h.value == "yes") {
+                        headersSeen = true;
+                    }
+                }
+            },
+            [&](std::span<const uint8_t> chunk) -> ChunkAction {
+                if (pausedWindowActive) {
+                    chunkArrivedWhilePaused = true;
+                }
+                collected.append(reinterpret_cast<const char *>(chunk.data()), chunk.size());
+                if (!pausedOnce) {
+                    pausedOnce = true;
+                    pausedWindowActive = true;
+                    loop.scheduleAfter(std::chrono::milliseconds(60), [&]() {
+                        pausedWindowActive = false;
+                        client.resume(reqId);
+                    });
+                    return ChunkAction::Pause;
+                }
+                return ChunkAction::Continue;
+            },
+            [&](HttpResponse resp) {
+                finalResp = std::move(resp);
+                loop.quit();
+            });
+        loop.run();
+
+        CHECK(headersSeen);
+        CHECK(pausedOnce);
+        CHECK(!chunkArrivedWhilePaused);
+        CHECK_MSG(finalResp.ok(), finalResp.error);
+        CHECK(collected.size() == streamPayload.size());
+        CHECK(collected == streamPayload);
+    }
+
+    // Mid-flight cancel on drip stream.
+    {
+        HttpRequest req;
+        req.url = server.baseUrl() + "/drip";
+        HttpResponse cancelResp;
+        HttpClient::RequestId reqId = 0;
+        bool cancelledSent = false;
+
+        reqId = client.sendStream(
+            std::move(req),
+            {},
+            [&](std::span<const uint8_t>) -> ChunkAction {
+                if (!cancelledSent) {
+                    cancelledSent = true;
+                    client.cancel(reqId);
+                }
+                return ChunkAction::Continue;
+            },
+            [&](HttpResponse resp) {
+                cancelResp = std::move(resp);
+                loop.quit();
+            });
+        loop.run();
+
+        CHECK(cancelledSent);
+        CHECK(cancelResp.cancelled);
+        CHECK(!cancelResp.ok());
+    }
+
+    // Timeout test.
+    {
+        HttpRequest req;
+        req.url = server.baseUrl() + "/slow";
+        req.timeout = std::chrono::milliseconds(150);
+        const auto resp = runOne(std::move(req));
+        CHECK(resp.timedOut);
+        CHECK(!resp.ok());
+    }
+
+    // redactUrl tests.
+    {
+        const std::string raw =
+            "https://alice:hunter2@api.example.com/v1/scrobble?method=track.scrobble&api_key=abc123&sk=sess999&sig=deadbeef&token=tok1&key=k1&auth=a1&password=p1&secret=s1&format=json#frag";
+        const std::string safe = redactUrl(raw);
+        CHECK(safe.find("hunter2") == std::string::npos);
+        CHECK(safe.find("abc123") == std::string::npos);
+        CHECK(safe.find("sess999") == std::string::npos);
+        CHECK(safe.find("deadbeef") == std::string::npos);
+        CHECK(safe.find("tok1") == std::string::npos);
+        CHECK(safe.find("k1") == std::string::npos);
+        CHECK(safe.find("a1") == std::string::npos);
+        CHECK(safe.find("p1") == std::string::npos);
+        CHECK(safe.find("s1") == std::string::npos);
+        CHECK(safe.find("method=track.scrobble") != std::string::npos);
+        CHECK(safe.find("format=json#frag") != std::string::npos);
+        CHECK(safe.find("api_key=[redacted]") != std::string::npos);
+        CHECK(safe.find("alice:[redacted]@api.example.com") != std::string::npos);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Process tests
+// ---------------------------------------------------------------------------
+
+void testProcess()
+{
+    // Large (>256 KiB) concurrent stdout + stderr without deadlock.
+    {
+        ProcessSpec spec;
+        spec.executable = "python3";
+        spec.args = {
+            "-c",
+            "import sys\n"
+            "chunk_o = 'O' * 4096\n"
+            "chunk_e = 'E' * 4096\n"
+            "for _ in range(80):\n"
+            "    sys.stdout.write(chunk_o); sys.stdout.flush()\n"
+            "    sys.stderr.write(chunk_e); sys.stderr.flush()\n"
+        };
+        const auto res = runSync(spec, std::chrono::milliseconds(10000));
+        CHECK_MSG(res.ok(), res.error);
+        CHECK(res.stdoutData.size() == 80u * 4096u);
+        CHECK(res.stderrData.size() == 80u * 4096u);
+        CHECK(!res.stdoutTruncated);
+        CHECK(!res.stderrTruncated);
+    }
+
+    // Stdin piping.
+    {
+        ProcessSpec spec;
+        spec.executable = "cat";
+        const std::string input = "stdin-roundtrip-line\nsecond-line\n";
+        const auto res = runSync(spec, std::chrono::milliseconds(5000), input);
+        CHECK_MSG(res.ok(), res.error);
+        CHECK(res.stdoutData == input);
+    }
+
+    // Environment isolation.
+    {
+        ProcessSpec spec;
+        spec.executable = "/usr/bin/env";
+        spec.inheritEnvironment = false;
+        spec.env = {{"MZT_ONLY_KEY", "isolated_value"}};
+        const auto res = runSync(spec, std::chrono::milliseconds(5000));
+        CHECK_MSG(res.ok(), res.error);
+        CHECK(trim(res.stdoutData) == "MZT_ONLY_KEY=isolated_value");
+    }
+
+    // Timeout + process-group kill verifies grandchild is terminated too.
+    {
+        TempDir tmp;
+        const auto pidFile = tmp.path / "grandchild.pid";
+        ProcessSpec spec;
+        spec.executable = "/bin/sh";
+        spec.args = {
+            "-c",
+            "sleep 30 & echo $! > \"" + pidFile.string() + "\"; wait"
+        };
+        spec.newProcessGroup = true;
+        const auto res = runSync(spec, std::chrono::milliseconds(250));
+        CHECK(res.timedOut);
+
+        auto pidText = readFileText(pidFile);
+        CHECK_MSG(pidText.has_value(), pidText.has_value() ? "" : pidText.error());
+        const pid_t grandchildPid = static_cast<pid_t>(std::stol(std::string(trim(*pidText))));
+        CHECK(grandchildPid > 0);
+
+        // Give the kernel a few milliseconds to finish reaping/signaling the grandchild.
+        bool grandchildDead = false;
+        for (int i = 0; i < 40; ++i) {
+            if (::kill(grandchildPid, 0) != 0 && errno == ESRCH) {
+                grandchildDead = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(grandchildDead);
+    }
+
+    // AsyncProcess integrated with EventLoop.
+    {
+        EventLoop loop;
+        ProcessSpec spec;
+        spec.executable = "/bin/sh";
+        spec.args = {"-c", "read line; echo \"out:$line\"; echo \"err:$line\" >&2"};
+
+        std::string outBuf;
+        std::string errBuf;
+        int exitCode = -1;
+        int termSig = -1;
+
+        AsyncProcess::Callbacks cbs;
+        cbs.onStdout = [&](std::span<const uint8_t> chunk) {
+            outBuf.append(reinterpret_cast<const char *>(chunk.data()), chunk.size());
+        };
+        cbs.onStderr = [&](std::span<const uint8_t> chunk) {
+            errBuf.append(reinterpret_cast<const char *>(chunk.data()), chunk.size());
+        };
+        cbs.onExit = [&](int code, int sig) {
+            exitCode = code;
+            termSig = sig;
+            loop.quit();
+        };
+
+        auto procRes = AsyncProcess::start(loop, spec, std::move(cbs));
+        CHECK_MSG(procRes.has_value(), procRes.has_value() ? "" : procRes.error());
+        auto proc = std::move(*procRes);
+        CHECK(proc->isRunning());
+        CHECK(proc->writeStdin("hello-async\n"));
+        proc->closeStdin();
+
+        loop.run();
+
+        CHECK(!proc->isRunning());
+        CHECK(exitCode == 0);
+        CHECK(termSig == 0);
+        CHECK(trim(outBuf) == "out:hello-async");
+        CHECK(trim(errBuf) == "err:hello-async");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Json tests
+// ---------------------------------------------------------------------------
+
+void testJson()
+{
+    auto parsed = parseJson(R"({"name":"muzaiten","count":42,"ratio":3.5,"ok":true,"nested":{"k":"v"},"arr":[1,2,3]})");
+    CHECK(parsed.has_value());
+    CHECK(getString(*parsed, "name") == "muzaiten");
+    CHECK(getString(*parsed, "missing", "fallback") == "fallback");
+    CHECK(getInt64(*parsed, "count") == 42);
+    CHECK(!getInt64((*parsed)["ok"]).has_value());
+    CHECK(!getInt64((*parsed)["ratio"]).has_value());
+    CHECK(getDouble(*parsed, "ratio") == 3.5);
+    CHECK(getDouble(*parsed, "count") == 42.0);
+    CHECK(getBool(*parsed, "ok") == true);
+    CHECK(getObject(*parsed, "nested") != nullptr);
+    CHECK(getString(*getObject(*parsed, "nested"), "k") == "v");
+    CHECK(getArray(*parsed, "arr") != nullptr);
+    CHECK(getArray(*parsed, "arr")->size() == 3);
+
+    // Invalid JSON returns unexpected without throwing.
+    auto bad = parseJson("{not valid json");
+    CHECK(!bad.has_value());
+
+    // Size cap enforced.
+    auto tooBig = parseJson(R"({"a":"1234567890"})", 8);
+    CHECK(!tooBig.has_value());
+
+    // Compact dump round-trip.
+    const std::string dumped = dumpJson(*parsed);
+    CHECK(parseJson(dumped).has_value());
+}
+
+// ---------------------------------------------------------------------------
+// 7. Utf8 tests
+// ---------------------------------------------------------------------------
+
+void testUtf8()
+{
+    CHECK(isValidUtf8("hello world"));
+    CHECK(isValidUtf8("caf\xC3\xA9 \xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E \xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82 \xF0\x9F\x8E\xB5"));
+    // Invalid: overlong NUL, UTF-16 surrogate U+D800, truncated 3-byte, >U+10FFFF.
+    CHECK(!isValidUtf8(std::string_view("\xC0\x80", 2)));
+    CHECK(!isValidUtf8(std::string_view("\xED\xA0\x80", 3)));
+    CHECK(!isValidUtf8(std::string_view("\xE2\x82", 2)));
+    CHECK(!isValidUtf8(std::string_view("\xF4\x90\x80\x80", 4)));
+
+    // NFC normalization: decomposed "e" + combining acute -> precomposed "é".
+    const std::string nfd = "cafe\xCC\x81";
+    const std::string nfc = "caf\xC3\xA9";
+    CHECK(normalizeNfc(nfd) == nfc);
+
+    // Case folding: accented Latin, German sharp s, Cyrillic, CJK.
+    CHECK(caseFold("CAF\xC3\x89") == "caf\xC3\xA9");
+    CHECK(caseFold("Stra\xC3\x9F" "e") == "strasse");
+    CHECK(caseFold("\xD0\x9F\xD0\xA0\xD0\x98\xD0\x92\xD0\x95\xD0\xA2") == "\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82");
+    CHECK(caseFold("\xE9\x9F\xB3\xE6\xA5\xBD") == "\xE9\x9F\xB3\xE6\xA5\xBD");
+
+    CHECK(toLowerAscii("AbC-123") == "abc-123");
+    CHECK(trim("  \t hello \r\n ") == "hello");
+    CHECK(startsWith("muzaiten-native", "muzaiten"));
+    CHECK(endsWith("muzaiten-native", "native"));
+
+    const auto partsKeep = split("a,,b,", ',', true);
+    CHECK(partsKeep.size() == 4 && partsKeep[0] == "a" && partsKeep[1].empty() && partsKeep[2] == "b" && partsKeep[3].empty());
+    const auto partsSkip = split("a,,b,", ',', false);
+    CHECK(partsSkip.size() == 2 && partsSkip[0] == "a" && partsSkip[1] == "b");
+
+    CHECK(containsCaseInsensitive("Hello Muzaiten", "muzaiten"));
+    CHECK(containsCaseInsensitive("Caf\xC3\xA9 del Mar", "CAFE\xCC\x81"));
+    CHECK(containsCaseInsensitive("\xD0\x9C\xD1\x83\xD0\xB7\xD1\x8B\xD0\xBA\xD0\xB0", "\xD0\xBC\xD1\x83\xD0\xB7"));
+    CHECK(!containsCaseInsensitive("Hello", "World"));
+}
+
+// ---------------------------------------------------------------------------
+// 8. Crypto tests
+// ---------------------------------------------------------------------------
+
+void testCrypto()
+{
+    // SHA-256 NIST test vectors.
+    CHECK(sha256Hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    CHECK(sha256Hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    CHECK(sha256Hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+          == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+
+    // MD5 RFC 1321 test vectors.
+    CHECK(md5Hex("") == "d41d8cd98f00b204e9800998ecf8427e");
+    CHECK(md5Hex("a") == "0cc175b9c0f1b6a831c399e269772661");
+    CHECK(md5Hex("abc") == "900150983cd24fb0d6963f7d28e17f72");
+    CHECK(md5Hex("message digest") == "f96b697d7cb7938d525a2f31aaf161d0");
+    CHECK(md5Hex("abcdefghijklmnopqrstuvwxyz") == "c3fcd3d76192e4007dfb496cca67e13b");
+    CHECK(md5Hex("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+          == "d174ab98d277d9f5a5611c2c9f419d9f");
+
+    // Random bytes, hex, UUIDv4.
+    CHECK(randomBytes(32).size() == 32);
+    CHECK(randomHex(16).size() == 32);
+    const std::string uuid1 = randomUuidV4();
+    const std::string uuid2 = randomUuidV4();
+    const std::regex uuidRegex("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$");
+    CHECK(std::regex_match(uuid1, uuidRegex));
+    CHECK(std::regex_match(uuid2, uuidRegex));
+    CHECK(uuid1 != uuid2);
+
+    // Constant-time comparison.
+    CHECK(constantTimeEquals("secret-token", "secret-token"));
+    CHECK(!constantTimeEquals("secret-token", "secret-tokeN"));
+    CHECK(!constantTimeEquals("short", "longer"));
+
+    // LockedBuffer.
+    auto buf = LockedBuffer::fromString("top-secret-key");
+    CHECK(buf.has_value());
+    CHECK(buf->size() == 14);
+    CHECK(buf->asStringView() == "top-secret-key");
+    LockedBuffer moved = std::move(*buf);
+    CHECK(buf->empty());
+    CHECK(moved.asStringView() == "top-secret-key");
+    moved.reset();
+    CHECK(moved.empty());
+}
+
+// ---------------------------------------------------------------------------
+// 9. Fs tests
+// ---------------------------------------------------------------------------
+
+void testFs()
+{
+    TempDir tmp;
+
+    // ensurePrivateDir enforces mode 0700 even if directory already exists with wider perms.
+    const auto privDir = tmp.path / "nested" / "private";
+    CHECK(ensureDir(privDir, 0755).has_value());
+    ::chmod(privDir.c_str(), 0755);
+    CHECK(ensurePrivateDir(privDir).has_value());
+    struct stat st{};
+    CHECK(::lstat(privDir.c_str(), &st) == 0);
+    CHECK(S_ISDIR(st.st_mode));
+    CHECK((st.st_mode & 0777) == 0700);
+
+    // ensurePrivateDir rejects symlinks.
+    const auto symlinkPath = tmp.path / "link-dir";
+    std::filesystem::create_symlink(privDir, symlinkPath);
+    CHECK(!ensurePrivateDir(symlinkPath).has_value());
+
+    // atomicWriteFile + readFileText + replacement + no stray temp files.
+    const auto targetFile = privDir / "state.json";
+    CHECK(atomicWriteFile(targetFile, std::string_view("{\"v\":1}"), 0600).has_value());
+    CHECK(::lstat(targetFile.c_str(), &st) == 0);
+    CHECK((st.st_mode & 0777) == 0600);
+    auto read1 = readFileText(targetFile);
+    CHECK(read1.has_value() && *read1 == "{\"v\":1}");
+
+    CHECK(atomicWriteFile(targetFile, std::string_view("{\"v\":2,\"ok\":true}"), 0600).has_value());
+    auto read2 = readFileText(targetFile);
+    CHECK(read2.has_value() && *read2 == "{\"v\":2,\"ok\":true}");
+
+    // Ensure no leftover temporary files in privDir.
+    int entryCount = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(privDir)) {
+        (void)entry;
+        ++entryCount;
+    }
+    CHECK(entryCount == 1);
+
+    // readFile rejects oversized files and directories.
+    CHECK(!readFile(targetFile, 4).has_value());
+    CHECK(!readFile(privDir).has_value());
+
+    // XDG env overrides & relative-path rejection.
+    struct EnvRestore {
+        std::string key;
+        std::optional<std::string> prev;
+        explicit EnvRestore(const char *k)
+            : key(k)
+        {
+            if (const char *v = std::getenv(k); v != nullptr) {
+                prev = v;
+            }
+        }
+        ~EnvRestore()
+        {
+            if (prev.has_value()) {
+                ::setenv(key.c_str(), prev->c_str(), 1);
+            } else {
+                ::unsetenv(key.c_str());
+            }
+        }
+    };
+
+    EnvRestore rCfg("XDG_CONFIG_HOME");
+    EnvRestore rData("XDG_DATA_HOME");
+    EnvRestore rCache("XDG_CACHE_HOME");
+    EnvRestore rState("XDG_STATE_HOME");
+    EnvRestore rRun("XDG_RUNTIME_DIR");
+
+    const auto xdgBase = tmp.path / "xdg";
+    ::setenv("XDG_CONFIG_HOME", (xdgBase / "cfg").c_str(), 1);
+    ::setenv("XDG_DATA_HOME", (xdgBase / "data").c_str(), 1);
+    ::setenv("XDG_CACHE_HOME", (xdgBase / "cache").c_str(), 1);
+    ::setenv("XDG_STATE_HOME", (xdgBase / "state").c_str(), 1);
+    ::setenv("XDG_RUNTIME_DIR", (xdgBase / "run").c_str(), 1);
+
+    CHECK(xdgConfigHome() == xdgBase / "cfg");
+    CHECK(xdgDataHome() == xdgBase / "data");
+    CHECK(xdgCacheHome() == xdgBase / "cache");
+    CHECK(xdgStateHome() == xdgBase / "state");
+    CHECK(xdgRuntimeDir() == xdgBase / "run");
+
+    // Relative XDG_RUNTIME_DIR must be ignored.
+    ::setenv("XDG_RUNTIME_DIR", "relative/path", 1);
+    CHECK(xdgRuntimeDir().empty());
+}
+
+} // namespace
+
+int main()
+{
+    struct TestCase {
+        const char *name;
+        void (*fn)();
+    };
+
+    const TestCase cases[] = {
+        {"EventLoop timers and cross-thread post", &testEventLoopTimersAndPost},
+        {"EventLoop FD watch and AliveGuard", &testEventLoopFdWatchAndAliveGuard},
+        {"ThreadPool", &testThreadPool},
+        {"SqliteDb", &testSqliteDb},
+        {"HttpClient", &testHttpClient},
+        {"Process", &testProcess},
+        {"Json", &testJson},
+        {"Utf8", &testUtf8},
+        {"Crypto", &testCrypto},
+        {"Fs", &testFs},
+    };
+
+    for (const auto &tc : cases) {
+        const int before = gFailures;
+        tc.fn();
+        if (gFailures == before) {
+            std::cout << "PASS: " << tc.name << "\n";
+        } else {
+            std::cerr << "FAILED: " << tc.name << "\n";
+        }
+    }
+
+    if (gFailures != 0) {
+        std::cerr << gFailures << " failure(s)\n";
+        return 1;
+    }
+    std::cout << "All native foundation tests passed.\n";
+    return 0;
+}

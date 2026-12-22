@@ -1,0 +1,358 @@
+#include "native/Crypto.h"
+
+#include <sodium.h>
+
+#include <cstring>
+#include <mutex>
+#include <stdexcept>
+#include <utility>
+
+namespace muzaiten::native {
+
+namespace {
+
+void ensureSodiumInit()
+{
+    static std::once_flag once;
+    static bool ok = false;
+    std::call_once(once, []() {
+        ok = (::sodium_init() >= 0);
+    });
+    if (!ok) {
+        throw std::runtime_error("sodium_init failed");
+    }
+}
+
+std::string toHexLower(std::span<const uint8_t> bytes)
+{
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.resize(bytes.size() * 2);
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        out[i * 2] = kHex[(bytes[i] >> 4u) & 0x0Fu];
+        out[i * 2 + 1] = kHex[bytes[i] & 0x0Fu];
+    }
+    return out;
+}
+
+// Self-contained RFC 1321 MD5 implementation.
+struct Md5State {
+    uint32_t state[4] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u};
+    uint64_t bitCount = 0;
+    uint8_t buffer[64]{};
+    size_t bufferLen = 0;
+
+    static uint32_t rotl(uint32_t x, uint32_t n) noexcept
+    {
+        return (x << n) | (x >> (32u - n));
+    }
+
+    void transform(const uint8_t block[64]) noexcept
+    {
+        static constexpr uint32_t kShift[64] = {
+            7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+            5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20,
+            4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+            6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21
+        };
+        static constexpr uint32_t kTable[64] = {
+            0xd76aa478u, 0xe8c7b756u, 0x242070dbu, 0xc1bdceeeu,
+            0xf57c0fafu, 0x4787c62au, 0xa8304613u, 0xfd469501u,
+            0x698098d8u, 0x8b44f7afu, 0xffff5bb1u, 0x895cd7beu,
+            0x6b901122u, 0xfd987193u, 0xa679438eu, 0x49b40821u,
+            0xf61e2562u, 0xc040b340u, 0x265e5a51u, 0xe9b6c7aau,
+            0xd62f105du, 0x02441453u, 0xd8a1e681u, 0xe7d3fbc8u,
+            0x21e1cde6u, 0xc33707d6u, 0xf4d50d87u, 0x455a14edu,
+            0xa9e3e905u, 0xfcefa3f8u, 0x676f02d9u, 0x8d2a4c8au,
+            0xfffa3942u, 0x8771f681u, 0x6d9d6122u, 0xfde5380cu,
+            0xa4beea44u, 0x4bdecfa9u, 0xf6bb4b60u, 0xbebfbc70u,
+            0x289b7ec6u, 0xeaa127fau, 0xd4ef3085u, 0x04881d05u,
+            0xd9d4d039u, 0xe6db99e5u, 0x1fa27cf8u, 0xc4ac5665u,
+            0xf4292244u, 0x432aff97u, 0xab9423a7u, 0xfc93a039u,
+            0x655b59c3u, 0x8f0ccc92u, 0xffeff47du, 0x85845dd1u,
+            0x6fa87e4fu, 0xfe2ce6e0u, 0xa3014314u, 0x4e0811a1u,
+            0xf7537e82u, 0xbd3af235u, 0x2ad7d2bbu, 0xeb86d391u
+        };
+
+        uint32_t m[16];
+        for (size_t i = 0; i < 16; ++i) {
+            m[i] = static_cast<uint32_t>(block[i * 4])
+                | (static_cast<uint32_t>(block[i * 4 + 1]) << 8u)
+                | (static_cast<uint32_t>(block[i * 4 + 2]) << 16u)
+                | (static_cast<uint32_t>(block[i * 4 + 3]) << 24u);
+        }
+
+        uint32_t a = state[0];
+        uint32_t b = state[1];
+        uint32_t c = state[2];
+        uint32_t d = state[3];
+
+        for (uint32_t i = 0; i < 64; ++i) {
+            uint32_t f = 0;
+            uint32_t g = 0;
+            if (i < 16) {
+                f = (b & c) | ((~b) & d);
+                g = i;
+            } else if (i < 32) {
+                f = (d & b) | ((~d) & c);
+                g = (5u * i + 1u) % 16u;
+            } else if (i < 48) {
+                f = b ^ c ^ d;
+                g = (3u * i + 5u) % 16u;
+            } else {
+                f = c ^ (b | (~d));
+                g = (7u * i) % 16u;
+            }
+            const uint32_t temp = d;
+            d = c;
+            c = b;
+            b = b + rotl(a + f + kTable[i] + m[g], kShift[i]);
+            a = temp;
+        }
+
+        state[0] += a;
+        state[1] += b;
+        state[2] += c;
+        state[3] += d;
+    }
+
+    void update(std::span<const uint8_t> data) noexcept
+    {
+        bitCount += static_cast<uint64_t>(data.size()) * 8u;
+        size_t offset = 0;
+
+        if (bufferLen > 0) {
+            const size_t need = 64u - bufferLen;
+            const size_t take = data.size() < need ? data.size() : need;
+            std::memcpy(buffer + bufferLen, data.data(), take);
+            bufferLen += take;
+            offset += take;
+            if (bufferLen == 64u) {
+                transform(buffer);
+                bufferLen = 0;
+            }
+        }
+
+        while (offset + 64u <= data.size()) {
+            transform(data.data() + offset);
+            offset += 64u;
+        }
+
+        if (offset < data.size()) {
+            const size_t rem = data.size() - offset;
+            std::memcpy(buffer, data.data() + offset, rem);
+            bufferLen = rem;
+        }
+    }
+
+    std::array<uint8_t, 16> finalize() noexcept
+    {
+        const uint64_t totalBits = bitCount;
+        const uint8_t padStart = 0x80u;
+        update(std::span<const uint8_t>(&padStart, 1));
+
+        static constexpr uint8_t kZeros[64]{};
+        if (bufferLen > 56u) {
+            update(std::span<const uint8_t>(kZeros, 64u - bufferLen));
+        }
+        if (bufferLen < 56u) {
+            update(std::span<const uint8_t>(kZeros, 56u - bufferLen));
+        }
+
+        uint8_t lenBytes[8];
+        for (size_t i = 0; i < 8; ++i) {
+            lenBytes[i] = static_cast<uint8_t>((totalBits >> (i * 8u)) & 0xFFu);
+        }
+        update(std::span<const uint8_t>(lenBytes, 8));
+
+        std::array<uint8_t, 16> digest{};
+        for (size_t i = 0; i < 4; ++i) {
+            digest[i * 4] = static_cast<uint8_t>(state[i] & 0xFFu);
+            digest[i * 4 + 1] = static_cast<uint8_t>((state[i] >> 8u) & 0xFFu);
+            digest[i * 4 + 2] = static_cast<uint8_t>((state[i] >> 16u) & 0xFFu);
+            digest[i * 4 + 3] = static_cast<uint8_t>((state[i] >> 24u) & 0xFFu);
+        }
+        return digest;
+    }
+};
+
+} // namespace
+
+std::array<uint8_t, 32> sha256Bytes(std::span<const uint8_t> data)
+{
+    ensureSodiumInit();
+    std::array<uint8_t, 32> out{};
+    static constexpr uint8_t kEmpty = 0;
+    const uint8_t *ptr = data.empty() ? &kEmpty : data.data();
+    ::crypto_hash_sha256(out.data(), ptr, static_cast<unsigned long long>(data.size()));
+    return out;
+}
+
+std::array<uint8_t, 32> sha256Bytes(std::string_view data)
+{
+    return sha256Bytes(std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t *>(data.data()),
+        data.size()));
+}
+
+std::string sha256Hex(std::span<const uint8_t> data)
+{
+    const auto digest = sha256Bytes(data);
+    return toHexLower(digest);
+}
+
+std::string sha256Hex(std::string_view data)
+{
+    const auto digest = sha256Bytes(data);
+    return toHexLower(digest);
+}
+
+std::array<uint8_t, 16> md5Bytes(std::span<const uint8_t> data)
+{
+    Md5State ctx;
+    if (!data.empty()) {
+        ctx.update(data);
+    }
+    return ctx.finalize();
+}
+
+std::string md5Hex(std::span<const uint8_t> data)
+{
+    const auto digest = md5Bytes(data);
+    return toHexLower(digest);
+}
+
+std::string md5Hex(std::string_view data)
+{
+    return md5Hex(std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t *>(data.data()),
+        data.size()));
+}
+
+std::vector<uint8_t> randomBytes(size_t count)
+{
+    ensureSodiumInit();
+    std::vector<uint8_t> out(count);
+    if (count > 0) {
+        ::randombytes_buf(out.data(), count);
+    }
+    return out;
+}
+
+std::string randomHex(size_t numBytes)
+{
+    const auto bytes = randomBytes(numBytes);
+    return toHexLower(bytes);
+}
+
+std::string randomUuidV4()
+{
+    ensureSodiumInit();
+    std::array<uint8_t, 16> b{};
+    ::randombytes_buf(b.data(), b.size());
+    // RFC 4122 version 4 and variant 10xx.
+    b[6] = static_cast<uint8_t>((b[6] & 0x0Fu) | 0x40u);
+    b[8] = static_cast<uint8_t>((b[8] & 0x3Fu) | 0x80u);
+
+    const std::string hex = toHexLower(b);
+    std::string uuid;
+    uuid.reserve(36);
+    uuid.append(hex, 0, 8);
+    uuid.push_back('-');
+    uuid.append(hex, 8, 4);
+    uuid.push_back('-');
+    uuid.append(hex, 12, 4);
+    uuid.push_back('-');
+    uuid.append(hex, 16, 4);
+    uuid.push_back('-');
+    uuid.append(hex, 20, 12);
+    return uuid;
+}
+
+bool constantTimeEquals(std::span<const uint8_t> a, std::span<const uint8_t> b) noexcept
+{
+    if (a.size() != b.size()) {
+        return false;
+    }
+    if (a.empty()) {
+        return true;
+    }
+    return ::sodium_memcmp(a.data(), b.data(), a.size()) == 0;
+}
+
+bool constantTimeEquals(std::string_view a, std::string_view b) noexcept
+{
+    return constantTimeEquals(
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(a.data()), a.size()),
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(b.data()), b.size()));
+}
+
+// ---------------------------------------------------------------------------
+// LockedBuffer
+// ---------------------------------------------------------------------------
+
+LockedBuffer::~LockedBuffer()
+{
+    reset();
+}
+
+LockedBuffer::LockedBuffer(LockedBuffer &&other) noexcept
+    : data_(std::exchange(other.data_, nullptr))
+    , size_(std::exchange(other.size_, 0))
+{
+}
+
+LockedBuffer &LockedBuffer::operator=(LockedBuffer &&other) noexcept
+{
+    if (this != &other) {
+        reset();
+        data_ = std::exchange(other.data_, nullptr);
+        size_ = std::exchange(other.size_, 0);
+    }
+    return *this;
+}
+
+void LockedBuffer::reset() noexcept
+{
+    if (data_ != nullptr) {
+        ::sodium_memzero(data_, size_);
+        ::sodium_free(data_);
+        data_ = nullptr;
+    }
+    size_ = 0;
+}
+
+std::optional<LockedBuffer> LockedBuffer::allocate(size_t size)
+{
+    ensureSodiumInit();
+    if (size == 0) {
+        return LockedBuffer{};
+    }
+    void *mem = ::sodium_malloc(size);
+    if (mem == nullptr) {
+        return std::nullopt;
+    }
+    ::sodium_memzero(mem, size);
+    return LockedBuffer(static_cast<uint8_t *>(mem), size);
+}
+
+std::optional<LockedBuffer> LockedBuffer::fromBytes(std::span<const uint8_t> data)
+{
+    auto buf = allocate(data.size());
+    if (!buf.has_value()) {
+        return std::nullopt;
+    }
+    if (!data.empty()) {
+        std::memcpy(buf->data(), data.data(), data.size());
+    }
+    return buf;
+}
+
+std::optional<LockedBuffer> LockedBuffer::fromString(std::string_view text)
+{
+    return fromBytes(std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t *>(text.data()),
+        text.size()));
+}
+
+} // namespace muzaiten::native

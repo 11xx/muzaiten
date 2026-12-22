@@ -1748,6 +1748,23 @@ muzaiten_require_qt_free(test_helper_paths "")
 add_test(NAME test_helper_paths COMMAND test_helper_paths)
 set_tests_properties(test_helper_paths PROPERTIES TIMEOUT 30)
 
+add_executable(test_native_foundation test_native_foundation.cpp)
+set_target_properties(test_native_foundation PROPERTIES
+    AUTOMOC OFF
+    AUTOUIC OFF
+    AUTORCC OFF
+    MUZAITEN_QT_FREE TRUE
+)
+target_include_directories(test_native_foundation PRIVATE ../src)
+target_link_libraries(test_native_foundation PRIVATE muzaiten_native pthread)
+target_compile_features(test_native_foundation PRIVATE cxx_std_26)
+target_compile_options(test_native_foundation PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+)
+muzaiten_require_qt_free(test_native_foundation "")
+add_test(NAME test_native_foundation COMMAND test_native_foundation)
+set_tests_properties(test_native_foundation PROPERTIES TIMEOUT 60)
+
 add_subdirectory(p4)
 
 set_tests_properties(test_version test_cli_version test_fold_han_notice test_arch_provider_gate
